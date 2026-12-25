@@ -46,7 +46,7 @@ struct TermPlan {
 
 fn push_child(stack: *Vec<Pending>, raw: u32) -> !FlimgErr void {
     let id? = TermId.from_raw(raw) else { return error FlimgErr.InvalidHandle; }
-    if not id.is_preinterned() and not id.is_mmap_lane() {
+    if not id.is_preinterned() and not id.is_mounted() {
         stack.push(Pending { id: id, expanded: false });
     }
 }
@@ -72,18 +72,13 @@ impl TermPlan {
         }
 
         var roots = Vec<TermId>.new();
-        for lane in 0u8..128u8 {
-            let start = (lane == 0u8).select(64usize, 0usize);
-
-            for i in start..pool.lane_len(lane) {
-                let id = TermId.pack(lane, i.as(u32)).unwrap();
-                return error FlimgErr.NonPersistentTerm while pool.tag_of(id)
-                    == RawTermTag.val_store_handle;
-                roots.push(id);
-            }
+        pool.collect_local_terms(roots.ref);
+        for i in 0usize..roots.len() {
+            let id = roots.get(i).unwrap();
+            return error FlimgErr.NonPersistentTerm while pool.tag_of(id) == RawTermTag.val_store_handle;
         }
 
-        return error FlimgErr.ImageTooLarge while roots.len() > 16_777_216usize - 64usize;
+        return error FlimgErr.ImageTooLarge while roots.len() > 0x8000_0000usize - 64usize;
         var sorted = roots.as_slice();
         sorted
             .sort_by(
@@ -118,13 +113,13 @@ impl TermPlan {
     -- The high bit is temporary and is removed before disk encoding.
     fn local_child(*self, raw: u32) -> bool {
         let child = TermId.from_raw(raw).unwrap();
-        return false while child.is_preinterned() or child.is_mmap_lane();
+        return false while child.is_preinterned() or child.is_mounted();
         self.positions.get(child).unwrap() == ANCHORED_MARK
     }
 
     fn ephemeral_child(*self, raw: u32) -> bool {
         let child = TermId.from_raw(raw).unwrap();
-        return false while child.is_preinterned() or child.is_mmap_lane();
+        return false while child.is_preinterned() or child.is_mounted();
         self.positions.get(child).unwrap() == EPHEMERAL_MARK
     }
 
@@ -247,7 +242,7 @@ impl TermPlan {
                 and system(),
     {
         return id.raw_u32() while id.is_preinterned();
-        if not id.is_mmap_lane() {
+        if not id.is_mounted() {
             let pos? = self.positions.get(id) else { return error FlimgErr.InvalidHandle; }
             return error FlimgErr.InvalidHandle while pos == EPHEMERAL_MARK;
             return pos;
@@ -388,24 +383,31 @@ impl TermPlan {
         (plan, result)
     }
 
-    fn imports(*self, images: Slice<MappedFlimg>) -> !FlimgErr Section {
+    fn imports(
+        *self,
+        pool: *SemanticPool<.A = A, .allocator = alloc>,
+        images: Slice<MappedFlimg>,
+    ) -> !FlimgErr Section where A :- Allocator, quote alloc: lift *A {
         var result = Section.new(.import_table, self.external.len() + self.decls.len());
         result.word(self.external.len().as(u32));
         result.word(self.decls.len().as(u32));
 
         for i in 0usize..self.external.len() {
             let id = self.external.key_at(i).unwrap();
-            let idx = id.lane().as(usize) - 128usize;
+            let (img_idx, disk_idx)? = pool.locate_mounted_term(id) else {
+                return error FlimgErr.MissingImport;
+            }
+            let idx = img_idx.as(usize);
             return error FlimgErr.MissingImport while idx >= images.len();
 
             let image = images[idx];
-            return error FlimgErr.InvalidHandle while id.local_idx().as(u64)
+            return error FlimgErr.InvalidHandle while disk_idx.as(u64)
                 >= image.section(.term_section).entry_count;
             let header = image.header.*;
             let identity = header.package_merkle;
             var key = identity.bytes;
             result.ref.bytes.extend_from_slice(key.as_slice());
-            result.word(id.local_idx());
+            result.word(disk_idx);
         }
 
         for i in 0usize..self.decls.len() {
@@ -470,7 +472,10 @@ fn mapped_lane(
         if i < terms {
             return error FlimgErr.InvalidHandle while index < 64u32
                 or index.as(u64) >= target.section(.term_section).entry_count;
-            let id? = TermId.pack(target.lane.*, index) else { return error FlimgErr.InvalidHandle; }
+            let raw? = target.term_base.*.checked_add(index - 64u32) else {
+                return error FlimgErr.InvalidHandle;
+            }
+            let id? = TermId.from_raw(raw) else { return error FlimgErr.InvalidHandle; }
             imports.push(id);
         } else {
             return error FlimgErr.InvalidHandle while index.as(u64)
@@ -483,7 +488,7 @@ fn mapped_lane(
     let d = image.section(.term_section);
     let n = d.entry_count.as(usize);
     let size = d.byte_len.as(usize);
-    return error FlimgErr.InvalidTerm while n < 64usize or n > 16_777_216usize;
+    return error FlimgErr.InvalidTerm while n < 64usize or n > 0x8000_0000usize;
 
     let extra = (n + 3usize) / 4usize * 4usize + 16usize * n;
     return error FlimgErr.InvalidTerm while size < extra or (size - extra) % 4usize != 0usize;
@@ -513,6 +518,18 @@ fn mapped_lane(
     }
 }
 
+fn decode_term_in(
+    pool: *SemanticPool<.A = A, .allocator = a>,
+    image_idx: u32,
+    raw: u32,
+) -> !FlimgErr TermId where A :- Allocator, quote a: lift *A {
+    pool.try_mapped_term_in(image_idx, raw)! {
+        .ChunkChecksumMismatch => return error FlimgErr.ChunkChecksumMismatch,
+        .InvalidLane or .InvalidReference => return error FlimgErr.InvalidHandle,
+        _ => return error FlimgErr.InvalidTerm,
+    }
+}
+
 fn decode_term(
     pool: *SemanticPool<.A = A, .allocator = a>,
     lane: u8,
@@ -525,7 +542,7 @@ fn decode_term(
     }
 }
 
--- FLIM4 term-section tail. The first 16 control bytes are mirrored so
+-- FLIM5 term-section tail. The first 16 control bytes are mirrored so
 -- any group can be probed without an unaligned typed pointer or overrun.
 struct TermTable {
     ctrl: Vec<u8>,

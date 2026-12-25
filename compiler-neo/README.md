@@ -20,9 +20,9 @@ Layer 1 — 无损前端（编译器 / fmt / lsp / manifest 共用）
   hir (luna_hir)           -> base, lex, syntax, resolve (单文件 FileHir + 13 TakeView + Stage-5 双 Hash)
 
 Layer 2 — FCU 终态中端（零 nir::Package，对齐 docs/compilation/fcu-architecture/00..04）
-  pool (luna_pool)             -> base             (8+24 SemanticPool + TypeRef{core,env} + TermView + InferenceArena)
+  pool (luna_pool)             -> base             (1+31 分页 SemanticPool + 16K 分块 Slab + TypeRef{core,env} + TermView + InferenceArena)
   body_ir (luna_body_ir)       -> base, pool       (扁平 SoA BodyIr + 懒 TypeRefColumn + Witness 槽 + BodyIrBudget)
-  fcu (luna_fcu)               -> base, hir, pool, body_ir (24 AnalUnit + Linear InFlightGuard + 96B FnVerificationSummary + .flimg v4)
+  fcu (luna_fcu)               -> base, hir, pool, body_ir (24 AnalUnit + Linear InFlightGuard + 96B FnVerificationSummary + .flimg v5)
   resolution (luna_resolution) -> base, pool, body_ir, fcu (唯一权威 TraitSolver + ImplOverlay + PtcSolver)
   comptime (luna_comptime)     -> base, pool, body_ir, fcu, resolution (64-bit ComptimeVal + ComptimeArena + 无指针 Slots + 32-bit Bc + 效应回调)
   elab (luna_elab)             -> base, hir, pool, body_ir, fcu, resolution, comptime (direct_passing + await_fact/BoundedStackPool + probe_candidate + Linear TrialTx)
@@ -39,9 +39,13 @@ Layer 4 — 统一请求引擎与单二进制入口
 
 ## ID 与磁盘编码
 
-`TermId` 保留 8 位通道和 24 位索引。通道 0 的前 64 项是预驻留项，通道 0–127
-可写，128–254 只读，255 未编码。`DiskHandle` 的最高位区分本地项和导入项，
-其余 31 位保存索引。密集 ID 只接收最高位为零的值，越界时受检构造器返回空值。
+`TermId` 采用 **1+31 分页虚拟地址空间**（保持 4 字节零开销 `?TermId` niche 与 8 字节 `TypeRef`）：
+- `0..64`（`0x0000_0000..0x0000_0040`）：全局预驻留常量与高频基元（O(1) 零访存识别）；
+- `64..2^31`（`0x0000_0040..0x8000_0000`）：本地可写 16K 分块无锁 Slab 空间（最多 131,072 块、21.4 亿项，每块拥有独立 `extra` 缓冲，2 层无锁目录 O(1) 读取）；
+- `2^31..2^32-1`（`0x8000_0000..0xFFFF_FFFF`）：只读 `mmap` `.flimg` 连续虚拟挂载空间（21.4 亿项，跨无限数量上游镜像共享，64K 粗粒度目录 O(1) 定位，结构前缀入统一分片表 O(1) 去重，锚定项按单调 `decl_base..decl_end` 二分单镜像探测）；
+- `0xFFFF_FFFF`：未编码空值 niche。
+
+`.flimg` v5 同步将单镜像项上限放宽至 `2^31`（与 31 位 `DiskHandle` 同宽），并将 `DeclTable` 记录的 ABI/内建符号索引从 `flags` 高 26 位独立为专用 31 位字段（84 字节步长）。`DiskHandle` 的最高位区分本地项和导入项，其余 31 位保存索引。密集 ID 只接收最高位为零的值，越界时受检构造器返回空值。
 
 操作码在磁盘边界通过 `try_from` 校验，枚举值通过 `code()` 写回。类型、值、
 错误行和效应行仍由语义池检查所属域。构建时需要支持离散枚举及单字段包装的

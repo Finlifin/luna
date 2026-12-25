@@ -25,8 +25,11 @@ pub struct ReadonlyLane {
     extra: usize,
     extra_count: usize,
     imports: Vec<TermId>,
+    term_base: u32 = 0u32,
+    term_end: u32 = 0u32,
     decl_base: u32,
     decl_count: usize,
+    decl_end: u32,
     decl_imports: Vec<DeclId>,
     import_slots: HashMap<u32, u32>,
     symbol_remap: Vec<SymId>,
@@ -107,7 +110,7 @@ impl ReadonlyLane {
         .symbol_remap: Vec<SymId> = Vec<SymId>.new(),
     ) -> !PoolErr Self {
         return error PoolErr.InvalidMapping while count < 64usize
-            or count > 16_777_216usize
+            or count > 0x8000_0000usize
             or extra_count > u32.MAX.as(usize);
         let data = (count + 3usize) / 4usize * 4usize;
         let len = data + count * 4usize;
@@ -155,6 +158,7 @@ impl ReadonlyLane {
             }
         }
 
+        let decl_end = decl_base.saturating_add(decl_count.min(u32.MAX.as(usize)).as(u32));
         var lane = Self {
             valid_rows: valid_rows,
             valid_slots: valid_slots,
@@ -172,6 +176,7 @@ impl ReadonlyLane {
             imports: imports,
             decl_base: decl_base,
             decl_count: decl_count,
+            decl_end: decl_end,
             decl_imports: decl_imports,
             import_slots: import_slots,
             symbol_remap: symbol_remap,
@@ -227,6 +232,16 @@ impl ReadonlyLane {
     }
 
     pub fn term_count(*self) -> usize = self.count.*;
+
+    ^attrs.compilation.inline_always
+    fn live_term_raw(*self, disk: u32) -> u32 = self.term_base.* + (disk - 64u32);
+
+    ^attrs.compilation.inline_always
+    fn disk_index_of(*self, id: TermId) -> ?usize {
+        let raw = id.raw_u32();
+        return null while raw < self.term_base.* or raw >= self.term_end.*;
+        (raw - self.term_base.* + 64u32).as(usize)
+    }
 
     fn checked_word(*self, offset: usize) -> !PoolErr u32 {
         let view = self.bytes.checked(offset, 4usize)!;
@@ -333,7 +348,7 @@ impl ReadonlyLane {
             and (roles.next_op != n or roles.second != ops);
     }
 
-    fn remap(*self, lane: u8, word: u32) -> u32 {
+    fn remap(*self, word: u32) -> u32 {
         return word while word < 64u32;
         if word < self.structural_end.* {
             if self.structural_remap.get((word - 64u32).as(usize)) is alias? do {
@@ -341,7 +356,7 @@ impl ReadonlyLane {
             }
         }
         DiskHandle.from_u32(word) match {
-            .local { index } => TermId.pack(lane, index.as(u32)).unwrap().raw_u32(),
+            .local { index } => self.live_term_raw(index.as(u32)),
             .imported { index } => self.imports.get(index.as(usize)).unwrap().raw_u32(),
         }
     }
@@ -366,16 +381,17 @@ impl ReadonlyLane {
         ExtraSlice { start: self.ready_word(self.data.* + i * 4usize), len: n }
     }
 
-    fn relocate_data(*self, lane: u8, tag: RawTermTag, raw: u32) -> u32 {
-        return self.remap(lane, raw) while data_is_term(tag);
+    fn ready_len(*self, i: usize) -> usize = self.ready_word(self.len.* + i * 4usize).as(usize);
+
+    fn relocate_data(*self, tag: RawTermTag, raw: u32) -> u32 {
+        return self.remap(raw) while data_is_term(tag);
         return self.decl(raw).unwrap() while data_is_decl(tag);
         return self.symbol(raw).unwrap().raw_u32() while data_is_symbol(tag);
         raw
     }
 
-    fn ready_data(*self, id: TermId) -> u32 {
-        let i = id.local_idx().as(usize);
-        self.relocate_data(id.lane(), self.ready_tag(i), self.ready_word(self.data.* + i * 4usize))
+    fn ready_data(*self, disk_idx: usize) -> u32 {
+        self.relocate_data(self.ready_tag(disk_idx), self.ready_word(self.data.* + disk_idx * 4usize))
     }
 
     -- Probe hashes use disk identities, while semantic lookups relocate
@@ -389,49 +405,52 @@ impl ReadonlyLane {
         }
     }
 
-    fn lookup(*self, id: TermId) -> ?Info {
-        let i = id.local_idx().as(usize);
+    fn lookup_disk(*self, i: usize) -> ?Info {
         return null while i < 64usize or i >= self.count.*;
         var row = self.ready_disk_row(i);
-        row.data = self.relocate_data(id.lane(), row.tag, row.data);
+        row.data = self.relocate_data(row.tag, row.data);
         row
     }
 
-    fn read(*self, id: TermId, row: Info, i: usize, kind: Word) -> ?u32 {
-        return null while i >= row.len.as(usize);
-        let raw = self.ready_word(self.extra.* + 4usize * (row.data.as(usize) + i));
-        self.relocate_word(id.lane(), raw, kind)
+    fn lookup(*self, id: TermId) -> ?Info {
+        let i = self.disk_index_of(id)?;
+        self.lookup_disk(i)
     }
 
-    fn relocate_word(*self, lane: u8, w: u32, kind: Word) -> u32 {
+    fn read(*self, row: Info, i: usize, kind: Word) -> ?u32 {
+        return null while i >= row.len.as(usize);
+        let raw = self.ready_word(self.extra.* + 4usize * (row.data.as(usize) + i));
+        self.relocate_word(raw, kind)
+    }
+
+    fn relocate_word(*self, w: u32, kind: Word) -> u32 {
         kind match {
-            .term => self.remap(lane, w),
+            .term => self.remap(w),
             .decl => self.decl(w).unwrap(),
             .symbol => self.symbol(w).unwrap().raw_u32(),
             .scalar => w,
         }
     }
 
-    fn candidate(*self, lane: u8, i: u32, tag: RawTermTag, data: u32, words: Slice<u32>) -> ?TermId {
-        let id = TermId.pack(lane, i).unwrap();
-        let r = self.lookup(id).unwrap();
+    fn candidate(*self, i: u32, tag: RawTermTag, data: u32, words: Slice<u32>) -> ?TermId {
+        let r = self.lookup_disk(i.as(usize)).unwrap();
         return null while r.tag != tag or r.len.as(usize) != words.len();
         return null while words.is_empty() and r.data != data;
         var fields = Roles { tag: tag }
         for j in 0usize..words.len() {
             let w = words[j].*;
             let kind = fields.step(j, w);
-            return null while self.read(id, r, j, kind) != w;
+            return null while self.read(r, j, kind) != w;
         }
-        TermId.from_raw(self.remap(lane, i))
+        TermId.from_raw(self.remap(i))
     }
 
-    fn find(*self, lane: u8, tag: RawTermTag, data: u32, words: Slice<u32>) -> !PoolErr ?TermId {
-        return self.probe(lane, tag, data, words) while self.capacity.* != 0usize;
+    fn find(*self, tag: RawTermTag, data: u32, words: Slice<u32>) -> !PoolErr ?TermId {
+        return self.probe(tag, data, words) while self.capacity.* != 0usize;
 
         -- Raw in-memory lane providers may omit the on-disk index.
         for i in 64usize..self.count.* {
-            if self.candidate(lane, i.as(u32), tag, data, words) is id? do {
+            if self.candidate(i.as(u32), tag, data, words) is id? do {
                 return id;
             }
         }

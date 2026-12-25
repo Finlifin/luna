@@ -69,13 +69,13 @@ fn compute_signature(
             Observation.new(.src_header_hash, key.id.as(u64), Digest128.hash_str("fn(Frame) -> Frame")),
         );
 
-    let local = PoolLocal.new(current.tid.*).unwrap();
+    var local = PoolLocal.new();
     fcu.emit_diagnostic(diag_codes.E2902, span, "checked signature");
     let empty = Vec<u32>.new();
     let frame =
-        fcu.pool.intern(RawTermTag.nominal_nullary, decl.raw_u32(), empty.as_slice(), .local = local);
+        fcu.pool.intern(RawTermTag.nominal_nullary, decl.raw_u32(), empty.as_slice(), .local = local.ref);
     let words = [frame.raw_u32(), 1u32, frame.raw_u32(), 0u32];
-    let signature = fcu.pool.intern(RawTermTag.function, 0u32, words.as_slice(), .local = local);
+    let signature = fcu.pool.intern(RawTermTag.function, 0u32, words.as_slice(), .local = local.ref);
 
     std
         .panic
@@ -309,7 +309,9 @@ fn consume(path: str, key: Digest256, stable: Digest128, summary_hash: Digest128
 
     let frame = consumer.signature(record)!.unwrap().term();
     let signature = consumer.signature(member)!.unwrap().term();
-    std.panic.assert_eq(frame.lane(), 128u8);
+    std.panic.assert(frame.is_mounted());
+    let (frame_img, _) = consumer.ref.pool.locate_mounted_term(frame).unwrap();
+    std.panic.assert_eq(frame_img, 0u32);
     std.panic.assert_eq(consumer.ref.pool.extra_word(signature, 0usize).unwrap(), frame.raw_u32());
 
     let ty = TypeRef.pure_core(frame);
@@ -516,8 +518,12 @@ fn check_chain(
     let owner = b.lookup_export(0u32, "Batch")!.unwrap();
     let frame = fc.signature(record)!.unwrap().term();
     let batch = fc.signature(owner)!.unwrap().term();
-    std.panic.assert_eq(frame.lane(), 129u8);
-    std.panic.assert_eq(batch.lane(), 130u8);
+    std.panic.assert(frame.is_mounted());
+    std.panic.assert(batch.is_mounted());
+    let (frame_img, _) = fc.ref.pool.locate_mounted_term(frame).unwrap();
+    let (batch_img, _) = fc.ref.pool.locate_mounted_term(batch).unwrap();
+    std.panic.assert_eq(frame_img, 1u32);
+    std.panic.assert_eq(batch_img, 2u32);
     std.panic.assert_eq(fc.ref.pool.data_of(batch), owner.raw_u32());
     std.panic.assert_eq(fc.impl_bucket_for(130u8, iface, batch)!.len, 1u32);
     std.panic.assert_eq(fc.impl_bucket_for(130u8, iface, frame)!.len, 0u32);

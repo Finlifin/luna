@@ -1,12 +1,12 @@
 {-
-    `luna_pool.term_ids` — 8+24 通道编码 `TermId`、两层 `TypeRef { core, env }` 与全 72 种 `RawTermTag`。
+    `luna_pool.term_ids` — 1+31 分页虚拟地址空间 `TermId`、两层 `TypeRef { core, env }` 与全 72 种 `RawTermTag`。
 
     核心不变量（严格对齐 `docs/compilation/fcu-architecture/01-semantic-pool.md` 与 `AGENTS.md` §5）：
-    - `TermId(u32)` 布局：`[lane: 8 | local_idx: 24]`
-      * `lane 0, idx 0..64`：全局预驻留原语与热点常量（O(1) 零访存识别）；
-      * `lane 0..=127`：主线程与工作线程局部 `PoolLocal`（每通道独立读写锁）；
-      * `lane 128..=254`：只读 `mmap` `.flimg` 上游镜像通道；
-      * `lane 255`：未编码前缀，供可选布局使用。
+    - `TermId(u32)` 1+31 布局（保持 4 字节零开销 `?TermId` niche）：
+      * `0x0000_0000..0x0000_0040`（`0..64`）：全局预驻留原语与热点常量（O(1) 零访存识别）；
+      * `0x0000_0040..0x8000_0000`（`64..2^31`）：本地可写 16K 分块 Slab 空间（21.4 亿项，与 31 位 `DiskHandle` 同宽）；
+      * `0x8000_0000..0xFFFF_FFFF`（`2^31..2^32-1`）：只读 `mmap` `.flimg` 连续虚拟挂载空间（21.4 亿项，跨无限数量上游镜像共享）；
+      * `0xFFFF_FFFF`：未编码空值 niche，供 `?TermId` 零额外体积使用。
     - `SemanticPool` 中**不存在 `Meta` 标签**：类型层面静态保证活动推断变量绝不泄露进全局池。
     - 严禁为 `Tuple` 或 `meta.List<Type>` 设专用标签：二者一律走通用 `NORMAL_FORM_TYPE`（15）
       与 `VAL_NOMINAL`（60），且范式头永不展开（`Identity<T> != T`）。
@@ -79,9 +79,11 @@ pub enum TermId {
     ty_opt_u8 = 54,
     reserved: 55..64,
 
-    -- The payload is the entire encoded address, including the lane.
+    -- Local writable 16K-chunked virtual space (64..2^31) and mounted
+    -- readonly virtual space (2^31..2^32-1). 0xFFFF_FFFF stays unencoded
+    -- as the null niche for `?TermId`.
     local: 64..0x8000_0000,
-    mmap: 0x8000_0000..0xFF00_0000,
+    mounted: 0x8000_0000..0xFFFF_FFFF,
 }
 
 impl Clone for TermId {
@@ -123,22 +125,12 @@ unsafe impl Sync for TermId {}
 
 impl TermId {
     pub const PREINTERNED_COUNT: u32 = 64u32;
-    pub const FIRST_MMAP_LANE: u8 = 128u8;
-    pub const SENTINEL_LANE: u8 = 255u8;
-
-    pub pure fn pack(lane: u8, local_idx: u32) -> ?Self {
-        return null while local_idx > 0x00FF_FFFFu32;
-        Self.try_from((lane'bitvec ++ local_idx'bitvec[0..24]).as(u32))
-    }
+    pub const LOCAL_SPACE_LIMIT: u32 = 0x8000_0000u32;
+    pub const MOUNTED_SPACE_BASE: u32 = 0x8000_0000u32;
+    pub const MOUNTED_SPACE_LIMIT: u32 = 0xFFFF_FFFFu32;
 
     ^attrs.compilation.inline_always
     pub pure fn from_raw(bits: u32) -> ?Self = Self.try_from(bits);
-
-    ^attrs.compilation.inline_always
-    pub pure fn lane(self) -> u8 = self'bitvec[24..32].as(u8);
-
-    ^attrs.compilation.inline_always
-    pub pure fn local_idx(self) -> u32 = self'bitvec[0..24].as(u32);
 
     ^attrs.compilation.inline_always
     pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
@@ -147,7 +139,13 @@ impl TermId {
     pub pure fn is_preinterned(self) -> bool = self'bitvec.as(u32) < 64u32;
 
     ^attrs.compilation.inline_always
-    pub pure fn is_mmap_lane(self) -> bool = self'bitvec.as(u32) >= 0x8000_0000u32;
+    pub pure fn is_local(self) -> bool {
+        let bits = self'bitvec.as(u32);
+        bits >= 64u32 and bits < 0x8000_0000u32
+    }
+
+    ^attrs.compilation.inline_always
+    pub pure fn is_mounted(self) -> bool = self'bitvec.as(u32) >= 0x8000_0000u32;
 }
 
 ^attrs.layout.base_type(u32)

@@ -1,15 +1,17 @@
 {-
-    DeclTable contains 20-word local records followed by field TermIds,
-    associated DeclIds and u64 layout offsets. All references are disk
-    handles except image-local symbol and module indices. The cold source
-    record carries header and body digests independently.
+    DeclTable contains 21-word local records followed by field TermIds,
+    associated DeclIds and u64 layout offsets. Word 20 carries the full
+    31-bit ABI or builtin-callable disk symbol index (u32.MAX when absent).
+    All references are disk handles except image-local symbol and module
+    indices. The cold source record carries header and body digests
+    independently.
 -}
 use decl_columns.DeclColumns;
 use decl_table.DeclMeta;
 use flimg.FlimgErr;
 use flimg_reader.{MappedFlimg, uint}
 use flimg_swiss.{Swiss, export_hash}
-use flimg_terms.{TermPlan, decode_term}
+use flimg_terms.{TermPlan, decode_term_in}
 use flimg_writer.Section;
 use luna_base.{DeclId, Digest128, ExtraSlice, StringPool, SymId}
 use luna_pool.{NicheKind, NominalKind, SemanticPool, TermId, TypeLayout}
@@ -18,7 +20,7 @@ use std.mem.Allocator;
 use std.prelude.*;
 use std.sync.OnceLock;
 
-const STRIDE: usize = 80usize;
+const STRIDE: usize = 84usize;
 
 -- Two term handles precede the ordinary variant slice for this role.
 -- Older readers reject the unknown role instead of adding a second tag.
@@ -54,12 +56,18 @@ const SPEC_DECL: u32 = 65536u32;
 -- Preserve the source constructor independently of its storage layout.
 const STRUCT_DECL: u32 = 131072u32;
 
-fn check_roles(attributes: u32, flags: u32, fields: u32) -> !FlimgErr void {
+fn check_roles(attributes: u32, flags: u32, abi_sym: u32, fields: u32) -> !FlimgErr void {
     return error FlimgErr.InvalidRecord while attributes >= 2u32 * STRUCT_DECL;
+    return error FlimgErr.InvalidRecord while flags >= 64u32;
+    return error FlimgErr.InvalidRecord while abi_sym != u32.MAX and abi_sym >= 0x8000_0000u32;
+    let has_sym = abi_sym != u32.MAX;
+    let op = flags'bitvec[3..6].as(u8);
+    return error FlimgErr.InvalidRecord while op == 7u8 and not has_sym;
     let is_spec = attributes % STRUCT_DECL >= SPEC_DECL;
     if attributes >= STRUCT_DECL {
         let storage = attributes % PUBLIC_MEMBER;
-        return error FlimgErr.InvalidRecord while is_spec or storage >= C_VARIADIC
+        return error FlimgErr.InvalidRecord while is_spec
+            or storage >= C_VARIADIC
             or storage % PACKAGE_SOURCE == role(.enumeration)
             or storage % PACKAGE_SOURCE == ENCODED_ENUM;
     }
@@ -79,21 +87,22 @@ fn check_roles(attributes: u32, flags: u32, fields: u32) -> !FlimgErr void {
         let other = base % STATIC_STORAGE;
         return error FlimgErr.InvalidRecord while not has_static
             or (other != 0u32 and other != PACKAGE_SOURCE)
-            or flags % 64u32 > 1u32
+            or flags > 1u32
             or fields != 0u32;
     } else if base >= MODULE {
         -- A module may carry package provenance, but never a storage
-        -- role, an operation ABI or any runtime fields.
+        -- role, an operation ABI, a symbol payload or any runtime fields.
         let other = base % MODULE;
         return error FlimgErr.InvalidRecord while (other != 0u32 and other != PACKAGE_SOURCE)
             or flags > 1u32
+            or has_sym
             or fields != 0u32;
     } else if base >= INTRINSIC_ENUM {
         return error FlimgErr.InvalidRecord while (base % PACKAGE_SOURCE != role(.enumeration)
             and base % PACKAGE_SOURCE != ENCODED_ENUM)
             or base % INTRINSIC_ENUM >= C_VARIADIC;
     } else {
-        return error FlimgErr.InvalidRecord while base >= C_VARIADIC and flags < 64u32;
+        return error FlimgErr.InvalidRecord while base >= C_VARIADIC and not has_sym;
     }
 }
 
@@ -190,6 +199,7 @@ fn append_outcomes(table: *DeclColumns, out: *Section, plan: *TermPlan, applied:
             let span? = contract_span(table, i, applied, projections) else { continue; }
             for j in 0usize..span.len_usize() {
                 let word = table.contract_extra.get(span.start_usize() + j).unwrap();
+
                 -- Each projection is (fact index, member, interface).
                 out.word(if projections and j % 3usize != 0usize { plan.decl(word)! } else { word });
             }
@@ -259,10 +269,9 @@ fn declarations(
             flags += 7u32 * 8u32;
             payload = binding;
         }
-        if payload is sym? do {
-            let ix = plan.symbol(sym.raw_u32())!;
-            return error FlimgErr.ImageTooLarge while ix >= u32.MAX / 64u32;
-            flags += (ix + 1u32) * 64u32;
+        let abi_sym = payload match {
+            sym? => plan.symbol(sym.raw_u32())!,
+            null => u32.MAX,
         }
 
         out.word(flags);
@@ -330,7 +339,7 @@ fn declarations(
         if row.is_struct {
             kind += STRUCT_DECL;
         }
-        check_roles(kind, flags, row.fields.len)!;
+        check_roles(kind, flags, abi_sym, row.fields.len)!;
         out.word(kind);
         out.word(fields);
         fields += row.fields.len;
@@ -357,6 +366,7 @@ fn declarations(
         out.word(field_end);
         out.word(assoc_end);
         out.word(offset_end);
+        out.word(abi_sym);
     }
 
     for i in 0usize..table.len() {
@@ -566,13 +576,14 @@ impl:decl_access MappedFlimg {
         let vector = attributes % PACKAGE_SOURCE == role(.vector);
         return error FlimgErr.InvalidRecord while vector != (index + 1u32 == self.vector_binding.*)
             or (vector and col(v, 6usize) != 0u32);
-        check_roles(attributes, col(v, 2usize), col(v, 6usize))!;
+        check_roles(attributes, col(v, 2usize), col(v, 20usize), col(v, 6usize))!;
         let end =
             d.entry_count * STRIDE.as(u64)
                 + 4u64 * col(v, 18usize).as(u64)
                 + 8u64 * col(v, 19usize).as(u64);
         let minimum = end + 4u64 + d.entry_count * 8u64;
         return error FlimgErr.InvalidRecord while minimum > d.byte_len or col(v, 17usize) > col(v, 18usize);
+
         -- All tail counts are determined by the same nonzero end
         -- within this image. A row with a different end must validate it.
         return v while self.checked_decl_tail.load(.acquire) == end;
@@ -676,9 +687,13 @@ impl:decl_access MappedFlimg {
             let off = 3usize * k;
             let fact_idx = col(data, off);
             let member =
-                pool.mapped_decl(self.lane.*, col(data, off + 1usize)).ok_or(FlimgErr.InvalidHandle)!;
+                pool
+                    .mapped_decl_in(self.image_idx.*, col(data, off + 1usize))
+                    .ok_or(FlimgErr.InvalidHandle)!;
             let iface =
-                pool.mapped_decl(self.lane.*, col(data, off + 2usize)).ok_or(FlimgErr.InvalidHandle)!;
+                pool
+                    .mapped_decl_in(self.image_idx.*, col(data, off + 2usize))
+                    .ok_or(FlimgErr.InvalidHandle)!;
             result.push(fact_idx);
             result.push(member.raw_u32());
             result.push(iface.raw_u32());
@@ -710,7 +725,7 @@ impl:decl_access MappedFlimg {
                     range.len_usize() * 4usize,
                 )!;
         for k in 0usize..range.len_usize() {
-            result.push(decode_term(pool, self.lane.*, col(data, k))!);
+            result.push(decode_term_in(pool, self.image_idx.*, col(data, k))!);
         }
         result
     }
@@ -724,7 +739,7 @@ impl:decl_access MappedFlimg {
         let direct_start = self.direct_view_base(v)!;
         let raw = self.word(.decl_table, direct_start + 4usize * index.as(usize))!;
         return null while raw == u32.MAX;
-        decode_term(pool, self.lane.*, raw)!
+        decode_term_in(pool, self.image_idx.*, raw)!
     }
 
     pub fn effect_members(
@@ -754,7 +769,9 @@ impl:decl_access MappedFlimg {
             let off = 2usize * k;
             let fact_idx = col(data, off);
             let member =
-                pool.mapped_decl(self.lane.*, col(data, off + 1usize)).ok_or(FlimgErr.InvalidHandle)!;
+                pool
+                    .mapped_decl_in(self.image_idx.*, col(data, off + 1usize))
+                    .ok_or(FlimgErr.InvalidHandle)!;
             result.push(fact_idx);
             result.push(member.raw_u32());
         }
@@ -777,22 +794,28 @@ impl:decl_access MappedFlimg {
         let page = index.as(usize) / PAGE_ROWS;
         if self.header_owner.* == pool.session_id() {
             let block = self.header_pages.get_ref(page).ok_or(FlimgErr.InvalidHandle)!;
+
             -- Pages and their immutable values live as long as the image.
             let cells = unsafe {
-                block.get_or_init(|| {
-                    var rows = Vec<OnceLock<DecodedHeader>>.with_capacity(PAGE_ROWS);
-                    for _ in 0usize..PAGE_ROWS {
-                        rows.push(OnceLock<DecodedHeader>.new());
-                    }
-                    rows
-                })
+                block
+                    .get_or_init(
+                        || {
+                            var rows = Vec<OnceLock<DecodedHeader>>.with_capacity(PAGE_ROWS);
+                            for _ in 0usize..PAGE_ROWS {
+                                rows.push(OnceLock<DecodedHeader>.new());
+                            }
+                            rows
+                        },
+                    )
             }
             let cell = cells.get_ref(index.as(usize) % PAGE_ROWS).unwrap();
             if cell.get_copy() is hit? do {
                 return hit;
             }
             let row = self.decode_header(pool, index)!;
-            cell.set(row)! { _ => {}, }
+            cell.set(row)! {
+                _ => {},
+            }
             return row;
         }
         self.decode_header(pool, index)
@@ -805,12 +828,13 @@ impl:decl_access MappedFlimg {
     ) -> !FlimgErr DecodedHeader where A :- Allocator, quote a: lift *A {
         let v = self.decl_view(index)!;
         let flags = col(v, 2usize);
+        let abi_word = col(v, 20usize);
         var abi: ?SymId = null;
         let op = flags'bitvec[3..6].as(u8);
-        return error FlimgErr.InvalidRecord while op == 7u8 and flags < 64u32;
+        return error FlimgErr.InvalidRecord while op == 7u8 and abi_word == u32.MAX;
 
-        if flags >= 64u32 {
-            abi = pool.mapped_symbol(self.lane.*, flags / 64u32 - 1u32).ok_or(FlimgErr.InvalidHandle)!;
+        if abi_word != u32.MAX {
+            abi = pool.mapped_symbol_in(self.image_idx.*, abi_word).ok_or(FlimgErr.InvalidHandle)!;
         }
 
         let code = col(v, 4usize) % PACKAGE_SOURCE;
@@ -821,8 +845,8 @@ impl:decl_access MappedFlimg {
             let start =
                 self.section(.decl_table).entry_count.as(usize) * STRIDE
                     + (fields.start - REPR_WORDS).as(usize) * 4usize;
-            let base = decode_term(pool, self.lane.*, self.word(.decl_table, start)!)!;
-            let bits = decode_term(pool, self.lane.*, self.word(.decl_table, start + 4usize)!)!;
+            let base = decode_term_in(pool, self.image_idx.*, self.word(.decl_table, start)!)!;
+            let bits = decode_term_in(pool, self.image_idx.*, self.word(.decl_table, start + 4usize)!)!;
             encoding = luna_pool.EnumRepr.checked(pool, base, bits, fields.len_usize());
             return error FlimgErr.InvalidRecord while encoding.is_none();
         }
@@ -845,7 +869,7 @@ impl:decl_access MappedFlimg {
         let public_member = without_spec >= PUBLIC_MEMBER;
         let attrs = without_spec % PUBLIC_MEMBER;
         let meta = DeclMeta {
-            name: pool.mapped_symbol(self.lane.*, col(v, 0usize)).ok_or(FlimgErr.InvalidHandle)!,
+            name: pool.mapped_symbol_in(self.image_idx.*, col(v, 0usize)).ok_or(FlimgErr.InvalidHandle)!,
             module: col(v, 1usize),
             exported: flags % 2u32 == 1u32,
             transparent: flags % 4u32 >= 2u32,
@@ -879,7 +903,7 @@ impl:decl_access MappedFlimg {
     ) -> !FlimgErr ?luna_pool.FrozenConstant where A :- Allocator, quote a: lift *A {
         let raw = col(self.decl_view(index)!, 9usize);
         return null while raw == u32.MAX;
-        let term = decode_term(pool, self.lane.*, raw)!;
+        let term = decode_term_in(pool, self.image_idx.*, raw)!;
         let valid? = luna_pool.FrozenConstant.from_term(pool, term) else {
             return error FlimgErr.InvalidRecord;
         }
@@ -894,7 +918,7 @@ impl:decl_access MappedFlimg {
         let v = self.decl_view(index)!;
         let raw = col(v, 3usize);
         return null while raw == u32.MAX;
-        let term = decode_term(pool, self.lane.*, raw)!;
+        let term = decode_term_in(pool, self.image_idx.*, raw)!;
         let valid? = luna_pool.TypeId.from_term(pool, term) else { return error FlimgErr.InvalidRecord; }
         valid
     }
@@ -909,7 +933,7 @@ impl:decl_access MappedFlimg {
         return error FlimgErr.InvalidHandle while i >= r.len_usize();
         let start = self.section(.decl_table).entry_count.as(usize) * STRIDE;
         let raw = self.word(.decl_table, start + (r.start_usize() + i) * 4usize)!;
-        decode_term(pool, self.lane.*, raw)
+        decode_term_in(pool, self.image_idx.*, raw)
     }
 
     pub fn associated(
@@ -922,9 +946,10 @@ impl:decl_access MappedFlimg {
         let r = header.meta.associated;
         return error FlimgErr.InvalidHandle while i >= r.len_usize();
         let start =
-            self.section(.decl_table).entry_count.as(usize) * STRIDE + header.field_words.as(usize) * 4usize;
+            self.section(.decl_table).entry_count.as(usize) * STRIDE
+                + header.field_words.as(usize) * 4usize;
         let raw = self.word(.decl_table, start + (r.start_usize() + i) * 4usize)!;
-        pool.mapped_decl(self.lane.*, raw).ok_or(FlimgErr.InvalidHandle)
+        pool.mapped_decl_in(self.image_idx.*, raw).ok_or(FlimgErr.InvalidHandle)
     }
 
     pub fn layout(*self, index: u32) -> !FlimgErr ?TypeLayout {
@@ -1090,14 +1115,15 @@ test v4_keeps_layout_role_and_relocates_abi_names_without_changing_flags {
     std.fs.remove_file(path.as_str()).unwrap();
 }
 
-test module_predicate_preserves_v4_reserved_bit_checks {
-    check_roles(PACKAGE_SOURCE, 1u32, 0u32).unwrap();
-    check_roles(PUBLIC_MEMBER + PACKAGE_SOURCE, 0u32, 0u32).unwrap();
-    check_roles(SPEC_DECL + PACKAGE_SOURCE, 1u32, 0u32).unwrap();
-    check_roles(SPEC_DECL + PUBLIC_MEMBER + PACKAGE_SOURCE, 2u32, 0u32).unwrap();
-    check_roles(MODULE + PACKAGE_SOURCE, 1u32, 0u32).unwrap();
-    check_roles(STATIC_STORAGE + PACKAGE_SOURCE, 1u32, 0u32).unwrap();
-    check_roles(STATIC_STORAGE + MUTABLE_STATIC + UNINIT_STATIC, 65u32, 0u32).unwrap();
+test module_predicate_preserves_v5_reserved_bit_checks {
+    check_roles(PACKAGE_SOURCE, 1u32, u32.MAX, 0u32).unwrap();
+    check_roles(PUBLIC_MEMBER + PACKAGE_SOURCE, 0u32, u32.MAX, 0u32).unwrap();
+    check_roles(SPEC_DECL + PACKAGE_SOURCE, 1u32, u32.MAX, 0u32).unwrap();
+    check_roles(SPEC_DECL + PUBLIC_MEMBER + PACKAGE_SOURCE, 2u32, u32.MAX, 0u32).unwrap();
+    check_roles(MODULE + PACKAGE_SOURCE, 1u32, u32.MAX, 0u32).unwrap();
+    check_roles(STATIC_STORAGE + PACKAGE_SOURCE, 1u32, u32.MAX, 0u32).unwrap();
+    check_roles(STATIC_STORAGE + MUTABLE_STATIC + UNINIT_STATIC, 1u32, 70_000_000u32, 0u32).unwrap();
+    check_roles(C_VARIADIC, 1u32, 0x7FFF_FFFEu32, 0u32).unwrap();
     let invalid =
         [
             STRUCT_DECL * 2u32,
@@ -1123,17 +1149,27 @@ test module_predicate_preserves_v4_reserved_bit_checks {
             MODULE + INTRINSIC_ENUM,
         ];
     for i in 0usize..invalid.len() {
-        std.panic.assert(check_roles(invalid[i].*, 0u32, 0u32) matches error FlimgErr.InvalidRecord);
+        std
+            .panic
+            .assert(check_roles(invalid[i].*, 0u32, u32.MAX, 0u32) matches error FlimgErr.InvalidRecord);
     }
-    std.panic.assert(check_roles(SPEC_DECL, 0u32, 1u32) matches error FlimgErr.InvalidRecord);
+    std.panic.assert(check_roles(SPEC_DECL, 0u32, u32.MAX, 1u32) matches error FlimgErr.InvalidRecord);
     std
         .panic
-        .assert(check_roles(SPEC_DECL + PUBLIC_MEMBER, 1u32, 0u32) matches error FlimgErr.InvalidRecord);
-    std.panic.assert(check_roles(PUBLIC_MEMBER, 1u32, 0u32) matches error FlimgErr.InvalidRecord);
-    std.panic.assert(check_roles(MODULE, 0u32, 1u32) matches error FlimgErr.InvalidRecord);
-    std.panic.assert(check_roles(MODULE, 64u32, 0u32) matches error FlimgErr.InvalidRecord);
-    std.panic.assert(check_roles(STATIC_STORAGE, 0u32, 1u32) matches error FlimgErr.InvalidRecord);
-    std.panic.assert(check_roles(STATIC_STORAGE, 2u32, 0u32) matches error FlimgErr.InvalidRecord);
+        .assert(
+            check_roles(SPEC_DECL + PUBLIC_MEMBER, 1u32, u32.MAX, 0u32)
+                matches error FlimgErr.InvalidRecord,
+        );
+    std.panic.assert(check_roles(PUBLIC_MEMBER, 1u32, u32.MAX, 0u32) matches error FlimgErr.InvalidRecord);
+    std.panic.assert(check_roles(MODULE, 0u32, u32.MAX, 1u32) matches error FlimgErr.InvalidRecord);
+    std.panic.assert(check_roles(MODULE, 0u32, 1u32, 0u32) matches error FlimgErr.InvalidRecord);
+    std.panic.assert(check_roles(STATIC_STORAGE, 0u32, u32.MAX, 1u32) matches error FlimgErr.InvalidRecord);
+    std.panic.assert(check_roles(STATIC_STORAGE, 2u32, u32.MAX, 0u32) matches error FlimgErr.InvalidRecord);
+
+    -- High bits of flags (>= 64) and out-of-range abi_sym (>= 2^31) are rejected in v5.
+    std.panic.assert(check_roles(0u32, 64u32, u32.MAX, 0u32) matches error FlimgErr.InvalidRecord);
+    std.panic.assert(check_roles(0u32, 0u32, 0x8000_0000u32, 0u32) matches error FlimgErr.InvalidRecord);
+    std.panic.assert(check_roles(C_VARIADIC, 0u32, u32.MAX, 0u32) matches error FlimgErr.InvalidRecord);
 }
 
 test indexed_vector_is_unique_even_with_valid_image_checksums {
@@ -1149,9 +1185,15 @@ test indexed_vector_is_unique_even_with_valid_image_checksums {
     var decls = Section.new(.decl_table, 2usize);
     for row in 0usize..2usize {
         for col in 0usize..STRIDE / 4usize {
-            decls.word(if col == 4usize { role(.vector) } else { 0u32 });
+            let word = when {
+                col == 4usize => role(.vector),
+                col == 20usize => u32.MAX,
+                else => 0u32,
+            }
+            decls.word(word);
         }
     }
+
     -- Public and applied contracts each have words and projections,
     -- followed by the forwarded view column.
     for _ in 0usize..5usize {
@@ -1264,4 +1306,122 @@ test effect_views_roundtrip_and_relocate_across_nonzero_decl_base {
 
     std.fs.remove_file(prefix_path.as_str()).unwrap();
     std.fs.remove_file(target_path.as_str()).unwrap();
+}
+
+test v5_abi_and_builtin_symbol_roundtrip_above_26bit_cap {
+    let path = std.fmt.format("/tmp/luna-v5-sym31-{}.flimg", std.process.id());
+    let abi_hash = Digest128.hash_str("v5-sym31");
+    let high_abi_disk = 70_000_000u32;
+    let high_builtin_disk = 0x7FFF_FFFEu32;
+    let high_abi_live = SymId.new(70_000_001u32).unwrap();
+    let high_builtin_live = SymId.new(70_000_002u32).unwrap();
+
+    var source = fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let d_abi = source.ref.decls.add(.exported = true);
+    std.panic.assert(source.ref.decls.set_call_attributes(d_abi, high_abi_live, true));
+    std.panic.assert(source.ref.decls.set_c_variadic(d_abi));
+    let d_builtin = source.ref.decls.add();
+    std.panic.assert(source.ref.decls.set_builtin_callable(d_builtin, high_builtin_live));
+
+    let snapshot = source.ref.decls.storage.read();
+    let table = unsafe { snapshot.as_ptr() }
+    var plan = TermPlan.make(source.ref.pool, table.first_local()).unwrap();
+
+    -- Map the two live symbols to disk indices > 67,108,864 (old 26-bit ceiling).
+    let _ = plan.symbols.insert(high_abi_live.raw_u32(), high_abi_disk);
+    let _ = plan.symbols.insert(high_builtin_live.raw_u32(), high_builtin_disk);
+    let (_, decls) = declarations(table, plan, luna_base.PackageId.new(0u16).unwrap()).unwrap();
+
+    var archive = flimg_writer.Archive.new();
+    archive.add(Section.new(.import_table, 0usize)).unwrap();
+    archive.add(Section.new(.string_pool, 0usize)).unwrap();
+    archive.add(Section.new(.term_section, 0usize)).unwrap();
+    archive.add(decls).unwrap();
+    archive.add(Section.new(.export_swiss_table, 0usize)).unwrap();
+    archive.add(Section.new(.impl_swiss_table, 0usize)).unwrap();
+    archive.add(Section.new(.fn_summary_section, 0usize)).unwrap();
+    archive.add(Section.new(.dep_graph_csr, 0usize)).unwrap();
+    archive.add(Section.new(.body_index_and_ir, 0usize)).unwrap();
+    archive.add(Section.new(.cold_meta, 0usize)).unwrap();
+
+    var bytes = archive.finish(abi_hash).unwrap();
+    let image = image_tests.reopen(path.as_str(), bytes.ref, abi_hash).unwrap();
+    std.panic.assert_eq(image.header.format_version, flimg.FLIMG_FORMAT_VERSION);
+
+    -- Verify dedicated word 20 holds full 31-bit disk symbol indices while flags stays < 64.
+    let v0 = image.decl_view(0u32).unwrap();
+    std.panic.assert(col(v0, 2usize) < 64u32);
+    std.panic.assert_eq(col(v0, 20usize), high_abi_disk);
+    let v1 = image.decl_view(1u32).unwrap();
+    std.panic.assert(col(v1, 2usize) < 64u32);
+    std.panic.assert_eq(col(v1, 20usize), high_builtin_disk);
+
+    -- Also verify full decode_header round-trip with live SymId > 67,108,864
+    -- via a mounted ReadonlyLane symbol remap table.
+    var pool = SemanticPool.new();
+    var sym_remap = Vec<SymId>.new();
+    sym_remap.push(SymId.empty);
+    sym_remap.push(high_abi_live);
+    sym_remap.push(high_builtin_live);
+    let term_bytes = mmap_kit.Mapping.anonymous(64usize * 17usize + 100usize).unwrap();
+    let raw_data = term_bytes.writable().unwrap();
+    for i in 0usize..32usize {
+        raw_data[64usize * 17usize + i].* = 0x80u8;
+    }
+    let b64 = 64u32.to_le_bytes();
+    for i in 0usize..4usize {
+        raw_data[64usize * 17usize + 96usize + i].* = b64[i].*;
+    }
+    let ro =
+        luna_pool
+            .ReadonlyLane
+            .new(
+                term_bytes,
+                64usize,
+                0usize,
+                Vec<TermId>.new(),
+                .indexed_prefix = 64u32,
+                .symbol_remap = sym_remap,
+            )
+            .unwrap();
+    let handle = pool.mount_readonly_image(ro)! {
+        _ => std.panic.panic("mount v5 sym31"),
+    }
+
+    -- Re-encode with disk indices 1 and 2 mapped to live SymId(70_000_001 / 70_000_002).
+    var plan2 = TermPlan.make(source.ref.pool, table.first_local()).unwrap();
+    let _ = plan2.symbols.insert(high_abi_live.raw_u32(), 1u32);
+    let _ = plan2.symbols.insert(high_builtin_live.raw_u32(), 2u32);
+    let (_, decls2) = declarations(table, plan2, luna_base.PackageId.new(0u16).unwrap()).unwrap();
+    var archive2 = flimg_writer.Archive.new();
+    archive2.add(Section.new(.import_table, 0usize)).unwrap();
+    archive2.add(Section.new(.string_pool, 0usize)).unwrap();
+    archive2.add(Section.new(.term_section, 0usize)).unwrap();
+    archive2.add(decls2).unwrap();
+    archive2.add(Section.new(.export_swiss_table, 0usize)).unwrap();
+    archive2.add(Section.new(.impl_swiss_table, 0usize)).unwrap();
+    archive2.add(Section.new(.fn_summary_section, 0usize)).unwrap();
+    archive2.add(Section.new(.dep_graph_csr, 0usize)).unwrap();
+    archive2.add(Section.new(.body_index_and_ir, 0usize)).unwrap();
+    archive2.add(Section.new(.cold_meta, 0usize)).unwrap();
+    var bytes2 = archive2.finish(abi_hash).unwrap();
+    var image2 = image_tests.reopen(path.as_str(), bytes2.ref, abi_hash).unwrap();
+    image2.image_idx = handle.image_id;
+    let m0 = image2.metadata(pool.ref, 0u32).unwrap();
+    std.panic.assert_eq(m0.abi, high_abi_live);
+    std.panic.assert(m0.c_variadic and m0.exported and m0.comptime_phase);
+    let m1 = image2.metadata(pool.ref, 1u32).unwrap();
+    std.panic.assert_eq(m1.builtin_callable, high_builtin_live);
+    std.panic.assert(m1.abi.is_none());
+
+    -- Verify v4 format header is cleanly rejected with UnsupportedVersion.
+    bytes2[4usize].* = 4u8;
+    std
+        .panic
+        .assert(
+            image_tests.reopen(path.as_str(), bytes2.ref, abi_hash)
+                matches error FlimgErr.UnsupportedVersion,
+        );
+
+    std.fs.remove_file(path.as_str()).unwrap();
 }

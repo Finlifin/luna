@@ -73,12 +73,11 @@ pub struct OptDeclId(pub u32);
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct GlobalRuntimeId(pub u32);
 
-/// 指向某 lane（线程局部池或只读 mmap 镜像）中连续 `[u32]` 变长负载的句柄（8 bytes, Copy）。
+/// 指向所在 16K 分块（或只读 mmap 镜像）中连续 `[u32]` 变长负载的句柄（8 bytes, Copy）。
 #[repr(C)]
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ExtraSlice {
-    /// 与 TermId 相同的 `[lane: 8 | local_extra_offset: 24]` 编码；
-    /// 当 `len == 0` 时固定为 `0`。
+    /// 块内或镜像内相对 `u32` 偏移；当 `len == 0` 时固定为 `0`。
     pub start: u32,
     /// `u32` 元素个数。
     pub len: u32,
@@ -108,52 +107,31 @@ pub enum Sort {
 }
 ```
 
-### 2.2 运行时 32-bit 位编码：`8-bit Lane + 24-bit Local Index`
+### 2.2 运行时 32-bit 位编码：`1+31` 分页虚拟地址空间
 
-`TermId`、`SymId`、`RuntimeEnvId` 与 `ExtraSlice.start` 在进程内统一采用固定 **8-bit Lane（bits `31..24`）+ 24-bit Local Index（bits `23..0`）** 布局（无需每次解包读取动态 `tid_shift` 变量）：
+`TermId` 在保持 **4 字节零开销 `?TermId` niche（`Type.size_of(TermId) == 4`、`Type.size_of(?TermId) == 4`、`Type.size_of(TypeRef) == 8`）** 的前提下，采用 **1+31 分页虚拟地址空间**（彻底消除旧 8+24 布局下 16.77M 单通道上限、127 上游镜像上限与全局 4 GiB `extra` 溢出风险）：
 
 ```text
-31         24 23                                      0
-+------------+----------------------------------------+
-|  lane (u8) |          local_idx (u24)               |
-+------------+----------------------------------------+
+31  30                                                0
++---+-------------------------------------------------+
+| 0 | 0..64 预驻留常量 | 64..2^31 本地可写 16K 分块 Slab |
++---+-------------------------------------------------+
+| 1 | 2^31..2^32-2 只读 mmap .flimg 连续虚拟挂载空间   |
++---+-------------------------------------------------+
+  0xFFFF_FFFF = 未编码空值 niche（?TermId 零开销 null）
 ```
 
-| Lane 范围 | 空间归属 | 容量 | 说明 |
+| 虚拟地址区间 | 空间归属 | 容量 | 说明 |
 |---|---|---|---|
-| `lane == 0`, `idx 0..64` | **全局预驻留常量/基础类型** | 64 项 | `id.0 < 64` 零访存 O(1) 判定（详见 §2.3） |
-| `lane == 0`, `idx 64..2²⁴-1` | **主线程 `PoolLocal[0]`** | 16,777,152 项 | 主线程无锁追加 |
-| `lane == 1..=127` | **工作线程 `PoolLocal[tid]`** | 每线程 16,777,216 项 | 最多 128 并发线程，总动态容量 **21.4 亿**项 |
-| `lane == 128..=254` | **只读 `mmap` `.flimg` 上游镜像** | 最多 127 个上游包，每包 16.7M 项 | 零拷贝直接寻址只读映射页（详见 §2.4） |
-| `lane == 255` (`0xFF`) | **保留哨兵空间** | — | `Opt*Id::NONE = 0xFFFF_FFFF`；`0xFF00_0000..` 用于大对象/内部哨兵 |
+| `0x0000_0000..0x0000_0040` (`0..64`) | **全局预驻留常量/基础类型** | 64 项 | `raw < 64` 单指令零访存 O(1) 判定（详见 §2.3） |
+| `0x0000_0040..0x8000_0000` (`64..2³¹`) | **本地可写 16K 分块 Slab** | 21.4 亿项（131,072 块） | 固定 `CHUNK_SHIFT = 14`（16,384 项/块），2 层无锁目录（128 × 1,024），每块独立 `extra` 缓冲；工作线程 `PoolLocal` 经 `AtomicU32` 每 16K 项领取一个独占块，与 31 位 `DiskHandle` 同宽 |
+| `0x8000_0000..0xFFFF_FFFF` (`2³¹..2³²-1`) | **只读 `mmap` `.flimg` 挂载空间** | 21.4 亿项（无限上游镜像） | `raw >= 0x8000_0000` 单指令判定；每个挂载镜像领取连续虚拟区间 `[term_base, term_end)`（`len = count - 64`），64K 粗粒度目录 O(1) 定位 |
+| `0xFFFF_FFFF` | **空值 Niche** | — | 未编码，供 `?TermId`、`?TypeId` 等零额外字节复用 |
 
-解码与编码为常量位移与掩码（单条机器指令）：
-
-```rust
-pub const PREINTERNED_COUNT: u32 = 64;
-pub const MAX_THREADS: usize = 128;
-pub const MMAP_LANE_BASE: u8 = 128;
-pub const SENTINEL_LANE: u8 = 255;
-pub const LOCAL_IDX_MASK: u32 = 0x00FF_FFFF;
-
-#[inline(always)]
-pub const fn pack_lane_idx(lane: u8, local_idx: u32) -> u32 {
-    debug_assert!(local_idx <= LOCAL_IDX_MASK);
-    ((lane as u32) << 24) | local_idx
-}
-
-#[inline(always)]
-pub const fn unpack_lane(raw: u32) -> u8 {
-    (raw >> 24) as u8
-}
-
-#[inline(always)]
-pub const fn unpack_local_idx(raw: u32) -> u32 {
-    raw & LOCAL_IDX_MASK
-}
-```
-
-> **溢出保护**：若极端压力下单线程 `local_idx` 接近 `2²⁴`（实测 `complex/flurry` 全程序仅 ~20 万条唯一 `Term`，单线程 1,677 万项有 >80× 余量），写路径可从空余动态 lane 池申请溢出 lane（`tid_overflow_lane`），无需改变 32-bit 句柄宽度。
+> **跨镜像 O(1) / O(log M) 去重与 `.flimg` v5**：
+> - **结构前缀（`64..structural_end`）**：挂载时一次性规范化并将新增规范项注册进统一 64 分片表，后续 `intern` 与兄弟镜像挂载均以 **O(1)** 命中。
+> - **锚定项（`structural_end..count`）**：利用镜像单调递增且互不相交的 `[decl_base, decl_end)` 区间，按最大引用 `DeclId` 与最大已挂载子 `TermId` 直接定位唯一候选镜像（**O(log M)**），仅探测该单个镜像的只读 SIMD Swiss Table，彻底消除 O(M) 多镜像线性扫描。
+> - **`.flimg` v5**：单镜像项上限提升至 `2³¹`（`0x8000_0000`），且 `DeclTable` 记录（84 字节/条）将 ABI/内建符号索引从 `flags` 高 26 位迁出至独立 31 位字段 `abi_or_builtin_sym: u32`（`u32.MAX` 表示缺失）。
 
 ### 2.3 全局预驻留表（`TermId(0..64)` 与 `SymId(0)`、`RuntimeEnvId(0)`）
 
@@ -212,7 +190,7 @@ pub const fn unpack_local_idx(raw: u32) -> u32 {
 利用 Flurry 包依赖图的严格 **DAG 单向性**（`builtin → meta → build → attrs → std → json_kit → app`），写入 `.flimg` 时将本包 `TermSection` 拓扑排序为两个连续区间：
 
 1. **`[64 .. structural_end)` — 纯结构 / 无本包声明锚定项**（如 `*u8`、`?usize`、`fn(usize) -> void`，所有传递叶节点均属于基元或上游包）：每包通常仅 **200–1,000 条**。挂载 `.flimg` 时仅对该极小前缀做一次规范化驻留（耗时 `< 0.1 ms`），填充只读侧表 `structural_remap: Box<[TermId]>`。
-2. **`[structural_end .. total_terms)` — 本包声明锚定项**（传递引用至少一个本包声明 `DeclId`，如 `JsonDoc`、`JsonValue`、`Vec<JsonValue, ...>`、本包函数签名，占整包 `TermSection` 的 **90%–95%**）：数学上**不可能**与任何上游包或兄弟包冲突！直接挂载为只读 `mmap` 镜像（`lane = 128 + img_idx`），**零字节拷贝、零解码、零修改映射页**！
+2. **`[structural_end .. total_terms)` — 本包声明锚定项**（传递引用至少一个本包声明 `DeclId`，如 `JsonDoc`、`JsonValue`、`Vec<JsonValue, ...>`、本包函数签名，占整包 `TermSection` 的 **90%–95%**）：数学上**不可能**与任何上游包或兄弟包冲突！直接挂载为只读 `mmap` 镜像并分配连续虚拟区间 `[term_base, term_end)`（`live_raw = term_base + (disk - 64)`），**零字节拷贝、零解码、零修改映射页**！
 
 读取 `mmap` 镜像中任何子节点 `DiskTermId` 的内联解析函数仅 4 条指令级分支：
 
@@ -227,15 +205,15 @@ pub fn resolve_disk_term(&self, img: &MountedImage, raw: DiskTermId) -> TermId {
         return img.term_imports[(bits & 0x7FFF_FFFF) as usize];
     }
     if bits < img.structural_end {
-        return img.structural_remap[bits as usize];
+        return img.structural_remap[(bits - PREINTERNED_COUNT) as usize];
     }
-    TermId(pack_lane_idx(img.lane, bits))
+    TermId(img.term_base + (bits - PREINTERNED_COUNT))
 }
 ```
 
 当工作线程动态 `intern(key)` 遇到一个引用上游包 `P`（已挂载为 `mmap` 镜像）的项、且在动态 `Shard` 表未命中时：
-- 根据 `key` 中引用声明/子项的最大包拓扑秩 `owner_img`，在 `owner_img` 的**只读静态 `mmap` SwissTable** 上用确定性 `stable_hash64` 做一次 SIMD 控制字节探测；
-- 若命中，直接返回该 `mmap` 的 `TermId(pack_lane_idx(owner_img.lane, idx))`（可选写入当前 `Shard` 加速后续查询），无需将 `owner_img` 全部条目预热到内存哈希表中！
+- 根据 `key` 中引用声明/子项的最大单调区间宿主 `owner_img`（经 `[decl_base, decl_end)` 二分与 64K 目录 O(1) 定位），在 `owner_img` 的**只读静态 `mmap` SwissTable** 上用确定性 `stable_hash64` 做一次 SIMD 控制字节探测；
+- 若命中，直接返回该 `mmap` 的 `TermId(owner_img.term_base + (idx - 64))`，无需将 `owner_img` 全部条目预热到内存哈希表中！
 
 由此同时达成：① **冷启动零解码、按页调入（Demand Paging）**；② **全局任意 `TermId` 严格规范唯一（`a == b` O(1) 结构相等）**；③ **只读 `PROT_READ` 映射、内容寻址 `<hash>.flimg` 原子 `rename` 永不原地覆写，杜绝 `SIGBUS` UB**。
 

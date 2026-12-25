@@ -66,12 +66,15 @@ impl TermProbe {
         self.feed(k, disk);
     }
 
-    fn push_live(*self, lane: u8, image: *ReadonlyLane, live: u32) {
+    fn push_live(*self, image: *ReadonlyLane, live: u32) {
         let k = self.kind(live);
         let word = k match {
             .term if live >= 64u32 => {
-                let id = TermId.from_raw(live).unwrap();
-                (id.lane() == lane).select(id.local_idx(), u32.MAX)
+                if live >= image.term_base.* and live < image.term_end.* {
+                    live - image.term_base.* + 64u32
+                } else {
+                    u32.MAX
+                }
             },
             .decl => image.disk_decl(live).unwrap_or(u32.MAX),
             .symbol => image.disk_symbol(live).unwrap_or(u32.MAX),
@@ -141,6 +144,7 @@ impl:probe ReadonlyLane {
         let ctrl = self.control(slot)!;
         return while ctrl == EMPTY;
         let i = self.occupant(slot)!;
+
         -- ensure_slot follows ensure_row for this exact occupant. The
         -- eager provider checks the index only after validating all rows.
         let hash = self.probe_disk(self.ready_disk_row(i));
@@ -176,14 +180,14 @@ impl:probe ReadonlyLane {
         return error PoolErr.InvalidMapping while filled != self.count.* - 64usize;
     }
 
-    fn probe(*self, lane: u8, tag: RawTermTag, data: u32, words: Slice<u32>) -> !PoolErr ?TermId {
+    fn probe(*self, tag: RawTermTag, data: u32, words: Slice<u32>) -> !PoolErr ?TermId {
         var key = TermProbe.new(tag, words.len().as(u32), self.structural_end.*);
         if words.is_empty() {
-            key.push_live(lane, self, data);
+            key.push_live(self, data);
         }
 
         for i in 0usize..words.len() {
-            key.push_live(lane, self, words[i].*);
+            key.push_live(self, words[i].*);
         }
 
         let hash = key.finish();
@@ -199,6 +203,7 @@ impl:probe ReadonlyLane {
             return error PoolErr.InvalidMapping while not view.copy_to(0usize, bytes.as_slice());
             let group = Group.from_slice(bytes.as_slice()).unwrap();
             return error PoolErr.InvalidMapping while group.gt(Group.splat(EMPTY)).any();
+
             -- The mirrored suffix must still match the start of the table,
             -- even if a probe stops at an earlier empty lane.
             if cap - pos < 16usize {
@@ -218,7 +223,7 @@ impl:probe ReadonlyLane {
 
                 self.ensure_slot(slot)!;
 
-                if self.candidate(lane, i.as(u32), tag, data, words) is id? do {
+                if self.candidate(i.as(u32), tag, data, words) is id? do {
                     return id;
                 }
             }

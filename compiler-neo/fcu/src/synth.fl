@@ -7,7 +7,7 @@ use decl_columns.DeclColumns;
 use decl_table.DenseDeclTable;
 use flimg.FlimgErr;
 use flimg_reader.MappedFlimg;
-use flimg_terms.decode_term;
+use flimg_terms.decode_term_in;
 use luna_base.{DeclId, Digest128, ExtraSlice, SymId}
 use luna_body_ir.BodyIr;
 use luna_pool.{RawTermTag, SemanticPool, TermId}
@@ -438,7 +438,7 @@ impl:read_synth MappedFlimg {
             let end = self.section(.cold_meta).byte_len.as(usize) - (count - index - 1usize) * 32usize;
             let raw = self.word(.cold_meta, end - 4usize)!;
             if raw != u32.MAX {
-                return SynthDefinition { key: key, packet: decode_term(pool, self.lane.*, raw)! }
+                return SynthDefinition { key: key, packet: decode_term_in(pool, self.image_idx.*, raw)! }
             }
         }
         SynthDefinition { key: key }
@@ -559,7 +559,9 @@ test synth_packet_follows_relocated_fields_and_rejects_conflicting_replay {
     let image = client.image(128u8).unwrap();
     let loaded = image.synth_definition(client.ref.pool, 0usize).unwrap();
     let term = loaded.packet.unwrap();
-    std.panic.assert_eq(term.lane(), 128u8);
+    std.panic.assert(term.is_mounted());
+    let (img_id, _) = client.ref.pool.locate_mounted_term(term).unwrap();
+    std.panic.assert_eq(img_id, 0u32);
     std.panic.assert_eq(loaded.key, key);
     let symbol = luna_base.SymId.new(client.ref.pool.extra_word(term, 1usize).unwrap()).unwrap();
     std.panic.assert_eq(client.ref.strings.get(symbol).unwrap(), "size");

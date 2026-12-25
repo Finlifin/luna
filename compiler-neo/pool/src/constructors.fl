@@ -5,9 +5,10 @@
 -}
 use encoding.{PoolErr, Roles, Word, data_is_decl, data_is_symbol, data_is_term, valid_shape}
 use luna_base.{DeclId, SymId, deliver_domain_alloc}
-use pool.{PoolLocal, SemanticPool}
+use pool.SemanticPool;
 use std.mem.{AllocErr, Allocator, DecideAllocErr, deliver_alloc}
 use std.prelude.*;
+use storage.PoolLocal;
 use term_ids.{RawTermTag, Sort, TermId}
 
 fn field(words: Slice<u32>, i: usize) -> u32 = if i < words.len() { words[i].* } else { 0u32 }
@@ -209,9 +210,9 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
 
     fn validate_ref(*self, word: u32) -> !PoolErr bool {
         let t? = TermId.from_raw(word) else { return false; }
-        if t.is_mmap_lane() {
-            return false while t.local_idx() < 64u32;
-            let _ = self.try_mapped_term(t.lane(), t.local_idx())!;
+        if t.is_mounted() {
+            let (image_id, disk)? = self.locate_mounted_term(t) else { return false; }
+            let _ = self.try_mapped_term_in(image_id, disk)!;
             return true;
         }
         self.contains(t)
@@ -222,17 +223,20 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
         tag: RawTermTag,
         data: u32,
         words: Slice<u32>,
-        .local: PoolLocal = PoolLocal { lane: 0u8 },
+        .local: ?*PoolLocal = null,
     ) -> ![AllocErr, PoolErr] TermId
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
+            modify(self, local'reach, A.as(Allocator).alloc_state_view(alloc))
                 and read(words, .heap, .external)
                 and write(.heap, .external)
                 and kill(self.intern_view(), .heap)
                 and system(),
     {
-        return error PoolErr.InvalidLane while local.lane_id() >= 128u8;
+        if local is cursor? do {
+            return error PoolErr.InvalidLane while cursor.pool_session.* != 0u64
+                and cursor.pool_session.* != self.session.*;
+        }
         return error PoolErr.InvalidPayload while not valid_shape(
             tag,
             words.len(),
@@ -274,11 +278,11 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
         tag: RawTermTag,
         data: u32,
         words: Slice<u32>,
-        .local: PoolLocal = PoolLocal { lane: 0u8 },
+        .local: ?*PoolLocal = null,
     ) -> !DecideAllocErr(alloc) !PoolErr TermId
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
+            modify(self, local'reach, A.as(Allocator).alloc_state_view(alloc))
                 and read(words, .heap, .external)
                 and write(.heap, .external)
                 and kill(self.intern_view(), .heap)

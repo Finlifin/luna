@@ -92,7 +92,7 @@ test handle_domains_are_checked_and_preserve_niches {
     std.panic.assert(ValId.from_term(p.ref, TermId.val_empty_effect_row).is_none());
     std.panic.assert(ErrorRowId.from_term(p.ref, TermId.val_empty_effect_row).is_none());
     std.panic.assert(EffectRowId.from_term(p.ref, TermId.val_empty_error_row).is_none());
-    std.panic.assert(TypeId.from_term(p.ref, TermId.pack(128u8, 888u32).unwrap()).is_none());
+    std.panic.assert(TypeId.from_term(p.ref, TermId.from_raw(0x8000_0000u32 + 888u32).unwrap()).is_none());
     std.panic.assert(TypeId.from_term(p.ref, p.runtime_hole(2u16)).is_none());
 }
 

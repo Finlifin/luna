@@ -6,16 +6,27 @@ use std.prelude.*;
 use term_ids.{RawTermTag, RuntimeEnvId, Sort, TermId, TypeRef}
 use views.TermView;
 
-test term_id_8_24_lanes_and_type_ref_equality {
+test term_id_1_31_space_and_type_ref_equality {
+    std.panic.assert_eq(Type.size_of(TermId), 4usize);
     std.panic.assert_eq(Type.size_of(?TermId), 4usize);
     std.panic.assert_eq(Type.size_of(?RuntimeEnvId), 4usize);
     std.panic.assert_eq(Type.size_of(TypeRef), 8usize);
 
     std.panic.assert(TermId.ty_i32.is_preinterned());
-    let mmap_t = TermId.pack(128u8, 42u32).unwrap();
-    std.panic.assert(mmap_t.is_mmap_lane());
-    std.panic.assert_eq(mmap_t.lane(), 128u8);
-    std.panic.assert_eq(mmap_t.local_idx(), 42u32);
+    std.panic.assert(not TermId.ty_i32.is_local());
+    std.panic.assert(not TermId.ty_i32.is_mounted());
+
+    let local_t = TermId.from_raw(0x0100_0042u32).unwrap();
+    std.panic.assert(local_t.is_local());
+    std.panic.assert(not local_t.is_preinterned());
+    std.panic.assert(not local_t.is_mounted());
+
+    let mounted_t = TermId.from_raw(0x8000_002Au32).unwrap();
+    std.panic.assert(mounted_t.is_mounted());
+    std.panic.assert(not mounted_t.is_local());
+    std.panic.assert(not mounted_t.is_preinterned());
+    std.panic.assert(TermId.from_raw(0xFFFF_FFFEu32).unwrap().is_mounted());
+    std.panic.assert(TermId.from_raw(0xFFFF_FFFFu32).is_none());
 
     -- Shared core with different RuntimeEnvId MUST NOT compare equal
     let env1 = RuntimeEnvId.new(1u32).unwrap();
@@ -55,11 +66,11 @@ test term_view_stable_variant_pattern_and_inference_rollback {
 }
 
 use luna_base.{DeclId, GlobalRuntimeId}
-use pool.PoolLocal;
 use runtime_env.RuntimeAtom;
 use std.mem.ArenaAllocator;
+use storage.PoolLocal;
 
-test local_lanes_and_generic_views {
+test local_chunks_and_generic_views {
     var arena = ArenaAllocator.new();
     var p = SemanticPool<.A = ArenaAllocator, .allocator = arena.ref>.try_new().unwrap();
     for i in 0u32..64u32 {
@@ -68,24 +79,19 @@ test local_lanes_and_generic_views {
         std.panic.assert_eq(p.try_alloc_term(p.tag_of(t), p.data_of(t)).unwrap(), t);
     }
     let packet = [5u32, 1u32, TermId.ty_bool.raw_u32()];
+    var local = PoolLocal.new();
     let nf =
-        p
-            .try_intern(
-                RawTermTag.normal_form_type,
-                0u32,
-                packet.as_slice(),
-                .local = PoolLocal.new(3u8).unwrap(),
-            )
-            .unwrap();
+        p.try_intern(RawTermTag.normal_form_type, 0u32, packet.as_slice(), .local = local.ref).unwrap();
     let again = p.try_intern(RawTermTag.normal_form_type, 0u32, packet.as_slice()).unwrap();
     std.panic.assert_eq(nf, again);
-    std.panic.assert_eq(nf.lane(), 3u8);
-    std.panic.assert_eq(p.local_term_count(), 64usize);
-    std.panic.assert_eq(p.lane_len(3u8), 1usize);
-    std.panic.assert(PoolLocal.new(128u8).is_none());
+    std.panic.assert(nf.is_local());
+    std.panic.assert_eq(local.chunk_id(), 0u32);
+    std.panic.assert_eq(p.local_term_count(), 65usize);
+    std.panic.assert_eq(p.allocated_chunk_count(), 1u32);
     let view = TermView<.A = ArenaAllocator, .allocator = arena.ref, .pool = p.ref> { id: nf }
     let .normal_form(r) = view else { std.panic.panic("nf view"); }
     std.panic.assert_eq(r.len, 3u32);
+    std.panic.assert_eq(p.extra_len(nf), 3usize);
     std.panic.assert_eq(p.extra_word(nf, 2usize).unwrap(), TermId.ty_bool.raw_u32());
 }
 
@@ -229,19 +235,14 @@ use abi.PoolTypeIdWorld;
 use luna_base.Digest128;
 use worlds.TypeIdErr;
 
-test abi_merkle_is_lane_independent_and_never_unfolds {
+test abi_merkle_is_chunk_independent_and_never_unfolds {
     var left = SemanticPool.new();
     var right = SemanticPool.new();
     let words = [7u32, 1u32, TermId.ty_i32.raw_u32()];
     let a = left.intern(RawTermTag.normal_form_type, 0u32, words.as_slice());
-    let b =
-        right
-            .intern(
-                RawTermTag.normal_form_type,
-                0u32,
-                words.as_slice(),
-                .local = PoolLocal.new(6u8).unwrap(),
-            );
+    let _ = right.alloc_term(RawTermTag.nominal_nullary, 999u32);
+    var other_local = PoolLocal.new();
+    let b = right.intern(RawTermTag.normal_form_type, 0u32, words.as_slice(), .local = other_local.ref);
     std.panic.assert(a != b);
     var direct = PoolTypeIdWorld.new(left.ref);
     var other = PoolTypeIdWorld.new(right.ref);
@@ -298,18 +299,20 @@ test mapped_lane_relocation_and_deduplication {
         var p = SemanticPool.new();
         let first =
             ReadonlyLane.new(image(64u32), 66usize, 3usize, Vec<TermId>.new(), .decl_base = 2u32).unwrap();
-        p.mount_readonly_lane(128u8, first)! {
+        let h0 = p.mount_readonly_image(first)! {
             _ => std.panic.panic("mount"),
         }
-        let ty = p.mapped_term(128u8, 65u32).unwrap();
-        let opt = p.mapped_term(128u8, 64u32).unwrap();
-        std.panic.assert_eq(ty.lane(), 128u8);
+        std.panic.assert_eq(h0.image_id, 0u32);
+        let ty = p.mapped_term_in(h0.image_id, 65u32).unwrap();
+        let opt = p.mapped_term_in(h0.image_id, 64u32).unwrap();
+        std.panic.assert(ty.is_mounted());
+        std.panic.assert_eq(p.locate_mounted_term(ty), (0u32, 65u32));
         std.panic.assert_eq(p.content_hash(ty), 4321u64);
         std.panic.assert_eq(p.data_of(opt), TermId.ty_i32.raw_u32());
         std.panic.assert_eq(p.extra_word(ty, 0usize).unwrap(), 5u32);
         std.panic.assert_eq(p.extra_word(ty, 2usize).unwrap(), opt.raw_u32());
-        std.panic.assert_eq(p.mapped_decl(128u8, 3u32).unwrap().raw_u32(), 5u32);
-        std.panic.assert(p.mapped_term(128u8, 66u32).is_none());
+        std.panic.assert_eq(p.mapped_decl_in(h0.image_id, 3u32).unwrap().raw_u32(), 5u32);
+        std.panic.assert(p.mapped_term_in(h0.image_id, 66u32).is_none());
         let inputs = [opt];
         std.panic.assert_eq(p.alloc_term(RawTermTag.optional, TermId.ty_i32.raw_u32()), opt);
         std
@@ -322,11 +325,12 @@ test mapped_lane_relocation_and_deduplication {
         let mut_imports = Vec<TermId>.new();
         mut_imports.push(ty);
         let second = ReadonlyLane.new(image(0x8000_0000u32), 66usize, 3usize, mut_imports).unwrap();
-        p.mount_readonly_lane(129u8, second)! {
+        let h1 = p.mount_readonly_image(second)! {
             _ => std.panic.panic("mount"),
         }
-        std.panic.assert_eq(p.mapped_term(129u8, 64u32).unwrap(), opt);
-        let imported = p.mapped_term(129u8, 65u32).unwrap();
+        std.panic.assert_eq(h1.image_id, 1u32);
+        std.panic.assert_eq(p.mapped_term_in(h1.image_id, 64u32).unwrap(), opt);
+        let imported = p.mapped_term_in(h1.image_id, 65u32).unwrap();
         std.panic.assert_eq(p.extra_word(imported, 2usize).unwrap(), ty.raw_u32());
         std
             .panic
@@ -370,18 +374,20 @@ impl Task for InternBatch {
                 and kill(self.target.intern_view(), .heap)
                 and system(),
     {
-        let local = PoolLocal.new(worker.as(u8)).unwrap();
+        var local = PoolLocal.new();
         for i in 0u32..128u32 {
             let payload = [i, 1u32, TermId.ty_u32.raw_u32()];
             let id =
-                self.target.intern(RawTermTag.normal_form_type, 0u32, payload.as_slice(), .local = local);
+                self
+                    .target
+                    .intern(RawTermTag.normal_form_type, 0u32, payload.as_slice(), .local = local.ref);
             std.panic.assert_eq(self.target.extra_word(id, 0usize).unwrap(), i);
         }
         Control.proceed
     }
 }
 
-test worker_lanes_share_one_structural_identity {
+test worker_chunks_share_one_structural_identity {
     var p = SemanticPool.new();
     let target = p.ref;
     var threads = ThreadPool<InternBatch>.new(4usize)! {
@@ -393,11 +399,7 @@ test worker_lanes_share_one_structural_identity {
     }
     let stats = threads.run(group).unwrap();
     std.panic.assert_eq(stats.completed(), 32usize);
-    var total = 0usize;
-    for i in 0u8..4u8 {
-        total += p.lane_len(i);
-    }
-    std.panic.assert_eq(total, 64usize + 128usize);
+    std.panic.assert_eq(p.local_term_count(), 64usize + 128usize);
 }
 
 test checked_rows_and_decoding {
@@ -413,10 +415,20 @@ test checked_rows_and_decoding {
     std.panic.assert_eq(p.tag_of(computation), RawTermTag.effect_qualified);
     std.panic.assert(p.extra_is_decl(computation, 2usize));
     std.panic.assert(p.extra_is_term(computation, 4usize));
-    let args = [
-        err.raw_u32(), 2u32, 5u32, 2u32, TermId.ty_u8.raw_u32(), TermId.ty_u16.raw_u32(),
-        7u32, 3u32, TermId.ty_u16.raw_u32(), TermId.ty_u8.raw_u32(), TermId.ty_u8.raw_u32(),
-    ];
+    let args =
+        [
+            err.raw_u32(),
+            2u32,
+            5u32,
+            2u32,
+            TermId.ty_u8.raw_u32(),
+            TermId.ty_u16.raw_u32(),
+            7u32,
+            3u32,
+            TermId.ty_u16.raw_u32(),
+            TermId.ty_u8.raw_u32(),
+            TermId.ty_u8.raw_u32(),
+        ];
     let many = p.intern_checked(RawTermTag.effect_qualified, 0u32, args.as_slice()).unwrap();
     var cursor = p.payload(many);
     let count = p.extra_slice(many).len_usize();
@@ -559,9 +571,8 @@ test static_lookup_relocates_anchors_and_canonicalizes_existing_prefix {
     inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
         var pool = SemanticPool.new();
         let opt = pool.alloc_term(RawTermTag.optional, TermId.ty_i32.raw_u32());
-        for i in 0u8..2u8 {
-            let base = (1u32 + i.as(u32)) * 10u32;
-            let lane = 128u8 + i;
+        for i in 0u32..2u32 {
+            let base = (1u32 + i) * 10u32;
             let mapping =
                 ReadonlyLane
                     .new(
@@ -574,11 +585,12 @@ test static_lookup_relocates_anchors_and_canonicalizes_existing_prefix {
                         .decl_count = 10usize,
                     )
                     .unwrap();
-            pool.mount_readonly_lane(lane, mapping)! {
+            let handle = pool.mount_readonly_image(mapping)! {
                 _ => std.panic.panic("mount indexed lane"),
             }
-            std.panic.assert_eq(pool.mapped_term(lane, 64u32).unwrap(), opt);
-            let ty = pool.mapped_term(lane, 65u32).unwrap();
+            std.panic.assert_eq(handle.image_id, i);
+            std.panic.assert_eq(pool.mapped_term_in(handle.image_id, 64u32).unwrap(), opt);
+            let ty = pool.mapped_term_in(handle.image_id, 65u32).unwrap();
             let args = [opt];
             let found =
                 pool
@@ -795,7 +807,6 @@ test symbols_in_scalar_and_extra_fields_use_session_identity {
         let live = [x, y, x];
         let tags = [RawTermTag.val_str, RawTermTag.val_symbol, RawTermTag.val_str];
         for i in 0usize..3usize {
-            let lane = i.as(u8) + 128u8;
             let tag = tags[i].*;
             let sym = live[i].*;
             var table = Vec<SymId>.new();
@@ -812,24 +823,24 @@ test symbols_in_scalar_and_extra_fields_use_session_identity {
                         .symbol_remap = table,
                     )
                     .unwrap();
-            pool.mount_readonly_lane(lane, image)! {
+            let h = pool.mount_readonly_image(image)! {
                 _ => std.panic.panic("mount symbols"),
             }
-            let value = pool.mapped_term(lane, 64u32).unwrap();
-            let record = pool.mapped_term(lane, 65u32).unwrap();
+            let value = pool.mapped_term_in(h.image_id, 64u32).unwrap();
+            let record = pool.mapped_term_in(h.image_id, 65u32).unwrap();
             let fields = [1u32, sym.raw_u32(), TermId.ty_i32.raw_u32()];
-            std.panic.assert_eq(pool.mapped_symbol(lane, 1u32), sym);
-            std.panic.assert_eq(pool.disk_symbol(lane, sym), 1u32);
-            std.panic.assert(pool.mapped_symbol(lane, 2u32).is_none());
+            std.panic.assert_eq(pool.mapped_symbol_in(h.image_id, 1u32), sym);
+            std.panic.assert_eq(pool.disk_symbol_in(h.image_id, sym), 1u32);
+            std.panic.assert(pool.mapped_symbol_in(h.image_id, 2u32).is_none());
             std.panic.assert_eq(pool.data_of(value), sym.raw_u32());
             std.panic.assert_eq(pool.alloc_term(tag, sym.raw_u32()), value);
             std.panic.assert(pool.extra_is_symbol(record, 1usize));
             std.panic.assert_eq(pool.extra_word(record, 1usize), sym.raw_u32());
             std.panic.assert_eq(pool.intern(RawTermTag.record, 0u32, fields.as_slice()), record);
         }
-        std.panic.assert(pool.mapped_term(128u8, 65u32) != pool.mapped_term(129u8, 65u32));
-        std.panic.assert_eq(pool.mapped_term(128u8, 65u32), pool.mapped_term(130u8, 65u32));
-        std.panic.assert_eq(pool.mapped_term(128u8, 64u32), pool.mapped_term(130u8, 64u32));
+        std.panic.assert(pool.mapped_term_in(0u32, 65u32) != pool.mapped_term_in(1u32, 65u32));
+        std.panic.assert_eq(pool.mapped_term_in(0u32, 65u32), pool.mapped_term_in(2u32, 65u32));
+        std.panic.assert_eq(pool.mapped_term_in(0u32, 64u32), pool.mapped_term_in(2u32, 64u32));
         std.panic.assert_eq(pool.local_term_count(), 64usize);
         let invalid =
             ReadonlyLane
@@ -876,13 +887,13 @@ test imported_declaration_probes_precede_implicit_local_range {
                     .decl_imports = imported,
                 )
                 .unwrap();
-        pool.mount_readonly_lane(128u8, lane)! {
+        let h = pool.mount_readonly_image(lane)! {
             _ => std.panic.panic("mount declarations"),
         }
-        std.panic.assert_eq(pool.disk_decl(128u8, other), 0x8000_0000u32);
-        let args = [pool.mapped_term(128u8, 64u32).unwrap()];
+        std.panic.assert_eq(pool.disk_decl_in(h.image_id, other), 0x8000_0000u32);
+        let args = [pool.mapped_term_in(h.image_id, 64u32).unwrap()];
         let found = pool.application(RawTermTag.normal_form_type, other, args.as_slice());
-        std.panic.assert_eq(found, pool.mapped_term(128u8, 65u32).unwrap());
+        std.panic.assert_eq(found, pool.mapped_term_in(h.image_id, 65u32).unwrap());
         std.panic.assert_eq(pool.local_term_count(), 64usize);
     }
 }
@@ -1091,11 +1102,11 @@ test object_type_columns_participate_in_identity_substitution_and_relocation {
         symbols.push(SymId.empty);
         symbols.push(SymId.new(9u32).unwrap());
         let lane = ReadonlyLane.new(wire, 66usize, 7usize, imports, .symbol_remap = symbols).unwrap();
-        pool.mount_readonly_lane(128u8, lane)! {
+        let h = pool.mount_readonly_image(lane)! {
             _ => std.panic.panic("mount object"),
         }
-        let record = pool.mapped_term(128u8, 65u32).unwrap();
-        let domain = pool.mapped_term(128u8, 64u32).unwrap();
+        let record = pool.mapped_term_in(h.image_id, 65u32).unwrap();
+        let domain = pool.mapped_term_in(h.image_id, 64u32).unwrap();
         std.panic.assert_eq(pool.extra_word(record, 1usize), 9u32);
         std.panic.assert_eq(pool.extra_word(record, 3usize), u32.MAX);
         std.panic.assert_eq(pool.extra_word(record, 5usize), domain.raw_u32());
@@ -1129,24 +1140,28 @@ test checked_rawtermtag_wire_codes {
     }
 }
 
-test term_address_space_preserves_preinterned_live_and_mapped_lanes {
-    for high in 0usize..256usize {
-        let lane = high.as(u8);
-        for index in [0u32, 1u32, 54u32, 55u32, 63u32, 64u32, 0x00FF_FFFFu32] {
-            let address = TermId.pack(lane, index);
-            if high == 255usize {
-                std.panic.assert(address.is_none());
-                continue;
-            }
-            let id = address.unwrap();
-            std.panic.assert_eq(id.lane(), lane);
-            std.panic.assert_eq(id.local_idx(), index);
-            std.panic.assert_eq(id.is_preinterned(), high == 0usize and index < 64u32);
-            std.panic.assert_eq(id.is_mmap_lane(), high >= 128usize);
-            std.panic.assert_eq(TermId.from_raw(id.raw_u32()), address);
-        }
+test term_address_space_preserves_preinterned_local_and_mounted_ranges {
+    for raw in [0u32, 1u32, 54u32, 55u32, 63u32] {
+        let id = TermId.from_raw(raw).unwrap();
+        std.panic.assert(id.is_preinterned());
+        std.panic.assert(not id.is_local());
+        std.panic.assert(not id.is_mounted());
+        std.panic.assert_eq(id.raw_u32(), raw);
     }
-    std.panic.assert(TermId.pack(0u8, 0x0100_0000u32).is_none());
+    for raw in [64u32, 16384u32, 0x0100_0000u32, 0x7FFF_FFFFu32] {
+        let id = TermId.from_raw(raw).unwrap();
+        std.panic.assert(not id.is_preinterned());
+        std.panic.assert(id.is_local());
+        std.panic.assert(not id.is_mounted());
+        std.panic.assert_eq(id.raw_u32(), raw);
+    }
+    for raw in [0x8000_0000u32, 0x8001_0000u32, 0xFEFF_FFFFu32, 0xFF00_0000u32, 0xFFFF_FFFEu32] {
+        let id = TermId.from_raw(raw).unwrap();
+        std.panic.assert(not id.is_preinterned());
+        std.panic.assert(not id.is_local());
+        std.panic.assert(id.is_mounted());
+        std.panic.assert_eq(id.raw_u32(), raw);
+    }
     std.panic.assert(TermId.from_raw(u32.MAX).is_none());
     std.panic.assert_eq(TermId.ty_bool.raw_u32(), 2u32);
 }
@@ -1186,11 +1201,11 @@ test range_payloads_preserve_encoded_addresses {
         let .local(word) = TermId.from_raw(raw).unwrap() else { std.panic.panic("local ID"); }
         std.panic.assert_eq(word, raw);
     }
-    for raw in [0x8000_0000u32, 0xFEFF_FFFFu32] {
-        let .mmap(word) = TermId.from_raw(raw).unwrap() else { std.panic.panic("mapped ID"); }
+    for raw in [0x8000_0000u32, 0xFEFF_FFFFu32, 0xFF00_0000u32, 0xFFFF_FFFEu32] {
+        let .mounted(word) = TermId.from_raw(raw).unwrap() else { std.panic.panic("mounted ID"); }
         std.panic.assert_eq(word, raw);
     }
-    std.panic.assert(TermId.from_raw(0xFF00_0000u32).is_none());
+    std.panic.assert(TermId.from_raw(0xFFFF_FFFFu32).is_none());
     std.panic.assert(RuntimeEnvId.new(0u32) matches .empty?);
     std.panic.assert(RuntimeEnvId.new(0x8000_0000u32).is_none());
     for raw in [1u32, 2u32, 0x7FFF_FFFFu32] {
@@ -1261,6 +1276,7 @@ test unsafe_contextual_code_terms_preserve_port_count_and_widening {
 
 test discrete_tag_niche_layout_and_structural_propagation_boundaries {
     var pool = SemanticPool.new();
+
     -- Finish interning the inputs before lending the pool to the layout world.
     var slot_tbl = discrete.EncodingTable.new(16u32).unwrap();
     std.panic.assert(slot_tbl.append(discrete.BitEncoding.range(16u32, 0u128, 0xFFFEu128).unwrap()));

@@ -2,8 +2,9 @@
     `luna_pool` — SemanticPool 与两层类型表示显式导出入口。
 -}
 pub use inference.{FreezeErr, InferMark, InferTerm, InferTermId, InferenceArena, MetaId, MetaSlot}
-pub use pool.{CODE_EXPR_UNSAFE_BIT, PoolLocal, SemanticPool}
+pub use pool.{CODE_EXPR_UNSAFE_BIT, MountedHandle, SemanticPool}
 pub use runtime_env.{EnvDeliverySource, OpenInstanceKey, RuntimeAtom, RuntimeAtomKind}
+pub use storage.PoolLocal;
 pub use term_ids.{RawTermTag, RuntimeEnvId, Sort, TermId, TypeRef}
 pub use worlds.{DiscreteNiche, LayoutErr, LayoutWorld, NicheKind, TypeIdErr, TypeIdWorld, TypeLayout}
 

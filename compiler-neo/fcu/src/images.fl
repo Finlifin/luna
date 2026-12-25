@@ -25,7 +25,7 @@ pub fn compiler_abi_hash(target: TargetSpec) -> Digest128 {
     var h = Blake3Hasher.new();
     h
         .write_str(
-            "luna.flimg.v4/8-24/1-31/term72-int2/decl80-const1-attrs8-contract15-owner1-vector2/"
+            "luna.flimg.v5/1-31/1-31/term72-int2/decl84-sym31-const1-attrs8-contract15-owner1-vector2/"
             "summary96-verified2-paths3/bir11/impl20/dual-csr1/synth1/optional2",
         );
     h
@@ -190,7 +190,7 @@ impl:image_access Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
         let (p4, summaries) = self.summaries(table, p3)!;
         let (p5, bodies) = self.bodies(table, p4, .include_all_bodies = include_all_bodies)!;
         let (plan, cold) = cold_meta(table, pkg.raw_u16().as(u32), p5)!;
-        let imports = plan.imports(self.mounted_images.as_slice())!;
+        let imports = plan.imports(self.pool, self.mounted_images.as_slice())!;
         let deps = self.deps.freeze();
         var archive = Archive.new();
         archive.add(imports)!;
@@ -239,17 +239,18 @@ impl:image_access Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
         }
 
         return error FlimgErr.InvalidRecord while registration.as_ptr().len() != 0usize;
-        return error FlimgErr.LaneExhausted while self.mounted_images.len() >= 127usize;
         let count = img.section(.decl_table).entry_count;
         return error FlimgErr.InvalidRecord while count > 0x8000_0000u64
-            or img.section(.decl_table).byte_len < count * 80u64;
+            or img.section(.decl_table).byte_len < count * 84u64;
         return error FlimgErr.InvalidRecord while img.section(.fn_summary_section).byte_len < count * 96u64;
         return error FlimgErr.InvalidRecord while img.section(.body_index_and_ir).byte_len < count * 16u64;
         return error FlimgErr.InvalidRecord while img.section(.fn_summary_section).entry_count != count
             or img.section(.body_index_and_ir).entry_count != count;
         let base = registration.as_ptr().first_local();
         let end = base.checked_add(count.as(u32)).ok_or(FlimgErr.ImageTooLarge)!;
-        img.lane = 128u8 + self.mounted_images.len().as(u8);
+        let next_idx = self.mounted_images.len().as(u32);
+        img.image_idx = next_idx;
+        img.lane = if next_idx < 127u32 { 128u8 + next_idx.as(u8) } else { 255u8 }
         img.decl_base = base;
         img.decl_end = end;
         img.prepare_headers(self.pool.session_id(), count.as(usize))!;
@@ -269,10 +270,13 @@ impl:image_access Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
             _ => return error FlimgErr.ImageTooLarge,
         }
 
-        self.pool.mount_readonly_lane(img.lane, lane)! {
+        let handle = self.pool.mount_readonly_image(lane)! {
             .ChunkChecksumMismatch => return error FlimgErr.ChunkChecksumMismatch,
+            .LaneOccupied => return error FlimgErr.LaneExhausted,
             _ => return error FlimgErr.InvalidTerm,
         }
+        img.image_idx = handle.image_id;
+        img.term_base = handle.term_base;
 
         self.mounted_images.try_push(img)! {
             _ => return error FlimgErr.ImageTooLarge,

@@ -17,25 +17,29 @@ use flimg.{
     align,
     align_for,
 }
+use flimg_decl.DecodedHeader;
+use flimg_impl.{MappedCandidates, Slabs}
 use luna_base.{Blake3Hasher, Digest128, Digest256}
 use luna_pool.MappedBytes;
 use mmap_kit.{Mapping, ReadView}
 use std.fs.File;
 use std.prelude.*;
 use std.sync.{AtomicU64, OnceLock}
-use flimg_decl.DecodedHeader;
-use flimg_impl.{MappedCandidates, Slabs}
 
 pub struct MappedFlimg {
     pub header: FlimgHeader,
     mapping: MappedBytes,
     pub lane: u8 = 255u8,
+    pub image_idx: u32 = u32.MAX,
+    pub term_base: u32 = 0u32,
     pub decl_base: u32 = 0u32,
+
     -- Exclusive end of the relocated declaration range, set at mount.
     decl_end: u32 = 0u32,
     directory: Vec<FlimgSectionDesc>,
     chunks: usize,
     vector_binding: u32,
+
     -- Only successful validations are published. The directory is fixed at
     -- mount and each page is allocated on the first metadata query.
     header_pages: Vec<OnceLock<Vec<OnceLock<DecodedHeader>>>>,
@@ -57,7 +61,8 @@ pub struct MappedFlimg {
 -- Fixed-size hashing scratch is independent of image size. Mapping has
 -- no mutable byte-slice API for shared read-only pages.
 fn feed(hash: *Blake3Hasher, data: ReadView, header: bool)
-where requires separated(hash.state_view(), data'reach)
+where
+    requires separated(hash.state_view(), data'reach),
 {
     var block = Array<u8, 1024usize>.from_repeat(0u8);
     var pos = 0usize;

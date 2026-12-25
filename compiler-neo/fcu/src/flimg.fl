@@ -1,5 +1,5 @@
 {-
-    `luna_fcu.flimg` — 4 KiB 页对齐真正零拷贝 `.flimg`（FLIM v4）镜像契约与 `Linear` 段写入器。
+    `luna_fcu.flimg` — 4 KiB 页对齐真正零拷贝 `.flimg`（FLIM v5）镜像契约与 `Linear` 段写入器。
 
     核心不变量（根除 Stage-0 `flimg_codec.rs` 绕过零拷贝的缺陷）：
     - 12 个 4 KiB 对齐分区：Header / ChunkChecksumTable（64 KiB 按需核验） / ImportTable（1+31）
@@ -13,7 +13,7 @@ use std.prelude.*;
 
 pub const FLIMG_MAGIC: Array<u8, 4usize> = [0x46u8, 0x4Cu8, 0x49u8, 0x4Du8]; -- "FLIM"
 
-pub const FLIMG_FORMAT_VERSION: u32 = 4u32;
+pub const FLIMG_FORMAT_VERSION: u32 = 5u32;
 
 pub const FLIMG_PAGE_BYTES: usize = 4096usize;
 

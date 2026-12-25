@@ -88,7 +88,7 @@ fn mount(pool: *SemanticPool, owner: *MappedBytes) {
         ReadonlyLane
             .from_window(window, 66usize, WORDS, Vec<TermId>.new(), .indexed_prefix = 65u32)
             .unwrap();
-    pool.mount_readonly_lane(128u8, lane)! {
+    let _ = pool.mount_readonly_image(lane)! {
         _ => std.panic.panic("verified lane"),
     }
 }
@@ -135,10 +135,12 @@ test invalid_control_lane_is_not_a_cached_miss {
         let child = pool.try_mapped_term(128u8, 64u32).unwrap();
         let payload = [3u32, 1u32, child.raw_u32()];
         for _ in 0usize..2usize {
-            std.panic.assert(
-                pool.intern_checked(RawTermTag.normal_form_type, 0u32, payload.as_slice())
-                    matches error PoolErr.InvalidMapping,
-            );
+            std
+                .panic
+                .assert(
+                    pool.intern_checked(RawTermTag.normal_form_type, 0u32, payload.as_slice())
+                        matches error PoolErr.InvalidMapping,
+                );
         }
         std.panic.assert_eq(pool.local_term_count(), 64usize);
     }

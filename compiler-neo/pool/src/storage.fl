@@ -1,32 +1,53 @@
 {-
-    Hash-shard guards serialize duplicate probes. A lane mutex serializes
-    appends across shards. Readers only acquire the published length and
-    follow immutable page slots. Rows and their complete extra payload
-    become visible together through one release store.
+    Lock-free 16K-chunked local writable slab (2-level directory covering 2^31
+    terms with per-chunk independent extra word pages), unified hash shards
+    supporting both local and mounted structural entries, and lock-free
+    unbounded mounted readonly image directory with O(1) 64K-block lookup and
+    monotonic declaration-range binary search.
 -}
 use encoding.Info;
 use luna_base.ExtraSlice;
 use pages.Pages;
+use readonly.ReadonlyLane;
 use std.collections.HashMap;
-use std.mem.{AllocErr, Allocator}
+use std.mem.{AllocErr, Allocator, Box}
 use std.prelude.*;
-use std.sync.{AtomicUsize, Mutex}
+use std.sync.{AtomicBool, AtomicU32, AtomicUsize, Mutex, Send}
 use term_ids.{RawTermTag, TermId}
 
-const ROWS: usize = 128usize;
+-- Local writable space: 16,384 entries per chunk * 131,072 chunks = 2^31 terms.
+-- 2-level directory: 128 top-level slots * 1,024 chunks per L2 table.
+const CHUNK_SHIFT: u32 = 14u32;
+const CHUNK_LEN: usize = 16384usize;
+const CHUNK_MASK: usize = 16383usize;
+const DIR_L1_LEN: usize = 128usize;
+const DIR_L2_SHIFT: u32 = 10u32;
+const DIR_L2_LEN: usize = 1024usize;
+const DIR_L2_MASK: usize = 1023usize;
+const MAX_CHUNKS: u32 = 131072u32;
 
-const ROW_SHIFT: u32 = 7u32;
-
-const ROW_MASK: usize = 127usize;
-
+-- Per-chunk extra word page geometry (256 u32 = 1 KiB per page).
 const WORDS: usize = 256usize;
-
 const WORD_SHIFT: u32 = 8u32;
-
 const WORD_MASK: usize = 255usize;
 
--- Keep all 5 fields of a term row in a single 24-byte cache-line-aligned
--- entry so every lookup touches 1 cache line instead of 4 separate arrays.
+-- Unbounded mounted readonly directory: 128 * 1,024 = 131,072 images max,
+-- plus a 64K-term coarse lookup directory (32 * 1,024 = 32,768 blocks = 2^31 terms).
+const MOUNT_L1_LEN: usize = 128usize;
+const MOUNT_L2_SHIFT: u32 = 10u32;
+const MOUNT_L2_LEN: usize = 1024usize;
+const MOUNT_L2_MASK: usize = 1023usize;
+const MAX_MOUNTED_IMAGES: u32 = 131072u32;
+
+const MOUNT_DIR_SHIFT: u32 = 16u32;
+const MOUNT_DIR_L1_LEN: usize = 32usize;
+const MOUNT_DIR_L2_SHIFT: u32 = 10u32;
+const MOUNT_DIR_L2_LEN: usize = 1024usize;
+const MOUNT_DIR_L2_MASK: usize = 1023usize;
+const MOUNT_DIR_MAX_BLOCKS: usize = 32768usize;
+
+-- Keep all 5 fields of a term row in a single 24-byte entry so every lookup
+-- touches one cache line instead of four separate arrays.
 struct RowEntry {
     hash: u64,
     data: u32,
@@ -41,71 +62,195 @@ impl RowEntry {
     const EMPTY: Self = Self { hash: 0u64, data: 0u32, len: 0u32, chain: null, tag: RawTermTag.primitive }
 }
 
-struct RowPage {
-    entries: Array<RowEntry, ROWS>,
-}
-
-impl RowPage {
-    fn new() -> Self {
-        Self { entries: Array<RowEntry, ROWS>.from_repeat(RowEntry.EMPTY) }
-    }
-}
-
-struct Lane where A :- Allocator, quote alloc: lift *A {
-    tail: Mutex<usize>,
-    published: AtomicUsize,
-    rows: Pages<RowPage, A, alloc>,
+-- Single 16,384-term chunk with its own independent extra word buffer.
+-- `RowEntry.data` stores a chunk-local u32 offset, permanently eliminating
+-- 4 GiB global extra overflow. `entries` is allocated once and never moves.
+struct RowChunk where A :- Allocator, quote alloc: lift *A {
+    published: AtomicU32,
+    entries: Vec<RowEntry, .A = A, .allocator = alloc>,
     extra: Pages<u32, A, alloc>,
+    extra_tail: usize,
 }
 
-struct Shard where A :- Allocator, quote alloc: lift *A {
-    lock: Mutex<usize>,
-    heads: HashMap<u64, TermId, .A = A, .allocator = alloc>,
-}
-
-impl Shard<A, alloc> where A :- Allocator, quote alloc: lift *A {
-    fn reserve(*self) -> !AllocErr void = self.heads.try_reserve(1usize);
-
-    fn install(*self, hash: u64, id: TermId) -> !AllocErr void {
-        let _ = self.heads.try_insert(hash, id)!;
+impl RowChunk<A, alloc> where A :- Allocator, quote alloc: lift *A {
+    fn try_new(chunk_id: u32) -> !AllocErr Self {
+        var entries = Vec<RowEntry, .A = A, .allocator = alloc>.try_with_capacity(CHUNK_LEN)!;
+        for _ in 0usize..CHUNK_LEN {
+            entries.try_push(RowEntry.EMPTY)!;
+        }
+        let initial = if chunk_id == 0u32 { 64u32 } else { 0u32 }
+        Self {
+            published: AtomicU32.new(initial),
+            entries: entries,
+            extra: Pages<u32, A, alloc>.new(),
+            extra_tail: 0usize,
+        }
     }
 
-    fn new() -> Self =
-        Self {
-            lock: Mutex<usize>.new(0usize),
-            heads: HashMap<u64, TermId, .A = A, .allocator = alloc>.new(),
+    -- Reserve contiguous space in this chunk's own extra slab. Oversize payloads
+    -- own a whole page of their exact length and the next append starts a fresh page.
+    -- Returns `AllocErr.InvalidLayout` if this chunk's local u32 extra space is full
+    -- so the caller can transparently roll over to a fresh chunk.
+    fn append_words(*self, words: Slice<u32>) -> !AllocErr u32 {
+        var start = self.extra_tail.*;
+        let rem = builtin.math.bit_and(start, WORD_MASK);
+        let room = WORDS - rem;
+        if room < words.len() and room != WORDS {
+            let aligned? = start.checked_add(room) else { return error AllocErr.InvalidLayout; }
+            start = aligned;
         }
+        return error AllocErr.InvalidLayout while start > u32.MAX.as(usize)
+            or words.len() > u32.MAX.as(usize) - start;
+        let width = WORDS.max(words.len());
+        let data = self.extra.slot(start.wrapping_shr(WORD_SHIFT))!;
+        if data.is_empty() {
+            data.try_reserve(width)!;
+            data.try_extend_from_slice(words)!;
+            for _ in words.len()..width {
+                data.try_push(0u32)!;
+            }
+        } else {
+            let base = builtin.math.bit_and(start, WORD_MASK);
+            for i in 0usize..words.len() {
+                data[base + i].* = words[i].*;
+            }
+        }
+        let end = start + words.len();
+        let end_rem = builtin.math.bit_and(end, WORD_MASK);
+        let padding = if width > WORDS and end_rem != 0usize { WORDS - end_rem } else { 0usize }
+        self.extra_tail.* = end.checked_add(padding).unwrap_or(u32.MAX.as(usize) + 1usize);
+        start.as(u32)
+    }
+
+    ^attrs.compilation.inline_always
+    fn word_at(*self, start: u32, len: u32, i: usize) -> ?u32 {
+        return null while i >= len.as(usize);
+        let s = start.as(usize);
+        self.extra.read(s.wrapping_shr(WORD_SHIFT)).get(builtin.math.bit_and(s, WORD_MASK) + i)
+    }
+
+    ^attrs.compilation.inline_always
+    fn matches_entry(*self, offset: usize, tag: RawTermTag, data: u32, words: Slice<u32>) -> bool {
+        let e = self.entries[offset].*;
+        return false while tag != e.tag or words.len() != e.len.as(usize);
+        return data == e.data while words.is_empty();
+        let start = e.data.as(usize);
+        let page = self.extra.read(start.wrapping_shr(WORD_SHIFT));
+        let base = builtin.math.bit_and(start, WORD_MASK);
+        for i in 0usize..words.len() {
+            return false while page[base + i].* != words[i].*;
+        }
+        true
+    }
 }
 
-impl Lane<A, alloc> where A :- Allocator, quote alloc: lift *A {
+struct L2Table {
+    chunks: Array<AtomicUsize, DIR_L2_LEN>,
+}
+
+impl L2Table {
+    fn new() -> Self {
+        Self { chunks: Array<AtomicUsize, DIR_L2_LEN>.from_fn(|_i| AtomicUsize.new(0usize)) }
+    }
+}
+
+struct SharedCursor {
+    chunk_id: u32 = u32.MAX,
+    cursor: u32 = 0u32,
+    limit: u32 = 0u32,
+}
+
+unsafe impl Send for SharedCursor {}
+
+-- Thread-local exclusive chunk cursor for lock-free local term allocation.
+-- Affine (non-Copy) so two writers can never alias the same exclusive chunk.
+pub struct PoolLocal {
+    pool_session: u64 = 0u64,
+    chunk_id: u32 = u32.MAX,
+    cursor: u32 = 0u32,
+    limit: u32 = 0u32,
+}
+
+derive Eq, Debug for PoolLocal;
+
+impl PoolLocal {
+    pub pure fn new() -> Self = Self {}
+
+    pub pure fn default() -> Self = Self {}
+
+    pub fn chunk_id(*self) -> ?u32 = if self.chunk_id.* == u32.MAX { null } else { self.chunk_id.* }
+
+    pub fn remaining(*self) -> u32 = self.limit.* - self.cursor.*;
+}
+
+struct LocalSlab where A :- Allocator, quote alloc: lift *A {
+    dir_l1: Array<AtomicUsize, DIR_L1_LEN>,
+    next_chunk: AtomicU32,
+    allocated_terms: AtomicUsize,
+    shared_writer: Mutex<SharedCursor>,
+}
+
+impl Drop for LocalSlab<A, alloc> where A :- Allocator, quote alloc: lift *A {
+    fn drop(*self) {
+        for l1 in 0usize..DIR_L1_LEN {
+            let l2_addr = self.dir_l1[l1].swap(0usize, .acq_rel);
+            continue while l2_addr == 0usize;
+            let l2_table = unsafe { builtin.mem.raw_ptr(L2Table, l2_addr) }
+            for l2 in 0usize..DIR_L2_LEN {
+                let chunk_addr = l2_table.chunks[l2].swap(0usize, .acq_rel);
+                continue while chunk_addr == 0usize;
+                let chunk_ptr = unsafe { builtin.mem.raw_ptr(RowChunk<A, alloc>, chunk_addr) }
+                let chunk_box = unsafe {
+                    Box<RowChunk<A, alloc>, .A = A, .allocator = alloc>.from_raw(chunk_ptr)
+                }
+                builtin.mem.drop(chunk_box);
+            }
+            let l2_box = unsafe { Box<L2Table, .A = A, .allocator = alloc>.from_raw(l2_table) }
+            builtin.mem.drop(l2_box);
+        }
+    }
+}
+
+impl LocalSlab<A, alloc> where A :- Allocator, quote alloc: lift *A {
     fn new() -> Self {
         Self {
-            tail: Mutex<usize>.new(0usize),
-            published: AtomicUsize.new(0usize),
-            rows: Pages<RowPage, A, alloc>.new(),
-            extra: Pages<u32, A, alloc>.new(),
+            dir_l1: Array<AtomicUsize, DIR_L1_LEN>.from_fn(|_i| AtomicUsize.new(0usize)),
+            next_chunk: AtomicU32.new(0u32),
+            allocated_terms: AtomicUsize.new(0usize),
+            shared_writer: Mutex<SharedCursor>.new(SharedCursor {}),
         }
     }
 
     ^attrs.compilation.inline_always
-    fn index(id: TermId) -> usize {
-        let raw = id.local_idx().as(usize);
-        if id.lane() == 0u8 { raw - 64usize } else { raw }
-    }
-
-    fn length(*self, lane: u8) -> usize {
-        self.published.load(.acquire) + (lane == 0u8).select(64usize, 0usize)
+    fn chunk_at(*self, chunk_id: u32) -> ?*RowChunk<A, alloc> {
+        let l1_idx = chunk_id.wrapping_shr(DIR_L2_SHIFT).as(usize);
+        return null while l1_idx >= DIR_L1_LEN;
+        let l2_addr = self.dir_l1[l1_idx].load(.acquire);
+        return null while l2_addr == 0usize;
+        let l2_table = unsafe { builtin.mem.raw_ptr(L2Table, l2_addr) }
+        let l2_idx = builtin.math.bit_and(chunk_id.as(usize), DIR_L2_MASK);
+        let chunk_addr = l2_table.chunks[l2_idx].load(.acquire);
+        return null while chunk_addr == 0usize;
+        unsafe { builtin.mem.raw_ptr(RowChunk<A, alloc>, chunk_addr) }
     }
 
     ^attrs.compilation.inline_always
-    fn contains(*self, id: TermId) -> bool = Self.index(id) < self.published.load(.acquire);
+    fn chunk_and_offset(*self, id: TermId) -> ?Tuple<*RowChunk<A, alloc>, usize> {
+        let raw = id.raw_u32();
+        let chunk_id = raw.wrapping_shr(CHUNK_SHIFT);
+        let offset = builtin.math.bit_and(raw.as(usize), CHUNK_MASK);
+        let chunk = self.chunk_at(chunk_id)?;
+        return null while offset >= chunk.published.load(.acquire).as(usize);
+        (chunk, offset)
+    }
+
+    ^attrs.compilation.inline_always
+    fn contains(*self, id: TermId) -> bool = self.chunk_and_offset(id).is_some();
 
     ^attrs.compilation.inline_always
     fn entry_at(*self, id: TermId) -> ?RowEntry {
-        let index = Self.index(id);
-        return null while index >= self.published.load(.acquire);
-        let page = self.rows.read(index.wrapping_shr(ROW_SHIFT)).get_ref(0usize).unwrap();
-        page.entries[builtin.math.bit_and(index, ROW_MASK)].*
+        let (chunk, offset) = self.chunk_and_offset(id)?;
+        chunk.entries[offset].*
     }
 
     ^attrs.compilation.inline_always
@@ -130,11 +275,21 @@ impl Lane<A, alloc> where A :- Allocator, quote alloc: lift *A {
     }
 
     ^attrs.compilation.inline_always
+    fn extra_len(*self, id: TermId) -> usize = self.entry_at(id).unwrap().len.as(usize);
+
+    ^attrs.compilation.inline_always
     fn extra_word(*self, id: TermId, i: usize) -> ?u32 {
-        let e? = self.entry_at(id) else { return null; }
-        return null while i >= e.len.as(usize);
-        let start = e.data.as(usize);
-        self.extra.read(start.wrapping_shr(WORD_SHIFT)).get(builtin.math.bit_and(start, WORD_MASK) + i)
+        let (chunk, offset) = self.chunk_and_offset(id)?;
+        let e = chunk.entries[offset].*;
+        chunk.word_at(e.data, e.len, i)
+    }
+
+    ^attrs.compilation.inline_always
+    fn word_in(*self, id: TermId, r: Info, i: usize) -> ?u32 {
+        return null while i >= r.len.as(usize);
+        let chunk_id = id.raw_u32().wrapping_shr(CHUNK_SHIFT);
+        let chunk = self.chunk_at(chunk_id)?;
+        chunk.word_at(r.data, r.len, i)
     }
 
     ^attrs.compilation.inline_always
@@ -144,90 +299,509 @@ impl Lane<A, alloc> where A :- Allocator, quote alloc: lift *A {
     }
 
     ^attrs.compilation.inline_always
-    fn word(*self, r: Info, i: usize) -> ?u32 {
-        return null while i >= r.len.as(usize);
-        let start = r.data.as(usize);
-        self.extra.read(start.wrapping_shr(WORD_SHIFT)).get(builtin.math.bit_and(start, WORD_MASK) + i)
-    }
-
-    ^attrs.compilation.inline_always
     fn matches_local(*self, id: TermId, tag: RawTermTag, data: u32, words: Slice<u32>) -> bool {
-        let e = self.entry_at(id).unwrap();
-        return false while tag != e.tag or words.len() != e.len.as(usize);
-        return data == e.data while words.is_empty();
-        let start = e.data.as(usize);
-        let page = self.extra.read(start.wrapping_shr(WORD_SHIFT));
-        let base = builtin.math.bit_and(start, WORD_MASK);
-        for i in 0usize..words.len() {
-            return false while page[base + i].* != words[i].*;
-        }
-        true
+        let (chunk, offset)? = self.chunk_and_offset(id) else { return false; }
+        chunk.matches_entry(offset, tag, data, words)
     }
 
-    -- Reserve contiguous space. Oversize payloads own a whole page of
-    -- their exact length and the next append starts a fresh page.
-    fn append_words(*self, tail: usize, words: Slice<u32>) -> !AllocErr Tuple<u32, usize> {
-        var start = tail;
-        let rem = builtin.math.bit_and(start, WORD_MASK);
-        let room = WORDS - rem;
-        if room < words.len() and room != WORDS {
-            start = start.checked_add(room).ok_or(AllocErr.OutOfMemory)!;
+    fn claim_chunk(*self) -> !AllocErr u32 {
+        self
+            .next_chunk
+            .fetch_update(.acq_rel, .acquire, |n| if n < MAX_CHUNKS { n + 1u32 } else { null })! {
+            _ => return error AllocErr.OutOfMemory,
         }
-        return error AllocErr.OutOfMemory while start > u32.MAX.as(usize)
-            or words.len() > u32.MAX.as(usize) - start;
-        let width = WORDS.max(words.len());
-        let data = self.extra.slot(start.wrapping_shr(WORD_SHIFT))!;
-        if data.is_empty() {
-            data.try_reserve(width)!;
-            data.try_extend_from_slice(words)!;
-            for _ in words.len()..width {
-                data.try_push(0u32)!;
-            }
-        } else {
-            let base = builtin.math.bit_and(start, WORD_MASK);
-            for i in 0usize..words.len() {
-                data[base + i].* = words[i].*;
-            }
-        }
-        let end = start + words.len();
-        let end_rem = builtin.math.bit_and(end, WORD_MASK);
-        let padding = if width > WORDS and end_rem != 0usize { WORDS - end_rem } else { 0usize }
-        let next_tail = end.checked_add(padding).unwrap_or(u32.MAX.as(usize));
-        (start.as(u32), next_tail)
     }
 
-    fn append(
+    fn ensure_l2(*self, l1_idx: usize) -> !AllocErr *L2Table {
+        let existing = self.dir_l1[l1_idx].load(.acquire);
+        if existing != 0usize {
+            return unsafe { builtin.mem.raw_ptr(L2Table, existing) }
+        }
+        let fresh = Box<L2Table, .A = A, .allocator = alloc>.try_new(L2Table.new())!;
+        let ptr = fresh.into_raw();
+        let addr = unsafe { builtin.mem.ptr_addr(ptr) }
+        self.dir_l1[l1_idx].compare_exchange(0usize, addr, .acq_rel, .acquire) match {
+            _! => ptr,
+            error err => {
+                let redundant = unsafe { Box<L2Table, .A = A, .allocator = alloc>.from_raw(ptr) }
+                builtin.mem.drop(redundant);
+                unsafe { builtin.mem.raw_ptr(L2Table, err.current()) }
+            },
+        }
+    }
+
+    fn allocate_chunk(*self, chunk_id: u32) -> !AllocErr *RowChunk<A, alloc> {
+        let l1_idx = chunk_id.wrapping_shr(DIR_L2_SHIFT).as(usize);
+        let l2_idx = builtin.math.bit_and(chunk_id.as(usize), DIR_L2_MASK);
+        let l2_table = self.ensure_l2(l1_idx)!;
+        let chunk = RowChunk<A, alloc>.try_new(chunk_id)!;
+        let boxed = Box<RowChunk<A, alloc>, .A = A, .allocator = alloc>.try_new(chunk)!;
+        let ptr = boxed.into_raw();
+        l2_table.chunks[l2_idx].store(unsafe { builtin.mem.ptr_addr(ptr) }, .release);
+        ptr
+    }
+
+    fn append_into_cursor(
         *self,
-        lane: u8,
+        chunk_id_slot: *u32,
+        cursor_slot: *u32,
+        limit_slot: *u32,
         tag: RawTermTag,
         data: u32,
         words: Slice<u32>,
         hash: u64,
         prev: ?TermId,
     ) -> !AllocErr TermId {
-        let guard = self.tail.lock();
-        let index = self.published.load(.relaxed);
-        let idx = index + (lane == 0u8).select(64usize, 0usize);
-        let id? = TermId.pack(lane, idx.as(u32)) else { return error AllocErr.OutOfMemory; }
-        let slot = self.rows.slot(index.wrapping_shr(ROW_SHIFT))!;
-        if slot.is_empty() {
-            var block = Vec<RowPage, .A = A, .allocator = alloc>.try_with_capacity(1usize)!;
-            block.try_push(RowPage.new())!;
-            slot.* = block;
+        for _ in 0usize..2usize {
+            var chunk_ptr: *RowChunk<A, alloc> = if cursor_slot.* < limit_slot.* {
+                self.chunk_at(chunk_id_slot.*).unwrap()
+            } else {
+                let cid = self.claim_chunk()!;
+                let ptr = self.allocate_chunk(cid)!;
+                chunk_id_slot.* = cid;
+                cursor_slot.* = if cid == 0u32 { 64u32 } else { 0u32 }
+                limit_slot.* = CHUNK_LEN.as(u32);
+                ptr
+            }
+
+            let cid = chunk_id_slot.*;
+            let offset = cursor_slot.*;
+            let id? = TermId.from_raw(cid.wrapping_shl(CHUNK_SHIFT) + offset) else {
+                return error AllocErr.OutOfMemory;
+            }
+            let d = if words.is_empty() {
+                data
+            } else {
+                chunk_ptr.append_words(words) match {
+                    word_start! => word_start,
+                    error AllocErr.InvalidLayout => {
+                        -- This chunk's local 4 GiB extra space is exhausted; roll
+                        -- over to a fresh chunk if any rows were already written here.
+                        let start_off = if cid == 0u32 { 64u32 } else { 0u32 }
+                        return error AllocErr.OutOfMemory while offset == start_off;
+                        cursor_slot.* = limit_slot.*;
+                        continue;
+                    },
+                    error e => return error e,
+                }
+            }
+            chunk_ptr
+                .entries[offset.as(usize)]
+                .* = RowEntry { hash: hash, data: d, len: words.len().as(u32), chain: prev, tag: tag }
+            cursor_slot.* = offset + 1u32;
+            chunk_ptr.published.store(offset + 1u32, .release);
+            let _ = self.allocated_terms.fetch_add(1usize, .release);
+            return id;
         }
-        let page = slot.get_ref(0usize).unwrap();
-        let i = builtin.math.bit_and(index, ROW_MASK);
-        let d = if words.is_empty() {
-            data
-        } else {
-            let (word_start, next_tail) = self.append_words(guard.as_ptr().*, words)!;
-            guard.as_ptr().* = next_tail;
-            word_start
+        error AllocErr.OutOfMemory
+    }
+
+    fn append_local(
+        *self,
+        session: u64,
+        local: *PoolLocal,
+        tag: RawTermTag,
+        data: u32,
+        words: Slice<u32>,
+        hash: u64,
+        prev: ?TermId,
+    ) -> !AllocErr TermId {
+        if local.pool_session.* == 0u64 {
+            local.pool_session.* = session;
         }
-        page
-            .entries[i]
-            .* = RowEntry { hash: hash, data: d, len: words.len().as(u32), chain: prev, tag: tag }
-        self.published.store(index + 1usize, .release);
-        id
+        if local.pool_session.* != session {
+            -- Cross-pool PoolLocal misuse: fall back to the pool's shared cursor
+            -- rather than corrupting another pool's chunk.
+            return self.append_shared(tag, data, words, hash, prev);
+        }
+        self.append_into_cursor(local.chunk_id, local.cursor, local.limit, tag, data, words, hash, prev)
+    }
+
+    fn append_shared(
+        *self,
+        tag: RawTermTag,
+        data: u32,
+        words: Slice<u32>,
+        hash: u64,
+        prev: ?TermId,
+    ) -> !AllocErr TermId {
+        let guard = self.shared_writer.lock();
+        let state = guard.as_ptr();
+        self.append_into_cursor(state.chunk_id, state.cursor, state.limit, tag, data, words, hash, prev)
+    }
+
+    fn collect_local_terms(*self, out: *Vec<TermId>) {
+        let limit = self.next_chunk.load(.acquire);
+        let max_l1 = ((limit.as(usize) + DIR_L2_LEN - 1usize) / DIR_L2_LEN).min(DIR_L1_LEN);
+        for l1 in 0usize..max_l1 {
+            let l2_addr = self.dir_l1[l1].load(.acquire);
+            continue while l2_addr == 0usize;
+            let l2_table = unsafe { builtin.mem.raw_ptr(L2Table, l2_addr) }
+            for l2 in 0usize..DIR_L2_LEN {
+                let chunk_id = (l1 * DIR_L2_LEN + l2).as(u32);
+                break while chunk_id >= limit;
+                let chunk_addr = l2_table.chunks[l2].load(.acquire);
+                continue while chunk_addr == 0usize;
+                let chunk = unsafe { builtin.mem.raw_ptr(RowChunk<A, alloc>, chunk_addr) }
+                let start = if chunk_id == 0u32 { 64u32 } else { 0u32 }
+                let end = chunk.published.load(.acquire);
+                let base = chunk_id.wrapping_shl(CHUNK_SHIFT);
+                for off in start..end {
+                    out.push(TermId.from_raw(base + off).unwrap());
+                }
+            }
+        }
+    }
+
+    fn allocated_chunk_count(*self) -> u32 = self.next_chunk.load(.acquire);
+
+    fn count(*self) -> usize = 64usize + self.allocated_terms.load(.acquire);
+}
+
+-- Unified dedup shard: stores both local writable terms and mounted structural
+-- prefix terms. Local terms chain intrusively through `RowEntry.chain`; mounted
+-- structural terms chain through `mounted_chains` only on 64-bit hash collisions.
+struct Shard where A :- Allocator, quote alloc: lift *A {
+    lock: Mutex<usize>,
+    heads: HashMap<u64, TermId, .A = A, .allocator = alloc>,
+    mounted_chains: HashMap<TermId, TermId, .A = A, .allocator = alloc>,
+}
+
+impl Shard<A, alloc> where A :- Allocator, quote alloc: lift *A {
+    fn reserve(*self, extra: usize) -> !AllocErr void {
+        self.heads.try_reserve(extra)!;
+    }
+
+    fn reserve_mounted(*self, extra: usize) -> !AllocErr void {
+        self.heads.try_reserve(extra)!;
+        self.mounted_chains.try_reserve(extra)!;
+    }
+
+    fn install_local(*self, hash: u64, id: TermId) -> !AllocErr void {
+        let _ = self.heads.try_insert(hash, id)!;
+    }
+
+    fn install_mounted(*self, hash: u64, id: TermId) -> !AllocErr void {
+        if self.heads.get(hash) is prev? do {
+            let _ = self.mounted_chains.try_insert(id, prev)!;
+        }
+        let _ = self.heads.try_insert(hash, id)!;
+    }
+
+    fn new() -> Self =
+        Self {
+            lock: Mutex<usize>.new(0usize),
+            heads: HashMap<u64, TermId, .A = A, .allocator = alloc>.new(),
+            mounted_chains: HashMap<TermId, TermId, .A = A, .allocator = alloc>.new(),
+        }
+}
+
+struct MountU32L2Table {
+    entries: Array<AtomicU32, MOUNT_DIR_L2_LEN>,
+}
+
+impl MountU32L2Table {
+    fn new() -> Self {
+        Self { entries: Array<AtomicU32, MOUNT_DIR_L2_LEN>.from_fn(|_i| AtomicU32.new(u32.MAX)) }
+    }
+}
+
+-- Lock-free directory for unbounded mounted readonly `.flimg` images.
+-- Readers never lock: every `ReadonlyLane` lives in a stable heap `Box`,
+-- every L2 table is allocated once and freed on `SemanticPool.drop`.
+struct MountedTable where A :- Allocator, quote alloc: lift *A {
+    img_l1: Array<AtomicUsize, MOUNT_L1_LEN>,
+    dir_l1: Array<AtomicUsize, MOUNT_DIR_L1_LEN>,
+    anchored_l1: Array<AtomicUsize, MOUNT_L1_LEN>,
+    unindexed_l1: Array<AtomicUsize, MOUNT_L1_LEN>,
+    count: AtomicU32,
+    anchored_count: AtomicU32,
+    unindexed_count: AtomicU32,
+    next_base: AtomicU32,
+    decls_monotonic: AtomicBool,
+    prev_decl_end: u32,
+}
+
+impl Drop for MountedTable<A, alloc> where A :- Allocator, quote alloc: lift *A {
+    fn drop(*self) {
+        for l1 in 0usize..MOUNT_L1_LEN {
+            let l2_addr = self.img_l1[l1].swap(0usize, .acq_rel);
+            if l2_addr != 0usize {
+                let l2_table = unsafe { builtin.mem.raw_ptr(L2Table, l2_addr) }
+                for l2 in 0usize..MOUNT_L2_LEN {
+                    let img_addr = l2_table.chunks[l2].swap(0usize, .acq_rel);
+                    continue while img_addr == 0usize;
+                    let img_ptr = unsafe { builtin.mem.raw_ptr(ReadonlyLane, img_addr) }
+                    let img_box = unsafe { Box<ReadonlyLane, .A = A, .allocator = alloc>.from_raw(img_ptr) }
+                    builtin.mem.drop(img_box);
+                }
+                let l2_box = unsafe { Box<L2Table, .A = A, .allocator = alloc>.from_raw(l2_table) }
+                builtin.mem.drop(l2_box);
+            }
+            let anc_addr = self.anchored_l1[l1].swap(0usize, .acq_rel);
+            if anc_addr != 0usize {
+                let anc_ptr = unsafe { builtin.mem.raw_ptr(MountU32L2Table, anc_addr) }
+                let anc_box = unsafe { Box<MountU32L2Table, .A = A, .allocator = alloc>.from_raw(anc_ptr) }
+                builtin.mem.drop(anc_box);
+            }
+            let uni_addr = self.unindexed_l1[l1].swap(0usize, .acq_rel);
+            if uni_addr != 0usize {
+                let uni_ptr = unsafe { builtin.mem.raw_ptr(MountU32L2Table, uni_addr) }
+                let uni_box = unsafe { Box<MountU32L2Table, .A = A, .allocator = alloc>.from_raw(uni_ptr) }
+                builtin.mem.drop(uni_box);
+            }
+        }
+        for l1 in 0usize..MOUNT_DIR_L1_LEN {
+            let dir_addr = self.dir_l1[l1].swap(0usize, .acq_rel);
+            continue while dir_addr == 0usize;
+            let dir_ptr = unsafe { builtin.mem.raw_ptr(MountU32L2Table, dir_addr) }
+            let dir_box = unsafe { Box<MountU32L2Table, .A = A, .allocator = alloc>.from_raw(dir_ptr) }
+            builtin.mem.drop(dir_box);
+        }
+    }
+}
+
+impl MountedTable<A, alloc> where A :- Allocator, quote alloc: lift *A {
+    fn new() -> Self {
+        Self {
+            img_l1: Array<AtomicUsize, MOUNT_L1_LEN>.from_fn(|_i| AtomicUsize.new(0usize)),
+            dir_l1: Array<AtomicUsize, MOUNT_DIR_L1_LEN>.from_fn(|_i| AtomicUsize.new(0usize)),
+            anchored_l1: Array<AtomicUsize, MOUNT_L1_LEN>.from_fn(|_i| AtomicUsize.new(0usize)),
+            unindexed_l1: Array<AtomicUsize, MOUNT_L1_LEN>.from_fn(|_i| AtomicUsize.new(0usize)),
+            count: AtomicU32.new(0u32),
+            anchored_count: AtomicU32.new(0u32),
+            unindexed_count: AtomicU32.new(0u32),
+            next_base: AtomicU32.new(TermId.MOUNTED_SPACE_BASE),
+            decls_monotonic: AtomicBool.new(true),
+            prev_decl_end: 0u32,
+        }
+    }
+
+    ^attrs.compilation.inline_always
+    fn len(*self) -> usize = self.count.load(.acquire).as(usize);
+
+    ^attrs.compilation.inline_always
+    fn get(*self, idx: usize) -> ?*ReadonlyLane {
+        return null while idx >= self.count.load(.acquire).as(usize);
+        let l1 = idx.wrapping_shr(MOUNT_L2_SHIFT);
+        let l2_addr = self.img_l1[l1].load(.acquire);
+        return null while l2_addr == 0usize;
+        let l2_table = unsafe { builtin.mem.raw_ptr(L2Table, l2_addr) }
+        let img_addr = l2_table.chunks[builtin.math.bit_and(idx, MOUNT_L2_MASK)].load(.acquire);
+        return null while img_addr == 0usize;
+        unsafe { builtin.mem.raw_ptr(ReadonlyLane, img_addr) }
+    }
+
+    ^attrs.compilation.inline_always
+    fn dir_get(*self, block: usize) -> u32 {
+        return u32.MAX while block >= MOUNT_DIR_MAX_BLOCKS;
+        let l1 = block.wrapping_shr(MOUNT_DIR_L2_SHIFT);
+        let l2_addr = self.dir_l1[l1].load(.acquire);
+        return u32.MAX while l2_addr == 0usize;
+        let l2_table = unsafe { builtin.mem.raw_ptr(MountU32L2Table, l2_addr) }
+        l2_table.entries[builtin.math.bit_and(block, MOUNT_DIR_L2_MASK)].load(.acquire)
+    }
+
+    ^attrs.compilation.inline_always
+    fn anchored_at(*self, pos: usize) -> usize {
+        let l1 = pos.wrapping_shr(MOUNT_L2_SHIFT);
+        let l2_addr = self.anchored_l1[l1].load(.acquire);
+        let l2_table = unsafe { builtin.mem.raw_ptr(MountU32L2Table, l2_addr) }
+        l2_table.entries[builtin.math.bit_and(pos, MOUNT_L2_MASK)].load(.acquire).as(usize)
+    }
+
+    ^attrs.compilation.inline_always
+    fn unindexed_at(*self, pos: usize) -> usize {
+        let l1 = pos.wrapping_shr(MOUNT_L2_SHIFT);
+        let l2_addr = self.unindexed_l1[l1].load(.acquire);
+        let l2_table = unsafe { builtin.mem.raw_ptr(MountU32L2Table, l2_addr) }
+        l2_table.entries[builtin.math.bit_and(pos, MOUNT_L2_MASK)].load(.acquire).as(usize)
+    }
+
+    -- O(1) lookup via the 64K-term coarse directory, with O(log K) binary
+    -- search within the block when multiple tiny images share one 64K span.
+    ^attrs.compilation.inline_always
+    fn find_by_term(*self, raw: u32) -> ?usize {
+        return null while raw < TermId.MOUNTED_SPACE_BASE or raw >= TermId.MOUNTED_SPACE_LIMIT;
+        let n = self.count.load(.acquire).as(usize);
+        return null while n == 0usize;
+        let block = (raw - TermId.MOUNTED_SPACE_BASE).wrapping_shr(MOUNT_DIR_SHIFT).as(usize);
+        let first = self.dir_get(block);
+        return null while first == u32.MAX;
+        let start = first.as(usize);
+        return null while start >= n;
+        let img0 = self.get(start)?;
+        if raw >= img0.term_base.* and raw < img0.term_end.* {
+            return start;
+        }
+        return null while raw < img0.term_base.*;
+        let next_first = self.dir_get(block + 1usize);
+        var hi = if next_first == u32.MAX { n } else { (next_first.as(usize) + 1usize).min(n) }
+        var lo = start + 1usize;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2usize;
+            let m = self.get(mid).unwrap();
+            if raw < m.term_end.* {
+                hi = mid;
+            } else {
+                lo = mid + 1usize;
+            }
+        }
+        return null while lo >= n;
+        let hit = self.get(lo)?;
+        return lo while raw >= hit.term_base.* and raw < hit.term_end.*;
+        null
+    }
+
+    -- O(log M) binary search over monotonic `[decl_base, decl_end)` ranges of
+    -- anchored images. Returns null immediately if `raw_decl` lies outside all
+    -- mounted anchored ranges (e.g., local declarations of the current package).
+    fn find_anchored_by_decl(*self, raw_decl: u32) -> ?usize {
+        let total = self.anchored_count.load(.acquire).as(usize);
+        return null while total == 0usize;
+        let last_idx = self.anchored_at(total - 1usize);
+        let last_img = self.get(last_idx)?;
+        return null while raw_decl >= last_img.decl_end.*;
+        var lo = 0usize;
+        var hi = total;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2usize;
+            let img = self.get(self.anchored_at(mid)).unwrap();
+            if raw_decl < img.decl_end.* {
+                hi = mid;
+            } else {
+                lo = mid + 1usize;
+            }
+        }
+        return null while lo >= total;
+        let idx = self.anchored_at(lo);
+        let hit = self.get(idx)?;
+        return idx while raw_decl >= hit.decl_base.* and raw_decl < hit.decl_end.*;
+        null
+    }
+
+    fn ensure_img_l2(*self, idx: usize) -> !AllocErr *L2Table {
+        let l1 = idx.wrapping_shr(MOUNT_L2_SHIFT);
+        let existing = self.img_l1[l1].load(.acquire);
+        if existing != 0usize {
+            return unsafe { builtin.mem.raw_ptr(L2Table, existing) }
+        }
+        let fresh = Box<L2Table, .A = A, .allocator = alloc>.try_new(L2Table.new())!;
+        let ptr = fresh.into_raw();
+        self.img_l1[l1].store(unsafe { builtin.mem.ptr_addr(ptr) }, .release);
+        ptr
+    }
+
+    fn ensure_u32_l2(slot: *AtomicUsize) -> !AllocErr *MountU32L2Table {
+        let existing = slot.load(.acquire);
+        if existing != 0usize {
+            return unsafe { builtin.mem.raw_ptr(MountU32L2Table, existing) }
+        }
+        let fresh = Box<MountU32L2Table, .A = A, .allocator = alloc>.try_new(MountU32L2Table.new())!;
+        let ptr = fresh.into_raw();
+        slot.store(unsafe { builtin.mem.ptr_addr(ptr) }, .release);
+        ptr
+    }
+
+    -- Caller holds all 64 shard locks, serializing mounts cleanly.
+    -- Pre-allocates every L2 table before publishing so failures leave zero side effects.
+    fn prepare_slot(
+        *self,
+        term_base: u32,
+        term_end: u32,
+        has_anchored: bool,
+        is_unindexed: bool,
+    ) -> !AllocErr u32 {
+        let idx = self.count.load(.relaxed);
+        return error AllocErr.OutOfMemory while idx >= MAX_MOUNTED_IMAGES;
+        let _ = self.ensure_img_l2(idx.as(usize))!;
+        if term_end > term_base {
+            let first_block =
+                (term_base - TermId.MOUNTED_SPACE_BASE).wrapping_shr(MOUNT_DIR_SHIFT).as(usize);
+            let last_block =
+                (term_end - 1u32 - TermId.MOUNTED_SPACE_BASE).wrapping_shr(MOUNT_DIR_SHIFT).as(usize);
+            let first_l1 = first_block.wrapping_shr(MOUNT_DIR_L2_SHIFT);
+            let last_l1 = last_block.wrapping_shr(MOUNT_DIR_L2_SHIFT);
+            for l1 in first_l1..=last_l1 {
+                let _ = Self.ensure_u32_l2(self.dir_l1[l1])!;
+            }
+        }
+        if has_anchored {
+            let pos = self.anchored_count.load(.relaxed).as(usize);
+            let _ = Self.ensure_u32_l2(self.anchored_l1[pos.wrapping_shr(MOUNT_L2_SHIFT)])!;
+        }
+        if is_unindexed {
+            let pos = self.unindexed_count.load(.relaxed).as(usize);
+            let _ = Self.ensure_u32_l2(self.unindexed_l1[pos.wrapping_shr(MOUNT_L2_SHIFT)])!;
+        }
+        idx
+    }
+
+    -- Infallible once `prepare_slot` and `Box.try_new(image)` have succeeded.
+    fn publish(
+        *self,
+        idx: u32,
+        boxed: Box<ReadonlyLane, .A = A, .allocator = alloc>,
+        term_base: u32,
+        term_end: u32,
+        decl_base: u32,
+        decl_end: u32,
+        has_anchored: bool,
+        is_unindexed: bool,
+    ) {
+        let ptr = boxed.into_raw();
+        let l1 = idx.as(usize).wrapping_shr(MOUNT_L2_SHIFT);
+        let l2_table = unsafe { builtin.mem.raw_ptr(L2Table, self.img_l1[l1].load(.relaxed)) }
+        l2_table
+            .chunks[builtin.math.bit_and(idx.as(usize), MOUNT_L2_MASK)]
+            .store(unsafe { builtin.mem.ptr_addr(ptr) }, .release);
+
+        if term_end > term_base {
+            let first_block =
+                (term_base - TermId.MOUNTED_SPACE_BASE).wrapping_shr(MOUNT_DIR_SHIFT).as(usize);
+            let last_block =
+                (term_end - 1u32 - TermId.MOUNTED_SPACE_BASE).wrapping_shr(MOUNT_DIR_SHIFT).as(usize);
+            for b in first_block..=last_block {
+                let dl1 = b.wrapping_shr(MOUNT_DIR_L2_SHIFT);
+                let dl2 = unsafe { builtin.mem.raw_ptr(MountU32L2Table, self.dir_l1[dl1].load(.relaxed)) }
+                let slot = dl2.entries[builtin.math.bit_and(b, MOUNT_DIR_L2_MASK)];
+                if slot.load(.relaxed) == u32.MAX {
+                    slot.store(idx, .release);
+                }
+            }
+        }
+
+        if has_anchored {
+            if decl_base < self.prev_decl_end.* {
+                self.decls_monotonic.store(false, .release);
+            } else {
+                self.prev_decl_end.* = decl_end;
+            }
+            let pos = self.anchored_count.load(.relaxed).as(usize);
+            let al1 = pos.wrapping_shr(MOUNT_L2_SHIFT);
+            let al2 = unsafe { builtin.mem.raw_ptr(MountU32L2Table, self.anchored_l1[al1].load(.relaxed)) }
+            al2.entries[builtin.math.bit_and(pos, MOUNT_L2_MASK)].store(idx, .release);
+        }
+
+        if is_unindexed {
+            let pos = self.unindexed_count.load(.relaxed).as(usize);
+            let ul1 = pos.wrapping_shr(MOUNT_L2_SHIFT);
+            let ul2 = unsafe { builtin.mem.raw_ptr(MountU32L2Table, self.unindexed_l1[ul1].load(.relaxed)) }
+            ul2.entries[builtin.math.bit_and(pos, MOUNT_L2_MASK)].store(idx, .release);
+        }
+
+        -- Publish `count` before `anchored_count`/`unindexed_count` so any reader
+        -- observing an entry in those indices is guaranteed `self.get(idx)` is visible.
+        self.next_base.store(term_end, .release);
+        self.count.store(idx + 1u32, .release);
+
+        if has_anchored {
+            let pos = self.anchored_count.load(.relaxed);
+            self.anchored_count.store(pos + 1u32, .release);
+        }
+        if is_unindexed {
+            let pos = self.unindexed_count.load(.relaxed);
+            self.unindexed_count.store(pos + 1u32, .release);
+        }
     }
 }

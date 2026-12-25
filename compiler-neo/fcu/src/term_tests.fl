@@ -88,7 +88,7 @@ fn save(pool: *SemanticPool, images: Slice<MappedFlimg>, root: TermId, path: str
     std.panic.assert_eq(index.bucket(trait_id, head).len, 1u32);
 
     let (done_plan, impls) = encode_impls(index.ref, completed)!;
-    let imports = done_plan.imports(images)!;
+    let imports = done_plan.imports(pool, images)!;
     var archive = Archive.new();
     archive.add(imports)!;
     archive.add(Section.new(.string_pool, 0usize))!;
@@ -114,29 +114,26 @@ fn open_image(pool: *SemanticPool, images: Slice<MappedFlimg>, path: str) -> !Fl
     image.decl_base = images.len().as(u32) * 2u32;
     var strings = luna_base.StringPool.new();
     let lane = mapped_lane(image.ref, images, image.decl_base, strings.ref)!;
-    image.lane = 128u8 + images.len().as(u8);
-    pool.mount_readonly_lane(image.lane, lane)! {
+    let handle = pool.mount_readonly_image(lane)! {
         _ => return error FlimgErr.InvalidTerm,
     }
+    image.image_idx = handle.image_id;
+    image.term_base = handle.term_base;
+    image.lane = if handle.image_id < 127u32 { 128u8 + handle.image_id.as(u8) } else { 255u8 }
     image
 }
 
-fn optional_of(pool: *SemanticPool, base: TermId, lane: u8) -> TermId {
+fn optional_of(pool: *SemanticPool, base: TermId) -> TermId {
     let empty = Vec<u32>.new();
-    pool
-        .intern(
-            RawTermTag.optional,
-            base.raw_u32(),
-            empty.as_slice(),
-            .local = PoolLocal.new(lane).unwrap(),
-        )
+    var local = PoolLocal.new();
+    pool.intern(RawTermTag.optional, base.raw_u32(), empty.as_slice(), .local = local.ref)
 }
 
 fn exercise(a: str, b: str, other: str) -> !FlimgErr void {
     let first = do {
         var original = SemanticPool.new();
         let ptr = original.alloc_term(RawTermTag.pointer, TermId.ty_i32.raw_u32());
-        let opt = optional_of(original.ref, ptr, 7u8);
+        let opt = optional_of(original.ref, ptr);
         let empty = Vec<MappedFlimg>.new();
         let disk = save(original.ref, empty.as_slice(), opt, a)!;
         std.panic.assert_eq(disk, 65u32);
@@ -197,9 +194,9 @@ fn exercise(a: str, b: str, other: str) -> !FlimgErr void {
         std.panic.assert_eq(pool.tag_of(upstream), RawTermTag.optional);
         let ptr = TermId.from_raw(pool.data_of(upstream)).unwrap();
         std.panic.assert_eq(pool.data_of(ptr), TermId.ty_i32.raw_u32());
-        std.panic.assert_eq(optional_of(pool.ref, ptr, 9u8), upstream);
+        std.panic.assert_eq(optional_of(pool.ref, ptr), upstream);
 
-        let id = optional_of(pool.ref, upstream, 3u8);
+        let id = optional_of(pool.ref, upstream);
         save(pool.ref, images.as_slice(), id, b)!
     }
 
@@ -212,35 +209,38 @@ fn exercise(a: str, b: str, other: str) -> !FlimgErr void {
         let named =
             independent
                 .application(RawTermTag.normal_form_type, DeclId.new(1u32).unwrap(), args.as_slice());
-        let result = optional_of(independent.ref, named, 5u8);
+        let result = optional_of(independent.ref, named);
         save(independent.ref, images.as_slice(), result, other)!
     }
 
     let unrelated = open_image(pool.ref, images.as_slice(), other)!;
     images.push(unrelated);
     let shared = pool.alloc_term(RawTermTag.pointer, TermId.ty_i32.raw_u32());
-    std.panic.assert_eq(shared.lane(), 128u8);
+    std.panic.assert(shared.is_mounted());
+    let (shared_img, _) = pool.locate_mounted_term(shared).unwrap();
+    std.panic.assert_eq(shared_img, 0u32);
 
     let args = [shared];
     let named = pool.application(RawTermTag.normal_form_type, DeclId.new(1u32).unwrap(), args.as_slice());
-    std.panic.assert_eq(named.lane(), 128u8);
-    std.panic.assert_eq(optional_of(pool.ref, named, 1u8), pool.mapped_term(128u8, sibling).unwrap());
+    std.panic.assert(named.is_mounted());
+    let (named_img, _) = pool.locate_mounted_term(named).unwrap();
+    std.panic.assert_eq(named_img, 0u32);
+    std.panic.assert_eq(optional_of(pool.ref, named), pool.mapped_term_in(0u32, sibling).unwrap());
     std.panic.assert_eq(pool.local_term_count(), 64usize);
     std.panic.assert(open_image(pool.ref, images.as_slice(), b) matches error FlimgErr.MissingImport);
 
     let dependency = open_image(pool.ref, images.as_slice(), a)!;
     images.push(dependency);
-    std.panic.assert_eq(pool.mapped_term(129u8, 64u32).unwrap(), shared);
+    std.panic.assert_eq(pool.mapped_term_in(1u32, 64u32).unwrap(), shared);
 
-    let alias_parent = pool.mapped_term(129u8, first).unwrap();
+    let alias_parent = pool.mapped_term_in(1u32, first).unwrap();
     std.panic.assert_eq(pool.data_of(alias_parent), shared.raw_u32());
-    std.panic.assert_eq(optional_of(pool.ref, shared, 4u8), alias_parent);
+    std.panic.assert_eq(optional_of(pool.ref, shared), alias_parent);
 
     let consumer = open_image(pool.ref, images.as_slice(), b)!;
-    let top = pool.mapped_term(consumer.lane, middle).unwrap();
+    let top = pool.mapped_term_in(consumer.image_idx, middle).unwrap();
     let reference = TermId.from_raw(pool.data_of(top)).unwrap();
-    std.panic.assert_eq(reference.lane(), 129u8);
-    std.panic.assert_eq(reference.local_idx(), first);
+    std.panic.assert_eq(pool.locate_mounted_term(reference), (1u32, first));
 
     let data = [1u32, 0u32, 2u32, 0u32];
     let handle = pool.intern(RawTermTag.val_store_handle, 2u32, data.as_slice());
@@ -406,4 +406,117 @@ test mapped_and_live_declarations_report_the_same_constant_domains {
         std.panic.assert_eq(value.term(), terms[i].*);
     }
     std.fs.remove_file(path.as_str()).unwrap();
+}
+
+test mounting_over_200_independent_flimg_images_with_o1_lookup_and_dedup {
+    let target = TargetSpec.host_x86_64_linux();
+    let pid = std.process.id();
+    let image_count = 205usize;
+    var paths = Vec<String>.new();
+    var keys = Vec<luna_base.Digest256>.new();
+
+    -- Produce 205 independent .flimg v5 images, each sharing one common
+    -- structural term (`?*i32`) and owning one unique anchored nominal term.
+    for i in 0usize..image_count {
+        let p = std.fmt.format("/tmp/luna-many-{}-{}.flimg", pid, i);
+        let name_str = std.fmt.format("PkgType{}", i);
+        let key = do {
+            var prod = Fcu.new(target);
+            let sym = prod.ref.strings.intern(name_str.as_str()).unwrap();
+            let decl = prod.ref.decls.add(.name = sym, .exported = true);
+            let ptr = prod.ref.pool.alloc_term(RawTermTag.pointer, TermId.ty_i32.raw_u32());
+            let shared_opt = prod.ref.pool.alloc_term(RawTermTag.optional, ptr.raw_u32());
+            let args = [shared_opt];
+            let anchored = prod.ref.pool.application(RawTermTag.nominal, decl, args.as_slice());
+            std
+                .panic
+                .assert(
+                    prod
+                        .ref
+                        .decls
+                        .set_signature(decl, luna_pool.TypeId.from_term(prod.ref.pool, anchored).unwrap()),
+                );
+            prod.export_flimg(PackageId.new((i % 65000usize).as(u16)).unwrap(), p.as_str()).unwrap()
+        }
+        paths.push(p);
+        keys.push(key);
+    }
+
+    -- Mount all 205 images into a single consumer Fcu (breaking the old 127 ceiling).
+    var consumer = Fcu.new(target);
+    for i in 0usize..image_count {
+        consumer.mount_upstream_flimg(paths[i].as_str(), keys[i].*).unwrap();
+    }
+    std.panic.assert_eq(consumer.mounted_image_count(), image_count);
+    std.panic.assert_eq(consumer.ref.pool.mounted_image_count(), image_count);
+
+    -- Verify O(1) structural dedup: interning `?*i32` hits image 0's canonical
+    -- term in shards without allocating any local writable term.
+    let live_ptr = consumer.ref.pool.alloc_term(RawTermTag.pointer, TermId.ty_i32.raw_u32());
+    let live_opt = consumer.ref.pool.alloc_term(RawTermTag.optional, live_ptr.raw_u32());
+    std.panic.assert(live_opt.is_mounted());
+    let (live_opt_img, _) = consumer.ref.pool.locate_mounted_term(live_opt).unwrap();
+    std.panic.assert_eq(live_opt_img, 0u32);
+    std.panic.assert_eq(consumer.ref.pool.local_term_count(), 64usize);
+
+    -- Verify O(1) mounted lookup and O(log M) anchored dedup across boundary
+    -- indices (0, 126, 127, 128, 200, 204 — well past the old 127 image cap).
+    for idx in [0usize, 1usize, 63usize, 126usize, 127usize, 128usize, 199usize, 200usize, 204usize] {
+        let d = DeclId.new(idx.as(u32)).unwrap();
+        let expected_name = std.fmt.format("PkgType{}", idx);
+        let meta = consumer.metadata(d).unwrap();
+        std.panic.assert_eq(consumer.ref.strings.get(meta.name).unwrap(), expected_name.as_str());
+        let sig = consumer.signature(d).unwrap().unwrap().term();
+        std.panic.assert(sig.is_mounted());
+        let (owner_img, _) = consumer.ref.pool.locate_mounted_term(sig).unwrap();
+        std.panic.assert_eq(owner_img, idx.as(u32));
+        std.panic.assert_eq(consumer.ref.pool.extra_word(sig, 0usize), d.raw_u32());
+        std.panic.assert_eq(consumer.ref.pool.extra_word(sig, 2usize), live_opt.raw_u32());
+
+        -- Re-interning the anchored term must hit the exact mounted image via
+        -- monotonic declaration-range binary search (zero local allocation).
+        let args = [live_opt];
+        let deduped = consumer.ref.pool.application(RawTermTag.nominal, d, args.as_slice());
+        std.panic.assert_eq(deduped, sig);
+    }
+    std.panic.assert_eq(consumer.ref.pool.local_term_count(), 64usize);
+
+    -- Export a 206th downstream image importing the anchored term from image #204,
+    -- proving TermPlan.imports & mapped_lane handle mounted image_idx >= 127!
+    let leaf_path = std.fmt.format("/tmp/luna-many-{}-leaf.flimg", pid);
+    let d204 = DeclId.new(204u32).unwrap();
+    let sig204 = consumer.signature(d204).unwrap().unwrap().term();
+    let leaf_decl =
+        consumer.ref.decls.add(.name = consumer.ref.strings.intern("Leaf").unwrap(), .exported = true);
+    let leaf_ty = consumer.ref.pool.alloc_term(RawTermTag.optional, sig204.raw_u32());
+    std
+        .panic
+        .assert(
+            consumer
+                .ref
+                .decls
+                .set_signature(leaf_decl, luna_pool.TypeId.from_term(consumer.ref.pool, leaf_ty).unwrap()),
+        );
+    let leaf_key = consumer.export_flimg(PackageId.new(205u16).unwrap(), leaf_path.as_str()).unwrap();
+
+    -- Remount all 205 images + leaf in a fresh Fcu and verify the imported term resolves cleanly.
+    var fresh = Fcu.new(target);
+    for i in 0usize..image_count {
+        fresh.mount_upstream_flimg(paths[i].as_str(), keys[i].*).unwrap();
+    }
+    fresh.mount_upstream_flimg(leaf_path.as_str(), leaf_key).unwrap();
+    std.panic.assert_eq(fresh.mounted_image_count(), image_count + 1usize);
+    let mounted_leaf = DeclId.new(image_count.as(u32)).unwrap();
+    let loaded_leaf_ty = fresh.signature(mounted_leaf).unwrap().unwrap().term();
+    std.panic.assert(loaded_leaf_ty.is_mounted());
+    std.panic.assert_eq(fresh.ref.pool.tag_of(loaded_leaf_ty), RawTermTag.optional);
+    let inner = TermId.from_raw(fresh.ref.pool.data_of(loaded_leaf_ty)).unwrap();
+    let (inner_img, _) = fresh.ref.pool.locate_mounted_term(inner).unwrap();
+    std.panic.assert_eq(inner_img, 204u32);
+    std.panic.assert_eq(inner, fresh.signature(d204).unwrap().unwrap().term());
+
+    std.fs.remove_file(leaf_path.as_str()).unwrap();
+    for i in 0usize..image_count {
+        std.fs.remove_file(paths[i].as_str()).unwrap();
+    }
 }
