@@ -3,6 +3,10 @@ use ast.span.SourceSpan;
 use bindings;
 use builtin.{Any, Integer, Symbol, Type, bool, u32, u64, usize, void}
 
+{- Private zero-sized capability seal preventing user code from forging
+   compiler-issued live `CodeBinding<T>` or `ExprCode<T>` handles. -}
+private struct Seal {}
+
 {- Failure categories for comptime code interface inspection and assembly. -}
 pub enum CodeErr {
     InvalidCodeKind,
@@ -29,57 +33,62 @@ pub enum CodeKind {
     pattern,
 }
 
-{- Typed variable binding handle for CMTT context construction and live
-   `TuplePatternView` match sessions. Live handles carry an unforgeable
-   compiler-issued `(raw_session, raw_binding_id)` pair (`raw_session != 0`). -}
+{- Live, compiler-checked variable binding handle for `TuplePatternView` match
+   sessions. Unforgeable: every `CodeBinding<T>` is minted by the compiler or by
+   `meta`-internal intrinsic wrappers and sealed via a private `Seal` field. -}
 pub struct CodeBinding where T: Type {
     raw_name: Symbol,
     raw_is_mutable: bool,
-    raw_session: u64 = 0u64,
-    raw_binding_id: u32 = 0u32,
+    raw_session: u64,
+    raw_binding_id: u32,
+    seal: Seal,
 }
 
 impl CodeBinding<T> where T: Type {
-    pub pure comptime fn new(name: Symbol, .is_mutable: bool = false) -> Self {
-        Self { raw_name: name, raw_is_mutable: is_mutable, raw_session: 0u64, raw_binding_id: 0u32 }
+    {- Package-private constructor for verified `bindings.*` intrinsics only. -}
+    pure comptime fn mint_live(name: Symbol, session_id: u64, binding_id: u32, .is_mutable: bool = false) -> Self {
+        Self { raw_name: name, raw_is_mutable: is_mutable, raw_session: session_id, raw_binding_id: binding_id, seal: Seal {} }
     }
 
-    pub pure comptime fn from_live(name: Symbol, session_id: u64, binding_id: u32, .is_mutable: bool = false) -> Self {
-        Self { raw_name: name, raw_is_mutable: is_mutable, raw_session: session_id, raw_binding_id: binding_id }
-    }
+    pub pure comptime fn name(self) -> Symbol = self.raw_name;
 
-    pub pure comptime fn name(self) -> Symbol {
-        self.raw_name
-    }
+    pub pure comptime fn is_mutable(self) -> bool = self.raw_is_mutable;
 
-    pub pure comptime fn is_mutable(self) -> bool {
-        self.raw_is_mutable
-    }
+    pub pure comptime fn is_live(self) -> bool = self.raw_session != 0u64;
 
-    pub pure comptime fn is_live(self) -> bool {
-        self.raw_session != 0u64
-    }
+    pure comptime fn session_id(self) -> u64 = self.raw_session;
 
-    pub pure comptime fn session_id(self) -> u64 {
-        self.raw_session
-    }
-
-    pub pure comptime fn binding_id(self) -> u32 {
-        self.raw_binding_id
-    }
+    pure comptime fn binding_id(self) -> u32 = self.raw_binding_id;
 
     pub pure comptime fn BindingType(self) -> Type {
-        if self.raw_session != 0u64 { bindings.code_binding_type_raw(self.raw_session, self.raw_binding_id) } else { T }
+        bindings.code_binding_type_raw(self.raw_session, self.raw_binding_id)
     }
 
-    pub pure comptime fn as_expr(self) -> ExprCode {
+    {- Reify this live binding as a strongly typed live expression fragment `ExprCode<T>`. -}
+    pub pure comptime fn as_expr(self) -> ExprCode<T> {
         let (sid, hid, res_ty) = bindings.code_from_binding_raw(self.raw_session, self.raw_binding_id);
-        ExprCode.from_live(sid, hid, res_ty)
+        ExprCode<T>.mint_live(sid, hid, res_ty)
     }
 
-    pub pure comptime fn tuple_elem(self, index: usize) -> ExprCode {
+    {- Widen `CodeBinding<T>` to `CodeBinding<Any>` for heterogeneous plan storage
+       while preserving the unforgeable session handle and real `BindingType()`. -}
+    pub pure comptime fn into_any(self) -> CodeBinding<Any> {
+        CodeBinding<Any>.mint_live(self.raw_name, self.raw_session, self.raw_binding_id, .is_mutable = self.raw_is_mutable)
+    }
+
+    {- Project element `index` of a tuple-typed live binding as a live `ExprCode<Any>`. -}
+    pub pure comptime fn tuple_elem(self, index: usize) -> ExprCode<Any> {
         let (sid, hid, res_ty) = bindings.code_binding_tuple_elem_raw(self.raw_session, self.raw_binding_id, index);
-        ExprCode.from_live(sid, hid, res_ty)
+        ExprCode<Any>.mint_live(sid, hid, res_ty)
+    }
+
+    {- Project element `index` of a tuple-typed live binding with static type verification. -}
+    pub pure comptime fn tuple_elem_as(self, index: usize, comptime Elem: Type) -> ExprCode<Elem> {
+        let (sid, hid, res_ty) = bindings.code_binding_tuple_elem_raw(self.raw_session, self.raw_binding_id, index);
+        if Elem != Any and res_ty != Elem {
+            bindings.compile_error("CodeBinding.tuple_elem_as: projected tuple element type does not match Elem");
+        }
+        ExprCode<Elem>.mint_live(sid, hid, res_ty)
     }
 
     pub pure comptime fn into_entry(self, .has_default: bool = false) -> ContextEntry {
@@ -99,17 +108,11 @@ impl ContextEntry {
         Self { raw_name: name, raw_ty: ty, raw_has_default: has_default }
     }
 
-    pub pure comptime fn name(self) -> Symbol {
-        self.raw_name
-    }
+    pub pure comptime fn name(self) -> Symbol = self.raw_name;
 
-    pub pure comptime fn ValueType(self) -> Type {
-        self.raw_ty
-    }
+    pub pure comptime fn ValueType(self) -> Type = self.raw_ty;
 
-    pub pure comptime fn has_default(self) -> bool {
-        self.raw_has_default
-    }
+    pub pure comptime fn has_default(self) -> bool = self.raw_has_default;
 
     pub pure comptime fn matches_entry(self, name: Symbol, ty: Type) -> bool {
         self.raw_name == name and self.raw_ty == ty
@@ -140,51 +143,34 @@ impl CodeContext {
         acc
     }
 
-    pub pure comptime fn len(self) -> Integer {
-        self.raw_entries.len()
-    }
+    pub pure comptime fn len(self) -> Integer = self.raw_entries.len();
 
-    pub pure comptime fn length(self) -> Integer {
-        self.raw_entries.len()
-    }
+    pub pure comptime fn length(self) -> Integer = self.raw_entries.len();
 
-    pub pure comptime fn is_empty(self) -> bool {
-        self.raw_entries.len() == 0
-    }
+    pub pure comptime fn is_empty(self) -> bool = self.raw_entries.len() == 0;
 
-    pub pure comptime fn entries(self) -> List<ContextEntry> {
-        self.raw_entries
-    }
+    pub pure comptime fn entries(self) -> List<ContextEntry> = self.raw_entries;
 
     pub pure comptime fn find(self, name: Symbol) -> ?ContextEntry {
         var index = 0;
         let count = self.raw_entries.len();
         while index < count {
             let entry = self.raw_entries[index];
-            if entry.name() == name {
-                return entry;
-            }
+            return entry while entry.name() == name;
             index += 1;
         }
         null
     }
 
     pub pure comptime fn has_port(self, name: Symbol) -> bool {
-        self.find(name) match {
-            _? => true,
-            null => false,
-        }
+        self.find(name).is_some()
     }
 
-    pub pure comptime fn contains(self, name: Symbol) -> bool {
-        self.has_port(name)
-    }
+    pub pure comptime fn contains(self, name: Symbol) -> bool = self.has_port(name);
 
     pub pure comptime fn EntryType(self, name: Symbol) -> ?Type {
-        self.find(name) match {
-            entry? => entry.ValueType(),
-            null => null,
-        }
+        let entry? = self.find(name) else { return null; }
+        entry.ValueType()
     }
 
     pub pure comptime fn is_subcontext_of(self, sup: CodeContext) -> bool {
@@ -192,13 +178,8 @@ impl CodeContext {
         let count = self.raw_entries.len();
         while index < count {
             let entry = self.raw_entries[index];
-            let matched = sup.find(entry.name()) match {
-                sup_entry? => sup_entry.ValueType() == entry.ValueType(),
-                null => false,
-            }
-            if not matched {
-                return false;
-            }
+            let sup_entry? = sup.find(entry.name()) else { return false; }
+            return false while sup_entry.ValueType() != entry.ValueType();
             index += 1;
         }
         true
@@ -290,13 +271,9 @@ impl Substitution {
         Self { raw_port: port, raw_target: port }
     }
 
-    pub pure comptime fn port(self) -> Symbol {
-        self.raw_port
-    }
+    pub pure comptime fn port(self) -> Symbol = self.raw_port;
 
-    pub pure comptime fn target(self) -> Symbol {
-        self.raw_target
-    }
+    pub pure comptime fn target(self) -> Symbol = self.raw_target;
 }
 
 {- Ordered simultaneous port substitution map (`SubstitutionMap`) for CMTT rebinding. -}
@@ -321,25 +298,17 @@ impl SubstitutionMap {
         acc
     }
 
-    pub pure comptime fn length(self) -> Integer {
-        self.raw_entries.len()
-    }
+    pub pure comptime fn length(self) -> Integer = self.raw_entries.len();
 
-    pub pure comptime fn is_empty(self) -> bool {
-        self.raw_entries.len() == 0
-    }
+    pub pure comptime fn is_empty(self) -> bool = self.raw_entries.len() == 0;
 
-    pub pure comptime fn entries(self) -> List<Substitution> {
-        self.raw_entries
-    }
+    pub pure comptime fn entries(self) -> List<Substitution> = self.raw_entries;
 
     pub pure comptime fn has_source(self, source: Symbol) -> bool {
         var i = 0;
         let count = self.raw_entries.len();
         while i < count {
-            if self.raw_entries[i].port() == source {
-                return true;
-            }
+            return true while self.raw_entries[i].port() == source;
             i += 1;
         }
         false
@@ -359,9 +328,7 @@ impl SubstitutionMap {
         let count = self.raw_entries.len();
         while i < count {
             let entry = self.raw_entries[i];
-            if entry.port() == source {
-                return entry.target();
-            }
+            return entry.target() while entry.port() == source;
             i += 1;
         }
         source
@@ -384,83 +351,150 @@ impl SubstitutionMap {
     }
 }
 
-{- First-class contextual expression code descriptor carrying checked context,
-   result type, and optional live compiler-checked `BodyFragment` handle. -}
-pub struct ExprCode {
+{- Pure compile-time expression interface contract (`Γ |- T`) used for static
+   interface checking, context weakening, port rebinding, and structured contract
+   composition without fabricating a live `ExprCode<T>`. -}
+pub struct CodeInterface {
     raw_ctx: CodeContext,
     raw_result_type: Type,
     raw_span: SourceSpan,
-    raw_session: u64 = 0u64,
-    raw_handle: u32 = 0u32,
 }
 
-impl ExprCode {
-    pub pure comptime fn from_interface(ctx: CodeContext, result_type: Type, .span: SourceSpan = SourceSpan.synthetic()) -> ExprCode {
-        ExprCode { raw_ctx: ctx, raw_result_type: result_type, raw_span: span, raw_session: 0u64, raw_handle: 0u32 }
+impl CodeInterface {
+    pub pure comptime fn new(ctx: CodeContext, result_type: Type, .span: SourceSpan = SourceSpan.synthetic()) -> Self {
+        Self { raw_ctx: ctx, raw_result_type: result_type, raw_span: span }
     }
 
-    pub pure comptime fn from_closed(result_type: Type, .span: SourceSpan = SourceSpan.synthetic()) -> ExprCode {
-        ExprCode { raw_ctx: CodeContext.empty(), raw_result_type: result_type, raw_span: span, raw_session: 0u64, raw_handle: 0u32 }
+    pub pure comptime fn closed(result_type: Type, .span: SourceSpan = SourceSpan.synthetic()) -> Self {
+        Self { raw_ctx: CodeContext.empty(), raw_result_type: result_type, raw_span: span }
     }
 
-    pub pure comptime fn from_live(session_id: u64, handle_id: u32, result_type: Type, .span: SourceSpan = SourceSpan.synthetic()) -> ExprCode {
-        ExprCode { raw_ctx: CodeContext.empty(), raw_result_type: result_type, raw_span: span, raw_session: session_id, raw_handle: handle_id }
-    }
+    pub pure comptime fn context(self) -> CodeContext = self.raw_ctx;
 
-    {- Wrap a real quoted expression `< Γ |- T >` into a checked live `ExprCode`,
-       preserving its real result type and port interface. -}
-    pub pure comptime fn from_quoted(code: Any) -> ExprCode {
-        let (sid, hid, res_ty) = bindings.code_wrap_expr_raw(code);
-        ExprCode.from_live(sid, hid, res_ty)
-    }
+    pub pure comptime fn ResultType(self) -> Type = self.raw_result_type;
 
-    {- Connect a named runtime port of this live `ExprCode` to an unforgeable
-       session `CodeBinding<U>`, verifying port existence and type agreement. -}
-    pub pure comptime fn bind(self, port: Symbol, binding: CodeBinding<U>) -> ExprCode where U: Type {
-        let (sid, hid, res_ty) = bindings.code_bind_port_raw(self.raw_session, self.raw_handle, port, binding.session_id(), binding.binding_id());
-        ExprCode.from_live(sid, hid, res_ty)
-    }
+    pub pure comptime fn span(self) -> SourceSpan = self.raw_span;
 
-    pub pure comptime fn is_live(self) -> bool {
-        self.raw_session != 0u64
-    }
+    pub pure comptime fn is_closed(self) -> bool = self.raw_ctx.is_empty();
 
-    pub pure comptime fn session_id(self) -> u64 {
-        self.raw_session
-    }
-
-    pub pure comptime fn handle_id(self) -> u32 {
-        self.raw_handle
-    }
-
-    pub pure comptime fn context(self) -> CodeContext {
-        self.raw_ctx
-    }
-
-    pub pure comptime fn ResultType(self) -> Type {
-        self.raw_result_type
-    }
-
-    pub pure comptime fn span(self) -> SourceSpan {
-        self.raw_span
-    }
-
-    pub pure comptime fn is_closed(self) -> bool {
-        self.raw_ctx.is_empty()
-    }
-
-    pub pure comptime fn weaken(self, extra: CodeContext) -> !CodeErr ExprCode {
+    pub pure comptime fn weaken(self, extra: CodeContext) -> !CodeErr Self {
         let extended = self.raw_ctx.concat(extra)!;
-        ExprCode { raw_ctx: extended, raw_result_type: self.raw_result_type, raw_span: self.raw_span }
+        Self { raw_ctx: extended, raw_result_type: self.raw_result_type, raw_span: self.raw_span }
     }
 
-    pub pure comptime fn rebind(self, subst: SubstitutionMap) -> !CodeErr ExprCode {
+    pub pure comptime fn rebind(self, subst: SubstitutionMap) -> !CodeErr Self {
         let rebound = subst.apply_context(self.raw_ctx)!;
-        ExprCode { raw_ctx: rebound, raw_result_type: self.raw_result_type, raw_span: self.raw_span }
+        Self { raw_ctx: rebound, raw_result_type: self.raw_result_type, raw_span: self.raw_span }
+    }
+
+    pub pure comptime fn check_against(self, expected_ctx: CodeContext, expected_type: Type) -> !CodeErr Self {
+        if self.raw_result_type != expected_type {
+            return error CodeErr.TypeMismatch;
+        }
+        if not self.raw_ctx.is_subcontext_of(expected_ctx) {
+            return error CodeErr.InterfaceMismatch;
+        }
+        self
+    }
+
+    pub pure comptime fn check_closed(self, expected_type: Type) -> !CodeErr Self {
+        if not self.is_closed() {
+            return error CodeErr.UnresolvedContext;
+        }
+        if self.raw_result_type != expected_type {
+            return error CodeErr.TypeMismatch;
+        }
+        self
+    }
+
+    pub pure comptime fn to_summary(self) -> CodeInterfaceSummary {
+        CodeInterfaceSummary.expression(self.raw_ctx, self.raw_result_type)
     }
 }
 
-{- First-class contextual pattern code descriptor carrying subject type and exported bindings. -}
+{- First-class live contextual expression code fragment yielding `T`.
+   Unforgeable: every `ExprCode<T>` wraps a real compiler-checked `BodyFragment`
+   handle (never a synthetic `raw_session == 0` shell) and is sealed against
+   user struct-literal construction via `Seal`. -}
+pub struct ExprCode where T: Type {
+    raw_ctx: CodeContext,
+    raw_result_type: Type,
+    raw_span: SourceSpan,
+    raw_session: u64,
+    raw_handle: u32,
+    seal: Seal,
+}
+
+impl ExprCode<T> where T: Type {
+    {- Package-private constructor for verified `bindings.*` intrinsics only. -}
+    pure comptime fn mint_live(session_id: u64, handle_id: u32, result_type: Type, .span: SourceSpan = SourceSpan.synthetic()) -> Self {
+        Self {
+            raw_ctx: CodeContext.empty(),
+            raw_result_type: result_type,
+            raw_span: span,
+            raw_session: session_id,
+            raw_handle: handle_id,
+            seal: Seal {},
+        }
+    }
+
+    {- Wrap a real quoted expression `< Γ |- T >` into a live `ExprCode<T>`,
+       verifying that its compiler-checked result type agrees with `T`. -}
+    pub pure comptime fn from_quoted(code: Any) -> Self {
+        let (sid, hid, res_ty) = bindings.code_wrap_expr_raw(code);
+        if T != Any and res_ty != T {
+            bindings.compile_error("ExprCode<T>.from_quoted: quoted expression result type does not match T");
+        }
+        Self.mint_live(sid, hid, res_ty)
+    }
+
+    {- Wrap a closed quoted expression `< |- T >` into a live `ExprCode<T>`,
+       inferring `T` directly from the quoted expression's static type. -}
+    pub pure comptime fn from_closed(code: < |- T >) -> Self {
+        let (sid, hid, res_ty) = bindings.code_wrap_expr_raw(code);
+        if T != Any and res_ty != T {
+            bindings.compile_error("ExprCode<T>.from_closed: quoted expression result type does not match T");
+        }
+        Self.mint_live(sid, hid, res_ty)
+    }
+
+    {- Connect a named runtime port of this live `ExprCode<T>` to an unforgeable
+       session `CodeBinding<U>`, verifying port existence and type agreement
+       while preserving the static result type `T`. -}
+    pub pure comptime fn bind(self, port: Symbol, binding: CodeBinding<U>) -> Self where U: Type {
+        let (sid, hid, res_ty) = bindings.code_bind_port_raw(self.raw_session, self.raw_handle, port, binding.session_id(), binding.binding_id());
+        Self.mint_live(sid, hid, res_ty, .span = self.raw_span)
+    }
+
+    {- Select one of two live `ExprCode<T>` fragments at comptime, preserving `T`. -}
+    pub pure comptime fn select(flag: bool, when_true: Self, when_false: Self) -> Self {
+        if flag { when_true } else { when_false }
+    }
+
+    {- Widen a strongly typed live `ExprCode<T>` to `ExprCode<Any>` for
+       heterogeneous splicing boundaries (e.g. `TuplePatternSlot`) while
+       retaining the live compiler handle and real runtime `ResultType()`. -}
+    pub pure comptime fn into_any(self) -> ExprCode<Any> {
+        ExprCode<Any>.mint_live(self.raw_session, self.raw_handle, self.raw_result_type, .span = self.raw_span)
+    }
+
+    pub pure comptime fn is_live(self) -> bool = self.raw_session != 0u64;
+
+    pure comptime fn session_id(self) -> u64 = self.raw_session;
+
+    pure comptime fn handle_id(self) -> u32 = self.raw_handle;
+
+    pub pure comptime fn ResultType(self) -> Type = self.raw_result_type;
+
+    pub pure comptime fn span(self) -> SourceSpan = self.raw_span;
+
+    {- Project this live expression fragment to a pure `CodeInterface` contract. -}
+    pub pure comptime fn interface(self) -> CodeInterface {
+        CodeInterface.new(self.raw_ctx, self.raw_result_type, .span = self.raw_span)
+    }
+}
+
+{- First-class contextual pattern interface descriptor carrying subject type and exported bindings. -}
 pub struct PatternCode {
     raw_subject_type: Type,
     raw_exports: CodeContext,
@@ -472,17 +506,11 @@ impl PatternCode {
         PatternCode { raw_subject_type: subject_type, raw_exports: exports, raw_span: span }
     }
 
-    pub pure comptime fn SubjectType(self) -> Type {
-        self.raw_subject_type
-    }
+    pub pure comptime fn SubjectType(self) -> Type = self.raw_subject_type;
 
-    pub pure comptime fn exports(self) -> CodeContext {
-        self.raw_exports
-    }
+    pub pure comptime fn exports(self) -> CodeContext = self.raw_exports;
 
-    pub pure comptime fn span(self) -> SourceSpan {
-        self.raw_span
-    }
+    pub pure comptime fn span(self) -> SourceSpan = self.raw_span;
 
     pub pure comptime fn rename_exports(self, subst: SubstitutionMap) -> !CodeErr PatternCode {
         let renamed = subst.apply_context(self.raw_exports)!;
@@ -490,12 +518,13 @@ impl PatternCode {
     }
 }
 
-{- Checked match arm combining a `PatternCode`, optional boolean guard, and body expression.
-   Bindings exported by `pattern` are discharged from `guard` and `body` to compute `outer_context`. -}
+{- Checked match arm interface combining a `PatternCode`, optional boolean guard
+   interface, and body interface. Bindings exported by `pattern` are discharged
+   from `guard` and `body` to compute `outer_context`. -}
 pub struct ArmCode {
     raw_pattern: PatternCode,
-    raw_guard: ?ExprCode,
-    raw_body: ExprCode,
+    raw_guard: ?CodeInterface,
+    raw_body: CodeInterface,
     raw_outer_ctx: CodeContext,
     raw_span: SourceSpan,
 }
@@ -522,14 +551,14 @@ pure comptime fn discharge_exports(body_ctx: CodeContext, exports: CodeContext) 
 }
 
 impl ArmCode {
-    pub pure comptime fn new(pattern: PatternCode, guard: ?ExprCode, body: ExprCode) -> !CodeErr ArmCode {
+    pub pure comptime fn new(pattern: PatternCode, guard: ?CodeInterface, body: CodeInterface) -> !CodeErr ArmCode {
         var outer = discharge_exports(body.context(), pattern.exports())!;
         guard match {
-            guard_expr? => {
-                if guard_expr.ResultType() != bool {
+            guard_iface? => {
+                if guard_iface.ResultType() != bool {
                     return error CodeErr.TypeMismatch;
                 }
-                let guard_outer = discharge_exports(guard_expr.context(), pattern.exports())!;
+                let guard_outer = discharge_exports(guard_iface.context(), pattern.exports())!;
                 outer = outer.unify(guard_outer)!;
             },
             null => {},
@@ -537,38 +566,26 @@ impl ArmCode {
         ArmCode { raw_pattern: pattern, raw_guard: guard, raw_body: body, raw_outer_ctx: outer, raw_span: pattern.span().merge(body.span()) }
     }
 
-    pub pure comptime fn pattern(self) -> PatternCode {
-        self.raw_pattern
-    }
+    pub pure comptime fn pattern(self) -> PatternCode = self.raw_pattern;
 
-    pub pure comptime fn guard(self) -> ?ExprCode {
-        self.raw_guard
-    }
+    pub pure comptime fn guard(self) -> ?CodeInterface = self.raw_guard;
 
-    pub pure comptime fn body(self) -> ExprCode {
-        self.raw_body
-    }
+    pub pure comptime fn body(self) -> CodeInterface = self.raw_body;
 
-    pub pure comptime fn SubjectType(self) -> Type {
-        self.raw_pattern.SubjectType()
-    }
+    pub pure comptime fn SubjectType(self) -> Type = self.raw_pattern.SubjectType();
 
-    pub pure comptime fn ResultType(self) -> Type {
-        self.raw_body.ResultType()
-    }
+    pub pure comptime fn ResultType(self) -> Type = self.raw_body.ResultType();
 
-    pub pure comptime fn outer_context(self) -> CodeContext {
-        self.raw_outer_ctx
-    }
+    pub pure comptime fn outer_context(self) -> CodeContext = self.raw_outer_ctx;
 
-    pub pure comptime fn span(self) -> SourceSpan {
-        self.raw_span
-    }
+    pub pure comptime fn span(self) -> SourceSpan = self.raw_span;
 }
 
-{- Recovered CMTT witness category for expression, pattern, or match-arm code descriptors. -}
+{- Recovered CMTT witness category for live expression fragments or pure
+   interface descriptors (expression interface, pattern, or match arm). -}
 pub enum CodeWitness {
-    expr_witness(ExprCode),
+    expr_witness(ExprCode<Any>),
+    interface_witness(CodeInterface),
     pattern_witness(PatternCode),
     arm_witness(ArmCode),
 }
@@ -586,25 +603,28 @@ impl CodeInterfaceSummary {
         Self { raw_kind: CodeKind.expression, raw_context: context, raw_result_or_subject: result, raw_output_names: [] }
     }
 
+    pub pure comptime fn closed_expression(result: Type) -> Self {
+        Self { raw_kind: CodeKind.expression, raw_context: CodeContext.empty(), raw_result_or_subject: result, raw_output_names: [] }
+    }
+
     pub pure comptime fn pattern(subject: Type, output_names: List<Symbol>, .context: CodeContext = CodeContext.empty()) -> Self {
         Self { raw_kind: CodeKind.pattern, raw_context: context, raw_result_or_subject: subject, raw_output_names: output_names }
     }
 
-    pub pure comptime fn kind(self) -> CodeKind {
-        self.raw_kind
+    pub pure comptime fn to_interface(self, .span: SourceSpan = SourceSpan.synthetic()) -> !CodeErr CodeInterface {
+        self.raw_kind match {
+            CodeKind.expression => CodeInterface.new(self.raw_context, self.raw_result_or_subject, .span = span),
+            CodeKind.pattern => error CodeErr.InvalidCodeKind,
+        }
     }
 
-    pub pure comptime fn context(self) -> CodeContext {
-        self.raw_context
-    }
+    pub pure comptime fn kind(self) -> CodeKind = self.raw_kind;
 
-    pub pure comptime fn ResultOrSubject(self) -> Type {
-        self.raw_result_or_subject
-    }
+    pub pure comptime fn context(self) -> CodeContext = self.raw_context;
 
-    pub pure comptime fn output_names(self) -> List<Symbol> {
-        self.raw_output_names
-    }
+    pub pure comptime fn ResultOrSubject(self) -> Type = self.raw_result_or_subject;
+
+    pub pure comptime fn output_names(self) -> List<Symbol> = self.raw_output_names;
 
     pub pure comptime fn is_expression(self) -> bool {
         self.raw_kind match {

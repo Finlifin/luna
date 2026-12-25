@@ -8,7 +8,7 @@
     emitting iterative bottom-up balanced O(log S) × O(log E) binary decision trees
     with zero bytecode interpreter and zero heap allocation.
 -}
-use builtin.{Any, Array, Integer, bool, str, u32, u8, usize, void}
+use builtin.{Array, Integer, Type, bool, str, u32, u8, usize, void}
 use ct_automaton.{CtCapAction, CtCompiledPlan, CtDfaAccept, CtDfaEdge, CtNfaInst, ct_compile_plan}
 use ct_parser.{CtByteRange, CtClass}
 use meta.List;
@@ -228,11 +228,14 @@ impl PikeFrame<N, K> where N: usize, K: usize {
 }
 
 -- ── Shared Comptime Code-Tree Helpers ────────────────────────────────────────
-comptime fn compose_tdfa_actions(actions: List<CtCapAction>, tail: Any) -> Any where K: usize {
+comptime fn compose_tdfa_actions(
+    actions: List<CtCapAction>,
+    tail: < frame: *TdfaFrame<K> |- R >,
+) -> < frame: *TdfaFrame<K> |- R > where K: usize, R: Type {
     if actions.len() == 0 {
         return tail;
     }
-    var acts: Any = '(());
+    var acts: < frame: *TdfaFrame<K> |- void > = '(());
     var ai: Integer = 0;
     while ai < actions.len() {
         let act = actions[ai];
@@ -288,14 +291,14 @@ comptime fn byte_range_cond_pike(lo: u8, hi: u8) -> < frame: *PikeFrame<N, K> |-
 }
 
 -- Iterative bottom-up balanced O(log M) binary dispatch builders.
-comptime fn fold_tdfa_byte_tree(init_codes: List<Any>, init_pivots: List<u8>, fallback: Any) -> Any where K: usize {
+comptime fn fold_tdfa_byte_tree(init_codes: List<Code>, init_pivots: List<u8>, fallback: Code) -> Code where K: usize, Code: Type {
     if init_codes.len() == 0 {
         return fallback;
     }
     var codes = init_codes;
     var pivots = init_pivots;
     while codes.len() > 1 {
-        var next_c: List<Any> = [];
+        var next_c: List<Code> = [];
         var next_p: List<u8> = [];
         var p: Integer = 0;
         while p < codes.len() {
@@ -316,14 +319,14 @@ comptime fn fold_tdfa_byte_tree(init_codes: List<Any>, init_pivots: List<u8>, fa
     codes[0]
 }
 
-comptime fn fold_tdfa_state_tree(init_codes: List<Any>, init_pivots: List<u32>, fallback: Any) -> Any where K: usize {
+comptime fn fold_tdfa_state_tree(init_codes: List<Code>, init_pivots: List<u32>, fallback: Code) -> Code where K: usize, Code: Type {
     if init_codes.len() == 0 {
         return fallback;
     }
     var codes = init_codes;
     var pivots = init_pivots;
     while codes.len() > 1 {
-        var next_c: List<Any> = [];
+        var next_c: List<Code> = [];
         var next_p: List<u32> = [];
         var p: Integer = 0;
         while p < codes.len() {
@@ -344,14 +347,14 @@ comptime fn fold_tdfa_state_tree(init_codes: List<Any>, init_pivots: List<u32>, 
     codes[0]
 }
 
-comptime fn fold_raw_byte_tree(init_codes: List<Any>, init_pivots: List<u8>, fallback: Any) -> Any {
+comptime fn fold_raw_byte_tree(init_codes: List<Code>, init_pivots: List<u8>, fallback: Code) -> Code where Code: Type {
     if init_codes.len() == 0 {
         return fallback;
     }
     var codes = init_codes;
     var pivots = init_pivots;
     while codes.len() > 1 {
-        var next_c: List<Any> = [];
+        var next_c: List<Code> = [];
         var next_p: List<u8> = [];
         var p: Integer = 0;
         while p < codes.len() {
@@ -372,14 +375,14 @@ comptime fn fold_raw_byte_tree(init_codes: List<Any>, init_pivots: List<u8>, fal
     codes[0]
 }
 
-comptime fn fold_raw_state_tree(init_codes: List<Any>, init_pivots: List<u32>, fallback: Any) -> Any {
+comptime fn fold_raw_state_tree(init_codes: List<Code>, init_pivots: List<u32>, fallback: Code) -> Code where Code: Type {
     if init_codes.len() == 0 {
         return fallback;
     }
     var codes = init_codes;
     var pivots = init_pivots;
     while codes.len() > 1 {
-        var next_c: List<Any> = [];
+        var next_c: List<Code> = [];
         var next_p: List<u32> = [];
         var p: Integer = 0;
         while p < codes.len() {
@@ -400,14 +403,14 @@ comptime fn fold_raw_state_tree(init_codes: List<Any>, init_pivots: List<u32>, f
     codes[0]
 }
 
-comptime fn fold_pike_byte_tree(init_codes: List<Any>, init_pivots: List<u8>, fallback: Any) -> Any where N: usize, K: usize {
+comptime fn fold_pike_byte_tree(init_codes: List<Code>, init_pivots: List<u8>, fallback: Code) -> Code where N: usize, K: usize, Code: Type {
     if init_codes.len() == 0 {
         return fallback;
     }
     var codes = init_codes;
     var pivots = init_pivots;
     while codes.len() > 1 {
-        var next_c: List<Any> = [];
+        var next_c: List<Code> = [];
         var next_p: List<u8> = [];
         var p: Integer = 0;
         while p < codes.len() {
@@ -428,14 +431,14 @@ comptime fn fold_pike_byte_tree(init_codes: List<Any>, init_pivots: List<u8>, fa
     codes[0]
 }
 
-comptime fn fold_pike_pc_tree(init_codes: List<Any>, init_pivots: List<usize>, fallback: Any) -> Any where N: usize, K: usize {
+comptime fn fold_pike_pc_tree(init_codes: List<Code>, init_pivots: List<usize>, fallback: Code) -> Code where N: usize, K: usize, Code: Type {
     if init_codes.len() == 0 {
         return fallback;
     }
     var codes = init_codes;
     var pivots = init_pivots;
     while codes.len() > 1 {
-        var next_c: List<Any> = [];
+        var next_c: List<Code> = [];
         var next_p: List<usize> = [];
         var p: Integer = 0;
         while p < codes.len() {
@@ -467,11 +470,11 @@ comptime fn compile_tdfa_step(pattern: str) -> < frame: *TdfaFrame<K> |- ?u32 > 
     }
 
     let none_u32: < frame: *TdfaFrame<K> |- ?u32 > = '(null);
-    var state_codes: List<Any> = [];
+    var state_codes: List<(< frame: *TdfaFrame<K> |- ?u32 >)> = [];
     var state_pivots: List<u32> = [];
     var s: u32 = 0u32;
     while s < plan.dfa_state_count {
-        var edge_codes: List<Any> = [];
+        var edge_codes: List<(< frame: *TdfaFrame<K> |- ?u32 >)> = [];
         var edge_pivots: List<u8> = [];
         var ei: Integer = 0;
         while ei < plan.dfa_edges.len() {
@@ -486,7 +489,7 @@ comptime fn compile_tdfa_step(pattern: str) -> < frame: *TdfaFrame<K> |- ?u32 > 
                             next_s
                         }
                     );
-                let then_code = compose_tdfa_actions<K>(e.actions, ret_tgt);
+                let then_code = compose_tdfa_actions<K, ?u32>(e.actions, ret_tgt);
                 edge_codes.append(compose_branch(cond, then_code, none_u32));
                 edge_pivots.append(e.lower);
             }
@@ -509,18 +512,20 @@ comptime fn compile_tdfa_finish(pattern: str) -> < frame: *TdfaFrame<K> |- bool 
     }
 
     let ret_true: < frame: *TdfaFrame<K> |- bool > = '(true);
-    var acc_codes: List<Any> = [];
+    let ret_false: < frame: *TdfaFrame<K> |- bool > = '(false);
+    var acc_codes: List<(< frame: *TdfaFrame<K> |- bool >)> = [];
     var acc_pivots: List<u32> = [];
     var i: Integer = 0;
     while i < plan.dfa_accepts.len() {
         let acc = plan.dfa_accepts[i];
         let acc_state = acc.state;
-        let then_code = compose_tdfa_actions<K>(acc.actions, ret_true);
-        acc_codes.append(compose_branch('(frame.state.* == acc_state), then_code, '(false)));
+        let then_code = compose_tdfa_actions<K, bool>(acc.actions, ret_true);
+        let state_eq: < frame: *TdfaFrame<K> |- bool > = '(frame.state.* == acc_state);
+        acc_codes.append(compose_branch(state_eq, then_code, ret_false));
         acc_pivots.append(acc_state);
         i += 1;
     }
-    fold_tdfa_state_tree<K>(acc_codes, acc_pivots, '(false))
+    fold_tdfa_state_tree<K>(acc_codes, acc_pivots, ret_false)
 }
 
 -- ── Pure Recognition DFA CMTT Code Generation (Zero Capture Overhead) ────────
@@ -534,11 +539,11 @@ comptime fn compile_recog_step(pattern: str) -> < state: u32, byte: u8 |- ?u32 >
     }
 
     let none_u32: < state: u32, byte: u8 |- ?u32 > = '(null);
-    var state_codes: List<Any> = [];
+    var state_codes: List<(< state: u32, byte: u8 |- ?u32 >)> = [];
     var state_pivots: List<u32> = [];
     var s: u32 = 0u32;
     while s < plan.dfa_state_count {
-        var edge_codes: List<Any> = [];
+        var edge_codes: List<(< state: u32, byte: u8 |- ?u32 >)> = [];
         var edge_pivots: List<u8> = [];
         var ei: Integer = 0;
         while ei < plan.dfa_edges.len() {
@@ -546,7 +551,14 @@ comptime fn compile_recog_step(pattern: str) -> < state: u32, byte: u8 |- ?u32 >
             if e.source == s {
                 let cond = byte_range_cond_raw(e.lower, e.upper);
                 let tgt = e.target;
-                edge_codes.append(compose_branch(cond, '(tgt), none_u32));
+                let ret_tgt: < state: u32, byte: u8 |- ?u32 > =
+                    '(
+                        do {
+                            let next_s: ?u32 = tgt;
+                            next_s
+                        }
+                    );
+                edge_codes.append(compose_branch(cond, ret_tgt, none_u32));
                 edge_pivots.append(e.lower);
             }
             ei += 1;
@@ -567,16 +579,19 @@ comptime fn compile_recog_accept(pattern: str) -> < state: u32 |- bool > {
         return '(false);
     }
 
-    var acc_codes: List<Any> = [];
+    let ret_true: < state: u32 |- bool > = '(true);
+    let ret_false: < state: u32 |- bool > = '(false);
+    var acc_codes: List<(< state: u32 |- bool >)> = [];
     var acc_pivots: List<u32> = [];
     var i: Integer = 0;
     while i < plan.dfa_accepts.len() {
         let acc_state = plan.dfa_accepts[i].state;
-        acc_codes.append(compose_branch('(state == acc_state), '(true), '(false)));
+        let state_eq: < state: u32 |- bool > = '(state == acc_state);
+        acc_codes.append(compose_branch(state_eq, ret_true, ret_false));
         acc_pivots.append(acc_state);
         i += 1;
     }
-    fold_raw_state_tree(acc_codes, acc_pivots, '(false))
+    fold_raw_state_tree(acc_codes, acc_pivots, ret_false)
 }
 
 pure comptime fn ct_recog_uses_dfa(pattern: str) -> bool {
@@ -632,8 +647,13 @@ comptime fn pike_anchor(next: usize, start: bool) -> < frame: *PikeFrame<N, K> |
     )
 }
 
-comptime fn pike_target(next: usize) -> < frame: *PikeFrame<N, K> |- usize > where N: usize, K: usize {
-    '(next)
+comptime fn pike_target(next: usize) -> < frame: *PikeFrame<N, K> |- ?usize > where N: usize, K: usize {
+    '(
+        do {
+            let next_pc: ?usize = next;
+            next_pc
+        }
+    )
 }
 
 comptime fn compile_pike_eps_step(pattern: str) -> < frame: *PikeFrame<N, K> |- PikeStepKind > where N: usize, K: usize {
@@ -645,7 +665,7 @@ comptime fn compile_pike_eps_step(pattern: str) -> < frame: *PikeFrame<N, K> |- 
         return '(PikeStepKind.dead);
     }
 
-    var pc_codes: List<Any> = [];
+    var pc_codes: List<(< frame: *PikeFrame<N, K> |- PikeStepKind >)> = [];
     var pc_pivots: List<usize> = [];
     var idx: Integer = 0;
     while idx < plan.nfa_insts.len() {
@@ -666,7 +686,8 @@ comptime fn compile_pike_eps_step(pattern: str) -> < frame: *PikeFrame<N, K> |- 
         pc_pivots.append(pc_val);
         idx += 1;
     }
-    fold_pike_pc_tree<N, K>(pc_codes, pc_pivots, '(PikeStepKind.dead))
+    let dead_code: < frame: *PikeFrame<N, K> |- PikeStepKind > = '(PikeStepKind.dead);
+    fold_pike_pc_tree<N, K>(pc_codes, pc_pivots, dead_code)
 }
 
 comptime fn compile_pike_byte_step(pattern: str) -> < frame: *PikeFrame<N, K> |- ?usize > where N: usize, K: usize {
@@ -676,7 +697,8 @@ comptime fn compile_pike_byte_step(pattern: str) -> < frame: *PikeFrame<N, K> |-
     }
 
     let none_usize: < frame: *PikeFrame<N, K> |- ?usize > = '(null);
-    var pc_codes: List<Any> = [];
+    let false_cond: < frame: *PikeFrame<N, K> |- bool > = '(false);
+    var pc_codes: List<(< frame: *PikeFrame<N, K> |- ?usize >)> = [];
     var pc_pivots: List<usize> = [];
     var idx: Integer = 0;
     while idx < plan.nfa_insts.len() {
@@ -686,12 +708,13 @@ comptime fn compile_pike_byte_step(pattern: str) -> < frame: *PikeFrame<N, K> |-
             .byte_range(lo, hi, next) => {
                 let cond = byte_range_cond_pike<N, K>(lo, hi);
                 let body = compose_branch(cond, pike_target<N, K>(next), none_usize);
-                pc_codes.append(compose_branch('(frame.work_pc.* == pc_val), body, none_usize));
+                let pc_eq: < frame: *PikeFrame<N, K> |- bool > = '(frame.work_pc.* == pc_val);
+                pc_codes.append(compose_branch(pc_eq, body, none_usize));
                 pc_pivots.append(pc_val);
             },
             .class_ref(cid, next) => {
                 let cls = plan.classes[cid.as(Integer)];
-                var rc_codes: List<Any> = [];
+                var rc_codes: List<(< frame: *PikeFrame<N, K> |- bool >)> = [];
                 var rc_pivots: List<u8> = [];
                 var ri: Integer = 0;
                 while ri < cls.ranges.len() {
@@ -700,9 +723,10 @@ comptime fn compile_pike_byte_step(pattern: str) -> < frame: *PikeFrame<N, K> |-
                     rc_pivots.append(r.lo);
                     ri += 1;
                 }
-                let match_cond = fold_pike_byte_tree<N, K>(rc_codes, rc_pivots, '(false));
+                let match_cond = fold_pike_byte_tree<N, K>(rc_codes, rc_pivots, false_cond);
                 let body = compose_branch(match_cond, pike_target<N, K>(next), none_usize);
-                pc_codes.append(compose_branch('(frame.work_pc.* == pc_val), body, none_usize));
+                let pc_eq: < frame: *PikeFrame<N, K> |- bool > = '(frame.work_pc.* == pc_val);
+                pc_codes.append(compose_branch(pc_eq, body, none_usize));
                 pc_pivots.append(pc_val);
             },
             _ => {},

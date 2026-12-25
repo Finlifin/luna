@@ -449,3 +449,26 @@ test staged_capture_shapes {
     let (letters,) = anchored;
     check(letters == "ab");
 }
+
+test regex_matcher_tuple_pattern_view {
+    let m1 = staged.RegexMatcher.new("pkg-42");
+    let matched = m1 match {
+        ("(\\w+)-(\\d+)", name, num) => name == "pkg" and num == "42",
+        _ => false,
+    }
+    check(matched);
+
+    let m2 = staged.RegexMatcher.new("a");
+    let opt_ok = m2 match {
+        ("(a)(b)?", a, b) => a == "a" and b.is_none(),
+        _ => false,
+    }
+    check(opt_ok);
+
+    let m3 = staged.RegexMatcher.new("no-digits-here");
+    let fallthrough = m3 match {
+        ("(\\w+)-(\\d+)", _, _) => false,
+        _ => true,
+    }
+    check(fallthrough);
+}

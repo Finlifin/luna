@@ -426,8 +426,9 @@ impl RegexMatcher {
 }
 
 -- ── `meta.patterns.TuplePatternView` Integration for `RegexMatcher` ──────────
-comptime fn compile_regex_for_matcher(comptime pattern: str) -> < matcher: RegexMatcher |- ?RegexCaptureType(pattern) > {
-    '(match_regex(matcher.input, pattern))
+comptime fn compile_regex_for_matcher(comptime pattern: str) -> ExprCode<?RegexCaptureType(pattern)> {
+    let q: < matcher: RegexMatcher |- ?RegexCaptureType(pattern) > = '(match_regex(matcher.input, pattern));
+    ExprCode<?RegexCaptureType(pattern)>.from_quoted(q)
 }
 
 struct RegexTuplePlan {
@@ -463,12 +464,12 @@ impl TuplePatternView for RegexMatcher {
             if plan.arity != expected_arity {
                 compilation.err("RegexMatcher tuple pattern arity does not match regex capture count");
             }
-            let matcher_code = ExprCode.from_quoted(compile_regex_for_matcher(pat)).bind(.matcher, plan.subject);
+            let matcher_code = compile_regex_for_matcher(pat).bind(.matcher, plan.subject);
             var prep = MatchPreparation.empty();
             let captures = prep.try_bind(matcher_code);
             let pat_lit: < |- str > = '(pat);
-            let next_plan = RegexTuplePlan { subject: plan.subject, arity: plan.arity, captures: captures }
-            TuplePatternSlot<RegexTuplePlan>.new(ExprCode.from_quoted(pat_lit), next_plan, .prepare = prep)
+            let next_plan = RegexTuplePlan { subject: plan.subject, arity: plan.arity, captures: captures.into_any() }
+            TuplePatternSlot<RegexTuplePlan>.new(ExprCode<str>.from_closed(pat_lit), next_plan, .prepare = prep)
         } else {
             let caps? = plan.captures else { compilation.err("RegexMatcher tuple pattern internal state missing captures"); }
             let elem_code = caps.tuple_elem(idx - 1usize);

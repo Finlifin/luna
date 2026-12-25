@@ -2,7 +2,7 @@ use List;
 use ast.span.SourceSpan;
 use bindings;
 use builtin.{Any, Integer, Symbol, Type, bool, usize, void}
-use code.types.{ArmCode, CodeContext, CodeErr, CodeWitness, ContextEntry, ExprCode, PatternCode}
+use code.types.{ArmCode, CodeContext, CodeErr, CodeInterface, CodeWitness, ContextEntry, ExprCode, PatternCode}
 
 {- Forward any code or comptime witness while preserving its recovered evidence. -}
 pub comptime fn keep(value: Any) -> Any {
@@ -31,9 +31,7 @@ pure comptime fn closed_pack(Pack: Type, Element: Type) -> bool {
     var i = 0usize;
     while i < count {
         let current? = builtin.compiler.tuple_elem(Pack, i) else { return false; }
-        if current != Element {
-            return false;
-        }
+        return false while current != Element;
         i += 1usize;
     }
     true
@@ -77,40 +75,33 @@ impl Type {
     pub pure comptime fn FromCode(witness: CodeWitness) -> Type {
         witness match {
             CodeWitness.expr_witness(expr) => expr.ResultType(),
+            CodeWitness.interface_witness(iface) => iface.ResultType(),
             CodeWitness.pattern_witness(pat) => pat.SubjectType(),
             CodeWitness.arm_witness(arm) => arm.ResultType(),
         }
     }
 }
 
-{- Verify that an `ExprCode` satisfies the expected context and result type. -}
-pub pure comptime fn assert_expr_code(expr: ExprCode, expected_ctx: CodeContext, expected_type: Type) -> !CodeErr ExprCode {
-    if expr.ResultType() != expected_type {
-        return error CodeErr.TypeMismatch;
-    }
-    if not expr.context().is_subcontext_of(expected_ctx) {
-        return error CodeErr.InterfaceMismatch;
-    }
-    expr
+-- ── Pure Interface Contract Checkers (`CodeInterface`) ──────────────────────
+-- These combinators validate rank-1 runtime contexts and result types on
+-- `CodeInterface` contracts without ever fabricating a fake `ExprCode<T>`.
+
+{- Verify that a `CodeInterface` satisfies the expected context and result type. -}
+pub pure comptime fn assert_expr_code(iface: CodeInterface, expected_ctx: CodeContext, expected_type: Type) -> !CodeErr CodeInterface {
+    iface.check_against(expected_ctx, expected_type)
 }
 
-{- Verify that an `ExprCode` is closed (empty runtime context) and has the expected result type. -}
-pub pure comptime fn assert_closed_expr(expr: ExprCode, expected_type: Type) -> !CodeErr ExprCode {
-    if not expr.is_closed() {
-        return error CodeErr.UnresolvedContext;
-    }
-    if expr.ResultType() != expected_type {
-        return error CodeErr.TypeMismatch;
-    }
-    expr
+{- Verify that a `CodeInterface` is closed (empty runtime context) and has the expected result type. -}
+pub pure comptime fn assert_closed_expr(iface: CodeInterface, expected_type: Type) -> !CodeErr CodeInterface {
+    iface.check_closed(expected_type)
 }
 
-{- Compose a checked multi-statement sequence with an optional tail expression. -}
-pub pure comptime fn code_sequence(stmts: List<ExprCode>, .tail: ?ExprCode = null) -> !CodeErr ExprCode {
+{- Check a multi-statement sequence contract with an optional tail expression interface. -}
+pub pure comptime fn code_sequence(stmts: List<CodeInterface>, .tail: ?CodeInterface = null) -> !CodeErr CodeInterface {
     let stmt_count = stmts.len();
     if stmt_count == 0 {
         return tail match {
-            tail_expr? => tail_expr,
+            tail_iface? => tail_iface,
             null => error CodeErr.EmptySequence,
         }
     }
@@ -124,26 +115,25 @@ pub pure comptime fn code_sequence(stmts: List<ExprCode>, .tail: ?ExprCode = nul
         i += 1;
     }
     tail match {
-        tail_expr? => {
-            ctx = ctx.unify(tail_expr.context())!;
-            span = span.merge(tail_expr.span());
-            ExprCode.from_interface(ctx, tail_expr.ResultType(), .span = span)
+        tail_iface? => {
+            ctx = ctx.unify(tail_iface.context())!;
+            span = span.merge(tail_iface.span());
+            CodeInterface.new(ctx, tail_iface.ResultType(), .span = span)
         },
-        null => ExprCode.from_interface(ctx, void, .span = span),
+        null => CodeInterface.new(ctx, void, .span = span),
     }
 }
 
-{- Bind `binding_name` to `value_expr` in `body_expr`, discharging `binding_name` from `body_expr`'s
-   required context and verifying type agreement. -}
-pub pure comptime fn code_let(binding_name: Symbol, value_expr: ExprCode, body_expr: ExprCode, .is_var: bool = false) -> !CodeErr ExprCode {
-    let _ = is_var;
+{- Check a `let` binding contract: discharge `binding_name` from `body_iface`'s
+   required context and verify agreement with `value_iface.ResultType()`. -}
+pub pure comptime fn code_let(binding_name: Symbol, value_iface: CodeInterface, body_iface: CodeInterface) -> !CodeErr CodeInterface {
     var body_outer = CodeContext.empty();
     var i = 0;
-    let count = body_expr.context().entries().len();
+    let count = body_iface.context().entries().len();
     while i < count {
-        let entry = body_expr.context().entries()[i];
+        let entry = body_iface.context().entries()[i];
         if entry.name() == binding_name {
-            if entry.ValueType() != value_expr.ResultType() {
+            if entry.ValueType() != value_iface.ResultType() {
                 return error CodeErr.TypeMismatch;
             }
         } else {
@@ -151,37 +141,37 @@ pub pure comptime fn code_let(binding_name: Symbol, value_expr: ExprCode, body_e
         }
         i += 1;
     }
-    let combined = value_expr.context().unify(body_outer)!;
-    ExprCode.from_interface(combined, body_expr.ResultType(), .span = value_expr.span().merge(body_expr.span()))
+    let combined = value_iface.context().unify(body_outer)!;
+    CodeInterface.new(combined, body_iface.ResultType(), .span = value_iface.span().merge(body_iface.span()))
 }
 
-{- Compose a checked conditional `if` expression code descriptor. -}
-pub pure comptime fn code_if(cond: ExprCode, then_branch: ExprCode, .else_branch: ?ExprCode = null) -> !CodeErr ExprCode {
+{- Check a conditional `if` expression interface contract. -}
+pub pure comptime fn code_if(cond: CodeInterface, then_branch: CodeInterface, .else_branch: ?CodeInterface = null) -> !CodeErr CodeInterface {
     if cond.ResultType() != bool {
         return error CodeErr.TypeMismatch;
     }
     var ctx = cond.context().unify(then_branch.context())!;
     var span = cond.span().merge(then_branch.span());
     else_branch match {
-        else_expr? => {
-            if then_branch.ResultType() != else_expr.ResultType() {
+        else_iface? => {
+            if then_branch.ResultType() != else_iface.ResultType() {
                 return error CodeErr.TypeMismatch;
             }
-            ctx = ctx.unify(else_expr.context())!;
-            span = span.merge(else_expr.span());
-            ExprCode.from_interface(ctx, then_branch.ResultType(), .span = span)
+            ctx = ctx.unify(else_iface.context())!;
+            span = span.merge(else_iface.span());
+            CodeInterface.new(ctx, then_branch.ResultType(), .span = span)
         },
         null => {
             if then_branch.ResultType() != void {
                 return error CodeErr.TypeMismatch;
             }
-            ExprCode.from_interface(ctx, void, .span = span)
+            CodeInterface.new(ctx, void, .span = span)
         },
     }
 }
 
-{- Compose a checked multi-arm `match` expression code descriptor, validating subject and arm types. -}
-pub pure comptime fn code_match(subject: ExprCode, arms: List<ArmCode>) -> !CodeErr ExprCode {
+{- Check a multi-arm `match` expression interface contract, validating subject and arm types. -}
+pub pure comptime fn code_match(subject: CodeInterface, arms: List<ArmCode>) -> !CodeErr CodeInterface {
     let arm_count = arms.len();
     if arm_count == 0 {
         return error CodeErr.EmptySequence;
@@ -203,40 +193,51 @@ pub pure comptime fn code_match(subject: ExprCode, arms: List<ArmCode>) -> !Code
         span = span.merge(arm.span());
         i += 1;
     }
-    ExprCode.from_interface(ctx, expected_result, .span = span)
+    CodeInterface.new(ctx, expected_result, .span = span)
 }
 
-{- Compose a checked loop (`while` or iterator loop) expression code descriptor. -}
-pub pure comptime fn code_loop(init_ctx: CodeContext, cond_or_iter: ExprCode, body: ExprCode, .is_while: bool = true) -> !CodeErr ExprCode {
+{- Check a loop (`while` or iterator loop) expression interface contract. -}
+pub pure comptime fn code_loop(
+    init_ctx: CodeContext,
+    cond_or_iter: CodeInterface,
+    body: CodeInterface,
+    .is_while: bool = true,
+) -> !CodeErr CodeInterface {
     if is_while and cond_or_iter.ResultType() != bool {
         return error CodeErr.TypeMismatch;
     }
     var ctx = init_ctx.unify(cond_or_iter.context())!;
     ctx = ctx.unify(body.context())!;
-    ExprCode.from_interface(ctx, void, .span = cond_or_iter.span().merge(body.span()))
+    CodeInterface.new(ctx, void, .span = cond_or_iter.span().merge(body.span()))
 }
 
-{- Checked CMTT fragment composition: sequence two quoted expression fragments (`first` must yield `void`). -}
-pub pure comptime fn compose_seq(first: Any, second: Any) -> Any {
+-- ── Live CMTT Quoted-Fragment Composition Combinators ───────────────────────
+
+{- Checked CMTT fragment composition: sequence two quoted expression fragments
+   (`first` must yield `void`), preserving the static code type `Second`. -}
+pub pure comptime fn compose_seq(first: First, second: Second) -> Second where First: Type, Second: Type {
     bindings.code_seq_raw(first, second)
 }
 
-{- Checked CMTT fragment composition: combine a condition fragment and two branch fragments into an `if/else` fragment. -}
-pub pure comptime fn compose_branch(cond: Any, then_branch: Any, else_branch: Any) -> Any {
+{- Checked CMTT fragment composition: combine a boolean condition fragment and
+   two branch fragments of matching code type `Branch` into an `if/else` fragment,
+   preserving the static code type `Branch`. -}
+pub pure comptime fn compose_branch(cond: Cond, then_branch: Branch, else_branch: Branch) -> Branch where Cond: Type, Branch: Type {
     bindings.code_branch_raw(cond, then_branch, else_branch)
 }
 
-{- Checked CMTT fragment composition: fold a list of `void` expression code fragments in order. -}
-pub pure comptime fn compose_sequence(stmts: List<Any>) -> Any {
+{- Checked CMTT fragment composition: fold a non-empty list of `void` expression
+   code fragments in order, preserving the static code type `Stmt`. -}
+pub pure comptime fn compose_sequence(stmts: List<Stmt>) -> Stmt where Stmt: Type {
     let n = stmts.len();
     if n == 0 {
-        return '(());
+        bindings.compile_error("compose_sequence requires a non-empty list of code fragments");
     }
     var acc = stmts[0];
     var i = 1;
     while i < n {
         acc = bindings.code_seq_raw(acc, stmts[i]);
-        i = i + 1;
+        i += 1;
     }
     acc
 }

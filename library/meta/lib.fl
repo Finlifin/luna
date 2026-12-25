@@ -474,12 +474,15 @@ pub mod patterns {
     use builtin.{Any, Integer, Symbol, bool, u32, u64, usize, void}
     use code_types.{CodeBinding, ExprCode}
 
+    private struct PatternSeal {}
+
     {- Read-only compile-time description of one sub-pattern slot passed to
        `TuplePatternView.tuple_pattern_view_next`. -}
     pub struct PatternInput {
         raw_session: u64,
         raw_input_id: u32,
         raw_shape: PatternShape,
+        seal: PatternSeal,
     }
 
     impl PatternInput {
@@ -499,39 +502,41 @@ pub mod patterns {
     }
 
     {- Finite, compiler-checked preparation sequence for `TuplePatternView`.
-       Only three checked step constructors exist: `bind`, `try_bind`, and `test`. -}
+       Only three checked step constructors exist: `bind`, `try_bind`, and `check`. -}
     pub struct MatchPreparation {
         raw_session: u64,
         raw_steps: List<u32>,
+        seal: PatternSeal,
     }
 
     impl MatchPreparation {
         pub pure comptime fn empty() -> Self {
-            Self { raw_session: 0u64, raw_steps: [] }
+            Self { raw_session: 0u64, raw_steps: [], seal: PatternSeal {} }
         }
 
         pub pure comptime fn is_empty(self) -> bool = self.raw_steps.len() == 0;
 
         pub pure comptime fn len(self) -> Integer = self.raw_steps.len();
 
-        {- Record `x := q` where `q: <Γ |- T>`, returning a fresh unforgeable binding handle. -}
-        pub comptime fn bind(self, q: ExprCode) -> CodeBinding<Any> {
+        {- Record `x := q` where `q: ExprCode<T>`, returning a fresh unforgeable `CodeBinding<T>`. -}
+        pub comptime fn bind(self, q: ExprCode<T>) -> CodeBinding<T> where T: Type {
             let (sid, step_id, bind_id) = bindings.tuple_pat_prep_bind_raw(q.session_id(), q.handle_id());
             self.raw_session = sid;
             self.raw_steps.append(step_id);
-            CodeBinding<Any>.from_live(.tuple_pat_bind, sid, bind_id)
+            CodeBinding<T>.mint_live(.tuple_pat_bind, sid, bind_id)
         }
 
-        {- Record `x? := q` where `q: <Γ |- ?T>`; `null` fails the current pattern arm. -}
-        pub comptime fn try_bind(self, q: ExprCode) -> CodeBinding<Any> {
+        {- Record `x? := q` where `q: ExprCode<?T>`; `null` fails the current pattern arm,
+           otherwise returns a fresh unforgeable `CodeBinding<T>`. -}
+        pub comptime fn try_bind(self, q: ExprCode<?T>) -> CodeBinding<T> where T: Type {
             let (sid, step_id, bind_id) = bindings.tuple_pat_prep_try_bind_raw(q.session_id(), q.handle_id());
             self.raw_session = sid;
             self.raw_steps.append(step_id);
-            CodeBinding<Any>.from_live(.tuple_pat_try_bind, sid, bind_id)
+            CodeBinding<T>.mint_live(.tuple_pat_try_bind, sid, bind_id)
         }
 
-        {- Record boolean guard `q: <Γ |- bool>`; `false` fails the current pattern arm. -}
-        pub comptime fn check(self, q: ExprCode) -> void {
+        {- Record boolean guard `q: ExprCode<bool>`; `false` fails the current pattern arm. -}
+        pub comptime fn check(self, q: ExprCode<bool>) -> void {
             let (sid, step_id) = bindings.tuple_pat_prep_test_raw(q.session_id(), q.handle_id());
             self.raw_session = sid;
             self.raw_steps.append(step_id);
@@ -546,6 +551,7 @@ pub mod patterns {
         raw_arity: usize,
         raw_index: usize,
         raw_elements: List<CodeBinding<Any>>,
+        seal: PatternSeal,
     }
 
     impl TuplePatternPrefix<S> where S: Type {
@@ -581,13 +587,13 @@ pub mod patterns {
     {- Return payload of `TuplePatternView.tuple_pattern_view_next`. -}
     pub struct TuplePatternSlot where P: Type {
         prepare: MatchPreparation,
-        value: ExprCode,
+        value: ExprCode<Any>,
         next_plan: P,
     }
 
     impl TuplePatternSlot<P> where P: Type {
-        pub pure comptime fn new(value: ExprCode, next_plan: P, .prepare: MatchPreparation = MatchPreparation.empty()) -> Self {
-            Self { prepare: prepare, value: value, next_plan: next_plan }
+        pub pure comptime fn new(value: ExprCode<T>, next_plan: P, .prepare: MatchPreparation = MatchPreparation.empty()) -> Self where T: Type {
+            Self { prepare: prepare, value: value.into_any(), next_plan: next_plan }
         }
     }
 
