@@ -330,12 +330,37 @@ impl EdgePeerAvoid {
         quote alloc: lift *A,
         outcomes modify(func, .heap) and kill(.heap) and system(),
     {
-        let vc = func.vreg_count();
         let nb = func.block_count();
-        var buckets = Vec<Vec<VReg>>.new();
-        for _ in 0usize..vc {
-            buckets.push(Vec<VReg>.new());
+        let vc = func.vreg_count();
+        if nb <= 1usize or vc == 0usize or func.block_params.is_empty() or func.edge_args.len() < 2usize {
+            return Self { offsets: Vec<usize>.new(), peers: Vec<VReg>.new() }
         }
+
+        -- Fast pre-check: avoid all allocations when no CFG edge transfers >= 2 parallel params.
+        var has_multi_param_edge = false;
+        for bi in 0usize..nb {
+            let bid = MachBlockId.from_index(bi).unwrap();
+            let succs = func.block_succ_slice(bid);
+            for si in 0usize..succs.len() {
+                let sid = succs[si].*;
+                let k = func.block_param_slice(sid).len().min(func.block_edge_args_for_succ(bid, si).len());
+                if k >= 2usize {
+                    has_multi_param_edge = true;
+                    break;
+                }
+            }
+            break while has_multi_param_edge;
+        }
+        if not has_multi_param_edge {
+            return Self { offsets: Vec<usize>.new(), peers: Vec<VReg>.new() }
+        }
+
+        -- Flat linked-list arena instead of `vc` separate heap Vecs.
+        var heads = Vec<u32>.with_capacity(vc);
+        for _ in 0usize..vc {
+            heads.push(0u32);
+        }
+        var nodes = Vec<Tuple<VReg, u32>>.new();
 
         for bi in 0usize..nb {
             let bid = MachBlockId.from_index(bi).unwrap();
@@ -344,7 +369,7 @@ impl EdgePeerAvoid {
                 let sid = succs[si].*;
                 let params = func.block_param_slice(sid);
                 let args = func.block_edge_args_for_succ(bid, si);
-                let k = if params.len() < args.len() { params.len() } else { args.len() }
+                let k = params.len().min(args.len());
                 continue while k < 2usize;
 
                 for j in 0usize..k {
@@ -356,27 +381,24 @@ impl EdgePeerAvoid {
                         let pm = params[m].*;
                         continue while am == aj;
 
-                        if buckets.get_ref(aj.index()) is bj? do {
-                            push_unique_vreg(bj, pm);
-                            push_unique_vreg(bj, am);
-                        }
-                        if buckets.get_ref(pj.index()) is bpj? do {
-                            push_unique_vreg(bpj, pm);
-                            push_unique_vreg(bpj, am);
-                        }
+                        push_unique_peer(heads.ref, nodes.ref, aj.index(), pm);
+                        push_unique_peer(heads.ref, nodes.ref, aj.index(), am);
+                        push_unique_peer(heads.ref, nodes.ref, pj.index(), pm);
+                        push_unique_peer(heads.ref, nodes.ref, pj.index(), am);
                     }
                 }
             }
         }
 
-        var offsets = Vec<usize>.new();
-        var peers = Vec<VReg>.new();
+        var offsets = Vec<usize>.with_capacity(vc + 1usize);
+        var peers = Vec<VReg>.with_capacity(nodes.len());
         offsets.push(0usize);
         for vi in 0usize..vc {
-            if buckets.get_ref(vi) is b? do {
-                for j in 0usize..b.len() {
-                    peers.push(b.get(j).unwrap());
-                }
+            var cur = heads.get(vi).unwrap();
+            while cur != 0u32 {
+                let (v, next) = nodes.get((cur - 1u32).as(usize)).unwrap();
+                peers.push(v);
+                cur = next;
             }
             offsets.push(peers.len());
         }
@@ -424,9 +446,14 @@ impl EdgePeerAvoid {
     }
 }
 
-fn push_unique_vreg(vec: *Vec<VReg>, v: VReg) {
-    for i in 0usize..vec.len() {
-        return while vec.get(i).unwrap() == v;
+fn push_unique_peer(heads: *Vec<u32>, nodes: *Vec<Tuple<VReg, u32>>, bucket: usize, v: VReg) {
+    var cur = heads.get(bucket).unwrap();
+    while cur != 0u32 {
+        let (existing, next) = nodes.get((cur - 1u32).as(usize)).unwrap();
+        return while existing == v;
+        cur = next;
     }
-    vec.push(v);
+    let old_head = heads.get(bucket).unwrap();
+    nodes.push((v, old_head));
+    heads.set(bucket, nodes.len().as(u32));
 }

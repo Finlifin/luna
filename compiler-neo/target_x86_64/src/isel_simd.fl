@@ -44,6 +44,120 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
+    -- Block-local CSE for pointer-backed vector loads (`vmovdqu_ym`/`vmovdqu_xm` from `[base + disp]`).
+    -- Stops immediately at any memory write, call, side effect, or terminator to preserve aliasing soundness.
+    fn lookup_cached_vec_load(
+        *self,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        base: VReg,
+        disp: i32,
+        width_bytes: u32,
+    ) -> ?VReg {
+        let len = insts.len();
+        let scan_min = if len > 32usize { len - 32usize } else { 0usize }
+        let want_u = if width_bytes <= 16u32 {
+            X86MachOp.vmovdqu_xm.code()
+        } else {
+            X86MachOp.vmovdqu_ym.code()
+        }
+        let want_a = if width_bytes <= 16u32 {
+            X86MachOp.vmovdqa_xm.code()
+        } else {
+            X86MachOp.vmovdqa_ym.code()
+        }
+        var i = len;
+        while i > scan_min {
+            i -= 1usize;
+            let iid = insts.get(i).unwrap();
+            let row? = self.func.inst_row(iid) else { continue; }
+            if row.opcode == want_u or row.opcode == want_a {
+                let ops = self.func.inst_operands(iid);
+                if
+                    ops.len() == 3usize
+                        and ops[0usize].*.is_def()
+                        and ops[0usize].*.reg_class == RegClass.vec256
+                        and ops[1usize].*.is_use()
+                        and ops[1usize].*.as_vreg() == base
+                        and ops[2usize].*.role == .imm32
+                        and ops[2usize].*.payload'bitvec.as(i32) == disp
+                {
+                    if ops[0usize].*.as_vreg() is def_v? do {
+                        return def_v;
+                    }
+                }
+            }
+            return null while row.flags.has_mem_write
+                or row.flags.is_call
+                or row.flags.has_side_effect
+                or row.flags.is_terminator;
+        }
+        null
+    }
+
+    -- Block-local CSE for repeated `vpbroadcastb_yr` of a constant byte (e.g. `0x0F` in unrolled `srl_nibble`).
+    fn lookup_cached_broadcast_byte(
+        *self,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        imm_byte: u32,
+    ) -> ?VReg {
+        let len = insts.len();
+        let scan_min = if len > 32usize { len - 32usize } else { 0usize }
+        var i = len;
+        while i > scan_min {
+            i -= 1usize;
+            let iid = insts.get(i).unwrap();
+            let row? = self.func.inst_row(iid) else { continue; }
+            continue while row.opcode != X86MachOp.vpbroadcastb_yr.code();
+            let ops = self.func.inst_operands(iid);
+            continue while ops.len() != 2usize or not ops[0usize].*.is_def() or not ops[1usize].*.is_use();
+            let src_v? = ops[1usize].*.as_vreg() else { continue; }
+            let def_id? = self.func.vreg_def_inst.get(src_v.index()).unwrap_or(null) else { continue; }
+            let drow? = self.func.inst_row(def_id) else { continue; }
+            continue while drow.opcode != X86MachOp.mov_ri32.code();
+            let dops = self.func.inst_operands(def_id);
+            if
+                dops.len() == 2usize
+                    and dops[1usize].*.role == .imm32
+                    and dops[1usize].*.payload == imm_byte
+            {
+                if ops[0usize].*.as_vreg() is vec_v? do {
+                    return vec_v;
+                }
+            }
+        }
+        null
+    }
+
+    -- Reuse an in-block `vmovdqu` load for pointer-backed `Simd` values so repeated SIMD ops on the
+    -- same argument avoid redundant memory reloads; falls back to `try_get_val_as_vec256`.
+    fn try_get_cached_vec256(
+        *self,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        fv: FlowValId,
+        .width_bytes: u32 = 32u32,
+    ) -> ![AllocErr, X86CodegenErr] VReg {
+        if self.lookup_existing_val_vreg(fv) is existing? do {
+            if self.func.vreg_class(existing) == RegClass.vec256 {
+                return existing;
+            }
+            if self.lookup_cached_vec_load(insts, existing, 0i32, width_bytes) is hit? do {
+                return hit;
+            }
+        }
+        self.try_get_val_as_vec256(insts, fv, .width_bytes = width_bytes)
+    }
+
+    -- Bind `out_slot` directly to an existing `vec256` VReg when `out_slot` is not yet materialized,
+    -- eliminating zero-work moves (`rotr(v, 0)`, `and(v, v)`, `or(v, v)`).
+    fn try_alias_node_vec256(*self, out_slot: usize, src: VReg) -> !AllocErr bool {
+        self.try_ensure_node(out_slot)!;
+        if self.node_to_vreg.get(out_slot).unwrap().is_none() {
+            self.node_to_vreg.set(out_slot, src);
+            return true;
+        }
+        false
+    }
+
     fn try_lower_simd_byte_lut(
         *self,
         insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
@@ -55,46 +169,58 @@ where
         if not feats.avx2 {
             return error X86CodegenErr.UnsupportedFlowOp;
         }
-        let v_chunk = self.func.try_new_vreg(RegClass.vec256)! {
-            _ => return error X86CodegenErr.MachIrFailure,
+        var lf = MachInstFlags.empty();
+        lf.has_mem_read = true;
+        let v_chunk = if self.lookup_cached_vec_load(insts, l_r, 0i32, 32u32) is hit? do {
+            hit
+        } else {
+            let v = self.func.try_new_vreg(RegClass.vec256)! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            let id0 = self
+                .func
+                .try_push_inst(
+                    X86MachOp.vmovdqu_ym.code(),
+                    [
+                        MachOperand.def_reg(v, RegClass.vec256),
+                        MachOperand.use_reg(l_r, RegClass.gpr64),
+                        MachOperand.imm_i32(0i32),
+                    ]
+                        .as_slice(),
+                    .flags = lf,
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(id0)!;
+            v
         }
-        let v_lut = self.func.try_new_vreg(RegClass.vec256)! {
-            _ => return error X86CodegenErr.MachIrFailure,
+        let v_lut = if self.lookup_cached_vec_load(insts, r_r, 0i32, 32u32) is hit? do {
+            hit
+        } else {
+            let v = self.func.try_new_vreg(RegClass.vec256)! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            let id1 = self
+                .func
+                .try_push_inst(
+                    X86MachOp.vmovdqu_ym.code(),
+                    [
+                        MachOperand.def_reg(v, RegClass.vec256),
+                        MachOperand.use_reg(r_r, RegClass.gpr64),
+                        MachOperand.imm_i32(0i32),
+                    ]
+                        .as_slice(),
+                    .flags = lf,
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(id1)!;
+            v
         }
         let v_shuf = self.func.try_new_vreg(RegClass.vec256)! {
             _ => return error X86CodegenErr.MachIrFailure,
         }
         let v_max = self.func.try_new_vreg(RegClass.vec256)! {
-            _ => return error X86CodegenErr.MachIrFailure,
-        }
-        var lf = MachInstFlags.empty();
-        lf.has_mem_read = true;
-        let id0 = self
-            .func
-            .try_push_inst(
-                X86MachOp.vmovdqu_ym.code(),
-                [
-                    MachOperand.def_reg(v_chunk, RegClass.vec256),
-                    MachOperand.use_reg(l_r, RegClass.gpr64),
-                    MachOperand.imm_i32(0i32),
-                ]
-                    .as_slice(),
-                .flags = lf,
-            )! {
-            _ => return error X86CodegenErr.MachIrFailure,
-        }
-        let id1 = self
-            .func
-            .try_push_inst(
-                X86MachOp.vmovdqu_ym.code(),
-                [
-                    MachOperand.def_reg(v_lut, RegClass.vec256),
-                    MachOperand.use_reg(r_r, RegClass.gpr64),
-                    MachOperand.imm_i32(0i32),
-                ]
-                    .as_slice(),
-                .flags = lf,
-            )! {
             _ => return error X86CodegenErr.MachIrFailure,
         }
         let id2 = self
@@ -132,8 +258,6 @@ where
             )! {
             _ => return error X86CodegenErr.MachIrFailure,
         }
-        insts.try_push(id0)!;
-        insts.try_push(id1)!;
         insts.try_push(id2)!;
         insts.try_push(id3)!;
         insts.try_push(id4)!;
@@ -231,7 +355,7 @@ where
             },
             sub == 13u32 => {
                 -- `13=msb_mask`: vec256 -> gpr64 via `vpmovmskb_ry`.
-                let s_v = self.try_get_val_as_vec256(insts, v0, .width_bytes = packet_bytes)!;
+                let s_v = self.try_get_cached_vec256(insts, v0, .width_bytes = packet_bytes)!;
                 let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
                 let id = self
                     .func
@@ -240,7 +364,10 @@ where
                         [
                             MachOperand.def_reg(dst, RegClass.gpr64),
                             MachOperand.use_reg(s_v, RegClass.vec256),
-                            MachOperand.imm_i32(if lane_bits == 8u32 and lanes_aux == 16u32 { 16i32 } else { 32i32 }),
+                            MachOperand
+                                .imm_i32(
+                                    if lane_bits == 8u32 and lanes_aux == 16u32 { 16i32 } else { 32i32 },
+                                ),
                         ]
                             .as_slice(),
                     )! {
@@ -251,7 +378,7 @@ where
             },
             sub == 16u32 => {
                 -- `16=extract_lane`: vec256 -> gpr64 via `vextract_byte_ryi(lane = aux[3])`.
-                let s_v = self.try_get_val_as_vec256(insts, v0, .width_bytes = packet_bytes)!;
+                let s_v = self.try_get_cached_vec256(insts, v0, .width_bytes = packet_bytes)!;
                 let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
                 let id = self
                     .func
@@ -272,7 +399,7 @@ where
             },
             sub == 17u32 => {
                 -- `17=bit_not`: dependency-breaking `vpcmpeqd ones, ones, ones; vpxor dst, s, ones`.
-                let s_v = self.try_get_val_as_vec256(insts, v0, .width_bytes = packet_bytes)!;
+                let s_v = self.try_get_cached_vec256(insts, v0, .width_bytes = packet_bytes)!;
                 let dst = self.try_get_node_vreg(out_slot, RegClass.vec256)!;
                 let ones = self.func.try_new_vreg(RegClass.vec256)! {
                     _ => return error X86CodegenErr.MachIrFailure,
@@ -309,8 +436,8 @@ where
                 let v1? = graph.packet_val_in(pkt, 1usize) else {
                     return error X86CodegenErr.MalformedFlowGraph;
                 }
-                let a_v = self.try_get_val_as_vec256(insts, v0, .width_bytes = packet_bytes)!;
-                let b_v = self.try_get_val_as_vec256(insts, v1, .width_bytes = packet_bytes)!;
+                let a_v = self.try_get_cached_vec256(insts, v0, .width_bytes = packet_bytes)!;
+                let b_v = self.try_get_cached_vec256(insts, v1, .width_bytes = packet_bytes)!;
                 let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
                 let lanes = isel_simd_effective_lanes(lanes_aux, 1u32);
                 let invert = sub match {
@@ -542,13 +669,10 @@ where
             },
             sub == 14u32 => {
                 -- `14=srl_nibble`: `(v >> 4) & 0x0F` per byte via `vpsrld 4 + vpand broadcast(0x0F)`.
-                let s_v = self.try_get_val_as_vec256(insts, v0, .width_bytes = packet_bytes)!;
+                -- Reuse an in-block `0x0F` byte broadcast when multiple nibble shifts execute in one scan block.
+                let s_v = self.try_get_cached_vec256(insts, v0, .width_bytes = packet_bytes)!;
                 let dst = self.try_get_node_vreg(out_slot, RegClass.vec256)!;
                 let shifted = self.func.try_new_vreg(RegClass.vec256)! {
-                    _ => return error X86CodegenErr.MachIrFailure,
-                }
-                let m0f_g = self.try_emit_load_imm64(insts, 0x0Fu64)!;
-                let m0f_v = self.func.try_new_vreg(RegClass.vec256)! {
                     _ => return error X86CodegenErr.MachIrFailure,
                 }
                 let id0 = self
@@ -564,17 +688,28 @@ where
                     )! {
                     _ => return error X86CodegenErr.MachIrFailure,
                 }
-                let id1 = self
-                    .func
-                    .try_push_inst(
-                        X86MachOp.vpbroadcastb_yr.code(),
-                        [
-                            MachOperand.def_reg(m0f_v, RegClass.vec256),
-                            MachOperand.use_reg(m0f_g, RegClass.gpr64),
-                        ]
-                            .as_slice(),
-                    )! {
-                    _ => return error X86CodegenErr.MachIrFailure,
+                insts.try_push(id0)!;
+                let m0f_v = if self.lookup_cached_broadcast_byte(insts, 0x0Fu32) is hit? do {
+                    hit
+                } else {
+                    let m0f_g = self.try_emit_load_imm64(insts, 0x0Fu64)!;
+                    let v = self.func.try_new_vreg(RegClass.vec256)! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    let id1 = self
+                        .func
+                        .try_push_inst(
+                            X86MachOp.vpbroadcastb_yr.code(),
+                            [
+                                MachOperand.def_reg(v, RegClass.vec256),
+                                MachOperand.use_reg(m0f_g, RegClass.gpr64),
+                            ]
+                                .as_slice(),
+                        )! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    insts.try_push(id1)!;
+                    v
                 }
                 let id2 = self
                     .func
@@ -589,8 +724,6 @@ where
                     )! {
                     _ => return error X86CodegenErr.MachIrFailure,
                 }
-                insts.try_push(id0)!;
-                insts.try_push(id1)!;
                 insts.try_push(id2)!;
             },
             sub == 15u32 or sub == 30u32 => {
@@ -607,10 +740,10 @@ where
                     let mask = self.try_get_val_vreg(v0, RegClass.gpr64)!;
                     self.try_expand_lane_mask(insts, mask, packet_lane, packet_bytes)!
                 } else {
-                    self.try_get_val_as_vec256(insts, v0, .width_bytes = packet_bytes)!
+                    self.try_get_cached_vec256(insts, v0, .width_bytes = packet_bytes)!
                 }
-                let t_v = self.try_get_val_as_vec256(insts, tv, .width_bytes = packet_bytes)!;
-                let f_v = self.try_get_val_as_vec256(insts, fv, .width_bytes = packet_bytes)!;
+                let t_v = self.try_get_cached_vec256(insts, tv, .width_bytes = packet_bytes)!;
+                let f_v = self.try_get_cached_vec256(insts, fv, .width_bytes = packet_bytes)!;
                 let dst = self.try_get_node_vreg(out_slot, RegClass.vec256)!;
                 let id = self
                     .func
@@ -633,8 +766,24 @@ where
                 let v1? = graph.packet_val_in(pkt, 1usize) else {
                     return error X86CodegenErr.MalformedFlowGraph;
                 }
-                let a_v = self.try_get_val_as_vec256(insts, v0, .width_bytes = packet_bytes)!;
-                let b_v = self.try_get_val_as_vec256(insts, v1, .width_bytes = packet_bytes)!;
+                if v0 == v1 {
+                    let dst = self.try_get_node_vreg(out_slot, RegClass.vec256)!;
+                    var zf = MachInstFlags.empty();
+                    zf.is_remat = true;
+                    let zid = self
+                        .func
+                        .try_push_inst(
+                            X86MachOp.vpxor_zero_x.code(),
+                            [MachOperand.def_reg(dst, RegClass.vec256)].as_slice(),
+                            .flags = zf,
+                        )! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    insts.try_push(zid)!;
+                    return;
+                }
+                let a_v = self.try_get_cached_vec256(insts, v0, .width_bytes = packet_bytes)!;
+                let b_v = self.try_get_cached_vec256(insts, v1, .width_bytes = packet_bytes)!;
                 let dst = self.try_get_node_vreg(out_slot, RegClass.vec256)!;
                 if lane_bits >= 64u32 {
                     let sb_g = self.try_emit_load_imm64(insts, 0x8000_0000_0000_0000u64)!;
@@ -685,7 +834,18 @@ where
                     }
                     self.try_emit_vec_yyy(insts, min_op, mn, a_v, b_v)!;
                     self.try_emit_vec_yyy(insts, eq_op, ge, mn, b_v)!;
-                    self.try_emit_vec_yyy(insts, X86MachOp.vpcmpeqb_yyy, ones, a_v, a_v)!;
+                    var of = MachInstFlags.empty();
+                    of.is_remat = true;
+                    let oid = self
+                        .func
+                        .try_push_inst(
+                            X86MachOp.vpcmpeqd_ones_y.code(),
+                            [MachOperand.def_reg(ones, RegClass.vec256)].as_slice(),
+                            .flags = of,
+                        )! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    insts.try_push(oid)!;
                     self.try_emit_vec_yyy(insts, X86MachOp.vpandn_yyy, dst, ge, ones)!;
                 }
             },
@@ -693,24 +853,50 @@ where
                 let v1? = graph.packet_val_in(pkt, 1usize) else {
                     return error X86CodegenErr.MalformedFlowGraph;
                 }
-                if sub == 6u32 and v0 == v1 {
-                    let dst = self.try_get_node_vreg(out_slot, RegClass.vec256)!;
-                    var zf = MachInstFlags.empty();
-                    zf.is_remat = true;
-                    let zid = self
-                        .func
-                        .try_push_inst(
-                            X86MachOp.vpxor_zero_x.code(),
-                            [MachOperand.def_reg(dst, RegClass.vec256)].as_slice(),
-                            .flags = zf,
-                        )! {
-                        _ => return error X86CodegenErr.MachIrFailure,
+                if v0 == v1 {
+                    -- Self-operand zero/all-ones rematerializable & zero-copy identities.
+                    if sub == 6u32 or sub == 7u32 or sub == 9u32 {
+                        let dst = self.try_get_node_vreg(out_slot, RegClass.vec256)!;
+                        var zf = MachInstFlags.empty();
+                        zf.is_remat = true;
+                        let zid = self
+                            .func
+                            .try_push_inst(
+                                X86MachOp.vpxor_zero_x.code(),
+                                [MachOperand.def_reg(dst, RegClass.vec256)].as_slice(),
+                                .flags = zf,
+                            )! {
+                            _ => return error X86CodegenErr.MachIrFailure,
+                        }
+                        insts.try_push(zid)!;
+                        return;
                     }
-                    insts.try_push(zid)!;
-                    return;
+                    if sub == 1u32 {
+                        let dst = self.try_get_node_vreg(out_slot, RegClass.vec256)!;
+                        var of = MachInstFlags.empty();
+                        of.is_remat = true;
+                        let oid = self
+                            .func
+                            .try_push_inst(
+                                X86MachOp.vpcmpeqd_ones_y.code(),
+                                [MachOperand.def_reg(dst, RegClass.vec256)].as_slice(),
+                                .flags = of,
+                            )! {
+                            _ => return error X86CodegenErr.MachIrFailure,
+                        }
+                        insts.try_push(oid)!;
+                        return;
+                    }
+                    if sub == 4u32 or sub == 5u32 {
+                        let a_v = self.try_get_cached_vec256(insts, v0, .width_bytes = packet_bytes)!;
+                        let aliased = self.try_alias_node_vec256(out_slot, a_v)!;
+                        if aliased {
+                            return;
+                        }
+                    }
                 }
-                let a_v = self.try_get_val_as_vec256(insts, v0, .width_bytes = packet_bytes)!;
-                let b_v = self.try_get_val_as_vec256(insts, v1, .width_bytes = packet_bytes)!;
+                let a_v = self.try_get_cached_vec256(insts, v0, .width_bytes = packet_bytes)!;
+                let b_v = self.try_get_cached_vec256(insts, v1, .width_bytes = packet_bytes)!;
                 let dst = self.try_get_node_vreg(out_slot, RegClass.vec256)!;
                 if lane_bits >= 64u32 and (sub == 10u32 or sub == 11u32 or sub == 40u32 or sub == 41u32) {
                     -- 64-bit min/max via `vpcmpgtq` + `vpblendvb` (sign-bit flip for unsigned).
@@ -841,9 +1027,10 @@ where
                     return error X86CodegenErr.MalformedFlowGraph;
                 }
                 let double = lane_bits == 64u32;
-                let a_v = self.try_get_val_as_vec256(insts, v0, .width_bytes = packet_bytes)!;
-                let b_v = self.try_get_val_as_vec256(insts, v1, .width_bytes = packet_bytes)!;
+                let a_v = self.try_get_cached_vec256(insts, v0, .width_bytes = packet_bytes)!;
+                let b_v = self.try_get_cached_vec256(insts, v1, .width_bytes = packet_bytes)!;
                 let dst = self.try_get_node_vreg(out_slot, RegClass.vec256)!;
+
                 -- Use the low half of the same register allocation for
                 -- 128-bit packets, with VEX.L=0 clearing the high half.
                 let vop = if packet_bytes == 16u32 {
@@ -870,8 +1057,8 @@ where
                 let v1? = graph.packet_val_in(pkt, 1usize) else {
                     return error X86CodegenErr.MalformedFlowGraph;
                 }
-                let a_v = self.try_get_val_as_vec256(insts, v0, .width_bytes = packet_bytes)!;
-                let b_v = self.try_get_val_as_vec256(insts, v1, .width_bytes = packet_bytes)!;
+                let a_v = self.try_get_cached_vec256(insts, v0, .width_bytes = packet_bytes)!;
+                let b_v = self.try_get_cached_vec256(insts, v1, .width_bytes = packet_bytes)!;
                 let dst = self.try_get_node_vreg(out_slot, RegClass.vec256)!;
                 if lane_bits >= 64u32 {
                     let prod_lo = self.func.try_new_vreg(RegClass.vec256)! {
@@ -914,8 +1101,8 @@ where
                 let v1? = graph.packet_val_in(pkt, 1usize) else {
                     return error X86CodegenErr.MalformedFlowGraph;
                 }
-                let a_v = self.try_get_val_as_vec256(insts, v0, .width_bytes = packet_bytes)!;
-                let b_v = self.try_get_val_as_vec256(insts, v1, .width_bytes = packet_bytes)!;
+                let a_v = self.try_get_cached_vec256(insts, v0, .width_bytes = packet_bytes)!;
+                let b_v = self.try_get_cached_vec256(insts, v1, .width_bytes = packet_bytes)!;
                 let dst = self.try_get_node_vreg(out_slot, RegClass.vec256)!;
                 self.try_emit_vec_yyy(insts, X86MachOp.vpmuludq_yyy, dst, a_v, b_v)!;
             },
@@ -924,7 +1111,7 @@ where
                 if lane_bits < 32u32 {
                     return error X86CodegenErr.UnsupportedFlowOp;
                 }
-                let s_v = self.try_get_val_as_vec256(insts, v0, .width_bytes = packet_bytes)!;
+                let s_v = self.try_get_cached_vec256(insts, v0, .width_bytes = packet_bytes)!;
                 let dst = self.try_get_node_vreg(out_slot, RegClass.vec256)!;
                 let imm8 = builtin.math.bit_and(imm_u32, 255u32).as(i32);
                 let sop = sub match {
@@ -947,8 +1134,8 @@ where
                 let v1? = graph.packet_val_in(pkt, 1usize) else {
                     return error X86CodegenErr.MalformedFlowGraph;
                 }
-                let a_v = self.try_get_val_as_vec256(insts, v0, .width_bytes = packet_bytes)!;
-                let c_v = self.try_get_val_as_vec256(insts, v1, .width_bytes = packet_bytes)!;
+                let a_v = self.try_get_cached_vec256(insts, v0, .width_bytes = packet_bytes)!;
+                let c_v = self.try_get_cached_vec256(insts, v1, .width_bytes = packet_bytes)!;
                 let dst = self.try_get_node_vreg(out_slot, RegClass.vec256)!;
                 let sop = sub match {
                     36u32 => if lane_bits >= 64u32 { X86MachOp.vpsllvq_yyy } else { X86MachOp.vpsllvd_yyy },
@@ -967,11 +1154,17 @@ where
                 if lane_bits < 32u32 {
                     return error X86CodegenErr.UnsupportedFlowOp;
                 }
-                let s_v = self.try_get_val_as_vec256(insts, v0, .width_bytes = packet_bytes)!;
-                let dst = self.try_get_node_vreg(out_slot, RegClass.vec256)!;
+                let s_v = self.try_get_cached_vec256(insts, v0, .width_bytes = packet_bytes)!;
                 let is64 = lane_bits >= 64u32;
                 let mask_k = if is64 { 63u32 } else { 31u32 }
                 let k = builtin.math.bit_and(imm_u32, mask_k);
+                if k == 0u32 {
+                    let aliased = self.try_alias_node_vec256(out_slot, s_v)!;
+                    if aliased {
+                        return;
+                    }
+                }
+                let dst = self.try_get_node_vreg(out_slot, RegClass.vec256)!;
                 when {
                     k == 0u32 => self.try_emit_vec_yyy(insts, X86MachOp.vpor_yyy, dst, s_v, s_v)!,
                     not is64 and (k == 8u32 or k == 16u32 or k == 24u32) => {
@@ -1027,8 +1220,8 @@ where
                 let v1? = graph.packet_val_in(pkt, 1usize) else {
                     return error X86CodegenErr.MalformedFlowGraph;
                 }
-                let a_v = self.try_get_val_as_vec256(insts, v0, .width_bytes = packet_bytes)!;
-                let b_v = self.try_get_val_as_vec256(insts, v1, .width_bytes = packet_bytes)!;
+                let a_v = self.try_get_cached_vec256(insts, v0, .width_bytes = packet_bytes)!;
+                let b_v = self.try_get_cached_vec256(insts, v1, .width_bytes = packet_bytes)!;
                 let dst = self.try_get_node_vreg(out_slot, RegClass.vec256)!;
                 let lb = isel_simd_lane_bytes(lane_bits);
                 let lanes = isel_simd_effective_lanes(lanes_aux, lb);
@@ -1084,7 +1277,7 @@ where
                 let v1? = graph.packet_val_in(pkt, 1usize) else {
                     return error X86CodegenErr.MalformedFlowGraph;
                 }
-                let a_v = self.try_get_val_as_vec256(insts, v0, .width_bytes = packet_bytes)!;
+                let a_v = self.try_get_cached_vec256(insts, v0, .width_bytes = packet_bytes)!;
                 let cnt_g = self.try_get_val_vreg(v1, RegClass.gpr64)!;
                 let dst = self.try_get_node_vreg(out_slot, RegClass.vec256)!;
                 let sop = sub match {
@@ -1132,10 +1325,13 @@ where
         src: VReg,
     ) -> ![AllocErr, X86CodegenErr] VReg {
         let dst = self.try_mask_temp()!;
-        let id = self.func.try_push_inst(
-            op.code(),
-            [MachOperand.def_reg(dst, RegClass.vec256), MachOperand.use_reg(src, RegClass.gpr64)].as_slice(),
-        )! {
+        let id = self
+            .func
+            .try_push_inst(
+                op.code(),
+                [MachOperand.def_reg(dst, RegClass.vec256), MachOperand.use_reg(src, RegClass.gpr64)]
+                    .as_slice(),
+            )! {
             _ => return error X86CodegenErr.MachIrFailure,
         }
         insts.try_push(id)!;
@@ -1149,15 +1345,18 @@ where
         hi: VReg,
     ) -> ![AllocErr, X86CodegenErr] VReg {
         let dst = self.try_mask_temp()!;
-        let id = self.func.try_push_inst(
-            X86MachOp.vperm2i128_yyyi.code(),
-            [
-                MachOperand.def_reg(dst, RegClass.vec256),
-                MachOperand.use_reg(lo, RegClass.vec256),
-                MachOperand.use_reg(hi, RegClass.vec256),
-                MachOperand.imm_i32(0x20i32),
-            ].as_slice(),
-        )! {
+        let id = self
+            .func
+            .try_push_inst(
+                X86MachOp.vperm2i128_yyyi.code(),
+                [
+                    MachOperand.def_reg(dst, RegClass.vec256),
+                    MachOperand.use_reg(lo, RegClass.vec256),
+                    MachOperand.use_reg(hi, RegClass.vec256),
+                    MachOperand.imm_i32(0x20i32),
+                ]
+                    .as_slice(),
+            )! {
             _ => return error X86CodegenErr.MachIrFailure,
         }
         insts.try_push(id)!;
@@ -1199,6 +1398,7 @@ where
             let lo = self.try_mask_broadcast(insts, broadcast, mask)!;
             if width > 16u32 {
                 let hi = self.try_mask_temp()!;
+
                 -- Only the low eight bits of each shifted word are
                 -- observed, so a dword shift also handles word lanes.
                 let op = if bytes == 8u32 { X86MachOp.vpsrlq_yyi } else { X86MachOp.vpsrld_yyi }
@@ -1220,14 +1420,17 @@ where
             let lo = self.try_emit_load_imm64(insts, low)!;
             let hi = self.try_emit_load_imm64(insts, high)!;
             let dst = self.try_mask_temp()!;
-            let id = self.func.try_push_inst(
-                X86MachOp.vmov_imm128_dup_yrr.code(),
-                [
-                    MachOperand.def_reg(dst, RegClass.vec256),
-                    MachOperand.use_reg(lo, RegClass.gpr64),
-                    MachOperand.use_reg(hi, RegClass.gpr64),
-                ].as_slice(),
-            )! {
+            let id = self
+                .func
+                .try_push_inst(
+                    X86MachOp.vmov_imm128_dup_yrr.code(),
+                    [
+                        MachOperand.def_reg(dst, RegClass.vec256),
+                        MachOperand.use_reg(lo, RegClass.gpr64),
+                        MachOperand.use_reg(hi, RegClass.gpr64),
+                    ]
+                        .as_slice(),
+                )! {
                 _ => return error X86CodegenErr.MachIrFailure,
             }
             insts.try_push(id)!;
@@ -1480,7 +1683,7 @@ where
             let vec_v? = graph.packet_val_in(pkt, 1usize) else {
                 return error X86CodegenErr.MalformedFlowGraph;
             }
-            let vec_r = self.try_get_val_as_vec256(insts, vec_v, .width_bytes = width_b)!;
+            let vec_r = self.try_get_cached_vec256(insts, vec_v, .width_bytes = width_b)!;
             self.try_emit_simd_store_addr(insts, ptr_v, vec_r, disp, width_b, mode == 3u32, mem_chain)!;
         } else if mode == 4u32 or mode == 5u32 {
             -- Page-fault-safe `masked_load` (4) / `masked_store` (5): `val_in = [ptr, mask_u64, vec]`.
@@ -1519,7 +1722,7 @@ where
             }
             let mask_r = self.try_get_val_vreg(mask_v, RegClass.gpr64)!;
             if mode == 4u32 {
-                let pass_v = self.try_get_val_as_vec256(insts, vec_v, .width_bytes = width_b)!;
+                let pass_v = self.try_get_cached_vec256(insts, vec_v, .width_bytes = width_b)!;
                 let dst = self.try_get_node_vreg(out_slot, RegClass.vec256)!;
                 let slot_id = self
                     .func

@@ -13,6 +13,7 @@ use ra_chordal.{
     EdgePeerAvoid,
     LivenessInfo,
     allocate_chordal,
+    allocate_chordal_with_liveness,
     compute_dom_preorder,
     compute_inst_clobber_mask,
     compute_liveness_and_next_use,
@@ -21,6 +22,7 @@ use ra_chordal.{
     lower_all_edge_copies,
     materialize_spills_and_remats,
     pick_free_preg_with_avoid,
+    reset_and_fill_block_last_use,
     resolve_affinity_preg,
     resolve_incoming_edge_arg_preg,
 }
@@ -106,24 +108,25 @@ fn check_block_eligibility(
     max_boundary: *usize,
 ) -> ?SplFallbackReason where A :- Allocator, quote alloc: lift *A {
     let bi = bid.index();
-    var total_live = 0usize;
+    let ins = live.live_in_slice(bi);
+    let outs = live.live_out_slice(bi);
     var bank_in = Array<usize, 4usize>.from_repeat(0usize);
     var bank_out = Array<usize, 4usize>.from_repeat(0usize);
-    for vi in 0usize..live.vcount.* {
-        let is_in = live.is_live_in(bi, vi);
-        let is_out = live.is_live_out(bi, vi);
-        if is_in or is_out {
-            total_live += 1usize;
-            let cls = func.vreg_class(VReg.from_index(vi).unwrap()).unwrap_or(.gpr64);
-            let bk = cls.bank_index();
-            if is_in {
-                bank_in[bk].* += 1usize;
-            }
-            if is_out {
-                bank_out[bk].* += 1usize;
-            }
+    for i in 0usize..ins.len() {
+        let vi = ins[i].*.as(usize);
+        let bk = func.vreg_class(VReg.from_index(vi).unwrap()).unwrap_or(.gpr64).bank_index();
+        bank_in[bk].* += 1usize;
+    }
+    var out_only = 0usize;
+    for i in 0usize..outs.len() {
+        let vi = outs[i].*.as(usize);
+        let bk = func.vreg_class(VReg.from_index(vi).unwrap()).unwrap_or(.gpr64).bank_index();
+        bank_out[bk].* += 1usize;
+        if not live.is_live_in(bi, vi) {
+            out_only += 1usize;
         }
     }
+    let total_live = ins.len() + out_only;
     if total_live > max_boundary.* {
         max_boundary.* = total_live;
     }
@@ -264,32 +267,29 @@ fn spl_dp_cost_subtree(
     }
 }
 
--- Tier A SPL Grammatical DP entry point.
--- Evaluates exact zero-spill / coalesced assignment along `func.spl_root`, returning
--- `.fallback(reason)` whenever the function exceeds Tier A structural/budget bounds.
-pub fn allocate_spl_dp(
+fn allocate_spl_dp_with_liveness(
     func: *MachFunc<.A = A, .allocator = alloc>,
     target: RegTargetConfig,
-    .cfg: SplDpConfig = SplDpConfig {},
+    live: *LivenessInfo,
+    cfg: SplDpConfig,
 ) -> !RegAllocErr SplRaOutcome
 where
     A :- Allocator,
     quote alloc: lift *A,
     outcomes
-        modify(func, A.as(Allocator).alloc_state_view(alloc), .heap)
+        modify(func, A.as(Allocator).alloc_state_view(alloc), live, .heap)
             and kill(func.state_view(), .heap)
             and system(),
 {
     let root? = func.spl_root.* else { return .fallback(.no_spl_root); }
-    let live = compute_liveness_and_next_use(func);
 
     var max_boundary = 0usize;
-    if check_spl_eligibility(func, live.ref, root, cfg, target, 0u8, max_boundary.ref) is reason? do {
+    if check_spl_eligibility(func, live, root, cfg, target, 0u8, max_boundary.ref) is reason? do {
         return .fallback(reason);
     }
 
     var states_explored = 0usize;
-    let dp_cost = spl_dp_cost_subtree(func, live.ref, root, cfg, states_explored.ref)! {
+    let dp_cost = spl_dp_cost_subtree(func, live, root, cfg, states_explored.ref)! {
         r => return .fallback(r),
     }
 
@@ -303,20 +303,26 @@ where
     -- Perform exact zero-spill assignment inside an O(1) `MachTx` so any `.fallback(...)`
     -- rolls back cleanly with ZERO stale partial assignments left for Tier C.
     let dom_order = compute_dom_preorder(func);
-    let (vreg_forbidden, constraints) = compute_register_constraints(func, live.ref, target);
+    let (vreg_forbidden, constraints) = compute_register_constraints(func, live, target);
     let peer_avoid = EdgePeerAvoid.build(func);
     let tx = MachTx.begin(func);
 
     var bank_used = Array<u32, 4usize>.from_repeat(0u32);
-    var last_use = Vec<i32>.new();
+    var last_use = Vec<i32>.with_capacity(vc);
+    for _ in 0usize..vc {
+        last_use.push(-1i32);
+    }
+    var last_use_touched = Vec<usize>.new();
     for ord_i in 0usize..dom_order.len() {
         let bi = dom_order.get(ord_i).unwrap();
         let bid = MachBlockId.from_index(bi).unwrap();
-        fill_block_last_use_inst(func, live.ref, bid, last_use.ref);
+        reset_and_fill_block_last_use(func, live, bid, last_use.ref, last_use_touched.ref);
 
         bank_used = Array<u32, 4usize>.from_repeat(0u32);
-        for vi in 0usize..vc {
-            if live.is_live_in(bi, vi) and last_use.get(vi).unwrap() >= 0i32 {
+        let live_ins = live.live_in_slice(bi);
+        for li in 0usize..live_ins.len() {
+            let vi = live_ins[li].*.as(usize);
+            if last_use.get(vi).unwrap() >= 0i32 {
                 if func.assigned_loc(VReg.from_index(vi).unwrap()) is loc? do {
                     if loc.as_reg() is p? do {
                         let bk = p.bank_bits().as(usize);
@@ -349,10 +355,12 @@ where
             let pv_avoid = peer_avoid.avoid_mask_for(func, affinity.ref, pv, bk);
             let alloc_mask = target.allocable_mask(bk);
             let pv_forbid =
-                builtin.math.bit_or(
-                    builtin.math.bit_or(bank_used[bk].*, dead_params[bk].*),
-                    vreg_forbidden.get(pv.index()).unwrap()[bk].*,
-                );
+                builtin
+                    .math
+                    .bit_or(
+                        builtin.math.bit_or(bank_used[bk].*, dead_params[bk].*),
+                        vreg_forbidden.get(pv.index()).unwrap()[bk].*,
+                    );
             let free = builtin.math.bit_and(alloc_mask, builtin.math.bit_xor(pv_forbid, u32.MAX));
 
             var chosen: ?PReg = null;
@@ -601,6 +609,27 @@ where
     }
 }
 
+-- Tier A SPL Grammatical DP entry point.
+-- Evaluates exact zero-spill / coalesced assignment along `func.spl_root`, returning
+-- `.fallback(reason)` whenever the function exceeds Tier A structural/budget bounds.
+pub fn allocate_spl_dp(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    target: RegTargetConfig,
+    .cfg: SplDpConfig = SplDpConfig {},
+) -> !RegAllocErr SplRaOutcome
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(func, A.as(Allocator).alloc_state_view(alloc), .heap)
+            and kill(func.state_view(), .heap)
+            and system(),
+{
+    return .fallback(.no_spl_root) while func.spl_root.*.is_none();
+    var live = compute_liveness_and_next_use(func);
+    allocate_spl_dp_with_liveness(func, target, live.ref, cfg)
+}
+
 pub enum HybridAllocTier {
     tier_a_spl,
     tier_a_spl_with_unison,
@@ -627,39 +656,43 @@ pure fn hot_candidate(blk: MachBlock) -> bool {
     blk.loop_depth > 0u16 and not blk.is_cold and blk.insts.len > 1u32
 }
 
--- Use the total number of virtual registers in each bank as a cheap
--- upper bound on simultaneous pressure. Chordal still enforces ties,
--- fixed registers and call clobbers when this bound fits.
+-- Check whether a function has no hot loops or fits comfortably within
+-- allocable registers per bank; such functions route straight through
+-- linear-time Chordal RA with zero SPL/Unison search overhead.
 fn prefer_chordal(
     func: *MachFunc<.A = A, .allocator = alloc>,
     target: RegTargetConfig,
-) -> bool
-where A :- Allocator, quote alloc: lift *A
-{
+) -> bool where A :- Allocator, quote alloc: lift *A {
+    var has_hot_loop = false;
+    for bi in 0usize..func.block_count() {
+        let blk = func.blocks.get(bi).unwrap();
+        if not blk.is_cold and blk.loop_depth > 0u16 {
+            has_hot_loop = true;
+            break;
+        }
+    }
+    return true while not has_hot_loop;
     var pressure = Array<usize, 4usize>.from_repeat(0usize);
     for vi in 0usize..func.vreg_count() {
         let bank = func.vreg_classes.get(vi).unwrap().bank_index();
         pressure[bank].* += 1usize;
-        if pressure[bank].* > target.allocable_count(bank) {
-            for bi in 0usize..func.block_count() {
-                let blk = func.blocks.get(bi).unwrap();
-                return false while not blk.is_cold and blk.loop_depth > 0u16;
-            }
-            return true;
-        }
+        return false while pressure[bank].* > target.allocable_count(bank);
     }
     true
 }
 
 -- Full 3-Tier Hybrid SSA Register Allocator orchestrator:
---   1. Tier A: SPL Grammatical DP (exact zero-spill coalescing along `func.spl_root`,
---      rolling back cleanly via `MachTx` on any threshold/pressure fallback).
---   2. Tier C: Loop-depth-weighted Bélády MIN + remat-first SSA Chordal fallback.
---   3. Tier B: Bounded Unison joint RA+Scheduling refinement on eligible ultra-hot
---      inner loop blocks (`loop_depth > 0`, `<= 64` insts), freeing strictly
---      block-local VRegs for joint re-coloring and rolling back cleanly if
---      fallback or cross-block verification fails.
---   4. Unconditional `verify_allocation` soundness gate before returning.
+--   1. Fast path (`auto_select` on loop-free or low-pressure functions):
+--      routes directly to linear-time Tier C SSA Chordal RA.
+--   2. Tier A: SPL Grammatical DP (exact zero-spill coalescing along `func.spl_root`,
+--      sharing the single liveness pass with Tier C / Tier B).
+--   3. Tier C: Loop-depth-weighted Bélády MIN + remat-first + loop-boundary splitting
+--      SSA Chordal fallback.
+--   4. Tier B: Bounded Unison joint RA+Scheduling refinement on eligible ultra-hot
+--      inner loop blocks (`loop_depth > 0`, `<= max_insts`).
+--   5. Optional `verify_allocation` soundness gate (`.verify = false` by default for
+--      release compile-time speed; pass `.verify = true` or call `verify_allocation`
+--      explicitly in verification/test builds).
 pub fn allocate_hybrid_3tier(
     func: *MachFunc<.A = A, .allocator = alloc>,
     target: RegTargetConfig,
@@ -668,6 +701,7 @@ pub fn allocate_hybrid_3tier(
     .spl_cfg: SplDpConfig = SplDpConfig {},
     .unison_cfg: UnisonConfig = UnisonConfig {},
     .auto_select: bool = false,
+    .verify: bool = false,
 ) -> !RegAllocErr HybridAllocResult
 where
     A :- Allocator,
@@ -692,9 +726,11 @@ where
         reused_spill_slots: 0u32,
     }
 
+    -- Compute liveness ONCE and share across Tier A, Tier C, and Tier B.
+    var live = compute_liveness_and_next_use(func);
     let direct = auto_select and prefer_chordal(func, target);
     if not direct and func.spl_root.*.is_some() {
-        let spl_out = allocate_spl_dp(func, target, .cfg = spl_cfg)!;
+        let spl_out = allocate_spl_dp_with_liveness(func, target, live.ref, spl_cfg)!;
         spl_out match {
             .solved { total_cost: _, states_explored: _, coalesced_copies, frame } => {
                 used_spl = true;
@@ -706,7 +742,7 @@ where
     }
 
     if not used_spl {
-        let ch = allocate_chordal(func, target)!;
+        let ch = allocate_chordal_with_liveness(func, target, live.ref)!;
         coalesced = ch.coalesced_copies;
         spilled = ch.spilled_vregs;
         remat = ch.remat_vregs;
@@ -714,28 +750,35 @@ where
     }
 
     -- Tier B refinement: run bounded Unison joint RA+Scheduling on eligible hot inner-loop blocks.
+    var eff_unison_cfg = unison_cfg;
+    if auto_select {
+        eff_unison_cfg.max_insts = eff_unison_cfg.max_insts.min(32usize);
+        eff_unison_cfg.max_search_nodes = eff_unison_cfg.max_search_nodes.min(4_096u64);
+    }
     var unison_count = 0u32;
-    -- Most functions have no eligible loop. Avoid constructing a
-    -- second whole-function liveness matrix for those functions.
     let nb = func.block_count();
     var first = nb;
-    if not direct and func.vreg_count() <= unison_cfg.max_vregs {
+    if not direct and func.vreg_count() <= eff_unison_cfg.max_vregs {
         for bi in 0usize..nb {
             continue while not hot_candidate(func.blocks.get(bi).unwrap());
-            if is_unison_eligible(func, MachBlockId.from_index(bi).unwrap(), unison_cfg) {
+            if is_unison_eligible(func, MachBlockId.from_index(bi).unwrap(), eff_unison_cfg) {
                 first = bi;
                 break;
             }
         }
     }
     if first < nb {
-        let live = compute_liveness_and_next_use(func);
-        -- Intra-block reordering preserves affinity weights and boundary
-        -- liveness. Resolve ties in the original instruction order.
+        if func.vreg_count() != live.vcount {
+            live = compute_liveness_and_next_use(func);
+        }
         let affinity = compute_vreg_affinities(func);
         var saved_insts = Vec<MachInstId>.new();
         var saved_assigned = Vec<?PhysLoc>.with_capacity(func.vreg_assigned.len());
         var last_use = Vec<i32>.with_capacity(func.vreg_count());
+        for _ in 0usize..func.vreg_count() {
+            last_use.push(-1i32);
+        }
+        var last_use_touched = Vec<usize>.new();
         var edited = Vec<bool>.new();
         if not func.edits.is_empty() {
             for _ in 0usize..nb {
@@ -749,7 +792,7 @@ where
             let bid = MachBlockId.from_index(bi).unwrap();
             let blk = func.blocks.get(bi).unwrap();
             continue while not hot_candidate(blk) or edited.get(bi).unwrap_or(false);
-            continue while not is_unison_eligible(func, bid, unison_cfg);
+            continue while not is_unison_eligible(func, bid, eff_unison_cfg);
 
             -- Snapshot block instructions and current vreg assignments before speculative Unison solve.
             let b_slice = blk.insts;
@@ -764,7 +807,7 @@ where
 
             -- Identify strictly block-local VRegs (defined in `bid`, NOT live-out, NOT edge-args)
             -- and clear their assignment so Unison jointly optimizes both schedule and local RA.
-            fill_block_last_use_inst(func, live.ref, bid, last_use.ref);
+            reset_and_fill_block_last_use(func, live.ref, bid, last_use.ref, last_use_touched.ref);
             let n_local = b_slice.len_usize();
             for k in 0usize..n_local {
                 let iid = saved_insts.get(k).unwrap();
@@ -774,7 +817,10 @@ where
                     if op.is_def() {
                         if op.as_vreg() is dv? do {
                             let di = dv.index();
-                            if last_use.get(di).unwrap() < n_local.as(i32) and di < func.vreg_assigned.len() {
+                            if
+                                last_use.get(di).unwrap() < n_local.as(i32)
+                                    and di < func.vreg_assigned.len()
+                            {
                                 func.vreg_assigned.set(di, null);
                             }
                         }
@@ -782,7 +828,16 @@ where
                 }
             }
 
-            let u_res = solve_live_block(func, bid, target, profile, desc_of, live.ref, affinity.ref, unison_cfg) match {
+            let u_res = solve_live_block(
+                func,
+                bid,
+                target,
+                profile,
+                desc_of,
+                live.ref,
+                affinity.ref,
+                eff_unison_cfg,
+            ) match {
                 v! => v,
                 error _ => .fallback,
             }
@@ -793,13 +848,19 @@ where
             }
             var accepted = false;
             if u_frame is frame? do {
-                verify_allocation(func, target) match {
-                    _! => {
-                        frame_layout = frame;
-                        unison_count += 1u32;
-                        accepted = true;
-                    },
-                    error _ => {},
+                if verify {
+                    verify_allocation(func, target) match {
+                        _! => {
+                            frame_layout = frame;
+                            unison_count += 1u32;
+                            accepted = true;
+                        },
+                        error _ => {},
+                    }
+                } else {
+                    frame_layout = frame;
+                    unison_count += 1u32;
+                    accepted = true;
                 }
             }
             if not accepted {
@@ -814,9 +875,10 @@ where
         }
     }
 
-    -- Unconditional post-RA soundness gate.
-    verify_allocation(func, target)! {
-        _ => return error RegAllocErr.VerifierMismatch,
+    if verify {
+        verify_allocation(func, target)! {
+            _ => return error RegAllocErr.VerifierMismatch,
+        }
     }
 
     let tier: HybridAllocTier = when {

@@ -11,17 +11,29 @@
 -}
 use errors.X86CodegenErr;
 use isel.X86MachOp;
-use isel_state.{IselBlockBuilder, IselState, LoopLatch, Propagation, RegisterError, block_has_terminator, try_add_block_pred, try_patch_block_tail}
+use isel_state.{
+    IselBlockBuilder,
+    IselState,
+    LoopLatch,
+    Propagation,
+    RegisterError,
+    block_has_terminator,
+    try_add_block_pred,
+    try_patch_block_tail,
+}
 use luna_flow_ir.{
     FLOW_RET_ABI_GPRS,
     FLOW_RET_ABI_PAIR16,
     FLOW_RET_ABI_SCALAR,
     FLOW_RET_ABI_SRET,
     FlowGraph,
+    FlowIntBinOp,
     FlowNodeHotRow,
     FlowNodeId,
+    FlowOpKind,
     FlowPacket,
     FlowRegionId,
+    FlowRegionRow,
     FlowValId,
 }
 use luna_mach_ir.{
@@ -96,18 +108,46 @@ where
                     cmp_flags.is_macro_fusible = cmp_rr_op.is_integer_cmp();
                     cmp_flags.defs_flags = true;
                     if self.node_cmp_imm.get(cs).unwrap() is cimm? do {
-                        let cmp_id = self
-                            .func
-                            .try_push_inst(
-                                cmp_rr_op.cmp_immediate().unwrap().code(),
-                                [MachOperand.use_reg(clhs, RegClass.gpr64), MachOperand.imm_i32(cimm)]
-                                    .as_slice(),
-                                .flags = cmp_flags,
-                            )! {
-                            _ => return error X86CodegenErr.MachIrFailure,
+                        let cc_opt = CondCode.from_u8(cc_raw);
+                        if
+                            cimm == 0i32
+                                and (cc_opt == CondCode.e or cc_opt == CondCode.ne)
+                                and (cmp_rr_op matches .cmp_rr32 or .cmp_rr64)
+                        {
+                            let test_op = if cmp_rr_op == .cmp_rr32 {
+                                X86MachOp.test_rr32
+                            } else {
+                                X86MachOp.test_rr64
+                            }
+                            let tid = self
+                                .func
+                                .try_push_inst(
+                                    test_op.code(),
+                                    [
+                                        MachOperand.use_reg(clhs, RegClass.gpr64),
+                                        MachOperand.use_reg(clhs, RegClass.gpr64),
+                                    ]
+                                        .as_slice(),
+                                    .flags = cmp_flags,
+                                )! {
+                                _ => return error X86CodegenErr.MachIrFailure,
+                            }
+                            insts.try_push(tid)!;
+                            fused = true;
+                        } else {
+                            let cmp_id = self
+                                .func
+                                .try_push_inst(
+                                    cmp_rr_op.cmp_immediate().unwrap().code(),
+                                    [MachOperand.use_reg(clhs, RegClass.gpr64), MachOperand.imm_i32(cimm)]
+                                        .as_slice(),
+                                    .flags = cmp_flags,
+                                )! {
+                                _ => return error X86CodegenErr.MachIrFailure,
+                            }
+                            insts.try_push(cmp_id)!;
+                            fused = true;
                         }
-                        insts.try_push(cmp_id)!;
-                        fused = true;
                     } else if self.node_cmp_rhs.get(cs).unwrap() is crhs? do {
                         let cmp_id = self
                             .func
@@ -151,10 +191,11 @@ where
             var tf = MachInstFlags.empty();
             tf.is_macro_fusible = true;
             tf.defs_flags = true;
+            let test_op = if self.is_zext32_val(cond_v) { X86MachOp.test_rr32 } else { X86MachOp.test_rr64 }
             let tid = self
                 .func
                 .try_push_inst(
-                    X86MachOp.test_rr64.code(),
+                    test_op.code(),
                     [
                         MachOperand.use_reg(cond_r, RegClass.gpr64),
                         MachOperand.use_reg(cond_r, RegClass.gpr64),
@@ -184,6 +225,330 @@ where
         }
     }
 
+    {- Emit one fused `cmp`/`test` followed by 1..2 `cmovcc_rr64` selects sharing `RFLAGS`. -}
+    fn try_emit_cond_cmov_batch(
+        *self,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        cond_v: FlowValId,
+        dsts: Slice<VReg>,
+        t_rs: Slice<VReg>,
+        e_rs: Slice<VReg>,
+    ) -> ![AllocErr, X86CodegenErr] void {
+        let count = dsts.len();
+        return while count == 0usize;
+        if count == 1usize and t_rs[0usize].* != e_rs[0usize].* {
+            self.try_emit_cond_cmov(insts, cond_v, dsts[0usize].*, t_rs[0usize].*, e_rs[0usize].*)!;
+            return;
+        }
+        var copy_flags = MachInstFlags.empty();
+        copy_flags.is_copy = true;
+        var e_copies = Array<?VReg, 2usize>.from_repeat(null);
+        var need_cmov = false;
+        for i in 0usize..count {
+            let t_r = t_rs[i].*;
+            let e_r = e_rs[i].*;
+            if t_r == e_r {
+                let mid = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.mov_rr64.code(),
+                        [
+                            MachOperand.def_reg(dsts[i].*, RegClass.gpr64),
+                            MachOperand.use_reg(e_r, RegClass.gpr64),
+                        ]
+                            .as_slice(),
+                        .flags = copy_flags,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(mid)!;
+            } else {
+                e_copies[i].* = self.try_copy_gpr(insts, e_r)!;
+                need_cmov = true;
+            }
+        }
+        return while not need_cmov;
+
+        var cc_i32 = 5i32;
+        var fused = false;
+        if not cond_v.is_region_arg() {
+            let cs = cond_v.slot_index();
+            if cs < self.node_cmp_active.len() and self.node_cmp_active.get(cs).unwrap() {
+                if self.node_cmp_lhs.get(cs).unwrap() is clhs? do {
+                    let cc_raw = self.node_cmp_cc.get(cs).unwrap();
+                    let cmp_rr_op = self.node_cmp_rr_op.get(cs).unwrap();
+                    var cmp_flags = MachInstFlags.empty();
+                    cmp_flags.is_macro_fusible = cmp_rr_op.is_integer_cmp();
+                    cmp_flags.defs_flags = true;
+                    if self.node_cmp_imm.get(cs).unwrap() is cimm? do {
+                        let cc_opt = CondCode.from_u8(cc_raw);
+                        if
+                            cimm == 0i32
+                                and (cc_opt == CondCode.e or cc_opt == CondCode.ne)
+                                and (cmp_rr_op matches .cmp_rr32 or .cmp_rr64)
+                        {
+                            let test_op = if cmp_rr_op == .cmp_rr32 {
+                                X86MachOp.test_rr32
+                            } else {
+                                X86MachOp.test_rr64
+                            }
+                            let tid = self
+                                .func
+                                .try_push_inst(
+                                    test_op.code(),
+                                    [
+                                        MachOperand.use_reg(clhs, RegClass.gpr64),
+                                        MachOperand.use_reg(clhs, RegClass.gpr64),
+                                    ]
+                                        .as_slice(),
+                                    .flags = cmp_flags,
+                                )! {
+                                _ => return error X86CodegenErr.MachIrFailure,
+                            }
+                            insts.try_push(tid)!;
+                            cc_i32 = cc_raw.as(i32);
+                            fused = true;
+                        } else {
+                            let cmp_id = self
+                                .func
+                                .try_push_inst(
+                                    cmp_rr_op.cmp_immediate().unwrap().code(),
+                                    [MachOperand.use_reg(clhs, RegClass.gpr64), MachOperand.imm_i32(cimm)]
+                                        .as_slice(),
+                                    .flags = cmp_flags,
+                                )! {
+                                _ => return error X86CodegenErr.MachIrFailure,
+                            }
+                            insts.try_push(cmp_id)!;
+                            cc_i32 = cc_raw.as(i32);
+                            fused = true;
+                        }
+                    } else if self.node_cmp_rhs.get(cs).unwrap() is crhs? do {
+                        let cmp_id = self
+                            .func
+                            .try_push_inst(
+                                cmp_rr_op.code(),
+                                [
+                                    MachOperand.use_reg(clhs, self.func.vreg_class(clhs).unwrap()),
+                                    MachOperand.use_reg(crhs, self.func.vreg_class(crhs).unwrap()),
+                                ]
+                                    .as_slice(),
+                                .flags = cmp_flags,
+                            )! {
+                            _ => return error X86CodegenErr.MachIrFailure,
+                        }
+                        insts.try_push(cmp_id)!;
+                        cc_i32 = cc_raw.as(i32);
+                        fused = true;
+                    }
+                }
+            }
+        }
+        if not fused {
+            let cond_r = self.try_get_val_vreg(cond_v, RegClass.gpr64)!;
+            var tf = MachInstFlags.empty();
+            tf.is_macro_fusible = true;
+            tf.defs_flags = true;
+            let test_op = if self.is_zext32_val(cond_v) { X86MachOp.test_rr32 } else { X86MachOp.test_rr64 }
+            let tid = self
+                .func
+                .try_push_inst(
+                    test_op.code(),
+                    [
+                        MachOperand.use_reg(cond_r, RegClass.gpr64),
+                        MachOperand.use_reg(cond_r, RegClass.gpr64),
+                    ]
+                        .as_slice(),
+                    .flags = tf,
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
+            insts.try_push(tid)!;
+        }
+        var cf = MachInstFlags.empty();
+        cf.is_two_addr = true;
+        cf.uses_flags = true;
+        for i in 0usize..count {
+            if e_copies[i].* is e_copy? do {
+                let cid = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.cmovcc_rr64.code(),
+                        [
+                            MachOperand.def_reg(dsts[i].*, RegClass.gpr64),
+                            MachOperand.tied_use(e_copy, RegClass.gpr64, 0u8),
+                            MachOperand.use_reg(t_rs[i].*, RegClass.gpr64),
+                            MachOperand.imm_i32(cc_i32),
+                        ]
+                            .as_slice(),
+                        .flags = cf,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                insts.try_push(cid)!;
+            }
+        }
+    }
+
+    -- Check whether `arm_row` is a short, side-effect-free, non-trapping scalar GPR64
+    -- region safe to speculate for branchless `cmovcc` if-conversion.
+    -- Returns the active node count (<= 3) on success, or `null` if ineligible.
+    fn check_cmov_arm_speculatable(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        pkt: FlowPacket,
+        arm_row: FlowRegionRow,
+        want_res: usize,
+    ) -> ?usize
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        return null while arm_row.results.len_usize() < want_res;
+
+        -- Verify every region arg has a valid scalar GPR64 incoming value and is unbound.
+        for ai in 0usize..arm_row.args.len_usize() {
+            let in_v = graph.packet_val_in(pkt, 1usize + ai)?;
+            if self.lookup_existing_val_vreg(in_v) is existing? do {
+                return null while self.func.vreg_class(existing) != RegClass.gpr64;
+            }
+            let raw_a = graph.extra_word(arm_row.args.start_usize() + ai)?;
+            let afv = FlowValId.new(raw_a)?;
+            return null while not afv.is_region_arg() or self.lookup_existing_val_vreg(afv).is_some();
+        }
+        var active: usize = 0usize;
+        for ni in 0usize..arm_row.nodes.len_usize() {
+            let raw_nid = graph.extra_word(arm_row.nodes.start_usize() + ni)?;
+            let sub_nid = FlowNodeId.new(raw_nid)?;
+            let hot = graph.hot_row(sub_nid)?;
+            continue while hot.flags.is_dead;
+            active += 1usize;
+            return null while active > 3usize;
+            return null while hot.flags.has_state_edge
+                or hot.flags.is_cold
+                or hot.flags.is_volatile
+                or hot.flags.has_dialect_ext;
+            let op_ok = hot.op match {
+                .const_int or .const_unit or .opt_none => true,
+                .int_binary => {
+                    if not hot.flags.no_trap {
+                        false
+                    } else if graph.decode_packet(sub_nid) is spkt? do {
+                        let op_code = graph.packet_aux(spkt, 0usize).unwrap_or(0u32);
+                        if FlowIntBinOp.from_code(op_code) is bop? do {
+                            bop match {
+                                .int_add
+                                or .int_sub
+                                or .bit_and
+                                or .bit_or
+                                or .bit_xor
+                                or .bit_shl
+                                or .bit_shr
+                                or .bit_sar
+                                or .bit_andn
+                                or .bit_rotl
+                                or .bit_rotr
+                                or .bit_blsr
+                                or .bit_blsi => true,
+                                _ => false,
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                },
+                .int_unary => {
+                    if not hot.flags.no_trap {
+                        false
+                    } else if graph.decode_packet(sub_nid) is spkt? do {
+                        let sub_op = graph.packet_aux(spkt, 0usize).unwrap_or(0u32);
+                        sub_op == 0u32 or sub_op == 1u32 or sub_op == 5u32 or sub_op == 6u32
+                    } else {
+                        false
+                    }
+                },
+                .bool_logic or .ptr_field => true,
+                .scalar_conv => {
+                    if not hot.flags.no_trap {
+                        false
+                    } else if graph.decode_packet(sub_nid) is spkt? do {
+                        let conv_kind = graph.packet_aux(spkt, 0usize).unwrap_or(0u32);
+                        conv_kind <= 1u32
+                    } else {
+                        false
+                    }
+                },
+                _ => false,
+            }
+            return null while not op_ok;
+
+            -- Ensure no operand references an existing vector/XMM value.
+            if not (hot.op matches .const_int or .const_unit or .opt_none) {
+                let spkt = graph.decode_packet(sub_nid)?;
+                for vi in 0usize..spkt.val_in.len_usize() {
+                    if graph.packet_val_in(spkt, vi) is iv? do {
+                        if self.lookup_existing_val_vreg(iv) is existing? do {
+                            return null while self.func.vreg_class(existing) != RegClass.gpr64;
+                        }
+                    }
+                }
+            }
+        }
+
+        -- Ensure all selected results are valid non-vector FlowValIds.
+        for ri in 0usize..want_res {
+            let rw = graph.extra_word(arm_row.results.start_usize() + ri)?;
+            let rfv = FlowValId.new(rw)?;
+            if self.lookup_existing_val_vreg(rfv) is existing? do {
+                return null while self.func.vreg_class(existing) != RegClass.gpr64;
+            }
+        }
+        active
+    }
+
+    -- Lower a verified speculatable `cmov` arm directly into `insts` after binding its region args.
+    fn try_lower_cmov_arm_inline(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        pkt: FlowPacket,
+        arm_row: FlowRegionRow,
+    ) -> ![AllocErr, X86CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        for ai in 0usize..arm_row.args.len_usize() {
+            let in_v = graph.packet_val_in(pkt, 1usize + ai).unwrap();
+            let src_v = self.try_get_val_vreg(in_v, RegClass.gpr64)!;
+            let raw_a = graph.extra_word(arm_row.args.start_usize() + ai).unwrap();
+            let afv = FlowValId.new(raw_a).unwrap();
+            let slot = afv.slot_index();
+            self.try_ensure_arg(slot)!;
+            self.arg_to_vreg.set(slot, src_v);
+        }
+        for ni in 0usize..arm_row.nodes.len_usize() {
+            let raw_nid? = graph.extra_word(arm_row.nodes.start_usize() + ni) else { continue; }
+            let sub_nid? = FlowNodeId.new(raw_nid) else { continue; }
+            let hot? = graph.hot_row(sub_nid) else { continue; }
+            continue while hot.flags.is_dead;
+            let slot = sub_nid.index();
+            hot.op match {
+                .const_int or .const_unit or .opt_none => self.try_lower_const(insts, hot, slot)!,
+                .int_binary => self.try_lower_int_binary(graph, insts, sub_nid, hot, slot)!,
+                .int_unary => self.try_lower_int_unary(graph, insts, sub_nid, slot)!,
+                .bool_logic => self.try_lower_bool_logic(graph, insts, sub_nid, slot)!,
+                .ptr_field => self.try_lower_ptr_field(graph, insts, sub_nid, slot)!,
+                .scalar_conv => self.try_lower_scalar_conv(graph, insts, sub_nid, hot, slot)!,
+                _ => return error X86CodegenErr.UnsupportedFlowOp,
+            }
+        }
+    }
+
     {-
         Emit macro-fusible compare-and-branch (`cmp + jcc_cc`) when `cond_v` is a recorded
         `scalar_cmp`/`bit_eq`, otherwise fall back to `test cond, cond; jcc_z/jcc_nz`.
@@ -208,11 +573,17 @@ where
                     cmp_flags.is_macro_fusible = cmp_rr_op.is_integer_cmp();
                     cmp_flags.defs_flags = true;
                     if self.node_cmp_imm.get(cslot).unwrap() is imm? do {
-                        if imm == 0i32 and (br_cc == CondCode.e or br_cc == CondCode.ne)
-                            and (cmp_rr_op matches .cmp_rr32 or .cmp_rr64)
+                        if
+                            imm == 0i32
+                                and (br_cc == CondCode.e or br_cc == CondCode.ne)
+                                and (cmp_rr_op matches .cmp_rr32 or .cmp_rr64)
                         {
                             -- Macro-fused `test r, r; jz/jnz` (2B `test_rr32` for `vpmovmskb`/`is_zext32`!).
-                            let test_op = if cmp_rr_op == .cmp_rr32 { X86MachOp.test_rr32 } else { X86MachOp.test_rr64 }
+                            let test_op = if cmp_rr_op == .cmp_rr32 {
+                                X86MachOp.test_rr32
+                            } else {
+                                X86MachOp.test_rr64
+                            }
                             let tid = self
                                 .func
                                 .try_push_inst(
@@ -636,12 +1007,19 @@ where
     }
 
     fn try_store_call_result(
-        *self, insts: *Vec<MachInstId, .A = A, .allocator = alloc>, dst: VReg, words: Slice<VReg>,
+        *self,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        dst: VReg,
+        words: Slice<VReg>,
     ) -> ![AllocErr, X86CodegenErr] void {
         let slot_id = self
             .func
             .try_add_spill_slot(
-                SpillSlotDesc { size_bytes: words.len().as(u32) * 8u32, align_bytes: 8u32, kind: SpillSlotKind.local_var },
+                SpillSlotDesc {
+                    size_bytes: words.len().as(u32) * 8u32,
+                    align_bytes: 8u32,
+                    kind: SpillSlotKind.local_var,
+                },
             )! {
             _ => return error X86CodegenErr.MachIrFailure,
         }
@@ -649,10 +1027,7 @@ where
             .func
             .try_push_inst(
                 X86MachOp.lea_disp.code(),
-                [
-                    MachOperand.def_reg(dst, RegClass.gpr64),
-                    MachOperand.slot_ref(slot_id, RegClass.gpr64),
-                ]
+                [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.slot_ref(slot_id, RegClass.gpr64)]
                     .as_slice(),
             )! {
             _ => return error X86CodegenErr.MachIrFailure,
@@ -702,7 +1077,9 @@ where
         let sym_id = MachSymId.new(sym_raw).unwrap_or(MachSymId.new(0u32).unwrap());
         let ret_abi = if hot.op == .apply_direct {
             graph.packet_aux(pkt, 1usize).unwrap_or(FLOW_RET_ABI_SCALAR)
-        } else { FLOW_RET_ABI_SCALAR }
+        } else {
+            FLOW_RET_ABI_SCALAR
+        }
         let total_args = pkt.val_in.len_usize();
 
         if
@@ -789,9 +1166,15 @@ where
             }
         }
         let word_count = if ret_abi == FLOW_RET_ABI_GPRS {
-            self.abi.private_result_words(graph.packet_aux(pkt, 2usize).unwrap_or(0u32))
+            self
+                .abi
+                .private_result_words(graph.packet_aux(pkt, 2usize).unwrap_or(0u32))
                 .ok_or(X86CodegenErr.MalformedFlowGraph)!
-        } else if ret_abi == FLOW_RET_ABI_PAIR16 { 2usize } else { 1usize }
+        } else if ret_abi == FLOW_RET_ABI_PAIR16 {
+            2usize
+        } else {
+            1usize
+        }
         var returned = [ret0, ret0, ret0, ret0];
         for i in 1usize..word_count {
             let word = self.func.try_new_vreg(RegClass.gpr64)! {
@@ -833,6 +1216,7 @@ where
                 self.try_emit_return_words(bb, returned.as_slice().slice(0usize, word_count).unwrap())!;
                 return;
             }
+
             -- A public wrapper still returns its original SRET address.
             -- The private call has completed and its stack arguments are
             -- gone before writing any possibly aliased destination byte.
@@ -841,8 +1225,14 @@ where
                 let bytes = graph.packet_aux(pkt, 2usize).unwrap();
                 for i in 0usize..word_count {
                     let off = i.as(u32) * 8u32;
-                    self.try_store_result_word(insts, addr, returned[i].*, off.as(i32),
-                        .bytes = (bytes - off).min(8u32))!;
+                    self
+                        .try_store_result_word(
+                            insts,
+                            addr,
+                            returned[i].*,
+                            off.as(i32),
+                            .bytes = (bytes - off).min(8u32),
+                        )!;
                 }
                 self.try_emit_sret_ret(bb, addr)!;
                 return;
@@ -855,6 +1245,7 @@ where
                     return;
                 }
             }
+
             -- Shorten fixed-register lifetimes before leaving the call.
             -- A consumer may be in a later block or beyond another call.
             let bytes = if word_count == 2usize { 16u32 } else { graph.packet_aux(pkt, 2usize).unwrap() }
@@ -1119,10 +1510,15 @@ where
             4u32 => X86MachOp.mov_rr32,
             _ => X86MachOp.mov_rr64,
         }
-        let copy = self.func.try_push_inst(
-            op.code(),
-            [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.use_reg(word, RegClass.gpr64)].as_slice(),
-        )! { _ => return error X86CodegenErr.MachIrFailure, }
+        let copy = self
+            .func
+            .try_push_inst(
+                op.code(),
+                [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.use_reg(word, RegClass.gpr64)]
+                    .as_slice(),
+            )! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
         insts.try_push(copy)!;
     }
 
@@ -1237,8 +1633,12 @@ where
                     let address = self.func.try_new_vreg(RegClass.gpr64)! {
                         _ => return error X86CodegenErr.MachIrFailure,
                     }
-                    self.try_store_call_result(einst.ref, address,
-                        result.words.as_slice().slice(0usize, result.count).unwrap())!;
+                    self
+                        .try_store_call_result(
+                            einst.ref,
+                            address,
+                            result.words.as_slice().slice(0usize, result.count).unwrap(),
+                        )!;
                     slot = address;
                 }
                 let sret_opt = if ret_abi == FLOW_RET_ABI_SRET {
@@ -1247,11 +1647,15 @@ where
                     null
                 }
                 if ret_abi == FLOW_RET_ABI_GPRS {
-                    let bytes? = graph.err_elim_error_bytes(pkt) else { return error X86CodegenErr.MalformedFlowGraph; }
+                    let bytes? = graph.err_elim_error_bytes(pkt) else {
+                        return error X86CodegenErr.MalformedFlowGraph;
+                    }
                     let total = graph.packet_aux(pkt, 5usize).unwrap_or(0u32);
                     self.try_emit_gpr_return(einst.ref, slot.unwrap(), bytes, total)!;
                 } else if sret_opt is sret_v? do {
-                    let bytes? = graph.err_elim_error_bytes(pkt) else { return error X86CodegenErr.MalformedFlowGraph; }
+                    let bytes? = graph.err_elim_error_bytes(pkt) else {
+                        return error X86CodegenErr.MalformedFlowGraph;
+                    }
                     let sret_r = self.try_get_val_vreg(sret_v, RegClass.gpr64)!;
                     self
                         .try_emit_multiword_copy(
@@ -1430,7 +1834,14 @@ where
                 _ => return error X86CodegenErr.MachIrFailure,
             }
             if wide is result? do {
-                self.try_bind_word_fields(graph, ok_insts.ref, nid, result.words.as_slice(), .origin = 8u32)!;
+                self
+                    .try_bind_word_fields(
+                        graph,
+                        ok_insts.ref,
+                        nid,
+                        result.words.as_slice(),
+                        .origin = 8u32,
+                    )!;
             } else if pair is (_, word)? do {
                 self.try_extract_success(ok_insts.ref, ok_val, word, payload_w)!;
             } else if payload_w == 0u32 {
@@ -1725,51 +2136,95 @@ where
         let else_rid_opt = graph.packet_aux(pkt, no).and_then(|r| FlowRegionId.new(r));
         let max_extra = self.max_region_out_of(out_slot);
 
-        -- Branchless `cmovcc` if-conversion when both arms are pure zero-node single-output selects!
+        -- Branchless `cmovcc` if-conversion for pure, non-trapping short scalar arms
+        -- (0..3 active nodes per arm, <= 4 total active nodes, 1..2 GPR64 outputs).
+        let is_latch_guard = if loop_latch is latch? do { latch.guard.* == nid } else { false }
         var did_cmov = false;
-        if max_extra == 0usize {
+        if
+            not is_cold
+                and not is_latch_guard
+                and pair_out.is_none()
+                and propagate.is_none()
+                and max_extra <= 1usize
+        {
             if then_rid_opt is trid? do {
                 if else_rid_opt is erid? do {
                     if graph.region_row(trid) is trow? do {
                         if graph.region_row(erid) is erow? do {
-                            if
-                                trow.nodes.len_usize() == 0usize
-                                    and erow.nodes.len_usize() == 0usize
-                                    and trow.args.len_usize() == 0usize
-                                    and erow.args.len_usize() == 0usize
-                                    and trow.results.len_usize() == 1usize
-                                    and erow.results.len_usize() == 1usize
-                            {
-                                if graph.extra_word(trow.results.start_usize()) is tw? do {
-                                    if graph.extra_word(erow.results.start_usize()) is ew? do {
-                                        if FlowValId.new(tw) is tfv? do {
-                                            if FlowValId.new(ew) is efv? do {
-                                                let t_is_vec =
-                                                    self
-                                                        .lookup_existing_val_vreg(tfv)
-                                                        .map(|v| self.func.vreg_class(v) == RegClass.vec256)
-                                                        .unwrap_or(false);
-                                                let e_is_vec =
-                                                    self
-                                                        .lookup_existing_val_vreg(efv)
-                                                        .map(|v| self.func.vreg_class(v) == RegClass.vec256)
-                                                        .unwrap_or(false);
-                                                if not t_is_vec and not e_is_vec {
-                                                    let t_r = self.try_get_val_vreg(tfv, RegClass.gpr64)!;
-                                                    let e_r = self.try_get_val_vreg(efv, RegClass.gpr64)!;
-                                                    let dst =
-                                                        self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
-                                                    self
-                                                        .try_emit_cond_cmov(
-                                                            bb.insts,
-                                                            cond_v,
-                                                            dst,
-                                                            t_r,
-                                                            e_r,
-                                                        )!;
-                                                    did_cmov = true;
+                            let avail_res = trow.results.len_usize().min(erow.results.len_usize());
+                            let want_res = (max_extra + 1usize).min(avail_res);
+                            if want_res >= 1usize and want_res <= 2usize {
+                                if
+                                    self
+                                        .check_cmov_arm_speculatable(
+                                            graph,
+                                            pkt,
+                                            trow,
+                                            want_res,
+                                        ) is t_cost? do
+                                {
+                                    if
+                                        self
+                                            .check_cmov_arm_speculatable(
+                                                graph,
+                                                pkt,
+                                                erow,
+                                                want_res,
+                                            ) is e_cost? do
+                                    {
+                                        if t_cost + e_cost <= 4usize {
+                                            self.try_lower_cmov_arm_inline(graph, bb.insts, pkt, trow)!;
+                                            self.try_lower_cmov_arm_inline(graph, bb.insts, pkt, erow)!;
+                                            var dsts =
+                                                Vec<VReg, .A = A, .allocator = alloc>
+                                                    .try_with_capacity(want_res)!;
+                                            var t_rs =
+                                                Vec<VReg, .A = A, .allocator = alloc>
+                                                    .try_with_capacity(want_res)!;
+                                            var e_rs =
+                                                Vec<VReg, .A = A, .allocator = alloc>
+                                                    .try_with_capacity(want_res)!;
+                                            for ri in 0usize..want_res {
+                                                let tfv =
+                                                    FlowValId
+                                                        .new(
+                                                            graph
+                                                                .extra_word(trow.results.start_usize() + ri)
+                                                                .unwrap(),
+                                                        )
+                                                        .unwrap();
+                                                let efv =
+                                                    FlowValId
+                                                        .new(
+                                                            graph
+                                                                .extra_word(erow.results.start_usize() + ri)
+                                                                .unwrap(),
+                                                        )
+                                                        .unwrap();
+                                                let t_r = self.try_get_val_vreg(tfv, RegClass.gpr64)!;
+                                                let e_r = self.try_get_val_vreg(efv, RegClass.gpr64)!;
+                                                let dst = if ri == 0usize {
+                                                    self.try_get_node_vreg(out_slot, RegClass.gpr64)!
+                                                } else {
+                                                    let ev = self.func.try_new_vreg(RegClass.gpr64)! {
+                                                        _ => return error X86CodegenErr.MachIrFailure,
+                                                    }
+                                                    self.try_record_region_extra_out(out_slot, ri, ev)!;
+                                                    ev
                                                 }
+                                                dsts.try_push(dst)!;
+                                                t_rs.try_push(t_r)!;
+                                                e_rs.try_push(e_r)!;
                                             }
+                                            self
+                                                .try_emit_cond_cmov_batch(
+                                                    bb.insts,
+                                                    cond_v,
+                                                    dsts.as_slice(),
+                                                    t_rs.as_slice(),
+                                                    e_rs.as_slice(),
+                                                )!;
+                                            did_cmov = true;
                                         }
                                     }
                                 }
@@ -1979,7 +2434,9 @@ where
             var join_preds = Vec<MachBlockId, .A = A, .allocator = alloc>.new();
             if not block_has_terminator(self.func, t_exit) {
                 if loop_latch is latch? do {
-                    if latch.guard.* == nid { latch.source.* = t_exit; }
+                    if latch.guard.* == nid {
+                        latch.source.* = t_exit;
+                    }
                 }
                 let tj = self
                     .func
@@ -2041,6 +2498,7 @@ where
             bb.preds.* = join_preds;
             bb.edge_args.clear();
             bb.has_terminator.* = false;
+
             -- Keep the structural join sealed when both arms returned.
             if propagate.is_some() and bb.preds.is_empty() {
                 self.try_lower_runtime_trap(bb)!;
@@ -3092,8 +3550,10 @@ where
                 -- every other word. Two terminal branches read the same
                 -- flags, followed by the original miss edge. Keep the full
                 -- GPR width even for inputs from narrow signed values.
-                let pair = num_cases == 2usize and tags.get(0usize).unwrap() <= 1u32
-                    and tags.get(1usize).unwrap() <= 1u32;
+                let pair =
+                    num_cases == 2usize
+                        and tags.get(0usize).unwrap() <= 1u32
+                        and tags.get(1usize).unwrap() <= 1u32;
                 var next_target = def_entry;
                 var ci = if pair { 1usize } else { num_cases }
                 while ci > 0usize {
@@ -3137,11 +3597,19 @@ where
                         for k in 0usize..branches {
                             let target = arm_entries.get(k).unwrap();
                             let cc = if pair and tags.get(k) == 0u32 { CondCode.b } else { CondCode.e }
-                            let jump = self.func.try_push_inst(
-                                X86MachOp.jcc_cc.code(),
-                                [MachOperand.branch_target(target), MachOperand.imm_i32(cc.raw_u8().as(i32))].as_slice(),
-                                .flags = jcc_flags,
-                            )! { _ => return error X86CodegenErr.MachIrFailure, }
+                            let jump = self
+                                .func
+                                .try_push_inst(
+                                    X86MachOp.jcc_cc.code(),
+                                    [
+                                        MachOperand.branch_target(target),
+                                        MachOperand.imm_i32(cc.raw_u8().as(i32)),
+                                    ]
+                                        .as_slice(),
+                                    .flags = jcc_flags,
+                                )! {
+                                _ => return error X86CodegenErr.MachIrFailure,
+                            }
                             bb.insts.try_push(jump)!;
                             bb.succs.try_push(target)!;
                         }
@@ -3551,7 +4019,9 @@ where
     -- Resolve the edge after the full body is available. Redirect only
     -- a private unconditional jump with exactly the header's SSA shape.
     fn try_thread_latch(
-        *self, header: MachBlockId, source: MachBlockId,
+        *self,
+        header: MachBlockId,
+        source: MachBlockId,
     ) -> ![AllocErr, X86CodegenErr] bool {
         let src = self.func.blocks.get(source.index()).unwrap();
         return false while src.succs.len != 1u32 or src.insts.is_empty() or source == header;
@@ -3572,9 +4042,15 @@ where
         let row = self.func.inst_row(old).unwrap();
         return false while row.opcode != X86MachOp.jmp.code()
             or self.func.inst_operands(old)[0usize].*.as_block() != join;
-        let jump = self.func.try_push_inst(
-            X86MachOp.jmp.code(), [MachOperand.branch_target(header)].as_slice(), .flags = row.flags,
-        )! { _ => return error X86CodegenErr.MachIrFailure, }
+        let jump = self
+            .func
+            .try_push_inst(
+                X86MachOp.jmp.code(),
+                [MachOperand.branch_target(header)].as_slice(),
+                .flags = row.flags,
+            )! {
+            _ => return error X86CodegenErr.MachIrFailure,
+        }
         try_add_block_pred(self.func, header, source)!;
         self.func.block_insts.set(end, jump);
         self.func.block_succs.set(src.succs.start_usize(), header);
@@ -3628,13 +4104,20 @@ where
 
         let guard = Self.latch_guard(graph, body_row, body_row.args.len_usize(), 0usize);
         var plan = LoopLatch { guard: guard.unwrap_or(nid) }
-        let (b_entry, b_exit, b_spl) = self.try_lower_region_to_mach(
-            graph, body_rid, loop_depth + 1u16, is_cold,
-            .loop_latch = if guard.is_some() { plan.ref } else { null },
-        )!;
+        let (b_entry, b_exit, b_spl) =
+            self
+                .try_lower_region_to_mach(
+                    graph,
+                    body_rid,
+                    loop_depth + 1u16,
+                    is_cold,
+                    .loop_latch = if guard.is_some() { plan.ref } else { null },
+                )!;
         let threaded = if plan.source is source? do {
             self.try_thread_latch(b_entry, source)!
-        } else { false }
+        } else {
+            false
+        }
         let exit_bb = self
             .func
             .try_add_block(.exec_weight = exec_w, .loop_depth = loop_depth, .is_cold = is_cold)! {
@@ -3818,8 +4301,12 @@ where
             let def = self.func.inst_row(id).unwrap();
             if def.opcode == X86MachOp.mov_ri32.code() {
                 let ops = self.func.inst_operands(id);
-                if ops.len() == 2usize and ops[0usize].*.role == .def_vreg
-                    and ops[0usize].*.as_vreg() == src and ops[1usize].*.role == .imm32 {
+                if
+                    ops.len() == 2usize
+                        and ops[0usize].*.role == .def_vreg
+                        and ops[0usize].*.as_vreg() == src
+                        and ops[1usize].*.role == .imm32
+                {
                     let literal = ops[1usize].*.payload.as(u64);
                     return self.try_emit_load_imm64(insts, literal)!;
                 }
@@ -3829,13 +4316,18 @@ where
     }
 
     fn try_emit_pair_ret(
-        *self, bb: *IselBlockBuilder<A, alloc>, w0: VReg, w1: VReg,
+        *self,
+        bb: *IselBlockBuilder<A, alloc>,
+        w0: VReg,
+        w1: VReg,
     ) -> ![AllocErr, X86CodegenErr] void {
         self.try_emit_return_words(bb, [w0, w1].as_slice())
     }
 
     fn try_emit_return_words(
-        *self, bb: *IselBlockBuilder<A, alloc>, words: Slice<VReg>,
+        *self,
+        bb: *IselBlockBuilder<A, alloc>,
+        words: Slice<VReg>,
     ) -> ![AllocErr, X86CodegenErr] void {
         var ops = Vec<MachOperand, .A = A, .allocator = alloc>.new();
         for i in 0usize..words.len() {
@@ -3856,8 +4348,11 @@ where
     -- type. Zero inactive registers and read a partial final word with
     -- a load ending at the exact source boundary, followed by a shift.
     fn try_emit_gpr_return(
-        *self, insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
-        base: VReg, bytes: u32, total: u32,
+        *self,
+        insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
+        base: VReg,
+        bytes: u32,
+        total: u32,
     ) -> ![AllocErr, X86CodegenErr] void {
         let n = self.abi.private_result_words(total).ok_or(X86CodegenErr.MalformedFlowGraph)!;
         return error X86CodegenErr.MalformedFlowGraph while bytes < 8u32 or bytes > total;
@@ -3876,11 +4371,20 @@ where
             }
             var rf = MachInstFlags.empty();
             rf.has_mem_read = true;
-            let load = self.func.try_push_inst(
-                X86MachOp.mov_rm64.code(),
-                [MachOperand.def_reg(word, RegClass.gpr64), MachOperand.use_reg(base, RegClass.gpr64),
-                    MachOperand.imm_i32(disp.as(i32))].as_slice(), .flags = rf,
-            )! { _ => return error X86CodegenErr.MachIrFailure, }
+            let load = self
+                .func
+                .try_push_inst(
+                    X86MachOp.mov_rm64.code(),
+                    [
+                        MachOperand.def_reg(word, RegClass.gpr64),
+                        MachOperand.use_reg(base, RegClass.gpr64),
+                        MachOperand.imm_i32(disp.as(i32)),
+                    ]
+                        .as_slice(),
+                    .flags = rf,
+                )! {
+                _ => return error X86CodegenErr.MachIrFailure,
+            }
             insts.try_push(load)!;
             if off != disp {
                 let source = word;
@@ -3890,11 +4394,20 @@ where
                 var sf = MachInstFlags.empty();
                 sf.is_two_addr = true;
                 sf.defs_flags = true;
-                let shift = self.func.try_push_inst(
-                    X86MachOp.shr_ri8.code(),
-                    [MachOperand.def_reg(word, RegClass.gpr64), MachOperand.tied_use(source, RegClass.gpr64, 0u8),
-                        MachOperand.imm_i32(((off - disp) * 8u32).as(i32))].as_slice(), .flags = sf,
-                )! { _ => return error X86CodegenErr.MachIrFailure, }
+                let shift = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.shr_ri8.code(),
+                        [
+                            MachOperand.def_reg(word, RegClass.gpr64),
+                            MachOperand.tied_use(source, RegClass.gpr64, 0u8),
+                            MachOperand.imm_i32(((off - disp) * 8u32).as(i32)),
+                        ]
+                            .as_slice(),
+                        .flags = sf,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
                 insts.try_push(shift)!;
             }
             ops.try_push(MachOperand.fixed_use_reg(word, RegClass.gpr64, preg))!;
@@ -3907,7 +4420,11 @@ where
         insts.try_push(ret)!;
     }
 
-    fn try_emit_sret_ret(*self, bb: *IselBlockBuilder<A, alloc>, sret_r: VReg) -> ![AllocErr, X86CodegenErr] void {
+    fn try_emit_sret_ret(
+        *self,
+        bb: *IselBlockBuilder<A, alloc>,
+        sret_r: VReg,
+    ) -> ![AllocErr, X86CodegenErr] void {
         var ret_flags = MachInstFlags.empty();
         ret_flags.is_terminator = true;
         let sc = self.try_copy_gpr(bb.insts, sret_r)!;
@@ -3915,8 +4432,7 @@ where
             .func
             .try_push_inst(
                 X86MachOp.ret.code(),
-                [MachOperand.fixed_use_reg(sc, RegClass.gpr64, PReg.gp(0u8).unwrap())]
-                    .as_slice(),
+                [MachOperand.fixed_use_reg(sc, RegClass.gpr64, PReg.gp(0u8).unwrap())].as_slice(),
                 .flags = ret_flags,
             )! {
             _ => return error X86CodegenErr.MachIrFailure,

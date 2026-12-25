@@ -103,6 +103,16 @@ where
     let n = func.block_count();
     var rpo_num = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(n)!;
     var idom = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+    var rpo_order = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+    if n == 0usize {
+        return DomInfo<.A = A, .allocator = alloc> { rpo_num: rpo_num, rpo_order: rpo_order, idom: idom }
+    }
+    if n == 1usize {
+        rpo_num.try_push(0u32)!;
+        idom.try_push(0u32)!;
+        rpo_order.try_push(0u32)!;
+        return DomInfo<.A = A, .allocator = alloc> { rpo_num: rpo_num, rpo_order: rpo_order, idom: idom }
+    }
     var visited = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(n)!;
     var pred_head = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(n)!;
     for _ in 0usize..n {
@@ -110,10 +120,6 @@ where
         idom.try_push(u32.MAX)!;
         visited.try_push(false)!;
         pred_head.try_push(0u32)!;
-    }
-    var rpo_order = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(n)!;
-    if n == 0usize {
-        return DomInfo<.A = A, .allocator = alloc> { rpo_num: rpo_num, rpo_order: rpo_order, idom: idom }
     }
 
     -- Build reverse predecessor adjacency list directly from live successor slices.
@@ -358,6 +364,7 @@ where
 {
     let n_blocks = func.block_count();
     var rewritten = 0u32;
+
     -- Keep all successor arities intact until every edge is compacted.
     -- (Crucial because `block_edge_args_for_succ` sums `block_param_slice(succ).len()`!)
     for from_i in 0usize..n_blocks {
@@ -426,8 +433,18 @@ where
     rewritten
 }
 
--- Verify basic MachIR SSA and CFG edge-arg invariants.
-fn verify_mach_ssa_invariants(func: *MachFunc<.A = A, .allocator = alloc>) -> ![AllocErr, MachErr] void
+struct SsaScanSummary {
+    has_copy_candidate: bool,
+    has_non_entry_param: bool,
+}
+
+derive Clone, Copy for SsaScanSummary;
+
+-- Verify basic MachIR SSA and CFG edge-arg invariants and detect whether copy
+-- propagation or trivial block-parameter elimination has any candidates.
+fn verify_mach_ssa_invariants(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+) -> ![AllocErr, MachErr] SsaScanSummary
 where
     A :- Allocator,
     quote alloc: lift *A,
@@ -442,6 +459,8 @@ where
     for _ in 0usize..vc {
         def_seen.try_push(0u32)!;
     }
+    var has_copy_candidate = false;
+    var has_non_entry_param = false;
 
     for bi in 0usize..n_blocks {
         let bid = MachBlockId.from_index(bi).unwrap();
@@ -449,6 +468,9 @@ where
 
         -- 1. Block params must be in-range and uniquely defined.
         let b_params = func.block_param_slice(bid);
+        if bi > 0usize and not b_params.is_empty() {
+            has_non_entry_param = true;
+        }
         for pi in 0usize..b_params.len() {
             let vi = b_params[pi].*.index();
             return error MachErr.InvalidSsaForm while vi >= vc;
@@ -463,6 +485,9 @@ where
             let iid = b_insts[ii].*;
             let row? = func.inst_row(iid) else { return error MachErr.InvalidInst; }
             return error MachErr.MalformedOperandSlice while row.operands.end_usize() > func.operands.len();
+            if not has_copy_candidate and is_pure_copy_row(row) {
+                has_copy_candidate = true;
+            }
             let ops = func.inst_operands(iid);
             for oi in 0usize..ops.len() {
                 let op = ops[oi].*;
@@ -499,14 +524,34 @@ where
             return error MachErr.InvalidVReg while v.index() >= vc;
         }
     }
+    SsaScanSummary { has_copy_candidate: has_copy_candidate, has_non_entry_param: has_non_entry_param }
+}
+
+struct CopyPropScratch
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    def_count: Vec<u32, .A = A, .allocator = allocator>,
+    def_block: Vec<u32, .A = A, .allocator = allocator>,
+    def_pos: Vec<u32, .A = A, .allocator = allocator>,
+    is_param: Vec<bool, .A = A, .allocator = allocator>,
+    constrained: Vec<bool, .A = A, .allocator = allocator>,
+    copy_subst: Vec<u32, .A = A, .allocator = allocator>,
+    root_extended: Vec<bool, .A = A, .allocator = allocator>,
+    dead_copy_blocks: Vec<u32, .A = A, .allocator = allocator>,
+    dead_copy_slots: Vec<u32, .A = A, .allocator = allocator>,
+    dead_copy_dsts: Vec<VReg, .A = A, .allocator = allocator>,
+    keep_insts: Vec<bool, .A = A, .allocator = allocator>,
 }
 
 -- Apply a single round of SSA copy forwarding + trivial block-param elimination.
--- All scratch buffers are allocated BEFORE any in-place mutation of `func`,
--- so `func` is never left half-mutated on `AllocErr`.
+-- Reuses `scratch` buffers across fixpoint rounds to avoid per-round allocations.
 fn try_run_copy_prop_round(
     func: *MachFunc<.A = A, .allocator = alloc>,
     dom: *DomInfo<.A = A, .allocator = alloc>,
+    scratch: *CopyPropScratch<.A = A, .allocator = alloc>,
     report: *CopyPropReport,
 ) -> ![AllocErr, MachErr] bool
 where
@@ -514,12 +559,23 @@ where
     quote alloc: lift *A,
     requires separated(report, func.state_view()),
     outcomes
-        modify(func, dom, report, A.as(Allocator).alloc_state_view(alloc), .heap)
+        modify(func, dom, scratch, report, A.as(Allocator).alloc_state_view(alloc), .heap)
             and kill(
                 func.state_view(),
                 dom.rpo_num.buffer(),
                 dom.rpo_order.buffer(),
                 dom.idom.buffer(),
+                scratch.def_count.buffer(),
+                scratch.def_block.buffer(),
+                scratch.def_pos.buffer(),
+                scratch.is_param.buffer(),
+                scratch.constrained.buffer(),
+                scratch.copy_subst.buffer(),
+                scratch.root_extended.buffer(),
+                scratch.dead_copy_blocks.buffer(),
+                scratch.dead_copy_slots.buffer(),
+                scratch.dead_copy_dsts.buffer(),
+                scratch.keep_insts.buffer(),
                 .heap,
             )
             and system(),
@@ -528,23 +584,19 @@ where
     let vc = func.vreg_count();
     return false while n_blocks == 0usize or vc == 0usize;
 
-    -- 1. Whole-function O(I + P) SSA def-site & hardware-constraint pre-scan.
-    var def_count = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(vc)!;
-    var def_block = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(vc)!;
-    var def_pos = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(vc)!;
-    var is_param = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(vc)!;
-    var constrained = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(vc)!;
-    var copy_subst = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(vc)!;
-    var root_extended = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(vc)!;
-    for _ in 0usize..vc {
-        def_count.try_push(0u32)!;
-        def_block.try_push(u32.MAX)!;
-        def_pos.try_push(0u32)!;
-        is_param.try_push(false)!;
-        constrained.try_push(false)!;
-        copy_subst.try_push(u32.MAX)!;
-        root_extended.try_push(false)!;
+    -- 1. Reset reusable O(V) scratch buffers.
+    for vi in 0usize..vc {
+        scratch.def_count.set(vi, 0u32);
+        scratch.def_block.set(vi, u32.MAX);
+        scratch.def_pos.set(vi, 0u32);
+        scratch.is_param.set(vi, false);
+        scratch.constrained.set(vi, false);
+        scratch.copy_subst.set(vi, u32.MAX);
+        scratch.root_extended.set(vi, false);
     }
+    scratch.dead_copy_blocks.clear();
+    scratch.dead_copy_slots.clear();
+    scratch.dead_copy_dsts.clear();
 
     for bi in 0usize..n_blocks {
         let bid = MachBlockId.from_index(bi).unwrap();
@@ -552,10 +604,10 @@ where
         for pi in 0usize..b_params.len() {
             let vi = b_params[pi].*.index();
             continue while vi >= vc;
-            def_count.set(vi, def_count[vi].*.saturating_add(1u32));
-            def_block.set(vi, bi.as(u32));
-            def_pos.set(vi, 0u32);
-            is_param.set(vi, true);
+            scratch.def_count.set(vi, scratch.def_count[vi].*.saturating_add(1u32));
+            scratch.def_block.set(vi, bi.as(u32));
+            scratch.def_pos.set(vi, 0u32);
+            scratch.is_param.set(vi, true);
         }
         let b_insts = func.block_inst_slice(bid);
         for ii in 0usize..b_insts.len() {
@@ -567,11 +619,11 @@ where
                     if op.as_vreg() is dv? do {
                         let vi = dv.index();
                         if vi < vc {
-                            def_count.set(vi, def_count[vi].*.saturating_add(1u32));
-                            def_block.set(vi, bi.as(u32));
-                            def_pos.set(vi, (ii + 1usize).as(u32));
+                            scratch.def_count.set(vi, scratch.def_count[vi].*.saturating_add(1u32));
+                            scratch.def_block.set(vi, bi.as(u32));
+                            scratch.def_pos.set(vi, (ii + 1usize).as(u32));
                             if op.role == .fixed_def or op.role == .early_def_vreg {
-                                constrained.set(vi, true);
+                                scratch.constrained.set(vi, true);
                             }
                         }
                     }
@@ -580,7 +632,7 @@ where
                         let vi = uv.index();
                         if vi < vc {
                             if op.role == .fixed_use or op.role == .tied_use_vreg {
-                                constrained.set(vi, true);
+                                scratch.constrained.set(vi, true);
                             }
                         }
                     }
@@ -589,7 +641,7 @@ where
                         if def_idx < ops.len() {
                             if ops[def_idx].*.as_vreg() is dv? do {
                                 if dv.index() < vc {
-                                    constrained.set(dv.index(), true);
+                                    scratch.constrained.set(dv.index(), true);
                                 }
                             }
                         }
@@ -601,9 +653,6 @@ where
 
     -- 2. Phase A: Discover eligible pure SSA copy instructions and build transitive `copy_subst`.
     var copy_inst_count: usize = 0usize;
-    var dead_copy_blocks = Vec<u32, .A = A, .allocator = alloc>.new();
-    var dead_copy_slots = Vec<u32, .A = A, .allocator = alloc>.new();
-    var dead_copy_dsts = Vec<VReg, .A = A, .allocator = alloc>.new();
 
     for bi in 0usize..n_blocks {
         let bid = MachBlockId.from_index(bi).unwrap();
@@ -614,26 +663,26 @@ where
                 let di = dst.index();
                 let si = src.index();
                 continue while di >= vc or si >= vc;
-                continue while def_count[di].* != 1u32 or is_param[di].*;
-                continue while def_count[si].* != 1u32;
-                continue while constrained[di].* or constrained[si].*;
+                continue while scratch.def_count[di].* != 1u32 or scratch.is_param[di].*;
+                continue while scratch.def_count[si].* != 1u32;
+                continue while scratch.constrained[di].* or scratch.constrained[si].*;
                 continue while not remat_and_alias_compatible(func, dst, src);
 
                 -- Explicit dominance check: `src` must strictly precede `dst` in same block or dominate `bi`.
-                let sb = def_block[si].*;
-                let db = def_block[di].*;
+                let sb = scratch.def_block[si].*;
+                let db = scratch.def_block[di].*;
                 continue while sb == u32.MAX or db == u32.MAX;
                 let dom_ok = if sb == db {
-                    def_pos[si].* < def_pos[di].*
+                    scratch.def_pos[si].* < scratch.def_pos[di].*
                 } else {
                     block_dominates(dom.idom.as_slice(), dom.rpo_num.as_slice(), sb.as(usize), db.as(usize))
                 }
                 continue while not dom_ok;
 
-                copy_subst.set(di, src.raw_u32());
-                dead_copy_blocks.try_push(bi.as(u32))!;
-                dead_copy_slots.try_push(ii.as(u32))!;
-                dead_copy_dsts.try_push(dst)!;
+                scratch.copy_subst.set(di, src.raw_u32());
+                scratch.dead_copy_blocks.try_push(bi.as(u32))!;
+                scratch.dead_copy_slots.try_push(ii.as(u32))!;
+                scratch.dead_copy_dsts.try_push(dst)!;
                 copy_inst_count += 1usize;
             }
         }
@@ -641,31 +690,20 @@ where
 
     var made_progress = false;
 
-    -- Allocate reusable per-block `keep` scratch buffer BEFORE mutating `func`.
-    var max_block_insts: usize = 0usize;
-    for bi in 0usize..n_blocks {
-        let bid = MachBlockId.from_index(bi).unwrap();
-        let len = func.block_inst_slice(bid).len();
-        if len > max_block_insts {
-            max_block_insts = len;
-        }
-    }
-    var keep_insts = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(max_block_insts)!;
-
     if copy_inst_count > 0usize {
         -- Path-compress `copy_subst` to transitive roots (guarded against cycles) and mark
         -- every extended root VReg so stale `FLAG_KILL` bits on its pre-existing uses are cleared.
         for vi in 0usize..vc {
-            continue while copy_subst[vi].* == u32.MAX;
+            continue while scratch.copy_subst[vi].* == u32.MAX;
             let v = VReg.from_index(vi).unwrap();
-            let root = resolve_subst(copy_subst.as_slice(), v);
+            let root = resolve_subst(scratch.copy_subst.as_slice(), v);
             if root != v {
-                copy_subst.set(vi, root.raw_u32());
+                scratch.copy_subst.set(vi, root.raw_u32());
                 if root.index() < vc {
-                    root_extended.set(root.index(), true);
+                    scratch.root_extended.set(root.index(), true);
                 }
             } else {
-                copy_subst.set(vi, u32.MAX);
+                scratch.copy_subst.set(vi, u32.MAX);
             }
         }
 
@@ -683,13 +721,13 @@ where
                     var op = func.operands.get(op_start + oi).unwrap();
                     continue while not op.is_use();
                     if op.as_vreg() is uv? do {
-                        let root = resolve_subst(copy_subst.as_slice(), uv);
+                        let root = resolve_subst(scratch.copy_subst.as_slice(), uv);
                         if root != uv {
                             op.payload = root.raw_u32();
                             op.flags = bit_and(op.flags, clear_kill_mask);
                             func.operands.set(op_start + oi, op);
                             report.uses_rewritten.* += 1u32;
-                        } else if op.is_kill() and uv.index() < vc and root_extended[uv.index()].* {
+                        } else if op.is_kill() and uv.index() < vc and scratch.root_extended[uv.index()].* {
                             op.flags = bit_and(op.flags, clear_kill_mask);
                             func.operands.set(op_start + oi, op);
                         }
@@ -701,7 +739,7 @@ where
             let ea_len = blk.edge_args.len_usize();
             for ai in 0usize..ea_len {
                 let arg_v = func.edge_args.get(ea_start + ai).unwrap();
-                let root = resolve_subst(copy_subst.as_slice(), arg_v);
+                let root = resolve_subst(scratch.copy_subst.as_slice(), arg_v);
                 if root != arg_v {
                     func.edge_args.set(ea_start + ai, root);
                     report.edge_args_rewritten.* += 1u32;
@@ -712,19 +750,23 @@ where
         -- Compact dead copy instructions out of each affected block and clear `vreg_def_inst`.
         var cursor: usize = 0usize;
         for bi in 0usize..n_blocks {
-            continue while cursor >= dead_copy_blocks.len() or dead_copy_blocks[cursor].*.as(usize) != bi;
+            continue while cursor >= scratch.dead_copy_blocks.len()
+                or scratch.dead_copy_blocks[cursor].*.as(usize) != bi;
             let bid = MachBlockId.from_index(bi).unwrap();
             let inst_len = func.block_inst_slice(bid).len();
-            keep_insts.clear();
+            scratch.keep_insts.clear();
             for _ in 0usize..inst_len {
-                keep_insts.try_push(true)!;
+                scratch.keep_insts.try_push(true)!;
             }
             var removed_here: u32 = 0u32;
-            while cursor < dead_copy_blocks.len() and dead_copy_blocks[cursor].*.as(usize) == bi {
-                let slot = dead_copy_slots[cursor].*.as(usize);
-                let dst = dead_copy_dsts[cursor].*;
-                if slot < inst_len and keep_insts[slot].* {
-                    keep_insts.set(slot, false);
+            while
+                cursor < scratch.dead_copy_blocks.len()
+                    and scratch.dead_copy_blocks[cursor].*.as(usize) == bi
+            {
+                let slot = scratch.dead_copy_slots[cursor].*.as(usize);
+                let dst = scratch.dead_copy_dsts[cursor].*;
+                if slot < inst_len and scratch.keep_insts[slot].* {
+                    scratch.keep_insts.set(slot, false);
                     removed_here += 1u32;
                     if dst.index() < func.vreg_def_inst.len() {
                         func.vreg_def_inst.set(dst.index(), null);
@@ -733,7 +775,7 @@ where
                 cursor += 1usize;
             }
             if removed_here > 0u32 {
-                compact_block_insts_in_place(func, bid, keep_insts.as_slice());
+                compact_block_insts_in_place(func, bid, scratch.keep_insts.as_slice());
                 report.copies_eliminated.* += removed_here;
                 made_progress = true;
             }
@@ -741,10 +783,7 @@ where
     }
 
     -- 3. Phase B: Discover trivial block parameters across all reachable non-entry blocks.
-    --    For each param `param_i` of block `b` (`b != 0`, reachable, >= 1 incoming edge):
-    --    if every incoming edge passes either the exact same strictly-dominating unconstrained
-    --    `VReg` `x` (`!= param_i`) OR `param_i` itself (self-loop invariant), replace `param_i -> x`
-    --    and compact out `param_i` from `edge_args` (FIRST!) and `block.params` (SECOND!).
+    return made_progress while n_blocks <= 1usize;
     var total_params: usize = 0usize;
     var block_param_base = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n_blocks)!;
     for bi in 0usize..n_blocks {
@@ -826,8 +865,8 @@ where
             let p_idx = p_v.index();
             let x_idx = x.index();
             continue while p_idx >= vc or x_idx >= vc;
-            continue while def_count[p_idx].* != 1u32 or def_count[x_idx].* != 1u32;
-            continue while constrained[p_idx].* or constrained[x_idx].*;
+            continue while scratch.def_count[p_idx].* != 1u32 or scratch.def_count[x_idx].* != 1u32;
+            continue while scratch.constrained[p_idx].* or scratch.constrained[x_idx].*;
             continue while not remat_and_alias_compatible(func, p_v, x);
             let p_cls? = func.vreg_class(p_v) else { continue; }
             let x_cls? = func.vreg_class(x) else { continue; }
@@ -835,7 +874,7 @@ where
 
             -- Strict dominance: `x` MUST be defined in a strict dominator block of `bi`
             -- (mathematically prevents use-before-def AND intra-block param-to-param cycles!).
-            let x_blk = def_block[x_idx].*;
+            let x_blk = scratch.def_block[x_idx].*;
             continue while x_blk == u32.MAX or x_blk.as(usize) == bi;
             continue while not block_dominates(
                 dom.idom.as_slice(),
@@ -855,7 +894,7 @@ where
     -- Path-compress `param_subst` in case an outer block's eliminated param fed an inner block's param,
     -- and mark every extended root VReg so stale `FLAG_KILL` bits on its pre-existing uses are cleared.
     for vi in 0usize..vc {
-        root_extended.set(vi, false);
+        scratch.root_extended.set(vi, false);
     }
     for vi in 0usize..vc {
         continue while param_subst[vi].* == u32.MAX;
@@ -864,7 +903,7 @@ where
         if root != v {
             param_subst.set(vi, root.raw_u32());
             if root.index() < vc {
-                root_extended.set(root.index(), true);
+                scratch.root_extended.set(root.index(), true);
             }
         } else {
             param_subst.set(vi, u32.MAX);
@@ -893,7 +932,7 @@ where
                         op.flags = bit_and(op.flags, clear_kill_mask);
                         func.operands.set(op_start + oi, op);
                         report.uses_rewritten.* += 1u32;
-                    } else if op.is_kill() and uv.index() < vc and root_extended[uv.index()].* {
+                    } else if op.is_kill() and uv.index() < vc and scratch.root_extended[uv.index()].* {
                         op.flags = bit_and(op.flags, clear_kill_mask);
                         func.operands.set(op_start + oi, op);
                     }
@@ -902,9 +941,7 @@ where
         }
     }
 
-    report.edge_args_rewritten.* += compact_ssa_params(
-        func, param_keep.as_slice(), param_subst.as_slice(),
-    );
+    report.edge_args_rewritten.* += compact_ssa_params(func, param_keep.as_slice(), param_subst.as_slice());
     report.trivial_block_params_eliminated.* += elim_params_count;
     true
 }
@@ -930,14 +967,54 @@ where
         or func.edge_copies.len() > 0usize
         or func.vreg_assigned.len() > 0usize;
 
-    -- Validate SSA and edge-arg structure before any mutation.
-    verify_mach_ssa_invariants(func)!;
+    -- Validate SSA and edge-arg structure before any mutation; exit immediately
+    -- when neither pure copies nor non-entry block parameters exist.
+    let scan = verify_mach_ssa_invariants(func)!;
+    return CopyPropReport.ZERO while not scan.has_copy_candidate and not scan.has_non_entry_param;
 
     var dom = try_compute_dom_info(func)!;
+    let vc = func.vreg_count();
+    var def_count = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(vc)!;
+    var def_block = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(vc)!;
+    var def_pos = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(vc)!;
+    var is_param = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(vc)!;
+    var constrained = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(vc)!;
+    var copy_subst = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(vc)!;
+    var root_extended = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(vc)!;
+    for _ in 0usize..vc {
+        def_count.try_push(0u32)!;
+        def_block.try_push(u32.MAX)!;
+        def_pos.try_push(0u32)!;
+        is_param.try_push(false)!;
+        constrained.try_push(false)!;
+        copy_subst.try_push(u32.MAX)!;
+        root_extended.try_push(false)!;
+    }
+    var max_block_insts: usize = 0usize;
+    for bi in 0usize..func.block_count() {
+        let bid = MachBlockId.from_index(bi).unwrap();
+        let len = func.block_inst_slice(bid).len();
+        if len > max_block_insts {
+            max_block_insts = len;
+        }
+    }
+    var scratch = CopyPropScratch<.A = A, .allocator = alloc> {
+        def_count: def_count,
+        def_block: def_block,
+        def_pos: def_pos,
+        is_param: is_param,
+        constrained: constrained,
+        copy_subst: copy_subst,
+        root_extended: root_extended,
+        dead_copy_blocks: Vec<u32, .A = A, .allocator = alloc>.new(),
+        dead_copy_slots: Vec<u32, .A = A, .allocator = alloc>.new(),
+        dead_copy_dsts: Vec<VReg, .A = A, .allocator = alloc>.new(),
+        keep_insts: Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(max_block_insts)!,
+    }
     var report = CopyPropReport.ZERO;
 
     for _ in 0usize..MAX_COPY_PROP_ROUNDS {
-        let progressed = try_run_copy_prop_round(func, dom.ref, report.ref)!;
+        let progressed = try_run_copy_prop_round(func, dom.ref, scratch.ref, report.ref)!;
         break while not progressed;
         report.rounds += 1u32;
     }
@@ -948,7 +1025,7 @@ where
             or report.edge_args_rewritten > 0u32
     {
         func.epoch.* += 1u64;
-        verify_mach_ssa_invariants(func)!;
+        let _ = verify_mach_ssa_invariants(func)!;
     }
 
     report

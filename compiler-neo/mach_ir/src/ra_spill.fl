@@ -88,25 +88,44 @@ where
     let index = mask.trailing_zeros().as(u8);
     let reg = if vector { PReg.vec_reg(index).unwrap() } else { PReg.gp(index).unwrap() }
     if ordinal == homes.len() {
-        let slot = func.try_add_spill_slot(
-            SpillSlotDesc { size_bytes: preserve.byte_size(), align_bytes: preserve.align_bytes(), kind: .spill },
-        )! {
+        let slot = func
+            .try_add_spill_slot(
+                SpillSlotDesc {
+                    size_bytes: preserve.byte_size(),
+                    align_bytes: preserve.align_bytes(),
+                    kind: .spill,
+                },
+            )! {
             _ => return error RegAllocErr.NoAllocatableRegister,
         }
         homes.push(PhysLoc.from_stack(slot.raw_u32()).unwrap());
     }
     let home = homes[ordinal].*;
     let loc = PhysLoc.from_reg(reg);
-    func.try_record_edit(EditMove {
-        block: bid, pos_in_block: pos, before_inst: true,
-        src: loc, dst: home, reg_class: preserve,
-    })! {
+    func
+        .try_record_edit(
+            EditMove {
+                block: bid,
+                pos_in_block: pos,
+                before_inst: true,
+                src: loc,
+                dst: home,
+                reg_class: preserve,
+            },
+        )! {
         _ => return error RegAllocErr.NoAllocatableRegister,
     }
-    restores.push(EditMove {
-        block: bid, pos_in_block: pos, before_inst: false,
-        src: home, dst: loc, reg_class: preserve,
-    });
+    restores
+        .push(
+            EditMove {
+                block: bid,
+                pos_in_block: pos,
+                before_inst: false,
+                src: home,
+                dst: loc,
+                reg_class: preserve,
+            },
+        );
     reg
 }
 
@@ -203,25 +222,27 @@ where
     }
 }
 
--- A plain full-width copy reads one value and defines a new one.
+-- A plain full-width GPR or vector copy reads one value and defines a new one.
 -- Its output can therefore carry the input reload right at the read,
 -- after any other pre-instruction edits. Keep both VRegs so the verifier
 -- still checks the incoming value and the resulting definition.
 fn reload_copy_destination(
-    func: *MachFunc<.A = A, .allocator = alloc>, target: RegTargetConfig,
-    first: usize, src: MachOperand,
-) -> ?PReg
-where A :- Allocator, quote alloc: lift *A
-{
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    target: RegTargetConfig,
+    first: usize,
+    src: MachOperand,
+) -> ?PReg where A :- Allocator, quote alloc: lift *A {
     let dst = func.operands.get(first)?;
-    return null while dst.role != .def_vreg or src.role != .use_vreg
-        or dst.reg_class != .gpr64 or src.reg_class != .gpr64;
+    return null while dst.role != .def_vreg or src.role != .use_vreg or dst.reg_class != src.reg_class;
+    let cls = dst.reg_class;
+    return null while not (cls matches .gpr64 or .vec128 or .vec256);
     let v = dst.as_vreg()?;
-    return null while func.vreg_class(v) != RegClass.gpr64 or func.vreg_class(src.as_vreg()?) != RegClass.gpr64;
+    return null while func.vreg_class(v) != cls or func.vreg_class(src.as_vreg()?) != cls;
     let reg = func.assigned_loc(v)?.as_reg()?;
-    return null while reg.bank_bits() != 0u8 or builtin.math.bit_and(
-        target.gpr_allocable_mask, 1u32.wrapping_shl(reg.hw_index().as(u32)),
-    ) == 0u32;
+    let bk = cls.bank_index();
+    return null while reg.bank_bits().as(usize) != bk
+        or builtin.math.bit_and(target.allocable_mask(bk), 1u32.wrapping_shl(reg.hw_index().as(u32)))
+            == 0u32;
     reg
 }
 
@@ -239,6 +260,18 @@ where
             and kill(func.state_view(), .heap)
             and system(),
 {
+    -- Fast early-exit: skip all allocations and block scans when every assigned VReg is in a register.
+    var has_non_reg = false;
+    for vi in 0usize..func.vreg_assigned.len() {
+        if func.vreg_assigned.get(vi).unwrap() is loc? do {
+            if loc.as_reg().is_none() {
+                has_non_reg = true;
+                break;
+            }
+        }
+    }
+    return 0u32 while not has_non_reg;
+
     var materialized = 0u32;
     var post_def_edits = Vec<EditMove>.new();
     var borrow_homes = Vec<PhysLoc>.new();
@@ -493,14 +526,26 @@ where
                 let forbid = builtin.math.bit_or(inst_occupied[bk].*, use_scratch_used[bk].*);
                 let flags = row.flags;
                 var chosen: ?PReg = null;
-                if flags.is_copy and ops_len == 2usize and oi == 1usize
-                    and not flags.is_call and not flags.is_terminator and not flags.has_side_effect
-                    and not flags.defs_flags and not flags.uses_flags and not flags.is_two_addr
-                    and not flags.has_mem_read and not flags.has_mem_write and row.mem_chain == 0u16
+                if
+                    flags.is_copy
+                        and ops_len == 2usize
+                        and oi == 1usize
+                        and not flags.is_call
+                        and not flags.is_terminator
+                        and not flags.has_side_effect
+                        and not flags.defs_flags
+                        and not flags.uses_flags
+                        and not flags.is_two_addr
+                        and not flags.has_mem_read
+                        and not flags.has_mem_write
+                        and row.mem_chain == 0u16
                 {
                     chosen = reload_copy_destination(func, target, op_start, op);
                 }
-                if chosen.is_none() { chosen = pick_bank_scratch(bk, target, forbid); }
+                if chosen.is_none() {
+                    chosen = pick_bank_scratch(bk, target, forbid);
+                }
+
                 -- Uses precede explicit clobbers. A reserved scratch killed
                 -- by this instruction can carry a plain input through the
                 -- read, even on a terminator with no place for a restore.
@@ -528,7 +573,9 @@ where
                     scratch
                 } else {
                     return error RegAllocErr.NoAllocatableRegister while bk > 1usize
-                        or op.role != .use_vreg or row.flags.is_call or row.flags.is_terminator;
+                        or op.role != .use_vreg
+                        or row.flags.is_call
+                        or row.flags.is_terminator;
                     if bk == 1usize {
                         -- A narrow vector reload can clobber upper lanes of
                         -- a wider live-through value. Inspect the bank only
@@ -543,17 +590,33 @@ where
                             }
                             vector_width = width;
                         }
-                        let reg = borrow_input_register(
-                            func, target, forbid, bid, ii.as(u32), post_def_edits.ref,
-                            vector_homes.ref, vector_borrowed, vector_width.unwrap(),
-                        )!;
+                        let reg =
+                            borrow_input_register(
+                                func,
+                                target,
+                                forbid,
+                                bid,
+                                ii.as(u32),
+                                post_def_edits.ref,
+                                vector_homes.ref,
+                                vector_borrowed,
+                                vector_width.unwrap(),
+                            )!;
                         vector_borrowed += 1usize;
                         reg
                     } else {
-                        let reg = borrow_input_register(
-                            func, target, forbid, bid, ii.as(u32), post_def_edits.ref,
-                            borrow_homes.ref, borrowed, .gpr64,
-                        )!;
+                        let reg =
+                            borrow_input_register(
+                                func,
+                                target,
+                                forbid,
+                                bid,
+                                ii.as(u32),
+                                post_def_edits.ref,
+                                borrow_homes.ref,
+                                borrowed,
+                                .gpr64,
+                            )!;
                         borrowed += 1usize;
                         reg
                     }

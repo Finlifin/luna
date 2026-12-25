@@ -129,7 +129,9 @@ fn assemble_csr(node_count: usize, arcs: Slice<RawArc>) -> !SchedErr MachDdg {
         let f = a.from.as(usize);
         let t = a.edge.to_local.as(usize);
         return error SchedErr.InvalidDdgEdge while f >= node_count or t >= node_count;
-        if f >= t { ordered = false; }
+        if f >= t {
+            ordered = false;
+        }
         offsets.set(f + 1usize, offsets.get(f + 1usize).unwrap() + 1u32);
     }
     for i in 1usize..(node_count + 1usize) {
@@ -198,6 +200,7 @@ fn assemble_csr(node_count: usize, arcs: Slice<RawArc>) -> !SchedErr MachDdg {
 
 fn compute_heights_and_verify_acyclic(ddg: *MachDdg, ordered: bool) -> !SchedErr void {
     let n = ddg.node_count.*;
+
     -- Forward-only edges prove that instruction order is topological.
     -- Retain the general cycle check for arbitrary input graphs.
     var topo = Vec<usize>.new();
@@ -265,22 +268,155 @@ fn compute_heights_and_verify_acyclic(ddg: *MachDdg, ordered: bool) -> !SchedErr
     }
 }
 
+-- Flat linked-list pool replacing 137+ per-block Vec<u16> allocations (preg/chain/slot readers).
+struct ReaderArena {
+    nodes: Vec<Tuple<u16, u32>>,
+}
+
+impl ReaderArena {
+    fn new() -> Self = Self { nodes: Vec<Tuple<u16, u32>>.new() }
+
+    fn push(*self, prev: u32, reader: u16) -> u32 {
+        self.nodes.push((reader, prev));
+        self.nodes.len().as(u32)
+    }
+}
+
+-- O(n) block-local VReg -> u16 map (linear for tiny blocks, open-addressed hash table for larger blocks).
+-- Eliminates O(vcount) allocations and clears per basic block during DDG building and Pre-RA scheduling.
+pub struct LocalVRegMap {
+    keys: Vec<u32>,
+    vals: Vec<u16>,
+    count: usize,
+    mask: usize,
+}
+
+impl LocalVRegMap {
+    pub fn with_hint(hint: usize) -> Self {
+        if hint <= 16usize {
+            return Self {
+                keys: Vec<u32>.with_capacity(hint),
+                vals: Vec<u16>.with_capacity(hint),
+                count: 0usize,
+                mask: 0usize,
+            }
+        }
+        var cap = 32usize;
+        while cap < hint * 2usize + 8usize {
+            cap *= 2usize;
+        }
+        var keys = Vec<u32>.with_capacity(cap);
+        var vals = Vec<u16>.with_capacity(cap);
+        for _ in 0usize..cap {
+            keys.push(u32.MAX);
+            vals.push(0u16);
+        }
+        Self { keys: keys, vals: vals, count: 0usize, mask: cap - 1usize }
+    }
+
+    pub fn get(*self, key: u32) -> ?u16 {
+        if self.mask.* == 0usize {
+            for i in 0usize..self.keys.len() {
+                if self.keys.get(i).unwrap() == key {
+                    return self.vals.get(i).unwrap();
+                }
+            }
+            return null;
+        }
+        let m = self.mask.*;
+        var slot = ((key *% 2654435761u32).wrapping_shr(16u32)).as(usize) % (m + 1usize);
+        for _ in 0usize..(m + 1usize) {
+            let k = self.keys.get(slot).unwrap();
+            return null while k == u32.MAX;
+            return self.vals.get(slot).unwrap() while k == key;
+            slot = (slot + 1usize) % (m + 1usize);
+        }
+        null
+    }
+
+    fn grow(*self) {
+        let new_cap = if self.mask.* == 0usize { 32usize } else { (self.mask.* + 1usize) * 2usize }
+        let new_mask = new_cap - 1usize;
+        var nkeys = Vec<u32>.with_capacity(new_cap);
+        var nvals = Vec<u16>.with_capacity(new_cap);
+        for _ in 0usize..new_cap {
+            nkeys.push(u32.MAX);
+            nvals.push(0u16);
+        }
+        for i in 0usize..self.keys.len() {
+            let k = self.keys.get(i).unwrap();
+            continue while k == u32.MAX;
+            let v = self.vals.get(i).unwrap();
+            var slot = ((k *% 2654435761u32).wrapping_shr(16u32)).as(usize) % new_cap;
+            while nkeys.get(slot).unwrap() != u32.MAX {
+                slot = (slot + 1usize) % new_cap;
+            }
+            nkeys.set(slot, k);
+            nvals.set(slot, v);
+        }
+        self.keys.* = nkeys;
+        self.vals.* = nvals;
+        self.mask.* = new_mask;
+    }
+
+    pub fn set(*self, key: u32, val: u16)
+    where
+        outcomes modify(self, .heap) and kill(self.keys.buffer(), self.vals.buffer(), .heap) and system(),
+    {
+        if self.mask.* == 0usize {
+            for i in 0usize..self.keys.len() {
+                if self.keys.get(i).unwrap() == key {
+                    self.vals.set(i, val);
+                    return;
+                }
+            }
+            if self.keys.len() >= 16usize {
+                self.grow();
+            } else {
+                self.keys.push(key);
+                self.vals.push(val);
+                self.count.* += 1usize;
+                return;
+            }
+        }
+        if (self.count.* + 1usize) * 10usize >= (self.mask.* + 1usize) * 7usize {
+            self.grow();
+        }
+        let cap = self.mask.* + 1usize;
+        var slot = ((key *% 2654435761u32).wrapping_shr(16u32)).as(usize) % cap;
+        while true {
+            let k = self.keys.get(slot).unwrap();
+            if k == u32.MAX {
+                self.keys.set(slot, key);
+                self.vals.set(slot, val);
+                self.count.* += 1usize;
+                return;
+            }
+            if k == key {
+                self.vals.set(slot, val);
+                return;
+            }
+            slot = (slot + 1usize) % cap;
+        }
+    }
+}
+
 fn record_preg_write(
     arcs: *Vec<RawArc>,
     preg_last_def: *Array<?u16, 73usize>,
-    preg_readers: *Vec<Vec<u16>>,
+    preg_reader_head: *Array<u32, 73usize>,
+    readers: *ReaderArena,
     pf: usize,
     i: usize,
 ) {
-    if pf < preg_readers.len() {
-        let count = preg_readers.get_ref(pf).unwrap().len();
-        for ri in 0usize..count {
-            let reader = preg_readers.get_ref(pf).unwrap().get(ri).unwrap().as(usize);
-            push_arc(arcs, reader, i, 0u16, .anti_war, 1u8);
+    if pf < 73usize {
+        var cur = preg_reader_head[pf].*;
+        while cur != 0u32 {
+            let (reader, next) = readers.nodes.get((cur - 1u32).as(usize)).unwrap();
+            push_arc(arcs, reader.as(usize), i, 0u16, .anti_war, 1u8);
+            cur = next;
         }
-        if preg_readers.get_ref(pf) is pr? do {
-            pr.clear();
-        }
+        preg_reader_head[pf].* = 0u32;
     }
     if preg_last_def[pf].* is pd? do {
         push_arc(arcs, pd.as(usize), i, 1u16, .output_waw, 1u8);
@@ -291,7 +427,8 @@ fn record_preg_write(
 fn record_call_caller_saved_clobbers(
     arcs: *Vec<RawArc>,
     preg_last_def: *Array<?u16, 73usize>,
-    preg_readers: *Vec<Vec<u16>>,
+    preg_reader_head: *Array<u32, 73usize>,
+    readers: *ReaderArena,
     target: RegTargetConfig,
     i: usize,
 ) {
@@ -299,18 +436,18 @@ fn record_call_caller_saved_clobbers(
         let bit = 1u32.wrapping_shl(hw.as(u32));
         if builtin.math.bit_and(target.gpr_caller_saved_mask, bit) != 0u32 {
             if PReg.gp(hw) is p? do {
-                record_preg_write(arcs, preg_last_def, preg_readers, p.flat_index(), i);
+                record_preg_write(arcs, preg_last_def, preg_reader_head, readers, p.flat_index(), i);
             }
         }
         if builtin.math.bit_and(target.vec_caller_saved_mask, bit) != 0u32 {
             if PReg.vec_reg(hw) is p? do {
-                record_preg_write(arcs, preg_last_def, preg_readers, p.flat_index(), i);
+                record_preg_write(arcs, preg_last_def, preg_reader_head, readers, p.flat_index(), i);
             }
         }
     }
     for hw in 0u8..8u8 {
         if PReg.kmask_reg(hw) is p? do {
-            record_preg_write(arcs, preg_last_def, preg_readers, p.flat_index(), i);
+            record_preg_write(arcs, preg_last_def, preg_reader_head, readers, p.flat_index(), i);
         }
     }
 }
@@ -337,9 +474,10 @@ fn record_edit_move_deps(
     func: *MachFunc<.A = A, .allocator = alloc>,
     arcs: *Vec<RawArc>,
     preg_last_def: *Array<?u16, 73usize>,
-    preg_readers: *Vec<Vec<u16>>,
+    preg_reader_head: *Array<u32, 73usize>,
     slot_last_write: *Vec<?u16>,
-    slot_readers: *Vec<Vec<u16>>,
+    slot_reader_head: *Vec<u32>,
+    readers: *ReaderArena,
     latencies: Slice<u16>,
     ed: EditMove,
     i: usize,
@@ -355,9 +493,9 @@ fn record_edit_move_deps(
                     }
                 }
             }
-            if slot_readers.get_ref(src_s) is sr? do {
-                sr.push(i.as(u16));
-            }
+            let prev = slot_reader_head.get(src_s).unwrap();
+            let next_h = readers.push(prev, i.as(u16));
+            slot_reader_head.set(src_s, next_h);
         }
     }
     if ed.src.as_reg() is sp? do {
@@ -365,25 +503,22 @@ fn record_edit_move_deps(
         if preg_last_def[pf].* is pd? do {
             push_arc(arcs, pd.as(usize), i, latencies[pd.as(usize)].*, .data_true, 1u8);
         }
-        if preg_readers.get_ref(pf) is pr? do {
-            pr.push(i.as(u16));
-        }
+        preg_reader_head[pf].* = readers.push(preg_reader_head[pf].*, i.as(u16));
     }
     if ed.dst.as_stack_slot() is dst_raw? do {
         let dst_s = dst_raw.as(usize);
         if dst_s < slot_count {
             for s in 0usize..slot_count {
                 if spill_slots_alias(func, s, dst_s) {
-                    if s < slot_readers.len() {
-                        let count = slot_readers.get_ref(s).unwrap().len();
-                        for ri in 0usize..count {
-                            let reader = slot_readers.get_ref(s).unwrap().get(ri).unwrap().as(usize);
-                            push_arc(arcs, reader, i, 1u16, .ho_dosl_mem, 1u8);
+                    if s < slot_reader_head.len() {
+                        var cur = slot_reader_head.get(s).unwrap();
+                        while cur != 0u32 {
+                            let (reader, next) = readers.nodes.get((cur - 1u32).as(usize)).unwrap();
+                            push_arc(arcs, reader.as(usize), i, 1u16, .ho_dosl_mem, 1u8);
+                            cur = next;
                         }
                         if s == dst_s {
-                            if slot_readers.get_ref(s) is sr? do {
-                                sr.clear();
-                            }
+                            slot_reader_head.set(s, 0u32);
                         }
                     }
                     if slot_last_write.get(s).unwrap() is w? do {
@@ -395,7 +530,7 @@ fn record_edit_move_deps(
         }
     }
     if ed.dst.as_reg() is dp? do {
-        record_preg_write(arcs, preg_last_def, preg_readers, dp.flat_index(), i);
+        record_preg_write(arcs, preg_last_def, preg_reader_head, readers, dp.flat_index(), i);
     }
 }
 
@@ -418,19 +553,14 @@ where
     return error SchedErr.BlockTooLarge while n > 65535usize;
     return error SchedErr.InvalidDdgEdge while latencies.len() < n;
 
-    var arcs = Vec<RawArc>.new();
+    var arcs = Vec<RawArc>.with_capacity(n * 2usize);
     let vcount = func.vreg_count();
 
-    -- Track local defining instruction index per VReg for SSA RAW edges, and in Pre-RA
-    -- mode map each VReg with a local `.fixed_def`/`.fixed_use` constraint to its hardware
-    -- register flat index so `schedule_pre_ra` never hoists/sinks fixed-register copies
-    -- across clobbering calls or conflicting fixed definitions.
-    var vreg_def_local = Vec<?u16>.new();
-    var vreg_fixed_pf = Vec<?u8>.new();
-    for _ in 0usize..vcount {
-        vreg_def_local.push(null);
-        vreg_fixed_pf.push(null);
-    }
+    -- Track local defining instruction index per VReg in O(n) space, and in Pre-RA mode
+    -- map only VRegs that actually have a local `.fixed_def`/`.fixed_use` constraint.
+    var vreg_def_local = LocalVRegMap.with_hint(n);
+    var vreg_fixed_pf = LocalVRegMap.with_hint(0usize);
+    var has_local_fixed = false;
     if not post_ra {
         for i in 0usize..n {
             let ops = func.inst_operands(insts[i].*);
@@ -439,9 +569,10 @@ where
                 if op.role == .fixed_def or op.role == .fixed_use {
                     if op.as_vreg() is fv? do {
                         if op.as_fixed_preg() is fp? do {
-                            let fi = fv.index();
-                            if fi < vcount and vreg_fixed_pf.get(fi).unwrap().is_none() {
-                                vreg_fixed_pf.set(fi, fp.flat_index().as(u8));
+                            let fk = fv.raw_u32();
+                            if fv.index() < vcount and vreg_fixed_pf.get(fk).is_none() {
+                                vreg_fixed_pf.set(fk, fp.flat_index().as(u16));
+                                has_local_fixed = true;
                             }
                         }
                     }
@@ -450,27 +581,19 @@ where
         }
     }
 
-    -- Track last writer / ALL active readers per physical register (for fixed regs & Post-RA WAR/WAW).
+    -- Track last writer / ALL active readers per physical register and HO-DOSL memory chain
+    -- using fixed-size head arrays + a single flat `ReaderArena` (zero per-slot Vecs!).
     var preg_last_def = Array<?u16, 73usize>.from_repeat(null);
-    var preg_readers = Vec<Vec<u16>>.new();
-    for _ in 0usize..73usize {
-        preg_readers.push(Vec<u16>.new());
-    }
-
-    -- Track last writer / ALL active readers per HO-DOSL memory chain.
-    -- Slot 0 is the conservative alias-all memory barrier (used when mem_chain == 0u16 with mem flags);
-    -- slots 1..64 are annotated disjoint HO-DOSL chains.
+    var preg_reader_head = Array<u32, 73usize>.from_repeat(0u32);
     var chain_last_write = Array<?u16, 64usize>.from_repeat(null);
-    var chain_readers = Vec<Vec<u16>>.new();
-    for _ in 0usize..64usize {
-        chain_readers.push(Vec<u16>.new());
-    }
+    var chain_reader_head = Array<u32, 64usize>.from_repeat(0u32);
+    var readers = ReaderArena.new();
     var last_barrier: ?u16 = null;
 
     -- Collect Post-RA `EditMove`s attached to `block` so stack-slot (and reused `rbp_offset`)
     -- RAW/WAR/WAW dependencies are strictly enforced in Post-RA DDGs.
     var block_edits = Vec<EditMove>.new();
-    if post_ra {
+    if post_ra and not func.edits.is_empty() {
         for ei in 0usize..func.edits.len() {
             let ed = func.edits.get(ei).unwrap();
             if ed.block == block and ed.pos_in_block.as(usize) < n {
@@ -479,11 +602,14 @@ where
         }
     }
     var slot_last_write = Vec<?u16>.new();
-    var slot_readers = Vec<Vec<u16>>.new();
+    var slot_reader_head = Vec<u32>.new();
     if not block_edits.is_empty() {
-        for _ in 0usize..func.spill_slots.len() {
+        let ns = func.spill_slots.len();
+        slot_last_write.reserve(ns);
+        slot_reader_head.reserve(ns);
+        for _ in 0usize..ns {
             slot_last_write.push(null);
-            slot_readers.push(Vec<u16>.new());
+            slot_reader_head.push(0u32);
         }
     }
 
@@ -505,12 +631,13 @@ where
                 if chain_last_write[c].* is w? do {
                     push_arc(arcs.ref, w.as(usize), i, 1u16, .effect_barrier, 1u8);
                 }
-                if chain_readers.get_ref(c) is cr? do {
-                    for ri in 0usize..cr.len() {
-                        push_arc(arcs.ref, cr.get(ri).unwrap().as(usize), i, 1u16, .effect_barrier, 1u8);
-                    }
-                    cr.clear();
+                var cur = chain_reader_head[c].*;
+                while cur != 0u32 {
+                    let (reader, next) = readers.nodes.get((cur - 1u32).as(usize)).unwrap();
+                    push_arc(arcs.ref, reader.as(usize), i, 1u16, .effect_barrier, 1u8);
+                    cur = next;
                 }
+                chain_reader_head[c].* = 0u32;
             }
             last_barrier = i.as(u16);
         }
@@ -528,25 +655,17 @@ where
                 }
                 if row.flags.has_mem_write {
                     for c in 0usize..64usize {
-                        if chain_readers.get_ref(c) is cr? do {
-                            for ri in 0usize..cr.len() {
-                                push_arc(
-                                    arcs.ref,
-                                    cr.get(ri).unwrap().as(usize),
-                                    i,
-                                    1u16,
-                                    .ho_dosl_mem,
-                                    1u8,
-                                );
-                            }
-                            cr.clear();
+                        var cur = chain_reader_head[c].*;
+                        while cur != 0u32 {
+                            let (reader, next) = readers.nodes.get((cur - 1u32).as(usize)).unwrap();
+                            push_arc(arcs.ref, reader.as(usize), i, 1u16, .ho_dosl_mem, 1u8);
+                            cur = next;
                         }
+                        chain_reader_head[c].* = 0u32;
                     }
                     chain_last_write[0usize].* = i.as(u16);
                 } else {
-                    if chain_readers.get_ref(0usize) is cr0? do {
-                        cr0.push(i.as(u16));
-                    }
+                    chain_reader_head[0usize].* = readers.push(chain_reader_head[0usize].*, i.as(u16));
                 }
             } else {
                 let slot = (row.mem_chain.as(usize) % 63usize) + 1usize;
@@ -559,22 +678,22 @@ where
                     push_arc(arcs.ref, prev_w.as(usize), i, 2u16, .ho_dosl_mem, 1u8);
                 }
                 if row.flags.has_mem_write {
-                    if chain_readers.get_ref(0usize) is cr0? do {
-                        for ri in 0usize..cr0.len() {
-                            push_arc(arcs.ref, cr0.get(ri).unwrap().as(usize), i, 1u16, .ho_dosl_mem, 1u8);
-                        }
+                    var cur0 = chain_reader_head[0usize].*;
+                    while cur0 != 0u32 {
+                        let (reader, next) = readers.nodes.get((cur0 - 1u32).as(usize)).unwrap();
+                        push_arc(arcs.ref, reader.as(usize), i, 1u16, .ho_dosl_mem, 1u8);
+                        cur0 = next;
                     }
-                    if chain_readers.get_ref(slot) is crs? do {
-                        for ri in 0usize..crs.len() {
-                            push_arc(arcs.ref, crs.get(ri).unwrap().as(usize), i, 1u16, .ho_dosl_mem, 1u8);
-                        }
-                        crs.clear();
+                    var curs = chain_reader_head[slot].*;
+                    while curs != 0u32 {
+                        let (reader, next) = readers.nodes.get((curs - 1u32).as(usize)).unwrap();
+                        push_arc(arcs.ref, reader.as(usize), i, 1u16, .ho_dosl_mem, 1u8);
+                        curs = next;
                     }
+                    chain_reader_head[slot].* = 0u32;
                     chain_last_write[slot].* = i.as(u16);
                 } else {
-                    if chain_readers.get_ref(slot) is crs? do {
-                        crs.push(i.as(u16));
-                    }
+                    chain_reader_head[slot].* = readers.push(chain_reader_head[slot].*, i.as(u16));
                 }
             }
         }
@@ -589,9 +708,10 @@ where
                         func,
                         arcs.ref,
                         preg_last_def.ref,
-                        preg_readers.ref,
+                        preg_reader_head.ref,
                         slot_last_write.ref,
-                        slot_readers.ref,
+                        slot_reader_head.ref,
+                        readers.ref,
                         latencies,
                         ed,
                         i,
@@ -606,7 +726,7 @@ where
             let op = ops[k].*;
             if op.is_use() {
                 if op.as_vreg() is v? do {
-                    if vreg_def_local.get(v.index()).unwrap() is def_i? do {
+                    if vreg_def_local.get(v.raw_u32()) is def_i? do {
                         let def_row = func.inst_row(insts[def_i.as(usize)].*).unwrap();
                         let edge_lat = latencies[def_i.as(usize)].*;
                         let is_fuse =
@@ -636,9 +756,8 @@ where
                                 if is_fuse { 8u8 } else { 1u8 },
                             );
                         }
-                        if preg_readers.get_ref(flags_pf) is pr? do {
-                            pr.push(i.as(u16));
-                        }
+                        preg_reader_head[flags_pf].* =
+                            readers.push(preg_reader_head[flags_pf].*, i.as(u16));
                     } else if post_ra {
                         if func.assigned_loc(v) is loc? do {
                             if loc.as_reg() is p? do {
@@ -656,9 +775,7 @@ where
                                         1u8,
                                     );
                                 }
-                                if preg_readers.get_ref(pf) is pr? do {
-                                    pr.push(i.as(u16));
-                                }
+                                preg_reader_head[pf].* = readers.push(preg_reader_head[pf].*, i.as(u16));
                             }
                         }
                     }
@@ -671,24 +788,18 @@ where
                     if preg_last_def[pf].* is pd? do {
                         push_arc(arcs.ref, pd.as(usize), i, 1u16, .data_true, 1u8);
                     }
-                    if preg_readers.get_ref(pf) is pr? do {
-                        pr.push(i.as(u16));
-                    }
-                } else if not post_ra {
+                    preg_reader_head[pf].* = readers.push(preg_reader_head[pf].*, i.as(u16));
+                } else if has_local_fixed {
                     if op.as_vreg() is v? do {
-                        if v.index() < vcount {
-                            if vreg_fixed_pf.get(v.index()).unwrap() is pf_u8? do {
-                                let pf = pf_u8.as(usize);
-                                if pf == flags_pf {
-                                    explicit_flags_use = true;
-                                }
-                                if preg_last_def[pf].* is pd? do {
-                                    push_arc(arcs.ref, pd.as(usize), i, 1u16, .data_true, 1u8);
-                                }
-                                if preg_readers.get_ref(pf) is pr? do {
-                                    pr.push(i.as(u16));
-                                }
+                        if vreg_fixed_pf.get(v.raw_u32()) is pf_u16? do {
+                            let pf = pf_u16.as(usize);
+                            if pf == flags_pf {
+                                explicit_flags_use = true;
                             }
+                            if preg_last_def[pf].* is pd? do {
+                                push_arc(arcs.ref, pd.as(usize), i, 1u16, .data_true, 1u8);
+                            }
+                            preg_reader_head[pf].* = readers.push(preg_reader_head[pf].*, i.as(u16));
                         }
                     }
                 }
@@ -708,19 +819,24 @@ where
                     if is_fuse { 8u8 } else { 1u8 },
                 );
             }
-            if preg_readers.get_ref(flags_pf) is pr? do {
-                pr.push(i.as(u16));
-            }
+            preg_reader_head[flags_pf].* = readers.push(preg_reader_head[flags_pf].*, i.as(u16));
         }
 
         for k in 0usize..ops.len() {
             let op = ops[k].*;
             if op.is_def() {
                 if op.as_vreg() is v? do {
-                    vreg_def_local.set(v.index(), i.as(u16));
+                    vreg_def_local.set(v.raw_u32(), i.as(u16));
                     if op.reg_class == .flags {
                         explicit_flags_def = true;
-                        record_preg_write(arcs.ref, preg_last_def.ref, preg_readers.ref, flags_pf, i);
+                        record_preg_write(
+                            arcs.ref,
+                            preg_last_def.ref,
+                            preg_reader_head.ref,
+                            readers.ref,
+                            flags_pf,
+                            i,
+                        );
                     } else if post_ra {
                         if func.assigned_loc(v) is loc? do {
                             if loc.as_reg() is p? do {
@@ -728,7 +844,14 @@ where
                                 if pf == flags_pf {
                                     explicit_flags_def = true;
                                 }
-                                record_preg_write(arcs.ref, preg_last_def.ref, preg_readers.ref, pf, i);
+                                record_preg_write(
+                                    arcs.ref,
+                                    preg_last_def.ref,
+                                    preg_reader_head.ref,
+                                    readers.ref,
+                                    pf,
+                                    i,
+                                );
                             }
                         }
                     }
@@ -738,17 +861,29 @@ where
                     if pf == flags_pf {
                         explicit_flags_def = true;
                     }
-                    record_preg_write(arcs.ref, preg_last_def.ref, preg_readers.ref, pf, i);
-                } else if not post_ra {
+                    record_preg_write(
+                        arcs.ref,
+                        preg_last_def.ref,
+                        preg_reader_head.ref,
+                        readers.ref,
+                        pf,
+                        i,
+                    );
+                } else if has_local_fixed {
                     if op.as_vreg() is v? do {
-                        if v.index() < vcount {
-                            if vreg_fixed_pf.get(v.index()).unwrap() is pf_u8? do {
-                                let pf = pf_u8.as(usize);
-                                if pf == flags_pf {
-                                    explicit_flags_def = true;
-                                }
-                                record_preg_write(arcs.ref, preg_last_def.ref, preg_readers.ref, pf, i);
+                        if vreg_fixed_pf.get(v.raw_u32()) is pf_u16? do {
+                            let pf = pf_u16.as(usize);
+                            if pf == flags_pf {
+                                explicit_flags_def = true;
                             }
+                            record_preg_write(
+                                arcs.ref,
+                                preg_last_def.ref,
+                                preg_reader_head.ref,
+                                readers.ref,
+                                pf,
+                                i,
+                            );
                         }
                     }
                 }
@@ -758,19 +893,33 @@ where
                     if pf == flags_pf {
                         explicit_flags_def = true;
                     }
-                    record_preg_write(arcs.ref, preg_last_def.ref, preg_readers.ref, pf, i);
+                    record_preg_write(
+                        arcs.ref,
+                        preg_last_def.ref,
+                        preg_reader_head.ref,
+                        readers.ref,
+                        pf,
+                        i,
+                    );
                 }
             }
         }
 
         let writes_flags = row.flags.defs_flags or row.flags.is_macro_fusible or row.flags.is_call;
         if writes_flags and not explicit_flags_def {
-            record_preg_write(arcs.ref, preg_last_def.ref, preg_readers.ref, flags_pf, i);
+            record_preg_write(arcs.ref, preg_last_def.ref, preg_reader_head.ref, readers.ref, flags_pf, i);
         }
 
         -- Implicit ABI caller-saved physical-register clobbers on `is_call` (matching `ra_verify`).
         if row.flags.is_call {
-            record_call_caller_saved_clobbers(arcs.ref, preg_last_def.ref, preg_readers.ref, target, i);
+            record_call_caller_saved_clobbers(
+                arcs.ref,
+                preg_last_def.ref,
+                preg_reader_head.ref,
+                readers.ref,
+                target,
+                i,
+            );
         }
 
         if not block_edits.is_empty() {
@@ -781,9 +930,10 @@ where
                         func,
                         arcs.ref,
                         preg_last_def.ref,
-                        preg_readers.ref,
+                        preg_reader_head.ref,
                         slot_last_write.ref,
-                        slot_readers.ref,
+                        slot_reader_head.ref,
+                        readers.ref,
                         latencies,
                         ed,
                         i,
@@ -841,6 +991,7 @@ where
                 push_arc(arcs.ref, e, j, 0u16, .effect_barrier, 1u8);
             }
         }
+
         -- An incoming argument can occupy a register reserved for spill
         -- reloads. Its capture must precede the body, whose implicit
         -- scratch writes do not exist yet during pre-RA scheduling.
@@ -853,15 +1004,19 @@ where
                 let op = ops[k].*;
                 continue while not op.is_use();
                 let arg? = op.as_vreg() else { continue; }
-                let def? = vreg_def_local.get(arg.index()).unwrap() else { continue; }
+                let def? = vreg_def_local.get(arg.raw_u32()) else { continue; }
                 continue while def.as(usize) >= entry_end;
                 let incoming = func.inst_operands(insts[def.as(usize)].*);
                 for p in 0usize..incoming.len() {
                     let raw = incoming[p].*;
                     continue while raw.role != .fixed_def or raw.as_vreg() != arg;
                     let reg = raw.as_fixed_preg();
-                    capture = reg.is_some() and (reg == target.gpr_scratch or reg == target.gpr_scratch2
-                        or reg == target.vec_scratch or reg == target.vec_scratch2);
+                    capture =
+                        reg.is_some()
+                            and (reg == target.gpr_scratch
+                                or reg == target.gpr_scratch2
+                                or reg == target.vec_scratch
+                                or reg == target.vec_scratch2);
                     break;
                 }
                 break while capture;

@@ -1,0 +1,525 @@
+{-
+    Dedicated regression & behavioral tests for Track 3 RA improvements:
+    - Loop-boundary live-range splitting (outer pass-through VRegs saved/restored on loop edges,
+      zero spills inside hot loop body, valid `verify_allocation`).
+    - Rematerialization on fixed-register conflicts and cost-weighted remat victim selection.
+    - Tiered 3-tier RA fast-path routing, shared liveness, `.verify` gating, and sparse CSR
+      liveness above the 4096 dense threshold.
+    - Direct `.vec256` copy-destination reload (`ra_spill`) and `.vec256` spill-edit forwarding (`dce`).
+-}
+use dce.elide_redundant_post_ra_moves;
+use ids.{MachBlockId, MachInstId, PReg, PhysLoc, VReg}
+use ir.{
+    EditMove,
+    MachFunc,
+    MachInstFlags,
+    MachOperand,
+    RegClass,
+    RegTargetConfig,
+    SpillSlotDesc,
+    SpillSlotKind,
+}
+use luna_base.SymId;
+use ra_chordal.allocate_chordal;
+use ra_spl.{HybridAllocTier, SplDpConfig, allocate_hybrid_3tier}
+use ra_verify.verify_allocation;
+use sched.{MicroArchProfile, SchedInstDesc}
+use std.prelude.*;
+
+fn simple_desc(_op: u16) -> SchedInstDesc = SchedInstDesc.default_alu();
+
+test loop_boundary_split_keeps_hot_loop_params_in_registers {
+    var f = MachFunc.new(SymId.empty);
+    let entry = f.add_block(.exec_weight = 4u32, .loop_depth = 0u16).unwrap();
+    let header = f.add_block(.exec_weight = 64u32, .loop_depth = 1u16, .is_loop_header = true).unwrap();
+    let exit_bb = f.add_block(.exec_weight = 4u32, .loop_depth = 0u16).unwrap();
+
+    let outer0 = f.new_vreg(.gpr64).unwrap();
+    let outer1 = f.new_vreg(.gpr64).unwrap();
+    let seed0 = f.new_vreg(.gpr64).unwrap();
+    let seed1 = f.new_vreg(.gpr64).unwrap();
+    let acc = f.new_vreg(.gpr64).unwrap();
+    let idx = f.new_vreg(.gpr64).unwrap();
+    let tmp = f.new_vreg(.gpr64).unwrap();
+    let next_acc = f.new_vreg(.gpr64).unwrap();
+    let next_idx = f.new_vreg(.gpr64).unwrap();
+    let final_sum = f.new_vreg(.gpr64).unwrap();
+
+    -- Entry defines two cold pass-through values (`outer0`, `outer1`) used only after loop exit,
+    -- plus initial loop seeds (`seed0`, `seed1`).
+    let e0 = f.push_inst(1u16, [MachOperand.def_reg(outer0, .gpr64)].as_slice()).unwrap();
+    let e1 = f.push_inst(1u16, [MachOperand.def_reg(outer1, .gpr64)].as_slice()).unwrap();
+    let e2 = f.push_inst(1u16, [MachOperand.def_reg(seed0, .gpr64)].as_slice()).unwrap();
+    let e3 = f.push_inst(1u16, [MachOperand.def_reg(seed1, .gpr64)].as_slice()).unwrap();
+    var term = MachInstFlags.empty();
+    term.is_terminator = true;
+    let e_jmp = f.push_inst(99u16, [MachOperand.branch_target(header)].as_slice(), .flags = term).unwrap();
+
+    -- Hot loop uses 3 live GPRs simultaneously (`acc`, `idx`, `tmp`) with only 3 allocatable GPRs.
+    let h0 =
+        f
+            .push_inst(
+                10u16,
+                [
+                    MachOperand.def_reg(tmp, .gpr64),
+                    MachOperand.use_reg(acc, .gpr64),
+                    MachOperand.use_reg(idx, .gpr64),
+                ]
+                    .as_slice(),
+            )
+            .unwrap();
+    let h1 =
+        f
+            .push_inst(
+                10u16,
+                [
+                    MachOperand.def_reg(next_acc, .gpr64),
+                    MachOperand.use_reg(acc, .gpr64),
+                    MachOperand.use_reg(tmp, .gpr64),
+                ]
+                    .as_slice(),
+            )
+            .unwrap();
+    let h2 =
+        f
+            .push_inst(
+                10u16,
+                [
+                    MachOperand.def_reg(next_idx, .gpr64),
+                    MachOperand.use_reg(idx, .gpr64),
+                    MachOperand.use_reg(tmp, .gpr64),
+                ]
+                    .as_slice(),
+            )
+            .unwrap();
+    let h_br = f.push_inst(98u16, [MachOperand.branch_target(header)].as_slice(), .flags = term).unwrap();
+    let h_ex = f.push_inst(99u16, [MachOperand.branch_target(exit_bb)].as_slice(), .flags = term).unwrap();
+
+    -- Exit consumes both cold outer values and loop result `next_acc`.
+    let x0 =
+        f
+            .push_inst(
+                10u16,
+                [
+                    MachOperand.def_reg(final_sum, .gpr64),
+                    MachOperand.use_reg(outer0, .gpr64),
+                    MachOperand.use_reg(outer1, .gpr64),
+                    MachOperand.use_reg(next_acc, .gpr64),
+                ]
+                    .as_slice(),
+            )
+            .unwrap();
+    let x_ret =
+        f.push_inst(100u16, [MachOperand.use_reg(final_sum, .gpr64)].as_slice(), .flags = term).unwrap();
+
+    let empty_v = Slice<VReg>.empty();
+    let empty_b = Slice<MachBlockId>.empty();
+    f
+        .set_block_contents(
+            entry,
+            [e0, e1, e2, e3, e_jmp].as_slice(),
+            empty_v,
+            [header].as_slice(),
+            empty_b,
+            [seed0, seed1].as_slice(),
+        )
+        .unwrap();
+    f
+        .set_block_contents(
+            header,
+            [h0, h1, h2, h_br, h_ex].as_slice(),
+            [acc, idx].as_slice(),
+            [header, exit_bb].as_slice(),
+            [entry, header].as_slice(),
+            [next_acc, next_idx].as_slice(),
+        )
+        .unwrap();
+    f
+        .set_block_contents(exit_bb, [x0, x_ret].as_slice(), empty_v, empty_b, [header].as_slice(), empty_v)
+        .unwrap();
+
+    -- Only 3 allocatable GPRs (rax, rcx, rdx); r10/r11 remain scratch.
+    var target = RegTargetConfig.x86_64_flurry_fast();
+    target.gpr_allocable_mask = 0x7u32;
+    let _ = allocate_chordal(f.ref, target).unwrap();
+    verify_allocation(f.ref, target).unwrap();
+
+    -- Hot loop values must all stay in registers with zero spill edits inside the loop body.
+    std.panic.assert(f.assigned_loc(acc).unwrap().as_reg().is_some());
+    std.panic.assert(f.assigned_loc(idx).unwrap().as_reg().is_some());
+    std.panic.assert(f.assigned_loc(tmp).unwrap().as_reg().is_some());
+    for ei in 0usize..f.edits.len() {
+        let ed = f.edits.get(ei).unwrap();
+        std.panic.assert(ed.block != header);
+    }
+
+    -- Outer pass-through values were split at the loop boundary (edge saves/restores) rather than
+    -- spilling inside the hot loop.
+    var saw_entry_save = false;
+    var saw_exit_restore = false;
+    for eci in 0usize..f.edge_copies.len() {
+        let ec = f.edge_copies.get(eci).unwrap();
+        if ec.from_block == entry and ec.to_block == header and ec.dst.is_stack() {
+            saw_entry_save = true;
+        }
+        if ec.from_block == header and ec.to_block == exit_bb and ec.src.is_stack() {
+            saw_exit_restore = true;
+        }
+    }
+    std.panic.assert(saw_entry_save);
+    std.panic.assert(saw_exit_restore);
+}
+
+test fixed_reg_conflict_rematerializes_instead_of_spilling {
+    var f = MachFunc.new(SymId.empty);
+    let b0 = f.add_block().unwrap();
+    let c = f.new_vreg(.gpr64).unwrap();
+    let fixed_v = f.new_vreg(.gpr64).unwrap();
+    let out = f.new_vreg(.gpr64).unwrap();
+    let rax = PReg.gp(0u8).unwrap();
+
+    var rf = MachInstFlags.empty();
+    rf.is_remat = true;
+    let i0 = f.push_inst(1u16, [MachOperand.def_reg(c, .gpr64)].as_slice(), .flags = rf).unwrap();
+    f.vreg_remat_const.set(c.index(), 42u32);
+
+    -- Force fixed-register conflict on `rax` (the only allocatable GPR!).
+    let i1 = f.push_inst(2u16, [MachOperand.fixed_def_reg(fixed_v, .gpr64, rax)].as_slice()).unwrap();
+    let i2 =
+        f
+            .push_inst(
+                3u16,
+                [
+                    MachOperand.def_reg(out, .gpr64),
+                    MachOperand.use_reg(fixed_v, .gpr64),
+                    MachOperand.use_reg(c, .gpr64),
+                ]
+                    .as_slice(),
+            )
+            .unwrap();
+    f
+        .set_block_contents(
+            b0,
+            [i0, i1, i2].as_slice(),
+            Slice<VReg>.empty(),
+            Slice<MachBlockId>.empty(),
+            Slice<MachBlockId>.empty(),
+            Slice<VReg>.empty(),
+        )
+        .unwrap();
+
+    var target = RegTargetConfig.x86_64_flurry_fast();
+    target.gpr_allocable_mask = 1u32;
+    let res = allocate_chordal(f.ref, target).unwrap();
+    verify_allocation(f.ref, target).unwrap();
+
+    -- Constant `c` must be rematerialized rather than spilled to a stack slot.
+    std.panic.assert(f.assigned_loc(c).unwrap().is_remat());
+    std.panic.assert_eq(res.frame.spill_bytes, 0u32);
+    std.panic.assert(res.remat_vregs >= 1u32);
+}
+
+test weighted_remat_evicts_cold_before_hot_loop_remat {
+    var f = MachFunc.new(SymId.empty);
+    let entry = f.add_block(.exec_weight = 4u32, .loop_depth = 0u16).unwrap();
+    let loop_bb = f.add_block(.exec_weight = 64u32, .loop_depth = 1u16, .is_loop_header = true).unwrap();
+    let exit_bb = f.add_block(.exec_weight = 4u32, .loop_depth = 0u16).unwrap();
+
+    let cold_c = f.new_vreg(.gpr64).unwrap();
+    let hot_c = f.new_vreg(.gpr64).unwrap();
+    let loop_v = f.new_vreg(.gpr64).unwrap();
+    let exit_v = f.new_vreg(.gpr64).unwrap();
+
+    var rf = MachInstFlags.empty();
+    rf.is_remat = true;
+    var term = MachInstFlags.empty();
+    term.is_terminator = true;
+
+    let e0 = f.push_inst(1u16, [MachOperand.def_reg(cold_c, .gpr64)].as_slice(), .flags = rf).unwrap();
+    f.vreg_remat_const.set(cold_c.index(), 100u32);
+    let e1 = f.push_inst(1u16, [MachOperand.def_reg(hot_c, .gpr64)].as_slice(), .flags = rf).unwrap();
+    f.vreg_remat_const.set(hot_c.index(), 200u32);
+    let e_jmp = f.push_inst(99u16, [MachOperand.branch_target(loop_bb)].as_slice(), .flags = term).unwrap();
+
+    let l0 =
+        f
+            .push_inst(
+                10u16,
+                [MachOperand.def_reg(loop_v, .gpr64), MachOperand.use_reg(hot_c, .gpr64)].as_slice(),
+            )
+            .unwrap();
+    let l_br = f.push_inst(98u16, [MachOperand.branch_target(loop_bb)].as_slice(), .flags = term).unwrap();
+    let l_ex = f.push_inst(99u16, [MachOperand.branch_target(exit_bb)].as_slice(), .flags = term).unwrap();
+
+    let x0 =
+        f
+            .push_inst(
+                10u16,
+                [
+                    MachOperand.def_reg(exit_v, .gpr64),
+                    MachOperand.use_reg(cold_c, .gpr64),
+                    MachOperand.use_reg(loop_v, .gpr64),
+                ]
+                    .as_slice(),
+            )
+            .unwrap();
+
+    let empty_v = Slice<VReg>.empty();
+    let empty_b = Slice<MachBlockId>.empty();
+    f
+        .set_block_contents(
+            entry,
+            [e0, e1, e_jmp].as_slice(),
+            empty_v,
+            [loop_bb].as_slice(),
+            empty_b,
+            empty_v,
+        )
+        .unwrap();
+    f
+        .set_block_contents(
+            loop_bb,
+            [l0, l_br, l_ex].as_slice(),
+            empty_v,
+            [loop_bb, exit_bb].as_slice(),
+            [entry, loop_bb].as_slice(),
+            empty_v,
+        )
+        .unwrap();
+    f
+        .set_block_contents(exit_bb, [x0].as_slice(), empty_v, empty_b, [loop_bb].as_slice(), empty_v)
+        .unwrap();
+
+    -- Only 2 allocatable GPRs: `hot_c` + `loop_v` need 2 regs in the loop, so `cold_c` should be
+    -- rematerialized while `hot_c` remains resident in a register!
+    var target = RegTargetConfig.x86_64_flurry_fast();
+    target.gpr_allocable_mask = 0x3u32;
+    let res = allocate_chordal(f.ref, target).unwrap();
+    verify_allocation(f.ref, target).unwrap();
+
+    std.panic.assert(f.assigned_loc(hot_c).unwrap().as_reg().is_some());
+    std.panic.assert(f.assigned_loc(cold_c).unwrap().is_remat());
+    std.panic.assert_eq(res.frame.spill_bytes, 0u32);
+}
+
+test tiered_hybrid_fast_path_verify_gate_and_sparse_liveness {
+    -- 1. Acyclic low-pressure function with `.verify = false` vs `.verify = true` must produce
+    --    identical Chordal allocations and never waste time in Unison.
+    var f1 = MachFunc.new(SymId.empty);
+    var f2 = MachFunc.new(SymId.empty);
+    let target = RegTargetConfig.x86_64_flurry_fast();
+    let cfg = SplDpConfig {}
+    let prof = MicroArchProfile.zen4_5;
+    for fi in 0usize..2usize {
+        let f = if fi == 0usize { f1.ref } else { f2.ref }
+        let b0 = f.add_block().unwrap();
+        let a = f.new_vreg(.gpr64).unwrap();
+        let b = f.new_vreg(.gpr64).unwrap();
+        let c = f.new_vreg(.gpr64).unwrap();
+        let i0 = f.push_inst(1u16, [MachOperand.def_reg(a, .gpr64)].as_slice()).unwrap();
+        let i1 = f.push_inst(1u16, [MachOperand.def_reg(b, .gpr64)].as_slice()).unwrap();
+        let i2 =
+            f
+                .push_inst(
+                    10u16,
+                    [
+                        MachOperand.def_reg(c, .gpr64),
+                        MachOperand.use_reg(a, .gpr64),
+                        MachOperand.use_reg(b, .gpr64),
+                    ]
+                        .as_slice(),
+                )
+                .unwrap();
+        f
+            .set_block_contents(
+                b0,
+                [i0, i1, i2].as_slice(),
+                Slice<VReg>.empty(),
+                Slice<MachBlockId>.empty(),
+                Slice<MachBlockId>.empty(),
+                Slice<VReg>.empty(),
+            )
+            .unwrap();
+    }
+    let r1 =
+        allocate_hybrid_3tier(
+            f1.ref,
+            target,
+            prof,
+            simple_desc,
+            .spl_cfg = cfg,
+            .auto_select = true,
+            .verify = false,
+        )
+            .unwrap();
+    let r2 =
+        allocate_hybrid_3tier(
+            f2.ref,
+            target,
+            prof,
+            simple_desc,
+            .spl_cfg = cfg,
+            .auto_select = true,
+            .verify = true,
+        )
+            .unwrap();
+    verify_allocation(f1.ref, target).unwrap();
+    verify_allocation(f2.ref, target).unwrap();
+    std.panic.assert_eq(r1.tier, HybridAllocTier.tier_c_chordal);
+    std.panic.assert_eq(r2.tier, HybridAllocTier.tier_c_chordal);
+    std.panic.assert_eq(r1.unison_blocks_optimized, 0u32);
+    std.panic.assert_eq(r2.unison_blocks_optimized, 0u32);
+    for vi in 0usize..f1.vreg_count() {
+        let v = VReg.from_index(vi).unwrap();
+        std.panic.assert_eq(f1.assigned_loc(v), f2.assigned_loc(v));
+    }
+
+    -- 2. Large-grid sparse liveness (`nb * vc > 4096`): 66 blocks x 66 vregs = 4356 > 4096.
+    var big = MachFunc.new(SymId.empty);
+    let n_blocks = 66usize;
+    var bids = Vec<MachBlockId>.with_capacity(n_blocks);
+    var vals = Vec<VReg>.with_capacity(n_blocks);
+    for _ in 0usize..n_blocks {
+        bids.push(big.add_block().unwrap());
+        vals.push(big.new_vreg(.gpr64).unwrap());
+    }
+    var term = MachInstFlags.empty();
+    term.is_terminator = true;
+    let empty_v = Slice<VReg>.empty();
+    let empty_b = Slice<MachBlockId>.empty();
+    for bi in 0usize..n_blocks {
+        let cur = vals.get(bi).unwrap();
+        var insts = Vec<MachInstId>.new();
+        if bi == 0usize {
+            insts.push(big.push_inst(1u16, [MachOperand.def_reg(cur, .gpr64)].as_slice()).unwrap());
+        } else {
+            let prev = vals.get(bi - 1usize).unwrap();
+            let root = vals.get(0usize).unwrap();
+            insts
+                .push(
+                    big
+                        .push_inst(
+                            10u16,
+                            [
+                                MachOperand.def_reg(cur, .gpr64),
+                                MachOperand.use_reg(prev, .gpr64),
+                                MachOperand.use_reg(root, .gpr64),
+                            ]
+                                .as_slice(),
+                        )
+                        .unwrap(),
+                );
+        }
+        if bi + 1usize < n_blocks {
+            let nxt = bids.get(bi + 1usize).unwrap();
+            insts
+                .push(
+                    big
+                        .push_inst(99u16, [MachOperand.branch_target(nxt)].as_slice(), .flags = term)
+                        .unwrap(),
+                );
+            let pred_arr = [bids.get(if bi == 0usize { 0usize } else { bi - 1usize }).unwrap()];
+            let preds = if bi == 0usize { empty_b } else { pred_arr.as_slice() }
+            big
+                .set_block_contents(
+                    bids.get(bi).unwrap(),
+                    insts.as_slice(),
+                    empty_v,
+                    [nxt].as_slice(),
+                    preds,
+                    empty_v,
+                )
+                .unwrap();
+        } else {
+            insts
+                .push(
+                    big
+                        .push_inst(100u16, [MachOperand.use_reg(cur, .gpr64)].as_slice(), .flags = term)
+                        .unwrap(),
+                );
+            big
+                .set_block_contents(
+                    bids.get(bi).unwrap(),
+                    insts.as_slice(),
+                    empty_v,
+                    empty_b,
+                    [bids.get(bi - 1usize).unwrap()].as_slice(),
+                    empty_v,
+                )
+                .unwrap();
+        }
+    }
+    let _ = allocate_chordal(big.ref, target).unwrap();
+    verify_allocation(big.ref, target).unwrap();
+}
+
+test vec256_spill_edit_forwarding_eliminates_stack_reload {
+    var f = MachFunc.new(SymId.empty);
+    let b0 = f.add_block().unwrap();
+    let v0 = f.new_vreg(.vec256).unwrap();
+    let v1 = f.new_vreg(.vec256).unwrap();
+    let slot =
+        f
+            .add_spill_slot(
+                SpillSlotDesc { size_bytes: 32u32, align_bytes: 32u32, kind: SpillSlotKind.spill },
+            )
+            .unwrap();
+
+    let ymm0 = PhysLoc.from_reg(PReg.vec_reg(0u8).unwrap());
+    let ymm1 = PhysLoc.from_reg(PReg.vec_reg(1u8).unwrap());
+    let st = PhysLoc.from_stack(slot.index().as(u32)).unwrap();
+
+    let i0 = f.push_inst(1u16, [MachOperand.def_reg(v0, .vec256)].as_slice()).unwrap();
+    let i1 =
+        f
+            .push_inst(
+                2u16,
+                [MachOperand.def_reg(v1, .vec256), MachOperand.use_reg(v0, .vec256)].as_slice(),
+            )
+            .unwrap();
+    f
+        .set_block_contents(
+            b0,
+            [i0, i1].as_slice(),
+            Slice<VReg>.empty(),
+            Slice<MachBlockId>.empty(),
+            Slice<MachBlockId>.empty(),
+            Slice<VReg>.empty(),
+        )
+        .unwrap();
+    f.assign_vreg(v0, ymm1).unwrap();
+    f.assign_vreg(v1, ymm1).unwrap();
+
+    -- Post-i0 spill `ymm0 -> stack`, immediately followed by pre-i1 reload `stack -> ymm1`.
+    -- `elide_redundant_post_ra_moves` should forward `stack -> ymm1` into a direct `ymm0 -> ymm1` reg move!
+    f
+        .edits
+        .push(
+            EditMove {
+                block: b0,
+                pos_in_block: 0u32,
+                before_inst: false,
+                src: ymm0,
+                dst: st,
+                reg_class: RegClass.vec256,
+            },
+        );
+    f
+        .edits
+        .push(
+            EditMove {
+                block: b0,
+                pos_in_block: 1u32,
+                before_inst: true,
+                src: st,
+                dst: ymm1,
+                reg_class: RegClass.vec256,
+            },
+        );
+    let _ = elide_redundant_post_ra_moves(f.ref);
+
+    -- The dead spill store is retired and the reload becomes a direct `ymm0 -> ymm1` reg move!
+    std.panic.assert_eq(f.edits.len(), 1usize);
+    std.panic.assert_eq(f.edits.get(0usize).unwrap().src, ymm0);
+    std.panic.assert_eq(f.edits.get(0usize).unwrap().dst, ymm1);
+}

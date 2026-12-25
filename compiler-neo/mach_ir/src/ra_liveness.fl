@@ -81,6 +81,7 @@ pub fn lower_parallel_moves(
 
         if ready_idx is ri? do {
             let m = pending.swap_remove(ri).unwrap();
+
             -- Like a load, a recipe can require an actual register (e.g.
             -- a frame address). Expose that transfer to the verifier.
             if (m.src.is_stack() or m.src.as_recipe().is_some()) and m.dst.is_stack() {
@@ -151,28 +152,103 @@ pub fn lower_parallel_moves(
     out
 }
 
+-- Extra non-phi parallel move attached to a specific CFG edge (e.g. loop-boundary save/restore).
+pub struct ExtraEdgeMove {
+    pub from_block: MachBlockId,
+    pub to_block: MachBlockId,
+    pub mv: ParallelMove,
+}
+
+derive Clone, Copy, Eq, Debug for ExtraEdgeMove;
+
 -- Only live-ins that are not block parameters cross predecessor
 -- edges. Add a member once (on its first finite distance) and follow
 -- the links on later iterations, including after shorter paths appear.
+-- Each frontier node stores its direct index in `in_nodes` for O(1) distance reads.
 struct LiveFrontier {
-    heads: Vec<usize>,
-    nodes: Vec<Tuple<usize, usize>>,
+    heads: Vec<u32>,
+    nodes: Vec<Tuple<u32, u32, u32>>,
 }
 
 impl LiveFrontier {
-    fn add(*self, bi: usize, vi: usize) {
+    fn add(*self, bi: usize, vi: u32, in_idx: u32) {
         let head = self.heads.get(bi).unwrap();
-        self.nodes.push((vi, head));
-        self.heads.set(bi, self.nodes.len());
+        self.nodes.push((vi, in_idx, head));
+        self.heads.set(bi, self.nodes.len().as(u32));
     }
 }
 
--- Flat liveness + global next-use distance matrix [block * vcount + vreg].
+struct DistNode {
+    vi: u32,
+    dist: u32,
+    next: u32,
+}
+
+derive Clone, Copy for DistNode;
+
+-- Sort parallel `(vregs[start..end], dists[start..end])` by ascending `vi` using Shell sort
+-- (O(k) on tiny slices, O(k log^2 k) worst-case on huge blocks, zero heap allocations).
+fn sort_sparse_row(vregs: *Vec<u32>, dists: *Vec<u32>, start: usize, end: usize) {
+    let len = end - start;
+    return while len <= 1usize;
+    var gap = 1usize;
+    while gap < len / 3usize {
+        gap = gap * 3usize + 1usize;
+    }
+    while gap > 0usize {
+        for i in gap..len {
+            let kv = vregs.get(start + i).unwrap();
+            let kd = dists.get(start + i).unwrap();
+            var j = i;
+            while j >= gap {
+                let pv = vregs.get(start + j - gap).unwrap();
+                break while pv <= kv;
+                vregs.set(start + j, pv);
+                dists.set(start + j, dists.get(start + j - gap).unwrap());
+                j -= gap;
+            }
+            vregs.set(start + j, kv);
+            dists.set(start + j, kd);
+        }
+        gap /= 3usize;
+    }
+}
+
+fn find_sparse_dist(offsets: *Vec<usize>, vregs: *Vec<u32>, dists: *Vec<u32>, bi: usize, vi: usize) -> u32
+where
+    outcomes read(offsets, vregs, dists) and system(),
+{
+    return INF_DIST while bi + 1usize >= offsets.len();
+    var lo = offsets.get(bi).unwrap();
+    var hi = offsets.get(bi + 1usize).unwrap();
+    let target = vi.as(u32);
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2usize;
+        let cur = vregs.get(mid).unwrap();
+        if cur == target {
+            return dists.get(mid).unwrap();
+        }
+        if cur < target {
+            lo = mid + 1usize;
+        } else {
+            hi = mid;
+        }
+    }
+    INF_DIST
+}
+
+-- Sparse CSR + optional small-function dense liveness & global next-use distance info.
 pub struct LivenessInfo {
     pub n_blocks: usize,
     pub vcount: usize,
     pub next_use_in: Vec<u32>,
     pub next_use_out: Vec<u32>,
+    pub live_in_offsets: Vec<usize>,
+    pub live_in_vregs: Vec<u32>,
+    pub live_in_dists: Vec<u32>,
+    pub live_out_offsets: Vec<usize>,
+    pub live_out_vregs: Vec<u32>,
+    pub live_out_dists: Vec<u32>,
     pub def_block: Vec<?usize>,
     pub last_pos_global: Vec<u32>,
     pub first_pos_global: Vec<u32>,
@@ -181,21 +257,55 @@ pub struct LivenessInfo {
 }
 
 impl LivenessInfo {
-    pub fn is_live_in(*self, bi: usize, vi: usize) -> bool {
-        self.next_use_in.get(bi * self.vcount.* + vi).unwrap_or(INF_DIST) < INF_DIST
+    pub spec fn live_in_view(*self) -> MemoryView = self.live_in_vregs.buffer();
+
+    pub spec fn live_out_view(*self) -> MemoryView = self.live_out_vregs.buffer();
+
+    pub fn live_in_slice(*self, bi: usize) -> &self.live_in_view() Slice<u32> {
+        return Slice<u32>.empty() while bi + 1usize >= self.live_in_offsets.len();
+        let s = self.live_in_offsets.get(bi).unwrap();
+        let e = self.live_in_offsets.get(bi + 1usize).unwrap();
+        let all = self.live_in_vregs.as_slice();
+        all.slice(s, e).unwrap_or(Slice<u32>.empty())
     }
 
-    pub fn is_live_out(*self, bi: usize, vi: usize) -> bool {
-        self.next_use_out.get(bi * self.vcount.* + vi).unwrap_or(INF_DIST) < INF_DIST
+    pub fn live_out_slice(*self, bi: usize) -> &self.live_out_view() Slice<u32> {
+        return Slice<u32>.empty() while bi + 1usize >= self.live_out_offsets.len();
+        let s = self.live_out_offsets.get(bi).unwrap();
+        let e = self.live_out_offsets.get(bi + 1usize).unwrap();
+        let all = self.live_out_vregs.as_slice();
+        all.slice(s, e).unwrap_or(Slice<u32>.empty())
     }
 
-    pub fn dist_in(*self, bi: usize, vi: usize) -> u32 {
-        self.next_use_in.get(bi * self.vcount.* + vi).unwrap_or(INF_DIST)
+    pub fn dist_in(*self, bi: usize, vi: usize) -> u32
+    where
+        outcomes read(self) and system(),
+    {
+        if not self.next_use_in.is_empty() {
+            return self.next_use_in.get(bi * self.vcount.* + vi).unwrap_or(INF_DIST);
+        }
+        find_sparse_dist(self.live_in_offsets, self.live_in_vregs, self.live_in_dists, bi, vi)
     }
 
-    pub fn dist_out(*self, bi: usize, vi: usize) -> u32 {
-        self.next_use_out.get(bi * self.vcount.* + vi).unwrap_or(INF_DIST)
+    pub fn dist_out(*self, bi: usize, vi: usize) -> u32
+    where
+        outcomes read(self) and system(),
+    {
+        if not self.next_use_out.is_empty() {
+            return self.next_use_out.get(bi * self.vcount.* + vi).unwrap_or(INF_DIST);
+        }
+        find_sparse_dist(self.live_out_offsets, self.live_out_vregs, self.live_out_dists, bi, vi)
     }
+
+    pub fn is_live_in(*self, bi: usize, vi: usize) -> bool
+    where
+        outcomes read(self) and system() =
+        self.dist_in(bi, vi) < INF_DIST;
+
+    pub fn is_live_out(*self, bi: usize, vi: usize) -> bool
+    where
+        outcomes read(self) and system() =
+        self.dist_out(bi, vi) < INF_DIST;
 }
 
 pub fn compute_liveness_and_next_use(func: *MachFunc<.A = A, .allocator = alloc>) -> LivenessInfo
@@ -206,37 +316,47 @@ where
 {
     let nb = func.block_count();
     let vc = func.vreg_count();
-    let total = nb * vc;
 
-    var next_in = Vec<u32>.with_capacity(total);
-    var next_out = Vec<u32>.with_capacity(total);
-    for _ in 0usize..total {
-        next_in.push(INF_DIST);
-        next_out.push(INF_DIST);
-    }
-
-    var def_block = Vec<?usize>.new();
-    var first_pos = Vec<u32>.new();
-    var last_pos = Vec<u32>.new();
+    var def_block = Vec<?usize>.with_capacity(vc);
+    var first_pos = Vec<u32>.with_capacity(vc);
+    var last_pos = Vec<u32>.with_capacity(vc);
     var params_of = Vec<usize>.with_capacity(vc);
-    var frontier = LiveFrontier {
-        heads: Vec<usize>.with_capacity(nb),
-        nodes: Vec<Tuple<usize, usize>>.new(),
-    }
+    var in_idx = Vec<u32>.with_capacity(vc);
+    var in_ep = Vec<u32>.with_capacity(vc);
+    var out_idx = Vec<u32>.with_capacity(vc);
+    var out_ep = Vec<u32>.with_capacity(vc);
     for _ in 0usize..vc {
         def_block.push(null);
         first_pos.push(u32.MAX);
         last_pos.push(0u32);
         params_of.push(nb);
+        in_idx.push(0u32);
+        in_ep.push(0u32);
+        out_idx.push(0u32);
+        out_ep.push(0u32);
     }
 
-    var block_start_pos = Vec<u32>.new();
-    var block_end_pos = Vec<u32>.new();
+    var in_heads = Vec<u32>.with_capacity(nb);
+    var out_heads = Vec<u32>.with_capacity(nb);
+    var in_nodes = Vec<DistNode>.new();
+    var out_nodes = Vec<DistNode>.new();
+    var frontier = LiveFrontier {
+        heads: Vec<u32>.with_capacity(nb),
+        nodes: Vec<Tuple<u32, u32, u32>>.new(),
+    }
+
+    var block_start_pos = Vec<u32>.with_capacity(nb);
+    var block_end_pos = Vec<u32>.with_capacity(nb);
     var global_pos = 0u32;
+    var epoch = 0u32;
+    var has_any_succ = false;
+
     for bi in 0usize..nb {
         block_start_pos.push(global_pos);
-        frontier.heads.push(0usize);
-        let base = bi * vc;
+        in_heads.push(0u32);
+        out_heads.push(0u32);
+        frontier.heads.push(0u32);
+        epoch += 1u32;
         let bid = MachBlockId.from_index(bi).unwrap();
         let params = func.block_param_slice(bid);
         for pi in 0usize..params.len() {
@@ -253,6 +373,7 @@ where
         let insts = func.block_inst_slice(bid);
         for ii in 0usize..insts.len() {
             let ops = func.inst_operands(insts[ii].*);
+
             -- Record the first local use before any instruction definition
             -- of the same value. Reads at a tied instruction precede writes.
             for oi in 0usize..ops.len() {
@@ -260,11 +381,18 @@ where
                 continue while not op.is_use();
                 let arg? = op.as_vreg() else { continue; }
                 let vi = arg.index();
-                continue while next_in.get(base + vi).unwrap() != INF_DIST;
+                continue while in_ep.get(vi).unwrap() == epoch;
                 let param = params_of.get(vi).unwrap() == bi;
                 continue while not param and def_block.get(vi).unwrap().unwrap_or(nb) == bi;
-                next_in.set(base + vi, ii.as(u32));
-                if not param { frontier.add(bi, vi); }
+                let node_idx = in_nodes.len().as(u32);
+                in_nodes
+                    .push(DistNode { vi: vi.as(u32), dist: ii.as(u32), next: in_heads.get(bi).unwrap() });
+                in_heads.set(bi, node_idx + 1u32);
+                in_ep.set(vi, epoch);
+                in_idx.set(vi, node_idx);
+                if not param {
+                    frontier.add(bi, vi.as(u32), node_idx);
+                }
             }
             for oi in 0usize..ops.len() {
                 let op = ops[oi].*;
@@ -286,6 +414,9 @@ where
 
         -- Record outgoing CFG edge-argument reads at the block boundary before advancing `global_pos`.
         let succs = func.block_succ_slice(bid);
+        if not succs.is_empty() {
+            has_any_succ = true;
+        }
         for si in 0usize..succs.len() {
             -- Edge copies are scheduled before frame coloring. Their
             -- destinations must interfere with all sources until the
@@ -317,67 +448,196 @@ where
 
     -- Edge arguments are consumed at the predecessor boundary. Every
     -- other use travels backward through live-ins until its definition.
-    -- With nonnegative distances a shortest path needs at most nb edges.
-    for round in 0usize..(nb + 1usize) {
-        var changed = false;
-        for rev_bi in 0usize..nb {
-            let bi = nb - 1usize - rev_bi;
-            let bid = MachBlockId.from_index(bi).unwrap();
-            let blk = func.blocks.get(bi).unwrap();
-            let base = bi * vc;
-            let succs = func.block_succ_slice(bid);
-            for si in 0usize..succs.len() {
-                let succ = succs[si].*.index();
-                let s_blk = func.blocks.get(succ).unwrap();
-                let penalty = if s_blk.loop_depth < blk.loop_depth { LOOP_EXIT_PENALTY } else { 0u32 }
-                let args = if round == 0usize { func.block_edge_args_for_succ(bid, si) } else { Slice<VReg>.empty() }
-                var ai = 0usize;
-                var node = frontier.heads.get(succ).unwrap();
-                while ai < args.len() or node != 0usize {
-                    let (vi, dist) = if ai < args.len() {
-                        let arg = args[ai].*.index();
-                        ai += 1usize;
-                        (arg, 0u32)
-                    } else {
-                        let (member, next) = frontier.nodes.get(node - 1usize).unwrap();
-                        node = next;
-                        (member, next_in.get(succ * vc + member).unwrap())
+    -- Single-block acyclic functions have no successors and skip the fixpoint completely.
+    if has_any_succ {
+        for round in 0usize..(nb + 1usize) {
+            var changed = false;
+            for rev_bi in 0usize..nb {
+                let bi = nb - 1usize - rev_bi;
+                let bid = MachBlockId.from_index(bi).unwrap();
+                let succs = func.block_succ_slice(bid);
+                continue while succs.is_empty();
+                let blk = func.blocks.get(bi).unwrap();
+
+                epoch += 1u32;
+                if epoch == 0u32 {
+                    for vi in 0usize..vc {
+                        in_ep.set(vi, 0u32);
+                        out_ep.set(vi, 0u32);
                     }
-                    let out = (dist + penalty).min(INF_DIST);
-                    continue while out >= next_out.get(base + vi).unwrap();
-                    next_out.set(base + vi, out);
-                    let param = params_of.get(vi).unwrap() == bi;
-                    continue while not param and def_block.get(vi).unwrap().unwrap_or(nb) == bi;
-                    let before = out.checked_add(blk.insts.len).unwrap_or(INF_DIST);
-                    let prior = next_in.get(base + vi).unwrap();
-                    continue while before >= prior;
-                    next_in.set(base + vi, before);
-                    if not param {
-                        if prior == INF_DIST { frontier.add(bi, vi); }
-                        changed = true;
+                    epoch = 1u32;
+                }
+                var cur_out = out_heads.get(bi).unwrap();
+                while cur_out != 0u32 {
+                    let idx = (cur_out - 1u32).as(usize);
+                    let node = out_nodes.get(idx).unwrap();
+                    let vi = node.vi.as(usize);
+                    out_ep.set(vi, epoch);
+                    out_idx.set(vi, idx.as(u32));
+                    cur_out = node.next;
+                }
+                var cur_in = in_heads.get(bi).unwrap();
+                while cur_in != 0u32 {
+                    let idx = (cur_in - 1u32).as(usize);
+                    let node = in_nodes.get(idx).unwrap();
+                    let vi = node.vi.as(usize);
+                    in_ep.set(vi, epoch);
+                    in_idx.set(vi, idx.as(u32));
+                    cur_in = node.next;
+                }
+
+                for si in 0usize..succs.len() {
+                    let succ = succs[si].*.index();
+                    let s_blk = func.blocks.get(succ).unwrap();
+                    let penalty = if s_blk.loop_depth < blk.loop_depth { LOOP_EXIT_PENALTY } else { 0u32 }
+                    let args = if round == 0usize {
+                        func.block_edge_args_for_succ(bid, si)
+                    } else {
+                        Slice<VReg>.empty()
+                    }
+                    var ai = 0usize;
+                    var fnode = frontier.heads.get(succ).unwrap();
+                    while ai < args.len() or fnode != 0u32 {
+                        let (vi, dist) = if ai < args.len() {
+                            let arg = args[ai].*.index();
+                            ai += 1usize;
+                            (arg, 0u32)
+                        } else {
+                            let (member, member_in_idx, next) =
+                                frontier.nodes.get((fnode - 1u32).as(usize)).unwrap();
+                            fnode = next;
+                            (member.as(usize), in_nodes.get(member_in_idx.as(usize)).unwrap().dist)
+                        }
+                        let out = (dist + penalty).min(INF_DIST);
+                        continue while out >= INF_DIST;
+                        if out_ep.get(vi).unwrap() == epoch {
+                            let oidx = out_idx.get(vi).unwrap().as(usize);
+                            var onode = out_nodes.get(oidx).unwrap();
+                            continue while out >= onode.dist;
+                            onode.dist = out;
+                            out_nodes.set(oidx, onode);
+                        } else {
+                            let new_oidx = out_nodes.len().as(u32);
+                            out_nodes
+                                .push(
+                                    DistNode {
+                                        vi: vi.as(u32),
+                                        dist: out,
+                                        next: out_heads.get(bi).unwrap(),
+                                    },
+                                );
+                            out_heads.set(bi, new_oidx + 1u32);
+                            out_ep.set(vi, epoch);
+                            out_idx.set(vi, new_oidx);
+                        }
+
+                        let param = params_of.get(vi).unwrap() == bi;
+                        continue while not param and def_block.get(vi).unwrap().unwrap_or(nb) == bi;
+                        let before = out.checked_add(blk.insts.len).unwrap_or(INF_DIST);
+                        continue while before >= INF_DIST;
+                        if in_ep.get(vi).unwrap() == epoch {
+                            let iidx = in_idx.get(vi).unwrap().as(usize);
+                            var inode = in_nodes.get(iidx).unwrap();
+                            continue while before >= inode.dist;
+                            inode.dist = before;
+                            in_nodes.set(iidx, inode);
+                            if not param {
+                                changed = true;
+                            }
+                        } else {
+                            let new_iidx = in_nodes.len().as(u32);
+                            in_nodes
+                                .push(
+                                    DistNode {
+                                        vi: vi.as(u32),
+                                        dist: before,
+                                        next: in_heads.get(bi).unwrap(),
+                                    },
+                                );
+                            in_heads.set(bi, new_iidx + 1u32);
+                            in_ep.set(vi, epoch);
+                            in_idx.set(vi, new_iidx);
+                            if not param {
+                                frontier.add(bi, vi.as(u32), new_iidx);
+                                changed = true;
+                            }
+                        }
                     }
                 }
             }
+            break while not changed;
         }
-        break while not changed;
     }
 
-    -- Widen global live intervals across every block where a VReg is live-in or live-out
-    -- (covering multi-block CFG paths, non-RPO layouts, and loop back-edges).
+    -- Freeze sparse live-in and live-out CSR rows while widening global live intervals in O(live_entries).
+    var live_in_offsets = Vec<usize>.with_capacity(nb + 1usize);
+    var live_in_vregs = Vec<u32>.with_capacity(in_nodes.len());
+    var live_in_dists = Vec<u32>.with_capacity(in_nodes.len());
+    var live_out_offsets = Vec<usize>.with_capacity(nb + 1usize);
+    var live_out_vregs = Vec<u32>.with_capacity(out_nodes.len());
+    var live_out_dists = Vec<u32>.with_capacity(out_nodes.len());
+    live_in_offsets.push(0usize);
+    live_out_offsets.push(0usize);
+
+    let use_dense = nb * vc <= 4096usize;
+    var next_in = Vec<u32>.new();
+    var next_out = Vec<u32>.new();
+    if use_dense {
+        let total = nb * vc;
+        next_in.reserve(total);
+        next_out.reserve(total);
+        for _ in 0usize..total {
+            next_in.push(INF_DIST);
+            next_out.push(INF_DIST);
+        }
+    }
+
     for bi in 0usize..nb {
         let b_start = block_start_pos.get(bi).unwrap();
         let b_end = block_end_pos.get(bi).unwrap();
         let base = bi * vc;
-        for vi in 0usize..vc {
-            if next_in.get(base + vi).unwrap() < INF_DIST or next_out.get(base + vi).unwrap() < INF_DIST {
-                if b_start < first_pos.get(vi).unwrap() {
-                    first_pos.set(vi, b_start);
-                }
-                if b_end > last_pos.get(vi).unwrap() {
-                    last_pos.set(vi, b_end);
-                }
+
+        let in_start = live_in_vregs.len();
+        var cur_in = in_heads.get(bi).unwrap();
+        while cur_in != 0u32 {
+            let node = in_nodes.get((cur_in - 1u32).as(usize)).unwrap();
+            let vi = node.vi.as(usize);
+            live_in_vregs.push(node.vi);
+            live_in_dists.push(node.dist);
+            if use_dense {
+                next_in.set(base + vi, node.dist);
             }
+            if b_start < first_pos.get(vi).unwrap() {
+                first_pos.set(vi, b_start);
+            }
+            if b_end > last_pos.get(vi).unwrap() {
+                last_pos.set(vi, b_end);
+            }
+            cur_in = node.next;
         }
+        sort_sparse_row(live_in_vregs.ref, live_in_dists.ref, in_start, live_in_vregs.len());
+        live_in_offsets.push(live_in_vregs.len());
+
+        let out_start = live_out_vregs.len();
+        var cur_out = out_heads.get(bi).unwrap();
+        while cur_out != 0u32 {
+            let node = out_nodes.get((cur_out - 1u32).as(usize)).unwrap();
+            let vi = node.vi.as(usize);
+            live_out_vregs.push(node.vi);
+            live_out_dists.push(node.dist);
+            if use_dense {
+                next_out.set(base + vi, node.dist);
+            }
+            if b_start < first_pos.get(vi).unwrap() {
+                first_pos.set(vi, b_start);
+            }
+            if b_end > last_pos.get(vi).unwrap() {
+                last_pos.set(vi, b_end);
+            }
+            cur_out = node.next;
+        }
+        sort_sparse_row(live_out_vregs.ref, live_out_dists.ref, out_start, live_out_vregs.len());
+        live_out_offsets.push(live_out_vregs.len());
     }
 
     LivenessInfo {
@@ -385,6 +645,12 @@ where
         vcount: vc,
         next_use_in: next_in,
         next_use_out: next_out,
+        live_in_offsets: live_in_offsets,
+        live_in_vregs: live_in_vregs,
+        live_in_dists: live_in_dists,
+        live_out_offsets: live_out_offsets,
+        live_out_vregs: live_out_vregs,
+        live_out_dists: live_out_dists,
         def_block: def_block,
         last_pos_global: last_pos,
         first_pos_global: first_pos,
@@ -416,20 +682,28 @@ where
     null
 }
 
--- Emit parallel copy moves for all CFG edges with block parameters.
-pub fn lower_all_edge_copies(
+-- Emit parallel copy moves for all CFG edges with block parameters plus any extra edge moves
+-- (such as loop-boundary live-range split saves/restores).
+pub fn lower_all_edge_copies_with_extra(
     func: *MachFunc<.A = A, .allocator = alloc>,
     target: RegTargetConfig,
+    extra: Slice<ExtraEdgeMove>,
 ) -> !RegAllocErr u32
 where
     A :- Allocator,
     quote alloc: lift *A,
     outcomes
         modify(func, A.as(Allocator).alloc_state_view(alloc), .heap)
+            and read(extra)
             and kill(func.state_view(), .heap)
             and system(),
 {
     var total = 0u32;
+    let has_extra = not extra.is_empty();
+    if not has_extra and func.block_params.is_empty() {
+        func.ssa_valid.* = false;
+        return 0u32;
+    }
     var pmoves = Vec<ParallelMove>.new();
     for bi in 0usize..func.block_count() {
         let bid = MachBlockId.from_index(bi).unwrap();
@@ -438,18 +712,28 @@ where
             let succ_id = func.block_succ_slice(bid)[si].*;
             let params = func.block_param_slice(succ_id);
             let args = func.block_edge_args_for_succ(bid, si);
-            continue while params.is_empty();
-            return error RegAllocErr.InvalidSsaForm while params.len() != args.len();
 
             pmoves.clear();
-            for pi in 0usize..params.len() {
-                let pv = params[pi].*;
-                let av = args[pi].*;
-                let dst? = func.assigned_loc(pv) else { return error RegAllocErr.InvalidSsaForm; }
-                let src? = func.assigned_loc(av) else { return error RegAllocErr.InvalidSsaForm; }
-                let cls = func.vreg_class(pv).unwrap_or(.gpr64);
-                pmoves.push(ParallelMove { src: src, dst: dst, reg_class: cls });
+            if not params.is_empty() {
+                return error RegAllocErr.InvalidSsaForm while params.len() != args.len();
+                for pi in 0usize..params.len() {
+                    let pv = params[pi].*;
+                    let av = args[pi].*;
+                    let dst? = func.assigned_loc(pv) else { return error RegAllocErr.InvalidSsaForm; }
+                    let src? = func.assigned_loc(av) else { return error RegAllocErr.InvalidSsaForm; }
+                    let cls = func.vreg_class(pv).unwrap_or(.gpr64);
+                    pmoves.push(ParallelMove { src: src, dst: dst, reg_class: cls });
+                }
             }
+            if has_extra {
+                for ei in 0usize..extra.len() {
+                    let em = extra[ei].*;
+                    if em.from_block == bid and em.to_block == succ_id {
+                        pmoves.push(em.mv);
+                    }
+                }
+            }
+            continue while pmoves.is_empty();
 
             let seq = lower_parallel_moves(pmoves.as_slice(), target.gpr_scratch, target.vec_scratch)!;
             for mi in 0usize..seq.len() {
@@ -534,6 +818,22 @@ where
     total
 }
 
+-- Emit parallel copy moves for all CFG edges with block parameters.
+pub fn lower_all_edge_copies(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    target: RegTargetConfig,
+) -> !RegAllocErr u32
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(func, A.as(Allocator).alloc_state_view(alloc), .heap)
+            and kill(func.state_view(), .heap)
+            and system(),
+{
+    lower_all_edge_copies_with_extra(func, target, Slice<ExtraEdgeMove>.empty())
+}
+
 -- Compute per-instruction clobber bitmask (explicit `.clobber_preg` + ABI caller-saved on `is_call`).
 pub fn compute_inst_clobber_mask(
     func: *MachFunc<.A = A, .allocator = alloc>,
@@ -566,26 +866,67 @@ where
     mask
 }
 
--- Compute dominator-tree preorder traversal of blocks (Cooper-Harvey-Kennedy iterative idom).
-pub fn compute_dom_preorder(func: *MachFunc<.A = A, .allocator = alloc>) -> Vec<usize>
+pub struct DomTreeInfo {
+    pub preorder: Vec<usize>,
+    pub idom: Vec<?usize>,
+    pub rpo_num: Vec<?usize>,
+}
+
+impl DomTreeInfo {
+    pub fn dominates(*self, dom_b: usize, target_b: usize) -> bool {
+        let nb = self.idom.len();
+        return false while dom_b >= nb or target_b >= nb;
+        return true while dom_b == target_b;
+        let dom_rpo? = self.rpo_num.get(dom_b).unwrap() else { return false; }
+        let tgt_rpo? = self.rpo_num.get(target_b).unwrap() else { return false; }
+        return false while dom_rpo > tgt_rpo;
+        var cur = target_b;
+        var steps = 0usize;
+        while cur != dom_b and steps < nb {
+            steps += 1usize;
+            let parent? = self.idom.get(cur).unwrap() else { return false; }
+            return false while parent == cur;
+            cur = parent;
+            if self.rpo_num.get(cur).unwrap() is cr? do {
+                return false while cr < dom_rpo;
+            } else {
+                return false;
+            }
+        }
+        cur == dom_b
+    }
+}
+
+-- Compute dominator tree + preorder traversal using flat linked-list children (zero per-block Vecs).
+pub fn compute_dom_tree(func: *MachFunc<.A = A, .allocator = alloc>) -> DomTreeInfo
 where
     A :- Allocator,
     quote alloc: lift *A,
     outcomes modify(func, .heap) and kill(.heap) and system(),
 {
     let nb = func.block_count();
-    var preorder = Vec<usize>.new();
-    return preorder while nb == 0usize;
+    var preorder = Vec<usize>.with_capacity(nb);
+    var idom = Vec<?usize>.with_capacity(nb);
+    var rpo_num = Vec<?usize>.with_capacity(nb);
+    if nb == 0usize {
+        return DomTreeInfo { preorder: preorder, idom: idom, rpo_num: rpo_num }
+    }
+    if nb == 1usize {
+        preorder.push(0usize);
+        idom.push(0usize);
+        rpo_num.push(0usize);
+        return DomTreeInfo { preorder: preorder, idom: idom, rpo_num: rpo_num }
+    }
 
-    var visited = Vec<bool>.new();
-    var rpo_num = Vec<?usize>.new();
+    var visited = Vec<bool>.with_capacity(nb);
     for _ in 0usize..nb {
         visited.push(false);
         rpo_num.push(null);
+        idom.push(null);
     }
-    var postorder = Vec<usize>.new();
-    var stack_b = Vec<usize>.new();
-    var stack_si = Vec<usize>.new();
+    var postorder = Vec<usize>.with_capacity(nb);
+    var stack_b = Vec<usize>.with_capacity(nb);
+    var stack_si = Vec<usize>.with_capacity(nb);
     visited.set(0usize, true);
     stack_b.push(0usize);
     stack_si.push(0usize);
@@ -609,19 +950,14 @@ where
         }
     }
 
-    var rpo = Vec<usize>.new();
+    var rpo = Vec<usize>.with_capacity(postorder.len());
     for rev_pi in 0usize..postorder.len() {
         let b = postorder.get(postorder.len() - 1usize - rev_pi).unwrap();
         rpo_num.set(b, rpo.len());
         rpo.push(b);
     }
 
-    var idom = Vec<?usize>.new();
-    for _ in 0usize..nb {
-        idom.push(null);
-    }
     idom.set(0usize, 0usize);
-
     var changed = true;
     for _ in 0usize..(nb * 8usize + 8usize) {
         break while not changed;
@@ -664,27 +1000,30 @@ where
         }
     }
 
-    var dom_children = Vec<Vec<usize>>.new();
+    -- Flat linked-list child adjacency (push in RPO order so popping DFS visits children in RPO order!).
+    var child_head = Vec<u32>.with_capacity(nb);
     for _ in 0usize..nb {
-        dom_children.push(Vec<usize>.new());
+        child_head.push(0u32);
     }
+    var child_nodes = Vec<Tuple<usize, u32>>.with_capacity(rpo.len());
     for ri in 1usize..rpo.len() {
         let b = rpo.get(ri).unwrap();
         let parent = idom.get(b).unwrap().unwrap_or(0usize);
-        if dom_children.get_ref(parent) is ch? do {
-            ch.push(b);
-        }
+        let head = child_head.get(parent).unwrap();
+        child_nodes.push((b, head));
+        child_head.set(parent, child_nodes.len().as(u32));
     }
 
-    var dfs = Vec<usize>.new();
+    var dfs = Vec<usize>.with_capacity(nb);
     dfs.push(0usize);
     while not dfs.is_empty() {
         let b = dfs.pop().unwrap();
         preorder.push(b);
-        if dom_children.get_ref(b) is ch? do {
-            for rev_ci in 0usize..ch.len() {
-                dfs.push(ch.get(ch.len() - 1usize - rev_ci).unwrap());
-            }
+        var cur = child_head.get(b).unwrap();
+        while cur != 0u32 {
+            let (child, next) = child_nodes.get((cur - 1u32).as(usize)).unwrap();
+            dfs.push(child);
+            cur = next;
         }
     }
 
@@ -693,7 +1032,94 @@ where
             preorder.push(b);
         }
     }
-    preorder
+    DomTreeInfo { preorder: preorder, idom: idom, rpo_num: rpo_num }
+}
+
+-- Compute dominator-tree preorder traversal of blocks (Cooper-Harvey-Kennedy iterative idom).
+pub fn compute_dom_preorder(func: *MachFunc<.A = A, .allocator = alloc>) -> Vec<usize>
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    outcomes modify(func, .heap) and kill(.heap) and system(),
+{
+    compute_dom_tree(func).preorder
+}
+
+-- Sparse O(|live_out| + |insts|) update of a reusable `last_use` array pre-filled with `-1i32`.
+-- Tracks modified indices in `touched` so the next block resets only touched entries.
+pub fn reset_and_fill_block_last_use(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    live: *LivenessInfo,
+    bid: MachBlockId,
+    out: *Vec<i32>,
+    touched: *Vec<usize>,
+)
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(func, live, out, touched, .heap)
+            and kill(out.storage_view(), touched.storage_view(), .heap)
+            and system(),
+{
+    let vc = func.vreg_count();
+    if out.len() < vc {
+        out.reserve(vc - out.len());
+        while out.len() < vc {
+            out.push(-1i32);
+        }
+    }
+    for k in 0usize..touched.len() {
+        out.set(touched.get(k).unwrap(), -1i32);
+    }
+    touched.clear();
+
+    let bi = bid.index();
+    let n = func.block_inst_slice(bid).len();
+    let n_i32 = n.as(i32);
+
+    if bi + 1usize < live.live_out_offsets.len() {
+        let os = live.live_out_offsets.get(bi).unwrap();
+        let oe = live.live_out_offsets.get(bi + 1usize).unwrap();
+        for oi in os..oe {
+            let vi = live.live_out_vregs.get(oi).unwrap().as(usize);
+            if out.get(vi).unwrap() < 0i32 {
+                touched.push(vi);
+            }
+            out.set(vi, n_i32);
+        }
+    }
+    let succ_count = func.block_succ_slice(bid).len();
+    for si in 0usize..succ_count {
+        let args = func.block_edge_args_for_succ(bid, si);
+        for ai in 0usize..args.len() {
+            let vi = args[ai].*.index();
+            if out.get(vi).unwrap() < 0i32 {
+                touched.push(vi);
+            }
+            out.set(vi, n_i32);
+        }
+    }
+    for ii in 0usize..n {
+        let inst_id = func.block_inst_slice(bid)[ii].*;
+        let ops = func.inst_operands(inst_id);
+        let ii_i32 = ii.as(i32);
+        for oi in 0usize..ops.len() {
+            let op = ops[oi].*;
+            if op.is_use() {
+                if op.as_vreg() is uv? do {
+                    let vi = uv.index();
+                    let cur = out.get(vi).unwrap();
+                    if cur < ii_i32 {
+                        if cur < 0i32 {
+                            touched.push(vi);
+                        }
+                        out.set(vi, ii_i32);
+                    }
+                }
+            }
+        }
+    }
 }
 
 -- Fill a reusable `out` buffer with last-use instruction index for every VReg inside `bid`
@@ -712,31 +1138,33 @@ where
     let vc = func.vreg_count();
     let bi = bid.index();
     let n = func.block_inst_slice(bid).len();
+    let n_i32 = n.as(i32);
     out.clear();
-    for vi in 0usize..vc {
-        if live.is_live_out(bi, vi) {
-            out.push(n.as(i32));
-        } else {
-            out.push(-1i32);
-        }
+    out.reserve(vc);
+    for _ in 0usize..vc {
+        out.push(-1i32);
+    }
+    let outs = live.live_out_slice(bi);
+    for oi in 0usize..outs.len() {
+        out.set(outs[oi].*.as(usize), n_i32);
     }
     let succ_count = func.block_succ_slice(bid).len();
     for si in 0usize..succ_count {
-        let arg_count = func.block_edge_args_for_succ(bid, si).len();
-        for ai in 0usize..arg_count {
-            let vreg_idx = func.block_edge_args_for_succ(bid, si)[ai].*.index();
-            out.set(vreg_idx, n.as(i32));
+        let args = func.block_edge_args_for_succ(bid, si);
+        for ai in 0usize..args.len() {
+            out.set(args[ai].*.index(), n_i32);
         }
     }
     for ii in 0usize..n {
         let inst_id = func.block_inst_slice(bid)[ii].*;
-        let op_count = func.inst_operands(inst_id).len();
-        for oi in 0usize..op_count {
-            let op = func.inst_operands(inst_id)[oi].*;
+        let ops = func.inst_operands(inst_id);
+        let ii_i32 = ii.as(i32);
+        for oi in 0usize..ops.len() {
+            let op = ops[oi].*;
             if op.is_use() {
                 if op.as_vreg() is uv? do {
-                    if out.get(uv.index()).unwrap() < ii.as(i32) {
-                        out.set(uv.index(), ii.as(i32));
+                    if out.get(uv.index()).unwrap() < ii_i32 {
+                        out.set(uv.index(), ii_i32);
                     }
                 }
             }
@@ -781,6 +1209,7 @@ where
 pub struct VRegConstraint {
     pub fixed: ?PReg = null,
     pub spill_protected: bool = false,
+
     -- Never relax the ordinary masks. This second mask in the value's
     -- own bank excludes only the clobber of a single returning call.
     pub split_forbidden: u32 = 0u32,
@@ -812,7 +1241,9 @@ impl ConstraintLiveSet {
         let pos = self.positions.get(vi).unwrap();
         return while self.values.get(pos).unwrap_or(usize.MAX) != vi;
         let _ = self.values.swap_remove(pos);
-        if self.values.get(pos) is moved? do { self.positions.set(moved, pos); }
+        if self.values.get(pos) is moved? do {
+            self.positions.set(moved, pos);
+        }
     }
 }
 
@@ -848,11 +1279,15 @@ where
     for bi in 0usize..nb {
         let insts = func.block_inst_slice(MachBlockId.from_index(bi).unwrap());
         for ii in 0usize..insts.len() {
-            if func.inst_row(insts[ii].*).unwrap().flags.is_call { has_constraints = true; }
+            if func.inst_row(insts[ii].*).unwrap().flags.is_call {
+                has_constraints = true;
+            }
             let ops = func.inst_operands(insts[ii].*);
             for oi in 0usize..ops.len() {
                 let op = ops[oi].*;
-                if op.role == .clobber_preg { has_constraints = true; }
+                if op.role == .clobber_preg {
+                    has_constraints = true;
+                }
                 if op.role == .fixed_def or op.role == .fixed_use {
                     has_constraints = true;
                     if op.as_vreg() is fv? do {
@@ -860,8 +1295,12 @@ where
                             let bk = fp.bank_bits().as(usize);
                             let bit = 1u32.wrapping_shl(fp.hw_index().as(u32));
                             var rule = constraints.get(fv.index()).unwrap();
-                            if rule.fixed.is_none() { rule.fixed = fp; }
-                            if op.role == .fixed_use { rule.spill_protected = true; }
+                            if rule.fixed.is_none() {
+                                rule.fixed = fp;
+                            }
+                            if op.role == .fixed_use {
+                                rule.spill_protected = true;
+                            }
                             constraints.set(fv.index(), rule);
                             var fm = vreg_fixed_mask.get(fv.index()).unwrap();
                             fm[bk].* = builtin.math.bit_or(fm[bk].*, bit);
@@ -876,7 +1315,9 @@ where
                     if index < ops.len() {
                         if ops[index].*.as_vreg() is dv? do {
                             constraints[dv.index()].spill_protected.* = true;
-                            if op.as_vreg() is tv? do { ties.push((tv.index(), dv.index())); }
+                            if op.as_vreg() is tv? do {
+                                ties.push((tv.index(), dv.index()));
+                            }
                         }
                     }
                 }
@@ -885,16 +1326,16 @@ where
     }
 
     return (forbidden, constraints) while not has_constraints;
-    var live_after = ConstraintLiveSet {
-        positions: Vec<usize>.with_capacity(vc),
-        values: Vec<usize>.new(),
+    var live_after = ConstraintLiveSet { positions: Vec<usize>.with_capacity(vc), values: Vec<usize>.new() }
+    for _ in 0usize..vc {
+        live_after.positions.push(0usize);
     }
-    for _ in 0usize..vc { live_after.positions.push(0usize); }
     for bi in 0usize..nb {
         let bid = MachBlockId.from_index(bi).unwrap();
         live_after.values.clear();
-        for vi in 0usize..vc {
-            if live.is_live_out(bi, vi) { live_after.add(vi); }
+        let outs = live.live_out_slice(bi);
+        for oi in 0usize..outs.len() {
+            live_after.add(outs[oi].*.as(usize));
         }
         let succs = func.block_succ_slice(bid);
         for si in 0usize..succs.len() {
@@ -914,9 +1355,15 @@ where
             let call = split_calls and flags.is_call and not flags.is_terminator;
             let cost = if call {
                 let block = func.blocks.get(bi).unwrap();
-                if block.is_cold { 1u64 }
-                else { loop_depth_weight(block.loop_depth) * block.exec_weight.max(1u32).as(u64) }
-            } else { 0u64 }
+                if block.is_cold {
+                    1u64
+                } else {
+                    loop_depth_weight(block.loop_depth) * block.exec_weight.max(1u32).as(u64)
+                }
+            } else {
+                0u64
+            }
+
             -- Fixed inputs and results stay hard constraints. In
             -- particular a restore may never overwrite a call result.
             var hard = if call { Array<u32, 4usize>.from_repeat(0u32) } else { inst_kill_mask }
@@ -1003,7 +1450,8 @@ where
                                 continue while pv.index() == self_vi;
                                 if split_calls and func.vreg_classes[pv.index()].*.bank_index() == bk {
                                     let old = constraints[pv.index()].split_forbidden.*;
-                                    constraints[pv.index()].split_forbidden.* = builtin.math.bit_or(old, bit);
+                                    constraints[pv.index()].split_forbidden.* =
+                                        builtin.math.bit_or(old, bit);
                                 }
                                 var pfm = forbidden.get(pv.index()).unwrap();
                                 pfm[bk].* = builtin.math.bit_or(pfm[bk].*, bit);

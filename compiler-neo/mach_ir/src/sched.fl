@@ -4,7 +4,7 @@
     microarchitectural 64-cycle bitmask reservation-table Post-RA scheduler
     (with macro-fusion bundle protection & loop alignment hints).
 -}
-use ddg.{DepKind, MachDdg, apply_cc22_reductions, build_block_ddg, build_block_ddg_latencies}
+use ddg.{DepKind, LocalVRegMap, MachDdg, apply_cc22_reductions, build_block_ddg, build_block_ddg_latencies}
 use errors.SchedErr;
 use ids.{MachBlockId, MachInstId}
 use ir.{MachFunc, RegTargetConfig}
@@ -148,6 +148,28 @@ fn collect_macro_fuse_targets(ddg: *MachDdg, n: usize) -> Vec<?usize> {
     fuse_target
 }
 
+-- A block with at most one non-terminator instruction before trailing terminators
+-- has a unique topological schedule (no reordering is legal), so skip DDG construction.
+fn is_trivially_ordered_block(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    insts: Slice<MachInstId>,
+) -> bool where A :- Allocator, quote alloc: lift *A {
+    let n = insts.len();
+    return true while n <= 1usize;
+    var first_term = n;
+    for i in 0usize..n {
+        if func.inst_row(insts[i].*).unwrap().flags.is_terminator {
+            first_term = i;
+            break;
+        }
+    }
+    return false while first_term > 1usize;
+    for i in first_term..n {
+        return false while not func.inst_row(insts[i].*).unwrap().flags.is_terminator;
+    }
+    true
+}
+
 -- Register-pressure-aware Pre-RA list scheduler with CC '22 DDG reductions.
 pub fn schedule_pre_ra(
     func: *MachFunc<.A = A, .allocator = alloc>,
@@ -163,24 +185,48 @@ where
 {
     let insts = func.block_inst_slice(block);
     let n = insts.len();
+    if is_trivially_ordered_block(func, insts) {
+        var order = Vec<MachInstId>.with_capacity(n);
+        var makespan = 0u32;
+        for i in 0usize..n {
+            let iid = insts[i].*;
+            order.push(iid);
+            makespan += lat_of(func.inst_row(iid).unwrap().scheduling_key()).as(u32);
+        }
+        return PreRaSchedResult {
+            order: order,
+            perp: 0u32,
+            slil: 0u32,
+            makespan: makespan,
+            reductions_added: 0usize,
+        }
+    }
+
     var ddg = build_block_ddg(func, block, lat_of, .post_ra = false, .target = target)!;
     let reductions = apply_cc22_reductions(ddg.ref, func, block)!;
 
-    let vcount = func.vreg_count();
-    var rem_uses = Vec<u32>.new();
-    var def_step = Vec<?u32>.new();
-    for _ in 0usize..vcount {
-        rem_uses.push(0u32);
-        def_step.push(null);
-    }
+    -- Map only VRegs referenced in `block` to dense local IDs 0..local_vc (O(n) instead of O(vcount)!).
+    var local_id = LocalVRegMap.with_hint(n * 2usize);
+    var rem_uses = Vec<u32>.with_capacity(n * 2usize);
+    var def_step = Vec<?u32>.with_capacity(n * 2usize);
 
     for i in 0usize..n {
         let ops = func.inst_operands(insts[i].*);
         for k in 0usize..ops.len() {
             let op = ops[k].*;
-            if op.is_use() {
-                if op.as_vreg() is v? do {
-                    rem_uses.set(v.index(), rem_uses.get(v.index()).unwrap() + 1u32);
+            if op.as_vreg() is v? do {
+                let raw = v.raw_u32();
+                let idx = if local_id.get(raw) is lid? do {
+                    lid.as(usize)
+                } else {
+                    let nid = rem_uses.len();
+                    local_id.set(raw, nid.as(u16));
+                    rem_uses.push(0u32);
+                    def_step.push(null);
+                    nid
+                }
+                if op.is_use() {
+                    rem_uses.set(idx, rem_uses.get(idx).unwrap() + 1u32);
                 }
             }
         }
@@ -265,7 +311,8 @@ where
                                     }
                                 }
                             }
-                            if rem_uses.get(v.index()).unwrap() <= occ {
+                            let lid = local_id.get(v.raw_u32()).unwrap().as(usize);
+                            if rem_uses.get(lid).unwrap() <= occ {
                                 delta_p -= 1i64;
                             }
                         }
@@ -314,16 +361,17 @@ where
             let op = ops[k].*;
             if op.is_use() {
                 if op.as_vreg() is v? do {
-                    let rem = rem_uses.get(v.index()).unwrap();
+                    let lid = local_id.get(v.raw_u32()).unwrap().as(usize);
+                    let rem = rem_uses.get(lid).unwrap();
                     if rem > 0u32 {
                         let next_rem = rem - 1u32;
-                        rem_uses.set(v.index(), next_rem);
+                        rem_uses.set(lid, next_rem);
                         if next_rem == 0u32 {
                             let bank = op.reg_class.bank_index();
                             if live_cnt[bank].* > 0usize {
                                 live_cnt[bank].* -= 1usize;
                             }
-                            if def_step.get(v.index()).unwrap() is ds? do {
+                            if def_step.get(lid).unwrap() is ds? do {
                                 slil += step.as(u32) - ds;
                             }
                         }
@@ -335,8 +383,9 @@ where
             let op = ops[k].*;
             if op.is_def() {
                 if op.as_vreg() is v? do {
-                    def_step.set(v.index(), step.as(u32));
-                    if rem_uses.get(v.index()).unwrap() > 0u32 {
+                    let lid = local_id.get(v.raw_u32()).unwrap().as(usize);
+                    def_step.set(lid, step.as(u32));
+                    if rem_uses.get(lid).unwrap() > 0u32 {
                         let bank = op.reg_class.bank_index();
                         live_cnt[bank].* += 1usize;
                         let lim = target.allocable_count(bank);
@@ -381,6 +430,7 @@ fn block_has_edits(
     func: *MachFunc<.A = A, .allocator = alloc>,
     block: MachBlockId,
 ) -> bool where A :- Allocator, quote alloc: lift *A {
+    return false while func.edits.is_empty();
     for i in 0usize..func.edits.len() {
         return true while func.edits.get(i).unwrap().block == block;
     }
@@ -389,8 +439,8 @@ fn block_has_edits(
 
 -- Post-RA microarchitectural reservation-table scheduler preserving macro-fusion bundles.
 -- When `func.edits` already contains per-instruction spill/reload `EditMove`s for `block`,
--- preserves original instruction order so `EditMove.pos_in_block` indices remain exact while
--- still computing makespan, macro-fusion count, and DSB/LSD loop alignment metadata.
+-- or when the block has at most one non-terminator instruction, preserves original order
+-- with zero DDG allocation while computing makespan, macro-fusion count, and alignment hints.
 pub fn schedule_post_ra(
     func: *MachFunc<.A = A, .allocator = alloc>,
     block: MachBlockId,
@@ -408,7 +458,7 @@ where
     let blk = func.blocks.get(block.index()).unwrap();
     let align_bytes = if blk.is_loop_header { profile.loop_align_bytes() } else { 1u8 }
 
-    if block_has_edits(func, block) {
+    if block_has_edits(func, block) or is_trivially_ordered_block(func, insts) {
         var preserved = Vec<MachInstId>.new();
         var makespan = 0u32;
         var fused_pairs = 0u32;

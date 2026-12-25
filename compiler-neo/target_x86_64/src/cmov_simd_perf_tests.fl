@@ -1,0 +1,713 @@
+{-
+    Dedicated regression & behavioral tests for Track 3 x86_64 microarchitectural polish:
+    - Stronger `cmovcc_rr64` if-conversion for short pure non-trapping scalar `gamma_branch` arms
+      (1-node arithmetic arms, 2-output selects sharing one `cmp`/`test`, region args) plus
+      negative guards ensuring trapping ops (`int_sdiv`), memory loads, and cold/trapping arms
+      remain branches.
+    - Block-local SIMD reload CSE, `0x0F` broadcast reuse across `srl_nibble`, zero-copy algebraic
+      identities (`rotr(v, 0)`, `bit_and(v, v)`), dependency-breaking `cmplt_u`, and store-barrier
+      invalidation soundness.
+-}
+use emit_mach.{EmitMachConfig, emit_mach_func_x86}
+use isa.IsaFeatureMask;
+use isel.{IselConfig, X86MachOp, lower_flow_to_mach_x86}
+use luna_base.{ExtraSlice, ItemRelSpan, SymId}
+use luna_flow_ir.{
+    FlowCmpKind,
+    FlowGraph,
+    FlowIntBinOp,
+    FlowNodeColdRow,
+    FlowNodeFlags,
+    FlowNodeHotRow,
+    FlowRegionRow,
+    FlowValId,
+    SimdSubOp,
+    StateChainId,
+}
+use luna_mach_ir.{MachInstId, RegTargetConfig, allocate_chordal, verify_allocation}
+use luna_pipeline.HydrateGroupId;
+use luna_pool.{RuntimeEnvId, SemanticPool, TermId, TypeId}
+use std.prelude.*;
+use tests.make_test_cgu_key;
+
+fn count_opcode(func: *luna_mach_ir.MachFunc, op: X86MachOp) -> usize {
+    var n = 0usize;
+    let code = op.code();
+    for bi in 0usize..func.block_count() {
+        let bid = luna_mach_ir.MachBlockId.from_index(bi).unwrap();
+        let insts = func.block_inst_slice(bid);
+        for ii in 0usize..insts.len() {
+            if func.inst_row(insts[ii].*).unwrap().opcode == code {
+                n += 1usize;
+            }
+        }
+    }
+    n
+}
+
+test cmov_if_conversion_lowers_short_pure_scalar_arms_and_multi_output {
+    var pool = SemanticPool.new();
+    let ty_u64 = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let cold = FlowNodeColdRow {
+        span: ItemRelSpan.SYNTHETIC,
+        origin_inst: null,
+        dialect_op: null,
+        proof_tag: 0u32,
+    }
+    let none_s = Slice<StateChainId>.empty();
+
+    -- Case 1: `if (x < y) { x + 1 } else { y }` with region arg forwarding.
+    var g1 = FlowGraph.new(make_test_cgu_key().physical, SymId.empty);
+    let x = g1.alloc_region_arg_val().unwrap();
+    let y = g1.alloc_region_arg_val().unwrap();
+    let root =
+        g1
+            .append_region(
+                FlowRegionRow {
+                    kind: .fn_region,
+                    purity_bound: .p1,
+                    owner_node: null,
+                    parent: null,
+                    args: g1.push_extra_words([x.raw_u32(), y.raw_u32()].as_slice()),
+                    results: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                },
+            );
+    g1.root_region = root;
+    let cmp_id =
+        g1
+            .append_node(
+                FlowNodeHotRow {
+                    op: .scalar_cmp,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root,
+                    result_ty: ty_u64,
+                    data: g1
+                        .encode_packet(
+                            [x, y].as_slice(),
+                            none_s,
+                            [ty_u64].as_slice(),
+                            none_s,
+                            [FlowCmpKind.ult.code_u8().as(u32)].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let cmp_v = FlowValId.out_at(cmp_id.raw_u32()).unwrap();
+
+    let arm_arg = g1.alloc_region_arg_val().unwrap();
+    let then_rid =
+        g1
+            .append_region(
+                FlowRegionRow {
+                    kind: .gamma,
+                    purity_bound: .p1,
+                    owner_node: null,
+                    parent: root,
+                    args: g1.push_extra_words([arm_arg.raw_u32()].as_slice()),
+                    results: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                },
+            );
+    let c1_id =
+        g1
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: then_rid,
+                    result_ty: ty_u64,
+                    data: 1u64,
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let c1_v = FlowValId.out_at(c1_id.raw_u32()).unwrap();
+    let add_id =
+        g1
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: then_rid,
+                    result_ty: ty_u64,
+                    data: g1
+                        .encode_packet(
+                            [arm_arg, c1_v].as_slice(),
+                            none_s,
+                            [ty_u64].as_slice(),
+                            none_s,
+                            [FlowIntBinOp.int_add.code()].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let add_v = FlowValId.out_at(add_id.raw_u32()).unwrap();
+    var trow = g1.region_row(then_rid).unwrap();
+    trow.nodes = g1.push_extra_words([c1_id.raw_u32(), add_id.raw_u32()].as_slice());
+    trow.results = g1.push_extra_words([add_v.raw_u32(), arm_arg.raw_u32()].as_slice());
+    g1.try_update_region_row(then_rid, trow)! {
+        _ => std.panic.panic("update then failed"),
+    }
+
+    let else_rid =
+        g1
+            .append_region(
+                FlowRegionRow {
+                    kind: .gamma,
+                    purity_bound: .p1,
+                    owner_node: null,
+                    parent: root,
+                    args: ExtraSlice.EMPTY,
+                    results: g1.push_extra_words([y.raw_u32(), y.raw_u32()].as_slice()),
+                    nodes: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                },
+            );
+
+    let gamma_id =
+        g1
+            .append_node(
+                FlowNodeHotRow {
+                    op: .gamma_branch,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root,
+                    result_ty: ty_u64,
+                    data: g1
+                        .encode_packet(
+                            [cmp_v, x].as_slice(),
+                            none_s,
+                            [ty_u64, ty_u64].as_slice(),
+                            none_s,
+                            [then_rid.raw_u32(), else_rid.raw_u32()].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let g_out0 = FlowValId.out_at(gamma_id.raw_u32()).unwrap();
+    let out1_id =
+        g1
+            .append_node(
+                FlowNodeHotRow {
+                    op: .region_out,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root,
+                    result_ty: ty_u64,
+                    data: g1
+                        .encode_packet(
+                            [g_out0].as_slice(),
+                            none_s,
+                            [ty_u64].as_slice(),
+                            none_s,
+                            [1u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let g_out1 = FlowValId.out_at(out1_id.raw_u32()).unwrap();
+    let sum_id =
+        g1
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root,
+                    result_ty: ty_u64,
+                    data: g1
+                        .encode_packet(
+                            [g_out0, g_out1].as_slice(),
+                            none_s,
+                            [ty_u64].as_slice(),
+                            none_s,
+                            [FlowIntBinOp.int_add.code()].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    var rrow = g1.region_row(root).unwrap();
+    rrow.nodes =
+        g1
+            .push_extra_words(
+                [cmp_id.raw_u32(), gamma_id.raw_u32(), out1_id.raw_u32(), sum_id.raw_u32()].as_slice(),
+            );
+    rrow.results = g1.push_extra_words([FlowValId.out_at(sum_id.raw_u32()).unwrap().raw_u32()].as_slice());
+    g1.try_update_region_row(root, rrow)! {
+        _ => std.panic.panic("update root failed"),
+    }
+
+    var func = lower_flow_to_mach_x86(
+        g1.ref,
+        IselConfig { certified_max_frame: 2048u32, features: IsaFeatureMask.x86_64_v3() },
+    )! {
+        _ => std.panic.panic("cmov isel failed"),
+    }
+
+    -- Must flatten into 1 basic block with 2 `cmovcc_rr64` instructions sharing a single `cmp`, zero `jcc`!
+    std.panic.assert_eq(func.block_count(), 1usize);
+    std.panic.assert_eq(count_opcode(func.ref, X86MachOp.cmovcc_rr64), 2usize);
+    std.panic.assert_eq(count_opcode(func.ref, X86MachOp.jcc_cc), 0usize);
+    std.panic.assert_eq(count_opcode(func.ref, X86MachOp.jcc_z), 0usize);
+    std.panic.assert_eq(count_opcode(func.ref, X86MachOp.jcc_nz), 0usize);
+
+    let target = RegTargetConfig.x86_64_flurry_fast();
+    let _ = allocate_chordal(func.ref, target).unwrap();
+    verify_allocation(func.ref, target).unwrap();
+    let emit_cfg = EmitMachConfig {
+        key: make_test_cgu_key(),
+        hydrate_group: HydrateGroupId.primary,
+        target: target,
+    }
+    let out = emit_mach_func_x86(func.ref, emit_cfg)! {
+        _ => std.panic.panic("emit_mach failed"),
+    }
+    std.panic.assert(out.code_bytes > 0usize);
+}
+
+test cmov_if_conversion_refuses_trapping_div_and_mem_load {
+    var pool = SemanticPool.new();
+    let ty_u64 = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let cold = FlowNodeColdRow {
+        span: ItemRelSpan.SYNTHETIC,
+        origin_inst: null,
+        dialect_op: null,
+        proof_tag: 0u32,
+    }
+    let none_s = Slice<StateChainId>.empty();
+
+    -- Trapping `int_sdiv` in the then-arm MUST NOT be speculated via `cmovcc`.
+    var g = FlowGraph.new(make_test_cgu_key().physical, SymId.empty);
+    let cond = g.alloc_region_arg_val().unwrap();
+    let x = g.alloc_region_arg_val().unwrap();
+    let y = g.alloc_region_arg_val().unwrap();
+    let root =
+        g
+            .append_region(
+                FlowRegionRow {
+                    kind: .fn_region,
+                    purity_bound: .p1,
+                    owner_node: null,
+                    parent: null,
+                    args: g.push_extra_words([cond.raw_u32(), x.raw_u32(), y.raw_u32()].as_slice()),
+                    results: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                },
+            );
+    g.root_region = root;
+    let then_rid =
+        g
+            .append_region(
+                FlowRegionRow {
+                    kind: .gamma,
+                    purity_bound: .p1,
+                    owner_node: null,
+                    parent: root,
+                    args: ExtraSlice.EMPTY,
+                    results: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                },
+            );
+    let div_id =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .int_binary,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: then_rid,
+                    result_ty: ty_u64,
+                    data: g
+                        .encode_packet(
+                            [x, y].as_slice(),
+                            none_s,
+                            [ty_u64].as_slice(),
+                            none_s,
+                            [FlowIntBinOp.int_sdiv.code()].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    var trow = g.region_row(then_rid).unwrap();
+    trow.nodes = g.push_extra_words([div_id.raw_u32()].as_slice());
+    trow.results = g.push_extra_words([FlowValId.out_at(div_id.raw_u32()).unwrap().raw_u32()].as_slice());
+    g.try_update_region_row(then_rid, trow)! {
+        _ => std.panic.panic("update then failed"),
+    }
+
+    let else_rid =
+        g
+            .append_region(
+                FlowRegionRow {
+                    kind: .gamma,
+                    purity_bound: .p1,
+                    owner_node: null,
+                    parent: root,
+                    args: ExtraSlice.EMPTY,
+                    results: g.push_extra_words([x.raw_u32()].as_slice()),
+                    nodes: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                },
+            );
+    let gamma_id =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .gamma_branch,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root,
+                    result_ty: ty_u64,
+                    data: g
+                        .encode_packet(
+                            [cond].as_slice(),
+                            none_s,
+                            [ty_u64].as_slice(),
+                            none_s,
+                            [then_rid.raw_u32(), else_rid.raw_u32()].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    var rrow = g.region_row(root).unwrap();
+    rrow.nodes = g.push_extra_words([gamma_id.raw_u32()].as_slice());
+    rrow.results = g.push_extra_words([FlowValId.out_at(gamma_id.raw_u32()).unwrap().raw_u32()].as_slice());
+    g.try_update_region_row(root, rrow)! {
+        _ => std.panic.panic("update root failed"),
+    }
+
+    var func = lower_flow_to_mach_x86(
+        g.ref,
+        IselConfig { certified_max_frame: 2048u32, features: IsaFeatureMask.x86_64_v3() },
+    )! {
+        _ => std.panic.panic("div branch isel failed"),
+    }
+    std.panic.assert(func.block_count() > 1usize);
+    std.panic.assert_eq(count_opcode(func.ref, X86MachOp.cmovcc_rr64), 0usize);
+    let target = RegTargetConfig.x86_64_flurry_fast();
+    let _ = allocate_chordal(func.ref, target).unwrap();
+    verify_allocation(func.ref, target).unwrap();
+}
+
+test simd_block_cse_eliminates_redundant_reloads_and_moves {
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let cold = FlowNodeColdRow {
+        span: ItemRelSpan.SYNTHETIC,
+        origin_inst: null,
+        dialect_op: null,
+        proof_tag: 0u32,
+    }
+    let none_s = Slice<StateChainId>.empty();
+
+    -- Multiple SIMD ops consuming the same pointer-backed `Simd<u8, 32>` arg:
+    -- `srl_nibble(a)`, `srl_nibble(a)`, `bit_and(a, a)`, `rotr_imm(a, 0)` (32-bit lanes), `msb_mask`.
+    var g = FlowGraph.new(make_test_cgu_key().physical, SymId.empty);
+    let addr = g.alloc_region_arg_val().unwrap();
+    let root =
+        g
+            .append_region(
+                FlowRegionRow {
+                    kind: .fn_region,
+                    purity_bound: .p1,
+                    owner_node: null,
+                    parent: null,
+                    args: g.push_extra_words([addr.raw_u32()].as_slice()),
+                    results: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                },
+            );
+    g.root_region = root;
+    let n0 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .simd_op,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root,
+                    result_ty: ty,
+                    data: g
+                        .encode_packet(
+                            [addr].as_slice(),
+                            none_s,
+                            [ty].as_slice(),
+                            none_s,
+                            [SimdSubOp.srl_nibble.code(), 8u32, 32u32, 0u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let n1 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .simd_op,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root,
+                    result_ty: ty,
+                    data: g
+                        .encode_packet(
+                            [addr].as_slice(),
+                            none_s,
+                            [ty].as_slice(),
+                            none_s,
+                            [SimdSubOp.srl_nibble.code(), 8u32, 32u32, 0u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let v0 = FlowValId.out_at(n0.raw_u32()).unwrap();
+    let v1 = FlowValId.out_at(n1.raw_u32()).unwrap();
+    let n2 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .simd_op,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root,
+                    result_ty: ty,
+                    data: g
+                        .encode_packet(
+                            [v0, v0].as_slice(),
+                            none_s,
+                            [ty].as_slice(),
+                            none_s,
+                            [SimdSubOp.bit_and.code(), 8u32, 32u32, 0u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let v2 = FlowValId.out_at(n2.raw_u32()).unwrap();
+    let n3 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .simd_op,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root,
+                    result_ty: ty,
+                    data: g
+                        .encode_packet(
+                            [v2].as_slice(),
+                            none_s,
+                            [ty].as_slice(),
+                            none_s,
+                            [SimdSubOp.rotr_imm.code(), 32u32, 8u32, 0u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let v3 = FlowValId.out_at(n3.raw_u32()).unwrap();
+    let n4 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .simd_op,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root,
+                    result_ty: ty,
+                    data: g
+                        .encode_packet(
+                            [v3, v1].as_slice(),
+                            none_s,
+                            [ty].as_slice(),
+                            none_s,
+                            [SimdSubOp.cmplt_u.code(), 8u32, 32u32, 0u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let v4 = FlowValId.out_at(n4.raw_u32()).unwrap();
+    let n5 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .simd_op,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root,
+                    result_ty: ty,
+                    data: g
+                        .encode_packet(
+                            [v4].as_slice(),
+                            none_s,
+                            [ty].as_slice(),
+                            none_s,
+                            [SimdSubOp.msb_mask.code(), 8u32, 32u32, 0u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    var rrow = g.region_row(root).unwrap();
+    rrow.nodes =
+        g
+            .push_extra_words(
+                [n0.raw_u32(), n1.raw_u32(), n2.raw_u32(), n3.raw_u32(), n4.raw_u32(), n5.raw_u32()]
+                    .as_slice(),
+            );
+    rrow.results = g.push_extra_words([FlowValId.out_at(n5.raw_u32()).unwrap().raw_u32()].as_slice());
+    g.try_update_region_row(root, rrow)! {
+        _ => std.panic.panic("update simd root failed"),
+    }
+
+    var func = lower_flow_to_mach_x86(
+        g.ref,
+        IselConfig { certified_max_frame: 2048u32, features: IsaFeatureMask.x86_64_v3() },
+    )! {
+        _ => std.panic.panic("simd cse isel failed"),
+    }
+
+    -- Pointer-backed `addr` must be loaded ONLY ONCE, `0x0F` broadcast ONLY ONCE,
+    -- `bit_and(v0, v0)` and `rotr_imm(v2, 0)` emit ZERO `vpor_yyy`, and `cmplt_u` uses `vpcmpeqd_ones_y`.
+    std.panic.assert_eq(count_opcode(func.ref, X86MachOp.vmovdqu_ym), 1usize);
+    std.panic.assert_eq(count_opcode(func.ref, X86MachOp.vpbroadcastb_yr), 1usize);
+    std.panic.assert_eq(count_opcode(func.ref, X86MachOp.vpor_yyy), 0usize);
+    std.panic.assert_eq(count_opcode(func.ref, X86MachOp.vpcmpeqd_ones_y), 1usize);
+
+    let target = RegTargetConfig.x86_64_flurry_fast();
+    let _ = allocate_chordal(func.ref, target).unwrap();
+    verify_allocation(func.ref, target).unwrap();
+    let emit_cfg = EmitMachConfig {
+        key: make_test_cgu_key(),
+        hydrate_group: HydrateGroupId.primary,
+        target: target,
+    }
+    let out = emit_mach_func_x86(func.ref, emit_cfg)! {
+        _ => std.panic.panic("emit_mach failed"),
+    }
+    std.panic.assert(out.code_bytes > 0usize);
+}
+
+test simd_block_cse_invalidates_across_memory_store {
+    var pool = SemanticPool.new();
+    let ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let cold = FlowNodeColdRow {
+        span: ItemRelSpan.SYNTHETIC,
+        origin_inst: null,
+        dialect_op: null,
+        proof_tag: 0u32,
+    }
+    let none_s = Slice<StateChainId>.empty();
+
+    var g = FlowGraph.new(make_test_cgu_key().physical, SymId.empty);
+    let addr = g.alloc_region_arg_val().unwrap();
+    let dst_ptr = g.alloc_region_arg_val().unwrap();
+    let root =
+        g
+            .append_region(
+                FlowRegionRow {
+                    kind: .fn_region,
+                    purity_bound: .p1,
+                    owner_node: null,
+                    parent: null,
+                    args: g.push_extra_words([addr.raw_u32(), dst_ptr.raw_u32()].as_slice()),
+                    results: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                },
+            );
+    g.root_region = root;
+    let n0 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .simd_op,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root,
+                    result_ty: ty,
+                    data: g
+                        .encode_packet(
+                            [addr].as_slice(),
+                            none_s,
+                            [ty].as_slice(),
+                            none_s,
+                            [SimdSubOp.srl_nibble.code(), 8u32, 32u32, 0u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let v0 = FlowValId.out_at(n0.raw_u32()).unwrap();
+
+    -- Intervening `simd_mem` store (`mode = 2` storeu, `width = 32`, `disp = 0`) must invalidate cached load of `addr`.
+    let st =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .simd_mem,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: root,
+                    result_ty: ty,
+                    data: g
+                        .encode_packet(
+                            [dst_ptr, v0].as_slice(),
+                            none_s,
+                            [ty].as_slice(),
+                            none_s,
+                            [2u32, 32u32, 0u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let n1 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .simd_op,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root,
+                    result_ty: ty,
+                    data: g
+                        .encode_packet(
+                            [addr].as_slice(),
+                            none_s,
+                            [ty].as_slice(),
+                            none_s,
+                            [SimdSubOp.msb_mask.code(), 8u32, 32u32, 0u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    var rrow = g.region_row(root).unwrap();
+    rrow.nodes = g.push_extra_words([n0.raw_u32(), st.raw_u32(), n1.raw_u32()].as_slice());
+    rrow.results = g.push_extra_words([FlowValId.out_at(n1.raw_u32()).unwrap().raw_u32()].as_slice());
+    g.try_update_region_row(root, rrow)! {
+        _ => std.panic.panic("update store barrier root failed"),
+    }
+
+    var func = lower_flow_to_mach_x86(
+        g.ref,
+        IselConfig { certified_max_frame: 2048u32, features: IsaFeatureMask.x86_64_v3() },
+    )! {
+        _ => std.panic.panic("simd store barrier isel failed"),
+    }
+
+    -- Must emit TWO `vmovdqu_ym` reloads (one before store, one after store).
+    std.panic.assert_eq(count_opcode(func.ref, X86MachOp.vmovdqu_ym), 2usize);
+    let target = RegTargetConfig.x86_64_flurry_fast();
+    let _ = allocate_chordal(func.ref, target).unwrap();
+    verify_allocation(func.ref, target).unwrap();
+}

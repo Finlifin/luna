@@ -130,7 +130,7 @@ where
 
     -- Every referenced VReg (block params, edge args, and live block instructions) must have an assigned PhysLoc.
     let vcount = func.vreg_count();
-    var vreg_referenced = Vec<bool>.new();
+    var vreg_referenced = Vec<bool>.with_capacity(vcount);
     for _ in 0usize..vcount {
         vreg_referenced.push(false);
     }
@@ -175,8 +175,44 @@ where
         }
     }
 
+    -- Index edge copies by `from_block` in O(B + C) to avoid O(E * C) scans in the fixpoint loop.
+    var ec_offsets = Vec<usize>.new();
+    var ec_indices = Vec<usize>.new();
+    let n_ec = func.edge_copies.len();
+    if n_ec > 0usize {
+        ec_offsets.reserve(n_blocks + 1usize);
+        for _ in 0usize..(n_blocks + 1usize) {
+            ec_offsets.push(0usize);
+        }
+        for eci in 0usize..n_ec {
+            let fb = func.edge_copies.get(eci).unwrap().from_block.index();
+            if fb < n_blocks {
+                ec_offsets.set(fb + 1usize, ec_offsets.get(fb + 1usize).unwrap() + 1usize);
+            }
+        }
+        for bi in 1usize..(n_blocks + 1usize) {
+            ec_offsets.set(bi, ec_offsets.get(bi - 1usize).unwrap() + ec_offsets.get(bi).unwrap());
+        }
+        ec_indices.reserve(n_ec);
+        for _ in 0usize..n_ec {
+            ec_indices.push(0usize);
+        }
+        var ec_cursor = Vec<usize>.with_capacity(n_blocks);
+        for bi in 0usize..n_blocks {
+            ec_cursor.push(ec_offsets.get(bi).unwrap());
+        }
+        for eci in 0usize..n_ec {
+            let fb = func.edge_copies.get(eci).unwrap().from_block.index();
+            if fb < n_blocks {
+                let pos = ec_cursor.get(fb).unwrap();
+                ec_indices.set(pos, eci);
+                ec_cursor.set(fb, pos + 1usize);
+            }
+        }
+    }
+
     -- Flat [n_blocks * total_locs] block-entry abstract state table.
-    var entry_states = Vec<SymVal>.new();
+    var entry_states = Vec<SymVal>.with_capacity(n_blocks * total_locs);
     for _ in 0usize..(n_blocks * total_locs) {
         entry_states.push(.unvisited);
     }
@@ -207,18 +243,17 @@ where
         }
     }
 
-    var worklist = Vec<usize>.new();
-    var in_queue = Vec<bool>.new();
+    var worklist = Vec<usize>.with_capacity(n_blocks);
+    var in_queue = Vec<bool>.with_capacity(n_blocks);
     for bi in 0usize..n_blocks {
         in_queue.push(bi == 0usize);
     }
     worklist.push(0usize);
 
-    var cur_state = Vec<SymVal>.new();
+    var cur_state = Vec<SymVal>.with_capacity(total_locs);
     var edge_state = Vec<SymVal>.new();
     for _ in 0usize..total_locs {
         cur_state.push(.unvisited);
-        edge_state.push(.unvisited);
     }
     var renamed_locs = Vec<Tuple<usize, VReg>>.new();
 
@@ -410,18 +445,48 @@ where
 
         -- Step 7: transition across each outgoing CFG edge, executing EdgeCopy moves and phi bindings.
         let succs = func.block_succ_slice(bid);
+        let ec_start = if n_ec > 0usize { ec_offsets.get(bi).unwrap() } else { 0usize }
+        let ec_end = if n_ec > 0usize { ec_offsets.get(bi + 1usize).unwrap() } else { 0usize }
         for si in 0usize..succs.len() {
             let succ_id = succs[si].*;
             let succ_i = succ_id.index();
+            let succ_params = func.block_param_slice(succ_id);
 
-            for li in 0usize..total_locs {
-                edge_state.set(li, cur_state.get(li).unwrap());
+            -- Fast path: when there are no edge copies for this block and no successor params,
+            -- meet directly from `cur_state` into `entry_states[succ_base]` without copying `edge_state`.
+            if ec_start == ec_end and succ_params.is_empty() {
+                let succ_base = succ_i * total_locs;
+                var changed = false;
+                for li in 0usize..total_locs {
+                    let old = entry_states.get(succ_base + li).unwrap();
+                    let next = old.meet(cur_state.get(li).unwrap());
+                    if next != old {
+                        entry_states.set(succ_base + li, next);
+                        changed = true;
+                    }
+                }
+                if changed and not in_queue.get(succ_i).unwrap() {
+                    in_queue.set(succ_i, true);
+                    worklist.push(succ_i);
+                }
+                continue;
             }
 
-            -- Execute explicit parallel copy sequence recorded for this edge.
-            for eci in 0usize..func.edge_copies.len() {
-                let ec = func.edge_copies.get(eci).unwrap();
-                if ec.from_block == bid and ec.to_block == succ_id {
+            if edge_state.is_empty() {
+                edge_state.reserve(total_locs);
+                for li in 0usize..total_locs {
+                    edge_state.push(cur_state.get(li).unwrap());
+                }
+            } else {
+                for li in 0usize..total_locs {
+                    edge_state.set(li, cur_state.get(li).unwrap());
+                }
+            }
+
+            -- Execute explicit parallel copy sequence recorded for this edge via indexed lookup.
+            for k in ec_start..ec_end {
+                let ec = func.edge_copies.get(ec_indices.get(k).unwrap()).unwrap();
+                if ec.to_block == succ_id {
                     let ed = EditMove {
                         block: bid,
                         pos_in_block: 0u32,
@@ -435,7 +500,6 @@ where
             }
 
             -- Verify every successor block parameter received the exact edge argument VReg.
-            let succ_params = func.block_param_slice(succ_id);
             let args = func.block_edge_args_for_succ(bid, si);
             if args.len() < succ_params.len() {
                 let missing_v = succ_params[args.len()].*;
@@ -462,11 +526,13 @@ where
                         }
                     }
                     let obs = edge_state.get(li).unwrap();
+
                     -- Check the final symbolic value, including a possible
                     -- scratch transfer and any subsequent overwrites.
                     let satisfied_by_remat = if arg_loc.remat_token() is token? do {
                         obs == .remat_const(token)
-                            and func.vreg_remat_const.get(arg_v.index()).unwrap_or(null).unwrap_or(u32.MAX) == token
+                            and func.vreg_remat_const.get(arg_v.index()).unwrap_or(null).unwrap_or(u32.MAX)
+                                == token
                     } else {
                         false
                     }

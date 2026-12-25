@@ -9,7 +9,12 @@ use errors.{MachErr, RegAllocErr}
 use frame.{FrameLayout, compute_frame_layout}
 use ids.{MachBlockId, MachInstId, PReg, PhysLoc, VReg}
 use ir.{MachFunc, RegTargetConfig}
-use ra_chordal.{LivenessInfo, compute_inst_clobber_mask, compute_liveness_and_next_use, compute_vreg_affinities}
+use ra_chordal.{
+    LivenessInfo,
+    compute_inst_clobber_mask,
+    compute_liveness_and_next_use,
+    compute_vreg_affinities,
+}
 use sched.{MicroArchProfile, SchedInstDesc, X64ReservationTable}
 use std.mem.Allocator;
 use std.prelude.*;
@@ -71,6 +76,7 @@ fn prioritize(candidates: *Vec<Candidate>, ddg: *MachDdg) {
         }
         candidates.set(i, item);
     }
+
     -- Blocks are bounded and usually short. Preserve source order for ties.
     for k in 1usize..candidates.len() {
         let item = candidates.get(k).unwrap();
@@ -93,6 +99,7 @@ struct SearchState {
     best_order: Vec<usize>,
     best_vreg_reg: Vec<?PReg>,
     candidates: Vec<Candidate>,
+
     -- Recursive branches share the buffers and restore each suffix on
     -- backtracking, including when the search runs out of fuel.
     saved_uses: Vec<Tuple<usize, u32>>,
@@ -332,6 +339,7 @@ fn search_joint(
 
         if feasible {
             cur_order.push(u);
+
             -- A scheduled node has no remaining predecessors. Mark it
             -- unavailable until this branch has been unwound.
             rem_in.set(u, u16.MAX);
@@ -450,12 +458,15 @@ where
         let op = func.inst_row(insts[i].*).unwrap().scheduling_key();
         let d = desc_of(op);
         lats.push(d.latency.as(u16));
-        candidates.push(Candidate {
-            local: i,
-            desc: d,
-            clobbers: compute_inst_clobber_mask(func, insts[i].*, target),
-            tail_cycles: d.latency.as(u32),
-        });
+        candidates
+            .push(
+                Candidate {
+                    local: i,
+                    desc: d,
+                    clobbers: compute_inst_clobber_mask(func, insts[i].*, target),
+                    tail_cycles: d.latency.as(u32),
+                },
+            );
     }
     let ddg = build_block_ddg_latencies(func, block, lats.as_slice(), .post_ra = false, .target = target)! {
         _ => return .fallback,
@@ -463,24 +474,38 @@ where
     let vc = func.vreg_count();
     let bi = block.index();
 
-    var cur_vreg_reg = Vec<?PReg>.new();
-    var rem_uses = Vec<u32>.new();
+    var cur_vreg_reg = Vec<?PReg>.with_capacity(vc);
+    var rem_uses = Vec<u32>.with_capacity(vc);
     for vi in 0usize..vc {
         let v = VReg.from_index(vi).unwrap();
         var existing: ?PReg = null;
         if func.assigned_loc(v) is loc? do {
             if loc.as_reg() is pr? do {
                 existing = pr;
-            } else {
-                -- If a live-in or live-out VReg of `block` is already spilled (`.stack`) or
-                -- rematerialized (`.remat`), immediately fall back without overwriting it!
-                return .fallback while live.is_live_in(bi, vi) or live.is_live_out(bi, vi);
             }
         }
         cur_vreg_reg.push(existing);
+        rem_uses.push(0u32);
+    }
 
-        -- Reserve a sentinel external use for every VReg live-out of `block` so Unison NEVER frees or clobbers it.
-        rem_uses.push(if live.is_live_out(bi, vi) { 1u32 } else { 0u32 });
+    -- Reject blocks whose live-in or live-out VRegs are spilled/remat, and reserve sentinel uses
+    -- for every live-out VReg using sparse CSR slices.
+    let live_ins = live.live_in_slice(bi);
+    for li in 0usize..live_ins.len() {
+        let vi = live_ins[li].*.as(usize);
+        let v = VReg.from_index(vi).unwrap();
+        if func.assigned_loc(v) is loc? do {
+            return .fallback while loc.as_reg().is_none();
+        }
+    }
+    let live_outs = live.live_out_slice(bi);
+    for lo in 0usize..live_outs.len() {
+        let vi = live_outs[lo].*.as(usize);
+        let v = VReg.from_index(vi).unwrap();
+        if func.assigned_loc(v) is loc? do {
+            return .fallback while loc.as_reg().is_none();
+        }
+        rem_uses.set(vi, 1u32);
     }
 
     -- Also reject blocks whose params, outgoing edge args, or instruction operands already hold
@@ -526,8 +551,8 @@ where
     -- Seed ALL live-in VRegs (from dominating blocks) into `bank_used` BEFORE coloring block parameters.
     var bank_used = Array<u32, 4usize>.from_repeat(0u32);
     let params = func.block_param_slice(block);
-    for vi in 0usize..vc {
-        continue while not live.is_live_in(bi, vi);
+    for li in 0usize..live_ins.len() {
+        let vi = live_ins[li].*.as(usize);
         var is_param = false;
         for pi in 0usize..params.len() {
             if params[pi].*.index() == vi {
@@ -635,6 +660,7 @@ where
     }
 
     let b_slice = func.blocks.get(block.index()).unwrap().insts;
+
     -- insts is a private snapshot, independent of the destination range.
     for i in 0usize..state.best_order.len() {
         func.block_insts.set(b_slice.start_usize() + i, insts[state.best_order.get(i).unwrap()].*);

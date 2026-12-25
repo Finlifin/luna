@@ -7,10 +7,10 @@
     Post-RA `EditMove` ordering (`pos_in_block` remapping + `vreg_orig_alias` consistency
     for `verify_allocation`).
 -}
+use copy_prop.{compact_block_insts_in_place, compact_ssa_params}
 use edit_index.{edit_range, index_edits}
 use ids.{MachBlockId, MachInstId, PReg, PhysLoc, VReg}
 use ir.{MachFunc, MachInstHotRow, MachOperand, OperandRole, RegTargetConfig}
-use copy_prop.{compact_block_insts_in_place, compact_ssa_params}
 use std.mem.Allocator;
 use std.prelude.*;
 
@@ -65,10 +65,15 @@ pub fn compute_rflags_live_out(
     func: *MachFunc<.A = A, .allocator = alloc>,
 ) -> Vec<bool> where A :- Allocator, quote alloc: lift *A {
     let n_blocks = func.block_count();
-    var use_before_def = Vec<bool>.new();
-    var transparent = Vec<bool>.new();
-    var live_in = Vec<bool>.new();
-    var live_out = Vec<bool>.new();
+    if n_blocks == 1usize and func.block_succ_slice(MachBlockId.from_index(0usize).unwrap()).is_empty() {
+        var single = Vec<bool>.with_capacity(1usize);
+        single.push(false);
+        return single;
+    }
+    var use_before_def = Vec<bool>.with_capacity(n_blocks);
+    var transparent = Vec<bool>.with_capacity(n_blocks);
+    var live_in = Vec<bool>.with_capacity(n_blocks);
+    var live_out = Vec<bool>.with_capacity(n_blocks);
 
     for bi in 0usize..n_blocks {
         let bid = MachBlockId.from_index(bi).unwrap();
@@ -199,7 +204,9 @@ impl LiveValues {
             state.defs.push(null);
             state.heads.push(0u32);
         }
-        for _ in 0usize..ic { state.keep.push(false); }
+        for _ in 0usize..ic {
+            state.keep.push(false);
+        }
         state
     }
 
@@ -215,16 +222,19 @@ impl LiveValues {
         for i in 0usize..ops.len() {
             let op = ops[i].*;
             if op.is_use() {
-                if op.as_vreg() is v? do { self.mark(v); }
+                if op.as_vreg() is v? do {
+                    self.mark(v);
+                }
             }
         }
     }
 
     -- Derive incoming lists from actual successor positions, including
     -- parallel edges. Reject invalid arities before mutating any slices.
-    fn index_edges(*self, func: *MachFunc<.A = A, .allocator = alloc>) -> bool
-    where A :- Allocator, quote alloc: lift *A
-    {
+    fn index_edges(
+        *self,
+        func: *MachFunc<.A = A, .allocator = alloc>,
+    ) -> bool where A :- Allocator, quote alloc: lift *A {
         for bi in 0usize..func.block_count() {
             let b = func.blocks.get(bi).unwrap();
             let bid = MachBlockId.from_index(bi).unwrap();
@@ -233,7 +243,9 @@ impl LiveValues {
             for pi in 0usize..params.len() {
                 let p = params[pi].*;
                 return false while p.index() >= self.live.len();
-                if bi == 0usize or b.preds.is_empty() { self.mark(p); }
+                if bi == 0usize or b.preds.is_empty() {
+                    self.mark(p);
+                }
             }
             let succs = func.block_succ_slice(bid);
             return false while succs.len() != b.succs.len_usize();
@@ -256,9 +268,10 @@ impl LiveValues {
         true
     }
 
-    fn trace(*self, func: *MachFunc<.A = A, .allocator = alloc>)
-    where A :- Allocator, quote alloc: lift *A
-    {
+    fn trace(
+        *self,
+        func: *MachFunc<.A = A, .allocator = alloc>,
+    ) where A :- Allocator, quote alloc: lift *A {
         while self.pending.len() > 0usize {
             let vi = self.pending.pop().unwrap().index();
             if self.defs.get(vi).unwrap() is id? do {
@@ -287,8 +300,10 @@ where
             and kill(func.state_view(), .heap)
             and system(),
 {
-    return 0u32 while not func.ssa_valid.* or func.edits.len() > 0usize
-        or func.edge_copies.len() > 0usize or func.vreg_assigned.len() > 0usize;
+    return 0u32 while not func.ssa_valid.*
+        or func.edits.len() > 0usize
+        or func.edge_copies.len() > 0usize
+        or func.vreg_assigned.len() > 0usize;
     let n_blocks = func.block_count();
     return 0u32 while n_blocks == 0usize;
     var removed = 0u32;
@@ -312,26 +327,35 @@ where
                 var has_def = false;
                 for oi in 0usize..ops.len() {
                     let op = ops[oi].*;
-                    if op.role == .fixed_def or op.role == .clobber_preg { root = true; }
+                    if op.role == .fixed_def or op.role == .clobber_preg {
+                        root = true;
+                    }
                     if op.as_vreg() is v? do {
                         return removed while v.index() >= state.live.len();
                         if op.is_def() {
                             has_def = true;
+
                             -- Only current block contents define values. Old instruction
                             -- rows may remain in the append-only arena after rewriting.
                             return removed while state.defs.get(v.index()).unwrap().is_some();
                             state.defs.set(v.index(), id);
                         }
-                    } else if op.is_def() { root = true; }
+                    } else if op.is_def() {
+                        root = true;
+                    }
                 }
-                if root or (not has_def and not writes) { state.retain(id, ops); }
+                if root or (not has_def and not writes) {
+                    state.retain(id, ops);
+                }
                 flags_live = inst_uses_flags(row, ops) or (flags_live and not writes);
             }
         }
         state.trace(func);
         for vi in 0usize..state.defs.len() {
             if state.defs.get(vi).unwrap() is id? do {
-                if not state.keep.get(id.index()).unwrap() { func.vreg_def_inst.set(vi, null); }
+                if not state.keep.get(id.index()).unwrap() {
+                    func.vreg_def_inst.set(vi, null);
+                }
             }
         }
         if state.incoming.len() > 0usize {
@@ -350,9 +374,13 @@ where
                 removed += 1u32;
                 changed = true;
                 let ops = func.inst_operands(id);
-                if inst_uses_flags(func.inst_row(id).unwrap(), ops) { repeat = true; }
+                if inst_uses_flags(func.inst_row(id).unwrap(), ops) {
+                    repeat = true;
+                }
             }
-            if changed { compact_block_insts_in_place(func, bid, keep.as_slice()); }
+            if changed {
+                compact_block_insts_in_place(func, bid, keep.as_slice());
+            }
         }
     }
     removed
@@ -427,7 +455,8 @@ where
     A :- Allocator,
     quote alloc: lift *A,
     outcomes
-        read(index) and modify(func, A.as(Allocator).alloc_state_view(alloc), .heap)
+        read(index)
+            and modify(func, A.as(Allocator).alloc_state_view(alloc), .heap)
             and kill(func.state_view(), .heap)
             and system(),
 {
@@ -435,7 +464,9 @@ where
     return false while count == 0usize or index.is_empty();
     let none = func.edits.len();
     var stores = Vec<usize>.with_capacity(count);
-    for _ in 0usize..count { stores.push(none); }
+    for _ in 0usize..count {
+        stores.push(none);
+    }
     var changed = false;
     for bi in 0usize..func.block_count() {
         let block = MachBlockId.from_index(bi).unwrap();
@@ -457,11 +488,14 @@ where
             continue while prior == none or first == none;
             let store = func.edits.get(prior).unwrap();
             var load = func.edits.get(first).unwrap();
-            continue while store.dst != load.src or not store.src.is_reg() or not load.dst.is_reg()
-                or store.reg_class != .gpr64 or load.reg_class != .gpr64;
+            continue while store.dst != load.src
+                or not store.src.is_reg()
+                or not load.dst.is_reg()
+                or store.reg_class != load.reg_class
+                or not (store.reg_class matches .gpr64 or .vec128 or .vec256);
             let si? = store.dst.as_stack_slot() else { continue; }
             let slot? = func.spill_slots.get(si.as(usize)) else { continue; }
-            continue while slot.kind != .spill or slot.size_bytes != 8u32;
+            continue while slot.kind != .spill or slot.size_bytes != store.reg_class.byte_size();
             let inst = func.block_inst_slice(block)[pos - 1usize].*;
             continue while func.inst_row(inst).unwrap().flags.is_terminator;
             load.src = store.src;
@@ -477,18 +511,24 @@ where
     -- expose the slot's address and therefore also prevent deletion.
     for i in 0usize..func.edits.len() {
         if func.edits.get(i).unwrap().src.as_stack_slot() is si? do {
-            if si.as(usize) < count { stores.set(si.as(usize), none); }
+            if si.as(usize) < count {
+                stores.set(si.as(usize), none);
+            }
         }
     }
     for i in 0usize..func.edge_copies.len() {
         if func.edge_copies.get(i).unwrap().src.as_stack_slot() is si? do {
-            if si.as(usize) < count { stores.set(si.as(usize), none); }
+            if si.as(usize) < count {
+                stores.set(si.as(usize), none);
+            }
         }
     }
     for i in 0usize..func.edge_args.len() {
         let v = func.edge_args.get(i).unwrap();
         if func.assigned_loc(v) is loc? and loc.as_stack_slot() is si? do {
-            if si.as(usize) < count { stores.set(si.as(usize), none); }
+            if si.as(usize) < count {
+                stores.set(si.as(usize), none);
+            }
         }
     }
     for i in 0usize..func.operands.len() {
@@ -497,10 +537,10 @@ where
             stores.set(op.payload.as(usize), none);
         }
         continue while not op.is_use();
-        if op.as_vreg() is v? and func.assigned_loc(v) is loc?
-            and loc.as_stack_slot() is si? do
-        {
-            if si.as(usize) < count { stores.set(si.as(usize), none); }
+        if op.as_vreg() is v? and func.assigned_loc(v) is loc? and loc.as_stack_slot() is si? do {
+            if si.as(usize) < count {
+                stores.set(si.as(usize), none);
+            }
         }
     }
     for si in 0usize..count {
@@ -816,6 +856,8 @@ where
         }
     }
 
-    if forwarded { total_removed += prune_noop_edits(func); }
+    if forwarded {
+        total_removed += prune_noop_edits(func);
+    }
     total_removed
 }

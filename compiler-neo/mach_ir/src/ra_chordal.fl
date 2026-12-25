@@ -15,8 +15,10 @@ pub use ra_affinity.{
     resolve_affinity_preg,
     resolve_incoming_edge_arg_preg,
 }
-pub use ra_color.{ChordalAllocResult, allocate_chordal}
+pub use ra_color.{ChordalAllocResult, allocate_chordal, allocate_chordal_with_liveness}
 pub use ra_liveness.{
+    DomTreeInfo,
+    ExtraEdgeMove,
     INF_DIST,
     LOOP_EXIT_PENALTY,
     LivenessInfo,
@@ -24,12 +26,15 @@ pub use ra_liveness.{
     SeqMove,
     compute_block_last_use_inst,
     compute_dom_preorder,
+    compute_dom_tree,
     compute_inst_clobber_mask,
     compute_liveness_and_next_use,
     compute_vreg_forbidden_masks,
     fill_block_last_use_inst,
     find_fixed_constraint,
     lower_all_edge_copies,
+    lower_all_edge_copies_with_extra,
     lower_parallel_moves,
+    reset_and_fill_block_last_use,
 }
 pub use ra_spill.materialize_spills_and_remats;
