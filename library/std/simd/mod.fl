@@ -1,3 +1,4 @@
+pub mod aarch64;
 pub mod backend;
 pub mod bytes;
 pub mod mask;
@@ -6,16 +7,22 @@ pub mod vec;
 pub mod x86;
 
 pub use backend.{
+    has_aes,
     has_avx2,
     has_avx512bw,
     has_avx512f,
     has_bmi1,
     has_bmi2,
+    has_crc,
+    has_dotprod,
     has_neon,
     has_pclmulqdq,
+    has_sha2,
     has_sse2,
     has_sse4_2,
     has_ssse3,
+    has_sve,
+    has_sve2,
     native_lanes,
     native_vector_bytes,
 }

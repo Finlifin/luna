@@ -1,5 +1,7 @@
+use asm.aarch64.AArch64;
 use asm.x86.X86;
 use builtin.atomics.{AtomicOrdering, AtomicU64, static_atomic_u64}
+use hal;
 use hint.hint as hint_mod;
 use mem.allocator.{AllocErr, Allocator, RawBlock, usize_size_align}
 use mem.layout.Layout;
@@ -264,6 +266,10 @@ unsafe fn prefetch_addr(addr: usize) {
         if addr != 0 {
             X86.prefetch_t0'intrinsic(addr);
         }
+    } else if build.target.is_linux() and build.target.is_arch(.aarch64) {
+        if addr != 0 {
+            AArch64.prefetch'intrinsic(addr);
+        }
     } else {
         let _ = addr;
     }
@@ -305,7 +311,13 @@ unsafe fn spin_lock_slow(ptr: *u64) {
 -- Estimate waiting only after a failed fast path. These are reference
 -- ticks, not CPU cycles. No clock syscall while holding the lock.
 unsafe fn pool_ticks() -> u64 {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) { X86.rdtsc'intrinsic().as(u64) } else { 0u64 }
+    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        X86.rdtsc'intrinsic().as(u64)
+    } else if build.target.is_linux() and build.target.is_arch(.aarch64) {
+        AArch64.cntvct_el0'intrinsic().as(u64)
+    } else {
+        0u64
+    }
 }
 
 unsafe fn lock_pool(pool: *SegmentPool) {
@@ -354,7 +366,7 @@ fn ensure_global_heap() -> !AllocErr usize {
     }
 
     -- Kernel anonymous mmap returns zeroed bytes, so all locks and heads start at 0.
-    inline if not (build.target.is_linux() and build.target.is_arch(.x86_64)) {
+    inline if not hal.linux.is_linux_native_arch() {
         unsafe {
             builtin.mem.set_bytes(mapped, 0, GLOBAL_HEAP_BYTES);
         }
@@ -513,7 +525,7 @@ unsafe fn claim_slices(pool: *SegmentPool, seg: usize, bits: u32, count: usize) 
     A failed clock leaves explicit trim and allocation-pressure recovery active.
 -}
 fn medium_clock_ms() -> u64 {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+    inline if hal.linux.is_linux_native_arch() {
         let (sec, ns) = sys.monotonic_now();
         sec.wrapping_mul(1000u64).wrapping_add(ns.as(u64) / 1000000u64)
     } else {
@@ -839,7 +851,7 @@ fn mim_medium_allocate(layout: Layout, size: usize, zero_needed: bool) -> !Alloc
     let run_pages = medium_run_pages(size);
     let (addr, fresh) = unsafe { acquire_slices(heap_addr, run_pages, true) }!;
     if zero_needed and size > 0 {
-        let already_zeroed = inline if build.target.is_linux() and build.target.is_arch(.x86_64) { fresh } else { false }
+        let already_zeroed = inline if hal.linux.is_linux_native_arch() { fresh } else { false }
         if not already_zeroed {
             unsafe {
                 builtin.mem.set_bytes(addr, 0, size);
@@ -1085,7 +1097,7 @@ unsafe fn large_cache_try_extend_in_place(heap_addr: usize, addr: usize, old_map
 }
 
 fn mim_large_allocate(layout: Layout, size: usize, align: usize, zero_needed: bool) -> !AllocErr RawBlock {
-    let mapped? = page.align_up_page(size) else { return error AllocErr.InvalidLayout; }
+    let mapped? = page.align_up_runtime_page(size) else { return error AllocErr.InvalidLayout; }
     let heap_addr = ensure_global_heap()!;
     unsafe {
         large_cache_pop(heap_addr, mapped, align) match {
@@ -1109,8 +1121,8 @@ fn mim_large_allocate(layout: Layout, size: usize, align: usize, zero_needed: bo
         error err => return error err,
     }
 
-    -- Note: kernel anonymous mmap on x86-64 is already zero-filled; on non-x86-64 zero explicitly.
-    inline if not (build.target.is_linux() and build.target.is_arch(.x86_64)) {
+    -- Note: kernel anonymous mmap on Linux is already zero-filled; on other targets zero explicitly.
+    inline if not hal.linux.is_linux_native_arch() {
         if zero_needed and size > 0 {
             unsafe {
                 builtin.mem.set_bytes(fresh.address(), 0, size);
@@ -1125,7 +1137,7 @@ unsafe fn mim_large_deallocate(block: RawBlock, size: usize) {
     if size == 0 or addr == 0 {
         return;
     }
-    let mapped? = page.align_up_page(size) else { return; }
+    let mapped? = page.align_up_runtime_page(size) else { return; }
     let heap_u64 = mim_heap_addr.load(AtomicOrdering.acquire);
     if heap_u64 == 0 {
         page.unmap_pages(addr, mapped);
@@ -1135,8 +1147,8 @@ unsafe fn mim_large_deallocate(block: RawBlock, size: usize) {
 }
 
 unsafe fn mim_large_reallocate(block: RawBlock, new_layout: Layout, old_size: usize, new_size: usize, new_align: usize) -> !AllocErr RawBlock {
-    let old_mapped? = page.align_up_page(old_size) else { return error AllocErr.InvalidLayout; }
-    let new_mapped? = page.align_up_page(new_size) else { return error AllocErr.InvalidLayout; }
+    let old_mapped? = page.align_up_runtime_page(old_size) else { return error AllocErr.InvalidLayout; }
+    let new_mapped? = page.align_up_runtime_page(new_size) else { return error AllocErr.InvalidLayout; }
     let addr = block.address();
     let aligned = builtin.math.bit_and(addr, new_align - 1) == 0;
     if old_mapped == new_mapped and aligned {

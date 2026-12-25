@@ -52,7 +52,7 @@ where
     requires separated(stdout_buf, alloc),
     requires separated(stderr_buf, alloc),
 {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+    inline if hal.linux.is_linux_native_arch() {
         var out_fd = out_fd_opt;
         var err_fd = err_fd_opt;
         let ready_mask: i32 =
@@ -107,7 +107,7 @@ where
 }
 
 pub fn reap_pid_blocking(pid: i32, status_out: *i32) -> !IoErr void {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+    inline if hal.linux.is_linux_native_arch() {
         let st_addr = unsafe { builtin.mem.ptr_addr(status_out) }
         while true {
             let rc = unsafe { hal.linux.sys_wait4(pid, st_addr, 0i32, 0usize) }
@@ -176,7 +176,7 @@ impl Child {
 
     pub fn kill(*self) -> !IoErr void {
         return while self.exited.* or self.pid.* <= 0i32;
-        inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        inline if hal.linux.is_linux_native_arch() {
             let _ = check(hal.linux.sys_kill(self.pid.*, SIGKILL))!;
         } else {
             spawn_other.kill_pid_other(self.pid.*)!;
@@ -185,7 +185,7 @@ impl Child {
 
     pub fn try_wait(*self) -> !IoErr ?ExitStatus {
         return self.cached_status.* while self.exited.*;
-        inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        inline if hal.linux.is_linux_native_arch() {
             var st: i32 = 0i32;
             let st_addr = unsafe { builtin.mem.ptr_addr(st.ref) }
             while true {

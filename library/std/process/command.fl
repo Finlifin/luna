@@ -8,6 +8,7 @@
 -}
 use collections.slice.Slice;
 use collections.vec.Vec;
+use hal;
 use io.errors.IoErr;
 use mem.allocator.{
     AllocErr,
@@ -190,7 +191,7 @@ where
     }
 
     fn try_spawn_with_stdio(*self, stdin_cfg: Stdio, stdout_cfg: Stdio, stderr_cfg: Stdio) -> ![AllocErr, IoErr] Child {
-        inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        inline if hal.linux.is_linux_native_arch() {
             try_spawn_linux<A, alloc>(self.program.as_str(), self.args, self.cwd, self.envs, self.env_cleared.*, stdin_cfg, stdout_cfg, stderr_cfg)
         } else {
             try_spawn_other<A, alloc>(self.program.as_str(), self.args, self.cwd, self.envs, self.env_cleared.*, stdin_cfg, stdout_cfg, stderr_cfg)

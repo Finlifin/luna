@@ -679,6 +679,7 @@ mod imp {
     const LLVM_COLD_CALL_CONV: c_uint = 9;
 
     const LLVM_EXTERNAL_LINKAGE: c_int = 0;
+
     const LLVM_AVAILABLE_EXTERNALLY_LINKAGE: c_int = 1;
 
     const LLVM_WEAK_ODR_LINKAGE: c_int = 6;
@@ -5995,6 +5996,91 @@ mod imp {
                 }
             }
 
+            // ── 2b. Linux AArch64 Direct Inline-Asm Syscalls (`AArch64.svc0..6`) ──
+            if op_short.starts_with("svc") && op_short.len() == 4 {
+                let target_arch = self
+                    .options
+                    .target
+                    .triple
+                    .split('-')
+                    .next()
+                    .unwrap_or_default();
+                if target_arch != "aarch64" && target_arch != "arm64" {
+                    self.record_error(format!(
+                        "aarch64 syscall intrinsic `{op_short}` is unsupported on target `{}`",
+                        self.options.target.triple
+                    ));
+                    return self.const_undef(ret_ty);
+                }
+                let constraints = match op_short {
+                    "svc0" => "={x0},{x8},~{memory}",
+                    "svc1" => "={x0},{x8},{x0},~{memory}",
+                    "svc2" => "={x0},{x8},{x0},{x1},~{memory}",
+                    "svc3" => "={x0},{x8},{x0},{x1},{x2},~{memory}",
+                    "svc4" => "={x0},{x8},{x0},{x1},{x2},{x3},~{memory}",
+                    "svc5" => "={x0},{x8},{x0},{x1},{x2},{x3},{x4},~{memory}",
+                    "svc6" => "={x0},{x8},{x0},{x1},{x2},{x3},{x4},{x5},~{memory}",
+                    _ => "",
+                };
+                if !constraints.is_empty() {
+                    let mut i64_args: Vec<LLVMValueRef> = vals
+                        .iter()
+                        .map(|&v| unsafe {
+                            let vt = (sym.type_of)(v);
+                            if vt == i64_ty {
+                                v
+                            } else if (sym.get_type_kind)(vt) == LLVM_INTEGER_TYPE_KIND {
+                                let w = (sym.get_int_type_width)(vt);
+                                if w < 64 {
+                                    (sym.build_zext)(builder, v, i64_ty, c"svc_zx".as_ptr())
+                                } else {
+                                    (sym.build_trunc)(builder, v, i64_ty, c"svc_tr".as_ptr())
+                                }
+                            } else if (sym.get_type_kind)(vt) == LLVM_POINTER_TYPE_KIND {
+                                (sym.build_ptr_to_int)(builder, v, i64_ty, c"svc_p2i".as_ptr())
+                            } else {
+                                v
+                            }
+                        })
+                        .collect();
+                    let mut param_tys = vec![i64_ty; i64_args.len()];
+                    let asm_fn_ty = unsafe {
+                        (sym.function_type)(
+                            i64_ty,
+                            param_tys.as_mut_ptr(),
+                            param_tys.len() as c_uint,
+                            0,
+                        )
+                    };
+                    let c_asm = c"svc #0";
+                    let c_constr = Self::to_cstring(constraints);
+                    let asm_val = unsafe {
+                        (sym.get_inline_asm)(
+                            asm_fn_ty,
+                            c_asm.as_ptr(),
+                            "svc #0".len(),
+                            c_constr.as_ptr(),
+                            constraints.len(),
+                            1, // HasSideEffects
+                            0, // IsAlignStack
+                            0, // Dialect
+                            0, // CanThrow
+                        )
+                    };
+                    let res = unsafe {
+                        (sym.build_call2)(
+                            builder,
+                            asm_fn_ty,
+                            asm_val,
+                            i64_args.as_mut_ptr(),
+                            i64_args.len() as c_uint,
+                            c_name.as_ptr(),
+                        )
+                    };
+                    return self.push_val(res);
+                }
+            }
+
             // ── 3. Memory Intrinsics (`target.Memory.*`) ──────────────────────────
             if canonical_name.contains("Memory.")
                 || matches!(
@@ -7168,7 +7254,7 @@ mod imp {
                     }
                     return self.const_null(ret_ty);
                 }
-                "prefetch_t0" => {
+                "prefetch_t0" | "prefetch" => {
                     let p = unsafe {
                         (sym.build_int_to_ptr)(builder, vals[0], ptr_ty, c"pf_p".as_ptr())
                     };
@@ -7178,6 +7264,192 @@ mod imp {
                     let mut ov = [ptr_ty];
                     let mut ca = [p, z, three, one];
                     call_llvm_intr("llvm.prefetch", &mut ov, &mut ca, true);
+                    return self.const_null(ret_ty);
+                }
+                // ── 7b. AArch64 Architectural Hints, Timers, Barriers & Cache Ops ─
+                "yield_hint" => {
+                    let target_arch = self
+                        .options
+                        .target
+                        .triple
+                        .split('-')
+                        .next()
+                        .unwrap_or_default();
+                    if matches!(target_arch, "aarch64" | "arm64") {
+                        let one = unsafe { (sym.const_int)(i32_ty, 1, 0) };
+                        let mut ca = [one];
+                        call_llvm_intr("llvm.aarch64.hint", &mut [], &mut ca, true);
+                    } else if matches!(target_arch, "x86_64" | "amd64" | "i386" | "i686" | "x86") {
+                        call_llvm_intr("llvm.x86.sse2.pause", &mut [], &mut [], true);
+                    }
+                    return self.const_null(ret_ty);
+                }
+                "cntvct_el0" | "ctr_el0" => {
+                    let target_arch = self
+                        .options
+                        .target
+                        .triple
+                        .split('-')
+                        .next()
+                        .unwrap_or_default();
+                    if matches!(target_arch, "aarch64" | "arm64") {
+                        let asm_str = if op_short == "cntvct_el0" {
+                            "mrs $0, cntvct_el0"
+                        } else {
+                            "mrs $0, ctr_el0"
+                        };
+                        let constraints = "=r";
+                        let asm_fn_ty = unsafe { (sym.function_type)(i64_ty, null_mut(), 0, 0) };
+                        let c_asm = Self::to_cstring(asm_str);
+                        let c_constr = Self::to_cstring(constraints);
+                        let asm_val = unsafe {
+                            (sym.get_inline_asm)(
+                                asm_fn_ty,
+                                c_asm.as_ptr(),
+                                asm_str.len(),
+                                c_constr.as_ptr(),
+                                constraints.len(),
+                                1,
+                                0,
+                                0,
+                                0,
+                            )
+                        };
+                        let res = unsafe {
+                            (sym.build_call2)(
+                                builder,
+                                asm_fn_ty,
+                                asm_val,
+                                null_mut(),
+                                0,
+                                c_name.as_ptr(),
+                            )
+                        };
+                        return self.push_val(res);
+                    }
+                    if op_short == "cntvct_el0" {
+                        let r = call_llvm_intr("llvm.readcyclecounter", &mut [], &mut [], false);
+                        return self.push_val(r);
+                    }
+                    return self.push_val(unsafe { (sym.const_int)(i64_ty, 0, 0) });
+                }
+                "dmb_ish" | "dmb_ishld" | "dmb_ishst" | "dsb_ish" | "isb" => {
+                    let target_arch = self
+                        .options
+                        .target
+                        .triple
+                        .split('-')
+                        .next()
+                        .unwrap_or_default();
+                    if matches!(target_arch, "aarch64" | "arm64") {
+                        let asm_str = match op_short {
+                            "dmb_ish" => "dmb ish",
+                            "dmb_ishld" => "dmb ishld",
+                            "dmb_ishst" => "dmb ishst",
+                            "dsb_ish" => "dsb ish",
+                            _ => "isb",
+                        };
+                        let constraints = "~{memory}";
+                        let void_ty = unsafe { (sym.void_type_in_context)(ctx) };
+                        let asm_fn_ty = unsafe { (sym.function_type)(void_ty, null_mut(), 0, 0) };
+                        let c_asm = Self::to_cstring(asm_str);
+                        let c_constr = Self::to_cstring(constraints);
+                        let asm_val = unsafe {
+                            (sym.get_inline_asm)(
+                                asm_fn_ty,
+                                c_asm.as_ptr(),
+                                asm_str.len(),
+                                c_constr.as_ptr(),
+                                constraints.len(),
+                                1,
+                                0,
+                                0,
+                                0,
+                            )
+                        };
+                        unsafe {
+                            (sym.build_call2)(
+                                builder,
+                                asm_fn_ty,
+                                asm_val,
+                                null_mut(),
+                                0,
+                                c"".as_ptr(),
+                            );
+                        }
+                    } else {
+                        let ord = match op_short {
+                            "dmb_ishld" => 4,
+                            "dmb_ishst" => 5,
+                            _ => 7,
+                        };
+                        unsafe { (sym.build_fence)(builder, ord, 0, c"".as_ptr()) };
+                    }
+                    return self.const_null(ret_ty);
+                }
+                "dc_cvau" | "ic_ivau" => {
+                    let target_arch = self
+                        .options
+                        .target
+                        .triple
+                        .split('-')
+                        .next()
+                        .unwrap_or_default();
+                    if matches!(target_arch, "aarch64" | "arm64") && !vals.is_empty() {
+                        let asm_str = if op_short == "dc_cvau" {
+                            "dc cvau, $0"
+                        } else {
+                            "ic ivau, $0"
+                        };
+                        let constraints = "r,~{memory}";
+                        let addr_i64 = unsafe {
+                            let vt = (sym.type_of)(vals[0]);
+                            if vt == i64_ty {
+                                vals[0]
+                            } else if (sym.get_type_kind)(vt) == LLVM_INTEGER_TYPE_KIND {
+                                let w = (sym.get_int_type_width)(vt);
+                                if w < 64 {
+                                    (sym.build_zext)(builder, vals[0], i64_ty, c"cm_zx".as_ptr())
+                                } else {
+                                    (sym.build_trunc)(builder, vals[0], i64_ty, c"cm_tr".as_ptr())
+                                }
+                            } else if (sym.get_type_kind)(vt) == LLVM_POINTER_TYPE_KIND {
+                                (sym.build_ptr_to_int)(builder, vals[0], i64_ty, c"cm_p2i".as_ptr())
+                            } else {
+                                vals[0]
+                            }
+                        };
+                        let void_ty = unsafe { (sym.void_type_in_context)(ctx) };
+                        let mut param_tys = [i64_ty];
+                        let asm_fn_ty =
+                            unsafe { (sym.function_type)(void_ty, param_tys.as_mut_ptr(), 1, 0) };
+                        let c_asm = Self::to_cstring(asm_str);
+                        let c_constr = Self::to_cstring(constraints);
+                        let asm_val = unsafe {
+                            (sym.get_inline_asm)(
+                                asm_fn_ty,
+                                c_asm.as_ptr(),
+                                asm_str.len(),
+                                c_constr.as_ptr(),
+                                constraints.len(),
+                                1,
+                                0,
+                                0,
+                                0,
+                            )
+                        };
+                        let mut ca = [addr_i64];
+                        unsafe {
+                            (sym.build_call2)(
+                                builder,
+                                asm_fn_ty,
+                                asm_val,
+                                ca.as_mut_ptr(),
+                                1,
+                                c"".as_ptr(),
+                            );
+                        }
+                    }
                     return self.const_null(ret_ty);
                 }
                 "tzcnt64" => {
@@ -9716,7 +9988,10 @@ mod target_feature_tests {
     fn target_feature_inline_compatibility_respects_baseline_and_superset() {
         let baseline = vec![("sse2".to_owned(), true)];
         assert!(!fcu_iir::has_extra_target_features(&baseline, None));
-        assert!(!fcu_iir::has_extra_target_features(&baseline, Some("+sse2")));
+        assert!(!fcu_iir::has_extra_target_features(
+            &baseline,
+            Some("+sse2")
+        ));
         assert!(fcu_iir::has_extra_target_features(&baseline, Some("+avx2")));
         assert!(fcu_iir::has_extra_target_features(&baseline, Some("-sse2")));
 

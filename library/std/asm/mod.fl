@@ -1,1 +1,5 @@
+pub mod aarch64;
+pub mod x86;
+
+pub use aarch64.AArch64;
 pub use x86.X86;

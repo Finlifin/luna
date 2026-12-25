@@ -1,4 +1,5 @@
 use builtin.fmt.Debug;
+use hal;
 use mem.layout.Layout;
 use mem.slab;
 use sys;
@@ -268,11 +269,11 @@ unsafe impl Allocator for SystemAllocator {
     }
 
     fn allocate(*self, layout: Layout) -> !AllocErr RawBlock {
-        inline if build.target.is_linux() and build.target.is_arch(.x86_64) { slab.mim_allocate(layout) } else { fallback_allocate(layout) }
+        inline if hal.linux.is_linux_native_arch() { slab.mim_allocate(layout) } else { fallback_allocate(layout) }
     }
 
     fn allocate_zeroed(*self, layout: Layout) -> !AllocErr RawBlock {
-        inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        inline if hal.linux.is_linux_native_arch() {
             slab.mim_allocate_zeroed(layout)
         } else {
             let (size, _) = usize_size_align(layout)!;
@@ -287,7 +288,7 @@ unsafe impl Allocator for SystemAllocator {
     }
 
     unsafe fn deallocate(*self, block: RawBlock) {
-        inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        inline if hal.linux.is_linux_native_arch() {
             slab.mim_deallocate(block);
         } else {
             fallback_deallocate(block);
@@ -295,10 +296,6 @@ unsafe impl Allocator for SystemAllocator {
     }
 
     unsafe fn reallocate(*self, block: RawBlock, new_layout: Layout) -> !AllocErr RawBlock {
-        inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
-            slab.mim_reallocate(block, new_layout)
-        } else {
-            fallback_reallocate(block, new_layout)
-        }
+        inline if hal.linux.is_linux_native_arch() { slab.mim_reallocate(block, new_layout) } else { fallback_reallocate(block, new_layout) }
     }
 }

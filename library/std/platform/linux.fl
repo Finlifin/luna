@@ -110,7 +110,10 @@ pub use hal_linux.{
     SYS_EXECVE,
     SYS_EXIT,
     SYS_EXIT_GROUP,
+    SYS_FACCESSAT,
+    SYS_FCHMODAT,
     SYS_FCNTL,
+    SYS_FDATASYNC,
     SYS_FORK,
     SYS_FSTAT,
     SYS_FSYNC,
@@ -121,6 +124,7 @@ pub use hal_linux.{
     SYS_GETPID,
     SYS_GETRANDOM,
     SYS_GETTID,
+    SYS_IOCTL,
     SYS_IO_URING_ENTER,
     SYS_IO_URING_REGISTER,
     SYS_IO_URING_SETUP,
@@ -138,11 +142,22 @@ pub use hal_linux.{
     SYS_OPENAT,
     SYS_PIPE2,
     SYS_POLL,
+    SYS_PPOLL,
+    SYS_PRCTL,
+    SYS_PREAD64,
+    SYS_PWRITE64,
     SYS_READ,
+    SYS_READLINKAT,
     SYS_READV,
     SYS_RENAMEAT,
+    SYS_RENAMEAT2,
+    SYS_RT_SIGACTION,
+    SYS_RT_SIGPROCMASK,
     SYS_SCHED_GETAFFINITY,
     SYS_SCHED_YIELD,
+    SYS_STATX,
+    SYS_SYMLINKAT,
+    SYS_TGKILL,
     SYS_UNLINK,
     SYS_UNLINKAT,
     SYS_VFORK,
@@ -161,16 +176,20 @@ pub use hal_linux.{
     close_on_exec,
     copy_path_to_cstr,
     create,
+    direct,
     directory,
     exclusive,
     interrupted,
     is_syscall_err,
+    largefile,
     mkdir_str,
+    no_follow,
     nonblock,
     read_only,
     read_write,
     rename_str,
     rmdir_str,
+    runtime_page_size,
     stat_str,
     sys_chdir_raw as chdir_raw,
     sys_clock_gettime as clock_gettime,
@@ -186,7 +205,10 @@ pub use hal_linux.{
     sys_execve as execve,
     sys_exit as exit_thread,
     sys_exit_group as exit_group,
+    sys_faccessat as faccessat,
+    sys_fchmodat as fchmodat,
     sys_fcntl as fcntl,
+    sys_fdatasync as fdatasync,
     sys_fork as fork,
     sys_fstat as fstat,
     sys_fsync as fsync,
@@ -199,6 +221,7 @@ pub use hal_linux.{
     sys_io_uring_enter as io_uring_enter,
     sys_io_uring_register as io_uring_register,
     sys_io_uring_setup as io_uring_setup,
+    sys_ioctl as ioctl,
     sys_kill as kill,
     sys_lseek as lseek,
     sys_madvise as madvise,
@@ -212,10 +235,21 @@ pub use hal_linux.{
     sys_openat as openat,
     sys_pipe2 as pipe2,
     sys_poll as poll,
+    sys_ppoll as ppoll,
+    sys_prctl as prctl,
+    sys_pread64 as pread64,
+    sys_pwrite64 as pwrite64,
+    sys_readlinkat as readlinkat,
     sys_readv as readv,
     sys_renameat as renameat,
+    sys_renameat2 as renameat2,
+    sys_rt_sigaction as rt_sigaction,
+    sys_rt_sigprocmask as rt_sigprocmask,
     sys_sched_getaffinity as sched_getaffinity,
     sys_sched_yield as sched_yield,
+    sys_statx as statx,
+    sys_symlinkat as symlinkat,
+    sys_tgkill as tgkill,
     sys_unlinkat as unlinkat,
     sys_vfork as vfork,
     sys_wait4 as wait4,
@@ -228,7 +262,7 @@ const MAX_RW_COUNT: u64 = 2147479552u64;
 const EINVAL_ERR: i64 = -22i64;
 
 pub unsafe fn write_raw(fd: i32, addr: usize, len: u64) -> i64 {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+    inline if hal_linux.is_linux_native_arch() {
         hal_linux.sys_write_raw(fd, addr, len)
     } else {
         target.System.write_raw'intrinsic(fd, addr, len).as(i64)
@@ -236,7 +270,7 @@ pub unsafe fn write_raw(fd: i32, addr: usize, len: u64) -> i64 {
 }
 
 pub unsafe fn read_raw(fd: i32, addr: usize, len: u64) -> i64 {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+    inline if hal_linux.is_linux_native_arch() {
         hal_linux.sys_read_raw(fd, addr, len)
     } else {
         target.System.read_raw'intrinsic(fd, addr, len).as(i64)
@@ -244,7 +278,7 @@ pub unsafe fn read_raw(fd: i32, addr: usize, len: u64) -> i64 {
 }
 
 pub fn write_str(fd: i32, text: str, offset: u64) -> i64 {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+    inline if hal_linux.is_linux_native_arch() {
         let len = builtin.compiler.str_byte_length(text);
         return EINVAL_ERR while offset > len;
         let remaining = len - offset;
@@ -264,7 +298,7 @@ pub fn write(fd: i32, offset: u64) -> i64 where text: str {
 }
 
 pub fn write_byte(fd: i32, byte: u8) -> i64 {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+    inline if hal_linux.is_linux_native_arch() {
         var slot: u8 = byte;
         let addr = unsafe { builtin.mem.ptr_addr(slot.ref) }
         unsafe { hal_linux.sys_write_raw(fd, addr, 1u64) }
@@ -274,7 +308,7 @@ pub fn write_byte(fd: i32, byte: u8) -> i64 {
 }
 
 pub fn read_byte(fd: i32) -> i64 {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+    inline if hal_linux.is_linux_native_arch() {
         var slot: u8 = 0u8;
         let addr = unsafe { builtin.mem.ptr_addr(slot.ref) }
         let res = unsafe { hal_linux.sys_read_raw(fd, addr, 1u64) }
@@ -287,7 +321,7 @@ pub fn read_byte(fd: i32) -> i64 {
 }
 
 pub fn open_str(path: str, flags: i32, mode: u32) -> i64 {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+    inline if hal_linux.is_linux_native_arch() {
         hal_linux.sys_open_str(path, flags, mode)
     } else {
         unsafe { target.System.open'intrinsic(path, flags, mode).as(i64) }
@@ -299,11 +333,11 @@ pub fn open(flags: i32, mode: u32) -> i64 where path: str {
 }
 
 pub unsafe fn close(fd: i32) -> i64 {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) { hal_linux.sys_close(fd) } else { target.System.close'intrinsic(fd).as(i64) }
+    inline if hal_linux.is_linux_native_arch() { hal_linux.sys_close(fd) } else { target.System.close'intrinsic(fd).as(i64) }
 }
 
 pub fn unlink_str(path: str) -> i64 {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+    inline if hal_linux.is_linux_native_arch() {
         hal_linux.sys_unlink_str(path)
     } else {
         unsafe { target.System.unlink'intrinsic(path).as(i64) }
@@ -315,7 +349,7 @@ pub fn unlink() -> i64 where path: str {
 }
 
 pub fn getpid() -> i64 {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+    inline if hal_linux.is_linux_native_arch() {
         hal_linux.sys_getpid()
     } else {
         unsafe { target.System.getpid'intrinsic().as(i64) }

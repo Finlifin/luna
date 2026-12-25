@@ -125,7 +125,7 @@ impl Metadata {
 
 impl File {
     pub fn metadata(*self) -> !IoErr Metadata {
-        inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        inline if hal.linux.is_linux_native_arch() {
             var st = hal.linux.LinuxStat.zeroed();
             let _ = check(unsafe { hal.linux.sys_fstat(self.as_raw_fd(), st.ref) })!;
             metadata_from_hal_stat(st.ref)
@@ -259,7 +259,7 @@ impl OpenOptions {
 
 -- ── Low-Level `*at` HAL Helpers ──────────────────────────────────────────────
 fn stat_os_path_at(dirfd: i32, path: OsPathBytes, follow_symlinks: bool) -> !IoErr Metadata {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+    inline if hal.linux.is_linux_native_arch() {
         var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
         let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) }
         let _ = unsafe { copy_os_path_to_cstr(path, buf_addr, PATH_BUF_CAP) }!;
@@ -276,7 +276,7 @@ fn stat_os_path_at(dirfd: i32, path: OsPathBytes, follow_symlinks: bool) -> !IoE
 }
 
 fn mkdir_os_path_at(dirfd: i32, path: OsPathBytes, mode: u32) -> !IoErr void {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+    inline if hal.linux.is_linux_native_arch() {
         var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
         let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) }
         let _ = unsafe { copy_os_path_to_cstr(path, buf_addr, PATH_BUF_CAP) }!;
@@ -292,7 +292,7 @@ fn mkdir_os_path_at(dirfd: i32, path: OsPathBytes, mode: u32) -> !IoErr void {
 }
 
 fn rename_os_path_at(olddirfd: i32, from: OsPathBytes, newdirfd: i32, to: OsPathBytes) -> !IoErr void {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+    inline if hal.linux.is_linux_native_arch() {
         var buf_from = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
         var buf_to = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
         let addr_from = unsafe { builtin.mem.ptr_addr(buf_from.as_mut_ptr()) }
@@ -314,7 +314,7 @@ fn rename_os_path_at(olddirfd: i32, from: OsPathBytes, newdirfd: i32, to: OsPath
 }
 
 fn open_dir_fd_at(dirfd: i32, path: OsPathBytes) -> !IoErr OwnedFd {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+    inline if hal.linux.is_linux_native_arch() {
         var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
         let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) }
         let _ = unsafe { copy_os_path_to_cstr(path, buf_addr, PATH_BUF_CAP) }!;
@@ -489,7 +489,7 @@ where
 
     pub fn next_entry(*self) -> ?![IoErr, AllocErr] DirEntry<.A = A, .allocator = alloc> {
         return null while self.done.*;
-        inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        inline if hal.linux.is_linux_native_arch() {
             let dir_fd = self.fd.as_raw_i32();
             let buf_addr = unsafe { builtin.mem.ptr_addr(self.buf) }
             while true {
@@ -715,7 +715,7 @@ where
 {
     let dir_fd = open_dir_fd_at(hal.linux.AT_FDCWD, path)!;
     var entries = Vec<DirEntry<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>.new();
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+    inline if hal.linux.is_linux_native_arch() {
         var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
         let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) }
         while true {

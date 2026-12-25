@@ -1,6 +1,6 @@
 pub use std.panic.hook.{panic, set_hook, set_panic_hook, take_hook}
 pub use std.panic.info.{CallerLocation, PanicInfo, PanicStrategy}
-use asm.x86.X86;
+use asm.aarch64 as asm_a64;
 use builtin.fmt.{ByteWriter, Debug, Display}
 use builtin.mem.MaybeUninit;
 use collections.vec.Vec;
@@ -70,7 +70,7 @@ mod pthread_c {
 }
 
 pure comptime fn use_linux_native_threads() -> bool {
-    build.target.is_linux() and build.target.is_arch(.x86_64)
+    linux.is_linux_native_arch()
 }
 
 pure comptime fn use_posix_pthreads() -> bool {
@@ -412,8 +412,7 @@ fn current_park_node_addr() -> usize {
     }
 }
 
--- ── Linux x86-64 `prctl(PR_SET_NAME)` + W^X `SYS_CLONE` Trampoline ───────────
-const SYS_PRCTL: u64 = 157u64;
+-- ── Linux `prctl(PR_SET_NAME)` + W^X `SYS_CLONE` Trampoline ──────────────────
 const PR_SET_NAME: u64 = 15u64;
 
 -- CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD |
@@ -435,7 +434,7 @@ fn set_current_os_thread_name(park_addr: usize) {
         let dst = unsafe { builtin.mem.ptr_addr(comm.ref) }
         unsafe {
             builtin.mem.copy_bytes_nonoverlapping(dst, src, copy_len);
-            let _ = X86.syscall5'intrinsic(SYS_PRCTL, PR_SET_NAME, dst.as(u64), 0u64, 0u64, 0u64);
+            let _ = linux.sys_prctl(PR_SET_NAME, dst.as(u64), 0u64, 0u64, 0u64);
         }
     } else {
         let _ = park_addr;
@@ -464,18 +463,12 @@ fn ensure_linux_clone_trampoline() -> !IoErr LinuxCloneStubFn {
             if st == 0u32 {
                 clone_stub_state.compare_exchange(0u32, 1u32, AtomicOrdering.acq_rel, AtomicOrdering.relaxed) match {
                     _! => {
-                        -- Allocate one private page RW, emit the 45-byte SysV x86-64
-                        -- `SYS_CLONE` trampoline, then flip to RX (strict W^X).
+                        -- Allocate one private OS page RW, emit the architecture-specific
+                        -- `SYS_CLONE` trampoline, flip to RX (strict W^X), and synchronize
+                        -- I/D caches on AArch64 (`dc cvau` + `dsb ish` + `ic ivau` + `isb`).
+                        let page_sz = linux.runtime_page_size();
                         let page_res = unsafe {
-                            linux
-                                .sys_mmap(
-                                    0usize,
-                                    linux.OS_PAGE_SIZE,
-                                    MemProt.READ_WRITE.to_linux_bits(),
-                                    MmapFlags.PRIVATE_ANON.to_linux_bits(),
-                                    -1i32,
-                                    0i64,
-                                )
+                            linux.sys_mmap(0usize, page_sz, MemProt.READ_WRITE.to_linux_bits(), MmapFlags.PRIVATE_ANON.to_linux_bits(), -1i32, 0i64)
                         }
                         if linux.is_syscall_err(page_res) {
                             clone_stub_state.store(0u32, AtomicOrdering.release);
@@ -483,64 +476,161 @@ fn ensure_linux_clone_trampoline() -> !IoErr LinuxCloneStubFn {
                             return error IoErr.Os(0i64 - page_res);
                         }
                         let page = page_res'bitvec.as(u64).as(usize);
-                        let code: Array<u8, 45> =
-                            [
-                                72u8,
-                                131u8,
-                                238u8,
-                                16u8, -- sub $0x10, %rsi
-                                76u8,
-                                137u8,
-                                6u8, -- mov %r8, (%rsi)
-                                76u8,
-                                137u8,
-                                78u8,
-                                8u8, -- mov %r9, 8(%rsi)
-                                73u8,
-                                137u8,
-                                202u8, -- mov %rcx, %r10
-                                69u8,
-                                49u8,
-                                192u8, -- xor %r8d, %r8d
-                                184u8,
-                                56u8,
-                                0u8,
-                                0u8,
-                                0u8, -- mov $56, %eax (SYS_CLONE)
-                                15u8,
-                                5u8, -- syscall
-                                72u8,
-                                133u8,
-                                192u8, -- test %rax, %rax
-                                116u8,
-                                1u8, -- jz +1 (.child)
-                                195u8, -- ret (parent returns tid / -errno)
-                                49u8,
-                                237u8, -- xor %ebp, %ebp (.child)
-                                88u8, -- pop %rax (entry)
-                                95u8, -- pop %rdi (arg; %rsp now 16B aligned)
-                                255u8,
-                                208u8, -- call *%rax (%rsp%16 == 8 per SysV ABI)
-                                184u8,
-                                60u8,
-                                0u8,
-                                0u8,
-                                0u8, -- mov $60, %eax (SYS_EXIT)
-                                49u8,
-                                255u8, -- xor %edi, %edi
-                                15u8,
-                                5u8, -- syscall
-                            ];
-                        let src = unsafe { builtin.mem.ptr_addr(code.ref) }
-                        unsafe {
-                            builtin.mem.copy_bytes_nonoverlapping(page, src, 45usize);
-                        }
-                        let mp = unsafe { linux.sys_mprotect(page, linux.OS_PAGE_SIZE, MemProt.READ_EXEC.to_linux_bits()) }
-                        if linux.is_syscall_err(mp) {
-                            let _ = unsafe { linux.sys_munmap(page, linux.OS_PAGE_SIZE) }
-                            clone_stub_state.store(0u32, AtomicOrdering.release);
-                            futex_wake_all(clone_stub_state.ref);
-                            return error IoErr.Os(0i64 - mp);
+                        inline if build.target.is_arch(.aarch64) {
+                            -- 60-byte BTI-safe AAPCS64 Linux `SYS_CLONE` trampoline:
+                            --   bti c
+                            --   stp x4, x5, [x1, #-16]!   -- push (entry, arg) on 16B-aligned child stack
+                            --   mov x4, x3                -- x4 = ctid (CONFIG_CLONE_BACKWARDS)
+                            --   mov x3, #0                -- x3 = tls = 0
+                            --   mov x8, #220              -- SYS_clone
+                            --   svc #0
+                            --   cbz x0, .child
+                            --   ret
+                            -- .child:
+                            --   mov x29, #0
+                            --   mov x30, #0
+                            --   ldp x16, x0, [sp], #16    -- pop entry -> x16, arg -> x0
+                            --   blr x16
+                            --   mov x0, #0
+                            --   mov x8, #93               -- SYS_exit
+                            --   svc #0
+                            let code: Array<u8, 60> =
+                                [
+                                    95u8,
+                                    36u8,
+                                    3u8,
+                                    213u8,
+                                    36u8,
+                                    20u8,
+                                    191u8,
+                                    169u8,
+                                    228u8,
+                                    3u8,
+                                    3u8,
+                                    170u8,
+                                    3u8,
+                                    0u8,
+                                    128u8,
+                                    210u8,
+                                    136u8,
+                                    27u8,
+                                    128u8,
+                                    210u8,
+                                    1u8,
+                                    0u8,
+                                    0u8,
+                                    212u8,
+                                    64u8,
+                                    0u8,
+                                    0u8,
+                                    180u8,
+                                    192u8,
+                                    3u8,
+                                    95u8,
+                                    214u8,
+                                    29u8,
+                                    0u8,
+                                    128u8,
+                                    210u8,
+                                    30u8,
+                                    0u8,
+                                    128u8,
+                                    210u8,
+                                    240u8,
+                                    3u8,
+                                    193u8,
+                                    168u8,
+                                    0u8,
+                                    2u8,
+                                    63u8,
+                                    214u8,
+                                    0u8,
+                                    0u8,
+                                    128u8,
+                                    210u8,
+                                    168u8,
+                                    11u8,
+                                    128u8,
+                                    210u8,
+                                    1u8,
+                                    0u8,
+                                    0u8,
+                                    212u8,
+                                ];
+                            let src = unsafe { builtin.mem.ptr_addr(code.ref) }
+                            unsafe {
+                                builtin.mem.copy_bytes_nonoverlapping(page, src, 60usize);
+                            }
+                            let mp = unsafe { linux.sys_mprotect(page, page_sz, MemProt.READ_EXEC.to_linux_bits()) }
+                            if linux.is_syscall_err(mp) {
+                                let _ = unsafe { linux.sys_munmap(page, page_sz) }
+                                clone_stub_state.store(0u32, AtomicOrdering.release);
+                                futex_wake_all(clone_stub_state.ref);
+                                return error IoErr.Os(0i64 - mp);
+                            }
+                            unsafe {
+                                asm_a64.clear_icache(page, 60usize);
+                            }
+                        } else {
+                            let code: Array<u8, 45> =
+                                [
+                                    72u8,
+                                    131u8,
+                                    238u8,
+                                    16u8, -- sub $0x10, %rsi
+                                    76u8,
+                                    137u8,
+                                    6u8, -- mov %r8, (%rsi)
+                                    76u8,
+                                    137u8,
+                                    78u8,
+                                    8u8, -- mov %r9, 8(%rsi)
+                                    73u8,
+                                    137u8,
+                                    202u8, -- mov %rcx, %r10
+                                    69u8,
+                                    49u8,
+                                    192u8, -- xor %r8d, %r8d
+                                    184u8,
+                                    56u8,
+                                    0u8,
+                                    0u8,
+                                    0u8, -- mov $56, %eax (SYS_CLONE)
+                                    15u8,
+                                    5u8, -- syscall
+                                    72u8,
+                                    133u8,
+                                    192u8, -- test %rax, %rax
+                                    116u8,
+                                    1u8, -- jz +1 (.child)
+                                    195u8, -- ret (parent returns tid / -errno)
+                                    49u8,
+                                    237u8, -- xor %ebp, %ebp (.child)
+                                    88u8, -- pop %rax (entry)
+                                    95u8, -- pop %rdi (arg; %rsp now 16B aligned)
+                                    255u8,
+                                    208u8, -- call *%rax (%rsp%16 == 8 per SysV ABI)
+                                    184u8,
+                                    60u8,
+                                    0u8,
+                                    0u8,
+                                    0u8, -- mov $60, %eax (SYS_EXIT)
+                                    49u8,
+                                    255u8, -- xor %edi, %edi
+                                    15u8,
+                                    5u8, -- syscall
+                                ];
+                            let src = unsafe { builtin.mem.ptr_addr(code.ref) }
+                            unsafe {
+                                builtin.mem.copy_bytes_nonoverlapping(page, src, 45usize);
+                            }
+                            let mp = unsafe { linux.sys_mprotect(page, page_sz, MemProt.READ_EXEC.to_linux_bits()) }
+                            if linux.is_syscall_err(mp) {
+                                let _ = unsafe { linux.sys_munmap(page, page_sz) }
+                                clone_stub_state.store(0u32, AtomicOrdering.release);
+                                futex_wake_all(clone_stub_state.ref);
+                                return error IoErr.Os(0i64 - mp);
+                            }
                         }
                         clone_stub_addr.store(page.as(u64), AtomicOrdering.relaxed);
                         clone_stub_state.store(2u32, AtomicOrdering.release);
@@ -561,7 +651,7 @@ fn ensure_linux_clone_trampoline() -> !IoErr LinuxCloneStubFn {
 fn alloc_linux_thread_stack(requested: ?usize) -> !IoErr Tuple<usize, usize, usize> {
     let raw_sz = requested.unwrap_or(DEFAULT_THREAD_STACK_BYTES);
     let eff_sz = if raw_sz < MIN_THREAD_STACK_BYTES { MIN_THREAD_STACK_BYTES } else { raw_sz }
-    let guard = linux.OS_PAGE_SIZE;
+    let guard = linux.runtime_page_size();
     let stack_bytes? = builtin.mem.align_up_usize(eff_sz, guard) else { return error IoErr.Os(22i64); }
     let total? = builtin.mem.checked_add_usize(stack_bytes, guard) else { return error IoErr.Os(22i64); }
     let mapped = unsafe { linux.sys_mmap(0usize, total, MemProt.READ_WRITE.to_linux_bits(), MmapFlags.PRIVATE_ANON.to_linux_bits(), -1i32, 0i64) }

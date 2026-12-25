@@ -44,6 +44,10 @@ pub pure comptime fn os_page_size() -> usize {
     }
 }
 
+pub fn runtime_page_size() -> usize {
+    inline if build.target.is_linux() { linux.runtime_page_size() } else { os_page_size() }
+}
+
 pub fn stdin_handle() -> i64 {
     inline if build.target.is_linux() {
         linux.stdin_handle()

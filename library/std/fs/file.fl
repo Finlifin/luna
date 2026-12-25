@@ -42,7 +42,7 @@ pub unsafe fn copy_os_path_to_cstr(path: OsPathBytes, buf_addr: usize, buf_cap: 
 }
 
 pub fn open_os_path_at(dirfd: i32, path: OsPathBytes, flags: OpenFlags, mode: u32) -> !IoErr OwnedFd {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+    inline if hal.linux.is_linux_native_arch() {
         var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
         let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) }
         let _ = unsafe { copy_os_path_to_cstr(path, buf_addr, PATH_BUF_CAP) }!;
@@ -66,7 +66,7 @@ pub fn open_os_path_at(dirfd: i32, path: OsPathBytes, flags: OpenFlags, mode: u3
 }
 
 pub fn unlink_os_path_at(dirfd: i32, path: OsPathBytes, unlink_flags: i32) -> !IoErr void {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+    inline if hal.linux.is_linux_native_arch() {
         var buf = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
         let buf_addr = unsafe { builtin.mem.ptr_addr(buf.as_mut_ptr()) }
         let _ = unsafe { copy_os_path_to_cstr(path, buf_addr, PATH_BUF_CAP) }!;

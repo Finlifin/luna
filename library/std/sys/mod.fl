@@ -27,6 +27,7 @@ pub use .hal.{
     realtime_now,
     remove_dir,
     rename_path,
+    runtime_page_size,
     seek_handle,
     set_file_len,
     sleep_ns,

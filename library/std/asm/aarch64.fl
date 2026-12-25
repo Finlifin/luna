@@ -1,0 +1,147 @@
+{-
+    Target AArch64 low-level assembly, Linux syscall, barrier, timer, and
+    cache-maintenance intrinsic tags (`std.asm.aarch64`).
+
+    All `AArch64` enum variants are host runtime-only intrinsics lowered
+    directly by the LLVM backend:
+    - `svc0`..`svc6`: Linux AArch64 kernel syscalls (`svc #0`, syscall number
+      in `x8`, arguments in `x0`..`x5`, signed `i64` return in `x0`).
+    - `yield_hint`: `yield` SMT/spin-wait hint (`llvm.aarch64.hint(1)`).
+    - `prefetch`: read-intent L1 cache line prefetch (`prfm pldl1keep`).
+    - `cntvct_el0`: EL0-readable virtual timer counter (`mrs x0, cntvct_el0`).
+    - `ctr_el0`: cache type register (`mrs x0, ctr_el0`) for I/D cache line sizing.
+    - `dmb_ish` / `dmb_ishld` / `dmb_ishst` / `dsb_ish` / `isb`: architectural
+      memory and instruction synchronization barriers.
+    - `dc_cvau` / `ic_ivau`: data-cache clean to PoU and instruction-cache
+      invalidate to PoU for W^X trampoline and JIT code publication.
+-}
+^attrs.compilation.intrinsic_enum
+pub enum AArch64 {
+    -- Linux AArch64 raw syscalls (nr in x8; args in x0..x5; returns i64 in x0).
+    svc0,
+    svc1,
+    svc2,
+    svc3,
+    svc4,
+    svc5,
+    svc6,
+
+    -- Scalar architectural hints, timers, barriers, and cache maintenance.
+    yield_hint,
+    prefetch,
+    cntvct_el0,
+    ctr_el0,
+    dmb_ish,
+    dmb_ishld,
+    dmb_ishst,
+    dsb_ish,
+    isb,
+    dc_cvau,
+    ic_ivau,
+}
+
+-- ── Typed Linux AArch64 Syscall Wrappers ─────────────────────────────────────
+pub unsafe fn svc0(nr: u64) -> i64 {
+    AArch64.svc0'intrinsic(nr).as(i64)
+}
+
+pub unsafe fn svc1(nr: u64, a0: u64) -> i64 {
+    AArch64.svc1'intrinsic(nr, a0).as(i64)
+}
+
+pub unsafe fn svc2(nr: u64, a0: u64, a1: u64) -> i64 {
+    AArch64.svc2'intrinsic(nr, a0, a1).as(i64)
+}
+
+pub unsafe fn svc3(nr: u64, a0: u64, a1: u64, a2: u64) -> i64 {
+    AArch64.svc3'intrinsic(nr, a0, a1, a2).as(i64)
+}
+
+pub unsafe fn svc4(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64) -> i64 {
+    AArch64.svc4'intrinsic(nr, a0, a1, a2, a3).as(i64)
+}
+
+pub unsafe fn svc5(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i64 {
+    AArch64.svc5'intrinsic(nr, a0, a1, a2, a3, a4).as(i64)
+}
+
+pub unsafe fn svc6(nr: u64, a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64 {
+    AArch64.svc6'intrinsic(nr, a0, a1, a2, a3, a4, a5).as(i64)
+}
+
+-- ── Architectural Hints, Timers, Barriers & Cache Coherency ──────────────────
+pub unsafe fn yield_hint() {
+    AArch64.yield_hint'intrinsic();
+}
+
+pub unsafe fn prefetch(addr: usize) {
+    AArch64.prefetch'intrinsic(addr);
+}
+
+pub unsafe fn cntvct_el0() -> u64 {
+    AArch64.cntvct_el0'intrinsic().as(u64)
+}
+
+pub unsafe fn ctr_el0() -> u64 {
+    AArch64.ctr_el0'intrinsic().as(u64)
+}
+
+pub unsafe fn dmb_ish() {
+    AArch64.dmb_ish'intrinsic();
+}
+
+pub unsafe fn dmb_ishld() {
+    AArch64.dmb_ishld'intrinsic();
+}
+
+pub unsafe fn dmb_ishst() {
+    AArch64.dmb_ishst'intrinsic();
+}
+
+pub unsafe fn dsb_ish() {
+    AArch64.dsb_ish'intrinsic();
+}
+
+pub unsafe fn isb() {
+    AArch64.isb'intrinsic();
+}
+
+pub unsafe fn dc_cvau(addr: usize) {
+    AArch64.dc_cvau'intrinsic(addr);
+}
+
+pub unsafe fn ic_ivau(addr: usize) {
+    AArch64.ic_ivau'intrinsic(addr);
+}
+
+{-
+    Clean data cache lines and invalidate instruction cache lines covering
+    `[start, start + len)` per the ARMv8 Architecture Reference Manual
+    (`dc cvau` -> `dsb ish` -> `ic ivau` -> `dsb ish` -> `isb`).
+-}
+pub unsafe fn clear_icache(start: usize, len: usize) {
+    return while len == 0usize;
+    let ctr = ctr_el0();
+    let iline_log2 = builtin.math.bit_and(ctr, 15u64)'bitvec[0..32].as(u32);
+    let dline_log2 = builtin.math.bit_and(builtin.math.wrapping_shr(ctr, 16u32), 15u64)'bitvec[0..32].as(u32);
+    let dline = builtin.math.wrapping_shl(4usize, dline_log2);
+    let iline = builtin.math.wrapping_shl(4usize, iline_log2);
+    let dstep = if dline == 0usize { 4usize } else { dline }
+    let istep = if iline == 0usize { 4usize } else { iline }
+    let end = start +% len;
+
+    var dcur = builtin.math.bit_and(start, builtin.math.bit_xor(builtin.mem.usize_max(), dstep - 1usize));
+    while dcur < end {
+        dc_cvau(dcur);
+        dcur = dcur +% dstep;
+    }
+    dsb_ish();
+
+    var icur = builtin.math.bit_and(start, builtin.math.bit_xor(builtin.mem.usize_max(), istep - 1usize));
+    while icur < end {
+        ic_ivau(icur);
+        icur = icur +% istep;
+    }
+    dsb_ish();
+    isb();
+}

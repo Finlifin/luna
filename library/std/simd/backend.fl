@@ -168,6 +168,30 @@ pub pure comptime fn has_neon() -> bool {
     build.target.is_arch(.aarch64)
 }
 
+pub pure comptime fn has_crc() -> bool {
+    build.target.is_arch(.aarch64) and build.target.has_feature(.crc)
+}
+
+pub pure comptime fn has_aes() -> bool {
+    build.target.is_arch(.aarch64) and build.target.has_feature(.aes)
+}
+
+pub pure comptime fn has_sha2() -> bool {
+    build.target.is_arch(.aarch64) and build.target.has_feature(.sha2)
+}
+
+pub pure comptime fn has_dotprod() -> bool {
+    build.target.is_arch(.aarch64) and build.target.has_feature(.dotprod)
+}
+
+pub pure comptime fn has_sve() -> bool {
+    build.target.is_arch(.aarch64) and build.target.has_feature(.sve)
+}
+
+pub pure comptime fn has_sve2() -> bool {
+    build.target.is_arch(.aarch64) and build.target.has_feature(.sve2)
+}
+
 pub pure comptime fn native_vector_bytes() -> usize {
     when {
         has_avx512bw() => 64usize,

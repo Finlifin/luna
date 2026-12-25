@@ -1,3 +1,4 @@
+use hal;
 use mem.allocator.{AllocErr, Allocator, RawBlock, usize_size_align}
 use mem.layout.Layout;
 use std.os.linux;
@@ -6,7 +7,7 @@ use sys;
 {-
     Direct OS page allocator (`PageAllocator`) backed by `std.sys` across
     Linux, macOS, Unix, and Windows (with zero-libc `mmap`/`mremap`/`madvise`
-    fast paths on Linux x86-64 and `VirtualAlloc`/`VirtualFree` on Windows).
+    fast paths on Linux x86-64/aarch64 and `VirtualAlloc`/`VirtualFree` on Windows).
 -}
 pub const OS_PAGE_SIZE: usize = sys.os_page_size();
 
@@ -14,11 +15,22 @@ pub pure fn page_size() -> usize {
     OS_PAGE_SIZE
 }
 
+pub fn runtime_page_size() -> usize {
+    sys.runtime_page_size()
+}
+
 pub pure fn align_up_page(size: usize) -> ?usize {
     if size == 0 {
         return 0;
     }
     builtin.mem.align_up_usize(size, OS_PAGE_SIZE)
+}
+
+pub fn align_up_runtime_page(size: usize) -> ?usize {
+    if size == 0 {
+        return 0;
+    }
+    builtin.mem.align_up_usize(size, runtime_page_size())
 }
 
 pure fn is_aligned_usize(addr: usize, align: usize) -> bool {
@@ -63,7 +75,7 @@ pub unsafe fn reserved_bytes(addr: usize, bytes: usize) -> usize {
 }
 
 pub unsafe fn map_pages(bytes: usize) -> !AllocErr usize {
-    map_aligned_region(bytes, OS_PAGE_SIZE)
+    map_aligned_region(bytes, runtime_page_size())
 }
 
 -- Supply the original returned address and size. Only can_split_pages()
@@ -123,8 +135,9 @@ pub unsafe fn map_aligned_region(bytes: usize, align: usize) -> !AllocErr usize 
     if bytes == 0 or align == 0 or builtin.math.bit_and(align, align - 1) != 0 {
         return error AllocErr.InvalidLayout;
     }
-    let size? = align_up_page(bytes) else { return error AllocErr.InvalidLayout; }
-    let alignment = if align < OS_PAGE_SIZE { OS_PAGE_SIZE } else { align }
+    let granule = runtime_page_size();
+    let size? = builtin.mem.align_up_usize(bytes, granule) else { return error AllocErr.InvalidLayout; }
+    let alignment = if align < granule { granule } else { align }
     inline if can_split_pages() {
         map_trimmable(size, alignment)
     } else {
@@ -146,7 +159,7 @@ pub unsafe fn advise_dontneed(addr: usize, bytes: usize) {
     if addr == 0 or bytes == 0 {
         return;
     }
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+    inline if hal.linux.is_linux_native_arch() {
         let _ = linux.madvise(addr, bytes, linux.MADV_DONTNEED);
     }
 }
@@ -155,7 +168,7 @@ pub unsafe fn advise_free(addr: usize, bytes: usize) {
     if addr == 0 or bytes == 0 {
         return;
     }
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+    inline if hal.linux.is_linux_native_arch() {
         let _ = linux.madvise(addr, bytes, linux.MADV_FREE);
     }
 }
@@ -164,7 +177,7 @@ pub unsafe fn advise_hugepage(addr: usize, bytes: usize) {
     if addr == 0 or bytes == 0 {
         return;
     }
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+    inline if hal.linux.is_linux_native_arch() {
         let _ = linux.madvise(addr, bytes, linux.MADV_HUGEPAGE);
     }
 }
@@ -192,7 +205,7 @@ pub fn page_allocate(layout: Layout) -> !AllocErr RawBlock {
             null => error AllocErr.InvalidLayout,
         }
     }
-    let mapped? = align_up_page(size) else { return error AllocErr.InvalidLayout; }
+    let mapped? = align_up_runtime_page(size) else { return error AllocErr.InvalidLayout; }
     let addr = unsafe { map_aligned_region(mapped, align) }!;
     unsafe { RawBlock.from_raw_parts(addr, layout) }
 }
@@ -203,7 +216,7 @@ pub unsafe fn page_deallocate(block: RawBlock) {
     if size == 0 or addr == 0 {
         return;
     }
-    let mapped? = align_up_page(size) else { return; }
+    let mapped? = align_up_runtime_page(size) else { return; }
     unmap_pages(addr, mapped);
 }
 
@@ -218,13 +231,13 @@ pub unsafe fn page_reallocate(block: RawBlock, new_layout: Layout) -> !AllocErr 
         }
     }
     return page_allocate(new_layout) while old_size == 0;
-    let old_mapped? = align_up_page(old_size) else { return error AllocErr.InvalidLayout; }
-    let new_mapped? = align_up_page(new_size) else { return error AllocErr.InvalidLayout; }
+    let old_mapped? = align_up_runtime_page(old_size) else { return error AllocErr.InvalidLayout; }
+    let new_mapped? = align_up_runtime_page(new_size) else { return error AllocErr.InvalidLayout; }
     let old_addr = block.address();
     if old_mapped == new_mapped and is_aligned_usize(old_addr, new_align) {
         return RawBlock.from_raw_parts(old_addr, new_layout);
     }
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+    inline if hal.linux.is_linux_native_arch() and can_split_pages() {
         if new_align <= OS_PAGE_SIZE {
             let res = linux.mremap(old_addr, old_mapped, new_mapped, linux.MREMAP_MAYMOVE, 0);
             if not linux.is_syscall_err(res) {
@@ -255,7 +268,7 @@ unsafe impl Allocator for PageAllocator {
 
     fn allocate_zeroed(*self, layout: Layout) -> !AllocErr RawBlock {
         let block = page_allocate(layout)!;
-        inline if not (build.target.is_linux() and build.target.is_arch(.x86_64)) {
+        inline if not hal.linux.is_linux_native_arch() {
             let size = layout.byte_size_usize() match {
                 bytes? => bytes,
                 null => {

@@ -306,7 +306,7 @@ where
             err => return error map_alloc_err(err),
         }
         let slab_addr = block.address();
-        inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        inline if linux.is_linux_native_arch() {
             let total_usize = layout.byte_size_usize().unwrap_or(0usize);
             if slot_bytes <= 4096usize {
                 if total_usize >= 2097152usize {
@@ -442,11 +442,11 @@ mod guard_pal {
 }
 
 pure comptime fn target_supports_hardware_guard_pages() -> bool {
-    (build.target.is_linux() and build.target.is_arch(.x86_64)) or build.target.is_unix() or build.target.is_windows()
+    linux.is_linux_native_arch() or build.target.is_unix() or build.target.is_windows()
 }
 
 unsafe fn protect_guard_page(addr: usize, guard_bytes: usize) -> !StackPoolErr void {
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+    inline if linux.is_linux_native_arch() {
         let mp = linux.sys_mprotect(addr, guard_bytes, MemProt.NONE.to_linux_bits());
         if linux.is_syscall_err(mp) {
             return error StackPoolErr.GuardPageSetupFailed(IoErr.Os(0i64 - mp));
@@ -472,7 +472,7 @@ unsafe fn protect_guard_page(addr: usize, guard_bytes: usize) -> !StackPoolErr v
 
 unsafe fn map_guarded_stack(aligned_bytes: usize, guard_bytes: usize) -> !StackPoolErr Tuple<usize, usize, usize> {
     let total? = builtin.mem.checked_add_usize(aligned_bytes, guard_bytes) else { return error StackPoolErr.InvalidSlotAlignment; }
-    let map_base = inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+    let map_base = inline if linux.is_linux_native_arch() {
         let mapped = linux.sys_mmap(0usize, total, MemProt.READ_WRITE.to_linux_bits(), MmapFlags.PRIVATE_ANON.to_linux_bits(), -1i32, 0i64);
         return error StackPoolErr.OutOfMemory while linux.is_syscall_err(mapped);
         mapped'bitvec.as(u64).as(usize)
@@ -500,7 +500,7 @@ unsafe fn map_guarded_stack(aligned_bytes: usize, guard_bytes: usize) -> !StackP
 
 unsafe fn unmap_guarded_stack(map_base: usize, total_bytes: usize) {
     return while map_base == 0usize or total_bytes == 0usize;
-    inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+    inline if linux.is_linux_native_arch() {
         let _ = linux.sys_munmap(map_base, total_bytes);
     } else {
         hal.free_pages(map_base, total_bytes);
@@ -566,7 +566,7 @@ where
             GuardedStackPool<.A = A, .allocator = alloc> {
                 pool_uid: allocate_pool_uid(),
                 default_stack_bytes: aligned,
-                guard_bytes: hal.os_page_size(),
+                guard_bytes: hal.runtime_page_size(),
                 max_cached_slots: max_cached,
                 free_slots: Vec<CachedGuardedSlot, .A = A, .allocator = alloc>.new(),
                 active_count: 0,
@@ -653,7 +653,7 @@ where
             free_cached_slot(guard_bytes, cached);
             return;
         }
-        inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
+        inline if linux.is_linux_native_arch() {
             let _ = linux.sys_madvise(stack_base, slot_bytes, linux.MADV_DONTNEED);
         }
         self.free_slots.try_push(cached) match {

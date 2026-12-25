@@ -1,3 +1,4 @@
+use asm.aarch64.AArch64;
 use asm.x86.X86;
 use attrs.compilation.inline_never;
 
@@ -9,6 +10,10 @@ pub fn spin_loop() -> void {
     inline if build.target.is_arch(.x86_64) {
         unsafe {
             X86.pause'intrinsic();
+        }
+    } else if build.target.is_arch(.aarch64) {
+        unsafe {
+            AArch64.yield_hint'intrinsic();
         }
     }
 }

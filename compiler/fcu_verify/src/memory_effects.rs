@@ -8716,7 +8716,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     }
                 };
 
-                let is_syscall = op_short.starts_with("syscall") && op_short.len() == 8;
+                let is_syscall = (op_short.starts_with("syscall") && op_short.len() == 8)
+                    || (op_short.starts_with("svc") && op_short.len() == 4);
                 let is_system_by_name = is_syscall
                     || canon_name.contains("System.")
                     || matches!(
@@ -8752,10 +8753,20 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             | "volatile_read"
                             | "volatile_write"
                             | "pause"
+                            | "yield_hint"
                             | "rdtsc"
+                            | "cntvct_el0"
+                            | "ctr_el0"
                             | "lfence"
                             | "sfence"
                             | "mfence"
+                            | "dmb_ish"
+                            | "dmb_ishld"
+                            | "dmb_ishst"
+                            | "dsb_ish"
+                            | "isb"
+                            | "dc_cvau"
+                            | "ic_ivau"
                     );
                 let is_abort_by_name = canon_name.contains("Control.")
                     || matches!(

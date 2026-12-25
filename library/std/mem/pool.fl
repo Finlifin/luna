@@ -1,3 +1,4 @@
+use asm.aarch64.AArch64;
 use asm.x86.X86;
 use builtin.mem.drop as retire_value;
 use mem.allocator.{AllocErr, Allocator, DefaultAllocator, RawBlock, usize_size_align}
@@ -233,6 +234,12 @@ where
                 if next != 0 {
                     unsafe {
                         X86.prefetch_t0'intrinsic(next);
+                    }
+                }
+            } else if build.target.is_linux() and build.target.is_arch(.aarch64) {
+                if next != 0 {
+                    unsafe {
+                        AArch64.prefetch'intrinsic(next);
                     }
                 }
             }

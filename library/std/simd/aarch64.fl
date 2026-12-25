@@ -1,0 +1,150 @@
+{-
+    AArch64 architectural NEON vector helpers, feature queries, timers,
+    barriers, and cache-maintenance operations (`std.simd.aarch64`).
+
+    All 128-bit vector arguments and return values use first-class
+    `Simd<T, N>` (`u8x16`, `i32x4`, `u64x2`, `f32x4`, `f64x2`) lowering
+    directly to LLVM `<N x T>` NEON registers with zero stack spills.
+-}
+use simd.backend.{
+    has_aes as backend_has_aes,
+    has_crc as backend_has_crc,
+    has_dotprod as backend_has_dotprod,
+    has_neon as backend_has_neon,
+    has_sha2 as backend_has_sha2,
+    has_sve as backend_has_sve,
+    has_sve2 as backend_has_sve2,
+}
+use simd.vec.{f32x4, f64x2, i32x4, u64x2, u8x16}
+use std.asm.aarch64 as asm_a64;
+
+-- ── Feature Detection (re-exported for convenience) ─────────────────────────
+pub pure comptime fn has_neon() -> bool = backend_has_neon();
+pub pure comptime fn has_crc() -> bool = backend_has_crc();
+pub pure comptime fn has_aes() -> bool = backend_has_aes();
+pub pure comptime fn has_sha2() -> bool = backend_has_sha2();
+pub pure comptime fn has_dotprod() -> bool = backend_has_dotprod();
+pub pure comptime fn has_sve() -> bool = backend_has_sve();
+pub pure comptime fn has_sve2() -> bool = backend_has_sve2();
+
+-- ── Architectural Hints, Timers, Barriers & Cache Maintenance ───────────────
+pub unsafe fn yield_hint() {
+    asm_a64.yield_hint();
+}
+
+pub unsafe fn prefetch(addr: usize) {
+    asm_a64.prefetch(addr);
+}
+
+pub unsafe fn cntvct_el0() -> u64 {
+    asm_a64.cntvct_el0()
+}
+
+pub unsafe fn ctr_el0() -> u64 {
+    asm_a64.ctr_el0()
+}
+
+pub unsafe fn dmb_ish() {
+    asm_a64.dmb_ish();
+}
+
+pub unsafe fn dmb_ishld() {
+    asm_a64.dmb_ishld();
+}
+
+pub unsafe fn dmb_ishst() {
+    asm_a64.dmb_ishst();
+}
+
+pub unsafe fn dsb_ish() {
+    asm_a64.dsb_ish();
+}
+
+pub unsafe fn isb() {
+    asm_a64.isb();
+}
+
+pub unsafe fn clear_icache(start: usize, len: usize) {
+    asm_a64.clear_icache(start, len);
+}
+
+-- ── 128-Bit Advanced SIMD (NEON) Vector Helpers ─────────────────────────────
+pub unsafe fn vld1q_u8(addr: usize) -> u8x16 {
+    u8x16.load_unaligned_addr(addr)
+}
+
+pub unsafe fn vst1q_u8(addr: usize, v: u8x16) {
+    v.store_unaligned_addr(addr);
+}
+
+pub pure fn vdupq_n_u8(b: u8) -> u8x16 {
+    u8x16.splat(b)
+}
+
+pub pure fn vandq_u8(a: u8x16, b: u8x16) -> u8x16 {
+    a.bit_and(b)
+}
+
+pub pure fn vorrq_u8(a: u8x16, b: u8x16) -> u8x16 {
+    a.bit_or(b)
+}
+
+pub pure fn veorq_u8(a: u8x16, b: u8x16) -> u8x16 {
+    a.bit_xor(b)
+}
+
+pub pure fn vaddq_u8(a: u8x16, b: u8x16) -> u8x16 {
+    a + b
+}
+
+pub pure fn vsubq_u8(a: u8x16, b: u8x16) -> u8x16 {
+    a - b
+}
+
+pub pure fn vminq_u8(a: u8x16, b: u8x16) -> u8x16 {
+    a.min(b)
+}
+
+pub pure fn vmaxq_u8(a: u8x16, b: u8x16) -> u8x16 {
+    a.max(b)
+}
+
+pub pure fn vqtbl1q_u8(table: u8x16, idx: u8x16) -> u8x16 {
+    table.swizzle_dyn(idx)
+}
+
+pub pure fn vaddq_s32(a: i32x4, b: i32x4) -> i32x4 {
+    a + b
+}
+
+pub pure fn vsubq_s32(a: i32x4, b: i32x4) -> i32x4 {
+    a - b
+}
+
+pub pure fn vaddq_u64(a: u64x2, b: u64x2) -> u64x2 {
+    a + b
+}
+
+pub pure fn vaddq_f32(a: f32x4, b: f32x4) -> f32x4 {
+    a + b
+}
+
+pub pure fn vmulq_f32(a: f32x4, b: f32x4) -> f32x4 {
+    a * b
+}
+
+pub pure fn vaddq_f64(a: f64x2, b: f64x2) -> f64x2 {
+    a + b
+}
+
+pub pure fn vsubq_f64(a: f64x2, b: f64x2) -> f64x2 {
+    a - b
+}
+
+pub pure fn vmulq_f64(a: f64x2, b: f64x2) -> f64x2 {
+    a * b
+}
+
+pub pure fn vdivq_f64(a: f64x2, b: f64x2) -> f64x2 {
+    a / b
+}

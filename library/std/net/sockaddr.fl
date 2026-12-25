@@ -26,7 +26,7 @@ pub pure comptime fn is_bsd_sockaddr() -> bool {
 }
 
 pure comptime fn use_linux_net_hal() -> bool {
-    build.target.is_linux() and build.target.is_arch(.x86_64)
+    linux.is_linux_native_arch()
 }
 
 pure comptime fn use_posix_net_fallback() -> bool {
