@@ -22,6 +22,18 @@ impl SourceSpan {
         SourceSpan { file: file, start: start.as(usize), end: end.as(usize), expansion_id: expansion_id.as(isize) }
     }
 
+    pub pure comptime fn file(self) -> str = self.file;
+
+    pub pure comptime fn start(self) -> usize = self.start;
+
+    pub pure comptime fn end(self) -> usize = self.end;
+
+    pub pure comptime fn expansion_id(self) -> isize = self.expansion_id;
+
+    pub pure comptime fn byte_len(self) -> usize = if self.end > self.start { self.end - self.start } else { 0usize }
+
+    pub pure comptime fn is_empty(self) -> bool = self.start >= self.end;
+
     pub pure comptime fn is_synthetic(self) -> bool {
         self.file == "<synthetic>" and self.start == 0usize and self.end == 0usize
     }

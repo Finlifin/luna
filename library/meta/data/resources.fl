@@ -187,7 +187,7 @@ comptime impl ComptimeClone for List<T> where T :- ComptimeClone {
         let count = self.len();
         var index: Integer = 0;
         while index < count {
-            out.append(self[index].as(ComptimeClone).clone());
+            out = out.appended(self[index].as(ComptimeClone).clone());
             index = index + 1;
         }
         out

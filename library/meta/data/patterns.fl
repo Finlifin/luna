@@ -30,9 +30,9 @@ comptime impl ComptimeListPatternView for List<T> where T {
     }
 
     comptime fn list_pattern_view_rest(self, start: usize) -> List<T> {
-        self.slice(start.as(Integer), self.len()) match {
-            rest? => rest,
-            null => [],
+        self.sliced(start.as(Integer), self.len()) match {
+            rest! => rest,
+            error _ => [],
         }
     }
 }
@@ -56,7 +56,10 @@ comptime impl ConcatPatternView for List<T> where T :- ComptimeEq {
             }
             index = index + 1;
         }
-        self.slice(plen, slen)
+        self.sliced(plen, slen) match {
+            rest! => rest,
+            error _ => null,
+        }
     }
 
     comptime fn concat_pattern_view_strip_suffix_comptime(self, part: List<T>) -> ?List<T> {
@@ -73,7 +76,10 @@ comptime impl ConcatPatternView for List<T> where T :- ComptimeEq {
             }
             index = index + 1;
         }
-        self.slice(0, start)
+        self.sliced(0, start) match {
+            rest! => rest,
+            error _ => null,
+        }
     }
 }
 

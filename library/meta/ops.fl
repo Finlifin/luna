@@ -1,5 +1,7 @@
 use List;
+use ast.token_buffer.TokenBuffer;
 use builtin.{Float, Integer, Type, bf16, bool, f16, f32, f64, str, void}
+use data.object.Object;
 use data.text.ComptimeTextBytes;
 
 {- Comptime operator protocol companions for meta.ops.
@@ -103,6 +105,22 @@ comptime impl ComptimeAdd<.Rhs = List<T>, .postfix = "+"> for List<T> where T: T
 
     pure comptime fn add(self, rhs: List<T>) -> List<T> {
         List<T>.concat(self, rhs)
+    }
+}
+
+comptime impl ComptimeAdd<.Rhs = Object, .postfix = "+"> for Object {
+    assoc Output: Type = Object;
+
+    pure comptime fn add(self, rhs: Object) -> Object {
+        Object.concat(self, rhs)
+    }
+}
+
+comptime impl ComptimeAdd<.Rhs = TokenBuffer, .postfix = "+"> for TokenBuffer {
+    assoc Output: Type = TokenBuffer;
+
+    pure comptime fn add(self, rhs: TokenBuffer) -> TokenBuffer {
+        TokenBuffer.concat(self, rhs)
     }
 }
 

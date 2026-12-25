@@ -10,8 +10,8 @@ use numeric.ordering.ComptimeOrd;
 pub pure comptime trait ComptimeErrorResultOps where T, E {
     comptime fn is_ok(self) -> bool;
     comptime fn is_err(self) -> bool;
-    comptime fn is_ok_and(self, pred: %c comptime fn(T) -> bool) -> bool where c: Type.vars.Closure;
-    comptime fn is_err_and(self, pred: %c comptime fn(E) -> bool) -> bool where c: Type.vars.Closure;
+    comptime fn is_ok_and(self, lambda pred: %c comptime fn(T) -> bool) -> bool where c: Type.vars.Closure;
+    comptime fn is_err_and(self, lambda pred: %c comptime fn(E) -> bool) -> bool where c: Type.vars.Closure;
     comptime fn contains(self, expected: T) -> bool
     where
         requires T :- ComptimeEq;
@@ -22,21 +22,21 @@ pub pure comptime trait ComptimeErrorResultOps where T, E {
     comptime fn ok(self) -> ?T;
     comptime fn err(self) -> ?E;
 
-    comptime fn inspect(self, observer: %c comptime fn(T)) -> !E T where c: Type.vars.Closure;
-    comptime fn inspect_err(self, observer: %c comptime fn(E)) -> !E T where c: Type.vars.Closure;
-    comptime fn map(self, f: %c comptime fn(T) -> U) -> !E U where U, c: Type.vars.Closure;
-    comptime fn map_err(self, f: %c comptime fn(E) -> F) -> !F T where F, c: Type.vars.Closure;
-    comptime fn map_or(self, default_val: U, f: %c comptime fn(T) -> U) -> U where U, c: Type.vars.Closure;
+    comptime fn inspect(self, lambda observer: %c comptime fn(T)) -> !E T where c: Type.vars.Closure;
+    comptime fn inspect_err(self, lambda observer: %c comptime fn(E)) -> !E T where c: Type.vars.Closure;
+    comptime fn map(self, lambda f: %c comptime fn(T) -> U) -> !E U where U, c: Type.vars.Closure;
+    comptime fn map_err(self, lambda f: %c comptime fn(E) -> F) -> !F T where F, c: Type.vars.Closure;
+    comptime fn map_or(self, default_val: U, lambda f: %c comptime fn(T) -> U) -> U where U, c: Type.vars.Closure;
     comptime fn map_or_else(
         self,
-        default_fn: %c1 comptime fn(E) -> U,
-        f: %c2 comptime fn(T) -> U,
+        lambda default_fn: %c1 comptime fn(E) -> U,
+        lambda f: %c2 comptime fn(T) -> U,
     ) -> U where U, c1: Type.vars.Closure, c2: Type.vars.Closure;
 
-    comptime fn and_then(self, f: %c comptime fn(T) -> !E U) -> !E U where U, c: Type.vars.Closure;
-    comptime fn or_else(self, f: %c comptime fn(E) -> !F T) -> !F T where F, c: Type.vars.Closure;
+    comptime fn and_then(self, lambda f: %c comptime fn(T) -> !E U) -> !E U where U, c: Type.vars.Closure;
+    comptime fn or_else(self, lambda f: %c comptime fn(E) -> !F T) -> !F T where F, c: Type.vars.Closure;
     comptime fn unwrap_or(self, fallback: T) -> T;
-    comptime fn unwrap_or_else(self, fallback: %c comptime fn(E) -> T) -> T where c: Type.vars.Closure;
+    comptime fn unwrap_or_else(self, lambda fallback: %c comptime fn(E) -> T) -> T where c: Type.vars.Closure;
     comptime fn unwrap_or_default(self) -> T
     where
         requires T :- ComptimeDefault;
@@ -73,13 +73,13 @@ comptime impl ComptimeErrorResultOps<T, E> for !E T where T, E {
 
     comptime fn is_err(self) -> bool = not self.as(ComptimeErrorResultOps<T, E>).is_ok();
 
-    comptime fn is_ok_and(self, pred: %c comptime fn(T) -> bool) -> bool where c: Type.vars.Closure =
+    comptime fn is_ok_and(self, lambda pred: %c comptime fn(T) -> bool) -> bool where c: Type.vars.Closure =
         self match {
             value! => pred(value),
             error _ => false,
         }
 
-    comptime fn is_err_and(self, pred: %c comptime fn(E) -> bool) -> bool where c: Type.vars.Closure =
+    comptime fn is_err_and(self, lambda pred: %c comptime fn(E) -> bool) -> bool where c: Type.vars.Closure =
         self match {
             _! => false,
             error failure => pred(failure),
@@ -114,7 +114,7 @@ comptime impl ComptimeErrorResultOps<T, E> for !E T where T, E {
         }
 
     -- Invoke the observer with the successful value and preserve the result.
-    comptime fn inspect(self, observer: %c comptime fn(T)) -> !E T where c: Type.vars.Closure =
+    comptime fn inspect(self, lambda observer: %c comptime fn(T)) -> !E T where c: Type.vars.Closure =
         self match {
             value! =>
                 do {
@@ -124,7 +124,7 @@ comptime impl ComptimeErrorResultOps<T, E> for !E T where T, E {
             error failure => error failure,
         }
 
-    comptime fn inspect_err(self, observer: %c comptime fn(E)) -> !E T where c: Type.vars.Closure =
+    comptime fn inspect_err(self, lambda observer: %c comptime fn(E)) -> !E T where c: Type.vars.Closure =
         self match {
             value! => value,
             error failure =>
@@ -134,19 +134,19 @@ comptime impl ComptimeErrorResultOps<T, E> for !E T where T, E {
                 },
         }
 
-    comptime fn map(self, f: %c comptime fn(T) -> U) -> !E U where U, c: Type.vars.Closure =
+    comptime fn map(self, lambda f: %c comptime fn(T) -> U) -> !E U where U, c: Type.vars.Closure =
         self match {
             value! => f(value),
             error failure => error failure,
         }
 
-    comptime fn map_err(self, f: %c comptime fn(E) -> F) -> !F T where F, c: Type.vars.Closure =
+    comptime fn map_err(self, lambda f: %c comptime fn(E) -> F) -> !F T where F, c: Type.vars.Closure =
         self match {
             value! => value,
             error failure => error f(failure),
         }
 
-    comptime fn map_or(self, default_val: U, f: %c comptime fn(T) -> U) -> U where U, c: Type.vars.Closure =
+    comptime fn map_or(self, default_val: U, lambda f: %c comptime fn(T) -> U) -> U where U, c: Type.vars.Closure =
         self match {
             value! => f(value),
             error _ => default_val,
@@ -154,8 +154,8 @@ comptime impl ComptimeErrorResultOps<T, E> for !E T where T, E {
 
     comptime fn map_or_else(
         self,
-        default_fn: %c1 comptime fn(E) -> U,
-        f: %c2 comptime fn(T) -> U,
+        lambda default_fn: %c1 comptime fn(E) -> U,
+        lambda f: %c2 comptime fn(T) -> U,
     ) -> U where U, c1: Type.vars.Closure, c2: Type.vars.Closure {
         self match {
             value! => f(value),
@@ -163,13 +163,13 @@ comptime impl ComptimeErrorResultOps<T, E> for !E T where T, E {
         }
     }
 
-    comptime fn and_then(self, f: %c comptime fn(T) -> !E U) -> !E U where U, c: Type.vars.Closure =
+    comptime fn and_then(self, lambda f: %c comptime fn(T) -> !E U) -> !E U where U, c: Type.vars.Closure =
         self match {
             value! => f(value),
             error failure => error failure,
         }
 
-    comptime fn or_else(self, f: %c comptime fn(E) -> !F T) -> !F T where F, c: Type.vars.Closure =
+    comptime fn or_else(self, lambda f: %c comptime fn(E) -> !F T) -> !F T where F, c: Type.vars.Closure =
         self match {
             value! => value,
             error failure => f(failure),
@@ -181,7 +181,7 @@ comptime impl ComptimeErrorResultOps<T, E> for !E T where T, E {
             error _ => fallback,
         }
 
-    comptime fn unwrap_or_else(self, fallback: %c comptime fn(E) -> T) -> T where c: Type.vars.Closure =
+    comptime fn unwrap_or_else(self, lambda fallback: %c comptime fn(E) -> T) -> T where c: Type.vars.Closure =
         self match {
             value! => value,
             error failure => fallback(failure),

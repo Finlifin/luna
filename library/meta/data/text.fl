@@ -75,9 +75,9 @@ pub pure comptime trait ComptimeTextBytes {
     pure comptime fn trim_ascii(self) -> str;
     pure comptime fn trim_ascii_start(self) -> str;
     pure comptime fn trim_ascii_end(self) -> str;
-    comptime fn trim_matches(self, pred: %c comptime fn(char) -> bool) -> str where c: Type.vars.Closure;
-    comptime fn trim_start_matches(self, pred: %c comptime fn(char) -> bool) -> str where c: Type.vars.Closure;
-    comptime fn trim_end_matches(self, pred: %c comptime fn(char) -> bool) -> str where c: Type.vars.Closure;
+    comptime fn trim_matches(self, lambda pred: %c comptime fn(char) -> bool) -> str where c: Type.vars.Closure;
+    comptime fn trim_start_matches(self, lambda pred: %c comptime fn(char) -> bool) -> str where c: Type.vars.Closure;
+    comptime fn trim_end_matches(self, lambda pred: %c comptime fn(char) -> bool) -> str where c: Type.vars.Closure;
     pure comptime fn replace(self, from: str, to: str) -> str;
     pure comptime fn replacen(self, from: str, to: str, count: u64) -> str;
     pure comptime fn to_ascii_lowercase(self) -> str;
@@ -578,7 +578,7 @@ comptime impl ComptimeTextBytes for str {
         self.trim_ascii_start().trim_ascii_end()
     }
 
-    comptime fn trim_start_matches(self, pred: %c comptime fn(char) -> bool) -> str where c: Type.vars.Closure {
+    comptime fn trim_start_matches(self, lambda pred: %c comptime fn(char) -> bool) -> str where c: Type.vars.Closure {
         let len = str_bindings.byte_length(self);
         var cur: u64 = 0;
         while cur < len {
@@ -595,7 +595,7 @@ comptime impl ComptimeTextBytes for str {
         ct_slice_or_empty(self, cur, len)
     }
 
-    comptime fn trim_end_matches(self, pred: %c comptime fn(char) -> bool) -> str where c: Type.vars.Closure {
+    comptime fn trim_end_matches(self, lambda pred: %c comptime fn(char) -> bool) -> str where c: Type.vars.Closure {
         var end = str_bindings.byte_length(self);
         while end > 0 {
             let pair = decode_utf8_char_back(self, end) match {
@@ -611,7 +611,7 @@ comptime impl ComptimeTextBytes for str {
         ct_slice_or_empty(self, 0, end)
     }
 
-    comptime fn trim_matches(self, pred: %c comptime fn(char) -> bool) -> str where c: Type.vars.Closure {
+    comptime fn trim_matches(self, lambda pred: %c comptime fn(char) -> bool) -> str where c: Type.vars.Closure {
         let len = str_bindings.byte_length(self);
         var start: u64 = 0;
         while start < len {
@@ -760,7 +760,7 @@ comptime impl ComptimeTextBytes for str {
         var i: u64 = 0;
         while i < len {
             str_bindings.byte(self, i) match {
-                b? => out.append(b),
+                b? => out.push(b),
                 null => break,
             }
             i = i + 1;
@@ -778,7 +778,7 @@ comptime impl ComptimeTextBytes for str {
                 null => break,
             }
             let (ch, next_pos) = pair;
-            out.append(ch);
+            out.push(ch);
             pos = next_pos;
         }
         out
@@ -794,7 +794,7 @@ comptime impl ComptimeTextBytes for str {
                 null => break,
             }
             let (ch, next_pos) = pair;
-            out.append((pos, ch));
+            out.push((pos, ch));
             pos = next_pos;
         }
         out
@@ -822,7 +822,7 @@ comptime impl ComptimeTextBytes for str {
                     } else {
                         cur
                     }
-                    out.append(ct_slice_or_empty(self, start, line_end));
+                    out.push(ct_slice_or_empty(self, start, line_end));
                     start = cur + 1;
                     found_nl = true;
                     break;
@@ -830,7 +830,7 @@ comptime impl ComptimeTextBytes for str {
                 cur = cur + 1;
             }
             if not found_nl {
-                out.append(ct_slice_or_empty(self, start, len));
+                out.push(ct_slice_or_empty(self, start, len));
                 break;
             }
         }
@@ -843,27 +843,27 @@ comptime impl ComptimeTextBytes for str {
         var out: List<str> = [];
         var pos: u64 = 0;
         if slen == 0 {
-            out.append("");
+            out.push("");
             while pos < len {
                 let pair = decode_utf8_char(self, pos) match {
                     v? => v,
                     null => break,
                 }
                 let (_, next_pos) = pair;
-                out.append(ct_slice_or_empty(self, pos, next_pos));
+                out.push(ct_slice_or_empty(self, pos, next_pos));
                 pos = next_pos;
             }
-            out.append("");
+            out.push("");
             return out;
         }
         while true {
             ct_find_from(self, sep, pos) match {
                 found? => {
-                    out.append(ct_slice_or_empty(self, pos, found));
+                    out.push(ct_slice_or_empty(self, pos, found));
                     pos = found + slen;
                 },
                 null => {
-                    out.append(ct_slice_or_empty(self, pos, len));
+                    out.push(ct_slice_or_empty(self, pos, len));
                     break;
                 },
             }
@@ -902,7 +902,7 @@ comptime impl ComptimeTextBytes for str {
                 }
                 cur = next_pos;
             }
-            out.append(ct_slice_or_empty(self, start, cur));
+            out.push(ct_slice_or_empty(self, start, cur));
         }
         out
     }
@@ -936,7 +936,7 @@ comptime impl ComptimeTextBytes for str {
                 }
                 cur = cur + 1;
             }
-            out.append(ct_slice_or_empty(self, start, cur));
+            out.push(ct_slice_or_empty(self, start, cur));
         }
         out
     }

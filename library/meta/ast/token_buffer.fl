@@ -1,8 +1,11 @@
 use List;
 use ast.span.SourceSpan;
 use ast.token.Token;
-use builtin.{Integer, Symbol, Type, bool, str}
+use bindings.compile_error;
+use builtin.{Integer, Range, RangeFrom, RangeFull, RangeInclusive, RangeTo, RangeToInclusive, Symbol, Type, bool, str}
+use data.integer.DataErr;
 use numeric.equality.ComptimeEq;
+use ops.ComptimeIndex;
 
 {- Error returned by `Parse` implementations over a `TokenBuffer`. -}
 pub struct ParseErr {
@@ -57,10 +60,85 @@ pub pure comptime trait Parse {
 {-
     Comptime token sequence produced by `{{ ... }}` literals, AST node views,
     and macro handlers. Mutating methods use Flurry comptime value-reference
-    `self` semantics; pure concatenators construct independent buffers.
+    `self` semantics; pure snapshot methods construct independent buffers.
 -}
 pub struct TokenBuffer {
     tokens: List<Token>,
+}
+
+comptime impl ComptimeIndex<Integer> for TokenBuffer {
+    assoc Output: Type = Token;
+
+    comptime fn index(self, idx: Integer) -> Token {
+        self.tokens[idx]
+    }
+}
+
+comptime impl ComptimeIndex<Range<Integer>> for TokenBuffer {
+    assoc Output: Type = TokenBuffer;
+
+    comptime fn index(self, idx: Range<Integer>) -> TokenBuffer {
+        self.sliced(idx.start, idx.end) match {
+            sub! => sub,
+            error _ => compile_error("token buffer range index out of bounds"),
+        }
+    }
+}
+
+comptime impl ComptimeIndex<RangeFrom<Integer>> for TokenBuffer {
+    assoc Output: Type = TokenBuffer;
+
+    comptime fn index(self, idx: RangeFrom<Integer>) -> TokenBuffer {
+        self.sliced(idx.start, self.len()) match {
+            sub! => sub,
+            error _ => compile_error("token buffer range-from index out of bounds"),
+        }
+    }
+}
+
+comptime impl ComptimeIndex<RangeTo<Integer>> for TokenBuffer {
+    assoc Output: Type = TokenBuffer;
+
+    comptime fn index(self, idx: RangeTo<Integer>) -> TokenBuffer {
+        self.sliced(0, idx.end) match {
+            sub! => sub,
+            error _ => compile_error("token buffer range-to index out of bounds"),
+        }
+    }
+}
+
+comptime impl ComptimeIndex<RangeFull> for TokenBuffer {
+    assoc Output: Type = TokenBuffer;
+
+    comptime fn index(self, _idx: RangeFull) -> TokenBuffer {
+        self
+    }
+}
+
+comptime impl ComptimeIndex<RangeInclusive<Integer>> for TokenBuffer {
+    assoc Output: Type = TokenBuffer;
+
+    comptime fn index(self, idx: RangeInclusive<Integer>) -> TokenBuffer {
+        let (start, end, exhausted) = idx.deconstruct();
+        if exhausted {
+            return TokenBuffer.empty();
+        }
+        self.sliced(start, end + 1) match {
+            sub! => sub,
+            error _ => compile_error("token buffer inclusive range index out of bounds"),
+        }
+    }
+}
+
+comptime impl ComptimeIndex<RangeToInclusive<Integer>> for TokenBuffer {
+    assoc Output: Type = TokenBuffer;
+
+    comptime fn index(self, idx: RangeToInclusive<Integer>) -> TokenBuffer {
+        self.sliced(0, idx.end + 1) match {
+            sub! => sub,
+            error _ => compile_error("token buffer range-to-inclusive index out of bounds"),
+        }
+    }
 }
 
 impl TokenBuffer {
@@ -80,6 +158,11 @@ impl TokenBuffer {
         TokenBuffer { tokens: [Token.string_literal(value)] }
     }
 
+    pub pure comptime fn len(self) -> Integer {
+        self.tokens.len()
+    }
+
+    -- Stage 6b compatibility alias for `len`.
     pub pure comptime fn length(self) -> Integer {
         self.tokens.len()
     }
@@ -104,29 +187,45 @@ impl TokenBuffer {
         self.tokens
     }
 
+    -- ── Pure non-mutating snapshot operations ────────────────────────────────
+    pub pure comptime fn concat(self, other: TokenBuffer) -> TokenBuffer {
+        TokenBuffer { tokens: self.tokens.concat(other.tokens) }
+    }
+
+    pub pure comptime fn appended(self, token: Token) -> TokenBuffer {
+        TokenBuffer { tokens: self.tokens.appended(token) }
+    }
+
+    {-
+        Select the half-open interval `[start, end)` as a new `TokenBuffer`
+        snapshot. Invalid bounds return `DataErr.IndexOutOfBounds`.
+    -}
+    pub pure comptime fn sliced(self, start: Integer, end: Integer) -> !DataErr TokenBuffer {
+        let sub = self.tokens.sliced(start, end)!;
+        TokenBuffer { tokens: sub }
+    }
+
+    -- Stage 6b compatibility clamping slice alias.
     pub pure comptime fn slice(self, start: Integer, end: Integer) -> TokenBuffer {
-        let len = self.tokens.len();
+        let count = self.tokens.len();
         let lo = if start < 0 {
             0
-        } else if start > len {
-            len
+        } else if start > count {
+            count
         } else {
             start
         }
         let hi = if end < lo {
             lo
-        } else if end > len {
-            len
+        } else if end > count {
+            count
         } else {
             end
         }
-        var out: List<Token> = [];
-        var i = lo;
-        while i < hi {
-            out.append(self.tokens[i]);
-            i = i + 1;
+        self.tokens.sliced(lo, hi) match {
+            sub! => TokenBuffer { tokens: sub },
+            error _ => TokenBuffer.empty(),
         }
-        TokenBuffer { tokens: out }
     }
 
     pub pure comptime fn split_first(self) -> ?ParseStep<Token> {
@@ -134,7 +233,11 @@ impl TokenBuffer {
             tok? => tok,
             null => return null,
         }
-        ParseStep<Token>.new(head, self.slice(1, self.tokens.len()))
+        let tail = self.sliced(1, self.tokens.len()) match {
+            rest! => rest,
+            error _ => TokenBuffer.empty(),
+        }
+        ParseStep<Token>.new(head, tail)
     }
 
     pub pure comptime fn parse_as(self) -> !ParseErr T where T :- Parse {
@@ -149,24 +252,12 @@ impl TokenBuffer {
         step.value()
     }
 
-    pub comptime fn push(self, token: Token) {
-        self.tokens.append(token);
-    }
-
-    pub comptime fn append(self, other: TokenBuffer) {
-        self.tokens.append_all(other.tokens);
-    }
-
-    pub pure comptime fn concat(self, other: TokenBuffer) -> TokenBuffer {
-        TokenBuffer { tokens: self.tokens.concat(other.tokens) }
-    }
-
     pub pure comptime fn concat_all(parts: List<TokenBuffer>) -> TokenBuffer {
         var out: List<Token> = [];
         let count = parts.len();
         var i: Integer = 0;
         while i < count {
-            out.append_all(parts[i].tokens);
+            out = out.concat(parts[i].tokens);
             i = i + 1;
         }
         TokenBuffer { tokens: out }
@@ -180,10 +271,10 @@ impl TokenBuffer {
         var out: List<Token> = [];
         var i: Integer = 0;
         while i < count - 1 {
-            out.append(self.tokens[i]);
+            out = out.appended(self.tokens[i]);
             i = i + 1;
         }
-        out.append(self.tokens[count - 1].with_spacing(spacing));
+        out = out.appended(self.tokens[count - 1].with_spacing(spacing));
         TokenBuffer { tokens: out }
     }
 
@@ -196,40 +287,74 @@ impl TokenBuffer {
         var i: Integer = 0;
         while i < count {
             if i > 0 {
-                out.append_all(separator.tokens);
+                out = out.concat(separator.tokens);
             }
-            out.append_all(parts[i].tokens);
+            out = out.concat(parts[i].tokens);
             i = i + 1;
         }
         TokenBuffer { tokens: out }
     }
 
-    pub comptime fn foreach(self, visit: %c comptime fn(Token)) where c: Type.vars.Closure {
+    -- ── In-place value-reference mutators ────────────────────────────────────
+    pub comptime fn push(self, token: Token) {
+        self.tokens.push(token);
+    }
+
+    pub comptime fn extend_with(self, other: TokenBuffer) {
+        self.tokens.extend_with(other.tokens);
+    }
+
+    -- Stage 6b compatibility alias for `extend_with`.
+    pub comptime fn append(self, other: TokenBuffer) {
+        self.extend_with(other);
+    }
+
+    pub comptime fn pop(self) -> ?Token {
+        self.tokens.pop()
+    }
+
+    pub comptime fn clear(self) {
+        self.tokens.clear();
+    }
+
+    pub comptime fn retain(self, lambda pred: %c comptime fn(Token) -> bool) where c: Type.vars.Closure {
+        var out: List<Token> = [];
+        for i in 0..self.tokens.len() {
+            let tok = self.tokens[i];
+            if pred(tok) {
+                out.push(tok);
+            }
+        }
+        self.tokens = out;
+    }
+
+    -- ── Higher-order combinators ─────────────────────────────────────────────
+    pub comptime fn foreach(self, lambda visit: %c comptime fn(Token)) where c: Type.vars.Closure {
         for i in 0..self.tokens.len() {
             visit(self.tokens[i]);
         }
     }
 
-    pub comptime fn map(self, transform: %c comptime fn(Token) -> U) -> List<U> where U, c: Type.vars.Closure {
+    pub comptime fn map(self, lambda transform: %c comptime fn(Token) -> U) -> List<U> where U, c: Type.vars.Closure {
         var out: List<U> = [];
         for i in 0..self.tokens.len() {
-            out.append(transform(self.tokens[i]));
+            out.push(transform(self.tokens[i]));
         }
         out
     }
 
-    pub comptime fn filter(self, pred: %c comptime fn(Token) -> bool) -> TokenBuffer where c: Type.vars.Closure {
+    pub comptime fn filter(self, lambda pred: %c comptime fn(Token) -> bool) -> TokenBuffer where c: Type.vars.Closure {
         var out: List<Token> = [];
         for i in 0..self.tokens.len() {
             let tok = self.tokens[i];
             if pred(tok) {
-                out.append(tok);
+                out.push(tok);
             }
         }
         TokenBuffer { tokens: out }
     }
 
-    pub comptime fn fold(self, initial: A, combine: %c comptime fn(A, Token) -> A) -> A where A, c: Type.vars.Closure {
+    pub comptime fn fold(self, initial: A, lambda combine: %c comptime fn(A, Token) -> A) -> A where A, c: Type.vars.Closure {
         var acc = initial;
         for i in 0..self.tokens.len() {
             acc = combine(acc, self.tokens[i]);

@@ -3,6 +3,7 @@ use ast.span.SourceSpan;
 use bindings;
 use bindings.Object;
 use builtin.{Integer, Symbol, Type, bool, str, u128, u64, u8, usize}
+use data.text.ComptimeTextBytes;
 
 {-
     Observe declaration order through the checked Type value. Reflection grants
@@ -39,37 +40,13 @@ pub use bindings.type_name;
     string (stripping package/module prefixes and trailing `<...>` arguments).
 -}
 pub pure comptime fn short_name_from_type_name(full: str) -> str {
-    let len = builtin.compiler.str_byte_length_comptime(full);
-    var end: u64 = len;
-    var i: u64 = 0u64;
-    while i < len {
-        builtin.compiler.str_byte_comptime(full, i) match {
-            b? => {
-                if b == 60u8 {
-                    end = i;
-                    break;
-                }
-            },
-            null => break,
-        }
-        i = i + 1u64;
-    }
-    var start: u64 = 0u64;
-    var j: u64 = 0u64;
-    while j < end {
-        builtin.compiler.str_byte_comptime(full, j) match {
-            b? => {
-                if b == 46u8 {
-                    start = j + 1u64;
-                }
-            },
-            null => break,
-        }
-        j = j + 1u64;
-    }
-    builtin.compiler.str_slice_comptime(full, start, end) match {
-        short? => short,
+    let head = full.as(ComptimeTextBytes).split_once("<") match {
+        (before, _)? => before,
         null => full,
+    }
+    head.as(ComptimeTextBytes).rsplit_once(".") match {
+        (_, short)? => short,
+        null => head,
     }
 }
 

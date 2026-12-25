@@ -5,9 +5,9 @@ use numeric.equality.ComptimeEq;
 use object.Object;
 
 {-
-    Ordered comptime key-value pair exposed by Map.entries. Both fields hold
-    ordinary value snapshots; mutating an extracted MapEntry never aliases the
-    source Map.
+    Ordered comptime key-value pair exposed by `Map.entries`. Both fields hold
+    ordinary value snapshots; mutating an extracted `MapEntry` never aliases the
+    source `Map`.
 -}
 pub struct MapEntry where K, V {
     pub key: K,
@@ -35,10 +35,15 @@ impl Map<K, V> where K, V {
         Map<K, V> { raw_keys: [], raw_values: [] }
     }
 
-    pub comptime fn new() -> Map<K, V> {
+    pub pure comptime fn new() -> Map<K, V> {
         Map<K, V> { raw_keys: [], raw_values: [] }
     }
 
+    pub pure comptime fn len(self) -> Integer {
+        self.raw_keys.len()
+    }
+
+    -- Stage 6b compatibility alias for `len`.
     pub pure comptime fn length(self) -> Integer {
         self.raw_keys.len()
     }
@@ -47,20 +52,20 @@ impl Map<K, V> where K, V {
         self.raw_keys.len() == 0
     }
 
-    pub comptime fn keys(self) -> List<K> {
+    pub pure comptime fn keys(self) -> List<K> {
         self.raw_keys
     }
 
-    pub comptime fn values(self) -> List<V> {
+    pub pure comptime fn values(self) -> List<V> {
         self.raw_values
     }
 
-    pub comptime fn entries(self) -> List<MapEntry<K, V>> {
+    pub pure comptime fn entries(self) -> List<MapEntry<K, V>> {
         let count = self.raw_keys.len();
         var result: List<MapEntry<K, V>> = [];
         var index: Integer = 0;
         while index < count {
-            result.append(MapEntry<K, V> { key: self.raw_keys[index], value: self.raw_values[index] });
+            result = result.appended(MapEntry<K, V> { key: self.raw_keys[index], value: self.raw_values[index] });
             index = index + 1;
         }
         result
@@ -71,7 +76,25 @@ impl Map<K, V> where K, V {
         self.raw_values = [];
     }
 
-    pub comptime fn foreach(self, visit: %c comptime fn(K, V)) where c: Type.vars.Closure {
+    pub comptime fn retain(self, lambda pred: %c comptime fn(K, V) -> bool) where c: Type.vars.Closure {
+        let keys = self.raw_keys;
+        let values = self.raw_values;
+        let count = keys.len();
+        var next_keys: List<K> = [];
+        var next_values: List<V> = [];
+        for index in 0..count {
+            let k = keys[index];
+            let v = values[index];
+            if pred(k, v) {
+                next_keys.push(k);
+                next_values.push(v);
+            }
+        }
+        self.raw_keys = next_keys;
+        self.raw_values = next_values;
+    }
+
+    pub comptime fn foreach(self, lambda visit: %c comptime fn(K, V)) where c: Type.vars.Closure {
         let keys = self.raw_keys;
         let values = self.raw_values;
         let count = keys.len();
@@ -80,7 +103,7 @@ impl Map<K, V> where K, V {
         }
     }
 
-    pub comptime fn try_foreach(self, visit: %c comptime fn(K, V) -> !E void) -> !E void where E, c: Type.vars.Closure {
+    pub comptime fn try_foreach(self, lambda visit: %c comptime fn(K, V) -> !E void) -> !E void where E, c: Type.vars.Closure {
         let keys = self.raw_keys;
         let values = self.raw_values;
         let count = keys.len();
@@ -90,8 +113,47 @@ impl Map<K, V> where K, V {
                 error failure => {
                     return error failure;
                 },
-            };
+            }
         }
+    }
+
+    pub comptime fn filter(self, lambda pred: %c comptime fn(K, V) -> bool) -> Map<K, V> where c: Type.vars.Closure {
+        let keys = self.raw_keys;
+        let values = self.raw_values;
+        let count = keys.len();
+        var next_keys: List<K> = [];
+        var next_values: List<V> = [];
+        for index in 0..count {
+            let k = keys[index];
+            let v = values[index];
+            if pred(k, v) {
+                next_keys.push(k);
+                next_values.push(v);
+            }
+        }
+        Map<K, V> { raw_keys: next_keys, raw_values: next_values }
+    }
+
+    pub comptime fn map_values(self, lambda f: %c comptime fn(K, V) -> U) -> Map<K, U> where U, c: Type.vars.Closure {
+        let keys = self.raw_keys;
+        let values = self.raw_values;
+        let count = keys.len();
+        var next_values: List<U> = [];
+        for index in 0..count {
+            next_values.push(f(keys[index], values[index]));
+        }
+        Map<K, U> { raw_keys: keys, raw_values: next_values }
+    }
+
+    pub comptime fn fold(self, initial: A, lambda combine: %c comptime fn(A, K, V) -> A) -> A where A, c: Type.vars.Closure {
+        let keys = self.raw_keys;
+        let values = self.raw_values;
+        let count = keys.len();
+        var acc = initial;
+        for index in 0..count {
+            acc = combine(acc, keys[index], values[index]);
+        }
+        acc
     }
 }
 
@@ -129,18 +191,14 @@ impl Map<K, V> where K :- ComptimeEq, V {
     pub comptime fn insert(self, key: K, value: V) -> ?V {
         self.find_index(key) match {
             index? => {
-                let previous = self.raw_values[index];
-                self.raw_values.replace_range(index, index + 1, [value]) match {
-                    updated? => {
-                        self.raw_values = updated;
-                    },
-                    null => {},
+                self.raw_values.set(index, value) match {
+                    previous! => previous,
+                    error _ => null,
                 }
-                previous
             },
             null => {
-                self.raw_keys.append(key);
-                self.raw_values.append(value);
+                self.raw_keys.push(key);
+                self.raw_values.push(value);
                 null
             },
         }
@@ -153,20 +211,8 @@ impl Map<K, V> where K :- ComptimeEq, V {
     pub comptime fn remove(self, key: K) -> ?V {
         self.find_index(key) match {
             index? => {
-                let removed = self.raw_values[index];
-                self.raw_keys.replace_range(index, index + 1, []) match {
-                    updated_keys? => {
-                        self.raw_keys = updated_keys;
-                    },
-                    null => {},
-                }
-                self.raw_values.replace_range(index, index + 1, []) match {
-                    updated_values? => {
-                        self.raw_values = updated_values;
-                    },
-                    null => {},
-                }
-                removed
+                let _ = self.raw_keys.remove(index);
+                self.raw_values.remove(index)
             },
             null => null,
         }
@@ -177,32 +223,53 @@ impl Map<K, V> where K :- ComptimeEq, V {
         self.get(key) match {
             existing? => existing,
             null => {
-                self.insert(key, default);
+                let _ = self.insert(key, default);
                 default
             },
         }
     }
 
-    {- Insert all entries from `other` in order, overwriting matching keys. -}
-    pub comptime fn extend_with(self, other: Map<K, V>) {
-        self.insert_all(other);
+    {- Return the existing value for `key`, or compute, insert, and return `make()`. -}
+    pub comptime fn get_or_insert_with(self, key: K, lambda make: %c comptime fn() -> V) -> V where c: Type.vars.Closure {
+        self.get(key) match {
+            existing? => existing,
+            null => {
+                let value = make();
+                let _ = self.insert(key, value);
+                value
+            },
+        }
     }
 
-    {- Insert all entries from `other` in order, overwriting matching keys. -}
-    pub comptime fn insert_all(self, other: Map<K, V>) {
+    {- Insert all entries from `other` in order, overwriting matching keys in place. -}
+    pub comptime fn extend_with(self, other: Map<K, V>) {
         let source = other;
         let count = source.raw_keys.len();
         var index: Integer = 0;
         while index < count {
-            self.insert(source.raw_keys[index], source.raw_values[index]);
+            let _ = self.insert(source.raw_keys[index], source.raw_values[index]);
             index = index + 1;
         }
+    }
+
+    {- Return a new map with `(key, value)` inserted without mutating `self`. -}
+    pub comptime fn inserted(self, key: K, value: V) -> Map<K, V> {
+        var copy = self;
+        let _ = copy.insert(key, value);
+        copy
+    }
+
+    {- Return a new map with `key` removed without mutating `self`. -}
+    pub comptime fn removed(self, key: K) -> Map<K, V> {
+        var copy = self;
+        let _ = copy.remove(key);
+        copy
     }
 
     {- Return a new map combining `self` and `other` without mutating either. -}
     pub comptime fn merged(self, other: Map<K, V>) -> Map<K, V> {
         var combined = self;
-        combined.insert_all(other);
+        combined.extend_with(other);
         combined
     }
 }
@@ -322,7 +389,7 @@ comptime impl ExtendedVariadicCollector for Map<Symbol, V> where V {
                             let _ = out.insert(sym, val);
                         },
                         null => {},
-                    };
+                    }
                 },
                 null => {},
             }

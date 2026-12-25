@@ -1,6 +1,7 @@
 use List;
 use bindings.{
     CompilerObjectEntryType,
+    compile_error,
     compiler_object_append,
     compiler_object_concat,
     compiler_object_get,
@@ -11,12 +12,80 @@ use bindings.{
     compiler_object_slice,
     compiler_object_value,
 }
-use builtin.{ExtendedVariadicCollector, Integer, Symbol, Type, bool, void}
+use builtin.{ExtendedVariadicCollector, Integer, Range, RangeFrom, RangeFull, RangeInclusive, RangeTo, RangeToInclusive, Symbol, Type, bool, void}
+use integer.DataErr;
 use ops.ComptimeIndex;
 use reflection.structure.reflect_record;
 use structs;
 
 pub use bindings.Object;
+
+comptime impl ComptimeIndex<Range<Integer>> for Object {
+    assoc Output: Type = Object;
+
+    comptime fn index(self, idx: Range<Integer>) -> Object {
+        self.sliced(idx.start, idx.end) match {
+            sub! => sub,
+            error _ => compile_error("object range index out of bounds"),
+        }
+    }
+}
+
+comptime impl ComptimeIndex<RangeFrom<Integer>> for Object {
+    assoc Output: Type = Object;
+
+    comptime fn index(self, idx: RangeFrom<Integer>) -> Object {
+        self.sliced(idx.start, self.len()) match {
+            sub! => sub,
+            error _ => compile_error("object range-from index out of bounds"),
+        }
+    }
+}
+
+comptime impl ComptimeIndex<RangeTo<Integer>> for Object {
+    assoc Output: Type = Object;
+
+    comptime fn index(self, idx: RangeTo<Integer>) -> Object {
+        self.sliced(0, idx.end) match {
+            sub! => sub,
+            error _ => compile_error("object range-to index out of bounds"),
+        }
+    }
+}
+
+comptime impl ComptimeIndex<RangeFull> for Object {
+    assoc Output: Type = Object;
+
+    comptime fn index(self, _idx: RangeFull) -> Object {
+        self
+    }
+}
+
+comptime impl ComptimeIndex<RangeInclusive<Integer>> for Object {
+    assoc Output: Type = Object;
+
+    comptime fn index(self, idx: RangeInclusive<Integer>) -> Object {
+        let (start, end, exhausted) = idx.deconstruct();
+        if exhausted {
+            return Object.empty();
+        }
+        self.sliced(start, end + 1) match {
+            sub! => sub,
+            error _ => compile_error("object inclusive range index out of bounds"),
+        }
+    }
+}
+
+comptime impl ComptimeIndex<RangeToInclusive<Integer>> for Object {
+    assoc Output: Type = Object;
+
+    comptime fn index(self, idx: RangeToInclusive<Integer>) -> Object {
+        self.sliced(0, idx.end + 1) match {
+            sub! => sub,
+            error _ => compile_error("object range-to-inclusive index out of bounds"),
+        }
+    }
+}
 
 impl Object {
     pub pure comptime fn empty() -> Object {
@@ -25,139 +94,19 @@ impl Object {
     }
 
     {-
-        Visit a fixed snapshot in declaration order. Each callback receives a
-        one-entry Object, retaining its optional key, exact domain and value.
-        This does not erase heterogeneous entries to Any or merge duplicate keys.
-        Empty input never invokes the callback; errors propagate normally.
-    -}
-    pub comptime fn foreach(self, visit: %c comptime fn(Object)) where c: Type.vars.Closure {
-        let input = self;
-        let count = input.len();
-        var index: Integer = 0;
-        while index < count {
-            visit(input.slice(index, index + 1));
-            index += 1;
-        }
-    }
-
-    pub comptime fn fold(self, initial: A, combine: %c comptime fn(A, Object) -> A) -> A where A, c: Type.vars.Closure {
-        let input = self;
-        let count = input.len();
-        var accumulator = initial;
-        var index: Integer = 0;
-        while index < count {
-            accumulator = combine(accumulator, input.slice(index, index + 1));
-            index += 1;
-        }
-        accumulator
-    }
-
-    {-
-        Fallible traversal visits a fixed snapshot and stops at the first error.
-        Earlier callback effects remain visible; partial output is not returned.
-        Empty input succeeds without invoking the callback. Each one-entry Object
-        keeps its optional key, exact domain and value, including duplicate keys.
-    -}
-    pub comptime fn try_foreach(self, visit: %c comptime fn(Object) -> !E void) -> !E void where E, c: Type.vars.Closure {
-        let input = self;
-        let count = input.len();
-        var index: Integer = 0;
-        while index < count {
-            visit(input.slice(index, index + 1)) match {
-                _! => {},
-                error failure => {
-                    return error failure;
-                },
-            }
-            index += 1;
-        }
-    }
-
-    pub comptime fn try_fold(self, initial: A, combine: %c comptime fn(A, Object) -> !E A) -> !E A where A, E, c: Type.vars.Closure {
-        let input = self;
-        let count = input.len();
-        var accumulator = initial;
-        var index: Integer = 0;
-        while index < count {
-            accumulator = combine(accumulator, input.slice(index, index + 1)) match {
-                value! => value,
-                error failure => {
-                    return error failure;
-                },
-            }
-            index += 1;
-        }
-        accumulator
-    }
-
-    pub comptime fn try_flat_map(self, transform: %c comptime fn(Object) -> !E Object) -> !E Object where E, c: Type.vars.Closure {
-        let input = self;
-        let count = input.len();
-        var output: Object = {}
-        var index: Integer = 0;
-        while index < count {
-            transform(input.slice(index, index + 1)) match {
-                entries! => {
-                    output = output.concat(entries);
-                },
-                error failure => {
-                    return error failure;
-                },
-            }
-            index += 1;
-        }
-        output
-    }
-
-    {- Retain complete entries, in order, without reinterpreting their values. -}
-    pub comptime fn filter(self, pred: %c comptime fn(Object) -> bool) -> Object where c: Type.vars.Closure {
-        let input = self;
-        let count = input.len();
-        var output: Object = {}
-        var index: Integer = 0;
-        while index < count {
-            let entry = input.slice(index, index + 1);
-            if pred(entry) {
-                output = output.concat(entry);
-            }
-            index += 1;
-        }
-        output
-    }
-
-    {-
-        Replace each entry with zero or more complete entries. Concatenate each
-        callback result in order; an empty result removes only that input entry.
-        Input and returned snapshots remain ordinary Object values. Construction
-        uses checked concat and does not promise linear-time accumulation.
-    -}
-    pub comptime fn flat_map(self, transform: %c comptime fn(Object) -> Object) -> Object where c: Type.vars.Closure {
-        let input = self;
-        let count = input.len();
-        var output: Object = {}
-        var index: Integer = 0;
-        while index < count {
-            let entries = transform(input.slice(index, index + 1));
-            output = output.concat(entries);
-            index += 1;
-        }
-        output
-    }
-
-    {-
         Observe ordered entries without merging duplicate keys. Indices are
-        checked; an out-of-range index fails the invocation. A positional entry
-        has no key. Typed reads return null only for a domain mismatch.
+        checked; a positional entry has no key. Typed reads return `null` only
+        for a domain mismatch.
     -}
     pub pure comptime fn len(self) -> Integer {
         compiler_object_length(self)
     }
 
-    pub pure comptime fn key(self, index: Integer) -> ?Symbol {
-        compiler_object_key(self, index)
+    pub pure comptime fn is_empty(self) -> bool {
+        self.len() == 0
     }
 
-    pub pure comptime fn key_at(self, index: Integer) -> ?Symbol {
+    pub pure comptime fn key(self, index: Integer) -> ?Symbol {
         compiler_object_key(self, index)
     }
 
@@ -169,98 +118,12 @@ impl Object {
         compiler_object_value(T, self, index)
     }
 
-    pub pure comptime fn value_at(self, index: Integer, comptime T: Type) -> ?T {
-        compiler_object_value(T, self, index)
-    }
-
     {-
         Read the last named entry. A missing key or a different stored domain
-        returns null; a mismatched last entry never reveals an earlier duplicate.
+        returns `null`; a mismatched last entry never reveals an earlier duplicate.
     -}
     pub pure comptime fn get(self, key: Symbol, comptime T: Type) -> ?T {
         compiler_object_get(T, self, key)
-    }
-
-    {-
-        Editing returns a new ordered Object and preserves the input snapshot.
-        Duplicate keys remain distinct entries. Replacement retains the entry's
-        key and position while recording the new value's domain.
-    -}
-    pub pure comptime fn concat(self, right: Object) -> Object {
-        compiler_object_concat(self, right)
-    }
-
-    pub pure comptime fn append(self, value: T, .key: ?Symbol = null) -> Object where T {
-        compiler_object_append(T, self, key, value)
-    }
-
-    pub pure comptime fn replace(self, index: Integer, value: T) -> Object where T {
-        compiler_object_replace(T, self, index, value)
-    }
-
-    {-
-        Replace one entry through the receiver's value reference. The checked
-        replacement is prepared before writeback; saved Objects stay unchanged.
-    -}
-    pub comptime fn set(self, index: Integer, value: T) where T {
-        self = compiler_object_replace(T, self, index, value);
-    }
-
-    pub comptime fn push(self, value: T, .key: ?Symbol = null) where T {
-        self = compiler_object_append(T, self, key, value);
-    }
-
-    pub comptime fn extend_with(self, other: Object) {
-        self = compiler_object_concat(self, other);
-    }
-
-    pub comptime fn set_at(self, index: Integer, value: T) -> bool where T {
-        if index < 0 or index >= self.len() {
-            return false;
-        }
-        self = compiler_object_replace(T, self, index, value);
-        true
-    }
-
-    pub comptime fn remove_at(self, index: Integer) -> bool {
-        if index < 0 or index >= self.len() {
-            return false;
-        }
-        self = compiler_object_remove(self, index);
-        true
-    }
-
-    pub comptime fn clear(self) {
-        let empty: Object = {}
-        self = empty;
-    }
-
-    pub pure comptime fn remove(self, index: Integer) -> Object {
-        compiler_object_remove(self, index)
-    }
-
-    {-
-        Select the half-open interval [start, end), preserving every entry's
-        name, domain and value. Empty ranges are valid, including at len().
-        Negative, reversed or out-of-range bounds fail the invocation.
-    -}
-    pub pure comptime fn slice(self, start: Integer, end: Integer) -> Object {
-        compiler_object_slice(self, start, end)
-    }
-
-    {-
-        Replace an interval with the complete ordered replacement. This also
-        supports insertion at an empty interval and removal with an empty Object.
-        Both input snapshots remain unchanged; duplicate names are not merged.
-    -}
-    pub pure comptime fn replace_range(self, start: Integer, end: Integer, replacement: Object) -> Object {
-        -- Validate the entire interval before constructing the result.
-        self.slice(start, end);
-        self.slice(0, start).concat(replacement).concat(self.slice(end, self.len()))
-    }
-
-    pub pure comptime fn is_empty(self) -> bool {
-        self.len() == 0
     }
 
     pub pure comptime fn has_key(self, target: Symbol) -> bool {
@@ -287,7 +150,7 @@ impl Object {
         while index < count {
             self.key(index) match {
                 key? => {
-                    result.append(key);
+                    result.push(key);
                 },
                 null => {},
             }
@@ -296,12 +159,66 @@ impl Object {
         result
     }
 
+    -- ── Pure non-mutating snapshot operations ────────────────────────────────
     {-
-        Merge two Objects, keeping unnamed positional entries in order and
-        retaining only the last entry for each duplicate Symbol key without
-        erasing heterogeneous entry domains.
+        Pure snapshot edits return a new ordered `Object` and leave `self`
+        unchanged. Duplicate keys remain distinct entries. Replacement retains
+        the entry's key and position while recording the new value's domain.
     -}
-    pub pure comptime fn merge(self, right: Object) -> Object {
+    pub pure comptime fn concat(self, right: Object) -> Object {
+        compiler_object_concat(self, right)
+    }
+
+    pub pure comptime fn appended(self, value: T, .key: ?Symbol = null) -> Object where T {
+        compiler_object_append(T, self, key, value)
+    }
+
+    pub pure comptime fn replaced(self, index: Integer, value: T) -> !DataErr Object where T {
+        if index < 0 or index >= self.len() {
+            return error DataErr.IndexOutOfBounds;
+        }
+        compiler_object_replace(T, self, index, value)
+    }
+
+    pub pure comptime fn removed(self, index: Integer) -> !DataErr Object {
+        if index < 0 or index >= self.len() {
+            return error DataErr.IndexOutOfBounds;
+        }
+        compiler_object_remove(self, index)
+    }
+
+    {-
+        Select the half-open interval `[start, end)`, preserving every entry's
+        name, domain and value. Empty ranges are valid, including at `len()`.
+        Invalid bounds return `DataErr.IndexOutOfBounds`.
+    -}
+    pub pure comptime fn sliced(self, start: Integer, end: Integer) -> !DataErr Object {
+        let count = self.len();
+        if start < 0 or end < start or end > count {
+            return error DataErr.IndexOutOfBounds;
+        }
+        compiler_object_slice(self, start, end)
+    }
+
+    {-
+        Replace `[start, end)` with the complete ordered replacement in a new
+        snapshot. Empty intervals insert; empty replacements remove. Invalid
+        bounds return `DataErr.IndexOutOfBounds`.
+    -}
+    pub pure comptime fn replaced_range(self, start: Integer, end: Integer, replacement: Object) -> !DataErr Object {
+        let count = self.len();
+        if start < 0 or end < start or end > count {
+            return error DataErr.IndexOutOfBounds;
+        }
+        compiler_object_slice(self, 0, start).concat(replacement).concat(compiler_object_slice(self, end, count))
+    }
+
+    {-
+        Merge two `Object`s into a new snapshot, keeping unnamed positional
+        entries in order and retaining only the last entry for each duplicate
+        `Symbol` key without erasing heterogeneous entry domains.
+    -}
+    pub pure comptime fn merged(self, right: Object) -> Object {
         let combined = self.concat(right);
         let count = combined.len();
         var result: Object = {}
@@ -309,7 +226,7 @@ impl Object {
         while index < count {
             combined.key(index) match {
                 null => {
-                    result = result.concat(combined.slice(index, index + 1));
+                    result = result.concat(compiler_object_slice(combined, index, index + 1));
                 },
                 key? => {
                     var has_later = false;
@@ -326,13 +243,252 @@ impl Object {
                         j += 1;
                     }
                     if not has_later {
-                        result = result.concat(combined.slice(index, index + 1));
+                        result = result.concat(compiler_object_slice(combined, index, index + 1));
                     }
                 },
             }
             index += 1;
         }
         result
+    }
+
+    -- ── In-place value-reference mutators ────────────────────────────────────
+    pub comptime fn push(self, value: T, .key: ?Symbol = null) where T {
+        self = compiler_object_append(T, self, key, value);
+    }
+
+    pub comptime fn extend_with(self, other: Object) {
+        self = compiler_object_concat(self, other);
+    }
+
+    {-
+        Replace one entry through the receiver's value reference. Invalid
+        bounds leave `self` unchanged and return `DataErr.IndexOutOfBounds`.
+    -}
+    pub comptime fn set(self, index: Integer, value: T) -> !DataErr void where T {
+        if index < 0 or index >= self.len() {
+            return error DataErr.IndexOutOfBounds;
+        }
+        self = compiler_object_replace(T, self, index, value);
+    }
+
+    {-
+        Insert one entry at `index` (`0 <= index <= self.len()`) in place.
+        Invalid bounds leave `self` unchanged and return
+        `DataErr.IndexOutOfBounds`.
+    -}
+    pub comptime fn insert(self, index: Integer, value: T, .key: ?Symbol = null) -> !DataErr void where T {
+        let count = self.len();
+        if index < 0 or index > count {
+            return error DataErr.IndexOutOfBounds;
+        }
+        let entry = compiler_object_append(T, Object.empty(), key, value);
+        self = compiler_object_slice(self, 0, index).concat(entry).concat(compiler_object_slice(self, index, count));
+    }
+
+    {-
+        Remove the entry at `index` in place and return it as a one-entry
+        `Object`, or `null` if `index` is out of bounds.
+    -}
+    pub comptime fn remove(self, index: Integer) -> ?Object {
+        if index < 0 or index >= self.len() {
+            return null;
+        }
+        let entry = compiler_object_slice(self, index, index + 1);
+        self = compiler_object_remove(self, index);
+        entry
+    }
+
+    {-
+        Remove and return the last entry as a one-entry `Object`, or `null`
+        when `self` is empty.
+    -}
+    pub comptime fn pop(self) -> ?Object {
+        let count = self.len();
+        if count == 0 {
+            return null;
+        }
+        self.remove(count - 1)
+    }
+
+    pub comptime fn clear(self) {
+        let empty: Object = {}
+        self = empty;
+    }
+
+    pub comptime fn retain(self, lambda pred: %c comptime fn(Object) -> bool) where c: Type.vars.Closure {
+        let input = self;
+        let count = input.len();
+        var output: Object = {}
+        var index: Integer = 0;
+        while index < count {
+            let entry = compiler_object_slice(input, index, index + 1);
+            if pred(entry) {
+                output = output.concat(entry);
+            }
+            index += 1;
+        }
+        self = output;
+    }
+
+    -- ── Higher-order pure snapshot traversals & combinators ──────────────────
+    {-
+        Visit a fixed snapshot in declaration order. Each callback receives a
+        one-entry `Object`, retaining its optional key, exact domain and value.
+        This does not erase heterogeneous entries to `Any` or merge duplicate
+        keys. Empty input never invokes the callback; errors propagate normally.
+    -}
+    pub comptime fn foreach(self, lambda visit: %c comptime fn(Object)) where c: Type.vars.Closure {
+        let input = self;
+        let count = input.len();
+        var index: Integer = 0;
+        while index < count {
+            visit(compiler_object_slice(input, index, index + 1));
+            index += 1;
+        }
+    }
+
+    pub comptime fn fold(self, initial: A, lambda combine: %c comptime fn(A, Object) -> A) -> A where A, c: Type.vars.Closure {
+        let input = self;
+        let count = input.len();
+        var accumulator = initial;
+        var index: Integer = 0;
+        while index < count {
+            accumulator = combine(accumulator, compiler_object_slice(input, index, index + 1));
+            index += 1;
+        }
+        accumulator
+    }
+
+    {-
+        Fallible traversal visits a fixed snapshot and stops at the first error.
+        Earlier callback effects remain visible; partial output is not returned.
+        Empty input succeeds without invoking the callback. Each one-entry
+        `Object` keeps its optional key, exact domain and value, including
+        duplicate keys.
+    -}
+    pub comptime fn try_foreach(self, lambda visit: %c comptime fn(Object) -> !E void) -> !E void where E, c: Type.vars.Closure {
+        let input = self;
+        let count = input.len();
+        var index: Integer = 0;
+        while index < count {
+            visit(compiler_object_slice(input, index, index + 1)) match {
+                _! => {},
+                error failure => {
+                    return error failure;
+                },
+            }
+            index += 1;
+        }
+    }
+
+    pub comptime fn try_fold(self, initial: A, lambda combine: %c comptime fn(A, Object) -> !E A) -> !E A where A, E, c: Type.vars.Closure {
+        let input = self;
+        let count = input.len();
+        var accumulator = initial;
+        var index: Integer = 0;
+        while index < count {
+            accumulator = combine(accumulator, compiler_object_slice(input, index, index + 1)) match {
+                value! => value,
+                error failure => {
+                    return error failure;
+                },
+            }
+            index += 1;
+        }
+        accumulator
+    }
+
+    pub comptime fn try_flat_map(self, lambda transform: %c comptime fn(Object) -> !E Object) -> !E Object where E, c: Type.vars.Closure {
+        let input = self;
+        let count = input.len();
+        var output: Object = {}
+        var index: Integer = 0;
+        while index < count {
+            transform(compiler_object_slice(input, index, index + 1)) match {
+                entries! => {
+                    output = output.concat(entries);
+                },
+                error failure => {
+                    return error failure;
+                },
+            }
+            index += 1;
+        }
+        output
+    }
+
+    {- Retain complete entries, in order, without reinterpreting their values. -}
+    pub comptime fn filter(self, lambda pred: %c comptime fn(Object) -> bool) -> Object where c: Type.vars.Closure {
+        let input = self;
+        let count = input.len();
+        var output: Object = {}
+        var index: Integer = 0;
+        while index < count {
+            let entry = compiler_object_slice(input, index, index + 1);
+            if pred(entry) {
+                output = output.concat(entry);
+            }
+            index += 1;
+        }
+        output
+    }
+
+    {-
+        Replace each entry with zero or more complete entries. Concatenate each
+        callback result in order; an empty result removes only that input entry.
+        Input and returned snapshots remain ordinary `Object` values.
+    -}
+    pub comptime fn flat_map(self, lambda transform: %c comptime fn(Object) -> Object) -> Object where c: Type.vars.Closure {
+        let input = self;
+        let count = input.len();
+        var output: Object = {}
+        var index: Integer = 0;
+        while index < count {
+            let entries = transform(compiler_object_slice(input, index, index + 1));
+            output = output.concat(entries);
+            index += 1;
+        }
+        output
+    }
+
+    pub comptime fn any(self, lambda pred: %c comptime fn(Object) -> bool) -> bool where c: Type.vars.Closure {
+        let input = self;
+        let count = input.len();
+        var index: Integer = 0;
+        while index < count {
+            if pred(compiler_object_slice(input, index, index + 1)) {
+                return true;
+            }
+            index += 1;
+        }
+        false
+    }
+
+    pub comptime fn all(self, lambda pred: %c comptime fn(Object) -> bool) -> bool where c: Type.vars.Closure {
+        let input = self;
+        let count = input.len();
+        var index: Integer = 0;
+        while index < count {
+            if not pred(compiler_object_slice(input, index, index + 1)) {
+                return false;
+            }
+            index += 1;
+        }
+        true
+    }
+
+    -- ── Stage 6b compatibility aliases (for callers outside Stage 3 scope) ───
+    pub pure comptime fn append(self, value: T, .key: ?Symbol = null) -> Object where T {
+        self.appended(value, .key = key)
+    }
+
+    pub pure comptime fn slice(self, start: Integer, end: Integer) -> Object {
+        compiler_object_slice(self, start, end)
+    }
+
+    pub pure comptime fn merge(self, right: Object) -> Object {
+        self.merged(right)
     }
 }
 

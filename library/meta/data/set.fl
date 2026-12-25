@@ -22,10 +22,15 @@ impl Set<T> where T {
         Set<T> { raw_elements: [] }
     }
 
-    pub comptime fn new() -> Set<T> {
+    pub pure comptime fn new() -> Set<T> {
         Set<T> { raw_elements: [] }
     }
 
+    pub pure comptime fn len(self) -> Integer {
+        self.raw_elements.len()
+    }
+
+    -- Stage 6b compatibility alias for `len`.
     pub pure comptime fn length(self) -> Integer {
         self.raw_elements.len()
     }
@@ -34,7 +39,7 @@ impl Set<T> where T {
         self.raw_elements.len() == 0
     }
 
-    pub comptime fn to_list(self) -> List<T> {
+    pub pure comptime fn to_list(self) -> List<T> {
         self.raw_elements
     }
 
@@ -42,22 +47,80 @@ impl Set<T> where T {
         self.raw_elements = [];
     }
 
-    pub comptime fn foreach(self, visit: %c comptime fn(T)) where c: Type.vars.Closure {
+    pub comptime fn retain(self, lambda pred: %c comptime fn(T) -> bool) where c: Type.vars.Closure {
+        let items = self.raw_elements;
+        let count = items.len();
+        var output: List<T> = [];
+        for index in 0..count {
+            let value = items[index];
+            if pred(value) {
+                output.push(value);
+            }
+        }
+        self.raw_elements = output;
+    }
+
+    pub comptime fn foreach(self, lambda visit: %c comptime fn(T)) where c: Type.vars.Closure {
         let items = self.raw_elements;
         let count = items.len();
         for index in 0..count {
             visit(items[index]);
         }
     }
+
+    pub comptime fn filter(self, lambda pred: %c comptime fn(T) -> bool) -> Set<T> where c: Type.vars.Closure {
+        let items = self.raw_elements;
+        let count = items.len();
+        var output: List<T> = [];
+        for index in 0..count {
+            let value = items[index];
+            if pred(value) {
+                output.push(value);
+            }
+        }
+        Set<T> { raw_elements: output }
+    }
+
+    pub comptime fn fold(self, initial: A, lambda combine: %c comptime fn(A, T) -> A) -> A where A, c: Type.vars.Closure {
+        let items = self.raw_elements;
+        let count = items.len();
+        var acc = initial;
+        for index in 0..count {
+            acc = combine(acc, items[index]);
+        }
+        acc
+    }
+
+    pub comptime fn any(self, lambda pred: %c comptime fn(T) -> bool) -> bool where c: Type.vars.Closure {
+        let items = self.raw_elements;
+        let count = items.len();
+        for index in 0..count {
+            if pred(items[index]) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub comptime fn all(self, lambda pred: %c comptime fn(T) -> bool) -> bool where c: Type.vars.Closure {
+        let items = self.raw_elements;
+        let count = items.len();
+        for index in 0..count {
+            if not pred(items[index]) {
+                return false;
+            }
+        }
+        true
+    }
 }
 
 impl Set<T> where T :- ComptimeEq {
     pub comptime fn from_list(items: List<T>) -> Set<T> {
-        var result = Set<T>.new();
+        var result = Set<T>.empty();
         let count = items.len();
         var index: Integer = 0;
         while index < count {
-            result.insert(items[index]);
+            let _ = result.insert(items[index]);
             index = index + 1;
         }
         result
@@ -82,45 +145,64 @@ impl Set<T> where T :- ComptimeEq {
         }
     }
 
-    {- Insert `value` if absent; returns `true` only when newly added. -}
+    {- Insert `value` in place if absent; returns `true` only when newly added. -}
     pub comptime fn insert(self, value: T) -> bool {
         if self.contains(value) {
             return false;
         }
-        self.raw_elements.append(value);
+        self.raw_elements.push(value);
         true
     }
 
-    {- Remove `value` while preserving remaining element order. -}
-    pub comptime fn remove(self, value: T) -> bool {
+    {-
+        Remove `value` in place while preserving remaining element order.
+        Returns the removed element if present, or `null` if absent.
+    -}
+    pub comptime fn remove(self, value: T) -> ?T {
         self.find_index(value) match {
-            index? => {
-                self.raw_elements.replace_range(index, index + 1, []) match {
-                    updated? => {
-                        self.raw_elements = updated;
-                    },
-                    null => {},
-                }
-                true
-            },
-            null => false,
+            index? => self.raw_elements.remove(index),
+            null => null,
         }
     }
 
-    pub comptime fn union_with(self, other: Set<T>) -> Set<T> {
-        var result = self;
+    {- Insert all elements from `other` into `self` in place. -}
+    pub comptime fn extend_with(self, other: Set<T>) {
         let rhs = other;
         let count = rhs.raw_elements.len();
         var index: Integer = 0;
         while index < count {
-            result.insert(rhs.raw_elements[index]);
+            let _ = self.insert(rhs.raw_elements[index]);
             index = index + 1;
         }
+    }
+
+    {- Return a new set with `value` inserted without mutating `self`. -}
+    pub comptime fn inserted(self, value: T) -> Set<T> {
+        var copy = self;
+        let _ = copy.insert(value);
+        copy
+    }
+
+    {- Return a new set with `value` removed without mutating `self`. -}
+    pub comptime fn removed(self, value: T) -> Set<T> {
+        var copy = self;
+        let _ = copy.remove(value);
+        copy
+    }
+
+    {- Return a new set containing all elements from `self` and `other`. -}
+    pub comptime fn merged(self, other: Set<T>) -> Set<T> {
+        var result = self;
+        result.extend_with(other);
         result
     }
 
+    pub comptime fn union_with(self, other: Set<T>) -> Set<T> {
+        self.merged(other)
+    }
+
     pub comptime fn intersection(self, other: Set<T>) -> Set<T> {
-        var result = Set<T>.new();
+        var result = Set<T>.empty();
         let lhs = self;
         let rhs = other;
         let count = lhs.raw_elements.len();
@@ -128,7 +210,7 @@ impl Set<T> where T :- ComptimeEq {
         while index < count {
             let item = lhs.raw_elements[index];
             if rhs.contains(item) {
-                result.insert(item);
+                let _ = result.insert(item);
             }
             index = index + 1;
         }
@@ -136,7 +218,7 @@ impl Set<T> where T :- ComptimeEq {
     }
 
     pub comptime fn difference(self, other: Set<T>) -> Set<T> {
-        var result = Set<T>.new();
+        var result = Set<T>.empty();
         let lhs = self;
         let rhs = other;
         let count = lhs.raw_elements.len();
@@ -144,7 +226,7 @@ impl Set<T> where T :- ComptimeEq {
         while index < count {
             let item = lhs.raw_elements[index];
             if not rhs.contains(item) {
-                result.insert(item);
+                let _ = result.insert(item);
             }
             index = index + 1;
         }
@@ -152,21 +234,7 @@ impl Set<T> where T :- ComptimeEq {
     }
 
     pub comptime fn symmetric_difference(self, other: Set<T>) -> Set<T> {
-        self.difference(other).union_with(other.difference(self))
-    }
-
-    pub comptime fn extend_with(self, other: Set<T>) {
-        let rhs = other;
-        let count = rhs.raw_elements.len();
-        var index: Integer = 0;
-        while index < count {
-            self.insert(rhs.raw_elements[index]);
-            index = index + 1;
-        }
-    }
-
-    pub comptime fn is_subset_of(self, other: Set<T>) -> bool {
-        self.is_subset(other)
+        self.difference(other).merged(other.difference(self))
     }
 
     pub comptime fn is_subset(self, other: Set<T>) -> bool {
