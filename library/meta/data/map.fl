@@ -43,11 +43,6 @@ impl Map<K, V> where K, V {
         self.raw_keys.len()
     }
 
-    -- Stage 6b compatibility alias for `len`.
-    pub pure comptime fn length(self) -> Integer {
-        self.raw_keys.len()
-    }
-
     pub pure comptime fn is_empty(self) -> bool {
         self.raw_keys.len() == 0
     }

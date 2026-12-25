@@ -62,13 +62,13 @@ impl NewtypeBuilder {
 
     pub pure comptime fn with_attribute(self, attr: AttributeSpec) -> Self {
         var next = self;
-        next.attributes.append(attr);
+        next.attributes.push(attr);
         next
     }
 
     pub pure comptime fn with_clause(self, clause: ClauseSpec) -> Self {
         var next = self;
-        next.clauses.append(clause);
+        next.clauses.push(clause);
         next
     }
 
@@ -88,11 +88,11 @@ impl NewtypeBuilder {
     }
 
     pub comptime fn add_attribute(self, attr: AttributeSpec) {
-        self.attributes.append(attr);
+        self.attributes.push(attr);
     }
 
     pub comptime fn add_clause(self, clause: ClauseSpec) {
-        self.clauses.append(clause);
+        self.clauses.push(clause);
     }
 
     pub comptime fn set_representation(self, representation: Type) {

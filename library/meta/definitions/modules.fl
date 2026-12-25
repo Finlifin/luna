@@ -9,7 +9,7 @@ pure comptime fn collect_handle_paths(entries: List<ItemHandle>) -> !BuildErr Li
     for entry in entries {
         let p = entry.full_path();
         return error BuildErr.InvalidName while p.len() == 0;
-        paths.append(p);
+        paths.push(p);
     }
     return error BuildErr.DuplicateField while has_duplicate_paths(paths);
     paths
@@ -57,19 +57,19 @@ impl ModuleBuilder {
 
     pub pure comptime fn with_attribute(self, attr: AttributeSpec) -> Self {
         var next = self;
-        next.attributes.append(attr);
+        next.attributes.push(attr);
         next
     }
 
     pub pure comptime fn with_item(self, item: ItemHandle) -> Self {
         var next = self;
-        next.items.append(item);
+        next.items.push(item);
         next
     }
 
     pub pure comptime fn with_submodule(self, sub: ItemHandle) -> Self {
         var next = self;
-        next.submodules.append(sub);
+        next.submodules.push(sub);
         next
     }
 
@@ -79,22 +79,25 @@ impl ModuleBuilder {
     }
 
     pub comptime fn add_attribute(self, attr: AttributeSpec) {
-        self.attributes.append(attr);
+        self.attributes.push(attr);
     }
 
     pub comptime fn add_item(self, item: ItemHandle) {
-        self.items.append(item);
+        self.items.push(item);
     }
 
     pub comptime fn add_submodule(self, sub: ItemHandle) {
-        self.submodules.append(sub);
+        self.submodules.push(sub);
     }
 
     {- Checked list edits returning `!BuildErr`. -}
     pub comptime fn remove_item(self, index: Integer) -> !BuildErr ItemHandle {
         validate_index(self.items.len(), index)!;
         let removed = self.items[index];
-        let next? = self.items.replace_range(index, index + 1, []) else { return error BuildErr.IndexOutOfBounds; }
+        let next = self.items.replaced_range(index, index + 1, []) match {
+            updated! => updated,
+            error _ => return error BuildErr.IndexOutOfBounds,
+        }
         self.items = next;
         removed
     }
@@ -102,7 +105,10 @@ impl ModuleBuilder {
     pub comptime fn remove_submodule(self, index: Integer) -> !BuildErr ItemHandle {
         validate_index(self.submodules.len(), index)!;
         let removed = self.submodules[index];
-        let next? = self.submodules.replace_range(index, index + 1, []) else { return error BuildErr.IndexOutOfBounds; }
+        let next = self.submodules.replaced_range(index, index + 1, []) match {
+            updated! => updated,
+            error _ => return error BuildErr.IndexOutOfBounds,
+        }
         self.submodules = next;
         removed
     }

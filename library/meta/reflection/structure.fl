@@ -515,15 +515,11 @@ pub pure comptime fn attributes_from_object(raw: Object) -> List<AttributeInfo> 
     var out: List<AttributeInfo> = [];
     var index: Integer = 0;
     while index < count {
-        out
-            .append(
-                AttributeInfo {
-                    raw_key: raw.key(index),
-                    raw_index: index,
-                    raw_value_type: raw.EntryType(index),
-                    raw_entry: raw.slice(index, index + 1),
-                },
-            );
+        let entry = raw.sliced(index, index + 1) match {
+            e! => e,
+            error _ => Object.empty(),
+        }
+        out.push(AttributeInfo { raw_key: raw.key(index), raw_index: index, raw_value_type: raw.EntryType(index), raw_entry: entry });
         index += 1;
     }
     out
@@ -573,7 +569,7 @@ pure comptime fn build_field_list_with_offsets(
             o? => o,
             null => null,
         }
-        fields.append(FieldInfo { raw_name: names.get(index), raw_index: index, raw_field_type: types[index], raw_byte_offset: off, raw_span: span });
+        fields.push(FieldInfo { raw_name: names.get(index), raw_index: index, raw_field_type: types[index], raw_byte_offset: off, raw_span: span });
     }
     fields
 }
@@ -688,7 +684,7 @@ pub pure comptime fn reflect_enum(subject: Type) -> !ReflectErr EnumInfo {
             []
         }
         variants
-            .append(
+            .push(
                 VariantInfo {
                     raw_path: path,
                     raw_name: vname,
@@ -727,7 +723,7 @@ pub pure comptime fn reflect_symbol_enum(subject: Type) -> !ReflectErr EnumInfo 
     for v in 0..count {
         let item = base.raw_variants[v];
         variants
-            .append(
+            .push(
                 VariantInfo {
                     raw_path: item.raw_path,
                     raw_name: item.raw_name,
@@ -774,7 +770,7 @@ pub pure comptime fn reflect_bits_enum(subject: Type) -> !ReflectErr EnumInfo {
             null => [],
         }
         variants
-            .append(
+            .push(
                 VariantInfo {
                     raw_path: item.raw_path,
                     raw_name: item.raw_name,
@@ -884,7 +880,7 @@ pure comptime fn field_object(names: List<Symbol>, types: List<Type>) -> Object 
     var fields: Object = {}
     let count = types.len();
     for index in 0..count {
-        fields = fields.append(types[index], .key = names.get(index));
+        fields = fields.appended(types[index], .key = names.get(index));
     }
     fields
 }
@@ -971,7 +967,7 @@ impl Type {
         var variants: List<Object> = [];
         let count = types.len();
         for index in 0..count {
-            variants.append(field_object(names[index], types[index]));
+            variants.push(field_object(names[index], types[index]));
         }
         variants
     }

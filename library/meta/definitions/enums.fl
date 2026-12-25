@@ -81,8 +81,8 @@ impl VariantSpec {
         }
         FieldDescription.parse_object(props) match {
             desc! => {
-                next.field_names = seal_sym_list(bindings.compiler_list_concat(Symbol, next.field_names, desc.names));
-                next.field_types = seal_type_list(bindings.compiler_list_concat(Type, next.field_types, desc.types));
+                next.field_names.extend_with(desc.names);
+                next.field_types.extend_with(desc.types);
             },
             error err => {
                 if next.pending_error == null {
@@ -97,7 +97,7 @@ impl VariantSpec {
 
     pub pure comptime fn group(self) -> List<Symbol> = self.group;
 
-    pub pure comptime fn path(self) -> List<Symbol> = seal_sym_list(bindings.compiler_list_concat(Symbol, self.group, [self.name]));
+    pub pure comptime fn path(self) -> List<Symbol> = self.group.appended(self.name);
 
     pub pure comptime fn shape(self) -> Symbol = self.shape;
 
@@ -127,58 +127,6 @@ impl VariantSpec {
     }
 }
 
-{- Workaround for stage0 comptime_vm `list_concat` retaining an uninstantiated
-   `List<T>` result type, which causes `flatten_list_term` to flatten inner
-   `List<Symbol>` / `List<Type>` values produced by `concat` inside
-   `List<List<...>>`. Concrete list literals carry concrete `List<Symbol>` /
-   `List<Type>` terms so outer `List<List<...>>` preserves nesting.
--}
-pure comptime fn seal_sym_list(xs: List<Symbol>) -> List<Symbol> {
-    xs.len() match {
-        0 => [],
-        1 => [xs[0]],
-        2 => [xs[0], xs[1]],
-        3 => [xs[0], xs[1], xs[2]],
-        4 => [xs[0], xs[1], xs[2], xs[3]],
-        5 => [xs[0], xs[1], xs[2], xs[3], xs[4]],
-        6 => [xs[0], xs[1], xs[2], xs[3], xs[4], xs[5]],
-        7 => [xs[0], xs[1], xs[2], xs[3], xs[4], xs[5], xs[6]],
-        8 => [xs[0], xs[1], xs[2], xs[3], xs[4], xs[5], xs[6], xs[7]],
-        9 => [xs[0], xs[1], xs[2], xs[3], xs[4], xs[5], xs[6], xs[7], xs[8]],
-        10 => [xs[0], xs[1], xs[2], xs[3], xs[4], xs[5], xs[6], xs[7], xs[8], xs[9]],
-        11 => [xs[0], xs[1], xs[2], xs[3], xs[4], xs[5], xs[6], xs[7], xs[8], xs[9], xs[10]],
-        12 => [xs[0], xs[1], xs[2], xs[3], xs[4], xs[5], xs[6], xs[7], xs[8], xs[9], xs[10], xs[11]],
-        13 => [xs[0], xs[1], xs[2], xs[3], xs[4], xs[5], xs[6], xs[7], xs[8], xs[9], xs[10], xs[11], xs[12]],
-        14 => [xs[0], xs[1], xs[2], xs[3], xs[4], xs[5], xs[6], xs[7], xs[8], xs[9], xs[10], xs[11], xs[12], xs[13]],
-        15 => [xs[0], xs[1], xs[2], xs[3], xs[4], xs[5], xs[6], xs[7], xs[8], xs[9], xs[10], xs[11], xs[12], xs[13], xs[14]],
-        16 => [xs[0], xs[1], xs[2], xs[3], xs[4], xs[5], xs[6], xs[7], xs[8], xs[9], xs[10], xs[11], xs[12], xs[13], xs[14], xs[15]],
-        _ => xs,
-    }
-}
-
-pure comptime fn seal_type_list(xs: List<Type>) -> List<Type> {
-    xs.len() match {
-        0 => [],
-        1 => [xs[0]],
-        2 => [xs[0], xs[1]],
-        3 => [xs[0], xs[1], xs[2]],
-        4 => [xs[0], xs[1], xs[2], xs[3]],
-        5 => [xs[0], xs[1], xs[2], xs[3], xs[4]],
-        6 => [xs[0], xs[1], xs[2], xs[3], xs[4], xs[5]],
-        7 => [xs[0], xs[1], xs[2], xs[3], xs[4], xs[5], xs[6]],
-        8 => [xs[0], xs[1], xs[2], xs[3], xs[4], xs[5], xs[6], xs[7]],
-        9 => [xs[0], xs[1], xs[2], xs[3], xs[4], xs[5], xs[6], xs[7], xs[8]],
-        10 => [xs[0], xs[1], xs[2], xs[3], xs[4], xs[5], xs[6], xs[7], xs[8], xs[9]],
-        11 => [xs[0], xs[1], xs[2], xs[3], xs[4], xs[5], xs[6], xs[7], xs[8], xs[9], xs[10]],
-        12 => [xs[0], xs[1], xs[2], xs[3], xs[4], xs[5], xs[6], xs[7], xs[8], xs[9], xs[10], xs[11]],
-        13 => [xs[0], xs[1], xs[2], xs[3], xs[4], xs[5], xs[6], xs[7], xs[8], xs[9], xs[10], xs[11], xs[12]],
-        14 => [xs[0], xs[1], xs[2], xs[3], xs[4], xs[5], xs[6], xs[7], xs[8], xs[9], xs[10], xs[11], xs[12], xs[13]],
-        15 => [xs[0], xs[1], xs[2], xs[3], xs[4], xs[5], xs[6], xs[7], xs[8], xs[9], xs[10], xs[11], xs[12], xs[13], xs[14]],
-        16 => [xs[0], xs[1], xs[2], xs[3], xs[4], xs[5], xs[6], xs[7], xs[8], xs[9], xs[10], xs[11], xs[12], xs[13], xs[14], xs[15]],
-        _ => xs,
-    }
-}
-
 pure comptime fn shape_struct() -> Symbol = bindings.str_to_symbol("struct");
 
 pure comptime fn is_named_shape(shape: Symbol) -> bool = shape == .named or shape == shape_struct();
@@ -187,7 +135,7 @@ pure comptime fn normalize_shapes_for_vm(shapes: List<Symbol>) -> List<Symbol> {
     var out: List<Symbol> = [];
     for s in shapes {
         let vm_shape = if is_named_shape(s) { shape_struct() } else { s }
-        out = bindings.compiler_list_concat(Symbol, out, [vm_shape]);
+        out.push(vm_shape);
     }
     out
 }
@@ -199,39 +147,9 @@ pure comptime fn split_variant_path(path: List<Symbol>) -> builtin.Tuple<List<Sy
     }
     var group: List<Symbol> = [];
     for i in 0..(count - 1) {
-        group = bindings.compiler_list_concat(Symbol, group, [path[i]]);
+        group.push(path[i]);
     }
     (group, path[count - 1])
-}
-
-pure comptime fn replace_sym_lists(items: List<List<Symbol>>, start: Integer, end: Integer, repl: List<List<Symbol>>) -> List<List<Symbol>> {
-    let count = items.len();
-    var out: List<List<Symbol>> = [];
-    for i in 0..start {
-        out = bindings.compiler_list_concat(List<Symbol>, out, [seal_sym_list(items[i])]);
-    }
-    for i in 0..repl.len() {
-        out = bindings.compiler_list_concat(List<Symbol>, out, [seal_sym_list(repl[i])]);
-    }
-    for i in end..count {
-        out = bindings.compiler_list_concat(List<Symbol>, out, [seal_sym_list(items[i])]);
-    }
-    out
-}
-
-pure comptime fn replace_type_lists(items: List<List<Type>>, start: Integer, end: Integer, repl: List<List<Type>>) -> List<List<Type>> {
-    let count = items.len();
-    var out: List<List<Type>> = [];
-    for i in 0..start {
-        out = bindings.compiler_list_concat(List<Type>, out, [seal_type_list(items[i])]);
-    }
-    for i in 0..repl.len() {
-        out = bindings.compiler_list_concat(List<Type>, out, [seal_type_list(repl[i])]);
-    }
-    for i in end..count {
-        out = bindings.compiler_list_concat(List<Type>, out, [seal_type_list(items[i])]);
-    }
-    out
 }
 
 {-
@@ -333,7 +251,7 @@ impl EnumBuilder {
         for i in 0..count {
             let (group, leaf) = split_variant_path(self.variant_names[i]);
             out
-                .append(
+                .push(
                     VariantSpec {
                         name: leaf,
                         group: group,
@@ -356,20 +274,19 @@ impl EnumBuilder {
 
     pub pure comptime fn with_attribute(self, attr: AttributeSpec) -> Self {
         var next = self;
-        next.attributes.append(attr);
+        next.attributes.push(attr);
         next
     }
 
     pub pure comptime fn with_clause(self, clause: ClauseSpec) -> Self {
         var next = self;
-        next.clauses.append(clause);
+        next.clauses.push(clause);
         next
     }
 
     pub pure comptime fn with_group(self, name: Symbol, .parent: List<Symbol> = []) -> Self {
         var next = self;
-        let group_path = bindings.compiler_list_concat(Symbol, parent, [name]);
-        next.groups = bindings.compiler_list_concat(List<Symbol>, next.groups, [group_path]);
+        next.groups.push(parent.appended(name));
         next
     }
 
@@ -383,10 +300,10 @@ impl EnumBuilder {
             },
             null => {},
         }
-        next.variant_names = bindings.compiler_list_concat(List<Symbol>, next.variant_names, [variant_spec.path()]);
-        next.shapes = bindings.compiler_list_concat(Symbol, next.shapes, [variant_spec.shape]);
-        next.field_names = bindings.compiler_list_concat(List<Symbol>, next.field_names, [seal_sym_list(variant_spec.field_names)]);
-        next.field_types = bindings.compiler_list_concat(List<Type>, next.field_types, [seal_type_list(variant_spec.field_types)]);
+        next.variant_names.push(variant_spec.path());
+        next.shapes.push(variant_spec.shape);
+        next.field_names.push(variant_spec.field_names);
+        next.field_types.push(variant_spec.field_types);
         next
     }
 
@@ -412,16 +329,15 @@ impl EnumBuilder {
     }
 
     pub comptime fn add_attribute(self, attr: AttributeSpec) {
-        self.attributes.append(attr);
+        self.attributes.push(attr);
     }
 
     pub comptime fn add_clause(self, clause: ClauseSpec) {
-        self.clauses.append(clause);
+        self.clauses.push(clause);
     }
 
     pub comptime fn add_group(self, name: Symbol, .parent: List<Symbol> = []) {
-        let group_path = bindings.compiler_list_concat(Symbol, parent, [name]);
-        self.groups = bindings.compiler_list_concat(List<Symbol>, self.groups, [group_path]);
+        self.groups.push(parent.appended(name));
     }
 
     pub comptime fn add_variant(self, variant_spec: VariantSpec) {
@@ -433,10 +349,10 @@ impl EnumBuilder {
             },
             null => {},
         }
-        self.variant_names = bindings.compiler_list_concat(List<Symbol>, self.variant_names, [variant_spec.path()]);
-        self.shapes = bindings.compiler_list_concat(Symbol, self.shapes, [variant_spec.shape]);
-        self.field_names = bindings.compiler_list_concat(List<Symbol>, self.field_names, [seal_sym_list(variant_spec.field_names)]);
-        self.field_types = bindings.compiler_list_concat(List<Type>, self.field_types, [seal_type_list(variant_spec.field_types)]);
+        self.variant_names.push(variant_spec.path());
+        self.shapes.push(variant_spec.shape);
+        self.field_names.push(variant_spec.field_names);
+        self.field_types.push(variant_spec.field_types);
     }
 
     pub comptime fn add_unit(self, name: Symbol, .group: List<Symbol> = []) {
@@ -448,11 +364,10 @@ impl EnumBuilder {
     }
 
     pub comptime fn add_named(self, name: Symbol, names: List<Symbol>, fields: List<Type>, .group: List<Symbol> = []) {
-        let path = seal_sym_list(bindings.compiler_list_concat(Symbol, group, [name]));
-        self.variant_names = bindings.compiler_list_concat(List<Symbol>, self.variant_names, [path]);
-        self.shapes = bindings.compiler_list_concat(Symbol, self.shapes, [.named]);
-        self.field_names = bindings.compiler_list_concat(List<Symbol>, self.field_names, [seal_sym_list(names)]);
-        self.field_types = bindings.compiler_list_concat(List<Type>, self.field_types, [seal_type_list(fields)]);
+        self.variant_names.push(group.appended(name));
+        self.shapes.push(.named);
+        self.field_names.push(names);
+        self.field_types.push(fields);
     }
 
     {- Checked VariantSpec index edits returning `!BuildErr`. -}
@@ -580,10 +495,22 @@ impl EnumBuilder {
         types: List<List<Type>>,
     ) -> !BuildErr void {
         validate_range(self.variant_names.len(), start, end)!;
-        let next_paths = replace_sym_lists(self.variant_names, start, end, paths);
-        let next_shapes? = self.shapes.replace_range(start, end, shapes) else { return error BuildErr.IndexOutOfBounds; }
-        let next_names = replace_sym_lists(self.field_names, start, end, names);
-        let next_types = replace_type_lists(self.field_types, start, end, types);
+        let next_paths = self.variant_names.replaced_range(start, end, paths) match {
+            updated! => updated,
+            error _ => return error BuildErr.IndexOutOfBounds,
+        }
+        let next_shapes = self.shapes.replaced_range(start, end, shapes) match {
+            updated! => updated,
+            error _ => return error BuildErr.IndexOutOfBounds,
+        }
+        let next_names = self.field_names.replaced_range(start, end, names) match {
+            updated! => updated,
+            error _ => return error BuildErr.IndexOutOfBounds,
+        }
+        let next_types = self.field_types.replaced_range(start, end, types) match {
+            updated! => updated,
+            error _ => return error BuildErr.IndexOutOfBounds,
+        }
         if paths.len() > 0 {
             return error BuildErr.DuplicateVariant while has_duplicate_paths(next_paths);
         }
@@ -597,15 +524,13 @@ impl EnumBuilder {
     pub comptime fn insert_group(self, index: Integer, name: Symbol, .parent: List<Symbol> = []) -> !BuildErr void {
         validate_index(self.groups.len(), index, .allow_end = true)!;
         validate_name(name)!;
-        let group_path = bindings.compiler_list_concat(Symbol, parent, [name]);
-        self.edit_groups(index, index, [group_path])
+        self.edit_groups(index, index, [parent.appended(name)])
     }
 
     pub comptime fn replace_group(self, index: Integer, name: Symbol, .parent: List<Symbol> = []) -> !BuildErr void {
         validate_index(self.groups.len(), index)!;
         validate_name(name)!;
-        let group_path = bindings.compiler_list_concat(Symbol, parent, [name]);
-        self.edit_groups(index, index + 1, [group_path])
+        self.edit_groups(index, index + 1, [parent.appended(name)])
     }
 
     pub comptime fn remove_group(self, index: Integer) -> !BuildErr List<Symbol> {
@@ -626,7 +551,10 @@ impl EnumBuilder {
 
     comptime fn edit_groups(self, start: Integer, end: Integer, paths: List<List<Symbol>>) -> !BuildErr void {
         validate_range(self.groups.len(), start, end)!;
-        let next = replace_sym_lists(self.groups, start, end, paths);
+        let next = self.groups.replaced_range(start, end, paths) match {
+            updated! => updated,
+            error _ => return error BuildErr.IndexOutOfBounds,
+        }
         if paths.len() > 0 {
             return error BuildErr.DuplicateVariant while has_duplicate_paths(next);
         }

@@ -266,7 +266,7 @@ pub pure comptime fn validate_symbol_names(names: List<Symbol>) -> !BuildErr voi
 pub pure comptime fn repeat_visibility(count: Integer, vis: Visibility) -> List<Visibility> {
     var out: List<Visibility> = [];
     for _ in 0..count {
-        out.append(vis);
+        out.push(vis);
     }
     out
 }

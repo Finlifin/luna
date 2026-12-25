@@ -124,28 +124,3 @@ impl SourceSpanOps for SourceSpan {
         self.expansion_id
     }
 }
-
-pub pure comptime trait ComptimeSourceSpanOps {
-    pure comptime fn file(self) -> str;
-    pure comptime fn start(self) -> usize;
-    pure comptime fn end(self) -> usize;
-    pure comptime fn expansion_id(self) -> isize;
-}
-
-comptime impl ComptimeSourceSpanOps for SourceSpan {
-    pure comptime fn file(self) -> str {
-        self.file
-    }
-
-    pure comptime fn start(self) -> usize {
-        self.start
-    }
-
-    pure comptime fn end(self) -> usize {
-        self.end
-    }
-
-    pure comptime fn expansion_id(self) -> isize {
-        self.expansion_id
-    }
-}

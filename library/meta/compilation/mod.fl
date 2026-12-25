@@ -1,4 +1,4 @@
-use ast.span.{ComptimeSourceSpanOps, SourceSpan}
+use ast.span.SourceSpan;
 use bindings;
 use builtin.{Integer, NoReturn, Symbol, Type, bool, str, usize, void}
 use diagnostics.{Diagnostic, DiagnosticLevel}
@@ -25,11 +25,7 @@ pub struct SourceLocationInfo {
 
 impl SourceLocationInfo {
     pub pure comptime fn from_span(span: SourceSpan) -> SourceLocationInfo {
-        SourceLocationInfo {
-            raw_file: span.as(ComptimeSourceSpanOps).file(),
-            raw_byte_start: span.as(ComptimeSourceSpanOps).start(),
-            raw_byte_end: span.as(ComptimeSourceSpanOps).end(),
-        }
+        SourceLocationInfo { raw_file: span.file(), raw_byte_start: span.start(), raw_byte_end: span.end() }
     }
 
     pub pure comptime fn file(self) -> str {

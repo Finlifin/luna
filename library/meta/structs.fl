@@ -1,10 +1,12 @@
 use bindings;
+use definitions.fields.FieldSpec;
 use definitions.structs;
 use reflection.members.FieldOf;
 use reflection.struct_init.StructInit;
 
 {- Type-safe struct and anonymous-record field access, proof-carrying handles, and structural construction. -}
 pub use FieldOf;
+pub use FieldSpec;
 pub use StructInit;
 pub use bindings.{FieldType, comptime_construct_struct, construct_struct, field_ptr, field_value}
 pub use structs.StructBuilder;

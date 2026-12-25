@@ -91,25 +91,25 @@ impl TraitBuilder {
 
     pub pure comptime fn with_attribute(self, attr: AttributeSpec) -> Self {
         var next = self;
-        next.attributes.append(attr);
+        next.attributes.push(attr);
         next
     }
 
     pub pure comptime fn with_clause(self, clause: ClauseSpec) -> Self {
         var next = self;
-        next.clauses.append(clause);
+        next.clauses.push(clause);
         next
     }
 
     pub pure comptime fn with_supertrait(self, super_trait: Type) -> Self {
         var next = self;
-        next.supertraits.append(super_trait);
+        next.supertraits.push(super_trait);
         next
     }
 
     pub pure comptime fn with_assoc_item(self, item: AssocItemSpec) -> Self {
         var next = self;
-        next.assoc_items.append(item);
+        next.assoc_items.push(item);
         next
     }
 
@@ -123,7 +123,7 @@ impl TraitBuilder {
 
     pub pure comptime fn with_method(self, method: FunctionBuilder) -> Self {
         var next = self;
-        next.method_sigs.append(method);
+        next.method_sigs.push(method);
         next
     }
 
@@ -133,50 +133,62 @@ impl TraitBuilder {
     }
 
     pub comptime fn add_attribute(self, attr: AttributeSpec) {
-        self.attributes.append(attr);
+        self.attributes.push(attr);
     }
 
     pub comptime fn add_clause(self, clause: ClauseSpec) {
-        self.clauses.append(clause);
+        self.clauses.push(clause);
     }
 
     pub comptime fn add_supertrait(self, super_trait: Type) {
-        self.supertraits.append(super_trait);
+        self.supertraits.push(super_trait);
     }
 
     pub comptime fn add_assoc_item(self, item: AssocItemSpec) {
-        self.assoc_items.append(item);
+        self.assoc_items.push(item);
     }
 
     pub comptime fn add_method(self, method: FunctionBuilder) {
-        self.method_sigs.append(method);
+        self.method_sigs.push(method);
     }
 
     {- Checked list edits returning `!BuildErr`. -}
     pub comptime fn remove_assoc_item(self, index: Integer) -> !BuildErr AssocItemSpec {
         validate_index(self.assoc_items.len(), index)!;
         let removed = self.assoc_items[index];
-        let next? = self.assoc_items.replace_range(index, index + 1, []) else { return error BuildErr.IndexOutOfBounds; }
+        let next = self.assoc_items.replaced_range(index, index + 1, []) match {
+            updated! => updated,
+            error _ => return error BuildErr.IndexOutOfBounds,
+        }
         self.assoc_items = next;
         removed
     }
 
     pub comptime fn insert_method(self, index: Integer, method: FunctionBuilder) -> !BuildErr void {
         validate_index(self.method_sigs.len(), index, .allow_end = true)!;
-        let next? = self.method_sigs.replace_range(index, index, [method]) else { return error BuildErr.IndexOutOfBounds; }
+        let next = self.method_sigs.replaced_range(index, index, [method]) match {
+            updated! => updated,
+            error _ => return error BuildErr.IndexOutOfBounds,
+        }
         self.method_sigs = next;
     }
 
     pub comptime fn replace_method(self, index: Integer, method: FunctionBuilder) -> !BuildErr void {
         validate_index(self.method_sigs.len(), index)!;
-        let next? = self.method_sigs.replace_range(index, index + 1, [method]) else { return error BuildErr.IndexOutOfBounds; }
+        let next = self.method_sigs.replaced_range(index, index + 1, [method]) match {
+            updated! => updated,
+            error _ => return error BuildErr.IndexOutOfBounds,
+        }
         self.method_sigs = next;
     }
 
     pub comptime fn remove_method(self, index: Integer) -> !BuildErr FunctionBuilder {
         validate_index(self.method_sigs.len(), index)!;
         let removed = self.method_sigs[index];
-        let next? = self.method_sigs.replace_range(index, index + 1, []) else { return error BuildErr.IndexOutOfBounds; }
+        let next = self.method_sigs.replaced_range(index, index + 1, []) match {
+            updated! => updated,
+            error _ => return error BuildErr.IndexOutOfBounds,
+        }
         self.method_sigs = next;
         removed
     }
@@ -188,13 +200,13 @@ impl TraitBuilder {
         var assoc_names: List<Symbol> = [];
         for item in self.assoc_items {
             validate_name(item.name)!;
-            assoc_names.append(item.name);
+            assoc_names.push(item.name);
         }
         return error BuildErr.DuplicateField while has_duplicate_symbols(assoc_names);
         var method_names: List<Symbol> = [];
         for method in self.method_sigs {
             method.validate()!;
-            method_names.append(method.name());
+            method_names.push(method.name());
         }
         return error BuildErr.DuplicateMethod while has_duplicate_symbols(method_names);
     }

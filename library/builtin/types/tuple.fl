@@ -16,9 +16,9 @@ pub pure comptime fn TupleElemType(es: List<Type>, idx: usize) -> Type {
 }
 
 pub pure comptime fn tuple_slice_types(es: List<Type>, start: usize, end: usize) -> List<Type> {
-    es.slice(start.as(Integer), end.as(Integer)) match {
-        sliced? => sliced,
-        null => [],
+    es.sliced(start.as(Integer), end.as(Integer)) match {
+        sliced! => sliced,
+        error _ => [],
     }
 }
 

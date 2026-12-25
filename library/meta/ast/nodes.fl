@@ -68,7 +68,7 @@ impl SyntaxTree {
         while i < child_count {
             self.nodes.get(target.children[i]) match {
                 child? => {
-                    out.append(child);
+                    out.push(child);
                 },
                 null => {},
             }
@@ -512,7 +512,7 @@ impl PegNode {
         let count = entry.child_indices.len();
         var i: Integer = 0;
         while i < count {
-            out.append(PegNode { tree: self.tree, root: entry.child_indices[i] });
+            out.push(PegNode { tree: self.tree, root: entry.child_indices[i] });
             i = i + 1;
         }
         out
@@ -600,19 +600,19 @@ impl AstPath {
     pub pure comptime fn to_tokens(self) -> TokenBuffer {
         var out: List<Token> = [];
         if self.raw_leading_dot {
-            out.append(Token.punct(.dot, ".").with_spacing(.joint));
+            out.push(Token.punct(.dot, ".").with_spacing(.joint));
         }
         let count = self.raw_segments.len();
         var i: Integer = 0;
         while i < count {
             if i > 0 {
-                out.append(Token.punct(.dot, ".").with_spacing(.joint));
+                out.push(Token.punct(.dot, ".").with_spacing(.joint));
             }
             let seg = self.raw_segments[i].into_token();
             if i + 1 < count {
-                out.append(seg.with_spacing(.joint));
+                out.push(seg.with_spacing(.joint));
             } else {
-                out.append(seg);
+                out.push(seg);
             }
             i = i + 1;
         }
@@ -648,7 +648,7 @@ comptime impl Parse for AstPath {
                 break;
             }
             let seg_step = AstIdent.as(Parse).parse(next_dot.remaining())!;
-            segments.append(seg_step.value());
+            segments.push(seg_step.value());
             span = span.merge(seg_step.value().span());
             cur = seg_step.remaining();
         }
@@ -877,7 +877,7 @@ impl AstVariantDef {
                 var f: Integer = 0;
                 let fcount = fields.len();
                 while f < fcount {
-                    field_bufs.append(fields[f].to_tokens());
+                    field_bufs.push(fields[f].to_tokens());
                     f = f + 1;
                 }
                 buf

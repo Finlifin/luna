@@ -162,11 +162,6 @@ impl TokenBuffer {
         self.tokens.len()
     }
 
-    -- Stage 6b compatibility alias for `len`.
-    pub pure comptime fn length(self) -> Integer {
-        self.tokens.len()
-    }
-
     pub pure comptime fn is_empty(self) -> bool {
         self.tokens.len() == 0
     }
@@ -203,29 +198,6 @@ impl TokenBuffer {
     pub pure comptime fn sliced(self, start: Integer, end: Integer) -> !DataErr TokenBuffer {
         let sub = self.tokens.sliced(start, end)!;
         TokenBuffer { tokens: sub }
-    }
-
-    -- Stage 6b compatibility clamping slice alias.
-    pub pure comptime fn slice(self, start: Integer, end: Integer) -> TokenBuffer {
-        let count = self.tokens.len();
-        let lo = if start < 0 {
-            0
-        } else if start > count {
-            count
-        } else {
-            start
-        }
-        let hi = if end < lo {
-            lo
-        } else if end > count {
-            count
-        } else {
-            end
-        }
-        self.tokens.sliced(lo, hi) match {
-            sub! => TokenBuffer { tokens: sub },
-            error _ => TokenBuffer.empty(),
-        }
     }
 
     pub pure comptime fn split_first(self) -> ?ParseStep<Token> {
@@ -302,11 +274,6 @@ impl TokenBuffer {
 
     pub comptime fn extend_with(self, other: TokenBuffer) {
         self.tokens.extend_with(other.tokens);
-    }
-
-    -- Stage 6b compatibility alias for `extend_with`.
-    pub comptime fn append(self, other: TokenBuffer) {
-        self.extend_with(other);
     }
 
     pub comptime fn pop(self) -> ?Token {

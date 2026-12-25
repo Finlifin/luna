@@ -94,20 +94,20 @@ impl UnionBuilder {
 
     pub pure comptime fn with_attribute(self, attr: AttributeSpec) -> Self {
         var next = self;
-        next.attributes.append(attr);
+        next.attributes.push(attr);
         next
     }
 
     pub pure comptime fn with_clause(self, clause: ClauseSpec) -> Self {
         var next = self;
-        next.clauses.append(clause);
+        next.clauses.push(clause);
         next
     }
 
     pub pure comptime fn with_field(self, name: Symbol, field_type: Type) -> Self {
         var next = self;
-        next.field_names.append(name);
-        next.field_types.append(field_type);
+        next.field_names.push(name);
+        next.field_types.push(field_type);
         next
     }
 
@@ -118,8 +118,8 @@ impl UnionBuilder {
         var next = self;
         FieldDescription.parse_object(props) match {
             desc! => {
-                next.field_names.append_all(desc.names);
-                next.field_types.append_all(desc.types);
+                next.field_names.extend_with(desc.names);
+                next.field_types.extend_with(desc.types);
             },
             error err => {
                 if next.pending_error == null {
@@ -133,8 +133,8 @@ impl UnionBuilder {
     pub pure comptime fn try_with_fields(self, ...props: Object) -> !BuildErr Self {
         let desc = FieldDescription.parse_object(props)!;
         var next = self;
-        next.field_names.append_all(desc.names);
-        next.field_types.append_all(desc.types);
+        next.field_names.extend_with(desc.names);
+        next.field_types.extend_with(desc.types);
         next
     }
 
@@ -148,16 +148,16 @@ impl UnionBuilder {
     }
 
     pub comptime fn add_attribute(self, attr: AttributeSpec) {
-        self.attributes.append(attr);
+        self.attributes.push(attr);
     }
 
     pub comptime fn add_clause(self, clause: ClauseSpec) {
-        self.clauses.append(clause);
+        self.clauses.push(clause);
     }
 
     pub comptime fn add_field(self, name: Symbol, field_type: Type) {
-        self.field_names.append(name);
-        self.field_types.append(field_type);
+        self.field_names.push(name);
+        self.field_types.push(field_type);
     }
 
     pub comptime fn add_fields_from_object(self, fields: Object) -> !BuildErr void {
@@ -165,15 +165,21 @@ impl UnionBuilder {
         let next_names = self.field_names.concat(desc.names);
         return error BuildErr.DuplicateField while has_duplicate_symbols(next_names);
         self.field_names = next_names;
-        self.field_types.append_all(desc.types);
+        self.field_types.extend_with(desc.types);
     }
 
     {- Checked field index edits returning `!BuildErr`. -}
     pub comptime fn insert_field(self, index: Integer, name: Symbol, field_type: Type) -> !BuildErr void {
         validate_index(self.field_names.len(), index, .allow_end = true)!;
         validate_name(name)!;
-        let next_names? = self.field_names.replace_range(index, index, [name]) else { return error BuildErr.IndexOutOfBounds; }
-        let next_types? = self.field_types.replace_range(index, index, [field_type]) else { return error BuildErr.IndexOutOfBounds; }
+        let next_names = self.field_names.replaced_range(index, index, [name]) match {
+            updated! => updated,
+            error _ => return error BuildErr.IndexOutOfBounds,
+        }
+        let next_types = self.field_types.replaced_range(index, index, [field_type]) match {
+            updated! => updated,
+            error _ => return error BuildErr.IndexOutOfBounds,
+        }
         return error BuildErr.DuplicateField while has_duplicate_symbols(next_names);
         self.field_names = next_names;
         self.field_types = next_types;
@@ -182,8 +188,14 @@ impl UnionBuilder {
     pub comptime fn replace_field(self, index: Integer, name: Symbol, field_type: Type) -> !BuildErr void {
         validate_index(self.field_names.len(), index)!;
         validate_name(name)!;
-        let next_names? = self.field_names.replace_range(index, index + 1, [name]) else { return error BuildErr.IndexOutOfBounds; }
-        let next_types? = self.field_types.replace_range(index, index + 1, [field_type]) else { return error BuildErr.IndexOutOfBounds; }
+        let next_names = self.field_names.replaced_range(index, index + 1, [name]) match {
+            updated! => updated,
+            error _ => return error BuildErr.IndexOutOfBounds,
+        }
+        let next_types = self.field_types.replaced_range(index, index + 1, [field_type]) match {
+            updated! => updated,
+            error _ => return error BuildErr.IndexOutOfBounds,
+        }
         return error BuildErr.DuplicateField while has_duplicate_symbols(next_names);
         self.field_names = next_names;
         self.field_types = next_types;
@@ -192,8 +204,14 @@ impl UnionBuilder {
     pub comptime fn remove_field(self, index: Integer) -> !BuildErr FieldSpec {
         validate_index(self.field_names.len(), index)!;
         let removed = FieldSpec.new(self.field_names[index], self.field_types[index]);
-        let next_names? = self.field_names.replace_range(index, index + 1, []) else { return error BuildErr.IndexOutOfBounds; }
-        let next_types? = self.field_types.replace_range(index, index + 1, []) else { return error BuildErr.IndexOutOfBounds; }
+        let next_names = self.field_names.replaced_range(index, index + 1, []) match {
+            updated! => updated,
+            error _ => return error BuildErr.IndexOutOfBounds,
+        }
+        let next_types = self.field_types.replaced_range(index, index + 1, []) match {
+            updated! => updated,
+            error _ => return error BuildErr.IndexOutOfBounds,
+        }
         self.field_names = next_names;
         self.field_types = next_types;
         removed

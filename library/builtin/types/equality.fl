@@ -93,9 +93,9 @@ pure comptime fn tuple_non_empty(es: List<Type>) -> bool {
 }
 
 pure comptime fn tuple_tail_types(es: List<Type>) -> List<Type> {
-    es.slice(1, es.len()) match {
-        sliced? => sliced,
-        null => [],
+    es.sliced(1, es.len()) match {
+        sliced! => sliced,
+        error _ => [],
     }
 }
 

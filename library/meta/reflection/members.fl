@@ -260,7 +260,7 @@ impl Type {
                         null => Object.empty(),
                     }
                     out
-                        .append(
+                        .push(
                             FieldOf<self> {
                                 raw_owner: self,
                                 raw_name: names[i],
@@ -295,7 +295,7 @@ impl Type {
                     null => null,
                 }
                 out
-                    .append(
+                    .push(
                         FieldOf<self> {
                             raw_owner: self,
                             raw_name: names[i],
@@ -379,7 +379,7 @@ impl Type {
                 }
                 let opt_fname: ?Symbol = if kind == VariantKind.tuple { null } else { this_fnames.get(fi) }
                 vfields
-                    .append(
+                    .push(
                         VariantFieldOf<self> {
                             raw_owner: self,
                             raw_variant_index: vi.as(usize),
@@ -410,7 +410,7 @@ impl Type {
                 null
             }
             out
-                .append(
+                .push(
                     VariantOf<self> {
                         raw_owner: self,
                         raw_index: vi.as(usize),

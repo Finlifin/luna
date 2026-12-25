@@ -51,7 +51,6 @@ pub use ast.{
     AstPath,
     AstVariantDef,
     AstVariantShape,
-    ComptimeSourceSpanOps,
     FlurryBlock,
     FlurryExpr,
     FlurryExtendedStatement,
@@ -99,10 +98,8 @@ pub use code_combinators.{
     compose_sequence,
     count_exprs,
     first_expr,
-    keep,
     keep_expr,
     last_expr,
-    select_any,
     select_expr,
 }
 pub use code_types.{
@@ -110,6 +107,7 @@ pub use code_types.{
     CodeBinding,
     CodeContext,
     CodeErr,
+    CodeInterface,
     CodeInterfaceSummary,
     CodeKind,
     CodeWitness,
@@ -124,7 +122,7 @@ pub use conversions.{ComptimeDefault, ComptimeFrom, ComptimeInto, ComptimeTryFro
 pub use data_float.Float;
 pub use data_patterns.{ComptimeListPatternView, ComptimeStableListPatternView}
 pub use data_text.{ComptimeFromStr, ComptimeTextBytes, decode_utf8_char, decode_utf8_char_back, str_from_char}
-pub use def_common.{AssocItemSpec, AttributeSpec, BuildErr, ClauseSpec, ItemHandle, ParamSpec}
+pub use def_common.{AssocItemSpec, AttributeSpec, BuildErr, ClauseSpec, FieldSpec, ItemHandle, ParamSpec}
 pub use def_functions.FunctionBuilder;
 pub use def_impls.ImplBuilder;
 pub use def_modules.ModuleBuilder;
@@ -138,59 +136,7 @@ pub use formatting.debug.ComptimeDebug;
 pub use formatting.display.ComptimeDisplay;
 pub use hashing.{ComptimeBuildHasher, ComptimeHash, ComptimeHasher, DefaultComptimeHasher}
 pub use integer.{DataErr, div_trunc, isize_representation, rem_trunc, usize_representation}
-pub use iterator.{
-    ComptimeChainIterator,
-    ComptimeCycleIterator,
-    ComptimeEmptyIterator,
-    ComptimeEnumerateIterator,
-    ComptimeErrorResultIterator,
-    ComptimeExtend,
-    ComptimeFilterIterator,
-    ComptimeFilterMapIterator,
-    ComptimeFlatMapIterator,
-    ComptimeFlattenIterator,
-    ComptimeFromFnIterator,
-    ComptimeFromIterator,
-    ComptimeFuseIterator,
-    ComptimeInspectIterator,
-    ComptimeIntersperseIterator,
-    ComptimeIntersperseWithIterator,
-    ComptimeIntoIterator,
-    ComptimeIterator,
-    ComptimeListIterator,
-    ComptimeMapIterator,
-    ComptimeMapWhileIterator,
-    ComptimeOnceIterator,
-    ComptimeOnceWithIterator,
-    ComptimeOptionalIterator,
-    ComptimePeekableIterator,
-    ComptimeProduct,
-    ComptimeRepeatIterator,
-    ComptimeRepeatNIterator,
-    ComptimeRepeatWithIterator,
-    ComptimeScanIterator,
-    ComptimeSkipIterator,
-    ComptimeSkipWhileIterator,
-    ComptimeStepByIterator,
-    ComptimeStrBytesIterator,
-    ComptimeStrCharsIterator,
-    ComptimeSuccessorsIterator,
-    ComptimeSum,
-    ComptimeTakeIterator,
-    ComptimeTakeWhileIterator,
-    ComptimeZipIterator,
-    empty,
-    from_fn,
-    once,
-    once_with,
-    repeat,
-    repeat_n,
-    repeat_with,
-    str_bytes,
-    str_chars,
-    successors,
-    zip,
-}
+pub use iterator.{ComptimeExtend, ComptimeFromIterator, ComptimeIntoIterator, ComptimeIterator, ComptimeProduct, ComptimeSum}
 pub use map.{Map, MapEntry}
 pub use newtypes.NewtypeBuilder;
 pub use object.Object;
@@ -311,7 +257,10 @@ pub use structure.{
 pub use text.bindings.concat as str_concat;
 
 pub mod ast;
+pub mod code;
 pub mod compilation;
+pub mod data;
+pub mod definitions;
 pub mod deriving;
 pub mod diagnostics;
 pub mod enums;
@@ -525,7 +474,7 @@ pub mod patterns {
         pub comptime fn bind(self, q: ExprCode<T>) -> CodeBinding<T> where T: Type {
             let (sid, step_id, bind_id) = bindings.tuple_pat_prep_bind_raw(q.session_id(), q.handle_id());
             self.raw_session = sid;
-            self.raw_steps.append(step_id);
+            self.raw_steps.push(step_id);
             CodeBinding<T>.mint_live(.tuple_pat_bind, sid, bind_id)
         }
 
@@ -534,7 +483,7 @@ pub mod patterns {
         pub comptime fn try_bind(self, q: ExprCode<?T>) -> CodeBinding<T> where T: Type {
             let (sid, step_id, bind_id) = bindings.tuple_pat_prep_try_bind_raw(q.session_id(), q.handle_id());
             self.raw_session = sid;
-            self.raw_steps.append(step_id);
+            self.raw_steps.push(step_id);
             CodeBinding<T>.mint_live(.tuple_pat_try_bind, sid, bind_id)
         }
 
@@ -542,7 +491,7 @@ pub mod patterns {
         pub comptime fn check(self, q: ExprCode<bool>) -> void {
             let (sid, step_id) = bindings.tuple_pat_prep_test_raw(q.session_id(), q.handle_id());
             self.raw_session = sid;
-            self.raw_steps.append(step_id);
+            self.raw_steps.push(step_id);
         }
     }
 
@@ -643,7 +592,7 @@ pub mod prelude {
     pub use .MapEntry;
     pub use .Object;
     pub use .Set;
-    pub use ast.{ComptimeSourceSpanOps, SourceSpanOps}
+    pub use ast.SourceSpanOps;
     pub use conversions.{ComptimeDefault, ComptimeFrom, ComptimeInto, ComptimeTryFrom, ComptimeTryInto}
     pub use data_patterns.{ComptimeListPatternView, ComptimeStableListPatternView}
     pub use data_text.{ComptimeFromStr, ComptimeTextBytes}

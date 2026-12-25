@@ -145,8 +145,6 @@ impl CodeContext {
 
     pub pure comptime fn len(self) -> Integer = self.raw_entries.len();
 
-    pub pure comptime fn length(self) -> Integer = self.raw_entries.len();
-
     pub pure comptime fn is_empty(self) -> bool = self.raw_entries.len() == 0;
 
     pub pure comptime fn entries(self) -> List<ContextEntry> = self.raw_entries;
@@ -190,7 +188,7 @@ impl CodeContext {
             return error CodeErr.DuplicatePort;
         }
         var next = self.raw_entries;
-        next.append(entry);
+        next.push(entry);
         Self { raw_entries: next }
     }
 
@@ -198,7 +196,7 @@ impl CodeContext {
         if self.has_port(entry.name()) {
             return error CodeErr.DuplicatePort;
         }
-        self.raw_entries.append(entry);
+        self.raw_entries.push(entry);
     }
 
     pub pure comptime fn with_binding(self, name: Symbol, ty: Type, .has_default: bool = false) -> !CodeErr Self {
@@ -215,7 +213,7 @@ impl CodeContext {
         while index < count {
             let entry = self.raw_entries[index];
             if entry.name() != name {
-                next.append(entry);
+                next.push(entry);
             }
             index += 1;
         }
@@ -298,7 +296,7 @@ impl SubstitutionMap {
         acc
     }
 
-    pub pure comptime fn length(self) -> Integer = self.raw_entries.len();
+    pub pure comptime fn len(self) -> Integer = self.raw_entries.len();
 
     pub pure comptime fn is_empty(self) -> bool = self.raw_entries.len() == 0;
 
@@ -319,7 +317,7 @@ impl SubstitutionMap {
             return error CodeErr.DuplicateBinding;
         }
         var next = self.raw_entries;
-        next.append(Substitution.new(source, target));
+        next.push(Substitution.new(source, target));
         Self { raw_entries: next }
     }
 

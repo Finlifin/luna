@@ -275,7 +275,7 @@ comptime impl ToTokens for List<T> where T :- ToTokens {
         let count = self.len();
         var i: Integer = 0;
         while i < count {
-            out.append(self[i].as(ToTokens).to_tokens());
+            out.push(self[i].as(ToTokens).to_tokens());
             i = i + 1;
         }
         TokenBuffer.concat_all(out)

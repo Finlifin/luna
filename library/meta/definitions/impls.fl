@@ -53,19 +53,19 @@ impl ImplBuilder {
     {- Pure fluent chainable builders (return updated copy). -}
     pub pure comptime fn with_attribute(self, attr: AttributeSpec) -> Self {
         var next = self;
-        next.attributes.append(attr);
+        next.attributes.push(attr);
         next
     }
 
     pub pure comptime fn with_clause(self, clause: ClauseSpec) -> Self {
         var next = self;
-        next.clauses.append(clause);
+        next.clauses.push(clause);
         next
     }
 
     pub pure comptime fn with_assoc_type(self, name: Symbol, ty: Type) -> Self {
         var next = self;
-        next.assoc_bindings = next.assoc_bindings.append(ty, .key = name);
+        next.assoc_bindings = next.assoc_bindings.appended(ty, .key = name);
         next
     }
 
@@ -78,7 +78,7 @@ impl ImplBuilder {
             desc! => {
                 let count = desc.names.len();
                 for i in 0..count {
-                    next.assoc_bindings = next.assoc_bindings.append(desc.types[i], .key = desc.names[i]);
+                    next.assoc_bindings = next.assoc_bindings.appended(desc.types[i], .key = desc.names[i]);
                 }
             },
             error err => {
@@ -92,44 +92,53 @@ impl ImplBuilder {
 
     pub pure comptime fn with_method(self, method: FunctionBuilder) -> Self {
         var next = self;
-        next.methods.append(method);
+        next.methods.push(method);
         next
     }
 
     {- In-place value-reference mutators (`self` without pointers). -}
     pub comptime fn add_attribute(self, attr: AttributeSpec) {
-        self.attributes.append(attr);
+        self.attributes.push(attr);
     }
 
     pub comptime fn add_clause(self, clause: ClauseSpec) {
-        self.clauses.append(clause);
+        self.clauses.push(clause);
     }
 
     pub comptime fn set_assoc_type(self, name: Symbol, ty: Type) {
-        self.assoc_bindings = self.assoc_bindings.append(ty, .key = name);
+        self.assoc_bindings = self.assoc_bindings.appended(ty, .key = name);
     }
 
     pub comptime fn add_method(self, method: FunctionBuilder) {
-        self.methods.append(method);
+        self.methods.push(method);
     }
 
     {- Checked method list edits returning `!BuildErr`. -}
     pub comptime fn insert_method(self, index: Integer, method: FunctionBuilder) -> !BuildErr void {
         validate_index(self.methods.len(), index, .allow_end = true)!;
-        let next? = self.methods.replace_range(index, index, [method]) else { return error BuildErr.IndexOutOfBounds; }
+        let next = self.methods.replaced_range(index, index, [method]) match {
+            updated! => updated,
+            error _ => return error BuildErr.IndexOutOfBounds,
+        }
         self.methods = next;
     }
 
     pub comptime fn replace_method(self, index: Integer, method: FunctionBuilder) -> !BuildErr void {
         validate_index(self.methods.len(), index)!;
-        let next? = self.methods.replace_range(index, index + 1, [method]) else { return error BuildErr.IndexOutOfBounds; }
+        let next = self.methods.replaced_range(index, index + 1, [method]) match {
+            updated! => updated,
+            error _ => return error BuildErr.IndexOutOfBounds,
+        }
         self.methods = next;
     }
 
     pub comptime fn remove_method(self, index: Integer) -> !BuildErr FunctionBuilder {
         validate_index(self.methods.len(), index)!;
         let removed = self.methods[index];
-        let next? = self.methods.replace_range(index, index + 1, []) else { return error BuildErr.IndexOutOfBounds; }
+        let next = self.methods.replaced_range(index, index + 1, []) match {
+            updated! => updated,
+            error _ => return error BuildErr.IndexOutOfBounds,
+        }
         self.methods = next;
         removed
     }
@@ -144,7 +153,7 @@ impl ImplBuilder {
         var method_names: List<Symbol> = [];
         for method in self.methods {
             method.validate()!;
-            method_names.append(method.name());
+            method_names.push(method.name());
         }
         return error BuildErr.DuplicateMethod while has_duplicate_symbols(method_names);
     }

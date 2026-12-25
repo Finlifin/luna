@@ -620,19 +620,6 @@ impl Object {
         }
         structs.comptime_construct_struct(Schema, acc)
     }
-
-    -- ── Stage 6b compatibility aliases (for callers outside Stage 3 scope) ───
-    pub pure comptime fn append(self, value: T, .key: ?Symbol = null) -> Object where T {
-        self.appended(value, .key = key)
-    }
-
-    pub pure comptime fn slice(self, start: Integer, end: Integer) -> Object {
-        compiler_object_slice(self, start, end)
-    }
-
-    pub pure comptime fn merge(self, right: Object) -> Object {
-        self.merged(right)
-    }
 }
 
 comptime impl ExtendedVariadicCollector for Object {

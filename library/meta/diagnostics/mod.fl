@@ -1,5 +1,5 @@
 use List;
-use ast.span.{ComptimeSourceSpanOps, SourceSpan}
+use ast.span.SourceSpan;
 use bindings;
 use builtin.{Type, bool, str, u8, usize, void}
 use data.text.ComptimeTextBytes;
@@ -262,7 +262,7 @@ impl Diagnostic {
     }
 
     pub comptime fn add_label(self, span: SourceSpan, message: str, style: LabelStyle) -> void {
-        self.raw_labels.append(SpanLabel { raw_span: span, raw_message: message, raw_style: style });
+        self.raw_labels.push(SpanLabel { raw_span: span, raw_message: message, raw_style: style });
     }
 
     pub comptime fn add_primary_label(self, span: SourceSpan, message: str) -> void {
@@ -274,19 +274,19 @@ impl Diagnostic {
     }
 
     pub comptime fn add_note(self, text: str) -> void {
-        self.raw_notes.append(text);
+        self.raw_notes.push(text);
     }
 
     pub comptime fn add_help(self, text: str) -> void {
-        self.raw_helps.append(text);
+        self.raw_helps.push(text);
     }
 
     pub comptime fn add_suggestion(self, span: SourceSpan, replacement: str, message: str) -> void {
-        self.raw_suggestions.append(Suggestion { raw_span: span, raw_replacement: replacement, raw_message: message });
+        self.raw_suggestions.push(Suggestion { raw_span: span, raw_replacement: replacement, raw_message: message });
     }
 
     pub comptime fn add_fix_it(self, fix: FixIt) -> void {
-        self.raw_suggestions.append(fix.to_suggestion());
+        self.raw_suggestions.push(fix.to_suggestion());
     }
 
     {- Fluent pure value builders (zero manual field-copying boilerplate). -}
@@ -298,7 +298,7 @@ impl Diagnostic {
 
     pub pure comptime fn with_label(self, span: SourceSpan, message: str, style: LabelStyle) -> Diagnostic {
         var next = self;
-        next.raw_labels.append(SpanLabel { raw_span: span, raw_message: message, raw_style: style });
+        next.raw_labels.push(SpanLabel { raw_span: span, raw_message: message, raw_style: style });
         next
     }
 
@@ -320,7 +320,7 @@ impl Diagnostic {
 
     pub pure comptime fn note(self, text: str) -> Diagnostic {
         var next = self;
-        next.raw_notes.append(text);
+        next.raw_notes.push(text);
         next
     }
 
@@ -330,7 +330,7 @@ impl Diagnostic {
 
     pub pure comptime fn help(self, text: str) -> Diagnostic {
         var next = self;
-        next.raw_helps.append(text);
+        next.raw_helps.push(text);
         next
     }
 
@@ -340,7 +340,7 @@ impl Diagnostic {
 
     pub pure comptime fn suggestion(self, span: SourceSpan, replacement: str, message: str) -> Diagnostic {
         var next = self;
-        next.raw_suggestions.append(Suggestion { raw_span: span, raw_replacement: replacement, raw_message: message });
+        next.raw_suggestions.push(Suggestion { raw_span: span, raw_replacement: replacement, raw_message: message });
         next
     }
 
@@ -369,14 +369,7 @@ impl Diagnostic {
                 if span.is_synthetic() {
                     bindings.emit_diagnostic_raw(level_code, rendered, "", 0usize, 0usize);
                 } else {
-                    bindings
-                        .emit_diagnostic_raw(
-                            level_code,
-                            rendered,
-                            span.as(ComptimeSourceSpanOps).file(),
-                            span.as(ComptimeSourceSpanOps).start(),
-                            span.as(ComptimeSourceSpanOps).end(),
-                        );
+                    bindings.emit_diagnostic_raw(level_code, rendered, span.file(), span.start(), span.end());
                 },
             null => bindings.emit_diagnostic_raw(level_code, rendered, "", 0usize, 0usize),
         }

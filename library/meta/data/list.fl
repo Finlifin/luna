@@ -484,13 +484,11 @@ impl List<T> where T {
         self.partition_point(|value| not less(needle, value))
     }
 
-    -- ── Stage 6b compatibility aliases (for callers outside Stage 3 scope) ───
+    -- Temporary compatibility shims retained solely while Wave 3A migrates
+    -- `library/meta/deriving/to_tokens.fl` and `packages/json_kit/src/deriving.fl`
+    -- concurrently; removed immediately after Wave 3A + Wave 3B merge.
     pub comptime fn append(self, value: T) {
         self.push(value);
-    }
-
-    pub comptime fn append_all(self, values: List<T>) {
-        self.extend_with(values);
     }
 
     pub comptime fn replace(self, index: Integer, value: T) -> bool {
@@ -498,28 +496,6 @@ impl List<T> where T {
             _! => true,
             error _ => false,
         }
-    }
-
-    pub pure comptime fn slice(self, start: Integer, end: Integer) -> ?List<T> {
-        self.sliced(start, end) match {
-            sub! => sub,
-            error _ => null,
-        }
-    }
-
-    pub pure comptime fn replace_range(self, start: Integer, end: Integer, replacement: List<T>) -> ?List<T> {
-        self.replaced_range(start, end, replacement) match {
-            updated! => updated,
-            error _ => null,
-        }
-    }
-
-    pub pure comptime fn reverse(self) -> List<T> {
-        self.reversed()
-    }
-
-    pub comptime fn sort_by(self, lambda less: %c comptime fn(T, T) -> bool) -> List<T> where c: Type.vars.Closure {
-        self.sorted_by(|left, right| less(left, right))
     }
 
     -- Callers establish the half-open interval bounds before this traversal.
@@ -555,11 +531,6 @@ impl List<T> where T :- ComptimeEq {
 impl List<T> where T :- ComptimeOrd {
     pub comptime fn sorted(self) -> List<T> {
         self.sorted_by(|left, right| left.as(ComptimeOrd).lt(right))
-    }
-
-    -- Stage 6b compatibility alias for `sorted`.
-    pub comptime fn sort(self) -> List<T> {
-        self.sorted()
     }
 
     pub comptime fn sort_in_place(self) {

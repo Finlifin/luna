@@ -130,7 +130,7 @@ impl StructBuilder {
         var specs: List<FieldSpec> = [];
         let count = self.field_names.len();
         for i in 0..count {
-            specs.append(FieldSpec.new(self.field_names[i], self.field_types[i], .vis = self.field_vis[i]));
+            specs.push(FieldSpec.new(self.field_names[i], self.field_types[i], .vis = self.field_vis[i]));
         }
         specs
     }
@@ -150,21 +150,21 @@ impl StructBuilder {
 
     pub pure comptime fn with_attribute(self, attr: AttributeSpec) -> Self {
         var next = self;
-        next.attributes.append(attr);
+        next.attributes.push(attr);
         next
     }
 
     pub pure comptime fn with_clause(self, clause: ClauseSpec) -> Self {
         var next = self;
-        next.clauses.append(clause);
+        next.clauses.push(clause);
         next
     }
 
     pub pure comptime fn with_field(self, name: Symbol, field_type: Type, .vis: Visibility = Visibility.public) -> Self {
         var next = self;
-        next.field_names.append(name);
-        next.field_types.append(field_type);
-        next.field_vis.append(vis);
+        next.field_names.push(name);
+        next.field_types.push(field_type);
+        next.field_vis.push(vis);
         next
     }
 
@@ -181,9 +181,9 @@ impl StructBuilder {
         var next = self;
         FieldDescription.parse_object(props) match {
             desc! => {
-                next.field_names.append_all(desc.names);
-                next.field_types.append_all(desc.types);
-                next.field_vis.append_all(repeat_visibility(desc.names.len(), Visibility.public));
+                next.field_names.extend_with(desc.names);
+                next.field_types.extend_with(desc.types);
+                next.field_vis.extend_with(repeat_visibility(desc.names.len(), Visibility.public));
             },
             error err => {
                 if next.pending_error == null {
@@ -198,9 +198,9 @@ impl StructBuilder {
     pub pure comptime fn try_with_fields(self, ...props: Object) -> !BuildErr Self {
         let desc = FieldDescription.parse_object(props)!;
         var next = self;
-        next.field_names.append_all(desc.names);
-        next.field_types.append_all(desc.types);
-        next.field_vis.append_all(repeat_visibility(desc.names.len(), Visibility.public));
+        next.field_names.extend_with(desc.names);
+        next.field_types.extend_with(desc.types);
+        next.field_vis.extend_with(repeat_visibility(desc.names.len(), Visibility.public));
         next
     }
 
@@ -214,17 +214,17 @@ impl StructBuilder {
     }
 
     pub comptime fn add_attribute(self, attr: AttributeSpec) {
-        self.attributes.append(attr);
+        self.attributes.push(attr);
     }
 
     pub comptime fn add_clause(self, clause: ClauseSpec) {
-        self.clauses.append(clause);
+        self.clauses.push(clause);
     }
 
     pub comptime fn add_field(self, name: Symbol, field_type: Type, .vis: Visibility = Visibility.public) {
-        self.field_names.append(name);
-        self.field_types.append(field_type);
-        self.field_vis.append(vis);
+        self.field_names.push(name);
+        self.field_types.push(field_type);
+        self.field_vis.push(vis);
     }
 
     pub comptime fn add_field_spec(self, field_spec: FieldSpec) {
@@ -291,9 +291,18 @@ impl StructBuilder {
         vis_patch: List<Visibility>,
     ) -> !BuildErr void {
         validate_range(self.field_names.len(), start, end)!;
-        let next_names? = self.field_names.replace_range(start, end, names) else { return error BuildErr.IndexOutOfBounds; }
-        let next_types? = self.field_types.replace_range(start, end, types) else { return error BuildErr.IndexOutOfBounds; }
-        let next_vis? = self.field_vis.replace_range(start, end, vis_patch) else { return error BuildErr.IndexOutOfBounds; }
+        let next_names = self.field_names.replaced_range(start, end, names) match {
+            updated! => updated,
+            error _ => return error BuildErr.IndexOutOfBounds,
+        }
+        let next_types = self.field_types.replaced_range(start, end, types) match {
+            updated! => updated,
+            error _ => return error BuildErr.IndexOutOfBounds,
+        }
+        let next_vis = self.field_vis.replaced_range(start, end, vis_patch) match {
+            updated! => updated,
+            error _ => return error BuildErr.IndexOutOfBounds,
+        }
         if names.len() > 0 {
             return error BuildErr.DuplicateField while has_duplicate_symbols(next_names);
         }

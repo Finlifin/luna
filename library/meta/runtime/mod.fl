@@ -57,7 +57,7 @@ impl HostInvocationPolicy {
     pub pure comptime fn allow(self, capability: HostCapability) -> HostInvocationPolicy {
         var next = self.raw_allowed;
         if not self.permits(capability) {
-            next.append(capability);
+            next.push(capability);
         }
         HostInvocationPolicy { raw_allowed: next, raw_max_output_bytes: self.raw_max_output_bytes, raw_timeout_ms: self.raw_timeout_ms }
     }

@@ -131,7 +131,7 @@ impl TupleInfo {
         self.raw_elements
     }
 
-    pub pure comptime fn length(self) -> Integer {
+    pub pure comptime fn len(self) -> Integer {
         self.raw_length
     }
 
@@ -504,7 +504,7 @@ pub pure comptime fn reflect_union(subject: Type) -> !ReflectErr UnionInfo {
             obj? => attributes_from_object(obj),
             null => [],
         }
-        fields.append(UnionFieldInfo { raw_name: names[i], raw_index: i, raw_field_type: types[i], raw_attributes: fattrs, raw_span: fspan });
+        fields.push(UnionFieldInfo { raw_name: names[i], raw_index: i, raw_field_type: types[i], raw_attributes: fattrs, raw_span: fspan });
     }
     UnionInfo { raw_subject: subject, raw_fields: fields, raw_is_c_abi: is_c, raw_attributes: attributes_of(subject), raw_span: decl_span }
 }
@@ -527,7 +527,7 @@ pub pure comptime fn reflect_tuple(subject: Type) -> !ReflectErr TupleInfo {
                 return error ReflectErr.OpaqueTypeNotInspectable;
             },
         }
-        elems.append(elem);
+        elems.push(elem);
     }
     TupleInfo { raw_subject: subject, raw_elements: elems, raw_length: len, raw_span: SourceSpan.synthetic() }
 }

@@ -30,11 +30,6 @@ impl Set<T> where T {
         self.raw_elements.len()
     }
 
-    -- Stage 6b compatibility alias for `len`.
-    pub pure comptime fn length(self) -> Integer {
-        self.raw_elements.len()
-    }
-
     pub pure comptime fn is_empty(self) -> bool {
         self.raw_elements.len() == 0
     }
