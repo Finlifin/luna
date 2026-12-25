@@ -81,6 +81,7 @@ pub struct Instance {
     pub physical: PhysicalCodegenKey,
     pub runtime: RuntimeEnvId,
     pub carried: ExtraSlice,
+
     -- Only this prefix is introduced by type arguments and the receiver.
     -- Declared quotes can alias these slots, or each other.
     pub type_carriers: u32 = 0u32,
@@ -186,15 +187,61 @@ fn erases_pointers(body: *BodyIr) -> bool {
     true
 }
 
-fn physical(
+struct DeclMonoFacts {
+    erases_pointers: bool,
+    witness_dispatch: Digest128,
+}
+
+derive Clone, Copy for DeclMonoFacts;
+
+fn compute_witness_dispatch(pool: *SemanticPool, body: *BodyIr, hash: *FastHasher128) {
+    let witnesses = body.witnesses_slice();
+    for i in 0usize..witnesses.len() {
+        let w = witnesses[i].*;
+        hash.write_u32(w.trait_decl.raw_u32());
+        hash.write_str(w.kind'tag_name);
+        w.kind match {
+            .frozen_impl(d)
+            or .mounted_named_impl(d)
+            or .dependent_member(d) => hash.write_u32(d.raw_u32()),
+            .caller_assumption(slot) or .local_impl(slot) => hash.write_u32(slot),
+            .builtin_canonical(k) => hash.write_u32(k.as(u32)),
+        }
+        hash.write_u64(term_content_hash(pool, w.subject.core));
+    }
+}
+
+fn compute_decl_mono_facts(pool: *SemanticPool, body: *BodyIr) -> DeclMonoFacts {
+    var dispatch = FastHasher128.new();
+    compute_witness_dispatch(pool, body, dispatch.ref);
+    DeclMonoFacts { erases_pointers: erases_pointers(body), witness_dispatch: dispatch.finish_128() }
+}
+
+fn physical_monomorphic(fc: *Fcu, body: *BodyIr, facts: DeclMonoFacts) -> PhysicalCodegenKey {
+    var abi = FastHasher128.new();
+    abi.write_str("mono.abi.v1");
+    abi.write_u32(fc.target.pointer_bits.*.as(u32));
+    abi.write_u64(0u64);
+    abi.write_u64(0u64);
+    abi.write_u64(0u64);
+    PhysicalCodegenKey {
+        decl: body.owner.*,
+        erased_abi_args: abi.finish_128(),
+        env_abi_kind: .zero_default_alloc,
+        dispatch_hash: facts.witness_dispatch,
+    }
+}
+
+fn physical_with_facts(
     fc: *Fcu,
     body: *BodyIr,
     shape: *Shape,
     args: Slice<TypeRef>,
     runtime: RuntimeEnvId,
     receiver: ?MethodReceiver,
+    facts: DeclMonoFacts,
 ) -> PhysicalCodegenKey {
-    let erase = erases_pointers(body);
+    let erase = facts.erases_pointers;
     var abi = FastHasher128.new();
     abi.write_str("mono.abi.v1");
     abi.write_u32(fc.target.pointer_bits.*.as(u32));
@@ -211,28 +258,16 @@ fn physical(
     }
 
     env_hash(abi.ref, fc.pool, runtime);
-    var dispatch = FastHasher128.new();
-    if receiver is r? do {
+    let dispatch_hash = if receiver is r? do {
+        var dispatch = FastHasher128.new();
         dispatch.write_str("default.receiver");
         dispatch.write_u32(r.iface.raw_u32());
         abi_term(dispatch.ref, fc.pool, r.subject.core, false);
         env_hash(dispatch.ref, fc.pool, r.subject.env);
-    }
-    let witnesses = body.witnesses_slice();
-
-    for i in 0usize..witnesses.len() {
-        let w = witnesses[i].*;
-        dispatch.write_u32(w.trait_decl.raw_u32());
-        dispatch.write_str(w.kind'tag_name);
-        w.kind match {
-            .frozen_impl(d)
-            or .mounted_named_impl(d)
-            or .dependent_member(d) => dispatch.write_u32(d.raw_u32()),
-            .caller_assumption(slot) or .local_impl(slot) => dispatch.write_u32(slot),
-            .builtin_canonical(k) => dispatch.write_u32(k.as(u32)),
-        }
-
-        dispatch.write_u64(term_content_hash(fc.pool, w.subject.core));
+        compute_witness_dispatch(fc.pool, body, dispatch.ref);
+        dispatch.finish_128()
+    } else {
+        facts.witness_dispatch
     }
     let kind: EnvAbiKind = when {
         shape.atoms.is_empty() => .zero_default_alloc,
@@ -244,7 +279,7 @@ fn physical(
         decl: body.owner.*,
         erased_abi_args: abi.finish_128(),
         env_abi_kind: kind,
-        dispatch_hash: dispatch.finish_128(),
+        dispatch_hash: dispatch_hash,
     }
 }
 
@@ -258,11 +293,44 @@ pub struct MonoQueue where quote fc: *Fcu {
     lists: HashMap<Digest128, ExtraSlice> = HashMap<Digest128, ExtraSlice>.new(),
     shapes: HashMap<Digest128, RuntimeEnvShapeId> = HashMap<Digest128, RuntimeEnvShapeId>.new(),
     seen: HashMap<MonoKey, usize> = HashMap<MonoKey, usize>.new(),
+    depth_ok: HashMap<TermId, u8> = HashMap<TermId, u8>.new(),
+    body_facts: HashMap<DeclId, DeclMonoFacts> = HashMap<DeclId, DeclMonoFacts>.new(),
+    skipped: Vec<Instance> = Vec<Instance>.new(),
+    seen_skipped: HashMap<MonoKey, usize> = HashMap<MonoKey, usize>.new(),
+    skip_physical: HashMap<PhysicalCodegenKey, u8> = HashMap<PhysicalCodegenKey, u8>.new(),
     limit: usize,
 }
 
 impl MonoQueue<fc> where quote fc: *Fcu {
     pub fn new(.limit: usize = 262144usize) -> Self = Self { limit: limit }
+
+    pub fn add_skip_physical(*self, key: PhysicalCodegenKey)
+    where
+        outcomes
+            modify(self)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.storage(), .heap)
+                and system(),
+    {
+        let _ = self.skip_physical.insert(key, 1u8);
+    }
+
+    pub fn reserve_skip_physical(*self, cap: usize)
+    where
+        outcomes
+            modify(self)
+                and read(.heap, .external)
+                and write(.heap, .external)
+                and kill(self.storage(), .heap)
+                and system(),
+    {
+        self.skip_physical.try_reserve(cap)! {
+            _ => {},
+        }
+    }
+
+    pub fn skipped_count(*self) -> usize = self.skipped.len();
 
     pub spec fn storage(*self) -> MemoryView =
         union_view(
@@ -272,6 +340,11 @@ impl MonoQueue<fc> where quote fc: *Fcu {
             self.seen.buffer(),
             self.shapes.buffer(),
             self.lists.buffer(),
+            self.depth_ok.buffer(),
+            self.body_facts.buffer(),
+            self.skipped.buffer(),
+            self.seen_skipped.buffer(),
+            self.skip_physical.buffer(),
         );
 
     pub fn len(*self) -> usize = self.pending.len();
@@ -360,7 +433,8 @@ impl MonoQueue<fc> where quote fc: *Fcu {
                 for i in 0usize..fc.pool.env_len(caller.runtime) {
                     continue while fc.pool.env_atom(caller.runtime, i) != a;
                     let entry = body.env_params_slice().get(i).ok_or(MonoErr.DanglingEnvironment)!;
-                    let local = body.locals_slice().get(entry.local.index()).ok_or(MonoErr.DanglingEnvironment)!;
+                    let local =
+                        body.locals_slice().get(entry.local.index()).ok_or(MonoErr.DanglingEnvironment)!;
                     let env = discovery.rename<fc>(local.ty.env, caller, arguments)!;
                     return discovery
                         .instantiate(fc.pool, body, TypeRef.with_env(entry.ty, env), arguments, receiver)
@@ -368,26 +442,27 @@ impl MonoQueue<fc> where quote fc: *Fcu {
                 }
                 return error MonoErr.DanglingEnvironment;
             }
-            let entry = body.env_params_slice().get(a.payload_b.as(usize)).ok_or(MonoErr.DanglingEnvironment)!;
+            let entry =
+                body.env_params_slice().get(a.payload_b.as(usize)).ok_or(MonoErr.DanglingEnvironment)!;
             let local = body.locals_slice().get(entry.local.index()).ok_or(MonoErr.DanglingEnvironment)!;
             return TypeRef.with_env(entry.ty, local.ty.env);
         }
 
         let local = body.locals_slice().get(a.payload_a.as(usize)).ok_or(MonoErr.DanglingEnvironment)!;
         var ty = local.ty;
-        if parent is item? do { ty.env = discovery.rename<fc>(ty.env, item, arguments)!; }
+        if parent is item? do {
+            ty.env = discovery.rename<fc>(ty.env, item, arguments)!;
+        }
         let owner =
-            discovery
-                .instantiate(fc.pool, body, ty, arguments, receiver)
-                .ok_or(MonoErr.InvalidArgument)!;
+            discovery.instantiate(fc.pool, body, ty, arguments, receiver).ok_or(MonoErr.InvalidArgument)!;
         a.kind match {
             .field_proj =>
                 projection.field_type(fc, owner, a.payload_b).ok_or(MonoErr.DanglingEnvironment)!,
             .local_slot if a.payload_b == 0u32 => owner,
             .local_slot
-                if a.payload_b == 1u32 => TypeRef.with_env(
-                    fc.pool.alloc_term(RawTermTag.pointer, owner.core.raw_u32()), owner.env,
-                ),
+                if a.payload_b
+                    == 1u32 =>
+                TypeRef.with_env(fc.pool.alloc_term(RawTermTag.pointer, owner.core.raw_u32()), owner.env),
             _ => error MonoErr.DanglingEnvironment,
         }
     }
@@ -402,34 +477,97 @@ impl MonoQueue<fc> where quote fc: *Fcu {
         .receiver: ?MethodReceiver = null,
     ) -> !MonoErr Instance {
         let decl = body.owner.*;
+
+        -- Zero-allocation fast path for plain monomorphic calls (no type args,
+        -- no receiver, no runtime env params): avoid allocating `Shape`, `args`,
+        -- `atoms`, and redundant `intern_env` calls.
+        if
+            inputs.is_empty()
+                and env.is_empty()
+                and receiver.is_none()
+                and body.env_params_slice().is_empty()
+        {
+            let key = MonoKey {
+                decl: decl,
+                receiver: null,
+                type_args: ExtraSlice.EMPTY,
+                env_shape: RuntimeEnvShapeId.empty,
+            }
+            if self.seen.get(key) is i? do {
+                return self.pending.get(i).unwrap();
+            }
+            if self.seen_skipped.get(key) is i? do {
+                return self.skipped.get(i).unwrap();
+            }
+            let (facts, store_facts) = if self.body_facts.get(decl) is cached? do {
+                (cached, false)
+            } else {
+                (compute_decl_mono_facts(fc.pool, body), true)
+            }
+            let phys = physical_monomorphic(fc, body, facts);
+            if store_facts {
+                let _ = self.body_facts.insert(decl, facts);
+            }
+            let row = Instance {
+                carried: ExtraSlice.EMPTY,
+                type_carriers: 0u32,
+                key: key,
+                physical: phys,
+                runtime: RuntimeEnvId.empty,
+            }
+            if not self.skip_physical.is_empty() and self.skip_physical.contains_key(phys) {
+                let _ = self.seen_skipped.insert(key, self.skipped.len());
+                self.skipped.push(row);
+                return row;
+            }
+            return error MonoErr.InstanceBudgetExceeded while self.pending.len() >= self.limit.*;
+            let _ = self.seen.insert(key, self.pending.len());
+            self.pending.push(row);
+            return row;
+        }
+
         var shape = Shape { decl: decl }
-        var args = Vec<TypeRef>.new();
+        var args = Vec<TypeRef>.with_capacity(inputs.len());
+        var newly_verified = Vec<TermId>.new();
 
         for i in 0usize..inputs.len() {
             let t = inputs[i].*;
-            return error MonoErr.InvalidArgument while not fc.pool.contains(t.core);
-            return error MonoErr.RecursionLimitExceeded while term_nesting_depth(
-                fc.pool,
-                t.core,
-                MAX_MONO_TYPE_DEPTH + 1usize,
-            )
-                > MAX_MONO_TYPE_DEPTH;
-
-            let e = shape.normalize<fc>(t.env)!;
+            if not t.core.is_preinterned() {
+                return error MonoErr.InvalidArgument while not fc.pool.contains(t.core);
+                if not self.depth_ok.contains_key(t.core) {
+                    return error MonoErr.RecursionLimitExceeded while term_nesting_depth(
+                        fc.pool,
+                        t.core,
+                        MAX_MONO_TYPE_DEPTH + 1usize,
+                    )
+                        > MAX_MONO_TYPE_DEPTH;
+                    newly_verified.push(t.core);
+                }
+            }
+            let e = if t.env.is_empty() { t.env } else { shape.normalize<fc>(t.env)! }
             args.push(TypeRef.with_env(t.core, e));
         }
 
         var normalized: ?MethodReceiver = null;
         var binding: ?Tuple<DeclId, TypeRef> = null;
         if receiver is r? do {
-            return error MonoErr.InvalidArgument while not fc.pool.contains(r.subject.core);
-            return error MonoErr.RecursionLimitExceeded while term_nesting_depth(
-                fc.pool,
-                r.subject.core,
-                MAX_MONO_TYPE_DEPTH + 1usize,
-            )
-                > MAX_MONO_TYPE_DEPTH;
-            let e = shape.normalize<fc>(r.subject.env)!;
+            if not r.subject.core.is_preinterned() {
+                return error MonoErr.InvalidArgument while not fc.pool.contains(r.subject.core);
+                if not self.depth_ok.contains_key(r.subject.core) {
+                    return error MonoErr.RecursionLimitExceeded while term_nesting_depth(
+                        fc.pool,
+                        r.subject.core,
+                        MAX_MONO_TYPE_DEPTH + 1usize,
+                    )
+                        > MAX_MONO_TYPE_DEPTH;
+                    newly_verified.push(r.subject.core);
+                }
+            }
+            let e = if r.subject.env.is_empty() {
+                r.subject.env
+            } else {
+                shape.normalize<fc>(r.subject.env)!
+            }
             let subject = TypeRef.with_env(r.subject.core, e);
             normalized = MethodReceiver { iface: r.iface, subject: subject }
             binding = (r.iface, subject);
@@ -440,16 +578,20 @@ impl MonoQueue<fc> where quote fc: *Fcu {
         return error MonoErr.DanglingEnvironment while not env.is_empty()
             and params.len() != fc.pool.env_len(env);
         var atoms = Vec<RuntimeAtom>.with_capacity(params.len());
-        for i in 0usize..params.len() {
-            let atom = if env.is_empty() {
-                RuntimeAtom { kind: .rigid_param, payload_a: decl.raw_u32(), payload_b: i.as(u32) }
-            } else {
-                fc.pool.env_atom(env, i).ok_or(MonoErr.DanglingEnvironment)!
+        let runtime = if params.is_empty() {
+            RuntimeEnvId.empty
+        } else {
+            for i in 0usize..params.len() {
+                let atom = if env.is_empty() {
+                    RuntimeAtom { kind: .rigid_param, payload_a: decl.raw_u32(), payload_b: i.as(u32) }
+                } else {
+                    fc.pool.env_atom(env, i).ok_or(MonoErr.DanglingEnvironment)!
+                }
+                atoms.push(atom);
             }
-            atoms.push(atom);
+            let actual = fc.pool.intern_env(atoms.as_slice());
+            shape.normalize<fc>(actual)!
         }
-        let actual = fc.pool.intern_env(atoms.as_slice());
-        let runtime = shape.normalize<fc>(actual)!;
 
         -- A carrier can depend on other arguments of this same call. Rename
         -- outer origins only after all supplied slots are known. Never add a
@@ -458,16 +600,18 @@ impl MonoQueue<fc> where quote fc: *Fcu {
             let atom = shape.atoms.get(i).unwrap();
             if i >= type_carriers.as(usize) {
                 var j = 0usize;
-                while j < atoms.len() and atoms.get(j) != atom { j += 1usize; }
+                while j < atoms.len() and atoms.get(j) != atom {
+                    j += 1usize;
+                }
                 let entry = params.get(j).ok_or(MonoErr.DanglingEnvironment)!;
-                let local = body.locals_slice()
-                    .get(entry.local.index()).ok_or(MonoErr.DanglingEnvironment)!;
-                let origins =
-                    discovery.rename_origins<fc>(local.ty.env, decl, runtime, args.as_slice())!;
+                let local =
+                    body.locals_slice().get(entry.local.index()).ok_or(MonoErr.DanglingEnvironment)!;
+                let origins = discovery.rename_origins<fc>(local.ty.env, decl, runtime, args.as_slice())!;
                 let param = TypeRef.with_env(entry.ty, origins);
-                let carrier = discovery
-                    .instantiate(fc.pool, body, param, args.as_slice(), binding)
-                    .ok_or(MonoErr.InvalidArgument)!;
+                let carrier =
+                    discovery
+                        .instantiate(fc.pool, body, param, args.as_slice(), binding)
+                        .ok_or(MonoErr.InvalidArgument)!;
                 if carrier.core != TermId.ty_any {
                     shape.add_carrier<fc>(carrier)!;
                     continue;
@@ -480,10 +624,6 @@ impl MonoQueue<fc> where quote fc: *Fcu {
             carrier.env = shape.normalize<fc>(carrier.env, .existing = true)!;
             shape.add_carrier<fc>(carrier)!;
         }
-        let carried =
-            ExtraSlice
-                .new(self.slots.len().as(u32), shape.physical.len().as(u32))
-                .ok_or(MonoErr.InstanceBudgetExceeded)!;
         let key = MonoKey {
             decl: decl,
             receiver: normalized,
@@ -494,8 +634,40 @@ impl MonoQueue<fc> where quote fc: *Fcu {
         if self.seen.get(key) is i? do {
             return self.pending.get(i).unwrap();
         }
+        if self.seen_skipped.get(key) is i? do {
+            return self.skipped.get(i).unwrap();
+        }
+
+        let (facts, store_facts) = if self.body_facts.get(decl) is cached? do {
+            (cached, false)
+        } else {
+            (compute_decl_mono_facts(fc.pool, body), true)
+        }
+        let phys = physical_with_facts(fc, body, shape.ref, args.as_slice(), runtime, normalized, facts);
+        if store_facts {
+            let _ = self.body_facts.insert(decl, facts);
+        }
+        for vi in 0usize..newly_verified.len() {
+            let _ = self.depth_ok.insert(newly_verified.get(vi).unwrap(), 1u8);
+        }
+        if not self.skip_physical.is_empty() and self.skip_physical.contains_key(phys) {
+            let skipped_row = Instance {
+                carried: ExtraSlice.EMPTY,
+                type_carriers: type_carriers,
+                key: key,
+                physical: phys,
+                runtime: runtime,
+            }
+            let _ = self.seen_skipped.insert(key, self.skipped.len());
+            self.skipped.push(skipped_row);
+            return skipped_row;
+        }
 
         return error MonoErr.InstanceBudgetExceeded while self.pending.len() >= self.limit.*;
+        let carried =
+            ExtraSlice
+                .new(self.slots.len().as(u32), shape.physical.len().as(u32))
+                .ok_or(MonoErr.InstanceBudgetExceeded)!;
         for j in 0usize..carried.len_usize() {
             self.slots.push(shape.physical.get(j).unwrap());
         }
@@ -504,7 +676,7 @@ impl MonoQueue<fc> where quote fc: *Fcu {
             carried: carried,
             type_carriers: type_carriers,
             key: key,
-            physical: physical(fc, body, shape.ref, args.as_slice(), runtime, normalized),
+            physical: phys,
             runtime: runtime,
         }
 

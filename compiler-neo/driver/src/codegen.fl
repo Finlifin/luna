@@ -9,11 +9,11 @@ use luna_fcu.Fcu;
 use luna_iir.AllocationContract;
 use luna_iir.{CguPlan, CodegenConfig, IirUnit, Instance, MonoQueue}
 use luna_resolution.ImplOverlay;
-use requests.{DriverErr, SessionOptions}
 use parallel_kit.{Control, Task, TaskGroup, ThreadPool}
-use std.sync.Send;
+use requests.{DriverErr, SessionOptions}
 use std.collections.HashMap;
 use std.prelude.*;
+use std.sync.Send;
 
 struct Bindings {
     world: ImplOverlay = ImplOverlay.new(),
@@ -119,6 +119,10 @@ derive Clone, Copy for Prepared;
 struct DeclarationProofs {
     slots: HashMap<DeclId, Prepared> = HashMap<DeclId, Prepared>.new(),
     sealed: Vec<luna_fcu.Certificate> = Vec<luna_fcu.Certificate>.new(),
+    bodies: HashMap<DeclId, usize> = HashMap<DeclId, usize>.new(),
+    saved_bodies: Vec<luna_body_ir.BodyIr> = Vec<luna_body_ir.BodyIr>.new(),
+    hydrated_decls: HashMap<DeclId, u8> = HashMap<DeclId, u8>.new(),
+    hydrated_terms: HashMap<luna_pool.TermId, u8> = HashMap<luna_pool.TermId, u8>.new(),
 }
 
 fn expand(
@@ -129,13 +133,16 @@ fn expand(
     allow_reuse: bool,
 ) -> !DriverErr IirUnit where quote fc: *Fcu {
     let id = item.key.decl;
-    let reusable = allow_reuse and (item.key.type_args.len != 0u32
-        or item.key.receiver.is_some() or not (item.key.env_shape matches .empty));
+    let reusable =
+        allow_reuse
+            and (item.key.type_args.len != 0u32
+                or item.key.receiver.is_some()
+                or not (item.key.env_shape matches .empty));
     if reusable {
         if proofs.slots.get(id) is known? do {
             known match {
-                .replay => return specialize(queue, item, bindings),
-                .sealed(index) => return lower_saved(queue, item, bindings, proofs.sealed[index]),
+                .replay => return specialize(queue, item, bindings, proofs),
+                .sealed(index) => return lower_saved(queue, item, bindings, proofs, index, reusable),
             }
         }
     }
@@ -145,20 +152,70 @@ fn expand(
 
     let cert? = saved else { return error failure(fc, id, "lowering", "missing certificate"); }
     if deferred(fc, id) {
-        if reusable { let _ = proofs.slots.insert(id, Prepared.replay); }
-        return specialize(queue, item, bindings);
+        if reusable {
+            let _ = proofs.slots.insert(id, Prepared.replay);
+        }
+        return specialize(queue, item, bindings, proofs);
     }
-    if not reusable { return lower_saved(queue, item, bindings, cert.ref); }
+    if not reusable {
+        return lower_saved_direct(queue, item, bindings, cert.ref);
+    }
     let index = proofs.sealed.len();
     proofs.sealed.push(cert);
     let _ = proofs.slots.insert(id, Prepared.sealed(index));
-    lower_saved(queue, item, bindings, proofs.sealed[index])
+    lower_saved(queue, item, bindings, proofs, index, reusable)
+}
+
+fn needs_hydration(
+    proofs: *DeclarationProofs,
+    id: DeclId,
+    actuals: Slice<luna_pool.TypeRef>,
+    recv_ty: ?luna_pool.TermId,
+    recv_iface: ?DeclId,
+) -> bool {
+    return true while not proofs.hydrated_decls.contains_key(id);
+    if recv_iface is iface_d? do {
+        return true while not proofs.hydrated_decls.contains_key(iface_d);
+    }
+    if recv_ty is rt? do {
+        return true while not rt.is_preinterned() and not proofs.hydrated_terms.contains_key(rt);
+    }
+    for i in 0usize..actuals.len() {
+        let c = actuals[i].core.*;
+        return true while not c.is_preinterned() and not proofs.hydrated_terms.contains_key(c);
+    }
+    false
+}
+
+fn record_hydrated(
+    proofs: *DeclarationProofs,
+    id: DeclId,
+    actuals: Slice<luna_pool.TypeRef>,
+    recv_ty: ?luna_pool.TermId,
+    recv_iface: ?DeclId,
+) {
+    let _ = proofs.hydrated_decls.insert(id, 1u8);
+    if recv_iface is iface_d? do {
+        let _ = proofs.hydrated_decls.insert(iface_d, 1u8);
+    }
+    if recv_ty is rt? do {
+        if not rt.is_preinterned() {
+            let _ = proofs.hydrated_terms.insert(rt, 1u8);
+        }
+    }
+    for i in 0usize..actuals.len() {
+        let c = actuals[i].core.*;
+        if not c.is_preinterned() {
+            let _ = proofs.hydrated_terms.insert(c, 1u8);
+        }
+    }
 }
 
 fn specialize(
     queue: *MonoQueue<fc>,
     item: Instance,
     bindings: *Bindings,
+    proofs: *DeclarationProofs,
 ) -> !DriverErr IirUnit where quote fc: *Fcu {
     let id = item.key.decl;
     let sources? = bindings.pipeline.sources else {
@@ -173,8 +230,12 @@ fn specialize(
         recv_ty = r.subject.core;
         recv_iface = r.iface;
     }
-    sources.ensure_hydrated(fc, id, .actuals = actuals, .receiver = recv_ty, .iface = recv_iface)!;
+    if needs_hydration(proofs, id, actuals, recv_ty, recv_iface) {
+        sources.ensure_hydrated(fc, id, .actuals = actuals, .receiver = recv_ty, .iface = recv_iface)!;
+        record_hydrated(proofs, id, actuals, recv_ty, recv_iface);
+    }
     var pt = luna_fcu.PerThread<fc>.new(0u8);
+
     -- A freshly elaborated body owns its hidden carrier locals. Reuse
     -- their physical order for discovery and lowering, without adding
     -- another copy of the same prefix in IIR.
@@ -186,9 +247,14 @@ fn specialize(
     if not hidden.is_empty() {
         var atoms = Vec<luna_pool.RuntimeAtom>.new();
         for i in 0usize..hidden.len() {
-            atoms.push(luna_pool.RuntimeAtom {
-                kind: .rigid_param, payload_a: id.raw_u32(), payload_b: i.as(u32),
-            });
+            atoms
+                .push(
+                    luna_pool.RuntimeAtom {
+                        kind: .rigid_param,
+                        payload_a: id.raw_u32(),
+                        payload_b: i.as(u32),
+                    },
+                );
         }
         for i in 0usize..fc.pool.env_len(item.runtime) {
             atoms.push(fc.pool.env_atom(item.runtime, i).unwrap());
@@ -200,10 +266,16 @@ fn specialize(
     let input? = sources.input(id) else {
         return error failure(fc, id, "specialization", "the declaration source is unavailable");
     }
-    let expanded = luna_elab.elaborate_instance_with_result(
-        pt.ref, input, id, actuals, .runtime = item.runtime,
-        .carriers = hidden, .delivery = bound.runtime,
-    )# {
+    let expanded = luna_elab
+        .elaborate_instance_with_result(
+            pt.ref,
+            input,
+            id,
+            actuals,
+            .runtime = item.runtime,
+            .carriers = hidden,
+            .delivery = bound.runtime,
+        )# {
         luna_base.emit_diag(diag) => fc.report(diag),
     }
     let (body, declared_result) = expanded! {
@@ -218,16 +290,8 @@ fn specialize(
         "specialization",
         "the inline selector is still open",
     ) while body.flags.has_inline_control;
-    var scope = luna_elab.body_assumptions<fc>(
-        input, id, .actuals = actuals, .frame = body.impl_frame,
-    )! {
-        _ =>
-            return error failure(
-                fc,
-                id,
-                "specialization",
-                "could not bind the declaration constraints",
-            ),
+    var scope = luna_elab.body_assumptions<fc>(input, id, .actuals = actuals, .frame = body.impl_frame)! {
+        _ => return error failure(fc, id, "specialization", "could not bind the declaration constraints"),
     }
     var reported = false;
     let check = luna_verify
@@ -256,10 +320,10 @@ fn specialize(
         },
     }
     let local = luna_fcu.Certificate { summary: proof.summary, words: proof.extra_words }
-    return lower_verified(queue, bound, bindings, body, local.ref, .declared_result = declared_result);
+    return lower_verified(queue, bound, bindings, body.ref, local.ref, .declared_result = declared_result);
 }
 
-fn lower_saved(
+fn lower_saved_direct(
     queue: *MonoQueue<fc>,
     item: Instance,
     bindings: *Bindings,
@@ -270,12 +334,57 @@ fn lower_saved(
         let owned = load_owned_body(fc, id)! {
             _ => return error failure(fc, id, "lowering", "the verified body is unavailable"),
         }
-        return lower_verified(queue, item, bindings, owned, cert);
+        return lower_verified(queue, item, bindings, owned.ref, cert);
     }
     let guard? = fc.decls.body(id) else {
         return error failure(fc, id, "lowering", "the verified body is unavailable");
     }
-    lower_verified(queue, item, bindings, guard, cert)
+    lower_verified(queue, item, bindings, guard.view(), cert)
+}
+
+fn lower_saved(
+    queue: *MonoQueue<fc>,
+    item: Instance,
+    bindings: *Bindings,
+    proofs: *DeclarationProofs,
+    cert_idx: usize,
+    reusable: bool,
+) -> !DriverErr IirUnit where quote fc: *Fcu {
+    let id = item.key.decl;
+    if fc.mounted_image_count() > 0usize {
+        if reusable {
+            if proofs.bodies.get(id) is bidx? do {
+                return lower_verified(
+                    queue,
+                    item,
+                    bindings,
+                    proofs.saved_bodies[bidx],
+                    proofs.sealed[cert_idx],
+                );
+            }
+            let owned = load_owned_body(fc, id)! {
+                _ => return error failure(fc, id, "lowering", "the verified body is unavailable"),
+            }
+            let bidx = proofs.saved_bodies.len();
+            proofs.saved_bodies.push(owned);
+            let _ = proofs.bodies.insert(id, bidx);
+            return lower_verified(
+                queue,
+                item,
+                bindings,
+                proofs.saved_bodies[bidx],
+                proofs.sealed[cert_idx],
+            );
+        }
+        let owned = load_owned_body(fc, id)! {
+            _ => return error failure(fc, id, "lowering", "the verified body is unavailable"),
+        }
+        return lower_verified(queue, item, bindings, owned.ref, proofs.sealed[cert_idx]);
+    }
+    let guard? = fc.decls.body(id) else {
+        return error failure(fc, id, "lowering", "the verified body is unavailable");
+    }
+    lower_verified(queue, item, bindings, guard.view(), proofs.sealed[cert_idx])
 }
 
 -- Release the declaration read guard before instantiating a new body.
@@ -310,35 +419,18 @@ fn needs_sources(fc: *Fcu) -> bool {
     false
 }
 
--- Only a local session with no mounted images may pin the declaration
--- table across discovery. Lazy loading needs a writer, so that path
--- owns a snapshot just like a freshly specialized instance.
-trait InstanceBody {
-    fn instance_view(*self) -> &self *luna_body_ir.BodyIr;
-}
-
-impl InstanceBody for luna_body_ir.BodyIr {
-    fn instance_view(*self) -> &self *luna_body_ir.BodyIr = self;
-}
-
-impl InstanceBody for luna_fcu.BodyRead {
-    fn instance_view(*self) -> &self *luna_body_ir.BodyIr = self.view();
-}
-
 -- Discovery, lowering and drop references must all see the same
 -- instance body. Never publish this local certificate over the generic one.
 fn lower_verified(
     queue: *MonoQueue<fc>,
     item: Instance,
     bindings: *Bindings,
-    body: B,
+    body: *luna_body_ir.BodyIr,
     cert: *luna_fcu.Certificate,
     .declared_result: ?luna_pool.TypeRef = null,
-) -> !DriverErr IirUnit
-where quote fc: *Fcu, B, requires B :- InstanceBody
-{
+) -> !DriverErr IirUnit where quote fc: *Fcu {
     let id = item.key.decl;
-    let edges = queue.discover(item, body.instance_view(), cert)! {
+    let edges = queue.discover(item, body, cert)! {
         e => return error failure(fc, id, "discovery", e.description()),
     }
 
@@ -350,7 +442,7 @@ where quote fc: *Fcu, B, requires B :- InstanceBody
     var unit = luna_iir
         .lower_body(
             fc,
-            body.instance_view(),
+            body,
             cert.summary,
             cert.words.as_slice(),
             item.key,
@@ -381,7 +473,7 @@ where quote fc: *Fcu, B, requires B :- InstanceBody
         },
     }
 
-    queue.discover_references(item, body.instance_view(), unit.ref, edges.ref)! {
+    queue.discover_references(item, body, unit.ref, edges.ref)! {
         e => return error failure(fc, id, "function reference discovery", e.description()),
     }
 
@@ -400,10 +492,25 @@ where quote fc: *Fcu, B, requires B :- InstanceBody
     }
     return unit while unit.instance_drops.is_empty();
 
-    queue.discover_drops(item, body.instance_view(), unit.ref)! {
+    queue.discover_drops(item, body, unit.ref)! {
         e => return error failure(fc, id, "drop discovery", e.description()),
     }
     unit
+}
+
+fn verify_callees(fc: *Fcu, unit: *IirUnit, stage: str) -> !DriverErr void {
+    var cursor = luna_iir.VerificationSite {}
+    luna_iir.verify_iir_callees(unit, .site = cursor.ref)! {
+        e =>
+            return error failure(
+                fc,
+                unit.key.decl.*,
+                stage,
+                e.description(),
+                .code = e.diagnostic_code(),
+                .at = cursor.span,
+            ),
+    }
 }
 
 fn gate(fc: *Fcu, unit: *IirUnit, stage: str) -> !DriverErr void {
@@ -467,9 +574,22 @@ fn instances(
     dump: ?*String,
     .cases: ?*Vec<luna_iir.CodegenOptionCase> = null,
     .methods: ?*Vec<luna_iir.CodegenMethod> = null,
+    .roots: Slice<DeclId> = Slice<DeclId>.empty(),
+    .skip_physical: Slice<luna_iir.PhysicalCodegenKey> = Slice<luna_iir.PhysicalCodegenKey>.empty(),
+    .skipped_out: ?*usize = null,
 ) -> !DriverErr Vec<IirUnit> where quote fc: *Fcu {
     var queue = MonoQueue<fc>.new();
-    if selected is id? do {
+    if not skip_physical.is_empty() {
+        queue.reserve_skip_physical(skip_physical.len());
+        for i in 0usize..skip_physical.len() {
+            queue.add_skip_physical(skip_physical[i].*);
+        }
+    }
+    if not roots.is_empty() {
+        for i in 0usize..roots.len() {
+            root(queue.ref, roots[i].*)!;
+        }
+    } else if selected is id? do {
         root(queue.ref, id)!;
     } else {
         for i in 0usize..fc.decls.len() {
@@ -492,18 +612,20 @@ fn instances(
 
     -- A non-generic projection is an entry even with private visibility.
     -- Generic projections are reached through concrete caller instances.
-    for i in 0usize..bindings.pipeline.jobs.len() {
-        let job = bindings.pipeline.jobs[i];
-        continue while not job.standalone.*;
+    if roots.is_empty() {
+        for i in 0usize..bindings.pipeline.jobs.len() {
+            let job = bindings.pipeline.jobs[i];
+            continue while not job.standalone.*;
 
-        let id = job.target.*;
-        let source? = fc.decls.source(id) else { continue; }
-        if source.pkg == pkg {
-            root(queue.ref, id)!;
+            let id = job.target.*;
+            let source? = fc.decls.source(id) else { continue; }
+            if source.pkg == pkg {
+                root(queue.ref, id)!;
+            }
         }
     }
 
-    return error DriverErr.InvalidRequest while queue.len() == 0usize;
+    return error DriverErr.InvalidRequest while queue.len() == 0usize and queue.skipped_count() == 0usize;
     var units = Vec<IirUnit>.new();
 
     -- Dumps and projection callbacks observe the current unit immediately.
@@ -514,7 +636,7 @@ fn instances(
     var proofs = DeclarationProofs {}
     while queue.next() is item? do {
         var unit = expand(queue.ref, item, bindings, proofs.ref, batch_hash)!;
-        gate(fc, unit.ref, "IIR verification")!;
+        verify_callees(fc, unit.ref, "IIR verification")!;
 
         if dump is text? do {
             unit.refresh_hash(fc.pool);
@@ -524,10 +646,17 @@ fn instances(
         }
 
         if opts.opt_level > 0u8 {
-            luna_iir.run_iir_opt_passes(
-                unit.ref, fc.pool, opts.opt_level, .pending_discovery = batch_hash,
-            );
-            gate(fc, unit.ref, "optimized IIR verification")!;
+            let changed =
+                luna_iir
+                    .run_iir_opt_passes_tracked(
+                        unit.ref,
+                        fc.pool,
+                        opts.opt_level,
+                        .pending_discovery = batch_hash,
+                    );
+            if changed > 0usize {
+                gate(fc, unit.ref, "optimized IIR verification")!;
+            }
         }
         dispatch.discover(queue.ref, unit.ref)!;
 
@@ -552,6 +681,9 @@ fn instances(
         }
 
         units.push(unit);
+    }
+    if skipped_out is slot? do {
+        slot.* = queue.skipped_count();
     }
     if batch_hash {
         hash_instances(units.as_slice(), fc.pool, opts.jobs)!;

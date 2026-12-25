@@ -6,7 +6,17 @@
 -}
 use frontend.has_errors;
 use jobs.analyze;
-use luna_base.{CompilerDiag, DeclId, DiagSpan, Digest128, Digest256, ExtraSlice, ModuleId, SymId, diag_codes}
+use luna_base.{
+    CompilerDiag,
+    DeclId,
+    DiagSpan,
+    Digest128,
+    Digest256,
+    ExtraSlice,
+    ModuleId,
+    SymId,
+    diag_codes,
+}
 use luna_elab.{UnitInput, ingest_file}
 use luna_fcu.{Fcu, compiler_abi_hash, mount_cache_entry, publish_cache_entry}
 use project.{Project, link_owners, lower_inputs, read_project, resolve_inputs}
@@ -31,6 +41,7 @@ derive Clone, Copy, Eq for UpstreamTier;
 enum MountAttempt {
     miss,
     compiled(?DeclId),
+    cached_bundle,
 }
 
 fn select_upstream_tier(project: *Project) -> ?UpstreamTier {
@@ -283,9 +294,9 @@ fn publish_upstream_cache(
     }
 
     let features = native_attrs.target_feature_names(project.target_features.*);
-    let snapshot = luna_elab.BuildInputs.capture(
-        up_fc.ref, project.build_mode.*, .enabled = features.as_slice(),
-    )! {
+    let snapshot = luna_elab
+        .BuildInputs
+        .capture(up_fc.ref, project.build_mode.*, .enabled = features.as_slice())! {
         _ => return false,
     }
     let source_names = luna_elab.SourceNames.collect(up_files.as_slice(), ranges.as_slice());
@@ -369,6 +380,7 @@ fn publish_upstream_cache(
         next_decl_raw: next_decl_raw,
         next_scope_raw: next_scope_raw,
     }
+
     -- Keep the original and generated file templates in declaration
     -- order. Every nonempty range has a single deferred source record.
     var template_words = Vec<u32>.new();
@@ -403,7 +415,15 @@ fn publish_upstream_cache(
         template_words: template_words,
     }
     let flres_path = upstream_flres_path(cache_dir, tier.key);
-    luna_resolve.write_flres_file(flres_path.as_str(), up_base.ref, meta.ref, sources, up_fc.ref.strings, .jobs = opts.jobs)! {
+    luna_resolve
+        .write_flres_file(
+            flres_path.as_str(),
+            up_base.ref,
+            meta.ref,
+            sources,
+            up_fc.ref.strings,
+            .jobs = opts.jobs,
+        )! {
         _ => return false,
     }
     true
@@ -435,6 +455,7 @@ fn compile_mounted(
     .keep_sources: bool = false,
     .read_only: bool = false,
     .prof: ?*timings.PhaseTimings = null,
+    .inc_ctx: ?*codegen_cache.IncrementalContext = null,
 ) -> !DriverErr MountAttempt
 where
     requires separated(fc, project),
@@ -460,21 +481,27 @@ where
             .defer_templates = true,
         )! {
         _ => {
-            if not read_only { evict_upstream_files(flres_path.as_str(), flimg_path.as_str()); }
+            if not read_only {
+                evict_upstream_files(flres_path.as_str(), flimg_path.as_str());
+            }
             return .miss;
         },
     }
 
     fc.mount_upstream_flimg(flimg_path.as_str(), bundle.meta.flimg_merkle)! {
         _ => {
-            if not read_only { evict_upstream_files(flres_path.as_str(), flimg_path.as_str()); }
+            if not read_only {
+                evict_upstream_files(flres_path.as_str(), flimg_path.as_str());
+            }
             return .miss;
         },
     }
 
     let upstream_decl_end = bundle.meta.upstream_decl_end;
     if fc.decls.first_local() != upstream_decl_end {
-        if not read_only { evict_upstream_files(flres_path.as_str(), flimg_path.as_str()); }
+        if not read_only {
+            evict_upstream_files(flres_path.as_str(), flimg_path.as_str());
+        }
         return error DriverErr.CacheCorrupted;
     }
 
@@ -506,9 +533,15 @@ where
     timings.add_resolve_us(prof, t_res);
 
     let t_hir = timings.mark_opt(prof);
-    var user_files = lower_inputs(
-        project, scope.ref, sources, fc.strings, diags, .upstream_count = tier.upstream_count,
-    )!;
+    var user_files =
+        lower_inputs(
+            project,
+            scope.ref,
+            sources,
+            fc.strings,
+            diags,
+            .upstream_count = tier.upstream_count,
+        )!;
     timings.add_hir_us(prof, t_hir);
 
     let t_elab = timings.mark_opt(prof);
@@ -539,13 +572,15 @@ where
     var upstream_files = Vec<pipeline_session.UpstreamFileEntry>.new();
     var upstream_derived = Vec<pipeline_session.UpstreamDerivedEntry>.new();
     var metadata = bundle.meta;
-    let needs_syntax = pipeline_session.needs_upstream_syntax(
-        fc, user_files.as_slice(), links.as_slice(), upstream_decl_end,
-    );
+    let needs_syntax =
+        pipeline_session
+            .needs_upstream_syntax(fc, user_files.as_slice(), links.as_slice(), upstream_decl_end);
     if needs_syntax {
         metadata.ref.load_templates(flres_path.as_str(), jobs)! {
             _ => {
-                if not read_only { evict_upstream_files(flres_path.as_str(), flimg_path.as_str()); }
+                if not read_only {
+                    evict_upstream_files(flres_path.as_str(), flimg_path.as_str());
+                }
                 return .miss;
             },
         }
@@ -560,7 +595,8 @@ where
             let d = metadata.deferred_sources[i].decl.*;
             let size = hydration.template_words.get(cursor).ok_or(DriverErr.CacheCorrupted)!;
             cursor += 1usize;
-            return error DriverErr.CacheCorrupted while size.as(usize) > hydration.template_words.len() - cursor;
+            return error DriverErr.CacheCorrupted while size.as(usize)
+                > hydration.template_words.len() - cursor;
             let slice = ExtraSlice.new(cursor.as(u32), size).ok_or(DriverErr.CacheCorrupted)!;
             let _ = hydration.templates.insert(d.index(), slice);
             cursor += size.as(usize);
@@ -639,7 +675,9 @@ where
             let u_hir =
                 pipeline_session
                     .hydrate_single_file(
-                        hydration.ref, u_range, scope.ref,
+                        hydration.ref,
+                        u_range,
+                        scope.ref,
                         fc,
                         u_file,
                         u_pkg,
@@ -671,7 +709,10 @@ where
         var generated =
             derivations
                 .expand(
-                    fc, all_files.as_slice(), problems.ref, .structural_markers = markers.as_slice(),
+                    fc,
+                    all_files.as_slice(),
+                    problems.ref,
+                    .structural_markers = markers.as_slice(),
                     .first_application_file = pre_user_count,
                 )!;
         var user_problem = false;
@@ -696,6 +737,7 @@ where
 
     let user_file_count = all_files.len() - pre_user_count;
     let primary = project.primary.*;
+    let upstream_key = project.upstream_key.*;
     var selected: ?DeclId = null;
     var seeds = Vec<DeclId>.new();
     var ref_names = std.collections.HashMap<SymId, bool>.new();
@@ -744,6 +786,45 @@ where
                     seeds.ref,
                     ref_names.ref,
                 );
+        }
+    }
+
+    if inc_ctx is ctx? do {
+        let files_all_snap = all_files.as_slice();
+        let ranges_all_snap = all_ranges.as_slice();
+        let u_files = files_all_snap.slice(pre_user_count, all_files.len()).unwrap();
+        let u_ranges = ranges_all_snap.slice(pre_user_count, all_ranges.len()).unwrap();
+        let (hdig, cur_owners) =
+            codegen_cache
+                .capture_primary_hir_snapshot(
+                    fc,
+                    project.primary.*,
+                    u_files,
+                    u_ranges,
+                    links.as_slice(),
+                    entry,
+                );
+        ctx.header_digest.* = hdig;
+        ctx.owners.* = cur_owners;
+        ctx.plan.* = null;
+        if ctx.bundle is bundle? do {
+            if
+                codegen_cache
+                    .diff_dirty_owners(
+                        bundle,
+                        project.upstream_key.*,
+                        hdig,
+                        fc.decls.first_local(),
+                        ctx.owners.as_slice(),
+                    ) is plan? do
+            {
+                let zero = plan.zero_changes;
+                ctx.plan.* = plan;
+                if zero {
+                    timings.add_elab_us(prof, t_elab);
+                    return MountAttempt.cached_bundle;
+                }
+            }
         }
     }
 
@@ -806,9 +887,9 @@ where
         names.push(project.packages[i].name.*);
     }
     let features = native_attrs.target_feature_names(project.target_features.*);
-    let snapshot = luna_elab.BuildInputs.capture(
-        fc, project.build_mode.*, .enabled = features.as_slice(),
-    )! {
+    let snapshot = luna_elab
+        .BuildInputs
+        .capture(fc, project.build_mode.*, .enabled = features.as_slice())! {
         _ => return error DriverErr.CompilationFailed,
     }
 
@@ -915,6 +996,28 @@ pub fn default_flimg_cache_dir() -> String {
     String.from_str("/tmp/luna-flimg-cache")
 }
 
+pub fn sysroot_prebuilt_base_dir() -> String {
+    if non_empty_env_var("LUNA_SYSROOT_PREBUILT_DIR") is dir? do {
+        return dir;
+    }
+    if non_empty_env_var("XDG_CACHE_HOME") is xdg? do {
+        return join_paths(xdg.as_str(), "luna/sysroot-prebuilt").into_string();
+    }
+    if non_empty_env_var("HOME") is home? do {
+        return join_paths(home.as_str(), ".cache/luna/sysroot-prebuilt").into_string();
+    }
+    String.from_str("/tmp/luna-sysroot-prebuilt")
+}
+
+pub fn sysroot_prebuilt_dir() -> String {
+    let base = sysroot_prebuilt_base_dir();
+    if native_hotpatch.compiler_stamp() is stamp? do {
+        let hex = native_hotpatch.digest128_hex(stamp);
+        return join_paths(base.as_str(), hex.as_str()).into_string();
+    }
+    base
+}
+
 pub fn effective_cache_dir(req: SemanticRequest, opts: SessionOptions) -> ?String {
     return null while opts.no_cache;
     if not req.cache_dir.is_empty() {
@@ -971,6 +1074,7 @@ fn mounted_structural_markers(
         }
     }
     return out while not out.is_empty();
+
     -- Older images can lack marker protocol records. Resolve the
     -- canonical declarations in the same module as the source path.
     -- Avoid decoding every exported header in the standard library.
@@ -978,7 +1082,8 @@ fn mounted_structural_markers(
     let names = [fc.strings.lookup("Send"), fc.strings.lookup("Sync")];
     for i in 0usize..scope.tree.modules.len() {
         let node = scope.tree.modules.get(i).unwrap();
-        continue while node.pkg != pkg or fc.strings.get(paths.get(i).unwrap()).unwrap_or("") != "std.sync.marker";
+        continue while node.pkg != pkg
+            or fc.strings.get(paths.get(i).unwrap()).unwrap_or("") != "std.sync.marker";
         for k in 0usize..2usize {
             let name? = names[k].* else { continue; }
             let binding? = scope.tree.local(node.id, name) else { continue; }
@@ -986,8 +1091,12 @@ fn mounted_structural_markers(
             let (origin, symbol)? = scope.tree.canonical_decl(id) else { continue; }
             continue while origin != node.id or symbol != name or id.index() >= links.len();
             let decl? = links[id.index()].* else { continue; }
-            let meta = fc.metadata(decl)! { _ => continue, }
-            if meta.exported and meta.name == name { out.push(id); }
+            let meta = fc.metadata(decl)! {
+                _ => continue,
+            }
+            if meta.exported and meta.name == name {
+                out.push(id);
+            }
         }
     }
     out
@@ -1028,6 +1137,7 @@ fn compile(
     .revision: ?*Revision = null,
     .keep_sources: bool = false,
     .prof: ?*timings.PhaseTimings = null,
+    .inc_ctx: ?*codegen_cache.IncrementalContext = null,
 ) -> !DriverErr ?DeclId {
     let t_res = timings.mark_opt(prof);
     let scope = resolve_inputs(project, sources, fc.strings, diags)!;
@@ -1052,6 +1162,7 @@ fn compile(
             files,
             .revision = revision,
             .keep_sources = keep_sources,
+            .inc_ctx = inc_ctx,
         );
     timings.add_elab_us(prof, t_elab);
     sel
@@ -1071,6 +1182,7 @@ fn compile_resolved(
     lowered: Vec<luna_hir.FileHir>,
     .revision: ?*Revision = null,
     .keep_sources: bool = false,
+    .inc_ctx: ?*codegen_cache.IncrementalContext = null,
 ) -> !DriverErr ?DeclId {
     var files = Vec<luna_hir.FileHir>.new();
     files.append(lowered.ref);
@@ -1093,6 +1205,7 @@ fn compile_resolved(
     let build_mode = project.build_mode.*;
     let features = native_attrs.target_feature_names(project.target_features.*);
     let primary = project.primary.*;
+    let upstream_key = project.upstream_key.*;
     var names = Vec<SymId>.new();
 
     for i in 0usize..project.packages.len() {
@@ -1159,9 +1272,41 @@ fn compile_resolved(
         ranges.push(range);
     }
 
-    let snapshot = luna_elab.BuildInputs.capture(
-        fc, build_mode, .enabled = features.as_slice(),
-    )! {
+    if inc_ctx is ctx? do {
+        let (hdig, cur_owners) =
+            codegen_cache
+                .capture_primary_hir_snapshot(
+                    fc,
+                    primary,
+                    files.as_slice(),
+                    ranges.as_slice(),
+                    links.as_slice(),
+                    entry,
+                );
+        ctx.header_digest.* = hdig;
+        ctx.owners.* = cur_owners;
+        ctx.plan.* = null;
+        if ctx.bundle is bundle? do {
+            if
+                codegen_cache
+                    .diff_dirty_owners(
+                        bundle,
+                        upstream_key,
+                        hdig,
+                        fc.decls.first_local(),
+                        ctx.owners.as_slice(),
+                    ) is plan? do
+            {
+                let zero = plan.zero_changes;
+                ctx.plan.* = plan;
+                if zero {
+                    return selected;
+                }
+            }
+        }
+    }
+
+    let snapshot = luna_elab.BuildInputs.capture(fc, build_mode, .enabled = features.as_slice())! {
         _ => return error DriverErr.CompilationFailed,
     }
 
@@ -1380,10 +1525,14 @@ fn process(
     -- Wave-5 `< 5ms` Path-1 incremental hot-patch fast path: skip lexing/parsing/elaborating
     -- untouched modules when a verified `.flpatch` + workspace snapshot matches on disk.
     let input_files = sources.len();
-    let cache_executable = vfs.is_none() and diags.is_empty()
-        and native_hotpatch.can_reuse_executable(project.ref, cmd, req, opts);
-    if (cache_executable and native_hotpatch.matches_executable(project.ref, req, opts, sources.ref, diags.ref))
-        or native_hotpatch.try_fast_incremental_hotpatch(project.ref, sources.ref, cmd, req, opts)
+    let cache_executable =
+        vfs.is_none()
+            and diags.is_empty()
+            and native_hotpatch.can_reuse_executable(project.ref, cmd, req, opts);
+    if
+        (cache_executable
+            and native_hotpatch.matches_executable(project.ref, req, opts, sources.ref, diags.ref))
+            or native_hotpatch.try_fast_incremental_hotpatch(project.ref, sources.ref, cmd, req, opts)
     {
         prof.ref.report_if_enabled();
         return DriverResponse {
@@ -1391,6 +1540,36 @@ fn process(
             payload: String.new(),
             sources: sources,
             diagnostics: diags,
+        }
+    }
+
+    -- Exact-input `.flinc` hit (e.g. identical sources with a new `-o` output path):
+    -- decode sealed CGU products and re-hydrate ELF64 without re-running front/mid-end.
+    if vfs.is_none() and diags.is_empty() {
+        var exact_digest = Digest128.ZERO;
+        if
+            codegen_cache
+                .try_exact_bundle_hydrate(
+                    project.ref,
+                    cmd,
+                    req,
+                    opts,
+                    fc.ref,
+                    if cache_executable { exact_digest.ref } else { null },
+                    .prof = prof.ref,
+                )
+        {
+            if cache_executable {
+                native_hotpatch
+                    .persist_executable(project.ref, req, opts, exact_digest, diags.ref, input_files);
+            }
+            prof.ref.report_if_enabled();
+            return DriverResponse {
+                exit_code: 0i32,
+                payload: String.new(),
+                sources: sources,
+                diagnostics: diags,
+            }
         }
     }
 
@@ -1467,24 +1646,84 @@ fn process(
     }
     var selected: ?DeclId = null;
     var compiled_via_mount = false;
+    var inc_cached_hit = false;
     let upstream_cache_dir = effective_cache_dir(req, opts);
+    var inc_ctx_storage = codegen_cache.IncrementalContext {
+        bundle_path: String.new(),
+        header_digest: Digest128.ZERO,
+        owners: Vec<codegen_cache.IncOwnerEntry>.new(),
+        bundle: null,
+        plan: null,
+    }
+    var has_inc_ctx = false;
+    if
+        vfs.is_none()
+            and not edit.incremental
+            and use_p13_stack
+            and codegen_cache.is_inc_eligible_build(cmd, req, opts, project.ref)
+    {
+        let active_be = native_pipeline.active_backend(cmd, opts);
+        if codegen_cache.inc_bundle_path(req.cache_dir, project.ref, active_be, opts, req) is bpath? do {
+            let loaded_bundle = codegen_cache.load_inc_bundle(bpath.as_str());
+            inc_ctx_storage.bundle_path = bpath;
+            inc_ctx_storage.bundle = loaded_bundle;
+            has_inc_ctx = true;
+        }
+    }
+    let maybe_inc_ctx: ?*codegen_cache.IncrementalContext = if has_inc_ctx {
+        inc_ctx_storage.ref
+    } else {
+        null
+    }
 
     -- A whole-project miss can still use the upstream image. An overlay or
     -- live revision has its own source identities and must not take this path.
     if vfs.is_none() and not edit.incremental {
         if upstream_cache_dir is udir? do {
             if select_upstream_tier(project.ref) is tier? do {
-                let prepared = if use_p13_stack {
-                    non_empty_env_var("LUNA_PREBUILT_DIR")
-                } else { null }
-                -- A project-local cache can still consume the toolchain's
-                -- default immutable upstream tier. Never publish back to it.
-                let shared_dir = if prepared is dir? do {
-                    dir
-                } else if use_p13_stack and not req.cache_dir.is_empty() and project.sysroot_count != 0usize {
-                    default_flimg_cache_dir()
-                } else { String.new() }
-                let shared = prepared_tier(project.ref, tier, udir.as_str(), shared_dir.as_str());
+                -- Lookup hierarchy:
+                -- 1. Project-local full upstream tier in `udir`.
+                -- 2. Explicit readonly `LUNA_PREBUILT_DIR` (never written or evicted).
+                -- 3. Automatic global readonly prebuilt sysroot cache (`sysroot-prebuilt`).
+                -- 4. Legacy `default_flimg_cache_dir()` (readonly).
+                let explicit_prebuilt = non_empty_env_var("LUNA_PREBUILT_DIR");
+                let sys_dir = if project.sysroot_count != 0usize {
+                    sysroot_prebuilt_dir()
+                } else {
+                    String.new()
+                }
+                var mount_tier = tier;
+                var mount_dir = String.from_str(udir.as_str());
+                var mount_ro = false;
+                if not has_upstream_pair(udir.as_str(), tier.key) {
+                    if explicit_prebuilt is pdir? do {
+                        if prepared_tier(project.ref, tier, udir.as_str(), pdir.as_str()) is pt? do {
+                            mount_tier = pt;
+                            mount_dir = String.from_str(pdir.as_str());
+                            mount_ro = true;
+                        }
+                    }
+                    if not mount_ro and not sys_dir.is_empty() {
+                        if prepared_tier(project.ref, tier, udir.as_str(), sys_dir.as_str()) is st? do {
+                            mount_tier = st;
+                            mount_dir = String.from_str(sys_dir.as_str());
+                            mount_ro = true;
+                        }
+                    }
+                    if
+                        not mount_ro
+                            and use_p13_stack
+                            and not req.cache_dir.is_empty()
+                            and project.sysroot_count != 0usize
+                    {
+                        let legacy_dir = default_flimg_cache_dir();
+                        if prepared_tier(project.ref, tier, udir.as_str(), legacy_dir.as_str()) is lt? do {
+                            mount_tier = lt;
+                            mount_dir = legacy_dir;
+                            mount_ro = true;
+                        }
+                    }
+                }
                 let first_try = compile_mounted(
                     fc.ref,
                     project.ref,
@@ -1496,12 +1735,13 @@ fn process(
                     discard_bodies,
                     maybe_bindings,
                     expansions.ref,
-                    shared.unwrap_or(tier),
-                    if shared.is_some() { shared_dir.as_str() } else { udir.as_str() },
+                    mount_tier,
+                    mount_dir.as_str(),
                     opts.target,
-                    .read_only = shared.is_some(),
+                    .read_only = mount_ro,
                     .keep_sources = use_p13_stack,
                     .prof = prof.ref,
+                    .inc_ctx = maybe_inc_ctx,
                 )! {
                     .CompilationFailed => {
                         code = 1i32;
@@ -1515,18 +1755,51 @@ fn process(
                         selected = sel;
                         compiled_via_mount = true;
                     },
+                    .cached_bundle => {
+                        compiled_via_mount = true;
+                        inc_cached_hit = true;
+                    },
                     .miss => {
+                        -- When the upstream tier is the sysroot itself, publish it once into
+                        -- the shared prebuilt sysroot cache so subsequent cold builds with
+                        -- brand-new `--cache-dir`s mmap-mount it without re-publishing.
+                        let publish_to_sys =
+                            not sys_dir.is_empty()
+                                and tier.upstream_count == project.sysroot_count
+                                and sys_dir.as_str() != udir.as_str();
                         let t_upstream = prof.mark();
-                        let published =
-                            publish_upstream_cache(
-                                project.ref,
-                                sources.ref,
-                                fc.ref.strings,
-                                opts,
-                                req.fuel,
-                                tier,
-                                udir.as_str(),
-                            );
+                        var published_dir = String.from_str(udir.as_str());
+                        var published_ro = false;
+                        var published = false;
+                        if publish_to_sys {
+                            if
+                                publish_upstream_cache(
+                                    project.ref,
+                                    sources.ref,
+                                    fc.ref.strings,
+                                    opts,
+                                    req.fuel,
+                                    tier,
+                                    sys_dir.as_str(),
+                                )
+                            {
+                                published = true;
+                                published_dir = String.from_str(sys_dir.as_str());
+                                published_ro = true;
+                            }
+                        }
+                        if not published {
+                            published =
+                                publish_upstream_cache(
+                                    project.ref,
+                                    sources.ref,
+                                    fc.ref.strings,
+                                    opts,
+                                    req.fuel,
+                                    tier,
+                                    udir.as_str(),
+                                );
+                        }
                         prof.upstream_publish_us += timings.PhaseTimings.elapsed_us(t_upstream);
                         if published {
                             let second_try = compile_mounted(
@@ -1541,10 +1814,12 @@ fn process(
                                 maybe_bindings,
                                 expansions.ref,
                                 tier,
-                                udir.as_str(),
+                                published_dir.as_str(),
                                 opts.target,
+                                .read_only = published_ro,
                                 .keep_sources = use_p13_stack,
                                 .prof = prof.ref,
+                                .inc_ctx = maybe_inc_ctx,
                             )! {
                                 .CompilationFailed => {
                                     code = 1i32;
@@ -1557,6 +1832,10 @@ fn process(
                                 .compiled(sel) => {
                                     selected = sel;
                                     compiled_via_mount = true;
+                                },
+                                .cached_bundle => {
+                                    compiled_via_mount = true;
+                                    inc_cached_hit = true;
                                 },
                                 .miss => {},
                             }
@@ -1582,6 +1861,7 @@ fn process(
             .revision = if checkable and cmd == .check_cmd and state.is_some() { edit.ref } else { null },
             .keep_sources = use_p13_stack,
             .prof = prof.ref,
+            .inc_ctx = maybe_inc_ctx,
         )! {
             .CompilationFailed => {
                 code = 1i32;
@@ -1590,10 +1870,87 @@ fn process(
 
             _ as err => return error err,
         }
+        if maybe_inc_ctx is ctx? do {
+            if ctx.plan is plan? do {
+                if plan.zero_changes.* {
+                    inc_cached_hit = true;
+                }
+            }
+        }
     }
 
     var image_digest = Digest128.ZERO;
     var payload = String.new();
+
+    if inc_cached_hit and code == 0i32 {
+        var hydrated_ok = false;
+        if maybe_inc_ctx is ctx? do {
+            if ctx.bundle is bundle? do {
+                let active_be = native_pipeline.active_backend(cmd, opts);
+                let out_path = native_build.destination(req, "")! {
+                    _ => String.new(),
+                }
+                if not out_path.is_empty() {
+                    let t_hyd = prof.mark();
+                    hydrated_ok =
+                        codegen_cache
+                            .hydrate_from_cached_bundle(
+                                bundle,
+                                fc.ref,
+                                active_be,
+                                opts,
+                                out_path.as_str(),
+                                if cache_executable { image_digest.ref } else { null },
+                            );
+                    timings.add_hydrate_us(prof.ref, t_hyd);
+                    if hydrated_ok {
+                        bundle.project_key.* = project.key;
+                        codegen_cache.persist_inc_bundle(ctx.bundle_path.as_str(), bundle);
+                    }
+                }
+            }
+        }
+        if hydrated_ok {
+            if cache_executable {
+                native_hotpatch
+                    .persist_executable(project.ref, req, opts, image_digest, diags.ref, input_files);
+            }
+            prof.ref.report_if_enabled();
+            return DriverResponse {
+                exit_code: 0i32,
+                payload: payload,
+                sources: sources,
+                diagnostics: diags,
+            }
+        }
+
+        -- Hydrate failed unexpectedly (e.g. corrupt `.flprod`): force clean full compile.
+        inc_cached_hit = false;
+        if maybe_inc_ctx is ctx? do {
+            ctx.bundle.* = null;
+            ctx.plan.* = null;
+        }
+        selected = compile(
+            fc.ref,
+            project.ref,
+            sources.ref,
+            diags.ref,
+            opts.jobs,
+            req.fuel,
+            entry,
+            discard_bodies,
+            maybe_bindings,
+            expansions.ref,
+            .keep_sources = use_p13_stack,
+            .prof = prof.ref,
+        )! {
+            .CompilationFailed => {
+                code = 1i32;
+                null
+            },
+            _ as err => return error err,
+        }
+    }
 
     if code == 0i32 and cmd == .test_cmd and project.roots.len() > 1usize {
         if use_p13_stack {
@@ -1619,6 +1976,7 @@ fn process(
                     .image_digest = if cache_executable { image_digest.ref } else { null },
                     .sources = sources.ref,
                     .prof = prof.ref,
+                    .inc_ctx = maybe_inc_ctx,
                 );
         code = p13_status! {
             .CompilationFailed or .LinkFailed => 1i32,
@@ -1708,9 +2066,7 @@ fn process(
     }
     code = finish_analysis(sources.ref, diags.ref, expansions.as_slice(), code, native);
 
-    if cache_executable and code == 0i32 and payload.is_empty()
-        and bindings.pipeline.artifacts.is_empty()
-    {
+    if cache_executable and code == 0i32 and payload.is_empty() and bindings.pipeline.artifacts.is_empty() {
         native_hotpatch.persist_executable(project.ref, req, opts, image_digest, diags.ref, input_files);
     }
 
@@ -1762,13 +2118,18 @@ fn cached(
 ) -> !DriverErr ?String {
     var image = Fcu.new(opts.target);
     let first = cached_from(image.ref, req, key, cmd, .jobs = opts.jobs, .tier = tier)!;
-    if first is payload? do { return payload; }
+    if first is payload? do {
+        return payload;
+    }
     return null while tier.is_some();
+
     -- Standalone readers have no prepared project. Recover its upstream
     -- identity only on a miss, and never use keys from different sources.
     var map = SourceMap.new();
     var strings = luna_base.StringPool.new();
-    let project = read_project(req, opts, map.ref, strings.ref)! { _ => return null, }
+    let project = read_project(req, opts, map.ref, strings.ref)! {
+        _ => return null,
+    }
     return null while project.key != key;
     let up? = select_upstream_tier(project.ref) else { return null; }
     var fresh = Fcu.new(opts.target);
@@ -1791,16 +2152,37 @@ where
             -- A layered exact hit requires the same checked upstream image,
             -- never an arbitrary image with a matching declaration count.
             let up? = tier else { return null; }
-            let path = upstream_flres_path(req.cache_dir, up.key);
-            let file = upstream_flimg_path(req.cache_dir, up.key);
+            var up_dir = String.from_str(req.cache_dir);
+            if not has_upstream_pair(up_dir.as_str(), up.key) {
+                var found = false;
+                if non_empty_env_var("LUNA_PREBUILT_DIR") is pdir? do {
+                    if has_upstream_pair(pdir.as_str(), up.key) {
+                        up_dir = pdir;
+                        found = true;
+                    }
+                }
+                if not found {
+                    let sdir = sysroot_prebuilt_dir();
+                    if has_upstream_pair(sdir.as_str(), up.key) {
+                        up_dir = sdir;
+                    }
+                }
+            }
+            let path = upstream_flres_path(up_dir.as_str(), up.key);
+            let file = upstream_flimg_path(up_dir.as_str(), up.key);
             var scratch = SourceMap.new();
-            let bundle = luna_resolve.read_flres_file(
-                path.as_str(), scratch.ref, image.strings,
-                .expected_abi = compiler_abi_hash(image.target.*),
-                .expected_key = up.key,
-                .jobs = jobs,
-                .defer_templates = true,
-            )! { _ => return null, }
+            let bundle = luna_resolve
+                .read_flres_file(
+                    path.as_str(),
+                    scratch.ref,
+                    image.strings,
+                    .expected_abi = compiler_abi_hash(image.target.*),
+                    .expected_key = up.key,
+                    .jobs = jobs,
+                    .defer_templates = true,
+                )! {
+                _ => return null,
+            }
             image.mount_upstream_flimg(file.as_str(), bundle.meta.flimg_merkle)! {
                 _ => return null,
             }
@@ -2811,7 +3193,6 @@ test explicit_check_cache_reuses_upstream_and_remounts_primary {
     cleanup_upstream_fixture(root.as_str());
 }
 
-
 test upstream_cache_treats_prepared_images_as_read_only_inputs {
     let root = upstream_cache_fixture("prepared");
     let cache = join_paths(root.as_str(), "cache");
@@ -2834,8 +3215,24 @@ test upstream_cache_treats_prepared_images_as_read_only_inputs {
     std.panic.assert(prepared_tier(project.ref, tier, cache.as_str(), cache.as_str()).is_none());
     var bindings = codegen.Bindings {}
     var exps = Vec<luna_resolve.ExpansionRecord>.new();
-    let result = compile_mounted(fc.ref, project.ref, sources.ref, diags.ref, opts.jobs, req.fuel,
-        "", false, bindings.ref, exps.ref, candidate, cache.as_str(), opts.target, .read_only = true).unwrap();
+    let result =
+        compile_mounted(
+            fc.ref,
+            project.ref,
+            sources.ref,
+            diags.ref,
+            opts.jobs,
+            req.fuel,
+            "",
+            false,
+            bindings.ref,
+            exps.ref,
+            candidate,
+            cache.as_str(),
+            opts.target,
+            .read_only = true,
+        )
+            .unwrap();
     std.panic.assert(result matches .miss);
     std.panic.assert(has_upstream_pair(cache.as_str(), tier.key));
     cleanup_upstream_fixture(root.as_str());
@@ -2873,7 +3270,10 @@ test upstream_cache_reads_templates_only_on_demand {
         std.panic.assert_eq(std.fs.read_str(path.as_str()).unwrap().get(last), bad);
 
         -- A body dependency must notice the damaged tail and recover.
-        std.fs.write_str(entry.as_str(), "use mathdep.helper; pub fn main() -> u32 { helper(3u32) }").unwrap();
+        std
+            .fs
+            .write_str(entry.as_str(), "use mathdep.helper; pub fn main() -> u32 { helper(3u32) }")
+            .unwrap();
         let fresh = process(.dump_cmd(.iir), req, opts).unwrap();
         assert_ok_response(fresh.ref, "external");
         var sources = SourceMap.new();

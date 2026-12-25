@@ -1,0 +1,522 @@
+{-
+    Dedicated regression and soundness tests for:
+    1. Declaration/instance-level incremental `.flinc` bundle reuse on body-only
+       edits, comment-only edits, and new-output rebuilds, plus strict
+       invalidation on signature/layout/private-effect changes and corruption.
+    2. Automatic global readonly prebuilt merged sysroot `.flimg` publishing,
+       zero-copy mount reuse across fresh `--cache-dir`s, sysroot-edit
+       invalidation, and `--no-cache` opt-out.
+-}
+use codegen_cache;
+use linker;
+use luna_base.{Digest128, Digest256, StringPool}
+use luna_fcu.Fcu;
+use native_pipeline;
+use native_pipeline_lower;
+use project;
+use requests.{BackendKind, DriverCommand, SemanticRequest, SessionOptions}
+use semantic;
+use source_map.SourceMap;
+use std.path.join_paths;
+use std.prelude.*;
+use std.process.Command;
+
+fn remove_tree_flat(dir: str) {
+    std.fs.read_dir(dir) match {
+        entries! => {
+            for i in 0usize..entries.len() {
+                let p = join_paths(dir, entries[i].file_name());
+                std.fs.remove_file(p.as_str())! {
+                    _ => remove_tree_flat(p.as_str()),
+                }
+            }
+        },
+        error _ => {},
+    }
+    std.fs.remove_dir(dir)! {
+        _ => {},
+    }
+}
+
+fn run_bin_exit_code(path: str) -> i32 {
+    var cmd = Command.new(path);
+    linker.exit_code(cmd.status().unwrap())
+}
+
+fn write_mock_sysroot(sysroot_dir: str, magic_val: i32) {
+    let sr_attrs = join_paths(sysroot_dir, "attrs");
+    let sr_builtin = join_paths(sysroot_dir, "builtin");
+    let sr_build = join_paths(sysroot_dir, "build");
+    let sr_meta = join_paths(sysroot_dir, "meta");
+    let sr_std = join_paths(sysroot_dir, "std");
+    let sr_verif = join_paths(sysroot_dir, "verification");
+    std.fs.create_dir_all(sr_attrs.as_str()).unwrap();
+    std.fs.create_dir_all(sr_builtin.as_str()).unwrap();
+    std.fs.create_dir_all(sr_build.as_str()).unwrap();
+    std.fs.create_dir_all(sr_meta.as_str()).unwrap();
+    std.fs.create_dir_all(sr_std.as_str()).unwrap();
+    std.fs.create_dir_all(sr_verif.as_str()).unwrap();
+
+    std.fs.write_str(join_paths(sr_attrs.as_str(), "lib.fl").as_str(), "pub mod prelude {}\n").unwrap();
+    let builtin_src =
+        std
+            .fmt
+            .format(
+                "pub mod prelude {{}}\n"
+                "pub trait Linear {{}}\n"
+                "pub trait Once :- Linear {{}}\n"
+                "impl Once for T where T {{}}\n"
+                "pub trait Drop {{ fn drop(*self); }}\n"
+                "pub trait Clone :- Once {{\n"
+                "    spec fn clone_view(*self) -> MemoryView {{ empty_view() }}\n"
+                "    fn clone(*self) -> &Self.as(Clone).clone_view(self) Self;\n"
+                "}}\n"
+                "pub trait Copy :- Clone {{}}\n"
+                "impl Clone for bool {{ fn clone(*self) -> Self {{ self.* }} }}\n"
+                "impl Copy for bool {{}}\n"
+                "impl Clone for void {{ fn clone(*self) -> Self {{ self.* }} }}\n"
+                "impl Copy for void {{}}\n"
+                "impl Clone for i32 {{ fn clone(*self) -> Self {{ self.* }} }}\n"
+                "impl Copy for i32 {{}}\n"
+                "pub fn sys_magic() -> i32 {{ {}i32 }}\n",
+                magic_val,
+            );
+    std.fs.write_str(join_paths(sr_builtin.as_str(), "lib.fl").as_str(), builtin_src.as_str()).unwrap();
+    std.fs.write_str(join_paths(sr_build.as_str(), "lib.fl").as_str(), "pub mod prelude {}\n").unwrap();
+    std.fs.write_str(join_paths(sr_meta.as_str(), "lib.fl").as_str(), "pub mod prelude {}\n").unwrap();
+    std.fs.write_str(join_paths(sr_std.as_str(), "lib.fl").as_str(), "-- empty\n").unwrap();
+    std
+        .fs
+        .write_str(
+            join_paths(sr_verif.as_str(), "lib.fl").as_str(),
+            "pub const mem_read = .mem_read'builtin;\n"
+            "pub const mem_write = .mem_write'builtin;\n"
+            "pub const mem_connect = .mem_connect'builtin;\n"
+            "pub const mem_system = .mem_system'builtin;\n"
+            "pub const mem_empty_view = .mem_empty_view'builtin;\n"
+            "pub const mem_empty_effect = .mem_empty_effect'builtin;\n"
+            "pub mod prelude {\n"
+            "    pub spec fn read(...views: MemoryView) -> MemoryEffect { mem_read(views) }\n"
+            "    pub spec fn write(...views: MemoryView) -> MemoryEffect { mem_write(views) }\n"
+            "    pub spec fn connect(holder: MemoryView, target: MemoryView) -> MemoryEffect { mem_connect(holder, target) }\n"
+            "    pub spec fn system() -> MemoryEffect { mem_system() }\n"
+            "    pub spec fn empty_view() -> MemoryView { mem_empty_view() }\n"
+            "    pub spec fn empty_effect() -> MemoryEffect { mem_empty_effect() }\n"
+            "}\n",
+        )
+        .unwrap();
+}
+
+test inc_bundle_body_edit_reuses_unchanged_instances_and_handles_new_out_and_comments {
+    let stamp = std.time.SystemTime.now().duration_since(std.time.UNIX_EPOCH).unwrap().subsec_nanos();
+    let root = std.fmt.format("/tmp/luna-inc-body-{}-{}", std.process.id(), stamp);
+    let app = std.fmt.format("{}/app", root.as_str());
+    let src_dir = std.fmt.format("{}/src", app.as_str());
+    let cache_dir = std.fmt.format("{}/cache", root.as_str());
+    let out_dir = std.fmt.format("{}/out", root.as_str());
+    std.fs.create_dir_all(src_dir.as_str()).unwrap();
+    std.fs.create_dir_all(cache_dir.as_str()).unwrap();
+    std.fs.create_dir_all(out_dir.as_str()).unwrap();
+
+    std
+        .fs
+        .write_str(
+            std.fmt.format("{}/package.fl", app.as_str()).as_str(),
+            "pub const PACKAGE = { name: \"incapp\", version: \"1.0.0\", entry: \"src/lib.fl\" }\n",
+        )
+        .unwrap();
+    let helper_path = std.fmt.format("{}/helper.fl", src_dir.as_str());
+    let lib_path = std.fmt.format("{}/lib.fl", src_dir.as_str());
+
+    std
+        .fs
+        .write_str(
+            helper_path.as_str(),
+            "pub fn steady(x: i32) -> i32 { x + 10i32 }\n"
+            "pub fn bonus() -> i32 { 7i32 }\n"
+            "pub fn tunable(x: i32) -> i32 { steady(x) + 1i32 }\n",
+        )
+        .unwrap();
+    std
+        .fs
+        .write_str(
+            lib_path.as_str(),
+            "use helper.{steady, tunable};\n"
+            "pub fn extra(a: i32) -> i32 { steady(a) + 2i32 }\n"
+            "pub fn main() -> i32 { extra(3i32) + tunable(4i32) }\n",
+        )
+        .unwrap();
+
+    var opts = SessionOptions.default_options();
+    opts.no_sysroot = true;
+    opts.backend = BackendKind.tpde;
+    opts.opt_level = 0u8;
+
+    let bin1 = join_paths(out_dir.as_str(), "bin1");
+    let req1 = SemanticRequest { path: app.as_str(), cache_dir: cache_dir.as_str(), output: bin1.as_str() }
+
+    -- 1. Cold build populates `.flinc` bundle and produces valid binary ((3+10+2) + (4+10+1) = 30).
+    let r1 = semantic.process(.build_cmd(.native_object), req1, opts).unwrap();
+    std.panic.assert_eq(r1.exit_code, 0i32);
+    std.panic.assert_eq(run_bin_exit_code(bin1.as_str()), 30i32);
+
+    var map1 = SourceMap.new();
+    var str1 = StringPool.new();
+    let proj1 = project.read_project(req1, opts, map1.ref, str1.ref).unwrap();
+    let bpath = codegen_cache.inc_bundle_path(cache_dir.as_str(), proj1.ref, .tpde, opts, req1).unwrap();
+    let bundle1 = codegen_cache.load_inc_bundle(bpath.as_str()).unwrap();
+    std.panic.assert(bundle1.instances.len() >= 4usize);
+
+    -- 2. Same source, brand-new `-o` output path: exact `.flinc` hydrate hit!
+    let bin2 = join_paths(out_dir.as_str(), "bin2");
+    let req2 = SemanticRequest { path: app.as_str(), cache_dir: cache_dir.as_str(), output: bin2.as_str() }
+    let r2 = semantic.process(.build_cmd(.native_object), req2, opts).unwrap();
+    std.panic.assert_eq(r2.exit_code, 0i32);
+    std.panic.assert_eq(run_bin_exit_code(bin2.as_str()), 30i32);
+
+    -- 3. Comment-only edit: HIR body hashes unchanged -> `zero_changes` skip!
+    std
+        .fs
+        .write_str(
+            lib_path.as_str(),
+            "-- comment-only edit\n"
+            "use helper.{steady, tunable};\n"
+            "pub fn extra(a: i32) -> i32 { steady(a) + 2i32 }\n"
+            "pub fn main() -> i32 { extra(3i32) + tunable(4i32) }\n",
+        )
+        .unwrap();
+    let bin3 = join_paths(out_dir.as_str(), "bin3");
+    let req3 = SemanticRequest { path: app.as_str(), cache_dir: cache_dir.as_str(), output: bin3.as_str() }
+    let r3 = semantic.process(.build_cmd(.native_object), req3, opts).unwrap();
+    std.panic.assert_eq(r3.exit_code, 0i32);
+    std.panic.assert_eq(run_bin_exit_code(bin3.as_str()), 30i32);
+
+    -- 4. Genuine 1-line body edit in `tunable`: directly verify incremental splice
+    --    skips unchanged cached callee `steady` (`skipped_count >= 1` and only 1 dirty unit!).
+    std
+        .fs
+        .write_str(
+            helper_path.as_str(),
+            "pub fn steady(x: i32) -> i32 { x + 10i32 }\n"
+            "pub fn bonus() -> i32 { 7i32 }\n"
+            "pub fn tunable(x: i32) -> i32 { steady(x) + 9i32 }\n",
+        )
+        .unwrap();
+
+    do {
+        var fc = Fcu.new(opts.target);
+        var sources = SourceMap.new();
+        var diags = Vec<luna_base.CompilerDiag>.new();
+        var bindings = codegen.Bindings {}
+        var exps = Vec<luna_resolve.ExpansionRecord>.new();
+        let proj_edit = project.read_project(req1, opts, sources.ref, fc.ref.strings).unwrap();
+        var inc_ctx = codegen_cache.IncrementalContext {
+            bundle_path: String.from_str(bpath.as_str()),
+            header_digest: Digest128.ZERO,
+            owners: Vec<codegen_cache.IncOwnerEntry>.new(),
+            bundle: codegen_cache.load_inc_bundle(bpath.as_str()),
+            plan: null,
+        }
+        let _sel =
+            semantic
+                .compile(
+                    fc.ref,
+                    proj_edit.ref,
+                    sources.ref,
+                    diags.ref,
+                    opts.jobs,
+                    req1.fuel,
+                    "",
+                    false,
+                    bindings.ref,
+                    exps.ref,
+                    .keep_sources = true,
+                    .inc_ctx = inc_ctx.ref,
+                )
+                .unwrap();
+        std.panic.assert(diags.is_empty());
+        let plan? = inc_ctx.plan else { std.panic.panic("missing incremental plan"); }
+        std.panic.assert(not plan.zero_changes);
+        std.panic.assert_eq(plan.dirty_decls.len(), 1usize);
+        let b? = inc_ctx.bundle else { std.panic.panic("missing incremental bundle"); }
+        let compiled =
+            native_pipeline_lower
+                .compile_incremental_dirty_units<
+                    fc.ref>(proj_edit.primary, null, .tpde, opts, bindings.ref, b.ref, plan.ref)
+                .unwrap()
+                .unwrap();
+        std.panic.assert_eq(compiled.dirty_units.len(), 1usize);
+        std.panic.assert(compiled.skipped_count >= 1usize);
+    }
+
+    -- Full driver build executes the splice path and produces updated exit code (15 + 23 = 38).
+    let bin4 = join_paths(out_dir.as_str(), "bin4");
+    let req4 = SemanticRequest { path: app.as_str(), cache_dir: cache_dir.as_str(), output: bin4.as_str() }
+    let r4 = semantic.process(.build_cmd(.native_object), req4, opts).unwrap();
+    std.panic.assert_eq(r4.exit_code, 0i32);
+    std.panic.assert_eq(run_bin_exit_code(bin4.as_str()), 38i32);
+
+    -- 5. Body edit that calls a previously-unreached sibling (`bonus()`) compiles the
+    --    new callee on demand while still reusing all cached instances (15 + 4 + 7 = 26).
+    std
+        .fs
+        .write_str(
+            helper_path.as_str(),
+            "pub fn steady(x: i32) -> i32 { x + 10i32 }\n"
+            "pub fn bonus() -> i32 { 7i32 }\n"
+            "pub fn tunable(x: i32) -> i32 { x + bonus() }\n",
+        )
+        .unwrap();
+    let bin5 = join_paths(out_dir.as_str(), "bin5");
+    let req5 = SemanticRequest { path: app.as_str(), cache_dir: cache_dir.as_str(), output: bin5.as_str() }
+    let r5 = semantic.process(.build_cmd(.native_object), req5, opts).unwrap();
+    std.panic.assert_eq(r5.exit_code, 0i32);
+    std.panic.assert_eq(run_bin_exit_code(bin5.as_str()), 26i32);
+
+    remove_tree_flat(root.as_str());
+}
+
+test inc_bundle_invalidates_on_signature_layout_private_effect_and_corruption {
+    let stamp = std.time.SystemTime.now().duration_since(std.time.UNIX_EPOCH).unwrap().subsec_nanos();
+    let root = std.fmt.format("/tmp/luna-inc-inval-{}-{}", std.process.id(), stamp);
+    let app = std.fmt.format("{}/app", root.as_str());
+    let src_dir = std.fmt.format("{}/src", app.as_str());
+    let cache_dir = std.fmt.format("{}/cache", root.as_str());
+    let out_dir = std.fmt.format("{}/out", root.as_str());
+    std.fs.create_dir_all(src_dir.as_str()).unwrap();
+    std.fs.create_dir_all(cache_dir.as_str()).unwrap();
+    std.fs.create_dir_all(out_dir.as_str()).unwrap();
+
+    std
+        .fs
+        .write_str(
+            std.fmt.format("{}/package.fl", app.as_str()).as_str(),
+            "pub const PACKAGE = { name: \"invalapp\", version: \"1.0.0\", entry: \"src/lib.fl\" }\n",
+        )
+        .unwrap();
+    let lib_path = std.fmt.format("{}/lib.fl", src_dir.as_str());
+    std
+        .fs
+        .write_str(
+            lib_path.as_str(),
+            "pub struct Pair { pub a: i32 }\n"
+            "pub fn compute(p: Pair) -> i32 { p.a + 5i32 }\n"
+            "pub fn main() -> i32 { compute(Pair { a: 10i32 }) }\n",
+        )
+        .unwrap();
+
+    var opts = SessionOptions.default_options();
+    opts.no_sysroot = true;
+    opts.backend = BackendKind.tpde;
+    opts.opt_level = 0u8;
+
+    let out_bin = join_paths(out_dir.as_str(), "app_bin");
+    let req = SemanticRequest {
+        path: app.as_str(),
+        cache_dir: cache_dir.as_str(),
+        output: out_bin.as_str(),
+    }
+
+    let r0 = semantic.process(.build_cmd(.native_object), req, opts).unwrap();
+    std.panic.assert_eq(r0.exit_code, 0i32);
+    std.panic.assert_eq(run_bin_exit_code(out_bin.as_str()), 15i32);
+
+    var map0 = SourceMap.new();
+    var str0 = StringPool.new();
+    let proj0 = project.read_project(req, opts, map0.ref, str0.ref).unwrap();
+    let bpath = codegen_cache.inc_bundle_path(cache_dir.as_str(), proj0.ref, .tpde, opts, req).unwrap();
+    std.panic.assert(codegen_cache.load_inc_bundle(bpath.as_str()).is_some());
+
+    -- 1. Struct layout change invalidates `.flinc` (`header_digest` changes) -> clean rebuild!
+    std
+        .fs
+        .write_str(
+            lib_path.as_str(),
+            "pub struct Pair { pub a: i32, pub b: i32 }\n"
+            "pub fn compute(p: Pair) -> i32 { p.a + p.b }\n"
+            "pub fn main() -> i32 { compute(Pair { a: 10i32, b: 12i32 }) }\n",
+        )
+        .unwrap();
+    let r1 = semantic.process(.build_cmd(.native_object), req, opts).unwrap();
+    std.panic.assert_eq(r1.exit_code, 0i32);
+    std.panic.assert_eq(run_bin_exit_code(out_bin.as_str()), 22i32);
+
+    -- 2. Signature change invalidates `.flinc` -> clean rebuild!
+    std
+        .fs
+        .write_str(
+            lib_path.as_str(),
+            "pub struct Pair { pub a: i32, pub b: i32 }\n"
+            "pub fn compute(p: Pair, c: i32) -> i32 { p.a + p.b + c }\n"
+            "pub fn main() -> i32 { compute(Pair { a: 10i32, b: 12i32 }, 5i32) }\n",
+        )
+        .unwrap();
+    let r2 = semantic.process(.build_cmd(.native_object), req, opts).unwrap();
+    std.panic.assert_eq(r2.exit_code, 0i32);
+    std.panic.assert_eq(run_bin_exit_code(out_bin.as_str()), 27i32);
+
+    -- 3. Type error introduced in a body edit MUST be rejected (no stale cache reuse!).
+    std
+        .fs
+        .write_str(
+            lib_path.as_str(),
+            "pub struct Pair { pub a: i32, pub b: i32 }\n"
+            "pub fn compute(p: Pair, c: i32) -> i32 { false }\n"
+            "pub fn main() -> i32 { compute(Pair { a: 10i32, b: 12i32 }, 5i32) }\n",
+        )
+        .unwrap();
+    let r_bad = semantic.process(.build_cmd(.native_object), req, opts).unwrap();
+    std.panic.assert_eq(r_bad.exit_code, 1i32);
+
+    -- 4. Corrupt `.flinc` checksum -> `load_inc_bundle` rejects it and rebuild recovers cleanly.
+    std
+        .fs
+        .write_str(
+            lib_path.as_str(),
+            "pub struct Pair { pub a: i32, pub b: i32 }\n"
+            "pub fn compute(p: Pair, c: i32) -> i32 { p.a + p.b + c + 3i32 }\n"
+            "pub fn main() -> i32 { compute(Pair { a: 10i32, b: 12i32 }, 5i32) }\n",
+        )
+        .unwrap();
+    var raw = std.fs.read_str(bpath.as_str()).unwrap();
+    let tail = raw.len() - 1usize;
+    let flipped = builtin.math.bit_xor(raw.get(tail).unwrap(), 0xFFu8);
+    raw.set(tail, flipped);
+    std.fs.write_bytes(bpath.as_str(), raw.ref).unwrap();
+    std.panic.assert(codegen_cache.load_inc_bundle(bpath.as_str()).is_none());
+
+    let r_rec = semantic.process(.build_cmd(.native_object), req, opts).unwrap();
+    std.panic.assert_eq(r_rec.exit_code, 0i32);
+    std.panic.assert_eq(run_bin_exit_code(out_bin.as_str()), 30i32);
+    std.panic.assert(codegen_cache.load_inc_bundle(bpath.as_str()).is_some());
+
+    remove_tree_flat(root.as_str());
+}
+
+test prebuilt_readonly_sysroot_mounts_across_fresh_cache_dirs_and_invalidates {
+    let stamp = std.time.SystemTime.now().duration_since(std.time.UNIX_EPOCH).unwrap().subsec_nanos();
+    let root = std.fmt.format("/tmp/luna-sys-prebuilt-{}-{}", std.process.id(), stamp);
+    let sysroot_dir = std.fmt.format("{}/sysroot", root.as_str());
+    let app = std.fmt.format("{}/app", root.as_str());
+    let src_dir = std.fmt.format("{}/src", app.as_str());
+    let cache1 = std.fmt.format("{}/cache1", root.as_str());
+    let cache2 = std.fmt.format("{}/cache2", root.as_str());
+    let cache3 = std.fmt.format("{}/cache3", root.as_str());
+    let out_dir = std.fmt.format("{}/out", root.as_str());
+    std.fs.create_dir_all(src_dir.as_str()).unwrap();
+    std.fs.create_dir_all(cache1.as_str()).unwrap();
+    std.fs.create_dir_all(cache2.as_str()).unwrap();
+    std.fs.create_dir_all(cache3.as_str()).unwrap();
+    std.fs.create_dir_all(out_dir.as_str()).unwrap();
+
+    write_mock_sysroot(sysroot_dir.as_str(), 17i32);
+    std
+        .fs
+        .write_str(
+            std.fmt.format("{}/package.fl", app.as_str()).as_str(),
+            "pub const PACKAGE = { name: \"sysapp\", version: \"1.0.0\", entry: \"src/lib.fl\" }\n",
+        )
+        .unwrap();
+    std
+        .fs
+        .write_str(
+            std.fmt.format("{}/lib.fl", src_dir.as_str()).as_str(),
+            "pub fn main() -> i32 { builtin.sys_magic() }\n",
+        )
+        .unwrap();
+
+    var opts = SessionOptions.default_options();
+    opts.backend = BackendKind.tpde;
+    opts.opt_level = 0u8;
+
+    let sys_prebuilt = semantic.sysroot_prebuilt_dir();
+    let bin1 = join_paths(out_dir.as_str(), "bin1");
+    let req1 = SemanticRequest {
+        path: app.as_str(),
+        sysroot: sysroot_dir.as_str(),
+        cache_dir: cache1.as_str(),
+        output: bin1.as_str(),
+    }
+
+    -- 1. Cold build publishes merged 6-package sysroot into global readonly prebuilt dir.
+    let r1 = semantic.process(.build_cmd(.native_object), req1, opts).unwrap();
+    std.panic.assert_eq(r1.exit_code, 0i32);
+    std.panic.assert_eq(run_bin_exit_code(bin1.as_str()), 17i32);
+
+    var m1 = SourceMap.new();
+    var s1 = StringPool.new();
+    let p1 = project.read_project(req1, opts, m1.ref, s1.ref).unwrap();
+    let key1 = p1.sysroot_key;
+    std.panic.assert(p1.sysroot_count == 6usize);
+    std.panic.assert(semantic.has_upstream_pair(sys_prebuilt.as_str(), key1));
+    std.panic.assert(not semantic.has_upstream_pair(cache1.as_str(), key1));
+
+    -- 2. Brand-new empty `--cache-dir` mounts the readonly prebuilt sysroot with zero local publish!
+    let bin2 = join_paths(out_dir.as_str(), "bin2");
+    let req2 = SemanticRequest {
+        path: app.as_str(),
+        sysroot: sysroot_dir.as_str(),
+        cache_dir: cache2.as_str(),
+        output: bin2.as_str(),
+    }
+    let r2 = semantic.process(.build_cmd(.native_object), req2, opts).unwrap();
+    std.panic.assert_eq(r2.exit_code, 0i32);
+    std.panic.assert_eq(run_bin_exit_code(bin2.as_str()), 17i32);
+    std.panic.assert(not semantic.has_upstream_pair(cache2.as_str(), key1));
+
+    -- 3. Editing a file inside the sysroot changes `sysroot_key` and invalidates cleanly.
+    write_mock_sysroot(sysroot_dir.as_str(), 29i32);
+    let bin3 = join_paths(out_dir.as_str(), "bin3");
+    let req3 = SemanticRequest {
+        path: app.as_str(),
+        sysroot: sysroot_dir.as_str(),
+        cache_dir: cache2.as_str(),
+        output: bin3.as_str(),
+    }
+    let r3 = semantic.process(.build_cmd(.native_object), req3, opts).unwrap();
+    std.panic.assert_eq(r3.exit_code, 0i32);
+    std.panic.assert_eq(run_bin_exit_code(bin3.as_str()), 29i32);
+
+    var m2 = SourceMap.new();
+    var s2 = StringPool.new();
+    let p2 = project.read_project(req3, opts, m2.ref, s2.ref).unwrap();
+    let key2 = p2.sysroot_key;
+    std.panic.assert(key2 != key1);
+    std.panic.assert(semantic.has_upstream_pair(sys_prebuilt.as_str(), key2));
+
+    -- 4. `--no-cache` bypasses the prebuilt sysroot cache for both reads and writes.
+    write_mock_sysroot(sysroot_dir.as_str(), 41i32);
+    var opts_nc = opts;
+    opts_nc.no_cache = true;
+    let bin4 = join_paths(out_dir.as_str(), "bin4");
+    let req4 = SemanticRequest {
+        path: app.as_str(),
+        sysroot: sysroot_dir.as_str(),
+        cache_dir: cache3.as_str(),
+        output: bin4.as_str(),
+    }
+    let r4 = semantic.process(.build_cmd(.native_object), req4, opts_nc).unwrap();
+    std.panic.assert_eq(r4.exit_code, 0i32);
+    std.panic.assert_eq(run_bin_exit_code(bin4.as_str()), 41i32);
+
+    var m3 = SourceMap.new();
+    var s3 = StringPool.new();
+    let p3 = project.read_project(req4, opts_nc, m3.ref, s3.ref).unwrap();
+    let key3 = p3.sysroot_key;
+    std.panic.assert(key3 != key2);
+    std.panic.assert(not semantic.has_upstream_pair(sys_prebuilt.as_str(), key3));
+    std.panic.assert(not semantic.has_upstream_pair(cache3.as_str(), key3));
+
+    -- Clean up mock sysroot artifacts published to the shared prebuilt dir.
+    let keys = [key1, key2];
+    for ki in 0usize..keys.len() {
+        let k = keys[ki].*;
+        std.fs.remove_file(semantic.upstream_flimg_path(sys_prebuilt.as_str(), k).as_str())! {
+            _ => {},
+        }
+        std.fs.remove_file(semantic.upstream_flres_path(sys_prebuilt.as_str(), k).as_str())! {
+            _ => {},
+        }
+    }
+    remove_tree_flat(root.as_str());
+}

@@ -435,9 +435,32 @@ impl:expansion MonoQueue<fc> where quote fc: *Fcu {
                 _ => {},
             }
         }
+        let n_resolved = edges.resolved_calls.len();
+        var resolved_index = std.collections.HashMap<unit.IirInstId, usize>.new();
+        if n_resolved > 8usize {
+            resolved_index = std.collections.HashMap<unit.IirInstId, usize>.with_capacity(n_resolved);
+            for ri in 0usize..n_resolved {
+                let entry = edges.resolved_calls.get(ri).unwrap();
+                if not resolved_index.contains_key(entry.site) {
+                    let _ = resolved_index.insert(entry.site, ri);
+                }
+            }
+        }
+        var rc_cursor = 0usize;
         for i in 0usize..n_refs {
             let (source, site) = edges.refs.get(i).unwrap();
-            if edges.resolved_call_for(site) is resolved? do {
+            let resolved_opt: ?ResolvedCall = if n_resolved == 0usize {
+                null
+            } else if rc_cursor < n_resolved and edges.resolved_calls.get(rc_cursor).unwrap().site == site {
+                let hit = edges.resolved_calls.get(rc_cursor).unwrap();
+                rc_cursor += 1usize;
+                hit
+            } else if n_resolved > 8usize {
+                if resolved_index.get(site) is ri? do { edges.resolved_calls.get(ri) } else { null }
+            } else {
+                edges.resolved_call_for(site)
+            }
+            if resolved_opt is resolved? do {
                 let loaded = fc.body_or_load(resolved.decl)! {
                     _ => return error MonoErr.MissingBody,
                 }
@@ -455,16 +478,13 @@ impl:expansion MonoQueue<fc> where quote fc: *Fcu {
                 let child = guard.view();
                 let start = resolved.type_args.start_usize();
                 let end = resolved.type_args.end_usize();
-                return error MonoErr.InvalidArgument while end > edges.resolved_types.len();
-                var resolved_args = Vec<TypeRef>.with_capacity(end - start);
-                for j in start..end {
-                    resolved_args.push(edges.resolved_types.get(j).unwrap());
-                }
+                let resolved_types = edges.resolved_types.as_slice();
+                let resolved_args = resolved_types.slice(start, end).ok_or(MonoErr.InvalidArgument)!;
                 let next =
                     self
                         .enqueue(
                             child,
-                            resolved_args.as_slice(),
+                            resolved_args,
                             resolved.runtime,
                             .caller = body,
                             .parent = parent,
@@ -496,28 +516,27 @@ impl:expansion MonoQueue<fc> where quote fc: *Fcu {
             let child = guard.view();
             let start = edge.type_args.start_usize();
             let end = edge.type_args.end_usize();
-            return error MonoErr.InvalidArgument while end > ir.drop_types.len();
-            var tag_args = Vec<TypeRef>.with_capacity(end - start);
-            for j in start..end {
-                tag_args.push(ir.drop_types.get(j).unwrap());
-            }
             let receiver: ?keys.MethodReceiver = if edge.is_default {
                 keys.MethodReceiver { iface: edge.iface, subject: edge.subject }
             } else {
                 null
             }
-            let instance =
+            let phys = do {
+                let drop_types = ir.drop_types.as_slice();
+                let tag_args = drop_types.slice(start, end).ok_or(MonoErr.InvalidArgument)!;
                 self
                     .enqueue(
                         child,
-                        tag_args.as_slice(),
+                        tag_args,
                         RuntimeEnvId.empty,
                         .caller = body,
                         .parent = parent,
                         .receiver = receiver,
-                    )!;
+                    )!
+                    .physical
+            }
             var updated = edge;
-            updated.callee = instance.physical;
+            updated.callee = phys;
             let _ = ir.switch_tag_calls.set(i, updated);
         }
     }
@@ -559,6 +578,7 @@ impl:expansion MonoQueue<fc> where quote fc: *Fcu {
             } else {
                 edge.subject.env
             }
+
             -- Specialized subjects can carry hidden type arguments before
             -- the declared quotes. Resolve their physical slots in the
             -- enclosing instance, not in the unspecialized body.

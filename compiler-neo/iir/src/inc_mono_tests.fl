@@ -1,0 +1,155 @@
+{-
+    `luna_iir.inc_mono_tests` — Unit tests for incremental monomorphization
+    skip sets, cached per-decl mono facts, fast-path callee verification, and
+    tracked opcode-gated IIR optimization passes.
+-}
+use keys.{EnvAbiKind, MonoKey, PhysicalCodegenKey, RuntimeEnvShapeId}
+use luna_base.{DeclId, ExtraSlice, ItemRelSpan}
+use luna_body_ir.{BodyIr, RawOp}
+use luna_fcu.Fcu;
+use luna_pool.{RawTermTag, RuntimeEnvId, SemanticPool, TermId, TypeId, TypeRef}
+use mono.{MonoQueue, term_nesting_depth}
+use pipeline.{IirVerifyErr, VerificationSite, run_iir_opt_passes_tracked, verify_iir_callees}
+use std.prelude.*;
+use unit.{IirInstId, IirUnit, RawIirOp}
+
+fn make_unit_body(id: DeclId) -> BodyIr {
+    var b = BodyIr.new(id);
+    b.root = b.push_expr(RawOp.unit, 0u64, TypeRef.pure_core(TermId.ty_unit), ItemRelSpan.SYNTHETIC);
+    b
+}
+
+test mono_queue_skip_physical_withholds_cached_instances_and_enqueues_new_ones {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let d_cached = fc.ref.decls.add();
+    let d_dirty = fc.ref.decls.add();
+    let d_brand_new = fc.ref.decls.add();
+
+    let b_cached = make_unit_body(d_cached);
+    let b_dirty = make_unit_body(d_dirty);
+    let b_new = make_unit_body(d_brand_new);
+
+    -- Cold pass: discover physical keys for all three functions.
+    var cold = MonoQueue<fc.ref>.new();
+    let inst_cached = cold.enqueue(b_cached.ref, Slice<TypeRef>.empty(), RuntimeEnvId.empty).unwrap();
+    let inst_dirty = cold.enqueue(b_dirty.ref, Slice<TypeRef>.empty(), RuntimeEnvId.empty).unwrap();
+    let inst_new = cold.enqueue(b_new.ref, Slice<TypeRef>.empty(), RuntimeEnvId.empty).unwrap();
+    std.panic.assert_eq(cold.len(), 3usize);
+    std.panic.assert_eq(cold.skipped_count(), 0usize);
+
+    -- Incremental pass: mark `d_cached` physical key as cached & clean.
+    var inc = MonoQueue<fc.ref>.new();
+    inc.add_skip_physical(inst_cached.physical);
+
+    -- Enqueue dirty, cached, and brand-new instances.
+    let r_dirty = inc.enqueue(b_dirty.ref, Slice<TypeRef>.empty(), RuntimeEnvId.empty).unwrap();
+    let r_cached = inc.enqueue(b_cached.ref, Slice<TypeRef>.empty(), RuntimeEnvId.empty).unwrap();
+    let r_cached_again = inc.enqueue(b_cached.ref, Slice<TypeRef>.empty(), RuntimeEnvId.empty).unwrap();
+    let r_new = inc.enqueue(b_new.ref, Slice<TypeRef>.empty(), RuntimeEnvId.empty).unwrap();
+
+    -- Caller still receives the exact physical key of the skipped callee!
+    std.panic.assert_eq(r_cached.physical, inst_cached.physical);
+    std.panic.assert_eq(r_cached_again.physical, inst_cached.physical);
+    std.panic.assert_eq(r_dirty.physical, inst_dirty.physical);
+    std.panic.assert_eq(r_new.physical, inst_new.physical);
+
+    -- Only dirty + brand-new are scheduled for lowering; cached is skipped once.
+    std.panic.assert_eq(inc.len(), 2usize);
+    std.panic.assert_eq(inc.skipped_count(), 1usize);
+    std.panic.assert_eq(inc.next(), r_dirty);
+    std.panic.assert_eq(inc.next(), r_new);
+    std.panic.assert(inc.next().is_none());
+}
+
+test mono_queue_generic_skip_and_depth_cache_match_cold_keys {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let d_gen = fc.ref.decls.add();
+    let b_gen = make_unit_body(d_gen);
+
+    let ptr_u8 = TypeRef.pure_core(fc.ref.pool.alloc_term(RawTermTag.pointer, TermId.ty_u8.raw_u32()));
+    let ptr_u64 = TypeRef.pure_core(fc.ref.pool.alloc_term(RawTermTag.pointer, TermId.ty_u64.raw_u32()));
+    let val_u32 = TypeRef.pure_core(TermId.ty_u32);
+
+    std.panic.assert_eq(term_nesting_depth(fc.ref.pool, TermId.ty_u32, 16usize), 0usize);
+    std.panic.assert_eq(term_nesting_depth(fc.ref.pool, ptr_u8.core, 16usize), 1usize);
+
+    var cold = MonoQueue<fc.ref>.new();
+    let a = cold.enqueue(b_gen.ref, [ptr_u8].as_slice(), RuntimeEnvId.empty).unwrap();
+    let b = cold.enqueue(b_gen.ref, [ptr_u64].as_slice(), RuntimeEnvId.empty).unwrap();
+    let c = cold.enqueue(b_gen.ref, [val_u32].as_slice(), RuntimeEnvId.empty).unwrap();
+    std.panic.assert_eq(a.physical, b.physical);
+    std.panic.assert(a.physical != c.physical);
+
+    -- Skip `a.physical` (shared by `ptr_u8` and `ptr_u64`), keep `val_u32` uncached.
+    var inc = MonoQueue<fc.ref>.new();
+    inc.add_skip_physical(a.physical);
+    let inc_a = inc.enqueue(b_gen.ref, [ptr_u8].as_slice(), RuntimeEnvId.empty).unwrap();
+    let inc_b = inc.enqueue(b_gen.ref, [ptr_u64].as_slice(), RuntimeEnvId.empty).unwrap();
+    let inc_c = inc.enqueue(b_gen.ref, [val_u32].as_slice(), RuntimeEnvId.empty).unwrap();
+
+    std.panic.assert_eq(inc_a.physical, a.physical);
+    std.panic.assert_eq(inc_b.physical, b.physical);
+    std.panic.assert_eq(inc_c.physical, c.physical);
+    std.panic.assert_eq(inc.len(), 1usize);
+    std.panic.assert_eq(inc.skipped_count(), 2usize);
+    std.panic.assert_eq(inc.next(), inc_c);
+    std.panic.assert(inc.next().is_none());
+}
+
+test verify_iir_callees_accepts_valid_and_rejects_mismatched_or_duplicate_sites {
+    var pool = SemanticPool.new();
+    let d_owner = DeclId.new(1u32).unwrap();
+    let d_callee = DeclId.new(2u32).unwrap();
+    let d_wrong = DeclId.new(3u32).unwrap();
+    let mkey = MonoKey { decl: d_owner, type_args: ExtraSlice.EMPTY, env_shape: RuntimeEnvShapeId.empty }
+    let pkey = PhysicalCodegenKey {
+        decl: d_owner,
+        erased_abi_args: luna_base.Digest128.ZERO,
+        env_abi_kind: EnvAbiKind.zero_default_alloc,
+        dispatch_hash: luna_base.Digest128.ZERO,
+    }
+    let callee_pkey = PhysicalCodegenKey {
+        decl: d_callee,
+        erased_abi_args: luna_base.Digest128.ZERO,
+        env_abi_kind: EnvAbiKind.zero_default_alloc,
+        dispatch_hash: luna_base.Digest128.ZERO,
+    }
+    let wrong_pkey = PhysicalCodegenKey {
+        decl: d_wrong,
+        erased_abi_args: luna_base.Digest128.ZERO,
+        env_abi_kind: EnvAbiKind.zero_default_alloc,
+        dispatch_hash: luna_base.Digest128.ZERO,
+    }
+    let ty_unit = TypeId.from_term(pool.ref, TermId.ty_unit).unwrap();
+    var ir = IirUnit.new(mkey, pkey, ty_unit);
+    let site =
+        ir
+            .append(
+                RawIirOp.fn_ref,
+                d_callee.raw_u32().as(u64),
+                ty_unit,
+                RuntimeEnvId.empty,
+                ItemRelSpan.SYNTHETIC,
+            );
+    ir.root = site;
+    ir.bind_callee(site, callee_pkey);
+
+    var cursor = VerificationSite {}
+    verify_iir_callees(ir.ref, .site = cursor.ref).unwrap();
+    std.panic.assert(cursor.started);
+
+    -- Tracked opt pass on plain unit with no effect/bitvec/loop ops reports 0 changes.
+    let changes = run_iir_opt_passes_tracked(ir.ref, pool.ref, 3u8, .pending_discovery = true);
+    std.panic.assert_eq(changes, 0usize);
+
+    -- Duplicate site must be rejected.
+    ir.callees.push(callee_pkey);
+    ir.callee_sites.push(site);
+    std.panic.assert(verify_iir_callees(ir.ref) matches error IirVerifyErr.InvalidTableIndex);
+
+    -- Target decl mismatch must be rejected.
+    ir.callees.clear();
+    ir.callee_sites.clear();
+    ir.bind_callee(site, wrong_pkey);
+    std.panic.assert(verify_iir_callees(ir.ref) matches error IirVerifyErr.InvalidTableIndex);
+}

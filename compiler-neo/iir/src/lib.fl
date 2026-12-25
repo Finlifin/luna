@@ -21,6 +21,8 @@ pub use pipeline.{
     LtoMode,
     VerificationSite,
     run_iir_opt_passes,
+    run_iir_opt_passes_tracked,
+    verify_iir_callees,
 }
 pub use unit.{
     BehaviorAttributes,
@@ -87,6 +89,7 @@ pub use cgu.{CguPlan, compare_units, compute_cgu_digest}
 pub use dispatch.{BranchDecision, IirDecision, TagTarget}
 pub use display.{IirDisplay, dump_cgu_plan, dump_iir}
 pub use effect_slots.{EffectArm, EffectSlot}
+use inc_mono_tests;
 use planning_tests;
 pub use invocation.{Argument, ClosureSlot, Invocation, Passing}
 pub use lower_drop.InstanceDrop;

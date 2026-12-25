@@ -4,10 +4,29 @@
     renames or interrupted writes can only cause a miss. Linkers consume
     the verified bytes, never reopen a cache path after checking it.
 -}
-use luna_base.{Blake3Hasher, Digest256}
-use luna_fcu.publish_artifact;
-use luna_iir.ArtifactKind;
-use requests.DriverErr;
+use binary_kit.Cursor;
+use builtin.math.{bit_and, bit_or}
+use luna_base.{
+    Blake3Hasher,
+    DeclId,
+    Digest128,
+    Digest256,
+    ExtraSlice,
+    FastHasher128,
+    PackageId,
+    StringPool,
+    SymId,
+    str_as_bytes,
+}
+use luna_fcu.{Fcu, compiler_abi_hash, publish_artifact}
+use luna_hir.{FileHir, HirItemTag, HirOwnerRecord}
+use luna_hydrate.{decode_flprod_full, encode_flprod}
+use luna_iir.{ArtifactKind, EnvAbiKind, IirUnit, PhysicalCodegenKey}
+use luna_pipeline.{AtomKind, CguAtomKey, CguProduct}
+use project.Project;
+use requests.{BackendKind, DriverCommand, DriverErr, SemanticRequest, SessionOptions}
+use std.collections.{HashMap, HashSet}
+use std.path.join_paths;
 use std.prelude.*;
 
 fn directory(requested: str, disabled: bool) -> !DriverErr String {
@@ -86,6 +105,1145 @@ fn publish(path: str, key: Digest256, data: *Vec<u8>) -> !DriverErr void {
     publish_artifact(seal_path.as_str(), bytes.ref)! {
         _ => return error DriverErr.IoFailed,
     }
+}
+
+-- =============================================================================
+-- Declaration / Instance-Level Incremental Product Bundle (`.flinc`)
+--
+-- Persists compiled atomic `CguProduct`s keyed by `(PhysicalCodegenKey,
+-- owner_body_hash, callee_sig_digest)` together with the primary package's
+-- structural HIR header fingerprint and per-owner body hashes.
+--
+-- Soundness invariants:
+-- - Bundle path is keyed by `(compiler_stamp, compiler_abi_hash,
+--   proj.configuration, backend, opt_level, opt_size, target_cpu, debug,
+--   separate_debug, thin_lto, hydrate_mem_budget, req.entry, linker, link_args)`
+--   and intentionally excludes `req.output` so new-output rebuilds reuse 100%.
+-- - Any change to `upstream_key` (sysroot/deps/target features/build mode/fuel),
+--   file layout, imports (`use`/`impl use`/`mod`), types/layouts, traits,
+--   trait impls, derives, consts/statics, comptime/inline/transparent/spec
+--   functions, signatures, modifiers, visibility, attributes, or resolved links
+--   changes `header_digest` and forces a clean full rebuild.
+-- - Integrity is sealed with a 128-bit XXH3 checksum; any truncation or tamper
+--   cleanly returns `null` (safe fallback to full compilation).
+-- =============================================================================
+const INC_MAGIC_0: u8 = 70u8; -- 'F'
+const INC_MAGIC_1: u8 = 76u8; -- 'L'
+const INC_MAGIC_2: u8 = 73u8; -- 'I'
+const INC_MAGIC_3: u8 = 78u8; -- 'N'
+const INC_VERSION: u32 = 1u32;
+
+const INC_OWNER_PLAIN_FN: u8 = 1u8;
+const INC_OWNER_PUB: u8 = 2u8;
+const INC_OWNER_IMPL_CONTAINER: u8 = 4u8;
+const INC_OWNER_INHERENT_METHOD: u8 = 8u8;
+const INC_OWNER_GENERIC: u8 = 16u8;
+
+const INC_INST_TAKES_CTX: u8 = 1u8;
+const INC_INST_USES_CAPTURING: u8 = 2u8;
+const INC_INST_IS_ENTRY: u8 = 4u8;
+const INC_INST_IS_TEST: u8 = 8u8;
+const INC_INST_WAS_INLINED: u8 = 16u8;
+const INC_INST_RETURN_ABI_SPEC: u8 = 32u8;
+const INC_INST_HAS_MAX_FRAME: u8 = 64u8;
+const INC_INST_HAS_DYN_DISPATCH: u8 = 128u8;
+
+const INC_EXTRA_RODATA: u8 = 0u8;
+const INC_EXTRA_SYNTH: u8 = 1u8;
+
+const MAX_INC_DIRTY_DECLS: usize = 8usize;
+
+struct IncOwnerEntry {
+    decl_id: DeclId,
+    file_idx: u32,
+    flags: u8,
+    header_hash: Digest128,
+    body_hash: Digest128,
+}
+
+derive Clone, Copy, Eq for IncOwnerEntry;
+
+struct IncInstanceEntry {
+    physical_key: PhysicalCodegenKey,
+    sym_name: String,
+    abi_sig_hash: Digest128,
+    verified_hash: Digest128,
+    owner_body_hash: Digest128,
+    callee_sig_digest: Digest128,
+    flags: u8,
+    max_frame_bound: u32,
+    flprod_off: u32,
+    flprod_len: u32,
+}
+
+struct IncExtraEntry {
+    kind: u8,
+    atom_key_hash: Digest128,
+    flprod_off: u32,
+    flprod_len: u32,
+}
+
+derive Clone, Copy, Eq for IncExtraEntry;
+
+struct IncBundle {
+    upstream_key: Digest256,
+    project_key: Digest256,
+    header_digest: Digest128,
+    entry_sym_name: String,
+    uses_capturing_rt: bool,
+    first_local: u32,
+    owners: Vec<IncOwnerEntry>,
+    instances: Vec<IncInstanceEntry>,
+    extras: Vec<IncExtraEntry>,
+    payload: Vec<u8>,
+}
+
+struct DirtyPlan {
+    zero_changes: bool,
+    pub_only: bool,
+    dirty_decls: Vec<DeclId>,
+    dirty_owner_indices: Vec<usize>,
+    dirty_body_hashes: Vec<Digest128>,
+}
+
+struct IncrementalContext {
+    bundle_path: String,
+    header_digest: Digest128,
+    owners: Vec<IncOwnerEntry>,
+    bundle: ?IncBundle,
+    plan: ?DirtyPlan,
+}
+
+fn inc_push_u32(buf: *Vec<u8>, v: u32) {
+    let bytes = v.to_le_bytes();
+    buf.extend_from_slice(bytes.as_slice());
+}
+
+fn inc_push_d128(buf: *Vec<u8>, d: Digest128) {
+    let bytes = d.bytes;
+    buf.extend_from_slice(bytes.as_slice());
+}
+
+fn inc_push_d256(buf: *Vec<u8>, d: Digest256) {
+    let bytes = d.bytes;
+    buf.extend_from_slice(bytes.as_slice());
+}
+
+fn inc_push_str(buf: *Vec<u8>, text: str) {
+    let bytes = str_as_bytes(text);
+    inc_push_u32(buf, bytes.len().as(u32));
+    buf.extend_from_slice(bytes);
+}
+
+fn inc_read_u8(cur: *Cursor) -> ?u8 {
+    let v = cur.read(1usize)! {
+        _ => return null,
+    }
+    v.as(u8)
+}
+
+fn inc_read_u32(cur: *Cursor) -> ?u32 {
+    let v = cur.read(4usize)! {
+        _ => return null,
+    }
+    v.as(u32)
+}
+
+fn inc_read_d128(cur: *Cursor) -> ?Digest128 {
+    let raw = cur.take(16usize)! {
+        _ => return null,
+    }
+    var arr = Array<u8, 16usize>.from_repeat(0u8);
+    for i in 0usize..16usize {
+        arr[i].* = raw[i].*;
+    }
+    Digest128 { bytes: arr }
+}
+
+fn inc_read_d256(cur: *Cursor) -> ?Digest256 {
+    let raw = cur.take(32usize)! {
+        _ => return null,
+    }
+    var arr = Array<u8, 32usize>.from_repeat(0u8);
+    for i in 0usize..32usize {
+        arr[i].* = raw[i].*;
+    }
+    Digest256 { bytes: arr }
+}
+
+fn inc_read_str(cur: *Cursor) -> ?String {
+    let n = inc_read_u32(cur)?.as(usize);
+    let raw = cur.take(n)! {
+        _ => return null,
+    }
+    String.from_utf8(raw)! {
+        _ => return null,
+    }
+}
+
+fn encode_env_abi(kind: EnvAbiKind) -> u8 {
+    kind match {
+        .zero_default_alloc => 0u8,
+        .pointer_slots => 1u8,
+        .value_slots => 2u8,
+    }
+}
+
+fn decode_env_abi(raw: u8) -> ?EnvAbiKind {
+    raw match {
+        0u8 => .zero_default_alloc,
+        1u8 => .pointer_slots,
+        2u8 => .value_slots,
+        _ => null,
+    }
+}
+
+fn hash_atom_key(key: CguAtomKey) -> Digest128 {
+    var h = FastHasher128.new();
+    h.write_str("luna.flinc.atomkey.v1");
+    h.write_u32(key.domain.raw_u16().as(u32));
+    h.write_str(key.kind'tag_name);
+    let aug = key.augment_hash.bytes;
+    h.write_bytes(aug.as_slice());
+    h.write_u32(key.physical.decl.raw_u32());
+    let abi = key.physical.erased_abi_args.bytes;
+    h.write_bytes(abi.as_slice());
+    h.write_u8(encode_env_abi(key.physical.env_abi_kind));
+    let disp = key.physical.dispatch_hash.bytes;
+    h.write_bytes(disp.as_slice());
+    h.finish_128()
+}
+
+fn is_inc_eligible_build(
+    cmd: DriverCommand,
+    req: SemanticRequest,
+    opts: SessionOptions,
+    proj: *Project,
+) -> bool {
+    let backend = native_pipeline.active_backend(cmd, opts);
+    cmd == .build_cmd(.native_object)
+        and not opts.no_cache
+        and opts.hydrate_mode != .hotpatch
+        and not req.emit_only
+        and req.expression.is_empty()
+        and not req.path.is_empty()
+        and not req.cache_dir.is_empty()
+        and (backend == .tpde or backend == .max_opt)
+        and opts.debug == .none
+        and not opts.separate_debug
+        and proj.roots.len() == 1usize
+}
+
+fn inc_bundle_path(
+    cache_dir: str,
+    proj: *Project,
+    backend: BackendKind,
+    opts: SessionOptions,
+    req: SemanticRequest,
+) -> ?String {
+    return null while cache_dir.is_empty() or opts.no_cache;
+    let stamp = native_hotpatch.compiler_stamp()?;
+    let abi = compiler_abi_hash(opts.target);
+    var h = FastHasher128.new();
+    h.write_str("luna.flinc.path.v1");
+    let sb = stamp.bytes;
+    h.write_bytes(sb.as_slice());
+    let ab = abi.bytes;
+    h.write_bytes(ab.as_slice());
+    let cfg = proj.configuration.*.bytes;
+    h.write_bytes(cfg.as_slice());
+    h.write_str(backend'tag_name);
+    h.write_u32(opts.opt_level.as(u32));
+    h.write_u32(opts.opt_size.as(u32));
+    h.write_str(opts.target_cpu'tag_name);
+    h.write_str(opts.debug'tag_name);
+    h.write_u32(opts.separate_debug.select(1u32, 0u32));
+    h.write_u32(opts.thin_lto.select(1u32, 0u32));
+    h.write_u64(opts.hydrate_mem_budget);
+    h.write_u64(req.entry.byte_length());
+    h.write_str(req.entry);
+    h.write_u64(req.linker.byte_length());
+    h.write_str(req.linker);
+    if req.link_args is args? do {
+        h.write_u64(args.len().as(u64));
+        for i in 0usize..args.len() {
+            let arg = args[i].*;
+            h.write_u64(arg.byte_length());
+            h.write_str(arg);
+        }
+    } else {
+        h.write_u64(0u64);
+    }
+    let hex = native_hotpatch.digest128_hex(h.finish_128());
+    let fname = std.fmt.format("inc_{}.flinc", hex.as_str());
+    join_paths(cache_dir, fname.as_str()).into_string()
+}
+
+fn is_plain_runtime_fn(owner: HirOwnerRecord) -> bool {
+    owner.item_tag == .fn_def
+        and not owner.modifiers.is_spec
+        and not owner.modifiers.is_transparent_body()
+        and not owner.modifiers.is_comptime
+        and not owner.modifiers.is_inline
+        and not owner.modifiers.is_open
+        and not owner.is_transparent_body
+        and owner.attrs.is_empty()
+        and owner.configs.is_empty()
+}
+
+fn hir_owner_has_generic_params(file: *FileHir, owner: HirOwnerRecord) -> bool {
+    let node? = file.node(owner.node) else { return true; }
+    for i in 0usize..node.children.len_usize() {
+        let cid? = file.child(owner.node, i) else { continue; }
+        let cn? = file.node(cid) else { continue; }
+        return true while cn.element matches .clause(.clause_parameter);
+    }
+    false
+}
+
+{-
+    Compute the primary-package structural header digest and per-owner records
+    directly from HIR (before `elab+verify`). Any non-body change (signatures,
+    types/layouts, traits, trait impls, derives, imports, consts/statics,
+    comptime/inline/transparent/spec bodies, modifiers, visibility, attributes,
+    or resolved links) alters `header_digest` and invalidates incremental reuse.
+-}
+fn capture_primary_hir_snapshot(
+    fc: *Fcu,
+    primary: PackageId,
+    user_files: Slice<FileHir>,
+    user_ranges: Slice<ExtraSlice>,
+    links: Slice<?DeclId>,
+    entry: str,
+) -> Tuple<Digest128, Vec<IncOwnerEntry>> {
+    var h = FastHasher128.new();
+    h.write_str("luna.flinc.header.v1");
+    h.write_u32(primary.raw_u16().as(u32));
+    h.write_u32(fc.decls.first_local());
+    h.write_u64(user_files.len().as(u64));
+    h.write_u64(entry.byte_length());
+    h.write_str(entry);
+
+    -- Hash resolved link table so any cross-file name resolution shift invalidates.
+    h.write_u64(links.len().as(u64));
+    for li in 0usize..links.len() {
+        let mapped = if links[li].* is d? do { d.raw_u32() } else { u32.MAX }
+        h.write_u32(mapped);
+    }
+
+    var owners_out = Vec<IncOwnerEntry>.new();
+    for fi in 0usize..user_files.len() {
+        let file = user_files[fi];
+        let range = user_ranges[fi].*;
+        let owners = file.owners_slice();
+        h.write_u32(file.pkg.*.raw_u16().as(u32));
+        h.write_u32(file.module.*.raw_u32());
+        h.write_u32(range.start);
+        h.write_u32(range.len);
+        h.write_u64(owners.len().as(u64));
+
+        -- Track top-level plain `impl_def` containers in this file so inherent
+        -- methods inside them can be distinguished from `trait_def`/`impl_trait_def`.
+        var impl_containers = HashSet<DeclId>.new();
+        var generic_impls = HashSet<DeclId>.new();
+        for oi in 0usize..owners.len() {
+            let o = owners[oi].*;
+            if
+                o.item_tag == .impl_def
+                    and o.lexical_parent.is_none()
+                    and o.attrs.is_empty()
+                    and o.configs.is_empty()
+            {
+                let _ = impl_containers.insert(o.decl_id);
+                if hir_owner_has_generic_params(file, o) {
+                    let _ = generic_impls.insert(o.decl_id);
+                }
+            }
+        }
+
+        for oi in 0usize..owners.len() {
+            let o = owners[oi].*;
+            let decl_id = DeclId.new(range.start + oi.as(u32)).unwrap();
+            let name_str = fc.strings.get(o.name).unwrap_or("");
+            h.write_u32(decl_id.raw_u32());
+            h.write_str(o.item_tag'tag_name);
+            h.write_u64(name_str.byte_length());
+            h.write_str(name_str);
+            h.write_str(o.visibility'tag_name);
+            h.write_u32(native_hotpatch.pack_fn_modifier_bits(o));
+            h.write_u32(o.lexical_parent.is_some().select(1u32, 0u32));
+            if o.lexical_parent is lp? do {
+                h.write_u32(lp.raw_u32());
+            }
+            h.write_u32(o.is_transparent_body.select(1u32, 0u32));
+            h.write_u32(o.named_impl_or_derive.is_some().select(1u32, 0u32));
+            h.write_u32(o.mount_parent.is_some().select(1u32, 0u32));
+            h.write_u32(o.attrs.len);
+            h.write_u32(o.configs.len);
+            let hh = o.header_hash.bytes;
+            h.write_bytes(hh.as_slice());
+
+            var flags = 0u8;
+            if o.visibility == .public {
+                flags = bit_or(flags, INC_OWNER_PUB);
+            }
+            let is_impl_container = impl_containers.contains(o.decl_id);
+            var is_patchable_fn = false;
+            if is_plain_runtime_fn(o) and file.pkg.* == primary {
+                if o.lexical_parent.is_none() {
+                    is_patchable_fn = true;
+                    flags = bit_or(flags, INC_OWNER_PLAIN_FN);
+                    if hir_owner_has_generic_params(file, o) {
+                        flags = bit_or(flags, INC_OWNER_GENERIC);
+                    }
+                } else if o.lexical_parent is parent_hir? do {
+                    if impl_containers.contains(parent_hir) {
+                        is_patchable_fn = true;
+                        flags = bit_or(flags, bit_or(INC_OWNER_PLAIN_FN, INC_OWNER_INHERENT_METHOD));
+                        if generic_impls.contains(parent_hir) or hir_owner_has_generic_params(file, o) {
+                            flags = bit_or(flags, INC_OWNER_GENERIC);
+                        }
+                    }
+                }
+            } else if is_impl_container {
+                flags = bit_or(flags, INC_OWNER_IMPL_CONTAINER);
+            }
+
+            -- For any non-plain-runtime-fn, non-impl-container owner (types,
+            -- traits, trait impls, consts, statics, comptime/inline/spec/open
+            -- fns, uses, mods, derives), bind its body_hash directly into
+            -- `header_digest` so any edit forces a clean full rebuild!
+            if not is_patchable_fn and not is_impl_container {
+                let bh = o.body_hash.bytes;
+                h.write_bytes(bh.as_slice());
+            }
+
+            owners_out
+                .push(
+                    IncOwnerEntry {
+                        decl_id: decl_id,
+                        file_idx: fi.as(u32),
+                        flags: flags,
+                        header_hash: o.header_hash,
+                        body_hash: o.body_hash,
+                    },
+                );
+        }
+    }
+    (h.finish_128(), owners_out)
+}
+
+fn diff_dirty_owners(
+    bundle: *IncBundle,
+    upstream_key: Digest256,
+    header_digest: Digest128,
+    first_local: u32,
+    cur_owners: Slice<IncOwnerEntry>,
+) -> ?DirtyPlan {
+    return null while bundle.upstream_key.* != upstream_key
+        or bundle.header_digest.* != header_digest
+        or bundle.first_local.* != first_local
+        or bundle.owners.len() != cur_owners.len();
+
+    var dirty_decls = Vec<DeclId>.new();
+    var dirty_owner_indices = Vec<usize>.new();
+    var dirty_body_hashes = Vec<Digest128>.new();
+    var impl_containers_changed = Vec<usize>.new();
+    var pub_only = true;
+
+    for i in 0usize..cur_owners.len() {
+        let old = bundle.owners.get(i).unwrap();
+        let cur = cur_owners[i].*;
+        return null while old.decl_id != cur.decl_id
+            or old.file_idx != cur.file_idx
+            or old.flags != cur.flags
+            or old.header_hash != cur.header_hash;
+        continue while old.body_hash == cur.body_hash;
+
+        if bit_and(cur.flags, INC_OWNER_IMPL_CONTAINER) != 0u8 {
+            impl_containers_changed.push(i);
+            continue;
+        }
+
+        -- Only plain non-generic runtime functions are eligible for body-only reuse.
+        return null while bit_and(cur.flags, INC_OWNER_PLAIN_FN) == 0u8
+            or bit_and(cur.flags, INC_OWNER_GENERIC) != 0u8;
+        return null while dirty_decls.len() >= MAX_INC_DIRTY_DECLS;
+
+        if bit_and(cur.flags, INC_OWNER_PUB) == 0u8 {
+            pub_only = false;
+        }
+        dirty_decls.push(cur.decl_id);
+        dirty_owner_indices.push(i);
+        dirty_body_hashes.push(cur.body_hash);
+    }
+
+    -- If an `impl_def` container's aggregate body hash changed, require at least
+    -- one inherent method in the same file to have changed (otherwise a non-fn
+    -- member inside the impl changed!).
+    for ci in 0usize..impl_containers_changed.len() {
+        let idx = impl_containers_changed.get(ci).unwrap();
+        let cfile = cur_owners[idx].file_idx.*;
+        var matched_method = false;
+        for di in 0usize..dirty_owner_indices.len() {
+            let doi = dirty_owner_indices.get(di).unwrap();
+            let dentry = cur_owners[doi].*;
+            if dentry.file_idx == cfile and bit_and(dentry.flags, INC_OWNER_INHERENT_METHOD) != 0u8 {
+                matched_method = true;
+                break;
+            }
+        }
+        return null while not matched_method;
+        dirty_owner_indices.push(idx);
+        dirty_body_hashes.push(cur_owners[idx].body_hash.*);
+    }
+
+    DirtyPlan {
+        zero_changes: dirty_decls.is_empty(),
+        pub_only: pub_only,
+        dirty_decls: dirty_decls,
+        dirty_owner_indices: dirty_owner_indices,
+        dirty_body_hashes: dirty_body_hashes,
+    }
+}
+
+fn serialize_inc_bundle(bundle: *IncBundle) -> Vec<u8> {
+    var out = Vec<u8>.with_capacity(256usize + bundle.payload.len());
+    out.push(INC_MAGIC_0);
+    out.push(INC_MAGIC_1);
+    out.push(INC_MAGIC_2);
+    out.push(INC_MAGIC_3);
+    inc_push_u32(out.ref, INC_VERSION);
+    inc_push_d256(out.ref, bundle.upstream_key.*);
+    inc_push_d256(out.ref, bundle.project_key.*);
+    inc_push_d128(out.ref, bundle.header_digest.*);
+    inc_push_str(out.ref, bundle.entry_sym_name.as_str());
+    out.push(bundle.uses_capturing_rt.*.select(1u8, 0u8));
+    inc_push_u32(out.ref, bundle.first_local.*);
+    inc_push_u32(out.ref, bundle.owners.len().as(u32));
+    inc_push_u32(out.ref, bundle.instances.len().as(u32));
+    inc_push_u32(out.ref, bundle.extras.len().as(u32));
+    inc_push_u32(out.ref, bundle.payload.len().as(u32));
+
+    for i in 0usize..bundle.owners.len() {
+        let o = bundle.owners.get(i).unwrap();
+        inc_push_u32(out.ref, o.decl_id.raw_u32());
+        inc_push_u32(out.ref, o.file_idx);
+        out.push(o.flags);
+        inc_push_d128(out.ref, o.header_hash);
+        inc_push_d128(out.ref, o.body_hash);
+    }
+
+    for i in 0usize..bundle.instances.len() {
+        let inst = bundle.instances[i];
+        let pk = inst.physical_key.*;
+        inc_push_u32(out.ref, pk.decl.raw_u32());
+        inc_push_d128(out.ref, pk.erased_abi_args);
+        out.push(encode_env_abi(pk.env_abi_kind));
+        inc_push_d128(out.ref, pk.dispatch_hash);
+        inc_push_str(out.ref, inst.sym_name.as_str());
+        inc_push_d128(out.ref, inst.abi_sig_hash.*);
+        inc_push_d128(out.ref, inst.verified_hash.*);
+        inc_push_d128(out.ref, inst.owner_body_hash.*);
+        inc_push_d128(out.ref, inst.callee_sig_digest.*);
+        out.push(inst.flags.*);
+        inc_push_u32(out.ref, inst.max_frame_bound.*);
+        inc_push_u32(out.ref, inst.flprod_off.*);
+        inc_push_u32(out.ref, inst.flprod_len.*);
+    }
+
+    for i in 0usize..bundle.extras.len() {
+        let ex = bundle.extras.get(i).unwrap();
+        out.push(ex.kind);
+        inc_push_d128(out.ref, ex.atom_key_hash);
+        inc_push_u32(out.ref, ex.flprod_off);
+        inc_push_u32(out.ref, ex.flprod_len);
+    }
+
+    out.extend_from_slice(bundle.payload.as_slice());
+    let checksum = Digest128.fast_hash_bytes(out.as_slice());
+    inc_push_d128(out.ref, checksum);
+    out
+}
+
+fn deserialize_inc_bundle(raw: Slice<u8>) -> ?IncBundle {
+    return null while raw.len() < 128usize;
+    let body_end = raw.len() - 16usize;
+    let body = raw.slice(0usize, body_end)?;
+    let computed = Digest128.fast_hash_bytes(body).bytes;
+    for i in 0usize..16usize {
+        return null while computed[i].* != raw[body_end + i].*;
+    }
+
+    var cur = Cursor.new(body);
+    let m0 = inc_read_u8(cur.ref)?;
+    let m1 = inc_read_u8(cur.ref)?;
+    let m2 = inc_read_u8(cur.ref)?;
+    let m3 = inc_read_u8(cur.ref)?;
+    return null while m0 != INC_MAGIC_0 or m1 != INC_MAGIC_1 or m2 != INC_MAGIC_2 or m3 != INC_MAGIC_3;
+    return null while inc_read_u32(cur.ref)? != INC_VERSION;
+
+    let upstream_key = inc_read_d256(cur.ref)?;
+    let project_key = inc_read_d256(cur.ref)?;
+    let header_digest = inc_read_d128(cur.ref)?;
+    let entry_sym_name = inc_read_str(cur.ref)?;
+    let uses_capturing_rt = inc_read_u8(cur.ref)? != 0u8;
+    let first_local = inc_read_u32(cur.ref)?;
+    let n_owners = inc_read_u32(cur.ref)?.as(usize);
+    let n_instances = inc_read_u32(cur.ref)?.as(usize);
+    let n_extras = inc_read_u32(cur.ref)?.as(usize);
+    let payload_len = inc_read_u32(cur.ref)?.as(usize);
+
+    var owners = Vec<IncOwnerEntry>.with_capacity(n_owners);
+    for _ in 0usize..n_owners {
+        let decl_id = DeclId.new(inc_read_u32(cur.ref)?)?;
+        let file_idx = inc_read_u32(cur.ref)?;
+        let flags = inc_read_u8(cur.ref)?;
+        let header_hash = inc_read_d128(cur.ref)?;
+        let body_hash = inc_read_d128(cur.ref)?;
+        owners
+            .push(
+                IncOwnerEntry {
+                    decl_id: decl_id,
+                    file_idx: file_idx,
+                    flags: flags,
+                    header_hash: header_hash,
+                    body_hash: body_hash,
+                },
+            );
+    }
+
+    var instances = Vec<IncInstanceEntry>.with_capacity(n_instances);
+    for _ in 0usize..n_instances {
+        let decl = DeclId.new(inc_read_u32(cur.ref)?)?;
+        let erased_abi_args = inc_read_d128(cur.ref)?;
+        let env_abi_kind = decode_env_abi(inc_read_u8(cur.ref)?)?;
+        let dispatch_hash = inc_read_d128(cur.ref)?;
+        let sym_name = inc_read_str(cur.ref)?;
+        let abi_sig_hash = inc_read_d128(cur.ref)?;
+        let verified_hash = inc_read_d128(cur.ref)?;
+        let owner_body_hash = inc_read_d128(cur.ref)?;
+        let callee_sig_digest = inc_read_d128(cur.ref)?;
+        let flags = inc_read_u8(cur.ref)?;
+        let max_frame_bound = inc_read_u32(cur.ref)?;
+        let flprod_off = inc_read_u32(cur.ref)?;
+        let flprod_len = inc_read_u32(cur.ref)?;
+        return null while flprod_off.as(usize) > payload_len
+            or flprod_len.as(usize) > payload_len - flprod_off.as(usize);
+        instances
+            .push(
+                IncInstanceEntry {
+                    physical_key: PhysicalCodegenKey {
+                        decl: decl,
+                        erased_abi_args: erased_abi_args,
+                        env_abi_kind: env_abi_kind,
+                        dispatch_hash: dispatch_hash,
+                    },
+                    sym_name: sym_name,
+                    abi_sig_hash: abi_sig_hash,
+                    verified_hash: verified_hash,
+                    owner_body_hash: owner_body_hash,
+                    callee_sig_digest: callee_sig_digest,
+                    flags: flags,
+                    max_frame_bound: max_frame_bound,
+                    flprod_off: flprod_off,
+                    flprod_len: flprod_len,
+                },
+            );
+    }
+
+    var extras = Vec<IncExtraEntry>.with_capacity(n_extras);
+    for _ in 0usize..n_extras {
+        let kind = inc_read_u8(cur.ref)?;
+        let atom_key_hash = inc_read_d128(cur.ref)?;
+        let flprod_off = inc_read_u32(cur.ref)?;
+        let flprod_len = inc_read_u32(cur.ref)?;
+        return null while flprod_off.as(usize) > payload_len
+            or flprod_len.as(usize) > payload_len - flprod_off.as(usize);
+        extras
+            .push(
+                IncExtraEntry {
+                    kind: kind,
+                    atom_key_hash: atom_key_hash,
+                    flprod_off: flprod_off,
+                    flprod_len: flprod_len,
+                },
+            );
+    }
+
+    let payload_slice = cur.take(payload_len)! {
+        _ => return null,
+    }
+    return null while cur.remaining() != 0usize;
+    var payload = Vec<u8>.with_capacity(payload_len);
+    payload.extend_from_slice(payload_slice);
+
+    IncBundle {
+        upstream_key: upstream_key,
+        project_key: project_key,
+        header_digest: header_digest,
+        entry_sym_name: entry_sym_name,
+        uses_capturing_rt: uses_capturing_rt,
+        first_local: first_local,
+        owners: owners,
+        instances: instances,
+        extras: extras,
+        payload: payload,
+    }
+}
+
+fn load_inc_bundle(path: str) -> ?IncBundle {
+    return null while path.is_empty();
+    let raw = native_hotpatch.read_file_exact_bytes(path)?;
+    deserialize_inc_bundle(raw.as_slice())
+}
+
+fn persist_inc_bundle(path: str, bundle: *IncBundle) {
+    return while path.is_empty();
+    let encoded = serialize_inc_bundle(bundle);
+    let _ = native_pipeline_hydrate
+        .publish_file_atomic(path, encoded.as_slice(), false, .durability_fsync = false)! {
+        _ => return,
+    }
+}
+
+fn compute_callee_sig_digest(
+    unit: *IirUnit,
+    abi_by_key: *HashMap<PhysicalCodegenKey, Digest128>,
+) -> Digest128 {
+    var h = FastHasher128.new();
+    h.write_str("luna.flinc.callee-sigs.v1");
+    let abi = unit.abi_sig_hash.*.bytes;
+    h.write_bytes(abi.as_slice());
+    let ver = unit.verified_hash.*.bytes;
+    h.write_bytes(ver.as_slice());
+    h.write_u64(unit.callees.len().as(u64));
+    for i in 0usize..unit.callees.len() {
+        let pk = unit.callees.get(i).unwrap();
+        h.write_u32(pk.decl.raw_u32());
+        let ea = pk.erased_abi_args.bytes;
+        h.write_bytes(ea.as_slice());
+        h.write_u8(encode_env_abi(pk.env_abi_kind));
+        let dh = pk.dispatch_hash.bytes;
+        h.write_bytes(dh.as_slice());
+        let cabi = abi_by_key.get(pk).unwrap_or(Digest128.ZERO).bytes;
+        h.write_bytes(cabi.as_slice());
+    }
+    h.finish_128()
+}
+
+fn decode_bundle_products(
+    bundle: *IncBundle,
+    strings: *StringPool,
+    skip_keys: ?*HashSet<PhysicalCodegenKey>,
+) -> ?Vec<CguProduct> {
+    let payload = bundle.payload.as_slice();
+    var out = Vec<CguProduct>.with_capacity(bundle.instances.len() + bundle.extras.len() + 4usize);
+    for i in 0usize..bundle.instances.len() {
+        let inst = bundle.instances[i];
+        if skip_keys is skip? do {
+            continue while skip.contains(inst.physical_key.*);
+        }
+        let off = inst.flprod_off.*.as(usize);
+        let len = inst.flprod_len.*.as(usize);
+        let slice = payload.slice(off, off + len)?;
+        let prod = decode_flprod_full(slice, strings)! {
+            _ => return null,
+        }
+        out.push(prod);
+    }
+    for i in 0usize..bundle.extras.len() {
+        let ex = bundle.extras.get(i).unwrap();
+        let off = ex.flprod_off.as(usize);
+        let len = ex.flprod_len.as(usize);
+        let slice = payload.slice(off, off + len)?;
+        let prod = decode_flprod_full(slice, strings)! {
+            _ => return null,
+        }
+        out.push(prod);
+    }
+    out
+}
+
+fn hydrate_from_cached_bundle(
+    bundle: *IncBundle,
+    fc: *Fcu,
+    backend: BackendKind,
+    opts: SessionOptions,
+    output_path: str,
+    image_digest: ?*Digest128,
+) -> bool {
+    var products? = decode_bundle_products(bundle, fc.strings, null) else { return false; }
+    let entry_sym: ?SymId = if bundle.entry_sym_name.is_empty() {
+        null
+    } else {
+        fc.strings.intern(bundle.entry_sym_name.as_str())! {
+            _ => return false,
+        }
+    }
+    let x86_feats = native_attrs.x86_features_for(opts.target_cpu);
+    let _pulled = native_rt
+        .pull_required_rt_cgus(fc, products.ref, entry_sym, bundle.uses_capturing_rt.*, x86_feats.avx2)! {
+        _ => return false,
+    }
+    native_pipeline_hydrate
+        .hydrate_and_publish_elf64(
+            fc,
+            products.ref,
+            backend,
+            opts,
+            output_path,
+            .image_digest = image_digest,
+        )! {
+        _ => return false,
+    }
+    true
+}
+
+fn try_exact_bundle_hydrate(
+    proj: *Project,
+    cmd: DriverCommand,
+    req: SemanticRequest,
+    opts: SessionOptions,
+    fc: *Fcu,
+    image_digest: ?*Digest128,
+    .prof: ?*timings.PhaseTimings = null,
+) -> bool {
+    return false while not is_inc_eligible_build(cmd, req, opts, proj);
+    let backend = native_pipeline.active_backend(cmd, opts);
+    return false while backend != .tpde and backend != .max_opt;
+    let bpath? = inc_bundle_path(req.cache_dir, proj, backend, opts, req) else { return false; }
+    let bundle? = load_inc_bundle(bpath.as_str()) else { return false; }
+    return false while bundle.project_key != proj.key.* or bundle.upstream_key != proj.upstream_key.*;
+    let output = native_build.destination(req, "")! {
+        _ => return false,
+    }
+    let t_hyd = timings.mark_opt(prof);
+    let ok = hydrate_from_cached_bundle(bundle.ref, fc, backend, opts, output.as_str(), image_digest);
+    timings.add_hydrate_us(prof, t_hyd);
+    ok
+}
+
+fn unit_has_dyn_dispatch(unit: *IirUnit) -> bool {
+    let ops = unit.ops_slice();
+    for i in 0usize..ops.len() {
+        return true while ops[i].* == luna_iir.RawIirOp.dyn_cast;
+    }
+    false
+}
+
+fn persist_full_session_bundle(
+    fc: *Fcu,
+    proj: *Project,
+    session: *native_pipeline_lower.LoweredSession,
+    products: *Vec<CguProduct>,
+    entry_sym: ?SymId,
+    inc_ctx: *IncrementalContext,
+) {
+    return while inc_ctx.bundle_path.is_empty();
+    let n_low = session.lowered.len();
+    let n_synth = session.synth_helpers.len();
+    return while products.len() < n_low + n_synth;
+
+    var abi_by_key = HashMap<PhysicalCodegenKey, Digest128>.with_capacity(session.units.len());
+    for i in 0usize..session.units.len() {
+        let u = session.units[i];
+        let _ = abi_by_key.insert(u.physical_key.*, u.abi_sig_hash.*);
+    }
+
+    var body_by_decl = HashMap<DeclId, Digest128>.with_capacity(inc_ctx.owners.len());
+    for i in 0usize..inc_ctx.owners.len() {
+        let o = inc_ctx.owners.get(i).unwrap();
+        let _ = body_by_decl.insert(o.decl_id, o.body_hash);
+    }
+
+    var payload = Vec<u8>.new();
+    var instances = Vec<IncInstanceEntry>.with_capacity(n_low);
+    for i in 0usize..n_low {
+        let item = session.lowered[i];
+        let u = session.units[item.unit_idx.*];
+        let prod = products.get_ref(i).unwrap();
+        let encoded = encode_flprod(prod, fc.strings)! {
+            _ => return,
+        }
+        let off = payload.len();
+        return while off > u32.MAX.as(usize) or encoded.len() > u32.MAX.as(usize);
+        payload.extend_from_slice(encoded.as_slice());
+
+        var flags = 0u8;
+        if item.takes_ctx.* {
+            flags = bit_or(flags, INC_INST_TAKES_CTX);
+        }
+        if u.behavior.has_capturing_effect.* {
+            flags = bit_or(flags, INC_INST_USES_CAPTURING);
+        }
+        if item.atom_key.*.role matches .domain_entry(_) {
+            flags = bit_or(flags, INC_INST_IS_ENTRY);
+        }
+        if u.link_attrs.is_test.* {
+            flags = bit_or(flags, INC_INST_IS_TEST);
+        }
+        if item.was_inlined.* {
+            flags = bit_or(flags, INC_INST_WAS_INLINED);
+        }
+        if item.return_abi_specialized.* {
+            flags = bit_or(flags, INC_INST_RETURN_ABI_SPEC);
+        }
+        var max_frame = 0u32;
+        if item.plan.max_frame_bytes.* is bound? do {
+            flags = bit_or(flags, INC_INST_HAS_MAX_FRAME);
+            max_frame = bound;
+        }
+        if unit_has_dyn_dispatch(u) {
+            flags = bit_or(flags, INC_INST_HAS_DYN_DISPATCH);
+        }
+
+        let sym_str = fc.strings.get(item.sym.*).unwrap_or("");
+        let owner_bh = body_by_decl.get(u.physical_key.decl.*).unwrap_or(Digest128.ZERO);
+        let callee_sig = compute_callee_sig_digest(u, abi_by_key.ref);
+        instances
+            .push(
+                IncInstanceEntry {
+                    physical_key: u.physical_key.*,
+                    sym_name: String.from_str(sym_str),
+                    abi_sig_hash: u.abi_sig_hash.*,
+                    verified_hash: u.verified_hash.*,
+                    owner_body_hash: owner_bh,
+                    callee_sig_digest: callee_sig,
+                    flags: flags,
+                    max_frame_bound: max_frame,
+                    flprod_off: off.as(u32),
+                    flprod_len: encoded.len().as(u32),
+                },
+            );
+    }
+
+    var extras = Vec<IncExtraEntry>.new();
+    for i in n_low..products.len() {
+        let prod = products.get_ref(i).unwrap();
+        let kind_opt: ?u8 = if i < n_low + n_synth {
+            INC_EXTRA_SYNTH
+        } else if prod.header.key.*.kind == AtomKind.data_unit {
+            INC_EXTRA_RODATA
+        } else {
+            -- Pulled `flurry_rt` CGUs are always demand-pulled fresh at hydration time.
+            null
+        }
+        let kind? = kind_opt else { continue; }
+        let encoded = encode_flprod(prod, fc.strings)! {
+            _ => return,
+        }
+        let off = payload.len();
+        return while off > u32.MAX.as(usize) or encoded.len() > u32.MAX.as(usize);
+        payload.extend_from_slice(encoded.as_slice());
+        extras
+            .push(
+                IncExtraEntry {
+                    kind: kind,
+                    atom_key_hash: hash_atom_key(prod.header.key.*),
+                    flprod_off: off.as(u32),
+                    flprod_len: encoded.len().as(u32),
+                },
+            );
+    }
+
+    let entry_name = if entry_sym is es? do {
+        String.from_str(fc.strings.get(es).unwrap_or(""))
+    } else {
+        String.new()
+    }
+    var owners_copy = Vec<IncOwnerEntry>.with_capacity(inc_ctx.owners.len());
+    owners_copy.extend_from_slice(inc_ctx.owners.as_slice());
+    let bundle = IncBundle {
+        upstream_key: proj.upstream_key.*,
+        project_key: proj.key.*,
+        header_digest: inc_ctx.header_digest.*,
+        entry_sym_name: entry_name,
+        uses_capturing_rt: session.uses_capturing_rt.*,
+        first_local: fc.decls.first_local(),
+        owners: owners_copy,
+        instances: instances,
+        extras: extras,
+        payload: payload,
+    }
+    persist_inc_bundle(inc_ctx.bundle_path.as_str(), bundle.ref);
+}
+
+fn persist_spliced_bundle(
+    fc: *Fcu,
+    proj: *Project,
+    old_bundle: *IncBundle,
+    bundle_path: str,
+    header_digest: Digest128,
+    cur_owners: Slice<IncOwnerEntry>,
+    replaced_keys: *HashSet<PhysicalCodegenKey>,
+    dirty_units: Slice<IirUnit>,
+    dirty_products: *Vec<CguProduct>,
+    dirty_syms: Slice<SymId>,
+    dirty_takes_ctx: Slice<bool>,
+    dirty_max_frames: Slice<?u32>,
+    new_rodata: *Vec<CguProduct>,
+) {
+    return while bundle_path.is_empty();
+    let old_payload = old_bundle.payload.as_slice();
+    var payload = Vec<u8>.with_capacity(old_payload.len() + 4096usize);
+    var instances = Vec<IncInstanceEntry>.with_capacity(old_bundle.instances.len() + dirty_units.len());
+
+    var abi_by_key =
+        HashMap<PhysicalCodegenKey, Digest128>
+            .with_capacity(old_bundle.instances.len() + dirty_units.len());
+    for i in 0usize..old_bundle.instances.len() {
+        let inst = old_bundle.instances[i];
+        let _ = abi_by_key.insert(inst.physical_key.*, inst.abi_sig_hash.*);
+    }
+    for i in 0usize..dirty_units.len() {
+        let u = dirty_units[i];
+        let _ = abi_by_key.insert(u.physical_key.*, u.abi_sig_hash.*);
+    }
+
+    var body_by_decl = HashMap<DeclId, Digest128>.with_capacity(cur_owners.len());
+    for i in 0usize..cur_owners.len() {
+        let o = cur_owners[i].*;
+        let _ = body_by_decl.insert(o.decl_id, o.body_hash);
+    }
+
+    -- Keep all unchanged cached instances verbatim (raw byte copy, zero re-encode!).
+    for i in 0usize..old_bundle.instances.len() {
+        let inst = old_bundle.instances[i];
+        continue while replaced_keys.contains(inst.physical_key.*);
+        let old_off = inst.flprod_off.*.as(usize);
+        let len = inst.flprod_len.*.as(usize);
+        let raw? = old_payload.slice(old_off, old_off + len) else { return; }
+        let new_off = payload.len();
+        return while new_off > u32.MAX.as(usize);
+        payload.extend_from_slice(raw);
+        instances
+            .push(
+                IncInstanceEntry {
+                    physical_key: inst.physical_key.*,
+                    sym_name: String.from_str(inst.sym_name.as_str()),
+                    abi_sig_hash: inst.abi_sig_hash.*,
+                    verified_hash: inst.verified_hash.*,
+                    owner_body_hash: inst.owner_body_hash.*,
+                    callee_sig_digest: inst.callee_sig_digest.*,
+                    flags: inst.flags.*,
+                    max_frame_bound: inst.max_frame_bound.*,
+                    flprod_off: new_off.as(u32),
+                    flprod_len: len.as(u32),
+                },
+            );
+    }
+
+    -- Append freshly compiled dirty & brand-new instances.
+    for i in 0usize..dirty_units.len() {
+        let u = dirty_units[i];
+        let prod = dirty_products.get_ref(i).unwrap();
+        let encoded = encode_flprod(prod, fc.strings)! {
+            _ => return,
+        }
+        let off = payload.len();
+        return while off > u32.MAX.as(usize) or encoded.len() > u32.MAX.as(usize);
+        payload.extend_from_slice(encoded.as_slice());
+
+        var flags = 0u8;
+        if dirty_takes_ctx[i].* {
+            flags = bit_or(flags, INC_INST_TAKES_CTX);
+        }
+        if u.behavior.has_capturing_effect.* {
+            flags = bit_or(flags, INC_INST_USES_CAPTURING);
+        }
+        if prod.header.key.*.role matches .domain_entry(_) {
+            flags = bit_or(flags, INC_INST_IS_ENTRY);
+        }
+        if u.link_attrs.is_test.* {
+            flags = bit_or(flags, INC_INST_IS_TEST);
+        }
+        var max_frame = 0u32;
+        if dirty_max_frames[i].* is bound? do {
+            flags = bit_or(flags, INC_INST_HAS_MAX_FRAME);
+            max_frame = bound;
+        }
+        if unit_has_dyn_dispatch(u) {
+            flags = bit_or(flags, INC_INST_HAS_DYN_DISPATCH);
+        }
+        let sym_str = fc.strings.get(dirty_syms[i].*).unwrap_or("");
+        let owner_bh = body_by_decl.get(u.physical_key.decl.*).unwrap_or(Digest128.ZERO);
+        let callee_sig = compute_callee_sig_digest(u, abi_by_key.ref);
+        instances
+            .push(
+                IncInstanceEntry {
+                    physical_key: u.physical_key.*,
+                    sym_name: String.from_str(sym_str),
+                    abi_sig_hash: u.abi_sig_hash.*,
+                    verified_hash: u.verified_hash.*,
+                    owner_body_hash: owner_bh,
+                    callee_sig_digest: callee_sig,
+                    flags: flags,
+                    max_frame_bound: max_frame,
+                    flprod_off: off.as(u32),
+                    flprod_len: encoded.len().as(u32),
+                },
+            );
+    }
+
+    var extras = Vec<IncExtraEntry>.with_capacity(old_bundle.extras.len() + new_rodata.len());
+    var seen_extras = HashSet<Digest128>.with_capacity(old_bundle.extras.len() + new_rodata.len());
+    for i in 0usize..old_bundle.extras.len() {
+        let ex = old_bundle.extras.get(i).unwrap();
+        let old_off = ex.flprod_off.as(usize);
+        let len = ex.flprod_len.as(usize);
+        let raw? = old_payload.slice(old_off, old_off + len) else { return; }
+        let new_off = payload.len();
+        return while new_off > u32.MAX.as(usize);
+        payload.extend_from_slice(raw);
+        let _ = seen_extras.insert(ex.atom_key_hash);
+        extras
+            .push(
+                IncExtraEntry {
+                    kind: ex.kind,
+                    atom_key_hash: ex.atom_key_hash,
+                    flprod_off: new_off.as(u32),
+                    flprod_len: len.as(u32),
+                },
+            );
+    }
+    for i in 0usize..new_rodata.len() {
+        let prod = new_rodata.get_ref(i).unwrap();
+        let kh = hash_atom_key(prod.header.key.*);
+        continue while seen_extras.contains(kh);
+        let encoded = encode_flprod(prod, fc.strings)! {
+            _ => return,
+        }
+        let off = payload.len();
+        return while off > u32.MAX.as(usize) or encoded.len() > u32.MAX.as(usize);
+        payload.extend_from_slice(encoded.as_slice());
+        let _ = seen_extras.insert(kh);
+        extras
+            .push(
+                IncExtraEntry {
+                    kind: INC_EXTRA_RODATA,
+                    atom_key_hash: kh,
+                    flprod_off: off.as(u32),
+                    flprod_len: encoded.len().as(u32),
+                },
+            );
+    }
+
+    var owners_copy = Vec<IncOwnerEntry>.with_capacity(cur_owners.len());
+    owners_copy.extend_from_slice(cur_owners);
+    let updated = IncBundle {
+        upstream_key: proj.upstream_key.*,
+        project_key: proj.key.*,
+        header_digest: header_digest,
+        entry_sym_name: String.from_str(old_bundle.entry_sym_name.as_str()),
+        uses_capturing_rt: old_bundle.uses_capturing_rt.*,
+        first_local: fc.decls.first_local(),
+        owners: owners_copy,
+        instances: instances,
+        extras: extras,
+        payload: payload,
+    }
+    persist_inc_bundle(bundle_path, updated.ref);
 }
 
 test native_entries_require_a_matching_key_and_intact_payload {

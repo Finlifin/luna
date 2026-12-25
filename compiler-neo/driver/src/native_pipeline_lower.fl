@@ -76,10 +76,10 @@ use native_lower.{
 use native_pipeline_hydrate.is_text_section_kind;
 use native_rodata.RodataTable;
 use native_rt.{SymSet, finalize_user_product_pre_seal}
-use requests.{BackendKind, DriverErr, SessionOptions}
 use parallel_kit.{Control, Task, TaskGroup, ThreadPool}
-use std.sync.Send;
+use requests.{BackendKind, DriverErr, SessionOptions}
 use std.prelude.*;
+use std.sync.Send;
 
 struct ReadyUnit {
     sym: SymId,
@@ -117,8 +117,14 @@ struct FlowJob {
 unsafe impl Send for FlowJob {}
 
 fn lower_ready(
-    fc: *Fcu, u: *IirUnit, syms: *UnitSymTable, info: *luna_iir.CodegenInfo,
-    ready: *ReadyUnit, world: *PoolLayoutWorld, rodata: *RodataTable, synth: *EffectSynthContext,
+    fc: *Fcu,
+    u: *IirUnit,
+    syms: *UnitSymTable,
+    info: *luna_iir.CodegenInfo,
+    ready: *ReadyUnit,
+    world: *PoolLayoutWorld,
+    rodata: *RodataTable,
+    synth: *EffectSynthContext,
 ) -> !DriverErr native_lower.StructuredLowerOutput {
     var summary: ?FnVerificationSummary = null;
     var words = Vec<u32>.new();
@@ -129,7 +135,16 @@ fn lower_ready(
         }
     }
     lower_unit_structured(
-        fc, u, syms, info, ready.sym.*, summary, words.as_slice(), world, rodata, ready.entry.*,
+        fc,
+        u,
+        syms,
+        info,
+        ready.sym.*,
+        summary,
+        words.as_slice(),
+        world,
+        rodata,
+        ready.entry.*,
         .effect_synth = synth,
     )
 }
@@ -141,11 +156,22 @@ impl Task for FlowJob {
         var synth = EffectSynthContext.new();
         synth.frozen = true;
         let output = lower_ready(
-            batch.fc.*, batch.units.*[i], batch.syms.*, batch.info.*, batch.ready.*[i],
-            batch.worlds[worker], batch.rodata.*, synth.ref,
-        )! { _ => return Control.proceed, }
+            batch.fc.*,
+            batch.units.*[i],
+            batch.syms.*,
+            batch.info.*,
+            batch.ready.*[i],
+            batch.worlds[worker],
+            batch.rodata.*,
+            synth.ref,
+        )! {
+            _ => return Control.proceed,
+        }
         return Control.proceed while synth.retry;
-        batch.results.*[i].* = LowerResult {
+        batch
+            .results
+            .*[i]
+            .* = LowerResult {
             low: output,
             uses_effect_rt: synth.uses_effect_rt,
             uses_capturing_rt: synth.uses_capturing_rt,
@@ -155,7 +181,9 @@ impl Task for FlowJob {
 }
 
 fn dispatch_flow(batch: *FlowBatch, workers: usize) -> !DriverErr void {
-    var pool = ThreadPool<FlowJob>.new(workers)! { _ => return, }
+    var pool = ThreadPool<FlowJob>.new(workers)! {
+        _ => return,
+    }
     var tasks = TaskGroup<FlowJob>.new();
     var weights = Vec<u32>.with_capacity(batch.units.*.len());
     for i in 0usize..batch.units.*.len() {
@@ -168,15 +196,28 @@ fn dispatch_flow(batch: *FlowBatch, workers: usize) -> !DriverErr void {
 }
 
 fn lower_batch(
-    fc: *Fcu, units: Slice<IirUnit>, plans: Slice<ReadyUnit>, syms: *UnitSymTable,
-    info: *luna_iir.CodegenInfo, rodata: *RodataTable, ptr_bytes: u32, workers: usize,
+    fc: *Fcu,
+    units: Slice<IirUnit>,
+    plans: Slice<ReadyUnit>,
+    syms: *UnitSymTable,
+    info: *luna_iir.CodegenInfo,
+    rodata: *RodataTable,
+    ptr_bytes: u32,
+    workers: usize,
     results: *Vec<?LowerResult>,
 ) -> !DriverErr void {
-    for _ in 0usize..units.len() { results.push(null); }
+    for _ in 0usize..units.len() {
+        results.push(null);
+    }
     if workers > 1usize {
         var batch = FlowBatch {
-            fc: fc, units: units, ready: plans, syms: syms,
-            info: info, rodata: rodata, worlds: Vec<PoolLayoutWorld>.new(),
+            fc: fc,
+            units: units,
+            ready: plans,
+            syms: syms,
+            info: info,
+            rodata: rodata,
+            worlds: Vec<PoolLayoutWorld>.new(),
             results: results,
         }
         for _ in 0usize..workers {
@@ -215,6 +256,9 @@ struct LoweredFlowUnit {
     import_syms: Vec<SymId>,
     call_facts: LoweredCallFacts,
     dep_summary_hashes: Vec<Digest128>,
+    takes_ctx: bool = false,
+    was_inlined: bool = false,
+    return_abi_specialized: bool = false,
 }
 
 struct LoweredSession {
@@ -354,10 +398,16 @@ fn build_track_pass_dag(fc: *Fcu, backend: BackendKind) -> !DriverErr PassDag {
                     d_spl.as_slice(),
                 )!;
             let d_vec = [p_vec];
-            let p_returns = add_dag_stage(
-                dag.ref, fc, "flow_private_returns", "luna.pass.flow_private_returns.v1",
-                StageKind.flow, StageKind.flow, d_vec.as_slice(),
-            )!;
+            let p_returns =
+                add_dag_stage(
+                    dag.ref,
+                    fc,
+                    "flow_private_returns",
+                    "luna.pass.flow_private_returns.v1",
+                    StageKind.flow,
+                    StageKind.flow,
+                    d_vec.as_slice(),
+                )!;
             let d_returns = [p_returns];
             let p_isel =
                 add_dag_stage(
@@ -425,10 +475,17 @@ fn build_track_pass_dag(fc: *Fcu, backend: BackendKind) -> !DriverErr PassDag {
 }
 
 fn fold_byte_predicate(
-    fc: *Fcu, unit: *IirUnit, graph: *FlowGraph, imports: *Vec<SymId>, data: *RodataTable,
+    fc: *Fcu,
+    unit: *IirUnit,
+    graph: *FlowGraph,
+    imports: *Vec<SymId>,
+    data: *RodataTable,
     features: PipelineIsaMask,
 ) -> !DriverErr void {
-    let (lo, hi, table)? = native_finite.byte_predicate(unit, graph, imports.as_slice(), data) else { return; }
+    let (lo, hi, table)? = native_finite.byte_predicate(unit, graph, imports.as_slice(), data) else {
+        return;
+    }
+
     -- Prefer one range check for a contiguous interval. Sparse sets
     -- confined to one word use a bounded bit index. Larger sets share
     -- an immutable table with an explicitly masked address.
@@ -440,6 +497,7 @@ fn fold_byte_predicate(
         }
     }
     let base_byte = if hi < 64u64 { 0u64 } else { lo }
+
     -- Without a free shift-count register the baseline sequence may
     -- need a callee-save spill just to put the index in CL.
     let compact = features.bmi2 and hi - base_byte < 64u64;
@@ -468,7 +526,9 @@ fn fold_byte_predicate(
         let span = b.ref.c64(root, hi - lo);
         b.ref.cmp(root, .ule, delta, span)
     } else if compact {
-        let delta = if base_byte == 0u64 { byte } else {
+        let delta = if base_byte == 0u64 {
+            byte
+        } else {
             let low = b.ref.c64(root, base_byte);
             b.ref.bin64(root, .int_sub, byte, low)
         }
@@ -478,28 +538,60 @@ fn fold_byte_predicate(
         let shift = b.ref.bin64(root, .bit_and, delta, mask);
         let word = b.ref.c64(root, bits);
         let none = Slice<StateChainId>.empty();
-        let (_, hit) = b.ref.emit_pkt(
-            root, .bit_index, FlowNodeFlags.PURE_PACKET, b.ty_bool,
-            [word, shift].as_slice(), none, [b.ty_bool].as_slice(), none, Slice<u32>.empty(),
-        );
-        let (_, valid) = b.ref.emit_pkt(
-            root, .bool_logic, FlowNodeFlags.PURE_PACKET, b.ty_bool,
-            [inside, hit].as_slice(), none, [b.ty_bool].as_slice(), none, [1u32].as_slice(),
-        );
+        let (_, hit) =
+            b
+                .ref
+                .emit_pkt(
+                    root,
+                    .bit_index,
+                    FlowNodeFlags.PURE_PACKET,
+                    b.ty_bool,
+                    [word, shift].as_slice(),
+                    none,
+                    [b.ty_bool].as_slice(),
+                    none,
+                    Slice<u32>.empty(),
+                );
+        let (_, valid) =
+            b
+                .ref
+                .emit_pkt(
+                    root,
+                    .bool_logic,
+                    FlowNodeFlags.PURE_PACKET,
+                    b.ty_bool,
+                    [inside, hit].as_slice(),
+                    none,
+                    [b.ty_bool].as_slice(),
+                    none,
+                    [1u32].as_slice(),
+                );
         valid
     } else {
         let base = b.ref.emit_inline(root, .const_addr, b.ty_u64, index.as(u64));
         let addr = b.ref.bin64(root, .int_add, base, byte);
         let none = Slice<StateChainId>.empty();
-        let (_, hit) = b.ref.emit_pkt(
-            root, .mem_load, FlowNodeFlags.PURE_PACKET, b.ty_bool,
-            [addr].as_slice(), none, [b.ty_bool].as_slice(), none, [0u32, 1u32].as_slice(),
-        );
+        let (_, hit) =
+            b
+                .ref
+                .emit_pkt(
+                    root,
+                    .mem_load,
+                    FlowNodeFlags.PURE_PACKET,
+                    b.ty_bool,
+                    [addr].as_slice(),
+                    none,
+                    [b.ty_bool].as_slice(),
+                    none,
+                    [0u32, 1u32].as_slice(),
+                );
         hit
     }
     var row = b.ref.graph.region_row(root).unwrap();
     row.results = b.ref.graph.push_extra_words([result.raw_u32()].as_slice());
-    b.ref.graph.try_update_region_row(root, row)! { _ => return error DriverErr.CompilationFailed, }
+    b.ref.graph.try_update_region_row(root, row)! {
+        _ => return error DriverErr.CompilationFailed,
+    }
     b.ref.ret(root, result);
     let lowered = b.finish()!;
     graph.* = lowered.graph;
@@ -508,7 +600,10 @@ fn fold_byte_predicate(
 -- Import tables also contain addresses and constants. Only count
 -- surviving direct calls. Multiple sites remain distinct until pricing.
 fn collect_call_sites(
-    graph: *FlowGraph, caller: usize, imports: Slice<SymId>, sites: *Vec<Tuple<u32, SymId>>,
+    graph: *FlowGraph,
+    caller: usize,
+    imports: Slice<SymId>,
+    sites: *Vec<Tuple<u32, SymId>>,
 ) {
     for i in 0usize..graph.node_count() {
         let id = FlowNodeId.from_index(i).unwrap();
@@ -528,7 +623,9 @@ fn order_inline_sites(
     frequencies: *Vec<u32>,
 ) -> !DriverErr luna_hydrate.SccDecomposition {
     var edges = Vec<Tuple<u32, u32>>.with_capacity(sites.len());
-    for _ in 0usize..count { frequencies.push(0u32); }
+    for _ in 0usize..count {
+        frequencies.push(0u32);
+    }
     for i in 0usize..sites.len() {
         let (from, sym) = sites[i].*;
         let dest? = positions.get(sym) else { continue; }
@@ -539,7 +636,9 @@ fn order_inline_sites(
     let calls = luna_hydrate.CallGraphCsr.from_edge_pairs(count, edges.as_slice())! {
         _ => return error DriverErr.CompilationFailed,
     }
-    luna_hydrate.compute_tarjan_scc(calls.ref)! { _ => error DriverErr.CompilationFailed, }
+    luna_hydrate.compute_tarjan_scc(calls.ref)! {
+        _ => error DriverErr.CompilationFailed,
+    }
 }
 
 test inline_order_visits_callees_before_recursive_components {
@@ -583,10 +682,12 @@ where
     requires separated(flows, summaries),
 {
     let flow_features = FlowIsaMask { bits: features.bits() }
+
     -- Index by physical symbol, retaining the original first-match order.
     -- Only revisit callers whose imports changed in the preceding round.
     var positions = std.collections.HashMap<SymId, usize>.with_capacity(unit_syms.len());
     var changed_at = Vec<u32>.with_capacity(unit_syms.len());
+
     -- Node IDs are append-only. Newly cloned calls have never been
     -- evaluated against the imported callee, even if it did not change.
     var scanned = Vec<usize>.with_capacity(unit_syms.len());
@@ -598,6 +699,7 @@ where
         changed_at.push(0u32);
         scanned.push(0usize);
     }
+
     -- Process callees before callers in every round without changing the
     -- physical unit order. Do not expand edges within a recursive SCC.
     var uses = Vec<u32>.with_capacity(metas.len());
@@ -606,6 +708,7 @@ where
         metas[i].component.* = schedule.node_to_scc[i].*;
         metas[i].direct_calls.* = uses[i].*;
     }
+
     -- Prefer optimized leaves before exposing nested calls in the caller.
     -- Switching eligibility invalidates every cached rejection once.
     -- Leave a final opportunity for wrappers even when leaf inlining
@@ -636,11 +739,15 @@ where
             let u = units[m.unit_idx.*];
             var pending = Vec<SymId>.new();
             var deps = Vec<Digest128>.new();
-            let previous_end = if round == wrapper_start { 0usize } else { scanned.get(i).unwrap() };
+            let previous_end = if round == wrapper_start { 0usize } else { scanned.get(i).unwrap() }
             scanned.set(i, caller_flow.node_count());
-            let seed = if changed_at.get(i).unwrap() == 0u32 and m.plan.profile.*.unwrap_or(.debug) == .max_opt {
+            let seed = if
+                changed_at.get(i).unwrap() == 0u32 and m.plan.profile.*.unwrap_or(.debug) == .max_opt
+            {
                 native_inline.snapshot_wrapper(caller_flow.ref, summaries[i])
-            } else { null }
+            } else {
+                null
+            }
             let round_res = run_cross_cgu_inlining_round(
                 fc.pool,
                 caller_flow.ref,
@@ -751,9 +858,15 @@ where
     var layout_world = PoolLayoutWorld.new(fc.pool, .pointer_bytes = ptr_bytes);
     populate_layout_world(layout_world.ref, info.ref);
 
-    let rodata = RodataTable.collect_from_units(
-        fc, units.as_slice(), info.ref, layout_world.ref, .tag_tables = backend == .max_opt,
-    )!;
+    let rodata =
+        RodataTable
+            .collect_from_units(
+                fc,
+                units.as_slice(),
+                info.ref,
+                layout_world.ref,
+                .tag_tables = backend == .max_opt,
+            )!;
     timings.add_iir_us(prof, t_iir);
     timings.set_units(prof, units.len());
 
@@ -856,44 +969,86 @@ where
         -- the original first-use order for effect specialization.
         continue while atom_set.len() == before;
         let physical = plans.len();
-        if backend == .max_opt and opts.opt_level >= 3u8 and not is_entry_or_test
-            and aug_hash == default_aug_hash and calling_conv_for(u) == .flurry_fast
-            and resolved_attrs.inline_hint != .never and resolved_attrs.inline_hint != .cold
+        if
+            backend == .max_opt
+                and opts.opt_level >= 3u8
+                and not is_entry_or_test
+                and aug_hash == default_aug_hash
+                and calling_conv_for(u) == .flurry_fast
+                and resolved_attrs.inline_hint != .never
+                and resolved_attrs.inline_hint != .cold
         {
             if native_lower.direct_operation(u) is key? do {
-                effect_synth.candidates.push(native_lower.DirectCandidate {
-                    index: physical, symbol: sym, key: key,
-                    local_requests_only: native_lower.local_requests_only(fc.pool, u, unit_syms_tbl.ref),
-                });
+                effect_synth
+                    .candidates
+                    .push(
+                        native_lower.DirectCandidate {
+                            index: physical,
+                            symbol: sym,
+                            key: key,
+                            local_requests_only: native_lower
+                                .local_requests_only(fc.pool, u, unit_syms_tbl.ref),
+                        },
+                    );
             }
         }
+
         -- Only unambiguous, non-interposable internal definitions
         -- whose physical signature omits the hidden task pointer can
         -- be called without first publishing the enclosing evidence.
-        if backend == .max_opt and opts.opt_level >= 3u8 and not is_entry_or_test
-            and aug_hash == default_aug_hash and calling_conv_for(u) == .flurry_fast
-            and not u.link_attrs.is_weak.* and not u.link_attrs.export_c.* and not u.link_attrs.no_mangle.*
-            and not u.link_attrs.is_variadic.* and not plan.is_naked and plan.multiversion.is_empty()
+        if
+            backend == .max_opt
+                and opts.opt_level >= 3u8
+                and not is_entry_or_test
+                and aug_hash == default_aug_hash
+                and calling_conv_for(u) == .flurry_fast
+                and not u.link_attrs.is_weak.*
+                and not u.link_attrs.export_c.*
+                and not u.link_attrs.no_mangle.*
+                and not u.link_attrs.is_variadic.*
+                and not plan.is_naked
+                and plan.multiversion.is_empty()
         {
             if unit_syms_tbl.ref.lookup_key_index(u.physical_key.*) is idx? do {
-                if not unit_syms_tbl.takes_ctx.get(idx).unwrap_or(true) and unit_syms_tbl.syms.get(idx) == sym {
+                if
+                    not unit_syms_tbl.takes_ctx.get(idx).unwrap_or(true)
+                        and unit_syms_tbl.syms.get(idx) == sym
+                {
                     effect_synth.closed.insert(sym);
                 }
             }
         }
-        plans.push(ReadyUnit {
-            sym: sym, atom_id: atom_id, atom_key: atom_key,
-            plan: plan, inline_hint: resolved_attrs.inline_hint, entry: is_entry_or_test,
-        });
-        if physical != i { std.panic.assert(units.swap(physical, i)); }
+        plans
+            .push(
+                ReadyUnit {
+                    sym: sym,
+                    atom_id: atom_id,
+                    atom_key: atom_key,
+                    plan: plan,
+                    inline_hint: resolved_attrs.inline_hint,
+                    entry: is_entry_or_test,
+                },
+            );
+        if physical != i {
+            std.panic.assert(units.swap(physical, i));
+        }
     }
     units.truncate(plans.len());
 
     let workers = requests.effective_workers(opts.jobs)!.min(1usize + units.len() / 16usize);
     var results = Vec<?LowerResult>.with_capacity(units.len());
     lower_batch(
-        fc, units.as_slice(), plans.as_slice(), unit_syms_tbl.ref, info.ref, rodata.ref, ptr_bytes, workers, results.ref,
+        fc,
+        units.as_slice(),
+        plans.as_slice(),
+        unit_syms_tbl.ref,
+        info.ref,
+        rodata.ref,
+        ptr_bytes,
+        workers,
+        results.ref,
     )!;
+
     -- Consume in original order. Rerun symbol misses, synthesized helpers
     -- and failures with the coordinator's interner and diagnostic sink.
     plans.reverse();
@@ -906,7 +1061,14 @@ where
             done.low
         } else {
             lower_ready(
-                fc, u, unit_syms_tbl.ref, info.ref, ready.ref, layout_world.ref, rodata.ref, effect_synth.ref,
+                fc,
+                u,
+                unit_syms_tbl.ref,
+                info.ref,
+                ready.ref,
+                layout_world.ref,
+                rodata.ref,
+                effect_synth.ref,
             )! {
                 e => {
                     let dmsg = std.fmt.format("lower_unit_structured failed: {}", e'tag_name);
@@ -970,20 +1132,22 @@ where
         }
         let _admitted_rules = prepare_phase1_rule_pool(req_features, .fc = fc, .decl = rule_decl)!;
         var early = Vec<native_inline.EarlyBody>.new();
-        let (index, changed_at) = run_inlining_rounds(
-            fc,
-            ptr_bytes,
-            rodata.ref,
-            units.as_slice(),
-            metas.ref,
-            flows.ref,
-            unit_syms.as_slice(),
-            sites.as_slice(),
-            summaries.ref,
-            early.ref,
-            req_features,
-        )!;
+        let (index, changed_at) =
+            run_inlining_rounds(
+                fc,
+                ptr_bytes,
+                rodata.ref,
+                units.as_slice(),
+                metas.ref,
+                flows.ref,
+                unit_syms.as_slice(),
+                sites.as_slice(),
+                summaries.ref,
+                early.ref,
+                req_features,
+            )!;
         var positions = index;
+
         -- Visit calls in handler thunks and bound versions while
         -- every ordinary callee graph and its final summary are still available.
         -- Runtime helpers are synthesized later and never enter this pass.
@@ -994,6 +1158,7 @@ where
         var arm_positions = std.collections.HashMap<SymId, usize>.new();
         var independent = std.collections.HashMap<SymId, bool>.new();
         var next_bound = 0usize;
+
         -- Finish the original arms first. An inlined callee can remove
         -- the last opaque call, making the hidden context unobservable.
         while not pending.is_empty() or next_bound < effect_synth.bound_calls.len() {
@@ -1004,16 +1169,32 @@ where
                 next_bound += 1usize;
                 bound.context_free = bound.context_free or independent.get(bound.arm).unwrap_or(false);
                 let u = units[bound.source.index];
-                let low = lower_unit_structured(
-                    fc, u, unit_syms_tbl.ref, info.ref, bound.symbol, null, Slice<u32>.empty(),
-                    layout_world.ref, rodata.ref, false, .effect_synth = effect_synth.ref, .bound_call = bound,
-                )!;
+                let low =
+                    lower_unit_structured(
+                        fc,
+                        u,
+                        unit_syms_tbl.ref,
+                        info.ref,
+                        bound.symbol,
+                        null,
+                        Slice<u32>.empty(),
+                        layout_world.ref,
+                        rodata.ref,
+                        false,
+                        .effect_synth = effect_synth.ref,
+                        .bound_call = bound,
+                    )!;
                 SyntheticFlowUnit {
-                    bound_arm: bound.arm, sym: bound.symbol, graph: low.graph,
-                    import_syms: low.import_syms, call_facts: low.call_facts, is_rt_helper: false,
+                    bound_arm: bound.arm,
+                    sym: bound.symbol,
+                    graph: low.graph,
+                    import_syms: low.import_syms,
+                    call_facts: low.call_facts,
+                    is_rt_helper: false,
                 }
             }
             var dependencies = Vec<Digest128>.new();
+
             -- Resolve the calls exposed by a successful wrapper splice
             -- while the ordinary callee table is still available. Never
             -- redrive the entire helper to a fixed point.
@@ -1021,38 +1202,42 @@ where
             for depth in 0u32..2u32 {
                 let end = helper.graph.node_count();
                 var extra = Vec<SymId>.new();
-                let result = run_cross_cgu_inlining_round(
-                    fc.pool,
-                    helper.graph.ref,
-                    helper.import_syms.as_slice(),
-                    metas.ref,
-                    extra.ref,
-                    default_plan.ref,
-                    flow_features,
-                    false,
-                    helper.call_facts.local_frame_est_bytes,
-                    positions.ref,
-                    changed_at.as_slice(),
-                    flows.ref,
-                    summaries.ref,
-                    dependencies.ref,
-                    early.ref,
-                    depth,
-                    .previous_end = old_end,
-                )!;
+                let result =
+                    run_cross_cgu_inlining_round(
+                        fc.pool,
+                        helper.graph.ref,
+                        helper.import_syms.as_slice(),
+                        metas.ref,
+                        extra.ref,
+                        default_plan.ref,
+                        flow_features,
+                        false,
+                        helper.call_facts.local_frame_est_bytes,
+                        positions.ref,
+                        changed_at.as_slice(),
+                        flows.ref,
+                        summaries.ref,
+                        dependencies.ref,
+                        early.ref,
+                        depth,
+                        .previous_end = old_end,
+                    )!;
                 helper.import_syms.append(extra.ref);
                 helper.call_facts.local_frame_est_bytes = result.frame_est;
                 break while result.inlined == 0u32 or depth != 0u32;
                 old_end = end;
                 pre_inline_clean_flow(helper.graph.ref, .max_opt, ptr_bytes, .fc = fc)!;
             }
+
             -- Bound versions follow all original arms in emission order.
             if helper.bound_arm is symbol? do {
                 let ai = arm_positions.get(symbol).ok_or(DriverErr.CompilationFailed)!;
                 let last = effect_synth.synth_units.len() - 1usize;
                 let _ = effect_synth.synth_units.swap(ai, last);
                 var arm = effect_synth.synth_units.pop().unwrap();
-                let _ = native_inline.inline_private_effect(fc.pool, helper.ref, arm.ref, flow_features, ptr_bytes)!;
+                let _ =
+                    native_inline
+                        .inline_private_effect(fc.pool, helper.ref, arm.ref, flow_features, ptr_bytes)!;
                 pre_inline_clean_flow(helper.graph.ref, .max_opt, ptr_bytes, .fc = fc)!;
                 effect_synth.synth_units.push(arm);
                 let _ = effect_synth.synth_units.swap(ai, last);
@@ -1060,9 +1245,14 @@ where
                 if helper.arm_ctx is ctx? do {
                     if not effect_synth.bound_calls.is_empty() {
                         pre_inline_clean_flow(helper.graph.ref, .max_opt, ptr_bytes, .fc = fc)!;
-                        let free = native_lower_calls.context_free_arm(
-                            helper.graph.ref, ctx, .imports = helper.import_syms.as_slice(), .closed = effect_synth.closed.ref,
-                        );
+                        let free =
+                            native_lower_calls
+                                .context_free_arm(
+                                    helper.graph.ref,
+                                    ctx,
+                                    .imports = helper.import_syms.as_slice(),
+                                    .closed = effect_synth.closed.ref,
+                                );
                         let _ = independent.insert(helper.sym, free);
                     }
                     let _ = arm_positions.insert(helper.sym, effect_synth.synth_units.len());
@@ -1085,6 +1275,7 @@ where
             }
         }
     }
+
     -- Producer numbering follows discovery, not lexical nesting. Visit
     -- callees before their consumers so a later splice cannot expose a
     -- descendant whose caller has already left this round. Keep table
@@ -1115,9 +1306,16 @@ where
                 let tail = last - 1usize;
                 let _ = effect_synth.synth_units.swap(at, tail);
                 var producer = effect_synth.synth_units.pop().unwrap();
-                let merged = native_inline.inline_private_effect(
-                    fc.pool, host.ref, producer.ref, flow_features, ptr_bytes, .loop_callee = true,
-                )!;
+                let merged =
+                    native_inline
+                        .inline_private_effect(
+                            fc.pool,
+                            host.ref,
+                            producer.ref,
+                            flow_features,
+                            ptr_bytes,
+                            .loop_callee = true,
+                        )!;
                 changed = changed or merged.is_some();
                 effect_synth.synth_units.push(producer);
                 let _ = effect_synth.synth_units.swap(at, tail);
@@ -1129,12 +1327,33 @@ where
             let _ = effect_synth.synth_units.swap(i, last);
         }
     }
+    var was_inlined_flags = Vec<bool>.with_capacity(metas.len());
+    if run_inlining {
+        var inlined_hashes = std.collections.HashSet<Digest128>.new();
+        for mi in 0usize..metas.len() {
+            let deps = metas[mi].dep_summary_hashes;
+            for di in 0usize..deps.len() {
+                let _ = inlined_hashes.insert(deps.get(di).unwrap());
+            }
+        }
+        for mi in 0usize..metas.len() {
+            let hit = mi < summaries.len() and inlined_hashes.contains(summaries[mi].summary_hash.*);
+            was_inlined_flags.push(hit);
+        }
+    } else {
+        for _ in 0usize..metas.len() {
+            was_inlined_flags.push(false);
+        }
+    }
+    was_inlined_flags.reverse();
     metas.reverse();
     flows.reverse();
     var lowered = Vec<LoweredFlowUnit>.with_capacity(metas.len());
     while metas.pop() is m? do {
         let f_slot? = flows.pop() else { return error DriverErr.CompilationFailed; }
         let f_val? = f_slot else { return error DriverErr.CompilationFailed; }
+        let was_inlined = was_inlined_flags.pop().unwrap_or(false);
+        let takes_ctx = native_lower.unit_takes_exec_ctx(fc.pool, units[m.unit_idx]);
         var flow = f_val;
         var plan = m.plan;
         let prof = plan.profile.unwrap_or(.debug);
@@ -1152,7 +1371,11 @@ where
             -- One pass over the original import prefix. Never feed newly
             -- exposed nested callees back into this round.
             var host = SyntheticFlowUnit {
-                sym: m.sym, graph: flow, import_syms: imports, call_facts: m.call_facts, is_rt_helper: false,
+                sym: m.sym,
+                graph: flow,
+                import_syms: imports,
+                call_facts: m.call_facts,
+                is_rt_helper: false,
             }
             host.call_facts.local_frame_est_bytes = frame;
             for j in 0usize..host.import_syms.len() {
@@ -1161,10 +1384,18 @@ where
                 let last = effect_synth.synth_units.len() - 1usize;
                 let _ = effect_synth.synth_units.swap(pos, last);
                 var producer = effect_synth.synth_units.pop().unwrap();
-                if native_inline.inline_private_effect(
-                    fc.pool, host.ref, producer.ref, flow_features, ptr_bytes,
-                    .loop_callee = true, .ceiling = plan.max_frame_bytes,
-                )! is digest? do {
+                if
+                    native_inline
+                        .inline_private_effect(
+                            fc.pool,
+                            host.ref,
+                            producer.ref,
+                            flow_features,
+                            ptr_bytes,
+                            .loop_callee = true,
+                            .ceiling = plan.max_frame_bytes,
+                        )! is digest? do
+                {
                     deps.push(digest);
                 }
                 effect_synth.synth_units.push(producer);
@@ -1175,7 +1406,8 @@ where
             imports = host.import_syms;
         }
         if backend == .max_opt and prof == .max_opt {
-            native_finite.fold_byte_selections(fc, flow.ref, imports.ref, rodata.ref, .unit = units[m.unit_idx])!;
+            native_finite
+                .fold_byte_selections(fc, flow.ref, imports.ref, rodata.ref, .unit = units[m.unit_idx])!;
         }
         optimize_flow_midend(
             flow.ref,
@@ -1200,6 +1432,9 @@ where
                     import_syms: imports,
                     call_facts: m.call_facts,
                     dep_summary_hashes: deps,
+                    takes_ctx: takes_ctx,
+                    was_inlined: was_inlined,
+                    return_abi_specialized: false,
                 },
             );
     }
@@ -1224,9 +1459,36 @@ where
     }
 
     if backend == .max_opt and opts.opt_level >= 3u8 {
-        native_return_abi.specialize(
-            fc, layout_world.ref, units.as_slice(), lowered.ref, effect_synth.synth_units.ref, rodata.ref,
-        )!;
+        var pre_arg_lens = Vec<u32>.with_capacity(lowered.len());
+        for li in 0usize..lowered.len() {
+            let fg = lowered[li].flow;
+            let len = if fg.root_region.* is root_rid? do {
+                if fg.region_row(root_rid) is row? do { row.args.len } else { 0u32 }
+            } else {
+                0u32
+            }
+            pre_arg_lens.push(len);
+        }
+        native_return_abi
+            .specialize(
+                fc,
+                layout_world.ref,
+                units.as_slice(),
+                lowered.ref,
+                effect_synth.synth_units.ref,
+                rodata.ref,
+            )!;
+        for li in 0usize..lowered.len() {
+            let fg = lowered[li].flow;
+            let after_len = if fg.root_region.* is root_rid? do {
+                if fg.region_row(root_rid) is row? do { row.args.len } else { 0u32 }
+            } else {
+                0u32
+            }
+            if after_len != pre_arg_lens.get(li).unwrap() {
+                lowered[li].return_abi_specialized.* = true;
+            }
+        }
     }
     atom_set.canonicalize();
     timings.add_flow_inline_opt_us(prof, t_opt);
@@ -1277,9 +1539,11 @@ where
     let info =
         codegen_inputs
             .snapshot(fc, units.as_slice(), option_cases, .methods = methods, .compute_digest = false)!;
+
     -- Skip the global C import scan only in this isolated lowering.
     -- Existing direct calls require ordinary symbol resolution.
-    let unit_syms_tbl = UnitSymTable.from_units(fc, units.as_slice(), .relocation_free_patch = not preserve_calls);
+    let unit_syms_tbl =
+        UnitSymTable.from_units(fc, units.as_slice(), .relocation_free_patch = not preserve_calls);
     let ptr_bytes = 8u32;
     var layout_world = PoolLayoutWorld.new(fc.pool, .pointer_bytes = ptr_bytes);
     populate_layout_world(layout_world.ref, info.ref);
@@ -1358,6 +1622,7 @@ where
         _ => return null,
     }
     var prod = out.product;
+
     -- Any import without a concrete internal target is rejected below.
     let extern_c = SymSet.with_capacity(0usize);
     finalize_user_product_pre_seal(
@@ -1403,12 +1668,510 @@ where
     return null while not patchable;
 
     native_hotpatch.CompiledLeafPatch {
-        calls: calls, call_offsets: offsets,
+        calls: calls,
+        call_offsets: offsets,
         pos_indep_abi_hash: pos_abi,
         augment_hash: aug_hash,
         digest: pwire.cgu_digest,
         code_bytes: code_bytes,
         frame_bytes: frame_bytes,
+    }
+}
+
+struct IncrementalCompileOutput {
+    dirty_units: Vec<IirUnit>,
+    dirty_products: Vec<luna_pipeline.CguProduct>,
+    dirty_syms: Vec<SymId>,
+    dirty_takes_ctx: Vec<bool>,
+    dirty_max_frames: Vec<?u32>,
+    new_rodata: Vec<luna_pipeline.CguProduct>,
+    replaced_keys: std.collections.HashSet<PhysicalCodegenKey>,
+    skipped_count: usize,
+}
+
+fn inc_digest128_lo64(d: Digest128) -> u64 {
+    let bytes = d.bytes;
+    var lo = 0u64;
+    for i in 0usize..8usize {
+        lo = builtin.math.bit_or(lo, bytes[i].*.as(u64).wrapping_shl((i * 8usize).as(u32)));
+    }
+    lo
+}
+
+fn build_incremental_unit_sym_table(
+    fc: *Fcu,
+    bundle: *codegen_cache.IncBundle,
+    dirty_units: Slice<IirUnit>,
+) -> !DriverErr UnitSymTable {
+    var max_decl = 0usize;
+    for i in 0usize..bundle.instances.len() {
+        let idx = bundle.instances[i].physical_key.decl.*.index() + 1usize;
+        if idx > max_decl {
+            max_decl = idx;
+        }
+    }
+    for i in 0usize..dirty_units.len() {
+        let idx = dirty_units[i].key.decl.*.index() + 1usize;
+        if idx > max_decl {
+            max_decl = idx;
+        }
+    }
+
+    let total_entries = bundle.instances.len() + dirty_units.len();
+    var cap = 16usize;
+    while cap < total_entries * 2usize + 4usize {
+        cap = cap * 2usize;
+    }
+    let mask = cap - 1usize;
+
+    var key_slots = Vec<u32>.with_capacity(cap);
+    for _ in 0usize..cap {
+        key_slots.push(0u32);
+    }
+    var decl_syms = Vec<SymId>.with_capacity(max_decl);
+    var decl_takes_ctx = Vec<bool>.with_capacity(max_decl);
+    for _ in 0usize..max_decl {
+        decl_syms.push(SymId.empty);
+        decl_takes_ctx.push(false);
+    }
+
+    var keys = Vec<PhysicalCodegenKey>.with_capacity(total_entries);
+    var syms = Vec<SymId>.with_capacity(total_entries);
+    var takes_ctx = Vec<bool>.with_capacity(total_entries);
+    var used_syms = std.collections.HashSet<SymId>.with_capacity(total_entries);
+
+    -- 1. Seed all cached instances with their exact exported symbol names & `takes_ctx` flags.
+    for i in 0usize..bundle.instances.len() {
+        let inst = bundle.instances[i];
+        let pk = inst.physical_key.*;
+        let sym = intern_str(fc, inst.sym_name.as_str())!;
+        let tctx = builtin.math.bit_and(inst.flags.*, codegen_cache.INC_INST_TAKES_CTX) != 0u8;
+        let _ = used_syms.insert(sym);
+        let didx = pk.decl.index();
+        if decl_syms.get(didx).unwrap() == SymId.empty {
+            decl_syms.set(didx, sym);
+            decl_takes_ctx.set(didx, tctx);
+        }
+        var slot = builtin.math.bit_and(native_lower.hash_phys_key(pk), mask);
+        while true {
+            let entry = key_slots.get(slot).unwrap();
+            if entry == 0u32 {
+                let pos = keys.len().as(u32);
+                keys.push(pk);
+                syms.push(sym);
+                takes_ctx.push(tctx);
+                key_slots.set(slot, pos + 1u32);
+                break;
+            }
+            let existing = (entry - 1u32).as(usize);
+            break while keys.get(existing).unwrap() == pk;
+            slot = builtin.math.bit_and(slot + 1usize, mask);
+        }
+    }
+
+    -- 2. Register any brand-new units (not previously present in `.flinc`) with collision-free symbols.
+    var new_candidates = SymSet.with_capacity(dirty_units.len());
+    for i in 0usize..dirty_units.len() {
+        let u = dirty_units[i];
+        let raw_sym = u.symbol.*;
+        continue while raw_sym == SymId.empty;
+        if not (u.link_attrs.no_mangle.* or u.link_attrs.export_c.*) {
+            new_candidates.ref.insert(raw_sym);
+        }
+    }
+    let reserved = native_rt.resolve_extern_c_imports(fc, new_candidates.ref);
+
+    for i in 0usize..dirty_units.len() {
+        let u = dirty_units[i];
+        let pk = u.physical_key.*;
+        let tctx = native_lower.unit_takes_exec_ctx(fc.pool, u);
+
+        var slot = builtin.math.bit_and(native_lower.hash_phys_key(pk), mask);
+        var already_present = false;
+        while true {
+            let entry = key_slots.get(slot).unwrap();
+            break while entry == 0u32;
+            let existing = (entry - 1u32).as(usize);
+            if keys.get(existing).unwrap() == pk {
+                already_present = true;
+                break;
+            }
+            slot = builtin.math.bit_and(slot + 1usize, mask);
+        }
+        continue while already_present;
+
+        let raw_sym = u.symbol.*;
+        let keep_raw = u.link_attrs.no_mangle.* or u.link_attrs.export_c.*;
+        let sym = if not keep_raw and (used_syms.contains(raw_sym) or reserved.ref.contains(raw_sym)) {
+            let mangled = do {
+                let base_str = fc.strings.get(raw_sym).unwrap_or("fn");
+                let h0 = native_lower.hash_phys_key(pk).as(u64);
+                let h1 =
+                    builtin
+                        .math
+                        .bit_xor(
+                            inc_digest128_lo64(pk.erased_abi_args),
+                            inc_digest128_lo64(pk.dispatch_hash),
+                        );
+                std.fmt.format("{}__fl{}_{}_{}", base_str, pk.decl.raw_u32(), h0, h1)
+            }
+            intern_str(fc, mangled.as_str())!
+        } else {
+            raw_sym
+        }
+        let _ = used_syms.insert(sym);
+        let didx = pk.decl.index();
+        if decl_syms.get(didx).unwrap() == SymId.empty {
+            decl_syms.set(didx, sym);
+            decl_takes_ctx.set(didx, tctx);
+        }
+        let pos = keys.len().as(u32);
+        keys.push(pk);
+        syms.push(sym);
+        takes_ctx.push(tctx);
+        key_slots.set(slot, pos + 1u32);
+    }
+
+    UnitSymTable {
+        keys: keys,
+        syms: syms,
+        takes_ctx: takes_ctx,
+        key_slots: key_slots,
+        decl_syms: decl_syms,
+        decl_takes_ctx: decl_takes_ctx,
+    }
+}
+
+{-
+    Declaration/instance-level incremental compilation for body-only edits:
+    re-monomorphizes, lowers, and emits ONLY the dirty declaration(s) plus any
+    brand-new callee instances not already sealed in `.flinc`, reusing all
+    unchanged cached `CguProduct`s directly. Returns `null` on any soundness
+    or ABI drift so the caller cleanly falls back to a full pipeline build.
+-}
+fn compile_incremental_dirty_units(
+    pkg: PackageId,
+    entry_decl: ?DeclId,
+    backend: BackendKind,
+    opts: SessionOptions,
+    bindings: *Bindings,
+    bundle: *codegen_cache.IncBundle,
+    plan: *codegen_cache.DirtyPlan,
+    .prof: ?*timings.PhaseTimings = null,
+) -> !DriverErr ?IncrementalCompileOutput
+where
+    quote fc: *Fcu,
+    requires separated(fc, bindings),
+{
+    return null while backend != .tpde and backend != .max_opt;
+    var dirty_set = std.collections.HashSet<DeclId>.with_capacity(plan.dirty_decls.len());
+    for i in 0usize..plan.dirty_decls.len() {
+        let _ = dirty_set.insert(plan.dirty_decls.get(i).unwrap());
+    }
+
+    var cached_dirty_idx = std.collections.HashMap<DeclId, usize>.with_capacity(plan.dirty_decls.len());
+    var replaced_keys = std.collections.HashSet<PhysicalCodegenKey>.with_capacity(plan.dirty_decls.len());
+    var skip_keys = Vec<PhysicalCodegenKey>.with_capacity(bundle.instances.len());
+    var reachable_dirty_roots = Vec<DeclId>.with_capacity(plan.dirty_decls.len());
+
+    for i in 0usize..bundle.instances.len() {
+        let inst = bundle.instances[i];
+        let pk = inst.physical_key.*;
+        if dirty_set.contains(pk.decl) {
+            -- Bail cleanly if this decl was instantiated more than once (generic),
+            -- inlined into another cached CGU, return-ABI-specialized, or uses
+            -- dynamic dispatch / capturing continuations.
+            return null while cached_dirty_idx.contains_key(pk.decl);
+            let f = inst.flags.*;
+            let unsafe_mask =
+                builtin
+                    .math
+                    .bit_or(
+                        builtin
+                            .math
+                            .bit_or(
+                                codegen_cache.INC_INST_WAS_INLINED,
+                                codegen_cache.INC_INST_RETURN_ABI_SPEC,
+                            ),
+                        builtin
+                            .math
+                            .bit_or(
+                                codegen_cache.INC_INST_HAS_DYN_DISPATCH,
+                                codegen_cache.INC_INST_USES_CAPTURING,
+                            ),
+                    );
+            return null while builtin.math.bit_and(f, unsafe_mask) != 0u8;
+            let _ = cached_dirty_idx.insert(pk.decl, i);
+            let _ = replaced_keys.insert(pk);
+            reachable_dirty_roots.push(pk.decl);
+        } else {
+            skip_keys.push(pk);
+        }
+    }
+
+    -- All edited functions are unreachable from the binary entry: zero units to recompile!
+    if reachable_dirty_roots.is_empty() {
+        return IncrementalCompileOutput {
+            dirty_units: Vec<IirUnit>.new(),
+            dirty_products: Vec<luna_pipeline.CguProduct>.new(),
+            dirty_syms: Vec<SymId>.new(),
+            dirty_takes_ctx: Vec<bool>.new(),
+            dirty_max_frames: Vec<?u32>.new(),
+            new_rodata: Vec<luna_pipeline.CguProduct>.new(),
+            replaced_keys: replaced_keys,
+            skipped_count: skip_keys.len(),
+        }
+    }
+
+    let t_iir = timings.mark_opt(prof);
+    var option_cases = Vec<CodegenOptionCase>.new();
+    var methods = Vec<CodegenMethod>.new();
+    var skipped_count = 0usize;
+    var dirty_units =
+        codegen
+            .instances<fc>(
+                pkg,
+                null,
+                opts,
+                bindings,
+                null,
+                .cases = option_cases.ref,
+                .methods = methods.ref,
+                .roots = reachable_dirty_roots.as_slice(),
+                .skip_physical = skip_keys.as_slice(),
+                .skipped_out = skipped_count.ref,
+            )!;
+    if prof is stats? do {
+        stats.iir_instances_us.* += timings.PhaseTimings.elapsed_us(t_iir);
+    }
+    return null while not option_cases.is_empty() or not methods.is_empty();
+
+    -- Verify every recompiled dirty unit preserves its sealed physical key, ABI,
+    -- context-passing convention, and (when private) verification summary hash.
+    var seen_phys = std.collections.HashSet<PhysicalCodegenKey>.with_capacity(dirty_units.len());
+    var dedup_units = Vec<IirUnit>.with_capacity(dirty_units.len());
+    while dirty_units.pop() is u? do {
+        continue while seen_phys.contains(u.physical_key);
+        let _ = seen_phys.insert(u.physical_key);
+        dedup_units.push(u);
+    }
+    dedup_units.reverse();
+
+    for i in 0usize..dedup_units.len() {
+        let u = dedup_units[i];
+        let decl = u.key.decl.*;
+        return null while codegen_cache.unit_has_dyn_dispatch(u);
+        return null while u.behavior.has_capturing_effect.* and not bundle.uses_capturing_rt.*;
+        if cached_dirty_idx.get(decl) is cidx? do {
+            let cached = bundle.instances[cidx];
+            return null while u.physical_key.* != cached.physical_key.*
+                or u.abi_sig_hash.* != cached.abi_sig_hash.*;
+            let old_tctx = builtin.math.bit_and(cached.flags.*, codegen_cache.INC_INST_TAKES_CTX) != 0u8;
+            return null while native_lower.unit_takes_exec_ctx(fc.pool, u) != old_tctx;
+            if not plan.pub_only.* {
+                return null while u.verified_hash.* != cached.verified_hash.*;
+            }
+        }
+    }
+
+    let t_snapshot = timings.mark_opt(prof);
+    let info =
+        codegen_inputs
+            .snapshot(
+                fc,
+                dedup_units.as_slice(),
+                option_cases,
+                .methods = methods,
+                .compute_digest = false,
+            )!;
+    if prof is stats? do {
+        stats.iir_snapshot_us.* += timings.PhaseTimings.elapsed_us(t_snapshot);
+    }
+    let unit_syms_tbl = build_incremental_unit_sym_table(fc, bundle, dedup_units.as_slice())!;
+    let ptr_bytes: u32 = 8u32;
+    var layout_world = PoolLayoutWorld.new(fc.pool, .pointer_bytes = ptr_bytes);
+    populate_layout_world(layout_world.ref, info.ref);
+    let rodata =
+        RodataTable
+            .collect_from_units(
+                fc,
+                dedup_units.as_slice(),
+                info.ref,
+                layout_world.ref,
+                .tag_tables = backend == .max_opt,
+            )!;
+    timings.add_iir_us(prof, t_iir);
+    timings.set_units(prof, dedup_units.len());
+
+    let t_flow = timings.mark_opt(prof);
+    let domain_sym = intern_str(fc, "host.native")!;
+    let layout_spec = TargetLayoutSpec.host_x86_64_linux(domain_sym);
+    let req_features = pipeline_features_for(backend, opts.target_cpu);
+    let x86_feats = x86_features_for(opts.target_cpu);
+    let feat_superset = x86_feats.to_u64();
+    var groups = HydrateGroupTable.new();
+    var effect_synth = EffectSynthContext.new();
+
+    var lowered = Vec<LoweredFlowUnit>.with_capacity(dedup_units.len());
+    var dirty_syms = Vec<SymId>.with_capacity(dedup_units.len());
+    var dirty_takes_ctx = Vec<bool>.with_capacity(dedup_units.len());
+    var dirty_max_frames = Vec<?u32>.with_capacity(dedup_units.len());
+
+    for i in 0usize..dedup_units.len() {
+        let u = dedup_units[i];
+        let decl = u.key.decl.*;
+        let resolved_attrs = resolve_item_attrs(fc, u, bindings, backend, opts, groups.ref)!;
+        var item_plan = resolved_attrs.plan;
+        let aug_hash = item_plan.compute_augment_hash(fc.strings);
+        let _rep = run_compliance_gate(u, fc.pool, layout_spec.ref, req_features)! {
+            _ => return null,
+        }
+        let sym =
+            unit_syms_tbl
+                .lookup_key(u.physical_key.*)
+                .unwrap_or(
+                    if u.symbol.* != SymId.empty {
+                        u.symbol.*
+                    } else {
+                        unit_syms_tbl.lookup_decl(fc, decl)
+                    },
+                );
+        var is_entry = fc.strings.get(sym).unwrap_or("") == "main";
+        if entry_decl is ed? do {
+            if ed == decl {
+                is_entry = true;
+            }
+        }
+        let is_entry_or_test = is_entry or u.link_attrs.is_test.*;
+        let atom_key = CguAtomKey {
+            domain: item_plan.effective_domain(),
+            role: if is_entry { EntryRole.domain_entry(sym) } else { EntryRole.normal_fn },
+            kind: AtomKind.fn_unit,
+            augment_hash: aug_hash,
+            physical: u.physical_key.*,
+        }
+        let ready = ReadyUnit {
+            sym: sym,
+            atom_id: CguAtomId.from_index(i).unwrap(),
+            atom_key: atom_key,
+            plan: item_plan,
+            inline_hint: resolved_attrs.inline_hint,
+            entry: is_entry_or_test,
+        }
+        var low = lower_ready(
+            fc,
+            u,
+            unit_syms_tbl.ref,
+            info.ref,
+            ready.ref,
+            layout_world.ref,
+            rodata.ref,
+            effect_synth.ref,
+        )! {
+            _ => return null,
+        }
+        return null while not effect_synth.synth_units.is_empty()
+            or (effect_synth.uses_effect_rt and not bundle.uses_capturing_rt.*);
+
+        let prof_kind = ready.plan.profile.unwrap_or(.debug);
+        pre_inline_clean_flow(low.graph.ref, prof_kind, ptr_bytes, .fc = fc)!;
+        if backend == .max_opt and prof_kind == .max_opt {
+            native_finite
+                .fold_byte_selections(fc, low.graph.ref, low.import_syms.ref, rodata.ref, .unit = u)!;
+        }
+        var self_imp_idx: ?u32 = null;
+        for ii in 0usize..low.import_syms.len() {
+            if low.import_syms.get(ii).unwrap() == sym {
+                self_imp_idx = ii.as(u32);
+                break;
+            }
+        }
+        var plan_mut = ready.plan;
+        optimize_flow_midend(
+            low.graph.ref,
+            plan_mut.ref,
+            prof_kind,
+            req_features,
+            ptr_bytes,
+            .self_sym_raw = self_imp_idx,
+            .frame_est_bytes = low.call_facts.local_frame_est_bytes,
+            .fc = fc,
+        )!;
+        let tctx = native_lower.unit_takes_exec_ctx(fc.pool, u);
+        dirty_syms.push(sym);
+        dirty_takes_ctx.push(tctx);
+        dirty_max_frames.push(plan_mut.max_frame_bytes);
+        lowered
+            .push(
+                LoweredFlowUnit {
+                    unit_idx: i,
+                    atom_id: ready.atom_id,
+                    atom_key: ready.atom_key,
+                    sym: sym,
+                    plan: plan_mut,
+                    inline_hint: ready.inline_hint,
+                    flow: low.graph,
+                    import_syms: low.import_syms,
+                    call_facts: low.call_facts,
+                    dep_summary_hashes: Vec<Digest128>.new(),
+                    takes_ctx: tctx,
+                    was_inlined: false,
+                    return_abi_specialized: false,
+                },
+            );
+    }
+    timings.add_flow_lower_us(prof, t_flow);
+
+    let t_cg = timings.mark_opt(prof);
+    var names = SymSet.with_capacity(lowered.len());
+    for i in 0usize..lowered.len() {
+        let syms = lowered[i].import_syms.as_slice();
+        for k in 0usize..syms.len() {
+            names.ref.insert(syms[k].*);
+        }
+    }
+    let extern_c = native_rt.resolve_extern_c_imports(fc, names.ref);
+
+    var dirty_products = Vec<luna_pipeline.CguProduct>.with_capacity(lowered.len());
+    for i in 0usize..lowered.len() {
+        let item = lowered[i];
+        let u = dedup_units[item.unit_idx.*];
+        let raw = native_pipeline_codegen.emit_user(fc, u, item, backend, opts, x86_feats)!;
+        if cached_dirty_idx.get(u.key.decl.*) is cidx? do {
+            let cached = bundle.instances[cidx];
+            if builtin.math.bit_and(cached.flags.*, codegen_cache.INC_INST_HAS_MAX_FRAME) != 0u8 {
+                return null while raw.frame_bytes > cached.max_frame_bound.*;
+            }
+        }
+        var prod = raw.product;
+        finalize_user_product_pre_seal(
+            fc,
+            prod.ref,
+            item.plan.section.*,
+            item.plan.align_section.*,
+            item.plan.is_naked.*,
+            item.import_syms.as_slice(),
+            feat_superset,
+            extern_c.ref,
+            .compact_imports = backend != .tpde,
+            .cold_hint = item.inline_hint.* == .cold
+                or u.link_attrs.is_cold.*
+                or u.link_attrs.call_conv.* == .cold_cc,
+        )!;
+        dirty_products.push(prod);
+    }
+    let new_rodata = rodata.emit_products(fc, DomainId.HOST_NATIVE)!;
+    timings.add_codegen_user_us(prof, t_cg);
+
+    IncrementalCompileOutput {
+        dirty_units: dedup_units,
+        dirty_products: dirty_products,
+        dirty_syms: dirty_syms,
+        dirty_takes_ctx: dirty_takes_ctx,
+        dirty_max_frames: dirty_max_frames,
+        new_rodata: new_rodata,
+        replaced_keys: replaced_keys,
+        skipped_count: skipped_count,
     }
 }
 

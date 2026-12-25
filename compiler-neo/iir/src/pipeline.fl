@@ -258,13 +258,124 @@ pub trait CodegenBackend {
 use opt_bitvec.fold_bitvec;
 use opt_inline_effects.inline_effects;
 use opt_scan.mark_byte_scans;
+use std.collections.HashSet;
+use unit.{IirInstId, RawIirOp}
+use views.IirInstView;
 
-pub fn run_iir_opt_passes(
+-- Validate only the callee-binding side tables populated after `lower_body`.
+-- `lower_body` has already verified every instruction, type, span, pattern,
+-- and control/effect/safety invariant on the unit.
+pub fn verify_iir_callees(
+    unit: *IirUnit<.A = A, .allocator = alloc>,
+    .site: ?*VerificationSite = null,
+) -> !IirVerifyErr void where A :- Allocator, quote alloc: lift *A {
+    if site is cursor? do {
+        cursor.started.* = true;
+        cursor.span.* = ItemRelSpan.SYNTHETIC;
+    }
+    let n = unit.callees.len();
+    return error IirVerifyErr.InvalidTableIndex while unit.callee_sites.len() != n;
+    return while n == 0usize;
+    let sites = unit.callee_sites.as_slice();
+    let callees = unit.callees.as_slice();
+    let inst_count = unit.inst_count();
+    if n <= 16usize {
+        for i in 0usize..n {
+            let id = sites[i].*;
+            if site is cursor? do {
+                cursor.span.* = unit.span_of(id).unwrap_or(ItemRelSpan.SYNTHETIC);
+            }
+            return error IirVerifyErr.InvalidTableIndex while id.index() >= inst_count;
+            for k in 0usize..i {
+                return error IirVerifyErr.InvalidTableIndex while sites[k].* == id;
+            }
+            let view = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: id }
+            let target: ?DeclId = view match {
+                .fn_ref(d) => d,
+                .call_direct(c) => c.target,
+                .drop_call(d) or .drop_trait_object(d) => d.witness,
+                .drop_call_ptr(d) => d.witness,
+                _ => null,
+            }
+            return error IirVerifyErr.InvalidTableIndex while target != callees[i].decl.*;
+        }
+        return;
+    }
+    var seen = HashSet<IirInstId>.with_capacity(n);
+    for i in 0usize..n {
+        let id = sites[i].*;
+        if site is cursor? do {
+            cursor.span.* = unit.span_of(id).unwrap_or(ItemRelSpan.SYNTHETIC);
+        }
+        return error IirVerifyErr.InvalidTableIndex while id.index() >= inst_count or seen.contains(id);
+        let _ = seen.insert(id);
+        let view = IirInstView<.unit = unit, .A = A, .allocator = alloc> { id: id }
+        let target: ?DeclId = view match {
+            .fn_ref(d) => d,
+            .call_direct(c) => c.target,
+            .drop_call(d) or .drop_trait_object(d) => d.witness,
+            .drop_call_ptr(d) => d.witness,
+            _ => null,
+        }
+        return error IirVerifyErr.InvalidTableIndex while target != callees[i].decl.*;
+    }
+}
+
+pub fn run_iir_opt_passes_tracked(
     unit: *IirUnit<.A = A, .allocator = alloc>,
     pool: *SemanticPool,
     opt_level: u8,
     -- As in lower_body, a pending unit stays private to the discovery
     -- queue until its owner refreshes the final content and ABI hashes.
+    .pending_discovery: bool = false,
+) -> usize
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(unit, A.as(Allocator).alloc_state_view(alloc))
+            and read(pool, .heap, .external)
+            and write(.heap, .external)
+            and kill(unit.extra.buffer(), unit.callees.buffer(), unit.callee_sites.buffer(), .heap)
+            and system(),
+{
+    return 0usize while opt_level == 0u8;
+
+    -- Single 1-byte-per-inst opcode scan to skip passes whose trigger opcodes
+    -- are completely absent from this unit.
+    var has_eff_or_ind = false;
+    var has_bitvec = false;
+    var has_loop = false;
+    let ops = unit.ops_slice();
+    for i in 0usize..ops.len() {
+        ops[i].* match {
+            .effect_handle or .call_indirect => has_eff_or_ind = true,
+            .bit_update or .bit_slice or .bit_concat or .and_op or .or_op => has_bitvec = true,
+            .loop_op => has_loop = true,
+            _ => {},
+        }
+        break while has_eff_or_ind and has_bitvec and has_loop;
+    }
+    var changed = 0usize;
+    if has_eff_or_ind {
+        changed += inline_effects(unit, pool);
+    }
+    if has_bitvec {
+        changed += fold_bitvec(unit, pool);
+    }
+    if has_loop {
+        changed += mark_byte_scans(unit, pool);
+    }
+    if not pending_discovery {
+        unit.refresh_hash(pool);
+    }
+    changed
+}
+
+pub fn run_iir_opt_passes(
+    unit: *IirUnit<.A = A, .allocator = alloc>,
+    pool: *SemanticPool,
+    opt_level: u8,
     .pending_discovery: bool = false,
 )
 where
@@ -277,9 +388,5 @@ where
             and kill(unit.extra.buffer(), unit.callees.buffer(), unit.callee_sites.buffer(), .heap)
             and system(),
 {
-    return while opt_level == 0u8;
-    let _ = inline_effects(unit, pool);
-    let _ = fold_bitvec(unit, pool);
-    let _ = mark_byte_scans(unit, pool);
-    if not pending_discovery { unit.refresh_hash(pool); }
+    let _ = run_iir_opt_passes_tracked(unit, pool, opt_level, .pending_discovery = pending_discovery);
 }

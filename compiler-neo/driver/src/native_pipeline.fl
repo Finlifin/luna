@@ -11,7 +11,7 @@
 -}
 use codegen.Bindings;
 use linker.Scratch;
-use luna_base.{Digest128, DeclId, PackageId, SymId, str_as_bytes}
+use luna_base.{DeclId, Digest128, PackageId, SymId, str_as_bytes}
 use luna_fcu.Fcu;
 use luna_flow_ir.FlowDisplay;
 use luna_mach_ir.MachFuncDisplay;
@@ -94,6 +94,7 @@ fn dump_or_emit_flow_ir(
         let disp = FlowDisplay { graph: session.lowered[i].flow, pool: fc.pool, strings: fc.strings }
         std.fmt.format_into(rendered.ref, "{}", disp);
     }
+
     -- These graphs are emitted as independent functions and can contain
     -- the entire hot path after direct-handler specialization.
     for i in 0usize..session.synth_helpers.len() {
@@ -188,6 +189,109 @@ fn execute_wasm_track(
     0i32
 }
 
+fn try_execute_incremental_splice(
+    pkg: PackageId,
+    entry_decl: ?DeclId,
+    backend: BackendKind,
+    req: SemanticRequest,
+    opts: SessionOptions,
+    bindings: *Bindings,
+    proj: *Project,
+    inc_ctx: *codegen_cache.IncrementalContext,
+    image_digest: ?*Digest128,
+    prof: ?*timings.PhaseTimings,
+) -> !DriverErr bool
+where
+    quote fc: *Fcu,
+    requires separated(fc, bindings),
+{
+    let bundle? = inc_ctx.bundle else { return false; }
+    let plan? = inc_ctx.plan else { return false; }
+    return false while plan.zero_changes.*;
+
+    let compiled_opt =
+        native_pipeline_lower
+            .compile_incremental_dirty_units<
+                fc>(pkg, entry_decl, backend, opts, bindings, bundle, plan, .prof = prof)!;
+    let compiled? = compiled_opt else { return false; }
+
+    let output = native_build.destination(req, "")!;
+    let t_rt = timings.mark_opt(prof);
+    var products? = codegen_cache
+        .decode_bundle_products(bundle, fc.strings, compiled.replaced_keys.ref) else {
+        return false;
+    }
+
+    var seen_extras = std.collections.HashSet<Digest128>.with_capacity(bundle.extras.len());
+    for i in 0usize..bundle.extras.len() {
+        let _ = seen_extras.insert(bundle.extras.get(i).unwrap().atom_key_hash);
+    }
+
+    -- Encode dirty products into the updated bundle before moving them into hydration.
+    codegen_cache
+        .persist_spliced_bundle(
+            fc,
+            proj,
+            bundle,
+            inc_ctx.bundle_path.as_str(),
+            inc_ctx.header_digest.*,
+            inc_ctx.owners.as_slice(),
+            compiled.replaced_keys.ref,
+            compiled.dirty_units.as_slice(),
+            compiled.dirty_products.ref,
+            compiled.dirty_syms.as_slice(),
+            compiled.dirty_takes_ctx.as_slice(),
+            compiled.dirty_max_frames.as_slice(),
+            compiled.new_rodata.ref,
+        );
+
+    var dirty_prods = compiled.dirty_products;
+    dirty_prods.reverse();
+    while dirty_prods.pop() is dp? do {
+        products.push(dp);
+    }
+    var new_ro = compiled.new_rodata;
+    new_ro.reverse();
+    while new_ro.pop() is rp? do {
+        let kh = codegen_cache.hash_atom_key(rp.header.key);
+        continue while seen_extras.contains(kh);
+        let _ = seen_extras.insert(kh);
+        products.push(rp);
+    }
+
+    let entry_sym: ?SymId = if bundle.entry_sym_name.is_empty() {
+        null
+    } else {
+        fc.strings.intern(bundle.entry_sym_name.as_str())! {
+            _ => return false,
+        }
+    }
+    let x86_feats = native_attrs.x86_features_for(opts.target_cpu);
+    let _pulled =
+        native_rt
+            .pull_required_rt_cgus(
+                fc,
+                products.ref,
+                entry_sym,
+                bundle.uses_capturing_rt.*,
+                x86_feats.avx2,
+            )!;
+    timings.add_codegen_rt_cert_us(prof, t_rt);
+    timings.set_products(prof, products.len());
+
+    let t_hyd = timings.mark_opt(prof);
+    hydrate_and_publish_elf64(
+        fc,
+        products.ref,
+        backend,
+        opts,
+        output.as_str(),
+        .image_digest = image_digest,
+    )!;
+    timings.add_hydrate_us(prof, t_hyd);
+    true
+}
+
 {-
     Main Proposal 0013 native pipeline entry point for `build`, `run`, `test`, and
     `dump`/`--emit={flow-ir, mach-ir, flprod, wasm}`. Zero `libLLVM` invocation!
@@ -204,6 +308,7 @@ fn execute(
     .image_digest: ?*Digest128 = null,
     .sources: ?*SourceMap = null,
     .prof: ?*timings.PhaseTimings = null,
+    .inc_ctx: ?*codegen_cache.IncrementalContext = null,
 ) -> !DriverErr i32
 where
     quote fc: *Fcu,
@@ -222,6 +327,23 @@ where
 
     let main = native_build.find_main(fc, pkg)!;
     let entry_decl = if selected.is_some() { selected } else { main }
+
+    if proj is p? do {
+        if inc_ctx is ctx? do {
+            if
+                cmd == .build_cmd(.native_object)
+                    and not req.emit_only
+                    and (backend == .tpde or backend == .max_opt)
+            {
+                let spliced =
+                    try_execute_incremental_splice<
+                        fc>(pkg, entry_decl, backend, req, opts, bindings, p, ctx, image_digest, prof)!;
+                if spliced {
+                    return 0i32;
+                }
+            }
+        }
+    }
 
     let dag = build_track_pass_dag(fc, backend)!;
     var atom_set = AtomicCguSet.new();
@@ -293,9 +415,19 @@ where
 
     let output = native_build.destination(req, "")!;
     let t_hyd = timings.mark_opt(prof);
-    hydrate_and_publish_elf64(fc, products.ref, backend, opts, output.as_str(), .image_digest = image_digest)!;
+    hydrate_and_publish_elf64(
+        fc,
+        products.ref,
+        backend,
+        opts,
+        output.as_str(),
+        .image_digest = image_digest,
+    )!;
     timings.add_hydrate_us(prof, t_hyd);
     if proj is p? do {
+        if inc_ctx is ctx? do {
+            codegen_cache.persist_full_session_bundle(fc, p, session.ref, products.ref, entry_sym, ctx);
+        }
         if sources is srcs? do {
             let t_pers = timings.mark_opt(prof);
             native_hotpatch
