@@ -1,10 +1,12 @@
 use bindings;
 use definitions.enums;
 use reflection.members.{VariantBitLayout, VariantFieldOf, VariantOf}
+use reflection.struct_init.VariantInit;
 
 {- Type-safe enum variant inspection, proof-carrying handles, field projection, and structural construction. -}
 pub use VariantBitLayout;
 pub use VariantFieldOf;
+pub use VariantInit;
 pub use VariantOf;
 pub use bindings.{
     VariantFieldType,

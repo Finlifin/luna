@@ -816,6 +816,7 @@ pub pure comptime fn integer_to_float(value: Integer) -> Float {
 
 pub const tuple_len: pure comptime fn(Type) -> ?usize = .tuple_len'builtin;
 pub const tuple_elem: pure comptime fn(Type, usize) -> ?Type = .tuple_elem'builtin;
+pub const comptime_array_from_list: pure comptime fn(comptime T: Type, comptime N: usize, List<T>) -> Array<T, N> = .comptime_array_from_list'builtin;
 
 pub fn tuple_elem_ptr(ptr: *T, comptime index: usize) -> &ptr *U
 where

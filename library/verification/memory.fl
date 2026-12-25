@@ -123,6 +123,14 @@ pub spec fn external_io_effect(v: MemoryView) -> MemoryEffect {
     modify(v) and read(.heap, .external) and write(.heap, .external) and kill(v, .heap, .external) and system()
 }
 
+pub spec fn decode_into_effect(cursor: MemoryView, borrowed_view: MemoryView, dst: MemoryView) -> MemoryEffect {
+    modify(cursor) and write(dst) and connect(borrowed_view, dst) and heap_effect()
+}
+
+pub spec fn slot_store_effect(slot: MemoryView, value_reach: MemoryView, value_cell: MemoryView) -> MemoryEffect {
+    modify(slot, value_reach) and connect(value_cell, slot) and heap_effect()
+}
+
 -- Unified HO-DOSL view containment (`sub ⊆ sup`).
 pub spec fn sub_view(sub: MemoryView, sup: MemoryView) -> bool {
     mem_sub_view(sub, sup)

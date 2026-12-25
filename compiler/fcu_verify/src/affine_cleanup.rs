@@ -7070,6 +7070,9 @@ pub fn verify_affine_and_cleanup(
                             && !p.ends_with(".SourceSpan")
                             && !p.ends_with(".CallerLocation")
                             && !p.ends_with(".StructInit")
+                            && !p.ends_with(".InPlaceStructInit")
+                            && !p.ends_with(".TupleInit")
+                            && !p.ends_with(".VariantInit")
                     })
             }
             semantic_pool::TermData::NormalForm { head, .. } => fcu

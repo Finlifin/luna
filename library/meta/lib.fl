@@ -121,7 +121,7 @@ pub use code_types.{
 pub use conversions.{ComptimeDefault, ComptimeFrom, ComptimeInto, ComptimeTryFrom, ComptimeTryInto}
 pub use data_float.Float;
 pub use data_patterns.{ComptimeListPatternView, ComptimeStableListPatternView}
-pub use data_text.{ComptimeFromStr, ComptimeTextBytes, decode_utf8_char, decode_utf8_char_back, str_from_char}
+pub use data_text.{ComptimeFromStr, ComptimeTextBytes, ascii_byte, decode_utf8_char, decode_utf8_char_back, str_from_char}
 pub use def_common.{AssocItemSpec, AttributeSpec, BuildErr, ClauseSpec, FieldSpec, ItemHandle, ParamSpec}
 pub use def_functions.FunctionBuilder;
 pub use def_impls.ImplBuilder;
@@ -196,7 +196,7 @@ pub use reflection_items.{
     reflect_union,
 }
 pub use reflection_members.{FieldOf, VariantBitLayout, VariantFieldOf, VariantOf}
-pub use reflection_struct_init.StructInit;
+pub use reflection_struct_init.{InPlaceStructInit, StructInit, TupleInit, VariantInit}
 pub use resources.ComptimeClone;
 pub use set.Set;
 pub use struct_builders.StructBuilder;
@@ -279,6 +279,7 @@ pub mod math {
     pub use math_ext.{
         bf16_from_bits,
         bf16_to_bits,
+        bit_u64,
         f16_from_bits,
         f16_to_bits,
         f32_from_bits,
@@ -286,6 +287,7 @@ pub mod math {
         f64_from_bits,
         f64_to_bits,
         lgamma,
+        low_bits_u64,
         overflowing_add,
         overflowing_mul,
         overflowing_sub,
@@ -299,6 +301,7 @@ pub mod math {
         smul_with_overflow,
         ssub_sat,
         ssub_with_overflow,
+        u8_to_u64,
         uadd_sat,
         uadd_with_overflow,
         uint_borrowing_sub,

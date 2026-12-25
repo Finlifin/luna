@@ -1,4 +1,4 @@
-use bindings.{tuple_elem, tuple_len}
+use bindings.{comptime_array_from_list, tuple_elem, tuple_len}
 use mem.maybe_uninit.MaybeUninit;
 use mem.raw as raw;
 use mem.slice.Slice;
@@ -244,6 +244,20 @@ impl Array<T, N> where T, N: usize {
             i = i + 1;
         }
         buf.into_array()
+    }
+
+    pub pure comptime fn from_comptime_list(items: List<T>) -> Array<T, N> {
+        comptime_array_from_list(T, N, items)
+    }
+
+    pub pure comptime fn comptime_from_fn(lambda f: %c pure comptime fn(usize) -> T) -> Array<T, N> where c: Type.vars.Closure {
+        var items: List<T> = [];
+        var i: usize = 0;
+        while i < N {
+            items = items ++ [f(i)];
+            i = i + 1;
+        }
+        comptime_array_from_list(T, N, items)
     }
 
     pub fn try_from_fn(f: %c fn(usize) -> !E T) -> !E Array<T, N>

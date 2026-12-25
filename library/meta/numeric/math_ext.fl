@@ -1,4 +1,4 @@
-use builtin.{Tuple, bf16, bool, f16, f32, f64, i128, i16, i32, i64, i8, isize, u128, u16, u32, u64, u8, usize}
+use builtin.{Integer, Tuple, bf16, bool, f16, f32, f64, i128, i16, i32, i64, i8, isize, u128, u16, u32, u64, u8, usize}
 use numeric.scalar_math;
 
 {-
@@ -294,4 +294,28 @@ where
     let diff = scalar_math.wrapping_sub(ab, c);
     let o2 = scalar_math.sub_overflow(ab, c);
     (diff, o1 or o2)
+}
+
+{- Single-bit `u64` mask (`1u64 << shift`), returning `0u64` outside `0..64`. -}
+pub pure comptime fn bit_u64(shift: Integer) -> u64 {
+    if shift < 0 or shift >= 64 {
+        return 0u64;
+    }
+    scalar_math.wrapping_shl(1u64, shift.as(u32))
+}
+
+{- Mask with the lowest `count` bits set (`0u64` when `count <= 0`, all-ones when `count >= 64`). -}
+pub pure comptime fn low_bits_u64(count: Integer) -> u64 {
+    if count <= 0 {
+        return 0u64;
+    }
+    if count >= 64 {
+        return 0xFFFFFFFFFFFFFFFFu64;
+    }
+    scalar_math.wrapping_shl(1u64, count.as(u32)) - 1u64
+}
+
+{- Lossless widening of `u8` to `u64` at comptime. -}
+pub pure comptime fn u8_to_u64(b: u8) -> u64 {
+    b.as(u64)
 }

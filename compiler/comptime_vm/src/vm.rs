@@ -5637,6 +5637,86 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 let rhs = args[args.len() - 1];
                 return eval_list_concat_val(&mut self.arena, pool, lhs, rhs, eff_result_ty);
             }
+            "comptime_array_from_list" if args.len() >= 3 => {
+                let raw_elem = self.freeze_to_term(args[0], FreezeMode::MaterializeClosed)?;
+                let elem_ty = self.resolve_active_type_term(raw_elem);
+                let expected_len =
+                    crate::val_ops::read_usize_val(&self.arena, self.host.pool(), args[1])?;
+                let raw_len = self.freeze_to_term(args[1], FreezeMode::MaterializeClosed)?;
+                let len_term = self.resolve_active_type_term(raw_len);
+                let tid = self.host.tid();
+                let eff_result_ty = match self.host.pool().view(result_ty) {
+                    TermData::NormalForm { head, sort, .. } => self.host.pool().intern_term(
+                        tid,
+                        &TermKey::NormalForm {
+                            head,
+                            args: &[elem_ty, len_term],
+                            sort,
+                        },
+                    ),
+                    _ => {
+                        if let Some(arr_decl) =
+                            self.host.fcu().and_then(|f| f.protocols.array_nf_decl)
+                        {
+                            self.host.pool().intern_term(
+                                tid,
+                                &TermKey::NormalForm {
+                                    head: arr_decl,
+                                    args: &[elem_ty, len_term],
+                                    sort: semantic_pool::Sort::Type,
+                                },
+                            )
+                        } else {
+                            self.resolve_active_type_term(result_ty)
+                        }
+                    }
+                };
+                let list_arg = args[2];
+                let elems: Vec<ComptimeVal> = if let Some(obj) = self.arena.get(list_arg) {
+                    match obj {
+                        ArenaObj::List { elems, .. } | ArenaObj::Tuple { elems } => elems.to_vec(),
+                        other => {
+                            return Err(VmError::TypeMismatch {
+                                expected: "comptime list",
+                                detail: format!("`comptime_array_from_list` got arena {other:?}"),
+                            });
+                        }
+                    }
+                } else if let Some(term) = list_arg.as_term() {
+                    match self.host.pool().view(term) {
+                        TermData::ValListConcat { parts, .. } => {
+                            parts.into_iter().map(ComptimeVal::term).collect()
+                        }
+                        TermData::ValTuple(parts) => {
+                            parts.into_iter().map(ComptimeVal::term).collect()
+                        }
+                        TermData::ValNominal { fields, .. } => {
+                            fields.into_iter().map(ComptimeVal::term).collect()
+                        }
+                        _ => {
+                            return Err(VmError::TypeMismatch {
+                                expected: "comptime list",
+                                detail: format!(
+                                    "`comptime_array_from_list` called on non-list value: {:?}",
+                                    self.host.pool().view(term)
+                                ),
+                            });
+                        }
+                    }
+                } else {
+                    return Err(VmError::TypeMismatch {
+                        expected: "comptime list",
+                        detail: format!("`comptime_array_from_list` called on {list_arg}"),
+                    });
+                };
+                if elems.len() != expected_len {
+                    return Err(VmError::CompileError(format!(
+                        "Array.from_comptime_list: list length {} does not match Array length {expected_len}",
+                        elems.len()
+                    )));
+                }
+                return self.arena.alloc_list(eff_result_ty, elems);
+            }
             "comptime_integer_div_trunc" if args.len() >= 2 => {
                 let target = self.host.target_data();
                 return eval_int_binary_val(
@@ -6593,6 +6673,74 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     &TermKey::ValListConcat {
                         ty: eff_result_ty,
                         parts: &combined,
+                    },
+                ))
+            }
+            "comptime_array_from_list" if args.len() >= 3 => {
+                let elem_ty = self.resolve_active_type_term(args[0]);
+                let len_term = self.resolve_active_type_term(args[1]);
+                let expected_len = crate::ops_kernel::term_to_integer(self.pool(), len_term)
+                    .ok()
+                    .and_then(|bi| bi.to_u128().ok())
+                    .and_then(|n| usize::try_from(n).ok())
+                    .ok_or_else(|| VmError::TypeMismatch {
+                        expected: "non-negative usize",
+                        detail: format!(
+                            "`comptime_array_from_list` invalid array length: {:?}",
+                            self.pool().view(len_term)
+                        ),
+                    })?;
+                let eff_result_ty = match self.pool().view(_result_ty) {
+                    TermData::NormalForm { head, sort, .. } => self.pool().intern_term(
+                        tid,
+                        &TermKey::NormalForm {
+                            head,
+                            args: &[elem_ty, len_term],
+                            sort,
+                        },
+                    ),
+                    _ => {
+                        if let Some(arr_decl) =
+                            self.host.fcu().and_then(|f| f.protocols.array_nf_decl)
+                        {
+                            self.pool().intern_term(
+                                tid,
+                                &TermKey::NormalForm {
+                                    head: arr_decl,
+                                    args: &[elem_ty, len_term],
+                                    sort: semantic_pool::Sort::Type,
+                                },
+                            )
+                        } else {
+                            self.resolve_active_type_term(_result_ty)
+                        }
+                    }
+                };
+                let items: Vec<TermId> = match self.pool().view(args[2]) {
+                    TermData::ValListConcat { parts, .. } => parts.into_iter().collect(),
+                    TermData::ValTuple(parts) => parts.into_iter().collect(),
+                    TermData::ValNominal { fields, .. } => fields.into_iter().collect(),
+                    _ => {
+                        return Err(VmError::TypeMismatch {
+                            expected: "comptime list",
+                            detail: format!(
+                                "`comptime_array_from_list` called on non-list value: {:?}",
+                                self.pool().view(args[2])
+                            ),
+                        });
+                    }
+                };
+                if items.len() != expected_len {
+                    return Err(VmError::CompileError(format!(
+                        "Array.from_comptime_list: list length {} does not match Array length {expected_len}",
+                        items.len()
+                    )));
+                }
+                Ok(self.pool().intern_term(
+                    tid,
+                    &TermKey::ValListConcat {
+                        ty: eff_result_ty,
+                        parts: &items,
                     },
                 ))
             }

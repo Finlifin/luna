@@ -24,5 +24,5 @@ pub use optional.{ComptimeOptionalOps, ComptimeOptionalUnwrap}
 pub use patterns.{ComptimeListPatternView, ComptimeStableListPatternView}
 pub use resources.ComptimeClone;
 pub use set.Set;
-pub use text.{ComptimeFromStr, ComptimeTextBytes, decode_utf8_char, decode_utf8_char_back, str_from_char}
+pub use text.{ComptimeFromStr, ComptimeTextBytes, ascii_byte, decode_utf8_char, decode_utf8_char_back, str_from_char}
 pub use types.bindings.List;

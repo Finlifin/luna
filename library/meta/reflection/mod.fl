@@ -23,7 +23,7 @@ pub use items.{
     reflect_union,
 }
 pub use members.{FieldOf, VariantBitLayout, VariantFieldOf, VariantOf}
-pub use struct_init.StructInit;
+pub use struct_init.{InPlaceStructInit, StructInit, TupleInit, VariantInit}
 pub use structure.{
     AttributeArg,
     AttributeInfo,

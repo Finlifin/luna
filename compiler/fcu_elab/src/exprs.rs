@@ -5383,6 +5383,9 @@ fn is_comptime_only_term_rec(
                     && !p.ends_with(".SourceSpan")
                     && !p.ends_with(".CallerLocation")
                     && !p.ends_with(".StructInit")
+                    && !p.ends_with(".InPlaceStructInit")
+                    && !p.ends_with(".TupleInit")
+                    && !p.ends_with(".VariantInit")
             }) {
                 return true;
             }
@@ -5484,6 +5487,9 @@ fn is_comptime_only_term_ensured_rec(
                     && !p.ends_with(".SourceSpan")
                     && !p.ends_with(".CallerLocation")
                     && !p.ends_with(".StructInit")
+                    && !p.ends_with(".InPlaceStructInit")
+                    && !p.ends_with(".TupleInit")
+                    && !p.ends_with(".VariantInit")
             }) {
                 return true;
             }
@@ -23328,7 +23334,8 @@ fn check_meta_structural_builtin_call(
                 }
                 return Ok(());
             }
-            ("StructInit", "new" | "put" | "finish" | "finish_unchecked") => {
+            ("StructInit", "new" | "put" | "finish" | "finish_unchecked")
+            | ("InPlaceStructInit", "new" | "put" | "commit" | "commit_unchecked") => {
                 let container_ty = if name == "new" {
                     ret_ty.map(|r| r.core).unwrap_or(TermId::ANY_TYPE)
                 } else if let Some((_, self_tr)) = args.first() {
@@ -23359,7 +23366,7 @@ fn check_meta_structural_builtin_call(
                         span,
                         Some(2202),
                         format!(
-                            "`StructInit.{name}` requires a struct or newtype target, found `{}`",
+                            "`{pnom}.{name}` requires a struct or newtype target, found `{}`",
                             elab.format_term(target_ty)
                         ),
                     );
@@ -23392,7 +23399,7 @@ fn check_meta_structural_builtin_call(
                                 span,
                                 Some(2211),
                                 format!(
-                                    "cannot initialize field `{field_name}` of bit-packed struct via `StructInit.put`"
+                                    "cannot initialize field `{field_name}` of bit-packed struct via `{pnom}.put`"
                                 ),
                             );
                             return Err(ElabError::Failed(diag));
@@ -23402,6 +23409,90 @@ fn check_meta_structural_builtin_call(
                     for (idx, f) in fields.iter().enumerate() {
                         let fname = elab.pool().sym_str(f.name).to_string();
                         check_struct_field_visibility(exec, elab, sdecl, idx, &fname, span)?;
+                    }
+                }
+                return Ok(());
+            }
+            (
+                "VariantInit",
+                "new" | "put" | "put_index" | "has" | "finish" | "finish_unchecked",
+            ) => {
+                let container_ty = if name == "new" {
+                    ret_ty.map(|r| r.core).unwrap_or(TermId::ANY_TYPE)
+                } else if let Some((_, self_tr)) = args.first() {
+                    match elab.pool().view(self_tr.core) {
+                        TermData::Pointer(inner) => inner,
+                        _ => self_tr.core,
+                    }
+                } else {
+                    TermId::ANY_TYPE
+                };
+                let (enum_ty, vidx_term) = match elab.pool().view(container_ty) {
+                    TermData::Nominal { args: targs, .. } => {
+                        let mut it = targs.into_iter();
+                        let e = it.next().unwrap_or(TermId::ANY_TYPE);
+                        let v = it.next().unwrap_or(TermId::ANY_TYPE);
+                        (e, v)
+                    }
+                    _ => (TermId::ANY_TYPE, TermId::ANY_TYPE),
+                };
+                let TermData::Nominal { decl: edecl, .. } = elab.pool().view(enum_ty) else {
+                    return Ok(());
+                };
+                let Ok(hdr) = elab.pt.ensure_nominal_header(edecl, exec).copied() else {
+                    return Ok(());
+                };
+                if hdr.kind != DeclKind::Enum {
+                    let diag = elab.emit_error(
+                        span,
+                        Some(2202),
+                        format!(
+                            "`VariantInit.{name}` requires an enum type, found `{}`",
+                            elab.format_term(enum_ty)
+                        ),
+                    );
+                    return Err(ElabError::Failed(diag));
+                }
+                if enforce_visibility {
+                    check_nominal_visibility(elab, edecl, span)?;
+                }
+                let variants = decode_nominal_variants(elab.pool(), hdr.variants);
+                if let TermData::ValInt(big) = elab.pool().view(vidx_term)
+                    && let Some(vi) = big.to_u64().map(|x| x as usize)
+                {
+                    if vi >= variants.len() {
+                        let diag = elab.emit_error(
+                            span,
+                            Some(2202),
+                            format!(
+                                "`VariantInit.{name}` variant index {vi} out of bounds for `{}` ({} variants)",
+                                elab.format_term(enum_ty),
+                                variants.len()
+                            ),
+                        );
+                        return Err(ElabError::Failed(diag));
+                    }
+                    if matches!(name, "put" | "has")
+                        && args.len() >= 2
+                        && let Some(fvi_term) = extract_comptime_nominal_field(
+                            exec,
+                            elab,
+                            args[1].0,
+                            "raw_variant_index",
+                        )
+                        && let TermData::ValInt(fbig) = elab.pool().view(fvi_term)
+                        && let Some(fvi) = fbig.to_u64().map(|x| x as usize)
+                        && fvi != vi
+                    {
+                        let diag = elab.emit_error(
+                            span,
+                            Some(2202),
+                            format!(
+                                "`VariantInit.{name}` received field of variant {fvi}, expected variant {vi} of `{}`",
+                                elab.format_term(enum_ty)
+                            ),
+                        );
+                        return Err(ElabError::Failed(diag));
                     }
                 }
                 return Ok(());

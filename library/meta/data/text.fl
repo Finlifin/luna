@@ -1712,6 +1712,17 @@ pub pure comptime fn str_from_char(ch: char) -> str {
     str_bindings.from_char(ch)
 }
 
+{- Return the UTF-8 byte at `index` in `s`, or `0u8` when `index` is out of bounds. -}
+pub pure comptime fn ascii_byte(s: str, index: Integer) -> u8 {
+    if index < 0 {
+        return 0u8;
+    }
+    str_bindings.byte(s, index.as(u64)) match {
+        b? => b,
+        null => 0u8,
+    }
+}
+
 impl Symbol {
     pub pure comptime fn byte_length(self) -> u64 {
         str_bindings.symbol_byte_length(self)
