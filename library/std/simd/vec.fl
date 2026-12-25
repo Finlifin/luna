@@ -31,13 +31,13 @@ use simd.mask.Mask;
 
 comptime fn check_simd_bitcast(src: Type, n: usize, dst: Type, m: usize) -> bool {
     if not is_simd_lane(src) or not is_simd_lane(dst) {
-        builtin.compiler.compile_error("Simd.bitcast requires valid SIMD lane types");
+        meta.compilation.err("Simd.bitcast requires valid SIMD lane types");
     }
     if not is_valid_lane_count(n) or not is_valid_lane_count(m) {
-        builtin.compiler.compile_error("Simd.bitcast requires valid SIMD lane counts");
+        meta.compilation.err("Simd.bitcast requires valid SIMD lane counts");
     }
     if lane_bytes(src) * n != lane_bytes(dst) * m {
-        builtin.compiler.compile_error("Simd.bitcast requires source and destination vectors to have identical byte sizes");
+        meta.compilation.err("Simd.bitcast requires source and destination vectors to have identical byte sizes");
     }
     true
 }
@@ -516,7 +516,7 @@ where
 {
     assoc Output: Type = Self;
 
-    fn add(self, rhs: Self) -> Self = Simd<T, N>.add(self, rhs);
+    pure fn add(self, rhs: Self) -> Self = Simd<T, N>.add(self, rhs);
 }
 
 impl Sub for Simd<T, N>
@@ -528,7 +528,7 @@ where
 {
     assoc Output: Type = Self;
 
-    fn sub(self, rhs: Self) -> Self = Simd<T, N>.sub(self, rhs);
+    pure fn sub(self, rhs: Self) -> Self = Simd<T, N>.sub(self, rhs);
 }
 
 impl Mul for Simd<T, N>
@@ -540,7 +540,7 @@ where
 {
     assoc Output: Type = Self;
 
-    fn mul(self, rhs: Self) -> Self = Simd<T, N>.mul(self, rhs);
+    pure fn mul(self, rhs: Self) -> Self = Simd<T, N>.mul(self, rhs);
 }
 
 impl Div for Simd<T, N>
@@ -552,7 +552,7 @@ where
 {
     assoc Output: Type = Self;
 
-    fn div(self, rhs: Self) -> Self = Simd<T, N>.div(self, rhs);
+    pure fn div(self, rhs: Self) -> Self = Simd<T, N>.div(self, rhs);
 }
 
 impl Rem for Simd<T, N>
@@ -564,7 +564,7 @@ where
 {
     assoc Output: Type = Self;
 
-    fn rem(self, rhs: Self) -> Self = Simd<T, N>.rem(self, rhs);
+    pure fn rem(self, rhs: Self) -> Self = Simd<T, N>.rem(self, rhs);
 }
 
 impl Neg for Simd<T, N>
@@ -576,7 +576,7 @@ where
 {
     assoc Output: Type = Self;
 
-    fn neg(self) -> Self = Simd<T, N>.neg(self);
+    pure fn neg(self) -> Self = Simd<T, N>.neg(self);
 }
 
 impl Not for Simd<T, N>
@@ -589,7 +589,7 @@ where
 {
     assoc Output: Type = Self;
 
-    fn invert(self) -> Self = Simd<T, N>.bit_not(self);
+    pure fn invert(self) -> Self = Simd<T, N>.bit_not(self);
 }
 
 impl AddAssign for Simd<T, N>

@@ -11,7 +11,10 @@ use simd.backend.{has_bmi1, is_simd_lane, is_valid_lane_count}
 use simd.vec.Simd;
 use simd.x86;
 
-pub pure fn lane_mask_u64(comptime N: usize) -> u64 {
+pub pure fn lane_mask_u64(comptime N: usize) -> u64
+where
+    requires is_valid_lane_count(N),
+{
     inline if N >= 64usize { 0xFFFFFFFFFFFFFFFFu64 } else { builtin.math.wrapping_shl(1u64, N.as(u32)) -% 1u64 }
 }
 
@@ -39,11 +42,19 @@ pub pure fn blsi64_fast(x: u64) -> u64 {
     }
 }
 
-pub struct Mask where N: usize {
+pub struct Mask
+where
+    N: usize,
+    requires is_valid_lane_count(N),
+{
     bits: u64,
 }
 
-impl Mask<N> where N: usize {
+impl Mask<N>
+where
+    N: usize,
+    requires is_valid_lane_count(N),
+{
     pub pure fn lanes() -> usize = N;
 
     pub pure fn empty() -> Self {
@@ -126,29 +137,48 @@ impl Mask<N> where N: usize {
     where
         T :- Copy,
         requires is_simd_lane(T),
-        requires is_valid_lane_count(N),
     {
         Simd<T, N>.select(self, on_true, on_false)
     }
 }
 
-impl Clone for Mask<N> where N: usize {
+impl Clone for Mask<N>
+where
+    N: usize,
+    requires is_valid_lane_count(N),
+{
     fn clone(*self) -> Self = self.*;
 }
 
-impl Copy for Mask<N> where N: usize {}
+impl Copy for Mask<N>
+where
+    N: usize,
+    requires is_valid_lane_count(N),
+{}
 
-impl Eq for Mask<N> where N: usize {
+impl Eq for Mask<N>
+where
+    N: usize,
+    requires is_valid_lane_count(N),
+{
     fn eq(*self, other: *Self) -> bool = self.bits.* == other.bits.*;
 }
 
-impl Not for Mask<N> where N: usize {
+impl Not for Mask<N>
+where
+    N: usize,
+    requires is_valid_lane_count(N),
+{
     assoc Output: Type = Self;
 
-    fn invert(self) -> Self = Mask<N>.invert(self);
+    pure fn invert(self) -> Self = Mask<N>.invert(self);
 }
 
-impl Iterator for Mask<N> where N: usize {
+impl Iterator for Mask<N>
+where
+    N: usize,
+    requires is_valid_lane_count(N),
+{
     assoc Item: Type = usize;
 
     inline fn iterate(self) -> #emit_item<usize> void {
@@ -160,13 +190,21 @@ impl Iterator for Mask<N> where N: usize {
     }
 }
 
-impl IntoIterator for Mask<N> where N: usize {
+impl IntoIterator for Mask<N>
+where
+    N: usize,
+    requires is_valid_lane_count(N),
+{
     assoc Iter: Type = Self;
 
     inline fn into_iter(self) -> Self = self;
 }
 
-impl Debug for Mask<N> where N: usize {
+impl Debug for Mask<N>
+where
+    N: usize,
+    requires is_valid_lane_count(N),
+{
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         output.write_str("Mask<")!;
         N.fmt(output)!;

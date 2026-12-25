@@ -1,6 +1,6 @@
 use builtin.fmt.{ByteWriter, Debug}
-use builtin.mem.{drop as retire_value, stride_of as elem_stride_fast}
-use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, RawBlock, deliver_alloc}
+use builtin.mem.{drop as retire_value, drop_in_place, stride_of as elem_stride_fast}
+use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, RawBlock, TryCloneInAlloc, deliver_alloc}
 use mem.layout.Layout;
 use slice.Slice;
 
@@ -9,9 +9,9 @@ use slice.Slice;
     consuming iterator `VecDequeIter<T, .A, .allocator>`.
 
     Both are affine (`Once`), maintain power-of-two ring capacity (or `cap == 0`
-    for unallocated/ZST deques), drop all initialized elements in front-to-back
-    order on destruction, and route buffer allocation/deallocation through the
-    runtime-dependent allocator clause with zero storage overhead for globals.
+    for unallocated/ZST deques), drop all initialized elements in reverse index
+    order (LIFO) in-place on destruction, and route buffer allocation/deallocation
+    through the runtime-dependent allocator clause with zero storage overhead for globals.
 -}
 pub struct VecDeque
 where
@@ -78,6 +78,22 @@ pure fn ring_dec(idx: usize, cap: usize) -> usize {
     if idx == 0usize { cap - 1usize } else { idx - 1usize }
 }
 
+^attrs.compilation.inline_always
+fn retire_ring_range(addr: usize, head: usize, len: usize, cap: usize) where T {
+    inline if T :- Copy {
+        return;
+    } else {
+        var idx = len;
+        while idx > 0usize {
+            idx -= 1usize;
+            let slot = ring_index(head, idx, cap);
+            unsafe {
+                drop_in_place(builtin.mem.raw_ptr(T, slot_address(T, addr, slot)));
+            }
+        }
+    }
+}
+
 impl Drop for VecDeque<T, .A = A, .allocator = alloc>
 where
     T,
@@ -94,11 +110,7 @@ where
         self.raw_head.* = 0usize;
         self.raw_len.* = 0usize;
         self.raw_cap.* = 0usize;
-        for i in 0usize..len {
-            let slot = ring_index(head, i, cap);
-            let elem = unsafe { builtin.mem.raw_read(T, slot_address(T, addr, slot)) }
-            retire_value(elem);
-        }
+        retire_ring_range<T>(addr, head, len, cap);
         dealloc_deque_buffer<T, A>(alloc, addr, cap);
     }
 }
@@ -322,11 +334,7 @@ where
         let addr = self.raw_addr.*;
         self.raw_head.* = 0usize;
         self.raw_len.* = 0usize;
-        for i in 0usize..len {
-            let slot = ring_index(head, i, cap);
-            let elem = unsafe { builtin.mem.raw_read(T, slot_address(T, addr, slot)) }
-            retire_value(elem);
-        }
+        retire_ring_range<T>(addr, head, len, cap);
     }
 
     pub fn swap(*self, a: usize, b: usize) -> bool
@@ -404,14 +412,30 @@ where
     }
 }
 
-impl VecDeque<T, .A = A, .allocator = alloc>
+impl Default for VecDeque<T, .A = A, .allocator = alloc>
 where
-    T :- Clone,
+    T,
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    pub fn try_clone(*self) -> !AllocErr Self {
+    fn default() -> Self = VecDeque<T, .A = A, .allocator = alloc>.new();
+}
+
+impl Clone for VecDeque<T> where T :- Clone {
+    fn clone(*self) -> Self {
+        deliver_alloc<DefaultAllocator.default>(self.try_clone_in_alloc())
+    }
+}
+
+impl TryCloneInAlloc for VecDeque<T, .A = A, .allocator = alloc>
+where
+    T :- TryCloneInAlloc,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn try_clone_in_alloc(*self) -> !AllocErr Self {
         let len = self.raw_len.*;
         let cap = self.raw_cap.*;
         let head = self.raw_head.*;
@@ -420,13 +444,24 @@ where
         for i in 0usize..len {
             let slot = ring_index(head, i, cap);
             let ptr = unsafe { builtin.mem.raw_ptr(T, slot_address(T, base, slot)) }
-            out.push_back_reserved(i, i + 1usize, T.as(Clone).clone(ptr));
+            let cloned = T.as(TryCloneInAlloc).try_clone_in_alloc(ptr)!;
+            out.push_back_reserved(i, i + 1usize, cloned);
         }
         out
     }
+}
 
-    pub fn clone(*self) -> !DecideAllocErr(alloc) Self {
-        deliver_alloc<alloc>(self.try_clone())
+impl TryClone for VecDeque<T, .A = A, .allocator = alloc>
+where
+    T :- TryCloneInAlloc,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    assoc Err: Type = AllocErr;
+
+    fn try_clone(*self) -> !AllocErr Self {
+        self.try_clone_in_alloc()
     }
 }
 
@@ -459,11 +494,7 @@ where
         self.raw_head.* = 0usize;
         self.raw_len.* = 0usize;
         self.raw_cap.* = 0usize;
-        for i in 0usize..len {
-            let slot = ring_index(head, i, cap);
-            let elem = unsafe { builtin.mem.raw_read(T, slot_address(T, addr, slot)) }
-            retire_value(elem);
-        }
+        retire_ring_range<T>(addr, head, len, cap);
         dealloc_deque_buffer<T, A>(alloc, addr, cap);
     }
 }
@@ -515,14 +546,17 @@ where
     }
 }
 
-impl Eq for VecDeque<T, .A = A, .allocator = alloc>
+impl Eq<.Rhs = VecDeque<T, .A = B, .allocator = other_alloc>> for VecDeque<T, .A = A, .allocator = alloc>
 where
     T :- Eq,
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    B: Type,
+    requires B :- Allocator,
+    quote other_alloc: lift *B,
 {
-    fn eq(*self, other: *Self) -> bool {
+    fn eq(*self, other: *VecDeque<T, .A = B, .allocator = other_alloc>) -> bool {
         let len = self.raw_len.*;
         return false while len != other.raw_len.*;
         return true while len == 0usize;
@@ -650,6 +684,70 @@ impl ListPatternView for VecDequeSlice<T> where T :- Copy {
 
 unsafe impl StableListPatternView for VecDequeSlice<T> where T :- Copy {}
 
+{-
+    Non-consuming borrowed iterator yielding `*T` in front-to-back order over
+    a `VecDeque<T, .A, .allocator>`.
+-}
+pub struct VecDequeRefIter where T {
+    first: Slice<T>,
+    second: Slice<T>,
+}
+
+impl Clone for VecDequeRefIter<T> where T {
+    spec fn clone_view(*self) -> MemoryView {
+        union_view(self.first.*, self.second.*)
+    }
+
+    fn clone(*self) -> Self {
+        VecDequeRefIter<T> { first: self.first.*, second: self.second.* }
+    }
+}
+
+impl Copy for VecDequeRefIter<T> where T {}
+
+impl AsCell for VecDequeRefIter<T> where T {
+    spec fn as_cell(self) -> MemoryView {
+        union_view(self.first, self.second)
+    }
+}
+
+impl Iterator for VecDequeRefIter<T> where T {
+    assoc Item: Type = *T;
+
+    inline fn iterate(self) -> #emit_item<*T> void {
+        let n1 = self.first.len();
+        var i1: usize = 0usize;
+        while i1 < n1 {
+            let ptr? = self.first.get_ref(i1) else { break; }
+            emit_item(ptr)#;
+            i1 += 1usize;
+        }
+        let n2 = self.second.len();
+        var i2: usize = 0usize;
+        while i2 < n2 {
+            let ptr? = self.second.get_ref(i2) else { break; }
+            emit_item(ptr)#;
+            i2 += 1usize;
+        }
+    }
+}
+
+impl IntoIterator for VecDequeRefIter<T> where T {
+    assoc Iter: Type = Self;
+
+    spec fn iter_view(self) -> MemoryView {
+        self
+    }
+
+    inline fn into_iter(self) -> Self = self;
+}
+
+impl VecDequeSlice<T> where T {
+    pub fn iter(*self) -> &(self.first_part.*, self.second_part.*) VecDequeRefIter<T> {
+        VecDequeRefIter<T> { first: self.first_part.*, second: self.second_part.* }
+    }
+}
+
 impl VecDeque<T, .A = A, .allocator = alloc>
 where
     T,
@@ -657,6 +755,11 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
+    pub fn iter(*self) -> &self.buffer() VecDequeRefIter<T> {
+        let slices = self.as_slices();
+        VecDequeRefIter<T> { first: slices.first_part, second: slices.second_part }
+    }
+
     pub fn as_slices(*self) -> &self.buffer() VecDequeSlice<T> {
         let len = self.raw_len.*;
         return VecDequeSlice<T>.empty() while len == 0usize;

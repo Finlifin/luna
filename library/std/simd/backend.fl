@@ -101,13 +101,7 @@ pub pure comptime fn is_simd_lane(T: Type) -> bool {
 }
 
 pub pure comptime fn lane_bytes(T: Type) -> usize {
-    when {
-        T == u8 or T == i8 => 1usize,
-        T == u16 or T == i16 => 2usize,
-        T == u32 or T == i32 or T == f32 => 4usize,
-        T == u64 or T == i64 or T == f64 => 8usize,
-        else => 1usize,
-    }
+    if is_simd_lane(T) { Type.size_of(T) } else { 1usize }
 }
 
 pub pure comptime fn is_valid_lane_count(N: usize) -> bool {
@@ -129,7 +123,7 @@ where
         T == i64 => 0i64,
         T == f32 => 0.0f32,
         T == f64 => 0.0f64,
-        else => builtin.compiler.compile_error("zero_lane requires a supported SIMD lane type"),
+        else => meta.compilation.err("zero_lane requires a supported SIMD lane type"),
     }
 }
 
@@ -184,20 +178,6 @@ pub pure comptime fn native_vector_bytes() -> usize {
 }
 
 pub pure comptime fn native_lanes(T: Type) -> usize {
-    let bytes = native_vector_bytes();
     let eb = lane_bytes(T);
-    when {
-        bytes == 64usize and eb == 1usize => 64usize,
-        bytes == 64usize and eb == 2usize => 32usize,
-        bytes == 64usize and eb == 4usize => 16usize,
-        bytes == 64usize and eb == 8usize => 8usize,
-        bytes == 32usize and eb == 1usize => 32usize,
-        bytes == 32usize and eb == 2usize => 16usize,
-        bytes == 32usize and eb == 4usize => 8usize,
-        bytes == 32usize and eb == 8usize => 4usize,
-        eb == 1usize => 16usize,
-        eb == 2usize => 8usize,
-        eb == 4usize => 4usize,
-        else => 2usize,
-    }
+    if eb == 0usize { native_vector_bytes() } else { native_vector_bytes() / eb }
 }

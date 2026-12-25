@@ -12,7 +12,10 @@
     writers (`write_u16`, `write_u32`, `write_u64`, `write_u128`, `write_usize`)
     while preserving bit-exact SipHash-1-3 output.
 -}
+use builtin.atomics.{AtomicOrdering, AtomicU32, AtomicU64, static_atomic_u32, static_atomic_u64}
 use builtin.text.str_data_addr;
+use hal;
+use hint.spin_loop;
 
 const SIP_K0: u64 = 8317987319222330741; -- 0x736f6d6570736575
 const SIP_K1: u64 = 7237128888997146477; -- 0x646f72616e646f6d
@@ -333,20 +336,78 @@ impl Hasher for DefaultHasher {
     }
 }
 
+static process_seed_state: AtomicU32 = static_atomic_u32(0u32);
+static process_seed_k0: AtomicU64 = static_atomic_u64(0u64);
+static process_seed_k1: AtomicU64 = static_atomic_u64(0u64);
+static process_seed_counter: AtomicU64 = static_atomic_u64(1u64);
+
+pure fn splitmix64(x: u64) -> u64 {
+    var z = add64(x, 0x9e3779b97f4a7c15u64);
+    z = builtin.math.wrapping_mul(xor64(z, shr64(z, 30u32)), 0xbf58476d1ce4e5b9u64);
+    z = builtin.math.wrapping_mul(xor64(z, shr64(z, 27u32)), 0x94d049bb133111ebu64);
+    xor64(z, shr64(z, 31u32))
+}
+
+fn init_process_seed() {
+    process_seed_state.compare_exchange(0u32, 1u32, AtomicOrdering.acq_rel, AtomicOrdering.acquire) match {
+        _! => {
+            var entropy = Array<u8, 16>.from_repeat(0u8);
+            var k0: u64 = 0u64;
+            var k1: u64 = 0u64;
+            hal.getrandom(entropy.as_slice()) match {
+                _! => {
+                    let base = entropy.as_slice().as_addr();
+                    k0 = unsafe { builtin.mem.raw_read_unaligned(u64, base) }
+                    k1 = unsafe { builtin.mem.raw_read_unaligned(u64, base +% 8usize) }
+                },
+                error _ => {
+                    -- Fallback for targets without OS CSPRNG (e.g. freestanding wasm).
+                    let (m_sec, m_ns) = hal.monotonic_now();
+                    let (r_sec, r_ns) = hal.realtime_now();
+                    let stack_mix = unsafe { builtin.mem.ptr_addr(entropy.ref) }.as(u64);
+                    let pid_mix = hal.pid().as(u64);
+                    k0 = splitmix64(xor64(m_sec, xor64(shl64(m_ns.as(u64), 32u32), stack_mix)));
+                    k1 = splitmix64(xor64(r_sec, xor64(shl64(r_ns.as(u64), 32u32), pid_mix)));
+                },
+            }
+            if k0 == 0u64 and k1 == 0u64 {
+                k0 = 0x2d358dccaa6c78a5u64;
+                k1 = 0x8bb84b93962eacc9u64;
+            }
+            process_seed_k0.store(k0, AtomicOrdering.relaxed);
+            process_seed_k1.store(k1, AtomicOrdering.relaxed);
+            process_seed_state.store(2u32, AtomicOrdering.release);
+        },
+        error _ => {
+            while process_seed_state.load(AtomicOrdering.acquire) != 2u32 {
+                spin_loop();
+            }
+        },
+    }
+}
+
 pub struct RandomState {
     key0: u64,
     key1: u64,
 }
 
-derive Clone, Copy for RandomState;
+derive Clone, Copy, Eq for RandomState;
 
 impl RandomState {
     pub pure fn from_keys(key0: u64, key1: u64) -> Self {
         RandomState { key0: key0, key1: key1 }
     }
 
-    pub pure fn new() -> Self {
-        RandomState { key0: 506097522914230528, key1: 1084818905618843912 }
+    pub fn new() -> Self {
+        if process_seed_state.load(AtomicOrdering.acquire) != 2u32 {
+            init_process_seed();
+        }
+        let base0 = process_seed_k0.load(AtomicOrdering.relaxed);
+        let base1 = process_seed_k1.load(AtomicOrdering.relaxed);
+        let seq = process_seed_counter.fetch_add(1u64, AtomicOrdering.relaxed);
+        let k0 = splitmix64(xor64(base0, seq));
+        let k1 = splitmix64(xor64(base1, builtin.math.wrapping_mul(seq, 0x9e3779b97f4a7c15u64)));
+        RandomState { key0: k0, key1: k1 }
     }
 }
 

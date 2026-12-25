@@ -1,17 +1,19 @@
+use builtin.SliceIter;
 use builtin.fmt.{ByteWriter, Debug}
-use builtin.mem.{checked_stride_of as elem_stride, drop as retire_value}
+use builtin.mem.{checked_stride_of as elem_stride, drop as retire_value, drop_in_place}
 use collections.slice.{Slice, SliceBounds}
-use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, RawBlock, deliver_alloc}
+use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, RawBlock, TryCloneInAlloc, deliver_alloc}
 use mem.layout.Layout;
 
 {-
     Growable heap-allocated contiguous sequence `Vec<T, .A, .allocator>` and its
     consuming iterator `VecIter<T, .A, .allocator>`.
 
-    Both are affine (`Once`) and drop every initialized element in forward order
-    before releasing the backing `RawBlock` through their runtime-dependent
-    allocator. Zero-sized elements never allocate OS memory while still
-    tracking element count and running `T`'s `Drop` on destruction or removal.
+    Both are affine (`Once`) and drop every initialized element in reverse index
+    order (LIFO) in-place before releasing the backing `RawBlock` through their
+    runtime-dependent allocator. Zero-sized elements never allocate OS memory
+    while still tracking element count and running `T`'s `Drop` on destruction
+    or removal.
 -}
 pub struct Vec
 where
@@ -54,16 +56,19 @@ where
 }
 
 -- A Copy value cannot own a destructor, even transitively. For other
--- types retire exactly the initialized suffix, in element order. The
--- owner has already published its shortened length.
+-- types retire exactly the initialized range in reverse index order (LIFO)
+-- in-place via `drop_in_place`. The owner has already published its new length.
 ^attrs.compilation.inline_always
 fn retire_range(addr: usize, start: usize, end: usize) where T {
     inline if T :- Copy {
         return;
     } else {
-        for i in start..end {
-            let elem = unsafe { builtin.mem.raw_read(T, slot_address(T, addr, i)) }
-            retire_value(elem);
+        var idx = end;
+        while idx > start {
+            idx -= 1usize;
+            unsafe {
+                drop_in_place(builtin.mem.raw_ptr(T, slot_address(T, addr, idx)));
+            }
         }
     }
 }
@@ -201,6 +206,13 @@ where
         unsafe { Slice<T>.from_raw_parts(self.as_addr(), self.raw_len.*) }
     }
 
+    pub fn iter(*self) -> &self.buffer() SliceIter<T>
+    where
+        outcomes read(self) and system(),
+    {
+        self.as_slice().into_iter()
+    }
+
     ^attrs.compilation.inline_always
     pub fn get_ref(*self, index: usize) -> &self.buffer() ?*T
     where
@@ -211,7 +223,8 @@ where
     }
 
     pub unsafe fn set_len(*self, new_len: usize)
-    where outcomes write(self.raw_len)
+    where
+        outcomes write(self.raw_len),
     {
         self.raw_len.* = new_len;
     }
@@ -604,7 +617,9 @@ where
         if index < self.raw_len.* {
             let slot = slot_address(T, self.raw_addr.*, index);
             let old = unsafe { builtin.mem.raw_read(T, slot) }
-            unsafe { builtin.mem.raw_write(slot, value); }
+            unsafe {
+                builtin.mem.raw_write(slot, value);
+            }
             retire_value(old);
             true
         } else {
@@ -956,26 +971,53 @@ where
     }
 }
 
-impl Vec<T, .A = A, .allocator = alloc>
+impl Default for Vec<T, .A = A, .allocator = alloc>
 where
-    T :- Clone,
+    T,
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    pub fn try_clone(*self) -> !AllocErr Self {
+    fn default() -> Self = Vec<T, .A = A, .allocator = alloc>.new();
+}
+
+impl Clone for Vec<T> where T :- Clone {
+    fn clone(*self) -> Self {
+        deliver_alloc<DefaultAllocator.default>(self.try_clone_in_alloc())
+    }
+}
+
+impl TryCloneInAlloc for Vec<T, .A = A, .allocator = alloc>
+where
+    T :- TryCloneInAlloc,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn try_clone_in_alloc(*self) -> !AllocErr Self {
         let len = self.raw_len.*;
         var out = Self.try_with_capacity(len)!;
         let base = self.raw_addr.*;
         for i in 0usize..len {
             let ptr = unsafe { builtin.mem.raw_ptr(T, slot_address(T, base, i)) }
-            out.try_push(T.as(Clone).clone(ptr))!;
+            let cloned = T.as(TryCloneInAlloc).try_clone_in_alloc(ptr)!;
+            out.push_reserved(i, cloned);
         }
         out
     }
+}
 
-    pub fn clone(*self) -> !DecideAllocErr(alloc) Self {
-        deliver_alloc<alloc>(self.try_clone())
+impl TryClone for Vec<T, .A = A, .allocator = alloc>
+where
+    T :- TryCloneInAlloc,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    assoc Err: Type = AllocErr;
+
+    fn try_clone(*self) -> !AllocErr Self {
+        self.try_clone_in_alloc()
     }
 }
 
@@ -1056,14 +1098,17 @@ where
     }
 }
 
-impl Eq for Vec<T, .A = A, .allocator = alloc>
+impl Eq<.Rhs = Vec<T, .A = B, .allocator = other_alloc>> for Vec<T, .A = A, .allocator = alloc>
 where
     T :- Eq,
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
+    B: Type,
+    requires B :- Allocator,
+    quote other_alloc: lift *B,
 {
-    fn eq(*self, other: *Self) -> bool {
+    fn eq(*self, other: *Vec<T, .A = B, .allocator = other_alloc>) -> bool {
         let len = self.raw_len.*;
         return false while len != other.raw_len.*;
         return true while len == 0usize;
@@ -1270,6 +1315,33 @@ where
     }
 }
 
+impl VariadicCollector for Vec<T> where T {
+    assoc Tmp: pure comptime fn(Type) -> Type = |_s: Type| -> Type { void }
+
+    fn variadic_init() -> Tmp(S) where S {
+        ()
+    }
+
+    fn variadic_collect(_tmp: *Tmp(S), args: S) -> &args Self where S {
+        inline if Type.predicates.is_tuple(S) {
+            var out = Vec<T>.new();
+            inline for (_idx, elem) in args'tuple_indexed {
+                inline if elem'type == T {
+                    out.push(elem);
+                } else {
+                    retire_value(elem);
+                    assumes false;
+                }
+            }
+            out
+        } else {
+            retire_value(args);
+            assumes false;
+            Vec<T>.new()
+        }
+    }
+}
+
 impl TryVariadicCollector for Vec<T, .A = A, .allocator = alloc>
 where
     T,
@@ -1299,5 +1371,36 @@ where
             assumes false;
             Self.new()
         }
+    }
+}
+
+fn splice_meta_list() -> Vec<T.RuntimeTarget>
+where
+    T :- Splice,
+    items: meta.List<T>,
+    outcomes read(.heap) and write(.heap) and kill(.heap) and system(),
+{
+    const count_int: Integer = items.len();
+    const count: usize = count_int.as(usize);
+    var out = Vec<T.RuntimeTarget>.with_capacity(count);
+    inline for i in 0..count_int {
+        const elem: T = items[i];
+        out.push(T.as(Splice).splice(elem));
+    }
+    out
+}
+
+impl Splice for meta.List<T> where T :- Splice {
+    assoc RuntimeTarget: Type = Vec<T.RuntimeTarget>;
+
+    spec fn splice_effect() -> MemoryEffect {
+        read(.heap) and write(.heap) and kill(.heap) and system()
+    }
+
+    fn splice(comptime data: meta.List<T>) -> Vec<T.RuntimeTarget>
+    where
+        outcomes read(.heap) and write(.heap) and kill(.heap) and system(),
+    {
+        splice_meta_list<T, .items = data>()
     }
 }

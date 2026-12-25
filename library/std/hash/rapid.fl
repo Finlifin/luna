@@ -15,6 +15,7 @@
     - Passes full SMHasher avalanche and collision quality tests.
 -}
 use builtin.text.str_data_addr;
+use sync.marker.{Send, Sync}
 
 -- Official RapidHash / WyHash high-entropy odd secrets
 const SECRET0: u64 = 3270296086371170211;   -- 0x2d358dccaa6c78a5
@@ -152,21 +153,83 @@ pub fn rapid_hash_str(text: str, .seed: u64 = DEFAULT_SEED) -> u64 {
 
 pub struct RapidHasher {
     state: u64,
+    tail: u64,
+    length: u64,
 }
 
 derive Clone, Copy for RapidHasher;
 
+unsafe impl Send for RapidHasher {}
+
+unsafe impl Sync for RapidHasher {}
+
 impl RapidHasher {
     pub pure fn new() -> Self {
-        RapidHasher { state: DEFAULT_SEED }
+        RapidHasher { state: DEFAULT_SEED, tail: 0u64, length: 0u64 }
     }
 
     pub pure fn with_seed(seed: u64) -> Self {
-        RapidHasher { state: seed }
+        RapidHasher { state: seed, tail: 0u64, length: 0u64 }
     }
 
-    fn absorb_u64(*self, v: u64) -> void {
-        self.state.* = rapid_mix(xor64(self.state.*, SECRET0), xor64(v, SECRET1));
+    fn absorb_word(*self, word: u64) -> void {
+        self.state.* = rapid_mix(xor64(self.state.*, SECRET0), xor64(word, SECRET1));
+    }
+
+    unsafe fn write_raw_bytes(*self, base: usize, len: usize) -> void {
+        return while len == 0usize;
+        let len_u64 = builtin.compiler.try_usize_to_u64(len).unwrap_or(0u64);
+        var pos: usize = 0usize;
+        let nt = self.length.*'bitvec[0..3].as(u8);
+        if nt != 0u8 {
+            let need = (8u8 - nt).as(usize);
+            if len < need {
+                var shift: u32 = nt.as(u32) * 8u32;
+                var tail = self.tail.*;
+                while pos < len {
+                    let b = builtin.mem.raw_read(u8, base +% pos);
+                    tail = or64(tail, shl64(b.as(u64), shift));
+                    shift += 8u32;
+                    pos += 1usize;
+                }
+                self.tail.* = tail;
+                self.length.* = self.length.* +% len_u64;
+                return;
+            }
+            var shift: u32 = nt.as(u32) * 8u32;
+            var tail = self.tail.*;
+            while pos < need {
+                let b = builtin.mem.raw_read(u8, base +% pos);
+                tail = or64(tail, shl64(b.as(u64), shift));
+                shift += 8u32;
+                pos += 1usize;
+            }
+            self.absorb_word(tail);
+            self.tail.* = 0u64;
+        }
+
+        -- Fast path: absorb 8-byte little-endian words directly into registers.
+        var state = self.state.*;
+        while pos + 8usize <= len {
+            let word = read_u64_unaligned(base +% pos);
+            state = rapid_mix(xor64(state, SECRET0), xor64(word, SECRET1));
+            pos += 8usize;
+        }
+        self.state.* = state;
+
+        -- Pack remaining tail bytes (< 8) in little-endian order.
+        if pos < len {
+            var tail: u64 = 0u64;
+            var shift: u32 = 0u32;
+            while pos < len {
+                let b = builtin.mem.raw_read(u8, base +% pos);
+                tail = or64(tail, shl64(b.as(u64), shift));
+                shift += 8u32;
+                pos += 1usize;
+            }
+            self.tail.* = tail;
+        }
+        self.length.* = self.length.* +% len_u64;
     }
 }
 
@@ -178,82 +241,181 @@ impl Default for RapidHasher {
 
 impl Hasher for RapidHasher {
     fn finish(*self) -> u64 {
-        rapid_mix(xor64(self.state.*, SECRET2), SECRET3)
+        let len = self.length.*;
+        let a = xor64(self.tail.*, SECRET1);
+        let b = xor64(self.state.*, xor64(SECRET2, len));
+        let prod = builtin.math.wrapping_mul(a'bitvec.as(u128), b'bitvec.as(u128));
+        let lo = prod'bitvec[0..64].as(u64);
+        let hi = prod'bitvec[64..128].as(u64);
+        rapid_mix(xor64(lo, xor64(SECRET0, len)), xor64(hi, SECRET3))
     }
 
     fn write(*self, bytes: Slice<u8>) -> void {
         let len = bytes.len();
-        let h = unsafe { rapid_hash_bytes(bytes.as_addr(), len, self.state.*) }
-        self.state.* = h;
+        return while len == 0usize;
+        unsafe {
+            self.write_raw_bytes(bytes.as_addr(), len);
+        }
     }
 
     fn write_u8(*self, value: u8) -> void {
-        self.absorb_u64(value.as(u64));
+        let nt = self.length.*'bitvec[0..3].as(u8);
+        let shift: u32 = nt.as(u32) * 8u32;
+        let next_tail = or64(self.tail.*, shl64(value.as(u64), shift));
+        self.length.* = self.length.* +% 1u64;
+        if nt == 7u8 {
+            self.absorb_word(next_tail);
+            self.tail.* = 0u64;
+        } else {
+            self.tail.* = next_tail;
+        }
     }
 
     fn write_u16(*self, value: u16) -> void {
-        self.absorb_u64(value.as(u64));
+        let nt = self.length.*'bitvec[0..3].as(u8);
+        let v = value.as(u64);
+        self.length.* = self.length.* +% 2u64;
+        if nt <= 6u8 {
+            let shift: u32 = nt.as(u32) * 8u32;
+            let next_tail = or64(self.tail.*, shl64(v, shift));
+            if nt == 6u8 {
+                self.absorb_word(next_tail);
+                self.tail.* = 0u64;
+            } else {
+                self.tail.* = next_tail;
+            }
+            return;
+        }
+        let word = or64(self.tail.*, shl64(v, 56u32));
+        self.absorb_word(word);
+        self.tail.* = shr64(v, 8u32);
     }
 
     fn write_u32(*self, value: u32) -> void {
-        self.absorb_u64(value.as(u64));
+        let nt = self.length.*'bitvec[0..3].as(u8);
+        let v = value.as(u64);
+        self.length.* = self.length.* +% 4u64;
+        if nt <= 4u8 {
+            let shift: u32 = nt.as(u32) * 8u32;
+            let next_tail = or64(self.tail.*, shl64(v, shift));
+            if nt == 4u8 {
+                self.absorb_word(next_tail);
+                self.tail.* = 0u64;
+            } else {
+                self.tail.* = next_tail;
+            }
+            return;
+        }
+        let shift: u32 = nt.as(u32) * 8u32;
+        let inv_shift: u32 = 64u32 - shift;
+        let word = or64(self.tail.*, shl64(v, shift));
+        self.absorb_word(word);
+        self.tail.* = shr64(v, inv_shift);
     }
 
     fn write_u64(*self, value: u64) -> void {
-        self.absorb_u64(value);
+        let nt = self.length.*'bitvec[0..3].as(u8);
+        self.length.* = self.length.* +% 8u64;
+        if nt == 0u8 {
+            self.absorb_word(value);
+            return;
+        }
+        let shift: u32 = nt.as(u32) * 8u32;
+        let inv_shift: u32 = 64u32 - shift;
+        let word = or64(self.tail.*, shl64(value, shift));
+        self.absorb_word(word);
+        self.tail.* = shr64(value, inv_shift);
     }
 
     fn write_u128(*self, value: u128) -> void {
         let bits = value'bitvec;
-        let lo = bits[0..64].as(u64);
-        let hi = bits[64..128].as(u64);
-        self.state.* = rapid_mix(xor64(self.state.*, lo), xor64(hi, SECRET2));
+        self.write_u64(bits[0..64].as(u64));
+        self.write_u64(bits[64..128].as(u64));
     }
 
     fn write_usize(*self, value: usize) -> void {
         let widened = builtin.compiler.usize_representation(value);
-        self.absorb_u64(widened'bitvec[0..64].as(u64));
+        inline if Type.size_of(usize) <= 4usize {
+            self.write_u32(widened'bitvec[0..32].as(u32));
+        } else if Type.size_of(usize) <= 8usize {
+            self.write_u64(widened'bitvec[0..64].as(u64));
+        } else {
+            self.write_u128(widened);
+        }
     }
 
     fn write_str(*self, value: str) -> void {
         let len_u64 = builtin.compiler.str_byte_length(value);
-        let len = builtin.compiler.try_u64_to_usize(len_u64) match {
-            v? => v,
-            null => 0,
+        if len_u64 > 0u64 {
+            let len = builtin.compiler.try_u64_to_usize(len_u64).unwrap_or(0usize);
+            if len > 0usize {
+                let addr = unsafe { str_data_addr(value) }
+                unsafe {
+                    self.write_raw_bytes(addr, len);
+                }
+            }
         }
-        if len == 0 {
-            self.absorb_u64(255u64);
-            return;
-        }
-        let addr = unsafe { str_data_addr(value) }
-        let h = unsafe { rapid_hash_bytes(addr, len, self.state.*) }
-        self.state.* = h;
+        self.write_u8(0xFFu8);
     }
 }
 
-pub struct RapidBuildHasher {
-    seed: u64,
-}
+{- Zero-sized default `BuildHasher` constructing `RapidHasher.new()`. -}
+pub struct RapidBuildHasher {}
 
-derive Clone, Copy for RapidBuildHasher;
+derive Clone, Copy, Eq, Debug for RapidBuildHasher;
+
+unsafe impl Send for RapidBuildHasher {}
+
+unsafe impl Sync for RapidBuildHasher {}
 
 impl RapidBuildHasher {
     pub pure fn new() -> Self {
-        RapidBuildHasher { seed: DEFAULT_SEED }
-    }
-
-    pub pure fn with_seed(seed: u64) -> Self {
-        RapidBuildHasher { seed: seed }
+        RapidBuildHasher {}
     }
 }
 
 impl Default for RapidBuildHasher {
     fn default() -> Self {
-        RapidBuildHasher.new()
+        RapidBuildHasher {}
     }
 }
 
 impl BuildHasher for RapidBuildHasher {
+    assoc HasherTy: Type = RapidHasher;
+
+    fn build_hasher(*self) -> RapidHasher {
+        RapidHasher.new()
+    }
+}
+
+{- Explicitly seeded `BuildHasher` constructing `RapidHasher.with_seed(seed)`. -}
+pub struct SeededRapidBuildHasher {
+    seed: u64,
+}
+
+derive Clone, Copy, Eq, Debug for SeededRapidBuildHasher;
+
+unsafe impl Send for SeededRapidBuildHasher {}
+
+unsafe impl Sync for SeededRapidBuildHasher {}
+
+impl SeededRapidBuildHasher {
+    pub pure fn new() -> Self {
+        SeededRapidBuildHasher { seed: DEFAULT_SEED }
+    }
+
+    pub pure fn with_seed(seed: u64) -> Self {
+        SeededRapidBuildHasher { seed: seed }
+    }
+}
+
+impl Default for SeededRapidBuildHasher {
+    fn default() -> Self {
+        SeededRapidBuildHasher.new()
+    }
+}
+
+impl BuildHasher for SeededRapidBuildHasher {
     assoc HasherTy: Type = RapidHasher;
 
     fn build_hasher(*self) -> RapidHasher {
