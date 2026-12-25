@@ -1,0 +1,97 @@
+{-
+    `lang.flurry.packages.staged_lookup` — Compile-time staged static key lookup
+    and struct-field dispatch synthesizer.
+
+    Modules:
+    - `swar_words`: Delimited `<prefix><key><suffix>` SWAR word packing (1..3+
+      `u64` words), validity masks, uniform-width detection, and multi-lane
+      SIMD parallel key matching (`compact_key_bit_at`, `uniform_key_match_u64`).
+    - `pext_hash`: Greedy minimal distinguishing-bit solver (`choose_hash_bits`,
+      `key_hash_mask`), prefix-mask slot tables (`key_hash_slots`), packed 4-bit
+      width tables (`hashed_key_widths`), and BMI2 `pext64` / portable slot
+      lookup (`lookup_slot`, `lookup_exact`, `lookup_prefix`).
+    - `simd_table`: Compile-time `.rodata` 32B-aligned SIMD key tables
+      (`KeySlot32`, `KeyTable32`, `wide_candidate`) with `pext64` + `u8x32`
+      equality and `trailing_ones` verification.
+    - `field_cluster`: Reflected struct-field type clustering (`field_type_mask`,
+      `grouped_record`, `grouped_record_for_types`) and compact offset packing
+      (`field_offsets`, `field_offsets_u16`, `field_offset_simd16`).
+-}
+use tests;
+
+pub mod field_cluster;
+pub mod pext_hash;
+pub mod simd_table;
+pub mod swar_words;
+
+pub use field_cluster.{
+    decode_offset_16,
+    decode_offset_u16,
+    decode_offset_u8,
+    distinct_type_group_count,
+    field_at,
+    field_byte_offsets,
+    field_group_leader,
+    field_names,
+    field_offset_simd16,
+    field_offsets,
+    field_offsets_u16,
+    field_type_mask,
+    field_type_set_mask,
+    grouped_record,
+    grouped_record_for_types,
+    has_aligned_field_offsets,
+    uniform_homogeneous_stride,
+}
+pub use pext_hash.{
+    choose_hash_bits,
+    decode_hashed_width,
+    has_hw_pext,
+    hashed_key_widths,
+    key_hash_mask,
+    key_hash_slots,
+    lookup_exact,
+    lookup_exact_str,
+    lookup_prefix,
+    lookup_slot,
+    pext64_portable,
+    pext64_staged,
+}
+pub use simd_table.{
+    KeySlot32,
+    KeyTable32,
+    MatchHit,
+    build_key_table32,
+    build_key_table32_16,
+    build_key_table32_4,
+    build_key_table32_8,
+    table32_slot_count,
+    wide_candidate,
+}
+pub use swar_words.{
+    compact_key_bit,
+    compact_key_bit_at,
+    compact_key_match_exact,
+    compact_key_match_prefix,
+    comptime_bit_u64,
+    comptime_low_bits_u64,
+    framed_byte_at,
+    framed_len,
+    framed_word_count,
+    load_u64_zero_padded,
+    lowest_bit,
+    max_framed_len,
+    pack_framed_chunk_len,
+    pack_framed_mask,
+    pack_framed_word,
+    swar_matches_16,
+    swar_matches_24,
+    swar_matches_8,
+    swar_matches_exact,
+    swar_matches_prefix,
+    swar_matches_ptr,
+    uniform_key_match_u64,
+    uniform_key_width,
+    write_framed_exact,
+    write_framed_swar_unchecked,
+}

@@ -1,4 +1,4 @@
-use fast_num.{NumParseErr, parse_number, write_num_ptr}
+use fast_num.{DIGITS_100_U16, NumParseErr, parse_number, write_num_ptr, write_two_digits_u16}
 use std.prelude.*;
 
 test decimal_integer_limits_and_complete_input {
@@ -40,7 +40,7 @@ test formatted_integer_round_trip {
 
 test integer_prefix_consumes_only_digits {
     let text = "-42,7";
-    let start = unsafe { text.ptr() };
+    let start = unsafe { text.ptr() }
     let end = unsafe { start.padding_add(text.len()) }
     let (value, used) = unsafe { fast_num.parse_int_prefix(i16, start, end) }.unwrap();
     std.panic.assert(value == -42i16);
@@ -50,14 +50,14 @@ test integer_prefix_consumes_only_digits {
 
 test inline_number_delimiters_and_rollback {
     var input = std.string.String.from_str("-123.125,456789");
-    let mut_start = unsafe { input.as_str().ptr() };
+    let mut_start = unsafe { input.as_str().ptr() }
     let end = unsafe { mut_start.padding_add(input.as_str().len()) }
     var value = 0.0f64;
     let next? = unsafe { fast_num.parse_f64_fast_inline(mut_start, end, value.ref) } else { std.process.abort() }
     std.panic.assert(value == -123.125f64 and unsafe { next.* } == 44u8);
 
     var invalid = std.string.String.from_str("-01.25,456789");
-    let start = unsafe { invalid.as_str().ptr() };
+    let start = unsafe { invalid.as_str().ptr() }
     let limit = unsafe { start.padding_add(invalid.as_str().len()) }
     std.panic.assert(unsafe { fast_num.parse_f64_fast_inline(start, limit, value.ref) } matches null);
     std.panic.assert(value == -123.125f64);
@@ -91,7 +91,7 @@ test binary32_rounds_once_at_halfway_and_range_boundaries {
 
 test binary32_probe_and_prefix {
     let text = "-0.00000,1.0000000596046448]";
-    let start = unsafe { text.ptr() };
+    let start = unsafe { text.ptr() }
     let end = unsafe { start.padding_add(text.len()) }
     var value = 5.0f32;
     let sep = unsafe { fast_num.parse_f32_fast_inline(start, end, value.ref) }.unwrap();
@@ -129,4 +129,27 @@ test binary32_probe_signed_read_boundary {
     std.panic.assert(value == 7.5f32);
     let sep = unsafe { fast_num.parse_f32_fast_inline(start, end, value.ref) }.unwrap();
     std.panic.assert(value == -1234.125f32 and unsafe { sep.byte_diff(start) } == 9usize);
+}
+
+test digits_100_u16_table_and_writer_all_pairs {
+    var buf = Array<u8, 4>.from_repeat(0xAAu8);
+    for n in 0usize..100usize {
+        let tens = (n / 10usize).as(u8) + 0x30u8;
+        let ones = (n % 10usize).as(u8) + 0x30u8;
+        let expected_le: u16 = (ones'bitvec ++ tens'bitvec).as(u16);
+        let entry = DIGITS_100_U16[n].*;
+        std.panic.assert(entry == expected_le);
+        std.panic.assert(entry'bitvec[0..8].as(u8) == tens);
+        std.panic.assert(entry'bitvec[8..16].as(u8) == ones);
+
+        buf[0usize].* = 0xAAu8;
+        buf[1usize].* = 0x00u8;
+        buf[2usize].* = 0x00u8;
+        buf[3usize].* = 0x55u8;
+        unsafe { write_two_digits_u16(buf.as_mut_ptr().padding_add(1usize), n.as(u32)) }
+        std.panic.assert(buf[0usize].* == 0xAAu8);
+        std.panic.assert(buf[1usize].* == tens);
+        std.panic.assert(buf[2usize].* == ones);
+        std.panic.assert(buf[3usize].* == 0x55u8);
+    }
 }

@@ -1,0 +1,466 @@
+{-
+    `staged_lookup.swar_words` — Compile-time delimited `<prefix><key><suffix>`
+    SWAR word packing, uniform-width detection, and multi-lane SIMD parallel
+    key matching.
+
+    Works uniformly for any wire syntax:
+    - JSON keys: prefix = `"\""`, suffix = "\":"` (or `",\""` + `"\":"`)
+    - HTTP headers: prefix = `""`, suffix = `": "`
+    - TOML keys: prefix = `""`, suffix = `" = "`
+    - CLI flags: prefix = `"--"`, suffix = `"="`
+    - SQL identifiers / columns: prefix = `""`, suffix = `""`
+-}
+use attrs.compilation.inline_always;
+use meta;
+use simd.{Simd, native_lanes, swar}
+use std.prelude.*;
+
+pub spec fn ptr_read_effect(ptr: MemoryView) -> MemoryEffect = read(ptr) and system();
+pub spec fn ptr_write_effect(dst: MemoryView) -> MemoryEffect = modify(dst) and system();
+
+-- ============================================================================
+-- Comptime Bit & Delimited Key Framing Helpers
+-- ============================================================================
+pub pure comptime fn key_at(keys: meta.List<str>, idx: Integer) -> str {
+    keys[idx]
+}
+
+pub pure comptime fn lowest_bit(word: u64) -> u64 {
+    meta.math.bit_and<u64>(word, meta.math.wrapping_sub<u64>(0u64, word))
+}
+
+pub pure comptime fn comptime_bit_u64(bit: Integer) -> u64 {
+    return 0u64 while bit < 0 or bit >= 64;
+    meta.math.wrapping_shl<u64>(1u64, bit.as(u32))
+}
+
+pub pure comptime fn comptime_low_bits_u64(count: Integer) -> u64 {
+    return 0u64 while count <= 0;
+    return 0xFFFF_FFFF_FFFF_FFFFu64 while count >= 64;
+    meta.math.wrapping_sub<u64>(meta.math.wrapping_shl<u64>(1u64, count.as(u32)), 1u64)
+}
+
+pub pure comptime fn framed_len(key: str, .prefix: str = "", .suffix: str = "") -> u64 {
+    prefix.byte_length() + key.byte_length() + suffix.byte_length()
+}
+
+pub pure comptime fn framed_word_count(total_len: u64) -> Integer {
+    return 0 while total_len == 0u64;
+    let chunks = (total_len + 7u64) / 8u64;
+    chunks.as(Integer)
+}
+
+pub pure comptime fn framed_byte_at(key: str, pos: u64, .prefix: str = "", .suffix: str = "") -> u8 {
+    let plen = prefix.byte_length();
+    if pos < plen {
+        return prefix.byte(pos).unwrap_or(0u8);
+    }
+    let kpos = pos - plen;
+    let klen = key.byte_length();
+    if kpos < klen {
+        return key.byte(kpos).unwrap_or(0u8);
+    }
+    let spos = kpos - klen;
+    let slen = suffix.byte_length();
+    if spos < slen {
+        return suffix.byte(spos).unwrap_or(0u8);
+    }
+    0u8
+}
+
+{-
+    Packs up to 8 bytes of `<prefix><key><suffix>` starting at
+    `byte_offset + word_idx * 8` into a little-endian `u64` (zero-padded).
+-}
+pub pure comptime fn pack_framed_word(key: str, word_idx: Integer, .prefix: str = "", .suffix: str = "", .byte_offset: u64 = 0u64) -> u64 {
+    let total = framed_len(key, .prefix = prefix, .suffix = suffix);
+    let start = byte_offset + word_idx.as(u64) * 8u64;
+    var acc: u64 = 0u64;
+    var mul: u64 = 1u64;
+    var i: u64 = 0u64;
+    while i < 8u64 {
+        let pos = start + i;
+        if pos < total {
+            let b = framed_byte_at(key, pos, .prefix = prefix, .suffix = suffix);
+            acc += b.as(u64) * mul;
+        }
+        if i < 7u64 {
+            mul *= 256u64;
+        }
+        i += 1u64;
+    }
+    acc
+}
+
+{-
+    Bitmask with `0xFF` for every valid byte of chunk `word_idx` starting at
+    `byte_offset` inside a `total_len`-byte framed key, and `0x00` past the end.
+-}
+pub pure comptime fn pack_framed_mask(total_len: u64, word_idx: Integer, .byte_offset: u64 = 0u64) -> u64 {
+    return 0u64 while byte_offset >= total_len;
+    swar.pack_prefix_mask(total_len - byte_offset, word_idx)
+}
+
+{- Number of valid bytes (`0..=8`) in chunk `word_idx` after `byte_offset`. -}
+pub pure comptime fn pack_framed_chunk_len(total_len: u64, word_idx: Integer, .byte_offset: u64 = 0u64) -> usize {
+    return 0usize while byte_offset >= total_len;
+    swar.pack_chunk_len(total_len - byte_offset, word_idx)
+}
+
+pub pure comptime fn max_framed_len(keys: meta.List<str>, .prefix: str = "", .suffix: str = "") -> u64 {
+    var best: u64 = 0u64;
+    var i: Integer = 0;
+    while i < keys.len() {
+        let w = framed_len(keys[i], .prefix = prefix, .suffix = suffix);
+        if w > best {
+            best = w;
+        }
+        i += 1;
+    }
+    best
+}
+
+{-
+    Returns the common framed byte width (`1..=max_width`) when `keys` has at
+    least `min_keys` distinct keys that all share the same framed length;
+    otherwise returns `0u64`.
+-}
+pub pure comptime fn uniform_key_width(
+    keys: meta.List<str>,
+    .prefix: str = "",
+    .suffix: str = "",
+    .max_width: u64 = 8u64,
+    .min_keys: Integer = 1,
+) -> u64 {
+    return 0u64 while keys.len() < min_keys or keys.len() == 0;
+    let width = framed_len(keys[0], .prefix = prefix, .suffix = suffix);
+    return 0u64 while width == 0u64 or width > max_width;
+    var i: Integer = 1;
+    while i < keys.len() {
+        return 0u64 while framed_len(keys[i], .prefix = prefix, .suffix = suffix) != width;
+        var j: Integer = 0;
+        while j < i {
+            return 0u64 while keys[j] == keys[i];
+            j += 1;
+        }
+        i += 1;
+    }
+    width
+}
+
+-- ============================================================================
+-- Safe Tail-Bounded SWAR Loaders & Runtime Compare / Write Helpers
+-- ============================================================================
+
+{-
+    Loads up to 8 bytes from `ptr` bounded by `avail` into a little-endian
+    `u64` (zero-padded in bytes `avail..8`), never reading past `avail`.
+-}
+^inline_always
+pub unsafe fn load_u64_zero_padded(ptr: *u8, avail: usize) -> u64
+where
+    outcomes ptr_read_effect(ptr),
+{
+    if avail >= 8usize {
+        return ptr.read_padding(0usize, u64, .aligned = false);
+    }
+    var acc: u64 = 0u64;
+    var i: usize = 0usize;
+    while i < avail {
+        let b = ptr.padding_add(i).*.as(u64);
+        acc = builtin.math.bit_or(acc, b.wrapping_shl((i * 8usize).as(u32)));
+        i += 1usize;
+    }
+    acc
+}
+
+^inline_always
+pub pure fn swar_matches_8(comptime key: str, w0: u64, comptime .prefix: str = "", comptime .suffix: str = "") -> bool {
+    const size = framed_len(key, .prefix = prefix, .suffix = suffix);
+    inline if size == 0u64 {
+        true
+    } else {
+        inline if size <= 8u64 {
+            const word = pack_framed_word(key, 0, .prefix = prefix, .suffix = suffix);
+            const mask = pack_framed_mask(size, 0);
+            builtin.math.bit_and(w0, mask) == word
+        } else {
+            false
+        }
+    }
+}
+
+^inline_always
+pub pure fn swar_matches_16(comptime key: str, lo: u64, hi: u64, comptime .prefix: str = "", comptime .suffix: str = "") -> bool {
+    const size = framed_len(key, .prefix = prefix, .suffix = suffix);
+    inline if size == 0u64 {
+        true
+    } else {
+        inline if size <= 8u64 {
+            swar_matches_8(key, lo, .prefix = prefix, .suffix = suffix)
+        } else {
+            inline if size <= 16u64 {
+                const w0 = pack_framed_word(key, 0, .prefix = prefix, .suffix = suffix);
+                const w1 = pack_framed_word(key, 1, .prefix = prefix, .suffix = suffix);
+                const m1 = pack_framed_mask(size, 1);
+                builtin.math.bit_and(hi, m1) == w1 and lo == w0
+            } else {
+                false
+            }
+        }
+    }
+}
+
+^inline_always
+pub pure fn swar_matches_24(comptime key: str, w0: u64, w1: u64, w2: u64, comptime .prefix: str = "", comptime .suffix: str = "") -> bool {
+    const size = framed_len(key, .prefix = prefix, .suffix = suffix);
+    inline if size <= 16u64 {
+        swar_matches_16(key, w0, w1, .prefix = prefix, .suffix = suffix)
+    } else {
+        inline if size <= 24u64 {
+            const e0 = pack_framed_word(key, 0, .prefix = prefix, .suffix = suffix);
+            const e1 = pack_framed_word(key, 1, .prefix = prefix, .suffix = suffix);
+            const e2 = pack_framed_word(key, 2, .prefix = prefix, .suffix = suffix);
+            const m2 = pack_framed_mask(size, 2);
+            builtin.math.bit_and(w2, m2) == e2 and w1 == e1 and w0 == e0
+        } else {
+            false
+        }
+    }
+}
+
+{-
+    Compares `<prefix><key><suffix>` against `ptr[0..avail]` using comptime
+    packed SWAR words for `<= 24B` keys (falling back to chunked `u64` words
+    for longer keys) with zero out-of-bounds reads.
+-}
+^inline_always
+pub unsafe fn swar_matches_ptr(comptime key: str, ptr: *u8, avail: usize, comptime .prefix: str = "", comptime .suffix: str = "") -> bool
+where
+    outcomes ptr_read_effect(ptr),
+{
+    const size = framed_len(key, .prefix = prefix, .suffix = suffix);
+    const size_us = size.as(usize);
+    return false while avail < size_us;
+    inline if size == 0u64 {
+        return true;
+    } else {
+        const words = framed_word_count(size);
+        inline for w in 0..words {
+            const expected = pack_framed_word(key, w, .prefix = prefix, .suffix = suffix);
+            const mask = pack_framed_mask(size, w);
+            const off = (w * 8).as(usize);
+            let actual = load_u64_zero_padded(ptr.padding_add(off), avail - off);
+            return false while builtin.math.bit_and(actual, mask) != expected;
+        }
+        true
+    }
+}
+
+pub fn swar_matches_prefix(comptime key: str, input: Slice<u8>, comptime .prefix: str = "", comptime .suffix: str = "") -> bool {
+    unsafe { swar_matches_ptr(key, input.as_ptr(), input.len(), .prefix = prefix, .suffix = suffix) }
+}
+
+pub fn swar_matches_exact(comptime key: str, input: Slice<u8>, comptime .prefix: str = "", comptime .suffix: str = "") -> bool {
+    const size_us = framed_len(key, .prefix = prefix, .suffix = suffix).as(usize);
+    return false while input.len() != size_us;
+    unsafe { swar_matches_ptr(key, input.as_ptr(), input.len(), .prefix = prefix, .suffix = suffix) }
+}
+
+{-
+    Writes `<prefix><key><suffix>` into `dst` using unaligned `u64` SWAR stores
+    (1 store per 8 bytes). Caller MUST ensure `dst` has at least
+    `framed_word_count(total) * 8` writable bytes. Returns `total` bytes.
+-}
+^inline_always
+pub unsafe fn write_framed_swar_unchecked(comptime key: str, dst: *u8, comptime .prefix: str = "", comptime .suffix: str = "") -> usize
+where
+    outcomes ptr_write_effect(dst),
+{
+    const size = framed_len(key, .prefix = prefix, .suffix = suffix);
+    const words = framed_word_count(size);
+    inline for w in 0..words {
+        const word = pack_framed_word(key, w, .prefix = prefix, .suffix = suffix);
+        dst.write_padding((w * 8).as(usize), word, .aligned = false);
+    }
+    size.as(usize)
+}
+
+{-
+    Writes exact `total` bytes of `<prefix><key><suffix>` into `dst` without
+    writing any bytes past `dst[0..total]`.
+-}
+^inline_always
+pub unsafe fn write_framed_exact(comptime key: str, dst: *u8, comptime .prefix: str = "", comptime .suffix: str = "") -> usize
+where
+    outcomes ptr_write_effect(dst),
+{
+    const size = framed_len(key, .prefix = prefix, .suffix = suffix);
+    const full_words = (size / 8u64).as(Integer);
+    inline for w in 0..full_words {
+        const word = pack_framed_word(key, w, .prefix = prefix, .suffix = suffix);
+        dst.write_padding((w * 8).as(usize), word, .aligned = false);
+    }
+    const tail_start = (full_words * 8).as(u64);
+    const tail_len = size - tail_start;
+    inline if tail_len >= 4u64 {
+        const tail_word = pack_framed_word(key, full_words, .prefix = prefix, .suffix = suffix);
+        dst.write_padding(tail_start.as(usize), tail_word'bitvec[0..32].as(u32), .aligned = false);
+        inline for b in 4..tail_len.as(Integer) {
+            const byte_off = (tail_start + b.as(u64)).as(usize);
+            const byte_val = framed_byte_at(key, tail_start + b.as(u64), .prefix = prefix, .suffix = suffix);
+            dst.padding_add(byte_off).* = byte_val;
+        }
+    } else {
+        inline for b in 0..tail_len.as(Integer) {
+            const byte_off = (tail_start + b.as(u64)).as(usize);
+            const byte_val = framed_byte_at(key, tail_start + b.as(u64), .prefix = prefix, .suffix = suffix);
+            dst.padding_add(byte_off).* = byte_val;
+        }
+    }
+    size.as(usize)
+}
+
+-- ============================================================================
+-- Multi-Lane SIMD Parallel Key Matching
+-- ============================================================================
+
+{-
+    Compares `(lo, hi)` in parallel against up to `lanes` framed keys
+    (`<= 16B` each) using `Simd<u64, lanes>`, returning a bitmask with bit `i`
+    set for each lane `i < keys.len()` whose masked prefix matches `(lo, hi)`.
+-}
+^inline_always
+pub fn compact_key_bit_at(
+    comptime keys: meta.List<str>,
+    comptime lanes: usize,
+    lo: u64,
+    hi: u64,
+    comptime .prefix: str = "",
+    comptime .suffix: str = "",
+) -> u64
+where
+    requires std.simd.backend.is_valid_lane_count(lanes),
+{
+    var lows = Simd<u64, lanes>.splat(0u64);
+    var highs = Simd<u64, lanes>.splat(0u64);
+    var low_masks = Simd<u64, lanes>.splat(0u64);
+    var high_masks = Simd<u64, lanes>.splat(0u64);
+    const count = if keys.len() <= lanes.as(Integer) { keys.len() } else { lanes.as(Integer) }
+    inline for i in 0..count {
+        const k = key_at(keys, i);
+        const width = framed_len(k, .prefix = prefix, .suffix = suffix);
+        const w0 = pack_framed_word(k, 0, .prefix = prefix, .suffix = suffix);
+        const w1 = pack_framed_word(k, 1, .prefix = prefix, .suffix = suffix);
+        const m0 = pack_framed_mask(width, 0);
+        const m1 = pack_framed_mask(width, 1);
+        const lane = i.as(usize);
+        lows = lows.with(lane, w0).unwrap();
+        highs = highs.with(lane, w1).unwrap();
+        low_masks = low_masks.with(lane, m0).unwrap();
+        high_masks = high_masks.with(lane, m1).unwrap();
+    }
+    let a = Simd<u64, lanes>.splat(lo).bit_and(low_masks).eq(lows);
+    let b = Simd<u64, lanes>.splat(hi).bit_and(high_masks).eq(highs);
+    const active = comptime_low_bits_u64(count);
+    builtin.math.bit_and(a.bit_and(b).to_bitmask(), active)
+}
+
+{-
+    Automatically selects 4, 8, or 16 SIMD `u64` lanes to compare `(lo, hi)`
+    against `keys` (`1..=16` keys, each `<= 16B` framed) in parallel.
+-}
+^inline_always
+pub fn compact_key_bit(comptime keys: meta.List<str>, lo: u64, hi: u64, comptime .prefix: str = "", comptime .suffix: str = "") -> u64 {
+    inline if keys.len() <= 4 {
+        compact_key_bit_at(keys, 4usize, lo, hi, .prefix = prefix, .suffix = suffix)
+    } else {
+        inline if keys.len() <= 8 {
+            compact_key_bit_at(keys, 8usize, lo, hi, .prefix = prefix, .suffix = suffix)
+        } else {
+            compact_key_bit_at(keys, 16usize, lo, hi, .prefix = prefix, .suffix = suffix)
+        }
+    }
+}
+
+{-
+    Single-word parallel SIMD match for uniform-width keys (`<= 8B` framed,
+    `<= 8` keys). Returns the matched key index or `null`.
+-}
+^inline_always
+pub fn uniform_key_match_u64(comptime keys: meta.List<str>, raw: u64, comptime .prefix: str = "", comptime .suffix: str = "") -> ?usize {
+    const width = uniform_key_width(keys, .prefix = prefix, .suffix = suffix, .max_width = 8u64, .min_keys = 1);
+    inline if width == 0u64 {
+        return null;
+    } else {
+        const lanes: usize = if keys.len() <= 4 { 4usize } else { 8usize }
+        const mask = pack_framed_mask(width, 0);
+        var words = Simd<u64, lanes>.splat(0u64);
+        const count = if keys.len() <= lanes.as(Integer) { keys.len() } else { lanes.as(Integer) }
+        inline for i in 0..count {
+            const w0 = pack_framed_word(key_at(keys, i), 0, .prefix = prefix, .suffix = suffix);
+            words = words.with(i.as(usize), w0).unwrap();
+        }
+        const active = comptime_low_bits_u64(count);
+        let hits = Simd<u64, lanes>.splat(builtin.math.bit_and(raw, mask)).eq(words).to_bitmask();
+        let matched = builtin.math.bit_and(hits, active);
+        return null while matched == 0u64;
+        matched.trailing_zeros().as(usize)
+    }
+}
+
+{-
+    Safe `Slice<u8>` prefix matcher over up to 16 framed keys (`<= 16B` each)
+    using `compact_key_bit`, safely handling short inputs (`< 16B`) without
+    out-of-bounds loads and ensuring matched key width `<= input.len()`.
+-}
+pub fn compact_key_match_prefix(
+    comptime keys: meta.List<str>,
+    input: Slice<u8>,
+    comptime .prefix: str = "",
+    comptime .suffix: str = "",
+) -> ?Tuple<usize, usize> {
+    let lo = unsafe { load_u64_zero_padded(input.as_ptr(), input.len()) }
+    let hi = if input.len() > 8usize {
+        unsafe { load_u64_zero_padded(input.as_ptr().padding_add(8usize), input.len() - 8usize) }
+    } else {
+        0u64
+    }
+    var bits = compact_key_bit(keys, lo, hi, .prefix = prefix, .suffix = suffix);
+    while bits != 0u64 {
+        let idx = bits.trailing_zeros().as(usize);
+        inline for i in 0..keys.len() {
+            if idx == i.as(usize) {
+                const w = framed_len(key_at(keys, i), .prefix = prefix, .suffix = suffix).as(usize);
+                return (idx, w) while input.len() >= w;
+            }
+        }
+        bits = builtin.math.bit_and(bits, bits -% 1u64);
+    }
+    null
+}
+
+{-
+    Safe `Slice<u8>` exact matcher over up to 16 framed keys (`<= 16B` each)
+    using `compact_key_bit`.
+-}
+pub fn compact_key_match_exact(comptime keys: meta.List<str>, input: Slice<u8>, comptime .prefix: str = "", comptime .suffix: str = "") -> ?usize {
+    let lo = unsafe { load_u64_zero_padded(input.as_ptr(), input.len()) }
+    let hi = if input.len() > 8usize {
+        unsafe { load_u64_zero_padded(input.as_ptr().padding_add(8usize), input.len() - 8usize) }
+    } else {
+        0u64
+    }
+    var bits = compact_key_bit(keys, lo, hi, .prefix = prefix, .suffix = suffix);
+    while bits != 0u64 {
+        let idx = bits.trailing_zeros().as(usize);
+        inline for i in 0..keys.len() {
+            if idx == i.as(usize) {
+                const w = framed_len(key_at(keys, i), .prefix = prefix, .suffix = suffix).as(usize);
+                return idx while input.len() == w;
+            }
+        }
+        bits = builtin.math.bit_and(bits, bits -% 1u64);
+    }
+    null
+}

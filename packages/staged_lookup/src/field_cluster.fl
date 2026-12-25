@@ -1,0 +1,287 @@
+{-
+    `staged_lookup.field_cluster` — Compile-time homogeneous struct-field
+    clustering and compact offset packing for ANY reflected struct `S` using
+    `meta.FieldOf<S>`.
+
+    Generalizes type-grouped dispatch masks, alignment verification, contiguous
+    homogeneous stride checks, and 8-bit/16-bit/SIMD field byte-offset tables
+    for zero-duplication typed field handlers.
+-}
+use attrs.compilation.inline_always;
+use meta;
+use simd.Simd;
+use std.prelude.*;
+use swar_words.{comptime_bit_u64, lowest_bit}
+
+-- ============================================================================
+-- Comptime Field Reflection & Type Clustering
+-- ============================================================================
+pub pure comptime fn field_at(fields: meta.List<meta.FieldOf<S>>, idx: Integer) -> meta.FieldOf<S> where S: Type {
+    fields[idx]
+}
+
+{- Extracts declared field names of `subject` as `meta.List<str>`. -}
+pub pure comptime fn field_names(subject: Type, .include_private: bool = true) -> meta.List<str> {
+    let fields = subject.fields(.include_private = include_private);
+    var out: meta.List<str> = [];
+    var i: Integer = 0;
+    while i < fields.len() {
+        out.push(fields[i].name()'tag_name);
+        i += 1;
+    }
+    out
+}
+
+{- Extracts declared field byte offsets of `subject` as `meta.List<u16>` (for `simd_table` metadata). -}
+pub pure comptime fn field_byte_offsets(subject: Type, .include_private: bool = true) -> meta.List<u16> {
+    let fields = subject.fields(.include_private = include_private);
+    var out: meta.List<u16> = [];
+    var i: Integer = 0;
+    while i < fields.len() {
+        let off = fields[i].byte_offset().unwrap_or(0usize);
+        out.push(off.as(u16));
+        i += 1;
+    }
+    out
+}
+
+{-
+    Returns a `u64` bitmask with bit `i` set iff field `i` of `subject` has
+    type `target`. Enables a single shared typed handler per distinct field type.
+-}
+pub pure comptime fn field_type_mask(subject: Type, target: Type, .include_private: bool = true) -> u64 {
+    let fields = subject.fields(.include_private = include_private);
+    var mask = 0u64;
+    var i: Integer = 0;
+    while i < fields.len() and i < 64 {
+        if fields[i].Type() == target {
+            mask += comptime_bit_u64(i);
+        }
+        i += 1;
+    }
+    mask
+}
+
+{- Returns the union bitmask of all fields whose type appears in `targets`. -}
+pub pure comptime fn field_type_set_mask(subject: Type, targets: meta.List<Type>, .include_private: bool = true) -> u64 {
+    let fields = subject.fields(.include_private = include_private);
+    var mask = 0u64;
+    var i: Integer = 0;
+    while i < fields.len() and i < 64 {
+        let ft = fields[i].Type();
+        var t: Integer = 0;
+        var matched = false;
+        while t < targets.len() {
+            if ft == targets[t] {
+                matched = true;
+                break;
+            }
+            t += 1;
+        }
+        if matched {
+            mask += comptime_bit_u64(i);
+        }
+        i += 1;
+    }
+    mask
+}
+
+{-
+    Returns `true` iff field `idx` is the lowest-indexed field of its type
+    cluster, so `inline for` loops emit exactly one shared handler per type.
+-}
+pub pure comptime fn field_group_leader(subject: Type, idx: Integer, .include_private: bool = true) -> bool {
+    let fields = subject.fields(.include_private = include_private);
+    return false while idx < 0 or idx >= fields.len() or idx >= 64;
+    let group = field_type_mask(subject, fields[idx].Type(), .include_private = include_private);
+    lowest_bit(group) == comptime_bit_u64(idx)
+}
+
+{- Counts the number of distinct field types in `subject`. -}
+pub pure comptime fn distinct_type_group_count(subject: Type, .include_private: bool = true) -> Integer {
+    let fields = subject.fields(.include_private = include_private);
+    var groups: Integer = 0;
+    var i: Integer = 0;
+    while i < fields.len() and i < 64 {
+        if field_group_leader(subject, i, .include_private = include_private) {
+            groups += 1;
+        }
+        i += 1;
+    }
+    groups
+}
+
+{-
+    Verifies that every field of `subject` has a known byte offset aligned to
+    its type's alignment and `Type.align_of(subject) >= Type.align_of(field)`.
+-}
+pub pure comptime fn has_aligned_field_offsets(subject: Type, .include_private: bool = true) -> bool {
+    let fields = subject.fields(.include_private = include_private);
+    let subj_align = Type.align_of(subject);
+    var i: Integer = 0;
+    while i < fields.len() {
+        let f = fields[i];
+        let t = f.Type();
+        let f_align = Type.align_of(t);
+        return false while f_align == 0usize or subj_align < f_align;
+        let off? = f.byte_offset() else { return false; }
+        return false while off % f_align != 0usize;
+        i += 1;
+    }
+    true
+}
+
+{-
+    Checks if all fields of `subject` share a single type `F` laid out
+    contiguously at offsets `0, stride, 2*stride, ...` with proper alignment.
+    Returns `stride` (`> 0`) if true, otherwise `0usize`.
+-}
+pub pure comptime fn uniform_homogeneous_stride(subject: Type, .include_private: bool = true) -> usize {
+    let fields = subject.fields(.include_private = include_private);
+    return 0usize while fields.is_empty();
+    let first_ty = fields[0].Type();
+    let stride = Type.size_of(first_ty);
+    return 0usize while stride == 0usize or Type.align_of(subject) < Type.align_of(first_ty);
+    var i: Integer = 0;
+    var expected_off: usize = 0usize;
+    while i < fields.len() {
+        let f = fields[i];
+        return 0usize while not (f.Type() == first_ty);
+        let off? = f.byte_offset() else { return 0usize; }
+        return 0usize while off != expected_off;
+        expected_off += stride;
+        i += 1;
+    }
+    stride
+}
+
+{-
+    Determines whether `subject` benefits from grouped type-cluster dispatch
+    with compact 8-bit field offset tables:
+    - field count in `min_fields..=max_fields` (default `8..=16`)
+    - struct byte size `<= max_size` (default `255`, fitting in 1-byte offsets)
+    - every field offset is properly aligned for typed pointer reconstruction
+    - homogeneous type clustering reduces distinct handlers to at most half the
+      field count (`distinct_groups * 2 <= fields.len()`).
+-}
+pub comptime fn grouped_record(
+    subject: Type,
+    .min_fields: Integer = 8,
+    .max_fields: Integer = 16,
+    .max_size: usize = 255usize,
+    .include_private: bool = true,
+) -> bool {
+    let fields = subject.fields(.include_private = include_private);
+    return false while fields.len() < min_fields or fields.len() > max_fields;
+    return false while Type.size_of(subject) > max_size;
+    return false while not has_aligned_field_offsets(subject, .include_private = include_private);
+    let groups = distinct_type_group_count(subject, .include_private = include_private);
+    groups * 2 <= fields.len()
+}
+
+{-
+    Determines whether `subject` qualifies for grouped dispatch specialized
+    around a caller-supplied set of `hot_types` (e.g., numeric primitives in
+    JSON/SQL decoders), requiring at least half the fields to belong to
+    `hot_types` alongside aligned offsets within `max_size`.
+-}
+pub comptime fn grouped_record_for_types(
+    subject: Type,
+    hot_types: meta.List<Type>,
+    .min_fields: Integer = 8,
+    .max_fields: Integer = 16,
+    .max_size: usize = 255usize,
+    .include_private: bool = true,
+) -> bool {
+    let fields = subject.fields(.include_private = include_private);
+    return false while fields.len() < min_fields or fields.len() > max_fields;
+    return false while Type.size_of(subject) > max_size;
+    return false while not has_aligned_field_offsets(subject, .include_private = include_private);
+    let hot_mask = field_type_set_mask(subject, hot_types, .include_private = include_private);
+    let hot_count = meta.math.count_ones<u64>(hot_mask).as(Integer);
+    hot_count * 2 >= fields.len()
+}
+
+-- ============================================================================
+-- Compact Immediate Field Byte-Offset Packing & Runtime Decoding
+-- ============================================================================
+
+{-
+    Packs up to 8 field byte offsets (`fields[start .. start + 8]`, each
+    `0..=255`) into a single `u64` immediate (byte `k` holds `fields[start + k]`).
+    Call twice with `start = 0` and `start = 8` for up to 16 fields in two
+    register immediates.
+-}
+pub pure comptime fn field_offsets(subject: Type, start: Integer, .include_private: bool = true) -> u64 {
+    let fields = subject.fields(.include_private = include_private);
+    var table = 0u64;
+    var i = start + 8;
+    while i > start {
+        i -= 1;
+        table *= 256u64;
+        if i >= 0 and i < fields.len() {
+            let off = fields[i].byte_offset().unwrap_or(0usize);
+            table += (off % 256usize).as(u64);
+        }
+    }
+    table
+}
+
+{-
+    Packs up to 4 16-bit field byte offsets (`fields[start .. start + 4]`, each
+    `0..=65535`) into a single `u64` immediate for larger structs (`> 255B`).
+-}
+pub pure comptime fn field_offsets_u16(subject: Type, start: Integer, .include_private: bool = true) -> u64 {
+    let fields = subject.fields(.include_private = include_private);
+    var table = 0u64;
+    var i = start + 4;
+    while i > start {
+        i -= 1;
+        table *= 65536u64;
+        if i >= 0 and i < fields.len() {
+            let off = fields[i].byte_offset().unwrap_or(0usize);
+            table += (off % 65536usize).as(u64);
+        }
+    }
+    table
+}
+
+{- Extracts 1-byte offset for `local_index` (`0..8`) from `field_offsets`. -}
+^inline_always
+pub pure fn decode_offset_u8(packed: u64, local_index: usize) -> usize {
+    let shift = builtin.math.bit_and(local_index.as(u32), 7u32).wrapping_shl(3u32);
+    builtin.math.bit_and(packed.wrapping_shr(shift), 255u64).as(usize)
+}
+
+{- Extracts 1-byte offset for `field_index` (`0..16`) from `(low, high)` immediates. -}
+^inline_always
+pub pure fn decode_offset_16(low: u64, high: u64, field_index: usize) -> usize {
+    let packed = if field_index >= 8usize { high } else { low }
+    decode_offset_u8(packed, field_index)
+}
+
+{- Extracts 2-byte offset for `local_index` (`0..4`) from `field_offsets_u16`. -}
+^inline_always
+pub pure fn decode_offset_u16(packed: u64, local_index: usize) -> usize {
+    let shift = builtin.math.bit_and(local_index.as(u32), 3u32).wrapping_shl(4u32);
+    builtin.math.bit_and(packed.wrapping_shr(shift), 65535u64).as(usize)
+}
+
+{-
+    Looks up the byte offset of field `index` (`0..16`) via a compile-time
+    materialized `Simd<u16, 16>` immediate register table.
+-}
+^inline_always
+pub fn field_offset_simd16(comptime S: Type, index: usize, comptime .include_private: bool = true) -> usize
+where
+    requires Type.predicates.is_struct(S),
+{
+    const fields = S.fields(.include_private = include_private);
+    var offsets = Simd<u16, 16usize>.splat(0u16);
+    const count = if fields.len() <= 16 { fields.len() } else { 16 }
+    inline for i in 0..count {
+        const off = field_at(fields, i).byte_offset().unwrap_or(0usize).as(u16);
+        offsets = offsets.with(i.as(usize), off).unwrap();
+    }
+    offsets.get(index).unwrap_or(0u16).as(usize)
+}

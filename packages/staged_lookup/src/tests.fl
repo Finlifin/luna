@@ -1,0 +1,448 @@
+{-
+    Comprehensive native test suite for `lang.flurry.packages.staged_lookup`:
+    - Compile-time minimal distinguishing-bit solver & BMI2/portable PEXT lookup
+    - `.rodata` 32B-aligned `KeyTable32` + `u8x32` SIMD verification
+    - Delimited `<prefix><key><suffix>` SWAR word packing & multi-lane SIMD matching
+    - Struct-field type clustering & immediate byte-offset packing
+    - Cross-domain coverage: JSON keys, HTTP headers, TOML keys, CLI flags,
+      SQL columns, negative misses, prefix collisions, and edge lengths 0..64B.
+-}
+use field_cluster.{
+    decode_offset_16,
+    decode_offset_u16,
+    decode_offset_u8,
+    distinct_type_group_count,
+    field_byte_offsets,
+    field_group_leader,
+    field_names,
+    field_offset_simd16,
+    field_offsets,
+    field_offsets_u16,
+    field_type_mask,
+    field_type_set_mask,
+    grouped_record,
+    grouped_record_for_types,
+    has_aligned_field_offsets,
+    uniform_homogeneous_stride,
+}
+use meta;
+use pext_hash.{
+    choose_hash_bits,
+    decode_hashed_width,
+    hashed_key_widths,
+    key_hash_mask,
+    key_hash_slots,
+    lookup_exact,
+    lookup_exact_str,
+    lookup_prefix,
+    lookup_slot,
+    pext64_portable,
+    pext64_staged,
+}
+use simd_table.{KeySlot32, KeyTable32, MatchHit, build_key_table32, build_key_table32_16, table32_slot_count, wide_candidate}
+use std.collections.Vec;
+use std.prelude.*;
+use swar_words.{
+    compact_key_bit,
+    compact_key_bit_at,
+    compact_key_match_exact,
+    compact_key_match_prefix,
+    framed_len,
+    framed_word_count,
+    load_u64_zero_padded,
+    pack_framed_mask,
+    pack_framed_word,
+    swar_matches_16,
+    swar_matches_24,
+    swar_matches_8,
+    swar_matches_exact,
+    swar_matches_prefix,
+    uniform_key_match_u64,
+    uniform_key_width,
+    write_framed_exact,
+    write_framed_swar_unchecked,
+}
+
+fn check(cond: bool) {
+    assumes cond;
+}
+
+fn str_bytes(s: str) -> &s Slice<u8> {
+    unsafe { Slice<u8>.from_raw_parts(s.ptr().addr(), s.len()) }
+}
+
+-- ============================================================================
+-- 1. Delimited SWAR Word Packing, Writing, and Multi-Lane SIMD Matching
+-- ============================================================================
+test swar_delimited_packing_across_domains_and_lengths {
+    -- JSON: `,"id":` (6B), HTTP: `Content-Type: ` (14B), TOML: `version = ` (10B),
+    -- CLI: `--output=` (9B), SQL: `created_at` (10B), 24B & 64B keys.
+    check(framed_len("id", .prefix = ",\"", .suffix = "\":") == 6u64);
+    check(framed_len("Content-Type", .suffix = ": ") == 14u64);
+    check(framed_len("version", .suffix = " = ") == 10u64);
+    check(framed_len("output", .prefix = "--", .suffix = "=") == 9u64);
+    check(framed_len("", .prefix = "", .suffix = "") == 0u64);
+    check(framed_word_count(0u64) == 0);
+    check(framed_word_count(1u64) == 1);
+    check(framed_word_count(8u64) == 1);
+    check(framed_word_count(9u64) == 2);
+    check(framed_word_count(16u64) == 2);
+    check(framed_word_count(17u64) == 3);
+    check(framed_word_count(24u64) == 3);
+    check(framed_word_count(64u64) == 8);
+
+    -- Direct 8B / 16B / 24B SWAR register comparison
+    let json_in = ",\"id\":42";
+    let w0 = unsafe { load_u64_zero_padded(json_in.ptr(), json_in.len()) }
+    check(swar_matches_8("id", w0, .prefix = ",\"", .suffix = "\":"));
+    check(not swar_matches_8("ix", w0, .prefix = ",\"", .suffix = "\":"));
+
+    let http_in = "Content-Type: application/json";
+    let h0 = unsafe { load_u64_zero_padded(http_in.ptr(), http_in.len()) }
+    let h1 = unsafe { load_u64_zero_padded(http_in.ptr().padding_add(8usize), http_in.len() - 8usize) }
+    check(swar_matches_16("Content-Type", h0, h1, .suffix = ": "));
+    check(not swar_matches_16("Content-Size", h0, h1, .suffix = ": "));
+
+    let cli_long = "--max-connections=1024  ";
+    let c0 = unsafe { load_u64_zero_padded(cli_long.ptr(), cli_long.len()) }
+    let c1 = unsafe { load_u64_zero_padded(cli_long.ptr().padding_add(8usize), cli_long.len() - 8usize) }
+    let c2 = unsafe { load_u64_zero_padded(cli_long.ptr().padding_add(16usize), cli_long.len() - 16usize) }
+    check(swar_matches_24("max-connections", c0, c1, c2, .prefix = "--", .suffix = "="));
+    check(not swar_matches_24("max-connectionx", c0, c1, c2, .prefix = "--", .suffix = "="));
+
+    -- Exact & prefix slice matches across edge lengths: 0B, 1B, 7B, 8B, 16B, 24B, 32B, 64B
+    check(swar_matches_exact("", str_bytes("")));
+    check(swar_matches_exact("a", str_bytes("a")));
+    check(not swar_matches_exact("a", str_bytes("ab")));
+    check(swar_matches_prefix("a", str_bytes("ab")));
+    check(swar_matches_exact("version", str_bytes("version = "), .suffix = " = "));
+    check(not swar_matches_exact("version", str_bytes("version ="), .suffix = " = "));
+    const KEY_64: str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    check(swar_matches_exact(KEY_64, str_bytes(KEY_64)));
+    check(not swar_matches_exact(KEY_64, str_bytes("0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdeX")));
+
+    -- Write helpers (`write_framed_exact` with sentinels & `write_framed_swar_unchecked`)
+    var exact_buf = Array<u8, 32>.from_repeat(0xEEu8);
+    let n_toml = unsafe { write_framed_exact("edition", exact_buf.as_mut_ptr().padding_add(1usize), .suffix = " = ") }
+    check(n_toml == 10usize);
+    check(exact_buf[0usize].* == 0xEEu8);
+    check(exact_buf[11usize].* == 0xEEu8);
+    let written_slice = unsafe { Slice<u8>.from_raw_parts(exact_buf.as_ptr().padding_add(1usize).addr(), n_toml) }
+    check(swar_matches_exact("edition", written_slice, .suffix = " = "));
+
+    var swar_buf = Array<u8, 32>.from_repeat(0u8);
+    let n_http = unsafe { write_framed_swar_unchecked("Authorization", swar_buf.as_mut_ptr(), .suffix = ": ") }
+    check(n_http == 15usize);
+    let http_written = unsafe { Slice<u8>.from_raw_parts(swar_buf.as_ptr().addr(), n_http) }
+    check(swar_matches_exact("Authorization", http_written, .suffix = ": "));
+}
+
+test swar_uniform_and_compact_multilane_simd_matching {
+    const VEC4_KEYS: meta.List<str> = ["x", "y", "z", "w"];
+    check(uniform_key_width(VEC4_KEYS, .prefix = "\"", .suffix = "\":") == 4u64);
+    check(uniform_key_width(["a", "bb"], .prefix = "\"", .suffix = "\":") == 0u64);
+    check(uniform_key_width(["x", "x"], .prefix = "\"", .suffix = "\":") == 0u64);
+
+    let y_in = "\"y\":1234";
+    let y_word = unsafe { load_u64_zero_padded(y_in.ptr(), y_in.len()) }
+    check(uniform_key_match_u64(VEC4_KEYS, y_word, .prefix = "\"", .suffix = "\":") matches 1usize?);
+    let w_in = "\"w\":9999";
+    let w_word = unsafe { load_u64_zero_padded(w_in.ptr(), w_in.len()) }
+    check(uniform_key_match_u64(VEC4_KEYS, w_word, .prefix = "\"", .suffix = "\":") matches 3usize?);
+    let miss_in = "\"q\":9999";
+    let miss_word = unsafe { load_u64_zero_padded(miss_in.ptr(), miss_in.len()) }
+    check(uniform_key_match_u64(VEC4_KEYS, miss_word, .prefix = "\"", .suffix = "\":").is_none());
+
+    -- Multi-lane SIMD matching over TOML keys (`<= 16B` framed)
+    const TOML_KEYS: meta.List<str> = ["name", "version", "edition", "license", "authors", "readme", "homepage", "keywords", "category"];
+    let ed_slice = str_bytes("edition = \"2026\"");
+    let (ed_idx, ed_w) = compact_key_match_prefix(TOML_KEYS, ed_slice, .suffix = " = ").unwrap();
+    check(ed_idx == 2usize and ed_w == 10usize);
+
+    let cat_exact = str_bytes("category = ");
+    check(compact_key_match_exact(TOML_KEYS, cat_exact, .suffix = " = ") matches 8usize?);
+    check(compact_key_match_exact(TOML_KEYS, str_bytes("category = extra"), .suffix = " = ").is_none());
+    check(compact_key_match_prefix(TOML_KEYS, str_bytes("unknown = 1"), .suffix = " = ").is_none());
+    check(compact_key_match_prefix(TOML_KEYS, str_bytes("ed"), .suffix = " = ").is_none());
+
+    -- Explicit `compact_key_bit_at` with 8 lanes on JSON keys
+    const JSON_KEYS: meta.List<str> = ["id", "name", "email", "active", "score", "role"];
+    let sc = str_bytes("\"score\":99      ");
+    let lo = unsafe { load_u64_zero_padded(sc.as_ptr(), sc.len()) }
+    let hi = unsafe { load_u64_zero_padded(sc.as_ptr().padding_add(8usize), sc.len() - 8usize) }
+    let bit = compact_key_bit_at(JSON_KEYS, 8usize, lo, hi, .prefix = "\"", .suffix = "\":");
+    check(bit == 16u64);
+    check(compact_key_bit(JSON_KEYS, lo, hi, .prefix = "\"", .suffix = "\":") == 16u64);
+}
+
+-- ============================================================================
+-- 2. Minimal Distinguishing-Bit Solver & BMI2 / Portable PEXT Hash Synthesis
+-- ============================================================================
+test pext_hash_http_headers_cli_flags_and_sql_columns {
+    -- Verify portable vs staged `pext64` agreement
+    check(pext64_portable(0b10110100u64, 0b10101010u64) == 0b1100u64);
+    check(pext64_staged(0b10110100u64, 0b10101010u64) == 0b1100u64);
+
+    -- HTTP headers (with ": " suffix; distinct within bytes 0..8)
+    const HTTP_HEADERS: meta.List<str> = ["Content-Type", "Accept", "Host", "User-Agent", "Authorization", "Cache-Control", "Connection", "Referer"];
+    const HTTP_MASK: u64 = key_hash_mask(HTTP_HEADERS, .suffix = ": ", .max_bits = 4u64);
+    check(HTTP_MASK != 0u64);
+    check(HTTP_MASK.count_ones() <= 4u32);
+
+    check(lookup_exact_str(HTTP_HEADERS, "Content-Type: ", .suffix = ": ") matches 0usize?);
+    check(lookup_exact_str(HTTP_HEADERS, "Accept: ", .suffix = ": ") matches 1usize?);
+    check(lookup_exact_str(HTTP_HEADERS, "Host: ", .suffix = ": ") matches 2usize?);
+    check(lookup_exact_str(HTTP_HEADERS, "User-Agent: ", .suffix = ": ") matches 3usize?);
+    check(lookup_exact_str(HTTP_HEADERS, "Authorization: ", .suffix = ": ") matches 4usize?);
+    check(lookup_exact_str(HTTP_HEADERS, "Cache-Control: ", .suffix = ": ") matches 5usize?);
+    check(lookup_exact_str(HTTP_HEADERS, "Connection: ", .suffix = ": ") matches 6usize?);
+    check(lookup_exact_str(HTTP_HEADERS, "Referer: ", .suffix = ": ") matches 7usize?);
+
+    -- Negative misses & prefix collisions on HTTP headers
+    check(lookup_exact_str(HTTP_HEADERS, "Host", .suffix = ": ").is_none());
+    check(lookup_exact_str(HTTP_HEADERS, "Host: extra", .suffix = ": ").is_none());
+    check(lookup_exact_str(HTTP_HEADERS, "Accept-Encoding: ", .suffix = ": ").is_none());
+    check(lookup_exact_str(HTTP_HEADERS, "Content-Length: ", .suffix = ": ").is_none());
+    check(lookup_exact_str(HTTP_HEADERS, "X-Custom: ", .suffix = ": ").is_none());
+    check(lookup_exact_str(HTTP_HEADERS, "", .suffix = ": ").is_none());
+
+    -- Streaming prefix match on HTTP header lines
+    let (h_idx, h_len) = lookup_prefix(HTTP_HEADERS, str_bytes("Authorization: Bearer tok"), .suffix = ": ").unwrap();
+    check(h_idx == 4usize and h_len == 15usize);
+
+    -- Packed 4-bit widths (`hashed_key_widths`) for `HTTP_HEADERS` (all framed lengths <= 16B!)
+    const HTTP_WIDTHS: u64 = hashed_key_widths(HTTP_HEADERS, HTTP_MASK, .suffix = ": ");
+    let host_line = "Host: example.com";
+    let host_word = unsafe { load_u64_zero_padded(host_line.ptr(), host_line.len()) }
+    let host_slot = pext64_staged(host_word, HTTP_MASK);
+    check(lookup_slot(HTTP_HEADERS, host_word, .mask = HTTP_MASK, .suffix = ": ") matches 2usize?);
+    check(decode_hashed_width(HTTP_WIDTHS, host_slot) == 6usize);
+
+    let auth_line = "Authorization: tok";
+    let auth_word = unsafe { load_u64_zero_padded(auth_line.ptr(), auth_line.len()) }
+    let auth_slot = pext64_staged(auth_word, HTTP_MASK);
+    check(lookup_slot(HTTP_HEADERS, auth_word, .mask = HTTP_MASK, .suffix = ": ") matches 4usize?);
+    check(decode_hashed_width(HTTP_WIDTHS, auth_slot) == 15usize);
+
+    -- Shared 8-byte `"Content-"` prefix: collides at offset 0, separates at offset 8!
+    const CONTENT_HEADERS: meta.List<str> = ["Content-Type", "Content-Length", "Content-Encoding", "Content-Range"];
+    check(key_hash_mask(CONTENT_HEADERS, .suffix = ": ", .byte_offset = 0u64, .max_bits = 4u64) == 0u64);
+    const CONTENT_MASK_8: u64 = key_hash_mask(CONTENT_HEADERS, .suffix = ": ", .byte_offset = 8u64, .max_bits = 4u64);
+    check(CONTENT_MASK_8 != 0u64);
+    check(lookup_exact_str(CONTENT_HEADERS, "Content-Length: ", .suffix = ": ", .byte_offset = 8u64) matches 1usize?);
+    check(lookup_exact_str(CONTENT_HEADERS, "Content-Range: ", .suffix = ": ", .byte_offset = 8u64) matches 3usize?);
+
+    -- CLI flags with `--` prefix and `byte_offset = 2` skipping shared `--`!
+    const CLI_FLAGS: meta.List<str> = ["help", "version", "output", "format", "verbose", "config", "threads", "color"];
+    const CLI_MASK: u64 = key_hash_mask(CLI_FLAGS, .prefix = "--", .suffix = "=", .byte_offset = 2u64, .max_bits = 4u64);
+    check(CLI_MASK != 0u64);
+    check(lookup_exact_str(CLI_FLAGS, "--threads=", .prefix = "--", .suffix = "=", .byte_offset = 2u64) matches 6usize?);
+    check(lookup_exact_str(CLI_FLAGS, "--color=", .prefix = "--", .suffix = "=", .byte_offset = 2u64) matches 7usize?);
+    check(lookup_exact_str(CLI_FLAGS, "--unknown=", .prefix = "--", .suffix = "=", .byte_offset = 2u64).is_none());
+    check(lookup_exact_str(CLI_FLAGS, "-t=", .prefix = "--", .suffix = "=", .byte_offset = 2u64).is_none());
+
+    -- SQL columns (unframed, variable lengths including short 2B `"id"` and long 12B `"amount_cents"`)
+    const SQL_COLS: meta.List<str> =
+        ["id", "user_id", "tenant_id", "amount_cents", "currency", "status", "created_at", "updated_at", "notes", "region", "tax_rate", "discount"];
+    const SQL_MASK: u64 = key_hash_mask(SQL_COLS, .max_bits = 5u64);
+    check(SQL_MASK != 0u64);
+    check(lookup_exact_str(SQL_COLS, "id") matches 0usize?);
+    check(lookup_exact_str(SQL_COLS, "amount_cents") matches 3usize?);
+    check(lookup_exact_str(SQL_COLS, "discount") matches 11usize?);
+    check(lookup_exact_str(SQL_COLS, "id_extra").is_none());
+    check(lookup_exact_str(SQL_COLS, "user_id2").is_none());
+    check(lookup_exact_str(SQL_COLS, "dis").is_none());
+
+    -- Prefix collision in first 8 bytes: fails at offset 0, succeeds at offset 8!
+    const SHARED_PREFIX_KEYS: meta.List<str> = ["x_prefix_alpha", "x_prefix_beta", "x_prefix_gamma", "x_prefix_delta"];
+    const MASK_AT_0: u64 = key_hash_mask(SHARED_PREFIX_KEYS, .byte_offset = 0u64, .max_bits = 4u64);
+    const MASK_AT_8: u64 = key_hash_mask(SHARED_PREFIX_KEYS, .byte_offset = 8u64, .max_bits = 4u64);
+    check(MASK_AT_0 == 0u64);
+    check(MASK_AT_8 != 0u64);
+    check(lookup_exact_str(SHARED_PREFIX_KEYS, "x_prefix_gamma", .byte_offset = 8u64) matches 2usize?);
+
+    -- Even when MASK_AT_0 == 0, `lookup_exact` falls back cleanly and still finds exact matches!
+    check(lookup_exact_str(SHARED_PREFIX_KEYS, "x_prefix_delta", .byte_offset = 0u64) matches 3usize?);
+    check(lookup_exact_str(SHARED_PREFIX_KEYS, "x_prefix_omega", .byte_offset = 8u64).is_none());
+
+    -- Direct `choose_hash_bits` edge cases
+    check(choose_hash_bits([], 4u64) == 0u64);
+    check(choose_hash_bits([0u64], 4u64) == 0u64);
+    check(choose_hash_bits([1u64, 2u64, 4u64], 2u64) == 0u64);
+    check(choose_hash_bits([1u64, 2u64, 4u64], 3u64) == 7u64);
+}
+
+-- ============================================================================
+-- 3. Compile-Time `.rodata` 32B-Aligned SIMD Key Table (`KeyTable32`)
+-- ============================================================================
+const TABLE_KEYS: meta.List<str> =
+    ["Content-Type", "Accept", "Host", "User-Agent", "Authorization", "Cache-Control", "Connection", "Referer", "X-Request-Identifier-28B"];
+const TABLE_META: meta.List<u16> = [10u16, 20u16, 30u16, 40u16, 50u16, 60u16, 70u16, 80u16, 40000u16];
+const TABLE_MASK: u64 = key_hash_mask(TABLE_KEYS, .suffix = ": ", .max_key_len = 28u64, .max_bits = 5u64);
+
+static HTTP_SIMD_TABLE: KeyTable32<32usize> = build_key_table32(TABLE_KEYS, TABLE_MASK, .suffix = ": ", .metadata = TABLE_META);
+
+test simd_table32_rodata_alignment_wide_and_short_probes {
+    -- Verify exact 32-byte slot size & 32-byte `.rodata` alignment.
+    check(Type.size_of(KeySlot32) == 32usize);
+    check(Type.align_of(KeySlot32) == 32usize);
+    check(Type.align_of(KeyTable32<32usize>) == 32usize);
+    check(table32_slot_count(TABLE_MASK) <= 32usize);
+    check(unsafe { HTTP_SIMD_TABLE.slots.as_ptr().addr() } % 32usize == 0usize);
+
+    -- Wide probe (>= 32B buffer -> unaligned `u8x32` fast path)
+    let long_req = "X-Request-Identifier-28B: abcdefghijklmnop";
+    let hit_long = HTTP_SIMD_TABLE.match_prefix(TABLE_MASK, str_bytes(long_req)).unwrap();
+    check(hit_long.index == 8usize);
+    check(hit_long.width == 26usize);
+    check(hit_long.metadata == 40000u16);
+
+    let wide_auth = "Authorization: Bearer 0123456789abcdef0123456789";
+    let hit_auth = HTTP_SIMD_TABLE.match_prefix(TABLE_MASK, str_bytes(wide_auth)).unwrap();
+    check(hit_auth.index == 4usize and hit_auth.width == 15usize and hit_auth.metadata == 50u16);
+
+    -- Direct `wide_candidate` check
+    let cand = unsafe { wide_candidate(HTTP_SIMD_TABLE.slots.as_ptr(), TABLE_MASK, wide_auth.ptr()) }
+    check(cand.index.* == 4u8 and cand.width.* == 15u8 and cand.metadata() == 50u16);
+
+    -- Short tail-safe probes (< 32B buffer -> masked `u8x32` load, zero OOB!)
+    let short_host = HTTP_SIMD_TABLE.match_exact(TABLE_MASK, str_bytes("Host: ")).unwrap();
+    check(short_host.index == 2usize and short_host.width == 6usize and short_host.metadata == 30u16);
+
+    let short_accept = HTTP_SIMD_TABLE.match_prefix(TABLE_MASK, str_bytes("Accept: */*")).unwrap();
+    check(short_accept.index == 1usize and short_accept.width == 8usize and short_accept.metadata == 20u16);
+
+    -- Negative misses & prefix collisions (both < 32B and >= 32B)
+    check(HTTP_SIMD_TABLE.match_exact(TABLE_MASK, str_bytes("Host: example")).is_none());
+    check(HTTP_SIMD_TABLE.match_prefix(TABLE_MASK, str_bytes("Host")).is_none());
+    check(HTTP_SIMD_TABLE.match_prefix(TABLE_MASK, str_bytes("")).is_none());
+    check(HTTP_SIMD_TABLE.match_prefix(TABLE_MASK, str_bytes("Accept-Language: en-US,en;q=0.9,zh;q=0.8")).is_none());
+    check(HTTP_SIMD_TABLE.match_prefix(TABLE_MASK, str_bytes("X-Request-Identifier-28X: abcdefghijklmnop")).is_none());
+}
+
+-- ============================================================================
+-- 4. Homogeneous Struct-Field Clustering, Offset Packing & End-to-End Dispatch
+-- ============================================================================
+struct Vec4Record {
+    x: f64,
+    y: f64,
+    z: f64,
+    w: f64,
+}
+
+struct TelemetryEvent {
+    ts: i64,
+    seq: i64,
+    user_id: i64,
+    latency_us: i64,
+    bytes_in: u64,
+    bytes_out: u64,
+    status: u32,
+    retries: u32,
+    cpu_pct: f32,
+    mem_pct: f32,
+    ok: bool,
+    cached: bool,
+}
+
+struct LargeStruct {
+    a: Array<u8, 300>,
+    b: u64,
+    c: u32,
+    d: u16,
+}
+
+const TELEMETRY_NAMES: meta.List<str> = field_names(TelemetryEvent);
+const TELEMETRY_OFFS: meta.List<u16> = field_byte_offsets(TelemetryEvent);
+const TELEMETRY_MASK: u64 = key_hash_mask(TELEMETRY_NAMES, .prefix = "\"", .suffix = "\":", .max_key_len = 28u64, .max_bits = 4u64);
+
+static TELEMETRY_TABLE: KeyTable32<16usize> =
+    build_key_table32_16(TELEMETRY_NAMES, TELEMETRY_MASK, .prefix = "\"", .suffix = "\":", .metadata = TELEMETRY_OFFS);
+
+test field_cluster_reflection_offset_packing_and_end_to_end_dispatch {
+    -- Homogeneous stride check
+    check(uniform_homogeneous_stride(Vec4Record) == 8usize);
+    check(uniform_homogeneous_stride(TelemetryEvent) == 0usize);
+
+    -- Type cluster masks & leaders on `TelemetryEvent` (12 fields, 5 distinct types)
+    const I64_MASK: u64 = field_type_mask(TelemetryEvent, i64);
+    const U64_MASK: u64 = field_type_mask(TelemetryEvent, u64);
+    const U32_MASK: u64 = field_type_mask(TelemetryEvent, u32);
+    const F32_MASK: u64 = field_type_mask(TelemetryEvent, f32);
+    const BOOL_MASK: u64 = field_type_mask(TelemetryEvent, bool);
+    check(I64_MASK == 0b0000_0000_1111u64);
+    check(U64_MASK == 0b0000_0011_0000u64);
+    check(U32_MASK == 0b0000_1100_0000u64);
+    check(F32_MASK == 0b0011_0000_0000u64);
+    check(BOOL_MASK == 0b1100_0000_0000u64);
+    check(distinct_type_group_count(TelemetryEvent) == 5);
+    check(field_group_leader(TelemetryEvent, 0));
+    check(not field_group_leader(TelemetryEvent, 1));
+    check(field_group_leader(TelemetryEvent, 4));
+    check(not field_group_leader(TelemetryEvent, 5));
+    check(field_group_leader(TelemetryEvent, 6));
+    check(field_group_leader(TelemetryEvent, 8));
+    check(field_group_leader(TelemetryEvent, 10));
+
+    -- Union type-set mask & `grouped_record` / `grouped_record_for_types`
+    const NUMERIC_MASK: u64 = field_type_set_mask(TelemetryEvent, [i64, u64, u32, f32]);
+    check(NUMERIC_MASK == 0b0011_1111_1111u64);
+    check(has_aligned_field_offsets(TelemetryEvent));
+    check(grouped_record(TelemetryEvent));
+    check(grouped_record_for_types(TelemetryEvent, [i64, u64, u32, f32]));
+    check(not grouped_record(Vec4Record)); -- only 4 fields < min_fields(8)
+    check(not grouped_record(LargeStruct)); -- size > 255
+
+    -- Packed 8-bit field offsets (two `u64` immediates for 12 fields) + `Simd<u16, 16>` lookup
+    const OFF_LO: u64 = field_offsets(TelemetryEvent, 0);
+    const OFF_HI: u64 = field_offsets(TelemetryEvent, 8);
+    var ev = TelemetryEvent {
+        ts: 1001i64,
+        seq: 2002i64,
+        user_id: 3003i64,
+        latency_us: 4004i64,
+        bytes_in: 5005u64,
+        bytes_out: 6006u64,
+        status: 200u32,
+        retries: 3u32,
+        cpu_pct: 12.5f32,
+        mem_pct: 64.0f32,
+        ok: true,
+        cached: false,
+    }
+
+    -- Verify every packed offset matches actual field addresses & `field_offset_simd16`
+    let base_addr = unsafe { ev.ref.addr() }
+    check(decode_offset_16(OFF_LO, OFF_HI, 0usize) == unsafe { ev.ts.ref.addr() } - base_addr);
+    check(decode_offset_16(OFF_LO, OFF_HI, 3usize) == unsafe { ev.latency_us.ref.addr() } - base_addr);
+    check(decode_offset_16(OFF_LO, OFF_HI, 7usize) == unsafe { ev.retries.ref.addr() } - base_addr);
+    check(decode_offset_16(OFF_LO, OFF_HI, 8usize) == unsafe { ev.cpu_pct.ref.addr() } - base_addr);
+    check(decode_offset_16(OFF_LO, OFF_HI, 11usize) == unsafe { ev.cached.ref.addr() } - base_addr);
+    check(decode_offset_u8(OFF_LO, 4usize) == unsafe { ev.bytes_in.ref.addr() } - base_addr);
+    check(field_offset_simd16(TelemetryEvent, 5usize) == unsafe { ev.bytes_out.ref.addr() } - base_addr);
+    check(field_offset_simd16(TelemetryEvent, 10usize) == unsafe { ev.ok.ref.addr() } - base_addr);
+
+    -- Verify 16-bit packed offsets on `LargeStruct` (offsets > 255!)
+    const LARGE_OFFS: u64 = field_offsets_u16(LargeStruct, 0);
+    var lg = LargeStruct { a: Array<u8, 300>.from_repeat(0u8), b: 99u64, c: 7u32, d: 3u16 }
+    let lg_base = unsafe { lg.ref.addr() }
+    check(decode_offset_u16(LARGE_OFFS, 0usize) == 0usize);
+    check(decode_offset_u16(LARGE_OFFS, 1usize) == unsafe { lg.b.ref.addr() } - lg_base);
+    check(decode_offset_u16(LARGE_OFFS, 2usize) == unsafe { lg.c.ref.addr() } - lg_base);
+    check(decode_offset_u16(LARGE_OFFS, 3usize) == unsafe { lg.d.ref.addr() } - lg_base);
+
+    -- End-to-end staged lookup -> offset -> typed field write on `TelemetryEvent`!
+    let hit = TELEMETRY_TABLE.match_prefix(TELEMETRY_MASK, str_bytes("\"latency_us\":9876543210,         ")).unwrap();
+    check(hit.index == 3usize);
+    let bit = 1u64.wrapping_shl(hit.index.as(u32));
+    check(builtin.math.bit_and(bit, I64_MASK) != 0u64);
+    let target_ptr = unsafe { ev.ref.padding_add(hit.metadata.as(usize)).cast_ptr(i64) }
+    target_ptr.* = 98765i64;
+    check(ev.latency_us == 98765i64);
+
+    let hit_bool = TELEMETRY_TABLE.match_prefix(TELEMETRY_MASK, str_bytes("\"cached\":true}")).unwrap();
+    check(hit_bool.index == 11usize);
+    let bool_ptr = unsafe { ev.ref.padding_add(hit_bool.metadata.as(usize)).cast_ptr(bool) }
+    bool_ptr.* = true;
+    check(ev.cached);
+}

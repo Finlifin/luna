@@ -1,0 +1,757 @@
+{-
+    `simd.lex` — Reusable SIMD/SWAR lexing, escaping, and structural scanning kernels.
+
+    Provides three domain-agnostic building blocks shared by JSON, CSV, TOML,
+    YAML, HTTP, and general-purpose lexer prescanners:
+    1. Speculative overlapping store-then-check short-string copy/escape kernels
+       (`try_copy_clean_short_64`, `write_framed_clean_short_64`, `copy_clean_prefix`)
+       parameterized over `ByteEscapePolicy`.
+    2. Cross-64B-block backslash odd/even carry + `prefix_xor` quote-state mask
+       state machine (`QuoteMaskState`, `QuoteScanResult`, `escape_mask_64`,
+       `scan_quoted_64`, `prefix_xor_u64`).
+    3. Hybrid SWAR (<= 256B) + native SIMD (>= 64B) byte-set & whitespace
+       scanning templates (`find_byte_fast`, `find_any2_fast`, `find_special_fast`,
+       `has_special_byte`, `skip_ws_fast`, `skip_ws_ptr`).
+-}
+use attrs.compilation.inline_always;
+use std.prelude.*;
+use std.simd.{Mask, Simd, bytes, native_lanes, prefix_xor, swar, u8x16, u8x32, u8x64}
+
+const N: usize = native_lanes(u8);
+const EVEN_BITS_64: u64 = 0x5555_5555_5555_5555u64;
+const SWAR_HIGHS: u64 = 0x8080_8080_8080_8080u64;
+
+-- Shared DOSL `spec fn` helpers for raw SIMD/SWAR lexing kernels.
+pub spec fn scan_effect(src: MemoryView) -> MemoryEffect = read(src) and system();
+pub spec fn copy_effect(src: MemoryView, dst: MemoryView) -> MemoryEffect = read(src) and modify(dst) and system();
+pub spec fn quote_scan_effect(state: MemoryView, ptr: MemoryView) -> MemoryEffect = modify(state) and read(ptr) and system();
+
+-- ============================================================================
+-- 1. Escape / Special-Byte Policy Trait & Reusable Policy Types
+-- ============================================================================
+
+{-
+    Zero-cost compile-time predicate policy defining which bytes require
+    escaping or terminate a clean scan across 64B, 32B, 16B, 8B SWAR, and
+    scalar lanes.
+-}
+pub trait ByteEscapePolicy {
+    pure fn mask_u8x64(v: u8x64) -> Mask<64>;
+    pure fn mask_u8x32(v: u8x32) -> Mask<32>;
+    pure fn mask_u8x16(v: u8x16) -> Mask<16>;
+    pure fn mask_swar(word: u64) -> u64;
+    pure fn needs_escape(b: u8) -> bool;
+}
+
+{-
+    Matches bytes `< CTRL_LIMIT` (when `CTRL_LIMIT > 0`), `DELIM`, or `ESC`.
+    Covers JSON/TOML/YAML/C double-quoted strings (`34, 92, 32`), single-quoted
+    strings (`39, 92, 32`), and custom delimited encodings without hardcoding.
+-}
+pub struct DelimAndCtrlPolicy where DELIM: u8, ESC: u8, CTRL_LIMIT: u8 {}
+
+impl ByteEscapePolicy for DelimAndCtrlPolicy<DELIM, ESC, CTRL_LIMIT> where DELIM: u8, ESC: u8, CTRL_LIMIT: u8 {
+    ^inline_always
+    pure fn mask_u8x64(v: u8x64) -> Mask<64> {
+        let base = v.eq(u8x64.splat(DELIM)).bit_or(v.eq(u8x64.splat(ESC)));
+        inline if CTRL_LIMIT > 0u8 { base.bit_or(v.lt(u8x64.splat(CTRL_LIMIT))) } else { base }
+    }
+
+    ^inline_always
+    pure fn mask_u8x32(v: u8x32) -> Mask<32> {
+        let base = v.eq(u8x32.splat(DELIM)).bit_or(v.eq(u8x32.splat(ESC)));
+        inline if CTRL_LIMIT > 0u8 { base.bit_or(v.lt(u8x32.splat(CTRL_LIMIT))) } else { base }
+    }
+
+    ^inline_always
+    pure fn mask_u8x16(v: u8x16) -> Mask<16> {
+        let base = v.eq(u8x16.splat(DELIM)).bit_or(v.eq(u8x16.splat(ESC)));
+        inline if CTRL_LIMIT > 0u8 { base.bit_or(v.lt(u8x16.splat(CTRL_LIMIT))) } else { base }
+    }
+
+    ^inline_always
+    pure fn mask_swar(word: u64) -> u64 {
+        let base = (swar.has_byte(word, DELIM)'bitvec or swar.has_byte(word, ESC)'bitvec).as(u64);
+        inline if CTRL_LIMIT > 0u8 { (base'bitvec or swar.has_byte_lt(word, CTRL_LIMIT)'bitvec).as(u64) } else { base }
+    }
+
+    ^inline_always
+    pure fn needs_escape(b: u8) -> bool {
+        inline if CTRL_LIMIT > 0u8 { b < CTRL_LIMIT or b == DELIM or b == ESC } else { b == DELIM or b == ESC }
+    }
+}
+
+{- Matches a single special byte `TARGET` (e.g., CSV quote `'"'`). -}
+pub struct SingleBytePolicy where TARGET: u8 {}
+
+impl ByteEscapePolicy for SingleBytePolicy<TARGET> where TARGET: u8 {
+    ^inline_always
+    pure fn mask_u8x64(v: u8x64) -> Mask<64> = v.eq(u8x64.splat(TARGET));
+
+    ^inline_always
+    pure fn mask_u8x32(v: u8x32) -> Mask<32> = v.eq(u8x32.splat(TARGET));
+
+    ^inline_always
+    pure fn mask_u8x16(v: u8x16) -> Mask<16> = v.eq(u8x16.splat(TARGET));
+
+    ^inline_always
+    pure fn mask_swar(word: u64) -> u64 = swar.has_byte(word, TARGET);
+
+    ^inline_always
+    pure fn needs_escape(b: u8) -> bool = b == TARGET;
+}
+
+{- Matches either `A` or `B` (e.g., XML `<` / `&` or line breaks `\r` / `\n`). -}
+pub struct TwoBytePolicy where A: u8, B: u8 {}
+
+impl ByteEscapePolicy for TwoBytePolicy<A, B> where A: u8, B: u8 {
+    ^inline_always
+    pure fn mask_u8x64(v: u8x64) -> Mask<64> = v.eq(u8x64.splat(A)).bit_or(v.eq(u8x64.splat(B)));
+
+    ^inline_always
+    pure fn mask_u8x32(v: u8x32) -> Mask<32> = v.eq(u8x32.splat(A)).bit_or(v.eq(u8x32.splat(B)));
+
+    ^inline_always
+    pure fn mask_u8x16(v: u8x16) -> Mask<16> = v.eq(u8x16.splat(A)).bit_or(v.eq(u8x16.splat(B)));
+
+    ^inline_always
+    pure fn mask_swar(word: u64) -> u64 = (swar.has_byte(word, A)'bitvec or swar.has_byte(word, B)'bitvec).as(u64);
+
+    ^inline_always
+    pure fn needs_escape(b: u8) -> bool = b == A or b == B;
+}
+
+-- ============================================================================
+-- 2. Speculative Overlapping Store-Then-Check Copy / Escape Kernels
+-- ============================================================================
+
+{-
+    Speculatively copies `src[0..len]` into `dst[0..len]` (for `len <= 64`)
+    using zero-overread / zero-overwrite overlapping head+tail SIMD/SWAR
+    stores (32B / 16B / 8B / 4B), then verifies that no byte triggers `P`.
+
+    Returns `true` if `len <= 64` and all `len` bytes are clean (output is
+    complete in `dst[0..len]`). Returns `false` if any byte requires escaping
+    or `len > 64` (caller falls back to its slow escaper, overwriting `dst`).
+-}
+^inline_always
+pub unsafe fn try_copy_clean_short_64(comptime P: Type, dst: *u8, src: *u8, len: usize) -> bool
+where
+    requires P :- ByteEscapePolicy,
+    outcomes copy_effect(src, dst),
+{
+    return false while len > 64usize;
+    if len >= 16usize {
+        if len >= 32usize {
+            let tail_off = len - 32usize;
+            let v0 = u8x32.load_unaligned_addr(src.addr());
+            let v1 = u8x32.load_unaligned_addr(src.padding_add(tail_off).addr());
+            v0.store_unaligned_addr(dst.addr());
+            v1.store_unaligned_addr(dst.padding_add(tail_off).addr());
+            return P.as(ByteEscapePolicy).mask_u8x32(v0).bit_or(P.as(ByteEscapePolicy).mask_u8x32(v1)).none();
+        }
+        let tail_off = len - 16usize;
+        let v0 = u8x16.load_unaligned_addr(src.addr());
+        let v1 = u8x16.load_unaligned_addr(src.padding_add(tail_off).addr());
+        v0.store_unaligned_addr(dst.addr());
+        v1.store_unaligned_addr(dst.padding_add(tail_off).addr());
+        return P.as(ByteEscapePolicy).mask_u8x16(v0).bit_or(P.as(ByteEscapePolicy).mask_u8x16(v1)).none();
+    }
+    if len >= 8usize {
+        let tail_off = len - 8usize;
+        let w0 = src.read_padding(0usize, u64, .aligned = false);
+        let w1 = src.read_padding(tail_off, u64, .aligned = false);
+        dst.write_padding(0usize, w0, .aligned = false);
+        dst.write_padding(tail_off, w1, .aligned = false);
+        return (P.as(ByteEscapePolicy).mask_swar(w0)'bitvec or P.as(ByteEscapePolicy).mask_swar(w1)'bitvec).as(u64) == 0u64;
+    }
+    if len >= 4usize {
+        let tail_off = len - 4usize;
+        let w0 = src.read_padding(0usize, u32, .aligned = false);
+        let w1 = src.read_padding(tail_off, u32, .aligned = false);
+        dst.write_padding(0usize, w0, .aligned = false);
+        dst.write_padding(tail_off, w1, .aligned = false);
+        let packed = (w1'bitvec ++ w0'bitvec).as(u64);
+        return P.as(ByteEscapePolicy).mask_swar(packed) == 0u64;
+    }
+    var i: usize = 0usize;
+    while i < len {
+        let b = src.padding_add(i).*;
+        return false while P.as(ByteEscapePolicy).needs_escape(b);
+        dst.padding_add(i).* = b;
+        i += 1usize;
+    }
+    true
+}
+
+{-
+    Writes `open` + `src[0..len]` + `close` into `dst` on the clean fast path
+    for `len <= 64` using overlapping store-then-check with zero OOB accesses.
+    Returns `(len + 2)?` on a clean string, or `null` when an escape byte is
+    present (or `len > 64`). Caller must ensure `dst` has at least `len + 2`
+    writable bytes.
+-}
+^inline_always
+pub unsafe fn write_framed_clean_short_64(comptime P: Type, dst: *u8, src: *u8, len: usize, open: u8, close: u8) -> ?usize
+where
+    requires P :- ByteEscapePolicy,
+    outcomes copy_effect(src, dst),
+{
+    return null while len > 64usize;
+    if len == 0usize {
+        let pair = (close'bitvec ++ open'bitvec).as(u16);
+        dst.write_padding(0usize, pair, .aligned = false);
+        return 2usize;
+    }
+    dst.* = open;
+    if try_copy_clean_short_64(P, dst.padding_add(1usize), src, len) {
+        dst.padding_add(1usize + len).* = close;
+        return len + 2usize;
+    }
+    null
+}
+
+{-
+    Speculatively copies clean bytes from `src[0..len]` into `dst[0..len]`,
+    stopping at the first byte matching `P`. Returns the exact index `0..=len`
+    of the first matching byte (or `len` if the entire span is clean).
+    Never reads or writes past `len`.
+-}
+^inline_always
+pub unsafe fn copy_clean_prefix(comptime P: Type, dst: *u8, src: *u8, len: usize) -> usize
+where
+    requires P :- ByteEscapePolicy,
+    outcomes copy_effect(src, dst),
+{
+    var off: usize = 0usize;
+    let src_addr = src.addr();
+    let dst_addr = dst.addr();
+    inline if N >= 64usize {
+        if len >= 64usize {
+            while off + 64usize <= len {
+                let v = u8x64.load_unaligned_addr(src_addr +% off);
+                v.store_unaligned_addr(dst_addr +% off);
+                if P.as(ByteEscapePolicy).mask_u8x64(v).first_set() is idx? do {
+                    return off + idx;
+                }
+                off += 64usize;
+            }
+            if off < len {
+                let tail_off = len - 64usize;
+                let v = u8x64.load_unaligned_addr(src_addr +% tail_off);
+                v.store_unaligned_addr(dst_addr +% tail_off);
+                if P.as(ByteEscapePolicy).mask_u8x64(v).first_set() is idx? do {
+                    return tail_off + idx;
+                }
+            }
+            return len;
+        }
+    }
+    inline if N >= 32usize {
+        if len >= 32usize {
+            while off + 32usize <= len {
+                let v = u8x32.load_unaligned_addr(src_addr +% off);
+                v.store_unaligned_addr(dst_addr +% off);
+                if P.as(ByteEscapePolicy).mask_u8x32(v).first_set() is idx? do {
+                    return off + idx;
+                }
+                off += 32usize;
+            }
+            if off < len {
+                let tail_off = len - 32usize;
+                let v = u8x32.load_unaligned_addr(src_addr +% tail_off);
+                v.store_unaligned_addr(dst_addr +% tail_off);
+                if P.as(ByteEscapePolicy).mask_u8x32(v).first_set() is idx? do {
+                    return tail_off + idx;
+                }
+            }
+            return len;
+        }
+    }
+    if len >= 16usize {
+        while off + 16usize <= len {
+            let v = u8x16.load_unaligned_addr(src_addr +% off);
+            v.store_unaligned_addr(dst_addr +% off);
+            if P.as(ByteEscapePolicy).mask_u8x16(v).first_set() is idx? do {
+                return off + idx;
+            }
+            off += 16usize;
+        }
+        if off < len {
+            let tail_off = len - 16usize;
+            let v = u8x16.load_unaligned_addr(src_addr +% tail_off);
+            v.store_unaligned_addr(dst_addr +% tail_off);
+            if P.as(ByteEscapePolicy).mask_u8x16(v).first_set() is idx? do {
+                return tail_off + idx;
+            }
+        }
+        return len;
+    }
+    if len >= 8usize {
+        let w = src.read_padding(0usize, u64, .aligned = false);
+        dst.write_padding(0usize, w, .aligned = false);
+        let m = P.as(ByteEscapePolicy).mask_swar(w);
+        return m.trailing_zeros().as(usize).wrapping_shr(3u32) while m != 0u64;
+        off = 8usize;
+    }
+    while off < len {
+        let b = src.padding_add(off).*;
+        return off while P.as(ByteEscapePolicy).needs_escape(b);
+        dst.padding_add(off).* = b;
+        off += 1usize;
+    }
+    len
+}
+
+-- ============================================================================
+-- 3. Cross-64B-Block Backslash Carry + `prefix_xor` Quote-State Machine
+-- ============================================================================
+
+{- Carry-less prefix XOR over 64 bits (PCLMULQDQ when available, else log2 shifts). -}
+^inline_always
+pub pure fn prefix_xor_u64(mask: u64) -> u64 = prefix_xor(mask);
+
+{-
+    Computes the exact escaped-byte bitmask and carry-out escape flag for a
+    64-byte block given its escape-character bitmask `bs_mask` and carry-in
+    `prev_escaped` (`0` or `1`).
+
+    Handles arbitrary odd/even contiguous escape runs (including 64-byte runs
+    straddling block boundaries) in branch-free O(1) bit arithmetic:
+    - `bs_active = bs_mask & ~prev_escaped` strips an already-escaped byte 0.
+    - Adding even-positioned run starts to `bs_active` flips every bit in
+      even-start runs while leaving odd-start runs intact, so
+      `unescaped_bs = bs_active & ((even_starts +% bs_active) ^ 0x5555...)`.
+    - Returns `(escaped_mask, next_prev_escaped)`.
+-}
+^inline_always
+pub pure fn escape_mask_64(bs_mask: u64, prev_escaped: u64) -> Tuple<u64, u64> {
+    if bs_mask == 0u64 {
+        return (prev_escaped, 0u64);
+    }
+    let bs_active = (bs_mask'bitvec and (not prev_escaped'bitvec)).as(u64);
+    let starts = (bs_active'bitvec and (not builtin.math.wrapping_shl(bs_active, 1u32)'bitvec)).as(u64);
+    let even_starts = (starts'bitvec and EVEN_BITS_64'bitvec).as(u64);
+    let sum = even_starts +% bs_active;
+    let parity = builtin.math.bit_xor(sum, EVEN_BITS_64);
+    let unescaped_bs = (bs_active'bitvec and parity'bitvec).as(u64);
+    let escaped = (builtin.math.wrapping_shl(unescaped_bs, 1u32)'bitvec or prev_escaped'bitvec).as(u64);
+    let next_carry = builtin.math.wrapping_shr(unescaped_bs, 63u32);
+    (escaped, next_carry)
+}
+
+{- Per-block output of `QuoteMaskState.advance_masks` / `scan_quoted_64`. -}
+pub struct QuoteScanResult {
+    pub escaped: u64,
+    pub unescaped_quotes: u64,
+    pub in_quote: u64,
+}
+
+derive Clone, Copy, Eq, Debug for QuoteScanResult;
+
+{-
+    Streaming cross-64B-block quote & escape state machine reusable by JSON,
+    CSV, TOML, YAML, and general lexer prescanners.
+
+    - `prev_escaped`: `1u64` if the previous block ended on an unescaped escape
+      byte, otherwise `0u64`.
+    - `prev_in_quote`: `0xFFFF_FFFF_FFFF_FFFFu64` if the previous block ended
+      inside a quoted span, otherwise `0u64`.
+-}
+pub struct QuoteMaskState {
+    pub prev_escaped: u64 = 0u64,
+    pub prev_in_quote: u64 = 0u64,
+}
+
+derive Clone, Copy, Eq, Debug for QuoteMaskState;
+
+impl QuoteMaskState {
+    pub pure fn new() -> QuoteMaskState = QuoteMaskState { prev_escaped: 0u64, prev_in_quote: 0u64 }
+
+    pub fn reset(*self)
+    where
+        outcomes write(self),
+    {
+        self.prev_escaped.* = 0u64;
+        self.prev_in_quote.* = 0u64;
+    }
+
+    pub fn is_in_quote(*self) -> bool
+    where
+        outcomes read(self),
+    {
+        self.prev_in_quote.* != 0u64
+    }
+
+    pub fn has_pending_escape(*self) -> bool
+    where
+        outcomes read(self),
+    {
+        self.prev_escaped.* != 0u64
+    }
+
+    {-
+        Advances the streaming quote/escape state across up to 64 lanes given
+        precomputed `quote_mask` and `escape_char_mask`.
+        Supports partial trailing or chunked blocks via `.valid_len` (`0..=64`).
+    -}
+    ^inline_always
+    pub fn advance_masks(*self, quote_mask: u64, escape_char_mask: u64, .valid_len: usize = 64usize) -> QuoteScanResult
+    where
+        outcomes read(self) and write(self),
+    {
+        if valid_len == 0usize {
+            return QuoteScanResult { escaped: 0u64, unescaped_quotes: 0u64, in_quote: 0u64 }
+        }
+        let clamped_len = if valid_len >= 64usize { 64usize } else { valid_len }
+        let tail_bits = Mask<64>.first_n(clamped_len).to_bitmask();
+        let q_masked = (quote_mask'bitvec and tail_bits'bitvec).as(u64);
+        let bs_masked = (escape_char_mask'bitvec and tail_bits'bitvec).as(u64);
+
+        let prev_esc = self.prev_escaped.*;
+        let (raw_escaped, carry_64) = escape_mask_64(bs_masked, prev_esc);
+        let escaped = (raw_escaped'bitvec and tail_bits'bitvec).as(u64);
+
+        let unescaped_quotes = (q_masked'bitvec and (not escaped'bitvec)).as(u64);
+        let raw_in_quote = builtin.math.bit_xor(prefix_xor_u64(unescaped_quotes), self.prev_in_quote.*);
+        let in_quote = (raw_in_quote'bitvec and tail_bits'bitvec).as(u64);
+
+        if clamped_len == 64usize {
+            self.prev_escaped.* = carry_64;
+            self
+                .prev_in_quote
+                .* = if (builtin.math.wrapping_shr(raw_in_quote, 63u32)'bitvec and 1u64'bitvec).as(u64) != 0u64 {
+                0xFFFF_FFFF_FFFF_FFFFu64
+            } else {
+                0u64
+            }
+        } else {
+            let last_shift = (clamped_len - 1usize).as(u32);
+
+            -- Byte `clamped_len - 1` carries an escape out iff it was an active unescaped escape char.
+            let last_is_bs = (builtin.math.wrapping_shr(bs_masked, last_shift)'bitvec and 1u64'bitvec).as(u64);
+            let last_was_esc = (builtin.math.wrapping_shr(escaped, last_shift)'bitvec and 1u64'bitvec).as(u64);
+            self.prev_escaped.* = (last_is_bs'bitvec and (not last_was_esc'bitvec)).as(u64);
+            self
+                .prev_in_quote
+                .* = if (builtin.math.wrapping_shr(raw_in_quote, last_shift)'bitvec and 1u64'bitvec).as(u64) != 0u64 {
+                0xFFFF_FFFF_FFFF_FFFFu64
+            } else {
+                0u64
+            }
+        }
+
+        QuoteScanResult { escaped: escaped, unescaped_quotes: unescaped_quotes, in_quote: in_quote }
+    }
+
+    {-
+        Scans up to 64 bytes starting at `ptr` (bounded by `len`, masked tail
+        when `len < 64`), returning escape and quote bitmasks and updating the
+        carry state for the next block.
+    -}
+    ^inline_always
+    pub unsafe fn scan_64(*self, ptr: *u8, len: usize, .quote_byte: u8 = 34u8, .escape_byte: u8 = 92u8) -> QuoteScanResult
+    where
+        outcomes quote_scan_effect(self, ptr),
+    {
+        if len == 0usize {
+            return QuoteScanResult { escaped: 0u64, unescaped_quotes: 0u64, in_quote: 0u64 }
+        }
+        let block_len = if len >= 64usize { 64usize } else { len }
+        let tail = Mask<64>.first_n(block_len);
+        let fill = if quote_byte == 0u8 or escape_byte == 0u8 { 0xFFu8 } else { 0u8 }
+        let v = if block_len == 64usize { u8x64.load_unaligned_addr(ptr.addr()) } else { u8x64.load_masked_addr(ptr.addr(), tail, u8x64.splat(fill)) }
+        let q_mask = v.eq(u8x64.splat(quote_byte)).bit_and(tail).to_bitmask();
+        let esc_mask = v.eq(u8x64.splat(escape_byte)).bit_and(tail).to_bitmask();
+        self.advance_masks(q_mask, esc_mask, .valid_len = block_len)
+    }
+}
+
+{- Convenience free entry point wrapping `QuoteMaskState.scan_64`. -}
+^inline_always
+pub unsafe fn scan_quoted_64(state: *QuoteMaskState, ptr: *u8, len: usize, .quote_byte: u8 = 34u8, .escape_byte: u8 = 92u8) -> QuoteScanResult
+where
+    outcomes quote_scan_effect(state, ptr),
+{
+    state.scan_64(ptr, len, .quote_byte = quote_byte, .escape_byte = escape_byte)
+}
+
+{- Safe `Slice<u8>` wrapper scanning the next `min(block.len(), 64)` bytes. -}
+^inline_always
+pub fn scan_quoted_slice(state: *QuoteMaskState, block: Slice<u8>, .quote_byte: u8 = 34u8, .escape_byte: u8 = 92u8) -> QuoteScanResult
+where
+    outcomes modify(state) and read(block) and system(),
+{
+    unsafe { state.scan_64(block.as_ptr(), block.len(), .quote_byte = quote_byte, .escape_byte = escape_byte) }
+}
+
+-- ============================================================================
+-- 4. Hybrid SWAR (<= 256B) + Native SIMD (>= 64B) Scanning Templates
+-- ============================================================================
+
+{-
+    Hybrid SWAR (<= 256B) + native SIMD (>= 64B remaining) single-byte finder.
+    Returns index of first `needle` byte, or `len` if absent.
+-}
+pub unsafe fn find_byte_fast(src: *u8, len: usize, needle: u8) -> usize
+where
+    outcomes scan_effect(src),
+{
+    var pos: usize = 0usize;
+    let swar_limit = if len > 256usize { 256usize } else { len }
+    while pos + 8usize <= swar_limit {
+        let w = src.padding_add(pos).read_padding(0usize, u64, .aligned = false);
+        let m = swar.has_byte(w, needle);
+        return pos + m.trailing_zeros().as(usize).wrapping_shr(3u32) while m != 0u64;
+        pos += 8usize;
+    }
+    if len - pos >= 64usize {
+        let tail_hit = bytes.find_byte_raw(src.padding_add(pos), len - pos, needle) match {
+            idx? => idx,
+            null => len - pos,
+        }
+        return pos + tail_hit;
+    }
+    while pos < len {
+        return pos while src.padding_add(pos).* == needle;
+        pos += 1usize;
+    }
+    len
+}
+
+{- Safe `Slice<u8>` wrapper around `find_byte_fast`. -}
+pub fn find_byte_slice_fast(haystack: Slice<u8>, needle: u8) -> ?usize {
+    let idx = unsafe { find_byte_fast(haystack.as_ptr(), haystack.len(), needle) }
+    if idx < haystack.len() { idx } else { null }
+}
+
+{-
+    Hybrid SWAR (<= 256B) + native SIMD (>= 64B remaining) two-byte finder.
+    Returns index of first byte equal to `a` or `b`, or `len` if absent.
+-}
+pub unsafe fn find_any2_fast(src: *u8, len: usize, a: u8, b: u8) -> usize
+where
+    outcomes scan_effect(src),
+{
+    var pos: usize = 0usize;
+    let swar_limit = if len > 256usize { 256usize } else { len }
+    while pos + 8usize <= swar_limit {
+        let w = src.padding_add(pos).read_padding(0usize, u64, .aligned = false);
+        let m = (swar.has_byte(w, a)'bitvec or swar.has_byte(w, b)'bitvec).as(u64);
+        return pos + m.trailing_zeros().as(usize).wrapping_shr(3u32) while m != 0u64;
+        pos += 8usize;
+    }
+    if len - pos >= 64usize {
+        let va = Simd<u8, N>.splat(a);
+        let vb = Simd<u8, N>.splat(b);
+        let base = src.addr();
+        while pos + N <= len {
+            let chunk = Simd<u8, N>.load_unaligned_addr(base +% pos);
+            if chunk.eq(va).bit_or(chunk.eq(vb)).first_set() is idx? do {
+                return pos + idx;
+            }
+            pos += N;
+        }
+        if pos < len {
+            let tail = Mask<N>.first_n(len - pos);
+            let chunk = Simd<u8, N>.load_masked_addr(base +% pos, tail, Simd<u8, N>.zero());
+            if chunk.eq(va).bit_or(chunk.eq(vb)).bit_and(tail).first_set() is idx? do {
+                return pos + idx;
+            }
+        }
+        return len;
+    }
+    while pos < len {
+        let ch = src.padding_add(pos).*;
+        return pos while ch == a or ch == b;
+        pos += 1usize;
+    }
+    len
+}
+
+{- Safe `Slice<u8>` wrapper around `find_any2_fast`. -}
+pub fn find_any2_slice_fast(haystack: Slice<u8>, a: u8, b: u8) -> ?usize {
+    let idx = unsafe { find_any2_fast(haystack.as_ptr(), haystack.len(), a, b) }
+    if idx < haystack.len() { idx } else { null }
+}
+
+{-
+    Hybrid SWAR (<= 256B) + native SIMD (>= 64B remaining) scanner for the
+    first byte matching `ByteEscapePolicy` `P`. Returns `len` if all clean.
+-}
+pub unsafe fn find_special_fast(comptime P: Type, src: *u8, len: usize) -> usize
+where
+    requires P :- ByteEscapePolicy,
+    outcomes scan_effect(src),
+{
+    var pos: usize = 0usize;
+    let swar_limit = if len > 256usize { 256usize } else { len }
+    while pos + 8usize <= swar_limit {
+        let w = src.padding_add(pos).read_padding(0usize, u64, .aligned = false);
+        let m = P.as(ByteEscapePolicy).mask_swar(w);
+        return pos + m.trailing_zeros().as(usize).wrapping_shr(3u32) while m != 0u64;
+        pos += 8usize;
+    }
+    if len - pos >= 64usize {
+        let base = src.addr();
+        inline if N >= 64usize {
+            while pos + 64usize <= len {
+                let v = u8x64.load_unaligned_addr(base +% pos);
+                if P.as(ByteEscapePolicy).mask_u8x64(v).first_set() is idx? do {
+                    return pos + idx;
+                }
+                pos += 64usize;
+            }
+            if pos < len {
+                let tail_off = len - 64usize;
+                let v = u8x64.load_unaligned_addr(base +% tail_off);
+                if P.as(ByteEscapePolicy).mask_u8x64(v).first_set() is idx? do {
+                    return tail_off + idx;
+                }
+            }
+            return len;
+        } else {
+            inline if N >= 32usize {
+                while pos + 32usize <= len {
+                    let v = u8x32.load_unaligned_addr(base +% pos);
+                    if P.as(ByteEscapePolicy).mask_u8x32(v).first_set() is idx? do {
+                        return pos + idx;
+                    }
+                    pos += 32usize;
+                }
+                if pos < len {
+                    let tail_off = len - 32usize;
+                    let v = u8x32.load_unaligned_addr(base +% tail_off);
+                    if P.as(ByteEscapePolicy).mask_u8x32(v).first_set() is idx? do {
+                        return tail_off + idx;
+                    }
+                }
+                return len;
+            } else {
+                while pos + 16usize <= len {
+                    let v = u8x16.load_unaligned_addr(base +% pos);
+                    if P.as(ByteEscapePolicy).mask_u8x16(v).first_set() is idx? do {
+                        return pos + idx;
+                    }
+                    pos += 16usize;
+                }
+                if pos < len {
+                    let tail_off = len - 16usize;
+                    let v = u8x16.load_unaligned_addr(base +% tail_off);
+                    if P.as(ByteEscapePolicy).mask_u8x16(v).first_set() is idx? do {
+                        return tail_off + idx;
+                    }
+                }
+                return len;
+            }
+        }
+    }
+    while pos < len {
+        return pos while P.as(ByteEscapePolicy).needs_escape(src.padding_add(pos).*);
+        pos += 1usize;
+    }
+    len
+}
+
+{- Returns `true` iff any byte in `haystack` triggers policy `P`. -}
+pub fn has_special_byte(comptime P: Type, haystack: Slice<u8>) -> bool
+where
+    requires P :- ByteEscapePolicy,
+{
+    unsafe { find_special_fast(P, haystack.as_ptr(), haystack.len()) < haystack.len() }
+}
+
+{- SWAR bitmask with bit 7 set for every ASCII whitespace lane (`' '`, `'\t'`, `'\n'`, `'\r'`). -}
+^inline_always
+pub pure fn swar_ws_mask(word: u64) -> u64 {
+    (swar.has_byte(word, 32u8)'bitvec or swar.has_byte(word, 9u8)'bitvec or swar.has_byte(word, 10u8)'bitvec or swar.has_byte(word, 13u8)'bitvec)
+        .as(u64)
+}
+
+pure fn is_ascii_ws(b: u8) -> bool = b == 32u8 or b == 9u8 or b == 10u8 or b == 13u8;
+
+{-
+    Hybrid scalar-prefix (0..4B) + SWAR (<= 256B) + native SIMD (>= 64B)
+    ASCII whitespace skipper (`' '`, `'\t'`, `'\n'`, `'\r'`).
+    Returns the first non-whitespace index in `start..=len`.
+-}
+^inline_always
+pub unsafe fn skip_ws_fast(src: *u8, start: usize, len: usize) -> usize
+where
+    outcomes scan_effect(src),
+{
+    var cur = start;
+
+    -- Fast path for 0..4 whitespace bytes between tokens.
+    while cur < len {
+        return cur while not is_ascii_ws(src.padding_add(cur).*);
+        cur += 1usize;
+        break while cur - start >= 4usize;
+    }
+    return cur while cur >= len;
+
+    let rem = len - cur;
+    if rem < 64usize {
+        while cur + 8usize <= len {
+            let w = src.padding_add(cur).read_padding(0usize, u64, .aligned = false);
+            let non_ws = ((not swar_ws_mask(w)'bitvec) and SWAR_HIGHS'bitvec).as(u64);
+            return cur + non_ws.trailing_zeros().as(usize).wrapping_shr(3u32) while non_ws != 0u64;
+            cur += 8usize;
+        }
+        while cur < len {
+            return cur while not is_ascii_ws(src.padding_add(cur).*);
+            cur += 1usize;
+        }
+        return cur;
+    }
+
+    let base = src.addr();
+    let sp = Simd<u8, N>.splat(32u8);
+    let tab = Simd<u8, N>.splat(9u8);
+    let nl = Simd<u8, N>.splat(10u8);
+    let cr = Simd<u8, N>.splat(13u8);
+    while cur + N <= len {
+        let v = Simd<u8, N>.load_unaligned_addr(base +% cur);
+        let ws = v.eq(sp).bit_or(v.eq(tab)).bit_or(v.eq(nl)).bit_or(v.eq(cr));
+        if (not ws).first_set() is idx? do {
+            return cur + idx;
+        }
+        cur += N;
+    }
+    if cur + 16usize <= len {
+        let sp16 = u8x16.splat(32u8);
+        let tab16 = u8x16.splat(9u8);
+        let nl16 = u8x16.splat(10u8);
+        let cr16 = u8x16.splat(13u8);
+        while cur + 16usize <= len {
+            let v = u8x16.load_unaligned_addr(base +% cur);
+            let ws = v.eq(sp16).bit_or(v.eq(tab16)).bit_or(v.eq(nl16)).bit_or(v.eq(cr16));
+            if (not ws).first_set() is idx? do {
+                return cur + idx;
+            }
+            cur += 16usize;
+        }
+    }
+    while cur < len {
+        return cur while not is_ascii_ws(src.padding_add(cur).*);
+        cur += 1usize;
+    }
+    cur
+}
+
+{- Safe `Slice<u8>` wrapper around `skip_ws_fast`. -}
+pub fn skip_ws_slice_fast(haystack: Slice<u8>, start: usize) -> usize {
+    return haystack.len() while start >= haystack.len();
+    unsafe { skip_ws_fast(haystack.as_ptr(), start, haystack.len()) }
+}
+
+{- Pointer-based whitespace skipper preserving provenance `&p`. -}
+^inline_always
+pub unsafe fn skip_ws_ptr(p: *u8, end: *u8) -> &p *u8
+where
+    outcomes scan_effect(p),
+{
+    let len = end.byte_diff(p);
+    let adv = skip_ws_fast(p, 0usize, len);
+    p.padding_add(adv)
+}

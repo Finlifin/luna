@@ -1,0 +1,464 @@
+{-
+    `staged_lookup.simd_table` — Compile-time `.rodata` 32B-aligned SIMD key
+    table synthesizer (`KeySlot32`, `KeyTable32`, `wide_candidate`).
+
+    Each 32-byte aligned slot packs:
+    - bytes `0..28`: framed key `<prefix><key><suffix>` (1..=28 bytes, NUL-padded)
+    - byte  `28`: `width` (`u8`, `0` denotes an empty/vacant slot)
+    - byte  `29`: `index` (`u8`, key/field index `0..=255`)
+    - bytes `30..31`: `meta_lo`, `meta_hi` (16-bit LE metadata, e.g. byte offset)
+
+    Runtime lookup indexes the table in O(1) via `pext64` (`hash << 5`), then
+    verifies all key bytes in a single `u8x32` SIMD comparison + `trailing_ones`.
+-}
+use attrs.compilation.inline_always;
+use meta;
+use pext_hash.{key_hash_slots, pext64_staged}
+use simd.{Mask, u8x32}
+use std.prelude.*;
+use swar_words.{comptime_bit_u64, framed_byte_at, framed_len, load_u64_zero_padded, ptr_read_effect}
+
+pub spec fn table_probe_effect(table: MemoryView, input: MemoryView) -> MemoryEffect = read(table) and read(input) and system();
+
+{- Verified result of a `KeyTable32` probe. -}
+pub struct MatchHit {
+    pub index: usize,
+    pub width: usize,
+    pub metadata: u16,
+}
+
+derive Clone, Copy, Eq, Debug for MatchHit;
+
+unsafe impl Send for MatchHit {}
+
+unsafe impl Sync for MatchHit {}
+
+{-
+    32-byte aligned read-only table slot holding up to 28 bytes of framed key
+    plus length, index, and 16-bit metadata.
+-}
+^attrs.layout.align(32usize)
+pub struct KeySlot32 {
+    pub bytes: Array<u8, 28>,
+    pub width: u8,
+    pub index: u8,
+    pub meta_lo: u8,
+    pub meta_hi: u8,
+}
+
+derive Clone, Copy, Eq for KeySlot32;
+
+unsafe impl Send for KeySlot32 {}
+
+unsafe impl Sync for KeySlot32 {}
+
+impl KeySlot32 {
+    ^inline_always
+    pub fn metadata(*self) -> u16
+    where
+        outcomes read(self),
+    {
+        (self.meta_hi.*'bitvec ++ self.meta_lo.*'bitvec).as(u16)
+    }
+
+    ^inline_always
+    pub pure fn metadata_value(self) -> u16 {
+        (self.meta_hi'bitvec ++ self.meta_lo'bitvec).as(u16)
+    }
+
+    ^inline_always
+    pub fn is_empty(*self) -> bool
+    where
+        outcomes read(self),
+    {
+        self.width.* == 0u8
+    }
+}
+
+pub pure comptime fn table32_slot_count(mask: u64) -> usize {
+    comptime_bit_u64(meta.math.count_ones<u64>(mask).as(Integer)).as(usize)
+}
+
+pure comptime fn empty_slot32() -> KeySlot32 {
+    KeySlot32 {
+        bytes: [
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+            0u8,
+        ],
+        width: 0u8,
+        index: 0u8,
+        meta_lo: 0u8,
+        meta_hi: 0u8,
+    }
+}
+
+pure comptime fn build_slot32(key: str, index: Integer, meta_val: u16, prefix: str, suffix: str) -> KeySlot32 {
+    let width = framed_len(key, .prefix = prefix, .suffix = suffix);
+    if width == 0u64 or width > 28u64 {
+        meta.compilation.err("staged_lookup.simd_table: framed key width must be in 1..=28 bytes");
+    }
+    if index < 0 or index > 255 {
+        meta.compilation.err("staged_lookup.simd_table: key index must fit in u8");
+    }
+    KeySlot32 {
+        bytes: [
+            framed_byte_at(key, 0u64, .prefix = prefix, .suffix = suffix),
+            framed_byte_at(key, 1u64, .prefix = prefix, .suffix = suffix),
+            framed_byte_at(key, 2u64, .prefix = prefix, .suffix = suffix),
+            framed_byte_at(key, 3u64, .prefix = prefix, .suffix = suffix),
+            framed_byte_at(key, 4u64, .prefix = prefix, .suffix = suffix),
+            framed_byte_at(key, 5u64, .prefix = prefix, .suffix = suffix),
+            framed_byte_at(key, 6u64, .prefix = prefix, .suffix = suffix),
+            framed_byte_at(key, 7u64, .prefix = prefix, .suffix = suffix),
+            framed_byte_at(key, 8u64, .prefix = prefix, .suffix = suffix),
+            framed_byte_at(key, 9u64, .prefix = prefix, .suffix = suffix),
+            framed_byte_at(key, 10u64, .prefix = prefix, .suffix = suffix),
+            framed_byte_at(key, 11u64, .prefix = prefix, .suffix = suffix),
+            framed_byte_at(key, 12u64, .prefix = prefix, .suffix = suffix),
+            framed_byte_at(key, 13u64, .prefix = prefix, .suffix = suffix),
+            framed_byte_at(key, 14u64, .prefix = prefix, .suffix = suffix),
+            framed_byte_at(key, 15u64, .prefix = prefix, .suffix = suffix),
+            framed_byte_at(key, 16u64, .prefix = prefix, .suffix = suffix),
+            framed_byte_at(key, 17u64, .prefix = prefix, .suffix = suffix),
+            framed_byte_at(key, 18u64, .prefix = prefix, .suffix = suffix),
+            framed_byte_at(key, 19u64, .prefix = prefix, .suffix = suffix),
+            framed_byte_at(key, 20u64, .prefix = prefix, .suffix = suffix),
+            framed_byte_at(key, 21u64, .prefix = prefix, .suffix = suffix),
+            framed_byte_at(key, 22u64, .prefix = prefix, .suffix = suffix),
+            framed_byte_at(key, 23u64, .prefix = prefix, .suffix = suffix),
+            framed_byte_at(key, 24u64, .prefix = prefix, .suffix = suffix),
+            framed_byte_at(key, 25u64, .prefix = prefix, .suffix = suffix),
+            framed_byte_at(key, 26u64, .prefix = prefix, .suffix = suffix),
+            framed_byte_at(key, 27u64, .prefix = prefix, .suffix = suffix),
+        ],
+        width: width.as(u8),
+        index: index.as(u8),
+        meta_lo: (meta_val % 256u16).as(u8),
+        meta_hi: (meta_val / 256u16).as(u8),
+    }
+}
+
+pure comptime fn slot_from_table(
+    keys: meta.List<str>,
+    slots: meta.List<?Integer>,
+    metadata: meta.List<u16>,
+    bucket: Integer,
+    prefix: str,
+    suffix: str,
+) -> KeySlot32 {
+    return empty_slot32() while bucket >= slots.len();
+    let idx? = slots[bucket] else { return empty_slot32(); }
+    let meta_val = if idx < metadata.len() { metadata[idx] } else { 0u16 }
+    build_slot32(keys[idx], idx, meta_val, prefix, suffix)
+}
+
+{-
+    32-byte aligned `.rodata` SIMD key table with `SLOTS` (`2^popcount(mask)`)
+    entries. Bind to a `static` or `const` to keep the table in read-only memory.
+-}
+^attrs.layout.align(32usize)
+pub struct KeyTable32 where SLOTS: usize {
+    pub slots: Array<KeySlot32, SLOTS>,
+}
+
+derive Clone, Copy for KeyTable32<SLOTS> where SLOTS: usize;
+
+unsafe impl Send for KeyTable32<SLOTS> where SLOTS: usize {}
+
+unsafe impl Sync for KeyTable32<SLOTS> where SLOTS: usize {}
+
+pure comptime fn pack_slots_2(
+    keys: meta.List<str>,
+    slots: meta.List<?Integer>,
+    metadata: meta.List<u16>,
+    base: Integer,
+    prefix: str,
+    suffix: str,
+) -> Array<KeySlot32, 2> {
+    [slot_from_table(keys, slots, metadata, base, prefix, suffix), slot_from_table(keys, slots, metadata, base + 1, prefix, suffix)]
+}
+
+pure comptime fn pack_slots_4(
+    keys: meta.List<str>,
+    slots: meta.List<?Integer>,
+    metadata: meta.List<u16>,
+    base: Integer,
+    prefix: str,
+    suffix: str,
+) -> Array<KeySlot32, 4> {
+    [
+        slot_from_table(keys, slots, metadata, base, prefix, suffix),
+        slot_from_table(keys, slots, metadata, base + 1, prefix, suffix),
+        slot_from_table(keys, slots, metadata, base + 2, prefix, suffix),
+        slot_from_table(keys, slots, metadata, base + 3, prefix, suffix),
+    ]
+}
+
+pure comptime fn pack_slots_8(
+    keys: meta.List<str>,
+    slots: meta.List<?Integer>,
+    metadata: meta.List<u16>,
+    base: Integer,
+    prefix: str,
+    suffix: str,
+) -> Array<KeySlot32, 8> {
+    [
+        slot_from_table(keys, slots, metadata, base, prefix, suffix),
+        slot_from_table(keys, slots, metadata, base + 1, prefix, suffix),
+        slot_from_table(keys, slots, metadata, base + 2, prefix, suffix),
+        slot_from_table(keys, slots, metadata, base + 3, prefix, suffix),
+        slot_from_table(keys, slots, metadata, base + 4, prefix, suffix),
+        slot_from_table(keys, slots, metadata, base + 5, prefix, suffix),
+        slot_from_table(keys, slots, metadata, base + 6, prefix, suffix),
+        slot_from_table(keys, slots, metadata, base + 7, prefix, suffix),
+    ]
+}
+
+pure comptime fn pack_slots_16(
+    keys: meta.List<str>,
+    slots: meta.List<?Integer>,
+    metadata: meta.List<u16>,
+    base: Integer,
+    prefix: str,
+    suffix: str,
+) -> Array<KeySlot32, 16> {
+    [
+        slot_from_table(keys, slots, metadata, base, prefix, suffix),
+        slot_from_table(keys, slots, metadata, base + 1, prefix, suffix),
+        slot_from_table(keys, slots, metadata, base + 2, prefix, suffix),
+        slot_from_table(keys, slots, metadata, base + 3, prefix, suffix),
+        slot_from_table(keys, slots, metadata, base + 4, prefix, suffix),
+        slot_from_table(keys, slots, metadata, base + 5, prefix, suffix),
+        slot_from_table(keys, slots, metadata, base + 6, prefix, suffix),
+        slot_from_table(keys, slots, metadata, base + 7, prefix, suffix),
+        slot_from_table(keys, slots, metadata, base + 8, prefix, suffix),
+        slot_from_table(keys, slots, metadata, base + 9, prefix, suffix),
+        slot_from_table(keys, slots, metadata, base + 10, prefix, suffix),
+        slot_from_table(keys, slots, metadata, base + 11, prefix, suffix),
+        slot_from_table(keys, slots, metadata, base + 12, prefix, suffix),
+        slot_from_table(keys, slots, metadata, base + 13, prefix, suffix),
+        slot_from_table(keys, slots, metadata, base + 14, prefix, suffix),
+        slot_from_table(keys, slots, metadata, base + 15, prefix, suffix),
+    ]
+}
+
+pure comptime fn pack_slots_32(
+    keys: meta.List<str>,
+    slots: meta.List<?Integer>,
+    metadata: meta.List<u16>,
+    base: Integer,
+    prefix: str,
+    suffix: str,
+) -> Array<KeySlot32, 32> {
+    [
+        slot_from_table(keys, slots, metadata, base, prefix, suffix),
+        slot_from_table(keys, slots, metadata, base + 1, prefix, suffix),
+        slot_from_table(keys, slots, metadata, base + 2, prefix, suffix),
+        slot_from_table(keys, slots, metadata, base + 3, prefix, suffix),
+        slot_from_table(keys, slots, metadata, base + 4, prefix, suffix),
+        slot_from_table(keys, slots, metadata, base + 5, prefix, suffix),
+        slot_from_table(keys, slots, metadata, base + 6, prefix, suffix),
+        slot_from_table(keys, slots, metadata, base + 7, prefix, suffix),
+        slot_from_table(keys, slots, metadata, base + 8, prefix, suffix),
+        slot_from_table(keys, slots, metadata, base + 9, prefix, suffix),
+        slot_from_table(keys, slots, metadata, base + 10, prefix, suffix),
+        slot_from_table(keys, slots, metadata, base + 11, prefix, suffix),
+        slot_from_table(keys, slots, metadata, base + 12, prefix, suffix),
+        slot_from_table(keys, slots, metadata, base + 13, prefix, suffix),
+        slot_from_table(keys, slots, metadata, base + 14, prefix, suffix),
+        slot_from_table(keys, slots, metadata, base + 15, prefix, suffix),
+        slot_from_table(keys, slots, metadata, base + 16, prefix, suffix),
+        slot_from_table(keys, slots, metadata, base + 17, prefix, suffix),
+        slot_from_table(keys, slots, metadata, base + 18, prefix, suffix),
+        slot_from_table(keys, slots, metadata, base + 19, prefix, suffix),
+        slot_from_table(keys, slots, metadata, base + 20, prefix, suffix),
+        slot_from_table(keys, slots, metadata, base + 21, prefix, suffix),
+        slot_from_table(keys, slots, metadata, base + 22, prefix, suffix),
+        slot_from_table(keys, slots, metadata, base + 23, prefix, suffix),
+        slot_from_table(keys, slots, metadata, base + 24, prefix, suffix),
+        slot_from_table(keys, slots, metadata, base + 25, prefix, suffix),
+        slot_from_table(keys, slots, metadata, base + 26, prefix, suffix),
+        slot_from_table(keys, slots, metadata, base + 27, prefix, suffix),
+        slot_from_table(keys, slots, metadata, base + 28, prefix, suffix),
+        slot_from_table(keys, slots, metadata, base + 29, prefix, suffix),
+        slot_from_table(keys, slots, metadata, base + 30, prefix, suffix),
+        slot_from_table(keys, slots, metadata, base + 31, prefix, suffix),
+    ]
+}
+
+{-
+    Synthesizes a 32B-aligned 32-slot `KeyTable32<32>` at compile time from
+    `keys` and its distinguishing `mask` (1..5 bits), optional framing
+    (`prefix`, `suffix`), `byte_offset`, and optional per-key 16-bit `metadata`
+    (such as struct field byte offsets). Slots past `2^popcount(mask)` remain
+    empty (`width == 0`).
+-}
+pub pure comptime fn build_key_table32(
+    keys: meta.List<str>,
+    mask: u64,
+    .prefix: str = "",
+    .suffix: str = "",
+    .byte_offset: u64 = 0u64,
+    .metadata: meta.List<u16> = [],
+) -> KeyTable32<32usize> {
+    let slots = key_hash_slots(keys, mask, .prefix = prefix, .suffix = suffix, .byte_offset = byte_offset);
+    if slots.len() > 32 {
+        meta.compilation.err("staged_lookup.simd_table: mask exceeds 5 bits (max 32 slots)");
+    }
+    KeyTable32<32usize> { slots: pack_slots_32(keys, slots, metadata, 0, prefix, suffix) }
+}
+
+{- Compact 16-slot (512B) table synthesizer for 1..4-bit distinguishing masks. -}
+pub pure comptime fn build_key_table32_16(
+    keys: meta.List<str>,
+    mask: u64,
+    .prefix: str = "",
+    .suffix: str = "",
+    .byte_offset: u64 = 0u64,
+    .metadata: meta.List<u16> = [],
+) -> KeyTable32<16usize> {
+    let slots = key_hash_slots(keys, mask, .prefix = prefix, .suffix = suffix, .byte_offset = byte_offset);
+    if slots.len() > 16 {
+        meta.compilation.err("staged_lookup.simd_table: mask exceeds 4 bits (max 16 slots)");
+    }
+    KeyTable32<16usize> { slots: pack_slots_16(keys, slots, metadata, 0, prefix, suffix) }
+}
+
+{- Compact 8-slot (256B) table synthesizer for 1..3-bit distinguishing masks. -}
+pub pure comptime fn build_key_table32_8(
+    keys: meta.List<str>,
+    mask: u64,
+    .prefix: str = "",
+    .suffix: str = "",
+    .byte_offset: u64 = 0u64,
+    .metadata: meta.List<u16> = [],
+) -> KeyTable32<8usize> {
+    let slots = key_hash_slots(keys, mask, .prefix = prefix, .suffix = suffix, .byte_offset = byte_offset);
+    if slots.len() > 8 {
+        meta.compilation.err("staged_lookup.simd_table: mask exceeds 3 bits (max 8 slots)");
+    }
+    KeyTable32<8usize> { slots: pack_slots_8(keys, slots, metadata, 0, prefix, suffix) }
+}
+
+{- Compact 4-slot (128B) table synthesizer for 1..2-bit distinguishing masks. -}
+pub pure comptime fn build_key_table32_4(
+    keys: meta.List<str>,
+    mask: u64,
+    .prefix: str = "",
+    .suffix: str = "",
+    .byte_offset: u64 = 0u64,
+    .metadata: meta.List<u16> = [],
+) -> KeyTable32<4usize> {
+    let slots = key_hash_slots(keys, mask, .prefix = prefix, .suffix = suffix, .byte_offset = byte_offset);
+    if slots.len() > 4 {
+        meta.compilation.err("staged_lookup.simd_table: mask exceeds 2 bits (max 4 slots)");
+    }
+    KeyTable32<4usize> { slots: pack_slots_4(keys, slots, metadata, 0, prefix, suffix) }
+}
+
+{-
+    Selects the 32B-aligned candidate slot for `key_ptr` via O(1) `pext64`
+    (`hash << 5`). Caller must ensure at least `byte_offset + 8` readable bytes
+    at `key_ptr`.
+-}
+^inline_always
+pub unsafe fn wide_candidate(table: *KeySlot32, comptime mask: u64, key_ptr: *u8, comptime .byte_offset: u64 = 0u64) -> &table *KeySlot32
+where
+    outcomes ptr_read_effect(key_ptr),
+{
+    let word = key_ptr.read_padding(byte_offset.as(usize), u64, .aligned = false);
+    let hash = pext64_staged(word, mask);
+    table.padding_add(hash.as(usize).wrapping_shl(5u32))
+}
+
+impl KeyTable32<SLOTS> where SLOTS: usize {
+    {- Selects the candidate slot pointer for a pre-loaded 8-byte key window. -}
+    ^inline_always
+    pub fn candidate_for_word(*self, comptime mask: u64, word: u64) -> &self *KeySlot32
+    where
+        outcomes read(self),
+    {
+        let hash = pext64_staged(word, mask);
+        unsafe { self.slots.as_ptr().padding_add(hash.as(usize).wrapping_shl(5u32)) }
+    }
+
+    {-
+        Probes `key_ptr[0..avail]` for a prefix match using `pext64` + `u8x32`
+        SIMD equality + `trailing_ones` verification.
+        Uses full 32B unaligned vector load when `avail >= 32`, and masked
+        `u8x32` load when `avail < 32` so it never reads out of bounds.
+    -}
+    ^inline_always
+    pub unsafe fn probe_prefix_ptr(*self, comptime mask: u64, key_ptr: *u8, avail: usize, comptime .byte_offset: u64 = 0u64) -> ?MatchHit
+    where
+        outcomes table_probe_effect(self, key_ptr),
+    {
+        const off = byte_offset.as(usize);
+        return null while avail < off;
+        if avail >= 32usize {
+            let entry = wide_candidate(self.slots.as_ptr(), mask, key_ptr, .byte_offset = byte_offset);
+            let width = entry.width.*.as(usize);
+            let actual = u8x32.load_unaligned_addr(key_ptr.addr());
+            let expected = u8x32.load_unaligned_addr(entry.addr());
+            let matched = actual.eq(expected).to_bitmask().trailing_ones().as(usize);
+            return null while width == 0usize or matched < width;
+            return MatchHit { index: entry.index.*.as(usize), width: width, metadata: entry.metadata() }
+        }
+        let word = load_u64_zero_padded(key_ptr.padding_add(off), avail - off);
+        let entry = self.candidate_for_word(mask, word);
+        let width = entry.width.*.as(usize);
+        return null while width == 0usize or avail < width;
+        let tail = Mask<32>.first_n(avail);
+        let actual = u8x32.load_masked_addr(key_ptr.addr(), tail, u8x32.zero());
+        let expected = u8x32.load_unaligned_addr(entry.addr());
+        let matched = actual.eq(expected).bit_and(tail).to_bitmask().trailing_ones().as(usize);
+        return null while matched < width;
+        MatchHit { index: entry.index.*.as(usize), width: width, metadata: entry.metadata() }
+    }
+
+    {- Safe `Slice<u8>` prefix probe returning `MatchHit` on a verified match. -}
+    ^inline_always
+    pub fn match_prefix(*self, comptime mask: u64, input: Slice<u8>, comptime .byte_offset: u64 = 0u64) -> ?MatchHit
+    where
+        outcomes read(self) and read(input) and system(),
+    {
+        unsafe { self.probe_prefix_ptr(mask, input.as_ptr(), input.len(), .byte_offset = byte_offset) }
+    }
+
+    {- Safe `Slice<u8>` exact-length match returning `MatchHit` iff `hit.width == input.len()`. -}
+    ^inline_always
+    pub fn match_exact(*self, comptime mask: u64, input: Slice<u8>, comptime .byte_offset: u64 = 0u64) -> ?MatchHit
+    where
+        outcomes read(self) and read(input) and system(),
+    {
+        let hit? = self.match_prefix(mask, input, .byte_offset = byte_offset) else { return null; }
+        return hit while hit.width == input.len();
+        null
+    }
+}

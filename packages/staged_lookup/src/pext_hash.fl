@@ -1,0 +1,406 @@
+{-
+    `staged_lookup.pext_hash` — Compile-time minimal distinguishing-bit solver
+    and BMI2 `pext64` perfect-hash synthesizer.
+
+    Given any compile-time list of keys `meta.List<str>` (plus optional
+    `prefix`, `suffix`, and `byte_offset`), greedily finds a minimal 1..6-bit
+    mask whose parallel-bit-extract (`PEXT`) maps every key into a unique slot
+    using only bytes present in every compared pair's shared prefix. Short keys
+    replicate across all combinations of mask bits past their end so runtime
+    `pext64` works directly on unmasked 8-byte loads.
+-}
+use attrs.compilation.inline_always;
+use meta;
+use simd;
+use std.prelude.*;
+use swar_words.{comptime_bit_u64, framed_len, key_at, load_u64_zero_padded, lowest_bit, pack_framed_mask, pack_framed_word, swar_matches_ptr}
+
+-- ============================================================================
+-- Hardware BMI2 `pext64` + Portable Staged Fallback
+-- ============================================================================
+pub pure comptime fn has_hw_pext() -> bool = simd.has_bmi2();
+
+{- Portable runtime `pext64` (single BMI2 `pext` when available, else loop). -}
+^inline_always
+pub pure fn pext64_portable(word: u64, mask: u64) -> u64 {
+    inline if simd.has_bmi2() {
+        unsafe { simd.x86.pext64(word, mask) }
+    } else {
+        var rem = mask;
+        var out = 0u64;
+        var dst_bit = 1u64;
+        while rem != 0u64 {
+            let bit = builtin.math.bit_and(rem, 0u64 -% rem);
+            if builtin.math.bit_and(word, bit) != 0u64 {
+                out = builtin.math.bit_or(out, dst_bit);
+            }
+            dst_bit = dst_bit.wrapping_shl(1u32);
+            rem = rem -% bit;
+        }
+        out
+    }
+}
+
+pure comptime fn mask_bit_positions(mask: u64) -> meta.List<u32> {
+    var out: meta.List<u32> = [];
+    var rem = mask;
+    var bit_idx: u32 = 0u32;
+    while rem != 0u64 {
+        if meta.math.bit_and<u64>(rem, 1u64) != 0u64 {
+            out.push(bit_idx);
+        }
+        rem = meta.math.wrapping_shr<u64>(rem, 1u32);
+        bit_idx += 1u32;
+    }
+    out
+}
+
+pure comptime fn u32_at(xs: meta.List<u32>, idx: Integer) -> u32 {
+    xs[idx]
+}
+
+pure comptime fn slot_at(slots: meta.List<?Integer>, idx: Integer) -> ?Integer {
+    slots[idx]
+}
+
+{-
+    Staged `pext64` with a compile-time `mask`: emits a single BMI2 `pext`
+    instruction when supported, or unrolls branchless shift-and-or bit
+    extraction on non-BMI2 targets.
+-}
+^inline_always
+pub pure fn pext64_staged(word: u64, comptime mask: u64) -> u64 {
+    inline if simd.has_bmi2() {
+        unsafe { simd.x86.pext64(word, mask) }
+    } else {
+        const positions = mask_bit_positions(mask);
+        var out = 0u64;
+        inline for k in 0..positions.len() {
+            const src_shift = u32_at(positions, k);
+            const dst_shift = k.as(u32);
+            let extracted = builtin.math.bit_and(word.wrapping_shr(src_shift), 1u64);
+            out = builtin.math.bit_or(out, extracted.wrapping_shl(dst_shift));
+        }
+        out
+    }
+}
+
+-- ============================================================================
+-- Greedy Minimal Distinguishing-Bit Solver & Slot / Width Synthesis
+-- ============================================================================
+
+{-
+    Greedily selects at most `max_bits` bit positions that distinguish every
+    pairwise XOR difference mask in `pairs`. Always resolves the most
+    constrained pair (fewest candidate bits) first, breaking ties by picking
+    the bit that separates the largest number of remaining pairs.
+    Returns `0u64` if no distinguishing mask exists within `max_bits` bits.
+-}
+pub pure comptime fn choose_hash_bits(pairs: meta.List<u64>, max_bits: u64) -> u64 {
+    return 0u64 while pairs.is_empty() or max_bits == 0u64;
+    var diffs = pairs;
+    var mask = 0u64;
+    while not diffs.is_empty() {
+        return 0u64 while meta.math.count_ones<u64>(mask) == max_bits;
+        var candidates = diffs[0];
+        var pair: Integer = 1;
+        while pair < diffs.len() {
+            if meta.math.count_ones<u64>(diffs[pair]) < meta.math.count_ones<u64>(candidates) {
+                candidates = diffs[pair];
+            }
+            pair += 1;
+        }
+        return 0u64 while candidates == 0u64;
+        var best = 0u64;
+        var most: Integer = 0;
+        while candidates != 0u64 {
+            let bit = lowest_bit(candidates);
+            var hits: Integer = 0;
+            var j: Integer = 0;
+            while j < diffs.len() {
+                if meta.math.bit_and<u64>(diffs[j], bit) != 0u64 {
+                    hits += 1;
+                }
+                j += 1;
+            }
+            if hits > most {
+                best = bit;
+                most = hits;
+            }
+            candidates -= bit;
+        }
+        mask = meta.math.bit_or<u64>(mask, best);
+        var pending: meta.List<u64> = [];
+        var j: Integer = 0;
+        while j < diffs.len() {
+            if meta.math.bit_and<u64>(diffs[j], best) == 0u64 {
+                pending.push(diffs[j]);
+            }
+            j += 1;
+        }
+        diffs = pending;
+    }
+    mask
+}
+
+{-
+    Solves a minimal distinguishing-bit mask (`<= max_bits`, default 5 bits =
+    32 slots) over the 8-byte window starting at `byte_offset` of every framed
+    key `<prefix><key><suffix>`.
+
+    Returns `0u64` if `keys.len() < 2`, any framed key exceeds `max_key_len`,
+    any pair is indistinguishable within its shared bytes in the 8-byte window,
+    or more than `max_bits` bits are required.
+-}
+pub pure comptime fn key_hash_mask(
+    keys: meta.List<str>,
+    .prefix: str = "",
+    .suffix: str = "",
+    .byte_offset: u64 = 0u64,
+    .max_key_len: u64 = 64u64,
+    .max_bits: u64 = 5u64,
+) -> u64 {
+    return 0u64 while keys.len() < 2 or max_bits == 0u64 or max_bits > 6u64;
+    var words: meta.List<u64> = [];
+    var masks: meta.List<u64> = [];
+    var diffs: meta.List<u64> = [];
+    var i: Integer = 0;
+    while i < keys.len() {
+        let k = keys[i];
+        let total = framed_len(k, .prefix = prefix, .suffix = suffix);
+        return 0u64 while total == 0u64 or total > max_key_len;
+        let word = pack_framed_word(k, 0, .prefix = prefix, .suffix = suffix, .byte_offset = byte_offset);
+        let valid = pack_framed_mask(total, 0, .byte_offset = byte_offset);
+        var j: Integer = 0;
+        while j < i {
+            let shared = meta.math.bit_and<u64>(masks[j], valid);
+            let diff = meta.math.bit_and<u64>(meta.math.bit_xor<u64>(words[j], word), shared);
+            return 0u64 while diff == 0u64;
+            diffs.push(diff);
+            j += 1;
+        }
+        words.push(word);
+        masks.push(valid);
+        i += 1;
+    }
+    choose_hash_bits(diffs, max_bits)
+}
+
+{-
+    Builds the `2^popcount(mask)` PEXT slot table mapping each hash bucket to
+    its candidate key index (or `null` for empty buckets). Short keys whose
+    valid prefix ends before the highest bit of `mask` are replicated across
+    all high-bit combinations so unmasked runtime 8-byte loads hash cleanly.
+-}
+pub pure comptime fn key_hash_slots(
+    keys: meta.List<str>,
+    mask: u64,
+    .prefix: str = "",
+    .suffix: str = "",
+    .byte_offset: u64 = 0u64,
+) -> meta.List<?Integer> {
+    if mask == 0u64 and keys.len() > 1 {
+        meta.compilation.err("staged_lookup.pext_hash: zero distinguishing mask cannot separate multiple keys");
+    }
+    let count = comptime_bit_u64(meta.math.count_ones<u64>(mask).as(Integer)).as(Integer);
+    var slots: meta.List<?Integer> = [];
+    while slots.len() < count {
+        slots.push(null);
+    }
+    var i: Integer = 0;
+    while i < keys.len() {
+        let k = keys[i];
+        let total = framed_len(k, .prefix = prefix, .suffix = suffix);
+        let word = pack_framed_word(k, 0, .prefix = prefix, .suffix = suffix, .byte_offset = byte_offset);
+        let valid = pack_framed_mask(total, 0, .byte_offset = byte_offset);
+        var remaining = meta.math.bit_and<u64>(mask, valid);
+        var slot: Integer = 0;
+        var stride: Integer = 1;
+        while remaining != 0u64 {
+            let bit = lowest_bit(remaining);
+            if meta.math.bit_and<u64>(word, bit) != 0u64 {
+                slot += stride;
+            }
+            stride *= 2;
+            remaining -= bit;
+        }
+        while slot < count {
+            if slots[slot] matches _? {
+                meta.compilation.err("staged_lookup.pext_hash: overlapping PEXT hash slots");
+            }
+            slots.set(slot, i) match {
+                _! => {},
+                error _ => meta.compilation.err("staged_lookup.pext_hash: invalid PEXT slot index"),
+            }
+            slot += stride;
+        }
+        i += 1;
+    }
+    slots
+}
+
+{-
+    Packs up to 16 four-bit framed key widths (`width - 1`, supporting widths
+    `1..=16` across up to 16 PEXT slots when `popcount(mask) <= 4`) into a
+    single `u64` immediate. Empty slots store `0`.
+-}
+pub pure comptime fn hashed_key_widths(keys: meta.List<str>, mask: u64, .prefix: str = "", .suffix: str = "", .byte_offset: u64 = 0u64) -> u64 {
+    let slots = key_hash_slots(keys, mask, .prefix = prefix, .suffix = suffix, .byte_offset = byte_offset);
+    var widths: u64 = 0u64;
+    var i = slots.len();
+    while i > 0 {
+        i -= 1;
+        widths *= 16u64;
+        if slots[i] is j? do {
+            let w = framed_len(keys[j], .prefix = prefix, .suffix = suffix);
+            if w > 0u64 and w <= 16u64 {
+                widths += w - 1u64;
+            }
+        }
+    }
+    widths
+}
+
+{- Decodes the framed width (`1..=16`) for PEXT `slot` (`0..16`) from `hashed_key_widths`. -}
+^inline_always
+pub pure fn decode_hashed_width(widths: u64, slot: u64) -> usize {
+    let shift = slot.as(u32).wrapping_shl(2u32);
+    builtin.math.bit_and(widths.wrapping_shr(shift), 15u64).as(usize) + 1usize
+}
+
+-- ============================================================================
+-- Runtime PEXT Slot & Verified Key Lookup
+-- ============================================================================
+
+{-
+    Maps an 8-byte input window `word` (at `byte_offset`) through the staged
+    PEXT mask into the candidate key index `?usize` (`null` for empty buckets).
+    Note: a PEXT bucket identifies a *candidate* key; callers must verify the
+    full key bytes before accepting a match (see `lookup_exact` / `lookup_prefix`).
+-}
+^inline_always
+pub pure fn lookup_slot(
+    comptime keys: meta.List<str>,
+    word: u64,
+    comptime .mask: u64 = 0u64,
+    comptime .prefix: str = "",
+    comptime .suffix: str = "",
+    comptime .byte_offset: u64 = 0u64,
+    comptime .max_bits: u64 = 5u64,
+) -> ?usize {
+    const effective_mask = if mask != 0u64 {
+        mask
+    } else {
+        key_hash_mask(keys, .prefix = prefix, .suffix = suffix, .byte_offset = byte_offset, .max_bits = max_bits)
+    }
+    inline if effective_mask == 0u64 {
+        return null;
+    } else {
+        const slots = key_hash_slots(keys, effective_mask, .prefix = prefix, .suffix = suffix, .byte_offset = byte_offset);
+        let hash = pext64_staged(word, effective_mask);
+        inline for bucket in 0..slots.len() {
+            const entry = slot_at(slots, bucket);
+            inline if entry is idx? do {
+                const idx_val: usize = idx.as(usize);
+                return idx_val while hash == bucket.as(u64);
+            }
+        }
+        null
+    }
+}
+
+{-
+    Full staged exact-match lookup of `<prefix><key><suffix>` against `input`.
+    Uses O(1) PEXT candidate dispatch when a distinguishing mask exists (falling
+    back gracefully for single-key or colliding-prefix sets), then verifies the
+    complete framed byte sequence with zero out-of-bounds reads.
+-}
+pub fn lookup_exact(
+    comptime keys: meta.List<str>,
+    input: Slice<u8>,
+    comptime .prefix: str = "",
+    comptime .suffix: str = "",
+    comptime .byte_offset: u64 = 0u64,
+    comptime .max_bits: u64 = 5u64,
+) -> ?usize {
+    const mask = key_hash_mask(keys, .prefix = prefix, .suffix = suffix, .byte_offset = byte_offset, .max_bits = max_bits);
+    inline if mask != 0u64 {
+        const off = byte_offset.as(usize);
+        return null while input.len() < off;
+        let word = unsafe { load_u64_zero_padded(input.as_ptr().padding_add(off), input.len() - off) }
+        let cand? = lookup_slot(keys, word, .mask = mask, .prefix = prefix, .suffix = suffix, .byte_offset = byte_offset) else { return null; }
+        inline for i in 0..keys.len() {
+            if cand == i.as(usize) {
+                const k = key_at(keys, i);
+                const w = framed_len(k, .prefix = prefix, .suffix = suffix).as(usize);
+                return cand while input.len() == w and unsafe { swar_matches_ptr(k, input.as_ptr(), input.len(), .prefix = prefix, .suffix = suffix) }
+                return null;
+            }
+        }
+        null
+    } else {
+        inline for i in 0..keys.len() {
+            const k = key_at(keys, i);
+            const w = framed_len(k, .prefix = prefix, .suffix = suffix).as(usize);
+            if input.len() == w and unsafe { swar_matches_ptr(k, input.as_ptr(), input.len(), .prefix = prefix, .suffix = suffix) } {
+                return i.as(usize);
+            }
+        }
+        null
+    }
+}
+
+{- Convenience `str` exact-match wrapper around `lookup_exact`. -}
+pub fn lookup_exact_str(
+    comptime keys: meta.List<str>,
+    input: str,
+    comptime .prefix: str = "",
+    comptime .suffix: str = "",
+    comptime .byte_offset: u64 = 0u64,
+    comptime .max_bits: u64 = 5u64,
+) -> ?usize {
+    let sl = unsafe { Slice<u8>.from_raw_parts(input.ptr().addr(), input.len()) }
+    lookup_exact(keys, sl, .prefix = prefix, .suffix = suffix, .byte_offset = byte_offset, .max_bits = max_bits)
+}
+
+{-
+    Full staged prefix-match lookup of `<prefix><key><suffix>` at the start of
+    `input`, returning `(key_index, matched_framed_len)?` on a verified match.
+-}
+pub fn lookup_prefix(
+    comptime keys: meta.List<str>,
+    input: Slice<u8>,
+    comptime .prefix: str = "",
+    comptime .suffix: str = "",
+    comptime .byte_offset: u64 = 0u64,
+    comptime .max_bits: u64 = 5u64,
+) -> ?Tuple<usize, usize> {
+    const mask = key_hash_mask(keys, .prefix = prefix, .suffix = suffix, .byte_offset = byte_offset, .max_bits = max_bits);
+    inline if mask != 0u64 {
+        const off = byte_offset.as(usize);
+        return null while input.len() < off;
+        let word = unsafe { load_u64_zero_padded(input.as_ptr().padding_add(off), input.len() - off) }
+        let cand? = lookup_slot(keys, word, .mask = mask, .prefix = prefix, .suffix = suffix, .byte_offset = byte_offset) else { return null; }
+        inline for i in 0..keys.len() {
+            if cand == i.as(usize) {
+                const k = key_at(keys, i);
+                const w = framed_len(k, .prefix = prefix, .suffix = suffix).as(usize);
+                return (
+                    cand,
+                    w,
+                ) while input.len() >= w and unsafe { swar_matches_ptr(k, input.as_ptr(), input.len(), .prefix = prefix, .suffix = suffix) }
+                return null;
+            }
+        }
+        null
+    } else {
+        inline for i in 0..keys.len() {
+            const k = key_at(keys, i);
+            const w = framed_len(k, .prefix = prefix, .suffix = suffix).as(usize);
+            if input.len() >= w and unsafe { swar_matches_ptr(k, input.as_ptr(), input.len(), .prefix = prefix, .suffix = suffix) } {
+                return (i.as(usize), w);
+            }
+        }
+        null
+    }
+}

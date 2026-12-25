@@ -64,6 +64,7 @@ pub const UMBRELLA = {
         "bitset",
         "simd",
         "fast_num",
+        "staged_lookup",
         "bloom_filter",
         "hash_kit",
         "crypto_hash",

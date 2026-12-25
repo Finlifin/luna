@@ -297,7 +297,7 @@ unsafe fn swar_remove_dot(sub: u64, dot_sh: u32) -> u64 {
 -}
 pub fn parse_number(comptime T: Type, text: str) -> !NumParseErr T {
     return error NumParseErr.UnexpectedEof while text.is_empty();
-    let start = unsafe { text.ptr() };
+    let start = unsafe { text.ptr() }
     let end = unsafe { start.padding_add(text.len()) }
 
     -- The string owns the entire readable range for this call. The raw
@@ -360,35 +360,126 @@ unsafe fn pow10_f64_at(idx: usize) -> f64 {
     POW10_F64.as_ptr().padding_add(idx.wrapping_shl(3u32)).*
 }
 
-pure comptime fn digits_row10(base: Integer) -> Array<u16, 10> {
-    let hi = 48 + base.div_trunc(10);
+-- Packs a decimal pair `00..99` into a little-endian `u16` (tens digit in low byte).
+pure comptime fn digit_pair_u16(tens: u8, ones: u8) -> u16 {
+    let first = tens + 0x30u8;
+    let second = ones + 0x30u8;
+    (second'bitvec ++ first'bitvec).as(u16)
+}
+
+pure comptime fn build_digits_100_u16() -> Array<u16, 100usize> {
     [
-        (hi + 48 * 256).as(u16),
-        (hi + 49 * 256).as(u16),
-        (hi + 50 * 256).as(u16),
-        (hi + 51 * 256).as(u16),
-        (hi + 52 * 256).as(u16),
-        (hi + 53 * 256).as(u16),
-        (hi + 54 * 256).as(u16),
-        (hi + 55 * 256).as(u16),
-        (hi + 56 * 256).as(u16),
-        (hi + 57 * 256).as(u16),
+        digit_pair_u16(0u8, 0u8),
+        digit_pair_u16(0u8, 1u8),
+        digit_pair_u16(0u8, 2u8),
+        digit_pair_u16(0u8, 3u8),
+        digit_pair_u16(0u8, 4u8),
+        digit_pair_u16(0u8, 5u8),
+        digit_pair_u16(0u8, 6u8),
+        digit_pair_u16(0u8, 7u8),
+        digit_pair_u16(0u8, 8u8),
+        digit_pair_u16(0u8, 9u8),
+        digit_pair_u16(1u8, 0u8),
+        digit_pair_u16(1u8, 1u8),
+        digit_pair_u16(1u8, 2u8),
+        digit_pair_u16(1u8, 3u8),
+        digit_pair_u16(1u8, 4u8),
+        digit_pair_u16(1u8, 5u8),
+        digit_pair_u16(1u8, 6u8),
+        digit_pair_u16(1u8, 7u8),
+        digit_pair_u16(1u8, 8u8),
+        digit_pair_u16(1u8, 9u8),
+        digit_pair_u16(2u8, 0u8),
+        digit_pair_u16(2u8, 1u8),
+        digit_pair_u16(2u8, 2u8),
+        digit_pair_u16(2u8, 3u8),
+        digit_pair_u16(2u8, 4u8),
+        digit_pair_u16(2u8, 5u8),
+        digit_pair_u16(2u8, 6u8),
+        digit_pair_u16(2u8, 7u8),
+        digit_pair_u16(2u8, 8u8),
+        digit_pair_u16(2u8, 9u8),
+        digit_pair_u16(3u8, 0u8),
+        digit_pair_u16(3u8, 1u8),
+        digit_pair_u16(3u8, 2u8),
+        digit_pair_u16(3u8, 3u8),
+        digit_pair_u16(3u8, 4u8),
+        digit_pair_u16(3u8, 5u8),
+        digit_pair_u16(3u8, 6u8),
+        digit_pair_u16(3u8, 7u8),
+        digit_pair_u16(3u8, 8u8),
+        digit_pair_u16(3u8, 9u8),
+        digit_pair_u16(4u8, 0u8),
+        digit_pair_u16(4u8, 1u8),
+        digit_pair_u16(4u8, 2u8),
+        digit_pair_u16(4u8, 3u8),
+        digit_pair_u16(4u8, 4u8),
+        digit_pair_u16(4u8, 5u8),
+        digit_pair_u16(4u8, 6u8),
+        digit_pair_u16(4u8, 7u8),
+        digit_pair_u16(4u8, 8u8),
+        digit_pair_u16(4u8, 9u8),
+        digit_pair_u16(5u8, 0u8),
+        digit_pair_u16(5u8, 1u8),
+        digit_pair_u16(5u8, 2u8),
+        digit_pair_u16(5u8, 3u8),
+        digit_pair_u16(5u8, 4u8),
+        digit_pair_u16(5u8, 5u8),
+        digit_pair_u16(5u8, 6u8),
+        digit_pair_u16(5u8, 7u8),
+        digit_pair_u16(5u8, 8u8),
+        digit_pair_u16(5u8, 9u8),
+        digit_pair_u16(6u8, 0u8),
+        digit_pair_u16(6u8, 1u8),
+        digit_pair_u16(6u8, 2u8),
+        digit_pair_u16(6u8, 3u8),
+        digit_pair_u16(6u8, 4u8),
+        digit_pair_u16(6u8, 5u8),
+        digit_pair_u16(6u8, 6u8),
+        digit_pair_u16(6u8, 7u8),
+        digit_pair_u16(6u8, 8u8),
+        digit_pair_u16(6u8, 9u8),
+        digit_pair_u16(7u8, 0u8),
+        digit_pair_u16(7u8, 1u8),
+        digit_pair_u16(7u8, 2u8),
+        digit_pair_u16(7u8, 3u8),
+        digit_pair_u16(7u8, 4u8),
+        digit_pair_u16(7u8, 5u8),
+        digit_pair_u16(7u8, 6u8),
+        digit_pair_u16(7u8, 7u8),
+        digit_pair_u16(7u8, 8u8),
+        digit_pair_u16(7u8, 9u8),
+        digit_pair_u16(8u8, 0u8),
+        digit_pair_u16(8u8, 1u8),
+        digit_pair_u16(8u8, 2u8),
+        digit_pair_u16(8u8, 3u8),
+        digit_pair_u16(8u8, 4u8),
+        digit_pair_u16(8u8, 5u8),
+        digit_pair_u16(8u8, 6u8),
+        digit_pair_u16(8u8, 7u8),
+        digit_pair_u16(8u8, 8u8),
+        digit_pair_u16(8u8, 9u8),
+        digit_pair_u16(9u8, 0u8),
+        digit_pair_u16(9u8, 1u8),
+        digit_pair_u16(9u8, 2u8),
+        digit_pair_u16(9u8, 3u8),
+        digit_pair_u16(9u8, 4u8),
+        digit_pair_u16(9u8, 5u8),
+        digit_pair_u16(9u8, 6u8),
+        digit_pair_u16(9u8, 7u8),
+        digit_pair_u16(9u8, 8u8),
+        digit_pair_u16(9u8, 9u8),
     ]
 }
 
-static DIGITS_100_U16: Array<Array<u16, 10>, 10> =
-    [
-        digits_row10(0),
-        digits_row10(10),
-        digits_row10(20),
-        digits_row10(30),
-        digits_row10(40),
-        digits_row10(50),
-        digits_row10(60),
-        digits_row10(70),
-        digits_row10(80),
-        digits_row10(90),
-    ];
+{-
+    100-entry little-endian 2-digit ASCII LUT (`00..99`).
+    Entry `n` stores the tens ASCII byte in bits `[0..8]` and the ones ASCII
+    byte in bits `[8..16]`, enabling single unaligned `u16` stores.
+-}
+pub const DIGITS_100_U16: Array<u16, 100usize> = build_digits_100_u16();
+
+static DIGITS_100_U16_TABLE: Array<u16, 100usize> = DIGITS_100_U16;
 
 -- Branchless IEEE-754 magic bit-trick for exact `u64 -> f64` when `mant < 2^52`
 -- (covers every 1..15 decimal digit mantissa in 2 instructions).
@@ -412,12 +503,25 @@ pub pure fn u64_to_f64_53(mant: u64) -> f64 {
 -- ============================================================================
 ^inline_always
 unsafe fn digits_100_u16_at(idx: u32) -> u16 {
-    DIGITS_100_U16.ref.as(*u16).padding_add(idx.as(usize).wrapping_shl(1u32)).*
+    DIGITS_100_U16_TABLE.as_ptr().padding_add(idx.as(usize).wrapping_shl(1u32)).*
+}
+
+{-
+    Writes the two ASCII decimal digits for `val` (`0..100`) directly into
+    `dst[0..2]` using a single unaligned little-endian `u16` store.
+    Caller must ensure `val < 100` and `dst` has at least 2 writable bytes.
+-}
+^inline_always
+pub unsafe fn write_two_digits_u16(dst: *u8, val: u32)
+where
+    outcomes modify(dst) and system(),
+{
+    dst.write_padding(0, digits_100_u16_at(val), .aligned = false);
 }
 
 ^inline_always
 unsafe fn write_2digits_u32(dst: *u8, val: u32) {
-    dst.write_padding(0, digits_100_u16_at(val), .aligned = false);
+    write_two_digits_u16(dst, val);
 }
 
 ^inline_always
@@ -1721,6 +1825,7 @@ unsafe fn decimal_f32(w: u64, q: i32, neg: bool) -> ?f32 {
     let index = q.wrapping_sub(POW5_Q_MIN).as(usize);
     let high = mul_hi_u64(w.wrapping_shl(zeros), pow5_hi(index));
     let top = high'bitvec[63..64].as(u32);
+
     -- Add the 63 normalization bits and the binary32 exponent bias.
     var exponent = floor_log2_pow10(q) + 63i32 + 127i32 + top.as(i32) - zeros.as(i32);
     return null while exponent <= 0i32 or exponent >= 255i32;
@@ -1743,7 +1848,9 @@ unsafe fn decimal_f32(w: u64, q: i32, neg: bool) -> ?f32 {
 unsafe fn parse_f32_exact(pos: *u8, next: *u8) -> &(pos, next) !NumParseErr Tuple<f32, *u8> {
     -- The scanner has validated every byte of this ASCII number.
     let token = builtin.mem.borrow_str(pos, pos.addr(), next.byte_diff(pos));
-    let value = builtin.text.parse_f32(token)! { _ => return error NumParseErr.SyntaxError, }
+    let value = builtin.text.parse_f32(token)! {
+        _ => return error NumParseErr.SyntaxError,
+    }
     return error NumParseErr.NumericOverflow while not builtin.math.isfinite(value);
     (value, next)
 }
@@ -1751,7 +1858,8 @@ unsafe fn parse_f32_exact(pos: *u8, next: *u8) -> &(pos, next) !NumParseErr Tupl
 -- Keep the complete scanner out of each inlined field probe.
 ^inline_never
 unsafe fn parse_float_general(comptime T: Type, pos: *u8, end: *u8) -> !NumParseErr Tuple<T, *u8>
-where requires T == f32 or T == f64
+where
+    requires T == f32 or T == f64,
 {
     return error NumParseErr.UnexpectedEof while end.byte_diff(pos) == 0usize;
     var p = pos;
@@ -1841,7 +1949,9 @@ where requires T == f32 or T == f64
             dec_exp = dec_exp.wrapping_add(exp_delta);
         }
         inline if T == f32 {
-            if decimal_f32(mant, dec_exp, neg) is value? do { return (value, p); }
+            if decimal_f32(mant, dec_exp, neg) is value? do {
+                return (value, p);
+            }
             return parse_f32_exact(pos, p);
         } else {
             let bits = eisel_lemire_bits(mant, dec_exp, neg);
@@ -2039,6 +2149,7 @@ pub unsafe fn parse_u32_fast_inline(pos: *u8, end: *u8, out: *u32) -> &pos ?*u8 
 ^inline_always
 pub unsafe fn parse_i64_fast_inline(pos: *u8, end: *u8, out: *i64) -> &pos ?*u8 {
     return null while end.byte_diff(pos) < 10usize;
+
     -- Both loads are in bounds even with a sign and a delimiter.
     -- Keep the loads independent of the sign test.
     let word = pos.read_padding(0, u64, .aligned = false);
@@ -2057,7 +2168,8 @@ pub unsafe fn parse_i64_fast_inline(pos: *u8, end: *u8, out: *i64) -> &pos ?*u8 
 }
 
 unsafe fn parse_float_tail(comptime T: Type, p: *u8, end: *u8, neg: bool, sub: u64, dot_bits: u64, out: *T) -> ?*u8
-where requires T == f32 or T == f64
+where
+    requires T == f32 or T == f64,
 {
     let q0 = p.padding_add(8usize);
     return null while end.byte_diff(q0) < 13usize;
@@ -2091,11 +2203,13 @@ where requires T == f32 or T == f64
 
 ^inline_always
 unsafe fn probe_float(comptime T: Type, pos: *u8, end: *u8, out: *T) -> &pos ?*u8
-where requires T == f32 or T == f64
+where
+    requires T == f32 or T == f64,
 {
     return null while end.byte_diff(pos) < 10usize;
     let w = pos.read_padding(0, u64, .aligned = false);
     let neg = w'bitvec[0..8].as(u8) == 45u8;
+
     -- Ten readable bytes cover the optional sign, eight lanes and a
     -- delimiter. Specialize the sign on the binary32 field hot path.
     inline if T == f32 {
@@ -2113,7 +2227,8 @@ where requires T == f32 or T == f64
 
 ^inline_always
 unsafe fn probe_magnitude(comptime T: Type, neg: bool, p: *u8, end: *u8, w: u64, out: *T) -> &p ?*u8
-where requires T == f32 or T == f64
+where
+    requires T == f32 or T == f64,
 {
     let sub = swar_sub_zero8(w);
     let non_dig = swar_non_digit_mask8(sub);
@@ -2131,6 +2246,7 @@ where requires T == f32 or T == f64
     }
     let merged = swar_remove_dot(sub, dot_sh).wrapping_shl(64u32.wrapping_sub(end_bits'bitvec[0..32].as(u32)));
     let mant = swar_fold_8digits(merged);
+
     -- The decimal point occupies one of the eight lanes. Both the
     -- coefficient and the power of ten are exactly representable in T.
     let places = f_bytes.wrapping_shr(3u32).as(usize);
@@ -2154,7 +2270,8 @@ pub unsafe fn parse_f64_fast_inline(pos: *u8, end: *u8, out: *f64) -> &pos ?*u8 
 -- readable [pos, end) range and a writable output slot.
 ^inline_always
 pub unsafe fn parse_f32_fast_inline(pos: *u8, end: *u8, out: *f32) -> &pos ?*u8
-where outcomes read(pos, end) and modify(out) and system()
+where
+    outcomes read(pos, end) and modify(out) and system(),
 {
     var value = 0.0f32;
     let next? = probe_float(f32, pos, end, value.ref) else { return null; }
@@ -2168,6 +2285,8 @@ where
     outcomes read(pos, end) and system(),
 {
     var value = 0.0f32;
-    if parse_f32_fast_inline(pos, end, value.ref) is next? do { return (value, next); }
+    if parse_f32_fast_inline(pos, end, value.ref) is next? do {
+        return (value, next);
+    }
     parse_float_general(f32, pos, end)
 }

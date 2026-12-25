@@ -16,6 +16,29 @@
       `prefix_xor`, `copy_bytes_short_64`).
     - `std.simd.swar` general-purpose 64-bit SWAR primitives.
 -}
+use lex.{
+    ByteEscapePolicy,
+    DelimAndCtrlPolicy,
+    QuoteMaskState,
+    SingleBytePolicy,
+    TwoBytePolicy,
+    copy_clean_prefix,
+    escape_mask_64,
+    find_any2_fast,
+    find_any2_slice_fast,
+    find_byte_fast,
+    find_byte_slice_fast,
+    find_special_fast,
+    has_special_byte,
+    prefix_xor_u64,
+    scan_quoted_64,
+    scan_quoted_slice,
+    skip_ws_fast,
+    skip_ws_ptr,
+    skip_ws_slice_fast,
+    try_copy_clean_short_64,
+    write_framed_clean_short_64,
+}
 use std.collections.Vec;
 use std.prelude.*;
 use std.simd.{
@@ -260,5 +283,241 @@ test simd_copy_bytes_short_64_sizes {
         let s2 = unsafe { Slice<u8>.from_raw_parts(dst.as_addr(), n) }
         check(eq_bytes(s1, s2));
         n += 1usize;
+    }
+}
+
+typealias JsonEscapePolicy = DelimAndCtrlPolicy<34u8, 92u8, 32u8>;
+typealias CsvQuotePolicy = SingleBytePolicy<34u8>;
+typealias CrLfPolicy = TwoBytePolicy<13u8, 10u8>;
+
+const BOUNDARY_LENS: Array<usize, 16> =
+    [0usize, 1usize, 3usize, 4usize, 7usize, 8usize, 15usize, 16usize, 31usize, 32usize, 63usize, 64usize, 65usize, 128usize, 256usize, 512usize];
+
+test simd_lex_short_copy_and_framed_boundaries {
+    -- Test every length 0..=64 plus 65 (rejected by short_64) with sentinel guards.
+    for len in 0usize..66usize {
+        var src = Vec<u8>.new();
+        var dst = Vec<u8>.new();
+
+        -- Leading and trailing sentinels around dst verify zero OOB writes.
+        dst.push(0xE1u8);
+        for i in 0usize..len {
+            src.push((0x41usize + (i % 26usize)).as(u8));
+            dst.push(0x00u8);
+        }
+        dst.push(0xE2u8);
+
+        let ok = unsafe { try_copy_clean_short_64(JsonEscapePolicy, dst.as_ptr().padding_add(1usize), src.as_ptr(), len) }
+        if len <= 64usize {
+            check(ok);
+            check(dst.get(0usize).unwrap() == 0xE1u8);
+            check(dst.get(len + 1usize).unwrap() == 0xE2u8);
+            for i in 0usize..len {
+                check(dst.get(i + 1usize).unwrap() == src.get(i).unwrap());
+            }
+        } else {
+            check(not ok);
+        }
+
+        -- Test write_framed_clean_short_64 with quotes and guards.
+        var framed = Vec<u8>.new();
+        framed.push(0xD1u8);
+        for _ in 0usize..(len + 2usize) {
+            framed.push(0x00u8);
+        }
+        framed.push(0xD2u8);
+        let written = unsafe { write_framed_clean_short_64(JsonEscapePolicy, framed.as_ptr().padding_add(1usize), src.as_ptr(), len, 34u8, 34u8) }
+        if len <= 64usize {
+            check(written.unwrap() == len + 2usize);
+            check(framed.get(0usize).unwrap() == 0xD1u8);
+            check(framed.get(1usize).unwrap() == 34u8);
+            check(framed.get(len + 2usize).unwrap() == 34u8);
+            check(framed.get(len + 3usize).unwrap() == 0xD2u8);
+        } else {
+            check(written.is_none());
+        }
+    }
+}
+
+test simd_lex_short_copy_detects_escapes_utf8_and_ctrl {
+    -- Clean UTF-8 bytes >= 0x80 must NOT trigger control-char escapes!
+    let utf8_text = "héllo_世界_🚀_0123456789_abcdefgh";
+    let utf8_len = utf8_text.len();
+    var out = Array<u8, 64>.from_repeat(0u8);
+    check(unsafe { try_copy_clean_short_64(JsonEscapePolicy, out.as_mut_ptr(), utf8_text.ptr(), utf8_len) });
+    check(
+        eq_bytes(
+            unsafe { Slice<u8>.from_raw_parts(utf8_text.ptr().addr(), utf8_len) },
+            unsafe { Slice<u8>.from_raw_parts(out.as_ptr().addr(), utf8_len) },
+        ),
+    );
+
+    -- Injecting `"`, `\`, or control chars (0x00, 0x1F) at any position must be caught.
+    for len_idx in 1usize..12usize {
+        let len = BOUNDARY_LENS[len_idx].*;
+        var src = Vec<u8>.new();
+        var dst = Vec<u8>.new();
+        for _ in 0usize..len {
+            src.push(97u8);
+            dst.push(0u8);
+        }
+
+        -- Put control char 0x00 at first byte, 0x1F at last byte, `"` at middle.
+        let targets: Array<u8, 4> = [0x00u8, 0x1Fu8, 34u8, 92u8];
+        for t in 0usize..4usize {
+            let pos = if t == 0usize {
+                0usize
+            } else if t == 1usize {
+                len - 1usize
+            } else {
+                len / 2usize
+            }
+            check(src.set(pos, targets[t].*));
+            check(not unsafe { try_copy_clean_short_64(JsonEscapePolicy, dst.as_ptr(), src.as_ptr(), len) });
+            let prefix = unsafe { copy_clean_prefix(JsonEscapePolicy, dst.as_ptr(), src.as_ptr(), len) }
+            check(prefix == pos);
+            check(src.set(pos, 97u8));
+        }
+    }
+}
+
+test simd_lex_copy_clean_prefix_all_boundaries {
+    for li in 0usize..16usize {
+        let len = BOUNDARY_LENS[li].*;
+        var src = Vec<u8>.new();
+        var dst = Vec<u8>.new();
+        for i in 0usize..len {
+            src.push((0x61usize + (i % 26usize)).as(u8));
+            dst.push(0u8);
+        }
+
+        -- All clean: returns `len` and copies exact bytes.
+        let clean = unsafe { copy_clean_prefix(JsonEscapePolicy, dst.as_ptr(), src.as_ptr(), len) }
+        check(clean == len);
+        check(eq_bytes(src.as_slice(), dst.as_slice()));
+
+        if len > 0usize {
+            -- Escape at end.
+            check(src.set(len - 1usize, 34u8));
+            check(unsafe { copy_clean_prefix(JsonEscapePolicy, dst.as_ptr(), src.as_ptr(), len) } == len - 1usize);
+
+            -- Escape at start.
+            check(src.set(0usize, 92u8));
+            check(unsafe { copy_clean_prefix(JsonEscapePolicy, dst.as_ptr(), src.as_ptr(), len) } == 0usize);
+        }
+    }
+}
+
+test simd_lex_quote_mask_state_cross_64b_backslashes {
+    -- Verify exact odd/even backslash parity in a single 64B block.
+    check(prefix_xor_u64(0u64) == 0u64);
+    check(prefix_xor_u64(1u64) == 0xFFFF_FFFF_FFFF_FFFFu64);
+
+    let (e1, c1) = escape_mask_64(0b001u64, 0u64);
+    check(e1 == 0b010u64 and c1 == 0u64);
+    let (e2, c2) = escape_mask_64(0b011u64, 0u64);
+    check(e2 == 0b010u64 and c2 == 0u64);
+    let (e3, c3) = escape_mask_64(0b111u64, 0u64);
+    check(e3 == 0b1010u64 and c3 == 0u64);
+    let (e_odd_start2, c_odd2) = escape_mask_64(0b110u64, 0u64);
+    check(e_odd_start2 == 0b100u64 and c_odd2 == 0u64);
+
+    -- All 64 bytes are `\`: even total (64) -> carry out 0; with carry-in 1 -> odd (65) -> carry out 1!
+    let (e64_0, c64_0) = escape_mask_64(0xFFFF_FFFF_FFFF_FFFFu64, 0u64);
+    check(e64_0 == 0xAAAA_AAAA_AAAA_AAAAu64 and c64_0 == 0u64);
+    let (e64_1, c64_1) = escape_mask_64(0xFFFF_FFFF_FFFF_FFFFu64, 1u64);
+    check(e64_1 == 0x5555_5555_5555_5555u64 and c64_1 == 1u64);
+
+    -- Straddle 64B boundary with 1, 2, 3, and 4 backslashes before a quote at byte 64!
+    for run in 1usize..5usize {
+        var buf = Array<u8, 128>.from_repeat(97u8);
+        buf[0usize].* = 34u8; -- open quote at byte 0
+        for k in 0usize..run {
+            buf[64usize - run + k].* = 92u8; -- `run` backslashes ending at byte 63
+        }
+        buf[64usize].* = 34u8; -- quote at byte 64: escaped iff `run` is odd!
+        buf[70usize].* = 34u8; -- second quote at byte 70
+
+        var st = QuoteMaskState.new();
+        let r0 = unsafe { scan_quoted_64(st.ref, buf.as_ptr(), 64usize) }
+        check(r0.unescaped_quotes == 1u64);
+        check(st.is_in_quote());
+        check(st.has_pending_escape() == (run % 2usize == 1usize));
+
+        let r1 = unsafe { scan_quoted_64(st.ref, buf.as_ptr().padding_add(64usize), 64usize) }
+        if run % 2usize == 1usize {
+            -- Odd backslashes: byte 64 quote IS escaped, byte 70 quote closes string!
+            check((r1.escaped'bitvec and 1u64'bitvec).as(u64) == 1u64);
+            check((r1.unescaped_quotes'bitvec and 1u64'bitvec).as(u64) == 0u64);
+            check((r1.unescaped_quotes'bitvec and 64u64'bitvec).as(u64) == 64u64);
+            check(not st.is_in_quote());
+        } else {
+            -- Even backslashes: byte 64 quote is NOT escaped (closes string!), byte 70 reopens!
+            check((r1.escaped'bitvec and 1u64'bitvec).as(u64) == 0u64);
+            check((r1.unescaped_quotes'bitvec and 1u64'bitvec).as(u64) == 1u64);
+            check(st.is_in_quote());
+        }
+    }
+
+    -- Arbitrary chunked streaming (e.g., 17B + 23B) must preserve quote + escape carry.
+    let msg = "a\"b\\";
+    let msg2 = "\"c\"";
+    var st2 = QuoteMaskState.new();
+    let s1 = scan_quoted_slice(st2.ref, unsafe { Slice<u8>.from_raw_parts(msg.ptr().addr(), msg.len()) });
+    check(s1.unescaped_quotes == 2u64);
+    check(st2.is_in_quote() and st2.has_pending_escape());
+    let s2 = scan_quoted_slice(st2.ref, unsafe { Slice<u8>.from_raw_parts(msg2.ptr().addr(), msg2.len()) });
+    check(s2.escaped == 1u64);
+    check(s2.unescaped_quotes == 4u64);
+    check(not st2.is_in_quote());
+}
+
+test simd_lex_hybrid_find_and_skip_ws_all_boundaries {
+    for li in 0usize..16usize {
+        let len = BOUNDARY_LENS[li].*;
+        var buf = Vec<u8>.new();
+        for _ in 0usize..len {
+            buf.push(65u8); -- 'A'
+        }
+
+        -- Miss cases
+        check(find_byte_slice_fast(buf.as_slice(), 90u8).is_none());
+        check(find_any2_slice_fast(buf.as_slice(), 13u8, 10u8).is_none());
+        check(not has_special_byte(JsonEscapePolicy, buf.as_slice()));
+        check(not has_special_byte(CsvQuotePolicy, buf.as_slice()));
+        check(not has_special_byte(CrLfPolicy, buf.as_slice()));
+
+        if len > 0usize {
+            -- Hit at last byte
+            check(buf.set(len - 1usize, 10u8));
+            check(find_byte_slice_fast(buf.as_slice(), 10u8).unwrap() == len - 1usize);
+            check(find_any2_slice_fast(buf.as_slice(), 13u8, 10u8).unwrap() == len - 1usize);
+            check(unsafe { find_special_fast(CrLfPolicy, buf.as_ptr(), len) } == len - 1usize);
+            check(has_special_byte(JsonEscapePolicy, buf.as_slice()));
+
+            -- Hit at middle
+            let mid = len / 2usize;
+            check(buf.set(mid, 13u8));
+            check(find_byte_slice_fast(buf.as_slice(), 13u8).unwrap() == mid);
+            check(find_any2_slice_fast(buf.as_slice(), 13u8, 10u8).unwrap() == mid);
+            check(unsafe { find_special_fast(CrLfPolicy, buf.as_ptr(), len) } == mid);
+        }
+
+        -- Whitespace skipping across all boundary lengths
+        var ws = Vec<u8>.new();
+        let ws_chars: Array<u8, 4> = [32u8, 9u8, 10u8, 13u8];
+        for i in 0usize..len {
+            ws.push(ws_chars[i % 4usize].*);
+        }
+        check(skip_ws_slice_fast(ws.as_slice(), 0usize) == len);
+        if len > 0usize {
+            let stop = len - 1usize;
+            check(ws.set(stop, 123u8)); -- '{'
+            check(skip_ws_slice_fast(ws.as_slice(), 0usize) == stop);
+            let p_start = unsafe { ws.as_ptr() }
+            let p_end = unsafe { p_start.padding_add(len) }
+            let p_hit = unsafe { skip_ws_ptr(p_start, p_end) }
+            check(unsafe { p_hit.byte_diff(p_start) } == stop);
+        }
     }
 }

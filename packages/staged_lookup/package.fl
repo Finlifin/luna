@@ -1,0 +1,9 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "staged_lookup",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "Compile-time staged key lookup: minimal distinguishing-bit BMI2 PEXT perfect hashes, 32B-aligned .rodata SIMD key tables, delimited SWAR word packing, and struct field clustering",
+    dependencies: { std: { namespace: "lang.flurry" }, simd: { namespace: "lang.flurry.packages", version: "^0.1.0", path: "../simd" } },
+}

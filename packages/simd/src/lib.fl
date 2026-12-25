@@ -13,6 +13,8 @@
 -}
 use tests;
 
+pub mod lex;
+
 pub use std.simd.{
     Mask,
     NativeSimd,
