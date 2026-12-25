@@ -7,7 +7,7 @@
     synthesize `.dynamic`/`.dynsym`/`.dynstr`/`.gnu.hash` metadata on demand!
 -}
 use archive_kit.Archive;
-use elf64_emit.{ELF_CLASS_64, ELF_DATA_2LSB, EM_X86_64, ET_DYN, ET_REL, PT_DYNAMIC}
+use elf64_emit.{ELF_CLASS_64, ELF_DATA_2LSB, EM_AARCH64, EM_X86_64, ET_DYN, ET_REL, ElfArch, PT_DYNAMIC}
 use errors.CffiImportErr;
 use luna_base.{StringPool, SymId, str_as_bytes}
 use object_kit.ObjectFile;
@@ -15,6 +15,7 @@ use std.mem.AllocErr;
 use std.prelude.*;
 
 pub const LINUX_X86_64_INTERP: str = "/lib64/ld-linux-x86-64.so.2";
+pub const LINUX_AARCH64_INTERP: str = "/lib/ld-linux-aarch64.so.1";
 
 pub struct ExternalSection {
     pub name: SymId,
@@ -66,6 +67,7 @@ fn intern_bytes_name(raw: Slice<u8>, strings: *StringPool) -> ![AllocErr, CffiIm
 pub fn import_elf64_object(
     data: Slice<u8>,
     strings: *StringPool,
+    .expected_arch: ?ElfArch = null,
 ) -> ![AllocErr, CffiImportErr] ExternalObjUnit
 where
     outcomes strings.intern_outcomes() and read(data),
@@ -74,6 +76,12 @@ where
         _ => return error CffiImportErr.InvalidObject,
     }
     return error CffiImportErr.UnsupportedFormat while not (obj.format() matches .elf64);
+    if expected_arch is want? do {
+        let e_machine = rd16(data, 18usize)! {
+            _ => return error CffiImportErr.InvalidObject,
+        }
+        return error CffiImportErr.UnsupportedFormat while e_machine != want.e_machine();
+    }
 
     var sections = Vec<ExternalSection>.new();
     var relocs = Vec<ExternalReloc>.new();
@@ -201,6 +209,7 @@ where
 
 pub struct SharedLibraryImport {
     pub soname: SymId,
+    pub arch: ElfArch = ElfArch.x86_64,
     pub interp_path: str,
     pub exported_symbols: Vec<SymId>,
 }
@@ -242,6 +251,7 @@ pub fn import_shared_library(
     so_bytes: Slice<u8>,
     soname: str,
     strings: *StringPool,
+    .expected_arch: ?ElfArch = null,
 ) -> ![AllocErr, CffiImportErr] SharedLibraryImport
 where
     outcomes strings.intern_outcomes() and read(so_bytes, soname),
@@ -253,8 +263,14 @@ where
         or so_bytes[3usize].* != 0x46u8;
     return error CffiImportErr.InvalidSharedLibrary while so_bytes[4usize].* != ELF_CLASS_64
         or so_bytes[5usize].* != ELF_DATA_2LSB;
-    return error CffiImportErr.InvalidSharedLibrary while rd16(so_bytes, 16usize)! != ET_DYN
-        or rd16(so_bytes, 18usize)! != EM_X86_64;
+    return error CffiImportErr.InvalidSharedLibrary while rd16(so_bytes, 16usize)! != ET_DYN;
+    let e_machine = rd16(so_bytes, 18usize)!;
+    let detected_arch? = ElfArch.from_e_machine(e_machine) else {
+        return error CffiImportErr.InvalidSharedLibrary;
+    }
+    if expected_arch is want? do {
+        return error CffiImportErr.InvalidSharedLibrary while detected_arch != want;
+    }
 
     let soname_sym = strings.try_intern(soname)! {
         luna_base.BaseErr.SymbolTableOverflow => return error CffiImportErr.InvalidSharedLibrary,
@@ -303,7 +319,12 @@ where
         }
     }
 
-    SharedLibraryImport { soname: soname_sym, interp_path: LINUX_X86_64_INTERP, exported_symbols: exported }
+    SharedLibraryImport {
+        soname: soname_sym,
+        arch: detected_arch,
+        interp_path: detected_arch.interp_path(),
+        exported_symbols: exported,
+    }
 }
 
 {-

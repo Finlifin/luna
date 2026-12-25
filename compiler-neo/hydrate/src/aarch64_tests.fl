@@ -1,0 +1,812 @@
+{-
+    `luna_hydrate.aarch64_tests` — Comprehensive AArch64 ELF64 relocation, 64 KiB page
+    layout, ±128 MiB range-extension veneer, BTI PLT, canonical NOP, Path-1 hotpatch,
+    CFFI shared-library import, AAPCS64 IPRA dispatch, and end-to-end QEMU execution tests.
+-}
+use cffi_import.{LINUX_AARCH64_INTERP, LINUX_X86_64_INTERP, import_shared_library}
+use elf64_emit.{
+    AARCH64_BTI_C_INSN,
+    AARCH64_NOP_INSN,
+    AArch64VeneerSlab,
+    DEFAULT_BASE_VADDR,
+    ELF_CLASS_64,
+    ELF_DATA_2LSB,
+    ELF_MAX_PAGE_SIZE_AARCH64,
+    EM_AARCH64,
+    EM_X86_64,
+    ET_DYN,
+    Elf64DynSizes,
+    Elf64SymEntry,
+    ElfArch,
+    ElfArchBackend,
+    LINUX_AARCH64_DYNAMIC_INTERP,
+    PT_INTERP,
+    PT_LOAD,
+    R_AARCH64_ABS64,
+    R_AARCH64_ADD_ABS_LO12_NC,
+    R_AARCH64_ADR_GOT_PAGE,
+    R_AARCH64_ADR_PREL_LO21,
+    R_AARCH64_ADR_PREL_PG_HI21,
+    R_AARCH64_CALL26,
+    R_AARCH64_CONDBR19,
+    R_AARCH64_GLOB_DAT,
+    R_AARCH64_JUMP26,
+    R_AARCH64_JUMP_SLOT,
+    R_AARCH64_LD64_GOT_LO12_NC,
+    R_AARCH64_LDST128_ABS_LO12_NC,
+    R_AARCH64_LDST16_ABS_LO12_NC,
+    R_AARCH64_LDST32_ABS_LO12_NC,
+    R_AARCH64_LDST64_ABS_LO12_NC,
+    R_AARCH64_LDST8_ABS_LO12_NC,
+    R_AARCH64_NONE,
+    R_AARCH64_PREL32,
+    R_AARCH64_RELATIVE,
+    R_AARCH64_TLSIE_ADR_GOTTPREL_PAGE21,
+    R_AARCH64_TLSLE_ADD_TPREL_LO12_NC,
+    R_AARCH64_TSTBR14,
+    alloc_zeroed_bytes,
+    apply_aarch64_reloc,
+    apply_aarch64_reloc_with_got_base,
+    apply_aarch64_reloc_with_veneer_slab,
+    atomic_publish_file,
+    build_aarch64_plt_slot_bytes,
+    build_aarch64_veneer_bytes,
+    build_standard_shstrtab,
+    compact_reloc_kind,
+    compute_elf64_layout,
+    make_compact_reloc,
+    read_u32_le_at,
+    verify_zero_flurry_tls_for_arch,
+    write_elf64_skeleton,
+    write_u16_le_at,
+    write_u32_le_at,
+    write_u64_le_at,
+}
+use errors.{CffiImportErr, ElfErr, HydrateErr}
+use ipra.{
+    AAPCS64_CALLER_SAVED_GPR_MASK,
+    AAPCS64_CALLER_SAVED_VEC_MASK,
+    CallGraphCsr,
+    SYSV_CALLER_SAVED_GPR_MASK,
+    SYSV_CALLER_SAVED_VEC_MASK,
+    conservative_caller_saved_masks,
+    run_bottom_up_ipra,
+}
+use luna_base.{DeclId, Digest128, Digest256, DiskHandle, StringPool, SymId}
+use luna_iir.{EnvAbiKind, PhysicalCodegenKey}
+use luna_pipeline.{
+    AtomKind,
+    CguAtomKey,
+    CguProduct,
+    CguProductHeader,
+    CompactReloc,
+    DomainId,
+    EntryRole,
+    ExportedSymbol,
+    FLPROD_PAGE_ALIGN,
+    HydrateGroupId,
+    IPRA_FLAG_EXTERN_C,
+    IPRA_FLAG_FLURRY_FAST,
+    ImportedRef,
+    IpraFnSummary,
+    PatchPointEntry,
+    ProductPayload,
+    ProductPayloadKind,
+    SECTION_FLAG_EXECUTABLE,
+    SectionBlob,
+    SectionKind,
+    SectionToc,
+    SymbolVisibility,
+}
+use path_hotpatch.{
+    AARCH64_BRK0_INSN,
+    DirtyCguPatch,
+    HOTPATCH_AARCH64_PLT_SLOT_BYTES,
+    InitialHotpatchInput,
+    build_initial_hotpatch_image,
+    deserialize_hotpatch_state,
+    serialize_hotpatch_state,
+    sync_hotpatch_icache,
+    write_aarch64_hotpatch_trampoline,
+}
+use path_parallel.{
+    LinkConfig,
+    fill_aarch64_canonical_nops,
+    link_path_parallel,
+}
+use path_streaming.{StreamingLinkConfig, link_path_streaming}
+use product_format.{compute_canonical_section_hash, try_encode_flprod}
+use std.prelude.*;
+
+fn rd16_le(buf: Slice<u8>, off: usize) -> u16 {
+    builtin.math.bit_or(buf[off].*.as(u16), builtin.math.wrapping_shl(buf[off + 1usize].*.as(u16), 8u32))
+}
+
+fn rd32_le(buf: Slice<u8>, off: usize) -> u32 {
+    read_u32_le_at(buf, off).unwrap()
+}
+
+fn rd64_le(buf: Slice<u8>, off: usize) -> u64 {
+    let lo = rd32_le(buf, off).as(u64);
+    let hi = rd32_le(buf, off + 4usize).as(u64);
+    builtin.math.bit_or(lo, builtin.math.wrapping_shl(hi, 32u32))
+}
+
+fn push_insn(out: *Vec<u8>, insn: u32) {
+    let b = insn.to_le_bytes();
+    for i in 0usize..4usize {
+        out.push(b[i].*);
+    }
+}
+
+fn make_arm64_cgu(
+    strings: *StringPool,
+    decl_raw: u32,
+    export_name: str,
+    code: Slice<u8>,
+    sec_kind: SectionKind,
+    align_log2: u8,
+    imports: Slice<str>,
+    relocs: Slice<CompactReloc>,
+    .extern_c_imports: bool = false,
+) -> Vec<u8> {
+    let exp_sym = strings.intern(export_name).unwrap();
+    let sec_name = sec_kind match {
+        .rodata => strings.intern(".rodata").unwrap(),
+        .data_rw => strings.intern(".data").unwrap(),
+        .bss_zero => strings.intern(".bss").unwrap(),
+        _ => strings.intern(".text").unwrap(),
+    }
+    let flags: u8 = if sec_kind matches .text_hot or .text_normal or .text_cold {
+        SECTION_FLAG_EXECUTABLE
+    } else {
+        0u8
+    }
+    let key = CguAtomKey {
+        domain: DomainId.HOST_NATIVE,
+        role: EntryRole.normal_fn,
+        kind: AtomKind.fn_unit,
+        augment_hash: Digest128.ZERO,
+        physical: PhysicalCodegenKey {
+            decl: DeclId.new(decl_raw).unwrap(),
+            erased_abi_args: Digest128.ZERO,
+            env_abi_kind: EnvAbiKind.zero_default_alloc,
+            dispatch_hash: Digest128.hash_str(export_name),
+        },
+    }
+    var bytes = Vec<u8>.with_capacity(code.len());
+    bytes.extend_from_slice(code);
+    var rel_vec = Vec<CompactReloc>.with_capacity(relocs.len());
+    for i in 0usize..relocs.len() {
+        rel_vec.push(relocs[i].*);
+    }
+    let digest = compute_canonical_section_hash(sec_kind, align_log2, flags, bytes.as_slice(), relocs);
+    let toc = SectionToc {
+        kind: sec_kind,
+        align_log2: align_log2,
+        icf_flags: flags,
+        _pad0: 0u8,
+        name_str_off: 0u32,
+        payload_rel_off: 0u32,
+        byte_len: bytes.len().as(u32),
+        reloc_start: 0u32,
+        reloc_count: relocs.len().as(u32),
+        canonical_content_hash: digest,
+    }
+    var header = CguProductHeader.new(key, HydrateGroupId.primary, ProductPayloadKind.native_sections);
+    header.wire.region1_offset = FLPROD_PAGE_ALIGN;
+    header.wire.region1_bytes = bytes.len().as(u64);
+    header.wire.cgu_digest = digest;
+    header.wire.section_count = 1u32;
+    header.wire.export_count = 1u32;
+    header.wire.import_count = imports.len().as(u32);
+    header.ipra = IpraFnSummary.empty();
+    header.ipra.abi_flags = IPRA_FLAG_FLURRY_FAST;
+    header.section_tocs.push(toc);
+    header.section_names.push(sec_name);
+    header
+        .exports
+        .push(
+            ExportedSymbol {
+                name: exp_sym,
+                section_idx: 0u32,
+                visibility: SymbolVisibility.global_export,
+                offset: 0u32,
+                size: bytes.len().as(u32),
+                align: 1u32.wrapping_shl(align_log2.as(u32)),
+            },
+        );
+    for i in 0usize..imports.len() {
+        let imp_sym = strings.intern(imports[i].*).unwrap();
+        header
+            .imports
+            .push(
+                ImportedRef {
+                    symbol: imp_sym,
+                    expected_interface: null,
+                    is_extern_c: extern_c_imports,
+                    is_weak_extern: false,
+                },
+            );
+    }
+    var secs = Vec<SectionBlob>.new();
+    secs.push(SectionBlob { toc: toc, bytes: bytes });
+    let prod = CguProduct {
+        header: header,
+        payload: ProductPayload.native_sections {
+            sections: secs,
+            relocs: rel_vec,
+            debug_bytes: Vec<u8>.new(),
+        },
+    }
+    try_encode_flprod(prod.ref, strings)! {
+        _ => std.panic.panic("try_encode_flprod failed"),
+    }
+}
+
+test aarch64_elf64_constants_layout_and_64k_page_align {
+    std.panic.assert_eq(EM_AARCH64, 183u16);
+    std.panic.assert_eq(ELF_MAX_PAGE_SIZE_AARCH64, 65536u64);
+    std.panic.assert_eq(LINUX_AARCH64_DYNAMIC_INTERP, "/lib/ld-linux-aarch64.so.1\0");
+
+    let be = ElfArchBackend.aarch64();
+    std.panic.assert_eq(be.e_machine, EM_AARCH64);
+    std.panic.assert_eq(be.page_size, 65536u64);
+    std.panic.assert_eq(be.glob_dat_reloc, R_AARCH64_GLOB_DAT);
+    std.panic.assert_eq(be.jump_slot_reloc, R_AARCH64_JUMP_SLOT);
+    std.panic.assert_eq(be.relative_reloc, R_AARCH64_RELATIVE);
+    std.panic.assert_eq(ElfArch.from_e_machine(EM_AARCH64), ElfArch.aarch64);
+    std.panic.assert_eq(ElfArch.from_e_machine(EM_X86_64), ElfArch.x86_64);
+    std.panic.assert(ElfArch.from_e_machine(999u16).is_none());
+
+    let shstrtab = build_standard_shstrtab().unwrap();
+    let layout =
+        compute_elf64_layout(
+            DEFAULT_BASE_VADDR,
+            64u64,
+            32u64,
+            16u64,
+            0u64,
+            24u64,
+            1u64,
+            shstrtab.len().as(u64),
+            0u64,
+            false,
+            .arch = ElfArch.aarch64,
+        );
+    std.panic.assert_eq(layout.arch, ElfArch.aarch64);
+    std.panic.assert_eq(layout.page_size, 65536u64);
+    std.panic.assert_eq(layout.text_file_off % 65536u64, 0u64);
+    std.panic.assert_eq(layout.text_vaddr % 65536u64, 0u64);
+    std.panic.assert_eq(layout.data_file_off % 65536u64, 0u64);
+    std.panic.assert_eq(layout.data_vaddr % 65536u64, 0u64);
+
+    var img = alloc_zeroed_bytes(layout.total_file_bytes.as(usize)).unwrap();
+    let strtab = [0u8];
+    write_elf64_skeleton(
+        img.as_slice(),
+        layout,
+        DEFAULT_BASE_VADDR,
+        Slice<Elf64SymEntry>.empty(),
+        strtab.as_slice(),
+        shstrtab.as_slice(),
+    )
+        .unwrap();
+
+    let raw = img.as_slice();
+    std.panic.assert_eq(rd16_le(raw, 18usize), EM_AARCH64);
+    -- Verify all 3 PT_LOAD program headers carry `p_align == 65536`
+    for pi in 0usize..3usize {
+        let off = 64usize + pi * 56usize;
+        std.panic.assert_eq(rd32_le(raw, off), PT_LOAD);
+        std.panic.assert_eq(rd64_le(raw, off + 48usize), 65536u64);
+    }
+}
+
+test aarch64_bitfield_relocations_all_kinds_and_range_checks {
+    -- 1. R_AARCH64_NONE & R_AARCH64_ABS64 & R_AARCH64_PREL32
+    var b8 = Array<u8, 8usize>.from_repeat(0u8);
+    apply_aarch64_reloc(b8.as_slice(), 0usize, R_AARCH64_NONE, 0x1234u64, 0i64, 0x400000u64, 0u64, 0u64).unwrap();
+    apply_aarch64_reloc(b8.as_slice(), 0usize, R_AARCH64_ABS64, 0x0041_0000u64, 16i64, 0x400000u64, 0u64, 0u64).unwrap();
+    std.panic.assert_eq(rd64_le(b8.as_slice(), 0usize), 0x0041_0010u64);
+
+    var b4 = Array<u8, 4usize>.from_repeat(0u8);
+    apply_aarch64_reloc(b4.as_slice(), 0usize, R_AARCH64_PREL32, 0x40_0000u64, 0i64, 0x40_0100u64, 0u64, 0u64).unwrap();
+    std.panic.assert_eq(rd32_le(b4.as_slice(), 0usize)'bitvec.as(i32), -256i32);
+    std.panic.assert(
+        apply_aarch64_reloc(b4.as_slice(), 0usize, R_AARCH64_PREL32, 0x2_0000_0000u64, 0i64, 0x40_0000u64, 0u64, 0u64)
+            matches error ElfErr.RelocationOverflow,
+    );
+
+    -- 2. R_AARCH64_ADR_PREL_LO21 (`adr x0, #delta`)
+    write_u32_le_at(b4.as_slice(), 0usize, 0x1000_0000u32).unwrap(); -- adr x0, #0
+    apply_aarch64_reloc(b4.as_slice(), 0usize, R_AARCH64_ADR_PREL_LO21, 0x40_0015u64, 0i64, 0x40_0000u64, 0u64, 0u64).unwrap();
+    -- delta = 21 = 0b10101 -> immlo = 0b01 (<<29 = 0x2000_0000), immhi = 0b101 (<<5 = 0xA0)
+    std.panic.assert_eq(rd32_le(b4.as_slice(), 0usize), 0x3000_00A0u32);
+    std.panic.assert(
+        apply_aarch64_reloc(b4.as_slice(), 0usize, R_AARCH64_ADR_PREL_LO21, 0x60_0000u64, 0i64, 0x40_0000u64, 0u64, 0u64)
+            matches error ElfErr.RelocationOverflow,
+    );
+
+    -- 3. R_AARCH64_ADR_PREL_PG_HI21 (`adrp x1, #page_delta`)
+    write_u32_le_at(b4.as_slice(), 0usize, 0x9000_0001u32).unwrap(); -- adrp x1, #0
+    apply_aarch64_reloc(b4.as_slice(), 0usize, R_AARCH64_ADR_PREL_PG_HI21, 0x41_0345u64, 0i64, 0x40_0004u64, 0u64, 0u64).unwrap();
+    -- Page(0x410345) - Page(0x400004) = 0x10000 = 16 pages (0b10000) -> immlo=0, immhi=4<<5=0x80
+    std.panic.assert_eq(rd32_le(b4.as_slice(), 0usize), 0x9000_0081u32);
+
+    -- 4. R_AARCH64_ADD_ABS_LO12_NC & LDST8/16/32/64/128
+    write_u32_le_at(b4.as_slice(), 0usize, 0x9100_0021u32).unwrap(); -- add x1, x1, #0
+    apply_aarch64_reloc(b4.as_slice(), 0usize, R_AARCH64_ADD_ABS_LO12_NC, 0x41_0340u64, 0i64, 0x40_0008u64, 0u64, 0u64).unwrap();
+    std.panic.assert_eq(rd32_le(b4.as_slice(), 0usize), builtin.math.bit_or(0x9100_0021u32, 0x340u32.wrapping_shl(10u32)));
+
+    let ldst_kinds =
+        [
+            (R_AARCH64_LDST8_ABS_LO12_NC, 0u32),
+            (R_AARCH64_LDST16_ABS_LO12_NC, 1u32),
+            (R_AARCH64_LDST32_ABS_LO12_NC, 2u32),
+            (R_AARCH64_LDST64_ABS_LO12_NC, 3u32),
+            (R_AARCH64_LDST128_ABS_LO12_NC, 4u32),
+        ];
+    for ki in 0usize..ldst_kinds.len() {
+        let (rk, shift) = ldst_kinds[ki].*;
+        write_u32_le_at(b4.as_slice(), 0usize, 0xF940_0020u32).unwrap();
+        apply_aarch64_reloc(b4.as_slice(), 0usize, rk, 0x41_0100u64, 0i64, 0x40_0000u64, 0u64, 0u64).unwrap();
+        let expected_imm12 = 0x100u32.wrapping_shr(shift);
+        std.panic.assert_eq(
+            rd32_le(b4.as_slice(), 0usize),
+            builtin.math.bit_or(0xF940_0020u32, expected_imm12.wrapping_shl(10u32)),
+        );
+    }
+    -- Unaligned LDST64 must fail cleanly
+    std.panic.assert(
+        apply_aarch64_reloc(b4.as_slice(), 0usize, R_AARCH64_LDST64_ABS_LO12_NC, 0x41_0104u64, 0i64, 0x40_0000u64, 0u64, 0u64)
+            matches error ElfErr.RelocationOverflow,
+    );
+
+    -- 5. R_AARCH64_TSTBR14 (±32 KiB) & R_AARCH64_CONDBR19 (±1 MiB)
+    write_u32_le_at(b4.as_slice(), 0usize, 0x3600_0000u32).unwrap(); -- tbz w0, #0, #0
+    apply_aarch64_reloc(b4.as_slice(), 0usize, R_AARCH64_TSTBR14, 0x40_0020u64, 0i64, 0x40_0000u64, 0u64, 0u64).unwrap();
+    -- imm14 = 32 / 4 = 8 -> 8 << 5 = 0x100
+    std.panic.assert_eq(rd32_le(b4.as_slice(), 0usize), 0x3600_0100u32);
+    std.panic.assert(
+        apply_aarch64_reloc(b4.as_slice(), 0usize, R_AARCH64_TSTBR14, 0x41_0000u64, 0i64, 0x40_0000u64, 0u64, 0u64)
+            matches error ElfErr.RelocationOverflow,
+    );
+
+    write_u32_le_at(b4.as_slice(), 0usize, 0x5400_0000u32).unwrap(); -- b.eq #0
+    apply_aarch64_reloc(b4.as_slice(), 0usize, R_AARCH64_CONDBR19, 0x3F_FFF8u64, 0i64, 0x40_0000u64, 0u64, 0u64).unwrap();
+    -- imm19 = -8 / 4 = -2 = 0x7FFFE -> << 5 = 0x00FF_FFC0
+    std.panic.assert_eq(rd32_le(b4.as_slice(), 0usize), 0x54FF_FFC0u32);
+    std.panic.assert(
+        apply_aarch64_reloc(b4.as_slice(), 0usize, R_AARCH64_CONDBR19, 0x60_0000u64, 0i64, 0x40_0000u64, 0u64, 0u64)
+            matches error ElfErr.RelocationOverflow,
+    );
+
+    -- 6. R_AARCH64_CALL26 & R_AARCH64_JUMP26 (±128 MiB)
+    write_u32_le_at(b4.as_slice(), 0usize, 0x9400_0000u32).unwrap(); -- bl #0
+    apply_aarch64_reloc(b4.as_slice(), 0usize, R_AARCH64_CALL26, 0x40_0010u64, 0i64, 0x40_0000u64, 0u64, 0u64).unwrap();
+    std.panic.assert_eq(rd32_le(b4.as_slice(), 0usize), 0x9400_0004u32);
+    std.panic.assert(
+        apply_aarch64_reloc(b4.as_slice(), 0usize, R_AARCH64_JUMP26, 0x0900_0000u64, 0i64, 0x40_0000u64, 0u64, 0u64)
+            matches error ElfErr.RelocationOverflow,
+    );
+
+    -- 7. R_AARCH64_ADR_GOT_PAGE & R_AARCH64_LD64_GOT_LO12_NC
+    write_u32_le_at(b4.as_slice(), 0usize, 0x9000_0010u32).unwrap();
+    apply_aarch64_reloc(b4.as_slice(), 0usize, R_AARCH64_ADR_GOT_PAGE, 0u64, 0i64, 0x41_0000u64, 0x42_0018u64, 0u64).unwrap();
+    std.panic.assert_eq(rd32_le(b4.as_slice(), 0usize), 0x9000_0090u32);
+    write_u32_le_at(b4.as_slice(), 0usize, 0xF940_0211u32).unwrap();
+    apply_aarch64_reloc(b4.as_slice(), 0usize, R_AARCH64_LD64_GOT_LO12_NC, 0u64, 0i64, 0x41_0004u64, 0x42_0018u64, 0u64).unwrap();
+    -- 0x18 >> 3 = 3 -> 3 << 10 = 0xC00
+    std.panic.assert_eq(rd32_le(b4.as_slice(), 0usize), builtin.math.bit_or(0xF940_0211u32, 0xC00u32));
+
+    -- 8. Zero-Flurry-TLS rejects AArch64 TLS relocations on Flurry CGUs
+    std.panic.assert(
+        verify_zero_flurry_tls_for_arch(ElfArch.aarch64, true, ".text", R_AARCH64_TLSIE_ADR_GOTTPREL_PAGE21)
+            matches error HydrateErr.FlurryTlsForbidden,
+    );
+    std.panic.assert(
+        verify_zero_flurry_tls_for_arch(ElfArch.aarch64, true, ".text", R_AARCH64_TLSLE_ADD_TPREL_LO12_NC)
+            matches error HydrateErr.FlurryTlsForbidden,
+    );
+    verify_zero_flurry_tls_for_arch(ElfArch.aarch64, false, ".tdata", R_AARCH64_TLSLE_ADD_TPREL_LO12_NC).unwrap();
+}
+
+test aarch64_range_extension_veneers_and_deduplication {
+    -- Call sites at 0x40_0000 and 0x40_0004 targeting 0x1040_0080 (+256 MiB, exceeds ±128 MiB!)
+    let place0 = 0x0040_0000u64;
+    let place1 = 0x0040_0004u64;
+    let far_target = 0x1040_0080u64;
+    let far_target2 = 0x1240_0120u64;
+    let slab_va = 0x0040_1000u64;
+
+    var code = Array<u8, 12usize>.from_repeat(0u8);
+    write_u32_le_at(code.as_slice(), 0usize, 0x9400_0000u32).unwrap(); -- bl #0
+    write_u32_le_at(code.as_slice(), 4usize, 0x1400_0000u32).unwrap(); -- b  #0
+    write_u32_le_at(code.as_slice(), 8usize, 0x9400_0000u32).unwrap(); -- bl #0
+
+    var slab = AArch64VeneerSlab.new(slab_va, 0u64, 64u64);
+    apply_aarch64_reloc_with_veneer_slab(
+        code.as_slice(),
+        0usize,
+        R_AARCH64_CALL26,
+        far_target,
+        0i64,
+        place0,
+        0u64,
+        0u64,
+        slab.ref,
+    )! {
+        _ => std.panic.panic("veneer CALL26 failed"),
+    }
+    apply_aarch64_reloc_with_veneer_slab(
+        code.as_slice(),
+        4usize,
+        R_AARCH64_JUMP26,
+        far_target,
+        0i64,
+        place1,
+        0u64,
+        0u64,
+        slab.ref,
+    )! {
+        _ => std.panic.panic("veneer JUMP26 failed"),
+    }
+    apply_aarch64_reloc_with_veneer_slab(
+        code.as_slice(),
+        8usize,
+        R_AARCH64_CALL26,
+        far_target2,
+        0i64,
+        place1 + 4u64,
+        0u64,
+        0u64,
+        slab.ref,
+    )! {
+        _ => std.panic.panic("veneer CALL26 #2 failed"),
+    }
+
+    -- First two branches share one deduplicated veneer; third gets veneer #1 at slab_va + 16
+    std.panic.assert_eq(slab.entries.len(), 2usize);
+    std.panic.assert_eq(slab.used_bytes(), 32u64);
+    std.panic.assert_eq(rd32_le(code.as_slice(), 0usize), builtin.math.bit_or(0x9400_0000u32, (0x1000u32 / 4u32)));
+    std.panic.assert_eq(rd32_le(code.as_slice(), 4usize), builtin.math.bit_or(0x1400_0000u32, ((0x1000u32 - 4u32) / 4u32)));
+    std.panic.assert_eq(rd32_le(code.as_slice(), 8usize), builtin.math.bit_or(0x9400_0000u32, ((0x1010u32 - 8u32) / 4u32)));
+
+    var slab_img = Array<u8, 64usize>.from_repeat(0u8);
+    slab.emit_into(slab_img.as_slice()).unwrap();
+    let v0_adrp = rd32_le(slab_img.as_slice(), 0usize);
+    let v0_add = rd32_le(slab_img.as_slice(), 4usize);
+    let v0_br = rd32_le(slab_img.as_slice(), 8usize);
+    let v0_nop = rd32_le(slab_img.as_slice(), 12usize);
+    std.panic.assert_eq(builtin.math.bit_and(v0_adrp, 0x9F00_001Fu32), 0x9000_0010u32);
+    std.panic.assert_eq(v0_add, builtin.math.bit_or(0x9100_0210u32, 0x80u32.wrapping_shl(10u32)));
+    std.panic.assert_eq(v0_br, 0xD61F_0200u32);
+    std.panic.assert_eq(v0_nop, AARCH64_NOP_INSN);
+}
+
+test aarch64_plt_stub_dynamic_elf_and_canonical_nops {
+    -- 1. 16B AArch64 BTI PLT stub
+    let plt_va = 0x0041_0000u64;
+    let got_va = 0x0042_0040u64;
+    let stub = build_aarch64_plt_slot_bytes(plt_va, got_va).unwrap();
+    std.panic.assert_eq(rd32_le(stub.as_slice(), 0usize), AARCH64_BTI_C_INSN);
+    std.panic.assert_eq(builtin.math.bit_and(rd32_le(stub.as_slice(), 4usize), 0x9F00_001Fu32), 0x9000_0010u32);
+    -- ldr x17, [x16, #0x40] -> imm12 = 0x40 >> 3 = 8 -> 8 << 10 = 0x2000
+    std.panic.assert_eq(rd32_le(stub.as_slice(), 8usize), builtin.math.bit_or(0xF940_0211u32, 0x2000u32));
+    std.panic.assert_eq(rd32_le(stub.as_slice(), 12usize), 0xD61F_0220u32);
+
+    -- 2. Canonical 4B AArch64 NOPs + non-multiple-of-4 error rejection
+    var nop_buf = Array<u8, 12usize>.from_repeat(0u8);
+    fill_aarch64_canonical_nops(nop_buf.as_slice(), 0usize, 12usize).unwrap();
+    std.panic.assert_eq(rd32_le(nop_buf.as_slice(), 0usize), AARCH64_NOP_INSN);
+    std.panic.assert_eq(rd32_le(nop_buf.as_slice(), 4usize), AARCH64_NOP_INSN);
+    std.panic.assert_eq(rd32_le(nop_buf.as_slice(), 8usize), AARCH64_NOP_INSN);
+    std.panic.assert(
+        fill_aarch64_canonical_nops(nop_buf.as_slice(), 0usize, 6usize)
+            matches error HydrateErr.RelocationOverflow,
+    );
+    std.panic.assert(
+        fill_aarch64_canonical_nops(nop_buf.as_slice(), 0usize, 1usize)
+            matches error HydrateErr.RelocationOverflow,
+    );
+
+    -- 3. Dynamic AArch64 ELF64 linking with extern-C symbol emits AArch64 interp, R_AARCH64_GLOB_DAT, and BTI PLT
+    var strings = StringPool.new();
+    var code = Vec<u8>.new();
+    push_insn(code.ref, 0x9400_0000u32); -- bl puts@PLT
+    push_insn(code.ref, 0xD65F_03C0u32); -- ret
+    let rels = [make_compact_reloc(0u32, R_AARCH64_CALL26, 0u32, DiskHandle.imported_at(0u32).unwrap(), 0i32)];
+    let cgu =
+        make_arm64_cgu(
+            strings.ref,
+            9200u32,
+            "_start",
+            code.as_slice(),
+            SectionKind.text_hot,
+            4u8,
+            ["puts"].as_slice(),
+            rels.as_slice(),
+            .extern_c_imports = true,
+        );
+    let cfg = LinkConfig.default_exec().with_arch(ElfArch.aarch64);
+    let out = link_path_parallel([cgu.as_slice()].as_slice(), strings.ref, cfg)! {
+        _ => std.panic.panic("link_path_parallel dynamic aarch64 failed"),
+    }
+    let img = out.bytes.as_slice();
+    std.panic.assert(out.layout.is_dynamic);
+    std.panic.assert_eq(rd16_le(img, 18usize), EM_AARCH64);
+    -- Verify PT_INTERP payload equals `/lib/ld-linux-aarch64.so.1\0`
+    let interp_off = out.layout.interp_file_off.as(usize);
+    let interp_len = out.layout.interp_size.as(usize);
+    let interp_slice = img.slice(interp_off, interp_off + interp_len).unwrap();
+    let interp_str = std.text.from_utf8(interp_slice.ref).unwrap();
+    std.panic.assert_eq(interp_str, LINUX_AARCH64_DYNAMIC_INTERP);
+    -- Verify `.rela.dyn` entry uses R_AARCH64_GLOB_DAT (1025)
+    let rela_info = rd64_le(img, out.layout.rela_dyn_file_off.as(usize) + 8usize);
+    std.panic.assert_eq(builtin.math.bit_and(rela_info, 0xFFFF_FFFFu64).as(u32), R_AARCH64_GLOB_DAT);
+    -- Verify `.plt` starts with `bti c`
+    std.panic.assert_eq(rd32_le(img, out.layout.plt_file_off.as(usize)), AARCH64_BTI_C_INSN);
+}
+
+test aarch64_hotpatch_brk0_trampoline_roundtrip_and_icache_hook {
+    let key0 = CguAtomKey {
+        domain: DomainId.HOST_NATIVE,
+        role: EntryRole.normal_fn,
+        kind: AtomKind.fn_unit,
+        augment_hash: Digest128.ZERO,
+        physical: PhysicalCodegenKey {
+            decl: DeclId.new(9300u32).unwrap(),
+            erased_abi_args: Digest128.ZERO,
+            env_abi_kind: EnvAbiKind.zero_default_alloc,
+            dispatch_hash: Digest128.hash_str("arm64_hp0"),
+        },
+    }
+    var fn_code = Vec<u8>.new();
+    push_insn(fn_code.ref, 0xD280_0540u32); -- mov x0, #42
+    push_insn(fn_code.ref, 0xD65F_03C0u32); -- ret
+
+    let inputs =
+        [
+            InitialHotpatchInput {
+                key: key0,
+                export_sym: SymId.new(1u32).unwrap(),
+                interface_hash: Digest128.hash_str("iface0"),
+                digest: Digest256.blake3_bytes(fn_code.as_slice()),
+                code: fn_code.as_slice(),
+                certified_max_frame: 64u32,
+            },
+        ];
+    var built = build_initial_hotpatch_image(inputs.as_slice(), DEFAULT_BASE_VADDR, .arch = ElfArch.aarch64)! {
+        _ => std.panic.panic("build_initial_hotpatch_image aarch64 failed"),
+    }
+    std.panic.assert_eq(built.state.arch, ElfArch.aarch64);
+    std.panic.assert_eq(built.state.plt_slot_bytes(), HOTPATCH_AARCH64_PLT_SLOT_BYTES);
+
+    -- Verify slack is filled with 4B AArch64 `brk #0` (`0xD420_0000`)
+    let e0 = built.state.entries.get(0usize).unwrap();
+    std.panic.assert_eq(rd32_le(built.image.as_slice(), e0.file_off.as(usize) + 8usize), AARCH64_BRK0_INSN);
+
+    -- Verify near trampoline uses 8B `b imm26; nop`
+    let plt_off = built.state.plt_file_off_for(0u32).as(usize);
+    let b_insn = rd32_le(built.image.as_slice(), plt_off);
+    std.panic.assert_eq(builtin.math.bit_and(b_insn, 0xFC00_0000u32), 0x1400_0000u32);
+    std.panic.assert_eq(rd32_le(built.image.as_slice(), plt_off + 4usize), AARCH64_NOP_INSN);
+
+    -- Verify far trampoline (> ±128 MiB) uses 16B `adrp x16; add x16; br x16; nop`
+    var far_slot = Array<u8, 16usize>.from_repeat(0u8);
+    let wrote =
+        write_aarch64_hotpatch_trampoline(far_slot.as_slice(), 0u64, 0x0041_0000u64, 0x1041_0040u64).unwrap();
+    std.panic.assert_eq(wrote, 16usize);
+    std.panic.assert_eq(rd32_le(far_slot.as_slice(), 8usize), 0xD61F_0200u32);
+    std.panic.assert_eq(rd32_le(far_slot.as_slice(), 12usize), AARCH64_NOP_INSN);
+
+    -- Verify `.flpatch` serialization preserves `ElfArch.aarch64`
+    let blob = serialize_hotpatch_state(built.state.ref)! {
+        _ => std.panic.panic("serialize_hotpatch_state failed"),
+    }
+    let decoded = deserialize_hotpatch_state(blob.as_slice())! {
+        _ => std.panic.panic("deserialize_hotpatch_state failed"),
+    }
+    std.panic.assert_eq(decoded.arch, ElfArch.aarch64);
+    std.panic.assert_eq(decoded.entries.len(), 1usize);
+
+    -- Verify Case A in-place patch & I/D-cache sync hook
+    var new_code = Vec<u8>.new();
+    push_insn(new_code.ref, 0xD280_00E0u32); -- mov x0, #7
+    push_insn(new_code.ref, 0xD65F_03C0u32); -- ret
+    let patch = DirtyCguPatch {
+        cgu_idx: 0usize,
+        new_interface_hash: Digest128.hash_str("iface0"),
+        new_digest: Digest256.blake3_bytes(new_code.as_slice()),
+        new_code: new_code.as_slice(),
+        new_frame_bytes: 16u32,
+        outbound_relocs: Slice<CompactReloc>.empty(),
+        outbound_target_plt_slots: Slice<u32>.empty(),
+    }
+    let outcome = built.state.ref.apply_dirty_patch(built.image.as_slice(), patch, 1usize)! {
+        _ => std.panic.panic("apply_dirty_patch aarch64 failed"),
+    }
+    std.panic.assert(outcome matches .patched_in_place { cgu_idx: 0usize, bytes_written: 8usize });
+    std.panic.assert_eq(rd32_le(built.image.as_slice(), e0.file_off.as(usize)), 0xD280_00E0u32);
+    sync_hotpatch_icache(ElfArch.aarch64, 0usize, 0usize);
+}
+
+test aarch64_cffi_import_and_ipra_aapcs64_dispatch {
+    var strings = StringPool.new();
+
+    -- Minimal valid ELF64 ET_DYN header for EM_AARCH64 vs EM_X86_64
+    var so_arm = alloc_zeroed_bytes(64usize).unwrap();
+    let s = so_arm.as_slice();
+    s[0usize].* = 0x7Fu8;
+    s[1usize].* = 0x45u8;
+    s[2usize].* = 0x4Cu8;
+    s[3usize].* = 0x46u8;
+    s[4usize].* = ELF_CLASS_64;
+    s[5usize].* = ELF_DATA_2LSB;
+    write_u16_le_at(s, 16usize, ET_DYN).unwrap();
+    write_u16_le_at(s, 18usize, EM_AARCH64).unwrap();
+
+    let imp_arm = import_shared_library(s, "libc.so.6", strings.ref, .expected_arch = ElfArch.aarch64)! {
+        _ => std.panic.panic("import_shared_library aarch64 failed"),
+    }
+    std.panic.assert_eq(imp_arm.arch, ElfArch.aarch64);
+    std.panic.assert_eq(imp_arm.interp_path, LINUX_AARCH64_INTERP);
+    std.panic.assert(
+        import_shared_library(s, "libc.so.6", strings.ref, .expected_arch = ElfArch.x86_64)
+            matches error CffiImportErr.InvalidSharedLibrary,
+    );
+
+    write_u16_le_at(s, 18usize, EM_X86_64).unwrap();
+    let imp_x86 = import_shared_library(s, "libc.so.6", strings.ref, .expected_arch = ElfArch.x86_64)! {
+        _ => std.panic.panic("import_shared_library x86_64 failed"),
+    }
+    std.panic.assert_eq(imp_x86.arch, ElfArch.x86_64);
+    std.panic.assert_eq(imp_x86.interp_path, LINUX_X86_64_INTERP);
+
+    -- Verify IPRA conservative mask dispatch by ElfArch (SYSV vs AAPCS64)
+    std.panic.assert_eq(
+        conservative_caller_saved_masks(ElfArch.x86_64),
+        (SYSV_CALLER_SAVED_GPR_MASK, SYSV_CALLER_SAVED_VEC_MASK, 0xFFu8),
+    );
+    std.panic.assert_eq(
+        conservative_caller_saved_masks(ElfArch.aarch64),
+        (AAPCS64_CALLER_SAVED_GPR_MASK, AAPCS64_CALLER_SAVED_VEC_MASK, 0u8),
+    );
+
+    var ext_fn = IpraFnSummary.empty();
+    ext_fn.abi_flags = builtin.math.bit_or(IPRA_FLAG_FLURRY_FAST, IPRA_FLAG_EXTERN_C);
+    let cg = CallGraphCsr.from_edge_pairs(1usize, Slice<Tuple<u32, u32>>.empty()).unwrap();
+    let res_arm =
+        run_bottom_up_ipra(
+            [ext_fn].as_slice(),
+            cg.ref,
+            Slice<PatchPointEntry>.empty(),
+            Slice<u32>.empty(),
+            .arch = ElfArch.aarch64,
+        )! {
+            _ => std.panic.panic("run_bottom_up_ipra aarch64 failed"),
+        }
+    std.panic.assert_eq(res_arm.summaries.get(0usize).unwrap().gpr_clobber_mask, AAPCS64_CALLER_SAVED_GPR_MASK);
+    std.panic.assert_eq(res_arm.summaries.get(0usize).unwrap().vec_clobber_mask, AAPCS64_CALLER_SAVED_VEC_MASK);
+    std.panic.assert_eq(res_arm.summaries.get(0usize).unwrap().kmask_clobber, 0u8);
+
+    let res_x86 =
+        run_bottom_up_ipra(
+            [ext_fn].as_slice(),
+            cg.ref,
+            Slice<PatchPointEntry>.empty(),
+            Slice<u32>.empty(),
+            .arch = ElfArch.x86_64,
+        )! {
+            _ => std.panic.panic("run_bottom_up_ipra x86_64 failed"),
+        }
+    std.panic.assert_eq(res_x86.summaries.get(0usize).unwrap().gpr_clobber_mask, SYSV_CALLER_SAVED_GPR_MASK);
+}
+
+test aarch64_end_to_end_elf64_call26_adrp_add_and_qemu_exec {
+    var strings = StringPool.new();
+
+    -- CGU 0: `_start` -> `bl get_code; mov x8, #94 (SYS_exit_group); svc #0`
+    var start_code = Vec<u8>.new();
+    push_insn(start_code.ref, 0x9400_0000u32); -- bl get_code (R_AARCH64_CALL26 @ +0)
+    push_insn(start_code.ref, 0xD280_0BC8u32); -- movz x8, #94
+    push_insn(start_code.ref, 0xD400_0001u32); -- svc #0
+    let start_rels = [make_compact_reloc(0u32, R_AARCH64_CALL26, 0u32, DiskHandle.imported_at(0u32).unwrap(), 0i32)];
+    let cgu_start =
+        make_arm64_cgu(
+            strings.ref,
+            9400u32,
+            "_start",
+            start_code.as_slice(),
+            SectionKind.text_hot,
+            4u8,
+            ["get_code"].as_slice(),
+            start_rels.as_slice(),
+        );
+
+    -- CGU 1: `get_code` -> `adrp x1, exit_val; add x1, x1, #lo12(exit_val); ldr w0, [x1]; ret`
+    var fn_code = Vec<u8>.new();
+    push_insn(fn_code.ref, 0x9000_0001u32); -- adrp x1, exit_val (R_AARCH64_ADR_PREL_PG_HI21 @ +0)
+    push_insn(fn_code.ref, 0x9100_0021u32); -- add  x1, x1, #0   (R_AARCH64_ADD_ABS_LO12_NC @ +4)
+    push_insn(fn_code.ref, 0xB940_0020u32); -- ldr  w0, [x1]
+    push_insn(fn_code.ref, 0xD65F_03C0u32); -- ret
+    let fn_rels =
+        [
+            make_compact_reloc(0u32, R_AARCH64_ADR_PREL_PG_HI21, 0u32, DiskHandle.imported_at(0u32).unwrap(), 0i32),
+            make_compact_reloc(0u32, R_AARCH64_ADD_ABS_LO12_NC, 4u32, DiskHandle.imported_at(0u32).unwrap(), 0i32),
+        ];
+    let cgu_fn =
+        make_arm64_cgu(
+            strings.ref,
+            9401u32,
+            "get_code",
+            fn_code.as_slice(),
+            SectionKind.text_hot,
+            4u8,
+            ["exit_val"].as_slice(),
+            fn_rels.as_slice(),
+        );
+
+    -- CGU 2: `exit_val` in `.rodata` (align 64 KiB = 2^16 to also exercise lifted align_log2 <= 16!)
+    let ro_bytes = [42u8, 0u8, 0u8, 0u8];
+    let cgu_ro =
+        make_arm64_cgu(
+            strings.ref,
+            9402u32,
+            "exit_val",
+            ro_bytes.as_slice(),
+            SectionKind.rodata,
+            16u8,
+            Slice<str>.empty(),
+            Slice<CompactReloc>.empty(),
+        );
+
+    let bufs = [cgu_start.as_slice(), cgu_fn.as_slice(), cgu_ro.as_slice()];
+    let cfg = LinkConfig.default_exec().with_arch(ElfArch.aarch64);
+    let par_out = link_path_parallel(bufs.as_slice(), strings.ref, cfg)! {
+        _ => std.panic.panic("link_path_parallel aarch64 e2e failed"),
+    }
+    let stream_out =
+        link_path_streaming(
+            bufs.as_slice(),
+            strings.ref,
+            StreamingLinkConfig { link: cfg, mem_budget_bytes: 1_048_576usize, max_chunk_bytes: 65536usize },
+        )! {
+            _ => std.panic.panic("link_path_streaming aarch64 e2e failed"),
+        }
+
+    -- Path 2 == Path 3 bit-for-bit determinism on AArch64!
+    std.panic.assert_eq(par_out.bytes.len(), stream_out.elf.bytes.len());
+    for i in 0usize..par_out.bytes.len() {
+        std.panic.assert_eq(par_out.bytes.get(i).unwrap(), stream_out.elf.bytes.get(i).unwrap());
+    }
+    std.panic.assert_eq(rd16_le(par_out.bytes.as_slice(), 18usize), EM_AARCH64);
+    std.panic.assert_eq(par_out.layout.page_size, 65536u64);
+    std.panic.assert_eq(par_out.layout.text_vaddr % 65536u64, 0u64);
+
+    -- Verify disassembly with `/usr/bin/aarch64-linux-gnu-objdump` and execute under `/usr/bin/qemu-aarch64`!
+    if std.fs.path_exists("/usr/bin/qemu-aarch64") or std.fs.path_exists("/usr/bin/aarch64-linux-gnu-objdump") {
+        let bin_path = std.fmt.format("/tmp/luna-hydrate-arm64-e2e-{}", std.process.id());
+        let tmp_path = std.fmt.format("{}.tmp", bin_path.as_str());
+        atomic_publish_file(bin_path.as_str(), tmp_path.as_str(), par_out.bytes.as_slice(), true).unwrap();
+        if std.fs.path_exists("/usr/bin/aarch64-linux-gnu-objdump") {
+            var od = std.process.Command.new("/usr/bin/aarch64-linux-gnu-objdump");
+            let _ = od.arg("-d").arg(bin_path.as_str());
+            let rep = od.output().unwrap();
+            std.panic.assert(rep.status.success());
+            let dis = rep.stdout_str().unwrap();
+            std.panic.assert(dis.contains("bl"));
+            std.panic.assert(dis.contains("adrp"));
+            std.panic.assert(dis.contains("svc"));
+            std.panic.assert(dis.contains("ret"));
+        }
+        if std.fs.path_exists("/usr/bin/qemu-aarch64") {
+            var cmd = std.process.Command.new("/usr/bin/qemu-aarch64");
+            let _ = cmd.arg(bin_path.as_str());
+            let status = cmd.status().unwrap();
+            std.panic.assert_eq(status.code().unwrap(), 42i32);
+        }
+        let _ = std.fs.remove_file(bin_path.as_str());
+    }
+}

@@ -4,6 +4,8 @@
     reservation, `.symtab`/`.strtab` freeze, and final ELF64 virtual address resolution.
 -}
 use elf64_emit.{
+    AARCH64_VENEER_BYTES,
+    AArch64VeneerEntry,
     DF_BIND_NOW,
     DT_BIND_NOW,
     DT_FLAGS,
@@ -22,14 +24,13 @@ use elf64_emit.{
     Elf64DynSizes,
     Elf64ImageLayout,
     Elf64SymEntry,
+    ElfArch,
     LINUX_LIBC_SONAME,
-    LINUX_X86_64_DYNAMIC_INTERP,
-    R_X86_64_GLOB_DAT,
     SHDR_SIZE,
     align_up,
     build_dynamic_shstrtab,
     build_dynamic_shstrtab_with_cold,
-    build_plt_slot_bytes,
+    build_plt_slot_bytes_for_arch,
     build_standard_shstrtab,
     build_standard_shstrtab_with_cold,
     compute_elf64_layout,
@@ -37,6 +38,7 @@ use elf64_emit.{
     push_u32_le,
     push_u64_le,
 }
+use errors.{HydrateErr, elf_to_hydrate}
 use ids.{GlobalSecId, GlobalSymId}
 use ipra.AppliedIpraPatch;
 use layout_ext_tsp.{LayoutBlock, LayoutEdge, compute_function_ext_tsp_order}
@@ -61,11 +63,21 @@ pub struct PlacedSection {
 
 derive Clone, Copy, Eq, Debug for PlacedSection;
 
+pub struct AArch64VeneerSite {
+    pub cgu_idx: usize,
+    pub section_idx: u32,
+    pub offset: u32,
+    pub veneer_vaddr: u64,
+}
+
+derive Clone, Copy, Eq, Debug for AArch64VeneerSite;
+
 {-
     Frozen read-only global linking plan computed strictly from Region 0 headers.
     Identical between Path 2 (in-memory) and Path 3 (bounded-memory streaming)!
 -}
 pub struct GlobalLinkPlan {
+    pub arch: ElfArch = ElfArch.x86_64,
     pub base_vaddr: u64,
     pub elf_layout: Elf64ImageLayout,
     pub placed_sections: Vec<PlacedSection>,
@@ -76,6 +88,11 @@ pub struct GlobalLinkPlan {
     pub sym_plt_vaddrs: Vec<u64>,
     pub got_base_vaddr: u64,
     pub got_entries: Vec<Tuple<u64, u64>>,
+    pub veneer_slab_vaddr: u64,
+    pub veneer_slab_file_off: u64,
+    pub veneer_slab_bytes: u64,
+    pub veneers: Vec<AArch64VeneerEntry>,
+    pub veneer_sites: Vec<AArch64VeneerSite>,
     pub dyn_data: Elf64DynData,
     pub cgu_import_sym_ids: Vec<Vec<GlobalSymId>>,
     pub elf_syms: Vec<Elf64SymEntry>,
@@ -90,9 +107,24 @@ pub struct GlobalLinkPlan {
     pub fast_debug_build_id: ?Digest256,
 }
 
+impl GlobalLinkPlan {
+    pub fn lookup_veneer_vaddr(*self, cgu_idx: usize, section_idx: u32, offset: u32) -> ?u64
+    where
+        outcomes read(self, self'reach),
+    {
+        for i in 0usize..self.veneer_sites.len() {
+            let vs? = self.veneer_sites.get(i) else { continue; }
+            return vs.veneer_vaddr while vs.cgu_idx == cgu_idx
+                and vs.section_idx == section_idx
+                and vs.offset == offset;
+        }
+        null
+    }
+}
+
 fn section_align_bytes(headers: Slice<*CguProductHeader>, p: PlacedSection, min_align: u64) -> u64 {
     let toc = headers[p.cgu_idx].*.section_tocs.get(p.local_sec_idx.as(usize)).unwrap();
-    let clamped_log2 = if toc.align_log2 > 12u8 { 12u8 } else { toc.align_log2 }
+    let clamped_log2 = if toc.align_log2 > 16u8 { 16u8 } else { toc.align_log2 }
     builtin.math.wrapping_shl(1u64, clamped_log2.as(u32)).max(min_align)
 }
 
@@ -238,6 +270,8 @@ struct RelativeSectionOffsets {
     text_size: u64,
     text_cold_offset: u64,
     text_cold_size: u64,
+    veneer_rel_off: u64,
+    veneer_bytes: u64,
     rodata_size: u64,
     data_size: u64,
     bss_size: u64,
@@ -251,12 +285,17 @@ fn assign_relative_section_offsets(
     cgu_import_sym_ids: *Vec<Vec<GlobalSymId>>,
     entry_gid: ?GlobalSymId,
     run_ext_tsp: bool,
+    page_size: u64,
+    veneer_after_sec: ?usize,
+    veneer_bytes: u64,
 ) -> !AllocErr RelativeSectionOffsets {
     let total_secs = placed.len();
     var text_cursor: u64 = 0u64;
     var rodata_cursor: u64 = 0u64;
     var data_cursor: u64 = 0u64;
     var bss_cursor: u64 = 0u64;
+    var veneer_rel_off: u64 = 0u64;
+    var veneer_placed = false;
 
     var sec_rel_off = Vec<u64>.try_with_capacity(total_secs)!;
     for _ in 0usize..total_secs {
@@ -274,6 +313,16 @@ fn assign_relative_section_offsets(
             text_cursor = align_up(text_cursor, al);
             sec_rel_off.set(gidx, text_cursor);
             text_cursor += p.byte_len.as(u64);
+            if veneer_bytes > 0u64 and not veneer_placed {
+                if veneer_after_sec is after_gidx? do {
+                    if gidx == after_gidx {
+                        text_cursor = align_up(text_cursor, 16u64);
+                        veneer_rel_off = text_cursor;
+                        text_cursor += veneer_bytes;
+                        veneer_placed = true;
+                    }
+                }
+            }
         }
     } else {
         for gidx in 0usize..total_secs {
@@ -284,6 +333,16 @@ fn assign_relative_section_offsets(
             text_cursor = align_up(text_cursor, al);
             sec_rel_off.set(gidx, text_cursor);
             text_cursor += p.byte_len.as(u64);
+            if veneer_bytes > 0u64 and not veneer_placed {
+                if veneer_after_sec is after_gidx? do {
+                    if gidx == after_gidx {
+                        text_cursor = align_up(text_cursor, 16u64);
+                        veneer_rel_off = text_cursor;
+                        text_cursor += veneer_bytes;
+                        veneer_placed = true;
+                    }
+                }
+            }
         }
     }
 
@@ -296,10 +355,27 @@ fn assign_relative_section_offsets(
         text_cursor = align_up(text_cursor, al);
         sec_rel_off.set(gidx, text_cursor);
         text_cursor += p.byte_len.as(u64);
+        if veneer_bytes > 0u64 and not veneer_placed {
+            if veneer_after_sec is after_gidx? do {
+                if gidx == after_gidx {
+                    text_cursor = align_up(text_cursor, 16u64);
+                    veneer_rel_off = text_cursor;
+                    text_cursor += veneer_bytes;
+                    veneer_placed = true;
+                }
+            }
+        }
     }
 
-    -- Pass 3: `.text.cold` — isolated on a 64B cache-line boundary (or 4 KiB page boundary
-    -- when hot+normal text >= 4 KiB) so cold tails never share L1i lines or iTLB pages with hot code.
+    if veneer_bytes > 0u64 and not veneer_placed {
+        text_cursor = align_up(text_cursor, 16u64);
+        veneer_rel_off = text_cursor;
+        text_cursor += veneer_bytes;
+        veneer_placed = true;
+    }
+
+    -- Pass 3: `.text.cold` — isolated on a 64B cache-line boundary (or page boundary
+    -- when hot+normal text >= page_size) so cold tails never share L1i lines or iTLB pages with hot code.
     var has_cold = false;
     for gidx in 0usize..total_secs {
         let p = placed[gidx].*;
@@ -311,7 +387,7 @@ fn assign_relative_section_offsets(
     var text_cold_offset: u64 = 0u64;
     var text_cold_size: u64 = 0u64;
     if has_cold {
-        let cold_boundary = if text_cursor >= ELF_PAGE_SIZE { ELF_PAGE_SIZE } else { 64u64 }
+        let cold_boundary = if text_cursor >= page_size { page_size } else { 64u64 }
         text_cursor = align_up(text_cursor, cold_boundary);
         text_cold_offset = text_cursor;
         for gidx in 0usize..total_secs {
@@ -356,6 +432,8 @@ fn assign_relative_section_offsets(
         text_size: text_cursor,
         text_cold_offset: text_cold_offset,
         text_cold_size: text_cold_size,
+        veneer_rel_off: veneer_rel_off,
+        veneer_bytes: if veneer_placed { veneer_bytes } else { 0u64 },
         rodata_size: rodata_cursor,
         data_size: data_cursor,
         bss_size: bss_cursor,
@@ -451,7 +529,8 @@ fn pack_static_tables(layout: Elf64ImageLayout) -> Elf64ImageLayout {
                 back += sizes[i].*;
             }
         }
-        let shift = align_up(front, ELF_PAGE_SIZE) - layout.text_file_off;
+        let page_align = if layout.page_size > 0u64 { layout.page_size } else { ELF_PAGE_SIZE }
+        let shift = align_up(front, page_align) - layout.text_file_off;
 
         -- A BSS-only PT_LOAD has an empty file interval. If every table
         -- precedes RX, anchor that empty interval at the aligned RX start
@@ -484,7 +563,9 @@ pub fn layout_collected_link_graph(
     strings: *StringPool,
     config: LinkConfig,
     collected: CollectedLinkGraph,
-) -> !AllocErr GlobalLinkPlan {
+    .veneer_after_sec: ?usize = null,
+    .veneer_slot_count: usize = 0usize,
+) -> ![AllocErr, HydrateErr] GlobalLinkPlan {
     let cgu_count = headers.len();
     var symtab = collected.symtab;
     let cgu_sec_base = collected.cgu_sec_base;
@@ -541,6 +622,8 @@ pub fn layout_collected_link_graph(
         }
     }
 
+    let page_size = config.arch.max_page_size();
+    let veneer_bytes = veneer_slot_count.as(u64) * AARCH64_VENEER_BYTES;
     let rels =
         assign_relative_section_offsets(
             headers,
@@ -550,6 +633,9 @@ pub fn layout_collected_link_graph(
             cgu_import_sym_ids.ref,
             entry_gid,
             run_ext_tsp,
+            page_size,
+            veneer_after_sec,
+            veneer_bytes,
         )!;
     var data_cursor = rels.data_size;
 
@@ -599,7 +685,7 @@ pub fn layout_collected_link_graph(
     var dyn_str_offs = Vec<u32>.try_with_capacity(dyn_count)!;
     var dyn_sizes = Elf64DynSizes.NONE;
     if dyn_count > 0usize {
-        let raw_interp = str_as_bytes(LINUX_X86_64_DYNAMIC_INTERP);
+        let raw_interp = str_as_bytes(config.arch.dynamic_interp());
         let raw_libc = str_as_bytes(LINUX_LIBC_SONAME);
         dynstr.try_reserve(1usize + raw_libc.len() + 1usize + dyn_count * 20usize)!;
         dynstr.try_push(0u8)!;
@@ -694,6 +780,7 @@ pub fn layout_collected_link_graph(
             .dyn_sizes = dyn_sizes,
             .text_cold_offset = rels.text_cold_offset,
             .text_cold_size = rels.text_cold_size,
+            .arch = config.arch,
         );
 
     if pack_tables {
@@ -794,7 +881,7 @@ pub fn layout_collected_link_graph(
     -- Build materialized dynamic section payloads ONLY when `dyn_count > 0`
     var dyn_data = Elf64DynData.empty();
     if dyn_count > 0usize {
-        let raw_interp = str_as_bytes(LINUX_X86_64_DYNAMIC_INTERP);
+        let raw_interp = str_as_bytes(config.arch.dynamic_interp());
         var interp = Vec<u8>.try_with_capacity(raw_interp.len())!;
         interp.try_extend_from_slice(raw_interp)!;
 
@@ -820,7 +907,8 @@ pub fn layout_collected_link_graph(
             push_u64_le(dynsym.ref, 0u64)!; -- st_size
         }
 
-        -- `.rela.dyn` (`R_X86_64_GLOB_DAT`) + `.plt` (16B Intel-CET stubs)
+        -- `.rela.dyn` (`GLOB_DAT`) + `.plt` (16B arch-specific CET/BTI stubs)
+        let glob_dat_type = config.arch.glob_dat_reloc().as(u64);
         var rela_dyn = Vec<u8>.try_with_capacity(dyn_count * 24usize)!;
         var plt = Vec<u8>.try_with_capacity(dyn_count * 16usize)!;
         for dj in 0usize..dyn_count {
@@ -831,12 +919,12 @@ pub fn layout_collected_link_graph(
             let r_info =
                 builtin
                     .math
-                    .bit_or(builtin.math.wrapping_shl(sym_idx_u64, 32u32), R_X86_64_GLOB_DAT.as(u64));
+                    .bit_or(builtin.math.wrapping_shl(sym_idx_u64, 32u32), glob_dat_type);
             push_u64_le(rela_dyn.ref, got_va)!;
             push_u64_le(rela_dyn.ref, r_info)!;
             push_u64_le(rela_dyn.ref, 0u64)!;
 
-            let stub = build_plt_slot_bytes(plt_va, got_va);
+            let stub = build_plt_slot_bytes_for_arch(config.arch, plt_va, got_va).use(elf_to_hydrate)!;
             plt.try_extend_from_slice(stub.as_slice())!;
         }
 
@@ -901,7 +989,19 @@ pub fn layout_collected_link_graph(
         null
     }
 
+    let veneer_slab_vaddr = if rels.veneer_bytes > 0u64 {
+        elf_layout.text_vaddr + rels.veneer_rel_off
+    } else {
+        0u64
+    }
+    let veneer_slab_file_off = if rels.veneer_bytes > 0u64 {
+        elf_layout.text_file_off + rels.veneer_rel_off
+    } else {
+        0u64
+    }
+
     GlobalLinkPlan {
+        arch: config.arch,
         base_vaddr: config.base_vaddr,
         elf_layout: elf_layout,
         placed_sections: placed,
@@ -912,6 +1012,11 @@ pub fn layout_collected_link_graph(
         sym_plt_vaddrs: sym_plt_vaddrs,
         got_base_vaddr: got_base_vaddr,
         got_entries: got_entries,
+        veneer_slab_vaddr: veneer_slab_vaddr,
+        veneer_slab_file_off: veneer_slab_file_off,
+        veneer_slab_bytes: rels.veneer_bytes,
+        veneers: Vec<AArch64VeneerEntry>.new(),
+        veneer_sites: Vec<AArch64VeneerSite>.new(),
         dyn_data: dyn_data,
         cgu_import_sym_ids: cgu_import_sym_ids,
         elf_syms: elf_syms,

@@ -59,7 +59,7 @@ use luna_target_x86_64.{
 }
 use native_attrs.x86_features_for;
 use native_lower.SyntheticFlowUnit;
-use native_pipeline_lower.{LoweredFlowUnit, LoweredSession, calling_conv_for}
+use native_pipeline_lower.{LoweredFlowUnit, LoweredSession}
 use native_rt.{
     SymSet,
     resolve_extern_c_imports,
@@ -67,25 +67,23 @@ use native_rt.{
     PulledRtSummary,
     certify_user_closure_bounds,
     finalize_user_product_pre_seal,
-    pull_required_rt_cgus,
 }
 use requests.{BackendKind, DriverErr, SessionOptions, TargetCpuProfile}
 use std.prelude.*;
 use parallel_kit.{Control, Task, TaskGroup, ThreadPool}
 use std.sync.Send;
+use target_backend.{microarch_for_target, pull_rt_cgus_for_target}
 
-pure fn microarch_for(cpu: TargetCpuProfile) -> MicroArchProfile {
-    cpu match {
-        .baseline
-        or .armv8_a
-        or .armv8_2_a
-        or .armv8_4_a
-        or .neoverse_n1
-        or .neoverse_v2
-        or .apple_m1 => .generic_x86_64,
-        .x86_64_v3 or .native_cpu or .x86_64_v3_avx512f => .zen4_5,
+fn x86_calling_conv_for(unit: *IirUnit) -> CallingConv {
+    unit.link_attrs.call_conv.* match {
+        .c_abi or .sysv64 => CallingConv.sysv64,
+        .cold_cc => CallingConv.cold_cc,
+        _ => CallingConv.flurry_fast,
     }
 }
+
+pure fn microarch_for(cpu: TargetCpuProfile) -> MicroArchProfile =
+    microarch_for_target(luna_base.TargetSpec.host_x86_64_linux(), cpu);
 
 struct BlockOrderScratch {
     params: Vec<VReg>,
@@ -183,7 +181,7 @@ fn fail_mach_stage(fc_opt: ?*Fcu, decl: luna_base.DeclId, stage: str, detail: st
     DriverErr.CompilationFailed
 }
 
-fn compile_flow_to_allocated_mach(
+fn compile_flow_to_allocated_mach_x86(
     unit: *IirUnit,
     flow: *FlowGraph,
     plan: *AugmentPlan,
@@ -191,8 +189,9 @@ fn compile_flow_to_allocated_mach(
     .fc: ?*Fcu = null,
 ) -> !DriverErr MachFunc {
     let decl = unit.key.decl.*;
+    let cc = x86_calling_conv_for(unit);
     let isel_cfg = IselConfig {
-        call_conv: calling_conv_for(unit),
+        call_conv: cc,
         features: x86_features_for(opts.target_cpu),
         certified_max_frame: plan.max_frame_bytes.*,
     }
@@ -203,7 +202,7 @@ fn compile_flow_to_allocated_mach(
         },
     }
 
-    let reg_target = if calling_conv_for(unit) == .sysv64 {
+    let reg_target = if cc == .sysv64 {
         RegTargetConfig.x86_64_sysv()
     } else {
         RegTargetConfig.x86_64_flurry_fast()
@@ -251,7 +250,7 @@ fn compile_flow_to_allocated_mach(
 
     -- Both allocators return materialized operands. The hybrid allocator
     -- verifies its final solution internally, including any Unison edits.
-    let uarch = microarch_for(opts.target_cpu);
+    let uarch = microarch_for_target(opts.target, opts.target_cpu);
     let verify_ra = timings.verify_ra_enabled();
     let ra_mode = plan.joint_ra_sched.*.unwrap_or(.auto_select);
     if ra_mode == .ssa_chordal {
@@ -359,7 +358,30 @@ fn needs_baseline_vector_emitter(flow: *FlowGraph, isa: luna_target_x86_64.IsaFe
     false
 }
 
-fn emit_user(
+fn compile_leaf_tpde_x86(
+    unit: *IirUnit,
+    flow: *FlowGraph,
+    atom_key: CguAtomKey,
+    plan: *AugmentPlan,
+    opts: SessionOptions,
+) -> ?CguProduct {
+    let x86_feats = x86_features_for(opts.target_cpu);
+    let tcfg = TpdeConfig {
+        key: atom_key,
+        hydrate_group: plan.hydrate_group.*,
+        call_conv: x86_calling_conv_for(unit),
+        certified_max_frame: plan.max_frame_bytes.*,
+        interface_hash: unit.abi_sig_hash.*,
+        is_address_taken: false,
+        features: x86_feats,
+    }
+    let out = compile_flow_tpde(flow, tcfg)! {
+        _ => return null,
+    }
+    out.product
+}
+
+fn emit_user_x86(
     fc: ?*Fcu,
     u: *IirUnit,
     item: *LoweredFlowUnit,
@@ -368,6 +390,7 @@ fn emit_user(
     x86_feats: luna_target_x86_64.IsaFeatureMask,
 ) -> !DriverErr Emission {
     let decl = u.key.decl.*;
+    let cc = x86_calling_conv_for(u);
     -- Preserve explicit linkage and nonordinary entry points before
     -- lowering them to the same ELF symbol class as internal functions.
     let link = u.link_attrs.*;
@@ -378,7 +401,7 @@ fn emit_user(
         let tcfg = TpdeConfig {
             key: item.atom_key.*,
             hydrate_group: item.plan.hydrate_group.*,
-            call_conv: calling_conv_for(u),
+            call_conv: cc,
             certified_max_frame: item.plan.max_frame_bytes.*,
             interface_hash: u.abi_sig_hash.*,
             is_address_taken: pinned,
@@ -397,8 +420,8 @@ fn emit_user(
         }
     }
 
-    let mfunc = compile_flow_to_allocated_mach(u, item.flow, item.plan, opts, .fc = fc)!;
-    let reg_target = if calling_conv_for(u) == .sysv64 {
+    let mfunc = compile_flow_to_allocated_mach_x86(u, item.flow, item.plan, opts, .fc = fc)!;
+    let reg_target = if cc == .sysv64 {
         RegTargetConfig.x86_64_sysv()
     } else {
         RegTargetConfig.x86_64_flurry_fast()
@@ -445,7 +468,7 @@ unsafe impl Send for EmitJob {}
 impl Task for EmitJob {
     fn run(self, worker: usize) -> Control {
         let features = x86_features_for(self.opts.target_cpu);
-        let result = emit_user(null, self.unit, self.item, self.backend, self.opts, features)! {
+        let result = emit_user_x86(null, self.unit, self.item, self.backend, self.opts, features)! {
             _ => return Control.proceed,
         }
         self.output.* = result;
@@ -573,7 +596,7 @@ fn compile_x86_synth_unit(
             _ => return error codegen.failure(fc, decl, "synth apply_order", sname),
         }
     }
-    let uarch = microarch_for(opts.target_cpu);
+    let uarch = microarch_for_target(opts.target, opts.target_cpu);
     let verify_ra = timings.verify_ra_enabled();
     let _hyb = allocate_hybrid_3tier(
         mfunc.ref,
@@ -673,7 +696,7 @@ where
         let raw = if session.emissions[i].take() is emitted? do {
             emitted
         } else {
-            emit_user(fc, u, item, backend, opts, x86_feats)!
+            emit_user_x86(fc, u, item, backend, opts, x86_feats)!
         }
         var prod = raw.product;
         finalize_user_product_pre_seal(
@@ -687,6 +710,7 @@ where
             extern_c.ref,
             .compact_imports = backend != .tpde,
             .cold_hint = item.inline_hint.* == .cold or u.link_attrs.is_cold.* or u.link_attrs.call_conv.* == .cold_cc,
+            .target = opts.target,
         )!;
         user_metas.push(build_compiled_user_meta(
             item, u.key.decl.*, raw.frame_bytes, raw.code_bytes, prod.header.wire.cgu_digest,
@@ -709,7 +733,7 @@ where
     }
 
     -- 2. Emit deduplicated `.rodata` `AtomKind.data_unit` CGUs for string literals & constants.
-    var ro_vec = session.rodata.emit_products(fc, DomainId.HOST_NATIVE)!;
+    var ro_vec = session.rodata.emit_products(fc, DomainId.HOST_NATIVE, .target = opts.target)!;
     ro_vec.reverse();
     while ro_vec.pop() is rp? do {
         products.push(rp);
@@ -720,12 +744,12 @@ where
     -- 3. Demand-pull strictly required `flurry_rt` atomic CGUs.
     let t_rt = timings.mark_opt(prof);
     var pulled_rt =
-        pull_required_rt_cgus(
+        pull_rt_cgus_for_target(
             fc,
             products.ref,
             entry_sym,
             atom_set.uses_capturing_continuations() or session.uses_capturing_rt.*,
-            x86_feats.avx2,
+            opts,
         )!;
     for si in 0usize..synth_rt.len() {
         pulled_rt.push(synth_rt.get(si).unwrap());

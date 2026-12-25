@@ -237,6 +237,7 @@ where
     }
 
     HotpatchState {
+        arch: link_cfg.arch,
         plt_base_vaddr: plan.elf_layout.text_vaddr,
         plt_base_file_off: plan.elf_layout.text_file_off,
         entries: entries,
@@ -415,11 +416,13 @@ where
             if opts.hydrate_mem_budget > 0u64 { HydrateMode.streaming } else { HydrateMode.parallel },
         m => m,
     }
-    let link_cfg = if backend == .tpde or eff_mode == .hotpatch {
+    let elf_arch = target_backend.elf_arch_or_default(opts.target);
+    let link_cfg = (if backend == .tpde or eff_mode == .hotpatch {
         LinkConfig.default_debug()
     } else {
         LinkConfig.default_exec()
-    }
+    })
+        .with_arch(elf_arch);
 
     if eff_mode == .streaming {
         return hydrate_streaming_elf64(fc, products, link_cfg, opts, output_path);

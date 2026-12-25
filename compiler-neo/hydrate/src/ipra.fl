@@ -3,6 +3,7 @@
     (IPRA) over 24B/fn `IpraFnSummary` using iterative Tarjan SCC and reverse-topological
     clobber propagation, enforcing the hard monotonic `CertifiedBound` gate.
 -}
+use elf64_emit.ElfArch;
 use errors.HydrateErr;
 use graph_kit.Graph;
 use luna_pipeline.{
@@ -28,6 +29,13 @@ pub const SYSV_CALLER_SAVED_KMASK: u8 = 0xFFu8;
 pub const AAPCS64_CALLER_SAVED_GPR_MASK: u32 = 0x4007_FFFFu32;
 pub const AAPCS64_CALLER_SAVED_VEC_MASK: u32 = 0xFFFF_FFFFu32;
 pub const AAPCS64_CALLER_SAVED_SCALAR_FP_MASK: u32 = 0xFFFF_00FFu32;
+
+pub pure fn conservative_caller_saved_masks(arch: ElfArch) -> Tuple<u32, u32, u8> {
+    arch match {
+        .x86_64 => (SYSV_CALLER_SAVED_GPR_MASK, SYSV_CALLER_SAVED_VEC_MASK, SYSV_CALLER_SAVED_KMASK),
+        .aarch64 => (AAPCS64_CALLER_SAVED_GPR_MASK, AAPCS64_CALLER_SAVED_VEC_MASK, 0u8),
+    }
+}
 
 pub struct CallGraphCsr {
     pub fn_count: usize,
@@ -196,7 +204,9 @@ pub struct IpraResult {
 
 fn normalize_initial_ipra_summaries(
     initial: Slice<IpraFnSummary>,
+    arch: ElfArch,
 ) -> ![AllocErr, HydrateErr] Vec<IpraFnSummary> {
+    let (cons_gpr, cons_vec, cons_k) = conservative_caller_saved_masks(arch);
     let n = initial.len();
     var out = Vec<IpraFnSummary>.try_with_capacity(n)!;
     for i in 0usize..n {
@@ -207,12 +217,9 @@ fn normalize_initial_ipra_summaries(
             builtin.math.bit_and(s.abi_flags, IPRA_FLAG_INDIRECT_CALL) != 0u8
                 or builtin.math.bit_and(s.abi_flags, IPRA_FLAG_EXTERN_C) != 0u8;
         if is_conservative {
-            normalized.gpr_clobber_mask =
-                builtin.math.bit_or(normalized.gpr_clobber_mask, SYSV_CALLER_SAVED_GPR_MASK);
-            normalized.vec_clobber_mask =
-                builtin.math.bit_or(normalized.vec_clobber_mask, SYSV_CALLER_SAVED_VEC_MASK);
-            normalized.kmask_clobber =
-                builtin.math.bit_or(normalized.kmask_clobber, SYSV_CALLER_SAVED_KMASK);
+            normalized.gpr_clobber_mask = builtin.math.bit_or(normalized.gpr_clobber_mask, cons_gpr);
+            normalized.vec_clobber_mask = builtin.math.bit_or(normalized.vec_clobber_mask, cons_vec);
+            normalized.kmask_clobber = builtin.math.bit_or(normalized.kmask_clobber, cons_k);
         }
         out.try_push(normalized)!;
     }
@@ -264,7 +271,9 @@ fn apply_ipra_patch_points(
     graph: *CallGraphCsr,
     patch_points: Slice<PatchPointEntry>,
     patch_fn_owners: Slice<u32>,
+    arch: ElfArch,
 ) -> ![AllocErr, HydrateErr] Tuple<u64, Vec<AppliedIpraPatch>> {
+    let (cons_gpr, cons_vec, _) = conservative_caller_saved_masks(arch);
     let n = out.len();
     var saved_total: u64 = 0u64;
     var applied_patches = Vec<AppliedIpraPatch>.new();
@@ -290,8 +299,8 @@ fn apply_ipra_patch_points(
         let is_conservative =
             builtin.math.bit_and(cur.abi_flags, IPRA_FLAG_INDIRECT_CALL) != 0u8
                 or builtin.math.bit_and(cur.abi_flags, IPRA_FLAG_EXTERN_C) != 0u8;
-        var callees_gpr: u32 = if is_conservative { SYSV_CALLER_SAVED_GPR_MASK } else { 0u32 }
-        var callees_vec: u32 = if is_conservative { SYSV_CALLER_SAVED_VEC_MASK } else { 0u32 }
+        var callees_gpr: u32 = if is_conservative { cons_gpr } else { 0u32 }
+        var callees_vec: u32 = if is_conservative { cons_vec } else { 0u32 }
         let (es, ee) = graph.callees_range(f);
         for e in es..ee {
             let callee = graph.edges.get(e).unwrap().as(usize);
@@ -347,13 +356,14 @@ pub fn run_bottom_up_ipra(
     graph: *CallGraphCsr,
     patch_points: Slice<PatchPointEntry>,
     patch_fn_owners: Slice<u32>,
+    .arch: ElfArch = ElfArch.x86_64,
 ) -> ![AllocErr, HydrateErr] IpraResult {
-    var out = normalize_initial_ipra_summaries(initial)!;
+    var out = normalize_initial_ipra_summaries(initial, arch)!;
     let sccs = compute_tarjan_scc(graph)!;
     let scc_count = sccs.scc_count();
     propagate_scc_clobbers(out.ref, graph, sccs.ref);
     let (saved_total, applied_patches) =
-        apply_ipra_patch_points(out.ref, graph, patch_points, patch_fn_owners)!;
+        apply_ipra_patch_points(out.ref, graph, patch_points, patch_fn_owners, arch)!;
 
     IpraResult {
         summaries: out,

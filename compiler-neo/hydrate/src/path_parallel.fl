@@ -6,8 +6,14 @@
     `link_plan_reloc` verbatim to mathematically guarantee bit-for-bit identity!
 -}
 use elf64_emit.{
+    AARCH64_VENEER_BYTES,
+    AArch64VeneerEntry,
     Elf64ImageLayout,
+    R_AARCH64_CALL26,
+    R_AARCH64_JUMP26,
+    aarch64_branch26_in_range,
     alloc_zeroed_bytes,
+    compact_reloc_kind,
     stamp_build_id,
     write_build_id_bytes,
     write_elf64_dynamic_sections,
@@ -15,7 +21,7 @@ use elf64_emit.{
 }
 use errors.{HydrateErr, elf_to_hydrate, product_to_hydrate}
 use link_plan_collect.{collect_link_graph, find_unresolved_symbols_in_headers}
-use link_plan_layout.layout_collected_link_graph;
+use link_plan_layout.{AArch64VeneerSite, layout_collected_link_graph}
 use luna_base.{Digest256, StringPool, SymId}
 use luna_pipeline.{CguAtomKey, CguProduct, CguProductHeader, CompactReloc, FLPROD_FLAG_HAS_TLS_CFFI}
 use native_icf.fold_native_functions;
@@ -26,11 +32,15 @@ use std.prelude.*;
 use std.sync.Send;
 
 pub use link_plan_collect.{LinkConfig, find_unresolved_symbols_in_headers}
-pub use link_plan_layout.{GlobalLinkPlan, PlacedSection}
+pub use link_plan_layout.{AArch64VeneerSite, GlobalLinkPlan, PlacedSection}
 pub use link_plan_reloc.{
     emit_cgu_sections_and_relocs,
+    fill_aarch64_canonical_nops,
+    fill_canonical_nops,
     fill_x86_64_canonical_nops,
     relocate_section_slice_in_place,
+    write_aarch64_veneers,
+    write_aarch64_veneers_to_fd,
     write_got_entries,
 }
 
@@ -71,6 +81,132 @@ pub fn compute_global_link_plan(
     layout_collected_link_graph(headers, strings, config, collected)!
 }
 
+fn resolve_aarch64_branch_target(
+    plan: *GlobalLinkPlan,
+    cgu_idx: usize,
+    rel: CompactReloc,
+) -> ?u64 {
+    let sec_base = plan.cgu_sec_base.get(cgu_idx).unwrap();
+    let imp_ids = plan.cgu_import_sym_ids.get_ref(cgu_idx)?;
+    let base_va = rel.target match {
+        .local { index } => {
+            let tgt_gidx = sec_base + index.as(usize);
+            if tgt_gidx < plan.placed_sections.len() {
+                plan.placed_sections.get(tgt_gidx).unwrap().vaddr
+            } else {
+                return null;
+            }
+        },
+        .imported { index } => {
+            let imp_idx = index.as(usize);
+            return null while imp_idx >= imp_ids.len();
+            let gid = imp_ids.get(imp_idx).unwrap();
+            let sym_va = plan.sym_vaddrs.get(gid.index()).unwrap();
+            let plt_va = plan.sym_plt_vaddrs.get(gid.index()).unwrap();
+            if plt_va != 0u64 { plt_va } else { sym_va }
+        },
+    }
+    let res = (base_va.as(i64) +% rel.addend.as(i64))'bitvec.as(u64);
+    res
+}
+
+fn find_out_of_range_aarch64_calls(
+    plan: *GlobalLinkPlan,
+    products: Slice<*CguProduct>,
+    order: Slice<usize>,
+) -> !AllocErr Tuple<?usize, usize> {
+    var first_caller_gsec: ?usize = null;
+    var unique_targets = Vec<u64>.new();
+    for sorted_i in 0usize..order.len() {
+        let prod = products[order[sorted_i].*].*;
+        let .native_sections { sections: _, relocs, debug_bytes: _ } = prod.payload else { continue; }
+        let sec_base = plan.cgu_sec_base.get(sorted_i).unwrap();
+        for ri in 0usize..relocs.len() {
+            let rel = relocs.get(ri).unwrap();
+            let rkind = compact_reloc_kind(rel);
+            continue while rkind != R_AARCH64_CALL26 and rkind != R_AARCH64_JUMP26;
+            let gidx = sec_base + rel.section_idx.as(usize);
+            continue while gidx >= plan.placed_sections.len();
+            let p = plan.placed_sections.get(gidx).unwrap();
+            continue while not p.alive or p.leader_sec.index() != gidx;
+            let tgt_va? = resolve_aarch64_branch_target(plan, sorted_i, rel) else { continue; }
+            let place_va = p.vaddr + rel.offset.as(u64);
+            continue while aarch64_branch26_in_range(place_va, tgt_va);
+            if first_caller_gsec.is_none() {
+                first_caller_gsec = gidx;
+            }
+            var seen = false;
+            for ui in 0usize..unique_targets.len() {
+                if unique_targets.get(ui).unwrap() == tgt_va {
+                    seen = true;
+                    break;
+                }
+            }
+            if not seen {
+                unique_targets.try_push(tgt_va)!;
+            }
+        }
+    }
+    (first_caller_gsec, unique_targets.len())
+}
+
+fn populate_aarch64_veneers(
+    plan: *GlobalLinkPlan,
+    products: Slice<*CguProduct>,
+    order: Slice<usize>,
+) -> ![AllocErr, HydrateErr] void {
+    var next_off: u64 = 0u64;
+    for sorted_i in 0usize..order.len() {
+        let prod = products[order[sorted_i].*].*;
+        let .native_sections { sections: _, relocs, debug_bytes: _ } = prod.payload else { continue; }
+        let sec_base = plan.cgu_sec_base.get(sorted_i).unwrap();
+        for ri in 0usize..relocs.len() {
+            let rel = relocs.get(ri).unwrap();
+            let rkind = compact_reloc_kind(rel);
+            continue while rkind != R_AARCH64_CALL26 and rkind != R_AARCH64_JUMP26;
+            let gidx = sec_base + rel.section_idx.as(usize);
+            continue while gidx >= plan.placed_sections.len();
+            let p = plan.placed_sections.get(gidx).unwrap();
+            continue while not p.alive or p.leader_sec.index() != gidx;
+            let tgt_va? = resolve_aarch64_branch_target(plan, sorted_i, rel) else { continue; }
+            let place_va = p.vaddr + rel.offset.as(u64);
+            continue while aarch64_branch26_in_range(place_va, tgt_va);
+
+            var existing: ?u64 = null;
+            for vi in 0usize..plan.veneers.len() {
+                let ve = plan.veneers.get(vi).unwrap();
+                if ve.target_vaddr == tgt_va {
+                    existing = ve.veneer_vaddr;
+                    break;
+                }
+            }
+            let veneer_va = if existing is found? do {
+                found
+            } else {
+                return error HydrateErr.RelocationOverflow while next_off + AARCH64_VENEER_BYTES
+                    > plan.veneer_slab_bytes.*;
+                let va = plan.veneer_slab_vaddr.* + next_off;
+                let fo = plan.veneer_slab_file_off.* + next_off;
+                next_off += AARCH64_VENEER_BYTES;
+                plan
+                    .veneers
+                    .try_push(AArch64VeneerEntry { target_vaddr: tgt_va, veneer_vaddr: va, veneer_file_off: fo })!;
+                va
+            }
+            plan
+                .veneer_sites
+                .try_push(
+                    AArch64VeneerSite {
+                        cgu_idx: sorted_i,
+                        section_idx: rel.section_idx,
+                        offset: rel.offset,
+                        veneer_vaddr: veneer_va,
+                    },
+                )!;
+        }
+    }
+}
+
 -- Direct products can use the actual relocation stream in addition
 -- to the shared header-only plan. Encoded and sharded products retain
 -- the zero-payload planner.
@@ -85,16 +221,34 @@ fn plan_direct_products(
     for i in 0usize..order.len() {
         headers.try_push(products[order[i].*].*.header)!;
     }
-    if not native_icf or not config.enable_icf or config.fast_debug_link {
-        return compute_global_link_plan(headers.as_slice(), strings, config)!;
+    var plan = if not native_icf or not config.enable_icf or config.fast_debug_link or config.arch != .x86_64 {
+        compute_global_link_plan(headers.as_slice(), strings, config)!
+    } else {
+        var no_fold = config;
+        no_fold.enable_icf = false;
+        var graph = collect_link_graph(headers.as_slice(), strings, no_fold)!;
+        if not config.is_pie and not config.emit_got_for_globals {
+            fold_native_functions(graph.ref, products, order)!;
+        }
+        layout_collected_link_graph(headers.as_slice(), strings, config, graph)!
     }
-    var no_fold = config;
-    no_fold.enable_icf = false;
-    var graph = collect_link_graph(headers.as_slice(), strings, no_fold)!;
-    if not config.is_pie and not config.emit_got_for_globals {
-        fold_native_functions(graph.ref, products, order)!;
+    if config.arch == .aarch64 {
+        let (first_caller, needed) = find_out_of_range_aarch64_calls(plan.ref, products, order)!;
+        if needed > 0usize {
+            let collected2 = collect_link_graph(headers.as_slice(), strings, config)!;
+            plan =
+                layout_collected_link_graph(
+                    headers.as_slice(),
+                    strings,
+                    config,
+                    collected2,
+                    .veneer_after_sec = first_caller,
+                    .veneer_slot_count = needed,
+                )!;
+            populate_aarch64_veneers(plan.ref, products, order)!;
+        }
     }
-    layout_collected_link_graph(headers.as_slice(), strings, config, graph)!
+    plan
 }
 
 pub fn find_unresolved_symbols_in_products(
@@ -144,6 +298,7 @@ where
 {
     let entry_copy = String.try_from_str(config.entry_symbol)!;
     let owned_cfg = LinkConfig {
+        arch: config.arch,
         base_vaddr: config.base_vaddr,
         entry_symbol: entry_copy.as_str(),
         is_pie: config.is_pie,
@@ -178,6 +333,7 @@ where
         .use(elf_to_hydrate)!;
     write_elf64_dynamic_sections(image.as_slice(), plan.elf_layout, plan.dyn_data.ref).use(elf_to_hydrate)!;
     write_got_entries(image.as_slice(), plan.ref)!;
+    write_aarch64_veneers(image.as_slice(), plan.ref)!;
 
     write_products(products, order.as_slice(), image.as_slice(), plan.ref, jobs)!;
     let build_id = if plan.fast_debug_build_id is fast_id? do {
@@ -210,6 +366,7 @@ where
     outcomes strings.intern_io_outcomes() and read(flprod_buffers, config'reach),
 {
     let entry_copy = String.try_from_str(config.entry_symbol)!;
+    let link_arch = config.arch;
     let base_vaddr = config.base_vaddr;
     let is_pie = config.is_pie;
     let enable_gc = config.enable_gc;
@@ -232,6 +389,7 @@ where
         prod_ptrs.try_push(products.get_ref(i).unwrap())!;
     }
     let owned_cfg = LinkConfig {
+        arch: link_arch,
         base_vaddr: base_vaddr,
         entry_symbol: entry_copy.as_str(),
         is_pie: is_pie,

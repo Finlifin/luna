@@ -6,7 +6,7 @@
       3. Zero-payload 1-WL Safe ICF
       4. Bottom-up IPRA with hard `CertifiedBound` monotonic gate
 -}
-use elf64_emit.{DEFAULT_BASE_VADDR, verify_zero_flurry_tls}
+use elf64_emit.{DEFAULT_BASE_VADDR, ElfArch, verify_zero_flurry_tls_for_arch}
 use errors.HydrateErr;
 use gc_icf.{GcSecNode, IcfSectionInput, run_gc_sections, run_safe_icf}
 use ids.{GlobalSecId, GlobalSymId, InputCguId}
@@ -26,6 +26,7 @@ use std.prelude.*;
 use symtab.{GlobalSymbolTable, RANK_STRONG, RANK_UNDEF, RANK_WEAK, SymbolDefRecord, hash_sym_name}
 
 pub struct LinkConfig {
+    pub arch: ElfArch = ElfArch.x86_64,
     pub base_vaddr: u64 = DEFAULT_BASE_VADDR,
     pub entry_symbol: str = "_start",
     pub is_pie: bool = false,
@@ -43,6 +44,7 @@ derive Clone, Copy, Eq, Debug for LinkConfig;
 impl LinkConfig {
     pub pure fn default_exec() -> Self {
         Self {
+            arch: ElfArch.x86_64,
             base_vaddr: DEFAULT_BASE_VADDR,
             entry_symbol: "_start",
             is_pie: false,
@@ -58,6 +60,7 @@ impl LinkConfig {
 
     pub pure fn default_debug() -> Self {
         Self {
+            arch: ElfArch.x86_64,
             base_vaddr: DEFAULT_BASE_VADDR,
             entry_symbol: "_start",
             is_pie: false,
@@ -69,6 +72,12 @@ impl LinkConfig {
             fast_debug_link: true,
             allow_dynamic_extern_c: true,
         }
+    }
+
+    pub pure fn with_arch(self, arch: ElfArch) -> &self Self {
+        var next = self;
+        next.arch = arch;
+        next
     }
 
     pub pure fn with_fast_debug_link(self) -> &self Self {
@@ -130,7 +139,7 @@ fn register_global_symbols(
         let is_flurry = builtin.math.bit_and(wire.flags, FLPROD_FLAG_HAS_TLS_CFFI) == 0u32;
         for s in 0usize..h.section_names.len() {
             let sname = strings.get(h.section_names.get(s).unwrap()).unwrap_or("");
-            verify_zero_flurry_tls(is_flurry, sname, 0u8)!;
+            verify_zero_flurry_tls_for_arch(config.arch, is_flurry, sname, 0u32)!;
         }
     }
 
@@ -294,6 +303,7 @@ fn run_ipra_stage(
     symtab: *GlobalSymbolTable,
     cgu_import_sym_ids: *Vec<Vec<GlobalSymId>>,
     run_ipra: bool,
+    arch: ElfArch,
 ) -> ![AllocErr, HydrateErr] Tuple<u64, Vec<AppliedIpraPatch>> {
     let cgu_count = headers.len();
     if not run_ipra or cgu_count == 0usize {
@@ -345,7 +355,13 @@ fn run_ipra_stage(
     }
     let cg = CallGraphCsr.from_edge_pairs(cgu_count, call_pairs.as_slice())!;
     let ipra_res =
-        run_bottom_up_ipra(ipra_in.as_slice(), cg.ref, all_patches.as_slice(), patch_owners.as_slice())!;
+        run_bottom_up_ipra(
+            ipra_in.as_slice(),
+            cg.ref,
+            all_patches.as_slice(),
+            patch_owners.as_slice(),
+            .arch = arch,
+        )!;
     (ipra_res.total_frame_bytes_saved, ipra_res.applied_patches)
 }
 
@@ -464,7 +480,7 @@ pub fn collect_link_graph(
     }
 
     let (ipra_saved_bytes, applied_ipra_patches) =
-        run_ipra_stage(headers, reg.symtab.ref, reg.cgu_import_sym_ids.ref, run_ipra)!;
+        run_ipra_stage(headers, reg.symtab.ref, reg.cgu_import_sym_ids.ref, run_ipra, config.arch)!;
 
     CollectedLinkGraph {
         cgu_sec_base: reg.cgu_sec_base,

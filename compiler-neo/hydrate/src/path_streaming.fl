@@ -17,10 +17,11 @@ use dwarf_stream.{DwarfStreamConfig, DwarfStreamStats, stream_dwarf_regions}
 use elf64_emit.{
     Elf64ImageLayout,
     alloc_zeroed_bytes,
+    compact_reloc_kind,
     compute_and_stamp_build_id_on_fd,
     pwrite_all_at,
     stamp_build_id,
-    verify_zero_flurry_tls,
+    verify_zero_flurry_tls_for_arch,
     write_build_id_bytes,
     write_build_id_on_fd,
     write_elf64_dynamic_sections,
@@ -41,6 +42,8 @@ use path_parallel.{
     plan_direct_products,
     relocate_section_slice_in_place,
     sort_indices_by_cgu_key,
+    write_aarch64_veneers,
+    write_aarch64_veneers_to_fd,
     write_got_entries,
 }
 use product_format.{
@@ -226,6 +229,7 @@ where
     outcomes strings.intern_outcomes() and read(flprod_sources, flprod_sources'reach, cfg'reach),
 {
     let entry_copy = String.try_from_str(cfg.link.entry_symbol)!;
+    let link_arch = cfg.link.arch;
     let link_base_vaddr = cfg.link.base_vaddr;
     let link_is_pie = cfg.link.is_pie;
     let link_enable_gc = cfg.link.enable_gc;
@@ -266,6 +270,7 @@ where
     }
 
     let owned_link = LinkConfig {
+        arch: link_arch,
         base_vaddr: link_base_vaddr,
         entry_symbol: entry_copy.as_str(),
         is_pie: link_is_pie,
@@ -294,6 +299,7 @@ where
         .use(elf_to_hydrate)!;
     write_elf64_dynamic_sections(image.as_slice(), plan.elf_layout, plan.dyn_data.ref).use(elf_to_hydrate)!;
     write_got_entries(image.as_slice(), plan.ref)!;
+    write_aarch64_veneers(image.as_slice(), plan.ref)!;
 
     let budget = StreamBudget.new(mem_budget_bytes);
     let chunk_cap = max_chunk_bytes.min(mem_budget_bytes);
@@ -522,7 +528,7 @@ where
         }
     }
     for i in 0usize..relocs.len() {
-        verify_zero_flurry_tls(flurry, "", relocs.get(i).unwrap().kind)!;
+        verify_zero_flurry_tls_for_arch(plan.arch.*, flurry, "", compact_reloc_kind(relocs.get(i).unwrap()))!;
     }
 }
 
@@ -541,6 +547,7 @@ where
 {
     let entry_copy = String.try_from_str(cfg.link.entry_symbol)!;
     let out_path_copy = String.try_from_str(out_path)!;
+    let link_arch = cfg.link.arch;
     let link_base_vaddr = cfg.link.base_vaddr;
     let link_is_pie = cfg.link.is_pie;
     let link_enable_gc = cfg.link.enable_gc;
@@ -581,6 +588,7 @@ where
 
     let order = sort_indices_by_cgu_key(keys.as_slice())!;
     let owned_link = LinkConfig {
+        arch: link_arch,
         base_vaddr: link_base_vaddr,
         entry_symbol: entry_copy.as_str(),
         is_pie: link_is_pie,
@@ -658,6 +666,11 @@ where
             let _ = linux.unlink_str(tmp_path.as_str());
             return error HydrateErr.IoFailed;
         }
+    }
+    if write_aarch64_veneers_to_fd(fd, plan.ref) is error he do {
+        let _ = unsafe { linux.close(fd) }
+        let _ = linux.unlink_str(tmp_path.as_str());
+        return error he;
     }
 
     let budget = StreamBudget.new(mem_budget_bytes);
@@ -767,10 +780,11 @@ where
                     if window_err.is_none() {
                         for ri in 0usize..r1.relocs.len() {
                             if
-                                verify_zero_flurry_tls(
+                                verify_zero_flurry_tls_for_arch(
+                                    plan.arch,
                                     is_flurry,
                                     "",
-                                    r1.relocs.get(ri).unwrap().kind,
+                                    compact_reloc_kind(r1.relocs.get(ri).unwrap()),
                                 ) is error he do
                             {
                                 window_err = he;
@@ -961,7 +975,12 @@ where
         pwrite_all_at(out_fd, p.file_off, sec_slice).use(elf_to_hydrate)!;
     }
     for ri in 0usize..r1.relocs.len() {
-        verify_zero_flurry_tls(is_flurry, "", r1.relocs.get(ri).unwrap().kind)!;
+        verify_zero_flurry_tls_for_arch(
+            plan.arch.*,
+            is_flurry,
+            "",
+            compact_reloc_kind(r1.relocs.get(ri).unwrap()),
+        )!;
     }
 }
 
@@ -988,6 +1007,7 @@ where
 {
     let entry_copy = String.try_from_str(cfg.link.entry_symbol)!;
     let out_path_copy = String.try_from_str(out_path)!;
+    let link_arch = cfg.link.arch;
     let link_base_vaddr = cfg.link.base_vaddr;
     let link_is_pie = cfg.link.is_pie;
     let link_enable_gc = cfg.link.enable_gc;
@@ -1076,6 +1096,7 @@ where
     }
 
     let owned_link = LinkConfig {
+        arch: link_arch,
         base_vaddr: link_base_vaddr,
         entry_symbol: entry_copy.as_str(),
         is_pie: link_is_pie,
@@ -1142,6 +1163,11 @@ where
             let _ = linux.unlink_str(tmp_path.as_str());
             return error HydrateErr.IoFailed;
         }
+    }
+    if write_aarch64_veneers_to_fd(out_fd, plan.ref) is error he do {
+        let _ = unsafe { linux.close(out_fd) }
+        let _ = linux.unlink_str(tmp_path.as_str());
+        return error he;
     }
 
     let budget = StreamBudget.new(mem_budget_bytes);

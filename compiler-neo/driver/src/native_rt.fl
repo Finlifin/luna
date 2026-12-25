@@ -59,9 +59,9 @@ use flurry_rt.{
     flurry_syscall5_x86_64_bytes,
     flurry_syscall6_x86_64_bytes,
 }
-use luna_base.{DeclId, Digest128, DiskHandle, SymId, str_as_bytes}
+use luna_base.{DeclId, Digest128, DiskHandle, SymId, TargetSpec, str_as_bytes}
 use luna_fcu.Fcu;
-use luna_hydrate.{R_X86_64_PLT32, compute_canonical_section_hash}
+use luna_hydrate.{compute_canonical_section_hash, make_compact_reloc}
 use luna_iir.{EnvAbiKind, PhysicalCodegenKey}
 use luna_pipeline.{
     AtomKind,
@@ -95,7 +95,6 @@ use luna_pipeline.{
     compute_all_closure_stack_bounds,
     verify_product_contracts,
 }
-use luna_target_x86_64.compute_canonical_section_digest;
 use native_lower.LoweredCallFacts;
 use requests.DriverErr;
 use std.prelude.*;
@@ -231,17 +230,17 @@ test compact_native_imports_preserve_repeated_and_local_relocations {
             DiskHandle.imported_at(2u32).unwrap(),
             DiskHandle.imported_at(4u32).unwrap(),
         ];
+    let (rel_kind, rel_addend) = target_backend.start_call_reloc_spec(TargetSpec.host_x86_64_linux());
     for i in 0usize..targets.len() {
         relocs
             .push(
-                CompactReloc {
-                    section_idx: 0u32,
-                    kind: R_X86_64_PLT32,
-                    _pad0: 0u8,
-                    offset: (i * 4usize).as(u32),
-                    target: targets[i].*,
-                    addend: -4i32,
-                },
+                make_compact_reloc(
+                    0u32,
+                    rel_kind,
+                    (i * 4usize).as(u32),
+                    targets[i].*,
+                    rel_addend,
+                ),
             );
     }
     std.panic.assert(remap_native_relocations(relocs.ref, 4usize).is_none());
@@ -273,6 +272,7 @@ fn finalize_user_product_pre_seal(
     extern_c: *SymSet,
     .compact_imports: bool = false,
     .cold_hint: bool = false,
+    .target: TargetSpec = TargetSpec.host_x86_64_linux(),
 ) -> !DriverErr void
 where
     requires separated(fc, product),
@@ -314,12 +314,17 @@ where
                     -- The canonical digest includes the import handles.
                     for i in 0usize..slots.len() {
                         continue while slots.get(i).unwrap() == i.as(u32);
-                        let digest =
-                            compute_canonical_section_digest(
-                                sections[0usize].bytes.as_slice(),
-                                relocs.as_slice(),
-                            );
                         var toc = product.header.section_tocs.get(0usize).unwrap();
+                        let digest =
+                            target_backend
+                                .compute_section_digest_for_target(
+                                    target,
+                                    toc.kind,
+                                    toc.align_log2,
+                                    toc.icf_flags,
+                                    sections[0usize].bytes.as_slice(),
+                                    relocs.as_slice(),
+                                );
                         toc.canonical_content_hash = digest;
                         sections[0usize].toc.* = toc;
                         product.header.section_tocs.set(0usize, toc);
@@ -484,19 +489,23 @@ fn build_rt_code_cgu(
     }
 }
 
-fn build_rt_start_cgu(fc: *Fcu, entry_sym: SymId) -> !DriverErr CguProduct {
+fn build_rt_start_cgu(
+    fc: *Fcu,
+    entry_sym: SymId,
+    .target: TargetSpec = TargetSpec.host_x86_64_linux(),
+) -> !DriverErr CguProduct {
     let stub = flurry_start_stub_bytes();
+    let (call_rel_kind, call_rel_addend) = target_backend.start_call_reloc_spec(target);
     var relocs = Vec<CompactReloc>.new();
     relocs
         .push(
-            CompactReloc {
-                section_idx: 0u32,
-                kind: R_X86_64_PLT32,
-                _pad0: 0u8,
-                offset: START_STUB_CALL_RELOC_OFF,
-                target: DiskHandle.imported_at(0u32).unwrap(),
-                addend: -4i32,
-            },
+            make_compact_reloc(
+                0u32,
+                call_rel_kind,
+                START_STUB_CALL_RELOC_OFF,
+                DiskHandle.imported_at(0u32).unwrap(),
+                call_rel_addend,
+            ),
         );
     var imports = Vec<ImportedRef>.new();
     imports
@@ -1498,7 +1507,7 @@ where
     `ctx_seed`, `osdc_drop_noop`, `runtime_abort`, AVX2 vs baseline `mem_ops`, and zero-libm
     scalar trig helpers).
 -}
-fn pull_required_rt_cgus(
+fn pull_required_rt_cgus_x86_64(
     fc: *Fcu,
     products: *Vec<CguProduct>,
     entry_sym: ?SymId,
@@ -1513,7 +1522,7 @@ where
     if entry_sym is sym? do {
         let start_sym = intern_rt_sym(fc, "_start")!;
         if not rt_idx.has_exported(start_sym) {
-            let start_prod = build_rt_start_cgu(fc, sym)!;
+            let start_prod = build_rt_start_cgu(fc, sym, .target = TargetSpec.host_x86_64_linux())!;
             rt_idx.record_product(start_prod.ref);
             products.push(start_prod);
             pulled.push(PulledRtSummary { sym: start_sym, frame_bytes: rt_min_frame_for("_start") });
@@ -1524,6 +1533,19 @@ where
     pull_mem_ops_rt_cgus(fc, products, pulled.ref, rt_idx.ref, use_avx2)!;
     pull_math_rt_cgus(fc, products, pulled.ref, rt_idx.ref)!;
     pulled
+}
+
+fn pull_required_rt_cgus(
+    fc: *Fcu,
+    products: *Vec<CguProduct>,
+    entry_sym: ?SymId,
+    uses_capturing_continuations: bool,
+    use_avx2: bool,
+) -> !DriverErr Vec<PulledRtSummary>
+where
+    requires separated(fc, products),
+{
+    pull_required_rt_cgus_x86_64(fc, products, entry_sym, uses_capturing_continuations, use_avx2)
 }
 
 {-

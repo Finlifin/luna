@@ -16,10 +16,10 @@
     - Writable globals carry `SECTION_FLAG_WRITABLE` and NEVER `SECTION_FLAG_ICF_ELIGIBLE`.
     - Zero ELF TLS; directly consumed by `luna_hydrate` Path 1 / Path 2 / Path 3.
 -}
-use luna_base.{Blake3Hasher, DeclId, Digest128, Digest256, DiskHandle, SymId, str_as_bytes}
+use luna_base.{Blake3Hasher, DeclId, Digest128, Digest256, DiskHandle, SymId, TargetSpec, str_as_bytes}
 use luna_body_ir.{PatId, RawPatOp}
 use luna_fcu.Fcu;
-use luna_hydrate.{R_X86_64_64, compute_canonical_section_hash}
+use luna_hydrate.{compute_canonical_section_hash, make_compact_reloc}
 use luna_iir.{CodegenInfo, EnvAbiKind, IirInstId, IirInstView, IirUnit, PhysicalCodegenKey, RawIirOp}
 use luna_pipeline.{
     AtomKind,
@@ -928,12 +928,18 @@ impl RodataTable {
         col.table
     }
 
-    fn emit_products(*self, fc: *Fcu, domain: DomainId) -> !DriverErr Vec<CguProduct>
+    fn emit_products(
+        *self,
+        fc: *Fcu,
+        domain: DomainId,
+        .target: TargetSpec = TargetSpec.host_x86_64_linux(),
+    ) -> !DriverErr Vec<CguProduct>
     where
         requires separated(self, fc),
     {
         var products = Vec<CguProduct>.new();
         return products while self.entries.is_empty();
+        let abs64_reloc_kind = target_backend.data_abs64_reloc_kind(target);
         let rodata_sec_sym = fc.strings.intern(".rodata")! {
             _ => return error DriverErr.CompilationFailed,
         }
@@ -995,14 +1001,13 @@ impl RodataTable {
                 }
                 relocs
                     .push(
-                        CompactReloc {
-                            section_idx: 0u32,
-                            kind: R_X86_64_64,
-                            _pad0: 0u8,
-                            offset: dr.byte_off,
-                            target: DiskHandle.imported_at(idx).unwrap(),
-                            addend: 0i32,
-                        },
+                        make_compact_reloc(
+                            0u32,
+                            abs64_reloc_kind,
+                            dr.byte_off,
+                            DiskHandle.imported_at(idx).unwrap(),
+                            0i32,
+                        ),
                     );
             }
 

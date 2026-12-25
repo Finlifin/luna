@@ -47,15 +47,12 @@ use luna_pipeline.{
     run_compliance_gate,
 }
 use luna_pool.{PoolLayoutWorld, RuntimeEnvId, TermId, TypeId}
-use luna_target_x86_64.{CallingConv, TpdeConfig, compile_flow_tpde}
 use native_attrs.{
     HydrateGroupTable,
     domain_for_backend,
     intern_str,
-    pipeline_features_for,
     profile_for_options,
     resolve_item_attrs,
-    x86_features_for,
 }
 use native_inline.{
     MAX_INLINE_ROUNDS,
@@ -281,11 +278,10 @@ struct LoweredSession {
     rodata: RodataTable,
 }
 
-fn calling_conv_for(unit: *IirUnit) -> CallingConv {
+fn is_flurry_fast_call_conv(unit: *IirUnit) -> bool {
     unit.link_attrs.call_conv.* match {
-        .c_abi or .sysv64 => CallingConv.sysv64,
-        .cold_cc => CallingConv.cold_cc,
-        _ => CallingConv.flurry_fast,
+        .c_abi or .sysv64 or .cold_cc => false,
+        _ => true,
     }
 }
 
@@ -888,12 +884,9 @@ where
                 else => "host.native",
             },
         )!;
-    let layout_spec = when {
-        domain == DomainId.WASM_PLUGIN => TargetLayoutSpec.wasm32_plugin(domain_sym),
-        domain == DomainId.LLVM_ORACLE => TargetLayoutSpec.llvm_oracle_x86_64_linux(domain_sym),
-        else => TargetLayoutSpec.host_x86_64_linux(domain_sym),
-    }
-    let req_features = pipeline_features_for(backend, opts.target_cpu);
+    let layout_spec =
+        target_backend.layout_spec_for_target(opts.target, .domain = domain, .domain_sym = domain_sym);
+    let req_features = target_backend.features_for_target(backend, opts.target, opts.target_cpu);
     let flow_features = FlowIsaMask { bits: req_features.bits() }
     var groups = HydrateGroupTable.new();
 
@@ -988,7 +981,7 @@ where
                 and opts.opt_level >= 3u8
                 and not is_entry_or_test
                 and aug_hash == default_aug_hash
-                and calling_conv_for(u) == .flurry_fast
+                and is_flurry_fast_call_conv(u)
                 and effective_hint != .never
                 and effective_hint != .cold
         {
@@ -1015,7 +1008,7 @@ where
                 and opts.opt_level >= 3u8
                 and not is_entry_or_test
                 and aug_hash == default_aug_hash
-                and calling_conv_for(u) == .flurry_fast
+                and is_flurry_fast_call_conv(u)
                 and not u.link_attrs.is_weak.*
                 and not u.link_attrs.export_c.*
                 and not u.link_attrs.no_mangle.*
@@ -1610,8 +1603,10 @@ where
     var rodata = RodataTable.collect_from_units(fc, units.as_slice(), info.ref, layout_world.ref)!;
 
     let domain_sym = intern_str(fc, "host.native")!;
-    let layout_spec = TargetLayoutSpec.host_x86_64_linux(domain_sym);
-    let req_features = pipeline_features_for(.tpde, opts.target_cpu);
+    let layout_spec =
+        target_backend
+            .layout_spec_for_target(opts.target, .domain = DomainId.HOST_NATIVE, .domain_sym = domain_sym);
+    let req_features = target_backend.features_for_target(.tpde, opts.target, opts.target_cpu);
     var groups = HydrateGroupTable.new();
 
     let resolved_attrs = resolve_item_attrs(fc, u, bindings, .tpde, opts, groups.ref)!;
@@ -1668,20 +1663,9 @@ where
     pre_inline_clean_flow(low.graph.ref, profile, ptr_bytes)!;
     optimize_flow_midend(low.graph.ref, plan.ref, profile, req_features, ptr_bytes)!;
 
-    let x86_feats = x86_features_for(opts.target_cpu);
-    let tcfg = TpdeConfig {
-        key: atom_key,
-        hydrate_group: plan.hydrate_group,
-        call_conv: calling_conv_for(u),
-        certified_max_frame: plan.max_frame_bytes,
-        interface_hash: u.abi_sig_hash.*,
-        is_address_taken: false,
-        features: x86_feats,
+    var prod? = target_backend.compile_leaf_tpde_for_target(u, low.graph.ref, atom_key, plan.ref, opts) else {
+        return null;
     }
-    let out = compile_flow_tpde(low.graph.ref, tcfg)! {
-        _ => return null,
-    }
-    var prod = out.product;
 
     -- Any import without a concrete internal target is rejected below.
     let extern_c = SymSet.with_capacity(0usize);
@@ -1692,8 +1676,9 @@ where
         plan.align_section,
         plan.is_naked,
         low.import_syms.as_slice(),
-        x86_feats.to_u64(),
+        req_features.bits(),
         extern_c.ref,
+        .target = opts.target,
     )!;
 
     let pos_abi = native_hotpatch.compute_pos_indep_abi_hash(fc.pool, u);
@@ -2095,10 +2080,11 @@ where
 
     let t_flow = timings.mark_opt(prof);
     let domain_sym = intern_str(fc, "host.native")!;
-    let layout_spec = TargetLayoutSpec.host_x86_64_linux(domain_sym);
-    let req_features = pipeline_features_for(backend, opts.target_cpu);
-    let x86_feats = x86_features_for(opts.target_cpu);
-    let feat_superset = x86_feats.to_u64();
+    let layout_spec =
+        target_backend
+            .layout_spec_for_target(opts.target, .domain = DomainId.HOST_NATIVE, .domain_sym = domain_sym);
+    let req_features = target_backend.features_for_target(backend, opts.target, opts.target_cpu);
+    let feat_superset = req_features.bits();
     var groups = HydrateGroupTable.new();
     var effect_synth = EffectSynthContext.new();
     effect_synth.synth_serial = bundle.next_synth_serial.*;
@@ -2270,7 +2256,7 @@ where
     for i in 0usize..lowered.len() {
         let item = lowered[i];
         let u = dedup_units[item.unit_idx.*];
-        let raw = native_pipeline_codegen.emit_user(fc, u, item, backend, opts, x86_feats)!;
+        let raw = target_backend.emit_user_for_target(fc, u, item, backend, opts)!;
         if cached_dirty_idx.get(u.key.decl.*) is cidx? do {
             let cached = bundle.instances[cidx];
             if builtin.math.bit_and(cached.flags.*, codegen_cache.INC_INST_HAS_MAX_FRAME) != 0u8 {
@@ -2291,6 +2277,7 @@ where
             .cold_hint = item.inline_hint.* == .cold
                 or u.link_attrs.is_cold.*
                 or u.link_attrs.call_conv.* == .cold_cc,
+            .target = opts.target,
         )!;
         dirty_products.push(prod);
     }
@@ -2305,21 +2292,20 @@ where
     for si in 0usize..effect_synth.synth_units.len() {
         let su = effect_synth.synth_units[si];
         let (sprod, _srt) =
-            native_pipeline_codegen
-                .compile_x86_synth_unit(
+            target_backend
+                .compile_synth_unit_for_target(
                     fc,
                     su,
                     diag_decl,
                     backend,
                     opts,
-                    x86_feats,
                     feat_superset,
                     extern_c.ref,
                 )!;
         dirty_synth_products.push(sprod);
         dirty_synth_owners.push(su.owner_decl.*);
     }
-    let new_rodata = rodata.emit_products(fc, DomainId.HOST_NATIVE)!;
+    let new_rodata = rodata.emit_products(fc, DomainId.HOST_NATIVE, .target = opts.target)!;
     timings.add_codegen_user_us(prof, t_cg);
 
     IncrementalCompileOutput {

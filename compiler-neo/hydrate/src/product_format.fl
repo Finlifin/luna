@@ -18,6 +18,13 @@
         normalized relocation shape for zero-payload 1-WL Safe ICF.
 -}
 use binary_kit.Cursor;
+use elf64_emit.{
+    R_AARCH64_ABS64,
+    R_AARCH64_GLOB_DAT,
+    R_AARCH64_JUMP_SLOT,
+    R_AARCH64_RELATIVE,
+    compact_reloc_kind,
+}
 use errors.ProductErr;
 use luna_base.{
     Blake3Hasher,
@@ -311,12 +318,22 @@ pub fn compute_canonical_section_hash(
     h.write_bytes(meta.as_slice());
     h.write_u64(raw_bytes.len().as(u64));
 
-    -- Hash bytes while zeroing relocation holes (4B for PC32/PLT32/32/32S/GOT, 8B for R_X86_64_64)
+    -- Hash bytes while zeroing relocation holes (4B for PC32/PLT32/AArch64 insn relocs, 8B for 64-bit relocs)
     var pos: usize = 0usize;
     for r_idx in 0usize..relocs.len() {
         let rel = relocs[r_idx].*;
         let r_off = rel.offset.as(usize);
-        let hole_len: usize = if rel.kind == 1u8 or rel.kind == 6u8 or rel.kind == 7u8 or rel.kind == 8u8 {
+        let rkind = compact_reloc_kind(rel);
+        let hole_len: usize = if
+            rkind == 1u32
+                or rkind == 6u32
+                or rkind == 7u32
+                or rkind == 8u32
+                or rkind == R_AARCH64_ABS64
+                or rkind == R_AARCH64_GLOB_DAT
+                or rkind == R_AARCH64_JUMP_SLOT
+                or rkind == R_AARCH64_RELATIVE
+        {
             8usize
         } else {
             4usize
@@ -343,7 +360,7 @@ pub fn compute_canonical_section_hash(
     for r_idx in 0usize..relocs.len() {
         let rel = relocs[r_idx].*;
         h.write_u32(rel.offset);
-        h.write_u32(rel.kind.as(u32));
+        h.write_u32(compact_reloc_kind(rel));
         h.write_u32(rel.addend'bitvec.as(u32));
     }
     h.finish_256()

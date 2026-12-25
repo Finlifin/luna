@@ -9,10 +9,12 @@
 -}
 use binary_kit.Cursor;
 use errors.{ElfErr, HydrateErr}
-use luna_base.{Digest256, Sha256Hasher, str_as_bytes}
+use luna_base.{Digest256, DiskHandle, Sha256Hasher, str_as_bytes}
+use luna_pipeline.CompactReloc;
 use std.mem.AllocErr;
 use std.os.linux;
 use std.prelude.*;
+use std.sync.{Send, Sync}
 
 -- ELF64 constants
 pub const ELF_CLASS_64: u8 = 2u8;
@@ -22,6 +24,7 @@ pub const ET_REL: u16 = 1u16;
 pub const ET_EXEC: u16 = 2u16;
 pub const ET_DYN: u16 = 3u16;
 pub const EM_X86_64: u16 = 62u16;
+pub const EM_AARCH64: u16 = 183u16;
 
 pub const EHDR_SIZE: u16 = 64u16;
 pub const PHDR_SIZE: u16 = 56u16;
@@ -72,6 +75,7 @@ pub const DT_FLAGS: u64 = 30u64;
 pub const DF_BIND_NOW: u64 = 8u64;
 
 pub const LINUX_X86_64_DYNAMIC_INTERP: str = "/lib64/ld-linux-x86-64.so.2\0";
+pub const LINUX_AARCH64_DYNAMIC_INTERP: str = "/lib/ld-linux-aarch64.so.1\0";
 pub const LINUX_LIBC_SONAME: str = "libc.so.6";
 
 -- Section header flags
@@ -97,9 +101,197 @@ pub const R_X86_64_TPOFF32: u8 = 23u8;
 pub const R_X86_64_GOTPCRELX: u8 = 41u8;
 pub const R_X86_64_REX_GOTPCRELX: u8 = 42u8;
 
+-- AArch64 ELF64 Relocation Types (AAELF64)
+pub const R_AARCH64_NONE: u32 = 0u32;
+pub const R_AARCH64_ABS64: u32 = 257u32;
+pub const R_AARCH64_PREL32: u32 = 261u32;
+pub const R_AARCH64_ADR_PREL_LO21: u32 = 274u32;
+pub const R_AARCH64_ADR_PREL_PG_HI21: u32 = 275u32;
+pub const R_AARCH64_ADD_ABS_LO12_NC: u32 = 277u32;
+pub const R_AARCH64_LDST8_ABS_LO12_NC: u32 = 278u32;
+pub const R_AARCH64_TSTBR14: u32 = 279u32;
+pub const R_AARCH64_CONDBR19: u32 = 280u32;
+pub const R_AARCH64_JUMP26: u32 = 282u32;
+pub const R_AARCH64_CALL26: u32 = 283u32;
+pub const R_AARCH64_LDST16_ABS_LO12_NC: u32 = 284u32;
+pub const R_AARCH64_LDST32_ABS_LO12_NC: u32 = 285u32;
+pub const R_AARCH64_LDST64_ABS_LO12_NC: u32 = 286u32;
+pub const R_AARCH64_LDST128_ABS_LO12_NC: u32 = 299u32;
+pub const R_AARCH64_ADR_GOT_PAGE: u32 = 311u32;
+pub const R_AARCH64_LD64_GOT_LO12_NC: u32 = 312u32;
+pub const R_AARCH64_TLSIE_ADR_GOTTPREL_PAGE21: u32 = 541u32;
+pub const R_AARCH64_TLSIE_LD64_GOTTPREL_LO12_NC: u32 = 542u32;
+pub const R_AARCH64_TLSLE_ADD_TPREL_HI12: u32 = 549u32;
+pub const R_AARCH64_TLSLE_ADD_TPREL_LO12: u32 = 550u32;
+pub const R_AARCH64_TLSLE_ADD_TPREL_LO12_NC: u32 = 551u32;
+pub const R_AARCH64_GLOB_DAT: u32 = 1025u32;
+pub const R_AARCH64_JUMP_SLOT: u32 = 1026u32;
+pub const R_AARCH64_RELATIVE: u32 = 1027u32;
+
+pub const AARCH64_NOP_INSN: u32 = 0xD503_201Fu32;
+pub const AARCH64_BTI_C_INSN: u32 = 0xD503_245Fu32;
+pub const AARCH64_BRANCH26_MIN: i64 = -134_217_728i64; -- -128 MiB
+pub const AARCH64_BRANCH26_MAX: i64 = 134_217_724i64;  -- +128 MiB - 4
+pub const AARCH64_VENEER_BYTES: u64 = 16u64;
+
 pub const DEFAULT_BASE_VADDR: u64 = 0x0040_0000u64;
 pub const ELF_PAGE_SIZE: u64 = 4096u64;
+pub const ELF_MAX_PAGE_SIZE_AARCH64: u64 = 65536u64; -- 64 KiB PT_LOAD p_align for 4K/16K/64K Linux ARM64 kernels
 pub const BUILD_ID_CHUNK_BYTES: usize = 1048576usize; -- 1 MiB Merkle chunks
+
+pub enum ElfArch {
+    x86_64,
+    aarch64,
+}
+
+derive Clone, Copy, Eq, Debug for ElfArch;
+
+unsafe impl Send for ElfArch {}
+
+unsafe impl Sync for ElfArch {}
+
+impl ElfArch {
+    pub pure fn e_machine(self) -> u16 {
+        self match {
+            .x86_64 => EM_X86_64,
+            .aarch64 => EM_AARCH64,
+        }
+    }
+
+    pub pure fn from_e_machine(raw: u16) -> ?Self {
+        when {
+            raw == EM_X86_64 => ElfArch.x86_64,
+            raw == EM_AARCH64 => ElfArch.aarch64,
+            else => null,
+        }
+    }
+
+    pub pure fn max_page_size(self) -> u64 {
+        self match {
+            .x86_64 => ELF_PAGE_SIZE,
+            .aarch64 => ELF_MAX_PAGE_SIZE_AARCH64,
+        }
+    }
+
+    pub pure fn dynamic_interp(self) -> str {
+        self match {
+            .x86_64 => LINUX_X86_64_DYNAMIC_INTERP,
+            .aarch64 => LINUX_AARCH64_DYNAMIC_INTERP,
+        }
+    }
+
+    pub pure fn interp_path(self) -> str {
+        self match {
+            .x86_64 => "/lib64/ld-linux-x86-64.so.2",
+            .aarch64 => "/lib/ld-linux-aarch64.so.1",
+        }
+    }
+
+    pub pure fn glob_dat_reloc(self) -> u32 {
+        self match {
+            .x86_64 => R_X86_64_GLOB_DAT.as(u32),
+            .aarch64 => R_AARCH64_GLOB_DAT,
+        }
+    }
+
+    pub pure fn jump_slot_reloc(self) -> u32 {
+        self match {
+            .x86_64 => R_X86_64_JUMP_SLOT.as(u32),
+            .aarch64 => R_AARCH64_JUMP_SLOT,
+        }
+    }
+
+    pub pure fn relative_reloc(self) -> u32 {
+        self match {
+            .x86_64 => R_X86_64_RELATIVE.as(u32),
+            .aarch64 => R_AARCH64_RELATIVE,
+        }
+    }
+
+    pub pure fn plt_slot_bytes(self) -> u64 = 16u64;
+
+    pub pure fn hotpatch_plt_slot_bytes(self) -> u64 {
+        self match {
+            .x86_64 => 8u64,
+            .aarch64 => 16u64,
+        }
+    }
+
+    pub pure fn backend(self) -> ElfArchBackend = ElfArchBackend.for_arch(self);
+}
+
+pub struct ElfArchBackend {
+    pub arch: ElfArch,
+    pub e_machine: u16,
+    pub page_size: u64,
+    pub dynamic_interp: str,
+    pub glob_dat_reloc: u32,
+    pub jump_slot_reloc: u32,
+    pub relative_reloc: u32,
+    pub plt_slot_bytes: u64,
+    pub hotpatch_plt_slot_bytes: u64,
+}
+
+derive Clone, Copy, Eq, Debug for ElfArchBackend;
+
+unsafe impl Send for ElfArchBackend {}
+
+unsafe impl Sync for ElfArchBackend {}
+
+impl ElfArchBackend {
+    pub pure fn for_arch(arch: ElfArch) -> Self {
+        Self {
+            arch: arch,
+            e_machine: arch.e_machine(),
+            page_size: arch.max_page_size(),
+            dynamic_interp: arch.dynamic_interp(),
+            glob_dat_reloc: arch.glob_dat_reloc(),
+            jump_slot_reloc: arch.jump_slot_reloc(),
+            relative_reloc: arch.relative_reloc(),
+            plt_slot_bytes: arch.plt_slot_bytes(),
+            hotpatch_plt_slot_bytes: arch.hotpatch_plt_slot_bytes(),
+        }
+    }
+
+    pub pure fn x86_64() -> Self = Self.for_arch(ElfArch.x86_64);
+
+    pub pure fn aarch64() -> Self = Self.for_arch(ElfArch.aarch64);
+}
+
+{-
+    Lossless 16-bit relocation code codec over `CompactReloc.(kind, _pad0)`:
+    - x86-64 relocations (`0..42`) keep `_pad0 == 0` (100% backwards-compatible).
+    - AArch64 relocations (`0`, `257..312`, `1025..1027`) encode low byte in `kind`
+      and high byte in `_pad0`, surviving `.flprod` Region 1 serialization intact.
+-}
+pub pure fn compact_reloc_kind(rel: CompactReloc) -> u32 {
+    builtin.math.bit_or(rel.kind.as(u32), builtin.math.wrapping_shl(rel._pad0.as(u32), 8u32))
+}
+
+pub pure fn encode_compact_reloc_kind(kind: u32) -> Tuple<u8, u8> {
+    (
+        builtin.math.bit_and(kind, 0xFFu32).as(u8),
+        builtin.math.bit_and(builtin.math.wrapping_shr(kind, 8u32), 0xFFu32).as(u8),
+    )
+}
+
+pub pure fn make_compact_reloc(
+    section_idx: u32,
+    kind: u32,
+    offset: u32,
+    target: DiskHandle,
+    addend: i32,
+) -> CompactReloc {
+    let (lo, hi) = encode_compact_reloc_kind(kind);
+    CompactReloc {
+        section_idx: section_idx,
+        kind: lo,
+        _pad0: hi,
+        offset: offset,
+        target: target,
+        addend: addend,
+    }
+}
 
 pub pure fn align_up(v: u64, align: u64) -> u64 {
     return v while align <= 1u64;
@@ -141,6 +333,14 @@ pub fn write_u64_le_at(buf: Slice<u8>, off: usize, v: u64) -> !ElfErr void {
     cur.write_at(off, 8usize, v)! {
         _ => return error ElfErr.LayoutOverflow,
     }
+}
+
+pub fn read_u32_le_at(buf: Slice<u8>, off: usize) -> !ElfErr u32 {
+    var cur = Cursor.new(buf);
+    let v = cur.read_at(off, 4usize)! {
+        _ => return error ElfErr.LayoutOverflow,
+    }
+    v.as(u32)
 }
 
 pub fn push_u16_le(out: *Vec<u8>, v: u16) -> !AllocErr void
@@ -320,6 +520,374 @@ pub fn apply_x86_64_reloc(
     )
 }
 
+pure fn aarch64_page(addr: u64) -> u64 = builtin.math.bit_and(addr, 0xFFFF_FFFF_FFFF_F000u64);
+
+pure fn patch_aarch64_adr_imm21(insn: u32, imm21: i64) -> u32 {
+    let u = imm21'bitvec[0..32].as(u32);
+    let immlo = builtin.math.wrapping_shl(builtin.math.bit_and(u, 0x3u32), 29u32);
+    let immhi = builtin.math.wrapping_shl(builtin.math.bit_and(builtin.math.wrapping_shr(u, 2u32), 0x7_FFFFu32), 5u32);
+    builtin.math.bit_or(builtin.math.bit_and(insn, 0x9F00_001Fu32), builtin.math.bit_or(immlo, immhi))
+}
+
+pure fn patch_aarch64_imm12(insn: u32, imm12: u32) -> u32 {
+    let masked = builtin.math.wrapping_shl(builtin.math.bit_and(imm12, 0xFFFu32), 10u32);
+    builtin.math.bit_or(builtin.math.bit_and(insn, 0xFFC0_03FFu32), masked)
+}
+
+pub pure fn aarch64_branch26_in_range(place_vaddr: u64, target_vaddr: u64) -> bool {
+    let delta = target_vaddr.as(i64) -% place_vaddr.as(i64);
+    builtin.math.bit_and(delta'bitvec.as(u64), 3u64) == 0u64
+        and delta >= AARCH64_BRANCH26_MIN
+        and delta <= AARCH64_BRANCH26_MAX
+}
+
+{-
+    Apply a single `R_AARCH64_*` bitfield relocation in-place inside `buf` at `patch_off`
+    per the official ARM64 ELF ABI (AAELF64), enforcing exact alignment and signed range bounds.
+-}
+pub fn apply_aarch64_reloc_with_got_base(
+    buf: Slice<u8>,
+    patch_off: usize,
+    kind: u32,
+    sym_vaddr: u64,
+    addend: i64,
+    place_vaddr: u64,
+    got_slot_vaddr: u64,
+    _got_base_vaddr: u64,
+    plt_slot_vaddr: u64,
+    _relax_got_local: bool,
+) -> !ElfErr void {
+    let s_plus_a = sym_vaddr.as(i64) +% addend;
+    let s_plus_a_u64 = s_plus_a'bitvec.as(u64);
+    when {
+        kind == R_AARCH64_NONE => {},
+        kind == R_AARCH64_ABS64 => {
+            write_u64_le_at(buf, patch_off, s_plus_a_u64)!;
+        },
+        kind == R_AARCH64_PREL32 => {
+            let val = s_plus_a -% place_vaddr.as(i64);
+            return error ElfErr.RelocationOverflow while val < i32.MIN.as(i64) or val > i32.MAX.as(i64);
+            write_u32_le_at(buf, patch_off, val.as(i32)'bitvec.as(u32))!;
+        },
+        kind == R_AARCH64_ADR_PREL_LO21 => {
+            let val = s_plus_a -% place_vaddr.as(i64);
+            return error ElfErr.RelocationOverflow while val < -1_048_576i64 or val > 1_048_575i64;
+            let insn = read_u32_le_at(buf, patch_off)!;
+            write_u32_le_at(buf, patch_off, patch_aarch64_adr_imm21(insn, val))!;
+        },
+        kind == R_AARCH64_ADR_PREL_PG_HI21 => {
+            let page_delta = aarch64_page(s_plus_a_u64).as(i64) -% aarch64_page(place_vaddr).as(i64);
+            let imm21 = page_delta / 4096i64;
+            return error ElfErr.RelocationOverflow while imm21 < -1_048_576i64 or imm21 > 1_048_575i64;
+            let insn = read_u32_le_at(buf, patch_off)!;
+            write_u32_le_at(buf, patch_off, patch_aarch64_adr_imm21(insn, imm21))!;
+        },
+        kind == R_AARCH64_ADD_ABS_LO12_NC or kind == R_AARCH64_LDST8_ABS_LO12_NC => {
+            let lo12 = builtin.math.bit_and(s_plus_a_u64, 0xFFFu64).as(u32);
+            let insn = read_u32_le_at(buf, patch_off)!;
+            write_u32_le_at(buf, patch_off, patch_aarch64_imm12(insn, lo12))!;
+        },
+        kind == R_AARCH64_LDST16_ABS_LO12_NC => {
+            let lo12 = builtin.math.bit_and(s_plus_a_u64, 0xFFFu64).as(u32);
+            return error ElfErr.RelocationOverflow while builtin.math.bit_and(lo12, 1u32) != 0u32;
+            let insn = read_u32_le_at(buf, patch_off)!;
+            write_u32_le_at(buf, patch_off, patch_aarch64_imm12(insn, builtin.math.wrapping_shr(lo12, 1u32)))!;
+        },
+        kind == R_AARCH64_LDST32_ABS_LO12_NC => {
+            let lo12 = builtin.math.bit_and(s_plus_a_u64, 0xFFFu64).as(u32);
+            return error ElfErr.RelocationOverflow while builtin.math.bit_and(lo12, 3u32) != 0u32;
+            let insn = read_u32_le_at(buf, patch_off)!;
+            write_u32_le_at(buf, patch_off, patch_aarch64_imm12(insn, builtin.math.wrapping_shr(lo12, 2u32)))!;
+        },
+        kind == R_AARCH64_LDST64_ABS_LO12_NC => {
+            let lo12 = builtin.math.bit_and(s_plus_a_u64, 0xFFFu64).as(u32);
+            return error ElfErr.RelocationOverflow while builtin.math.bit_and(lo12, 7u32) != 0u32;
+            let insn = read_u32_le_at(buf, patch_off)!;
+            write_u32_le_at(buf, patch_off, patch_aarch64_imm12(insn, builtin.math.wrapping_shr(lo12, 3u32)))!;
+        },
+        kind == R_AARCH64_LDST128_ABS_LO12_NC => {
+            let lo12 = builtin.math.bit_and(s_plus_a_u64, 0xFFFu64).as(u32);
+            return error ElfErr.RelocationOverflow while builtin.math.bit_and(lo12, 15u32) != 0u32;
+            let insn = read_u32_le_at(buf, patch_off)!;
+            write_u32_le_at(buf, patch_off, patch_aarch64_imm12(insn, builtin.math.wrapping_shr(lo12, 4u32)))!;
+        },
+        kind == R_AARCH64_TSTBR14 => {
+            let delta = s_plus_a -% place_vaddr.as(i64);
+            return error ElfErr.RelocationOverflow while builtin.math.bit_and(delta'bitvec.as(u64), 3u64) != 0u64;
+            let imm14 = delta / 4i64;
+            return error ElfErr.RelocationOverflow while imm14 < -8192i64 or imm14 > 8191i64;
+            let insn = read_u32_le_at(buf, patch_off)!;
+            let field =
+                builtin.math.wrapping_shl(builtin.math.bit_and(imm14'bitvec[0..32].as(u32), 0x3FFFu32), 5u32);
+            let patched = builtin.math.bit_or(builtin.math.bit_and(insn, 0xFFF8_001Fu32), field);
+            write_u32_le_at(buf, patch_off, patched)!;
+        },
+        kind == R_AARCH64_CONDBR19 => {
+            let delta = s_plus_a -% place_vaddr.as(i64);
+            return error ElfErr.RelocationOverflow while builtin.math.bit_and(delta'bitvec.as(u64), 3u64) != 0u64;
+            let imm19 = delta / 4i64;
+            return error ElfErr.RelocationOverflow while imm19 < -262_144i64 or imm19 > 262_143i64;
+            let insn = read_u32_le_at(buf, patch_off)!;
+            let field =
+                builtin.math.wrapping_shl(builtin.math.bit_and(imm19'bitvec[0..32].as(u32), 0x7_FFFFu32), 5u32);
+            let patched = builtin.math.bit_or(builtin.math.bit_and(insn, 0xFF00_001Fu32), field);
+            write_u32_le_at(buf, patch_off, patched)!;
+        },
+        kind == R_AARCH64_JUMP26 or kind == R_AARCH64_CALL26 => {
+            let target = if plt_slot_vaddr != 0u64 { plt_slot_vaddr } else { sym_vaddr }
+            let delta = target.as(i64) +% addend -% place_vaddr.as(i64);
+            return error ElfErr.RelocationOverflow while builtin.math.bit_and(delta'bitvec.as(u64), 3u64) != 0u64;
+            let imm26 = delta / 4i64;
+            return error ElfErr.RelocationOverflow while imm26 < -33_554_432i64 or imm26 > 33_554_431i64;
+            let insn = read_u32_le_at(buf, patch_off)!;
+            let field = builtin.math.bit_and(imm26'bitvec[0..32].as(u32), 0x03FF_FFFFu32);
+            let patched = builtin.math.bit_or(builtin.math.bit_and(insn, 0xFC00_0000u32), field);
+            write_u32_le_at(buf, patch_off, patched)!;
+        },
+        kind == R_AARCH64_ADR_GOT_PAGE => {
+            return error ElfErr.RelocationOverflow while got_slot_vaddr == 0u64;
+            let page_delta = aarch64_page(got_slot_vaddr).as(i64) -% aarch64_page(place_vaddr).as(i64);
+            let imm21 = page_delta / 4096i64;
+            return error ElfErr.RelocationOverflow while imm21 < -1_048_576i64 or imm21 > 1_048_575i64;
+            let insn = read_u32_le_at(buf, patch_off)!;
+            write_u32_le_at(buf, patch_off, patch_aarch64_adr_imm21(insn, imm21))!;
+        },
+        kind == R_AARCH64_LD64_GOT_LO12_NC => {
+            return error ElfErr.RelocationOverflow while got_slot_vaddr == 0u64;
+            let lo12 = builtin.math.bit_and(got_slot_vaddr, 0xFFFu64).as(u32);
+            return error ElfErr.RelocationOverflow while builtin.math.bit_and(lo12, 7u32) != 0u32;
+            let insn = read_u32_le_at(buf, patch_off)!;
+            write_u32_le_at(buf, patch_off, patch_aarch64_imm12(insn, builtin.math.wrapping_shr(lo12, 3u32)))!;
+        },
+        else => return error ElfErr.UnsupportedRelocKind,
+    }
+}
+
+pub fn apply_aarch64_reloc(
+    buf: Slice<u8>,
+    patch_off: usize,
+    kind: u32,
+    sym_vaddr: u64,
+    addend: i64,
+    place_vaddr: u64,
+    got_slot_vaddr: u64,
+    plt_slot_vaddr: u64,
+) -> !ElfErr void {
+    apply_aarch64_reloc_with_got_base(
+        buf,
+        patch_off,
+        kind,
+        sym_vaddr,
+        addend,
+        place_vaddr,
+        got_slot_vaddr,
+        got_slot_vaddr,
+        plt_slot_vaddr,
+        false,
+    )
+}
+
+pub fn apply_reloc_for_arch(
+    arch: ElfArch,
+    buf: Slice<u8>,
+    patch_off: usize,
+    kind: u32,
+    sym_vaddr: u64,
+    addend: i64,
+    place_vaddr: u64,
+    got_slot_vaddr: u64,
+    got_base_vaddr: u64,
+    plt_slot_vaddr: u64,
+    relax_got_local: bool,
+) -> !ElfErr void {
+    arch match {
+        .x86_64 => {
+            return error ElfErr.UnsupportedRelocKind while kind > u8.MAX.as(u32);
+            apply_x86_64_reloc_with_got_base(
+                buf,
+                patch_off,
+                kind.as(u8),
+                sym_vaddr,
+                addend,
+                place_vaddr,
+                got_slot_vaddr,
+                got_base_vaddr,
+                plt_slot_vaddr,
+                relax_got_local,
+            )
+        },
+        .aarch64 =>
+            apply_aarch64_reloc_with_got_base(
+                buf,
+                patch_off,
+                kind,
+                sym_vaddr,
+                addend,
+                place_vaddr,
+                got_slot_vaddr,
+                got_base_vaddr,
+                plt_slot_vaddr,
+                relax_got_local,
+            ),
+    }
+}
+
+{-
+    Synthesize a 16-byte AArch64 ±4 GiB range-extension veneer:
+      `adrp x16, Page(target) - Page(veneer)`
+      `add  x16, x16, #(target & 0xFFF)`
+      `br   x16`
+      `nop`
+-}
+pub fn build_aarch64_veneer_bytes(veneer_vaddr: u64, target_vaddr: u64) -> !ElfErr Array<u8, 16usize> {
+    var out = Array<u8, 16usize>.from_repeat(0u8);
+    let s = out.as_slice();
+    write_u32_le_at(s, 0usize, 0x9000_0010u32)!;  -- adrp x16, #0
+    write_u32_le_at(s, 4usize, 0x9100_0210u32)!;  -- add  x16, x16, #0
+    write_u32_le_at(s, 8usize, 0xD61F_0200u32)!;  -- br   x16
+    write_u32_le_at(s, 12usize, AARCH64_NOP_INSN)!; -- nop
+    apply_aarch64_reloc_with_got_base(
+        s,
+        0usize,
+        R_AARCH64_ADR_PREL_PG_HI21,
+        target_vaddr,
+        0i64,
+        veneer_vaddr,
+        0u64,
+        0u64,
+        0u64,
+        false,
+    )!;
+    apply_aarch64_reloc_with_got_base(
+        s,
+        4usize,
+        R_AARCH64_ADD_ABS_LO12_NC,
+        target_vaddr,
+        0i64,
+        veneer_vaddr + 4u64,
+        0u64,
+        0u64,
+        0u64,
+        false,
+    )!;
+    out
+}
+
+pub struct AArch64VeneerEntry {
+    pub target_vaddr: u64,
+    pub veneer_vaddr: u64,
+    pub veneer_file_off: u64,
+}
+
+derive Clone, Copy, Eq, Debug for AArch64VeneerEntry;
+
+pub struct AArch64VeneerSlab {
+    pub slab_vaddr: u64,
+    pub slab_file_off: u64,
+    pub capacity_bytes: u64,
+    pub entries: Vec<AArch64VeneerEntry>,
+}
+
+impl AArch64VeneerSlab {
+    pub fn new(slab_vaddr: u64, slab_file_off: u64, capacity_bytes: u64) -> Self {
+        Self {
+            slab_vaddr: slab_vaddr,
+            slab_file_off: slab_file_off,
+            capacity_bytes: capacity_bytes,
+            entries: Vec<AArch64VeneerEntry>.new(),
+        }
+    }
+
+    pub fn used_bytes(*self) -> u64 = self.entries.len().as(u64) * AARCH64_VENEER_BYTES;
+
+    pub fn get_or_allocate(*self, target_vaddr: u64) -> ![AllocErr, ElfErr] u64
+    where
+        outcomes modify(self) and kill(self.entries.buffer()) and heap_effect(),
+    {
+        for i in 0usize..self.entries.len() {
+            let e = self.entries.get(i).unwrap();
+            return e.veneer_vaddr while e.target_vaddr == target_vaddr;
+        }
+        let used = self.used_bytes();
+        let next_end? = used.checked_add(AARCH64_VENEER_BYTES) else { return error ElfErr.LayoutOverflow; }
+        return error ElfErr.RelocationOverflow while next_end > self.capacity_bytes.*;
+        let v_va = self.slab_vaddr.* + used;
+        let v_fo = self.slab_file_off.* + used;
+        self
+            .entries
+            .try_push(AArch64VeneerEntry { target_vaddr: target_vaddr, veneer_vaddr: v_va, veneer_file_off: v_fo })!;
+        v_va
+    }
+
+    pub fn emit_into(*self, out_image: Slice<u8>) -> !ElfErr void {
+        for i in 0usize..self.entries.len() {
+            let e = self.entries.get(i).unwrap();
+            let bytes = build_aarch64_veneer_bytes(e.veneer_vaddr, e.target_vaddr)!;
+            copy_slice_into(out_image, e.veneer_file_off.as(usize), bytes.as_slice())!;
+        }
+    }
+
+    pub fn emit_to_fd(*self, fd: i32) -> !ElfErr void {
+        for i in 0usize..self.entries.len() {
+            let e = self.entries.get(i).unwrap();
+            let bytes = build_aarch64_veneer_bytes(e.veneer_vaddr, e.target_vaddr)!;
+            pwrite_all_at(fd, e.veneer_file_off, bytes.as_slice())!;
+        }
+    }
+}
+
+{-
+    Apply an AArch64 relocation with automatic ±128 MiB range-extension veneer synthesis
+    whenever `R_AARCH64_CALL26` or `R_AARCH64_JUMP26` exceeds direct branch reach.
+-}
+pub fn apply_aarch64_reloc_with_veneer_slab(
+    buf: Slice<u8>,
+    patch_off: usize,
+    kind: u32,
+    sym_vaddr: u64,
+    addend: i64,
+    place_vaddr: u64,
+    got_slot_vaddr: u64,
+    plt_slot_vaddr: u64,
+    slab: *AArch64VeneerSlab,
+) -> ![AllocErr, ElfErr] void
+where
+    outcomes modify(buf, slab) and kill(slab.entries.buffer()) and heap_effect(),
+{
+    if kind == R_AARCH64_CALL26 or kind == R_AARCH64_JUMP26 {
+        let base_target = if plt_slot_vaddr != 0u64 { plt_slot_vaddr } else { sym_vaddr }
+        let eff_target = (base_target.as(i64) +% addend)'bitvec.as(u64);
+        if not aarch64_branch26_in_range(place_vaddr, eff_target) {
+            let veneer_va = slab.get_or_allocate(eff_target)!;
+            apply_aarch64_reloc_with_got_base(
+                buf,
+                patch_off,
+                kind,
+                veneer_va,
+                0i64,
+                place_vaddr,
+                got_slot_vaddr,
+                got_slot_vaddr,
+                0u64,
+                false,
+            )!;
+            return;
+        }
+    }
+    apply_aarch64_reloc_with_got_base(
+        buf,
+        patch_off,
+        kind,
+        sym_vaddr,
+        addend,
+        place_vaddr,
+        got_slot_vaddr,
+        got_slot_vaddr,
+        plt_slot_vaddr,
+        false,
+    )!;
+}
+
 {-
     `DT_RELR` / `SHT_RELR` odd/even 63-bit bitmap encoder (Paper §1.5).
     Compresses sorted 8-byte-aligned relative relocation addresses from 24B/entry to ~1 bit/entry.
@@ -431,6 +999,58 @@ pub fn build_plt_slot_bytes(slot_vaddr: u64, got_slot_vaddr: u64) -> Array<u8, 1
 }
 
 {-
+    Build a 16-byte ARMv8.5-A BTI-compatible AArch64 `.plt` entry:
+      `bti c`
+      `adrp x16, Page(got_slot) - Page(slot + 4)`
+      `ldr  x17, [x16, #(got_slot & 0xFFF)]`
+      `br   x17`
+-}
+pub fn build_aarch64_plt_slot_bytes(slot_vaddr: u64, got_slot_vaddr: u64) -> !ElfErr Array<u8, 16usize> {
+    var out = Array<u8, 16usize>.from_repeat(0u8);
+    let s = out.as_slice();
+    write_u32_le_at(s, 0usize, AARCH64_BTI_C_INSN)!; -- bti c
+    write_u32_le_at(s, 4usize, 0x9000_0010u32)!;     -- adrp x16, #0
+    write_u32_le_at(s, 8usize, 0xF940_0211u32)!;     -- ldr  x17, [x16, #0]
+    write_u32_le_at(s, 12usize, 0xD61F_0220u32)!;    -- br   x17
+    apply_aarch64_reloc_with_got_base(
+        s,
+        4usize,
+        R_AARCH64_ADR_GOT_PAGE,
+        got_slot_vaddr,
+        0i64,
+        slot_vaddr + 4u64,
+        got_slot_vaddr,
+        got_slot_vaddr,
+        0u64,
+        false,
+    )!;
+    apply_aarch64_reloc_with_got_base(
+        s,
+        8usize,
+        R_AARCH64_LD64_GOT_LO12_NC,
+        got_slot_vaddr,
+        0i64,
+        slot_vaddr + 8u64,
+        got_slot_vaddr,
+        got_slot_vaddr,
+        0u64,
+        false,
+    )!;
+    out
+}
+
+pub fn build_plt_slot_bytes_for_arch(
+    arch: ElfArch,
+    slot_vaddr: u64,
+    got_slot_vaddr: u64,
+) -> !ElfErr Array<u8, 16usize> {
+    arch match {
+        .x86_64 => build_plt_slot_bytes(slot_vaddr, got_slot_vaddr),
+        .aarch64 => build_aarch64_plt_slot_bytes(slot_vaddr, got_slot_vaddr),
+    }
+}
+
+{-
     Deterministic 2-level Merkle SHA-256 `NT_GNU_BUILD_ID` over fixed 1 MiB chunks (`threads=1 == threads=N`).
     Zeroes out `[build_id_slot_off .. +32)` while hashing so the Build-ID is reproducible!
 -}
@@ -531,6 +1151,8 @@ impl Elf64DynData {
 }
 
 pub struct Elf64ImageLayout {
+    pub arch: ElfArch = ElfArch.x86_64,
+    pub page_size: u64 = ELF_PAGE_SIZE,
     pub is_pie: bool,
     pub is_dynamic: bool,
     pub entry_vaddr: u64,
@@ -623,7 +1245,9 @@ pub fn compute_elf64_layout(
     .dyn_sizes: Elf64DynSizes = Elf64DynSizes.NONE,
     .text_cold_offset: u64 = 0u64,
     .text_cold_size: u64 = 0u64,
+    .arch: ElfArch = ElfArch.x86_64,
 ) -> Elf64ImageLayout {
+    let page_size = arch.max_page_size();
     let has_cold = text_cold_size > 0u64;
     if not dyn_sizes.is_enabled() {
         -- Program headers: 3 PT_LOAD (RO, RX, RW) + PT_NOTE (Build-ID) + PT_GNU_STACK = 5
@@ -638,16 +1262,16 @@ pub fn compute_elf64_layout(
         let rodata_vaddr = base_vaddr + rodata_off;
         let ro_seg_end = rodata_off + rodata_size;
 
-        -- RX segment on next 4 KiB page boundary (guard zero-size `.text` against RW overlap)
-        let text_off = align_up(ro_seg_end, ELF_PAGE_SIZE);
+        -- RX segment on next target page boundary (4 KiB x86-64 / 64 KiB AArch64)
+        let text_off = align_up(ro_seg_end, page_size);
         let text_vaddr = base_vaddr + text_off;
         let text_cold_off = if has_cold { text_off + text_cold_offset } else { 0u64 }
         let text_cold_vaddr = if has_cold { text_vaddr + text_cold_offset } else { 0u64 }
         let entry_vaddr = text_vaddr + entry_offset_in_text;
         let rx_seg_end = text_off + text_size.max(1u64);
 
-        -- RW segment on next 4 KiB page boundary; align `.bss` to 64B after `.data`
-        let data_off = align_up(rx_seg_end, ELF_PAGE_SIZE);
+        -- RW segment on next target page boundary; align `.bss` to 64B after `.data`
+        let data_off = align_up(rx_seg_end, page_size);
         let data_vaddr = base_vaddr + data_off;
         let bss_vaddr = if bss_size > 0u64 {
             align_up(data_vaddr + data_size, 64u64)
@@ -667,6 +1291,8 @@ pub fn compute_elf64_layout(
         let total_file_bytes = shdr_off + shdr_count.as(u64) * SHDR_SIZE.as(u64);
 
         return Elf64ImageLayout {
+            arch: arch,
+            page_size: page_size,
             is_pie: is_pie,
             is_dynamic: false,
             entry_vaddr: entry_vaddr,
@@ -746,7 +1372,7 @@ pub fn compute_elf64_layout(
     let ro_seg_end = rodata_off + rodata_size;
 
     -- RX segment: `.plt` (16B-aligned) + `.text` (64B-aligned) [+ `.text.cold`]
-    let plt_off = align_up(ro_seg_end, ELF_PAGE_SIZE);
+    let plt_off = align_up(ro_seg_end, page_size);
     let plt_vaddr = base_vaddr + plt_off;
     let text_off = align_up(plt_off + dyn_sizes.plt_size, 64u64);
     let text_vaddr = base_vaddr + text_off;
@@ -756,7 +1382,7 @@ pub fn compute_elf64_layout(
     let rx_seg_end = text_off + text_size.max(1u64);
 
     -- RW segment: `.dynamic` (8B-aligned) + `.data`/`.got` (64B-aligned) + `.bss` (64B-aligned)
-    let dynamic_off = align_up(rx_seg_end, ELF_PAGE_SIZE);
+    let dynamic_off = align_up(rx_seg_end, page_size);
     let dynamic_vaddr = base_vaddr + dynamic_off;
     let data_off = align_up(dynamic_off + dyn_sizes.dynamic_size, 64u64);
     let data_vaddr = base_vaddr + data_off;
@@ -778,6 +1404,8 @@ pub fn compute_elf64_layout(
     let total_file_bytes = shdr_off + shdr_count.as(u64) * SHDR_SIZE.as(u64);
 
     Elf64ImageLayout {
+        arch: arch,
+        page_size: page_size,
         is_pie: is_pie,
         is_dynamic: true,
         entry_vaddr: entry_vaddr,
@@ -947,7 +1575,7 @@ fn write_elf64_headers_and_note(buf: Slice<u8>, layout: Elf64ImageLayout, base_v
     buf[6usize].* = EV_CURRENT;
     buf[7usize].* = 0u8; -- ELFOSABI_NONE (SysV)
     write_u16_le_at(buf, 16usize, if layout.is_pie { ET_DYN } else { ET_EXEC })!;
-    write_u16_le_at(buf, 18usize, EM_X86_64)!;
+    write_u16_le_at(buf, 18usize, layout.arch.e_machine())!;
     write_u32_le_at(buf, 20usize, 1u32)!; -- e_version
     write_u64_le_at(buf, 24usize, layout.entry_vaddr)!;
     write_u64_le_at(buf, 32usize, EHDR_SIZE.as(u64))!; -- e_phoff
@@ -961,13 +1589,14 @@ fn write_elf64_headers_and_note(buf: Slice<u8>, layout: Elf64ImageLayout, base_v
     write_u16_le_at(buf, 62usize, layout.shstrndx)!;
 
     -- 2. Program Headers (5 entries for static pure-Flurry; 8 entries for dynamic extern-C)
+    let page_align = if layout.page_size > 0u64 { layout.page_size } else { layout.arch.max_page_size() }
     let ro_filesz = layout.rodata_file_off + layout.rodata_size;
     if not layout.is_dynamic {
         let rx_filesz = if layout.text_size == 0u64 { 1u64 } else { layout.text_size }
         let rw_filesz = layout.data_size;
         let rw_memsz = layout.bss_vaddr - layout.data_vaddr + layout.bss_size;
 
-        write_phdr_at(buf, 64usize, PT_LOAD, PF_R, 0u64, base_vaddr, ro_filesz, ro_filesz, ELF_PAGE_SIZE)!;
+        write_phdr_at(buf, 64usize, PT_LOAD, PF_R, 0u64, base_vaddr, ro_filesz, ro_filesz, page_align)!;
         write_phdr_at(
             buf,
             64usize + 56usize,
@@ -977,7 +1606,7 @@ fn write_elf64_headers_and_note(buf: Slice<u8>, layout: Elf64ImageLayout, base_v
             layout.text_vaddr,
             rx_filesz,
             rx_filesz,
-            ELF_PAGE_SIZE,
+            page_align,
         )!;
         write_phdr_at(
             buf,
@@ -988,7 +1617,7 @@ fn write_elf64_headers_and_note(buf: Slice<u8>, layout: Elf64ImageLayout, base_v
             layout.data_vaddr,
             rw_filesz,
             if rw_memsz == 0u64 { 1u64 } else { rw_memsz },
-            ELF_PAGE_SIZE,
+            page_align,
         )!;
         write_phdr_at(
             buf,
@@ -1055,7 +1684,7 @@ fn write_elf64_headers_and_note(buf: Slice<u8>, layout: Elf64ImageLayout, base_v
             base_vaddr,
             ro_filesz,
             ro_filesz,
-            ELF_PAGE_SIZE,
+            page_align,
         )!;
 
         -- 3: PT_LOAD (RX: .plt + .text)
@@ -1068,7 +1697,7 @@ fn write_elf64_headers_and_note(buf: Slice<u8>, layout: Elf64ImageLayout, base_v
             layout.plt_vaddr,
             rx_filesz,
             rx_filesz,
-            ELF_PAGE_SIZE,
+            page_align,
         )!;
 
         -- 4: PT_LOAD (RW: .dynamic + .data/.got + .bss)
@@ -1081,7 +1710,7 @@ fn write_elf64_headers_and_note(buf: Slice<u8>, layout: Elf64ImageLayout, base_v
             layout.dynamic_vaddr,
             rw_filesz,
             if rw_memsz == 0u64 { 1u64 } else { rw_memsz },
-            ELF_PAGE_SIZE,
+            page_align,
         )!;
 
         -- 5: PT_DYNAMIC
@@ -1632,10 +2261,24 @@ pub fn stamp_build_id(image: Slice<u8>, layout: Elf64ImageLayout) -> Digest256 {
     Verifies no Flurry CGU emits `.tdata`/`.tbss` or `R_X86_64_TPOFF*` / `GOTTPOFF` relocations.
 -}
 pub pure fn verify_zero_flurry_tls(is_flurry_cgu: bool, sec_name: str, reloc_kind: u8) -> !HydrateErr void {
+    verify_zero_flurry_tls_for_arch(ElfArch.x86_64, is_flurry_cgu, sec_name, reloc_kind.as(u32))
+}
+
+pub pure fn verify_zero_flurry_tls_for_arch(
+    arch: ElfArch,
+    is_flurry_cgu: bool,
+    sec_name: str,
+    reloc_kind: u32,
+) -> !HydrateErr void {
     return while not is_flurry_cgu;
     return error HydrateErr.FlurryTlsForbidden while sec_name == ".tdata" or sec_name == ".tbss";
-    let is_tls_reloc =
-        reloc_kind == R_X86_64_TPOFF32 or reloc_kind == R_X86_64_TPOFF64 or reloc_kind == R_X86_64_GOTTPOFF;
+    let is_tls_reloc = arch match {
+        .x86_64 =>
+            reloc_kind == R_X86_64_TPOFF32.as(u32)
+                or reloc_kind == R_X86_64_TPOFF64.as(u32)
+                or reloc_kind == R_X86_64_GOTTPOFF.as(u32),
+        .aarch64 => reloc_kind >= 512u32 and reloc_kind <= 567u32,
+    }
     return error HydrateErr.FlurryTlsForbidden while is_tls_reloc;
 }
 

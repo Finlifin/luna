@@ -30,6 +30,21 @@ pub use resident.CheckStats;
 pub use rpc.serve_stdio;
 pub use rpc_json.{Json, Overlay}
 pub use rpc_text.query_offset;
+pub use target_backend.{
+    TargetBackendTrack,
+    compute_section_digest_for_target,
+    data_abs64_reloc_kind,
+    elf_arch_for_target,
+    elf_arch_or_default,
+    features_for_target,
+    isa_mnemonic_for_target,
+    layout_spec_for_target,
+    mach_isa_mnemonic_fn,
+    microarch_for_target,
+    native_codegen_supported,
+    select_track,
+    start_call_reloc_spec,
+}
 
 use hir_units;
 use inc_cache_tests;

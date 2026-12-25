@@ -7,12 +7,22 @@
     to guarantee 100% bit-for-bit identical output images!
 -}
 use elf64_emit.{
+    AARCH64_NOP_INSN,
+    ElfArch,
+    R_AARCH64_ABS64,
+    R_AARCH64_CALL26,
+    R_AARCH64_JUMP26,
+    R_AARCH64_NONE,
     R_X86_64_64,
     R_X86_64_GOTPCRELX,
     R_X86_64_NONE,
     R_X86_64_REX_GOTPCRELX,
-    apply_x86_64_reloc_with_got_base,
-    verify_zero_flurry_tls,
+    apply_reloc_for_arch,
+    build_aarch64_veneer_bytes,
+    compact_reloc_kind,
+    pwrite_all_at,
+    verify_zero_flurry_tls_for_arch,
+    write_u32_le_at,
     write_u64_le_at,
 }
 use errors.{HydrateErr, elf_to_hydrate}
@@ -28,6 +38,56 @@ pub fn write_got_entries(out_image: Slice<u8>, plan: *GlobalLinkPlan) -> !Hydrat
     for i in 0usize..plan.got_entries.len() {
         let (file_off, sym_va) = plan.got_entries.get(i).unwrap();
         write_u64_le_at(out_image, file_off.as(usize), sym_va).use(elf_to_hydrate)!;
+    }
+}
+
+{-
+    Emit any planned AArch64 ±128 MiB range-extension veneers (`adrp x16; add x16; br x16; nop`)
+    into an in-memory ELF64 output image.
+-}
+pub fn write_aarch64_veneers(out_image: Slice<u8>, plan: *GlobalLinkPlan) -> !HydrateErr void {
+    for i in 0usize..plan.veneers.len() {
+        let v = plan.veneers.get(i).unwrap();
+        let bytes = build_aarch64_veneer_bytes(v.veneer_vaddr, v.target_vaddr).use(elf_to_hydrate)!;
+        let off = v.veneer_file_off.as(usize);
+        let end? = off.checked_add(16usize) else { return error HydrateErr.RelocationOverflow; }
+        return error HydrateErr.RelocationOverflow while end > out_image.len();
+        for b in 0usize..16usize {
+            out_image[off + b].* = bytes[b].*;
+        }
+    }
+}
+
+{-
+    Stream planned AArch64 range-extension veneers directly to an open ELF64 fd (Path 3).
+-}
+pub fn write_aarch64_veneers_to_fd(fd: i32, plan: *GlobalLinkPlan) -> !HydrateErr void {
+    for i in 0usize..plan.veneers.len() {
+        let v = plan.veneers.get(i).unwrap();
+        let bytes = build_aarch64_veneer_bytes(v.veneer_vaddr, v.target_vaddr).use(elf_to_hydrate)!;
+        pwrite_all_at(fd, v.veneer_file_off, bytes.as_slice()).use(elf_to_hydrate)!;
+    }
+}
+
+{-
+    Write canonical 4-byte AArch64 `nop` (`0xD503201F` little-endian) instructions across
+    `buf[off .. off + len)`. Rejects any non-4-byte-aligned length with `HydrateErr.RelocationOverflow`.
+-}
+pub fn fill_aarch64_canonical_nops(buf: Slice<u8>, off: usize, len: usize) -> !HydrateErr void {
+    return error HydrateErr.RelocationOverflow while (len % 4usize) != 0usize;
+    let end? = off.checked_add(len) else { return error HydrateErr.RelocationOverflow; }
+    return error HydrateErr.RelocationOverflow while end > buf.len();
+    var pos = off;
+    while pos < end {
+        write_u32_le_at(buf, pos, AARCH64_NOP_INSN).use(elf_to_hydrate)!;
+        pos += 4usize;
+    }
+}
+
+pub fn fill_canonical_nops(arch: ElfArch, buf: Slice<u8>, off: usize, len: usize) -> !HydrateErr void {
+    arch match {
+        .x86_64 => fill_x86_64_canonical_nops(buf, off, len),
+        .aarch64 => fill_aarch64_canonical_nops(buf, off, len),
     }
 }
 
@@ -137,12 +197,14 @@ where
     let imp_ids? = plan.cgu_import_sym_ids.get_ref(cgu_idx) else {
         return error HydrateErr.CorruptProductFormat;
     }
+    let arch = plan.arch.*;
     for r_i in 0usize..relocs.len() {
         let rel = relocs[r_i].*;
         continue while rel.section_idx != local_sec_idx;
-        verify_zero_flurry_tls(is_flurry_cgu, "", rel.kind)!;
+        let rkind = compact_reloc_kind(rel);
+        verify_zero_flurry_tls_for_arch(arch, is_flurry_cgu, "", rkind)!;
 
-        let (target_vaddr, got_vaddr, plt_vaddr, relax_got_local) = rel.target match {
+        let (raw_target_vaddr, got_vaddr, raw_plt_vaddr, relax_got_local) = rel.target match {
             .local { index } => {
                 let tgt_gidx = sec_base + index.as(usize);
                 if tgt_gidx < plan.placed_sections.len() {
@@ -171,12 +233,23 @@ where
 
         let patch_off = rel.offset.as(usize);
         let place_vaddr = p.vaddr + rel.offset.as(u64);
-        apply_x86_64_reloc_with_got_base(
+        var target_vaddr = raw_target_vaddr;
+        var plt_vaddr = raw_plt_vaddr;
+        var addend = rel.addend.as(i64);
+        if arch == .aarch64 and (rkind == R_AARCH64_CALL26 or rkind == R_AARCH64_JUMP26) {
+            if plan.lookup_veneer_vaddr(cgu_idx, local_sec_idx, rel.offset) is veneer_va? do {
+                target_vaddr = veneer_va;
+                plt_vaddr = 0u64;
+                addend = 0i64;
+            }
+        }
+        apply_reloc_for_arch(
+            arch,
             sec_buf,
             patch_off,
-            rel.kind,
+            rkind,
             target_vaddr,
-            rel.addend.as(i64),
+            addend,
             place_vaddr,
             got_vaddr,
             plan.got_base_vaddr.*,
@@ -198,23 +271,32 @@ where
             let ap_end? = ap_start.checked_add(ap_len) else { return error HydrateErr.RelocationOverflow; }
             for r_i in 0usize..relocs.len() {
                 let rel = relocs[r_i].*;
-                continue while rel.section_idx != local_sec_idx or rel.kind == R_X86_64_NONE;
+                let rkind = compact_reloc_kind(rel);
+                let is_none = arch match {
+                    .x86_64 => rkind == R_X86_64_NONE.as(u32),
+                    .aarch64 => rkind == R_AARCH64_NONE,
+                }
+                continue while rel.section_idx != local_sec_idx or is_none;
                 let raw_start = rel.offset.as(usize);
                 let rel_start = if
-                    (rel.kind == R_X86_64_GOTPCRELX or rel.kind == R_X86_64_REX_GOTPCRELX)
+                    arch == .x86_64
+                        and (rkind == R_X86_64_GOTPCRELX.as(u32) or rkind == R_X86_64_REX_GOTPCRELX.as(u32))
                         and raw_start >= 2usize
                 {
                     raw_start - 2usize
                 } else {
                     raw_start
                 }
-                let rel_width = if rel.kind == R_X86_64_64 { 8usize } else { 4usize }
+                let rel_width = arch match {
+                    .x86_64 => if rkind == R_X86_64_64.as(u32) { 8usize } else { 4usize },
+                    .aarch64 => if rkind == R_AARCH64_ABS64 { 8usize } else { 4usize },
+                }
                 let rel_end? = raw_start.checked_add(rel_width) else {
                     return error HydrateErr.RelocationOverflow;
                 }
                 return error HydrateErr.RelocationOverflow while ap_start < rel_end and rel_start < ap_end;
             }
-            fill_x86_64_canonical_nops(sec_buf, ap_start, ap_len)!;
+            fill_canonical_nops(arch, sec_buf, ap_start, ap_len)!;
         }
     }
 }
@@ -271,6 +353,6 @@ where
     }
 
     for r_i in 0usize..relocs.len() {
-        verify_zero_flurry_tls(is_flurry_cgu, "", relocs[r_i].*.kind)!;
+        verify_zero_flurry_tls_for_arch(plan.arch.*, is_flurry_cgu, "", compact_reloc_kind(relocs[r_i].*))!;
     }
 }

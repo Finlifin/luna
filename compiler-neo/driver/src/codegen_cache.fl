@@ -1210,9 +1210,8 @@ fn hydrate_from_cached_bundle(
             _ => return false,
         }
     }
-    let x86_feats = native_attrs.x86_features_for(opts.target_cpu);
-    let _pulled = native_rt
-        .pull_required_rt_cgus(fc, products.ref, entry_sym, bundle.uses_capturing_rt.*, x86_feats.avx2)! {
+    let _pulled = target_backend
+        .pull_rt_cgus_for_target(fc, products.ref, entry_sym, bundle.uses_capturing_rt.*, opts)! {
         _ => return false,
     }
     native_pipeline_hydrate

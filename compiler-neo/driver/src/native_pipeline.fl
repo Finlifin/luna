@@ -28,14 +28,8 @@ use luna_pipeline.{
     PassDagDisplay,
 }
 use luna_target_wasm.WasmModuleDisplay;
-use luna_target_x86_64.x86_opcode_mnemonic;
 use native_lower.lookup_unit_symbol;
-use native_pipeline_codegen.{
-    compile_flow_to_allocated_mach,
-    compile_wasm_products,
-    compile_x86_products,
-    merge_wasm_products,
-}
+use native_pipeline_codegen.{compile_wasm_products, merge_wasm_products}
 use native_pipeline_hydrate.{
     build_hydration_graph,
     emit_all_flprod_artifacts,
@@ -50,6 +44,12 @@ use std.path.join_paths;
 use std.prelude.*;
 use std.process.Command;
 use std.time.Instant;
+use target_backend.{
+    compile_flow_to_allocated_mach_for_target,
+    compile_native_products_for_target,
+    mach_isa_mnemonic_fn,
+    pull_rt_cgus_for_target,
+}
 
 fn lookup_lowered_entry_symbol(fc: *Fcu, session: *LoweredSession, ed: DeclId) -> SymId {
     for i in 0usize..session.lowered.len() {
@@ -122,15 +122,22 @@ fn dump_or_emit_mach_ir(
     log: *String,
 ) -> !DriverErr i32 {
     var rendered = String.from_str("(mach-program");
+    let isa_mnemonic = mach_isa_mnemonic_fn(opts.target);
     for i in 0usize..session.lowered.len() {
         let item = session.lowered[i];
         let mfunc =
-            compile_flow_to_allocated_mach(session.units[item.unit_idx.*], item.flow, item.plan, opts)!;
+            compile_flow_to_allocated_mach_for_target(
+                session.units[item.unit_idx.*],
+                item.flow,
+                item.plan,
+                opts,
+                .fc = fc,
+            )!;
         rendered.push_str("\n  ");
         let disp = MachFuncDisplay {
             func: mfunc.ref,
             strings: fc.strings,
-            isa_mnemonic: x86_opcode_mnemonic,
+            isa_mnemonic: isa_mnemonic,
         }
         std.fmt.format_into(rendered.ref, "{}", disp);
     }
@@ -278,16 +285,14 @@ where
             _ => return false,
         }
     }
-    let x86_feats = native_attrs.x86_features_for(opts.target_cpu);
     let _pulled =
-        native_rt
-            .pull_required_rt_cgus(
-                fc,
-                products.ref,
-                entry_sym,
-                bundle.uses_capturing_rt.*,
-                x86_feats.avx2,
-            )!;
+        pull_rt_cgus_for_target(
+            fc,
+            products.ref,
+            entry_sym,
+            bundle.uses_capturing_rt.*,
+            opts,
+        )!;
     timings.add_codegen_rt_cert_us(prof, t_rt);
     timings.set_products(prof, products.len());
 
@@ -417,7 +422,7 @@ where
 
     var facts = CguFactsTable.new();
     var products =
-        compile_x86_products(
+        compile_native_products_for_target(
             fc,
             session.ref,
             atom_set.ref,
@@ -530,7 +535,15 @@ where
         let entry_sym = lookup_lowered_entry_symbol(fc, session.ref, id);
         var facts = CguFactsTable.new();
         var products =
-            compile_x86_products(fc, session.ref, atom_set.ref, facts.ref, backend, opts, entry_sym)!;
+            compile_native_products_for_target(
+                fc,
+                session.ref,
+                atom_set.ref,
+                facts.ref,
+                backend,
+                opts,
+                entry_sym,
+            )!;
         let work = Scratch.create(base.as_str())!;
         let bin_path = join_paths(work.path.as_str(), "test_bin");
         hydrate_and_publish_elf64(fc, products.ref, backend, opts, bin_path.as_str())!;

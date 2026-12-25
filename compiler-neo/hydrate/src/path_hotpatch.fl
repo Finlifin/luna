@@ -6,13 +6,18 @@
 -}
 use binary_kit.Cursor;
 use elf64_emit.{
+    AARCH64_NOP_INSN,
     DEFAULT_BASE_VADDR,
     ELF_PAGE_SIZE,
+    ElfArch,
     R_X86_64_PC32,
     R_X86_64_PLT32,
+    aarch64_branch26_in_range,
     align_up,
     alloc_zeroed_bytes,
-    apply_x86_64_reloc,
+    apply_reloc_for_arch,
+    build_aarch64_veneer_bytes,
+    compact_reloc_kind,
     pwrite_all_at,
     write_u32_le_at,
 }
@@ -29,11 +34,14 @@ pub const FLPATCH_VERSION: u32 = 1u32;
 
 pub const HOTPATCH_MIN_SLACK_BYTES: u64 = 64u64;
 pub const HOTPATCH_PLT_SLOT_BYTES: u64 = 8u64;
+pub const HOTPATCH_AARCH64_PLT_SLOT_BYTES: u64 = 16u64;
 pub const HOTPATCH_MAX_DIRTY_PCT: usize = 15usize;
 pub const HOTPATCH_MAX_FRAG_PCT: usize = 40usize;
 pub const X86_INT3_BYTE: u8 = 0xCCu8;
 pub const X86_JMP_REL32_OPCODE: u8 = 0xE9u8;
 pub const X86_NOP_BYTE: u8 = 0x90u8;
+pub const AARCH64_BRK0_INSN: u32 = 0xD420_0000u32; -- brk #0
+pub const AARCH64_B_BASE_OPCODE: u32 = 0x1400_0000u32; -- b #imm26
 
 pub struct SlackBlock {
     pub file_off: u64,
@@ -78,6 +86,7 @@ pub enum FallbackReason {
 derive Clone, Copy, Eq, Debug for FallbackReason;
 
 pub struct HotpatchState {
+    pub arch: ElfArch = ElfArch.x86_64,
     pub plt_base_vaddr: u64,
     pub plt_base_file_off: u64,
     pub entries: Vec<HotpatchCguEntry>,
@@ -116,6 +125,102 @@ pub fn write_hotpatch_trampoline(
     image[off + 7usize].* = X86_NOP_BYTE;
 }
 
+{-
+    Fill `[off .. off + len)` with target-canonical trap instructions:
+      - x86-64: `0xCC` (`int3`)
+      - AArch64: 4-byte little-endian `0xD4200000` (`brk #0`)
+-}
+pub fn fill_trap_bytes(arch: ElfArch, buf: Slice<u8>, off: usize, len: usize) {
+    return while len == 0usize or off >= buf.len();
+    let end = (off + len).min(buf.len());
+    arch match {
+        .x86_64 => {
+            for p in off..end {
+                buf[p].* = X86_INT3_BYTE;
+            }
+        },
+        .aarch64 => {
+            let brk_bytes = AARCH64_BRK0_INSN.to_le_bytes();
+            var p = off;
+            while p + 4usize <= end {
+                buf[p].* = brk_bytes[0].*;
+                buf[p + 1usize].* = brk_bytes[1].*;
+                buf[p + 2usize].* = brk_bytes[2].*;
+                buf[p + 3usize].* = brk_bytes[3].*;
+                p += 4usize;
+            }
+            while p < end {
+                buf[p].* = 0u8;
+                p += 1usize;
+            }
+        },
+    }
+}
+
+{-
+    Encode an AArch64 `.flurry.hotpatch_plt` trampoline slot:
+      - Within ±128 MiB: 8B `b imm26; nop` (returns 8usize).
+      - Beyond ±128 MiB: 16B `adrp x16, page; add x16, x16, #lo12; br x16; nop` (returns 16usize).
+-}
+pub fn write_aarch64_hotpatch_trampoline(
+    image: Slice<u8>,
+    plt_file_off: u64,
+    plt_vaddr: u64,
+    target_vaddr: u64,
+) -> !HydrateErr usize {
+    let off = plt_file_off.as(usize);
+    if aarch64_branch26_in_range(plt_vaddr, target_vaddr) {
+        return error HydrateErr.IncrementalSlackExhausted while off + 8usize > image.len();
+        let imm26 = (target_vaddr.as(i64) -% plt_vaddr.as(i64)) / 4i64;
+        let b_insn =
+            builtin
+                .math
+                .bit_or(
+                    AARCH64_B_BASE_OPCODE,
+                    builtin.math.bit_and(imm26'bitvec[0..32].as(u32), 0x03FF_FFFFu32),
+                );
+        write_u32_le_at(image, off, b_insn).use(elf_to_hydrate)!;
+        write_u32_le_at(image, off + 4usize, AARCH64_NOP_INSN).use(elf_to_hydrate)!;
+        return 8usize;
+    }
+    return error HydrateErr.IncrementalSlackExhausted while off + 16usize > image.len();
+    let veneer = build_aarch64_veneer_bytes(plt_vaddr, target_vaddr).use(elf_to_hydrate)!;
+    for i in 0usize..16usize {
+        image[off + i].* = veneer[i].*;
+    }
+    16usize
+}
+
+pub fn write_hotpatch_trampoline_for_arch(
+    arch: ElfArch,
+    image: Slice<u8>,
+    plt_file_off: u64,
+    plt_vaddr: u64,
+    target_vaddr: u64,
+) -> !HydrateErr usize {
+    arch match {
+        .x86_64 => {
+            write_hotpatch_trampoline(image, plt_file_off, plt_vaddr, target_vaddr)!;
+            8usize
+        },
+        .aarch64 => write_aarch64_hotpatch_trampoline(image, plt_file_off, plt_vaddr, target_vaddr),
+    }
+}
+
+{-
+    AArch64 I/D-cache maintenance hook for live/JIT hot-patch publication:
+    invokes `std.asm.aarch64.clear_icache` (`dc cvau -> dsb ish -> ic ivau -> dsb ish -> isb`)
+    when running natively on an AArch64 host; compiles to a no-op on x86-64 hosts.
+-}
+pub fn sync_hotpatch_icache(arch: ElfArch, start: usize, len: usize) {
+    return while len == 0usize or arch != .aarch64;
+    inline if build.target.is_arch(.aarch64) {
+        unsafe {
+            std.asm.aarch64.clear_icache(start, len);
+        }
+    }
+}
+
 pub struct InitialHotpatchInput {
     pub key: CguAtomKey,
     pub export_sym: SymId,
@@ -140,10 +245,13 @@ pub struct HotpatchBuildResult {
 pub fn build_initial_hotpatch_image(
     inputs: Slice<InitialHotpatchInput>,
     base_vaddr: u64,
+    .arch: ElfArch = ElfArch.x86_64,
 ) -> ![AllocErr, HydrateErr] HotpatchBuildResult {
     let n = inputs.len();
-    let plt_bytes = align_up(n.as(u64) * HOTPATCH_PLT_SLOT_BYTES, 64u64);
-    let plt_off = ELF_PAGE_SIZE;
+    let slot_stride = arch.hotpatch_plt_slot_bytes();
+    let page_size = arch.max_page_size();
+    let plt_bytes = align_up(n.as(u64) * slot_stride, 64u64);
+    let plt_off = page_size;
     let plt_vaddr = base_vaddr + plt_off;
 
     var text_cursor_off = plt_off + plt_bytes;
@@ -174,15 +282,13 @@ pub fn build_initial_hotpatch_image(
         total_code_caps += cap;
     }
 
-    -- Global slack pool: +50% (minimum 4096B)
-    let global_slack = align_up((total_code_caps / 2u64).max(ELF_PAGE_SIZE), 64u64);
+    -- Global slack pool: +50% (minimum page_size)
+    let global_slack = align_up((total_code_caps / 2u64).max(page_size), 64u64);
     let total_size = (text_cursor_off + global_slack).as(usize);
-    var image = Vec<u8>.try_with_capacity(total_size)!;
-    for _ in 0usize..total_size {
-        image.try_push(X86_INT3_BYTE)!;
-    }
+    var image = alloc_zeroed_bytes(total_size)!;
+    fill_trap_bytes(arch, image.as_slice(), 0usize, total_size);
 
-    -- Populate code + initial 5B trampolines
+    -- Populate code + initial trampolines
     let img_slice = image.as_slice();
     for i in 0usize..n {
         let inp = inputs[i].*;
@@ -191,12 +297,13 @@ pub fn build_initial_hotpatch_image(
         for b in 0usize..inp.code.len() {
             img_slice[off + b].* = inp.code[b].*;
         }
-        let slot_off = plt_off + i.as(u64) * HOTPATCH_PLT_SLOT_BYTES;
-        let slot_va = plt_vaddr + i.as(u64) * HOTPATCH_PLT_SLOT_BYTES;
-        write_hotpatch_trampoline(img_slice, slot_off, slot_va, e.vaddr)!;
+        let slot_off = plt_off + i.as(u64) * slot_stride;
+        let slot_va = plt_vaddr + i.as(u64) * slot_stride;
+        let _ = write_hotpatch_trampoline_for_arch(arch, img_slice, slot_off, slot_va, e.vaddr)!;
     }
 
     let state = HotpatchState {
+        arch: arch,
         plt_base_vaddr: plt_vaddr,
         plt_base_file_off: plt_off,
         entries: entries,
@@ -230,12 +337,14 @@ impl AsCell for DirtyCguPatch {
 }
 
 impl HotpatchState {
+    pub fn plt_slot_bytes(*self) -> u64 = self.arch.*.hotpatch_plt_slot_bytes();
+
     pub fn plt_vaddr_for(*self, plt_slot_idx: u32) -> u64 {
-        self.plt_base_vaddr.* + plt_slot_idx.as(u64) * HOTPATCH_PLT_SLOT_BYTES
+        self.plt_base_vaddr.* + plt_slot_idx.as(u64) * self.plt_slot_bytes()
     }
 
     pub fn plt_file_off_for(*self, plt_slot_idx: u32) -> u64 {
-        self.plt_base_file_off.* + plt_slot_idx.as(u64) * HOTPATCH_PLT_SLOT_BYTES
+        self.plt_base_file_off.* + plt_slot_idx.as(u64) * self.plt_slot_bytes()
     }
 
     fn try_alloc_from_slack(*self, needed: u64) -> ?SlackBlock {
@@ -332,15 +441,19 @@ impl HotpatchState {
             bytes_written: patch.new_code.len(),
         }
 
+        let arch = self.arch.*;
         if new_len <= entry.alloc_cap {
             -- Case A: fits inside existing per-CGU slot (0 caller relocs touched!)
             let off = entry.file_off.as(usize);
             for b in 0usize..patch.new_code.len() {
                 image[off + b].* = patch.new_code[b].*;
             }
-            for b in patch.new_code.len()..entry.alloc_cap.as(usize) {
-                image[off + b].* = X86_INT3_BYTE;
-            }
+            fill_trap_bytes(
+                arch,
+                image,
+                off + patch.new_code.len(),
+                entry.alloc_cap.as(usize) - patch.new_code.len(),
+            );
             entry.text_len = new_len;
             entry.digest = patch.new_digest;
         } else {
@@ -359,11 +472,9 @@ impl HotpatchState {
                 return .fallback_full_relink { reason: .slack_exhausted }
             }
 
-            -- Fill old slot with INT3 and return to free list
+            -- Fill old slot with canonical trap instructions and return to free list
             let old_off = entry.file_off.as(usize);
-            for b in 0usize..entry.alloc_cap.as(usize) {
-                image[old_off + b].* = X86_INT3_BYTE;
-            }
+            fill_trap_bytes(arch, image, old_off, entry.alloc_cap.as(usize));
             self
                 .free_list
                 .try_push(
@@ -375,14 +486,17 @@ impl HotpatchState {
             for b in 0usize..patch.new_code.len() {
                 image[dst_off + b].* = patch.new_code[b].*;
             }
-            for b in patch.new_code.len()..blk.capacity.as(usize) {
-                image[dst_off + b].* = X86_INT3_BYTE;
-            }
+            fill_trap_bytes(
+                arch,
+                image,
+                dst_off + patch.new_code.len(),
+                blk.capacity.as(usize) - patch.new_code.len(),
+            );
 
-            -- Atomically redirect the single 5B jmp rel32 trampoline!
+            -- Atomically redirect the trampoline slot!
             let plt_off = self.plt_file_off_for(entry.plt_slot_idx);
             let plt_va = self.plt_vaddr_for(entry.plt_slot_idx);
-            write_hotpatch_trampoline(image, plt_off, plt_va, blk.vaddr)!;
+            let _ = write_hotpatch_trampoline_for_arch(arch, image, plt_off, plt_va, blk.vaddr)!;
 
             entry.vaddr = blk.vaddr;
             entry.file_off = blk.file_off;
@@ -403,19 +517,26 @@ impl HotpatchState {
             let target_plt_va = self.plt_vaddr_for(patch.outbound_target_plt_slots[i].*);
             let patch_file_off = entry.file_off.as(usize) + rel.offset.as(usize);
             let place_va = entry.vaddr + rel.offset.as(u64);
-            apply_x86_64_reloc(
+            apply_reloc_for_arch(
+                arch,
                 image,
                 patch_file_off,
-                rel.kind,
+                compact_reloc_kind(rel),
                 target_plt_va,
                 rel.addend.as(i64),
                 place_va,
+                0u64,
                 0u64,
                 target_plt_va,
                 false,
             )
                 .use(elf_to_hydrate)!;
         }
+        sync_hotpatch_icache(
+            arch,
+            builtin.math.wrapping_add(unsafe { image.ptr().addr() }, entry.file_off.as(usize)),
+            entry.alloc_cap.as(usize),
+        );
 
         self.entries.set(patch.cgu_idx, entry);
         self.patch_generation.* += 1u32;
@@ -559,8 +680,13 @@ pub fn serialize_hotpatch_state(state: *HotpatchState) -> ![AllocErr, HydrateErr
     let est = 76usize + n_entries * 156usize + n_free * 24usize;
     var out = alloc_zeroed_bytes(est)!;
     let dst = out.as_slice();
+    let arch_bits: u32 = state.arch.* match {
+        .x86_64 => 0u32,
+        .aarch64 => 1u32,
+    }
+    let version_word = builtin.math.bit_or(FLPATCH_VERSION, builtin.math.wrapping_shl(arch_bits, 16u32));
     write_u32_hp(dst, 0usize, FLPATCH_MAGIC)!;
-    write_u32_hp(dst, 4usize, FLPATCH_VERSION)!;
+    write_u32_hp(dst, 4usize, version_word)!;
     write_u64_hp(dst, 8usize, state.plt_base_vaddr.*)!;
     write_u64_hp(dst, 16usize, state.plt_base_file_off.*)!;
     write_u64_hp(dst, 24usize, state.global_slack_cursor_vaddr.*)!;
@@ -691,7 +817,14 @@ fn decode_hotpatch_entry(buf: Slice<u8>, pos: usize) -> !HydrateErr HotpatchCguE
 pub fn deserialize_hotpatch_state(buf: Slice<u8>) -> ![AllocErr, HydrateErr] HotpatchState {
     return error HydrateErr.CorruptProductFormat while buf.len() < 76usize;
     let magic = read_u32_hp(buf, 0usize)!;
-    let version = read_u32_hp(buf, 4usize)!;
+    let version_word = read_u32_hp(buf, 4usize)!;
+    let version = builtin.math.bit_and(version_word, 0xFFFFu32);
+    let arch_bits = builtin.math.wrapping_shr(version_word, 16u32);
+    let arch = when {
+        arch_bits == 0u32 => ElfArch.x86_64,
+        arch_bits == 1u32 => ElfArch.aarch64,
+        else => return error HydrateErr.CorruptProductFormat,
+    }
     return error HydrateErr.CorruptProductFormat while magic != FLPATCH_MAGIC or version != FLPATCH_VERSION;
 
     let plt_base_vaddr = read_u64_hp(buf, 8usize)!;
@@ -740,6 +873,7 @@ pub fn deserialize_hotpatch_state(buf: Slice<u8>) -> ![AllocErr, HydrateErr] Hot
     }
 
     HotpatchState {
+        arch: arch,
         plt_base_vaddr: plt_base_vaddr,
         plt_base_file_off: plt_base_file_off,
         entries: entries,
@@ -753,25 +887,17 @@ pub fn deserialize_hotpatch_state(buf: Slice<u8>) -> ![AllocErr, HydrateErr] Hot
     }
 }
 
-fn alloc_int3_padded_slot(code: Slice<u8>, slot_cap: usize) -> !AllocErr Vec<u8> {
+fn alloc_trap_padded_slot(arch: ElfArch, code: Slice<u8>, slot_cap: usize) -> !AllocErr Vec<u8> {
     let code_len = code.len();
-    var slot_buf = Vec<u8>.try_with_capacity(slot_cap)!;
+    var slot_buf = alloc_zeroed_bytes(slot_cap)!;
     if slot_cap > 0usize {
-        unsafe {
-            let base = slot_buf.ref.as_addr();
-            if code_len > 0usize {
-                builtin.mem.copy_bytes_nonoverlapping(base, code.ptr().addr(), code_len);
+        if code_len > 0usize {
+            unsafe {
+                builtin.mem.copy_bytes_nonoverlapping(slot_buf.ref.as_addr(), code.ptr().addr(), code_len);
             }
-            if slot_cap > code_len {
-                builtin
-                    .mem
-                    .set_bytes(
-                        builtin.math.wrapping_add(base, code_len),
-                        X86_INT3_BYTE,
-                        slot_cap - code_len,
-                    );
-            }
-            slot_buf.ref.set_len(slot_cap);
+        }
+        if slot_cap > code_len {
+            fill_trap_bytes(arch, slot_buf.as_slice(), code_len, slot_cap - code_len);
         }
     }
     slot_buf
@@ -783,18 +909,21 @@ fn apply_hotpatch_outbound_relocs(
     target_vaddr: u64,
     patch: DirtyCguPatch,
 ) -> !HydrateErr void {
+    let arch = state.arch.*;
     let rel_n = patch.outbound_relocs.len().min(patch.outbound_target_plt_slots.len());
     for i in 0usize..rel_n {
         let rel = patch.outbound_relocs[i].*;
         let target_plt_va = state.plt_vaddr_for(patch.outbound_target_plt_slots[i].*);
         let place_va = target_vaddr + rel.offset.as(u64);
-        apply_x86_64_reloc(
+        apply_reloc_for_arch(
+            arch,
             slot_buf,
             rel.offset.as(usize),
-            rel.kind,
+            compact_reloc_kind(rel),
             target_plt_va,
             rel.addend.as(i64),
             place_va,
+            0u64,
             0u64,
             target_plt_va,
             false,
@@ -860,10 +989,11 @@ where
         target_cap = compute_initial_slot_cap(new_len);
     }
 
-    -- Pre-allocate slot & INT3 buffers via SIMD/SWAR bulk memcpy/memset BEFORE opening fd or mutating state
-    var slot_buf = alloc_int3_padded_slot(patch.new_code, target_cap.as(usize))!;
-    var int3_old = if need_reloc {
-        alloc_int3_padded_slot(patch.new_code.slice(0usize, 0usize).unwrap(), old_cap.as(usize))!
+    -- Pre-allocate slot & trap buffers BEFORE opening fd or mutating state
+    let arch = state.arch.*;
+    var slot_buf = alloc_trap_padded_slot(arch, patch.new_code, target_cap.as(usize))!;
+    var trap_old = if need_reloc {
+        alloc_trap_padded_slot(arch, patch.new_code.slice(0usize, 0usize).unwrap(), old_cap.as(usize))!
     } else {
         Vec<u8>.new()
     }
@@ -875,7 +1005,8 @@ where
 
     var relocated = false;
     var allocated_blk = SlackBlock { file_off: 0u64, vaddr: 0u64, capacity: 0u64 }
-    var tramp = Array<u8, 8usize>.from_repeat(0u8);
+    var tramp = Array<u8, 16usize>.from_repeat(0u8);
+    var tramp_len: usize = 0usize;
     let plt_va = state.plt_vaddr_for(entry.plt_slot_idx);
     let plt_off = state.plt_file_off_for(entry.plt_slot_idx);
 
@@ -891,29 +1022,28 @@ where
         target_cap = blk.capacity;
         let new_cap_usize = target_cap.as(usize);
         if slot_buf.len() < new_cap_usize {
-            let extra = new_cap_usize - slot_buf.len();
+            let old_len = slot_buf.len();
+            let extra = new_cap_usize - old_len;
             if slot_buf.try_reserve(extra) is error ae do {
                 state.rollback_slack_alloc(allocated_blk);
                 let _ = unsafe { linux.close(fd) }
                 return error ae;
             }
             unsafe {
-                builtin
-                    .mem
-                    .set_bytes(
-                        builtin.math.wrapping_add(slot_buf.ref.as_addr(), slot_buf.len()),
-                        X86_INT3_BYTE,
-                        extra,
-                    );
                 slot_buf.ref.set_len(new_cap_usize);
             }
+            fill_trap_bytes(arch, slot_buf.as_slice(), old_len, extra);
         }
 
         -- Validate trampoline displacement & pre-reserve `free_list` BEFORE touching disk
-        if write_hotpatch_trampoline(tramp.as_slice(), 0u64, plt_va, target_vaddr) is error he do {
-            state.rollback_slack_alloc(allocated_blk);
-            let _ = unsafe { linux.close(fd) }
-            return error he;
+        let tramp_res = write_hotpatch_trampoline_for_arch(arch, tramp.as_slice(), 0u64, plt_va, target_vaddr);
+        tramp_res match {
+            w! => tramp_len = w,
+            error he => {
+                state.rollback_slack_alloc(allocated_blk);
+                let _ = unsafe { linux.close(fd) }
+                return error he;
+            },
         }
         if state.free_list.try_reserve(1usize) is error ae do {
             state.rollback_slack_alloc(allocated_blk);
@@ -930,7 +1060,7 @@ where
         return error he;
     }
 
-    -- `pwrite` ONLY the dirty slot (+ 8B trampoline if relocated)
+    -- `pwrite` ONLY the dirty slot (+ trampoline if relocated)
     if pwrite_all_at(fd, target_off, slot_buf.as_slice()) is error _ do {
         if relocated {
             state.rollback_slack_alloc(allocated_blk);
@@ -940,12 +1070,14 @@ where
     }
 
     if relocated {
-        if pwrite_all_at(fd, old_off, int3_old.as_slice()) is error _ do {
+        if pwrite_all_at(fd, old_off, trap_old.as_slice()) is error _ do {
             state.rollback_slack_alloc(allocated_blk);
             let _ = unsafe { linux.close(fd) }
             return error HydrateErr.IoFailed;
         }
-        if pwrite_all_at(fd, plt_off, tramp.as_slice()) is error _ do {
+        let tramp_full = tramp.as_slice();
+        let tramp_slice = tramp_full.slice(0usize, tramp_len).unwrap();
+        if pwrite_all_at(fd, plt_off, tramp_slice) is error _ do {
             state.rollback_slack_alloc(allocated_blk);
             let _ = unsafe { linux.close(fd) }
             return error HydrateErr.IoFailed;
