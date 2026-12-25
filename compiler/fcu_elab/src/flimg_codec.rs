@@ -99,6 +99,8 @@ const PRES_CONST_TY: u32 = 1 << 16;
 
 const PRES_SYMBOL_ENUM: u32 = 1 << 17;
 
+const PRES_MEMBER_DEFAULTS: u32 = 1 << 18;
+
 // ── TermSection Compact Codec Tags ──────────────────────────────────────────
 
 const TTAG_ANY: u8 = 0;
@@ -2171,6 +2173,7 @@ struct RawDeclMetaRec {
     pipeline_projection_disk: Option<u32>,
     const_ty: Option<u32>,
     symbol_enum_syms: Option<Vec<u32>>,
+    member_default_terms: Option<Vec<u32>>,
 }
 
 fn decode_semantic_meta_blob(
@@ -2496,6 +2499,16 @@ fn decode_semantic_meta_blob(
         } else {
             None
         };
+        let member_default_terms = if (mask & PRES_MEMBER_DEFAULTS) != 0 {
+            let n = r.get_u32()? as usize;
+            let mut terms = Vec::with_capacity(n);
+            for _ in 0..n {
+                terms.push(r.get_u32()?);
+            }
+            Some(terms)
+        } else {
+            None
+        };
         out.push(RawDeclMetaRec {
             parent_disk,
             module_rel,
@@ -2517,6 +2530,7 @@ fn decode_semantic_meta_blob(
             pipeline_projection_disk,
             const_ty,
             symbol_enum_syms,
+            member_default_terms,
         });
     }
     Ok((parents, out))
@@ -2825,6 +2839,7 @@ pub fn export_package_to_flimg_with_exec<S: std::hash::BuildHasher>(
             let contract_opt = fcu.decls.contracts.get(decl.0).copied();
             let pattern_enum_opt = fcu.pattern_enums.read().get(&decl).cloned();
             let symbol_enum_opt = fcu.symbol_enums.read().get(&decl).cloned();
+            let member_defaults_opt = fcu.member_default_values.read().get(&decl).cloned();
             let synth_method_opt = fcu.decls.synth_methods.read().get(&decl).cloned();
             let ext_link_name_opt = fcu.decls.external_link_names.read().get(&decl).cloned();
             let target_features_opt = fcu.decls.target_features(decl);
@@ -2881,6 +2896,9 @@ pub fn export_package_to_flimg_with_exec<S: std::hash::BuildHasher>(
             }
             if symbol_enum_opt.is_some() {
                 mask |= PRES_SYMBOL_ENUM;
+            }
+            if member_defaults_opt.is_some() {
+                mask |= PRES_MEMBER_DEFAULTS;
             }
             if const_opt.is_some() {
                 mask |= PRES_CONST_TY;
@@ -3120,6 +3138,13 @@ pub fn export_package_to_flimg_with_exec<S: std::hash::BuildHasher>(
                 meta_blob.put_u32(syms.len() as u32);
                 for s in syms {
                     meta_blob.put_u32(encoder.encode_sym(s));
+                }
+            }
+            if let Some(defaults) = member_defaults_opt {
+                meta_blob.put_u32(defaults.len() as u32);
+                for d in defaults {
+                    let encoded = d.map_or(u32::MAX, |t| encoder.encode_term(t, 0));
+                    meta_blob.put_u32(encoded);
                 }
             }
         }
@@ -3750,6 +3775,19 @@ pub fn mount_upstream_flimg(
                     .map(|&s_idx| intern_flimg_str(str_pool, &fcu.pool, &mut sym_cache, s_idx))
                     .collect();
                 fcu.symbol_enums.write().insert(decl_id, syms);
+            }
+            if let Some(default_indices) = &rec.member_default_terms {
+                let defaults: Vec<Option<TermId>> = default_indices
+                    .iter()
+                    .map(|&t_idx| {
+                        if t_idx == u32::MAX {
+                            None
+                        } else {
+                            term_table.get(t_idx as usize).copied()
+                        }
+                    })
+                    .collect();
+                fcu.member_default_values.write().insert(decl_id, defaults);
             }
             if let Some(sm) = &rec.synth_method {
                 let target_ty = term_table

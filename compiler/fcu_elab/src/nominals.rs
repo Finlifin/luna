@@ -1404,6 +1404,10 @@ pub fn elaborate_nominal_header(
                     .register_member_attr_objects(decl, objs);
             }
             if any_default {
+                pt.fcu
+                    .member_default_values
+                    .write()
+                    .insert(decl, field_defaults.clone());
                 exec.comptime_services
                     .register_member_default_values(decl, field_defaults);
             }

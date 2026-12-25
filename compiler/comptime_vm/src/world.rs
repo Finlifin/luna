@@ -943,7 +943,9 @@ impl<E: UnitExecutor> ComptimeHost for FcuComptimeHost<'_, '_, E> {
     }
 
     fn member_default_values(&self, decl: DeclId) -> Option<Vec<Option<TermId>>> {
-        self.services.and_then(|s| s.member_default_values(decl))
+        self.services
+            .and_then(|s| s.member_default_values(decl))
+            .or_else(|| self.pt.fcu.member_default_values.read().get(&decl).cloned())
     }
 }
 

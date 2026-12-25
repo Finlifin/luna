@@ -726,6 +726,9 @@ pub struct Fcu {
     pub symbol_enums: parking_lot::RwLock<
         rustc_hash::FxHashMap<semantic_pool::DeclId, Vec<semantic_pool::SymId>>,
     >,
+    pub member_default_values: parking_lot::RwLock<
+        rustc_hash::FxHashMap<semantic_pool::DeclId, Vec<Option<semantic_pool::TermId>>>,
+    >,
     pub param_refinements: parking_lot::RwLock<
         rustc_hash::FxHashMap<(semantic_pool::DeclId, usize), (semantic_pool::FileId, u32)>,
     >,
@@ -816,6 +819,7 @@ impl Fcu {
             refinements: RefinementPool::new(),
             pattern_enums: parking_lot::RwLock::new(rustc_hash::FxHashMap::default()),
             symbol_enums: parking_lot::RwLock::new(rustc_hash::FxHashMap::default()),
+            member_default_values: parking_lot::RwLock::new(rustc_hash::FxHashMap::default()),
             param_refinements: parking_lot::RwLock::new(rustc_hash::FxHashMap::default()),
             field_call_contracts: parking_lot::RwLock::new(rustc_hash::FxHashMap::default()),
             link_libs: parking_lot::RwLock::new(Vec::new()),
