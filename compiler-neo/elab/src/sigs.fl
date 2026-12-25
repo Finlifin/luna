@@ -233,6 +233,7 @@ struct Binder {
     -- when replaying a reach recipe for a concrete implementation.
     reach_signature: ?TermId = null,
     pattern_owner: bool = false,
+    in_param_type: bool = false,
     frames: u32 = 0u32,
     scope_start: usize = 0usize,
     params: Vec<CallableParam>,
@@ -242,6 +243,7 @@ struct Binder {
     quote_captures: ?cmtt.QuoteCaptures = null,
     invocations: ?*infra_invocations.Invocations = null,
     runtime_scope: ?*expr_runtime.RuntimeScope = null,
+
     -- An enclosing impl shares type substitution slots, but must not
     -- resolve its lexical names against the method's local variables.
     alias_scope: ?*expr_runtime.RuntimeScope = null,
@@ -566,7 +568,9 @@ fn component_ref(
     .local: ?*PoolLocal = null,
 ) -> TypeRef {
     return TypeRef.pure_core(child) while not parent.has_runtime_env();
-    pool.try_instantiate(TypeRef.with_env(child, parent.env), Slice<TypeRef>.empty(), .local = local).unwrap()
+    pool
+        .try_instantiate(TypeRef.with_env(child, parent.env), Slice<TypeRef>.empty(), .local = local)
+        .unwrap()
 }
 
 fn append_error_members(pool: *luna_pool.SemanticPool, out: *Vec<TermId>, term: TermId) {
@@ -609,23 +613,13 @@ fn normalize_instance_type(
     normalize_associated(scope.ref, unit, ty, depth)
 }
 
-fn normalize_component(
-    scope: *Binder,
-    unit: *UnitElab,
-    ty: TypeRef,
-    depth: u32,
-) -> !ElabErr TypeRef {
+fn normalize_component(scope: *Binder, unit: *UnitElab, ty: TypeRef, depth: u32) -> !ElabErr TypeRef {
     return ty while not contains_associated_type(scope.fc.*.pool, ty.core, 0u32);
     return error ElabErr.BudgetExhausted while depth >= 64u32;
     normalize_associated(scope, unit, ty, depth)
 }
 
-fn normalize_associated(
-    scope: *Binder,
-    unit: *UnitElab,
-    ty: TypeRef,
-    depth: u32,
-) -> !ElabErr TypeRef {
+fn normalize_associated(scope: *Binder, unit: *UnitElab, ty: TypeRef, depth: u32) -> !ElabErr TypeRef {
     let pool = scope.fc.*.pool;
     let local = scope.pool_local.*;
     let tag = pool.tag_of(ty.core);
@@ -673,7 +667,12 @@ fn normalize_associated(
             slots.push(pool.try_bound(0u32, i.as(u32), 0u32, .local = local).unwrap());
         }
         let row_shape =
-            pool.error_result(pool.try_bound(0u32, 0u32, 0u32, .local = local).unwrap(), slots.as_slice(), .local = local);
+            pool
+                .error_result(
+                    pool.try_bound(0u32, 0u32, 0u32, .local = local).unwrap(),
+                    slots.as_slice(),
+                    .local = local,
+                );
         let merged = pool.subst_term(row_shape, inputs.as_slice(), .local = local);
         let merged_ok =
             TermId.from_raw(pool.extra_word(merged.core, 0usize).unwrap()).ok_or(ElabErr.InvalidType)!;
@@ -721,7 +720,9 @@ fn normalize_associated(
                 } else {
                     current =
                         TypeRef
-                            .pure_core(pool.intern(tag, pool.data_of(ty.core), words.as_slice(), .local = local));
+                            .pure_core(
+                                pool.intern(tag, pool.data_of(ty.core), words.as_slice(), .local = local),
+                            );
                 }
             } else {
                 var shape_words = Vec<u32>.new();
@@ -733,7 +734,8 @@ fn normalize_associated(
                             .comptime_val => 1u32,
                             .runtime_val => 2u32,
                         }
-                        shape_words.push(pool.try_bound(0u32, slot, sort, .local = local).unwrap().raw_u32());
+                        shape_words
+                            .push(pool.try_bound(0u32, slot, sort, .local = local).unwrap().raw_u32());
                         slot += 1u32;
                     } else {
                         shape_words.push(pool.extra_word(ty.core, i).unwrap());
@@ -783,6 +785,7 @@ fn bind_parameters(
     let root = hir.node(item.node).unwrap();
     if binder.ref.parent() is parent? do {
         let outer = input.owner(parent).ok_or(ElabErr.InvalidDeclaration)!;
+
         -- Inherited defaults receive the trait arguments in the same
         -- prefix where an override receives its impl arguments.
         if outer.item_tag matches .impl_def or .impl_trait_def or .trait_def {
@@ -875,9 +878,7 @@ fn bind_parameters(
             .body
             .instance_type(fc.pool, TypeRef.with_env(ret, env), unit.subst.as_slice())
             .ok_or(ElabErr.InvalidCall)!;
-    unit
-        .result
-        .* = if unit.subst.is_empty() {
+    unit.result.* = if unit.subst.is_empty() {
         raw_result
     } else {
         normalize_instance_type<fc>(input, unit, raw_result, 0u32, .local = local)!
@@ -948,22 +949,30 @@ fn bind_parameters(
         return error ElabErr.InvalidDeclaration while hidden.len() + atoms.len() > u16.MAX.as(usize);
         for i in 0usize..hidden.len() {
             let t = hidden[i].*;
-            let local = unit.body.push_local(LocalMeta {
-                name: SymId.empty,
-                ty: t,
-                is_mutable: false,
-                is_comptime: false,
-                is_param: false,
-                is_env_param: true,
-            })! {
+            let local = unit
+                .body
+                .push_local(
+                    LocalMeta {
+                        name: SymId.empty,
+                        ty: t,
+                        is_mutable: false,
+                        is_comptime: false,
+                        is_param: false,
+                        is_env_param: true,
+                    },
+                )! {
                 _ => return error ElabErr.InvalidDeclaration,
             }
-            unit.body.push_env_param(RuntimeEnvParam {
-                local: local,
-                hole_index: slot,
-                by_pointer: fc.pool.is_thin_pointer(t.core),
-                ty: t.core,
-            })! {
+            unit
+                .body
+                .push_env_param(
+                    RuntimeEnvParam {
+                        local: local,
+                        hole_index: slot,
+                        by_pointer: fc.pool.is_thin_pointer(t.core),
+                        ty: t.core,
+                    },
+                )! {
                 _ => return error ElabErr.InvalidDeclaration,
             }
             slot += 1u16;
@@ -1225,11 +1234,14 @@ test specialized_trait_default_keeps_receiver_arguments_distinct_from_method_arg
     let witness = body.ref.witnesses_slice()[0usize].*;
     std.panic.assert(witness.kind matches .caller_assumption(_));
 
-    var assumptions = infra_contracts.body_assumptions<fc.ref>(
-        input, id, .actuals = args.as_slice(), .frame = body.impl_frame,
-    ).unwrap();
+    var assumptions =
+        infra_contracts
+            .body_assumptions<fc.ref>(input, id, .actuals = args.as_slice(), .frame = body.impl_frame)
+            .unwrap();
     let inputs = assumptions.ref.ptc.arguments(args.as_slice().slice(0usize, 1usize).unwrap());
-    let prop = luna_resolution.PtcProp.trait_sat {
+    let prop = luna_resolution
+        .PtcProp
+        .trait_sat {
         subject: witness.subject,
         trait_decl: witness.trait_decl,
         args: inputs,

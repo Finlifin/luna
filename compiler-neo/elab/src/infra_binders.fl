@@ -30,7 +30,11 @@ impl:binders Binder {
     fn parameter(*self, id: HirNodeId) -> !ElabErr TermId {
         let hir = self.input.hir.*;
         if hir.child(id, 0usize) is ty? do {
-            return self.resolve(ty);
+            let prev = self.in_param_type.*;
+            self.in_param_type.* = true;
+            let resolved = self.resolve(ty);
+            self.in_param_type.* = prev;
+            return resolved;
         }
         let node = hir.node(id).unwrap();
 
@@ -174,12 +178,13 @@ impl:binders Binder {
             if collector is slot? do {
                 let wrapper = [sig.raw_u32(), slot];
 
-                return pool.intern(
-                    RawTermTag.nf_function_collected,
-                    0u32,
-                    wrapper.as_slice(),
-                    .local = self.pool_local.*,
-                );
+                return pool
+                    .intern(
+                        RawTermTag.nf_function_collected,
+                        0u32,
+                        wrapper.as_slice(),
+                        .local = self.pool_local.*,
+                    );
             }
             sig = pool.alloc_term(RawTermTag.nf_function, sig.raw_u32(), .local = self.pool_local.*);
         }
@@ -395,7 +400,14 @@ impl:binders Binder {
                             at += 1usize;
                         }
 
-                        fc.pool.intern(RawTermTag.val_nominal, 0u32, words.as_slice(), .local = self.pool_local.*)
+                        fc
+                            .pool
+                            .intern(
+                                RawTermTag.val_nominal,
+                                0u32,
+                                words.as_slice(),
+                                .local = self.pool_local.*,
+                            )
                     },
                     not has(parameter.flags, 128u16) and at < args.len() => {
                         address = address_at(addresses, false, at);

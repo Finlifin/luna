@@ -546,7 +546,12 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             } else {
                 member
             }
-            slots.push(pool.try_bound(0u32, inputs.len().as(u32), 0u32, .local = self.pt.*.pool_local).unwrap());
+            slots
+                .push(
+                    pool
+                        .try_bound(0u32, inputs.len().as(u32), 0u32, .local = self.pt.*.pool_local)
+                        .unwrap(),
+                );
             inputs.push(actual);
         }
 
@@ -560,7 +565,12 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             errors.push(self.signature_term(merged.core, i)!);
         }
         let core =
-            pool.error_result(self.signature_term(merged.core, 0usize)!, errors.as_slice(), .local = self.pt.*.pool_local);
+            pool
+                .error_result(
+                    self.signature_term(merged.core, 0usize)!,
+                    errors.as_slice(),
+                    .local = self.pt.*.pool_local,
+                );
         self.component(merged, core)
     }
 
@@ -573,7 +583,14 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let out = self.component(normalized, reduced);
         sigs
             .normalize_instance_type<
-                fc>(self.input.*, self.unit.*, out, 0u32, .owner = self.source_owner(), .local = self.pt.*.pool_local)
+                fc>(
+                self.input.*,
+                self.unit.*,
+                out,
+                0u32,
+                .owner = self.source_owner(),
+                .local = self.pt.*.pool_local,
+            )
     }
 
     -- A field projection substitutes the actual arguments into a declared
@@ -1138,6 +1155,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         -- An inline trial only checks the branch's type. Its rows are
         -- rolled back before the selected branch requests any values.
         return while self.checking_inline.*;
+
         -- Parameters belong to the visible contract, even when the
         -- selected implementation and its signature live in a different file.
         let owner? = source.owner(source.default_owner.unwrap_or(decl)) else { return; }
@@ -1366,6 +1384,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 )!;
         } else {
             return error ElabErr.InvalidCall while explicit;
+            clauses.input.default_owner = null;
         }
 
         -- A specialized method retains the origins fixed by its receiver.
@@ -1469,9 +1488,7 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 }
             }
         }
-        sig = self.positional_signature(
-            sig, clauses.input, args.as_slice(), params, metas.len(), env.ref,
-        )!;
+        sig = self.positional_signature(sig, clauses.input, args.as_slice(), params, metas.len(), env.ref)!;
         if invoke.receiver is receiver? do {
             if not clauses.infer_runtime {
                 let formal = self.signature_term(sig, 2usize)!;
@@ -1773,6 +1790,13 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         }
         if (self.checking_contract.* or self.spec_depth.* != 0u32) and out.core == TermId.ty_memory_effect {
             return spec_views.effect_result(self, call);
+        }
+        if
+            self.in_predicate.*
+                and (self.checking_contract.* or self.spec_depth.* != 0u32)
+                and out.core == TermId.ty_bool
+        {
+            return spec_views.predicate_result(self, call);
         }
         call
     }

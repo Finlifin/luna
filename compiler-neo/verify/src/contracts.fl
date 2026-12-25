@@ -184,12 +184,15 @@ fn abstract_view(
     let recipes = symbolic.ok_or(VerifyErr.CfgMalformed)!;
     return error VerifyErr.MemoryBudgetExceeded(id) while recipes.len() >= 65536usize;
     return error VerifyErr.CfgMalformed while path.root != .param or path.ordinal != 0u32;
-    recipes.push(PendingView {
-        path: path,
-        member: member,
-        subject: subject.core,
-        implementation: concrete_impl,
-    });
+    recipes
+        .push(
+            PendingView {
+                path: path,
+                member: member,
+                subject: subject.core,
+                implementation: concrete_impl,
+            },
+        );
     out.push(path);
 }
 
@@ -198,25 +201,27 @@ impl PendingView {
         let actual = receiver_term(pool, self.path)!;
         if self.implementation is decl? do {
             let selected = pool.alloc_term(luna_pool.RawTermTag.nominal_nullary, decl.raw_u32());
-            let args = [
-                self.member.raw_u32(),
-                TermId.ty_memory_view.raw_u32(),
-                2u32,
-                1u32,
-                self.subject.raw_u32(),
-                selected.raw_u32(),
-                actual.raw_u32(),
-            ];
+            let args =
+                [
+                    self.member.raw_u32(),
+                    TermId.ty_memory_view.raw_u32(),
+                    2u32,
+                    1u32,
+                    self.subject.raw_u32(),
+                    selected.raw_u32(),
+                    actual.raw_u32(),
+                ];
             return pool.intern(luna_pool.RawTermTag.comptime_call, 0u32, args.as_slice());
         }
-        let args = [
-            self.member.raw_u32(),
-            TermId.ty_memory_view.raw_u32(),
-            1u32,
-            1u32,
-            self.subject.raw_u32(),
-            actual.raw_u32(),
-        ];
+        let args =
+            [
+                self.member.raw_u32(),
+                TermId.ty_memory_view.raw_u32(),
+                1u32,
+                1u32,
+                self.subject.raw_u32(),
+                actual.raw_u32(),
+            ];
         pool.intern(luna_pool.RawTermTag.comptime_call, 0u32, args.as_slice())
     }
 }
@@ -251,6 +256,7 @@ fn view_recipe(pool: *SemanticPool, path: Place, symbolic: Slice<PendingView>) -
             let (p, _, _) = found;
             return term while p == path;
         }
+
         -- Reject a broken round trip even if a later witness has the
         -- same path. No borrowed search state crosses publication.
         return null;
@@ -642,6 +648,34 @@ fn views(
                 .fc = fc,
             )!;
         },
+        .control_flow(.branch { condition: _, yes, no: no? }) => {
+            views(
+                pool,
+                body,
+                yes,
+                out,
+                depth + 1u32,
+                .bindings = bindings,
+                .slot = slot,
+                .symbolic = symbolic,
+                .connecting = connecting,
+                .kill_kinds = kill_kinds,
+                .fc = fc,
+            )!;
+            views(
+                pool,
+                body,
+                no,
+                out,
+                depth + 1u32,
+                .bindings = bindings,
+                .slot = slot,
+                .symbolic = symbolic,
+                .connecting = connecting,
+                .kill_kinds = kill_kinds,
+                .fc = fc,
+            )!;
+        },
         .control_flow(.select_arm { scrutinee, plan, ... }) => {
             let p = body.plan_of(plan).ok_or(VerifyErr.CfgMalformed)!;
             return error VerifyErr.CfgMalformed while not p.is_exhaustive or not body.validate_plan(p);
@@ -833,6 +867,47 @@ fn views(
             )!;
             if kill_kinds is kinds? do {
                 mark_cell_roots(out, start_len, kinds, range.is_none());
+            }
+        },
+        -- Callback result view `f(a1, ...)'call_view` (unary kind 5):
+        -- Without a concrete callee, both the callable's own environment
+        -- and all call arguments can contribute to the returned view.
+        .spec_op(.unary { kind: 5u8, operand }) => {
+            let site = (calls.Call.read(body, operand)!).ok_or(VerifyErr.CfgMalformed)!;
+            let callback = site.function.ok_or(VerifyErr.CfgMalformed)!;
+            let fn_view = BodyExprView<.body = body> { id: callback }
+            if not (fn_view matches .constant(.function(_)) or .call(.function { ... })) {
+                views(
+                    pool,
+                    body,
+                    callback,
+                    out,
+                    depth + 1u32,
+                    .bindings = bindings,
+                    .symbolic = symbolic,
+                    .kill_kinds = kill_kinds,
+                    .fc = fc,
+                )!;
+            }
+            for i in 0usize..site.count() {
+                let arg = site.argument(body, i)!;
+                let arg_view = BodyExprView<.body = body> { id: arg }
+                continue while arg_view
+                    matches .unit_val
+                    or .constant(
+                        .boolean(_) or .signed(_) or .unsigned(_) or .character(_) or .float_bits { ... },
+                    );
+                views(
+                    pool,
+                    body,
+                    arg,
+                    out,
+                    depth + 1u32,
+                    .bindings = bindings,
+                    .symbolic = symbolic,
+                    .kill_kinds = kill_kinds,
+                    .fc = fc,
+                )!;
             }
         },
         .spec_op(.unary { kind: _, operand: x })
@@ -1317,7 +1392,26 @@ fn collect(
                 );
         },
         .control_flow(.branch { ... })
-            if not requirement => outcome_cases.collect(pool, body, id, out, depth, .fc = fc)!,
+            if not requirement =>
+            outcome_cases
+                .collect(
+                    pool,
+                    body,
+                    id,
+                    out,
+                    depth,
+                    .bindings = bindings,
+                    .effect_bindings = effect_bindings,
+                    .fc = fc,
+                )!,
+        .control_flow(.block { statements, result: operand?, ... }) if requirement => {
+            if statements.is_empty() {
+                collect(pool, body, operand, out, depth + 1u32, true, .bindings = bindings, .fc = fc)!;
+            }
+        },
+        .control_flow(.scope { op: .unsafe_scope, child }) if requirement => {
+            collect(pool, body, child, out, depth + 1u32, true, .bindings = bindings, .fc = fc)!;
+        },
         .spec_op(.atomic_effect { kind, view, target }) if not requirement => {
             action(
                 pool,
@@ -1333,20 +1427,69 @@ fn collect(
         },
 
         .arithmetic(.binary { op, left, right }) if op == RawOp.and_op and requirement => {
-            collect(pool, body, left, out, depth + 1u32, true, .fc = fc)!;
-            collect(pool, body, right, out, depth + 1u32, true, .fc = fc)!;
+            collect(pool, body, left, out, depth + 1u32, true, .bindings = bindings, .fc = fc)!;
+            collect(pool, body, right, out, depth + 1u32, true, .bindings = bindings, .fc = fc)!;
+        },
+        .arithmetic(.binary { op, left, right }) if op == RawOp.or_op and requirement => {
+            var lhs = Vec<Fact>.new();
+            var rhs = Vec<Fact>.new();
+            collect(pool, body, left, lhs.ref, depth + 1u32, true, .bindings = bindings, .fc = fc)!;
+            collect(pool, body, right, rhs.ref, depth + 1u32, true, .bindings = bindings, .fc = fc)!;
+            for i in 0usize..lhs.len() {
+                let fact = lhs.get(i).unwrap();
+                if rhs.as_slice().contains(fact.ref) {
+                    return error VerifyErr.MemoryBudgetExceeded(id) while out.len() >= 65536usize;
+                    out.push(fact);
+                }
+            }
         },
 
         .spec_op(
             .condition_check { role: _, condition },
         ) =>
             collect(pool, body, condition, out, depth + 1u32, requirement, .bindings = bindings, .fc = fc)!,
+        .spec_op(.reach_static(x)) if requirement => {
+            var sources = Vec<Place>.new();
+            views(pool, body, x, sources.ref, 0u32, .bindings = bindings, .fc = fc)!;
+            let immortal = Place { root: .immortal, ordinal: 0u32 }
+            for i in 0usize..sources.len() {
+                var src = sources.get(i).unwrap();
+                if src.root == .param {
+                    src.carried = true;
+                }
+                continue while src.private_storage();
+                return error VerifyErr.MemoryBudgetExceeded(id) while out.len() >= 65536usize;
+                out.push(Fact { action: .sub_view, place: src, target: immortal });
+            }
+        },
+        .spec_op(.reach_subset { value: x, bound: y }) if requirement => {
+            var sources = Vec<Place>.new();
+            var targets = Vec<Place>.new();
+            views(pool, body, x, sources.ref, 0u32, .bindings = bindings, .fc = fc)!;
+            views(pool, body, y, targets.ref, 0u32, .bindings = bindings, .fc = fc)!;
+            return error VerifyErr.CfgMalformed while not sources.is_empty() and targets.len() != 1usize;
+            for i in 0usize..sources.len() {
+                var src = sources.get(i).unwrap();
+                if src.root == .param {
+                    src.carried = true;
+                }
+                var dst = targets.get(0usize).unwrap();
+                if dst.root == .param {
+                    dst.carried = true;
+                }
+                continue while src.private_storage() or dst.private_storage();
+                return error VerifyErr.MemoryBudgetExceeded(id) while out.len() >= 65536usize;
+                out.push(Fact { action: .sub_view, place: src, target: dst });
+            }
+        },
         .spec_op(.binary { op, left, right })
             if op == RawOp.mem_sub_view
-                and requirement => action(pool, body, id, .sub_view, left, right, out, .fc = fc)!,
+                and requirement =>
+            action(pool, body, id, .sub_view, left, right, out, .bindings = bindings, .fc = fc)!,
         .spec_op(.binary { op, left, right })
             if op == RawOp.mem_separated
-                and requirement => action(pool, body, id, .separated, left, right, out, .fc = fc)!,
+                and requirement =>
+            action(pool, body, id, .separated, left, right, out, .bindings = bindings, .fc = fc)!,
         .spec_op(.binary { op, left, right }) if op == RawOp.mem_effect_join => {
             collect(
                 pool,
@@ -1464,7 +1607,12 @@ fn contract_data(
                 -- A missing row would strengthen a narrow precondition.
                 return error VerifyErr.CfgMalformed while not append_projection(body, views.ref, i, member);
                 if f.target.projection is other? do {
-                    return error VerifyErr.CfgMalformed while not append_projection(body, views.ref, i, other);
+                    return error VerifyErr.CfgMalformed while not append_projection(
+                        body,
+                        views.ref,
+                        i,
+                        other,
+                    );
                 }
             } else if
                 (f.place.root matches .param or .impl_quote or .env_param)
@@ -1776,9 +1924,15 @@ test separated_contracts_preserve_each_checked_projection {
     let ap = Place { root: .param, ordinal: 0u32, projection: first }
     let cq = Place { root: .param, ordinal: 1u32, projection: second }
     std.panic.assert_eq(decoded.facts.len(), 4usize);
-    std.panic.assert_eq(decoded.facts.get(0usize).unwrap(), Fact { action: .separated, place: ap, target: q });
-    std.panic.assert_eq(decoded.facts.get(1usize).unwrap(), Fact { action: .separated, place: cq, target: p });
-    std.panic.assert_eq(decoded.facts.get(3usize).unwrap(), Fact { action: .separated, place: p, target: q });
+    std
+        .panic
+        .assert_eq(decoded.facts.get(0usize).unwrap(), Fact { action: .separated, place: ap, target: q });
+    std
+        .panic
+        .assert_eq(decoded.facts.get(1usize).unwrap(), Fact { action: .separated, place: cq, target: p });
+    std
+        .panic
+        .assert_eq(decoded.facts.get(3usize).unwrap(), Fact { action: .separated, place: p, target: q });
     let two = decoded.facts.get(2usize).unwrap();
     let pair = [two];
     std.panic.assert(view_relations.separated(pair.as_slice(), cq, ap));
@@ -1789,12 +1943,153 @@ test separated_contracts_preserve_each_checked_projection {
 
     var physical = Vec<u32>.new();
     var members = Vec<u32>.new();
-    let _ = pipeline.encoded_facts(physical.ref, decoded.facts.as_slice(), false, .members = members.ref).unwrap();
+    let _ =
+        pipeline
+            .encoded_facts(physical.ref, decoded.facts.as_slice(), false, .members = members.ref)
+            .unwrap();
     var restored = oracle.Draft.seed();
     restored.decode(physical.as_slice(), .views = members.ref).unwrap();
     std.panic.assert_eq(restored.facts.get(2usize).unwrap(), two);
     members.push(2u32);
     members.push(first.raw_u32());
     var invalid = oracle.Draft.seed();
-    std.panic.assert(invalid.decode(physical.as_slice(), .views = members.ref) matches error VerifyErr.CfgMalformed);
+    std
+        .panic
+        .assert(
+            invalid.decode(physical.as_slice(), .views = members.ref) matches error VerifyErr.CfgMalformed,
+        );
+}
+
+test take_call_view_in_match_and_zero_arg_callback_extracts_places {
+    var pool = SemanticPool.new();
+    let owner = DeclId.new(11u32).unwrap();
+    var b = BodyIrBuilder.new(owner);
+    let ptr_u8 = TypeRef.pure_core(TermId.ty_ptr_u8);
+    let opt_ptr =
+        TypeRef.pure_core(pool.alloc_term(luna_pool.RawTermTag.optional, TermId.ty_ptr_u8.raw_u32()));
+    let view_ty = TypeRef.pure_core(TermId.ty_memory_view);
+    let eff_ty = TypeRef.pure_core(TermId.ty_memory_effect);
+    let u32_ty = TypeRef.pure_core(TermId.ty_u32);
+
+    -- Closure parameters: param 0 = opt: ?*u8, param 1 = f: %c fn(*u8) -> u32, param 2 = g: %c fn() -> u32
+    let fn_arg = pool.alloc_term(luna_pool.RawTermTag.val_int, 0u32);
+    let _ = fn_arg;
+    let opt_param = b.push_local(memory_tests.param(opt_ptr)).unwrap();
+    let f_param = b.push_local(memory_tests.param(ptr_u8)).unwrap();
+    let g_param = b.push_local(memory_tests.param(ptr_u8)).unwrap();
+    let opt_read = b.local_read(opt_param).unwrap();
+    let f_read = b.local_read(f_param).unwrap();
+    let g_read = b.local_read(g_param).unwrap();
+
+    -- Arm 0: `v? => f(v)'call_view`
+    var bind_meta = memory_tests.param(ptr_u8);
+    bind_meta.is_param = false;
+    let bound_v = b.push_local(bind_meta).unwrap();
+    let v_read = b.local_read(bound_v).unwrap();
+    let call_fv = b.call(f_read, [v_read].as_slice(), u32_ty).unwrap();
+    let cv_fv = b.push_expr(RawOp.mem_spec_unary, luna_body_ir.pack_sub(5u8, call_fv.raw_u32()), view_ty);
+    let wild = b.push_pattern(luna_body_ir.RawPatOp.wild, 0u64);
+    let bind_pat = b.bind_pattern(bound_v, wild).unwrap();
+    let some_pat = b.push_pattern(luna_body_ir.RawPatOp.optional_present, pack2(bind_pat.raw_u32(), 0u32));
+
+    -- Arm 1: `null => g()'call_view` (0-arg callback!)
+    let call_g = b.call(g_read, Slice<ExprId>.empty(), u32_ty).unwrap();
+    let cv_g = b.push_expr(RawOp.mem_spec_unary, luna_body_ir.pack_sub(5u8, call_g.raw_u32()), view_ty);
+    let none_pat = b.push_pattern(luna_body_ir.RawPatOp.optional_absent, 0u64);
+
+    let arms =
+        [
+            luna_body_ir.MatchArm { pattern: some_pat, body: cv_fv },
+            luna_body_ir.MatchArm { pattern: none_pat, body: cv_g },
+        ];
+    let plan = b.compile_match(opt_ptr, arms.as_slice()).unwrap();
+    let m = b.match_expr(opt_read, plan, view_ty).unwrap();
+    let read_eff =
+        b
+            .packet_expr(
+                RawOp.mem_effect_atomic,
+                .word(0u32),
+                [BodyOperand.expr(m), .word(u32.MAX)].as_slice(),
+                eff_ty,
+            )
+            .unwrap();
+    var contract = BodyContracts.EMPTY;
+    contract.outcomes_exprs = b.push_exprs([read_eff].as_slice()).unwrap();
+    b.set_contracts(contract).unwrap();
+    let body = b.finish(opt_read).unwrap();
+
+    let facts = declared(body.ref, .pool = pool.ref).unwrap();
+    var saw_opt = false;
+    var saw_f = false;
+    var saw_g = false;
+    let p1 = Place { root: .param, ordinal: 1u32 }
+    let p2 = Place { root: .param, ordinal: 2u32 }
+    for i in 0usize..facts.len() {
+        let fact = facts.get(i).unwrap();
+        std.panic.assert_eq(fact.action, Action.read);
+        if fact.place.root == .param and fact.place.ordinal == 0u32 {
+            saw_opt = true;
+        } else if fact.place == p1 {
+            saw_f = true;
+        } else if fact.place == p2 {
+            saw_g = true;
+        }
+    }
+    std.panic.assert(saw_opt and saw_f and saw_g);
+}
+
+test requires_disjunction_intersects_soundly_and_accepts_reach_static {
+    var pool = SemanticPool.new();
+    let owner = DeclId.new(12u32).unwrap();
+    var b = BodyIrBuilder.new(owner);
+    let ptr_u8 = TypeRef.pure_core(TermId.ty_ptr_u8);
+    let view_ty = TypeRef.pure_core(TermId.ty_memory_view);
+    let bool_ty = TypeRef.pure_core(TermId.ty_bool);
+
+    let p0 = b.push_local(memory_tests.param(ptr_u8)).unwrap();
+    let p1 = b.push_local(memory_tests.param(ptr_u8)).unwrap();
+    let cb = b.push_local(memory_tests.param(ptr_u8)).unwrap();
+    let r0 = b.local_read(p0).unwrap();
+    let r1 = b.local_read(p1).unwrap();
+    let rcb = b.local_read(cb).unwrap();
+    let v0 = b.push_expr(RawOp.mem_ref_cell_view, pack2(r0.raw_u32(), u32.MAX), view_ty);
+    let v1 = b.push_expr(RawOp.mem_ref_cell_view, pack2(r1.raw_u32(), u32.MAX), view_ty);
+    let sep1 = b.push_expr(RawOp.mem_separated, pack2(v0.raw_u32(), v1.raw_u32()), bool_ty);
+    let sep2 = b.push_expr(RawOp.mem_separated, pack2(v0.raw_u32(), v1.raw_u32()), bool_ty);
+    let rep = b.push_expr(RawOp.callback_repeatable, rcb.raw_u32().as(u64), bool_ty);
+    let ret = b.push_expr(RawOp.callback_returns_only, rcb.raw_u32().as(u64), bool_ty);
+    let lhs = b.push_expr(RawOp.and_op, pack2(sep1.raw_u32(), rep.raw_u32()), bool_ty);
+    let rhs = b.push_expr(RawOp.and_op, pack2(sep2.raw_u32(), ret.raw_u32()), bool_ty);
+    let disj = b.push_expr(RawOp.or_op, pack2(lhs.raw_u32(), rhs.raw_u32()), bool_ty);
+    let rstatic = b.push_expr(RawOp.mem_reach_static, r0.raw_u32().as(u64), bool_ty);
+
+    var contract = BodyContracts.EMPTY;
+    contract.requires_exprs = b.push_exprs([disj, rstatic].as_slice()).unwrap();
+    b.set_contracts(contract).unwrap();
+    let body = b.finish(r0).unwrap();
+
+    let facts = declared(body.ref, .pool = pool.ref).unwrap();
+    std.panic.assert_eq(facts.len(), 2usize);
+    std
+        .panic
+        .assert_eq(
+            facts.get(0usize).unwrap(),
+            Fact {
+                action: .separated,
+                place: Place { root: .param, ordinal: 0u32 },
+                target: Place { root: .param, ordinal: 1u32 },
+            },
+        );
+    std
+        .panic
+        .assert_eq(
+            facts.get(1usize).unwrap(),
+            Fact {
+                action: .sub_view,
+                place: Place { root: .param, ordinal: 0u32, carried: true },
+                target: Place { root: .immortal, ordinal: 0u32 },
+            },
+        );
+    let cb_facts = callbacks.declared(body.ref).unwrap();
+    std.panic.assert(cb_facts.parameters.is_empty());
 }

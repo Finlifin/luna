@@ -67,11 +67,48 @@ fn collect(body: *BodyIr, id: ExprId, out: *Evidence, depth: u32) -> !VerifyErr 
             collect(body, left, out, depth + 1u32)!;
             collect(body, right, out, depth + 1u32)!;
         },
+        .arithmetic(.binary { op, left, right }) if op == .or_op => {
+            var lhs = Evidence {}
+            var rhs = Evidence {}
+            collect(body, left, lhs.ref, depth + 1u32)!;
+            collect(body, right, rhs.ref, depth + 1u32)!;
+            for i in 0usize..lhs.parameters.len() {
+                let item = lhs.parameters.get(i).unwrap();
+                if rhs.parameters.as_slice().contains(item.ref) {
+                    if add(out.parameters, item) and item.kind == .repeatable {
+                        for j in 0usize..lhs.bindings.len() {
+                            let local = lhs.bindings.get(j).unwrap();
+                            if rhs.bindings.as_slice().contains(local.ref) {
+                                if not out.bindings.as_slice().contains(local.ref) {
+                                    out.bindings.push(local);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        .control_flow(.block { statements, result: operand?, ... }) if statements.is_empty() => {
+            collect(body, operand, out, depth + 1u32)!;
+        },
+        .control_flow(.scope { op: .unsafe_scope, child }) => {
+            collect(body, child, out, depth + 1u32)!;
+        },
         .spec_op(.condition_check { role: _, condition }) => collect(body, condition, out, depth + 1u32)!,
         .spec_op(.repeatable(value))
         or .spec_op(.nonescaping_args(value))
         or .spec_op(.returns_only(value)) => {
-            let read = BodyExprView<.body = body> { id: value }
+            var cur = value;
+            for _ in 0usize..16usize {
+                let inner = BodyExprView<.body = body> { id: cur }
+                if inner is .control_flow(.block { statements, result: next?, ... }) do {
+                    break while not statements.is_empty();
+                    cur = next;
+                    continue;
+                }
+                break;
+            }
+            let read = BodyExprView<.body = body> { id: cur }
             let .local_read(local) = read else { return error VerifyErr.CfgMalformed; }
             let place = Place.local(body, local)!;
             let slot = body.locals_slice()[local.index()].*;

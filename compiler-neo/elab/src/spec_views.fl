@@ -713,6 +713,8 @@ pub fn view_decision(
     -- no certificate.
     return null while not (kind
         matches .match_expr
+        or .if_expr
+        or .take_view
         or .inline_control
         or .block_expr
         or .call
@@ -1398,7 +1400,8 @@ struct Path {
 -- Collect from result to input. A wrapper may forward any one of its
 -- parameters. Branches and computations require the full spec evaluator.
 fn trace(fc: *Fcu, source: *UnitInput, owner: HirOwnerRecord, id: HirNodeId, path: *Path) -> ?usize
-where requires separated(source, path.steps.buffer())
+where
+    requires separated(source, path.steps.buffer()),
 {
     let file = source.*;
     return null while path.fuel.* == 0u32;
@@ -1582,9 +1585,25 @@ fn applied_spec(
         or subject.has_runtime_env()
         or fc.pool.tag_of(subject.core) != RawTermTag.rigid_type
         or fc.pool.data_of(subject.core) != iface.raw_u32();
-    let source = state.input.*.for_decl(resolved.func).ok_or(ElabErr.InvalidDeclaration)!;
-    let required = source.owner(resolved.func).ok_or(ElabErr.InvalidDeclaration)!;
-    return (resolved, false) while not required.modifiers.is_spec;
+    let (
+        required_name,
+        required_has_body,
+    ): Tuple<SymId, bool> = if state.input.*.for_decl(resolved.func) is source? do {
+        let required = source.owner(resolved.func).ok_or(ElabErr.InvalidDeclaration)!;
+        return (resolved, false) while not required.modifiers.is_spec;
+        (required.name, required.body.is_some())
+    } else {
+        let meta = fc.metadata(resolved.func)! {
+            _ => return (resolved, false),
+        }
+        return (resolved, false) while not meta.is_spec;
+        let has_mounted =
+            fc.body_or_load(resolved.func)! {
+                _ => null,
+            }
+                .is_some();
+        (meta.name, has_mounted)
+    }
     let caller = state.unit.*.owner.*;
     var binder =
         sigs.Binder.open(fc, state.input.*.for_decl(caller).ok_or(ElabErr.InvalidDeclaration)!, caller)!;
@@ -1602,8 +1621,8 @@ fn applied_spec(
             or body.extra_slice()[at + 1usize].* != luna_pool.RuntimeEnvId.empty.raw_u32();
     }
 
-    let selected? = binder.ref.member(implementation, required.name) else {
-        if required.body.is_some() {
+    let selected? = binder.ref.member(implementation, required_name) else {
+        if required_has_body {
             state.unit.*.used_spec_override.* = true;
             return (resolved, true);
         }
@@ -1644,6 +1663,1272 @@ fn witness_impl_frame(fc: *Fcu, file: UnitInput, func: DeclId, impl_decl: DeclId
     frame
 }
 
+struct ActiveSpec {
+    decl: DeclId,
+    arg_sig: u64,
+}
+
+derive Clone, Copy, Eq for ActiveSpec;
+
+fn active_spec_key(decl: DeclId, body: *BodyIr, call: Invocation, impl_args: Slice<TypeRef>) -> ActiveSpec {
+    var h = luna_base.Blake3Hasher.new();
+    h.write_u32(decl.raw_u32());
+    h.write_u32(impl_args.len().as(u32));
+    for i in 0usize..impl_args.len() {
+        let t = impl_args[i].*;
+        h.write_u32(t.core.raw_u32());
+        h.write_u32(t.env.raw_u32());
+    }
+    if argument(body, call, 0usize) is first? do {
+        if body.ty_of(first) is ft? do {
+            h.write_u32(ft.core.raw_u32());
+        }
+    }
+    let digest = h.finish_128();
+    let bytes = digest.bytes;
+    var sig = 0u64;
+    for i in 0usize..8usize {
+        sig = builtin.math.bit_or(sig, bytes[i].*.as(u64).wrapping_shl((i * 8usize).as(u32)));
+    }
+    ActiveSpec { decl: decl, arg_sig: sig }
+}
+
+fn spec_is_active(
+    state: *Expressions<fc, OwnerPhase>,
+    key: ActiveSpec,
+) -> bool where quote fc: *Fcu, OwnerPhase: Type {
+    for i in 0usize..state.spec_active.len() {
+        return true while state.spec_active.get(i).unwrap() == key;
+    }
+    false
+}
+
+fn mounted_impl_member(fc: *Fcu, impl_decl: DeclId, member: DeclId) -> DeclId {
+    let target = fc.metadata(member)! {
+        _ => return member,
+    }
+    let owner = fc.metadata(impl_decl)! {
+        _ => return member,
+    }
+    for j in 0usize..owner.associated.len_usize() {
+        let candidate = fc.associated(impl_decl, j)! {
+            _ => continue,
+        }
+        let meta = fc.metadata(candidate)! {
+            _ => continue,
+        }
+        return candidate while meta.name == target.name;
+    }
+    member
+}
+
+fn resolve_concrete_spec_func(
+    fc: *Fcu,
+    body: *BodyIr,
+    call: Invocation,
+    value: ExprId,
+    bound_to_instance: bool,
+) -> DeclId {
+    return call.func while bound_to_instance;
+    let site = BodyExprView<.body = body> { id: value }
+    let .call_witness(w) = site else { return call.func; }
+    let witness? = body.witness_of(w.witness) else { return call.func; }
+    let impl_decl: ?DeclId = witness.kind match {
+        .frozen_impl(d) or .mounted_named_impl(d) => d,
+        .local_impl(i) => DeclId.new(i),
+        _ => null,
+    }
+    let target? = impl_decl else { return call.func; }
+    mounted_impl_member(fc, target, call.func)
+}
+
+fn call_arg_count(call: Invocation) -> usize {
+    if call.indexed { call.args.len_usize() / 2usize } else { call.args.len_usize() }
+}
+
+struct MountedReplay {
+    src: *BodyIr,
+    param_args: Slice<ExprId>,
+    type_args: Slice<TypeRef>,
+    receiver_subst: ?Tuple<DeclId, TypeRef>,
+    local_map: Vec<?luna_body_ir.LocalIdx>,
+    expr_map: Vec<?ExprId>,
+    pat_map: Vec<?luna_body_ir.PatId>,
+    span: luna_base.ItemRelSpan,
+    is_predicate: bool,
+    depth: u32,
+}
+
+impl MountedReplay {
+    fn map_type(*self, fc: *Fcu, t: TypeRef) -> ?TypeRef {
+        return t while self.type_args.is_empty() and self.receiver_subst.*.is_none();
+        self.src.*.instance_type(fc.pool, t, self.type_args.*, .receiver = self.receiver_subst.*)
+    }
+
+    fn map_local(
+        *self,
+        fc: *Fcu,
+        dst: *luna_body_ir.BodyIrBuilder,
+        src_local: luna_body_ir.LocalIdx,
+    ) -> ?luna_body_ir.LocalIdx {
+        let idx = src_local.index();
+        return null while idx >= self.local_map.len();
+        if self.local_map.get(idx).unwrap() is existing? do {
+            return existing;
+        }
+        let meta = self.src.*.locals_slice().get(idx)?;
+        return null while meta.is_param or meta.is_env_param;
+        let mapped_ty = self.map_type(fc, meta.ty)?;
+        var copy = meta;
+        copy.ty = mapped_ty;
+        let created = dst.push_local(copy)! {
+            _ => return null,
+        }
+        self.local_map.set(idx, created);
+        created
+    }
+
+    fn clone_pat(
+        *self,
+        state: *Expressions<fc, OwnerPhase>,
+        pat: luna_body_ir.PatId,
+    ) -> ?luna_body_ir.PatId where quote fc: *Fcu, OwnerPhase: Type {
+        let idx = pat.index();
+        return null while idx >= self.pat_map.len();
+        if self.pat_map.get(idx).unwrap() is existing? do {
+            return existing;
+        }
+        let op = self.src.*.pat_op(pat)?;
+        let bits = self.src.*.pat_data(pat)?;
+        let lo = bits'bitvec[0..32].as(u32);
+        let hi = bits'bitvec[32..64].as(u32);
+        let created: luna_body_ir.PatId = op match {
+            .wild or .optional_absent => state.unit.*.body.push_pattern(op, bits, .span = self.span.*),
+            .lit_inline => state.unit.*.body.push_pattern(op, bits, .span = self.span.*),
+            .lit_term => {
+                let term = TermId.from_raw(lo)?;
+                let mapped = self.map_type(fc, ty(term))?;
+                state.unit.*.body.push_pattern(op, pack2(mapped.core.raw_u32(), hi), .span = self.span.*)
+            },
+            .binding or .observe => {
+                let src_loc = luna_body_ir.LocalIdx.new(lo)?;
+                let dst_loc = self.map_local(fc, state.unit.*.body, src_loc)?;
+                let inner = self.clone_pat(state, luna_body_ir.PatId.new(hi)?)?;
+                state
+                    .unit
+                    .*
+                    .body
+                    .bind_pattern(dst_loc, inner, .observe = op == .observe, .span = self.span.*)! {
+                    _ => return null,
+                }
+            },
+            .optional_present => {
+                let inner = self.clone_pat(state, luna_body_ir.PatId.new(lo)?)?;
+                state.unit.*.body.push_pattern(op, pack2(inner.raw_u32(), hi), .span = self.span.*)
+            },
+            .error_result => {
+                let inner = self.clone_pat(state, luna_body_ir.PatId.new(lo)?)?;
+                let label = if hi == u32.MAX {
+                    u32.MAX
+                } else {
+                    let raw = TermId.from_raw(hi)?;
+                    self.map_type(fc, ty(raw))?.core.raw_u32()
+                }
+                state.unit.*.body.push_pattern(op, pack2(inner.raw_u32(), label), .span = self.span.*)
+            },
+            .variant_unit => {
+                let decl = DeclId.new(lo)?;
+                state
+                    .unit
+                    .*
+                    .body
+                    .variant_pattern(decl, hi, Slice<luna_body_ir.PatId>.empty(), .span = self.span.*)! {
+                    _ => return null,
+                }
+            },
+            .variant_op => {
+                let decl = DeclId.new(lo)?;
+                let at = hi.as(usize);
+                let (tag, count) = do {
+                    let pextra = self.src.*.pat_extra_slice();
+                    return null while at + 2usize > pextra.len();
+                    let t = pextra[at].*;
+                    let c = pextra[at + 1usize].*.as(usize);
+                    return null while at + 2usize + c > pextra.len();
+                    (t, c)
+                }
+                var fields = Vec<luna_body_ir.PatId>.new();
+                for i in 0usize..count {
+                    let raw = self.src.*.pat_extra_slice()[at + 2usize + i].*;
+                    let child = luna_body_ir.PatId.new(raw)?;
+                    fields.push(self.clone_pat(state, child)?);
+                }
+                state.unit.*.body.variant_pattern(decl, tag, fields.as_slice(), .span = self.span.*)! {
+                    _ => return null,
+                }
+            },
+            .tuple => {
+                let count = lo.as(usize);
+                let at = hi.as(usize);
+                return null while at + count > self.src.*.pat_extra_slice().len();
+                var fields = Vec<luna_body_ir.PatId>.new();
+                for i in 0usize..count {
+                    let raw = self.src.*.pat_extra_slice()[at + i].*;
+                    let child = luna_body_ir.PatId.new(raw)?;
+                    fields.push(self.clone_pat(state, child)?);
+                }
+                state.unit.*.body.tuple_pattern(fields.as_slice(), .span = self.span.*)! {
+                    _ => return null,
+                }
+            },
+            .record => {
+                let decl = DeclId.new(lo)?;
+                let at = hi.as(usize);
+                let count = do {
+                    let pextra = self.src.*.pat_extra_slice();
+                    return null while at + 1usize > pextra.len();
+                    let c = pextra[at].*.as(usize);
+                    return null while at + 1usize + c > pextra.len();
+                    c
+                }
+                var fields = Vec<luna_body_ir.PatId>.new();
+                for i in 0usize..count {
+                    let raw = self.src.*.pat_extra_slice()[at + 1usize + i].*;
+                    let child = luna_body_ir.PatId.new(raw)?;
+                    fields.push(self.clone_pat(state, child)?);
+                }
+                state.unit.*.body.record_pattern(decl, fields.as_slice(), .span = self.span.*)! {
+                    _ => return null,
+                }
+            },
+            .or_op => {
+                let count = lo.as(usize);
+                let at = hi.as(usize);
+                return null while at + count > self.src.*.pat_extra_slice().len();
+                var choices = Vec<luna_body_ir.PatId>.new();
+                for i in 0usize..count {
+                    let raw = self.src.*.pat_extra_slice()[at + i].*;
+                    let child = luna_body_ir.PatId.new(raw)?;
+                    choices.push(self.clone_pat(state, child)?);
+                }
+                state.unit.*.body.or_pattern(choices.as_slice(), .span = self.span.*)! {
+                    _ => return null,
+                }
+            },
+            _ => return null,
+        }
+        self.pat_map.set(idx, created);
+        created
+    }
+
+    fn clone_expr(
+        *self,
+        state: *Expressions<fc, OwnerPhase>,
+        id: ExprId,
+    ) -> !ElabErr ?ExprId where quote fc: *Fcu, OwnerPhase: Type {
+        return null while self.depth.* >= 128u32;
+        let idx = id.index();
+        return null while idx >= self.expr_map.len();
+        if self.expr_map.get(idx).unwrap() is existing? do {
+            return existing;
+        }
+        let src_ty? = self.src.*.ty_of(id) else { return null; }
+        let out_ty? = self.map_type(fc, src_ty) else { return null; }
+        let span = self.span.*;
+        self.depth.* += 1u32;
+        let cloned: !ElabErr ?ExprId = do {
+            let src_view = self.src.*;
+            let v = BodyExprView<.body = src_view> { id: id }
+            v match {
+                .unit_val => state.unit.*.body.push_expr(RawOp.unit, 0u64, out_ty, .span = span),
+                .local_read(slot) => {
+                    let meta? = self.src.*.locals_slice().get(slot.index()) else { return null; }
+                    if meta.is_env_param {
+                        return null;
+                    }
+                    if meta.is_param {
+                        var ord = 0usize;
+                        for k in 0usize..slot.index() {
+                            let prev = self.src.*.locals_slice()[k].*;
+                            if prev.is_param and not prev.is_env_param {
+                                ord += 1usize;
+                            }
+                        }
+                        return null while ord >= self.param_args.len();
+                        self.param_args[ord].*
+                    } else {
+                        let mapped? = self.map_local(fc, state.unit.*.body, slot) else { return null; }
+                        state.unit.*.body.local_read(mapped, .span = span)! {
+                            _ => return null,
+                        }
+                    }
+                },
+                .local_write(.bind { local, value }) => {
+                    let mapped? = self.map_local(fc, state.unit.*.body, local) else { return null; }
+                    let val? = self.clone_expr(state, value)! else { return null; }
+                    state
+                        .unit
+                        .*
+                        .body
+                        .push_expr(
+                            RawOp.let_op,
+                            pack2(mapped.raw_u32(), val.raw_u32()),
+                            out_ty,
+                            .span = span,
+                        )
+                },
+                .local_write(.assign { local, value }) => {
+                    let mapped? = self.map_local(fc, state.unit.*.body, local) else { return null; }
+                    let val? = self.clone_expr(state, value)! else { return null; }
+                    state
+                        .unit
+                        .*
+                        .body
+                        .push_expr(
+                            RawOp.assign_local,
+                            pack2(mapped.raw_u32(), val.raw_u32()),
+                            out_ty,
+                            .span = span,
+                        )
+                },
+                .constant(c) => {
+                    c match {
+                        .boolean(
+                            b,
+                        ) =>
+                            state
+                                .unit
+                                .*
+                                .body
+                                .push_expr(RawOp.lit_bool, b.select(1u64, 0u64), out_ty, .span = span),
+                        .signed(
+                            n,
+                        ) =>
+                            state
+                                .unit
+                                .*
+                                .body
+                                .push_expr(RawOp.lit_i64, n'bitvec.as(u64), out_ty, .span = span),
+                        .unsigned(n) => state.unit.*.body.push_expr(RawOp.lit_u64, n, out_ty, .span = span),
+                        .character(
+                            ch,
+                        ) => state.unit.*.body.push_expr(RawOp.lit_char, ch.as(u64), out_ty, .span = span),
+                        .text(
+                            s,
+                        ) =>
+                            state
+                                .unit
+                                .*
+                                .body
+                                .push_expr(RawOp.lit_str, s.raw_u32().as(u64), out_ty, .span = span),
+                        .symbol(
+                            s,
+                        ) =>
+                            state
+                                .unit
+                                .*
+                                .body
+                                .push_expr(RawOp.lit_sym, s.raw_u32().as(u64), out_ty, .span = span),
+                        .function(
+                            d,
+                        ) =>
+                            state
+                                .unit
+                                .*
+                                .body
+                                .push_expr(RawOp.function, d.raw_u32().as(u64), out_ty, .span = span),
+                        .absent =>
+                            state.unit.*.body.push_expr(RawOp.optional_absent, 0u64, out_ty, .span = span),
+                        .present(inner) => {
+                            let val? = self.clone_expr(state, inner)! else { return null; }
+                            state
+                                .unit
+                                .*
+                                .body
+                                .push_expr(
+                                    RawOp.optional_present,
+                                    val.raw_u32().as(u64),
+                                    out_ty,
+                                    .span = span,
+                                )
+                        },
+                        .term(t) => {
+                            let mt? = self.map_type(fc, ty(t)) else { return null; }
+                            state
+                                .unit
+                                .*
+                                .body
+                                .push_expr(RawOp.lit_term, mt.core.raw_u32().as(u64), out_ty, .span = span)
+                        },
+                        .type_value(t) => {
+                            let mt? = self.map_type(fc, t) else { return null; }
+                            state
+                                .unit
+                                .*
+                                .body
+                                .push_expr(
+                                    RawOp.type_value,
+                                    pack2(mt.core.raw_u32(), mt.env.raw_u32()),
+                                    out_ty,
+                                    .span = span,
+                                )
+                        },
+                        .comptime_value(t) => {
+                            let mt? = self.map_type(fc, t) else { return null; }
+                            state
+                                .unit
+                                .*
+                                .body
+                                .push_expr(
+                                    RawOp.comptime_value,
+                                    pack2(mt.core.raw_u32(), mt.env.raw_u32()),
+                                    out_ty,
+                                    .span = span,
+                                )
+                        },
+                        _ => return null,
+                    }
+                },
+                .spec_op(s) => {
+                    s match {
+                        .root {
+                            empty,
+                            kind,
+                        } =>
+                            state
+                                .unit
+                                .*
+                                .body
+                                .push_expr(
+                                    RawOp.mem_spec_nullary,
+                                    pack_sub(empty.select(1u8, 0u8), kind),
+                                    out_ty,
+                                    .span = span,
+                                ),
+                        .unary { kind, operand } => {
+                            let val? = self.clone_expr(state, operand)! else { return null; }
+                            state
+                                .unit
+                                .*
+                                .body
+                                .push_expr(
+                                    RawOp.mem_spec_unary,
+                                    pack_sub(kind, val.raw_u32()),
+                                    out_ty,
+                                    .span = span,
+                                )
+                        },
+                        .cell { target, range } => {
+                            let base? = self.clone_expr(state, target)! else { return null; }
+                            let rng: u32 = if range is r? do {
+                                let cr? = self.clone_expr(state, r)! else { return null; }
+                                cr.raw_u32()
+                            } else {
+                                u32.MAX
+                            }
+                            state
+                                .unit
+                                .*
+                                .body
+                                .push_expr(
+                                    RawOp.mem_ref_cell_view,
+                                    pack2(base.raw_u32(), rng),
+                                    out_ty,
+                                    .span = span,
+                                )
+                        },
+                        .union_views(xs) => {
+                            var items = Vec<BodyOperand>.new();
+                            for i in 0usize..xs.len_usize() {
+                                let raw = self.src.*.extra_slice()[xs.start_usize() + i].*;
+                                let child? = ExprId.new(raw) else { return null; }
+                                let mapped? = self.clone_expr(state, child)! else { return null; }
+                                items.push(.expr(mapped));
+                            }
+                            state
+                                .unit
+                                .*
+                                .body
+                                .packet_expr(
+                                    RawOp.mem_view_union,
+                                    .word(items.len().as(u32)),
+                                    items.as_slice(),
+                                    out_ty,
+                                    .span = span,
+                                )! {
+                                _ => return null,
+                            }
+                        },
+                        .atomic_effect { kind, view, target } => {
+                            let x: u32 = if view is v? do {
+                                let mv? = self.clone_expr(state, v)! else { return null; }
+                                mv.raw_u32()
+                            } else {
+                                u32.MAX
+                            }
+                            let y: u32 = if target is t? do {
+                                let mt? = self.clone_expr(state, t)! else { return null; }
+                                mt.raw_u32()
+                            } else {
+                                u32.MAX
+                            }
+                            let words = [BodyOperand.word(x), .word(y)];
+                            state
+                                .unit
+                                .*
+                                .body
+                                .packet_expr(
+                                    RawOp.mem_effect_atomic,
+                                    .word(kind.as(u32)),
+                                    words.as_slice(),
+                                    out_ty,
+                                    .span = span,
+                                )! {
+                                _ => return null,
+                            }
+                        },
+                        .binary { op, left, right } => {
+                            let l? = self.clone_expr(state, left)! else { return null; }
+                            let r? = self.clone_expr(state, right)! else { return null; }
+                            state
+                                .unit
+                                .*
+                                .body
+                                .push_expr(op, pack2(l.raw_u32(), r.raw_u32()), out_ty, .span = span)
+                        },
+                        .capability { value, required } => {
+                            let val? = self.clone_expr(state, value)! else { return null; }
+                            let code? = required.code() else { return null; }
+                            state
+                                .unit
+                                .*
+                                .body
+                                .push_expr(
+                                    RawOp.mem_capability,
+                                    pack2(val.raw_u32(), code),
+                                    out_ty,
+                                    .span = span,
+                                )
+                        },
+                        .repeatable(v) => {
+                            let val? = self.clone_expr(state, v)! else { return null; }
+                            state
+                                .unit
+                                .*
+                                .body
+                                .push_expr(
+                                    RawOp.callback_repeatable,
+                                    val.raw_u32().as(u64),
+                                    out_ty,
+                                    .span = span,
+                                )
+                        },
+                        .nonescaping_args(v) => {
+                            let val? = self.clone_expr(state, v)! else { return null; }
+                            state
+                                .unit
+                                .*
+                                .body
+                                .push_expr(
+                                    RawOp.callback_nonescaping_args,
+                                    val.raw_u32().as(u64),
+                                    out_ty,
+                                    .span = span,
+                                )
+                        },
+                        .returns_only(v) => {
+                            let val? = self.clone_expr(state, v)! else { return null; }
+                            state
+                                .unit
+                                .*
+                                .body
+                                .push_expr(
+                                    RawOp.callback_returns_only,
+                                    val.raw_u32().as(u64),
+                                    out_ty,
+                                    .span = span,
+                                )
+                        },
+                        .reach_static(v) => {
+                            let val? = self.clone_expr(state, v)! else { return null; }
+                            state
+                                .unit
+                                .*
+                                .body
+                                .push_expr(
+                                    RawOp.mem_reach_static,
+                                    val.raw_u32().as(u64),
+                                    out_ty,
+                                    .span = span,
+                                )
+                        },
+                        .reach_subset { value, bound } => {
+                            let val? = self.clone_expr(state, value)! else { return null; }
+                            let b? = self.clone_expr(state, bound)! else { return null; }
+                            state
+                                .unit
+                                .*
+                                .body
+                                .push_expr(
+                                    RawOp.mem_reach_subset,
+                                    pack2(val.raw_u32(), b.raw_u32()),
+                                    out_ty,
+                                    .span = span,
+                                )
+                        },
+                        .condition_check { role, condition } => {
+                            let c? = self.clone_expr(state, condition)! else { return null; }
+                            state
+                                .unit
+                                .*
+                                .body
+                                .push_expr(
+                                    RawOp.predicate_op,
+                                    pack_sub(role.code(), c.raw_u32()),
+                                    out_ty,
+                                    .span = span,
+                                )
+                        },
+                        _ => return null,
+                    }
+                },
+                .control_flow(cf) => {
+                    cf match {
+                        .ret(inner?) => self.clone_expr(state, inner)!,
+                        .scope { op: .unsafe_scope, child } => {
+                            let c? = self.clone_expr(state, child)! else { return null; }
+                            state
+                                .unit
+                                .*
+                                .body
+                                .push_expr(RawOp.unsafe_scope, c.raw_u32().as(u64), out_ty, .span = span)
+                        },
+                        .block { op: .block, statements, result } => {
+                            var stmts = Vec<ExprId>.new();
+                            for i in 0usize..statements.len_usize() {
+                                let raw = self.src.*.extra_slice()[statements.start_usize() + i].*;
+                                let s? = ExprId.new(raw) else { return null; }
+                                let mapped? = self.clone_expr(state, s)! else { return null; }
+                                stmts.push(mapped);
+                            }
+                            let tail: ?ExprId = if result is r? do {
+                                let mr? = self.clone_expr(state, r)! else { return null; }
+                                mr
+                            } else {
+                                null
+                            }
+                            state.unit.*.body.block(stmts.as_slice(), tail, out_ty, .span = span)! {
+                                _ => return null,
+                            }
+                        },
+                        .branch { condition, yes, no } => {
+                            let cond? = self.clone_expr(state, condition)! else { return null; }
+                            let y? = self.clone_expr(state, yes)! else { return null; }
+                            let n_word: BodyOperand = if no is alt? do {
+                                let na? = self.clone_expr(state, alt)! else { return null; }
+                                .expr(na)
+                            } else {
+                                .word(u32.MAX)
+                            }
+                            let items = [BodyOperand.expr(y), n_word];
+                            state
+                                .unit
+                                .*
+                                .body
+                                .packet_expr(
+                                    RawOp.if_op,
+                                    .expr(cond),
+                                    items.as_slice(),
+                                    out_ty,
+                                    .span = span,
+                                )! {
+                                _ => return null,
+                            }
+                        },
+                        .select_arm { scrutinee, plan, ... } => {
+                            let scr? = self.clone_expr(state, scrutinee)! else { return null; }
+                            let src_plan? = self.src.*.plan_of(plan) else { return null; }
+                            let scr_ty? = state.unit.*.body.body.ty_of(scr) else { return null; }
+                            var domains = copy_variant_domains(self.src.*, src_plan);
+                            var arms = Vec<luna_body_ir.MatchArm>.new();
+                            for i in src_plan.arms.start_usize()..src_plan.arms.end_usize() {
+                                let arm = self.src.*.arms_slice()[i].*;
+                                let pat? = self.clone_pat(state, arm.pattern) else { return null; }
+                                let guard: ?ExprId = if arm.guard is g? do {
+                                    let cg? = self.clone_expr(state, g)! else { return null; }
+                                    cg
+                                } else {
+                                    null
+                                }
+                                let ab? = self.clone_expr(state, arm.body)! else { return null; }
+                                arms.push(luna_body_ir.MatchArm { pattern: pat, body: ab, guard: guard });
+                            }
+                            var errs = Vec<TermId>.new();
+                            var err_carrier = scr_ty.core;
+                            if fc.pool.tag_of(err_carrier) == RawTermTag.pointer {
+                                if TermId.from_raw(fc.pool.data_of(err_carrier)) is inner? do {
+                                    err_carrier = inner;
+                                }
+                            }
+                            if fc.pool.tag_of(err_carrier) == RawTermTag.error_qualified {
+                                for ei in 2usize..fc.pool.extra_slice(err_carrier).len_usize() {
+                                    if fc.pool.extra_word(err_carrier, ei) is ew? do {
+                                        if TermId.from_raw(ew) is et? do {
+                                            errs.push(et);
+                                        }
+                                    }
+                                }
+                            }
+                            let new_plan = state
+                                .unit
+                                .*
+                                .body
+                                .compile_match(
+                                    scr_ty,
+                                    arms.as_slice(),
+                                    .domains = domains.as_slice(),
+                                    .errors = errs.as_slice(),
+                                )! {
+                                _ => return null,
+                            }
+                            state.unit.*.body.match_expr(scr, new_plan, out_ty, .span = span)! {
+                                _ => return null,
+                            }
+                        },
+                        _ => return null,
+                    }
+                },
+                .memory(m) => {
+                    m match {
+                        .unary { op, value } => {
+                            let val? = self.clone_expr(state, value)! else { return null; }
+                            state.unit.*.body.push_expr(op, val.raw_u32().as(u64), out_ty, .span = span)
+                        },
+                        .field { op, pointer, index } => {
+                            let ptr? = self.clone_expr(state, pointer)! else { return null; }
+                            state
+                                .unit
+                                .*
+                                .body
+                                .push_expr(op, pack2(ptr.raw_u32(), index), out_ty, .span = span)
+                        },
+                        .address(
+                            d,
+                        ) =>
+                            state
+                                .unit
+                                .*
+                                .body
+                                .push_expr(RawOp.static_address, d.raw_u32().as(u64), out_ty, .span = span),
+                        .constant { decl, value } => {
+                            let val? = self.clone_expr(state, value)! else { return null; }
+                            state
+                                .unit
+                                .*
+                                .body
+                                .push_expr(
+                                    RawOp.const_address,
+                                    pack2(decl.raw_u32(), val.raw_u32()),
+                                    out_ty,
+                                    .span = span,
+                                )
+                        },
+                        .index { value, index } => {
+                            let val? = self.clone_expr(state, value)! else { return null; }
+                            let idx_e? = self.clone_expr(state, index)! else { return null; }
+                            state
+                                .unit
+                                .*
+                                .body
+                                .push_expr(
+                                    RawOp.index,
+                                    pack2(val.raw_u32(), idx_e.raw_u32()),
+                                    out_ty,
+                                    .span = span,
+                                )
+                        },
+                        _ => return null,
+                    }
+                },
+                .aggregate(a) => {
+                    a match {
+                        .field { op, value, index } => {
+                            let val? = self.clone_expr(state, value)! else { return null; }
+                            state
+                                .unit
+                                .*
+                                .body
+                                .push_expr(op, pack2(val.raw_u32(), index), out_ty, .span = span)
+                        },
+                        .record { decl, fields } => {
+                            var items = Vec<BodyOperand>.new();
+                            items.push(.word(fields.len()));
+                            for i in 0usize..fields.len_usize() {
+                                let raw = self.src.*.extra_slice()[fields.start_usize() + i].*;
+                                let f? = ExprId.new(raw) else { return null; }
+                                let cf? = self.clone_expr(state, f)! else { return null; }
+                                items.push(.expr(cf));
+                            }
+                            state
+                                .unit
+                                .*
+                                .body
+                                .packet_expr(
+                                    RawOp.record,
+                                    .decl(decl),
+                                    items.as_slice(),
+                                    out_ty,
+                                    .span = span,
+                                )! {
+                                _ => return null,
+                            }
+                        },
+                        .sequence { op, items } => {
+                            var ops = Vec<BodyOperand>.new();
+                            for i in 0usize..items.len_usize() {
+                                let raw = self.src.*.extra_slice()[items.start_usize() + i].*;
+                                let f? = ExprId.new(raw) else { return null; }
+                                let cf? = self.clone_expr(state, f)! else { return null; }
+                                ops.push(.expr(cf));
+                            }
+                            state
+                                .unit
+                                .*
+                                .body
+                                .packet_expr(
+                                    op,
+                                    .word(items.len()),
+                                    ops.as_slice(),
+                                    out_ty,
+                                    .span = span,
+                                )! {
+                                _ => return null,
+                            }
+                        },
+                        _ => return null,
+                    }
+                },
+                .arithmetic(a) => {
+                    a match {
+                        .unary { op, value } => {
+                            let val? = self.clone_expr(state, value)! else { return null; }
+                            state.unit.*.body.push_expr(op, val.raw_u32().as(u64), out_ty, .span = span)
+                        },
+                        .binary { op, left, right } => {
+                            let l? = self.clone_expr(state, left)! else { return null; }
+                            let r? = self.clone_expr(state, right)! else { return null; }
+                            state
+                                .unit
+                                .*
+                                .body
+                                .push_expr(op, pack2(l.raw_u32(), r.raw_u32()), out_ty, .span = span)
+                        },
+                        .convert { conversion, value } => {
+                            let val? = self.clone_expr(state, value)! else { return null; }
+                            state
+                                .unit
+                                .*
+                                .body
+                                .push_expr(
+                                    RawOp.unary_conv,
+                                    pack_sub(conversion, val.raw_u32()),
+                                    out_ty,
+                                    .span = span,
+                                )
+                        },
+                        _ => return null,
+                    }
+                },
+                .reflection(r) => {
+                    r match {
+                        .binary { op: .field_ptr, left, right } => {
+                            let l? = self.clone_expr(state, left)! else { return null; }
+                            let r_e? = self.clone_expr(state, right)! else { return null; }
+                            state
+                                .unit
+                                .*
+                                .body
+                                .push_expr(
+                                    RawOp.field_ptr,
+                                    pack2(l.raw_u32(), r_e.raw_u32()),
+                                    out_ty,
+                                    .span = span,
+                                )
+                        },
+                        .projection { op: .enum_variant_field_ptr, subject, variant, field } => {
+                            let s? = self.clone_expr(state, subject)! else { return null; }
+                            let var_e? = self.clone_expr(state, variant)! else { return null; }
+                            let fld_e? = self.clone_expr(state, field)! else { return null; }
+                            let items = [BodyOperand.expr(var_e), .expr(fld_e)];
+                            state
+                                .unit
+                                .*
+                                .body
+                                .packet_expr(
+                                    RawOp.enum_variant_field_ptr,
+                                    .expr(s),
+                                    items.as_slice(),
+                                    out_ty,
+                                    .span = span,
+                                )! {
+                                _ => return null,
+                            }
+                        },
+                        _ => return null,
+                    }
+                },
+                .call(.function { decl, arguments }) => {
+                    return null while arguments.runtime != luna_pool.RuntimeEnvId.empty;
+                    let raw_args = expr_methods.type_arguments(self.src.*, arguments.types)!;
+                    var ops = Vec<BodyOperand>.new();
+                    ops.push(.word(raw_args.len().as(u32)));
+                    ops.push(.word(luna_pool.RuntimeEnvId.empty.raw_u32()));
+                    for i in 0usize..raw_args.len() {
+                        let mt? = self.map_type(fc, raw_args.get(i).unwrap()) else { return null; }
+                        ops.push(.ty(mt));
+                    }
+                    state
+                        .unit
+                        .*
+                        .body
+                        .packet_expr(
+                            RawOp.function_instance,
+                            .decl(decl),
+                            ops.as_slice(),
+                            out_ty,
+                            .span = span,
+                        )! {
+                        _ => return null,
+                    }
+                },
+                .call(.method { member, iface, subject, interface_arguments, method_arguments }) => {
+                    let sub? = self.map_type(fc, subject) else { return null; }
+                    let iargs = expr_methods.type_arguments(self.src.*, interface_arguments)!;
+                    let margs = if method_arguments is ms? do {
+                        expr_methods.type_arguments(self.src.*, ms)!
+                    } else {
+                        Vec<TypeRef>.new()
+                    }
+                    var ops = Vec<BodyOperand>.new();
+                    ops.push(.decl(iface));
+                    ops.push(.word(iargs.len().as(u32)));
+                    ops.push(.word(margs.len().as(u32)));
+                    ops.push(.ty(sub));
+                    for i in 0usize..iargs.len() {
+                        let mt? = self.map_type(fc, iargs.get(i).unwrap()) else { return null; }
+                        ops.push(.ty(mt));
+                    }
+                    for i in 0usize..margs.len() {
+                        let mt? = self.map_type(fc, margs.get(i).unwrap()) else { return null; }
+                        ops.push(.ty(mt));
+                    }
+                    state
+                        .unit
+                        .*
+                        .body
+                        .packet_expr(
+                            RawOp.trait_method,
+                            .decl(member),
+                            ops.as_slice(),
+                            out_ty,
+                            .span = span,
+                        )! {
+                        _ => return null,
+                    }
+                },
+                .call(.simple { callee, arguments }) => {
+                    let head? = self.clone_expr(state, callee)! else { return null; }
+                    var args = Vec<ExprId>.new();
+                    for i in 0usize..arguments.len_usize() {
+                        let raw = self.src.*.extra_slice()[arguments.start_usize() + i].*;
+                        let a? = ExprId.new(raw) else { return null; }
+                        let ca? = self.clone_expr(state, a)! else { return null; }
+                        args.push(ca);
+                    }
+                    let emitted = state.unit.*.body.call(head, args.as_slice(), out_ty, .span = span)! {
+                        _ => return null,
+                    }
+                    expand_replayed_call(state, emitted, self.is_predicate.*)!
+                },
+                .call(.general { callee, arguments, environments, bindings }) => {
+                    return null while not environments.is_empty() or not bindings.is_empty();
+                    let head? = self.clone_expr(state, callee)! else { return null; }
+                    let count = arguments.len_usize() / 2usize;
+                    var ops = Vec<BodyOperand>.new();
+                    ops.push(.word(count.as(u32)));
+                    ops.push(.word(0u32));
+                    ops.push(.word(0u32));
+                    for i in 0usize..count {
+                        let pos = arguments.start_usize() + i * 2usize;
+                        let flags = self.src.*.extra_slice()[pos].*;
+                        let a? = ExprId.new(self.src.*.extra_slice()[pos + 1usize].*) else { return null; }
+                        let ca? = self.clone_expr(state, a)! else { return null; }
+                        ops.push(.word(flags));
+                        ops.push(.expr(ca));
+                    }
+                    let emitted = state
+                        .unit
+                        .*
+                        .body
+                        .packet_expr(RawOp.call, .expr(head), ops.as_slice(), out_ty, .span = span)! {
+                        _ => return null,
+                    }
+                    expand_replayed_call(state, emitted, self.is_predicate.*)!
+                },
+                .call_witness(w) => {
+                    return null while w.indexed
+                        or not w.environments.is_empty()
+                        or w.runtime != luna_pool.RuntimeEnvId.empty;
+                    let src_w? = self.src.*.witness_of(w.witness) else { return null; }
+                    return null while not src_w.env_deliveries.is_empty();
+                    let sub? = self.map_type(fc, src_w.subject) else { return null; }
+                    let raw_subst = expr_methods.type_arguments(self.src.*, src_w.impl_subst)!;
+                    var mapped_subst = Vec<TypeRef>.new();
+                    for i in 0usize..raw_subst.len() {
+                        let mt? = self.map_type(fc, raw_subst.get(i).unwrap()) else { return null; }
+                        mapped_subst.push(mt);
+                    }
+                    var dst_record = src_w;
+                    dst_record.subject = sub;
+                    dst_record.impl_subst = ExtraSlice.EMPTY;
+                    dst_record.env_deliveries = ExtraSlice.EMPTY;
+                    var slot_opt: ?luna_body_ir.WitnessIdx = null;
+                    if src_w.kind matches .caller_assumption(_) {
+                        if
+                            luna_body_ir
+                                .WitnessIdx
+                                .new(state.unit.*.body.body.witnesses_slice().len().as(u32)) is next? do
+                        {
+                            let outcome =
+                                luna_resolution
+                                    .select_trait_impl(
+                                        state.pt.*,
+                                        sub,
+                                        src_w.trait_decl,
+                                        Slice<TypeRef>.empty(),
+                                        src_w.phase,
+                                        state.unit.*.overlay,
+                                        state.unit.*.inf,
+                                        state.unit.*.ptc,
+                                        .builder = state.unit.*.body,
+                                    );
+                            if outcome is .selected(_) do {
+                                slot_opt = next;
+                            }
+                        }
+                    }
+                    let slot = if slot_opt is found? do {
+                        found
+                    } else {
+                        state
+                            .unit
+                            .*
+                            .body
+                            .install_witness(
+                                dst_record,
+                                mapped_subst.as_slice(),
+                                Slice<luna_body_ir.RuntimeDelivery>.empty(),
+                            )! {
+                            _ => return null,
+                        }
+                    }
+                    var args = Vec<ExprId>.new();
+                    for i in 0usize..w.arguments.len_usize() {
+                        let raw = self.src.*.extra_slice()[w.arguments.start_usize() + i].*;
+                        let a? = ExprId.new(raw) else { return null; }
+                        let ca? = self.clone_expr(state, a)! else { return null; }
+                        args.push(ca);
+                    }
+                    let emitted = state
+                        .unit
+                        .*
+                        .body
+                        .call_witness(slot, args.as_slice(), out_ty, .span = span)! {
+                        _ => return null,
+                    }
+                    expand_replayed_call(state, emitted, self.is_predicate.*)!
+                },
+                _ => return null,
+            }
+        }
+        self.depth.* -= 1u32;
+        let result = cloned!;
+        if result is mapped? do {
+            self.expr_map.set(idx, mapped);
+        }
+        result
+    }
+}
+
+fn copy_variant_domains(
+    src: *BodyIr,
+    old: luna_body_ir.CompactMatchPlan,
+) -> Vec<luna_body_ir.VariantDomain> {
+    var domains = Vec<luna_body_ir.VariantDomain>.new();
+    for i in old.nodes.start_usize()..old.nodes.end_usize() {
+        let step = src.decisions_slice()[i].*;
+        continue while step.kind != .switch_tag;
+        let pat? = step.pattern else { continue; }
+        let op? = src.pat_op(pat) else { continue; }
+        continue while not (op matches .variant_unit or .variant_op);
+        let first = step.value'bitvec[0..32].as(usize);
+        continue while first == 0usize or first > src.extra_slice().len();
+        let count = src.extra_slice()[first - 1usize].*;
+        let data? = src.pat_data(pat) else { continue; }
+        let decl? = DeclId.new(data'bitvec[0..32].as(u32)) else { continue; }
+        var seen = false;
+        for j in 0usize..domains.len() {
+            seen = seen or domains.get(j).unwrap().decl == decl;
+        }
+        continue while seen;
+        domains.push(luna_body_ir.VariantDomain { decl: decl, tag_count: count });
+    }
+    domains
+}
+
+fn expand_replayed_call(
+    state: *Expressions<fc, OwnerPhase>,
+    emitted: ExprId,
+    is_predicate: bool,
+) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
+    let out_ty = state.value_type(emitted).core;
+    if out_ty == TermId.ty_memory_effect {
+        return effect_result(state, emitted);
+    }
+    if out_ty == TermId.ty_memory_view {
+        return referent(state, state.node(state.site.*), emitted);
+    }
+    if is_predicate and out_ty == TermId.ty_bool {
+        return predicate_result(state, emitted);
+    }
+    emitted
+}
+
+fn replay_mounted_body(
+    state: *Expressions<fc, OwnerPhase>,
+    call: Invocation,
+    decl: DeclId,
+    original: ExprId,
+    bound_to_instance: bool,
+    .is_predicate: bool = false,
+) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
+    return original while not sigs.is_spec_decl(fc, decl) or state.spec_depth.* >= 64u32;
+    let body = state.unit.*.body.body;
+
+    -- Guard generic caller_assumption witnesses identically to same-unit expand_selected.
+    var type_args = Vec<TypeRef>.new();
+    var receiver_subst: ?Tuple<DeclId, TypeRef> = null;
+    let site = BodyExprView<.body = body> { id: original }
+    if not bound_to_instance {
+        if site is .call_witness(w) do {
+            let witness = body.witness_of(w.witness).ok_or(ElabErr.InvalidCall)!;
+            if
+                (witness.kind matches .caller_assumption(_))
+                    and not luna_pool
+                        .closed_identity(fc.pool, witness.subject.core, .env = witness.subject.env)
+            {
+                return original;
+            }
+            type_args = expr_methods.type_arguments(body, witness.impl_subst)!;
+            if witness.subject.core != TermId.ty_void {
+                receiver_subst = (witness.trait_decl, witness.subject);
+            }
+        }
+    }
+    let head_view = BodyExprView<.body = body> { id: call.target }
+    head_view match {
+        .call(.function { arguments, ... }) => {
+            return original while arguments.runtime != luna_pool.RuntimeEnvId.empty;
+            let fn_args = expr_methods.type_arguments(body, arguments.types)!;
+            type_args.extend_from_slice(fn_args.as_slice());
+        },
+        .call(.method { iface, subject, interface_arguments, method_arguments, ... }) => {
+            if receiver_subst.is_none() {
+                receiver_subst = (iface, subject);
+            }
+            if type_args.is_empty() {
+                let iargs = expr_methods.type_arguments(body, interface_arguments)!;
+                type_args.extend_from_slice(iargs.as_slice());
+            }
+            if method_arguments is mslice? do {
+                let margs = expr_methods.type_arguments(body, mslice)!;
+                type_args.extend_from_slice(margs.as_slice());
+            }
+        },
+        _ => {},
+    }
+
+    let key = active_spec_key(decl, body, call, type_args.as_slice());
+    return original while spec_is_active(state, key);
+
+    let arg_n = call_arg_count(call);
+    var param_args = Vec<ExprId>.new();
+    for i in 0usize..arg_n {
+        let arg? = argument(body, call, i) else { return original; }
+        param_args.push(arg);
+    }
+
+    -- Snapshot the mounted BodyIr and release the FCU read guard immediately
+    -- so nested mounted spec expansions never re-enter FCU locks.
+    let src_opt: ?BodyIr = do {
+        let loaded = fc.body_or_load(decl)! {
+            _ => return original,
+        }
+        let guard? = loaded else { return original; }
+        guard.view().try_snapshot()! {
+            _ => return original,
+        }
+    }
+    let src? = src_opt else { return original; }
+    let root? = src.root else { return original; }
+
+    var local_map = Vec<?luna_body_ir.LocalIdx>.new();
+    for _ in 0usize..src.locals_slice().len() {
+        local_map.push(null);
+    }
+    var expr_map = Vec<?ExprId>.new();
+    for _ in 0usize..src.expr_count() {
+        expr_map.push(null);
+    }
+    var pat_map = Vec<?luna_body_ir.PatId>.new();
+    for _ in 0usize..src.pat_count() {
+        pat_map.push(null);
+    }
+
+    let checkpoint = state.unit.*.body.checkpoint();
+    let local_checkpoint = state.unit.*.body.body.locals_slice().len();
+    var replay = MountedReplay {
+        src: src.ref,
+        param_args: param_args.as_slice(),
+        type_args: type_args.as_slice(),
+        receiver_subst: receiver_subst,
+        local_map: local_map,
+        expr_map: expr_map,
+        pat_map: pat_map,
+        span: state.node(state.site.*).span,
+        is_predicate: is_predicate,
+        depth: 0u32,
+    }
+    state.spec_active.push(key);
+    state.spec_depth.* += 1u32;
+    let res = replay.ref.clone_expr(state, root);
+    state.spec_depth.* -= 1u32;
+    let _ = state.spec_active.pop();
+
+    let expanded = res! {
+        err => {
+            state.unit.*.body.rollback(checkpoint);
+            return error err;
+        },
+    }
+    if expanded is out? do {
+        return out;
+    }
+    let _ = local_checkpoint;
+    state.unit.*.body.rollback(checkpoint);
+    original
+}
+
 -- The invocation already identifies the selected member, including an
 -- inherited default. Abstract specifications have no body to substitute.
 fn effect_result(
@@ -1652,7 +2937,10 @@ fn effect_result(
 ) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
     let body = state.unit.*.body.body;
     let resolved? = invocation(body, value) else { return value; }
-    let (call, bound_to_instance) = applied_spec(state, resolved)!;
+    let (base_call, bound_to_instance) = applied_spec(state, resolved)!;
+    let selected_func = resolve_concrete_spec_func(fc, body, base_call, value, bound_to_instance);
+    var call = base_call;
+    call.func = selected_func;
     let file? = state.input.*.for_decl(call.func) else {
         if mounted_empty_effect(fc, call.func) {
             let operands = [BodyOperand.word(u32.MAX), .word(u32.MAX)];
@@ -1665,12 +2953,31 @@ fn effect_result(
                     ty(TermId.ty_memory_effect),
                 );
         }
-        return value;
+        return replay_mounted_body(state, call, call.func, value, bound_to_instance);
     }
     let owner = file.owner(call.func).ok_or(ElabErr.InvalidDeclaration)!;
     return value while not owner.modifiers.is_spec;
     let root? = owner.body else { return value; }
     expand_selected(state, file, call, root, value, bound_to_instance)
+}
+
+fn predicate_result(
+    state: *Expressions<fc, OwnerPhase>,
+    value: ExprId,
+) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
+    let body = state.unit.*.body.body;
+    let resolved? = invocation(body, value) else { return value; }
+    let (base_call, bound_to_instance) = applied_spec(state, resolved)!;
+    let selected_func = resolve_concrete_spec_func(fc, body, base_call, value, bound_to_instance);
+    var call = base_call;
+    call.func = selected_func;
+    let file? = state.input.*.for_decl(call.func) else {
+        return replay_mounted_body(state, call, call.func, value, bound_to_instance, .is_predicate = true);
+    }
+    let owner = file.owner(call.func).ok_or(ElabErr.InvalidDeclaration)!;
+    return value while not owner.modifiers.is_spec;
+    let root? = owner.body else { return value; }
+    expand_selected(state, file, call, root, value, bound_to_instance, .is_predicate = true)
 }
 
 -- A compound memory view can invoke another protocol on an impl
@@ -1684,6 +2991,7 @@ fn expand_selected(
     root: HirNodeId,
     value: ExprId,
     bound_to_instance: bool,
+    .is_predicate: bool = false,
 ) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
     let body = state.unit.*.body.body;
     var impl_frame: ?ImplFrame = null;
@@ -1709,6 +3017,7 @@ fn expand_selected(
                     return value while frame.nested;
                     impl_args = expr_methods.type_arguments(body, witness.impl_subst)!;
                     return value while impl_args.len() < frame.prefix();
+
                     -- Ordinary type arguments retain their environment in
                     -- the replayed type value. A dynamic quote itself needs
                     -- a runtime carrier, which a spec cannot materialize.
@@ -1720,7 +3029,16 @@ fn expand_selected(
             }
         }
     }
-    expand(state, file, call, root, value, .impl_frame = impl_frame, .impl_args = impl_args.as_slice())
+    expand(
+        state,
+        file,
+        call,
+        root,
+        value,
+        .impl_frame = impl_frame,
+        .impl_args = impl_args.as_slice(),
+        .is_predicate = is_predicate,
+    )
 }
 
 fn scalar_observation(pool: *luna_pool.SemanticPool, kind: TermId) -> bool {
@@ -1854,6 +3172,7 @@ fn expand(
     original: ExprId,
     .impl_frame: ?ImplFrame = null,
     .impl_args: Slice<TypeRef> = Slice<TypeRef>.empty(),
+    .is_predicate: bool = false,
 ) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
     let implementation? = call.implementation else {
         return expand_body(
@@ -1864,6 +3183,7 @@ fn expand(
             original,
             .impl_frame = impl_frame,
             .impl_args = impl_args,
+            .is_predicate = is_predicate,
         );
     }
     let unit = state.unit.*;
@@ -1880,6 +3200,7 @@ fn expand(
                 original,
                 .impl_frame = impl_frame,
                 .impl_args = impl_args,
+                .is_predicate = is_predicate,
             ),
         error err => error err,
     }
@@ -1898,6 +3219,7 @@ fn expand_body(
     original: ExprId,
     .impl_frame: ?ImplFrame = null,
     .impl_args: Slice<TypeRef> = Slice<TypeRef>.empty(),
+    .is_predicate: bool = false,
 ) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
     let kind = state.value_type(original).core;
     let scalar = scalar_observation(fc.pool, kind);
@@ -1912,6 +3234,24 @@ fn expand_body(
             id = h.child(id, 0usize).unwrap();
             continue;
         }
+        if is_predicate and kind == TermId.ty_bool {
+            return original while not (tag
+                matches .call
+                or .binary
+                or .unary
+                or .resolved_param
+                or .self_value
+                or .match_expr
+                or .if_expr
+                or .inline_control
+                or .block_expr
+                or .lit
+                or .matches_expr
+                or .projection
+                or .deref
+                or .take_view);
+            break;
+        }
         break while scalar and (tag matches .deref or .call or .if_expr or .block_expr);
         if kind == TermId.ty_memory_effect {
             return original while not (tag
@@ -1919,10 +3259,13 @@ fn expand_body(
                 or .binary
                 or .resolved_param
                 or .match_expr
+                or .if_expr
+                or .take_view
                 or .inline_control
                 or .block_expr);
             break;
         }
+
         -- A receiver-only method can still denote a compound view.
         -- Replay it in its own scope so selectors and union arms survive
         -- a forwarding chain even when no single projection exists.
@@ -1931,12 +3274,19 @@ fn expand_body(
             let .expr(member)? = h.element(head) else { return original; }
             break while h.expr_tag(member) == .projection;
         }
-        return original while not ((tag == .take_view and row.children.len() == 2u32)
-            or (tag == .call and row.children.len() > 1u32)
-            or tag == .match_expr);
+        return original while not (tag == .take_view
+            or (tag == .call and row.children.len() >= 1u32)
+            or tag == .match_expr
+            or tag == .if_expr
+            or tag == .inline_control
+            or tag == .block_expr
+            or tag == .resolved_param
+            or tag == .self_value);
         break;
     }
     return error ElabErr.BudgetExhausted while state.spec_depth.* >= 64u32;
+    let active_key = active_spec_key(call.func, state.unit.*.body.body, call, impl_args);
+    return original while spec_is_active(state, active_key);
     let checkpoint = state.unit.*.body.checkpoint();
     let before = state.unit.*.body.body.expr_count();
     let previous = state.input.*;
@@ -1964,13 +3314,17 @@ fn expand_body(
     var active = call;
     active.binds_impl = bind_impl;
     state.spec_call.* = active;
+    state.spec_active.push(active_key);
     state.spec_depth.* += 1u32;
-    let result = if kind == TermId.ty_memory_effect {
+    let result = if is_predicate and kind == TermId.ty_bool {
+        infra_contracts.predicate_view(state, id, 0u32)
+    } else if kind == TermId.ty_memory_effect {
         infra_contracts.effect_word(state, id, 0u32)
     } else {
         state.check(id, ty(kind))
     }
     state.spec_depth.* -= 1u32;
+    let _ = state.spec_active.pop();
     state.spec_call.* = bound;
     state.scope_start.* = mark;
     state.unit.*.slots.truncate(slots);
@@ -2002,13 +3356,26 @@ fn referent(
     n: HirNode,
     value: ExprId,
 ) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
-    let resolved? = invocation(state.unit.*.body.body, value) else { return value; }
-    let (call, bound_to_instance) = applied_spec(state, resolved)!;
+    let body_ref = state.unit.*.body.body;
+    let resolved? = invocation(body_ref, value) else { return value; }
+    let (base_call, bound_to_instance) = applied_spec(state, resolved)!;
+    let selected_func = resolve_concrete_spec_func(fc, body_ref, base_call, value, bound_to_instance);
+    var call = base_call;
+    call.func = selected_func;
     let file? = state.input.*.for_decl(call.func) else {
         if mounted_empty_view(fc, call.func).is_some() {
             return state.emit(n, RawOp.mem_spec_nullary, pack_sub(1u8, 0u32), ty(TermId.ty_memory_view));
         }
-        return value;
+        if state.freezing_view.* or state.checking_contract.* {
+            let site = BodyExprView<.body = body_ref> { id: value }
+            if site is .call_witness(w) do {
+                let witness = body_ref.witness_of(w.witness).ok_or(ElabErr.InvalidCall)!;
+                if witness.kind matches .caller_assumption(_) {
+                    return value while state.freezing_view.* or not bound_to_instance;
+                }
+            }
+        }
+        return replay_mounted_body(state, call, call.func, value, bound_to_instance);
     }
     let owner = file.owner(call.func).ok_or(ElabErr.InvalidDeclaration)!;
     return value while not owner.modifiers.is_spec;
@@ -3423,4 +4790,237 @@ test single_branch_empty_view_if_and_mounted_contract_words_decode_roots {
     let mid = TermId.from_raw(fc.ref.pool.extra_word(leaf, 0usize).unwrap()).unwrap();
     std.panic.assert_eq(fc.ref.pool.tag_of(mid), RawTermTag.runtime_field);
     std.panic.assert_eq(fc.ref.pool.extra_word(mid, 1usize), 0u32);
+}
+
+test bare_take_view_if_expr_diamond_and_recursion_in_spec_expansion {
+    var code = 0u16;
+    let prelude =
+        "pub const mem_empty_view = .mem_empty_view'builtin; "
+        "pub const mem_empty_effect = .mem_empty_effect'builtin; "
+        "pub spec fn read(...views: MemoryView) -> MemoryEffect; "
+        "pub spec fn write(...views: MemoryView) -> MemoryEffect; "
+        "pub spec fn empty_view() -> MemoryView { mem_empty_view() } "
+        "pub spec fn empty_effect() -> MemoryEffect { mem_empty_effect() } ";
+
+    -- 1a. Diamond calls `rd(a) and rd(b)`
+    let diamond_src =
+        std
+            .fmt
+            .format(
+                "{}spec fn rd(p: *u32) -> MemoryEffect {{ read(p'refcell) }} "
+                "fn check_diamond(a: *u32, b: *u32) where outcomes rd(a) and rd(b) {{}}",
+                prelude,
+            );
+    let _ = expr_tests.program(diamond_src.as_str(), code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("diamond failed {} {}", code, err'tag_name),
+    }
+
+    -- 1b. Bare `'call_outcomes` root body
+    let call_eff_src =
+        std
+            .fmt
+            .format(
+                "{}spec fn bare_call_eff(f: fn(u32) -> u32, x: u32) -> MemoryEffect {{ f(x)'call_outcomes }} "
+                "fn check_ce(f: fn(u32) -> u32) where outcomes bare_call_eff(f, 0u32) {{}}",
+                prelude,
+            );
+    let _ = expr_tests.program(call_eff_src.as_str(), code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("bare_call_eff failed {} {}", code, err'tag_name),
+    }
+
+    -- 1c. Bare `'call_view` root body
+    let call_view_src =
+        std
+            .fmt
+            .format(
+                "{}spec fn bare_call_v(f: fn(*u32) -> u32, p: *u32) -> MemoryView {{ f(p)'call_view }} "
+                "fn check_cv(a: *u32, g: fn(*u32) -> u32) where outcomes read(bare_call_v(g, a)) {{}}",
+                prelude,
+            );
+    let _ = expr_tests.program(call_view_src.as_str(), code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("bare_call_v failed {} {}", code, err'tag_name),
+    }
+
+    -- 1d. `.if_expr` root body
+    let if_eff_src =
+        std
+            .fmt
+            .format(
+                "{}spec fn if_eff(b: bool, p: *u32, q: *u32) -> MemoryEffect {{ if b {{ read(p'refcell) }} else {{ write(q'refcell) }} }} "
+                "fn check_if(a: *u32, b: *u32, flag: bool) where outcomes if_eff(flag, a, b) {{}}",
+                prelude,
+            );
+    let _ = expr_tests.program(if_eff_src.as_str(), code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("if_eff failed {} {}", code, err'tag_name),
+    }
+
+    -- 1e. Direct recursion terminates cleanly + combined check
+    let src =
+        std
+            .fmt
+            .format(
+                "{}"
+                "spec fn rd(p: *u32) -> MemoryEffect {{ read(p'refcell) }} "
+                "spec fn bare_call_eff(f: fn(u32) -> u32, x: u32) -> MemoryEffect {{ f(x)'call_outcomes }} "
+                "spec fn bare_call_v(f: fn(*u32) -> u32, p: *u32) -> MemoryView {{ f(p)'call_view }} "
+                "spec fn if_eff(b: bool, p: *u32, q: *u32) -> MemoryEffect {{ if b {{ read(p'refcell) }} else {{ write(q'refcell) }} }} "
+                "spec fn rec_eff(p: *u32) -> MemoryEffect {{ read(p'refcell) and rec_eff(p) }} "
+                "fn check_all(a: *u32, b: *u32, flag: bool, f: fn(u32) -> u32, g: fn(*u32) -> u32) "
+                "where outcomes rd(a) and rd(b) and bare_call_eff(f, 0u32) and read(bare_call_v(g, a)) and if_eff(flag, a, b) and rec_eff(a) {{}}",
+                prelude,
+            );
+    let body = expr_tests.program(src.as_str(), code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("combined failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert_eq(body.contracts.outcomes_exprs.len(), 1u32);
+    let ops = body.ops_slice();
+    var saw_call_outcomes = false;
+    var saw_call_view = false;
+    var saw_if = false;
+    var atomic_reads = 0usize;
+    var atomic_writes = 0usize;
+    for i in 0usize..ops.len() {
+        let id = ExprId.new(i.as(u32)).unwrap();
+        let v = BodyExprView<.body = body.ref> { id: id }
+        v match {
+            .spec_op(.unary { kind: 4u8, ... }) => {
+                saw_call_outcomes = true;
+            },
+            .spec_op(.unary { kind: 5u8, ... }) => {
+                saw_call_view = true;
+            },
+            .control_flow(.branch { ... }) => {
+                saw_if = true;
+            },
+            .spec_op(.atomic_effect { kind: 0u8, ... }) => {
+                atomic_reads += 1usize;
+            },
+            .spec_op(.atomic_effect { kind: 1u8, ... }) => {
+                atomic_writes += 1usize;
+            },
+            _ => {},
+        }
+    }
+    std.panic.assert(saw_call_outcomes);
+    std.panic.assert(saw_call_view);
+    std.panic.assert(saw_if);
+    std.panic.assert(atomic_reads >= 5usize);
+    std.panic.assert(atomic_writes >= 1usize);
+}
+
+test mounted_flimg_spec_fn_memory_effect_and_view_expand_across_images {
+    let path = std.fmt.format("/tmp/luna-mounted-spec-expand-{}.flimg", std.process.id());
+    let target = luna_base.TargetSpec.host_x86_64_linux();
+    let up_src =
+        "pub const mem_empty_view = .mem_empty_view'builtin; "
+        "pub const mem_read = .mem_read'builtin; "
+        "pub const mem_write = .mem_write'builtin; "
+        "pub spec fn empty_view() -> MemoryView { mem_empty_view() } "
+        "pub spec fn read(v: MemoryView) -> MemoryEffect { mem_read(v) } "
+        "pub spec fn write(v: MemoryView) -> MemoryEffect { mem_write(v) } "
+        "pub spec fn leaf_read(p: *u32) -> MemoryEffect { read(p'refcell) } "
+        "pub spec fn nested_rw(a: *u32, b: *u32) -> MemoryEffect { leaf_read(a) and write(b'refcell) } "
+        "pub spec fn map_opt_view(x: ?*u32, f: fn(*u32) -> u32) -> MemoryView { "
+        "    x match { v? => f(v)'call_view, null => empty_view() } "
+        "}";
+    let key = do {
+        var up = Fcu.new(target);
+        let hir = expr_tests.frontend(up_src, up.ref.strings);
+        let range = ingest.ingest_file(up.ref, hir.ref);
+        var uin = UnitInput.new(hir.ref, range).unwrap();
+        uin.builtin_root = hir.module;
+        literals.prepare_literals(up.ref, uin);
+        do {
+            var pt = luna_fcu.PerThread<up.ref>.new(0u16);
+            infra_tests.register(uin, pt.ref);
+            for i in 0usize..uin.range.len_usize() {
+                let d = uin.decl(i).unwrap();
+                let o = uin.owner(d).unwrap();
+                continue while o.item_tag != .fn_def or o.body.is_none();
+                let body = freeze.elaborate_fn_body(pt.ref, uin, d)# {
+                    luna_base.emit_diag(
+                        diag,
+                    ) => std.panic.panic("up body {} {}", diag.code.number, diag.message.as_str()),
+                }
+                std.panic.assert(up.ref.decls.set_body(d, body.unwrap()));
+            }
+        }
+        up.export_flimg(hir.pkg, path.as_str(), .include_all_bodies = true).unwrap()
+    }
+
+    var mounted = Fcu.new(target);
+    mounted.mount_upstream_flimg(path.as_str(), key).unwrap();
+    let down_src =
+        "fn use_mounted(p: *u32, q: *u32, opt: ?*u32, f: fn(*u32) -> u32) "
+        "where outcomes nested_rw(p, q) and read(map_opt_view(opt, f)) {}";
+    let down_hir = expr_tests.frontend(down_src, mounted.ref.strings);
+    let down_range = mounted.ref.decls.register_hir(down_hir.ref);
+    let down_in = UnitInput.new(down_hir.ref, down_range).unwrap();
+    literals.prepare_literals(mounted.ref, down_in);
+    let target_decl = down_in.decl(0usize).unwrap();
+    do {
+        var pt = luna_fcu.PerThread<mounted.ref>.new(0u16);
+        let sig = infra_headers.elaborate_decl_sig(pt.ref, down_in, target_decl)# {
+            luna_base.emit_diag(
+                diag,
+            ) => std.panic.panic("down sig {} {}", diag.code.number, diag.message.as_str()),
+        }
+        std
+            .panic
+            .assert(
+                mounted
+                    .ref
+                    .decls
+                    .set_signature(
+                        target_decl,
+                        luna_pool.TypeId.from_term(mounted.ref.pool, sig.unwrap()).unwrap(),
+                    ),
+            );
+    }
+    let body = do {
+        var pt = luna_fcu.PerThread<mounted.ref>.new(0u16);
+        let res = freeze.elaborate_fn_body(pt.ref, down_in, target_decl)# {
+            luna_base.emit_diag(
+                diag,
+            ) => std.panic.panic("down body {} {}", diag.code.number, diag.message.as_str()),
+        }
+        res.unwrap()
+    }
+    std.fs.remove_file(path.as_str()).unwrap();
+    std.panic.assert_eq(body.contracts.outcomes_exprs.len(), 1u32);
+    let ops = body.ops_slice();
+    var reads = 0usize;
+    var writes = 0usize;
+    var saw_call_view = false;
+    var saw_match = false;
+    for i in 0usize..ops.len() {
+        let id = ExprId.new(i.as(u32)).unwrap();
+        let v = BodyExprView<.body = body.ref> { id: id }
+        v match {
+            .spec_op(.atomic_effect { kind: 0u8, ... }) => {
+                reads += 1usize;
+            },
+            .spec_op(.atomic_effect { kind: 1u8, ... }) => {
+                writes += 1usize;
+            },
+            .spec_op(.unary { kind: 5u8, ... }) => {
+                saw_call_view = true;
+            },
+            .control_flow(.select_arm { ... }) => {
+                saw_match = true;
+            },
+            _ => {},
+        }
+    }
+    if not (reads >= 2usize and writes >= 1usize and saw_call_view and saw_match) {
+        std
+            .panic
+            .panic(
+                "mounted mismatch reads={} writes={} cv={} match={}",
+                reads,
+                writes,
+                saw_call_view,
+                saw_match,
+            );
+    }
 }

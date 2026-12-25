@@ -838,10 +838,32 @@ fn declared_protocol(
 -- Recognize HO-DOSL memory, ghost capability, and callback resource contracts
 -- checked and projected by `luna_verify` rather than runtime value preconditions.
 fn is_verification_contract(file: UnitInput, id: HirNodeId) -> bool where quote fc: *Fcu {
+    var active = Vec<DeclId>.new();
+    is_verification_contract_inner<fc>(file, id, active.ref, 0u32)
+}
+
+fn is_verification_contract_inner(
+    file: UnitInput,
+    id: HirNodeId,
+    active: *Vec<DeclId>,
+    depth: u32,
+) -> bool where quote fc: *Fcu {
+    return false while depth >= 64u32;
     let h = file.hir;
-    let .expr(expr) = h.element(id).unwrap() else { return false; }
-    let tag = h.expr_tag(expr).unwrap();
+    let row? = h.node(id) else { return false; }
+    let .expr(expr) = row.element else { return false; }
+    let tag? = h.expr_tag(expr) else { return false; }
+    if (tag matches .block_expr or .return_expr) and row.children.len() == 1u32 {
+        return is_verification_contract_inner<fc>(file, h.child(id, 0usize).unwrap(), active, depth + 1u32);
+    }
     if tag == .binary {
+        let tok = op<fc>(file, id);
+        if tok == "and" or tok == "or" {
+            return is_verification_contract_inner<
+                fc>(file, h.child(id, 0usize).unwrap(), active, depth + 1u32)
+                and is_verification_contract_inner<
+                    fc>(file, h.child(id, 1usize).unwrap(), active, depth + 1u32);
+        }
         let left = h.child(id, 0usize).unwrap();
         let .expr(le) = h.element(left).unwrap() else { return false; }
         return false while h.expr_tag(le).unwrap() != .projection;
@@ -855,16 +877,94 @@ fn is_verification_contract(file: UnitInput, id: HirNodeId) -> bool where quote 
     let head = h.child(id, 0usize).unwrap();
     let .expr(he) = h.element(head).unwrap() else { return false; }
     let htag = h.expr_tag(he).unwrap();
-    return false while not (htag matches .path or .resolved_def);
-    let key? = h.node(head).unwrap().name else { return false; }
-    let name? = declared_protocol(fc, file, head, key, htag == .path) else { return false; }
-    name == "repeatable"
-        or name == "nonescaping_args"
-        or name == "returns_only"
-        or name == "separated"
-        or name == "sub_view"
-        or name == "reach_static"
-        or name == "reach_subset"
+    let target_head = if htag == .nf_call { h.child(head, 0usize).unwrap() } else { head }
+    let .expr(the)? = h.element(target_head) else { return false; }
+    let thtag = h.expr_tag(the).unwrap();
+    if thtag matches .path or .resolved_def {
+        if h.node(target_head).unwrap().name is key? do {
+            if declared_protocol(fc, file, target_head, key, thtag == .path) is name? do {
+                if
+                    name == "repeatable"
+                        or name == "nonescaping_args"
+                        or name == "returns_only"
+                        or name == "separated"
+                        or name == "sub_view"
+                        or name == "reach_static"
+                        or name == "reach_subset"
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    let decl? = if thtag matches .path or .resolved_def {
+        let key? = h.node(target_head).unwrap().name else { return false; }
+        sigs.reference(fc, file, target_head, key)
+    } else {
+        file.resolved(target_head)
+    } else {
+        return false;
+    }
+    return false while active.as_slice().contains(decl.ref);
+    if file.for_decl(decl) is target_file? do {
+        let owner? = target_file.owner(decl) else { return false; }
+        return false while not owner.modifiers.is_spec;
+        let body? = owner.body else { return false; }
+        active.push(decl);
+        let ok = is_verification_contract_inner<fc>(target_file, body, active, depth + 1u32);
+        let _ = active.pop();
+        return ok;
+    }
+    return false while not sigs.is_spec_decl(fc, decl);
+    let snap: ?luna_body_ir.BodyIr = do {
+        let loaded = fc.body_or_load(decl)! {
+            _ => return false,
+        }
+        let guard? = loaded else { return false; }
+        guard.view().try_snapshot()! {
+            _ => return false,
+        }
+    }
+    let body? = snap else { return false; }
+    let root? = body.root else { return false; }
+    active.push(decl);
+    let ok = body_is_verification_contract<fc>(body.ref, root, active, depth + 1u32);
+    let _ = active.pop();
+    ok
+}
+
+fn body_is_verification_contract(
+    body: *luna_body_ir.BodyIr,
+    id: ExprId,
+    active: *Vec<DeclId>,
+    depth: u32,
+) -> bool where quote fc: *Fcu {
+    return false while depth >= 64u32;
+    let v = luna_body_ir.BodyExprView<.body = body> { id: id }
+    v match {
+        .control_flow(.ret(inner?)) => body_is_verification_contract<fc>(body, inner, active, depth + 1u32),
+        .control_flow(.block { statements, result: inner?, ... })
+            if statements
+                .is_empty() => body_is_verification_contract<fc>(body, inner, active, depth + 1u32),
+        .control_flow(
+            .scope { op: .unsafe_scope, child },
+        ) => body_is_verification_contract<fc>(body, child, active, depth + 1u32),
+        .arithmetic(.binary { op, left, right })
+            if op == RawOp.and_op
+                or op
+                    == RawOp.or_op =>
+            body_is_verification_contract<fc>(body, left, active, depth + 1u32)
+                and body_is_verification_contract<fc>(body, right, active, depth + 1u32),
+        .spec_op(.capability { ... })
+        or .spec_op(.repeatable(_))
+        or .spec_op(.nonescaping_args(_))
+        or .spec_op(.returns_only(_))
+        or .spec_op(.reach_static(_))
+        or .spec_op(.reach_subset { ... })
+        or .spec_op(.binary { op: .mem_sub_view, ... })
+        or .spec_op(.binary { op: .mem_separated, ... }) => true,
+        _ => false,
+    }
 }
 
 fn static_cell(
@@ -1041,48 +1141,85 @@ fn predicate_view(
     depth: u32,
 ) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
     return error ElabErr.BudgetExhausted while depth >= 128u32;
+    let prev_pred = state.in_predicate.*;
+    state.in_predicate.* = true;
+    let res = predicate_view_inner(state, id, depth);
+    state.in_predicate.* = prev_pred;
+    res
+}
+
+fn predicate_view_inner(
+    state: *Expressions<fc, OwnerPhase>,
+    id: HirNodeId,
+    depth: u32,
+) -> !ElabErr ExprId where quote fc: *Fcu, OwnerPhase: Type {
+    return error ElabErr.BudgetExhausted while depth >= 128u32;
     let n = state.node(id);
     let expected = ty(TermId.ty_bool);
-    if state.kind(id) == .binary and op<fc>(state.input.*, id) == "and" {
-        let left = predicate_view(state, state.child(n, 0usize)!, depth + 1u32)!;
-        let right = predicate_view(state, state.child(n, 1usize)!, depth + 1u32)!;
-        return state.emit(n, RawOp.and_op, pack2(left.raw_u32(), right.raw_u32()), expected);
+    let kind = state.kind(id);
+    if (kind matches .block_expr or .return_expr) and n.children.len() == 1u32 {
+        return predicate_view_inner(state, state.child(n, 0usize)!, depth + 1u32);
     }
-    if state.kind(id) == .binary {
+    if kind == .unary and op<fc>(state.input.*, id) == "not" {
+        let inner = predicate_view_inner(state, state.child(n, 0usize)!, depth + 1u32)!;
+        return state.emit(n, RawOp.not_op, inner.raw_u32().as(u64), expected);
+    }
+    if kind == .binary {
+        let tok = op<fc>(state.input.*, id);
+        if tok == "and" or tok == "or" {
+            let left = predicate_view_inner(state, state.child(n, 0usize)!, depth + 1u32)!;
+            let right = predicate_view_inner(state, state.child(n, 1usize)!, depth + 1u32)!;
+            let bop = if tok == "and" { RawOp.and_op } else { RawOp.or_op }
+            return state.emit(n, bop, pack2(left.raw_u32(), right.raw_u32()), expected);
+        }
         if (access_requirement(state, id)!) is observation? do {
             return observation;
         }
     }
-    return state.check(id, expected) while state.kind(id) != .call;
+    return state.check(id, expected) while kind != .call;
     let head = state.child(n, 0usize)!;
     let protocol = contract_protocol(state, head);
     if protocol == "repeatable" or protocol == "nonescaping_args" or protocol == "returns_only" {
         return error ElabErr.InvalidCall while n.children.len() != 2u32;
         let operand = state.synth(state.child(n, 1usize)!, null)!;
         let body = state.unit.*.body.body;
-        let read = luna_body_ir.BodyExprView<.body = body> { id: operand }
+        var cur = operand;
+        for _ in 0usize..16usize {
+            let wrap = luna_body_ir.BodyExprView<.body = body> { id: cur }
+            if wrap is .control_flow(.block { statements, result: next?, ... }) do {
+                break while not statements.is_empty();
+                cur = next;
+                continue;
+            }
+            break;
+        }
+        let read = luna_body_ir.BodyExprView<.body = body> { id: cur }
         let .local_read(slot) = read else { return error ElabErr.InvalidCall; }
         let formal = body.locals_slice()[slot.index()].*;
-        let tag = fc.pool.tag_of(formal.ty.core);
+        let base_core = fc.pool.callback_base(formal.ty.core);
+        let tag = fc.pool.tag_of(base_core);
         return error ElabErr.InvalidCall while not formal.is_param
             or formal.is_env_param
             or formal.is_mutable
             or formal.is_comptime
             or (not (tag matches .contextual_closure or .closure_qualified)
-                and fc.pool.function_core(formal.ty.core).is_none());
+                and fc.pool.function_core(base_core).is_none());
         let operation = when {
             protocol == "repeatable" => RawOp.callback_repeatable,
             protocol == "returns_only" => RawOp.callback_returns_only,
             else => RawOp.callback_nonescaping_args,
         }
-        return state.emit(n, operation, operand.raw_u32().as(u64), expected);
+        return state.emit(n, operation, cur.raw_u32().as(u64), expected);
     }
-    return state.check(id, expected) while protocol != "separated" and protocol != "sub_view";
-    return error ElabErr.InvalidCall while n.children.len() != 3u32;
-    let left = view(state, state.child(n, 1usize)!)!;
-    let right = view(state, state.child(n, 2usize)!)!;
-    let relation = if protocol == "sub_view" { RawOp.mem_sub_view } else { RawOp.mem_separated }
-    state.emit(n, relation, pack2(left.raw_u32(), right.raw_u32()), expected)
+    if protocol == "separated" or protocol == "sub_view" {
+        return error ElabErr.InvalidCall while n.children.len() != 3u32;
+        let left = view(state, state.child(n, 1usize)!)!;
+        let right = view(state, state.child(n, 2usize)!)!;
+        let relation = if protocol == "sub_view" { RawOp.mem_sub_view } else { RawOp.mem_separated }
+        return state.emit(n, relation, pack2(left.raw_u32(), right.raw_u32()), expected);
+    }
+    let checked = state.check(id, expected)!;
+    spec_views.predicate_result(state, checked)
 }
 
 fn view(
@@ -1233,6 +1370,72 @@ fn effect_word(
     state.check(id, result)
 }
 
+fn mentions_itself(file: UnitInput, id: HirNodeId, depth: u32) -> bool {
+    return false while depth >= 64u32;
+    let h = file.hir;
+    let row? = h.node(id) else { return false; }
+    if row.element is .expr(e) do {
+        return true while h.expr_tag(e) == .itself_expr;
+    }
+    for i in 0usize..row.children.len_usize() {
+        return true while mentions_itself(file, h.child(id, i).unwrap(), depth + 1u32);
+    }
+    false
+}
+
+fn param_local_at(body: *luna_body_ir.BodyIr, ordinal: usize) -> ?luna_body_ir.LocalIdx {
+    let locals = body.locals_slice();
+    var seen = 0usize;
+    for i in 0usize..locals.len() {
+        let meta = locals[i].*;
+        continue while not meta.is_param or meta.is_env_param;
+        if seen == ordinal {
+            return luna_body_ir.LocalIdx.from_index(i);
+        }
+        seen += 1usize;
+    }
+    null
+}
+
+fn lower_param_refinements(
+    state: *Expressions<fc, OwnerPhase>,
+    owner: HirOwnerRecord,
+    pre: *Vec<ExprId>,
+) -> !ElabErr void where quote fc: *Fcu, OwnerPhase: Type {
+    let file = state.input.*;
+    let h = file.hir;
+    let root = h.node(owner.node).unwrap();
+    var param_ord = 0usize;
+    for i in 0usize..root.children.len_usize() {
+        let child = h.child(owner.node, i).unwrap();
+        let n = h.node(child).unwrap();
+        continue while not (n.element matches .clause(.parameter));
+        let slot = param_ord;
+        param_ord += 1usize;
+        let ty_node? = h.child(child, 0usize) else { continue; }
+        var cur = ty_node;
+        for _ in 0usize..32usize {
+            let tn? = h.node(cur) else { break; }
+            let .expr(te) = tn.element else { break; }
+            break while h.expr_tag(te) != .ty_refined or tn.children.len() < 2u32;
+            let prop = h.child(cur, 0usize).unwrap();
+            if mentions_itself(file, prop, 0u32) {
+                if param_local_at(state.unit.*.body.body, slot) is loc? do {
+                    let read = state.unit.*.body.local_read(loc, .span = tn.span)! {
+                        _ => return error ElabErr.InvalidExpression,
+                    }
+                    let prev = state.itself_value.*;
+                    state.itself_value.* = read;
+                    let lowered = predicate_view(state, prop, 0u32);
+                    state.itself_value.* = prev;
+                    pre.push(lowered!);
+                }
+            }
+            cur = h.child(cur, 1usize).unwrap();
+        }
+    }
+}
+
 fn lower(
     state: *Expressions<fc, OwnerPhase>,
     owner: HirOwnerRecord,
@@ -1242,6 +1445,7 @@ fn lower(
     var pre = Vec<ExprId>.new();
     var post = Vec<ExprId>.new();
     var effects = Vec<ExprId>.new();
+    lower_param_refinements(state, owner, pre.ref)!;
     let root = h.node(owner.node).unwrap();
 
     for i in 0usize..root.children.len_usize() {
@@ -1307,15 +1511,12 @@ fn lower(
 
 test projected_calls_observe_affine_arguments_without_moving_them {
     var code = 0u16;
-    let observed =
-        "fn watch(p:*T, f:fn(T)) where T, outcomes f(p.*)'call_outcomes, {}";
+    let observed = "fn watch(p:*T, f:fn(T)) where T, outcomes f(p.*)'call_outcomes, {}";
     let body = expr_tests.program(observed, code.ref).unwrap();
     std.panic.assert_eq(body.contracts.outcomes_exprs.len(), 1u32);
-    let wrong =
-        "struct Record {} fn watch(p:*Record, f:fn(u32)) where outcomes f(p.*)'call_outcomes {}";
+    let wrong = "struct Record {} fn watch(p:*Record, f:fn(u32)) where outcomes f(p.*)'call_outcomes {}";
     std.panic.assert(expr_tests.program(wrong, code.ref) matches error _);
-    let moved =
-        "fn watch(p:*T, f:fn(T)) where T, outcomes f(p.*)'call_outcomes, { f(p.*); }";
+    let moved = "fn watch(p:*T, f:fn(T)) where T, outcomes f(p.*)'call_outcomes, { f(p.*); }";
     std.panic.assert(expr_tests.program(moved, code.ref) matches error _);
     std.panic.assert_eq(code, luna_base.diag_codes.E2225.number);
 }
@@ -2111,9 +2312,17 @@ fn check_branch_inner(
                 _ => continue,
             }
             state.unit.*.ptc.assume(prop);
-            state.unit.*.type_tests.push(unit_elab.TypeTest {
-                lhs: TypeRef.pure_core(x), rhs: TypeRef.pure_core(y), equal: same,
-            });
+            state
+                .unit
+                .*
+                .type_tests
+                .push(
+                    unit_elab.TypeTest {
+                        lhs: TypeRef.pure_core(x),
+                        rhs: TypeRef.pure_core(y),
+                        equal: same,
+                    },
+                );
         }
     }
 
@@ -2426,8 +2635,7 @@ test destructor_projection_retains_its_operand_without_a_runtime_drop {
 
 test positional_type_formals_forward_guards_without_erasing_value_preconditions {
     var code = 0u16;
-    let defs =
-        "fn inner(comptime T:Type, out:*T) -> bool where requires T == u8 or T == u16 { true } ";
+    let defs = "fn inner(comptime T:Type, out:*T) -> bool where requires T == u8 or T == u16 { true } ";
     let ok =
         "fn relay(comptime T:Type, out:*T, n:u32) -> bool "
         "where requires T == u8 or T == u16, requires n == 3u32 { inner(T, out) }";
@@ -2438,10 +2646,12 @@ test positional_type_formals_forward_guards_without_erasing_value_preconditions 
     let bad =
         "fn relay(comptime T:Type, out:*T) -> bool "
         "where requires T == u8 or T == u32 { inner(T, out) }";
-    std.panic.assert(
-        expr_tests.program(std.fmt.format("{}{}", defs, bad).as_str(), code.ref)
-            matches error ElabErr.TypeMismatch,
-    );
+    std
+        .panic
+        .assert(
+            expr_tests.program(std.fmt.format("{}{}", defs, bad).as_str(), code.ref)
+                matches error ElabErr.TypeMismatch,
+        );
 }
 
 test inline_type_guards_require_all_other_choices_to_be_excluded {
@@ -2562,4 +2772,187 @@ test compound_inline_type_equalities_refine_conjunctions_and_disjunctions {
             expr_tests.program(conj_else_leak.as_str(), code.ref, .builtin_protocols = true)
                 matches error ElabErr.TypeMismatch,
         );
+}
+
+test general_spec_fn_bool_expands_in_requires_and_refines_same_unit_and_mounted {
+    var code = 0u16;
+    let prelude =
+        "pub const mem_separated = .mem_separated'builtin; "
+        "pub spec fn separated(a: MemoryView, b: MemoryView) -> bool { mem_separated(a, b) } "
+        "pub spec fn repeatable(f: F) -> bool where F; "
+        "pub spec fn nonescaping_args(f: F) -> bool where F; ";
+
+    -- 1. Same-unit general `spec fn -> bool` in `requires` (nested + diamond calls).
+    let req_src =
+        std
+            .fmt
+            .format(
+                "{}"
+                "spec fn safe_cb(f: fn(u32) -> u32) -> bool {{ repeatable(f) and nonescaping_args(f) }} "
+                "spec fn good_inputs(p: *u32, q: *u32, f: fn(u32) -> u32, g: fn(u32) -> u32) -> bool {{ "
+                "    separated(p'refcell, q'refcell) and safe_cb(f) and safe_cb(g) "
+                "}} "
+                "fn run(p: *u32, q: *u32, f: fn(u32) -> u32, g: fn(u32) -> u32) "
+                "where requires good_inputs(p, q, f, g) {{}}",
+                prelude,
+            );
+    let body = expr_tests.program(req_src.as_str(), code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("general spec fn requires failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert_eq(body.contracts.requires_exprs.len(), 1u32);
+    var rep_count = 0usize;
+    var nonesc_count = 0usize;
+    var sep_count = 0usize;
+    for i in 0usize..body.ops_slice().len() {
+        let op = body.ops_slice()[i].*;
+        if op == RawOp.callback_repeatable {
+            rep_count += 1usize;
+        } else if op == RawOp.callback_nonescaping_args {
+            nonesc_count += 1usize;
+        } else if op == RawOp.mem_separated {
+            sep_count += 1usize;
+        }
+    }
+    std.panic.assert_eq(sep_count, 1usize);
+    std.panic.assert_eq(rep_count, 2usize);
+    std.panic.assert_eq(nonesc_count, 2usize);
+
+    -- 2. Same-unit `refines { safe_cb(itself) }` on parameter lowers into `requires_exprs` and preserves callback refinements.
+    let ref_param_src =
+        std
+            .fmt
+            .format(
+                "{}"
+                "spec fn safe_cb(f: fn(u32) -> u32) -> bool {{ repeatable(f) and nonescaping_args(f) }} "
+                "struct Holder {{ cb: refines {{ safe_cb(itself) }} fn(u32) -> u32 }} "
+                "fn run(f: refines {{ safe_cb(itself) }} fn(u32) -> u32) -> u32 {{ f(1u32) }}",
+                prelude,
+            );
+    let ref_body = expr_tests.program(ref_param_src.as_str(), code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("general spec fn refines failed {} {}", code, err'tag_name),
+    }
+    std.panic.assert(ref_body.contracts.requires_exprs.len() >= 1u32);
+    var ref_rep = 0usize;
+    var ref_nonesc = 0usize;
+    for i in 0usize..ref_body.ops_slice().len() {
+        let op = ref_body.ops_slice()[i].*;
+        if op == RawOp.callback_repeatable {
+            ref_rep += 1usize;
+        } else if op == RawOp.callback_nonescaping_args {
+            ref_nonesc += 1usize;
+        }
+    }
+    std.panic.assert(ref_rep >= 1usize);
+    std.panic.assert(ref_nonesc >= 1usize);
+
+    -- 3. Negative control: non-callback predicate in struct field `refines` fails closed with Unsupported.
+    let bad_field_src =
+        std
+            .fmt
+            .format(
+                "{}"
+                "spec fn self_sep(p: *u32) -> bool {{ separated(p'refcell, p'refcell) }} "
+                "struct Bad {{ p: refines {{ self_sep(itself) }} *u32 }} "
+                "fn run() {{}}",
+                prelude,
+            );
+    std
+        .panic
+        .assert(
+            expr_tests.program(bad_field_src.as_str(), code.ref, .builtin_protocols = true)
+                matches error ElabErr.Unsupported,
+        );
+
+    -- 4. Cross-`.flimg` mounted `spec fn -> bool` in both `requires` and `refines`.
+    let path = std.fmt.format("/tmp/luna-mounted-spec-pred-{}.flimg", std.process.id());
+    let target = luna_base.TargetSpec.host_x86_64_linux();
+    let up_src =
+        std
+            .fmt
+            .format(
+                "{}"
+                "pub spec fn mounted_safe_cb(f: fn(u32) -> u32) -> bool {{ repeatable(f) and nonescaping_args(f) }} "
+                "pub spec fn mounted_sep(p: *u32, q: *u32) -> bool {{ separated(p'refcell, q'refcell) }}",
+                prelude,
+            );
+    let key = do {
+        var up = Fcu.new(target);
+        let hir = expr_tests.frontend(up_src.as_str(), up.ref.strings);
+        let range = ingest.ingest_file(up.ref, hir.ref);
+        var uin = UnitInput.new(hir.ref, range).unwrap();
+        uin.builtin_root = hir.module;
+        literals.prepare_literals(up.ref, uin);
+        do {
+            var pt = luna_fcu.PerThread<up.ref>.new(0u16);
+            infra_tests.register(uin, pt.ref);
+            for i in 0usize..uin.range.len_usize() {
+                let d = uin.decl(i).unwrap();
+                let o = uin.owner(d).unwrap();
+                continue while o.item_tag != .fn_def or o.body.is_none();
+                let b = freeze.elaborate_fn_body(pt.ref, uin, d)# {
+                    luna_base.emit_diag(
+                        diag,
+                    ) => std.panic.panic("up pred body {} {}", diag.code.number, diag.message.as_str()),
+                }
+                std.panic.assert(up.ref.decls.set_body(d, b.unwrap()));
+            }
+        }
+        up.export_flimg(hir.pkg, path.as_str(), .include_all_bodies = true).unwrap()
+    }
+    var mounted = Fcu.new(target);
+    mounted.mount_upstream_flimg(path.as_str(), key).unwrap();
+    let down_src =
+        "fn use_mounted(p: *u32, q: *u32, f: refines { mounted_safe_cb(itself) } fn(u32) -> u32) "
+        "where requires mounted_sep(p, q) {}";
+    let down_hir = expr_tests.frontend(down_src, mounted.ref.strings);
+    let down_range = mounted.ref.decls.register_hir(down_hir.ref);
+    let down_in = UnitInput.new(down_hir.ref, down_range).unwrap();
+    literals.prepare_literals(mounted.ref, down_in);
+    let target_decl = down_in.decl(0usize).unwrap();
+    do {
+        var pt = luna_fcu.PerThread<mounted.ref>.new(0u16);
+        let sig = infra_headers.elaborate_decl_sig(pt.ref, down_in, target_decl)# {
+            luna_base.emit_diag(
+                diag,
+            ) => std.panic.panic("down pred sig {} {}", diag.code.number, diag.message.as_str()),
+        }
+        std
+            .panic
+            .assert(
+                mounted
+                    .ref
+                    .decls
+                    .set_signature(
+                        target_decl,
+                        luna_pool.TypeId.from_term(mounted.ref.pool, sig.unwrap()).unwrap(),
+                    ),
+            );
+    }
+    let mbody = do {
+        var pt = luna_fcu.PerThread<mounted.ref>.new(0u16);
+        let res = freeze.elaborate_fn_body(pt.ref, down_in, target_decl)# {
+            luna_base.emit_diag(
+                diag,
+            ) => std.panic.panic("down pred body {} {}", diag.code.number, diag.message.as_str()),
+        }
+        res.unwrap()
+    }
+    std.fs.remove_file(path.as_str()).unwrap();
+    std.panic.assert_eq(mbody.contracts.requires_exprs.len(), 2u32);
+    var m_sep = 0usize;
+    var m_rep = 0usize;
+    var m_nonesc = 0usize;
+    for i in 0usize..mbody.ops_slice().len() {
+        let op = mbody.ops_slice()[i].*;
+        if op == RawOp.mem_separated {
+            m_sep += 1usize;
+        } else if op == RawOp.callback_repeatable {
+            m_rep += 1usize;
+        } else if op == RawOp.callback_nonescaping_args {
+            m_nonesc += 1usize;
+        }
+    }
+    std.panic.assert(m_sep >= 1usize);
+    std.panic.assert(m_rep >= 1usize);
+    std.panic.assert(m_nonesc >= 1usize);
 }

@@ -11,11 +11,496 @@ use sigs.{Binder, lookup, primitive, reference}
 use std.prelude.*;
 use unit_elab.ElabErr;
 
+struct RefineOutcome {
+    cb_mask: u8 = 0u8,
+    recognized: bool = false,
+    has_non_cb: bool = false,
+}
+
+derive Clone, Copy, Eq for RefineOutcome;
+
+fn callback_bit(name: str) -> u8 {
+    name match {
+        "repeatable" => 1u8,
+        "nonescaping_args" => 2u8,
+        "returns_only" => 4u8,
+        _ => 0u8,
+    }
+}
+
+fn refines_matches_target(
+    file: input.UnitInput,
+    owner: ?luna_hir.HirOwnerRecord,
+    node_id: HirNodeId,
+    target_slot: ?usize,
+) -> bool {
+    let h = file.hir;
+    let row? = h.node(node_id) else { return false; }
+    let .expr(e) = row.element else { return false; }
+    let tag? = h.expr_tag(e) else { return false; }
+    let slot? = target_slot else { return tag == .itself_expr; }
+    if tag == .self_value {
+        return slot == 0usize;
+    }
+    return false while tag != .resolved_param;
+    let name? = row.name else { return false; }
+    let own? = owner else { return false; }
+    spec_views.parameter(file, own, name) == slot
+}
+
+fn refines_head_decl(fc: *luna_fcu.Fcu, file: input.UnitInput, head: HirNodeId) -> ?DeclId {
+    let h = file.hir;
+    let node? = h.node(head) else { return null; }
+    let .expr(e) = node.element else { return null; }
+    let tag? = h.expr_tag(e) else { return null; }
+    let target = if tag == .nf_call { h.child(head, 0usize)? } else { head }
+    let tnode = h.node(target)?;
+    let .expr(te) = tnode.element else { return null; }
+    let ttag = h.expr_tag(te)?;
+    if ttag matches .path or .resolved_def {
+        let name = tnode.name?;
+        return reference(fc, file, target, name);
+    }
+    if ttag == .projection {
+        if file.resolved(target) is resolved? do {
+            return resolved;
+        }
+    }
+    file.resolved(target)
+}
+
+struct ActiveRefineDecls {
+    items: Array<u32, 64usize>,
+    len: usize = 0usize,
+}
+
+derive Clone, Copy for ActiveRefineDecls;
+
+impl ActiveRefineDecls {
+    fn empty() -> Self = Self { items: Array<u32, 64usize>.from_repeat(u32.MAX), len: 0usize }
+
+    fn contains(*self, decl: DeclId) -> bool {
+        let raw = decl.raw_u32();
+        for i in 0usize..self.len.* {
+            return true while self.items[i].* == raw;
+        }
+        false
+    }
+
+    fn pushed(self, decl: DeclId) -> Self {
+        var next = self;
+        if next.len < 64usize {
+            next.items[next.len].* = decl.raw_u32();
+            next.len += 1usize;
+        }
+        next
+    }
+}
+
+enum RefineStep {
+    leaf(RefineOutcome),
+    conj(usize, usize),
+    disj(usize, usize),
+    call(DeclId, usize),
+}
+
+derive Clone, Copy for RefineStep;
+
+fn collect_mounted_refine_steps(
+    fc: *luna_fcu.Fcu,
+    body: *luna_body_ir.BodyIr,
+    id: luna_body_ir.ExprId,
+    target_slot: usize,
+    out: *Vec<RefineStep>,
+    depth: u32,
+) -> usize {
+    let idx = out.len();
+    out.push(.leaf(RefineOutcome {}));
+    return idx while depth >= 64u32;
+    let v = luna_body_ir.BodyExprView<.body = body> { id: id }
+    let step: RefineStep = v match {
+        .control_flow(
+            .ret(inner?),
+        ) => return collect_mounted_refine_steps(fc, body, inner, target_slot, out, depth + 1u32),
+        .control_flow(.block { statements, result: inner?, ... })
+            if statements
+                .is_empty() =>
+            return collect_mounted_refine_steps(fc, body, inner, target_slot, out, depth + 1u32),
+        .control_flow(
+            .scope { op: .unsafe_scope, child },
+        ) => return collect_mounted_refine_steps(fc, body, child, target_slot, out, depth + 1u32),
+        .arithmetic(.binary { op, left, right }) if op == .and_op or op == .or_op => {
+            let lhs = collect_mounted_refine_steps(fc, body, left, target_slot, out, depth + 1u32);
+            let rhs = collect_mounted_refine_steps(fc, body, right, target_slot, out, depth + 1u32);
+            if op == .and_op { .conj(lhs, rhs) } else { .disj(lhs, rhs) }
+        },
+        .control_flow(.branch { condition: _, yes, no: no? }) => {
+            let lhs = collect_mounted_refine_steps(fc, body, yes, target_slot, out, depth + 1u32);
+            let rhs = collect_mounted_refine_steps(fc, body, no, target_slot, out, depth + 1u32);
+            .disj(lhs, rhs)
+        },
+        .spec_op(.repeatable(val)) or .spec_op(.nonescaping_args(val)) or .spec_op(.returns_only(val)) => {
+            var cur = val;
+            for _ in 0usize..16usize {
+                let wrap = luna_body_ir.BodyExprView<.body = body> { id: cur }
+                if wrap is .control_flow(.block { statements, result: next?, ... }) do {
+                    break while not statements.is_empty();
+                    cur = next;
+                    continue;
+                }
+                break;
+            }
+            let read = luna_body_ir.BodyExprView<.body = body> { id: cur }
+            let .local_read(loc) = read else { return idx; }
+            let meta? = body.locals_slice().get(loc.index()) else { return idx; }
+            return idx while not meta.is_param or meta.is_env_param;
+            var ord = 0usize;
+            for k in 0usize..loc.index() {
+                let prev = body.locals_slice()[k].*;
+                if prev.is_param and not prev.is_env_param {
+                    ord += 1usize;
+                }
+            }
+            return idx while ord != target_slot;
+            let bit: u8 = body.op_of(id) match {
+                .callback_repeatable? => 1u8,
+                .callback_nonescaping_args? => 2u8,
+                .callback_returns_only? => 4u8,
+                _ => 0u8,
+            }
+            RefineStep.leaf(RefineOutcome { cb_mask: bit, recognized: bit != 0u8, has_non_cb: false })
+        },
+        .spec_op(.capability { ... })
+        or .spec_op(.reach_static(_))
+        or .spec_op(.reach_subset { ... })
+        or .spec_op(.binary { op: .mem_sub_view, ... })
+        or .spec_op(.binary { op: .mem_separated, ... })
+        or .constant(
+            .boolean(_),
+        ) => .leaf(RefineOutcome { cb_mask: 0u8, recognized: true, has_non_cb: true }),
+        .call(.simple { callee, arguments }) => {
+            let head = luna_body_ir.BodyExprView<.body = body> { id: callee }
+            let decl: DeclId = head match {
+                .constant(.function(d)) or .call(.function { decl: d, ... }) => d,
+                _ => return idx,
+            }
+            return idx while not sigs.is_spec_decl(fc, decl);
+            var matched_arg: ?usize = null;
+            for i in 0usize..arguments.len_usize() {
+                let raw = body.extra_slice()[arguments.start_usize() + i].*;
+                let arg_id? = luna_body_ir.ExprId.new(raw) else { continue; }
+                let arg_v = luna_body_ir.BodyExprView<.body = body> { id: arg_id }
+                if arg_v is .local_read(loc) do {
+                    let meta? = body.locals_slice().get(loc.index()) else { continue; }
+                    continue while not meta.is_param or meta.is_env_param;
+                    var ord = 0usize;
+                    for k in 0usize..loc.index() {
+                        let prev = body.locals_slice()[k].*;
+                        if prev.is_param and not prev.is_env_param {
+                            ord += 1usize;
+                        }
+                    }
+                    if ord == target_slot {
+                        matched_arg = i;
+                        break;
+                    }
+                }
+            }
+            let next_slot? = matched_arg else { return idx; }
+            .call(decl, next_slot)
+        },
+        _ => return idx,
+    }
+    out.set(idx, step);
+    idx
+}
+
+fn eval_refine_steps(
+    fc: *luna_fcu.Fcu,
+    steps: Slice<RefineStep>,
+    root: usize,
+    active: ActiveRefineDecls,
+    depth: u32,
+) -> RefineOutcome {
+    return RefineOutcome {} while depth >= 64u32 or root >= steps.len();
+    steps[root].* match {
+        .leaf(o) => o,
+        .conj(l, r) => {
+            let lhs = eval_refine_steps(fc, steps, l, active, depth + 1u32);
+            let rhs = eval_refine_steps(fc, steps, r, active, depth + 1u32);
+            return RefineOutcome {} while not lhs.recognized or not rhs.recognized;
+            RefineOutcome {
+                cb_mask: builtin.math.bit_or(lhs.cb_mask, rhs.cb_mask),
+                recognized: true,
+                has_non_cb: lhs.has_non_cb or rhs.has_non_cb,
+            }
+        },
+        .disj(l, r) => {
+            let lhs = eval_refine_steps(fc, steps, l, active, depth + 1u32);
+            let rhs = eval_refine_steps(fc, steps, r, active, depth + 1u32);
+            return RefineOutcome {} while not lhs.recognized or not rhs.recognized;
+            RefineOutcome {
+                cb_mask: builtin.math.bit_and(lhs.cb_mask, rhs.cb_mask),
+                recognized: true,
+                has_non_cb: lhs.has_non_cb or rhs.has_non_cb,
+            }
+        },
+        .call(decl, next_slot) => expand_mounted_refine_decl(fc, decl, next_slot, active, depth + 1u32),
+    }
+}
+
+fn expand_mounted_refine_decl(
+    fc: *luna_fcu.Fcu,
+    decl: DeclId,
+    target_slot: usize,
+    active: ActiveRefineDecls,
+    depth: u32,
+) -> RefineOutcome {
+    return RefineOutcome {} while depth >= 64u32 or active.contains(decl);
+    return RefineOutcome {} while not sigs.is_spec_decl(fc, decl);
+    let saved? = sigs.published_sig(fc, decl) else { return RefineOutcome {} }
+    let core? = sigs.function_core(fc, saved) else { return RefineOutcome {} }
+    return RefineOutcome {} while fc.pool.extra_word(core, 0usize) != TermId.ty_bool.raw_u32();
+    var steps = Vec<RefineStep>.new();
+    let root_step: ?usize = do {
+        let loaded = fc.body_or_load(decl)! {
+            _ => return RefineOutcome {},
+        }
+        let guard? = loaded else { return RefineOutcome {} }
+        let body = guard.view();
+        let root? = body.root.* else { return RefineOutcome {} }
+        collect_mounted_refine_steps(fc, body, root, target_slot, steps.ref, 0u32)
+    }
+    let idx? = root_step else { return RefineOutcome {} }
+    eval_refine_steps(fc, steps.as_slice(), idx, active.pushed(decl), depth + 1u32)
+}
+
+fn expand_hir_refine(
+    fc: *luna_fcu.Fcu,
+    file: input.UnitInput,
+    owner: ?luna_hir.HirOwnerRecord,
+    id: HirNodeId,
+    target_slot: ?usize,
+    active: ActiveRefineDecls,
+    depth: u32,
+) -> RefineOutcome {
+    return RefineOutcome {} while depth >= 64u32;
+    let h = file.hir;
+    let row? = h.node(id) else { return RefineOutcome {} }
+    let .expr(e) = row.element else { return RefineOutcome {} }
+    let tag? = h.expr_tag(e) else { return RefineOutcome {} }
+    if (tag matches .block_expr or .return_expr) and row.children.len() == 1u32 {
+        return expand_hir_refine(
+            fc,
+            file,
+            owner,
+            h.child(id, 0usize).unwrap(),
+            target_slot,
+            active,
+            depth + 1u32,
+        );
+    }
+    if tag == .binary {
+        let op = infra_contracts.op<fc>(file, id);
+        if op == "and" or op == "or" {
+            let lhs =
+                expand_hir_refine(
+                    fc,
+                    file,
+                    owner,
+                    h.child(id, 0usize).unwrap(),
+                    target_slot,
+                    active,
+                    depth + 1u32,
+                );
+            let rhs =
+                expand_hir_refine(
+                    fc,
+                    file,
+                    owner,
+                    h.child(id, 1usize).unwrap(),
+                    target_slot,
+                    active,
+                    depth + 1u32,
+                );
+            return RefineOutcome {} while not lhs.recognized or not rhs.recognized;
+            let mask = if op == "and" {
+                builtin.math.bit_or(lhs.cb_mask, rhs.cb_mask)
+            } else {
+                builtin.math.bit_and(lhs.cb_mask, rhs.cb_mask)
+            }
+            return RefineOutcome {
+                cb_mask: mask,
+                recognized: true,
+                has_non_cb: lhs.has_non_cb or rhs.has_non_cb,
+            }
+        }
+
+        -- Ghost capability predicates like `itself.ghost.mutability == .writable`
+        -- or `itself.ghost.alignment >= 4`.
+        let left = h.child(id, 0usize).unwrap();
+        if h.node(left) is ln? and ln.element is .expr(le) do {
+            if h.expr_tag(le) == .projection {
+                if h.child(left, 0usize) is sel? do {
+                    if h.node(sel) is sn? and sn.element is .expr(se) do {
+                        if h.expr_tag(se) == .projection {
+                            if sn.token is tok? do {
+                                if fc.strings.get(tok) == "ghost" {
+                                    return RefineOutcome {
+                                        cb_mask: 0u8,
+                                        recognized: true,
+                                        has_non_cb: true,
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return RefineOutcome {}
+    }
+    if tag == .if_expr and row.children.len() == 3u32 {
+        let lhs =
+            expand_hir_refine(
+                fc,
+                file,
+                owner,
+                h.child(id, 1usize).unwrap(),
+                target_slot,
+                active,
+                depth + 1u32,
+            );
+        let rhs =
+            expand_hir_refine(
+                fc,
+                file,
+                owner,
+                h.child(id, 2usize).unwrap(),
+                target_slot,
+                active,
+                depth + 1u32,
+            );
+        return RefineOutcome {} while not lhs.recognized or not rhs.recognized;
+        return RefineOutcome {
+            cb_mask: builtin.math.bit_and(lhs.cb_mask, rhs.cb_mask),
+            recognized: true,
+            has_non_cb: lhs.has_non_cb or rhs.has_non_cb,
+        }
+    }
+    if tag == .lit {
+        let tok = infra_contracts.op<fc>(file, id);
+        if tok == "true" or tok == "false" {
+            return RefineOutcome { cb_mask: 0u8, recognized: true, has_non_cb: true }
+        }
+    }
+    return RefineOutcome {} while tag != .call or row.children.len() < 2u32;
+    let head = h.child(id, 0usize).unwrap();
+    let hnode? = h.node(head) else { return RefineOutcome {} }
+    let .expr(he) = hnode.element else { return RefineOutcome {} }
+    let htag = h.expr_tag(he).unwrap();
+    if htag matches .path or .resolved_def {
+        if hnode.name is key? do {
+            if infra_contracts.declared_protocol(fc, file, head, key, htag == .path) is proto? do {
+                let bit = callback_bit(proto);
+                if bit != 0u8 {
+                    return RefineOutcome {} while row.children.len() != 2u32
+                        or not refines_matches_target(
+                            file,
+                            owner,
+                            h.child(id, 1usize).unwrap(),
+                            target_slot,
+                        );
+                    return RefineOutcome { cb_mask: bit, recognized: true, has_non_cb: false }
+                }
+                if
+                    proto == "separated"
+                        or proto == "sub_view"
+                        or proto == "reach_static"
+                        or proto == "reach_subset"
+                {
+                    return RefineOutcome { cb_mask: 0u8, recognized: true, has_non_cb: true }
+                }
+            }
+        }
+    }
+    let decl? = refines_head_decl(fc, file, head) else { return RefineOutcome {} }
+    return RefineOutcome {} while active.contains(decl);
+    var matched_arg: ?usize = null;
+    for i in 1usize..row.children.len_usize() {
+        if refines_matches_target(file, owner, h.child(id, i).unwrap(), target_slot) {
+            matched_arg = i - 1usize;
+            break;
+        }
+    }
+    let next_slot? = matched_arg else { return RefineOutcome {} }
+    if file.for_decl(decl) is target_file? do {
+        let target_owner? = target_file.owner(decl) else { return RefineOutcome {} }
+        return RefineOutcome {} while not target_owner.modifiers.is_spec;
+        let saved? = sigs.published_sig(fc, decl) else { return RefineOutcome {} }
+        let core? = sigs.function_core(fc, saved) else { return RefineOutcome {} }
+        return RefineOutcome {} while fc.pool.extra_word(core, 0usize) != TermId.ty_bool.raw_u32();
+        let body? = target_owner.body else { return RefineOutcome {} }
+        return expand_hir_refine(
+            fc,
+            target_file,
+            target_owner,
+            body,
+            next_slot,
+            active.pushed(decl),
+            depth + 1u32,
+        );
+    }
+    expand_mounted_refine_decl(fc, decl, next_slot, active, depth + 1u32)
+}
+
+fn apply_callback_mask(
+    pool: *luna_pool.SemanticPool,
+    base: TermId,
+    mask: u8,
+    local: ?*luna_pool.PoolLocal,
+) -> !ElabErr TermId {
+    return base while mask == 0u8;
+    let operand = pool.callback_base(base);
+    return error ElabErr.InvalidType while not (pool.tag_of(operand)
+        matches .contextual_closure or .closure_qualified)
+        and pool.function_core(operand).is_none();
+    var out = base;
+    for
+        guarantee in [
+            luna_pool.CallbackPredicate.repeatable,
+            luna_pool.CallbackPredicate.nonescaping_args,
+            luna_pool.CallbackPredicate.returns_only,
+        ]
+    {
+        let bit: u8 = guarantee match {
+            .repeatable => 1u8,
+            .nonescaping_args => 2u8,
+            .returns_only => 4u8,
+        }
+        continue while builtin.math.bit_and(mask, bit) == 0u8;
+        let marker = pool.alloc_term(RawTermTag.val_int, guarantee.selector(), .local = local);
+        let words = [out.raw_u32(), marker.raw_u32()];
+        out = pool.intern(RawTermTag.refinement, 0u32, words.as_slice(), .local = local);
+    }
+    out
+}
+
 impl:types Binder {
     fn resolve(*self, id: HirNodeId) -> !ElabErr TermId {
         return error ElabErr.BudgetExhausted while self.depth.* >= 128u32;
         self.depth.* += 1u32;
+        let saved_param_type = self.in_param_type.*;
+        let is_refined = if self.input.hir.*.node(id) is n? do {
+            if n.element is .expr(e) do { self.input.hir.*.expr_tag(e) == .ty_refined } else { false }
+        } else {
+            false
+        }
+        if not is_refined {
+            self.in_param_type.* = false;
+        }
         let term = self.resolve_node(id);
+        self.in_param_type.* = saved_param_type;
         self.depth.* -= 1u32;
         term! {
             err => {
@@ -63,37 +548,20 @@ impl:types Binder {
             return self.refined(lhs, self.child(proposition, 1usize)!, depth + 1u32);
         }
 
+        if infra_contracts.mentions_itself(input, proposition, 0u32) {
+            let expanded =
+                expand_hir_refine(fc, input, null, proposition, null, ActiveRefineDecls.empty(), 0u32);
+            return error ElabErr.Unsupported while not expanded.recognized;
+            return error ElabErr.Unsupported while expanded.has_non_cb and not self.in_param_type.*;
+            return apply_callback_mask(pool, base, expanded.cb_mask, self.pool_local.*);
+        }
+
         let bound = tag == .binary and op == ":-";
-        return error ElabErr.Unsupported while (not bound and tag != .call) or current.children.len() != 2u32;
+        return error ElabErr.Unsupported while (not bound and tag != .call)
+            or current.children.len() != 2u32;
         let subject = self.child(proposition, bound.select(0usize, 1usize))!;
         let checked = input.hir.node(subject).unwrap();
         let .expr(obj) = checked.element else { return error ElabErr.InvalidType; }
-        if not bound and input.hir.expr_tag(obj) == .itself_expr {
-            let head = self.child(proposition, 0usize)!;
-            let node = input.hir.node(head).ok_or(ElabErr.InvalidType)!;
-            let .expr(ref_id) = node.element else { return error ElabErr.InvalidType; }
-            let kind = input.hir.expr_tag(ref_id).ok_or(ElabErr.InvalidType)!;
-            return error ElabErr.Unsupported while not (kind matches .path or .resolved_def);
-            let name = node.name.ok_or(ElabErr.InvalidType)!;
-            let proto = infra_contracts.declared_protocol(fc, input, head, name, kind == .path);
-            let operand = pool.callback_base(base);
-            return error ElabErr.InvalidType while not (pool.tag_of(operand)
-                matches .contextual_closure or .closure_qualified)
-                and pool.function_core(operand).is_none();
-            for
-                guarantee in [
-                    luna_pool.CallbackPredicate.repeatable,
-                    luna_pool.CallbackPredicate.nonescaping_args,
-                    luna_pool.CallbackPredicate.returns_only,
-                ]
-            {
-                continue while proto != guarantee.name();
-                let marker = pool.alloc_term(RawTermTag.val_int, guarantee.selector(), .local = self.pool_local.*);
-                let words = [base.raw_u32(), marker.raw_u32()];
-                return pool.intern(RawTermTag.refinement, 0u32, words.as_slice(), .local = self.pool_local.*);
-            }
-            return error ElabErr.Unsupported;
-        }
         return error ElabErr.InvalidType while input.hir.expr_tag(obj) != .path
             or fc.strings.get(checked.name.unwrap_or(SymId.empty)) != "Itself";
         let requirement = if bound {
@@ -206,7 +674,13 @@ impl:types Binder {
 
                         let p = self.params.get(i).unwrap();
                         continue while p.name != name;
-                        return pool.try_bound(self.frames.* - p.frame, p.index, p.sort, .local = self.pool_local.*)! {
+                        return pool
+                            .try_bound(
+                                self.frames.* - p.frame,
+                                p.index,
+                                p.sort,
+                                .local = self.pool_local.*,
+                            )! {
                             _ => return error ElabErr.BudgetExhausted,
                         }
                     }
@@ -218,7 +692,12 @@ impl:types Binder {
                         return binding;
                     }
                 }
-                return pool.alloc_term(RawTermTag.val_symbol, name.raw_u32(), .local = self.pool_local.*) while ty == .symbol;
+                return pool
+                    .alloc_term(
+                        RawTermTag.val_symbol,
+                        name.raw_u32(),
+                        .local = self.pool_local.*,
+                    ) while ty == .symbol;
 
                 -- A resolved source declaration owns its identity even
                 -- when its spelling also names a primitive in the prelude.
@@ -273,7 +752,13 @@ impl:types Binder {
                 let ctx = self.resolve(self.child(id, 0usize)!)!;
                 let sig = self.resolve(self.child(id, 1usize)!)!;
                 let words = [ctx.raw_u32(), sig.raw_u32()];
-                pool.intern(RawTermTag.contextual_closure, 0u32, words.as_slice(), .local = self.pool_local.*)
+                pool
+                    .intern(
+                        RawTermTag.contextual_closure,
+                        0u32,
+                        words.as_slice(),
+                        .local = self.pool_local.*,
+                    )
             },
 
             .ctx_expr_ty or .ctx_pat_ty => cmtt.contextual_type(self, id, ty),
@@ -343,7 +828,9 @@ impl:types Binder {
                 pool.intern(RawTermTag.trait_object, 0u32, words.as_slice(), .local = self.pool_local.*)
             },
             .ty_refined => {
+                let param_top = self.in_param_type.*;
                 let base = self.resolve(self.child(id, 1usize)!)!;
+                self.in_param_type.* = param_top;
                 self.refined(base, self.child(id, 0usize)!, 0u32)
             },
 
@@ -358,11 +845,12 @@ impl:types Binder {
 
             .lit or .lit_conv => self.scalar(node, false),
             .str_concat =>
-                pool.alloc_term(
-                    RawTermTag.val_str,
-                    literals.joined_key(fc, input, node)!.raw_u32(),
-                    .local = self.pool_local.*,
-                ),
+                pool
+                    .alloc_term(
+                        RawTermTag.val_str,
+                        literals.joined_key(fc, input, node)!.raw_u32(),
+                        .local = self.pool_local.*,
+                    ),
             .unary if fc.strings.get(node.token.unwrap_or(SymId.empty)) == "-" => {
                 let child = input.hir.node(self.child(id, 0usize)!).unwrap();
                 let .expr(arg) = child.element else { return error ElabErr.InvalidType; }
@@ -384,11 +872,12 @@ impl:types Binder {
 
         if not negative {
             if text == "true" or text == "false" {
-                return pool.alloc_term(
-                    RawTermTag.val_bool,
-                    (text == "true").select(1u32, 0u32),
-                    .local = self.pool_local.*,
-                );
+                return pool
+                    .alloc_term(
+                        RawTermTag.val_bool,
+                        (text == "true").select(1u32, 0u32),
+                        .local = self.pool_local.*,
+                    );
             }
 
             if text.starts_with("\"") {
@@ -401,7 +890,8 @@ impl:types Binder {
             }
 
             if text.starts_with("'") {
-                return pool.alloc_term(RawTermTag.val_char, literals.character(text)!, .local = self.pool_local.*);
+                return pool
+                    .alloc_term(RawTermTag.val_char, literals.character(text)!, .local = self.pool_local.*);
             }
         }
 
@@ -559,7 +1049,11 @@ impl:types Binder {
             .struct_def or .enum_def or .union_def or .newtype_def => self.nominal(self.decl.*),
             .trait_def
             or .deriver_def =>
-                self.fc.*.pool.alloc_term(RawTermTag.rigid_type, self.decl.*.raw_u32(), .local = self.pool_local.*),
+                self
+                    .fc
+                    .*
+                    .pool
+                    .alloc_term(RawTermTag.rigid_type, self.decl.*.raw_u32(), .local = self.pool_local.*),
             _ => {
                 let id? = self.parent() else { return error ElabErr.InvalidType; }
                 var outer = self.enclosing(id)!;
@@ -589,11 +1083,13 @@ impl:types Binder {
             let param? = self.binding(name)! else { return error ElabErr.InvalidType; }
             words.push(param.raw_u32());
         }
-        return fc.pool.alloc_term(
-            RawTermTag.nominal_nullary,
-            id.raw_u32(),
-            .local = self.pool_local.*,
-        ) while words.len() == 2usize;
+        return fc
+            .pool
+            .alloc_term(
+                RawTermTag.nominal_nullary,
+                id.raw_u32(),
+                .local = self.pool_local.*,
+            ) while words.len() == 2usize;
         words.set(1usize, words.len().as(u32) - 2u32);
         fc.pool.intern(RawTermTag.nominal, 0u32, words.as_slice(), .local = self.pool_local.*)
     }
@@ -629,7 +1125,9 @@ impl:types Binder {
         -- have been evaluated by the constant provider.
         if fc.metadata(id) is meta! do {
             if meta.is_static {
-                return fc.pool.alloc_term(RawTermTag.runtime_global, id.raw_u32(), .local = self.pool_local.*);
+                return fc
+                    .pool
+                    .alloc_term(RawTermTag.runtime_global, id.raw_u32(), .local = self.pool_local.*);
             }
         }
 
@@ -706,7 +1204,8 @@ impl:types Binder {
         row.item_tag match {
             .struct_def or .enum_def or .newtype_def or .union_def or .trait_def => other.nominal(id),
             .typealias_def => other.resolve(row.body.ok_or(ElabErr.InvalidType)!),
-            .static_def => fc.pool.alloc_term(RawTermTag.runtime_global, id.raw_u32(), .local = self.pool_local.*),
+            .static_def =>
+                fc.pool.alloc_term(RawTermTag.runtime_global, id.raw_u32(), .local = self.pool_local.*),
             _ => error ElabErr.InvalidType,
         }
     }

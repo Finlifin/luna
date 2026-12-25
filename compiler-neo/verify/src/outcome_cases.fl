@@ -577,6 +577,8 @@ impl Entry {
         out: *Vec<Fact>,
         depth: u32,
         .implementation: bool = false,
+        .bindings: Slice<contracts.Binding> = Slice<contracts.Binding>.empty(),
+        .effect_bindings: Slice<contracts.EffectBinding> = Slice<contracts.EffectBinding>.empty(),
     ) -> !VerifyErr void {
         let mark = self.facts.len();
         let start = out.len();
@@ -597,7 +599,9 @@ impl Entry {
                     level,
                     start,
                     restrict,
+                    .bindings = bindings,
                     .choices = choices,
+                    .effect_bindings = effect_bindings,
                     .fc = self.fc.*,
                 )!;
                 break;
@@ -618,7 +622,9 @@ impl Entry {
                     level,
                     start,
                     restrict,
+                    .bindings = bindings,
                     .choices = choices,
+                    .effect_bindings = effect_bindings,
                     .fc = self.fc.*,
                 )!;
                 restrict = implementation;
@@ -640,10 +646,12 @@ fn collect(
     id: ExprId,
     out: *Vec<Fact>,
     depth: u32,
+    .bindings: Slice<contracts.Binding> = Slice<contracts.Binding>.empty(),
+    .effect_bindings: Slice<contracts.EffectBinding> = Slice<contracts.EffectBinding>.empty(),
     .fc: ?*Fcu = null,
 ) -> !VerifyErr void {
     var entry = Entry.new(body, .pool = pool, .fc = fc)!;
-    entry.ref.append(body, id, out, depth)
+    entry.ref.append(body, id, out, depth, .bindings = bindings, .effect_bindings = effect_bindings)
 }
 
 fn intersection(a: Place, b: Place) -> ?Place {
@@ -664,6 +672,7 @@ fn alternative(
     restrict: bool,
     .bindings: Slice<contracts.Binding> = Slice<contracts.Binding>.empty(),
     .choices: ?Slice<Place> = null,
+    .effect_bindings: Slice<contracts.EffectBinding> = Slice<contracts.EffectBinding>.empty(),
     .fc: ?*Fcu = null,
 ) -> !VerifyErr void {
     return contracts
@@ -676,6 +685,7 @@ fn alternative(
             false,
             .bindings = bindings,
             .choices = choices,
+            .effect_bindings = effect_bindings,
             .fc = fc,
         ) while not restrict;
     var other = Vec<Fact>.new();
@@ -689,6 +699,7 @@ fn alternative(
             false,
             .bindings = bindings,
             .choices = choices,
+            .effect_bindings = effect_bindings,
             .fc = fc,
         )!;
     var common = Vec<Fact>.new();

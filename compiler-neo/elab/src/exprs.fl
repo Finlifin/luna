@@ -106,6 +106,9 @@ struct Expressions where quote fc: *Fcu, OwnerPhase: Type {
     observed_slots: Vec<LocalIdx> = Vec<LocalIdx>.new(),
     spec_call: ?spec_views.Invocation = null,
     spec_depth: u32 = 0u32,
+    spec_active: Vec<spec_views.ActiveSpec> = Vec<spec_views.ActiveSpec>.new(),
+    in_predicate: bool = false,
+    itself_value: ?ExprId = null,
     freezing_view: bool = false,
     in_ensures: bool = false,
     place_site: ?HirNodeId = null,
@@ -166,7 +169,9 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let unit = self.unit.*;
         var binder = sigs.Binder.open(fc, self.input.*, self.source_owner())!;
         binder.evidence = unit;
-        if not self.indices.is_empty() { binder.inline_indices = self.indices.as_slice(); }
+        if not self.indices.is_empty() {
+            binder.inline_indices = self.indices.as_slice();
+        }
         if self.input.default_owner.*.is_some() {
             binder.scope_start = self.scope_start.*;
         }
@@ -190,21 +195,31 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn named_type_value(*self, id: HirNodeId, n: HirNode, term: TermId) -> !ElabErr ExprId {
         let unit = self.unit.*;
         var value = ty(term);
+
         -- Replayed specs use their selected impl's substitution. The
         -- caller's declared quote environment belongs to a different
         -- binder and must never be applied to that frame.
         let replay = if self.spec_call.* is call? do {
             call.binds_impl and self.input.default_owner.* == call.func and unit.owner.* == call.func
-        } else { false }
+        } else {
+            false
+        }
         let specialized = unit.normalized_instance.* and self.input.default_owner.*.is_none();
-        if (specialized or replay) and not unit.subst.is_empty()
-            and self.field_defaults.is_empty() and self.probe_receiver.*.is_none()
+        if
+            (specialized or replay)
+                and not unit.subst.is_empty()
+                and self.field_defaults.is_empty()
+                and self.probe_receiver.*.is_none()
         {
             var lexical = sigs.Binder.open(fc, self.input.*, self.source_owner())!;
             let formal = lexical.ref.resolve(id)!;
             let input = if replay { ty(formal) } else { TypeRef.with_env(formal, unit.declared_runtime.*) }
-            value = unit.body.body.instance_type(fc.pool, input, unit.subst.as_slice())
-                .ok_or(ElabErr.InvalidType)!;
+            value =
+                unit
+                    .body
+                    .body
+                    .instance_type(fc.pool, input, unit.subst.as_slice())
+                    .ok_or(ElabErr.InvalidType)!;
         }
         let bits = pack2(value.core.raw_u32(), value.env.raw_u32());
         self.emit(n, RawOp.type_value, bits, ty(TermId.ty_type))
@@ -650,32 +665,52 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     var formal = sigs.Binder.open(fc, self.input.*, self.source_owner())!;
                     let binding = formal.ref.resolve(id)!;
                     let unit = self.unit.*;
-                    if unit.type_carriers.* > 0usize and not unit.subst.is_empty()
-                        and self.input.default_owner.*.is_none()
-                        and (fc.pool.tag_of(binding) matches .bound or .bound_large)
+                    if
+                        unit.type_carriers.* > 0usize
+                            and not unit.subst.is_empty()
+                            and self.input.default_owner.*.is_none()
+                            and (fc.pool.tag_of(binding) matches .bound or .bound_large)
                     {
-                        let actual = unit.body.body.instance_type(
-                            fc.pool, ty(binding), unit.subst.as_slice(),
-                        ).ok_or(ElabErr.InvalidType)!;
+                        let actual =
+                            unit
+                                .body
+                                .body
+                                .instance_type(fc.pool, ty(binding), unit.subst.as_slice())
+                                .ok_or(ElabErr.InvalidType)!;
                         let atom = self.runtime_origin(actual).ok_or(ElabErr.InvalidType)!;
                         return error ElabErr.InvalidType while atom.kind != .rigid_param
                             or atom.payload_a != unit.owner.*.raw_u32()
                             or atom.payload_b.as(usize) >= unit.type_carriers.*;
-                        let slot = unit.body.body.env_params_slice()
-                            .get(atom.payload_b.as(usize)).ok_or(ElabErr.InvalidType)!;
+                        let slot =
+                            unit
+                                .body
+                                .body
+                                .env_params_slice()
+                                .get(atom.payload_b.as(usize))
+                                .ok_or(ElabErr.InvalidType)!;
+
                         -- Instantiate the whole carrier type at once. Distinct
                         -- actuals can each use hole zero in their own scope.
                         let declared = formal.ref.clause_domain(name)!;
-                        let resolved = unit.body.body.instance_type(
-                            fc.pool, ty(declared), unit.subst.as_slice(),
-                        ).ok_or(ElabErr.InvalidType)!;
+                        let resolved =
+                            unit
+                                .body
+                                .body
+                                .instance_type(fc.pool, ty(declared), unit.subst.as_slice())
+                                .ok_or(ElabErr.InvalidType)!;
                         let expected =
                             sigs
                                 .normalize_instance_type<
                                     fc>(self.input.*, unit, resolved, 0u32, .local = self.pt.*.pool_local)!;
-                        let local = unit.body.body.locals_slice()
-                            .get(slot.local.index()).ok_or(ElabErr.InvalidType)!;
-                        return error ElabErr.InvalidType while slot.ty != expected.core or local.ty != expected;
+                        let local =
+                            unit
+                                .body
+                                .body
+                                .locals_slice()
+                                .get(slot.local.index())
+                                .ok_or(ElabErr.InvalidType)!;
+                        return error ElabErr.InvalidType while slot.ty != expected.core
+                            or local.ty != expected;
                         return unit.body.local_read(slot.local, .span = n.span)! {
                             _ => return error ElabErr.InvalidExpression,
                         }
@@ -845,7 +880,16 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         infra_contracts.lower(self, owner)!;
         self.unit.*.contract_end.* = self.unit.*.body.body.expr_count();
         self.checking_contract.* = false;
-        let body = self.body_result(id, result)!;
+        let is_bool_spec = if owner.modifiers.is_spec {
+            if result is ret_ty? do { ret_ty.core == TermId.ty_bool } else { false }
+        } else {
+            false
+        }
+        let body = if is_bool_spec {
+            infra_contracts.predicate_view(self, id, 0u32)!
+        } else {
+            self.body_result(id, result)!
+        }
         if self.phase() == .runtime_phase and not owner.modifiers.is_spec {
             let value = self.value_type(body);
             let core = self.operand_type(value).unwrap_or(value).core;
@@ -946,10 +990,14 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     return infra_contracts.view(self, id);
                 }
                 let value = self.call_expression(n, want)!;
-                if self.spec_depth.* != 0u32 and self.value_type(value).core == TermId.ty_memory_view {
+                if
+                    (self.checking_contract.* or self.spec_depth.* != 0u32)
+                        and self.value_type(value).core == TermId.ty_memory_view
+                {
                     spec_views.referent(self, n, value)!
                 } else if
                     self.checking_contract.*
+                        and not self.in_predicate.*
                         and spec_views.scalar_observation(fc.pool, self.value_type(value).core)
                 {
                     spec_views.observation(self, value)!
@@ -976,6 +1024,7 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             .inline_control => self.inline_control(n, want)!,
             .attributed => self.check(self.child(n, n.children.len_usize().saturating_sub(1usize))!, want)!,
             .nf_call => self.type_application(id, n)!,
+            .itself_expr => self.itself_value.*.ok_or(ElabErr.InvalidExpression)!,
             .ty_self => self.named_type_value(id, n, self.type_at(id)!)!,
             .ctx_expr_ty
             or .ctx_pat_ty
