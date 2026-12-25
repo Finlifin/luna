@@ -478,6 +478,8 @@ where
             }
         } else {
             self.try_add(name, text)! {
+                AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
+                AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
                 SourceMapErr.FileTooLarge => builtin.control.runtime_abort(),
                 SourceMapErr.TotalSourceOverflow => builtin.control.runtime_abort(),
                 SourceMapErr.TooManyFiles => builtin.control.runtime_abort(),
