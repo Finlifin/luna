@@ -175,7 +175,7 @@ impl:queries PerThread<fcu> where quote fcu: *Fcu {
     }
 
     fn acquire(*self, unit: AnalUnit) -> !QueryErr Acquisition {
-        return error QueryErr.InvalidUnit while unit.kind >= 24u16 or self.tid.* >= 128u8;
+        return error QueryErr.InvalidUnit while unit.kind >= 24u16 or self.tid.* >= slot.MAX_WORKERS;
         let slot = fcu.units.at(unit);
 
         -- Retry only acquisition. The winning worker may consume an
@@ -218,7 +218,9 @@ impl:queries PerThread<fcu> where quote fcu: *Fcu {
         unit: AnalUnit,
         compute: %c fn(*PerThread<fcu>, AnalUnit) -> !QueryErr UnitResult,
     ) -> !QueryErr UnitResult
-    where c: Type.vars.Closure, requires nonescaping_args(compute)
+    where
+        c: Type.vars.Closure,
+        requires nonescaping_args(compute),
     {
         let word = self.acquire(unit)! match {
             .claimed(w) => w,

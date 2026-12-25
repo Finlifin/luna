@@ -170,7 +170,7 @@ where
             and kill(.heap, .external)
             and system(),
 {
-    var pt = PerThread<world>.new(0u8);
+    var pt = PerThread<world>.new(0u16);
     let _ = pt
         .ensure_unit(
             root,

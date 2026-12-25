@@ -1767,7 +1767,7 @@ test mounted_upstream_metadata_preserves_traits_nominals_statics_and_comptime_me
                     upstream.ref.strings,
                 );
         let unit_in = input.UnitInput.new(file.ref, ingest.ingest_file(upstream.ref, file.ref)).unwrap();
-        var pt = luna_fcu.PerThread<upstream.ref>.new(0u8);
+        var pt = luna_fcu.PerThread<upstream.ref>.new(0u16);
         infra_tests.register(unit_in, pt.ref);
         let b = infra_tests.find(upstream.ref, unit_in, "Builder");
         let t = infra_tests.find(upstream.ref, unit_in, "Tag");
@@ -1811,7 +1811,7 @@ test mounted_upstream_metadata_preserves_traits_nominals_statics_and_comptime_me
     let local_file = expr_tests.frontend("fn dummy() -> u32 { 0u32 }", mounted.ref.strings);
     let local_in =
         input.UnitInput.new(local_file.ref, ingest.ingest_file(mounted.ref, local_file.ref)).unwrap();
-    var pt = luna_fcu.PerThread<mounted.ref>.new(0u8);
+    var pt = luna_fcu.PerThread<mounted.ref>.new(0u16);
     let dummy_decl = local_in.decl(0usize).unwrap();
     var unit = unit_elab.UnitElab.new(dummy_decl);
     var state = Expressions<mounted.ref, exprs.RuntimeOwner> {
@@ -2094,7 +2094,7 @@ test mounted_inherent_member_visible_inside_same_mounted_image_only {
         let unit_in = input.UnitInput.new(hir.ref, range).unwrap();
         literals.prepare_literals(fc.ref, unit_in);
         do {
-            var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+            var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
             for i in 0usize..range.len_usize() {
                 let d = unit_in.decl(i).unwrap();
                 let owner = unit_in.owner(d).unwrap();
@@ -2140,7 +2140,7 @@ test mounted_inherent_member_visible_inside_same_mounted_image_only {
     let hydrated_in = input.UnitInput.new(hydrated_hir.ref, hydrated_range).unwrap();
     literals.prepare_literals(mounted.ref, hydrated_in);
     do {
-        var pt = luna_fcu.PerThread<mounted.ref>.new(0u8);
+        var pt = luna_fcu.PerThread<mounted.ref>.new(0u16);
         let body = freeze.elaborate_fn_body(pt.ref, hydrated_in, run_decl)# {
             emit_diag(
                 diag,
@@ -2155,7 +2155,7 @@ test mounted_inherent_member_visible_inside_same_mounted_image_only {
     -- Negative 1: sibling module inside the SAME mounted image cannot call `private fn only_inner`.
     var sib_code = 0u16;
     do {
-        var pt = luna_fcu.PerThread<mounted.ref>.new(0u8);
+        var pt = luna_fcu.PerThread<mounted.ref>.new(0u16);
         let res = freeze.elaborate_fn_body(pt.ref, hydrated_in, peek_decl)# {
             emit_diag(diag) => {
                 sib_code = diag.code.number;
@@ -2172,7 +2172,7 @@ test mounted_inherent_member_visible_inside_same_mounted_image_only {
     literals.prepare_literals(mounted.ref, down_in);
     let outside_decl = down_in.decl(0usize).unwrap();
     do {
-        var pt = luna_fcu.PerThread<mounted.ref>.new(0u8);
+        var pt = luna_fcu.PerThread<mounted.ref>.new(0u16);
         let sig = infra_headers.elaborate_decl_sig(pt.ref, down_in, outside_decl)# {
             emit_diag(diag) => std.panic.panic("down sig {} {}", diag.code.number, diag.message.as_str()),
         }
@@ -2190,7 +2190,7 @@ test mounted_inherent_member_visible_inside_same_mounted_image_only {
     }
     var err_code = 0u16;
     do {
-        var pt = luna_fcu.PerThread<mounted.ref>.new(0u8);
+        var pt = luna_fcu.PerThread<mounted.ref>.new(0u16);
         let res = freeze.elaborate_fn_body(pt.ref, down_in, outside_decl)# {
             emit_diag(diag) => {
                 err_code = diag.code.number;

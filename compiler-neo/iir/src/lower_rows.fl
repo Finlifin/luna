@@ -560,7 +560,7 @@ fn normalize_associated_type(
         }
     }
 
-    var pt = PerThread<fc>.new(0u8);
+    var pt = PerThread<fc>.new(0u16);
     var inf = InferenceArena.new();
     var ptc = PtcSolver.new();
     let outcome =

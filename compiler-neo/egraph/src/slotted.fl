@@ -26,10 +26,17 @@ pub const MAX_INLINE_SLOTS: usize = 8usize;
 
 pub const SLOT_UNMAPPED: u8 = 0xFFu8;
 
--- 紧凑内联槽位映射（9B 零堆分配：map[i] = 绑定到子槽 i 的父槽位编号）
+pub const SLOT_BOUND_U8: u8 = 0xFEu8;
+
+pub const SLOT_SPILLED: u8 = 0xFFu8;
+
+pub const SLOT_BOUND_U16: u16 = 0xFFFEu16;
+
+-- SmallVec 槽位映射：<= 8 个自由/绑定槽完全内联（零堆分配），> 8 个槽位冷溢出至 SlottedEGraph.extra_slots
 pub struct SmallSlotMap {
     pub len: u8,
     pub slots: Array<u8, 8usize>,
+    pub extra: ExtraSlice,
 }
 
 derive Clone, Copy, Eq, Hash, Debug for SmallSlotMap;
@@ -51,6 +58,7 @@ impl SmallSlotMap {
             SLOT_UNMAPPED,
             SLOT_UNMAPPED,
         ],
+        extra: ExtraSlice.EMPTY,
     }
 
     pub fn identity(arity: u8) -> Self {
@@ -78,10 +86,15 @@ impl SmallSlotMap {
         out
     }
 
-    pub pure fn len_usize(self) -> usize = self.len.as(usize);
+    pub pure fn is_spilled(self) -> bool = not self.extra.is_empty();
+
+    pub pure fn is_empty(self) -> bool = self.len == 0u8 and self.extra.is_empty();
+
+    pub pure fn len_usize(self) -> usize =
+        if self.extra.is_empty() { self.len.as(usize) } else { self.extra.len_usize() }
 
     pub fn get(self, i: usize) -> ?u8 {
-        return null while i >= self.len.as(usize);
+        return null while not self.extra.is_empty() or i >= self.len.as(usize);
         self.slots[i].*
     }
 
@@ -231,6 +244,7 @@ derive Clone, Copy, Eq, Debug for NodeLinkUndoEntry;
 pub struct EGraphMark {
     pub class_len: usize,
     pub node_len: usize,
+    pub extra_slots_len: usize,
     pub uf_undo_len: usize,
     pub class_undo_len: usize,
     pub node_undo_len: usize,
@@ -256,6 +270,7 @@ where
     tx_depth: u32,
     classes: SoaVec<EClassRow, .A = A, .allocator = allocator>,
     nodes: SoaVec<ENodeRow, .A = A, .allocator = allocator>,
+    extra_slots: Vec<SlotId, .A = A, .allocator = allocator>,
     uf_parent: Vec<u32, .A = A, .allocator = allocator>,
     uf_undo: Vec<UfUndoEntry, .A = A, .allocator = allocator>,
     class_undo: Vec<ClassUndoEntry, .A = A, .allocator = allocator>,
@@ -272,23 +287,15 @@ pure fn mix_enode_u64(x: u64) -> u64 {
     bit_xor(z, z.wrapping_shr(31u32))
 }
 
-fn hash_slot_map(s: SmallSlotMap) -> u64 {
-    var acc = s.len.as(u64);
-    for i in 0usize..s.len.as(usize) {
-        acc = bit_or(acc.wrapping_shl(8u32), s.slots[i].*.as(u64));
-    }
-    mix_enode_u64(acc)
-}
-
-fn hash_enode_key(
+fn hash_enode_key_hashed(
     op_code: u8,
     sub_code: u16,
     ty_raw: u32,
     lc_raw: u32,
     rc_raw: u32,
     xc_raw: u32,
-    lhs_s: SmallSlotMap,
-    rhs_s: SmallSlotMap,
+    lhs_h: u64,
+    rhs_h: u64,
     has_binder: bool,
     imm: u64,
     state_mask: u32,
@@ -309,8 +316,8 @@ fn hash_enode_key(
     let h1 = mix_enode_u64(bit_xor(h0, bit_or(lc_raw.as(u64), rc_raw.as(u64).wrapping_shl(32u32))));
     let h2 = mix_enode_u64(bit_xor(h1, bit_or(xc_raw.as(u64), state_mask.as(u64).wrapping_shl(32u32))));
     let h3 = mix_enode_u64(bit_xor(h2, imm));
-    let h4 = mix_enode_u64(bit_xor(h3, hash_slot_map(lhs_s)));
-    mix_enode_u64(bit_xor(h4, hash_slot_map(rhs_s)))
+    let h4 = mix_enode_u64(bit_xor(h3, lhs_h));
+    mix_enode_u64(bit_xor(h4, rhs_h))
 }
 
 pure fn cmp_kind_is_eq_ne(cc_raw: u32) -> bool {
@@ -422,6 +429,7 @@ impl EGraphTx {
         }
         eg.classes.truncate(mark.class_len);
         eg.nodes.truncate(mark.node_len);
+        eg.extra_slots.truncate(mark.extra_slots_len);
         eg.uf_parent.truncate(mark.class_len);
         eg.pending_unions.truncate(0usize);
         eg.hashcons_next.truncate(mark.node_len);
@@ -436,7 +444,10 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    pub spec fn classes_view(*self) -> MemoryView = self.classes.buffer();
+    pub spec fn extra_slots_view(*self) -> MemoryView = self.extra_slots.storage_view();
+
+    pub spec fn classes_view(*self) -> MemoryView =
+        union_view(self.classes.buffer(), self.extra_slots.storage_view());
 
     pub spec fn nodes_view(*self) -> MemoryView = self.nodes.buffer();
 
@@ -460,6 +471,7 @@ where
             tx_depth: 0u32,
             classes: SoaVec<EClassRow, .A = A, .allocator = alloc>.new(),
             nodes: SoaVec<ENodeRow, .A = A, .allocator = alloc>.new(),
+            extra_slots: Vec<SlotId, .A = A, .allocator = alloc>.new(),
             uf_parent: Vec<u32, .A = A, .allocator = alloc>.new(),
             uf_undo: Vec<UfUndoEntry, .A = A, .allocator = alloc>.new(),
             class_undo: Vec<ClassUndoEntry, .A = A, .allocator = alloc>.new(),
@@ -474,7 +486,161 @@ where
 
     pub fn node_count(*self) -> usize = self.nodes.len();
 
+    pub fn extra_slots_len(*self) -> usize = self.extra_slots.len();
+
     pub fn completed_iters(*self) -> u16 = self.completed_iters.*;
+
+    pub fn slot_at(*self, s: SmallSlotMap, i: usize) -> ?u16 {
+        if s.extra.is_empty() {
+            return null while i >= s.len.as(usize);
+            let v = s.slots[i].*;
+            return SLOT_BOUND_U16 while v == SLOT_BOUND_U8;
+            return v.as(u16);
+        }
+        return null while i >= s.extra.len_usize();
+        self.extra_slots.get(s.extra.start_usize() + i)?.raw_u16()
+    }
+
+    pub fn slot_maps_eq(*self, a: SmallSlotMap, b: SmallSlotMap) -> bool {
+        if a.extra.is_empty() and b.extra.is_empty() {
+            return a == b;
+        }
+        let n = a.len_usize();
+        return false while n != b.len_usize();
+        for i in 0usize..n {
+            return false while self.slot_at(a, i) != self.slot_at(b, i);
+        }
+        true
+    }
+
+    fn hash_slot_map(*self, s: SmallSlotMap) -> u64 {
+        let n = s.len_usize();
+        var acc = n.as(u64);
+        if s.extra.is_empty() {
+            for i in 0usize..n {
+                let v = s.slots[i].*;
+                let elem = if v == SLOT_BOUND_U8 { SLOT_BOUND_U16.as(u64) } else { v.as(u64) }
+                acc = mix_enode_u64(bit_xor(acc.wrapping_mul(0x9E37_79B9_7F4A_7C15u64), elem));
+            }
+            return mix_enode_u64(acc);
+        }
+        for i in 0usize..n {
+            let elem = self.extra_slots.get(s.extra.start_usize() + i).unwrap().raw_u16().as(u64);
+            acc = mix_enode_u64(bit_xor(acc.wrapping_mul(0x9E37_79B9_7F4A_7C15u64), elem));
+        }
+        mix_enode_u64(acc)
+    }
+
+    fn try_build_slot_map(*self, vals: Slice<u16>) -> ![AllocErr, EGraphErr] SmallSlotMap
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(vals, .heap)
+                and write(.heap)
+                and kill(self.classes_view(), .heap)
+                and system(),
+    {
+        let n = vals.len();
+        if n <= MAX_INLINE_SLOTS {
+            var fits_inline = true;
+            for i in 0usize..n {
+                let v = vals[i].*;
+                if v >= 0xFEu16 and v != SLOT_BOUND_U16 {
+                    fits_inline = false;
+                    break;
+                }
+            }
+            if fits_inline {
+                var out = SmallSlotMap.EMPTY;
+                out.len = n.as(u8);
+                for i in 0usize..n {
+                    let v = vals[i].*;
+                    out.slots[i].* = if v == SLOT_BOUND_U16 { SLOT_BOUND_U8 } else { v.as(u8) }
+                }
+                return out;
+            }
+        }
+        let start = self.extra_slots.len();
+        let slice_meta = ExtraSlice.new(start.as(u32), n.as(u32)).ok_or(EGraphErr.SlotArityOverflow)!;
+        self.extra_slots.try_reserve(n)!;
+        for i in 0usize..n {
+            let sid = SlotId.new(vals[i].*).ok_or(EGraphErr.InvalidSlotId)!;
+            self.extra_slots.try_push(sid)!;
+        }
+        var out = SmallSlotMap.EMPTY;
+        out.len = SLOT_SPILLED;
+        out.extra = slice_meta;
+        out
+    }
+
+    fn try_identity_slot_map(*self, arity: usize) -> ![AllocErr, EGraphErr] SmallSlotMap
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.classes_view(), .heap)
+                and system(),
+    {
+        return SmallSlotMap.identity(arity.as(u8)) while arity <= MAX_INLINE_SLOTS;
+        return error EGraphErr.SlotArityOverflow while arity >= SLOT_BOUND_U16.as(usize);
+        let start = self.extra_slots.len();
+        let slice_meta = ExtraSlice.new(start.as(u32), arity.as(u32)).ok_or(EGraphErr.SlotArityOverflow)!;
+        self.extra_slots.try_reserve(arity)!;
+        for i in 0usize..arity {
+            let sid = SlotId.new(i.as(u16)).ok_or(EGraphErr.InvalidSlotId)!;
+            self.extra_slots.try_push(sid)!;
+        }
+        var out = SmallSlotMap.EMPTY;
+        out.len = SLOT_SPILLED;
+        out.extra = slice_meta;
+        out
+    }
+
+    fn try_intersect_and_canonicalize(
+        *self,
+        a: SmallSlotMap,
+        b: SmallSlotMap,
+    ) -> ![AllocErr, EGraphErr] SmallSlotMap
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.classes_view(), .heap)
+                and system(),
+    {
+        if a.extra.is_empty() and b.extra.is_empty() {
+            let pruned = SmallSlotMap.intersect(a, b);
+            let (canon, _) = pruned.canonicalize();
+            return canon;
+        }
+        let na = a.len_usize();
+        let nb = b.len_usize();
+        var kept = Vec<u16, .A = A, .allocator = alloc>.new();
+        for i in 0usize..na {
+            let sa = self.slot_at(a, i).unwrap();
+            var in_b = false;
+            for j in 0usize..nb {
+                if self.slot_at(b, j).unwrap() == sa {
+                    in_b = true;
+                    break;
+                }
+            }
+            continue while not in_b;
+            var dup = false;
+            for k in 0usize..kept.len() {
+                if kept.get(k).unwrap() == sa {
+                    dup = true;
+                    break;
+                }
+            }
+            if not dup {
+                kept.try_push(sa)!;
+            }
+        }
+        self.try_identity_slot_map(kept.len())
+    }
 
     pub fn begin_tx(*self) -> EGraphTx {
         self.tx_depth.* += 1u32;
@@ -482,6 +648,7 @@ where
             mark: EGraphMark {
                 class_len: self.classes.len(),
                 node_len: self.nodes.len(),
+                extra_slots_len: self.extra_slots.len(),
                 uf_undo_len: self.uf_undo.len(),
                 class_undo_len: self.class_undo.len(),
                 node_undo_len: self.node_undo.len(),
@@ -567,15 +734,15 @@ where
             let rc_raw = if row.rhs_class is rc? do { self.find(rc).raw_u32() } else { u32.MAX }
             let xc_raw = if row.extra_class is xc? do { self.find(xc).raw_u32() } else { u32.MAX }
             let h =
-                hash_enode_key(
+                hash_enode_key_hashed(
                     row.op.code(),
                     row.sub_op.code(),
                     row.ty.term().raw_u32(),
                     lc_raw,
                     rc_raw,
                     xc_raw,
-                    row.lhs_slots,
-                    row.rhs_slots,
+                    self.hash_slot_map(row.lhs_slots),
+                    self.hash_slot_map(row.rhs_slots),
                     row.bound_slot.is_some(),
                     row.imm,
                     row.state_mask,
@@ -630,15 +797,15 @@ where
         let rc_raw = if rhs_c is rc? do { rc.raw_u32() } else { u32.MAX }
         let xc_raw = if extra_c is xc? do { xc.raw_u32() } else { u32.MAX }
         let h =
-            hash_enode_key(
+            hash_enode_key_hashed(
                 op.code(),
                 sub_op.code(),
                 ty_raw,
                 lc_raw,
                 rc_raw,
                 xc_raw,
-                lhs_s,
-                rhs_s,
+                self.hash_slot_map(lhs_s),
+                self.hash_slot_map(rhs_s),
                 has_binder,
                 imm,
                 state_mask,
@@ -666,7 +833,8 @@ where
             continue while row_rc != rc_raw;
             let row_xc = if row.extra_class is c? do { self.find(c).raw_u32() } else { u32.MAX }
             continue while row_xc != xc_raw;
-            continue while not (row.lhs_slots == lhs_s) or not (row.rhs_slots == rhs_s);
+            continue while not self.slot_maps_eq(row.lhs_slots, lhs_s)
+                or not self.slot_maps_eq(row.rhs_slots, rhs_s);
             return self.find(row.parent_class);
         }
         null
@@ -716,67 +884,139 @@ where
                 )
                 and system(),
     {
-        -- 1. 收集所有自由槽位并按左到右次序规范化（绑定槽位单独编号为 0xFE 隔离，零变量捕获！）
-        var free_order = SmallSlotMap.EMPTY;
-        var n_free: usize = 0usize;
-        let bound_u8: u8 = if bound_slot is b? do { b.raw_u16().as(u8) } else { SLOT_UNMAPPED }
+        -- 1. 收集所有自由槽位并按左到右次序规范化（<= 8 槽走零分配内联快路径；> 8 槽平滑冷溢出至 extra_slots！）
+        if extra is ex? do {
+            return error EGraphErr.SlotArityOverflow while not ex.slots.is_empty();
+        }
+        let l_len = if lhs is l? do { l.slots.len_usize() } else { 0usize }
+        let r_len = if rhs is r? do { r.slots.len_usize() } else { 0usize }
+        let l_inline = if lhs is l? do { not l.slots.is_spilled() } else { true }
+        let r_inline = if rhs is r? do { not r.slots.is_spilled() } else { true }
+        let bound_u16 = if bound_slot is b? do { b.raw_u16() } else { u16.MAX }
+        let fast_inline =
+            l_inline
+                and r_inline
+                and (l_len + r_len) <= MAX_INLINE_SLOTS
+                and (bound_slot.is_none() or bound_u16 < 0xFEu16);
 
+        var free_order = SmallSlotMap.EMPTY;
         var norm_l = SmallSlotMap.EMPTY;
         var norm_r = SmallSlotMap.EMPTY;
+        var n_free: usize = 0usize;
 
-        if lhs is l? do {
-            norm_l.len = l.slots.len;
-            for i in 0usize..l.slots.len_usize() {
-                let s = l.slots.slots[i].*;
-                if bound_slot.is_some() and s == bound_u8 {
-                    norm_l.slots[i].* = 0xFEu8;
-                } else {
-                    var pos: u8 = SLOT_UNMAPPED;
-                    for j in 0usize..n_free {
-                        if free_order.slots[j].* == s {
-                            pos = j.as(u8);
-                            break;
+        if fast_inline {
+            let bound_u8: u8 = if bound_slot.is_some() { bound_u16.as(u8) } else { SLOT_UNMAPPED }
+            if lhs is l? do {
+                norm_l.len = l.slots.len;
+                for i in 0usize..l_len {
+                    let s = l.slots.slots[i].*;
+                    if bound_slot.is_some() and s == bound_u8 {
+                        norm_l.slots[i].* = SLOT_BOUND_U8;
+                    } else {
+                        var pos: u8 = SLOT_UNMAPPED;
+                        for j in 0usize..n_free {
+                            if free_order.slots[j].* == s {
+                                pos = j.as(u8);
+                                break;
+                            }
                         }
+                        if pos == SLOT_UNMAPPED {
+                            pos = n_free.as(u8);
+                            free_order.slots[n_free].* = s;
+                            n_free += 1usize;
+                        }
+                        norm_l.slots[i].* = pos;
                     }
-                    if pos == SLOT_UNMAPPED {
-                        return error EGraphErr.SlotArityOverflow while n_free >= MAX_INLINE_SLOTS;
-                        pos = n_free.as(u8);
-                        free_order.slots[n_free].* = s;
-                        n_free += 1usize;
-                    }
-                    norm_l.slots[i].* = pos;
                 }
             }
-        }
-        if rhs is r? do {
-            norm_r.len = r.slots.len;
-            for i in 0usize..r.slots.len_usize() {
-                let s = r.slots.slots[i].*;
-                if bound_slot.is_some() and s == bound_u8 {
-                    norm_r.slots[i].* = 0xFEu8;
-                } else {
-                    var pos: u8 = SLOT_UNMAPPED;
-                    for j in 0usize..n_free {
-                        if free_order.slots[j].* == s {
-                            pos = j.as(u8);
-                            break;
+            if rhs is r? do {
+                norm_r.len = r.slots.len;
+                for i in 0usize..r_len {
+                    let s = r.slots.slots[i].*;
+                    if bound_slot.is_some() and s == bound_u8 {
+                        norm_r.slots[i].* = SLOT_BOUND_U8;
+                    } else {
+                        var pos: u8 = SLOT_UNMAPPED;
+                        for j in 0usize..n_free {
+                            if free_order.slots[j].* == s {
+                                pos = j.as(u8);
+                                break;
+                            }
                         }
+                        if pos == SLOT_UNMAPPED {
+                            pos = n_free.as(u8);
+                            free_order.slots[n_free].* = s;
+                            n_free += 1usize;
+                        }
+                        norm_r.slots[i].* = pos;
                     }
-                    if pos == SLOT_UNMAPPED {
-                        return error EGraphErr.SlotArityOverflow while n_free >= MAX_INLINE_SLOTS;
-                        pos = n_free.as(u8);
-                        free_order.slots[n_free].* = s;
-                        n_free += 1usize;
-                    }
-                    norm_r.slots[i].* = pos;
                 }
             }
-        }
-        free_order.len = n_free.as(u8);
+            free_order.len = n_free.as(u8);
+        } else {
+            -- Cold SmallVec spillover path (> 8 free slots or wide SlotId): zero hard arity abort!
+            var free_vec = Vec<u16, .A = A, .allocator = alloc>.try_with_capacity(l_len + r_len)!;
+            var norm_l_vec = Vec<u16, .A = A, .allocator = alloc>.try_with_capacity(l_len)!;
+            var norm_r_vec = Vec<u16, .A = A, .allocator = alloc>.try_with_capacity(r_len)!;
 
-        if extra is ex? do {
-            return error EGraphErr.SlotArityOverflow while ex.slots.len != 0u8;
+            if lhs is l? do {
+                for i in 0usize..l_len {
+                    let s = self.slot_at(l.slots, i).ok_or(EGraphErr.InvalidSlotId)!;
+                    if bound_slot.is_some() and s == bound_u16 {
+                        norm_l_vec.try_push(SLOT_BOUND_U16)!;
+                    } else {
+                        var found: ?u16 = null;
+                        for j in 0usize..free_vec.len() {
+                            if free_vec.get(j).unwrap() == s {
+                                found = j.as(u16);
+                                break;
+                            }
+                        }
+                        let pos = if found is p? do {
+                            p
+                        } else {
+                            return error EGraphErr.SlotArityOverflow while free_vec.len()
+                                >= SLOT_BOUND_U16.as(usize);
+                            let next_p = free_vec.len().as(u16);
+                            free_vec.try_push(s)!;
+                            next_p
+                        }
+                        norm_l_vec.try_push(pos)!;
+                    }
+                }
+            }
+            if rhs is r? do {
+                for i in 0usize..r_len {
+                    let s = self.slot_at(r.slots, i).ok_or(EGraphErr.InvalidSlotId)!;
+                    if bound_slot.is_some() and s == bound_u16 {
+                        norm_r_vec.try_push(SLOT_BOUND_U16)!;
+                    } else {
+                        var found: ?u16 = null;
+                        for j in 0usize..free_vec.len() {
+                            if free_vec.get(j).unwrap() == s {
+                                found = j.as(u16);
+                                break;
+                            }
+                        }
+                        let pos = if found is p? do {
+                            p
+                        } else {
+                            return error EGraphErr.SlotArityOverflow while free_vec.len()
+                                >= SLOT_BOUND_U16.as(usize);
+                            let next_p = free_vec.len().as(u16);
+                            free_vec.try_push(s)!;
+                            next_p
+                        }
+                        norm_r_vec.try_push(pos)!;
+                    }
+                }
+            }
+            n_free = free_vec.len();
+            free_order = self.try_build_slot_map(free_vec.as_slice())!;
+            norm_l = self.try_build_slot_map(norm_l_vec.as_slice())!;
+            norm_r = self.try_build_slot_map(norm_r_vec.as_slice())!;
         }
+
         var lc = if lhs is l? do { self.find(l.class_id) } else { null }
         var rc = if rhs is r? do { self.find(r.class_id) } else { null }
         let xc = if extra is ex? do { self.find(ex.class_id) } else { null }
@@ -787,8 +1027,8 @@ where
             not is_effectful
                 and bound_slot.is_none()
                 and xc.is_none()
-                and norm_l.len == 0u8
-                and norm_r.len == 0u8
+                and norm_l.is_empty()
+                and norm_r.is_empty()
         {
             if lc is lcid? do {
                 if rc is rcid? do {
@@ -876,11 +1116,12 @@ where
                     cert_digest: cert,
                 },
             )!;
+        let canon_slots = self.try_identity_slot_map(n_free)!;
         self
             .classes
             .try_push(
                 EClassRow {
-                    canonical_slots: SmallSlotMap.identity(n_free.as(u8)),
+                    canonical_slots: canon_slots,
                     state_footprint: state_mask,
                     min_purity: purity,
                     sym_swap_mask: 0u8,
@@ -894,15 +1135,15 @@ where
         let rc_raw = if rc is c? do { c.raw_u32() } else { u32.MAX }
         let xc_raw = if xc is c? do { c.raw_u32() } else { u32.MAX }
         let h =
-            hash_enode_key(
+            hash_enode_key_hashed(
                 op.code(),
                 sub_op.code(),
                 ty.term().raw_u32(),
                 lc_raw,
                 rc_raw,
                 xc_raw,
-                norm_l,
-                norm_r,
+                self.hash_slot_map(norm_l),
+                self.hash_slot_map(norm_r),
                 bound_slot.is_some(),
                 eff_imm,
                 state_mask,
@@ -1119,7 +1360,7 @@ where
         let rb = self.find(b.class_id);
         if ra.raw_u32() == rb.raw_u32() {
             -- 同一类下不同槽位排列（如 add($s0, $s1) == add($s1, $s0)）：记录对称置换掩码！
-            if not (a.slots == b.slots) {
+            if not self.slot_maps_eq(a.slots, b.slots) {
                 if self.tx_depth.* > 0u32 {
                     if self.class_row(ra) is prev_row? do {
                         self.class_undo.try_push(ClassUndoEntry { class_idx: ra.index(), prev: prev_row })!;
@@ -1172,8 +1413,7 @@ where
         self.uf_parent.set(rb.index(), ra.raw_u32());
 
         -- 冗余槽位剪枝：合并后公开槽位取交集（如 (mul $s0 0) == 0 剪去冗余槽 $s0！）
-        let pruned_slots = SmallSlotMap.intersect(a.slots, b.slots);
-        let (canon_pruned, _) = pruned_slots.canonicalize();
+        let canon_pruned = self.try_intersect_and_canonicalize(a.slots, b.slots)!;
         std.panic.assert(self.classes.col_set(.canonical_slots, ra.index(), canon_pruned));
         std
             .panic
@@ -1259,8 +1499,8 @@ where
                     not row.is_effectful
                         and row.bound_slot.is_none()
                         and new_x.is_none()
-                        and row.lhs_slots.len == 0u8
-                        and row.rhs_slots.len == 0u8
+                        and row.lhs_slots.is_empty()
+                        and row.rhs_slots.is_empty()
                 {
                     if new_l is lcid? do {
                         if new_r is rcid? do {
@@ -1333,15 +1573,15 @@ where
                 let rc_raw = if new_r is nr? do { nr.raw_u32() } else { u32.MAX }
                 let xc_raw = if new_x is nx? do { nx.raw_u32() } else { u32.MAX }
                 let h =
-                    hash_enode_key(
+                    hash_enode_key_hashed(
                         row.op.code(),
                         row.sub_op.code(),
                         row.ty.term().raw_u32(),
                         lc_raw,
                         rc_raw,
                         xc_raw,
-                        row.lhs_slots,
-                        row.rhs_slots,
+                        self.hash_slot_map(row.lhs_slots),
+                        self.hash_slot_map(row.rhs_slots),
                         row.bound_slot.is_some(),
                         new_imm,
                         row.state_mask,
@@ -1370,8 +1610,8 @@ where
                     continue while j_rc != rc_raw;
                     let j_xc = if nj.extra_class is c? do { c.raw_u32() } else { u32.MAX }
                     continue while j_xc != xc_raw;
-                    continue while not (row.lhs_slots == nj.lhs_slots)
-                        or not (row.rhs_slots == nj.rhs_slots);
+                    continue while not self.slot_maps_eq(row.lhs_slots, nj.lhs_slots)
+                        or not self.slot_maps_eq(row.rhs_slots, nj.rhs_slots);
                     to_merge.try_push((pj, new_p))!;
                     break;
                 }
@@ -1392,6 +1632,39 @@ where
             }
         }
         merged
+    }
+
+    -- 无捕获替换（支持 > 8 溢出槽位，零截断！）
+    pub fn try_substitute_slot(
+        *self,
+        body: AppliedId,
+        target_slot: u16,
+        replacement: AppliedId,
+    ) -> ![AllocErr, EGraphErr] AppliedId
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.classes_view(), .heap)
+                and system(),
+    {
+        var out_vals = Vec<u16, .A = A, .allocator = alloc>.new();
+        let bn = body.slots.len_usize();
+        let rn = replacement.slots.len_usize();
+        for i in 0usize..bn {
+            let s = self.slot_at(body.slots, i).ok_or(EGraphErr.InvalidSlotId)!;
+            if s == target_slot {
+                for j in 0usize..rn {
+                    let rs = self.slot_at(replacement.slots, j).ok_or(EGraphErr.InvalidSlotId)!;
+                    out_vals.try_push(rs)!;
+                }
+            } else {
+                out_vals.try_push(s)!;
+            }
+        }
+        let out_slots = self.try_build_slot_map(out_vals.as_slice())!;
+        AppliedId { class_id: body.class_id, slots: out_slots }
     }
 
     -- 无捕获替换（Capture-Avoiding Substitution）：将 body 中的自由槽 `target_slot` 替换为 `replacement`

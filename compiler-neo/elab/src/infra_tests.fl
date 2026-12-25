@@ -36,7 +36,7 @@ test registered_owners_publish_structural_signatures_and_nominal_impl_heads {
     let range = ingest_file(fc.ref, hir.ref);
     let input = UnitInput.new(hir.ref, range).unwrap();
     do {
-        var pt = PerThread<fc.ref>.new(0u8);
+        var pt = PerThread<fc.ref>.new(0u16);
         register(input, pt.ref);
     }
     var builder = ImplIndexBuilder.new();
@@ -70,7 +70,7 @@ test runtime_clause_bindings_and_nested_binder_depth {
     let range = ingest_file(fc.ref, hir.ref);
     let input = UnitInput.new(hir.ref, range).unwrap();
     do {
-        var pt = PerThread<fc.ref>.new(0u8);
+        var pt = PerThread<fc.ref>.new(0u16);
         register(input, pt.ref);
     }
     let relay = find(fc.ref, input, "relay");
@@ -101,7 +101,7 @@ test caller_defaults_preserve_referenced_global_storage_across_aliases {
         ".A = Device, .runner = Device.shared> { x }";
     let hir = frontend(text, fc.ref.strings);
     let input = UnitInput.new(hir.ref, ingest_file(fc.ref, hir.ref)).unwrap();
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     register(input, pt.ref);
     let transfer = find(fc.ref, input, "transfer");
     var unit = UnitElab.new(transfer);
@@ -124,7 +124,7 @@ test variadic_collector_keeps_ordinary_value_and_head {
             fc.ref.strings,
         );
     let input = UnitInput.new(hir.ref, ingest_file(fc.ref, hir.ref)).unwrap();
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     register(input, pt.ref);
     let decl = find(fc.ref, input, "Product");
     let sig = fc.ref.decls.signature(decl).unwrap().term();
@@ -152,7 +152,7 @@ test requirements_enter_only_their_own_semantic_domain {
             fc.ref.strings,
         );
     let input = UnitInput.new(hir.ref, ingest_file(fc.ref, hir.ref)).unwrap();
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     register(input, pt.ref);
     let relay = find(fc.ref, input, "relay");
     var unit = UnitElab.new(relay);
@@ -191,7 +191,7 @@ test primitive_constructor_is_bound_at_its_declaration_and_aliases_reduce_after_
     let primitive = find(fc.ref, input, "Bits");
     let user = find(fc.ref, input, "BitVec");
     input.builtin_root = hir.module;
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     register(input, pt.ref);
     std
         .panic
@@ -240,7 +240,7 @@ test trait_members_preserve_rigid_projection_identity_across_both_spellings {
             fc.ref.strings,
         );
     let input = UnitInput.new(hir.ref, ingest_file(fc.ref, hir.ref)).unwrap();
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     register(input, pt.ref);
     let stream = find(fc.ref, input, "Stream");
     let source = find(fc.ref, input, "Source");
@@ -270,7 +270,7 @@ test trait_members_preserve_rigid_projection_identity_across_both_spellings {
 
 fn registered_signature(fc: *Fcu, input: UnitInput, name: str) -> TermId {
     let decl = find(fc, input, name);
-    var pt = PerThread<fc>.new(0u8);
+    var pt = PerThread<fc>.new(0u16);
     let result = elaborate_decl_sig(pt.ref, input, decl)# {
         emit_diag(_) => std.panic.panic("unexpected signature diagnostic"),
     }
@@ -372,7 +372,7 @@ test associated_family_distinguishes_trait_and_family_arguments {
     let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
     let iface = find(fc.ref, input, "A");
     let d = infra_scopes.child_named(input, iface, fc.ref.strings.lookup("map").unwrap()).unwrap();
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     let result = elaborate_decl_sig(pt.ref, input, d)# {
         emit_diag(_) => std.panic.panic("unexpected family diagnostic"),
     }
@@ -394,7 +394,7 @@ test inherited_type_constraint_selects_the_method_before_impl_freeze {
             fc.ref.strings,
         );
     let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     let key = fc.ref.strings.lookup("item").unwrap();
     for i in 0usize..file.owner_count() {
         continue while file.owners_slice()[i].name.* != key;
@@ -481,7 +481,7 @@ test shape_evidence_requires_the_bound_constructor_and_matching_subject {
     var input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
     let bad = find(fc.ref, input, "bad");
     let item = find(fc.ref, input, "item");
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     let no_binding = elaborate_decl_sig(pt.ref, input, item)# {
         emit_diag(_) => {},
     }
@@ -507,7 +507,7 @@ test source_inherent_call_can_precede_global_header_publication {
         );
     let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
     let d = find(fc.ref, input, "NewToken");
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     let body = freeze.elaborate_fn_body(pt.ref, input, d)# {
         emit_diag(_) => std.panic.panic("failed to resolve source method"),
     }
@@ -530,7 +530,7 @@ test unavailable_member_body_preserves_the_nested_source_diagnostic {
         );
     let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
     let d = find(fc.ref, input, "Real");
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     var code = 0u16;
     var count = 0usize;
     let actual = elaborate_decl_sig(pt.ref, input, d)# {
@@ -554,7 +554,7 @@ test generic_inherent_call_specializes_reordered_receiver_arguments {
         );
     let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
     let d = find(fc.ref, input, "pick");
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     let body = freeze.elaborate_fn_body(pt.ref, input, d)# {
         emit_diag(_) => std.panic.panic("receiver instantiation failed"),
     }
@@ -597,7 +597,7 @@ test cross_file_default_argument_diagnostic_uses_the_callee_file {
     var input = UnitInput.new(files[0usize], ranges.get(0usize).unwrap()).unwrap();
     input.files = files.as_slice();
     input.ranges = ranges.as_slice();
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     var offset = 0u32;
     let body = freeze.elaborate_fn_body(pt.ref, input, input.decl(0usize).unwrap())# {
         emit_diag(diag) => {
@@ -656,7 +656,7 @@ test nested_comptime_calls_materialize_only_the_temporary_receiver {
         );
     let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
     literals.prepare_literals(fc.ref, input);
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     register(input, pt.ref);
     let a = fc.ref.decls.signature(find(fc.ref, input, "A")).unwrap().term();
     let b = fc.ref.decls.signature(find(fc.ref, input, "B")).unwrap().term();
@@ -815,7 +815,7 @@ test effect_and_quote_lookup_switch_to_the_defining_file {
     var input = UnitInput.new(files[0usize], ranges.get(0usize).unwrap()).unwrap();
     input.files = files.as_slice();
     input.ranges = ranges.as_slice();
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     register(input.for_decl(DeclId.new(ranges.get(1usize).unwrap().start).unwrap()).unwrap(), pt.ref);
     register(input, pt.ref);
     let body = freeze.elaborate_fn_body(pt.ref, input, input.decl(0usize).unwrap())# {
@@ -842,7 +842,7 @@ test constrained_normal_forms_validate_static_and_computed_inputs {
         var fc = Fcu.new(TargetSpec.host_x86_64_linux());
         let file = frontend(examples[i].*, fc.ref.strings);
         let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
-        var pt = PerThread<fc.ref>.new(0u8);
+        var pt = PerThread<fc.ref>.new(0u16);
         let root = find(fc.ref, input, "Chosen");
         var diagnostic = false;
         let out = elaborate_decl_sig(pt.ref, input, root)# {
@@ -870,7 +870,7 @@ test associated_lambda_retains_its_decl_and_implementation_substitution {
         );
     let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
     do {
-        var pt = PerThread<fc.ref>.new(0u8);
+        var pt = PerThread<fc.ref>.new(0u16);
         register(input, pt.ref);
     }
     var builder = ImplIndexBuilder.new();
@@ -980,7 +980,7 @@ test applied_trait_bounds_are_checked_after_impl_substitution {
     fc.ref.impl_index.* = builder.freeze();
     let iface = find(fc.ref, input, "Use");
     let head = find(fc.ref, input, "Boxed");
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     var unit = UnitElab.new(iface);
     let choices = [TermId.ty_i32, TermId.ty_u32];
     for i in 0usize..choices.len() {
@@ -1023,7 +1023,7 @@ test impl_disjunctions_keep_both_branches_and_negated_type_predicates {
     done.unwrap();
     fc.ref.impl_index.* = builder.freeze();
     let iface = find(fc.ref, input, "Marker");
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     var unit = UnitElab.new(iface);
     let cases = [TermId.ty_f16, TermId.ty_f32, TermId.ty_f64, TermId.ty_u32];
     for i in 0usize..cases.len() {
@@ -1125,7 +1125,7 @@ test associated_slots_follow_the_trait_and_substitute_defaults {
         );
     let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
     do {
-        var pt = PerThread<fc.ref>.new(0u8);
+        var pt = PerThread<fc.ref>.new(0u16);
         register(input, pt.ref);
     }
     var builder = ImplIndexBuilder.new();
@@ -1138,7 +1138,7 @@ test associated_slots_follow_the_trait_and_substitute_defaults {
     let args = [luna_pool.TypeRef.pure_core(TermId.ty_u32)];
     let subject = luna_pool.TypeRef.pure_core(TermId.ty_u8);
     var u = UnitElab.new(iface);
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     let method =
         luna_resolution
             .normalize_assoc_type(
@@ -1192,7 +1192,7 @@ test pure_boolean_predicates_substitute_nested_type_and_value_parameters {
     fc.ref.impl_index.* = builder.freeze();
     let iface = find(fc.ref, input, "Selectable");
     let pack = find(fc.ref, input, "Pack");
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     var unit = UnitElab.new(iface);
     let types = [TermId.ty_i8, TermId.ty_u8, TermId.ty_i32, TermId.ty_i8];
     let counts = [2u32, 4u32, 4u32, 3u32];
@@ -1253,7 +1253,7 @@ test predicate_expansion_never_discards_statements_or_effects {
     std.panic.assert_eq(expected, TermId.val_true);
     fc.ref.impl_index.* = frozen;
     let iface = find(fc.ref, input, "Marker");
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     var unit = UnitElab.new(iface);
     let pick =
         luna_resolution
@@ -1302,7 +1302,7 @@ test opaque_pure_comptime_predicate_preserves_call_without_e4005_and_respects_ca
 
     let iface = find(fc.ref, input, "Eq");
     let tuple_box = find(fc.ref, input, "TupleBox");
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
 
     -- Caller assuming `requires non_empty(Es)` discharges the opaque predicate.
     let ok_fn = find(fc.ref, input, "ok");
@@ -1389,7 +1389,7 @@ test constrained_generic_struct_signature_resolves_after_opaque_predicate_impl {
     }
     indexed.unwrap();
     fc.ref.impl_index.* = builder.freeze();
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     let helper = find(fc.ref, input, "static_atomic_u32");
     let sig = elaborate_decl_sig(pt.ref, input, helper)# {
         emit_diag(d) => std.panic.panic("unexpected sig diag E{}", d.code.number),
@@ -1535,7 +1535,7 @@ fn inherited_item_result(text: str) -> bool {
     let file = frontend(text, fc.ref.strings);
     let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
     do {
-        var pt = PerThread<fc.ref>.new(0u8);
+        var pt = PerThread<fc.ref>.new(0u16);
         register(input, pt.ref);
     }
     var builder = ImplIndexBuilder.new();
@@ -1748,7 +1748,7 @@ test enum_field_lists_preserve_shape_names_and_substitution {
     var input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
     input.builtin_root = file.module;
     literals.prepare_literals(fc.ref, input);
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     register(input, pt.ref);
     let functions = ["Field", "Pick"];
     for i in 0usize..functions.len() {
@@ -1782,7 +1782,7 @@ test field_list_bindings_preserve_order_and_generic_field_types {
     var input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
     input.builtin_root = file.module;
     literals.prepare_literals(fc.ref, input);
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     register(input, pt.ref);
     let functions = ["Field", "Pick"];
     for i in 0usize..functions.len() {
@@ -1886,7 +1886,7 @@ test discrete_pattern_variants_follow_three_way_shape_and_domain_rules {
     input.attrs_root = file.module;
     input.builtin_root = file.module;
     literals.prepare_literals(fc.ref, input);
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     register(input, pt.ref);
     let fns = ["CheckShapes", "make_slot", "check_dynamic_ok", "use_slot", "use_mode"];
     for i in 0usize..fns.len() {
@@ -1931,7 +1931,7 @@ test discrete_pattern_variants_follow_three_way_shape_and_domain_rules {
     bad_input.attrs_root = bad_file.module;
     bad_input.builtin_root = bad_file.module;
     literals.prepare_literals(bad_fc.ref, bad_input);
-    var bad_pt = PerThread<bad_fc.ref>.new(0u8);
+    var bad_pt = PerThread<bad_fc.ref>.new(0u16);
     register(bad_input, bad_pt.ref);
     let bad_fn = find(bad_fc.ref, bad_input, "bad");
     let bad_res = freeze.elaborate_fn_body(bad_pt.ref, bad_input, bad_fn)# {
@@ -2016,7 +2016,7 @@ test derivation_guard_evaluates_integer_size_comparisons_and_rejects_zst {
     let file = frontend(src, fc.ref.strings);
     let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
     literals.prepare_literals(fc.ref, input);
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     register(input, pt.ref);
 
     var checked = 0usize;
@@ -2064,7 +2064,7 @@ test signature_demands_non_literal_const_type_and_rejects_self_cycle {
     let bad_file = frontend("const Loop: Type = Loop; struct Bad { x: Loop, }", bad_fc.ref.strings);
     let bad_input = UnitInput.new(bad_file.ref, ingest_file(bad_fc.ref, bad_file.ref)).unwrap();
     let bad_struct = find(bad_fc.ref, bad_input, "Bad");
-    var bad_pt = PerThread<bad_fc.ref>.new(0u8);
+    var bad_pt = PerThread<bad_fc.ref>.new(0u16);
     let rejected = elaborate_decl_sig(bad_pt.ref, bad_input, bad_struct)# {
         emit_diag(_) => {},
     }
@@ -2174,7 +2174,7 @@ test extended_variadic_call_collects_properties_for_comptime_const_type_and_reje
     }
     collected.unwrap();
     fc.ref.impl_index.* = builder.freeze();
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     register(input, pt.ref);
     let holder = find(fc.ref, input, "Holder");
     std.panic.assert_eq(fc.ref.field_type(holder, 0usize), TermId.ty_u64);
@@ -2195,7 +2195,7 @@ test mounted_type_predicates_distinguish_structures_from_trait_heads {
         );
         let input = UnitInput.new(hir.ref, ingest_file(fc.ref, hir.ref)).unwrap();
         do {
-            var pt = PerThread<fc.ref>.new(0u8);
+            var pt = PerThread<fc.ref>.new(0u16);
             register(input, pt.ref);
         }
         let digest = fc.export_flimg(hir.pkg, path.as_str()).unwrap();

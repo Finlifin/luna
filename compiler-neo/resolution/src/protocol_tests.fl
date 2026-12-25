@@ -65,7 +65,7 @@ test blocked_distinguishes_blanket_and_wrong_head {
     var inf = InferenceArena.new();
     var ptc = PtcSolver.new();
     let empty = Vec<TypeRef>.new();
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     let meta = inf.fresh_meta(.ty, ItemRelSpan.SYNTHETIC);
     let arg = inf.try_intern_term(.meta(meta)).unwrap();
     let args = [arg];
@@ -152,7 +152,7 @@ test associated_chains_and_rigid_projection {
         std.panic.assert(index.add(RawTermTag.primitive.code().as(u32), entry));
     }
     unit.ref.impl_index.* = index.freeze();
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var overlay = ImplOverlay.new();
     var inf = InferenceArena.new();
     var ptc = PtcSolver.new();
@@ -219,7 +219,7 @@ where
 
 test protocols_follow_the_same_overlay {
     var unit = Fcu.new(TargetSpec.host_x86_64_linux());
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var overlay = ImplOverlay.new();
     var inf = InferenceArena.new();
     var ptc = PtcSolver.new();
@@ -328,7 +328,7 @@ test resource_evidence_propagates_through_owned_fields {
                 ),
         );
     unit.ref.impl_index.* = index.freeze();
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var overlay = ImplOverlay.new();
     var inf = InferenceArena.new();
     var ptc = PtcSolver.new();
@@ -388,7 +388,7 @@ test witness_delivery_is_explicit_and_transactional {
     std.panic.assert(index.add_for(pool, entry));
     unit.ref.impl_index.* = index.freeze();
     var arena = ArenaAllocator.new();
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var overlay = ImplOverlay<.A = ArenaAllocator, .allocator = arena.ref>.new();
     var inf = InferenceArena<.A = ArenaAllocator, .allocator = arena.ref>.new();
     var ptc = PtcSolver<.A = ArenaAllocator, .allocator = arena.ref>.new();
@@ -453,7 +453,7 @@ test recursive_requirements_have_shared_budget {
     }
     std.panic.assert(index.add(0u32, e));
     unit.ref.impl_index.* = index.freeze();
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var overlay = ImplOverlay.new();
     var inf = InferenceArena.new();
     var ptc = PtcSolver.new();
@@ -501,7 +501,7 @@ test guarded_obligation_cannot_promote_a_blanket {
     std.panic.assert(index.add(0u32, narrow));
     std.panic.assert(index.add(BLANKET, wide));
     unit.ref.impl_index.* = index.freeze();
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var overlay = ImplOverlay.new();
     var inf = InferenceArena.new();
     var ptc = PtcSolver.new();
@@ -558,7 +558,7 @@ test guarded_obligation_cannot_promote_a_blanket {
 
 test standalone_resource_contracts_respect_explicit_protocols {
     var unit = Fcu.new(TargetSpec.host_x86_64_linux());
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var overlay = ImplOverlay.new();
     var inf = InferenceArena.new();
     var ptc = PtcSolver.new();
@@ -593,7 +593,7 @@ test closure_fields_preserve_only_owned_environment_dependencies {
     let contextual = pool.intern(RawTermTag.contextual_closure, 0u32, info.as_slice());
     let explicit = [sig.raw_u32(), 3u32, first.raw_u32(), other.raw_u32(), first.raw_u32()];
     let qualified = pool.intern(RawTermTag.closure_qualified, 0u32, explicit.as_slice());
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var overlay = ImplOverlay.new();
     var inf = InferenceArena.new();
     var ptc = PtcSolver.new();
@@ -648,7 +648,7 @@ test parameterized_obligations_substitute_under_a_reversible_trial {
     let yes = ty(app(pool, TermId.ty_u64));
     let no = ty(app(pool, TermId.ty_u32));
     unit.ref.impl_index.* = index.freeze();
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var overlay = ImplOverlay.new();
     var inf = InferenceArena.new();
     var ptc = PtcSolver.new();
@@ -712,7 +712,7 @@ test nested_constraint_disjunctions_do_not_assume_a_failed_branch {
     let opt = pool.alloc_term(RawTermTag.optional, TermId.ty_i32.raw_u32());
     let subjects = [TermId.ty_i32, TermId.ty_bool, TermId.ty_u32, opt];
     unit.ref.impl_index.* = index.freeze();
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var overlay = ImplOverlay.new();
     var inf = InferenceArena.new();
     var ptc = PtcSolver.new();
@@ -753,7 +753,7 @@ test comptime_only_cloning_grants_no_runtime_duplication {
     }
     std.panic.assert(index.add_for(unit.ref.pool, entry));
     unit.ref.impl_index.* = index.freeze();
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var overlay = ImplOverlay.new();
     overlay.register(.resource(.clone), ordinary);
     overlay.register(.comptime_trait(ordinary), staged);
@@ -779,7 +779,7 @@ test affine_caller_evidence_refines_the_linear_transfer_bound {
     var unit = Fcu.new(TargetSpec.host_x86_64_linux());
     let pool = unit.ref.pool;
     let t = ty(pool.try_bound(0u32, 0u32, 0u32).unwrap());
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var world = ImplOverlay.new();
     var inf = InferenceArena.new();
     var ptc = PtcSolver.new();
@@ -875,7 +875,7 @@ test whole_disjunction_evidence_does_not_prove_an_arm_or_survive_rollback {
     }
     std.panic.assert(index.add_for(pool, item));
     fc.ref.impl_index.* = index.freeze();
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     var overlay = ImplOverlay.new();
     var inf = InferenceArena.new();
     var ptc = PtcSolver.new();
@@ -940,7 +940,7 @@ test static_value_guards_reject_mixed_sorts_and_runtime_identity {
 test type_computation_evidence_requires_a_proven_constructor {
     var unit = Fcu.new(TargetSpec.host_x86_64_linux());
     let pool = unit.ref.pool;
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var world = ImplOverlay.new();
     var inf = InferenceArena.new();
     var ptc = PtcSolver.new();

@@ -172,7 +172,7 @@ pub fn compute_tarjan_scc(graph: *CallGraphCsr) -> !AllocErr SccDecomposition {
 
 pub struct AppliedIpraPatch {
     pub cgu_idx: usize,
-    pub section_idx: u16,
+    pub section_idx: u32,
     pub offset: u32,
     pub byte_len: u16,
 }

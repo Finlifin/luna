@@ -644,7 +644,7 @@ where
             .bb_layout
             .try_push(
                 BbLayoutEntry {
-                    section_idx: 0u16,
+                    section_idx: 0u32,
                     flags: bb_flags,
                     rel_offset: bb_start,
                     byte_len: bb_end - bb_start,

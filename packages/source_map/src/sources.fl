@@ -7,8 +7,26 @@ use std.prelude.*;
 use std.string.Utf8Err;
 use width.scalar_width;
 
-const MAX_VIRTUAL_ADDR: u64 = 17_179_869_184u64; -- 1 << 34 (16 GiB)
-const MAX_SPAN_LEN: u64 = 1_073_741_823u64;      -- (1 << 30) - 1 (< 1 GiB)
+pub const MAX_VIRTUAL_ADDR: u64 = 17_179_869_184u64; -- 1 << 34 (16 GiB)
+pub const MAX_SPAN_LEN: u64 = 1_073_741_823u64;      -- (1 << 30) - 1 (< 1 GiB)
+
+pub enum SourceMapErr {
+    FileTooLarge,
+    TotalSourceOverflow,
+    TooManyFiles,
+}
+
+derive Clone, Copy, Eq, Debug for SourceMapErr;
+
+pure fn check_capacity(index: usize, text_len: u64, global_start: u64) -> !SourceMapErr void {
+    return error SourceMapErr.TooManyFiles while index >= u32.MAX.as(usize);
+    return error SourceMapErr.FileTooLarge while text_len > MAX_SPAN_LEN;
+
+    -- Reserve the EOF position so an empty span there still belongs to
+    -- this snapshot after the next file is added.
+    let units = text_len + 1u64;
+    return error SourceMapErr.TotalSourceOverflow while global_start > MAX_VIRTUAL_ADDR or units > MAX_VIRTUAL_ADDR - global_start;
+}
 
 pub enum LineBreaks {
     diagnostic,
@@ -280,10 +298,7 @@ where
             -- is always a byte below 14 or a UTF-8 leading byte.
             while len - byte >= 8usize {
                 let word = u64.from_le(unsafe { data.read_padding(byte, u64, .aligned = false) });
-                let candidates = builtin.math.bit_and(
-                    builtin.math.bit_or(word, word.wrapping_sub(0x0e0e0e0e0e0e0e0eu64)),
-                    0x8080808080808080u64,
-                );
+                let candidates = builtin.math.bit_and(builtin.math.bit_or(word, word.wrapping_sub(0x0e0e0e0e0e0e0e0eu64)), 0x8080808080808080u64);
                 if candidates != 0u64 {
                     let run = candidates.trailing_zeros().as(usize) / 8usize;
                     byte += run;
@@ -294,6 +309,7 @@ where
                 scalar += 8usize;
             }
             break while byte == len;
+
             -- str is valid UTF-8. Only NEL, LS and PS require checking
             -- non-ASCII payloads. CRLF is one break but two scalars.
             let start = byte;
@@ -402,17 +418,12 @@ where
     pub fn len(*self) -> usize = self.files.len();
     pub fn is_empty(*self) -> bool = self.files.is_empty();
 
-    fn publish(*self, name: str, text: String<.A = A, .allocator = alloc>) -> !AllocErr FileId {
+    fn publish(*self, name: str, text: String<.A = A, .allocator = alloc>) -> ![AllocErr, SourceMapErr] FileId {
         let index = self.first.* + self.files.len();
-        return error AllocErr.InvalidLayout while index >= u32.MAX.as(usize);
         let text_len = text.len().as(u64);
-        return error AllocErr.InvalidLayout while text_len > MAX_SPAN_LEN;
         let global_start = self.next_global.*;
-
-        -- Reserve the EOF position so an empty span there still belongs to
-        -- this snapshot after the next file is added.
+        check_capacity(index, text_len, global_start)!;
         let units = text_len + 1u64;
-        return error AllocErr.InvalidLayout while global_start + units > MAX_VIRTUAL_ADDR;
         let id = FileId { raw: index.as(u32) }
         let key = rapid_hash_str(name);
         var snapshot = Snapshot<A, alloc>.build(name, self.policy.*, global_start, text)!;
@@ -427,7 +438,7 @@ where
         id
     }
 
-    pub fn try_add(*self, name: str, text: str) -> !AllocErr FileId
+    pub fn try_add(*self, name: str, text: str) -> ![AllocErr, SourceMapErr] FileId
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
@@ -440,6 +451,7 @@ where
                 and kill(.heap)
                 and system(),
     {
+        check_capacity(self.first.* + self.files.len(), text.len().as(u64), self.next_global.*)!;
         self.publish(name, String<.A = A, .allocator = alloc>.from_str(text)!)
     }
 
@@ -456,7 +468,21 @@ where
                 and kill(.heap)
                 and system(),
     {
-        deliver_alloc<alloc>(self.try_add(name, text))
+        inline if Id<alloc> == Id<DefaultAllocator.default> {
+            self.try_add(name, text)! {
+                AllocErr.OutOfMemory => builtin.control.runtime_abort(),
+                AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+                SourceMapErr.FileTooLarge => builtin.control.runtime_abort(),
+                SourceMapErr.TotalSourceOverflow => builtin.control.runtime_abort(),
+                SourceMapErr.TooManyFiles => builtin.control.runtime_abort(),
+            }
+        } else {
+            self.try_add(name, text)! {
+                SourceMapErr.FileTooLarge => builtin.control.runtime_abort(),
+                SourceMapErr.TotalSourceOverflow => builtin.control.runtime_abort(),
+                SourceMapErr.TooManyFiles => builtin.control.runtime_abort(),
+            }
+        }
     }
 
     -- Name hashes are only an index. Check the name itself before reusing a snapshot.
@@ -506,7 +532,7 @@ where
         id
     }
 
-    pub fn try_load(*self, path: str) -> ![AllocErr, IoErr, Utf8Err] FileId
+    pub fn try_load(*self, path: str) -> ![AllocErr, SourceMapErr, IoErr, Utf8Err] FileId
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
@@ -524,7 +550,7 @@ where
         self.publish(path, input)!
     }
 
-    pub fn load(*self, path: str) -> !DecideAllocErr(alloc) ![IoErr, Utf8Err] FileId
+    pub fn load(*self, path: str) -> !DecideAllocErr(alloc) ![SourceMapErr, IoErr, Utf8Err] FileId
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))

@@ -38,7 +38,7 @@ fn evaluate(
 
 test memo_hit_replays_budget_and_hidden_observations {
     var fc = Fcu.new(TargetSpec.host_x86_64_linux());
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     var table = ComptimeMemo.new();
     let body = execution_tests.binary(RawOp.int_add, 9u64, 11u64);
     let dep = Observation.new(.src_body_hash, 42u64, Digest128.hash_str("one"));
@@ -81,7 +81,7 @@ test memo_hit_replays_budget_and_hidden_observations {
 
 test memo_never_swallows_diagnostics {
     var fc = Fcu.new(TargetSpec.host_x86_64_linux());
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     var table = ComptimeMemo.new();
     var b = execution_tests.builder();
     let message = b.push_expr(RawOp.lit_str, 0u64, execution_tests.ty(TermId.ty_str));
@@ -187,7 +187,7 @@ fn nested_call(
 
 test dynamic_callee_digest_replays_to_new_callers_and_invalidates_on_change {
     var fc = Fcu.new(TargetSpec.host_x86_64_linux());
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     var cache = ComptimeMemo.new();
     var b = execution_tests.builder();
     let fun = b.push_expr(RawOp.function, 9u64, execution_tests.ty(TermId.ty_any));

@@ -267,7 +267,7 @@ where
         prod_relocs
             .try_push(
                 CompactReloc {
-                    section_idx: 0u16,
+                    section_idx: 0u32,
                     kind: r.kind.raw_u8(),
                     _pad0: 0u8,
                     offset: r.offset + prefix_bytes,
@@ -304,8 +304,8 @@ where
     wire.cgu_digest = icf_digest;
     wire.interface_hash = config.interface_hash;
     wire.target_feature_mask = config.features.to_u64();
-    wire.section_count = 1u16;
-    wire.export_count = 1u16;
+    wire.section_count = 1u32;
+    wire.export_count = 1u32;
     wire.bb_count = ctx.bb_layout.len().as(u32);
     header.wire = wire;
 
@@ -320,10 +320,10 @@ where
         bound_val = limit;
         header.try_add_contract(HydrationContract.certified_max_frame { bound_bytes: limit })!;
     }
-    let clamped_callees = if prod_relocs.len() > u16.MAX.as(usize) {
-        u16.MAX
+    let clamped_callees = if prod_relocs.len() > u32.MAX.as(usize) {
+        u32.MAX
     } else {
-        prod_relocs.len().as(u16)
+        prod_relocs.len().as(u32)
     }
     header.ipra = IpraFnSummary {
         gpr_clobber_mask: ctx.regs.used.*.as(u16),
@@ -341,7 +341,7 @@ where
         .try_push(
             ExportedSymbol {
                 name: graph.symbol.*,
-                section_idx: 0u16,
+                section_idx: 0u32,
                 visibility: SymbolVisibility.global_export,
                 offset: 0u32,
                 size: sec_bytes.len().as(u32),
@@ -561,7 +561,7 @@ test tpde_canonical_section_digest_masks_monotonic_and_adjacent_reloc_holes {
     let relocs =
         [
             CompactReloc {
-                section_idx: 0u16,
+                section_idx: 0u32,
                 kind: 4u8,
                 _pad0: 0u8,
                 offset: 4u32,
@@ -569,7 +569,7 @@ test tpde_canonical_section_digest_masks_monotonic_and_adjacent_reloc_holes {
                 addend: -4i32,
             },
             CompactReloc {
-                section_idx: 0u16,
+                section_idx: 0u32,
                 kind: 1u8,
                 _pad0: 0u8,
                 offset: 8u32,
@@ -577,7 +577,7 @@ test tpde_canonical_section_digest_masks_monotonic_and_adjacent_reloc_holes {
                 addend: 0i32,
             },
             CompactReloc {
-                section_idx: 0u16,
+                section_idx: 0u32,
                 kind: 4u8,
                 _pad0: 0u8,
                 offset: 30u32,

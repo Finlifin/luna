@@ -657,7 +657,7 @@ where
         continue while fc.pool.sort(t) != .ty;
         let every = requirements.by_cases<fc>(file, unit, 0u32) do || -> !ElabErr bool {
             let actual? = unit.ptc.proven_constructor(fc.pool, t) else { return false; }
-            var pt = luna_fcu.PerThread<fc>.new(0u8);
+            var pt = luna_fcu.PerThread<fc>.new(0u16);
             let outcome =
                 luna_resolution
                     .select_trait_impl(
@@ -1445,7 +1445,7 @@ test bare_trait_item_evidence_discharges_an_applied_projection {
                 fc.ref.strings,
             );
     let input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
-    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
     infra_tests.register(input, pt.ref);
 }
 

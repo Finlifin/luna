@@ -2387,7 +2387,7 @@ test generic_inherent_type_call_does_not_poison_shared_comptime_memo {
     input.memo = memo.ref;
     literals.prepare_literals(fc.ref, input);
     do {
-        var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+        var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
         infra_tests.register(input, pt.ref);
     }
     var builder = luna_fcu.ImplIndexBuilder.new();
@@ -2396,7 +2396,7 @@ test generic_inherent_type_call_does_not_poison_shared_comptime_memo {
     }
     done.unwrap();
     fc.ref.impl_index.* = builder.freeze();
-    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
     let run_id = infra_tests.find(fc.ref, input, "run");
     let ok = freeze.elaborate_and_publish_body(pt.ref, input, run_id)# {
         luna_base.emit_diag(d) => std.panic.panic("memo run diag {} {}", d.code.number, d.message.as_str()),
@@ -2499,7 +2499,7 @@ test defaulted_comptime_arguments_resolve_earlier_comptime_params_on_specializat
     let input = UnitInput.new(file.ref, range).unwrap();
     literals.prepare_literals(fc.ref, input);
     do {
-        var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+        var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
         infra_tests.register(input, pt.ref);
     }
 
@@ -2523,7 +2523,7 @@ test defaulted_comptime_arguments_resolve_earlier_comptime_params_on_specializat
     let use_id = infra_tests.find(fc.ref, input, "use_default");
     let add_id = infra_tests.find(fc.ref, input, "add_step");
 
-    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
     let to_publish = [target_as_ptr, add_id, use_id];
     for i in 0usize..to_publish.len() {
         let id = to_publish[i].*;

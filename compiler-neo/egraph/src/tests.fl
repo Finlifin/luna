@@ -5463,3 +5463,161 @@ test o1_flow_512_node_stress_linear_scaling {
     std.panic.assert(not st2.used_reference_fallback);
     std.panic.assert(st2.nodes_elided_identity >= 176u32);
 }
+
+test slotted_egraph_16_free_slots_smallvec_spillover_and_rewrite {
+    var pool = SemanticPool.new();
+    let i32_ty = ty_i32(pool.ref);
+    var eg = SlottedEGraph.new();
+    var db = EgglogRelDb.new();
+
+    -- Build a balanced tree over 16 distinct free slots (s0..s15): must smoothly spill without SlotArityOverflow!
+    var leaves_a = Vec<AppliedId>.new();
+    var leaves_b = Vec<AppliedId>.new();
+    for i in 0u8..16u8 {
+        leaves_a.push(ok_eg(eg.try_add_slot_var(i32_ty, i)));
+        leaves_b.push(ok_eg(eg.try_add_slot_var(i32_ty, i + 20u8)));
+    }
+
+    -- Small (<= 8) nodes keep extra_slots untouched (zero heap spillover on fast path).
+    std.panic.assert_eq(eg.extra_slots_len(), 0usize);
+
+    var cur_a = leaves_a;
+    var cur_b = leaves_b;
+    while cur_a.len() > 1usize {
+        var next_a = Vec<AppliedId>.new();
+        var next_b = Vec<AppliedId>.new();
+        var idx = 0usize;
+        while idx < cur_a.len() {
+            let na =
+                ok_eg(
+                    eg
+                        .try_add_node(
+                            .int_binary,
+                            .int_add,
+                            i32_ty,
+                            cur_a[idx].*,
+                            cur_a[idx + 1usize].*,
+                            null,
+                            0u64,
+                            0u32,
+                            .p5,
+                            false,
+                            false,
+                            Digest128.ZERO,
+                        ),
+                );
+            let nb =
+                ok_eg(
+                    eg
+                        .try_add_node(
+                            .int_binary,
+                            .int_add,
+                            i32_ty,
+                            cur_b[idx].*,
+                            cur_b[idx + 1usize].*,
+                            null,
+                            0u64,
+                            0u32,
+                            .p5,
+                            false,
+                            false,
+                            Digest128.ZERO,
+                        ),
+                );
+            next_a.push(na);
+            next_b.push(nb);
+            idx += 2usize;
+        }
+        cur_a = next_a;
+        cur_b = next_b;
+    }
+
+    let root_a = cur_a[0usize].*;
+    let root_b = cur_b[0usize].*;
+    std.panic.assert_eq(root_a.slots.len_usize(), 16usize);
+    std.panic.assert(root_a.slots.is_spilled());
+    std.panic.assert(eg.extra_slots_len() > 0usize);
+
+    -- α-equivalence across 16 free slots: s0..s15 and s20..s35 unify into the exact same EClassId!
+    std.panic.assert_eq(root_a.class_id.raw_u32(), root_b.class_id.raw_u32());
+    for i in 0usize..16usize {
+        std.panic.assert_eq(eg.slot_at(root_a.slots, i).unwrap(), i.as(u16));
+        std.panic.assert_eq(eg.slot_at(root_b.slots, i).unwrap(), (i + 20usize).as(u16));
+    }
+
+    -- Display handles spilled slots without panicking or truncating.
+    let dump = dump_slotted_egraph(eg.ref, pool.ref);
+    check_balanced_lisp(dump.as_str());
+    std.panic.assert(dump.as_str().contains("\$s15"));
+
+    -- Capture-avoiding substitution on a 16-slot AppliedId preserves all 15 remaining slots.
+    let c0 = ok_eg(eg.try_add_const(i32_ty, 0u64));
+    let subst = ok_eg(eg.try_substitute_slot(root_a, 7u16, c0));
+    std.panic.assert_eq(subst.slots.len_usize(), 15usize);
+    std.panic.assert_eq(eg.slot_at(subst.slots, 6usize).unwrap(), 6u16);
+    std.panic.assert_eq(eg.slot_at(subst.slots, 7usize).unwrap(), 8u16);
+    std.panic.assert_eq(eg.slot_at(subst.slots, 14usize).unwrap(), 15u16);
+
+    -- Algebraic rewrite on 16-slot expression: (root_a + 0) => root_a and (root_a - root_a) => 0!
+    let pre_extra = eg.extra_slots_len();
+    let tx = eg.begin_tx();
+    let plus_zero =
+        ok_eg(
+            eg
+                .try_add_node(
+                    .int_binary,
+                    .int_add,
+                    i32_ty,
+                    root_a,
+                    c0,
+                    null,
+                    0u64,
+                    0u32,
+                    .p5,
+                    false,
+                    false,
+                    Digest128.ZERO,
+                ),
+        );
+    let self_sub =
+        ok_eg(
+            eg
+                .try_add_node(
+                    .int_binary,
+                    .int_sub,
+                    i32_ty,
+                    root_a,
+                    root_a,
+                    null,
+                    0u64,
+                    0u32,
+                    .p5,
+                    false,
+                    false,
+                    Digest128.ZERO,
+                ),
+        );
+    var bdg = SaturationBudget.DEFAULT;
+    bdg.max_iters = 4u16;
+    let _ = ok_eg(try_run_bounded_saturation(eg.ref, db.ref, bdg));
+    std.panic.assert_eq(eg.find(plus_zero.class_id).raw_u32(), eg.find(root_a.class_id).raw_u32());
+    std.panic.assert_eq(eg.find(self_sub.class_id).raw_u32(), eg.find(c0.class_id).raw_u32());
+    std.panic.assert_eq(eg.class_row(self_sub.class_id).unwrap().canonical_slots.len_usize(), 0usize);
+
+    -- Linear EGraphTx rollback truncates extra_slots cleanly.
+    tx.rollback(eg.ref);
+    std.panic.assert_eq(eg.extra_slots_len(), pre_extra);
+}
+
+test aegraph_node_budget_stops_gracefully_and_commits_best_graph {
+    let pool = SemanticPool.new();
+    let (g_init, total_nodes) = build_512_node_stress_flow_graph(pool.ref);
+    std.panic.assert(total_nodes >= 512usize);
+    var g = g_init;
+
+    -- Restrict AeGraph budget well below total graph size: must NOT error with NodeBudgetExceeded!
+    let stats = apply_aegraph_to_flow(g.ref, .max_nodes = 32u32).unwrap();
+    verify_flow_graph(g.ref).unwrap();
+    std.panic.assert(stats.nodes_ingested > 0u32);
+    std.panic.assert(stats.nodes_ingested < total_nodes.as(u32));
+}

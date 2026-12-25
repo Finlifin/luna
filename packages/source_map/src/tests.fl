@@ -1,4 +1,4 @@
-use sources.{FileId, GlobalSpan, Position, SourceMap, SourceSpan}
+use sources.{FileId, GlobalSpan, MAX_SPAN_LEN, MAX_VIRTUAL_ADDR, Position, SourceMap, SourceMapErr, SourceSpan, check_capacity}
 use std.mem.{AllocErr, FixedBufferAllocator, Layout, RawBlock}
 use std.prelude.*;
 use width.scalar_width;
@@ -284,4 +284,37 @@ test source_sparse_snapshot_and_overlay_selection {
     std.panic.assert(map.text(old).unwrap_or("") == "old");
     let (resolved, start, end) = map.resolve_coords(1u64, 3u64).unwrap();
     std.panic.assert(resolved == old and start == 0usize and end == 3usize);
+}
+
+test source_distinct_capacity_errors {
+    -- 1. Single file > 1 GiB (MAX_SPAN_LEN) yields FileTooLarge, not AllocErr.InvalidLayout.
+    std.panic.assert(check_capacity(0usize, MAX_SPAN_LEN, 0u64).is_ok());
+    std.panic.assert(check_capacity(0usize, MAX_SPAN_LEN + 1u64, 0u64) matches error SourceMapErr.FileTooLarge);
+
+    -- 2. Total sources exceeding 16 GiB (MAX_VIRTUAL_ADDR) yields TotalSourceOverflow without mutating map.
+    var map = SourceMap.new();
+    map.next_global = MAX_VIRTUAL_ADDR - 2u64;
+    std.panic.assert(map.try_add("overflow.fl", "abc") matches error SourceMapErr.TotalSourceOverflow);
+    std.panic.assert(map.is_empty());
+
+    -- Exact boundary fits (1 byte + 1 EOF sentinel == 2 remaining bytes).
+    let fit = map.try_add("fits.fl", "a")! {
+        _ => fail(),
+    }
+    std.panic.assert_eq(map.len(), 1usize);
+    std.panic.assert(map.text(fit).contains("a"));
+
+    -- Now at MAX_VIRTUAL_ADDR: even an empty file (1 EOF unit) overflows.
+    std.panic.assert(map.try_add("after.fl", "") matches error SourceMapErr.TotalSourceOverflow);
+    std.panic.assert(map.load(current_source()) matches error SourceMapErr.TotalSourceOverflow);
+
+    -- 3. Exceeding u32.MAX - 1 FileId slots yields TooManyFiles.
+    let last_valid = FileId.from_raw(u32.MAX - 1u32).unwrap();
+    var full = SourceMap.new(.first_file = last_valid);
+    let last = full.try_add("last.fl", "ok")! {
+        _ => fail(),
+    }
+    std.panic.assert_eq(last, last_valid);
+    std.panic.assert(full.try_add("extra.fl", "nope") matches error SourceMapErr.TooManyFiles);
+    std.panic.assert_eq(full.len(), 1usize);
 }

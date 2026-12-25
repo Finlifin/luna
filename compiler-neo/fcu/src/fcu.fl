@@ -113,10 +113,7 @@ struct PathBlock {
 
 impl PathBlock {
     fn new() -> Self {
-        Self {
-            units: Array<AnalUnit, 16usize>.from_repeat(AnalUnit.of(.fn_body, 0u32)),
-            next: null,
-        }
+        Self { units: Array<AnalUnit, 16usize>.from_repeat(AnalUnit.of(.fn_body, 0u32)), next: null }
     }
 
     fn enter(*self, index: usize, unit: AnalUnit) {
@@ -152,7 +149,7 @@ impl PathBlock {
 
 -- Each worker owns one stack. Nested calls push independent edge marks.
 pub struct PerThread where quote fcu: *Fcu {
-    pub tid: u8,
+    pub tid: u16,
     pub active_unit: ?AnalUnit,
     stack: Box<PathBlock>,
     depth: usize,
@@ -162,7 +159,7 @@ pub struct PerThread where quote fcu: *Fcu {
 }
 
 impl PerThread<fcu> where quote fcu: *Fcu {
-    pub fn new(tid: u8) -> Self {
+    pub fn new(tid: u16) -> Self {
         Self {
             tid: tid,
             active_unit: null,

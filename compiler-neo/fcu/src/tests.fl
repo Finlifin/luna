@@ -20,9 +20,9 @@ test fcu_pod_layouts_and_linear_guards {
     std.panic.assert_eq(desc.entry_count, 128u64);
 
     let fcu = Fcu.new(TargetSpec.host_x86_64_linux());
-    let pt = PerThread<fcu.ref>.new(0u8);
-    std.panic.assert_eq(pt.tid, 0u8);
-    let guard = InFlightGuard<fcu.ref>.begin(AnalUnit.new(2u16, 7u32), 1u8)! {
+    let pt = PerThread<fcu.ref>.new(0u16);
+    std.panic.assert_eq(pt.tid, 0u16);
+    let guard = InFlightGuard<fcu.ref>.begin(AnalUnit.new(2u16, 7u32), 1u16)! {
         _ => std.panic.panic("claim"),
     }
     std.panic.assert(guard.publish_done(0u32));
@@ -41,10 +41,10 @@ use verify_summary.SummaryErr;
 test guard_refuses_conflicting_claims {
     let fcu = Fcu.new(TargetSpec.host_x86_64_linux());
     let unit = AnalUnit.of(.fn_body, 2u32);
-    let guard = InFlightGuard<fcu.ref>.begin(unit, 1u8)! {
+    let guard = InFlightGuard<fcu.ref>.begin(unit, 1u16)! {
         _ => std.panic.panic("first claim"),
     }
-    InFlightGuard<fcu.ref>.begin(unit, 2u8) match {
+    InFlightGuard<fcu.ref>.begin(unit, 2u16) match {
         unexpected! => {
             let _ = unexpected.poison();
             std.panic.panic("stolen");
@@ -110,7 +110,7 @@ fn publish_declarations(dir: str) -> !FlimgErr void {
 
         std.panic.assert(original.ref.decls.set_layout(owner, layout, offsets.as_slice()));
         let mut_ref = original.ref;
-        var pt = PerThread<mut_ref>.new(0u8);
+        var pt = PerThread<mut_ref>.new(0u16);
         let _ =
             pt
                 .ensure_unit(

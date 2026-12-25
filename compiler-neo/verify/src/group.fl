@@ -128,7 +128,7 @@ impl VerificationTask {
     {
         let start = if trace { std.time.Instant.now() } else { null }
         let fc = self.root.*;
-        var pt = PerThread<fc>.new(worker.as(u8));
+        var pt = PerThread<fc>.new(worker.as(u16));
         let slot = self.member.*;
         if self.step.* == .infer and slot.cyclic.* {
             slot.reads.clear();

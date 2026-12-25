@@ -67,7 +67,7 @@ test deferred_specialization_and_committed_substitution {
     var overlay = ImplOverlay.new();
     var ptc = PtcSolver.new();
     let empty = Vec<TypeRef>.new();
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     let wait =
         select_infer_impl(
             pt.ref,
@@ -184,7 +184,7 @@ test uniform_precision_and_equal_rank_ambiguity {
     std.panic.assert(index.add(BLANKET, wide));
     std.panic.assert(index.add(BLANKET, also));
     unit.ref.impl_index.* = index.freeze();
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var inf = InferenceArena.new();
     var overlay = ImplOverlay.new();
     var ptc = PtcSolver.new();
@@ -233,7 +233,7 @@ test overlay_precedence_mount_and_rollback {
     std.panic.assert(index.add(head, global));
     std.panic.assert(index.add(head, named));
     unit.ref.impl_index.* = index.freeze();
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var inf = InferenceArena.new();
     var overlay = ImplOverlay.new();
     var ptc = PtcSolver.new();
@@ -337,7 +337,7 @@ test complementary_phases_are_one_relation {
                 ),
         );
     unit.ref.impl_index.* = index.freeze();
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var overlay = ImplOverlay.new();
     var inf = InferenceArena.new();
     var ptc = PtcSolver.new();
@@ -375,7 +375,7 @@ test applied_assumptions_keep_caller_binders_rigid_and_rollback_arguments {
     let iface = id(8u32);
     let args = [other];
     let wrong = [ty(TermId.ty_u8)];
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var inf = InferenceArena.new();
     var overlay = ImplOverlay.new();
     var ptc = PtcSolver.new();
@@ -543,7 +543,7 @@ test paired_generic_constraints_use_the_candidate_phase_and_the_overlay {
                 ),
         );
     unit.ref.impl_index.* = index.freeze();
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var overlay = ImplOverlay.new();
     var inf = InferenceArena.new();
     var ptc = PtcSolver.new();
@@ -587,7 +587,7 @@ test inherent_bounds_follow_the_member_context_instead_of_the_impl_container {
     }
     std.panic.assert(index.add_for(pool, evidence));
     unit.ref.impl_index.* = index.freeze();
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var overlay = ImplOverlay.new();
     var arena = InferenceArena.new();
     var ptc = PtcSolver.new();
@@ -625,7 +625,7 @@ test disjoint_primitive_candidates_do_not_submit_memory_goals_to_ptc {
     var overlay = ImplOverlay.new();
     var inf = InferenceArena.new();
     var ptc = PtcSolver.new();
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     let args = Slice<TypeRef>.empty();
     for i in 0usize..domains.as_slice().len() {
         let subject = ty(domains[i].*);

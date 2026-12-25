@@ -34,7 +34,7 @@ test nested_signatures_inherit_receiver_supertraits_and_outer_bounds {
             fc.ref.strings,
         );
     let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
-    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
     infra_tests.register(input, pt.ref);
 }
 
@@ -50,7 +50,7 @@ test method_argument_cannot_borrow_the_receivers_trait_evidence {
         var fc = Fcu.new(TargetSpec.host_x86_64_linux());
         let file = frontend(examples[i].*, fc.ref.strings);
         let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
-        var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+        var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
         let method = fc.ref.strings.lookup("extract").unwrap();
         var checked = false;
         for j in 0usize..input.range.len_usize() {
@@ -110,7 +110,7 @@ test builtin_overloads_keep_decl_identity_and_type_constants_keep_their_sort {
             fc.ref.strings,
         );
     var input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
-    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
     infra_tests.register(input, pt.ref);
     let rejected = infra_eval.elaborate_const_val(pt.ref, input, input.decl(0usize).unwrap())# {
         emit_diag(_) => {},
@@ -162,7 +162,7 @@ test inferred_compiler_signatures_use_bound_symbols_and_preserve_optional_result
             registered_signature(fc.ref, input, "link"),
             registered_signature(fc.ref, input, "Connect"),
         );
-    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
     let unknown = infra_headers.elaborate_decl_sig(pt.ref, input, input.decl(3usize).unwrap())# {
         emit_diag(_) => {},
     }

@@ -2,7 +2,7 @@
     A slot address is stable for the FCU lifetime. Only directory growth
     takes the write lock. Acquiring the terminal word observes the handle
     and digest published by the winner. Epoch resets require quiescence.
-    Bits 63..61 tag, 60 waiters, 59..32 epoch, 31..0 owner or result.
+    Bits 63..61 tag, 60 waiters, 59..32 epoch, 31..0 owner (low 16 bits in .in_progress) or result.
 -}
 use anal_unit.AnalUnit;
 use fcu.Fcu;
@@ -43,6 +43,8 @@ derive Clone, Copy, Eq, Debug for UnitResult;
 
 const WAIT: u64 = 0x1000_0000_0000_0000u64;
 
+pub const MAX_WORKERS: u16 = u16.MAX;
+
 pub const MAX_SLOT_EPOCH: u32 = 0x0FFF_FFFFu32;
 
 pub const SLOT_EPOCH_HIGH_WATER: u32 = 0x0F00_0000u32;
@@ -57,7 +59,7 @@ fn waiter(word: u64) -> bool = word'bitvec[60..61].as(u1) == 1u1;
 
 fn payload(word: u64) -> u32 = word'bitvec[0..32].as(u32);
 
-fn owner(word: u64) -> u8 = word'bitvec[0..8].as(u8);
+fn owner(word: u64) -> u16 = word'bitvec[0..16].as(u16);
 
 fn decode(word: u64) -> UnitState {
     word'bitvec[61..64].as(u3) match {
@@ -88,7 +90,7 @@ impl UnitSlot {
     pub fn is_near_epoch_limit(*self, .threshold: u32 = SLOT_EPOCH_HIGH_WATER) -> bool =
         self.generation() >= threshold;
 
-    fn claim(*self, old: u64, tid: u8) -> ?u64 {
+    fn claim(*self, old: u64, tid: u16) -> ?u64 {
         return null while decode(old) != .unstarted;
         let fresh = state(1u3, epoch(old), tid.as(u32));
         self.word.compare_exchange(old, fresh, .acq_rel, .acquire) match {
@@ -196,8 +198,8 @@ impl InFlightGuard<fcu> where quote fcu: *Fcu {
     }
 
     -- The guard retains the boxed slot, which is owned by the unit table.
-    pub fn begin(unit: AnalUnit, tid: u8) -> &fcu.units !QueryErr Self {
-        return error QueryErr.InvalidUnit while unit.kind >= 24u16 or tid >= 128u8;
+    pub fn begin(unit: AnalUnit, tid: u16) -> &fcu.units !QueryErr Self {
+        return error QueryErr.InvalidUnit while unit.kind >= 24u16 or tid >= MAX_WORKERS;
         let slot = fcu.units.at(unit);
         let fresh? = slot.claim(slot.load(), tid) else { return error QueryErr.Busy; }
         Self.claimed(unit, slot, fresh)

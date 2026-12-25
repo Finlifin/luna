@@ -1091,7 +1091,7 @@ test specialized_associated_error_and_param_normalize_during_instantiation {
     let input = UnitInput.new(file.ref, range).unwrap();
     literals.prepare_literals(fc.ref, input);
     do {
-        var pt = PerThread<fc.ref>.new(0u8);
+        var pt = PerThread<fc.ref>.new(0u16);
         infra_tests.register(input, pt.ref);
     }
 
@@ -1102,7 +1102,7 @@ test specialized_associated_error_and_param_normalize_during_instantiation {
     collected.unwrap();
     fc.ref.impl_index.* = builder.freeze();
 
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     let names = ["check_extra", "write_fmt_like", "write_multi_err", "caller"];
     for i in 0usize..names.len() {
         let id = infra_tests.find(fc.ref, input, names[i].*);
@@ -1180,7 +1180,7 @@ test specialized_trait_default_keeps_receiver_arguments_distinct_from_method_arg
     let file = expr_tests.frontend(source, fc.ref.strings);
     let input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
     literals.prepare_literals(fc.ref, input);
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     infra_tests.register(input, pt.ref);
     let iface = infra_tests.find(fc.ref, input, "Pair");
     var binder = Binder.open(fc.ref, input, iface).unwrap();

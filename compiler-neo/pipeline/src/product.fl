@@ -5,12 +5,12 @@
     and consumers (`luna_hydrate`).
 
     Exact byte sizes (verified in `tests.fl`):
-    - `FlprodHeader`:     128 bytes (`^attrs.packed.byte`)
+    - `FlprodHeader`:     144 bytes (`^attrs.packed.byte`, 16B aligned, `.flprod` v2)
     - `SectionToc`:        56 bytes (`^attrs.packed.byte`, 32B content hash for zero-payload Safe ICF)
-    - `BbLayoutEntry`:     16 bytes (`^attrs.packed.byte`, Propeller Ext-TSP BB summary)
+    - `BbLayoutEntry`:     20 bytes (`^attrs.packed.byte`, Propeller Ext-TSP BB summary)
     - `BbEdgeSummary`:     16 bytes (`^attrs.packed.byte`, `DiskHandle` intra/inter-CGU target)
-    - `IpraFnSummary`:     16 bytes (`^attrs.packed.byte`, bottom-up IPRA clobber mask + frame bound)
-    - `CompactReloc`:      16 bytes (`^attrs.packed.byte`, `DiskHandle` target + 32-bit addend)
+    - `IpraFnSummary`:     20 bytes (`^attrs.packed.byte`, bottom-up IPRA clobber mask + frame bound)
+    - `CompactReloc`:      20 bytes (`^attrs.packed.byte`, `DiskHandle` target + 32-bit addend)
     - `PatchPointEntry`:   16 bytes (`^attrs.packed.byte`, max-opt IPRA prologue shrink site)
 -}
 use atom.CguAtomKey;
@@ -22,7 +22,7 @@ use std.prelude.*;
 use std.sync.{Send, Sync}
 
 pub const FLPROD_MAGIC: u64 = 0x0100_444F_5250_4C46u64; -- "FLPROD\0\1"
-pub const FLPROD_FORMAT_VERSION: u32 = 1u32;
+pub const FLPROD_FORMAT_VERSION: u32 = 2u32;
 pub const FLPROD_PAGE_ALIGN: u64 = 4096u64;
 
 -- Sharded `.flpack` multi-CGU bundle constants (O(1) VMA / fd scaling for 100k+ CGUs)
@@ -165,7 +165,7 @@ impl SectionKind {
     pub pure fn from_code(raw: u8) -> ?Self = Self.try_from(raw);
 }
 
--- 128B mmap-aligned Region 0 wire header (explicit padding, zero implicit alignment gaps)
+-- 144B 16B-aligned Region 0 wire header (.flprod v2, explicit padding, zero implicit alignment gaps)
 ^attrs.packed.byte
 pub struct FlprodHeader {
     pub magic: u64,
@@ -183,12 +183,13 @@ pub struct FlprodHeader {
     pub cgu_digest: Digest256,
     pub interface_hash: Digest128,
     pub target_feature_mask: u64,
-    pub section_count: u16,
-    pub export_count: u16,
-    pub import_count: u16,
-    pub contract_count: u16,
+    pub section_count: u32,
+    pub export_count: u32,
+    pub import_count: u32,
+    pub contract_count: u32,
     pub bb_count: u32,
     pub bb_edge_count: u32,
+    pub _reserved0: u64 = 0u64,
 }
 
 impl Clone for FlprodHeader {
@@ -211,7 +212,7 @@ impl FlprodHeader {
             target_arch: 0u8,
             target_os: 0u8,
             _pad0: 0u8,
-            region0_bytes: 128u32,
+            region0_bytes: 144u32,
             region1_offset: FLPROD_PAGE_ALIGN,
             region1_bytes: 0u64,
             region2_offset: 0u64,
@@ -219,12 +220,13 @@ impl FlprodHeader {
             cgu_digest: Digest256.ZERO,
             interface_hash: Digest128.ZERO,
             target_feature_mask: 0u64,
-            section_count: 0u16,
-            export_count: 0u16,
-            import_count: 0u16,
-            contract_count: 0u16,
+            section_count: 0u32,
+            export_count: 0u32,
+            import_count: 0u32,
+            contract_count: 0u32,
             bb_count: 0u32,
             bb_edge_count: 0u32,
+            _reserved0: 0u64,
         }
     }
 
@@ -266,11 +268,12 @@ unsafe impl Send for SectionToc {}
 
 unsafe impl Sync for SectionToc {}
 
--- 16B zero-disassembly Ext-TSP basic-block summary (ASPLOS '23 Propeller)
+-- 20B zero-disassembly Ext-TSP basic-block summary (ASPLOS '23 Propeller, .flprod v2)
 ^attrs.packed.byte
 pub struct BbLayoutEntry {
-    pub section_idx: u16,
+    pub section_idx: u32,
     pub flags: u16,
+    pub _pad0: u16 = 0u16,
     pub rel_offset: u32,
     pub byte_len: u32,
     pub exec_weight: u32,
@@ -306,14 +309,15 @@ unsafe impl Send for BbEdgeSummary {}
 
 unsafe impl Sync for BbEdgeSummary {}
 
--- 16B compact bottom-up IPRA register-clobber & frame-bound summary
+-- 20B compact bottom-up IPRA register-clobber & frame-bound summary (.flprod v2)
 ^attrs.packed.byte
 pub struct IpraFnSummary {
     pub gpr_clobber_mask: u16,
     pub vec_clobber_mask: u16,
     pub kmask_clobber: u8,
     pub abi_flags: u8,
-    pub callee_count: u16,
+    pub _pad0: u16 = 0u16,
+    pub callee_count: u32,
     pub actual_frame_bytes: u32,
     pub certified_bound_bytes: u32,
 }
@@ -335,7 +339,8 @@ impl IpraFnSummary {
             vec_clobber_mask: 0u16,
             kmask_clobber: 0u8,
             abi_flags: 0u8,
-            callee_count: 0u16,
+            _pad0: 0u16,
+            callee_count: 0u32,
             actual_frame_bytes: 0u32,
             certified_bound_bytes: 0u32,
         }
@@ -352,12 +357,13 @@ impl IpraFnSummary {
     }
 }
 
--- 16B compact relocation record (wide 64-bit addends spill to aux_addend64 table)
+-- 20B compact relocation record (wide 64-bit addends spill to aux_addend64 table, .flprod v2)
 ^attrs.packed.byte
 pub struct CompactReloc {
-    pub section_idx: u16,
+    pub section_idx: u32,
     pub kind: u8,
     pub _pad0: u8,
+    pub _pad1: u16 = 0u16,
     pub offset: u32,
     pub target: DiskHandle,
     pub addend: i32,
@@ -373,16 +379,16 @@ unsafe impl Send for CompactReloc {}
 
 unsafe impl Sync for CompactReloc {}
 
--- 16B max-opt IPRA prologue shrink patch-point record
+-- 16B max-opt IPRA prologue shrink patch-point record (.flprod v2: widened section_idx reclaims _pad0)
 ^attrs.packed.byte
 pub struct PatchPointEntry {
-    pub section_idx: u16,
+    pub section_idx: u32,
     pub reg_id: u8,
     pub patch_kind: u8,
+    pub _pad0: u16 = 0u16,
     pub offset: u32,
     pub byte_len: u16,
     pub frame_delta_bytes: u16,
-    pub _pad0: u32,
 }
 
 impl Clone for PatchPointEntry {
@@ -410,7 +416,7 @@ unsafe impl Sync for SymbolVisibility {}
 
 pub struct ExportedSymbol {
     pub name: SymId,
-    pub section_idx: u16,
+    pub section_idx: u32,
     pub visibility: SymbolVisibility,
     pub offset: u32,
     pub size: u32,
@@ -503,7 +509,7 @@ where
     {
         self.contracts.try_push(contract)!;
         var header = self.wire.*;
-        header.contract_count = self.contracts.len().as(u16);
+        header.contract_count = self.contracts.len().as(u32);
         self.wire.* = header;
     }
 

@@ -2294,7 +2294,7 @@ test generic_method_contract_uses_the_impl_quote_slot {
         "fn touch(*self, item:U) where U, outcomes read(p'refcell) {} }";
     let file = expr_tests.frontend(source, fc.ref.strings);
     let input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
-    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
     infra_tests.register(input, pt.ref);
     var member: ?DeclId = null;
     for i in 0usize..input.range.len_usize() {
@@ -2406,7 +2406,7 @@ test published_spec_union_preserves_all_and_only_forwarded_inputs {
     var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
     input.builtin_root = file.module;
     literals.prepare_literals(fc.ref, input);
-    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
     infra_tests.register(input, pt.ref);
     let both = infra_tests.find(fc.ref, input, "both");
     let hidden = infra_tests.find(fc.ref, input, "hidden");
@@ -2433,7 +2433,7 @@ test nominal_view_uses_the_selected_cell_projection {
     input.builtin_root = file.module;
     literals.prepare_literals(fc.ref, input);
     do {
-        var declarations = luna_fcu.PerThread<fc.ref>.new(0u8);
+        var declarations = luna_fcu.PerThread<fc.ref>.new(0u16);
         infra_tests.register(input, declarations.ref);
     }
     var builder = luna_fcu.ImplIndexBuilder.new();
@@ -2442,7 +2442,7 @@ test nominal_view_uses_the_selected_cell_projection {
     }
     done.unwrap();
     fc.ref.impl_index.* = builder.freeze();
-    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
     let decl = infra_tests.find(fc.ref, input, "expose");
     let result = transparent_view_roots(pt.ref, input, decl);
     std.panic.assert_eq(result.len(), 1usize);
@@ -2484,7 +2484,7 @@ test direct_and_inherited_nominal_selectors_keep_the_same_cell_recipe {
     input.builtin_root = file.module;
     literals.prepare_literals(fc.ref, input);
     do {
-        var declarations = luna_fcu.PerThread<fc.ref>.new(0u8);
+        var declarations = luna_fcu.PerThread<fc.ref>.new(0u16);
         infra_tests.register(input, declarations.ref);
     }
     var builder = luna_fcu.ImplIndexBuilder.new();
@@ -2493,7 +2493,7 @@ test direct_and_inherited_nominal_selectors_keep_the_same_cell_recipe {
     }
     done.unwrap();
     fc.ref.impl_index.* = builder.freeze();
-    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
     let view = infra_tests.find(fc.ref, input, "expose");
     let method = infra_tests.find(fc.ref, input, "borrow");
     let roots = transparent_view_roots(pt.ref, input, view);
@@ -2515,7 +2515,7 @@ test only_a_trusted_closed_empty_view_chain_proves_no_inputs {
     var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
     input.builtin_root = file.module;
     literals.prepare_literals(fc.ref, input);
-    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
     infra_tests.register(input, pt.ref);
     let known = infra_tests.find(fc.ref, input, "known");
     let unknown = infra_tests.find(fc.ref, input, "unknown");
@@ -2546,7 +2546,7 @@ test optional_projection_requires_a_borrowed_payload_and_empty_alternative {
     var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
     input.builtin_root = file.module;
     literals.prepare_literals(fc.ref, input);
-    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
     infra_tests.register(input, pt.ref);
     let present = infra_tests.find(fc.ref, input, "present");
     let result = transparent_view_roots(pt.ref, input, present);
@@ -2634,7 +2634,7 @@ test cell_spec_views_expand_and_trait_default_outcomes_substitute_trait_params {
     input.builtin_root = file.module;
     literals.prepare_literals(fc.ref, input);
     do {
-        var declarations = luna_fcu.PerThread<fc.ref>.new(0u8);
+        var declarations = luna_fcu.PerThread<fc.ref>.new(0u16);
         infra_tests.register(input, declarations.ref);
     }
     var builder = luna_fcu.ImplIndexBuilder.new();
@@ -2643,7 +2643,7 @@ test cell_spec_views_expand_and_trait_default_outcomes_substitute_trait_params {
     }
     done.unwrap();
     fc.ref.impl_index.* = builder.freeze();
-    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
     let iface = infra_tests.find(fc.ref, input, "Eq");
     let impl_decl = fc.ref.impl_index.entry(0usize).unwrap().impl_decl;
     let eq_method = infra_scopes.child_named(input, iface, fc.ref.strings.intern("eq").unwrap()).unwrap();
@@ -2677,7 +2677,7 @@ test unoverridden_default_spec_fn_marks_used_spec_override_and_expands {
     input.builtin_root = file.module;
     literals.prepare_literals(fc.ref, input);
     do {
-        var declarations = luna_fcu.PerThread<fc.ref>.new(0u8);
+        var declarations = luna_fcu.PerThread<fc.ref>.new(0u16);
         infra_tests.register(input, declarations.ref);
     }
     var builder = luna_fcu.ImplIndexBuilder.new();
@@ -2686,7 +2686,7 @@ test unoverridden_default_spec_fn_marks_used_spec_override_and_expands {
     }
     done.unwrap();
     fc.ref.impl_index.* = builder.freeze();
-    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
     let iface = infra_tests.find(fc.ref, input, "Eq");
     let impl_decl = fc.ref.impl_index.entry(0usize).unwrap().impl_decl;
     let eq_method = infra_scopes.child_named(input, iface, fc.ref.strings.intern("eq").unwrap()).unwrap();
@@ -2736,7 +2736,7 @@ test inline_control_and_block_eq_effect_expands_and_preserves_deferred_inline_lo
     input.builtin_root = file.module;
     literals.prepare_literals(fc.ref, input);
     do {
-        var declarations = luna_fcu.PerThread<fc.ref>.new(0u8);
+        var declarations = luna_fcu.PerThread<fc.ref>.new(0u16);
         infra_tests.register(input, declarations.ref);
     }
     var builder = luna_fcu.ImplIndexBuilder.new();
@@ -2745,7 +2745,7 @@ test inline_control_and_block_eq_effect_expands_and_preserves_deferred_inline_lo
     }
     done.unwrap();
     fc.ref.impl_index.* = builder.freeze();
-    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
     let iface = infra_tests.find(fc.ref, input, "Eq");
     let eq_method = infra_scopes.child_named(input, iface, fc.ref.strings.intern("eq").unwrap()).unwrap();
 
@@ -2822,7 +2822,7 @@ test expanded_spec_eq_effect_resolves_const_type_locals_and_rolls_back_open_inli
     input.builtin_root = file.module;
     literals.prepare_literals(fc.ref, input);
     do {
-        var declarations = luna_fcu.PerThread<fc.ref>.new(0u8);
+        var declarations = luna_fcu.PerThread<fc.ref>.new(0u16);
         infra_tests.register(input, declarations.ref);
     }
     var builder = luna_fcu.ImplIndexBuilder.new();
@@ -2831,7 +2831,7 @@ test expanded_spec_eq_effect_resolves_const_type_locals_and_rolls_back_open_inli
     }
     done.unwrap();
     fc.ref.impl_index.* = builder.freeze();
-    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
     let iface = infra_tests.find(fc.ref, input, "Eq");
     let eq_method = infra_scopes.child_named(input, iface, fc.ref.strings.intern("eq").unwrap()).unwrap();
 
@@ -2913,7 +2913,7 @@ test expanded_spec_clears_spec_call_for_default_comptime_arguments {
     input.builtin_root = file.module;
     literals.prepare_literals(fc.ref, input);
     do {
-        var declarations = luna_fcu.PerThread<fc.ref>.new(0u8);
+        var declarations = luna_fcu.PerThread<fc.ref>.new(0u16);
         infra_tests.register(input, declarations.ref);
     }
     var builder = luna_fcu.ImplIndexBuilder.new();
@@ -2922,7 +2922,7 @@ test expanded_spec_clears_spec_call_for_default_comptime_arguments {
     }
     done.unwrap();
     fc.ref.impl_index.* = builder.freeze();
-    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
     let iface = infra_tests.find(fc.ref, input, "Eq");
     let eq_method = infra_scopes.child_named(input, iface, fc.ref.strings.intern("eq").unwrap()).unwrap();
 
@@ -2989,7 +2989,7 @@ test expanded_block_eq_effect_lowers_nested_protocol_calls_without_call_simple {
     input.builtin_root = file.module;
     literals.prepare_literals(fc.ref, input);
     do {
-        var declarations = luna_fcu.PerThread<fc.ref>.new(0u8);
+        var declarations = luna_fcu.PerThread<fc.ref>.new(0u16);
         infra_tests.register(input, declarations.ref);
     }
     var builder = luna_fcu.ImplIndexBuilder.new();
@@ -2998,7 +2998,7 @@ test expanded_block_eq_effect_lowers_nested_protocol_calls_without_call_simple {
     }
     done.unwrap();
     fc.ref.impl_index.* = builder.freeze();
-    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
     let iface = infra_tests.find(fc.ref, input, "Eq");
     let eq_method = infra_scopes.child_named(input, iface, fc.ref.strings.intern("eq").unwrap()).unwrap();
     var checked = 0usize;
@@ -3084,7 +3084,7 @@ test nested_parameterized_impl_eq_effect_binds_witness_impl_subst {
     input.builtin_root = file.module;
     literals.prepare_literals(fc.ref, input);
     do {
-        var declarations = luna_fcu.PerThread<fc.ref>.new(0u8);
+        var declarations = luna_fcu.PerThread<fc.ref>.new(0u16);
         infra_tests.register(input, declarations.ref);
     }
     var builder = luna_fcu.ImplIndexBuilder.new();
@@ -3093,7 +3093,7 @@ test nested_parameterized_impl_eq_effect_binds_witness_impl_subst {
     }
     done.unwrap();
     fc.ref.impl_index.* = builder.freeze();
-    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
     let iface = infra_tests.find(fc.ref, input, "Eq");
     let eq_method = infra_scopes.child_named(input, iface, fc.ref.strings.intern("eq").unwrap()).unwrap();
     var checked_addr = 0usize;
@@ -3187,7 +3187,7 @@ test multi_root_as_cell_propagates_all_fields_and_rejects_partial_union {
     input.builtin_root = file.module;
     literals.prepare_literals(fc.ref, input);
     do {
-        var declarations = luna_fcu.PerThread<fc.ref>.new(0u8);
+        var declarations = luna_fcu.PerThread<fc.ref>.new(0u16);
         infra_tests.register(input, declarations.ref);
     }
     var builder = luna_fcu.ImplIndexBuilder.new();
@@ -3196,7 +3196,7 @@ test multi_root_as_cell_propagates_all_fields_and_rejects_partial_union {
     }
     done.unwrap();
     fc.ref.impl_index.* = builder.freeze();
-    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
 
     let wire = infra_tests.find(fc.ref, input, "wire_view");
     let roots = transparent_view_roots(pt.ref, input, wire);
@@ -3276,7 +3276,7 @@ test recursive_union_view_unfolds_exact_element_buffers_and_rejects_shifted_recu
     input.builtin_root = file.module;
     literals.prepare_literals(fc.ref, input);
     do {
-        var declarations = luna_fcu.PerThread<fc.ref>.new(0u8);
+        var declarations = luna_fcu.PerThread<fc.ref>.new(0u16);
         infra_tests.register(input, declarations.ref);
     }
     var builder = luna_fcu.ImplIndexBuilder.new();
@@ -3285,7 +3285,7 @@ test recursive_union_view_unfolds_exact_element_buffers_and_rejects_shifted_recu
     }
     done.unwrap();
     fc.ref.impl_index.* = builder.freeze();
-    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
 
     -- Positive: `Map.buffer()` unfolds to exact element-inner views `{files.raw_addr.*.0.0.0.*, files.raw_addr.*.1.0.0.*}`.
     let map_decl = infra_tests.find(fc.ref, input, "Map");
@@ -3384,7 +3384,7 @@ test single_branch_empty_view_if_and_mounted_contract_words_decode_roots {
     input.builtin_root = hir.module;
     literals.prepare_literals(fc.ref, input);
     do {
-        var declarations = luna_fcu.PerThread<fc.ref>.new(0u8);
+        var declarations = luna_fcu.PerThread<fc.ref>.new(0u16);
         infra_tests.register(input, declarations.ref);
     }
     var candidates = luna_fcu.ImplIndexBuilder.new();
@@ -3402,7 +3402,7 @@ test single_branch_empty_view_if_and_mounted_contract_words_decode_roots {
         }
     }
     do {
-        var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+        var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
         let roots = transparent_view_roots(pt.ref, input, target.unwrap());
         std.panic.assert_eq(roots.len(), 1usize);
     }

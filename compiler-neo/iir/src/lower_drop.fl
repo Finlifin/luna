@@ -111,7 +111,7 @@ impl:drops Lower {
     }
 
     fn classify(*self, actual: TypeRef, world: *ImplOverlay) -> !IirVerifyErr Batch where quote fc: *Fcu {
-        var pt = PerThread<fc>.new(0u8);
+        var pt = PerThread<fc>.new(0u16);
         let shape = luna_verify.concrete_cleanup(pt.ref, world, actual)! {
             _ => return error IirVerifyErr.UnresolvedMetaOrEvidence,
         }
@@ -134,7 +134,7 @@ impl:drops Lower {
         actual: TypeRef,
         world: *ImplOverlay,
     ) -> !IirVerifyErr Evidence where quote fc: *Fcu {
-        var pt = PerThread<fc>.new(0u8);
+        var pt = PerThread<fc>.new(0u16);
         var inf = InferenceArena.new();
         var ptc = PtcSolver.new();
         let iface = world.lookup(.resource(.drop)).ok_or(IirVerifyErr.UnresolvedMetaOrEvidence)!;

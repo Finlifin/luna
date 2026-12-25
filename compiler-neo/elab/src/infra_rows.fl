@@ -524,7 +524,7 @@ test rigid_error_computations_lift_known_members_into_the_outer_row {
                 fc.ref.strings,
             );
     let input = input.UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
-    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
     infra_tests.register(input, pt.ref);
     let fn_id = infra_tests.find(fc.ref, input, "read");
     let core = fc.ref.decls.signature(fn_id).unwrap().term();
@@ -555,7 +555,7 @@ test explicit_value_domain_and_receiver_view_are_recorded_in_the_header {
                 fc.ref.strings,
             );
     let input = input.UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
-    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
     infra_tests.register(input, pt.ref);
     let bag = infra_tests.find(fc.ref, input, "Bag");
     let nominal = fc.ref.decls.signature(bag).unwrap().term();
@@ -580,7 +580,7 @@ test signature_views_follow_generic_bounds_and_supertraits {
         "-> &self.region() ?*u32; } fn read(x:*T) -> &x.region() ?*u32 where T :- Store;";
     let file = expr_tests.frontend(text, fc.ref.strings);
     let input = input.UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
-    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
     infra_tests.register(input, pt.ref);
     let store = infra_tests.find(fc.ref, input, "Store");
     let region = infra_scopes.child_named(input, store, fc.ref.strings.lookup("region").unwrap()).unwrap();
@@ -615,7 +615,7 @@ test signature_views_reject_unrelated_and_ambiguous_providers {
         let file = expr_tests.frontend(fixtures[i].*, fc.ref.strings);
         let input = input.UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
         let read = infra_tests.find(fc.ref, input, "read");
-        var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+        var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
         let result = infra_headers.elaborate_decl_sig(pt.ref, input, read)# {
             luna_base.emit_diag(_) => {},
         }

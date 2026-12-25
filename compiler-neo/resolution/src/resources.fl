@@ -665,7 +665,7 @@ test projection_owns_linear_fields_only_under_active_constructor_evidence {
     let slot = pool.intern(.associated_type, 0u32, terms.as_slice());
     let t = TypeRef.pure_core(pool.alloc_term(.optional, slot.raw_u32()));
 
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var overlay = ImplOverlay.new();
     var inf = InferenceArena.new();
     var ptc = PtcSolver.new();
@@ -719,7 +719,7 @@ test dual_candidates_read_the_declared_phase_of_a_projected_payload {
     let projected = TypeRef.pure_core(pool.alloc_term(.optional, slot.raw_u32()));
     let payload = TypeRef.pure_core(pool.alloc_term(.pointer, TermId.ty_u8.raw_u32()));
 
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var world = ImplOverlay.new();
     var inf = InferenceArena.new();
     var ptc = PtcSolver.new();
@@ -769,7 +769,7 @@ test enum_resource_evidence_checks_payloads_without_inventing_record_obligations
     let ptr = pool.alloc_term(RawTermTag.pointer, TermId.ty_u32.raw_u32());
     std.panic.assert(table.set_fields(data, [ptr].as_slice()));
     std.panic.assert(table.set_fields(owner, [value.core].as_slice()));
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var overlay = ImplOverlay.new();
     var inf = InferenceArena.new();
     var ptc = PtcSolver.new();
@@ -844,7 +844,7 @@ test integer_resource_contracts_preserve_phase_and_ownership_checks {
     let signed = pool.integer_type(5u16, true).unwrap();
     std.panic.assert(decls.set_fields(flags, [unsigned, signed, TermId.ty_u8].as_slice()));
     std.panic.assert(decls.set_fields(user_type, [signed].as_slice()));
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var overlay = ImplOverlay.new();
     var inf = InferenceArena.new();
     var ptc = PtcSolver.new();
@@ -891,7 +891,7 @@ test integer_resource_contracts_preserve_phase_and_ownership_checks {
 
 test fixed_bit_payloads_keep_copy_evidence_at_nonstandard_widths {
     var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     var overlay = ImplOverlay.new();
     var inf = InferenceArena.new();
     var ptc = PtcSolver.new();
@@ -916,7 +916,7 @@ test fixed_bit_payloads_keep_copy_evidence_at_nonstandard_widths {
 
 test function_address_copy_does_not_extend_to_capture_environments {
     var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     var overlay = ImplOverlay.new();
     var inf = InferenceArena.new();
     var ptc = PtcSolver.new();
@@ -954,7 +954,7 @@ test reach_annotations_neither_grant_nor_hide_copy_evidence {
     let origin = pool.try_bound(0u32, 0u32, 2u32).unwrap();
     let words = [ptr.raw_u32(), TermId.ty_reachability.raw_u32(), origin.raw_u32()];
     let view = TypeRef.pure_core(pool.intern(RawTermTag.refinement, 0u32, words.as_slice()));
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var overlay = ImplOverlay.new();
     var inf = InferenceArena.new();
     var ptc = PtcSolver.new();
@@ -979,7 +979,7 @@ test copy_marker_follows_resource_evidence_after_explicit_selection {
     world.register(.resource(.copy), copy);
     world.register(.resource(.clone), clone);
 
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var inf = InferenceArena.new();
     var ptc = PtcSolver.new();
     let sig = pool.intern(RawTermTag.function, 0u32, [TermId.ty_u32.raw_u32(), 0u32].as_slice());
@@ -1064,7 +1064,7 @@ test resource_classifier_memoizes_diamond_aggregates_without_exhausting_fuel {
     var world = ImplOverlay.new();
     let drop_trait = decls.add();
     protocol_tests.bind(world.ref, .resource(.drop), drop_trait, TypeRef.pure_core(leaf_ty));
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var inf = InferenceArena.new();
     var ptc = PtcSolver.new();
 
@@ -1117,7 +1117,7 @@ test once_supertrait_entails_linear_requirement_without_relaxing_linear_conflict
         );
     unit.ref.impl_index.* = builder.freeze();
 
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var inf = InferenceArena.new();
     var ptc = PtcSolver.new();
 
@@ -1220,7 +1220,7 @@ test shared_storage_suppresses_auto_drop_while_preserving_linear_and_copy_rules 
     let custom_ty = TypeRef.pure_core(pool.alloc_term(RawTermTag.nominal_nullary, custom_wrap.raw_u32()));
     protocol_tests.bind(world.ref, .resource(.drop), drop_trait, custom_ty);
 
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var inf = InferenceArena.new();
     var ptc = PtcSolver.new();
 
@@ -1401,7 +1401,7 @@ test product_structural_copy_and_clone_respect_element_resources {
         TypeRef
             .pure_core(pool.application(RawTermTag.normal_form_type, product_decl, [rigid_es].as_slice()));
 
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var inf = InferenceArena.new();
     var ptc = PtcSolver.new();
 
@@ -1721,7 +1721,7 @@ test optional_and_error_product_copy_and_clone_agree_without_exposing_clone_disp
     let opt_tup_drop = TypeRef.pure_core(pool.alloc_term(RawTermTag.optional, tup_drop.core.raw_u32()));
     let opt_tup_lin = TypeRef.pure_core(pool.alloc_term(RawTermTag.optional, tup_lin.core.raw_u32()));
 
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var inf = InferenceArena.new();
     var ptc = PtcSolver.new();
 
@@ -1808,7 +1808,7 @@ test associated_type_call_normalizes_published_constant_lambda_during_resource_w
     let call_ty =
         TypeRef.pure_core(pool.intern(RawTermTag.associated_type_call, 0u32, call_words.as_slice()));
 
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var inf = InferenceArena.new();
     var ptc = PtcSolver.new();
 
@@ -1910,7 +1910,7 @@ test open_type_equality_guard_splits_clone_evidence_without_relaxing_drop {
     -- Case 1–3: conditional `Clone` on `Id<alloc> == Id<Default>` under builder 1.
     let mark1 = ptc.ref.checkpoint();
     do {
-        var pt = PerThread<unit.ref>.new(0u8);
+        var pt = PerThread<unit.ref>.new(0u16);
 
         -- Case 1: Unconstrained `T` + open `alloc` classifies cleanly as `is_clone = false` (no E6007).
         let unconstrained =
@@ -1998,7 +1998,7 @@ test open_type_equality_guard_splits_clone_evidence_without_relaxing_drop {
         );
     unit.ref.impl_index.* = builder2.freeze();
     do {
-        var pt = PerThread<unit.ref>.new(0u8);
+        var pt = PerThread<unit.ref>.new(0u16);
         let universal_clone =
             classify_resource_traits(pt.ref, open_subject, world.ref, inf.ref, ptc.ref).unwrap();
         std.panic.assert(universal_clone.is_clone);
@@ -2027,7 +2027,7 @@ test open_type_equality_guard_splits_clone_evidence_without_relaxing_drop {
         );
     unit.ref.impl_index.* = builder3.freeze();
     do {
-        var pt = PerThread<unit.ref>.new(0u8);
+        var pt = PerThread<unit.ref>.new(0u16);
         let cond_drop = classify_resource_traits(pt.ref, open_subject, world.ref, inf.ref, ptc.ref);
         std.panic.assert(cond_drop matches error ResourceErr.Unresolved(_, .drop, _));
     }

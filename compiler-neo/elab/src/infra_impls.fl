@@ -1747,7 +1747,7 @@ test lazy_associated_lambda_lookup_never_deadlocks_under_live_body_read {
             );
     let input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
     do {
-        var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+        var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
         infra_tests.register(input, pt.ref);
     }
     var builder = ImplIndexBuilder.new();

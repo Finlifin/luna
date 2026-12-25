@@ -457,7 +457,7 @@ test invalid_structure_fields_do_not_allocate_declarations {
     literals.prepare_literals(fc.ref, input);
     let d = infra_tests.find(fc.ref, input, "Bad");
     let before = fc.ref.decls.len();
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     var diagnosed = false;
     let result = infra_headers.elaborate_decl_sig(pt.ref, input, d)# {
         emit_diag(_) => {
@@ -484,7 +484,7 @@ test vector_layout_follows_only_a_unique_trusted_constructor_binding {
     std.panic.assert(builtin_value(fc.ref, source, id, body).is_err());
     std.panic.assert(fc.ref.simd_storage().is_none());
     source.builtin_root = hir.module;
-    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
     infra_tests.register(source, pt.ref);
     let _ = builtin_value(fc.ref, source, id, body).unwrap();
     std.panic.assert_eq(fc.ref.simd_storage(), id);
@@ -519,7 +519,7 @@ test storage_builtins_register_shared_storage_with_element_field_and_layout {
     std.panic.assert(builtin_value(fc.ref, source, md_decl, md_body).is_err());
 
     source.builtin_root = hir.module;
-    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
     infra_tests.register(source, pt.ref);
     let _ = builtin_value(fc.ref, source, mu_decl, mu_body).unwrap();
     let _ = builtin_value(fc.ref, source, md_decl, md_body).unwrap();
@@ -634,7 +634,7 @@ test reflect_callable_abi_fn_type_and_build_impl_synthesize_callable_methods {
     }
     collected.unwrap();
     fc.ref.impl_index.* = builder.freeze();
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     for i in 0usize..input.range.len_usize() {
         let id = input.decl(i).unwrap();
         let sig = infra_headers.elaborate_decl_sig(pt.ref, input, id)# {
@@ -864,7 +864,7 @@ test generic_comptime_map_and_dynamic_link_descriptor_pipeline {
     }
     collected.unwrap();
     fc.ref.impl_index.* = builder.freeze();
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     for i in 0usize..input.range.len_usize() {
         let id = input.decl(i).unwrap();
         let sig = infra_headers.elaborate_decl_sig(pt.ref, input, id)# {

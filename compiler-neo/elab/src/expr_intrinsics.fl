@@ -1692,7 +1692,7 @@ test trusted_derivation_strategy_permits_intrinsics_in_user_package {
         in_app.sysroot_count = 1usize;
         literals.prepare_literals(fc.ref, in_sys);
         do {
-            var decls = luna_fcu.PerThread<fc.ref>.new(0u8);
+            var decls = luna_fcu.PerThread<fc.ref>.new(0u16);
             for inp in [in_sys, in_app] {
                 let owners = inp.hir.owners_slice();
                 for i in 0usize..owners.len() {
@@ -1717,7 +1717,7 @@ test trusted_derivation_strategy_permits_intrinsics_in_user_package {
                 }
             }
         }
-        var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+        var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
         var target: ?DeclId = null;
         let app_owners = in_app.hir.owners_slice();
         for i in 0usize..app_owners.len() {

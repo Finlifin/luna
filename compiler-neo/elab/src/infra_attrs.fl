@@ -544,7 +544,7 @@ test rooted_attribute_data_selects_packing_and_call_mode {
     input.attrs_root = file.module;
     let mask = infra_tests.find(fc.ref, input, "Mask");
     let invoke = infra_tests.find(fc.ref, input, "invoke");
-    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
     let items = [mask, invoke];
     for i in 0usize..2usize {
         let done = infra_headers.elaborate_decl_sig(pt.ref, input, items[i].*)# {
@@ -592,7 +592,7 @@ test c_aggregate_abi_preserves_distinct_struct_and_union_layouts {
     input.attrs_root = file.module;
     let pair = infra_tests.find(fc.ref, input, "Pair");
     let shared = infra_tests.find(fc.ref, input, "Shared");
-    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
     let items = [pair, shared];
     for i in 0usize..2usize {
         let d = items[i].*;
@@ -631,7 +631,7 @@ test merged_attributes_use_source_order_dynamic_type_and_decl_targets {
             );
     let input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
     literals.prepare_literals(fc.ref, input);
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     infra_tests.register(input, pt.ref);
     let note = infra_tests.find(fc.ref, input, "note");
     let published = freeze.elaborate_and_publish_body(pt.ref, input, note)# {
@@ -696,7 +696,7 @@ test attribute_views_reject_runtime_and_recursive_evaluation {
     var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let file = expr_tests.frontend("struct Loop { .recursive Loop'attribute, }", fc.ref.strings);
     let input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     infra_tests.register(input, pt.ref);
     let target = fc.ref.pool.alloc_term(RawTermTag.nominal_nullary, input.decl(0usize).unwrap().raw_u32());
     let result = merged(pt.ref, input, .type_term(target));
@@ -721,7 +721,7 @@ test member_attribute_queries_keep_ordinals_and_merge_prefixes_at_the_instance {
     var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
     input.builtin_root = file.module;
     literals.prepare_literals(fc.ref, input);
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     infra_tests.register(input, pt.ref);
     let queries = ["first", "second", "nested"];
     for i in 0usize..queries.len() {
@@ -756,7 +756,7 @@ test attribute_instances_use_the_original_normal_form_head {
             );
     let input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
     literals.prepare_literals(fc.ref, input);
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     infra_tests.register(input, pt.ref);
     let id = infra_tests.find(fc.ref, input, "marker");
     let marker = infra_eval.elaborate_const_val(pt.ref, input, id)# {
@@ -797,7 +797,7 @@ test pipeline_callbacks_are_values_in_the_merged_attribute_object {
             );
     let input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
     literals.prepare_literals(fc.ref, input);
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     infra_tests.register(input, pt.ref);
     let chosen = infra_tests.find(fc.ref, input, "chosen");
     let target = infra_tests.find(fc.ref, input, "target");

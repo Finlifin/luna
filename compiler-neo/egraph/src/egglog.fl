@@ -1727,7 +1727,7 @@ where
         if eff_r == 0u64 {
             return try_union_if_distinct(eg, pc, p_app, l_app)!;
         }
-        if l_root.raw_u32() == r_root.raw_u32() and row.lhs_slots == row.rhs_slots {
+        if l_root.raw_u32() == r_root.raw_u32() and eg.slot_maps_eq(row.lhs_slots, row.rhs_slots) {
             let zero_app = eg.try_add_const(row.ty, 0u64)!;
             return try_union_if_distinct(eg, pc, p_app, zero_app)!;
         }
@@ -2031,7 +2031,7 @@ where
             and system(),
 {
     let cc_raw = row.imm.as(u32);
-    if l_root.raw_u32() == r_root.raw_u32() and row.lhs_slots == row.rhs_slots {
+    if l_root.raw_u32() == r_root.raw_u32() and eg.slot_maps_eq(row.lhs_slots, row.rhs_slots) {
         if eval_reflexive_cmp(cc_raw) is fv? do {
             let c_app = eg.try_add_const(row.ty, fv)!;
             db.try_assert_bit_range(BitRangeFact.exact_const(pc, fv))!;
@@ -2150,7 +2150,10 @@ where
                     let x_root = eg.find(xc);
                     let l_app = AppliedId { class_id: l_root, slots: row.lhs_slots }
                     let r_app = AppliedId { class_id: r_root, slots: row.rhs_slots }
-                    if l_root.raw_u32() == r_root.raw_u32() and row.lhs_slots == row.rhs_slots {
+                    if
+                        l_root.raw_u32() == r_root.raw_u32()
+                            and eg.slot_maps_eq(row.lhs_slots, row.rhs_slots)
+                    {
                         rewrites += try_union_if_distinct(eg, pc, p_app, l_app)!;
                     } else if resolve_effective_const(eg, db, x_root) is cv? do {
                         let target = if cv == 0u64 { r_app } else { l_app }
@@ -2224,9 +2227,11 @@ where
                         eff_r == 0u64 => rewrites += try_union_if_distinct(eg, pc, p_app, l_app)!,
                         eff_l == 0u64 => rewrites += try_union_if_distinct(eg, pc, p_app, r_app)!,
                         l_root.raw_u32() == r_root.raw_u32()
-                            and row.lhs_slots
-                                == row.rhs_slots =>
-                            rewrites += try_union_if_distinct(eg, pc, p_app, l_app)!,
+                            and eg
+                                .slot_maps_eq(
+                                    row.lhs_slots,
+                                    row.rhs_slots,
+                                ) => rewrites += try_union_if_distinct(eg, pc, p_app, l_app)!,
                         hit_all_ones => {
                             let ao_app = eg.try_add_const(row.ty, all_ones.unwrap())!;
                             rewrites += try_union_if_distinct(eg, pc, p_app, ao_app)!;
@@ -2266,7 +2271,8 @@ where
                     let l_app = AppliedId { class_id: l_root, slots: row.lhs_slots }
                     let r_app = AppliedId { class_id: r_root, slots: row.rhs_slots }
                     when {
-                        l_root.raw_u32() == r_root.raw_u32() and row.lhs_slots == row.rhs_slots => {
+                        l_root.raw_u32() == r_root.raw_u32()
+                            and eg.slot_maps_eq(row.lhs_slots, row.rhs_slots) => {
                             let zero_app = eg.try_add_const(row.ty, 0u64)!;
                             rewrites += try_union_if_distinct(eg, pc, p_app, zero_app)!;
                         },

@@ -20,7 +20,7 @@ fn rejected(text: str, .attributes: bool = false, .register_builtin: bool = fals
     }
 
     do {
-        var headers = PerThread<fc.ref>.new(0u8);
+        var headers = PerThread<fc.ref>.new(0u16);
         infra_tests.register(input, headers.ref);
     }
 
@@ -31,7 +31,7 @@ fn rejected(text: str, .attributes: bool = false, .register_builtin: bool = fals
 
     built.unwrap();
     fc.ref.impl_index.* = candidates.freeze();
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     var diagnostics = Vec<CompilerDiag>.new();
     let decl = input.decl(input.range.len_usize() - 1usize).unwrap();
     let result = freeze.elaborate_and_publish_body(pt.ref, input, decl)# {
@@ -226,7 +226,7 @@ test identical_impls_are_labelled_before_any_selection_query {
                 fc.ref.strings,
             );
     let input = UnitInput.new(hir.ref, ingest.ingest_file(fc.ref, hir.ref)).unwrap();
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     infra_tests.register(input, pt.ref);
     var candidates = luna_fcu.ImplIndexBuilder.new();
     var diagnostics = Vec<CompilerDiag>.new();
@@ -248,7 +248,7 @@ test type_printer_reconstructs_owner_bound_names_and_rows {
     var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let hir = expr_tests.frontend(fixture, fc.ref.strings);
     let input = UnitInput.new(hir.ref, ingest.ingest_file(fc.ref, hir.ref)).unwrap();
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     infra_tests.register(input, pt.ref);
     let want =
         [
@@ -293,7 +293,7 @@ test default_parameters_detect_direct_and_mutual_recursion {
         var fc = Fcu.new(TargetSpec.host_x86_64_linux());
         let hir = expr_tests.frontend(fixtures[i].*, fc.ref.strings);
         let input = UnitInput.new(hir.ref, ingest.ingest_file(fc.ref, hir.ref)).unwrap();
-        var pt = PerThread<fc.ref>.new(0u8);
+        var pt = PerThread<fc.ref>.new(0u16);
         let decl = input.decl(input.range.len_usize() - 1usize).unwrap();
         var diagnostics = Vec<CompilerDiag>.new();
         let result = infra_headers.elaborate_decl_sig(pt.ref, input, decl)# {
@@ -325,7 +325,7 @@ test repeated_member_or_discriminant_reports_both_declarations {
         var fc = Fcu.new(TargetSpec.host_x86_64_linux());
         let hir = expr_tests.frontend(fixtures[i].*, fc.ref.strings);
         let input = UnitInput.new(hir.ref, ingest.ingest_file(fc.ref, hir.ref)).unwrap();
-        var pt = PerThread<fc.ref>.new(0u8);
+        var pt = PerThread<fc.ref>.new(0u16);
         var diagnostics = Vec<CompilerDiag>.new();
         let result = infra_headers.elaborate_decl_sig(pt.ref, input, input.decl(0usize).unwrap())# {
             emit_diag(d) => record(diagnostics.ref, d),
@@ -353,7 +353,7 @@ test nominal_layout_rejects_only_recursive_value_edges_and_invalid_bit_fields {
         if i == 1usize {
             input.attrs_root = hir.module;
         }
-        var pt = PerThread<fc.ref>.new(0u8);
+        var pt = PerThread<fc.ref>.new(0u16);
         infra_tests.register(input, pt.ref);
         var diagnostics = Vec<CompilerDiag>.new();
         let result = layouts.validate_layouts(pt.ref, input)# {
@@ -404,7 +404,7 @@ test packed_layout_labels_later_unvisited_nominal_fields {
     let hir = expr_tests.frontend(source, fc.ref.strings);
     var input = UnitInput.new(hir.ref, ingest.ingest_file(fc.ref, hir.ref)).unwrap();
     input.attrs_root = hir.module;
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     infra_tests.register(input, pt.ref);
     var diagnostics = Vec<CompilerDiag>.new();
     let result = layouts.validate_layouts(pt.ref, input)# {
@@ -452,7 +452,7 @@ test grouped_variant_names_are_scoped_but_discriminants_are_enum_wide {
         var fc = Fcu.new(TargetSpec.host_x86_64_linux());
         let hir = expr_tests.frontend(fixtures[i].*, fc.ref.strings);
         let input = UnitInput.new(hir.ref, ingest.ingest_file(fc.ref, hir.ref)).unwrap();
-        var pt = PerThread<fc.ref>.new(0u8);
+        var pt = PerThread<fc.ref>.new(0u16);
         var diagnostics = Vec<CompilerDiag>.new();
         let decl = input.decl(0usize).unwrap();
         let result = infra_headers.elaborate_decl_sig(pt.ref, input, decl)# {

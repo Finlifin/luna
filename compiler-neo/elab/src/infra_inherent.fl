@@ -397,7 +397,7 @@ test impl_quote_binders_resolve_reachability_paths_against_the_declared_carrier 
         "quote x: lift *Store { fn read(*self) -> &x.data *u32; fn self_ref(*self) -> &self *Ticket<x>; }";
     let hir = expr_tests.frontend(text, fc.ref.strings);
     let input = input.UnitInput.new(hir.ref, ingest.ingest_file(fc.ref, hir.ref)).unwrap();
-    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
     infra_tests.register(input, pt.ref);
     let owner = input.decl(input.range.len_usize() - 1usize).unwrap();
     let id = infra_scopes.child_named(input, owner, fc.ref.strings.lookup("read").unwrap()).unwrap();

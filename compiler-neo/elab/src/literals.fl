@@ -756,7 +756,7 @@ test adjacent_literal_fragments_are_decoded_in_order_before_emission {
     let file = expr_tests.frontend("const text = \"α\\n\"\n \"\" \"\\\\\" \"n\" \"尾\";", fc.ref.strings);
     let input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
     prepare_literals(fc.ref, input);
-    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
     let decl = input.decl(0usize).unwrap();
     let value = infra_eval.elaborate_const_val(pt.ref, input, decl)# {
         luna_base.emit_diag(d) => std.panic.panic("unexpected literal diagnostic {}", d.code.number),

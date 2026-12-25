@@ -1597,7 +1597,7 @@ test wave26d_arm_scoped_match_emits_conditional_drop_and_allows_non_consuming_ar
                 phase: .runtime_phase,
             },
         );
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
 
     -- Case A: consuming arm moves `x`, non-consuming arm returns `opt` (no false UseAfterMove).
     var b1 = luna_body_ir.BodyIrBuilder.new(DeclId.new(10u32).unwrap());
@@ -1757,7 +1757,7 @@ test wave26d_copy_only_struct_destructuring_keeps_parent_live {
                 phase: .runtime_phase,
             },
         );
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var b = luna_body_ir.BodyIrBuilder.new(DeclId.new(12u32).unwrap());
     let slot =
         b
@@ -1835,7 +1835,7 @@ test wave26d_guarded_consuming_arm_preserves_scrutinee_on_guard_miss {
                 phase: .runtime_phase,
             },
         );
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var b = luna_body_ir.BodyIrBuilder.new(DeclId.new(13u32).unwrap());
     let slot =
         b
@@ -1943,7 +1943,7 @@ test wave26d_or_pattern_inline_guards_and_copy_struct_opt_match {
                 phase: .runtime_phase,
             },
         );
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
 
     -- Case 1: `?Outer` matching `Outer { p: pt, owned: _ }?` where `pt: Point` (`Copy`) keeps `opt` live!
     var b1 = luna_body_ir.BodyIrBuilder.new(DeclId.new(14u32).unwrap());
@@ -2094,7 +2094,7 @@ test wave26d_null_arm_vacates_optional_payload_without_spurious_drop {
                 phase: .runtime_phase,
             },
         );
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
 
     -- Case 1: `p match { v? => v, null => q }` emits NO drop for `p` (vacant on `null`, absent on `v?`),
     -- and a conditional drop for `q` (live only on `v?`).

@@ -98,7 +98,7 @@ impl Task for SignatureJob {
         let decl = self.record;
         let file = self.file;
         let unit = AnalUnit.of(.decl_sig, self.member.raw_u32());
-        var pt = PerThread<fcu>.new(worker.as(u8));
+        var pt = PerThread<fcu>.new(worker.as(u16));
 
         let result = pt
             .ensure_unit(unit, |current, key| compute_signature(current, key, calls, decl, file))! {
@@ -142,7 +142,7 @@ fn schedule(
     std.panic.assert_eq(stats.completed(), 64usize);
     std.panic.assert_eq(calls.load(.acquire), functions.len().as(u64));
 
-    var pt = PerThread<fcu>.new(0u8);
+    var pt = PerThread<fcu>.new(0u16);
     for i in 0usize..functions.len() {
         let id = functions[i].*;
         let hit = pt.ensure_unit(AnalUnit.of(.decl_sig, id.raw_u32()), |_pt, _key| error QueryErr.Failed)! {
@@ -348,7 +348,7 @@ fn consume(path: str, key: Digest256, stable: Digest128, summary_hash: Digest128
 
     let caller_decl = consumer.ref.decls.add();
     var witness_owner = BodyIrBuilder.new(caller_decl);
-    var pt = PerThread<consumer.ref>.new(0u8);
+    var pt = PerThread<consumer.ref>.new(0u16);
     var overlay = ImplOverlay.new();
     var arena = InferenceArena.new();
     var ptc = PtcSolver.new();
@@ -545,7 +545,7 @@ fn check_chain(
 
     std.panic.assert_eq(fc.field_type(owner, 1usize), frame);
     std.panic.assert_eq(fc.ref.pool.alloc_term(RawTermTag.nominal_nullary, owner.raw_u32()), batch);
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     var overlay = ImplOverlay.new();
     var arena = InferenceArena.new();
     var ptc = PtcSolver.new();

@@ -127,12 +127,12 @@ test discrete_tag_handles_have_zero_niche_overhead_and_reject_high_bit {
 }
 
 test flprod_canonical_wire_pods_match_exact_spec_byte_sizes {
-    std.panic.assert_eq(Type.size_of(FlprodHeader), 128usize);
+    std.panic.assert_eq(Type.size_of(FlprodHeader), 144usize);
     std.panic.assert_eq(Type.size_of(SectionToc), 56usize);
-    std.panic.assert_eq(Type.size_of(BbLayoutEntry), 16usize);
+    std.panic.assert_eq(Type.size_of(BbLayoutEntry), 20usize);
     std.panic.assert_eq(Type.size_of(BbEdgeSummary), 16usize);
-    std.panic.assert_eq(Type.size_of(IpraFnSummary), 16usize);
-    std.panic.assert_eq(Type.size_of(CompactReloc), 16usize);
+    std.panic.assert_eq(Type.size_of(IpraFnSummary), 20usize);
+    std.panic.assert_eq(Type.size_of(CompactReloc), 20usize);
     std.panic.assert_eq(Type.size_of(PatchPointEntry), 16usize);
 
     var hdr = FlprodHeader.empty(.native_sections);

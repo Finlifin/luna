@@ -532,7 +532,7 @@ where
         return error HydrateErr.BudgetExhausted while src.len() > arena.buf.capacity();
         arena.buf.extend_from_slice(src);
         let bytes = arena.buf.as_slice();
-        relocate_section_slice_in_place(bytes, plan, index, i.as(u16), flurry, relocs.as_slice())!;
+        relocate_section_slice_in_place(bytes, plan, index, i.as(u32), flurry, relocs.as_slice())!;
         pwrite_all_at(fd, placed.file_off, bytes)! { _ => return error HydrateErr.IoFailed, }
     }
     for i in 0usize..relocs.len() {
@@ -768,7 +768,7 @@ where
                                 sec_slice,
                                 plan.ref,
                                 sorted_i,
-                                s.as(u16),
+                                s.as(u32),
                                 is_flurry,
                                 r1.relocs.as_slice(),
                             ) is error he do
@@ -975,7 +975,7 @@ where
             sec_slice,
             plan,
             sorted_i,
-            s.as(u16),
+            s.as(u32),
             is_flurry,
             r1.relocs.as_slice(),
         )!;

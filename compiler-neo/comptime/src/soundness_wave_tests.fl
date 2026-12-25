@@ -138,7 +138,7 @@ test wave15_issue_0172_ensures_checked_across_tiers_and_never_memoized {
     }
 
     -- Memoization MUST NOT cache a failed `ensures` call, and MUST still reject on retry.
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     var cache = ComptimeMemo.new();
     let deps = Vec<Observation>.new();
     let rev = Digest128.fast_hash_str("wave15.lie_pos");

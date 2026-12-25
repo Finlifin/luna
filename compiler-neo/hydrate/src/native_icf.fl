@@ -82,7 +82,7 @@ fn fold_native_functions(
             or builtin.math.bit_and(wire.flags, FLPROD_FLAG_HAS_DEBUG) != 0u32
             or builtin.math.bit_and(wire.flags, FLPROD_FLAG_HAS_TLS_CFFI) != 0u32;
         let ex = h.exports.get(0usize).unwrap();
-        return while ex.visibility == .extern_dynamic or ex.offset != 0u32 or ex.section_idx != 0u16;
+        return while ex.visibility == .extern_dynamic or ex.offset != 0u32 or ex.section_idx != 0u32;
         pinned.try_push(i == root.index())!;
     }
 
@@ -140,7 +140,7 @@ fn fold_native_functions(
                 let gid? = imports.get(index.as(usize)) else { return; }
                 let slot = graph.symtab.slot_ref(gid).unwrap();
                 let off = rel.offset.as(usize);
-                return while rel.section_idx != 0u16 or off < end
+                return while rel.section_idx != 0u32 or off < end
                     or (rel.kind != R_X86_64_PLT32 and rel.kind != R_X86_64_PC32 and rel.kind != R_X86_64_64);
                 let after_previous = off > end;
                 end = off + if rel.kind == R_X86_64_64 { 8usize } else { 4usize }

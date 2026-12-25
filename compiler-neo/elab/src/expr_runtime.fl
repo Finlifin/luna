@@ -1054,7 +1054,7 @@ test specialized_impl_forwards_global_and_hidden_pointer_carriers {
     let input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
     literals.prepare_literals(fc.ref, input);
     do {
-        var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+        var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
         infra_tests.register(input, pt.ref);
     }
     var builder = luna_fcu.ImplIndexBuilder.new();
@@ -1063,7 +1063,7 @@ test specialized_impl_forwards_global_and_hidden_pointer_carriers {
     }
     done.unwrap();
     fc.ref.impl_index.* = builder.freeze();
-    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
     var method: ?DeclId = null;
     for i in 0usize..input.range.len_usize() {
         let id = input.decl(i).unwrap();
@@ -1134,7 +1134,7 @@ test quote_param_specialization_instantiates_carrier_and_resolves_inline_identit
     input.builtin_root = file.module;
     literals.prepare_literals(fc.ref, input);
     do {
-        var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+        var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
         infra_tests.register(input, pt.ref);
     }
     var builder = luna_fcu.ImplIndexBuilder.new();
@@ -1143,7 +1143,7 @@ test quote_param_specialization_instantiates_carrier_and_resolves_inline_identit
     }
     done.unwrap();
     fc.ref.impl_index.* = builder.freeze();
-    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
     let names = ["abort_now", "inner", "outer"];
     for i in 0usize..names.len() {
         let id = infra_tests.find(fc.ref, input, names[i].*);
@@ -1229,10 +1229,10 @@ test lexical_quote_identity_is_independent_of_type_argument_carriers {
     let input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
     literals.prepare_literals(fc.ref, input);
     do {
-        var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+        var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
         infra_tests.register(input, pt.ref);
     }
-    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
     let id = infra_tests.find(fc.ref, input, "select");
     let published = freeze.elaborate_and_publish_body(pt.ref, input, id)# {
         luna_base.emit_diag(d) => std.panic.panic("body diag {}", d.code.number),

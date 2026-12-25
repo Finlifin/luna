@@ -117,9 +117,9 @@ fn build_single_sec_cgu(
     hdr.wire.region1_offset = FLPROD_PAGE_ALIGN;
     hdr.wire.region1_bytes = bytes.len().as(u64);
     hdr.wire.cgu_digest = digest;
-    hdr.wire.section_count = 1u16;
-    hdr.wire.export_count = 1u16;
-    hdr.wire.import_count = imports.len().as(u16);
+    hdr.wire.section_count = 1u32;
+    hdr.wire.export_count = 1u32;
+    hdr.wire.import_count = imports.len().as(u32);
     hdr.wire.bb_count = bb_layout.len().as(u32);
     hdr.wire.bb_edge_count = bb_edges.len().as(u32);
     hdr.ipra = ipra;
@@ -130,7 +130,7 @@ fn build_single_sec_cgu(
         .push(
             ExportedSymbol {
                 name: sym,
-                section_idx: 0u16,
+                section_idx: 0u32,
                 visibility: SymbolVisibility.global_export,
                 offset: 0u32,
                 size: bytes.len().as(u32),
@@ -187,7 +187,7 @@ test split_text_cold_section_links_with_pc32_relocs_and_path2_equals_path3 {
     let relocs =
         [
             CompactReloc {
-                section_idx: 0u16,
+                section_idx: 0u32,
                 kind: R_X86_64_PC32,
                 _pad0: 0u8,
                 offset: 2u32,
@@ -195,7 +195,7 @@ test split_text_cold_section_links_with_pc32_relocs_and_path2_equals_path3 {
                 addend: -4i32,
             },
             CompactReloc {
-                section_idx: 1u16,
+                section_idx: 1u32,
                 kind: R_X86_64_PC32,
                 _pad0: 0u8,
                 offset: 5u32,
@@ -247,8 +247,8 @@ test split_text_cold_section_links_with_pc32_relocs_and_path2_equals_path3 {
     hdr.wire.region1_offset = FLPROD_PAGE_ALIGN;
     hdr.wire.region1_bytes = (hot_bytes.len() + cold_bytes.len()).as(u64);
     hdr.wire.cgu_digest = d0;
-    hdr.wire.section_count = 2u16;
-    hdr.wire.export_count = 1u16;
+    hdr.wire.section_count = 2u32;
+    hdr.wire.export_count = 1u32;
     hdr.ipra = IpraFnSummary.empty();
     hdr.section_tocs.push(toc0);
     hdr.section_tocs.push(toc1);
@@ -259,7 +259,7 @@ test split_text_cold_section_links_with_pc32_relocs_and_path2_equals_path3 {
         .push(
             ExportedSymbol {
                 name: sym_start,
-                section_idx: 0u16,
+                section_idx: 0u32,
                 visibility: .global_export,
                 offset: 0u32,
                 size: hot_bytes.len().as(u32),
@@ -399,7 +399,7 @@ test ext_tsp_loop_weighted_clustering_groups_hot_call_chain_before_cold_setup {
     let bb_hot =
         [
             BbLayoutEntry {
-                section_idx: 0u16,
+                section_idx: 0u32,
                 flags: 0u16,
                 rel_offset: 0u32,
                 byte_len: 2u32,
@@ -409,7 +409,7 @@ test ext_tsp_loop_weighted_clustering_groups_hot_call_chain_before_cold_setup {
     let bb_setup =
         [
             BbLayoutEntry {
-                section_idx: 0u16,
+                section_idx: 0u32,
                 flags: 0u16,
                 rel_offset: 0u32,
                 byte_len: 32u32,
@@ -587,7 +587,7 @@ test ipra_end_to_end_elides_caller_save_restore_pair_and_guards_rt_primitives {
     let caller_relocs =
         [
             CompactReloc {
-                section_idx: 0u16,
+                section_idx: 0u32,
                 kind: R_X86_64_PLT32,
                 _pad0: 0u8,
                 offset: 10u32,
@@ -598,40 +598,40 @@ test ipra_end_to_end_elides_caller_save_restore_pair_and_guards_rt_primitives {
     let caller_patches =
         [
             PatchPointEntry {
-                section_idx: 0u16,
+                section_idx: 0u32,
                 reg_id: 8u8,
                 patch_kind: 0u8,
                 offset: 0u32,
                 byte_len: 4u16,
                 frame_delta_bytes: 8u16,
-                _pad0: 0u32,
+                _pad0: 0u16,
             },
             PatchPointEntry {
-                section_idx: 0u16,
+                section_idx: 0u32,
                 reg_id: 2u8,
                 patch_kind: 2u8,
                 offset: 4u32,
                 byte_len: 5u16,
                 frame_delta_bytes: 16u16,
-                _pad0: 0u32,
+                _pad0: 0u16,
             },
             PatchPointEntry {
-                section_idx: 0u16,
+                section_idx: 0u32,
                 reg_id: 8u8,
                 patch_kind: 0u8,
                 offset: 14u32,
                 byte_len: 4u16,
                 frame_delta_bytes: 0u16,
-                _pad0: 0u32,
+                _pad0: 0u16,
             },
             PatchPointEntry {
-                section_idx: 0u16,
+                section_idx: 0u32,
                 reg_id: 2u8,
                 patch_kind: 2u8,
                 offset: 18u32,
                 byte_len: 5u16,
                 frame_delta_bytes: 0u16,
-                _pad0: 0u32,
+                _pad0: 0u16,
             },
         ];
     var caller_ipra = IpraFnSummary.empty();
@@ -646,7 +646,7 @@ test ipra_end_to_end_elides_caller_save_restore_pair_and_guards_rt_primitives {
     let mid_relocs =
         [
             CompactReloc {
-                section_idx: 0u16,
+                section_idx: 0u32,
                 kind: R_X86_64_PLT32,
                 _pad0: 0u8,
                 offset: 1u32,

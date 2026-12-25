@@ -27,7 +27,7 @@ fn param(t: TypeRef) -> LocalMeta =
 test sealed_leaf_certificate_checks_stack_and_proves_totality {
     var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let decl = fc.ref.decls.add(.exported = true);
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     var overlay = ImplOverlay.new();
     var b = BodyIrBuilder.new(decl);
     let p = b.push_local(param(u32_ty())).unwrap();
@@ -54,7 +54,7 @@ test sealed_leaf_certificate_checks_stack_and_proves_totality {
 
 fn recursive(n: usize, impure: bool) -> !VerifyErr usize {
     var fc = Fcu.new(TargetSpec.host_x86_64_linux());
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     var overlay = ImplOverlay.new();
     var ids = Vec<DeclId>.new();
 
@@ -121,7 +121,7 @@ test pure_declaration_rejects_reads_from_mutable_storage {
     let sig = pool.intern(RawTermTag.function, 0u32, fn_words.as_slice());
     let pure_sig = pool.alloc_term(RawTermTag.pure_function, sig.raw_u32());
     std.panic.assert(fc.ref.decls.set_signature(decl, TypeId.from_term(pool, pure_sig).unwrap()));
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     var overlay = ImplOverlay.new();
     var b = BodyIrBuilder.new(decl);
     let param_idx = b.push_local(param(TypeRef.pure_core(ptr))).unwrap();
@@ -175,7 +175,7 @@ fn private_precondition(alias: bool) -> !VerifyErr void {
     let source = a.finish(call).unwrap();
     let bodies = [source.ref, target.ref];
     var overlay = ImplOverlay.new();
-    var pt = PerThread<fc>.new(0u8);
+    var pt = PerThread<fc>.new(0u16);
     let result = verify_group(pt.ref, bodies.as_slice(), overlay.ref)# {
         emit_diag(_) => std.panic.panic("isolated body has no file"),
     }
@@ -190,7 +190,7 @@ test private_summary_preserves_separation_even_for_empty_implementations {
 test capture_and_unknown_calls_revoke_backend_promises {
     var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let decl = fc.ref.decls.add();
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     var overlay = ImplOverlay.new();
     var b = BodyIrBuilder.new(decl);
     let p = b.push_local(param(TypeRef.pure_core(TermId.ty_ptr_u8))).unwrap();
@@ -320,7 +320,7 @@ test mounted_upstream_image_supports_verify_fn_unit_spec_and_trait_conformance {
 
     -- 1. Mounted deferred function calling another mounted function verifies cleanly
     --    without tripping local-only `fc.decls.metadata(caller)` in `published_scope`.
-    var pt = PerThread<fc>.new(0u8);
+    var pt = PerThread<fc>.new(0u16);
     var overlay = ImplOverlay.new();
     var b = BodyIrBuilder.new(deferred);
     let p = b.push_local(param(u32_ty())).unwrap();
@@ -375,7 +375,7 @@ test mounted_upstream_image_supports_verify_fn_unit_spec_and_trait_conformance {
 test private_waves_separate_dependencies_and_preserve_certificate_order {
     -- Two independent chains in caller-first order and a recursive pair.
     var fc = Fcu.new(TargetSpec.host_x86_64_linux());
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     var overlay = ImplOverlay.new();
     let targets: Array<?usize, 6usize> = [1usize, null, 3usize, null, 5usize, 4usize];
     var ids = Vec<DeclId>.new();
@@ -474,7 +474,7 @@ test specialized_trait_view_tracks_the_selected_field_of_the_actual_parameter {
     var declared = expected;
     declared.projection = target;
     sig.returns.push(declared);
-    var pt = PerThread<f>.new(0u8);
+    var pt = PerThread<f>.new(0u16);
     var overlay = ImplOverlay.new();
     pipeline.specialize_return_views(pt.ref, body.ref, overlay.ref, sig.ref).unwrap();
     let allowed = field.rebase(expected, site).unwrap();

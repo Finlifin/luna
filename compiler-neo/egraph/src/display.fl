@@ -23,12 +23,17 @@ pub struct EGraphDisplay {
     pub strings: *StringPool,
 }
 
-fn write_slot_map_sexpr(output: *W, smap: SmallSlotMap) -> !W.Err void where W :- ByteWriter {
+fn write_slot_map_sexpr(
+    eg: *SlottedEGraph,
+    output: *W,
+    smap: SmallSlotMap,
+) -> !W.Err void where W :- ByteWriter {
     output.write_str("(slots")!;
     for i in 0usize..smap.len_usize() {
         output.write_str(" ")!;
         output.write_byte(36u8)!;
-        let s = std.fmt.format("s{}", smap.slots[i].*);
+        let slot_val = eg.slot_at(smap, i).unwrap_or(0u16);
+        let s = std.fmt.format("s{}", slot_val);
         output.write_str(s.as_str())!;
     }
     output.write_str(")")
@@ -68,7 +73,7 @@ pub fn write_slotted_egraph_sexpr(
                     crow.ref_node.index(),
                 );
         output.write_str(c_head.as_str())!;
-        write_slot_map_sexpr(output, crow.canonical_slots)!;
+        write_slot_map_sexpr(eg, output, crow.canonical_slots)!;
 
         var cur = crow.node_head;
         var guard: usize = 0usize;

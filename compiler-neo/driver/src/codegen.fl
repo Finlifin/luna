@@ -234,8 +234,7 @@ fn specialize(
         sources.ensure_hydrated(fc, id, .actuals = actuals, .receiver = recv_ty, .iface = recv_iface)!;
         record_hydrated(proofs, id, actuals, recv_ty, recv_iface);
     }
-    var pt = luna_fcu.PerThread<fc>.new(0u8);
-
+    var pt = luna_fcu.PerThread<fc>.new(0u16);
     -- A freshly elaborated body owns its hidden carrier locals. Reuse
     -- their physical order for discovery and lowering, without adding
     -- another copy of the same prefix in IIR.

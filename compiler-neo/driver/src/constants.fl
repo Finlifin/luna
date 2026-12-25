@@ -59,7 +59,7 @@ fn cycle(fc: *Fcu, stack: *Vec<Work>, id: DeclId, at: DiagSpan) {
 
 fn initializers(fc: *Fcu, inputs: Slice<UnitInput>, fuel: u64, .dirty: ?Slice<bool> = null) -> !DriverErr void {
     let base = fc.decls.first_local().as(usize);
-    var pt = PerThread<fc>.new(0u8);
+    var pt = PerThread<fc>.new(0u16);
     var state = Vec<InitState>.new();
     var failed = false;
     var files = Vec<usize>.new();

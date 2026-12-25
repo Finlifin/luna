@@ -18,6 +18,7 @@ pub use flimg.{
 pub use slot.{
     InFlightGuard,
     MAX_SLOT_EPOCH,
+    MAX_WORKERS,
     QueryErr,
     SLOT_EPOCH_HIGH_WATER,
     UnitResult,

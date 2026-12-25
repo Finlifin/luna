@@ -50,7 +50,7 @@ use symtab.{GlobalSymbolTable, RANK_UNDEF, RANK_WEAK}
 pub struct PlacedSection {
     pub global_sec_id: GlobalSecId,
     pub cgu_idx: usize,
-    pub local_sec_idx: u16,
+    pub local_sec_idx: u32,
     pub kind: SectionKind,
     pub alive: bool,
     pub leader_sec: GlobalSecId,
@@ -404,7 +404,7 @@ fn group_ipra_patches_by_cgu(
         sum += cnt;
     }
 
-    let zero_patch = AppliedIpraPatch { cgu_idx: 0usize, section_idx: 0u16, offset: 0u32, byte_len: 0u16 }
+    let zero_patch = AppliedIpraPatch { cgu_idx: 0usize, section_idx: 0u32, offset: 0u32, byte_len: 0u16 }
     var grouped = Vec<AppliedIpraPatch>.try_with_capacity(total_valid)!;
     for _ in 0usize..total_valid {
         grouped.try_push(zero_patch)!;
@@ -522,7 +522,7 @@ pub fn layout_collected_link_graph(
                     PlacedSection {
                         global_sec_id: GlobalSecId.from_index(gidx).unwrap(),
                         cgu_idx: cgu_i,
-                        local_sec_idx: s.as(u16),
+                        local_sec_idx: s.as(u32),
                         kind: toc.kind,
                         alive: alive,
                         leader_sec: icf_leaders.get(gidx).unwrap(),

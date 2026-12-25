@@ -1266,7 +1266,7 @@ impl PatchTargets {
                     let pos = r.offset.as(usize);
                     -- CALL rel32 using R_X86_64_PC32 or R_X86_64_PLT32.
                     -- Require complete, non-overlapping operands.
-                    return null while r.section_idx != 0u16 or r.addend != -4i32
+                    return null while r.section_idx != 0u32 or r.addend != -4i32
                         or (r.kind != 2u8 and r.kind != 4u8) or pos <= end
                         or pos + 4usize > text.bytes.len() or text.bytes.get(pos - 1usize) != 0xe8u8;
                     let .imported { index } = r.target else { return null; }
@@ -2081,7 +2081,7 @@ fn surgical_elaborate_leaf_subset(
 
         let target_input = inputs[target_file_idx].*;
         let target_mod = target_input.hir.module.*.index();
-        var pt = PerThread<fc>.new(0u8);
+        var pt = PerThread<fc>.new(0u16);
         var checks = luna_verify.CallbackChecks.new();
         var exits = Vec<jobs.Pending>.new();
         var had_private = false;

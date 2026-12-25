@@ -73,7 +73,7 @@ test concrete_impl_is_visible_through_assumed_type_equalities {
                 ),
         );
     unit.ref.impl_index.* = index.freeze();
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var overlay = ImplOverlay.new();
     var inf = InferenceArena.new();
     var ptc = PtcSolver.new();
@@ -150,7 +150,7 @@ test pending_match_respects_rigid_sibling_equality {
                 ),
         );
     unit.ref.impl_index.* = index.freeze();
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var overlay = ImplOverlay.new();
     var inf = InferenceArena.new();
     var ptc = PtcSolver.new();
@@ -201,7 +201,7 @@ test sibling_runtime_holes_do_not_pollute_ptc_comparisons {
                 ),
         );
     unit.ref.impl_index.* = index.freeze();
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var overlay = ImplOverlay.new();
     var inf = InferenceArena.new();
     var ptc = PtcSolver.new();
@@ -241,7 +241,7 @@ test protocol_entry_points_share_the_callers_proof_scope {
     var unit = Fcu.new(TargetSpec.host_x86_64_linux());
     let p = unit.ref.pool;
     let rigid = p.alloc_term(RawTermTag.rigid_type, 3u32);
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var overlay = ImplOverlay.new();
     var inf = InferenceArena.new();
     var ptc = PtcSolver.new();
@@ -329,7 +329,7 @@ test resource_classification_preserves_opaque_and_captured_obligations {
     let joined = p.intern(RawTermTag.val_list_concat, 0u32, parts.as_slice());
     let args = [joined];
     let tuple = p.application(RawTermTag.normal_form_type, product, args.as_slice());
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var overlay = ImplOverlay.new();
     var inf = InferenceArena.new();
     var ptc = PtcSolver.new();
@@ -375,7 +375,7 @@ test inherent_heads_match_structurally_and_rollback_rejected_requirements {
     }
     std.panic.assert(index.add_for(p, row));
     unit.ref.impl_index.* = index.freeze();
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var world = ImplOverlay.new();
     var inf = InferenceArena.new();
     var ptc = PtcSolver.new();
@@ -437,7 +437,7 @@ test rigid_resource_queries_preserve_pending_equality_and_avoid_unrelated_constr
             );
     }
     unit.ref.impl_index.* = index.freeze();
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var overlay = ImplOverlay.new();
     var inf = InferenceArena.new();
     var ptc = PtcSolver.new();
@@ -536,7 +536,7 @@ test parameterized_specialization_defers_rigid_associated_projection {
                 ),
         );
     unit.ref.impl_index.* = index.freeze();
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var overlay = ImplOverlay.new();
     var inf = InferenceArena.new();
     var ptc = PtcSolver.new();
@@ -683,7 +683,7 @@ test parameterized_specialization_defers_rigid_associated_projection {
                 ),
         );
     unit2.ref.impl_index.* = index2.freeze();
-    var pt2 = PerThread<unit2.ref>.new(0u8);
+    var pt2 = PerThread<unit2.ref>.new(0u16);
     var ov2 = ImplOverlay.new();
     var inf2 = InferenceArena.new();
     var ptc2 = PtcSolver.new();

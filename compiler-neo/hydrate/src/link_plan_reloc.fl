@@ -121,7 +121,7 @@ pub fn relocate_section_slice_in_place(
     sec_buf: Slice<u8>,
     plan: *GlobalLinkPlan,
     cgu_idx: usize,
-    local_sec_idx: u16,
+    local_sec_idx: u32,
     is_flurry_cgu: bool,
     relocs: Slice<CompactReloc>,
 ) -> !HydrateErr void
@@ -267,7 +267,7 @@ where
         let sec_slice? = out_image.slice(dst_off, dst_end) else {
             return error HydrateErr.RelocationOverflow;
         }
-        relocate_section_slice_in_place(sec_slice, plan, cgu_idx, s.as(u16), is_flurry_cgu, relocs)!;
+        relocate_section_slice_in_place(sec_slice, plan, cgu_idx, s.as(u32), is_flurry_cgu, relocs)!;
     }
 
     for r_i in 0usize..relocs.len() {

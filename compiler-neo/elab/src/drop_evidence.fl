@@ -173,7 +173,7 @@ fn frozen_drop_count(code: str, .total: ?usize = null) -> usize {
     input.builtin_root = hir.module;
     var builder = luna_fcu.ImplIndexBuilder.new();
     do {
-        var pt = PerThread<fc.ref>.new(0u8);
+        var pt = PerThread<fc.ref>.new(0u16);
         infra_tests.register(input, pt.ref);
         let done = infra_impls.collect_impls(fc.ref, input, builder.ref)# {
             emit_diag(_) => std.panic.panic("impl registration"),
@@ -182,7 +182,7 @@ fn frozen_drop_count(code: str, .total: ?usize = null) -> usize {
     }
     fc.ref.impl_index.* = builder.freeze();
     let id = infra_tests.find(fc.ref, input, "run");
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     let result = freeze.elaborate_fn_body(pt.ref, input, id)# {
         emit_diag(_) => std.panic.panic("freeze"),
     }

@@ -1049,7 +1049,7 @@ test quote_carrying_associated_type_family_specializes_verified_instance {
     let context = input.UnitInput.new(file.ref, range).unwrap();
     literals.prepare_literals(fc.ref, context);
     do {
-        var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+        var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
         infra_tests.register(context, pt.ref);
     }
 
@@ -1060,7 +1060,7 @@ test quote_carrying_associated_type_family_specializes_verified_instance {
     collected.unwrap();
     fc.ref.impl_index.* = builder.freeze();
 
-    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
     let payload_fn_id = infra_tests.find(fc.ref, context, "node_payload_ty");
     let add_payload_id = infra_tests.find(fc.ref, context, "AddPayload");
     let call_lit_id = infra_tests.find(fc.ref, context, "call_lit");

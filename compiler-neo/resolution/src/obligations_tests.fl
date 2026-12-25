@@ -91,7 +91,7 @@ test unresolved_requirements_preserve_the_reason_over_a_blanket {
                 ),
         );
     unit.ref.impl_index.* = index.freeze();
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var overlay = ImplOverlay.new();
     var inf = InferenceArena.new();
     var ptc = PtcSolver.new();
@@ -173,7 +173,7 @@ test trait_arguments_rank_specializations_and_survive_projection {
                 ),
         );
     unit.ref.impl_index.* = index.freeze();
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var overlay = ImplOverlay.new();
     var inf = InferenceArena.new();
     var ptc = PtcSolver.new();
@@ -248,7 +248,7 @@ test trait_arguments_contribute_runtime_delivery_classes {
                 ),
         );
     unit.ref.impl_index.* = index.freeze();
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var overlay = ImplOverlay.new();
     var inf = InferenceArena.new();
     var ptc = PtcSolver.new();
@@ -361,7 +361,7 @@ test separately_declared_comptime_track_competes_at_the_same_precision {
                 ),
         );
     unit.ref.impl_index.* = index.freeze();
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var overlay = ImplOverlay.new();
     var inf = InferenceArena.new();
     var ptc = PtcSolver.new();
@@ -451,7 +451,7 @@ test later_obligations_share_the_budget_spent_on_earlier_proofs {
                 ),
         );
     unit.ref.impl_index.* = index.freeze();
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var overlay = ImplOverlay.new();
     var inf = InferenceArena.new();
     var ptc = PtcSolver.new();
@@ -502,7 +502,7 @@ test an_unproved_guard_grants_no_resource_permissions_or_cleanup_exemption {
     }
     std.panic.assert(index.add_for(p, rule));
     unit.ref.impl_index.* = index.freeze();
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var inf = InferenceArena.new();
     var ptc = PtcSolver.new();
     let kinds = [protocols.ResourceKind.copy, .clone, .send, .sync, .drop];
@@ -547,7 +547,7 @@ test nested_resource_obligations_check_the_owner_without_proving_reach_in_ptc {
     let concrete = ImplEntry { impl_decl: id(58u32), trait_decl: iface, subject: ptr, phase: .runtime }
     std.panic.assert(index.add_for(p, concrete));
     unit.ref.impl_index.* = index.freeze();
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var inf = InferenceArena.new();
     var ptc = PtcSolver.new();
     var scope = ImplOverlay.new();
@@ -606,7 +606,7 @@ test conditional_capabilities_require_proofs_for_both_qualifier_cases {
             std.panic.assert(index.add_for(p, rule));
         }
         unit.ref.impl_index.* = index.freeze();
-        var pt = PerThread<unit.ref>.new(0u8);
+        var pt = PerThread<unit.ref>.new(0u16);
         let selected =
             select_trait_impl(
                 pt.ref,
@@ -725,7 +725,7 @@ test blanket_integer_copy_clone_classifies_generic_associated_optional_and_sized
         );
     unit.ref.impl_index.* = index.freeze();
 
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var scope = ImplOverlay.new();
     scope.ref.register(.resource(.copy), copy_trait);
     scope.ref.register(.resource(.clone), clone_trait);
@@ -856,7 +856,7 @@ test comptime_clone_for_integer_never_shadows_runtime_integer_clone_blanket {
         );
     unit.ref.impl_index.* = index.freeze();
 
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var scope = ImplOverlay.new();
     scope.ref.register(.resource(.copy), copy_trait);
     scope.ref.register(.resource(.clone), clone_trait);
@@ -1023,7 +1023,7 @@ test error_qualified_fn_pointer_classifies_copy_and_clone_without_allowing_clone
         );
     unit.ref.impl_index.* = index.freeze();
 
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var scope = ImplOverlay.new();
     scope.ref.register(.resource(.copy), copy_trait);
     scope.ref.register(.resource(.clone), clone_trait);

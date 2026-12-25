@@ -243,7 +243,7 @@ test wave1_loop_break_bypassing_linear_consumption_rejected_e7409 {
     var ov = ImplOverlay.new();
     ov.register(.resource(.linear), lin_iface);
     ov.push_local_impl(local_impl_entry(tok_t, lin_iface));
-    var pt = PerThread<fc>.new(0u8);
+    var pt = PerThread<fc>.new(0u16);
 
     var b = BodyIrBuilder.new(fc.decls.add());
     let lbl = b.push_local(local_meta(ty(TermId.ty_unit))).unwrap();
@@ -365,7 +365,7 @@ test wave5_mutual_recursion_denies_p5_terminates_and_bounded_stack {
     let cb = bb.call(fa, Slice<ExprId>.empty(), u32_t).unwrap();
     let body_b = bb.finish(cb).unwrap();
 
-    var pt = PerThread<fc>.new(0u8);
+    var pt = PerThread<fc>.new(0u16);
     var ov = ImplOverlay.new();
     let group = [body_a.ref, body_b.ref];
     let outputs =
@@ -440,7 +440,7 @@ test wave6_error_wildcard_discarding_linear_rejected_e7409 {
     var ov = ImplOverlay.new();
     ov.register(.resource(.linear), lin_iface);
     ov.push_local_impl(local_impl_entry(tok_t, lin_iface));
-    var pt = PerThread<fc>.new(0u8);
+    var pt = PerThread<fc>.new(0u16);
 
     -- Matching `error _` on `!Tok u32` discards the Linear `Tok` error payload -> UnconsumedLinear.
     var b = BodyIrBuilder.new(fc.decls.add());
@@ -521,7 +521,7 @@ test wave7_impure_indirect_hof_invalidates_views_and_revokes_param_attrs {
     let root = b.block(pre_f.as_slice(), b.push_expr(RawOp.lit_u64, 0u64, u32_t), u32_t).unwrap();
     let body = b.finish(root).unwrap();
 
-    var pt = PerThread<fc>.new(0u8);
+    var pt = PerThread<fc>.new(0u16);
     var ov = ImplOverlay.new();
     let out =
         verify_fn_unit(pt.ref, hof, body.ref, ov.ref)# {
@@ -597,7 +597,7 @@ test wave9_interprocedural_nocapture_propagation_and_ptr_addr {
     let usize_t = ty(TermId.ty_usize);
     let ptr_u8 = ptr_of(fc, TermId.ty_u8);
     let ptr_u32 = ptr_of(fc, TermId.ty_u32);
-    var pt = PerThread<fc>.new(0u8);
+    var pt = PerThread<fc>.new(0u16);
     var ov = ImplOverlay.new();
 
     -- 1. `fn addr_of(p: *u8) -> usize { mem_ptr_addr(p) }` captures `p` (`bit 2 | bit 3`),
@@ -751,7 +751,7 @@ test wave10_generic_wrapper_linear_detection_and_dyncall_no_trap {
     var ov = ImplOverlay.new();
     ov.register(.resource(.linear), lin_iface);
     ov.push_local_impl(local_impl_entry(tok_t, lin_iface));
-    var pt = PerThread<fc>.new(0u8);
+    var pt = PerThread<fc>.new(0u16);
 
     -- Discarding `Wrap` containing a `Linear` field MUST be rejected with UnconsumedLinear.
     var b = BodyIrBuilder.new(fc.decls.add());
@@ -820,7 +820,7 @@ test wave13_no_false_readonly_writeonly_on_captured_and_effect_ptrs {
     let fc = unit.ref;
     let u32_t = ty(TermId.ty_u32);
     let ptr_t = ptr_of(fc, TermId.ty_u32);
-    var pt = PerThread<fc>.new(0u8);
+    var pt = PerThread<fc>.new(0u16);
     var ov = ImplOverlay.new();
     let copy_iface = fc.decls.add();
     let clone_iface = fc.decls.add();
@@ -1145,7 +1145,7 @@ test wave18_dr0016_static_purity_mutable_nominal_vs_immutable_and_const {
     let fc = unit.ref;
     let i32_t = ty(TermId.ty_i32);
     let ptr_i32 = ptr_of(fc, TermId.ty_i32);
-    var pt = PerThread<fc>.new(0u8);
+    var pt = PerThread<fc>.new(0u16);
     var ov = ImplOverlay.new();
 
     -- 1. `static var G: i32 = 10` (mutable static)
@@ -1420,7 +1420,7 @@ test wave4_variant_renewal_accepts_disjoint_arm_paths_while_disjoint_rejects_der
 test continuation_intrinsics_enforce_effects_escape_and_read_only_metadata {
     var unit = Fcu.new(TargetSpec.host_x86_64_linux());
     let fc = unit.ref;
-    var pt = PerThread<fc>.new(0u8);
+    var pt = PerThread<fc>.new(0u16);
     var ov = ImplOverlay.new();
     let cont_decl = fc.decls.add();
     let ptr_cont = ptr_of(fc, TermId.ty_continuation);
@@ -2886,7 +2886,7 @@ test wave17_default_trait_method_read_only_delegation_and_negative_control {
                 ),
         );
     fc.impl_index.* = idx.freeze();
-    var pt = PerThread<fc>.new(0u8);
+    var pt = PerThread<fc>.new(0u16);
 
     -- Cases: 0 = `Array<u32, 8>` (PASS), 1 = `Array<MutElem, 8>` (FAIL),
     -- 2 = `Array<NarrowMut, 8>` (FAIL despite narrowed `pure fn eq`),
@@ -3180,7 +3180,7 @@ test wave18_parameterized_trait_eq_read_only_and_adversarial_controls {
                 ),
         );
     fc.impl_index.* = idx.freeze();
-    var pt = PerThread<fc>.new(0u8);
+    var pt = PerThread<fc>.new(0u16);
 
     -- Modes 0..4 PASS: Array<u8,4>.eq, Array<u8,4>.ne, Array<Array<u8,4>,2>.eq, Pair<u8,Tag>.eq.
     -- Modes 4..8 FAIL: Array<BadMut,4>.eq, Array<BadMut,4>.ne, Array<Array<BadMut,4>,2>.eq, OrBad<u8>.eq.
@@ -3277,7 +3277,7 @@ test wave18_parameterized_trait_eq_read_only_and_adversarial_controls {
 test wave18_manually_drop_intrinsics_are_pure_value_transfers_preserving_origins {
     var unit = Fcu.new(TargetSpec.host_x86_64_linux());
     let fc = unit.ref;
-    var pt = PerThread<fc>.new(0u8);
+    var pt = PerThread<fc>.new(0u16);
     let ov = ImplOverlay.new();
     let fam = fc.decls.add();
     let ptr_u8 = ty(TermId.ty_ptr_u8);
@@ -3747,7 +3747,7 @@ test wave18_discriminant_only_match_and_tag_eq_borrow_noncopy_locals_soundly {
     let enum_t = ty(fc.pool.alloc_term(RawTermTag.nominal_nullary, enum_decl.raw_u32()));
     let unit_t = ty(TermId.ty_unit);
     let domains = [VariantDomain { decl: enum_decl, tag_count: 2u32 }];
-    var pt = PerThread<fc>.new(0u8);
+    var pt = PerThread<fc>.new(0u16);
     let affine_ov = ImplOverlay.new();
 
     -- 1. Positive control (`writer.fl:35`): non-Copy fieldless enum matched in a loop without bindings.
@@ -3903,7 +3903,7 @@ test wave18_temporary_deref_return_path_unwraps_origins_without_escaping_stack {
     var unit = Fcu.new(TargetSpec.host_x86_64_linux());
     let fc = unit.ref;
     let pool = fc.pool;
-    var pt = PerThread<fc>.new(0u8);
+    var pt = PerThread<fc>.new(0u16);
     let ov = ImplOverlay.new();
 
     let box_decl = fc.decls.add();
@@ -4134,7 +4134,7 @@ test wave19_cross_package_interface_reads_sealed_private_certificate_without_esc
     var unit = Fcu.new(TargetSpec.host_x86_64_linux());
     let fc = unit.ref;
     let pool = fc.pool;
-    var pt = luna_fcu.PerThread<fc>.new(0u8);
+    var pt = luna_fcu.PerThread<fc>.new(0u16);
     var ov = luna_resolution.ImplOverlay.new();
 
     let ptr_usize = ptr_of(fc, TermId.ty_usize);
@@ -4321,7 +4321,7 @@ test wave21a_rc1_package_private_scope_and_scc_group {
     var unit = Fcu.new(TargetSpec.host_x86_64_linux());
     let fc = unit.ref;
     let pool = fc.pool;
-    var pt = PerThread<fc>.new(0u8);
+    var pt = PerThread<fc>.new(0u16);
     let ov = ImplOverlay.new();
 
     let pkg0 = luna_base.PackageId.new(0u16).unwrap();
@@ -6461,7 +6461,7 @@ test wave24_private_callee_empty_view_discharge_and_stateful_rejection {
                 ),
         );
     fc.impl_index.* = idx_builder.freeze();
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
 
     let fn_void_sig = make_fn_sig_exact(fc, Slice<TermId>.empty(), TermId.ty_void);
 
@@ -6787,7 +6787,7 @@ test wave25e_owning_trait_post_order_hir_source_and_empty_view_discharge {
                 ),
         );
     fc.impl_index.* = idx_builder.freeze();
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
 
     let fn_void_sig = make_fn_sig_exact(fc, Slice<TermId>.empty(), TermId.ty_void);
     let priv_impl = fc.decls.add(.module = 0u32, .exported = false);
@@ -6980,7 +6980,7 @@ test wave25e_specialized_global_env_param_discharges_declared_separation_only {
     sep_fact.encode(enc_sep.ref);
     std.panic.assert(fc.decls.set_contract(callee, enc_sep.as_slice()));
 
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var ov = ImplOverlay.new();
 
     -- 1. Positive (`Reader.read_to_end` shape): caller declares `requires separated(a, target)`
@@ -7308,7 +7308,7 @@ test wave26i_impl_method_inherits_explicit_trait_outcomes_and_enforces_bounds {
         );
     fc.impl_index.* = idx.freeze();
 
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var ov = ImplOverlay.new();
 
     -- Case 1 (Positive): `method_good` omits `outcomes`, kills `p0` -> inherits `req_view` outcomes -> PASS.
@@ -7408,7 +7408,7 @@ test wave28a_direct_effect_allows_empty_outcomes_while_capturing_async_and_pure_
     let async_sig = make_fn_sig_exact(fc, Slice<TermId>.empty(), async_ret);
     let pure_direct_sig = pool.alloc_term(RawTermTag.pure_function, direct_sig.raw_u32());
 
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
 
     -- Case 1 (Positive): Direct (`abi == 0`) effect + `outcomes empty_effect()` PASSES,
     -- certifying P0, `no_sync`, `no_free`, `not has_non_direct_effect`, `not terminates`,
@@ -8127,7 +8127,7 @@ test wave30a_mounted_flimg_effect_views_and_forwarded_views_prune_stateless_glob
     let rt_stateless = pool.alloc_term(RawTermTag.runtime_global, global_stateless.raw_u32());
     let rt_stateful = pool.alloc_term(RawTermTag.runtime_global, global_stateful.raw_u32());
 
-    var pt = PerThread<fc>.new(0u8);
+    var pt = PerThread<fc>.new(0u16);
     var ov = ImplOverlay.new();
 
     -- Positive: calling mounted `pub_push` with immutable `GLOBAL_STATELESS` discharges `write(GLOBAL)`.
@@ -9039,7 +9039,7 @@ test wave31a_implicit_drop_empty_view_and_mounted_spec_meta {
     let rt_stateless = pool.alloc_term(RawTermTag.runtime_global, global_stateless.raw_u32());
     let rt_stateful = pool.alloc_term(RawTermTag.runtime_global, global_stateful.raw_u32());
 
-    var pt = PerThread<fc>.new(0u8);
+    var pt = PerThread<fc>.new(0u16);
     var ov = ImplOverlay.new();
 
     for mode in 0u32..2u32 {
@@ -9126,7 +9126,7 @@ test wave31a_scoped_direct_effect_linear_barrier_and_negatives {
                 phase: .runtime_phase,
             },
         );
-    var pt = PerThread<fc>.new(0u8);
+    var pt = PerThread<fc>.new(0u16);
 
     -- Mode 0 (Positive): outer `Linear` param live across a DIRECT (`abi == 0`) `effect_handle`
     --   catching `emit_op`, consumed cleanly after the `effect_handle` -> PASS.
@@ -9527,7 +9527,7 @@ test wave32a_scalar_flow_comptime_value_and_closure_quote_env_borrow {
     let ptr_fcu = ty(pool.alloc_term(RawTermTag.pointer, fcu_ty.core.raw_u32()));
     let fn_ty = ty(make_fn_sig_exact(fc, Slice<TermId>.empty(), TermId.ty_void));
     let callee_decl = fc.decls.add();
-    var pt = PerThread<fc>.new(0u8);
+    var pt = PerThread<fc>.new(0u16);
     var ov = ImplOverlay.new();
 
     for init_outer in [true, false] {
@@ -11055,7 +11055,7 @@ test wave35a_select_empty_views_falls_back_to_trait_requirement {
     let fn_stateless_ty = fc.signature(stateless_alloc).unwrap().unwrap().term();
     let fn_stateful_ty = fc.signature(stateful_alloc).unwrap().unwrap().term();
 
-    var pt = PerThread<fc>.new(0u8);
+    var pt = PerThread<fc>.new(0u16);
     var ov = ImplOverlay.new();
 
     -- mode 0: mounted `SysAlloc.allocate(GLOBAL_STATELESS)` discharges via requirement `effect_views`.

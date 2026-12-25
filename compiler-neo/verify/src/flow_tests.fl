@@ -43,7 +43,7 @@ test linear_crosses_only_preinstalled_effect_slots {
     var ov = ImplOverlay.new();
     ov.register(.resource(.linear), iface);
     ov.push_local_impl(local_impl(token, iface));
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     for abi in 0u32..4u32 {
         var b = BodyIrBuilder.new(id(1u32));
         let slot = b.push_local(param(token)).unwrap();
@@ -72,7 +72,7 @@ test partial_move_keeps_other_fields_and_checks_whole_reads {
     let pair = typed(unit.ref.pool.alloc_term(RawTermTag.nominal_nullary, outer.raw_u32()));
     let fields = [token.core, token.core];
     std.panic.assert(unit.ref.decls.set_fields(outer, fields.as_slice()));
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var ov = ImplOverlay.new();
     for j in 0u32..3u32 {
         var b = BodyIrBuilder.new(id(4u32));
@@ -109,7 +109,7 @@ test destructor_precedes_fields_and_requires_frozen_witness {
     let pair = typed(unit.ref.pool.alloc_term(RawTermTag.nominal_nullary, outer.raw_u32()));
     let fields = [token.core, token.core];
     std.panic.assert(unit.ref.decls.set_fields(outer, fields.as_slice()));
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     let iface = id(4u32);
     var ov = ImplOverlay.new();
     ov.register(.resource(.drop), iface);
@@ -158,7 +158,7 @@ test call_actual_retains_ownership_until_all_arguments_are_ready {
     var unit = Fcu.new(TargetSpec.host_x86_64_linux());
     let inner = unit.ref.decls.add();
     let token = typed(unit.ref.pool.alloc_term(RawTermTag.nominal_nullary, inner.raw_u32()));
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     let iface = id(4u32);
     let num = typed(TermId.ty_i32);
     let formal = [num.core.raw_u32(), 2u32, token.core.raw_u32(), num.core.raw_u32()];
@@ -199,7 +199,7 @@ test dropped_return_and_path_sensitive_cleanup_do_not_double_destroy {
     var unit = Fcu.new(TargetSpec.host_x86_64_linux());
     let inner = unit.ref.decls.add();
     let token = typed(unit.ref.pool.alloc_term(RawTermTag.nominal_nullary, inner.raw_u32()));
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     let iface = id(4u32);
     var ov = ImplOverlay.new();
     ov.register(.resource(.drop), iface);
@@ -242,7 +242,7 @@ test implicit_capture_transfers_outer_owner_and_checks_the_lambda_body {
     let context = unit.ref.pool.intern(RawTermTag.closure_context_value, 0u32, fields.as_slice());
     let parts = [context.raw_u32(), func.raw_u32()];
     let ty = typed(unit.ref.pool.intern(RawTermTag.contextual_closure, 0u32, parts.as_slice()));
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var ov = ImplOverlay.new();
     for case_id in 0u32..4u32 {
         var b = BodyIrBuilder.new(id(1u32));
@@ -291,7 +291,7 @@ test implicit_capture_transfers_outer_owner_and_checks_the_lambda_body {
 
 test closure_parameters_and_nested_arithmetic_have_independent_entries {
     var unit = Fcu.new(TargetSpec.host_x86_64_linux());
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var ov = ImplOverlay.new();
     let token = typed(unit.ref.pool.try_bound(0u32, 0u32, 0u32).unwrap());
     let ty = typed(TermId.ty_u8);
@@ -321,7 +321,7 @@ test guard_failure_transfers_to_the_second_arms_distinct_binding {
     var unit = Fcu.new(TargetSpec.host_x86_64_linux());
     let inner = unit.ref.decls.add();
     let token = typed(unit.ref.pool.alloc_term(RawTermTag.nominal_nullary, inner.raw_u32()));
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var ov = ImplOverlay.new();
     ov.register(.resource(.linear), id(5u32));
     ov.push_local_impl(local_impl(token, id(5u32)));
@@ -362,7 +362,7 @@ test repeated_observation_retains_noncopy_captures_for_reverse_cleanup {
     let context = unit.ref.pool.intern(RawTermTag.closure_context_value, 0u32, fields.as_slice());
     let parts = [context.raw_u32(), func.raw_u32()];
     let ty = typed(unit.ref.pool.intern(RawTermTag.contextual_closure, 0u32, parts.as_slice()));
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     let iface = id(4u32);
     var ov = ImplOverlay.new();
     ov.register(.resource(.drop), iface);
@@ -411,7 +411,7 @@ test repeated_observation_retains_noncopy_captures_for_reverse_cleanup {
 test direct_handler_cannot_reissue_an_affine_parameter {
     var unit = Fcu.new(TargetSpec.host_x86_64_linux());
     let token = typed(unit.ref.pool.try_bound(0u32, 0u32, 0u32).unwrap());
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var ov = ImplOverlay.new();
     let nothing = typed(TermId.ty_void);
     for abi in 0u32..2u32 {
@@ -452,7 +452,7 @@ test direct_handler_cannot_reissue_an_affine_parameter {
 test loop_backedge_cannot_reissue_an_affine_parameter {
     var unit = Fcu.new(TargetSpec.host_x86_64_linux());
     let token = typed(unit.ref.pool.try_bound(0u32, 0u32, 0u32).unwrap());
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var ov = ImplOverlay.new();
     var b = BodyIrBuilder.new(id(1u32));
     let slot = b.push_local(param(token)).unwrap();
@@ -479,7 +479,7 @@ test indirect_effect_row_must_guarantee_normal_return_for_linear_state {
     let qualified = typed(unit.ref.pool.intern(RawTermTag.effect_qualified, 0u32, row.as_slice()));
     let sig = [qualified.core.raw_u32(), 0u32];
     let callback = typed(unit.ref.pool.intern(RawTermTag.function, 0u32, sig.as_slice()));
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var ov = ImplOverlay.new();
     ov.register(.resource(.linear), id(5u32));
     ov.push_local_impl(local_impl(token, id(5u32)));
@@ -510,7 +510,7 @@ test inherited_linear_responsibility_ends_when_its_field_is_transferred {
     let token = typed(unit.ref.pool.alloc_term(RawTermTag.nominal_nullary, item.raw_u32()));
     let wrapped = typed(unit.ref.pool.alloc_term(RawTermTag.nominal_nullary, owner.raw_u32()));
     std.panic.assert(unit.ref.decls.set_fields(owner, [token.core].as_slice()));
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var ov = ImplOverlay.new();
     let iface = id(4u32);
     ov.register(.resource(.linear), iface);
@@ -546,7 +546,7 @@ test partial_move_depends_on_the_destructor_receiver_footprint {
     let token = typed(fc.pool.alloc_term(RawTermTag.nominal_nullary, item.raw_u32()));
     let wrapped = typed(fc.pool.alloc_term(RawTermTag.nominal_nullary, owner.raw_u32()));
     std.panic.assert(fc.decls.set_fields(owner, [token.core, token.core].as_slice()));
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var ov = ImplOverlay.new();
     ov.register(.resource(.drop), iface);
     ov.push_local_impl(local_impl(wrapped, iface));
@@ -601,7 +601,7 @@ test nested_enum_array_payloads_drop_in_reverse_order {
         .panic
         .assert(fc.decls.set_fields(variant, [TermId.ty_unit, array].as_slice(), .kind = .enumeration));
     std.panic.assert(fc.decls.set_fields(outer, [tagged].as_slice()));
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var ov = ImplOverlay.new();
     let iface = id(6u32);
     ov.register(.resource(.drop), iface);
@@ -637,7 +637,7 @@ test nested_store_cannot_reinstall_a_moved_parent {
     let held = typed(fc.pool.alloc_term(RawTermTag.nominal_nullary, outer.raw_u32()));
     std.panic.assert(fc.decls.set_fields(sub, [token.core, token.core].as_slice()));
     std.panic.assert(fc.decls.set_fields(outer, [pair.core].as_slice()));
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var ov = ImplOverlay.new();
     for n in 0u32..3u32 {
         var b = BodyIrBuilder.new(id(4u32));
@@ -683,7 +683,7 @@ test ignored_match_and_destructured_temporaries_require_consumption {
     let empty = typed(TermId.ty_unit);
     std.panic.assert(fc.decls.set_fields(pair, [num.core, token.core].as_slice()));
     let sig = typed(fc.pool.intern(RawTermTag.function, 0u32, [token.core.raw_u32(), 0u32].as_slice()));
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     for destructure in [false, true] {
         var b = BodyIrBuilder.new(id(3u32));
         let target = b.push_expr(RawOp.function, 4u64, sig);
@@ -739,7 +739,7 @@ test payload_destructors_follow_optional_presence_and_error_identity {
     let token = typed(fc.pool.alloc_term(RawTermTag.nominal_nullary, item.raw_u32()));
     let opt = fc.pool.alloc_term(RawTermTag.optional, token.core.raw_u32());
     let result = fc.pool.error_result(opt, [token.core].as_slice());
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var ov = ImplOverlay.new();
     let iface = id(5u32);
     ov.register(.resource(.drop), iface);
@@ -787,7 +787,7 @@ test optional_projection_drops_the_selected_associated_type {
     let data = [iface.raw_u32(), member.raw_u32(), TermId.ty_u8.raw_u32(), 0u32];
     let projected = fc.pool.intern(RawTermTag.associated_type, 0u32, data.as_slice());
     let opt = typed(fc.pool.alloc_term(RawTermTag.optional, projected.raw_u32()));
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var ov = ImplOverlay.new();
     ov.register(.resource(.drop), drop);
     ov.push_local_impl(local_impl(token, drop));
@@ -827,7 +827,7 @@ test captured_replacement_destroys_the_old_value_and_retains_the_new_one {
     let context = fc.pool.intern(RawTermTag.closure_context_value, 0u32, fields.as_slice());
     let parts = [context.raw_u32(), sig.raw_u32()];
     let ty = typed(fc.pool.intern(RawTermTag.contextual_closure, 0u32, parts.as_slice()));
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var ov = ImplOverlay.new();
     let iface = id(4u32);
     ov.register(.resource(.drop), iface);
@@ -864,7 +864,7 @@ test address_binding_keeps_source_borrowed_until_scope_exit {
     let token = typed(unit.ref.pool.alloc_term(RawTermTag.nominal_nullary, owner.raw_u32()));
     let ptr = typed(unit.ref.pool.alloc_term(RawTermTag.pointer, token.core.raw_u32()));
     let empty = typed(TermId.ty_void);
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var ov = ImplOverlay.new();
     for nested in [false, true] {
         var b = BodyIrBuilder.new(owner);
@@ -899,7 +899,7 @@ test uninitialized_read_is_distinct_from_borrow_after_move {
     let owner = unit.ref.decls.add();
     let token = typed(unit.ref.pool.alloc_term(RawTermTag.nominal_nullary, owner.raw_u32()));
     let ptr = typed(unit.ref.pool.alloc_term(RawTermTag.pointer, token.core.raw_u32()));
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var ov = ImplOverlay.new();
     for initialized in [false, true] {
         var b = BodyIrBuilder.new(owner);
@@ -932,7 +932,7 @@ test symbolic_array_cleanup_keeps_the_whole_responsibility {
     std.panic.assert(fc.decls.set_fields(list, Slice<TermId>.empty(), .kind = .array));
     let element = fc.pool.try_bound(0u32, 0u32, 0u32).unwrap();
     let count = fc.pool.try_bound(0u32, 1u32, 1u32).unwrap();
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var ov = ImplOverlay.new();
     for i in 0u32..4u32 {
         let ty = if i == 3u32 { TermId.ty_u32 } else { element }
@@ -990,7 +990,7 @@ test owner_scoped_cleanup_uses_only_its_declaration_constraints {
     }
     std.panic.assert(index.add_for(fc.pool, entry));
     fc.impl_index.* = index.freeze();
-    var pt = PerThread<unit.ref>.new(0u8);
+    var pt = PerThread<unit.ref>.new(0u16);
     var ov = ImplOverlay.new();
     ov.register(.resource(.clone), iface);
     var b = BodyIrBuilder.new(owner);

@@ -495,14 +495,14 @@ where
     wire.region1_bytes = wasm_len.as(u64);
     wire.cgu_digest = cgu_digest;
     wire.interface_hash = config.interface_hash;
-    wire.export_count = 1u16;
+    wire.export_count = 1u32;
     header.wire = wire;
     header
         .exports
         .try_push(
             ExportedSymbol {
                 name: graph.symbol.*,
-                section_idx: 0u16,
+                section_idx: 0u32,
                 visibility: SymbolVisibility.global_export,
                 offset: 0u32,
                 size: wasm_len.as(u32),

@@ -380,7 +380,7 @@ fn check_structural_impl(
     let target_trait = infra_impls.trait_head(b.ref, edge, trait_args.ref, .subject = subject)!;
     return error ElabErr.InvalidDeclaration while not trait_args.is_empty();
     let phase: StagePhase = if b.owner.modifiers.is_comptime { .comptime_phase } else { .runtime_phase }
-    var pt = PerThread<fc>.new(0u8);
+    var pt = PerThread<fc>.new(0u16);
     verify_structural_marker<fc>(file, owner, node, subject, target_trait, unit.ref, pt.ref, phase, active)
 }
 
@@ -400,7 +400,7 @@ fn condition(
     ingest.register_protocols<fc>(file, unit.ref);
     infra_contracts.bind<fc>(unit.ref, file, owner)!;
     b.evidence = unit.ref;
-    var pt = PerThread<fc>.new(0u8);
+    var pt = PerThread<fc>.new(0u16);
     let phase: StagePhase = if b.owner.modifiers.is_comptime { .comptime_phase } else { .runtime_phase }
     var q = Requirements<fc> {
         construction: active,
@@ -440,7 +440,7 @@ test structural_marker_guard_verifies_send_sync_recursively_and_rejects_raw_poin
     literals.prepare_literals(fc.ref, input);
     var builder = luna_fcu.ImplIndexBuilder.new();
     do {
-        var pt = PerThread<fc.ref>.new(0u8);
+        var pt = PerThread<fc.ref>.new(0u16);
         infra_tests.register(input, pt.ref);
         let built = infra_impls.collect_impls(fc.ref, input, builder.ref)# {
             luna_base.emit_diag(_) => std.panic.panic("collect_impls"),

@@ -42,7 +42,7 @@ unsafe impl Send for Job {}
 impl Task for Job {
     fn run(self, worker: usize) -> Control {
         let fc = self.target;
-        var pt = PerThread<fc>.new(worker.as(u8));
+        var pt = PerThread<fc>.new(worker.as(u16));
         let unit = key(self.start);
         if self.cycle == 0u32 {
             let result = pt.ensure_unit(unit, |p, u| dag(p, u)).unwrap();
@@ -139,7 +139,7 @@ fn nested_cycle(pt: *PerThread<fc>, unit: AnalUnit) -> !QueryErr UnitResult wher
 
 test nested_cycle_keeps_root_to_leaf_order {
     var fc = Fcu.new(TargetSpec.host_x86_64_linux());
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     let failed = pt.ensure_unit(key(0u32), |p, u| nested_cycle(p, u));
     std.panic.assert(failed matches error _);
     std.panic.assert(pt.active_unit.is_none());
@@ -171,7 +171,7 @@ use dep_graph.Dependee;
 
 test opaque_body_early_cutoff {
     var fc = Fcu.new(TargetSpec.host_x86_64_linux());
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     let caller = key(7u32);
     let signature = AnalUnit.of(.decl_sig, 2u32);
     let verify = AnalUnit.of(.fn_verify, 2u32);
@@ -270,7 +270,7 @@ test opaque_body_early_cutoff {
 
 test all_kinds_share_state_machine {
     var fc = Fcu.new(TargetSpec.host_x86_64_linux());
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     for i in 0u16..24u16 {
         let unit = AnalUnit.of(AnalUnitKind.from_code(i).unwrap(), 7u32);
         let initial = pt.ensure_unit(unit, |_p, u| value(u.kind.as(u32))).unwrap();
@@ -296,7 +296,7 @@ use dep_graph.Dependee;
 -- digests for the same input would fail the parent as inconsistent.
 test failed_query_preserves_parent_observations {
     var fc = Fcu.new(TargetSpec.host_x86_64_linux());
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     let outer = key(0u32);
     let child = key(1u32);
     let keep = Observation.new(.src_header_hash, 7u64, Digest128.hash_str("outer"));
@@ -334,7 +334,7 @@ test failed_query_preserves_parent_observations {
 
 test transitive_cutoff_and_edge_replacement {
     var fc = Fcu.new(TargetSpec.host_x86_64_linux());
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     let leaf = key(0u32);
     let middle = key(1u32);
     let root = key(2u32);
@@ -454,7 +454,7 @@ impl Task for Rendezvous {
                 and system(),
     {
         let fc = self.target;
-        let tid = worker.as(u8);
+        let tid = worker.as(u16);
         let first = AnalUnit.of(.decl_sig, 1u32);
 
         if self.holder {
@@ -472,13 +472,20 @@ impl Task for Rendezvous {
                 break while complete;
                 std.sync.thread.yield_now();
             }
+
             -- Independent work runs on the owner, never on the parked
             -- stack. The waiter must later reuse the completed slot.
             var pt = PerThread<fc>.new(tid);
-            let _ = pt.ensure_unit(key(0u32), |p, u| {
-                p.observe(Observation.new(.src_body_hash, 0u64, Digest128.ZERO));
-                leaf_job(fc.decls, u)
-            }).unwrap();
+            let _ =
+                pt
+                    .ensure_unit(
+                        key(0u32),
+                        |p, u| {
+                            p.observe(Observation.new(.src_body_hash, 0u64, Digest128.ZERO));
+                            leaf_job(fc.decls, u)
+                        },
+                    )
+                    .unwrap();
             let _ = guard.publish_done(7u32);
             std.panic.assert(complete);
 
@@ -541,7 +548,7 @@ test serial_root_reuses_completed_slots {
     std
         .panic
         .assert(fc.ref.decls.set_signature(decl, luna_pool.TypeId.from_term(fc.ref.pool, mut_ty).unwrap()));
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     let table = fc.ref.decls;
     let first = pt.ensure_unit(key(0u32), |_p, u| leaf_job(table, u)).unwrap();
     std.panic.assert_eq(first, value(mut_ty.raw_u32()));
@@ -629,4 +636,108 @@ test published_headers_survive_growth_and_replacement {
         std.panic.assert_eq(table.metadata(luna_base.DeclId.new(i).unwrap()).unwrap().module, i - 1u32);
     }
     std.panic.assert(table.metadata(luna_base.DeclId.new(1025u32).unwrap()).is_none());
+}
+
+struct HighTidCycleJob {
+    target: *Fcu,
+    tid: u16,
+    own_unit: u32,
+    want_unit: u32,
+    gate: *Barrier,
+}
+
+unsafe impl Send for HighTidCycleJob {}
+
+impl Task for HighTidCycleJob {
+    fn run(self, _worker: usize) -> Control {
+        let fc = self.target;
+        var pt = PerThread<fc>.new(self.tid);
+        let barrier = self.gate;
+        let wanted = key(self.want_unit);
+        let result =
+            pt
+                .ensure_unit(
+                    key(self.own_unit),
+                    |p, _u|
+                        do {
+                            let _ = barrier.wait();
+                            p.ensure_unit(wanted, |_q, v| value(v.id))
+                        },
+                );
+        std.panic.assert(result matches error _);
+        Control.proceed
+    }
+}
+
+test high_concurrency_tid_u16_single_flight_and_cycle_detection {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+
+    -- 1. Single-flight queries and manual guards accept high u16 worker IDs (>= 128, up to 65,534)
+    --    and reject the reserved u16.MAX sentinel with QueryErr.InvalidUnit.
+    var pt_300 = PerThread<fc.ref>.new(300u16);
+    var pt_1024 = PerThread<fc.ref>.new(1024u16);
+    var pt_max = PerThread<fc.ref>.new(65_534u16);
+    var pt_invalid = PerThread<fc.ref>.new(u16.MAX);
+
+    let r0 = pt_300.ensure_unit(key(10u32), |_p, u| value(u.id)).unwrap();
+    std.panic.assert_eq(r0, value(10u32));
+    let r0_cached = pt_1024.ensure_unit(key(10u32), |_p, _u| value(999u32)).unwrap();
+    std.panic.assert_eq(r0_cached, value(10u32));
+    let r1 = pt_max.ensure_unit(key(11u32), |_p, u| value(u.id)).unwrap();
+    std.panic.assert_eq(r1, value(11u32));
+    std
+        .panic
+        .assert(pt_invalid.ensure_unit(key(12u32), |_p, u| value(u.id)) matches error QueryErr.InvalidUnit);
+
+    let guard = InFlightGuard<fc.ref>.begin(key(13u32), 1024u16)! {
+        _ => std.panic.panic("high tid guard begin"),
+    }
+    std.panic.assert(guard.publish_done(13u32));
+    InFlightGuard<fc.ref>.begin(key(14u32), u16.MAX) match {
+        unexpected! => {
+            let _ = unexpected.poison();
+            std.panic.panic("u16.MAX tid must fail");
+        },
+        error e => std.panic.assert_eq(e, QueryErr.InvalidUnit),
+    }
+
+    -- 2. Cross-thread contention cycle between tid=300 and tid=1024 resolves cleanly via 16-bit owner bits!
+    let gate = Barrier.new(2usize);
+    var cycle_fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    do {
+        var threads = ThreadPool<HighTidCycleJob>.new(2usize)! {
+            _ => std.panic.panic("worker startup"),
+        }
+        var group = TaskGroup<HighTidCycleJob>.new();
+        group
+            .push(
+                HighTidCycleJob {
+                    target: cycle_fc.ref,
+                    tid: 300u16,
+                    own_unit: 0u32,
+                    want_unit: 1u32,
+                    gate: gate.ref,
+                },
+            );
+        group
+            .push(
+                HighTidCycleJob {
+                    target: cycle_fc.ref,
+                    tid: 1024u16,
+                    own_unit: 1u32,
+                    want_unit: 0u32,
+                    gate: gate.ref,
+                },
+            );
+        std.panic.assert_eq(threads.run(group).unwrap().completed(), 2usize);
+    }
+
+    let graph = cycle_fc.ref.wait_graph;
+    std.panic.assert_eq(graph.cycle_count(), 1usize);
+    let path = graph.cycle(0usize).unwrap();
+    std.panic.assert_eq(path.len(), 2usize);
+    std.panic.assert_eq(path.get(0usize).unwrap(), key(0u32));
+    std.panic.assert_eq(path.get(1usize).unwrap(), key(1u32));
+    std.panic.assert_eq(cycle_fc.ref.units.status(key(0u32)), UnitState.failed);
+    std.panic.assert_eq(cycle_fc.ref.units.status(key(1u32)), UnitState.failed);
 }

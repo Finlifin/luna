@@ -663,7 +663,7 @@ test dependent_methods_require_real_evidence_for_the_current_field {
     input.builtin_root = file.module;
     literals.prepare_literals(fc.ref, input);
     do {
-        var pt = PerThread<fc.ref>.new(0u8);
+        var pt = PerThread<fc.ref>.new(0u16);
         infra_tests.register(input, pt.ref);
     }
     var builder = luna_fcu.ImplIndexBuilder.new();
@@ -672,7 +672,7 @@ test dependent_methods_require_real_evidence_for_the_current_field {
     }
     done.unwrap();
     fc.ref.impl_index.* = builder.freeze();
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     let functions = ["Field", "read", "inspect"];
     for i in 0usize..functions.len() {
         let id = infra_tests.find(fc.ref, input, functions[i].*);

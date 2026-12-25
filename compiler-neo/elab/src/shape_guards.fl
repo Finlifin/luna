@@ -222,7 +222,7 @@ test nested_inline_exclusions_jointly_discharge_three_way_derivation_guard {
         }
         literals.prepare_literals(fc.ref, inputs[0usize].*);
         do {
-            var decls = luna_fcu.PerThread<fc.ref>.new(0u8);
+            var decls = luna_fcu.PerThread<fc.ref>.new(0u16);
             for fi in 0usize..inputs.len() {
                 let inp = inputs[fi].*;
                 let owners = inp.hir.owners_slice();
@@ -248,7 +248,7 @@ test nested_inline_exclusions_jointly_discharge_three_way_derivation_guard {
                 }
             }
         }
-        var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+        var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
         for fi in 1usize..inputs.len() {
             let inp = inputs[fi].*;
             let owners = inp.hir.owners_slice();

@@ -108,7 +108,7 @@ fn discover(fc: *Fcu, inputs: Slice<luna_elab.UnitInput>) -> !DriverErr Vec<Proj
     var plan = Vec<Projection>.new();
     var marked = std.collections.HashMap<DeclId, bool>.new();
     var pending = Vec<Tuple<DeclId, DeclId>>.new();
-    var pt = luna_fcu.PerThread<fc>.new(0u8);
+    var pt = luna_fcu.PerThread<fc>.new(0u16);
 
     for i in 0usize..inputs.len() {
         let input = inputs[i].*;
@@ -1108,7 +1108,7 @@ where
     var budget = VmBudget.default_budget();
     budget.max_steps = sources.fuel.*;
 
-    var pt = luna_fcu.PerThread<fc>.new(0u8);
+    var pt = luna_fcu.PerThread<fc>.new(0u16);
     let args = [handle(fc, unit, job, session)];
     var diags = Vec<luna_base.CompilerDiag>.new();
     let value = if fc.mounted_image_count() > 0usize {

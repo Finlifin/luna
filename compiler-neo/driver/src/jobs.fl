@@ -90,14 +90,17 @@ struct Slot {
 derive Clone, Copy for Slot;
 
 fn order_slots(slots: Slice<Slot>) {
-    slots.sort_unstable_by(|a, b| {
-        let priority = b.weight.*.cmp(a.weight);
-        if priority matches .equal {
-            a.decl.*.raw_u32().cmp(b.decl.*.raw_u32().ref)
-        } else {
-            priority
-        }
-    });
+    slots
+        .sort_unstable_by(
+            |a, b| {
+                let priority = b.weight.*.cmp(a.weight);
+                if priority matches .equal {
+                    a.decl.*.raw_u32().cmp(b.decl.*.raw_u32().ref)
+                } else {
+                    priority
+                }
+            },
+        );
 }
 
 -- Only the coordinator submits whole waves. Workers drive dependencies
@@ -119,6 +122,7 @@ fn verify_wave(
 ) -> !luna_verify.VerifyErr void {
     let trace = timings.verify_enabled();
     let started = if trace { std.time.Instant.now() } else { null }
+
     -- The pool is joined at the wave boundary, so lane zero is idle.
     -- Run a singleton exactly as in the inline handler, including tracing.
     if tasks.len() == 1usize {
@@ -148,7 +152,7 @@ fn verify_wave(
 impl UnitJob {
     fn run(self, worker: usize) -> Control {
         let fc = self.root;
-        var pt = PerThread<fc>.new(worker.as(u8));
+        var pt = PerThread<fc>.new(worker.as(u16));
         let result = self.stage match {
             .signatures => ensure_decl_sig(pt.ref, self.source, self.decl),
             .spec_views or .contracts => {
@@ -218,7 +222,12 @@ fn run_units(
     return error DriverErr.CompilationFailed while not dispatch(pool, group, batch.len());
 }
 
-fn signatures(fc: *Fcu, inputs: Slice<UnitInput>, pool: ?*ThreadPool<Job>, .dirty: ?Slice<bool> = null) -> !DriverErr void {
+fn signatures(
+    fc: *Fcu,
+    inputs: Slice<UnitInput>,
+    pool: ?*ThreadPool<Job>,
+    .dirty: ?Slice<bool> = null,
+) -> !DriverErr void {
     let failed = Failures.new();
 
     -- Package inputs arrive in dependency order. A signature can execute
@@ -267,7 +276,7 @@ fn index_impls(fc: *Fcu, inputs: Slice<UnitInput>) -> !DriverErr void {
     var pending = Vec<luna_elab.SignatureObligation>.new();
     var failed = false;
     do {
-        var pt = PerThread<fc>.new(0u8);
+        var pt = PerThread<fc>.new(0u16);
 
         -- The resolver follows projections across interface boundaries.
         -- Register all member ordinals before asking it to walk those chains.
@@ -328,7 +337,7 @@ fn verify_synthesized(fc: *Fcu, inputs: Slice<UnitInput>) -> !DriverErr void {
     let total_end = fc.decls.first_local().as(usize) + fc.decls.len();
     return while source_end >= total_end;
 
-    var pt = PerThread<fc>.new(0u8);
+    var pt = PerThread<fc>.new(0u16);
     var overlay = luna_elab.protocol_overlay<fc>(inputs[0usize].*);
     for raw in source_end..total_end {
         let id = DeclId.new(raw.as(u32)).unwrap();
@@ -368,7 +377,7 @@ fn check_layouts(inputs: Slice<UnitInput>, dirty: ?Slice<bool>) -> !DriverErr vo
     -- Validate by-value layout edges only once all referenced declarations
     -- have signatures. A bad cycle must not suppress independent files.
     do {
-        var worker = PerThread<fc>.new(0u8);
+        var worker = PerThread<fc>.new(0u16);
         var invalid = false;
         for i in 0usize..inputs.len() {
             if dirty is mask? do {
@@ -455,7 +464,7 @@ fn analyze_inputs(
     -- them before submitting their consumers, reusing clean FCU slots.
     constants.initializers(fc, inputs, fuel, .dirty = dirty)!;
 
-    var pt = PerThread<fc>.new(0u8);
+    var pt = PerThread<fc>.new(0u16);
     var local = Vec<Pending>.new();
     var interfaces = Vec<Pending>.new();
     var exits = Vec<Pending>.new();
@@ -774,7 +783,9 @@ test registration_orders_dependency_headers_before_signature_consumers {
     opts.jobs = 8u16;
     opts.no_cache = true;
     var compiler = engine.DriverEngine.new(opts);
-    compiler.set_overlay(req.path, "use std.simd.native_lanes; pub const LANES: usize = native_lanes(f64);").unwrap();
+    compiler
+        .set_overlay(req.path, "use std.simd.native_lanes; pub const LANES: usize = native_lanes(f64);")
+        .unwrap();
     let result = compiler.execute_semantic(.check_cmd, req).unwrap();
     std.panic.assert_eq(result.exit_code, 0i32);
 }
@@ -786,10 +797,13 @@ test registration_resolves_forwarded_views_across_files_before_contracts {
     let entry = std.fmt.format("{}/lib.fl", src.as_str());
     let provider = std.fmt.format("{}/provider.fl", src.as_str());
     std.fs.create_dir_all(src.as_str()).unwrap();
-    std.fs.write_str(
-        manifest.as_str(),
-        "pub const PACKAGE = {name:\"view_order\",version:\"1.0.0\",entry:\"src/lib.fl\"}",
-    ).unwrap();
+    std
+        .fs
+        .write_str(
+            manifest.as_str(),
+            "pub const PACKAGE = {name:\"view_order\",version:\"1.0.0\",entry:\"src/lib.fl\"}",
+        )
+        .unwrap();
     let definitions =
         "pub struct Row { pub pair: Pair, }\n"
         "impl Row {\n"
@@ -809,12 +823,15 @@ test registration_resolves_forwarded_views_across_files_before_contracts {
         "    pub spec fn storage(*self) -> MemoryView = self.inner.storage();\n"
         "}\n"
         "pub fn later(q: *Store) where outcomes kill(q.storage()) { pass(q); }\n";
-    let invalid = std.fmt.format(
-        "{}{}",
-        valid,
-        "pub fn other(q: *Store) where outcomes kill(q.untouched'refcell) {}\n"
-        "pub fn wrong(q: *Store) where outcomes kill(q.storage()) { other(q); }\n",
-    );
+    let invalid =
+        std
+            .fmt
+            .format(
+                "{}{}",
+                valid,
+                "pub fn other(q: *Store) where outcomes kill(q.untouched'refcell) {}\n"
+                "pub fn wrong(q: *Store) where outcomes kill(q.storage()) { other(q); }\n",
+            );
     let req = requests.SemanticRequest { path: root.as_str(), sysroot: "library" }
     let counts = [1u16, 8u16];
     for i in 0usize..counts.len() {
@@ -825,6 +842,7 @@ test registration_resolves_forwarded_views_across_files_before_contracts {
         std.fs.write_str(entry.as_str(), valid).unwrap();
         let result = compiler.execute_semantic(.check_cmd, req).unwrap();
         std.panic.assert_eq(result.exit_code, 0i32);
+
         -- An unrelated sibling must remain outside the declared footprint.
         std.fs.write_str(entry.as_str(), invalid.as_str()).unwrap();
         let bad = compiler.execute_semantic(.check_cmd, req).unwrap();
@@ -857,7 +875,10 @@ test independent_private_errors_are_reported_without_publishing_partial_summarie
             std.panic.assert_eq(failed.diagnostics[i].code.number.*, 7306u16);
         }
         compiler
-            .set_overlay(req.path, "fn first() -> u32 { 1u32 } fn dependent() -> u32 { first() } fn second() -> u32 { 2u32 }")
+            .set_overlay(
+                req.path,
+                "fn first() -> u32 { 1u32 } fn dependent() -> u32 { first() } fn second() -> u32 { 2u32 }",
+            )
             .unwrap();
         let fixed = compiler.execute_semantic(.check_cmd, req).unwrap();
         std.panic.assert_eq(fixed.exit_code, 0i32);

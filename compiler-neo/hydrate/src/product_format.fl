@@ -76,14 +76,14 @@ use luna_pipeline.{
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
 
-pub const FLPROD_HEADER_BYTES: usize = 128usize;
-pub const FLPROD_IPRA_BYTES: usize = 16usize;
+pub const FLPROD_HEADER_BYTES: usize = 144usize;
+pub const FLPROD_IPRA_BYTES: usize = 20usize;
 pub const FLPROD_DIR_BYTES: usize = 88usize; -- 32B base dir + 56B full CguAtomKey metadata
 pub const FLPROD_TOC_BYTES: usize = 56usize;
-pub const FLPROD_BB_BYTES: usize = 16usize;
+pub const FLPROD_BB_BYTES: usize = 20usize;
 pub const FLPROD_BB_EDGE_BYTES: usize = 16usize;
 pub const FLPROD_PATCH_BYTES: usize = 16usize;
-pub const FLPROD_RELOC_BYTES: usize = 16usize;
+pub const FLPROD_RELOC_BYTES: usize = 20usize;
 
 -- Wire sub-records stored inside Region 0
 const WIRE_EXPORT_BYTES: usize = 24usize;
@@ -410,12 +410,13 @@ where
     push_slice(out, cgu_dig.as_slice())!;
     push_slice(out, iface_dig.as_slice())!;
     push_u64_le(out, hdr.target_feature_mask)!;
-    push_u16_le(out, hdr.section_count)!;
-    push_u16_le(out, hdr.export_count)!;
-    push_u16_le(out, hdr.import_count)!;
-    push_u16_le(out, hdr.contract_count)!;
+    push_u32_le(out, hdr.section_count)!;
+    push_u32_le(out, hdr.export_count)!;
+    push_u32_le(out, hdr.import_count)!;
+    push_u32_le(out, hdr.contract_count)!;
     push_u32_le(out, hdr.bb_count)!;
     push_u32_le(out, hdr.bb_edge_count)!;
+    push_u64_le(out, hdr._reserved0)!;
 }
 
 pub fn decode_flprod_header(buf: Slice<u8>) -> !ProductErr FlprodHeader {
@@ -444,12 +445,13 @@ pub fn decode_flprod_header(buf: Slice<u8>) -> !ProductErr FlprodHeader {
         cgu_digest: read_digest256(buf, 56usize)!,
         interface_hash: read_digest128(buf, 88usize)!,
         target_feature_mask: read_u64_le(buf, 104usize)!,
-        section_count: read_u16_le(buf, 112usize)!,
-        export_count: read_u16_le(buf, 114usize)!,
-        import_count: read_u16_le(buf, 116usize)!,
-        contract_count: read_u16_le(buf, 118usize)!,
-        bb_count: read_u32_le(buf, 120usize)!,
-        bb_edge_count: read_u32_le(buf, 124usize)!,
+        section_count: read_u32_le(buf, 112usize)!,
+        export_count: read_u32_le(buf, 116usize)!,
+        import_count: read_u32_le(buf, 120usize)!,
+        contract_count: read_u32_le(buf, 124usize)!,
+        bb_count: read_u32_le(buf, 128usize)!,
+        bb_edge_count: read_u32_le(buf, 132usize)!,
+        _reserved0: read_u64_le(buf, 136usize)!,
     }
     return error ProductErr.MisalignedRegion while not hdr.is_valid_alignment();
     hdr
@@ -475,13 +477,14 @@ where
     -- Build Region 0 body first (everything after the 128B FlprodHeader)
     var r0_body = Vec<u8, .A = A, .allocator = allocator>.new();
 
-    -- 1. 16B IpraFnSummary
+    -- 1. 20B IpraFnSummary (.flprod v2)
     let ipra = hdr.ipra.*;
     push_u16_le(r0_body.ref, ipra.gpr_clobber_mask)!;
     push_u16_le(r0_body.ref, ipra.vec_clobber_mask)!;
     push_u8(r0_body.ref, ipra.kmask_clobber)!;
     push_u8(r0_body.ref, ipra.abi_flags)!;
-    push_u16_le(r0_body.ref, ipra.callee_count)!;
+    push_u16_le(r0_body.ref, 0u16)!;
+    push_u32_le(r0_body.ref, ipra.callee_count)!;
     push_u32_le(r0_body.ref, ipra.actual_frame_bytes)!;
     push_u32_le(r0_body.ref, ipra.certified_bound_bytes)!;
 
@@ -514,9 +517,10 @@ where
             }
             for i in 0usize..relocs.len() {
                 let r = relocs.get(i).unwrap();
-                push_u16_le(r1_buf.ref, r.section_idx)!;
+                push_u32_le(r1_buf.ref, r.section_idx)!;
                 push_u8(r1_buf.ref, r.kind)!;
                 push_u8(r1_buf.ref, r._pad0)!;
+                push_u16_le(r1_buf.ref, 0u16)!;
                 push_u32_le(r1_buf.ref, r.offset)!;
                 push_u32_le(r1_buf.ref, r.target.to_u32())!;
                 push_i32_le(r1_buf.ref, r.addend)!;
@@ -600,11 +604,12 @@ where
         push_slice(r0_body.ref, toc_hash_arr.as_slice())!;
     }
 
-    -- 5. BbLayoutEntry[] (16B each)
+    -- 5. BbLayoutEntry[] (20B each, .flprod v2)
     for i in 0usize..hdr.bb_layout.len() {
         let bb = hdr.bb_layout.get(i).unwrap();
-        push_u16_le(r0_body.ref, bb.section_idx)!;
+        push_u32_le(r0_body.ref, bb.section_idx)!;
         push_u16_le(r0_body.ref, bb.flags)!;
+        push_u16_le(r0_body.ref, 0u16)!;
         push_u32_le(r0_body.ref, bb.rel_offset)!;
         push_u32_le(r0_body.ref, bb.byte_len)!;
         push_u32_le(r0_body.ref, bb.exec_weight)!;
@@ -622,30 +627,30 @@ where
         push_u8(r0_body.ref, 0u8)!;
     }
 
-    -- 7. PatchPointEntry[] (16B each)
+    -- 7. PatchPointEntry[] (16B each, .flprod v2)
     for i in 0usize..hdr.patch_points.len() {
         let p = hdr.patch_points.get(i).unwrap();
-        push_u16_le(r0_body.ref, p.section_idx)!;
+        push_u32_le(r0_body.ref, p.section_idx)!;
         push_u8(r0_body.ref, p.reg_id)!;
         push_u8(r0_body.ref, p.patch_kind)!;
+        push_u16_le(r0_body.ref, 0u16)!;
         push_u32_le(r0_body.ref, p.offset)!;
         push_u16_le(r0_body.ref, p.byte_len)!;
         push_u16_le(r0_body.ref, p.frame_delta_bytes)!;
-        push_u32_le(r0_body.ref, 0u32)!;
     }
 
-    -- 8. ExportedSymbol[] (24B each)
+    -- 8. ExportedSymbol[] (24B each, .flprod v2)
     for i in 0usize..hdr.exports.len() {
         let ex = hdr.exports.get(i).unwrap();
         let name_off = append_wire_str(strtab.ref, strings, ex.name)!;
         push_u32_le(r0_body.ref, name_off)!;
-        push_u16_le(r0_body.ref, ex.section_idx)!;
-        push_u8(r0_body.ref, encode_vis(ex.visibility))!;
-        push_u8(r0_body.ref, 0u8)!;
+        push_u32_le(r0_body.ref, ex.section_idx)!;
         push_u32_le(r0_body.ref, ex.offset)!;
         push_u32_le(r0_body.ref, ex.size)!;
         push_u32_le(r0_body.ref, ex.align)!;
-        push_u32_le(r0_body.ref, 0u32)!;
+        push_u8(r0_body.ref, encode_vis(ex.visibility))!;
+        push_u8(r0_body.ref, 0u8)!;
+        push_u16_le(r0_body.ref, 0u16)!;
     }
 
     -- 9. ImportedRef[] (28B each)
@@ -732,10 +737,10 @@ where
         wire.flags = builtin.math.bit_or(wire.flags, FLPROD_FLAG_HAS_DEBUG);
     }
     return error ProductErr.CountOverflow while r0_total > u32.MAX.as(usize)
-        or hdr.section_tocs.len() > u16.MAX.as(usize)
-        or hdr.exports.len() > u16.MAX.as(usize)
-        or hdr.imports.len() > u16.MAX.as(usize)
-        or hdr.contracts.len() > u16.MAX.as(usize)
+        or hdr.section_tocs.len() > u32.MAX.as(usize)
+        or hdr.exports.len() > u32.MAX.as(usize)
+        or hdr.imports.len() > u32.MAX.as(usize)
+        or hdr.contracts.len() > u32.MAX.as(usize)
         or hdr.bb_layout.len() > u32.MAX.as(usize)
         or hdr.bb_edges.len() > u32.MAX.as(usize);
     wire.region0_bytes = r0_total.as(u32);
@@ -743,12 +748,13 @@ where
     wire.region1_bytes = r1_len;
     wire.region2_offset = r2_off;
     wire.region2_bytes = r2_len;
-    wire.section_count = hdr.section_tocs.len().as(u16);
-    wire.export_count = hdr.exports.len().as(u16);
-    wire.import_count = hdr.imports.len().as(u16);
-    wire.contract_count = hdr.contracts.len().as(u16);
+    wire.section_count = hdr.section_tocs.len().as(u32);
+    wire.export_count = hdr.exports.len().as(u32);
+    wire.import_count = hdr.imports.len().as(u32);
+    wire.contract_count = hdr.contracts.len().as(u32);
     wire.bb_count = hdr.bb_layout.len().as(u32);
     wire.bb_edge_count = hdr.bb_edges.len().as(u32);
+    wire._reserved0 = 0u64;
 
     var out = Vec<u8, .A = A, .allocator = allocator>.new();
     write_flprod_header(out.ref, wire)!;
@@ -810,9 +816,10 @@ where
         vec_clobber_mask: read_u16_le(buf, pos + 2usize)!,
         kmask_clobber: read_u8(buf, pos + 4usize)!,
         abi_flags: read_u8(buf, pos + 5usize)!,
-        callee_count: read_u16_le(buf, pos + 6usize)!,
-        actual_frame_bytes: read_u32_le(buf, pos + 8usize)!,
-        certified_bound_bytes: read_u32_le(buf, pos + 12usize)!,
+        _pad0: 0u16,
+        callee_count: read_u32_le(buf, pos + 8usize)!,
+        actual_frame_bytes: read_u32_le(buf, pos + 12usize)!,
+        certified_bound_bytes: read_u32_le(buf, pos + 16usize)!,
     }
     pos += FLPROD_IPRA_BYTES;
 
@@ -895,18 +902,19 @@ where
         pos += FLPROD_TOC_BYTES;
     }
 
-    -- BbLayoutEntry[]
+    -- BbLayoutEntry[] (20B each, .flprod v2)
     for _ in 0usize..wire.bb_count.as(usize) {
         return error ProductErr.TruncatedBuffer while pos + FLPROD_BB_BYTES > buf.len() - strtab_bytes;
         header
             .bb_layout
             .try_push(
                 BbLayoutEntry {
-                    section_idx: read_u16_le(buf, pos)!,
-                    flags: read_u16_le(buf, pos + 2usize)!,
-                    rel_offset: read_u32_le(buf, pos + 4usize)!,
-                    byte_len: read_u32_le(buf, pos + 8usize)!,
-                    exec_weight: read_u32_le(buf, pos + 12usize)!,
+                    section_idx: read_u32_le(buf, pos)!,
+                    flags: read_u16_le(buf, pos + 4usize)!,
+                    _pad0: 0u16,
+                    rel_offset: read_u32_le(buf, pos + 8usize)!,
+                    byte_len: read_u32_le(buf, pos + 12usize)!,
+                    exec_weight: read_u32_le(buf, pos + 16usize)!,
                 },
             )!;
         pos += FLPROD_BB_BYTES;
@@ -929,26 +937,26 @@ where
         pos += FLPROD_BB_EDGE_BYTES;
     }
 
-    -- PatchPointEntry[]
+    -- PatchPointEntry[] (16B each, .flprod v2)
     for _ in 0usize..patch_count {
         return error ProductErr.TruncatedBuffer while pos + FLPROD_PATCH_BYTES > buf.len() - strtab_bytes;
         header
             .patch_points
             .try_push(
                 PatchPointEntry {
-                    section_idx: read_u16_le(buf, pos)!,
-                    reg_id: read_u8(buf, pos + 2usize)!,
-                    patch_kind: read_u8(buf, pos + 3usize)!,
-                    offset: read_u32_le(buf, pos + 4usize)!,
-                    byte_len: read_u16_le(buf, pos + 8usize)!,
-                    frame_delta_bytes: read_u16_le(buf, pos + 10usize)!,
-                    _pad0: 0u32,
+                    section_idx: read_u32_le(buf, pos)!,
+                    reg_id: read_u8(buf, pos + 4usize)!,
+                    patch_kind: read_u8(buf, pos + 5usize)!,
+                    _pad0: 0u16,
+                    offset: read_u32_le(buf, pos + 8usize)!,
+                    byte_len: read_u16_le(buf, pos + 12usize)!,
+                    frame_delta_bytes: read_u16_le(buf, pos + 14usize)!,
                 },
             )!;
         pos += FLPROD_PATCH_BYTES;
     }
 
-    -- Exports
+    -- Exports (24B each, .flprod v2)
     for _ in 0usize..wire.export_count.as(usize) {
         return error ProductErr.TruncatedBuffer while pos + WIRE_EXPORT_BYTES > buf.len() - strtab_bytes;
         let name_off = read_u32_le(buf, pos)!;
@@ -958,8 +966,8 @@ where
             .try_push(
                 ExportedSymbol {
                     name: name_sym,
-                    section_idx: read_u16_le(buf, pos + 4usize)!,
-                    visibility: decode_vis(read_u8(buf, pos + 6usize)!)!,
+                    section_idx: read_u32_le(buf, pos + 4usize)!,
+                    visibility: decode_vis(read_u8(buf, pos + 20usize)!)!,
                     offset: read_u32_le(buf, pos + 8usize)!,
                     size: read_u32_le(buf, pos + 12usize)!,
                     align: read_u32_le(buf, pos + 16usize)!,
@@ -1049,12 +1057,13 @@ pub fn decode_flprod_region1(
         relocs
             .try_push(
                 CompactReloc {
-                    section_idx: read_u16_le(region1_buf, rpos)!,
-                    kind: read_u8(region1_buf, rpos + 2usize)!,
-                    _pad0: read_u8(region1_buf, rpos + 3usize)!,
-                    offset: read_u32_le(region1_buf, rpos + 4usize)!,
-                    target: DiskHandle.from_u32(read_u32_le(region1_buf, rpos + 8usize)!),
-                    addend: read_i32_le(region1_buf, rpos + 12usize)!,
+                    section_idx: read_u32_le(region1_buf, rpos)!,
+                    kind: read_u8(region1_buf, rpos + 4usize)!,
+                    _pad0: read_u8(region1_buf, rpos + 5usize)!,
+                    _pad1: 0u16,
+                    offset: read_u32_le(region1_buf, rpos + 8usize)!,
+                    target: DiskHandle.from_u32(read_u32_le(region1_buf, rpos + 12usize)!),
+                    addend: read_i32_le(region1_buf, rpos + 16usize)!,
                 },
             )!;
         rpos += FLPROD_RELOC_BYTES;

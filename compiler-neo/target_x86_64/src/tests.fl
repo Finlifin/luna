@@ -751,8 +751,8 @@ test mach_relax_preserves_empty_alignment_and_distinct_pc_bases {
     code.lea_rip_label(Gpr64.rax, table).unwrap();
     try_record_branches(edits.ref, code.fixup_table().fixups_slice(), 1usize).unwrap();
     var blocks = [
-        BbLayoutEntry { section_idx: 0u16, flags: 0u16, rel_offset: 0u32, byte_len: 16u32, exec_weight: 1 },
-        BbLayoutEntry { section_idx: 0u16, flags: 0u16, rel_offset: 16u32, byte_len: 23u32, exec_weight: 1 },
+        BbLayoutEntry { section_idx: 0u32, flags: 0u16, rel_offset: 0u32, byte_len: 16u32, exec_weight: 1 },
+        BbLayoutEntry { section_idx: 0u32, flags: 0u16, rel_offset: 16u32, byte_len: 23u32, exec_weight: 1 },
     ];
     code.try_relax_mach_branches(edits.as_slice(), blocks.as_slice()).unwrap();
     code.align_to(4usize);

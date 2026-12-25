@@ -1797,7 +1797,7 @@ where
             prod_relocs
                 .try_push(
                     CompactReloc {
-                        section_idx: sec_idx,
+                        section_idx: sec_idx.as(u32),
                         kind: RelocKind.pc32.raw_u8(),
                         _pad0: 0u8,
                         offset: r.offset,
@@ -1810,7 +1810,7 @@ where
             prod_relocs
                 .try_push(
                     CompactReloc {
-                        section_idx: sec_idx,
+                        section_idx: sec_idx.as(u32),
                         kind: r.kind.raw_u8(),
                         _pad0: 0u8,
                         offset: r.offset,
@@ -2038,8 +2038,8 @@ where
     wire.cgu_digest = icf_digest;
     wire.interface_hash = config.interface_hash;
     wire.target_feature_mask = config.features.to_u64();
-    wire.section_count = if emit_cold { 2u16 } else { 1u16 }
-    wire.export_count = 1u16;
+    wire.section_count = if emit_cold { 2u32 } else { 1u32 }
+    wire.export_count = 1u32;
     wire.bb_count = bb_layout.len().as(u32);
     wire.bb_edge_count = all_bb_edges.len().as(u32);
     header.wire = wire;
@@ -2058,10 +2058,10 @@ where
         bound_bytes = limit;
         header.try_add_contract(HydrationContract.certified_max_frame { bound_bytes: limit })!;
     }
-    let clamped_callees = if prod_relocs.len() > u16.MAX.as(usize) {
-        u16.MAX
+    let clamped_callees = if prod_relocs.len() > u32.MAX.as(usize) {
+        u32.MAX
     } else {
-        prod_relocs.len().as(u16)
+        prod_relocs.len().as(u32)
     }
     header.ipra = IpraFnSummary {
         gpr_clobber_mask: ipra_mach.gpr_clobber_mask,
@@ -2106,7 +2106,7 @@ where
         .try_push(
             ExportedSymbol {
                 name: func.name.*,
-                section_idx: 0u16,
+                section_idx: 0u32,
                 visibility: SymbolVisibility.global_export,
                 offset: 0u32,
                 size: sec0_len.as(u32),
@@ -2274,13 +2274,13 @@ where
         patch_points
             .try_push(
                 PatchPointEntry {
-                    section_idx: 0u16,
+                    section_idx: 0u32,
                     reg_id: r_bit,
                     patch_kind: 1u8,
                     offset: pp_off,
                     byte_len: (code.len().as(u32) - pp_off).as(u16),
                     frame_delta_bytes: 8u16,
-                    _pad0: 0u32,
+                    _pad0: 0u16,
                 },
             )!;
     }
@@ -2485,7 +2485,7 @@ where
                 )!;
         }
         bb_layout.try_push(BbLayoutEntry {
-            section_idx: block_sec.get(bi).unwrap(),
+            section_idx: block_sec.get(bi).unwrap().as(u32),
             flags: 0u16,
             rel_offset: 0u32,
             byte_len: 0u32,
@@ -2570,7 +2570,7 @@ where
                     bb_flags = (bb_flags'bitvec or BB_FLAG_LOOP_HEADER'bitvec).as(u16);
                 }
                 var row = bb_layout.get(bi).unwrap();
-                row.section_idx = 1u16;
+                row.section_idx = 1u32;
                 row.flags = bb_flags;
                 row.rel_offset = bb_start;
                 row.byte_len = bb_end - bb_start;
@@ -2632,7 +2632,7 @@ where
                     bb_flags = (bb_flags'bitvec or BB_FLAG_LOOP_HEADER'bitvec).as(u16);
                 }
                 var row = bb_layout.get(bi).unwrap();
-                row.section_idx = 0u16;
+                row.section_idx = 0u32;
                 row.flags = bb_flags;
                 row.rel_offset = bb_start;
                 row.byte_len = bb_end - bb_start;
@@ -2650,7 +2650,7 @@ where
         var cold_ids = Vec<usize, .A = A, .allocator = alloc>.new();
         for bi in 0usize..n_blocks {
             let row = bb_layout.get(bi).unwrap();
-            if row.section_idx == 1u16 {
+            if row.section_idx == 1u32 {
                 cold_rows.try_push(row)!;
                 cold_ids.try_push(bi)!;
             } else {
@@ -2683,13 +2683,13 @@ where
             patch_points
                 .try_push(
                     PatchPointEntry {
-                        section_idx: p.sec,
+                        section_idx: p.sec.as(u32),
                         reg_id: p.reg_id,
                         patch_kind: p.patch_kind,
                         offset: off,
                         byte_len: p.byte_len,
                         frame_delta_bytes: p.frame_delta,
-                        _pad0: 0u32,
+                        _pad0: 0u16,
                     },
                 )!;
         }

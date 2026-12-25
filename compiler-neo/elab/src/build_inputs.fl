@@ -111,7 +111,7 @@ test build_values_follow_the_compilation_target_and_profile {
             );
     var input = input.UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
     input.builtin_root = file.module;
-    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
     infra_tests.register(input, pt.ref);
     let modes = [BuildMode.debug, BuildMode.release_fast];
     for i in 0usize..modes.len() {

@@ -167,7 +167,7 @@ fn invoke(fc: *Fcu, id: DeclId, fuel: u64) -> !DriverErr TermId {
     let args = Vec<TermId>.new();
     var budget = VmBudget.default_budget();
     budget.max_steps = fuel;
-    var pt = PerThread<fc>.new(0u8);
+    var pt = PerThread<fc>.new(0u16);
     var diags = Vec<luna_base.CompilerDiag>.new();
     let attempt = luna_elab.eval_frozen(pt.ref, body.view(), args.as_slice(), budget.ref)# {
         emit_diag(d) => frontend.record(diags.ref, d),

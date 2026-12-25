@@ -127,7 +127,8 @@ pub struct SessionOptions {
     pub locked: bool,
     pub no_cache: bool,
     pub no_sysroot: bool,
-    -- Zero requests automatic host parallelism. Explicit limits are 1..=128.
+
+    -- Zero requests automatic host parallelism. Explicit limits are 1..=MAX_WORKERS (65,535).
     pub jobs: u16,
     pub format: OutputFormat,
     pub max_diagnostics: usize = usize.MAX,
@@ -157,7 +158,7 @@ impl SessionOptions {
 -- Match the Stage-0 default without imposing the automatic cap on explicit
 -- worker counts. Resolve on the host even when compiling for another target.
 fn effective_workers(jobs: u16) -> !DriverErr usize {
-    return error DriverErr.InvalidRequest while jobs > 128u16;
+    return error DriverErr.InvalidRequest while jobs > luna_fcu.MAX_WORKERS;
     return jobs.as(usize) while jobs != 0u16;
     let available = std.sync.thread.available_parallelism()! {
         _ => return 4usize,
@@ -176,7 +177,9 @@ test native_worker_budget_preserves_explicit_limits_and_defaults_to_host_capacit
     std.panic.assert_eq(effective_workers(1u16).unwrap(), 1usize);
     std.panic.assert_eq(effective_workers(16u16).unwrap(), 16usize);
     std.panic.assert_eq(effective_workers(128u16).unwrap(), 128usize);
-    std.panic.assert(effective_workers(129u16) matches error DriverErr.InvalidRequest);
+    std.panic.assert_eq(effective_workers(256u16).unwrap(), 256usize);
+    std.panic.assert_eq(effective_workers(4096u16).unwrap(), 4096usize);
+    std.panic.assert_eq(effective_workers(luna_fcu.MAX_WORKERS).unwrap(), 65_535usize);
 }
 
 pub enum DriverCommand {

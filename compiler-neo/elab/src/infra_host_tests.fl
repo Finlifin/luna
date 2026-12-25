@@ -19,7 +19,7 @@ test host_uses_published_bytecode_and_infers_constant_types {
             fc.ref.strings,
         );
     let input = UnitInput.new(hir.ref, ingest_file(fc.ref, hir.ref)).unwrap();
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     register(input, pt.ref);
     let id = input.decl(0usize).unwrap();
     let done = elaborate_and_publish_body(pt.ref, input, id)# {
@@ -39,7 +39,7 @@ test host_memo_is_pure_and_checks_budget {
     let hir =
         frontend("struct Header {} pub pure comptime fn twice(x: u32) -> u32 { x + x }", fc.ref.strings);
     let input = UnitInput.new(hir.ref, ingest_file(fc.ref, hir.ref)).unwrap();
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     register(input, pt.ref);
     let id = input.decl(1usize).unwrap();
     let checked = elaborate_fn_body(pt.ref, input, id)# {
@@ -106,7 +106,7 @@ test type_member_calls_use_the_vm_and_the_selected_target {
             fc.ref.strings,
         );
     let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     register(input, pt.ref);
     let names = ["width", "yes", "has", "absent"];
     let expected =
@@ -140,7 +140,7 @@ test exact_integer_conversions_check_the_declared_domain_and_target_width {
         );
     var input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
     input.builtin_root = file.module;
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     register(input, pt.ref);
     let names = ["good", "fits", "overflow", "large", "wrong"];
     for i in 0usize..names.len() {
@@ -173,7 +173,7 @@ test checked_conversions_freeze_scalars_and_reject_invalid_ranges {
         );
     var input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
     input.builtin_root = file.module;
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     register(input, pt.ref);
     let names = ["max", "surrogate", "limit", "valid", "invalid", "fits", "over"];
     for i in 0usize..names.len() {
@@ -210,7 +210,7 @@ test wrapping_intrinsics_use_the_observed_target_pointer_width {
     var input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
     input.builtin_root = file.module;
     input.attrs_root = file.module;
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     register(input, pt.ref);
     let id = infra_tests.find(fc.ref, input, "high");
     let result = elaborate_const_val(pt.ref, input, id)# {
@@ -233,7 +233,7 @@ test centralized_field_bindings_query_nominal_shapes_through_the_vm {
         );
     var input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
     input.builtin_root = file.module;
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     register(input, pt.ref);
     let functions = ["Field", "Payload"];
     let names = ["item", "payload"];
@@ -268,7 +268,7 @@ test generic_calls_keep_distinct_arguments_on_reused_bytecode {
     var input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
     input.builtin_root = file.module;
     input.attrs_root = file.module;
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     register(input, pt.ref);
     let functions = ["difference", "forward"];
     for i in 0usize..functions.len() {
@@ -305,7 +305,7 @@ test field_offsets_resolve_symbols_before_reading_target_layouts {
             fc.ref.strings,
         );
     let input = UnitInput.new(file.ref, ingest_file(fc.ref, file.ref)).unwrap();
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     register(input, pt.ref);
     let names = ["pos", "last", "missing"];
     for i in 0usize..names.len() {
@@ -371,7 +371,7 @@ test runtime_body_folds_closed_calls_and_retains_open_layout_queries {
             fc.ref.strings,
         );
     let input = UnitInput.new(hir.ref, ingest_file(fc.ref, hir.ref)).unwrap();
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     register(input, pt.ref);
     let checked = elaborate_fn_body(pt.ref, input, input.decl(0usize).unwrap())# {
         emit_diag(_) => std.panic.panic("unexpected diagnostic for an open type query"),

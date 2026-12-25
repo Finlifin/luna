@@ -1175,7 +1175,7 @@ test multilevel_enum_tag_names_emit_full_dotted_paths {
     unit_in.attrs_root = file.module;
     unit_in.builtin_root = file.module;
     literals.prepare_literals(fc.ref, unit_in);
-    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
     infra_tests.register(unit_in, pt.ref);
     let id_decl = infra_tests.find(fc.ref, unit_in, "id_event");
     let _ =
@@ -1298,7 +1298,7 @@ test unrolled_inline_for_skips_contradictory_inline_if_observation_and_keeps_gen
     unit_in.builtin_root = file.module;
     literals.prepare_literals(fc.ref, unit_in);
     do {
-        var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+        var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
         for i in 0usize..range.len_usize() {
             let decl = unit_in.decl(i).unwrap();
             let sig = infra_headers.elaborate_decl_sig(pt.ref, unit_in, decl)# {
@@ -1326,7 +1326,7 @@ test unrolled_inline_for_skips_contradictory_inline_if_observation_and_keeps_gen
     }
     built.unwrap();
     fc.ref.impl_index.* = candidates.freeze();
-    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
     let ft_decl = infra_tests.find(fc.ref, unit_in, "FieldType");
     let _ =
         freeze.elaborate_and_publish_body(pt.ref, unit_in, ft_decl)# {

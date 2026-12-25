@@ -51,7 +51,7 @@ impl Discovery {
         owner: DeclId,
         t: TermId,
     ) -> !DriverErr void where quote fc: *Fcu {
-        var pt = PerThread<fc>.new(0u8);
+        var pt = PerThread<fc>.new(0u16);
         var inf = InferenceArena.new();
         var ptc = PtcSolver.new();
         var builder = BodyIrBuilder.new(owner);

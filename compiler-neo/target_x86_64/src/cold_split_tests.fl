@@ -319,9 +319,9 @@ test cold_block_splitting_emits_text_cold_section_and_pc32_relocs {
         let r_entry = out.product.header.bb_layout.get(entry.index()).unwrap();
         let r_cold = out.product.header.bb_layout.get(cold.index()).unwrap();
         let r_hot = out.product.header.bb_layout.get(hot.index()).unwrap();
-        std.panic.assert_eq(r_entry.section_idx, 0u16);
-        std.panic.assert_eq(r_hot.section_idx, 0u16);
-        std.panic.assert_eq(r_cold.section_idx, 1u16);
+        std.panic.assert_eq(r_entry.section_idx, 0u32);
+        std.panic.assert_eq(r_hot.section_idx, 0u32);
+        std.panic.assert_eq(r_cold.section_idx, 1u32);
         std.panic.assert_eq(r_entry.rel_offset + r_entry.byte_len, r_hot.rel_offset);
 
         let .native_sections { sections, relocs, ... } = out.product.payload.ref else {
@@ -341,7 +341,7 @@ test cold_block_splitting_emits_text_cold_section_and_pc32_relocs {
         let cold_bytes = sections[1usize].bytes.as_slice();
         for ri in 0usize..relocs.len() {
             let rel = relocs.get(ri).unwrap();
-            if rel.section_idx == 0u16 and rel.target == DiskHandle.local_at(1u32).unwrap() {
+            if rel.section_idx == 0u32 and rel.target == DiskHandle.local_at(1u32).unwrap() {
                 std.panic.assert_eq(rel.kind, 2u8); -- R_X86_64_PC32
                 std.panic.assert_eq(rel.addend, r_cold.rel_offset.as(i32) - 4i32);
                 let off = rel.offset.as(usize);
@@ -349,7 +349,7 @@ test cold_block_splitting_emits_text_cold_section_and_pc32_relocs {
                 std.panic.assert_eq(hot_bytes[off - 1usize].*, 0x84u8); -- jz rel32
                 saw_hot_to_cold = true;
             }
-            if rel.section_idx == 1u16 and rel.target == DiskHandle.local_at(0u32).unwrap() {
+            if rel.section_idx == 1u32 and rel.target == DiskHandle.local_at(0u32).unwrap() {
                 std.panic.assert_eq(rel.kind, 2u8); -- R_X86_64_PC32
                 std.panic.assert_eq(rel.addend, r_hot.rel_offset.as(i32) - 4i32);
                 let off = rel.offset.as(usize);

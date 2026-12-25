@@ -816,7 +816,7 @@ test inherited_quote_reads_use_the_carrier_in_the_enclosing_binder {
     let hir = expr_tests.frontend(text, fc.ref.strings);
     let file = input.UnitInput.new(hir.ref, ingest.ingest_file(fc.ref, hir.ref)).unwrap();
     literals.prepare_literals(fc.ref, file);
-    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
     infra_tests.register(file, pt.ref);
     var selected: ?DeclId = null;
     for i in 0usize..file.range.len_usize() {

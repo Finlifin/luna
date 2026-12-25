@@ -427,7 +427,7 @@ fn resolve_projection_ref(b: *Binder, facts: *UnitElab, projection: TypeRef) -> 
         args.push(projection_input(fc, projection, j)!);
     }
 
-    var pt = PerThread<fc>.new(0u8);
+    var pt = PerThread<fc>.new(0u16);
     let outcome =
         luna_resolution
             .normalize_assoc_type(
@@ -475,7 +475,7 @@ fn resolve_projection_call_ref(b: *Binder, facts: *UnitElab, projection: TypeRef
         trait_args.push(projection_input(fc, projection, 5usize + j)!);
     }
 
-    var pt = PerThread<fc>.new(0u8);
+    var pt = PerThread<fc>.new(0u16);
     let outcome =
         luna_resolution
             .normalize_assoc_type(
@@ -733,7 +733,7 @@ test trait_receiver_projections_keep_symbolic_self_in_the_contract {
             );
     let input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
     literals.prepare_literals(fc.ref, input);
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     infra_tests.register(input, pt.ref);
     let iface = infra_tests.find(fc.ref, input, "Apply");
     var unit = UnitElab.new(fc.associated(iface, 0usize).unwrap());

@@ -69,7 +69,7 @@ fn check_source(
     var codes = Vec<u16>.new();
 
     do {
-        var pt = PerThread<fc.ref>.new(0u8);
+        var pt = PerThread<fc.ref>.new(0u16);
         for i in 0usize..range.len_usize() {
             let decl = input.decl(i).unwrap();
             continue while input.owner(decl).unwrap().item_tag
@@ -121,7 +121,7 @@ fn check_source(
     }
 
     do {
-        var pt = PerThread<fc.ref>.new(0u8);
+        var pt = PerThread<fc.ref>.new(0u16);
         let laid = layouts.validate_layouts(pt.ref, input)# {
             emit_diag(d) => {
                 if d.severity == .error_sev {
@@ -135,7 +135,7 @@ fn check_source(
         }
     }
 
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     if eval_consts {
         for i in 0usize..range.len_usize() {
             let decl = input.decl(i).unwrap();
@@ -277,7 +277,7 @@ fn check_two_packages(vault_src: str, app_src: str) -> CheckSummary {
     let inputs = [in_v, in_a];
 
     do {
-        var pt = PerThread<fc.ref>.new(0u8);
+        var pt = PerThread<fc.ref>.new(0u16);
         for fi in 0usize..inputs.len() {
             let inp = inputs[fi].*;
             for i in 0usize..inp.range.len_usize() {
@@ -318,7 +318,7 @@ fn check_two_packages(vault_src: str, app_src: str) -> CheckSummary {
     }
     fc.ref.impl_index.* = builder.freeze();
 
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     for fi in 0usize..inputs.len() {
         let inp = inputs[fi].*;
         for i in 0usize..inp.range.len_usize() {
@@ -704,7 +704,7 @@ test p0_wave8_unannotated_effect_handle_null_and_parameterized_assoc {
     let range = ingest_file(fc.ref, hir.ref);
     let input = UnitInput.new(hir.ref, range).unwrap();
     literals.prepare_literals(fc.ref, input);
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     var hold_decl: ?DeclId = null;
     var ok_decl: ?DeclId = null;
     for i in 0usize..range.len_usize() {
@@ -838,7 +838,7 @@ test p0_wave10_wave12_bodyless_trait_requires_and_verified_subtyping {
     let range = ingest_file(fc.ref, hir.ref);
     let input = UnitInput.new(hir.ref, range).unwrap();
     literals.prepare_literals(fc.ref, input);
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     var op_decl: ?DeclId = null;
     for i in 0usize..range.len_usize() {
         let d = input.decl(i).unwrap();
@@ -984,7 +984,7 @@ test p0_wave17_f16_bf16_exact_body_nodes_and_comptime_arithmetic {
     let range = ingest_file(fc.ref, hir.ref);
     let input = UnitInput.new(hir.ref, range).unwrap();
     literals.prepare_literals(fc.ref, input);
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     for i in 0usize..range.len_usize() {
         let d = input.decl(i).unwrap();
         let sig =

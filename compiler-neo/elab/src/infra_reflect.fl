@@ -427,7 +427,7 @@ fn align_up(n: u64, a: u32) -> ?u64 {
 fn custom_optional(input: UnitInput, subject: TermId) -> ?bool where quote fc: *Fcu {
     var overlay = ingest.protocol_overlay<fc>(input);
     let iface? = overlay.lookup(.option_case) else { return false; }
-    var pt = PerThread<fc>.new(0u8);
+    var pt = PerThread<fc>.new(0u16);
     var inf = luna_pool.InferenceArena.new();
     var solver = luna_resolution.PtcSolver.new();
     let selected = luna_resolution.select_trait_impl(
@@ -1170,7 +1170,7 @@ test local_symbol_arguments_force_dependent_field_results_in_the_current_frame {
     var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
     input.builtin_root = file.module;
     literals.prepare_literals(fc.ref, input);
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     infra_tests.register(input, pt.ref);
     let functions = ["Field", "read", "inspect"];
     for i in 0usize..functions.len() {
@@ -1214,7 +1214,7 @@ test bounded_stack_bytes_certifies_bounded_and_rejects_recursive_functions {
     var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
     input.builtin_root = file.module;
     literals.prepare_literals(fc.ref, input);
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     infra_tests.register(input, pt.ref);
     let helper = infra_tests.find(fc.ref, input, "bound_of");
     let helper_body = freeze.elaborate_and_publish_body(pt.ref, input, helper)# {
@@ -1277,7 +1277,7 @@ test multilevel_enum_reflection_and_header_names_use_full_dotted_paths {
     var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
     input.builtin_root = file.module;
     literals.prepare_literals(fc.ref, input);
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     infra_tests.register(input, pt.ref);
 
     -- Published FCU field_names and reflection `members(names = true)` both store full dotted paths.
@@ -1319,7 +1319,7 @@ test layout_queries_unpublished_hir_then_uses_published_fields {
     std.panic.assert(fc.ref.decls.signature(decl).is_none());
     std.panic.assert_eq(layout(fc.ref, t, 0u32, 0u32, .input = input).unwrap(), 8u64);
     std.panic.assert_eq(layout(fc.ref, t, 4u32, 1u32, .input = input).unwrap(), 4u64);
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     infra_tests.register(input, pt.ref);
     std.panic.assert_eq(layout(fc.ref, t, 0u32, 0u32).unwrap(), 8u64);
 }

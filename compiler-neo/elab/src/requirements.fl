@@ -811,7 +811,7 @@ where
 {
     return while not constrained(callee.input.*, owner);
     let fc = caller.fc.*;
-    var pt = PerThread<fc>.new(0u8);
+    var pt = PerThread<fc>.new(0u16);
     if caller.evidence.* is live? do {
         if live.owner.* == caller.decl.* or caller.alias_args.*.is_some() {
             return check(
@@ -1419,7 +1419,7 @@ test deferred_bound_reduces_unpublished_comptime_predicates {
     unit_in.builtin_root = file.module;
     literals.prepare_literals(fc.ref, unit_in);
     do {
-        var pt = PerThread<fc.ref>.new(0u8);
+        var pt = PerThread<fc.ref>.new(0u16);
         for i in 0usize..range.len_usize() {
             let decl = unit_in.decl(i).unwrap();
             continue while unit_in.owner(decl).unwrap().item_tag
@@ -1457,7 +1457,7 @@ test deferred_bound_reduces_unpublished_comptime_predicates {
 
     -- Deliberately elaborate `run_ok` / `run_bad` BEFORE `TupleElemType` / `non_empty` / `tail_types`
     -- bodies are published in `fc.decls`, mirroring `driver/src/jobs.fl`'s local-before-public order.
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     let ok_id = infra_tests.find(fc.ref, unit_in, "run_ok");
     let ok_res = freeze.elaborate_fn_body(pt.ref, unit_in, ok_id)# {
         luna_base.emit_diag(

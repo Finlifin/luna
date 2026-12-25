@@ -17,7 +17,7 @@ test freeze_commits_a_checked_body_and_rejects_unresolved_or_local_terms {
     let input = UnitInput.new(hir.ref, ingest_file(fc.ref, hir.ref)).unwrap();
     let id = input.decl(0usize).unwrap();
     do {
-        var pt = PerThread<fc.ref>.new(0u8);
+        var pt = PerThread<fc.ref>.new(0u16);
         register(input, pt.ref);
         let done = elaborate_and_publish_body(pt.ref, input, id)# {
             emit_diag(_) => std.panic.panic("unexpected freeze failure"),
@@ -99,7 +99,7 @@ test runtime_functions_retain_only_closed_comptime_results {
             fc.ref.strings,
         );
     let input = UnitInput.new(hir.ref, ingest_file(fc.ref, hir.ref)).unwrap();
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     register(input, pt.ref);
     let ir = freeze.elaborate_fn_body(pt.ref, input, input.decl(1usize).unwrap())# {
         emit_diag(_) => std.panic.panic("constant call"),
@@ -130,7 +130,7 @@ test guarded_transfers_only_evaluate_the_taken_payload {
             fc.ref.strings,
         );
     let input = UnitInput.new(hir.ref, ingest_file(fc.ref, hir.ref)).unwrap();
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     register(input, pt.ref);
     let ir = freeze.elaborate_fn_body(pt.ref, input, input.decl(1usize).unwrap())# {
         emit_diag(_) => std.panic.panic("guarded evaluation"),

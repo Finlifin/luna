@@ -521,6 +521,7 @@ where
                     let child_rid = children.child_rids[eidx].*;
                     c_cur = children.next.get(eidx).unwrap_or(0u32);
                     continue while visited.get(child_rid.index()).unwrap_or(true);
+                    break while ae.hit_node_budget.*;
                     ae.try_push_scope()!;
                     val_to_ae.try_push_scope()!;
                     ae_to_live_val.try_push_scope()!;
@@ -546,162 +547,127 @@ where
             }
         }
 
-        let out_val = FlowValId.out_at(nid.raw_u32()).ok_or(AllocErr.InvalidLayout)!;
-
-        -- 1. const_int（纯内联常量）
-        if hot.op.code() == FlowOpKind.const_int.code() and not hot.flags.is_packet {
-            let ae_c = ae.try_add_const(hot.result_ty, hot.data)!;
-            val_to_ae.try_insert(out_val.raw_u32(), ae_c)!;
-            val_to_const.try_insert(out_val.raw_u32(), hot.data)!;
-            ae_to_live_val.try_set_if_absent(ae_c.index(), out_val.raw_u32())!;
-            stats.nodes_ingested.* += 1u32;
-            rebuilt_nodes.try_push(raw_nid)!;
-            continue;
-        }
-
-        if not hot.flags.is_packet or hot.flags.has_state_edge or hot.flags.is_volatile {
-            rebuilt_nodes.try_push(raw_nid)!;
-            continue;
-        }
-
-        -- 2. int_unary: bit_not (`aux[0] == 1`) 与 int_neg (`aux` 空或 `aux[0] == 0`)
-        if hot.op.code() == FlowOpKind.int_unary.code() {
-            if graph.decode_packet(nid) is pkt? do {
-                if pkt.val_in.len_usize() == 1usize {
-                    let aux0 = if pkt.aux.len_usize() >= 1usize {
-                        graph.packet_aux(pkt, 0usize).unwrap_or(0u32)
-                    } else {
-                        0u32
-                    }
-                    let is_not = aux0 == 1u32;
-                    let is_neg = aux0 == 0u32 and hot.flags.no_trap;
-                    if is_not or is_neg {
-                        let sub = if is_not { AeSubOp.bit_not } else { AeSubOp.int_neg }
-                        let raw_s = graph.packet_val_in(pkt, 0usize).unwrap();
-                        let (_, src_ae) =
-                            try_get_or_add_ae_val(
-                                graph,
-                                ae,
-                                val_to_ae,
-                                ae_to_live_val,
-                                val_remap,
-                                raw_s,
-                                hot.result_ty,
-                            )!;
-                        let res_ae = ae.try_add_unary_data(.int_unary, sub, hot.result_ty, src_ae, 0u64)!;
-                        val_to_ae.try_insert(out_val.raw_u32(), res_ae)!;
-                        if ae.const_val_of(res_ae) is cv? do {
-                            val_to_const.try_insert(out_val.raw_u32(), cv)!;
-                        }
-                        stats.nodes_ingested.* += 1u32;
-                        let done =
-                            try_commit_ae_simple_rewrite(
-                                graph,
-                                ae,
-                                nid,
-                                hot,
-                                out_val,
-                                res_ae,
-                                ae_to_live_val,
-                                val_to_const,
-                                val_remap,
-                                stats,
-                                true,
-                            )!;
-                        if not done {
-                            let best_id = ae.best_of(res_ae).unwrap_or(res_ae);
-                            ae_to_live_val.try_set_if_absent(best_id.index(), out_val.raw_u32())!;
-                        }
-                    }
-                }
+        if not ae.hit_node_budget.* {
+            let changed = try_visit_node_ae(
+                graph,
+                rid,
+                nid,
+                hot,
+                ae,
+                val_to_ae,
+                ae_to_live_val,
+                val_to_const,
+                val_remap,
+                rebuilt_nodes.ref,
+                stats,
+            )! {
+                EGraphErr.NodeBudgetExceeded => false,
             }
-            rebuilt_nodes.try_push(raw_nid)!;
-            continue;
-        }
-
-        -- 3. scalar_cmp (`val_in.len == 2`, `aux[0] = FlowCmpKind`, `no_trap`；严禁摄入浮点操作数以防 NaN 自反误折叠！)
-        if hot.op.code() == FlowOpKind.scalar_cmp.code() and hot.flags.no_trap {
-            if graph.decode_packet(nid) is pkt? do {
-                if pkt.val_in.len_usize() == 2usize and pkt.aux.len_usize() == 1usize {
-                    let cc_raw = graph.packet_aux(pkt, 0usize).unwrap();
-                    let raw_l = graph.packet_val_in(pkt, 0usize).unwrap();
-                    let raw_r = graph.packet_val_in(pkt, 1usize).unwrap();
-                    let l_res =
-                        FlowValId.new(val_remap.resolve_transitive(raw_l.raw_u32())).unwrap_or(raw_l);
-                    let r_res =
-                        FlowValId.new(val_remap.resolve_transitive(raw_r.raw_u32())).unwrap_or(raw_r);
-                    let l_is_float = is_float_ty(operand_ty_of(graph, l_res, hot.result_ty));
-                    let r_is_float = is_float_ty(operand_ty_of(graph, r_res, hot.result_ty));
-                    if not l_is_float and not r_is_float {
-                        let (_, lhs_ae) =
-                            try_get_or_add_ae_val(
-                                graph,
-                                ae,
-                                val_to_ae,
-                                ae_to_live_val,
-                                val_remap,
-                                l_res,
-                                hot.result_ty,
-                            )!;
-                        let (_, rhs_ae) =
-                            try_get_or_add_ae_val(
-                                graph,
-                                ae,
-                                val_to_ae,
-                                ae_to_live_val,
-                                val_remap,
-                                r_res,
-                                hot.result_ty,
-                            )!;
-                        let res_ae =
-                            ae
-                                .try_add_binary_data(
-                                    .scalar_cmp,
-                                    .scalar_cmp,
-                                    hot.result_ty,
-                                    lhs_ae,
-                                    rhs_ae,
-                                    cc_raw.as(u64),
-                                )!;
-                        val_to_ae.try_insert(out_val.raw_u32(), res_ae)!;
-                        if ae.const_val_of(res_ae) is cv? do {
-                            val_to_const.try_insert(out_val.raw_u32(), cv)!;
-                        }
-                        stats.nodes_ingested.* += 1u32;
-                        let done =
-                            try_commit_ae_simple_rewrite(
-                                graph,
-                                ae,
-                                nid,
-                                hot,
-                                out_val,
-                                res_ae,
-                                ae_to_live_val,
-                                val_to_const,
-                                val_remap,
-                                stats,
-                                true,
-                            )!;
-                        if not done {
-                            let best_id = ae.best_of(res_ae).unwrap_or(res_ae);
-                            ae_to_live_val.try_set_if_absent(best_id.index(), out_val.raw_u32())!;
-                        }
-                    }
-                }
+            if changed {
+                region_list_changed = true;
             }
-            rebuilt_nodes.try_push(raw_nid)!;
-            continue;
         }
+        rebuilt_nodes.try_push(raw_nid)!;
+    }
 
-        -- 4. scalar_conv (`val_in.len == 1`, `aux.len <= 1`, `no_trap`)
-        if hot.op.code() == FlowOpKind.scalar_conv.code() and hot.flags.no_trap {
-            if graph.decode_packet(nid) is pkt? do {
-                if pkt.val_in.len_usize() == 1usize and pkt.aux.len_usize() <= 1usize {
-                    let conv_k = if pkt.aux.len_usize() == 1usize {
-                        graph.packet_aux(pkt, 0usize).unwrap().as(u64)
-                    } else {
-                        0u64
-                    }
+    if region_list_changed {
+        var next_rrow = graph.region_row(rid).ok_or(EGraphErr.InvalidNodeId)!;
+        next_rrow.nodes = graph.try_push_extra_words(rebuilt_nodes.as_slice())!;
+        graph.try_update_region_row(rid, next_rrow)! {
+            AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
+            AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
+            _ => return error EGraphErr.InvalidNodeId,
+        }
+    }
+}
+
+fn try_visit_node_ae(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    rid: FlowRegionId,
+    nid: FlowNodeId,
+    hot: FlowNodeHotRow,
+    ae: *AeGraph<.A = A, .allocator = alloc>,
+    val_to_ae: *ScopedU32ToAeMap<.A = A, .allocator = alloc>,
+    ae_to_live_val: *ScopedDenseU32Map<.A = A, .allocator = alloc>,
+    val_to_const: *ScopedU32ToU64Map<.A = A, .allocator = alloc>,
+    val_remap: *ScopedU32ToU32Map<.A = A, .allocator = alloc>,
+    rebuilt_nodes: *Vec<u32, .A = A, .allocator = alloc>,
+    stats: *FlowRewriteStats,
+) -> ![AllocErr, EGraphErr] bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        modify(
+            graph,
+            ae,
+            val_to_ae,
+            ae_to_live_val,
+            val_to_const,
+            val_remap,
+            rebuilt_nodes,
+            stats,
+            A.as(Allocator).alloc_state_view(alloc),
+        )
+            and read(.heap)
+            and write(.heap)
+            and kill(
+                graph.hot_view(),
+                graph.cold_view(),
+                graph.region_view(),
+                graph.extra_view(),
+                graph.state_view(),
+                graph.undo_view(),
+                graph.env_view(),
+                ae.nodes_view(),
+                ae.gvn_view(),
+                ae.gvn_buckets_view(),
+                ae.scope_view(),
+                val_to_ae.buckets_view(),
+                val_to_ae.entries_view(),
+                val_to_ae.scope_view(),
+                ae_to_live_val.vals_view(),
+                ae_to_live_val.undo_view(),
+                ae_to_live_val.scope_view(),
+                val_to_const.buckets_view(),
+                val_to_const.entries_view(),
+                val_to_const.scope_view(),
+                val_remap.buckets_view(),
+                val_remap.entries_view(),
+                rebuilt_nodes.storage_view(),
+                .heap,
+            )
+            and system(),
+{
+    let out_val = FlowValId.out_at(nid.raw_u32()).ok_or(AllocErr.InvalidLayout)!;
+    var list_changed = false;
+
+    -- 1. const_int（纯内联常量）
+    if hot.op.code() == FlowOpKind.const_int.code() and not hot.flags.is_packet {
+        let ae_c = ae.try_add_const(hot.result_ty, hot.data)!;
+        val_to_ae.try_insert(out_val.raw_u32(), ae_c)!;
+        val_to_const.try_insert(out_val.raw_u32(), hot.data)!;
+        ae_to_live_val.try_set_if_absent(ae_c.index(), out_val.raw_u32())!;
+        stats.nodes_ingested.* += 1u32;
+        return false;
+    }
+
+    return false while not hot.flags.is_packet or hot.flags.has_state_edge or hot.flags.is_volatile;
+
+    -- 2. int_unary: bit_not (`aux[0] == 1`) 与 int_neg (`aux` 空或 `aux[0] == 0`)
+    if hot.op.code() == FlowOpKind.int_unary.code() {
+        if graph.decode_packet(nid) is pkt? do {
+            if pkt.val_in.len_usize() == 1usize {
+                let aux0 = if pkt.aux.len_usize() >= 1usize {
+                    graph.packet_aux(pkt, 0usize).unwrap_or(0u32)
+                } else {
+                    0u32
+                }
+                let is_not = aux0 == 1u32;
+                let is_neg = aux0 == 0u32 and hot.flags.no_trap;
+                if is_not or is_neg {
+                    let sub = if is_not { AeSubOp.bit_not } else { AeSubOp.int_neg }
                     let raw_s = graph.packet_val_in(pkt, 0usize).unwrap();
                     let (_, src_ae) =
                         try_get_or_add_ae_val(
@@ -713,8 +679,7 @@ where
                             raw_s,
                             hot.result_ty,
                         )!;
-                    let res_ae =
-                        ae.try_add_unary_data(.scalar_conv, .scalar_conv, hot.result_ty, src_ae, conv_k)!;
+                    let res_ae = ae.try_add_unary_data(.int_unary, sub, hot.result_ty, src_ae, 0u64)!;
                     val_to_ae.try_insert(out_val.raw_u32(), res_ae)!;
                     if ae.const_val_of(res_ae) is cv? do {
                         val_to_const.try_insert(out_val.raw_u32(), cv)!;
@@ -740,212 +705,22 @@ where
                     }
                 }
             }
-            rebuilt_nodes.try_push(raw_nid)!;
-            continue;
         }
+        return false;
+    }
 
-        -- 5. ptr_field (`val_in.len == 1`, `aux.len == 1`, `no_trap`): `ptr_field(p, 0) => p` 与嵌套偏移合并
-        if hot.op.code() == FlowOpKind.ptr_field.code() and hot.flags.no_trap {
-            if graph.decode_packet(nid) is pkt? do {
-                if pkt.val_in.len_usize() == 1usize and pkt.aux.len_usize() == 1usize {
-                    let orig_off = graph.packet_aux(pkt, 0usize).unwrap();
-                    let raw_b = graph.packet_val_in(pkt, 0usize).unwrap();
-                    let (orig_base, base_ae) =
-                        try_get_or_add_ae_val(
-                            graph,
-                            ae,
-                            val_to_ae,
-                            ae_to_live_val,
-                            val_remap,
-                            raw_b,
-                            hot.result_ty,
-                        )!;
-                    let res_ae =
-                        ae
-                            .try_add_unary_data(
-                                .ptr_field,
-                                .ptr_field,
-                                hot.result_ty,
-                                base_ae,
-                                orig_off.as(u64),
-                            )!;
-                    val_to_ae.try_insert(out_val.raw_u32(), res_ae)!;
-                    stats.nodes_ingested.* += 1u32;
-                    let done =
-                        try_commit_ae_simple_rewrite(
-                            graph,
-                            ae,
-                            nid,
-                            hot,
-                            out_val,
-                            res_ae,
-                            ae_to_live_val,
-                            val_to_const,
-                            val_remap,
-                            stats,
-                            false,
-                        )!;
-                    if not done {
-                        let best_id = ae.best_of(res_ae).unwrap_or(res_ae);
-                        if ae.row(best_id) is brow? do {
-                            if brow.sub_op.code() == AeSubOp.ptr_field.code() {
-                                if brow.lhs is new_base_ae? do {
-                                    let (_, peek_fv) =
-                                        peek_ae_child_resolution(ae, new_base_ae, ae_to_live_val, 0usize);
-                                    if peek_fv is new_base_fv? do {
-                                        let new_off = brow.data.as(u32);
-                                        if
-                                            new_base_fv.raw_u32() != orig_base.raw_u32()
-                                                or new_off != orig_off
-                                        {
-                                            try_rewrite_ptr_field_packet(
-                                                graph,
-                                                nid,
-                                                hot,
-                                                new_base_fv,
-                                                new_off,
-                                            )!;
-                                            stats.nodes_rewritten.* += 1u32;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        ae_to_live_val.try_set_if_absent(best_id.index(), out_val.raw_u32())!;
-                    }
-                }
-            }
-            rebuilt_nodes.try_push(raw_nid)!;
-            continue;
-        }
-
-        -- 6. ptr_elem (`val_in.len == 2`, `aux.len <= 2`, `no_trap`): `ptr_elem(p, 0) => p` + CSE
-        if hot.op.code() == FlowOpKind.ptr_elem.code() and hot.flags.no_trap {
-            if graph.decode_packet(nid) is pkt? do {
-                if
-                    pkt.val_in.len_usize() == 2usize
-                        and pkt.aux.len_usize() >= 1usize
-                        and pkt.aux.len_usize() <= 2usize
-                {
-                    let a0 = graph.packet_aux(pkt, 0usize).unwrap();
-                    let a1 = if pkt.aux.len_usize() == 2usize {
-                        graph.packet_aux(pkt, 1usize).unwrap()
-                    } else {
-                        0u32
-                    }
-                    let pe_data = bit_or(a0.as(u64), a1.as(u64).wrapping_shl(32u32));
-                    let raw_b = graph.packet_val_in(pkt, 0usize).unwrap();
-                    let raw_i = graph.packet_val_in(pkt, 1usize).unwrap();
-                    let (_, base_ae) =
-                        try_get_or_add_ae_val(
-                            graph,
-                            ae,
-                            val_to_ae,
-                            ae_to_live_val,
-                            val_remap,
-                            raw_b,
-                            hot.result_ty,
-                        )!;
-                    let (_, idx_ae) =
-                        try_get_or_add_ae_val(
-                            graph,
-                            ae,
-                            val_to_ae,
-                            ae_to_live_val,
-                            val_remap,
-                            raw_i,
-                            hot.result_ty,
-                        )!;
-                    let res_ae =
-                        ae
-                            .try_add_binary_data(
-                                .ptr_elem,
-                                .ptr_elem,
-                                hot.result_ty,
-                                base_ae,
-                                idx_ae,
-                                pe_data,
-                            )!;
-                    val_to_ae.try_insert(out_val.raw_u32(), res_ae)!;
-                    stats.nodes_ingested.* += 1u32;
-                    let done =
-                        try_commit_ae_simple_rewrite(
-                            graph,
-                            ae,
-                            nid,
-                            hot,
-                            out_val,
-                            res_ae,
-                            ae_to_live_val,
-                            val_to_const,
-                            val_remap,
-                            stats,
-                            false,
-                        )!;
-                    if not done {
-                        let best_id = ae.best_of(res_ae).unwrap_or(res_ae);
-                        ae_to_live_val.try_set_if_absent(best_id.index(), out_val.raw_u32())!;
-                    }
-                }
-            }
-            rebuilt_nodes.try_push(raw_nid)!;
-            continue;
-        }
-
-        -- 7. float_unary / float_binary / simd_op：严格精确恒等 GVN/CSE（严禁不安全浮点代数重写！）
-        if hot.op.code() == FlowOpKind.float_unary.code() and hot.flags.no_trap {
-            if graph.decode_packet(nid) is pkt? do {
-                if pkt.val_in.len_usize() == 1usize and pkt.aux.len_usize() <= 1usize {
-                    let faux = if pkt.aux.len_usize() == 1usize {
-                        graph.packet_aux(pkt, 0usize).unwrap().as(u64)
-                    } else {
-                        0u64
-                    }
-                    let raw_s = graph.packet_val_in(pkt, 0usize).unwrap();
-                    let (_, src_ae) =
-                        try_get_or_add_ae_val(
-                            graph,
-                            ae,
-                            val_to_ae,
-                            ae_to_live_val,
-                            val_remap,
-                            raw_s,
-                            hot.result_ty,
-                        )!;
-                    let res_ae =
-                        ae.try_add_unary_data(.float_unary, .float_unary, hot.result_ty, src_ae, faux)!;
-                    val_to_ae.try_insert(out_val.raw_u32(), res_ae)!;
-                    stats.nodes_ingested.* += 1u32;
-                    let done =
-                        try_commit_ae_simple_rewrite(
-                            graph,
-                            ae,
-                            nid,
-                            hot,
-                            out_val,
-                            res_ae,
-                            ae_to_live_val,
-                            val_to_const,
-                            val_remap,
-                            stats,
-                            false,
-                        )!;
-                    if not done {
-                        let best_id = ae.best_of(res_ae).unwrap_or(res_ae);
-                        ae_to_live_val.try_set_if_absent(best_id.index(), out_val.raw_u32())!;
-                    }
-                }
-            }
-            rebuilt_nodes.try_push(raw_nid)!;
-            continue;
-        }
-
-        if hot.op.code() == FlowOpKind.float_binary.code() and hot.flags.no_trap {
-            if graph.decode_packet(nid) is pkt? do {
-                if pkt.val_in.len_usize() == 2usize and pkt.aux.len_usize() == 1usize {
-                    let faux = graph.packet_aux(pkt, 0usize).unwrap().as(u64);
-                    let raw_l = graph.packet_val_in(pkt, 0usize).unwrap();
-                    let raw_r = graph.packet_val_in(pkt, 1usize).unwrap();
+    -- 3. scalar_cmp (`val_in.len == 2`, `aux[0] = FlowCmpKind`, `no_trap`；严禁摄入浮点操作数以防 NaN 自反误折叠！)
+    if hot.op.code() == FlowOpKind.scalar_cmp.code() and hot.flags.no_trap {
+        if graph.decode_packet(nid) is pkt? do {
+            if pkt.val_in.len_usize() == 2usize and pkt.aux.len_usize() == 1usize {
+                let cc_raw = graph.packet_aux(pkt, 0usize).unwrap();
+                let raw_l = graph.packet_val_in(pkt, 0usize).unwrap();
+                let raw_r = graph.packet_val_in(pkt, 1usize).unwrap();
+                let l_res = FlowValId.new(val_remap.resolve_transitive(raw_l.raw_u32())).unwrap_or(raw_l);
+                let r_res = FlowValId.new(val_remap.resolve_transitive(raw_r.raw_u32())).unwrap_or(raw_r);
+                let l_is_float = is_float_ty(operand_ty_of(graph, l_res, hot.result_ty));
+                let r_is_float = is_float_ty(operand_ty_of(graph, r_res, hot.result_ty));
+                if not l_is_float and not r_is_float {
                     let (_, lhs_ae) =
                         try_get_or_add_ae_val(
                             graph,
@@ -953,7 +728,7 @@ where
                             val_to_ae,
                             ae_to_live_val,
                             val_remap,
-                            raw_l,
+                            l_res,
                             hot.result_ty,
                         )!;
                     let (_, rhs_ae) =
@@ -963,19 +738,415 @@ where
                             val_to_ae,
                             ae_to_live_val,
                             val_remap,
-                            raw_r,
+                            r_res,
                             hot.result_ty,
                         )!;
                     let res_ae =
                         ae
                             .try_add_binary_data(
-                                .float_binary,
-                                .float_binary,
+                                .scalar_cmp,
+                                .scalar_cmp,
                                 hot.result_ty,
                                 lhs_ae,
                                 rhs_ae,
-                                faux,
+                                cc_raw.as(u64),
                             )!;
+                    val_to_ae.try_insert(out_val.raw_u32(), res_ae)!;
+                    if ae.const_val_of(res_ae) is cv? do {
+                        val_to_const.try_insert(out_val.raw_u32(), cv)!;
+                    }
+                    stats.nodes_ingested.* += 1u32;
+                    let done =
+                        try_commit_ae_simple_rewrite(
+                            graph,
+                            ae,
+                            nid,
+                            hot,
+                            out_val,
+                            res_ae,
+                            ae_to_live_val,
+                            val_to_const,
+                            val_remap,
+                            stats,
+                            true,
+                        )!;
+                    if not done {
+                        let best_id = ae.best_of(res_ae).unwrap_or(res_ae);
+                        ae_to_live_val.try_set_if_absent(best_id.index(), out_val.raw_u32())!;
+                    }
+                }
+            }
+        }
+        return false;
+    }
+
+    -- 4. scalar_conv (`val_in.len == 1`, `aux.len <= 1`, `no_trap`)
+    if hot.op.code() == FlowOpKind.scalar_conv.code() and hot.flags.no_trap {
+        if graph.decode_packet(nid) is pkt? do {
+            if pkt.val_in.len_usize() == 1usize and pkt.aux.len_usize() <= 1usize {
+                let conv_k = if pkt.aux.len_usize() == 1usize {
+                    graph.packet_aux(pkt, 0usize).unwrap().as(u64)
+                } else {
+                    0u64
+                }
+                let raw_s = graph.packet_val_in(pkt, 0usize).unwrap();
+                let (_, src_ae) =
+                    try_get_or_add_ae_val(
+                        graph,
+                        ae,
+                        val_to_ae,
+                        ae_to_live_val,
+                        val_remap,
+                        raw_s,
+                        hot.result_ty,
+                    )!;
+                let res_ae =
+                    ae.try_add_unary_data(.scalar_conv, .scalar_conv, hot.result_ty, src_ae, conv_k)!;
+                val_to_ae.try_insert(out_val.raw_u32(), res_ae)!;
+                if ae.const_val_of(res_ae) is cv? do {
+                    val_to_const.try_insert(out_val.raw_u32(), cv)!;
+                }
+                stats.nodes_ingested.* += 1u32;
+                let done =
+                    try_commit_ae_simple_rewrite(
+                        graph,
+                        ae,
+                        nid,
+                        hot,
+                        out_val,
+                        res_ae,
+                        ae_to_live_val,
+                        val_to_const,
+                        val_remap,
+                        stats,
+                        true,
+                    )!;
+                if not done {
+                    let best_id = ae.best_of(res_ae).unwrap_or(res_ae);
+                    ae_to_live_val.try_set_if_absent(best_id.index(), out_val.raw_u32())!;
+                }
+            }
+        }
+        return false;
+    }
+
+    -- 5. ptr_field (`val_in.len == 1`, `aux.len == 1`, `no_trap`): `ptr_field(p, 0) => p` 与嵌套偏移合并
+    if hot.op.code() == FlowOpKind.ptr_field.code() and hot.flags.no_trap {
+        if graph.decode_packet(nid) is pkt? do {
+            if pkt.val_in.len_usize() == 1usize and pkt.aux.len_usize() == 1usize {
+                let orig_off = graph.packet_aux(pkt, 0usize).unwrap();
+                let raw_b = graph.packet_val_in(pkt, 0usize).unwrap();
+                let (orig_base, base_ae) =
+                    try_get_or_add_ae_val(
+                        graph,
+                        ae,
+                        val_to_ae,
+                        ae_to_live_val,
+                        val_remap,
+                        raw_b,
+                        hot.result_ty,
+                    )!;
+                let res_ae =
+                    ae
+                        .try_add_unary_data(
+                            .ptr_field,
+                            .ptr_field,
+                            hot.result_ty,
+                            base_ae,
+                            orig_off.as(u64),
+                        )!;
+                val_to_ae.try_insert(out_val.raw_u32(), res_ae)!;
+                stats.nodes_ingested.* += 1u32;
+                let done =
+                    try_commit_ae_simple_rewrite(
+                        graph,
+                        ae,
+                        nid,
+                        hot,
+                        out_val,
+                        res_ae,
+                        ae_to_live_val,
+                        val_to_const,
+                        val_remap,
+                        stats,
+                        false,
+                    )!;
+                if not done {
+                    let best_id = ae.best_of(res_ae).unwrap_or(res_ae);
+                    if ae.row(best_id) is brow? do {
+                        if brow.sub_op.code() == AeSubOp.ptr_field.code() {
+                            if brow.lhs is new_base_ae? do {
+                                let (_, peek_fv) =
+                                    peek_ae_child_resolution(ae, new_base_ae, ae_to_live_val, 0usize);
+                                if peek_fv is new_base_fv? do {
+                                    let new_off = brow.data.as(u32);
+                                    if new_base_fv.raw_u32() != orig_base.raw_u32() or new_off != orig_off {
+                                        try_rewrite_ptr_field_packet(
+                                            graph,
+                                            nid,
+                                            hot,
+                                            new_base_fv,
+                                            new_off,
+                                        )!;
+                                        stats.nodes_rewritten.* += 1u32;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ae_to_live_val.try_set_if_absent(best_id.index(), out_val.raw_u32())!;
+                }
+            }
+        }
+        return false;
+    }
+
+    -- 6. ptr_elem (`val_in.len == 2`, `aux.len <= 2`, `no_trap`): `ptr_elem(p, 0) => p` + CSE
+    if hot.op.code() == FlowOpKind.ptr_elem.code() and hot.flags.no_trap {
+        if graph.decode_packet(nid) is pkt? do {
+            if
+                pkt.val_in.len_usize() == 2usize
+                    and pkt.aux.len_usize() >= 1usize
+                    and pkt.aux.len_usize() <= 2usize
+            {
+                let a0 = graph.packet_aux(pkt, 0usize).unwrap();
+                let a1 = if pkt.aux.len_usize() == 2usize {
+                    graph.packet_aux(pkt, 1usize).unwrap()
+                } else {
+                    0u32
+                }
+                let pe_data = bit_or(a0.as(u64), a1.as(u64).wrapping_shl(32u32));
+                let raw_b = graph.packet_val_in(pkt, 0usize).unwrap();
+                let raw_i = graph.packet_val_in(pkt, 1usize).unwrap();
+                let (_, base_ae) =
+                    try_get_or_add_ae_val(
+                        graph,
+                        ae,
+                        val_to_ae,
+                        ae_to_live_val,
+                        val_remap,
+                        raw_b,
+                        hot.result_ty,
+                    )!;
+                let (_, idx_ae) =
+                    try_get_or_add_ae_val(
+                        graph,
+                        ae,
+                        val_to_ae,
+                        ae_to_live_val,
+                        val_remap,
+                        raw_i,
+                        hot.result_ty,
+                    )!;
+                let res_ae =
+                    ae.try_add_binary_data(.ptr_elem, .ptr_elem, hot.result_ty, base_ae, idx_ae, pe_data)!;
+                val_to_ae.try_insert(out_val.raw_u32(), res_ae)!;
+                stats.nodes_ingested.* += 1u32;
+                let done =
+                    try_commit_ae_simple_rewrite(
+                        graph,
+                        ae,
+                        nid,
+                        hot,
+                        out_val,
+                        res_ae,
+                        ae_to_live_val,
+                        val_to_const,
+                        val_remap,
+                        stats,
+                        false,
+                    )!;
+                if not done {
+                    let best_id = ae.best_of(res_ae).unwrap_or(res_ae);
+                    ae_to_live_val.try_set_if_absent(best_id.index(), out_val.raw_u32())!;
+                }
+            }
+        }
+        return false;
+    }
+
+    -- 7. float_unary / float_binary / simd_op：严格精确恒等 GVN/CSE（严禁不安全浮点代数重写！）
+    if hot.op.code() == FlowOpKind.float_unary.code() and hot.flags.no_trap {
+        if graph.decode_packet(nid) is pkt? do {
+            if pkt.val_in.len_usize() == 1usize and pkt.aux.len_usize() <= 1usize {
+                let faux = if pkt.aux.len_usize() == 1usize {
+                    graph.packet_aux(pkt, 0usize).unwrap().as(u64)
+                } else {
+                    0u64
+                }
+                let raw_s = graph.packet_val_in(pkt, 0usize).unwrap();
+                let (_, src_ae) =
+                    try_get_or_add_ae_val(
+                        graph,
+                        ae,
+                        val_to_ae,
+                        ae_to_live_val,
+                        val_remap,
+                        raw_s,
+                        hot.result_ty,
+                    )!;
+                let res_ae =
+                    ae.try_add_unary_data(.float_unary, .float_unary, hot.result_ty, src_ae, faux)!;
+                val_to_ae.try_insert(out_val.raw_u32(), res_ae)!;
+                stats.nodes_ingested.* += 1u32;
+                let done =
+                    try_commit_ae_simple_rewrite(
+                        graph,
+                        ae,
+                        nid,
+                        hot,
+                        out_val,
+                        res_ae,
+                        ae_to_live_val,
+                        val_to_const,
+                        val_remap,
+                        stats,
+                        false,
+                    )!;
+                if not done {
+                    let best_id = ae.best_of(res_ae).unwrap_or(res_ae);
+                    ae_to_live_val.try_set_if_absent(best_id.index(), out_val.raw_u32())!;
+                }
+            }
+        }
+        return false;
+    }
+
+    if hot.op.code() == FlowOpKind.float_binary.code() and hot.flags.no_trap {
+        if graph.decode_packet(nid) is pkt? do {
+            if pkt.val_in.len_usize() == 2usize and pkt.aux.len_usize() == 1usize {
+                let faux = graph.packet_aux(pkt, 0usize).unwrap().as(u64);
+                let raw_l = graph.packet_val_in(pkt, 0usize).unwrap();
+                let raw_r = graph.packet_val_in(pkt, 1usize).unwrap();
+                let (_, lhs_ae) =
+                    try_get_or_add_ae_val(
+                        graph,
+                        ae,
+                        val_to_ae,
+                        ae_to_live_val,
+                        val_remap,
+                        raw_l,
+                        hot.result_ty,
+                    )!;
+                let (_, rhs_ae) =
+                    try_get_or_add_ae_val(
+                        graph,
+                        ae,
+                        val_to_ae,
+                        ae_to_live_val,
+                        val_remap,
+                        raw_r,
+                        hot.result_ty,
+                    )!;
+                let res_ae =
+                    ae
+                        .try_add_binary_data(
+                            .float_binary,
+                            .float_binary,
+                            hot.result_ty,
+                            lhs_ae,
+                            rhs_ae,
+                            faux,
+                        )!;
+                val_to_ae.try_insert(out_val.raw_u32(), res_ae)!;
+                stats.nodes_ingested.* += 1u32;
+                let done =
+                    try_commit_ae_simple_rewrite(
+                        graph,
+                        ae,
+                        nid,
+                        hot,
+                        out_val,
+                        res_ae,
+                        ae_to_live_val,
+                        val_to_const,
+                        val_remap,
+                        stats,
+                        false,
+                    )!;
+                if not done {
+                    let best_id = ae.best_of(res_ae).unwrap_or(res_ae);
+                    ae_to_live_val.try_set_if_absent(best_id.index(), out_val.raw_u32())!;
+                }
+            }
+        }
+        return false;
+    }
+
+    if hot.op.code() == FlowOpKind.simd_op.code() and hot.flags.no_trap {
+        if graph.decode_packet(nid) is pkt? do {
+            if pack_simd_aux_u64(graph, pkt) is saux? do {
+                let n_in = pkt.val_in.len_usize();
+                var res_ae_opt: ?AeNodeId = null;
+                if n_in == 1usize {
+                    let (_, a0) =
+                        try_get_or_add_ae_val(
+                            graph,
+                            ae,
+                            val_to_ae,
+                            ae_to_live_val,
+                            val_remap,
+                            graph.packet_val_in(pkt, 0usize).unwrap(),
+                            hot.result_ty,
+                        )!;
+                    res_ae_opt = ae.try_add_unary_data(.simd_op, .simd_op, hot.result_ty, a0, saux)!;
+                } else if n_in == 2usize {
+                    let (_, a0) =
+                        try_get_or_add_ae_val(
+                            graph,
+                            ae,
+                            val_to_ae,
+                            ae_to_live_val,
+                            val_remap,
+                            graph.packet_val_in(pkt, 0usize).unwrap(),
+                            hot.result_ty,
+                        )!;
+                    let (_, a1) =
+                        try_get_or_add_ae_val(
+                            graph,
+                            ae,
+                            val_to_ae,
+                            ae_to_live_val,
+                            val_remap,
+                            graph.packet_val_in(pkt, 1usize).unwrap(),
+                            hot.result_ty,
+                        )!;
+                    res_ae_opt = ae.try_add_binary_data(.simd_op, .simd_op, hot.result_ty, a0, a1, saux)!;
+                } else if n_in == 3usize {
+                    let (_, a0) =
+                        try_get_or_add_ae_val(
+                            graph,
+                            ae,
+                            val_to_ae,
+                            ae_to_live_val,
+                            val_remap,
+                            graph.packet_val_in(pkt, 0usize).unwrap(),
+                            hot.result_ty,
+                        )!;
+                    let (_, a1) =
+                        try_get_or_add_ae_val(
+                            graph,
+                            ae,
+                            val_to_ae,
+                            ae_to_live_val,
+                            val_remap,
+                            graph.packet_val_in(pkt, 1usize).unwrap(),
+                            hot.result_ty,
+                        )!;
+                    let (_, a2) =
+                        try_get_or_add_ae_val(
+                            graph,
+                            ae,
+                            val_to_ae,
+                            ae_to_live_val,
+                            val_remap,
+                            graph.packet_val_in(pkt, 2usize).unwrap(),
+                            hot.result_ty,
+                        )!;
+                    res_ae_opt =
+                        ae.try_add_ternary_data(.simd_op, .simd_op, hot.result_ty, a0, a1, a2, saux)!;
+                }
+                if res_ae_opt is res_ae? do {
                     val_to_ae.try_insert(out_val.raw_u32(), res_ae)!;
                     stats.nodes_ingested.* += 1u32;
                     let done =
@@ -998,171 +1169,127 @@ where
                     }
                 }
             }
-            rebuilt_nodes.try_push(raw_nid)!;
-            continue;
         }
+        return false;
+    }
 
-        if hot.op.code() == FlowOpKind.simd_op.code() and hot.flags.no_trap {
-            if graph.decode_packet(nid) is pkt? do {
-                if pack_simd_aux_u64(graph, pkt) is saux? do {
-                    let n_in = pkt.val_in.len_usize();
-                    var res_ae_opt: ?AeNodeId = null;
-                    if n_in == 1usize {
-                        let (_, a0) =
-                            try_get_or_add_ae_val(
-                                graph,
-                                ae,
-                                val_to_ae,
-                                ae_to_live_val,
-                                val_remap,
-                                graph.packet_val_in(pkt, 0usize).unwrap(),
+    -- 8. int_binary（含 3 输入 cmov_select 与 2 输入算术/位操/除余）
+    if hot.op.code() == FlowOpKind.int_binary.code() {
+        if graph.decode_packet(nid) is pkt? do {
+            if pkt.aux.len_usize() >= 1usize {
+                let aux0 = graph.packet_aux(pkt, 0usize).unwrap();
+                let sub = flow_subop_from_aux(aux0);
+
+                -- 8A. 3 输入 cmov_select (`val_in = [cond, then_v, else_v]`)
+                if
+                    sub.code() == AeSubOp.cmov_select.code()
+                        and pkt.val_in.len_usize() == 3usize
+                        and hot.flags.no_trap
+                {
+                    let (_, cond_ae) =
+                        try_get_or_add_ae_val(
+                            graph,
+                            ae,
+                            val_to_ae,
+                            ae_to_live_val,
+                            val_remap,
+                            graph.packet_val_in(pkt, 0usize).unwrap(),
+                            hot.result_ty,
+                        )!;
+                    let (_, t_ae) =
+                        try_get_or_add_ae_val(
+                            graph,
+                            ae,
+                            val_to_ae,
+                            ae_to_live_val,
+                            val_remap,
+                            graph.packet_val_in(pkt, 1usize).unwrap(),
+                            hot.result_ty,
+                        )!;
+                    let (_, e_ae) =
+                        try_get_or_add_ae_val(
+                            graph,
+                            ae,
+                            val_to_ae,
+                            ae_to_live_val,
+                            val_remap,
+                            graph.packet_val_in(pkt, 2usize).unwrap(),
+                            hot.result_ty,
+                        )!;
+                    let res_ae =
+                        ae
+                            .try_add_ternary_data(
+                                .int_binary,
+                                .cmov_select,
                                 hot.result_ty,
+                                t_ae,
+                                e_ae,
+                                cond_ae,
+                                0u64,
                             )!;
-                        res_ae_opt = ae.try_add_unary_data(.simd_op, .simd_op, hot.result_ty, a0, saux)!;
-                    } else if n_in == 2usize {
-                        let (_, a0) =
-                            try_get_or_add_ae_val(
-                                graph,
-                                ae,
-                                val_to_ae,
-                                ae_to_live_val,
-                                val_remap,
-                                graph.packet_val_in(pkt, 0usize).unwrap(),
-                                hot.result_ty,
-                            )!;
-                        let (_, a1) =
-                            try_get_or_add_ae_val(
-                                graph,
-                                ae,
-                                val_to_ae,
-                                ae_to_live_val,
-                                val_remap,
-                                graph.packet_val_in(pkt, 1usize).unwrap(),
-                                hot.result_ty,
-                            )!;
-                        res_ae_opt =
-                            ae.try_add_binary_data(.simd_op, .simd_op, hot.result_ty, a0, a1, saux)!;
-                    } else if n_in == 3usize {
-                        let (_, a0) =
-                            try_get_or_add_ae_val(
-                                graph,
-                                ae,
-                                val_to_ae,
-                                ae_to_live_val,
-                                val_remap,
-                                graph.packet_val_in(pkt, 0usize).unwrap(),
-                                hot.result_ty,
-                            )!;
-                        let (_, a1) =
-                            try_get_or_add_ae_val(
-                                graph,
-                                ae,
-                                val_to_ae,
-                                ae_to_live_val,
-                                val_remap,
-                                graph.packet_val_in(pkt, 1usize).unwrap(),
-                                hot.result_ty,
-                            )!;
-                        let (_, a2) =
-                            try_get_or_add_ae_val(
-                                graph,
-                                ae,
-                                val_to_ae,
-                                ae_to_live_val,
-                                val_remap,
-                                graph.packet_val_in(pkt, 2usize).unwrap(),
-                                hot.result_ty,
-                            )!;
-                        res_ae_opt =
-                            ae.try_add_ternary_data(.simd_op, .simd_op, hot.result_ty, a0, a1, a2, saux)!;
+                    val_to_ae.try_insert(out_val.raw_u32(), res_ae)!;
+                    if ae.const_val_of(res_ae) is cv? do {
+                        val_to_const.try_insert(out_val.raw_u32(), cv)!;
                     }
-                    if res_ae_opt is res_ae? do {
-                        val_to_ae.try_insert(out_val.raw_u32(), res_ae)!;
-                        stats.nodes_ingested.* += 1u32;
-                        let done =
-                            try_commit_ae_simple_rewrite(
-                                graph,
-                                ae,
-                                nid,
-                                hot,
-                                out_val,
-                                res_ae,
-                                ae_to_live_val,
-                                val_to_const,
-                                val_remap,
-                                stats,
-                                false,
-                            )!;
-                        if not done {
-                            let best_id = ae.best_of(res_ae).unwrap_or(res_ae);
-                            ae_to_live_val.try_set_if_absent(best_id.index(), out_val.raw_u32())!;
-                        }
+                    stats.nodes_ingested.* += 1u32;
+                    let done =
+                        try_commit_ae_simple_rewrite(
+                            graph,
+                            ae,
+                            nid,
+                            hot,
+                            out_val,
+                            res_ae,
+                            ae_to_live_val,
+                            val_to_const,
+                            val_remap,
+                            stats,
+                            true,
+                        )!;
+                    if not done {
+                        let best_id = ae.best_of(res_ae).unwrap_or(res_ae);
+                        ae_to_live_val.try_set_if_absent(best_id.index(), out_val.raw_u32())!;
                     }
+                    return false;
                 }
-            }
-            rebuilt_nodes.try_push(raw_nid)!;
-            continue;
-        }
 
-        -- 8. int_binary（含 3 输入 cmov_select 与 2 输入算术/位操/除余）
-        if hot.op.code() == FlowOpKind.int_binary.code() {
-            if graph.decode_packet(nid) is pkt? do {
-                if pkt.aux.len_usize() >= 1usize {
-                    let aux0 = graph.packet_aux(pkt, 0usize).unwrap();
-                    let sub = flow_subop_from_aux(aux0);
-
-                    -- 8A. 3 输入 cmov_select (`val_in = [cond, then_v, else_v]`)
-                    if
-                        sub.code() == AeSubOp.cmov_select.code()
-                            and pkt.val_in.len_usize() == 3usize
-                            and hot.flags.no_trap
-                    {
-                        let (_, cond_ae) =
+                -- 8B. 2 输入 int_binary
+                if pkt.val_in.len_usize() == 2usize and sub.code() != AeSubOp.none.code() {
+                    let raw_l = graph.packet_val_in(pkt, 0usize).unwrap();
+                    let raw_r = graph.packet_val_in(pkt, 1usize).unwrap();
+                    let lhs_v_res =
+                        FlowValId.new(val_remap.resolve_transitive(raw_l.raw_u32())).unwrap_or(raw_l);
+                    let rhs_v_res =
+                        FlowValId.new(val_remap.resolve_transitive(raw_r.raw_u32())).unwrap_or(raw_r);
+                    let rhs_const = val_to_const.get(rhs_v_res.raw_u32());
+                    if is_safe_to_ingest_binary(graph, hot, pkt, sub, rhs_const) {
+                        let (orig_lhs, lhs_ae) =
                             try_get_or_add_ae_val(
                                 graph,
                                 ae,
                                 val_to_ae,
                                 ae_to_live_val,
                                 val_remap,
-                                graph.packet_val_in(pkt, 0usize).unwrap(),
+                                lhs_v_res,
                                 hot.result_ty,
                             )!;
-                        let (_, t_ae) =
+                        let (orig_rhs, rhs_ae) =
                             try_get_or_add_ae_val(
                                 graph,
                                 ae,
                                 val_to_ae,
                                 ae_to_live_val,
                                 val_remap,
-                                graph.packet_val_in(pkt, 1usize).unwrap(),
+                                rhs_v_res,
                                 hot.result_ty,
                             )!;
-                        let (_, e_ae) =
-                            try_get_or_add_ae_val(
-                                graph,
-                                ae,
-                                val_to_ae,
-                                ae_to_live_val,
-                                val_remap,
-                                graph.packet_val_in(pkt, 2usize).unwrap(),
-                                hot.result_ty,
-                            )!;
-                        let res_ae =
-                            ae
-                                .try_add_ternary_data(
-                                    .int_binary,
-                                    .cmov_select,
-                                    hot.result_ty,
-                                    t_ae,
-                                    e_ae,
-                                    cond_ae,
-                                    0u64,
-                                )!;
+                        let res_ae = ae.try_add_binary(.int_binary, sub, hot.result_ty, lhs_ae, rhs_ae)!;
                         val_to_ae.try_insert(out_val.raw_u32(), res_ae)!;
                         if ae.const_val_of(res_ae) is cv? do {
                             val_to_const.try_insert(out_val.raw_u32(), cv)!;
                         }
                         stats.nodes_ingested.* += 1u32;
+
                         let done =
                             try_commit_ae_simple_rewrite(
                                 graph,
@@ -1177,173 +1304,60 @@ where
                                 stats,
                                 true,
                             )!;
-                        if not done {
-                            let best_id = ae.best_of(res_ae).unwrap_or(res_ae);
-                            ae_to_live_val.try_set_if_absent(best_id.index(), out_val.raw_u32())!;
+                        if done {
+                            return false;
                         }
-                        rebuilt_nodes.try_push(raw_nid)!;
-                        continue;
-                    }
 
-                    -- 8B. 2 输入 int_binary
-                    if pkt.val_in.len_usize() == 2usize and sub.code() != AeSubOp.none.code() {
-                        let raw_l = graph.packet_val_in(pkt, 0usize).unwrap();
-                        let raw_r = graph.packet_val_in(pkt, 1usize).unwrap();
-                        let lhs_v_res =
-                            FlowValId.new(val_remap.resolve_transitive(raw_l.raw_u32())).unwrap_or(raw_l);
-                        let rhs_v_res =
-                            FlowValId.new(val_remap.resolve_transitive(raw_r.raw_u32())).unwrap_or(raw_r);
-                        let rhs_const = val_to_const.get(rhs_v_res.raw_u32());
-                        if is_safe_to_ingest_binary(graph, hot, pkt, sub, rhs_const) {
-                            let (orig_lhs, lhs_ae) =
-                                try_get_or_add_ae_val(
-                                    graph,
-                                    ae,
-                                    val_to_ae,
-                                    ae_to_live_val,
-                                    val_remap,
-                                    lhs_v_res,
-                                    hot.result_ty,
-                                )!;
-                            let (orig_rhs, rhs_ae) =
-                                try_get_or_add_ae_val(
-                                    graph,
-                                    ae,
-                                    val_to_ae,
-                                    ae_to_live_val,
-                                    val_remap,
-                                    rhs_v_res,
-                                    hot.result_ty,
-                                )!;
-                            let res_ae =
-                                ae.try_add_binary(.int_binary, sub, hot.result_ty, lhs_ae, rhs_ae)!;
-                            val_to_ae.try_insert(out_val.raw_u32(), res_ae)!;
-                            if ae.const_val_of(res_ae) is cv? do {
-                                val_to_const.try_insert(out_val.raw_u32(), cv)!;
-                            }
-                            stats.nodes_ingested.* += 1u32;
-
-                            let done =
-                                try_commit_ae_simple_rewrite(
-                                    graph,
-                                    ae,
-                                    nid,
-                                    hot,
-                                    out_val,
-                                    res_ae,
-                                    ae_to_live_val,
-                                    val_to_const,
-                                    val_remap,
-                                    stats,
-                                    true,
-                                )!;
-                            if done {
-                                rebuilt_nodes.try_push(raw_nid)!;
-                                continue;
-                            }
-
-                            let best_id = ae.best_of(res_ae).unwrap_or(res_ae);
-                            if ae.row(best_id) is best_row? do {
-                                if best_row.op.code() == FlowOpKind.int_binary.code() {
-                                    if ae_subop_to_flow_aux(best_row.sub_op) is new_aux0? do {
-                                        if best_row.lhs is bl? do {
-                                            let (l_ok, l_peek) =
-                                                peek_ae_child_resolution(ae, bl, ae_to_live_val, 0usize);
-                                            if l_ok {
-                                                let orig_div_rem = if
-                                                    FlowIntBinOp.from_code(aux0) is op? do
-                                                {
-                                                    op.is_div_rem()
+                        let best_id = ae.best_of(res_ae).unwrap_or(res_ae);
+                        if ae.row(best_id) is best_row? do {
+                            if best_row.op.code() == FlowOpKind.int_binary.code() {
+                                if ae_subop_to_flow_aux(best_row.sub_op) is new_aux0? do {
+                                    if best_row.lhs is bl? do {
+                                        let (l_ok, l_peek) =
+                                            peek_ae_child_resolution(ae, bl, ae_to_live_val, 0usize);
+                                        if l_ok {
+                                            let orig_div_rem = if FlowIntBinOp.from_code(aux0) is op? do {
+                                                op.is_div_rem()
+                                            } else {
+                                                false
+                                            }
+                                            if best_row.rhs is br? do {
+                                                let (r_ok, r_peek) =
+                                                    peek_ae_child_resolution(
+                                                        ae,
+                                                        br,
+                                                        ae_to_live_val,
+                                                        0usize,
+                                                    );
+                                                let l_same = if l_peek is lv? do {
+                                                    lv.raw_u32() == orig_lhs.raw_u32()
                                                 } else {
                                                     false
                                                 }
-                                                if best_row.rhs is br? do {
-                                                    let (r_ok, r_peek) =
-                                                        peek_ae_child_resolution(
-                                                            ae,
-                                                            br,
-                                                            ae_to_live_val,
-                                                            0usize,
-                                                        );
-                                                    let l_same = if l_peek is lv? do {
-                                                        lv.raw_u32() == orig_lhs.raw_u32()
-                                                    } else {
-                                                        false
-                                                    }
-                                                    let r_same = if r_peek is rv? do {
-                                                        rv.raw_u32() == orig_rhs.raw_u32()
-                                                    } else {
-                                                        false
-                                                    }
-
-                                                    -- 若仅因可交换规范化互换操作数顺序且子操不变，无需无谓重写 packet
-                                                    let comm_swapped_only =
-                                                        best_row.sub_op.is_commutative()
-                                                            and new_aux0 == aux0
-                                                            and (if l_peek is lv? do {
-                                                                lv.raw_u32() == orig_rhs.raw_u32()
-                                                            } else {
-                                                                false
-                                                            })
-                                                            and (if r_peek is rv? do {
-                                                                rv.raw_u32() == orig_lhs.raw_u32()
-                                                            } else {
-                                                                false
-                                                            });
-                                                    let will_change =
-                                                        (new_aux0 != aux0 or not l_same or not r_same)
-                                                            and not comm_swapped_only;
-                                                    if r_ok and will_change {
-                                                        var pre_nodes =
-                                                            Vec<u32, .A = A, .allocator = alloc>.new();
-                                                        var mat_memo =
-                                                            ScopedU32ToU32Map<.A = A, .allocator = alloc>
-                                                                .new();
-                                                        let nl =
-                                                            try_resolve_ae_child_to_flow_val(
-                                                                ae,
-                                                                bl,
-                                                                ae_to_live_val,
-                                                                mat_memo.ref,
-                                                                graph,
-                                                                rid,
-                                                                pre_nodes.ref,
-                                                                0usize,
-                                                            )!
-                                                                .unwrap();
-                                                        let nr =
-                                                            try_resolve_ae_child_to_flow_val(
-                                                                ae,
-                                                                br,
-                                                                ae_to_live_val,
-                                                                mat_memo.ref,
-                                                                graph,
-                                                                rid,
-                                                                pre_nodes.ref,
-                                                                0usize,
-                                                            )!
-                                                                .unwrap();
-                                                        for pi in 0usize..pre_nodes.len() {
-                                                            rebuilt_nodes.try_push(pre_nodes[pi].*)!;
-                                                            region_list_changed = true;
-                                                        }
-                                                        try_flush_mat_memo_to_live(
-                                                            mat_memo.ref,
-                                                            ae_to_live_val,
-                                                        )!;
-                                                        try_rewrite_binary_packet(
-                                                            graph,
-                                                            nid,
-                                                            hot,
-                                                            nl,
-                                                            nr,
-                                                            new_aux0,
-                                                            orig_div_rem,
-                                                        )!;
-                                                        stats.nodes_rewritten.* += 1u32;
-                                                    }
+                                                let r_same = if r_peek is rv? do {
+                                                    rv.raw_u32() == orig_rhs.raw_u32()
                                                 } else {
-                                                    -- 真 1 输入一元重写（如 BMI1 bit_blsr）
+                                                    false
+                                                }
+
+                                                -- 若仅因可交换规范化互换操作数顺序且子操不变，无需无谓重写 packet
+                                                let comm_swapped_only =
+                                                    best_row.sub_op.is_commutative()
+                                                        and new_aux0 == aux0
+                                                        and (if l_peek is lv? do {
+                                                            lv.raw_u32() == orig_rhs.raw_u32()
+                                                        } else {
+                                                            false
+                                                        })
+                                                        and (if r_peek is rv? do {
+                                                            rv.raw_u32() == orig_lhs.raw_u32()
+                                                        } else {
+                                                            false
+                                                        });
+                                                let will_change =
+                                                    (new_aux0 != aux0 or not l_same or not r_same)
+                                                        and not comm_swapped_only;
+                                                if r_ok and will_change {
                                                     var pre_nodes =
                                                         Vec<u32, .A = A, .allocator = alloc>.new();
                                                     var mat_memo =
@@ -1360,49 +1374,75 @@ where
                                                             0usize,
                                                         )!
                                                             .unwrap();
+                                                    let nr =
+                                                        try_resolve_ae_child_to_flow_val(
+                                                            ae,
+                                                            br,
+                                                            ae_to_live_val,
+                                                            mat_memo.ref,
+                                                            graph,
+                                                            rid,
+                                                            pre_nodes.ref,
+                                                            0usize,
+                                                        )!
+                                                            .unwrap();
                                                     for pi in 0usize..pre_nodes.len() {
                                                         rebuilt_nodes.try_push(pre_nodes[pi].*)!;
-                                                        region_list_changed = true;
+                                                        list_changed = true;
                                                     }
                                                     try_flush_mat_memo_to_live(
                                                         mat_memo.ref,
                                                         ae_to_live_val,
                                                     )!;
-                                                    try_rewrite_unary_packet(
+                                                    try_rewrite_binary_packet(
                                                         graph,
                                                         nid,
                                                         hot,
                                                         nl,
+                                                        nr,
                                                         new_aux0,
+                                                        orig_div_rem,
                                                     )!;
                                                     stats.nodes_rewritten.* += 1u32;
                                                 }
+                                            } else {
+                                                -- 真 1 输入一元重写（如 BMI1 bit_blsr）
+                                                var pre_nodes = Vec<u32, .A = A, .allocator = alloc>.new();
+                                                var mat_memo =
+                                                    ScopedU32ToU32Map<.A = A, .allocator = alloc>.new();
+                                                let nl =
+                                                    try_resolve_ae_child_to_flow_val(
+                                                        ae,
+                                                        bl,
+                                                        ae_to_live_val,
+                                                        mat_memo.ref,
+                                                        graph,
+                                                        rid,
+                                                        pre_nodes.ref,
+                                                        0usize,
+                                                    )!
+                                                        .unwrap();
+                                                for pi in 0usize..pre_nodes.len() {
+                                                    rebuilt_nodes.try_push(pre_nodes[pi].*)!;
+                                                    list_changed = true;
+                                                }
+                                                try_flush_mat_memo_to_live(mat_memo.ref, ae_to_live_val)!;
+                                                try_rewrite_unary_packet(graph, nid, hot, nl, new_aux0)!;
+                                                stats.nodes_rewritten.* += 1u32;
                                             }
                                         }
                                     }
                                 }
                             }
-                            ae_to_live_val.try_set_if_absent(best_id.index(), out_val.raw_u32())!;
                         }
+                        ae_to_live_val.try_set_if_absent(best_id.index(), out_val.raw_u32())!;
                     }
                 }
             }
-            rebuilt_nodes.try_push(raw_nid)!;
-            continue;
         }
-
-        rebuilt_nodes.try_push(raw_nid)!;
+        return list_changed;
     }
-
-    if region_list_changed {
-        var next_rrow = graph.region_row(rid).ok_or(EGraphErr.InvalidNodeId)!;
-        next_rrow.nodes = graph.try_push_extra_words(rebuilt_nodes.as_slice())!;
-        graph.try_update_region_row(rid, next_rrow)! {
-            AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
-            AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
-            _ => return error EGraphErr.InvalidNodeId,
-        }
-    }
+    list_changed
 }
 
 fn try_apply_aegraph_body(
@@ -1470,6 +1510,7 @@ where
 
     -- 2. 兜底访问任意未挂 owner_node 或嵌套 lambda 的独立区域（各自隔离作用域，零跨函数污染）
     for r in 0usize..n_regs {
+        break while ae.hit_node_budget;
         continue while visited.get(r).unwrap_or(true);
         let rid = FlowRegionId.from_index(r).ok_or(EGraphErr.InvalidNodeId)!;
         ae.try_push_scope()!;

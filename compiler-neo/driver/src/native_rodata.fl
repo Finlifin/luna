@@ -980,7 +980,7 @@ impl RodataTable {
                 relocs
                     .push(
                         CompactReloc {
-                            section_idx: 0u16,
+                            section_idx: 0u32,
                             kind: R_X86_64_64,
                             _pad0: 0u8,
                             offset: dr.byte_off,
@@ -1033,9 +1033,9 @@ impl RodataTable {
             wire.region1_offset = FLPROD_PAGE_ALIGN;
             wire.region1_bytes = if all_zero { 0u64 } else { byte_len.as(u64) }
             wire.cgu_digest = icf_digest;
-            wire.section_count = 1u16;
-            wire.export_count = 1u16;
-            wire.import_count = imports.len().as(u16);
+            wire.section_count = 1u32;
+            wire.export_count = 1u32;
+            wire.import_count = imports.len().as(u32);
             header.wire = wire;
             header.ipra = IpraFnSummary.empty();
             header.section_tocs.push(toc);
@@ -1048,7 +1048,7 @@ impl RodataTable {
                 .push(
                     ExportedSymbol {
                         name: sym,
-                        section_idx: 0u16,
+                        section_idx: 0u32,
                         visibility: SymbolVisibility.package_hidden,
                         offset: 0u32,
                         size: byte_len,

@@ -46,7 +46,7 @@ fn generate(text: str, expected: TermId, code: *u16) -> !ElabErr BodyIr {
     let range = fc.ref.decls.register_hir(hir.ref);
     let input = UnitInput.new(hir.ref, range).unwrap();
     literals.prepare_literals(fc.ref, input);
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
     var unit = UnitElab.new(input.decl(0usize).unwrap());
     unit.expected = expected;
     let expr = elaborate_body(pt.ref, input, unit.ref)# {
@@ -141,7 +141,7 @@ fn program(
 
     literals.prepare_literals(fc.ref, input);
     do {
-        var pt = PerThread<fc.ref>.new(0u8);
+        var pt = PerThread<fc.ref>.new(0u16);
 
         for i in 0usize..range.len_usize() {
             let decl = input.decl(i).unwrap();
@@ -187,7 +187,7 @@ fn program(
 
     built!;
     fc.ref.impl_index.* = candidates.freeze();
-    var pt = PerThread<fc.ref>.new(0u8);
+    var pt = PerThread<fc.ref>.new(0u16);
 
     for i in 0usize..range.len_usize() - 1usize {
         let decl = input.decl(i).unwrap();
@@ -1544,7 +1544,7 @@ fn method_valid(source: str) -> bool {
     let context = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
     literals.prepare_literals(fc.ref, context);
     do {
-        var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+        var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
         infra_tests.register(context, pt.ref);
     }
     var builder = luna_fcu.ImplIndexBuilder.new();
@@ -1553,7 +1553,7 @@ fn method_valid(source: str) -> bool {
     }
     selected.unwrap();
     fc.ref.impl_index.* = builder.freeze();
-    var pt = luna_fcu.PerThread<fc.ref>.new(0u8);
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
     var target: ?luna_base.DeclId = null;
     for i in 0usize..context.range.len_usize() {
         let owner = file.owners_slice()[i].*;

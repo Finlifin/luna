@@ -228,7 +228,7 @@ test compact_native_imports_preserve_repeated_and_local_relocations {
     ];
     for i in 0usize..targets.len() {
         relocs.push(CompactReloc {
-            section_idx: 0u16, kind: R_X86_64_PLT32, _pad0: 0u8, offset: (i * 4usize).as(u32),
+            section_idx: 0u32, kind: R_X86_64_PLT32, _pad0: 0u8, offset: (i * 4usize).as(u32),
             target: targets[i].*, addend: -4i32,
         });
     }
@@ -349,7 +349,7 @@ where
             );
     }
     var wire = product.header.wire.*;
-    wire.import_count = product.header.imports.len().as(u16);
+    wire.import_count = product.header.imports.len().as(u32);
     product.header.wire.* = wire;
 
     verify_product_contracts(product.header, target_feature_superset)! {
@@ -416,14 +416,14 @@ fn build_rt_code_cgu(
     wire.region1_offset = FLPROD_PAGE_ALIGN;
     wire.region1_bytes = code.len().as(u64);
     wire.cgu_digest = icf_digest;
-    wire.section_count = 1u16;
-    wire.export_count = 1u16;
-    wire.import_count = imports.len().as(u16);
+    wire.section_count = 1u32;
+    wire.export_count = 1u32;
+    wire.import_count = imports.len().as(u32);
     header.wire = wire;
 
     var ipra = IpraFnSummary.empty();
     ipra.abi_flags = IPRA_FLAG_FLURRY_FAST;
-    ipra.callee_count = imports.len().as(u16);
+    ipra.callee_count = imports.len().as(u32);
     ipra.actual_frame_bytes = frame_bytes;
     header.ipra = ipra;
     header.section_tocs.push(toc);
@@ -433,7 +433,7 @@ fn build_rt_code_cgu(
         .push(
             ExportedSymbol {
                 name: exp_sym,
-                section_idx: 0u16,
+                section_idx: 0u32,
                 visibility: SymbolVisibility.global_export,
                 offset: 0u32,
                 size: code.len().as(u32),
@@ -463,7 +463,7 @@ fn build_rt_start_cgu(fc: *Fcu, entry_sym: SymId) -> !DriverErr CguProduct {
     relocs
         .push(
             CompactReloc {
-                section_idx: 0u16,
+                section_idx: 0u32,
                 kind: R_X86_64_PLT32,
                 _pad0: 0u8,
                 offset: START_STUB_CALL_RELOC_OFF,

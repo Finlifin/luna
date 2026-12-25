@@ -15,7 +15,7 @@ use std.prelude.*;
 use std.sync.Mutex;
 
 struct Blocked {
-    tid: u8,
+    tid: u16,
     wanted: AnalUnit,
     stack: Vec<AnalUnit>,
 }
@@ -51,14 +51,14 @@ impl WaitGraph {
         slot.ready.notify_all();
     }
 
-    fn locate(*self, tid: u8) -> ?usize {
+    fn locate(*self, tid: u16) -> ?usize {
         for i in 0usize..self.blocked.len() {
             return i while self.blocked[i].tid.* == tid;
         }
         null
     }
 
-    fn trace(*self, units: *UnitTable, tid: u8, target: AnalUnit) -> ?Vec<AnalUnit> {
+    fn trace(*self, units: *UnitTable, tid: u16, target: AnalUnit) -> ?Vec<AnalUnit> {
         var next = target;
         var path = Vec<AnalUnit>.new();
         for _ in 0usize..self.blocked.len() {
@@ -98,7 +98,7 @@ impl WaitGraph {
     fn wait(
         *self,
         units: *UnitTable,
-        tid: u8,
+        tid: u16,
         stack: Vec<AnalUnit>,
         target: AnalUnit,
         slot: *UnitSlot,
@@ -106,20 +106,14 @@ impl WaitGraph {
     ) -> !QueryErr void {
         let waiting = self.subscribe(units, tid, stack, target, slot, word)!;
         return while not waiting;
-        let held =
-            slot
-                .ready
-                .wait_while(
-                    self.lock.lock(),
-                    |_lock| slot.status() == .in_progress,
-                );
+        let held = slot.ready.wait_while(self.lock.lock(), |_lock| slot.status() == .in_progress);
         let _ = self.blocked.swap_remove(self.locate(tid).unwrap());
     }
 
     fn subscribe(
         *self,
         units: *UnitTable,
-        tid: u8,
+        tid: u16,
         stack: Vec<AnalUnit>,
         target: AnalUnit,
         slot: *UnitSlot,

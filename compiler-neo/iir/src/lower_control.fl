@@ -493,7 +493,7 @@ impl:control Lower {
     fn ensure_local_copy_table_in(*self) where quote fc: *Fcu {
         let out = self.out.*;
         return while not out.local_is_copy.is_empty() or out.locals.is_empty();
-        var pt = PerThread<fc>.new(0u8);
+        var pt = PerThread<fc>.new(0u16);
         var inf = InferenceArena.new();
         var ptc = PtcSolver.new();
         var fallback = ImplOverlay.new();
