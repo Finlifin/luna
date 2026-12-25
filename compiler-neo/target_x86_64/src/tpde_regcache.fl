@@ -16,84 +16,65 @@ use errors.{X86CodegenErr, X86EncodeErr}
 use fixup.LabelId;
 use isa.IsaFeatureMask;
 use luna_flow_ir.{FlowGraph, FlowNodeId, FlowRegionId, FlowValId}
+use luna_mach_ir.{
+    RegTargetConfig,
+    TPDE_BANK_GPR,
+    TpdeFrameAllocator,
+    TpdeLinearPlan,
+    TpdePlanKind,
+    TpdeRegCache,
+    TpdeSlotId,
+    TpdeValueSlot,
+    TpdeValueTable,
+    tpde_align_up_u32,
+}
 use luna_pipeline.{BB_FLAG_CAN_FALLTHROUGH, BB_FLAG_LOOP_HEADER, BbLayoutEntry}
 use regs.{Gpr64, MemAddr, YmmReg}
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
-use tpde.{
-    TPDE_FLAG_IS_CONST_INT,
-    TPDE_FLAG_IS_STACK_ADDR,
-    TPDE_FLAG_IS_VEC_HOME,
-    TPDE_FLAG_LOOP_FIXED,
-    TPDE_FLAG_TRIVIALLY_RECOMP,
-    TpdeRegLock,
-    TpdeSlotId,
-    TpdeValueSlot,
-}
+use tpde.TpdeRegLock;
 
 struct TpdeRegFile {
-    allocatable: BitVec<16>,
-    caller_saved: BitVec<16>,
-    assigned: BitVec<16>,
-    fixed: BitVec<16>,
-    locked: BitVec<16>,
-    used: BitVec<16>,
-    evict_cursor: u8,
-    owner: Array<?TpdeSlotId, 16usize>,
+    core: TpdeRegCache,
 }
 
 impl TpdeRegFile {
     fn new(abi: AbiRegSpec) -> Self {
         -- Reserve `r11` as scratch for parallel copies / reload materialization; `rsp`/`rbp` already excluded.
-        let allocatable = abi.gp_allocatable and not Gpr64.r11.bit_mask();
+        let allocatable = (abi.gp_allocatable and not Gpr64.r11.bit_mask()).as(u16).as(u32);
+        let caller = abi.gp_caller_saved.as(u16).as(u32);
+        let callee = abi.gp_callee_saved.as(u16).as(u32);
+        let target = RegTargetConfig.x86_64_sysv();
         Self {
-            allocatable: allocatable,
-            caller_saved: abi.gp_caller_saved,
-            assigned: 0,
-            fixed: 0,
-            locked: 0,
-            used: 0,
-            evict_cursor: 0u8,
-            owner: Array<?TpdeSlotId, 16usize>.from_repeat(null),
+            core: TpdeRegCache.from_custom_masks(
+                allocatable,
+                caller,
+                callee,
+                target.vec_allocable_mask,
+                target.vec_caller_saved_mask,
+                target.vec_callee_saved_mask,
+                target,
+            ),
         }
     }
 
     fn find_free(*self) -> ?Gpr64 {
-        let busy = self.assigned.* or self.fixed.* or self.locked.*;
-        let free = self.allocatable.* and not busy;
-        return null while free == 0;
-        let cheap = free and (self.caller_saved.* or self.used.*);
-        let bits = if cheap != 0 { cheap.as(u16) } else { free.as(u16) }
-        let idx = bits.trailing_zeros().as(u8);
-        Gpr64.from_u8(idx)
+        let hw? = self.core.gpr.find_free() else { return null; }
+        Gpr64.from_u8(hw)
     }
 
     fn find_free_callee_saved(*self, callee_mask: BitVec<16>) -> ?Gpr64 {
-        let busy = self.assigned.* or self.fixed.* or self.locked.*;
-        let free = self.allocatable.* and callee_mask and not busy;
-        return null while free == 0;
-        let bits = free.as(u16);
-        let idx = bits.trailing_zeros().as(u8);
-        Gpr64.from_u8(idx)
+        let hw? = self.core.gpr.find_free_in_mask(callee_mask.as(u16).as(u32)'bitvec) else { return null; }
+        Gpr64.from_u8(hw)
     }
 
     fn pick_clock_victim(*self) -> ?Gpr64 {
-        let evictable = self.allocatable.* and not (self.fixed.* or self.locked.*);
-        return null while evictable == 0;
-        for step in 0u8..16u8 {
-            let candidate_idx = (self.evict_cursor.* + step) % 16u8;
-            let reg = Gpr64.from_u8(candidate_idx).unwrap();
-            if (evictable and reg.bit_mask()) != 0 {
-                self.evict_cursor.* = (candidate_idx + 1u8) % 16u8;
-                return reg;
-            }
-        }
-        null
+        let hw? = self.core.gpr.pick_clock_victim() else { return null; }
+        Gpr64.from_u8(hw)
     }
 
     fn lock_reg(*self, reg: Gpr64, val_slot: ?TpdeSlotId) -> TpdeRegLock {
-        self.locked.* = self.locked.* or reg.bit_mask();
-        self.used.* = self.used.* or reg.bit_mask();
+        self.core.gpr.lock_hw(reg.raw_u8());
         TpdeRegLock { reg: reg, val_slot: val_slot }
     }
 
@@ -103,15 +84,34 @@ impl TpdeRegFile {
 
     fn unlock_reg(*self, guard: TpdeRegLock) {
         let TpdeRegLock { reg, val_slot: _ } = guard;
-        self.locked.* = self.locked.* and not reg.bit_mask();
+        self.core.gpr.unlock_hw(reg.raw_u8());
     }
+
+    fn mark_used(*self, reg: Gpr64) {
+        self.core.gpr.mark_used_hw(reg.raw_u8());
+    }
+
+    fn mark_used_mask16(*self, mask: BitVec<16>) {
+        self.core.gpr.mark_used_mask(mask.as(u16).as(u32)'bitvec);
+    }
+
+    fn lock_mask16(*self, mask: BitVec<16>) {
+        self.core.gpr.lock_mask(mask.as(u16).as(u32)'bitvec);
+    }
+
+    fn unlock_mask16(*self, mask: BitVec<16>) {
+        self.core.gpr.unlock_mask(mask.as(u16).as(u32)'bitvec);
+    }
+
+    fn used_mask16(*self) -> BitVec<16> = self.core.gpr.used_mask_u32()'bitvec[0..16];
+
+    fn used_mask_u32(*self) -> u32 = self.core.gpr.used_mask_u32();
+
+    fn touched_callee_saved_mask16(*self, abi: AbiRegSpec) -> BitVec<16> =
+        self.used_mask16() and abi.gp_callee_saved and abi.gp_allocatable;
 }
 
-pure fn align_up_u32(value: u32, align: u32) -> u32 {
-    let a = if align == 0u32 { 1u32 } else { align }
-    let rem = value % a;
-    if rem == 0u32 { value } else { value + (a - rem) }
-}
+pure fn align_up_u32(value: u32, align: u32) -> u32 = tpde_align_up_u32(value, align);
 
 fn map_tpde_enc_err(res: !X86EncodeErr T) -> !X86CodegenErr T where T: Type {
     res! {
@@ -152,27 +152,16 @@ where
     regs: TpdeRegFile,
     abi: AbiRegSpec,
     features: IsaFeatureMask,
-
-    -- Partitioned flat slot table:
-    -- `[0 .. arg_slot_base)` = `FlowNodeId` / `FlowValId.node_out`
-    -- `[arg_slot_base ..)`   = `FlowValId.region_arg`
-    arg_slot_base: usize,
-    slots: Vec<TpdeValueSlot, .A = A, .allocator = alloc>,
-    const_vals: Vec<u64, .A = A, .allocator = alloc>,
+    vals: TpdeValueTable<.A = A, .allocator = alloc>,
+    frame: TpdeFrameAllocator<.A = A, .allocator = alloc>,
+    plan: TpdeLinearPlan<.A = A, .allocator = alloc>,
     bb_layout: Vec<BbLayoutEntry, .A = A, .allocator = alloc>,
-    frame_cursor: u32,
-    spill_count: u32,
     fixed_loop_regs: u32,
     loop_depth: u32,
     vec_used: u16,
     used_avx2: bool,
     last_written_slot: ?usize,
     epilogue_label: LabelId,
-
-    -- Multi-output `region_out` stack-home table `(owner_slot, out_idx >= 1) -> rbp_off`.
-    region_extra_owner: Vec<usize, .A = A, .allocator = alloc>,
-    region_extra_idx: Vec<usize, .A = A, .allocator = alloc>,
-    region_extra_off: Vec<i32, .A = A, .allocator = alloc>,
 
     impl use tpde_arith.arith;
     impl use tpde_mem.mem;
@@ -186,47 +175,19 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    fn val_slot_of(*self, fv: FlowValId) -> usize {
-        if fv.is_region_arg() { self.arg_slot_base.* + fv.slot_index() } else { fv.slot_index() }
-    }
+    fn val_slot_of(*self, fv: FlowValId) -> usize =
+        self.vals.val_slot_of(fv.is_region_arg(), fv.slot_index());
 
     fn node_slot_of(*self, nid: FlowNodeId) -> usize = nid.index();
 
-    fn try_ensure_slot(*self, idx: usize) -> !AllocErr void {
-        if idx >= self.slots.len() {
-            let need = idx + 1usize - self.slots.len();
-            self.slots.try_reserve(need)!;
-            for _ in 0usize..need {
-                self.slots.try_push(TpdeValueSlot.empty())!;
-            }
-        }
-    }
+    fn try_ensure_slot(*self, idx: usize) -> !AllocErr void = self.vals.try_ensure_slot(idx);
 
-    fn alloc_frame_slot(*self, size: u32, align: u32) -> i32 {
-        let aligned = align_up_u32(self.frame_cursor.*, align) + size;
-        self.frame_cursor.* = aligned;
-        0i32 - aligned.as(i32)
-    }
+    fn alloc_frame_slot(*self, size: u32, align: u32) -> i32 = self.frame.alloc_slot(size, align);
 
-    fn const_i32_of(*self, fv: FlowValId) -> ?i32 {
-        let s = self.val_slot_of(fv);
-        return null while s >= self.slots.len();
-        let slot = self.slots.get(s).unwrap();
-        return null while not slot.is_const_int();
-        let v = self.const_vals.get(slot.aux.as(usize)).unwrap_or(0u64);
-        if v <= 0x7FFF_FFFFu64 or v >= 0xFFFF_FFFF_8000_0000u64 { v'bitvec[0..32].as(i32) } else { null }
-    }
+    fn const_i32_of(*self, fv: FlowValId) -> ?i32 = self.vals.const_i32_of(self.val_slot_of(fv));
 
-    fn ensure_vec_home_off(*self, slot_idx: usize) -> !AllocErr i32 {
-        self.try_ensure_slot(slot_idx)!;
-        var sl = self.slots.get(slot_idx).unwrap();
-        if sl.frame_off == 0i32 or not sl.is_vec_home() {
-            sl.frame_off = self.alloc_frame_slot(32u32, 16u32);
-            sl.flags = (sl.flags'bitvec or TPDE_FLAG_IS_VEC_HOME'bitvec).as(u16);
-            self.slots.set(slot_idx, sl);
-        }
-        sl.frame_off
-    }
+    fn ensure_vec_home_off(*self, slot_idx: usize) -> !AllocErr i32 =
+        self.vals.try_ensure_vec_home(slot_idx, self.frame);
 
     -- ABI slot pointers can reference exactly 16 bytes, even though
     -- every register-cache vector home has space for 32.
@@ -237,7 +198,7 @@ where
         width_bytes: u32,
     ) -> ![AllocErr, X86CodegenErr] void {
         self.try_ensure_slot(val_slot)!;
-        let sl = self.slots.get(val_slot).unwrap();
+        let sl = self.vals.get_slot(val_slot).unwrap();
         let addr = if sl.is_vec_home() and sl.frame_off != 0i32 {
             MemAddr.disp(Gpr64.rbp, sl.frame_off)
         } else {
@@ -254,7 +215,7 @@ where
     {- Materialize the address of a 16B/32B vector operand into `dst_gpr` (vec home slot or GPR pointer). -}
     fn try_materialize_vec_ptr(*self, val_slot: usize, dst_gpr: Gpr64) -> ![AllocErr, X86CodegenErr] void {
         self.try_ensure_slot(val_slot)!;
-        let sl = self.slots.get(val_slot).unwrap();
+        let sl = self.vals.get_slot(val_slot).unwrap();
         if sl.is_vec_home() and sl.frame_off != 0i32 {
             self.code.try_lea(dst_gpr, MemAddr.disp(Gpr64.rbp, sl.frame_off))!;
         } else {
@@ -262,63 +223,37 @@ where
         }
     }
 
-    fn ensure_scalar_home_off(*self, slot_idx: usize) -> !AllocErr i32 {
-        self.try_ensure_slot(slot_idx)!;
-        var sl = self.slots.get(slot_idx).unwrap();
-        if sl.frame_off == 0i32 {
-            sl.frame_off = self.alloc_frame_slot(8u32, 8u32);
-            self.slots.set(slot_idx, sl);
-        }
-        sl.frame_off
-    }
+    fn ensure_scalar_home_off(*self, slot_idx: usize) -> !AllocErr i32 =
+        self.vals.try_ensure_scalar_home(slot_idx, self.frame);
 
-    fn lookup_region_extra_off(*self, owner_slot: usize, out_idx: usize) -> ?i32 {
-        for i in 0usize..self.region_extra_owner.len() {
-            if
-                self.region_extra_owner.get(i).unwrap() == owner_slot
-                    and self.region_extra_idx.get(i).unwrap() == out_idx
-            {
-                return self.region_extra_off.get(i).unwrap();
-            }
-        }
-        null
-    }
+    fn lookup_region_extra_off(*self, owner_slot: usize, out_idx: usize) -> ?i32 =
+        self.frame.lookup_region_extra_off(owner_slot, out_idx);
 
-    fn ensure_region_extra_off(*self, owner_slot: usize, out_idx: usize) -> !AllocErr i32 {
-        if self.lookup_region_extra_off(owner_slot, out_idx) is off? do {
-            return off;
-        }
-        let off = self.alloc_frame_slot(8u32, 8u32);
-        self.region_extra_owner.try_push(owner_slot)!;
-        self.region_extra_idx.try_push(out_idx)!;
-        self.region_extra_off.try_push(off)!;
-        off
-    }
+    fn ensure_region_extra_off(*self, owner_slot: usize, out_idx: usize) -> !AllocErr i32 =
+        self.frame.try_ensure_region_extra_off(owner_slot, out_idx);
 
     fn try_spill_reg(*self, reg: Gpr64) -> ![AllocErr, X86CodegenErr] void {
-        let reg_idx = reg.raw_u8().as(usize);
-        let owner? = self.regs.owner[reg_idx].* else { return; }
+        let hw = reg.raw_u8();
+        let owner? = self.regs.core.gpr.owner_of(hw) else { return; }
         let slot_idx = owner.index();
-        var slot = self.slots.get(slot_idx).unwrap();
+        var slot = self.vals.get_slot(slot_idx).unwrap();
         if slot.part0.reg_valid and slot.part0.modified and not slot.is_trivially_recomp() {
             if slot.frame_off == 0i32 {
                 slot.frame_off = self.alloc_frame_slot(8u32, 8u32);
             }
             self.code.try_mov_mr64(MemAddr.disp(Gpr64.rbp, slot.frame_off), reg)!;
-            self.spill_count.* += 1u32;
+            self.frame.record_spill();
         }
         slot.part0.reg_valid = false;
         slot.part0.modified = false;
         slot.part0.fixed = false;
-        self.slots.set(slot_idx, slot);
-        self.regs.owner[reg_idx].* = null;
-        self.regs.assigned.* = self.regs.assigned.* and not reg.bit_mask();
-        self.regs.fixed.* = self.regs.fixed.* and not reg.bit_mask();
+        self.vals.set_slot(slot_idx, slot);
+        let _ = self.regs.core.gpr.unbind_hw(hw);
     }
 
     fn try_acquire_reg(*self) -> ![AllocErr, X86CodegenErr] Gpr64 {
         if self.regs.find_free() is free_reg? do {
-            self.regs.used.* = self.regs.used.* or free_reg.bit_mask();
+            self.regs.mark_used(free_reg);
             return free_reg;
         }
         let victim? = self.regs.pick_clock_victim() else {
@@ -329,25 +264,13 @@ where
     }
 
     fn bind_slot_reg(*self, slot_idx: usize, reg: Gpr64, modified: bool, fixed: bool) {
-        let reg_idx = reg.raw_u8().as(usize);
-        var slot = self.slots.get(slot_idx).unwrap();
-        slot.part0.reg = reg.raw_u8()'bitvec[0..5];
-        slot.part0.reg_valid = true;
-        slot.part0.modified = modified;
-        slot.part0.fixed = fixed;
-        self.slots.set(slot_idx, slot);
-        self.regs.owner[reg_idx].* = TpdeSlotId.from_usize(slot_idx);
-        self.regs.assigned.* = self.regs.assigned.* or reg.bit_mask();
-        self.regs.used.* = self.regs.used.* or reg.bit_mask();
-        if fixed {
-            self.regs.fixed.* = self.regs.fixed.* or reg.bit_mask();
-        }
+        self.vals.bind_slot_reg(slot_idx, reg.raw_u8(), TPDE_BANK_GPR, modified, fixed, self.regs.core);
     }
 
     {- Materialize a slot directly into a specific destination register (used for ABI call args). -}
     fn try_materialize_slot_into(*self, val_slot: usize, dst: Gpr64) -> ![AllocErr, X86CodegenErr] void {
         self.try_ensure_slot(val_slot)!;
-        let slot = self.slots.get(val_slot).unwrap();
+        let slot = self.vals.get_slot(val_slot).unwrap();
         if slot.part0.reg_valid {
             let cur = Gpr64.from_u8(slot.part0.reg.as(u8)).unwrap();
             if cur != dst {
@@ -356,7 +279,7 @@ where
             return;
         }
         if slot.is_const_int() {
-            let cval = self.const_vals.get(slot.aux.as(usize)).unwrap_or(0u64);
+            let cval = self.vals.const_u64_of(val_slot).unwrap_or(0u64);
             if cval == 0u64 {
                 self.code.try_xor_rr32(dst, dst)!;
             } else if cval <= 0xFFFF_FFFFu64 {
@@ -375,7 +298,7 @@ where
 
     fn try_load_val(*self, val_slot: usize) -> ![AllocErr, X86CodegenErr] TpdeRegLock {
         self.try_ensure_slot(val_slot)!;
-        let slot = self.slots.get(val_slot).unwrap();
+        let slot = self.vals.get_slot(val_slot).unwrap();
         let slot_id = TpdeSlotId.from_usize(val_slot);
         if slot.part0.reg_valid {
             let reg = Gpr64.from_u8(slot.part0.reg.as(u8)).unwrap();
@@ -393,34 +316,23 @@ where
         let maybe_slot = guard.val_slot;
         self.regs.unlock_reg(guard);
         if maybe_slot is sid? do {
-            let s = sid.index();
-            if s < self.slots.len() {
-                var slot = self.slots.get(s).unwrap();
-                if slot.ref_count > 0u32 {
-                    slot.ref_count -= 1u32;
-                }
-
-                -- Never drop a register inside a loop: outer-scope values remain live across backedges!
-                if self.loop_depth.* == 0u32 and slot.ref_count == 0u32 and not slot.part0.fixed {
-                    slot.part0.reg_valid = false;
-                    self.slots.set(s, slot);
-                    let r_idx = reg.raw_u8().as(usize);
-                    if self.regs.owner[r_idx].* == sid {
-                        self.regs.owner[r_idx].* = null;
-                        self.regs.assigned.* = self.regs.assigned.* and not reg.bit_mask();
-                    }
-                } else {
-                    self.slots.set(s, slot);
-                }
-            }
+            let _ = self
+                .vals
+                .dec_ref_and_release(
+                    sid.index(),
+                    reg.raw_u8(),
+                    TPDE_BANK_GPR,
+                    self.loop_depth.*,
+                    self.regs.core,
+                );
         }
     }
 
     fn try_spill_caller_saved(*self) -> ![AllocErr, X86CodegenErr] void {
-        let clobber = self.regs.assigned.* and self.abi.gp_caller_saved.*;
+        let clobber = self.regs.core.gpr.caller_saved_assigned_mask().as(u32);
         for r in 0u8..16u8 {
             let gpr = Gpr64.from_u8(r).unwrap();
-            if (clobber and gpr.bit_mask()) != 0 {
+            if builtin.math.bit_and(clobber, 1u32.wrapping_shl(r.as(u32))) != 0u32 {
                 self.try_spill_reg(gpr)!;
             }
         }
@@ -428,10 +340,10 @@ where
 
     {- Spill and release every non-fixed, unlocked register to establish a canonical CFG boundary state. -}
     fn try_spill_all_non_fixed(*self) -> ![AllocErr, X86CodegenErr] void {
-        let mask = self.regs.assigned.* and not (self.regs.fixed.* or self.regs.locked.*);
+        let mask = self.regs.core.gpr.non_fixed_assigned_mask().as(u32);
         for r in 0u8..16u8 {
             let gpr = Gpr64.from_u8(r).unwrap();
-            if (mask and gpr.bit_mask()) != 0 {
+            if builtin.math.bit_and(mask, 1u32.wrapping_shl(r.as(u32))) != 0u32 {
                 self.try_spill_reg(gpr)!;
             }
         }
@@ -452,9 +364,7 @@ where
         quote fa: lift *FA,
     {
         let n_nodes = graph.node_count();
-        for i in 0usize..n_nodes {
-            self.try_ensure_slot(i)!;
-        }
+        self.vals.try_preallocate_nodes(n_nodes)!;
 
         -- Mark `Theta` loop arguments for fixed-register pinning & count region-result uses across all regions!
         for r_idx in 0usize..graph.region_count() {
@@ -464,11 +374,7 @@ where
                 for ai in 0usize..row.args.len_usize() {
                     if graph.extra_word(row.args.start_usize() + ai) is raw_v? do {
                         if FlowValId.new(raw_v) is fv? do {
-                            let s = self.val_slot_of(fv);
-                            self.try_ensure_slot(s)!;
-                            var slot = self.slots.get(s).unwrap();
-                            slot.flags = (slot.flags'bitvec or TPDE_FLAG_LOOP_FIXED'bitvec).as(u16);
-                            self.slots.set(s, slot);
+                            self.vals.try_mark_loop_fixed(self.val_slot_of(fv))!;
                         }
                     }
                 }
@@ -476,11 +382,7 @@ where
             for ri in 0usize..row.results.len_usize() {
                 if graph.extra_word(row.results.start_usize() + ri) is raw_v? do {
                     if FlowValId.new(raw_v) is fv? do {
-                        let s = self.val_slot_of(fv);
-                        self.try_ensure_slot(s)!;
-                        var slot = self.slots.get(s).unwrap();
-                        slot.ref_count += 1u32;
-                        self.slots.set(s, slot);
+                        self.vals.try_inc_ref(self.val_slot_of(fv))!;
                     }
                 }
             }
@@ -493,39 +395,20 @@ where
             continue while hot.flags.is_dead;
             let n_slot = self.node_slot_of(nid);
             self.try_ensure_slot(n_slot)!;
-            var slot = self.slots.get(n_slot).unwrap();
 
             hot.op match {
                 .const_int or .const_unit or .opt_none or .const_float or .const_sym or .const_term => {
-                    let c_idx = self.const_vals.len().as(u32);
-                    self.const_vals.try_push(hot.data)!;
-                    slot.flags =
-                        (slot.flags'bitvec
-                            or TPDE_FLAG_TRIVIALLY_RECOMP'bitvec
-                            or TPDE_FLAG_IS_CONST_INT'bitvec)
-                            .as(u16);
-                    slot.aux = c_idx;
-                    self.slots.set(n_slot, slot);
+                    self.vals.try_record_const_int(n_slot, hot.data)!;
                 },
                 .stack_slot => {
                     let sz = if hot.data == 0u64 { 8u32 } else { align_up_u32(hot.data.as(u32), 8u32) }
-                    slot.frame_off = self.alloc_frame_slot(sz, 8u32);
-                    slot.flags =
-                        (slot.flags'bitvec
-                            or TPDE_FLAG_TRIVIALLY_RECOMP'bitvec
-                            or TPDE_FLAG_IS_STACK_ADDR'bitvec)
-                            .as(u16);
-                    self.slots.set(n_slot, slot);
+                    let off = self.alloc_frame_slot(sz, 8u32);
+                    self.vals.try_record_stack_addr(n_slot, off)!;
                 },
                 .osdc_drop_node => {
                     -- Proposal 0004: 32B OSDCU DropNode allocated on stack frame.
-                    slot.frame_off = self.alloc_frame_slot(32u32, 8u32);
-                    slot.flags =
-                        (slot.flags'bitvec
-                            or TPDE_FLAG_TRIVIALLY_RECOMP'bitvec
-                            or TPDE_FLAG_IS_STACK_ADDR'bitvec)
-                            .as(u16);
-                    self.slots.set(n_slot, slot);
+                    let off = self.alloc_frame_slot(32u32, 8u32);
+                    self.vals.try_record_stack_addr(n_slot, off)!;
                 },
                 _ => {},
             }
@@ -534,11 +417,7 @@ where
                 if graph.decode_packet(nid) is pkt? do {
                     for vi in 0usize..pkt.val_in.len_usize() {
                         if graph.packet_val_in(pkt, vi) is fv? do {
-                            let u_slot = self.val_slot_of(fv);
-                            self.try_ensure_slot(u_slot)!;
-                            var u = self.slots.get(u_slot).unwrap();
-                            u.ref_count += 1u32;
-                            self.slots.set(u_slot, u);
+                            self.vals.try_inc_ref(self.val_slot_of(fv))!;
                         }
                     }
                 }
@@ -639,6 +518,16 @@ where
         }
 
         let bb_end = map_tpde_enc_err(self.code.cur_offset_u32())!;
+        let plan_kind: TpdePlanKind = if row.kind == .theta { .theta_body } else { .seq }
+        let _ = self
+            .plan
+            .try_push_region(
+                region_id.raw_u32(),
+                plan_kind,
+                self.loop_depth.*.as(u16),
+                .start_offset = bb_start,
+                .byte_len = bb_end - bb_start,
+            )!;
         var bb_flags = BB_FLAG_CAN_FALLTHROUGH;
         if row.kind == .theta {
             bb_flags = (bb_flags'bitvec or BB_FLAG_LOOP_HEADER'bitvec).as(u16);

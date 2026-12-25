@@ -247,7 +247,7 @@ where
         self.regs.unlock_reg(d_guard);
         self.release_use(l_guard);
         if used_r11 {
-            self.regs.used.* = self.regs.used.* or Gpr64.r11.bit_mask();
+            self.regs.mark_used(Gpr64.r11);
         }
         u_res!;
         self.bind_slot_reg(out_slot, dst_reg, true, false);
@@ -738,7 +738,7 @@ where
                 self.release_use(r_guard);
                 self.release_use(l_guard);
                 if not feats.bmi1 {
-                    self.regs.used.* = self.regs.used.* or Gpr64.r11.bit_mask();
+                    self.regs.mark_used(Gpr64.r11);
                 }
                 bx_res!;
             },
@@ -997,7 +997,7 @@ where
         self.regs.unlock_reg(d_guard);
         self.release_use(s_guard);
         if used_r11 {
-            self.regs.used.* = self.regs.used.* or Gpr64.r11.bit_mask();
+            self.regs.mark_used(Gpr64.r11);
         }
         res2!;
         self.bind_slot_reg(out_slot, dst_reg, true, false);
@@ -1107,7 +1107,7 @@ where
         self.regs.unlock_reg(d_guard);
         self.release_use(s_guard);
         self.vec_used.* = (self.vec_used.*'bitvec or 0xC000u16'bitvec).as(u16);
-        self.regs.used.* = self.regs.used.* or Gpr64.r11.bit_mask();
+        self.regs.mark_used(Gpr64.r11);
         f_res!;
         self.bind_slot_reg(out_slot, dst_reg, true, false);
         self.last_written_slot.* = out_slot;
@@ -1164,7 +1164,7 @@ where
         self.release_use(r_guard);
         self.release_use(l_guard);
         self.vec_used.* = (self.vec_used.*'bitvec or 0xC000u16'bitvec).as(u16);
-        self.regs.used.* = self.regs.used.* or Gpr64.r11.bit_mask();
+        self.regs.mark_used(Gpr64.r11);
         f_res!;
         self.bind_slot_reg(out_slot, dst_reg, true, false);
         self.last_written_slot.* = out_slot;
@@ -1199,7 +1199,7 @@ where
         let conv_kind = FlowScalarConvKind.from_code(conv_raw).unwrap_or(FlowScalarConvKind.identity);
         let c_res: ![AllocErr, X86CodegenErr] void = if hot.op == .scalar_conv and conv_raw >= 2u32 {
             self.vec_used.* = (self.vec_used.*'bitvec or 0xC000u16'bitvec).as(u16);
-            self.regs.used.* = self.regs.used.* or Gpr64.r11.bit_mask();
+            self.regs.mark_used(Gpr64.r11);
             map_tpde_enc(self.code.try_emit_float_conv_gp(dst_reg, s_guard.reg, conv_kind))
         } else if hot.op == .scalar_conv and conv_kind == .sext32 {
             widen_alloc_void(self.code.try_movsxd_rr(dst_reg, s_guard.reg))
@@ -1613,7 +1613,7 @@ where
             self.release_use(r_guard);
             self.release_use(l_guard);
             self.vec_used.* = (self.vec_used.*'bitvec or 0xC000u16'bitvec).as(u16);
-            self.regs.used.* = self.regs.used.* or Gpr64.r11.bit_mask();
+            self.regs.mark_used(Gpr64.r11);
             c_res!;
             self.bind_slot_reg(out_slot, dst_reg, true, false);
             self.last_written_slot.* = out_slot;

@@ -13,12 +13,23 @@
     - `tpde_simd.fl`     — `impl:simd` AVX2 SIMD ops, vector memory, and `byte_scan_vec`.
 -}
 use abi.{AbiRegSpec, CallingConv}
-use builtin.fmt.{ByteWriter, Debug}
 use encode.{CodeBuffer, ResolvedCode}
 use errors.X86CodegenErr;
 use isa.{InstImm, IsaFeatureMask, LegacyInst, OpcodeBytes}
 use luna_base.{Blake3Hasher, Digest128, Digest256, DiskHandle, deliver_domain_alloc}
 use luna_flow_ir.{FlowGraph, FlowValId}
+pub use luna_mach_ir.{
+    TPDE_FLAG_IS_CONST_INT,
+    TPDE_FLAG_IS_STACK_ADDR,
+    TPDE_FLAG_IS_VEC_HOME,
+    TPDE_FLAG_LOCAL_ONLY,
+    TPDE_FLAG_LOOP_FIXED,
+    TPDE_FLAG_TRIVIALLY_RECOMP,
+    TpdePartSlot,
+    TpdeSlotId,
+    TpdeValueSlot,
+}
+use luna_mach_ir.{FrameArch, TpdeFrameAllocator, TpdeLinearPlan, TpdeValueTable}
 use luna_pipeline.{
     BbLayoutEntry,
     CguAtomKey,
@@ -46,132 +57,7 @@ use luna_pipeline.{
 use regs.{Gpr64, MemAddr}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
-use tpde_regcache.{TpdeCtx, TpdeRegFile, align_up_u32, map_tpde_enc, map_tpde_enc_err}
-
--- TpdeValueSlot.flags bit positions
-pub const TPDE_FLAG_LOCAL_ONLY: u16 = 1u16;
-pub const TPDE_FLAG_TRIVIALLY_RECOMP: u16 = 2u16;
-pub const TPDE_FLAG_LOOP_FIXED: u16 = 4u16;
-pub const TPDE_FLAG_IS_STACK_ADDR: u16 = 8u16;
-pub const TPDE_FLAG_IS_CONST_INT: u16 = 16u16;
-pub const TPDE_FLAG_IS_VEC_HOME: u16 = 32u16;
-
-{- 16-bit packed per-part register/state slot (aligned with TPDE §3.2). -}
-^attrs.packed.bit
-pub struct TpdePartSlot {
-    pub reg: BitVec<5>,
-    pub reg_valid: bool,
-    pub locked: bool,
-    pub modified: bool,
-    pub fixed: bool,
-    pub bank: BitVec<2>,
-    pub reserved: BitVec<5>,
-}
-
-impl Clone for TpdePartSlot {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for TpdePartSlot {}
-
-impl Eq for TpdePartSlot {
-    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u16) == other.*'bitvec.as(u16);
-}
-
-impl Debug for TpdePartSlot {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("TpdePartSlot(")!;
-        let bits = self.*'bitvec.as(u16);
-        bits.as(Debug).write_debug(output)!;
-        output.write_str(")")
-    }
-}
-
-impl TpdePartSlot {
-    pub pure fn empty() -> Self {
-        Self {
-            reg: 0,
-            reg_valid: false,
-            locked: false,
-            modified: false,
-            fixed: false,
-            bank: 0,
-            reserved: 0,
-        }
-    }
-}
-
-{- Exact 16-byte naturally aligned TPDE value assignment slot (zero padding). -}
-pub struct TpdeValueSlot {
-    pub frame_off: i32,
-    pub ref_count: u32,
-    pub flags: u16,
-    pub part0: TpdePartSlot,
-    pub aux: u32,
-}
-
-derive Clone, Copy, Eq, Debug for TpdeValueSlot;
-
-impl TpdeValueSlot {
-    pub pure fn empty() -> Self {
-        Self { frame_off: 0i32, ref_count: 0u32, flags: 0u16, part0: TpdePartSlot.empty(), aux: 0u32 }
-    }
-
-    pub pure fn is_trivially_recomp(self) -> bool =
-        (self.flags'bitvec and TPDE_FLAG_TRIVIALLY_RECOMP'bitvec).as(u16) != 0u16;
-
-    pub pure fn is_loop_fixed_cand(self) -> bool =
-        (self.flags'bitvec and TPDE_FLAG_LOOP_FIXED'bitvec).as(u16) != 0u16;
-
-    pub pure fn is_const_int(self) -> bool =
-        (self.flags'bitvec and TPDE_FLAG_IS_CONST_INT'bitvec).as(u16) != 0u16;
-
-    pub pure fn is_stack_addr(self) -> bool =
-        (self.flags'bitvec and TPDE_FLAG_IS_STACK_ADDR'bitvec).as(u16) != 0u16;
-
-    pub pure fn is_vec_home(self) -> bool =
-        (self.flags'bitvec and TPDE_FLAG_IS_VEC_HOME'bitvec).as(u16) != 0u16;
-}
-
-{- 4B zero-niche TPDE value-slot index (`0..0xFFFF_FFFF`); `0xFFFF_FFFF` forms `?TpdeSlotId` niche so `Array<?TpdeSlotId, 16usize>` fits in 64B (1 cache line). -}
-^attrs.layout.base_type(u32)
-^attrs.layout.width(32)
-^attrs.layout.discrete_tag
-pub enum TpdeSlotId {
-    at: 0..0xFFFF_FFFF,
-}
-
-impl Clone for TpdeSlotId {
-    fn clone(*self) -> Self = self.*;
-}
-
-impl Copy for TpdeSlotId {}
-
-impl Eq for TpdeSlotId {
-    fn eq(*self, other: *Self) -> bool = self.*.raw_u32() == other.*.raw_u32();
-}
-
-impl Debug for TpdeSlotId {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("TpdeSlotId(")!;
-        let v = self.*.raw_u32();
-        v.as(Debug).write_debug(output)!;
-        output.write_str(")")
-    }
-}
-
-impl TpdeSlotId {
-    pub pure fn new(raw: u32) -> ?Self = Self.try_from(raw);
-
-    pub pure fn from_usize(idx: usize) -> ?Self {
-        return null while idx >= 0xFFFF_FFFFusize;
-        Self.try_from(idx.as(u32))
-    }
-
-    pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
-
-    pub pure fn index(self) -> usize = self'bitvec.as(usize);
-}
+use tpde_regcache.{TpdeCtx, TpdeRegFile, map_tpde_enc, map_tpde_enc_err}
 
 {- Linear register lock guard: guarantees every locked register is released after emission. -}
 pub struct TpdeRegLock {
@@ -454,22 +340,16 @@ where
         regs: TpdeRegFile.new(abi),
         abi: abi,
         features: config.features,
-        arg_slot_base: graph.node_count(),
-        slots: Vec<TpdeValueSlot, .A = A, .allocator = alloc>.new(),
-        const_vals: Vec<u64, .A = A, .allocator = alloc>.new(),
+        vals: TpdeValueTable<.A = A, .allocator = alloc>.new(graph.node_count()),
+        frame: TpdeFrameAllocator<.A = A, .allocator = alloc>.new(FrameArch.x86_64_sysv),
+        plan: TpdeLinearPlan<.A = A, .allocator = alloc>.new(),
         bb_layout: Vec<BbLayoutEntry, .A = A, .allocator = alloc>.new(),
-        -- Locals are rbp-relative. Register saves sit below the locals.
-        frame_cursor: 0u32,
-        spill_count: 0u32,
         fixed_loop_regs: 0u32,
         loop_depth: 0u32,
         vec_used: 0u16,
         used_avx2: false,
         last_written_slot: null,
         epilogue_label: epilogue_label,
-        region_extra_owner: Vec<usize, .A = A, .allocator = alloc>.new(),
-        region_extra_idx: Vec<usize, .A = A, .allocator = alloc>.new(),
-        region_extra_off: Vec<i32, .A = A, .allocator = alloc>.new(),
     }
 
     -- Pass 1: O(N) Pre-Analysis
@@ -488,9 +368,9 @@ where
                     if pi < gp_cap {
                         ctx.bind_slot_reg(s, abi.gp_args[pi].*, true, false);
                     } else {
-                        var sl = ctx.slots.get(s).unwrap();
+                        var sl = ctx.vals.get_slot(s).unwrap();
                         sl.frame_off = 16i32 + ((pi - gp_cap) * 8usize).as(i32);
-                        ctx.slots.set(s, sl);
+                        ctx.vals.set_slot(s, sl);
                     }
                 }
             }
@@ -501,11 +381,13 @@ where
     ctx.try_emit_region_fused(graph, root_rid)!;
 
     -- Preserve only callee-saved registers touched by this function.
-    let saved = ctx.regs.used and abi.gp_callee_saved and abi.gp_allocatable;
-    let save_bytes = saved.as(u16).count_ones().as(u32) * 8u32;
-    let frame = align_up_u32(ctx.frame_cursor + save_bytes, 16u32);
-    let sub_imm = frame - save_bytes;
-    let total_frame_bytes = 16u32 + frame;
+    let saved = ctx.regs.touched_callee_saved_mask16(abi);
+    let saved_gpr_count = saved.as(u16).count_ones().as(u32);
+    let finalized = ctx.frame.finalize_frame(saved_gpr_count, 0u32, true);
+    let save_bytes = finalized.save_bytes;
+    let frame = finalized.frame_payload_bytes;
+    let sub_imm = finalized.sub_imm_bytes;
+    let total_frame_bytes = finalized.total_frame_bytes;
     if config.certified_max_frame is limit? do {
         if total_frame_bytes > limit {
             return error X86CodegenErr.FrameBoundExceeded { actual: total_frame_bytes, limit: limit }
@@ -533,7 +415,7 @@ where
     if sub_imm >= 4096u32 {
         map_tpde_enc(ctx.code.try_emit_inline_stack_probe_r11(sub_imm))!;
         ctx.code.try_emit_legacy_unchecked(LegacyInst.bare(OpcodeBytes.op1(0xE9u8), .imm = InstImm.imm32(0u32)))!;
-        ctx.regs.used = ctx.regs.used or Gpr64.r11.bit_mask();
+        ctx.regs.mark_used(Gpr64.r11);
     }
     let body_end = ctx.code.len();
     ctx.code.try_push_r(Gpr64.rbp)!;
@@ -560,9 +442,9 @@ where
             bytes[body_end - 4usize + i].* = back.wrapping_shr(shift)'bitvec[0..8].as(u8);
         }
     }
-    let gpr_clobber_mask = ctx.regs.used.as(u16).as(u32);
+    let gpr_clobber_mask = ctx.regs.used_mask_u32();
     let vec_clobber_mask = ctx.vec_used.as(u32);
-    let spill_count = ctx.spill_count;
+    let spill_count = ctx.frame.spill_count;
     let fixed_loop_regs = ctx.fixed_loop_regs;
     let bb_layout = ctx.bb_layout;
     let resolved = map_tpde_enc_err(ctx.code.finish())!;

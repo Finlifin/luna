@@ -328,13 +328,13 @@ where
         let src_slot_idx = self.val_slot_of(src_v);
         self.try_ensure_slot(src_slot_idx)!;
         if not is_addr and byte_off == 0u32 and width_bytes >= 16u32 {
-            let src_sl = self.slots.get(src_slot_idx).unwrap();
+            let src_sl = self.vals.get_slot(src_slot_idx).unwrap();
             if src_sl.is_vec_home() and src_sl.frame_off != 0i32 {
                 self.try_ensure_slot(out_slot)!;
-                var out_sl = self.slots.get(out_slot).unwrap();
+                var out_sl = self.vals.get_slot(out_slot).unwrap();
                 out_sl.frame_off = src_sl.frame_off;
-                out_sl.flags = (out_sl.flags'bitvec or TPDE_FLAG_IS_VEC_HOME'bitvec).as(u16);
-                self.slots.set(out_slot, out_sl);
+                out_sl.set_flag(TPDE_FLAG_IS_VEC_HOME);
+                self.vals.set_slot(out_slot, out_sl);
                 self.last_written_slot.* = out_slot;
                 return;
             }
@@ -435,13 +435,13 @@ where
             let v0 = graph.packet_val_in(pkt, 0usize).unwrap();
             let s0_idx = self.val_slot_of(v0);
             self.try_ensure_slot(s0_idx)!;
-            let s0_sl = self.slots.get(s0_idx).unwrap();
+            let s0_sl = self.vals.get_slot(s0_idx).unwrap();
             if s0_sl.is_vec_home() and s0_sl.frame_off != 0i32 {
                 self.try_ensure_slot(out_slot)!;
-                var out_sl = self.slots.get(out_slot).unwrap();
+                var out_sl = self.vals.get_slot(out_slot).unwrap();
                 out_sl.frame_off = s0_sl.frame_off;
-                out_sl.flags = (out_sl.flags'bitvec or TPDE_FLAG_IS_VEC_HOME'bitvec).as(u16);
-                self.slots.set(out_slot, out_sl);
+                out_sl.set_flag(TPDE_FLAG_IS_VEC_HOME);
+                self.vals.set_slot(out_slot, out_sl);
                 self.last_written_slot.* = out_slot;
                 return;
             }
@@ -628,7 +628,7 @@ where
                 return error e;
             },
         }
-        let val_sl = self.slots.get(val_slot_idx).unwrap();
+        let val_sl = self.vals.get_slot(val_slot_idx).unwrap();
         if width_hint > 8u32 and val_sl.is_vec_home() and val_sl.frame_off != 0i32 {
             let cp_res =
                 self.try_emit_multiword_copy(p_guard.reg, disp, Gpr64.rbp, val_sl.frame_off, width_hint,

@@ -15,7 +15,7 @@ use ra_chordal.{
     compute_liveness_and_next_use,
     compute_vreg_affinities,
 }
-use sched.{MicroArchProfile, SchedInstDesc, X64ReservationTable}
+use sched.{MicroArchProfile, ReservationTable, SchedInstDesc}
 use std.mem.Allocator;
 use std.prelude.*;
 
@@ -121,7 +121,7 @@ fn search_joint(
     rem_uses: *Vec<u32>,
     ready_cyc: *Vec<u32>,
     entry_banks: Array<u32, 4usize>,
-    table: X64ReservationTable,
+    table: ReservationTable,
     cur_makespan: u32,
     state: *SearchState,
 ) where A :- Allocator, quote alloc: lift *A {
@@ -608,7 +608,7 @@ where
         saved_ready: Vec<Tuple<usize, u32>>.with_capacity(ddg.edge_count()),
     }
 
-    let table = X64ReservationTable.new(profile.issue_width());
+    let table = ReservationTable.for_profile(profile);
     search_joint(
         func,
         insts,

@@ -24,6 +24,7 @@ use luna_flow_ir.{
     FlowValId,
 }
 use regs.{CondCode, Gpr64, MemAddr}
+use luna_mach_ir.{TPDE_BANK_GPR, TpdeLoopPinSet}
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
 use tpde_regcache.{TpdeCtx, align_up_u32, map_tpde_enc, map_tpde_enc_err}
@@ -147,8 +148,7 @@ where
                 let arg_reg = self.abi.gp_args[ai].*;
                 self.try_materialize_slot_into(self.val_slot_of(arg_v), arg_reg)!;
                 arg_lock_mask = arg_lock_mask or arg_reg.bit_mask();
-                self.regs.locked.* = self.regs.locked.* or arg_reg.bit_mask();
-                self.regs.used.* = self.regs.used.* or arg_reg.bit_mask();
+                self.regs.lock_mask16(arg_reg.bit_mask());
             }
         }
         let sym? = MachSymId.new(callee_sym) else { return error X86CodegenErr.MalformedFlowGraph; }
@@ -156,7 +156,7 @@ where
         if stack_bytes > 0u32 {
             self.code.try_add_ri32(Gpr64.rsp, stack_bytes.as(i32))!;
         }
-        self.regs.locked.* = self.regs.locked.* and not arg_lock_mask;
+        self.regs.unlock_mask16(arg_lock_mask);
         if ret_abi == FLOW_RET_ABI_PAIR16 or ret_abi == FLOW_RET_ABI_GPRS {
             let n = if ret_abi == FLOW_RET_ABI_PAIR16 { 2usize } else {
                 self.abi.private_result_words(graph.packet_aux(pkt, 2usize).unwrap_or(0u32))
@@ -217,15 +217,14 @@ where
                 let arg_reg = self.abi.gp_args[ai].*;
                 self.try_materialize_slot_into(self.val_slot_of(arg_v), arg_reg)!;
                 arg_lock_mask = arg_lock_mask or arg_reg.bit_mask();
-                self.regs.locked.* = self.regs.locked.* or arg_reg.bit_mask();
-                self.regs.used.* = self.regs.used.* or arg_reg.bit_mask();
+                self.regs.lock_mask16(arg_reg.bit_mask());
             }
         }
         self.code.try_call_r(Gpr64.r11)!;
         if stack_bytes > 0u32 {
             self.code.try_add_ri32(Gpr64.rsp, stack_bytes.as(i32))!;
         }
-        self.regs.locked.* = self.regs.locked.* and not arg_lock_mask;
+        self.regs.unlock_mask16(arg_lock_mask);
         if ret_abi == FLOW_RET_ABI_PAIR16 {
             let pair_off = self.alloc_frame_slot(16u32, 8u32);
             self.code.try_mov_mr64(MemAddr.disp(Gpr64.rbp, pair_off), Gpr64.rax)!;
@@ -583,9 +582,7 @@ where
         -- 1. Flush non-fixed regs, then initialize AND pin up to 4 loop-carried args BEFORE `head_lbl:`!
         self.try_spill_all_non_fixed()!;
         let n_args = body_row.args.len_usize();
-        var pinned_regs = Array<?Gpr64, 4usize>.from_repeat(null);
-        var pinned_slots = Array<usize, 4usize>.from_repeat(0usize);
-        var pinned_count = 0usize;
+        var pins = TpdeLoopPinSet.new(.max_pins = 4usize);
 
         -- Materialize every `init_fv` to `arg_slot`'s home stack slot (parallel-copy safe).
         for ai in 0usize..n_args {
@@ -603,18 +600,16 @@ where
 
         -- Pin up to 4 loop-carried args strictly in CALLEE-SAVED allocatable GPRs so calls/divs never evict them!
         for ai in 0usize..n_args {
-            break while pinned_count >= 4usize;
+            break while not pins.can_pin();
             if graph.extra_word(body_row.args.start_usize() + ai) is arg_raw? do {
                 if FlowValId.new(arg_raw) is arg_fv? do {
                     let arg_slot = self.val_slot_of(arg_fv);
-                    let aslot = self.slots.get(arg_slot).unwrap();
+                    let aslot = self.vals.get_slot(arg_slot).unwrap();
                     if not aslot.part0.reg_valid {
                         if self.regs.find_free_callee_saved(self.abi.gp_callee_saved.*) is reg? do {
                             self.code.try_mov_rm64(reg, MemAddr.disp(Gpr64.rbp, aslot.frame_off))!;
                             self.bind_slot_reg(arg_slot, reg, true, true);
-                            pinned_regs[pinned_count].* = reg;
-                            pinned_slots[pinned_count].* = arg_slot;
-                            pinned_count += 1usize;
+                            let _ = pins.record_pin(reg.raw_u8(), TPDE_BANK_GPR, arg_slot);
                             self.fixed_loop_regs.* += 1u32;
                         }
                     }
@@ -675,7 +670,7 @@ where
                         if graph.extra_word(body_row.args.start_usize() + ai) is arg_raw? do {
                             if FlowValId.new(arg_raw) is arg_fv? do {
                                 let arg_slot = self.val_slot_of(arg_fv);
-                                let aslot = self.slots.get(arg_slot).unwrap();
+                                let aslot = self.vals.get_slot(arg_slot).unwrap();
                                 self.try_materialize_slot_into(self.val_slot_of(res_fv), Gpr64.r11)!;
                                 self
                                         .code
@@ -689,7 +684,7 @@ where
                 if graph.extra_word(body_row.args.start_usize() + ai) is arg_raw? do {
                     if FlowValId.new(arg_raw) is arg_fv? do {
                         let arg_slot = self.val_slot_of(arg_fv);
-                        let aslot = self.slots.get(arg_slot).unwrap();
+                        let aslot = self.vals.get_slot(arg_slot).unwrap();
                         if aslot.part0.reg_valid {
                             let dst_r = Gpr64.from_u8(aslot.part0.reg.as(u8)).unwrap();
                             self.code.try_mov_rm64(dst_r, MemAddr.disp(Gpr64.rbp, aslot.frame_off))!;
@@ -706,17 +701,7 @@ where
         map_tpde_enc(self.code.try_jcc_label(CondCode.ne, head_lbl))!;
 
         -- Unpin fixed loop registers ONLY AFTER the backedge branch!
-        for pi in 0usize..pinned_count {
-            if pinned_regs[pi].* is reg? do {
-                self.regs.fixed.* = self.regs.fixed.* and not reg.bit_mask();
-                let s_idx = pinned_slots[pi].*;
-                if s_idx < self.slots.len() {
-                    var sl = self.slots.get(s_idx).unwrap();
-                    sl.part0.fixed = false;
-                    self.slots.set(s_idx, sl);
-                }
-            }
-        }
+        pins.unpin_all(self.regs.core, self.vals.slots);
 
         -- 5. Bind loop output values (`out_slot` + `region_out` `1..carried`) from updated `body_row.args`.
         if n_args > 0usize and res_len > 1usize {

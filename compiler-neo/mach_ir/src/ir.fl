@@ -14,6 +14,17 @@ use std.prelude.*;
 ^attrs.layout.base_type(u8)
 ^attrs.layout.width(8)
 ^attrs.layout.discrete_tag
+pub enum TargetArch {
+    x86_64 = 0,
+    aarch64 = 1,
+    wasm32 = 2,
+}
+
+derive Clone, Copy, Eq, Debug for TargetArch;
+
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
 pub enum RegClass {
     gpr64 = 0,
     gpr32 = 1,
@@ -283,6 +294,12 @@ pub struct SpillSlotDesc {
 
 derive Clone, Copy, Eq, Debug for SpillSlotDesc;
 
+impl SpillSlotDesc {
+    -- Architecture-neutral accessor for the frame-pointer-relative offset
+    -- (negative `[rbp - off]` on x86-64, positive `[x29 + off]` on ARM64).
+    pub pure fn frame_offset(self) -> i32 = self.rbp_offset;
+}
+
 pub struct MachBlock {
     pub insts: ExtraSlice = ExtraSlice.EMPTY,
     pub params: ExtraSlice = ExtraSlice.EMPTY,
@@ -331,6 +348,7 @@ pub struct RegTargetConfig {
     pub vec_scratch: ?PReg,
     pub vec_scratch2: ?PReg = PReg.vec_reg(14u8),
     pub issue_width: u8,
+    pub arch: TargetArch = .x86_64,
 }
 
 derive Clone, Copy, Eq, Debug for RegTargetConfig;
@@ -351,16 +369,58 @@ impl RegTargetConfig {
             vec_scratch: PReg.vec_reg(15u8),
             vec_scratch2: PReg.vec_reg(14u8),
             issue_width: 4u8,
+            arch: .x86_64,
         }
     }
 
     pub pure fn x86_64_flurry_fast() -> Self = Self.x86_64_sysv();
 
+    -- Standard ARM64 AAPCS64:
+    -- - 26 allocable GPRs: x0..x15 (caller-saved) + x19..x28 (callee-saved).
+    --   Excludes x16/x17 (IP0/IP1 reserved scratch), x18 (Darwin/conservative platform reg),
+    --   x29 (FP), x30 (LR), and 31 (SP/XZR).
+    -- - 30 allocable VEC/FP regs: v0..v7, v16..v29 (caller-saved) + v8..v15 (d8..d15 low-64b
+    --   callee-saved), excluding v30/v31 reserved VEC scratch.
+    pub pure fn aarch64_aapcs64() -> Self {
+        Self {
+            gpr_allocable_mask: 0x1FF8_FFFFu32,
+            gpr_callee_saved_mask: 0x1FF8_0000u32,
+            gpr_caller_saved_mask: 0x0003_FFFFu32,
+            vec_allocable_mask: 0x3FFF_FFFFu32,
+            vec_callee_saved_mask: 0x0000_FF00u32,
+            vec_caller_saved_mask: 0xFFFF_00FFu32,
+            gpr_scratch: PReg.gp(16u8),
+            gpr_scratch2: PReg.gp(17u8),
+            vec_scratch: PReg.vec_reg(31u8),
+            vec_scratch2: PReg.vec_reg(30u8),
+            issue_width: 4u8,
+            arch: .aarch64,
+        }
+    }
+
+    pub pure fn aarch64_flurry_fast() -> Self = Self.aarch64_aapcs64();
+
+    pub pure fn for_target(arch: TargetArch, c_abi: bool) -> Self {
+        arch match {
+            .x86_64 => if c_abi { Self.x86_64_sysv() } else { Self.x86_64_flurry_fast() },
+            .aarch64 => if c_abi { Self.aarch64_aapcs64() } else { Self.aarch64_flurry_fast() },
+            .wasm32 => Self.x86_64_flurry_fast(),
+        }
+    }
+
+    pub pure fn reg_count(self, bank: usize) -> u8 {
+        when {
+            bank == 0usize or bank == 1usize => if self.arch == .aarch64 { 32u8 } else { 16u8 },
+            bank == 2usize => if self.arch == .aarch64 { 0u8 } else { 8u8 },
+            else => 1u8,
+        }
+    }
+
     pub pure fn allocable_mask(self, bank: usize) -> u32 {
         when {
             bank == 0usize => self.gpr_allocable_mask,
             bank == 1usize => self.vec_allocable_mask,
-            bank == 2usize => 0xFEu32,
+            bank == 2usize => if self.arch == .aarch64 { 0u32 } else { 0xFEu32 },
             else => 1u32,
         }
     }

@@ -1,9 +1,27 @@
 use errors.MachErr;
-use frame.compute_frame_layout;
+use frame.{FrameArch, FrameLayoutPolicy, compute_frame_layout, compute_ipra_summary}
 use ids.{MachBlockId, PReg, PhysLoc, VReg}
-use ir.{EditMove, FrameBudget, MachFunc, MachOperand, RegTargetConfig, SpillSlotDesc}
+use ir.{EditMove, FrameBudget, MachFunc, MachInstFlags, MachOperand, RegClass, RegTargetConfig, SpillSlotDesc, TargetArch}
 use luna_base.SymId;
+use sched.{
+    Arm64MacroFuseKind,
+    Arm64ReservationTable,
+    MicroArchProfile,
+    SchedInstDesc,
+    arm64_macro_fuse_predicate,
+    schedule_post_ra,
+}
 use std.prelude.*;
+use tpde_core.{
+    TPDE_BANK_GPR,
+    TPDE_BANK_VEC,
+    TpdeFrameAllocator,
+    TpdeLinearPlan,
+    TpdeLoopPinSet,
+    TpdePlanKind,
+    TpdeRegCache,
+    TpdeValueTable,
+}
 
 test short_frame_offsets_move_spill_colors_as_units {
     var f = MachFunc.new(SymId.empty);
@@ -114,4 +132,387 @@ test short_frame_offsets_respect_every_alias_constraint {
         std.panic.assert_eq(f.spill_slots[owner.index()].rbp_offset.*, offset);
         std.panic.assert_eq(f.spill_slots[alias.index()].rbp_offset.*, offset);
     }
+}
+
+test arm64_reg_target_config_masks_and_for_target {
+    let aapcs = RegTargetConfig.aarch64_aapcs64();
+    let fast = RegTargetConfig.aarch64_flurry_fast();
+    std.panic.assert_eq(aapcs, fast);
+    std.panic.assert_eq(RegTargetConfig.for_target(.aarch64, true), aapcs);
+    std.panic.assert_eq(RegTargetConfig.for_target(.aarch64, false), fast);
+    std.panic.assert_eq(RegTargetConfig.for_target(.x86_64, true), RegTargetConfig.x86_64_sysv());
+    std.panic.assert_eq(RegTargetConfig.for_target(.x86_64, false), RegTargetConfig.x86_64_flurry_fast());
+
+    std.panic.assert_eq(aapcs.arch, TargetArch.aarch64);
+    std.panic.assert_eq(aapcs.allocable_count(0usize), 26usize);
+    std.panic.assert_eq(aapcs.allocable_count(1usize), 30usize);
+    std.panic.assert_eq(aapcs.allocable_mask(2usize), 0u32);
+    -- Excluded GPRs: x16 (16), x17 (17), x18 (18), x29 (29), x30 (30), sp/xzr (31).
+    let excluded_gpr = 0xE007_0000u32;
+    std.panic.assert_eq(builtin.math.bit_and(aapcs.gpr_allocable_mask, excluded_gpr), 0u32);
+    -- Callee-saved GPRs: x19..x28 (10 regs), disjoint from caller-saved x0..x17.
+    std.panic.assert_eq(aapcs.gpr_callee_saved_mask, 0x1FF8_0000u32);
+    std.panic.assert_eq(aapcs.gpr_callee_saved_mask.count_ones(), 10u32);
+    std.panic.assert_eq(builtin.math.bit_and(aapcs.gpr_callee_saved_mask, aapcs.gpr_caller_saved_mask), 0u32);
+    std.panic.assert_eq(
+        builtin.math.bit_and(aapcs.gpr_allocable_mask, aapcs.gpr_caller_saved_mask),
+        0x0000_FFFFu32,
+    );
+    -- VEC: v8..v15 callee-saved (d8..d15), v30/v31 scratch excluded from allocatable.
+    std.panic.assert_eq(aapcs.vec_callee_saved_mask, 0x0000_FF00u32);
+    std.panic.assert_eq(aapcs.vec_caller_saved_mask, 0xFFFF_00FFu32);
+    std.panic.assert_eq(aapcs.gpr_scratch.unwrap(), PReg.gp(16u8).unwrap());
+    std.panic.assert_eq(aapcs.gpr_scratch2.unwrap(), PReg.gp(17u8).unwrap());
+    std.panic.assert_eq(aapcs.vec_scratch.unwrap(), PReg.vec_reg(31u8).unwrap());
+    std.panic.assert_eq(aapcs.vec_scratch2.unwrap(), PReg.vec_reg(30u8).unwrap());
+}
+
+test arm64_frame_layout_positive_offsets_16b_align_and_8b_d8_d15 {
+    let target = RegTargetConfig.aarch64_flurry_fast();
+
+    -- 1. Pure leaf function: zero locals, zero calls, zero callee saves -> 0B frame.
+    var f_leaf = MachFunc.new(SymId.empty);
+    let leaf_layout = compute_frame_layout(f_leaf.ref, target).unwrap();
+    std.panic.assert_eq(leaf_layout.arch, FrameArch.aarch64_aapcs64);
+    std.panic.assert_eq(leaf_layout.total_frame_bytes, 0u32);
+    std.panic.assert_eq(leaf_layout.sub_imm_bytes, 0u32);
+
+    -- 2. Call-only function: needs 16B `[x29, x30]` frame record only (sp % 16 == 0 on entry).
+    var f_call = MachFunc.new(SymId.empty);
+    let cb = f_call.add_block().unwrap();
+    var cflags = MachInstFlags.empty();
+    cflags.is_call = true;
+    let ci = f_call.push_inst(1u16, Slice<MachOperand>.empty(), .flags = cflags).unwrap();
+    f_call
+        .set_block_contents(
+            cb,
+            [ci].as_slice(),
+            Slice<VReg>.empty(),
+            Slice<MachBlockId>.empty(),
+            Slice<MachBlockId>.empty(),
+            Slice<VReg>.empty(),
+        )
+        .unwrap();
+    let call_layout = compute_frame_layout(f_call.ref, target).unwrap();
+    std.panic.assert_eq(call_layout.total_frame_bytes, 16u32);
+    std.panic.assert_eq(call_layout.sub_imm_bytes, 16u32);
+    std.panic.assert_eq(call_layout.aligned_below_rbp, 0u32);
+
+    -- 3. Callee-saved VEC (`d8`, `d9`) cost 8B each (NOT 16B!) under AAPCS64.
+    var f_vec = MachFunc.new(SymId.empty);
+    let vd8 = f_vec.new_vreg(.vec128).unwrap();
+    let vd9 = f_vec.new_vreg(.vec128).unwrap();
+    f_vec.assign_vreg(vd8, PhysLoc.from_reg(PReg.vec_reg(8u8).unwrap())).unwrap();
+    f_vec.assign_vreg(vd9, PhysLoc.from_reg(PReg.vec_reg(9u8).unwrap())).unwrap();
+    let vec_layout = compute_frame_layout(f_vec.ref, target).unwrap();
+    std.panic.assert_eq(vec_layout.callee_save_bytes, 16u32);
+    std.panic.assert_eq(vec_layout.total_frame_bytes, 32u32);
+    std.panic.assert_eq(vec_layout.total_frame_bytes % 16u32, 0u32);
+
+    -- 4. Positive offsets `[x29 + 16 .. total)` with 16B alignment, spill reuse, and CertifiedBound.
+    var f_slots = MachFunc.new(SymId.empty);
+    let vx19 = f_slots.new_vreg(.gpr64).unwrap();
+    let vd10 = f_slots.new_vreg(.vec128).unwrap();
+    f_slots.assign_vreg(vx19, PhysLoc.from_reg(PReg.gp(19u8).unwrap())).unwrap();
+    f_slots.assign_vreg(vd10, PhysLoc.from_reg(PReg.vec_reg(10u8).unwrap())).unwrap();
+    -- Callee saves: x19 (8B) + d10 (8B) = 16B -> slots start at +32.
+    let s8 = f_slots.add_spill_slot(SpillSlotDesc {
+        size_bytes: 8u32, align_bytes: 8u32, kind: .local_var,
+    }).unwrap();
+    let s16 = f_slots.add_spill_slot(SpillSlotDesc {
+        size_bytes: 16u32, align_bytes: 16u32, kind: .local_var,
+    }).unwrap();
+    let sp1 = f_slots.add_spill_slot(SpillSlotDesc {
+        size_bytes: 8u32, align_bytes: 8u32, kind: .spill, live_start: 1u32, live_end: 3u32,
+    }).unwrap();
+    let sp2 = f_slots.add_spill_slot(SpillSlotDesc {
+        size_bytes: 8u32, align_bytes: 8u32, kind: .spill, live_start: 5u32, live_end: 7u32,
+    }).unwrap();
+    f_slots.budget = FrameBudget { certified_max_bytes: 80u32 }
+    let layout = compute_frame_layout(f_slots.ref, target).unwrap();
+    std.panic.assert_eq(layout.callee_save_bytes, 16u32);
+    std.panic.assert_eq(layout.reused_spill_slots, 1u32);
+    -- Sorted by (hot_group=0, live_start asc, align desc): s16 (live=0, align=16) @ +32,
+    -- s8 (live=0, align=8) @ +48, sp1/sp2 (live=1/5) @ +56 -> cursor=64 -> total=64.
+    std.panic.assert_eq(f_slots.spill_slots[s16.index()].frame_offset(), 32i32);
+    std.panic.assert_eq(f_slots.spill_slots[s8.index()].frame_offset(), 48i32);
+    std.panic.assert_eq(f_slots.spill_slots[sp1.index()].frame_offset(), 56i32);
+    std.panic.assert_eq(f_slots.spill_slots[sp2.index()].frame_offset(), 56i32);
+    std.panic.assert_eq(layout.total_frame_bytes, 64u32);
+    std.panic.assert_eq(layout.total_frame_bytes % 16u32, 0u32);
+
+    f_slots.budget = FrameBudget { certified_max_bytes: 63u32 }
+    let rejected = compute_frame_layout(f_slots.ref, target);
+    std.panic.assert(rejected matches error MachErr.FrameBoundExceeded { actual: 64u32, limit: 63u32 });
+}
+
+test arm64_frame_hot_packing_504_and_32760_windows {
+    let target = RegTargetConfig.aarch64_flurry_fast();
+
+    -- Tier 1: `[+16, +504]` ldp/stp scaled 7-bit window.
+    var f504 = MachFunc.new(SymId.empty);
+    let hot_b = f504.add_block(.loop_depth = 2u16).unwrap();
+    let cold_b = f504.add_block(.is_cold = true, .loop_depth = 3u16).unwrap();
+    let fixed = f504.add_spill_slot(SpillSlotDesc {
+        size_bytes: 488u32, align_bytes: 8u32, kind: .local_var,
+    }).unwrap();
+    let cold_16 = f504.add_spill_slot(SpillSlotDesc {
+        size_bytes: 16u32, align_bytes: 8u32, kind: .local_var, discard_if_unused: true,
+    }).unwrap();
+    let hot_8 = f504.add_spill_slot(SpillSlotDesc {
+        size_bytes: 8u32, align_bytes: 8u32, kind: .local_var, discard_if_unused: true,
+    }).unwrap();
+    let i_hot = f504.push_inst(3u16, [MachOperand.slot_ref(hot_8, .gpr64)].as_slice()).unwrap();
+    let i_cold = f504.push_inst(3u16, [MachOperand.slot_ref(cold_16, .gpr64)].as_slice()).unwrap();
+    let no_v = Slice<VReg>.empty();
+    let no_b = Slice<MachBlockId>.empty();
+    f504.set_block_contents(hot_b, [i_hot].as_slice(), no_v, [cold_b].as_slice(), no_b, no_v).unwrap();
+    f504.set_block_contents(cold_b, [i_cold].as_slice(), no_v, no_b, [hot_b].as_slice(), no_v).unwrap();
+    for _ in 0usize..2usize {
+        let fl = compute_frame_layout(f504.ref, target).unwrap();
+        std.panic.assert_eq(fl.total_frame_bytes, 528u32);
+        std.panic.assert_eq(f504.spill_slots[fixed.index()].frame_offset(), 16i32);
+        std.panic.assert_eq(f504.spill_slots[hot_8.index()].frame_offset(), 504i32);
+        std.panic.assert_eq(f504.spill_slots[cold_16.index()].frame_offset(), 512i32);
+    }
+
+    -- Tier 2: `[+16, +32760]` ldr/str unsigned scaled `imm12 * 8` window.
+    var f32k = MachFunc.new(SymId.empty);
+    let hot_b2 = f32k.add_block(.loop_depth = 2u16).unwrap();
+    let cold_b2 = f32k.add_block(.is_cold = true, .loop_depth = 3u16).unwrap();
+    let fixed_big = f32k.add_spill_slot(SpillSlotDesc {
+        size_bytes: 32744u32, align_bytes: 8u32, kind: .local_var,
+    }).unwrap();
+    let cold_big = f32k.add_spill_slot(SpillSlotDesc {
+        size_bytes: 16u32, align_bytes: 8u32, kind: .local_var, discard_if_unused: true,
+    }).unwrap();
+    let hot_big = f32k.add_spill_slot(SpillSlotDesc {
+        size_bytes: 8u32, align_bytes: 8u32, kind: .local_var, discard_if_unused: true,
+    }).unwrap();
+    let i_hot2 = f32k.push_inst(3u16, [MachOperand.slot_ref(hot_big, .gpr64)].as_slice()).unwrap();
+    let i_cold2 = f32k.push_inst(3u16, [MachOperand.slot_ref(cold_big, .gpr64)].as_slice()).unwrap();
+    f32k.set_block_contents(hot_b2, [i_hot2].as_slice(), no_v, [cold_b2].as_slice(), no_b, no_v).unwrap();
+    f32k.set_block_contents(cold_b2, [i_cold2].as_slice(), no_v, no_b, [hot_b2].as_slice(), no_v).unwrap();
+    let fl2 = compute_frame_layout(f32k.ref, target).unwrap();
+    std.panic.assert_eq(fl2.needs_stack_probe, true);
+    std.panic.assert_eq(fl2.total_frame_bytes % 16u32, 0u32);
+    std.panic.assert_eq(f32k.spill_slots[fixed_big.index()].frame_offset(), 16i32);
+    std.panic.assert_eq(f32k.spill_slots[hot_big.index()].frame_offset(), 32760i32);
+    std.panic.assert_eq(f32k.spill_slots[cold_big.index()].frame_offset(), 32768i32);
+}
+
+test arm64_ipra_summary_exact_32bit_masks {
+    let target = RegTargetConfig.aarch64_flurry_fast();
+    var f = MachFunc.new(SymId.empty);
+    let b = f.add_block().unwrap();
+    let v_x20 = f.new_vreg(.gpr64).unwrap();
+    let v_x28 = f.new_vreg(.gpr64).unwrap();
+    let v_v8 = f.new_vreg(.vec128).unwrap();
+    let v_v29 = f.new_vreg(.vec128).unwrap();
+    f.assign_vreg(v_x20, PhysLoc.from_reg(PReg.gp(20u8).unwrap())).unwrap();
+    f.assign_vreg(v_x28, PhysLoc.from_reg(PReg.gp(28u8).unwrap())).unwrap();
+    f.assign_vreg(v_v8, PhysLoc.from_reg(PReg.vec_reg(8u8).unwrap())).unwrap();
+    f.assign_vreg(v_v29, PhysLoc.from_reg(PReg.vec_reg(29u8).unwrap())).unwrap();
+    var cflags = MachInstFlags.empty();
+    cflags.is_call = true;
+    let call_i = f.push_inst(9u16, Slice<MachOperand>.empty(), .flags = cflags).unwrap();
+    f
+        .set_block_contents(
+            b,
+            [call_i].as_slice(),
+            Slice<VReg>.empty(),
+            Slice<MachBlockId>.empty(),
+            Slice<MachBlockId>.empty(),
+            Slice<VReg>.empty(),
+        )
+        .unwrap();
+    let layout = compute_frame_layout(f.ref, target).unwrap();
+    let ipra = compute_ipra_summary(f.ref, layout, .target = target);
+
+    let expected_gpr = builtin.math.bit_or(
+        target.gpr_caller_saved_mask,
+        builtin.math.bit_or(1u32.wrapping_shl(20u32), 1u32.wrapping_shl(28u32)),
+    );
+    let expected_vec = builtin.math.bit_or(
+        target.vec_caller_saved_mask,
+        builtin.math.bit_or(1u32.wrapping_shl(8u32), 1u32.wrapping_shl(29u32)),
+    );
+    std.panic.assert_eq(ipra.gpr_clobber_mask, expected_gpr);
+    std.panic.assert_eq(ipra.vec_clobber_mask, expected_vec);
+    std.panic.assert_eq(ipra.kmask_clobber, 0u8);
+    -- 2 callee-saved GPRs (16B) + 1 callee-saved VEC d8 (8B) = 24B + 16B frame record = 40 -> 48B.
+    std.panic.assert_eq(layout.callee_save_bytes, 24u32);
+    std.panic.assert_eq(ipra.actual_frame_bytes, 48u32);
+}
+
+fn test_arm64_classify_pair(op1: u16, op2: u16) -> Arm64MacroFuseKind {
+    when {
+        op1 == 100u16 and op2 == 101u16 => .cmp_bcond,
+        op1 == 200u16 and op2 == 201u16 => .adrp_add_ldr,
+        op1 == 300u16 and op2 == 301u16 => .movz_movk,
+        op1 == 400u16 and op2 == 401u16 => .aese_aesmc,
+        else => .none,
+    }
+}
+
+fn test_arm64_fuse_hook(profile: MicroArchProfile, op1: u16, op2: u16) -> bool =
+    arm64_macro_fuse_predicate(profile, op1, op2, test_arm64_classify_pair);
+
+fn test_arm64_sched_desc(op: u16) -> SchedInstDesc {
+    op match {
+        101u16 => SchedInstDesc.arm64_branch(),
+        400u16 or 401u16 => SchedInstDesc.arm64_crypto(),
+        _ => SchedInstDesc.arm64_alu(),
+    }
+}
+
+test arm64_microarch_profiles_reservation_table_and_macro_fusion {
+    std.panic.assert_eq(MicroArchProfile.neoverse_n1.issue_width(), 3u8);
+    std.panic.assert_eq(MicroArchProfile.generic_aarch64.issue_width(), 4u8);
+    std.panic.assert_eq(MicroArchProfile.neoverse_v2.issue_width(), 6u8);
+    std.panic.assert_eq(MicroArchProfile.apple_m1.issue_width(), 8u8);
+    std.panic.assert_eq(MicroArchProfile.neoverse_n1.loop_align_bytes(), 16u8);
+    std.panic.assert_eq(MicroArchProfile.neoverse_v2.loop_align_bytes(), 32u8);
+    std.panic.assert_eq(MicroArchProfile.apple_m1.loop_align_bytes(), 32u8);
+
+    -- Reservation table enforces Neoverse N1 3-wide vs Apple M1 wider issue bandwidth.
+    var t_n1 = Arm64ReservationTable.for_profile(.neoverse_n1);
+    let alu = SchedInstDesc.arm64_alu();
+    for _ in 0usize..3usize {
+        std.panic.assert_eq(t_n1.earliest_issue(0u32, alu.uops, alu.port_mask), 0u32);
+        t_n1.reserve(0u32, alu.uops, alu.port_mask);
+    }
+    -- 4th ALU op cannot issue in cycle 0 on 3-wide Neoverse N1.
+    std.panic.assert_eq(t_n1.earliest_issue(0u32, alu.uops, alu.port_mask), 1u32);
+
+    -- Macro-fusion hook support matrix across ARM64 profiles.
+    std.panic.assert(test_arm64_fuse_hook(.neoverse_n1, 100u16, 101u16));
+    std.panic.assert(test_arm64_fuse_hook(.neoverse_n1, 200u16, 201u16));
+    std.panic.assert(not test_arm64_fuse_hook(.neoverse_n1, 300u16, 301u16));
+    std.panic.assert(test_arm64_fuse_hook(.neoverse_v2, 300u16, 301u16));
+    std.panic.assert(test_arm64_fuse_hook(.apple_m1, 300u16, 301u16));
+    std.panic.assert(test_arm64_fuse_hook(.apple_m1, 400u16, 401u16));
+
+    -- Post-RA scheduler keeps `adrp -> add` and `movz -> movk` adjacent on Apple M1!
+    let target = RegTargetConfig.aarch64_flurry_fast();
+    var f = MachFunc.new(SymId.empty);
+    let b = f.add_block(.is_loop_header = true).unwrap();
+    let v_addr = f.new_vreg(.gpr64).unwrap();
+    let v_addr2 = f.new_vreg(.gpr64).unwrap();
+    let v_indep = f.new_vreg(.gpr64).unwrap();
+    let v_imm = f.new_vreg(.gpr64).unwrap();
+    let v_imm2 = f.new_vreg(.gpr64).unwrap();
+    f.assign_vreg(v_addr, PhysLoc.from_reg(PReg.gp(0u8).unwrap())).unwrap();
+    f.assign_vreg(v_addr2, PhysLoc.from_reg(PReg.gp(0u8).unwrap())).unwrap();
+    f.assign_vreg(v_indep, PhysLoc.from_reg(PReg.gp(1u8).unwrap())).unwrap();
+    f.assign_vreg(v_imm, PhysLoc.from_reg(PReg.gp(2u8).unwrap())).unwrap();
+    f.assign_vreg(v_imm2, PhysLoc.from_reg(PReg.gp(2u8).unwrap())).unwrap();
+
+    let i_adrp = f.push_inst(200u16, [MachOperand.def_reg(v_addr, .gpr64)].as_slice()).unwrap();
+    let i_indep = f.push_inst(10u16, [MachOperand.def_reg(v_indep, .gpr64)].as_slice()).unwrap();
+    let i_add = f
+        .push_inst(
+            201u16,
+            [MachOperand.def_reg(v_addr2, .gpr64), MachOperand.use_reg(v_addr, .gpr64)].as_slice(),
+        )
+        .unwrap();
+    let i_movz = f.push_inst(300u16, [MachOperand.def_reg(v_imm, .gpr64)].as_slice()).unwrap();
+    let i_movk = f
+        .push_inst(
+            301u16,
+            [MachOperand.def_reg(v_imm2, .gpr64), MachOperand.use_reg(v_imm, .gpr64)].as_slice(),
+        )
+        .unwrap();
+    let no_v = Slice<VReg>.empty();
+    let no_b = Slice<MachBlockId>.empty();
+    f.set_block_contents(b, [i_adrp, i_indep, i_add, i_movz, i_movk].as_slice(), no_v, no_b, no_b, no_v).unwrap();
+
+    let m1_res = schedule_post_ra(
+        f.ref,
+        b,
+        .apple_m1,
+        test_arm64_sched_desc,
+        .target = target,
+        .macro_fuse_hook = test_arm64_fuse_hook,
+    ).unwrap();
+    std.panic.assert_eq(m1_res.fused_pairs, 2u32);
+    std.panic.assert_eq(m1_res.loop_align_bytes, 32u8);
+
+    -- On Neoverse N1, `adrp+add` fuses but `movz+movk` does not -> 1 fused pair.
+    let n1_res = schedule_post_ra(
+        f.ref,
+        b,
+        .neoverse_n1,
+        test_arm64_sched_desc,
+        .target = target,
+        .macro_fuse_hook = test_arm64_fuse_hook,
+    ).unwrap();
+    std.panic.assert_eq(n1_res.fused_pairs, 1u32);
+    std.panic.assert_eq(n1_res.loop_align_bytes, 16u8);
+}
+
+test tpde_core_arm64_32reg_cache_loop_pins_frame_and_plan {
+    let target = RegTargetConfig.aarch64_flurry_fast();
+    var regs = TpdeRegCache.from_target(target);
+    var vals = TpdeValueTable.new(16usize);
+    var frame = TpdeFrameAllocator.for_target(target);
+    var plan = TpdeLinearPlan.new();
+    vals.try_preallocate_nodes(16usize).unwrap();
+
+    -- Verify all 26 allocatable ARM64 GPRs can be acquired, skipping x16/x17/x18/x29/x30/31.
+    var gp_seen: u32 = 0u32;
+    for i in 0usize..26usize {
+        let p = regs.find_free_gp().unwrap();
+        let hw = p.hw_index();
+        gp_seen = builtin.math.bit_or(gp_seen, 1u32.wrapping_shl(hw.as(u32)));
+        vals.try_ensure_slot(i).unwrap();
+        vals.bind_slot_reg(i, hw, TPDE_BANK_GPR, true, false, regs.ref);
+    }
+    std.panic.assert_eq(gp_seen, target.gpr_allocable_mask);
+    std.panic.assert(regs.find_free_gp() matches null);
+
+    -- Lock x0 and ensure clock eviction skips locked registers.
+    let g0 = regs.lock_preg_slot(PReg.gp(0u8).unwrap(), 0usize);
+    let victim = regs.pick_gp_victim().unwrap();
+    std.panic.assert(victim.hw_index() != 0u8);
+    regs.unlock_preg(g0);
+
+    -- Verify VEC bank allocates across 30 VEC regs (v0..v29, excluding v30/v31 scratch).
+    let vp = regs.find_free_vec().unwrap();
+    std.panic.assert_eq(vp.hw_index(), 0u8);
+    let v_cs = regs.find_free_callee_saved_vec().unwrap();
+    std.panic.assert_eq(v_cs.hw_index(), 8u8);
+
+    -- Loop pin tracker on ARM64 supports up to 8 callee-saved pins and unpins cleanly.
+    var regs2 = TpdeRegCache.from_target(target);
+    var pins = TpdeLoopPinSet.for_target(target);
+    std.panic.assert_eq(pins.max_pins, 8usize);
+    for i in 0usize..8usize {
+        let r = regs2.find_free_callee_saved_gp().unwrap();
+        vals.bind_slot_reg(i, r.hw_index(), TPDE_BANK_GPR, true, true, regs2.ref);
+        std.panic.assert(pins.record_pin(r.hw_index(), TPDE_BANK_GPR, i));
+    }
+    std.panic.assert(not pins.can_pin());
+    pins.unpin_all(regs2.ref, vals.slots.ref);
+    std.panic.assert_eq(regs2.gpr.fixed.as(u32), 0u32);
+
+    -- ARM64 positive frame allocator + 8B d8..d15 finalize_frame.
+    let off0 = frame.alloc_slot(8u32, 8u32);
+    let off1 = frame.alloc_slot(16u32, 16u32);
+    std.panic.assert_eq(off0, 16i32);
+    std.panic.assert_eq(off1, 32i32);
+    -- cursor=48 + 2 GPR saves (16B) + 2 VEC d8..d9 saves (16B) = 80B.
+    let fin = frame.finalize_frame(2u32, 2u32, true);
+    std.panic.assert_eq(fin.arch, FrameArch.aarch64_aapcs64);
+    std.panic.assert_eq(fin.save_bytes, 32u32);
+    std.panic.assert_eq(fin.total_frame_bytes, 80u32);
+    std.panic.assert_eq(fin.total_frame_bytes % 16u32, 0u32);
+
+    -- Value ref-count pre-scan and linear region plan.
+    vals.try_inc_ref(20usize).unwrap();
+    vals.try_record_const_int(21usize, 42u64).unwrap();
+    std.panic.assert_eq(vals.const_i32_of(21usize).unwrap(), 42i32);
+    let p_idx = plan.try_push_region(0u32, TpdePlanKind.root, 0u16, .start_offset = 0u32, .byte_len = 64u32).unwrap();
+    std.panic.assert_eq(plan.len(), 1usize);
+    std.panic.assert_eq(plan.get(p_idx).unwrap().byte_len, 64u32);
 }

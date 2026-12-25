@@ -118,7 +118,7 @@ where
         let lanes = simd_effective_lanes(lanes_aux, lb);
         let is_signed = mode == 2u32 or mode == 3u32;
         self.try_spill_all_non_fixed()!;
-        self.regs.used.* = self.regs.used.* or simd_caller_scratch_mask();
+        self.regs.mark_used_mask16(simd_caller_scratch_mask());
         self.try_materialize_vec_ptr(self.val_slot_of(src_v), Gpr64.rsi)!;
         let done_lbl = map_tpde_enc(self.code.try_alloc_label())!;
         if mode >= 2u32 {
@@ -185,7 +185,7 @@ where
         let lanes = simd_effective_lanes(lanes_aux, lb);
         let dst_off = self.ensure_vec_home_off(out_slot)!;
         self.try_spill_all_non_fixed()!;
-        self.regs.used.* = self.regs.used.* or simd_caller_scratch_mask();
+        self.regs.mark_used_mask16(simd_caller_scratch_mask());
         self.try_materialize_vec_ptr(self.val_slot_of(fv), Gpr64.rsi)!;
         self.try_emit_multiword_copy(Gpr64.rbp, dst_off, Gpr64.rsi, 0i32, lanes * lb)!;
         self.try_materialize_vec_ptr(self.val_slot_of(tv), Gpr64.rsi)!;
@@ -275,7 +275,7 @@ where
                 -- `extract_lane`: direct byte load `[src_ptr + (imm & 31)]`.
                 let lane = builtin.math.bit_and(imm_u32, 31u32).as(i32);
                 self.try_spill_all_non_fixed()!;
-                self.regs.used.* = self.regs.used.* or simd_caller_scratch_mask();
+                self.regs.mark_used_mask16(simd_caller_scratch_mask());
                 self.try_materialize_vec_ptr(self.val_slot_of(v0), Gpr64.r11)!;
                 self.code.try_movzx_r64_m8(Gpr64.rax, MemAddr.disp(Gpr64.r11, lane))!;
                 self.bind_slot_reg(out_slot, Gpr64.rax, true, false);
@@ -286,7 +286,7 @@ where
                 -- `splat`: replicate 8/16/32/64-bit lane across 64-bit word and store 4 qwords.
                 let dst_off = self.ensure_vec_home_off(out_slot)!;
                 self.try_spill_all_non_fixed()!;
-                self.regs.used.* = self.regs.used.* or simd_caller_scratch_mask();
+                self.regs.mark_used_mask16(simd_caller_scratch_mask());
                 self.try_materialize_slot_into(self.val_slot_of(v0), Gpr64.rax)!;
                 lb match {
                     1u32 => {
@@ -317,7 +317,7 @@ where
                 -- `bit_not`: 4 qword loads + `not` + 4 qword stores.
                 let dst_off = self.ensure_vec_home_off(out_slot)!;
                 self.try_spill_all_non_fixed()!;
-                self.regs.used.* = self.regs.used.* or simd_caller_scratch_mask();
+                self.regs.mark_used_mask16(simd_caller_scratch_mask());
                 self.try_materialize_vec_ptr(self.val_slot_of(v0), Gpr64.rsi)!;
                 for q in 0i32..(packet_bytes / 8u32).as(i32) {
                     self.code.try_mov_rm64(Gpr64.r11, MemAddr.disp(Gpr64.rsi, q * 8i32))!;
@@ -334,7 +334,7 @@ where
                 }
                 let dst_off = self.ensure_vec_home_off(out_slot)!;
                 self.try_spill_all_non_fixed()!;
-                self.regs.used.* = self.regs.used.* or simd_caller_scratch_mask();
+                self.regs.mark_used_mask16(simd_caller_scratch_mask());
                 self.try_materialize_vec_ptr(self.val_slot_of(v0), Gpr64.rsi)!;
                 self.try_materialize_vec_ptr(self.val_slot_of(v1), Gpr64.rdi)!;
                 for q in 0i32..(packet_bytes / 8u32).as(i32) {
@@ -357,7 +357,7 @@ where
             sub == 13u32 => {
                 -- `msb_mask`: collect bit 7 of each byte `0..lanes` into `rax`.
                 self.try_spill_all_non_fixed()!;
-                self.regs.used.* = self.regs.used.* or simd_caller_scratch_mask();
+                self.regs.mark_used_mask16(simd_caller_scratch_mask());
                 self.try_materialize_vec_ptr(self.val_slot_of(v0), Gpr64.rsi)!;
                 self.code.try_xor_rr32(Gpr64.rax, Gpr64.rax)!;
                 self.code.try_xor_rr32(Gpr64.rcx, Gpr64.rcx)!;
@@ -378,7 +378,7 @@ where
                 -- `srl_nibble`: per-byte `(b >> 4) & 0x0F`.
                 let dst_off = self.ensure_vec_home_off(out_slot)!;
                 self.try_spill_all_non_fixed()!;
-                self.regs.used.* = self.regs.used.* or simd_caller_scratch_mask();
+                self.regs.mark_used_mask16(simd_caller_scratch_mask());
                 self.try_materialize_vec_ptr(self.val_slot_of(v0), Gpr64.rsi)!;
                 self.code.try_mov_ri64(Gpr64.rdx, 0x0F0F_0F0F_0F0F_0F0Fu64)!;
                 for q in 0i32..(packet_bytes / 8u32).as(i32) {
@@ -400,7 +400,7 @@ where
                 }
                 let dst_off = self.ensure_vec_home_off(out_slot)!;
                 self.try_spill_all_non_fixed()!;
-                self.regs.used.* = self.regs.used.* or simd_caller_scratch_mask();
+                self.regs.mark_used_mask16(simd_caller_scratch_mask());
                 self.try_materialize_vec_ptr(self.val_slot_of(v0), Gpr64.r8)!;
                 self.try_materialize_vec_ptr(self.val_slot_of(tv), Gpr64.rsi)!;
                 self.try_materialize_vec_ptr(self.val_slot_of(fv), Gpr64.rdi)!;
@@ -440,7 +440,7 @@ where
                     _ => CondCode.ge,
                 }
                 self.try_spill_all_non_fixed()!;
-                self.regs.used.* = self.regs.used.* or simd_caller_scratch_mask();
+                self.regs.mark_used_mask16(simd_caller_scratch_mask());
                 self.try_materialize_vec_ptr(self.val_slot_of(v0), Gpr64.rsi)!;
                 self.try_materialize_vec_ptr(self.val_slot_of(v1), Gpr64.rdi)!;
                 self.code.try_xor_rr32(Gpr64.rax, Gpr64.rax)!;
@@ -479,7 +479,7 @@ where
                 let is_signed = sub == 2u32 or sub == 40u32 or sub == 41u32;
                 let dst_off = self.ensure_vec_home_off(out_slot)!;
                 self.try_spill_all_non_fixed()!;
-                self.regs.used.* = self.regs.used.* or simd_caller_scratch_mask();
+                self.regs.mark_used_mask16(simd_caller_scratch_mask());
                 self.try_materialize_vec_ptr(self.val_slot_of(v0), Gpr64.rsi)!;
                 self.try_materialize_vec_ptr(self.val_slot_of(v1), Gpr64.rdi)!;
                 self.code.try_lea(Gpr64.r9, MemAddr.disp(Gpr64.rbp, dst_off))!;
@@ -571,7 +571,7 @@ where
                 }
                 let dst_off = self.ensure_vec_home_off(out_slot)!;
                 self.try_spill_all_non_fixed()!;
-                self.regs.used.* = self.regs.used.* or simd_caller_scratch_mask();
+                self.regs.mark_used_mask16(simd_caller_scratch_mask());
                 self.try_materialize_vec_ptr(self.val_slot_of(v0), Gpr64.rsi)!;
                 self.try_materialize_vec_ptr(self.val_slot_of(v1), Gpr64.rdi)!;
                 for q in 0i32..(packet_bytes / 8u32).as(i32) {
@@ -595,7 +595,7 @@ where
                 let is_sar = sub == 35u32;
                 let dst_off = self.ensure_vec_home_off(out_slot)!;
                 self.try_spill_all_non_fixed()!;
-                self.regs.used.* = self.regs.used.* or simd_caller_scratch_mask();
+                self.regs.mark_used_mask16(simd_caller_scratch_mask());
                 self.try_materialize_vec_ptr(self.val_slot_of(v0), Gpr64.rsi)!;
                 self.code.try_lea(Gpr64.r9, MemAddr.disp(Gpr64.rbp, dst_off))!;
                 self.code.try_xor_rr32(Gpr64.rcx, Gpr64.rcx)!;
@@ -671,7 +671,7 @@ where
                 let is_sar = sub == 38u32 or sub == 50u32;
                 let dst_off = self.ensure_vec_home_off(out_slot)!;
                 self.try_spill_all_non_fixed()!;
-                self.regs.used.* = self.regs.used.* or simd_caller_scratch_mask();
+                self.regs.mark_used_mask16(simd_caller_scratch_mask());
                 self.try_materialize_vec_ptr(self.val_slot_of(v0), Gpr64.rsi)!;
                 if is_scalar {
                     self.try_materialize_slot_into(self.val_slot_of(v1), Gpr64.r10)!;
@@ -736,7 +736,7 @@ where
                 let sc = Scale.from_factor(lb.as(u8)).unwrap_or(Scale.x1);
                 let dst_off = self.ensure_vec_home_off(out_slot)!;
                 self.try_spill_all_non_fixed()!;
-                self.regs.used.* = self.regs.used.* or simd_caller_scratch_mask();
+                self.regs.mark_used_mask16(simd_caller_scratch_mask());
                 self.try_materialize_vec_ptr(self.val_slot_of(v0), Gpr64.rsi)!;
                 self.try_materialize_vec_ptr(self.val_slot_of(v1), Gpr64.rdi)!;
                 self.code.try_lea(Gpr64.r9, MemAddr.disp(Gpr64.rbp, dst_off))!;
@@ -832,13 +832,14 @@ where
             sub == 0u32 => {
                 let v0_slot = self.val_slot_of(v0);
                 self.try_ensure_slot(v0_slot)!;
-                let sl0 = self.slots.get(v0_slot).unwrap();
-                if sl0.is_const_int() and self.const_vals.get(sl0.aux.as(usize)).unwrap_or(1u64) == 0u64 {
-                    let dst_off = self.ensure_vec_home_off(out_slot)!;
-                    self.code.try_vpxor_xxx(y0.as_xmm(), y0.as_xmm(), y0.as_xmm())!;
-                    self.code.try_vmovdqu_my(MemAddr.disp(Gpr64.rbp, dst_off), y0)!;
-                    self.last_written_slot.* = out_slot;
-                    return;
+                if self.vals.const_u64_of(v0_slot) is c0? do {
+                    if c0 == 0u64 {
+                        let dst_off = self.ensure_vec_home_off(out_slot)!;
+                        self.code.try_vpxor_xxx(y0.as_xmm(), y0.as_xmm(), y0.as_xmm())!;
+                        self.code.try_vmovdqu_my(MemAddr.disp(Gpr64.rbp, dst_off), y0)!;
+                        self.last_written_slot.* = out_slot;
+                        return;
+                    }
                 }
                 let s_guard = self.try_load_val(v0_slot)!;
                 let dst_off = self.ensure_vec_home_off(out_slot) match {
@@ -1351,7 +1352,7 @@ where
         let lanes = eff_w / lb;
         let sc = Scale.from_factor(lb.as(u8)).unwrap_or(Scale.x1);
         self.try_spill_all_non_fixed()!;
-        self.regs.used.* = self.regs.used.* or simd_caller_scratch_mask();
+        self.regs.mark_used_mask16(simd_caller_scratch_mask());
         if not is_store {
             let dst_off = self.ensure_vec_home_off(out_slot)!;
             self.try_materialize_vec_ptr(self.val_slot_of(vec_v), Gpr64.rsi)!;
@@ -1498,7 +1499,7 @@ where
                         return error e;
                     },
                 }
-                let v_sl = self.slots.get(v_slot).unwrap();
+                let v_sl = self.vals.get_slot(v_slot).unwrap();
                 if v_sl.is_vec_home() and v_sl.frame_off != 0i32 {
                     let cp =
                         self.try_emit_multiword_copy(p_guard.reg, disp, Gpr64.rbp, v_sl.frame_off, copy_w);

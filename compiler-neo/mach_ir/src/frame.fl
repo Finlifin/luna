@@ -5,10 +5,87 @@
 -}
 use errors.MachErr;
 use ids.{MachBlockId, MachInstId, PReg, PhysLoc}
-use ir.{MachBlock, MachFunc, RegTargetConfig, SpillSlotDesc, SpillSlotKind}
+use ir.{MachBlock, MachFunc, RegTargetConfig, SpillSlotDesc, SpillSlotKind, TargetArch}
 use ra_affinity.loop_depth_weight;
 use std.mem.Allocator;
 use std.prelude.*;
+
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum FrameArch {
+    x86_64_sysv = 0,
+    aarch64_aapcs64 = 1,
+}
+
+derive Clone, Copy, Eq, Debug for FrameArch;
+
+impl FrameArch {
+    pub pure fn from_target_arch(arch: TargetArch) -> Self {
+        arch match {
+            .aarch64 => .aarch64_aapcs64,
+            .x86_64 or .wasm32 => .x86_64_sysv,
+        }
+    }
+
+    pub pure fn from_target(target: RegTargetConfig) -> Self =
+        Self.from_target_arch(target.arch);
+}
+
+pub struct FrameLayoutPolicy {
+    pub arch: FrameArch,
+    pub positive_offsets: bool,
+    pub frame_record_bytes: u32,
+    pub stack_align_bytes: u32,
+    pub gpr_save_bytes: u32,
+    pub vec_save_bytes: u32,
+    pub short_window_end: u32,
+    pub medium_window_end: u32,
+}
+
+derive Clone, Copy, Eq, Debug for FrameLayoutPolicy;
+
+impl FrameLayoutPolicy {
+    -- SysV AMD64: `[rbp - off]` negative offsets, 16B saved XMMs, `[-128, 0)` disp8 hot window.
+    pub pure fn x86_64_sysv() -> Self {
+        Self {
+            arch: .x86_64_sysv,
+            positive_offsets: false,
+            frame_record_bytes: 16u32,
+            stack_align_bytes: 16u32,
+            gpr_save_bytes: 8u32,
+            vec_save_bytes: 16u32,
+            short_window_end: 128u32,
+            medium_window_end: 0u32,
+        }
+    }
+
+    -- ARM64 AAPCS64: `[x29, x30]` at `[sp + 0..16)`, locals/saves/spills at positive `[x29 + 16 .. total)`.
+    -- Callee-saved vector registers (`d8..d15`) cost 8B each; hot packing prioritizes `[+16, +504]`
+    -- (`ldp`/`stp` imm7*8, exclusive end 512) and `[+16, +32760]` (`ldr`/`str` imm12*8, exclusive end 32768).
+    pub pure fn aarch64_aapcs64() -> Self {
+        Self {
+            arch: .aarch64_aapcs64,
+            positive_offsets: true,
+            frame_record_bytes: 16u32,
+            stack_align_bytes: 16u32,
+            gpr_save_bytes: 8u32,
+            vec_save_bytes: 8u32,
+            short_window_end: 512u32,
+            medium_window_end: 32768u32,
+        }
+    }
+
+    pub pure fn for_arch(arch: FrameArch) -> Self {
+        arch match {
+            .x86_64_sysv => Self.x86_64_sysv(),
+            .aarch64_aapcs64 => Self.aarch64_aapcs64(),
+        }
+    }
+
+    pub pure fn for_target(target: RegTargetConfig) -> Self =
+        Self.for_arch(FrameArch.from_target(target));
+}
 
 pub struct FrameLayout {
     pub callee_save_bytes: u32,
@@ -21,6 +98,7 @@ pub struct FrameLayout {
     pub total_frame_bytes: u32,
     pub needs_stack_probe: bool,
     pub reused_spill_slots: u32,
+    pub arch: FrameArch = .x86_64_sysv,
 }
 
 derive Clone, Copy, Eq, Debug for FrameLayout;
@@ -74,7 +152,9 @@ fn collect_used_regs(
                 has_calls = true;
                 gpr_used = builtin.math.bit_or(gpr_used, target.gpr_caller_saved_mask);
                 vec_used = builtin.math.bit_or(vec_used, target.vec_caller_saved_mask);
-                kmask_used = builtin.math.bit_or(kmask_used, 0xFEu8);
+                if target.arch != .aarch64 {
+                    kmask_used = builtin.math.bit_or(kmask_used, 0xFEu8);
+                }
             }
         }
     }
@@ -228,13 +308,10 @@ pure fn movable(desc: SpillSlotDesc, usage: SlotUse) -> bool {
         and usage.max_field < desc.size_bytes
 }
 
--- Each x86 RBP-relative disp8 saves three bytes over disp32. Select up
--- to sixteen complete slots by weighted references per byte. Charge all
--- accesses of a straddling old object if any might already be short, and
--- credit only complete objects in the trial. Neither cost may increase.
-fn pack_short_offsets(
+fn merge_alias_uses(
     func: *MachFunc<.A = A, .allocator = alloc>,
-    order: *Vec<usize>, roots: usize, aliases: Slice<SpillAlias>, uses: *Vec<SlotUse>,
+    aliases: Slice<SpillAlias>,
+    uses: *Vec<SlotUse>,
 )
 where A :- Allocator, quote alloc: lift *A,
 {
@@ -252,6 +329,19 @@ where A :- Allocator, quote alloc: lift *A,
         } else { u32.MAX }
         uses.set(pair.owner, base);
     }
+}
+
+-- Each x86 RBP-relative disp8 saves three bytes over disp32. Select up
+-- to sixteen complete slots by weighted references per byte. Charge all
+-- accesses of a straddling old object if any might already be short, and
+-- credit only complete objects in the trial. Neither cost may increase.
+fn pack_short_offsets(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    order: *Vec<usize>, roots: usize, aliases: Slice<SpillAlias>, uses: *Vec<SlotUse>,
+)
+where A :- Allocator, quote alloc: lift *A,
+{
+    merge_alias_uses(func, aliases, uses);
 
     -- At most one run crosses the displacement boundary. Reuse the
     -- temporary layout order and keep the live offsets until acceptance.
@@ -345,21 +435,135 @@ where A :- Allocator, quote alloc: lift *A,
     }
 }
 
+-- ARM64 positive-offset hot slot packing:
+-- Prioritizes `[+16, +504]` (`ldp`/`stp` scaled 7-bit window, `window_end = 512`) and
+-- `[+16, +32760]` (`ldr`/`str` unsigned scaled `imm12 * 8` window, `window_end = 32768`),
+-- skipping slots below `min_start_off` so Tier 2 never disturbs Tier 1 placements.
+fn pack_positive_window(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    order: *Vec<usize>,
+    roots: usize,
+    aliases: Slice<SpillAlias>,
+    uses: *Vec<SlotUse>,
+    window_end: u32,
+    min_start_off: u32,
+)
+where A :- Allocator, quote alloc: lift *A,
+{
+    return while window_end <= 8u32;
+    let max_word_off = window_end - 8u32;
+    var start = 0usize;
+    var depth = 0u32;
+    var group = 0u16;
+    var end = 0usize;
+    for i in 0usize..roots {
+        let slot = order[i].*;
+        let desc = func.spill_slots[slot].*;
+        let off = desc.rbp_offset.as(u32);
+        let slot_end = off + desc.size_bytes;
+        if off < min_start_off or not movable(desc, uses[slot].*) {
+            return while slot_end >= window_end;
+            start = i + 1usize;
+            continue;
+        }
+        if i == start or group != desc.hot_group {
+            start = i;
+            depth = off;
+            group = desc.hot_group;
+            return while depth >= window_end;
+        }
+        end = i + 1usize;
+        if slot_end > window_end { break; }
+    }
+    return while end <= start;
+    let last_in_crossing = func.spill_slots[order[end - 1usize].*].*;
+    return while last_in_crossing.rbp_offset.as(u32) + last_in_crossing.size_bytes <= window_end;
+    while end < roots {
+        let slot = order[end].*;
+        let desc = func.spill_slots[slot].*;
+        break while desc.hot_group != group or not movable(desc, uses[slot].*);
+        end += 1usize;
+    }
+    return while end <= start + 1usize;
+
+    var old_hits = 0u64;
+    var old_weight = 0u64;
+    for i in start..end {
+        let slot = order[i].*;
+        let usage = uses[slot].*;
+        let off = func.spill_slots[slot].rbp_offset.*.as(u32);
+        if off.saturating_add(usage.max_field) <= max_word_off {
+            old_hits += usage.accesses;
+            old_weight = old_weight.saturating_add(usage.weight);
+        }
+    }
+
+    var room = window_end - depth;
+    var hits = 0u64;
+    var weight = 0u64;
+    for i in start..end {
+        break while room < 8u32;
+        var best = i;
+        var best_size = 0u32;
+        var best_weight = 0u64;
+        var best_hits = 0u64;
+        for j in i..end {
+            let slot = order[j].*;
+            let size = func.spill_slots[slot].size_bytes.*;
+            continue while size > room;
+            let usage = uses[slot].*;
+            let a = usage.weight.saturating_mul(best_size.as(u64));
+            let b = best_weight.saturating_mul(size.as(u64));
+            continue while best_size > 0u32 and (a < b
+                or (a == b and usage.accesses * best_size.as(u64) <= best_hits * size.as(u64)));
+            best = j;
+            best_size = size;
+            best_weight = usage.weight;
+            best_hits = usage.accesses;
+        }
+        break while best_size == 0u32 or best_hits == 0u64;
+        let selected = order[best].*;
+        while best > i {
+            order.set(best, order[best - 1usize].*);
+            best -= 1usize;
+        }
+        order.set(i, selected);
+        room -= best_size;
+        hits += best_hits;
+        weight = weight.saturating_add(best_weight);
+    }
+    return while hits < old_hits or weight < old_weight or old_weight == u64.MAX
+        or (hits == old_hits and weight == old_weight);
+    for i in start..end {
+        let slot = order[i].*;
+        func.spill_slots[slot].rbp_offset.* = depth.as(i32);
+        depth += func.spill_slots[slot].size_bytes.*;
+    }
+    for i in 0usize..aliases.len() {
+        let pair = aliases[i].*;
+        func.spill_slots[pair.slot].rbp_offset.* = func.spill_slots[pair.owner].rbp_offset.*;
+    }
+}
+
 -- Compute deterministic 16B-aligned frame layout, pack spill slots by non-overlapping
--- liveness intervals, assign rbp_offset to every SpillSlotDesc, and enforce CertifiedBound.
+-- liveness intervals, assign frame offsets (`[rbp - off]` on x86-64, `[x29 + off]` on ARM64)
+-- to every SpillSlotDesc, and enforce CertifiedBound.
 pub fn compute_frame_layout(
     func: *MachFunc<.A = A, .allocator = alloc>,
     target: RegTargetConfig,
+    .arch: ?FrameArch = null,
 ) -> !MachErr FrameLayout
 where
     A :- Allocator,
     quote alloc: lift *A,
     outcomes modify(func, .heap) and kill(func.spill_slots.sub_view(0usize, func.spill_slots.length()), .heap) and system(),
 {
+    let policy = FrameLayoutPolicy.for_arch(arch.unwrap_or(FrameArch.from_target(target)));
     let (gpr_used, vec_used, _, has_calls) = collect_used_regs(func, target);
     let saved_gpr = builtin.math.bit_and(gpr_used, target.gpr_callee_saved_mask).count_ones();
     let saved_vec = builtin.math.bit_and(vec_used, target.vec_callee_saved_mask).count_ones();
-    let inferred_callee_save_bytes = saved_gpr * 8u32 + saved_vec * 16u32;
+    let inferred_callee_save_bytes =
+        saved_gpr * policy.gpr_save_bytes + saved_vec * policy.vec_save_bytes;
 
     -- Count any explicit `.callee_save` SpillSlotDesc entries so they are never double-counted
     -- against `inferred_callee_save_bytes`.
@@ -415,7 +619,11 @@ where
         }
     }
 
-    var cursor = implicit_callee_reserve;
+    var cursor = if policy.positive_offsets {
+        policy.frame_record_bytes + implicit_callee_reserve
+    } else {
+        implicit_callee_reserve
+    }
     var callee_save_bytes = implicit_callee_reserve;
     var locals_bytes = 0u32;
     var spill_bytes = 0u32;
@@ -459,9 +667,15 @@ where
         roots += 1usize;
         let sz = if desc.size_bytes == 0u32 { 8u32 } else { desc.size_bytes }
         let al = if desc.align_bytes == 0u32 { 8u32 } else { desc.align_bytes }
-        cursor = align_up(cursor, al) + sz;
-        let neg_off = 0i32 - cursor.as(i32);
-        desc.rbp_offset = neg_off;
+        let slot_off = if policy.positive_offsets {
+            let start_off = align_up(cursor, al);
+            cursor = start_off + sz;
+            start_off.as(i32)
+        } else {
+            cursor = align_up(cursor, al) + sz;
+            0i32 - cursor.as(i32)
+        }
+        desc.rbp_offset = slot_off;
         func.spill_slots.set(slot_i, desc);
 
         desc.kind match {
@@ -473,7 +687,7 @@ where
                         .push(
                             SpillColor {
                                 owner: slot_i,
-                                rbp_offset: neg_off,
+                                rbp_offset: slot_off,
                                 size_bytes: sz,
                                 align_bytes: al,
                                 live_end: desc.live_end,
@@ -487,22 +701,72 @@ where
         }
     }
 
-    -- SysV AMD64 16B stack alignment (entry rsp % 16 == 8; push rbp makes rbp % 16 == 0).
-    -- Align depth below rbp to 16B so `(callee_save_bytes + sub_imm_bytes) % 16 == 0` -> `rsp % 16 == 0`
-    -- at every call site for both odd and even callee-saved counts.
-    let has_frame = cursor > 0u32 or has_calls;
-    let aligned_below_rbp = align_up(cursor, 16u32);
-    let sub_imm_bytes = if aligned_below_rbp > callee_save_bytes {
-        aligned_below_rbp - callee_save_bytes
+    var aligned_below_rbp = 0u32;
+    var sub_imm_bytes = 0u32;
+    var raw_total = 0u32;
+    if policy.positive_offsets {
+        -- AAPCS64: entry sp % 16 == 0 (`bl` writes x30, does not push); `[x29, x30]` at `[sp + 0..16)`.
+        -- Locals, callee-saves, and spills live at positive `[x29 + 16 .. total_frame_bytes)`.
+        let has_frame = cursor > policy.frame_record_bytes or has_calls or explicit_callee_save_bytes > 0u32;
+        raw_total = if has_frame { align_up(cursor, policy.stack_align_bytes) } else { 0u32 }
+        aligned_below_rbp = if has_frame { raw_total - policy.frame_record_bytes } else { 0u32 }
+        sub_imm_bytes = raw_total;
     } else {
-        0u32
+        -- SysV AMD64 16B stack alignment (entry rsp % 16 == 8; push rbp makes rbp % 16 == 0).
+        -- Align depth below rbp to 16B so `(callee_save_bytes + sub_imm_bytes) % 16 == 0` -> `rsp % 16 == 0`
+        -- at every call site for both odd and even callee-saved counts.
+        let has_frame = cursor > 0u32 or has_calls;
+        aligned_below_rbp = align_up(cursor, policy.stack_align_bytes);
+        sub_imm_bytes = if aligned_below_rbp > callee_save_bytes {
+            aligned_below_rbp - callee_save_bytes
+        } else {
+            0u32
+        }
+        raw_total = if has_frame { policy.frame_record_bytes + aligned_below_rbp } else { 0u32 }
     }
-    let raw_total = if has_frame { 16u32 + aligned_below_rbp } else { 0u32 }
+
     if func.budget.*.certified_max_bytes is limit? do {
         return error MachErr.FrameBoundExceeded { actual: raw_total, limit: limit } while raw_total > limit;
     }
 
-    if cursor > 128u32 and cursor <= 0x7FFF_FFFFu32 and implicit_callee_reserve < 128u32 and roots > 1usize {
+    if policy.positive_offsets {
+        let base_reserved = policy.frame_record_bytes + implicit_callee_reserve;
+        if cursor > policy.short_window_end and cursor <= 0x7FFF_FFFFu32 and roots > 1usize {
+            if not inspect_locals { uses = referenced_slots(func); }
+            merge_alias_uses(func, aliases.as_slice(), uses.ref);
+            if base_reserved < policy.short_window_end {
+                pack_positive_window(
+                    func,
+                    order.ref,
+                    roots,
+                    aliases.as_slice(),
+                    uses.ref,
+                    policy.short_window_end,
+                    0u32,
+                );
+            }
+            if
+                policy.medium_window_end > policy.short_window_end
+                    and cursor > policy.medium_window_end
+                    and base_reserved < policy.medium_window_end
+            {
+                pack_positive_window(
+                    func,
+                    order.ref,
+                    roots,
+                    aliases.as_slice(),
+                    uses.ref,
+                    policy.medium_window_end,
+                    policy.short_window_end,
+                );
+            }
+        }
+    } else if
+        cursor > policy.short_window_end
+            and cursor <= 0x7FFF_FFFFu32
+            and implicit_callee_reserve < policy.short_window_end
+            and roots > 1usize
+    {
         if not inspect_locals { uses = referenced_slots(func); }
         pack_short_offsets(func, order.ref, roots, aliases.as_slice(), uses.ref);
     }
@@ -518,6 +782,7 @@ where
         total_frame_bytes: raw_total,
         needs_stack_probe: raw_total > 4096u32,
         reused_spill_slots: aliases.len().as(u32),
+        arch: policy.arch,
     }
 }
 

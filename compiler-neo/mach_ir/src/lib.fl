@@ -13,7 +13,14 @@ pub use ddg.{DdgEdge, DepKind, MachDdg, apply_cc22_reductions, build_block_ddg, 
 pub use display.{DdgDisplay, MachFuncDisplay}
 pub use edit_index.{edit_range, try_index_edits}
 pub use errors.{MachErr, RegAllocErr, SchedErr, VerifyAllocErr}
-pub use frame.{FrameLayout, IpraSummary, compute_frame_layout, compute_ipra_summary}
+pub use frame.{
+    FrameArch,
+    FrameLayout,
+    FrameLayoutPolicy,
+    IpraSummary,
+    compute_frame_layout,
+    compute_ipra_summary,
+}
 pub use ids.{
     MachBlockId,
     MachBlockTag,
@@ -46,6 +53,7 @@ pub use ir.{
     SpillSlotDesc,
     SpillSlotKind,
     SplKind,
+    TargetArch,
 }
 pub use ra_chordal.{
     ChordalAllocResult,
@@ -76,14 +84,51 @@ pub use ra_spl.{
 pub use ra_unison.{UnisonConfig, UnisonOutcome, is_unison_eligible, solve_unison_block}
 pub use ra_verify.verify_allocation;
 pub use sched.{
+    ARM64_PIPE_BRANCH,
+    ARM64_PIPE_CRYPTO,
+    ARM64_PIPE_FP_SIMD,
+    ARM64_PIPE_INT,
+    ARM64_PIPE_INT_MUL,
+    ARM64_PIPE_LOAD,
+    ARM64_PIPE_STORE,
+    Arm64MacroFuseKind,
+    Arm64ReservationTable,
     MicroArchProfile,
     PostRaSchedResult,
     PreRaSchedResult,
+    ReservationTable,
     SchedInstDesc,
     X64ReservationTable,
     apply_post_ra_schedule,
+    arm64_macro_fuse_predicate,
     schedule_post_ra,
     schedule_pre_ra,
+}
+pub use tpde_core.{
+    TPDE_BANK_GPR,
+    TPDE_BANK_VEC,
+    TPDE_FLAG_IS_CONST_INT,
+    TPDE_FLAG_IS_STACK_ADDR,
+    TPDE_FLAG_IS_VEC_HOME,
+    TPDE_FLAG_LOCAL_ONLY,
+    TPDE_FLAG_LOOP_FIXED,
+    TPDE_FLAG_TRIVIALLY_RECOMP,
+    TPDE_MAX_LOOP_PINS,
+    TpdeBankCache,
+    TpdeFinalFrame,
+    TpdeFrameAllocator,
+    TpdeLinearPlan,
+    TpdeLoopPin,
+    TpdeLoopPinSet,
+    TpdePartSlot,
+    TpdePhysLock,
+    TpdePlanKind,
+    TpdeRegCache,
+    TpdeRegionPlanEntry,
+    TpdeSlotId,
+    TpdeValueSlot,
+    TpdeValueTable,
+    tpde_align_up_u32,
 }
 pub use tx.{MachMark, MachTx}
 pub use views.{MachInstSummary, MachInstView, MachInstViewPayload, MachInstViewTag}

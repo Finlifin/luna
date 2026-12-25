@@ -1,0 +1,1020 @@
+{-
+    `luna_mach_ir.tpde_core` — Target-independent Track-1 TPDE (CGO '26,
+    `arXiv:2505.22610`) core scaffolding shared by `target_x86_64` and
+    `target_aarch64`:
+    - Compact 2B `TpdePartSlot`, 16B `TpdeValueSlot`, and 4B zero-niche `TpdeSlotId`
+    - 32-register clock-eviction virtual-to-physical register cache (`TpdeBankCache`,
+      `TpdeRegCache`) parameterized by `RegTargetConfig` across both GPR and VEC pools
+    - Linear physical register lock guard (`TpdePhysLock`)
+    - Loop-carried callee-saved register pinning tracker (`TpdeLoopPinSet`)
+    - Architecture-parameterized spill/local/region-extra frame slot allocator
+      (`TpdeFrameAllocator`) supporting negative `[rbp - off]` (x86-64) and
+      positive `[x29 + 16 + off]` (ARM64 AAPCS64, 8B `d8..d15` saves)
+    - Value ref-count pre-scan & lazy constant/stack-slot table (`TpdeValueTable`)
+    - Linear region/block emission plan (`TpdeLinearPlan`)
+-}
+use builtin.fmt.{ByteWriter, Debug}
+use frame.{FrameArch, FrameLayoutPolicy}
+use ids.PReg;
+use ir.RegTargetConfig;
+use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.prelude.*;
+
+-- TpdeValueSlot.flags bit positions
+pub const TPDE_FLAG_LOCAL_ONLY: u16 = 1u16;
+pub const TPDE_FLAG_TRIVIALLY_RECOMP: u16 = 2u16;
+pub const TPDE_FLAG_LOOP_FIXED: u16 = 4u16;
+pub const TPDE_FLAG_IS_STACK_ADDR: u16 = 8u16;
+pub const TPDE_FLAG_IS_CONST_INT: u16 = 16u16;
+pub const TPDE_FLAG_IS_VEC_HOME: u16 = 32u16;
+
+pub const TPDE_BANK_GPR: u8 = 0u8;
+pub const TPDE_BANK_VEC: u8 = 1u8;
+pub const TPDE_MAX_LOOP_PINS: usize = 8usize;
+
+pub pure fn tpde_align_up_u32(value: u32, align: u32) -> u32 {
+    let a = if align == 0u32 { 1u32 } else { align }
+    let rem = value % a;
+    if rem == 0u32 { value } else { value + (a - rem) }
+}
+
+{- 16-bit packed per-part register/state slot (aligned with TPDE §3.2). -}
+^attrs.packed.bit
+pub struct TpdePartSlot {
+    pub reg: BitVec<5>,
+    pub reg_valid: bool,
+    pub locked: bool,
+    pub modified: bool,
+    pub fixed: bool,
+    pub bank: BitVec<2>,
+    pub reserved: BitVec<5>,
+}
+
+impl Clone for TpdePartSlot {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for TpdePartSlot {}
+
+impl Eq for TpdePartSlot {
+    fn eq(*self, other: *Self) -> bool = self.*'bitvec.as(u16) == other.*'bitvec.as(u16);
+}
+
+impl Debug for TpdePartSlot {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("TpdePartSlot(")!;
+        let bits = self.*'bitvec.as(u16);
+        bits.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
+}
+
+impl TpdePartSlot {
+    pub pure fn empty() -> Self {
+        Self {
+            reg: 0,
+            reg_valid: false,
+            locked: false,
+            modified: false,
+            fixed: false,
+            bank: 0,
+            reserved: 0,
+        }
+    }
+
+    pub pure fn hw_reg(self) -> u8 = self.reg.as(u8);
+
+    pub pure fn bank_u8(self) -> u8 = self.bank.as(u8);
+}
+
+{- Exact 16-byte naturally aligned TPDE value assignment slot (zero padding). -}
+pub struct TpdeValueSlot {
+    pub frame_off: i32,
+    pub ref_count: u32,
+    pub flags: u16,
+    pub part0: TpdePartSlot,
+    pub aux: u32,
+}
+
+derive Clone, Copy, Eq, Debug for TpdeValueSlot;
+
+impl TpdeValueSlot {
+    pub pure fn empty() -> Self {
+        Self { frame_off: 0i32, ref_count: 0u32, flags: 0u16, part0: TpdePartSlot.empty(), aux: 0u32 }
+    }
+
+    pub pure fn is_local_only(self) -> bool =
+        (self.flags'bitvec and TPDE_FLAG_LOCAL_ONLY'bitvec).as(u16) != 0u16;
+
+    pub pure fn is_trivially_recomp(self) -> bool =
+        (self.flags'bitvec and TPDE_FLAG_TRIVIALLY_RECOMP'bitvec).as(u16) != 0u16;
+
+    pub pure fn is_loop_fixed_cand(self) -> bool =
+        (self.flags'bitvec and TPDE_FLAG_LOOP_FIXED'bitvec).as(u16) != 0u16;
+
+    pub pure fn is_const_int(self) -> bool =
+        (self.flags'bitvec and TPDE_FLAG_IS_CONST_INT'bitvec).as(u16) != 0u16;
+
+    pub pure fn is_stack_addr(self) -> bool =
+        (self.flags'bitvec and TPDE_FLAG_IS_STACK_ADDR'bitvec).as(u16) != 0u16;
+
+    pub pure fn is_vec_home(self) -> bool =
+        (self.flags'bitvec and TPDE_FLAG_IS_VEC_HOME'bitvec).as(u16) != 0u16;
+
+    pub fn set_flag(*self, flag: u16) {
+        self.flags.* = (self.flags.*'bitvec or flag'bitvec).as(u16);
+    }
+
+    pub fn clear_flag(*self, flag: u16) {
+        self.flags.* = (self.flags.*'bitvec and not flag'bitvec).as(u16);
+    }
+}
+
+{-
+    4B zero-niche TPDE value-slot index (`0..0xFFFF_FFFF`); `0xFFFF_FFFF` forms the
+    automatic `?TpdeSlotId` niche so `Array<?TpdeSlotId, 16usize>` fits in 64B (1 cache line)
+    and `Array<?TpdeSlotId, 32usize>` fits in 128B (2 cache lines).
+-}
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+pub enum TpdeSlotId {
+    at: 0..0xFFFF_FFFF,
+}
+
+impl Clone for TpdeSlotId {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for TpdeSlotId {}
+
+impl Eq for TpdeSlotId {
+    fn eq(*self, other: *Self) -> bool = self.*.raw_u32() == other.*.raw_u32();
+}
+
+impl Debug for TpdeSlotId {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("TpdeSlotId(")!;
+        let v = self.*.raw_u32();
+        v.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
+}
+
+impl TpdeSlotId {
+    pub pure fn new(raw: u32) -> ?Self = Self.try_from(raw);
+
+    pub pure fn from_usize(idx: usize) -> ?Self {
+        return null while idx >= 0xFFFF_FFFFusize;
+        Self.try_from(idx.as(u32))
+    }
+
+    pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
+
+    pub pure fn index(self) -> usize = self'bitvec.as(usize);
+}
+
+{- Linear physical register lock guard: guarantees every locked register is released on all paths. -}
+pub struct TpdePhysLock {
+    pub preg: PReg,
+    pub val_slot: ?TpdeSlotId,
+}
+
+impl Linear for TpdePhysLock {}
+
+{-
+    Target-independent 32-register bitmask virtual-to-physical cache bank with
+    clock-hand eviction, caller-saved preference, and callee-saved loop pinning.
+    Supports both 16-register x86-64 and 32-register ARM64 GP/VEC banks.
+-}
+pub struct TpdeBankCache {
+    pub allocatable: BitVec<32>,
+    pub caller_saved: BitVec<32>,
+    pub callee_saved: BitVec<32>,
+    pub assigned: BitVec<32>,
+    pub fixed: BitVec<32>,
+    pub locked: BitVec<32>,
+    pub used: BitVec<32>,
+    pub evict_cursor: u8,
+    pub reg_count: u8,
+    pub bank: u8,
+    pub owner: Array<?TpdeSlotId, 32usize>,
+}
+
+derive Clone, Copy for TpdeBankCache;
+
+impl TpdeBankCache {
+    pub pure fn bit_mask(hw: u8) -> BitVec<32> {
+        return 0u32'bitvec while hw >= 32u8;
+        (1u32.wrapping_shl(hw.as(u32)))'bitvec
+    }
+
+    pub fn new(
+        allocatable: u32,
+        caller_saved: u32,
+        callee_saved: u32,
+        .reg_count: u8 = 32u8,
+        .bank: u8 = TPDE_BANK_GPR,
+    ) -> Self {
+        let clamped_count = if reg_count == 0u8 or reg_count > 32u8 { 32u8 } else { reg_count }
+        let width_mask: u32 = if clamped_count >= 32u8 {
+            u32.MAX
+        } else {
+            1u32.wrapping_shl(clamped_count.as(u32)) - 1u32
+        }
+        Self {
+            allocatable: (builtin.math.bit_and(allocatable, width_mask))'bitvec,
+            caller_saved: (builtin.math.bit_and(caller_saved, width_mask))'bitvec,
+            callee_saved: (builtin.math.bit_and(callee_saved, width_mask))'bitvec,
+            assigned: 0u32'bitvec,
+            fixed: 0u32'bitvec,
+            locked: 0u32'bitvec,
+            used: 0u32'bitvec,
+            evict_cursor: 0u8,
+            reg_count: clamped_count,
+            bank: bank,
+            owner: Array<?TpdeSlotId, 32usize>.from_repeat(null),
+        }
+    }
+
+    pub fn find_free(*self) -> ?u8 {
+        let busy = self.assigned.* or self.fixed.* or self.locked.*;
+        let free = self.allocatable.* and not busy;
+        return null while free == 0u32'bitvec;
+        let cheap = free and (self.caller_saved.* or self.used.*);
+        let bits = if cheap != 0u32'bitvec { cheap.as(u32) } else { free.as(u32) }
+        bits.trailing_zeros().as(u8)
+    }
+
+    pub fn find_free_in_mask(*self, mask: BitVec<32>) -> ?u8 {
+        let busy = self.assigned.* or self.fixed.* or self.locked.*;
+        let free = self.allocatable.* and mask and not busy;
+        return null while free == 0u32'bitvec;
+        free.as(u32).trailing_zeros().as(u8)
+    }
+
+    pub fn find_free_callee_saved(*self) -> ?u8 =
+        self.find_free_in_mask(self.callee_saved.*);
+
+    pub fn pick_clock_victim(*self) -> ?u8 {
+        let evictable = self.allocatable.* and not (self.fixed.* or self.locked.*);
+        return null while evictable == 0u32'bitvec;
+        let count = self.reg_count.*;
+        for step in 0u8..count {
+            let candidate = (self.evict_cursor.* + step) % count;
+            if (evictable and Self.bit_mask(candidate)) != 0u32'bitvec {
+                self.evict_cursor.* = (candidate + 1u8) % count;
+                return candidate;
+            }
+        }
+        null
+    }
+
+    pub fn lock_hw(*self, hw: u8) {
+        let m = Self.bit_mask(hw);
+        self.locked.* = self.locked.* or m;
+        self.used.* = self.used.* or m;
+    }
+
+    pub fn unlock_hw(*self, hw: u8) {
+        self.locked.* = self.locked.* and not Self.bit_mask(hw);
+    }
+
+    pub fn lock_mask(*self, mask: BitVec<32>) {
+        self.locked.* = self.locked.* or mask;
+        self.used.* = self.used.* or mask;
+    }
+
+    pub fn unlock_mask(*self, mask: BitVec<32>) {
+        self.locked.* = self.locked.* and not mask;
+    }
+
+    pub fn mark_used_hw(*self, hw: u8) {
+        self.used.* = self.used.* or Self.bit_mask(hw);
+    }
+
+    pub fn mark_used_mask(*self, mask: BitVec<32>) {
+        self.used.* = self.used.* or mask;
+    }
+
+    pub fn bind_hw(*self, hw: u8, slot_idx: usize, fixed: bool) {
+        return while hw >= self.reg_count.*;
+        let m = Self.bit_mask(hw);
+        self.owner[hw.as(usize)].* = TpdeSlotId.from_usize(slot_idx);
+        self.assigned.* = self.assigned.* or m;
+        self.used.* = self.used.* or m;
+        if fixed {
+            self.fixed.* = self.fixed.* or m;
+        }
+    }
+
+    pub fn unbind_hw(*self, hw: u8) -> ?TpdeSlotId {
+        return null while hw >= self.reg_count.*;
+        let prev = self.owner[hw.as(usize)].*;
+        let m = Self.bit_mask(hw);
+        self.owner[hw.as(usize)].* = null;
+        self.assigned.* = self.assigned.* and not m;
+        self.fixed.* = self.fixed.* and not m;
+        prev
+    }
+
+    pub fn release_if_owner(*self, hw: u8, sid: TpdeSlotId) -> bool {
+        return false while hw >= self.reg_count.*;
+        let idx = hw.as(usize);
+        if self.owner[idx].* == sid {
+            self.owner[idx].* = null;
+            self.assigned.* = self.assigned.* and not Self.bit_mask(hw);
+            return true;
+        }
+        false
+    }
+
+    pub fn unpin_hw(*self, hw: u8) {
+        self.fixed.* = self.fixed.* and not Self.bit_mask(hw);
+    }
+
+    pub fn owner_of(*self, hw: u8) -> ?TpdeSlotId {
+        return null while hw >= self.reg_count.*;
+        self.owner[hw.as(usize)].*
+    }
+
+    pub fn caller_saved_assigned_mask(*self) -> BitVec<32> =
+        self.assigned.* and self.caller_saved.*;
+
+    pub fn non_fixed_assigned_mask(*self) -> BitVec<32> =
+        self.assigned.* and not (self.fixed.* or self.locked.*);
+
+    pub fn touched_callee_saved_mask(*self) -> BitVec<32> =
+        self.used.* and self.callee_saved.* and self.allocatable.*;
+
+    pub fn used_mask_u32(*self) -> u32 = self.used.*.as(u32);
+}
+
+{- Dual-bank (GPR + VEC) TPDE virtual-to-physical register cache parameterized by `RegTargetConfig`. -}
+pub struct TpdeRegCache {
+    pub gpr: TpdeBankCache,
+    pub vec: TpdeBankCache,
+    pub target: RegTargetConfig,
+}
+
+derive Clone, Copy for TpdeRegCache;
+
+impl TpdeRegCache {
+    pub fn from_target(target: RegTargetConfig) -> Self {
+        let gp_n = target.reg_count(0usize);
+        let vec_n = target.reg_count(1usize);
+        Self {
+            gpr: TpdeBankCache.new(
+                target.gpr_allocable_mask,
+                target.gpr_caller_saved_mask,
+                target.gpr_callee_saved_mask,
+                .reg_count = gp_n,
+                .bank = TPDE_BANK_GPR,
+            ),
+            vec: TpdeBankCache.new(
+                target.vec_allocable_mask,
+                target.vec_caller_saved_mask,
+                target.vec_callee_saved_mask,
+                .reg_count = vec_n,
+                .bank = TPDE_BANK_VEC,
+            ),
+            target: target,
+        }
+    }
+
+    pub fn from_custom_masks(
+        gpr_alloc: u32,
+        gpr_caller: u32,
+        gpr_callee: u32,
+        vec_alloc: u32,
+        vec_caller: u32,
+        vec_callee: u32,
+        target: RegTargetConfig,
+    ) -> Self {
+        let gp_n = target.reg_count(0usize);
+        let vec_n = target.reg_count(1usize);
+        Self {
+            gpr: TpdeBankCache.new(gpr_alloc, gpr_caller, gpr_callee, .reg_count = gp_n, .bank = TPDE_BANK_GPR),
+            vec: TpdeBankCache.new(vec_alloc, vec_caller, vec_callee, .reg_count = vec_n, .bank = TPDE_BANK_VEC),
+            target: target,
+        }
+    }
+
+    pub fn find_free_gp(*self) -> ?PReg {
+        let hw? = self.gpr.find_free() else { return null; }
+        PReg.gp(hw)
+    }
+
+    pub fn find_free_vec(*self) -> ?PReg {
+        let hw? = self.vec.find_free() else { return null; }
+        PReg.vec_reg(hw)
+    }
+
+    pub fn find_free_callee_saved_gp(*self) -> ?PReg {
+        let hw? = self.gpr.find_free_callee_saved() else { return null; }
+        PReg.gp(hw)
+    }
+
+    pub fn find_free_callee_saved_vec(*self) -> ?PReg {
+        let hw? = self.vec.find_free_callee_saved() else { return null; }
+        PReg.vec_reg(hw)
+    }
+
+    pub fn pick_gp_victim(*self) -> ?PReg {
+        let hw? = self.gpr.pick_clock_victim() else { return null; }
+        PReg.gp(hw)
+    }
+
+    pub fn pick_vec_victim(*self) -> ?PReg {
+        let hw? = self.vec.pick_clock_victim() else { return null; }
+        PReg.vec_reg(hw)
+    }
+
+    pub fn lock_preg(*self, preg: PReg, val_slot: ?TpdeSlotId) -> TpdePhysLock {
+        preg match {
+            .gpr { hw } => self.gpr.lock_hw(hw.as(u8)),
+            .vec { hw } => self.vec.lock_hw(hw.as(u8)),
+            _ => {},
+        }
+        TpdePhysLock { preg: preg, val_slot: val_slot }
+    }
+
+    pub fn lock_preg_slot(*self, preg: PReg, slot_idx: usize) -> TpdePhysLock =
+        self.lock_preg(preg, TpdeSlotId.from_usize(slot_idx));
+
+    pub fn unlock_preg(*self, guard: TpdePhysLock) {
+        let TpdePhysLock { preg, val_slot: _ } = guard;
+        preg match {
+            .gpr { hw } => self.gpr.unlock_hw(hw.as(u8)),
+            .vec { hw } => self.vec.unlock_hw(hw.as(u8)),
+            _ => {},
+        }
+    }
+
+    pub fn gpr_clobber_mask(*self) -> u32 = self.gpr.used_mask_u32();
+
+    pub fn vec_clobber_mask(*self) -> u32 = self.vec.used_mask_u32();
+}
+
+{- Single pinned loop-carried register/slot association. -}
+pub struct TpdeLoopPin {
+    pub hw_reg: u8,
+    pub bank: u8,
+    pub slot_idx: usize,
+}
+
+derive Clone, Copy, Eq, Debug for TpdeLoopPin;
+
+{-
+    Loop-pinning tracker for `theta_loop` loop-carried values (up to 4 on x86-64,
+    up to 8 on ARM64 `x19..x28`), guaranteeing clean unpinning after loop backedge.
+-}
+pub struct TpdeLoopPinSet {
+    pub entries: Array<?TpdeLoopPin, 8usize>,
+    pub count: usize,
+    pub max_pins: usize,
+}
+
+derive Clone, Copy for TpdeLoopPinSet;
+
+impl TpdeLoopPinSet {
+    pub fn new(.max_pins: usize = 4usize) -> Self {
+        let cap = if max_pins > TPDE_MAX_LOOP_PINS { TPDE_MAX_LOOP_PINS } else { max_pins }
+        Self {
+            entries: Array<?TpdeLoopPin, 8usize>.from_repeat(null),
+            count: 0usize,
+            max_pins: cap,
+        }
+    }
+
+    pub fn for_target(target: RegTargetConfig) -> Self {
+        let cap = if target.arch == .aarch64 { 8usize } else { 4usize }
+        Self.new(.max_pins = cap)
+    }
+
+    pub fn can_pin(*self) -> bool = self.count.* < self.max_pins.*;
+
+    pub fn record_pin(*self, hw_reg: u8, bank: u8, slot_idx: usize) -> bool {
+        return false while self.count.* >= self.max_pins.*;
+        let idx = self.count.*;
+        self.entries[idx].* = TpdeLoopPin { hw_reg: hw_reg, bank: bank, slot_idx: slot_idx };
+        self.count.* = idx + 1usize;
+        true
+    }
+
+    pub fn get(*self, idx: usize) -> ?TpdeLoopPin {
+        return null while idx >= self.count.*;
+        self.entries[idx].*
+    }
+
+    pub fn unpin_all(
+        *self,
+        regs: *TpdeRegCache,
+        slots: *Vec<TpdeValueSlot, .A = A, .allocator = alloc>,
+    )
+    where
+        A :- Allocator,
+        quote alloc: lift *A,
+        outcomes modify(self, regs, slots, .heap) and kill(slots.buffer(), .heap) and system(),
+    {
+        for i in 0usize..self.count.* {
+            if self.entries[i].* is pin? do {
+                if pin.bank == TPDE_BANK_VEC {
+                    regs.vec.unpin_hw(pin.hw_reg);
+                } else {
+                    regs.gpr.unpin_hw(pin.hw_reg);
+                }
+                if pin.slot_idx < slots.len() {
+                    var sl = slots.get(pin.slot_idx).unwrap();
+                    sl.part0.fixed = false;
+                    slots.set(pin.slot_idx, sl);
+                }
+            }
+        }
+    }
+}
+
+{- Finalized TPDE stack frame summary for prologue/epilogue emission and `CertifiedBound` checking. -}
+pub struct TpdeFinalFrame {
+    pub arch: FrameArch,
+    pub total_frame_bytes: u32,
+    pub frame_payload_bytes: u32,
+    pub save_bytes: u32,
+    pub sub_imm_bytes: u32,
+    pub needs_stack_probe: bool,
+}
+
+derive Clone, Copy, Eq, Debug for TpdeFinalFrame;
+
+{-
+    Architecture-parameterized TPDE spill, home-slot, and multi-output `region_out`
+    frame allocator.
+    - x86-64 (`x86_64_sysv`): negative `[rbp - off]` slots starting from cursor 0.
+    - ARM64 (`aarch64_aapcs64`): positive `[x29 + 16 + off]` slots starting above the
+      16B `[x29, x30]` frame record, with 8B `d8..d15` callee-saved VEC sizing.
+-}
+pub struct TpdeFrameAllocator
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub arch: FrameArch,
+    pub cursor: u32,
+    pub spill_count: u32,
+    pub region_extra_owner: Vec<usize, .A = A, .allocator = allocator>,
+    pub region_extra_idx: Vec<usize, .A = A, .allocator = allocator>,
+    pub region_extra_off: Vec<i32, .A = A, .allocator = allocator>,
+}
+
+impl TpdeFrameAllocator<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub spec fn state_view(*self) -> MemoryView {
+        union_view(
+            self.region_extra_owner.storage_view(),
+            self.region_extra_idx.storage_view(),
+            self.region_extra_off.storage_view(),
+        )
+    }
+
+    pub spec fn mutate_outcomes(*self, allocator: *A) -> MemoryEffect =
+        modify(self, A.as(Allocator).alloc_state_view(allocator), .heap)
+            and kill(self.state_view(), .heap)
+            and system();
+
+    pub fn new(arch: FrameArch) -> Self {
+        let init_cursor = if arch == .aarch64_aapcs64 { 16u32 } else { 0u32 }
+        Self {
+            arch: arch,
+            cursor: init_cursor,
+            spill_count: 0u32,
+            region_extra_owner: Vec<usize, .A = A, .allocator = alloc>.new(),
+            region_extra_idx: Vec<usize, .A = A, .allocator = alloc>.new(),
+            region_extra_off: Vec<i32, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    pub fn for_target(target: RegTargetConfig) -> Self = Self.new(FrameArch.from_target(target));
+
+    pub fn alloc_slot(*self, size: u32, align: u32) -> i32 {
+        let sz = if size == 0u32 { 8u32 } else { size }
+        let al = if align == 0u32 { 8u32 } else { align }
+        if self.arch.* == .aarch64_aapcs64 {
+            let start = tpde_align_up_u32(self.cursor.*, al);
+            self.cursor.* = start + sz;
+            start.as(i32)
+        } else {
+            let aligned = tpde_align_up_u32(self.cursor.*, al) + sz;
+            self.cursor.* = aligned;
+            0i32 - aligned.as(i32)
+        }
+    }
+
+    pub fn record_spill(*self) {
+        self.spill_count.* += 1u32;
+    }
+
+    pub fn lookup_region_extra_off(*self, owner_slot: usize, out_idx: usize) -> ?i32 {
+        for i in 0usize..self.region_extra_owner.len() {
+            if
+                self.region_extra_owner.get(i).unwrap() == owner_slot
+                    and self.region_extra_idx.get(i).unwrap() == out_idx
+            {
+                return self.region_extra_off.get(i).unwrap();
+            }
+        }
+        null
+    }
+
+    pub fn try_ensure_region_extra_off(*self, owner_slot: usize, out_idx: usize) -> !AllocErr i32
+    where
+        outcomes self.mutate_outcomes(alloc),
+    {
+        if self.lookup_region_extra_off(owner_slot, out_idx) is off? do {
+            return off;
+        }
+        let off = self.alloc_slot(8u32, 8u32);
+        self.region_extra_owner.try_push(owner_slot)!;
+        self.region_extra_idx.try_push(out_idx)!;
+        self.region_extra_off.try_push(off)!;
+        off
+    }
+
+    pub fn finalize_frame(
+        *self,
+        saved_gpr_count: u32,
+        saved_vec_count: u32,
+        has_calls: bool,
+    ) -> TpdeFinalFrame {
+        let policy = FrameLayoutPolicy.for_arch(self.arch.*);
+        let save_bytes = saved_gpr_count * policy.gpr_save_bytes + saved_vec_count * policy.vec_save_bytes;
+        if policy.positive_offsets {
+            let has_frame = self.cursor.* > policy.frame_record_bytes or save_bytes > 0u32 or has_calls;
+            let total = if has_frame {
+                tpde_align_up_u32(self.cursor.* + save_bytes, policy.stack_align_bytes)
+            } else {
+                0u32
+            }
+            let payload = if has_frame { total - policy.frame_record_bytes } else { 0u32 }
+            TpdeFinalFrame {
+                arch: policy.arch,
+                total_frame_bytes: total,
+                frame_payload_bytes: payload,
+                save_bytes: save_bytes,
+                sub_imm_bytes: total,
+                needs_stack_probe: total > 4096u32,
+            }
+        } else {
+            let frame = tpde_align_up_u32(self.cursor.* + save_bytes, policy.stack_align_bytes);
+            let sub_imm = if frame > save_bytes { frame - save_bytes } else { 0u32 }
+            let total = policy.frame_record_bytes + frame;
+            TpdeFinalFrame {
+                arch: policy.arch,
+                total_frame_bytes: total,
+                frame_payload_bytes: frame,
+                save_bytes: save_bytes,
+                sub_imm_bytes: sub_imm,
+                needs_stack_probe: sub_imm >= 4096u32,
+            }
+        }
+    }
+}
+
+{-
+    Target-independent TPDE value ref-count pre-scan table & lazy constant/stack-slot map.
+    Partitions `[0 .. arg_slot_base)` for node outputs and `[arg_slot_base ..)` for region args.
+-}
+pub struct TpdeValueTable
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub arg_slot_base: usize,
+    pub slots: Vec<TpdeValueSlot, .A = A, .allocator = allocator>,
+    pub const_vals: Vec<u64, .A = A, .allocator = allocator>,
+}
+
+impl TpdeValueTable<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub spec fn state_view(*self) -> MemoryView {
+        union_view(self.slots.storage_view(), self.const_vals.storage_view())
+    }
+
+    pub spec fn mutate_outcomes(*self, allocator: *A) -> MemoryEffect =
+        modify(self, A.as(Allocator).alloc_state_view(allocator), .heap)
+            and kill(self.state_view(), .heap)
+            and system();
+
+    pub fn new(arg_slot_base: usize) -> Self {
+        Self {
+            arg_slot_base: arg_slot_base,
+            slots: Vec<TpdeValueSlot, .A = A, .allocator = alloc>.new(),
+            const_vals: Vec<u64, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    pub fn val_slot_of(*self, is_region_arg: bool, raw_index: usize) -> usize {
+        if is_region_arg { self.arg_slot_base.* + raw_index } else { raw_index }
+    }
+
+    pub fn slot_count(*self) -> usize = self.slots.len();
+
+    pub fn get_slot(*self, idx: usize) -> ?TpdeValueSlot = self.slots.get(idx);
+
+    pub fn set_slot(*self, idx: usize, slot: TpdeValueSlot)
+    where
+        outcomes self.mutate_outcomes(alloc),
+    {
+        self.slots.set(idx, slot);
+    }
+
+    pub fn try_ensure_slot(*self, idx: usize) -> !AllocErr void
+    where
+        outcomes self.mutate_outcomes(alloc),
+    {
+        if idx >= self.slots.len() {
+            let need = idx + 1usize - self.slots.len();
+            self.slots.try_reserve(need)!;
+            for _ in 0usize..need {
+                self.slots.try_push(TpdeValueSlot.empty())!;
+            }
+        }
+    }
+
+    pub fn try_preallocate_nodes(*self, node_count: usize) -> !AllocErr void
+    where
+        outcomes self.mutate_outcomes(alloc),
+    {
+        return while node_count == 0usize;
+        self.try_ensure_slot(node_count - 1usize)
+    }
+
+    pub fn try_inc_ref(*self, slot_idx: usize) -> !AllocErr void
+    where
+        outcomes self.mutate_outcomes(alloc),
+    {
+        self.try_ensure_slot(slot_idx)!;
+        var sl = self.slots.get(slot_idx).unwrap();
+        sl.ref_count += 1u32;
+        self.slots.set(slot_idx, sl);
+    }
+
+    pub fn try_mark_loop_fixed(*self, slot_idx: usize) -> !AllocErr void
+    where
+        outcomes self.mutate_outcomes(alloc),
+    {
+        self.try_ensure_slot(slot_idx)!;
+        var sl = self.slots.get(slot_idx).unwrap();
+        sl.set_flag(TPDE_FLAG_LOOP_FIXED);
+        self.slots.set(slot_idx, sl);
+    }
+
+    pub fn try_record_const_int(*self, slot_idx: usize, val: u64) -> !AllocErr void
+    where
+        outcomes self.mutate_outcomes(alloc),
+    {
+        self.try_ensure_slot(slot_idx)!;
+        let c_idx = self.const_vals.len().as(u32);
+        self.const_vals.try_push(val)!;
+        var sl = self.slots.get(slot_idx).unwrap();
+        sl.set_flag(
+            (TPDE_FLAG_TRIVIALLY_RECOMP'bitvec or TPDE_FLAG_IS_CONST_INT'bitvec).as(u16),
+        );
+        sl.aux = c_idx;
+        self.slots.set(slot_idx, sl);
+    }
+
+    pub fn try_record_stack_addr(*self, slot_idx: usize, frame_off: i32) -> !AllocErr void
+    where
+        outcomes self.mutate_outcomes(alloc),
+    {
+        self.try_ensure_slot(slot_idx)!;
+        var sl = self.slots.get(slot_idx).unwrap();
+        sl.frame_off = frame_off;
+        sl.set_flag(
+            (TPDE_FLAG_TRIVIALLY_RECOMP'bitvec or TPDE_FLAG_IS_STACK_ADDR'bitvec).as(u16),
+        );
+        self.slots.set(slot_idx, sl);
+    }
+
+    pub fn const_u64_of(*self, slot_idx: usize) -> ?u64 {
+        return null while slot_idx >= self.slots.len();
+        let sl = self.slots.get(slot_idx).unwrap();
+        return null while not sl.is_const_int();
+        self.const_vals.get(sl.aux.as(usize))
+    }
+
+    pub fn const_i32_of(*self, slot_idx: usize) -> ?i32 {
+        let v? = self.const_u64_of(slot_idx) else { return null; }
+        if v <= 0x7FFF_FFFFu64 or v >= 0xFFFF_FFFF_8000_0000u64 {
+            v'bitvec[0..32].as(i32)
+        } else {
+            null
+        }
+    }
+
+    pub fn try_ensure_scalar_home(
+        *self,
+        slot_idx: usize,
+        frame: *TpdeFrameAllocator<.A = A, .allocator = alloc>,
+    ) -> !AllocErr i32
+    where
+        outcomes self.mutate_outcomes(alloc) and modify(frame),
+    {
+        self.try_ensure_slot(slot_idx)!;
+        var sl = self.slots.get(slot_idx).unwrap();
+        if sl.frame_off == 0i32 {
+            sl.frame_off = frame.alloc_slot(8u32, 8u32);
+            self.slots.set(slot_idx, sl);
+        }
+        sl.frame_off
+    }
+
+    pub fn try_ensure_vec_home(
+        *self,
+        slot_idx: usize,
+        frame: *TpdeFrameAllocator<.A = A, .allocator = alloc>,
+        .vec_bytes: u32 = 32u32,
+        .vec_align: u32 = 16u32,
+    ) -> !AllocErr i32
+    where
+        outcomes self.mutate_outcomes(alloc) and modify(frame),
+    {
+        self.try_ensure_slot(slot_idx)!;
+        var sl = self.slots.get(slot_idx).unwrap();
+        if sl.frame_off == 0i32 or not sl.is_vec_home() {
+            sl.frame_off = frame.alloc_slot(vec_bytes, vec_align);
+            sl.set_flag(TPDE_FLAG_IS_VEC_HOME);
+            self.slots.set(slot_idx, sl);
+        }
+        sl.frame_off
+    }
+
+    pub fn bind_slot_reg(
+        *self,
+        slot_idx: usize,
+        hw: u8,
+        bank: u8,
+        modified: bool,
+        fixed: bool,
+        regs: *TpdeRegCache,
+    )
+    where
+        outcomes self.mutate_outcomes(alloc) and modify(regs),
+    {
+        var sl = self.slots.get(slot_idx).unwrap();
+        sl.part0.reg = hw'bitvec[0..5];
+        sl.part0.bank = bank'bitvec[0..2];
+        sl.part0.reg_valid = true;
+        sl.part0.modified = modified;
+        sl.part0.fixed = fixed;
+        self.slots.set(slot_idx, sl);
+        if bank == TPDE_BANK_VEC {
+            regs.vec.bind_hw(hw, slot_idx, fixed);
+        } else {
+            regs.gpr.bind_hw(hw, slot_idx, fixed);
+        }
+    }
+
+    pub fn clear_slot_reg(*self, slot_idx: usize)
+    where
+        outcomes self.mutate_outcomes(alloc),
+    {
+        return while slot_idx >= self.slots.len();
+        var sl = self.slots.get(slot_idx).unwrap();
+        sl.part0.reg_valid = false;
+        sl.part0.modified = false;
+        sl.part0.fixed = false;
+        self.slots.set(slot_idx, sl);
+    }
+
+    -- Decrement ref_count on use release; outside loops (`loop_depth == 0`), eagerly
+    -- release dead non-fixed registers back to the cache.
+    pub fn dec_ref_and_release(
+        *self,
+        slot_idx: usize,
+        hw: u8,
+        bank: u8,
+        loop_depth: u32,
+        regs: *TpdeRegCache,
+    ) -> bool
+    where
+        outcomes self.mutate_outcomes(alloc) and modify(regs),
+    {
+        return false while slot_idx >= self.slots.len();
+        var sl = self.slots.get(slot_idx).unwrap();
+        if sl.ref_count > 0u32 {
+            sl.ref_count -= 1u32;
+        }
+        if loop_depth == 0u32 and sl.ref_count == 0u32 and not sl.part0.fixed {
+            sl.part0.reg_valid = false;
+            self.slots.set(slot_idx, sl);
+            if TpdeSlotId.from_usize(slot_idx) is sid? do {
+                if bank == TPDE_BANK_VEC {
+                    return regs.vec.release_if_owner(hw, sid);
+                } else {
+                    return regs.gpr.release_if_owner(hw, sid);
+                }
+            }
+            return true;
+        }
+        self.slots.set(slot_idx, sl);
+        false
+    }
+}
+
+{- Kind of structured region/block entry recorded in `TpdeLinearPlan`. -}
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum TpdePlanKind {
+    root = 0,
+    seq = 1,
+    gamma_arm = 2,
+    theta_body = 3,
+    switch_arm = 4,
+}
+
+derive Clone, Copy, Eq, Debug for TpdePlanKind;
+
+{- Flat linear region/block plan record for TPDE emission & layout metadata. -}
+pub struct TpdeRegionPlanEntry {
+    pub region_id: u32,
+    pub parent_idx: ?u32,
+    pub kind: TpdePlanKind,
+    pub loop_depth: u16,
+    pub exec_weight: u32,
+    pub start_offset: u32,
+    pub byte_len: u32,
+}
+
+derive Clone, Copy, Eq, Debug for TpdeRegionPlanEntry;
+
+{- Target-independent linear region/block plan built during TPDE traversal. -}
+pub struct TpdeLinearPlan
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub entries: Vec<TpdeRegionPlanEntry, .A = A, .allocator = allocator>,
+}
+
+impl TpdeLinearPlan<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub spec fn state_view(*self) -> MemoryView = self.entries.storage_view();
+
+    pub spec fn mutate_outcomes(*self, allocator: *A) -> MemoryEffect =
+        modify(self, A.as(Allocator).alloc_state_view(allocator), .heap)
+            and kill(self.state_view(), .heap)
+            and system();
+
+    pub fn new() -> Self {
+        Self { entries: Vec<TpdeRegionPlanEntry, .A = A, .allocator = alloc>.new() }
+    }
+
+    pub fn len(*self) -> usize = self.entries.len();
+
+    pub fn try_push_region(
+        *self,
+        region_id: u32,
+        kind: TpdePlanKind,
+        loop_depth: u16,
+        .parent_idx: ?u32 = null,
+        .start_offset: u32 = 0u32,
+        .byte_len: u32 = 0u32,
+    ) -> !AllocErr usize
+    where
+        outcomes self.mutate_outcomes(alloc),
+    {
+        let idx = self.entries.len();
+        let weight = if kind == .theta_body { 16u32 } else { 1u32 }
+        self
+            .entries
+            .try_push(
+                TpdeRegionPlanEntry {
+                    region_id: region_id,
+                    parent_idx: parent_idx,
+                    kind: kind,
+                    loop_depth: loop_depth,
+                    exec_weight: weight,
+                    start_offset: start_offset,
+                    byte_len: byte_len,
+                },
+            )!;
+        idx
+    }
+
+    pub fn set_span(*self, idx: usize, start_offset: u32, byte_len: u32)
+    where
+        outcomes self.mutate_outcomes(alloc),
+    {
+        return while idx >= self.entries.len();
+        var e = self.entries.get(idx).unwrap();
+        e.start_offset = start_offset;
+        e.byte_len = byte_len;
+        self.entries.set(idx, e);
+    }
+
+    pub fn get(*self, idx: usize) -> ?TpdeRegionPlanEntry = self.entries.get(idx);
+
+    pub fn as_slice(*self) -> &self.entries.buffer() Slice<TpdeRegionPlanEntry> = self.entries.as_slice();
+}
