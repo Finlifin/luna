@@ -1,6 +1,7 @@
 pub use .platform.unix.read_byte;
 pub use buffered.{BufReader, BufWriter, CheckedWriter}
 pub use builtin.fmt.ByteWriter;
+pub use byte_sink.VecByteSink;
 pub use errors.{IoErr, IoErrKind}
 pub use reader.{BufRead, Cursor, Reader, SliceCursor, Stdin, stdin}
 pub use scan.{find_byte, find_byte_fast, find_newline, find_newline_fast}

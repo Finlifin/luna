@@ -1,0 +1,405 @@
+use attrs.compilation.{cold, inline_always}
+use builtin.fmt.ByteWriter;
+use collections.slice.Slice;
+use collections.vec.Vec;
+use mem.allocator.{AllocErr, Allocator}
+use string.string.String;
+
+{-
+    Concrete, register-resident byte bump sink (`std.io.VecByteSink`) that
+    type-erases any `Vec<u8, .A = A, .allocator = alloc>` (with any runtime-
+    dependent allocator) behind `(cur, end, base)` pointers and cold
+    `grow` / `sync` thunks.
+
+    - Hot writes check `end - cur >= need` in registers with zero generic
+      monomorphization or allocator indirection.
+    - Cold growth recovers the exact `(Vec<u8, A, alloc>, *A)` pair, syncs the
+      written prefix, grows the backing vector, and refreshes `(base, cur, end)`.
+    - Call `sync_len()` or by-value `finish(self)` to publish the final written
+      length back to the backing `Vec<u8>`.
+-}
+pub struct VecByteSink {
+    cur: *u8,
+    end: *u8,
+    base: *u8,
+    owner_ptr: *u8,
+    alloc_ptr: *u8,
+    grow: refines { nonescaping_args(itself) } (fn(*VecByteSink, usize) -> u8),
+    sync: refines { nonescaping_args(itself) } (fn(*VecByteSink) -> void),
+    last_err: u8,
+}
+
+const ERR_NONE: u8 = 0u8;
+const ERR_OOM: u8 = 1u8;
+const ERR_INVALID_LAYOUT: u8 = 2u8;
+
+^cold
+fn grow_vec_with_alloc(comptime A: Type, alloc: *A, sink: *VecByteSink, additional: usize) -> u8
+where
+    requires A :- Allocator,
+{
+    -- `from_vec` erases the backing vector and its allocator together.
+    -- Recover both with the matching allocator type before growing.
+    let vec = unsafe { sink.owner_ptr.*.cast_ptr(Vec<u8, .A = A, .allocator = alloc>) }
+    let len = unsafe { sink.cur.*.byte_diff(sink.base.*) }
+    return ERR_INVALID_LAYOUT while len > vec.capacity();
+    let previous = vec.len();
+    unsafe {
+        vec.set_len(len);
+    }
+    vec.ensure_spare(additional) match {
+        _! => {},
+        error e => {
+            unsafe {
+                vec.set_len(previous);
+            }
+            return e match {
+                .OutOfMemory => ERR_OOM,
+                .InvalidLayout => ERR_INVALID_LAYOUT,
+            }
+        },
+    }
+    let base = unsafe { vec.as_ptr() }
+    sink.base.* = base;
+    sink.cur.* = unsafe { base.padding_add(len) }
+    sink.end.* = unsafe { base.padding_add(vec.capacity()) }
+    ERR_NONE
+}
+
+fn sync_vec_with_alloc(comptime A: Type, alloc: *A, sink: *VecByteSink)
+where
+    requires A :- Allocator,
+{
+    let vec = unsafe { sink.owner_ptr.*.cast_ptr(Vec<u8, .A = A, .allocator = alloc>) }
+    let written = unsafe { sink.cur.*.byte_diff(sink.base.*) }
+    unsafe {
+        vec.set_len(written);
+    }
+}
+
+struct Growth where A :- Allocator {}
+
+impl Growth<A> where A :- Allocator {
+    fn reserve(sink: *VecByteSink, additional: usize) -> u8 {
+        grow_vec_with_alloc(A, unsafe { sink.alloc_ptr.*.cast_ptr(A) }, sink, additional)
+    }
+
+    fn sync_len(sink: *VecByteSink) {
+        sync_vec_with_alloc(A, unsafe { sink.alloc_ptr.*.cast_ptr(A) }, sink);
+    }
+}
+
+impl VecByteSink {
+    pub spec fn buffer_view(*self) -> MemoryView {
+        self.base.*
+    }
+
+    pub spec fn spare_view(*self) -> MemoryView {
+        self.cur.*
+    }
+
+    pub spec fn owner_view(*self) -> MemoryView {
+        self.owner_ptr.*
+    }
+
+    pub spec fn write_effect(*self) -> MemoryEffect {
+        modify(self, self.cur.*, self.base.*, self.owner_ptr.*, self.alloc_ptr.*) and heap_effect()
+    }
+
+    {- Creates a bump sink borrowing `vec` and its runtime-dependent allocator. -}
+    pub fn from_vec(vec: *Vec<u8, .A = A, .allocator = alloc>) -> &(vec, alloc) Self
+    where
+        A: Type,
+        requires A :- Allocator,
+        quote alloc: lift *A,
+        outcomes read(vec, alloc),
+    {
+        let len = vec.len();
+        let cap = vec.capacity();
+        let base = unsafe { vec.as_ptr() }
+        let cur = if len == 0usize {
+            base
+        } else {
+            unsafe { base.padding_add(len) }
+        }
+        let end = if cap == 0usize {
+            base
+        } else {
+            unsafe { base.padding_add(cap) }
+        }
+        VecByteSink {
+            cur: cur,
+            end: end,
+            base: base,
+            owner_ptr: unsafe { vec.cast_ptr(u8, .align = 1) },
+            alloc_ptr: unsafe { alloc.cast_ptr(u8, .align = 1) },
+            grow: Growth<A>.reserve,
+            sync: Growth<A>.sync_len,
+            last_err: ERR_NONE,
+        }
+    }
+
+    {-
+        Creates a bump sink borrowing the backing UTF-8 byte buffer of `text`.
+
+        Safety: Callers must only emit valid RFC 3629 UTF-8 bytes before syncing
+        or observing `text` as a `String`.
+    -}
+    pub unsafe fn from_string(text: *String<.A = A, .allocator = alloc>) -> &(text, alloc) Self
+    where
+        A: Type,
+        requires A :- Allocator,
+        quote alloc: lift *A,
+        outcomes modify(text) and read(alloc) and system(),
+    {
+        Self.from_vec(text.as_mut_vec())
+    }
+
+    {- Remaining writable spare bytes before the next cold growth. -}
+    ^inline_always
+    pub fn remaining(*self) -> usize
+    where
+        outcomes read(self),
+    {
+        unsafe { self.end.*.byte_diff(self.cur.*) }
+    }
+
+    {- Total bytes currently present in the backing buffer (`base..cur`). -}
+    ^inline_always
+    pub fn written_len(*self) -> usize
+    where
+        outcomes read(self),
+    {
+        unsafe { self.cur.*.byte_diff(self.base.*) }
+    }
+
+    {- Total allocated capacity of the backing buffer (`base..end`). -}
+    ^inline_always
+    pub fn capacity(*self) -> usize
+    where
+        outcomes read(self),
+    {
+        unsafe { self.end.*.byte_diff(self.base.*) }
+    }
+
+    ^inline_always
+    pub fn is_empty(*self) -> bool
+    where
+        outcomes read(self),
+    {
+        self.written_len() == 0usize
+    }
+
+    {- Publishes the current `written_len()` back to the backing `Vec<u8>`. -}
+    pub fn sync_len(*self) {
+        let sync = self.sync.*;
+        sync(self);
+    }
+
+    {- Consumes the sink, publishes `written_len()` to the backing `Vec<u8>`, and returns it. -}
+    pub fn finish(self) -> usize {
+        var sink = self;
+        let len = sink.written_len();
+        sink.sync_len();
+        len
+    }
+
+    ^cold
+    fn take_alloc_err(*self) -> AllocErr
+    where
+        outcomes modify(self),
+    {
+        let rc = self.last_err.*;
+        self.last_err.* = ERR_NONE;
+        return AllocErr.OutOfMemory while rc == ERR_OOM;
+        AllocErr.InvalidLayout
+    }
+
+    ^cold
+    pub fn grow_and_get(*self, additional: usize) -> &self.cur.* ?*u8 {
+        let grow = self.grow.*;
+        let rc = grow(self, additional);
+        if rc != ERR_NONE {
+            self.last_err.* = rc;
+            return null;
+        }
+        self.last_err.* = ERR_NONE;
+        self.cur.*
+    }
+
+    {- Ensures at least `additional` spare bytes, returning `cur` or `null` on allocation failure. -}
+    ^inline_always
+    pub fn try_ensure(*self, additional: usize) -> &self.cur.* ?*u8 {
+        let cur = self.cur.*;
+        return cur while unsafe { self.end.*.byte_diff(cur) } >= additional;
+        self.grow_and_get(additional)
+    }
+
+    {- Cold-path reservation ensuring at least `additional` writable spare bytes. -}
+    ^cold
+    pub fn reserve(*self, additional: usize) -> !AllocErr bool {
+        let _? = self.try_ensure(additional) else { return error self.take_alloc_err(); }
+        true
+    }
+
+    ^inline_always
+    pub unsafe fn advance(*self, written: usize)
+    where
+        outcomes modify(self),
+    {
+        self.cur.* = self.cur.*.padding_add(written);
+    }
+
+    ^inline_always
+    pub unsafe fn set_cur(*self, new_cur: *u8)
+    where
+        outcomes modify(self),
+    {
+        let base = self.base.*;
+        self.cur.* = base.padding_add(new_cur.byte_diff(base));
+    }
+
+    ^inline_always
+    pub unsafe fn set_offset(*self, off: usize)
+    where
+        outcomes modify(self),
+    {
+        self.cur.* = self.base.*.padding_add(off);
+    }
+
+    ^inline_always
+    pub unsafe fn reserve_spare(*self, min_bytes: usize) -> !AllocErr bool {
+        let _? = self.try_ensure(min_bytes) else { return error self.take_alloc_err(); }
+        true
+    }
+
+    ^inline_always
+    pub unsafe fn spare_ptr(*self) -> &self.cur.* ?*u8
+    where
+        outcomes read(self),
+    {
+        self.cur.*
+    }
+
+    ^inline_always
+    pub unsafe fn advance_spare(*self, written: usize)
+    where
+        outcomes modify(self),
+    {
+        self.advance(written);
+    }
+
+    ^inline_always
+    pub fn write_byte(*self, byte: u8) -> !AllocErr void {
+        let dst? = self.try_ensure(1usize) else { return error self.take_alloc_err(); }
+        unsafe {
+            dst.* = byte;
+            self.advance(1usize);
+        }
+    }
+
+    pub unsafe fn write_raw_bytes(*self, src: usize, len: usize) -> !AllocErr void {
+        return while len == 0usize;
+        let dst? = self.try_ensure(len) else { return error self.take_alloc_err(); }
+        builtin.mem.copy_nonoverlapping(builtin.mem.raw_ptr(u8, src), dst, len);
+        self.advance(len);
+    }
+
+    ^inline_always
+    pub fn write_bytes(*self, bytes: Slice<u8>) -> !AllocErr void {
+        let len = bytes.len();
+        return while len == 0usize;
+        let dst? = self.try_ensure(len) else { return error self.take_alloc_err(); }
+        unsafe {
+            builtin.mem.copy_nonoverlapping(bytes.as_ptr(), dst, len);
+            self.advance(len);
+        }
+    }
+
+    ^inline_always
+    pub fn write_slice(*self, bytes: Slice<u8>) -> !AllocErr void {
+        self.write_bytes(bytes)
+    }
+
+    ^inline_always
+    pub fn write_str(*self, text: str) -> !AllocErr void {
+        let len = text.len();
+        return while len == 0usize;
+        let dst? = self.try_ensure(len) else { return error self.take_alloc_err(); }
+        unsafe {
+            builtin.mem.copy_nonoverlapping(text.ptr(), dst, len);
+            self.advance(len);
+        }
+    }
+
+    {-
+        Writes the low `count` bytes (`0..=8`) of `word` in little-endian order
+        using a single unaligned 8-byte store into ensured spare capacity.
+    -}
+    ^inline_always
+    pub fn write_u64_le_prefix(*self, word: u64, count: usize) -> !AllocErr void {
+        return error AllocErr.InvalidLayout while count > 8usize;
+        return while count == 0usize;
+        let dst? = self.try_ensure(8usize) else { return error self.take_alloc_err(); }
+        unsafe {
+            dst.write_padding(0usize, word.to_le(), .aligned = false);
+            self.advance(count);
+        }
+    }
+
+    {-
+        Writes `total_len` bytes (`0..=16`) packed across `(w0, w1)` in
+        little-endian order using two unaligned 8-byte stores into ensured
+        spare capacity.
+    -}
+    ^inline_always
+    pub fn write_words2(*self, w0: u64, w1: u64, total_len: usize) -> !AllocErr void {
+        return error AllocErr.InvalidLayout while total_len > 16usize;
+        return while total_len == 0usize;
+        let dst? = self.try_ensure(16usize) else { return error self.take_alloc_err(); }
+        unsafe {
+            dst.write_padding(0usize, w0.to_le(), .aligned = false);
+            dst.write_padding(8usize, w1.to_le(), .aligned = false);
+            self.advance(total_len);
+        }
+    }
+}
+
+impl ByteWriter for VecByteSink {
+    assoc Err: Type = AllocErr;
+
+    spec fn spare_view(*self) -> MemoryView {
+        self.cur.*
+    }
+
+    ^inline_always
+    fn write_byte(*self, byte: u8) -> !AllocErr void {
+        VecByteSink.write_byte(self, byte)
+    }
+
+    ^inline_always
+    ^attrs.experimental
+    unsafe fn reserve_spare(*self, min_bytes: usize) -> !AllocErr bool {
+        VecByteSink.reserve_spare(self, min_bytes)
+    }
+
+    ^inline_always
+    ^attrs.experimental
+    unsafe fn spare_ptr(*self) -> &Self.as(ByteWriter).spare_view(self) ?*u8 {
+        self.cur.*
+    }
+
+    ^inline_always
+    ^attrs.experimental
+    unsafe fn advance_spare(*self, written: usize) -> void {
+        VecByteSink.advance(self, written);
+    }
+
+    unsafe fn write_raw_bytes(*self, src: usize, len: usize) -> !AllocErr void {
+        VecByteSink.write_raw_bytes(self, src, len)
+    }
+
+    fn write_str(*self, text: str) -> !AllocErr void {
+        VecByteSink.write_str(self, text)
+    }
+}

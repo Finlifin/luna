@@ -408,6 +408,27 @@ pub fn validate_utf8_slice(bytes: Slice<u8>) -> !Utf8Err void {
 -- UTF-16 Surrogate Pair & ASCII Hex Helpers (Pattern Enum Driven)
 -- ============================================================================
 
+{- Returns `true` if `unit` is a UTF-16 high (leading) surrogate (`0xD800..=0xDBFF`). -}
+^inline_always
+pub pure fn is_high_surrogate(unit: u16) -> bool {
+    utf16_unit(unit) matches .high_surrogate { payload: _ }
+}
+
+{- Returns `true` if `unit` is a UTF-16 low (trailing) surrogate (`0xDC00..=0xDFFF`). -}
+^inline_always
+pub pure fn is_low_surrogate(unit: u16) -> bool {
+    utf16_unit(unit) matches .low_surrogate { payload: _ }
+}
+
+{- Returns `true` if `unit` is any UTF-16 surrogate code unit (`0xD800..=0xDFFF`). -}
+^inline_always
+pub pure fn is_surrogate(unit: u16) -> bool {
+    utf16_unit(unit) match {
+        .high_surrogate { payload: _ } or .low_surrogate { payload: _ } => true,
+        _ => false,
+    }
+}
+
 {- Combines a UTF-16 high surrogate and low surrogate into a Unicode scalar value using BitVec `++`. -}
 ^inline_always
 pub pure fn decode_utf16_surrogate_pair(hi: u32, lo: u32) -> ?u32 {
@@ -418,6 +439,31 @@ pub pure fn decode_utf16_surrogate_pair(hi: u32, lo: u32) -> ?u32 {
         (.high_surrogate { payload: h }, .low_surrogate { payload: l }) => { 0x10000u32.wrapping_add((h ++ l).as(u32)) },
         _ => null,
     }
+}
+
+{-
+    Validates a UTF-16 high/low surrogate pair (`u16`, `u16`) and synthesizes
+    the corresponding supplementary-plane Unicode `char` (`U+10000..=U+10FFFF`).
+-}
+^inline_always
+pub pure fn decode_utf16_surrogate_pair_char(high: u16, low: u16) -> ?char {
+    (utf16_unit(high), utf16_unit(low)) match {
+        (.high_surrogate { payload: h }, .low_surrogate { payload: l }) => {
+            let cp = 0x10000u32.wrapping_add((h ++ l).as(u32));
+            builtin.compiler.try_u32_to_char(cp)
+        },
+        _ => null,
+    }
+}
+
+{-
+    Decodes a single non-surrogate BMP UTF-16 code unit into a Unicode `char`.
+    Returns `null` for high or low surrogates (`0xD800..=0xDFFF`).
+-}
+^inline_always
+pub pure fn decode_utf16_single(unit: u16) -> ?char {
+    return null while is_surrogate(unit);
+    builtin.compiler.try_u32_to_char(unit.as(u32))
 }
 
 {- Decodes a single ASCII hex digit (`0-9`, `a-f`, `A-F`) via `AsciiHexByte` pattern matching. -}

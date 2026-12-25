@@ -1,0 +1,576 @@
+use .string.String;
+use attrs.compilation.inline_always;
+use builtin.fmt.{ByteWriter, Debug, Display}
+use builtin.text.Utf8Err;
+use collections.slice.Slice;
+use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, RawBlock, TryCloneInAlloc, deliver_alloc, deliver_domain_alloc}
+use mem.layout.Layout;
+use simd.backend.native_lanes;
+use simd.bytes.copy_bytes_short_64;
+use simd.mask.Mask;
+use simd.vec.u8x32;
+use text.utf8.validate_utf8_slice;
+
+{-
+    Immutable, independently owned 24-byte UTF-8 string with Small String
+    Optimization (`CompactStr<.A, .allocator>`).
+
+    - Occupies exactly 3 machine words (24 bytes on 64-bit targets) with zero
+      self-pointers (move-safe).
+    - Strings up to `inline_capacity()` bytes (23 bytes on 64-bit) are stored
+      inline with zero heap allocation.
+    - Longer strings own one exact-sized heap allocation `(addr, len)` with no
+      excess capacity word.
+    - Reserves top-byte sentinel `NULL_NICHE = 254` via `OptionCase`, so
+      `?CompactStr<.A, .allocator>` remains 24 bytes.
+    - Exposes a 1-bit user-opaque provenance tag (bit 7 of the top byte) on
+      both inline and heap representations without affecting equality,
+      ordering, or hashing.
+-}
+pub struct CompactStr
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    w0: usize,
+    w1: usize,
+    w2: usize,
+}
+
+const CAPACITY: usize = Type.size_of(usize) * 3usize - 1usize;
+const TAG_SHIFT: u32 = (Type.size_of(usize) - 1usize).as(u32) * 8u32;
+const TAG_BIT: u8 = 128u8;
+const KIND_MASK: u8 = 127u8;
+const HEAP_KIND: u8 = 127u8;
+const NULL_NICHE: u8 = 254u8;
+
+impl CompactStr<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub spec fn buffer(*self) -> MemoryView {
+        union_view(self, ptr_from_addr<u8>(self.w0.*)'refcell(0usize..self.w1.*))
+    }
+
+    pub pure fn inline_capacity() -> usize = CAPACITY;
+
+    ^inline_always
+    pure fn tag_mask_word() -> usize {
+        TAG_BIT.as(usize).wrapping_shl(TAG_SHIFT)
+    }
+
+    ^inline_always
+    pure fn tag_flag(tagged: bool) -> u8 {
+        if tagged { TAG_BIT } else { 0u8 }
+    }
+
+    ^inline_always
+    fn raw_tag(*self) -> u8
+    where
+        outcomes read(self),
+    {
+        self.w2.*.wrapping_shr(TAG_SHIFT).as(u8)
+    }
+
+    ^inline_always
+    pure fn kind(tag: u8) -> u8 {
+        (tag'bitvec and KIND_MASK'bitvec).as(u8)
+    }
+
+    ^inline_always
+    pure fn inline_len(tag: u8) -> usize {
+        Self.kind(tag).as(usize)
+    }
+
+    pub pure fn new() -> Self {
+        CompactStr<.A = A, .allocator = alloc> { w0: 0usize, w1: 0usize, w2: 0usize }
+    }
+
+    pub pure fn new_tagged(tagged: bool) -> Self {
+        let w2 = if tagged { Self.tag_mask_word() } else { 0usize }
+        CompactStr<.A = A, .allocator = alloc> { w0: 0usize, w1: 0usize, w2: w2 }
+    }
+
+    ^inline_always
+    pub fn is_heap(*self) -> bool
+    where
+        outcomes read(self),
+    {
+        Self.kind(self.raw_tag()) == HEAP_KIND
+    }
+
+    ^inline_always
+    pub fn is_inline(*self) -> bool
+    where
+        outcomes read(self),
+    {
+        Self.kind(self.raw_tag()) != HEAP_KIND
+    }
+
+    ^inline_always
+    pub fn has_tag(*self) -> bool
+    where
+        outcomes read(self),
+    {
+        (self.raw_tag()'bitvec and TAG_BIT'bitvec).as(u8) != 0u8
+    }
+
+    ^inline_always
+    pub fn set_tag(*self, tagged: bool)
+    where
+        outcomes modify(self),
+    {
+        let mask = Self.tag_mask_word();
+        if tagged {
+            self.w2.* = builtin.math.bit_or(self.w2.*, mask);
+        } else {
+            self.w2.* = builtin.math.bit_and(self.w2.*, builtin.math.bit_xor(builtin.mem.usize_max(), mask));
+        }
+    }
+
+    ^inline_always
+    pub fn with_tag(self, tagged: bool) -> Self {
+        var out = self;
+        out.set_tag(tagged);
+        out
+    }
+
+    ^inline_always
+    pub fn is_empty(*self) -> bool
+    where
+        outcomes read(self),
+    {
+        Self.kind(self.raw_tag()) == 0u8
+    }
+
+    ^inline_always
+    pub fn len(*self) -> usize
+    where
+        outcomes read(self),
+    {
+        let k = Self.kind(self.raw_tag());
+        if k == HEAP_KIND { self.w1.* } else { k.as(usize) }
+    }
+
+    pub fn as_bytes_addr(*self) -> usize
+    where
+        outcomes read(self),
+    {
+        if self.is_heap() {
+            return self.w0.*;
+        }
+        unsafe { self.cast_ptr(u8).addr() }
+    }
+
+    pub unsafe fn as_ptr(*self) -> &self *u8
+    where
+        outcomes read(self),
+    {
+        if self.is_heap() {
+            return builtin.mem.raw_ptr(u8, self.w0.*);
+        }
+        self.cast_ptr(u8)
+    }
+
+    pub fn as_str(*self) -> &self str
+    where
+        outcomes read(self) and system(),
+    {
+        inline if
+            Type.field_offset_of(Self, .w0) != 0usize
+                or Type.field_offset_of(Self, .w1) != Type.size_of(usize)
+                or Type.field_offset_of(Self, .w2) != Type.size_of(usize) * 2usize
+        {
+            meta.compilation.err("CompactStr words must be contiguous in declaration order")
+        }
+        let tag = self.raw_tag();
+        if Self.kind(tag) == HEAP_KIND {
+            let addr = self.w0.*;
+            return unsafe { builtin.mem.borrow_str<u8>(builtin.mem.raw_ptr(u8, addr), addr, self.w1.*) }
+        }
+        let ptr = unsafe { self.cast_ptr(u8) }
+        unsafe { builtin.mem.borrow_str<u8>(ptr, ptr.addr(), Self.inline_len(tag)) }
+    }
+
+    pub fn as_bytes(*self) -> &self Slice<u8>
+    where
+        outcomes read(self) and system(),
+    {
+        let tag = self.raw_tag();
+        if Self.kind(tag) == HEAP_KIND {
+            return unsafe { Slice<u8>.from_raw_parts(self.w0.*, self.w1.*) }
+        }
+        let len = Self.inline_len(tag);
+        return Slice<u8>.empty() while len == 0usize;
+        let addr = unsafe { self.cast_ptr(u8).addr() }
+        unsafe { Slice<u8>.from_raw_parts(addr, len) }
+    }
+
+    -- Allocates an exact-length heap payload (`len > CAPACITY`). Callers must
+    -- initialize all `len` bytes before exposing the value.
+    unsafe fn spill(len: usize, tagged: bool) -> !AllocErr Self {
+        let count_u64? = builtin.compiler.try_usize_to_u64(len) else { return error AllocErr.InvalidLayout; }
+        let layout? = Layout.array(u8, count_u64) else { return error AllocErr.InvalidLayout; }
+        let block = alloc.allocate(layout)!;
+        let tag_byte = HEAP_KIND + Self.tag_flag(tagged);
+        CompactStr<.A = A, .allocator = alloc> { w0: block.address(), w1: len, w2: tag_byte.as(usize).wrapping_shl(TAG_SHIFT) }
+    }
+
+    -- Safety: `src` must point to `len` valid UTF-8 bytes when `len > 0`.
+    ^inline_always
+    unsafe fn copy_raw(src: *u8, len: usize, tagged: bool) -> !AllocErr Self {
+        return Self.new_tagged(tagged) while len == 0usize;
+        if len > CAPACITY {
+            let value = Self.spill(len, tagged)!;
+            builtin.mem.copy_bytes_nonoverlapping(value.w0, src.addr(), len);
+            return value;
+        }
+        var value = Self.new();
+        copy_bytes_short_64(value.ref.addr(), src.addr(), len);
+        value.ref.write_padding(CAPACITY, len.as(u8) + Self.tag_flag(tagged), .aligned = false);
+        value
+    }
+
+    pub fn try_from_str(text: str) -> !AllocErr Self {
+        Self.try_from_str_tagged(text, false)
+    }
+
+    pub fn from_str(text: str) -> !DecideAllocErr(alloc) Self {
+        deliver_alloc<alloc>(Self.try_from_str(text))
+    }
+
+    pub fn try_from_str_tagged(text: str, tagged: bool) -> !AllocErr Self {
+        let len = text.len();
+        return Self.new_tagged(tagged) while len == 0usize;
+        unsafe { Self.copy_raw(text.ptr(), len, tagged) }
+    }
+
+    pub fn from_str_tagged(text: str, tagged: bool) -> !DecideAllocErr(alloc) Self {
+        deliver_alloc<alloc>(Self.try_from_str_tagged(text, tagged))
+    }
+
+    pub fn try_from_utf8(bytes: Slice<u8>) -> ![AllocErr, Utf8Err] Self {
+        validate_utf8_slice(bytes)!;
+        unsafe { Self.try_from_bytes_unchecked(bytes) }
+    }
+
+    pub fn from_utf8(bytes: Slice<u8>) -> !DecideAllocErr(alloc) !Utf8Err Self {
+        deliver_domain_alloc<alloc>(Utf8Err, Self.try_from_utf8(bytes))
+    }
+
+    {-
+        Safety: `bytes` must contain valid RFC 3629 UTF-8.
+    -}
+    pub unsafe fn try_from_bytes_unchecked(bytes: Slice<u8>) -> !AllocErr Self {
+        Self.try_from_bytes_unchecked_tagged(bytes, false)
+    }
+
+    pub unsafe fn from_bytes_unchecked(bytes: Slice<u8>) -> !DecideAllocErr(alloc) Self {
+        deliver_alloc<alloc>(Self.try_from_bytes_unchecked(bytes))
+    }
+
+    pub unsafe fn try_from_bytes_unchecked_tagged(bytes: Slice<u8>, tagged: bool) -> !AllocErr Self {
+        let len = bytes.len();
+        return Self.new_tagged(tagged) while len == 0usize;
+        Self.copy_raw(bytes.as_ptr(), len, tagged)
+    }
+
+    pub unsafe fn from_bytes_unchecked_tagged(bytes: Slice<u8>, tagged: bool) -> !DecideAllocErr(alloc) Self {
+        deliver_alloc<alloc>(Self.try_from_bytes_unchecked_tagged(bytes, tagged))
+    }
+
+    {-
+        Safety: When `len > 0`, `src` must point to `len` readable bytes of valid
+        RFC 3629 UTF-8.
+    -}
+    pub unsafe fn try_from_raw_unchecked_tagged(src: *u8, len: usize, tagged: bool) -> !AllocErr Self {
+        Self.copy_raw(src, len, tagged)
+    }
+
+    pub unsafe fn from_raw_unchecked_tagged(src: *u8, len: usize, tagged: bool) -> !DecideAllocErr(alloc) Self {
+        deliver_alloc<alloc>(Self.copy_raw(src, len, tagged))
+    }
+
+    {-
+        Zero-allocation inline construction from a 32-byte readable buffer using
+        masked SIMD lane selection on 64-bit targets with 32-byte native vectors.
+
+        Safety:
+        - `len <= Self.inline_capacity()` must hold.
+        - `src` must be valid for reading at least 32 bytes (when `native_lanes(u8) >= 32`)
+          or `len` bytes otherwise.
+        - `src[0..len]` must be valid RFC 3629 UTF-8.
+    -}
+    ^inline_always
+    pub unsafe fn from_simd32_masked(src: *u8, len: usize, tagged: bool) -> Self {
+        let tag_byte = len.as(u8) + Self.tag_flag(tagged);
+        inline if Type.size_of(usize) == 8usize and native_lanes(u8) >= 32usize {
+            let raw = u8x32.load_unaligned_addr(src.addr());
+            let bytes = Mask<32usize>.first_n(len).select(raw, u8x32.splat(0u8));
+            let words = bytes.with(CAPACITY, tag_byte).unwrap().bitcast(u64, 4usize);
+            return CompactStr<
+                .A = A,
+                .allocator = alloc> {
+                w0: words.get(0usize).unwrap().as(usize),
+                w1: words.get(1usize).unwrap().as(usize),
+                w2: words.get(2usize).unwrap().as(usize),
+            }
+        }
+        var value = Self.new();
+        if len > 0usize {
+            copy_bytes_short_64(value.ref.addr(), src.addr(), len);
+        }
+        value.ref.write_padding(CAPACITY, tag_byte, .aligned = false);
+        value
+    }
+
+    pub fn try_to_string(*self) -> !AllocErr String<.A = A, .allocator = alloc> {
+        let len = self.len();
+        return String<.A = A, .allocator = alloc>.new() while len == 0usize;
+        String<.A = A, .allocator = alloc>.try_from_str(self.as_str())
+    }
+
+    pub fn to_string(*self) -> !DecideAllocErr(alloc) String<.A = A, .allocator = alloc> {
+        deliver_alloc<alloc>(self.try_to_string())
+    }
+
+    pub fn equals_str(*self, other: str) -> bool
+    where
+        outcomes read(self, other) and read(.heap) and system(),
+    {
+        let len = self.len();
+        return false while len != other.len();
+        return true while len == 0usize;
+        let other_addr = unsafe { builtin.mem.ptr_addr(other.ptr()) }
+        unsafe { builtin.mem.compare_bytes(self.as_bytes_addr(), other_addr, len) == 0 }
+    }
+
+    pub fn equals(*self, other: *CompactStr<.A = B, .allocator = b>) -> bool
+    where
+        B: Type,
+        requires B :- Allocator,
+        quote b: lift *B,
+        outcomes read(self, other) and read(.heap) and system(),
+    {
+        let len = self.len();
+        return false while len != other.len();
+        return true while len == 0usize;
+        unsafe { builtin.mem.compare_bytes(self.as_bytes_addr(), other.as_bytes_addr(), len) == 0 }
+    }
+
+    pub fn cmp_ref(*self, other: *CompactStr<.A = B, .allocator = b>) -> Order
+    where
+        B: Type,
+        requires B :- Allocator,
+        quote b: lift *B,
+        outcomes read(self, other) and read(.heap) and system(),
+    {
+        let a_len = self.len();
+        let b_len = other.len();
+        let min_len = if a_len < b_len { a_len } else { b_len }
+        if min_len > 0usize {
+            let ord = unsafe { builtin.mem.compare_bytes(self.as_bytes_addr(), other.as_bytes_addr(), min_len) }
+            return .less while ord < 0;
+            return .greater while ord > 0;
+        }
+        when {
+            a_len < b_len => .less,
+            a_len > b_len => .greater,
+            else => .equal,
+        }
+    }
+
+    pub fn try_clone(*self) -> !AllocErr Self {
+        if self.is_inline() {
+            return CompactStr<.A = A, .allocator = alloc> { w0: self.w0.*, w1: self.w1.*, w2: self.w2.* }
+        }
+        let len = self.w1.*;
+        let tagged = self.has_tag();
+        let copy = unsafe { Self.spill(len, tagged) }!;
+        unsafe {
+            builtin.mem.copy_bytes_nonoverlapping(copy.w0, self.w0.*, len);
+        }
+        copy
+    }
+
+    pub fn clone(*self) -> !DecideAllocErr(alloc) Self {
+        deliver_alloc<alloc>(self.try_clone())
+    }
+}
+
+impl AsCell for CompactStr<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    spec fn as_cell(self) -> MemoryView {
+        union_view(self'cell, ptr_from_addr<u8>(self.w0)'refcell(0usize..self.w1))
+    }
+}
+
+impl Drop for CompactStr<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn drop(*self) {
+        return while self.is_inline();
+        let layout = Layout.array(u8, self.w1.*.as(u64)).unwrap();
+        unsafe {
+            alloc.deallocate(RawBlock.from_raw_parts(self.w0.*, layout));
+        }
+    }
+}
+
+unsafe impl OptionCase for CompactStr<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    ^inline_always
+    pure fn option_case_is_some(*self) -> bool {
+        self.w2.*.wrapping_shr(TAG_SHIFT).as(u8) != NULL_NICHE
+    }
+
+    ^inline_always
+    unsafe fn option_case_null() -> Self {
+        CompactStr<.A = A, .allocator = alloc> { w0: 0usize, w1: 0usize, w2: NULL_NICHE.as(usize).wrapping_shl(TAG_SHIFT) }
+    }
+}
+
+impl Default for CompactStr<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn default() -> Self = Self.new();
+}
+
+impl Clone for CompactStr {
+    spec fn clone_view(*self) -> MemoryView {
+        empty_view()
+    }
+
+    fn clone(*self) -> Self {
+        deliver_alloc<DefaultAllocator.default>(self.try_clone())
+    }
+}
+
+impl TryCloneInAlloc for CompactStr<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    spec fn try_clone_alloc_view(*self) -> MemoryView {
+        empty_view()
+    }
+
+    fn try_clone_in_alloc(*self) -> !AllocErr Self {
+        self.try_clone()
+    }
+}
+
+impl TryClone for CompactStr<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    assoc Err: Type = AllocErr;
+
+    spec fn try_clone_view(*self) -> MemoryView {
+        empty_view()
+    }
+
+    fn try_clone(*self) -> !AllocErr Self {
+        self.try_clone()
+    }
+}
+
+impl Eq<.Rhs = CompactStr<.A = B, .allocator = b>> for CompactStr<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    B: Type,
+    requires B :- Allocator,
+    quote b: lift *B,
+{
+    fn eq(*self, other: *CompactStr<.A = B, .allocator = b>) -> bool = self.equals(other);
+}
+
+impl Eq<.Rhs = str> for CompactStr<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn eq(*self, other: *str) -> bool = self.equals_str(other.*);
+}
+
+impl Eq<.Rhs = String<.A = B, .allocator = b>> for CompactStr<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    B: Type,
+    requires B :- Allocator,
+    quote b: lift *B,
+{
+    fn eq(*self, other: *String<.A = B, .allocator = b>) -> bool = self.equals_str(other.as_str());
+}
+
+impl Ord for CompactStr<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn cmp(*self, other: *Self) -> Order = self.cmp_ref(other);
+}
+
+impl Hash for CompactStr<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn hash(*self, state: *H)
+    where
+        H: Type,
+        requires H :- Hasher,
+    {
+        state.write(self.as_bytes());
+        state.write_u8(0xFFu8);
+    }
+}
+
+impl Display for CompactStr<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
+        self.as_str().fmt(output, .format = format)
+    }
+}
+
+impl Debug for CompactStr<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        self.as_str().write_debug(output)
+    }
+}

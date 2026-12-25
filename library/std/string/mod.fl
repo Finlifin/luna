@@ -1,2 +1,3 @@
+pub use compact.CompactStr;
 pub use cow.CowStr;
 pub use string.{String, Utf8Err}
