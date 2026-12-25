@@ -12379,19 +12379,8 @@ fn collect_sig_kill_view_env(
                     .map(|(_, p)| p)
                     .unwrap_or_default(),
             };
-            let is_direct_alloc = if env.parent.is_none() {
-                storage_depth(
-                    exec,
-                    pt,
-                    env.file,
-                    ae,
-                    env.root_params,
-                    env.root_domains,
-                    &mut Vec::new(),
-                ) == Some(StorageDepth::Direct)
-            } else {
-                false
-            };
+            let is_direct_alloc =
+                storage_depth_env(exec, pt, env, ae, &mut Vec::new()) == Some(StorageDepth::Direct);
             if kill_prefix.is_empty() {
                 if is_direct_alloc {
                     SignatureGuarantee::KillAllocation(slot).encode(out);
@@ -13439,6 +13428,167 @@ fn storage_receiver(
     Some((ty, nested))
 }
 
+fn storage_receiver_env(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    env: &SigSubstEnv<'_>,
+    e: OwnedExprId,
+    budget: usize,
+) -> Option<(TermId, bool)> {
+    use OwnedExprKind::*;
+    if budget == 0 {
+        return None;
+    }
+    let (env, e) = env_unwrap_transparent(env, e);
+    if e.is_none() {
+        return None;
+    }
+    let (mut ty, nested) = match &env.file.expr(e).kind {
+        Projection(base, name) => {
+            let (ty, n) = storage_receiver_env(exec, pt, env, *base, budget - 1)?;
+            let TermData::Nominal { decl, args } = pt.fcu.pool.view(ty) else {
+                return None;
+            };
+            let args: SmallVec<[TermId; 4]> = args.into_iter().collect();
+            let hdr = pt.ensure_nominal_header(decl, exec).ok().copied()?;
+            let field = pt
+                .fcu
+                .pool
+                .extra_slice(hdr.fields)
+                .chunks_exact(2)
+                .find(|f| pt.fcu.pool.sym_str(fcu::SymId(f[0])) == name)?;
+            (
+                semantic_pool::subst_term(&pt.fcu.pool, pt.tid, TermId(field[1]), 0, &args),
+                n,
+            )
+        }
+        Index(base, args) if args.len() == 1 => {
+            let (ty, _) = storage_receiver_env(exec, pt, env, *base, budget - 1)?;
+            let tr = pt.fcu.protocols.index_trait.or_else(|| {
+                let sym = pt.fcu.pool.intern_sym(pt.tid, "Index");
+                lookup_module_or_prelude_export(pt, env.file.module, env.file.pkg, sym)
+            })?;
+            let hdr = pt.ensure_trait_header(tr, exec).ok().copied()?;
+            let member = fcu_tyres::decode_decl_slice(&pt.fcu.pool, hdr.members)
+                .into_iter()
+                .find(|&id| {
+                    pt.fcu
+                        .decls
+                        .meta(id)
+                        .is_some_and(|m| pt.fcu.pool.sym_str(m.name) == "Output")
+                })?;
+            (
+                normalize_associated_type_term(exec, pt, tr, member, ty, &[TermId::USIZE], 0)?,
+                true,
+            )
+        }
+        SelfValue | ResolvedLocal(..) | ResolvedFnParam(..) | UnresolvedIdent(_) => (
+            *env.root_domains.get(env_root_param(env, e)? as usize)?,
+            false,
+        ),
+        _ => return None,
+    };
+    while let TermData::Pointer(t) | TermData::Lift(t) = pt.fcu.pool.view(ty) {
+        ty = t;
+    }
+    Some((ty, nested))
+}
+
+fn storage_depth_env(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    env: &SigSubstEnv<'_>,
+    e: OwnedExprId,
+    stack: &mut Vec<DeclId>,
+) -> Option<StorageDepth> {
+    use OwnedExprKind::*;
+    use StorageDepth::*;
+    if stack.len() > 12 {
+        return None;
+    }
+    let (env, e) = env_unwrap_transparent(env, e);
+    if e.is_none() {
+        return None;
+    }
+    let merge = |a, b| match (a, b) {
+        (Empty, x) | (x, Empty) => Some(x),
+        (x, y) if x == y => Some(x),
+        _ => None,
+    };
+    match &env.file.expr(e).kind {
+        Block(b) if b.stmts.is_empty() => storage_depth_env(exec, pt, env, b.expr?, stack),
+        If(_, b, Some(other)) if b.stmts.is_empty() => merge(
+            storage_depth_env(exec, pt, env, b.expr?, stack)?,
+            storage_depth_env(exec, pt, env, *other, stack)?,
+        ),
+        TakeRefCell {
+            target,
+            range: None,
+        } if !target.is_none() => {
+            let Application(_, args) = &env.file.expr(*target).kind else {
+                return None;
+            };
+            let [crate::hir_repr::OwnedArg::Positional(address)] = args.as_slice() else {
+                return None;
+            };
+            let Deref(field) = env.file.expr(*address).kind else {
+                return None;
+            };
+            let (ty, indexed) = storage_receiver_env(exec, pt, env, field, 12)?;
+            (!indexed && ty == TermId::USIZE).then_some(Direct)
+        }
+        Application(head, args) => {
+            match sig_expr_head_name(env.file, *head) {
+                Some("empty_view") if args.is_empty() => return Some(Empty),
+                Some("union_view") => {
+                    let mut result = Empty;
+                    for a in args {
+                        let crate::hir_repr::OwnedArg::Positional(v) = a else {
+                            return None;
+                        };
+                        result = merge(result, storage_depth_env(exec, pt, env, *v, stack)?)?;
+                    }
+                    return Some(result);
+                }
+                _ => {}
+            }
+            let Projection(base, name) = &env.file.expr(*head).kind else {
+                return None;
+            };
+            let (ty, nested) = storage_receiver_env(exec, pt, env, *base, 12)?;
+            let key = fcu_tyres::type_head_key_of_term(&pt.fcu.pool, ty);
+            let sym = pt.fcu.pool.intern_sym(pt.tid, name);
+            let candidates = lookup_inherent_for_head(pt.fcu, pt.tid, key, sym);
+            let [method] = candidates.as_slice() else {
+                return None;
+            };
+            if stack.contains(method) {
+                return Some(Empty);
+            }
+            let (source, item) = exec.load_decl_hir(pt.fcu, *method)?;
+            let OwnedItemKind::Fn(sig, body) = &item.kind else {
+                return None;
+            };
+            if !sig.modifiers.is_spec || body.is_none() {
+                return None;
+            }
+            stack.push(*method);
+            let depth = storage_depth(
+                exec,
+                pt,
+                &source,
+                source.body(*body).value,
+                &["self"],
+                &[ty],
+                stack,
+            );
+            stack.pop();
+            depth.map(|d| if nested && d == Direct { Nested } else { d })
+        }
+        _ => None,
+    }
+}
+
 fn storage_depth(
     exec: &FcuElabExecutor,
     pt: &mut PerThread<'_>,
@@ -13727,18 +13877,9 @@ fn collect_sig_return_reach_target_env(
         // Preserve `ReachAllocation` and `ReachNested` for 0-arg `receiver.method()`
         // storage-depth views (e.g. `self.buffer()` -> Direct, `self.storage()` -> Nested).
         if single_target
-            && env.parent.is_none()
             && args.is_empty()
             && let OwnedExprKind::Projection(receiver, _) = env.file.expr(*head).kind
-            && let Some(depth) = storage_depth(
-                exec,
-                pt,
-                env.file,
-                t,
-                env.root_params,
-                env.root_domains,
-                &mut Vec::new(),
-            )
+            && let Some(depth) = storage_depth_env(exec, pt, env, t, &mut Vec::new())
             && matches!(depth, StorageDepth::Direct | StorageDepth::Nested)
             && let Some(slot) = env_root_param(env, receiver)
         {
