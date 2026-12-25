@@ -30,6 +30,23 @@ pub pure comptime trait ComptimeOrd :- ComptimeEq {
             .less => false,
             _ => true,
         }
+
+    comptime fn min(self, other: Self) -> Self {
+        if other.as(ComptimeOrd).lt(self) { other } else { self }
+    }
+
+    comptime fn max(self, other: Self) -> Self {
+        if self.as(ComptimeOrd).gt(other) { self } else { other }
+    }
+
+    comptime fn clamp(self, min_val: Self, max_val: Self) -> Self {
+        when {
+            min_val.as(ComptimeOrd).gt(max_val) => builtin.compiler.compile_error("min > max in ComptimeOrd.clamp"),
+            self.as(ComptimeOrd).lt(min_val) => min_val,
+            self.as(ComptimeOrd).gt(max_val) => max_val,
+            else => self,
+        }
+    }
 }
 
 comptime impl ComptimeOrd for u8 {

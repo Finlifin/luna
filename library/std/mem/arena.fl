@@ -1,4 +1,4 @@
-use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, RawBlock, deliver_alloc}
+use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, RawBlock, deliver_alloc, usize_size_align}
 use mem.layout.Layout;
 
 {-
@@ -14,16 +14,6 @@ use mem.layout.Layout;
       `reallocate`.
 -}
 ^attrs.compilation.inline_always
-fn layout_parts_usize(layout: Layout) -> ?Tuple<usize, usize> {
-    let size? = layout.byte_size_usize() else { return null; }
-    let align? = layout.byte_alignment_usize() else { return null; }
-    if align == 0 or builtin.math.bit_and(align, align - 1) != 0 {
-        return null;
-    }
-    (size, align)
-}
-
-^attrs.compilation.inline_always
 pure fn fast_align_up(addr: usize, align: usize) -> ?usize {
     let mask = align - 1;
     let rounded? = builtin.mem.checked_add_usize(addr, mask) else { return null; }
@@ -37,11 +27,6 @@ pure fn is_aligned_usize(addr: usize, align: usize) -> bool {
         return false;
     }
     builtin.math.bit_and(addr, align - 1) == 0
-}
-
-^attrs.compilation.inline_always
-fn alloc_err_to_realloc_err(err: AllocErr) -> AllocErr {
-    err
 }
 
 -- ── FixedBufferAllocator ─────────────────────────────────────────────────────
@@ -59,13 +44,26 @@ pub struct FixedBufferAllocator {
     live_count: usize,
 }
 
+impl AsCell for FixedBufferAllocator {
+    spec fn as_cell(self) -> MemoryView {
+        ptr_from_addr<u8>(self.base_addr)'refcell
+    }
+}
+
 impl FixedBufferAllocator {
     pub unsafe fn from_raw_block(block: RawBlock) -> Self {
-        let cap = block.layout().byte_size_usize() match {
-            value? => value,
-            null => 0,
-        }
-        FixedBufferAllocator { base_addr: block.address(), cap_bytes: cap, offset: 0, live_count: 0 }
+        let cap = block.layout().byte_size_usize().unwrap_or(0usize);
+        FixedBufferAllocator { base_addr: block.address(), cap_bytes: cap, offset: 0usize, live_count: 0usize }
+    }
+
+    pub fn from_slice(buf: Slice<u8>) -> &buf Self {
+        let len = buf.len();
+        let base = if len == 0usize { 0usize } else { buf.as_addr() }
+        FixedBufferAllocator { base_addr: base, cap_bytes: len, offset: 0usize, live_count: 0usize }
+    }
+
+    pub fn from_array(buf: *Array<u8, N>) -> &buf Self where N: usize {
+        Self.from_slice(buf.as_slice())
     }
 
     pub fn capacity(*self) -> usize {
@@ -103,10 +101,7 @@ impl FixedBufferAllocator {
     }
 
     fn alloc_raw(*self, layout: Layout) -> !AllocErr RawBlock {
-        let (size, align) = layout_parts_usize(layout) match {
-            parts? => parts,
-            null => return error AllocErr.InvalidLayout,
-        }
+        let (size, align) = usize_size_align(layout)!;
         if size == 0 {
             return RawBlock.dangling(layout) match {
                 empty? => empty,
@@ -131,10 +126,7 @@ impl FixedBufferAllocator {
     }
 
     fn dealloc_raw(*self, block: RawBlock) {
-        let (size, _) = layout_parts_usize(block.layout()) match {
-            parts? => parts,
-            null => return,
-        }
+        let (size, _)! = usize_size_align(block.layout()) else { return; }
         let addr = block.address();
         if size == 0 or addr == 0 {
             return;
@@ -181,14 +173,8 @@ unsafe impl Allocator for FixedBufferAllocator {
     }
 
     unsafe fn reallocate(*self, block: RawBlock, new_layout: Layout) -> !AllocErr RawBlock {
-        let (new_size, new_align) = layout_parts_usize(new_layout) match {
-            parts? => parts,
-            null => return error AllocErr.InvalidLayout,
-        }
-        let (old_size, _) = layout_parts_usize(block.layout()) match {
-            parts? => parts,
-            null => return error AllocErr.InvalidLayout,
-        }
+        let (new_size, new_align) = usize_size_align(new_layout)!;
+        let (old_size, _) = usize_size_align(block.layout())!;
         if new_size == 0 {
             self.dealloc_raw(block);
             return RawBlock.dangling(new_layout) match {
@@ -196,12 +182,7 @@ unsafe impl Allocator for FixedBufferAllocator {
                 null => error AllocErr.InvalidLayout,
             }
         }
-        if old_size == 0 {
-            return self.alloc_raw(new_layout) match {
-                fresh! => fresh,
-                error reason => error alloc_err_to_realloc_err(reason),
-            }
-        }
+        return self.alloc_raw(new_layout) while old_size == 0;
         let base = self.base_addr.*;
         let addr = block.address();
         if addr >= base and is_aligned_usize(addr, new_align) {
@@ -217,10 +198,7 @@ unsafe impl Allocator for FixedBufferAllocator {
                 return RawBlock.from_raw_parts(addr, new_layout);
             }
         }
-        let fresh = self.alloc_raw(new_layout) match {
-            allocated! => allocated,
-            error reason => return error alloc_err_to_realloc_err(reason),
-        }
+        let fresh = self.alloc_raw(new_layout)!;
         let copy_count = if old_size < new_size { old_size } else { new_size }
         if copy_count > 0 {
             builtin.mem.copy_bytes_nonoverlapping(fresh.address(), block.address(), copy_count);
@@ -564,10 +542,7 @@ where
     fn allocate_chunk(*self, min_payload: usize, align: usize) -> !AllocErr void {
         let next_chunks? = builtin.mem.checked_add_usize(self.raw_chunk_count.*, 1) else { return error AllocErr.OutOfMemory; }
         let hdr_layout? = Layout.of(ArenaChunkHeader) else { return error AllocErr.InvalidLayout; }
-        let (hdr_size, _) = layout_parts_usize(hdr_layout) match {
-            parts? => parts,
-            null => return error AllocErr.InvalidLayout,
-        }
+        let (hdr_size, _) = usize_size_align(hdr_layout)!;
         let hdr_plus_align? = builtin.mem.checked_add_usize(hdr_size, align) else { return error AllocErr.InvalidLayout; }
         let min_total? = builtin.mem.checked_add_usize(hdr_plus_align, min_payload) else { return error AllocErr.InvalidLayout; }
         let planned = self.raw_next_chunk_size.*;
@@ -658,7 +633,7 @@ where
     }
 
     ^attrs.compilation.cold
-    fn alloc_cold_raw(*self, size: usize, align: usize) -> usize {
+    fn alloc_cold_raw(*self, size: usize, align: usize) -> !AllocErr usize {
         -- If we were bumping inside a recycled realloc hole and it filled up,
         -- return to the saved main slab first before allocating a new chunk!
         if self.raw_saved_cursor.* != 0 {
@@ -673,28 +648,21 @@ where
                 return aligned;
             }
         }
-        self.allocate_chunk(size, align) match {
-            _! => {},
-            error reason =>
-                return reason match {
-                    .OutOfMemory => 0,
-                    .InvalidLayout => 1,
-                },
-        }
+        self.allocate_chunk(size, align)!;
         let fresh_cursor = self.raw_cursor.*;
         let fresh_end = self.raw_end.*;
         let mask = align - 1;
         let inv_mask = builtin.math.bit_xor(builtin.mem.usize_max(), mask);
         let aligned = builtin.math.bit_and(builtin.math.wrapping_add(fresh_cursor, mask), inv_mask);
         if aligned < fresh_cursor or aligned > fresh_end or size > fresh_end - aligned {
-            return 0;
+            return error AllocErr.OutOfMemory;
         }
         self.raw_cursor.* = builtin.math.wrapping_add(aligned, size);
         aligned
     }
 
     ^attrs.compilation.inline_always
-    fn bump_alloc_addr(*self, size: usize, align: usize) -> usize {
+    fn bump_alloc_addr(*self, size: usize, align: usize) -> !AllocErr usize {
         let cursor = self.raw_cursor.*;
         let end = self.raw_end.*;
         let mask = builtin.math.wrapping_sub(align, 1);
@@ -745,59 +713,27 @@ where
 
     ^attrs.compilation.inline_always
     fn allocate(*self, layout: Layout) -> !AllocErr RawBlock {
-        let (size, align) = layout_parts_usize(layout) match {
-            parts? => parts,
-            null => return error AllocErr.InvalidLayout,
-        }
+        let (size, align) = usize_size_align(layout)!;
         if size == 0 {
             return RawBlock.dangling(layout) match {
                 empty? => empty,
                 null => error AllocErr.InvalidLayout,
             }
         }
-        let cursor = self.raw_cursor.*;
-        let end = self.raw_end.*;
-        let mask = builtin.math.wrapping_sub(align, 1);
-        let inv_mask = builtin.math.bit_xor(builtin.mem.usize_max(), mask);
-        let aligned = builtin.math.bit_and(builtin.math.wrapping_add(cursor, mask), inv_mask);
-        if align <= 8 {
-            if size <= builtin.math.wrapping_sub(end, aligned) {
-                self.raw_cursor.* = builtin.math.wrapping_add(aligned, size);
-                return unsafe { RawBlock.from_raw_parts(aligned, layout) }
-            }
-        } else if aligned >= cursor and aligned <= end and size <= builtin.math.wrapping_sub(end, aligned) {
-            self.raw_cursor.* = builtin.math.wrapping_add(aligned, size);
-            return unsafe { RawBlock.from_raw_parts(aligned, layout) }
-        }
-        let addr = self.alloc_cold_raw(size, align);
-        if addr > 1 {
-            return unsafe { RawBlock.from_raw_parts(addr, layout) }
-        }
-        if addr == 0 {
-            return error AllocErr.OutOfMemory;
-        }
-        error AllocErr.InvalidLayout
+        let addr = self.bump_alloc_addr(size, align)!;
+        unsafe { RawBlock.from_raw_parts(addr, layout) }
     }
 
     ^attrs.compilation.inline_always
     fn allocate_zeroed(*self, layout: Layout) -> !AllocErr RawBlock {
-        let (size, align) = layout_parts_usize(layout) match {
-            parts? => parts,
-            null => return error AllocErr.InvalidLayout,
-        }
+        let (size, align) = usize_size_align(layout)!;
         if size == 0 {
             return RawBlock.dangling(layout) match {
                 empty? => empty,
                 null => error AllocErr.InvalidLayout,
             }
         }
-        let addr = self.bump_alloc_addr(size, align);
-        if addr <= 1 {
-            if addr == 0 {
-                return error AllocErr.OutOfMemory;
-            }
-            return error AllocErr.InvalidLayout;
-        }
+        let addr = self.bump_alloc_addr(size, align)!;
         unsafe {
             builtin.mem.set_bytes(addr, 0, size);
             RawBlock.from_raw_parts(addr, layout)
@@ -810,14 +746,8 @@ where
     }
 
     unsafe fn reallocate(*self, block: RawBlock, new_layout: Layout) -> !AllocErr RawBlock {
-        let (new_size, new_align) = layout_parts_usize(new_layout) match {
-            parts? => parts,
-            null => return error AllocErr.InvalidLayout,
-        }
-        let (old_size, _) = layout_parts_usize(block.layout()) match {
-            parts? => parts,
-            null => return error AllocErr.InvalidLayout,
-        }
+        let (new_size, new_align) = usize_size_align(new_layout)!;
+        let (old_size, _) = usize_size_align(block.layout())!;
         if new_size == 0 {
             self.tail_reclaim(block);
             return RawBlock.dangling(new_layout) match {
@@ -826,14 +756,8 @@ where
             }
         }
         if old_size == 0 {
-            let addr = self.bump_alloc_addr(new_size, new_align);
-            if addr > 1 {
-                return RawBlock.from_raw_parts(addr, new_layout);
-            }
-            if addr == 0 {
-                return error AllocErr.OutOfMemory;
-            }
-            return error AllocErr.InvalidLayout;
+            let addr = self.bump_alloc_addr(new_size, new_align)!;
+            return RawBlock.from_raw_parts(addr, new_layout);
         }
         let addr = block.address();
         let cursor = self.raw_cursor.*;
@@ -858,13 +782,7 @@ where
         if new_size <= old_size and is_aligned_usize(addr, new_align) {
             return RawBlock.from_raw_parts(addr, new_layout);
         }
-        let fresh_addr = self.bump_alloc_addr(new_size, new_align);
-        if fresh_addr <= 1 {
-            if fresh_addr == 0 {
-                return error AllocErr.OutOfMemory;
-            }
-            return error AllocErr.InvalidLayout;
-        }
+        let fresh_addr = self.bump_alloc_addr(new_size, new_align)!;
         let copy_count = if old_size < new_size { old_size } else { new_size }
         if copy_count > 0 {
             builtin.mem.copy_bytes_nonoverlapping(fresh_addr, addr, copy_count);

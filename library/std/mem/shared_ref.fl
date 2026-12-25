@@ -1,0 +1,203 @@
+{-
+    8-byte non-null read-only shared reference view `SharedRef<T>` and
+    reference-counted unwrap outcome `UnwrapOutcome<T, P>`.
+
+    Because Flurry `*T` permits mutation, `SharedRef<T>` withholds direct `*T`
+    access in safe code and exposes only read-only value operations (`get`,
+    `clone_value`, `Eq`, `Ord`, `Hash`, `Debug`, `Display`), while implementing
+    `OptionCase` via `NonNull<T>` so `Type.size_of(?SharedRef<T>) == 8usize`.
+-}
+use builtin.fmt.{ByteWriter, Debug, Display}
+use builtin.mem.NonNull;
+use sync.marker.{Send, Sync}
+
+pub struct SharedRef where T: Type {
+    ptr: NonNull<T>,
+}
+
+impl AsCell for SharedRef<T> where T: Type {
+    spec fn as_cell(self) -> MemoryView {
+        self.ptr
+    }
+}
+
+unsafe impl OptionCase for SharedRef<T> where T: Type {
+    pure fn option_case_is_some(*self) -> bool {
+        NonNull<T>.as(OptionCase).option_case_is_some(self.ptr)
+    }
+
+    unsafe fn option_case_null() -> Self {
+        SharedRef<T> { ptr: NonNull<T>.as(OptionCase).option_case_null() }
+    }
+}
+
+impl Clone for SharedRef<T> where T: Type {
+    spec fn clone_view(*self) -> MemoryView {
+        self.*
+    }
+
+    fn clone(*self) -> Self {
+        SharedRef<T> { ptr: self.ptr.* }
+    }
+}
+
+impl Copy for SharedRef<T> where T: Type {}
+
+impl SharedRef<T> where T: Type {
+    pub pure fn from_non_null(ptr: NonNull<T>) -> &ptr Self {
+        SharedRef<T> { ptr: ptr }
+    }
+
+    pub fn from_ptr(ptr: *T) -> &ptr ?Self
+    where
+        outcomes empty_effect(),
+    {
+        let addr = unsafe { builtin.mem.ptr_addr(ptr) }
+        let nn? = NonNull<T>.from_addr(addr) else { return null; }
+        SharedRef<T> { ptr: nn }
+    }
+
+    pub unsafe fn from_ptr_unchecked(ptr: *T) -> &ptr Self
+    where
+        outcomes empty_effect(),
+    {
+        let addr = builtin.mem.ptr_addr(ptr);
+        let nn? = NonNull<T>.from_addr(addr) else { builtin.control.runtime_abort(); }
+        SharedRef<T> { ptr: nn }
+    }
+
+    pub pure fn as_non_null(self) -> &self NonNull<T> {
+        self.ptr
+    }
+
+    pub unsafe fn as_ptr(self) -> &self *T {
+        self.ptr.as_ptr()
+    }
+
+    pub pure fn addr(self) -> usize {
+        self.ptr.addr()
+    }
+
+    pub pure fn as_addr(self) -> usize {
+        self.ptr.addr()
+    }
+
+    pub fn get(self) -> &self T
+    where
+        requires T :- Copy,
+    {
+        unsafe { self.ptr.as_ptr().* }
+    }
+
+    pub fn clone_value(self) -> T
+    where
+        requires T :- Clone,
+    {
+        T.as(Clone).clone(unsafe { self.ptr.as_ptr() })
+    }
+}
+
+impl Eq for SharedRef<T> where T :- Eq {
+    fn eq(*self, other: *Self) -> bool {
+        let lhs = unsafe { self.ptr.*.as_ptr() }
+        let rhs = unsafe { other.ptr.*.as_ptr() }
+        lhs.as(Eq).eq(rhs)
+    }
+}
+
+impl Ord for SharedRef<T> where T :- Ord {
+    fn cmp(*self, other: *Self) -> Order {
+        let lhs = unsafe { self.ptr.*.as_ptr() }
+        let rhs = unsafe { other.ptr.*.as_ptr() }
+        lhs.as(Ord).cmp(rhs)
+    }
+}
+
+impl Hash for SharedRef<T> where T :- Hash {
+    fn hash(*self, state: *H)
+    where
+        H: Type,
+        requires H :- Hasher,
+    {
+        let inner = unsafe { self.ptr.*.as_ptr() }
+        inner.as(Hash).hash(state);
+    }
+}
+
+impl Debug for SharedRef<T> where T :- Debug {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        let inner = unsafe { self.ptr.*.as_ptr() }
+        inner.as(Debug).write_debug(output)
+    }
+}
+
+impl Display for SharedRef<T> where T :- Display {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
+        let inner = unsafe { self.ptr.*.as_ptr() }
+        inner.as(Display).fmt(output, .format = format)
+    }
+}
+
+unsafe impl Send for SharedRef<T> where T :- Sync {}
+
+unsafe impl Sync for SharedRef<T> where T :- Sync {}
+
+{-
+    Outcome of attempting to unwrap a uniquely owned value out of a shared
+    reference-counted pointer (`Rc<T>` or `Arc<T>`), replacing error-row abuse
+    with an explicit algebraic sum.
+-}
+pub enum UnwrapOutcome where T: Type, P: Type {
+    unique(T),
+    shared(P),
+}
+
+impl UnwrapOutcome<T, P> where T: Type, P: Type {
+    pub fn is_unique(*self) -> bool {
+        self match {
+            .unique(_) => true,
+            .shared(_) => false,
+        }
+    }
+
+    pub fn is_shared(*self) -> bool {
+        self match {
+            .unique(_) => false,
+            .shared(_) => true,
+        }
+    }
+
+    pub fn ok_unique(self) -> ?T {
+        self match {
+            .unique(val) => val,
+            .shared(_) => null,
+        }
+    }
+
+    pub fn into_shared(self) -> ?P {
+        self match {
+            .unique(_) => null,
+            .shared(ptr) => ptr,
+        }
+    }
+}
+
+derive Clone for UnwrapOutcome<T, P>
+where
+    T :- Clone,
+    P :- Clone;
+
+derive Copy for UnwrapOutcome<T, P>
+where
+    T :- Copy,
+    P :- Copy;
+
+derive Eq for UnwrapOutcome<T, P>
+where
+    T :- Eq,
+    P :- Eq;
+
+derive Debug for UnwrapOutcome<T, P>
+where
+    T :- Debug,
+    P :- Debug;

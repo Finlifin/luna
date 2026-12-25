@@ -5,14 +5,16 @@ use sys;
 use verification.{read, write}
 
 {-
-    Allocator errors, raw memory block metadata, Allocator protocol, and the
-    default OS-backed SystemAllocator.
+    Allocator errors, raw memory block metadata, Allocator protocol,
+    runtime-dependent `DecideAllocErr` / `deliver_alloc` / `deliver_domain_alloc`
+    combinators, `usize` layout validation helpers, and the default OS-backed
+    `SystemAllocator`.
 
-    On x86-64, SystemAllocator delegates directly to `MimAllocator` (2 MiB
+    On x86-64 Linux, `SystemAllocator` delegates directly to `MimAllocator` (2 MiB
     aligned segregated slab segments + `PageAllocator` `mmap`/`mremap`) with
-    zero libc dependency. Non-x86-64 targets retain the legacy `linux.alloc`
-    fallback. RawBlock holds an address and Layout without implicit drop so
-    owned wrappers like Box<T> and Vec<T> manage lifetimes explicitly.
+    zero libc dependency. Non-x86-64 targets use the `sys.heap_alloc` fallback.
+    `RawBlock` holds an address and `Layout` without implicit drop so owned
+    wrappers like `Box<T>` and `Vec<T>` manage lifetimes explicitly.
 -}
 pub enum AllocErr {
     OutOfMemory,
@@ -30,13 +32,9 @@ derive Clone, Copy for RawBlock;
 
 impl RawBlock {
     pub pure fn dangling(layout: Layout) -> ?Self {
-        if layout.byte_size() != 0u64 {
-            return null;
-        }
+        return null while layout.byte_size() != 0u64;
         let align? = layout.byte_alignment_usize() else { return null; }
-        if align == 0 {
-            return null;
-        }
+        return null while align == 0usize;
         RawBlock { raw_addr: align, raw_layout: layout }
     }
 
@@ -65,7 +63,7 @@ impl RawBlock {
     }
 
     pub pure fn is_empty(self) -> bool {
-        self.raw_layout.byte_size() == 0
+        self.raw_layout.byte_size() == 0u64
     }
 }
 
@@ -124,7 +122,7 @@ where
     T: Type,
     outcomes empty_effect(),
 {
-    inline if Id<allocator> == Id<DefaultAllocator.default> {
+    inline if is_default_allocator(allocator) {
         result match {
             value! => value,
             error _ => builtin.control.runtime_abort(),
@@ -134,57 +132,106 @@ where
     }
 }
 
-fn valid_usize_layout(layout: Layout) -> bool {
-    let has_size = layout.byte_size_usize() match {
-        _? => true,
-        null => false,
-    }
-    if not has_size {
-        return false;
-    }
-    layout.byte_alignment_usize() match {
-        align? => align != 0,
-        null => false,
+pub fn deliver_domain_alloc(comptime D: Type, result: ![AllocErr, D] T) -> &result !DecideAllocErr(allocator) !D T
+where
+    quote allocator: lift Type.vars.Any,
+    T: Type,
+    outcomes empty_effect(),
+{
+    inline if is_default_allocator(allocator) {
+        result! {
+            AllocErr.OutOfMemory => builtin.control.runtime_abort(),
+            AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+        }
+    } else {
+        result
     }
 }
 
-fn fallback_allocate(layout: Layout) -> !AllocErr RawBlock {
-    if not valid_usize_layout(layout) {
+{-
+    Allocator-fallible element cloning bridge (`TryCloneInAlloc`) unifying
+    infallible `Clone` payloads (Precision 0) and fallible allocator-parametric
+    containers (Precision 1+) under `!AllocErr Self` so nested custom-allocator
+    containers (`Box<Vec<T, A>, A>`, `Vec<String<A>, A>`, etc.) implement
+    `builtin.TryClone` (`assoc Err = AllocErr`) recursively without coherence overlap.
+-}
+pub trait TryCloneInAlloc :- Once {
+    spec fn try_clone_alloc_view(*self) -> MemoryView {
+        empty_view()
+    }
+
+    fn try_clone_in_alloc(*self) -> &Self.as(TryCloneInAlloc).try_clone_alloc_view(self) !AllocErr Self;
+}
+
+impl TryCloneInAlloc for T
+where
+    T,
+    requires T :- Clone,
+{
+    spec fn try_clone_alloc_view(*self) -> MemoryView {
+        if true { T.as(Clone).clone_view(self) } else { empty_view() }
+    }
+
+    fn try_clone_in_alloc(*self) -> !AllocErr Self {
+        T.as(Clone).clone(self)
+    }
+}
+
+{- Validate and extract `(size, align)` in `usize`, rejecting non-power-of-two alignments. -}
+^attrs.compilation.inline_always
+pub pure fn usize_size_align(layout: Layout) -> !AllocErr Tuple<usize, usize> {
+    let size? = layout.byte_size_usize() else { return error AllocErr.InvalidLayout; }
+    let align? = layout.byte_alignment_usize() else { return error AllocErr.InvalidLayout; }
+    if align == 0usize or builtin.math.bit_and(align, align - 1usize) != 0usize {
         return error AllocErr.InvalidLayout;
     }
-    if layout.byte_size() == 0 {
+    (size, align)
+}
+
+^attrs.compilation.inline_always
+pub pure fn valid_usize_layout(layout: Layout) -> bool {
+    usize_size_align(layout) match {
+        _! => true,
+        error _ => false,
+    }
+}
+
+{- Replace `*dest` with `T.default()`, returning the previous value. -}
+pub unsafe fn take(dest: *T) -> T
+where
+    T: Type,
+    requires T :- Default,
+{
+    builtin.mem.replace(dest, T.default())
+}
+
+fn fallback_allocate(layout: Layout) -> !AllocErr RawBlock {
+    let (size, align) = usize_size_align(layout)!;
+    if size == 0usize {
         return RawBlock.dangling(layout) match {
             empty? => empty,
             null => error AllocErr.InvalidLayout,
         }
     }
-    let size? = layout.byte_size_usize() else { return error AllocErr.InvalidLayout; }
-    let align? = layout.byte_alignment_usize() else { return error AllocErr.InvalidLayout; }
     let addr = unsafe { sys.heap_alloc(size, align) }
-    if addr == 0 {
+    if addr == 0usize {
         return error AllocErr.OutOfMemory;
     }
     RawBlock { raw_addr: addr, raw_layout: layout }
 }
 
 fn fallback_deallocate(block: RawBlock) {
-    let size? = block.layout().byte_size_usize() else { return; }
-    if size == 0 or block.address() == 0 {
-        return;
-    }
-    let align? = block.layout().byte_alignment_usize() else { return; }
+    let (size, align)! = usize_size_align(block.layout()) else { return; }
+    return while size == 0usize or block.address() == 0usize;
     unsafe {
         sys.heap_dealloc(block.address(), size, align);
     }
 }
 
 unsafe fn fallback_reallocate(block: RawBlock, new_layout: Layout) -> !AllocErr RawBlock {
-    if not valid_usize_layout(new_layout) {
-        return error AllocErr.InvalidLayout;
-    }
-    let new_size? = new_layout.byte_size_usize() else { return error AllocErr.InvalidLayout; }
-    let old_size? = block.layout().byte_size_usize() else { return error AllocErr.InvalidLayout; }
-    if new_size == 0 {
+    let (new_size, _) = usize_size_align(new_layout)!;
+    let (old_size, _) = usize_size_align(block.layout())!;
+    if new_size == 0usize {
         fallback_deallocate(block);
         return RawBlock.dangling(new_layout) match {
             empty? => empty,
@@ -193,7 +240,7 @@ unsafe fn fallback_reallocate(block: RawBlock, new_layout: Layout) -> !AllocErr 
     }
     let new_block = fallback_allocate(new_layout)!;
     let copy_count = if old_size < new_size { old_size } else { new_size }
-    if copy_count > 0 {
+    if copy_count > 0usize {
         builtin.mem.copy_bytes_nonoverlapping(new_block.address(), block.address(), copy_count);
     }
     fallback_deallocate(block);
@@ -213,17 +260,11 @@ unsafe impl Allocator for SystemAllocator {
         inline if build.target.is_linux() and build.target.is_arch(.x86_64) {
             slab.mim_allocate_zeroed(layout)
         } else {
+            let (size, _) = usize_size_align(layout)!;
             let block = fallback_allocate(layout)!;
-            let size = layout.byte_size_usize() match {
-                bytes? => bytes,
-                null => {
-                    fallback_deallocate(block);
-                    return error AllocErr.InvalidLayout;
-                },
-            }
-            if size > 0 {
+            if size > 0usize {
                 unsafe {
-                    builtin.mem.set_bytes(block.address(), 0, size);
+                    builtin.mem.set_bytes(block.address(), 0u8, size);
                 }
             }
             block

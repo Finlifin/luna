@@ -1,14 +1,18 @@
-use builtin.fmt.{ByteWriter, Debug}
-use builtin.mem.drop as retire_value;
-use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, RawBlock, deliver_alloc}
+use builtin.fmt.{ByteWriter, Debug, Display}
+use builtin.mem.{NonNull, drop as retire_value}
+use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, RawBlock, TryCloneInAlloc, deliver_alloc}
 use mem.layout.Layout;
+use mem.shared_ref.SharedRef;
 
 {-
-    Single-owner heap allocation holding one initialized value of T.
-    Box<T, .A, .allocator> is affine (Once) and drops T in place before
-    releasing the backing RawBlock through its runtime-dependent allocator.
-    Zero-sized payloads use a non-zero aligned dangling address with no OS
-    allocation while still running T's Drop on destruction.
+    8-byte single-owner heap allocation holding one initialized value of `T`.
+
+    `Box<T, .A, .allocator>` stores only `ptr: NonNull<T>` (recomputing
+    `Layout.of(T)` statically on deallocation) and implements `OptionCase` so
+    both `Box<T>` and `?Box<T>` occupy exactly one pointer word (8 bytes on
+    64-bit targets). Zero-sized payloads use `NonNull<T>.dangling()` (whose
+    address is `Type.align_of(T) >= 1`), preserving the `0` null niche even for
+    `?Box<void>` while still running `T`'s `Drop` on destruction.
 -}
 pub struct Box
 where
@@ -17,8 +21,23 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    raw_addr: usize,
-    raw_layout: Layout,
+    ptr: NonNull<T>,
+}
+
+unsafe impl OptionCase for Box<T, .A = A, .allocator = alloc>
+where
+    T,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pure fn option_case_is_some(*self) -> bool {
+        NonNull<T>.as(OptionCase).option_case_is_some(self.ptr)
+    }
+
+    unsafe fn option_case_null() -> Self {
+        Box<T, .A = A, .allocator = alloc> { ptr: NonNull<T>.as(OptionCase).option_case_null() }
+    }
 }
 
 impl Drop for Box<T, .A = A, .allocator = alloc>
@@ -29,15 +48,14 @@ where
     quote alloc: lift *A,
 {
     fn drop(*self) {
-        let addr = self.raw_addr.*;
-        if addr != 0 {
-            let layout = self.raw_layout.*;
-            self.raw_addr.* = 0;
-            retire_value(unsafe { builtin.mem.raw_read(T, addr) });
-            if layout.byte_size() != 0 {
-                unsafe {
-                    alloc.as(Allocator).deallocate(RawBlock.from_raw_parts(addr, layout));
-                }
+        let addr = self.ptr.*.addr();
+        return while addr == 0usize;
+        self.ptr.* = unsafe { NonNull<T>.as(OptionCase).option_case_null() }
+        retire_value(unsafe { builtin.mem.raw_read(T, addr) });
+        inline if Type.size_of(T) != 0usize {
+            let layout? = Layout.of(T) else { builtin.control.runtime_abort(); }
+            unsafe {
+                alloc.as(Allocator).deallocate(RawBlock.from_raw_parts(addr, layout));
             }
         }
     }
@@ -51,46 +69,68 @@ where
     quote alloc: lift *A,
 {
     pub spec fn pointee(*self) -> MemoryView {
-        ptr_from_addr<T>(self.raw_addr.*)'refcell
+        ptr_from_addr<T>(self.ptr.*.addr())'refcell
     }
 
     pub spec fn value_view(*self) -> MemoryView {
-        ptr_from_addr<T>(self.raw_addr.*)'refcell(0usize)
+        ptr_from_addr<T>(self.ptr.*.addr())'refcell(0usize)
     }
 
-    fn take_raw(*self) -> RawBlock {
-        let addr = self.raw_addr.*;
-        let layout = self.raw_layout.*;
-        self.raw_addr.* = 0;
-        unsafe { RawBlock.from_raw_parts(addr, layout) }
+    fn take_addr(*self) -> usize {
+        let addr = self.ptr.*.addr();
+        self.ptr.* = unsafe { NonNull<T>.as(OptionCase).option_case_null() }
+        addr
     }
 
     pub fn try_new(value: T) -> !AllocErr Self {
-        let layout? = Layout.of(T) else { return error AllocErr.InvalidLayout; }
-        let block = alloc.allocate(layout)!;
-        unsafe {
-            builtin.mem.raw_write(block.address(), value);
+        inline if Type.size_of(T) == 0usize {
+            let nn = NonNull<T>.dangling();
+            unsafe {
+                nn.write(value);
+            }
+            Box<T, .A = A, .allocator = alloc> { ptr: nn }
+        } else {
+            let layout? = Layout.of(T) else { return error AllocErr.InvalidLayout; }
+            let block = alloc.allocate(layout)!;
+            let nn? = NonNull<T>.from_addr(block.address()) else {
+                unsafe {
+                    alloc.deallocate(block);
+                }
+                return error AllocErr.OutOfMemory;
+            }
+            unsafe {
+                nn.write(value);
+            }
+            Box<T, .A = A, .allocator = alloc> { ptr: nn }
         }
-        Box<T, .A = A, .allocator = alloc> { raw_addr: block.address(), raw_layout: block.layout() }
     }
 
     pub fn new(value: T) -> !DecideAllocErr(alloc) Self {
         deliver_alloc<alloc>(Self.try_new(value))
     }
 
+    pub fn into_non_null(self) -> &alloc NonNull<T> {
+        var this = self;
+        let addr = this.take_addr();
+        NonNull<T>.from_addr(addr) match {
+            nn? => nn,
+            null => builtin.control.runtime_abort(),
+        }
+    }
+
     pub fn into_raw(self) -> &alloc *T {
         var this = self;
-        let block = this.take_raw();
-        unsafe { builtin.mem.raw_ptr(T, block.address()) }
+        let addr = this.take_addr();
+        unsafe { builtin.mem.raw_ptr(T, addr) }
+    }
+
+    pub unsafe fn from_non_null(ptr: NonNull<T>) -> Self {
+        Box<T, .A = A, .allocator = alloc> { ptr: ptr }
     }
 
     pub unsafe fn from_raw(ptr: *T) -> Self {
-        let addr = builtin.mem.ptr_addr(ptr);
-        let layout = Layout.of(T) match {
-            found? => found,
-            null => builtin.control.runtime_abort(),
-        }
-        Box<T, .A = A, .allocator = alloc> { raw_addr: addr, raw_layout: layout }
+        let nn? = NonNull<T>.new(ptr) else { builtin.control.runtime_abort(); }
+        Box<T, .A = A, .allocator = alloc> { ptr: nn }
     }
 
     pub fn leak(self) -> &alloc *T {
@@ -99,11 +139,12 @@ where
 
     pub fn into_inner(self) -> T {
         var this = self;
-        let block = this.take_raw();
-        let value = unsafe { builtin.mem.raw_read(T, block.address()) }
-        if block.byte_size() != 0 {
+        let addr = this.take_addr();
+        let value = unsafe { builtin.mem.raw_read(T, addr) }
+        inline if Type.size_of(T) != 0usize {
+            let layout? = Layout.of(T) else { builtin.control.runtime_abort(); }
             unsafe {
-                alloc.deallocate(block);
+                alloc.deallocate(RawBlock.from_raw_parts(addr, layout));
             }
         }
         value
@@ -113,7 +154,7 @@ where
     where
         outcomes modify(self) and verification.read(.heap) and verification.write(.heap) and kill(self.value_view()) and kill(.heap) and system(),
     {
-        let addr = self.raw_addr.*;
+        let addr = self.ptr.*.addr();
         let old = unsafe { builtin.mem.raw_read(T, addr) }
         unsafe {
             builtin.mem.raw_write(addr, value);
@@ -125,7 +166,7 @@ where
     where
         outcomes modify(self) and verification.read(.heap) and verification.write(.heap) and kill(self.value_view()) and kill(.heap) and system(),
     {
-        let addr = self.raw_addr.*;
+        let addr = self.ptr.*.addr();
         let old = unsafe { builtin.mem.raw_read(T, addr) }
         unsafe {
             builtin.mem.raw_write(addr, value);
@@ -134,19 +175,33 @@ where
     }
 
     pub fn address(*self) -> usize {
-        self.raw_addr.*
+        self.ptr.*.addr()
+    }
+
+    pub fn as_non_null(*self) -> &self.pointee() NonNull<T> {
+        self.ptr.*
+    }
+
+    pub fn as_shared_ref(*self) -> &self.pointee() SharedRef<T> {
+        SharedRef<T>.from_non_null(self.ptr.*)
     }
 
     pub fn layout(*self) -> Layout {
-        self.raw_layout.*
+        let layout? = Layout.of(T) else { builtin.control.runtime_abort(); }
+        layout
     }
 
     pub fn as_ptr(*self) -> &self.pointee() *T {
-        unsafe { builtin.mem.raw_ptr(T, self.raw_addr.*) }
+        unsafe { builtin.mem.raw_ptr(T, self.ptr.*.addr()) }
     }
 
-    pub fn with_ref(*self, f: %c fn(*T) -> R) -> &self.pointee() R where R, c: Type.vars.Closure {
-        let ptr = unsafe { builtin.mem.raw_ptr(T, self.raw_addr.*) }
+    pub fn with_ref(*self, lambda f: %c fn(*T) -> R) -> &self.pointee() R
+    where
+        R,
+        c: Type.vars.Closure,
+        requires nonescaping_args(f),
+    {
+        let ptr = unsafe { builtin.mem.raw_ptr(T, self.ptr.*.addr()) }
         f(ptr)
     }
 }
@@ -159,7 +214,100 @@ where
     quote alloc: lift *A,
 {
     pub fn get(*self) -> T {
-        unsafe { builtin.mem.raw_read(T, self.raw_addr.*) }
+        unsafe { self.ptr.*.read() }
+    }
+}
+
+impl Clone for Box<T> where T :- Clone {
+    spec fn clone_view(*self) -> MemoryView {
+        T.as(Clone).clone_view(self.as_ptr())
+    }
+
+    fn clone(*self) -> Self {
+        let cloned = T.as(Clone).clone(self.as_ptr());
+        Box<T>.new(cloned)
+    }
+}
+
+impl TryCloneInAlloc for Box<T, .A = A, .allocator = alloc>
+where
+    T :- TryCloneInAlloc,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    spec fn try_clone_alloc_view(*self) -> MemoryView {
+        T.as(TryCloneInAlloc).try_clone_alloc_view(self.as_ptr())
+    }
+
+    fn try_clone_in_alloc(*self) -> !AllocErr Self {
+        let cloned = T.as(TryCloneInAlloc).try_clone_in_alloc(self.as_ptr())!;
+        Self.try_new(cloned)
+    }
+}
+
+impl TryClone for Box<T, .A = A, .allocator = alloc>
+where
+    T :- TryCloneInAlloc,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    assoc Err: Type = AllocErr;
+
+    spec fn try_clone_view(*self) -> MemoryView {
+        T.as(TryCloneInAlloc).try_clone_alloc_view(self.as_ptr())
+    }
+
+    fn try_clone(*self) -> !AllocErr Self {
+        let cloned = T.as(TryCloneInAlloc).try_clone_in_alloc(self.as_ptr())!;
+        Self.try_new(cloned)
+    }
+}
+
+impl Default for Box<T> where T :- Default {
+    fn default() -> Self {
+        Box<T>.new(T.default())
+    }
+}
+
+impl Eq for Box<T, .A = A, .allocator = alloc>
+where
+    T :- Eq,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn eq(*self, other: *Self) -> bool {
+        self.as_ptr().as(Eq).eq(other.as_ptr())
+    }
+}
+
+impl Ord for Box<T, .A = A, .allocator = alloc>
+where
+    T :- Ord,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn cmp(*self, other: *Self) -> Order {
+        self.as_ptr().as(Ord).cmp(other.as_ptr())
+    }
+}
+
+impl Hash for Box<T, .A = A, .allocator = alloc>
+where
+    T :- Hash,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn hash(*self, state: *H)
+    where
+        H: Type,
+        requires H :- Hasher,
+    {
+        self.as_ptr().as(Hash).hash(state);
     }
 }
 
@@ -172,5 +320,17 @@ where
 {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
         self.as_ptr().as(Debug).write_debug(output)
+    }
+}
+
+impl Display for Box<T, .A = A, .allocator = alloc>
+where
+    T :- Display,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
+        self.as_ptr().as(Display).fmt(output, .format = format)
     }
 }

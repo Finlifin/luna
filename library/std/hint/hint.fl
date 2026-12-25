@@ -1,6 +1,5 @@
 use asm.x86.X86;
 use attrs.compilation.inline_never;
-use process.process.abort;
 
 {-
     Signal to the processor that the current thread is inside a busy-wait spin
@@ -16,10 +15,12 @@ pub fn spin_loop() -> void {
 
 {-
     Inform the compiler that this code path is unreachable.
-    Currently traps via `std.process.abort()` for safety.
+    Traps unconditionally via `builtin.control.runtime_abort()` with zero
+    `std.process` dependency.
 -}
 pub unsafe fn unreachable_unchecked() -> NoReturn {
-    abort()
+    assumes false;
+    builtin.control.runtime_abort()
 }
 
 {-

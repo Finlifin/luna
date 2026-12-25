@@ -1,83 +1,141 @@
 {-
-    Single-threaded reference-counted pointer `Rc<T, .A, .allocator>`.
+    8-byte single-threaded reference-counted pointer `Rc<T, .A, .allocator>`.
     Uses Flurry's runtime-dependent allocator paradigm (`DefaultAllocator`
-    carries zero storage overhead; custom allocators are tracked by identity).
+    carries zero storage overhead; custom allocators are tracked by identity)
+    and `OptionCase` via `NonNull<RcBox<T>>` so `Type.size_of(?Rc<T>) == 8usize`.
 -}
 use builtin.fmt.{ByteWriter, Debug, Display}
-use builtin.mem.{TypeMarker, drop as retire_value, make_type_marker}
+use builtin.mem.{NonNull, drop as retire_value}
 use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, RawBlock, deliver_alloc}
 use mem.layout.Layout;
+use mem.shared_ref.{SharedRef, UnwrapOutcome}
 
 {-
-    Read-only borrowed view into the payload of an `Rc<T>`.
-
-    Because Flurry `*T` permits mutation, `RcRef<T>` intentionally withholds
-    direct `*T` access in safe code and exposes only read-only value operations
-    (`get`, `clone_value`, `Eq`, `Debug`, `Display`). Escaping to a raw `*T`
-    requires `unsafe { view.as_ptr() }` with caller-verified aliasing discipline.
+    8-byte non-thread-safe (`!Send`, `!Sync`) read-only borrowed view into the
+    payload of an `Rc<T>`, backed directly by `SharedRef<T>`.
 -}
-pub struct RcRef where T {
-    raw_addr: usize,
-    marker: TypeMarker<T>,
+pub struct RcRef where T: Type {
+    inner: SharedRef<T>,
 }
 
-impl AsCell for RcRef<T> where T {
+impl AsCell for RcRef<T> where T: Type {
     spec fn as_cell(self) -> MemoryView {
-        ptr_from_addr<T>(self.raw_addr)
+        self.inner
     }
 }
 
-impl Clone for RcRef<T> where T {
+unsafe impl OptionCase for RcRef<T> where T: Type {
+    pure fn option_case_is_some(*self) -> bool {
+        SharedRef<T>.as(OptionCase).option_case_is_some(self.inner)
+    }
+
+    unsafe fn option_case_null() -> Self {
+        RcRef<T> { inner: SharedRef<T>.as(OptionCase).option_case_null() }
+    }
+}
+
+impl Clone for RcRef<T> where T: Type {
     spec fn clone_view(*self) -> MemoryView {
         self.*
     }
 
     fn clone(*self) -> Self {
-        RcRef<T> { raw_addr: self.raw_addr.*, marker: make_type_marker<T>() }
+        RcRef<T> { inner: self.inner.* }
     }
 }
 
-impl Copy for RcRef<T> where T {}
+impl Copy for RcRef<T> where T: Type {}
 
-impl RcRef<T> where T {
-    pub pure fn as_addr(self) -> usize = self.raw_addr;
+impl RcRef<T> where T: Type {
+    pub pure fn from_shared(shared: SharedRef<T>) -> &shared Self {
+        RcRef<T> { inner: shared }
+    }
+
+    pub pure fn from_non_null(ptr: NonNull<T>) -> &ptr Self {
+        RcRef<T> { inner: SharedRef<T>.from_non_null(ptr) }
+    }
+
+    pub fn from_ptr(ptr: *T) -> &ptr ?Self
+    where
+        outcomes empty_effect(),
+    {
+        let shared? = SharedRef<T>.from_ptr(ptr) else { return null; }
+        RcRef<T> { inner: shared }
+    }
+
+    pub unsafe fn from_ptr_unchecked(ptr: *T) -> &ptr Self
+    where
+        outcomes empty_effect(),
+    {
+        RcRef<T> { inner: SharedRef<T>.from_ptr_unchecked(ptr) }
+    }
+
+    pub pure fn as_shared(self) -> &self SharedRef<T> {
+        self.inner
+    }
+
+    pub pure fn as_non_null(self) -> &self NonNull<T> {
+        self.inner.as_non_null()
+    }
+
+    pub pure fn addr(self) -> usize {
+        self.inner.addr()
+    }
+
+    pub pure fn as_addr(self) -> usize {
+        self.inner.addr()
+    }
 
     pub unsafe fn as_ptr(self) -> &self *T {
-        builtin.mem.raw_ptr(T, self.raw_addr)
+        self.inner.as_ptr()
     }
-}
 
-impl RcRef<T> where T :- Copy {
-    pub fn get(self) -> T {
-        unsafe { builtin.mem.raw_ptr(T, self.raw_addr).* }
+    pub fn get(self) -> &self T
+    where
+        requires T :- Copy,
+    {
+        self.inner.get()
     }
-}
 
-impl RcRef<T> where T :- Clone {
-    pub fn clone_value(self) -> T {
-        T.as(Clone).clone(unsafe { builtin.mem.raw_ptr(T, self.raw_addr) })
+    pub fn clone_value(self) -> T
+    where
+        requires T :- Clone,
+    {
+        self.inner.clone_value()
     }
 }
 
 impl Eq for RcRef<T> where T :- Eq {
     fn eq(*self, other: *Self) -> bool {
-        let lhs = unsafe { builtin.mem.raw_ptr(T, self.raw_addr.*) }
-        let rhs = unsafe { builtin.mem.raw_ptr(T, other.raw_addr.*) }
-        lhs.as(Eq).eq(rhs)
+        self.inner.as(Eq).eq(other.inner)
+    }
+}
+
+impl Ord for RcRef<T> where T :- Ord {
+    fn cmp(*self, other: *Self) -> Order {
+        self.inner.as(Ord).cmp(other.inner)
+    }
+}
+
+impl Hash for RcRef<T> where T :- Hash {
+    fn hash(*self, state: *H)
+    where
+        H: Type,
+        requires H :- Hasher,
+    {
+        self.inner.as(Hash).hash(state);
     }
 }
 
 impl Debug for RcRef<T> where T :- Debug {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        let inner = unsafe { builtin.mem.raw_ptr(T, self.raw_addr.*) }
-        inner.as(Debug).write_debug(output)
+        self.inner.as(Debug).write_debug(output)
     }
 }
 
 impl Display for RcRef<T> where T :- Display {
     fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
-        let inner = unsafe { builtin.mem.raw_ptr(T, self.raw_addr.*) }
-        inner.as(Display).fmt(output, .format = format)
+        self.inner.as(Display).fmt(output, .format = format)
     }
 }
 
@@ -93,8 +151,23 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    raw_addr: usize,
-    raw_layout: Layout,
+    ptr: NonNull<RcBox<T>>,
+}
+
+unsafe impl OptionCase for Rc<T, .A = A, .allocator = alloc>
+where
+    T,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pure fn option_case_is_some(*self) -> bool {
+        NonNull<RcBox<T>>.as(OptionCase).option_case_is_some(self.ptr)
+    }
+
+    unsafe fn option_case_null() -> Self {
+        Rc<T, .A = A, .allocator = alloc> { ptr: NonNull<RcBox<T>>.as(OptionCase).option_case_null() }
+    }
 }
 
 impl Drop for Rc<T, .A = A, .allocator = alloc>
@@ -105,18 +178,16 @@ where
     quote alloc: lift *A,
 {
     fn drop(*self) {
-        let addr = self.raw_addr.*;
-        if addr == 0usize {
-            return;
-        }
-        let layout = self.raw_layout.*;
-        self.raw_addr.* = 0usize;
+        let addr = self.ptr.*.addr();
+        return while addr == 0usize;
+        self.ptr.* = unsafe { NonNull<RcBox<T>>.as(OptionCase).option_case_null() }
         let box_ptr = unsafe { builtin.mem.raw_ptr(RcBox<T>, addr) }
         let count = box_ptr.strong.*;
         if count <= 1usize {
             box_ptr.strong.* = 0usize;
             let inner = unsafe { builtin.mem.raw_read(RcBox<T>, addr) }
             retire_value(inner.value);
+            let layout? = Layout.of(RcBox<T>) else { builtin.control.runtime_abort(); }
             unsafe {
                 alloc.as(Allocator).deallocate(RawBlock.from_raw_parts(addr, layout));
             }
@@ -137,16 +208,14 @@ where
     where
         outcomes verification.read(self) and verification.read(.heap) and verification.write(.heap) and kill(self.pointee()) and system(),
     {
-        let addr = self.raw_addr.*;
+        let nn = self.ptr.*;
+        let addr = nn.addr();
         if addr != 0usize {
             let box_ptr = unsafe { builtin.mem.raw_ptr(RcBox<T>, addr) }
-            let next = builtin.mem.checked_add_usize(box_ptr.strong.*, 1usize) match {
-                v? => v,
-                null => builtin.control.runtime_abort(),
-            }
+            let next? = builtin.mem.checked_add_usize(box_ptr.strong.*, 1usize) else { builtin.control.runtime_abort(); }
             box_ptr.strong.* = next;
         }
-        Rc<T, .A = A, .allocator = alloc> { raw_addr: addr, raw_layout: self.raw_layout.* }
+        Rc<T, .A = A, .allocator = alloc> { ptr: nn }
     }
 }
 
@@ -158,16 +227,22 @@ where
     quote alloc: lift *A,
 {
     pub spec fn pointee(*self) -> MemoryView {
-        ptr_from_addr<RcBox<T>>(self.raw_addr.*)'refcell
+        ptr_from_addr<RcBox<T>>(self.ptr.*.addr())'refcell
     }
 
     pub fn try_new(value: T) -> !AllocErr Self {
         let layout? = Layout.of(RcBox<T>) else { return error AllocErr.InvalidLayout; }
         let block = alloc.allocate(layout)!;
-        unsafe {
-            builtin.mem.raw_write(block.address(), RcBox<T> { strong: 1usize, value: value });
+        let nn? = NonNull<RcBox<T>>.from_addr(block.address()) else {
+            unsafe {
+                alloc.deallocate(block);
+            }
+            return error AllocErr.OutOfMemory;
         }
-        Rc<T, .A = A, .allocator = alloc> { raw_addr: block.address(), raw_layout: block.layout() }
+        unsafe {
+            nn.write(RcBox<T> { strong: 1usize, value: value });
+        }
+        Rc<T, .A = A, .allocator = alloc> { ptr: nn }
     }
 
     pub fn new(value: T) -> !DecideAllocErr(alloc) Self {
@@ -175,11 +250,9 @@ where
     }
 
     pub fn strong_count(*self) -> usize {
-        let addr = self.raw_addr.*;
-        if addr == 0usize {
-            return 0usize;
-        }
-        let box_ptr = unsafe { builtin.mem.raw_ptr(RcBox<T>, addr) }
+        let addr = self.ptr.*.addr();
+        return 0usize while addr == 0usize;
+        let box_ptr = unsafe { self.ptr.*.as_ptr() }
         box_ptr.strong.*
     }
 
@@ -188,17 +261,27 @@ where
         allocation. Never exposes a writable `*T` in safe code.
     -}
     pub fn as_ref(*self) -> &self.pointee() RcRef<T> {
-        let box_ptr = unsafe { builtin.mem.raw_ptr(RcBox<T>, self.raw_addr.*) }
-        RcRef<T> { raw_addr: unsafe { builtin.mem.ptr_addr(box_ptr.value) }, marker: make_type_marker<T>() }
+        let box_ptr = unsafe { self.ptr.*.as_ptr() }
+        unsafe { RcRef<T>.from_ptr_unchecked(box_ptr.value) }
+    }
+
+    pub fn as_shared_ref(*self) -> &self.pointee() SharedRef<T> {
+        let box_ptr = unsafe { self.ptr.*.as_ptr() }
+        unsafe { SharedRef<T>.from_ptr_unchecked(box_ptr.value) }
     }
 
     {- Runs `f` with a safe read-only `RcRef<T>` view into the shared value. -}
-    pub fn with_view(*self, f: %c fn(RcRef<T>) -> R) -> &self.pointee() R where R, c: Type.vars.Closure {
+    pub fn with_view(*self, lambda f: %c fn(RcRef<T>) -> R) -> &self.pointee() R
+    where
+        R,
+        c: Type.vars.Closure,
+        requires nonescaping_args(f),
+    {
         f(Self.as_ref(self))
     }
 
     pub fn as_const_addr(*self) -> usize {
-        let box_ptr = unsafe { builtin.mem.raw_ptr(RcBox<T>, self.raw_addr.*) }
+        let box_ptr = unsafe { self.ptr.*.as_ptr() }
         unsafe { builtin.mem.ptr_addr(box_ptr.value) }
     }
 
@@ -208,14 +291,10 @@ where
         `Rc.clone` via `kill(self.pointee())`.
     -}
     pub fn get_mut(*self) -> &self.pointee() ?*T {
-        let addr = self.raw_addr.*;
-        if addr == 0usize {
-            return null;
-        }
-        let box_ptr = unsafe { builtin.mem.raw_ptr(RcBox<T>, addr) }
-        if box_ptr.strong.* != 1usize {
-            return null;
-        }
+        let addr = self.ptr.*.addr();
+        return null while addr == 0usize;
+        let box_ptr = unsafe { self.ptr.*.as_ptr() }
+        return null while box_ptr.strong.* != 1usize;
         box_ptr.value
     }
 
@@ -227,36 +306,49 @@ where
         ownership (`strong_count() == 1`) with no live views from sibling clones.
     -}
     pub unsafe fn as_ptr(*self) -> &self.pointee() *T {
-        let box_ptr = builtin.mem.raw_ptr(RcBox<T>, self.raw_addr.*);
+        let box_ptr = builtin.mem.raw_ptr(RcBox<T>, self.ptr.*.addr());
         box_ptr.value
     }
 
-    pub unsafe fn with_ref(*self, f: %c fn(*T) -> R) -> R where R, c: Type.vars.Closure {
-        let box_ptr = builtin.mem.raw_ptr(RcBox<T>, self.raw_addr.*);
+    pub unsafe fn with_ref(*self, lambda f: %c fn(*T) -> R) -> &self.pointee() R
+    where
+        R,
+        c: Type.vars.Closure,
+        requires nonescaping_args(f),
+    {
+        let box_ptr = builtin.mem.raw_ptr(RcBox<T>, self.ptr.*.addr());
         f(box_ptr.value)
     }
 
     pub fn ptr_eq(*self, other: *Self) -> bool {
-        self.raw_addr.* == other.raw_addr.*
+        self.ptr.*.addr() == other.ptr.*.addr()
     }
 
-    pub fn try_unwrap(self) -> !Self T {
+    pub fn try_unwrap(self) -> UnwrapOutcome<T, Self> {
         var this = self;
-        let addr = this.raw_addr;
-        if addr == 0usize {
-            return error this;
-        }
-        let box_ptr = unsafe { builtin.mem.raw_ptr(RcBox<T>, addr) }
-        if box_ptr.strong.* != 1usize {
-            return error this;
-        }
-        let layout = this.raw_layout;
-        this.raw_addr = 0usize;
+        let addr = this.ptr.addr();
+        return UnwrapOutcome<T, Self>.shared(this) while addr == 0usize;
+        let box_ptr = unsafe { this.ptr.as_ptr() }
+        return UnwrapOutcome<T, Self>.shared(this) while box_ptr.strong.* != 1usize;
+        this.ptr = unsafe { NonNull<RcBox<T>>.as(OptionCase).option_case_null() }
         let inner = unsafe { builtin.mem.raw_read(RcBox<T>, addr) }
+        let layout? = Layout.of(RcBox<T>) else { builtin.control.runtime_abort(); }
         unsafe {
             alloc.as(Allocator).deallocate(RawBlock.from_raw_parts(addr, layout));
         }
-        inner.value
+        UnwrapOutcome<T, Self>.unique(inner.value)
+    }
+
+    pub fn into_inner(self) -> ?T {
+        self.try_unwrap().ok_unique()
+    }
+
+    pub fn take_if_unique(*self) -> ?T
+    where
+        requires T :- Default,
+    {
+        let slot? = self.get_mut() else { return null; }
+        unsafe { builtin.mem.replace(slot, T.default()) }
     }
 }
 
@@ -268,7 +360,7 @@ where
     quote alloc: lift *A,
 {
     pub fn get(*self) -> T {
-        let box_ptr = unsafe { builtin.mem.raw_ptr(RcBox<T>, self.raw_addr.*) }
+        let box_ptr = unsafe { self.ptr.*.as_ptr() }
         box_ptr.value.*
     }
 }
@@ -281,8 +373,59 @@ where
     quote alloc: lift *A,
 {
     pub fn clone_inner(*self) -> T {
-        let box_ptr = unsafe { builtin.mem.raw_ptr(RcBox<T>, self.raw_addr.*) }
+        let box_ptr = unsafe { self.ptr.*.as_ptr() }
         T.as(Clone).clone(box_ptr.value)
+    }
+}
+
+impl Default for Rc<T> where T :- Default {
+    fn default() -> Self {
+        Rc<T>.new(T.default())
+    }
+}
+
+impl Eq for Rc<T, .A = A, .allocator = alloc>
+where
+    T :- Eq,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn eq(*self, other: *Self) -> bool {
+        let lhs = unsafe { self.as_ptr() }
+        let rhs = unsafe { other.as_ptr() }
+        lhs.as(Eq).eq(rhs)
+    }
+}
+
+impl Ord for Rc<T, .A = A, .allocator = alloc>
+where
+    T :- Ord,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn cmp(*self, other: *Self) -> Order {
+        let lhs = unsafe { self.as_ptr() }
+        let rhs = unsafe { other.as_ptr() }
+        lhs.as(Ord).cmp(rhs)
+    }
+}
+
+impl Hash for Rc<T, .A = A, .allocator = alloc>
+where
+    T :- Hash,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn hash(*self, state: *H)
+    where
+        H: Type,
+        requires H :- Hasher,
+    {
+        let inner = unsafe { self.as_ptr() }
+        inner.as(Hash).hash(state);
     }
 }
 
@@ -294,6 +437,20 @@ where
     quote alloc: lift *A,
 {
     fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        unsafe { self.as_ptr() }.as(Debug).write_debug(output)
+        let inner = unsafe { self.as_ptr() }
+        inner.as(Debug).write_debug(output)
+    }
+}
+
+impl Display for Rc<T, .A = A, .allocator = alloc>
+where
+    T :- Display,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
+        let inner = unsafe { self.as_ptr() }
+        inner.as(Display).fmt(output, .format = format)
     }
 }
