@@ -42,7 +42,43 @@ enum ViewRoot<T> {
 
 type ViewInputs = Vec<(ViewRoot<usize>, Projection)>;
 
-type ViewMemo = FxHashMap<DeclId, Option<ViewInputs>>;
+type ViewMemo = FxHashMap<(DeclId, SmallVec<[TermId; 2]>), Option<ViewInputs>>;
+
+struct SpecIrFrame<'a> {
+    body: BodyIrRef<'a>,
+    parent: Option<&'a SpecIrFrame<'a>>,
+    param_args: SmallVec<[ExprId; 4]>,
+    pat_param_slots: SmallVec<[(LocalIdx, u32); 4]>,
+}
+
+impl<'a> SpecIrFrame<'a> {
+    fn root(body: BodyIrRef<'a>) -> Self {
+        Self {
+            body,
+            parent: None,
+            param_args: SmallVec::new(),
+            pat_param_slots: SmallVec::new(),
+        }
+    }
+
+    fn with_pat_slots(&self, pat_param_slots: SmallVec<[(LocalIdx, u32); 4]>) -> Self {
+        Self {
+            body: self.body,
+            parent: self.parent,
+            param_args: self.param_args.clone(),
+            pat_param_slots,
+        }
+    }
+
+    fn child(&'a self, body: BodyIrRef<'a>, param_args: SmallVec<[ExprId; 4]>) -> Self {
+        Self {
+            body,
+            parent: Some(self),
+            param_args,
+            pat_param_slots: SmallVec::new(),
+        }
+    }
+}
 
 fn view_call_args(body: BodyIrRef<'_>, expr: ExprId) -> Vec<(usize, ExprId)> {
     match body.expr_view(expr) {
@@ -90,6 +126,7 @@ pub struct MemoryEffectOutput {
     pub non_delegated_clears_no_sync: bool,
     pub trait_effect_forbids_sync: bool,
     pub trait_effect_forbids_free: bool,
+    pub declared_outcomes_has_system: bool,
     pub may_abort_oom: bool,
     pub has_non_direct_effect: bool,
     pub has_dynamic_call: bool,
@@ -119,6 +156,7 @@ impl Default for MemoryEffectOutput {
             non_delegated_clears_no_sync: false,
             trait_effect_forbids_sync: false,
             trait_effect_forbids_free: false,
+            declared_outcomes_has_system: false,
             may_abort_oom: false,
             has_non_direct_effect: false,
             has_dynamic_call: false,
@@ -3855,6 +3893,130 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         });
     }
 
+    fn load_spec_callee_body(
+        &mut self,
+        body: BodyIrRef<'_>,
+        callee: ExprId,
+        active_stack: &[DeclId],
+    ) -> Option<(DeclId, std::sync::Arc<body_ir::BodyIr>)> {
+        if active_stack.len() >= 16 || callee.is_none() || callee.index() >= body.node_count() {
+            return None;
+        }
+        match body.expr_view(callee) {
+            ExprView::Function(d) => {
+                if active_stack.contains(&d) {
+                    return None;
+                }
+                let meta = self.pt.fcu.decls.meta(d)?;
+                if !meta.flags.contains(DeclFlags::IS_SPEC) {
+                    return None;
+                }
+                let arc = self.provider.body_for(self.pt, VerifyKey::Decl(d)).ok()??;
+                Some((d, arc))
+            }
+            ExprView::FunctionInstance {
+                declaration: d,
+                arguments,
+            } => {
+                if active_stack.contains(&d) {
+                    return None;
+                }
+                let meta = self.pt.fcu.decls.meta(d)?;
+                if !meta.flags.contains(DeclFlags::IS_SPEC) {
+                    return None;
+                }
+                let type_args: SmallVec<[TermId; 4]> = self
+                    .pt
+                    .fcu
+                    .pool
+                    .term_slice(arguments)
+                    .iter()
+                    .copied()
+                    .collect();
+                let all_ground = !type_args.is_empty()
+                    && type_args.iter().all(|&a| {
+                        crate::provider::term_is_ground_for_trait_dispatch(self.pt.fcu, a, 0)
+                    });
+                let arc = if all_ground {
+                    self.provider
+                        .specialized_spec_body(self.pt, d, &type_args)
+                        .or_else(|| {
+                            self.provider
+                                .body_for(self.pt, VerifyKey::Decl(d))
+                                .ok()
+                                .flatten()
+                        })?
+                } else {
+                    self.provider.body_for(self.pt, VerifyKey::Decl(d)).ok()??
+                };
+                Some((d, arc))
+            }
+            ExprView::TraitMethod { .. } => {
+                let d = self.resolve_spec_effect_callee(body, callee)?;
+                if active_stack.contains(&d) {
+                    return None;
+                }
+                let meta = self.pt.fcu.decls.meta(d)?;
+                if !meta.flags.contains(DeclFlags::IS_SPEC) {
+                    return None;
+                }
+                let arc = self.provider.body_for(self.pt, VerifyKey::Decl(d)).ok()??;
+                Some((d, arc))
+            }
+            _ => None,
+        }
+    }
+
+    fn resolve_frame_param_slot(
+        &self,
+        state: &TwoGraphState,
+        frame: &SpecIrFrame<'_>,
+        expr: ExprId,
+    ) -> Option<u32> {
+        if expr.is_none() || expr.index() >= frame.body.node_count() {
+            return None;
+        }
+        match frame.body.expr_view(expr) {
+            ExprView::Block { statements, result } if statements.is_empty() => {
+                self.resolve_frame_param_slot(state, frame, result)
+            }
+            ExprView::Return(v) => self.resolve_frame_param_slot(state, frame, v),
+            ExprView::Local(loc) => {
+                if let Some(&(_, slot)) =
+                    frame.pat_param_slots.iter().rev().find(|&&(l, _)| l == loc)
+                {
+                    return Some(slot);
+                }
+                if let Some(parent) = frame.parent {
+                    if let Some(&arg) = frame.param_args.get(loc.index()) {
+                        return self.resolve_frame_param_slot(state, parent, arg);
+                    }
+                    return None;
+                }
+                self.resolve_param_slot(state, expr)
+            }
+            ExprView::MemSpecUnary { operand, .. } => {
+                self.resolve_frame_param_slot(state, frame, operand)
+            }
+            ExprView::MemRefCellView { target, .. } => {
+                self.resolve_frame_param_slot(state, frame, target)
+            }
+            ExprView::Field { value, .. }
+            | ExprView::AnonField { value, .. }
+            | ExprView::PtrField { pointer: value, .. }
+            | ExprView::PtrAnonField { pointer: value, .. } => {
+                self.resolve_frame_param_slot(state, frame, value)
+            }
+            _ => {
+                if frame.parent.is_none() {
+                    self.resolve_param_slot(state, expr)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
     fn collect_allowed_outcome_branches(
         &mut self,
         state: &TwoGraphState,
@@ -3865,7 +4027,38 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         source: body_ir::SourceRange,
         out: &mut Vec<AllowedOutcomeBranch>,
     ) {
-        if expr.is_none() || expr.index() >= self.body.node_count() {
+        let root_frame = SpecIrFrame {
+            body: self.body,
+            parent: None,
+            param_args: SmallVec::new(),
+            pat_param_slots: param_bindings.clone(),
+        };
+        let mut active_stack = SmallVec::new();
+        self.collect_allowed_outcome_branches_frame(
+            state,
+            &root_frame,
+            expr,
+            guards,
+            label,
+            source,
+            &mut active_stack,
+            out,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_allowed_outcome_branches_frame(
+        &mut self,
+        state: &TwoGraphState,
+        frame: &SpecIrFrame<'_>,
+        expr: ExprId,
+        guards: &SmallVec<[(PathFact, bool); 4]>,
+        label: Option<String>,
+        source: body_ir::SourceRange,
+        active_stack: &mut SmallVec<[DeclId; 8]>,
+        out: &mut Vec<AllowedOutcomeBranch>,
+    ) {
+        if expr.is_none() || expr.index() >= frame.body.node_count() {
             out.push(AllowedOutcomeBranch {
                 guards: guards.clone(),
                 footprints: Vec::new(),
@@ -3876,27 +4069,157 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             });
             return;
         }
-        match self.body.expr_view(expr) {
+        match frame.body.expr_view(expr) {
             ExprView::Block { result, .. } => {
-                self.collect_allowed_outcome_branches(
+                self.collect_allowed_outcome_branches_frame(
                     state,
+                    frame,
                     result,
                     guards,
-                    param_bindings,
                     label,
                     source,
+                    active_stack,
                     out,
                 );
+            }
+            ExprView::Return(val) => {
+                self.collect_allowed_outcome_branches_frame(
+                    state,
+                    frame,
+                    val,
+                    guards,
+                    label,
+                    source,
+                    active_stack,
+                    out,
+                );
+            }
+            ExprView::MemEffectJoin(left, right) | ExprView::And(left, right) => {
+                let mut left_branches = Vec::new();
+                self.collect_allowed_outcome_branches_frame(
+                    state,
+                    frame,
+                    left,
+                    guards,
+                    label.clone(),
+                    source,
+                    active_stack,
+                    &mut left_branches,
+                );
+                let mut right_branches = Vec::new();
+                self.collect_allowed_outcome_branches_frame(
+                    state,
+                    frame,
+                    right,
+                    guards,
+                    label.clone(),
+                    source,
+                    active_stack,
+                    &mut right_branches,
+                );
+                let merge_into = |dst: &mut AllowedOutcomeBranch, src: &AllowedOutcomeBranch| {
+                    dst.footprints.extend(src.footprints.iter().cloned());
+                    for &dp in &src.drop_params {
+                        if !dst.drop_params.contains(&dp) {
+                            dst.drop_params.push(dp);
+                        }
+                    }
+                    for cp in &src.call_projections {
+                        if !dst.call_projections.contains(cp) {
+                            dst.call_projections.push(cp.clone());
+                        }
+                    }
+                };
+                if left_branches.len() == 1 && left_branches[0].guards == *guards {
+                    let lb = &left_branches[0];
+                    for rb in &mut right_branches {
+                        merge_into(rb, lb);
+                    }
+                    out.extend(right_branches);
+                } else if right_branches.len() == 1 && right_branches[0].guards == *guards {
+                    let rb = &right_branches[0];
+                    for lb in &mut left_branches {
+                        merge_into(lb, rb);
+                    }
+                    out.extend(left_branches);
+                } else {
+                    for lb in &left_branches {
+                        for rb in &right_branches {
+                            if path_facts_compatible(&lb.guards, &rb.guards) {
+                                let mut combined = lb.clone();
+                                for g in &rb.guards {
+                                    if !combined.guards.contains(g) {
+                                        combined.guards.push(*g);
+                                    }
+                                }
+                                merge_into(&mut combined, rb);
+                                out.push(combined);
+                            }
+                        }
+                    }
+                }
+            }
+            ExprView::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                let mut branch = AllowedOutcomeBranch {
+                    guards: guards.clone(),
+                    footprints: Vec::new(),
+                    drop_params: SmallVec::new(),
+                    call_projections: SmallVec::new(),
+                    label: label.clone(),
+                    source,
+                };
+                let mut sub = Vec::new();
+                if then_branch.is_some() {
+                    self.collect_allowed_outcome_branches_frame(
+                        state,
+                        frame,
+                        then_branch,
+                        guards,
+                        label.clone(),
+                        source,
+                        active_stack,
+                        &mut sub,
+                    );
+                }
+                if else_branch.is_some() {
+                    self.collect_allowed_outcome_branches_frame(
+                        state,
+                        frame,
+                        else_branch,
+                        guards,
+                        label,
+                        source,
+                        active_stack,
+                        &mut sub,
+                    );
+                }
+                for b in sub {
+                    branch.footprints.extend(b.footprints);
+                    for dp in b.drop_params {
+                        if !branch.drop_params.contains(&dp) {
+                            branch.drop_params.push(dp);
+                        }
+                    }
+                    for cp in b.call_projections {
+                        if !branch.call_projections.contains(&cp) {
+                            branch.call_projections.push(cp);
+                        }
+                    }
+                }
+                out.push(branch);
             }
             ExprView::Match {
                 value, arms_raw, ..
             } => {
-                let scrut_param =
-                    self.resolve_param_slot_with_bindings(state, value, param_bindings);
+                let scrut_param = self.resolve_frame_param_slot(state, frame, value);
                 for arm in ExprView::match_arms(arms_raw) {
                     let mut arm_guards = guards.clone();
                     if let (Some(sp), Some(tag)) =
-                        (scrut_param, pattern_branch_tag(self.body, arm.pattern))
+                        (scrut_param, pattern_branch_tag(frame.body, arm.pattern))
                     {
                         if let Some(slot) = arm_guards
                             .iter_mut()
@@ -3907,21 +4230,150 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             arm_guards.push((PathFact::MatchBranch(sp, tag), true));
                         }
                     }
-                    let saved_len = param_bindings.len();
+                    let mut arm_pats = frame.pat_param_slots.clone();
                     if let Some(sp) = scrut_param {
-                        collect_pat_param_bindings(self.body, arm.pattern, sp, param_bindings);
+                        collect_pat_param_bindings(frame.body, arm.pattern, sp, &mut arm_pats);
                     }
-                    self.collect_allowed_outcome_branches(
+                    let arm_frame = frame.with_pat_slots(arm_pats);
+                    self.collect_allowed_outcome_branches_frame(
                         state,
+                        &arm_frame,
                         arm.body,
                         &arm_guards,
-                        param_bindings,
                         label.clone(),
                         source,
+                        active_stack,
                         out,
                     );
-                    param_bindings.truncate(saved_len);
                 }
+            }
+            ExprView::Call {
+                callee, arguments, ..
+            } if frame.body.ty(expr).core == TermId::MEMORY_EFFECT => {
+                let args: SmallVec<[ExprId; 4]> = arguments.iter().map(|a| a.value).collect();
+                let is_primitive = extract_direct_callee_decl(frame.body, callee)
+                    .and_then(|d| self.pt.fcu.decls.meta(d))
+                    .is_some_and(|m| {
+                        matches!(
+                            self.pt.fcu.pool.sym_str(m.name),
+                            "read"
+                                | "mem_read_eff"
+                                | "write"
+                                | "mem_write_eff"
+                                | "modify"
+                                | "mem_modify_eff"
+                                | "kill"
+                                | "mem_kill_eff"
+                                | "connect"
+                                | "mem_connect"
+                                | "mem_connect_eff"
+                                | "system"
+                                | "mem_system_eff"
+                                | "empty_effect"
+                                | "mem_empty_eff"
+                                | "alloc"
+                                | "mem_alloc_eff"
+                        )
+                    });
+                if !is_primitive
+                    && let Some((target_decl, spec_arc)) =
+                        self.load_spec_callee_body(frame.body, callee, active_stack)
+                {
+                    active_stack.push(target_decl);
+                    let child = frame.child(spec_arc.as_ref().as_ref(), args);
+                    self.collect_allowed_outcome_branches_frame(
+                        state,
+                        &child,
+                        spec_arc.root,
+                        guards,
+                        label,
+                        source,
+                        active_stack,
+                        out,
+                    );
+                    active_stack.pop();
+                    return;
+                }
+                let mut branch = AllowedOutcomeBranch {
+                    guards: guards.clone(),
+                    footprints: Vec::new(),
+                    drop_params: SmallVec::new(),
+                    call_projections: SmallVec::new(),
+                    label,
+                    source,
+                };
+                self.collect_allowed_outcomes_into_branch_frame(
+                    state,
+                    frame,
+                    expr,
+                    active_stack,
+                    &mut branch,
+                );
+                out.push(branch);
+            }
+            ExprView::CallSimple { callee, arguments }
+                if frame.body.ty(expr).core == TermId::MEMORY_EFFECT =>
+            {
+                let args: SmallVec<[ExprId; 4]> = arguments.iter().collect();
+                let is_primitive = extract_direct_callee_decl(frame.body, callee)
+                    .and_then(|d| self.pt.fcu.decls.meta(d))
+                    .is_some_and(|m| {
+                        matches!(
+                            self.pt.fcu.pool.sym_str(m.name),
+                            "read"
+                                | "mem_read_eff"
+                                | "write"
+                                | "mem_write_eff"
+                                | "modify"
+                                | "mem_modify_eff"
+                                | "kill"
+                                | "mem_kill_eff"
+                                | "connect"
+                                | "mem_connect"
+                                | "mem_connect_eff"
+                                | "system"
+                                | "mem_system_eff"
+                                | "empty_effect"
+                                | "mem_empty_eff"
+                                | "alloc"
+                                | "mem_alloc_eff"
+                        )
+                    });
+                if !is_primitive
+                    && let Some((target_decl, spec_arc)) =
+                        self.load_spec_callee_body(frame.body, callee, active_stack)
+                {
+                    active_stack.push(target_decl);
+                    let child = frame.child(spec_arc.as_ref().as_ref(), args);
+                    self.collect_allowed_outcome_branches_frame(
+                        state,
+                        &child,
+                        spec_arc.root,
+                        guards,
+                        label,
+                        source,
+                        active_stack,
+                        out,
+                    );
+                    active_stack.pop();
+                    return;
+                }
+                let mut branch = AllowedOutcomeBranch {
+                    guards: guards.clone(),
+                    footprints: Vec::new(),
+                    drop_params: SmallVec::new(),
+                    call_projections: SmallVec::new(),
+                    label,
+                    source,
+                };
+                self.collect_allowed_outcomes_into_branch_frame(
+                    state,
+                    frame,
+                    expr,
+                    active_stack,
+                    &mut branch,
+                );
+                out.push(branch);
             }
             _ => {
                 let mut branch = AllowedOutcomeBranch {
@@ -3932,53 +4384,69 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     label,
                     source,
                 };
-                self.collect_allowed_outcomes_into_branch(state, expr, param_bindings, &mut branch);
+                self.collect_allowed_outcomes_into_branch_frame(
+                    state,
+                    frame,
+                    expr,
+                    active_stack,
+                    &mut branch,
+                );
                 out.push(branch);
             }
         }
     }
 
-    fn resolve_param_slot_with_bindings(
-        &self,
-        state: &TwoGraphState,
-        expr: ExprId,
-        param_bindings: &[(LocalIdx, u32)],
-    ) -> Option<u32> {
-        if expr.is_none() || expr.index() >= self.body.node_count() {
-            return None;
-        }
-        if let ExprView::Local(loc) = self.body.expr_view(expr)
-            && let Some(&(_, slot)) = param_bindings.iter().rev().find(|&&(l, _)| l == loc)
-        {
-            return Some(slot);
-        }
-        self.resolve_param_slot(state, expr)
-    }
-
-    fn collect_allowed_outcomes_into_branch(
+    fn collect_allowed_outcomes_into_branch_frame(
         &mut self,
         state: &TwoGraphState,
+        frame: &SpecIrFrame<'_>,
         expr: ExprId,
-        param_bindings: &[(LocalIdx, u32)],
+        active_stack: &mut SmallVec<[DeclId; 8]>,
         branch: &mut AllowedOutcomeBranch,
     ) {
-        if expr.is_none() || expr.index() >= self.body.node_count() {
+        if expr.is_none() || expr.index() >= frame.body.node_count() {
             return;
         }
-        match self.body.expr_view(expr) {
+        match frame.body.expr_view(expr) {
             ExprView::MemEffectJoin(left, right) | ExprView::And(left, right) => {
-                self.collect_allowed_outcomes_into_branch(state, left, param_bindings, branch);
-                self.collect_allowed_outcomes_into_branch(state, right, param_bindings, branch);
+                self.collect_allowed_outcomes_into_branch_frame(
+                    state,
+                    frame,
+                    left,
+                    active_stack,
+                    branch,
+                );
+                self.collect_allowed_outcomes_into_branch_frame(
+                    state,
+                    frame,
+                    right,
+                    active_stack,
+                    branch,
+                );
             }
             ExprView::Block { result, .. } => {
-                self.collect_allowed_outcomes_into_branch(state, result, param_bindings, branch);
+                self.collect_allowed_outcomes_into_branch_frame(
+                    state,
+                    frame,
+                    result,
+                    active_stack,
+                    branch,
+                );
+            }
+            ExprView::Return(val) => {
+                self.collect_allowed_outcomes_into_branch_frame(
+                    state,
+                    frame,
+                    val,
+                    active_stack,
+                    branch,
+                );
             }
             ExprView::MemSpecUnary {
                 op: MemSpecUnaryOp::DropOutcomes,
                 operand,
             } => {
-                if let Some(slot) =
-                    self.resolve_param_slot_with_bindings(state, operand, param_bindings)
+                if let Some(slot) = self.resolve_frame_param_slot(state, frame, operand)
                     && !branch.drop_params.contains(&slot)
                 {
                     branch.drop_params.push(slot);
@@ -3989,7 +4457,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 operand,
             } => {
                 let (callee, args): (ExprId, SmallVec<[ExprId; 4]>) =
-                    match self.body.expr_view(operand) {
+                    match frame.body.expr_view(operand) {
                         ExprView::CallSimple { callee, arguments } => {
                             (callee, arguments.iter().collect())
                         }
@@ -3998,13 +4466,11 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         } => (callee, arguments.iter().map(|a| a.value).collect()),
                         _ => return,
                     };
-                if let Some(fn_slot) =
-                    self.resolve_param_slot_with_bindings(state, callee, param_bindings)
-                {
+                if let Some(fn_slot) = self.resolve_frame_param_slot(state, frame, callee) {
                     let mut arg_slots = SmallVec::new();
                     for a in args {
                         arg_slots.push(
-                            self.resolve_param_slot_with_bindings(state, a, param_bindings)
+                            self.resolve_frame_param_slot(state, frame, a)
                                 .unwrap_or(u32::MAX),
                         );
                     }
@@ -4012,13 +4478,19 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 }
             }
             _ => {
-                self.collect_allowed_outcomes(state, expr, &mut branch.footprints);
+                self.collect_frame_outcomes(
+                    state,
+                    frame,
+                    expr,
+                    active_stack,
+                    &mut branch.footprints,
+                );
             }
         }
     }
 
     fn collect_call_projection_branches(
-        &self,
+        &mut self,
         state: &TwoGraphState,
         expr: ExprId,
         guards: &SmallVec<[(PathFact, bool); 4]>,
@@ -4028,23 +4500,130 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             SmallVec<[(u32, SmallVec<[u32; 4]>); 2]>,
         )>,
     ) {
-        if expr.is_none() || expr.index() >= self.body.node_count() {
+        let root_frame = SpecIrFrame {
+            body: self.body,
+            parent: None,
+            param_args: SmallVec::new(),
+            pat_param_slots: param_bindings.clone(),
+        };
+        let mut active_stack = SmallVec::new();
+        self.collect_call_projection_branches_frame(
+            state,
+            &root_frame,
+            expr,
+            guards,
+            &mut active_stack,
+            out,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_call_projection_branches_frame(
+        &mut self,
+        state: &TwoGraphState,
+        frame: &SpecIrFrame<'_>,
+        expr: ExprId,
+        guards: &SmallVec<[(PathFact, bool); 4]>,
+        active_stack: &mut SmallVec<[DeclId; 8]>,
+        out: &mut Vec<(
+            SmallVec<[(PathFact, bool); 4]>,
+            SmallVec<[(u32, SmallVec<[u32; 4]>); 2]>,
+        )>,
+    ) {
+        if expr.is_none() || expr.index() >= frame.body.node_count() {
             out.push((guards.clone(), SmallVec::new()));
             return;
         }
-        match self.body.expr_view(expr) {
+        match frame.body.expr_view(expr) {
             ExprView::Block { result, .. } => {
-                self.collect_call_projection_branches(state, result, guards, param_bindings, out);
+                self.collect_call_projection_branches_frame(
+                    state,
+                    frame,
+                    result,
+                    guards,
+                    active_stack,
+                    out,
+                );
+            }
+            ExprView::Return(val) => {
+                self.collect_call_projection_branches_frame(
+                    state,
+                    frame,
+                    val,
+                    guards,
+                    active_stack,
+                    out,
+                );
+            }
+            ExprView::MemEffectJoin(left, right) | ExprView::And(left, right) => {
+                let mut left_b = Vec::new();
+                self.collect_call_projection_branches_frame(
+                    state,
+                    frame,
+                    left,
+                    guards,
+                    active_stack,
+                    &mut left_b,
+                );
+                let mut right_b = Vec::new();
+                self.collect_call_projection_branches_frame(
+                    state,
+                    frame,
+                    right,
+                    guards,
+                    active_stack,
+                    &mut right_b,
+                );
+                if left_b.len() == 1 && left_b[0].0 == *guards {
+                    let lc = &left_b[0].1;
+                    for (_, rc) in &mut right_b {
+                        for c in lc {
+                            if !rc.contains(c) {
+                                rc.push(c.clone());
+                            }
+                        }
+                    }
+                    out.extend(right_b);
+                } else if right_b.len() == 1 && right_b[0].0 == *guards {
+                    let rc = &right_b[0].1;
+                    for (_, lc) in &mut left_b {
+                        for c in rc {
+                            if !lc.contains(c) {
+                                lc.push(c.clone());
+                            }
+                        }
+                    }
+                    out.extend(left_b);
+                } else {
+                    for (lg, lc) in &left_b {
+                        for (rg, rc) in &right_b {
+                            if path_facts_compatible(lg, rg) {
+                                let mut cg = lg.clone();
+                                for g in rg {
+                                    if !cg.contains(g) {
+                                        cg.push(*g);
+                                    }
+                                }
+                                let mut cc = lc.clone();
+                                for c in rc {
+                                    if !cc.contains(c) {
+                                        cc.push(c.clone());
+                                    }
+                                }
+                                out.push((cg, cc));
+                            }
+                        }
+                    }
+                }
             }
             ExprView::Match {
                 value, arms_raw, ..
             } => {
-                let scrut_param =
-                    self.resolve_param_slot_with_bindings(state, value, param_bindings);
+                let scrut_param = self.resolve_frame_param_slot(state, frame, value);
                 for arm in ExprView::match_arms(arms_raw) {
                     let mut arm_guards = guards.clone();
                     if let (Some(sp), Some(tag)) =
-                        (scrut_param, pattern_branch_tag(self.body, arm.pattern))
+                        (scrut_param, pattern_branch_tag(frame.body, arm.pattern))
                     {
                         if let Some(slot) = arm_guards
                             .iter_mut()
@@ -4055,52 +4634,121 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             arm_guards.push((PathFact::MatchBranch(sp, tag), true));
                         }
                     }
-                    let saved_len = param_bindings.len();
+                    let mut arm_pats = frame.pat_param_slots.clone();
                     if let Some(sp) = scrut_param {
-                        collect_pat_param_bindings(self.body, arm.pattern, sp, param_bindings);
+                        collect_pat_param_bindings(frame.body, arm.pattern, sp, &mut arm_pats);
                     }
-                    self.collect_call_projection_branches(
+                    let arm_frame = frame.with_pat_slots(arm_pats);
+                    self.collect_call_projection_branches_frame(
                         state,
+                        &arm_frame,
                         arm.body,
                         &arm_guards,
-                        param_bindings,
+                        active_stack,
                         out,
                     );
-                    param_bindings.truncate(saved_len);
                 }
+            }
+            ExprView::Call {
+                callee, arguments, ..
+            } if frame.body.ty(expr).core == TermId::MEMORY_EFFECT => {
+                let args: SmallVec<[ExprId; 4]> = arguments.iter().map(|a| a.value).collect();
+                if let Some((target_decl, spec_arc)) =
+                    self.load_spec_callee_body(frame.body, callee, active_stack)
+                {
+                    active_stack.push(target_decl);
+                    let child = frame.child(spec_arc.as_ref().as_ref(), args);
+                    self.collect_call_projection_branches_frame(
+                        state,
+                        &child,
+                        spec_arc.root,
+                        guards,
+                        active_stack,
+                        out,
+                    );
+                    active_stack.pop();
+                    return;
+                }
+                out.push((guards.clone(), SmallVec::new()));
+            }
+            ExprView::CallSimple { callee, arguments }
+                if frame.body.ty(expr).core == TermId::MEMORY_EFFECT =>
+            {
+                let args: SmallVec<[ExprId; 4]> = arguments.iter().collect();
+                if let Some((target_decl, spec_arc)) =
+                    self.load_spec_callee_body(frame.body, callee, active_stack)
+                {
+                    active_stack.push(target_decl);
+                    let child = frame.child(spec_arc.as_ref().as_ref(), args);
+                    self.collect_call_projection_branches_frame(
+                        state,
+                        &child,
+                        spec_arc.root,
+                        guards,
+                        active_stack,
+                        out,
+                    );
+                    active_stack.pop();
+                    return;
+                }
+                out.push((guards.clone(), SmallVec::new()));
             }
             _ => {
                 let mut calls = SmallVec::new();
-                self.collect_branch_calls_only(state, expr, param_bindings, &mut calls);
+                self.collect_branch_calls_only_frame(state, frame, expr, active_stack, &mut calls);
                 out.push((guards.clone(), calls));
             }
         }
     }
 
-    fn collect_branch_calls_only(
-        &self,
+    fn collect_branch_calls_only_frame(
+        &mut self,
         state: &TwoGraphState,
+        frame: &SpecIrFrame<'_>,
         expr: ExprId,
-        param_bindings: &[(LocalIdx, u32)],
+        active_stack: &mut SmallVec<[DeclId; 8]>,
         calls: &mut SmallVec<[(u32, SmallVec<[u32; 4]>); 2]>,
     ) {
-        if expr.is_none() || expr.index() >= self.body.node_count() {
+        if expr.is_none() || expr.index() >= frame.body.node_count() {
             return;
         }
-        match self.body.expr_view(expr) {
+        match frame.body.expr_view(expr) {
             ExprView::MemEffectJoin(left, right) | ExprView::And(left, right) => {
-                self.collect_branch_calls_only(state, left, param_bindings, calls);
-                self.collect_branch_calls_only(state, right, param_bindings, calls);
+                self.collect_branch_calls_only_frame(state, frame, left, active_stack, calls);
+                self.collect_branch_calls_only_frame(state, frame, right, active_stack, calls);
             }
             ExprView::Block { result, .. } => {
-                self.collect_branch_calls_only(state, result, param_bindings, calls);
+                self.collect_branch_calls_only_frame(state, frame, result, active_stack, calls);
+            }
+            ExprView::Return(val) => {
+                self.collect_branch_calls_only_frame(state, frame, val, active_stack, calls);
+            }
+            ExprView::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                self.collect_branch_calls_only_frame(
+                    state,
+                    frame,
+                    then_branch,
+                    active_stack,
+                    calls,
+                );
+                self.collect_branch_calls_only_frame(
+                    state,
+                    frame,
+                    else_branch,
+                    active_stack,
+                    calls,
+                );
             }
             ExprView::MemSpecUnary {
                 op: MemSpecUnaryOp::CallOutcomes,
                 operand,
             } => {
                 let (callee, args): (ExprId, SmallVec<[ExprId; 4]>) =
-                    match self.body.expr_view(operand) {
+                    match frame.body.expr_view(operand) {
                         ExprView::CallSimple { callee, arguments } => {
                             (callee, arguments.iter().collect())
                         }
@@ -4109,13 +4757,11 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         } => (callee, arguments.iter().map(|a| a.value).collect()),
                         _ => return,
                     };
-                if let Some(fn_slot) =
-                    self.resolve_param_slot_with_bindings(state, callee, param_bindings)
-                {
+                if let Some(fn_slot) = self.resolve_frame_param_slot(state, frame, callee) {
                     let mut arg_slots = SmallVec::new();
                     for a in args {
                         arg_slots.push(
-                            self.resolve_param_slot_with_bindings(state, a, param_bindings)
+                            self.resolve_frame_param_slot(state, frame, a)
                                 .unwrap_or(u32::MAX),
                         );
                     }
@@ -10430,7 +11076,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
     #[allow(clippy::too_many_arguments)]
     // Compare the callable and each formal in order. Never treat an
     // unrepresentable argument (including the sentinel) as a wildcard.
-    fn projected_invocation(&self, state: &TwoGraphState, callee: ExprId, args: &[ExprId]) -> bool {
+    fn projected_invocation(
+        &mut self,
+        state: &TwoGraphState,
+        callee: ExprId,
+        args: &[ExprId],
+    ) -> bool {
         let Some(sig) = self.pt.fcu.decls.sigs.get(self.body.header.decl.0) else {
             return false;
         };
@@ -10438,19 +11089,21 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             return false;
         };
         let words = self.pt.fcu.pool.extra_slice(sig.result_guarantees);
+        let body = self.body;
+        let fcu = self.pt.fcu;
         let matches_args = |formals: &[u32]| -> bool {
             formals.len() == args.len()
                 && args.iter().zip(formals).all(|(&expr, &expected)| {
                     if expected == u32::MAX || expr.is_none() {
                         return false;
                     }
-                    let ExprView::Local(local) = self.body.expr_view(expr) else {
+                    let ExprView::Local(local) = body.expr_view(expr) else {
                         return false;
                     };
-                    if local.0 < self.body.header.param_count as u32 {
+                    if local.0 < body.header.param_count as u32 {
                         return local.0 == expected;
                     }
-                    state.local_deps.get(local.index()).is_some_and(|deps| {
+                    let deps_match = state.local_deps.get(local.index()).is_some_and(|deps| {
                         !deps.is_empty()
                             && deps.iter().all(|d| {
                                 matches!(
@@ -10458,7 +11111,28 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                     Some(ResourceOrigin::Param(p)) if p == expected
                                 )
                             })
-                    })
+                    });
+                    if deps_match {
+                        return true;
+                    }
+                    // A primitive scalar pattern binding (e.g. `value: i32` from `opt: ?i32`)
+                    // carries no pointer provenance; if both the local and the expected formal
+                    // parameter hold no pointers/views, matching the branch's call projection
+                    // is sound.
+                    let local_ty = body
+                        .locals
+                        .get(local.index())
+                        .map_or(TermId::ANY_TYPE, |l| l.ty.core);
+                    let param_ty = body
+                        .locals
+                        .get(expected as usize)
+                        .map_or(TermId::ANY_TYPE, |l| l.ty.core);
+                    state
+                        .local_deps
+                        .get(local.index())
+                        .is_none_or(|d| d.is_empty())
+                        && !type_can_hold_pointer_or_view(fcu, local_ty, 0, &[])
+                        && !type_can_hold_pointer_or_view(fcu, param_ty, 0, &[])
                 })
         };
         let sig_match = SignatureGuarantee::decode(words).any(|g| {
@@ -15360,50 +16034,162 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         }
     }
 
-    fn scan_separation_assumption(&mut self, state: &TwoGraphState, expr: ExprId) {
-        if expr.is_none() || expr.index() >= self.body.node_count() {
+    fn collect_frame_separated_slots(
+        &mut self,
+        state: &TwoGraphState,
+        frame: &SpecIrFrame<'_>,
+        expr: ExprId,
+        active_stack: &mut SmallVec<[DeclId; 8]>,
+        out: &mut SmallVec<[(u32, bool); 4]>,
+    ) {
+        if expr.is_none() || expr.index() >= frame.body.node_count() {
             return;
         }
-        match self.body.expr_view(expr) {
-            ExprView::Predicate { condition, .. } => {
-                self.scan_separation_assumption(state, condition);
+        match frame.body.expr_view(expr) {
+            ExprView::Block { result, .. } => {
+                self.collect_frame_separated_slots(state, frame, result, active_stack, out);
+                return;
             }
-            ExprView::And(l, r) => {
-                self.scan_separation_assumption(state, l);
-                self.scan_separation_assumption(state, r);
+            ExprView::Return(v) => {
+                self.collect_frame_separated_slots(state, frame, v, active_stack, out);
+                return;
             }
-            ExprView::MemSeparated(l, r) => {
-                if let (Some(a), Some(b)) = (
-                    self.resolve_param_slot(state, l),
-                    self.resolve_param_slot(state, r),
-                ) {
-                    if self.is_carried_view_expr(l)
-                        && let Some(flag) = self.param_carried_separated.get_mut(a as usize)
-                    {
-                        *flag = true;
+            ExprView::MemViewUnion(items) | ExprView::Tuple(items) => {
+                for it in items.iter() {
+                    self.collect_frame_separated_slots(state, frame, it, active_stack, out);
+                }
+                return;
+            }
+            ExprView::CallSimple { callee, .. } | ExprView::Call { callee, .. } => {
+                let args: SmallVec<[ExprId; 4]> = view_call_args(frame.body, expr)
+                    .into_iter()
+                    .map(|(_, a)| a)
+                    .collect();
+                if let Some(decl) = extract_direct_callee_decl(frame.body, callee) {
+                    if Some(decl) == self.pt.fcu.protocols.empty_view {
+                        return;
                     }
-                    if self.is_carried_view_expr(r)
-                        && let Some(flag) = self.param_carried_separated.get_mut(b as usize)
-                    {
-                        *flag = true;
-                    }
-                    self.view_rel
-                        .add_separated(ViewTerm::param(a), ViewTerm::param(b));
-                    if let Some(pair) = SeparatedPair::canonical(a as u16, b as u16) {
-                        self.assumed_separated.insert(pair);
-                        if !self.output.separated_pairs.contains(&pair) {
-                            self.output.separated_pairs.push(pair);
+                    if Some(decl) == self.pt.fcu.protocols.union_view {
+                        for &a in &args {
+                            self.collect_frame_separated_slots(state, frame, a, active_stack, out);
                         }
+                        return;
+                    }
+                    if Some(decl) == self.pt.fcu.protocols.carried_view {
+                        if let Some(&arg0) = args.first() {
+                            let start = out.len();
+                            self.collect_frame_separated_slots(
+                                state,
+                                frame,
+                                arg0,
+                                active_stack,
+                                out,
+                            );
+                            for entry in &mut out[start..] {
+                                entry.1 = true;
+                            }
+                        }
+                        return;
+                    }
+                }
+                if frame.body.ty(expr).core == TermId::MEMORY_VIEW
+                    && let Some((target_decl, spec_arc)) =
+                        self.load_spec_callee_body(frame.body, callee, active_stack)
+                {
+                    active_stack.push(target_decl);
+                    let child = frame.child(spec_arc.as_ref().as_ref(), args);
+                    self.collect_frame_separated_slots(
+                        state,
+                        &child,
+                        spec_arc.root,
+                        active_stack,
+                        out,
+                    );
+                    active_stack.pop();
+                    return;
+                }
+            }
+            _ => {}
+        }
+        if let Some(slot) = self.resolve_frame_param_slot(state, frame, expr) {
+            let is_carried = frame.parent.is_none() && self.is_carried_view_expr(expr);
+            let entry = (slot, is_carried);
+            if !out.contains(&entry) {
+                out.push(entry);
+            }
+        }
+    }
+
+    fn record_separated_slots(&mut self, lhs: &[(u32, bool)], rhs: &[(u32, bool)]) {
+        for &(a, a_carried) in lhs {
+            for &(b, b_carried) in rhs {
+                if a == b {
+                    continue;
+                }
+                if a_carried && let Some(flag) = self.param_carried_separated.get_mut(a as usize) {
+                    *flag = true;
+                }
+                if b_carried && let Some(flag) = self.param_carried_separated.get_mut(b as usize) {
+                    *flag = true;
+                }
+                self.view_rel
+                    .add_separated(ViewTerm::param(a), ViewTerm::param(b));
+                if let Some(pair) = SeparatedPair::canonical(a as u16, b as u16) {
+                    self.assumed_separated.insert(pair);
+                    if !self.output.separated_pairs.contains(&pair) {
+                        self.output.separated_pairs.push(pair);
                     }
                 }
             }
+        }
+    }
+
+    fn scan_separation_assumption(&mut self, state: &TwoGraphState, expr: ExprId) {
+        let root_frame = SpecIrFrame::root(self.body);
+        let mut active_stack = SmallVec::new();
+        self.scan_separation_assumption_frame(state, &root_frame, expr, &mut active_stack);
+    }
+
+    fn scan_separation_assumption_frame(
+        &mut self,
+        state: &TwoGraphState,
+        frame: &SpecIrFrame<'_>,
+        expr: ExprId,
+        active_stack: &mut SmallVec<[DeclId; 8]>,
+    ) {
+        if expr.is_none() || expr.index() >= frame.body.node_count() {
+            return;
+        }
+        match frame.body.expr_view(expr) {
+            ExprView::Predicate { condition, .. } => {
+                self.scan_separation_assumption_frame(state, frame, condition, active_stack);
+            }
+            ExprView::Block { result, .. } => {
+                self.scan_separation_assumption_frame(state, frame, result, active_stack);
+            }
+            ExprView::Return(v) => {
+                self.scan_separation_assumption_frame(state, frame, v, active_stack);
+            }
+            ExprView::And(l, r) => {
+                self.scan_separation_assumption_frame(state, frame, l, active_stack);
+                self.scan_separation_assumption_frame(state, frame, r, active_stack);
+            }
+            ExprView::MemSeparated(l, r) => {
+                let mut lhs = SmallVec::new();
+                let mut rhs = SmallVec::new();
+                self.collect_frame_separated_slots(state, frame, l, active_stack, &mut lhs);
+                self.collect_frame_separated_slots(state, frame, r, active_stack, &mut rhs);
+                self.record_separated_slots(&lhs, &rhs);
+            }
             ExprView::MemSubView(l, r) => {
-                if let Some(a) = self.resolve_param_slot(state, l) {
-                    if let Some(b) = self.resolve_param_slot(state, r) {
+                let mut lhs = SmallVec::new();
+                self.collect_frame_separated_slots(state, frame, l, active_stack, &mut lhs);
+                for (a, _) in lhs {
+                    if let Some(b) = self.resolve_frame_param_slot(state, frame, r) {
                         self.view_rel
                             .add_sub_view(ViewTerm::param(a), ViewTerm::param(b));
                         self.reach_facts.subset.insert((a, b));
-                    } else if let ExprView::MemoryViewRoot(root) = self.body.expr_view(r) {
+                    } else if let ExprView::MemoryViewRoot(root) = frame.body.expr_view(r) {
                         self.view_rel
                             .add_sub_view(ViewTerm::param(a), ViewTerm::Root(root));
                         if ViewRelationSolver::root_sub_view(root, MemoryRootKind::Immortal) {
@@ -15413,69 +16199,76 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 }
             }
             ExprView::CallSimple { callee, arguments } => {
-                if let Some(callee_decl) = extract_direct_callee_decl(self.body, callee) {
-                    let callee_name = self
-                        .pt
-                        .fcu
-                        .decls
-                        .meta(callee_decl)
-                        .map(|m| self.pt.fcu.pool.sym_str(m.name));
-                    let args: SmallVec<[ExprId; 2]> = arguments.iter().collect();
-                    if callee_name == Some("separated") && args.len() == 2 {
-                        if let (Some(a), Some(b)) = (
-                            self.resolve_param_slot(state, args[0]),
-                            self.resolve_param_slot(state, args[1]),
-                        ) {
-                            if self.is_carried_view_expr(args[0])
-                                && let Some(flag) = self.param_carried_separated.get_mut(a as usize)
-                            {
-                                *flag = true;
-                            }
-                            if self.is_carried_view_expr(args[1])
-                                && let Some(flag) = self.param_carried_separated.get_mut(b as usize)
-                            {
-                                *flag = true;
-                            }
-                            self.view_rel
-                                .add_separated(ViewTerm::param(a), ViewTerm::param(b));
-                            if let Some(pair) = SeparatedPair::canonical(a as u16, b as u16) {
-                                self.assumed_separated.insert(pair);
-                                if !self.output.separated_pairs.contains(&pair) {
-                                    self.output.separated_pairs.push(pair);
-                                }
-                            }
-                        }
-                    } else if matches!(callee_name, Some("sub_view" | "reach_subset"))
-                        && args.len() == 2
-                    {
-                        if let Some(a) = self.resolve_param_slot(state, args[0]) {
-                            if let Some(b) = self.resolve_param_slot(state, args[1]) {
-                                self.view_rel
-                                    .add_sub_view(ViewTerm::param(a), ViewTerm::param(b));
-                                self.reach_facts.subset.insert((a, b));
-                            } else if let ExprView::MemoryViewRoot(root) =
-                                self.body.expr_view(args[1])
-                            {
-                                self.view_rel
-                                    .add_sub_view(ViewTerm::param(a), ViewTerm::Root(root));
-                                if ViewRelationSolver::root_sub_view(root, MemoryRootKind::Immortal)
-                                {
-                                    self.reach_facts.static_params.insert(a);
-                                }
-                            }
-                        }
-                    } else if callee_name == Some("reach_static") && args.len() == 1 {
-                        if let Some(a) = self.resolve_param_slot(state, args[0]) {
-                            self.view_rel.add_sub_view(
-                                ViewTerm::param(a),
-                                ViewTerm::Root(MemoryRootKind::Immortal),
-                            );
+                let args: SmallVec<[ExprId; 4]> = arguments.iter().collect();
+                self.scan_separation_call_frame(state, frame, callee, &args, active_stack);
+            }
+            ExprView::Call {
+                callee, arguments, ..
+            } => {
+                let args: SmallVec<[ExprId; 4]> = arguments.iter().map(|a| a.value).collect();
+                self.scan_separation_call_frame(state, frame, callee, &args, active_stack);
+            }
+            _ => {}
+        }
+    }
+
+    fn scan_separation_call_frame(
+        &mut self,
+        state: &TwoGraphState,
+        frame: &SpecIrFrame<'_>,
+        callee: ExprId,
+        args: &[ExprId],
+        active_stack: &mut SmallVec<[DeclId; 8]>,
+    ) {
+        if let Some(callee_decl) = extract_direct_callee_decl(frame.body, callee) {
+            let callee_name = self
+                .pt
+                .fcu
+                .decls
+                .meta(callee_decl)
+                .map(|m| self.pt.fcu.pool.sym_str(m.name));
+            if callee_name == Some("separated") && args.len() == 2 {
+                let mut lhs = SmallVec::new();
+                let mut rhs = SmallVec::new();
+                self.collect_frame_separated_slots(state, frame, args[0], active_stack, &mut lhs);
+                self.collect_frame_separated_slots(state, frame, args[1], active_stack, &mut rhs);
+                self.record_separated_slots(&lhs, &rhs);
+                return;
+            } else if matches!(callee_name, Some("sub_view" | "reach_subset")) && args.len() == 2 {
+                let mut lhs = SmallVec::new();
+                self.collect_frame_separated_slots(state, frame, args[0], active_stack, &mut lhs);
+                for (a, _) in lhs {
+                    if let Some(b) = self.resolve_frame_param_slot(state, frame, args[1]) {
+                        self.view_rel
+                            .add_sub_view(ViewTerm::param(a), ViewTerm::param(b));
+                        self.reach_facts.subset.insert((a, b));
+                    } else if let ExprView::MemoryViewRoot(root) = frame.body.expr_view(args[1]) {
+                        self.view_rel
+                            .add_sub_view(ViewTerm::param(a), ViewTerm::Root(root));
+                        if ViewRelationSolver::root_sub_view(root, MemoryRootKind::Immortal) {
                             self.reach_facts.static_params.insert(a);
                         }
                     }
                 }
+                return;
+            } else if callee_name == Some("reach_static") && args.len() == 1 {
+                let mut lhs = SmallVec::new();
+                self.collect_frame_separated_slots(state, frame, args[0], active_stack, &mut lhs);
+                for (a, _) in lhs {
+                    self.view_rel
+                        .add_sub_view(ViewTerm::param(a), ViewTerm::Root(MemoryRootKind::Immortal));
+                    self.reach_facts.static_params.insert(a);
+                }
+                return;
             }
-            _ => {}
+        }
+        if let Some((target_decl, spec_arc)) =
+            self.load_spec_callee_body(frame.body, callee, active_stack)
+        {
+            active_stack.push(target_decl);
+            let child = frame.child(spec_arc.as_ref().as_ref(), args.into());
+            self.scan_separation_assumption_frame(state, &child, spec_arc.root, active_stack);
+            active_stack.pop();
         }
     }
 
@@ -15532,35 +16325,50 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         }
     }
 
-    /// Collect allowed `FootprintEntry`s from an explicit `outcomes` clause expression.
-    fn collect_allowed_outcomes(
+    /// Collect allowed `FootprintEntry`s from an explicit `outcomes` clause expression
+    /// inside `frame` (supporting arbitrary nested `spec fn` calls, diamond reuse via
+    /// active-stack cycle guard, `if`, `match`, `connect`, `kill`, `system`, and trait views).
+    fn collect_frame_outcomes(
         &mut self,
         state: &TwoGraphState,
+        frame: &SpecIrFrame<'_>,
         expr: ExprId,
+        active_stack: &mut SmallVec<[DeclId; 8]>,
         out: &mut Vec<FootprintEntry>,
     ) {
-        if expr.is_none() || expr.index() >= self.body.node_count() {
+        if expr.is_none() || expr.index() >= frame.body.node_count() {
             return;
         }
-        match self.body.expr_view(expr) {
+        match frame.body.expr_view(expr) {
             ExprView::MemEffectJoin(l, r) | ExprView::And(l, r) => {
-                self.collect_allowed_outcomes(state, l, out);
-                self.collect_allowed_outcomes(state, r, out);
+                self.collect_frame_outcomes(state, frame, l, active_stack, out);
+                self.collect_frame_outcomes(state, frame, r, active_stack, out);
             }
             ExprView::Block { result, .. } => {
-                self.collect_allowed_outcomes(state, result, out);
+                self.collect_frame_outcomes(state, frame, result, active_stack, out);
+            }
+            ExprView::Return(val) => {
+                self.collect_frame_outcomes(state, frame, val, active_stack, out);
             }
             ExprView::If {
                 then_branch,
                 else_branch,
                 ..
             } => {
-                self.collect_allowed_outcomes(state, then_branch, out);
-                self.collect_allowed_outcomes(state, else_branch, out);
+                self.collect_frame_outcomes(state, frame, then_branch, active_stack, out);
+                self.collect_frame_outcomes(state, frame, else_branch, active_stack, out);
             }
-            ExprView::Match { arms_raw, .. } => {
+            ExprView::Match {
+                value, arms_raw, ..
+            } => {
+                let scrut_param = self.resolve_frame_param_slot(state, frame, value);
                 for arm in ExprView::match_arms(arms_raw) {
-                    self.collect_allowed_outcomes(state, arm.body, out);
+                    let mut arm_pats = frame.pat_param_slots.clone();
+                    if let Some(sp) = scrut_param {
+                        collect_pat_param_bindings(frame.body, arm.pattern, sp, &mut arm_pats);
+                    }
+                    let arm_frame = frame.with_pat_slots(arm_pats);
+                    self.collect_frame_outcomes(state, &arm_frame, arm.body, active_stack, out);
                 }
             }
             // Call and drop projections authorize only the matching invocation/cleanup.
@@ -15572,129 +16380,28 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             ExprView::Call {
                 callee, arguments, ..
             } => {
-                if let Some(callee_decl) = extract_direct_callee_decl(self.body, callee) {
-                    if let Some(meta) = self.pt.fcu.decls.meta(callee_decl) {
-                        let name = self.pt.fcu.pool.sym_str(meta.name);
-                        if matches!(name, "connect" | "mem_connect" | "mem_connect_eff") {
-                            let mut args_iter = arguments.iter();
-                            if let (Some(src_arg), Some(dst_arg)) =
-                                (args_iter.next(), args_iter.next())
-                            {
-                                let mut src_views = Vec::new();
-                                self.collect_spec_view_roots(state, src_arg.value, &mut src_views);
-                                let dst_target = self
-                                    .resolve_param_slot(state, dst_arg.value)
-                                    .map(Projection::ConnectTarget)
-                                    .unwrap_or(FootprintEntry::WHOLE_SLOT);
-                                for (rk, slot, source) in src_views {
-                                    out.push(FootprintEntry {
-                                        kind: FootprintKind::Connect,
-                                        root_kind: rk,
-                                        slot,
-                                        field_or_target: self.declared_connection(
-                                            src_arg.value,
-                                            source,
-                                            dst_target.clone(),
-                                        ),
-                                    });
-                                }
-                            }
-                            return;
-                        }
-                        let mut views = Vec::new();
-                        let mut all_subview = true;
-                        let is_kill_call = matches!(name, "kill" | "mem_kill_eff");
-                        for a in arguments.iter() {
-                            if matches!(self.body.expr_view(a.value), ExprView::Local(_)) {
-                                all_subview = false;
-                            }
-                            self.collect_spec_view_roots_inner(
-                                state,
-                                a.value,
-                                is_kill_call,
-                                &mut views,
-                            );
-                        }
-                        if !self.push_named_outcome_effect(name, &views, all_subview, out)
-                            && self.body.ty(expr).core == TermId::MEMORY_EFFECT
-                        {
-                            let caller_args: SmallVec<[ExprId; 4]> =
-                                arguments.iter().map(|a| a.value).collect();
-                            let mut visited = FxHashSet::default();
-                            self.expand_spec_effect_call(
-                                state,
-                                callee,
-                                &caller_args,
-                                out,
-                                &mut visited,
-                            );
-                        }
-                    }
-                } else if self.body.ty(expr).core == TermId::MEMORY_EFFECT {
-                    let caller_args: SmallVec<[ExprId; 4]> =
-                        arguments.iter().map(|a| a.value).collect();
-                    let mut visited = FxHashSet::default();
-                    self.expand_spec_effect_call(state, callee, &caller_args, out, &mut visited);
-                }
+                let args: SmallVec<[ExprId; 4]> = arguments.iter().map(|a| a.value).collect();
+                self.collect_frame_outcome_call(
+                    state,
+                    frame,
+                    expr,
+                    callee,
+                    &args,
+                    active_stack,
+                    out,
+                );
             }
             ExprView::CallSimple { callee, arguments } => {
-                if let Some(callee_decl) = extract_direct_callee_decl(self.body, callee) {
-                    if let Some(meta) = self.pt.fcu.decls.meta(callee_decl) {
-                        let name = self.pt.fcu.pool.sym_str(meta.name);
-                        if matches!(name, "connect" | "mem_connect" | "mem_connect_eff") {
-                            let mut args_iter = arguments.iter();
-                            if let (Some(src_arg), Some(dst_arg)) =
-                                (args_iter.next(), args_iter.next())
-                            {
-                                let mut src_views = Vec::new();
-                                self.collect_spec_view_roots(state, src_arg, &mut src_views);
-                                let dst_target = self
-                                    .resolve_param_slot(state, dst_arg)
-                                    .map(Projection::ConnectTarget)
-                                    .unwrap_or(FootprintEntry::WHOLE_SLOT);
-                                for (rk, slot, source) in src_views {
-                                    out.push(FootprintEntry {
-                                        kind: FootprintKind::Connect,
-                                        root_kind: rk,
-                                        slot,
-                                        field_or_target: self.declared_connection(
-                                            src_arg,
-                                            source,
-                                            dst_target.clone(),
-                                        ),
-                                    });
-                                }
-                            }
-                            return;
-                        }
-                        let mut views = Vec::new();
-                        let mut all_subview = true;
-                        let is_kill_call = matches!(name, "kill" | "mem_kill_eff");
-                        for a in arguments.iter() {
-                            if matches!(self.body.expr_view(a), ExprView::Local(_)) {
-                                all_subview = false;
-                            }
-                            self.collect_spec_view_roots_inner(state, a, is_kill_call, &mut views);
-                        }
-                        if !self.push_named_outcome_effect(name, &views, all_subview, out)
-                            && self.body.ty(expr).core == TermId::MEMORY_EFFECT
-                        {
-                            let caller_args: SmallVec<[ExprId; 4]> = arguments.iter().collect();
-                            let mut visited = FxHashSet::default();
-                            self.expand_spec_effect_call(
-                                state,
-                                callee,
-                                &caller_args,
-                                out,
-                                &mut visited,
-                            );
-                        }
-                    }
-                } else if self.body.ty(expr).core == TermId::MEMORY_EFFECT {
-                    let caller_args: SmallVec<[ExprId; 4]> = arguments.iter().collect();
-                    let mut visited = FxHashSet::default();
-                    self.expand_spec_effect_call(state, callee, &caller_args, out, &mut visited);
-                }
+                let args: SmallVec<[ExprId; 4]> = arguments.iter().collect();
+                self.collect_frame_outcome_call(
+                    state,
+                    frame,
+                    expr,
+                    callee,
+                    &args,
+                    active_stack,
+                    out,
+                );
             }
             ExprView::MemEffectAtomic { kind, view, target } => match kind {
                 AtomicMemoryEffectKind::Empty => {}
@@ -15717,15 +16424,17 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         AtomicMemoryEffectKind::Empty => return,
                     };
                     let mut views = Vec::new();
-                    self.collect_spec_view_roots_inner(
+                    self.collect_frame_view_roots(
                         state,
+                        frame,
                         view,
                         fk == FootprintKind::Kill,
+                        active_stack,
                         &mut views,
                     );
-                    let is_subview = !matches!(self.body.expr_view(view), ExprView::Local(_));
+                    let is_subview = !self.frame_expr_is_bare_param(frame, view);
                     let target_slot = if target.is_some() {
-                        self.resolve_param_slot(state, target)
+                        self.resolve_frame_param_slot(state, frame, target)
                             .map(Projection::ConnectTarget)
                             .unwrap_or(FootprintEntry::WHOLE_SLOT)
                     } else {
@@ -15737,7 +16446,12 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             root_kind: rk,
                             slot,
                             field_or_target: if fk == FootprintKind::Connect {
-                                self.declared_connection(view, field_idx, target_slot.clone())
+                                self.frame_declared_connection(
+                                    frame,
+                                    view,
+                                    field_idx,
+                                    target_slot.clone(),
+                                )
                             } else if fk == FootprintKind::Kill
                                 && rk == FootprintRootKind::Param
                                 && is_subview
@@ -15754,6 +16468,517 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         }
     }
 
+    fn frame_expr_is_bare_param(&self, frame: &SpecIrFrame<'_>, expr: ExprId) -> bool {
+        if expr.is_none() || expr.index() >= frame.body.node_count() {
+            return false;
+        }
+        match frame.body.expr_view(expr) {
+            ExprView::Local(l) => {
+                if let Some(parent) = frame.parent {
+                    if let Some(&arg) = frame.param_args.get(l.index()) {
+                        return self.frame_expr_is_bare_param(parent, arg);
+                    }
+                    return false;
+                }
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn frame_declared_connection(
+        &self,
+        frame: &SpecIrFrame<'_>,
+        expr: ExprId,
+        source: Projection,
+        target: Projection,
+    ) -> Projection {
+        if expr.is_none() || expr.index() >= frame.body.node_count() {
+            return target;
+        }
+        if let ExprView::Local(l) = frame.body.expr_view(expr)
+            && let Some(parent) = frame.parent
+            && let Some(&arg) = frame.param_args.get(l.index())
+        {
+            return self.frame_declared_connection(parent, arg, source, target);
+        }
+        if frame.parent.is_none() {
+            return self.declared_connection(expr, source, target);
+        }
+        let ExprView::ReadPtr(mut base) = frame.body.expr_view(expr) else {
+            return target;
+        };
+        let Some(path) = source.indices() else {
+            return target;
+        };
+        for &expected in path.iter().rev() {
+            match frame.body.expr_view(base) {
+                ExprView::PtrField { pointer, index, .. }
+                | ExprView::PtrAnonField { pointer, index, .. }
+                    if index == expected =>
+                {
+                    base = pointer;
+                }
+                _ => return target,
+            }
+        }
+        if !matches!(frame.body.expr_view(base), ExprView::Local(_)) {
+            return target;
+        }
+        let dst = match target {
+            Projection::ConnectTarget(dst) => dst,
+            Projection::Whole => u32::MAX,
+            _ => return target,
+        };
+        Projection::ConnectDeref(dst, path.into())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_frame_outcome_call(
+        &mut self,
+        state: &TwoGraphState,
+        frame: &SpecIrFrame<'_>,
+        call_expr: ExprId,
+        callee: ExprId,
+        args: &[ExprId],
+        active_stack: &mut SmallVec<[DeclId; 8]>,
+        out: &mut Vec<FootprintEntry>,
+    ) {
+        if let Some(callee_decl) = extract_direct_callee_decl(frame.body, callee)
+            && let Some(meta) = self.pt.fcu.decls.meta(callee_decl)
+        {
+            let name = self.pt.fcu.pool.sym_str(meta.name);
+            if matches!(name, "empty_effect" | "mem_empty_eff") {
+                return;
+            }
+            if matches!(name, "connect" | "mem_connect" | "mem_connect_eff") {
+                if args.len() >= 2 {
+                    let mut src_views = Vec::new();
+                    self.collect_frame_view_roots(
+                        state,
+                        frame,
+                        args[0],
+                        false,
+                        active_stack,
+                        &mut src_views,
+                    );
+                    let dst_target = self
+                        .resolve_frame_param_slot(state, frame, args[1])
+                        .map(Projection::ConnectTarget)
+                        .unwrap_or(FootprintEntry::WHOLE_SLOT);
+                    for (rk, slot, source) in src_views {
+                        out.push(FootprintEntry {
+                            kind: FootprintKind::Connect,
+                            root_kind: rk,
+                            slot,
+                            field_or_target: self.frame_declared_connection(
+                                frame,
+                                args[0],
+                                source,
+                                dst_target.clone(),
+                            ),
+                        });
+                    }
+                }
+                return;
+            }
+            if matches!(
+                name,
+                "system"
+                    | "mem_system_eff"
+                    | "read"
+                    | "mem_read_eff"
+                    | "write"
+                    | "mem_write_eff"
+                    | "modify"
+                    | "mem_modify_eff"
+                    | "kill"
+                    | "mem_kill_eff"
+                    | "alloc"
+                    | "mem_alloc_eff"
+            ) {
+                let mut views = Vec::new();
+                let mut all_subview = true;
+                let is_kill_call = matches!(name, "kill" | "mem_kill_eff");
+                for &a in args {
+                    if self.frame_expr_is_bare_param(frame, a) {
+                        all_subview = false;
+                    }
+                    self.collect_frame_view_roots(
+                        state,
+                        frame,
+                        a,
+                        is_kill_call,
+                        active_stack,
+                        &mut views,
+                    );
+                }
+                self.push_named_outcome_effect(name, &views, all_subview, out);
+                return;
+            }
+        }
+        if frame.body.ty(call_expr).core == TermId::MEMORY_EFFECT
+            && let Some((target_decl, spec_arc)) =
+                self.load_spec_callee_body(frame.body, callee, active_stack)
+        {
+            active_stack.push(target_decl);
+            let child = frame.child(spec_arc.as_ref().as_ref(), args.into());
+            self.collect_frame_outcomes(state, &child, spec_arc.root, active_stack, out);
+            active_stack.pop();
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn collect_frame_view_roots(
+        &mut self,
+        state: &TwoGraphState,
+        frame: &SpecIrFrame<'_>,
+        expr: ExprId,
+        preserve_subview_proj: bool,
+        active_stack: &mut SmallVec<[DeclId; 8]>,
+        out: &mut Vec<(FootprintRootKind, u32, Projection)>,
+    ) {
+        if expr.is_none() || expr.index() >= frame.body.node_count() {
+            return;
+        }
+        if frame.parent.is_none() && frame.pat_param_slots.is_empty() {
+            self.collect_spec_view_roots_inner(state, expr, preserve_subview_proj, out);
+            return;
+        }
+        match frame.body.expr_view(expr) {
+            ExprView::Block { result, .. } => {
+                self.collect_frame_view_roots(
+                    state,
+                    frame,
+                    result,
+                    preserve_subview_proj,
+                    active_stack,
+                    out,
+                );
+            }
+            ExprView::Return(val) => {
+                self.collect_frame_view_roots(
+                    state,
+                    frame,
+                    val,
+                    preserve_subview_proj,
+                    active_stack,
+                    out,
+                );
+            }
+            ExprView::If {
+                then_branch,
+                else_branch,
+                ..
+            } => {
+                self.collect_frame_view_roots(
+                    state,
+                    frame,
+                    then_branch,
+                    preserve_subview_proj,
+                    active_stack,
+                    out,
+                );
+                self.collect_frame_view_roots(
+                    state,
+                    frame,
+                    else_branch,
+                    preserve_subview_proj,
+                    active_stack,
+                    out,
+                );
+            }
+            ExprView::Match {
+                value, arms_raw, ..
+            } => {
+                let scrut_param = self.resolve_frame_param_slot(state, frame, value);
+                for arm in ExprView::match_arms(arms_raw) {
+                    let mut arm_pats = frame.pat_param_slots.clone();
+                    if let Some(sp) = scrut_param {
+                        collect_pat_param_bindings(frame.body, arm.pattern, sp, &mut arm_pats);
+                    }
+                    let arm_frame = frame.with_pat_slots(arm_pats);
+                    self.collect_frame_view_roots(
+                        state,
+                        &arm_frame,
+                        arm.body,
+                        preserve_subview_proj,
+                        active_stack,
+                        out,
+                    );
+                }
+            }
+            ExprView::Local(l) => {
+                if let Some(&(_, slot)) =
+                    frame.pat_param_slots.iter().rev().find(|&&(pl, _)| pl == l)
+                {
+                    out.push((FootprintRootKind::Param, slot, FootprintEntry::WHOLE_SLOT));
+                    return;
+                }
+                if let Some(parent) = frame.parent {
+                    if let Some(&caller_arg) = frame.param_args.get(l.index()) {
+                        self.collect_frame_view_roots(
+                            state,
+                            parent,
+                            caller_arg,
+                            preserve_subview_proj,
+                            active_stack,
+                            out,
+                        );
+                    }
+                    return;
+                }
+                self.collect_spec_view_roots_inner(state, expr, preserve_subview_proj, out);
+            }
+            ExprView::ComptimeValue(value) => match self.pt.fcu.pool.view(value.core) {
+                semantic_pool::TermData::RuntimeGlobal(gid) => {
+                    if let Some(info) = self.pt.fcu.pool.global_runtime_info(gid) {
+                        out.push((
+                            FootprintRootKind::GlobalStatic,
+                            info.owner.0,
+                            Projection::Whole,
+                        ));
+                    }
+                }
+                semantic_pool::TermData::Rigid {
+                    decl,
+                    sort: fcu::Sort::Runtime,
+                } if frame.parent.is_none() => {
+                    if let Some(slot) = self.rigid_env_slot(decl) {
+                        out.push((FootprintRootKind::EnvParam, slot, Projection::Whole));
+                    }
+                }
+                _ => {}
+            },
+            ExprView::StaticAddress(decl) => {
+                out.push((
+                    FootprintRootKind::GlobalStatic,
+                    decl.0,
+                    FootprintEntry::WHOLE_SLOT,
+                ));
+            }
+            ExprView::MemoryViewRoot(r) => {
+                out.push((
+                    FootprintRootKind::RootRegion,
+                    r as u32,
+                    FootprintEntry::WHOLE_SLOT,
+                ));
+            }
+            ExprView::LitSym(sym) => {
+                if let Some(root) = MemoryRootKind::from_symbol(self.pt.fcu.pool.sym_str(sym)) {
+                    out.push((
+                        FootprintRootKind::RootRegion,
+                        root as u32,
+                        Projection::Whole,
+                    ));
+                }
+            }
+            ExprView::MemViewUnion(items) | ExprView::Tuple(items) => {
+                for it in items.iter() {
+                    self.collect_frame_view_roots(
+                        state,
+                        frame,
+                        it,
+                        preserve_subview_proj,
+                        active_stack,
+                        out,
+                    );
+                }
+            }
+            ExprView::Field { value, index, .. }
+            | ExprView::AnonField { value, index, .. }
+            | ExprView::PtrField {
+                pointer: value,
+                index,
+                ..
+            }
+            | ExprView::PtrAnonField {
+                pointer: value,
+                index,
+                ..
+            } => {
+                let start = out.len();
+                self.collect_frame_view_roots(
+                    state,
+                    frame,
+                    value,
+                    preserve_subview_proj,
+                    active_stack,
+                    out,
+                );
+                for entry in &mut out[start..] {
+                    entry.2 = entry.2.project(&Projection::Field(index));
+                }
+            }
+            ExprView::NamedField { value, .. }
+            | ExprView::ReadPtr(value)
+            | ExprView::AddressOf(value) => {
+                self.collect_frame_view_roots(
+                    state,
+                    frame,
+                    value,
+                    preserve_subview_proj,
+                    active_stack,
+                    out,
+                );
+            }
+            ExprView::MemRefCellView { target, .. } => {
+                self.collect_frame_view_roots(
+                    state,
+                    frame,
+                    target,
+                    preserve_subview_proj,
+                    active_stack,
+                    out,
+                );
+            }
+            ExprView::MemSpecUnary { op, operand } => {
+                if op == MemSpecUnaryOp::CallView {
+                    match frame.body.expr_view(operand) {
+                        ExprView::CallSimple { callee, arguments } => {
+                            self.collect_frame_view_roots(
+                                state,
+                                frame,
+                                callee,
+                                false,
+                                active_stack,
+                                out,
+                            );
+                            for a in arguments.iter() {
+                                self.collect_frame_view_roots(
+                                    state,
+                                    frame,
+                                    a,
+                                    false,
+                                    active_stack,
+                                    out,
+                                );
+                            }
+                        }
+                        ExprView::Call {
+                            callee, arguments, ..
+                        } => {
+                            self.collect_frame_view_roots(
+                                state,
+                                frame,
+                                callee,
+                                false,
+                                active_stack,
+                                out,
+                            );
+                            for a in arguments.iter() {
+                                self.collect_frame_view_roots(
+                                    state,
+                                    frame,
+                                    a.value,
+                                    false,
+                                    active_stack,
+                                    out,
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                    return;
+                }
+                let start = out.len();
+                self.collect_frame_view_roots(
+                    state,
+                    frame,
+                    operand,
+                    preserve_subview_proj,
+                    active_stack,
+                    out,
+                );
+                if preserve_subview_proj {
+                    for entry in &mut out[start..] {
+                        if entry.0 == FootprintRootKind::Param {
+                            entry.2 = entry.2.with_interior();
+                        }
+                    }
+                }
+            }
+            ExprView::Call { callee, .. } | ExprView::CallSimple { callee, .. } => {
+                let args: SmallVec<[ExprId; 4]> = view_call_args(frame.body, expr)
+                    .into_iter()
+                    .map(|(_, a)| a)
+                    .collect();
+                if let Some(decl) = extract_direct_callee_decl(frame.body, callee) {
+                    if Some(decl) == self.pt.fcu.protocols.empty_view {
+                        return;
+                    }
+                    if Some(decl) == self.pt.fcu.protocols.carried_view {
+                        if let Some(&arg0) = args.first() {
+                            self.collect_frame_view_roots(
+                                state,
+                                frame,
+                                arg0,
+                                preserve_subview_proj,
+                                active_stack,
+                                out,
+                            );
+                        }
+                        return;
+                    }
+                    if Some(decl) == self.pt.fcu.protocols.union_view {
+                        for &a in &args {
+                            self.collect_frame_view_roots(
+                                state,
+                                frame,
+                                a,
+                                preserve_subview_proj,
+                                active_stack,
+                                out,
+                            );
+                        }
+                        return;
+                    }
+                }
+                // Expand concrete `spec fn -> MemoryView` or ground `TraitMethod` view calls.
+                if frame.body.ty(expr).core == TermId::MEMORY_VIEW
+                    && let Some((target_decl, spec_arc)) =
+                        self.load_spec_callee_body(frame.body, callee, active_stack)
+                {
+                    active_stack.push(target_decl);
+                    let child = frame.child(spec_arc.as_ref().as_ref(), args);
+                    self.collect_frame_view_roots(
+                        state,
+                        &child,
+                        spec_arc.root,
+                        preserve_subview_proj,
+                        active_stack,
+                        out,
+                    );
+                    active_stack.pop();
+                    return;
+                }
+                // Abstract / trait-projected / opaque view call (e.g.
+                // `A.as(Allocator).alloc_state_view(alloc)`): conservatively attribute to all
+                // argument roots with `WHOLE_SLOT` (matching `collect_spec_view_roots_inner`).
+                let start = out.len();
+                let keep_receiver_proj = preserve_subview_proj
+                    && frame.body.ty(expr).core == TermId::MEMORY_VIEW
+                    && args.len() == 1;
+                for &a in &args {
+                    self.collect_frame_view_roots(
+                        state,
+                        frame,
+                        a,
+                        preserve_subview_proj,
+                        active_stack,
+                        out,
+                    );
+                }
+                if !keep_receiver_proj {
+                    for entry in &mut out[start..] {
+                        entry.2 = FootprintEntry::WHOLE_SLOT;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     fn resolve_spec_effect_callee(&self, body: BodyIrRef<'_>, callee: ExprId) -> Option<DeclId> {
         if callee.is_none() || callee.index() >= body.node_count() {
             return None;
@@ -15761,19 +16986,23 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         match body.expr_view(callee) {
             ExprView::Function(d) | ExprView::FunctionInstance { declaration: d, .. } => Some(d),
             ExprView::TraitMethod {
-                member, subject, ..
+                member,
+                subject,
+                interface_arguments,
+                ..
             } => {
                 let fcu = self.pt.fcu;
                 let trait_decl = fcu.decls.meta(member)?.parent.get()?;
                 let subj = subject.core;
-                if matches!(
-                    fcu.pool.view(subj),
-                    semantic_pool::TermData::Rigid { .. }
-                        | semantic_pool::TermData::Bound { .. }
-                        | semantic_pool::TermData::DomainMarker(_)
-                ) {
+                if !crate::provider::term_is_ground_for_trait_dispatch(fcu, subj, 0) {
                     return None;
                 }
+                let iface_args: SmallVec<[TermId; 4]> = fcu
+                    .pool
+                    .term_slice(interface_arguments)
+                    .iter()
+                    .copied()
+                    .collect();
                 let member_name = fcu.decls.meta(member)?.name;
                 // First check the enclosing impl if this method belongs to an impl of `trait_decl`.
                 let mut impl_decl = fcu
@@ -15787,7 +17016,13 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             .is_some_and(|imp| imp.trait_decl == trait_decl)
                     });
                 if impl_decl.is_none() {
-                    impl_decl = fcu.find_matching_trait_impl(trait_decl, subj, &[], &[]);
+                    impl_decl = fcu.find_matching_trait_impl_with_args(
+                        trait_decl,
+                        subj,
+                        &iface_args,
+                        &[],
+                        &[],
+                    );
                 }
                 if let Some(imp_id) = impl_decl
                     && let Some(imp) = fcu.decls.impls.get(imp_id.0)
@@ -15810,327 +17045,6 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 Some(member)
             }
             _ => None,
-        }
-    }
-
-    fn expand_spec_effect_call(
-        &mut self,
-        state: &TwoGraphState,
-        callee: ExprId,
-        caller_args: &[ExprId],
-        out: &mut Vec<FootprintEntry>,
-        visited: &mut FxHashSet<DeclId>,
-    ) {
-        let Some(target_decl) = self.resolve_spec_effect_callee(self.body, callee) else {
-            return;
-        };
-        self.expand_spec_effect_decl(state, target_decl, caller_args, out, visited);
-    }
-
-    fn expand_spec_effect_decl(
-        &mut self,
-        state: &TwoGraphState,
-        target_decl: DeclId,
-        caller_args: &[ExprId],
-        out: &mut Vec<FootprintEntry>,
-        visited: &mut FxHashSet<DeclId>,
-    ) {
-        let Some(meta) = self.pt.fcu.decls.meta(target_decl) else {
-            return;
-        };
-        if !meta.flags.contains(DeclFlags::IS_SPEC) || !visited.insert(target_decl) {
-            return;
-        }
-        let Ok(Some(spec_handle)) = self
-            .provider
-            .body_for(self.pt, VerifyKey::Decl(target_decl))
-        else {
-            return;
-        };
-        let spec_body = spec_handle.as_ref().as_ref();
-        self.collect_spec_body_outcomes(
-            state,
-            spec_body,
-            spec_body.root,
-            caller_args,
-            out,
-            visited,
-        );
-    }
-
-    fn collect_spec_body_view_roots(
-        &mut self,
-        state: &TwoGraphState,
-        spec_body: BodyIrRef<'_>,
-        spec_expr: ExprId,
-        caller_args: &[ExprId],
-        is_kill: bool,
-        out: &mut Vec<(FootprintRootKind, u32, Projection)>,
-    ) {
-        if spec_expr.is_none() || spec_expr.index() >= spec_body.node_count() {
-            return;
-        }
-        match spec_body.expr_view(spec_expr) {
-            ExprView::Local(l) => {
-                if let Some(&caller_arg) = caller_args.get(l.index()) {
-                    self.collect_spec_view_roots_inner(state, caller_arg, is_kill, out);
-                }
-            }
-            ExprView::MemoryViewRoot(r) => {
-                out.push((
-                    FootprintRootKind::RootRegion,
-                    r as u32,
-                    FootprintEntry::WHOLE_SLOT,
-                ));
-            }
-            ExprView::LitSym(sym) => {
-                if let Some(root) = MemoryRootKind::from_symbol(self.pt.fcu.pool.sym_str(sym)) {
-                    out.push((
-                        FootprintRootKind::RootRegion,
-                        root as u32,
-                        Projection::Whole,
-                    ));
-                }
-            }
-            ExprView::MemViewUnion(items) | ExprView::Tuple(items) => {
-                for it in items.iter() {
-                    self.collect_spec_body_view_roots(
-                        state,
-                        spec_body,
-                        it,
-                        caller_args,
-                        is_kill,
-                        out,
-                    );
-                }
-            }
-            ExprView::Field { value, index, .. } | ExprView::AnonField { value, index, .. } => {
-                let mut base = Vec::new();
-                self.collect_spec_body_view_roots(
-                    state,
-                    spec_body,
-                    value,
-                    caller_args,
-                    is_kill,
-                    &mut base,
-                );
-                for (rk, slot, proj) in base {
-                    out.push((rk, slot, proj.project(&Projection::Field(index))));
-                }
-            }
-            ExprView::ReadPtr(inner) | ExprView::AddressOf(inner) => {
-                self.collect_spec_body_view_roots(
-                    state,
-                    spec_body,
-                    inner,
-                    caller_args,
-                    is_kill,
-                    out,
-                );
-            }
-            ExprView::MemSpecUnary { operand, .. } => {
-                let mut base = Vec::new();
-                self.collect_spec_body_view_roots(
-                    state,
-                    spec_body,
-                    operand,
-                    caller_args,
-                    is_kill,
-                    &mut base,
-                );
-                for (rk, slot, proj) in base {
-                    out.push((
-                        rk,
-                        slot,
-                        if is_kill && rk == FootprintRootKind::Param {
-                            proj.with_interior()
-                        } else {
-                            proj
-                        },
-                    ));
-                }
-            }
-            _ => {
-                if let Some((slot, proj)) =
-                    self.input_projection(spec_body, spec_expr, &mut FxHashMap::default())
-                    && let Some(&caller_arg) = caller_args.get(slot as usize)
-                {
-                    let mut base = Vec::new();
-                    self.collect_spec_view_roots_inner(state, caller_arg, is_kill, &mut base);
-                    for (rk, cslot, cproj) in base {
-                        out.push((rk, cslot, cproj.project(&proj)));
-                    }
-                }
-            }
-        }
-    }
-
-    fn collect_spec_body_outcomes(
-        &mut self,
-        state: &TwoGraphState,
-        spec_body: BodyIrRef<'_>,
-        expr: ExprId,
-        caller_args: &[ExprId],
-        out: &mut Vec<FootprintEntry>,
-        visited: &mut FxHashSet<DeclId>,
-    ) {
-        if expr.is_none() || expr.index() >= spec_body.node_count() {
-            return;
-        }
-        match spec_body.expr_view(expr) {
-            ExprView::Block { statements, result } if statements.is_empty() => {
-                self.collect_spec_body_outcomes(
-                    state,
-                    spec_body,
-                    result,
-                    caller_args,
-                    out,
-                    visited,
-                );
-            }
-            ExprView::Return(val) => {
-                self.collect_spec_body_outcomes(state, spec_body, val, caller_args, out, visited);
-            }
-            ExprView::MemEffectJoin(l, r) | ExprView::And(l, r) => {
-                self.collect_spec_body_outcomes(state, spec_body, l, caller_args, out, visited);
-                self.collect_spec_body_outcomes(state, spec_body, r, caller_args, out, visited);
-            }
-            ExprView::MemEffectAtomic { kind, view, target } => match kind {
-                AtomicMemoryEffectKind::Empty => {}
-                AtomicMemoryEffectKind::System => {
-                    out.push(FootprintEntry {
-                        kind: FootprintKind::System,
-                        root_kind: FootprintRootKind::RootRegion,
-                        slot: MemoryRootKind::External as u32,
-                        field_or_target: FootprintEntry::WHOLE_SLOT,
-                    });
-                }
-                _ => {
-                    let fk = match kind {
-                        AtomicMemoryEffectKind::Read => FootprintKind::Read,
-                        AtomicMemoryEffectKind::Write => FootprintKind::Write,
-                        AtomicMemoryEffectKind::Kill => FootprintKind::Kill,
-                        AtomicMemoryEffectKind::Move => FootprintKind::Move,
-                        AtomicMemoryEffectKind::Connect => FootprintKind::Connect,
-                        AtomicMemoryEffectKind::System => FootprintKind::System,
-                        AtomicMemoryEffectKind::Empty => return,
-                    };
-                    let mut views = Vec::new();
-                    self.collect_spec_body_view_roots(
-                        state,
-                        spec_body,
-                        view,
-                        caller_args,
-                        fk == FootprintKind::Kill,
-                        &mut views,
-                    );
-                    let is_subview = !matches!(spec_body.expr_view(view), ExprView::Local(_));
-                    let target_slot = if target.is_some()
-                        && let ExprView::Local(tl) = spec_body.expr_view(target)
-                        && let Some(&ca) = caller_args.get(tl.index())
-                    {
-                        self.resolve_param_slot(state, ca)
-                            .map(Projection::ConnectTarget)
-                            .unwrap_or(FootprintEntry::WHOLE_SLOT)
-                    } else {
-                        FootprintEntry::WHOLE_SLOT
-                    };
-                    for (rk, slot, field_idx) in views {
-                        out.push(FootprintEntry {
-                            kind: fk,
-                            root_kind: rk,
-                            slot,
-                            field_or_target: if fk == FootprintKind::Connect {
-                                target_slot.clone()
-                            } else if fk == FootprintKind::Kill
-                                && rk == FootprintRootKind::Param
-                                && is_subview
-                            {
-                                field_idx.with_interior()
-                            } else {
-                                field_idx
-                            },
-                        });
-                    }
-                }
-            },
-            ExprView::Call {
-                callee, arguments, ..
-            } => {
-                let args: SmallVec<[ExprId; 4]> = arguments.iter().map(|a| a.value).collect();
-                self.collect_spec_body_call(
-                    state,
-                    spec_body,
-                    callee,
-                    &args,
-                    caller_args,
-                    out,
-                    visited,
-                );
-            }
-            ExprView::CallSimple { callee, arguments } => {
-                let args: SmallVec<[ExprId; 4]> = arguments.iter().collect();
-                self.collect_spec_body_call(
-                    state,
-                    spec_body,
-                    callee,
-                    &args,
-                    caller_args,
-                    out,
-                    visited,
-                );
-            }
-            _ => {}
-        }
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn collect_spec_body_call(
-        &mut self,
-        state: &TwoGraphState,
-        spec_body: BodyIrRef<'_>,
-        callee: ExprId,
-        args: &[ExprId],
-        caller_args: &[ExprId],
-        out: &mut Vec<FootprintEntry>,
-        visited: &mut FxHashSet<DeclId>,
-    ) {
-        if let Some(callee_decl) = extract_direct_callee_decl(spec_body, callee)
-            && let Some(meta) = self.pt.fcu.decls.meta(callee_decl)
-        {
-            let name = self.pt.fcu.pool.sym_str(meta.name);
-            let mut views = Vec::new();
-            let mut all_subview = true;
-            let is_kill_call = matches!(name, "kill" | "mem_kill_eff");
-            for &a in args {
-                if matches!(spec_body.expr_view(a), ExprView::Local(_)) {
-                    all_subview = false;
-                }
-                self.collect_spec_body_view_roots(
-                    state,
-                    spec_body,
-                    a,
-                    caller_args,
-                    is_kill_call,
-                    &mut views,
-                );
-            }
-            if self.push_named_outcome_effect(name, &views, all_subview, out) {
-                return;
-            }
-        }
-        if let Some(target_decl) = self.resolve_spec_effect_callee(spec_body, callee) {
-            let mut mapped_args: SmallVec<[ExprId; 4]> = SmallVec::new();
-            for &a in args {
-                if let ExprView::Local(l) = spec_body.expr_view(a)
-                    && let Some(&ca) = caller_args.get(l.index())
-                {
-                    mapped_args.push(ca);
-                } else {
-                    mapped_args.push(ExprId::NONE);
-                }
-            }
-            self.expand_spec_effect_decl(state, target_decl, &mapped_args, out, visited);
         }
     }
 
@@ -16328,11 +17242,25 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         memo: &mut ViewMemo,
     ) -> Option<ViewInputs> {
         // A trait method may be overridden. Only follow statically selected bodies.
-        let decl = match caller.expr_view(callee) {
-            ExprView::Function(d) | ExprView::FunctionInstance { declaration: d, .. } => d,
+        let (decl, type_args): (DeclId, SmallVec<[TermId; 2]>) = match caller.expr_view(callee) {
+            ExprView::Function(d) => (d, SmallVec::new()),
+            ExprView::FunctionInstance {
+                declaration: d,
+                arguments,
+            } => (
+                d,
+                self.pt
+                    .fcu
+                    .pool
+                    .term_slice(arguments)
+                    .iter()
+                    .copied()
+                    .collect(),
+            ),
             _ => return None,
         };
-        if let Some(known) = memo.get(&decl) {
+        let key = (decl, type_args.clone());
+        if let Some(known) = memo.get(&key) {
             return known.clone();
         }
         // Bound the work of a single expansion. Recursive or opaque calls
@@ -16340,20 +17268,31 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         if memo.len() >= 128 {
             return None;
         }
-        memo.insert(decl, None);
+        memo.insert(key.clone(), None);
         let meta = self.pt.fcu.decls.meta(decl)?;
-        if meta.module != self.caller_module
-            || !meta.flags.contains(DeclFlags::IS_SPEC)
-            || decl == self.body.header.decl
-        {
+        if !meta.flags.contains(DeclFlags::IS_SPEC) || decl == self.body.header.decl {
             return None;
         }
-        let body = self
-            .provider
-            .body_for(self.pt, VerifyKey::Decl(decl))
-            .ok()??;
+        let all_ground = !type_args.is_empty()
+            && type_args
+                .iter()
+                .all(|&a| crate::provider::term_is_ground_for_trait_dispatch(self.pt.fcu, a, 0));
+        let body = if all_ground {
+            self.provider
+                .specialized_spec_body(self.pt, decl, &type_args)
+                .or_else(|| {
+                    self.provider
+                        .body_for(self.pt, VerifyKey::Decl(decl))
+                        .ok()
+                        .flatten()
+                })?
+        } else {
+            self.provider
+                .body_for(self.pt, VerifyKey::Decl(decl))
+                .ok()??
+        };
         let projection = self.input_projections(body.as_ref().as_ref(), body.root, memo);
-        memo.insert(decl, projection.clone());
+        memo.insert(key, projection.clone());
         projection
     }
 
@@ -16380,6 +17319,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
         memo: &mut ViewMemo,
     ) -> Option<ViewInputs> {
         let mut inputs = Vec::new();
+        let mut pat_inputs: FxHashMap<LocalIdx, ViewInputs> = FxHashMap::default();
         let mut work = vec![(root, Projection::Whole, false)];
         let mut seen = FxHashSet::default();
         while let Some((e, path, cell)) = work.pop() {
@@ -16394,10 +17334,85 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     work.push((result, path, cell))
                 }
                 ExprView::Return(value) => work.push((value, path, cell)),
+                ExprView::If {
+                    then_branch,
+                    else_branch,
+                    ..
+                } => {
+                    if then_branch.is_some() {
+                        work.push((then_branch, path.clone(), cell));
+                    }
+                    if else_branch.is_some() {
+                        work.push((else_branch, path, cell));
+                    }
+                }
+                ExprView::Match {
+                    value, arms_raw, ..
+                } => {
+                    let scrut_inputs = self.input_projections(body, value, memo)?;
+                    let bind_pat =
+                        |pat: PatId,
+                         scrut: &ViewInputs,
+                         map: &mut FxHashMap<LocalIdx, ViewInputs>| {
+                            let mut pwork = vec![pat];
+                            while let Some(p) = pwork.pop() {
+                                if p.is_none() || p.index() >= body.patterns.len() {
+                                    continue;
+                                }
+                                match body.patterns.view(p) {
+                                    PatView::Binding { local, inner }
+                                    | PatView::Observe { local, inner } => {
+                                        map.insert(local, scrut.clone());
+                                        if inner.is_some() {
+                                            pwork.push(inner);
+                                        }
+                                    }
+                                    PatView::OptionalPresent(inner)
+                                    | PatView::ErrorResult { inner, .. } => pwork.push(inner),
+                                    PatView::Variant { fields, .. }
+                                    | PatView::Tuple(fields)
+                                    | PatView::Record { fields, .. }
+                                    | PatView::Or(fields) => {
+                                        pwork.extend(fields.iter());
+                                    }
+                                    PatView::AnonRecord(fields) => {
+                                        pwork.extend(fields.iter().map(|(_, f)| f));
+                                    }
+                                    PatView::Guard { pattern, .. }
+                                    | PatView::Remap { pattern, .. } => pwork.push(pattern),
+                                    _ => {}
+                                }
+                            }
+                        };
+                    for arm in ExprView::match_arms(arms_raw) {
+                        bind_pat(arm.pattern, &scrut_inputs, &mut pat_inputs);
+                        work.push((arm.body, path.clone(), cell));
+                    }
+                }
                 ExprView::MemSpecUnary {
                     op: MemSpecUnaryOp::CellView,
                     operand,
                 } => work.push((operand, path, true)),
+                ExprView::MemSpecUnary {
+                    op: MemSpecUnaryOp::CallView,
+                    operand,
+                } => match body.expr_view(operand) {
+                    ExprView::CallSimple { callee, arguments } => {
+                        work.push((callee, Projection::Whole, false));
+                        for a in arguments.iter() {
+                            work.push((a, Projection::Whole, false));
+                        }
+                    }
+                    ExprView::Call {
+                        callee, arguments, ..
+                    } => {
+                        work.push((callee, Projection::Whole, false));
+                        for a in arguments.iter() {
+                            work.push((a.value, Projection::Whole, false));
+                        }
+                    }
+                    _ => return None,
+                },
                 // Never follow the target of a loaded pointer field as if
                 // the target were part of the field's own storage.
                 ExprView::Field { value, index, .. } | ExprView::AnonField { value, index, .. }
@@ -16417,9 +17432,9 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 }
                 ExprView::CallSimple { callee, .. } | ExprView::Call { callee, .. } => {
                     let args = view_call_args(body, e);
-                    // A symbolic trait observation of a quote supplies an
-                    // environment root. It cannot prove a field projection
-                    // or a pointer origin within that opaque view.
+                    // A symbolic trait observation of a quote or parameter supplies a
+                    // root view. It cannot prove a field projection or a pointer origin
+                    // within that opaque view.
                     if let ExprView::TraitMethod { subject, .. } = body.expr_view(callee)
                         && body.ty(e).core == TermId::MEMORY_VIEW
                         && matches!(
@@ -16427,7 +17442,10 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             semantic_pool::TermData::Rigid { .. }
                         )
                         && let [(0, actual)] = args.as_slice()
-                        && matches!(body.expr_view(*actual), ExprView::ComptimeValue(_))
+                        && matches!(
+                            body.expr_view(*actual),
+                            ExprView::ComptimeValue(_) | ExprView::Local(_)
+                        )
                         && path == Projection::Whole
                         && !cell
                     {
@@ -16466,6 +17484,13 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 ExprView::LitSym(sym) => {
                     let root_kind = MemoryRootKind::from_symbol(self.pt.fcu.pool.sym_str(sym))?;
                     inputs.push((ViewRoot::RootRegion(root_kind), Projection::Whole));
+                }
+                ExprView::Local(slot) if pat_inputs.contains_key(&slot) => {
+                    if let Some(bound) = pat_inputs.get(&slot) {
+                        for (root, prefix) in bound {
+                            inputs.push((*root, prefix.project(&path)));
+                        }
+                    }
                 }
                 ExprView::Local(slot) if slot.index() < body.header.param_count as usize => {
                     inputs.push((ViewRoot::Input(slot.index()), path))
@@ -16634,15 +17659,6 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             _ => return target,
         };
         Projection::ConnectDeref(dst, path.into())
-    }
-
-    fn collect_spec_view_roots(
-        &mut self,
-        state: &TwoGraphState,
-        expr: ExprId,
-        out: &mut Vec<(FootprintRootKind, u32, Projection)>,
-    ) {
-        self.collect_spec_view_roots_inner(state, expr, false, out);
     }
 
     fn collect_spec_view_roots_inner(
@@ -17578,7 +18594,29 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 }
                 Some(out)
             }
-            _ => None,
+            _ => {
+                // Any `spec fn -> MemoryView` or trait view method (e.g. `alloc_state_view`):
+                // attribute conservatively to all resolvable argument origins.
+                let is_spec_view_call = callee_decl
+                    .and_then(|d| self.pt.fcu.decls.meta(d))
+                    .is_some_and(|m| m.flags.contains(DeclFlags::IS_SPEC))
+                    && !args.is_empty();
+                if is_spec_view_call {
+                    let mut out = SmallVec::new();
+                    for &a in args {
+                        let sub =
+                            self.resolve_spec_view_origins(spec_body, a, local_origins, depth + 1)?;
+                        for o in sub {
+                            if !out.contains(&o) {
+                                out.push(o);
+                            }
+                        }
+                    }
+                    Some(out)
+                } else {
+                    None
+                }
+            }
         }
     }
 
@@ -18188,7 +19226,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             .find(|&m| fcu.decls.meta(m).is_some_and(|meta| meta.name == name))
             .unwrap_or(member);
         let meta = fcu.decls.meta(decl)?;
-        if meta.module != self.caller_module || !meta.flags.contains(DeclFlags::IS_SPEC) {
+        if !meta.flags.contains(DeclFlags::IS_SPEC) {
             return None;
         }
         let body = self
@@ -18716,7 +19754,10 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                     }
                     return Some(targets);
                 }
-                let decl = extract_direct_callee_decl(body, callee)?;
+                let decl = match body.expr_view(callee) {
+                    ExprView::Function(d) | ExprView::FunctionInstance { declaration: d, .. } => d,
+                    _ => return None,
+                };
                 if Some(decl) == self.pt.fcu.protocols.empty_view {
                     return Some(Vec::new());
                 }
@@ -19739,6 +20780,16 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 }
             };
 
+            // Record whether declared (and expanded) `outcomes` include `system()`,
+            // so `flow_behavior` volatile/sync enforcement recognizes `system()` originating
+            // from expanded `spec fn -> MemoryEffect` bodies identically to direct `system()`.
+            if all_branches.iter().any(|b| {
+                b.footprints
+                    .iter()
+                    .any(|fp| fp.kind == FootprintKind::System)
+            }) {
+                self.output.declared_outcomes_has_system = true;
+            }
             // Verify every cleanup obligation (`DropOutcomeObligation`) branch-sensitively against
             // explicit `'drop_outcomes` projections or subsuming concrete `outcomes`.
             let drop_obligations = self.drop_obligations.clone();

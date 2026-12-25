@@ -1292,6 +1292,12 @@ fn flatten_and_conjuncts(body: BodyIrRef<'_>, expr: ExprId, out: &mut Vec<ExprId
         {
             flatten_and_conjuncts(body, result, out);
         }
+        ExprView::Return(inner)
+        | ExprView::Predicate {
+            condition: inner, ..
+        } => {
+            flatten_and_conjuncts(body, inner, out);
+        }
         _ => out.push(expr),
     }
 }
@@ -1317,6 +1323,10 @@ fn is_non_runtime_precondition(fcu: &fcu::Fcu, body: BodyIrRef<'_>, expr: ExprId
         {
             is_non_runtime_precondition(fcu, body, result)
         }
+        ExprView::Return(inner)
+        | ExprView::Predicate {
+            condition: inner, ..
+        } => is_non_runtime_precondition(fcu, body, inner),
         ExprView::Call { callee, .. } | ExprView::CallSimple { callee, .. } => {
             crate::provider::extract_direct_callee_decl(body, callee).is_some_and(|decl| {
                 fcu.decls.meta(decl).is_some_and(|m| {
@@ -1332,6 +1342,72 @@ fn is_non_runtime_precondition(fcu: &fcu::Fcu, body: BodyIrRef<'_>, expr: ExprId
                     )
                 })
             })
+        }
+        _ => false,
+    }
+}
+
+fn is_non_runtime_precondition_expanded(
+    pt: &mut PerThread<'_>,
+    provider: &dyn VerifyBodyProvider,
+    body: BodyIrRef<'_>,
+    expr: ExprId,
+    active_stack: &mut SmallVec<[DeclId; 8]>,
+) -> bool {
+    if expr.is_none() || expr.index() >= body.node_count() {
+        return false;
+    }
+    if is_non_runtime_precondition(pt.fcu, body, expr) {
+        return true;
+    }
+    match body.expr_view(expr) {
+        ExprView::Not(inner) => {
+            is_non_runtime_precondition_expanded(pt, provider, body, inner, active_stack)
+        }
+        ExprView::And(l, r) | ExprView::Or(l, r) => {
+            is_non_runtime_precondition_expanded(pt, provider, body, l, active_stack)
+                && is_non_runtime_precondition_expanded(pt, provider, body, r, active_stack)
+        }
+        ExprView::Block { statements, result } | ExprView::CallPrep { statements, result }
+            if statements.is_empty() && result.is_some() =>
+        {
+            is_non_runtime_precondition_expanded(pt, provider, body, result, active_stack)
+        }
+        ExprView::Return(inner)
+        | ExprView::Predicate {
+            condition: inner, ..
+        } => is_non_runtime_precondition_expanded(pt, provider, body, inner, active_stack),
+        ExprView::Call { callee, .. } | ExprView::CallSimple { callee, .. } => {
+            if active_stack.len() >= 16 {
+                return false;
+            }
+            let Some(decl) = crate::provider::extract_direct_callee_decl(body, callee) else {
+                return false;
+            };
+            if active_stack.contains(&decl) {
+                return false;
+            }
+            if !pt
+                .fcu
+                .decls
+                .meta(decl)
+                .is_some_and(|m| m.flags.contains(fcu::DeclFlags::IS_SPEC))
+            {
+                return false;
+            }
+            let Ok(Some(spec_arc)) = provider.body_for(pt, VerifyKey::Decl(decl)) else {
+                return false;
+            };
+            active_stack.push(decl);
+            let res = is_non_runtime_precondition_expanded(
+                pt,
+                provider,
+                spec_arc.as_ref().as_ref(),
+                spec_arc.root,
+                active_stack,
+            );
+            active_stack.pop();
+            res
         }
         _ => false,
     }
@@ -1978,7 +2054,16 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
         {
             flatten_and_conjuncts(callee_body, pre, &mut conjuncts);
         }
-        conjuncts.retain(|&c| !is_non_runtime_precondition(self.pt.fcu, callee_body, c));
+        let mut active_stack = SmallVec::new();
+        conjuncts.retain(|&c| {
+            !is_non_runtime_precondition_expanded(
+                self.pt,
+                self.provider,
+                callee_body,
+                c,
+                &mut active_stack,
+            )
+        });
         if conjuncts.is_empty() {
             return;
         }
@@ -2006,13 +2091,117 @@ impl<'a, 'fcu> FlowBehaviorChecker<'a, 'fcu> {
             .unwrap_or_else(|| format!("fn#{}", callee_decl.0));
 
         for conj in conjuncts {
-            match eval_bool_predicate_mapped(
-                self.pt.fcu,
-                callee_body,
+            let mut active = SmallVec::new();
+            self.check_precondition_expr_expanded(
                 &eval_env,
+                call_expr,
+                &callee_name,
+                callee_body,
                 conj,
                 CALLEE_PARAM_BASE,
+                &mut active,
+            );
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn check_precondition_expr_expanded(
+        &mut self,
+        eval_env: &ArithEnv,
+        call_expr: ExprId,
+        callee_name: &str,
+        pred_body: BodyIrRef<'_>,
+        expr: ExprId,
+        param_base: u32,
+        active_stack: &mut SmallVec<[DeclId; 8]>,
+    ) {
+        if expr.is_none() || expr.index() >= pred_body.node_count() {
+            return;
+        }
+        let mut conjuncts = Vec::new();
+        flatten_and_conjuncts(pred_body, expr, &mut conjuncts);
+        for conj in conjuncts {
+            if is_non_runtime_precondition_expanded(
+                self.pt,
+                self.provider,
+                pred_body,
+                conj,
+                active_stack,
             ) {
+                continue;
+            }
+            // Recursively expand user/library `spec fn(...) -> bool` calls in `requires`/`refines`
+            // so runtime arithmetic conjuncts inside a `spec fn -> bool` are checked soundly!
+            let spec_call_info: Option<(DeclId, SmallVec<[ExprId; 4]>)> =
+                match pred_body.expr_view(conj) {
+                    ExprView::CallSimple { callee, arguments } => {
+                        crate::provider::extract_direct_callee_decl(pred_body, callee)
+                            .map(|d| (d, arguments.iter().collect()))
+                    }
+                    ExprView::Call {
+                        callee, arguments, ..
+                    } => crate::provider::extract_direct_callee_decl(pred_body, callee)
+                        .map(|d| (d, arguments.iter().map(|a| a.value).collect())),
+                    _ => None,
+                };
+            if let Some((spec_decl, args)) = spec_call_info
+                && active_stack.len() < 16
+                && !active_stack.contains(&spec_decl)
+                && self
+                    .pt
+                    .fcu
+                    .decls
+                    .meta(spec_decl)
+                    .is_some_and(|m| m.flags.contains(fcu::DeclFlags::IS_SPEC))
+                && let Ok(Some(spec_arc)) =
+                    self.provider.body_for(self.pt, VerifyKey::Decl(spec_decl))
+            {
+                let spec_body = spec_arc.as_ref().as_ref();
+                let next_base = param_base.wrapping_add(128);
+                let mut child_env = eval_env.clone();
+                let spec_param_count =
+                    (spec_body.header.param_count as usize).min(spec_body.locals.len());
+                for i in 0..spec_param_count {
+                    let synth_loc = LocalIdx(next_base + i as u32);
+                    if let Some(dom) =
+                        primitive_int_domain(self.pt.fcu, spec_body.locals[i].ty.core)
+                    {
+                        child_env.seed_local_type(synth_loc, dom);
+                    }
+                    if let Some(&arg_e) = args.get(i) {
+                        match pred_body.expr_view(arg_e) {
+                            ExprView::Local(l) => {
+                                let v =
+                                    eval_env.snapshot_val(LocalIdx(l.0.wrapping_add(param_base)));
+                                child_env.assign_val(synth_loc, &v);
+                            }
+                            ExprView::LitI64(c) => {
+                                child_env.assign_val(synth_loc, &ArithVal::constant_int(c as i128));
+                            }
+                            ExprView::LitU64(c) => {
+                                child_env.assign_val(synth_loc, &ArithVal::constant_int(c as i128));
+                            }
+                            ExprView::LitBool(b) => {
+                                child_env.assign_val(synth_loc, &ArithVal::constant_bool(b));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                active_stack.push(spec_decl);
+                self.check_precondition_expr_expanded(
+                    &child_env,
+                    call_expr,
+                    callee_name,
+                    spec_body,
+                    spec_body.root,
+                    next_base,
+                    active_stack,
+                );
+                active_stack.pop();
+                continue;
+            }
+            match eval_bool_predicate_mapped(self.pt.fcu, pred_body, eval_env, conj, param_base) {
                 Some(true) => {}
                 Some(false) => {
                     self.clears_no_trap = true;
@@ -4689,6 +4878,11 @@ pub fn verify_flow_and_certify_summary(
                 | fcu::decl_table::SignatureGuarantee::WriteEnv(_)
                 | fcu::decl_table::SignatureGuarantee::WriteRegion(_)
                 | fcu::decl_table::SignatureGuarantee::Kill(..)
+                | fcu::decl_table::SignatureGuarantee::KillAllocation(..)
+                | fcu::decl_table::SignatureGuarantee::KillInterior(..)
+                | fcu::decl_table::SignatureGuarantee::KillAllocationPath(..)
+                | fcu::decl_table::SignatureGuarantee::KillInteriorPath(..)
+                | fcu::decl_table::SignatureGuarantee::KillRegion(..)
                 | fcu::decl_table::SignatureGuarantee::Connect(..)
                 | fcu::decl_table::SignatureGuarantee::ConnectDeref(..) => {
                     allows_sync = true;
@@ -4700,12 +4894,18 @@ pub fn verify_flow_and_certify_summary(
         (
             is_empty,
             has_read,
-            allows_volatile,
-            allows_sync,
-            allows_write_or_kill,
+            allows_volatile || mem.declared_outcomes_has_system,
+            allows_sync || mem.declared_outcomes_has_system,
+            allows_write_or_kill || mem.declared_outcomes_has_system,
         )
     } else {
-        (false, false, false, false, false)
+        (
+            false,
+            false,
+            mem.declared_outcomes_has_system,
+            mem.declared_outcomes_has_system,
+            mem.declared_outcomes_has_system,
+        )
     };
     let sig_certifies_readonly_or_empty = has_explicit_outcomes
         && (sig_declares_empty || (has_any_read_guarantee && !declared_allows_sync));

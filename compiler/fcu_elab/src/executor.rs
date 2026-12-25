@@ -1301,11 +1301,11 @@ impl FcuElabExecutor {
                     )
                 }) || fn_sig.params.iter().any(|p| {
                     let mut vr = Vec::new();
-                    crate::sigs::collect_param_value_refinements(&file, p, &mut vr);
+                    crate::sigs::collect_param_value_refinements(self, pt, &file, p, &mut vr);
                     !vr.is_empty()
                 }) || fn_sig.return_ty.is_some_and(|rt| {
                     let mut vr = Vec::new();
-                    crate::sigs::collect_type_value_refinements(&file, rt, &mut vr);
+                    crate::sigs::collect_type_value_refinements(self, pt, &file, rt, &mut vr);
                     !vr.is_empty()
                 });
                 if fn_sig.modifiers.is_spec || !has_contract_pred {
@@ -1325,11 +1325,11 @@ impl FcuElabExecutor {
             )
         }) || fn_sig.params.iter().any(|p| {
             let mut vr = Vec::new();
-            crate::sigs::collect_param_value_refinements(&file, p, &mut vr);
+            crate::sigs::collect_param_value_refinements(self, pt, &file, p, &mut vr);
             !vr.is_empty()
         }) || fn_sig.return_ty.is_some_and(|rt| {
             let mut vr = Vec::new();
-            crate::sigs::collect_type_value_refinements(&file, rt, &mut vr);
+            crate::sigs::collect_type_value_refinements(self, pt, &file, rt, &mut vr);
             !vr.is_empty()
         });
         if body_id.is_none() && (fn_sig.modifiers.is_spec || !has_contract_pred) {
@@ -4071,7 +4071,7 @@ impl FcuElabExecutor {
         // in each parameter's value scope as function preconditions.
         for (pi, p) in fn_sig.params.iter().enumerate() {
             let mut val_refs = Vec::new();
-            crate::sigs::collect_param_value_refinements(file, p, &mut val_refs);
+            crate::sigs::collect_param_value_refinements(self, elab.pt, file, p, &mut val_refs);
             if val_refs.is_empty() {
                 continue;
             }
@@ -4094,13 +4094,19 @@ impl FcuElabExecutor {
         }
         let mut ret_val_refs = Vec::new();
         if let Some(ret_expr) = fn_sig.return_ty {
-            crate::sigs::collect_type_value_refinements(file, ret_expr, &mut ret_val_refs);
+            crate::sigs::collect_type_value_refinements(
+                self,
+                elab.pt,
+                file,
+                ret_expr,
+                &mut ret_val_refs,
+            );
         }
         for c in &fn_sig.clause_constraints {
             match &c.kind {
                 OwnedClauseConstraintKind::Requires(e) => {
                     let mut runtime = Vec::new();
-                    crate::sigs::runtime_preconditions(file, *e, &mut runtime);
+                    crate::sigs::runtime_preconditions(self, elab.pt, file, *e, &mut runtime);
                     for atom in runtime {
                         match elaborate_predicate(self, elab, file, atom) {
                             Ok(ir) => pre_exprs.push(ir),

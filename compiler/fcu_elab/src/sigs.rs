@@ -1346,22 +1346,22 @@ fn elaborate_fn_sig_data(
             _ => None,
         })
         .unwrap_or_default();
+    let root_env = SigSubstEnv::root(file, &param_names, &param_domains, &type_params);
     let mut collect_accesses = |pt: &mut PerThread<'_>, expr| {
-        if let Some(words) = &mut accesses
-            && !collect_sig_accesses(
+        if let Some(words) = &mut accesses {
+            let mut active = Vec::new();
+            if !collect_sig_accesses_env(
                 exec,
                 pt,
-                file,
+                &root_env,
                 expr,
-                &param_names,
-                &param_domains,
-                &type_params,
                 trait_members,
                 parent_trait,
+                &mut active,
                 words,
-            )
-        {
-            accesses = None;
+            ) {
+                accesses = None;
+            }
         }
     };
     let mut has_explicit_system = false;
@@ -1373,21 +1373,13 @@ fn elaborate_fn_sig_data(
         match &c.kind {
             OwnedClauseConstraintKind::Requires(e) => {
                 pre_words.push(ci as u32);
-                collect_sig_separated_pairs(
+                let mut active = Vec::new();
+                if let Err(bad) = collect_sig_requires_guarantees_env(
+                    exec,
                     pt,
-                    file,
+                    &root_env,
                     *e,
-                    &param_names,
-                    &type_params,
-                    &mut guarantee_words,
-                );
-                collect_sig_callback_guarantees(pt, file, *e, &param_names, &mut guarantee_words);
-                if let Err(bad) = collect_reach_requirements(
-                    pt,
-                    file,
-                    *e,
-                    &param_names,
-                    &param_domains,
+                    &mut active,
                     &mut guarantee_words,
                 ) {
                     return Err(sig_error(
@@ -1404,14 +1396,13 @@ fn elaborate_fn_sig_data(
             OwnedClauseConstraintKind::OutcomeUnconditional(e) => {
                 outcome_words.push(ci as u32);
                 collect_accesses(pt, *e);
-                collect_sig_outcome_guarantees(
+                let mut active = Vec::new();
+                collect_sig_outcome_guarantees_env(
                     exec,
                     pt,
-                    &param_domains,
-                    file,
+                    &root_env,
                     *e,
-                    &param_names,
-                    &[],
+                    &mut active,
                     &mut guarantee_words,
                     &mut has_explicit_system,
                     &mut has_explicit_empty,
@@ -1424,14 +1415,13 @@ fn elaborate_fn_sig_data(
                 outcome_words.push(ci as u32);
                 for oc in cases {
                     collect_accesses(pt, oc.effect);
-                    collect_sig_outcome_guarantees(
+                    let mut active = Vec::new();
+                    collect_sig_outcome_guarantees_env(
                         exec,
                         pt,
-                        &param_domains,
-                        file,
+                        &root_env,
                         oc.effect,
-                        &param_names,
-                        &[],
+                        &mut active,
                         &mut guarantee_words,
                         &mut has_explicit_system,
                         &mut has_explicit_empty,
@@ -1560,17 +1550,24 @@ fn elaborate_fn_sig_data(
 
     for (pi, p) in fn_sig.params.iter().enumerate() {
         let mut val_refs = Vec::new();
-        collect_param_value_refinements(file, p, &mut val_refs);
+        collect_param_value_refinements(exec, pt, file, p, &mut val_refs);
         if !val_refs.is_empty() {
             for &vr in &val_refs {
-                collect_refined_param_call_guarantees(file, vr, pi as u32, &mut guarantee_words);
+                collect_refined_param_call_guarantees(
+                    exec,
+                    pt,
+                    file,
+                    vr,
+                    pi as u32,
+                    &mut guarantee_words,
+                );
             }
             pre_words.push(u32::MAX - pi as u32);
         }
     }
     if let Some(ret_e) = fn_sig.return_ty {
         let mut ret_refs = Vec::new();
-        collect_type_value_refinements(file, ret_e, &mut ret_refs);
+        collect_type_value_refinements(exec, pt, file, ret_e, &mut ret_refs);
         if !ret_refs.is_empty() {
             post_words.push(u32::MAX);
         }
@@ -2375,7 +2372,7 @@ pub fn eval_type_expr(
                     _ => break,
                 }
             }
-            if let Some(guarantees) = parse_callback_refinement_guarantees(pt, file, req_id) {
+            if let Some(guarantees) = parse_callback_refinement_guarantees(exec, pt, file, req_id) {
                 let core = pool.callback_base(base_ty);
                 let is_callable = matches!(
                     pool.view(core),
@@ -10516,7 +10513,22 @@ pub fn resolve_expr_to_decl(
                 segs.reverse();
                 if segs.len() >= 2 {
                     let root_sym = pt.fcu.pool.intern_sym(pt.tid, segs[0]);
-                    if let Some((_, mut cur_mod)) = pt.fcu.packages.find_by_name(root_sym) {
+                    let start_mod = pt
+                        .fcu
+                        .packages
+                        .find_by_name(root_sym)
+                        .map(|(_, root_mod)| root_mod)
+                        .or_else(|| {
+                            let mut cur = Some(file.module);
+                            while let Some(m) = cur {
+                                if let Some(child) = pt.fcu.modules.find_child(m, root_sym) {
+                                    return Some(child);
+                                }
+                                cur = pt.fcu.modules.parent(m);
+                            }
+                            None
+                        });
+                    if let Some(mut cur_mod) = start_mod {
                         let mut ok = true;
                         for mid in &segs[1..segs.len() - 1] {
                             let ms = pt.fcu.pool.intern_sym(pt.tid, mid);
@@ -10535,6 +10547,18 @@ pub fn resolve_expr_to_decl(
                         }
                     }
                 }
+                if let Some(base_decl) = resolve_expr_to_decl(pt, file, *base) {
+                    let sym = pt.fcu.pool.intern_sym(pt.tid, name);
+                    let cands = lookup_inherent_for_head(
+                        pt.fcu,
+                        pt.tid,
+                        fcu::TypeHeadKey::nominal(base_decl),
+                        sym,
+                    );
+                    if let [method] = cands.as_slice() {
+                        return Some(*method);
+                    }
+                }
                 let sym = pt.fcu.pool.intern_sym(pt.tid, name);
                 if let Some(d) = lookup_module_or_prelude_export(pt, file.module, file.pkg, sym) {
                     return Some(d);
@@ -10551,6 +10575,45 @@ pub fn resolve_path_in_fcu(
     file: &OwnedFileHir,
     segments: &[crate::hir_repr::OwnedPathSegment],
 ) -> Option<DeclId> {
+    if segments.len() >= 2 {
+        let root_sym = pt.fcu.pool.intern_sym(pt.tid, &segments[0].name);
+        let start_mod = pt
+            .fcu
+            .packages
+            .find_by_name(root_sym)
+            .map(|(_, root_mod)| root_mod)
+            .or_else(|| {
+                let mut cur = Some(file.module);
+                while let Some(m) = cur {
+                    if let Some(child) = pt.fcu.modules.find_child(m, root_sym) {
+                        return Some(child);
+                    }
+                    cur = pt.fcu.modules.parent(m);
+                }
+                None
+            });
+        if let Some(mut cur_mod) = start_mod {
+            let mut ok = true;
+            for mid in &segments[1..segments.len() - 1] {
+                let ms = pt.fcu.pool.intern_sym(pt.tid, &mid.name);
+                if let Some(child) = pt.fcu.modules.find_child(cur_mod, ms) {
+                    cur_mod = child;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                let leaf_sym = pt
+                    .fcu
+                    .pool
+                    .intern_sym(pt.tid, &segments[segments.len() - 1].name);
+                if let Some(d) = pt.fcu.modules.lookup_export(cur_mod, leaf_sym) {
+                    return Some(d);
+                }
+            }
+        }
+    }
     let last = segments.last()?;
     let sym = pt.fcu.pool.intern_sym(pt.tid, &last.name);
     lookup_module_or_prelude_export(pt, file.module, file.pkg, sym)
@@ -10747,6 +10810,7 @@ fn sig_expr_head_name<'a>(file: &'a OwnedFileHir, expr: OwnedExprId) -> Option<&
         OwnedExprKind::ResolvedDef { name, .. } => Some(name.as_str()),
         OwnedExprKind::Path { segments, .. } => segments.last().map(|s| s.name.as_str()),
         OwnedExprKind::Projection(_, n) => Some(n.as_str()),
+        OwnedExprKind::NFApplication(h, _) => sig_expr_head_name(file, *h),
         _ => None,
     }
 }
@@ -10885,115 +10949,621 @@ pub(crate) fn expr_mentions_value_refinement_subject(
     walk(file, expr_id, 0)
 }
 
-pub(crate) fn is_callback_value_refinement_expr(
-    file: &OwnedFileHir,
-    mut expr_id: OwnedExprId,
-) -> bool {
-    for _ in 0..4 {
-        if expr_id.is_none() {
-            return false;
+#[derive(Clone, Copy)]
+enum SigArgBinding {
+    ParentExpr(OwnedExprId),
+    Slot(u32),
+}
+
+struct SigSubstEnv<'a> {
+    file: &'a OwnedFileHir,
+    parent: Option<&'a SigSubstEnv<'a>>,
+    root_params: &'a [&'a str],
+    root_domains: &'a [TermId],
+    root_clauses: &'a [ParamDecl],
+    bindings: Vec<(&'a str, SigArgBinding)>,
+}
+
+impl<'a> SigSubstEnv<'a> {
+    fn root(
+        file: &'a OwnedFileHir,
+        params: &'a [&'a str],
+        domains: &'a [TermId],
+        clauses: &'a [ParamDecl],
+    ) -> Self {
+        Self {
+            file,
+            parent: None,
+            root_params: params,
+            root_domains: domains,
+            root_clauses: clauses,
+            bindings: Vec::new(),
         }
-        match &file.expr(expr_id).kind {
-            OwnedExprKind::Block(blk) if blk.stmts.is_empty() => {
-                if let Some(tail) = blk.expr {
-                    expr_id = tail;
-                } else {
-                    return false;
+    }
+
+    fn root_for_refinement(file: &'a OwnedFileHir) -> Self {
+        Self {
+            file,
+            parent: None,
+            root_params: &[],
+            root_domains: &[],
+            root_clauses: &[],
+            bindings: Vec::new(),
+        }
+    }
+
+    fn with_extra_bindings<'c>(&'c self, extra: &[(&'c str, SigArgBinding)]) -> SigSubstEnv<'c> {
+        let mut bindings: Vec<(&'c str, SigArgBinding)> = self.bindings.clone();
+        bindings.extend_from_slice(extra);
+        SigSubstEnv {
+            file: self.file,
+            parent: self.parent,
+            root_params: self.root_params,
+            root_domains: self.root_domains,
+            root_clauses: self.root_clauses,
+            bindings,
+        }
+    }
+
+    fn child<'c>(
+        &'c self,
+        spec_file: &'c OwnedFileHir,
+        bindings: Vec<(&'c str, SigArgBinding)>,
+    ) -> SigSubstEnv<'c> {
+        SigSubstEnv {
+            file: spec_file,
+            parent: Some(self),
+            root_params: self.root_params,
+            root_domains: self.root_domains,
+            root_clauses: self.root_clauses,
+            bindings,
+        }
+    }
+
+    fn lookup_binding(&self, name: &str) -> Option<SigArgBinding> {
+        self.bindings
+            .iter()
+            .rev()
+            .find(|&&(bn, _)| bn == name)
+            .map(|&(_, b)| b)
+    }
+}
+
+fn owned_arg_expr(a: &OwnedArg) -> OwnedExprId {
+    match a {
+        OwnedArg::Positional(e)
+        | OwnedArg::Named(_, e)
+        | OwnedArg::Property(_, e)
+        | OwnedArg::Implicit(e)
+        | OwnedArg::Expand(e)
+        | OwnedArg::PostLambda(e) => *e,
+    }
+}
+
+fn sig_block_value(file: &OwnedFileHir, b: &crate::hir_repr::OwnedBlock) -> Option<OwnedExprId> {
+    if let Some(tail) = b.expr {
+        return Some(tail);
+    }
+    if let Some(&last) = b.stmts.last()
+        && let OwnedExprKind::Return(Some(v)) = &file.expr(last).kind
+    {
+        return Some(*v);
+    }
+    None
+}
+
+fn env_unwrap_transparent<'r, 'a>(
+    mut env: &'r SigSubstEnv<'a>,
+    mut expr: OwnedExprId,
+) -> (&'r SigSubstEnv<'a>, OwnedExprId) {
+    for _ in 0..32 {
+        if expr.is_none() {
+            break;
+        }
+        match &env.file.expr(expr).kind {
+            OwnedExprKind::Block(b) if b.stmts.is_empty() => {
+                if let Some(tail) = b.expr {
+                    expr = tail;
+                    continue;
                 }
+                break;
+            }
+            OwnedExprKind::Return(Some(v)) => {
+                expr = *v;
+                continue;
+            }
+            OwnedExprKind::SelfValue => {
+                if let Some(SigArgBinding::ParentExpr(pe)) = env.lookup_binding("self")
+                    && let Some(parent) = env.parent
+                {
+                    env = parent;
+                    expr = pe;
+                    continue;
+                }
+                break;
+            }
+            OwnedExprKind::UnresolvedIdent(n)
+            | OwnedExprKind::ResolvedLocal(n, _)
+            | OwnedExprKind::ResolvedFnParam(n, _) => {
+                if let Some(SigArgBinding::ParentExpr(pe)) = env.lookup_binding(n.as_str())
+                    && let Some(parent) = env.parent
+                {
+                    env = parent;
+                    expr = pe;
+                    continue;
+                }
+                break;
+            }
+            OwnedExprKind::ResolvedDef { name, .. } if env.parent.is_some() => {
+                if let Some(SigArgBinding::ParentExpr(pe)) = env.lookup_binding(name.as_str())
+                    && let Some(parent) = env.parent
+                {
+                    env = parent;
+                    expr = pe;
+                    continue;
+                }
+                break;
+            }
+            OwnedExprKind::Path { segments, .. } if segments.len() == 1 && env.parent.is_some() => {
+                if let Some(SigArgBinding::ParentExpr(pe)) =
+                    env.lookup_binding(segments[0].name.as_str())
+                    && let Some(parent) = env.parent
+                {
+                    env = parent;
+                    expr = pe;
+                    continue;
+                }
+                break;
             }
             _ => break,
         }
     }
-    match &file.expr(expr_id).kind {
-        OwnedExprKind::Binary(crate::hir_repr::OwnedBinOp::And, l, r) => {
-            is_callback_value_refinement_expr(file, *l)
-                && is_callback_value_refinement_expr(file, *r)
+    (env, expr)
+}
+
+fn env_is_refinement_subject(env: &SigSubstEnv<'_>, expr: OwnedExprId) -> bool {
+    let (env, mut expr) = env_unwrap_transparent(env, expr);
+    if expr.is_none() {
+        return false;
+    }
+    loop {
+        match &env.file.expr(expr).kind {
+            OwnedExprKind::TakeReach(x) | OwnedExprKind::TakeCell(x) => {
+                let (e2, x2) = env_unwrap_transparent(env, *x);
+                if !std::ptr::eq(e2, env) {
+                    return env_is_refinement_subject(e2, x2);
+                }
+                expr = x2;
+            }
+            OwnedExprKind::RefinementValueSubject => return true,
+            _ => return false,
         }
-        OwnedExprKind::Application(head, args) | OwnedExprKind::ExtendedApplication(head, args)
-            if args.len() == 1 =>
-        {
-            let arg_expr = match &args[0] {
-                OwnedArg::Positional(e)
-                | OwnedArg::Named(_, e)
-                | OwnedArg::Property(_, e)
-                | OwnedArg::Implicit(e)
-                | OwnedArg::Expand(e)
-                | OwnedArg::PostLambda(e) => *e,
-            };
-            matches!(
-                file.expr(arg_expr).kind,
-                OwnedExprKind::RefinementValueSubject
-            ) && matches!(
-                sig_expr_head_name(file, *head),
-                Some("repeatable" | "nonescaping_args" | "returns_only")
-            )
+    }
+}
+
+fn env_root_param(env: &SigSubstEnv<'_>, expr: OwnedExprId) -> Option<u32> {
+    let (env, expr) = env_unwrap_transparent(env, expr);
+    if expr.is_none() {
+        return None;
+    }
+    match &env.file.expr(expr).kind {
+        OwnedExprKind::SelfValue => {
+            if let Some(b) = env.lookup_binding("self") {
+                return match b {
+                    SigArgBinding::Slot(s) => Some(s),
+                    SigArgBinding::ParentExpr(pe) => env_root_param(env.parent?, pe),
+                };
+            }
+            if env.parent.is_none() {
+                return env
+                    .root_params
+                    .iter()
+                    .position(|&p| p == "self")
+                    .map(|i| i as u32);
+            }
+            None
+        }
+        OwnedExprKind::UnresolvedIdent(n)
+        | OwnedExprKind::ResolvedLocal(n, _)
+        | OwnedExprKind::ResolvedFnParam(n, _) => {
+            if let Some(b) = env.lookup_binding(n.as_str()) {
+                return match b {
+                    SigArgBinding::Slot(s) => Some(s),
+                    SigArgBinding::ParentExpr(pe) => env_root_param(env.parent?, pe),
+                };
+            }
+            if env.parent.is_none() {
+                return env
+                    .root_params
+                    .iter()
+                    .position(|&p| p == n.as_str())
+                    .map(|i| i as u32);
+            }
+            None
+        }
+        OwnedExprKind::ResolvedDef { name, .. } if env.parent.is_none() => env
+            .root_params
+            .iter()
+            .position(|&p| p == name.as_str())
+            .map(|i| i as u32),
+        OwnedExprKind::Path { segments, .. } if segments.len() == 1 && env.parent.is_none() => {
+            let n = segments[0].name.as_str();
+            env.root_params
+                .iter()
+                .position(|&p| p == n)
+                .map(|i| i as u32)
+        }
+        OwnedExprKind::Projection(base, _)
+        | OwnedExprKind::Deref(base)
+        | OwnedExprKind::Ref(base)
+        | OwnedExprKind::TakeCell(base)
+        | OwnedExprKind::TakeReach(base)
+        | OwnedExprKind::TakeRefCell { target: base, .. } => env_root_param(env, *base),
+        OwnedExprKind::Application(base, args) | OwnedExprKind::ExtendedApplication(base, args) => {
+            if let Some(slot) = env_root_param(env, *base) {
+                return Some(slot);
+            }
+            for a in args {
+                if let Some(slot) = env_root_param(env, owned_arg_expr(a)) {
+                    return Some(slot);
+                }
+            }
+            None
+        }
+        _ => None,
+    }
+}
+
+fn env_is_bare_root_param(env: &SigSubstEnv<'_>, expr: OwnedExprId) -> bool {
+    let (env, expr) = env_unwrap_transparent(env, expr);
+    if expr.is_none() {
+        return false;
+    }
+    let inner = match &env.file.expr(expr).kind {
+        OwnedExprKind::TakeRefCell { target, .. }
+        | OwnedExprKind::TakeCell(target)
+        | OwnedExprKind::TakeReach(target) => *target,
+        _ => expr,
+    };
+    let (env, inner) = env_unwrap_transparent(env, inner);
+    if inner.is_none() {
+        return false;
+    }
+    match &env.file.expr(inner).kind {
+        OwnedExprKind::SelfValue => {
+            matches!(env.lookup_binding("self"), Some(SigArgBinding::Slot(_)))
+                || (env.parent.is_none() && env.root_params.contains(&"self"))
+        }
+        OwnedExprKind::ResolvedLocal(n, _)
+        | OwnedExprKind::ResolvedFnParam(n, _)
+        | OwnedExprKind::UnresolvedIdent(n) => {
+            matches!(env.lookup_binding(n.as_str()), Some(SigArgBinding::Slot(_)))
+                || (env.parent.is_none() && env.root_params.contains(&n.as_str()))
         }
         _ => false,
     }
 }
 
-fn parse_callback_refinement_guarantees(
-    pt: &mut PerThread<'_>,
-    file: &OwnedFileHir,
-    mut expr_id: OwnedExprId,
-) -> Option<u8> {
-    for _ in 0..4 {
-        if expr_id.is_none() {
-            return None;
+fn env_env_view(
+    pool: &semantic_pool::SemanticPool,
+    env: &SigSubstEnv<'_>,
+    expr: OwnedExprId,
+) -> Option<u32> {
+    let (env, expr) = env_unwrap_transparent(env, expr);
+    if expr.is_none() {
+        return None;
+    }
+    let (actual_env, actual) = match &env.file.expr(expr).kind {
+        OwnedExprKind::Application(head, args) | OwnedExprKind::ExtendedApplication(head, args)
+            if env_root_param(env, *head).is_none() =>
+        {
+            let [OwnedArg::Positional(arg)] = args.as_slice() else {
+                return None;
+            };
+            env_unwrap_transparent(env, *arg)
         }
-        match &file.expr(expr_id).kind {
-            OwnedExprKind::Block(blk) if blk.stmts.is_empty() => {
-                expr_id = blk.expr?;
+        _ => (env, expr),
+    };
+    if actual_env.parent.is_some() || actual.is_none() {
+        return None;
+    }
+    let name = match &actual_env.file.expr(actual).kind {
+        OwnedExprKind::ResolvedClauseParam(name, _) | OwnedExprKind::UnresolvedIdent(name) => {
+            name.as_str()
+        }
+        _ => return None,
+    };
+    actual_env
+        .root_clauses
+        .iter()
+        .filter(|p| p.sort == Sort::Runtime)
+        .position(|p| p.name.get().is_some_and(|n| pool.sym_str(n) == name))
+        .map(|i| i as u32)
+}
+
+fn env_extract_call_param_and_args(
+    env: &SigSubstEnv<'_>,
+    call: OwnedExprId,
+) -> Option<(u32, SmallVec<[u32; 4]>)> {
+    let (env, call) = env_unwrap_transparent(env, call);
+    let (callee, args) = match &env.file.expr(call).kind {
+        OwnedExprKind::Application(c, a) | OwnedExprKind::ExtendedApplication(c, a) => (*c, a),
+        _ => return None,
+    };
+    let fn_slot = env_root_param(env, callee)?;
+    let mut arg_slots = SmallVec::<[u32; 4]>::new();
+    for a in args {
+        let slot = env_root_param(env, owned_arg_expr(a)).unwrap_or(u32::MAX);
+        arg_slots.push(slot);
+    }
+    Some((fn_slot, arg_slots))
+}
+
+fn is_primitive_spec_combinator_name(name: &str) -> bool {
+    matches!(
+        name,
+        "read"
+            | "mem_read_eff"
+            | "write"
+            | "mem_write_eff"
+            | "modify"
+            | "mem_modify_eff"
+            | "kill"
+            | "mem_kill_eff"
+            | "move"
+            | "connect"
+            | "mem_connect"
+            | "mem_connect_eff"
+            | "system"
+            | "mem_system_eff"
+            | "empty_effect"
+            | "mem_empty_eff"
+            | "alloc"
+            | "mem_alloc_eff"
+            | "empty_view"
+            | "mem_empty_view"
+            | "union_view"
+            | "carried_view"
+            | "separated"
+            | "sub_view"
+            | "reach_subset"
+            | "reach_static"
+            | "repeatable"
+            | "nonescaping_args"
+            | "returns_only"
+    )
+}
+
+fn env_receiver_term(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    env: &SigSubstEnv<'_>,
+    expr: OwnedExprId,
+) -> Option<TermId> {
+    let (env, expr) = env_unwrap_transparent(env, expr);
+    if expr.is_none() {
+        return None;
+    }
+    if let Some((slot, path)) = env_param_path_inner(exec, pt, env, expr, SigPathMode::General) {
+        let mut ty = *env.root_domains.get(slot as usize)?;
+        for idx in path {
+            while let TermData::Pointer(inner) | TermData::Lift(inner) = pt.fcu.pool.view(ty) {
+                ty = inner;
             }
-            _ => break,
+            let TermData::Nominal { decl, args } = pt.fcu.pool.view(ty) else {
+                return None;
+            };
+            let args: SmallVec<[TermId; 4]> = args.into_iter().collect();
+            let hdr = pt.ensure_nominal_header(decl, exec).ok().copied()?;
+            let fields = pt.fcu.pool.extra_slice(hdr.fields);
+            let field_ty = TermId(*fields.get(idx as usize * 2 + 1)?);
+            ty = semantic_pool::subst_term(&pt.fcu.pool, pt.tid, field_ty, 0, &args);
+        }
+        while let TermData::Pointer(inner) | TermData::Lift(inner) = pt.fcu.pool.view(ty) {
+            ty = inner;
+        }
+        return Some(ty);
+    }
+    None
+}
+
+fn resolve_expandable_spec_fn(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    env: &SigSubstEnv<'_>,
+    head: OwnedExprId,
+    args: &[OwnedArg],
+    active_decls: &[DeclId],
+) -> Option<(
+    DeclId,
+    std::sync::Arc<OwnedFileHir>,
+    OwnedItem,
+    SmallVec<[(usize, OwnedExprId); 4]>,
+)> {
+    if active_decls.len() >= 16 || head.is_none() {
+        return None;
+    }
+    let mut implicit_receiver: Option<OwnedExprId> = None;
+    let decl = if let Some(d) = resolve_expr_to_decl(pt, env.file, head) {
+        d
+    } else {
+        let stripped = match &env.file.expr(head).kind {
+            OwnedExprKind::NFApplication(inner, _) => *inner,
+            _ => head,
+        };
+        let OwnedExprKind::Projection(base, method_name) = &env.file.expr(stripped).kind else {
+            return None;
+        };
+        let recv_ty = env_receiver_term(exec, pt, env, *base)?;
+        let key = fcu_tyres::type_head_key_of_term(&pt.fcu.pool, recv_ty);
+        let sym = pt.fcu.pool.intern_sym(pt.tid, method_name);
+        let cands = lookup_inherent_for_head(pt.fcu, pt.tid, key, sym);
+        let [method] = cands.as_slice() else {
+            return None;
+        };
+        implicit_receiver = Some(*base);
+        *method
+    };
+    if active_decls.contains(&decl) {
+        return None;
+    }
+    let meta = pt.fcu.decls.meta(decl)?;
+    if !meta.flags.contains(DeclFlags::IS_SPEC) {
+        return None;
+    }
+    if crate::ptc_bridge::is_verification_or_builtin_package_decl(pt.fcu, decl)
+        && is_primitive_spec_combinator_name(pt.fcu.pool.sym_str(meta.name))
+    {
+        return None;
+    }
+    let (spec_file, spec_item) = exec.load_decl_hir(pt.fcu, decl)?;
+    let OwnedItemKind::Fn(spec_sig, body_id) = &spec_item.kind else {
+        return None;
+    };
+    if !spec_sig.modifiers.is_spec || body_id.is_none() {
+        return None;
+    }
+    let mut param_args: SmallVec<[(usize, OwnedExprId); 4]> = SmallVec::new();
+    let mut next_pos = 0usize;
+    if let Some(recv) = implicit_receiver
+        && !spec_sig.params.is_empty()
+    {
+        param_args.push((0, recv));
+        next_pos = 1;
+    }
+    for arg in args {
+        match arg {
+            OwnedArg::Named(name, e) | OwnedArg::Property(name, e) => {
+                if let Some(idx) = spec_sig.params.iter().position(|p| p.name == *name) {
+                    param_args.push((idx, *e));
+                }
+            }
+            OwnedArg::Positional(e)
+            | OwnedArg::Implicit(e)
+            | OwnedArg::Expand(e)
+            | OwnedArg::PostLambda(e) => {
+                if next_pos < spec_sig.params.len() {
+                    param_args.push((next_pos, *e));
+                    next_pos += 1;
+                }
+            }
         }
     }
-    match &file.expr(expr_id).kind {
+    Some((decl, spec_file, spec_item, param_args))
+}
+
+fn build_spec_child_bindings<'a>(
+    spec_sig: &'a crate::hir_repr::OwnedFnSig,
+    param_args: &[(usize, OwnedExprId)],
+) -> Vec<(&'a str, SigArgBinding)> {
+    let mut bindings = Vec::with_capacity(param_args.len());
+    for &(idx, arg_expr) in param_args {
+        if let Some(p) = spec_sig.params.get(idx) {
+            let pname = if p.name.is_empty() && matches!(p.ty.kind, OwnedTyParamKind::Itself { .. })
+            {
+                "self"
+            } else {
+                p.name.as_str()
+            };
+            bindings.push((pname, SigArgBinding::ParentExpr(arg_expr)));
+        }
+    }
+    bindings
+}
+
+pub(crate) fn is_callback_value_refinement_expr(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    file: &OwnedFileHir,
+    expr_id: OwnedExprId,
+) -> bool {
+    parse_callback_refinement_guarantees(exec, pt, file, expr_id).is_some()
+}
+
+fn parse_callback_refinement_guarantees(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    file: &OwnedFileHir,
+    expr_id: OwnedExprId,
+) -> Option<u8> {
+    let root_env = SigSubstEnv::root_for_refinement(file);
+    let mut active = Vec::new();
+    parse_callback_refinement_guarantees_env(exec, pt, &root_env, expr_id, &mut active)
+}
+
+fn parse_callback_refinement_guarantees_env(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    env: &SigSubstEnv<'_>,
+    expr_id: OwnedExprId,
+    active_decls: &mut Vec<DeclId>,
+) -> Option<u8> {
+    let (env, expr_id) = env_unwrap_transparent(env, expr_id);
+    if expr_id.is_none() {
+        return None;
+    }
+    match &env.file.expr(expr_id).kind {
+        OwnedExprKind::Block(blk) => {
+            let tail = sig_block_value(env.file, blk)?;
+            parse_callback_refinement_guarantees_env(exec, pt, env, tail, active_decls)
+        }
         OwnedExprKind::Binary(crate::hir_repr::OwnedBinOp::And, l, r) => {
-            let lg = parse_callback_refinement_guarantees(pt, file, *l)?;
-            let rg = parse_callback_refinement_guarantees(pt, file, *r)?;
+            let lg = parse_callback_refinement_guarantees_env(exec, pt, env, *l, active_decls)?;
+            let rg = parse_callback_refinement_guarantees_env(exec, pt, env, *r, active_decls)?;
             Some(lg | rg)
         }
-        OwnedExprKind::Application(head, args) | OwnedExprKind::ExtendedApplication(head, args)
-            if args.len() == 1 =>
-        {
-            let arg_expr = match &args[0] {
-                OwnedArg::Positional(e)
-                | OwnedArg::Named(_, e)
-                | OwnedArg::Property(_, e)
-                | OwnedArg::Implicit(e)
-                | OwnedArg::Expand(e)
-                | OwnedArg::PostLambda(e) => *e,
-            };
-            if !matches!(
-                file.expr(arg_expr).kind,
-                OwnedExprKind::RefinementValueSubject
-            ) {
-                return None;
-            }
-            let pred_name = match resolve_expr_to_decl(pt, file, *head) {
-                Some(decl)
-                    if crate::ptc_bridge::is_verification_or_builtin_package_decl(pt.fcu, decl) =>
-                {
-                    pt.fcu.decls.meta(decl).map(|m| pt.fcu.pool.sym_str(m.name))
+        OwnedExprKind::Application(head, args) | OwnedExprKind::ExtendedApplication(head, args) => {
+            if args.len() == 1 && env_is_refinement_subject(env, owned_arg_expr(&args[0])) {
+                let pred_name = match resolve_expr_to_decl(pt, env.file, *head) {
+                    Some(decl)
+                        if crate::ptc_bridge::is_verification_or_builtin_package_decl(
+                            pt.fcu, decl,
+                        ) =>
+                    {
+                        pt.fcu.decls.meta(decl).map(|m| pt.fcu.pool.sym_str(m.name))
+                    }
+                    Some(_) => None,
+                    None => sig_expr_head_name(env.file, *head),
+                };
+                match pred_name {
+                    Some("repeatable") => {
+                        return Some(semantic_pool::callback_guarantee::REPEATABLE);
+                    }
+                    Some("returns_only") => {
+                        return Some(semantic_pool::callback_guarantee::RETURNS_ONLY);
+                    }
+                    Some("nonescaping_args") => {
+                        return Some(semantic_pool::callback_guarantee::NONESCAPING_ARGS);
+                    }
+                    _ => {}
                 }
-                Some(_) => None,
-                None => sig_expr_head_name(file, *head),
-            };
-            match pred_name {
-                Some("repeatable") => Some(semantic_pool::callback_guarantee::REPEATABLE),
-                Some("returns_only") => Some(semantic_pool::callback_guarantee::RETURNS_ONLY),
-                Some("nonescaping_args") => {
-                    Some(semantic_pool::callback_guarantee::NONESCAPING_ARGS)
-                }
-                _ => None,
             }
+            if let Some((decl, spec_file, spec_item, param_args)) =
+                resolve_expandable_spec_fn(exec, pt, env, *head, args, active_decls)
+                && let OwnedItemKind::Fn(spec_sig, body_id) = &spec_item.kind
+            {
+                let bindings = build_spec_child_bindings(spec_sig, &param_args);
+                let child_env = env.child(&spec_file, bindings);
+                active_decls.push(decl);
+                let res = parse_callback_refinement_guarantees_env(
+                    exec,
+                    pt,
+                    &child_env,
+                    spec_file.body(*body_id).value,
+                    active_decls,
+                );
+                active_decls.pop();
+                return res;
+            }
+            None
         }
         _ => None,
     }
 }
 
 pub(crate) fn collect_type_value_refinements(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
     file: &OwnedFileHir,
     ty_expr: OwnedExprId,
     out: &mut Vec<OwnedExprId>,
@@ -11004,22 +11574,24 @@ pub(crate) fn collect_type_value_refinements(
     match &file.expr(ty_expr).kind {
         OwnedExprKind::RefinedType { requirement, base } => {
             if expr_mentions_value_refinement_subject(file, *requirement)
-                && !is_callback_value_refinement_expr(file, *requirement)
+                && !is_callback_value_refinement_expr(exec, pt, file, *requirement)
             {
                 out.push(*requirement);
             }
-            collect_type_value_refinements(file, *base, out);
+            collect_type_value_refinements(exec, pt, file, *base, out);
         }
         OwnedExprKind::ReachabilityQualifiedType { inner: base, .. }
         | OwnedExprKind::EffectQualifiedType(_, base)
         | OwnedExprKind::ErrorQualifiedType(_, base) => {
-            collect_type_value_refinements(file, *base, out);
+            collect_type_value_refinements(exec, pt, file, *base, out);
         }
         _ => {}
     }
 }
 
 pub(crate) fn collect_param_value_refinements(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
     file: &OwnedFileHir,
     param: &crate::hir_repr::OwnedFnParam,
     out: &mut Vec<OwnedExprId>,
@@ -11030,23 +11602,107 @@ pub(crate) fn collect_param_value_refinements(
         | OwnedTyParamKind::Optional(_, e, _) => Some(*e),
         _ => None,
     } {
-        collect_type_value_refinements(file, ty_expr, out);
+        collect_type_value_refinements(exec, pt, file, ty_expr, out);
+    }
+}
+
+fn is_spec_bool_expr_pure_non_runtime(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    file: &OwnedFileHir,
+    id: OwnedExprId,
+    active_decls: &mut Vec<DeclId>,
+) -> bool {
+    if id.is_none() {
+        return false;
+    }
+    match &file.expr(id).kind {
+        OwnedExprKind::Block(b) => sig_block_value(file, b)
+            .is_some_and(|e| is_spec_bool_expr_pure_non_runtime(exec, pt, file, e, active_decls)),
+        OwnedExprKind::Return(Some(v)) => {
+            is_spec_bool_expr_pure_non_runtime(exec, pt, file, *v, active_decls)
+        }
+        OwnedExprKind::Binary(
+            crate::hir_repr::OwnedBinOp::And | crate::hir_repr::OwnedBinOp::Or,
+            l,
+            r,
+        ) => {
+            is_spec_bool_expr_pure_non_runtime(exec, pt, file, *l, active_decls)
+                && is_spec_bool_expr_pure_non_runtime(exec, pt, file, *r, active_decls)
+        }
+        OwnedExprKind::Binary(_, l, _) if ghost_projection(file, *l).is_some() => true,
+        OwnedExprKind::TraitBound(..) => true,
+        OwnedExprKind::Unary(crate::hir_repr::OwnedUnOp::Not, inner) => {
+            is_spec_bool_expr_pure_non_runtime(exec, pt, file, *inner, active_decls)
+        }
+        OwnedExprKind::Application(head, _) | OwnedExprKind::ExtendedApplication(head, _) => {
+            if matches!(
+                sig_expr_head_name(file, *head),
+                Some(
+                    "repeatable"
+                        | "nonescaping_args"
+                        | "returns_only"
+                        | "sub_view"
+                        | "separated"
+                        | "reach_subset"
+                        | "reach_static"
+                )
+            ) {
+                return true;
+            }
+            if active_decls.len() >= 16 {
+                return false;
+            }
+            if let Some(decl) = resolve_expr_to_decl(pt, file, *head)
+                && !active_decls.contains(&decl)
+                && pt
+                    .fcu
+                    .decls
+                    .meta(decl)
+                    .is_some_and(|m| m.flags.contains(DeclFlags::IS_SPEC))
+                && let Some((spec_file, spec_item)) = exec.load_decl_hir(pt.fcu, decl)
+                && let OwnedItemKind::Fn(spec_sig, body_id) = &spec_item.kind
+                && spec_sig.modifiers.is_spec
+                && !body_id.is_none()
+            {
+                active_decls.push(decl);
+                let ok = is_spec_bool_expr_pure_non_runtime(
+                    exec,
+                    pt,
+                    &spec_file,
+                    spec_file.body(*body_id).value,
+                    active_decls,
+                );
+                active_decls.pop();
+                return ok;
+            }
+            false
+        }
+        _ => false,
     }
 }
 
 /// The signature collector validates and encodes every ghost conjunct.
 /// Preserve ordinary predicate subtrees intact for body elaboration.
 pub(crate) fn runtime_preconditions(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
     file: &OwnedFileHir,
     expr: OwnedExprId,
     out: &mut Vec<OwnedExprId>,
 ) {
-    fn split(file: &OwnedFileHir, id: OwnedExprId, out: &mut Vec<OwnedExprId>) -> bool {
+    fn split(
+        exec: &FcuElabExecutor,
+        pt: &mut PerThread<'_>,
+        file: &OwnedFileHir,
+        id: OwnedExprId,
+        out: &mut Vec<OwnedExprId>,
+    ) -> bool {
         match file.expr(id).kind {
             OwnedExprKind::Binary(crate::hir_repr::OwnedBinOp::And, l, r) => {
                 let start = out.len();
-                let left = split(file, l, out);
-                let right = split(file, r, out);
+                let left = split(exec, pt, file, l, out);
+                let right = split(exec, pt, file, r, out);
                 if left || right {
                     return true;
                 }
@@ -11059,63 +11715,146 @@ pub(crate) fn runtime_preconditions(
             {
                 return true;
             }
-            OwnedExprKind::Application(head, _) | OwnedExprKind::ExtendedApplication(head, _)
+            OwnedExprKind::Application(head, _) | OwnedExprKind::ExtendedApplication(head, _) => {
                 if matches!(
                     sig_expr_head_name(file, head),
                     Some(
                         "repeatable"
                             | "nonescaping_args"
+                            | "returns_only"
                             | "sub_view"
                             | "reach_subset"
                             | "reach_static"
                     )
-                ) =>
-            {
-                return true;
+                ) {
+                    return true;
+                }
+                let mut active = Vec::new();
+                if is_spec_bool_expr_pure_non_runtime(exec, pt, file, id, &mut active) {
+                    return true;
+                }
             }
             _ => {}
         }
         out.push(id);
         false
     }
-    split(file, expr, out);
+    split(exec, pt, file, expr, out);
 }
 
-// Keep these obligations in the signature so a caller does not need
-// the callee body. Never turn a projected field into its entire owner.
-fn collect_reach_requirements(
+fn collect_sig_separated_side_slots(
+    exec: &FcuElabExecutor,
     pt: &mut PerThread<'_>,
-    file: &OwnedFileHir,
+    env: &SigSubstEnv<'_>,
     expr: OwnedExprId,
-    params: &[&str],
-    domains: &[TermId],
+    active_decls: &mut Vec<DeclId>,
+    out: &mut SmallVec<[(u32, bool); 4]>,
+) {
+    let (env, expr) = env_unwrap_transparent(env, expr);
+    if expr.is_none() {
+        return;
+    }
+    match &env.file.expr(expr).kind {
+        OwnedExprKind::Block(b) => {
+            if let Some(tail) = sig_block_value(env.file, b) {
+                collect_sig_separated_side_slots(exec, pt, env, tail, active_decls, out);
+            }
+            return;
+        }
+        OwnedExprKind::Application(head, args) | OwnedExprKind::ExtendedApplication(head, args) => {
+            if sig_expr_head_name(env.file, *head) == Some("empty_view") {
+                return;
+            }
+            if sig_expr_head_name(env.file, *head) == Some("union_view") {
+                for a in args {
+                    collect_sig_separated_side_slots(
+                        exec,
+                        pt,
+                        env,
+                        owned_arg_expr(a),
+                        active_decls,
+                        out,
+                    );
+                }
+                return;
+            }
+            if let Some((decl, spec_file, spec_item, param_args)) =
+                resolve_expandable_spec_fn(exec, pt, env, *head, args, active_decls)
+                && let OwnedItemKind::Fn(spec_sig, body_id) = &spec_item.kind
+            {
+                let bindings = build_spec_child_bindings(spec_sig, &param_args);
+                let child_env = env.child(&spec_file, bindings);
+                active_decls.push(decl);
+                collect_sig_separated_side_slots(
+                    exec,
+                    pt,
+                    &child_env,
+                    spec_file.body(*body_id).value,
+                    active_decls,
+                    out,
+                );
+                active_decls.pop();
+                return;
+            }
+        }
+        _ => {}
+    }
+    let carried = sig_carried_view_operand(pt, env.file, expr);
+    let inner = carried.unwrap_or(expr);
+    let slot = env_root_param(env, inner).or_else(|| {
+        env_env_view(&pt.fcu.pool, env, inner).map(|env_idx| env.root_params.len() as u32 + env_idx)
+    });
+    if let Some(s) = slot {
+        let entry = (s, carried.is_some());
+        if !out.contains(&entry) {
+            out.push(entry);
+        }
+    }
+}
+
+/// Unified `requires` guarantee collector supporting recursive `spec fn -> bool` expansion.
+fn collect_sig_requires_guarantees_env(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    env: &SigSubstEnv<'_>,
+    expr: OwnedExprId,
+    active_decls: &mut Vec<DeclId>,
     out: &mut Vec<u32>,
 ) -> Result<(), OwnedExprId> {
+    let (env, expr) = env_unwrap_transparent(env, expr);
     if expr.is_none() {
         return Ok(());
     }
-    match &file.expr(expr).kind {
+    match &env.file.expr(expr).kind {
+        OwnedExprKind::Block(b) => {
+            if let Some(tail) = sig_block_value(env.file, b) {
+                collect_sig_requires_guarantees_env(exec, pt, env, tail, active_decls, out)?;
+            }
+        }
         OwnedExprKind::Binary(crate::hir_repr::OwnedBinOp::And, l, r) => {
-            collect_reach_requirements(pt, file, *l, params, domains, out)?;
-            collect_reach_requirements(pt, file, *r, params, domains, out)?;
+            collect_sig_requires_guarantees_env(exec, pt, env, *l, active_decls, out)?;
+            collect_sig_requires_guarantees_env(exec, pt, env, *r, active_decls, out)?;
         }
         OwnedExprKind::Binary(op, left, right) => {
             use crate::hir_repr::OwnedBinOp;
-            let Some((owner, field)) = ghost_projection(file, *left) else {
+            let Some((owner, field)) = ghost_projection(env.file, *left) else {
                 return Ok(());
             };
-            let slot = sig_expr_root_param(file, owner, params).ok_or(owner)?;
-            if !matches!(
-                file.expr(owner).kind,
-                OwnedExprKind::SelfValue
-                    | OwnedExprKind::ResolvedFnParam(..)
-                    | OwnedExprKind::ResolvedLocal(..)
-                    | OwnedExprKind::UnresolvedIdent(_)
-                    | OwnedExprKind::ResolvedDef { .. }
-            ) {
+            let (owner_env, owner_unwrapped) = env_unwrap_transparent(env, owner);
+            let slot = env_root_param(owner_env, owner_unwrapped).ok_or(owner)?;
+            if !env_is_bare_root_param(owner_env, owner_unwrapped)
+                && !matches!(
+                    owner_env.file.expr(owner_unwrapped).kind,
+                    OwnedExprKind::ResolvedDef { .. }
+                )
+            {
                 return Err(owner);
             }
-            let is_pointer = match pt.fcu.pool.view(*domains.get(slot as usize).ok_or(owner)?) {
+            let is_pointer = match pt
+                .fcu
+                .pool
+                .view(*env.root_domains.get(slot as usize).ok_or(owner)?)
+            {
                 TermData::Pointer(_) => true,
                 TermData::Nominal { decl, .. }
                     if pt
@@ -11133,7 +11872,8 @@ fn collect_reach_requirements(
                 }
                 _ => return Err(owner),
             };
-            let fact = match (field, op, &file.expr(*right).kind) {
+            let (right_env, right_unwrapped) = env_unwrap_transparent(env, *right);
+            let fact = match (field, op, &right_env.file.expr(right_unwrapped).kind) {
                 ("mutability", OwnedBinOp::Eq, OwnedExprKind::Lit(OwnedLit::Symbol(mode))) => {
                     match mode.as_str() {
                         "writable" => SignatureGuarantee::GhostWritable(slot),
@@ -11155,65 +11895,150 @@ fn collect_reach_requirements(
             fact.encode(out);
         }
         OwnedExprKind::Application(head, args) | OwnedExprKind::ExtendedApplication(head, args) => {
-            let Some(decl) = resolve_expr_to_decl(pt, file, *head) else {
-                return Ok(());
+            let resolved_decl = resolve_expr_to_decl(pt, env.file, *head);
+            let is_verif_or_builtin = resolved_decl.is_some_and(|d| {
+                crate::ptc_bridge::is_verification_or_builtin_package_decl(pt.fcu, d)
+            });
+            let builtin_pred_name = match resolved_decl {
+                Some(decl) if is_verif_or_builtin => {
+                    pt.fcu.decls.meta(decl).map(|m| pt.fcu.pool.sym_str(m.name))
+                }
+                Some(_) => None,
+                None => sig_expr_head_name(env.file, *head),
             };
-            if !crate::ptc_bridge::is_verification_or_builtin_package_decl(pt.fcu, decl) {
-                return Ok(());
+            if let Some(name) = builtin_pred_name {
+                match (name, args.as_slice()) {
+                    ("separated", [a, b]) => {
+                        let mut lhs_slots = SmallVec::new();
+                        let mut rhs_slots = SmallVec::new();
+                        collect_sig_separated_side_slots(
+                            exec,
+                            pt,
+                            env,
+                            owned_arg_expr(a),
+                            active_decls,
+                            &mut lhs_slots,
+                        );
+                        collect_sig_separated_side_slots(
+                            exec,
+                            pt,
+                            env,
+                            owned_arg_expr(b),
+                            active_decls,
+                            &mut rhs_slots,
+                        );
+                        for &(pa, a_is_carried) in &lhs_slots {
+                            for &(pb, b_is_carried) in &rhs_slots {
+                                if pa != pb {
+                                    let mask =
+                                        (u32::from(a_is_carried)) | (u32::from(b_is_carried) << 1);
+                                    if mask != 0 {
+                                        SignatureGuarantee::SeparatedCarried(pa, pb, mask)
+                                            .encode(out);
+                                    } else {
+                                        SignatureGuarantee::Separated(pa, pb).encode(out);
+                                    }
+                                }
+                            }
+                        }
+                        return Ok(());
+                    }
+                    ("repeatable" | "returns_only", [arg]) => {
+                        if let Some(slot) = env_root_param(env, owned_arg_expr(arg)) {
+                            if name == "returns_only" {
+                                SignatureGuarantee::ReturnsOnly(slot).encode(out);
+                            } else {
+                                SignatureGuarantee::Repeatable(slot).encode(out);
+                            }
+                        }
+                        return Ok(());
+                    }
+                    ("reach_static" | "reach_subset" | "sub_view" | "nonescaping_args", _)
+                        if resolved_decl.is_some() =>
+                    {
+                        let view_slot = |arg: &OwnedArg| -> Result<u32, OwnedExprId> {
+                            let OwnedArg::Positional(id) = arg else {
+                                return Err(expr);
+                            };
+                            let (a_env, a_id) = env_unwrap_transparent(env, *id);
+                            let inner = match &a_env.file.expr(a_id).kind {
+                                OwnedExprKind::TakeReach(e)
+                                | OwnedExprKind::TakeCell(e)
+                                | OwnedExprKind::TakeRefCell { target: e, .. } => *e,
+                                _ => a_id,
+                            };
+                            let (i_env, inner) = env_unwrap_transparent(a_env, inner);
+                            match &i_env.file.expr(inner).kind {
+                                OwnedExprKind::ResolvedFnParam(..)
+                                | OwnedExprKind::SelfValue
+                                | OwnedExprKind::UnresolvedIdent(_)
+                                | OwnedExprKind::ResolvedLocal(..)
+                                | OwnedExprKind::ResolvedDef { .. }
+                                | OwnedExprKind::Path { .. } => {
+                                    env_root_param(i_env, inner).ok_or(*id)
+                                }
+                                _ => Err(*id),
+                            }
+                        };
+                        match (name, args.as_slice()) {
+                            ("reach_static", [a]) => SignatureGuarantee::SubViewRoot(
+                                view_slot(a)?,
+                                body_ir::MemoryRootKind::Immortal as u32,
+                            )
+                            .encode(out),
+                            ("reach_subset", [a, b]) => {
+                                SignatureGuarantee::SubView(view_slot(a)?, view_slot(b)?)
+                                    .encode(out);
+                            }
+                            ("sub_view", [a, b]) => {
+                                let OwnedArg::Positional(b_id) = b else {
+                                    return Err(expr);
+                                };
+                                let lhs = view_slot(a)?;
+                                let (b_env, b_u) = env_unwrap_transparent(env, *b_id);
+                                if let Some(root) = sig_memory_root(b_env.file, b_u) {
+                                    SignatureGuarantee::SubViewRoot(lhs, root).encode(out);
+                                } else {
+                                    SignatureGuarantee::SubView(lhs, view_slot(b)?).encode(out);
+                                }
+                            }
+                            ("nonescaping_args", [f]) => {
+                                SignatureGuarantee::NonescapingArgs(view_slot(f)?).encode(out);
+                            }
+                            _ => return Err(expr),
+                        }
+                        return Ok(());
+                    }
+                    ("nonescaping_args", [arg]) => {
+                        if let Some(slot) = env_root_param(env, owned_arg_expr(arg)) {
+                            SignatureGuarantee::NonescapingArgs(slot).encode(out);
+                        }
+                        return Ok(());
+                    }
+                    _ => {}
+                }
             }
-            let Some(meta) = pt.fcu.decls.meta(decl) else {
-                return Ok(());
-            };
-            let name = pt.fcu.pool.sym_str(meta.name);
-            let view_slot = |arg: &OwnedArg| {
-                let OwnedArg::Positional(id) = arg else {
-                    return Err(expr);
-                };
-                let inner = match &file.expr(*id).kind {
-                    OwnedExprKind::TakeReach(e)
-                    | OwnedExprKind::TakeCell(e)
-                    | OwnedExprKind::TakeRefCell { target: e, .. } => *e,
-                    _ => *id,
-                };
-                match &file.expr(inner).kind {
-                    OwnedExprKind::ResolvedFnParam(..)
-                    | OwnedExprKind::SelfValue
-                    | OwnedExprKind::UnresolvedIdent(_)
-                    | OwnedExprKind::ResolvedLocal(..)
-                    | OwnedExprKind::ResolvedDef { .. }
-                    | OwnedExprKind::Path { .. } => {
-                        sig_expr_root_param(file, inner, params).ok_or(*id)
-                    }
-                    _ => Err(*id),
-                }
-            };
-            match (name, args.as_slice()) {
-                ("reach_static", [a]) => SignatureGuarantee::SubViewRoot(
-                    view_slot(a)?,
-                    body_ir::MemoryRootKind::Immortal as u32,
-                )
-                .encode(out),
-                ("reach_subset", [a, b]) => {
-                    SignatureGuarantee::SubView(view_slot(a)?, view_slot(b)?).encode(out)
-                }
-                ("sub_view", [a, b]) => {
-                    let OwnedArg::Positional(b_id) = b else {
-                        return Err(expr);
-                    };
-                    let lhs = view_slot(a)?;
-                    if let Some(root) = sig_memory_root(file, *b_id) {
-                        SignatureGuarantee::SubViewRoot(lhs, root).encode(out);
-                    } else {
-                        SignatureGuarantee::SubView(lhs, view_slot(b)?).encode(out);
-                    }
-                }
-                ("nonescaping_args", [f]) => {
-                    SignatureGuarantee::NonescapingArgs(view_slot(f)?).encode(out);
-                }
-                ("reach_static" | "reach_subset" | "sub_view" | "nonescaping_args", _) => {
+            if let Some((decl, spec_file, spec_item, param_args)) =
+                resolve_expandable_spec_fn(exec, pt, env, *head, args, active_decls)
+                && let OwnedItemKind::Fn(spec_sig, body_id) = &spec_item.kind
+            {
+                let bindings = build_spec_child_bindings(spec_sig, &param_args);
+                let child_env = env.child(&spec_file, bindings);
+                active_decls.push(decl);
+                let res = collect_sig_requires_guarantees_env(
+                    exec,
+                    pt,
+                    &child_env,
+                    spec_file.body(*body_id).value,
+                    active_decls,
+                    out,
+                );
+                active_decls.pop();
+                // Map any diagnostic span from inside the expanded spec fn back to the
+                // caller's call expression so span indexing stays in Frame 0's file.
+                if res.is_err() {
                     return Err(expr);
                 }
-                _ => {}
             }
         }
         _ => {}
@@ -11268,119 +12093,6 @@ fn sig_carried_view_operand(
     }
 }
 
-fn collect_sig_callback_guarantees(
-    pt: &mut PerThread<'_>,
-    file: &OwnedFileHir,
-    expr: OwnedExprId,
-    params: &[&str],
-    out: &mut Vec<u32>,
-) {
-    if expr.is_none() {
-        return;
-    }
-    match &file.expr(expr).kind {
-        OwnedExprKind::Binary(crate::hir_repr::OwnedBinOp::And, l, r) => {
-            collect_sig_callback_guarantees(pt, file, *l, params, out);
-            collect_sig_callback_guarantees(pt, file, *r, params, out);
-        }
-        OwnedExprKind::Application(head, args) | OwnedExprKind::ExtendedApplication(head, args)
-            if args.len() == 1 =>
-        {
-            let pred_name = match resolve_expr_to_decl(pt, file, *head) {
-                Some(decl)
-                    if crate::ptc_bridge::is_verification_or_builtin_package_decl(pt.fcu, decl) =>
-                {
-                    pt.fcu.decls.meta(decl).map(|m| pt.fcu.pool.sym_str(m.name))
-                }
-                Some(_) => None,
-                None => sig_expr_head_name(file, *head),
-            };
-            let Some(pred_name) = pred_name else {
-                return;
-            };
-            if !matches!(
-                pred_name,
-                "repeatable" | "nonescaping_args" | "returns_only"
-            ) {
-                return;
-            }
-            let arg_expr = match &args[0] {
-                crate::hir_repr::OwnedArg::Positional(e)
-                | crate::hir_repr::OwnedArg::Named(_, e)
-                | crate::hir_repr::OwnedArg::Property(_, e)
-                | crate::hir_repr::OwnedArg::Implicit(e)
-                | crate::hir_repr::OwnedArg::Expand(e)
-                | crate::hir_repr::OwnedArg::PostLambda(e) => *e,
-            };
-            if let Some(slot) = sig_expr_root_param(file, arg_expr, params) {
-                if pred_name == "returns_only" {
-                    SignatureGuarantee::ReturnsOnly(slot).encode(out);
-                } else if pred_name == "repeatable" {
-                    SignatureGuarantee::Repeatable(slot).encode(out);
-                } else {
-                    SignatureGuarantee::NonescapingArgs(slot).encode(out);
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
-fn collect_sig_separated_pairs(
-    pt: &mut PerThread<'_>,
-    file: &OwnedFileHir,
-    expr: OwnedExprId,
-    params: &[&str],
-    clauses: &[ParamDecl],
-    out: &mut Vec<u32>,
-) {
-    if expr.is_none() {
-        return;
-    }
-    match &file.expr(expr).kind {
-        OwnedExprKind::Binary(crate::hir_repr::OwnedBinOp::And, l, r) => {
-            collect_sig_separated_pairs(pt, file, *l, params, clauses, out);
-            collect_sig_separated_pairs(pt, file, *r, params, clauses, out);
-        }
-        OwnedExprKind::Application(head, args) | OwnedExprKind::ExtendedApplication(head, args)
-            if sig_expr_head_name(file, *head) == Some("separated") && args.len() == 2 =>
-        {
-            let arg_expr = |a: &crate::hir_repr::OwnedArg| match a {
-                crate::hir_repr::OwnedArg::Positional(e)
-                | crate::hir_repr::OwnedArg::Named(_, e)
-                | crate::hir_repr::OwnedArg::Property(_, e)
-                | crate::hir_repr::OwnedArg::Implicit(e)
-                | crate::hir_repr::OwnedArg::Expand(e)
-                | crate::hir_repr::OwnedArg::PostLambda(e) => *e,
-            };
-            let a_raw = arg_expr(&args[0]);
-            let b_raw = arg_expr(&args[1]);
-            let a_carried = sig_carried_view_operand(pt, file, a_raw);
-            let b_carried = sig_carried_view_operand(pt, file, b_raw);
-            let a_inner = a_carried.unwrap_or(a_raw);
-            let b_inner = b_carried.unwrap_or(b_raw);
-            let resolve_slot = |e: OwnedExprId| {
-                sig_expr_root_param(file, e, params).or_else(|| {
-                    sig_env_view(&pt.fcu.pool, file, e, params, clauses)
-                        .map(|env_idx| params.len() as u32 + env_idx)
-                })
-            };
-            if let (Some(pa), Some(pb)) = (resolve_slot(a_inner), resolve_slot(b_inner)) {
-                if pa != pb {
-                    let mask =
-                        (u32::from(a_carried.is_some())) | (u32::from(b_carried.is_some()) << 1);
-                    if mask != 0 {
-                        SignatureGuarantee::SeparatedCarried(pa, pb, mask).encode(out);
-                    } else {
-                        SignatureGuarantee::Separated(pa, pb).encode(out);
-                    }
-                }
-            }
-        }
-        _ => {}
-    }
-}
-
 fn collect_pattern_slot_bindings<'a>(
     file: &'a OwnedFileHir,
     pat: crate::hir_repr::OwnedPatId,
@@ -11418,113 +12130,109 @@ fn collect_pattern_slot_bindings<'a>(
     }
 }
 
-fn sig_expr_root_param_with_bindings(
-    file: &OwnedFileHir,
-    mut expr: OwnedExprId,
-    params: &[&str],
-    bindings: &[(&str, u32)],
-) -> Option<u32> {
-    loop {
-        if expr.is_none() {
-            return None;
-        }
-        match &file.expr(expr).kind {
-            OwnedExprKind::UnresolvedIdent(n)
-            | OwnedExprKind::ResolvedLocal(n, _)
-            | OwnedExprKind::ResolvedFnParam(n, _) => {
-                if let Some((_, slot)) = bindings.iter().rev().find(|&&(bn, _)| bn == n.as_str()) {
-                    return Some(*slot);
-                }
-                return params
-                    .iter()
-                    .position(|&p| p == n.as_str())
-                    .map(|i| i as u32);
-            }
-            OwnedExprKind::Projection(base, _)
-            | OwnedExprKind::Deref(base)
-            | OwnedExprKind::Ref(base)
-            | OwnedExprKind::TakeCell(base)
-            | OwnedExprKind::TakeReach(base)
-            | OwnedExprKind::TakeRefCell { target: base, .. } => {
-                expr = *base;
-            }
-            _ => return sig_expr_root_param(file, expr, params),
-        }
-    }
-}
-
-fn extract_call_param_and_args(
-    file: &OwnedFileHir,
-    call: OwnedExprId,
-    params: &[&str],
-    bindings: &[(&str, u32)],
-) -> Option<(u32, SmallVec<[u32; 4]>)> {
-    let (callee, args) = match &file.expr(call).kind {
-        OwnedExprKind::Application(c, a) | OwnedExprKind::ExtendedApplication(c, a) => (*c, a),
-        _ => return None,
-    };
-    let fn_slot = sig_expr_root_param_with_bindings(file, callee, params, bindings)?;
-    let mut arg_slots = SmallVec::<[u32; 4]>::new();
-    for a in args {
-        let ae = match a {
-            OwnedArg::Positional(e)
-            | OwnedArg::Named(_, e)
-            | OwnedArg::Property(_, e)
-            | OwnedArg::Implicit(e)
-            | OwnedArg::Expand(e)
-            | OwnedArg::PostLambda(e) => *e,
-        };
-        let slot =
-            sig_expr_root_param_with_bindings(file, ae, params, bindings).unwrap_or(u32::MAX);
-        arg_slots.push(slot);
-    }
-    Some((fn_slot, arg_slots))
-}
-
 fn collect_refined_param_call_guarantees(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
     file: &OwnedFileHir,
     req_expr: OwnedExprId,
     slot: u32,
     out: &mut Vec<u32>,
 ) {
+    let root_env = SigSubstEnv::root_for_refinement(file);
+    let mut active = Vec::new();
+    collect_refined_param_call_guarantees_env(
+        exec,
+        pt,
+        &root_env,
+        req_expr,
+        slot,
+        &mut active,
+        out,
+    );
+}
+
+fn collect_refined_param_call_guarantees_env(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    env: &SigSubstEnv<'_>,
+    req_expr: OwnedExprId,
+    slot: u32,
+    active_decls: &mut Vec<DeclId>,
+    out: &mut Vec<u32>,
+) {
+    let (env, req_expr) = env_unwrap_transparent(env, req_expr);
     if req_expr.is_none() {
         return;
     }
-    match &file.expr(req_expr).kind {
+    match &env.file.expr(req_expr).kind {
+        OwnedExprKind::Block(b) => {
+            if let Some(tail) = sig_block_value(env.file, b) {
+                collect_refined_param_call_guarantees_env(
+                    exec,
+                    pt,
+                    env,
+                    tail,
+                    slot,
+                    active_decls,
+                    out,
+                );
+            }
+        }
         OwnedExprKind::Binary(crate::hir_repr::OwnedBinOp::And, l, r) => {
-            collect_refined_param_call_guarantees(file, *l, slot, out);
-            collect_refined_param_call_guarantees(file, *r, slot, out);
+            collect_refined_param_call_guarantees_env(exec, pt, env, *l, slot, active_decls, out);
+            collect_refined_param_call_guarantees_env(exec, pt, env, *r, slot, active_decls, out);
         }
         OwnedExprKind::Application(head, args) | OwnedExprKind::ExtendedApplication(head, args) => {
-            let is_itself = |e: OwnedExprId| -> bool {
-                let inner = match &file.expr(e).kind {
-                    OwnedExprKind::TakeReach(x) | OwnedExprKind::TakeCell(x) => *x,
-                    _ => e,
-                };
-                matches!(file.expr(inner).kind, OwnedExprKind::RefinementValueSubject)
-            };
-            match (sig_expr_head_name(file, *head), args.as_slice()) {
-                (Some("repeatable"), [OwnedArg::Positional(a)]) if is_itself(*a) => {
+            match (sig_expr_head_name(env.file, *head), args.as_slice()) {
+                (Some("repeatable"), [a]) if env_is_refinement_subject(env, owned_arg_expr(a)) => {
                     SignatureGuarantee::Repeatable(slot).encode(out);
+                    return;
                 }
-                (Some("returns_only"), [OwnedArg::Positional(a)]) if is_itself(*a) => {
-                    SignatureGuarantee::ReturnsOnly(slot).encode(out)
+                (Some("returns_only"), [a])
+                    if env_is_refinement_subject(env, owned_arg_expr(a)) =>
+                {
+                    SignatureGuarantee::ReturnsOnly(slot).encode(out);
+                    return;
                 }
-                (Some("nonescaping_args"), [OwnedArg::Positional(a)]) if is_itself(*a) => {
+                (Some("nonescaping_args"), [a])
+                    if env_is_refinement_subject(env, owned_arg_expr(a)) =>
+                {
                     SignatureGuarantee::NonescapingArgs(slot).encode(out);
+                    return;
                 }
-                (Some("reach_static"), [OwnedArg::Positional(a)]) if is_itself(*a) => {
+                (Some("reach_static"), [a])
+                    if env_is_refinement_subject(env, owned_arg_expr(a)) =>
+                {
                     SignatureGuarantee::SubViewRoot(slot, body_ir::MemoryRootKind::Immortal as u32)
                         .encode(out);
+                    return;
                 }
-                (Some("sub_view"), [OwnedArg::Positional(a), OwnedArg::Positional(b)])
-                    if is_itself(*a) =>
-                {
-                    if let Some(root) = sig_memory_root(file, *b) {
+                (Some("sub_view"), [a, b]) if env_is_refinement_subject(env, owned_arg_expr(a)) => {
+                    let (b_env, b_u) = env_unwrap_transparent(env, owned_arg_expr(b));
+                    if let Some(root) = sig_memory_root(b_env.file, b_u) {
                         SignatureGuarantee::SubViewRoot(slot, root).encode(out);
                     }
+                    return;
                 }
                 _ => {}
+            }
+            if let Some((decl, spec_file, spec_item, param_args)) =
+                resolve_expandable_spec_fn(exec, pt, env, *head, args, active_decls)
+                && let OwnedItemKind::Fn(spec_sig, body_id) = &spec_item.kind
+            {
+                let bindings = build_spec_child_bindings(spec_sig, &param_args);
+                let child_env = env.child(&spec_file, bindings);
+                active_decls.push(decl);
+                collect_refined_param_call_guarantees_env(
+                    exec,
+                    pt,
+                    &child_env,
+                    spec_file.body(*body_id).value,
+                    slot,
+                    active_decls,
+                    out,
+                );
+                active_decls.pop();
             }
         }
         _ => {}
@@ -11539,12 +12247,17 @@ pub(crate) fn extract_refined_call_contract_bits(
     file: &OwnedFileHir,
     ty_expr: OwnedExprId,
 ) -> u8 {
-    fn bits_from_req(file: &OwnedFileHir, req: OwnedExprId) -> u8 {
+    fn bits_from_req(
+        exec: &FcuElabExecutor,
+        pt: &mut PerThread<'_>,
+        file: &OwnedFileHir,
+        req: OwnedExprId,
+    ) -> u8 {
         if req.is_none() {
             return 0;
         }
         let mut words = Vec::new();
-        collect_refined_param_call_guarantees(file, req, 0, &mut words);
+        collect_refined_param_call_guarantees(exec, pt, file, req, 0, &mut words);
         let mut bits = 0u8;
         for g in SignatureGuarantee::decode(&words) {
             match g {
@@ -11565,10 +12278,10 @@ pub(crate) fn extract_refined_call_contract_bits(
     }
 
     let mut reqs = Vec::new();
-    collect_type_value_refinements(file, ty_expr, &mut reqs);
+    collect_type_value_refinements(exec, pt, file, ty_expr, &mut reqs);
     let mut bits = 0u8;
     for req in reqs {
-        bits |= bits_from_req(file, req);
+        bits |= bits_from_req(exec, pt, file, req);
     }
     if bits != 0 {
         return bits;
@@ -11584,23 +12297,124 @@ pub(crate) fn extract_refined_call_contract_bits(
         && let OwnedItemKind::TypeAlias { target, .. } = &alias_item.kind
     {
         let mut alias_reqs = Vec::new();
-        collect_type_value_refinements(&alias_file, *target, &mut alias_reqs);
+        collect_type_value_refinements(exec, pt, &alias_file, *target, &mut alias_reqs);
         for req in alias_reqs {
-            bits |= bits_from_req(&alias_file, req);
+            bits |= bits_from_req(exec, pt, &alias_file, req);
         }
     }
     bits
 }
 
 #[allow(clippy::too_many_arguments)]
-fn collect_sig_outcome_guarantees(
+fn collect_sig_kill_view_env(
     exec: &FcuElabExecutor,
     pt: &mut PerThread<'_>,
-    domains: &[TermId],
-    file: &OwnedFileHir,
+    env: &SigSubstEnv<'_>,
+    ae: OwnedExprId,
+    active_decls: &mut Vec<DeclId>,
+    out: &mut Vec<u32>,
+    has_kill: &mut bool,
+) {
+    let (env, ae) = env_unwrap_transparent(env, ae);
+    if ae.is_none() {
+        return;
+    }
+    match &env.file.expr(ae).kind {
+        OwnedExprKind::Application(head, args) | OwnedExprKind::ExtendedApplication(head, args) => {
+            if sig_expr_head_name(env.file, *head) == Some("empty_view") {
+                return;
+            }
+            if sig_expr_head_name(env.file, *head) == Some("union_view") {
+                for a in args {
+                    collect_sig_kill_view_env(
+                        exec,
+                        pt,
+                        env,
+                        owned_arg_expr(a),
+                        active_decls,
+                        out,
+                        has_kill,
+                    );
+                }
+                return;
+            }
+        }
+        _ => {}
+    }
+    if let Some(root) = sig_memory_root(env.file, ae) {
+        SignatureGuarantee::KillRegion(root).encode(out);
+        *has_kill = true;
+        return;
+    }
+    if let Some(slot) = env_root_param(env, ae) {
+        if env_is_bare_root_param(env, ae) {
+            SignatureGuarantee::Kill(slot).encode(out);
+        } else {
+            let inner = match &env.file.expr(ae).kind {
+                OwnedExprKind::TakeRefCell { target, .. }
+                | OwnedExprKind::TakeCell(target)
+                | OwnedExprKind::TakeReach(target) => *target,
+                _ => ae,
+            };
+            let (inner_env, inner) = env_unwrap_transparent(env, inner);
+            let kill_prefix = match &inner_env.file.expr(inner).kind {
+                OwnedExprKind::Application(head, _) => {
+                    if let OwnedExprKind::Projection(recv, _) = &inner_env.file.expr(*head).kind {
+                        env_param_path_inner(
+                            exec,
+                            pt,
+                            inner_env,
+                            *recv,
+                            SigPathMode::AllocationOwner,
+                        )
+                        .filter(|(s, _)| *s == slot)
+                        .map(|(_, p)| p)
+                        .unwrap_or_default()
+                    } else {
+                        SmallVec::new()
+                    }
+                }
+                _ => env_param_path(exec, pt, inner_env, inner)
+                    .filter(|(s, _)| *s == slot)
+                    .map(|(_, p)| p)
+                    .unwrap_or_default(),
+            };
+            let is_direct_alloc = if env.parent.is_none() {
+                storage_depth(
+                    exec,
+                    pt,
+                    env.file,
+                    ae,
+                    env.root_params,
+                    env.root_domains,
+                    &mut Vec::new(),
+                ) == Some(StorageDepth::Direct)
+            } else {
+                false
+            };
+            if kill_prefix.is_empty() {
+                if is_direct_alloc {
+                    SignatureGuarantee::KillAllocation(slot).encode(out);
+                } else {
+                    SignatureGuarantee::KillInterior(slot).encode(out);
+                }
+            } else if is_direct_alloc {
+                SignatureGuarantee::KillAllocationPath(slot, &kill_prefix).encode(out);
+            } else {
+                SignatureGuarantee::KillInteriorPath(slot, &kill_prefix).encode(out);
+            }
+        }
+        *has_kill = true;
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_sig_outcome_guarantees_env(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    env: &SigSubstEnv<'_>,
     expr: OwnedExprId,
-    params: &[&str],
-    bindings: &[(&str, u32)],
+    active_decls: &mut Vec<DeclId>,
     out: &mut Vec<u32>,
     has_system: &mut bool,
     has_empty: &mut bool,
@@ -11608,19 +12422,18 @@ fn collect_sig_outcome_guarantees(
     has_connect: &mut bool,
     has_call_outcomes: &mut bool,
 ) {
+    let (env, expr) = env_unwrap_transparent(env, expr);
     if expr.is_none() {
         return;
     }
-    match &file.expr(expr).kind {
+    match &env.file.expr(expr).kind {
         OwnedExprKind::Binary(crate::hir_repr::OwnedBinOp::And, l, r) => {
-            collect_sig_outcome_guarantees(
+            collect_sig_outcome_guarantees_env(
                 exec,
                 pt,
-                domains,
-                file,
+                env,
                 *l,
-                params,
-                bindings,
+                active_decls,
                 out,
                 has_system,
                 has_empty,
@@ -11628,14 +12441,12 @@ fn collect_sig_outcome_guarantees(
                 has_connect,
                 has_call_outcomes,
             );
-            collect_sig_outcome_guarantees(
+            collect_sig_outcome_guarantees_env(
                 exec,
                 pt,
-                domains,
-                file,
+                env,
                 *r,
-                params,
-                bindings,
+                active_decls,
                 out,
                 has_system,
                 has_empty,
@@ -11645,15 +12456,13 @@ fn collect_sig_outcome_guarantees(
             );
         }
         OwnedExprKind::Block(b) => {
-            if let Some(tail) = b.expr {
-                collect_sig_outcome_guarantees(
+            if let Some(tail) = sig_block_value(env.file, b) {
+                collect_sig_outcome_guarantees_env(
                     exec,
                     pt,
-                    domains,
-                    file,
+                    env,
                     tail,
-                    params,
-                    bindings,
+                    active_decls,
                     out,
                     has_system,
                     has_empty,
@@ -11664,15 +12473,13 @@ fn collect_sig_outcome_guarantees(
             }
         }
         OwnedExprKind::If(_, tb, eb) => {
-            if let Some(tail) = tb.expr {
-                collect_sig_outcome_guarantees(
+            if let Some(tail) = sig_block_value(env.file, tb) {
+                collect_sig_outcome_guarantees_env(
                     exec,
                     pt,
-                    domains,
-                    file,
+                    env,
                     tail,
-                    params,
-                    bindings,
+                    active_decls,
                     out,
                     has_system,
                     has_empty,
@@ -11682,14 +12489,12 @@ fn collect_sig_outcome_guarantees(
                 );
             }
             if let Some(else_e) = eb {
-                collect_sig_outcome_guarantees(
+                collect_sig_outcome_guarantees_env(
                     exec,
                     pt,
-                    domains,
-                    file,
+                    env,
                     *else_e,
-                    params,
-                    bindings,
+                    active_decls,
                     out,
                     has_system,
                     has_empty,
@@ -11700,21 +12505,23 @@ fn collect_sig_outcome_guarantees(
             }
         }
         OwnedExprKind::Match(scrutinee, arms) => {
-            let scrut_slot = sig_expr_root_param_with_bindings(file, *scrutinee, params, bindings);
+            let scrut_slot = env_root_param(env, *scrutinee);
             for arm in arms {
-                let mut arm_bindings: SmallVec<[(&str, u32); 4]> =
-                    bindings.iter().copied().collect();
+                let mut pat_slots: SmallVec<[(&str, u32); 4]> = SmallVec::new();
                 if let Some(slot) = scrut_slot {
-                    collect_pattern_slot_bindings(file, arm.pat, slot, &mut arm_bindings);
+                    collect_pattern_slot_bindings(env.file, arm.pat, slot, &mut pat_slots);
                 }
-                collect_sig_outcome_guarantees(
+                let extra: SmallVec<[(&str, SigArgBinding); 4]> = pat_slots
+                    .into_iter()
+                    .map(|(n, s)| (n, SigArgBinding::Slot(s)))
+                    .collect();
+                let arm_env = env.with_extra_bindings(&extra);
+                collect_sig_outcome_guarantees_env(
                     exec,
                     pt,
-                    domains,
-                    file,
+                    &arm_env,
                     arm.body,
-                    params,
-                    &arm_bindings,
+                    active_decls,
                     out,
                     has_system,
                     has_empty,
@@ -11725,58 +12532,39 @@ fn collect_sig_outcome_guarantees(
             }
         }
         OwnedExprKind::TakeCallOutcomes(call) => {
-            if let Some((fn_slot, arg_slots)) =
-                extract_call_param_and_args(file, *call, params, bindings)
-            {
+            if let Some((fn_slot, arg_slots)) = env_extract_call_param_and_args(env, *call) {
                 SignatureGuarantee::CallOutcomesParam(fn_slot, &arg_slots).encode(out);
                 *has_call_outcomes = true;
             }
         }
         OwnedExprKind::TakeDropOutcomes(target) => {
-            if let Some(slot) = sig_expr_root_param_with_bindings(file, *target, params, bindings) {
+            if let Some(slot) = env_root_param(env, *target) {
                 SignatureGuarantee::DropOutcomesParam(slot).encode(out);
                 *has_call_outcomes = true;
             }
         }
         OwnedExprKind::Application(head, args) | OwnedExprKind::ExtendedApplication(head, args) => {
-            match sig_expr_head_name(file, *head) {
+            match sig_expr_head_name(env.file, *head) {
                 Some("system" | "mem_system_eff") => {
                     *has_system = true;
+                    return;
                 }
                 Some("empty_effect" | "mem_empty_eff") => {
                     *has_empty = true;
+                    return;
                 }
                 Some("connect" | "mem_connect" | "mem_connect_eff") => {
                     if args.len() >= 2 {
-                        let arg0 = match &args[0] {
-                            OwnedArg::Positional(e)
-                            | OwnedArg::Named(_, e)
-                            | OwnedArg::Property(_, e)
-                            | OwnedArg::Implicit(e)
-                            | OwnedArg::Expand(e)
-                            | OwnedArg::PostLambda(e) => *e,
-                        };
-                        let arg1 = match &args[1] {
-                            OwnedArg::Positional(e)
-                            | OwnedArg::Named(_, e)
-                            | OwnedArg::Property(_, e)
-                            | OwnedArg::Implicit(e)
-                            | OwnedArg::Expand(e)
-                            | OwnedArg::PostLambda(e) => *e,
-                        };
-                        if let Some(src_slot) = sig_expr_root_param(file, arg0, params) {
-                            let dst_slot =
-                                sig_expr_root_param(file, arg1, params).unwrap_or(u32::MAX);
-                            // A load retains the value at the pointer or one of its
-                            // inline fields. The address of its carrier stays local.
-                            if let OwnedExprKind::Deref(base) = file.expr(arg0).kind
-                                && let Some((root, path)) = sig_param_path_inner(
+                        let (src_env, arg0) = env_unwrap_transparent(env, owned_arg_expr(&args[0]));
+                        let arg1 = owned_arg_expr(&args[1]);
+                        if let Some(src_slot) = env_root_param(src_env, arg0) {
+                            let dst_slot = env_root_param(env, arg1).unwrap_or(u32::MAX);
+                            if let OwnedExprKind::Deref(base) = src_env.file.expr(arg0).kind
+                                && let Some((root, path)) = env_param_path_inner(
                                     exec,
                                     pt,
-                                    file,
+                                    src_env,
                                     base,
-                                    params,
-                                    domains,
                                     SigPathMode::LoadedValue,
                                 )
                                 && root == src_slot
@@ -11789,93 +12577,51 @@ fn collect_sig_outcome_guarantees(
                             *has_connect = true;
                         }
                     }
+                    return;
                 }
                 Some("kill" | "mem_kill_eff") => {
                     for a in args {
-                        let ae = match a {
-                            crate::hir_repr::OwnedArg::Positional(e)
-                            | crate::hir_repr::OwnedArg::Named(_, e)
-                            | crate::hir_repr::OwnedArg::Property(_, e)
-                            | crate::hir_repr::OwnedArg::Implicit(e)
-                            | crate::hir_repr::OwnedArg::Expand(e)
-                            | crate::hir_repr::OwnedArg::PostLambda(e) => *e,
-                        };
-                        if let Some(root) = sig_memory_root(file, ae) {
-                            SignatureGuarantee::KillRegion(root).encode(out);
-                            *has_kill = true;
-                            continue;
-                        }
-                        if let Some(slot) = sig_expr_root_param(file, ae, params) {
-                            let inner = match &file.expr(ae).kind {
-                                OwnedExprKind::TakeRefCell { target, .. }
-                                | OwnedExprKind::TakeCell(target)
-                                | OwnedExprKind::TakeReach(target) => *target,
-                                _ => ae,
-                            };
-                            let is_bare_param = matches!(
-                                file.expr(inner).kind,
-                                OwnedExprKind::ResolvedLocal(_, _)
-                                    | OwnedExprKind::ResolvedFnParam(_, _)
-                                    | OwnedExprKind::UnresolvedIdent(_)
-                                    | OwnedExprKind::SelfValue
-                            );
-                            if is_bare_param {
-                                SignatureGuarantee::Kill(slot).encode(out);
-                            } else {
-                                let kill_prefix = match &file.expr(inner).kind {
-                                    OwnedExprKind::Application(head, _) => {
-                                        if let OwnedExprKind::Projection(recv, _) =
-                                            &file.expr(*head).kind
-                                        {
-                                            sig_param_path_inner(
-                                                exec,
-                                                pt,
-                                                file,
-                                                *recv,
-                                                params,
-                                                domains,
-                                                SigPathMode::AllocationOwner,
-                                            )
-                                            .filter(|(s, _)| *s == slot)
-                                            .map(|(_, p)| p)
-                                            .unwrap_or_default()
-                                        } else {
-                                            SmallVec::new()
-                                        }
-                                    }
-                                    _ => sig_param_path(exec, pt, file, inner, params, domains)
-                                        .filter(|(s, _)| *s == slot)
-                                        .map(|(_, p)| p)
-                                        .unwrap_or_default(),
-                                };
-                                let is_direct_alloc = storage_depth(
-                                    exec,
-                                    pt,
-                                    file,
-                                    ae,
-                                    params,
-                                    domains,
-                                    &mut Vec::new(),
-                                ) == Some(StorageDepth::Direct);
-                                if kill_prefix.is_empty() {
-                                    if is_direct_alloc {
-                                        SignatureGuarantee::KillAllocation(slot).encode(out);
-                                    } else {
-                                        SignatureGuarantee::KillInterior(slot).encode(out);
-                                    }
-                                } else if is_direct_alloc {
-                                    SignatureGuarantee::KillAllocationPath(slot, &kill_prefix)
-                                        .encode(out);
-                                } else {
-                                    SignatureGuarantee::KillInteriorPath(slot, &kill_prefix)
-                                        .encode(out);
-                                }
-                            }
-                            *has_kill = true;
-                        }
+                        collect_sig_kill_view_env(
+                            exec,
+                            pt,
+                            env,
+                            owned_arg_expr(a),
+                            active_decls,
+                            out,
+                            has_kill,
+                        );
                     }
+                    return;
+                }
+                Some(
+                    "read" | "mem_read_eff" | "write" | "mem_write_eff" | "modify"
+                    | "mem_modify_eff" | "move" | "alloc" | "mem_alloc_eff",
+                ) => {
+                    return;
                 }
                 _ => {}
+            }
+            if let Some((decl, spec_file, spec_item, param_args)) =
+                resolve_expandable_spec_fn(exec, pt, env, *head, args, active_decls)
+                && let OwnedItemKind::Fn(spec_sig, body_id) = &spec_item.kind
+            {
+                let bindings = build_spec_child_bindings(spec_sig, &param_args);
+                let child_env = env.child(&spec_file, bindings);
+                active_decls.push(decl);
+                collect_sig_outcome_guarantees_env(
+                    exec,
+                    pt,
+                    &child_env,
+                    spec_file.body(*body_id).value,
+                    active_decls,
+                    out,
+                    has_system,
+                    has_empty,
+                    has_kill,
+                    has_connect,
+                    has_call_outcomes,
+                );
+                active_decls.pop();
             }
         }
         _ => {}
@@ -11885,15 +12631,13 @@ fn collect_sig_outcome_guarantees(
 /// Resolve field names against the declared nominal layout. Including the
 /// instantiated field type at each step allows paths through generic records.
 /// Calls to abstract view functions cannot be represented as structural paths.
-fn sig_param_path(
+fn env_param_path(
     exec: &FcuElabExecutor,
     pt: &mut PerThread<'_>,
-    file: &OwnedFileHir,
+    env: &SigSubstEnv<'_>,
     expr: OwnedExprId,
-    params: &[&str],
-    domains: &[TermId],
 ) -> Option<(u32, SmallVec<[u32; 4]>)> {
-    sig_param_path_inner(exec, pt, file, expr, params, domains, SigPathMode::General)
+    env_param_path_inner(exec, pt, env, expr, SigPathMode::General)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -11903,19 +12647,23 @@ enum SigPathMode {
     LoadedValue,
 }
 
-fn sig_param_path_inner(
+fn env_param_path_inner(
     exec: &FcuElabExecutor,
     pt: &mut PerThread<'_>,
-    file: &OwnedFileHir,
+    mut env: &SigSubstEnv<'_>,
     mut expr: OwnedExprId,
-    params: &[&str],
-    domains: &[TermId],
     mode: SigPathMode,
 ) -> Option<(u32, SmallVec<[u32; 4]>)> {
     let inline_only = mode != SigPathMode::General;
     let mut names = SmallVec::<[&str; 4]>::new();
-    while !expr.is_none() {
-        match &file.expr(expr).kind {
+    for _ in 0..48 {
+        let (e2, x2) = env_unwrap_transparent(env, expr);
+        env = e2;
+        expr = x2;
+        if expr.is_none() {
+            break;
+        }
+        match &env.file.expr(expr).kind {
             OwnedExprKind::Projection(base, name) => {
                 names.push(name);
                 expr = *base;
@@ -11927,7 +12675,7 @@ fn sig_param_path_inner(
             | OwnedExprKind::Ref(base)
             | OwnedExprKind::Deref(base) => expr = *base,
             OwnedExprKind::Application(..) | OwnedExprKind::ExtendedApplication(..) => {
-                if let Some(inner) = sig_carried_view_operand(pt, file, expr) {
+                if let Some(inner) = sig_carried_view_operand(pt, env.file, expr) {
                     expr = inner;
                 } else {
                     return None;
@@ -11936,20 +12684,11 @@ fn sig_param_path_inner(
             _ => break,
         }
     }
-    if inline_only
-        && (expr.is_none()
-            || !matches!(
-                file.expr(expr).kind,
-                OwnedExprKind::SelfValue
-                    | OwnedExprKind::UnresolvedIdent(_)
-                    | OwnedExprKind::ResolvedFnParam(..)
-                    | OwnedExprKind::ResolvedLocal(..)
-            ))
-    {
+    if inline_only && !env_is_bare_root_param(env, expr) {
         return None;
     }
-    let slot = sig_expr_root_param(file, expr, params)?;
-    let mut ty = *domains.get(slot as usize)?;
+    let slot = env_root_param(env, expr)?;
+    let mut ty = *env.root_domains.get(slot as usize)?;
     let mut path = SmallVec::new();
     let mut through_pointer = false;
     for name in names.into_iter().rev() {
@@ -11994,24 +12733,37 @@ fn sig_param_path_inner(
     Some((slot, path))
 }
 
+fn is_trait_cast_view_head(file: &OwnedFileHir, head: OwnedExprId) -> bool {
+    let head = match &file.expr(head).kind {
+        OwnedExprKind::NFApplication(inner, _) => *inner,
+        _ => head,
+    };
+    let OwnedExprKind::Projection(base, _) = &file.expr(head).kind else {
+        return false;
+    };
+    match &file.expr(*base).kind {
+        OwnedExprKind::Cast(_, _) | OwnedExprKind::DynCast(_, _) => true,
+        OwnedExprKind::Application(as_head, as_args) if as_args.len() == 1 => {
+            matches!(&file.expr(*as_head).kind, OwnedExprKind::Projection(_, name) if name == "as")
+        }
+        _ => false,
+    }
+}
+
 /// A pointer-valued specification may expose a subrange of its input through
 /// a different pointee type. Attribute the access to the entire declared
 /// origin, without inspecting a specification body or guessing from its name.
 /// Ambiguous origins and abstract views keep the conservative bound.
-fn sig_access_path(
+fn env_access_path(
     exec: &FcuElabExecutor,
     pt: &mut PerThread<'_>,
-    file: &OwnedFileHir,
+    env: &SigSubstEnv<'_>,
     expr: OwnedExprId,
-    params: &[&str],
-    domains: &[TermId],
 ) -> Option<(u32, SmallVec<[u32; 4]>)> {
+    let (env, expr) = env_unwrap_transparent(env, expr);
     if expr.is_none() {
         return None;
     }
-    // An integer index carries no independent pointer provenance.
-    // Publish the whole receiver for such views, keeping the access mode.
-    // Other inputs may supply additional storage and cannot be dropped.
     let integer = |p: Primitive| {
         p.fixed_integer_layout().is_some() || matches!(p, Primitive::Isize | Primitive::Usize)
     };
@@ -12019,74 +12771,83 @@ fn sig_access_path(
         let OwnedArg::Positional(index) = arg else {
             return false;
         };
-        if index.is_none() {
+        let (idx_env, idx) = env_unwrap_transparent(env, *index);
+        if idx.is_none() {
             return false;
         }
-        match &file.expr(*index).kind {
+        match &idx_env.file.expr(idx).kind {
             OwnedExprKind::Lit(OwnedLit::Integer(_)) => true,
             OwnedExprKind::LiteralConversion { literal, suffix } => {
                 !literal.is_none()
                     && matches!(
-                        file.expr(*literal).kind,
+                        idx_env.file.expr(*literal).kind,
                         OwnedExprKind::Lit(OwnedLit::Integer(_))
                     )
                     && crate::ingest::builtin_name_to_primitive(suffix).is_some_and(integer)
             }
             OwnedExprKind::UnresolvedIdent(_)
             | OwnedExprKind::ResolvedFnParam(..)
-            | OwnedExprKind::ResolvedLocal(..) => sig_expr_root_param(file, *index, params)
-                .and_then(|slot| domains.get(slot as usize))
+            | OwnedExprKind::ResolvedLocal(..) => env_root_param(idx_env, idx)
+                .and_then(|slot| idx_env.root_domains.get(slot as usize))
                 .is_some_and(
                     |&ty| matches!(pt.fcu.pool.view(ty), TermData::Primitive(p) if integer(p)),
                 ),
             _ => false,
         }
     };
-    if let OwnedExprKind::Application(head, args) = &file.expr(expr).kind
-        && args.iter().all(is_index)
-        && let OwnedExprKind::Projection(receiver, _) = file.expr(*head).kind
-        && let Some((slot, _)) = sig_param_path(exec, pt, file, receiver, params, domains)
+    if let OwnedExprKind::Application(head, args) | OwnedExprKind::ExtendedApplication(head, args) =
+        &env.file.expr(expr).kind
     {
-        return Some((slot, SmallVec::new()));
-    }
-    if let OwnedExprKind::Application(head, args) = &file.expr(expr).kind
-        && let [OwnedArg::Positional(actual)] = args.as_slice()
-        && let Some(decl) = resolve_expr_to_decl(pt, file, *head)
-        && pt
-            .fcu
-            .decls
-            .meta(decl)
-            .is_some_and(|m| m.flags.contains(DeclFlags::IS_SPEC))
-        && let Ok(sig) = pt.ensure_decl_sig(decl, exec).copied()
-    {
-        let pool = &pt.fcu.pool;
-        let formal = pool.term_slice(sig.param_domains);
-        if formal.len() == 1
-            && matches!(pool.view(formal[0]), TermData::Primitive(p) if integer(p))
-            && matches!(
-                pool.view(extract_fn_ret_ty(pool, sig.sig)),
-                TermData::Pointer(_)
-            )
-            && let Some(slot) = sig_expr_root_param(file, *actual, params)
+        if args.iter().all(is_index)
+            && let OwnedExprKind::Projection(receiver, _) = env.file.expr(*head).kind
+            && let Some((slot, _)) = env_param_path(exec, pt, env, receiver)
         {
             return Some((slot, SmallVec::new()));
         }
+        // Trait-projected single-receiver view call like `A.as(Allocator).alloc_state_view(alloc)`.
+        if is_trait_cast_view_head(env.file, *head)
+            && let [OwnedArg::Positional(actual)] = args.as_slice()
+            && let Some(slot) = env_root_param(env, *actual)
+        {
+            return Some((slot, SmallVec::new()));
+        }
+        if let [OwnedArg::Positional(actual)] = args.as_slice()
+            && let Some(decl) = resolve_expr_to_decl(pt, env.file, *head)
+            && pt
+                .fcu
+                .decls
+                .meta(decl)
+                .is_some_and(|m| m.flags.contains(DeclFlags::IS_SPEC))
+            && let Ok(sig) = pt.ensure_decl_sig(decl, exec).copied()
+        {
+            let pool = &pt.fcu.pool;
+            let formal = pool.term_slice(sig.param_domains);
+            if formal.len() == 1
+                && matches!(pool.view(formal[0]), TermData::Primitive(p) if integer(p))
+                && matches!(
+                    pool.view(extract_fn_ret_ty(pool, sig.sig)),
+                    TermData::Pointer(_)
+                )
+                && let Some(slot) = env_root_param(env, *actual)
+            {
+                return Some((slot, SmallVec::new()));
+            }
+        }
     }
-    let OwnedExprKind::TakeRefCell { target, .. } = &file.expr(expr).kind else {
-        return sig_param_path(exec, pt, file, expr, params, domains);
+    let OwnedExprKind::TakeRefCell { target, .. } = &env.file.expr(expr).kind else {
+        return env_param_path(exec, pt, env, expr);
     };
     if target.is_none() {
         return None;
     }
-    let OwnedExprKind::Application(head, args) = &file.expr(*target).kind else {
-        return sig_param_path(exec, pt, file, expr, params, domains);
+    let (target_env, target_u) = env_unwrap_transparent(env, *target);
+    let OwnedExprKind::Application(head, args) = &target_env.file.expr(target_u).kind else {
+        return env_param_path(exec, pt, env, expr);
     };
-    // The verifier conservatively covers all inputs of a view call. Only
-    // project through a single pointer so the published bound agrees.
     let [OwnedArg::Positional(actual)] = args.as_slice() else {
         return None;
     };
-    let decl = resolve_expr_to_decl(pt, file, *head)?;
+    let decl = resolve_expr_to_decl(pt, target_env.file, *head)?;
     if !pt.fcu.decls.meta(decl)?.flags.contains(DeclFlags::IS_SPEC) {
         return None;
     }
@@ -12112,7 +12873,7 @@ fn sig_access_path(
     if origins.next() != Some(SignatureGuarantee::Reach(0, &[])) || origins.next().is_some() {
         return None;
     }
-    sig_param_path(exec, pt, file, *actual, params, domains)
+    env_param_path(exec, pt, target_env, *actual)
 }
 
 fn sig_memory_root(file: &OwnedFileHir, expr: OwnedExprId) -> Option<u32> {
@@ -12120,39 +12881,6 @@ fn sig_memory_root(file: &OwnedFileHir, expr: OwnedExprId) -> Option<u32> {
         return None;
     };
     body_ir::MemoryRootKind::from_symbol(name).map(|root| root as u32)
-}
-
-// Abstract views over a single runtime dependency cover its entire root,
-// matching collect_spec_view_roots. Never pick just one of multiple inputs.
-fn sig_env_view(
-    pool: &semantic_pool::SemanticPool,
-    file: &OwnedFileHir,
-    expr: OwnedExprId,
-    params: &[&str],
-    clauses: &[ParamDecl],
-) -> Option<u32> {
-    let actual = match &file.expr(expr).kind {
-        OwnedExprKind::Application(head, args)
-            if sig_expr_root_param(file, *head, params).is_none() =>
-        {
-            let [OwnedArg::Positional(arg)] = args.as_slice() else {
-                return None;
-            };
-            *arg
-        }
-        _ => expr,
-    };
-    let name = match &file.expr(actual).kind {
-        OwnedExprKind::ResolvedClauseParam(name, _) | OwnedExprKind::UnresolvedIdent(name) => {
-            name.as_str()
-        }
-        _ => return None,
-    };
-    clauses
-        .iter()
-        .filter(|p| p.sort == Sort::Runtime)
-        .position(|p| p.name.get().is_some_and(|n| pool.sym_str(n) == name))
-        .map(|i| i as u32)
 }
 
 // Keep the member relative to its trait. No session-local DeclId enters
@@ -12309,122 +13037,274 @@ fn trait_effect_spec(
     Some(index as u32)
 }
 
-fn collect_sig_accesses(
+#[allow(clippy::too_many_arguments)]
+fn collect_sig_access_view_env(
     exec: &FcuElabExecutor,
     pt: &mut PerThread<'_>,
-    file: &OwnedFileHir,
-    expr: OwnedExprId,
-    params: &[&str],
-    domains: &[TermId],
-    clauses: &[ParamDecl],
+    env: &SigSubstEnv<'_>,
+    ae: OwnedExprId,
+    read: bool,
+    write: bool,
     members: &[DeclId],
     parent_trait: Option<DeclId>,
+    active_decls: &mut Vec<DeclId>,
     out: &mut Vec<u32>,
 ) -> bool {
-    if expr.is_none() {
+    let (env, ae) = env_unwrap_transparent(env, ae);
+    if ae.is_none() {
         return false;
     }
-    match &file.expr(expr).kind {
-        OwnedExprKind::Binary(crate::hir_repr::OwnedBinOp::And, l, r) => {
-            collect_sig_accesses(
-                exec,
-                pt,
-                file,
-                *l,
-                params,
-                domains,
-                clauses,
-                members,
-                parent_trait,
-                out,
-            ) && collect_sig_accesses(
-                exec,
-                pt,
-                file,
-                *r,
-                params,
-                domains,
-                clauses,
-                members,
-                parent_trait,
-                out,
-            )
-        }
-        OwnedExprKind::TakeCallOutcomes(_) | OwnedExprKind::TakeDropOutcomes(_) => true,
-        OwnedExprKind::Block(b) => b.expr.is_some_and(|e| {
-            collect_sig_accesses(
-                exec,
-                pt,
-                file,
-                e,
-                params,
-                domains,
-                clauses,
-                members,
-                parent_trait,
-                out,
-            )
-        }),
-        OwnedExprKind::If(_, tb, eb) => {
-            let then_ok = tb.expr.is_some_and(|e| {
-                collect_sig_accesses(
+    match &env.file.expr(ae).kind {
+        OwnedExprKind::Block(b) => {
+            return sig_block_value(env.file, b).is_some_and(|e| {
+                collect_sig_access_view_env(
                     exec,
                     pt,
-                    file,
+                    env,
                     e,
-                    params,
-                    domains,
-                    clauses,
+                    read,
+                    write,
                     members,
                     parent_trait,
+                    active_decls,
+                    out,
+                )
+            });
+        }
+        OwnedExprKind::If(_, tb, eb) => {
+            let then_ok = sig_block_value(env.file, tb).is_some_and(|e| {
+                collect_sig_access_view_env(
+                    exec,
+                    pt,
+                    env,
+                    e,
+                    read,
+                    write,
+                    members,
+                    parent_trait,
+                    active_decls,
                     out,
                 )
             });
             let else_ok = eb.is_none_or(|e| {
-                collect_sig_accesses(
+                collect_sig_access_view_env(
                     exec,
                     pt,
-                    file,
+                    env,
                     e,
-                    params,
-                    domains,
-                    clauses,
+                    read,
+                    write,
                     members,
                     parent_trait,
+                    active_decls,
                     out,
                 )
             });
+            return then_ok && else_ok;
+        }
+        OwnedExprKind::Match(scrutinee, arms) => {
+            let scrut_slot = env_root_param(env, *scrutinee);
+            return arms.iter().all(|arm| {
+                let mut pat_slots: SmallVec<[(&str, u32); 4]> = SmallVec::new();
+                if let Some(slot) = scrut_slot {
+                    collect_pattern_slot_bindings(env.file, arm.pat, slot, &mut pat_slots);
+                }
+                let extra: SmallVec<[(&str, SigArgBinding); 4]> = pat_slots
+                    .into_iter()
+                    .map(|(n, s)| (n, SigArgBinding::Slot(s)))
+                    .collect();
+                let arm_env = env.with_extra_bindings(&extra);
+                collect_sig_access_view_env(
+                    exec,
+                    pt,
+                    &arm_env,
+                    arm.body,
+                    read,
+                    write,
+                    members,
+                    parent_trait,
+                    active_decls,
+                    out,
+                )
+            });
+        }
+        OwnedExprKind::Application(head, args) | OwnedExprKind::ExtendedApplication(head, args) => {
+            if sig_expr_head_name(env.file, *head) == Some("empty_view") {
+                return true;
+            }
+            if sig_expr_head_name(env.file, *head) == Some("union_view") {
+                return args.iter().all(|a| {
+                    collect_sig_access_view_env(
+                        exec,
+                        pt,
+                        env,
+                        owned_arg_expr(a),
+                        read,
+                        write,
+                        members,
+                        parent_trait,
+                        active_decls,
+                        out,
+                    )
+                });
+            }
+        }
+        _ => {}
+    }
+    if let Some(root) = sig_memory_root(env.file, ae) {
+        if read {
+            SignatureGuarantee::ReadRegion(root).encode(out);
+        }
+        if write {
+            SignatureGuarantee::WriteRegion(root).encode(out);
+        }
+        return true;
+    }
+    if env.parent.is_none()
+        && let Some((slot, view)) = trait_receiver_view(
+            exec,
+            pt,
+            env.file,
+            ae,
+            members,
+            parent_trait,
+            env.root_params,
+        )
+    {
+        if read {
+            SignatureGuarantee::ReadView(slot, view).encode(out);
+        }
+        if write {
+            SignatureGuarantee::WriteView(slot, view).encode(out);
+        }
+        return true;
+    }
+    if let Some(slot) = env_env_view(&pt.fcu.pool, env, ae) {
+        if read {
+            SignatureGuarantee::ReadEnv(slot).encode(out);
+        }
+        if write {
+            SignatureGuarantee::WriteEnv(slot).encode(out);
+        }
+        return true;
+    }
+    if let Some((slot, path)) = env_access_path(exec, pt, env, ae) {
+        if read {
+            SignatureGuarantee::Read(slot, &path).encode(out);
+        }
+        if write {
+            SignatureGuarantee::Write(slot, &path).encode(out);
+        }
+        return true;
+    }
+    if let OwnedExprKind::Application(head, args) | OwnedExprKind::ExtendedApplication(head, args) =
+        &env.file.expr(ae).kind
+        && let Some((decl, spec_file, spec_item, param_args)) =
+            resolve_expandable_spec_fn(exec, pt, env, *head, args, active_decls)
+        && let OwnedItemKind::Fn(spec_sig, body_id) = &spec_item.kind
+    {
+        let bindings = build_spec_child_bindings(spec_sig, &param_args);
+        let child_env = env.child(&spec_file, bindings);
+        active_decls.push(decl);
+        let ok = collect_sig_access_view_env(
+            exec,
+            pt,
+            &child_env,
+            spec_file.body(*body_id).value,
+            read,
+            write,
+            members,
+            parent_trait,
+            active_decls,
+            out,
+        );
+        active_decls.pop();
+        return ok;
+    }
+    false
+}
+
+#[allow(clippy::too_many_arguments)]
+fn collect_sig_accesses_env(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    env: &SigSubstEnv<'_>,
+    expr: OwnedExprId,
+    members: &[DeclId],
+    parent_trait: Option<DeclId>,
+    active_decls: &mut Vec<DeclId>,
+    out: &mut Vec<u32>,
+) -> bool {
+    let (env, expr) = env_unwrap_transparent(env, expr);
+    if expr.is_none() {
+        return false;
+    }
+    match &env.file.expr(expr).kind {
+        OwnedExprKind::Binary(crate::hir_repr::OwnedBinOp::And, l, r) => {
+            collect_sig_accesses_env(exec, pt, env, *l, members, parent_trait, active_decls, out)
+                && collect_sig_accesses_env(
+                    exec,
+                    pt,
+                    env,
+                    *r,
+                    members,
+                    parent_trait,
+                    active_decls,
+                    out,
+                )
+        }
+        OwnedExprKind::TakeCallOutcomes(_) | OwnedExprKind::TakeDropOutcomes(_) => true,
+        OwnedExprKind::Block(b) => sig_block_value(env.file, b).is_some_and(|e| {
+            collect_sig_accesses_env(exec, pt, env, e, members, parent_trait, active_decls, out)
+        }),
+        OwnedExprKind::If(_, tb, eb) => {
+            let then_ok = sig_block_value(env.file, tb).is_some_and(|e| {
+                collect_sig_accesses_env(exec, pt, env, e, members, parent_trait, active_decls, out)
+            });
+            let else_ok = eb.is_none_or(|e| {
+                collect_sig_accesses_env(exec, pt, env, e, members, parent_trait, active_decls, out)
+            });
             then_ok && else_ok
         }
-        OwnedExprKind::Match(_, arms) => arms.iter().all(|arm| {
-            collect_sig_accesses(
-                exec,
-                pt,
-                file,
-                arm.body,
-                params,
-                domains,
-                clauses,
-                members,
-                parent_trait,
-                out,
-            )
-        }),
+        OwnedExprKind::Match(scrutinee, arms) => {
+            let scrut_slot = env_root_param(env, *scrutinee);
+            arms.iter().all(|arm| {
+                let mut pat_slots: SmallVec<[(&str, u32); 4]> = SmallVec::new();
+                if let Some(slot) = scrut_slot {
+                    collect_pattern_slot_bindings(env.file, arm.pat, slot, &mut pat_slots);
+                }
+                let extra: SmallVec<[(&str, SigArgBinding); 4]> = pat_slots
+                    .into_iter()
+                    .map(|(n, s)| (n, SigArgBinding::Slot(s)))
+                    .collect();
+                let arm_env = env.with_extra_bindings(&extra);
+                collect_sig_accesses_env(
+                    exec,
+                    pt,
+                    &arm_env,
+                    arm.body,
+                    members,
+                    parent_trait,
+                    active_decls,
+                    out,
+                )
+            })
+        }
         OwnedExprKind::Application(head, args) | OwnedExprKind::ExtendedApplication(head, args) => {
-            if let Some(ord) = trait_effect_spec(exec, pt, file, expr, members, parent_trait) {
+            if env.parent.is_none()
+                && let Some(ord) =
+                    trait_effect_spec(exec, pt, env.file, expr, members, parent_trait)
+            {
                 SignatureGuarantee::TraitEffect(ord).encode(out);
                 return true;
             }
             if matches!(
-                sig_expr_head_name(file, *head),
+                sig_expr_head_name(env.file, *head),
                 Some("connect" | "mem_connect" | "mem_connect_eff")
             ) {
-                // Connection guarantees are emitted unconditionally by
-                // `collect_sig_outcome_guarantees` so it survives alongside `.heap`/`.global`
-                // and `system()` conjuncts; treat it as representable here without duplicating.
                 return true;
             }
-            let (read, write) = match sig_expr_head_name(file, *head) {
+            let (read, write) = match sig_expr_head_name(env.file, *head) {
                 Some("read" | "mem_read_eff") => (true, false),
                 Some("write" | "mem_write_eff") => (false, true),
                 Some("modify" | "mem_modify_eff") => (true, true),
@@ -12432,7 +13312,29 @@ fn collect_sig_accesses(
                     "system" | "mem_system_eff" | "empty_effect" | "mem_empty_eff" | "kill"
                     | "mem_kill_eff",
                 ) => return true,
-                _ => return false,
+                _ => {
+                    if let Some((decl, spec_file, spec_item, param_args)) =
+                        resolve_expandable_spec_fn(exec, pt, env, *head, args, active_decls)
+                        && let OwnedItemKind::Fn(spec_sig, body_id) = &spec_item.kind
+                    {
+                        let bindings = build_spec_child_bindings(spec_sig, &param_args);
+                        let child_env = env.child(&spec_file, bindings);
+                        active_decls.push(decl);
+                        let ok = collect_sig_accesses_env(
+                            exec,
+                            pt,
+                            &child_env,
+                            spec_file.body(*body_id).value,
+                            members,
+                            parent_trait,
+                            active_decls,
+                            out,
+                        );
+                        active_decls.pop();
+                        return ok;
+                    }
+                    return false;
+                }
             };
             for arg in args {
                 let ae = match arg {
@@ -12441,44 +13343,19 @@ fn collect_sig_accesses(
                     }
                     _ => return false,
                 };
-                if let Some(root) = sig_memory_root(file, ae) {
-                    if read {
-                        SignatureGuarantee::ReadRegion(root).encode(out);
-                    }
-                    if write {
-                        SignatureGuarantee::WriteRegion(root).encode(out);
-                    }
-                    continue;
-                }
-                if let Some((slot, view)) =
-                    trait_receiver_view(exec, pt, file, ae, members, parent_trait, params)
-                {
-                    if read {
-                        SignatureGuarantee::ReadView(slot, view).encode(out);
-                    }
-                    if write {
-                        SignatureGuarantee::WriteView(slot, view).encode(out);
-                    }
-                    continue;
-                }
-                if let Some(slot) = sig_env_view(&pt.fcu.pool, file, ae, params, clauses) {
-                    if read {
-                        SignatureGuarantee::ReadEnv(slot).encode(out);
-                    }
-                    if write {
-                        SignatureGuarantee::WriteEnv(slot).encode(out);
-                    }
-                    continue;
-                }
-                let Some((slot, path)) = sig_access_path(exec, pt, file, ae, params, domains)
-                else {
+                if !collect_sig_access_view_env(
+                    exec,
+                    pt,
+                    env,
+                    ae,
+                    read,
+                    write,
+                    members,
+                    parent_trait,
+                    active_decls,
+                    out,
+                ) {
                     return false;
-                };
-                if read {
-                    SignatureGuarantee::Read(slot, &path).encode(out);
-                }
-                if write {
-                    SignatureGuarantee::Write(slot, &path).encode(out);
                 }
             }
             true
@@ -12662,139 +13539,250 @@ fn storage_depth(
     }
 }
 
+fn is_non_provenance_primitive(pool: &semantic_pool::SemanticPool, ty: TermId) -> bool {
+    matches!(
+        pool.view(ty),
+        TermData::Primitive(
+            Primitive::Bool
+                | Primitive::I8
+                | Primitive::I16
+                | Primitive::I32
+                | Primitive::I64
+                | Primitive::I128
+                | Primitive::Isize
+                | Primitive::U8
+                | Primitive::U16
+                | Primitive::U32
+                | Primitive::U64
+                | Primitive::U128
+                | Primitive::Usize
+                | Primitive::F32
+                | Primitive::F64
+                | Primitive::Char
+                | Primitive::Unit
+                | Primitive::Void
+                | Primitive::SizedInt { .. }
+        )
+    )
+}
+
 #[allow(clippy::too_many_arguments)]
-fn collect_sig_return_reach_target(
+fn collect_sig_return_reach_target_env(
     exec: &FcuElabExecutor,
     pt: &mut PerThread<'_>,
-    file: &OwnedFileHir,
+    env: &SigSubstEnv<'_>,
     t: OwnedExprId,
-    params: &[&str],
-    domains: &[TermId],
-    clauses: &[ParamDecl],
-    bindings: &[(&str, u32)],
     single_target: bool,
+    active_decls: &mut Vec<DeclId>,
     out: &mut Vec<u32>,
 ) {
+    let (env, t) = env_unwrap_transparent(env, t);
     if t.is_none() {
         return;
     }
-    match &file.expr(t).kind {
+    match &env.file.expr(t).kind {
         OwnedExprKind::TakeCallView(call) => {
-            if let Some((fn_slot, arg_slots)) =
-                extract_call_param_and_args(file, *call, params, bindings)
-            {
+            if let Some((fn_slot, arg_slots)) = env_extract_call_param_and_args(env, *call) {
                 SignatureGuarantee::CallViewParam(fn_slot, &arg_slots).encode(out);
             }
             return;
         }
         OwnedExprKind::Block(b) => {
-            if let Some(tail) = b.expr {
-                collect_sig_return_reach_target(
+            if let Some(tail) = sig_block_value(env.file, b) {
+                collect_sig_return_reach_target_env(
                     exec,
                     pt,
-                    file,
+                    env,
                     tail,
-                    params,
-                    domains,
-                    clauses,
-                    bindings,
                     single_target,
+                    active_decls,
                     out,
                 );
             }
             return;
         }
         OwnedExprKind::If(_, tb, eb) => {
-            if let Some(tail) = tb.expr {
-                collect_sig_return_reach_target(
-                    exec, pt, file, tail, params, domains, clauses, bindings, false, out,
-                );
+            if let Some(tail) = sig_block_value(env.file, tb) {
+                collect_sig_return_reach_target_env(exec, pt, env, tail, false, active_decls, out);
             }
             if let Some(else_e) = eb {
-                collect_sig_return_reach_target(
-                    exec, pt, file, *else_e, params, domains, clauses, bindings, false, out,
-                );
-            }
-            return;
-        }
-        OwnedExprKind::Match(scrutinee, arms) => {
-            let scrut_slot = sig_expr_root_param_with_bindings(file, *scrutinee, params, bindings);
-            for arm in arms {
-                let mut arm_bindings: SmallVec<[(&str, u32); 4]> =
-                    bindings.iter().copied().collect();
-                if let Some(slot) = scrut_slot {
-                    collect_pattern_slot_bindings(file, arm.pat, slot, &mut arm_bindings);
-                }
-                collect_sig_return_reach_target(
+                collect_sig_return_reach_target_env(
                     exec,
                     pt,
-                    file,
-                    arm.body,
-                    params,
-                    domains,
-                    clauses,
-                    &arm_bindings,
+                    env,
+                    *else_e,
                     false,
+                    active_decls,
                     out,
                 );
             }
             return;
         }
-        OwnedExprKind::Application(head, args)
-            if sig_expr_head_name(file, *head) == Some("empty_view") =>
+        OwnedExprKind::Match(scrutinee, arms) => {
+            let scrut_slot = env_root_param(env, *scrutinee);
+            for arm in arms {
+                let mut pat_slots: SmallVec<[(&str, u32); 4]> = SmallVec::new();
+                if let Some(slot) = scrut_slot {
+                    collect_pattern_slot_bindings(env.file, arm.pat, slot, &mut pat_slots);
+                }
+                let extra: SmallVec<[(&str, SigArgBinding); 4]> = pat_slots
+                    .into_iter()
+                    .map(|(n, s)| (n, SigArgBinding::Slot(s)))
+                    .collect();
+                let arm_env = env.with_extra_bindings(&extra);
+                collect_sig_return_reach_target_env(
+                    exec,
+                    pt,
+                    &arm_env,
+                    arm.body,
+                    false,
+                    active_decls,
+                    out,
+                );
+            }
+            return;
+        }
+        OwnedExprKind::Application(head, args) | OwnedExprKind::ExtendedApplication(head, args)
+            if sig_expr_head_name(env.file, *head) == Some("empty_view") =>
         {
             let _ = args;
             return;
         }
-        OwnedExprKind::Application(head, args)
-            if sig_expr_head_name(file, *head) == Some("union_view") =>
+        OwnedExprKind::Application(head, args) | OwnedExprKind::ExtendedApplication(head, args)
+            if sig_expr_head_name(env.file, *head) == Some("union_view") =>
         {
             for a in args {
-                let ae = match a {
-                    OwnedArg::Positional(e)
-                    | OwnedArg::Named(_, e)
-                    | OwnedArg::Property(_, e)
-                    | OwnedArg::Implicit(e)
-                    | OwnedArg::Expand(e)
-                    | OwnedArg::PostLambda(e) => *e,
-                };
-                collect_sig_return_reach_target(
-                    exec, pt, file, ae, params, domains, clauses, bindings, false, out,
+                collect_sig_return_reach_target_env(
+                    exec,
+                    pt,
+                    env,
+                    owned_arg_expr(a),
+                    false,
+                    active_decls,
+                    out,
                 );
             }
             return;
         }
         _ => {}
     }
-    let t = sig_carried_view_operand(pt, file, t).unwrap_or(t);
-    if let Some(slot) = sig_expr_root_param_with_bindings(file, t, params, bindings) {
-        let path = sig_param_path(exec, pt, file, t, params, domains)
+    let carried = sig_carried_view_operand(pt, env.file, t);
+    let (env, t) = if let Some(inner) = carried {
+        env_unwrap_transparent(env, inner)
+    } else {
+        (env, t)
+    };
+    if carried.is_none()
+        && let OwnedExprKind::Application(head, args)
+        | OwnedExprKind::ExtendedApplication(head, args) = &env.file.expr(t).kind
+    {
+        // Preserve `ReachAllocation` and `ReachNested` for 0-arg `receiver.method()`
+        // storage-depth views (e.g. `self.buffer()` -> Direct, `self.storage()` -> Nested).
+        if single_target
+            && env.parent.is_none()
+            && args.is_empty()
+            && let OwnedExprKind::Projection(receiver, _) = env.file.expr(*head).kind
+            && let Some(depth) = storage_depth(
+                exec,
+                pt,
+                env.file,
+                t,
+                env.root_params,
+                env.root_domains,
+                &mut Vec::new(),
+            )
+            && matches!(depth, StorageDepth::Direct | StorageDepth::Nested)
+            && let Some(slot) = env_root_param(env, receiver)
+        {
+            if depth == StorageDepth::Direct
+                && let Some((_, owner)) =
+                    env_param_path_inner(exec, pt, env, receiver, SigPathMode::AllocationOwner)
+            {
+                SignatureGuarantee::Reach(slot, &owner).encode(out);
+                SignatureGuarantee::ReachAllocation(slot, &owner).encode(out);
+            } else {
+                let path = env_param_path(exec, pt, env, t)
+                    .map(|(_, path)| path)
+                    .unwrap_or_default();
+                SignatureGuarantee::Reach(slot, &path).encode(out);
+                if depth == StorageDepth::Nested {
+                    SignatureGuarantee::ReachNested(slot).encode(out);
+                }
+            }
+            return;
+        }
+        // Expand `spec fn -> MemoryView` (both single-receiver and multi-arg, including
+        // `match` + `'call_view`, across modules and packages).
+        if let Some((decl, spec_file, spec_item, param_args)) =
+            resolve_expandable_spec_fn(exec, pt, env, *head, args, active_decls)
+            && let OwnedItemKind::Fn(spec_sig, body_id) = &spec_item.kind
+        {
+            let bindings = build_spec_child_bindings(spec_sig, &param_args);
+            let child_env = env.child(&spec_file, bindings);
+            active_decls.push(decl);
+            collect_sig_return_reach_target_env(
+                exec,
+                pt,
+                &child_env,
+                spec_file.body(*body_id).value,
+                single_target && param_args.len() <= 1,
+                active_decls,
+                out,
+            );
+            active_decls.pop();
+            return;
+        }
+        // Unexpandable multi-arg view call: conservatively collect reach from ALL non-scalar
+        // arguments (and receiver if any), never silently dropping arguments after arg 0.
+        if args.len() > 1 {
+            if let OwnedExprKind::Projection(receiver, _) = env.file.expr(*head).kind
+                && let Some(slot) = env_root_param(env, receiver)
+            {
+                SignatureGuarantee::Reach(slot, &[]).encode(out);
+            }
+            for a in args {
+                let ae = owned_arg_expr(a);
+                if let Some(slot) = env_root_param(env, ae) {
+                    let is_scalar = env
+                        .root_domains
+                        .get(slot as usize)
+                        .is_some_and(|&ty| is_non_provenance_primitive(&pt.fcu.pool, ty));
+                    if !is_scalar {
+                        SignatureGuarantee::Reach(slot, &[]).encode(out);
+                    }
+                } else if let Some(env_slot) = env_env_view(&pt.fcu.pool, env, ae) {
+                    SignatureGuarantee::ReachEnv(env_slot).encode(out);
+                }
+            }
+            return;
+        }
+    }
+    if let Some(slot) = env_root_param(env, t) {
+        let path = env_param_path(exec, pt, env, t)
             .map(|(_, path)| path)
             .unwrap_or_default();
-        if matches!(file.expr(t).kind, OwnedExprKind::Deref(_)) {
+        if matches!(env.file.expr(t).kind, OwnedExprKind::Deref(_)) {
             SignatureGuarantee::ReachDeref(slot, &path).encode(out);
         } else {
-            let depth = if single_target {
-                storage_depth(exec, pt, file, t, params, domains, &mut Vec::new())
+            let depth = if single_target && env.parent.is_none() {
+                storage_depth(
+                    exec,
+                    pt,
+                    env.file,
+                    t,
+                    env.root_params,
+                    env.root_domains,
+                    &mut Vec::new(),
+                )
             } else {
                 None
             };
-            // A spec view of an inline allocation has a stable owner
-            // path. A pointer field, index or additional input may
-            // instead lead back to a sibling allocation.
             if depth == Some(StorageDepth::Direct)
-                && let OwnedExprKind::Application(head, args) = &file.expr(t).kind
+                && let OwnedExprKind::Application(head, args) = &env.file.expr(t).kind
                 && args.is_empty()
-                && let OwnedExprKind::Projection(receiver, _) = file.expr(*head).kind
-                && let Some((_, owner)) = sig_param_path_inner(
-                    exec,
-                    pt,
-                    file,
-                    receiver,
-                    params,
-                    domains,
-                    SigPathMode::AllocationOwner,
-                )
+                && let OwnedExprKind::Projection(receiver, _) = env.file.expr(*head).kind
+                && let Some((_, owner)) =
+                    env_param_path_inner(exec, pt, env, receiver, SigPathMode::AllocationOwner)
             {
                 SignatureGuarantee::Reach(slot, &owner).encode(out);
                 SignatureGuarantee::ReachAllocation(slot, &owner).encode(out);
@@ -12805,7 +13793,7 @@ fn collect_sig_return_reach_target(
                 }
             }
         }
-    } else if let Some(env_slot) = sig_env_view(&pt.fcu.pool, file, t, params, clauses) {
+    } else if let Some(env_slot) = env_env_view(&pt.fcu.pool, env, t) {
         SignatureGuarantee::ReachEnv(env_slot).encode(out);
     }
 }
@@ -12822,6 +13810,7 @@ fn collect_sig_return_reachability(
     parent_trait: Option<DeclId>,
     out: &mut Vec<u32>,
 ) {
+    let root_env = SigSubstEnv::root(file, params, domains, clauses);
     while !expr.is_none() {
         match &file.expr(expr).kind {
             OwnedExprKind::ReachabilityQualifiedType { targets, inner } => {
@@ -12833,16 +13822,14 @@ fn collect_sig_return_reachability(
                         SignatureGuarantee::Reach(slot, &[]).encode(out);
                         continue;
                     }
-                    collect_sig_return_reach_target(
+                    let mut active = Vec::new();
+                    collect_sig_return_reach_target_env(
                         exec,
                         pt,
-                        file,
+                        &root_env,
                         t,
-                        params,
-                        domains,
-                        clauses,
-                        &[],
                         targets.len() == 1,
+                        &mut active,
                         out,
                     );
                 }
@@ -12857,7 +13844,14 @@ fn collect_sig_return_reachability(
     }
 }
 
-fn expr_contains_system_call(file: &OwnedFileHir, expr: OwnedExprId, depth: u32) -> bool {
+fn expr_contains_system_call(
+    exec: &FcuElabExecutor,
+    pt: &mut PerThread<'_>,
+    file: &OwnedFileHir,
+    expr: OwnedExprId,
+    active_decls: &mut Vec<DeclId>,
+    depth: u32,
+) -> bool {
     if depth > 16 || expr.is_none() {
         return false;
     }
@@ -12869,31 +13863,68 @@ fn expr_contains_system_call(file: &OwnedFileHir, expr: OwnedExprId, depth: u32)
             ) {
                 return true;
             }
+            if active_decls.len() < 16
+                && let Some(decl) = resolve_expr_to_decl(pt, file, *head)
+                && !active_decls.contains(&decl)
+                && pt
+                    .fcu
+                    .decls
+                    .meta(decl)
+                    .is_some_and(|m| m.flags.contains(DeclFlags::IS_SPEC))
+                && let Some((spec_file, spec_item)) = exec.load_decl_hir(pt.fcu, decl)
+                && let OwnedItemKind::Fn(spec_sig, body_id) = &spec_item.kind
+                && spec_sig.modifiers.is_spec
+                && !body_id.is_none()
+            {
+                active_decls.push(decl);
+                let found = expr_contains_system_call(
+                    exec,
+                    pt,
+                    &spec_file,
+                    spec_file.body(*body_id).value,
+                    active_decls,
+                    depth + 1,
+                );
+                active_decls.pop();
+                if found {
+                    return true;
+                }
+            }
             args.iter().any(|a| {
-                let ae = match a {
-                    crate::hir_repr::OwnedArg::Positional(e)
-                    | crate::hir_repr::OwnedArg::Named(_, e)
-                    | crate::hir_repr::OwnedArg::Property(_, e)
-                    | crate::hir_repr::OwnedArg::Implicit(e)
-                    | crate::hir_repr::OwnedArg::Expand(e)
-                    | crate::hir_repr::OwnedArg::PostLambda(e) => *e,
-                };
-                expr_contains_system_call(file, ae, depth + 1)
+                expr_contains_system_call(
+                    exec,
+                    pt,
+                    file,
+                    owned_arg_expr(a),
+                    active_decls,
+                    depth + 1,
+                )
             })
         }
         OwnedExprKind::Binary(_, l, r) => {
-            expr_contains_system_call(file, *l, depth + 1)
-                || expr_contains_system_call(file, *r, depth + 1)
+            expr_contains_system_call(exec, pt, file, *l, active_decls, depth + 1)
+                || expr_contains_system_call(exec, pt, file, *r, active_decls, depth + 1)
         }
         OwnedExprKind::Block(b) => {
-            b.expr
-                .is_some_and(|t| expr_contains_system_call(file, t, depth + 1))
-                || b.stmts
-                    .iter()
-                    .any(|&s| expr_contains_system_call(file, s, depth + 1))
+            b.expr.is_some_and(|t| {
+                expr_contains_system_call(exec, pt, file, t, active_decls, depth + 1)
+            }) || b
+                .stmts
+                .iter()
+                .any(|&s| expr_contains_system_call(exec, pt, file, s, active_decls, depth + 1))
         }
+        OwnedExprKind::If(_, tb, eb) => {
+            tb.expr.is_some_and(|t| {
+                expr_contains_system_call(exec, pt, file, t, active_decls, depth + 1)
+            }) || eb.is_some_and(|e| {
+                expr_contains_system_call(exec, pt, file, e, active_decls, depth + 1)
+            })
+        }
+        OwnedExprKind::Match(_, arms) => arms.iter().any(|arm| {
+            expr_contains_system_call(exec, pt, file, arm.body, active_decls, depth + 1)
+        }),
         OwnedExprKind::Return(Some(v)) | OwnedExprKind::Semi(v) => {
-            expr_contains_system_call(file, *v, depth + 1)
+            expr_contains_system_call(exec, pt, file, *v, active_decls, depth + 1)
         }
         _ => false,
     }
@@ -12951,14 +13982,17 @@ fn impl_method_inherits_trait_system_outcome(
         for c in &tm_sig.clause_constraints {
             match &c.kind {
                 OwnedClauseConstraintKind::OutcomeUnconditional(e) => {
-                    if expr_contains_system_call(&tr_file, *e, 0) {
+                    let mut active = Vec::new();
+                    if expr_contains_system_call(exec, pt, &tr_file, *e, &mut active, 0) {
                         return true;
                     }
                     collect_spec_effect_call_names(&tr_file, *e, &mut spec_names, 0);
                 }
                 OwnedClauseConstraintKind::OutcomeCases(cases) => {
                     for oc in cases {
-                        if expr_contains_system_call(&tr_file, oc.effect, 0) {
+                        let mut active = Vec::new();
+                        if expr_contains_system_call(exec, pt, &tr_file, oc.effect, &mut active, 0)
+                        {
                             return true;
                         }
                         collect_spec_effect_call_names(&tr_file, oc.effect, &mut spec_names, 0);
@@ -12984,7 +14018,15 @@ fn impl_method_inherits_trait_system_outcome(
         }
         if let Some(&im_idx) = impl_file.decl_to_item.get(&im_decl) {
             if let OwnedItemKind::Fn(_, body_id) = &impl_file.items[im_idx as usize].kind {
-                if expr_contains_system_call(impl_file, impl_file.body(*body_id).value, 0) {
+                let mut active = Vec::new();
+                if expr_contains_system_call(
+                    exec,
+                    pt,
+                    impl_file,
+                    impl_file.body(*body_id).value,
+                    &mut active,
+                    0,
+                ) {
                     return true;
                 }
             }
