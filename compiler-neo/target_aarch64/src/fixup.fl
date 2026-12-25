@@ -1,0 +1,396 @@
+{-
+    Zero-niche `LabelId` / `CodeOffset` / `RelocKind` handles, intra-function
+    branch fixup table (supporting `B`/`BL` imm26, `B.cond`/`CBZ`/`CBNZ` imm19,
+    `TBZ`/`TBNZ` imm14, and `ADR` imm21), and ELF64 `R_AARCH64_*` relocation records.
+-}
+use builtin.fmt.{ByteWriter, Debug, Display}
+use errors.Aarch64EncodeErr;
+use luna_base.deliver_domain_alloc;
+pub use luna_mach_ir.MachSymId;
+use regs.{CondCode, GprOrZr, RegWidth}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+
+{- 4B zero-niche dense label handle (`0..0xFFFF_FFFF`). -}
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+pub enum LabelId {
+    at: 0..0xFFFF_FFFF,
+}
+
+impl Clone for LabelId {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for LabelId {}
+
+impl Eq for LabelId {
+    fn eq(*self, other: *Self) -> bool = self.*.raw_u32() == other.*.raw_u32();
+}
+
+impl Debug for LabelId {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("LabelId(")!;
+        let idx = self.*.raw_u32();
+        idx.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
+}
+
+impl LabelId {
+    pub pure fn new(raw: u32) -> ?Self = Self.try_from(raw);
+
+    pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
+
+    pub pure fn index(self) -> usize = self'bitvec.as(usize);
+}
+
+{- 4B zero-niche code byte offset (`0..0x8000_0000`). -}
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+pub enum CodeOffset {
+    at: 0..0x8000_0000,
+}
+
+impl Clone for CodeOffset {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for CodeOffset {}
+
+impl Eq for CodeOffset {
+    fn eq(*self, other: *Self) -> bool = self.*.raw_u32() == other.*.raw_u32();
+}
+
+impl Debug for CodeOffset {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("CodeOffset(")!;
+        let v = self.*.raw_u32();
+        v.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
+}
+
+impl CodeOffset {
+    pub pure fn new(raw: u32) -> ?Self = Self.try_from(raw);
+
+    pub pure fn from_usize(n: usize) -> ?Self {
+        return null while n > 0x7FFF_FFFFusize;
+        Self.try_from(n.as(u32))
+    }
+
+    pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
+
+    pub pure fn index(self) -> usize = self'bitvec.as(usize);
+}
+
+{- Exact ELF64 AArch64 psABI `R_AARCH64_*` relocation codes (matching `luna_hydrate`). -}
+^attrs.layout.base_type(u16)
+^attrs.layout.width(16)
+^attrs.layout.discrete_tag
+pub enum RelocKind {
+    none = 0,
+    abs64 = 257,
+    prel32 = 261,
+    adr_prel_lo21 = 274,
+    adr_prel_pg_hi21 = 275,
+    add_abs_lo12_nc = 277,
+    ldst8_abs_lo12_nc = 278,
+    tstbr14 = 279,
+    condbr19 = 280,
+    jump26 = 282,
+    call26 = 283,
+    ldst16_abs_lo12_nc = 284,
+    ldst32_abs_lo12_nc = 285,
+    ldst64_abs_lo12_nc = 286,
+    ldst128_abs_lo12_nc = 299,
+    adr_got_page = 311,
+    ld64_got_lo12_nc = 312,
+}
+
+impl Clone for RelocKind {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for RelocKind {}
+
+impl Eq for RelocKind {
+    fn eq(*self, other: *Self) -> bool = self.*.raw_u16() == other.*.raw_u16();
+}
+
+impl Debug for RelocKind {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str(self.*.name())
+    }
+}
+
+impl RelocKind {
+    pub pure fn from_u16(raw: u16) -> ?Self = Self.try_from(raw);
+
+    pub pure fn raw_u16(self) -> u16 = self'bitvec.as(u16);
+
+    pub pure fn raw_lo_u8(self) -> u8 = self'bitvec[0..8].as(u8);
+
+    pub pure fn raw_hi_u8(self) -> u8 = self'bitvec[8..16].as(u8);
+
+    pub pure fn hole_bytes(self) -> usize = if self == .abs64 { 8usize } else { 4usize }
+
+    pub pure fn name(self) -> str {
+        self match {
+            .none => "R_AARCH64_NONE",
+            .abs64 => "R_AARCH64_ABS64",
+            .prel32 => "R_AARCH64_PREL32",
+            .adr_prel_lo21 => "R_AARCH64_ADR_PREL_LO21",
+            .adr_prel_pg_hi21 => "R_AARCH64_ADR_PREL_PG_HI21",
+            .add_abs_lo12_nc => "R_AARCH64_ADD_ABS_LO12_NC",
+            .ldst8_abs_lo12_nc => "R_AARCH64_LDST8_ABS_LO12_NC",
+            .tstbr14 => "R_AARCH64_TSTBR14",
+            .condbr19 => "R_AARCH64_CONDBR19",
+            .jump26 => "R_AARCH64_JUMP26",
+            .call26 => "R_AARCH64_CALL26",
+            .ldst16_abs_lo12_nc => "R_AARCH64_LDST16_ABS_LO12_NC",
+            .ldst32_abs_lo12_nc => "R_AARCH64_LDST32_ABS_LO12_NC",
+            .ldst64_abs_lo12_nc => "R_AARCH64_LDST64_ABS_LO12_NC",
+            .ldst128_abs_lo12_nc => "R_AARCH64_LDST128_ABS_LO12_NC",
+            .adr_got_page => "R_AARCH64_ADR_GOT_PAGE",
+            .ld64_got_lo12_nc => "R_AARCH64_LD64_GOT_LO12_NC",
+        }
+    }
+}
+
+{- PC-relative fixup bitfield geometry inside a 32-bit AArch64 instruction. -}
+pub enum FixupKind {
+    imm26,  -- B / BL (±128 MiB, bits [25:0], 4B scaled)
+    imm19,  -- B.cond / CBZ / CBNZ (±1 MiB, bits [23:5], 4B scaled)
+    imm14,  -- TBZ / TBNZ (±32 KiB, bits [18:5], 4B scaled)
+    adr21,  -- ADR (±1 MiB, immhi[23:5]:immlo[30:29], byte offset)
+}
+
+derive Clone, Copy, Eq, Debug for FixupKind;
+
+impl FixupKind {
+    pub pure fn fits_byte_delta(self, delta: i64) -> bool {
+        self match {
+            .imm26 => (delta % 4i64) == 0i64 and delta >= -134_217_728i64 and delta <= 134_217_724i64,
+            .imm19 => (delta % 4i64) == 0i64 and delta >= -1_048_576i64 and delta <= 1_048_572i64,
+            .imm14 => (delta % 4i64) == 0i64 and delta >= -32_768i64 and delta <= 32_764i64,
+            .adr21 => delta >= -1_048_576i64 and delta <= 1_048_575i64,
+        }
+    }
+
+    pub pure fn name(self) -> str {
+        self match {
+            .imm26 => "imm26",
+            .imm19 => "imm19",
+            .imm14 => "imm14",
+            .adr21 => "adr21",
+        }
+    }
+}
+
+{- Strongly typed intra-function branch descriptor enabling automatic branch relaxation. -}
+pub enum BranchKind {
+    b,
+    bl,
+    b_cond(CondCode),
+    cbz { width: RegWidth, rt: GprOrZr },
+    cbnz { width: RegWidth, rt: GprOrZr },
+    tbz { bit: u8, rt: GprOrZr },
+    tbnz { bit: u8, rt: GprOrZr },
+}
+
+derive Clone, Copy, Eq, Debug for BranchKind;
+
+impl BranchKind {
+    pub pure fn is_relaxable(self) -> bool {
+        self match {
+            .b or .bl => false,
+            _ => true,
+        }
+    }
+}
+
+{- Recorded intra-function branch/ADR fixup site. -}
+pub struct LabelFixup {
+    pub label: LabelId,
+    pub inst_off: u32,
+    pub kind: FixupKind,
+    pub branch: ?BranchKind,
+}
+
+derive Clone, Copy, Eq, Debug for LabelFixup;
+
+{- Recorded external/inter-CGU relocation site (16B compact POD). -}
+pub struct CodeReloc {
+    pub offset: u32,
+    pub symbol: ?MachSymId,
+    pub addend: i32,
+    pub kind: RelocKind,
+    pub _pad0: u16,
+}
+
+derive Clone, Copy, Eq, Debug for CodeReloc;
+
+{- 4B zero-niche label entry. -}
+pub struct LabelEntry {
+    pub bound_offset: ?CodeOffset,
+}
+
+derive Clone, Copy, Eq, Debug for LabelEntry;
+
+{- Allocator-parametric flat table of labels, intra-function fixups, and ELF64 relocations. -}
+pub struct FixupTable
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    labels: Vec<LabelEntry, .A = A, .allocator = allocator>,
+    fixups: Vec<LabelFixup, .A = A, .allocator = allocator>,
+    relocs: Vec<CodeReloc, .A = A, .allocator = allocator>,
+}
+
+impl FixupTable<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub spec fn labels_storage_view(*self) -> MemoryView = self.labels.storage_view();
+
+    pub spec fn labels_view(*self) -> MemoryView = self.labels.buffer();
+
+    pub spec fn fixups_view(*self) -> MemoryView = self.fixups.buffer();
+
+    pub spec fn relocs_view(*self) -> MemoryView = self.relocs.buffer();
+
+    pub spec fn entries_view(*self) -> MemoryView {
+        union_view(
+            self.labels.sub_view(0usize, self.labels.length()),
+            self.fixups.sub_view(0usize, self.fixups.length()),
+            self.relocs.sub_view(0usize, self.relocs.length()),
+        )
+    }
+
+    pub spec fn mutate_outcomes(*self, allocator: *A, killed: MemoryView) -> MemoryEffect =
+        modify(self, A.as(Allocator).alloc_state_view(allocator))
+            and read(.heap)
+            and write(.heap)
+            and kill(killed, .heap)
+            and system();
+
+    pub fn new() -> Self {
+        Self {
+            labels: Vec<LabelEntry, .A = A, .allocator = alloc>.new(),
+            fixups: Vec<LabelFixup, .A = A, .allocator = alloc>.new(),
+            relocs: Vec<CodeReloc, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    pub fn clear(*self)
+    where
+        outcomes self.mutate_outcomes(alloc, self.entries_view()),
+    {
+        self.labels.clear();
+        self.fixups.clear();
+        self.relocs.clear();
+    }
+
+    pub fn label_count(*self) -> usize = self.labels.len();
+
+    pub fn fixup_count(*self) -> usize = self.fixups.len();
+
+    pub fn reloc_count(*self) -> usize = self.relocs.len();
+
+    pub fn labels_slice(*self) -> &self.labels_view() Slice<LabelEntry> = self.labels.as_slice();
+
+    pub fn fixups_slice(*self) -> &self.fixups_view() Slice<LabelFixup> = self.fixups.as_slice();
+
+    pub fn relocs_slice(*self) -> &self.relocs_view() Slice<CodeReloc> = self.relocs.as_slice();
+
+    pub fn label_offset(*self, label: LabelId) -> ?CodeOffset {
+        let entry? = self.labels.get(label.index()) else { return null; }
+        entry.bound_offset
+    }
+
+    pub fn try_alloc_label(*self) -> ![AllocErr, Aarch64EncodeErr] LabelId
+    where
+        outcomes self.mutate_outcomes(alloc, self.labels_view()),
+    {
+        let idx = self.labels.len();
+        return error Aarch64EncodeErr.CodeBufferOverflow while idx >= 0x8000_0000usize;
+        let id? = LabelId.new(idx.as(u32)) else { return error Aarch64EncodeErr.CodeBufferOverflow; }
+        self.labels.try_push(LabelEntry { bound_offset: null })!;
+        id
+    }
+
+    pub fn alloc_label(*self) -> !DecideAllocErr(alloc) !Aarch64EncodeErr LabelId
+    where
+        outcomes self.mutate_outcomes(alloc, self.labels_view()),
+    {
+        deliver_domain_alloc<alloc>(Aarch64EncodeErr, self.try_alloc_label())
+    }
+
+    pub fn bind_label(*self, label: LabelId, offset: CodeOffset) -> !Aarch64EncodeErr void
+    where
+        outcomes modify(self, .heap) and kill(self.labels_view(), .heap) and system(),
+    {
+        let idx = label.index();
+        return error Aarch64EncodeErr.InvalidLabel while idx >= self.labels.len();
+        let cur = self.labels.get(idx).unwrap();
+        return error Aarch64EncodeErr.LabelAlreadyBound while cur.bound_offset.is_some();
+        self.labels.set(idx, LabelEntry { bound_offset: offset });
+    }
+
+    pub fn try_add_fixup(*self, fixup: LabelFixup) -> !AllocErr void
+    where
+        outcomes self.mutate_outcomes(alloc, self.fixups_view()),
+    {
+        self.fixups.try_push(fixup)
+    }
+
+    pub fn try_add_reloc(*self, reloc: CodeReloc) -> !AllocErr void
+    where
+        outcomes self.mutate_outcomes(alloc, self.relocs_view()),
+    {
+        self.relocs.try_push(reloc)
+    }
+
+    pub fn add_reloc(*self, reloc: CodeReloc) -> !DecideAllocErr(alloc) void
+    where
+        outcomes self.mutate_outcomes(alloc, self.relocs_view()),
+    {
+        deliver_alloc<alloc>(self.try_add_reloc(reloc))
+    }
+
+    pub fn display(*self) -> &self FixupTableDisplay<A, alloc> = FixupTableDisplay<A, alloc> { table: self };
+}
+
+pub struct FixupTableDisplay
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    table: *FixupTable<.A = A, .allocator = alloc>,
+}
+
+impl Display for FixupTableDisplay<A, alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
+        let tbl = self.table.*;
+        output.write_str("(aarch64-fixups (labels ")!;
+        tbl.label_count().fmt(output)!;
+        output.write_str(") (fixups ")!;
+        tbl.fixup_count().fmt(output)!;
+        output.write_str(") (relocs ")!;
+        tbl.reloc_count().fmt(output)!;
+        output.write_str("))")
+    }
+}

@@ -1,0 +1,820 @@
+{-
+    Declarative 32-bit `^attrs.packed.bit` AArch64 Scalar IEEE-754 FP and
+    128-bit Advanced SIMD (NEON) instruction encoders (`impl:simd CodeBuffer`).
+-}
+use encode.CodeBuffer;
+use errors.Aarch64EncodeErr;
+use regs.{FloatWidth, Gpr64, GprOrSp, GprOrZr, RegWidth, Vec128, VecElemSize}
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+
+-- Scalar FP 2-source: 000|11110|ftype|1|Rm|opcode[15:12]|10|Rn|Rd
+^attrs.packed.bit
+struct Fp2SrcWord {
+    rd: BitVec<5>,
+    rn: BitVec<5>,
+    tail: BitVec<2>,
+    opcode: BitVec<4>,
+    rm: BitVec<5>,
+    one: BitVec<1>,
+    ftype: BitVec<2>,
+    fixed: BitVec<8>,
+}
+
+-- Scalar FP 1-source: 000|11110|ftype|1|opcode[20:15]|10000|Rn|Rd
+^attrs.packed.bit
+struct Fp1SrcWord {
+    rd: BitVec<5>,
+    rn: BitVec<5>,
+    tail: BitVec<5>,
+    opcode: BitVec<6>,
+    one: BitVec<1>,
+    ftype: BitVec<2>,
+    fixed: BitVec<8>,
+}
+
+-- Scalar FP <-> Int conversion: sf|00|11110|ftype|1|rmode[20:19]|opc[18:16]|000000|Rn|Rd
+^attrs.packed.bit
+struct FpIntConvWord {
+    rd: BitVec<5>,
+    rn: BitVec<5>,
+    zeros: BitVec<6>,
+    opc: BitVec<3>,
+    rmode: BitVec<2>,
+    one: BitVec<1>,
+    ftype: BitVec<2>,
+    fixed: BitVec<7>,
+    sf: BitVec<1>,
+}
+
+-- NEON 3-same (128-bit Q=1): 0|Q|U|01110|size|1|Rm|opcode[15:11]|1|Rn|Rd
+^attrs.packed.bit
+struct Neon3SameWord {
+    rd: BitVec<5>,
+    rn: BitVec<5>,
+    one_lo: BitVec<1>,
+    opcode: BitVec<5>,
+    rm: BitVec<5>,
+    one_hi: BitVec<1>,
+    size: BitVec<2>,
+    fixed: BitVec<5>,
+    u: BitVec<1>,
+    q: BitVec<1>,
+    z0: BitVec<1>,
+}
+
+pure fn encode_fp2(w: FloatWidth, opcode: BitVec<4>, rd: Vec128, rn: Vec128, rm: Vec128) -> u32 {
+    let inst = Fp2SrcWord {
+        rd: rd.enc5(),
+        rn: rn.enc5(),
+        tail: 0b10,
+        opcode: opcode,
+        rm: rm.enc5(),
+        one: 1,
+        ftype: w.ftype(),
+        fixed: 0b00011110,
+    }
+    inst'bitvec.as(u32)
+}
+
+pure fn encode_fp1(w: FloatWidth, opcode: BitVec<6>, rd: Vec128, rn: Vec128) -> u32 {
+    let inst = Fp1SrcWord {
+        rd: rd.enc5(),
+        rn: rn.enc5(),
+        tail: 0b10000,
+        opcode: opcode,
+        one: 1,
+        ftype: w.ftype(),
+        fixed: 0b00011110,
+    }
+    inst'bitvec.as(u32)
+}
+
+pure fn encode_neon_3same(
+    q: BitVec<1>,
+    u: BitVec<1>,
+    size: BitVec<2>,
+    opcode: BitVec<5>,
+    rd: Vec128,
+    rn: Vec128,
+    rm: Vec128,
+) -> u32 {
+    let inst = Neon3SameWord {
+        rd: rd.enc5(),
+        rn: rn.enc5(),
+        one_lo: 1,
+        opcode: opcode,
+        rm: rm.enc5(),
+        one_hi: 1,
+        size: size,
+        fixed: 0b01110,
+        u: u,
+        q: q,
+        z0: 0,
+    }
+    inst'bitvec.as(u32)
+}
+
+impl:simd CodeBuffer<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    -- =========================================================================
+    -- Scalar IEEE-754 Floating-Point (S = f32, D = f64)
+    -- =========================================================================
+    pub fn try_fadd_scalar(*self, w: FloatWidth, rd: Vec128, rn: Vec128, rm: Vec128) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_word(encode_fp2(w, 0b0010, rd, rn, rm))
+    }
+
+    pub fn try_fsub_scalar(*self, w: FloatWidth, rd: Vec128, rn: Vec128, rm: Vec128) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_word(encode_fp2(w, 0b0011, rd, rn, rm))
+    }
+
+    pub fn try_fmul_scalar(*self, w: FloatWidth, rd: Vec128, rn: Vec128, rm: Vec128) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_word(encode_fp2(w, 0b0000, rd, rn, rm))
+    }
+
+    pub fn try_fdiv_scalar(*self, w: FloatWidth, rd: Vec128, rn: Vec128, rm: Vec128) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_word(encode_fp2(w, 0b0001, rd, rn, rm))
+    }
+
+    pub fn try_fmax_scalar(*self, w: FloatWidth, rd: Vec128, rn: Vec128, rm: Vec128) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_word(encode_fp2(w, 0b0100, rd, rn, rm))
+    }
+
+    pub fn try_fmin_scalar(*self, w: FloatWidth, rd: Vec128, rn: Vec128, rm: Vec128) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_word(encode_fp2(w, 0b0101, rd, rn, rm))
+    }
+
+    pub fn try_fmaxnm_scalar(*self, w: FloatWidth, rd: Vec128, rn: Vec128, rm: Vec128) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_word(encode_fp2(w, 0b0110, rd, rn, rm))
+    }
+
+    pub fn try_fminnm_scalar(*self, w: FloatWidth, rd: Vec128, rn: Vec128, rm: Vec128) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_word(encode_fp2(w, 0b0111, rd, rn, rm))
+    }
+
+    pub fn try_fmov_scalar(*self, w: FloatWidth, rd: Vec128, rn: Vec128) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_word(encode_fp1(w, 0b000000, rd, rn))
+    }
+
+    pub fn try_fabs_scalar(*self, w: FloatWidth, rd: Vec128, rn: Vec128) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_word(encode_fp1(w, 0b000001, rd, rn))
+    }
+
+    pub fn try_fneg_scalar(*self, w: FloatWidth, rd: Vec128, rn: Vec128) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_word(encode_fp1(w, 0b000010, rd, rn))
+    }
+
+    pub fn try_fsqrt_scalar(*self, w: FloatWidth, rd: Vec128, rn: Vec128) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_word(encode_fp1(w, 0b000011, rd, rn))
+    }
+
+    pub fn try_frintp_scalar(*self, w: FloatWidth, rd: Vec128, rn: Vec128) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_word(encode_fp1(w, 0b001001, rd, rn)) -- ceil
+    }
+
+    pub fn try_frintm_scalar(*self, w: FloatWidth, rd: Vec128, rn: Vec128) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_word(encode_fp1(w, 0b001010, rd, rn)) -- floor
+    }
+
+    pub fn try_frintz_scalar(*self, w: FloatWidth, rd: Vec128, rn: Vec128) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_word(encode_fp1(w, 0b001011, rd, rn)) -- trunc
+    }
+
+    pub fn try_frinta_scalar(*self, w: FloatWidth, rd: Vec128, rn: Vec128) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_word(encode_fp1(w, 0b001100, rd, rn)) -- round ties away
+    }
+
+    pub fn try_fcvt_s_to_d(*self, rd: Vec128, rn: Vec128) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_word(encode_fp1(FloatWidth.f32, 0b000101, rd, rn))
+    }
+
+    pub fn try_fcvt_d_to_s(*self, rd: Vec128, rn: Vec128) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_word(encode_fp1(FloatWidth.f64, 0b000100, rd, rn))
+    }
+
+    pub fn try_fcmp_scalar(*self, w: FloatWidth, rn: Vec128, rm: Vec128) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let base = if w == .f64 { 0x1E60_2000u32 } else { 0x1E20_2000u32 }
+        let word = builtin.math.bit_or(
+            base,
+            builtin.math.bit_or(rm.raw_u8().as(u32).wrapping_shl(16u32), rn.raw_u8().as(u32).wrapping_shl(5u32)),
+        );
+        self.try_emit_word(word)
+    }
+
+    -- Bit-preserving GP <-> FP moves (`FMOV`)
+    pub fn try_fmov_gp_to_fp(*self, w: FloatWidth, rd: Vec128, rn: GprOrZr) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let base = if w == .f64 { 0x9E67_0000u32 } else { 0x1E27_0000u32 }
+        let word = builtin.math.bit_or(
+            base,
+            builtin.math.bit_or(rn.raw_u8().as(u32).wrapping_shl(5u32), rd.raw_u8().as(u32)),
+        );
+        self.try_emit_word(word)
+    }
+
+    pub fn try_fmov_fp_to_gp(*self, w: FloatWidth, rd: GprOrZr, rn: Vec128) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let base = if w == .f64 { 0x9E66_0000u32 } else { 0x1E26_0000u32 }
+        let word = builtin.math.bit_or(
+            base,
+            builtin.math.bit_or(rn.raw_u8().as(u32).wrapping_shl(5u32), rd.raw_u8().as(u32)),
+        );
+        self.try_emit_word(word)
+    }
+
+    -- Integer <-> Floating-Point conversions
+    pub fn try_scvtf(*self, int_w: RegWidth, fp_w: FloatWidth, rd: Vec128, rn: GprOrZr) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let inst = FpIntConvWord {
+            rd: rd.enc5(),
+            rn: rn.enc5(),
+            zeros: 0,
+            opc: 0b010,
+            rmode: 0b00,
+            one: 1,
+            ftype: fp_w.ftype(),
+            fixed: 0b0011110,
+            sf: int_w.sf(),
+        }
+        self.try_emit_word(inst'bitvec.as(u32))
+    }
+
+    pub fn try_ucvtf(*self, int_w: RegWidth, fp_w: FloatWidth, rd: Vec128, rn: GprOrZr) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let inst = FpIntConvWord {
+            rd: rd.enc5(),
+            rn: rn.enc5(),
+            zeros: 0,
+            opc: 0b011,
+            rmode: 0b00,
+            one: 1,
+            ftype: fp_w.ftype(),
+            fixed: 0b0011110,
+            sf: int_w.sf(),
+        }
+        self.try_emit_word(inst'bitvec.as(u32))
+    }
+
+    pub fn try_fcvtzs(*self, int_w: RegWidth, fp_w: FloatWidth, rd: GprOrZr, rn: Vec128) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let inst = FpIntConvWord {
+            rd: rd.enc5(),
+            rn: rn.enc5(),
+            zeros: 0,
+            opc: 0b000,
+            rmode: 0b11,
+            one: 1,
+            ftype: fp_w.ftype(),
+            fixed: 0b0011110,
+            sf: int_w.sf(),
+        }
+        self.try_emit_word(inst'bitvec.as(u32))
+    }
+
+    pub fn try_fcvtzu(*self, int_w: RegWidth, fp_w: FloatWidth, rd: GprOrZr, rn: Vec128) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let inst = FpIntConvWord {
+            rd: rd.enc5(),
+            rn: rn.enc5(),
+            zeros: 0,
+            opc: 0b001,
+            rmode: 0b11,
+            one: 1,
+            ftype: fp_w.ftype(),
+            fixed: 0b0011110,
+            sf: int_w.sf(),
+        }
+        self.try_emit_word(inst'bitvec.as(u32))
+    }
+
+    -- =========================================================================
+    -- 128-bit Advanced SIMD (NEON)
+    -- =========================================================================
+    pub fn try_neon_and16b(*self, rd: Vec128, rn: Vec128, rm: Vec128) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_word(encode_neon_3same(1, 0, 0b00, 0b00011, rd, rn, rm))
+    }
+
+    pub fn try_neon_bic16b(*self, rd: Vec128, rn: Vec128, rm: Vec128) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_word(encode_neon_3same(1, 0, 0b01, 0b00011, rd, rn, rm))
+    }
+
+    pub fn try_neon_orr16b(*self, rd: Vec128, rn: Vec128, rm: Vec128) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_word(encode_neon_3same(1, 0, 0b10, 0b00011, rd, rn, rm))
+    }
+
+    pub fn try_neon_mov16b(*self, rd: Vec128, rn: Vec128) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_neon_orr16b(rd, rn, rn)
+    }
+
+    pub fn try_neon_eor16b(*self, rd: Vec128, rn: Vec128, rm: Vec128) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_word(encode_neon_3same(1, 1, 0b00, 0b00011, rd, rn, rm))
+    }
+
+    pub fn try_neon_bsl16b(*self, rd: Vec128, rn: Vec128, rm: Vec128) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_word(encode_neon_3same(1, 1, 0b01, 0b00011, rd, rn, rm))
+    }
+
+    pub fn try_neon_not16b(*self, rd: Vec128, rn: Vec128) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let word = builtin.math.bit_or(
+            0x6E20_5800u32,
+            builtin.math.bit_or(rn.raw_u8().as(u32).wrapping_shl(5u32), rd.raw_u8().as(u32)),
+        );
+        self.try_emit_word(word)
+    }
+
+    pub fn try_neon_cnt8b(*self, rd: Vec128, rn: Vec128) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let word = builtin.math.bit_or(
+            0x0E20_5800u32,
+            builtin.math.bit_or(rn.raw_u8().as(u32).wrapping_shl(5u32), rd.raw_u8().as(u32)),
+        );
+        self.try_emit_word(word)
+    }
+
+    pub fn try_neon_cnt16b(*self, rd: Vec128, rn: Vec128) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let word = builtin.math.bit_or(
+            0x4E20_5800u32,
+            builtin.math.bit_or(rn.raw_u8().as(u32).wrapping_shl(5u32), rd.raw_u8().as(u32)),
+        );
+        self.try_emit_word(word)
+    }
+
+    pub fn try_neon_add(*self, sz: VecElemSize, rd: Vec128, rn: Vec128, rm: Vec128) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_word(encode_neon_3same(1, 0, sz.enc2(), 0b10000, rd, rn, rm))
+    }
+
+    pub fn try_neon_sub(*self, sz: VecElemSize, rd: Vec128, rn: Vec128, rm: Vec128) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_word(encode_neon_3same(1, 1, sz.enc2(), 0b10000, rd, rn, rm))
+    }
+
+    pub fn try_neon_mul(*self, sz: VecElemSize, rd: Vec128, rn: Vec128, rm: Vec128) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        return error Aarch64EncodeErr.InvalidImmediate while sz == .d64;
+        self.try_emit_word(encode_neon_3same(1, 0, sz.enc2(), 0b10011, rd, rn, rm))!;
+    }
+
+    pub fn try_neon_cmeq(*self, sz: VecElemSize, rd: Vec128, rn: Vec128, rm: Vec128) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_word(encode_neon_3same(1, 1, sz.enc2(), 0b10001, rd, rn, rm))
+    }
+
+    pub fn try_neon_cmgt(*self, sz: VecElemSize, rd: Vec128, rn: Vec128, rm: Vec128) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_word(encode_neon_3same(1, 0, sz.enc2(), 0b00110, rd, rn, rm))
+    }
+
+    pub fn try_neon_cmhi(*self, sz: VecElemSize, rd: Vec128, rn: Vec128, rm: Vec128) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_word(encode_neon_3same(1, 1, sz.enc2(), 0b00110, rd, rn, rm))
+    }
+
+    pub fn try_neon_smax(*self, sz: VecElemSize, rd: Vec128, rn: Vec128, rm: Vec128) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        return error Aarch64EncodeErr.InvalidImmediate while sz == .d64;
+        self.try_emit_word(encode_neon_3same(1, 0, sz.enc2(), 0b01100, rd, rn, rm))!;
+    }
+
+    pub fn try_neon_smin(*self, sz: VecElemSize, rd: Vec128, rn: Vec128, rm: Vec128) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        return error Aarch64EncodeErr.InvalidImmediate while sz == .d64;
+        self.try_emit_word(encode_neon_3same(1, 0, sz.enc2(), 0b01101, rd, rn, rm))!;
+    }
+
+    pub fn try_neon_umax(*self, sz: VecElemSize, rd: Vec128, rn: Vec128, rm: Vec128) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        return error Aarch64EncodeErr.InvalidImmediate while sz == .d64;
+        self.try_emit_word(encode_neon_3same(1, 1, sz.enc2(), 0b01100, rd, rn, rm))!;
+    }
+
+    pub fn try_neon_umin(*self, sz: VecElemSize, rd: Vec128, rn: Vec128, rm: Vec128) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        return error Aarch64EncodeErr.InvalidImmediate while sz == .d64;
+        self.try_emit_word(encode_neon_3same(1, 1, sz.enc2(), 0b01101, rd, rn, rm))!;
+    }
+
+    -- TBL Vd.16B, {Vn.16B}, Vm.16B (single-register 16-byte shuffle LUT!)
+    pub fn try_neon_tbl16b(*self, rd: Vec128, rn: Vec128, rm: Vec128) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let word = builtin.math.bit_or(
+            0x4E00_0000u32,
+            builtin.math.bit_or(
+                rm.raw_u8().as(u32).wrapping_shl(16u32),
+                builtin.math.bit_or(rn.raw_u8().as(u32).wrapping_shl(5u32), rd.raw_u8().as(u32)),
+            ),
+        );
+        self.try_emit_word(word)
+    }
+
+    -- DUP Vd.<T>, Rn (general-purpose register broadcast)
+    pub fn try_neon_dup_gp(*self, sz: VecElemSize, rd: Vec128, rn: GprOrZr) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let imm5: u32 = sz match {
+            .b8 => 0b00001u32,
+            .h16 => 0b00010u32,
+            .s32 => 0b00100u32,
+            .d64 => 0b01000u32,
+        }
+        let word = builtin.math.bit_or(
+            0x4E00_0C00u32,
+            builtin.math.bit_or(
+                imm5.wrapping_shl(16u32),
+                builtin.math.bit_or(rn.raw_u8().as(u32).wrapping_shl(5u32), rd.raw_u8().as(u32)),
+            ),
+        );
+        self.try_emit_word(word)
+    }
+
+    -- UMOV Rd, Vn.<Ts>[idx] (extract lane to GPR)
+    pub fn try_neon_umov(*self, sz: VecElemSize, rd: GprOrZr, rn: Vec128, idx: u8) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let (q_bit, imm5): Tuple<u32, u32> = sz match {
+            .b8 => {
+                return error Aarch64EncodeErr.InvalidImmediate while idx >= 16u8;
+                (0u32, builtin.math.bit_or(idx.as(u32).wrapping_shl(1u32), 1u32))
+            },
+            .h16 => {
+                return error Aarch64EncodeErr.InvalidImmediate while idx >= 8u8;
+                (0u32, builtin.math.bit_or(idx.as(u32).wrapping_shl(2u32), 2u32))
+            },
+            .s32 => {
+                return error Aarch64EncodeErr.InvalidImmediate while idx >= 4u8;
+                (0u32, builtin.math.bit_or(idx.as(u32).wrapping_shl(3u32), 4u32))
+            },
+            .d64 => {
+                return error Aarch64EncodeErr.InvalidImmediate while idx >= 2u8;
+                (1u32, builtin.math.bit_or(idx.as(u32).wrapping_shl(4u32), 8u32))
+            },
+        }
+        let base = builtin.math.bit_or(0x0E00_3C00u32, q_bit.wrapping_shl(30u32));
+        let word = builtin.math.bit_or(
+            base,
+            builtin.math.bit_or(
+                imm5.wrapping_shl(16u32),
+                builtin.math.bit_or(rn.raw_u8().as(u32).wrapping_shl(5u32), rd.raw_u8().as(u32)),
+            ),
+        );
+        self.try_emit_word(word)!;
+    }
+
+    -- ADDV (across vector reduction; `q_full=false` => 8B, `true` => 16B/8H/4S)
+    pub fn try_neon_addv(*self, sz: VecElemSize, q_full: bool, rd: Vec128, rn: Vec128) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        return error Aarch64EncodeErr.InvalidImmediate while sz == .d64;
+        let q_bit: u32 = if q_full { 1u32 } else { 0u32 }
+        let word = builtin.math.bit_or(
+            0x0E31_B800u32,
+            builtin.math.bit_or(
+                q_bit.wrapping_shl(30u32),
+                builtin.math.bit_or(
+                    sz.enc2().as(u32).wrapping_shl(22u32),
+                    builtin.math.bit_or(rn.raw_u8().as(u32).wrapping_shl(5u32), rd.raw_u8().as(u32)),
+                ),
+            ),
+        );
+        self.try_emit_word(word)!;
+    }
+
+    pub fn try_neon_umaxv(*self, sz: VecElemSize, rd: Vec128, rn: Vec128) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        return error Aarch64EncodeErr.InvalidImmediate while sz == .d64;
+        let word = builtin.math.bit_or(
+            0x6E30_A800u32,
+            builtin.math.bit_or(
+                sz.enc2().as(u32).wrapping_shl(22u32),
+                builtin.math.bit_or(rn.raw_u8().as(u32).wrapping_shl(5u32), rd.raw_u8().as(u32)),
+            ),
+        );
+        self.try_emit_word(word)!;
+    }
+
+    pub fn try_neon_uminv(*self, sz: VecElemSize, rd: Vec128, rn: Vec128) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        return error Aarch64EncodeErr.InvalidImmediate while sz == .d64;
+        let word = builtin.math.bit_or(
+            0x6E31_A800u32,
+            builtin.math.bit_or(
+                sz.enc2().as(u32).wrapping_shl(22u32),
+                builtin.math.bit_or(rn.raw_u8().as(u32).wrapping_shl(5u32), rd.raw_u8().as(u32)),
+            ),
+        );
+        self.try_emit_word(word)!;
+    }
+
+    pub fn try_neon_smaxv(*self, sz: VecElemSize, rd: Vec128, rn: Vec128) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        return error Aarch64EncodeErr.InvalidImmediate while sz == .d64;
+        let word = builtin.math.bit_or(
+            0x4E30_A800u32,
+            builtin.math.bit_or(
+                sz.enc2().as(u32).wrapping_shl(22u32),
+                builtin.math.bit_or(rn.raw_u8().as(u32).wrapping_shl(5u32), rd.raw_u8().as(u32)),
+            ),
+        );
+        self.try_emit_word(word)!;
+    }
+
+    pub fn try_neon_sminv(*self, sz: VecElemSize, rd: Vec128, rn: Vec128) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        return error Aarch64EncodeErr.InvalidImmediate while sz == .d64;
+        let word = builtin.math.bit_or(
+            0x4E31_A800u32,
+            builtin.math.bit_or(
+                sz.enc2().as(u32).wrapping_shl(22u32),
+                builtin.math.bit_or(rn.raw_u8().as(u32).wrapping_shl(5u32), rd.raw_u8().as(u32)),
+            ),
+        );
+        self.try_emit_word(word)!;
+    }
+
+    -- Vector FP arithmetic (4S / 2D)
+    pub fn try_neon_fadd(*self, w: FloatWidth, rd: Vec128, rn: Vec128, rm: Vec128) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let sz: BitVec<2> = if w == .f64 { 0b01 } else { 0b00 }
+        self.try_emit_word(encode_neon_3same(1, 0, sz, 0b11010, rd, rn, rm))
+    }
+
+    pub fn try_neon_fsub(*self, w: FloatWidth, rd: Vec128, rn: Vec128, rm: Vec128) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let sz: BitVec<2> = if w == .f64 { 0b11 } else { 0b10 }
+        self.try_emit_word(encode_neon_3same(1, 0, sz, 0b11010, rd, rn, rm))
+    }
+
+    pub fn try_neon_fmul(*self, w: FloatWidth, rd: Vec128, rn: Vec128, rm: Vec128) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let sz: BitVec<2> = if w == .f64 { 0b01 } else { 0b00 }
+        self.try_emit_word(encode_neon_3same(1, 1, sz, 0b11011, rd, rn, rm))
+    }
+
+    pub fn try_neon_fdiv(*self, w: FloatWidth, rd: Vec128, rn: Vec128, rm: Vec128) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let sz: BitVec<2> = if w == .f64 { 0b01 } else { 0b00 }
+        self.try_emit_word(encode_neon_3same(1, 1, sz, 0b11111, rd, rn, rm))
+    }
+
+    -- ZIP1 / ZIP2 interleave
+    pub fn try_neon_zip1(*self, sz: VecElemSize, rd: Vec128, rn: Vec128, rm: Vec128) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let word = builtin.math.bit_or(
+            0x4E00_3800u32,
+            builtin.math.bit_or(
+                sz.enc2().as(u32).wrapping_shl(22u32),
+                builtin.math.bit_or(
+                    rm.raw_u8().as(u32).wrapping_shl(16u32),
+                    builtin.math.bit_or(rn.raw_u8().as(u32).wrapping_shl(5u32), rd.raw_u8().as(u32)),
+                ),
+            ),
+        );
+        self.try_emit_word(word)
+    }
+
+    pub fn try_neon_zip2(*self, sz: VecElemSize, rd: Vec128, rn: Vec128, rm: Vec128) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let word = builtin.math.bit_or(
+            0x4E00_7800u32,
+            builtin.math.bit_or(
+                sz.enc2().as(u32).wrapping_shl(22u32),
+                builtin.math.bit_or(
+                    rm.raw_u8().as(u32).wrapping_shl(16u32),
+                    builtin.math.bit_or(rn.raw_u8().as(u32).wrapping_shl(5u32), rd.raw_u8().as(u32)),
+                ),
+            ),
+        );
+        self.try_emit_word(word)
+    }
+
+    -- Vector immediate shifts (SHL / USHR / SSHR)
+    pub fn try_neon_shl_imm(*self, sz: VecElemSize, rd: Vec128, rn: Vec128, shift: u8) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let bits: u8 = (sz.lane_bytes() * 8u32).as(u8);
+        return error Aarch64EncodeErr.InvalidImmediate while shift >= bits;
+        let immhb = (bits + shift).as(u32);
+        let word = builtin.math.bit_or(
+            0x4F00_5400u32,
+            builtin.math.bit_or(
+                immhb.wrapping_shl(16u32),
+                builtin.math.bit_or(rn.raw_u8().as(u32).wrapping_shl(5u32), rd.raw_u8().as(u32)),
+            ),
+        );
+        self.try_emit_word(word)!;
+    }
+
+    pub fn try_neon_ushr_imm(*self, sz: VecElemSize, rd: Vec128, rn: Vec128, shift: u8) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let bits: u8 = (sz.lane_bytes() * 8u32).as(u8);
+        return error Aarch64EncodeErr.InvalidImmediate while shift == 0u8 or shift > bits;
+        let immhb = (bits * 2u8 - shift).as(u32);
+        let word = builtin.math.bit_or(
+            0x6F00_0400u32,
+            builtin.math.bit_or(
+                immhb.wrapping_shl(16u32),
+                builtin.math.bit_or(rn.raw_u8().as(u32).wrapping_shl(5u32), rd.raw_u8().as(u32)),
+            ),
+        );
+        self.try_emit_word(word)!;
+    }
+
+    pub fn try_neon_sshr_imm(*self, sz: VecElemSize, rd: Vec128, rn: Vec128, shift: u8) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let bits: u8 = (sz.lane_bytes() * 8u32).as(u8);
+        return error Aarch64EncodeErr.InvalidImmediate while shift == 0u8 or shift > bits;
+        let immhb = (bits * 2u8 - shift).as(u32);
+        let word = builtin.math.bit_or(
+            0x4F00_0400u32,
+            builtin.math.bit_or(
+                immhb.wrapping_shl(16u32),
+                builtin.math.bit_or(rn.raw_u8().as(u32).wrapping_shl(5u32), rd.raw_u8().as(u32)),
+            ),
+        );
+        self.try_emit_word(word)!;
+    }
+
+    -- LD1 / ST1 single 16B structure load/store
+    pub fn try_neon_ld1_16b(*self, vt: Vec128, rn: GprOrSp) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let word = builtin.math.bit_or(
+            0x4C40_7000u32,
+            builtin.math.bit_or(rn.raw_u8().as(u32).wrapping_shl(5u32), vt.raw_u8().as(u32)),
+        );
+        self.try_emit_word(word)
+    }
+
+    pub fn try_neon_st1_16b(*self, vt: Vec128, rn: GprOrSp) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let word = builtin.math.bit_or(
+            0x4C00_7000u32,
+            builtin.math.bit_or(rn.raw_u8().as(u32).wrapping_shl(5u32), vt.raw_u8().as(u32)),
+        );
+        self.try_emit_word(word)
+    }
+
+    -- Fast 4-instruction scalar popcount using mandatory ARMv8 NEON `FMOV + CNT + ADDV + FMOV`.
+    pub fn try_scalar_popcnt64(*self, dst: Gpr64, src: Gpr64, .tmp: Vec128 = Vec128.v31) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_fmov_gp_to_fp(FloatWidth.f64, tmp, src.as_zr())!;
+        self.try_neon_cnt8b(tmp, tmp)!;
+        self.try_neon_addv(VecElemSize.b8, false, tmp, tmp)!;
+        self.try_fmov_fp_to_gp(FloatWidth.f32, dst.as_zr(), tmp)!;
+        self.try_uxtb(dst.as_zr(), dst.as_zr())!;
+    }
+}

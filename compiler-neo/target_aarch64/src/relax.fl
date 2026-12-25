@@ -1,0 +1,246 @@
+{-
+    ARM64 branch relaxation & intra-function fixup resolution (`CodeBuffer.finish()`):
+    - `TBZ` / `TBNZ` (`imm14`, ±32 KiB) automatically relaxes when out of range into:
+        `TBNZ` / `TBZ <rt>, #<bit>, +8`
+        `B <imm26>`  (±128 MiB!)
+    - `B.cond` / `CBZ` / `CBNZ` (`imm19`, ±1 MiB) automatically relaxes into:
+        `B.!cond` / `CBNZ` / `CBZ +8`
+        `B <imm26>`  (±128 MiB!)
+    - Iterates to a fixed point, updates all bound label offsets, fixup sites, and
+      external `CodeReloc` offsets, then patches every PC-relative bitfield.
+-}
+use encode.CodeBuffer;
+use encode_branch.{encode_b_cond_word, encode_b_word, encode_cbz_word, encode_tbz_word}
+use errors.Aarch64EncodeErr;
+use fixup.{BranchKind, CodeOffset, FixupKind, LabelFixup}
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+
+pure fn patch_imm26(word: u32, delta_bytes: i64) -> !Aarch64EncodeErr u32 {
+    return error Aarch64EncodeErr.BranchDisplacementOutOfRange
+        while not FixupKind.imm26.fits_byte_delta(delta_bytes);
+    let imm26 = (delta_bytes / 4i64)'bitvec[0..26].as(u32);
+    let cleared = builtin.math.bit_and(word, 0xFC00_0000u32);
+    builtin.math.bit_or(cleared, imm26)
+}
+
+pure fn patch_imm19(word: u32, delta_bytes: i64) -> !Aarch64EncodeErr u32 {
+    return error Aarch64EncodeErr.BranchDisplacementOutOfRange
+        while not FixupKind.imm19.fits_byte_delta(delta_bytes);
+    let imm19 = (delta_bytes / 4i64)'bitvec[0..19].as(u32);
+    let cleared = builtin.math.bit_and(word, 0xFF00_001Fu32);
+    builtin.math.bit_or(cleared, imm19.wrapping_shl(5u32))
+}
+
+pure fn patch_imm14(word: u32, delta_bytes: i64) -> !Aarch64EncodeErr u32 {
+    return error Aarch64EncodeErr.BranchDisplacementOutOfRange
+        while not FixupKind.imm14.fits_byte_delta(delta_bytes);
+    let imm14 = (delta_bytes / 4i64)'bitvec[0..14].as(u32);
+    let cleared = builtin.math.bit_and(word, 0xFFF8_001Fu32);
+    builtin.math.bit_or(cleared, imm14.wrapping_shl(5u32))
+}
+
+pure fn patch_adr21(word: u32, delta_bytes: i64) -> !Aarch64EncodeErr u32 {
+    return error Aarch64EncodeErr.BranchDisplacementOutOfRange
+        while not FixupKind.adr21.fits_byte_delta(delta_bytes);
+    let bv = delta_bytes'bitvec[0..21];
+    let immlo = bv[0..2].as(u32);
+    let immhi = bv[2..21].as(u32);
+    let cleared = builtin.math.bit_and(word, 0x9F00_001Fu32);
+    builtin.math.bit_or(cleared, builtin.math.bit_or(immlo.wrapping_shl(29u32), immhi.wrapping_shl(5u32)))
+}
+
+pure fn inverted_skip_word(br: BranchKind) -> ?u32 {
+    -- Skip 8 bytes (past the following 4-byte `B imm26` instruction).
+    br match {
+        .b_cond(cc) => encode_b_cond_word(cc.invert(), 8i32),
+        .cbz { width, rt } => encode_cbz_word(width, true, rt, 8i32),
+        .cbnz { width, rt } => encode_cbz_word(width, false, rt, 8i32),
+        .tbz { bit, rt } => encode_tbz_word(true, bit, rt, 8i32),
+        .tbnz { bit, rt } => encode_tbz_word(false, bit, rt, 8i32),
+        .b or .bl => null,
+    }
+}
+
+impl:relaxation CodeBuffer<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn try_relax_and_resolve_fixups(*self) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_fixup_outcomes(alloc),
+    {
+        let fixup_count = self.fixups.fixup_count();
+        return while fixup_count == 0usize;
+
+        -- Validate every referenced label is bound before planning relaxation.
+        do {
+            let sites = self.fixups.fixups_slice();
+            let labels = self.fixups.labels_slice();
+            for i in 0usize..sites.len() {
+                let lidx = sites[i].*.label.index();
+                return error Aarch64EncodeErr.InvalidLabel while lidx >= labels.len();
+                return error Aarch64EncodeErr.UnboundLabel while labels[lidx].*.bound_offset.is_none();
+            }
+        }
+
+        -- Track which fixup indices must widen (+4B each: inverted branch +8; B imm26).
+        var widened = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(fixup_count)!;
+        for _ in 0usize..fixup_count {
+            widened.try_push(false)!;
+        }
+
+        -- Fixed-point relaxation planning: widen any branch whose displacement exceeds its range.
+        var any_widened = false;
+        for _ in 0usize..16usize {
+            var changed = false;
+            let sites = self.fixups.fixups_slice();
+            let labels = self.fixups.labels_slice();
+            for i in 0usize..sites.len() {
+                continue while widened.get(i).unwrap();
+                let fx = sites[i].*;
+                let br? = fx.branch else { continue; }
+                continue while not br.is_relaxable();
+
+                -- Compute projected offsets including all currently-widened branches.
+                let src_off = fx.inst_off;
+                let tgt_off = labels[fx.label.index()].*.bound_offset.unwrap().raw_u32();
+                var src_shift = 0u32;
+                var tgt_shift = 0u32;
+                for j in 0usize..sites.len() {
+                    continue while not widened.get(j).unwrap();
+                    let woff = sites[j].*.inst_off;
+                    if woff < src_off { src_shift += 4u32; }
+                    if woff < tgt_off { tgt_shift += 4u32; }
+                }
+                let delta = (tgt_off + tgt_shift).as(i64) - (src_off + src_shift).as(i64);
+                if not fx.kind.fits_byte_delta(delta) {
+                    widened.set(i, true);
+                    any_widened = true;
+                    changed = true;
+                }
+            }
+            break while not changed;
+        }
+
+        -- Rebuild byte stream and remap offsets if any branch was widened.
+        if any_widened {
+            var orig = Vec<u8, .A = A, .allocator = alloc>.try_with_capacity(self.bytes.len())!;
+            orig.try_extend_from_slice(self.bytes.as_slice())!;
+            var extra_bytes = 0usize;
+            for i in 0usize..fixup_count {
+                if widened.get(i).unwrap() { extra_bytes += 4usize; }
+            }
+
+            -- Collect widened fixup offsets sorted ascending (fixups are emitted monotonically,
+            -- but handle arbitrary ordering safely via insertion sort).
+            var w_sites = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(fixup_count)!;
+            do {
+                let sites = self.fixups.fixups_slice();
+                for i in 0usize..sites.len() {
+                    if widened.get(i).unwrap() {
+                        w_sites.try_push(i)!;
+                    }
+                }
+                for i in 1usize..w_sites.len() {
+                    var j = i;
+                    while j > 0usize {
+                        let a_off = sites[w_sites.get(j - 1usize).unwrap()].*.inst_off;
+                        let b_off = sites[w_sites.get(j).unwrap()].*.inst_off;
+                        break while a_off <= b_off;
+                        let tmp = w_sites.get(j - 1usize).unwrap();
+                        w_sites.set(j - 1usize, w_sites.get(j).unwrap());
+                        w_sites.set(j, tmp);
+                        j -= 1usize;
+                    }
+                }
+            }
+
+            -- Snapshot original widened instruction offsets for mapping.
+            var w_offs = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(w_sites.len())!;
+            do {
+                let sites = self.fixups.fixups_slice();
+                for k in 0usize..w_sites.len() {
+                    w_offs.try_push(sites[w_sites.get(k).unwrap()].*.inst_off)!;
+                }
+            }
+
+            self.bytes.clear();
+            self.bytes.try_reserve(orig.len() + extra_bytes)!;
+            var cursor = 0usize;
+            for k in 0usize..w_sites.len() {
+                let fi = w_sites.get(k).unwrap();
+                let off = w_offs.get(k).unwrap().as(usize);
+                if off > cursor {
+                    self.bytes.try_extend_from_slice(orig.as_slice().slice(cursor, off).unwrap())!;
+                }
+                let br = self.fixups.fixups_slice()[fi].*.branch.unwrap();
+                let skip_word = inverted_skip_word(br).unwrap();
+                self.try_emit_word(skip_word)!;
+                self.try_emit_word(encode_b_word(false, 0i32))!;
+                cursor = off + 4usize;
+            }
+            if cursor < orig.len() {
+                self.bytes.try_extend_from_slice(orig.as_slice().slice(cursor, orig.len()).unwrap())!;
+            }
+
+            -- Remap label offsets, fixup sites, and external relocations.
+            let labels = self.fixups.labels_slice();
+            for i in 0usize..labels.len() {
+                if labels[i].*.bound_offset is bo? do {
+                    var shift = 0u32;
+                    for k in 0usize..w_offs.len() {
+                        if w_offs.get(k).unwrap() < bo.raw_u32() { shift += 4u32; }
+                    }
+                    let new_off? = CodeOffset.new(bo.raw_u32() + shift) else {
+                        return error Aarch64EncodeErr.CodeBufferOverflow;
+                    }
+                    labels[i].bound_offset.* = new_off;
+                }
+            }
+            let sites = self.fixups.fixups_slice();
+            for i in 0usize..sites.len() {
+                let old_off = sites[i].*.inst_off;
+                var shift = 0u32;
+                for k in 0usize..w_offs.len() {
+                    if w_offs.get(k).unwrap() < old_off { shift += 4u32; }
+                }
+                if widened.get(i).unwrap() {
+                    -- Now points at the second instruction (`B imm26`) at `old_off + shift + 4`.
+                    sites[i].inst_off.* = old_off + shift + 4u32;
+                    sites[i].kind.* = FixupKind.imm26;
+                    sites[i].branch.* = BranchKind.b;
+                } else {
+                    sites[i].inst_off.* = old_off + shift;
+                }
+            }
+            let relocs = self.fixups.relocs_slice();
+            for i in 0usize..relocs.len() {
+                let old_off = relocs[i].*.offset;
+                var shift = 0u32;
+                for k in 0usize..w_offs.len() {
+                    if w_offs.get(k).unwrap() < old_off { shift += 4u32; }
+                }
+                relocs[i].offset.* = old_off + shift;
+            }
+        }
+
+        -- Final pass: patch every fixup bitfield in-place.
+        let n_sites = self.fixups.fixup_count();
+        for i in 0usize..n_sites {
+            let fx = self.fixups.fixups_slice()[i].*;
+            let tgt_off = self.fixups.labels_slice()[fx.label.index()].*.bound_offset.unwrap().raw_u32();
+            let delta = tgt_off.as(i64) - fx.inst_off.as(i64);
+            let old_word = self.read_word_at(fx.inst_off.as(usize))!;
+            let new_word = fx.kind match {
+                .imm26 => patch_imm26(old_word, delta)!,
+                .imm19 => patch_imm19(old_word, delta)!,
+                .imm14 => patch_imm14(old_word, delta)!,
+                .adr21 => patch_adr21(old_word, delta)!,
+            }
+            self.write_word_at(fx.inst_off.as(usize), new_word)!;
+        }
+    }
+}

@@ -1,0 +1,598 @@
+{-
+    `luna_target_aarch64.tpde` — Track-1 (`debug` / `-O0`) TPDE single-pass fused
+    AArch64 codegen directly from `luna_flow_ir.FlowGraph` to AArch64 machine code
+    and canonical `.flprod` `CguProduct` atop `luna_mach_ir.tpde_core`.
+-}
+use abi.{AbiRegSpec, CallingConv}
+use encode.{CodeBuffer, ResolvedCode}
+use encode_mem.PairAddrMode;
+use errors.Aarch64CodegenErr;
+use fixup.{CodeReloc, RelocKind}
+use isa.IsaFeatureMask;
+use luna_base.{Blake3Hasher, Digest128, Digest256, DiskHandle, deliver_domain_alloc}
+use luna_flow_ir.{FlowGraph, FlowValId}
+pub use luna_mach_ir.{
+    TPDE_FLAG_IS_CONST_INT,
+    TPDE_FLAG_IS_STACK_ADDR,
+    TPDE_FLAG_IS_VEC_HOME,
+    TPDE_FLAG_LOCAL_ONLY,
+    TPDE_FLAG_LOOP_FIXED,
+    TPDE_FLAG_TRIVIALLY_RECOMP,
+    TpdePartSlot,
+    TpdeSlotId,
+    TpdeValueSlot,
+}
+use luna_mach_ir.{
+    FrameArch,
+    IpraSummary,
+    RegTargetConfig,
+    TpdeFrameAllocator,
+    TpdeLinearPlan,
+    TpdeRegCache,
+    TpdeValueTable,
+    tpde_align_up_u32,
+}
+use luna_pipeline.{
+    BbLayoutEntry,
+    CguAtomKey,
+    CguProduct,
+    CguProductHeader,
+    CompactReloc,
+    ExportedSymbol,
+    FLPROD_PAGE_ALIGN,
+    HydrateGroupId,
+    HydrationContract,
+    IPRA_FLAG_EXTERN_C,
+    IPRA_FLAG_FLURRY_FAST,
+    IPRA_FLAG_HAS_CERTIFIED_BOUND,
+    IpraFnSummary,
+    ProductPayload,
+    ProductPayloadKind,
+    SECTION_FLAG_ADDRESS_TAKEN,
+    SECTION_FLAG_EXECUTABLE,
+    SECTION_FLAG_ICF_ELIGIBLE,
+    SectionBlob,
+    SectionKind,
+    SectionToc,
+    SymbolVisibility,
+}
+use regs.{Gpr64, GprOrSp, RegWidth, Vec128}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
+use std.prelude.*;
+use tpde_ctx.{IncomingStackParam, TpdeCtx, map_enc, map_enc_only}
+
+pub struct TpdeConfig {
+    pub key: CguAtomKey,
+    pub hydrate_group: HydrateGroupId,
+    pub call_conv: CallingConv = CallingConv.flurry_fast,
+    pub certified_max_frame: ?u32 = null,
+    pub interface_hash: Digest128 = Digest128.ZERO,
+    pub is_address_taken: bool = false,
+    pub features: IsaFeatureMask = IsaFeatureMask.baseline_aarch64(),
+}
+
+derive Clone, Copy, Eq, Debug for TpdeConfig;
+
+pub struct TpdeOutput
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub product: CguProduct<.A = A, .allocator = allocator>,
+    pub code: Vec<u8, .A = A, .allocator = allocator>,
+    pub relocs: Vec<CodeReloc, .A = A, .allocator = allocator>,
+    pub ipra: IpraSummary,
+    pub frame_bytes: u32,
+    pub certified_bound: ?u32,
+    pub section_digest: Digest256,
+    pub code_bytes: usize,
+    pub spill_count: u32,
+    pub fixed_loop_regs: u32,
+}
+
+{- Compute canonical BLAKE3 content hash with relocation holes zeroed & targets hashed (Safe ICF). -}
+pub fn compute_canonical_section_digest(code: Slice<u8>, relocs: Slice<CompactReloc>) -> Digest256 {
+    var h = Blake3Hasher.new();
+    h.write_str("luna.flprod.icf.aarch64.v1");
+    h.write_u64(code.len().as(u64));
+
+    var is_monotonic = true;
+    for ri in 1usize..relocs.len() {
+        if relocs[ri].*.offset < relocs[ri - 1usize].*.offset {
+            is_monotonic = false;
+            break;
+        }
+    }
+
+    if is_monotonic {
+        let zeros = Array<u8, 8usize>.from_repeat(0u8);
+        let zslice = zeros.as_slice();
+        var cursor = 0usize;
+        let clen = code.len();
+        for ri in 0usize..relocs.len() {
+            let r = relocs[ri].*;
+            let raw_kind = builtin.math.bit_or(r.kind.as(u16), r._pad0.as(u16).wrapping_shl(8u32));
+            let hole_len = if raw_kind == RelocKind.abs64.raw_u16() { 8usize } else { 4usize }
+            let r_start = r.offset.as(usize).min(clen);
+            let r_end = r.offset.as(usize).saturating_add(hole_len).min(clen);
+            if r_start > cursor {
+                h.write_bytes(code.slice(cursor, r_start).unwrap());
+                cursor = r_start;
+            }
+            if r_end > cursor {
+                h.write_bytes(zslice.slice(0usize, r_end - cursor).unwrap());
+                cursor = r_end;
+            }
+        }
+        if cursor < clen {
+            h.write_bytes(code.slice(cursor, clen).unwrap());
+        }
+    } else {
+        for byte_idx in 0usize..code.len() {
+            var masked = false;
+            for ri in 0usize..relocs.len() {
+                let r = relocs[ri].*;
+                let raw_kind = builtin.math.bit_or(r.kind.as(u16), r._pad0.as(u16).wrapping_shl(8u32));
+                let hole_len = if raw_kind == RelocKind.abs64.raw_u16() { 8usize } else { 4usize }
+                let r_start = r.offset.as(usize);
+                if byte_idx >= r_start and byte_idx < r_start + hole_len {
+                    masked = true;
+                    break;
+                }
+            }
+            let single = [if masked { 0u8 } else { code[byte_idx].* }];
+            h.write_bytes(single.as_slice());
+        }
+    }
+
+    for i in 0usize..relocs.len() {
+        let r = relocs[i].*;
+        h.write_u32(builtin.math.bit_or(r.kind.as(u32), r._pad0.as(u32).wrapping_shl(8u32)));
+        h.write_u32(r.offset);
+        h.write_u32(r.target.to_u32());
+        h.write_u32(r.addend'bitvec.as(u32));
+    }
+    h.finish_256()
+}
+
+fn collect_saved_gprs(mask: u32) -> Tuple<Array<Gpr64, 16usize>, usize> {
+    var regs = Array<Gpr64, 16usize>.from_repeat(Gpr64.x19);
+    var cnt = 0usize;
+    for hw in 19u8..29u8 {
+        if builtin.math.bit_and(mask, 1u32.wrapping_shl(hw.as(u32))) != 0u32 {
+            regs[cnt].* = Gpr64.from_u8(hw).unwrap();
+            cnt += 1usize;
+        }
+    }
+    (regs, cnt)
+}
+
+fn collect_saved_vecs(mask: u32) -> Tuple<Array<Vec128, 8usize>, usize> {
+    var regs = Array<Vec128, 8usize>.from_repeat(Vec128.v8);
+    var cnt = 0usize;
+    for hw in 8u8..16u8 {
+        if builtin.math.bit_and(mask, 1u32.wrapping_shl(hw.as(u32))) != 0u32 {
+            regs[cnt].* = Vec128.from_u8(hw).unwrap();
+            cnt += 1usize;
+        }
+    }
+    (regs, cnt)
+}
+
+fn try_emit_callee_saves(
+    code: *CodeBuffer<.A = A, .allocator = alloc>,
+    gp_list: Slice<Gpr64>,
+    vec_list: Slice<Vec128>,
+    save_base: u32,
+    is_restore: bool,
+) -> ![AllocErr, Aarch64CodegenErr] void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var off = save_base.as(i32);
+    var gi = 0usize;
+    while gi + 1usize < gp_list.len() {
+        let r0 = gp_list[gi].*;
+        let r1 = gp_list[gi + 1usize].*;
+        if off <= 504i32 {
+            if is_restore {
+                map_enc(code.try_ldp_gp(RegWidth.w64, r0.as_zr(), r1.as_zr(), Gpr64.fp.as_sp(), off))!;
+            } else {
+                map_enc(code.try_stp_gp(RegWidth.w64, r0.as_zr(), r1.as_zr(), Gpr64.fp.as_sp(), off))!;
+            }
+        } else if is_restore {
+            map_enc(code.try_ldr_any_off(8u32, r0, Gpr64.fp.as_sp(), off))!;
+            map_enc(code.try_ldr_any_off(8u32, r1, Gpr64.fp.as_sp(), off + 8i32))!;
+        } else {
+            map_enc(code.try_str_any_off(8u32, r0.as_zr(), Gpr64.fp.as_sp(), off))!;
+            map_enc(code.try_str_any_off(8u32, r1.as_zr(), Gpr64.fp.as_sp(), off + 8i32))!;
+        }
+        off += 16i32;
+        gi += 2usize;
+    }
+    if gi < gp_list.len() {
+        let r0 = gp_list[gi].*;
+        if is_restore {
+            map_enc(code.try_ldr_any_off(8u32, r0, Gpr64.fp.as_sp(), off))!;
+        } else {
+            map_enc(code.try_str_any_off(8u32, r0.as_zr(), Gpr64.fp.as_sp(), off))!;
+        }
+        off += 8i32;
+    }
+
+    -- AAPCS64 callee-saved FP regs `d8..d15` (8B low-64 bits each, paired via `STP D`/`LDP D`!).
+    var vi = 0usize;
+    while vi + 1usize < vec_list.len() {
+        let v0 = vec_list[vi].*;
+        let v1 = vec_list[vi + 1usize].*;
+        if off <= 504i32 {
+            if is_restore {
+                map_enc(code.try_ldp_d(v0, v1, Gpr64.fp.as_sp(), off))!;
+            } else {
+                map_enc(code.try_stp_d(v0, v1, Gpr64.fp.as_sp(), off))!;
+            }
+        } else if is_restore {
+            map_enc(code.try_addr_plus_off(Gpr64.x16, Gpr64.fp.as_sp(), off))!;
+            map_enc(code.try_ldp_d(v0, v1, Gpr64.x16.as_sp(), 0i32))!;
+        } else {
+            map_enc(code.try_addr_plus_off(Gpr64.x16, Gpr64.fp.as_sp(), off))!;
+            map_enc(code.try_stp_d(v0, v1, Gpr64.x16.as_sp(), 0i32))!;
+        }
+        off += 16i32;
+        vi += 2usize;
+    }
+    if vi < vec_list.len() {
+        let v0 = vec_list[vi].*;
+        if off >= 0i32 and (off.as(u32) / 8u32) <= 4095u32 {
+            if is_restore {
+                map_enc(code.try_ldr_d_uoff(v0, Gpr64.fp.as_sp(), off.as(u32)))!;
+            } else {
+                map_enc(code.try_str_d_uoff(v0, Gpr64.fp.as_sp(), off.as(u32)))!;
+            }
+        } else {
+            map_enc(code.try_addr_plus_off(Gpr64.x16, Gpr64.fp.as_sp(), off))!;
+            if is_restore {
+                map_enc(code.try_ldr_d_uoff(v0, Gpr64.x16.as_sp(), 0u32))!;
+            } else {
+                map_enc(code.try_str_d_uoff(v0, Gpr64.x16.as_sp(), 0u32))!;
+            }
+        }
+    }
+}
+
+pub fn try_compile_flow_tpde_aarch64(
+    graph: *FlowGraph<.A = FA, .allocator = fa>,
+    config: TpdeConfig,
+) -> ![AllocErr, Aarch64CodegenErr] TpdeOutput<.A = A, .allocator = alloc>
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .alloc: lift *A = DefaultAllocator.default,
+{
+    let root_rid? = graph.root_region.* else { return error Aarch64CodegenErr.MalformedFlowGraph; }
+
+    let abi = AbiRegSpec.for_cc(config.call_conv);
+    let target = if config.call_conv == .aapcs64 or config.call_conv == .darwin_aapcs64 {
+        RegTargetConfig.aarch64_aapcs64()
+    } else {
+        RegTargetConfig.aarch64_flurry_fast()
+    }
+    let init_cap = (graph.node_count() * 8usize).max(128usize);
+    var code = CodeBuffer<.A = A, .allocator = alloc>.try_with_capacity(init_cap)!;
+    let epilogue_label = map_enc(code.try_alloc_label())!;
+
+    var ctx = TpdeCtx<A, alloc> {
+        code: code,
+        regs: TpdeRegCache.from_target(target),
+        abi: abi,
+        features: config.features,
+        vals: TpdeValueTable<.A = A, .allocator = alloc>.new(graph.node_count()),
+        frame: TpdeFrameAllocator<.A = A, .allocator = alloc>.new(FrameArch.aarch64_aapcs64),
+        plan: TpdeLinearPlan<.A = A, .allocator = alloc>.new(),
+        bb_layout: Vec<BbLayoutEntry, .A = A, .allocator = alloc>.new(),
+        incoming_stack_params: Vec<IncomingStackParam, .A = A, .allocator = alloc>.new(),
+        fixed_loop_regs: 0u32,
+        loop_depth: 0u32,
+        has_calls: false,
+        last_written_slot: null,
+        epilogue_label: epilogue_label,
+    }
+
+    -- Pass 1: O(N) Pre-Analysis
+    ctx.try_preanalyze_flow(graph)!;
+
+    -- Bind dedicated AAPCS64 `sret` parameter to `x8` (never shifting `x0..x7`!).
+    if graph.sret_param_val() is sret_v? do {
+        let s = ctx.val_slot_of(sret_v);
+        ctx.try_ensure_slot(s)!;
+        ctx.bind_slot_gpr(s, Gpr64.x8, true, false);
+    }
+
+    -- Bind root region entry parameters to `x0..x7` and record overflow stack args (`pi >= 8`).
+    if graph.region_row(root_rid) is root_row? do {
+        let gp_cap = abi.gp_arg_count.as(usize);
+        let n_params = root_row.args.len_usize();
+        var gp_idx = 0usize;
+        for pi in 0usize..n_params {
+            if graph.extra_word(root_row.args.start_usize() + pi) is raw_v? do {
+                if FlowValId.new(raw_v) is fv? do {
+                    continue while graph.sret_param_val() == fv;
+                    let s = ctx.val_slot_of(fv);
+                    ctx.try_ensure_slot(s)!;
+                    if gp_idx < gp_cap {
+                        ctx.bind_slot_gpr(s, abi.gp_args[gp_idx].*, true, false);
+                    } else {
+                        let home = ctx.try_ensure_home_slot(s)!;
+                        ctx.incoming_stack_params.try_push(
+                            IncomingStackParam {
+                                stack_idx: (gp_idx - gp_cap).as(u32),
+                                home_off: home,
+                            },
+                        )!;
+                    }
+                    gp_idx += 1usize;
+                }
+            }
+        }
+    }
+
+    -- Pass 2: Single fused pass over FlowGraph
+    ctx.try_emit_region_fused(graph, root_rid)!;
+
+    -- Compute finalized positive-offset ARM64 frame layout via `TpdeFrameAllocator.finalize_frame`
+    let saved_gp_mask = ctx.regs.gpr.touched_callee_saved_mask().as(u32);
+    let saved_vec_mask = ctx.regs.vec.touched_callee_saved_mask().as(u32);
+    let (gp_arr, gp_cnt) = collect_saved_gprs(saved_gp_mask);
+    let (vec_arr, vec_cnt) = collect_saved_vecs(saved_vec_mask);
+    let save_base = tpde_align_up_u32(ctx.frame.cursor, 16u32);
+    ctx.frame.cursor = save_base;
+    let has_stack_params = not ctx.incoming_stack_params.is_empty();
+    let finalized = ctx.frame.finalize_frame(
+        gp_cnt.as(u32),
+        vec_cnt.as(u32),
+        ctx.has_calls or has_stack_params,
+    );
+    let total_frame_bytes = finalized.total_frame_bytes;
+    if config.certified_max_frame is limit? do {
+        if total_frame_bytes > limit {
+            return error Aarch64CodegenErr.FrameBoundExceeded { actual: total_frame_bytes, limit: limit };
+        }
+    }
+
+    -- Emit epilogue (at `epilogue_label`)
+    map_enc_only(ctx.code.bind_label(ctx.epilogue_label))!;
+    if total_frame_bytes > 0u32 {
+        try_emit_callee_saves(
+            ctx.code.ref,
+            gp_arr.as_slice().slice(0usize, gp_cnt).unwrap(),
+            vec_arr.as_slice().slice(0usize, vec_cnt).unwrap(),
+            save_base,
+            true,
+        )!;
+        if total_frame_bytes <= 504u32 {
+            map_enc(
+                ctx.code.try_ldp_gp(
+                    RegWidth.w64,
+                    Gpr64.fp.as_zr(),
+                    Gpr64.lr.as_zr(),
+                    GprOrSp.sp,
+                    total_frame_bytes.as(i32),
+                    .mode = PairAddrMode.post_index,
+                ),
+            )!;
+        } else {
+            map_enc(ctx.code.try_ldp_gp(RegWidth.w64, Gpr64.fp.as_zr(), Gpr64.lr.as_zr(), GprOrSp.sp, 0i32))!;
+            map_enc(ctx.code.try_add_sp_imm(total_frame_bytes))!;
+        }
+    }
+    ctx.code.try_ret()!;
+
+    -- Emit prologue AFTER body (so exact `total_frame_bytes` & callee saves are known!),
+    -- then rotate `[body_end .. end)` to offset 0 after resolving all PC-relative fixups!
+    let body_end = ctx.code.len();
+    if total_frame_bytes > 0u32 {
+        if total_frame_bytes <= 512u32 {
+            map_enc(
+                ctx.code.try_stp_gp(
+                    RegWidth.w64,
+                    Gpr64.fp.as_zr(),
+                    Gpr64.lr.as_zr(),
+                    GprOrSp.sp,
+                    0i32 - total_frame_bytes.as(i32),
+                    .mode = PairAddrMode.pre_index,
+                ),
+            )!;
+        } else {
+            map_enc(ctx.code.try_sub_sp_imm(total_frame_bytes))!;
+            map_enc(ctx.code.try_stp_gp(RegWidth.w64, Gpr64.fp.as_zr(), Gpr64.lr.as_zr(), GprOrSp.sp, 0i32))!;
+        }
+        map_enc(ctx.code.try_mov_sp(Gpr64.fp.as_sp(), GprOrSp.sp))!;
+        try_emit_callee_saves(
+            ctx.code.ref,
+            gp_arr.as_slice().slice(0usize, gp_cnt).unwrap(),
+            vec_arr.as_slice().slice(0usize, vec_cnt).unwrap(),
+            save_base,
+            false,
+        )!;
+        -- Copy incoming stack arguments (`pi >= 8`) from `[x29 + total_frame_bytes + 8*k]` into home slots.
+        for si in 0usize..ctx.incoming_stack_params.len() {
+            let sparam = ctx.incoming_stack_params.get(si).unwrap();
+            let src_off = total_frame_bytes.as(i32) + (sparam.stack_idx * 8u32).as(i32);
+            map_enc(ctx.code.try_ldr_any_off(8u32, Gpr64.x16, Gpr64.fp.as_sp(), src_off))!;
+            map_enc(ctx.code.try_str_any_off(8u32, Gpr64.x16.as_zr(), Gpr64.fp.as_sp(), sparam.home_off))!;
+        }
+    }
+
+    let gpr_clobber_mask = ctx.regs.gpr_clobber_mask();
+    let vec_clobber_mask = ctx.regs.vec_clobber_mask();
+    let spill_count = ctx.frame.spill_count;
+    let fixed_loop_regs = ctx.fixed_loop_regs;
+    let bb_layout = ctx.bb_layout;
+    let resolved = map_enc(ctx.code.try_finish())!;
+
+    -- Rotate prologue to front of section (all intra-function PC-relative branches stay valid!).
+    let emitted = resolved.as_bytes();
+    let prefix_bytes = (emitted.len() - body_end).as(u32);
+    var sec_bytes = Vec<u8, .A = A, .allocator = alloc>.try_with_capacity(emitted.len())!;
+    sec_bytes.try_extend_from_slice(emitted.slice(body_end, emitted.len()).unwrap())!;
+    sec_bytes.try_extend_from_slice(emitted.slice(0usize, body_end).unwrap())!;
+
+    var out_code = Vec<u8, .A = A, .allocator = alloc>.try_with_capacity(sec_bytes.len())!;
+    out_code.try_extend_from_slice(sec_bytes.as_slice())!;
+
+    let raw_relocs = resolved.relocs();
+    var out_relocs = Vec<CodeReloc, .A = A, .allocator = alloc>.try_with_capacity(raw_relocs.len())!;
+    var prod_relocs = Vec<CompactReloc, .A = A, .allocator = alloc>.try_with_capacity(raw_relocs.len())!;
+    for i in 0usize..raw_relocs.len() {
+        var r = raw_relocs[i].*;
+        r.offset += prefix_bytes;
+        out_relocs.try_push(r)!;
+        let target_h = if r.symbol is sym? do {
+            DiskHandle.imported_at(sym.raw_u32()).unwrap_or(DiskHandle.local_at(0u32).unwrap())
+        } else {
+            DiskHandle.local_at(0u32).unwrap()
+        }
+        prod_relocs
+            .try_push(
+                CompactReloc {
+                    section_idx: 0u32,
+                    kind: r.kind.raw_lo_u8(),
+                    _pad0: r.kind.raw_hi_u8(),
+                    _pad1: r.kind.raw_u16(),
+                    offset: r.offset,
+                    target: target_h,
+                    addend: r.addend,
+                },
+            )!;
+    }
+
+    let icf_digest = compute_canonical_section_digest(sec_bytes.as_slice(), prod_relocs.as_slice());
+    var icf_flags = (SECTION_FLAG_EXECUTABLE'bitvec or SECTION_FLAG_ICF_ELIGIBLE'bitvec).as(u8);
+    if config.is_address_taken {
+        icf_flags = (icf_flags'bitvec or SECTION_FLAG_ADDRESS_TAKEN'bitvec).as(u8);
+    }
+    let toc = SectionToc {
+        kind: SectionKind.text_normal,
+        align_log2: 4u8,
+        icf_flags: icf_flags,
+        _pad0: 0u8,
+        name_str_off: 0u32,
+        payload_rel_off: 0u32,
+        byte_len: sec_bytes.len().as(u32),
+        reloc_start: 0u32,
+        reloc_count: prod_relocs.len().as(u32),
+        canonical_content_hash: icf_digest,
+    }
+
+    var header =
+        CguProductHeader<.A = A, .allocator = alloc>
+            .new(config.key, config.hydrate_group, ProductPayloadKind.native_sections);
+    var wire = header.wire;
+    wire.region1_offset = FLPROD_PAGE_ALIGN;
+    wire.region1_bytes = sec_bytes.len().as(u64);
+    wire.cgu_digest = icf_digest;
+    wire.interface_hash = config.interface_hash;
+    wire.target_feature_mask = config.features.to_u64();
+    wire.section_count = 1u32;
+    wire.export_count = 1u32;
+    wire.bb_count = bb_layout.len().as(u32);
+    header.wire = wire;
+
+    var ipra_flags = when {
+        config.call_conv == .flurry_fast => IPRA_FLAG_FLURRY_FAST,
+        config.call_conv == .aapcs64 or config.call_conv == .darwin_aapcs64 => IPRA_FLAG_EXTERN_C,
+        else => 0u8,
+    }
+    var bound_val = 0u32;
+    if config.certified_max_frame is limit? do {
+        ipra_flags = (ipra_flags'bitvec or IPRA_FLAG_HAS_CERTIFIED_BOUND'bitvec).as(u8);
+        bound_val = limit;
+        header.try_add_contract(HydrationContract.certified_max_frame { bound_bytes: limit })!;
+    }
+    header.ipra = IpraFnSummary {
+        gpr_clobber_mask: gpr_clobber_mask,
+        vec_clobber_mask: vec_clobber_mask,
+        kmask_clobber: 0u8,
+        abi_flags: ipra_flags,
+        callee_count: prod_relocs.len().as(u32),
+        actual_frame_bytes: total_frame_bytes,
+        certified_bound_bytes: bound_val,
+    }
+    header.section_tocs.try_push(toc)!;
+    header.section_names.try_push(graph.symbol.*)!;
+    header
+        .exports
+        .try_push(
+            ExportedSymbol {
+                name: graph.symbol.*,
+                section_idx: 0u32,
+                visibility: SymbolVisibility.global_export,
+                offset: 0u32,
+                size: sec_bytes.len().as(u32),
+                align: 16u32,
+            },
+        )!;
+    for bi in 0usize..bb_layout.len() {
+        var entry = bb_layout.get(bi).unwrap();
+        entry.rel_offset += prefix_bytes;
+        header.bb_layout.try_push(entry)!;
+    }
+
+    var sections = Vec<SectionBlob<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new();
+    sections.try_push(SectionBlob<.A = A, .allocator = alloc> { toc: toc, bytes: sec_bytes })!;
+
+    let code_bytes = out_code.len();
+    let ipra = IpraSummary {
+        gpr_clobber_mask: gpr_clobber_mask,
+        vec_clobber_mask: vec_clobber_mask,
+        kmask_clobber: 0u8,
+        actual_frame_bytes: total_frame_bytes,
+        certified_bound_bytes: config.certified_max_frame,
+    }
+    let product = CguProduct<.A = A, .allocator = alloc> {
+        header: header,
+        payload: ProductPayload<.A = A, .allocator = alloc>
+            .native_sections {
+            sections: sections,
+            relocs: prod_relocs,
+            debug_bytes: Vec<u8, .A = A, .allocator = alloc>.new(),
+        },
+    }
+    TpdeOutput<.A = A, .allocator = alloc> {
+        product: product,
+        code: out_code,
+        relocs: out_relocs,
+        ipra: ipra,
+        frame_bytes: total_frame_bytes,
+        certified_bound: config.certified_max_frame,
+        section_digest: icf_digest,
+        code_bytes: code_bytes,
+        spill_count: spill_count,
+        fixed_loop_regs: fixed_loop_regs,
+    }
+}
+
+pub fn compile_flow_tpde_aarch64(
+    graph: *FlowGraph<.A = FA, .allocator = fa>,
+    config: TpdeConfig,
+) -> !DecideAllocErr(alloc) !Aarch64CodegenErr TpdeOutput<.A = A, .allocator = alloc>
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .alloc: lift *A = DefaultAllocator.default,
+{
+    deliver_domain_alloc<
+        alloc>(
+        Aarch64CodegenErr,
+        try_compile_flow_tpde_aarch64<.FA = FA, .fa = fa, .A = A, .alloc = alloc>(graph, config),
+    )
+}

@@ -1,0 +1,659 @@
+{-
+    Type-safe AArch64 register files, condition codes, shift/extend specifiers,
+    and validated ARM64 logical bitmask immediates.
+
+    Hardware invariants enforced statically by types:
+    - `Gpr64` (`x0..x30`) is distinct from `GprOrZr` (`x0..x30, xzr`) and
+      `GprOrSp` (`x0..x30, sp`) so encoding 31 (`SP` vs `XZR`) can NEVER be confused.
+    - `EvenRegPair` (`x0_x1..x28_x29`) statically enforces ARMv8.1 `CASP` even-pair rule.
+    - `CondCode` preserves ARM64 sub-borrow carry polarity (`hs/cs`: C==1 = unsigned >=,
+      `lo/cc`: C==0 = unsigned <).
+    - `LogicalImm` can only be constructed through `LogicalImm.try_encode`, guaranteeing
+      every logical immediate satisfies ARM64 `DecodeBitMasks` validity.
+-}
+use builtin.fmt.{ByteWriter, Debug, Display}
+use luna_flow_ir.FlowCmpKind;
+use std.prelude.*;
+
+{- General-purpose 64-bit / 32-bit registers `x0..x30` (excludes encoding 31 `sp`/`xzr`). -}
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum Gpr64 {
+    x0 = 0,
+    x1 = 1,
+    x2 = 2,
+    x3 = 3,
+    x4 = 4,
+    x5 = 5,
+    x6 = 6,
+    x7 = 7,
+    x8 = 8,
+    x9 = 9,
+    x10 = 10,
+    x11 = 11,
+    x12 = 12,
+    x13 = 13,
+    x14 = 14,
+    x15 = 15,
+    x16 = 16,
+    x17 = 17,
+    x18 = 18,
+    x19 = 19,
+    x20 = 20,
+    x21 = 21,
+    x22 = 22,
+    x23 = 23,
+    x24 = 24,
+    x25 = 25,
+    x26 = 26,
+    x27 = 27,
+    x28 = 28,
+    x29 = 29,
+    x30 = 30,
+}
+
+impl Clone for Gpr64 {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for Gpr64 {}
+
+impl Eq for Gpr64 {
+    fn eq(*self, other: *Self) -> bool = self.*.raw_u8() == other.*.raw_u8();
+}
+
+impl Debug for Gpr64 {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str(self.*.name())
+    }
+}
+
+impl Display for Gpr64 {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
+        output.write_str(self.*.name())
+    }
+}
+
+impl Gpr64 {
+    pub const fp: Self = Self.x29;
+    pub const lr: Self = Self.x30;
+    pub const ip0: Self = Self.x16;
+    pub const ip1: Self = Self.x17;
+    pub const sret_reg: Self = Self.x8;
+
+    pub pure fn from_u8(raw: u8) -> ?Self = Self.try_from(raw);
+
+    pub pure fn raw_u8(self) -> u8 = self'bitvec.as(u8);
+
+    pub pure fn enc5(self) -> BitVec<5> = self'bitvec[0..5];
+
+    pub pure fn bit_mask(self) -> BitVec<32> = (1u32.wrapping_shl(self.raw_u8().as(u32)))'bitvec;
+
+    pub pure fn as_zr(self) -> GprOrZr {
+        if GprOrZr.try_from(self.raw_u8()) is r? do { r } else { GprOrZr.xzr }
+    }
+
+    pub pure fn as_sp(self) -> GprOrSp {
+        if GprOrSp.try_from(self.raw_u8()) is r? do { r } else { GprOrSp.sp }
+    }
+
+    pub pure fn name(self) -> str {
+        self match {
+            .x0 => "x0", .x1 => "x1", .x2 => "x2", .x3 => "x3",
+            .x4 => "x4", .x5 => "x5", .x6 => "x6", .x7 => "x7",
+            .x8 => "x8", .x9 => "x9", .x10 => "x10", .x11 => "x11",
+            .x12 => "x12", .x13 => "x13", .x14 => "x14", .x15 => "x15",
+            .x16 => "x16", .x17 => "x17", .x18 => "x18", .x19 => "x19",
+            .x20 => "x20", .x21 => "x21", .x22 => "x22", .x23 => "x23",
+            .x24 => "x24", .x25 => "x25", .x26 => "x26", .x27 => "x27",
+            .x28 => "x28", .x29 => "x29", .x30 => "x30",
+        }
+    }
+}
+
+{- Register operand where encoding 31 denotes zero register `xzr`/`wzr` (never `sp`). -}
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum GprOrZr {
+    x0 = 0, x1 = 1, x2 = 2, x3 = 3, x4 = 4, x5 = 5, x6 = 6, x7 = 7,
+    x8 = 8, x9 = 9, x10 = 10, x11 = 11, x12 = 12, x13 = 13, x14 = 14, x15 = 15,
+    x16 = 16, x17 = 17, x18 = 18, x19 = 19, x20 = 20, x21 = 21, x22 = 22, x23 = 23,
+    x24 = 24, x25 = 25, x26 = 26, x27 = 27, x28 = 28, x29 = 29, x30 = 30,
+    xzr = 31,
+}
+
+impl Clone for GprOrZr {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for GprOrZr {}
+
+impl Eq for GprOrZr {
+    fn eq(*self, other: *Self) -> bool = self.*.raw_u8() == other.*.raw_u8();
+}
+
+impl Debug for GprOrZr {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str(self.*.name())
+    }
+}
+
+impl GprOrZr {
+    pub pure fn from_u8(raw: u8) -> ?Self = Self.try_from(raw);
+
+    pub pure fn from_gpr(r: Gpr64) -> Self = r.as_zr();
+
+    pub pure fn raw_u8(self) -> u8 = self'bitvec.as(u8);
+
+    pub pure fn enc5(self) -> BitVec<5> = self'bitvec[0..5];
+
+    pub pure fn is_zr(self) -> bool = self.raw_u8() == 31u8;
+
+    pub pure fn as_gpr(self) -> ?Gpr64 {
+        return null while self.raw_u8() == 31u8;
+        Gpr64.from_u8(self.raw_u8())
+    }
+
+    pub pure fn name(self) -> str {
+        if self.as_gpr() is g? do { g.name() } else { "xzr" }
+    }
+}
+
+{- Register operand where encoding 31 denotes stack pointer `sp` (never `xzr`). -}
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum GprOrSp {
+    x0 = 0, x1 = 1, x2 = 2, x3 = 3, x4 = 4, x5 = 5, x6 = 6, x7 = 7,
+    x8 = 8, x9 = 9, x10 = 10, x11 = 11, x12 = 12, x13 = 13, x14 = 14, x15 = 15,
+    x16 = 16, x17 = 17, x18 = 18, x19 = 19, x20 = 20, x21 = 21, x22 = 22, x23 = 23,
+    x24 = 24, x25 = 25, x26 = 26, x27 = 27, x28 = 28, x29 = 29, x30 = 30,
+    sp = 31,
+}
+
+impl Clone for GprOrSp {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for GprOrSp {}
+
+impl Eq for GprOrSp {
+    fn eq(*self, other: *Self) -> bool = self.*.raw_u8() == other.*.raw_u8();
+}
+
+impl Debug for GprOrSp {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str(self.*.name())
+    }
+}
+
+impl GprOrSp {
+    pub pure fn from_u8(raw: u8) -> ?Self = Self.try_from(raw);
+
+    pub pure fn from_gpr(r: Gpr64) -> Self = r.as_sp();
+
+    pub pure fn raw_u8(self) -> u8 = self'bitvec.as(u8);
+
+    pub pure fn enc5(self) -> BitVec<5> = self'bitvec[0..5];
+
+    pub pure fn is_sp(self) -> bool = self.raw_u8() == 31u8;
+
+    pub pure fn as_gpr(self) -> ?Gpr64 {
+        return null while self.raw_u8() == 31u8;
+        Gpr64.from_u8(self.raw_u8())
+    }
+
+    pub pure fn name(self) -> str {
+        if self.as_gpr() is g? do { g.name() } else { "sp" }
+    }
+}
+
+{- Statically valid even register pair `(x(2k), x(2k+1))` for ARMv8.1 `CASP` (`0..=28` even). -}
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum EvenRegPair {
+    x0_x1 = 0,
+    x2_x3 = 2,
+    x4_x5 = 4,
+    x6_x7 = 6,
+    x8_x9 = 8,
+    x10_x11 = 10,
+    x12_x13 = 12,
+    x14_x15 = 14,
+    x16_x17 = 16,
+    x18_x19 = 18,
+    x20_x21 = 20,
+    x22_x23 = 22,
+    x24_x25 = 24,
+    x26_x27 = 26,
+    x28_x29 = 28,
+}
+
+impl Clone for EvenRegPair {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for EvenRegPair {}
+
+impl Eq for EvenRegPair {
+    fn eq(*self, other: *Self) -> bool = self.*.raw_u8() == other.*.raw_u8();
+}
+
+impl Debug for EvenRegPair {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("EvenRegPair(")!;
+        output.write_str(self.*.lo().name())!;
+        output.write_str(",")!;
+        output.write_str(self.*.hi().name())!;
+        output.write_str(")")
+    }
+}
+
+impl EvenRegPair {
+    pub pure fn from_even_u8(raw: u8) -> ?Self = Self.try_from(raw);
+
+    pub pure fn from_lo(lo: Gpr64) -> ?Self = Self.try_from(lo.raw_u8());
+
+    pub pure fn raw_u8(self) -> u8 = self'bitvec.as(u8);
+
+    pub pure fn enc5(self) -> BitVec<5> = self'bitvec[0..5];
+
+    pub pure fn lo(self) -> Gpr64 {
+        if Gpr64.from_u8(self.raw_u8()) is r? do { r } else { Gpr64.x0 }
+    }
+
+    pub pure fn hi(self) -> Gpr64 {
+        if Gpr64.from_u8(self.raw_u8() + 1u8) is r? do { r } else { Gpr64.x1 }
+    }
+}
+
+{- 128-bit FP/NEON vector register `v0..v31` (also viewed as `b/h/s/d/q0..31`). -}
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum Vec128 {
+    v0 = 0, v1 = 1, v2 = 2, v3 = 3, v4 = 4, v5 = 5, v6 = 6, v7 = 7,
+    v8 = 8, v9 = 9, v10 = 10, v11 = 11, v12 = 12, v13 = 13, v14 = 14, v15 = 15,
+    v16 = 16, v17 = 17, v18 = 18, v19 = 19, v20 = 20, v21 = 21, v22 = 22, v23 = 23,
+    v24 = 24, v25 = 25, v26 = 26, v27 = 27, v28 = 28, v29 = 29, v30 = 30, v31 = 31,
+}
+
+impl Clone for Vec128 {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for Vec128 {}
+
+impl Eq for Vec128 {
+    fn eq(*self, other: *Self) -> bool = self.*.raw_u8() == other.*.raw_u8();
+}
+
+impl Debug for Vec128 {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("v")!;
+        let r = self.*.raw_u8();
+        r.as(Debug).write_debug(output)
+    }
+}
+
+impl Vec128 {
+    pub pure fn from_u8(raw: u8) -> ?Self = Self.try_from(raw);
+
+    pub pure fn raw_u8(self) -> u8 = self'bitvec.as(u8);
+
+    pub pure fn enc5(self) -> BitVec<5> = self'bitvec[0..5];
+
+    pub pure fn bit_mask(self) -> BitVec<32> = (1u32.wrapping_shl(self.raw_u8().as(u32)))'bitvec;
+}
+
+{- ARM64 condition codes (`0..=14`) with exact ARM64 sub-borrow carry semantics. -}
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum CondCode {
+    eq = 0,   -- Z == 1
+    ne = 1,   -- Z == 0
+    hs = 2,   -- CS: C == 1 (unsigned >=; ARM64 sub sets C=1 when no borrow!)
+    lo = 3,   -- CC: C == 0 (unsigned <;  ARM64 sub sets C=0 on unsigned borrow!)
+    mi = 4,   -- N == 1
+    pl = 5,   -- N == 0
+    vs = 6,   -- V == 1 (signed overflow / FP unordered)
+    vc = 7,   -- V == 0 (no signed overflow / FP ordered)
+    hi = 8,   -- C == 1 && Z == 0 (unsigned >)
+    ls = 9,   -- C == 0 || Z == 1 (unsigned <=)
+    ge = 10,  -- N == V (signed >=)
+    lt = 11,  -- N != V (signed <)
+    gt = 12,  -- Z == 0 && N == V (signed >)
+    le = 13,  -- Z == 1 || N != V (signed <=)
+    al = 14,  -- always
+}
+
+impl Clone for CondCode {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for CondCode {}
+
+impl Eq for CondCode {
+    fn eq(*self, other: *Self) -> bool = self.*.raw_u8() == other.*.raw_u8();
+}
+
+impl Debug for CondCode {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str(self.*.name())
+    }
+}
+
+impl CondCode {
+    pub const cs: Self = Self.hs;
+    pub const cc: Self = Self.lo;
+
+    pub pure fn from_u8(raw: u8) -> ?Self = Self.try_from(raw);
+
+    pub pure fn raw_u8(self) -> u8 = self'bitvec.as(u8);
+
+    pub pure fn enc4(self) -> BitVec<4> = self'bitvec[0..4];
+
+    pub pure fn invert(self) -> Self {
+        return .al while self.raw_u8() == 14u8;
+        let inv = builtin.math.bit_xor(self.raw_u8(), 1u8);
+        if Self.from_u8(inv) is r? do { r } else { Self.al }
+    }
+
+    pub pure fn from_flow_cmp(cmp: FlowCmpKind) -> Self {
+        cmp match {
+            .eq => .eq,
+            .ne => .ne,
+            .ult => .lo,
+            .uge => .hs,
+            .ule => .ls,
+            .ugt => .hi,
+            .slt => .lt,
+            .sge => .ge,
+            .sle => .le,
+            .sgt => .gt,
+            .overflow => .vs,
+            .not_overflow => .vc,
+            .sign => .mi,
+            .not_sign => .pl,
+            .parity => .vs,
+            .not_parity => .vc,
+        }
+    }
+
+    pub pure fn name(self) -> str {
+        self match {
+            .eq => "eq", .ne => "ne", .hs => "hs", .lo => "lo",
+            .mi => "mi", .pl => "pl", .vs => "vs", .vc => "vc",
+            .hi => "hi", .ls => "ls", .ge => "ge", .lt => "lt",
+            .gt => "gt", .le => "le", .al => "al",
+        }
+    }
+}
+
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum RegWidth {
+    w32 = 0,
+    w64 = 1,
+}
+
+derive Clone, Copy, Eq, Debug for RegWidth;
+
+impl RegWidth {
+    pub pure fn sf(self) -> BitVec<1> = self'bitvec[0..1];
+
+    pub pure fn is_64(self) -> bool = self == .w64;
+
+    pub pure fn bits(self) -> u32 = if self == .w64 { 64u32 } else { 32u32 }
+}
+
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum Shift12 {
+    lsl0 = 0,
+    lsl12 = 1,
+}
+
+derive Clone, Copy, Eq, Debug for Shift12;
+
+impl Shift12 {
+    pub pure fn sh(self) -> BitVec<1> = self'bitvec[0..1];
+}
+
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum ShiftType {
+    lsl = 0,
+    lsr = 1,
+    asr = 2,
+    ror = 3,
+}
+
+derive Clone, Copy, Eq, Debug for ShiftType;
+
+impl ShiftType {
+    pub pure fn enc2(self) -> BitVec<2> = self'bitvec[0..2];
+}
+
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum ExtendKind {
+    uxtb = 0,
+    uxth = 1,
+    uxtw = 2,
+    uxtx = 3,
+    sxtb = 4,
+    sxth = 5,
+    sxtw = 6,
+    sxtx = 7,
+}
+
+derive Clone, Copy, Eq, Debug for ExtendKind;
+
+impl ExtendKind {
+    pub pure fn enc3(self) -> BitVec<3> = self'bitvec[0..3];
+}
+
+{- ARM64 register-indexed addressing only supports `LSL #0` or `LSL #log2(access_bytes)`. -}
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum MemScale {
+    unscaled = 0,
+    scaled = 1,
+}
+
+derive Clone, Copy, Eq, Debug for MemScale;
+
+impl MemScale {
+    pub pure fn enc1(self) -> BitVec<1> = self'bitvec[0..1];
+}
+
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum FloatWidth {
+    f32 = 0,
+    f64 = 1,
+}
+
+derive Clone, Copy, Eq, Debug for FloatWidth;
+
+impl FloatWidth {
+    pub pure fn ftype(self) -> BitVec<2> = self'bitvec[0..2];
+
+    pub pure fn sz1(self) -> BitVec<1> = self'bitvec[0..1];
+}
+
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum VecElemSize {
+    b8 = 0,   -- .16b
+    h16 = 1,  -- .8h
+    s32 = 2,  -- .4s
+    d64 = 3,  -- .2d
+}
+
+derive Clone, Copy, Eq, Debug for VecElemSize;
+
+impl VecElemSize {
+    pub pure fn enc2(self) -> BitVec<2> = self'bitvec[0..2];
+
+    pub pure fn lane_bytes(self) -> u32 {
+        self match {
+            .b8 => 1u32,
+            .h16 => 2u32,
+            .s32 => 4u32,
+            .d64 => 8u32,
+        }
+    }
+}
+
+{-
+    Validated ARM64 logical bitmask immediate (`N:immr:imms`).
+    Constructible ONLY via `LogicalImm.try_encode`, making illegal bitmask encodings
+    (such as all-zeros, all-ones, or non-periodic runs) unrepresentable.
+-}
+pub struct LogicalImm {
+    n_bit: BitVec<1>,
+    immr_bits: BitVec<6>,
+    imms_bits: BitVec<6>,
+    is_64: bool,
+}
+
+derive Clone, Copy, Eq for LogicalImm;
+
+impl Debug for LogicalImm {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("LogicalImm(n=")!;
+        let n = self.n_bit.*.as(u8);
+        n.as(Debug).write_debug(output)!;
+        output.write_str(",immr=")!;
+        let r = self.immr_bits.*.as(u8);
+        r.as(Debug).write_debug(output)!;
+        output.write_str(",imms=")!;
+        let s = self.imms_bits.*.as(u8);
+        s.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
+}
+
+pure fn mask_n_bits(width: u32) -> u64 {
+    if width >= 64u32 { u64.MAX } else { 1u64.wrapping_shl(width) - 1u64 }
+}
+
+impl LogicalImm {
+    pub pure fn n(self) -> BitVec<1> = self.n_bit;
+
+    pub pure fn immr(self) -> BitVec<6> = self.immr_bits;
+
+    pub pure fn imms(self) -> BitVec<6> = self.imms_bits;
+
+    pub pure fn width_is_64(self) -> bool = self.is_64;
+
+    pub pure fn try_encode(val: u64, is_64: bool) -> ?Self {
+        var v = val;
+        var esize = 64u32;
+        if not is_64 {
+            let lo32 = builtin.math.bit_and(val, 0xFFFF_FFFFu64);
+            return null while lo32 == 0u64 or lo32 == 0xFFFF_FFFFu64;
+            v = builtin.math.bit_or(lo32, lo32.wrapping_shl(32u32));
+            esize = 32u32;
+        } else {
+            return null while val == 0u64 or val == u64.MAX;
+        }
+
+        -- Reduce to smallest repeating element size in {2, 4, 8, 16, 32, 64}.
+        while esize > 2u32 {
+            let half = esize / 2u32;
+            let hm = mask_n_bits(half);
+            let lo = builtin.math.bit_and(v, hm);
+            let hi = builtin.math.bit_and(v.wrapping_shr(half), hm);
+            break while lo != hi;
+            esize = half;
+        }
+
+        let emask = mask_n_bits(esize);
+        let elem = builtin.math.bit_and(v, emask);
+        let ones = elem.count_ones();
+        return null while ones == 0u32 or ones >= esize;
+
+        var immr_u32 = 0u32;
+        if builtin.math.bit_and(elem, 1u64) == 0u64 {
+            -- Non-wrapping contiguous run of ones.
+            let rot_left = elem.trailing_zeros();
+            let shifted = elem.wrapping_shr(rot_left);
+            return null while shifted != mask_n_bits(ones);
+            immr_u32 = (esize - rot_left) % esize;
+        } else {
+            -- Potentially wrapping run of ones => complement is a single non-wrapping run of zeros.
+            let inv = builtin.math.bit_and((not elem'bitvec).as(u64), emask);
+            let zeros = esize - ones;
+            let z_start = inv.trailing_zeros();
+            let shifted_inv = inv.wrapping_shr(z_start);
+            return null while shifted_inv != mask_n_bits(zeros);
+            let one_start = (z_start + zeros) % esize;
+            immr_u32 = (esize - one_start) % esize;
+        }
+
+        let n_u8 = if esize == 64u32 { 1u8 } else { 0u8 }
+        let imms_u32 = if esize == 64u32 {
+            ones - 1u32
+        } else {
+            let size_prefix = builtin.math.bit_and((not (esize * 2u32 - 1u32)'bitvec).as(u32), 0x3Fu32);
+            builtin.math.bit_or(size_prefix, ones - 1u32)
+        }
+        Self {
+            n_bit: n_u8'bitvec[0..1],
+            immr_bits: immr_u32'bitvec[0..6],
+            imms_bits: imms_u32'bitvec[0..6],
+            is_64: is_64,
+        }
+    }
+
+    -- Exact ARM64 `DecodeBitMasks` inverse for round-trip verification.
+    pub pure fn decode(self) -> u64 {
+        let imms_u = self.imms_bits.as(u32);
+        let immr_u = self.immr_bits.as(u32);
+        let esize = when {
+            self.n_bit.as(u8) == 1u8 => 64u32,
+            builtin.math.bit_and(imms_u, 0x20u32) == 0u32 => 32u32,
+            builtin.math.bit_and(imms_u, 0x10u32) == 0u32 => 16u32,
+            builtin.math.bit_and(imms_u, 0x08u32) == 0u32 => 8u32,
+            builtin.math.bit_and(imms_u, 0x04u32) == 0u32 => 4u32,
+            else => 2u32,
+        }
+        let s = builtin.math.bit_and(imms_u, esize - 1u32);
+        let r = immr_u % esize;
+        let ones = s + 1u32;
+        let emask = mask_n_bits(esize);
+        let welem = mask_n_bits(ones);
+        let rotated = if r == 0u32 {
+            welem
+        } else {
+            let lo = welem.wrapping_shr(r);
+            let hi = builtin.math.bit_and(welem.wrapping_shl(esize - r), emask);
+            builtin.math.bit_or(lo, hi)
+        }
+        var out = rotated;
+        var cur = esize;
+        let limit = if self.is_64 { 64u32 } else { 32u32 }
+        while cur < limit {
+            out = builtin.math.bit_or(out, out.wrapping_shl(cur));
+            cur *= 2u32;
+        }
+        out
+    }
+}
+
+pub pure fn try_encode_bitmask_imm(val: u64, is_64: bool) -> ?LogicalImm =
+    LogicalImm.try_encode(val, is_64);

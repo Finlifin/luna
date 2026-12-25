@@ -1,0 +1,35 @@
+{-
+    Structured encoding, alignment, immediate-range, branch-fixup, and codegen
+    error types for `luna_target_aarch64`.
+-}
+use std.prelude.*;
+
+pub enum Aarch64EncodeErr {
+    InvalidLabel,
+    LabelAlreadyBound,
+    UnboundLabel,
+    BranchDisplacementOutOfRange,
+    InvalidRegisterForEncoding,
+    InvalidImmediate,
+    UnalignedStackBump,
+    UnalignedOffset,
+    RelocAddendOverflow,
+    CodeBufferOverflow,
+    PatchOffsetOutOfBounds,
+    FeatureRequired,
+}
+
+derive Clone, Copy, Eq, Debug for Aarch64EncodeErr;
+
+pub enum Aarch64CodegenErr {
+    FrameBoundExceeded { actual: u32, limit: u32 },
+    UnsupportedFlowOp,
+    UnsupportedMachOpcode,
+    UnallocatedVReg,
+    MalformedFlowGraph,
+    InvalidMachOperand,
+    MachIrFailure,
+    EncodeFailure(Aarch64EncodeErr),
+}
+
+derive Clone, Copy, Eq, Debug for Aarch64CodegenErr;

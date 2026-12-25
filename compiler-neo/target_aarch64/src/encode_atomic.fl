@@ -1,0 +1,492 @@
+{-
+    Declarative 32-bit `^attrs.packed.bit` AArch64 Atomics encoder (`impl:atomic CodeBuffer`):
+    - Load-Acquire / Store-Release (`LDAR`/`STLR` for 8/16/32/64-bit)
+    - ARMv8.0 LL/SC exclusive pairs (`LDXR`/`LDAXR`, `STXR`/`STLXR`) + tight retry loops
+      with ZERO intervening memory accesses
+    - ARMv8.1 LSE single-instruction atomics (`LDADD`, `LDCLR`, `LDEOR`, `LDSET`,
+      `SWP`, `CAS`, and statically even-pair `CASP`) gated on `IsaFeatureMask.lse`.
+-}
+use encode.CodeBuffer;
+use errors.Aarch64EncodeErr;
+use isa.{AtomicOrder, AtomicSize, BarrierDomain, IsaFeatureMask, LseAtomicOp}
+use regs.{EvenRegPair, Gpr64, GprOrSp, GprOrZr, RegWidth}
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+
+-- LDAR / STLR: size[31:30]|001000|1|L[22]|0|11111|1|11111|Rn[9:5]|Rt[4:0]
+^attrs.packed.bit
+struct LdarStlrWord {
+    rt: BitVec<5>,
+    rn: BitVec<5>,
+    rt2: BitVec<5>,
+    o0: BitVec<1>,
+    rs: BitVec<5>,
+    o1: BitVec<1>,
+    l: BitVec<1>,
+    o2: BitVec<1>,
+    fixed: BitVec<6>,
+    size: BitVec<2>,
+}
+
+-- LDXR/LDAXR & STXR/STLXR: size[31:30]|001000|0|L[22]|0|Rs[20:16]|o0[15]|11111|Rn[9:5]|Rt[4:0]
+^attrs.packed.bit
+struct ExclusiveWord {
+    rt: BitVec<5>,
+    rn: BitVec<5>,
+    rt2: BitVec<5>,
+    o0: BitVec<1>,
+    rs: BitVec<5>,
+    o1: BitVec<1>,
+    l: BitVec<1>,
+    o2: BitVec<1>,
+    fixed: BitVec<6>,
+    size: BitVec<2>,
+}
+
+-- ARMv8.1 LSE LD<op> / SWP: size[31:30]|111000|A[23]|R[22]|1|Rs[20:16]|swp[15]|opc[14:12]|00|Rn[9:5]|Rt[4:0]
+^attrs.packed.bit
+struct LseMemOpWord {
+    rt: BitVec<5>,
+    rn: BitVec<5>,
+    tail: BitVec<2>,
+    opc: BitVec<3>,
+    is_swp: BitVec<1>,
+    rs: BitVec<5>,
+    one: BitVec<1>,
+    r: BitVec<1>,
+    a: BitVec<1>,
+    fixed: BitVec<6>,
+    size: BitVec<2>,
+}
+
+-- ARMv8.1 LSE CAS: size[31:30]|001000|1|L[22]|1|Rs[20:16]|o0[15]|11111|Rn[9:5]|Rt[4:0]
+^attrs.packed.bit
+struct LseCasWord {
+    rt: BitVec<5>,
+    rn: BitVec<5>,
+    rt2: BitVec<5>,
+    o0: BitVec<1>,
+    rs: BitVec<5>,
+    one1: BitVec<1>,
+    l: BitVec<1>,
+    one2: BitVec<1>,
+    fixed: BitVec<6>,
+    size: BitVec<2>,
+}
+
+-- ARMv8.1 LSE CASP: 0|sz[30]|001000|0|L[22]|1|Rs[20:16]|o0[15]|11111|Rn[9:5]|Rt[4:0]
+^attrs.packed.bit
+struct LseCaspWord {
+    rt: BitVec<5>,
+    rn: BitVec<5>,
+    rt2: BitVec<5>,
+    o0: BitVec<1>,
+    rs: BitVec<5>,
+    one1: BitVec<1>,
+    l: BitVec<1>,
+    z0: BitVec<1>,
+    fixed: BitVec<6>,
+    sz: BitVec<1>,
+    z1: BitVec<1>,
+}
+
+impl:atomics CodeBuffer<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    -- Load-Acquire (`LDARB`/`LDARH`/`LDAR W`/`LDAR X`)
+    pub fn try_ldar(*self, sz: AtomicSize, rt: GprOrZr, rn: GprOrSp) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let w = LdarStlrWord {
+            rt: rt.enc5(),
+            rn: rn.enc5(),
+            rt2: 0b11111,
+            o0: 1,
+            rs: 0b11111,
+            o1: 0,
+            l: 1,
+            o2: 1,
+            fixed: 0b001000,
+            size: sz.enc2(),
+        }
+        self.try_emit_word(w'bitvec.as(u32))
+    }
+
+    -- Store-Release (`STLRB`/`STLRH`/`STLR W`/`STLR X`)
+    pub fn try_stlr(*self, sz: AtomicSize, rt: GprOrZr, rn: GprOrSp) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let w = LdarStlrWord {
+            rt: rt.enc5(),
+            rn: rn.enc5(),
+            rt2: 0b11111,
+            o0: 1,
+            rs: 0b11111,
+            o1: 0,
+            l: 0,
+            o2: 1,
+            fixed: 0b001000,
+            size: sz.enc2(),
+        }
+        self.try_emit_word(w'bitvec.as(u32))
+    }
+
+    -- ARMv8.0 Exclusive Load (`LDXR` / `LDAXR`)
+    pub fn try_ldxr(*self, sz: AtomicSize, acquire: bool, rt: GprOrZr, rn: GprOrSp) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let w = ExclusiveWord {
+            rt: rt.enc5(),
+            rn: rn.enc5(),
+            rt2: 0b11111,
+            o0: (if acquire { 1u8 } else { 0u8 })'bitvec[0..1],
+            rs: 0b11111,
+            o1: 0,
+            l: 1,
+            o2: 0,
+            fixed: 0b001000,
+            size: sz.enc2(),
+        }
+        self.try_emit_word(w'bitvec.as(u32))
+    }
+
+    -- ARMv8.0 Exclusive Store (`STXR` / `STLXR`): status written into `rs` (0=success, 1=retry)
+    pub fn try_stxr(*self, sz: AtomicSize, release: bool, rs: Gpr64, rt: GprOrZr, rn: GprOrSp) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let w = ExclusiveWord {
+            rt: rt.enc5(),
+            rn: rn.enc5(),
+            rt2: 0b11111,
+            o0: (if release { 1u8 } else { 0u8 })'bitvec[0..1],
+            rs: rs.enc5(),
+            o1: 0,
+            l: 0,
+            o2: 0,
+            fixed: 0b001000,
+            size: sz.enc2(),
+        }
+        self.try_emit_word(w'bitvec.as(u32))
+    }
+
+    -- ARMv8.1 LSE Atomic Memory Operation (`LDADD`/`LDCLR`/`LDEOR`/`LDSET` + `.a`/`.l`/`.al`)
+    pub fn try_lse_ldop(
+        *self,
+        op: LseAtomicOp,
+        sz: AtomicSize,
+        order: AtomicOrder,
+        rs: GprOrZr,
+        rt: GprOrZr,
+        rn: GprOrSp,
+    ) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let w = LseMemOpWord {
+            rt: rt.enc5(),
+            rn: rn.enc5(),
+            tail: 0b00,
+            opc: op.enc3(),
+            is_swp: 0,
+            rs: rs.enc5(),
+            one: 1,
+            r: order.rel_bit(),
+            a: order.acq_bit(),
+            fixed: 0b111000,
+            size: sz.enc2(),
+        }
+        self.try_emit_word(w'bitvec.as(u32))
+    }
+
+    -- ARMv8.1 LSE `SWP` / `SWPA` / `SWPL` / `SWPAL`
+    pub fn try_lse_swp(
+        *self,
+        sz: AtomicSize,
+        order: AtomicOrder,
+        rs: GprOrZr,
+        rt: GprOrZr,
+        rn: GprOrSp,
+    ) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let w = LseMemOpWord {
+            rt: rt.enc5(),
+            rn: rn.enc5(),
+            tail: 0b00,
+            opc: 0b000,
+            is_swp: 1,
+            rs: rs.enc5(),
+            one: 1,
+            r: order.rel_bit(),
+            a: order.acq_bit(),
+            fixed: 0b111000,
+            size: sz.enc2(),
+        }
+        self.try_emit_word(w'bitvec.as(u32))
+    }
+
+    -- ARMv8.1 LSE `CAS` / `CASA` / `CASL` / `CASAL`
+    pub fn try_lse_cas(
+        *self,
+        sz: AtomicSize,
+        order: AtomicOrder,
+        rs: GprOrZr,
+        rt: GprOrZr,
+        rn: GprOrSp,
+    ) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let w = LseCasWord {
+            rt: rt.enc5(),
+            rn: rn.enc5(),
+            rt2: 0b11111,
+            o0: order.rel_bit(),
+            rs: rs.enc5(),
+            one1: 1,
+            l: order.acq_bit(),
+            one2: 1,
+            fixed: 0b001000,
+            size: sz.enc2(),
+        }
+        self.try_emit_word(w'bitvec.as(u32))
+    }
+
+    -- ARMv8.1 LSE `CASP` / `CASPA` / `CASPL` / `CASPAL` (statically enforces even register pairs!)
+    pub fn try_lse_casp(
+        *self,
+        width: RegWidth,
+        order: AtomicOrder,
+        rs: EvenRegPair,
+        rt: EvenRegPair,
+        rn: GprOrSp,
+    ) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let w = LseCaspWord {
+            rt: rt.enc5(),
+            rn: rn.enc5(),
+            rt2: 0b11111,
+            o0: order.rel_bit(),
+            rs: rs.enc5(),
+            one1: 1,
+            l: order.acq_bit(),
+            z0: 0,
+            fixed: 0b001000,
+            sz: width.sf(),
+            z1: 0,
+        }
+        self.try_emit_word(w'bitvec.as(u32))
+    }
+
+    -- High-level weak-memory-ordering compliant atomic sequences (ARMv8.0 LL/SC & ARMv8.1 LSE).
+    pub fn try_atomic_load(*self, sz: AtomicSize, order: AtomicOrder, rt: Gpr64, rn: GprOrSp) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        if order.has_acquire() {
+            self.try_ldar(sz, rt.as_zr(), rn)!;
+        } else {
+            sz match {
+                .b8 => self.try_ldrb_uoff(rt.as_zr(), rn, 0u32)!,
+                .h16 => self.try_ldrh_uoff(rt.as_zr(), rn, 0u32)!,
+                .w32 => self.try_ldr_uoff(RegWidth.w32, rt.as_zr(), rn, 0u32)!,
+                .x64 => self.try_ldr_uoff(RegWidth.w64, rt.as_zr(), rn, 0u32)!,
+            }
+        }
+    }
+
+    pub fn try_atomic_store(*self, sz: AtomicSize, order: AtomicOrder, rt: GprOrZr, rn: GprOrSp) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        if order.has_release() {
+            self.try_stlr(sz, rt, rn)!;
+        } else {
+            sz match {
+                .b8 => self.try_strb_uoff(rt, rn, 0u32)!,
+                .h16 => self.try_strh_uoff(rt, rn, 0u32)!,
+                .w32 => self.try_str_uoff(RegWidth.w32, rt, rn, 0u32)!,
+                .x64 => self.try_str_uoff(RegWidth.w64, rt, rn, 0u32)!,
+            }
+        }
+    }
+
+    pub fn try_atomic_fence(*self, order: AtomicOrder) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        order match {
+            .relaxed => {},
+            .acquire => self.try_dmb(BarrierDomain.ishld)!,
+            .release or .acq_rel or .seq_cst => self.try_dmb(BarrierDomain.ish)!,
+        }
+    }
+
+    -- Atomic fetch_add (`dst = old; *ptr = old + val`).
+    -- Uses single-instruction LSE `LDADD` when `features.lse`, otherwise a tight LL/SC loop
+    -- with ZERO intervening memory accesses (`ldaxr; add; stlxr; cbnz -12`).
+    -- Fully register-alias-safe even when `dst == ptr` or `dst == val`!
+    pub fn try_atomic_fetch_add(
+        *self,
+        sz: AtomicSize,
+        order: AtomicOrder,
+        features: IsaFeatureMask,
+        dst: Gpr64,
+        ptr: GprOrSp,
+        val: Gpr64,
+        .tmp_new: Gpr64 = Gpr64.x16,
+        .tmp_status: Gpr64 = Gpr64.x17,
+    ) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        if features.lse {
+            self.try_lse_ldop(LseAtomicOp.ldadd, sz, order, val.as_zr(), dst.as_zr(), ptr)!;
+            return;
+        }
+        let w = if sz == .x64 { RegWidth.w64 } else { RegWidth.w32 }
+        if dst.as_sp() != ptr and dst != val {
+            self.try_ldxr(sz, order.has_acquire(), dst.as_zr(), ptr)!;
+            self.try_add_reg(w, tmp_new.as_zr(), dst.as_zr(), val.as_zr())!;
+            self.try_stxr(sz, order.has_release(), tmp_status, tmp_new.as_zr(), ptr)!;
+            self.try_cbnz_imm(RegWidth.w32, tmp_status.as_zr(), -12i32)!;
+        } else {
+            -- Alias-safe LL/SC: accumulate in `tmp_new` so `ptr`/`val` remain intact across retries,
+            -- then recover exact modular `old = new - val` after the exclusive store succeeds.
+            self.try_ldxr(sz, order.has_acquire(), tmp_new.as_zr(), ptr)!;
+            self.try_add_reg(w, tmp_new.as_zr(), tmp_new.as_zr(), val.as_zr())!;
+            self.try_stxr(sz, order.has_release(), tmp_status, tmp_new.as_zr(), ptr)!;
+            self.try_cbnz_imm(RegWidth.w32, tmp_status.as_zr(), -12i32)!;
+            self.try_sub_reg(w, dst.as_zr(), tmp_new.as_zr(), val.as_zr())!;
+            if sz == .b8 {
+                self.try_ubfx(RegWidth.w32, dst.as_zr(), dst.as_zr(), 0u8, 8u8)!;
+            } else if sz == .h16 {
+                self.try_ubfx(RegWidth.w32, dst.as_zr(), dst.as_zr(), 0u8, 16u8)!;
+            }
+        }
+    }
+
+    -- Atomic fetch_sub (`dst = old; *ptr = old - val`), alias-safe for any `dst`/`ptr`/`val`.
+    pub fn try_atomic_fetch_sub(
+        *self,
+        sz: AtomicSize,
+        order: AtomicOrder,
+        features: IsaFeatureMask,
+        dst: Gpr64,
+        ptr: GprOrSp,
+        val: Gpr64,
+        .tmp_new: Gpr64 = Gpr64.x16,
+        .tmp_status: Gpr64 = Gpr64.x17,
+    ) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let w = if sz == .x64 { RegWidth.w64 } else { RegWidth.w32 }
+        if features.lse {
+            self.try_neg_reg(w, tmp_new.as_zr(), val.as_zr())!;
+            self.try_lse_ldop(LseAtomicOp.ldadd, sz, order, tmp_new.as_zr(), dst.as_zr(), ptr)!;
+            return;
+        }
+        if dst.as_sp() != ptr and dst != val {
+            self.try_ldxr(sz, order.has_acquire(), dst.as_zr(), ptr)!;
+            self.try_sub_reg(w, tmp_new.as_zr(), dst.as_zr(), val.as_zr())!;
+            self.try_stxr(sz, order.has_release(), tmp_status, tmp_new.as_zr(), ptr)!;
+            self.try_cbnz_imm(RegWidth.w32, tmp_status.as_zr(), -12i32)!;
+        } else {
+            self.try_ldxr(sz, order.has_acquire(), tmp_new.as_zr(), ptr)!;
+            self.try_sub_reg(w, tmp_new.as_zr(), tmp_new.as_zr(), val.as_zr())!;
+            self.try_stxr(sz, order.has_release(), tmp_status, tmp_new.as_zr(), ptr)!;
+            self.try_cbnz_imm(RegWidth.w32, tmp_status.as_zr(), -12i32)!;
+            self.try_add_reg(w, dst.as_zr(), tmp_new.as_zr(), val.as_zr())!;
+            if sz == .b8 {
+                self.try_ubfx(RegWidth.w32, dst.as_zr(), dst.as_zr(), 0u8, 8u8)!;
+            } else if sz == .h16 {
+                self.try_ubfx(RegWidth.w32, dst.as_zr(), dst.as_zr(), 0u8, 16u8)!;
+            }
+        }
+    }
+
+    -- Atomic swap (`dst = old; *ptr = val`), alias-safe for any `dst`/`ptr`/`val`.
+    pub fn try_atomic_swap(
+        *self,
+        sz: AtomicSize,
+        order: AtomicOrder,
+        features: IsaFeatureMask,
+        dst: Gpr64,
+        ptr: GprOrSp,
+        val: Gpr64,
+        .tmp_old: Gpr64 = Gpr64.x16,
+        .tmp_status: Gpr64 = Gpr64.x17,
+    ) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        if features.lse {
+            self.try_lse_swp(sz, order, val.as_zr(), dst.as_zr(), ptr)!;
+            return;
+        }
+        let target = if dst.as_sp() != ptr and dst != val { dst } else { tmp_old }
+        self.try_ldxr(sz, order.has_acquire(), target.as_zr(), ptr)!;
+        self.try_stxr(sz, order.has_release(), tmp_status, val.as_zr(), ptr)!;
+        self.try_cbnz_imm(RegWidth.w32, tmp_status.as_zr(), -8i32)!;
+        if target != dst {
+            self.try_mov_reg(RegWidth.w64, dst.as_zr(), target.as_zr())!;
+        }
+    }
+
+    -- Atomic CAS (`dst = old; if old == expected { *ptr = desired }`), alias-safe for any `dst`/`ptr`/`expected`/`desired`.
+    pub fn try_atomic_cas(
+        *self,
+        sz: AtomicSize,
+        order: AtomicOrder,
+        features: IsaFeatureMask,
+        dst: Gpr64,
+        ptr: GprOrSp,
+        expected: Gpr64,
+        desired: Gpr64,
+        .tmp_old: Gpr64 = Gpr64.x16,
+        .tmp_status: Gpr64 = Gpr64.x17,
+    ) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        if features.lse {
+            let inout = if dst.as_sp() != ptr and dst != desired { dst } else { tmp_old }
+            if inout != expected {
+                self.try_mov_reg(RegWidth.w64, inout.as_zr(), expected.as_zr())!;
+            }
+            self.try_lse_cas(sz, order, inout.as_zr(), desired.as_zr(), ptr)!;
+            if inout != dst {
+                self.try_mov_reg(RegWidth.w64, dst.as_zr(), inout.as_zr())!;
+            }
+            return;
+        }
+        let w = if sz == .x64 { RegWidth.w64 } else { RegWidth.w32 }
+        let target = if dst.as_sp() != ptr and dst != expected and dst != desired { dst } else { tmp_old }
+        -- Tight LL/SC CAS loop (zero intervening memory accesses!):
+        --   0: ld(a)xr target, [ptr]
+        --   4: cmp target, expected
+        --   8: b.ne +12 (to done @ 20)
+        --  12: st(l)xr tmp_status, desired, [ptr]
+        --  16: cbnz w_tmp_status, -16 (to 0)
+        --  20: (optional `mov dst, target`)
+        self.try_ldxr(sz, order.has_acquire(), target.as_zr(), ptr)!;
+        self.try_cmp_reg(w, target.as_zr(), expected.as_zr())!;
+        self.try_b_cond_imm(regs.CondCode.ne, 12i32)!;
+        self.try_stxr(sz, order.has_release(), tmp_status, desired.as_zr(), ptr)!;
+        self.try_cbnz_imm(RegWidth.w32, tmp_status.as_zr(), -16i32)!;
+        if target != dst {
+            self.try_mov_reg(RegWidth.w64, dst.as_zr(), target.as_zr())!;
+        }
+    }
+}

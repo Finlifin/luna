@@ -1,0 +1,798 @@
+{-
+    `luna_target_aarch64.tpde_control` — Track-1 TPDE structured control flow,
+    AAPCS64/FlurryFast ABI calls with dedicated `x8` `sret` (never shifting `x0..x7`!),
+    native `aarch64_*` hardware intrinsics (`svc0..6`, barriers, cache maintenance,
+    timers, CRC32), `early_exit`, `err_elim`, `region_out`, `gamma_branch`,
+    `gamma_switch`, and `theta_loop` with up to 8 callee-saved pinned regs (`x19..x28`).
+-}
+use errors.Aarch64CodegenErr;
+use fixup.{LabelId, MachSymId}
+use isa.{BarrierDomain, PrefetchOp}
+use luna_body_ir.IntrinsicOperation;
+use luna_flow_ir.{
+    FLOW_RET_ABI_GPRS,
+    FLOW_RET_ABI_HFA,
+    FLOW_RET_ABI_PAIR16,
+    FLOW_RET_ABI_SCALAR,
+    FLOW_RET_ABI_SRET,
+    FlowGraph,
+    FlowNodeHotRow,
+    FlowNodeId,
+    FlowRegionId,
+    FlowValId,
+}
+use luna_mach_ir.{TPDE_BANK_GPR, TpdeLoopPinSet, tpde_align_up_u32}
+use regs.{CondCode, Gpr64, GprOrSp, GprOrZr, RegWidth, Vec128}
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+use tpde_ctx.{TpdeCtx, map_enc, map_enc_only, preg_to_gpr}
+
+-- Sentinel `aux[0]` tag identifying inline AArch64 hardware intrinsics (`aux[1]` = `IntrinsicOperation.code()`).
+pub const FLOW_INTRINSIC_AARCH64_MAGIC: u32 = 0xAA64_0000u32;
+
+impl:control TpdeCtx<A, alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn try_store_region_results(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        rid: FlowRegionId,
+        out_slot: usize,
+        merge_off: i32,
+    ) -> ![AllocErr, Aarch64CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        let row? = graph.region_row(rid) else { return; }
+        for ri in 0usize..row.results.len_usize() {
+            if graph.extra_word(row.results.start_usize() + ri) is w? do {
+                if FlowValId.new(w) is fv? do {
+                    let dest_off = if ri == 0usize {
+                        merge_off
+                    } else {
+                        self.ensure_region_extra_off(out_slot, ri)!
+                    }
+                    self.try_materialize_slot_into(self.val_slot_of(fv), Gpr64.x16)!;
+                    map_enc(self.code.try_str_any_off(8u32, Gpr64.x16.as_zr(), Gpr64.fp.as_sp(), dest_off))!;
+                }
+            }
+        }
+    }
+
+    fn try_emit_cache_or_prefetch_body(
+        *self,
+        op: IntrinsicOperation,
+        pr: Gpr64,
+    ) -> ![AllocErr, Aarch64CodegenErr] void {
+        op match {
+            .aarch64_dc_cvau => self.code.try_dc_cvau(pr)!,
+            .aarch64_ic_ivau => self.code.try_ic_ivau(pr)!,
+            _ => map_enc(self.code.try_prfm_uoff(PrefetchOp.pldl1keep, pr.as_sp(), 0u32))!,
+        }
+    }
+
+    fn try_emit_intrinsic_call(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        nid: FlowNodeId,
+        hot: FlowNodeHotRow,
+        out_slot: usize,
+    ) -> ![AllocErr, Aarch64CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        let pkt? = graph.decode_packet(nid) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
+        let aux0 = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
+        if aux0 != FLOW_INTRINSIC_AARCH64_MAGIC {
+            self.try_emit_apply_direct(graph, nid, hot, out_slot)!;
+            return;
+        }
+        let op_raw = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
+        let op? = IntrinsicOperation.from_code(op_raw) else {
+            return error Aarch64CodegenErr.UnsupportedFlowOp;
+        }
+
+        op match {
+            .aarch64_svc0
+            or .aarch64_svc1
+            or .aarch64_svc2
+            or .aarch64_svc3
+            or .aarch64_svc4
+            or .aarch64_svc5
+            or .aarch64_svc6 => {
+                -- Linux AArch64 syscall ABI: `x8` = syscall nr, `x0..x5` = args, `svc #0`, result in `x0`.
+                self.try_spill_caller_saved()!;
+                let nr_v? = graph.packet_val_in(pkt, 0usize) else {
+                    return error Aarch64CodegenErr.MalformedFlowGraph;
+                }
+                let n_args = if pkt.val_in.len_usize() > 1usize {
+                    (pkt.val_in.len_usize() - 1usize).min(6usize)
+                } else {
+                    0usize
+                }
+                let sc_args = [Gpr64.x0, Gpr64.x1, Gpr64.x2, Gpr64.x3, Gpr64.x4, Gpr64.x5];
+                for ai in 0usize..n_args {
+                    if graph.packet_val_in(pkt, 1usize + ai) is av? do {
+                        self.try_materialize_slot_into(self.val_slot_of(av), sc_args[ai].*)!;
+                    }
+                }
+                self.try_materialize_slot_into(self.val_slot_of(nr_v), Gpr64.x8)!;
+                self.code.try_svc(0u16)!;
+                self.regs.gpr.mark_used_hw(0u8);
+                self.regs.gpr.mark_used_hw(8u8);
+                self.bind_slot_gpr(out_slot, Gpr64.x0, true, false);
+                self.last_written_slot.* = out_slot;
+            },
+            .aarch64_yield_hint => self.code.try_yield()!,
+            .aarch64_dmb_ish => self.code.try_dmb(BarrierDomain.ish)!,
+            .aarch64_dmb_ishld => self.code.try_dmb(BarrierDomain.ishld)!,
+            .aarch64_dmb_ishst => self.code.try_dmb(BarrierDomain.ishst)!,
+            .aarch64_dsb_ish => self.code.try_dsb(BarrierDomain.ish)!,
+            .aarch64_isb => self.code.try_isb()!,
+            .aarch64_dc_cvau or .aarch64_ic_ivau or .aarch64_prefetch => {
+                if graph.packet_val_in(pkt, 0usize) is pv? do {
+                    let g = self.try_load_val(self.val_slot_of(pv))!;
+                    let pr = preg_to_gpr(g.preg).unwrap();
+                    let res = self.try_emit_cache_or_prefetch_body(op, pr);
+                    self.release_use(g);
+                    res!;
+                }
+            },
+            .aarch64_cntvct_el0 or .aarch64_ctr_el0 => {
+                let dst = self.try_acquire_gpr()!;
+                let d_g = self.lock_gpr(dst, out_slot);
+                let res = if op == .aarch64_cntvct_el0 {
+                    self.code.try_mrs_cntvct_el0(dst)
+                } else {
+                    self.code.try_mrs_ctr_el0(dst)
+                }
+                self.unlock(d_g);
+                res!;
+                self.bind_slot_gpr(out_slot, dst, true, false);
+                self.last_written_slot.* = out_slot;
+            },
+            .aarch64_crc32_b
+            or .aarch64_crc32_h
+            or .aarch64_crc32_w
+            or .aarch64_crc32_x
+            or .aarch64_crc32_cb
+            or .aarch64_crc32_ch
+            or .aarch64_crc32_cw
+            or .aarch64_crc32_cx => {
+                let a_v? = graph.packet_val_in(pkt, 0usize) else {
+                    return error Aarch64CodegenErr.MalformedFlowGraph;
+                }
+                let b_v? = graph.packet_val_in(pkt, 1usize) else {
+                    return error Aarch64CodegenErr.MalformedFlowGraph;
+                }
+                let (sz_bits, cast): Tuple<u8, bool> = op match {
+                    .aarch64_crc32_b => (8u8, false),
+                    .aarch64_crc32_h => (16u8, false),
+                    .aarch64_crc32_w => (32u8, false),
+                    .aarch64_crc32_x => (64u8, false),
+                    .aarch64_crc32_cb => (8u8, true),
+                    .aarch64_crc32_ch => (16u8, true),
+                    .aarch64_crc32_cw => (32u8, true),
+                    _ => (64u8, true),
+                }
+                let ag = self.try_load_val(self.val_slot_of(a_v))!;
+                let bg = self.try_load_val(self.val_slot_of(b_v)) match {
+                    g! => g,
+                    error e => {
+                        self.release_use(ag);
+                        return error e;
+                    },
+                }
+                let dst = self.try_acquire_gpr() match {
+                    r! => r,
+                    error e => {
+                        self.release_use(bg);
+                        self.release_use(ag);
+                        return error e;
+                    },
+                }
+                let dg = self.lock_gpr(dst, out_slot);
+                let ar = preg_to_gpr(ag.preg).unwrap();
+                let br = preg_to_gpr(bg.preg).unwrap();
+                let res = map_enc(self.code.try_crc32(dst.as_zr(), ar.as_zr(), br.as_zr(), sz_bits, cast));
+                self.unlock(dg);
+                self.release_use(bg);
+                self.release_use(ag);
+                res!;
+                self.bind_slot_gpr(out_slot, dst, true, false);
+                self.last_written_slot.* = out_slot;
+            },
+            _ => self.try_emit_apply_direct(graph, nid, hot, out_slot)!,
+        }
+    }
+
+    fn try_emit_apply_direct(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        nid: FlowNodeId,
+        hot: FlowNodeHotRow,
+        out_slot: usize,
+    ) -> ![AllocErr, Aarch64CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        let pkt? = graph.decode_packet(nid) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
+        let callee_sym = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
+        if hot.op == .eff_stack_pool and callee_sym == u32.MAX {
+            let dst = self.try_acquire_gpr()!;
+            let dg = self.lock_gpr(dst, out_slot);
+            let zr = self.code.try_movz(RegWidth.w64, dst.as_zr(), 0u16, 0u8);
+            self.unlock(dg);
+            zr!;
+            self.bind_slot_gpr(out_slot, dst, true, false);
+            self.last_written_slot.* = out_slot;
+            return;
+        }
+
+        self.has_calls.* = true;
+        self.try_spill_caller_saved()!;
+
+        -- Respect decoupled `CallAbiAttr`: explicit `sret` goes strictly into `x8`
+        -- WITHOUT shifting ordinary user args (`x0..x7`)!
+        let abi_attr = graph.call_abi_attr(nid);
+        let ret_abi = if abi_attr is attr? do {
+            attr.ret_abi
+        } else if hot.op == .apply_direct {
+            graph.packet_aux(pkt, 1usize).unwrap_or(FLOW_RET_ABI_SCALAR)
+        } else {
+            FLOW_RET_ABI_SCALAR
+        }
+        let arg_start = if abi_attr is attr? do { attr.user_arg_start } else { 0usize }
+        let total_args = if abi_attr is attr? do { attr.user_arg_count } else { pkt.val_in.len_usize() }
+        let sret_val: ?FlowValId = if abi_attr is attr? do { attr.sret_arg } else { null }
+
+        let gp_cap = self.abi.gp_arg_count.*.as(usize);
+        let reg_args = total_args.min(gp_cap);
+        var stack_bytes = 0u32;
+        if total_args > gp_cap {
+            let extra = total_args - gp_cap;
+            stack_bytes = tpde_align_up_u32((extra * 8usize).as(u32), 16u32);
+            map_enc(self.code.try_sub_sp_imm(stack_bytes))!;
+            for k in 0usize..extra {
+                if graph.packet_val_in(pkt, arg_start + gp_cap + k) is s_arg? do {
+                    self.try_materialize_slot_into(self.val_slot_of(s_arg), Gpr64.x16)!;
+                    map_enc(self.code.try_str_any_off(8u32, Gpr64.x16.as_zr(), GprOrSp.sp, (k * 8usize).as(i32)))!;
+                }
+            }
+        }
+
+        var arg_lock_mask = 0u32'bitvec;
+        if sret_val is sv? do {
+            -- AAPCS64 dedicated sret register `x8`!
+            self.try_materialize_slot_into(self.val_slot_of(sv), Gpr64.x8)!;
+            let m8 = Gpr64.x8.bit_mask();
+            arg_lock_mask = arg_lock_mask or m8;
+            self.regs.gpr.lock_mask(m8);
+        }
+        for ai in 0usize..reg_args {
+            if graph.packet_val_in(pkt, arg_start + ai) is arg_v? do {
+                let arg_reg = self.abi.gp_args[ai].*;
+                self.try_materialize_slot_into(self.val_slot_of(arg_v), arg_reg)!;
+                let m = arg_reg.bit_mask();
+                arg_lock_mask = arg_lock_mask or m;
+                self.regs.gpr.lock_mask(m);
+            }
+        }
+
+        let sym? = MachSymId.new(callee_sym) else {
+            self.regs.gpr.unlock_mask(arg_lock_mask);
+            return error Aarch64CodegenErr.MalformedFlowGraph;
+        }
+        if hot.flags.is_tail_call() and stack_bytes == 0u32 and self.frame.cursor.* <= 16u32 {
+            map_enc(self.code.try_b_sym(sym))!;
+        } else {
+            map_enc(self.code.try_bl_sym(sym))!;
+        }
+        if stack_bytes > 0u32 {
+            map_enc(self.code.try_add_sp_imm(stack_bytes))!;
+        }
+        self.regs.gpr.unlock_mask(arg_lock_mask);
+        self.regs.gpr.mark_used_mask(self.abi.gp_caller_saved.*);
+        self.regs.vec.mark_used_mask(self.abi.vec_caller_saved.*);
+
+        if ret_abi == FLOW_RET_ABI_SRET {
+            -- AAPCS64 does NOT return `sret` in `x0`; preserve the caller's `sret` slot address if needed.
+            if sret_val is sv? do {
+                let sv_slot = self.val_slot_of(sv);
+                self.try_materialize_slot_into(sv_slot, Gpr64.x0)!;
+            }
+        } else if ret_abi == FLOW_RET_ABI_PAIR16 or ret_abi == FLOW_RET_ABI_GPRS {
+            let n = if ret_abi == FLOW_RET_ABI_PAIR16 {
+                2usize
+            } else {
+                self.abi.private_result_words(graph.packet_aux(pkt, 2usize).unwrap_or(0u32))
+                    .ok_or(Aarch64CodegenErr.MalformedFlowGraph)!
+            }
+            let start = self.alloc_frame_slot((n * 8usize).as(u32), 8u32);
+            for i in 0usize..n {
+                let reg = self.abi.gp_rets[i].*;
+                map_enc(self.code.try_str_any_off(8u32, reg.as_zr(), Gpr64.fp.as_sp(), start + (i * 8usize).as(i32)))!;
+            }
+            map_enc(self.code.try_addr_plus_off(Gpr64.x0, Gpr64.fp.as_sp(), start))!;
+        } else if ret_abi == FLOW_RET_ABI_HFA {
+            let n = graph.packet_aux(pkt, 2usize).unwrap_or(1u32).clamp(1u32, 4u32).as(usize);
+            let start = self.alloc_frame_slot((n * 8usize).as(u32), 8u32);
+            for i in 0usize..n {
+                let fp_r = self.abi.fp_rets[i].*;
+                self.code.try_fmov_fp_to_gp(regs.FloatWidth.f64, Gpr64.x16.as_zr(), fp_r)!;
+                map_enc(self.code.try_str_any_off(8u32, Gpr64.x16.as_zr(), Gpr64.fp.as_sp(), start + (i * 8usize).as(i32)))!;
+            }
+            map_enc(self.code.try_addr_plus_off(Gpr64.x0, Gpr64.fp.as_sp(), start))!;
+        }
+
+        self.bind_slot_gpr(out_slot, Gpr64.x0, true, false);
+        self.last_written_slot.* = out_slot;
+    }
+
+    fn try_emit_apply_indirect(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        nid: FlowNodeId,
+        out_slot: usize,
+    ) -> ![AllocErr, Aarch64CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        let pkt? = graph.decode_packet(nid) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
+        let fn_v? = graph.packet_val_in(pkt, 0usize) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
+        let abi_attr = graph.call_abi_attr(nid);
+        let ret_abi = if abi_attr is attr? do {
+            attr.ret_abi
+        } else {
+            graph.packet_aux(pkt, 0usize).unwrap_or(FLOW_RET_ABI_SCALAR)
+        }
+        let arg_start = if abi_attr is attr? do { attr.user_arg_start } else { 1usize }
+        let total_args = if abi_attr is attr? do {
+            attr.user_arg_count
+        } else if pkt.val_in.len_usize() > 1usize {
+            pkt.val_in.len_usize() - 1usize
+        } else {
+            0usize
+        }
+        let sret_val: ?FlowValId = if abi_attr is attr? do { attr.sret_arg } else { null }
+
+        self.has_calls.* = true;
+        self.try_spill_caller_saved()!;
+
+        let gp_cap = self.abi.gp_arg_count.*.as(usize);
+        let reg_args = total_args.min(gp_cap);
+        var stack_bytes = 0u32;
+        if total_args > gp_cap {
+            let extra = total_args - gp_cap;
+            stack_bytes = tpde_align_up_u32((extra * 8usize).as(u32), 16u32);
+            map_enc(self.code.try_sub_sp_imm(stack_bytes))!;
+            for k in 0usize..extra {
+                if graph.packet_val_in(pkt, arg_start + gp_cap + k) is s_arg? do {
+                    self.try_materialize_slot_into(self.val_slot_of(s_arg), Gpr64.x16)!;
+                    map_enc(self.code.try_str_any_off(8u32, Gpr64.x16.as_zr(), GprOrSp.sp, (k * 8usize).as(i32)))!;
+                }
+            }
+        }
+
+        -- Stage target pointer in `x17` (IP1 scratch) AFTER staging stack args.
+        self.try_materialize_slot_into(self.val_slot_of(fn_v), Gpr64.x17)!;
+        var arg_lock_mask = 0u32'bitvec;
+        if sret_val is sv? do {
+            self.try_materialize_slot_into(self.val_slot_of(sv), Gpr64.x8)!;
+            let m8 = Gpr64.x8.bit_mask();
+            arg_lock_mask = arg_lock_mask or m8;
+            self.regs.gpr.lock_mask(m8);
+        }
+        for ai in 0usize..reg_args {
+            if graph.packet_val_in(pkt, arg_start + ai) is arg_v? do {
+                let arg_reg = self.abi.gp_args[ai].*;
+                self.try_materialize_slot_into(self.val_slot_of(arg_v), arg_reg)!;
+                let m = arg_reg.bit_mask();
+                arg_lock_mask = arg_lock_mask or m;
+                self.regs.gpr.lock_mask(m);
+            }
+        }
+
+        self.code.try_blr(Gpr64.x17)!;
+        if stack_bytes > 0u32 {
+            map_enc(self.code.try_add_sp_imm(stack_bytes))!;
+        }
+        self.regs.gpr.unlock_mask(arg_lock_mask);
+        self.regs.gpr.mark_used_mask(self.abi.gp_caller_saved.*);
+        self.regs.vec.mark_used_mask(self.abi.vec_caller_saved.*);
+
+        if ret_abi == FLOW_RET_ABI_PAIR16 {
+            let pair_off = self.alloc_frame_slot(16u32, 8u32);
+            map_enc(self.code.try_str_any_off(8u32, Gpr64.x0.as_zr(), Gpr64.fp.as_sp(), pair_off))!;
+            map_enc(self.code.try_str_any_off(8u32, Gpr64.x1.as_zr(), Gpr64.fp.as_sp(), pair_off + 8i32))!;
+            map_enc(self.code.try_addr_plus_off(Gpr64.x0, Gpr64.fp.as_sp(), pair_off))!;
+        }
+        self.bind_slot_gpr(out_slot, Gpr64.x0, true, false);
+        self.last_written_slot.* = out_slot;
+    }
+
+    fn try_emit_seq_node(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        nid: FlowNodeId,
+    ) -> ![AllocErr, Aarch64CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        if graph.decode_packet(nid) is pkt? do {
+            if graph.packet_aux(pkt, 0usize) is child_raw? do {
+                if FlowRegionId.new(child_raw) is child_rid? do {
+                    self.try_emit_region_fused(graph, child_rid)!;
+                }
+            }
+        }
+    }
+
+    fn try_emit_region_out(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        nid: FlowNodeId,
+        out_slot: usize,
+    ) -> ![AllocErr, Aarch64CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        let pkt? = graph.decode_packet(nid) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
+        let owner_v? = graph.packet_val_in(pkt, 0usize) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
+        let out_idx = graph.packet_aux(pkt, 0usize).unwrap_or(0u32).as(usize);
+        let owner_slot = self.val_slot_of(owner_v);
+        if out_idx == 0usize {
+            let dst = self.try_acquire_gpr()!;
+            let dg = self.lock_gpr(dst, out_slot);
+            let res = self.try_materialize_slot_into(owner_slot, dst);
+            self.unlock(dg);
+            res!;
+            self.bind_slot_gpr(out_slot, dst, true, false);
+            self.last_written_slot.* = out_slot;
+            return;
+        }
+        let extra_off = self.ensure_region_extra_off(owner_slot, out_idx)!;
+        let dst = self.try_acquire_gpr()!;
+        let dg = self.lock_gpr(dst, out_slot);
+        let res = map_enc(self.code.try_ldr_any_off(8u32, dst, Gpr64.fp.as_sp(), extra_off));
+        self.unlock(dg);
+        res!;
+        self.bind_slot_gpr(out_slot, dst, true, false);
+        self.last_written_slot.* = out_slot;
+    }
+
+    fn try_emit_early_exit(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        nid: FlowNodeId,
+    ) -> ![AllocErr, Aarch64CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        let pkt? = graph.decode_packet(nid) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
+        let ret_abi = graph.packet_aux(pkt, 0usize).unwrap_or(FLOW_RET_ABI_SCALAR);
+        if ret_abi == FLOW_RET_ABI_SRET {
+            -- On AAPCS64, callee writes to `[x8]` and does NOT return `sret` in `x0`.
+            map_enc(self.code.try_b_label(self.epilogue_label.*))!;
+            return;
+        }
+        if graph.packet_val_in(pkt, 0usize) is rv? do {
+            if ret_abi == FLOW_RET_ABI_PAIR16 {
+                self.try_materialize_slot_into(self.val_slot_of(rv), Gpr64.x16)!;
+                map_enc(self.code.try_ldr_any_off(8u32, Gpr64.x0, Gpr64.x16.as_sp(), 0i32))!;
+                map_enc(self.code.try_ldr_any_off(8u32, Gpr64.x1, Gpr64.x16.as_sp(), 8i32))!;
+            } else if ret_abi == FLOW_RET_ABI_GPRS {
+                let n = self.abi.private_result_words(graph.packet_aux(pkt, 2usize).unwrap_or(24u32)).unwrap_or(3usize);
+                self.try_materialize_slot_into(self.val_slot_of(rv), Gpr64.x16)!;
+                for i in 0usize..n {
+                    let reg = self.abi.gp_rets[i].*;
+                    map_enc(self.code.try_ldr_any_off(8u32, reg, Gpr64.x16.as_sp(), (i * 8usize).as(i32)))!;
+                }
+            } else {
+                self.try_materialize_slot_into(self.val_slot_of(rv), Gpr64.x0)!;
+            }
+        }
+        map_enc(self.code.try_b_label(self.epilogue_label.*))!;
+    }
+
+    fn try_emit_err_elim(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        nid: FlowNodeId,
+        out_slot: usize,
+    ) -> ![AllocErr, Aarch64CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        let pkt? = graph.decode_packet(nid) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
+        let src_v? = graph.packet_val_in(pkt, 0usize) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
+        self.try_flush_non_fixed_regs()!;
+        self.try_materialize_slot_into(self.val_slot_of(src_v), Gpr64.x16)!;
+        -- `[x16 + 0]` = tag (0 = ok, non-zero = error), `[x16 + 8]` = payload
+        map_enc(self.code.try_ldr_any_off(8u32, Gpr64.x17, Gpr64.x16.as_sp(), 0i32))!;
+        let ok_lbl = map_enc(self.code.try_alloc_label())!;
+        map_enc(self.code.try_cbz_label(RegWidth.w64, Gpr64.x17.as_zr(), ok_lbl))!;
+        -- Propagate error pair in (x0 = tag, x1 = payload) to epilogue
+        self.code.try_mov_reg(RegWidth.w64, Gpr64.x0.as_zr(), Gpr64.x17.as_zr())!;
+        map_enc(self.code.try_ldr_any_off(8u32, Gpr64.x1, Gpr64.x16.as_sp(), 8i32))!;
+        map_enc(self.code.try_b_label(self.epilogue_label.*))!;
+
+        map_enc_only(self.code.bind_label(ok_lbl))!;
+        let dst = self.try_acquire_gpr()!;
+        let dg = self.lock_gpr(dst, out_slot);
+        let res = map_enc(self.code.try_ldr_any_off(8u32, dst, Gpr64.x16.as_sp(), 8i32));
+        self.unlock(dg);
+        res!;
+        self.bind_slot_gpr(out_slot, dst, true, false);
+        self.last_written_slot.* = out_slot;
+    }
+
+    fn try_emit_gamma_branch(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        nid: FlowNodeId,
+        out_slot: usize,
+    ) -> ![AllocErr, Aarch64CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        let pkt? = graph.decode_packet(nid) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
+        let cond_v? = graph.packet_val_in(pkt, 0usize) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
+        let then_raw? = graph.packet_aux(pkt, 0usize) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
+        let else_raw? = graph.packet_aux(pkt, 1usize) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
+        let then_rid? = FlowRegionId.new(then_raw) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
+        let else_rid? = FlowRegionId.new(else_raw) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
+
+        let merge_off = self.try_ensure_home_slot(out_slot)!;
+        self.try_flush_non_fixed_regs()!;
+        self.try_materialize_slot_into(self.val_slot_of(cond_v), Gpr64.x16)!;
+
+        let else_lbl = map_enc(self.code.try_alloc_label())!;
+        let merge_lbl = map_enc(self.code.try_alloc_label())!;
+        map_enc(self.code.try_cbz_label(RegWidth.w64, Gpr64.x16.as_zr(), else_lbl))!;
+
+        -- Bind arm inputs to region args if present
+        self.try_bind_arm_inputs(graph, pkt, then_rid, 1usize)!;
+        self.try_emit_region_fused(graph, then_rid)!;
+        self.try_store_region_results(graph, then_rid, out_slot, merge_off)!;
+        self.try_flush_non_fixed_regs()!;
+        map_enc(self.code.try_b_label(merge_lbl))!;
+
+        map_enc_only(self.code.bind_label(else_lbl))!;
+        self.try_bind_arm_inputs(graph, pkt, else_rid, 1usize)!;
+        self.try_emit_region_fused(graph, else_rid)!;
+        self.try_store_region_results(graph, else_rid, out_slot, merge_off)!;
+        self.try_flush_non_fixed_regs()!;
+
+        map_enc_only(self.code.bind_label(merge_lbl))!;
+        self.last_written_slot.* = out_slot;
+    }
+
+    fn try_bind_arm_inputs(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        pkt: luna_flow_ir.FlowPacket,
+        arm_rid: FlowRegionId,
+        val_in_offset: usize,
+    ) -> ![AllocErr, Aarch64CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        let row? = graph.region_row(arm_rid) else { return; }
+        let n_args = row.args.len_usize();
+        for ai in 0usize..n_args {
+            if graph.packet_val_in(pkt, val_in_offset + ai) is in_v? do {
+                if graph.extra_word(row.args.start_usize() + ai) is raw_a? do {
+                    if FlowValId.new(raw_a) is arm_arg? do {
+                        let dst_slot = self.val_slot_of(arm_arg);
+                        let dst_home = self.try_ensure_home_slot(dst_slot)!;
+                        self.try_materialize_slot_into(self.val_slot_of(in_v), Gpr64.x16)!;
+                        map_enc(self.code.try_str_any_off(8u32, Gpr64.x16.as_zr(), Gpr64.fp.as_sp(), dst_home))!;
+                    }
+                }
+            }
+        }
+    }
+
+    fn try_emit_gamma_switch(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        nid: FlowNodeId,
+        out_slot: usize,
+    ) -> ![AllocErr, Aarch64CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        let pkt? = graph.decode_packet(nid) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
+        let disc_v? = graph.packet_val_in(pkt, 0usize) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
+        let n_arms = graph.packet_aux(pkt, 0usize).unwrap_or(0u32).as(usize);
+        let def_raw = graph.packet_aux(pkt, 1usize).unwrap_or(u32.MAX);
+
+        let merge_off = self.try_ensure_home_slot(out_slot)!;
+        self.try_flush_non_fixed_regs()!;
+        self.try_materialize_slot_into(self.val_slot_of(disc_v), Gpr64.x16)!;
+
+        let merge_lbl = map_enc(self.code.try_alloc_label())!;
+        let def_lbl = map_enc(self.code.try_alloc_label())!;
+
+        var arm_lbls = Vec<LabelId, .A = A, .allocator = alloc>.try_with_capacity(n_arms)!;
+        var arm_rids = Vec<FlowRegionId, .A = A, .allocator = alloc>.try_with_capacity(n_arms)!;
+        for ai in 0usize..n_arms {
+            let tag = graph.packet_aux(pkt, 2usize + ai * 2usize).unwrap_or(0u32);
+            let rid_raw = graph.packet_aux(pkt, 3usize + ai * 2usize).unwrap_or(u32.MAX);
+            let rid? = FlowRegionId.new(rid_raw) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
+            let lbl = map_enc(self.code.try_alloc_label())!;
+            arm_lbls.try_push(lbl)!;
+            arm_rids.try_push(rid)!;
+            if tag <= 4095u32 {
+                map_enc(self.code.try_cmp_imm(RegWidth.w64, Gpr64.x16.as_sp(), tag.as(u16)))!;
+            } else {
+                self.code.try_mov_imm64(Gpr64.x17, tag.as(u64))!;
+                self.code.try_cmp_reg(RegWidth.w64, Gpr64.x16.as_zr(), Gpr64.x17.as_zr())!;
+            }
+            map_enc(self.code.try_b_cond_label(CondCode.eq, lbl))!;
+        }
+        map_enc(self.code.try_b_label(def_lbl))!;
+
+        for ai in 0usize..n_arms {
+            map_enc_only(self.code.bind_label(arm_lbls.get(ai).unwrap()))!;
+            let rid = arm_rids.get(ai).unwrap();
+            self.try_bind_arm_inputs(graph, pkt, rid, 1usize)!;
+            self.try_emit_region_fused(graph, rid)!;
+            self.try_store_region_results(graph, rid, out_slot, merge_off)!;
+            self.try_flush_non_fixed_regs()!;
+            map_enc(self.code.try_b_label(merge_lbl))!;
+        }
+
+        map_enc_only(self.code.bind_label(def_lbl))!;
+        if FlowRegionId.new(def_raw) is def_rid? do {
+            self.try_bind_arm_inputs(graph, pkt, def_rid, 1usize)!;
+            self.try_emit_region_fused(graph, def_rid)!;
+            self.try_store_region_results(graph, def_rid, out_slot, merge_off)!;
+            self.try_flush_non_fixed_regs()!;
+        }
+
+        map_enc_only(self.code.bind_label(merge_lbl))!;
+        self.last_written_slot.* = out_slot;
+    }
+
+    -- `theta_loop`: pins up to 8 loop-carried arguments in callee-saved ARM64 GPRs (`x19..x28`)
+    -- via `luna_mach_ir.TpdeLoopPinSet`!
+    fn try_emit_theta_loop(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        nid: FlowNodeId,
+        out_slot: usize,
+    ) -> ![AllocErr, Aarch64CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        let pkt? = graph.decode_packet(nid) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
+        let body_raw? = graph.packet_aux(pkt, 0usize) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
+        let body_rid? = FlowRegionId.new(body_raw) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
+        let body_row? = graph.region_row(body_rid) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
+
+        let merge_off = self.try_ensure_home_slot(out_slot)!;
+        self.try_flush_non_fixed_regs()!;
+
+        let n_carried = body_row.args.len_usize().min(pkt.val_in.len_usize());
+        var pins = TpdeLoopPinSet.for_target(self.regs.target.*);
+
+        -- Initialize each loop-carried region arg: pin in free callee-saved `x19..x28` when available,
+        -- otherwise store in its positive `[x29 + off]` home slot.
+        for ci in 0usize..n_carried {
+            let init_v = graph.packet_val_in(pkt, ci).unwrap();
+            let raw_arg = graph.extra_word(body_row.args.start_usize() + ci).unwrap();
+            let arg_v = FlowValId.new(raw_arg).unwrap();
+            let arg_slot = self.val_slot_of(arg_v);
+            self.try_ensure_slot(arg_slot)!;
+
+            if pins.can_pin() {
+                if self.regs.gpr.find_free_callee_saved() is hw? do {
+                    let preg = Gpr64.from_u8(hw).unwrap();
+                    self.try_materialize_slot_into(self.val_slot_of(init_v), preg)!;
+                    self.bind_slot_gpr(arg_slot, preg, true, true);
+                    let _ = pins.record_pin(hw, TPDE_BANK_GPR, arg_slot);
+                    self.fixed_loop_regs.* += 1u32;
+                    continue;
+                }
+            }
+            let home = self.try_ensure_home_slot(arg_slot)!;
+            self.try_materialize_slot_into(self.val_slot_of(init_v), Gpr64.x16)!;
+            map_enc(self.code.try_str_any_off(8u32, Gpr64.x16.as_zr(), Gpr64.fp.as_sp(), home))!;
+        }
+
+        let header_lbl = map_enc(self.code.try_alloc_label())!;
+        map_enc_only(self.code.bind_label(header_lbl))!;
+        self.loop_depth.* += 1u32;
+        self.try_emit_region_fused(graph, body_rid)!;
+        self.loop_depth.* -= 1u32;
+
+        -- Theta body results: `results[0]` = continue predicate (non-zero => loop again),
+        -- `results[1..1+n_carried]` = next values for loop-carried args,
+        -- `results[1+n_carried..]` = extra outputs.
+        let n_res = body_row.results.len_usize();
+        var pred_off = 0i32;
+        if n_res > 0usize {
+            if graph.extra_word(body_row.results.start_usize()) is raw_p? do {
+                if FlowValId.new(raw_p) is pv? do {
+                    pred_off = self.alloc_frame_slot(8u32, 8u32);
+                    self.try_materialize_slot_into(self.val_slot_of(pv), Gpr64.x16)!;
+                    map_enc(self.code.try_str_any_off(8u32, Gpr64.x16.as_zr(), Gpr64.fp.as_sp(), pred_off))!;
+                }
+            }
+        }
+
+        -- Stage next carried values to temporary frame slots before writing back (handles swaps cleanly!).
+        var tmp_offs = Vec<i32, .A = A, .allocator = alloc>.try_with_capacity(n_carried)!;
+        for ci in 0usize..n_carried {
+            let res_idx = 1usize + ci;
+            if res_idx < n_res {
+                let raw_rv = graph.extra_word(body_row.results.start_usize() + res_idx).unwrap();
+                let rv = FlowValId.new(raw_rv).unwrap();
+                let toff = self.alloc_frame_slot(8u32, 8u32);
+                self.try_materialize_slot_into(self.val_slot_of(rv), Gpr64.x16)!;
+                map_enc(self.code.try_str_any_off(8u32, Gpr64.x16.as_zr(), Gpr64.fp.as_sp(), toff))!;
+                tmp_offs.try_push(toff)!;
+            } else {
+                tmp_offs.try_push(0i32)!;
+            }
+        }
+
+        -- Write back staged next values into loop-carried slots (both pinned regs and home slots)
+        -- AND capture final outputs into `merge_off` / `region_extra` slots.
+        for ci in 0usize..n_carried {
+            let toff = tmp_offs.get(ci).unwrap();
+            continue while toff == 0i32;
+            let raw_arg = graph.extra_word(body_row.args.start_usize() + ci).unwrap();
+            let arg_slot = self.val_slot_of(FlowValId.new(raw_arg).unwrap());
+            let sl = self.vals.get_slot(arg_slot).unwrap();
+            map_enc(self.code.try_ldr_any_off(8u32, Gpr64.x16, Gpr64.fp.as_sp(), toff))!;
+            if sl.part0.reg_valid and sl.part0.fixed {
+                let pr = Gpr64.from_u8(sl.part0.hw_reg()).unwrap();
+                self.code.try_mov_reg(RegWidth.w64, pr.as_zr(), Gpr64.x16.as_zr())!;
+            } else if sl.frame_off > 0i32 {
+                map_enc(self.code.try_str_any_off(8u32, Gpr64.x16.as_zr(), Gpr64.fp.as_sp(), sl.frame_off))!;
+            }
+            let out_off = if ci == 0usize { merge_off } else { self.ensure_region_extra_off(out_slot, ci)! }
+            map_enc(self.code.try_str_any_off(8u32, Gpr64.x16.as_zr(), Gpr64.fp.as_sp(), out_off))!;
+        }
+
+        self.try_flush_non_fixed_regs()!;
+        if pred_off > 0i32 {
+            map_enc(self.code.try_ldr_any_off(8u32, Gpr64.x16, Gpr64.fp.as_sp(), pred_off))!;
+            map_enc(self.code.try_cbnz_label(RegWidth.w64, Gpr64.x16.as_zr(), header_lbl))!;
+        }
+
+        pins.unpin_all(self.regs, self.vals.slots);
+        self.try_flush_non_fixed_regs()!;
+        self.last_written_slot.* = out_slot;
+    }
+}

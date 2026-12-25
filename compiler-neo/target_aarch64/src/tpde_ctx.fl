@@ -1,0 +1,529 @@
+{-
+    `luna_target_aarch64.tpde_ctx` — Track-1 TPDE execution context built directly
+    atop `luna_mach_ir.tpde_core` (`TpdeRegCache`, `TpdeFrameAllocator`,
+    `TpdeValueTable`, `TpdeLinearPlan`, `TpdeLoopPinSet`, `TpdePhysLock`),
+    O(N) ref-count/constant/stack-slot pre-analysis, register acquire/spill/clock-evict,
+    and flat RVSDG region dispatch.
+-}
+use abi.AbiRegSpec;
+use encode.CodeBuffer;
+use errors.{Aarch64CodegenErr, Aarch64EncodeErr}
+use fixup.LabelId;
+use isa.IsaFeatureMask;
+use luna_flow_ir.{FlowGraph, FlowNodeId, FlowOpKind, FlowRegionId, FlowValId}
+use luna_mach_ir.{
+    FrameArch,
+    PReg,
+    RegTargetConfig,
+    TPDE_BANK_GPR,
+    TPDE_BANK_VEC,
+    TpdeFrameAllocator,
+    TpdeLinearPlan,
+    TpdePhysLock,
+    TpdePlanKind,
+    TpdeRegCache,
+    TpdeSlotId,
+    TpdeValueTable,
+    tpde_align_up_u32,
+}
+use luna_pipeline.BbLayoutEntry;
+use regs.{Gpr64, GprOrSp, GprOrZr, RegWidth, Vec128}
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+
+pub fn map_enc_err(e: Aarch64EncodeErr) -> Aarch64CodegenErr = Aarch64CodegenErr.EncodeFailure(e);
+
+fn map_enc(res: ![AllocErr, Aarch64EncodeErr] T) -> ![AllocErr, Aarch64CodegenErr] T where T: Type {
+    res! {
+        AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
+        AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
+        Aarch64EncodeErr.InvalidLabel => return error Aarch64CodegenErr.EncodeFailure(.InvalidLabel),
+        Aarch64EncodeErr.LabelAlreadyBound => return error Aarch64CodegenErr.EncodeFailure(.LabelAlreadyBound),
+        Aarch64EncodeErr.UnboundLabel => return error Aarch64CodegenErr.EncodeFailure(.UnboundLabel),
+        Aarch64EncodeErr.BranchDisplacementOutOfRange =>
+            return error Aarch64CodegenErr.EncodeFailure(.BranchDisplacementOutOfRange),
+        Aarch64EncodeErr.InvalidRegisterForEncoding =>
+            return error Aarch64CodegenErr.EncodeFailure(.InvalidRegisterForEncoding),
+        Aarch64EncodeErr.InvalidImmediate => return error Aarch64CodegenErr.EncodeFailure(.InvalidImmediate),
+        Aarch64EncodeErr.UnalignedStackBump => return error Aarch64CodegenErr.EncodeFailure(.UnalignedStackBump),
+        Aarch64EncodeErr.UnalignedOffset => return error Aarch64CodegenErr.EncodeFailure(.UnalignedOffset),
+        Aarch64EncodeErr.RelocAddendOverflow => return error Aarch64CodegenErr.EncodeFailure(.RelocAddendOverflow),
+        Aarch64EncodeErr.CodeBufferOverflow => return error Aarch64CodegenErr.EncodeFailure(.CodeBufferOverflow),
+        Aarch64EncodeErr.PatchOffsetOutOfBounds =>
+            return error Aarch64CodegenErr.EncodeFailure(.PatchOffsetOutOfBounds),
+        Aarch64EncodeErr.FeatureRequired => return error Aarch64CodegenErr.EncodeFailure(.FeatureRequired),
+    }
+}
+
+fn map_enc_only(res: !Aarch64EncodeErr T) -> ![AllocErr, Aarch64CodegenErr] T where T: Type {
+    res! {
+        e => return error Aarch64CodegenErr.EncodeFailure(e),
+    }
+}
+
+pub fn preg_to_gpr(p: PReg) -> ?Gpr64 {
+    p match {
+        .gpr { hw } => Gpr64.from_u8(hw.as(u8)),
+        _ => null,
+    }
+}
+
+pub fn preg_to_vec(p: PReg) -> ?Vec128 {
+    p match {
+        .vec { hw } => Vec128.from_u8(hw.as(u8)),
+        _ => null,
+    }
+}
+
+{- Recorded incoming stack parameter (`pi >= 8`) copied into its positive `[x29 + off]` home in prologue. -}
+pub struct IncomingStackParam {
+    pub stack_idx: u32,
+    pub home_off: i32,
+}
+
+derive Clone, Copy, Eq, Debug for IncomingStackParam;
+
+pub struct TpdeCtx
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub code: CodeBuffer<.A = A, .allocator = alloc>,
+    pub regs: TpdeRegCache,
+    pub abi: AbiRegSpec,
+    pub features: IsaFeatureMask,
+    pub vals: TpdeValueTable<.A = A, .allocator = alloc>,
+    pub frame: TpdeFrameAllocator<.A = A, .allocator = alloc>,
+    pub plan: TpdeLinearPlan<.A = A, .allocator = alloc>,
+    pub bb_layout: Vec<BbLayoutEntry, .A = A, .allocator = alloc>,
+    pub incoming_stack_params: Vec<IncomingStackParam, .A = A, .allocator = alloc>,
+    pub fixed_loop_regs: u32,
+    pub loop_depth: u32,
+    pub has_calls: bool,
+    pub last_written_slot: ?usize,
+    pub epilogue_label: LabelId,
+
+    impl use tpde_arith.arith;
+    impl use tpde_mem.mem;
+    impl use tpde_control.control;
+    impl use tpde_simd.simd;
+}
+
+impl TpdeCtx<A, alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn val_slot_of(*self, fv: FlowValId) -> usize =
+        self.vals.val_slot_of(fv.is_region_arg(), fv.slot_index());
+
+    fn try_ensure_slot(*self, s: usize) -> ![AllocErr, Aarch64CodegenErr] void {
+        self.vals.try_ensure_slot(s)!;
+    }
+
+    fn alloc_frame_slot(*self, size: u32, align: u32) -> i32 = self.frame.alloc_slot(size, align);
+
+    fn try_ensure_home_slot(*self, s: usize) -> ![AllocErr, Aarch64CodegenErr] i32 {
+        let off = self.vals.try_ensure_scalar_home(s, self.frame)!;
+        off
+    }
+
+    fn try_ensure_vec_home_slot(*self, s: usize) -> ![AllocErr, Aarch64CodegenErr] i32 {
+        let off = self.vals.try_ensure_vec_home(s, self.frame, .vec_bytes = 16u32, .vec_align = 16u32)!;
+        off
+    }
+
+    fn ensure_region_extra_off(*self, owner_slot: usize, out_idx: usize) -> ![AllocErr, Aarch64CodegenErr] i32 {
+        let off = self.frame.try_ensure_region_extra_off(owner_slot, out_idx)!;
+        off
+    }
+
+    fn bind_slot_gpr(*self, s: usize, r: Gpr64, modified: bool, fixed: bool) {
+        self.vals.bind_slot_reg(s, r.raw_u8(), TPDE_BANK_GPR, modified, fixed, self.regs);
+    }
+
+    fn bind_slot_vec(*self, s: usize, v: Vec128, modified: bool, fixed: bool) {
+        self.vals.bind_slot_reg(s, v.raw_u8(), TPDE_BANK_VEC, modified, fixed, self.regs);
+    }
+
+    fn lock_gpr(*self, r: Gpr64, s: usize) -> TpdePhysLock =
+        self.regs.lock_preg_slot(PReg.gp(r.raw_u8()).unwrap(), s);
+
+    fn lock_vec(*self, v: Vec128, s: usize) -> TpdePhysLock =
+        self.regs.lock_preg_slot(PReg.vec_reg(v.raw_u8()).unwrap(), s);
+
+    fn unlock(*self, g: TpdePhysLock) {
+        self.regs.unlock_preg(g);
+    }
+
+    fn release_use(*self, g: TpdePhysLock) {
+        let TpdePhysLock { preg, val_slot } = g;
+        preg match {
+            .gpr { hw } => {
+                let h = hw.as(u8);
+                self.regs.gpr.unlock_hw(h);
+                if val_slot is sid? do {
+                    let _ = self.vals.dec_ref_and_release(sid.index(), h, TPDE_BANK_GPR, self.loop_depth.*, self.regs);
+                }
+            },
+            .vec { hw } => {
+                let h = hw.as(u8);
+                self.regs.vec.unlock_hw(h);
+                if val_slot is sid? do {
+                    let _ = self.vals.dec_ref_and_release(sid.index(), h, TPDE_BANK_VEC, self.loop_depth.*, self.regs);
+                }
+            },
+            _ => {},
+        }
+    }
+
+    -- Spill the current owner of GP hardware register `hw` to its positive `[x29 + off]` home slot.
+    fn try_evict_gpr(*self, hw: u8) -> ![AllocErr, Aarch64CodegenErr] void {
+        let prev? = self.regs.gpr.unbind_hw(hw) else { return; }
+        let sid = prev.index();
+        if sid < self.vals.slot_count() {
+            let sl = self.vals.get_slot(sid).unwrap();
+            if sl.part0.reg_valid and sl.part0.modified and not sl.is_trivially_recomp() {
+                let home = self.try_ensure_home_slot(sid)!;
+                let r = Gpr64.from_u8(hw).unwrap();
+                map_enc(self.code.try_str_any_off(8u32, r.as_zr(), Gpr64.fp.as_sp(), home))!;
+                self.frame.record_spill();
+            }
+            self.vals.clear_slot_reg(sid);
+        }
+    }
+
+    fn try_evict_vec(*self, hw: u8) -> ![AllocErr, Aarch64CodegenErr] void {
+        let prev? = self.regs.vec.unbind_hw(hw) else { return; }
+        let sid = prev.index();
+        if sid < self.vals.slot_count() {
+            let sl = self.vals.get_slot(sid).unwrap();
+            if sl.part0.reg_valid and sl.part0.modified and not sl.is_trivially_recomp() {
+                let home = self.try_ensure_vec_home_slot(sid)!;
+                let v = Vec128.from_u8(hw).unwrap();
+                map_enc(self.code.try_str_q_any_off(v, Gpr64.fp.as_sp(), home))!;
+                self.frame.record_spill();
+            }
+            self.vals.clear_slot_reg(sid);
+        }
+    }
+
+    fn try_acquire_gpr(*self) -> ![AllocErr, Aarch64CodegenErr] Gpr64 {
+        if self.regs.gpr.find_free() is hw? do {
+            return Gpr64.from_u8(hw).unwrap();
+        }
+        let victim? = self.regs.gpr.pick_clock_victim() else {
+            return error Aarch64CodegenErr.UnallocatedVReg;
+        }
+        self.try_evict_gpr(victim)!;
+        Gpr64.from_u8(victim).unwrap()
+    }
+
+    fn try_acquire_vec(*self) -> ![AllocErr, Aarch64CodegenErr] Vec128 {
+        if self.regs.vec.find_free() is hw? do {
+            return Vec128.from_u8(hw).unwrap();
+        }
+        let victim? = self.regs.vec.pick_clock_victim() else {
+            return error Aarch64CodegenErr.UnallocatedVReg;
+        }
+        self.try_evict_vec(victim)!;
+        Vec128.from_u8(victim).unwrap()
+    }
+
+    fn try_spill_caller_saved(*self) -> ![AllocErr, Aarch64CodegenErr] void {
+        let gp_mask = self.regs.gpr.caller_saved_assigned_mask().as(u32);
+        for hw in 0u8..31u8 {
+            if builtin.math.bit_and(gp_mask, 1u32.wrapping_shl(hw.as(u32))) != 0u32 {
+                self.try_evict_gpr(hw)!;
+            }
+        }
+        let vec_mask = self.regs.vec.caller_saved_assigned_mask().as(u32);
+        for hw in 0u8..32u8 {
+            if builtin.math.bit_and(vec_mask, 1u32.wrapping_shl(hw.as(u32))) != 0u32 {
+                self.try_evict_vec(hw)!;
+            }
+        }
+    }
+
+    fn try_flush_non_fixed_regs(*self) -> ![AllocErr, Aarch64CodegenErr] void {
+        let gp_mask = self.regs.gpr.non_fixed_assigned_mask().as(u32);
+        for hw in 0u8..31u8 {
+            if builtin.math.bit_and(gp_mask, 1u32.wrapping_shl(hw.as(u32))) != 0u32 {
+                self.try_evict_gpr(hw)!;
+            }
+        }
+        let vec_mask = self.regs.vec.non_fixed_assigned_mask().as(u32);
+        for hw in 0u8..32u8 {
+            if builtin.math.bit_and(vec_mask, 1u32.wrapping_shl(hw.as(u32))) != 0u32 {
+                self.try_evict_vec(hw)!;
+            }
+        }
+    }
+
+    -- Materialize `slot` into an explicit destination GPR without altering cache residency.
+    fn try_materialize_slot_into(*self, slot: usize, dst: Gpr64) -> ![AllocErr, Aarch64CodegenErr] void {
+        self.try_ensure_slot(slot)!;
+        let sl = self.vals.get_slot(slot).unwrap();
+        if sl.part0.reg_valid and sl.part0.bank_u8() == TPDE_BANK_GPR {
+            let cur = Gpr64.from_u8(sl.part0.hw_reg()).unwrap();
+            if cur != dst {
+                self.code.try_mov_reg(RegWidth.w64, dst.as_zr(), cur.as_zr())!;
+            }
+            return;
+        }
+        if sl.is_const_int() {
+            let c = self.vals.const_u64_of(slot).unwrap_or(0u64);
+            self.code.try_mov_imm64(dst, c)!;
+            return;
+        }
+        if sl.is_stack_addr() {
+            map_enc(self.code.try_addr_plus_off(dst, Gpr64.fp.as_sp(), sl.frame_off))!;
+            return;
+        }
+        if sl.frame_off > 0i32 {
+            map_enc(self.code.try_ldr_any_off(8u32, dst, Gpr64.fp.as_sp(), sl.frame_off))!;
+            return;
+        }
+        -- Zero-initialized default for unit/unwritten slots
+        self.code.try_movz(RegWidth.w64, dst.as_zr(), 0u16, 0u8)!;
+    }
+
+    -- Load `slot` into an allocated, locked GPR (returned inside linear `TpdePhysLock`).
+    fn try_load_val(*self, slot: usize) -> ![AllocErr, Aarch64CodegenErr] TpdePhysLock {
+        self.try_ensure_slot(slot)!;
+        let sl = self.vals.get_slot(slot).unwrap();
+        if sl.part0.reg_valid and sl.part0.bank_u8() == TPDE_BANK_GPR {
+            let r = Gpr64.from_u8(sl.part0.hw_reg()).unwrap();
+            return self.lock_gpr(r, slot);
+        }
+        let dst = self.try_acquire_gpr()!;
+        let guard = self.lock_gpr(dst, slot);
+        let load_res: ![AllocErr, Aarch64CodegenErr] void = when {
+            sl.is_const_int() => {
+                let c = self.vals.const_u64_of(slot).unwrap_or(0u64);
+                self.code.try_mov_imm64(dst, c)
+            },
+            sl.is_stack_addr() => map_enc(self.code.try_addr_plus_off(dst, Gpr64.fp.as_sp(), sl.frame_off)),
+            sl.frame_off > 0i32 => map_enc(self.code.try_ldr_any_off(8u32, dst, Gpr64.fp.as_sp(), sl.frame_off)),
+            else => self.code.try_movz(RegWidth.w64, dst.as_zr(), 0u16, 0u8),
+        }
+        if load_res is error e do {
+            self.unlock(guard);
+            return error e;
+        }
+        if not sl.is_trivially_recomp() {
+            self.bind_slot_gpr(slot, dst, false, false);
+        }
+        guard
+    }
+
+    fn try_load_vec_val(*self, slot: usize) -> ![AllocErr, Aarch64CodegenErr] TpdePhysLock {
+        self.try_ensure_slot(slot)!;
+        let sl = self.vals.get_slot(slot).unwrap();
+        if sl.part0.reg_valid and sl.part0.bank_u8() == TPDE_BANK_VEC {
+            let v = Vec128.from_u8(sl.part0.hw_reg()).unwrap();
+            return self.lock_vec(v, slot);
+        }
+        let dst = self.try_acquire_vec()!;
+        let guard = self.lock_vec(dst, slot);
+        let res: ![AllocErr, Aarch64CodegenErr] void = if sl.frame_off > 0i32 {
+            map_enc(self.code.try_ldr_q_any_off(dst, Gpr64.fp.as_sp(), sl.frame_off))
+        } else {
+            self.code.try_neon_eor16b(dst, dst, dst)
+        }
+        if res is error e do {
+            self.unlock(guard);
+            return error e;
+        }
+        self.bind_slot_vec(slot, dst, false, false);
+        guard
+    }
+
+    -- Pass 1: O(N) Pre-Analysis (ref counts, trivial constants, stack slots, loop-fixed hints).
+    fn try_preanalyze_flow(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+    ) -> ![AllocErr, Aarch64CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        let n = graph.node_count();
+        self.vals.try_preallocate_nodes(n)!;
+        for i in 0usize..n {
+            let nid = FlowNodeId.from_index(i).unwrap();
+            let hot = graph.hot_row(nid).unwrap();
+            continue while hot.flags.is_dead;
+
+            hot.op match {
+                .const_int => {
+                    self.vals.try_record_const_int(i, hot.data)!;
+                },
+                .const_float => {
+                    self.vals.try_record_const_int(i, hot.data)!;
+                },
+                .const_unit or .opt_none => {
+                    self.vals.try_record_const_int(i, 0u64)!;
+                },
+                .stack_slot => {
+                    var sz = 8u32;
+                    var al = 8u32;
+                    if hot.flags.is_packet {
+                        if graph.decode_packet(nid) is pkt? do {
+                            sz = graph.packet_aux(pkt, 0usize).unwrap_or(8u32);
+                            al = graph.packet_aux(pkt, 1usize).unwrap_or(8u32);
+                        }
+                    } else if hot.data > 0u64 {
+                        sz = hot.data'bitvec[0..32].as(u32);
+                    }
+                    let off = self.alloc_frame_slot(sz.max(8u32), al.max(8u32));
+                    self.vals.try_record_stack_addr(i, off)!;
+                },
+                _ => {},
+            }
+
+            if hot.flags.is_packet {
+                if graph.decode_packet(nid) is pkt? do {
+                    for k in 0usize..pkt.val_in.len_usize() {
+                        if graph.packet_val_in(pkt, k) is fv? do {
+                            let s = self.val_slot_of(fv);
+                            self.vals.try_inc_ref(s)!;
+                        }
+                    }
+                }
+            }
+        }
+
+        -- Count region results and mark theta_loop body args as loop-fixed candidates.
+        for ri in 0usize..graph.region_count() {
+            let rid = FlowRegionId.from_index(ri).unwrap();
+            let row = graph.region_row(rid).unwrap();
+            for k in 0usize..row.results.len_usize() {
+                if graph.extra_word(row.results.start_usize() + k) is raw_v? do {
+                    if FlowValId.new(raw_v) is fv? do {
+                        self.vals.try_inc_ref(self.val_slot_of(fv))!;
+                    }
+                }
+            }
+            if row.kind == .theta {
+                for k in 0usize..row.args.len_usize() {
+                    if graph.extra_word(row.args.start_usize() + k) is raw_v? do {
+                        if FlowValId.new(raw_v) is fv? do {
+                            self.vals.try_mark_loop_fixed(self.val_slot_of(fv))!;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    -- Pass 2: Flat single-pass fused region emitter.
+    fn try_emit_region_fused(
+        *self,
+        graph: *FlowGraph<.A = FA, .allocator = fa>,
+        rid: FlowRegionId,
+    ) -> ![AllocErr, Aarch64CodegenErr] void
+    where
+        FA: Type,
+        requires FA :- Allocator,
+        quote fa: lift *FA,
+    {
+        let row? = graph.region_row(rid) else { return error Aarch64CodegenErr.MalformedFlowGraph; }
+        let start_off = map_enc_only(self.code.cur_offset_u32())!;
+        let plan_kind: TpdePlanKind = row.kind match {
+            .fn_region => .root,
+            .seq => .seq,
+            .gamma => .gamma_arm,
+            .theta => .theta_body,
+            .handle => .seq,
+        }
+        let plan_idx = self.plan.try_push_region(
+            rid.raw_u32(),
+            plan_kind,
+            self.loop_depth.*.as(u16),
+            .start_offset = start_off,
+        )!;
+
+        let n_nodes = row.nodes.len_usize();
+        for ni in 0usize..n_nodes {
+            let raw_nid? = graph.extra_word(row.nodes.start_usize() + ni) else { continue; }
+            let nid? = FlowNodeId.new(raw_nid) else { continue; }
+            let hot? = graph.hot_row(nid) else { continue; }
+            continue while hot.flags.is_dead;
+            let out_slot = nid.index();
+
+            hot.op match {
+                .const_unit or .const_int or .const_float or .opt_none or .stack_slot => {},
+                .int_binary => self.try_emit_int_binary(graph, nid, out_slot)!,
+                .int_unary => self.try_emit_int_unary(graph, nid, out_slot)!,
+                .float_binary => self.try_emit_float_binary(graph, nid, out_slot)!,
+                .float_unary => self.try_emit_float_unary(graph, nid, out_slot)!,
+                .scalar_cmp => self.try_emit_scalar_cmp(graph, nid, out_slot)!,
+                .bool_logic => self.try_emit_bool_logic(graph, nid, out_slot)!,
+                .scalar_conv or .opt_some or .dyn_cast => self.try_emit_scalar_conv(graph, nid, hot, out_slot)!,
+                .bit_eq or .bit_index or .bit_concat or .bit_slice or .bit_window or .bit_update =>
+                    self.try_emit_bitvec_op(graph, nid, hot, out_slot)!,
+                .mem_load => self.try_emit_mem_load(graph, nid, out_slot)!,
+                .mem_store or .bit_mem_write => self.try_emit_mem_store(graph, nid)!,
+                .ptr_field or .ptr_elem => self.try_emit_ptr_arith(graph, nid, hot, out_slot)!,
+                .field_get or .enum_tag_get => self.try_emit_field_get(graph, nid, out_slot)!,
+                .tuple_make or .array_make or .record_make or .variant_make or .union_make =>
+                    self.try_emit_aggregate_make(graph, nid, out_slot)!,
+                .err_wrap => self.try_emit_err_wrap(graph, nid, out_slot)!,
+                .fn_addr or .static_addr or .const_addr or .const_str or .const_sym or .const_term =>
+                    self.try_emit_sym_addr(graph, nid, hot, out_slot)!,
+                .atomic_op => self.try_emit_atomic_op(graph, nid, out_slot)!,
+                .cpu_hint => self.try_emit_cpu_hint(graph, nid)!,
+                .read_cycle_counter => self.try_emit_cycle_counter(out_slot)!,
+                .simd_op => self.try_emit_simd_op(graph, nid, out_slot)!,
+                .simd_mem => self.try_emit_simd_mem(graph, nid, out_slot)!,
+                .byte_scan_vec => self.try_emit_byte_scan_vec(graph, nid, out_slot)!,
+                .apply_direct or .osdc_drop_call or .eff_request or .eff_resume or .eff_stack_pool =>
+                    self.try_emit_apply_direct(graph, nid, hot, out_slot)!,
+                .intrinsic_call => self.try_emit_intrinsic_call(graph, nid, hot, out_slot)!,
+                .apply_indirect or .apply_dyn => self.try_emit_apply_indirect(graph, nid, out_slot)!,
+                .seq_node or .handle_scope => self.try_emit_seq_node(graph, nid)!,
+                .gamma_branch => self.try_emit_gamma_branch(graph, nid, out_slot)!,
+                .gamma_switch => self.try_emit_gamma_switch(graph, nid, out_slot)!,
+                .theta_loop => self.try_emit_theta_loop(graph, nid, out_slot)!,
+                .region_out => self.try_emit_region_out(graph, nid, out_slot)!,
+                .early_exit => self.try_emit_early_exit(graph, nid)!,
+                .err_elim => self.try_emit_err_elim(graph, nid, out_slot)!,
+                .runtime_trap => self.code.try_brk(1u16)!,
+                .osdc_drop_node => {
+                    let off = self.alloc_frame_slot(32u32, 8u32);
+                    self.vals.try_record_stack_addr(out_slot, off)!;
+                },
+                .lambda_fn or .dialect_ext => {},
+            }
+        }
+
+        -- If this is the root function region and it has a region result, materialize it into `x0`.
+        if row.kind == .fn_region and row.results.len_usize() > 0usize and not graph.has_sret() {
+            if graph.extra_word(row.results.start_usize()) is raw_v? do {
+                if FlowValId.new(raw_v) is rv? do {
+                    self.try_materialize_slot_into(self.val_slot_of(rv), Gpr64.x0)!;
+                }
+            }
+        }
+
+        let end_off = map_enc_only(self.code.cur_offset_u32())!;
+        let blen = if end_off >= start_off { end_off - start_off } else { 0u32 }
+        self.plan.set_span(plan_idx, start_off, blen);
+        self
+            .bb_layout
+            .try_push(
+                BbLayoutEntry {
+                    section_idx: 0u32,
+                    flags: 0u16,
+                    _pad0: 0u16,
+                    rel_offset: start_off,
+                    byte_len: blen,
+                    exec_weight: 1u32,
+                },
+            )!;
+    }
+}

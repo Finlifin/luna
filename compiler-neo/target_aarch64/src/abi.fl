@@ -1,0 +1,273 @@
+{-
+    AArch64 calling conventions (`aapcs64`, `darwin_aapcs64`, `flurry_fast`,
+    `cold_cc`, `osdc`), 32-bit allocatable / caller-saved / callee-saved register
+    masks, HFA/HVA alignment with `luna_flow_ir.abi`, Linux AArch64 syscall ABI
+    (`x8` = nr, `x0..x5` = args, `svc #0`), and OSDC 176-byte context switch layout.
+-}
+use builtin.fmt.{ByteWriter, Debug, Display}
+use luna_flow_ir.{AbiHfaElemKind, CAbiKind, CallAbiClassifier}
+use regs.{Gpr64, Vec128}
+use std.prelude.*;
+
+pub enum CallingConv {
+    aapcs64,
+    darwin_aapcs64,
+    flurry_fast,
+    cold_cc,
+    osdc,
+}
+
+derive Clone, Copy, Eq, Debug for CallingConv;
+
+impl CallingConv {
+    pub pure fn name(self) -> str {
+        self match {
+            .aapcs64 => "aapcs64",
+            .darwin_aapcs64 => "darwin_aapcs64",
+            .flurry_fast => "flurry_fast",
+            .cold_cc => "cold_cc",
+            .osdc => "osdc",
+        }
+    }
+
+    pub pure fn to_c_abi(self) -> CAbiKind {
+        self match {
+            .darwin_aapcs64 => CAbiKind.darwin_aapcs64,
+            _ => CAbiKind.aapcs64,
+        }
+    }
+}
+
+{- Compact 32-bit bitmask specification of an AArch64 calling convention. -}
+pub struct AbiRegSpec {
+    pub cc: CallingConv,
+    pub gp_arg_count: u8,
+    pub gp_ret_count: u8,
+    pub fp_arg_count: u8,
+    pub fp_ret_count: u8,
+    pub sret_reg: Gpr64,          -- ALWAYS x8 on AAPCS64 (never shifts x0..x7!)
+    pub stack_align: u8,          -- Strictly 16B on ARM64
+    pub red_zone_bytes: u8,       -- 0B on Linux AAPCS64 / FlurryFast (128B on Darwin)
+    pub vec_callee_save_bytes: u8, -- 8B (`d8..d15` low 64 bits per AAPCS64)
+    pub ipra_shrinkable: bool,
+    pub gp_args: Array<Gpr64, 8usize>,
+    pub gp_rets: Array<Gpr64, 4usize>,
+    pub fp_args: Array<Vec128, 8usize>,
+    pub fp_rets: Array<Vec128, 4usize>,
+    pub gp_allocatable: BitVec<32>,
+    pub gp_callee_saved: BitVec<32>,
+    pub gp_caller_saved: BitVec<32>,
+    pub vec_allocatable: BitVec<32>,
+    pub vec_callee_saved: BitVec<32>,
+    pub vec_caller_saved: BitVec<32>,
+}
+
+derive Clone, Copy, Eq for AbiRegSpec;
+
+impl Debug for AbiRegSpec {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("AbiRegSpec(")!;
+        output.write_str(self.cc.*.name())!;
+        output.write_str(")")
+    }
+}
+
+-- Standard ARM64 register masks (aligned 1-to-1 with `luna_mach_ir.RegTargetConfig.aarch64_aapcs64()`):
+-- - Allocatable GPRs: x0..x15 + x19..x28 (`0x1FF8_FFFF`; excludes x16/x17 scratch, x18 platform, x29 FP, x30 LR, 31 SP/XZR)
+-- - Callee-saved GPRs: x19..x28 (`0x1FF8_0000`; x29/x30 saved via frame record)
+-- - Caller-saved GPRs: x0..x17 (`0x0003_FFFF`)
+-- - Allocatable VECs: v0..v29 (`0x3FFF_FFFF`; excludes v30/v31 scratch)
+-- - Callee-saved VECs: v8..v15 (`0x0000_FF00`, low 64 bits `d8..d15` only!)
+-- - Caller-saved VECs: v0..v7, v16..v31 (`0xFFFF_00FF`)
+pub const ARM64_GP_ALLOCATABLE_MASK: u32 = 0x1FF8_FFFFu32;
+pub const ARM64_GP_CALLEE_SAVED_MASK: u32 = 0x1FF8_0000u32;
+pub const ARM64_GP_CALLER_SAVED_MASK: u32 = 0x0003_FFFFu32;
+pub const ARM64_VEC_ALLOCATABLE_MASK: u32 = 0x3FFF_FFFFu32;
+pub const ARM64_VEC_CALLEE_SAVED_MASK: u32 = 0x0000_FF00u32;
+pub const ARM64_VEC_CALLER_SAVED_MASK: u32 = 0xFFFF_00FFu32;
+
+impl AbiRegSpec {
+    pub pure fn standard_gp_args() -> Array<Gpr64, 8usize> {
+        [Gpr64.x0, Gpr64.x1, Gpr64.x2, Gpr64.x3, Gpr64.x4, Gpr64.x5, Gpr64.x6, Gpr64.x7]
+    }
+
+    pub pure fn standard_gp_rets() -> Array<Gpr64, 4usize> {
+        [Gpr64.x0, Gpr64.x1, Gpr64.x2, Gpr64.x3]
+    }
+
+    pub pure fn standard_fp_args() -> Array<Vec128, 8usize> {
+        [Vec128.v0, Vec128.v1, Vec128.v2, Vec128.v3, Vec128.v4, Vec128.v5, Vec128.v6, Vec128.v7]
+    }
+
+    pub pure fn standard_fp_rets() -> Array<Vec128, 4usize> {
+        [Vec128.v0, Vec128.v1, Vec128.v2, Vec128.v3]
+    }
+
+    pub pure fn aapcs64() -> Self {
+        Self {
+            cc: CallingConv.aapcs64,
+            gp_arg_count: 8u8,
+            gp_ret_count: 2u8,
+            fp_arg_count: 8u8,
+            fp_ret_count: 4u8,
+            sret_reg: Gpr64.x8,
+            stack_align: 16u8,
+            red_zone_bytes: 0u8,
+            vec_callee_save_bytes: 8u8,
+            ipra_shrinkable: false,
+            gp_args: Self.standard_gp_args(),
+            gp_rets: Self.standard_gp_rets(),
+            fp_args: Self.standard_fp_args(),
+            fp_rets: Self.standard_fp_rets(),
+            gp_allocatable: ARM64_GP_ALLOCATABLE_MASK'bitvec,
+            gp_callee_saved: ARM64_GP_CALLEE_SAVED_MASK'bitvec,
+            gp_caller_saved: ARM64_GP_CALLER_SAVED_MASK'bitvec,
+            vec_allocatable: ARM64_VEC_ALLOCATABLE_MASK'bitvec,
+            vec_callee_saved: ARM64_VEC_CALLEE_SAVED_MASK'bitvec,
+            vec_caller_saved: ARM64_VEC_CALLER_SAVED_MASK'bitvec,
+        }
+    }
+
+    pub pure fn darwin_aapcs64() -> Self {
+        var s = Self.aapcs64();
+        s.cc = CallingConv.darwin_aapcs64;
+        s.red_zone_bytes = 128u8;
+        s
+    }
+
+    pub pure fn flurry_fast() -> Self {
+        var s = Self.aapcs64();
+        s.cc = CallingConv.flurry_fast;
+        s.gp_ret_count = 4u8;
+        s.ipra_shrinkable = true;
+        s
+    }
+
+    -- Cold path / OSDCU cleanup thunk convention: preserves all GPRs except x16/x17 scratch.
+    pub pure fn cold_cc() -> Self {
+        Self {
+            cc: CallingConv.cold_cc,
+            gp_arg_count: 4u8,
+            gp_ret_count: 0u8,
+            fp_arg_count: 0u8,
+            fp_ret_count: 0u8,
+            sret_reg: Gpr64.x8,
+            stack_align: 16u8,
+            red_zone_bytes: 0u8,
+            vec_callee_save_bytes: 8u8,
+            ipra_shrinkable: true,
+            gp_args: Self.standard_gp_args(),
+            gp_rets: Self.standard_gp_rets(),
+            fp_args: Self.standard_fp_args(),
+            fp_rets: Self.standard_fp_rets(),
+            gp_allocatable: ARM64_GP_ALLOCATABLE_MASK'bitvec,
+            gp_callee_saved: ARM64_GP_ALLOCATABLE_MASK'bitvec,
+            gp_caller_saved: 0x0003_0000u32'bitvec, -- x16, x17 only
+            vec_allocatable: ARM64_VEC_ALLOCATABLE_MASK'bitvec,
+            vec_callee_saved: ARM64_VEC_ALLOCATABLE_MASK'bitvec,
+            vec_caller_saved: 0u32'bitvec,
+        }
+    }
+
+    pub pure fn osdc() -> Self {
+        var s = Self.flurry_fast();
+        s.cc = CallingConv.osdc;
+        s
+    }
+
+    pub pure fn for_cc(cc: CallingConv) -> Self {
+        cc match {
+            .aapcs64 => Self.aapcs64(),
+            .darwin_aapcs64 => Self.darwin_aapcs64(),
+            .flurry_fast => Self.flurry_fast(),
+            .cold_cc => Self.cold_cc(),
+            .osdc => Self.osdc(),
+        }
+    }
+
+    pub pure fn private_result_words(self, size: u32) -> ?usize {
+        return null while self.cc != .flurry_fast or size <= 16u32 or size > 32u32;
+        ((size + 7u32) / 8u32).as(usize)
+    }
+
+    pub pure fn is_gp_callee_saved(self, reg: Gpr64) -> bool =
+        (self.gp_callee_saved and reg.bit_mask()) != 0u32'bitvec;
+
+    pub pure fn is_gp_caller_saved(self, reg: Gpr64) -> bool =
+        (self.gp_caller_saved and reg.bit_mask()) != 0u32'bitvec;
+
+    pub pure fn is_vec_callee_saved(self, reg: Vec128) -> bool =
+        (self.vec_callee_saved and reg.bit_mask()) != 0u32'bitvec;
+
+    pub pure fn is_hfa_supported(elem: AbiHfaElemKind, count: u8) -> bool {
+        let _ = elem;
+        count >= 1u8 and count <= 4u8
+    }
+
+    pub fn new_c_classifier(self) -> CallAbiClassifier =
+        CallAbiClassifier.new(self.cc.to_c_abi());
+}
+
+impl Display for AbiRegSpec {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
+        let s = self.*;
+        output.write_str("(aarch64-abi (cc ")!;
+        output.write_str(s.cc.name())!;
+        output.write_str(") (gp-args ")!;
+        s.gp_arg_count.fmt(output)!;
+        output.write_str(") (fp-args ")!;
+        s.fp_arg_count.fmt(output)!;
+        output.write_str(") (sret ")!;
+        output.write_str(s.sret_reg.name())!;
+        output.write_str(") (red-zone ")!;
+        s.red_zone_bytes.fmt(output)!;
+        output.write_str("))")
+    }
+}
+
+{-
+    OSDC AArch64 continuation context switch layout (176B = 11 * 16B):
+      +0..+80   : x19..x28 (10 * 8B = 80B)
+      +80..+96  : x29 (FP), x30 (LR) (16B)
+      +96..+160 : d8..d15 (8 * 8B = 64B, AAPCS64 low 64 bits)
+      +160..+176: sp + fpcr/fpsr (16B)
+    Total = 176B (strictly 16-byte aligned!).
+-}
+pub struct OsdcContextLayout {
+    pub frame_bytes: u32,
+    pub drop_node_bytes: u32,
+    pub c_barrier_bytes: u32,
+    pub saved_gp_mask: BitVec<32>,
+    pub saved_vec_mask: BitVec<32>,
+    pub syscall_nr_reg: Gpr64,
+}
+
+derive Clone, Copy, Eq for OsdcContextLayout;
+
+impl Debug for OsdcContextLayout {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("OsdcContextLayout(frame=")!;
+        let f = self.frame_bytes.*;
+        f.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
+}
+
+impl OsdcContextLayout {
+    pub pure fn linux_aarch64() -> Self {
+        Self {
+            frame_bytes: 176u32,
+            drop_node_bytes: 32u32,
+            c_barrier_bytes: 32u32,
+            -- x19..x30 saved in switch frame
+            saved_gp_mask: 0x7FF8_0000u32'bitvec,
+            -- d8..d15 saved in switch frame
+            saved_vec_mask: ARM64_VEC_CALLEE_SAVED_MASK'bitvec,
+            syscall_nr_reg: Gpr64.x8,
+        }
+    }
+
+    pub pure fn linux_syscall_args() -> Array<Gpr64, 6usize> {
+        [Gpr64.x0, Gpr64.x1, Gpr64.x2, Gpr64.x3, Gpr64.x4, Gpr64.x5]
+    }
+}

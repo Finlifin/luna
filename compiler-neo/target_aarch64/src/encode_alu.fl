@@ -1,0 +1,1120 @@
+{-
+    Declarative 32-bit `^attrs.packed.bit` AArch64 Data Processing (Immediate & Register)
+    instruction encoders (`impl:alu CodeBuffer`).
+-}
+use encode.CodeBuffer;
+use errors.Aarch64EncodeErr;
+use regs.{
+    CondCode,
+    ExtendKind,
+    Gpr64,
+    GprOrSp,
+    GprOrZr,
+    LogicalImm,
+    RegWidth,
+    Shift12,
+    ShiftType,
+}
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+
+-- ADD/ADDS/SUB/SUBS (immediate): sf|op|S|100010|sh|imm12|Rn|Rd
+^attrs.packed.bit
+struct AddSubImmWord {
+    rd: BitVec<5>,
+    rn: BitVec<5>,
+    imm12: BitVec<12>,
+    sh: BitVec<1>,
+    fixed: BitVec<6>,
+    s: BitVec<1>,
+    op: BitVec<1>,
+    sf: BitVec<1>,
+}
+
+-- AND/ORR/EOR/ANDS (immediate): sf|opc|100100|N|immr|imms|Rn|Rd
+^attrs.packed.bit
+struct LogicalImmWord {
+    rd: BitVec<5>,
+    rn: BitVec<5>,
+    imms: BitVec<6>,
+    immr: BitVec<6>,
+    n: BitVec<1>,
+    fixed: BitVec<6>,
+    opc: BitVec<2>,
+    sf: BitVec<1>,
+}
+
+-- MOVN/MOVZ/MOVK: sf|opc|100101|hw|imm16|Rd
+^attrs.packed.bit
+struct MoveWideWord {
+    rd: BitVec<5>,
+    imm16: BitVec<16>,
+    hw: BitVec<2>,
+    fixed: BitVec<6>,
+    opc: BitVec<2>,
+    sf: BitVec<1>,
+}
+
+-- SBFM/BFM/UBFM: sf|opc|100110|N|immr|imms|Rn|Rd
+^attrs.packed.bit
+struct BitfieldWord {
+    rd: BitVec<5>,
+    rn: BitVec<5>,
+    imms: BitVec<6>,
+    immr: BitVec<6>,
+    n: BitVec<1>,
+    fixed: BitVec<6>,
+    opc: BitVec<2>,
+    sf: BitVec<1>,
+}
+
+-- EXTR: sf|00|100111|N|0|Rm|imms|Rn|Rd
+^attrs.packed.bit
+struct ExtrWord {
+    rd: BitVec<5>,
+    rn: BitVec<5>,
+    imms: BitVec<6>,
+    rm: BitVec<5>,
+    o0: BitVec<1>,
+    n: BitVec<1>,
+    fixed: BitVec<8>,
+    sf: BitVec<1>,
+}
+
+-- ADD/ADDS/SUB/SUBS (shifted register): sf|op|S|01011|shift|0|Rm|imm6|Rn|Rd
+^attrs.packed.bit
+struct AddSubRegWord {
+    rd: BitVec<5>,
+    rn: BitVec<5>,
+    imm6: BitVec<6>,
+    rm: BitVec<5>,
+    z0: BitVec<1>,
+    shift: BitVec<2>,
+    fixed: BitVec<5>,
+    s: BitVec<1>,
+    op: BitVec<1>,
+    sf: BitVec<1>,
+}
+
+-- ADD/ADDS/SUB/SUBS (extended register): sf|op|S|01011|00|1|Rm|option|imm3|Rn|Rd
+^attrs.packed.bit
+struct AddSubExtWord {
+    rd: BitVec<5>,
+    rn: BitVec<5>,
+    imm3: BitVec<3>,
+    option: BitVec<3>,
+    rm: BitVec<5>,
+    fixed: BitVec<8>,
+    s: BitVec<1>,
+    op: BitVec<1>,
+    sf: BitVec<1>,
+}
+
+-- AND/BIC/ORR/ORN/EOR/EON/ANDS/BICS (shifted reg): sf|opc|01010|shift|N|Rm|imm6|Rn|Rd
+^attrs.packed.bit
+struct LogicalRegWord {
+    rd: BitVec<5>,
+    rn: BitVec<5>,
+    imm6: BitVec<6>,
+    rm: BitVec<5>,
+    n: BitVec<1>,
+    shift: BitVec<2>,
+    fixed: BitVec<5>,
+    opc: BitVec<2>,
+    sf: BitVec<1>,
+}
+
+-- CSEL/CSINC/CSINV/CSNEG: sf|op|0|11010100|Rm|cond|0|op2|Rn|Rd
+^attrs.packed.bit
+struct CondSelectWord {
+    rd: BitVec<5>,
+    rn: BitVec<5>,
+    op2: BitVec<1>,
+    z0: BitVec<1>,
+    cond: BitVec<4>,
+    rm: BitVec<5>,
+    fixed: BitVec<9>,
+    op: BitVec<1>,
+    sf: BitVec<1>,
+}
+
+-- MADD/MSUB/SMULH/UMULH: sf|00|11011|op31|Rm|o0|Ra|Rn|Rd
+^attrs.packed.bit
+struct DataProc3SrcWord {
+    rd: BitVec<5>,
+    rn: BitVec<5>,
+    ra: BitVec<5>,
+    o0: BitVec<1>,
+    rm: BitVec<5>,
+    op31: BitVec<3>,
+    fixed: BitVec<7>,
+    sf: BitVec<1>,
+}
+
+-- 2-source (UDIV/SDIV/LSLV/LSRV/ASRV/RORV/CRC32): sf|0|0|11010110|Rm|opcode|Rn|Rd
+^attrs.packed.bit
+struct DataProc2SrcWord {
+    rd: BitVec<5>,
+    rn: BitVec<5>,
+    opcode: BitVec<6>,
+    rm: BitVec<5>,
+    fixed: BitVec<10>,
+    sf: BitVec<1>,
+}
+
+-- 1-source (RBIT/REV16/REV32/REV/CLZ/CLS): sf|1|0|11010110|00000|opcode|Rn|Rd
+^attrs.packed.bit
+struct DataProc1SrcWord {
+    rd: BitVec<5>,
+    rn: BitVec<5>,
+    opcode: BitVec<6>,
+    opcode2: BitVec<5>,
+    fixed: BitVec<10>,
+    sf: BitVec<1>,
+}
+
+pub pure fn encode_add_sub_imm(
+    width: RegWidth,
+    is_sub: bool,
+    set_flags: bool,
+    rd: BitVec<5>,
+    rn: BitVec<5>,
+    imm12: u16,
+    sh: Shift12,
+) -> !Aarch64EncodeErr u32 {
+    return error Aarch64EncodeErr.InvalidImmediate while imm12 > 4095u16;
+    let w = AddSubImmWord {
+        rd: rd,
+        rn: rn,
+        imm12: imm12'bitvec[0..12],
+        sh: sh.sh(),
+        fixed: 0b100010,
+        s: (if set_flags { 1u8 } else { 0u8 })'bitvec[0..1],
+        op: (if is_sub { 1u8 } else { 0u8 })'bitvec[0..1],
+        sf: width.sf(),
+    }
+    w'bitvec.as(u32)
+}
+
+pub pure fn encode_logical_imm(
+    width: RegWidth,
+    opc: BitVec<2>,
+    rd: BitVec<5>,
+    rn: GprOrZr,
+    imm: LogicalImm,
+) -> !Aarch64EncodeErr u32 {
+    return error Aarch64EncodeErr.InvalidImmediate while width.is_64() != imm.width_is_64();
+    let w = LogicalImmWord {
+        rd: rd,
+        rn: rn.enc5(),
+        imms: imm.imms(),
+        immr: imm.immr(),
+        n: imm.n(),
+        fixed: 0b100100,
+        opc: opc,
+        sf: width.sf(),
+    }
+    w'bitvec.as(u32)
+}
+
+pub pure fn encode_move_wide(
+    width: RegWidth,
+    opc: BitVec<2>,
+    rd: GprOrZr,
+    imm16: u16,
+    hw: u8,
+) -> u32 {
+    let hw_clamped = if width.is_64() { hw % 4u8 } else { hw % 2u8 }
+    let w = MoveWideWord {
+        rd: rd.enc5(),
+        imm16: imm16'bitvec,
+        hw: hw_clamped'bitvec[0..2],
+        fixed: 0b100101,
+        opc: opc,
+        sf: width.sf(),
+    }
+    w'bitvec.as(u32)
+}
+
+pub pure fn encode_bitfield(
+    width: RegWidth,
+    opc: BitVec<2>,
+    rd: GprOrZr,
+    rn: GprOrZr,
+    immr: u8,
+    imms: u8,
+) -> !Aarch64EncodeErr u32 {
+    let lim = if width.is_64() { 64u8 } else { 32u8 }
+    return error Aarch64EncodeErr.InvalidImmediate while immr >= lim or imms >= lim;
+    let w = BitfieldWord {
+        rd: rd.enc5(),
+        rn: rn.enc5(),
+        imms: imms'bitvec[0..6],
+        immr: immr'bitvec[0..6],
+        n: width.sf(),
+        fixed: 0b100110,
+        opc: opc,
+        sf: width.sf(),
+    }
+    w'bitvec.as(u32)
+}
+
+impl:alu CodeBuffer<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    -- ADD / SUB immediate (Rd and Rn are GprOrSp: sp valid, xzr NOT valid!)
+    pub fn try_add_imm(
+        *self,
+        width: RegWidth,
+        rd: GprOrSp,
+        rn: GprOrSp,
+        imm12: u16,
+        sh: Shift12,
+    ) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let word = encode_add_sub_imm(width, false, false, rd.enc5(), rn.enc5(), imm12, sh)!;
+        self.try_emit_word(word)!;
+    }
+
+    pub fn try_sub_imm(
+        *self,
+        width: RegWidth,
+        rd: GprOrSp,
+        rn: GprOrSp,
+        imm12: u16,
+        sh: Shift12,
+    ) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let word = encode_add_sub_imm(width, true, false, rd.enc5(), rn.enc5(), imm12, sh)!;
+        self.try_emit_word(word)!;
+    }
+
+    -- ADDS / SUBS immediate (Rd is GprOrZr so CMP = SUBS xzr, Rn, #imm; Rn is GprOrSp!)
+    pub fn try_adds_imm(
+        *self,
+        width: RegWidth,
+        rd: GprOrZr,
+        rn: GprOrSp,
+        imm12: u16,
+        sh: Shift12,
+    ) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let word = encode_add_sub_imm(width, false, true, rd.enc5(), rn.enc5(), imm12, sh)!;
+        self.try_emit_word(word)!;
+    }
+
+    pub fn try_subs_imm(
+        *self,
+        width: RegWidth,
+        rd: GprOrZr,
+        rn: GprOrSp,
+        imm12: u16,
+        sh: Shift12,
+    ) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let word = encode_add_sub_imm(width, true, true, rd.enc5(), rn.enc5(), imm12, sh)!;
+        self.try_emit_word(word)!;
+    }
+
+    pub fn try_cmp_imm(
+        *self,
+        width: RegWidth,
+        rn: GprOrSp,
+        imm12: u16,
+        .sh: Shift12 = Shift12.lsl0,
+    ) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_subs_imm(width, GprOrZr.xzr, rn, imm12, sh)
+    }
+
+    -- MOV SP <-> GPR: `ADD Rd, Rn, #0`
+    pub fn try_mov_sp(*self, rd: GprOrSp, rn: GprOrSp) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_add_imm(RegWidth.w64, rd, rn, 0u16, Shift12.lsl0)
+    }
+
+    -- Logical immediate (AND/ORR/EOR have Rd: GprOrSp; ANDS/TST have Rd: GprOrZr)
+    pub fn try_and_imm(*self, width: RegWidth, rd: GprOrSp, rn: GprOrZr, imm: LogicalImm) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let word = encode_logical_imm(width, 0b00, rd.enc5(), rn, imm)!;
+        self.try_emit_word(word)!;
+    }
+
+    pub fn try_orr_imm(*self, width: RegWidth, rd: GprOrSp, rn: GprOrZr, imm: LogicalImm) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let word = encode_logical_imm(width, 0b01, rd.enc5(), rn, imm)!;
+        self.try_emit_word(word)!;
+    }
+
+    pub fn try_eor_imm(*self, width: RegWidth, rd: GprOrSp, rn: GprOrZr, imm: LogicalImm) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let word = encode_logical_imm(width, 0b10, rd.enc5(), rn, imm)!;
+        self.try_emit_word(word)!;
+    }
+
+    pub fn try_ands_imm(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr, imm: LogicalImm) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let word = encode_logical_imm(width, 0b11, rd.enc5(), rn, imm)!;
+        self.try_emit_word(word)!;
+    }
+
+    pub fn try_tst_imm(*self, width: RegWidth, rn: GprOrZr, imm: LogicalImm) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_ands_imm(width, GprOrZr.xzr, rn, imm)
+    }
+
+    -- Move wide immediates
+    pub fn try_movn(*self, width: RegWidth, rd: GprOrZr, imm16: u16, hw: u8) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_word(encode_move_wide(width, 0b00, rd, imm16, hw))
+    }
+
+    pub fn try_movz(*self, width: RegWidth, rd: GprOrZr, imm16: u16, hw: u8) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_word(encode_move_wide(width, 0b10, rd, imm16, hw))
+    }
+
+    pub fn try_movk(*self, width: RegWidth, rd: GprOrZr, imm16: u16, hw: u8) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_word(encode_move_wide(width, 0b11, rd, imm16, hw))
+    }
+
+    -- Bitfield / immediate shifts / sign- and zero-extensions / EXTR / ROR
+    pub fn try_sbfm(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr, immr: u8, imms: u8) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let word = encode_bitfield(width, 0b00, rd, rn, immr, imms)!;
+        self.try_emit_word(word)!;
+    }
+
+    pub fn try_ubfm(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr, immr: u8, imms: u8) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let word = encode_bitfield(width, 0b10, rd, rn, immr, imms)!;
+        self.try_emit_word(word)!;
+    }
+
+    pub fn try_lsl_imm(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr, shift: u8) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let bits = if width.is_64() { 64u8 } else { 32u8 }
+        let sh = shift % bits;
+        if sh == 0u8 {
+            self.try_mov_reg(width, rd, rn)!;
+            return;
+        }
+        self.try_ubfm(width, rd, rn, bits - sh, bits - 1u8 - sh)
+    }
+
+    pub fn try_lsr_imm(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr, shift: u8) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let bits = if width.is_64() { 64u8 } else { 32u8 }
+        let sh = shift % bits;
+        self.try_ubfm(width, rd, rn, sh, bits - 1u8)
+    }
+
+    pub fn try_asr_imm(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr, shift: u8) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let bits = if width.is_64() { 64u8 } else { 32u8 }
+        let sh = shift % bits;
+        self.try_sbfm(width, rd, rn, sh, bits - 1u8)
+    }
+
+    pub fn try_ubfx(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr, lsb: u8, bit_width: u8) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        return error Aarch64EncodeErr.InvalidImmediate while bit_width == 0u8;
+        self.try_ubfm(width, rd, rn, lsb, lsb + bit_width - 1u8)
+    }
+
+    pub fn try_sbfx(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr, lsb: u8, bit_width: u8) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        return error Aarch64EncodeErr.InvalidImmediate while bit_width == 0u8;
+        self.try_sbfm(width, rd, rn, lsb, lsb + bit_width - 1u8)
+    }
+
+    pub fn try_sxtw(*self, rd: GprOrZr, rn: GprOrZr) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_sbfm(RegWidth.w64, rd, rn, 0u8, 31u8)
+    }
+
+    pub fn try_uxtb(*self, rd: GprOrZr, rn: GprOrZr) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_ubfm(RegWidth.w32, rd, rn, 0u8, 7u8)
+    }
+
+    pub fn try_uxth(*self, rd: GprOrZr, rn: GprOrZr) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_ubfm(RegWidth.w32, rd, rn, 0u8, 15u8)
+    }
+
+    pub fn try_extr(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr, rm: GprOrZr, lsb: u8) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let lim = if width.is_64() { 64u8 } else { 32u8 }
+        return error Aarch64EncodeErr.InvalidImmediate while lsb >= lim;
+        let w = ExtrWord {
+            rd: rd.enc5(),
+            rn: rn.enc5(),
+            imms: lsb'bitvec[0..6],
+            rm: rm.enc5(),
+            o0: 0,
+            n: width.sf(),
+            fixed: 0b00100111,
+            sf: width.sf(),
+        }
+        self.try_emit_word(w'bitvec.as(u32))!;
+    }
+
+    pub fn try_ror_imm(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr, shift: u8) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_extr(width, rd, rn, rn, shift)
+    }
+
+    -- Shifted-register ADD/ADDS/SUB/SUBS
+    pub fn try_add_reg(
+        *self,
+        width: RegWidth,
+        rd: GprOrZr,
+        rn: GprOrZr,
+        rm: GprOrZr,
+        .shift: ShiftType = ShiftType.lsl,
+        .amount: u8 = 0u8,
+    ) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let w = AddSubRegWord {
+            rd: rd.enc5(),
+            rn: rn.enc5(),
+            imm6: amount'bitvec[0..6],
+            rm: rm.enc5(),
+            z0: 0,
+            shift: shift.enc2(),
+            fixed: 0b01011,
+            s: 0,
+            op: 0,
+            sf: width.sf(),
+        }
+        self.try_emit_word(w'bitvec.as(u32))
+    }
+
+    pub fn try_adds_reg(
+        *self,
+        width: RegWidth,
+        rd: GprOrZr,
+        rn: GprOrZr,
+        rm: GprOrZr,
+        .shift: ShiftType = ShiftType.lsl,
+        .amount: u8 = 0u8,
+    ) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let w = AddSubRegWord {
+            rd: rd.enc5(),
+            rn: rn.enc5(),
+            imm6: amount'bitvec[0..6],
+            rm: rm.enc5(),
+            z0: 0,
+            shift: shift.enc2(),
+            fixed: 0b01011,
+            s: 1,
+            op: 0,
+            sf: width.sf(),
+        }
+        self.try_emit_word(w'bitvec.as(u32))
+    }
+
+    pub fn try_sub_reg(
+        *self,
+        width: RegWidth,
+        rd: GprOrZr,
+        rn: GprOrZr,
+        rm: GprOrZr,
+        .shift: ShiftType = ShiftType.lsl,
+        .amount: u8 = 0u8,
+    ) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let w = AddSubRegWord {
+            rd: rd.enc5(),
+            rn: rn.enc5(),
+            imm6: amount'bitvec[0..6],
+            rm: rm.enc5(),
+            z0: 0,
+            shift: shift.enc2(),
+            fixed: 0b01011,
+            s: 0,
+            op: 1,
+            sf: width.sf(),
+        }
+        self.try_emit_word(w'bitvec.as(u32))
+    }
+
+    pub fn try_subs_reg(
+        *self,
+        width: RegWidth,
+        rd: GprOrZr,
+        rn: GprOrZr,
+        rm: GprOrZr,
+        .shift: ShiftType = ShiftType.lsl,
+        .amount: u8 = 0u8,
+    ) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let w = AddSubRegWord {
+            rd: rd.enc5(),
+            rn: rn.enc5(),
+            imm6: amount'bitvec[0..6],
+            rm: rm.enc5(),
+            z0: 0,
+            shift: shift.enc2(),
+            fixed: 0b01011,
+            s: 1,
+            op: 1,
+            sf: width.sf(),
+        }
+        self.try_emit_word(w'bitvec.as(u32))
+    }
+
+    pub fn try_cmp_reg(*self, width: RegWidth, rn: GprOrZr, rm: GprOrZr) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_subs_reg(width, GprOrZr.xzr, rn, rm)
+    }
+
+    pub fn try_neg_reg(*self, width: RegWidth, rd: GprOrZr, rm: GprOrZr) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_sub_reg(width, rd, GprOrZr.xzr, rm)
+    }
+
+    -- Extended-register ADD/SUB (supports `sp` in Rd/Rn)
+    pub fn try_add_ext_reg(
+        *self,
+        width: RegWidth,
+        rd: GprOrSp,
+        rn: GprOrSp,
+        rm: GprOrZr,
+        ext: ExtendKind,
+        amount: u8,
+    ) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        return error Aarch64EncodeErr.InvalidImmediate while amount > 4u8;
+        let w = AddSubExtWord {
+            rd: rd.enc5(),
+            rn: rn.enc5(),
+            imm3: amount'bitvec[0..3],
+            option: ext.enc3(),
+            rm: rm.enc5(),
+            fixed: 0b01011001,
+            s: 0,
+            op: 0,
+            sf: width.sf(),
+        }
+        self.try_emit_word(w'bitvec.as(u32))!;
+    }
+
+    pub fn try_sub_ext_reg(
+        *self,
+        width: RegWidth,
+        rd: GprOrSp,
+        rn: GprOrSp,
+        rm: GprOrZr,
+        ext: ExtendKind,
+        amount: u8,
+    ) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        return error Aarch64EncodeErr.InvalidImmediate while amount > 4u8;
+        let w = AddSubExtWord {
+            rd: rd.enc5(),
+            rn: rn.enc5(),
+            imm3: amount'bitvec[0..3],
+            option: ext.enc3(),
+            rm: rm.enc5(),
+            fixed: 0b01011001,
+            s: 0,
+            op: 1,
+            sf: width.sf(),
+        }
+        self.try_emit_word(w'bitvec.as(u32))!;
+    }
+
+    -- Logical shifted-register ops
+    fn try_emit_logical_reg(
+        *self,
+        width: RegWidth,
+        opc: BitVec<2>,
+        invert_m: bool,
+        rd: GprOrZr,
+        rn: GprOrZr,
+        rm: GprOrZr,
+        shift: ShiftType,
+        amount: u8,
+    ) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let w = LogicalRegWord {
+            rd: rd.enc5(),
+            rn: rn.enc5(),
+            imm6: amount'bitvec[0..6],
+            rm: rm.enc5(),
+            n: (if invert_m { 1u8 } else { 0u8 })'bitvec[0..1],
+            shift: shift.enc2(),
+            fixed: 0b01010,
+            opc: opc,
+            sf: width.sf(),
+        }
+        self.try_emit_word(w'bitvec.as(u32))
+    }
+
+    pub fn try_and_reg(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr, rm: GprOrZr, .shift: ShiftType = ShiftType.lsl, .amount: u8 = 0u8) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_logical_reg(width, 0b00, false, rd, rn, rm, shift, amount)
+    }
+
+    pub fn try_bic_reg(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr, rm: GprOrZr, .shift: ShiftType = ShiftType.lsl, .amount: u8 = 0u8) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_logical_reg(width, 0b00, true, rd, rn, rm, shift, amount)
+    }
+
+    pub fn try_orr_reg(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr, rm: GprOrZr, .shift: ShiftType = ShiftType.lsl, .amount: u8 = 0u8) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_logical_reg(width, 0b01, false, rd, rn, rm, shift, amount)
+    }
+
+    pub fn try_orn_reg(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr, rm: GprOrZr, .shift: ShiftType = ShiftType.lsl, .amount: u8 = 0u8) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_logical_reg(width, 0b01, true, rd, rn, rm, shift, amount)
+    }
+
+    pub fn try_eor_reg(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr, rm: GprOrZr, .shift: ShiftType = ShiftType.lsl, .amount: u8 = 0u8) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_logical_reg(width, 0b10, false, rd, rn, rm, shift, amount)
+    }
+
+    pub fn try_ands_reg(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr, rm: GprOrZr, .shift: ShiftType = ShiftType.lsl, .amount: u8 = 0u8) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_logical_reg(width, 0b11, false, rd, rn, rm, shift, amount)
+    }
+
+    pub fn try_tst_reg(*self, width: RegWidth, rn: GprOrZr, rm: GprOrZr) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_ands_reg(width, GprOrZr.xzr, rn, rm)
+    }
+
+    pub fn try_mov_reg(*self, width: RegWidth, rd: GprOrZr, rm: GprOrZr) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_orr_reg(width, rd, GprOrZr.xzr, rm)
+    }
+
+    pub fn try_mvn_reg(*self, width: RegWidth, rd: GprOrZr, rm: GprOrZr) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_orn_reg(width, rd, GprOrZr.xzr, rm)
+    }
+
+    -- Conditional select family (CSEL / CSINC / CSINV / CSNEG / CSET)
+    pub fn try_csel(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr, rm: GprOrZr, cond: CondCode) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let w = CondSelectWord {
+            rd: rd.enc5(),
+            rn: rn.enc5(),
+            op2: 0,
+            z0: 0,
+            cond: cond.enc4(),
+            rm: rm.enc5(),
+            fixed: 0b011010100,
+            op: 0,
+            sf: width.sf(),
+        }
+        self.try_emit_word(w'bitvec.as(u32))
+    }
+
+    pub fn try_csinc(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr, rm: GprOrZr, cond: CondCode) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let w = CondSelectWord {
+            rd: rd.enc5(),
+            rn: rn.enc5(),
+            op2: 1,
+            z0: 0,
+            cond: cond.enc4(),
+            rm: rm.enc5(),
+            fixed: 0b011010100,
+            op: 0,
+            sf: width.sf(),
+        }
+        self.try_emit_word(w'bitvec.as(u32))
+    }
+
+    pub fn try_csinv(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr, rm: GprOrZr, cond: CondCode) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let w = CondSelectWord {
+            rd: rd.enc5(),
+            rn: rn.enc5(),
+            op2: 0,
+            z0: 0,
+            cond: cond.enc4(),
+            rm: rm.enc5(),
+            fixed: 0b011010100,
+            op: 1,
+            sf: width.sf(),
+        }
+        self.try_emit_word(w'bitvec.as(u32))
+    }
+
+    pub fn try_csneg(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr, rm: GprOrZr, cond: CondCode) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let w = CondSelectWord {
+            rd: rd.enc5(),
+            rn: rn.enc5(),
+            op2: 1,
+            z0: 0,
+            cond: cond.enc4(),
+            rm: rm.enc5(),
+            fixed: 0b011010100,
+            op: 1,
+            sf: width.sf(),
+        }
+        self.try_emit_word(w'bitvec.as(u32))
+    }
+
+    pub fn try_cset(*self, width: RegWidth, rd: GprOrZr, cond: CondCode) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_csinc(width, rd, GprOrZr.xzr, GprOrZr.xzr, cond.invert())
+    }
+
+    -- Multiply / MADD / MSUB / SMULH / UMULH
+    pub fn try_madd(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr, rm: GprOrZr, ra: GprOrZr) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let w = DataProc3SrcWord {
+            rd: rd.enc5(),
+            rn: rn.enc5(),
+            ra: ra.enc5(),
+            o0: 0,
+            rm: rm.enc5(),
+            op31: 0b000,
+            fixed: 0b0011011,
+            sf: width.sf(),
+        }
+        self.try_emit_word(w'bitvec.as(u32))
+    }
+
+    pub fn try_msub(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr, rm: GprOrZr, ra: GprOrZr) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let w = DataProc3SrcWord {
+            rd: rd.enc5(),
+            rn: rn.enc5(),
+            ra: ra.enc5(),
+            o0: 1,
+            rm: rm.enc5(),
+            op31: 0b000,
+            fixed: 0b0011011,
+            sf: width.sf(),
+        }
+        self.try_emit_word(w'bitvec.as(u32))
+    }
+
+    pub fn try_mul(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr, rm: GprOrZr) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_madd(width, rd, rn, rm, GprOrZr.xzr)
+    }
+
+    pub fn try_smulh(*self, rd: GprOrZr, rn: GprOrZr, rm: GprOrZr) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let w = DataProc3SrcWord {
+            rd: rd.enc5(),
+            rn: rn.enc5(),
+            ra: 0b11111,
+            o0: 0,
+            rm: rm.enc5(),
+            op31: 0b010,
+            fixed: 0b0011011,
+            sf: 1,
+        }
+        self.try_emit_word(w'bitvec.as(u32))
+    }
+
+    pub fn try_umulh(*self, rd: GprOrZr, rn: GprOrZr, rm: GprOrZr) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let w = DataProc3SrcWord {
+            rd: rd.enc5(),
+            rn: rn.enc5(),
+            ra: 0b11111,
+            o0: 0,
+            rm: rm.enc5(),
+            op31: 0b110,
+            fixed: 0b0011011,
+            sf: 1,
+        }
+        self.try_emit_word(w'bitvec.as(u32))
+    }
+
+    -- Divide & Variable Shifts (UDIV/SDIV/LSLV/LSRV/ASRV/RORV)
+    fn try_emit_dp2(*self, width: RegWidth, opcode: BitVec<6>, rd: GprOrZr, rn: GprOrZr, rm: GprOrZr) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let w = DataProc2SrcWord {
+            rd: rd.enc5(),
+            rn: rn.enc5(),
+            opcode: opcode,
+            rm: rm.enc5(),
+            fixed: 0b0011010110,
+            sf: width.sf(),
+        }
+        self.try_emit_word(w'bitvec.as(u32))
+    }
+
+    pub fn try_udiv(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr, rm: GprOrZr) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_dp2(width, 0b000010, rd, rn, rm)
+    }
+
+    pub fn try_sdiv(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr, rm: GprOrZr) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_dp2(width, 0b000011, rd, rn, rm)
+    }
+
+    pub fn try_lslv(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr, rm: GprOrZr) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_dp2(width, 0b001000, rd, rn, rm)
+    }
+
+    pub fn try_lsrv(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr, rm: GprOrZr) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_dp2(width, 0b001001, rd, rn, rm)
+    }
+
+    pub fn try_asrv(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr, rm: GprOrZr) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_dp2(width, 0b001010, rd, rn, rm)
+    }
+
+    pub fn try_rorv(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr, rm: GprOrZr) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_dp2(width, 0b001011, rd, rn, rm)
+    }
+
+    -- CRC32 / CRC32C (ARMv8 CRC extension)
+    pub fn try_crc32(*self, rd: GprOrZr, rn: GprOrZr, rm: GprOrZr, sz_bits: u8, castagnoli: bool) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let (width, sz_code): Tuple<RegWidth, u8> = sz_bits match {
+            8u8 => (RegWidth.w32, 0u8),
+            16u8 => (RegWidth.w32, 1u8),
+            32u8 => (RegWidth.w32, 2u8),
+            64u8 => (RegWidth.w64, 3u8),
+            _ => return error Aarch64EncodeErr.InvalidImmediate,
+        }
+        let op_u8 = builtin.math.bit_or(0x10u8, builtin.math.bit_or(if castagnoli { 4u8 } else { 0u8 }, sz_code));
+        self.try_emit_dp2(width, op_u8'bitvec[0..6], rd, rn, rm)!;
+    }
+
+    -- 1-source bit ops (RBIT / REV16 / REV32 / REV / CLZ / CLS)
+    fn try_emit_dp1(*self, width: RegWidth, opcode: BitVec<6>, rd: GprOrZr, rn: GprOrZr) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let w = DataProc1SrcWord {
+            rd: rd.enc5(),
+            rn: rn.enc5(),
+            opcode: opcode,
+            opcode2: 0b00000,
+            fixed: 0b1011010110,
+            sf: width.sf(),
+        }
+        self.try_emit_word(w'bitvec.as(u32))
+    }
+
+    pub fn try_rbit(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_dp1(width, 0b000000, rd, rn)
+    }
+
+    pub fn try_rev16(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_dp1(width, 0b000001, rd, rn)
+    }
+
+    pub fn try_rev32(*self, rd: GprOrZr, rn: GprOrZr) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_dp1(RegWidth.w64, 0b000010, rd, rn)
+    }
+
+    pub fn try_rev(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let op: BitVec<6> = if width.is_64() { 0b000011 } else { 0b000010 }
+        self.try_emit_dp1(width, op, rd, rn)
+    }
+
+    pub fn try_clz(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_dp1(width, 0b000100, rd, rn)
+    }
+
+    pub fn try_cls(*self, width: RegWidth, rd: GprOrZr, rn: GprOrZr) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_dp1(width, 0b000101, rd, rn)
+    }
+
+    -- Convenience: apply an arbitrary 64-bit constant bit-op (uses LogicalImm when legal,
+    -- otherwise materializes into `scratch` via `movz`/`movn`+`movk`).
+    pub fn try_and_const64(*self, rd: Gpr64, rn: Gpr64, imm: u64, .scratch: Gpr64 = Gpr64.x16) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        if LogicalImm.try_encode(imm, true) is limm? do {
+            self.try_and_imm(RegWidth.w64, rd.as_sp(), rn.as_zr(), limm)!;
+        } else {
+            self.try_mov_imm64(scratch, imm)!;
+            self.try_and_reg(RegWidth.w64, rd.as_zr(), rn.as_zr(), scratch.as_zr())!;
+        }
+    }
+
+    pub fn try_orr_const64(*self, rd: Gpr64, rn: Gpr64, imm: u64, .scratch: Gpr64 = Gpr64.x16) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        if LogicalImm.try_encode(imm, true) is limm? do {
+            self.try_orr_imm(RegWidth.w64, rd.as_sp(), rn.as_zr(), limm)!;
+        } else {
+            self.try_mov_imm64(scratch, imm)!;
+            self.try_orr_reg(RegWidth.w64, rd.as_zr(), rn.as_zr(), scratch.as_zr())!;
+        }
+    }
+
+    pub fn try_eor_const64(*self, rd: Gpr64, rn: Gpr64, imm: u64, .scratch: Gpr64 = Gpr64.x16) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        if LogicalImm.try_encode(imm, true) is limm? do {
+            self.try_eor_imm(RegWidth.w64, rd.as_sp(), rn.as_zr(), limm)!;
+        } else {
+            self.try_mov_imm64(scratch, imm)!;
+            self.try_eor_reg(RegWidth.w64, rd.as_zr(), rn.as_zr(), scratch.as_zr())!;
+        }
+    }
+}

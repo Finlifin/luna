@@ -1,0 +1,95 @@
+{-
+    `luna_target_aarch64` — explicit public API re-exports (no wildcard `pub use`).
+-}
+pub use abi.{
+    ARM64_GP_ALLOCATABLE_MASK,
+    ARM64_GP_CALLER_SAVED_MASK,
+    ARM64_GP_CALLEE_SAVED_MASK,
+    ARM64_VEC_ALLOCATABLE_MASK,
+    ARM64_VEC_CALLER_SAVED_MASK,
+    ARM64_VEC_CALLEE_SAVED_MASK,
+    AbiRegSpec,
+    CallingConv,
+    OsdcContextLayout,
+}
+pub use emit_mach.{
+    EmitMachConfig,
+    EmitMachOutput,
+    emit_mach_func_aarch64,
+    try_emit_mach_func_aarch64,
+}
+pub use encode.{CodeBuffer, CodeBufferDisplay, ResolvedCode}
+pub use encode_mem.PairAddrMode;
+pub use errors.{Aarch64CodegenErr, Aarch64EncodeErr}
+pub use fixup.{
+    BranchKind,
+    CodeOffset,
+    CodeReloc,
+    FixupKind,
+    FixupTable,
+    FixupTableDisplay,
+    LabelEntry,
+    LabelFixup,
+    LabelId,
+    MachSymId,
+    RelocKind,
+}
+pub use isa.{
+    AtomicOrder,
+    AtomicSize,
+    BarrierDomain,
+    EncodedInst,
+    IsaFeatureMask,
+    LseAtomicOp,
+    PrefetchOp,
+}
+pub use isel.{
+    Aarch64MachOp,
+    IselConfig,
+    aarch64_opcode_mnemonic,
+    lower_flow_to_mach_aarch64,
+    mark_immediate_remats,
+    try_lower_flow_to_mach_aarch64,
+}
+pub use regs.{
+    CondCode,
+    EvenRegPair,
+    ExtendKind,
+    FloatWidth,
+    Gpr64,
+    GprOrSp,
+    GprOrZr,
+    LogicalImm,
+    MemScale,
+    RegWidth,
+    Shift12,
+    ShiftType,
+    Vec128,
+    VecElemSize,
+    try_encode_bitmask_imm,
+}
+pub use schedule.{
+    aarch64_macro_fuse_hook,
+    aarch64_macro_fuse_kind,
+    aarch64_post_ra_desc,
+    aarch64_pre_ra_latency,
+}
+pub use tpde.{
+    TPDE_FLAG_IS_CONST_INT,
+    TPDE_FLAG_IS_STACK_ADDR,
+    TPDE_FLAG_IS_VEC_HOME,
+    TPDE_FLAG_LOCAL_ONLY,
+    TPDE_FLAG_LOOP_FIXED,
+    TPDE_FLAG_TRIVIALLY_RECOMP,
+    TpdeConfig,
+    TpdeOutput,
+    TpdePartSlot,
+    TpdeSlotId,
+    TpdeValueSlot,
+    compile_flow_tpde_aarch64,
+    compute_canonical_section_digest,
+    try_compile_flow_tpde_aarch64,
+}
+pub use tpde_control.FLOW_INTRINSIC_AARCH64_MAGIC;
+
+use tests;

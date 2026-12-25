@@ -1,0 +1,123 @@
+{-
+    `luna_target_aarch64.schedule` — AArch64 microarchitectural latency,
+    execution-pipe, and macro-fusion scheduling models wired directly to
+    `luna_mach_ir.sched` (`MicroArchProfile.{generic_aarch64, neoverse_n1,
+    neoverse_v2, apple_m1}`, `ARM64_PIPE_*`, and `arm64_macro_fuse_predicate`).
+-}
+use isel.Aarch64MachOp;
+use luna_mach_ir.{
+    ARM64_PIPE_BRANCH,
+    ARM64_PIPE_FP_SIMD,
+    ARM64_PIPE_INT,
+    ARM64_PIPE_INT_MUL,
+    ARM64_PIPE_LOAD,
+    ARM64_PIPE_STORE,
+    Arm64MacroFuseKind,
+    MicroArchProfile,
+    SchedInstDesc,
+    arm64_macro_fuse_predicate,
+}
+use std.prelude.*;
+
+pub fn aarch64_pre_ra_latency(key: u16) -> u16 = aarch64_post_ra_desc(key).latency.as(u16);
+
+pub fn aarch64_post_ra_desc(raw_op: u16) -> SchedInstDesc {
+    let op? = Aarch64MachOp.from_code(raw_op) else { return SchedInstDesc.arm64_alu(); }
+    op match {
+        -- Integer multiply / MADD / MSUB / high-mul (3-4 cycles on Neoverse/Apple M1)
+        .mul_rr64 or .madd_rrr64 or .msub_rrr64 => SchedInstDesc {
+            latency: 3u8,
+            uops: 1u8,
+            port_mask: ARM64_PIPE_INT_MUL,
+        },
+        .smulh_rr64 or .umulh_rr64 => SchedInstDesc {
+            latency: 4u8,
+            uops: 1u8,
+            port_mask: ARM64_PIPE_INT_MUL,
+        },
+        -- Integer division & remainder (12-16 cycles on Neoverse V2 / Apple M1)
+        .sdiv_rr64 or .udiv_rr64 => SchedInstDesc {
+            latency: 12u8,
+            uops: 1u8,
+            port_mask: ARM64_PIPE_INT_MUL,
+        },
+        .srem_rr64 or .urem_rr64 => SchedInstDesc {
+            latency: 15u8,
+            uops: 2u8,
+            port_mask: ARM64_PIPE_INT_MUL,
+        },
+        -- Loads (4 cycles L1 hit on ARM64; 5 cycles for 128-bit Q loads)
+        .ldr_m64 or .ldr_m32 or .ldrh_m16 or .ldrb_m8 or .ldr_slot64 => SchedInstDesc {
+            latency: 4u8,
+            uops: 1u8,
+            port_mask: ARM64_PIPE_LOAD,
+        },
+        .ldr_q => SchedInstDesc {
+            latency: 5u8,
+            uops: 1u8,
+            port_mask: ARM64_PIPE_LOAD,
+        },
+        -- Stores (1 cycle issue latency on store pipes)
+        .str_m64 or .str_m32 or .strh_m16 or .strb_m8 or .str_slot64 or .str_q => SchedInstDesc {
+            latency: 1u8,
+            uops: 1u8,
+            port_mask: ARM64_PIPE_STORE,
+        },
+        -- Atomics & memory barriers
+        .atomic_load or .atomic_store or .atomic_rmw or .atomic_cas or .dmb_ish => SchedInstDesc {
+            latency: 8u8,
+            uops: 2u8,
+            port_mask: ARM64_PIPE_LOAD,
+        },
+        -- Scalar FP & 128-bit NEON SIMD
+        .float_bin or .float_un or .scalar_conv or .float_cmp => SchedInstDesc {
+            latency: 3u8,
+            uops: 1u8,
+            port_mask: ARM64_PIPE_FP_SIMD,
+        },
+        .fmov_vv128 or .neon_bin or .neon_un or .neon_splat => SchedInstDesc {
+            latency: 2u8,
+            uops: 1u8,
+            port_mask: ARM64_PIPE_FP_SIMD,
+        },
+        .neon_extract or .neon_reduce or .popcnt_r64 => SchedInstDesc {
+            latency: 4u8,
+            uops: 2u8,
+            port_mask: ARM64_PIPE_FP_SIMD,
+        },
+        -- Branches & Calls
+        .b or .b_cond or .cbz or .cbnz or .b_sym or .ret => SchedInstDesc {
+            latency: 1u8,
+            uops: 1u8,
+            port_mask: ARM64_PIPE_BRANCH,
+        },
+        .bl_sym or .blr => SchedInstDesc {
+            latency: 4u8,
+            uops: 2u8,
+            port_mask: ARM64_PIPE_BRANCH,
+        },
+        -- Address generation & 1-cycle ALU
+        .adrp_add_sym => SchedInstDesc {
+            latency: 2u8,
+            uops: 2u8,
+            port_mask: ARM64_PIPE_INT,
+        },
+        _ => SchedInstDesc.arm64_alu(),
+    }
+}
+
+pub pure fn aarch64_macro_fuse_kind(first_op: u16, second_op: u16) -> Arm64MacroFuseKind {
+    let f? = Aarch64MachOp.from_code(first_op) else { return Arm64MacroFuseKind.none; }
+    let s? = Aarch64MachOp.from_code(second_op) else { return Arm64MacroFuseKind.none; }
+    when {
+        (f matches .cmp_rr64 or .cmp_ri12 or .tst_rr64 or .adds_checked or .subs_checked)
+            and (s matches .b_cond or .cset_cc or .csel_cc) => Arm64MacroFuseKind.cmp_bcond,
+        (f matches .adrp_add_sym) and (s matches .ldr_m64 or .ldr_m32 or .ldrh_m16 or .ldrb_m8) =>
+            Arm64MacroFuseKind.adrp_add_ldr,
+        (f matches .mov_imm64) and (s matches .mov_imm64) => Arm64MacroFuseKind.movz_movk,
+        else => Arm64MacroFuseKind.none,
+    }
+}
+
+pub fn aarch64_macro_fuse_hook(profile: MicroArchProfile, first_op: u16, second_op: u16) -> bool =
+    arm64_macro_fuse_predicate(profile, first_op, second_op, aarch64_macro_fuse_kind);

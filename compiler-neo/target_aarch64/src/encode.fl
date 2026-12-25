@@ -1,0 +1,438 @@
+{-
+    `CodeBuffer`: Allocator-parametric, zero-TableGen declarative 32-bit
+    BitVec AArch64 + NEON + LSE machine-code encoder with label management,
+    automatic branch relaxation (`TBZ`/`TBNZ` ±32 KiB, `B.cond`/`CBZ`/`CBNZ` ±1 MiB),
+    and ELF64 `R_AARCH64_*` relocation recording.
+-}
+use builtin.fmt.{ByteWriter, Display}
+use errors.Aarch64EncodeErr;
+use fixup.{
+    BranchKind,
+    CodeOffset,
+    CodeReloc,
+    FixupKind,
+    FixupTable,
+    FixupTableDisplay,
+    LabelFixup,
+    LabelId,
+    MachSymId,
+    RelocKind,
+}
+use isa.EncodedInst;
+use luna_base.deliver_domain_alloc;
+use regs.{Gpr64, GprOrSp, GprOrZr, RegWidth, Shift12}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+
+{- Allocator-parametric AArch64 machine-code emitter owning 4B-aligned instruction words + fixups. -}
+pub struct CodeBuffer
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    bytes: Vec<u8, .A = A, .allocator = allocator>,
+    fixups: FixupTable<.A = A, .allocator = allocator>,
+
+    impl use encode_alu.alu;
+    impl use encode_mem.mem;
+    impl use encode_branch.branch;
+    impl use encode_simd.simd;
+    impl use encode_atomic.atomics;
+    impl use relax.relaxation;
+}
+
+impl CodeBuffer<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub spec fn buffer(*self) -> MemoryView = self.bytes.buffer();
+
+    pub spec fn fixups_labels_view(*self) -> MemoryView = self.fixups.labels_view();
+
+    pub spec fn label_storage_view(*self) -> MemoryView = self.fixups.labels_storage_view();
+
+    pub spec fn fixups_fixups_view(*self) -> MemoryView = self.fixups.fixups_view();
+
+    pub spec fn fixups_relocs_view(*self) -> MemoryView = self.fixups.relocs_view();
+
+    pub spec fn fixups_all_view(*self) -> MemoryView {
+        union_view(self.fixups_labels_view(), self.fixups_fixups_view(), self.fixups_relocs_view())
+    }
+
+    pub spec fn emit_outcomes(*self, allocator: *A) -> MemoryEffect =
+        modify(self, A.as(Allocator).alloc_state_view(allocator))
+            and read(.heap)
+            and write(.heap)
+            and kill(self.buffer(), .heap)
+            and system();
+
+    pub spec fn emit_fixup_outcomes(*self, allocator: *A) -> MemoryEffect =
+        self.emit_outcomes(allocator) and kill(self.fixups_all_view());
+
+    pub fn new() -> Self {
+        Self {
+            bytes: Vec<u8, .A = A, .allocator = alloc>.new(),
+            fixups: FixupTable<.A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    pub fn try_with_capacity(cap: usize) -> !AllocErr Self {
+        let bytes = Vec<u8, .A = A, .allocator = alloc>.try_with_capacity(cap)!;
+        Self { bytes: bytes, fixups: FixupTable<.A = A, .allocator = alloc>.new() }
+    }
+
+    pub fn with_capacity(cap: usize) -> !DecideAllocErr(alloc) Self {
+        deliver_alloc<alloc>(Self.try_with_capacity(cap))
+    }
+
+    pub fn clear(*self)
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(
+                    union_view(
+                        self.bytes.sub_view(0usize, self.bytes.length()),
+                        self.fixups.entries_view(),
+                    ),
+                    .heap,
+                )
+                and system(),
+    {
+        self.bytes.clear();
+        self.fixups.clear();
+    }
+
+    pub fn len(*self) -> usize = self.bytes.len();
+
+    pub fn is_empty(*self) -> bool = self.bytes.is_empty();
+
+    fn raw_bytes_in_progress(*self) -> &self.buffer() Slice<u8> = self.bytes.as_slice();
+
+    pub fn relocs(*self) -> &self.fixups_relocs_view() Slice<CodeReloc> = self.fixups.relocs_slice();
+
+    pub fn fixup_table(*self) -> &self.fixups *FixupTable<.A = A, .allocator = alloc> = self.fixups;
+
+    pub fn cur_offset(*self) -> !Aarch64EncodeErr CodeOffset {
+        let off? = CodeOffset.from_usize(self.bytes.len()) else {
+            return error Aarch64EncodeErr.CodeBufferOverflow;
+        }
+        off
+    }
+
+    pub fn cur_offset_u32(*self) -> !Aarch64EncodeErr u32 {
+        let off = self.cur_offset()!;
+        off.raw_u32()
+    }
+
+    pub fn try_emit_word(*self, word: u32) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let b = EncodedInst.from_u32(word).to_le_bytes();
+        self.bytes.try_reserve(4usize)!;
+        self.bytes.try_push(b[0usize].*)!;
+        self.bytes.try_push(b[1usize].*)!;
+        self.bytes.try_push(b[2usize].*)!;
+        self.bytes.try_push(b[3usize].*)!;
+    }
+
+    pub fn try_emit_inst(*self, inst: EncodedInst) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_word(inst.word)
+    }
+
+    pub fn try_emit_raw_bytes(*self, data: Slice<u8>) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.bytes.try_extend_from_slice(data)
+    }
+
+    pub fn read_word_at(*self, byte_off: usize) -> !Aarch64EncodeErr u32 {
+        return error Aarch64EncodeErr.PatchOffsetOutOfBounds
+            while byte_off + 4usize > self.bytes.len();
+        let b0 = self.bytes.get(byte_off).unwrap().as(u32);
+        let b1 = self.bytes.get(byte_off + 1usize).unwrap().as(u32);
+        let b2 = self.bytes.get(byte_off + 2usize).unwrap().as(u32);
+        let b3 = self.bytes.get(byte_off + 3usize).unwrap().as(u32);
+        builtin.math.bit_or(
+            builtin.math.bit_or(b0, b1.wrapping_shl(8u32)),
+            builtin.math.bit_or(b2.wrapping_shl(16u32), b3.wrapping_shl(24u32)),
+        )
+    }
+
+    pub fn write_word_at(*self, byte_off: usize, word: u32) -> !Aarch64EncodeErr void
+    where
+        outcomes modify(self, .heap) and kill(self.buffer(), .heap) and system(),
+    {
+        return error Aarch64EncodeErr.PatchOffsetOutOfBounds
+            while byte_off + 4usize > self.bytes.len();
+        let b = EncodedInst.from_u32(word).to_le_bytes();
+        self.bytes.set(byte_off, b[0usize].*);
+        self.bytes.set(byte_off + 1usize, b[1usize].*);
+        self.bytes.set(byte_off + 2usize, b[2usize].*);
+        self.bytes.set(byte_off + 3usize, b[3usize].*);
+    }
+
+    pub fn try_align_to(*self, align_bytes: usize) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        return while align_bytes <= 4usize;
+        let rem = self.bytes.len() % align_bytes;
+        return while rem == 0usize;
+        let pad = align_bytes - rem;
+        let words = pad / 4usize;
+        for _ in 0usize..words {
+            self.try_emit_word(0xD503_201Fu32)!; -- NOP
+        }
+    }
+
+    -- Label & Relocation Management
+    pub fn try_alloc_label(*self) -> ![AllocErr, Aarch64EncodeErr] LabelId
+    where
+        outcomes self.emit_fixup_outcomes(alloc),
+    {
+        self.fixups.try_alloc_label()
+    }
+
+    pub fn alloc_label(*self) -> !DecideAllocErr(alloc) !Aarch64EncodeErr LabelId
+    where
+        outcomes self.emit_fixup_outcomes(alloc),
+    {
+        deliver_domain_alloc<alloc>(Aarch64EncodeErr, self.try_alloc_label())
+    }
+
+    pub fn bind_label(*self, label: LabelId) -> !Aarch64EncodeErr void
+    where
+        outcomes modify(self, .heap) and kill(self.fixups_labels_view(), .heap) and system(),
+    {
+        let off = self.cur_offset()!;
+        self.fixups.bind_label(label, off)
+    }
+
+    pub fn try_add_reloc(
+        *self,
+        offset: u32,
+        symbol: ?MachSymId,
+        addend: i32,
+        kind: RelocKind,
+    ) -> !AllocErr void
+    where
+        outcomes self.emit_fixup_outcomes(alloc),
+    {
+        self.fixups.try_add_reloc(
+            CodeReloc {
+                offset: offset,
+                symbol: symbol,
+                addend: addend,
+                kind: kind,
+                _pad0: 0u16,
+            },
+        )
+    }
+
+    -- Strict 16-byte SP alignment helper: statically guards every frame bump against misalignment.
+    -- Automatically decomposes bumps > 4095B into shifted `lsl12` + `lsl0` or scratch-register adds.
+    pub fn try_sub_sp_imm(*self, bytes: u32) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        return while bytes == 0u32;
+        return error Aarch64EncodeErr.UnalignedStackBump while (bytes % 16u32) != 0u32;
+        if bytes <= 4095u32 {
+            self.try_sub_imm(RegWidth.w64, GprOrSp.sp, GprOrSp.sp, bytes.as(u16), Shift12.lsl0)!;
+            return;
+        }
+        let hi = bytes / 4096u32;
+        let lo = bytes % 4096u32;
+        if hi <= 4095u32 {
+            self.try_sub_imm(RegWidth.w64, GprOrSp.sp, GprOrSp.sp, hi.as(u16), Shift12.lsl12)!;
+            if lo > 0u32 {
+                self.try_sub_imm(RegWidth.w64, GprOrSp.sp, GprOrSp.sp, lo.as(u16), Shift12.lsl0)!;
+            }
+            return;
+        }
+        self.try_mov_imm64(Gpr64.x16, bytes.as(u64))!;
+        self.try_sub_ext_reg(RegWidth.w64, GprOrSp.sp, GprOrSp.sp, GprOrZr.x16, .uxtx, 0u8)!;
+    }
+
+    pub fn try_add_sp_imm(*self, bytes: u32) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        return while bytes == 0u32;
+        return error Aarch64EncodeErr.UnalignedStackBump while (bytes % 16u32) != 0u32;
+        if bytes <= 4095u32 {
+            self.try_add_imm(RegWidth.w64, GprOrSp.sp, GprOrSp.sp, bytes.as(u16), Shift12.lsl0)!;
+            return;
+        }
+        let hi = bytes / 4096u32;
+        let lo = bytes % 4096u32;
+        if hi <= 4095u32 {
+            self.try_add_imm(RegWidth.w64, GprOrSp.sp, GprOrSp.sp, hi.as(u16), Shift12.lsl12)!;
+            if lo > 0u32 {
+                self.try_add_imm(RegWidth.w64, GprOrSp.sp, GprOrSp.sp, lo.as(u16), Shift12.lsl0)!;
+            }
+            return;
+        }
+        self.try_mov_imm64(Gpr64.x16, bytes.as(u64))!;
+        self.try_add_ext_reg(RegWidth.w64, GprOrSp.sp, GprOrSp.sp, GprOrZr.x16, .uxtx, 0u8)!;
+    }
+
+    -- Optimal 1..4-instruction 64-bit constant materialization (`movz`/`movn` + `movk`).
+    pub fn try_mov_imm64(*self, rd: Gpr64, val: u64) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let h0 = val'bitvec[0..16].as(u16);
+        let h1 = val'bitvec[16..32].as(u16);
+        let h2 = val'bitvec[32..48].as(u16);
+        let h3 = val'bitvec[48..64].as(u16);
+        var zero_cnt = 0u8;
+        var ffff_cnt = 0u8;
+        if h0 == 0u16 { zero_cnt += 1u8; }
+        if h1 == 0u16 { zero_cnt += 1u8; }
+        if h2 == 0u16 { zero_cnt += 1u8; }
+        if h3 == 0u16 { zero_cnt += 1u8; }
+        if h0 == 0xFFFFu16 { ffff_cnt += 1u8; }
+        if h1 == 0xFFFFu16 { ffff_cnt += 1u8; }
+        if h2 == 0xFFFFu16 { ffff_cnt += 1u8; }
+        if h3 == 0xFFFFu16 { ffff_cnt += 1u8; }
+
+        if zero_cnt == 4u8 {
+            self.try_movz(RegWidth.w64, rd.as_zr(), 0u16, 0u8)!;
+            return;
+        }
+        if ffff_cnt == 4u8 {
+            self.try_movn(RegWidth.w64, rd.as_zr(), 0u16, 0u8)!;
+            return;
+        }
+        let chunks = [h0, h1, h2, h3];
+        if ffff_cnt > zero_cnt {
+            var first = true;
+            for i in 0usize..4usize {
+                let c = chunks[i].*;
+                continue while c == 0xFFFFu16;
+                if first {
+                    let inv = builtin.math.bit_xor(c, 0xFFFFu16);
+                    self.try_movn(RegWidth.w64, rd.as_zr(), inv, i.as(u8))!;
+                    first = false;
+                } else {
+                    self.try_movk(RegWidth.w64, rd.as_zr(), c, i.as(u8))!;
+                }
+            }
+        } else {
+            var first = true;
+            for i in 0usize..4usize {
+                let c = chunks[i].*;
+                continue while c == 0u16;
+                if first {
+                    self.try_movz(RegWidth.w64, rd.as_zr(), c, i.as(u8))!;
+                    first = false;
+                } else {
+                    self.try_movk(RegWidth.w64, rd.as_zr(), c, i.as(u8))!;
+                }
+            }
+        }
+    }
+
+    pub fn try_mov_imm32(*self, rd: Gpr64, val: u32) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let lo = val'bitvec[0..16].as(u16);
+        let hi = val'bitvec[16..32].as(u16);
+        if hi == 0u16 {
+            self.try_movz(RegWidth.w32, rd.as_zr(), lo, 0u8)!;
+        } else if lo == 0u16 {
+            self.try_movz(RegWidth.w32, rd.as_zr(), hi, 1u8)!;
+        } else if hi == 0xFFFFu16 {
+            self.try_movn(RegWidth.w32, rd.as_zr(), builtin.math.bit_xor(lo, 0xFFFFu16), 0u8)!;
+        } else {
+            self.try_movz(RegWidth.w32, rd.as_zr(), lo, 0u8)!;
+            self.try_movk(RegWidth.w32, rd.as_zr(), hi, 1u8)!;
+        }
+    }
+
+    -- Seal buffer: relax out-of-range conditional/test branches, resolve all label fixups,
+    -- and move finalized bytes + ELF64 relocations into `ResolvedCode`.
+    pub fn try_finish(self) -> ![AllocErr, Aarch64EncodeErr] ResolvedCode<.A = A, .allocator = alloc> {
+        var buf = self;
+        buf.try_relax_and_resolve_fixups()!;
+        let reloc_slice = buf.fixups.relocs_slice();
+        var relocs = Vec<CodeReloc, .A = A, .allocator = alloc>.try_with_capacity(reloc_slice.len())!;
+        relocs.try_extend_from_slice(reloc_slice)!;
+        ResolvedCode<.A = A, .allocator = alloc> { bytes: buf.bytes, relocs: relocs }
+    }
+
+    pub fn finish(self) -> !DecideAllocErr(alloc) !Aarch64EncodeErr ResolvedCode<.A = A, .allocator = alloc> {
+        deliver_domain_alloc<alloc>(Aarch64EncodeErr, self.try_finish())
+    }
+
+    pub fn display(*self) -> &self CodeBufferDisplay<A, alloc> = CodeBufferDisplay<A, alloc> { buf: self };
+}
+
+{- Sealed, relocation-resolved AArch64 machine code bytes ready for `.flprod` packaging or execution. -}
+pub struct ResolvedCode
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    bytes: Vec<u8, .A = A, .allocator = allocator>,
+    relocs: Vec<CodeReloc, .A = A, .allocator = allocator>,
+}
+
+impl ResolvedCode<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub spec fn bytes_view(*self) -> MemoryView = self.bytes.buffer();
+
+    pub spec fn relocs_view(*self) -> MemoryView = self.relocs.buffer();
+
+    pub fn len(*self) -> usize = self.bytes.len();
+
+    pub fn is_empty(*self) -> bool = self.bytes.is_empty();
+
+    pub fn as_bytes(*self) -> &self.bytes_view() Slice<u8> = self.bytes.as_slice();
+
+    pub fn relocs(*self) -> &self.relocs_view() Slice<CodeReloc> = self.relocs.as_slice();
+
+    pub fn into_bytes(self) -> Vec<u8, .A = A, .allocator = alloc> = self.bytes;
+}
+
+pub struct CodeBufferDisplay
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    buf: *CodeBuffer<.A = A, .allocator = alloc>,
+}
+
+impl Display for CodeBufferDisplay<A, alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
+        let b = self.buf.*;
+        output.write_str("(aarch64-code (bytes ")!;
+        b.len().fmt(output)!;
+        output.write_str(") (relocs ")!;
+        b.relocs().len().fmt(output)!;
+        output.write_str("))")
+    }
+}

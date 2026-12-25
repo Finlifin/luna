@@ -1,0 +1,197 @@
+{-
+    AArch64 ISA feature masks, 32-bit fixed-width instruction word representation,
+    barrier/prefetch/system-register enums, and ARMv8.1 LSE atomic operation selectors.
+-}
+use builtin.fmt.{ByteWriter, Debug}
+use std.prelude.*;
+
+{- Fixed 32-bit little-endian AArch64 instruction word. -}
+pub struct EncodedInst {
+    pub word: u32,
+}
+
+derive Clone, Copy, Eq, Debug for EncodedInst;
+
+impl EncodedInst {
+    pub pure fn from_u32(w: u32) -> Self = Self { word: w };
+
+    pub pure fn from_bits(bits: BitVec<32>) -> Self = Self { word: bits.as(u32) };
+
+    pub pure fn to_le_bytes(self) -> Array<u8, 4usize> {
+        let bv = self.word'bitvec;
+        [bv[0..8].as(u8), bv[8..16].as(u8), bv[16..24].as(u8), bv[24..32].as(u8)]
+    }
+}
+
+{- AArch64 CPU feature gates (bit-packed for `.flprod` header compatibility). -}
+pub struct IsaFeatureMask {
+    pub neon: bool = true,
+    pub lse: bool = false,
+    pub crc32: bool = false,
+    pub dotprod: bool = false,
+    pub crypto_aes: bool = false,
+    pub crypto_pmull: bool = false,
+    pub rcpc: bool = false,
+    pub sve: bool = false,
+}
+
+derive Clone, Copy, Eq, Debug for IsaFeatureMask;
+
+impl IsaFeatureMask {
+    pub pure fn baseline_aarch64() -> Self {
+        Self {
+            neon: true,
+            lse: false,
+            crc32: false,
+            dotprod: false,
+            crypto_aes: false,
+            crypto_pmull: false,
+            rcpc: false,
+            sve: false,
+        }
+    }
+
+    -- ARMv8.2-A server/Apple profile (Neoverse N1 / Apple M1): NEON + LSE + CRC32 + DotProd + RCPC.
+    pub pure fn armv8_2_lse() -> Self {
+        Self {
+            neon: true,
+            lse: true,
+            crc32: true,
+            dotprod: true,
+            crypto_aes: true,
+            crypto_pmull: true,
+            rcpc: true,
+            sve: false,
+        }
+    }
+
+    pub pure fn to_u64(self) -> u64 {
+        var bits = 0u64;
+        if self.neon { bits = builtin.math.bit_or(bits, 1u64); }
+        if self.lse { bits = builtin.math.bit_or(bits, 2u64); }
+        if self.crc32 { bits = builtin.math.bit_or(bits, 4u64); }
+        if self.dotprod { bits = builtin.math.bit_or(bits, 8u64); }
+        if self.crypto_aes { bits = builtin.math.bit_or(bits, 16u64); }
+        if self.crypto_pmull { bits = builtin.math.bit_or(bits, 32u64); }
+        if self.rcpc { bits = builtin.math.bit_or(bits, 64u64); }
+        if self.sve { bits = builtin.math.bit_or(bits, 128u64); }
+        bits
+    }
+}
+
+{- Memory barrier option CRm encoding for `DMB` / `DSB`. -}
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum BarrierDomain {
+    oshld = 1,
+    oshst = 2,
+    osh = 3,
+    nshld = 5,
+    nshst = 6,
+    nsh = 7,
+    ishld = 9,
+    ishst = 10,
+    ish = 11,
+    ld = 13,
+    st = 14,
+    sy = 15,
+}
+
+derive Clone, Copy, Eq, Debug for BarrierDomain;
+
+impl BarrierDomain {
+    pub pure fn crm4(self) -> BitVec<4> = self'bitvec[0..4];
+}
+
+{- `PRFM` prefetch operation encoding (`Rt` field). -}
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum PrefetchOp {
+    pldl1keep = 0,
+    pldl1strm = 1,
+    pldl2keep = 2,
+    pldl2strm = 3,
+    pldl3keep = 4,
+    pldl3strm = 5,
+    pstl1keep = 16,
+    pstl1strm = 17,
+}
+
+derive Clone, Copy, Eq, Debug for PrefetchOp;
+
+impl PrefetchOp {
+    pub pure fn enc5(self) -> BitVec<5> = self'bitvec[0..5];
+}
+
+{- Architectural atomic ordering mapping directly to ARM64 Acquire/Release bits. -}
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum AtomicOrder {
+    relaxed = 0,
+    acquire = 1,
+    release = 2,
+    acq_rel = 3,
+    seq_cst = 4,
+}
+
+derive Clone, Copy, Eq, Debug for AtomicOrder;
+
+impl AtomicOrder {
+    pub pure fn has_acquire(self) -> bool = self matches .acquire or .acq_rel or .seq_cst;
+
+    pub pure fn has_release(self) -> bool = self matches .release or .acq_rel or .seq_cst;
+
+    pub pure fn acq_bit(self) -> BitVec<1> = (if self.has_acquire() { 1u8 } else { 0u8 })'bitvec[0..1];
+
+    pub pure fn rel_bit(self) -> BitVec<1> = (if self.has_release() { 1u8 } else { 0u8 })'bitvec[0..1];
+}
+
+{- ARMv8.1 LSE atomic RMW width (`size[31:30]`). -}
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum AtomicSize {
+    b8 = 0,
+    h16 = 1,
+    w32 = 2,
+    x64 = 3,
+}
+
+derive Clone, Copy, Eq, Debug for AtomicSize;
+
+impl AtomicSize {
+    pub pure fn enc2(self) -> BitVec<2> = self'bitvec[0..2];
+
+    pub pure fn from_bytes(bytes: u32) -> Self {
+        bytes match {
+            1u32 => .b8,
+            2u32 => .h16,
+            4u32 => .w32,
+            _ => .x64,
+        }
+    }
+}
+
+{- ARMv8.1 LSE `LD<op>` opcode field `opc[14:12]`. -}
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum LseAtomicOp {
+    ldadd = 0,
+    ldclr = 1,
+    ldeor = 2,
+    ldset = 3,
+    ldsmax = 4,
+    ldsmin = 5,
+    ldumax = 6,
+    ldumin = 7,
+}
+
+derive Clone, Copy, Eq, Debug for LseAtomicOp;
+
+impl LseAtomicOp {
+    pub pure fn enc3(self) -> BitVec<3> = self'bitvec[0..3];
+}

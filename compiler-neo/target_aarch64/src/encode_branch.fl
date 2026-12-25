@@ -1,0 +1,416 @@
+{-
+    Declarative 32-bit `^attrs.packed.bit` AArch64 Branch, Exception, Barrier,
+    Cache Maintenance, Timer, and PC-Relative Symbol Relocation encoders (`impl:branch CodeBuffer`).
+-}
+use encode.CodeBuffer;
+use errors.Aarch64EncodeErr;
+use fixup.{BranchKind, FixupKind, LabelFixup, LabelId, MachSymId, RelocKind}
+use isa.BarrierDomain;
+use regs.{CondCode, Gpr64, GprOrSp, GprOrZr, RegWidth, Shift12}
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+
+-- B / BL: op[31]|00101[30:26]|imm26[25:0]
+^attrs.packed.bit
+struct BranchImm26Word {
+    imm26: BitVec<26>,
+    fixed: BitVec<5>,
+    op: BitVec<1>,
+}
+
+-- B.cond: 01010100[31:24]|imm19[23:5]|0[4]|cond[3:0]
+^attrs.packed.bit
+struct BranchCondWord {
+    cond: BitVec<4>,
+    z0: BitVec<1>,
+    imm19: BitVec<19>,
+    fixed: BitVec<8>,
+}
+
+-- CBZ / CBNZ: sf[31]|011010[30:25]|op[24]|imm19[23:5]|Rt[4:0]
+^attrs.packed.bit
+struct CompareBranchWord {
+    rt: BitVec<5>,
+    imm19: BitVec<19>,
+    op: BitVec<1>,
+    fixed: BitVec<6>,
+    sf: BitVec<1>,
+}
+
+-- TBZ / TBNZ: b5[31]|011011[30:25]|op[24]|b40[23:19]|imm14[18:5]|Rt[4:0]
+^attrs.packed.bit
+struct TestBranchWord {
+    rt: BitVec<5>,
+    imm14: BitVec<14>,
+    b40: BitVec<5>,
+    op: BitVec<1>,
+    fixed: BitVec<6>,
+    b5: BitVec<1>,
+}
+
+-- ADR / ADRP: op[31]|immlo[30:29]|10000[28:24]|immhi[23:5]|Rd[4:0]
+^attrs.packed.bit
+struct AdrWord {
+    rd: BitVec<5>,
+    immhi: BitVec<19>,
+    fixed: BitVec<5>,
+    immlo: BitVec<2>,
+    op: BitVec<1>,
+}
+
+pub pure fn encode_b_word(is_link: bool, byte_off: i32) -> u32 {
+    let w = BranchImm26Word {
+        imm26: (byte_off / 4i32)'bitvec[0..26],
+        fixed: 0b00101,
+        op: (if is_link { 1u8 } else { 0u8 })'bitvec[0..1],
+    }
+    w'bitvec.as(u32)
+}
+
+pub pure fn encode_b_cond_word(cond: CondCode, byte_off: i32) -> u32 {
+    let w = BranchCondWord {
+        cond: cond.enc4(),
+        z0: 0,
+        imm19: (byte_off / 4i32)'bitvec[0..19],
+        fixed: 0b01010100,
+    }
+    w'bitvec.as(u32)
+}
+
+pub pure fn encode_cbz_word(width: RegWidth, is_nz: bool, rt: GprOrZr, byte_off: i32) -> u32 {
+    let w = CompareBranchWord {
+        rt: rt.enc5(),
+        imm19: (byte_off / 4i32)'bitvec[0..19],
+        op: (if is_nz { 1u8 } else { 0u8 })'bitvec[0..1],
+        fixed: 0b011010,
+        sf: width.sf(),
+    }
+    w'bitvec.as(u32)
+}
+
+pub pure fn encode_tbz_word(is_nz: bool, bit: u8, rt: GprOrZr, byte_off: i32) -> u32 {
+    let b = bit % 64u8;
+    let w = TestBranchWord {
+        rt: rt.enc5(),
+        imm14: (byte_off / 4i32)'bitvec[0..14],
+        b40: b'bitvec[0..5],
+        op: (if is_nz { 1u8 } else { 0u8 })'bitvec[0..1],
+        fixed: 0b011011,
+        b5: b'bitvec[5..6],
+    }
+    w'bitvec.as(u32)
+}
+
+pub pure fn encode_adr_word(is_page: bool, rd: GprOrZr, imm21: i32) -> u32 {
+    let bv = imm21'bitvec[0..21];
+    let w = AdrWord {
+        rd: rd.enc5(),
+        immhi: bv[2..21],
+        fixed: 0b10000,
+        immlo: bv[0..2],
+        op: (if is_page { 1u8 } else { 0u8 })'bitvec[0..1],
+    }
+    w'bitvec.as(u32)
+}
+
+impl:branch CodeBuffer<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    -- Direct PC-relative branches to labels (auto-relaxed during `finish()`)
+    pub fn try_b_label(*self, label: LabelId) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_fixup_outcomes(alloc),
+    {
+        let off = self.cur_offset_u32()!;
+        self.try_emit_word(encode_b_word(false, 0i32))!;
+        self.fixups.try_add_fixup(
+            LabelFixup { label: label, inst_off: off, kind: FixupKind.imm26, branch: BranchKind.b },
+        )!;
+    }
+
+    pub fn try_bl_label(*self, label: LabelId) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_fixup_outcomes(alloc),
+    {
+        let off = self.cur_offset_u32()!;
+        self.try_emit_word(encode_b_word(true, 0i32))!;
+        self.fixups.try_add_fixup(
+            LabelFixup { label: label, inst_off: off, kind: FixupKind.imm26, branch: BranchKind.bl },
+        )!;
+    }
+
+    pub fn try_b_cond_label(*self, cond: CondCode, label: LabelId) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_fixup_outcomes(alloc),
+    {
+        let off = self.cur_offset_u32()!;
+        self.try_emit_word(encode_b_cond_word(cond, 0i32))!;
+        self.fixups.try_add_fixup(
+            LabelFixup {
+                label: label,
+                inst_off: off,
+                kind: FixupKind.imm19,
+                branch: BranchKind.b_cond(cond),
+            },
+        )!;
+    }
+
+    pub fn try_cbz_label(*self, width: RegWidth, rt: GprOrZr, label: LabelId) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_fixup_outcomes(alloc),
+    {
+        let off = self.cur_offset_u32()!;
+        self.try_emit_word(encode_cbz_word(width, false, rt, 0i32))!;
+        self.fixups.try_add_fixup(
+            LabelFixup {
+                label: label,
+                inst_off: off,
+                kind: FixupKind.imm19,
+                branch: BranchKind.cbz { width: width, rt: rt },
+            },
+        )!;
+    }
+
+    pub fn try_cbnz_label(*self, width: RegWidth, rt: GprOrZr, label: LabelId) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_fixup_outcomes(alloc),
+    {
+        let off = self.cur_offset_u32()!;
+        self.try_emit_word(encode_cbz_word(width, true, rt, 0i32))!;
+        self.fixups.try_add_fixup(
+            LabelFixup {
+                label: label,
+                inst_off: off,
+                kind: FixupKind.imm19,
+                branch: BranchKind.cbnz { width: width, rt: rt },
+            },
+        )!;
+    }
+
+    pub fn try_tbz_label(*self, rt: GprOrZr, bit: u8, label: LabelId) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_fixup_outcomes(alloc),
+    {
+        return error Aarch64EncodeErr.InvalidImmediate while bit >= 64u8;
+        let off = self.cur_offset_u32()!;
+        self.try_emit_word(encode_tbz_word(false, bit, rt, 0i32))!;
+        self.fixups.try_add_fixup(
+            LabelFixup {
+                label: label,
+                inst_off: off,
+                kind: FixupKind.imm14,
+                branch: BranchKind.tbz { bit: bit, rt: rt },
+            },
+        )!;
+    }
+
+    pub fn try_tbnz_label(*self, rt: GprOrZr, bit: u8, label: LabelId) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_fixup_outcomes(alloc),
+    {
+        return error Aarch64EncodeErr.InvalidImmediate while bit >= 64u8;
+        let off = self.cur_offset_u32()!;
+        self.try_emit_word(encode_tbz_word(true, bit, rt, 0i32))!;
+        self.fixups.try_add_fixup(
+            LabelFixup {
+                label: label,
+                inst_off: off,
+                kind: FixupKind.imm14,
+                branch: BranchKind.tbnz { bit: bit, rt: rt },
+            },
+        )!;
+    }
+
+    pub fn try_adr_label(*self, rd: Gpr64, label: LabelId) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_fixup_outcomes(alloc),
+    {
+        let off = self.cur_offset_u32()!;
+        self.try_emit_word(encode_adr_word(false, rd.as_zr(), 0i32))!;
+        self.fixups.try_add_fixup(
+            LabelFixup { label: label, inst_off: off, kind: FixupKind.adr21, branch: null },
+        )!;
+    }
+
+    -- Direct immediate branches (for small fixed-size local sequences like LL/SC retry loops)
+    pub fn try_b_imm(*self, byte_off: i32) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        return error Aarch64EncodeErr.BranchDisplacementOutOfRange
+            while not FixupKind.imm26.fits_byte_delta(byte_off.as(i64));
+        self.try_emit_word(encode_b_word(false, byte_off))!;
+    }
+
+    pub fn try_b_cond_imm(*self, cond: CondCode, byte_off: i32) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        return error Aarch64EncodeErr.BranchDisplacementOutOfRange
+            while not FixupKind.imm19.fits_byte_delta(byte_off.as(i64));
+        self.try_emit_word(encode_b_cond_word(cond, byte_off))!;
+    }
+
+    pub fn try_cbz_imm(*self, width: RegWidth, rt: GprOrZr, byte_off: i32) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        return error Aarch64EncodeErr.BranchDisplacementOutOfRange
+            while not FixupKind.imm19.fits_byte_delta(byte_off.as(i64));
+        self.try_emit_word(encode_cbz_word(width, false, rt, byte_off))!;
+    }
+
+    pub fn try_cbnz_imm(*self, width: RegWidth, rt: GprOrZr, byte_off: i32) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        return error Aarch64EncodeErr.BranchDisplacementOutOfRange
+            while not FixupKind.imm19.fits_byte_delta(byte_off.as(i64));
+        self.try_emit_word(encode_cbz_word(width, true, rt, byte_off))!;
+    }
+
+    -- Symbol-relocated external calls, tail jumps, and PC-relative `ADRP + ADD` address materialization
+    pub fn try_bl_sym(*self, sym: MachSymId) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_fixup_outcomes(alloc),
+    {
+        let off = self.cur_offset_u32()!;
+        self.try_emit_word(encode_b_word(true, 0i32))!;
+        self.try_add_reloc(off, sym, 0i32, RelocKind.call26)!;
+    }
+
+    pub fn try_b_sym(*self, sym: MachSymId) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_fixup_outcomes(alloc),
+    {
+        let off = self.cur_offset_u32()!;
+        self.try_emit_word(encode_b_word(false, 0i32))!;
+        self.try_add_reloc(off, sym, 0i32, RelocKind.jump26)!;
+    }
+
+    pub fn try_adrp_add_sym(*self, rd: Gpr64, sym: MachSymId, .addend: i32 = 0i32) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_fixup_outcomes(alloc),
+    {
+        let adrp_off = self.cur_offset_u32()!;
+        self.try_emit_word(encode_adr_word(true, rd.as_zr(), 0i32))!;
+        self.try_add_reloc(adrp_off, sym, addend, RelocKind.adr_prel_pg_hi21)!;
+        let add_off = self.cur_offset_u32()!;
+        self.try_add_imm(RegWidth.w64, rd.as_sp(), rd.as_sp(), 0u16, Shift12.lsl0)!;
+        self.try_add_reloc(add_off, sym, addend, RelocKind.add_abs_lo12_nc)!;
+    }
+
+    -- Indirect branches & return
+    pub fn try_br(*self, rn: Gpr64) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let w = builtin.math.bit_or(0xD61F_0000u32, rn.raw_u8().as(u32).wrapping_shl(5u32));
+        self.try_emit_word(w)
+    }
+
+    pub fn try_blr(*self, rn: Gpr64) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let w = builtin.math.bit_or(0xD63F_0000u32, rn.raw_u8().as(u32).wrapping_shl(5u32));
+        self.try_emit_word(w)
+    }
+
+    pub fn try_ret(*self, .rn: Gpr64 = Gpr64.x30) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let w = builtin.math.bit_or(0xD65F_0000u32, rn.raw_u8().as(u32).wrapping_shl(5u32));
+        self.try_emit_word(w)
+    }
+
+    -- Exception, Hint, Memory Barriers, System Registers, and Cache Maintenance
+    pub fn try_svc(*self, imm16: u16) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let w = builtin.math.bit_or(0xD400_0001u32, imm16.as(u32).wrapping_shl(5u32));
+        self.try_emit_word(w)
+    }
+
+    pub fn try_brk(*self, imm16: u16) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let w = builtin.math.bit_or(0xD420_0000u32, imm16.as(u32).wrapping_shl(5u32));
+        self.try_emit_word(w)
+    }
+
+    pub fn try_nop(*self) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_word(0xD503_201Fu32)
+    }
+
+    pub fn try_yield(*self) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_word(0xD503_203Fu32)
+    }
+
+    pub fn try_dmb(*self, domain: BarrierDomain) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let w = builtin.math.bit_or(0xD503_30BFu32, domain.crm4().as(u32).wrapping_shl(8u32));
+        self.try_emit_word(w)
+    }
+
+    pub fn try_dsb(*self, domain: BarrierDomain) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let w = builtin.math.bit_or(0xD503_309Fu32, domain.crm4().as(u32).wrapping_shl(8u32));
+        self.try_emit_word(w)
+    }
+
+    pub fn try_isb(*self) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_emit_word(0xD503_3FDFu32)
+    }
+
+    pub fn try_mrs_cntvct_el0(*self, rt: Gpr64) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let w = builtin.math.bit_or(0xD53B_E040u32, rt.raw_u8().as(u32));
+        self.try_emit_word(w)
+    }
+
+    pub fn try_mrs_ctr_el0(*self, rt: Gpr64) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let w = builtin.math.bit_or(0xD53B_0020u32, rt.raw_u8().as(u32));
+        self.try_emit_word(w)
+    }
+
+    pub fn try_dc_cvau(*self, rt: Gpr64) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let w = builtin.math.bit_or(0xD50B_7B20u32, rt.raw_u8().as(u32));
+        self.try_emit_word(w)
+    }
+
+    pub fn try_ic_ivau(*self, rt: Gpr64) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let w = builtin.math.bit_or(0xD50B_7520u32, rt.raw_u8().as(u32));
+        self.try_emit_word(w)
+    }
+}

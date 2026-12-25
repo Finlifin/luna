@@ -1,0 +1,24 @@
+{-
+    `luna_target_aarch64`: Pure-Flurry, zero-TableGen declarative 32-bit BitVec
+    AArch64 + NEON + LSE ISA encoder, Track-1 TPDE single-pass fused emitter
+    atop `luna_mach_ir.tpde_core`, Track-2 `max-opt` ISel (`FlowGraph -> SSA MachFunc`)
+    + post-RA machine emitter, microarchitectural scheduling models, and
+    AAPCS64 / Darwin AAPCS64 / FlurryFast / ColdCc / OSDC ABIs.
+-}
+pub const PACKAGE = {
+    namespace: "lang.flurry.compiler",
+    name: "luna_target_aarch64",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    description: "Pure-Flurry BitVec AArch64+NEON+LSE encoder, TPDE single-pass, max-opt ISel/emitter, and scheduling",
+    dependencies: {
+        std: { namespace: "lang.flurry" },
+        luna_base: { path: "../base" },
+        luna_body_ir: { path: "../body_ir" },
+        luna_iir: { path: "../iir" },
+        luna_pool: { path: "../pool" },
+        luna_pipeline: { path: "../pipeline" },
+        luna_flow_ir: { path: "../flow_ir" },
+        luna_mach_ir: { path: "../mach_ir" },
+    },
+}
