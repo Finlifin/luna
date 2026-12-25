@@ -3,8 +3,8 @@
     attached to `CodeBuffer` via `impl:alu`.
 -}
 use encode.CodeBuffer;
-use isa.{ModRmByte, fits_i8}
-use regs.Gpr64;
+use isa.{InstImm, LegacyInst, OpcodeBytes, fits_i8}
+use regs.{Gpr64, OpSize}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, deliver_alloc}
 use std.prelude.*;
 
@@ -147,10 +147,7 @@ where
                 and system(),
     {
         -- BT r/m64, r64 places the register index in ModRM.reg.
-        self.try_emit_rex_opt(1, index.hi1(), 0, word.hi1(), true)!;
-        self.try_emit_u8(0x0Fu8)!;
-        self.try_emit_u8(0xA3u8)!;
-        self.try_emit_u8(ModRmByte.reg_reg(index.low3(), word.low3()).to_u8())!;
+        self.try_emit_legacy_unchecked(LegacyInst.gpr_rm_r(OpSize.b64, OpcodeBytes.op2_0f(0xA3u8), word, index))
     }
 
     pub fn try_cmp_rr8(*self, lhs: Gpr64, rhs: Gpr64) -> !AllocErr void
@@ -162,10 +159,8 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        -- Either low byte can require a bare REX to select SPL..DIL.
-        let force = lhs.needs_rex_for_byte_reg() or rhs.needs_rex_for_byte_reg();
-        self.try_emit_rex_opt(0, rhs.hi1(), 0, lhs.hi1(), force)!;
-        self.try_emit_2(0x38u8, ModRmByte.reg_reg(rhs.low3(), lhs.low3()).to_u8())
+        -- `OpSize.b8` automatically enforces bare REX (0x40) whenever either operand is SPL..DIL.
+        self.try_emit_legacy_unchecked(LegacyInst.gpr_rm_r(OpSize.b8, OpcodeBytes.op1(0x38u8), lhs, rhs))
     }
 
     pub fn try_cmp_rr16(*self, lhs: Gpr64, rhs: Gpr64) -> !AllocErr void
@@ -177,8 +172,7 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        self.try_emit_u8(0x66u8)!;
-        self.try_alu_rr(false, 0x39u8, lhs, rhs)
+        self.try_emit_legacy_unchecked(LegacyInst.gpr_rm_r(OpSize.b16, OpcodeBytes.op1(0x39u8), lhs, rhs))
     }
 
     pub fn try_cmp_ri8(*self, lhs: Gpr64, imm: u8) -> !AllocErr void
@@ -190,8 +184,9 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        self.try_emit_rex_opt(0, 0, 0, lhs.hi1(), lhs.needs_rex_for_byte_reg())!;
-        self.try_emit_3(0x80u8, ModRmByte.reg_reg(7, lhs.low3()).to_u8(), imm)
+        self.try_emit_legacy_unchecked(
+            LegacyInst.gpr_rm_ext(OpSize.b8, OpcodeBytes.op1(0x80u8), 7, lhs, .imm = InstImm.imm8(imm)),
+        )
     }
 
     pub fn try_cmp_ri16(*self, lhs: Gpr64, imm: i16) -> !AllocErr void
@@ -203,15 +198,26 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        self.try_emit_u8(0x66u8)!;
-        self.try_emit_rex_opt(0, 0, 0, lhs.hi1(), false)!;
-        let modrm = ModRmByte.reg_reg(7, lhs.low3()).to_u8();
-        let lo = imm'bitvec[0..8].as(u8);
         if fits_i8(imm.as(i32)) {
-            self.try_emit_3(0x83u8, modrm, lo)!;
+            self.try_emit_legacy_unchecked(
+                LegacyInst.gpr_rm_ext(
+                    OpSize.b16,
+                    OpcodeBytes.op1(0x83u8),
+                    7,
+                    lhs,
+                    .imm = InstImm.imm8(imm'bitvec[0..8].as(u8)),
+                ),
+            )
         } else {
-            self.try_emit_3(0x81u8, modrm, lo)!;
-            self.try_emit_u8(imm'bitvec[8..16].as(u8))!;
+            self.try_emit_legacy_unchecked(
+                LegacyInst.gpr_rm_ext(
+                    OpSize.b16,
+                    OpcodeBytes.op1(0x81u8),
+                    7,
+                    lhs,
+                    .imm = InstImm.imm16(imm'bitvec.as(u16)),
+                ),
+            )
         }
     }
 
@@ -517,7 +523,7 @@ where
         self.try_unary_f7(false, 3, dst)
     }
 
-    pub fn try_shl_ri8(*self, dst: Gpr64, count: u8) -> !AllocErr void
+    pub fn try_shl_ri8(*self, dst: Gpr64, count: u6) -> !AllocErr void
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
@@ -526,10 +532,10 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        self.try_shift_ri8(true, 4, dst, count)
+        self.try_shift_ri8(OpSize.b64, 4, dst, count.as(u8))
     }
 
-    pub fn try_shr_ri8(*self, dst: Gpr64, count: u8) -> !AllocErr void
+    pub fn try_shr_ri8(*self, dst: Gpr64, count: u6) -> !AllocErr void
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
@@ -538,10 +544,10 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        self.try_shift_ri8(true, 5, dst, count)
+        self.try_shift_ri8(OpSize.b64, 5, dst, count.as(u8))
     }
 
-    pub fn try_shl_ri8_w32(*self, dst: Gpr64, count: u8) -> !AllocErr void
+    pub fn try_shl_ri8_w32(*self, dst: Gpr64, count: u5) -> !AllocErr void
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
@@ -550,10 +556,10 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        self.try_shift_ri8(false, 4, dst, count)
+        self.try_shift_ri8(OpSize.b32, 4, dst, count.as(u8))
     }
 
-    pub fn try_shr_ri8_w32(*self, dst: Gpr64, count: u8) -> !AllocErr void
+    pub fn try_shr_ri8_w32(*self, dst: Gpr64, count: u5) -> !AllocErr void
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
@@ -562,10 +568,10 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        self.try_shift_ri8(false, 5, dst, count)
+        self.try_shift_ri8(OpSize.b32, 5, dst, count.as(u8))
     }
 
-    pub fn try_sar_ri8(*self, dst: Gpr64, count: u8) -> !AllocErr void
+    pub fn try_sar_ri8(*self, dst: Gpr64, count: u6) -> !AllocErr void
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
@@ -574,10 +580,10 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        self.try_shift_ri8(true, 7, dst, count)
+        self.try_shift_ri8(OpSize.b64, 7, dst, count.as(u8))
     }
 
-    pub fn try_rol_ri8(*self, dst: Gpr64, count: u8) -> !AllocErr void
+    pub fn try_rol_ri8(*self, dst: Gpr64, count: u6) -> !AllocErr void
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
@@ -586,10 +592,10 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        self.try_shift_ri8(true, 0, dst, count)
+        self.try_shift_ri8(OpSize.b64, 0, dst, count.as(u8))
     }
 
-    pub fn try_ror_ri8(*self, dst: Gpr64, count: u8) -> !AllocErr void
+    pub fn try_ror_ri8(*self, dst: Gpr64, count: u6) -> !AllocErr void
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
@@ -598,7 +604,7 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        self.try_shift_ri8(true, 1, dst, count)
+        self.try_shift_ri8(OpSize.b64, 1, dst, count.as(u8))
     }
 
     pub fn try_shl_cl(*self, dst: Gpr64) -> !AllocErr void
@@ -661,7 +667,7 @@ where
         self.try_shift_cl(true, 1, dst)
     }
 
-    pub fn rol_ri8(*self, dst: Gpr64, count: u8) -> !DecideAllocErr(alloc) void
+    pub fn rol_ri8(*self, dst: Gpr64, count: u6) -> !DecideAllocErr(alloc) void
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
@@ -673,7 +679,7 @@ where
         deliver_alloc<alloc>(self.try_rol_ri8(dst, count))
     }
 
-    pub fn ror_ri8(*self, dst: Gpr64, count: u8) -> !DecideAllocErr(alloc) void
+    pub fn ror_ri8(*self, dst: Gpr64, count: u6) -> !DecideAllocErr(alloc) void
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
@@ -914,10 +920,8 @@ where
     }
 
     fn try_unary_f7(*self, is64: bool, ext: BitVec<3>, reg: Gpr64) -> !AllocErr void {
-        let w: BitVec<1> = if is64 { 1 } else { 0 }
-        self.try_emit_rex_opt(w, 0, 0, reg.hi1(), false)!;
-        self.try_emit_u8(0xF7u8)!;
-        self.try_emit_u8(ModRmByte.reg_reg(ext, reg.low3()).to_u8())!;
+        let size = if is64 { OpSize.b64 } else { OpSize.b32 }
+        self.try_emit_legacy_unchecked(LegacyInst.gpr_rm_ext(size, OpcodeBytes.op1(0xF7u8), ext, reg))
     }
 
     pub fn not_r64(*self, reg: Gpr64) -> !DecideAllocErr(alloc) void
@@ -977,10 +981,7 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        self.try_emit_rex_opt(1, dst.hi1(), 0, src.hi1(), true)!;
-        self.try_emit_u8(0x0Fu8)!;
-        self.try_emit_u8(0xAFu8)!;
-        self.try_emit_u8(ModRmByte.reg_reg(dst.low3(), src.low3()).to_u8())!;
+        self.try_emit_legacy_unchecked(LegacyInst.gpr_rm_r(OpSize.b64, OpcodeBytes.op2_0f(0xAFu8), src, dst))
     }
 
     pub fn imul_rr64(*self, dst: Gpr64, src: Gpr64) -> !DecideAllocErr(alloc) void
@@ -1004,10 +1005,7 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        self.try_emit_rex_opt(0, dst.hi1(), 0, src.hi1(), false)!;
-        self.try_emit_u8(0x0Fu8)!;
-        self.try_emit_u8(0xAFu8)!;
-        self.try_emit_u8(ModRmByte.reg_reg(dst.low3(), src.low3()).to_u8())!;
+        self.try_emit_legacy_unchecked(LegacyInst.gpr_rm_r(OpSize.b32, OpcodeBytes.op2_0f(0xAFu8), src, dst))
     }
 
     pub fn try_imul_rri32_w32(*self, dst: Gpr64, src: Gpr64, imm: i32) -> !AllocErr void
@@ -1019,15 +1017,26 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        self.try_emit_rex_opt(0, dst.hi1(), 0, src.hi1(), false)!;
         if fits_i8(imm) {
-            self.try_emit_u8(0x6Bu8)!;
-            self.try_emit_u8(ModRmByte.reg_reg(dst.low3(), src.low3()).to_u8())!;
-            self.try_emit_u8(imm'bitvec[0..8].as(u8))!;
+            self.try_emit_legacy_unchecked(
+                LegacyInst.gpr_rm_r(
+                    OpSize.b32,
+                    OpcodeBytes.op1(0x6Bu8),
+                    src,
+                    dst,
+                    .imm = InstImm.imm8(imm'bitvec[0..8].as(u8)),
+                ),
+            )
         } else {
-            self.try_emit_u8(0x69u8)!;
-            self.try_emit_u8(ModRmByte.reg_reg(dst.low3(), src.low3()).to_u8())!;
-            self.try_emit_i32(imm)!;
+            self.try_emit_legacy_unchecked(
+                LegacyInst.gpr_rm_r(
+                    OpSize.b32,
+                    OpcodeBytes.op1(0x69u8),
+                    src,
+                    dst,
+                    .imm = InstImm.imm32(imm'bitvec.as(u32)),
+                ),
+            )
         }
     }
 
@@ -1040,15 +1049,26 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        self.try_emit_rex_opt(1, dst.hi1(), 0, src.hi1(), true)!;
         if fits_i8(imm) {
-            self.try_emit_u8(0x6Bu8)!;
-            self.try_emit_u8(ModRmByte.reg_reg(dst.low3(), src.low3()).to_u8())!;
-            self.try_emit_u8(imm'bitvec[0..8].as(u8))!;
+            self.try_emit_legacy_unchecked(
+                LegacyInst.gpr_rm_r(
+                    OpSize.b64,
+                    OpcodeBytes.op1(0x6Bu8),
+                    src,
+                    dst,
+                    .imm = InstImm.imm8(imm'bitvec[0..8].as(u8)),
+                ),
+            )
         } else {
-            self.try_emit_u8(0x69u8)!;
-            self.try_emit_u8(ModRmByte.reg_reg(dst.low3(), src.low3()).to_u8())!;
-            self.try_emit_i32(imm)!;
+            self.try_emit_legacy_unchecked(
+                LegacyInst.gpr_rm_r(
+                    OpSize.b64,
+                    OpcodeBytes.op1(0x69u8),
+                    src,
+                    dst,
+                    .imm = InstImm.imm32(imm'bitvec.as(u32)),
+                ),
+            )
         }
     }
 
@@ -1073,7 +1093,7 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        deliver_alloc<alloc>(self.try_emit_u8(0x99u8))
+        deliver_alloc<alloc>(self.try_emit_legacy_unchecked(LegacyInst.bare(OpcodeBytes.op1(0x99u8))))
     }
 
     pub fn try_cqo(*self) -> !AllocErr void
@@ -1085,9 +1105,7 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        self.bytes.try_reserve(2usize)!;
-        self.bytes.try_push(0x48u8)!;
-        self.bytes.try_push(0x99u8)!;
+        self.try_emit_legacy_unchecked(LegacyInst.bare(OpcodeBytes.op1(0x99u8), .size = OpSize.b64))
     }
 
     pub fn cqo(*self) -> !DecideAllocErr(alloc) void
@@ -1102,31 +1120,31 @@ where
         deliver_alloc<alloc>(self.try_cqo())
     }
 
-    -- BTC r64, imm8 (0F BA /7).
-    fn try_btc_ri8(*self, dst: Gpr64, bit: u8) -> !AllocErr void {
-        self.try_emit_rex_opt(1, 0, 0, dst.hi1(), false)!;
-        self.try_emit_u8(0x0Fu8)!;
-        self.try_emit_u8(0xBAu8)!;
-        self.try_emit_u8(ModRmByte.reg_reg(7, dst.low3()).to_u8())!;
-        self.try_emit_u8(bit)!;
+    -- BTC r64, imm8 (0F BA /7), exact 6-bit index `u6` (0..=63).
+    fn try_btc_ri8(*self, dst: Gpr64, bit: u6) -> !AllocErr void {
+        self.try_emit_legacy_unchecked(
+            LegacyInst.gpr_rm_ext(
+                OpSize.b64,
+                OpcodeBytes.op2_0f(0xBAu8),
+                7,
+                dst,
+                .imm = InstImm.imm8(bit.as(u8)),
+            ),
+        )
     }
 
-    fn try_shift_ri8(*self, is64: bool, ext: BitVec<3>, dst: Gpr64, count: u8) -> !AllocErr void {
-        let w: BitVec<1> = if is64 { 1 } else { 0 }
-        self.try_emit_rex_opt(w, 0, 0, dst.hi1(), false)!;
-        self.try_emit_u8(0xC1u8)!;
-        self.try_emit_u8(ModRmByte.reg_reg(ext, dst.low3()).to_u8())!;
-        self.try_emit_u8(count)!;
+    fn try_shift_ri8(*self, size: OpSize, ext: BitVec<3>, dst: Gpr64, count: u8) -> !AllocErr void {
+        self.try_emit_legacy_unchecked(
+            LegacyInst.gpr_rm_ext(size, OpcodeBytes.op1(0xC1u8), ext, dst, .imm = InstImm.imm8(count)),
+        )
     }
 
     fn try_shift_cl(*self, is64: bool, ext: BitVec<3>, dst: Gpr64) -> !AllocErr void {
-        let w: BitVec<1> = if is64 { 1 } else { 0 }
-        self.try_emit_rex_opt(w, 0, 0, dst.hi1(), false)!;
-        self.try_emit_u8(0xD3u8)!;
-        self.try_emit_u8(ModRmByte.reg_reg(ext, dst.low3()).to_u8())!;
+        let size = if is64 { OpSize.b64 } else { OpSize.b32 }
+        self.try_emit_legacy_unchecked(LegacyInst.gpr_rm_ext(size, OpcodeBytes.op1(0xD3u8), ext, dst))
     }
 
-    pub fn shl_ri8(*self, dst: Gpr64, count: u8) -> !DecideAllocErr(alloc) void
+    pub fn shl_ri8(*self, dst: Gpr64, count: u6) -> !DecideAllocErr(alloc) void
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
@@ -1135,10 +1153,10 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        deliver_alloc<alloc>(self.try_shift_ri8(true, 4, dst, count))
+        deliver_alloc<alloc>(self.try_shift_ri8(OpSize.b64, 4, dst, count.as(u8)))
     }
 
-    pub fn shr_ri8(*self, dst: Gpr64, count: u8) -> !DecideAllocErr(alloc) void
+    pub fn shr_ri8(*self, dst: Gpr64, count: u6) -> !DecideAllocErr(alloc) void
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
@@ -1147,10 +1165,10 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        deliver_alloc<alloc>(self.try_shift_ri8(true, 5, dst, count))
+        deliver_alloc<alloc>(self.try_shift_ri8(OpSize.b64, 5, dst, count.as(u8)))
     }
 
-    pub fn sar_ri8(*self, dst: Gpr64, count: u8) -> !DecideAllocErr(alloc) void
+    pub fn sar_ri8(*self, dst: Gpr64, count: u6) -> !DecideAllocErr(alloc) void
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
@@ -1159,7 +1177,7 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        deliver_alloc<alloc>(self.try_shift_ri8(true, 7, dst, count))
+        deliver_alloc<alloc>(self.try_shift_ri8(OpSize.b64, 7, dst, count.as(u8)))
     }
 
     pub fn shl_cl(*self, dst: Gpr64) -> !DecideAllocErr(alloc) void
@@ -1199,10 +1217,10 @@ where
     }
 
     fn try_bswap_r(*self, is64: bool, reg: Gpr64) -> !AllocErr void {
-        let w: BitVec<1> = if is64 { 1 } else { 0 }
-        self.try_emit_rex_opt(w, 0, 0, reg.hi1(), false)!;
-        self.try_emit_u8(0x0Fu8)!;
-        self.try_emit_u8(0xC8u8 + reg.low3().as(u8))!;
+        let size = if is64 { OpSize.b64 } else { OpSize.b32 }
+        self.try_emit_legacy_unchecked(
+            LegacyInst.gpr_opcode_reg(size, OpcodeBytes.op2_0f(0xC8u8 + reg.low3().as(u8)), reg),
+        )
     }
 
     pub fn try_bswap_r64(*self, reg: Gpr64) -> !AllocErr void

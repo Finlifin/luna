@@ -8,9 +8,11 @@ pub use branch_threading.try_thread_boolean_joins;
 pub use guard_sink.{try_sink_frame_addresses, try_sink_guarded_arithmetic}
 pub use crocus_rules.{BUILTIN_CROCUS_RULE_COUNT, CrocusRule, builtin_crocus_rules, count_enabled_rules}
 pub use emit_mach.{EmitMachConfig, EmitMachOutput, emit_mach_func_x86, try_emit_mach_func_x86}
-pub use encode.{CodeBuffer, CodeBufferDisplay}
+pub use encode.{CodeBuffer, CodeBufferDisplay, ResolvedCode}
 pub use errors.{X86CodegenErr, X86EncodeErr}
 pub use fixup.{
+    BranchKind,
+    CodeOffset,
     CodeReloc,
     FixupKind,
     FixupTable,
@@ -18,25 +20,46 @@ pub use fixup.{
     LabelEntry,
     LabelFixup,
     LabelId,
+    MachSymId,
     RelocKind,
 }
 pub use isa.{
+    Avx2Cap,
+    Avx512BwCap,
+    Bmi1Cap,
+    Bmi2Cap,
+    Disp8Scale,
+    EncodedInst,
     EncodedMem,
-    EvexMask,
+    EvexInst,
+    EvexLen,
     EvexP0,
     EvexP1,
     EvexP2,
+    InstImm,
     IsaFeatureMask,
+    LegacyInst,
+    LegacyPrefix,
+    MAX_X86_INST_BYTES,
+    MemImm,
+    MergeOnlyMask,
     ModRmByte,
+    OpcodeBytes,
+    PclmulCtrl,
+    Perm2i128Ctrl,
+    Perm2i128Lane,
     RexByte,
     SibByte,
-    VecLen,
     Vex2Byte1,
     Vex3Byte1,
     Vex3Byte2,
+    VexInst,
+    VexLen,
     VexMap,
     VexPp,
+    WriteMask,
     encode_mem_operand,
+    encode_mem_operand_scaled,
     fits_i8,
 }
 pub use isel.{
@@ -47,7 +70,20 @@ pub use isel.{
     try_lower_flow_to_mach_x86,
     x86_opcode_mnemonic,
 }
-pub use regs.{CondCode, Gpr64, KMaskReg, MemAddr, RegWidth, Scale, XmmReg, YmmReg, ZmmReg}
+pub use regs.{
+    ActiveMaskReg,
+    CondCode,
+    Gpr64,
+    IndexReg,
+    KMaskReg,
+    MemAddr,
+    OpSize,
+    RegWidth,
+    Scale,
+    XmmReg,
+    YmmReg,
+    ZmmReg,
+}
 pub use tpde.{
     TPDE_FLAG_IS_CONST_INT,
     TPDE_FLAG_IS_STACK_ADDR,
@@ -58,6 +94,7 @@ pub use tpde.{
     TpdeOutput,
     TpdePartSlot,
     TpdeRegLock,
+    TpdeSlotId,
     TpdeValueSlot,
     compile_flow_tpde,
     compute_canonical_section_digest,

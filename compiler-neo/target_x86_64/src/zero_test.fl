@@ -4,9 +4,10 @@
 use emit_mach.{kills_incoming_flags, operand_phys_reg, terminal_pair}
 use emit_mach_inst.preg_to_gpr;
 use encode.CodeBuffer;
-use isa.ModRmByte;
+use isa.{LegacyInst, OpcodeBytes}
 use isel.X86MachOp;
 use luna_mach_ir.{MachFunc, MachInstId, PReg}
+use regs.OpSize;
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
 
@@ -55,14 +56,11 @@ where FA :- Allocator, quote fa: lift *FA, A :- Allocator, quote alloc: lift *A
     let reg? = operand_phys_reg(func, args[0usize].*) else { return false; }
     let lhs? = preg_to_gpr(reg) else { return false; }
     return false while not ignores_auxiliary_carry(func, insts, pos + 1usize);
-    if op == .cmp_ri8 {
-        code.try_emit_rex_opt(0, lhs.hi1(), 0, lhs.hi1(), lhs.needs_rex_for_byte_reg())!;
-        code.try_emit_2(0x84u8, ModRmByte.reg_reg(lhs.low3(), lhs.low3()).to_u8())!;
-    } else if op == .cmp_ri32 {
-        code.try_test_rr64(lhs, lhs)!;
-    } else {
-        if op == .cmp_ri16 { code.try_emit_u8(0x66u8)!; }
-        code.try_test_rr32(lhs, lhs)!;
+    op match {
+        .cmp_ri8 => code.try_emit_legacy_unchecked(LegacyInst.gpr_rm_r(OpSize.b8, OpcodeBytes.op1(0x84u8), lhs, lhs))!,
+        .cmp_ri16 => code.try_emit_legacy_unchecked(LegacyInst.gpr_rm_r(OpSize.b16, OpcodeBytes.op1(0x85u8), lhs, lhs))!,
+        .cmp_ri32 => code.try_test_rr64(lhs, lhs)!,
+        _ => code.try_test_rr32(lhs, lhs)!,
     }
     true
 }

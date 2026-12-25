@@ -49,7 +49,8 @@ test zero_comparisons_preserve_width_and_refuse_live_auxiliary_flags {
         var code = CodeBuffer.new();
         let changed = try_emit_zero_test(f.ref, f.block_inst_slice(entry), 0usize, code.ref).unwrap();
         std.panic.assert_eq(changed, i < 4usize);
-        let bytes = code.as_bytes();
+        let resolved = code.finish().unwrap();
+        let bytes = resolved.as_bytes();
         i match {
             0usize => assert_bytes_eq(bytes, [0x40u8, 0x84u8, 0xF6u8].as_slice()),
             1usize => assert_bytes_eq(bytes, [0x66u8, 0x45u8, 0x85u8, 0xE4u8].as_slice()),

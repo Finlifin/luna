@@ -84,6 +84,81 @@ impl Display for Gpr64 {
     }
 }
 
+{-
+    15-variant legal SIB index register (`Gpr64` minus `rsp`, keeping `r12`).
+    Intel SDM Vol.2 §2.2.1.2: `rsp` (code 4, REX.X=0) encodes "no index" and
+    cannot appear as a SIB index; `r12` (code 12, REX.X=1) IS legal.
+    Code 4 and 16..255 form `?IndexReg` niche (`Type.size_of(?IndexReg) == 1usize`).
+-}
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum IndexReg {
+    rax = 0,
+    rcx = 1,
+    rdx = 2,
+    rbx = 3,
+    rbp = 5,
+    rsi = 6,
+    rdi = 7,
+    r8 = 8,
+    r9 = 9,
+    r10 = 10,
+    r11 = 11,
+    r12 = 12,
+    r13 = 13,
+    r14 = 14,
+    r15 = 15,
+}
+
+derive Clone, Copy, Debug for IndexReg;
+
+impl Eq for IndexReg {
+    fn eq(*self, other: *Self) -> bool = self.*.raw_u8() == other.*.raw_u8();
+}
+
+impl IndexReg {
+    pub pure fn from_u8(raw: u8) -> ?Self = Self.try_from(raw);
+
+    pub pure fn from_gpr(gpr: Gpr64) -> ?Self = Self.try_from(gpr.raw_u8());
+
+    pub pure fn to_gpr(self) -> Gpr64 {
+        self match {
+            .rax => Gpr64.rax,
+            .rcx => Gpr64.rcx,
+            .rdx => Gpr64.rdx,
+            .rbx => Gpr64.rbx,
+            .rbp => Gpr64.rbp,
+            .rsi => Gpr64.rsi,
+            .rdi => Gpr64.rdi,
+            .r8 => Gpr64.r8,
+            .r9 => Gpr64.r9,
+            .r10 => Gpr64.r10,
+            .r11 => Gpr64.r11,
+            .r12 => Gpr64.r12,
+            .r13 => Gpr64.r13,
+            .r14 => Gpr64.r14,
+            .r15 => Gpr64.r15,
+        }
+    }
+
+    pub pure fn raw_u8(self) -> u8 = self'bitvec.as(u8);
+
+    pub pure fn low3(self) -> BitVec<3> = self'bitvec[0..3];
+
+    pub pure fn hi1(self) -> BitVec<1> = self'bitvec[3..4];
+
+    pub pure fn needs_rex_ext(self) -> bool = self.hi1() != 0;
+
+    pub pure fn name(self) -> str = self.to_gpr().name();
+}
+
+impl Display for IndexReg {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
+        output.write_str(self.*.name())
+    }
+}
+
 {- 1B SSE2/SSSE3/AVX 128-bit XMM register encoding (`at: 0..16`); 16..255 form `?XmmReg` niche. -}
 ^attrs.layout.base_type(u8)
 ^attrs.layout.width(8)
@@ -252,6 +327,67 @@ impl KMaskReg {
     }
 }
 
+{-
+    Active 3-bit AVX-512 opmask register (`k1..k7`, excluding `k0`).
+    Intel SDM Vol.2 §2.6.4: `k0` cannot be used with zeroing-masking (`EVEX.z=1`).
+    0 and 8..255 form `?ActiveMaskReg` niche (`Type.size_of(?ActiveMaskReg) == 1usize`).
+-}
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum ActiveMaskReg {
+    k1 = 1,
+    k2 = 2,
+    k3 = 3,
+    k4 = 4,
+    k5 = 5,
+    k6 = 6,
+    k7 = 7,
+}
+
+derive Clone, Copy, Debug for ActiveMaskReg;
+
+impl Eq for ActiveMaskReg {
+    fn eq(*self, other: *Self) -> bool = self.*.raw_u8() == other.*.raw_u8();
+}
+
+impl ActiveMaskReg {
+    pub pure fn from_u8(raw: u8) -> ?Self = Self.try_from(raw);
+
+    pub pure fn from_kmask(k: KMaskReg) -> ?Self = Self.try_from(k.raw_u8());
+
+    pub pure fn as_kmask(self) -> KMaskReg {
+        self match {
+            .k1 => KMaskReg.k1,
+            .k2 => KMaskReg.k2,
+            .k3 => KMaskReg.k3,
+            .k4 => KMaskReg.k4,
+            .k5 => KMaskReg.k5,
+            .k6 => KMaskReg.k6,
+            .k7 => KMaskReg.k7,
+        }
+    }
+
+    pub pure fn raw_u8(self) -> u8 = self'bitvec.as(u8);
+
+    pub pure fn low3(self) -> BitVec<3> = self'bitvec[0..3];
+
+    pub pure fn name(self) -> str = self.as_kmask().name();
+}
+
+{- 1B operand width for unified legacy emission (`b8` auto-enforces SPL/BPL/SIL/DIL REX, `b16` auto-emits `0x66`, `b64` sets `REX.W`). -}
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum OpSize {
+    b8 = 0,
+    b16 = 1,
+    b32 = 2,
+    b64 = 3,
+}
+
+derive Clone, Copy, Eq, Debug for OpSize;
+
 pub enum RegWidth {
     w8,
     w16,
@@ -377,10 +513,10 @@ impl Display for CondCode {
     }
 }
 
-{- Structured x86-64 memory operand representation. -}
+{- Structured x86-64 memory operand representation (illegal `index = rsp` is unrepresentable). -}
 pub enum MemAddr {
     base_disp { base: Gpr64, disp: i32 },
-    base_index { base: Gpr64, index: Gpr64, scale: Scale, disp: i32 },
+    base_index { base: Gpr64, index: IndexReg, scale: Scale, disp: i32 },
     rip_rel { disp: i32 },
 }
 
@@ -391,8 +527,13 @@ impl MemAddr {
 
     pub pure fn disp(reg: Gpr64, offset: i32) -> Self = MemAddr.base_disp { base: reg, disp: offset }
 
-    pub pure fn indexed(base: Gpr64, index: Gpr64, scale: Scale, disp: i32) -> Self {
+    pub pure fn indexed(base: Gpr64, index: IndexReg, scale: Scale, disp: i32) -> Self {
         MemAddr.base_index { base: base, index: index, scale: scale, disp: disp }
+    }
+
+    pub pure fn try_indexed_gpr(base: Gpr64, index: Gpr64, scale: Scale, disp: i32) -> ?Self {
+        let idx = IndexReg.from_gpr(index)?;
+        MemAddr.base_index { base: base, index: idx, scale: scale, disp: disp }
     }
 
     pub pure fn rip(offset: i32) -> Self = MemAddr.rip_rel { disp: offset }

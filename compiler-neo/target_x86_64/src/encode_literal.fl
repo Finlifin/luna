@@ -3,7 +3,7 @@ use emit_mach_inst.PendingInlineTable;
 use encode.CodeBuffer;
 use errors.X86EncodeErr;
 use fixup.{FixupKind, LabelId}
-use isa.{ModRmByte, VecLen, VexMap, VexPp}
+use isa.{ModRmByte, VexLen, VexMap, VexPp}
 use regs.XmmReg;
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
@@ -34,7 +34,7 @@ where A :- Allocator, quote alloc: lift *A
             fresh
         }
         let prefix = if single { VexPp.pf3 } else { VexPp.pf2 }
-        self.try_emit_vex(VexMap.map_0f, prefix, VecLen.l128, 0, dst.bit3(), 0, 0, lhs.low4())!;
+        self.try_emit_vex(VexMap.map_0f, prefix, VexLen.l128, 0, dst.bit3(), 0, 0, lhs.low4())!;
         self.try_emit_u8(opcode)!;
         self.try_emit_u8(ModRmByte.mem(0b00, dst.low3(), 0b101).to_u8())!;
         let patch = self.cur_offset_u32()!;

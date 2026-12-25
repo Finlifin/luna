@@ -4,7 +4,7 @@
     fit. Recompute padding even for originally aligned (empty) spans.
 -}
 use encode.CodeBuffer;
-use fixup.{FixupKind, LabelEntry, LabelFixup}
+use fixup.{BranchKind, CodeOffset, FixupKind, LabelEntry, LabelFixup}
 use luna_pipeline.BbLayoutEntry;
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
@@ -15,14 +15,14 @@ pub struct LayoutEdit {
     saved: u32,
     fixup: usize,
     align: u8,
-    opcode: u8,
+    branch: ?BranchKind,
 }
 
 derive Clone, Copy for LayoutEdit;
 
 impl LayoutEdit {
     pub fn padding(start: u32, end: u32, align: u8) -> Self {
-        Self { start: start, end: end, saved: 0u32, fixup: 0usize, align: align, opcode: 0u8 }
+        Self { start: start, end: end, saved: 0u32, fixup: 0usize, align: align, branch: null }
     }
 }
 
@@ -44,15 +44,16 @@ where
 {
     for i in first..sites.len() {
         let fx = sites[i].*;
-        continue while fx.short_opcode == 0u8;
-        let prefix = if fx.short_opcode == 0xEBu8 { 1u32 } else { 2u32 }
+        let br? = fx.branch else { continue; }
+        continue while not br.is_relaxable();
+        let prefix = br.near_prefix_len();
         edits.try_push(LayoutEdit {
             start: fx.patch_off - prefix,
             end: fx.next_ip_off,
             saved: 0u32,
             fixup: i,
             align: 0u8,
-            opcode: fx.short_opcode,
+            branch: br,
         })!;
     }
 }
@@ -85,7 +86,7 @@ fn plan_layout(edits: Slice<LayoutEdit>, sites: Slice<LabelFixup>, labels: Slice
                 let a = e.align.as(u32);
                 let pos = e.start - saved;
                 saved = e.end - (pos + (a - pos % a) % a);
-            } else if e.opcode != 0u8 {
+            } else if e.branch.is_some() {
                 saved += e.end - e.start - 2u32;
                 any_short = true;
             }
@@ -95,12 +96,12 @@ fn plan_layout(edits: Slice<LayoutEdit>, sites: Slice<LabelFixup>, labels: Slice
         var changed = false;
         for i in 0usize..edits.len() {
             let e = edits[i].*;
-            continue while e.opcode == 0u8;
+            continue while e.branch.is_none();
             let fx = sites[e.fixup].*;
             let target? = labels[fx.label.index()].bound_offset.* else { return false; }
-            let delta = mapped(edits, target, false).as(i64) - (e.end - e.saved).as(i64);
+            let delta = mapped(edits, target.raw_u32(), false).as(i64) - (e.end - e.saved).as(i64);
             if delta < -128i64 or delta > 127i64 {
-                edits[i].opcode.* = 0u8;
+                edits[i].branch.* = null;
                 changed = true;
             }
         }
@@ -127,17 +128,18 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
         return while not plan_layout(edits, self.fixups.fixups_slice(), self.fixups.labels_slice());
 
         var original = Vec<u8, .A = A, .allocator = alloc>.try_with_capacity(self.len())!;
-        original.try_extend_from_slice(self.as_bytes())!;
+        original.try_extend_from_slice(self.raw_bytes_in_progress())!;
         self.bytes.clear();
         var cursor = 0usize;
         for i in 0usize..edits.len() {
             let e = edits[i].*;
-            continue while e.opcode == 0u8 and e.align == 0u8;
+            continue while e.branch.is_none() and e.align == 0u8;
             self.bytes.try_extend_from_slice(original.as_slice().slice(cursor, e.start.as(usize)).unwrap())!;
             if e.align != 0u8 {
                 self.try_align_to(e.align.as(usize))!;
             } else {
-                self.try_emit_2(e.opcode, 0u8)!;
+                let short_op = e.branch.unwrap().short_opcode().unwrap();
+                self.try_emit_2(short_op, 0u8)!;
             }
             cursor = e.end.as(usize);
         }
@@ -147,13 +149,13 @@ where A: Type, requires A :- Allocator, quote alloc: lift *A
         let labels = self.fixups.labels_slice();
         for i in 0usize..edits.len() {
             let e = edits[i].*;
-            continue while e.opcode == 0u8;
+            continue while e.branch.is_none();
             sites[e.fixup].kind.* = FixupKind.rel8;
-            sites[e.fixup].short_opcode.* = 0u8;
+            sites[e.fixup].branch.* = null;
         }
         for i in 0usize..labels.len() {
             if labels[i].bound_offset.* is off? do {
-                labels[i].bound_offset.* = mapped(edits, off, false);
+                labels[i].bound_offset.* = CodeOffset.new(mapped(edits, off.raw_u32(), false)).unwrap();
             }
         }
         for i in 0usize..sites.len() {

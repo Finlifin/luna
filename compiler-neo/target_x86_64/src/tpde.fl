@@ -14,9 +14,9 @@
 -}
 use abi.{AbiRegSpec, CallingConv}
 use builtin.fmt.{ByteWriter, Debug}
-use encode.CodeBuffer;
+use encode.{CodeBuffer, ResolvedCode}
 use errors.X86CodegenErr;
-use isa.IsaFeatureMask;
+use isa.{InstImm, IsaFeatureMask, LegacyInst, OpcodeBytes}
 use luna_base.{Blake3Hasher, Digest128, Digest256, DiskHandle, deliver_domain_alloc}
 use luna_flow_ir.{FlowGraph, FlowValId}
 use luna_pipeline.{
@@ -133,10 +133,50 @@ impl TpdeValueSlot {
         (self.flags'bitvec and TPDE_FLAG_IS_VEC_HOME'bitvec).as(u16) != 0u16;
 }
 
+{- 4B zero-niche TPDE value-slot index (`0..0xFFFF_FFFF`); `0xFFFF_FFFF` forms `?TpdeSlotId` niche so `Array<?TpdeSlotId, 16usize>` fits in 64B (1 cache line). -}
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+pub enum TpdeSlotId {
+    at: 0..0xFFFF_FFFF,
+}
+
+impl Clone for TpdeSlotId {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for TpdeSlotId {}
+
+impl Eq for TpdeSlotId {
+    fn eq(*self, other: *Self) -> bool = self.*.raw_u32() == other.*.raw_u32();
+}
+
+impl Debug for TpdeSlotId {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("TpdeSlotId(")!;
+        let v = self.*.raw_u32();
+        v.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
+}
+
+impl TpdeSlotId {
+    pub pure fn new(raw: u32) -> ?Self = Self.try_from(raw);
+
+    pub pure fn from_usize(idx: usize) -> ?Self {
+        return null while idx >= 0xFFFF_FFFFusize;
+        Self.try_from(idx.as(u32))
+    }
+
+    pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
+
+    pub pure fn index(self) -> usize = self'bitvec.as(usize);
+}
+
 {- Linear register lock guard: guarantees every locked register is released after emission. -}
 pub struct TpdeRegLock {
     pub reg: Gpr64,
-    pub val_slot: ?u32,
+    pub val_slot: ?TpdeSlotId,
 }
 
 impl Linear for TpdeRegLock {}
@@ -238,7 +278,12 @@ pub fn compute_canonical_section_digest(code: Slice<u8>, relocs: Slice<CompactRe
 fn try_package_tpde_product(
     graph: *FlowGraph<.A = FA, .allocator = fa>,
     config: TpdeConfig,
-    ctx: *TpdeCtx<A, alloc>,
+    resolved: *ResolvedCode<.A = A, .allocator = alloc>,
+    gpr_clobber_mask: u16,
+    vec_clobber_mask: u16,
+    bb_layout: Slice<BbLayoutEntry>,
+    spill_count: u32,
+    fixed_loop_regs: u32,
     total_frame_bytes: u32,
     body_end: usize,
 ) -> ![AllocErr, X86CodegenErr] TpdeOutput<.A = A, .allocator = alloc>
@@ -250,7 +295,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    let emitted = ctx.code.as_bytes();
+    let emitted = resolved.as_bytes();
     var sec_bytes = Vec<u8, .A = A, .allocator = alloc>.try_with_capacity(emitted.len())!;
     -- The prologue was emitted last, once register use was known. Rotate
     -- it into place during the existing product copy. Internal relative
@@ -259,11 +304,15 @@ where
     sec_bytes.try_extend_from_slice(emitted.slice(body_end, emitted.len()).unwrap())!;
     sec_bytes.try_extend_from_slice(emitted.slice(0usize, body_end).unwrap())!;
 
-    let raw_relocs = ctx.code.relocs();
+    let raw_relocs = resolved.relocs();
     var prod_relocs = Vec<CompactReloc, .A = A, .allocator = alloc>.try_with_capacity(raw_relocs.len())!;
     for i in 0usize..raw_relocs.len() {
         let r = raw_relocs[i].*;
-        let target = DiskHandle.imported_at(r.symbol_idx).unwrap_or(DiskHandle.local_at(0u32).unwrap());
+        let target = if r.symbol is sym? do {
+            DiskHandle.imported_at(sym.raw_u32()).unwrap_or(DiskHandle.local_at(0u32).unwrap())
+        } else {
+            DiskHandle.local_at(0u32).unwrap()
+        }
         prod_relocs
             .try_push(
                 CompactReloc {
@@ -306,7 +355,7 @@ where
     wire.target_feature_mask = config.features.to_u64();
     wire.section_count = 1u32;
     wire.export_count = 1u32;
-    wire.bb_count = ctx.bb_layout.len().as(u32);
+    wire.bb_count = bb_layout.len().as(u32);
     header.wire = wire;
 
     var ipra_flags = when {
@@ -326,8 +375,8 @@ where
         prod_relocs.len().as(u32)
     }
     header.ipra = IpraFnSummary {
-        gpr_clobber_mask: ctx.regs.used.*.as(u16),
-        vec_clobber_mask: ctx.vec_used.*,
+        gpr_clobber_mask: gpr_clobber_mask,
+        vec_clobber_mask: vec_clobber_mask,
         kmask_clobber: 0u8,
         abi_flags: ipra_flags,
         callee_count: clamped_callees,
@@ -348,8 +397,8 @@ where
                 align: 16u32,
             },
         )!;
-    for bi in 0usize..ctx.bb_layout.len() {
-        var entry = ctx.bb_layout.get(bi).unwrap();
+    for bi in 0usize..bb_layout.len() {
+        var entry = bb_layout[bi].*;
         entry.rel_offset += prefix_bytes;
         header.bb_layout.try_push(entry)!;
     }
@@ -371,8 +420,8 @@ where
         product: product,
         frame_bytes: total_frame_bytes,
         code_bytes: code_bytes,
-        spill_count: ctx.spill_count.*,
-        fixed_loop_regs: ctx.fixed_loop_regs.*,
+        spill_count: spill_count,
+        fixed_loop_regs: fixed_loop_regs,
     }
 }
 
@@ -468,7 +517,7 @@ where
         ctx.code.try_vzeroupper()!;
     }
     if save_bytes > 0u32 {
-        map_tpde_enc(ctx.code.try_lea(Gpr64.rsp, MemAddr.disp(Gpr64.rbp, 0i32 - frame.as(i32))))!;
+        ctx.code.try_lea(Gpr64.rsp, MemAddr.disp(Gpr64.rbp, 0i32 - frame.as(i32)))!;
         for rev in 0u8..16u8 {
             let reg = Gpr64.from_u8(15u8 - rev).unwrap();
             if (saved and reg.bit_mask()) != 0 { ctx.code.try_pop_r(reg)!; }
@@ -483,18 +532,15 @@ where
     let probe_start = ctx.code.len();
     if sub_imm >= 4096u32 {
         map_tpde_enc(ctx.code.try_emit_inline_stack_probe_r11(sub_imm))!;
-        ctx.code.try_emit_u8(0xE9u8)!;
-        ctx.code.try_emit_i32(0i32)!;
+        ctx.code.try_emit_legacy_unchecked(LegacyInst.bare(OpcodeBytes.op1(0xE9u8), .imm = InstImm.imm32(0u32)))!;
         ctx.regs.used = ctx.regs.used or Gpr64.r11.bit_mask();
     }
     let body_end = ctx.code.len();
     ctx.code.try_push_r(Gpr64.rbp)!;
     ctx.code.try_mov_rr64(Gpr64.rbp, Gpr64.rsp)!;
     if sub_imm >= 4096u32 {
-        ctx.code.try_emit_u8(0xE9u8)!;
-        ctx.code.try_emit_i32(0i32)!;
-        ctx.code.try_emit_u8(0x66u8)!;
-        ctx.code.try_emit_u8(0x90u8)!;
+        ctx.code.try_emit_legacy_unchecked(LegacyInst.bare(OpcodeBytes.op1(0xE9u8), .imm = InstImm.imm32(0u32)))!;
+        ctx.code.try_emit_nop_pad(2usize)!;
     } else if sub_imm > 0u32 {
         ctx.code.try_sub_ri32(Gpr64.rsp, sub_imm.as(i32))!;
     }
@@ -507,16 +553,32 @@ where
         let pushes_len = ctx.code.len() - pushes;
         let forward = (2usize + pushes_len + probe_start).as(i32);
         let back = 0i32 - (body_end + pushes_len).as(i32);
-        let bytes = ctx.code.as_bytes();
+        let bytes = ctx.code.raw_bytes_in_progress();
         for i in 0usize..4usize {
             let shift = (i * 8usize).as(u32);
             bytes[pushes - 6usize + i].* = forward.wrapping_shr(shift)'bitvec[0..8].as(u8);
             bytes[body_end - 4usize + i].* = back.wrapping_shr(shift)'bitvec[0..8].as(u8);
         }
     }
-    map_tpde_enc_err(ctx.code.resolve_fixups())!;
+    let gpr_clobber_mask = ctx.regs.used.as(u16);
+    let vec_clobber_mask = ctx.vec_used;
+    let spill_count = ctx.spill_count;
+    let fixed_loop_regs = ctx.fixed_loop_regs;
+    let bb_layout = ctx.bb_layout;
+    let resolved = map_tpde_enc_err(ctx.code.finish())!;
 
-    try_package_tpde_product(graph, config, ctx.ref, total_frame_bytes, body_end)
+    try_package_tpde_product(
+        graph,
+        config,
+        resolved.ref,
+        gpr_clobber_mask,
+        vec_clobber_mask,
+        bb_layout.as_slice(),
+        spill_count,
+        fixed_loop_regs,
+        total_frame_bytes,
+        body_end,
+    )
 }
 
 pub fn compile_flow_tpde(

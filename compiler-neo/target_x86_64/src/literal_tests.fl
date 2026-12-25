@@ -43,9 +43,9 @@ test scalar_literal_fixups_survive_relaxation_and_preserve_bits {
     try_emit_pending_inline_tables(f.ref, Slice<LabelId>.empty(), tables.as_slice(), code.ref)! {
         _ => std.panic.panic("failed to emit scalar literals"),
     }
-    code.resolve_fixups().unwrap();
-    std.panic.assert(code.relocs().is_empty());
-    assert_bytes_eq(code.as_bytes(), [
+    let resolved = code.finish().unwrap();
+    std.panic.assert(resolved.relocs().is_empty());
+    assert_bytes_eq(resolved.as_bytes(), [
         0xEBu8, 0x18u8,
         0xC5u8, 0x72u8, 0x58u8, 0x05u8, 18u8, 0u8, 0u8, 0u8,
         0xC5u8, 0x72u8, 0x5Cu8, 0x05u8, 10u8, 0u8, 0u8, 0u8,

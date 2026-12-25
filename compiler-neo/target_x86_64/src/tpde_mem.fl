@@ -10,6 +10,7 @@
     - `err_wrap` materializes `{ [+0]: u64 tag, [+8]: payload }` on the stack.
 -}
 use errors.X86CodegenErr;
+use fixup.MachSymId;
 use luna_flow_ir.{
     FLOW_AGG_PACK_MAGIC,
     FlowAtomicOp,
@@ -49,10 +50,10 @@ where
             self.code.try_push_r(Gpr64.rsi)!;
             self.code.try_push_r(Gpr64.rcx)!;
             self.code.try_push_r(dst_base)!;
-            map_tpde_enc(self.code.try_lea(Gpr64.rsi, MemAddr.disp(src_base, src_disp)))!;
+            self.code.try_lea(Gpr64.rsi, MemAddr.disp(src_base, src_disp))!;
             self.code.try_pop_r(Gpr64.rdi)!;
             if dst_disp != 0i32 {
-                map_tpde_enc(self.code.try_lea(Gpr64.rdi, MemAddr.disp(Gpr64.rdi, dst_disp)))!;
+                self.code.try_lea(Gpr64.rdi, MemAddr.disp(Gpr64.rdi, dst_disp))!;
             }
             map_tpde_enc(self.code.try_copy_bytes(byte_len))!;
             self.code.try_pop_r(Gpr64.rcx)!;
@@ -67,23 +68,23 @@ where
             let da = MemAddr.disp(dst_base, dst_disp + off.as(i32));
             when {
                 rem >= 8u32 => {
-                    map_tpde_enc(self.code.try_mov_rm64(Gpr64.r11, sa))!;
-                    map_tpde_enc(self.code.try_mov_mr64(da, Gpr64.r11))!;
+                    self.code.try_mov_rm64(Gpr64.r11, sa)!;
+                    self.code.try_mov_mr64(da, Gpr64.r11)!;
                     off += 8u32;
                 },
                 rem >= 4u32 => {
-                    map_tpde_enc(self.code.try_mov_rm32(Gpr64.r11, sa))!;
-                    map_tpde_enc(self.code.try_mov_mr32(da, Gpr64.r11))!;
+                    self.code.try_mov_rm32(Gpr64.r11, sa)!;
+                    self.code.try_mov_mr32(da, Gpr64.r11)!;
                     off += 4u32;
                 },
                 rem >= 2u32 => {
-                    map_tpde_enc(self.code.try_movzx_r64_m16(Gpr64.r11, sa))!;
-                    map_tpde_enc(self.code.try_mov_mr16(da, Gpr64.r11))!;
+                    self.code.try_movzx_r64_m16(Gpr64.r11, sa)!;
+                    self.code.try_mov_mr16(da, Gpr64.r11)!;
                     off += 2u32;
                 },
                 else => {
-                    map_tpde_enc(self.code.try_movzx_r64_m8(Gpr64.r11, sa))!;
-                    map_tpde_enc(self.code.try_mov_mr8(da, Gpr64.r11))!;
+                    self.code.try_movzx_r64_m8(Gpr64.r11, sa)!;
+                    self.code.try_mov_mr8(da, Gpr64.r11)!;
                     off += 1u32;
                 },
             }
@@ -105,21 +106,25 @@ where
         -- Packet `aux = [ro_sym_imp_idx, byte_len_u32]` -> 16B `{ptr, len}` stack slot;
         -- legacy inline `hot.data = ro_sym` preserves direct `lea_rip_sym` pointer compatibility.
         let dst_reg = self.try_acquire_reg()!;
-        let d_guard = self.regs.lock_reg(dst_reg, out_slot.as(u32));
+        let d_guard = self.regs.lock_reg_slot(dst_reg, out_slot);
         if hot.flags.is_packet {
             let pkt? = graph.decode_packet(nid) else {
                 self.regs.unlock_reg(d_guard);
                 return error X86CodegenErr.MalformedFlowGraph;
             }
             let sym_raw = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
+            let sym? = MachSymId.new(sym_raw) else {
+                self.regs.unlock_reg(d_guard);
+                return error X86CodegenErr.MalformedFlowGraph;
+            }
             let byte_len = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
             let off = self.alloc_frame_slot(16u32, 8u32);
-            let r0 = map_tpde_enc(self.code.try_lea_rip_sym(Gpr64.r11, sym_raw, 0i32));
+            let r0 = map_tpde_enc(self.code.try_lea_rip_sym(Gpr64.r11, sym, 0i32));
             if r0 is error e do {
                 self.regs.unlock_reg(d_guard);
                 return error e;
             }
-            let r1 = map_tpde_enc(self.code.try_mov_mr64(MemAddr.disp(Gpr64.rbp, off), Gpr64.r11));
+            let r1 = self.code.try_mov_mr64(MemAddr.disp(Gpr64.rbp, off), Gpr64.r11);
             if r1 is error e do {
                 self.regs.unlock_reg(d_guard);
                 return error e;
@@ -129,17 +134,21 @@ where
                 self.regs.unlock_reg(d_guard);
                 return error e;
             }
-            let r3 = map_tpde_enc(self.code.try_mov_mr64(MemAddr.disp(Gpr64.rbp, off + 8i32), Gpr64.r11));
+            let r3 = self.code.try_mov_mr64(MemAddr.disp(Gpr64.rbp, off + 8i32), Gpr64.r11);
             if r3 is error e do {
                 self.regs.unlock_reg(d_guard);
                 return error e;
             }
-            let r4 = map_tpde_enc(self.code.try_lea(dst_reg, MemAddr.disp(Gpr64.rbp, off)));
+            let r4 = self.code.try_lea(dst_reg, MemAddr.disp(Gpr64.rbp, off));
             self.regs.unlock_reg(d_guard);
             r4!;
         } else {
             let sym_raw = hot.data'bitvec[0..32].as(u32);
-            let r_res = map_tpde_enc(self.code.try_lea_rip_sym(dst_reg, sym_raw, 0i32));
+            let sym? = MachSymId.new(sym_raw) else {
+                self.regs.unlock_reg(d_guard);
+                return error X86CodegenErr.MalformedFlowGraph;
+            }
+            let r_res = map_tpde_enc(self.code.try_lea_rip_sym(dst_reg, sym, 0i32));
             self.regs.unlock_reg(d_guard);
             r_res!;
         }
@@ -173,9 +182,10 @@ where
         } else {
             0i32
         }
+        let sym? = MachSymId.new(sym_raw) else { return error X86CodegenErr.MalformedFlowGraph; }
         let dst_reg = self.try_acquire_reg()!;
-        let d_guard = self.regs.lock_reg(dst_reg, out_slot.as(u32));
-        let r_res = map_tpde_enc(self.code.try_lea_rip_sym(dst_reg, sym_raw, addend));
+        let d_guard = self.regs.lock_reg_slot(dst_reg, out_slot);
+        let r_res = map_tpde_enc(self.code.try_lea_rip_sym(dst_reg, sym, addend));
         self.regs.unlock_reg(d_guard);
         r_res!;
         self.bind_slot_reg(out_slot, dst_reg, true, false);
@@ -206,8 +216,8 @@ where
                 return error e;
             },
         }
-        let d_guard = self.regs.lock_reg(dst_reg, out_slot.as(u32));
-        let l_res = map_tpde_enc(self.code.try_lea(dst_reg, MemAddr.disp(b_guard.reg, disp)));
+        let d_guard = self.regs.lock_reg_slot(dst_reg, out_slot);
+        let l_res = self.code.try_lea(dst_reg, MemAddr.disp(b_guard.reg, disp));
         self.regs.unlock_reg(d_guard);
         self.release_use(b_guard);
         l_res!;
@@ -251,9 +261,15 @@ where
                 return error e;
             },
         }
-        let d_guard = self.regs.lock_reg(dst_reg, out_slot.as(u32));
-        let l_res = if Scale.from_factor(elem_sz.as(u8)) is sc? do {
-            map_tpde_enc(self.code.try_lea(dst_reg, MemAddr.indexed(b_guard.reg, i_guard.reg, sc, disp)))
+        let d_guard = self.regs.lock_reg_slot(dst_reg, out_slot);
+        let l_res: !AllocErr void = if Scale.from_factor(elem_sz.as(u8)) is sc? do {
+            let addr? = MemAddr.try_indexed_gpr(b_guard.reg, i_guard.reg, sc, disp) else {
+                self.regs.unlock_reg(d_guard);
+                self.release_use(i_guard);
+                self.release_use(b_guard);
+                return error X86CodegenErr.InvalidMachOperand;
+            }
+            self.code.try_lea(dst_reg, addr)
         } else {
             let r1 = self.code.try_imul_rri32(dst_reg, i_guard.reg, elem_sz.as(i32));
             if r1 is error e do {
@@ -262,7 +278,13 @@ where
                 self.release_use(b_guard);
                 return error e;
             }
-            map_tpde_enc(self.code.try_lea(dst_reg, MemAddr.indexed(b_guard.reg, dst_reg, Scale.x1, disp)))
+            let addr? = MemAddr.try_indexed_gpr(b_guard.reg, dst_reg, Scale.x1, disp) else {
+                self.regs.unlock_reg(d_guard);
+                self.release_use(i_guard);
+                self.release_use(b_guard);
+                return error X86CodegenErr.InvalidMachOperand;
+            }
+            self.code.try_lea(dst_reg, addr)
         }
         self.regs.unlock_reg(d_guard);
         self.release_use(i_guard);
@@ -325,7 +347,7 @@ where
                 return error e;
             },
         }
-        let d_guard = self.regs.lock_reg(dst_reg, out_slot.as(u32));
+        let d_guard = self.regs.lock_reg_slot(dst_reg, out_slot);
         if width_bytes == 0u32 {
             let rz = self.code.try_xor_rr32(dst_reg, dst_reg);
             self.regs.unlock_reg(d_guard);
@@ -335,11 +357,11 @@ where
             let disp = byte_off'bitvec.as(i32);
             let addr = MemAddr.disp(s_guard.reg, disp);
             let f_res = when {
-                width_bytes > 8u32 => map_tpde_enc(self.code.try_lea(dst_reg, addr)),
-                width_bytes == 1u32 => map_tpde_enc(self.code.try_movzx_r64_m8(dst_reg, addr)),
-                width_bytes == 2u32 => map_tpde_enc(self.code.try_movzx_r64_m16(dst_reg, addr)),
-                width_bytes == 4u32 => map_tpde_enc(self.code.try_mov_rm32(dst_reg, addr)),
-                else => map_tpde_enc(self.code.try_mov_rm64(dst_reg, addr)),
+                width_bytes > 8u32 => self.code.try_lea(dst_reg, addr),
+                width_bytes == 1u32 => self.code.try_movzx_r64_m8(dst_reg, addr),
+                width_bytes == 2u32 => self.code.try_movzx_r64_m16(dst_reg, addr),
+                width_bytes == 4u32 => self.code.try_mov_rm32(dst_reg, addr),
+                else => self.code.try_mov_rm64(dst_reg, addr),
             }
             self.regs.unlock_reg(d_guard);
             self.release_use(s_guard);
@@ -353,7 +375,7 @@ where
             }
             let sh_bits = (byte_off * 8u32).min(63u32);
             if sh_bits > 0u32 {
-                let r1 = self.code.try_shr_ri8(dst_reg, sh_bits.as(u8));
+                let r1 = self.code.try_shr_ri8(dst_reg, sh_bits'bitvec[0..6].as(u6));
                 if r1 is error e do {
                     self.regs.unlock_reg(d_guard);
                     self.release_use(s_guard);
@@ -401,7 +423,7 @@ where
         let k = pkt.val_in.len_usize();
         if k == 0usize {
             let dst_reg = self.try_acquire_reg()!;
-            let d_guard = self.regs.lock_reg(dst_reg, out_slot.as(u32));
+            let d_guard = self.regs.lock_reg_slot(dst_reg, out_slot);
             let zr = self.code.try_xor_rr32(dst_reg, dst_reg);
             self.regs.unlock_reg(d_guard);
             zr!;
@@ -431,7 +453,7 @@ where
                     return error e;
                 },
             }
-            let d_guard = self.regs.lock_reg(dst_reg, out_slot.as(u32));
+            let d_guard = self.regs.lock_reg_slot(dst_reg, out_slot);
             let mr = self.code.try_mov_rr64(dst_reg, s_guard.reg);
             self.regs.unlock_reg(d_guard);
             self.release_use(s_guard);
@@ -450,7 +472,7 @@ where
             else => 8u8,
         }
         let dst_reg = self.try_acquire_reg()!;
-        let d_guard = self.regs.lock_reg(dst_reg, out_slot.as(u32));
+        let d_guard = self.regs.lock_reg_slot(dst_reg, out_slot);
         let zr = self.code.try_xor_rr32(dst_reg, dst_reg);
         if zr is error e do {
             self.regs.unlock_reg(d_guard);
@@ -477,7 +499,7 @@ where
                     eff_w == 16u8 => self.code.try_movzx_r64_r16(Gpr64.r11, Gpr64.r11),
                     eff_w == 32u8 => self.code.try_mov_rr32(Gpr64.r11, Gpr64.r11),
                     else => {
-                        let sh = 64u8 - eff_w;
+                        let sh = (64u8 - eff_w)'bitvec[0..6].as(u6);
                         let s0 = self.code.try_shl_ri8(Gpr64.r11, sh);
                         if s0 is error e do {
                             self.regs.unlock_reg(d_guard);
@@ -492,7 +514,7 @@ where
                 }
             }
             if bit_off > 0u8 {
-                let r_sh = self.code.try_shl_ri8(Gpr64.r11, bit_off);
+                let r_sh = self.code.try_shl_ri8(Gpr64.r11, bit_off'bitvec[0..6].as(u6));
                 if r_sh is error e do {
                     self.regs.unlock_reg(d_guard);
                     return error e;
@@ -528,7 +550,7 @@ where
         let width_hint = graph.packet_aux(pkt, 1usize).unwrap_or(8u32);
         if width_hint == 0u32 {
             let dst_reg = self.try_acquire_reg()!;
-            let d_guard = self.regs.lock_reg(dst_reg, out_slot.as(u32));
+            let d_guard = self.regs.lock_reg_slot(dst_reg, out_slot);
             let zr = self.code.try_xor_rr32(dst_reg, dst_reg);
             self.regs.unlock_reg(d_guard);
             zr!;
@@ -544,11 +566,11 @@ where
                 return error e;
             },
         }
-        let d_guard = self.regs.lock_reg(dst_reg, out_slot.as(u32));
+        let d_guard = self.regs.lock_reg_slot(dst_reg, out_slot);
         if width_hint > 8u32 {
             let aligned_sz = align_up_u32(width_hint, 8u32);
             let home_off = self.alloc_frame_slot(aligned_sz, 8u32);
-            let r_lea = map_tpde_enc(self.code.try_lea(dst_reg, MemAddr.disp(Gpr64.rbp, home_off)));
+            let r_lea = self.code.try_lea(dst_reg, MemAddr.disp(Gpr64.rbp, home_off));
             if r_lea is error e do {
                 self.regs.unlock_reg(d_guard);
                 self.release_use(p_guard);
@@ -562,10 +584,10 @@ where
         } else {
             let addr = MemAddr.disp(p_guard.reg, disp);
             let ld_res = width_hint match {
-                1u32 => map_tpde_enc(self.code.try_movzx_r64_m8(dst_reg, addr)),
-                2u32 => map_tpde_enc(self.code.try_movzx_r64_m16(dst_reg, addr)),
-                4u32 => map_tpde_enc(self.code.try_mov_rm32(dst_reg, addr)),
-                _ => map_tpde_enc(self.code.try_mov_rm64(dst_reg, addr)),
+                1u32 => self.code.try_movzx_r64_m8(dst_reg, addr),
+                2u32 => self.code.try_movzx_r64_m16(dst_reg, addr),
+                4u32 => self.code.try_mov_rm32(dst_reg, addr),
+                _ => self.code.try_mov_rm64(dst_reg, addr),
             }
             self.regs.unlock_reg(d_guard);
             self.release_use(p_guard);
@@ -631,10 +653,10 @@ where
         } else {
             let addr = MemAddr.disp(p_guard.reg, disp);
             let st_res = width_hint match {
-                1u32 => map_tpde_enc(self.code.try_mov_mr8(addr, v_guard.reg)),
-                2u32 => map_tpde_enc(self.code.try_mov_mr16(addr, v_guard.reg)),
-                4u32 => map_tpde_enc(self.code.try_mov_mr32(addr, v_guard.reg)),
-                _ => map_tpde_enc(self.code.try_mov_mr64(addr, v_guard.reg)),
+                1u32 => self.code.try_mov_mr8(addr, v_guard.reg),
+                2u32 => self.code.try_mov_mr16(addr, v_guard.reg),
+                4u32 => self.code.try_mov_mr32(addr, v_guard.reg),
+                _ => self.code.try_mov_mr64(addr, v_guard.reg),
             }
             self.release_use(v_guard);
             self.release_use(p_guard);
@@ -660,7 +682,7 @@ where
         let slot_sz? = graph.err_wrap_slot_bytes(pkt) else { return error X86CodegenErr.MalformedFlowGraph; }
         let off = self.alloc_frame_slot(slot_sz, 8u32);
         self.code.try_mov_ri32(Gpr64.r11, tag_u32)!;
-        map_tpde_enc(self.code.try_mov_mr64(MemAddr.disp(Gpr64.rbp, off), Gpr64.r11))!;
+        self.code.try_mov_mr64(MemAddr.disp(Gpr64.rbp, off), Gpr64.r11)!;
         if graph.packet_val_in(pkt, 0usize) is pv? do {
             if payload_w > 8u32 {
                 let p_guard = self.try_load_val(self.val_slot_of(pv))!;
@@ -669,12 +691,12 @@ where
                 cp!;
             } else if payload_w > 0u32 {
                 self.try_materialize_slot_into(self.val_slot_of(pv), Gpr64.r11)!;
-                map_tpde_enc(self.code.try_mov_mr64(MemAddr.disp(Gpr64.rbp, off + 8i32), Gpr64.r11))!;
+                self.code.try_mov_mr64(MemAddr.disp(Gpr64.rbp, off + 8i32), Gpr64.r11)!;
             }
         }
         let dst_reg = self.try_acquire_reg()!;
-        let d_guard = self.regs.lock_reg(dst_reg, out_slot.as(u32));
-        let lr = map_tpde_enc(self.code.try_lea(dst_reg, MemAddr.disp(Gpr64.rbp, off)));
+        let d_guard = self.regs.lock_reg_slot(dst_reg, out_slot);
+        let lr = self.code.try_lea(dst_reg, MemAddr.disp(Gpr64.rbp, off));
         self.regs.unlock_reg(d_guard);
         lr!;
         self.bind_slot_reg(out_slot, dst_reg, true, false);
@@ -721,13 +743,13 @@ where
                         return error e;
                     },
                 }
-                let d_guard = self.regs.lock_reg(dst_reg, out_slot.as(u32));
+                let d_guard = self.regs.lock_reg_slot(dst_reg, out_slot);
                 let addr = MemAddr.base(p_guard.reg);
                 let ld_res = width_b match {
-                    1u32 => map_tpde_enc(self.code.try_movzx_r64_m8(dst_reg, addr)),
-                    2u32 => map_tpde_enc(self.code.try_movzx_r64_m16(dst_reg, addr)),
-                    4u32 => map_tpde_enc(self.code.try_mov_rm32(dst_reg, addr)),
-                    _ => map_tpde_enc(self.code.try_mov_rm64(dst_reg, addr)),
+                    1u32 => self.code.try_movzx_r64_m8(dst_reg, addr),
+                    2u32 => self.code.try_movzx_r64_m16(dst_reg, addr),
+                    4u32 => self.code.try_mov_rm32(dst_reg, addr),
+                    _ => self.code.try_mov_rm64(dst_reg, addr),
                 }
                 self.regs.unlock_reg(d_guard);
                 self.release_use(p_guard);
@@ -759,17 +781,17 @@ where
                         return error e;
                     }
                     width_b match {
-                        1u32 => map_tpde_enc(self.code.try_xchg_mr8(addr, Gpr64.r11)),
-                        2u32 => map_tpde_enc(self.code.try_xchg_mr16(addr, Gpr64.r11)),
-                        4u32 => map_tpde_enc(self.code.try_xchg_mr32(addr, Gpr64.r11)),
-                        _ => map_tpde_enc(self.code.try_xchg_mr64(addr, Gpr64.r11)),
+                        1u32 => self.code.try_xchg_mr8(addr, Gpr64.r11),
+                        2u32 => self.code.try_xchg_mr16(addr, Gpr64.r11),
+                        4u32 => self.code.try_xchg_mr32(addr, Gpr64.r11),
+                        _ => self.code.try_xchg_mr64(addr, Gpr64.r11),
                     }
                 } else {
                     width_b match {
-                        1u32 => map_tpde_enc(self.code.try_mov_mr8(addr, v_guard.reg)),
-                        2u32 => map_tpde_enc(self.code.try_mov_mr16(addr, v_guard.reg)),
-                        4u32 => map_tpde_enc(self.code.try_mov_mr32(addr, v_guard.reg)),
-                        _ => map_tpde_enc(self.code.try_mov_mr64(addr, v_guard.reg)),
+                        1u32 => self.code.try_mov_mr8(addr, v_guard.reg),
+                        2u32 => self.code.try_mov_mr16(addr, v_guard.reg),
+                        4u32 => self.code.try_mov_mr32(addr, v_guard.reg),
+                        _ => self.code.try_mov_mr64(addr, v_guard.reg),
                     }
                 }
                 self.release_use(v_guard);
@@ -799,7 +821,7 @@ where
                         return error e;
                     },
                 }
-                let d_guard = self.regs.lock_reg(dst_reg, out_slot.as(u32));
+                let d_guard = self.regs.lock_reg_slot(dst_reg, out_slot);
                 let r_cp = self.code.try_mov_rr64(dst_reg, v_guard.reg);
                 if r_cp is error e do {
                     self.regs.unlock_reg(d_guard);
@@ -819,17 +841,17 @@ where
                 let addr = MemAddr.base(p_guard.reg);
                 let rmw_res = if aop == .swap {
                     width_b match {
-                        1u32 => map_tpde_enc(self.code.try_xchg_mr8(addr, dst_reg)),
-                        2u32 => map_tpde_enc(self.code.try_xchg_mr16(addr, dst_reg)),
-                        4u32 => map_tpde_enc(self.code.try_xchg_mr32(addr, dst_reg)),
-                        _ => map_tpde_enc(self.code.try_xchg_mr64(addr, dst_reg)),
+                        1u32 => self.code.try_xchg_mr8(addr, dst_reg),
+                        2u32 => self.code.try_xchg_mr16(addr, dst_reg),
+                        4u32 => self.code.try_xchg_mr32(addr, dst_reg),
+                        _ => self.code.try_xchg_mr64(addr, dst_reg),
                     }
                 } else {
                     width_b match {
-                        1u32 => map_tpde_enc(self.code.try_lock_xadd_mr8(addr, dst_reg)),
-                        2u32 => map_tpde_enc(self.code.try_lock_xadd_mr16(addr, dst_reg)),
-                        4u32 => map_tpde_enc(self.code.try_lock_xadd_mr32(addr, dst_reg)),
-                        _ => map_tpde_enc(self.code.try_lock_xadd_mr64(addr, dst_reg)),
+                        1u32 => self.code.try_lock_xadd_mr8(addr, dst_reg),
+                        2u32 => self.code.try_lock_xadd_mr16(addr, dst_reg),
+                        4u32 => self.code.try_lock_xadd_mr32(addr, dst_reg),
+                        _ => self.code.try_lock_xadd_mr64(addr, dst_reg),
                     }
                 }
                 if rmw_res is error e do {
@@ -897,14 +919,14 @@ where
                         return error e;
                     },
                 }
-                let out_guard = self.regs.lock_reg(dst_reg, out_slot.as(u32));
+                let out_guard = self.regs.lock_reg_slot(dst_reg, out_slot);
                 let exp_addr = MemAddr.base(e_guard.reg);
                 let ptr_addr = MemAddr.base(p_guard.reg);
                 let r_ld = width_b match {
-                    1u32 => map_tpde_enc(self.code.try_movzx_r64_m8(Gpr64.rax, exp_addr)),
-                    2u32 => map_tpde_enc(self.code.try_movzx_r64_m16(Gpr64.rax, exp_addr)),
-                    4u32 => map_tpde_enc(self.code.try_mov_rm32(Gpr64.rax, exp_addr)),
-                    _ => map_tpde_enc(self.code.try_mov_rm64(Gpr64.rax, exp_addr)),
+                    1u32 => self.code.try_movzx_r64_m8(Gpr64.rax, exp_addr),
+                    2u32 => self.code.try_movzx_r64_m16(Gpr64.rax, exp_addr),
+                    4u32 => self.code.try_mov_rm32(Gpr64.rax, exp_addr),
+                    _ => self.code.try_mov_rm64(Gpr64.rax, exp_addr),
                 }
                 if r_ld is error e do {
                     self.regs.unlock_reg(out_guard);
@@ -915,10 +937,10 @@ where
                     return error e;
                 }
                 let r_cas = width_b match {
-                    1u32 => map_tpde_enc(self.code.try_lock_cmpxchg_mr8(ptr_addr, d_guard.reg)),
-                    2u32 => map_tpde_enc(self.code.try_lock_cmpxchg_mr16(ptr_addr, d_guard.reg)),
-                    4u32 => map_tpde_enc(self.code.try_lock_cmpxchg_mr32(ptr_addr, d_guard.reg)),
-                    _ => map_tpde_enc(self.code.try_lock_cmpxchg_mr64(ptr_addr, d_guard.reg)),
+                    1u32 => self.code.try_lock_cmpxchg_mr8(ptr_addr, d_guard.reg),
+                    2u32 => self.code.try_lock_cmpxchg_mr16(ptr_addr, d_guard.reg),
+                    4u32 => self.code.try_lock_cmpxchg_mr32(ptr_addr, d_guard.reg),
+                    _ => self.code.try_lock_cmpxchg_mr64(ptr_addr, d_guard.reg),
                 }
                 if r_cas is error e do {
                     self.regs.unlock_reg(out_guard);
@@ -947,10 +969,10 @@ where
                     return error e;
                 }
                 let r_wb = width_b match {
-                    1u32 => map_tpde_enc(self.code.try_mov_mr8(exp_addr, Gpr64.rax)),
-                    2u32 => map_tpde_enc(self.code.try_mov_mr16(exp_addr, Gpr64.rax)),
-                    4u32 => map_tpde_enc(self.code.try_mov_mr32(exp_addr, Gpr64.rax)),
-                    _ => map_tpde_enc(self.code.try_mov_mr64(exp_addr, Gpr64.rax)),
+                    1u32 => self.code.try_mov_mr8(exp_addr, Gpr64.rax),
+                    2u32 => self.code.try_mov_mr16(exp_addr, Gpr64.rax),
+                    4u32 => self.code.try_mov_mr32(exp_addr, Gpr64.rax),
+                    _ => self.code.try_mov_mr64(exp_addr, Gpr64.rax),
                 }
                 self.regs.unlock_reg(out_guard);
                 self.release_use(d_guard);
@@ -987,9 +1009,9 @@ where
                 let p_guard = self.try_load_val(self.val_slot_of(ptr_v))!;
                 let addr = MemAddr.disp(p_guard.reg, disp);
                 let pr = hint match {
-                    .prefetch_t0 => map_tpde_enc(self.code.try_prefetcht0(addr)),
-                    .prefetch_t1 => map_tpde_enc(self.code.try_prefetcht1(addr)),
-                    _ => map_tpde_enc(self.code.try_prefetchnta(addr)),
+                    .prefetch_t0 => self.code.try_prefetcht0(addr),
+                    .prefetch_t1 => self.code.try_prefetcht1(addr),
+                    _ => self.code.try_prefetchnta(addr),
                 }
                 self.release_use(p_guard);
                 pr!;

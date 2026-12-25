@@ -27,6 +27,7 @@ use tpde.{
     TPDE_FLAG_LOOP_FIXED,
     TPDE_FLAG_TRIVIALLY_RECOMP,
     TpdeRegLock,
+    TpdeSlotId,
     TpdeValueSlot,
 }
 
@@ -38,7 +39,7 @@ struct TpdeRegFile {
     locked: BitVec<16>,
     used: BitVec<16>,
     evict_cursor: u8,
-    owner: Array<?u32, 16usize>,
+    owner: Array<?TpdeSlotId, 16usize>,
 }
 
 impl TpdeRegFile {
@@ -53,7 +54,7 @@ impl TpdeRegFile {
             locked: 0,
             used: 0,
             evict_cursor: 0u8,
-            owner: Array<?u32, 16usize>.from_repeat(null),
+            owner: Array<?TpdeSlotId, 16usize>.from_repeat(null),
         }
     }
 
@@ -90,10 +91,14 @@ impl TpdeRegFile {
         null
     }
 
-    fn lock_reg(*self, reg: Gpr64, val_slot: ?u32) -> TpdeRegLock {
+    fn lock_reg(*self, reg: Gpr64, val_slot: ?TpdeSlotId) -> TpdeRegLock {
         self.locked.* = self.locked.* or reg.bit_mask();
         self.used.* = self.used.* or reg.bit_mask();
         TpdeRegLock { reg: reg, val_slot: val_slot }
+    }
+
+    fn lock_reg_slot(*self, reg: Gpr64, slot_idx: usize) -> TpdeRegLock {
+        self.lock_reg(reg, TpdeSlotId.from_usize(slot_idx))
     }
 
     fn unlock_reg(*self, guard: TpdeRegLock) {
@@ -124,15 +129,12 @@ fn map_tpde_enc(res: ![AllocErr, X86EncodeErr] T) -> ![AllocErr, X86CodegenErr] 
         X86EncodeErr.UnboundLabel => return error X86CodegenErr.EncodeFailure(X86EncodeErr.UnboundLabel),
         X86EncodeErr.BranchDisplacementOutOfRange =>
             return error X86CodegenErr.EncodeFailure(X86EncodeErr.BranchDisplacementOutOfRange),
-        X86EncodeErr.InvalidIndexRegister =>
-            return error X86CodegenErr.EncodeFailure(X86EncodeErr.InvalidIndexRegister),
-        X86EncodeErr.InvalidScale => return error X86CodegenErr.EncodeFailure(X86EncodeErr.InvalidScale),
         X86EncodeErr.InvalidRegisterForEncoding =>
             return error X86CodegenErr.EncodeFailure(X86EncodeErr.InvalidRegisterForEncoding),
-        X86EncodeErr.InvalidEvexMask =>
-            return error X86CodegenErr.EncodeFailure(X86EncodeErr.InvalidEvexMask),
-        X86EncodeErr.InvalidImmediateWidth =>
-            return error X86CodegenErr.EncodeFailure(X86EncodeErr.InvalidImmediateWidth),
+        X86EncodeErr.RelocAddendOverflow =>
+            return error X86CodegenErr.EncodeFailure(X86EncodeErr.RelocAddendOverflow),
+        X86EncodeErr.InstructionTooLong =>
+            return error X86CodegenErr.EncodeFailure(X86EncodeErr.InstructionTooLong),
         X86EncodeErr.CodeBufferOverflow =>
             return error X86CodegenErr.EncodeFailure(X86EncodeErr.CodeBufferOverflow),
         X86EncodeErr.PatchOffsetOutOfBounds =>
@@ -243,9 +245,9 @@ where
             MemAddr.disp(Gpr64.r11, 0i32)
         }
         if width_bytes <= 16u32 {
-            map_tpde_enc(self.code.try_vmovdqu_xm(dst_y.as_xmm(), addr))!;
+            self.code.try_vmovdqu_xm(dst_y.as_xmm(), addr)!;
         } else {
-            map_tpde_enc(self.code.try_vmovdqu_ym(dst_y, addr))!;
+            self.code.try_vmovdqu_ym(dst_y, addr)!;
         }
     }
 
@@ -254,7 +256,7 @@ where
         self.try_ensure_slot(val_slot)!;
         let sl = self.slots.get(val_slot).unwrap();
         if sl.is_vec_home() and sl.frame_off != 0i32 {
-            map_tpde_enc(self.code.try_lea(dst_gpr, MemAddr.disp(Gpr64.rbp, sl.frame_off)))!;
+            self.code.try_lea(dst_gpr, MemAddr.disp(Gpr64.rbp, sl.frame_off))!;
         } else {
             self.try_materialize_slot_into(val_slot, dst_gpr)!;
         }
@@ -296,13 +298,13 @@ where
     fn try_spill_reg(*self, reg: Gpr64) -> ![AllocErr, X86CodegenErr] void {
         let reg_idx = reg.raw_u8().as(usize);
         let owner? = self.regs.owner[reg_idx].* else { return; }
-        let slot_idx = owner.as(usize);
+        let slot_idx = owner.index();
         var slot = self.slots.get(slot_idx).unwrap();
         if slot.part0.reg_valid and slot.part0.modified and not slot.is_trivially_recomp() {
             if slot.frame_off == 0i32 {
                 slot.frame_off = self.alloc_frame_slot(8u32, 8u32);
             }
-            map_tpde_enc(self.code.try_mov_mr64(MemAddr.disp(Gpr64.rbp, slot.frame_off), reg))!;
+            self.code.try_mov_mr64(MemAddr.disp(Gpr64.rbp, slot.frame_off), reg)!;
             self.spill_count.* += 1u32;
         }
         slot.part0.reg_valid = false;
@@ -334,7 +336,7 @@ where
         slot.part0.modified = modified;
         slot.part0.fixed = fixed;
         self.slots.set(slot_idx, slot);
-        self.regs.owner[reg_idx].* = slot_idx.as(u32);
+        self.regs.owner[reg_idx].* = TpdeSlotId.from_usize(slot_idx);
         self.regs.assigned.* = self.regs.assigned.* or reg.bit_mask();
         self.regs.used.* = self.regs.used.* or reg.bit_mask();
         if fixed {
@@ -363,9 +365,9 @@ where
                 self.code.try_mov_ri64(dst, cval)!;
             }
         } else if slot.is_stack_addr() or slot.is_vec_home() {
-            map_tpde_enc(self.code.try_lea(dst, MemAddr.disp(Gpr64.rbp, slot.frame_off)))!;
+            self.code.try_lea(dst, MemAddr.disp(Gpr64.rbp, slot.frame_off))!;
         } else if slot.frame_off != 0i32 {
-            map_tpde_enc(self.code.try_mov_rm64(dst, MemAddr.disp(Gpr64.rbp, slot.frame_off)))!;
+            self.code.try_mov_rm64(dst, MemAddr.disp(Gpr64.rbp, slot.frame_off))!;
         } else {
             self.code.try_xor_rr32(dst, dst)!;
         }
@@ -374,13 +376,14 @@ where
     fn try_load_val(*self, val_slot: usize) -> ![AllocErr, X86CodegenErr] TpdeRegLock {
         self.try_ensure_slot(val_slot)!;
         let slot = self.slots.get(val_slot).unwrap();
+        let slot_id = TpdeSlotId.from_usize(val_slot);
         if slot.part0.reg_valid {
             let reg = Gpr64.from_u8(slot.part0.reg.as(u8)).unwrap();
-            return self.regs.lock_reg(reg, val_slot.as(u32));
+            return self.regs.lock_reg(reg, slot_id);
         }
         let reg = self.try_acquire_reg()!;
         self.try_materialize_slot_into(val_slot, reg)!;
-        let lock = self.regs.lock_reg(reg, val_slot.as(u32));
+        let lock = self.regs.lock_reg(reg, slot_id);
         self.bind_slot_reg(val_slot, reg, false, false);
         lock
     }
@@ -389,8 +392,8 @@ where
         let reg = guard.reg;
         let maybe_slot = guard.val_slot;
         self.regs.unlock_reg(guard);
-        if maybe_slot is s_u32? do {
-            let s = s_u32.as(usize);
+        if maybe_slot is sid? do {
+            let s = sid.index();
             if s < self.slots.len() {
                 var slot = self.slots.get(s).unwrap();
                 if slot.ref_count > 0u32 {
@@ -402,7 +405,7 @@ where
                     slot.part0.reg_valid = false;
                     self.slots.set(s, slot);
                     let r_idx = reg.raw_u8().as(usize);
-                    if self.regs.owner[r_idx].* == s_u32 {
+                    if self.regs.owner[r_idx].* == sid {
                         self.regs.owner[r_idx].* = null;
                         self.regs.assigned.* = self.regs.assigned.* and not reg.bit_mask();
                     }

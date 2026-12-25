@@ -4,10 +4,10 @@
 -}
 use encode.CodeBuffer;
 use errors.X86EncodeErr;
-use fixup.{FixupKind, LabelId, RelocKind}
-use isa.ModRmByte;
+use fixup.{BranchKind, FixupKind, LabelId, MachSymId, RelocKind}
+use isa.{InstImm, LegacyInst, LegacyPrefix, OpcodeBytes}
 use luna_base.deliver_domain_alloc;
-use regs.{CondCode, Gpr64, MemAddr, Scale}
+use regs.{CondCode, Gpr64, IndexReg, MemAddr, OpSize, Scale}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, deliver_alloc}
 use std.prelude.*;
 
@@ -20,31 +20,24 @@ where
     -- =========================================================================
     -- Control Flow, Labels, System & Barriers
     -- =========================================================================
-    fn try_branch_rel32(
-        *self,
-        prefix0f: bool,
-        opcode: u8,
-        label: LabelId,
-    ) -> ![AllocErr, X86EncodeErr] void {
-        if prefix0f {
-            self.try_emit_u8(0x0Fu8)!;
+    fn try_branch_rel32(*self, branch: BranchKind, label: LabelId) -> ![AllocErr, X86EncodeErr] void {
+        let opcode = branch match {
+            .jmp => OpcodeBytes.op1(0xE9u8),
+            .jcc(cc) => OpcodeBytes.op2_0f(0x80u8 + cc.raw_u8()),
+            .call => OpcodeBytes.op1(0xE8u8),
         }
-        self.try_emit_u8(opcode)!;
-        let patch_off = self.cur_offset_u32()!;
-        self.try_emit_i32(0i32)!;
+        let start = self.cur_offset_u32()!;
+        let patch_off = start + branch.near_prefix_len();
+        self.try_emit_legacy_unchecked(LegacyInst.bare(opcode, .imm = InstImm.imm32(0u32)))!;
         let next_ip = self.cur_offset_u32()!;
-        let short = when {
-            prefix0f => opcode - 0x10u8,
-            opcode == 0xE9u8 => 0xEBu8,
-            else => 0u8,
-        }
-        self.fixups.try_add_fixup(label, patch_off, next_ip, FixupKind.rel32, .short_opcode = short)!;
+        self.fixups.try_add_fixup(label, patch_off, next_ip, FixupKind.rel32, .branch = branch)!;
     }
 
-    fn try_branch_rel8(*self, opcode: u8, label: LabelId) -> ![AllocErr, X86EncodeErr] void {
-        self.try_emit_u8(opcode)!;
-        let patch_off = self.cur_offset_u32()!;
-        self.try_emit_u8(0u8)!;
+    fn try_branch_rel8(*self, branch: BranchKind, label: LabelId) -> ![AllocErr, X86EncodeErr] void {
+        let op = branch.short_opcode().unwrap();
+        let start = self.cur_offset_u32()!;
+        let patch_off = start + 1u32;
+        self.try_emit_legacy_unchecked(LegacyInst.bare(OpcodeBytes.op1(op), .imm = InstImm.imm8(0u8)))!;
         let next_ip = self.cur_offset_u32()!;
         self.fixups.try_add_fixup(label, patch_off, next_ip, FixupKind.rel8)!;
     }
@@ -85,7 +78,7 @@ where
                 )
                 and system(),
     {
-        self.try_branch_rel32(false, 0xE9u8, label)
+        self.try_branch_rel32(BranchKind.jmp, label)
     }
 
     pub fn jmp_label(*self, label: LabelId) -> !DecideAllocErr(alloc) !X86EncodeErr void
@@ -121,7 +114,7 @@ where
                 )
                 and system(),
     {
-        deliver_domain_alloc<alloc>(X86EncodeErr, self.try_branch_rel8(0xEBu8, label))
+        deliver_domain_alloc<alloc>(X86EncodeErr, self.try_branch_rel8(BranchKind.jmp, label))
     }
 
     pub fn try_jcc_label(*self, cc: CondCode, label: LabelId) -> ![AllocErr, X86EncodeErr] void
@@ -139,7 +132,7 @@ where
                 )
                 and system(),
     {
-        self.try_branch_rel32(true, 0x80u8 + cc.raw_u8(), label)
+        self.try_branch_rel32(BranchKind.jcc(cc), label)
     }
 
     pub fn jcc_label(*self, cc: CondCode, label: LabelId) -> !DecideAllocErr(alloc) !X86EncodeErr void
@@ -175,7 +168,7 @@ where
                 )
                 and system(),
     {
-        deliver_domain_alloc<alloc>(X86EncodeErr, self.try_branch_rel8(0x70u8 + cc.raw_u8(), label))
+        deliver_domain_alloc<alloc>(X86EncodeErr, self.try_branch_rel8(BranchKind.jcc(cc), label))
     }
 
     pub fn call_label(*self, label: LabelId) -> !DecideAllocErr(alloc) !X86EncodeErr void
@@ -193,10 +186,10 @@ where
                 )
                 and system(),
     {
-        deliver_domain_alloc<alloc>(X86EncodeErr, self.try_branch_rel32(false, 0xE8u8, label))
+        deliver_domain_alloc<alloc>(X86EncodeErr, self.try_branch_rel32(BranchKind.call, label))
     }
 
-    pub fn try_call_sym(*self, symbol_idx: u32) -> ![AllocErr, X86EncodeErr] void
+    pub fn try_call_sym(*self, symbol: MachSymId) -> ![AllocErr, X86EncodeErr] void
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
@@ -211,13 +204,12 @@ where
                 )
                 and system(),
     {
-        self.try_emit_u8(0xE8u8)!;
-        let patch_off = self.cur_offset_u32()!;
-        self.try_emit_i32(0i32)!;
-        self.fixups.try_add_reloc(patch_off, symbol_idx, RelocKind.plt32, -4i32)!;
+        let start = self.cur_offset_u32()!;
+        self.try_emit_legacy_unchecked(LegacyInst.bare(OpcodeBytes.op1(0xE8u8), .imm = InstImm.imm32(0u32)))!;
+        self.fixups.try_add_reloc(start + 1u32, symbol, RelocKind.plt32, -4i32)!;
     }
 
-    pub fn call_sym(*self, symbol_idx: u32) -> !DecideAllocErr(alloc) !X86EncodeErr void
+    pub fn call_sym(*self, symbol: MachSymId) -> !DecideAllocErr(alloc) !X86EncodeErr void
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
@@ -232,10 +224,10 @@ where
                 )
                 and system(),
     {
-        deliver_domain_alloc<alloc>(X86EncodeErr, self.try_call_sym(symbol_idx))
+        deliver_domain_alloc<alloc>(X86EncodeErr, self.try_call_sym(symbol))
     }
 
-    pub fn try_jmp_sym(*self, symbol_idx: u32) -> ![AllocErr, X86EncodeErr] void
+    pub fn try_jmp_sym(*self, symbol: MachSymId) -> ![AllocErr, X86EncodeErr] void
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
@@ -250,13 +242,12 @@ where
                 )
                 and system(),
     {
-        self.try_emit_u8(0xE9u8)!;
-        let patch_off = self.cur_offset_u32()!;
-        self.try_emit_i32(0i32)!;
-        self.fixups.try_add_reloc(patch_off, symbol_idx, RelocKind.plt32, -4i32)!;
+        let start = self.cur_offset_u32()!;
+        self.try_emit_legacy_unchecked(LegacyInst.bare(OpcodeBytes.op1(0xE9u8), .imm = InstImm.imm32(0u32)))!;
+        self.fixups.try_add_reloc(start + 1u32, symbol, RelocKind.plt32, -4i32)!;
     }
 
-    pub fn jmp_sym(*self, symbol_idx: u32) -> !DecideAllocErr(alloc) !X86EncodeErr void
+    pub fn jmp_sym(*self, symbol: MachSymId) -> !DecideAllocErr(alloc) !X86EncodeErr void
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
@@ -271,13 +262,11 @@ where
                 )
                 and system(),
     {
-        deliver_domain_alloc<alloc>(X86EncodeErr, self.try_jmp_sym(symbol_idx))
+        deliver_domain_alloc<alloc>(X86EncodeErr, self.try_jmp_sym(symbol))
     }
 
     fn try_indirect_ff(*self, ext: BitVec<3>, target: Gpr64) -> !AllocErr void {
-        self.try_emit_rex_opt(0, 0, 0, target.hi1(), false)!;
-        self.try_emit_u8(0xFFu8)!;
-        self.try_emit_u8(ModRmByte.reg_reg(ext, target.low3()).to_u8())!;
+        self.try_emit_legacy_unchecked(LegacyInst.gpr_rm_ext(OpSize.b32, OpcodeBytes.op1(0xFFu8), ext, target))
     }
 
     pub fn try_call_r(*self, target: Gpr64) -> !AllocErr void
@@ -631,20 +620,19 @@ where
         self.try_sub_ri32(Gpr64.rsp, 4096i32)!;
 
         -- `or qword ptr [rsp], 0` (`48 83 0C 24 00`): write-probe guard page without clobbering regs.
-        self.try_emit_u8(0x48u8)!;
-        self.try_emit_u8(0x83u8)!;
-        self.try_emit_u8(0x0Cu8)!;
-        self.try_emit_u8(0x24u8)!;
-        self.try_emit_u8(0x00u8)!;
+        let probe_inst = LegacyInst.gpr_mem_ext(
+            OpSize.b64,
+            OpcodeBytes.op1(0x83u8),
+            1,
+            MemAddr.base(Gpr64.rsp),
+            .imm = InstImm.imm8(0u8),
+        );
+        self.try_emit_legacy_unchecked(probe_inst)!;
         self.try_sub_ri32(Gpr64.r11, 4096i32)!;
         self.try_jmp_label(loop_lbl)!;
         self.bind_label(done_lbl)!;
         self.try_sub_rr64(Gpr64.rsp, Gpr64.r11)!;
-        self.try_emit_u8(0x48u8)!;
-        self.try_emit_u8(0x83u8)!;
-        self.try_emit_u8(0x0Cu8)!;
-        self.try_emit_u8(0x24u8)!;
-        self.try_emit_u8(0x00u8)!;
+        self.try_emit_legacy_unchecked(probe_inst)!;
     }
 
     -- Copy exactly RCX bytes. Unsigned distance also covers dst < src.
@@ -656,18 +644,20 @@ where
         self.try_mov_ri32(Gpr64.rcx, bytes)!;
         self.try_sub_rr64(Gpr64.rdi, Gpr64.rsi)!;
         self.try_cmp_rr64(Gpr64.rdi, Gpr64.rcx)!;
-        self.try_lea(Gpr64.rdi, MemAddr.indexed(Gpr64.rdi, Gpr64.rsi, Scale.x1, 0i32))!;
+        self.try_lea(Gpr64.rdi, MemAddr.indexed(Gpr64.rdi, IndexReg.rsi, Scale.x1, 0i32))!;
         self.try_jcc_label(CondCode.ae, forward)!;
-        self.try_lea(Gpr64.rdi, MemAddr.indexed(Gpr64.rdi, Gpr64.rcx, Scale.x1, -1i32))!;
-        self.try_lea(Gpr64.rsi, MemAddr.indexed(Gpr64.rsi, Gpr64.rcx, Scale.x1, -1i32))!;
-        self.try_emit_u8(0xfdu8)!; -- std
-        self.try_emit_u8(0xf3u8)!;
-        self.try_emit_u8(0xa4u8)!; -- rep movsb
-        self.try_emit_u8(0xfcu8)!; -- cld
+        self.try_lea(Gpr64.rdi, MemAddr.indexed(Gpr64.rdi, IndexReg.rcx, Scale.x1, -1i32))!;
+        self.try_lea(Gpr64.rsi, MemAddr.indexed(Gpr64.rsi, IndexReg.rcx, Scale.x1, -1i32))!;
+        self.try_emit_legacy_unchecked(LegacyInst.bare(OpcodeBytes.op1(0xFDu8)))!; -- std
+        self.try_emit_legacy_unchecked(
+            LegacyInst.bare(OpcodeBytes.op1(0xA4u8), .prefix = LegacyPrefix.pf3),
+        )!; -- rep movsb
+        self.try_emit_legacy_unchecked(LegacyInst.bare(OpcodeBytes.op1(0xFCu8)))!; -- cld
         self.try_jmp_label(done)!;
         self.bind_label(forward)!;
-        self.try_emit_u8(0xf3u8)!;
-        self.try_emit_u8(0xa4u8)!;
+        self.try_emit_legacy_unchecked(
+            LegacyInst.bare(OpcodeBytes.op1(0xA4u8), .prefix = LegacyPrefix.pf3),
+        )!;
         self.bind_label(done)!;
     }
 }

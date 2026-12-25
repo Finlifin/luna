@@ -3,8 +3,8 @@
     `CodeBuffer` via `impl:bmi`.
 -}
 use encode.CodeBuffer;
-use isa.{ModRmByte, VecLen, VexMap, VexPp}
-use regs.Gpr64;
+use isa.{EncodedMem, LegacyInst, LegacyPrefix, OpcodeBytes, VexInst, VexLen, VexMap, VexPp}
+use regs.{Gpr64, OpSize}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, deliver_alloc}
 use std.prelude.*;
 
@@ -18,33 +18,23 @@ where
     -- Bit Manipulation: POPCNT, LZCNT, TZCNT, BMI1, BMI2
     -- =========================================================================
     fn try_f3_0f_rr64(*self, opcode: u8, dst: Gpr64, src: Gpr64) -> !AllocErr void {
-        self.try_emit_u8(0xF3u8)!;
-        self.try_emit_rex_opt(1, dst.hi1(), 0, src.hi1(), true)!;
-        self.try_emit_u8(0x0Fu8)!;
-        self.try_emit_u8(opcode)!;
-        self.try_emit_u8(ModRmByte.reg_reg(dst.low3(), src.low3()).to_u8())!;
+        self.try_emit_legacy_unchecked(
+            LegacyInst.gpr_rm_r(OpSize.b64, OpcodeBytes.op2_0f(opcode), src, dst, .prefix = LegacyPrefix.pf3),
+        )
     }
 
     fn try_f3_0f_rr32(*self, opcode: u8, dst: Gpr64, src: Gpr64) -> !AllocErr void {
-        self.try_emit_u8(0xF3u8)!;
-        self.try_emit_rex_opt(0, dst.hi1(), 0, src.hi1(), false)!;
-        self.try_emit_u8(0x0Fu8)!;
-        self.try_emit_u8(opcode)!;
-        self.try_emit_u8(ModRmByte.reg_reg(dst.low3(), src.low3()).to_u8())!;
+        self.try_emit_legacy_unchecked(
+            LegacyInst.gpr_rm_r(OpSize.b32, OpcodeBytes.op2_0f(opcode), src, dst, .prefix = LegacyPrefix.pf3),
+        )
     }
 
     fn try_0f_rr64(*self, opcode: u8, dst: Gpr64, src: Gpr64) -> !AllocErr void {
-        self.try_emit_rex_opt(1, dst.hi1(), 0, src.hi1(), true)!;
-        self.try_emit_u8(0x0Fu8)!;
-        self.try_emit_u8(opcode)!;
-        self.try_emit_u8(ModRmByte.reg_reg(dst.low3(), src.low3()).to_u8())!;
+        self.try_emit_legacy_unchecked(LegacyInst.gpr_rm_r(OpSize.b64, OpcodeBytes.op2_0f(opcode), src, dst))
     }
 
     fn try_0f_rr32(*self, opcode: u8, dst: Gpr64, src: Gpr64) -> !AllocErr void {
-        self.try_emit_rex_opt(0, dst.hi1(), 0, src.hi1(), false)!;
-        self.try_emit_u8(0x0Fu8)!;
-        self.try_emit_u8(opcode)!;
-        self.try_emit_u8(ModRmByte.reg_reg(dst.low3(), src.low3()).to_u8())!;
+        self.try_emit_legacy_unchecked(LegacyInst.gpr_rm_r(OpSize.b32, OpcodeBytes.op2_0f(opcode), src, dst))
     }
 
     pub fn try_bsf_rr64(*self, dst: Gpr64, src: Gpr64) -> !AllocErr void
@@ -240,9 +230,18 @@ where
     }
 
     fn try_bmi1_unary64(*self, ext: BitVec<3>, dst: Gpr64, src: Gpr64) -> !AllocErr void {
-        self.try_emit_vex(VexMap.map_0f38, VexPp.none, VecLen.l128, 1, 0, 0, src.hi1(), dst'bitvec[0..4])!;
-        self.try_emit_u8(0xF3u8)!;
-        self.try_emit_u8(ModRmByte.reg_reg(ext, src.low3()).to_u8())!;
+        self.try_emit_vex_unchecked(
+            VexInst {
+                map: VexMap.map_0f38,
+                pp: VexPp.none,
+                len: VexLen.l128,
+                w: 1,
+                r_ext: 0,
+                vvvv: dst'bitvec[0..4],
+                opcode: 0xF3u8,
+                payload: EncodedMem.reg_reg(ext, src.low3(), src.hi1()),
+            },
+        )
     }
 
     pub fn try_blsr_rr64(*self, dst: Gpr64, src: Gpr64) -> !AllocErr void
@@ -301,19 +300,18 @@ where
         vvvv_reg: Gpr64,
         rm_reg: Gpr64,
     ) -> !AllocErr void {
-        self
-            .try_emit_vex(
-                VexMap.map_0f38,
-                pp,
-                VecLen.l128,
-                1,
-                reg_dst.hi1(),
-                0,
-                rm_reg.hi1(),
-                vvvv_reg'bitvec[0..4],
-            )!;
-        self.try_emit_u8(opcode)!;
-        self.try_emit_u8(ModRmByte.reg_reg(reg_dst.low3(), rm_reg.low3()).to_u8())!;
+        self.try_emit_vex_unchecked(
+            VexInst {
+                map: VexMap.map_0f38,
+                pp: pp,
+                len: VexLen.l128,
+                w: 1,
+                r_ext: reg_dst.hi1(),
+                vvvv: vvvv_reg'bitvec[0..4],
+                opcode: opcode,
+                payload: EncodedMem.reg_reg(reg_dst.low3(), rm_reg.low3(), rm_reg.hi1()),
+            },
+        )
     }
 
     {- BMI1 `ANDN dst, src1, src2`: `dst = (~src1) & src2` (VEX.LZ.0F38.W1 F2 /r). -}

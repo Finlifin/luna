@@ -5,6 +5,7 @@
 use builtin.fmt.{ByteWriter, Debug, Display}
 use errors.X86EncodeErr;
 use luna_base.deliver_domain_alloc;
+use regs.CondCode;
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
 
@@ -41,6 +42,76 @@ impl LabelId {
     pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
 
     pub pure fn index(self) -> usize = self'bitvec.as(usize);
+}
+
+{- 4B zero-niche code byte offset (`0..0x8000_0000`, matching 2 GiB buffer cap); high bit forms `?CodeOffset` niche. -}
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+pub enum CodeOffset {
+    at: 0..0x8000_0000,
+}
+
+impl Clone for CodeOffset {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for CodeOffset {}
+
+impl Eq for CodeOffset {
+    fn eq(*self, other: *Self) -> bool = self.*.raw_u32() == other.*.raw_u32();
+}
+
+impl Debug for CodeOffset {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("CodeOffset(")!;
+        let v = self.*.raw_u32();
+        v.as(Debug).write_debug(output)!;
+        output.write_str(")")
+    }
+}
+
+impl CodeOffset {
+    pub pure fn new(raw: u32) -> ?Self = Self.try_from(raw);
+
+    pub pure fn from_usize(n: usize) -> ?Self {
+        return null while n > 0x7FFF_FFFFusize;
+        Self.try_from(n.as(u32))
+    }
+
+    pub pure fn raw_u32(self) -> u32 = self'bitvec.as(u32);
+
+    pub pure fn index(self) -> usize = self'bitvec.as(usize);
+}
+
+pub use luna_mach_ir.MachSymId;
+
+{- Strongly-typed intra-function branch kind replacing magic `short_opcode` byte arithmetic. -}
+pub enum BranchKind {
+    jmp,
+    jcc(CondCode),
+    call,
+}
+
+derive Clone, Copy, Eq, Debug for BranchKind;
+
+impl BranchKind {
+    pub pure fn near_prefix_len(self) -> u32 {
+        self match {
+            .jmp or .call => 1u32,
+            .jcc(_) => 2u32,
+        }
+    }
+
+    pub pure fn short_opcode(self) -> ?u8 {
+        self match {
+            .jmp => 0xEBu8,
+            .jcc(cc) => 0x70u8 + cc.raw_u8(),
+            .call => null,
+        }
+    }
+
+    pub pure fn is_relaxable(self) -> bool = self.short_opcode().is_some();
 }
 
 {- Exact System V AMD64 psABI `R_X86_64_*` relocation codes (1B zero-niche handle). -}
@@ -108,23 +179,21 @@ impl FixupKind {
     }
 }
 
-{- Recorded intra-function branch displacement patch site (16B zero-padding POD). -}
+{- Recorded intra-function branch displacement patch site (16B compact POD). -}
 pub struct LabelFixup {
     pub label: LabelId,
     pub patch_off: u32,
     pub next_ip_off: u32,
     pub kind: FixupKind,
-    -- Zero unless the encoder supplies a rel8 alternative for a local branch.
-    pub short_opcode: u8,
-    pub _pad1: u16,
+    pub branch: ?BranchKind,
 }
 
 derive Clone, Copy, Eq, Debug for LabelFixup;
 
-{- Recorded external/inter-CGU relocation site (16B zero-padding POD). -}
+{- Recorded external/inter-CGU relocation site (16B compact POD; `symbol == null` denotes a section-local/cross-section reloc). -}
 pub struct CodeReloc {
     pub offset: u32,
-    pub symbol_idx: u32,
+    pub symbol: ?MachSymId,
     pub addend: i32,
     pub kind: RelocKind,
     pub _pad0: u8,
@@ -133,8 +202,9 @@ pub struct CodeReloc {
 
 derive Clone, Copy, Eq, Debug for CodeReloc;
 
+{- 4B zero-niche label entry (`Type.size_of(LabelEntry) == 4usize`). -}
 pub struct LabelEntry {
-    pub bound_offset: ?u32,
+    pub bound_offset: ?CodeOffset,
 }
 
 derive Clone, Copy, Eq, Debug for LabelEntry;
@@ -209,7 +279,7 @@ where
 
     pub fn relocs_slice(*self) -> &self.relocs_view() Slice<CodeReloc> = self.relocs.as_slice();
 
-    pub fn label_offset(*self, label: LabelId) -> ?u32 {
+    pub fn label_offset(*self, label: LabelId) -> ?CodeOffset {
         let entry? = self.labels.get(label.index()) else { return null; }
         entry.bound_offset
     }
@@ -244,7 +314,7 @@ where
         deliver_domain_alloc<alloc>(X86EncodeErr, self.try_alloc_label())
     }
 
-    pub fn bind_label(*self, label: LabelId, offset: u32) -> !X86EncodeErr void
+    pub fn bind_label(*self, label: LabelId, offset: CodeOffset) -> !X86EncodeErr void
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
@@ -270,7 +340,7 @@ where
         patch_off: u32,
         next_ip_off: u32,
         kind: FixupKind,
-        .short_opcode: u8 = 0u8,
+        .branch: ?BranchKind = null,
     ) -> ![AllocErr, X86EncodeErr] void
     where
         outcomes
@@ -291,8 +361,7 @@ where
                     patch_off: patch_off,
                     next_ip_off: next_ip_off,
                     kind: kind,
-                    short_opcode: short_opcode,
-                    _pad1: 0u16,
+                    branch: branch,
                 },
             )!;
     }
@@ -303,6 +372,7 @@ where
         patch_off: u32,
         next_ip_off: u32,
         kind: FixupKind,
+        .branch: ?BranchKind = null,
     ) -> !DecideAllocErr(alloc) !X86EncodeErr void
     where
         outcomes
@@ -312,13 +382,16 @@ where
                 and kill(self.fixups_view(), .heap)
                 and system(),
     {
-        deliver_domain_alloc<alloc>(X86EncodeErr, self.try_add_fixup(label, patch_off, next_ip_off, kind))
+        deliver_domain_alloc<alloc>(
+            X86EncodeErr,
+            self.try_add_fixup(label, patch_off, next_ip_off, kind, .branch = branch),
+        )
     }
 
     pub fn try_add_reloc(
         *self,
         offset: u32,
-        symbol_idx: u32,
+        symbol: MachSymId,
         kind: RelocKind,
         addend: i32,
     ) -> !AllocErr void
@@ -335,7 +408,35 @@ where
             .try_push(
                 CodeReloc {
                     offset: offset,
-                    symbol_idx: symbol_idx,
+                    symbol: symbol,
+                    addend: addend,
+                    kind: kind,
+                    _pad0: 0u8,
+                    _pad1: 0u16,
+                },
+            )!;
+    }
+
+    pub fn try_add_section_reloc(
+        *self,
+        offset: u32,
+        kind: RelocKind,
+        addend: i32,
+    ) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.relocs_view(), .heap)
+                and system(),
+    {
+        self
+            .relocs
+            .try_push(
+                CodeReloc {
+                    offset: offset,
+                    symbol: null,
                     addend: addend,
                     kind: kind,
                     _pad0: 0u8,
@@ -347,7 +448,7 @@ where
     pub fn add_reloc(
         *self,
         offset: u32,
-        symbol_idx: u32,
+        symbol: MachSymId,
         kind: RelocKind,
         addend: i32,
     ) -> !DecideAllocErr(alloc) void
@@ -359,7 +460,16 @@ where
                 and kill(self.relocs_view(), .heap)
                 and system(),
     {
-        deliver_alloc<alloc>(self.try_add_reloc(offset, symbol_idx, kind, addend))
+        deliver_alloc<alloc>(self.try_add_reloc(offset, symbol, kind, addend))
+    }
+
+    {- Verify every allocated label has been bound before finalizing machine bytes. -}
+    pub fn verify_all_labels_bound(*self) -> !X86EncodeErr void {
+        for i in 0usize..self.labels.len() {
+            if self.labels.get(i).unwrap().bound_offset.is_none() {
+                return error X86EncodeErr.UnboundLabel;
+            }
+        }
     }
 
     {- Resolve all recorded intra-function label fixups in-place into `code`. -}
@@ -369,7 +479,7 @@ where
             let fx = self.fixups.get(i).unwrap();
             let entry? = self.labels.get(fx.label.index()) else { return error X86EncodeErr.InvalidLabel; }
             let target? = entry.bound_offset else { return error X86EncodeErr.UnboundLabel; }
-            let delta = target.as(i64) - fx.next_ip_off.as(i64);
+            let delta = target.raw_u32().as(i64) - fx.next_ip_off.as(i64);
             let patch_at = fx.patch_off.as(usize);
             let width = fx.kind.width_bytes();
             let end_at? = patch_at.checked_add(width) else {
@@ -426,7 +536,7 @@ where
             i.fmt(output)!;
             output.write_str(" ")!;
             if entry.bound_offset is off? do {
-                off.fmt(output)!;
+                off.raw_u32().fmt(output)!;
             } else {
                 output.write_str("unbound")!;
             }
@@ -453,7 +563,11 @@ where
             output.write_str(") (off ")!;
             r.offset.fmt(output)!;
             output.write_str(") (sym ")!;
-            r.symbol_idx.fmt(output)!;
+            if r.symbol is sym? do {
+                sym.raw_u32().fmt(output)!;
+            } else {
+                output.write_str("section")!;
+            }
             output.write_str(") (addend ")!;
             r.addend.fmt(output)!;
             output.write_str("))")!;

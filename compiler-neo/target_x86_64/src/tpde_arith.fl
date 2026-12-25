@@ -10,6 +10,7 @@
     - Every `Linear` `TpdeRegLock` guard is unlocked/released on all error paths.
 -}
 use errors.X86CodegenErr;
+use isa.PclmulCtrl;
 use isel_state.{scalar_float_bit_width, scalar_int_bit_width}
 use luna_flow_ir.{
     FlowCmpKind,
@@ -54,7 +55,7 @@ where
                 return error e;
             },
         }
-        let d_guard = self.regs.lock_reg(dst_reg, out_slot.as(u32));
+        let d_guard = self.regs.lock_reg_slot(dst_reg, out_slot);
         let l_reg = l_guard.reg;
         var used_r11 = false;
         let u_res: ![AllocErr, X86CodegenErr] void = bin_op match {
@@ -199,7 +200,7 @@ where
                                     self.release_use(l_guard);
                                     return error e;
                                 }
-                                let r2 = self.code.try_shl_ri8(Gpr64.r11, 16u8);
+                                let r2 = self.code.try_shl_ri8(Gpr64.r11, 16u6);
                                 if r2 is error e do {
                                     self.regs.unlock_reg(d_guard);
                                     self.release_use(l_guard);
@@ -221,7 +222,7 @@ where
                                     self.release_use(l_guard);
                                     return error e;
                                 }
-                                let r2 = self.code.try_shl_ri8(Gpr64.r11, 24u8);
+                                let r2 = self.code.try_shl_ri8(Gpr64.r11, 24u6);
                                 if r2 is error e do {
                                     self.regs.unlock_reg(d_guard);
                                     self.release_use(l_guard);
@@ -264,7 +265,7 @@ where
                 return error e;
             },
         }
-        let d_guard = self.regs.lock_reg(dst_reg, out_slot.as(u32));
+        let d_guard = self.regs.lock_reg_slot(dst_reg, out_slot);
         if feats.pclmul {
             self.vec_used.* = (self.vec_used.*'bitvec or 0xC000u16'bitvec).as(u16);
             let x14 = XmmReg.from_u8(14u8).unwrap();
@@ -281,7 +282,7 @@ where
                 self.release_use(l_guard);
                 return error e;
             }
-            let p2 = self.code.try_pclmulqdq_xxi(x15, x14, 0u8);
+            let p2 = self.code.try_pclmulqdq_xxi(x15, x14, PclmulCtrl.lo_lo());
             if p2 is error e do {
                 self.regs.unlock_reg(d_guard);
                 self.release_use(l_guard);
@@ -301,7 +302,7 @@ where
             self.release_use(l_guard);
             return error e;
         }
-        let shifts = [1u8, 2u8, 4u8, 8u8, 16u8, 32u8];
+        let shifts = [1u6, 2u6, 4u6, 8u6, 16u6, 32u6];
         for si in 0usize..6usize {
             let m1 = self.code.try_mov_rr64(Gpr64.r11, dst_reg);
             if m1 is error e do {
@@ -372,7 +373,7 @@ where
                 return error e;
             },
         }
-        let d_guard = self.regs.lock_reg(dst_reg, out_slot.as(u32));
+        let d_guard = self.regs.lock_reg_slot(dst_reg, out_slot);
         let r1 = self.code.try_mov_rr64(Gpr64.r11, e_guard.reg);
         if r1 is error e do {
             self.regs.unlock_reg(d_guard);
@@ -422,7 +423,7 @@ where
                 return error e;
             },
         }
-        let d_guard = self.regs.lock_reg(dst_reg, out_slot.as(u32));
+        let d_guard = self.regs.lock_reg_slot(dst_reg, out_slot);
         let r_imm = if bin_op == .int_mul {
             self.code.try_imul_rri32(dst_reg, l_guard.reg, imm)
         } else {
@@ -462,19 +463,20 @@ where
                 return error e;
             },
         }
-        let d_guard = self.regs.lock_reg(dst_reg, out_slot.as(u32));
+        let d_guard = self.regs.lock_reg_slot(dst_reg, out_slot);
         let r0 = self.code.try_mov_rr64(dst_reg, l_guard.reg);
         if r0 is error e do {
             self.regs.unlock_reg(d_guard);
             self.release_use(l_guard);
             return error e;
         }
+        let sh6 = sh'bitvec[0..6].as(u6);
         let r_sh = bin_op match {
-            .bit_shl => self.code.try_shl_ri8(dst_reg, sh),
-            .bit_shr => self.code.try_shr_ri8(dst_reg, sh),
-            .bit_sar => self.code.try_sar_ri8(dst_reg, sh),
-            .bit_rotl => self.code.try_rol_ri8(dst_reg, sh),
-            _ => self.code.try_ror_ri8(dst_reg, sh),
+            .bit_shl => self.code.try_shl_ri8(dst_reg, sh6),
+            .bit_shr => self.code.try_shr_ri8(dst_reg, sh6),
+            .bit_sar => self.code.try_sar_ri8(dst_reg, sh6),
+            .bit_rotl => self.code.try_rol_ri8(dst_reg, sh6),
+            _ => self.code.try_ror_ri8(dst_reg, sh6),
         }
         self.regs.unlock_reg(d_guard);
         self.release_use(l_guard);
@@ -494,16 +496,16 @@ where
             },
             div_w == 16u32 => {
                 if is_signed {
-                    self.code.try_shl_ri8(reg, 48u8)!;
-                    self.code.try_sar_ri8(reg, 48u8)!;
+                    self.code.try_shl_ri8(reg, 48u6)!;
+                    self.code.try_sar_ri8(reg, 48u6)!;
                 } else {
                     self.code.try_movzx_r64_r16(reg, reg)!;
                 }
             },
             div_w == 8u32 => {
                 if is_signed {
-                    self.code.try_shl_ri8(reg, 56u8)!;
-                    self.code.try_sar_ri8(reg, 56u8)!;
+                    self.code.try_shl_ri8(reg, 56u6)!;
+                    self.code.try_sar_ri8(reg, 56u6)!;
                 } else {
                     self.code.try_movzx_r64_r8(reg, reg)!;
                 }
@@ -620,7 +622,7 @@ where
                 return error e;
             },
         }
-        let d_guard = self.regs.lock_reg(dst_reg, out_slot.as(u32));
+        let d_guard = self.regs.lock_reg_slot(dst_reg, out_slot);
         let l_reg = l_guard.reg;
         let r_reg = r_guard.reg;
 
@@ -810,9 +812,9 @@ where
                     return error e;
                 }
                 let r3 = if bin_op == .int_mulhi_u32 {
-                    self.code.try_shr_ri8(dst_reg, 32u8)
+                    self.code.try_shr_ri8(dst_reg, 32u6)
                 } else {
-                    self.code.try_sar_ri8(dst_reg, 32u8)
+                    self.code.try_sar_ri8(dst_reg, 32u6)
                 }
                 self.regs.unlock_reg(d_guard);
                 self.release_use(r_guard);
@@ -831,14 +833,14 @@ where
                 let y0 = YmmReg.from_u8(0u8).unwrap();
                 let y1 = YmmReg.from_u8(1u8).unwrap();
                 let y2 = YmmReg.from_u8(2u8).unwrap();
-                let r0 = map_tpde_enc(self.code.try_vmovdqu_ym(y0, MemAddr.base(l_reg)));
+                let r0 = self.code.try_vmovdqu_ym(y0, MemAddr.base(l_reg));
                 if r0 is error e do {
                     self.regs.unlock_reg(d_guard);
                     self.release_use(r_guard);
                     self.release_use(l_guard);
                     return error e;
                 }
-                let r1 = map_tpde_enc(self.code.try_vmovdqu_ym(y1, MemAddr.base(r_reg)));
+                let r1 = self.code.try_vmovdqu_ym(y1, MemAddr.base(r_reg));
                 if r1 is error e do {
                     self.regs.unlock_reg(d_guard);
                     self.release_use(r_guard);
@@ -922,7 +924,7 @@ where
                 return error e;
             },
         }
-        let d_guard = self.regs.lock_reg(dst_reg, out_slot.as(u32));
+        let d_guard = self.regs.lock_reg_slot(dst_reg, out_slot);
         var used_r11 = false;
         let res2: ![AllocErr, X86CodegenErr] void = sub_op match {
             2u32 =>
@@ -1026,7 +1028,7 @@ where
                 return error e;
             },
         }
-        let d_guard = self.regs.lock_reg(dst_reg, out_slot.as(u32));
+        let d_guard = self.regs.lock_reg_slot(dst_reg, out_slot);
         let r1 = self.code.try_mov_rr64(dst_reg, l_guard.reg);
         if r1 is error e do {
             self.regs.unlock_reg(d_guard);
@@ -1099,7 +1101,7 @@ where
                 return error e;
             },
         }
-        let d_guard = self.regs.lock_reg(dst_reg, out_slot.as(u32));
+        let d_guard = self.regs.lock_reg_slot(dst_reg, out_slot);
         let f_res =
             map_tpde_enc(self.code.try_emit_float_unary_gp(dst_reg, s_guard.reg, un_op, width_bits));
         self.regs.unlock_reg(d_guard);
@@ -1153,7 +1155,7 @@ where
                 return error e;
             },
         }
-        let d_guard = self.regs.lock_reg(dst_reg, out_slot.as(u32));
+        let d_guard = self.regs.lock_reg_slot(dst_reg, out_slot);
         let f_res =
             map_tpde_enc(
                 self.code.try_emit_float_binary_gp(dst_reg, l_guard.reg, r_guard.reg, bin_op, width_bits),
@@ -1192,7 +1194,7 @@ where
                 return error e;
             },
         }
-        let d_guard = self.regs.lock_reg(dst_reg, out_slot.as(u32));
+        let d_guard = self.regs.lock_reg_slot(dst_reg, out_slot);
         let conv_raw = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
         let conv_kind = FlowScalarConvKind.from_code(conv_raw).unwrap_or(FlowScalarConvKind.identity);
         let c_res: ![AllocErr, X86CodegenErr] void = if hot.op == .scalar_conv and conv_raw >= 2u32 {
@@ -1247,7 +1249,7 @@ where
                     return error e;
                 },
             }
-            let d_guard = self.regs.lock_reg(dst_reg, out_slot.as(u32));
+            let d_guard = self.regs.lock_reg_slot(dst_reg, out_slot);
             let sh_res = if feats.bmi2 {
                 self.code.try_shrx_rrr64(dst_reg, s_guard.reg, i_guard.reg)
             } else {
@@ -1371,7 +1373,7 @@ where
                 return error e;
             },
         }
-        let d_guard = self.regs.lock_reg(dst_reg, out_slot.as(u32));
+        let d_guard = self.regs.lock_reg_slot(dst_reg, out_slot);
         if width_bits == 0u32 {
             let rz = self.code.try_xor_rr32(dst_reg, dst_reg);
             self.regs.unlock_reg(d_guard);
@@ -1385,7 +1387,7 @@ where
                 return error e;
             }
             if shift_bits > 0u32 {
-                let r2 = self.code.try_shr_ri8(dst_reg, shift_bits.as(u8));
+                let r2 = self.code.try_shr_ri8(dst_reg, shift_bits'bitvec[0..6].as(u6));
                 if r2 is error e do {
                     self.regs.unlock_reg(d_guard);
                     self.release_use(s_guard);
@@ -1450,7 +1452,7 @@ where
                 return error e;
             },
         }
-        let d_guard = self.regs.lock_reg(dst_reg, out_slot.as(u32));
+        let d_guard = self.regs.lock_reg_slot(dst_reg, out_slot);
         if hot.op == .bit_concat {
             -- MSB-first Flurry `a ++ b` (`iir/src/views.fl:721`): val_in[0] = hi, val_in[1] = lo!
             let lo_bits = graph.packet_aux(pkt, 0usize).unwrap_or(8u32).min(63u32);
@@ -1461,7 +1463,7 @@ where
                 self.release_use(g0);
                 return error e;
             }
-            let r2 = self.code.try_shl_ri8(dst_reg, lo_bits.as(u8));
+            let r2 = self.code.try_shl_ri8(dst_reg, lo_bits'bitvec[0..6].as(u6));
             if r2 is error e do {
                 self.regs.unlock_reg(d_guard);
                 self.release_use(g1);
@@ -1547,7 +1549,7 @@ where
                     return error e;
                 }
                 if start_bits > 0u32 {
-                    let i3 = self.code.try_shl_ri8(Gpr64.r11, start_bits.as(u8));
+                    let i3 = self.code.try_shl_ri8(Gpr64.r11, start_bits'bitvec[0..6].as(u6));
                     if i3 is error e do {
                         self.regs.unlock_reg(d_guard);
                         self.release_use(g1);
@@ -1604,7 +1606,7 @@ where
                     return error e;
                 },
             }
-            let d_guard = self.regs.lock_reg(dst_reg, out_slot.as(u32));
+            let d_guard = self.regs.lock_reg_slot(dst_reg, out_slot);
             let c_res =
                 map_tpde_enc(self.code.try_emit_float_cmp_gp(dst_reg, l_guard.reg, r_guard.reg, cmp_kind, float_bits));
             self.regs.unlock_reg(d_guard);
@@ -1644,7 +1646,7 @@ where
                     return error e;
                 },
             }
-            let d_guard = self.regs.lock_reg(dst_reg, out_slot.as(u32));
+            let d_guard = self.regs.lock_reg_slot(dst_reg, out_slot);
             let r1 = if is_w32 {
                 self.code.try_cmp_ri32_w32(l_guard.reg, imm)
             } else {
@@ -1684,7 +1686,7 @@ where
                 return error e;
             },
         }
-        let d_guard = self.regs.lock_reg(dst_reg, out_slot.as(u32));
+        let d_guard = self.regs.lock_reg_slot(dst_reg, out_slot);
         let r1 = if is_w32 {
             self.code.try_cmp_rr32(l_guard.reg, r_guard.reg)
         } else {

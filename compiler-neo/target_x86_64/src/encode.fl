@@ -6,27 +6,49 @@
 -}
 use builtin.fmt.{ByteWriter, Display}
 use errors.X86EncodeErr;
-use fixup.{CodeReloc, FixupKind, FixupTable, FixupTableDisplay, LabelFixup, LabelId, RelocKind}
+use fixup.{
+    BranchKind,
+    CodeOffset,
+    CodeReloc,
+    FixupKind,
+    FixupTable,
+    FixupTableDisplay,
+    LabelFixup,
+    LabelId,
+    MachSymId,
+    RelocKind,
+}
 use isa.{
+    Avx2Cap,
+    Avx512BwCap,
+    Disp8Scale,
+    EncodedInst,
     EncodedMem,
-    EvexMask,
+    EvexInst,
+    EvexLen,
     EvexP0,
     EvexP1,
     EvexP2,
+    InstImm,
+    LegacyInst,
+    LegacyPrefix,
     ModRmByte,
+    OpcodeBytes,
     RexByte,
-    VecLen,
     Vex2Byte1,
     Vex3Byte1,
     Vex3Byte2,
+    VexInst,
+    VexLen,
     VexMap,
     VexPp,
+    WriteMask,
     encode_mem_operand,
     encode_mem_operand_scaled,
     fits_i8,
 }
 use luna_base.deliver_domain_alloc;
-use regs.{CondCode, Gpr64, KMaskReg, MemAddr, XmmReg, YmmReg, ZmmReg}
+use regs.{ActiveMaskReg, CondCode, Gpr64, IndexReg, KMaskReg, MemAddr, OpSize, XmmReg, YmmReg, ZmmReg}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
 use std.prelude.*;
 
@@ -105,24 +127,129 @@ where
 
     pub fn is_empty(*self) -> bool = self.bytes.is_empty();
 
-    pub fn as_bytes(*self) -> &self.buffer() Slice<u8> = self.bytes.as_slice();
+    -- Crate-private access to in-progress bytes (used by relaxation/prologue rotation/Display);
+    -- external consumers must call `finish(self) -> !X86EncodeErr ResolvedCode` to obtain bytes.
+    fn raw_bytes_in_progress(*self) -> &self.buffer() Slice<u8> = self.bytes.as_slice();
 
     pub fn relocs(*self) -> &self.fixups_relocs_view() Slice<CodeReloc> = self.fixups.relocs_slice();
 
     pub fn fixup_table(*self) -> &self.fixups *FixupTable<.A = A, .allocator = alloc> = self.fixups;
 
-    pub fn cur_offset_u32(*self) -> !X86EncodeErr u32 {
-        let n = self.bytes.len();
-        if n > 0x7FFF_FFFFusize {
+    pub fn cur_offset(*self) -> !X86EncodeErr CodeOffset {
+        let off? = CodeOffset.from_usize(self.bytes.len()) else {
             return error X86EncodeErr.CodeBufferOverflow;
         }
-        n.as(u32)
+        off
+    }
+
+    pub fn cur_offset_u32(*self) -> !X86EncodeErr u32 {
+        let off = self.cur_offset()!;
+        off.raw_u32()
     }
 
     -- =========================================================================
-    -- Low-level byte & prefix primitives
+    -- Structured Atomic Instruction Emission (Canonical Prefix Order + <= 15B)
     -- =========================================================================
-    pub fn try_emit_u8(*self, b: u8) -> !AllocErr void
+    pub fn try_emit_encoded(*self, inst: EncodedInst) -> !AllocErr void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        let n = inst.len_usize();
+        self.bytes.try_reserve(n)!;
+        for i in 0usize..n {
+            self.bytes.try_push(inst.bytes[i].*)!;
+        }
+    }
+
+    pub fn try_emit_legacy(*self, inst: LegacyInst) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        let encoded = inst.try_encode()!;
+        self.try_emit_encoded(encoded)
+    }
+
+    pub fn try_emit_vex_inst(*self, inst: VexInst) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        let encoded = inst.try_encode()!;
+        self.try_emit_encoded(encoded)
+    }
+
+    pub fn try_emit_evex_inst(*self, inst: EvexInst) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        let encoded = inst.try_encode()!;
+        self.try_emit_encoded(encoded)
+    }
+
+    {- ISA-gated VEX emitter requiring an `Avx2Cap` proof token minted from `IsaFeatureMask`. -}
+    pub fn try_emit_vex_gated(*self, _cap: Avx2Cap, inst: VexInst) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_emit_vex_inst(inst)
+    }
+
+    {- ISA-gated EVEX emitter requiring an `Avx512BwCap` proof token minted from `IsaFeatureMask`. -}
+    pub fn try_emit_evex_gated(*self, _cap: Avx512BwCap, inst: EvexInst) -> ![AllocErr, X86EncodeErr] void
+    where
+        outcomes
+            modify(self, A.as(Allocator).alloc_state_view(alloc))
+                and read(.heap)
+                and write(.heap)
+                and kill(self.buffer(), .heap)
+                and system(),
+    {
+        self.try_emit_evex_inst(inst)
+    }
+
+    fn try_emit_legacy_unchecked(*self, inst: LegacyInst) -> !AllocErr void {
+        let encoded = inst.try_encode().unwrap();
+        self.try_emit_encoded(encoded)
+    }
+
+    fn try_emit_vex_unchecked(*self, inst: VexInst) -> !AllocErr void {
+        let encoded = inst.try_encode().unwrap();
+        self.try_emit_encoded(encoded)
+    }
+
+    fn try_emit_evex_unchecked(*self, inst: EvexInst) -> !AllocErr void {
+        let encoded = inst.try_encode().unwrap();
+        self.try_emit_encoded(encoded)
+    }
+
+    -- =========================================================================
+    -- Crate-private low-level byte & prefix primitives
+    -- =========================================================================
+    fn try_emit_u8(*self, b: u8) -> !AllocErr void
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
@@ -134,7 +261,7 @@ where
         self.bytes.try_push(b)!;
     }
 
-    pub fn try_emit_i32(*self, v: i32) -> !AllocErr void
+    fn try_emit_i32(*self, v: i32) -> !AllocErr void
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
@@ -151,7 +278,7 @@ where
         self.bytes.try_push(bv[24..32].as(u8))!;
     }
 
-    pub fn try_emit_u64(*self, v: u64) -> !AllocErr void
+    fn try_emit_u64(*self, v: u64) -> !AllocErr void
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
@@ -199,7 +326,7 @@ where
         *self,
         map: VexMap,
         pp: VexPp,
-        len: VecLen,
+        len: VexLen,
         w: BitVec<1>,
         r_ext: BitVec<1>,
         x_ext: BitVec<1>,
@@ -227,7 +354,7 @@ where
         *self,
         map: VexMap,
         pp: VexPp,
-        len: VecLen,
+        len: EvexLen,
         w: BitVec<1>,
         r_bit3: BitVec<1>,
         r_bit4: BitVec<1>,
@@ -235,7 +362,7 @@ where
         b_ext: BitVec<1>,
         vvvv: BitVec<4>,
         v_bit4: BitVec<1>,
-        mask: EvexMask,
+        mask: WriteMask,
     ) -> !AllocErr void {
         let p0 = EvexP0 {
             mm: map.bits2(),
@@ -246,13 +373,12 @@ where
             r_inv: not r_bit3,
         }
         let p1 = EvexP1 { pp: pp.bits2(), one_bit: 1, vvvv_inv: not vvvv, w: w }
-        let z_bit: BitVec<1> = if mask.zeroing { 1 } else { 0 }
         let p2 = EvexP2 {
-            aaa: mask.k.low3(),
+            aaa: mask.aaa(),
             v_prime_inv: not v_bit4,
             broadcast: 0,
             l_bits: len.evex_ll(),
-            z_mask: z_bit,
+            z_mask: mask.z_bit(),
         }
         self.bytes.try_reserve(4usize)!;
         self.bytes.try_push(0x62u8)!;
@@ -262,7 +388,7 @@ where
     }
 
     -- =========================================================================
-    -- Labels & Branch Fixups
+    -- Labels, Branch Fixups & Finalization (`CodeBuffer -> ResolvedCode`)
     -- =========================================================================
     pub fn try_alloc_label(*self) -> ![AllocErr, X86EncodeErr] LabelId
     where
@@ -297,49 +423,54 @@ where
                 and kill(self.fixups.label_view(label), .heap)
                 and system(),
     {
-        let off = self.cur_offset_u32()!;
+        let off = self.cur_offset()!;
         self.fixups.bind_label(label, off)
     }
 
-    pub fn resolve_fixups(*self) -> !X86EncodeErr void
-    where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(
-                    self.buffer(),
-                    self.fixups_labels_view(),
-                    self.fixups_fixups_view(),
-                    self.fixups_relocs_view(),
-                    .heap,
-                )
-                and system(),
-    {
-        self.fixups.resolve_into(self.bytes.as_slice())
+    {-
+        Finalize this `CodeBuffer` into an immutable `ResolvedCode` image:
+        1. Verifies every allocated label is bound (rejects leaked unbound labels).
+        2. Resolves every intra-function branch/table fixup in-place.
+        3. Moves the finalized bytes and relocation table out with zero copy.
+    -}
+    pub fn finish(self) -> !X86EncodeErr ResolvedCode<.A = A, .allocator = alloc> {
+        var bytes = self.bytes;
+        var fixups = self.fixups;
+        fixups.verify_all_labels_bound()!;
+        fixups.resolve_into(bytes.as_slice())!;
+        ResolvedCode<.A = A, .allocator = alloc> { bytes: bytes, fixups: fixups }
     }
 
     -- =========================================================================
     -- Baseline x86-64 Data Movement & Addressing
     -- =========================================================================
     fn try_alu_rr(*self, is64: bool, opcode: u8, dst: Gpr64, src: Gpr64) -> !AllocErr void {
-        let w: BitVec<1> = if is64 { 1 } else { 0 }
-        self.try_emit_rex_opt(w, src.hi1(), 0, dst.hi1(), false)!;
-        self.try_emit_u8(opcode)!;
-        self.try_emit_u8(ModRmByte.reg_reg(src.low3(), dst.low3()).to_u8())!;
+        let size = if is64 { OpSize.b64 } else { OpSize.b32 }
+        self.try_emit_legacy_unchecked(LegacyInst.gpr_rm_r(size, OpcodeBytes.op1(opcode), dst, src))
     }
 
     fn try_alu_ri32(*self, is64: bool, ext: BitVec<3>, dst: Gpr64, imm: i32) -> !AllocErr void {
-        let w: BitVec<1> = if is64 { 1 } else { 0 }
-        self.try_emit_rex_opt(w, 0, 0, dst.hi1(), false)!;
+        let size = if is64 { OpSize.b64 } else { OpSize.b32 }
         if fits_i8(imm) {
-            self.try_emit_u8(0x83u8)!;
-            self.try_emit_u8(ModRmByte.reg_reg(ext, dst.low3()).to_u8())!;
-            self.try_emit_u8(imm'bitvec[0..8].as(u8))!;
+            self.try_emit_legacy_unchecked(
+                LegacyInst.gpr_rm_ext(
+                    size,
+                    OpcodeBytes.op1(0x83u8),
+                    ext,
+                    dst,
+                    .imm = InstImm.imm8(imm'bitvec[0..8].as(u8)),
+                ),
+            )
         } else {
-            self.try_emit_u8(0x81u8)!;
-            self.try_emit_u8(ModRmByte.reg_reg(ext, dst.low3()).to_u8())!;
-            self.try_emit_i32(imm)!;
+            self.try_emit_legacy_unchecked(
+                LegacyInst.gpr_rm_ext(
+                    size,
+                    OpcodeBytes.op1(0x81u8),
+                    ext,
+                    dst,
+                    .imm = InstImm.imm32(imm'bitvec.as(u32)),
+                ),
+            )
         }
     }
 
@@ -355,6 +486,42 @@ where
         self.bytes.try_push(b1)!;
         self.bytes.try_push(b2)!;
     }
+}
+
+{- Finalized x86-64 machine-code image with all intra-function fixups resolved and all labels verified bound. -}
+pub struct ResolvedCode
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    bytes: Vec<u8, .A = A, .allocator = allocator>,
+    fixups: FixupTable<.A = A, .allocator = allocator>,
+}
+
+impl ResolvedCode<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub spec fn buffer(*self) -> MemoryView = self.bytes.buffer();
+
+    pub spec fn fixups_labels_view(*self) -> MemoryView = self.fixups.labels_view();
+
+    pub spec fn fixups_relocs_view(*self) -> MemoryView = self.fixups.relocs_view();
+
+    pub fn len(*self) -> usize = self.bytes.len();
+
+    pub fn is_empty(*self) -> bool = self.bytes.is_empty();
+
+    pub fn as_bytes(*self) -> &self.buffer() Slice<u8> = self.bytes.as_slice();
+
+    pub fn relocs(*self) -> &self.fixups_relocs_view() Slice<CodeReloc> = self.fixups.relocs_slice();
+
+    pub fn fixup_table(*self) -> &self.fixups *FixupTable<.A = A, .allocator = alloc> = self.fixups;
+
+    pub fn label_offset(*self, label: LabelId) -> ?CodeOffset = self.fixups.label_offset(label);
 }
 
 pure fn hex_nibble(n: u8) -> u8 {
@@ -378,7 +545,7 @@ where
 {
     fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
         let c = self.code.*;
-        let bytes = c.as_bytes();
+        let bytes = c.raw_bytes_in_progress();
         output.write_str("(x86-code (len ")!;
         bytes.len().fmt(output)!;
         output.write_str(") (bytes \"")!;

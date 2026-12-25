@@ -25,7 +25,8 @@ test edit_move_respects_adjacent_four_byte_spill_slots {
     -- A narrow edit stays narrow even in a wider home.
     try_emit_phys_move(f.ref, code.ref, rax, large, .gpr32)! { _ => std.panic.panic("unexpected spill move failure"), }
     try_emit_phys_move(f.ref, code.ref, rax, large, .gpr64)! { _ => std.panic.panic("unexpected spill move failure"), }
-    assert_bytes_eq(code.as_bytes(), [
+    let resolved = code.finish().unwrap();
+    assert_bytes_eq(resolved.as_bytes(), [
         0x89u8, 0x45u8, 0xF8u8,
         0x44u8, 0x8Bu8, 0x5Du8, 0xF8u8,
         0x44u8, 0x89u8, 0x5Du8, 0xFCu8,
@@ -34,13 +35,13 @@ test edit_move_respects_adjacent_four_byte_spill_slots {
         0x48u8, 0x89u8, 0x45u8, 0xF0u8,
     ].as_slice());
 
-    code.clear();
+    var bad_code = CodeBuffer.new();
     let missing = PhysLoc.from_stack(3u32).unwrap();
-    let bad_store = try_emit_phys_move(f.ref, code.ref, rax, a, .gpr64);
-    let bad_load = try_emit_phys_move(f.ref, code.ref, missing, rax, .gpr32);
-    let bad_copy = try_emit_phys_move(f.ref, code.ref, large, b, .gpr64);
+    let bad_store = try_emit_phys_move(f.ref, bad_code.ref, rax, a, .gpr64);
+    let bad_load = try_emit_phys_move(f.ref, bad_code.ref, missing, rax, .gpr32);
+    let bad_copy = try_emit_phys_move(f.ref, bad_code.ref, large, b, .gpr64);
     std.panic.assert(bad_store matches error X86CodegenErr.InvalidMachOperand);
     std.panic.assert(bad_load matches error X86CodegenErr.InvalidMachOperand);
     std.panic.assert(bad_copy matches error X86CodegenErr.InvalidMachOperand);
-    std.panic.assert(code.as_bytes().len() == 0usize);
+    std.panic.assert(bad_code.finish().unwrap().as_bytes().len() == 0usize);
 }

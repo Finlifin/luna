@@ -11,9 +11,9 @@
 -}
 use encode.CodeBuffer;
 use errors.X86EncodeErr;
-use isa.{EvexMask, ModRmByte, VecLen, VexMap, VexPp}
+use isa.{EncodedMem, EvexInst, EvexLen, LegacyInst, LegacyPrefix, OpcodeBytes, VexMap, VexPp, WriteMask}
 use luna_flow_ir.{FlowCmpKind, FlowFloatBinOp, FlowFloatUnOp, FlowScalarConvKind}
-use regs.{CondCode, Gpr64, MemAddr, XmmReg}
+use regs.{CondCode, Gpr64, MemAddr, OpSize, XmmReg}
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
 
@@ -30,14 +30,10 @@ where
     -- =========================================================================
     -- Primitive Baseline SSE2 Scalar Float Instruction Encoders
     -- =========================================================================
-    fn try_sse_scalar_xx(*self, prefix: u8, opcode: u8, dst: XmmReg, src: XmmReg) -> !AllocErr void {
-        if prefix != 0u8 {
-            self.try_emit_u8(prefix)!;
-        }
-        self.try_emit_rex_opt(0, dst.bit3(), 0, src.bit3(), false)!;
-        self.try_emit_u8(0x0Fu8)!;
-        self.try_emit_u8(opcode)!;
-        self.try_emit_u8(ModRmByte.reg_reg(dst.low3(), src.low3()).to_u8())!;
+    fn try_sse_scalar_xx(*self, prefix: LegacyPrefix, opcode: u8, dst: XmmReg, src: XmmReg) -> !AllocErr void {
+        self.try_emit_legacy_unchecked(
+            LegacyInst.sse_rr(prefix, OpcodeBytes.op2_0f(opcode), dst.low3(), dst.bit3(), src.low3(), src.bit3()),
+        )
     }
 
     pub fn try_movd_xr(*self, dst: XmmReg, src: Gpr64) -> !AllocErr void
@@ -49,11 +45,16 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        self.try_emit_u8(0x66u8)!;
-        self.try_emit_rex_opt(0, dst.bit3(), 0, src.hi1(), false)!;
-        self.try_emit_u8(0x0Fu8)!;
-        self.try_emit_u8(0x6Eu8)!;
-        self.try_emit_u8(ModRmByte.reg_reg(dst.low3(), src.low3()).to_u8())!;
+        self.try_emit_legacy_unchecked(
+            LegacyInst.sse_rr(
+                LegacyPrefix.p66,
+                OpcodeBytes.op2_0f(0x6Eu8),
+                dst.low3(),
+                dst.bit3(),
+                src.low3(),
+                src.hi1(),
+            ),
+        )
     }
 
     pub fn try_movd_rx(*self, dst: Gpr64, src: XmmReg) -> !AllocErr void
@@ -65,11 +66,16 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        self.try_emit_u8(0x66u8)!;
-        self.try_emit_rex_opt(0, src.bit3(), 0, dst.hi1(), false)!;
-        self.try_emit_u8(0x0Fu8)!;
-        self.try_emit_u8(0x7Eu8)!;
-        self.try_emit_u8(ModRmByte.reg_reg(src.low3(), dst.low3()).to_u8())!;
+        self.try_emit_legacy_unchecked(
+            LegacyInst.sse_rr(
+                LegacyPrefix.p66,
+                OpcodeBytes.op2_0f(0x7Eu8),
+                src.low3(),
+                src.bit3(),
+                dst.low3(),
+                dst.hi1(),
+            ),
+        )
     }
 
     pub fn try_addss(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
@@ -81,7 +87,7 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        self.try_sse_scalar_xx(0xF3u8, 0x58u8, dst, src)
+        self.try_sse_scalar_xx(LegacyPrefix.pf3, 0x58u8, dst, src)
     }
 
     pub fn try_addsd(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
@@ -93,7 +99,7 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        self.try_sse_scalar_xx(0xF2u8, 0x58u8, dst, src)
+        self.try_sse_scalar_xx(LegacyPrefix.pf2, 0x58u8, dst, src)
     }
 
     pub fn try_subss(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
@@ -105,7 +111,7 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        self.try_sse_scalar_xx(0xF3u8, 0x5Cu8, dst, src)
+        self.try_sse_scalar_xx(LegacyPrefix.pf3, 0x5Cu8, dst, src)
     }
 
     pub fn try_subsd(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
@@ -117,7 +123,7 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        self.try_sse_scalar_xx(0xF2u8, 0x5Cu8, dst, src)
+        self.try_sse_scalar_xx(LegacyPrefix.pf2, 0x5Cu8, dst, src)
     }
 
     pub fn try_mulss(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
@@ -129,7 +135,7 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        self.try_sse_scalar_xx(0xF3u8, 0x59u8, dst, src)
+        self.try_sse_scalar_xx(LegacyPrefix.pf3, 0x59u8, dst, src)
     }
 
     pub fn try_mulsd(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
@@ -141,7 +147,7 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        self.try_sse_scalar_xx(0xF2u8, 0x59u8, dst, src)
+        self.try_sse_scalar_xx(LegacyPrefix.pf2, 0x59u8, dst, src)
     }
 
     pub fn try_divss(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
@@ -153,7 +159,7 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        self.try_sse_scalar_xx(0xF3u8, 0x5Eu8, dst, src)
+        self.try_sse_scalar_xx(LegacyPrefix.pf3, 0x5Eu8, dst, src)
     }
 
     pub fn try_divsd(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
@@ -165,7 +171,7 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        self.try_sse_scalar_xx(0xF2u8, 0x5Eu8, dst, src)
+        self.try_sse_scalar_xx(LegacyPrefix.pf2, 0x5Eu8, dst, src)
     }
 
     pub fn try_minss(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
@@ -177,7 +183,7 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        self.try_sse_scalar_xx(0xF3u8, 0x5Du8, dst, src)
+        self.try_sse_scalar_xx(LegacyPrefix.pf3, 0x5Du8, dst, src)
     }
 
     pub fn try_minsd(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
@@ -189,7 +195,7 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        self.try_sse_scalar_xx(0xF2u8, 0x5Du8, dst, src)
+        self.try_sse_scalar_xx(LegacyPrefix.pf2, 0x5Du8, dst, src)
     }
 
     pub fn try_maxss(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
@@ -201,7 +207,7 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        self.try_sse_scalar_xx(0xF3u8, 0x5Fu8, dst, src)
+        self.try_sse_scalar_xx(LegacyPrefix.pf3, 0x5Fu8, dst, src)
     }
 
     pub fn try_maxsd(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
@@ -213,7 +219,7 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        self.try_sse_scalar_xx(0xF2u8, 0x5Fu8, dst, src)
+        self.try_sse_scalar_xx(LegacyPrefix.pf2, 0x5Fu8, dst, src)
     }
 
     pub fn try_sqrtss(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
@@ -225,7 +231,7 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        self.try_sse_scalar_xx(0xF3u8, 0x51u8, dst, src)
+        self.try_sse_scalar_xx(LegacyPrefix.pf3, 0x51u8, dst, src)
     }
 
     pub fn try_sqrtsd(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
@@ -237,7 +243,7 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        self.try_sse_scalar_xx(0xF2u8, 0x51u8, dst, src)
+        self.try_sse_scalar_xx(LegacyPrefix.pf2, 0x51u8, dst, src)
     }
 
     pub fn try_ucomiss(*self, lhs: XmmReg, rhs: XmmReg) -> !AllocErr void
@@ -249,7 +255,7 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        self.try_sse_scalar_xx(0x00u8, 0x2Eu8, lhs, rhs)
+        self.try_sse_scalar_xx(LegacyPrefix.none, 0x2Eu8, lhs, rhs)
     }
 
     pub fn try_ucomisd(*self, lhs: XmmReg, rhs: XmmReg) -> !AllocErr void
@@ -261,7 +267,7 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        self.try_sse_scalar_xx(0x66u8, 0x2Eu8, lhs, rhs)
+        self.try_sse_scalar_xx(LegacyPrefix.p66, 0x2Eu8, lhs, rhs)
     }
 
     pub fn try_cvtss2sd(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
@@ -273,7 +279,7 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        self.try_sse_scalar_xx(0xF3u8, 0x5Au8, dst, src)
+        self.try_sse_scalar_xx(LegacyPrefix.pf3, 0x5Au8, dst, src)
     }
 
     pub fn try_cvtsd2ss(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
@@ -285,7 +291,7 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        self.try_sse_scalar_xx(0xF2u8, 0x5Au8, dst, src)
+        self.try_sse_scalar_xx(LegacyPrefix.pf2, 0x5Au8, dst, src)
     }
 
     pub fn try_cvtsi2ss_xr64(*self, dst: XmmReg, src: Gpr64) -> !AllocErr void
@@ -297,11 +303,17 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        self.try_emit_u8(0xF3u8)!;
-        self.try_emit_rex_opt(1, dst.bit3(), 0, src.hi1(), true)!;
-        self.try_emit_u8(0x0Fu8)!;
-        self.try_emit_u8(0x2Au8)!;
-        self.try_emit_u8(ModRmByte.reg_reg(dst.low3(), src.low3()).to_u8())!;
+        self.try_emit_legacy_unchecked(
+            LegacyInst.sse_rr(
+                LegacyPrefix.pf3,
+                OpcodeBytes.op2_0f(0x2Au8),
+                dst.low3(),
+                dst.bit3(),
+                src.low3(),
+                src.hi1(),
+                .size = OpSize.b64,
+            ),
+        )
     }
 
     pub fn try_cvtsi2sd_xr64(*self, dst: XmmReg, src: Gpr64) -> !AllocErr void
@@ -313,11 +325,17 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        self.try_emit_u8(0xF2u8)!;
-        self.try_emit_rex_opt(1, dst.bit3(), 0, src.hi1(), true)!;
-        self.try_emit_u8(0x0Fu8)!;
-        self.try_emit_u8(0x2Au8)!;
-        self.try_emit_u8(ModRmByte.reg_reg(dst.low3(), src.low3()).to_u8())!;
+        self.try_emit_legacy_unchecked(
+            LegacyInst.sse_rr(
+                LegacyPrefix.pf2,
+                OpcodeBytes.op2_0f(0x2Au8),
+                dst.low3(),
+                dst.bit3(),
+                src.low3(),
+                src.hi1(),
+                .size = OpSize.b64,
+            ),
+        )
     }
 
     pub fn try_cvttss2si_r64x(*self, dst: Gpr64, src: XmmReg) -> !AllocErr void
@@ -329,11 +347,17 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        self.try_emit_u8(0xF3u8)!;
-        self.try_emit_rex_opt(1, dst.hi1(), 0, src.bit3(), true)!;
-        self.try_emit_u8(0x0Fu8)!;
-        self.try_emit_u8(0x2Cu8)!;
-        self.try_emit_u8(ModRmByte.reg_reg(dst.low3(), src.low3()).to_u8())!;
+        self.try_emit_legacy_unchecked(
+            LegacyInst.sse_rr(
+                LegacyPrefix.pf3,
+                OpcodeBytes.op2_0f(0x2Cu8),
+                dst.low3(),
+                dst.hi1(),
+                src.low3(),
+                src.bit3(),
+                .size = OpSize.b64,
+            ),
+        )
     }
 
     pub fn try_cvttsd2si_r64x(*self, dst: Gpr64, src: XmmReg) -> !AllocErr void
@@ -345,11 +369,17 @@ where
                 and kill(self.buffer(), .heap)
                 and system(),
     {
-        self.try_emit_u8(0xF2u8)!;
-        self.try_emit_rex_opt(1, dst.hi1(), 0, src.bit3(), true)!;
-        self.try_emit_u8(0x0Fu8)!;
-        self.try_emit_u8(0x2Cu8)!;
-        self.try_emit_u8(ModRmByte.reg_reg(dst.low3(), src.low3()).to_u8())!;
+        self.try_emit_legacy_unchecked(
+            LegacyInst.sse_rr(
+                LegacyPrefix.pf2,
+                OpcodeBytes.op2_0f(0x2Cu8),
+                dst.low3(),
+                dst.hi1(),
+                src.low3(),
+                src.bit3(),
+                .size = OpSize.b64,
+            ),
+        )
     }
 
     -- =========================================================================
@@ -404,14 +434,14 @@ where
         when {
             width_bits == 8u32 => {
                 self.try_movzx_r64_r8(Gpr64.r11, src)!;
-                self.try_shl_ri8(Gpr64.r11, 24u8)!;
+                self.try_shl_ri8(Gpr64.r11, 24u6)!;
                 self.try_or_ri32(Gpr64.r11, 0x0080_0000i32)!;
                 self.try_bsr_rr32(dst, Gpr64.r11)!;
                 self.try_xor_ri32(dst, 31i32)!;
             },
             width_bits == 16u32 => {
                 self.try_movzx_r64_r16(Gpr64.r11, src)!;
-                self.try_shl_ri8(Gpr64.r11, 16u8)!;
+                self.try_shl_ri8(Gpr64.r11, 16u6)!;
                 self.try_or_ri32(Gpr64.r11, 0x8000i32)!;
                 self.try_bsr_rr32(dst, Gpr64.r11)!;
                 self.try_xor_ri32(dst, 31i32)!;
@@ -466,7 +496,7 @@ where
         self.bind_label(loop_lbl)!;
         self.try_test_rr64(bits, bits)!;
         self.try_jcc_label(CondCode.e, done_lbl)!;
-        self.try_shr_ri8(bits, 1u8)!;
+        self.try_shr_ri8(bits, 1u6)!;
         self.try_jcc_label(CondCode.ae, loop_lbl)!; -- JNC: skip increment when shifted-out bit == 0
         self.try_add_ri32(dst, 1i32)!;
         self.try_jmp_label(loop_lbl)!;
@@ -515,7 +545,7 @@ where
         self.try_shr_cl(Gpr64.r11)!;
         self.try_mov_mr64(rz_src, Gpr64.r11)!;
         self.try_mov_rm64(Gpr64.rcx, rz_ctrl)!;
-        self.try_shr_ri8(Gpr64.rcx, 8u8)!;
+        self.try_shr_ri8(Gpr64.rcx, 8u6)!;
         self.try_and_ri32(Gpr64.rcx, 0xFFi32)!;
         self.try_test_rr64(Gpr64.rcx, Gpr64.rcx)!;
         self.try_jcc_label(CondCode.e, zero_lbl)!;
@@ -587,7 +617,7 @@ where
             self.try_jcc_label(CondCode.e, done_lbl)!;
 
             -- `abs >= 2^52` <=> `(abs >> 52) >= 0x433` (includes Inf 0x7FF & NaN)
-            self.try_shr_ri8(Gpr64.r11, 52u8)!;
+            self.try_shr_ri8(Gpr64.r11, 52u6)!;
             self.try_cmp_ri32(Gpr64.r11, 0x433i32)!;
             self.try_jcc_label(CondCode.ae, done_lbl)!;
         }
@@ -663,18 +693,18 @@ where
                     self.try_movq_rx(Gpr64.r11, x14)!;
 
                     -- Clear sign bit by shifting left 1 then right 1, then compare with 0.5f64
-                    self.try_shl_ri8(Gpr64.r11, 1u8)!;
-                    self.try_shr_ri8(Gpr64.r11, 1u8)!;
+                    self.try_shl_ri8(Gpr64.r11, 1u6)!;
+                    self.try_shr_ri8(Gpr64.r11, 1u6)!;
 
                     -- `|x - t| >= 0.5` <=> `(abs >> 52) >= 0x3FE`
-                    self.try_shr_ri8(Gpr64.r11, 52u8)!;
+                    self.try_shr_ri8(Gpr64.r11, 52u6)!;
                     self.try_cmp_ri32(Gpr64.r11, 0x3FEi32)!;
                     self.try_jcc_label(CondCode.b, adj_done)!;
 
                     -- copysign(1.0f64, orig_dst): `(dst >> 63 << 63) | 0x3FF0_0000_0000_0000`
                     self.try_mov_rr64(Gpr64.r11, dst)!;
-                    self.try_shr_ri8(Gpr64.r11, 63u8)!;
-                    self.try_shl_ri8(Gpr64.r11, 63u8)!;
+                    self.try_shr_ri8(Gpr64.r11, 63u6)!;
+                    self.try_shl_ri8(Gpr64.r11, 63u6)!;
 
                     -- Store `1.0f64` via `or` with bit 52..61? Use `x14` scratch:
                     let sign_pos = self.try_alloc_label()!;
@@ -699,8 +729,8 @@ where
             self.try_or_rr32(dst, Gpr64.r11)!;
         } else {
             self.try_mov_rr64(Gpr64.r11, dst)!;
-            self.try_shr_ri8(Gpr64.r11, 63u8)!;
-            self.try_shl_ri8(Gpr64.r11, 63u8)!;
+            self.try_shr_ri8(Gpr64.r11, 63u6)!;
+            self.try_shl_ri8(Gpr64.r11, 63u6)!;
             self.try_movq_rx(dst, x15)!;
             self.try_or_rr64(dst, Gpr64.r11)!;
         }
@@ -743,7 +773,7 @@ where
                 if is_f32 {
                     self.try_xor_ri32_w32(dst, 0x8000_0000u32'bitvec.as(i32))!;
                 } else {
-                    self.try_btc_ri8(dst, 63u8)!;
+                    self.try_btc_ri8(dst, 63u6)!;
                 }
             },
             .sqrt => {
@@ -1004,12 +1034,19 @@ where
                     -- MXCSR rounding. Merge the unused lanes from dst so
                     -- the scalar conversion needs no extra live register.
                     let pp = if is_f32 { VexPp.pf3 } else { VexPp.pf2 }
-                    self.try_emit_evex(
-                        VexMap.map_0f, pp, VecLen.l128, 1, dst.bit3(), 0, 0,
-                        src.hi1(), dst.low4(), 0, EvexMask.none(),
+                    self.try_emit_evex_unchecked(
+                        EvexInst {
+                            map: VexMap.map_0f,
+                            pp: pp,
+                            len: EvexLen.l128,
+                            w: 1,
+                            r_bit3: dst.bit3(),
+                            vvvv: dst.low4(),
+                            mask: WriteMask.none,
+                            opcode: 0x7Bu8,
+                            payload: EncodedMem.reg_reg(dst.low3(), src.low3(), src.hi1()),
+                        },
                     )!;
-                    self.try_emit_u8(0x7Bu8)!;
-                    self.try_emit_u8(ModRmByte.reg_reg(dst.low3(), src.low3()).to_u8())!;
                     return;
                 }
                 let hi_lbl = self.try_alloc_label()!;
@@ -1029,7 +1066,7 @@ where
                 -- recover the discarded bit from CF without a second GPR.
                 let half = if scratch == Gpr64.r11 or src == Gpr64.r11 {
                     if scratch != src { self.try_mov_rr64(scratch, src)!; }
-                    self.try_shr_ri8(scratch, 1u8)!;
+                    self.try_shr_ri8(scratch, 1u6)!;
                     let even = self.try_alloc_label()!;
                     self.try_jcc_label(CondCode.ae, even)!;
                     self.try_or_ri32(scratch, 1i32)!;
@@ -1037,7 +1074,7 @@ where
                     scratch
                 } else {
                     self.try_mov_rr64(Gpr64.r11, src)!;
-                    self.try_shr_ri8(Gpr64.r11, 1u8)!;
+                    self.try_shr_ri8(Gpr64.r11, 1u6)!;
                     if scratch != src { self.try_mov_rr64(scratch, src)!; }
                     self.try_and_ri32(scratch, 1i32)!;
                     self.try_or_rr64(Gpr64.r11, scratch)!;
@@ -1130,7 +1167,7 @@ where
                 let single = kind matches .f32_to_u8_sat or .f32_to_u16_sat or .f32_to_u32_sat;
                 -- PXOR. MAX with zero as the second operand also selects
                 -- zero for unordered input. Both bounds then fit in i64.
-                self.try_sse_scalar_xx(0x66u8, 0xEFu8, x15, x15)!;
+                self.try_sse_scalar_xx(LegacyPrefix.p66, 0xEFu8, x15, x15)!;
                 if single and kind != .f32_to_u32_sat {
                     let limit = if kind == .f32_to_u8_sat { 255.0f32 } else { 65535.0f32 }
                     self.try_maxss(x14, x15)!;
@@ -1184,7 +1221,7 @@ where
                 }
                 -- Restore the high bit in place. A spill may assign dst
                 -- to r11, so loading an XOR mask there loses the result.
-                self.try_btc_ri8(dst, 63u8)!;
+                self.try_btc_ri8(dst, 63u6)!;
                 self.bind_label(done_lbl)!;
             },
             _ => return error X86EncodeErr.InvalidRegisterForEncoding,

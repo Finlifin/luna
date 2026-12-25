@@ -8,11 +8,9 @@ pub enum X86EncodeErr {
     LabelAlreadyBound,
     UnboundLabel,
     BranchDisplacementOutOfRange,
-    InvalidIndexRegister,
-    InvalidScale,
     InvalidRegisterForEncoding,
-    InvalidEvexMask,
-    InvalidImmediateWidth,
+    RelocAddendOverflow,
+    InstructionTooLong,
     CodeBufferOverflow,
     PatchOffsetOutOfBounds,
 }

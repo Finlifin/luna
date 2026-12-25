@@ -11,7 +11,7 @@
       loop-carried slots on backedge write-back.
 -}
 use errors.X86CodegenErr;
-use fixup.LabelId;
+use fixup.{LabelId, MachSymId}
 use luna_flow_ir.{
     FLOW_RET_ABI_GPRS,
     FLOW_RET_ABI_PAIR16,
@@ -88,7 +88,7 @@ where
                         self.ensure_region_extra_off(out_slot, ri)!
                     }
                     self.try_materialize_slot_into(self.val_slot_of(fv), Gpr64.r11)!;
-                    map_tpde_enc(self.code.try_mov_mr64(MemAddr.disp(Gpr64.rbp, dest_off), Gpr64.r11))!;
+                    self.code.try_mov_mr64(MemAddr.disp(Gpr64.rbp, dest_off), Gpr64.r11)!;
                 }
             }
         }
@@ -110,7 +110,7 @@ where
         let callee_sym = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
         if hot.op == .eff_stack_pool and callee_sym == u32.MAX {
             let dst_reg = self.try_acquire_reg()!;
-            let d_guard = self.regs.lock_reg(dst_reg, out_slot.as(u32));
+            let d_guard = self.regs.lock_reg_slot(dst_reg, out_slot);
             let zr = self.code.try_xor_rr32(dst_reg, dst_reg);
             self.regs.unlock_reg(d_guard);
             zr!;
@@ -137,9 +137,7 @@ where
             for k in 0usize..extra {
                 if graph.packet_val_in(pkt, gp_cap + k) is s_arg? do {
                     self.try_materialize_slot_into(self.val_slot_of(s_arg), Gpr64.r11)!;
-                    map_tpde_enc(
-                        self.code.try_mov_mr64(MemAddr.disp(Gpr64.rsp, (k * 8usize).as(i32)), Gpr64.r11),
-                    )!;
+                    self.code.try_mov_mr64(MemAddr.disp(Gpr64.rsp, (k * 8usize).as(i32)), Gpr64.r11)!;
                 }
             }
         }
@@ -153,7 +151,8 @@ where
                 self.regs.used.* = self.regs.used.* or arg_reg.bit_mask();
             }
         }
-        map_tpde_enc(self.code.try_call_sym(callee_sym))!;
+        let sym? = MachSymId.new(callee_sym) else { return error X86CodegenErr.MalformedFlowGraph; }
+        map_tpde_enc(self.code.try_call_sym(sym))!;
         if stack_bytes > 0u32 {
             self.code.try_add_ri32(Gpr64.rsp, stack_bytes.as(i32))!;
         }
@@ -167,9 +166,9 @@ where
             for i in 0usize..n {
                 let addr = MemAddr.disp(Gpr64.rbp, start + (i * 8usize).as(i32));
                 let reg = if n == 2usize and i == 1usize { Gpr64.rdx } else { self.abi.gp_rets[i].* }
-                map_tpde_enc(self.code.try_mov_mr64(addr, reg))!;
+                self.code.try_mov_mr64(addr, reg)!;
             }
-            map_tpde_enc(self.code.try_lea(Gpr64.rax, MemAddr.disp(Gpr64.rbp, start)))!;
+            self.code.try_lea(Gpr64.rax, MemAddr.disp(Gpr64.rbp, start))!;
         }
         self.bind_slot_reg(out_slot, Gpr64.rax, true, false);
         self.last_written_slot.* = out_slot;
@@ -205,9 +204,7 @@ where
             for k in 0usize..extra {
                 if graph.packet_val_in(pkt, 1usize + gp_cap + k) is s_arg? do {
                     self.try_materialize_slot_into(self.val_slot_of(s_arg), Gpr64.r11)!;
-                    map_tpde_enc(
-                        self.code.try_mov_mr64(MemAddr.disp(Gpr64.rsp, (k * 8usize).as(i32)), Gpr64.r11),
-                    )!;
+                    self.code.try_mov_mr64(MemAddr.disp(Gpr64.rsp, (k * 8usize).as(i32)), Gpr64.r11)!;
                 }
             }
         }
@@ -231,9 +228,9 @@ where
         self.regs.locked.* = self.regs.locked.* and not arg_lock_mask;
         if ret_abi == FLOW_RET_ABI_PAIR16 {
             let pair_off = self.alloc_frame_slot(16u32, 8u32);
-            map_tpde_enc(self.code.try_mov_mr64(MemAddr.disp(Gpr64.rbp, pair_off), Gpr64.rax))!;
-            map_tpde_enc(self.code.try_mov_mr64(MemAddr.disp(Gpr64.rbp, pair_off + 8i32), Gpr64.rdx))!;
-            map_tpde_enc(self.code.try_lea(Gpr64.rax, MemAddr.disp(Gpr64.rbp, pair_off)))!;
+            self.code.try_mov_mr64(MemAddr.disp(Gpr64.rbp, pair_off), Gpr64.rax)!;
+            self.code.try_mov_mr64(MemAddr.disp(Gpr64.rbp, pair_off + 8i32), Gpr64.rdx)!;
+            self.code.try_lea(Gpr64.rax, MemAddr.disp(Gpr64.rbp, pair_off))!;
         }
         self.bind_slot_reg(out_slot, Gpr64.rax, true, false);
         self.last_written_slot.* = out_slot;
@@ -292,7 +289,7 @@ where
 
         self.try_spill_all_non_fixed()!;
         self.try_materialize_slot_into(self.val_slot_of(ev), Gpr64.r11)!;
-        map_tpde_enc(self.code.try_mov_rm64(Gpr64.rax, MemAddr.disp(Gpr64.r11, 0i32)))!;
+        self.code.try_mov_rm64(Gpr64.rax, MemAddr.disp(Gpr64.r11, 0i32))!;
         self.code.try_test_rr64(Gpr64.rax, Gpr64.rax)!;
         map_tpde_enc(self.code.try_jcc_label(CondCode.ne, err_lbl))!;
 
@@ -300,13 +297,13 @@ where
         let p_addr = MemAddr.disp(Gpr64.r11, 8i32);
         when {
             payload_w == 0u32 => self.code.try_xor_rr32(Gpr64.rax, Gpr64.rax)!,
-            payload_w > 8u32 => map_tpde_enc(self.code.try_lea(Gpr64.rax, p_addr))!,
-            payload_w == 1u32 => map_tpde_enc(self.code.try_movzx_r64_m8(Gpr64.rax, p_addr))!,
-            payload_w == 2u32 => map_tpde_enc(self.code.try_movzx_r64_m16(Gpr64.rax, p_addr))!,
-            payload_w == 4u32 => map_tpde_enc(self.code.try_mov_rm32(Gpr64.rax, p_addr))!,
-            else => map_tpde_enc(self.code.try_mov_rm64(Gpr64.rax, p_addr))!,
+            payload_w > 8u32 => self.code.try_lea(Gpr64.rax, p_addr)!,
+            payload_w == 1u32 => self.code.try_movzx_r64_m8(Gpr64.rax, p_addr)!,
+            payload_w == 2u32 => self.code.try_movzx_r64_m16(Gpr64.rax, p_addr)!,
+            payload_w == 4u32 => self.code.try_mov_rm32(Gpr64.rax, p_addr)!,
+            else => self.code.try_mov_rm64(Gpr64.rax, p_addr)!,
         }
-        map_tpde_enc(self.code.try_mov_mr64(MemAddr.disp(Gpr64.rbp, merge_off), Gpr64.rax))!;
+        self.code.try_mov_mr64(MemAddr.disp(Gpr64.rbp, merge_off), Gpr64.rax)!;
         map_tpde_enc(self.code.try_jmp_label(join_lbl))!;
 
         map_tpde_enc_err(self.code.bind_label(err_lbl))!;
@@ -336,7 +333,7 @@ where
                 if err_w == 0u32 {
                     self.code.try_xor_rr32(Gpr64.rdx, Gpr64.rdx)!;
                 } else {
-                    map_tpde_enc(self.code.try_mov_rm64(Gpr64.rdx, p_addr))!;
+                    self.code.try_mov_rm64(Gpr64.rdx, p_addr)!;
                 }
             }
             map_tpde_enc(self.code.try_jmp_label(self.epilogue_label.*))!;
@@ -346,9 +343,7 @@ where
                     if graph.extra_word(crow0.args.start_usize()) is aw? do {
                         if FlowValId.new(aw) is afv? do {
                             let a_off = self.ensure_scalar_home_off(self.val_slot_of(afv))!;
-                            map_tpde_enc(
-                                self.code.try_mov_mr64(MemAddr.disp(Gpr64.rbp, a_off), Gpr64.r11),
-                            )!;
+                            self.code.try_mov_mr64(MemAddr.disp(Gpr64.rbp, a_off), Gpr64.r11)!;
                         }
                     }
                 }
@@ -359,9 +354,7 @@ where
                     if graph.extra_word(crow.results.start_usize()) is cw? do {
                         if FlowValId.new(cw) is cfv? do {
                             self.try_materialize_slot_into(self.val_slot_of(cfv), Gpr64.r11)!;
-                            map_tpde_enc(
-                                self.code.try_mov_mr64(MemAddr.disp(Gpr64.rbp, merge_off), Gpr64.r11),
-                            )!;
+                            self.code.try_mov_mr64(MemAddr.disp(Gpr64.rbp, merge_off), Gpr64.r11)!;
                         }
                     }
                 }
@@ -392,12 +385,12 @@ where
         }
         let out_idx = graph.packet_aux(pkt, 0usize).unwrap_or(0u32).as(usize);
         let dst_reg = self.try_acquire_reg()!;
-        let d_guard = self.regs.lock_reg(dst_reg, out_slot.as(u32));
+        let d_guard = self.regs.lock_reg_slot(dst_reg, out_slot);
         let l_res = if out_idx == 0usize {
             self.try_materialize_slot_into(self.val_slot_of(owner_v), dst_reg)
         } else {
             if self.lookup_region_extra_off(self.val_slot_of(owner_v), out_idx) is off? do {
-                map_tpde_enc(self.code.try_mov_rm64(dst_reg, MemAddr.disp(Gpr64.rbp, off)))
+                self.code.try_mov_rm64(dst_reg, MemAddr.disp(Gpr64.rbp, off))
             } else {
                 self.regs.unlock_reg(d_guard);
                 return error X86CodegenErr.MalformedFlowGraph;
@@ -602,7 +595,7 @@ where
                     let arg_off = self.ensure_scalar_home_off(arg_slot)!;
                     if graph.packet_val_in(pkt, ai) is init_fv? do {
                         self.try_materialize_slot_into(self.val_slot_of(init_fv), Gpr64.r11)!;
-                        map_tpde_enc(self.code.try_mov_mr64(MemAddr.disp(Gpr64.rbp, arg_off), Gpr64.r11))!;
+                        self.code.try_mov_mr64(MemAddr.disp(Gpr64.rbp, arg_off), Gpr64.r11)!;
                     }
                 }
             }
@@ -617,9 +610,7 @@ where
                     let aslot = self.slots.get(arg_slot).unwrap();
                     if not aslot.part0.reg_valid {
                         if self.regs.find_free_callee_saved(self.abi.gp_callee_saved.*) is reg? do {
-                            map_tpde_enc(
-                                self.code.try_mov_rm64(reg, MemAddr.disp(Gpr64.rbp, aslot.frame_off)),
-                            )!;
+                            self.code.try_mov_rm64(reg, MemAddr.disp(Gpr64.rbp, aslot.frame_off))!;
                             self.bind_slot_reg(arg_slot, reg, true, true);
                             pinned_regs[pinned_count].* = reg;
                             pinned_slots[pinned_count].* = arg_slot;
@@ -655,7 +646,7 @@ where
         } else {
             self.code.try_mov_rr64(Gpr64.r11, Gpr64.rax)!;
         }
-        map_tpde_enc(self.code.try_mov_mr64(MemAddr.disp(Gpr64.rbp, pred_save_off), Gpr64.r11))!;
+        self.code.try_mov_mr64(MemAddr.disp(Gpr64.rbp, pred_save_off), Gpr64.r11)!;
 
         -- 2b. Save extra non-loop-carried `results[1 + ri]` (`ri >= n_args`) BEFORE Step 3 overwrites args.
         if res_len > 1usize and res_len - 1usize > n_args {
@@ -668,7 +659,7 @@ where
                             self.ensure_region_extra_off(out_slot, ri)!
                         }
                         self.try_materialize_slot_into(self.val_slot_of(res_fv), Gpr64.r11)!;
-                        map_tpde_enc(self.code.try_mov_mr64(MemAddr.disp(Gpr64.rbp, dest_off), Gpr64.r11))!;
+                        self.code.try_mov_mr64(MemAddr.disp(Gpr64.rbp, dest_off), Gpr64.r11)!;
                     }
                 }
             }
@@ -686,11 +677,9 @@ where
                                 let arg_slot = self.val_slot_of(arg_fv);
                                 let aslot = self.slots.get(arg_slot).unwrap();
                                 self.try_materialize_slot_into(self.val_slot_of(res_fv), Gpr64.r11)!;
-                                map_tpde_enc(
-                                    self
+                                self
                                         .code
-                                        .try_mov_mr64(MemAddr.disp(Gpr64.rbp, aslot.frame_off), Gpr64.r11),
-                                )!;
+                                        .try_mov_mr64(MemAddr.disp(Gpr64.rbp, aslot.frame_off), Gpr64.r11)!;
                             }
                         }
                     }
@@ -703,9 +692,7 @@ where
                         let aslot = self.slots.get(arg_slot).unwrap();
                         if aslot.part0.reg_valid {
                             let dst_r = Gpr64.from_u8(aslot.part0.reg.as(u8)).unwrap();
-                            map_tpde_enc(
-                                self.code.try_mov_rm64(dst_r, MemAddr.disp(Gpr64.rbp, aslot.frame_off)),
-                            )!;
+                            self.code.try_mov_rm64(dst_r, MemAddr.disp(Gpr64.rbp, aslot.frame_off))!;
                         }
                     }
                 }
@@ -714,7 +701,7 @@ where
 
         -- 4. Flush non-fixed regs so iteration N+1 matches entry state, reload saved predicate, then branch!
         self.try_spill_all_non_fixed()!;
-        map_tpde_enc(self.code.try_mov_rm64(Gpr64.r11, MemAddr.disp(Gpr64.rbp, pred_save_off)))!;
+        self.code.try_mov_rm64(Gpr64.r11, MemAddr.disp(Gpr64.rbp, pred_save_off))!;
         self.code.try_test_rr64(Gpr64.r11, Gpr64.r11)!;
         map_tpde_enc(self.code.try_jcc_label(CondCode.ne, head_lbl))!;
 
@@ -743,7 +730,7 @@ where
                             self.ensure_region_extra_off(out_slot, ri)!
                         }
                         self.try_materialize_slot_into(self.val_slot_of(arg_fv), Gpr64.r11)!;
-                        map_tpde_enc(self.code.try_mov_mr64(MemAddr.disp(Gpr64.rbp, dest_off), Gpr64.r11))!;
+                        self.code.try_mov_mr64(MemAddr.disp(Gpr64.rbp, dest_off), Gpr64.r11)!;
                         if ri == 0usize {
                             self.last_written_slot.* = out_slot;
                         }
@@ -768,9 +755,9 @@ where
                 continue;
             }
             let disp = off.min(bytes - 8u32);
-            map_tpde_enc(self.code.try_mov_rm64(reg, MemAddr.disp(Gpr64.r11, disp.as(i32))))!;
+            self.code.try_mov_rm64(reg, MemAddr.disp(Gpr64.r11, disp.as(i32)))!;
             if off != disp {
-                self.code.try_shr_ri8(reg, ((off - disp) * 8u32).as(u8))!;
+                self.code.try_shr_ri8(reg, ((off - disp) * 8u32)'bitvec[0..6].as(u6))!;
             }
         }
     }
@@ -800,8 +787,8 @@ where
                 } else if ret_abi == FLOW_RET_ABI_PAIR16 {
                     -- 16B register-pair return ABI (`!E T` with payload <= 8B, `str`, 16B structs).
                     self.try_materialize_slot_into(self.val_slot_of(ret_v), Gpr64.r11)!;
-                    map_tpde_enc(self.code.try_mov_rm64(Gpr64.rax, MemAddr.disp(Gpr64.r11, 0i32)))!;
-                    map_tpde_enc(self.code.try_mov_rm64(Gpr64.rdx, MemAddr.disp(Gpr64.r11, 8i32)))!;
+                    self.code.try_mov_rm64(Gpr64.rax, MemAddr.disp(Gpr64.r11, 0i32))!;
+                    self.code.try_mov_rm64(Gpr64.rdx, MemAddr.disp(Gpr64.r11, 8i32))!;
                 } else if sret_opt is sret_v? do {
                     let byte_len = graph.packet_aux(pkt, 1usize).unwrap_or(16u32);
                     self.try_spill_all_non_fixed()!;

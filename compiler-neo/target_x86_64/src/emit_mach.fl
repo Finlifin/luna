@@ -24,7 +24,7 @@ use emit_mach_inst.{
     try_emit_pending_inline_tables_in_sec,
     try_emit_phys_move,
 }
-use encode.CodeBuffer;
+use encode.{CodeBuffer, ResolvedCode}
 use errors.X86CodegenErr;
 use fixup.{LabelId, RelocKind}
 use isa.IsaFeatureMask;
@@ -1798,9 +1798,9 @@ where
 
 fn try_append_section_relocs(
     sec_idx: u16,
-    src_code: *CodeBuffer<.A = A, .allocator = alloc>,
-    hot_code: *CodeBuffer<.A = A, .allocator = alloc>,
-    cold_code: *CodeBuffer<.A = A, .allocator = alloc>,
+    src_code: *ResolvedCode<.A = A, .allocator = alloc>,
+    hot_code: *ResolvedCode<.A = A, .allocator = alloc>,
+    cold_code: *ResolvedCode<.A = A, .allocator = alloc>,
     cross_fixups: Slice<CrossSectionFixup>,
     prod_relocs: *Vec<CompactReloc, .A = A, .allocator = alloc>,
 ) -> !AllocErr void
@@ -1832,9 +1832,9 @@ where
         if cidx != usize.MAX {
             let cf = cross_fixups[cidx].*;
             let dst_off = if cf.dst_sec == 0u16 {
-                hot_code.fixup_table().label_offset(cf.dst_label).unwrap_or(0u32)
+                if hot_code.label_offset(cf.dst_label) is o? do { o.raw_u32() } else { 0u32 }
             } else {
-                cold_code.fixup_table().label_offset(cf.dst_label).unwrap_or(0u32)
+                if cold_code.label_offset(cf.dst_label) is o? do { o.raw_u32() } else { 0u32 }
             }
             let target = DiskHandle.local_at(cf.dst_sec.as(u32)).unwrap();
             prod_relocs
@@ -1849,7 +1849,11 @@ where
                     },
                 )!;
         } else {
-            let target = DiskHandle.imported_at(r.symbol_idx).unwrap_or(DiskHandle.local_at(0u32).unwrap());
+            let target = if r.symbol is sym? do {
+                DiskHandle.imported_at(sym.raw_u32()).unwrap_or(DiskHandle.local_at(0u32).unwrap())
+            } else {
+                DiskHandle.local_at(0u32).unwrap()
+            }
             prod_relocs
                 .try_push(
                     CompactReloc {
@@ -1986,8 +1990,8 @@ fn try_seal_mach_cgu_product(
     layout: FrameLayout,
     ipra_mach: IpraSummary,
     has_indirect_call: bool,
-    hot_code: *CodeBuffer<.A = A, .allocator = alloc>,
-    cold_code: *CodeBuffer<.A = A, .allocator = alloc>,
+    hot_code: *ResolvedCode<.A = A, .allocator = alloc>,
+    cold_code: *ResolvedCode<.A = A, .allocator = alloc>,
     split_cold: bool,
     cross_fixups: Slice<CrossSectionFixup>,
     truly_cold: Slice<bool>,
@@ -2729,7 +2733,7 @@ where
                         section_idx: p.sec.as(u32),
                         reg_id: p.reg_id,
                         patch_kind: p.patch_kind,
-                        offset: off,
+                        offset: off.raw_u32(),
                         byte_len: p.byte_len,
                         frame_delta_bytes: p.frame_delta,
                         _pad0: 0u16,
@@ -2770,13 +2774,11 @@ where
         )!;
     }
 
-    code.resolve_fixups()! {
+    let resolved_hot = code.finish()! {
         e => return error X86CodegenErr.EncodeFailure(e),
     }
-    if split_cold {
-        cold_code.resolve_fixups()! {
-            e => return error X86CodegenErr.EncodeFailure(e),
-        }
+    let resolved_cold = cold_code.finish()! {
+        e => return error X86CodegenErr.EncodeFailure(e),
     }
 
     try_seal_mach_cgu_product(
@@ -2785,8 +2787,8 @@ where
         layout,
         ipra_mach,
         has_indirect_call,
-        code.ref,
-        cold_code.ref,
+        resolved_hot.ref,
+        resolved_cold.ref,
         split_cold,
         cross_fixups.as_slice(),
         truly_cold.as_slice(),

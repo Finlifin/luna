@@ -5,13 +5,13 @@ use emit_mach.{
     has_edge_copies_for, has_non_noop_edit_at, kills_incoming_flags,
     operand_phys_reg, terminal_pair,
 }
-use emit_mach_inst.{map_enc, preg_to_gpr, resolve_disp_addr}
+use emit_mach_inst.{preg_to_gpr, resolve_disp_addr}
 use encode.CodeBuffer;
-use errors.{X86CodegenErr, X86EncodeErr}
-use isa.{encode_mem_operand, fits_i8}
+use errors.X86CodegenErr;
+use isa.{InstImm, LegacyInst, OpcodeBytes, fits_i8}
 use isel.X86MachOp;
 use luna_mach_ir.{MachBlockId, MachFunc, MachInstId, edit_range}
-use regs.{CondCode, Gpr64, MemAddr, Scale}
+use regs.{CondCode, Gpr64, MemAddr, OpSize, Scale}
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
 
@@ -94,8 +94,9 @@ where FA :- Allocator, quote fa: lift *FA
             return null while ops[4usize].role.* != .imm32;
             ops[4usize].payload.*'bitvec.as(i32)
         } else { 0i32 }
+        let addr = MemAddr.try_indexed_gpr(base, idx, scale, offset)?;
         return BranchLoad {
-            addr: MemAddr.indexed(base, idx, scale, offset), reg: reg, bits: bits, from_edit: false,
+            addr: addr, reg: reg, bits: bits, from_edit: false,
         }
     }
     return null while ops.len() > 3usize;
@@ -213,17 +214,23 @@ where FA :- Allocator, quote fa: lift *FA
     null
 }
 
+pure fn op_size_for_bits(bits: u8) -> OpSize {
+    bits match {
+        8u8 => OpSize.b8,
+        16u8 => OpSize.b16,
+        32u8 => OpSize.b32,
+        _ => OpSize.b64,
+    }
+}
+
 fn try_compare_immediate(
     code: *CodeBuffer<.A = A, .allocator = alloc>,
     load: BranchLoad,
     imm: i32,
-) -> ![AllocErr, X86EncodeErr] void
+) -> !AllocErr void
 where A :- Allocator, quote alloc: lift *A
 {
-    let mem = encode_mem_operand(7, load.addr)!;
-    let w: BitVec<1> = if load.bits == 64u8 { 1 } else { 0 }
-    if load.bits == 16u8 { code.try_emit_u8(0x66u8)!; }
-    code.try_emit_rex_opt(w, 0, mem.rex_x, mem.rex_b, false)!;
+    let size = op_size_for_bits(load.bits);
     let short = if load.bits == 16u8 {
         fits_i8(imm'bitvec[0..16].as(i16).as(i32))
     } else { fits_i8(imm) }
@@ -232,31 +239,28 @@ where A :- Allocator, quote alloc: lift *A
         short => 0x83u8,
         else => 0x81u8,
     }
-    code.try_emit_u8(opcode)!;
-    code.try_emit_encoded_mem(mem)!;
-    if load.bits == 8u8 or short {
-        code.try_emit_u8(imm'bitvec[0..8].as(u8))!;
-    } else if load.bits == 16u8 {
-        code.try_emit_2(imm'bitvec[0..8].as(u8), imm'bitvec[8..16].as(u8))!;
-    } else {
-        code.try_emit_i32(imm)!;
+    let inst_imm = when {
+        load.bits == 8u8 or short => InstImm.imm8(imm'bitvec[0..8].as(u8)),
+        load.bits == 16u8 => InstImm.imm16(imm'bitvec[0..16].as(u16)),
+        else => InstImm.imm32(imm'bitvec.as(u32)),
     }
+    code.try_emit_legacy_unchecked(
+        LegacyInst.gpr_mem_ext(size, OpcodeBytes.op1(opcode), 7, load.addr, .imm = inst_imm),
+    )
 }
 
 fn try_compare_register(
     code: *CodeBuffer<.A = A, .allocator = alloc>, load: BranchLoad, reg: Gpr64, left: bool,
-) -> ![AllocErr, X86EncodeErr] void
+) -> !AllocErr void
 where A :- Allocator, quote alloc: lift *A
 {
-    if load.bits == 8u8 {
-        let mem = encode_mem_operand(reg.low3(), load.addr)!;
-        code.try_emit_rex_opt(0, reg.hi1(), mem.rex_x, mem.rex_b, reg.needs_rex_for_byte_reg())!;
-        code.try_emit_u8(if left { 0x38u8 } else { 0x3Au8 })!;
-        code.try_emit_encoded_mem(mem)!;
-        return;
+    let size = op_size_for_bits(load.bits);
+    let opcode = if load.bits == 8u8 {
+        if left { 0x38u8 } else { 0x3Au8 }
+    } else {
+        if left { 0x39u8 } else { 0x3Bu8 }
     }
-    if load.bits == 16u8 { code.try_emit_u8(0x66u8)!; }
-    code.try_rm_op(load.bits == 64u8, if left { 0x39u8 } else { 0x3Bu8 }, reg, load.addr)
+    code.try_emit_legacy_unchecked(LegacyInst.gpr_mem_r(size, OpcodeBytes.op1(opcode), reg, load.addr))
 }
 
 fn try_emit_memory_compare(
@@ -267,8 +271,8 @@ where A :- Allocator, quote alloc: lift *A
 {
     let load = cmp.load;
     cmp.operand match {
-        .memory_left(reg) => map_enc(try_compare_register(code, load, reg, true))!,
-        .memory_right(reg) => map_enc(try_compare_register(code, load, reg, false))!,
-        .immediate(imm) => map_enc(try_compare_immediate(code, load, imm))!,
+        .memory_left(reg) => try_compare_register(code, load, reg, true)!,
+        .memory_right(reg) => try_compare_register(code, load, reg, false)!,
+        .immediate(imm) => try_compare_immediate(code, load, imm)!,
     }
 }
