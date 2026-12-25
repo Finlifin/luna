@@ -96,30 +96,47 @@ where
         deliver_alloc<alloc>(Self.try_from_utf8_lossy(bytes))
     }
 
-    pub fn len(*self) -> usize {
+    pub fn len(*self) -> usize
+    where
+        outcomes read(self) and system(),
+    {
         self.inner match {
             .borrowed(s) => s.*.len(),
             .owned(s) => s.len(),
         }
     }
 
-    pub fn is_empty(*self) -> bool = self.len() == 0usize;
+    pub fn is_empty(*self) -> bool
+    where
+        outcomes read(self) and system(),
+    {
+        self.len() == 0usize
+    }
 
-    pub fn is_borrowed(*self) -> bool {
+    pub fn is_borrowed(*self) -> bool
+    where
+        outcomes read(self) and system(),
+    {
         self.inner match {
             .borrowed(_) => true,
             .owned(_) => false,
         }
     }
 
-    pub fn is_owned(*self) -> bool {
+    pub fn is_owned(*self) -> bool
+    where
+        outcomes read(self) and system(),
+    {
         self.inner match {
             .borrowed(_) => false,
             .owned(_) => true,
         }
     }
 
-    pub fn as_bytes_addr(*self) -> usize {
+    pub fn as_bytes_addr(*self) -> usize
+    where
+        outcomes read(self) and system(),
+    {
         self.inner match {
             .borrowed(s) => {
                 let view = s.*;
@@ -130,11 +147,17 @@ where
         }
     }
 
-    pub unsafe fn ptr(*self) -> &self.buffer() *u8 {
+    pub unsafe fn ptr(*self) -> &self.buffer() *u8
+    where
+        outcomes read(self) and system(),
+    {
         builtin.mem.raw_ptr(u8, self.as_bytes_addr())
     }
 
-    pub fn as_bytes(*self) -> &self.buffer() Slice<u8> {
+    pub fn as_bytes(*self) -> &self.buffer() Slice<u8>
+    where
+        outcomes read(self) and system(),
+    {
         let len = self.len();
         return Slice<u8>.empty() while len == 0usize;
         unsafe { Slice<u8>.from_raw_parts(self.as_bytes_addr(), len) }
@@ -150,11 +173,24 @@ where
         }
     }
 
-    pub fn starts_with(*self, prefix: str) -> bool = self.as_str().starts_with(prefix);
+    pub fn starts_with(*self, prefix: str) -> bool
+    where
+        outcomes read(self, self.buffer(), prefix) and read(.heap) and system(),
+    {
+        self.as_str().starts_with(prefix)
+    }
 
-    pub fn ends_with(*self, suffix: str) -> bool = self.as_str().ends_with(suffix);
+    pub fn ends_with(*self, suffix: str) -> bool
+    where
+        outcomes read(self, self.buffer(), suffix) and read(.heap) and system(),
+    {
+        self.as_str().ends_with(suffix)
+    }
 
-    pub fn equals_str(*self, other: str) -> bool {
+    pub fn equals_str(*self, other: str) -> bool
+    where
+        outcomes read(self, self.buffer(), other) and read(.heap) and system(),
+    {
         let len = self.len();
         return false while len != other.len();
         return true while len == 0usize;
@@ -167,6 +203,7 @@ where
         B: Type,
         requires B :- Allocator,
         quote b: lift *B,
+        outcomes read(self, self.buffer(), other, other.buffer()) and read(.heap) and system(),
     {
         let len = self.len();
         return false while len != other.len();
@@ -179,6 +216,7 @@ where
         B: Type,
         requires B :- Allocator,
         quote b: lift *B,
+        outcomes read(self, self.buffer(), other, other.buffer()) and read(.heap) and system(),
     {
         let a_len = self.len();
         let b_len = other.len();

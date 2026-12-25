@@ -982,20 +982,14 @@ where
     fn default() -> Self = Vec<T, .A = A, .allocator = alloc>.new();
 }
 
-impl Clone for Vec<T> where T :- Clone {
-    fn clone(*self) -> Self {
-        deliver_alloc<DefaultAllocator.default>(self.try_clone_in_alloc())
-    }
-}
-
-impl TryCloneInAlloc for Vec<T, .A = A, .allocator = alloc>
+impl Vec<T, .A = A, .allocator = alloc>
 where
     T :- TryCloneInAlloc,
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    fn try_clone_in_alloc(*self) -> !AllocErr Self {
+    fn try_clone_vec(*self) -> !AllocErr Self {
         let len = self.raw_len.*;
         var out = Self.try_with_capacity(len)!;
         let base = self.raw_addr.*;
@@ -1008,6 +1002,32 @@ where
     }
 }
 
+impl Clone for Vec<T> where T :- Clone {
+    spec fn clone_view(*self) -> MemoryView {
+        empty_view()
+    }
+
+    fn clone(*self) -> Self {
+        deliver_alloc<DefaultAllocator.default>(self.try_clone_vec())
+    }
+}
+
+impl TryCloneInAlloc for Vec<T, .A = A, .allocator = alloc>
+where
+    T :- TryCloneInAlloc,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    spec fn try_clone_alloc_view(*self) -> MemoryView {
+        empty_view()
+    }
+
+    fn try_clone_in_alloc(*self) -> !AllocErr Self {
+        self.try_clone_vec()
+    }
+}
+
 impl TryClone for Vec<T, .A = A, .allocator = alloc>
 where
     T :- TryCloneInAlloc,
@@ -1017,8 +1037,12 @@ where
 {
     assoc Err: Type = AllocErr;
 
+    spec fn try_clone_view(*self) -> MemoryView {
+        empty_view()
+    }
+
     fn try_clone(*self) -> !AllocErr Self {
-        self.try_clone_in_alloc()
+        self.try_clone_vec()
     }
 }
 

@@ -1,12 +1,13 @@
 {-
     8-byte atomically reference-counted thread-safe pointer `Arc<T, .A, .allocator>`.
     Uses `AtomicUsize` acquire/release synchronization, Flurry's runtime-dependent
-    allocator paradigm, and `OptionCase` via `NonNull<ArcInner<T>>` so both
-    `Arc<T>` and `?Arc<T>` occupy 8 bytes on 64-bit targets.
+    allocator paradigm, and `OptionCase` via a non-zero owning address so both
+    `Arc<T>` and `?Arc<T>` occupy 8 bytes on 64-bit targets without treating an
+    owning `Arc` as a borrowed `AsCell` view.
 -}
 use builtin.atomics.{AtomicOrdering, AtomicUsize, fence}
 use builtin.fmt.{ByteWriter, Debug, Display}
-use builtin.mem.{NonNull, drop as retire_value}
+use builtin.mem.drop as retire_value;
 use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, RawBlock, deliver_alloc}
 use mem.layout.Layout;
 use mem.shared_ref.{SharedRef, UnwrapOutcome}
@@ -26,7 +27,7 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    ptr: NonNull<ArcInner<T>>,
+    raw_addr: usize,
 }
 
 unsafe impl OptionCase for Arc<T, .A = A, .allocator = alloc>
@@ -37,11 +38,11 @@ where
     quote alloc: lift *A,
 {
     pure fn option_case_is_some(*self) -> bool {
-        NonNull<ArcInner<T>>.as(OptionCase).option_case_is_some(self.ptr)
+        self.raw_addr.* != 0usize
     }
 
     unsafe fn option_case_null() -> Self {
-        Arc<T, .A = A, .allocator = alloc> { ptr: NonNull<ArcInner<T>>.as(OptionCase).option_case_null() }
+        Arc<T, .A = A, .allocator = alloc> { raw_addr: 0usize }
     }
 }
 
@@ -53,9 +54,9 @@ where
     quote alloc: lift *A,
 {
     fn drop(*self) {
-        let addr = self.ptr.*.addr();
+        let addr = self.raw_addr.*;
         return while addr == 0usize;
-        self.ptr.* = unsafe { NonNull<ArcInner<T>>.as(OptionCase).option_case_null() }
+        self.raw_addr.* = 0usize;
         let inner_ptr = unsafe { builtin.mem.raw_ptr(ArcInner<T>, addr) }
         let prev = inner_ptr.strong.fetch_sub(1usize, AtomicOrdering.release);
         if prev == 1usize {
@@ -81,8 +82,7 @@ where
     where
         outcomes verification.read(self) and verification.read(.heap) and verification.write(.heap) and kill(self.pointee()) and system(),
     {
-        let nn = self.ptr.*;
-        let addr = nn.addr();
+        let addr = self.raw_addr.*;
         if addr != 0usize {
             let inner_ptr = unsafe { builtin.mem.raw_ptr(ArcInner<T>, addr) }
             let prev = inner_ptr.strong.fetch_add(1usize, AtomicOrdering.relaxed);
@@ -90,7 +90,7 @@ where
                 builtin.control.runtime_abort();
             }
         }
-        Arc<T, .A = A, .allocator = alloc> { ptr: nn }
+        Arc<T, .A = A, .allocator = alloc> { raw_addr: addr }
     }
 }
 
@@ -102,22 +102,23 @@ where
     quote alloc: lift *A,
 {
     pub spec fn pointee(*self) -> MemoryView {
-        ptr_from_addr<ArcInner<T>>(self.ptr.*.addr())'refcell
+        ptr_from_addr<ArcInner<T>>(self.raw_addr.*)'refcell
     }
 
     pub fn try_new(value: T) -> !AllocErr Self {
         let layout? = Layout.of(ArcInner<T>) else { return error AllocErr.InvalidLayout; }
         let block = alloc.allocate(layout)!;
-        let nn? = NonNull<ArcInner<T>>.from_addr(block.address()) else {
+        let addr = block.address();
+        if addr == 0usize {
             unsafe {
                 alloc.deallocate(block);
             }
             return error AllocErr.OutOfMemory;
         }
         unsafe {
-            nn.write(ArcInner<T> { strong: AtomicUsize.new(1usize), value: value });
+            builtin.mem.raw_write(addr, ArcInner<T> { strong: AtomicUsize.new(1usize), value: value });
         }
-        Arc<T, .A = A, .allocator = alloc> { ptr: nn }
+        Arc<T, .A = A, .allocator = alloc> { raw_addr: addr }
     }
 
     pub fn new(value: T) -> !DecideAllocErr(alloc) Self {
@@ -125,9 +126,9 @@ where
     }
 
     pub fn strong_count(*self) -> usize {
-        let addr = self.ptr.*.addr();
+        let addr = self.raw_addr.*;
         return 0usize while addr == 0usize;
-        let inner_ptr = unsafe { self.ptr.*.as_ptr() }
+        let inner_ptr = unsafe { builtin.mem.raw_ptr(ArcInner<T>, addr) }
         inner_ptr.strong.load(AtomicOrdering.acquire)
     }
 
@@ -136,7 +137,7 @@ where
         `Arc`'s allocation. Never exposes a writable `*T` in safe code.
     -}
     pub fn as_ref(*self) -> &self.pointee() ArcRef<T> {
-        let inner_ptr = unsafe { self.ptr.*.as_ptr() }
+        let inner_ptr = unsafe { builtin.mem.raw_ptr(ArcInner<T>, self.raw_addr.*) }
         unsafe { SharedRef<T>.from_ptr_unchecked(inner_ptr.value) }
     }
 
@@ -157,7 +158,7 @@ where
         dereferenceable `*T`.
     -}
     pub fn as_const_addr(*self) -> usize {
-        let inner_ptr = unsafe { self.ptr.*.as_ptr() }
+        let inner_ptr = unsafe { builtin.mem.raw_ptr(ArcInner<T>, self.raw_addr.*) }
         unsafe { builtin.mem.ptr_addr(inner_ptr.value) }
     }
 
@@ -166,9 +167,9 @@ where
         owned (`strong_count() == 1`); otherwise returns `null`.
     -}
     pub fn get_mut(*self) -> &self.pointee() ?*T {
-        let addr = self.ptr.*.addr();
+        let addr = self.raw_addr.*;
         return null while addr == 0usize;
-        let inner_ptr = unsafe { self.ptr.*.as_ptr() }
+        let inner_ptr = unsafe { builtin.mem.raw_ptr(ArcInner<T>, addr) }
         return null while inner_ptr.strong.load(AtomicOrdering.acquire) != 1usize;
         inner_ptr.value
     }
@@ -183,7 +184,7 @@ where
         synchronization (`Atomic*`, `Mutex`, `RwLock`, `Barrier`, etc.).
     -}
     pub unsafe fn as_ptr(*self) -> &self.pointee() *T {
-        let inner_ptr = builtin.mem.raw_ptr(ArcInner<T>, self.ptr.*.addr());
+        let inner_ptr = builtin.mem.raw_ptr(ArcInner<T>, self.raw_addr.*);
         inner_ptr.value
     }
 
@@ -200,24 +201,24 @@ where
         c: Type.vars.Closure,
         requires nonescaping_args(f),
     {
-        let inner_ptr = builtin.mem.raw_ptr(ArcInner<T>, self.ptr.*.addr());
+        let inner_ptr = builtin.mem.raw_ptr(ArcInner<T>, self.raw_addr.*);
         f(inner_ptr.value)
     }
 
     pub fn ptr_eq(*self, other: *Self) -> bool {
-        self.ptr.*.addr() == other.ptr.*.addr()
+        self.raw_addr.* == other.raw_addr.*
     }
 
     pub fn try_unwrap(self) -> UnwrapOutcome<T, Self> {
         var this = self;
-        let addr = this.ptr.addr();
+        let addr = this.raw_addr;
         return UnwrapOutcome<T, Self>.shared(this) while addr == 0usize;
-        let inner_ptr = unsafe { this.ptr.as_ptr() }
+        let inner_ptr = unsafe { builtin.mem.raw_ptr(ArcInner<T>, addr) }
         inner_ptr.strong.compare_exchange(1usize, 0usize, AtomicOrdering.acq_rel, AtomicOrdering.relaxed) match {
             _! => {},
             error _ => return UnwrapOutcome<T, Self>.shared(this),
         }
-        this.ptr = unsafe { NonNull<ArcInner<T>>.as(OptionCase).option_case_null() }
+        this.raw_addr = 0usize;
         let inner = unsafe { builtin.mem.raw_read(ArcInner<T>, addr) }
         let layout? = Layout.of(ArcInner<T>) else { builtin.control.runtime_abort(); }
         unsafe {
@@ -247,7 +248,7 @@ where
     quote alloc: lift *A,
 {
     pub fn get(*self) -> T {
-        let inner_ptr = unsafe { self.ptr.*.as_ptr() }
+        let inner_ptr = unsafe { builtin.mem.raw_ptr(ArcInner<T>, self.raw_addr.*) }
         inner_ptr.value.*
     }
 }
