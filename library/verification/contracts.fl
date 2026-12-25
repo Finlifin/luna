@@ -18,3 +18,8 @@ pub spec fn nonescaping_args(f: F) -> bool where F;
 -- Dependencies may leave only through declared normal or error results.
 -- No retention in the environment or other storage is permitted.
 pub spec fn returns_only(f: F) -> bool where F;
+
+-- Repeatable callback whose pointer arguments cannot escape.
+pub spec fn repeatable_scoped(f: F) -> bool where F {
+    repeatable(f) and nonescaping_args(f)
+}

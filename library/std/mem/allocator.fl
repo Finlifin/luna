@@ -2,7 +2,6 @@ use builtin.fmt.Debug;
 use mem.layout.Layout;
 use mem.slab;
 use sys;
-use verification.{read, write}
 
 {-
     Allocator errors, raw memory block metadata, Allocator protocol,
@@ -74,19 +73,35 @@ pub unsafe trait Allocator {
 
     fn allocate(*self, layout: Layout) -> !AllocErr RawBlock
     where
-        outcomes modify(Self.alloc_state_view(self)) and read(.heap) and write(.heap) and kill(.heap) and system();
+        outcomes modify(Self.alloc_state_view(self)) and heap_effect();
 
     fn allocate_zeroed(*self, layout: Layout) -> !AllocErr RawBlock
     where
-        outcomes modify(Self.alloc_state_view(self)) and read(.heap) and write(.heap) and kill(.heap) and system();
+        outcomes modify(Self.alloc_state_view(self)) and heap_effect();
 
     unsafe fn deallocate(*self, block: RawBlock)
     where
-        outcomes modify(Self.alloc_state_view(self)) and read(.heap) and write(.heap) and kill(.heap) and system();
+        outcomes modify(Self.alloc_state_view(self)) and heap_effect();
 
     unsafe fn reallocate(*self, block: RawBlock, new_layout: Layout) -> !AllocErr RawBlock
     where
-        outcomes modify(Self.alloc_state_view(self)) and read(.heap) and write(.heap) and kill(.heap) and system();
+        outcomes modify(Self.alloc_state_view(self)) and heap_effect();
+}
+
+pub spec fn alloc_effect(alloc: *A) -> MemoryEffect
+where
+    A: Type,
+    requires A :- Allocator,
+{
+    modify(A.as(Allocator).alloc_state_view(alloc)) and heap_effect()
+}
+
+pub spec fn realloc_effect(target: MemoryView, buf: MemoryView, alloc: *A) -> MemoryEffect
+where
+    A: Type,
+    requires A :- Allocator,
+{
+    modify(target, A.as(Allocator).alloc_state_view(alloc)) and kill(buf) and heap_effect()
 }
 
 pub struct SystemAllocator {

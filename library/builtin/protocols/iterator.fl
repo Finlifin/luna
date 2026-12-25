@@ -83,13 +83,19 @@ pub trait Product where .A: IterationType = Self {
         requires I.Item == A;
 }
 
+spec fn fold_outcomes(iter: I, initial: A, f: F) -> MemoryEffect where I, A, F {
+    modify(iter'reach, initial'reach, f'reach, .heap, .external) and connect(iter'reach, .external) and connect(initial'reach, .external) and system()
+}
+
 pub trait Iterator {
     assoc Item: IterationType;
 
     inline fn iterate(self) -> #emit_item<Item> IterationUnit;
 
     inline fn foreach(self, f: %c fn(Item))
-    where c: IterationType.vars.Closure, requires repeatable(f)
+    where
+        c: IterationType.vars.Closure,
+        requires repeatable(f),
     {
         self.iterate()# {
             emit_item(value) => f(value),
@@ -97,7 +103,10 @@ pub trait Iterator {
     }
 
     inline fn map(self, f: %c fn(Item) -> U) -> MapIterator<Self, U, c>
-    where U, c: IterationType.vars.Closure, requires repeatable(f)
+    where
+        U,
+        c: IterationType.vars.Closure,
+        requires repeatable(f),
     {
         MapIterator<Self, U, c> { iter: self, f: f }
     }
@@ -110,49 +119,69 @@ pub trait Iterator {
     }
 
     inline fn intersperse_with(self, make: %c fn() -> Item) -> IntersperseWithIterator<Self, c>
-    where c: IterationType.vars.Closure, requires repeatable(make)
+    where
+        c: IterationType.vars.Closure,
+        requires repeatable(make),
     {
         IntersperseWithIterator<Self, c> { iter: self, make: make }
     }
 
     inline fn filter(self, pred: %c pure fn(*Item) -> bool) -> FilterIterator<Self, c>
-    where c: IterationType.vars.Closure, requires repeatable(pred), requires nonescaping_args(pred)
+    where
+        c: IterationType.vars.Closure,
+        requires repeatable_scoped(pred),
     {
         FilterIterator<Self, c> { iter: self, pred: pred }
     }
 
     inline fn filter_map(self, f: %c fn(Item) -> ?U) -> FilterMapIterator<Self, U, c>
-    where U, c: IterationType.vars.Closure, requires repeatable(f)
+    where
+        U,
+        c: IterationType.vars.Closure,
+        requires repeatable(f),
     {
         FilterMapIterator<Self, U, c> { iter: self, f: f }
     }
 
     inline fn map_while(self, f: %c fn(Item) -> ?U) -> MapWhileIterator<Self, U, c>
-    where U, c: IterationType.vars.Closure, requires repeatable(f)
+    where
+        U,
+        c: IterationType.vars.Closure,
+        requires repeatable(f),
     {
         MapWhileIterator<Self, U, c> { iter: self, f: f }
     }
 
     inline fn scan(self, initial: A, f: %c fn(*A, Item) -> ?U) -> ScanIterator<Self, A, U, c>
-    where A, U, c: IterationType.vars.Closure, requires repeatable(f), requires nonescaping_args(f)
+    where
+        A,
+        U,
+        c: IterationType.vars.Closure,
+        requires repeatable_scoped(f),
     {
         ScanIterator<Self, A, U, c> { iter: self, state: initial, f: f }
     }
 
     inline fn inspect(self, f: %c fn(*Item)) -> InspectIterator<Self, c>
-    where c: IterationType.vars.Closure, requires repeatable(f), requires nonescaping_args(f)
+    where
+        c: IterationType.vars.Closure,
+        requires repeatable_scoped(f),
     {
         InspectIterator<Self, c> { iter: self, f: f }
     }
 
     inline fn take_while(self, pred: %c fn(*Item) -> bool) -> TakeWhileIterator<Self, c>
-    where c: IterationType.vars.Closure, requires repeatable(pred), requires nonescaping_args(pred)
+    where
+        c: IterationType.vars.Closure,
+        requires repeatable_scoped(pred),
     {
         TakeWhileIterator<Self, c> { iter: self, pred: pred }
     }
 
     inline fn skip_while(self, pred: %c fn(*Item) -> bool) -> SkipWhileIterator<Self, c>
-    where c: IterationType.vars.Closure, requires repeatable(pred), requires nonescaping_args(pred)
+    where
+        c: IterationType.vars.Closure,
+        requires repeatable_scoped(pred),
     {
         SkipWhileIterator<Self, c> { iter: self, pred: pred }
     }
@@ -174,7 +203,10 @@ pub trait Iterator {
     }
 
     inline fn flat_map(self, f: %c fn(Item) -> J) -> FlatMapIterator<Self, J, c>
-    where J :- Iterator, c: IterationType.vars.Closure, requires repeatable(f)
+    where
+        J :- Iterator,
+        c: IterationType.vars.Closure,
+        requires repeatable(f),
     {
         FlatMapIterator<Self, J, c> { iter: self, f: f }
     }
@@ -246,7 +278,9 @@ pub trait Iterator {
     }
 
     inline fn any(self, pred: %c fn(*Item) -> bool) -> bool
-    where c: IterationType.vars.Closure, requires repeatable(pred), requires nonescaping_args(pred)
+    where
+        c: IterationType.vars.Closure,
+        requires repeatable_scoped(pred),
     {
         self.iterate()# {
             emit_item(
@@ -260,7 +294,9 @@ pub trait Iterator {
     }
 
     inline fn all(self, pred: %c fn(*Item) -> bool) -> bool
-    where c: IterationType.vars.Closure, requires repeatable(pred), requires nonescaping_args(pred)
+    where
+        c: IterationType.vars.Closure,
+        requires repeatable_scoped(pred),
     {
         self.iterate()# {
             emit_item(
@@ -274,7 +310,9 @@ pub trait Iterator {
     }
 
     inline fn find(self, pred: %c fn(*Item) -> bool) -> ?Item
-    where c: IterationType.vars.Closure, requires repeatable(pred), requires nonescaping_args(pred)
+    where
+        c: IterationType.vars.Closure,
+        requires repeatable_scoped(pred),
     {
         self.iterate()# {
             emit_item(
@@ -288,7 +326,10 @@ pub trait Iterator {
     }
 
     inline fn find_map(self, f: %c fn(Item) -> ?U) -> ?U
-    where U, c: IterationType.vars.Closure, requires repeatable(f)
+    where
+        U,
+        c: IterationType.vars.Closure,
+        requires repeatable(f),
     {
         self.iterate()# {
             emit_item(
@@ -328,8 +369,7 @@ pub trait Iterator {
     where
         B :- Default + Extend<Item>,
         c: IterationType.vars.Closure,
-        requires repeatable(pred),
-        requires nonescaping_args(pred),
+        requires repeatable_scoped(pred),
     {
         var left: ?B = B.as(Default).default();
         var right: ?B = B.as(Default).default();
@@ -404,13 +444,11 @@ pub trait Iterator {
 
     inline fn try_fold(self, initial: A, f: %c fn(A, Item) -> !E A) -> !E A
     where
-        A, E, c: IterationType.vars.Closure,
+        A,
+        E,
+        c: IterationType.vars.Closure,
         requires repeatable(f),
-        outcomes
-            modify(self'reach, initial'reach, f'reach, .heap, .external)
-                and connect(self'reach, .external)
-                and connect(initial'reach, .external)
-                and system(),
+        outcomes fold_outcomes(self, initial, f),
     {
         var accumulator = initial;
         self.iterate()# {
@@ -427,7 +465,10 @@ pub trait Iterator {
     }
 
     inline fn try_reduce(self, f: %c fn(Item, Item) -> !E Item) -> !E ?Item
-    where E, c: IterationType.vars.Closure, requires repeatable(f)
+    where
+        E,
+        c: IterationType.vars.Closure,
+        requires repeatable(f),
     {
         var accumulator: ?Item = null;
         self.iterate()# {
@@ -448,7 +489,10 @@ pub trait Iterator {
     }
 
     inline fn try_foreach(self, f: %c fn(Item) -> !E IterationUnit) -> !E IterationUnit
-    where E, c: IterationType.vars.Closure, requires repeatable(f)
+    where
+        E,
+        c: IterationType.vars.Closure,
+        requires repeatable(f),
     {
         self.iterate()# {
             emit_item(
@@ -487,7 +531,9 @@ pub trait Iterator {
     }
 
     inline fn reduce(self, f: %c fn(Item, Item) -> Item) -> ?Item
-    where c: IterationType.vars.Closure, requires repeatable(f)
+    where
+        c: IterationType.vars.Closure,
+        requires repeatable(f),
     {
         var accumulator: ?Item = null;
         self.iterate()# {
@@ -503,13 +549,10 @@ pub trait Iterator {
 
     inline fn fold(self, initial: A, f: %c fn(A, Item) -> A) -> A
     where
-        A, c: IterationType.vars.Closure,
+        A,
+        c: IterationType.vars.Closure,
         requires repeatable(f),
-        outcomes
-            modify(self'reach, initial'reach, f'reach, .heap, .external)
-                and connect(self'reach, .external)
-                and connect(initial'reach, .external)
-                and system(),
+        outcomes fold_outcomes(self, initial, f),
     {
         var accumulator = initial;
         self.iterate()# {
@@ -536,7 +579,9 @@ pub trait Iterator {
     }
 
     inline fn position(self, pred: %c fn(*Item) -> bool) -> ?IterationIndex
-    where c: IterationType.vars.Closure, requires repeatable(pred), requires nonescaping_args(pred)
+    where
+        c: IterationType.vars.Closure,
+        requires repeatable_scoped(pred),
     {
         var index: IterationIndex = 0;
         var exhausted = false;
@@ -564,8 +609,7 @@ pub trait Iterator {
     inline fn rposition(self, pred: %c fn(*Item) -> bool) -> ?IterationIndex
     where
         c: IterationType.vars.Closure,
-        requires repeatable(pred),
-        requires nonescaping_args(pred),
+        requires repeatable_scoped(pred),
         requires Self :- DoubleEndedIterator,
         requires Self :- ExactSizeIterator,
     {
@@ -587,7 +631,9 @@ pub trait Iterator {
     }
 
     inline fn min_by(self, compare: %c fn(*Item, *Item) -> Order) -> ?Item
-    where c: IterationType.vars.Closure, requires repeatable(compare), requires nonescaping_args(compare)
+    where
+        c: IterationType.vars.Closure,
+        requires repeatable_scoped(compare),
     {
         var best: ?Item = null;
         self.iterate()# {
@@ -611,7 +657,9 @@ pub trait Iterator {
     }
 
     inline fn max_by(self, compare: %c fn(*Item, *Item) -> Order) -> ?Item
-    where c: IterationType.vars.Closure, requires repeatable(compare), requires nonescaping_args(compare)
+    where
+        c: IterationType.vars.Closure,
+        requires repeatable_scoped(compare),
     {
         var best: ?Item = null;
         self.iterate()# {
@@ -653,8 +701,7 @@ pub trait Iterator {
     where
         K :- Ord,
         c: IterationType.vars.Closure,
-        requires repeatable(key),
-        requires nonescaping_args(key),
+        requires repeatable_scoped(key),
     {
         var best: ?Item = null;
         self.iterate()# {
@@ -686,8 +733,7 @@ pub trait Iterator {
     where
         K :- Ord,
         c: IterationType.vars.Closure,
-        requires repeatable(key),
-        requires nonescaping_args(key),
+        requires repeatable_scoped(key),
     {
         var best: ?Item = null;
         self.iterate()# {
@@ -720,8 +766,7 @@ pub trait Iterator {
     where
         J :- StepIterator,
         c: IterationType.vars.Closure,
-        requires repeatable(eq_fn),
-        requires nonescaping_args(eq_fn),
+        requires repeatable_scoped(eq_fn),
         requires Self :- StepIterator,
     {
         var left = self;
@@ -756,8 +801,7 @@ pub trait Iterator {
     where
         J :- StepIterator,
         c: IterationType.vars.Closure,
-        requires repeatable(cmp_fn),
-        requires nonescaping_args(cmp_fn),
+        requires repeatable_scoped(cmp_fn),
         requires Self :- StepIterator,
     {
         var left = self;
@@ -1350,7 +1394,10 @@ impl StepIterator for RepeatWithIter<T, c> where T, c: IterationType.vars.Closur
 impl FusedIterator for RepeatWithIter<T, c> where T, c: IterationType.vars.Closure {}
 
 pub fn repeat_with(f: %c fn() -> T) -> RepeatWithIter<T, c>
-where T, c: IterationType.vars.Closure, requires repeatable(f)
+where
+    T,
+    c: IterationType.vars.Closure,
+    requires repeatable(f),
 {
     RepeatWithIter<T, c> { make: f }
 }
@@ -1416,6 +1463,7 @@ impl StepIterator for RepeatNIter<T> where T :- Clone {
             self.remaining.* = 0;
             return unsafe { raw.replace(self.value, null) }
         }
+
         -- Clone directly from the stored item until its final transfer.
         self.value match {
             val? => {
@@ -1455,7 +1503,7 @@ pub fn repeat_n(value: T, count: IterationIndex) -> RepeatNIter<T> where T :- Cl
 
 pub struct SuccessorsIter where T, c: IterationType.vars.Closure {
     next_item: ?T,
-    step: refines { repeatable(itself) and nonescaping_args(itself) } (%c fn(*T) -> ?T),
+    step: refines { repeatable_scoped(itself) } (%c fn(*T) -> ?T),
 }
 
 impl Iterator for SuccessorsIter<T, c> where T, c: IterationType.vars.Closure {
@@ -1504,7 +1552,10 @@ impl StepIterator for SuccessorsIter<T, c> where T, c: IterationType.vars.Closur
 impl FusedIterator for SuccessorsIter<T, c> where T, c: IterationType.vars.Closure {}
 
 pub fn successors(first: ?T, succ: %c fn(*T) -> ?T) -> SuccessorsIter<T, c>
-where T, c: IterationType.vars.Closure, requires repeatable(succ), requires nonescaping_args(succ)
+where
+    T,
+    c: IterationType.vars.Closure,
+    requires repeatable_scoped(succ),
 {
     SuccessorsIter<T, c> { next_item: first, step: succ }
 }
@@ -1540,7 +1591,10 @@ impl StepIterator for FromFnIter<T, c> where T, c: IterationType.vars.Closure {
 }
 
 pub fn from_fn(f: %c fn() -> ?T) -> FromFnIter<T, c>
-where T, c: IterationType.vars.Closure, requires repeatable(f)
+where
+    T,
+    c: IterationType.vars.Closure,
+    requires repeatable(f),
 {
     FromFnIter<T, c> { make: f }
 }
@@ -1604,7 +1658,7 @@ where
 
 pub struct TakeWhileIterator where I :- Iterator, c: IterationType.vars.Closure {
     iter: I,
-    pred: refines { repeatable(itself) and nonescaping_args(itself) } (%c fn(*I.Item) -> bool),
+    pred: refines { repeatable_scoped(itself) } (%c fn(*I.Item) -> bool),
 }
 
 impl Iterator for TakeWhileIterator<I, c> where I :- Iterator, c: IterationType.vars.Closure {
@@ -1729,7 +1783,7 @@ impl FusedIterator for MapIterator<I, U, c> where I :- FusedIterator, U, c: Iter
 
 pub struct FilterIterator where I :- Iterator, c: IterationType.vars.Closure {
     iter: I,
-    pred: refines { repeatable(itself) and nonescaping_args(itself) } (%c pure fn(*I.Item) -> bool),
+    pred: refines { repeatable_scoped(itself) } (%c pure fn(*I.Item) -> bool),
 }
 
 impl Iterator for FilterIterator<I, c> where I :- Iterator, c: IterationType.vars.Closure {
@@ -1845,7 +1899,7 @@ impl StepIterator for FilterMapIterator<I, U, c> where I :- StepIterator, U, c: 
 
 pub struct InspectIterator where I :- Iterator, c: IterationType.vars.Closure {
     iter: I,
-    f: refines { repeatable(itself) and nonescaping_args(itself) } (%c fn(*I.Item)),
+    f: refines { repeatable_scoped(itself) } (%c fn(*I.Item)),
 }
 
 impl Iterator for InspectIterator<I, c> where I :- Iterator, c: IterationType.vars.Closure {
@@ -1864,7 +1918,7 @@ impl Iterator for InspectIterator<I, c> where I :- Iterator, c: IterationType.va
 
 pub struct SkipWhileIterator where I :- Iterator, c: IterationType.vars.Closure {
     iter: I,
-    pred: refines { repeatable(itself) and nonescaping_args(itself) } (%c fn(*I.Item) -> bool),
+    pred: refines { repeatable_scoped(itself) } (%c fn(*I.Item) -> bool),
 }
 
 impl Iterator for SkipWhileIterator<I, c> where I :- Iterator, c: IterationType.vars.Closure {
@@ -2058,7 +2112,7 @@ impl Iterator for MapWhileIterator<I, U, c> where I :- Iterator, U, c: Iteration
 pub struct ScanIterator where I :- Iterator, A, U, c: IterationType.vars.Closure {
     iter: I,
     state: A,
-    f: refines { repeatable(itself) and nonescaping_args(itself) } (%c fn(*A, I.Item) -> ?U),
+    f: refines { repeatable_scoped(itself) } (%c fn(*A, I.Item) -> ?U),
 }
 
 impl Iterator for ScanIterator<I, A, U, c> where I :- Iterator, A, U, c: IterationType.vars.Closure {
@@ -2562,8 +2616,15 @@ where
     T,
     requires I.Item == T,
 {
+    pub spec fn view(*self) -> MemoryView {
+        union_view(I.as(StepIterator).item_view(self.iter), self.peeked.*'reach)
+    }
+
     pub fn peek_with(*self, f: %c fn(*T) -> R) -> ?R
-    where R, c: IterationType.vars.Closure, requires nonescaping_args(f)
+    where
+        R,
+        c: IterationType.vars.Closure,
+        requires nonescaping_args(f),
     {
         let cur = unsafe { raw.replace(self.peeked, null) }
         let inner: ?T = cur match {
@@ -2585,7 +2646,7 @@ where
         }
     }
 
-    pub fn peek_copy(*self) -> &(I.as(StepIterator).item_view(self.iter), self.peeked.*'reach) ?T
+    pub fn peek_copy(*self) -> &self.view() ?T
     where
         requires T :- Copy,
     {
@@ -2598,8 +2659,10 @@ where
         item
     }
 
-    pub fn next_if(*self, pred: %c pure fn(*T) -> bool) -> &(I.as(StepIterator).item_view(self.iter), self.peeked.*'reach) ?T
-    where c: IterationType.vars.Closure, requires nonescaping_args(pred)
+    pub fn next_if(*self, pred: %c pure fn(*T) -> bool) -> &self.view() ?T
+    where
+        c: IterationType.vars.Closure,
+        requires nonescaping_args(pred),
     {
         let cur = unsafe { raw.replace(self.peeked, null) }
         let inner: ?T = cur match {
@@ -2652,7 +2715,7 @@ where
     requires I.Item == T,
 {
     spec fn item_view(*self) -> MemoryView {
-        union_view(I.as(StepIterator).item_view(self.iter), self.peeked.*'reach)
+        self.view()
     }
 
     fn next(*self) -> ?T {

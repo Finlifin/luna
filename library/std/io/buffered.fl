@@ -5,7 +5,7 @@ use collections.vec.Vec;
 use io.reader.{BufRead, Reader}
 use io.scan.find_byte;
 use io.writer.Write;
-use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
 use string.string.{String, Utf8Err}
 
 {-
@@ -81,6 +81,10 @@ where
         self.buf.buffer()
     }
 
+    pub spec fn refill_effect(*self) -> MemoryEffect {
+        modify(self) and kill(self.buffer(), self.buf.live_view()) and heap_effect()
+    }
+
     {- Zero-copy slice view of currently buffered unread bytes without I/O. -}
     pub fn peek_slice(*self) -> &self.buffer() Slice<u8> {
         let pos = self.pos.*;
@@ -97,7 +101,7 @@ where
     -}
     pub fn compact(*self)
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.buffer(), self.buf.sub_view(0usize, self.buf.length())) and system(),
+        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.buffer(), self.buf.live_view()) and system(),
     {
         let pos = self.pos.*;
         return while pos == 0usize;
@@ -123,13 +127,7 @@ where
     -}
     pub fn fill_at_least(*self, min_bytes: usize) -> &self.buffer() !R.Err Slice<u8>
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), self.buf.sub_view(0usize, self.buf.length()))
-                and kill(.heap)
-                and system(),
+        outcomes self.refill_effect(),
     {
         let cap = self.cap.*;
         let target = if min_bytes > cap { cap } else { min_bytes }
@@ -154,13 +152,7 @@ where
 
     pub fn refill(*self) -> !R.Err usize
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), self.buf.sub_view(0usize, self.buf.length()))
-                and kill(.heap)
-                and system(),
+        outcomes self.refill_effect(),
     {
         let pos = self.pos.*;
         let filled = self.buf.len();
@@ -195,13 +187,7 @@ where
     {- Refill if empty and return a zero-copy borrowed slice of available bytes. -}
     pub fn fill_buf(*self) -> &self.buffer() !R.Err Slice<u8>
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), self.buf.sub_view(0usize, self.buf.length()))
-                and kill(.heap)
-                and system(),
+        outcomes self.refill_effect(),
     {
         let avail = self.refill()!;
         return Slice<u8>.empty() while avail == 0usize;
@@ -210,13 +196,7 @@ where
 
     pub fn peek_byte(*self) -> !R.Err ?u8
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), self.buf.sub_view(0usize, self.buf.length()))
-                and kill(.heap)
-                and system(),
+        outcomes self.refill_effect(),
     {
         let pos = self.pos.*;
         let filled = self.buf.len();
@@ -230,13 +210,7 @@ where
 
     pub fn read_byte(*self) -> !R.Err ?u8
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), self.buf.sub_view(0usize, self.buf.length()))
-                and kill(.heap)
-                and system(),
+        outcomes self.refill_effect(),
     {
         let pos = self.pos.*;
         let filled = self.buf.len();
@@ -258,14 +232,7 @@ where
         requires B :- Allocator,
         quote b: lift *B,
         requires separated(self, out),
-        outcomes
-            modify(self, out, B.as(Allocator).alloc_state_view(b))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), self.buf.sub_view(0usize, self.buf.length()))
-                and kill(out.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.refill_effect() and realloc_effect(out, out.buffer(), b),
     {
         var total: usize = 0usize;
         while true {
@@ -306,14 +273,7 @@ where
         quote b: lift *B,
         requires separated(self, out),
         requires separated(self, b),
-        outcomes
-            modify(self, out, B.as(Allocator).alloc_state_view(b))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), self.buf.sub_view(0usize, self.buf.length()))
-                and kill(out.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.refill_effect() and realloc_effect(out, out.buffer(), b),
     {
         var tmp = Vec<u8, .A = B, .allocator = b>.new();
         let total = self.read_until(10u8, tmp.ref)!;
@@ -336,12 +296,7 @@ where
 
     fn read_slice(*self, buf: Slice<u8>) -> !R.Err usize
     where
-        outcomes
-            modify(self)
-                and read(buf, .heap)
-                and write(buf, .heap)
-                and kill(self.buffer(), self.buf.sub_view(0usize, self.buf.length()), .heap)
-                and system(),
+        outcomes self.refill_effect() and modify(buf),
     {
         let len = buf.len();
         return 0usize while len == 0usize;
@@ -380,8 +335,7 @@ where
 
     fn read_byte(*self) -> !R.Err ?u8
     where
-        outcomes
-            modify(self) and read(.heap) and write(.heap) and kill(self.buffer(), self.buf.sub_view(0usize, self.buf.length()), .heap) and system(),
+        outcomes self.refill_effect(),
     {
         let pos = self.pos.*;
         let filled = self.buf.len();
@@ -412,8 +366,7 @@ where
 
     fn fill_buf(*self) -> &self.buffer() !R.Err Slice<u8>
     where
-        outcomes
-            modify(self) and read(.heap) and write(.heap) and kill(self.buffer(), self.buf.sub_view(0usize, self.buf.length()), .heap) and system(),
+        outcomes self.refill_effect(),
     {
         let avail = self.refill()!;
         return Slice<u8>.empty() while avail == 0usize;
@@ -492,9 +445,13 @@ where
         f(self.inner)
     }
 
+    pub spec fn flush_effect(*self) -> MemoryEffect {
+        modify(self) and read(.heap, .external) and write(.external) and kill(self.buf.buffer(), .external) and system()
+    }
+
     pub fn flush_buf(*self) -> !W.Err void
     where
-        outcomes modify(self) and read(.heap, .external) and write(.external) and kill(self.buf.buffer(), .external) and system(),
+        outcomes self.flush_effect(),
     {
         let len = self.buf.len();
         return while len == 0usize;
@@ -505,7 +462,7 @@ where
 
     pub fn flush(*self) -> !W.Err void
     where
-        outcomes modify(self) and read(.heap, .external) and write(.external) and kill(self.buf.buffer(), .external) and system(),
+        outcomes self.flush_effect(),
     {
         self.flush_buf()!;
         self.inner.as(Write).flush()
@@ -566,7 +523,7 @@ where
 
     pub fn write_byte(*self, byte: u8) -> !W.Err void
     where
-        outcomes modify(self) and read(.heap, .external) and write(.external) and kill(self.buf.buffer(), .external) and system(),
+        outcomes self.flush_effect(),
     {
         self.buffer_byte(byte)
     }
@@ -576,7 +533,7 @@ where
         B: Type,
         requires B :- Allocator,
         quote b: lift *B,
-        outcomes modify(self) and read(bytes, .heap, .external) and write(.external) and kill(self.buf.buffer(), .external) and system(),
+        outcomes self.flush_effect() and read(bytes),
     {
         return while bytes.is_empty();
         self.as(Write).write_all_slice(bytes.as_slice())
@@ -584,7 +541,7 @@ where
 
     pub fn write_slice(*self, data: Slice<u8>) -> !W.Err void
     where
-        outcomes modify(self) and read(data, .heap, .external) and write(.external) and kill(self.buf.buffer(), .external) and system(),
+        outcomes self.flush_effect() and read(data),
     {
         return while data.is_empty();
         self.as(Write).write_all_slice(data)
@@ -595,7 +552,7 @@ where
         B: Type,
         requires B :- Allocator,
         quote b: lift *B,
-        outcomes modify(self) and read(text, .heap, .external) and write(.external) and kill(self.buf.buffer(), .external) and system(),
+        outcomes self.flush_effect() and read(text),
     {
         let len = text.len();
         return while len == 0usize;
@@ -614,7 +571,7 @@ where
 {
     fn drop(*self)
     where
-        outcomes modify(self) and read(.heap, .external) and write(.external) and kill(self.buf.buffer(), .external) and system(),
+        outcomes self.flush_effect(),
     {
         -- Best-effort fallback flush on scope exit; use `close(self)` or `CheckedWriter` to inspect errors.
         let _ = self.flush_buf();
@@ -633,7 +590,7 @@ where
 
     fn write_slice(*self, buf: Slice<u8>) -> !W.Err usize
     where
-        outcomes modify(self) and read(buf, .heap, .external) and write(.external) and kill(self.buf.buffer(), .external) and system(),
+        outcomes self.flush_effect() and read(buf),
     {
         let len = buf.len();
         return 0usize while len == 0usize;
@@ -660,7 +617,7 @@ where
 
     fn write_all_slice(*self, buf: Slice<u8>) -> !W.Err void
     where
-        outcomes modify(self) and read(buf, .heap, .external) and write(.external) and kill(self.buf.buffer(), .external) and system(),
+        outcomes self.flush_effect() and read(buf),
     {
         let len = buf.len();
         return while len == 0usize;
@@ -686,7 +643,7 @@ where
 
     fn flush(*self) -> !W.Err void
     where
-        outcomes modify(self) and read(.heap, .external) and write(.external) and kill(self.buf.buffer(), .external) and system(),
+        outcomes self.flush_effect(),
     {
         self.flush_buf()!;
         self.inner.as(Write).flush()
@@ -705,14 +662,14 @@ where
 
     fn write_byte(*self, byte: u8) -> !W.Err void
     where
-        outcomes modify(self) and read(.heap, .external) and write(.external) and kill(self.buf.buffer(), .external) and system(),
+        outcomes self.flush_effect(),
     {
         self.buffer_byte(byte)
     }
 
     unsafe fn write_raw_bytes(*self, src: usize, len: usize) -> !W.Err void
     where
-        outcomes modify(self) and read(.heap, .external) and write(.external) and kill(self.buf.buffer(), .external) and system(),
+        outcomes self.flush_effect(),
     {
         return while len == 0usize;
         let data = Slice<u8>.from_raw_parts(src, len);
@@ -721,7 +678,7 @@ where
 
     fn write_str(*self, text: str) -> !W.Err void
     where
-        outcomes modify(self) and read(text) and read(.heap, .external) and write(.external) and kill(self.buf.buffer(), .external) and system(),
+        outcomes self.flush_effect() and read(text),
     {
         let len_u64 = builtin.compiler.str_byte_length(text);
         return while len_u64 == 0u64;
@@ -796,37 +753,41 @@ where
 
     pub fn buffered_len(*self) -> usize = self.inner.buffered_len();
 
+    spec fn write_effect(*self) -> MemoryEffect {
+        modify(self) and read(.heap, .external) and write(.external) and kill(self.inner.buf.buffer(), .external) and system()
+    }
+
     pub fn write_slice(*self, data: Slice<u8>) -> !W.Err usize
     where
-        outcomes modify(self) and read(data, .heap, .external) and write(.external) and kill(self.inner.buf.buffer(), .external) and system(),
+        outcomes self.write_effect() and read(data),
     {
         self.inner.as(Write).write_slice(data)
     }
 
     pub fn write_all_slice(*self, data: Slice<u8>) -> !W.Err void
     where
-        outcomes modify(self) and read(data, .heap, .external) and write(.external) and kill(self.inner.buf.buffer(), .external) and system(),
+        outcomes self.write_effect() and read(data),
     {
         self.inner.as(Write).write_all_slice(data)
     }
 
     pub fn write_byte(*self, byte: u8) -> !W.Err void
     where
-        outcomes modify(self) and read(.heap, .external) and write(.external) and kill(self.inner.buf.buffer(), .external) and system(),
+        outcomes self.write_effect(),
     {
         self.inner.write_byte(byte)
     }
 
     pub fn write_str(*self, text: str) -> !W.Err void
     where
-        outcomes modify(self) and read(text, .heap, .external) and write(.external) and kill(self.inner.buf.buffer(), .external) and system(),
+        outcomes self.write_effect() and read(text),
     {
         self.inner.as(ByteWriter).write_str(text)
     }
 
     pub fn flush(*self) -> !W.Err void
     where
-        outcomes modify(self) and read(.heap, .external) and write(.external) and kill(self.inner.buf.buffer(), .external) and system(),
+        outcomes self.write_effect(),
     {
         self.inner.flush()
     }

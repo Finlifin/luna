@@ -9,25 +9,95 @@ use primitives.{NoReturn, Type, bool, str}
 use protocols.resources.{Clone, Copy}
 use protocols.traits.Default;
 
+spec fn res_ok_and_outcomes(res: !E T, pred: %c fn(T) -> bool) -> MemoryEffect where T, E, c: Type.vars.Closure {
+    res match {
+        value! => pred(value)'call_outcomes,
+        error failure => failure'drop_outcomes and pred'drop_outcomes,
+    }
+}
+
+spec fn res_err_and_outcomes(res: !E T, pred: %c fn(E) -> bool) -> MemoryEffect where T, E, c: Type.vars.Closure {
+    res match {
+        value! => value'drop_outcomes and pred'drop_outcomes,
+        error failure => pred(failure)'call_outcomes,
+    }
+}
+
+spec fn res_map_ok_view(res: !E T, f: %c fn(T) -> Out) -> MemoryView where T, E, Out, c: Type.vars.Closure {
+    res match {
+        value! => f(value)'call_view,
+        error failure => failure'reach,
+    }
+}
+
+spec fn res_map_ok_outcomes(res: !E T, f: %c fn(T) -> Out) -> MemoryEffect where T, E, Out, c: Type.vars.Closure {
+    res match {
+        value! => f(value)'call_outcomes,
+        error _ => f'drop_outcomes,
+    }
+}
+
+spec fn res_map_err_view(res: !E T, f: %c fn(E) -> Out) -> MemoryView where T, E, Out, c: Type.vars.Closure {
+    res match {
+        value! => value'reach,
+        error failure => f(failure)'call_view,
+    }
+}
+
+spec fn res_map_err_outcomes(res: !E T, f: %c fn(E) -> Out) -> MemoryEffect where T, E, Out, c: Type.vars.Closure {
+    res match {
+        _! => f'drop_outcomes,
+        error failure => f(failure)'call_outcomes,
+    }
+}
+
+spec fn res_map_or_view(res: !E T, default_val: U, f: %c fn(T) -> U) -> MemoryView where T, E, U, c: Type.vars.Closure {
+    res match {
+        value! => f(value)'call_view,
+        error _ => default_val'reach,
+    }
+}
+
+spec fn res_map_or_outcomes(res: !E T, default_val: U, f: %c fn(T) -> U) -> MemoryEffect where T, E, U, c: Type.vars.Closure {
+    res match {
+        value! => f(value)'call_outcomes and default_val'drop_outcomes,
+        error failure => failure'drop_outcomes and f'drop_outcomes,
+    }
+}
+
+spec fn res_map_or_else_view(
+    res: !E T,
+    fallback: %c1 fn(E) -> U,
+    f: %c2 fn(T) -> U,
+) -> MemoryView where T, E, U, c1: Type.vars.Closure, c2: Type.vars.Closure {
+    res match {
+        value! => f(value)'call_view,
+        error failure => fallback(failure)'call_view,
+    }
+}
+
+spec fn res_map_or_else_outcomes(
+    res: !E T,
+    fallback: %c1 fn(E) -> U,
+    f: %c2 fn(T) -> U,
+) -> MemoryEffect where T, E, U, c1: Type.vars.Closure, c2: Type.vars.Closure {
+    res match {
+        value! => f(value)'call_outcomes and fallback'drop_outcomes,
+        error failure => fallback(failure)'call_outcomes and f'drop_outcomes,
+    }
+}
+
 pub trait ErrorResultOps where T, E {
     fn is_ok(self) -> bool;
     fn is_err(self) -> bool;
     fn is_ok_and(self, pred: %c fn(T) -> bool) -> bool
     where
         c: Type.vars.Closure,
-        outcomes
-            self match {
-                value! => pred(value)'call_outcomes,
-                error failure => failure'drop_outcomes and pred'drop_outcomes,
-            };
+        outcomes res_ok_and_outcomes(self, pred);
     fn is_err_and(self, pred: %c fn(E) -> bool) -> bool
     where
         c: Type.vars.Closure,
-        outcomes
-            self match {
-                value! => value'drop_outcomes and pred'drop_outcomes,
-                error failure => pred(failure)'call_outcomes,
-            };
+        outcomes res_err_and_outcomes(self, pred);
     fn contains(self, expected: T) -> bool
     where
         requires T :- Eq;
@@ -39,115 +109,54 @@ pub trait ErrorResultOps where T, E {
     fn err(self) -> ?E;
 
     fn unwrap_or(self, fallback: T) -> T;
-    fn unwrap_or_else(
-        self,
-        fallback: %c fn(E) -> T,
-    ) -> &(self match {
-        value! => value'reach,
-        error failure => fallback(failure)'call_view,
-    }) T
+    fn unwrap_or_else(self, fallback: %c fn(E) -> T) -> &res_map_err_view(self, fallback) T
     where
         c: Type.vars.Closure,
-        outcomes
-            self match {
-                _! => fallback'drop_outcomes,
-                error failure => fallback(failure)'call_outcomes,
-            };
+        outcomes res_map_err_outcomes(self, fallback);
     fn unwrap_or_default(self) -> T
     where
         requires T :- Default;
 
-    fn map(
-        self,
-        f: %c fn(T) -> U,
-    ) -> &(self match {
-        value! => f(value)'call_view,
-        error failure => failure'reach,
-    }) !E U
+    fn map(self, f: %c fn(T) -> U) -> &res_map_ok_view(self, f) !E U
     where
-        U, c: Type.vars.Closure,
-        outcomes
-            self match {
-                value! => f(value)'call_outcomes,
-                error _ => f'drop_outcomes,
-            };
-    fn map_err(
-        self,
-        f: %c fn(E) -> F,
-    ) -> &(self match {
-        value! => value'reach,
-        error failure => f(failure)'call_view,
-    }) !F T
+        U,
+        c: Type.vars.Closure,
+        outcomes res_map_ok_outcomes(self, f);
+    fn map_err(self, f: %c fn(E) -> F) -> &res_map_err_view(self, f) !F T
     where
-        F, c: Type.vars.Closure,
-        outcomes
-            self match {
-                _! => f'drop_outcomes,
-                error failure => f(failure)'call_outcomes,
-            };
-    fn map_or(
-        self,
-        default_val: U,
-        f: %c fn(T) -> U,
-    ) -> &(self match {
-        value! => f(value)'call_view,
-        error _ => default_val'reach,
-    }) U
+        F,
+        c: Type.vars.Closure,
+        outcomes res_map_err_outcomes(self, f);
+    fn map_or(self, default_val: U, f: %c fn(T) -> U) -> &res_map_or_view(self, default_val, f) U
     where
-        U, c: Type.vars.Closure,
-        outcomes
-            self match {
-                value! => f(value)'call_outcomes and default_val'drop_outcomes,
-                error failure => failure'drop_outcomes and f'drop_outcomes,
-            };
-    fn map_or_else(
-        self,
-        fallback: %c1 fn(E) -> U,
-        f: %c2 fn(T) -> U,
-    ) -> &(self match {
-        value! => f(value)'call_view,
-        error failure => fallback(failure)'call_view,
-    }) U
+        U,
+        c: Type.vars.Closure,
+        outcomes res_map_or_outcomes(self, default_val, f);
+    fn map_or_else(self, fallback: %c1 fn(E) -> U, f: %c2 fn(T) -> U) -> &res_map_or_else_view(self, fallback, f) U
     where
-        U, c1: Type.vars.Closure, c2: Type.vars.Closure,
-        outcomes
-            self match {
-                value! => f(value)'call_outcomes and fallback'drop_outcomes,
-                error failure => fallback(failure)'call_outcomes and f'drop_outcomes,
-            };
+        U,
+        c1: Type.vars.Closure,
+        c2: Type.vars.Closure,
+        outcomes res_map_or_else_outcomes(self, fallback, f);
 
-    fn and_then(
-        self,
-        f: %c fn(T) -> !E U,
-    ) -> &(self match {
-        value! => f(value)'call_view,
-        error failure => failure'reach,
-    }) !E U
+    fn and_then(self, f: %c fn(T) -> !E U) -> &res_map_ok_view(self, f) !E U
     where
-        U, c: Type.vars.Closure,
-        outcomes
-            self match {
-                value! => f(value)'call_outcomes,
-                error _ => f'drop_outcomes,
-            };
-    fn or_else(
-        self,
-        f: %c fn(E) -> !F T,
-    ) -> &(self match {
-        value! => value'reach,
-        error failure => f(failure)'call_view,
-    }) !F T
+        U,
+        c: Type.vars.Closure,
+        outcomes res_map_ok_outcomes(self, f);
+    fn or_else(self, f: %c fn(E) -> !F T) -> &res_map_err_view(self, f) !F T
     where
-        F, c: Type.vars.Closure,
-        outcomes
-            self match {
-                _! => f'drop_outcomes,
-                error failure => f(failure)'call_outcomes,
-            };
+        F,
+        c: Type.vars.Closure,
+        outcomes res_map_err_outcomes(self, f);
     fn inspect(self, observer: %c fn(*T)) -> !E T
-    where c: Type.vars.Closure, requires nonescaping_args(observer);
+    where
+        c: Type.vars.Closure,
+        requires nonescaping_args(observer);
     fn inspect_err(self, observer: %c fn(*E)) -> !E T
-    where c: Type.vars.Closure, requires nonescaping_args(observer);
+    where
+        c: Type.vars.Closure,
+        requires nonescaping_args(observer);
 
     fn flatten(self) -> !E Inner
     where
@@ -198,12 +207,7 @@ impl ErrorResultOps<T, E> for !E T where T, E {
     fn is_ok_and(self, pred: %c fn(T) -> bool) -> bool
     where
         c: Type.vars.Closure,
-        outcomes
-            self match {
-                value! => pred(value)'call_outcomes,
-                error failure => failure'drop_outcomes and pred'drop_outcomes,
-            },
-    =
+        outcomes res_ok_and_outcomes(self, pred) =
         self match {
             value! => pred(value),
             error _ => false,
@@ -212,12 +216,7 @@ impl ErrorResultOps<T, E> for !E T where T, E {
     fn is_err_and(self, pred: %c fn(E) -> bool) -> bool
     where
         c: Type.vars.Closure,
-        outcomes
-            self match {
-                value! => value'drop_outcomes and pred'drop_outcomes,
-                error failure => pred(failure)'call_outcomes,
-            },
-    =
+        outcomes res_err_and_outcomes(self, pred) =
         self match {
             _! => false,
             error failure => pred(failure),
@@ -257,21 +256,10 @@ impl ErrorResultOps<T, E> for !E T where T, E {
             error _ => fallback,
         }
 
-    fn unwrap_or_else(
-        self,
-        fallback: %c fn(E) -> T,
-    ) -> &(self match {
-        value! => value'reach,
-        error failure => fallback(failure)'call_view,
-    }) T
+    fn unwrap_or_else(self, fallback: %c fn(E) -> T) -> &res_map_err_view(self, fallback) T
     where
         c: Type.vars.Closure,
-        outcomes
-            self match {
-                _! => fallback'drop_outcomes,
-                error failure => fallback(failure)'call_outcomes,
-            },
-    =
+        outcomes res_map_err_outcomes(self, fallback) =
         self match {
             value! => value,
             error failure => fallback(failure),
@@ -288,7 +276,9 @@ impl ErrorResultOps<T, E> for !E T where T, E {
     {- Observe only the active branch, then transfer its complete payload.
        The observer borrows the payload; ownership remains with the result. -}
     fn inspect(self, observer: %c fn(*T)) -> !E T
-    where c: Type.vars.Closure, requires nonescaping_args(observer) =
+    where
+        c: Type.vars.Closure,
+        requires nonescaping_args(observer) =
         self match {
             value! =>
                 do {
@@ -299,7 +289,9 @@ impl ErrorResultOps<T, E> for !E T where T, E {
         }
 
     fn inspect_err(self, observer: %c fn(*E)) -> !E T
-    where c: Type.vars.Closure, requires nonescaping_args(observer) =
+    where
+        c: Type.vars.Closure,
+        requires nonescaping_args(observer) =
         self match {
             value! => value,
             error failure =>
@@ -309,82 +301,42 @@ impl ErrorResultOps<T, E> for !E T where T, E {
                 },
         }
 
-    fn map(
-        self,
-        f: %c fn(T) -> U,
-    ) -> &(self match {
-        value! => f(value)'call_view,
-        error failure => failure'reach,
-    }) !E U
+    fn map(self, f: %c fn(T) -> U) -> &res_map_ok_view(self, f) !E U
     where
-        U, c: Type.vars.Closure,
-        outcomes
-            self match {
-                value! => f(value)'call_outcomes,
-                error _ => f'drop_outcomes,
-            },
-    =
+        U,
+        c: Type.vars.Closure,
+        outcomes res_map_ok_outcomes(self, f) =
         self match {
             value! => f(value),
             error failure => error failure,
         }
 
-    fn map_err(
-        self,
-        f: %c fn(E) -> F,
-    ) -> &(self match {
-        value! => value'reach,
-        error failure => f(failure)'call_view,
-    }) !F T
+    fn map_err(self, f: %c fn(E) -> F) -> &res_map_err_view(self, f) !F T
     where
-        F, c: Type.vars.Closure,
-        outcomes
-            self match {
-                _! => f'drop_outcomes,
-                error failure => f(failure)'call_outcomes,
-            },
-    =
+        F,
+        c: Type.vars.Closure,
+        outcomes res_map_err_outcomes(self, f) =
         self match {
             value! => value,
             error failure => error f(failure),
         }
 
-    fn map_or(
-        self,
-        default_val: U,
-        f: %c fn(T) -> U,
-    ) -> &(self match {
-        value! => f(value)'call_view,
-        error _ => default_val'reach,
-    }) U
+    fn map_or(self, default_val: U, f: %c fn(T) -> U) -> &res_map_or_view(self, default_val, f) U
     where
-        U, c: Type.vars.Closure,
-        outcomes
-            self match {
-                value! => f(value)'call_outcomes and default_val'drop_outcomes,
-                error failure => failure'drop_outcomes and f'drop_outcomes,
-            },
-    =
+        U,
+        c: Type.vars.Closure,
+        outcomes res_map_or_outcomes(self, default_val, f) =
         self match {
             value! => f(value),
             error _ => default_val,
         }
 
-    fn map_or_else(
-        self,
-        fallback: %c1 fn(E) -> U,
-        f: %c2 fn(T) -> U,
-    ) -> &(self match {
-        value! => f(value)'call_view,
-        error failure => fallback(failure)'call_view,
-    }) U
+    fn map_or_else(self, fallback: %c1 fn(E) -> U, f: %c2 fn(T) -> U) -> &res_map_or_else_view(self, fallback, f) U
     where
-        U, c1: Type.vars.Closure, c2: Type.vars.Closure,
-        outcomes
-            self match {
-                value! => f(value)'call_outcomes and fallback'drop_outcomes,
-                error failure => fallback(failure)'call_outcomes and f'drop_outcomes,
-            },
+        U,
+        c1: Type.vars.Closure,
+        c2: Type.vars.Closure,
+        outcomes res_map_or_else_outcomes(self, fallback, f),
     {
         self match {
             value! => f(value),
@@ -392,41 +344,21 @@ impl ErrorResultOps<T, E> for !E T where T, E {
         }
     }
 
-    fn and_then(
-        self,
-        f: %c fn(T) -> !E U,
-    ) -> &(self match {
-        value! => f(value)'call_view,
-        error failure => failure'reach,
-    }) !E U
+    fn and_then(self, f: %c fn(T) -> !E U) -> &res_map_ok_view(self, f) !E U
     where
-        U, c: Type.vars.Closure,
-        outcomes
-            self match {
-                value! => f(value)'call_outcomes,
-                error _ => f'drop_outcomes,
-            },
-    =
+        U,
+        c: Type.vars.Closure,
+        outcomes res_map_ok_outcomes(self, f) =
         self match {
             value! => f(value),
             error failure => error failure,
         }
 
-    fn or_else(
-        self,
-        f: %c fn(E) -> !F T,
-    ) -> &(self match {
-        value! => value'reach,
-        error failure => f(failure)'call_view,
-    }) !F T
+    fn or_else(self, f: %c fn(E) -> !F T) -> &res_map_err_view(self, f) !F T
     where
-        F, c: Type.vars.Closure,
-        outcomes
-            self match {
-                _! => f'drop_outcomes,
-                error failure => f(failure)'call_outcomes,
-            },
-    =
+        F,
+        c: Type.vars.Closure,
+        outcomes res_map_err_outcomes(self, f) =
         self match {
             value! => value,
             error failure => f(failure),

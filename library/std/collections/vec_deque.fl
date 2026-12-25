@@ -1,7 +1,7 @@
 use builtin.fmt.{ByteWriter, Debug}
 use builtin.iterator.emit_item;
 use builtin.mem.{drop as retire_value, drop_in_place, stride_of as elem_stride_fast}
-use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, RawBlock, TryCloneInAlloc, deliver_alloc}
+use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, RawBlock, TryCloneInAlloc, deliver_alloc, realloc_effect}
 use mem.layout.Layout;
 use slice.Slice;
 
@@ -154,17 +154,19 @@ where
         ptr_from_addr<T>(self.raw_addr.*)'refcell
     }
 
+    pub spec fn grow_effect(*self, allocator: *A) -> MemoryEffect {
+        realloc_effect(self, self.buffer(), allocator)
+    }
+
+    spec fn mutate_effect(*self) -> MemoryEffect {
+        modify(self) and kill(self.buffer()) and heap_effect()
+    }
+
     pub fn is_empty(*self) -> bool = self.raw_len.* == 0usize;
 
     pub fn try_reserve(*self, additional: usize) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.grow_effect(alloc),
     {
         let len = self.raw_len.*;
         let required? = builtin.mem.checked_add_usize(len, additional) else { return error AllocErr.InvalidLayout; }
@@ -207,26 +209,14 @@ where
 
     pub fn reserve(*self, additional: usize) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.grow_effect(alloc),
     {
         deliver_alloc<alloc>(self.try_reserve(additional))
     }
 
     pub fn try_push_back(*self, value: T) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.grow_effect(alloc),
     {
         let len = self.raw_len.*;
         let next_len? = builtin.mem.checked_add_usize(len, 1usize) else { return error AllocErr.InvalidLayout; }
@@ -249,13 +239,7 @@ where
 
     pub fn push_back(*self, value: T) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.grow_effect(alloc),
     {
         deliver_alloc<alloc>(self.try_push_back(value))
     }
@@ -263,13 +247,7 @@ where
     pub fn try_push_front(*self, value: T) -> !AllocErr void
     where
         requires separated(self.buffer(), value'reach),
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.grow_effect(alloc),
     {
         let len = self.raw_len.*;
         let next_len? = builtin.mem.checked_add_usize(len, 1usize) else { return error AllocErr.InvalidLayout; }
@@ -286,20 +264,14 @@ where
     pub fn push_front(*self, value: T) -> !DecideAllocErr(alloc) void
     where
         requires separated(self.buffer(), value'reach),
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.grow_effect(alloc),
     {
         deliver_alloc<alloc>(self.try_push_front(value))
     }
 
     pub fn pop_front(*self) -> ?T
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+        outcomes self.mutate_effect(),
     {
         let len = self.raw_len.*;
         return null while len == 0usize;
@@ -314,7 +286,7 @@ where
 
     pub fn pop_back(*self) -> ?T
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+        outcomes self.mutate_effect(),
     {
         let len = self.raw_len.*;
         return null while len == 0usize;
@@ -327,7 +299,7 @@ where
 
     pub fn clear(*self)
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+        outcomes self.mutate_effect(),
     {
         let len = self.raw_len.*;
         let cap = self.raw_cap.*;
@@ -340,7 +312,7 @@ where
 
     pub fn swap(*self, a: usize, b: usize) -> bool
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+        outcomes self.mutate_effect(),
     {
         let len = self.raw_len.*;
         return false while a >= len or b >= len;
@@ -362,7 +334,7 @@ where
 
     pub fn replace(*self, index: usize, value: T) -> &self.* ?T
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+        outcomes self.mutate_effect(),
     {
         if index >= self.raw_len.* {
             retire_value(value);
@@ -379,7 +351,7 @@ where
 
     pub fn set(*self, index: usize, value: T) -> bool
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+        outcomes self.mutate_effect(),
     {
         self.replace(index, value) match {
             old? => {
@@ -615,6 +587,10 @@ pub struct VecDequeSlice where T {
 derive Clone, Copy for VecDequeSlice<T> where T;
 
 impl VecDequeSlice<T> where T {
+    pub spec fn view(*self) -> MemoryView {
+        union_view(self.first_part.*, self.second_part.*)
+    }
+
     pub pure fn empty() -> Self {
         VecDequeSlice<T> { first_part: Slice<T>.empty(), second_part: Slice<T>.empty() }
     }
@@ -625,7 +601,7 @@ impl VecDequeSlice<T> where T {
 
     pub fn is_empty(*self) -> bool = self.first_part.is_empty() and self.second_part.is_empty();
 
-    pub fn subslice_from(*self, start: usize) -> &(self.first_part.*, self.second_part.*) ?VecDequeSlice<T> {
+    pub fn subslice_from(*self, start: usize) -> &self.view() ?VecDequeSlice<T> {
         let n1 = self.first_part.len();
         if start <= n1 {
             let first? = self.first_part.subslice_from(start) else { return null; }
@@ -678,7 +654,7 @@ impl ListPatternView for VecDequeSlice<T> where T :- Copy {
         }
     }
 
-    fn list_pattern_view_rest(*self, comptime start: usize) -> &(self.first_part.*, self.second_part.*) VecDequeSlice<T> {
+    fn list_pattern_view_rest(*self, comptime start: usize) -> &self.view() VecDequeSlice<T> {
         self.subslice_from(start).unwrap_or(VecDequeSlice<T>.empty())
     }
 }
@@ -744,7 +720,7 @@ impl IntoIterator for VecDequeRefIter<T> where T {
 }
 
 impl VecDequeSlice<T> where T {
-    pub fn iter(*self) -> &(self.first_part.*, self.second_part.*) VecDequeRefIter<T> {
+    pub fn iter(*self) -> &self.view() VecDequeRefIter<T> {
         VecDequeRefIter<T> { first: self.first_part.*, second: self.second_part.* }
     }
 }

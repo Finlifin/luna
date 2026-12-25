@@ -19,7 +19,7 @@ use collections.swiss_group.{
     set_ctrl,
 }
 use hash.rapid.RapidBuildHasher;
-use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, RawBlock, TryCloneInAlloc, deliver_alloc}
+use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, RawBlock, TryCloneInAlloc, deliver_alloc, realloc_effect}
 use mem.layout.Layout;
 use string.string.String;
 
@@ -345,6 +345,14 @@ where
         ptr_from_addr<u8>(self.raw_addr.*)'refcell
     }
 
+    pub spec fn grow_effect(*self, allocator: *A) -> MemoryEffect {
+        realloc_effect(self, self.buffer(), allocator)
+    }
+
+    pub spec fn mutate_effect(*self) -> MemoryEffect {
+        modify(self) and kill(self.buffer()) and heap_effect()
+    }
+
     pub fn hasher(*self) -> &self.raw_build_hasher *S = self.raw_build_hasher;
 
     pub fn len(*self) -> usize = self.raw_len.*;
@@ -367,7 +375,7 @@ where
 
     pub fn clear(*self)
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+        outcomes self.mutate_effect(),
     {
         let addr = self.raw_addr.*;
         let cap = self.raw_cap.*;
@@ -413,8 +421,7 @@ where
     pub fn get_by_hash(*self, key_hash: u64, lambda eq: %c fn(*K) -> bool) -> &self.buffer() ?*V
     where
         c: Type.vars.Closure,
-        requires repeatable(eq),
-        requires nonescaping_args(eq),
+        requires repeatable_scoped(eq),
     {
         let addr = self.raw_addr.*;
         let cap = self.raw_cap.*;
@@ -459,13 +466,7 @@ where
 
     fn rehash_to(*self, new_cap: usize) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.grow_effect(alloc),
     {
         let new_tl? = table_layout(K, V, new_cap) else { return error AllocErr.InvalidLayout; }
         let new_layout? = layout_for_table(new_tl) else { return error AllocErr.InvalidLayout; }
@@ -510,13 +511,7 @@ where
 
     pub fn try_reserve(*self, additional: usize) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.grow_effect(alloc),
     {
         let len = self.raw_len.*;
         let required? = builtin.mem.checked_add_usize(len, additional) else { return error AllocErr.InvalidLayout; }
@@ -539,13 +534,7 @@ where
 
     pub fn reserve(*self, additional: usize) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.grow_effect(alloc),
     {
         deliver_alloc<alloc>(self.try_reserve(additional))
     }
@@ -640,13 +629,7 @@ where
 
     fn ensure_insert_capacity(*self) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.grow_effect(alloc),
     {
         let cap = self.raw_cap.*;
         let len = self.raw_len.*;
@@ -669,13 +652,7 @@ where
 
     pub fn try_insert(*self, key: K, value: V) -> &self.* !AllocErr ?V
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.grow_effect(alloc),
     {
         var incoming_key = key;
         let target_hash = self.hash_key(incoming_key.ref);
@@ -745,26 +722,14 @@ where
 
     pub fn insert(*self, key: K, value: V) -> &self.* !DecideAllocErr(alloc) ?V
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.grow_effect(alloc),
     {
         deliver_alloc<alloc>(self.try_insert(key, value))
     }
 
     fn insert_at_new_slot(*self, key: K, value: V, target_hash: u64) -> !AllocErr usize
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.grow_effect(alloc),
     {
         var incoming_key = key;
         self.ensure_insert_capacity() match {
@@ -801,7 +766,7 @@ where
 
     fn remove_slot(*self, slot: usize) -> V
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+        outcomes self.mutate_effect(),
     {
         let addr = self.raw_addr.*;
         let cap = self.raw_cap.*;
@@ -828,7 +793,7 @@ where
 
     pub fn remove(*self, key: K) -> ?V
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+        outcomes self.mutate_effect(),
     {
         var needle = key;
         let target_hash = self.hash_key(needle.ref);
@@ -840,7 +805,7 @@ where
 
     pub fn remove_ref(*self, key: *K) -> ?V
     where
-        outcomes modify(self, key) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+        outcomes self.mutate_effect() and modify(key),
     {
         let target_hash = self.hash_key(key);
         let slot? = self.find_slot(key, target_hash) else { return null; }
@@ -959,7 +924,7 @@ where
 
     pub fn insert(*self, value: V) -> V
     where
-        outcomes read(self) and modify(self.map) and read(.heap) and write(.heap) and kill(self.map.buffer()) and kill(.heap) and system(),
+        outcomes read(self) and modify(self.map) and kill(self.map.buffer()) and heap_effect(),
     {
         let m = self.map.*;
         let cap = m.raw_cap.*;
@@ -975,7 +940,7 @@ where
 
     pub fn remove(self) -> V
     where
-        outcomes modify(self.map) and read(.heap) and write(.heap) and kill(self.map.buffer()) and kill(.heap) and system() =
+        outcomes modify(self.map) and kill(self.map.buffer()) and heap_effect() =
         self.map.remove_slot(self.slot);
 }
 
@@ -1024,15 +989,13 @@ where
 
     pub fn into_key(self) -> K = self.key;
 
+    spec fn insert_effect(self, allocator: *A) -> MemoryEffect {
+        realloc_effect(self.map, self.map.buffer(), allocator)
+    }
+
     fn insert_raw(self, value: V) -> &self.map.buffer() !AllocErr *V
     where
-        outcomes
-            modify(self.map, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.map.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.insert_effect(alloc),
     {
         let m = self.map;
         let slot = m.insert_at_new_slot(self.key, value, self.hash)!;
@@ -1044,26 +1007,14 @@ where
 
     pub fn try_insert(self, value: V) -> &self.map.buffer() !AllocErr *V
     where
-        outcomes
-            modify(self.map, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.map.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.insert_effect(alloc),
     {
         self.insert_raw(value)
     }
 
     pub fn insert(self, value: V) -> &self.map.buffer() !DecideAllocErr(alloc) *V
     where
-        outcomes
-            modify(self.map, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.map.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.insert_effect(alloc),
     {
         deliver_alloc<alloc>(self.insert_raw(value))
     }
@@ -1139,15 +1090,13 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
+    spec fn insert_effect(self, allocator: *A) -> MemoryEffect {
+        modify(self) and realloc_effect(self.map_storage(), self.buffer(), allocator)
+    }
+
     pub fn try_or_insert(self, default: V) -> &self.buffer() !AllocErr *V
     where
-        outcomes
-            modify(self, self.map_storage(), A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.insert_effect(alloc),
     {
         self match {
             .occupied(entry) => {
@@ -1160,13 +1109,7 @@ where
 
     pub fn or_insert(self, default: V) -> &self.buffer() !DecideAllocErr(alloc) *V
     where
-        outcomes
-            modify(self, self.map_storage(), A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.insert_effect(alloc),
     {
         deliver_alloc<alloc>(self.try_or_insert(default))
     }
@@ -1174,13 +1117,7 @@ where
     pub fn try_or_insert_with(self, f: %c fn() -> V) -> &self.buffer() !AllocErr *V
     where
         c: Type.vars.Closure,
-        outcomes
-            modify(self, self.map_storage(), A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.insert_effect(alloc),
     {
         self match {
             .occupied(entry) => entry.into_mut(),
@@ -1191,13 +1128,7 @@ where
     pub fn or_insert_with(self, f: %c fn() -> V) -> &self.buffer() !DecideAllocErr(alloc) *V
     where
         c: Type.vars.Closure,
-        outcomes
-            modify(self, self.map_storage(), A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.insert_effect(alloc),
     {
         deliver_alloc<alloc>(self.try_or_insert_with(f))
     }

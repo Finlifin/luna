@@ -1,7 +1,7 @@
 use builtin.fmt.options.{compute_pad_counts, parse_text_options, write_char_repeat}
 use builtin.fmt.{ByteWriter, Debug, Display, FormatOptions}
 use collections.vec.Vec;
-use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, TryCloneInAlloc, deliver_alloc, deliver_domain_alloc}
+use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, TryCloneInAlloc, deliver_alloc, deliver_domain_alloc, realloc_effect}
 use simd.bytes.{find_byte, find_byte_raw}
 use text.utf8.{decode_utf8_step, encode_utf8_raw, utf8_byte, validate_utf8_slice}
 
@@ -50,8 +50,20 @@ where
         self.bytes.buffer()
     }
 
+    pub spec fn live_view(*self) -> MemoryView {
+        self.bytes.live_view()
+    }
+
     pub spec fn sub_view(*self, start: usize, end: usize) -> MemoryView {
         self.bytes.sub_view(start, end)
+    }
+
+    pub spec fn grow_effect(*self, allocator: *A) -> MemoryEffect {
+        realloc_effect(self, self.buffer(), allocator)
+    }
+
+    spec fn truncate_effect(*self) -> MemoryEffect {
+        modify(self) and kill(self.buffer(), self.live_view()) and heap_effect()
     }
 
     pub pure fn new() -> Self {
@@ -239,67 +251,49 @@ where
 
     pub fn try_reserve(*self, additional: usize) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(a)) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+        outcomes self.grow_effect(a),
     {
         self.bytes.try_reserve(additional)
     }
 
     pub fn reserve(*self, additional: usize) -> !DecideAllocErr(a) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(a)) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+        outcomes self.grow_effect(a),
     {
         deliver_alloc<a>(self.try_reserve(additional))
     }
 
     pub fn try_shrink_to_fit(*self) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(a)) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+        outcomes self.grow_effect(a),
     {
         self.bytes.try_shrink_to_fit()
     }
 
     pub fn shrink_to_fit(*self) -> !DecideAllocErr(a) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(a)) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+        outcomes self.grow_effect(a),
     {
         deliver_alloc<a>(self.try_shrink_to_fit())
     }
 
     pub fn clear(*self)
     where
-        outcomes modify(self) and read(.heap) and kill(self.sub_view(0usize, self.length())) and kill(self.buffer()) and system(),
+        outcomes modify(self) and read(.heap) and kill(self.live_view(), self.buffer()) and system(),
     {
         self.bytes.clear();
     }
 
     pub fn try_push_str(*self, text: str) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(a))
-                and read(text)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.grow_effect(a) and read(text),
     {
         self.bytes.try_extend_from_str(text)
     }
 
     pub fn push_str(*self, text: str) -> !DecideAllocErr(a) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(a))
-                and read(text)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.grow_effect(a) and read(text),
     {
         deliver_alloc<a>(self.try_push_str(text))
     }
@@ -309,14 +303,7 @@ where
         B: Type,
         requires B :- Allocator,
         quote b: lift *B,
-        outcomes
-            modify(self, other, A.as(Allocator).alloc_state_view(a))
-                and read(other.buffer())
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.grow_effect(a) and modify(other) and read(other.buffer()),
     {
         let other_len = other.len();
         return while other_len == 0usize;
@@ -330,22 +317,14 @@ where
         B: Type,
         requires B :- Allocator,
         quote b: lift *B,
-        outcomes
-            modify(self, other, A.as(Allocator).alloc_state_view(a))
-                and read(other.buffer())
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.grow_effect(a) and modify(other) and read(other.buffer()),
     {
         deliver_alloc<a>(self.try_push_string(other))
     }
 
     pub fn try_push_char(*self, ch: char) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(a)) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+        outcomes self.grow_effect(a),
     {
         self.bytes.try_reserve(4usize)!;
         let old_len = self.bytes.len();
@@ -360,16 +339,14 @@ where
 
     pub fn push_char(*self, ch: char) -> !DecideAllocErr(a) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(a)) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+        outcomes self.grow_effect(a),
     {
         deliver_alloc<a>(self.try_push_char(ch))
     }
 
     pub fn pop_char(*self) -> ?char
     where
-        outcomes
-            modify(self) and read(.heap) and write(.heap) and kill(self.buffer(), self.sub_view(0usize, self.length())) and kill(.heap) and system(),
+        outcomes self.truncate_effect(),
     {
         let len = self.bytes.len();
         return null while len == 0usize;
@@ -389,8 +366,7 @@ where
 
     pub fn truncate(*self, new_len: usize) -> bool
     where
-        outcomes
-            modify(self) and read(.heap) and write(.heap) and kill(self.buffer(), self.sub_view(0usize, self.length())) and kill(.heap) and system(),
+        outcomes self.truncate_effect(),
     {
         let len = self.bytes.len();
         return false while new_len > len or not self.is_char_boundary(new_len);
@@ -732,7 +708,7 @@ where
     -}
     fn write_byte(*self, byte: u8) -> !AllocErr void
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(a)) and read(.heap) and write(.heap) and kill(self.buffer(), .heap) and system(),
+        outcomes self.grow_effect(a),
     {
         if byte < 0x80u8 { self.bytes.try_push(byte) } else { self.try_push_str("\x{FFFD}") }
     }
@@ -743,27 +719,21 @@ where
     -}
     unsafe fn write_raw_bytes(*self, src: usize, len: usize) -> !AllocErr void
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(a)) and read(.heap) and write(.heap) and kill(self.buffer(), .heap) and system(),
+        outcomes self.grow_effect(a),
     {
         self.bytes.extend_from_raw(src, len)
     }
 
     fn write_str(*self, text: str) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(a))
-                and read(text)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.grow_effect(a) and read(text),
     {
         self.try_push_str(text)
     }
 
     fn write_char(*self, ch: char) -> !AllocErr void
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(a)) and read(.heap) and write(.heap) and kill(self.buffer(), .heap) and system(),
+        outcomes self.grow_effect(a),
     {
         self.try_push_char(ch)
     }

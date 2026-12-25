@@ -3,7 +3,7 @@ use builtin.fmt.{ByteWriter, Debug}
 use builtin.iterator.emit_item;
 use builtin.mem.{checked_stride_of as elem_stride, drop as retire_value, drop_in_place}
 use collections.slice.{Slice, SliceBounds}
-use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, RawBlock, TryCloneInAlloc, deliver_alloc}
+use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, RawBlock, TryCloneInAlloc, deliver_alloc, realloc_effect}
 use mem.layout.Layout;
 
 {-
@@ -118,9 +118,25 @@ where
         ptr_from_addr<T>(self.raw_addr.*)'refcell
     }
 
+    pub spec fn live_view(*self) -> MemoryView {
+        self.sub_view(0usize, self.length())
+    }
+
     -- For operations that may both reallocate and retire initialized slots.
     pub spec fn storage_view(*self) -> MemoryView {
-        union_view(self.buffer(), self.sub_view(0usize, self.length()))
+        union_view(self.buffer(), self.live_view())
+    }
+
+    pub spec fn grow_effect(*self, allocator: *A) -> MemoryEffect {
+        realloc_effect(self, self.buffer(), allocator)
+    }
+
+    spec fn mutate_effect(*self, killed: MemoryView) -> MemoryEffect {
+        modify(self) and kill(killed) and heap_effect()
+    }
+
+    spec fn callback_effect(*self) -> MemoryEffect {
+        modify(self) and read(.external) and write(.external) and kill(self.buffer(), .external) and system()
     }
 
     pub spec fn at_view(*self, idx: usize) -> MemoryView {
@@ -248,13 +264,7 @@ where
 
     pub fn ensure_spare(*self, additional: usize) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.grow_effect(alloc),
     {
         let len = self.raw_len.*;
         let cap = self.raw_cap.*;
@@ -266,13 +276,7 @@ where
     where
         outcomes
             case:within_cap Type.size_of(T) == 0usize or (self.length() <= self.cap() and additional <= self.cap() - self.length()) => read(self),
-            case:need_realloc else =>
-                modify(self, A.as(Allocator).alloc_state_view(alloc))
-                    and read(.heap)
-                    and write(.heap)
-                    and kill(self.buffer())
-                    and kill(.heap)
-                    and system(),
+            case:need_realloc else => self.grow_effect(alloc),
     {
         let len = self.raw_len.*;
         let cap = self.raw_cap.*;
@@ -290,13 +294,7 @@ where
     where
         outcomes
             case:within_cap Type.size_of(T) == 0usize or (self.length() <= self.cap() and additional <= self.cap() - self.length()) => read(self),
-            case:need_realloc else =>
-                modify(self, A.as(Allocator).alloc_state_view(alloc))
-                    and read(.heap)
-                    and write(.heap)
-                    and kill(self.buffer())
-                    and kill(.heap)
-                    and system(),
+            case:need_realloc else => self.grow_effect(alloc),
     {
         let len = self.raw_len.*;
         let cap = self.raw_cap.*;
@@ -344,13 +342,7 @@ where
 
     pub fn try_shrink_to_fit(*self) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.grow_effect(alloc),
     {
         return while Type.size_of(T) == 0usize;
         let len = self.raw_len.*;
@@ -372,13 +364,7 @@ where
 
     pub fn shrink_to_fit(*self) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.grow_effect(alloc),
     {
         deliver_alloc<alloc>(self.try_shrink_to_fit())
     }
@@ -388,13 +374,7 @@ where
         outcomes
             case:within_cap (Type.size_of(T) == 0usize and self.length() < usize.MAX) or self.length() < self.cap() =>
                 modify(self) and write(self.at_view(self.length())),
-            case:need_realloc else =>
-                modify(self, A.as(Allocator).alloc_state_view(alloc))
-                    and read(.heap)
-                    and write(.heap)
-                    and kill(self.buffer())
-                    and kill(.heap)
-                    and system(),
+            case:need_realloc else => self.grow_effect(alloc),
     {
         let len = self.raw_len.*;
         let cap = self.raw_cap.*;
@@ -428,13 +408,7 @@ where
         outcomes
             case:within_cap (Type.size_of(T) == 0usize and self.length() < usize.MAX) or self.length() < self.cap() =>
                 modify(self) and write(self.at_view(self.length())),
-            case:need_realloc else =>
-                modify(self, A.as(Allocator).alloc_state_view(alloc))
-                    and read(.heap)
-                    and write(.heap)
-                    and kill(self.buffer())
-                    and kill(.heap)
-                    and system(),
+            case:need_realloc else => self.grow_effect(alloc),
     {
         let len = self.raw_len.*;
         let cap = self.raw_cap.*;
@@ -453,13 +427,7 @@ where
         outcomes
             case:within_cap (Type.size_of(T) == 0usize and self.length() < usize.MAX) or self.length() < self.cap() =>
                 modify(self) and write(self.at_view(self.length())),
-            case:need_realloc else =>
-                modify(self, A.as(Allocator).alloc_state_view(alloc))
-                    and read(.heap)
-                    and write(.heap)
-                    and kill(self.buffer())
-                    and kill(.heap)
-                    and system(),
+            case:need_realloc else => self.grow_effect(alloc),
     {
         let len = self.raw_len.*;
         let cap = self.raw_cap.*;
@@ -475,8 +443,7 @@ where
 
     pub fn pop(*self) -> ?T
     where
-        outcomes
-            modify(self) and read(.heap) and write(.heap) and kill(self.sub_view(self.length() - 1usize, self.length())) and kill(.heap) and system(),
+        outcomes self.mutate_effect(self.sub_view(self.length() - 1usize, self.length())),
     {
         let len = self.raw_len.*;
         return null while len == 0usize;
@@ -488,13 +455,7 @@ where
 
     pub fn try_insert(*self, index: usize, value: T) -> !AllocErr bool
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.grow_effect(alloc),
     {
         let len = self.raw_len.*;
         if index > len {
@@ -522,20 +483,14 @@ where
 
     pub fn insert(*self, index: usize, value: T) -> !DecideAllocErr(alloc) bool
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.grow_effect(alloc),
     {
         deliver_alloc<alloc>(self.try_insert(index, value))
     }
 
     pub fn remove(*self, index: usize) -> ?T
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.sub_view(index, self.length())) and kill(.heap) and system(),
+        outcomes self.mutate_effect(self.sub_view(index, self.length())),
     {
         let len = self.raw_len.*;
         return null while index >= len;
@@ -557,7 +512,7 @@ where
 
     pub fn swap_remove(*self, index: usize) -> ?T
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.sub_view(index, self.length())) and kill(.heap) and system(),
+        outcomes self.mutate_effect(self.sub_view(index, self.length())),
     {
         let len = self.raw_len.*;
         return null while index >= len;
@@ -576,7 +531,7 @@ where
 
     pub fn swap(*self, a: usize, b: usize) -> bool
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+        outcomes self.mutate_effect(self.buffer()),
     {
         let len = self.raw_len.*;
         return false while a >= len or b >= len;
@@ -595,7 +550,7 @@ where
 
     pub fn replace(*self, index: usize, value: T) -> &self.* ?T
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.at_view(index)) and kill(.heap) and system(),
+        outcomes self.mutate_effect(self.at_view(index)),
     {
         if index >= self.raw_len.* {
             retire_value(value);
@@ -611,7 +566,7 @@ where
 
     pub fn set(*self, index: usize, value: T) -> bool
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.at_view(index)) and kill(.heap) and system(),
+        outcomes self.mutate_effect(self.at_view(index)),
     {
         -- Publish the replacement before retiring the old value. A failed
         -- write consumes only the incoming value, just like replace.
@@ -631,7 +586,7 @@ where
 
     pub fn truncate(*self, new_len: usize)
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.sub_view(new_len, self.length())) and kill(.heap) and system(),
+        outcomes self.mutate_effect(self.sub_view(new_len, self.length())),
     {
         let len = self.raw_len.*;
         return while new_len >= len;
@@ -642,7 +597,7 @@ where
 
     pub fn clear(*self)
     where
-        outcomes modify(self) and read(.heap) and kill(self.sub_view(0usize, self.length())) and system(),
+        outcomes modify(self) and read(.heap) and kill(self.live_view()) and system(),
     {
         let len = self.raw_len.*;
         return while len == 0usize;
@@ -653,7 +608,7 @@ where
 
     pub fn reverse(*self)
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+        outcomes self.mutate_effect(self.buffer()),
     {
         let len = self.raw_len.*;
         return while len <= 1usize or Type.size_of(T) == 0usize;
@@ -679,14 +634,7 @@ where
         B: Type,
         requires B :- Allocator,
         quote b: lift *B,
-        outcomes
-            modify(self, other, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(other.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.grow_effect(alloc) and modify(other) and kill(other.buffer()),
     {
         -- Issue 0124: self-aliasing `v.append(v.ref)` would duplicate non-Copy element
         -- ownership and cause double-free/double-drop; appending a Vec to itself is a no-op.
@@ -738,14 +686,7 @@ where
         B: Type,
         requires B :- Allocator,
         quote b: lift *B,
-        outcomes
-            modify(self, other, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(other.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.grow_effect(alloc) and modify(other) and kill(other.buffer()),
     {
         deliver_alloc<alloc>(self.try_append(other))
     }
@@ -755,7 +696,7 @@ where
         R,
         c: Type.vars.Closure,
         requires nonescaping_args(f),
-        outcomes modify(self) and read(.external) and write(.external) and kill(self.buffer()) and kill(.external) and system(),
+        outcomes self.callback_effect(),
     {
         let ptr? = self.get_ref(index) else { return null; }
         f(ptr)
@@ -764,9 +705,8 @@ where
     pub fn for_each_ref(*self, f: %c fn(*T))
     where
         c: Type.vars.Closure,
-        requires repeatable(f),
-        requires nonescaping_args(f),
-        outcomes modify(self) and read(.external) and write(.external) and kill(self.buffer()) and kill(.external) and system(),
+        requires repeatable_scoped(f),
+        outcomes self.callback_effect(),
     {
         var i: usize = 0usize;
         while i < self.raw_len.* {
@@ -780,9 +720,8 @@ where
     where
         E,
         c: Type.vars.Closure,
-        requires repeatable(f),
-        requires nonescaping_args(f),
-        outcomes modify(self) and read(.external) and write(.external) and kill(self.buffer()) and kill(.external) and system(),
+        requires repeatable_scoped(f),
+        outcomes self.callback_effect(),
     {
         var i: usize = 0usize;
         while i < self.raw_len.* {
@@ -818,13 +757,7 @@ where
 
     pub fn try_extend_from_slice(*self, src: Slice<T>) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.grow_effect(alloc),
     {
         let count = src.len();
         return while count == 0usize;
@@ -859,13 +792,7 @@ where
 
     pub fn extend_from_slice(*self, src: Slice<T>) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.grow_effect(alloc),
     {
         deliver_alloc<alloc>(self.try_extend_from_slice(src))
     }
@@ -879,13 +806,7 @@ where
 {
     pub unsafe fn extend_from_raw(*self, src_addr: usize, count: usize) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.grow_effect(alloc),
     {
         return while count == 0usize;
         let len = self.raw_len.*;
@@ -911,27 +832,14 @@ where
 
     pub unsafe fn push_bytes_raw(*self, addr: usize, count: usize) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.grow_effect(alloc),
     {
         self.extend_from_raw(addr, count)
     }
 
     pub fn try_extend_from_str(*self, text: str) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(text)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.grow_effect(alloc) and read(text),
     {
         let count = text.len();
         return while count == 0usize;
@@ -941,14 +849,7 @@ where
 
     pub fn extend_from_str(*self, text: str) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(text)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.grow_effect(alloc) and read(text),
     {
         deliver_alloc<alloc>(self.try_extend_from_str(text))
     }
@@ -1187,27 +1088,21 @@ where
 
     fn write_byte(*self, byte: u8) -> !AllocErr void
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(.heap) and write(.heap) and kill(self.buffer(), .heap) and system(),
+        outcomes self.grow_effect(alloc),
     {
         self.push_raw(byte)
     }
 
     unsafe fn write_raw_bytes(*self, src: usize, len: usize) -> !AllocErr void
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(.heap) and write(.heap) and kill(self.buffer(), .heap) and system(),
+        outcomes self.grow_effect(alloc),
     {
         self.extend_from_raw(src, len)
     }
 
     fn write_str(*self, text: str) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(text)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer(), .heap)
-                and system(),
+        outcomes self.grow_effect(alloc) and read(text),
     {
         self.try_extend_from_str(text)
     }
@@ -1215,7 +1110,7 @@ where
     ^attrs.experimental
     unsafe fn reserve_spare(*self, min_bytes: usize) -> !AllocErr bool
     where
-        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc)) and read(.heap) and write(.heap) and kill(self.buffer(), .heap) and system(),
+        outcomes self.grow_effect(alloc),
     {
         self.try_reserve(min_bytes)!;
         true
@@ -1403,7 +1298,7 @@ fn splice_meta_list() -> Vec<T.RuntimeTarget>
 where
     T :- Splice,
     items: meta.List<T>,
-    outcomes read(.heap) and write(.heap) and kill(.heap) and system(),
+    outcomes heap_effect(),
 {
     const count_int: Integer = items.len();
     const count: usize = count_int.as(usize);
@@ -1419,12 +1314,12 @@ impl Splice for meta.List<T> where T :- Splice {
     assoc RuntimeTarget: Type = Vec<T.RuntimeTarget>;
 
     spec fn splice_effect() -> MemoryEffect {
-        read(.heap) and write(.heap) and kill(.heap) and system()
+        heap_effect()
     }
 
     fn splice(comptime data: meta.List<T>) -> Vec<T.RuntimeTarget>
     where
-        outcomes read(.heap) and write(.heap) and kill(.heap) and system(),
+        outcomes heap_effect(),
     {
         splice_meta_list<T, .items = data>()
     }

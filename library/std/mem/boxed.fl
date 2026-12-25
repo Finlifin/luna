@@ -159,7 +159,7 @@ where
 
     pub fn replace(*self, value: T) -> T
     where
-        outcomes modify(self) and verification.read(.heap) and verification.write(.heap) and kill(self.value_view()) and kill(.heap) and system(),
+        outcomes modify(self) and kill(self.value_view()) and heap_effect(),
     {
         let addr = self.raw_addr.*;
         let old = unsafe { builtin.mem.raw_read(T, addr) }
@@ -171,7 +171,7 @@ where
 
     pub fn set(*self, value: T)
     where
-        outcomes modify(self) and verification.read(.heap) and verification.write(.heap) and kill(self.value_view()) and kill(.heap) and system(),
+        outcomes modify(self) and kill(self.value_view()) and heap_effect(),
     {
         let addr = self.raw_addr.*;
         let old = unsafe { builtin.mem.raw_read(T, addr) }

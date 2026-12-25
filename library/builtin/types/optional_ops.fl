@@ -11,6 +11,89 @@ use protocols.resources.{Clone, Copy}
 use protocols.traits.Default;
 use types.tuple.Tuple;
 
+spec fn opt_map_view(opt: ?T, f: %c fn(T) -> R) -> MemoryView where T, R, c: Type.vars.Closure {
+    opt match {
+        value? => f(value)'call_view,
+        null => empty_view(),
+    }
+}
+
+spec fn opt_map_outcomes(opt: ?T, f: %c fn(T) -> R) -> MemoryEffect where T, R, c: Type.vars.Closure {
+    opt match {
+        value? => f(value)'call_outcomes,
+        null => f'drop_outcomes,
+    }
+}
+
+spec fn opt_or_else_view(opt: ?T, fallback: %c fn() -> R) -> MemoryView where T, R, c: Type.vars.Closure {
+    union_view(opt'reach, fallback()'call_view)
+}
+
+spec fn opt_or_else_outcomes(opt: ?T, fallback: %c fn() -> R) -> MemoryEffect where T, R, c: Type.vars.Closure {
+    opt match {
+        _? => fallback'drop_outcomes,
+        null => fallback()'call_outcomes,
+    }
+}
+
+spec fn opt_map_or_view(opt: ?T, default_val: U, f: %c fn(T) -> U) -> MemoryView where T, U, c: Type.vars.Closure {
+    opt match {
+        value? => f(value)'call_view,
+        null => default_val'reach,
+    }
+}
+
+spec fn opt_map_or_outcomes(opt: ?T, default_val: U, f: %c fn(T) -> U) -> MemoryEffect where T, U, c: Type.vars.Closure {
+    opt match {
+        value? => f(value)'call_outcomes and default_val'drop_outcomes,
+        null => f'drop_outcomes,
+    }
+}
+
+spec fn opt_map_or_else_view(
+    opt: ?T,
+    default_fn: %c1 fn() -> U,
+    f: %c2 fn(T) -> U,
+) -> MemoryView where T, U, c1: Type.vars.Closure, c2: Type.vars.Closure {
+    opt match {
+        value? => f(value)'call_view,
+        null => default_fn()'call_view,
+    }
+}
+
+spec fn opt_map_or_else_outcomes(
+    opt: ?T,
+    default_fn: %c1 fn() -> U,
+    f: %c2 fn(T) -> U,
+) -> MemoryEffect where T, U, c1: Type.vars.Closure, c2: Type.vars.Closure {
+    opt match {
+        value? => f(value)'call_outcomes and default_fn'drop_outcomes,
+        null => default_fn()'call_outcomes and f'drop_outcomes,
+    }
+}
+
+spec fn opt_zip_with_view(opt: ?T, other: ?U, combine: %c fn(T, U) -> V) -> MemoryView where T, U, V, c: Type.vars.Closure {
+    opt match {
+        left? =>
+            other match {
+                right? => combine(left, right)'call_view,
+                null => empty_view(),
+            },
+        null => empty_view(),
+    }
+}
+
+spec fn opt_zip_with_outcomes(opt: ?T, other: ?U, combine: %c fn(T, U) -> V) -> MemoryEffect where T, U, V, c: Type.vars.Closure {
+    opt match {
+        left? =>
+            other match {
+                right? => combine(left, right)'call_outcomes,
+                null => left'drop_outcomes and combine'drop_outcomes,
+            },
+        null => other'drop_outcomes and combine'drop_outcomes,
+    }
+}
+
 pub trait OptionalOps where T {
     fn is_some(self) -> bool
     where
@@ -21,134 +104,68 @@ pub trait OptionalOps where T {
     fn is_some_and(self, pred: %c fn(T) -> bool) -> bool
     where
         c: Type.vars.Closure,
-        outcomes
-            self match {
-                value? => pred(value)'call_outcomes,
-                null => pred'drop_outcomes,
-            };
+        outcomes opt_map_outcomes(self, pred);
     fn is_none_or(self, pred: %c fn(T) -> bool) -> bool
     where
         c: Type.vars.Closure,
-        outcomes
-            self match {
-                value? => pred(value)'call_outcomes,
-                null => pred'drop_outcomes,
-            };
+        outcomes opt_map_outcomes(self, pred);
     fn contains(self, expected: T) -> bool
     where
         requires T :- Eq;
 
     fn unwrap_or(self, fallback: T) -> T;
-    fn unwrap_or_else(self, fallback: %c fn() -> T) -> &(self'reach, fallback()'call_view) T
+    fn unwrap_or_else(self, fallback: %c fn() -> T) -> &opt_or_else_view(self, fallback) T
     where
         c: Type.vars.Closure,
-        outcomes
-            self match {
-                _? => fallback'drop_outcomes,
-                null => fallback()'call_outcomes,
-            };
+        outcomes opt_or_else_outcomes(self, fallback);
     fn unwrap_or_default(self) -> T
     where
         requires T :- Default;
 
-    fn map(
-        self,
-        f: %c fn(T) -> U,
-    ) -> &(self match {
-        value? => f(value)'call_view,
-        null => empty_view(),
-    }) ?U
+    fn map(self, f: %c fn(T) -> U) -> &opt_map_view(self, f) ?U
     where
-        U, c: Type.vars.Closure,
-        outcomes
-            self match {
-                value? => f(value)'call_outcomes,
-                null => f'drop_outcomes,
-            };
-    fn map_or(
-        self,
-        default_val: U,
-        f: %c fn(T) -> U,
-    ) -> &(self match {
-        value? => f(value)'call_view,
-        null => default_val'reach,
-    }) U
+        U,
+        c: Type.vars.Closure,
+        outcomes opt_map_outcomes(self, f);
+    fn map_or(self, default_val: U, f: %c fn(T) -> U) -> &opt_map_or_view(self, default_val, f) U
     where
-        U, c: Type.vars.Closure,
-        outcomes
-            self match {
-                value? => f(value)'call_outcomes and default_val'drop_outcomes,
-                null => f'drop_outcomes,
-            };
-    fn map_or_else(
-        self,
-        default_fn: %c1 fn() -> U,
-        f: %c2 fn(T) -> U,
-    ) -> &(self match {
-        value? => f(value)'call_view,
-        null => default_fn()'call_view,
-    }) U
+        U,
+        c: Type.vars.Closure,
+        outcomes opt_map_or_outcomes(self, default_val, f);
+    fn map_or_else(self, default_fn: %c1 fn() -> U, f: %c2 fn(T) -> U) -> &opt_map_or_else_view(self, default_fn, f) U
     where
-        U, c1: Type.vars.Closure, c2: Type.vars.Closure,
-        outcomes
-            self match {
-                value? => f(value)'call_outcomes and default_fn'drop_outcomes,
-                null => default_fn()'call_outcomes and f'drop_outcomes,
-            };
+        U,
+        c1: Type.vars.Closure,
+        c2: Type.vars.Closure,
+        outcomes opt_map_or_else_outcomes(self, default_fn, f);
 
-    fn and_then(
-        self,
-        f: %c fn(T) -> ?U,
-    ) -> &(self match {
-        value? => f(value)'call_view,
-        null => empty_view(),
-    }) ?U
+    fn and_then(self, f: %c fn(T) -> ?U) -> &opt_map_view(self, f) ?U
     where
-        U, c: Type.vars.Closure,
-        outcomes
-            self match {
-                value? => f(value)'call_outcomes,
-                null => f'drop_outcomes,
-            };
+        U,
+        c: Type.vars.Closure,
+        outcomes opt_map_outcomes(self, f);
     fn or_opt(self, fallback: ?T) -> ?T;
-    fn or_else(self, fallback: %c fn() -> ?T) -> &(self'reach, fallback()'call_view) ?T
+    fn or_else(self, fallback: %c fn() -> ?T) -> &opt_or_else_view(self, fallback) ?T
     where
         c: Type.vars.Closure,
-        outcomes
-            self match {
-                _? => fallback'drop_outcomes,
-                null => fallback()'call_outcomes,
-            };
+        outcomes opt_or_else_outcomes(self, fallback);
     fn xor(self, other: ?T) -> ?T;
     fn filter(self, pred: %c fn(*T) -> bool) -> ?T
-    where c: Type.vars.Closure, requires nonescaping_args(pred);
+    where
+        c: Type.vars.Closure,
+        requires nonescaping_args(pred);
     fn inspect(self, observer: %c fn(*T)) -> ?T
-    where c: Type.vars.Closure, requires nonescaping_args(observer);
+    where
+        c: Type.vars.Closure,
+        requires nonescaping_args(observer);
 
     fn zip(self, other: ?U) -> ?Tuple<T, U> where U;
-    fn zip_with(
-        self,
-        other: ?U,
-        combine: %c fn(T, U) -> V,
-    ) -> &(self match {
-        left? =>
-            other match {
-                right? => combine(left, right)'call_view,
-                null => empty_view(),
-            },
-        null => empty_view(),
-    }) ?V
+    fn zip_with(self, other: ?U, combine: %c fn(T, U) -> V) -> &opt_zip_with_view(self, other, combine) ?V
     where
-        U, V, c: Type.vars.Closure,
-        outcomes
-            self match {
-                left? =>
-                    other match {
-                        right? => combine(left, right)'call_outcomes,
-                        null => left'drop_outcomes and combine'drop_outcomes,
-                    },
-                null => other'drop_outcomes and combine'drop_outcomes,
-            };
+        U,
+        V,
+        c: Type.vars.Closure,
+        outcomes opt_zip_with_outcomes(self, other, combine);
     fn unzip(self) -> Tuple<?A, ?B>
     where
         A,
@@ -161,34 +178,22 @@ pub trait OptionalOps where T {
 
     fn take(*self) -> ?T
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.*'cell) and kill(.heap) and system();
+        outcomes modify(self) and kill(self.*'cell) and heap_effect();
     fn take_if(*self, pred: %c fn(*T) -> bool) -> ?T
     where
         c: Type.vars.Closure,
         requires nonescaping_args(pred),
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.*'cell)
-                and kill(.heap)
-                and read(.external)
-                and write(.external)
-                and kill(.external)
-                and system();
+        outcomes modify(self) and kill(self.*'cell) and io_effect();
     fn replace(*self, value: T) -> ?T
     where
-        outcomes modify(self, value'reach) and read(.heap) and write(.heap) and kill(self.*'cell) and kill(.heap) and system();
+        outcomes modify(self, value'reach) and kill(self.*'cell) and heap_effect();
 
     fn ok_or(self, err: E) -> !E T where E;
-    fn ok_or_else(self, err: %c fn() -> E) -> &(self'reach, err()'call_view) !E T
+    fn ok_or_else(self, err: %c fn() -> E) -> &opt_or_else_view(self, err) !E T
     where
-        E, c: Type.vars.Closure,
-        outcomes
-            self match {
-                _? => err'drop_outcomes,
-                null => err()'call_outcomes,
-            };
+        E,
+        c: Type.vars.Closure,
+        outcomes opt_or_else_outcomes(self, err);
     fn copied(self) -> &self'reach ?Inner
     where
         Inner,
@@ -223,17 +228,13 @@ impl OptionalOps<T> for ?T where T {
 
     fn is_none(self) -> bool
     where
-        outcomes self'drop_outcomes = not self.as(OptionalOps<T>).is_some();
+        outcomes self'drop_outcomes =
+        not self.as(OptionalOps<T>).is_some();
 
     fn is_some_and(self, pred: %c fn(T) -> bool) -> bool
     where
         c: Type.vars.Closure,
-        outcomes
-            self match {
-                value? => pred(value)'call_outcomes,
-                null => pred'drop_outcomes,
-            },
-    =
+        outcomes opt_map_outcomes(self, pred) =
         self match {
             value? => pred(value),
             null => false,
@@ -242,12 +243,7 @@ impl OptionalOps<T> for ?T where T {
     fn is_none_or(self, pred: %c fn(T) -> bool) -> bool
     where
         c: Type.vars.Closure,
-        outcomes
-            self match {
-                value? => pred(value)'call_outcomes,
-                null => pred'drop_outcomes,
-            },
-    =
+        outcomes opt_map_outcomes(self, pred) =
         self match {
             value? => pred(value),
             null => true,
@@ -268,15 +264,10 @@ impl OptionalOps<T> for ?T where T {
         }
 
     -- Construct a fallback only when this layer is absent.
-    fn unwrap_or_else(self, fallback: %c fn() -> T) -> &(self'reach, fallback()'call_view) T
+    fn unwrap_or_else(self, fallback: %c fn() -> T) -> &opt_or_else_view(self, fallback) T
     where
         c: Type.vars.Closure,
-        outcomes
-            self match {
-                _? => fallback'drop_outcomes,
-                null => fallback()'call_outcomes,
-            },
-    =
+        outcomes opt_or_else_outcomes(self, fallback) =
         self match {
             value? => value,
             null => fallback(),
@@ -290,62 +281,32 @@ impl OptionalOps<T> for ?T where T {
             null => T.as(Default).default(),
         }
 
-    fn map(
-        self,
-        f: %c fn(T) -> U,
-    ) -> &(self match {
-        value? => f(value)'call_view,
-        null => empty_view(),
-    }) ?U
+    fn map(self, f: %c fn(T) -> U) -> &opt_map_view(self, f) ?U
     where
-        U, c: Type.vars.Closure,
-        outcomes
-            self match {
-                value? => f(value)'call_outcomes,
-                null => f'drop_outcomes,
-            },
-    =
+        U,
+        c: Type.vars.Closure,
+        outcomes opt_map_outcomes(self, f) =
         self match {
             value? => f(value),
             null => null,
         }
 
-    fn map_or(
-        self,
-        default_val: U,
-        f: %c fn(T) -> U,
-    ) -> &(self match {
-        value? => f(value)'call_view,
-        null => default_val'reach,
-    }) U
+    fn map_or(self, default_val: U, f: %c fn(T) -> U) -> &opt_map_or_view(self, default_val, f) U
     where
-        U, c: Type.vars.Closure,
-        outcomes
-            self match {
-                value? => f(value)'call_outcomes and default_val'drop_outcomes,
-                null => f'drop_outcomes,
-            },
-    =
+        U,
+        c: Type.vars.Closure,
+        outcomes opt_map_or_outcomes(self, default_val, f) =
         self match {
             value? => f(value),
             null => default_val,
         }
 
-    fn map_or_else(
-        self,
-        default_fn: %c1 fn() -> U,
-        f: %c2 fn(T) -> U,
-    ) -> &(self match {
-        value? => f(value)'call_view,
-        null => default_fn()'call_view,
-    }) U
+    fn map_or_else(self, default_fn: %c1 fn() -> U, f: %c2 fn(T) -> U) -> &opt_map_or_else_view(self, default_fn, f) U
     where
-        U, c1: Type.vars.Closure, c2: Type.vars.Closure,
-        outcomes
-            self match {
-                value? => f(value)'call_outcomes and default_fn'drop_outcomes,
-                null => default_fn()'call_outcomes and f'drop_outcomes,
-            },
+        U,
+        c1: Type.vars.Closure,
+        c2: Type.vars.Closure,
+        outcomes opt_map_or_else_outcomes(self, default_fn, f),
     {
         self match {
             value? => f(value),
@@ -353,21 +314,11 @@ impl OptionalOps<T> for ?T where T {
         }
     }
 
-    fn and_then(
-        self,
-        f: %c fn(T) -> ?U,
-    ) -> &(self match {
-        value? => f(value)'call_view,
-        null => empty_view(),
-    }) ?U
+    fn and_then(self, f: %c fn(T) -> ?U) -> &opt_map_view(self, f) ?U
     where
-        U, c: Type.vars.Closure,
-        outcomes
-            self match {
-                value? => f(value)'call_outcomes,
-                null => f'drop_outcomes,
-            },
-    =
+        U,
+        c: Type.vars.Closure,
+        outcomes opt_map_outcomes(self, f) =
         self match {
             value? => f(value),
             null => null,
@@ -380,15 +331,10 @@ impl OptionalOps<T> for ?T where T {
         }
 
     -- Invoke the alternative only when this outer optional layer is absent.
-    fn or_else(self, fallback: %c fn() -> ?T) -> &(self'reach, fallback()'call_view) ?T
+    fn or_else(self, fallback: %c fn() -> ?T) -> &opt_or_else_view(self, fallback) ?T
     where
         c: Type.vars.Closure,
-        outcomes
-            self match {
-                _? => fallback'drop_outcomes,
-                null => fallback()'call_outcomes,
-            },
-    =
+        outcomes opt_or_else_outcomes(self, fallback) =
         self match {
             value? => value,
             null => fallback(),
@@ -407,14 +353,18 @@ impl OptionalOps<T> for ?T where T {
     {- Observe the owned payload in place before deciding whether to retain it.
        A rejected payload is cleaned up by the ordinary resource rules. -}
     fn filter(self, pred: %c fn(*T) -> bool) -> ?T
-    where c: Type.vars.Closure, requires nonescaping_args(pred) =
+    where
+        c: Type.vars.Closure,
+        requires nonescaping_args(pred) =
         self match {
             value? => if pred(value.ref) { value } else { null },
             null => null,
         }
 
     fn inspect(self, observer: %c fn(*T)) -> ?T
-    where c: Type.vars.Closure, requires nonescaping_args(observer) =
+    where
+        c: Type.vars.Closure,
+        requires nonescaping_args(observer) =
         self match {
             value? =>
                 do {
@@ -436,29 +386,12 @@ impl OptionalOps<T> for ?T where T {
 
     {- Both inputs are ordinary, eagerly evaluated arguments. Only combination
        is conditional; an unmatched payload still has its normal cleanup. -}
-    fn zip_with(
-        self,
-        other: ?U,
-        combine: %c fn(T, U) -> V,
-    ) -> &(self match {
-        left? =>
-            other match {
-                right? => combine(left, right)'call_view,
-                null => empty_view(),
-            },
-        null => empty_view(),
-    }) ?V
+    fn zip_with(self, other: ?U, combine: %c fn(T, U) -> V) -> &opt_zip_with_view(self, other, combine) ?V
     where
-        U, V, c: Type.vars.Closure,
-        outcomes
-            self match {
-                left? =>
-                    other match {
-                        right? => combine(left, right)'call_outcomes,
-                        null => left'drop_outcomes and combine'drop_outcomes,
-                    },
-                null => other'drop_outcomes and combine'drop_outcomes,
-            },
+        U,
+        V,
+        c: Type.vars.Closure,
+        outcomes opt_zip_with_outcomes(self, other, combine),
     {
         self match {
             left? =>
@@ -502,7 +435,7 @@ impl OptionalOps<T> for ?T where T {
 
     fn take(*self) -> ?T
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.*'cell) and kill(.heap) and system(),
+        outcomes modify(self) and kill(self.*'cell) and heap_effect(),
     {
         unsafe { raw.replace(self, null) }
     }
@@ -511,16 +444,7 @@ impl OptionalOps<T> for ?T where T {
     where
         c: Type.vars.Closure,
         requires nonescaping_args(pred),
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.*'cell)
-                and kill(.heap)
-                and read(.external)
-                and write(.external)
-                and kill(.external)
-                and system(),
+        outcomes modify(self) and kill(self.*'cell) and io_effect(),
     {
         let current = unsafe { raw.replace(self, null) }
         current match {
@@ -537,7 +461,7 @@ impl OptionalOps<T> for ?T where T {
 
     fn replace(*self, value: T) -> ?T
     where
-        outcomes modify(self, value'reach) and read(.heap) and write(.heap) and kill(self.*'cell) and kill(.heap) and system(),
+        outcomes modify(self, value'reach) and kill(self.*'cell) and heap_effect(),
     {
         unsafe { raw.replace(self, value) }
     }
@@ -548,15 +472,11 @@ impl OptionalOps<T> for ?T where T {
             null => error err,
         }
 
-    fn ok_or_else(self, err: %c fn() -> E) -> &(self'reach, err()'call_view) !E T
+    fn ok_or_else(self, err: %c fn() -> E) -> &opt_or_else_view(self, err) !E T
     where
-        E, c: Type.vars.Closure,
-        outcomes
-            self match {
-                _? => err'drop_outcomes,
-                null => err()'call_outcomes,
-            },
-    =
+        E,
+        c: Type.vars.Closure,
+        outcomes opt_or_else_outcomes(self, err) =
         self match {
             value? => value,
             null => error err(),

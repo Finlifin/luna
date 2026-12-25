@@ -25,6 +25,19 @@ pub struct SendErr where T: Type {
     value: T,
 }
 
+spec fn channel_alloc_send_effect(target: MemoryView, alloc: *A, value: T) -> MemoryEffect
+where
+    T,
+    A: Type,
+    requires A :- Allocator,
+{
+    modify(target, A.as(Allocator).alloc_state_view(alloc)) and io_effect() and connect(value'cell, .external)
+}
+
+spec fn channel_send_effect(target: MemoryView, value: T) -> MemoryEffect where T {
+    modify(target) and read(.external) and write(.external) and kill(.external) and connect(value'cell, .external) and system()
+}
+
 impl SendErr<T> where T: Type {
     pub fn new(value: T) -> &value Self
     where
@@ -382,13 +395,7 @@ where
 {
     fn try_send_with_seq(*self, value: T, out_seq: *u32) -> &value ![TrySendErr<T>, AllocErr] void
     where
-        outcomes
-            modify(self, out_seq, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(.heap, .external)
-                and connect(value'cell, .external)
-                and system(),
+        outcomes channel_alloc_send_effect(self, alloc, value) and modify(out_seq),
     {
         let addr = self.shared_addr.*;
         let shared = unsafe { builtin.mem.raw_ptr(MpscShared<T>, addr) }
@@ -429,13 +436,7 @@ where
 
     pub fn try_send_alloc(*self, value: T) -> &value ![TrySendErr<T>, AllocErr] void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(.heap, .external)
-                and connect(value'cell, .external)
-                and system(),
+        outcomes channel_alloc_send_effect(self, alloc, value),
     {
         var seq: u32 = 0u32;
         self.try_send_with_seq(value, seq.ref)
@@ -443,26 +444,14 @@ where
 
     pub fn try_send(*self, value: T) -> &value !DecideAllocErr(alloc) !TrySendErr<T> void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(.heap, .external)
-                and connect(value'cell, .external)
-                and system(),
+        outcomes channel_alloc_send_effect(self, alloc, value),
     {
         deliver_domain_alloc<alloc>(TrySendErr<T>, self.try_send_alloc(value))
     }
 
     pub fn send_alloc(*self, value: T) -> &value ![SendErr<T>, AllocErr] void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(.heap, .external)
-                and connect(value'cell, .external)
-                and system(),
+        outcomes channel_alloc_send_effect(self, alloc, value),
     {
         let addr = self.shared_addr.*;
         let shared = unsafe { builtin.mem.raw_ptr(MpscShared<T>, addr) }
@@ -484,13 +473,7 @@ where
 
     pub fn send(*self, value: T) -> &value !DecideAllocErr(alloc) !SendErr<T> void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(.heap, .external)
-                and connect(value'cell, .external)
-                and system(),
+        outcomes channel_alloc_send_effect(self, alloc, value),
     {
         deliver_domain_alloc<alloc>(SendErr<T>, self.send_alloc(value))
     }
@@ -810,13 +793,7 @@ where
 {
     fn try_send_with_seq(*self, value: T, out_seq: *u32) -> &value !TrySendErr<T> void
     where
-        outcomes
-            modify(self, out_seq, A.as(Allocator).alloc_state_view(alloc))
-                and read(.external)
-                and write(.external)
-                and kill(.external)
-                and connect(value'cell, .external)
-                and system(),
+        outcomes channel_send_effect(self, value) and modify(out_seq, A.as(Allocator).alloc_state_view(alloc)),
     {
         let addr = self.shared_addr.*;
         let shared = unsafe { builtin.mem.raw_ptr(MpmcShared<T>, addr) }
@@ -851,13 +828,7 @@ where
 
     pub fn try_send(*self, value: T) -> &value !TrySendErr<T> void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.external)
-                and write(.external)
-                and kill(.external)
-                and connect(value'cell, .external)
-                and system(),
+        outcomes channel_send_effect(self, value) and modify(A.as(Allocator).alloc_state_view(alloc)),
     {
         var seq: u32 = 0u32;
         self.try_send_with_seq(value, seq.ref)
@@ -865,13 +836,7 @@ where
 
     pub fn send(*self, value: T) -> &value !SendErr<T> void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.external)
-                and write(.external)
-                and kill(.external)
-                and connect(value'cell, .external)
-                and system(),
+        outcomes channel_send_effect(self, value) and modify(A.as(Allocator).alloc_state_view(alloc)),
     {
         let addr = self.shared_addr.*;
         let shared = unsafe { builtin.mem.raw_ptr(MpmcShared<T>, addr) }
@@ -1218,7 +1183,7 @@ where
 
     pub fn send(self, value: T) -> &value !SendErr<T> void
     where
-        outcomes modify(self'cell) and read(.external) and write(.external) and kill(.external) and connect(value'cell, .external) and system(),
+        outcomes channel_send_effect(self'cell, value),
     {
         let addr = self.shared_addr;
         return error SendErr<T>.new(value) while addr == 0usize;
@@ -1546,7 +1511,7 @@ where
 {
     pub fn send(*self, value: T) -> &value !SendErr<T> usize
     where
-        outcomes modify(self) and read(.external) and write(.external) and kill(.external) and connect(value'cell, .external) and system(),
+        outcomes channel_send_effect(self, value),
     {
         let addr = self.shared_addr.*;
         let shared = unsafe { builtin.mem.raw_ptr(BroadcastShared<T>, addr) }

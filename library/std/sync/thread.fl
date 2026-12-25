@@ -1138,6 +1138,24 @@ where
 
 static next_thread_id_seq: AtomicU64 = static_atomic_u64(2u64);
 
+spec fn spawn_body_effect(target: MemoryView, body: F, alloc: *A) -> MemoryEffect
+where
+    F,
+    A: Type,
+    requires A :- Allocator,
+{
+    modify(target, next_thread_id_seq'cell, A.as(Allocator).alloc_state_view(alloc), body'reach) and io_effect() and connect(body'cell, .external)
+}
+
+spec fn spawn_arg_effect(target: MemoryView, arg: Arg, alloc: *A) -> MemoryEffect
+where
+    Arg,
+    A: Type,
+    requires A :- Allocator,
+{
+    modify(target, next_thread_id_seq'cell, A.as(Allocator).alloc_state_view(alloc)) and io_effect() and connect(arg'cell, .external)
+}
+
 fn allocate_thread_id() -> ThreadId {
     ThreadId.new(next_thread_id_seq.fetch_add(1u64, AtomicOrdering.relaxed))
 }
@@ -1167,14 +1185,7 @@ where
         c: Type.vars.Closure,
         requires (%c fn() -> T) :- Send,
         requires:lasting reach_static(body),
-        outcomes
-            modify(self'cell, next_thread_id_seq'cell, A.as(Allocator).alloc_state_view(alloc))
-                and modify(body'reach)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(.heap, .external)
-                and connect(body'cell, .external)
-                and system(),
+        outcomes spawn_body_effect(self'cell, body, alloc),
     {
         unsafe { self.try_spawn_unchecked(body) }
     }
@@ -1186,14 +1197,7 @@ where
         c: Type.vars.Closure,
         requires (%c fn() -> T) :- Send,
         requires:lasting reach_static(body),
-        outcomes
-            modify(self'cell, next_thread_id_seq'cell, A.as(Allocator).alloc_state_view(alloc))
-                and modify(body'reach)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(.heap, .external)
-                and connect(body'cell, .external)
-                and system(),
+        outcomes spawn_body_effect(self'cell, body, alloc),
     {
         deliver_domain_alloc<alloc>(IoErr, self.try_spawn(body))
     }
@@ -1205,13 +1209,7 @@ where
         T: Type,
         requires T :- Send,
         requires:lasting reach_static(arg),
-        outcomes
-            modify(self'cell, next_thread_id_seq'cell, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(.heap, .external)
-                and connect(arg'cell, .external)
-                and system(),
+        outcomes spawn_arg_effect(self'cell, arg, alloc),
     {
         inline if use_linux_native_threads() or use_posix_pthreads() {
             let name_opt = self.thread_name;
@@ -1304,13 +1302,7 @@ where
         T: Type,
         requires T :- Send,
         requires:lasting reach_static(arg),
-        outcomes
-            modify(self'cell, next_thread_id_seq'cell, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(.heap, .external)
-                and connect(arg'cell, .external)
-                and system(),
+        outcomes spawn_arg_effect(self'cell, arg, alloc),
     {
         deliver_domain_alloc<alloc>(IoErr, self.try_spawn_with(arg, body))
     }
@@ -1433,20 +1425,17 @@ where
     -- checks `arg_deps.iter().any(...)` across all call arguments including the
     -- `ConnectTarget` `self`, causing `nonescaping_args(f)` on `thread.scope` to reject
     -- every call to `s.spawn*`).
+    spec fn scoped_spawn_effect(*self, allocator: *A) -> MemoryEffect {
+        modify(self, next_thread_id_seq'cell, A.as(Allocator).alloc_state_view(allocator)) and kill(self.children.buffer()) and io_effect()
+    }
+
     pub fn try_spawn(*self, body: %c fn() -> T) -> ![IoErr, AllocErr] ScopedJoinHandle<T, .A = A, .allocator = alloc>
     where
         T: Type,
         requires T :- Send,
         c: Type.vars.Closure,
         requires (%c fn() -> T) :- Send,
-        outcomes
-            modify(self, next_thread_id_seq'cell, A.as(Allocator).alloc_state_view(alloc))
-                and modify(body'reach)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.children.buffer())
-                and kill(.heap, .external)
-                and system(),
+        outcomes self.scoped_spawn_effect(alloc) and modify(body'reach),
     {
         unsafe { self.try_spawn_unchecked(body) }
     }
@@ -1457,14 +1446,7 @@ where
         requires T :- Send,
         c: Type.vars.Closure,
         requires (%c fn() -> T) :- Send,
-        outcomes
-            modify(self, next_thread_id_seq'cell, A.as(Allocator).alloc_state_view(alloc))
-                and modify(body'reach)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.children.buffer())
-                and kill(.heap, .external)
-                and system(),
+        outcomes self.scoped_spawn_effect(alloc) and modify(body'reach),
     {
         deliver_domain_alloc<alloc>(IoErr, self.try_spawn(body))
     }
@@ -1475,13 +1457,7 @@ where
         requires Arg :- Send,
         T: Type,
         requires T :- Send,
-        outcomes
-            modify(self, next_thread_id_seq'cell, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.children.buffer())
-                and kill(.heap, .external)
-                and system(),
+        outcomes self.scoped_spawn_effect(alloc),
     {
         inline if use_linux_native_threads() or use_posix_pthreads() {
             let layout? = Layout.of(ThreadPacket<T>) else { return error AllocErr.InvalidLayout; }
@@ -1580,13 +1556,7 @@ where
         requires Arg :- Send,
         T: Type,
         requires T :- Send,
-        outcomes
-            modify(self, next_thread_id_seq'cell, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.children.buffer())
-                and kill(.heap, .external)
-                and system(),
+        outcomes self.scoped_spawn_effect(alloc),
     {
         deliver_domain_alloc<alloc>(IoErr, self.try_spawn_with(arg, body))
     }
@@ -1596,14 +1566,7 @@ where
         T: Type,
         requires T :- Send,
         c: Type.vars.Closure,
-        outcomes
-            modify(self, next_thread_id_seq'cell, A.as(Allocator).alloc_state_view(alloc))
-                and modify(body'reach)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.children.buffer())
-                and kill(.heap, .external)
-                and system(),
+        outcomes self.scoped_spawn_effect(alloc) and modify(body'reach),
     {
         inline if use_linux_native_threads() or use_posix_pthreads() {
             let layout? = Layout.of(ThreadPacket<T>) else { return error AllocErr.InvalidLayout; }
@@ -1697,14 +1660,7 @@ where
         T: Type,
         requires T :- Send,
         c: Type.vars.Closure,
-        outcomes
-            modify(self, next_thread_id_seq'cell, A.as(Allocator).alloc_state_view(alloc))
-                and modify(body'reach)
-                and read(.heap, .external)
-                and write(.heap, .external)
-                and kill(self.children.buffer())
-                and kill(.heap, .external)
-                and system(),
+        outcomes self.scoped_spawn_effect(alloc) and modify(body'reach),
     {
         deliver_domain_alloc<alloc>(IoErr, self.try_spawn_unchecked(body))
     }
@@ -1741,14 +1697,7 @@ where
     requires A :- Allocator + Sync,
     quote .allocator: lift *A = DefaultAllocator.default,
     requires:lasting reach_static(body),
-    outcomes
-        modify(next_thread_id_seq'cell, A.as(Allocator).alloc_state_view(allocator))
-            and modify(body'reach)
-            and read(.heap, .external)
-            and write(.heap, .external)
-            and kill(.heap, .external)
-            and connect(body'cell, .external)
-            and system(),
+    outcomes spawn_body_effect(empty_view(), body, allocator),
 {
     ThreadBuilder<.A = A, .allocator = allocator>.new().try_spawn(body)
 }
@@ -1763,14 +1712,7 @@ where
     requires A :- Allocator + Sync,
     quote .allocator: lift *A = DefaultAllocator.default,
     requires:lasting reach_static(body),
-    outcomes
-        modify(next_thread_id_seq'cell, A.as(Allocator).alloc_state_view(allocator))
-            and modify(body'reach)
-            and read(.heap, .external)
-            and write(.heap, .external)
-            and kill(.heap, .external)
-            and connect(body'cell, .external)
-            and system(),
+    outcomes spawn_body_effect(empty_view(), body, allocator),
 {
     ThreadBuilder<.A = A, .allocator = allocator>.new().spawn(body)
 }
@@ -1785,13 +1727,7 @@ where
     requires A :- Allocator + Sync,
     quote .allocator: lift *A = DefaultAllocator.default,
     requires:lasting reach_static(arg),
-    outcomes
-        modify(next_thread_id_seq'cell, A.as(Allocator).alloc_state_view(allocator))
-            and read(.heap, .external)
-            and write(.heap, .external)
-            and kill(.heap, .external)
-            and connect(arg'cell, .external)
-            and system(),
+    outcomes spawn_arg_effect(empty_view(), arg, allocator),
 {
     ThreadBuilder<.A = A, .allocator = allocator>.new().try_spawn_with(arg, body)
 }
@@ -1806,13 +1742,7 @@ where
     requires A :- Allocator + Sync,
     quote .allocator: lift *A = DefaultAllocator.default,
     requires:lasting reach_static(arg),
-    outcomes
-        modify(next_thread_id_seq'cell, A.as(Allocator).alloc_state_view(allocator))
-            and read(.heap, .external)
-            and write(.heap, .external)
-            and kill(.heap, .external)
-            and connect(arg'cell, .external)
-            and system(),
+    outcomes spawn_arg_effect(empty_view(), arg, allocator),
 {
     ThreadBuilder<.A = A, .allocator = allocator>.new().spawn_with(arg, body)
 }

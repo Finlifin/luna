@@ -9,7 +9,17 @@
 use collections.slice.Slice;
 use collections.vec.Vec;
 use io.errors.IoErr;
-use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc, deliver_domain_alloc, is_default_allocator}
+use mem.allocator.{
+    AllocErr,
+    Allocator,
+    DecideAllocErr,
+    DefaultAllocator,
+    Id,
+    deliver_alloc,
+    deliver_domain_alloc,
+    is_default_allocator,
+    realloc_effect,
+}
 use spawn_linux.{EnvMutation, try_spawn_linux}
 use spawn_other.try_spawn_other;
 use string.string.String;
@@ -65,14 +75,7 @@ where
 
     pub fn try_arg(*self, arg: str) -> !AllocErr &self *Self
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(arg)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.args.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, self.args.buffer(), alloc) and read(arg),
     {
         let owned = String<.A = A, .allocator = alloc>.try_from_str(arg)!;
         self.args.try_push(owned)!;
@@ -81,28 +84,14 @@ where
 
     pub fn arg(*self, arg: str) -> !DecideAllocErr(alloc) &self *Self
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(arg)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.args.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, self.args.buffer(), alloc) and read(arg),
     {
         deliver_alloc<alloc>(self.try_arg(arg))
     }
 
     pub fn try_args(*self, args: Slice<str>) -> !AllocErr &self *Self
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(args'reach)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.args.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, self.args.buffer(), alloc) and read(args'reach),
     {
         let n = args.len();
         for i in 0usize..n {
@@ -115,14 +104,7 @@ where
 
     pub fn args(*self, args: Slice<str>) -> !DecideAllocErr(alloc) &self *Self
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(args'reach)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.args.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, self.args.buffer(), alloc) and read(args'reach),
     {
         deliver_alloc<alloc>(self.try_args(args))
     }
@@ -136,14 +118,7 @@ where
 
     pub fn try_current_dir(*self, dir: str) -> !AllocErr &self *Self
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(dir)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.cwd_storage())
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, self.cwd_storage(), alloc) and read(dir),
     {
         let owned = String<.A = A, .allocator = alloc>.try_from_str(dir)!;
         self.cwd.* = owned;
@@ -152,28 +127,14 @@ where
 
     pub fn current_dir(*self, dir: str) -> !DecideAllocErr(alloc) &self *Self
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(dir)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.cwd_storage())
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, self.cwd_storage(), alloc) and read(dir),
     {
         deliver_alloc<alloc>(self.try_current_dir(dir))
     }
 
     pub fn try_env(*self, key: str, val: str) -> !AllocErr &self *Self
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(key, val)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.envs.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, self.envs.buffer(), alloc) and read(key, val),
     {
         let k = String<.A = A, .allocator = alloc>.try_from_str(key)!;
         let v = String<.A = A, .allocator = alloc>.try_from_str(val)!;
@@ -183,28 +144,14 @@ where
 
     pub fn env(*self, key: str, val: str) -> !DecideAllocErr(alloc) &self *Self
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(key, val)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.envs.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, self.envs.buffer(), alloc) and read(key, val),
     {
         deliver_alloc<alloc>(self.try_env(key, val))
     }
 
     pub fn try_env_remove(*self, key: str) -> !AllocErr &self *Self
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(key)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.envs.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, self.envs.buffer(), alloc) and read(key),
     {
         let k = String<.A = A, .allocator = alloc>.try_from_str(key)!;
         self.envs.try_push(EnvMutation<.A = A, .allocator = alloc> { key: k, value: null })!;
@@ -213,27 +160,14 @@ where
 
     pub fn env_remove(*self, key: str) -> !DecideAllocErr(alloc) &self *Self
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(key)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.envs.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, self.envs.buffer(), alloc) and read(key),
     {
         deliver_alloc<alloc>(self.try_env_remove(key))
     }
 
     pub fn env_clear(*self) -> &self *Self
     where
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.envs.buffer(), self.envs.sub_view(0usize, self.envs.length()))
-                and kill(.heap)
-                and system(),
+        outcomes modify(self) and kill(self.envs.buffer(), self.envs.live_view()) and heap_effect(),
     {
         self.envs.clear();
         self.env_cleared.* = true;

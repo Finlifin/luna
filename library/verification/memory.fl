@@ -111,6 +111,18 @@ pub spec fn modify(...views: MemoryView) -> MemoryEffect {
     read(views) and write(views)
 }
 
+pub spec fn heap_effect() -> MemoryEffect {
+    read(.heap) and write(.heap) and kill(.heap) and system()
+}
+
+pub spec fn io_effect() -> MemoryEffect {
+    read(.heap, .external) and write(.heap, .external) and kill(.heap, .external) and system()
+}
+
+pub spec fn external_io_effect(v: MemoryView) -> MemoryEffect {
+    modify(v) and read(.heap, .external) and write(.heap, .external) and kill(v, .heap, .external) and system()
+}
+
 -- Unified HO-DOSL view containment (`sub ⊆ sup`).
 pub spec fn sub_view(sub: MemoryView, sup: MemoryView) -> bool {
     mem_sub_view(sub, sup)

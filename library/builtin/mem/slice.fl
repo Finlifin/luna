@@ -1,7 +1,7 @@
 use control.runtime_abort;
 use mem.array.{VariadicArrayBuffer, tuple_len_or_zero}
 use mem.raw.{
-    MemoryView,
+    MemoryView as RawMemoryView,
     addresses_disjoint,
     align_up_usize,
     checked_mul_usize,
@@ -24,7 +24,7 @@ use protocols.ops.{Index, SpaceApply, VariadicCollector}
 use protocols.patterns.{ConcatPatternView, ListPatternView, StableConcatPatternView, StableListPatternView}
 use protocols.resources.{Clone, Copy}
 use types.tuple.Tuple;
-use verification.{MemoryView as SpecMemoryView, read, write}
+use verification.{MemoryView, read, write}
 
 {-
     Immutable contiguous slice view Slice<T>.
@@ -59,7 +59,7 @@ fn slot_address(comptime T: Type, base: usize, index: usize) -> usize {
 }
 
 impl Clone for Slice<T> where T {
-    spec fn clone_view(*self) -> SpecMemoryView {
+    spec fn clone_view(*self) -> MemoryView {
         self.*
     }
 
@@ -71,7 +71,7 @@ impl Clone for Slice<T> where T {
 impl Copy for Slice<T> where T {}
 
 impl AsCell for Slice<T> where T {
-    spec fn as_cell(self) -> SpecMemoryView {
+    spec fn as_cell(self) -> MemoryView {
         ptr_from_addr<T>(self.raw_addr)'refcell(0usize..self.raw_len)
     }
 }
@@ -148,7 +148,7 @@ pub struct ChunksIter where T {
 }
 
 impl Clone for ChunksIter<T> where T {
-    spec fn clone_view(*self) -> SpecMemoryView {
+    spec fn clone_view(*self) -> MemoryView {
         self.slice.*
     }
 
@@ -187,7 +187,7 @@ pub struct ChunksExactIter where T {
 }
 
 impl Clone for ChunksExactIter<T> where T {
-    spec fn clone_view(*self) -> SpecMemoryView {
+    spec fn clone_view(*self) -> MemoryView {
         union_view(self.slice.*, self.rem.*)
     }
 
@@ -229,7 +229,7 @@ pub struct RChunksIter where T {
 }
 
 impl Clone for RChunksIter<T> where T {
-    spec fn clone_view(*self) -> SpecMemoryView {
+    spec fn clone_view(*self) -> MemoryView {
         self.slice.*
     }
 
@@ -267,7 +267,7 @@ pub struct RChunksExactIter where T {
 }
 
 impl Clone for RChunksExactIter<T> where T {
-    spec fn clone_view(*self) -> SpecMemoryView {
+    spec fn clone_view(*self) -> MemoryView {
         union_view(self.slice.*, self.rem.*)
     }
 
@@ -309,7 +309,7 @@ pub struct WindowsIter where T {
 }
 
 impl Clone for WindowsIter<T> where T {
-    spec fn clone_view(*self) -> SpecMemoryView {
+    spec fn clone_view(*self) -> MemoryView {
         self.slice.*
     }
 
@@ -364,6 +364,18 @@ fn rotate_range(comptime T: Type, base: usize, lo: usize, mid: usize, hi: usize)
 }
 
 impl Slice<T> where T {
+    spec fn mutate_effect(*self) -> MemoryEffect {
+        modify(self) and read(.heap) and write(.heap) and kill(self.*) and system()
+    }
+
+    spec fn replace_effect(*self) -> MemoryEffect {
+        modify(self) and kill(self.*) and heap_effect()
+    }
+
+    spec fn io_mutate_effect(*self) -> MemoryEffect {
+        modify(self) and kill(self.*) and io_effect()
+    }
+
     pub pure fn empty() -> Self {
         Slice<T> { raw_addr: 0, raw_len: 0 }
     }
@@ -696,7 +708,7 @@ impl Slice<T> where T {
 
     pub fn swap(*self, i: usize, j: usize) -> ?void
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.*) and system(),
+        outcomes self.mutate_effect(),
     {
         let len = self.raw_len.*;
         if i >= len or j >= len {
@@ -713,7 +725,7 @@ impl Slice<T> where T {
 
     pub fn swap_with_slice(*self, other: *Slice<T>) -> ?void
     where
-        outcomes modify(self, other) and read(.heap) and write(.heap) and kill(self.*) and kill(other.*) and system(),
+        outcomes self.mutate_effect() and other.mutate_effect(),
     {
         let len = self.raw_len.*;
         if len != other.raw_len.* {
@@ -744,14 +756,14 @@ impl Slice<T> where T {
 
     pub fn reverse(*self)
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.*) and system(),
+        outcomes self.mutate_effect(),
     {
         reverse_range(T, self.raw_addr.*, 0, self.raw_len.*);
     }
 
     pub fn rotate_left(*self, mid: usize)
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.*) and system(),
+        outcomes self.mutate_effect(),
     {
         let len = self.raw_len.*;
         if len <= 1 or mid == 0 or mid >= len {
@@ -762,7 +774,7 @@ impl Slice<T> where T {
 
     pub fn rotate_right(*self, k: usize)
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.*) and system(),
+        outcomes self.mutate_effect(),
     {
         let len = self.raw_len.*;
         if len <= 1 or k == 0 or k >= len {
@@ -774,7 +786,7 @@ impl Slice<T> where T {
     pub fn fill(*self, value: T)
     where
         requires T :- Clone,
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.*) and kill(.heap) and system(),
+        outcomes self.replace_effect(),
     {
         let len = self.raw_len.*;
         let base = self.raw_addr.*;
@@ -794,16 +806,7 @@ impl Slice<T> where T {
     where
         c: Type.vars.Closure,
         requires repeatable(f),
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.*)
-                and kill(.heap)
-                and read(.external)
-                and write(.external)
-                and kill(.external)
-                and system(),
+        outcomes self.io_mutate_effect(),
     {
         let len = self.raw_len.*;
         let base = self.raw_addr.*;
@@ -822,7 +825,7 @@ impl Slice<T> where T {
     pub fn copy_from_slice(*self, src: Slice<T>) -> !SliceCopyLenErr void
     where
         requires T :- Copy,
-        outcomes modify(self) and read(src) and read(.heap) and write(.heap) and kill(self.*) and system(),
+        outcomes self.mutate_effect() and read(src),
     {
         let len = self.raw_len.*;
         if len != src.raw_len {
@@ -847,7 +850,7 @@ impl Slice<T> where T {
     pub fn clone_from_slice(*self, src: Slice<T>) -> !SliceCopyLenErr void
     where
         requires T :- Clone,
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.*) and kill(.heap) and system(),
+        outcomes self.replace_effect(),
     {
         let len = self.raw_len.*;
         if len != src.raw_len {
@@ -874,16 +877,7 @@ impl Slice<T> where T {
     where
         c: Type.vars.Closure,
         requires repeatable(cmp),
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.*)
-                and kill(.heap)
-                and read(.external)
-                and write(.external)
-                and kill(.external)
-                and system(),
+        outcomes self.io_mutate_effect(),
     {
         let len = self.raw_len.*;
         if len <= 1 {
@@ -962,16 +956,7 @@ impl Slice<T> where T {
     pub fn sort_unstable(*self)
     where
         requires T :- Ord,
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.*)
-                and kill(.heap)
-                and read(.external)
-                and write(.external)
-                and kill(.external)
-                and system(),
+        outcomes self.io_mutate_effect(),
     {
         self.sort_unstable_by(|a: *T, b: *T| -> Order { T.as(Ord).cmp(a, b) });
     }
@@ -982,16 +967,7 @@ impl Slice<T> where T {
         requires K :- Ord,
         c: Type.vars.Closure,
         requires repeatable(key),
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.*)
-                and kill(.heap)
-                and read(.external)
-                and write(.external)
-                and kill(.external)
-                and system(),
+        outcomes self.io_mutate_effect(),
     {
         self
             .sort_unstable_by(
@@ -1007,16 +983,7 @@ impl Slice<T> where T {
     where
         c: Type.vars.Closure,
         requires repeatable(cmp),
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.*)
-                and kill(.heap)
-                and read(.external)
-                and write(.external)
-                and kill(.external)
-                and system(),
+        outcomes self.io_mutate_effect(),
     {
         let len = self.raw_len.*;
         if len <= 1 {
@@ -1074,16 +1041,7 @@ impl Slice<T> where T {
     pub fn sort(*self)
     where
         requires T :- Ord,
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.*)
-                and kill(.heap)
-                and read(.external)
-                and write(.external)
-                and kill(.external)
-                and system(),
+        outcomes self.io_mutate_effect(),
     {
         self.sort_by(|a: *T, b: *T| -> Order { T.as(Ord).cmp(a, b) });
     }
@@ -1094,16 +1052,7 @@ impl Slice<T> where T {
         requires K :- Ord,
         c: Type.vars.Closure,
         requires repeatable(key),
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.*)
-                and kill(.heap)
-                and read(.external)
-                and write(.external)
-                and kill(.external)
-                and system(),
+        outcomes self.io_mutate_effect(),
     {
         self
             .sort_by(
@@ -1118,16 +1067,7 @@ impl Slice<T> where T {
     pub fn select_nth_unstable(*self, index: usize) -> &self.* ?Tuple<Slice<T>, *T, Slice<T>>
     where
         requires T :- Ord,
-        outcomes
-            modify(self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.*)
-                and kill(.heap)
-                and read(.external)
-                and write(.external)
-                and kill(.external)
-                and system(),
+        outcomes self.io_mutate_effect(),
     {
         let len = self.raw_len.*;
         if index >= len {
@@ -1211,7 +1151,7 @@ impl Ord for Slice<T> where T :- Copy + Ord {
     }
 }
 
-impl MemoryView for Slice<T> where T {
+impl RawMemoryView for Slice<T> where T {
     assoc Element: Type = T;
 
     fn view_range(*self) -> Tuple<usize, usize> {
@@ -1229,10 +1169,10 @@ impl MemoryView for Slice<T> where T {
     fn is_disjoint_from(*self, other: *Other) -> bool
     where
         Other,
-        requires Other :- MemoryView,
+        requires Other :- RawMemoryView,
     {
-        let (a_addr, a_bytes) = self.as(MemoryView).view_range();
-        let (b_addr, b_bytes) = other.as(MemoryView).view_range();
+        let (a_addr, a_bytes) = self.as(RawMemoryView).view_range();
+        let (b_addr, b_bytes) = other.as(RawMemoryView).view_range();
         addresses_disjoint(a_addr, a_bytes, b_addr, b_bytes)
     }
 }
@@ -1264,7 +1204,7 @@ impl ListPatternView for Slice<T> where T :- Copy {
     assoc Element: Type = T;
     assoc Rest: Type = Slice<T>;
 
-    spec fn rest_view(*self) -> SpecMemoryView {
+    spec fn rest_view(*self) -> MemoryView {
         self.*
     }
 
@@ -1297,7 +1237,7 @@ impl ConcatPatternView for Slice<T> where T :- Copy + Eq {
     assoc Part: Type = Slice<T>;
     assoc Rest: Type = Slice<T>;
 
-    spec fn rest_view(*self) -> SpecMemoryView {
+    spec fn rest_view(*self) -> MemoryView {
         self.*
     }
 
@@ -1462,7 +1402,7 @@ impl VariadicCollector for SliceBounds {
 impl Index<usize> for Slice<T> where T {
     assoc Output: Type = T;
 
-    spec fn index_view(*self) -> SpecMemoryView {
+    spec fn index_view(*self) -> MemoryView {
         self.*
     }
 
@@ -1476,7 +1416,7 @@ impl SpaceApply for Slice<T> where T {
     assoc CollectTo: Type = SliceBounds;
     assoc Target: Type = Slice<T>;
 
-    spec fn target_view(*self) -> SpecMemoryView {
+    spec fn target_view(*self) -> MemoryView {
         self.*
     }
 
@@ -1495,7 +1435,7 @@ fn discard_collector_arg(value: T) where T {}
 impl VariadicCollector for Slice<T> where T {
     assoc Tmp: pure comptime fn(Type) -> Type = |_s: Type| -> Type { VariadicArrayBuffer<T, tuple_len_or_zero(_s)> }
 
-    spec fn collect_view(tmp: *Tmp(S)) -> SpecMemoryView where S {
+    spec fn collect_view(tmp: *Tmp(S)) -> MemoryView where S {
         tmp
     }
 

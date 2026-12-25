@@ -9,13 +9,16 @@ pub mod contracts;
 pub mod memory;
 
 pub use bindings.{MemoryEffect, MemoryView}
-pub use contracts.{nonescaping_args, repeatable, returns_only}
+pub use contracts.{nonescaping_args, repeatable, repeatable_scoped, returns_only}
 pub use memory.{
     AsCell,
     carried_view,
     connect,
     empty_effect,
     empty_view,
+    external_io_effect,
+    heap_effect,
+    io_effect,
     kill,
     modify,
     move,
@@ -33,13 +36,16 @@ pub use memory.{
 
 pub mod prelude {
     pub use .bindings.{MemoryEffect, MemoryView}
-    pub use .contracts.{nonescaping_args, repeatable, returns_only}
+    pub use .contracts.{nonescaping_args, repeatable, repeatable_scoped, returns_only}
     pub use .memory.{
         AsCell,
         carried_view,
         connect,
         empty_effect,
         empty_view,
+        external_io_effect,
+        heap_effect,
+        io_effect,
         kill,
         modify,
         move,
