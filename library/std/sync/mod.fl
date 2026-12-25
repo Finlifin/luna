@@ -89,8 +89,4 @@ pub mod broadcast {
     pub use .channel.{BroadcastReceiver as Receiver, BroadcastSender as Sender, RecvErr, SendErr, TryRecvErr, broadcast_channel as channel}
 }
 
-pub use stm.{StmErr, TVar, Transaction, Tx, atomically, atomically_bounded, or_else, retry}
-
-pub mod stm;
-
 pub mod thread;

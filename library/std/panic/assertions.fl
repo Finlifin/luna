@@ -1,0 +1,149 @@
+{-
+    Runtime Assertions (`std.panic.assert`).
+
+    Provides both by-value rvalue assertions (`assert_eq`, `assert_ne`,
+    `debug_assert_eq`, `debug_assert_ne`) and zero-move borrowing assertions
+    (`assert_eq_ref`, `assert_ne_ref`, `debug_assert_eq_ref`,
+    `debug_assert_ne_ref`) so affine resources (`String`, `Vec`, `OwnedFd`) can
+    be asserted repeatedly without moving ownership.
+-}
+use std.panic.hook.panic_with_location;
+use std.panic.info.CallerLocation;
+
+pub fn assert(cond: bool, .message: str = "assertion failed", implicit __file__: str, implicit __line__: u32) -> void {
+    if not cond {
+        panic_with_location(CallerLocation.new(__file__, __line__, 0u32), "{}", message);
+    }
+}
+
+pub fn assert_eq(left: T, right: T, .message: str = "assertion `left == right` failed", implicit __file__: str, implicit __line__: u32) -> void
+where
+    T: Type,
+    requires T :- Eq,
+{
+    if not left.as(Eq).eq(right.ref) {
+        panic_with_location(CallerLocation.new(__file__, __line__, 0u32), "{}", message);
+    }
+}
+
+pub fn assert_ne(left: T, right: T, .message: str = "assertion `left != right` failed", implicit __file__: str, implicit __line__: u32) -> void
+where
+    T: Type,
+    requires T :- Eq,
+{
+    if left.as(Eq).eq(right.ref) {
+        panic_with_location(CallerLocation.new(__file__, __line__, 0u32), "{}", message);
+    }
+}
+
+pub fn assert_eq_ref(
+    left: *T,
+    right: *T,
+    .message: str = "assertion `*left == *right` failed",
+    implicit __file__: str,
+    implicit __line__: u32,
+) -> void
+where
+    T: Type,
+    requires T :- Eq,
+{
+    if not left.as(Eq).eq(right) {
+        panic_with_location(CallerLocation.new(__file__, __line__, 0u32), "{}", message);
+    }
+}
+
+pub fn assert_ne_ref(
+    left: *T,
+    right: *T,
+    .message: str = "assertion `*left != *right` failed",
+    implicit __file__: str,
+    implicit __line__: u32,
+) -> void
+where
+    T: Type,
+    requires T :- Eq,
+{
+    if left.as(Eq).eq(right) {
+        panic_with_location(CallerLocation.new(__file__, __line__, 0u32), "{}", message);
+    }
+}
+
+pub fn debug_assert(cond: bool, .message: str = "debug assertion failed", implicit __file__: str, implicit __line__: u32) -> void {
+    inline if not (build.mode matches .release) {
+        if not cond {
+            panic_with_location(CallerLocation.new(__file__, __line__, 0u32), "{}", message);
+        }
+    }
+}
+
+pub fn debug_assert_eq(
+    left: T,
+    right: T,
+    .message: str = "debug assertion `left == right` failed",
+    implicit __file__: str,
+    implicit __line__: u32,
+) -> void
+where
+    T: Type,
+    requires T :- Eq,
+{
+    inline if not (build.mode matches .release) {
+        if not left.as(Eq).eq(right.ref) {
+            panic_with_location(CallerLocation.new(__file__, __line__, 0u32), "{}", message);
+        }
+    }
+}
+
+pub fn debug_assert_ne(
+    left: T,
+    right: T,
+    .message: str = "debug assertion `left != right` failed",
+    implicit __file__: str,
+    implicit __line__: u32,
+) -> void
+where
+    T: Type,
+    requires T :- Eq,
+{
+    inline if not (build.mode matches .release) {
+        if left.as(Eq).eq(right.ref) {
+            panic_with_location(CallerLocation.new(__file__, __line__, 0u32), "{}", message);
+        }
+    }
+}
+
+pub fn debug_assert_eq_ref(
+    left: *T,
+    right: *T,
+    .message: str = "debug assertion `*left == *right` failed",
+    implicit __file__: str,
+    implicit __line__: u32,
+) -> void
+where
+    T: Type,
+    requires T :- Eq,
+{
+    inline if not (build.mode matches .release) {
+        if not left.as(Eq).eq(right) {
+            panic_with_location(CallerLocation.new(__file__, __line__, 0u32), "{}", message);
+        }
+    }
+}
+
+pub fn debug_assert_ne_ref(
+    left: *T,
+    right: *T,
+    .message: str = "debug assertion `*left != *right` failed",
+    implicit __file__: str,
+    implicit __line__: u32,
+) -> void
+where
+    T: Type,
+    requires T :- Eq,
+{
+    inline if not (build.mode matches .release) {
+        if left.as(Eq).eq(right) {
+            panic_with_location(CallerLocation.new(__file__, __line__, 0u32), "{}", message);
+        }
+    }
+}

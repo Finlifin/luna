@@ -18,7 +18,6 @@ use process.process.ExitCode;
 use runtime.continuation.TypedContinuation;
 use string.string.{String, Utf8Err}
 use sync.locks.{MutexGuard, RwLockReadGuard, RwLockWriteGuard}
-use sync.stm.{StmErr, TVar}
 use sync.thread.{CallerLocation, PanicInfo, PanicStrategy}
 use time.duration.Duration;
 
@@ -383,28 +382,6 @@ unsafe impl Send for BufWriter<W, .A = A, .allocator = alloc>
 where
     W: Type,
     requires W :- Write + Send,
-    A: Type,
-    requires A :- Allocator + Sync,
-    quote alloc: lift *A,
-{}
-
-unsafe impl Send for StmErr {}
-
-unsafe impl Sync for StmErr {}
-
-unsafe impl Send for TVar<T, .A = A, .allocator = alloc>
-where
-    T: Type,
-    requires T :- Clone + Send + Sync,
-    A: Type,
-    requires A :- Allocator + Sync,
-    quote alloc: lift *A,
-{}
-
-unsafe impl Sync for TVar<T, .A = A, .allocator = alloc>
-where
-    T: Type,
-    requires T :- Clone + Send + Sync,
     A: Type,
     requires A :- Allocator + Sync,
     quote alloc: lift *A,

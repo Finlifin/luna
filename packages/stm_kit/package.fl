@@ -1,0 +1,9 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "stm_kit",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "TL2 optimistic software transactional memory with composable retry, or_else, and custom-allocator OOM recovery",
+    dependencies: { std: { namespace: "lang.flurry" } },
+}

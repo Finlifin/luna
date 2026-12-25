@@ -1,0 +1,146 @@
+{-
+    Freestanding WebAssembly HAL (`std.hal.wasm`).
+
+    Supports `wasm32-unknown-unknown` and `wasm64-unknown-unknown` with zero
+    external host imports: provides a lock-free CAS-synchronized aligned bump
+    heap allocator over an initialized 8-byte-aligned 256 KiB static buffer
+    (`32768 * u64`), eliminating the previous `+16` null-optional offset UB.
+-}
+use hal.fd.{OwnedFd, RawFd}
+use io.errors.IoErr;
+use mem.allocator.AllocErr;
+use sync.atomics.{AtomicOrdering, AtomicU64, static_atomic_u64}
+
+pub pure comptime fn os_page_size() -> usize {
+    65536usize
+}
+
+const WASM_HEAP_BYTES: usize = 262144usize;
+
+-- Hierarchical comptime zero initializer for 32768 `u64` words (256 KiB, 8-byte aligned).
+-- Evaluates in O(1) at comptime and lowers to `.bss` `zeroinitializer` in LLVM IR.
+const ZERO_W8: Array<u64, 8> = [0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64, 0u64];
+const ZERO_W64: Array<Array<u64, 8>, 8> = [ZERO_W8, ZERO_W8, ZERO_W8, ZERO_W8, ZERO_W8, ZERO_W8, ZERO_W8, ZERO_W8];
+const ZERO_W512: Array<Array<Array<u64, 8>, 8>, 8> = [ZERO_W64, ZERO_W64, ZERO_W64, ZERO_W64, ZERO_W64, ZERO_W64, ZERO_W64, ZERO_W64];
+const ZERO_W4096: Array<Array<Array<Array<u64, 8>, 8>, 8>, 8> =
+    [ZERO_W512, ZERO_W512, ZERO_W512, ZERO_W512, ZERO_W512, ZERO_W512, ZERO_W512, ZERO_W512];
+
+static var wasm_heap_buf: Array<Array<Array<Array<Array<u64, 8>, 8>, 8>, 8>, 8> =
+    [ZERO_W4096, ZERO_W4096, ZERO_W4096, ZERO_W4096, ZERO_W4096, ZERO_W4096, ZERO_W4096, ZERO_W4096];
+static wasm_heap_cursor: AtomicU64 = static_atomic_u64(0u64);
+
+pub fn stdin_handle() -> i64 = -1i64;
+
+pub fn stdout_handle() -> i64 = -1i64;
+
+pub fn stderr_handle() -> i64 = -1i64;
+
+pub unsafe fn write_raw(_handle: i64, _addr: usize, _count: usize) -> !IoErr usize {
+    error IoErr.Os(38i64)
+}
+
+pub unsafe fn read_raw(_handle: i64, _addr: usize, _count: usize) -> !IoErr usize {
+    error IoErr.Os(38i64)
+}
+
+pub fn open_file(_path: str, _read_flag: bool, _write_flag: bool, _create_flag: bool, _truncate_flag: bool, _append_flag: bool) -> !IoErr i64 {
+    error IoErr.Os(38i64)
+}
+
+pub fn close_handle(_handle: i64) -> !IoErr void {
+    error IoErr.Os(38i64)
+}
+
+pub fn dup_cloexec(_fd: RawFd) -> !IoErr OwnedFd {
+    error IoErr.Os(38i64)
+}
+
+pub fn flush_handle(_handle: i64) -> !IoErr void {
+    error IoErr.Os(38i64)
+}
+
+pub fn seek_handle(_handle: i64, _offset: i64, _whence: i32) -> !IoErr u64 {
+    error IoErr.Os(38i64)
+}
+
+pub fn set_file_len(_handle: i64, _size: u64) -> !IoErr void {
+    error IoErr.Os(38i64)
+}
+
+pub fn unlink_file(_path: str) -> !IoErr void {
+    error IoErr.Os(38i64)
+}
+
+pub fn create_dir(_path: str) -> !IoErr void {
+    error IoErr.Os(38i64)
+}
+
+pub fn remove_dir(_path: str) -> !IoErr void {
+    error IoErr.Os(38i64)
+}
+
+pub fn rename_path(_from: str, _to: str) -> !IoErr void {
+    error IoErr.Os(38i64)
+}
+
+pub unsafe fn alloc_pages(bytes: usize) -> !AllocErr usize {
+    return error AllocErr.InvalidLayout while bytes == 0usize;
+    let addr = heap_alloc(bytes, os_page_size());
+    return error AllocErr.OutOfMemory while addr == 0usize;
+    addr
+}
+
+pub unsafe fn free_pages(_addr: usize, _bytes: usize) {}
+
+pub unsafe fn heap_alloc(size: usize, align: usize) -> usize {
+    let eff_size = if size == 0usize { 1usize } else { size }
+    let eff_align = if align < 8usize { 8usize } else { align }
+    return 0usize while builtin.math.bit_and(eff_align, eff_align - 1usize) != 0usize;
+
+    -- `wasm_heap_buf` is an initialized 262,144-byte static array starting directly at offset 0.
+    let base = builtin.mem.ptr_addr(wasm_heap_buf.ref);
+    while true {
+        let cur_u64 = wasm_heap_cursor.load(AtomicOrdering.relaxed);
+        let cur = cur_u64.as(usize);
+        let abs_cur? = builtin.mem.checked_add_usize(base, cur) else { return 0usize; }
+        let aligned? = builtin.mem.align_up_usize(abs_cur, eff_align) else { return 0usize; }
+        let rel_off = aligned - base;
+        let next_off? = builtin.mem.checked_add_usize(rel_off, eff_size) else { return 0usize; }
+        return 0usize while next_off > WASM_HEAP_BYTES;
+        wasm_heap_cursor.compare_exchange_weak(cur_u64, next_off.as(u64), AtomicOrdering.acq_rel, AtomicOrdering.relaxed) match {
+            _! => return aligned,
+            error _ => {},
+        }
+    }
+    0usize
+}
+
+pub unsafe fn heap_dealloc(_addr: usize, _size: usize, _align: usize) {}
+
+pub fn pid() -> u32 = 0u32;
+
+pub fn exit(_code: i32) -> NoReturn {
+    builtin.control.runtime_abort()
+}
+
+pub fn yield_now() {}
+
+pub fn sleep_ns(_secs: u64, _nanos: u32) {}
+
+pub fn monotonic_now() -> Tuple<u64, u32> = (0u64, 0u32);
+
+pub fn realtime_now() -> Tuple<u64, u32> = (0u64, 0u32);
+
+pub unsafe fn getcwd(_buf_addr: usize, _cap: usize) -> !IoErr usize {
+    error IoErr.Os(38i64)
+}
+
+pub fn chdir(_path: str) -> !IoErr void {
+    error IoErr.Os(38i64)
+}
+
+pub unsafe fn getenv_into(_name: str, _buf_addr: usize, _cap: usize) -> ?usize = null;
+
+pub unsafe fn getrandom_into(_buf_addr: usize, _len: usize) -> !IoErr void {
+    error IoErr.Os(38i64)
+}

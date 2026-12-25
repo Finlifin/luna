@@ -1,14 +1,13 @@
 {-
-    Unix-facing descriptor operations. The first implementation selects the
-    Linux host adapter; another Unix target must supply its own platform ABI.
-    No operation retries close: a released descriptor may already be reused.
+    Unix-facing descriptor operations (`std.os.unix`), backed by `std.hal`.
+    Never retries `close`: a released descriptor may already be reused.
 -}
 use io.errors.{IoErr, check}
-use std.os.linux;
+use platform.linux;
 
-pub const stdin: i32 = 0;
-pub const stdout: i32 = 1;
-pub const stderr: i32 = 2;
+pub const stdin: i32 = 0i32;
+pub const stdout: i32 = 1i32;
+pub const stderr: i32 = 2i32;
 
 pub fn write(fd: i32, offset: u64) -> !IoErr u64 where text: str {
     while true {
@@ -17,6 +16,7 @@ pub fn write(fd: i32, offset: u64) -> !IoErr u64 where text: str {
             return check(result)!'bitvec.as(u64);
         }
     }
+    0u64
 }
 
 pub fn write_str(fd: i32, text: str, offset: u64) -> !IoErr u64 {
@@ -26,6 +26,7 @@ pub fn write_str(fd: i32, text: str, offset: u64) -> !IoErr u64 {
             return check(result)!'bitvec.as(u64);
         }
     }
+    0u64
 }
 
 pub fn write_byte(fd: i32, byte: u8) -> !IoErr void {
@@ -33,9 +34,7 @@ pub fn write_byte(fd: i32, byte: u8) -> !IoErr void {
         let result = linux.write_byte(fd, byte);
         if result != linux.interrupted {
             let count = check(result)!;
-            if count == 0 {
-                return error IoErr.WriteZero;
-            }
+            return error IoErr.WriteZero while count == 0i64;
             return;
         }
     }
@@ -46,16 +45,15 @@ pub fn read_byte(fd: i32) -> !IoErr ?u8 {
         let result = linux.read_byte(fd);
         if result != linux.interrupted {
             let byte = check(result)!;
-            if byte == 256 {
-                return null;
-            }
+            return null while byte == 256i64;
             return byte'bitvec[0..8].as(u8);
         }
     }
+    null
 }
 
 pub unsafe fn close(fd: i32) -> !IoErr void {
-    let result = check(linux.close(fd))!;
+    let _ = check(linux.close(fd))!;
 }
 
 pub fn getpid() -> i64 {
@@ -69,6 +67,7 @@ pub unsafe fn write_raw(fd: i32, addr: usize, len: u64) -> !IoErr u64 {
             return check(result)!'bitvec.as(u64);
         }
     }
+    0u64
 }
 
 pub unsafe fn read_raw(fd: i32, addr: usize, len: u64) -> !IoErr u64 {
@@ -78,6 +77,7 @@ pub unsafe fn read_raw(fd: i32, addr: usize, len: u64) -> !IoErr u64 {
             return check(result)!'bitvec.as(u64);
         }
     }
+    0u64
 }
 
 pub unsafe fn writev(fd: i32, iov_addr: usize, iovcnt: i32) -> !IoErr usize {
@@ -87,11 +87,11 @@ pub unsafe fn writev(fd: i32, iov_addr: usize, iovcnt: i32) -> !IoErr usize {
             let n = check(result)!'bitvec.as(u64);
             return builtin.compiler.try_u64_to_usize(n) match {
                 v? => v,
-                null => error IoErr.Os(5),
+                null => error IoErr.Os(5i64),
             }
         }
     }
-    0
+    0usize
 }
 
 pub unsafe fn readv(fd: i32, iov_addr: usize, iovcnt: i32) -> !IoErr usize {
@@ -101,9 +101,9 @@ pub unsafe fn readv(fd: i32, iov_addr: usize, iovcnt: i32) -> !IoErr usize {
             let n = check(result)!'bitvec.as(u64);
             return builtin.compiler.try_u64_to_usize(n) match {
                 v? => v,
-                null => error IoErr.Os(5),
+                null => error IoErr.Os(5i64),
             }
         }
     }
-    0
+    0usize
 }

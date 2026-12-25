@@ -3,7 +3,6 @@ use builtin.fmt.{ByteWriter, Debug}
 use builtin.mem.drop as retire_value;
 use mem.allocator.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, RawBlock, deliver_alloc}
 use mem.layout.Layout;
-use runtime.task.AsyncCore;
 use sync.atomics.{AtomicBool, AtomicOrdering, AtomicU64, AtomicUsize}
 use sync.locks.Mutex;
 use sync.marker.{Send, Sync}
@@ -527,22 +526,6 @@ where
             error TryRecvErr.Disconnected => error RecvTimeoutErr.Disconnected,
         }
     }
-
-    pub fn recv_async(*self) -> #[AsyncCore, AsyncRuntimeOps] !RecvErr T {
-        while true {
-            self.try_recv() match {
-                item! => return item,
-                error TryRecvErr.Empty => {
-                    AsyncCore.yield_now()#.await match {
-                        _! => {},
-                        error _ => return error RecvErr.Disconnected,
-                    }
-                },
-                error TryRecvErr.Disconnected => return error RecvErr.Disconnected,
-            }
-        }
-        error RecvErr.Disconnected
-    }
 }
 
 impl Drop for MpscSender<T, .A = A, .allocator = alloc>
@@ -869,22 +852,6 @@ where
         }
         MpmcReceiver<T, .A = A, .allocator = alloc> { shared_addr: addr }
     }
-
-    pub fn recv_async(*self) -> #[AsyncCore, AsyncRuntimeOps] !RecvErr T {
-        while true {
-            self.try_recv() match {
-                item! => return item,
-                error TryRecvErr.Empty => {
-                    AsyncCore.yield_now()#.await match {
-                        _! => {},
-                        error _ => return error RecvErr.Disconnected,
-                    }
-                },
-                error TryRecvErr.Disconnected => return error RecvErr.Disconnected,
-            }
-        }
-        error RecvErr.Disconnected
-    }
 }
 
 impl Drop for MpmcSender<T, .A = A, .allocator = alloc>
@@ -1121,22 +1088,6 @@ where
             self.try_recv() match {
                 v! => return v,
                 error TryRecvErr.Empty => {},
-                error TryRecvErr.Disconnected => return error RecvErr.Disconnected,
-            }
-        }
-        error RecvErr.Disconnected
-    }
-
-    pub fn recv_async(self) -> #[AsyncCore, AsyncRuntimeOps] !RecvErr T {
-        while true {
-            self.try_recv() match {
-                v! => return v,
-                error TryRecvErr.Empty => {
-                    AsyncCore.yield_now()#.await match {
-                        _! => {},
-                        error _ => return error RecvErr.Disconnected,
-                    }
-                },
                 error TryRecvErr.Disconnected => return error RecvErr.Disconnected,
             }
         }
@@ -1443,22 +1394,6 @@ where
             self.try_recv() match {
                 v! => return v,
                 error TryRecvErr.Empty => {},
-                error TryRecvErr.Disconnected => return error RecvErr.Disconnected,
-            }
-        }
-        error RecvErr.Disconnected
-    }
-
-    pub fn recv_async(*self) -> #[AsyncCore, AsyncRuntimeOps] !RecvErr T {
-        while true {
-            self.try_recv() match {
-                v! => return v,
-                error TryRecvErr.Empty => {
-                    AsyncCore.yield_now()#.await match {
-                        _! => {},
-                        error _ => return error RecvErr.Disconnected,
-                    }
-                },
                 error TryRecvErr.Disconnected => return error RecvErr.Disconnected,
             }
         }

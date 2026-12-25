@@ -1,0 +1,677 @@
+{-
+    Bit-packed OS flag descriptors (`std.hal.flags`).
+
+    Models file-open modes, memory protections, memory-mapping flags, poll/epoll
+    readiness masks, and socket creation/message flags as compact 1-byte
+    `^attrs.packed.bit` structures. Translation helpers combine target OS
+    bitmasks strictly with bitwise OR (`builtin.math.bit_or`), eliminating
+    arithmetic `+` flag-combination bugs when overlapping bits are present.
+-}
+use builtin.fmt.{ByteWriter, Debug}
+use sync.marker.{Send, Sync}
+
+pure fn or_i16(a: i16, b: i16) -> i16 = builtin.math.bit_or(a, b);
+
+pure fn or_i32(a: i32, b: i32) -> i32 = builtin.math.bit_or(a, b);
+
+pure fn or_u16(a: u16, b: u16) -> u16 = builtin.math.bit_or(a, b);
+
+pure fn or_u32(a: u32, b: u32) -> u32 = builtin.math.bit_or(a, b);
+
+pure fn has_i16(bits: i16, mask: i16) -> bool = builtin.math.bit_and(bits, mask) != 0i16;
+
+pure fn has_i32(bits: i32, mask: i32) -> bool = builtin.math.bit_and(bits, mask) != 0i32;
+
+pure fn has_u32(bits: u32, mask: u32) -> bool = builtin.math.bit_and(bits, mask) != 0u32;
+
+-- ── File Open Flags ──────────────────────────────────────────────────────────
+^attrs.packed.bit
+pub struct OpenFlags {
+    pub read: bool,
+    pub write: bool,
+    pub create: bool,
+    pub exclusive: bool,
+    pub truncate: bool,
+    pub append: bool,
+    pub nonblock: bool,
+    pub cloexec: bool,
+}
+
+derive Clone, Copy, Eq for OpenFlags;
+
+unsafe impl Send for OpenFlags {}
+
+unsafe impl Sync for OpenFlags {}
+
+impl OpenFlags {
+    pub pure fn empty() -> Self {
+        OpenFlags { read: false, write: false, create: false, exclusive: false, truncate: false, append: false, nonblock: false, cloexec: false }
+    }
+
+    pub pure fn read_only() -> Self {
+        OpenFlags { read: true, write: false, create: false, exclusive: false, truncate: false, append: false, nonblock: false, cloexec: true }
+    }
+
+    pub pure fn write_only() -> Self {
+        OpenFlags { read: false, write: true, create: false, exclusive: false, truncate: false, append: false, nonblock: false, cloexec: true }
+    }
+
+    pub pure fn read_write() -> Self {
+        OpenFlags { read: true, write: true, create: false, exclusive: false, truncate: false, append: false, nonblock: false, cloexec: true }
+    }
+
+    pub pure fn create_truncate() -> Self {
+        OpenFlags { read: false, write: true, create: true, exclusive: false, truncate: true, append: false, nonblock: false, cloexec: true }
+    }
+
+    pub pure fn from_options(read_flag: bool, write_flag: bool, create_flag: bool, truncate_flag: bool, append_flag: bool) -> Self {
+        OpenFlags {
+            read: read_flag,
+            write: write_flag,
+            create: create_flag,
+            exclusive: false,
+            truncate: truncate_flag,
+            append: append_flag,
+            nonblock: false,
+            cloexec: true,
+        }
+    }
+
+    pub pure fn with_cloexec(self, enabled: bool) -> Self {
+        OpenFlags {
+            read: self.read,
+            write: self.write,
+            create: self.create,
+            exclusive: self.exclusive,
+            truncate: self.truncate,
+            append: self.append,
+            nonblock: self.nonblock,
+            cloexec: enabled,
+        }
+    }
+
+    pub pure fn with_nonblock(self, enabled: bool) -> Self {
+        OpenFlags {
+            read: self.read,
+            write: self.write,
+            create: self.create,
+            exclusive: self.exclusive,
+            truncate: self.truncate,
+            append: self.append,
+            nonblock: enabled,
+            cloexec: self.cloexec,
+        }
+    }
+
+    pub pure fn with_exclusive(self, enabled: bool) -> Self {
+        OpenFlags {
+            read: self.read,
+            write: self.write,
+            create: self.create,
+            exclusive: enabled,
+            truncate: self.truncate,
+            append: self.append,
+            nonblock: self.nonblock,
+            cloexec: self.cloexec,
+        }
+    }
+
+    pub pure fn combine(self, other: Self) -> Self {
+        OpenFlags {
+            read: self.read or other.read,
+            write: self.write or other.write,
+            create: self.create or other.create,
+            exclusive: self.exclusive or other.exclusive,
+            truncate: self.truncate or other.truncate,
+            append: self.append or other.append,
+            nonblock: self.nonblock or other.nonblock,
+            cloexec: self.cloexec or other.cloexec,
+        }
+    }
+
+    {- Translates to Linux `O_*` bitmask (`O_RDONLY`/`O_WRONLY`/`O_RDWR` | flags). -}
+    pub pure fn to_linux_bits(self) -> i32 {
+        let effective_write = self.write or self.append;
+        var mask: i32 = when {
+            self.read and effective_write => 2i32,
+            effective_write => 1i32,
+            else => 0i32,
+        }
+        if self.create {
+            mask = or_i32(mask, 64i32);
+        }
+        if self.exclusive {
+            mask = or_i32(mask, 128i32);
+        }
+        if self.truncate {
+            mask = or_i32(mask, 512i32);
+        }
+        if self.append {
+            mask = or_i32(mask, 1024i32);
+        }
+        if self.nonblock {
+            mask = or_i32(mask, 2048i32);
+        }
+        if self.cloexec {
+            mask = or_i32(mask, 524288i32);
+        }
+        mask
+    }
+
+    pub pure fn from_linux_bits(bits: i32) -> Self {
+        let acc = builtin.math.bit_and(bits, 3i32);
+        OpenFlags {
+            read: acc == 0i32 or acc == 2i32,
+            write: acc == 1i32 or acc == 2i32,
+            create: has_i32(bits, 64i32),
+            exclusive: has_i32(bits, 128i32),
+            truncate: has_i32(bits, 512i32),
+            append: has_i32(bits, 1024i32),
+            nonblock: has_i32(bits, 2048i32),
+            cloexec: has_i32(bits, 524288i32),
+        }
+    }
+
+    {- Translates to target POSIX `O_*` bitmask across macOS, BSD, and Linux. -}
+    pub pure fn to_posix_bits(self) -> i32 {
+        let effective_write = self.write or self.append;
+        var mask: i32 = when {
+            self.read and effective_write => 2i32,
+            effective_write => 1i32,
+            else => 0i32,
+        }
+        let o_creat: i32 = if build.target.is_linux() { 64i32 } else { 512i32 }
+        let o_excl: i32 = if build.target.is_linux() { 128i32 } else { 2048i32 }
+        let o_trunc: i32 = if build.target.is_linux() { 512i32 } else { 1024i32 }
+        let o_append: i32 = if build.target.is_linux() { 1024i32 } else { 8i32 }
+        let o_nonblock: i32 = if build.target.is_linux() { 2048i32 } else { 4i32 }
+        let o_cloexec: i32 = if build.target.is_linux() {
+            524288i32
+        } else if build.target.is_macos() {
+            16777216i32
+        } else if build.target.is_os(.openbsd) {
+            65536i32
+        } else if build.target.is_os(.netbsd) {
+            4194304i32
+        } else {
+            1048576i32
+        }
+        if self.create {
+            mask = or_i32(mask, o_creat);
+        }
+        if self.exclusive {
+            mask = or_i32(mask, o_excl);
+        }
+        if self.truncate {
+            mask = or_i32(mask, o_trunc);
+        }
+        if self.append {
+            mask = or_i32(mask, o_append);
+        }
+        if self.nonblock {
+            mask = or_i32(mask, o_nonblock);
+        }
+        if self.cloexec {
+            mask = or_i32(mask, o_cloexec);
+        }
+        mask
+    }
+
+    {- Translates to WASI `oflags` (`CREAT = 1`, `EXCL = 4`, `TRUNC = 8`). -}
+    pub pure fn to_wasi_oflags(self) -> u16 {
+        var mask: u16 = 0u16;
+        if self.create {
+            mask = or_u16(mask, 1u16);
+        }
+        if self.exclusive {
+            mask = or_u16(mask, 4u16);
+        }
+        if self.truncate {
+            mask = or_u16(mask, 8u16);
+        }
+        mask
+    }
+
+    {- Translates to WASI `fdflags` (`APPEND = 1`, `NONBLOCK = 4`). -}
+    pub pure fn to_wasi_fdflags(self) -> u16 {
+        var mask: u16 = 0u16;
+        if self.append {
+            mask = or_u16(mask, 1u16);
+        }
+        if self.nonblock {
+            mask = or_u16(mask, 4u16);
+        }
+        mask
+    }
+}
+
+impl Debug for OpenFlags {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        let v = self.*;
+        output.write_str("OpenFlags(")!;
+        v.to_linux_bits().write_debug(output)!;
+        output.write_byte(41u8)
+    }
+}
+
+-- ── Memory Protection Flags ──────────────────────────────────────────────────
+^attrs.packed.bit
+pub struct MemProt {
+    pub read: bool,
+    pub write: bool,
+    pub exec: bool,
+    reserved: BitVec<5>,
+}
+
+derive Clone, Copy, Eq for MemProt;
+
+unsafe impl Send for MemProt {}
+
+unsafe impl Sync for MemProt {}
+
+impl MemProt {
+    pub const NONE: MemProt = MemProt { read: false, write: false, exec: false, reserved: 0u8'bitvec[0..5] }
+    pub const READ: MemProt = MemProt { read: true, write: false, exec: false, reserved: 0u8'bitvec[0..5] }
+    pub const READ_WRITE: MemProt = MemProt { read: true, write: true, exec: false, reserved: 0u8'bitvec[0..5] }
+    pub const READ_EXEC: MemProt = MemProt { read: true, write: false, exec: true, reserved: 0u8'bitvec[0..5] }
+    pub const READ_WRITE_EXEC: MemProt = MemProt { read: true, write: true, exec: true, reserved: 0u8'bitvec[0..5] }
+
+    pub pure fn new(read_prot: bool, write_prot: bool, exec_prot: bool) -> Self {
+        MemProt { read: read_prot, write: write_prot, exec: exec_prot, reserved: 0u8'bitvec[0..5] }
+    }
+
+    pub pure fn combine(self, other: Self) -> Self {
+        MemProt.new(self.read or other.read, self.write or other.write, self.exec or other.exec)
+    }
+
+    pub pure fn to_linux_bits(self) -> i32 {
+        var mask: i32 = 0i32;
+        if self.read {
+            mask = or_i32(mask, 1i32);
+        }
+        if self.write {
+            mask = or_i32(mask, 2i32);
+        }
+        if self.exec {
+            mask = or_i32(mask, 4i32);
+        }
+        mask
+    }
+
+    pub pure fn to_posix_bits(self) -> i32 = self.to_linux_bits();
+}
+
+impl Debug for MemProt {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        let v = self.*;
+        output.write_str("MemProt(")!;
+        v.to_linux_bits().write_debug(output)!;
+        output.write_byte(41u8)
+    }
+}
+
+-- ── Memory Mapping (`mmap`) Flags ────────────────────────────────────────────
+^attrs.packed.bit
+pub struct MmapFlags {
+    pub is_shared: bool,
+    pub is_private: bool,
+    pub fixed: bool,
+    pub anonymous: bool,
+    pub populate: bool,
+    pub hugetlb: bool,
+    reserved: BitVec<2>,
+}
+
+derive Clone, Copy, Eq for MmapFlags;
+
+unsafe impl Send for MmapFlags {}
+
+unsafe impl Sync for MmapFlags {}
+
+impl MmapFlags {
+    pub const PRIVATE_ANON: MmapFlags = MmapFlags {
+        is_shared: false,
+        is_private: true,
+        fixed: false,
+        anonymous: true,
+        populate: false,
+        hugetlb: false,
+        reserved: 0u8'bitvec[0..2],
+    }
+
+    pub const SHARED: MmapFlags = MmapFlags {
+        is_shared: true,
+        is_private: false,
+        fixed: false,
+        anonymous: false,
+        populate: false,
+        hugetlb: false,
+        reserved: 0u8'bitvec[0..2],
+    }
+
+    pub const PRIVATE: MmapFlags = MmapFlags {
+        is_shared: false,
+        is_private: true,
+        fixed: false,
+        anonymous: false,
+        populate: false,
+        hugetlb: false,
+        reserved: 0u8'bitvec[0..2],
+    }
+
+    pub pure fn combine(self, other: Self) -> Self {
+        MmapFlags {
+            is_shared: self.is_shared or other.is_shared,
+            is_private: self.is_private or other.is_private,
+            fixed: self.fixed or other.fixed,
+            anonymous: self.anonymous or other.anonymous,
+            populate: self.populate or other.populate,
+            hugetlb: self.hugetlb or other.hugetlb,
+            reserved: 0u8'bitvec[0..2],
+        }
+    }
+
+    pub pure fn to_linux_bits(self) -> i32 {
+        var mask: i32 = 0i32;
+        if self.is_shared {
+            mask = or_i32(mask, 1i32);
+        }
+        if self.is_private {
+            mask = or_i32(mask, 2i32);
+        }
+        if self.fixed {
+            mask = or_i32(mask, 16i32);
+        }
+        if self.anonymous {
+            mask = or_i32(mask, 32i32);
+        }
+        if self.populate {
+            mask = or_i32(mask, 32768i32);
+        }
+        if self.hugetlb {
+            mask = or_i32(mask, 262144i32);
+        }
+        mask
+    }
+
+    pub pure fn to_posix_bits(self) -> i32 {
+        var mask: i32 = 0i32;
+        let map_anon: i32 = if build.target.is_linux() { 32i32 } else { 4096i32 }
+        if self.is_shared {
+            mask = or_i32(mask, 1i32);
+        }
+        if self.is_private {
+            mask = or_i32(mask, 2i32);
+        }
+        if self.fixed {
+            mask = or_i32(mask, 16i32);
+        }
+        if self.anonymous {
+            mask = or_i32(mask, map_anon);
+        }
+        mask
+    }
+}
+
+impl Debug for MmapFlags {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        let v = self.*;
+        output.write_str("MmapFlags(")!;
+        v.to_linux_bits().write_debug(output)!;
+        output.write_byte(41u8)
+    }
+}
+
+-- ── `poll` Readiness Events ──────────────────────────────────────────────────
+^attrs.packed.bit
+pub struct PollEvents {
+    pub readable: bool,
+    pub priority: bool,
+    pub writable: bool,
+    pub err: bool,
+    pub hup: bool,
+    pub nval: bool,
+    pub rdhup: bool,
+    reserved: BitVec<1>,
+}
+
+derive Clone, Copy, Eq for PollEvents;
+
+unsafe impl Send for PollEvents {}
+
+unsafe impl Sync for PollEvents {}
+
+impl PollEvents {
+    pub pure fn empty() -> Self {
+        PollEvents {
+            readable: false,
+            priority: false,
+            writable: false,
+            err: false,
+            hup: false,
+            nval: false,
+            rdhup: false,
+            reserved: 0u8'bitvec[0..1],
+        }
+    }
+
+    pub pure fn read_interest() -> Self {
+        PollEvents { readable: true, priority: false, writable: false, err: false, hup: false, nval: false, rdhup: false, reserved: 0u8'bitvec[0..1] }
+    }
+
+    pub pure fn write_interest() -> Self {
+        PollEvents { readable: false, priority: false, writable: true, err: false, hup: false, nval: false, rdhup: false, reserved: 0u8'bitvec[0..1] }
+    }
+
+    pub pure fn to_poll_bits(self) -> i16 {
+        var mask: i16 = 0i16;
+        if self.readable {
+            mask = or_i16(mask, 1i16);
+        }
+        if self.priority {
+            mask = or_i16(mask, 2i16);
+        }
+        if self.writable {
+            mask = or_i16(mask, 4i16);
+        }
+        if self.err {
+            mask = or_i16(mask, 8i16);
+        }
+        if self.hup {
+            mask = or_i16(mask, 16i16);
+        }
+        if self.nval {
+            mask = or_i16(mask, 32i16);
+        }
+        if self.rdhup {
+            mask = or_i16(mask, 8192i16);
+        }
+        mask
+    }
+
+    pub pure fn from_poll_bits(bits: i16) -> Self {
+        PollEvents {
+            readable: has_i16(bits, 1i16),
+            priority: has_i16(bits, 2i16),
+            writable: has_i16(bits, 4i16),
+            err: has_i16(bits, 8i16),
+            hup: has_i16(bits, 16i16),
+            nval: has_i16(bits, 32i16),
+            rdhup: has_i16(bits, 8192i16),
+            reserved: 0u8'bitvec[0..1],
+        }
+    }
+}
+
+impl Debug for PollEvents {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        let v = self.*;
+        output.write_str("PollEvents(")!;
+        v.to_poll_bits().write_debug(output)!;
+        output.write_byte(41u8)
+    }
+}
+
+-- ── Linux `epoll` Readiness & Trigger Events ─────────────────────────────────
+^attrs.packed.bit
+pub struct EpollEvents {
+    pub readable: bool,
+    pub writable: bool,
+    pub err: bool,
+    pub hup: bool,
+    pub rdhup: bool,
+    pub exclusive: bool,
+    pub oneshot: bool,
+    pub edge_triggered: bool,
+}
+
+derive Clone, Copy, Eq for EpollEvents;
+
+unsafe impl Send for EpollEvents {}
+
+unsafe impl Sync for EpollEvents {}
+
+impl EpollEvents {
+    pub pure fn empty() -> Self {
+        EpollEvents {
+            readable: false,
+            writable: false,
+            err: false,
+            hup: false,
+            rdhup: false,
+            exclusive: false,
+            oneshot: false,
+            edge_triggered: false,
+        }
+    }
+
+    pub pure fn to_linux_bits(self) -> u32 {
+        var mask: u32 = 0u32;
+        if self.readable {
+            mask = or_u32(mask, 1u32);
+        }
+        if self.writable {
+            mask = or_u32(mask, 4u32);
+        }
+        if self.err {
+            mask = or_u32(mask, 8u32);
+        }
+        if self.hup {
+            mask = or_u32(mask, 16u32);
+        }
+        if self.rdhup {
+            mask = or_u32(mask, 8192u32);
+        }
+        if self.exclusive {
+            mask = or_u32(mask, 268435456u32);
+        }
+        if self.oneshot {
+            mask = or_u32(mask, 1073741824u32);
+        }
+        if self.edge_triggered {
+            mask = or_u32(mask, 2147483648u32);
+        }
+        mask
+    }
+
+    pub pure fn from_linux_bits(bits: u32) -> Self {
+        EpollEvents {
+            readable: has_u32(bits, 1u32),
+            writable: has_u32(bits, 4u32),
+            err: has_u32(bits, 8u32),
+            hup: has_u32(bits, 16u32),
+            rdhup: has_u32(bits, 8192u32),
+            exclusive: has_u32(bits, 268435456u32),
+            oneshot: has_u32(bits, 1073741824u32),
+            edge_triggered: has_u32(bits, 2147483648u32),
+        }
+    }
+}
+
+impl Debug for EpollEvents {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        let v = self.*;
+        output.write_str("EpollEvents(")!;
+        v.to_linux_bits().write_debug(output)!;
+        output.write_byte(41u8)
+    }
+}
+
+-- ── Socket Creation & Message Flags ──────────────────────────────────────────
+^attrs.packed.bit
+pub struct SocketFlags {
+    pub cloexec: bool,
+    pub nonblock: bool,
+    pub msg_peek: bool,
+    pub msg_nosignal: bool,
+    pub msg_dontwait: bool,
+    reserved: BitVec<3>,
+}
+
+derive Clone, Copy, Eq for SocketFlags;
+
+unsafe impl Send for SocketFlags {}
+
+unsafe impl Sync for SocketFlags {}
+
+impl SocketFlags {
+    pub const CLOEXEC: SocketFlags = SocketFlags {
+        cloexec: true,
+        nonblock: false,
+        msg_peek: false,
+        msg_nosignal: false,
+        msg_dontwait: false,
+        reserved: 0u8'bitvec[0..3],
+    }
+
+    pub const CLOEXEC_NONBLOCK: SocketFlags = SocketFlags {
+        cloexec: true,
+        nonblock: true,
+        msg_peek: false,
+        msg_nosignal: false,
+        msg_dontwait: false,
+        reserved: 0u8'bitvec[0..3],
+    }
+
+    pub pure fn empty() -> Self {
+        SocketFlags { cloexec: false, nonblock: false, msg_peek: false, msg_nosignal: false, msg_dontwait: false, reserved: 0u8'bitvec[0..3] }
+    }
+
+    pub pure fn to_linux_sock_type(self, base_type: i32) -> i32 {
+        var mask = base_type;
+        if self.nonblock {
+            mask = or_i32(mask, 2048i32);
+        }
+        if self.cloexec {
+            mask = or_i32(mask, 524288i32);
+        }
+        mask
+    }
+
+    pub pure fn to_linux_accept4_bits(self) -> i32 {
+        self.to_linux_sock_type(0i32)
+    }
+
+    pub pure fn to_linux_msg_bits(self) -> i32 {
+        var mask: i32 = 0i32;
+        if self.msg_peek {
+            mask = or_i32(mask, 2i32);
+        }
+        if self.msg_dontwait {
+            mask = or_i32(mask, 64i32);
+        }
+        if self.msg_nosignal {
+            mask = or_i32(mask, 16384i32);
+        }
+        mask
+    }
+}
+
+impl Debug for SocketFlags {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        let v = self.*;
+        output.write_str("SocketFlags(")!;
+        v.to_linux_sock_type(0i32).write_debug(output)!;
+        output.write_byte(41u8)
+    }
+}

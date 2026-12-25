@@ -1,12 +1,11 @@
+pub use std.panic.hook.{panic, set_hook, set_panic_hook, take_hook}
+pub use std.panic.info.{CallerLocation, PanicInfo, PanicStrategy}
 use builtin.fmt.{ByteWriter, Debug, Display}
 use builtin.mem.MaybeUninit;
 use collections.vec.Vec;
-use fmt.arguments;
-use fmt.parse.Parse;
 use io.errors.IoErr;
 use mem.allocator.{AllocErr, Allocator, DefaultAllocator, RawBlock}
 use mem.layout.Layout;
-use runtime.task.TaskErr;
 use std.os.linux;
 use string.string.String;
 use sync.atomics.{AtomicBool, AtomicOrdering, AtomicU32, AtomicU64, AtomicUsize, fence, static_atomic_u32, static_atomic_u64}
@@ -61,6 +60,25 @@ mod pthread_c {
     create real OS threads via `pthread_create`/`pthread_join`/`pthread_detach`,
     and `available_parallelism` queries Linux `sched_getaffinity`.
 -}
+pub enum ThreadJoinErr {
+    Panicked,
+}
+
+derive Clone, Copy, Eq, Debug for ThreadJoinErr;
+
+impl Display for ThreadJoinErr {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
+        let _ = format;
+        self.* match {
+            .Panicked => output.write_str("thread panicked before joining"),
+        }
+    }
+}
+
+unsafe impl Send for ThreadJoinErr {}
+
+unsafe impl Sync for ThreadJoinErr {}
+
 pub newtype ThreadId = u64;
 
 impl ThreadId {
@@ -292,7 +310,7 @@ struct ThreadPacketHeader {
 struct ThreadPacket where T: Type {
     header: ThreadPacketHeader,
     outcome_present: AtomicBool,
-    outcome: MaybeUninit<!TaskErr T>,
+    outcome: MaybeUninit<!ThreadJoinErr T>,
 }
 
 struct ThreadStartHeader {
@@ -383,7 +401,7 @@ where
     }
 
     let value = body();
-    let outcome_ok: !TaskErr T = value;
+    let outcome_ok: !ThreadJoinErr T = value;
     let pkt = unsafe { builtin.mem.raw_ptr(ThreadPacket<T>, pkt_addr) }
     unsafe {
         let _ = pkt.outcome.write(outcome_ok);
@@ -428,7 +446,7 @@ where
     }
 
     let value = body(arg);
-    let outcome_ok: !TaskErr T = value;
+    let outcome_ok: !ThreadJoinErr T = value;
     let pkt = unsafe { builtin.mem.raw_ptr(ThreadPacket<T>, pkt_addr) }
     unsafe {
         let _ = pkt.outcome.write(outcome_ok);
@@ -545,17 +563,17 @@ where
         pkt.header.finished.load(AtomicOrdering.acquire)
     }
 
-    pub fn join(self) -> !TaskErr T {
+    pub fn join(self) -> !ThreadJoinErr T {
         let addr = self.state_addr;
         if addr == 0 {
-            return error TaskErr.Panicked;
+            return error ThreadJoinErr.Panicked;
         }
         let pkt = unsafe { builtin.mem.raw_ptr(ThreadPacket<T>, addr) }
         join_packet_handle_once(pkt.header);
         if pkt.outcome_present.swap(false, AtomicOrdering.acq_rel) {
             unsafe { pkt.outcome.assume_init_read() }
         } else {
-            let err: !TaskErr T = error TaskErr.Panicked;
+            let err: !ThreadJoinErr T = error ThreadJoinErr.Panicked;
             err
         }
     }
@@ -624,17 +642,17 @@ where
         pkt.header.finished.load(AtomicOrdering.acquire)
     }
 
-    pub fn join(self) -> !TaskErr T {
+    pub fn join(self) -> !ThreadJoinErr T {
         let addr = self.state_addr;
         if addr == 0 {
-            return error TaskErr.Panicked;
+            return error ThreadJoinErr.Panicked;
         }
         let pkt = unsafe { builtin.mem.raw_ptr(ThreadPacket<T>, addr) }
         join_packet_handle_once(pkt.header);
         if pkt.outcome_present.swap(false, AtomicOrdering.acq_rel) {
             unsafe { pkt.outcome.assume_init_read() }
         } else {
-            let err: !TaskErr T = error TaskErr.Panicked;
+            let err: !ThreadJoinErr T = error ThreadJoinErr.Panicked;
             err
         }
     }
@@ -780,7 +798,7 @@ where
                     alloc_addr: alloc_addr,
                 },
                 outcome_present: AtomicBool.new(false),
-                outcome: unsafe { MaybeUninit<!TaskErr T>.uninit() },
+                outcome: unsafe { MaybeUninit<!ThreadJoinErr T>.uninit() },
             }
             unsafe {
                 builtin.mem.raw_write(pkt_addr, pkt);
@@ -819,7 +837,7 @@ where
         } else {
             let _ = stack_sz;
             let value = body(arg);
-            let outcome_ok: !TaskErr T = value;
+            let outcome_ok: !ThreadJoinErr T = value;
             let pkt = ThreadPacket<T> {
                 header: ThreadPacketHeader {
                     thread_info: Thread { raw_id: tid, raw_thread_handle: 0, park_node_addr: 0 },
@@ -833,7 +851,7 @@ where
                     alloc_addr: alloc_addr,
                 },
                 outcome_present: AtomicBool.new(true),
-                outcome: MaybeUninit<!TaskErr T>.new(outcome_ok),
+                outcome: MaybeUninit<!ThreadJoinErr T>.new(outcome_ok),
             }
             unsafe {
                 builtin.mem.raw_write(pkt_addr, pkt);
@@ -894,7 +912,7 @@ where
                     alloc_addr: alloc_addr,
                 },
                 outcome_present: AtomicBool.new(false),
-                outcome: unsafe { MaybeUninit<!TaskErr T>.uninit() },
+                outcome: unsafe { MaybeUninit<!ThreadJoinErr T>.uninit() },
             }
             unsafe {
                 builtin.mem.raw_write(pkt_addr, pkt);
@@ -932,7 +950,7 @@ where
         } else {
             let _ = stack_sz;
             let value = body();
-            let outcome_ok: !TaskErr T = value;
+            let outcome_ok: !ThreadJoinErr T = value;
             let pkt = ThreadPacket<T> {
                 header: ThreadPacketHeader {
                     thread_info: Thread { raw_id: tid, raw_thread_handle: 0, park_node_addr: 0 },
@@ -946,7 +964,7 @@ where
                     alloc_addr: alloc_addr,
                 },
                 outcome_present: AtomicBool.new(true),
-                outcome: MaybeUninit<!TaskErr T>.new(outcome_ok),
+                outcome: MaybeUninit<!ThreadJoinErr T>.new(outcome_ok),
             }
             unsafe {
                 builtin.mem.raw_write(pkt_addr, pkt);
@@ -1052,7 +1070,7 @@ where
                     alloc_addr: alloc_addr,
                 },
                 outcome_present: AtomicBool.new(false),
-                outcome: unsafe { MaybeUninit<!TaskErr T>.uninit() },
+                outcome: unsafe { MaybeUninit<!ThreadJoinErr T>.uninit() },
             }
             let _ = self.active_threads.fetch_add(1, AtomicOrdering.acq_rel);
             let active_addr = unsafe { builtin.mem.ptr_addr(self.active_threads) }
@@ -1092,7 +1110,7 @@ where
             ScopedJoinHandle<T, .A = A, .allocator = alloc> { raw_handle: raw_h, state_addr: pkt_addr }
         } else {
             let value = body(arg);
-            let outcome_ok: !TaskErr T = value;
+            let outcome_ok: !ThreadJoinErr T = value;
             let pkt = ThreadPacket<T> {
                 header: ThreadPacketHeader {
                     thread_info: Thread { raw_id: tid, raw_thread_handle: 0, park_node_addr: 0 },
@@ -1106,7 +1124,7 @@ where
                     alloc_addr: alloc_addr,
                 },
                 outcome_present: AtomicBool.new(true),
-                outcome: MaybeUninit<!TaskErr T>.new(outcome_ok),
+                outcome: MaybeUninit<!ThreadJoinErr T>.new(outcome_ok),
             }
             unsafe {
                 builtin.mem.raw_write(pkt_addr, pkt);
@@ -1182,7 +1200,7 @@ where
                     alloc_addr: alloc_addr,
                 },
                 outcome_present: AtomicBool.new(false),
-                outcome: unsafe { MaybeUninit<!TaskErr T>.uninit() },
+                outcome: unsafe { MaybeUninit<!ThreadJoinErr T>.uninit() },
             }
             let _ = self.active_threads.fetch_add(1, AtomicOrdering.acq_rel);
             let active_addr = unsafe { builtin.mem.ptr_addr(self.active_threads) }
@@ -1221,7 +1239,7 @@ where
             ScopedJoinHandle<T, .A = A, .allocator = alloc> { raw_handle: raw_h, state_addr: pkt_addr }
         } else {
             let value = body();
-            let outcome_ok: !TaskErr T = value;
+            let outcome_ok: !ThreadJoinErr T = value;
             let pkt = ThreadPacket<T> {
                 header: ThreadPacketHeader {
                     thread_info: Thread { raw_id: tid, raw_thread_handle: 0, park_node_addr: 0 },
@@ -1235,7 +1253,7 @@ where
                     alloc_addr: alloc_addr,
                 },
                 outcome_present: AtomicBool.new(true),
-                outcome: MaybeUninit<!TaskErr T>.new(outcome_ok),
+                outcome: MaybeUninit<!ThreadJoinErr T>.new(outcome_ok),
             }
             unsafe {
                 builtin.mem.raw_write(pkt_addr, pkt);
@@ -1441,265 +1459,5 @@ pub fn available_parallelism() -> !IoErr usize {
         if count == 0usize { 1usize } else { count }
     } else {
         error IoErr.Os(38)
-    }
-}
-
--- ── Thread Panic & Assertion Facilities ──────────────────────────────────────
-
-{-
-    Source call-site location metadata for panic reporting.
-    `std.thread.panic` populates `.location` automatically from
-    `ImplicitPassing` (`__file__`, `__line__`) while permitting explicit override.
--}
-pub typealias Location = CallerLocation;
-
-pub struct CallerLocation {
-    raw_file: str,
-    raw_line: u32,
-    raw_column: u32,
-}
-
-impl AsCell for CallerLocation {
-    spec fn as_cell(self) -> MemoryView {
-        self.raw_file
-    }
-}
-
-pub spec fn opt_caller_location_view(loc: ?CallerLocation) -> MemoryView {
-    loc match {
-        l? => l,
-        null => empty_view(),
-    }
-}
-
-impl CallerLocation {
-    pub pure fn new(file: str, line: u32, column: u32) -> &file Self {
-        CallerLocation { raw_file: file, raw_line: line, raw_column: column }
-    }
-
-    pub pure fn file(self) -> &self str {
-        self.raw_file
-    }
-
-    pub pure fn line(self) -> u32 {
-        self.raw_line
-    }
-
-    pub pure fn column(self) -> u32 {
-        self.raw_column
-    }
-}
-
-derive Clone, Copy, Eq for CallerLocation;
-
-impl Debug for CallerLocation {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str(self.raw_file.*)!;
-        output.write_byte(58)!;
-        self.raw_line.fmt(output)!;
-        output.write_byte(58)!;
-        self.raw_column.fmt(output)
-    }
-}
-
-pub enum PanicStrategy {
-    unwind,
-    abort,
-}
-
-derive Clone, Copy, Eq, Debug for PanicStrategy;
-
-pub struct PanicInfo {
-    raw_message: str,
-    raw_location: ?CallerLocation,
-    raw_is_unwind: bool,
-}
-
-impl AsCell for PanicInfo {
-    spec fn as_cell(self) -> MemoryView {
-        union_view(self.raw_message, opt_caller_location_view(self.raw_location))
-    }
-}
-
-impl PanicInfo {
-    pub pure fn new(message: str, location: ?CallerLocation, is_unwind: bool) -> &(message, location) Self {
-        PanicInfo { raw_message: message, raw_location: location, raw_is_unwind: is_unwind }
-    }
-
-    pub pure fn message(self) -> &self str {
-        self.raw_message
-    }
-
-    pub pure fn location(self) -> &self ?CallerLocation {
-        self.raw_location
-    }
-
-    pub pure fn is_unwind(self) -> bool {
-        self.raw_is_unwind
-    }
-}
-
-derive Clone, Copy for PanicInfo;
-
-impl Debug for PanicInfo {
-    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
-        output.write_str("PanicInfo { message: ")!;
-        self.raw_message.write_debug(output)!;
-        output.write_str(", location: ")!;
-        self.raw_location.* match {
-            loc? => loc.write_debug(output)!,
-            null => output.write_str("null")!,
-        }
-        output.write_str(", is_unwind: ")!;
-        self.raw_is_unwind.fmt(output)!;
-        output.write_str(" }")
-    }
-}
-
-{-
-    Panic hook slot.
-    `panic` formats and prints the diagnostic via `eprintln`, runs any
-    registered panic hook, and then unwinds via `builtin.control.runtime_panic`.
--}
--- PanicInfo is stack-local to each invocation. Keep the argument
--- lifetime guarantee in the slot, including across take and restore.
-pub typealias PanicHook = refines { nonescaping_args(itself) } (fn(*PanicInfo));
-
-static var panic_hook_slot: ?PanicHook = null;
-
-pub fn set_panic_hook(hook: fn(*PanicInfo)) -> void
-where requires nonescaping_args(hook)
-{
-    let checked: PanicHook = hook;
-    let wrapped: ?PanicHook = checked;
-    unsafe {
-        builtin.mem.raw_write(builtin.mem.ptr_addr(panic_hook_slot.ref), wrapped);
-    }
-}
-
-pub fn set_hook(hook: fn(*PanicInfo)) -> void
-where requires nonescaping_args(hook)
-{
-    set_panic_hook(hook);
-}
-
-pub fn take_hook() -> ?PanicHook {
-    let current = unsafe { builtin.mem.raw_read(?PanicHook, builtin.mem.ptr_addr(panic_hook_slot.ref)) }
-    let cleared: ?PanicHook = null;
-    unsafe {
-        builtin.mem.raw_write(builtin.mem.ptr_addr(panic_hook_slot.ref), cleared);
-    }
-    current
-}
-
-pub fn panic_with_location(location: CallerLocation, comptime format: str, ...args: defer Parse(format)) -> NoReturn {
-    let info = PanicInfo { raw_message: format, raw_location: location, raw_is_unwind: true }
-    let _ = arguments.eprintln_tuple(format, args);
-    let current = unsafe { builtin.mem.raw_read(?PanicHook, builtin.mem.ptr_addr(panic_hook_slot.ref)) }
-    let copy_for_restore = unsafe { builtin.mem.raw_read(?PanicHook, builtin.mem.ptr_addr(panic_hook_slot.ref)) }
-    unsafe {
-        builtin.mem.raw_write(builtin.mem.ptr_addr(panic_hook_slot.ref), copy_for_restore);
-    }
-    current match {
-        hook? => hook(info.ref),
-        null => {},
-    }
-    builtin.control.runtime_panic(format)
-}
-
-pub fn panic(comptime format: str, ...args: defer Parse(format)) -> NoReturn {
-    let info = PanicInfo { raw_message: format, raw_location: null, raw_is_unwind: true }
-    let _ = arguments.eprintln_tuple(format, args);
-    let current = unsafe { builtin.mem.raw_read(?PanicHook, builtin.mem.ptr_addr(panic_hook_slot.ref)) }
-    let copy_for_restore = unsafe { builtin.mem.raw_read(?PanicHook, builtin.mem.ptr_addr(panic_hook_slot.ref)) }
-    unsafe {
-        builtin.mem.raw_write(builtin.mem.ptr_addr(panic_hook_slot.ref), copy_for_restore);
-    }
-    current match {
-        hook? => hook(info.ref),
-        null => {},
-    }
-    builtin.control.runtime_panic(format)
-}
-
-pub fn todo(.message: str = "not yet implemented", implicit __file__: str, implicit __line__: u32) -> NoReturn {
-    panic_with_location(CallerLocation.new(__file__, __line__, 0), "{}", message)
-}
-
-pub fn unimplemented(.message: str = "not implemented", implicit __file__: str, implicit __line__: u32) -> NoReturn {
-    panic_with_location(CallerLocation.new(__file__, __line__, 0), "{}", message)
-}
-
-pub fn unreachable(.message: str = "entered unreachable code", implicit __file__: str, implicit __line__: u32) -> NoReturn {
-    panic_with_location(CallerLocation.new(__file__, __line__, 0), "{}", message)
-}
-
-pub fn assert(cond: bool, .message: str = "assertion failed", implicit __file__: str, implicit __line__: u32) -> void {
-    if not cond {
-        panic_with_location(CallerLocation.new(__file__, __line__, 0), "{}", message);
-    }
-}
-
-pub fn assert_eq(left: T, right: T, .message: str = "assertion `left == right` failed", implicit __file__: str, implicit __line__: u32) -> void
-where
-    T: Type,
-    requires T :- Eq,
-{
-    if not left.as(Eq).eq(right.ref) {
-        panic_with_location(CallerLocation.new(__file__, __line__, 0), "{}", message);
-    }
-}
-
-pub fn assert_ne(left: T, right: T, .message: str = "assertion `left != right` failed", implicit __file__: str, implicit __line__: u32) -> void
-where
-    T: Type,
-    requires T :- Eq,
-{
-    if left.as(Eq).eq(right.ref) {
-        panic_with_location(CallerLocation.new(__file__, __line__, 0), "{}", message);
-    }
-}
-
-pub fn debug_assert(cond: bool, .message: str = "debug assertion failed", implicit __file__: str, implicit __line__: u32) -> void {
-    inline if not (build.mode matches .release) {
-        if not cond {
-            panic_with_location(CallerLocation.new(__file__, __line__, 0), "{}", message);
-        }
-    }
-}
-
-pub fn debug_assert_eq(
-    left: T,
-    right: T,
-    .message: str = "debug assertion `left == right` failed",
-    implicit __file__: str,
-    implicit __line__: u32,
-) -> void
-where
-    T: Type,
-    requires T :- Eq,
-{
-    inline if not (build.mode matches .release) {
-        if not left.as(Eq).eq(right.ref) {
-            panic_with_location(CallerLocation.new(__file__, __line__, 0), "{}", message);
-        }
-    }
-}
-
-pub fn debug_assert_ne(
-    left: T,
-    right: T,
-    .message: str = "debug assertion `left != right` failed",
-    implicit __file__: str,
-    implicit __line__: u32,
-) -> void
-where
-    T: Type,
-    requires T :- Eq,
-{
-    inline if not (build.mode matches .release) {
-        if left.as(Eq).eq(right.ref) {
-            panic_with_location(CallerLocation.new(__file__, __line__, 0), "{}", message);
-        }
     }
 }

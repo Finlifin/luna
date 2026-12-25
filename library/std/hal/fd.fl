@@ -1,0 +1,205 @@
+{-
+    Typed OS File Descriptors (`std.hal.fd` / `std.os.fd`).
+
+    - `RawFd`: non-negative 32-bit OS descriptor value with `-1i32` `OptionCase`
+      null niche (`Type.size_of(RawFd) == 4` and `Type.size_of(?RawFd) == 4`).
+    - `BorrowedFd`: `Copy` + `AsCell` + `OptionCase` non-owning descriptor view
+      (`Type.size_of(?BorrowedFd) == 4`).
+    - `OwnedFd`: affine (`Once`) + `Drop` + `OptionCase` owning descriptor
+      (`Type.size_of(?OwnedFd) == 4`) with move-consuming `close(self)` and
+      `into_raw(self)`, plus reachability-bound `borrow(*self) -> &self BorrowedFd`.
+-}
+use builtin.OptionCase;
+use builtin.fmt.{ByteWriter, Debug, Display}
+use hal;
+use io.errors.IoErr;
+use sync.marker.{Send, Sync}
+
+-- ── `RawFd` ──────────────────────────────────────────────────────────────────
+pub struct RawFd {
+    raw: i32,
+}
+
+derive Clone, Copy, Eq, Ord, Hash for RawFd;
+
+unsafe impl Send for RawFd {}
+
+unsafe impl Sync for RawFd {}
+
+unsafe impl OptionCase for RawFd {
+    pure fn option_case_is_some(*self) -> bool = self.raw.* >= 0i32;
+
+    unsafe fn option_case_null() -> Self = RawFd { raw: -1i32 }
+}
+
+impl RawFd {
+    pub const STDIN: RawFd = RawFd { raw: 0i32 }
+    pub const STDOUT: RawFd = RawFd { raw: 1i32 }
+    pub const STDERR: RawFd = RawFd { raw: 2i32 }
+
+    pub pure fn try_from_raw(raw: i32) -> ?Self {
+        if raw >= 0i32 { RawFd { raw: raw } } else { null }
+    }
+
+    {- Safety: `raw` must be a non-negative descriptor (`raw >= 0`). -}
+    pub unsafe fn from_raw_unchecked(raw: i32) -> Self = RawFd { raw: raw }
+
+    pub pure fn as_raw(self) -> i32 = self.raw;
+
+    pub pure fn as_i64(self) -> i64 = self.raw.as(i64);
+}
+
+impl Debug for RawFd {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("RawFd(")!;
+        self.raw.write_debug(output)!;
+        output.write_byte(41u8)
+    }
+}
+
+impl Display for RawFd {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
+        self.raw.fmt(output, .format = format)
+    }
+}
+
+-- ── `BorrowedFd` ─────────────────────────────────────────────────────────────
+pub struct BorrowedFd {
+    fd: RawFd,
+}
+
+impl AsCell for BorrowedFd {
+    spec fn as_cell(self) -> MemoryView {
+        empty_view()
+    }
+}
+
+impl Clone for BorrowedFd {
+    spec fn clone_view(*self) -> MemoryView {
+        self.*
+    }
+
+    fn clone(*self) -> Self {
+        BorrowedFd { fd: self.fd.* }
+    }
+}
+
+impl Copy for BorrowedFd {}
+
+derive Eq, Ord, Hash for BorrowedFd;
+
+unsafe impl Send for BorrowedFd {}
+
+unsafe impl Sync for BorrowedFd {}
+
+unsafe impl OptionCase for BorrowedFd {
+    pure fn option_case_is_some(*self) -> bool = self.fd.option_case_is_some();
+
+    unsafe fn option_case_null() -> Self = BorrowedFd { fd: unsafe { RawFd.option_case_null() } }
+}
+
+impl BorrowedFd {
+    {-
+        Safety: `fd` must refer to an open OS descriptor that remains open for
+        the entire lifetime of the returned `BorrowedFd`.
+    -}
+    pub unsafe fn borrow_raw(fd: RawFd) -> Self = BorrowedFd { fd: fd }
+
+    pub pure fn stdin() -> Self = BorrowedFd { fd: RawFd.STDIN }
+
+    pub pure fn stdout() -> Self = BorrowedFd { fd: RawFd.STDOUT }
+
+    pub pure fn stderr() -> Self = BorrowedFd { fd: RawFd.STDERR }
+
+    pub pure fn as_raw(self) -> RawFd = self.fd;
+
+    pub pure fn as_raw_i32(self) -> i32 = self.fd.as_raw();
+
+    pub fn try_clone_to_owned(self) -> !IoErr OwnedFd {
+        hal.dup_cloexec(self.fd)
+    }
+}
+
+impl Debug for BorrowedFd {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("BorrowedFd(")!;
+        self.fd.as_raw().write_debug(output)!;
+        output.write_byte(41u8)
+    }
+}
+
+-- ── `OwnedFd` ────────────────────────────────────────────────────────────────
+pub struct OwnedFd {
+    fd: RawFd,
+}
+
+derive Eq, Ord, Hash for OwnedFd;
+
+unsafe impl Send for OwnedFd {}
+
+unsafe impl Sync for OwnedFd {}
+
+unsafe impl OptionCase for OwnedFd {
+    pure fn option_case_is_some(*self) -> bool = self.fd.option_case_is_some();
+
+    unsafe fn option_case_null() -> Self = OwnedFd { fd: unsafe { RawFd.option_case_null() } }
+}
+
+impl Drop for OwnedFd {
+    fn drop(*self) {
+        if self.fd.option_case_is_some() {
+            -- Best-effort descriptor release on scope exit; use `close(self)` to inspect errors.
+            let _ = hal.close_handle(self.fd.as_i64());
+        }
+    }
+}
+
+impl OwnedFd {
+    {-
+        Safety: `fd` must be a valid, uniquely owned open OS file descriptor.
+    -}
+    pub unsafe fn from_raw(fd: RawFd) -> Self = OwnedFd { fd: fd }
+
+    {-
+        Safety: when `raw >= 0`, `raw` must be a uniquely owned open OS descriptor.
+    -}
+    pub unsafe fn try_from_raw_i32(raw: i32) -> ?Self {
+        let fd? = RawFd.try_from_raw(raw) else { return null; }
+        OwnedFd { fd: fd }
+    }
+
+    ^attrs.purity.p3
+    pub fn as_raw(*self) -> RawFd = self.fd.*;
+
+    ^attrs.purity.p3
+    pub fn as_raw_i32(*self) -> i32 = self.fd.*.as_raw();
+
+    ^attrs.purity.p3
+    pub fn borrow(*self) -> &self BorrowedFd {
+        BorrowedFd { fd: self.fd.* }
+    }
+
+    pub fn into_raw(self) -> RawFd {
+        let raw = self.fd;
+        builtin.mem.forget(self);
+        raw
+    }
+
+    pub fn close(self) -> !IoErr void {
+        let raw = self.fd;
+        builtin.mem.forget(self);
+        hal.close_handle(raw.as_i64())
+    }
+
+    pub fn try_clone(*self) -> !IoErr Self {
+        hal.dup_cloexec(self.fd.*)
+    }
+}
+
+impl Debug for OwnedFd {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str("OwnedFd(")!;
+        self.fd.*.as_raw().write_debug(output)!;
+        output.write_byte(41u8)
+    }
+}
