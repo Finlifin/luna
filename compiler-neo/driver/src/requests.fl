@@ -204,8 +204,6 @@ where
 -- Borrow CLI strings for the duration of one request. SessionOptions
 -- carries only the scalar settings shared with resident clients.
 pub struct SemanticRequest {
-    -- Additional exact postcondition for verified leaves of a selected IIR dump.
-    pub slot_commit: ?u8 = null,
     pub package: package_options.PackageOptions = package_options.PackageOptions {},
     pub recover_index: bool = false,
     pub offset: ?usize = null,

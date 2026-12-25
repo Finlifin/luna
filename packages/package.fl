@@ -34,6 +34,7 @@ pub const UMBRELLA = {
         "parallel_kit",
         "graph_kit",
         "dataflow",
+        "mml",
         "regalloc",
         "binary_kit",
         "target_kit",

@@ -509,7 +509,7 @@ fn process(
             err => return error err,
         }
     } else if code == 0i32 and cmd == .dump_cmd(.iir) and (entry.is_empty() or selected.is_some()) {
-        payload = codegen.render<fc.ref>(project.primary, selected, opts, bindings.ref, req.slot_commit)! {
+        payload = codegen.render<fc.ref>(project.primary, selected, opts, bindings.ref)! {
             .CompilationFailed => {
                 code = 1i32;
                 String<>.new()

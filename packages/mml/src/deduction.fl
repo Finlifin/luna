@@ -1,7 +1,8 @@
+use builtin.fmt.{ByteWriter, Display}
 use calculus.{Formula, Graph}
-use kernel.Limits;
+use errors.{Limits, ReplayErr, deliver_replay_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
-use wire.ReplayErr;
 
 pub enum Rule {
     fact(usize),
@@ -21,12 +22,50 @@ pub struct Line {
     pub rule: Rule,
 }
 
-derive Clone, Copy, Debug for Rule;
-derive Clone, Copy, Debug for Line;
+derive Clone, Copy, Eq, Debug for Rule;
+derive Clone, Copy, Eq, Debug for Line;
 
-pub struct Sequent {
+pub struct Sequent
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
     pub root: usize,
-    pub used_assumptions: Vec<usize>,
+    pub used_assumptions: Vec<usize, .A = A, .allocator = allocator>,
+}
+
+impl Sequent<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub spec fn assumptions_view(*self) -> MemoryView {
+        self.used_assumptions.buffer()
+    }
+
+    pub fn assumptions(*self) -> &self.assumptions_view() Slice<usize> {
+        self.used_assumptions.as_slice()
+    }
+}
+
+impl Display for Sequent<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
+        output.write_str("(sequent (root ")!;
+        self.root.fmt(output)!;
+        output.write_str(") (assumptions")!;
+        for i in 0usize..self.used_assumptions.len() {
+            output.write_str(" ")!;
+            self.used_assumptions.get(i).unwrap().ref.fmt(output)!;
+        }
+        output.write_str("))")
+    }
 }
 
 struct Scope {
@@ -36,13 +75,31 @@ struct Scope {
 
 derive Clone, Copy for Scope;
 
-struct Context {
-    scopes: Vec<Scope> = Vec<Scope>.new(),
-    levels: Vec<usize> = Vec<usize>.new(),
-    lines: Vec<Line> = Vec<Line>.new(),
+struct Context
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    scopes: Vec<Scope, .A = A, .allocator = allocator>,
+    levels: Vec<usize, .A = A, .allocator = allocator>,
+    lines: Vec<Line, .A = A, .allocator = allocator>,
 }
 
-impl Context {
+impl Context<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn new() -> Self {
+        Self {
+            scopes: Vec<Scope, .A = A, .allocator = alloc>.new(),
+            levels: Vec<usize, .A = A, .allocator = alloc>.new(),
+            lines: Vec<Line, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
     fn read(*self, index: usize) -> !ReplayErr usize {
         let depth = self.levels.get(index).ok_or(ReplayErr.BadReference)!;
         if depth != 0usize {
@@ -57,7 +114,7 @@ impl Context {
         self.read(i)
     }
 
-    fn validate(*self, g: *Graph, facts: Slice<usize>, line: Line) -> !ReplayErr void {
+    fn validate(*self, g: *Graph<.A = A, .allocator = alloc>, facts: Slice<usize>, line: Line) -> ![AllocErr, ReplayErr] void {
         let result = line.conclusion;
         let term = g.at(result)!;
         line.rule match {
@@ -65,7 +122,7 @@ impl Context {
                 return error ReplayErr.BadReference while i >= facts.len();
                 return error ReplayErr.WrongGoal while facts[i].* != result;
             },
-            .assume => self.scopes.push(Scope { start: self.lines.len(), hypothesis: result }),
+            .assume => self.scopes.try_push(Scope { start: self.lines.len(), hypothesis: result })!,
             .discharge(i) => {
                 let p = self.read(i)!;
                 let active = self.scopes.pop().ok_or(ReplayErr.LocalScope)!;
@@ -83,8 +140,7 @@ impl Context {
             .frame(i) => {
                 let .implies(a, b) = g.at(self.global(i)!)! else { return error ReplayErr.WrongGoal; }
                 let .implies(x, y) = term else { return error ReplayErr.WrongGoal; }
-                return error ReplayErr.WrongGoal while g.at(x)! != Formula.prev(a)
-                    or g.at(y)! != Formula.prev(b);
+                return error ReplayErr.WrongGoal while g.at(x)! != Formula.prev(a) or g.at(y)! != Formula.prev(b);
             },
             .park(i) => {
                 let .implies(a, b) = g.at(self.global(i)!)! else { return error ReplayErr.WrongGoal; }
@@ -106,19 +162,19 @@ impl Context {
                 return error ReplayErr.WrongGoal while body != result;
             },
         }
-        self.levels.push(self.scopes.len());
-        self.lines.push(line);
+        self.levels.try_push(self.scopes.len())!;
+        self.lines.try_push(line)!;
     }
 
-    fn dependencies(*self, count: usize) -> Vec<usize> {
-        var marks = Vec<bool>.new();
-        var used = Vec<bool>.new();
-        for i in 0usize..count {
-            used.push(false);
+    fn dependencies(*self, count: usize) -> !AllocErr Vec<usize, .A = A, .allocator = alloc> {
+        var marks = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(self.lines.len())!;
+        var used = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(count)!;
+        for _ in 0usize..count {
+            used.try_push(false)!;
         }
         var i = self.lines.len();
-        for j in 0usize..i {
-            marks.push(false);
+        for _ in 0usize..i {
+            marks.try_push(false)!;
         }
         marks.set(i - 1usize, true);
         while i > 0usize {
@@ -139,20 +195,15 @@ impl Context {
                     marks.set(b, true);
                     marks.set(c, true);
                 },
-                .discharge(a)
-                or .frame(a)
-                or .park(a)
-                or .generalize(a)
-                or .specialize(a)
-                or .substitute(a, _) => {
+                .discharge(a) or .frame(a) or .park(a) or .generalize(a) or .specialize(a) or .substitute(a, _) => {
                     marks.set(a, true);
                 },
             }
         }
-        var ids = Vec<usize>.new();
+        var ids = Vec<usize, .A = A, .allocator = alloc>.new();
         for j in 0usize..count {
             if used.get(j).unwrap() {
-                ids.push(j);
+                ids.try_push(j)!;
             }
         }
         ids
@@ -160,29 +211,47 @@ impl Context {
 }
 
 -- The caller owns the signature, closed premises and root. Lines are untrusted.
-pub fn derive_global(
+pub fn try_derive_global(
     terms: Slice<Formula>,
     facts: Slice<usize>,
     goal: usize,
     steps: Slice<Line>,
     .limits: Limits = Limits {},
-) -> !ReplayErr Sequent
+) -> ![AllocErr, ReplayErr] Sequent<.A = A, .allocator = allocator>
 where
-    outcomes read(terms, facts, steps, .heap) and modify(.heap) and kill(.heap) and system(),
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
 {
     return error ReplayErr.Budget while facts.len() > limits.facts or steps.len() > limits.steps;
-    var graph = Graph { fuel: limits.substitutions }
+    var graph = Graph<.A = A, .allocator = allocator>.new(limits.substitutions);
     graph.load(terms, limits)!;
     graph.closed(goal)!;
     for i in 0usize..facts.len() {
         graph.closed(facts[i].*)!;
     }
-    var proof = Context {}
+    var proof = Context<.A = A, .allocator = allocator>.new();
     for i in 0usize..steps.len() {
         proof.validate(graph.ref, facts, steps[i].*)!;
     }
     return error ReplayErr.LocalScope while not proof.scopes.is_empty();
     return error ReplayErr.Unfinished while steps.is_empty();
     return error ReplayErr.WrongGoal while steps[steps.len() - 1usize].conclusion.* != goal;
-    Sequent { root: goal, used_assumptions: proof.dependencies(facts.len()) }
+    let deps = proof.dependencies(facts.len())!;
+    Sequent<.A = A, .allocator = allocator> { root: goal, used_assumptions: deps }
+}
+
+pub fn derive_global(
+    terms: Slice<Formula>,
+    facts: Slice<usize>,
+    goal: usize,
+    steps: Slice<Line>,
+    .limits: Limits = Limits {},
+) -> !DecideAllocErr(allocator) !ReplayErr Sequent<.A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    deliver_replay_alloc<allocator>(try_derive_global<.A = A, .allocator = allocator>(terms, facts, goal, steps, .limits = limits))
 }

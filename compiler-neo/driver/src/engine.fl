@@ -134,8 +134,6 @@ where
         request: SemanticRequest,
     ) -> !DecideAllocErr(alloc) !DriverErr DriverResponse<.A = A, .allocator = alloc> {
         let req = request;
-        return error DriverErr.InvalidRequest while req.slot_commit.is_some()
-            and (cmd != .dump_cmd(.iir) or req.entry.is_empty());
         if self.options.locked.* and not (cmd matches .pkg_op_cmd(_)) {
             if (pkg_ops.enforce(req, self.options.*)!) is problem? do {
                 return deliver_domain_alloc<alloc>(DriverErr, self.try_response(problem));

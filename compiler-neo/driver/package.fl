@@ -27,7 +27,6 @@ pub const PACKAGE = {
         luna_elab: { path: "../elab" },
         luna_verify: { path: "../verify" },
         luna_iir: { path: "../iir" },
-        luna_mml: { path: "../mml" },
         luna_pipeline: { path: "../pipeline" },
         luna_flow_ir: { path: "../flow_ir" },
         luna_egraph: { path: "../egraph" },

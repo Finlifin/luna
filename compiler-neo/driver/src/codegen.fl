@@ -251,7 +251,6 @@ fn instances(
     opts: SessionOptions,
     bindings: *Bindings,
     dump: ?*String<>,
-    .slot_commit: ?u8 = null,
     .cases: ?*Vec<luna_iir.CodegenOptionCase> = null,
     .methods: ?*Vec<luna_iir.CodegenMethod> = null,
 ) -> !DriverErr Vec<IirUnit<>> where quote fc: *Fcu {
@@ -295,28 +294,10 @@ fn instances(
 
     var options = option_cases.Discovery {}
     var dispatch = dynamic_methods.Discovery {}
-    var proven = 0usize;
     while queue.next() is item? do {
         var unit = expand(queue.ref, item, bindings)!;
         gate(fc, unit.ref, "IIR verification")!;
 
-        if slot_commit is expected? do {
-            let id = item.key.decl;
-            let src = fc.decls.source(id).ok_or(DriverErr.CompilationFailed)!;
-            if src.owner.modifiers.is_verified {
-                return error failure(
-                    fc,
-                    id,
-                    "MmL slot verification",
-                    "unfrozen contract",
-                ) while deferred(fc, id);
-                let report = dump.ok_or(DriverErr.InvalidRequest)!;
-                if slot.check(fc, unit.ref, expected, report) is why? do {
-                    return error failure(fc, id, "MmL slot verification", why);
-                }
-                proven += 1usize;
-            }
-        }
         if dump is text? do {
             text.push_str("\n (before ");
             text.push_str(luna_iir.dump_iir(unit.ref, fc.pool).as_str());
@@ -344,10 +325,6 @@ fn instances(
 
         units.push(unit);
     }
-    if slot_commit.is_some() and proven == 0usize {
-        let id = selected.ok_or(DriverErr.InvalidRequest)!;
-        return error failure(fc, id, "MmL slot verification", "no verified instance reached");
-    }
     if methods is entries? do {
         for i in 0usize..dispatch.entries.len() {
             entries.push(dispatch.entries.get(i).unwrap());
@@ -367,10 +344,9 @@ fn render(
     selected: ?DeclId,
     opts: SessionOptions,
     bindings: *Bindings,
-    slot_commit: ?u8,
 ) -> !DriverErr String<> where quote fc: *Fcu {
     var text = std.fmt.format("(iir-program (opt-level {})", opts.opt_level);
-    let units = instances<fc>(pkg, selected, opts, bindings, text.ref, .slot_commit = slot_commit)!;
+    let units = instances<fc>(pkg, selected, opts, bindings, text.ref)!;
     let config = CodegenConfig {
         target: opts.target,
         opt_level: opts.opt_level,

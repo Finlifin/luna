@@ -1,7 +1,9 @@
-use kernel.{Limits, replay}
+use errors.{Limits, ReplayErr}
+use kernel.{replay, try_replay}
+use std.mem.{AllocErr, FixedBufferAllocator, Layout, RawBlock}
 use std.panic.{assert, assert_eq}
 use std.prelude.*;
-use wire.ReplayErr;
+use wire.{V1Fact, V1Node, V1Step, encode_v1_proof, encode_v1_task}
 
 fn words(out: *Vec<u8>, data: Slice<u32>) {
     for i in 0usize..data.len() {
@@ -11,14 +13,9 @@ fn words(out: *Vec<u8>, data: Slice<u32>) {
 }
 
 fn task() -> Vec<u8> {
-    var data = Vec<u8>.new();
-
-    -- Nodes T, I, X, Pre(X), T or Pre(X), Pre(I). Fact 0 is unrelated.
-    words(data.ref, [0x31544D4Du32, 6u32, 3u32, 4u32, 1u32].as_slice());
-    words(data.ref, [0u32, 9u32, 0u32, 0u32, 8u32, 0u32, 1u32, 0u32, 0u32].as_slice());
-    words(data.ref, [2u32, 2u32, 0u32, 3u32, 0u32, 3u32, 2u32, 1u32, 0u32].as_slice());
-    words(data.ref, [0u32, 0u32, 5u32, 1u32, 0u32, 1u32].as_slice());
-    data
+    let nodes: Array<V1Node, 6> = [.atom(9u32), .atom(8u32), .bound, .prev(2u32), .join(0u32, 3u32), .prev(1u32)];
+    let facts: Array<V1Fact, 3> = [V1Fact { lhs: 0u32, rhs: 0u32 }, V1Fact { lhs: 5u32, rhs: 1u32 }, V1Fact { lhs: 0u32, rhs: 1u32 }];
+    encode_v1_task(nodes.as_slice(), facts.as_slice(), 4u32, 1u32)
 }
 
 fn proof(data: Slice<u8>, steps: Slice<u32>) -> Vec<u8> {
@@ -31,9 +28,8 @@ fn proof(data: Slice<u8>, steps: Slice<u32>) -> Vec<u8> {
 
 fn reach(data: Slice<u8>) -> Vec<u8> {
     -- Dead row 0 must not enter the dependency set.
-    let steps =
-        [5u32, 0u32, 0u32, 0u32, 0u32, 2u32, 0u32, 0u32, 1u32, 0u32, 2u32, 1u32, 2u32, 3u32, 3u32, 0u32];
-    proof(data, steps.as_slice())
+    let steps: Array<V1Step, 5> = [.fact(0u32), .fact(2u32), .fact(1u32), .merge(1u32, 2u32), .park(3u32)];
+    encode_v1_proof(data, steps.as_slice())
 }
 
 test conditional_proof_tracks_only_reachable_facts {
@@ -42,24 +38,24 @@ test conditional_proof_tracks_only_reachable_facts {
     let result = replay(data.as_slice(), code.as_slice()).unwrap();
     assert_eq(result.body, 4u32);
     assert_eq(result.upper, 1u32);
-    assert_eq(result.used_assumptions.len(), 2usize);
-    assert_eq(result.used_assumptions.get(0usize).unwrap(), 1u32);
-    assert_eq(result.used_assumptions.get(1usize).unwrap(), 2u32);
-    assert(result.used_theorems.is_empty());
-    assert_eq(result.canonical_task.len(), data.len());
+    assert_eq(result.assumptions().len(), 2usize);
+    assert_eq(result.assumptions()[0usize].*, 1u32);
+    assert_eq(result.assumptions()[1usize].*, 2u32);
+    assert(result.theorems().is_empty());
+    assert_eq(result.task_bytes().len(), data.len());
     for i in 0usize..data.len() {
-        assert_eq(result.canonical_task.get(i).unwrap(), data.get(i).unwrap());
+        assert_eq(result.task_bytes()[i].*, data.get(i).unwrap());
     }
     let dump = std.fmt.format("{}", result);
     assert(dump.as_str() == "(judgment (subset (mu (node 4)) (node 1)) (assumptions 1 2) (theorems))");
 }
 
 test closed_proof_reuses_one_row {
-    var data = Vec<u8>.new();
-    words(data.ref, [0x31544D4Du32, 3u32, 0u32, 2u32, 0u32].as_slice());
-    words(data.ref, [0u32, 7u32, 0u32, 1u32, 0u32, 0u32, 3u32, 0u32, 1u32].as_slice());
-    let steps = [3u32, 1u32, 0u32, 0u32, 2u32, 0u32, 0u32, 3u32, 1u32, 0u32];
-    let code = proof(data.as_slice(), steps.as_slice());
+    let nodes: Array<V1Node, 3> = [.atom(7u32), .bound, .join(0u32, 1u32)];
+    let empty_facts = Vec<V1Fact>.new();
+    let data = encode_v1_task(nodes.as_slice(), empty_facts.as_slice(), 2u32, 0u32);
+    let steps: Array<V1Step, 3> = [.refl(0u32), .merge(0u32, 0u32), .park(1u32)];
+    let code = encode_v1_proof(data.as_slice(), steps.as_slice());
     let result = replay(data.as_slice(), code.as_slice()).unwrap();
     assert(result.used_assumptions.is_empty());
 }
@@ -105,9 +101,7 @@ test limits_do_not_poison_later_replay {
             Limits { substitutions: 4usize },
         ];
     for i in 0usize..6usize {
-        assert(
-            replay(data.as_slice(), code.as_slice(), .limits = budgets[i].*) matches error ReplayErr.Budget,
-        );
+        assert(replay(data.as_slice(), code.as_slice(), .limits = budgets[i].*) matches error ReplayErr.Budget);
     }
     assert(replay(data.as_slice(), code.as_slice()) matches _!);
 }
@@ -135,4 +129,38 @@ test shared_substitution_and_proof_depth {
     let result = replay(data.as_slice(), code.as_slice()).unwrap();
     assert_eq(result.body, 129u32);
     assert(result.used_assumptions.is_empty());
+}
+
+test replay_custom_allocator_and_oom_recovery {
+    let data = task();
+    let code = reach(data.as_slice());
+
+    var ample_words = Array<u64, 2048>.from_repeat(0u64);
+    let ample_layout = Layout.new(16384u64, 8u64).unwrap();
+    var ample =
+        (unsafe {
+            let block = RawBlock.from_raw_parts(ample_words.as_ptr().addr(), ample_layout);
+            FixedBufferAllocator.from_raw_block(block)
+        });
+    do {
+        let checked = replay<.A = FixedBufferAllocator, .allocator = ample.ref>(data.as_slice(), code.as_slice())! {
+            _ => std.panic.panic("unexpected custom-allocator replay error"),
+        }
+        assert_eq(checked.body, 4u32);
+        assert_eq(checked.assumptions().len(), 2usize);
+    }
+    assert_eq(ample.live_allocations(), 0usize);
+
+    var tiny_words = Array<u64, 8>.from_repeat(0u64);
+    let tiny_layout = Layout.new(64u64, 8u64).unwrap();
+    var tiny =
+        (unsafe {
+            let block = RawBlock.from_raw_parts(tiny_words.as_ptr().addr(), tiny_layout);
+            FixedBufferAllocator.from_raw_block(block)
+        });
+    do {
+        let oom = try_replay<.A = FixedBufferAllocator, .allocator = tiny.ref>(data.as_slice(), code.as_slice());
+        assert(oom matches error AllocErr.OutOfMemory);
+    }
+    assert_eq(tiny.live_allocations(), 0usize);
 }

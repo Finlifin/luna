@@ -1,4 +1,4 @@
-"""Exercise the public Flurry package and independent checker on the same bytes."""
+"""Exercise the public Flurry `packages/mml` library and independent checker on the same bytes."""
 import argparse
 import json
 import os
@@ -99,11 +99,11 @@ def example(name, data, code, expected):
             "let j = replay(data.as_slice(), code.as_slice()).unwrap();",
             f"assert_eq(j.body, {checked.body}u32);",
             f"assert_eq(j.upper, {checked.upper}u32);",
-            "assert(j.used_theorems.is_empty());",
-            f"assert_eq(j.used_assumptions.len(), {len(expected)}usize);",
+            "assert(j.theorems().is_empty());",
+            f"assert_eq(j.assumptions().len(), {len(expected)}usize);",
         ]
         for i, value in enumerate(expected):
-            checks.append(f"assert_eq(j.used_assumptions.get({i}usize).unwrap(), {value}u32);")
+            checks.append(f"assert_eq(j.assumptions()[{i}usize].*, {value}u32);")
     return "\n".join([f"test replay_{name} {{", f"let data = {literal(data)};",
                       f"let code = {literal(code)};", *checks, "}"])
 
@@ -120,35 +120,59 @@ def main():
     code = proof(data, [(1, 0, 0)] + [(2, i, i) for i in range(128)] + [(3, 128, 0)])
     if replay(data, code).used_assumptions != ():
         raise AssertionError("closed DAG")
+
     with tempfile.TemporaryDirectory(prefix="mml-consumer-") as tmp:
         consumer = Path(tmp)
         dep = json.dumps(os.path.relpath(PACKAGE, consumer))
-        (consumer / "package.fl").write_text(f"""pub const PACKAGE = {{
+        manifest = f"""pub const PACKAGE = {{
     namespace: "test.mml",
     name: "replay_consumer",
     version: "0.1.0",
     entry: "src/lib.fl",
+    implicit_prelude: false,
     dependencies: {{
         std: {{ namespace: "lang.flurry" }},
-        luna_mml: {{ path: {dep} }},
+        mml: {{ namespace: "lang.flurry.packages", version: "^0.1.0", path: {dep} }},
     }},
 }}
-""")
+"""
+        (consumer / "package.fl").write_text(manifest)
         (consumer / "src").mkdir()
         (consumer / "src/lib.fl").write_text(
-            "use luna_mml.replay;\nuse std.prelude.*;\nuse std.panic.{assert, assert_eq}\n"
+            "use mml.replay;\nuse std.prelude.*;\nuse std.panic.{assert, assert_eq}\n"
             + "\n".join(tests) + "\n")
         result = subprocess.run([
             sys.executable, "-B", "development/reproduce.py", "--timeout", "120",
             "--binary", str(args.luna.resolve()), "--", "test", str(consumer),
-            "--sysroot", "library", "--engine", "native", "--no-cache", "-j", "4",
+            "--sysroot", "library", "--engine", "native", "--no-cache", "-j", "2",
         ], cwd=ROOT, capture_output=True, text=True, timeout=135)
         print(result.stdout, result.stderr, end="")
         report = Path(json.loads(result.stdout.splitlines()[-1])["report"]).parent
         out = (report / "stdout.log").read_text()
         if result.returncode or f"{len(cases)} passed" not in out:
             sys.exit(out + (report / "stderr.log").read_text())
-        print(f"matched {len(cases)} cases, plus the depth-128 reference replay")
+
+        # Also verify that compile-time `require_derived` statically blocks invalid proofs.
+        (consumer / "src/lib.fl").write_text("""use mml.{Formula, Line, require_derived}
+
+const BAD: usize = comptime {
+    let terms: meta.List<Formula> = [.atom(0u32), .set_var(0u32), .neg(1usize), .least(2usize)];
+    let facts: meta.List<usize> = [];
+    let steps: meta.List<Line> = [];
+    require_derived(terms, facts, 0usize, steps).root
+};
+""")
+        reject = subprocess.run([
+            sys.executable, "-B", "development/reproduce.py", "--timeout", "60",
+            "--binary", str(args.luna.resolve()), "--", "check", str(consumer),
+            "--sysroot", "library", "--no-cache", "--no-ansi", "-j", "2",
+        ], cwd=ROOT, capture_output=True, text=True, timeout=75)
+        reject_report = Path(json.loads(reject.stdout.splitlines()[-1])["report"]).parent
+        err_log = (reject_report / "stderr.log").read_text()
+        if reject.returncode == 0 or "negative recursive set-variable occurrence" not in err_log:
+            sys.exit(f"expected comptime rejection, got rc={reject.returncode}:\n{err_log}")
+
+        print(f"matched {len(cases)} cases, depth-128 DAG, and comptime rejection gate")
 
 
 if __name__ == "__main__":

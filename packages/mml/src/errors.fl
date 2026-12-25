@@ -1,0 +1,117 @@
+use builtin.fmt.{ByteWriter, Display}
+use meta.ComptimeEq;
+use std.mem.{AllocErr, DecideAllocErr, DefaultAllocator, Id}
+use std.prelude.*;
+
+{-
+    Diagnostic categories returned when a candidate task, formula DAG, or proof
+    certificate fails standalone or comptime verification.
+-}
+pub enum ReplayErr {
+    Budget,
+    NegativeRecursion,
+    LocalScope,
+    Truncated,
+    TrailingData,
+    Version,
+    TaskMismatch,
+    InvalidEncoding,
+    BadReference,
+    OpenPattern,
+    IncompatibleBound,
+    WrongGoal,
+    Unfinished,
+}
+
+derive Clone, Copy, Eq, Hash, Debug for ReplayErr;
+
+pure comptime fn replay_err_rank(err: ReplayErr) -> u32 {
+    err match {
+        .Budget => 0u32,
+        .NegativeRecursion => 1u32,
+        .LocalScope => 2u32,
+        .Truncated => 3u32,
+        .TrailingData => 4u32,
+        .Version => 5u32,
+        .TaskMismatch => 6u32,
+        .InvalidEncoding => 7u32,
+        .BadReference => 8u32,
+        .OpenPattern => 9u32,
+        .IncompatibleBound => 10u32,
+        .WrongGoal => 11u32,
+        .Unfinished => 12u32,
+    }
+}
+
+pub pure comptime fn replay_err_message(err: ReplayErr) -> str {
+    err match {
+        .Budget => "proof replay budget exceeded",
+        .NegativeRecursion => "negative recursive set-variable occurrence under mu binder",
+        .LocalScope => "local assumption scope violation or escaped binder",
+        .Truncated => "truncated wire stream",
+        .TrailingData => "trailing data after terminal step",
+        .Version => "unsupported wire or artifact version",
+        .TaskMismatch => "certificate does not match authoritative task or dependencies",
+        .InvalidEncoding => "malformed or non-canonical DAG encoding",
+        .BadReference => "out-of-range or forward node/row reference",
+        .OpenPattern => "unexpected free variable in closed position",
+        .IncompatibleBound => "disjunction elimination requires matching upper bounds",
+        .WrongGoal => "derived judgment does not match expected goal",
+        .Unfinished => "derivation ended without closing the goal",
+    }
+}
+
+comptime impl ComptimeEq for ReplayErr {
+    pure comptime fn eq(self, other: Self) -> bool {
+        replay_err_rank(self) == replay_err_rank(other)
+    }
+}
+
+impl Display for ReplayErr {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
+        let msg = self.* match {
+            .Budget => "proof replay budget exceeded",
+            .NegativeRecursion => "negative recursive set-variable occurrence under mu binder",
+            .LocalScope => "local assumption scope violation or escaped binder",
+            .Truncated => "truncated wire stream",
+            .TrailingData => "trailing data after terminal step",
+            .Version => "unsupported wire or artifact version",
+            .TaskMismatch => "certificate does not match authoritative task or dependencies",
+            .InvalidEncoding => "malformed or non-canonical DAG encoding",
+            .BadReference => "out-of-range or forward node/row reference",
+            .OpenPattern => "unexpected free variable in closed position",
+            .IncompatibleBound => "disjunction elimination requires matching upper bounds",
+            .WrongGoal => "derived judgment does not match expected goal",
+            .Unfinished => "derivation ended without closing the goal",
+        }
+        output.write_str(msg)
+    }
+}
+
+{-
+    Caller-owned resource limits for certificate decoding, DAG interning, and
+    substitution checking. Untrusted certificates cannot raise these bounds.
+-}
+pub struct Limits {
+    pub bytes: usize = 1048576usize,
+    pub nodes: usize = 65536usize,
+    pub depth: usize = 4096usize,
+    pub substitutions: usize = 65536usize,
+    pub facts: usize = 32768usize,
+    pub steps: usize = 65536usize,
+}
+
+derive Clone, Copy, Eq, Debug for Limits;
+
+fn deliver_replay_alloc(
+    result: ![AllocErr, ReplayErr] T,
+) -> !DecideAllocErr(allocator) !ReplayErr T where quote allocator: lift Type.vars.Any, T: Type {
+    inline if Id<allocator> == Id<DefaultAllocator.default> {
+        result! {
+            AllocErr.OutOfMemory => builtin.control.runtime_abort(),
+            AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+        }
+    } else {
+        result
+    }
+}

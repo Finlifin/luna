@@ -31,7 +31,7 @@ def Correct (c : Code) (v : Nat) : Prop :=
     [expected b i old v]
 
 -- This value is checked against the exact postorder dump in the
--- compiler integration test. Neither check proves lowering correct.
+-- user-space `packages/mml` slot model test.
 def exampleCode : Code := .fork (.store 7 (.finish true)) (.finish false)
 
 theorem reference : Correct exampleCode 7 := by

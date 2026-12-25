@@ -86,6 +86,7 @@ explains how to compare the output with Ariadne 0.5.1.
 |---|---|---|
 | [graph_kit](graph_kit/README.md) | `std`, `ecosystem/collections_ext` | Analyze compressed graph snapshots for components, dominance, natural loops and coloring |
 | [dataflow](dataflow/README.md) | `std`, `graph_kit` | Solve forward and backward dataflow problems with a reusable worklist |
+| [mml](mml/README.md) | `std` | Author comptime Matching mu-Logic derivations and replay standalone fixed-point certificates |
 | [regalloc](regalloc/README.md) | `std`, `index_vec` | Allocate a single register class by linear scan and plan spill loads and stores |
 
 ### Binary formats and code generation

@@ -1,8 +1,0 @@
-pub const PACKAGE = {
-    namespace: "lang.flurry.compiler",
-    name: "luna_mml",
-    version: "0.1.0",
-    entry: "src/lib.fl",
-    description: "Independent replay of global positive matching mu-logic certificates",
-    dependencies: { std: { namespace: "lang.flurry" } },
-}

@@ -1,0 +1,260 @@
+use errors.ReplayErr;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+
+pub const MMT1_MAGIC: u32 = 0x31544D4Du32;
+pub const MMP1_MAGIC: u32 = 0x31504D4Du32;
+
+{-
+    Wire v1 positive fixed-point DAG node.
+-}
+pub enum V1Node {
+    atom(u32),
+    bound,
+    prev(u32),
+    join(u32, u32),
+}
+
+derive Clone, Copy, Eq, Hash, Debug for V1Node;
+
+{-
+    Closed global inclusion premise `lhs <= rhs` in wire format v1.
+-}
+pub struct V1Fact {
+    pub lhs: u32,
+    pub rhs: u32,
+}
+
+derive Clone, Copy, Eq, Hash, Debug for V1Fact;
+
+{-
+    Wire v1 proof instruction for the positive fixed-point fragment.
+-}
+pub enum V1Step {
+    fact(u32),
+    refl(u32),
+    merge(u32, u32),
+    park(u32),
+}
+
+derive Clone, Copy, Eq, Hash, Debug for V1Step;
+
+struct Reader {
+    data: Slice<u8>,
+    offset: usize = 0usize,
+}
+
+impl Reader {
+    fn word(*self) -> !ReplayErr u32 {
+        let i = self.offset.*;
+        let data = self.data.*;
+        return error ReplayErr.Truncated while data.len() - i < 4usize;
+        self.offset.* += 4usize;
+        let lo = data[i].*.as(u32) + 256u32 * data[i + 1usize].*.as(u32);
+        let hi = data[i + 2usize].*.as(u32) + 256u32 * data[i + 3usize].*.as(u32);
+        lo + 65536u32 * hi
+    }
+
+    fn expect(*self, value: u32) -> !ReplayErr void {
+        let actual = self.word()!;
+        return error ReplayErr.Version while actual != value;
+    }
+
+    fn finish(*self) -> !ReplayErr void {
+        return error ReplayErr.TrailingData while self.offset.* != self.data.len();
+    }
+}
+
+fn push_word_le(out: *Vec<u8, .A = A, .allocator = alloc>, word: u32) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let bytes = word.to_le_bytes();
+    out.try_extend_from_slice(bytes.as_slice())
+}
+
+pub fn try_encode_v1_task_into(
+    nodes: Slice<V1Node>,
+    facts: Slice<V1Fact>,
+    body: u32,
+    upper: u32,
+    out: *Vec<u8, .A = A, .allocator = alloc>,
+) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        read(nodes, facts, .heap)
+            and modify(out, A.as(Allocator).alloc_state_view(alloc))
+            and kill(out.buffer())
+            and write(.heap)
+            and kill(.heap)
+            and system(),
+{
+    let needed = 20usize + 12usize * nodes.len() + 8usize * facts.len();
+    out.try_reserve(needed)!;
+    push_word_le(out, MMT1_MAGIC)!;
+    push_word_le(out, nodes.len().as(u32))!;
+    push_word_le(out, facts.len().as(u32))!;
+    push_word_le(out, body)!;
+    push_word_le(out, upper)!;
+    for i in 0usize..nodes.len() {
+        nodes[i].* match {
+            .atom(sym) => {
+                push_word_le(out, 0u32)!;
+                push_word_le(out, sym)!;
+                push_word_le(out, 0u32)!;
+            },
+            .bound => {
+                push_word_le(out, 1u32)!;
+                push_word_le(out, 0u32)!;
+                push_word_le(out, 0u32)!;
+            },
+            .prev(child) => {
+                push_word_le(out, 2u32)!;
+                push_word_le(out, child)!;
+                push_word_le(out, 0u32)!;
+            },
+            .join(left, right) => {
+                push_word_le(out, 3u32)!;
+                push_word_le(out, left)!;
+                push_word_le(out, right)!;
+            },
+        }
+    }
+    for i in 0usize..facts.len() {
+        let f = facts[i].*;
+        push_word_le(out, f.lhs)!;
+        push_word_le(out, f.rhs)!;
+    }
+}
+
+pub fn encode_v1_task_into(
+    nodes: Slice<V1Node>,
+    facts: Slice<V1Fact>,
+    body: u32,
+    upper: u32,
+    out: *Vec<u8, .A = A, .allocator = alloc>,
+) -> !DecideAllocErr(alloc) void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        read(nodes, facts, .heap)
+            and modify(out, A.as(Allocator).alloc_state_view(alloc))
+            and kill(out.buffer())
+            and write(.heap)
+            and kill(.heap)
+            and system(),
+{
+    deliver_alloc<alloc>(try_encode_v1_task_into(nodes, facts, body, upper, out))
+}
+
+pub fn try_encode_v1_task(nodes: Slice<V1Node>, facts: Slice<V1Fact>, body: u32, upper: u32) -> !AllocErr Vec<u8, .A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    var out = Vec<u8, .A = A, .allocator = allocator>.new();
+    try_encode_v1_task_into(nodes, facts, body, upper, out.ref)!;
+    out
+}
+
+pub fn encode_v1_task(
+    nodes: Slice<V1Node>,
+    facts: Slice<V1Fact>,
+    body: u32,
+    upper: u32,
+) -> !DecideAllocErr(allocator) Vec<u8, .A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    deliver_alloc<allocator>(try_encode_v1_task<.A = A, .allocator = allocator>(nodes, facts, body, upper))
+}
+
+pub fn try_encode_v1_proof_into(task: Slice<u8>, steps: Slice<V1Step>, out: *Vec<u8, .A = A, .allocator = alloc>) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        read(task, steps, .heap)
+            and modify(out, A.as(Allocator).alloc_state_view(alloc))
+            and kill(out.buffer())
+            and write(.heap)
+            and kill(.heap)
+            and system(),
+{
+    let needed = 8usize + task.len() + 12usize * steps.len();
+    out.try_reserve(needed)!;
+    push_word_le(out, MMP1_MAGIC)!;
+    out.try_extend_from_slice(task)!;
+    push_word_le(out, steps.len().as(u32))!;
+    for i in 0usize..steps.len() {
+        steps[i].* match {
+            .fact(idx) => {
+                push_word_le(out, 0u32)!;
+                push_word_le(out, idx)!;
+                push_word_le(out, 0u32)!;
+            },
+            .refl(node) => {
+                push_word_le(out, 1u32)!;
+                push_word_le(out, node)!;
+                push_word_le(out, 0u32)!;
+            },
+            .merge(a, b) => {
+                push_word_le(out, 2u32)!;
+                push_word_le(out, a)!;
+                push_word_le(out, b)!;
+            },
+            .park(row) => {
+                push_word_le(out, 3u32)!;
+                push_word_le(out, row)!;
+                push_word_le(out, 0u32)!;
+            },
+        }
+    }
+}
+
+pub fn encode_v1_proof_into(task: Slice<u8>, steps: Slice<V1Step>, out: *Vec<u8, .A = A, .allocator = alloc>) -> !DecideAllocErr(alloc) void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes
+        read(task, steps, .heap)
+            and modify(out, A.as(Allocator).alloc_state_view(alloc))
+            and kill(out.buffer())
+            and write(.heap)
+            and kill(.heap)
+            and system(),
+{
+    deliver_alloc<alloc>(try_encode_v1_proof_into(task, steps, out))
+}
+
+pub fn try_encode_v1_proof(task: Slice<u8>, steps: Slice<V1Step>) -> !AllocErr Vec<u8, .A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    var out = Vec<u8, .A = A, .allocator = allocator>.new();
+    try_encode_v1_proof_into(task, steps, out.ref)!;
+    out
+}
+
+pub fn encode_v1_proof(task: Slice<u8>, steps: Slice<V1Step>) -> !DecideAllocErr(allocator) Vec<u8, .A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    deliver_alloc<allocator>(try_encode_v1_proof<.A = A, .allocator = allocator>(task, steps))
+}

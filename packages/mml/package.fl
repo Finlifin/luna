@@ -1,0 +1,9 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.packages",
+    name: "mml",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    description: "Library-level Matching mu-Logic proof construction, comptime checking and standalone certificate replay",
+    dependencies: { std: { namespace: "lang.flurry" } },
+}

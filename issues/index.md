@@ -1899,14 +1899,9 @@ DR-0004 请在上述提交后一并合入 `codex/reviewed-semantics` 的 `b03474
 
 在该工作树使用主树 release luna、工作树 library、`luna test <包路径> --sysroot library --cache-dir /tmp/silver-rollout/cache -j 6` 串行运行上述八包及 tmp/demos/shared/controls、atelier 和 gallery，共 155 项通过。Linux 默认构建、四页交互、缩放、窄屏新建请求和右键编辑已回放。CPU 八轮对照、Vulkan 和 WebGPU 检查见 [Atelier](../tmp/demos/atelier/README.md)。Rules 中位数增加 0.039 ms，Weekly 首帧成本增加。未测 Windows 虚拟机。`luna lock packages --check` 仍有 78 项其他包的既有差异。
 
-### 2026-12-20 · Proposal 0014 阶段 A 待集成
+### 2026-12-25 · Proposal 0014 纯用户态库 `packages/mml` 重构待集成
 
-@hydrogen，请从 `codex/mml-stage-a` 合入阶段 A。基线为 `dev` 的 `755ca4b7`，工作树入口为 `tmp/mml-stage-a`。包含审批记录 `9ab06395`、`compiler-neo/mml` 独立重放包和参考检查器、umbrella 成员及文档。未合入或推送。
-
-在该工作树用主树 release luna 和本树 library 检查 `luna_mml` 成员与格式，6 项原生测试通过，独立参考检查器与原生消费包的 33 组结果一致。复现见 [luna_mml](../compiler-neo/mml/README.md)。仅支持全局正片段，未接入 host IIR 的义务签发或交付。
-
-### 2026-12-20 · Proposal 0014 阶段 B–D 封闭片段待集成
-
-@hydrogen，请从 `tmp/mml-stage-a` 的 `codex/mml-stage-a` 按顺序集成 `42616b71`（单域推导与同签名导入）、`780fee1a`（驱动优化前单槽检查）、`0238298d`（共享样例、Lean 重放定理和成本对照）。同一分支在 `dev` 的 `755ca4b7` 上已有 `9ab06395`、`4062f214`。尚未合入或推送。注意主线同期改动了 driver 和模块路径语法。
-
-工作树根目录用 `python3 -B development/check.py --timeout 600 -- build -p luna --release` 构建匹配此基线的 Stage-0。以 `/home/fin/luna/target/cargo/release/luna`、本树 library、`--engine native --cache-dir /tmp/luna-mml-c -j 6` 跑 `compiler-neo/mml` 和 `compiler-neo/driver`，分别 11/11、357/357 通过。独立参考与原生重放 33 组一致。`formal/` 下 `lake build` 通过。详见 [Flurry 入口](../compiler-neo/mml/README.md)和 [Lean 对照](../formal/README.md)。显式 IIR 请求只检查封闭叶实例，常规构建未启用，V4 仅为离线研究，程序编码仍受信任。
+@hydrogen，请从 `tmp/mml-stage-a` 的 `codex/mml-stage-a` 集成纯库级重构后的 MmL（基线为 `dev` 的 `755ca4b7`，未合入或推送）：
+- **编译器与 sysroot 零改动**：已彻底移除此前对 `compiler-neo/`（`compiler-neo/mml`、`compiler-neo/package.fl`、`compiler-neo/driver` `slot_commit`/`slot.fl`/`slot_vc.fl`）的全部改动；`compiler/`、`compiler-neo/` 与 `library/` 相对基线均为零 diff。
+- **纯用户态 Tier 3 包 `packages/mml`**：无任何 sysroot 特权（`implicit_prelude: false`，仅依赖 `std`），提供运行时依赖 `Allocator` + `DecideAllocErr` 线格式 v1 重放与编码器、单域类型化演算与定理导入重放、以及纯编译期无指针作用域构造器 `CtTheory` 与静态证明门禁 `require_derived` / `require_replayed_v1`。`formal/` 保留独立的 `Slot.lean` / `SlotReplay.lean` 离线形式化对照。合入 `dev` 后请执行 `luna lock packages` 同步 `packages/luna.lock` 校验值。
+- **验证**：Stage-0 `luna fmt --check packages/mml` 通过；`luna test packages/mml` 14/14 原生测试通过（含编译期作用域卫生、跨阶段字节流烘焙重放、自定义 `FixedBufferAllocator` 与 OOM 零存活泄漏、用户态 `slot-v1.sexp` 对齐）；`packages/mml/tests/compare.py` 33 组参考对拍 + 深度 128 共享 DAG + 编译期拒绝门禁全部通过；`formal/` 下 `lake build` 32/32 通过。详见 [packages/mml](../packages/mml/README.md) 与 [Lean 对照](../formal/README.md)。

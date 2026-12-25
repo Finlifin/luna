@@ -1,6 +1,8 @@
+use errors.ReplayErr;
 use std.collections.HashMap;
+use std.mem.{AllocErr, Allocator, DefaultAllocator}
 use std.prelude.*;
-use wire.{Reader, ReplayErr}
+use wire.Reader;
 
 enum Form {
     atom(u32),
@@ -20,16 +22,36 @@ struct Node {
 derive Clone, Copy for Node;
 
 -- IDs are local to a single replay. Only structurally equal forms share an ID.
-struct Arena {
-    ids: HashMap<Form, usize> = HashMap<Form, usize>.new(),
-    nodes: Vec<Node> = Vec<Node>.new(),
-    forms: Vec<Form> = Vec<Form>.new(),
+struct Arena
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    ids: HashMap<Form, usize, .A = A, .allocator = allocator>,
+    nodes: Vec<Node, .A = A, .allocator = allocator>,
+    forms: Vec<Form, .A = A, .allocator = allocator>,
     max_depth: usize,
     max_nodes: usize,
 }
 
-impl Arena {
-    fn intern(*self, form: Form, depth: usize, open_var: bool) -> !ReplayErr Node {
+impl Arena<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn new(max_depth: usize, max_nodes: usize) -> Self {
+        Self {
+            ids: HashMap<Form, usize, .A = A, .allocator = alloc>.new(),
+            nodes: Vec<Node, .A = A, .allocator = alloc>.new(),
+            forms: Vec<Form, .A = A, .allocator = alloc>.new(),
+            max_depth: max_depth,
+            max_nodes: max_nodes,
+        }
+    }
+
+    fn intern(*self, form: Form, depth: usize, open_var: bool) -> ![AllocErr, ReplayErr] Node {
         return error ReplayErr.Budget while depth > self.max_depth.*;
         if self.ids.get(form) is id? do {
             return self.nodes.get(id).unwrap();
@@ -37,21 +59,21 @@ impl Arena {
         let id = self.nodes.len();
         return error ReplayErr.Budget while id >= self.max_nodes.*;
         let node = Node { id: id, depth: depth, open_var: open_var }
-        self.nodes.push(node);
-        self.forms.push(form);
-        let _ = self.ids.insert(form, id);
+        self.nodes.try_push(node)!;
+        self.forms.try_push(form)!;
+        let _ = self.ids.try_insert(form, id)!;
         node
     }
 
-    fn join(*self, a: Node, b: Node) -> !ReplayErr Node {
+    fn join(*self, a: Node, b: Node) -> ![AllocErr, ReplayErr] Node {
         self.intern(.join(a.id, b.id), a.depth.max(b.depth) + 1usize, a.open_var or b.open_var)
     }
 
-    fn prev(*self, a: Node) -> !ReplayErr Node {
+    fn prev(*self, a: Node) -> ![AllocErr, ReplayErr] Node {
         self.intern(.prev(a.id), a.depth + 1usize, a.open_var)
     }
 
-    fn decode(*self, input: *Reader) -> !ReplayErr void {
+    fn decode(*self, input: *Reader) -> ![AllocErr, ReplayErr] void {
         let tag = input.word()!;
         let a = input.word()!;
         let b = input.word()!;
@@ -84,14 +106,14 @@ impl Arena {
 
     -- One outer binder, one substitution environment. Increasing input IDs
     -- guarantee that both children have already been substituted.
-    fn plug(*self, body: Node, arg: Node, fuel: usize) -> !ReplayErr Node {
+    fn plug(*self, body: Node, arg: Node, fuel: usize) -> ![AllocErr, ReplayErr] Node {
         return body while not body.open_var;
         return error ReplayErr.Budget while body.id >= fuel;
 
         -- Ignore unrelated open subgraphs when generating substituted nodes.
-        var needed = Vec<bool>.new();
-        for j in 0usize..body.id + 1usize {
-            needed.push(false);
+        var needed = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(body.id + 1usize)!;
+        for _ in 0usize..body.id + 1usize {
+            needed.try_push(false)!;
         }
         needed.set(body.id, true);
         var next = body.id + 1usize;
@@ -109,21 +131,21 @@ impl Arena {
                 _ => {},
             }
         }
-        var memo = Vec<Node>.new();
+        var memo = Vec<Node, .A = A, .allocator = alloc>.try_with_capacity(body.id + 1usize)!;
         for i in 0usize..body.id + 1usize {
             let original = self.nodes.get(i).unwrap();
             if not needed.get(i).unwrap() or not original.open_var {
-                memo.push(original);
+                memo.try_push(original)!;
                 continue;
             }
             let form = self.forms.get(i).unwrap();
             let result = form match {
-                .atom(_) => self.nodes.get(i).unwrap(),
+                .atom(_) => original,
                 .bound => arg,
                 .prev(a) => self.prev(memo.get(a).unwrap())!,
                 .join(a, b) => self.join(memo.get(a).unwrap(), memo.get(b).unwrap())!,
             }
-            memo.push(result);
+            memo.try_push(result)!;
         }
         memo.get(body.id).unwrap()
     }

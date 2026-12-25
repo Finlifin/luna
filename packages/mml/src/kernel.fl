@@ -1,25 +1,57 @@
 use builtin.fmt.{ByteWriter, Display}
+use errors.{Limits, ReplayErr, deliver_replay_alloc}
 use pattern.{Arena, Node}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
-use wire.{Reader, ReplayErr}
+use wire.{MMP1_MAGIC, MMT1_MAGIC, Reader}
 
-pub struct Limits {
-    pub bytes: usize = 1048576usize,
-    pub nodes: usize = 65536usize,
-    pub depth: usize = 4096usize,
-    pub substitutions: usize = 65536usize,
-    pub facts: usize = 32768usize,
-    pub steps: usize = 65536usize,
-}
-
-derive Clone, Copy for Limits;
-
-pub struct CheckedJudgment {
-    pub canonical_task: Vec<u8>,
+{-
+    Reconstructed judgment for the positive fixed-point fragment (`MMT1`/`MMP1`),
+    retaining an owned snapshot of the authoritative task and the sorted set of
+    reachable global assumptions.
+-}
+pub struct CheckedJudgment
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub canonical_task: Vec<u8, .A = A, .allocator = allocator>,
     pub body: u32,
     pub upper: u32,
-    pub used_assumptions: Vec<u32>,
-    pub used_theorems: Vec<u32>,
+    pub used_assumptions: Vec<u32, .A = A, .allocator = allocator>,
+    pub used_theorems: Vec<u32, .A = A, .allocator = allocator>,
+}
+
+impl CheckedJudgment<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub spec fn task_view(*self) -> MemoryView {
+        self.canonical_task.buffer()
+    }
+
+    pub fn task_bytes(*self) -> &self.task_view() Slice<u8> {
+        self.canonical_task.as_slice()
+    }
+
+    pub spec fn assumptions_view(*self) -> MemoryView {
+        self.used_assumptions.buffer()
+    }
+
+    pub fn assumptions(*self) -> &self.assumptions_view() Slice<u32> {
+        self.used_assumptions.as_slice()
+    }
+
+    pub spec fn theorems_view(*self) -> MemoryView {
+        self.used_theorems.buffer()
+    }
+
+    pub fn theorems(*self) -> &self.theorems_view() Slice<u32> {
+        self.used_theorems.as_slice()
+    }
 }
 
 struct Inclusion {
@@ -42,19 +74,33 @@ derive Clone, Copy for Inclusion;
 derive Clone, Copy for Source;
 derive Clone, Copy for Row;
 
-struct Proof {
-    rows: Vec<Row> = Vec<Row>.new(),
-    facts: Vec<Inclusion> = Vec<Inclusion>.new(),
+struct Proof
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    rows: Vec<Row, .A = A, .allocator = allocator>,
+    facts: Vec<Inclusion, .A = A, .allocator = allocator>,
     patterns: usize,
 }
 
-impl Proof {
+impl Proof<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn new(patterns: usize) -> Self {
+        Self { rows: Vec<Row, .A = A, .allocator = alloc>.new(), facts: Vec<Inclusion, .A = A, .allocator = alloc>.new(), patterns: patterns }
+    }
+
     fn lookup(*self, i: usize) -> !ReplayErr Inclusion {
         let row = self.rows.get(i).ok_or(ReplayErr.BadReference)!;
         row.value
     }
 
-    fn step(*self, arena: *Arena, op: u32, x: usize, y: usize) -> !ReplayErr void {
+    fn step(*self, arena: *Arena<.A = A, .allocator = alloc>, op: u32, x: usize, y: usize) -> ![AllocErr, ReplayErr] void {
         let row = op match {
             0u32 if y == 0usize => {
                 let value = self.facts.get(x).ok_or(ReplayErr.BadReference)!;
@@ -74,18 +120,18 @@ impl Proof {
             },
             _ => return error ReplayErr.InvalidEncoding,
         }
-        self.rows.push(row);
+        self.rows.try_push(row)!;
     }
 
     -- Backward reachability counts only the premises used by the final row.
-    fn dependencies(*self, root: usize) -> Vec<u32> {
-        var live = Vec<bool>.new();
-        var used = Vec<bool>.new();
-        for i in 0usize..self.rows.len() {
-            live.push(false);
+    fn dependencies(*self, root: usize) -> !AllocErr Vec<u32, .A = A, .allocator = alloc> {
+        var live = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(self.rows.len())!;
+        var used = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(self.facts.len())!;
+        for _ in 0usize..self.rows.len() {
+            live.try_push(false)!;
         }
-        for i in 0usize..self.facts.len() {
-            used.push(false);
+        for _ in 0usize..self.facts.len() {
+            used.try_push(false)!;
         }
         live.set(root, true);
         var i = root + 1usize;
@@ -104,10 +150,10 @@ impl Proof {
                 .refl => {},
             }
         }
-        var result = Vec<u32>.new();
+        var result = Vec<u32, .A = A, .allocator = alloc>.new();
         for j in 0usize..used.len() {
             if used.get(j).unwrap() {
-                result.push(j.as(u32));
+                result.try_push(j.as(u32))!;
             }
         }
         result
@@ -115,20 +161,21 @@ impl Proof {
 }
 
 -- MMT1 and MMP1 are little-endian. All counts are checked before allocation.
-pub fn replay(
+pub fn try_replay(
     task: Slice<u8>,
     certificate: Slice<u8>,
     .limits: Limits = Limits {},
-) -> !ReplayErr CheckedJudgment
+) -> ![AllocErr, ReplayErr] CheckedJudgment<.A = A, .allocator = allocator>
 where
-    outcomes read(task, certificate, .heap) and modify(.heap) and kill(.heap) and system(),
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
 {
-    return error ReplayErr.Budget while task.len() > limits.bytes
-        or certificate.len() > limits.bytes - task.len();
+    return error ReplayErr.Budget while task.len() > limits.bytes or certificate.len() > limits.bytes - task.len();
     var input = Reader { data: task }
     var code = Reader { data: certificate }
-    input.expect(0x31544D4Du32)!;
-    code.expect(0x31504D4Du32)!;
+    input.expect(MMT1_MAGIC)!;
+    code.expect(MMP1_MAGIC)!;
     return error ReplayErr.Truncated while certificate.len() - code.offset < task.len();
     for i in 0usize..task.len() {
         return error ReplayErr.TaskMismatch while certificate[code.offset + i].* != task[i].*;
@@ -140,17 +187,17 @@ where
     let upper = input.word()!;
     let steps = code.word()!.as(usize);
     return error ReplayErr.Budget while n > limits.nodes or count > limits.facts or steps > limits.steps;
-    var arena = Arena { max_depth: limits.depth, max_nodes: limits.nodes }
-    for i in 0usize..n {
+    var arena = Arena<.A = A, .allocator = allocator>.new(limits.depth, limits.nodes);
+    for _ in 0usize..n {
         arena.decode(input.ref)!;
     }
     let expression = arena.nodes.get(body.as(usize)).ok_or(ReplayErr.BadReference)!;
     let bound = arena.closed(upper.as(usize))!;
-    var proof = Proof { patterns: n }
-    for i in 0usize..count {
+    var proof = Proof<.A = A, .allocator = allocator>.new(n);
+    for _ in 0usize..count {
         let lhs = arena.closed(input.word()!.as(usize))!;
         let rhs = arena.closed(input.word()!.as(usize))!;
-        proof.facts.push(Inclusion { lhs: lhs, rhs: rhs });
+        proof.facts.try_push(Inclusion { lhs: lhs, rhs: rhs })!;
     }
     input.finish()!;
     for i in 0usize..steps {
@@ -164,14 +211,17 @@ where
             let row = proof.lookup(x)!;
             let expected = arena.plug(expression, bound, limits.substitutions)!;
             return error ReplayErr.WrongGoal while row.lhs.id != expected.id or row.rhs.id != bound.id;
-            var owned = Vec<u8>.new();
-            owned.extend_from_slice(task);
-            return CheckedJudgment {
+            var owned = Vec<u8, .A = A, .allocator = allocator>.try_with_capacity(task.len())!;
+            owned.try_extend_from_slice(task)!;
+            let deps = proof.dependencies(x)!;
+            return CheckedJudgment<
+                .A = A,
+                .allocator = allocator> {
                 canonical_task: owned,
                 body: body,
                 upper: upper,
-                used_assumptions: proof.dependencies(x),
-                used_theorems: Vec<u32>.new(),
+                used_assumptions: deps,
+                used_theorems: Vec<u32, .A = A, .allocator = allocator>.new(),
             }
         }
         proof.step(arena.ref, op, x, y)!;
@@ -180,7 +230,25 @@ where
     error ReplayErr.Unfinished
 }
 
-impl Display for CheckedJudgment {
+pub fn replay(
+    task: Slice<u8>,
+    certificate: Slice<u8>,
+    .limits: Limits = Limits {},
+) -> !DecideAllocErr(allocator) !ReplayErr CheckedJudgment<.A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    deliver_replay_alloc<allocator>(try_replay<.A = A, .allocator = allocator>(task, certificate, .limits = limits))
+}
+
+impl Display for CheckedJudgment<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
     fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
         output.write_str("(judgment (subset (mu (node ")!;
         self.body.fmt(output)!;

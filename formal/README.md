@@ -37,9 +37,9 @@ LEAN
 
 ## Proposal 0014 阶段 D · 两出口单槽片段
 
-[Slot](Flurry/Slot.lean) 用现有的 `Cmd`、`run` 和单槽堆给程序树赋义。入口带一个布尔值和一份完整的存活单元。成功写 7，版本加一，代际不变。失败原样交回，无事件。只观察成功与错误的区别。[共享程序](slot-v1.sexp) 同时由 [Flurry 驱动集成测试](../compiler-neo/driver/src/slot.fl) 和 Lean 的后序编码检查。改动任一侧都需要再核对该文件。
+[Slot](Flurry/Slot.lean) 用现有的 `Cmd`、`run` 和单槽堆给程序树赋义。入口带一个布尔值和一份完整的存活单元。成功写 7，版本加一，代际不变。失败原样交回，无事件。只观察成功与错误的区别。[共享程序](slot-v1.sexp) 同时由 [Flurry 用户态 `packages/mml` 单槽模型测试](../packages/mml/src/deduction_tests.fl) 和 Lean 的后序编码检查。改动任一侧都需要再核对该文件。
 
-[SlotReplay](Flurry/SlotReplay.lean) 比较两个信任边界。这里比较的是同一个 Lean 模型里的语义检查，Flurry 的五行 MmL 推导另由阶段 C 的原生测试覆盖。
+[SlotReplay](Flurry/SlotReplay.lean) 比较两个信任边界。这里比较的是同一个 Lean 模型里的语义检查，Flurry 的五行 MmL 推导另由 `packages/mml` 的原生测试覆盖。
 
 - V3 收到两个入口的历史，逐一核对出口和值序列。`v3_conditional` 要求外部提供两个历史与程序执行对应的等式。这正是接受错误验证条件会留下的缺口。
 - V4 还收到两条规则序列。检查器按消费者给出的程序取分支、字节和返回值，核对每一步和完整历史。`walk_sound` 通过对程序结构归纳把轨迹还原到 `Cmd`。`v4_sound` 由检查成功推出 `Correct c v`，对两个入口、任意旧值、版本和代际成立。`checked_example` 由 Lean 内核归约具体证书。两条定理的 `#print axioms` 结果均为 `propext`、`Quot.sound`。
