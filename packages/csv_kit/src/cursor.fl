@@ -160,7 +160,7 @@ impl CsvFieldEvent {
     pub fn write_unescaped(self, input: str, out: *W, .quote_char: u8 = 34u8) -> !W.Err void
     where
         W :- ByteWriter,
-        outcomes modify(out) and read(input, .heap, .external) and write(.heap, .external) and kill(.heap, .external) and system(),
+        outcomes modify(out) and read(input) and io_effect(),
     {
         let raw? = self.raw_slice(input) else { return; }
         if self.has_escaped_quote { write_quote_runs(raw, quote_char, QuoteMode.unescape, out) } else { out.write_str(raw) }
@@ -373,8 +373,7 @@ impl CsvCursor {
         -- ASCII delimiters, quotes and whitespace can only meet a
         -- UTF-8 scalar at its boundary. Custom high bytes may split it.
         if delimiter >= 128u8 or self.options.quote_char.* >= 128u8 {
-            return error CsvErr.InvalidUtf8 while not self.input.is_char_boundary(start.as(u64))
-                or not self.input.is_char_boundary(end.as(u64));
+            return error CsvErr.InvalidUtf8 while not self.input.is_char_boundary(start.as(u64)) or not self.input.is_char_boundary(end.as(u64));
         }
 
         var next_pos = after;
@@ -424,15 +423,18 @@ impl CsvCursor {
         }
         let col = self.col.*;
         let field = self.scan_field()!;
-        CsvStep.field(CsvFieldEvent {
-            row_index: record_idx,
-            col_index: col,
-            start_offset: field.start.as(u64),
-            end_offset: field.end.as(u64),
-            quoted: field.quoted,
-            has_escaped_quote: field.escaped,
-            is_header: is_header,
-        })
+        CsvStep
+            .field(
+                CsvFieldEvent {
+                    row_index: record_idx,
+                    col_index: col,
+                    start_offset: field.start.as(u64),
+                    end_offset: field.end.as(u64),
+                    quoted: field.quoted,
+                    has_escaped_quote: field.escaped,
+                    is_header: is_header,
+                },
+            )
     }
 }
 

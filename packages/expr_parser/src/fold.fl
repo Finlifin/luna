@@ -1,7 +1,7 @@
 use ast.{ExprNode, ExprTree, Value}
 use eval.{eval_binary_eager, eval_builtin_call, eval_unary_value, short_circuit}
 use frames.Frames;
-use std.mem.{AllocErr, Allocator}
+use std.mem.{AllocErr, Allocator, realloc_effect}
 use std.prelude.*;
 
 -- Fold only completed subexpressions. Domain errors stay in the tree for
@@ -61,13 +61,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(tree, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(tree.nodes.sub_view(0usize, tree.nodes.length()))
-            and kill(.heap)
-            and system(),
+    outcomes realloc_effect(tree, tree.nodes.live_view(), alloc),
 {
     var work = Frames<Fold, .A = A, .allocator = alloc>.new();
     var args = Vec<Value, .A = A, .allocator = alloc>.new();

@@ -76,9 +76,8 @@ where
         requires returns_only(join),
         requires returns_only(transfer),
         outcomes
-            modify(self, seed'cell, join'cell, transfer'cell)
-                and verification.read(graph, .external)
-                and verification.write(.external)
+            modify(self, seed'cell, join'cell, transfer'cell, .external)
+                and read(graph)
                 and kill(.external)
                 and system()
                 and connect(seed'cell, self)

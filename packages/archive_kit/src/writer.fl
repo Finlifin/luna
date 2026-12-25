@@ -12,7 +12,7 @@ pub struct Entry {
 derive Clone, Copy for Entry;
 
 impl AsCell for Entry {
-    spec fn as_cell(self) -> verification.MemoryView = verification.union_view(self.name, self.bytes, self.exports);
+    spec fn as_cell(self) -> MemoryView = union_view(self.name, self.bytes, self.exports);
 }
 
 impl Entry {
@@ -57,7 +57,7 @@ fn header(out: *Cursor, label: str, size: usize) -> !BinaryErr void {
 
 fn encode(out: *Cursor, entries: Slice<Entry>, count: usize, length: usize) -> !BinaryErr void
 where
-    outcomes modify(out, out.*'cell) and read(entries'cell) and read(.heap) and write(.heap) and kill(out.*) and system(),
+    outcomes modify(out, out.*'cell, .heap) and read(entries'cell) and kill(out.*) and system(),
 {
     out.write_str(MAGIC)!;
     if count > 0usize {
@@ -99,7 +99,7 @@ where
 -- Inputs must not overlap the destination. Validate all lengths before writing.
 pub fn write_into(output: Slice<u8>, entries: Slice<Entry>) -> !ArchiveErr usize
 where
-    outcomes modify(output) and read(entries'cell) and read(.heap) and write(.heap) and kill(output) and system(),
+    outcomes modify(output, .heap) and read(entries'cell) and kill(output) and system(),
 {
     var length = 4usize;
     var count = 0usize;

@@ -131,7 +131,7 @@ where
     if len == 0 {
         return (spans, false);
     }
-    let ptr = unsafe { text.ptr() };
+    let ptr = unsafe { text.ptr() }
     var line_start: usize = 0;
     var i: usize = 0;
     while i < len {
@@ -159,7 +159,7 @@ where
     if len == 0 {
         return (lines, false);
     }
-    let ptr = unsafe { text.ptr() };
+    let ptr = unsafe { text.ptr() }
     var line_start: usize = 0;
     var h: u64 = 14695981039346656037u64;
     var i: usize = 0;
@@ -188,8 +188,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(out, A.as(Allocator).alloc_state_view(alloc)) and kill(out.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+    outcomes out.grow_effect(alloc),
 {
     if value == 0 {
         out.push_str("0")!;

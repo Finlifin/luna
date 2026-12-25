@@ -7,7 +7,7 @@
 use bit_set.BitSet;
 use bit_types.{BitRange, BitSetErr}
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
 use std.prelude.*;
 
 pub struct RunBitmap
@@ -29,6 +29,9 @@ where
         self.runs.buffer()
     }
 
+    pub spec fn grow_effect(*self, allocator: *A) -> MemoryEffect = realloc_effect(self, self.buffer(), allocator);
+    spec fn storage_effect(*self, allocator: *A) -> MemoryEffect = realloc_effect(self, self.runs.storage_view(), allocator);
+
     pub fn new() -> Self {
         RunBitmap<.A = A, .allocator = alloc> { runs: Vec<BitRange, .A = A, .allocator = alloc>.new() }
     }
@@ -39,7 +42,7 @@ where
 
     pub fn clear_all(*self)
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.runs.sub_view(0usize, self.runs.length())) and kill(.heap) and system(),
+        outcomes modify(self) and kill(self.runs.live_view()) and heap_effect(),
     {
         self.runs.clear();
     }
@@ -140,13 +143,7 @@ where
     -- Inserts half-open run `[start, end)`, coalescing any overlapping or adjacent runs.
     pub fn insert_range(*self, start: usize, end: usize) -> !DecideAllocErr(alloc) !BitSetErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.runs.storage_view())
-                and kill(.heap)
-                and system(),
+        outcomes self.storage_effect(alloc),
     {
         return error BitSetErr.InvalidRunRange while start >= end;
         deliver_alloc<alloc>(self.insert_range_raw(start, end))
@@ -178,13 +175,7 @@ where
     -- Clears half-open range `[start, end)`, splitting or trimming affected runs.
     pub fn remove_range(*self, start: usize, end: usize) -> !DecideAllocErr(alloc) !BitSetErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.runs.storage_view())
-                and kill(.heap)
-                and system(),
+        outcomes self.storage_effect(alloc),
     {
         return error BitSetErr.InvalidRunRange while start >= end;
         deliver_alloc<alloc>(self.remove_range_raw(start, end))
@@ -199,13 +190,7 @@ where
 
     pub fn set(*self, bit: usize) -> !DecideAllocErr(alloc) bool
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.runs.storage_view())
-                and kill(.heap)
-                and system(),
+        outcomes self.storage_effect(alloc),
     {
         deliver_alloc<alloc>(self.set_raw(bit))
     }
@@ -218,13 +203,7 @@ where
 
     pub fn clear(*self, bit: usize) -> !DecideAllocErr(alloc) bool
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.runs.storage_view())
-                and kill(.heap)
-                and system(),
+        outcomes self.storage_effect(alloc),
     {
         deliver_alloc<alloc>(self.clear_raw(bit))
     }
@@ -265,13 +244,7 @@ where
         B: Type,
         requires B :- Allocator,
         quote b: lift *B,
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(other, .heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.grow_effect(alloc) and read(other),
     {
         deliver_alloc<alloc>(self.union_with_raw(other.runs_slice()))
     }
@@ -303,13 +276,7 @@ where
         B: Type,
         requires B :- Allocator,
         quote b: lift *B,
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(other, .heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.grow_effect(alloc) and read(other),
     {
         deliver_alloc<alloc>(self.intersect_with_raw(other.runs_slice()))
     }
@@ -345,13 +312,7 @@ where
         B: Type,
         requires B :- Allocator,
         quote b: lift *B,
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(other, .heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.grow_effect(alloc) and read(other),
     {
         deliver_alloc<alloc>(self.difference_with_raw(other.runs_slice()))
     }

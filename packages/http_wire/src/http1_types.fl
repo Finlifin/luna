@@ -5,7 +5,7 @@
 -}
 use scan_simd.is_tchar_lut;
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.mem.{AllocErr, Allocator, DefaultAllocator, realloc_effect}
 use std.prelude.*;
 use std.string.String;
 use wire.WireErr;
@@ -465,16 +465,7 @@ where
 
     pub fn append(*self, name: str, value: str) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(name)
-                and read(value)
-                and kill(self.storage.buffer())
-                and kill(self.spans.buffer())
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, union_view(self.storage.buffer(), self.spans.buffer()), alloc) and read(name, value),
     {
         let ns: u64 = self.storage.len().as(u64);
         self.storage.push_str(name)!;

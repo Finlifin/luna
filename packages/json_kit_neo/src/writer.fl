@@ -20,14 +20,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(out, A.as(Allocator).alloc_state_view(alloc))
-            and read(s)
-            and kill(out.buffer())
-            and read(.heap)
-            and write(.heap)
-            and kill(.heap)
-            and system(),
+    outcomes out.grow_effect(alloc) and read(s),
 {
     let sl = unsafe { Slice<u8>.from_raw_parts(s.ptr().addr(), s.len()) }
     out.try_extend_from_slice(sl) match {
@@ -42,8 +35,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(out, A.as(Allocator).alloc_state_view(alloc)) and kill(out.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+    outcomes out.grow_effect(alloc),
 {
     out.try_push(b) match {
         _! => {},
@@ -57,14 +49,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(out, A.as(Allocator).alloc_state_view(alloc))
-            and read(key)
-            and kill(out.buffer())
-            and read(.heap)
-            and write(.heap)
-            and kill(.heap)
-            and system(),
+    outcomes out.grow_effect(alloc) and read(key),
 {
     let klen = key.len();
     let extra = if leading_comma { 4usize } else { 3usize }
@@ -85,14 +70,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(out, A.as(Allocator).alloc_state_view(alloc))
-            and read(s)
-            and kill(out.buffer())
-            and read(.heap)
-            and write(.heap)
-            and kill(.heap)
-            and system(),
+    outcomes out.grow_effect(alloc) and read(s),
 {
     let len = s.len();
     out.try_reserve(len.wrapping_add(2usize)) match {
@@ -101,7 +79,7 @@ where
     }
     write_byte(out, 0x22u8)!;
 
-    let base = unsafe { s.ptr() };
+    let base = unsafe { s.ptr() }
     var chunk_start: usize = 0usize;
     var i: usize = 0usize;
     while i < len {
@@ -184,14 +162,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(out, A.as(Allocator).alloc_state_view(alloc))
-            and read(v)
-            and kill(out.buffer())
-            and read(.heap)
-            and write(.heap)
-            and kill(.heap)
-            and system(),
+    outcomes out.grow_effect(alloc) and read(v),
 {
     let old_len = out.len();
     if out.spare_capacity_len() >= 32usize {

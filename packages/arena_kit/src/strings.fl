@@ -1,5 +1,5 @@
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use std.string.String;
 use typed.{ArenaErr, ArenaKey, Checkpoint, TypedArena}
@@ -55,6 +55,10 @@ where
 
     pub spec fn buffer(*self) -> MemoryView = self.prefix_view(self.slabs.length());
 
+    spec fn insert_effect(*self, allocator: *A, text: MemoryView) -> MemoryEffect {
+        realloc_effect(self, union_view(self.slabs.buffer(), self.ranges.directory()), allocator) and read(text)
+    }
+
     pub fn len(*self) -> usize = self.ranges.len();
     pub fn is_empty(*self) -> bool = self.ranges.is_empty();
     pub fn slab_count(*self) -> usize = self.slabs.len();
@@ -109,14 +113,7 @@ where
 
     pub fn try_insert(*self, text: str) -> !AllocErr StringKey
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(text, .heap)
-                and verification.write(.heap)
-                and kill(self.slabs.buffer())
-                and kill(self.ranges.directory())
-                and kill(.heap)
-                and system(),
+        outcomes self.insert_effect(alloc, text),
     {
         let span = self.append(text)!;
         let key = self.ranges.try_insert(span)! {
@@ -130,27 +127,14 @@ where
 
     pub fn insert(*self, text: str) -> !DecideAllocErr(alloc) StringKey
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(text, .heap)
-                and verification.write(.heap)
-                and kill(self.slabs.buffer())
-                and kill(self.ranges.directory())
-                and kill(.heap)
-                and system(),
+        outcomes self.insert_effect(alloc, text),
     {
         deliver_alloc<alloc>(self.try_insert(text))
     }
 
     pub fn rollback(*self, saved: Checkpoint) -> !ArenaErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, self.buffer(), alloc),
     {
         self.ranges.rollback(saved)!;
         self.trim_slabs();
@@ -158,13 +142,7 @@ where
 
     pub fn clear(*self)
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, self.buffer(), alloc),
     {
         self.ranges.clear();
         self.slabs.clear();

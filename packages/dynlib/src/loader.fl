@@ -23,7 +23,7 @@ pub struct Binding where F: Type {
 }
 
 impl AsCell for Binding<F> where F: Type {
-    spec fn as_cell(self) -> verification.MemoryView = self.owner;
+    spec fn as_cell(self) -> MemoryView = self.owner;
 }
 
 impl Binding<F> where F: Type {

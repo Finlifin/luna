@@ -115,15 +115,13 @@ impl ConcurrentStrings<.Tag = Tag, .A = A, .allocator = alloc> where Tag, A :- A
 
     pub fn is_empty(*self) -> bool = self.len() == 0usize;
 
+    spec fn intern_effect(*self, allocator: *A, text: MemoryView) -> MemoryEffect {
+        modify(self, A.as(Allocator).alloc_state_view(allocator), .external) and read(text) and kill(self.table, .external) and system()
+    }
+
     pub fn try_intern(*self, text: str) -> !AllocErr Idx<Tag>
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(text, .external)
-                and verification.write(.external)
-                and kill(self.table)
-                and kill(.external)
-                and system(),
+        outcomes self.intern_effect(alloc, text),
     {
         let guard = self.table.lock();
         guard.with_ref(|table| table.try_intern(text))
@@ -131,13 +129,7 @@ impl ConcurrentStrings<.Tag = Tag, .A = A, .allocator = alloc> where Tag, A :- A
 
     pub fn intern(*self, text: str) -> !DecideAllocErr(alloc) Idx<Tag>
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(text, .external)
-                and verification.write(.external)
-                and kill(self.table)
-                and kill(.external)
-                and system(),
+        outcomes self.intern_effect(alloc, text),
     {
         deliver_alloc<alloc>(self.try_intern(text))
     }

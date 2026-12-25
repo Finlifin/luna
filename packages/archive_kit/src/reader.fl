@@ -57,7 +57,7 @@ pub struct Archive {
 derive Clone, Copy for Archive;
 
 impl AsCell for Archive {
-    spec fn as_cell(self) -> verification.MemoryView = self.input;
+    spec fn as_cell(self) -> MemoryView = self.input;
 }
 
 pub struct Member {
@@ -70,7 +70,7 @@ pub struct Member {
 derive Clone, Copy for Member;
 
 impl AsCell for Member {
-    spec fn as_cell(self) -> verification.MemoryView = verification.union_view(self.name, self.data);
+    spec fn as_cell(self) -> MemoryView = union_view(self.name, self.data);
 }
 
 impl Member {

@@ -1,5 +1,5 @@
 use indices.Idx;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
 use std.prelude.*;
 
 -- A side table can lag the primary. Holes consume space, never IDs.
@@ -24,15 +24,13 @@ impl SecondaryTable<Tag, T, .A = A, .allocator = alloc> where Tag, T, A :- Alloc
     pub fn is_empty(*self) -> bool = self.len() == 0usize;
     pub fn slot_count(*self) -> usize = self.slots.len();
 
+    spec fn insert_effect(*self, index: usize, allocator: *A) -> MemoryEffect {
+        realloc_effect(self, self.slots.buffer(), allocator) and kill(self.slots.at_view(index))
+    }
+
     pub fn try_insert(*self, id: Idx<Tag>, value: T) -> !AllocErr ?T
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and kill(self.slots.buffer(), self.slots.at_view(id.index()))
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and system(),
+        outcomes self.insert_effect(id.index(), alloc),
     {
         let index = id.index();
         if index >= self.slots.len() {
@@ -56,26 +54,14 @@ impl SecondaryTable<Tag, T, .A = A, .allocator = alloc> where Tag, T, A :- Alloc
 
     pub fn insert(*self, id: Idx<Tag>, value: T) -> !DecideAllocErr(alloc) ?T
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and kill(self.slots.buffer(), self.slots.at_view(id.index()))
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and system(),
+        outcomes self.insert_effect(id.index(), alloc),
     {
         deliver_alloc<alloc>(self.try_insert(id, value))
     }
 
     pub fn remove(*self, id: Idx<Tag>) -> ?T
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and kill(self.slots.at_view(id.index()))
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, self.slots.at_view(id.index()), alloc),
     {
         let previous? = self.slots.replace(id.index(), null) else { return null; }
         let old? = previous else { return null; }
@@ -92,13 +78,7 @@ impl SecondaryTable<Tag, T, .A = A, .allocator = alloc> where Tag, T, A :- Alloc
 
     pub fn clear(*self)
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and kill(self.slots.sub_view(0usize, self.slots.length()))
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, self.slots.live_view(), alloc),
     {
         self.slots.clear();
         self.occupied.* = 0usize;

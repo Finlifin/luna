@@ -8,7 +8,7 @@
 pub use node.{BTreeErr, DEFAULT_MIN_DEGREE, KeyValue}
 use node.{Entry, NO_NODE, Node, key_within_upper, move_tail_preserve_order, node_binary_search, range_bounds_empty, vec_insert_at, vec_remove_at}
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
 use std.prelude.*;
 
 pub struct BTreeMap
@@ -35,6 +35,10 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
+    pub spec fn all_buffers(*self) -> MemoryView = union_view(self.nodes.buffer(), self.free_nodes.buffer());
+    pub spec fn live_buffers(*self) -> MemoryView = union_view(self.nodes.live_view(), self.free_nodes.live_view());
+    pub spec fn mutate_effect(*self, allocator: *A) -> MemoryEffect = realloc_effect(self, self.all_buffers(), allocator);
+
     pub fn with_default_order() -> Self {
         BTreeMap<K, V, .A = A, .allocator = alloc> {
             nodes: Vec<Node<K, V, .A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new(),
@@ -183,7 +187,7 @@ where
     where
         R,
         c: Type.vars.Closure,
-        outcomes modify(self, key, f'cell) and read(.external) and write(.external) and kill(self.nodes.buffer()) and kill(.external) and system(),
+        outcomes modify(self, key, f'cell, .external) and kill(self.nodes.buffer(), .external) and system(),
     {
         let (node_id, entry_idx) = self.locate_key(key) match {
             p? => p,
@@ -295,16 +299,7 @@ where
 
     pub fn insert(*self, key: K, value: V) -> !DecideAllocErr(alloc) ?V
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell, value'cell)
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and connect(key'cell, self)
-                and connect(value'cell, self)
-                and kill(self.nodes.buffer())
-                and kill(self.free_nodes.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.mutate_effect(alloc) and modify(key'cell, value'cell) and connect(key'cell, self) and connect(value'cell, self),
     {
         deliver_alloc<alloc>(self.insert_raw(key, value))
     }
@@ -480,14 +475,7 @@ where
     pub fn remove(*self, key: *K) -> ?V
     where
         requires separated(self, key),
-        outcomes
-            modify(self, key, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.nodes.buffer())
-                and kill(self.free_nodes.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.mutate_effect(alloc) and modify(key),
     {
         return null while self.root.* == NO_NODE;
         let t = self.min_degree.*;
@@ -544,14 +532,7 @@ where
 
     pub fn pop_min(*self) -> ?Tuple<K, V>
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and kill(self.nodes.buffer())
-                and kill(self.free_nodes.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.mutate_effect(alloc),
     {
         let root_id = self.root.*;
         return null while root_id == NO_NODE;
@@ -566,14 +547,7 @@ where
 
     pub fn pop_max(*self) -> ?Tuple<K, V>
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and kill(self.nodes.buffer())
-                and kill(self.free_nodes.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.mutate_effect(alloc),
     {
         let root_id = self.root.*;
         return null while root_id == NO_NODE;
@@ -588,14 +562,7 @@ where
 
     pub fn clear(*self)
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and kill(self.nodes.sub_view(0usize, self.nodes.length()))
-                and kill(self.free_nodes.sub_view(0usize, self.free_nodes.length()))
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, self.live_buffers(), alloc),
     {
         self.nodes.clear();
         self.free_nodes.clear();
@@ -622,7 +589,7 @@ where
     where
         c: Type.vars.Closure,
         requires repeatable(f),
-        outcomes modify(self, f'cell) and read(.external) and write(.external) and kill(self.nodes.buffer()) and kill(.external) and system(),
+        outcomes modify(self, f'cell, .external) and kill(self.nodes.buffer(), .external) and system(),
     {
         return while self.root.* == NO_NODE;
         var node_stack = Array<usize, 64>.from_repeat(0usize);

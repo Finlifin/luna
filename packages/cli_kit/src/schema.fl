@@ -4,7 +4,7 @@ use cli.{ArgDescriptor, ArgValue, CliErr}
 use matched.CommandMatch;
 use parse_flags.{MatchedArgMeta, take_next_arg_slice}
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, alloc_effect, realloc_effect}
 use std.prelude.*;
 use std.string.String;
 use token.token_bytes;
@@ -189,12 +189,7 @@ where
 {
     pub fn from_spec(cmd_spec: ArgSpec) -> !AllocErr Self
     where
-        outcomes
-            modify(A.as(Allocator).alloc_state_view(alloc))
-                and read(cmd_spec'cell, cmd_spec'reach, .heap)
-                and write(.heap)
-                and kill(.heap)
-                and system(),
+        outcomes alloc_effect(alloc) and read(cmd_spec'cell, cmd_spec'reach),
     {
         let id = String<.A = A, .allocator = alloc>.from_str(cmd_spec.id)!;
         let has_long = cmd_spec.descriptor.long_name matches _?;
@@ -313,16 +308,13 @@ where
         self.nodes.len()
     }
 
+    spec fn node_arg_effect(*self, allocator: *A, node_idx: usize) -> MemoryEffect {
+        realloc_effect(self, self.nodes.at_view(node_idx), allocator)
+    }
+
     pub fn add_arg(*self, cmd_spec: ArgSpec) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(cmd_spec'cell, cmd_spec'reach)
-                and kill(self.nodes.at_view(0usize))
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and system(),
+        outcomes self.node_arg_effect(alloc, 0usize) and read(cmd_spec'cell, cmd_spec'reach),
     {
         self.add_arg_to(0usize, cmd_spec)
     }
@@ -337,13 +329,7 @@ where
     ) -> !AllocErr void
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(id, descriptor'cell, descriptor'reach, value_name, default_value'cell, default_value'reach)
-                and kill(self.nodes.at_view(0usize))
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and system(),
+            self.node_arg_effect(alloc, 0usize) and read(id, descriptor'cell, descriptor'reach, value_name, default_value'cell, default_value'reach),
     {
         self.add_descriptor_to(0usize, id, descriptor, .value_name = value_name, .default_value = default_value, .multiple = multiple)
     }
@@ -359,13 +345,8 @@ where
     ) -> !AllocErr void
     where
         outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(id, descriptor'cell, descriptor'reach, value_name, default_value'cell, default_value'reach)
-                and kill(self.nodes.at_view(node_idx))
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and system(),
+            self.node_arg_effect(alloc, node_idx)
+                and read(id, descriptor'cell, descriptor'reach, value_name, default_value'cell, default_value'reach),
     {
         let cmd_spec = ArgSpec {
             id: id,
@@ -380,14 +361,7 @@ where
 
     pub fn add_arg_to(*self, node_idx: usize, cmd_spec: ArgSpec) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(cmd_spec'cell, cmd_spec'reach)
-                and kill(self.nodes.at_view(node_idx))
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and system(),
+        outcomes self.node_arg_effect(alloc, node_idx) and read(cmd_spec'cell, cmd_spec'reach),
     {
         let node? = self.nodes.get_ref(node_idx) else { return error AllocErr.InvalidLayout; }
         let owned = OwnedArgSpec<.A = A, .allocator = alloc>.from_spec(cmd_spec)!;
@@ -396,14 +370,7 @@ where
 
     pub fn add_subcommand(*self, name: str, .about: str = "", .parent_idx: usize = 0usize, .subcommand_required: bool = false) -> !AllocErr usize
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(name, about)
-                and kill(self.nodes.buffer(), self.nodes.at_view(parent_idx))
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, union_view(self.nodes.buffer(), self.nodes.at_view(parent_idx)), alloc) and read(name, about),
     {
         let child_idx = self.nodes.len();
         return error AllocErr.InvalidLayout while parent_idx >= child_idx;

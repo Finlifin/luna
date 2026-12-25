@@ -7,7 +7,7 @@ use effects.{CacheErr, Eviction, EvictionReason, on_evict}
 use lru.LruCache;
 use queue.{Node, NodeId, Queue}
 use std.collections.{HashMap, Vec}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
 use std.prelude.*;
 
 enum QueueKind {
@@ -59,6 +59,16 @@ where
 {
     pub spec fn all_buffers(*self) -> MemoryView =
         union_view(self.nodes.buffer(), self.index.buffer(), self.ghosts.nodes.buffer(), self.ghosts.index.buffer());
+
+    spec fn mutate_effect(*self, allocator: *A) -> MemoryEffect = realloc_effect(self, self.all_buffers(), allocator);
+
+    spec fn put_effect(*self, allocator: *A, key_cell: MemoryView, value_cell: MemoryView) -> MemoryEffect {
+        self.mutate_effect(allocator) and modify(key_cell, value_cell) and connect(key_cell, self) and connect(value_cell, self)
+    }
+
+    spec fn lookup_with_effect(*self, allocator: *A, key: MemoryView, f_cell: MemoryView) -> MemoryEffect {
+        modify(self, A.as(Allocator).alloc_state_view(allocator), key, f_cell, .external) and kill(self.nodes.buffer(), .external) and system()
+    }
 
     pub fn new(capacity: usize, .small_percent: usize = 10usize) -> !CacheErr Self {
         return error CacheErr.ZeroCapacity while capacity == 0usize;
@@ -151,13 +161,7 @@ where
         R,
         c: Type.vars.Closure,
         requires nonescaping_args(f),
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), key, f'cell)
-                and read(.external)
-                and write(.external)
-                and kill(self.nodes.buffer())
-                and kill(.external)
-                and system(),
+        outcomes self.lookup_with_effect(alloc, key, f'cell),
     {
         let id? = self.index.get_ref(key) else { return null; }
         self.nodes[id.index].meta.hit();
@@ -170,13 +174,7 @@ where
         R,
         c: Type.vars.Closure,
         requires nonescaping_args(f),
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), key, f'cell)
-                and read(.external)
-                and write(.external)
-                and kill(self.nodes.buffer())
-                and kill(.external)
-                and system(),
+        outcomes self.lookup_with_effect(alloc, key, f'cell),
     {
         let id? = self.index.get_ref(key) else { return null; }
         let p? = self.nodes[id.index].payload else { return null; }
@@ -220,15 +218,7 @@ where
 
     pub fn try_put(*self, key: K, value: V) -> !AllocErr ?V
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell, value'cell)
-                and read(.heap)
-                and write(.heap)
-                and connect(key'cell, self)
-                and connect(value'cell, self)
-                and kill(self.all_buffers())
-                and kill(.heap)
-                and system(),
+        outcomes self.put_effect(alloc, key'cell, value'cell),
     {
         let (old, _evicted) = self.put_internal_raw(key, value)!;
         old
@@ -236,15 +226,7 @@ where
 
     pub fn try_put_with_evict(*self, key: K, value: V) -> #on_evict<K, V> !AllocErr ?V
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell, value'cell)
-                and read(.heap)
-                and write(.heap)
-                and connect(key'cell, self)
-                and connect(value'cell, self)
-                and kill(self.all_buffers())
-                and kill(.heap)
-                and system(),
+        outcomes self.put_effect(alloc, key'cell, value'cell),
     {
         let (old, evicted) = self.put_internal_raw(key, value)!;
         if evicted is ev? do {
@@ -255,43 +237,21 @@ where
 
     pub fn put_with_evict(*self, key: K, value: V) -> #on_evict<K, V> !DecideAllocErr(alloc) ?V
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell, value'cell)
-                and read(.heap)
-                and write(.heap)
-                and connect(key'cell, self)
-                and connect(value'cell, self)
-                and kill(self.all_buffers())
-                and kill(.heap)
-                and system(),
+        outcomes self.put_effect(alloc, key'cell, value'cell),
     {
         deliver_alloc<alloc>(self.try_put_with_evict(key, value)#)
     }
 
     pub fn put(*self, key: K, value: V) -> !DecideAllocErr(alloc) ?V
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell, value'cell)
-                and read(.heap)
-                and write(.heap)
-                and connect(key'cell, self)
-                and connect(value'cell, self)
-                and kill(self.all_buffers())
-                and kill(.heap)
-                and system(),
+        outcomes self.put_effect(alloc, key'cell, value'cell),
     {
         deliver_alloc<alloc>(self.try_put(key, value))
     }
 
     pub fn remove(*self, key: *K) -> ?V
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), key)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.all_buffers())
-                and kill(.heap)
-                and system(),
+        outcomes self.mutate_effect(alloc) and modify(key),
     {
         let id? = self.index.remove_ref(key) else { return null; }
         self.detach(id);
@@ -304,13 +264,7 @@ where
 
     pub fn clear(*self)
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.all_buffers())
-                and kill(.heap)
-                and system(),
+        outcomes self.mutate_effect(alloc),
     {
         self.nodes.clear();
         self.index.clear();

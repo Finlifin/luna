@@ -31,13 +31,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(out, A.as(Allocator).alloc_state_view(alloc))
-            and verification.read(.heap)
-            and verification.write(.heap)
-            and kill(out.buffer())
-            and kill(.heap)
-            and system(),
+    outcomes out.grow_effect(alloc),
 {
     if cp <= 127u32 {
         out.push(cp'bitvec[0..7].as(u8))!;
@@ -172,7 +166,7 @@ fn match_expected_codepoint(expected: str, ei: *u64, cp: u32) -> bool {
 -}
 pub fn json_raw_str_equals(raw: str, expected: str) -> !JsonErr bool {
     let raw_len = raw.len();
-    let raw_ptr = unsafe { raw.ptr() };
+    let raw_ptr = unsafe { raw.ptr() }
     let bs_pos = unsafe { find_byte_fast(raw_ptr, raw_len, 92) }
     if bs_pos >= raw_len {
         let exp_len = expected.len();

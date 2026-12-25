@@ -1,7 +1,7 @@
 use builtin.fmt.Debug;
 use builtin.{Slice, Type, bool, str, u16, usize, void}
 use std.collections.Vec;
-use std.mem.{Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
 
 {-
     Pure value descriptors for serialization structure metadata and streaming
@@ -146,14 +146,7 @@ where
 
     pub fn push_field(*self, field: SchemaField) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and connect(field'cell, self)
-                and kill(self.fields.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, self.fields.buffer(), alloc) and connect(field'cell, self),
     {
         deliver_alloc<alloc>(self.fields.try_push(field))
     }

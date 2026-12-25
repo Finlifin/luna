@@ -55,7 +55,7 @@ unsafe fn align_target(api: *Llvm, dst: Handle, src: Handle) -> !LlvmErr void {
 impl:linker Module {
     pub fn link_ir(*self, text: str) -> !LlvmErr void
     where
-        outcomes modify(self) and kill(self) and read(text, .heap, .external) and write(.heap, .external) and kill(.heap, .external) and system(),
+        outcomes external_io_effect(self) and read(text),
     {
         let ctx = self.context.*;
         let api = ctx.api.*;

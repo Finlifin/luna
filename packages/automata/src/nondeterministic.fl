@@ -1,6 +1,6 @@
 use alphabet.{AutomatonErr, CharSet, END, Span, State, deliver, rank}
 use deterministic.Dfa;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc, realloc_effect}
 use std.prelude.*;
 
 struct Edge {
@@ -30,13 +30,7 @@ impl Nfa<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A 
 
     pub fn add_state(*self, .accepting: bool = false) -> !DecideAllocErr(alloc) State
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and kill(self.final_states.buffer())
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, self.final_states.buffer(), alloc),
     {
         let id = self.state_count();
         deliver_alloc<alloc>(self.final_states.try_push(accepting))!;
@@ -49,13 +43,7 @@ impl Nfa<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A 
 
     pub fn epsilon(*self, source: State, target: State) -> !DecideAllocErr(alloc) !AutomatonErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and kill(self.edges.buffer())
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, self.edges.buffer(), alloc),
     {
         self.check(source)!;
         self.check(target)!;
@@ -64,13 +52,7 @@ impl Nfa<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A 
 
     pub fn on_char(*self, source: State, ch: char, target: State) -> !DecideAllocErr(alloc) !AutomatonErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and kill(self.edges.buffer())
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, self.edges.buffer(), alloc),
     {
         self.check(source)!;
         self.check(target)!;
@@ -82,14 +64,7 @@ impl Nfa<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A 
     where
         B :- Allocator,
         quote other: lift *B,
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(set)
-                and kill(self.edges.buffer())
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, self.edges.buffer(), alloc) and read(set),
     {
         self.check(source)!;
         self.check(target)!;

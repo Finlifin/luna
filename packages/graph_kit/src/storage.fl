@@ -1,6 +1,6 @@
 use builtin.iterator.emit_item;
 use collections_ext.{DirectedGraphView, EdgeDirection, GraphErr, GraphView}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
 use std.prelude.*;
 
 struct Vertex where N, A :- Allocator, quote allocator: lift *A {
@@ -41,16 +41,13 @@ impl Graph<N, E, .A = A, .allocator = alloc> where N, E, A :- Allocator, quote a
     pub fn edges_len(*self) -> usize = self.edges.len();
     pub fn is_directed(*self) -> bool = self.directed.*;
 
+    spec fn add_node_effect(*self, allocator: *A, value_cell: MemoryView) -> MemoryEffect {
+        realloc_effect(self, self.vertices.buffer(), allocator) and modify(value_cell) and connect(value_cell, self)
+    }
+
     pub fn try_add_node(*self, value: N) -> !AllocErr usize
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell)
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and connect(value'cell, self)
-                and kill(self.vertices.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.add_node_effect(alloc, value'cell),
     {
         let id = self.len();
         self
@@ -70,14 +67,7 @@ impl Graph<N, E, .A = A, .allocator = alloc> where N, E, A :- Allocator, quote a
 
     pub fn add_node(*self, value: N) -> !DecideAllocErr(alloc) usize
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell)
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and connect(value'cell, self)
-                and kill(self.vertices.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.add_node_effect(alloc, value'cell),
     {
         deliver_alloc<alloc>(self.try_add_node(value))
     }
@@ -118,17 +108,13 @@ impl Graph<N, E, .A = A, .allocator = alloc> where N, E, A :- Allocator, quote a
         }
     }
 
+    spec fn add_edge_effect(*self, allocator: *A, a: usize, b: usize, value_cell: MemoryView) -> MemoryEffect {
+        realloc_effect(self, union_view(self.edges.buffer(), self.adjacency(a, b)), allocator) and modify(value_cell) and connect(value_cell, self)
+    }
+
     pub fn try_add_edge(*self, a: usize, b: usize, value: E) -> ![AllocErr, GraphErr] usize
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell)
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and connect(value'cell, self)
-                and kill(self.edges.buffer())
-                and kill(self.adjacency(a, b))
-                and kill(.heap)
-                and system(),
+        outcomes self.add_edge_effect(alloc, a, b, value'cell),
     {
         return error GraphErr.NodeNotFound while a >= self.len() or b >= self.len();
         self.insert(a, b, value)
@@ -136,15 +122,7 @@ impl Graph<N, E, .A = A, .allocator = alloc> where N, E, A :- Allocator, quote a
 
     pub fn add_edge(*self, a: usize, b: usize, value: E) -> !DecideAllocErr(alloc) !GraphErr usize
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell)
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and connect(value'cell, self)
-                and kill(self.edges.buffer())
-                and kill(self.adjacency(a, b))
-                and kill(.heap)
-                and system(),
+        outcomes self.add_edge_effect(alloc, a, b, value'cell),
     {
         return error GraphErr.NodeNotFound while a >= self.len() or b >= self.len();
         deliver_alloc<alloc>(self.insert(a, b, value))

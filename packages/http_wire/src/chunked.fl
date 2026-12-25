@@ -7,7 +7,7 @@ use builtin.fmt.ByteWriter;
 use builtin.mem as raw_mem;
 use scan_simd.{find_cr_or_lf, hex_val_lut, upper_hex_nibble}
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use wire.{Codec, WireErr}
 
@@ -192,7 +192,7 @@ impl Codec<.http1_chunked> for ChunkedCodec {
         if len == 0usize {
             return null;
         }
-        let base = unsafe { src.ref.as_ptr() };
+        let base = unsafe { src.ref.as_ptr() }
         let line_end = unsafe { find_slice_crlf_raw(base, 0usize, len) }! match {
             idx? => idx,
             null => return null,
@@ -291,7 +291,7 @@ where
         let total = self.pending.len();
         let rem = total - consumed;
         if rem > 0usize and consumed > 0usize {
-            let base = unsafe { self.pending.as_ptr() };
+            let base = unsafe { self.pending.as_ptr() }
             unsafe {
                 raw_mem.copy(base.padding_add(consumed), base, rem);
             }
@@ -301,15 +301,7 @@ where
 
     pub fn feed(*self, input: Slice<u8>) -> ![ChunkErr, WireErr, AllocErr] bool
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(input'cell)
-                and kill(self.pending.buffer())
-                and kill(self.decoded.buffer())
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, union_view(self.pending.buffer(), self.decoded.buffer()), alloc) and read(input'cell),
     {
         if input.len() > 0usize {
             self.pending.extend_from_slice(input)!;

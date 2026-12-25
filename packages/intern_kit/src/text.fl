@@ -1,6 +1,6 @@
 use index_vec.Idx;
 use std.hash.rapid_hash_str;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use std.string.String;
 use std.sync.{Send, Sync}
@@ -40,14 +40,7 @@ impl StringInterner<.Tag = Tag, .A = A, .allocator = alloc> where Tag, A :- Allo
 
     pub fn try_intern(*self, text: str) -> !AllocErr Idx<Tag>
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(text)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.table.storage.insertion_view())
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, self.table.storage.insertion_view(), alloc) and read(text),
     {
         let hash = rapid_hash_str(text);
         if self.table.find(hash, text) is id? do {
@@ -59,14 +52,7 @@ impl StringInterner<.Tag = Tag, .A = A, .allocator = alloc> where Tag, A :- Allo
 
     pub fn intern(*self, text: str) -> !DecideAllocErr(alloc) Idx<Tag>
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(text)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.table.storage.insertion_view())
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, self.table.storage.insertion_view(), alloc) and read(text),
     {
         deliver_alloc<alloc>(self.try_intern(text))
     }

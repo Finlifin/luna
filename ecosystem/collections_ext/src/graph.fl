@@ -11,7 +11,6 @@ use builtin.iterator.emit_item;
 use builtin.{Clone, Copy, Eq, Tuple, Type, usize, void}
 use errors.GraphErr;
 use std.mem.AllocErr;
-use verification.MemoryView;
 
 pub enum EdgeDirection {
     outgoing,

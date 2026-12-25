@@ -114,7 +114,9 @@ pub trait JsonDecode {
 
 ^inline_always
 fn decode_leaf(p: *u8, e: *u8, out: *T) -> &p ?*u8
-where T: Type, requires T :- JsonDecode
+where
+    T: Type,
+    requires T :- JsonDecode,
 {
     T.try_decode_inline(p, e, out)
 }
@@ -189,13 +191,7 @@ where
         unsafe { Self.decode_batch(reader, depth, max_depth, b_dst, b_lim) }
     }
 
-    unsafe fn decode_batch(
-        reader: *JsonRawReader,
-        depth: usize,
-        max_depth: usize,
-        b_dst: ?NonNull<u8>,
-        b_lim: usize,
-    ) -> !DeserializeErr Self {
+    unsafe fn decode_batch(reader: *JsonRawReader, depth: usize, max_depth: usize, b_dst: ?NonNull<u8>, b_lim: usize) -> !DeserializeErr Self {
         let end_p = reader.end_ptr();
         let saved_pos = unsafe { skip_ws_ptr(reader.position(), end_p) }
         let rem_slice = unsafe { Slice<u8>.from_raw_parts(saved_pos.addr(), end_p.byte_diff(saved_pos)) }
@@ -537,7 +533,7 @@ where
             let _ = sink_reserve_spare(out, len.wrapping_mul(est_per).wrapping_add(16))!;
         }
         sink_write_byte(out, 91u8)!;
-        let base = unsafe { self.as_ptr() };
+        let base = unsafe { self.as_ptr() }
         var i: usize = 0usize;
         while i < len {
             if i != 0usize {
@@ -680,6 +676,7 @@ where
 {
     var len = 0usize;
     let next? = unsafe { JsonRawReader.try_scan_clean_string_inline(p, e, len.ref) } else { return null; }
+
     -- The borrowed bytes lie between two verified quotes in the input.
     unsafe {
         let start = p.padding_add(1usize);
@@ -869,7 +866,7 @@ where
     var cap = items.capacity();
     var cur_len: usize = 16usize;
     do {
-        var base_ptr = unsafe { items.as_ptr() };
+        var base_ptr = unsafe { items.as_ptr() }
         unsafe {
             builtin.mem.copy_nonoverlapping(stack_ptr, base_ptr, 16usize);
         }
@@ -911,7 +908,7 @@ where
                         }
                     },
                 }
-                base_ptr = unsafe { items.as_ptr() };
+                base_ptr = unsafe { items.as_ptr() }
                 cap = items.capacity();
             }
             unsafe {
@@ -984,7 +981,9 @@ where
 
 ^inline_always
 fn try_decode_float(p: *u8, e: *u8, out: *T) -> &p ?*u8
-where T: Type, requires T == f32 or T == f64
+where
+    T: Type,
+    requires T == f32 or T == f64,
 {
     let (value, next) = unsafe { parse_float_ptr(T, p, e) } match {
         ok! => ok,
@@ -1001,7 +1000,9 @@ where T: Type, requires T == f32 or T == f64
 -- just after ']' or at the next element when the destination is full.
 ^inline_always
 unsafe fn fill_floats(reader: *JsonRawReader, base: *T, start: usize, limit: usize) -> !DeserializeErr Tuple<usize, bool>
-where T: Type, requires T == f32 or T == f64
+where
+    T: Type,
+    requires T == f32 or T == f64,
 {
     let stride = elem_stride_for(T);
     var count = start;
@@ -1078,7 +1079,9 @@ where
             vec_reserve_de(items.ref, count)!;
         }
         let (n, closed) = unsafe { fill_floats<T>(reader, items.as_ptr(), count, items.capacity()) }!;
-        unsafe { items.set_len(n); }
+        unsafe {
+            items.set_len(n);
+        }
         count = n;
         complete = closed;
     }
@@ -1268,7 +1271,9 @@ where
     var p = unsafe { p0.padding_add(1usize) }
     return null while unsafe { e.byte_diff(p) } == 0usize;
     if unsafe { p.* } == 93u8 {
-        unsafe { out.write_ptr(Vec<T, .A = A, .allocator = alloc>.new()); }
+        unsafe {
+            out.write_ptr(Vec<T, .A = A, .allocator = alloc>.new());
+        }
         return unsafe { p.padding_add(1usize) }
     }
 
@@ -1310,7 +1315,9 @@ where
     if unsafe { e.byte_diff(p0) } >= 2usize and unsafe { p0.* } == 91u8 {
         let close = unsafe { skip_ws_ptr(p0.padding_add(1usize), e) }
         if close != e and unsafe { close.* } == 93u8 {
-            unsafe { out.write_ptr(Vec<T, .A = A, .allocator = alloc>.new()); }
+            unsafe {
+                out.write_ptr(Vec<T, .A = A, .allocator = alloc>.new());
+            }
             return unsafe { close.padding_add(1usize) }
         }
     }
@@ -1491,7 +1498,7 @@ where
         let batchable = T.accepts_batch();
 
         do {
-            let first_ptr = unsafe { items.as_ptr() };
+            let first_ptr = unsafe { items.as_ptr() }
             unsafe {
                 first_ptr.write_ptr(first_elem);
             }
@@ -1564,8 +1571,9 @@ where
                     vec_reserve_de(items.ref, cur_len)!;
                     cap = items.capacity();
                 }
-                let base_ptr = unsafe { items.as_ptr() };
+                let base_ptr = unsafe { items.as_ptr() }
                 let dst_ptr = unsafe { base_ptr.padding_add(cur_len.wrapping_mul(stride)) }
+
                 -- A streaming deserializer can fill consecutive slots. A
                 -- successful single-element probe would hide that span.
                 if not batchable {
@@ -1694,12 +1702,7 @@ where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
-    outcomes
-        modify(value, buf, A.as(Allocator).alloc_state_view(allocator))
-            and verification.read(allocator, .heap)
-            and verification.write(.heap)
-            and kill(buf.buffer(), .heap)
-            and system(),
+    outcomes modify(value) and read(allocator) and buf.grow_effect(allocator),
 {
     var sink = JsonRawSink.for_vec(buf);
     let result: ![AllocErr, SerializeErr] void = value.encode_json(sink.ref);
@@ -1795,16 +1798,11 @@ fn report_utf8_error(input: Slice<u8>, out: *?JsonDiagnostic) {
     std.text.validate_utf8_slice(input)! {
         err => {
             let n = err.valid_up_to();
-            let base = unsafe { input.as_ptr() };
+            let base = unsafe { input.as_ptr() }
             let prefix = unsafe { builtin.mem.borrow_str(base, base.addr(), n) }
             var loc = JsonLocation.at(prefix, n.as(u64));
             loc.found = input.get(n);
-            out.* = JsonDiagnostic {
-                syntax: JsonErr.InvalidUtf8,
-                message: JsonErr.InvalidUtf8.message(),
-                location: loc,
-                expected: "a UTF-8 scalar",
-            }
+            out.* = JsonDiagnostic { syntax: JsonErr.InvalidUtf8, message: JsonErr.InvalidUtf8.message(), location: loc, expected: "a UTF-8 scalar" }
             return;
         },
     }
@@ -1812,25 +1810,24 @@ fn report_utf8_error(input: Slice<u8>, out: *?JsonDiagnostic) {
 
 ^inline_always
 fn decode_document(comptime T: Type, reader: *JsonRawReader, limit: usize) -> !DeserializeErr T
-where requires T :- JsonDecode
+where
+    requires T :- JsonDecode,
 {
     let value = T.decode_json_raw(reader, 0usize, limit)!;
     reader.expect_eof()!;
     value
 }
 
-pub fn from_json_str(
-    comptime T: Type,
-    input: str,
-    .max_depth: usize = 64usize,
-    .diagnostic: ?*?JsonDiagnostic = null,
-) -> &input !DeserializeErr T
-where requires T :- JsonDecode
+pub fn from_json_str(comptime T: Type, input: str, .max_depth: usize = 64usize, .diagnostic: ?*?JsonDiagnostic = null) -> &input !DeserializeErr T
+where
+    requires T :- JsonDecode,
 {
     var reader = JsonRawReader.from_str(input);
     let value = decode_document(T, reader.ref, max_depth)! {
         err => {
-            if diagnostic is out? do { report_decode_error(reader.ref, err, max_depth, out); }
+            if diagnostic is out? do {
+                report_decode_error(reader.ref, err, max_depth, out);
+            }
             return error err;
         },
     }
@@ -1843,17 +1840,22 @@ pub fn from_json_slice(
     .max_depth: usize = 64usize,
     .diagnostic: ?*?JsonDiagnostic = null,
 ) -> &input !DeserializeErr T
-where requires T :- JsonDecode
+where
+    requires T :- JsonDecode,
 {
     var reader = JsonRawReader.from_validated_slice(input)! {
         err => {
-            if diagnostic is out? do { report_utf8_error(input, out); }
+            if diagnostic is out? do {
+                report_utf8_error(input, out);
+            }
             return error err;
         },
     }
     let value = decode_document(T, reader.ref, max_depth)! {
         err => {
-            if diagnostic is out? do { report_decode_error(reader.ref, err, max_depth, out); }
+            if diagnostic is out? do {
+                report_decode_error(reader.ref, err, max_depth, out);
+            }
             return error err;
         },
     }

@@ -46,7 +46,7 @@ fn parse_hunk_header(line: str) -> !DiffErr ParsedHunkHeader {
     if not line.starts_with("@@ -") {
         return error DiffErr.InvalidHunkHeader;
     }
-    let ptr = unsafe { line.ptr() };
+    let ptr = unsafe { line.ptr() }
     let len = line.len();
     let (old_start, pos1) = parse_uint_from(ptr, len, 4)!;
     var old_count: usize = 1;
@@ -106,14 +106,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        read(old_text, patch, old_s'cell, patch_s'cell)
-            and modify(cur, out_lines, A.as(Allocator).alloc_state_view(alloc))
-            and kill(out_lines.buffer())
-            and read(.heap)
-            and write(.heap)
-            and kill(.heap)
-            and system(),
+    outcomes read(old_text, patch, old_s'cell, patch_s'cell) and modify(cur) and out_lines.grow_effect(alloc),
 {
     let old_cnt = old_s.len();
     let p_cnt = patch_s.len();

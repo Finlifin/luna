@@ -1,5 +1,5 @@
 use indices.{Idx, IndexRange}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
 use std.prelude.*;
 
 -- Subviews keep absolute IDs, including when sliced repeatedly.
@@ -74,6 +74,7 @@ impl IndexVec<Tag, T, .A = A, .allocator = alloc> where Tag, T, A :- Allocator, 
 
     pub spec fn at_view(*self, index: usize) -> MemoryView = self.values.at_view(index);
     pub spec fn buffer(*self) -> MemoryView = self.values.buffer();
+    pub spec fn grow_effect(*self, allocator: *A) -> MemoryEffect = realloc_effect(self, self.buffer(), allocator);
 
     pub pure fn new() -> Self {
         Self { values: Vec<T, .A = A, .allocator = alloc>.new() }
@@ -117,13 +118,7 @@ impl IndexVec<Tag, T, .A = A, .allocator = alloc> where Tag, T, A :- Allocator, 
     where
         outcomes
             case:within_cap self.length() <= self.cap() and additional <= self.cap() - self.length() => read(self),
-            case:need_realloc else =>
-                modify(self, A.as(Allocator).alloc_state_view(alloc))
-                    and read(.heap)
-                    and write(.heap)
-                    and kill(self.buffer())
-                    and kill(.heap)
-                    and system(),
+            case:need_realloc else => self.grow_effect(alloc),
     {
         return error AllocErr.InvalidLayout while additional > u32.MAX.as(usize) - self.len();
         self.values.try_reserve(additional)
@@ -133,13 +128,7 @@ impl IndexVec<Tag, T, .A = A, .allocator = alloc> where Tag, T, A :- Allocator, 
     where
         outcomes
             case:within_cap self.length() <= self.cap() and additional <= self.cap() - self.length() => read(self),
-            case:need_realloc else =>
-                modify(self, A.as(Allocator).alloc_state_view(alloc))
-                    and read(.heap)
-                    and write(.heap)
-                    and kill(self.buffer())
-                    and kill(.heap)
-                    and system(),
+            case:need_realloc else => self.grow_effect(alloc),
     {
         deliver_alloc<alloc>(self.try_reserve(additional))
     }
@@ -148,14 +137,7 @@ impl IndexVec<Tag, T, .A = A, .allocator = alloc> where Tag, T, A :- Allocator, 
     where
         outcomes
             case:within_cap self.length() < self.cap() => modify(self) and write(self.at_view(self.length())) and value'drop_outcomes,
-            case:need_realloc else =>
-                modify(self, A.as(Allocator).alloc_state_view(alloc))
-                    and read(.heap)
-                    and write(.heap)
-                    and kill(self.buffer())
-                    and kill(.heap)
-                    and value'drop_outcomes
-                    and system(),
+            case:need_realloc else => self.grow_effect(alloc) and value'drop_outcomes,
     {
         let id? = self.next_id() else { return error AllocErr.InvalidLayout; }
         self.values.try_push(value)!;
@@ -166,14 +148,7 @@ impl IndexVec<Tag, T, .A = A, .allocator = alloc> where Tag, T, A :- Allocator, 
     where
         outcomes
             case:within_cap self.length() < self.cap() => modify(self) and write(self.at_view(self.length())) and value'drop_outcomes,
-            case:need_realloc else =>
-                modify(self, A.as(Allocator).alloc_state_view(alloc))
-                    and read(.heap)
-                    and write(.heap)
-                    and kill(self.buffer())
-                    and kill(.heap)
-                    and value'drop_outcomes
-                    and system(),
+            case:need_realloc else => self.grow_effect(alloc) and value'drop_outcomes,
     {
         deliver_alloc<alloc>(self.try_push(value))
     }
@@ -194,13 +169,7 @@ impl IndexVec<Tag, T, .A = A, .allocator = alloc> where Tag, T, A :- Allocator, 
 
     pub fn replace(*self, id: Idx<Tag>, value: T) -> ?T
     where
-        outcomes
-            modify(self)
-                and kill(self.values.at_view(id.index()))
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and system(),
+        outcomes modify(self) and kill(self.values.at_view(id.index())) and heap_effect(),
     {
         self.values.replace(id.index(), value)
     }

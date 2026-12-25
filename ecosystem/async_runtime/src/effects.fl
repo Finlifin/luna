@@ -18,6 +18,10 @@ pub effect enum AsyncSchedulerOps {
     async io_wait(handle: RawIoHandle, interest: Interest) -> !AsyncRuntimeErr void,
 }
 
+spec fn poll_effect(io: MemoryView, waker: MemoryView) -> MemoryEffect {
+    modify(io, waker, .heap) and connect(io, waker) and system()
+}
+
 pub fn read_async(
     reader: *R,
     buf: Slice<u8>,
@@ -26,14 +30,7 @@ pub fn read_async(
 ) -> #[AsyncSchedulerOps.io_wait, AsyncRuntimeOps] !AsyncRuntimeErr usize
 where
     R :- AsyncReader,
-    outcomes
-        modify(reader, waker)
-            and connect(reader, waker)
-            and connect(buf'cell, waker)
-            and modify(buf'cell)
-            and read(.heap)
-            and write(.heap)
-            and system(),
+    outcomes poll_effect(reader, waker) and connect(buf'cell, waker) and modify(buf'cell),
 {
     while true {
         let state = reader.poll_read(buf, waker)!;
@@ -56,14 +53,7 @@ pub fn write_async(
 ) -> #[AsyncSchedulerOps.io_wait, AsyncRuntimeOps] !AsyncRuntimeErr usize
 where
     W :- AsyncWriter,
-    outcomes
-        modify(writer, waker)
-            and connect(writer, waker)
-            and connect(buf'cell, waker)
-            and read(buf'cell)
-            and read(.heap)
-            and write(.heap)
-            and system(),
+    outcomes poll_effect(writer, waker) and connect(buf'cell, waker) and read(buf'cell),
 {
     while true {
         let state = writer.poll_write(buf, waker)!;
@@ -81,7 +71,7 @@ where
 pub fn flush_async(writer: *W, handle: RawIoHandle, waker: *dyn WakerHandle) -> #[AsyncSchedulerOps.io_wait, AsyncRuntimeOps] !AsyncRuntimeErr void
 where
     W :- AsyncWriter,
-    outcomes modify(writer, waker) and connect(writer, waker) and read(.heap) and write(.heap) and system(),
+    outcomes poll_effect(writer, waker),
 {
     while true {
         let state = writer.poll_flush(waker)!;

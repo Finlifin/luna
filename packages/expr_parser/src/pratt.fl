@@ -1,4 +1,4 @@
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
 use std.prelude.*;
 
 pub enum Assoc {
@@ -91,39 +91,21 @@ where
 
     pub fn register_prefix(*self, tag: u32, precedence: u16) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and kill(self.rules.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, self.rules.buffer(), alloc),
     {
         deliver_alloc<alloc>(self.upsert_raw(OpRule.prefix(tag, precedence)))
     }
 
     pub fn register_infix(*self, tag: u32, precedence: u16, associativity: Assoc) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and kill(self.rules.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, self.rules.buffer(), alloc),
     {
         deliver_alloc<alloc>(self.upsert_raw(OpRule.infix(tag, precedence, .associativity = associativity)))
     }
 
     pub fn register_postfix(*self, tag: u32, precedence: u16) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and kill(self.rules.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, self.rules.buffer(), alloc),
     {
         deliver_alloc<alloc>(self.upsert_raw(OpRule { tag: tag, fixity: OpFixity.postfix, precedence: precedence, associativity: Assoc.left }))
     }

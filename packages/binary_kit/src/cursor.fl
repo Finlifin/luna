@@ -24,7 +24,7 @@ pub struct Cursor {
 }
 
 impl AsCell for Cursor {
-    spec fn as_cell(self) -> verification.MemoryView = self.bytes;
+    spec fn as_cell(self) -> MemoryView = self.bytes;
 }
 
 impl Cursor {
@@ -61,7 +61,7 @@ impl Cursor {
 
     pub fn write(*self, input: Slice<u8>) -> !BinaryErr void
     where
-        outcomes modify(self, self.bytes.*'cell) and verification.read(input'cell) and verification.read(.heap) and verification.write(.heap) and verification.kill(self.*) and system(),
+        outcomes modify(self, self.bytes.*'cell, .heap) and verification.read(input'cell) and kill(self.*) and system(),
     {
         let dest = self.view(self.offset.*, input.len())!;
         dest.copy_from_slice(input)! {

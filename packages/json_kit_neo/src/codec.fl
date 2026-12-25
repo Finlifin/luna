@@ -15,19 +15,21 @@ pub trait JsonDecode {
     fn decode_json(reader: *JsonReader, depth: usize, max_depth: usize) -> !JsonErr Self;
 }
 
+pub spec fn encode_effect(src: MemoryView, out: MemoryView, buf: MemoryView, alloc: *A) -> MemoryEffect
+where
+    A: Type,
+    requires A :- Allocator,
+{
+    modify(out, A.as(Allocator).alloc_state_view(alloc), .external) and read(src) and kill(buf, .heap) and system()
+}
+
 pub trait JsonEncode {
     fn encode_json(*self, out: *Vec<u8, .A = A, .allocator = alloc>) -> !JsonErr void
     where
         A: Type,
         requires A :- Allocator,
         quote alloc: lift *A,
-        outcomes
-            modify(out, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(self, .external)
-                and verification.write(.external)
-                and kill(out.buffer())
-                and kill(.heap)
-                and system();
+        outcomes encode_effect(self, out, out.buffer(), alloc);
 }
 
 impl JsonDecode for bool {
@@ -361,13 +363,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(out, A.as(Allocator).alloc_state_view(alloc))
-            and verification.read(value, .external)
-            and verification.write(.external)
-            and kill(out.buffer())
-            and kill(.heap)
-            and system(),
+    outcomes encode_effect(value, out, out.buffer(), alloc),
 {
     value.encode_json(out)
 }

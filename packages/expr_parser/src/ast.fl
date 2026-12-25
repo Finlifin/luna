@@ -2,7 +2,7 @@ use cursor.Span;
 use diagnostics.ParseErr;
 use eval.eval_node_raw;
 use fold.fold_node;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc, realloc_effect}
 use std.prelude.*;
 
 {-
@@ -227,58 +227,34 @@ where
         self.values.push(val)!;
     }
 
+    spec fn set_effect(*self, allocator: *A, name: MemoryView) -> MemoryEffect {
+        realloc_effect(self, union_view(self.names.buffer(), self.values.storage_view()), allocator) and read(name)
+    }
+
     pub fn set(*self, name: str, val: Value) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(name, .heap)
-                and verification.write(.heap)
-                and kill(self.names.buffer())
-                and kill(self.values.storage_view())
-                and kill(.heap)
-                and system(),
+        outcomes self.set_effect(alloc, name),
     {
         deliver_alloc<alloc>(self.set_raw(name, val))
     }
 
     pub fn set_int(*self, name: str, val: i64) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(name, .heap)
-                and verification.write(.heap)
-                and kill(self.names.buffer())
-                and kill(self.values.storage_view())
-                and kill(.heap)
-                and system(),
+        outcomes self.set_effect(alloc, name),
     {
         self.set(name, Value.int_val(val))
     }
 
     pub fn set_float(*self, name: str, val: f64) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(name, .heap)
-                and verification.write(.heap)
-                and kill(self.names.buffer())
-                and kill(self.values.storage_view())
-                and kill(.heap)
-                and system(),
+        outcomes self.set_effect(alloc, name),
     {
         self.set(name, Value.float_val(val))
     }
 
     pub fn set_bool(*self, name: str, val: bool) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(name, .heap)
-                and verification.write(.heap)
-                and kill(self.names.buffer())
-                and kill(self.values.storage_view())
-                and kill(.heap)
-                and system(),
+        outcomes self.set_effect(alloc, name),
     {
         self.set(name, Value.bool_val(val))
     }
@@ -324,13 +300,7 @@ where
 
     pub fn set_node(*self, id: usize, node: ExprNode)
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and kill(self.nodes.at_view(id))
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, self.nodes.at_view(id), alloc),
     {
         let _ = self.nodes.set(id, node);
     }
@@ -367,13 +337,7 @@ where
 
     pub fn fold_constants(*self) -> !DecideAllocErr(alloc) usize
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and kill(self.nodes.sub_view(0usize, self.nodes.length()))
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, self.nodes.live_view(), alloc),
     {
         deliver_alloc<alloc>(fold_node<A, alloc>(self, self.root_id.*))
     }

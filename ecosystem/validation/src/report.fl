@@ -1,7 +1,7 @@
 use builtin.{Type, bool, str, usize, void}
 use errors.ValidationErr;
 use std.collections.Vec;
-use std.mem.{Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
+use std.mem.{Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc, realloc_effect}
 use std.string.String;
 
 {-
@@ -78,16 +78,7 @@ where
 
     pub fn push_issue(*self, field_path: str, code: str, message: str) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(field_path)
-                and connect(code, self)
-                and connect(message, self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.issues.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, self.issues.buffer(), alloc) and read(field_path) and connect(code, self) and connect(message, self),
     {
         inline if Id<alloc> == Id<DefaultAllocator.default> {
             let issue = ValidationIssue<.A = A, .allocator = alloc>.new(field_path, code, message);
@@ -100,13 +91,7 @@ where
 
     pub fn clear(*self)
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.issues.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, self.issues.buffer(), alloc),
     {
         self.issues.clear();
     }

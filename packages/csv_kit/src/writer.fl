@@ -24,7 +24,7 @@ pub enum QuoteMode {
 pub fn write_quote_runs(text: str, quote_char: u8, mode: QuoteMode, out: *W) -> !W.Err void
 where
     W :- ByteWriter,
-    outcomes modify(out) and read(text, .heap, .external) and write(.heap, .external) and kill(.heap, .external) and system(),
+    outcomes modify(out) and read(text) and io_effect(),
 {
     let len = text.len();
     let base = unsafe { text.ptr() }
@@ -63,7 +63,7 @@ impl CsvWriter {
     pub fn write_field(*self, text: str, out: *W) -> !W.Err void
     where
         W :- ByteWriter,
-        outcomes modify(self, out) and read(text, .heap, .external) and write(.heap, .external) and kill(.heap, .external) and system(),
+        outcomes modify(self, out) and read(text) and io_effect(),
     {
         let delim = self.delimiter.*;
         let q = self.quote_char.*;
@@ -86,7 +86,7 @@ impl CsvWriter {
     pub fn end_record(*self, out: *W) -> !W.Err void
     where
         W :- ByteWriter,
-        outcomes modify(self, out) and read(.heap, .external) and write(.heap, .external) and kill(.heap, .external) and system(),
+        outcomes modify(self, out) and io_effect(),
     {
         let crlf = self.crlf.*;
         self.at_row_start.* = true;

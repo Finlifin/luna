@@ -1,5 +1,5 @@
 use ecs_core.{Entities, Entity}
-use std.mem.{Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
 use std.prelude.*;
 
 pub enum JobErr {
@@ -37,6 +37,8 @@ impl Board<T, .A = A, .allocator = alloc> where T, A :- Allocator, quote alloc: 
     }
 
     pub spec fn buffer(*self) -> MemoryView = self.jobs.buffer();
+    spec fn entry_views(*self) -> MemoryView = union_view(self.jobs.entries_view(), self.jobs.slots_buffer());
+    spec fn external_effect(*self) -> MemoryEffect = modify(self, .external) and kill(self.buffer(), .external) and system();
 
     pub fn len(*self) -> usize = self.jobs.len();
 
@@ -53,14 +55,9 @@ impl Board<T, .A = A, .allocator = alloc> where T, A :- Allocator, quote alloc: 
         quote d: lift *D,
         outcomes
             read(targets)
-                and modify(self, A.as(Allocator).alloc_state_view(alloc), payload'cell, payload'reach)
-                and verification.read(payload'reach, .heap)
-                and verification.write(.heap)
-                and connect(payload'cell, self)
-                and kill(self.buffer())
-                and kill(self.jobs.slots_buffer())
-                and kill(.heap)
-                and system(),
+                and realloc_effect(self, union_view(self.buffer(), self.jobs.slots_buffer()), alloc)
+                and modify(payload'cell, payload'reach)
+                and connect(payload'cell, self),
     {
         return error JobErr.InvalidTarget while not targets.contains(target);
         let rows = self.jobs.entries_slice();
@@ -108,16 +105,14 @@ impl Board<T, .A = A, .allocator = alloc> where T, A :- Allocator, quote alloc: 
 
     pub fn target(*self, id: JobId) -> ?Entity
     where
-        outcomes
-            modify(self) and verification.read(.external) and verification.write(.external) and kill(self.buffer()) and kill(.external) and system(),
+        outcomes self.external_effect(),
     {
         self.jobs.with_ref(id.key, |job| job.target.*)
     }
 
     pub fn release(*self, id: JobId, worker: Entity) -> bool
     where
-        outcomes
-            modify(self) and verification.read(.external) and verification.write(.external) and kill(self.buffer()) and kill(.external) and system(),
+        outcomes self.external_effect(),
     {
         self
             .jobs
@@ -134,14 +129,7 @@ impl Board<T, .A = A, .allocator = alloc> where T, A :- Allocator, quote alloc: 
 
     pub fn cancel(*self, id: JobId) -> ?T
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and kill(self.jobs.entries_view())
-                and kill(self.jobs.slots_buffer())
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, self.entry_views(), alloc),
     {
         let job? = self.jobs.remove(id.key) else { return null; }
         job.payload
@@ -163,14 +151,7 @@ impl Board<T, .A = A, .allocator = alloc> where T, A :- Allocator, quote alloc: 
         quote b: lift *B,
         requires separated(self, workers),
         requires separated(self, targets),
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(.external)
-                and verification.write(.external)
-                and kill(self.jobs.entries_view())
-                and kill(self.jobs.slots_buffer())
-                and kill(.external)
-                and system(),
+        outcomes modify(self, A.as(Allocator).alloc_state_view(alloc), .external) and kill(self.entry_views(), .external) and system(),
     {
         let target? = self.target(id) else { return null; }
         return null while not workers.contains(worker) or not targets.contains(target);

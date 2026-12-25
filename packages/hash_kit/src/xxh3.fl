@@ -15,7 +15,7 @@ use builtin.mem.MaybeUninit;
 use std.hash.{Hash, Hasher}
 use std.prelude.*;
 use std.simd.has_avx2;
-use xxh3_simd.{accumulate_512_avx2, scramble_acc_avx2, xxh3_128_long_avx2_accs}
+use xxh3_simd.{accumulate_512_avx2, scramble_acc_avx2, simd_hash_effect, xxh3_128_long_avx2_accs}
 use xxhash.{XXH_PRIME64_1, XXH_PRIME64_2, XXH_PRIME64_3, XXH_PRIME64_4, XXH_PRIME64_5}
 
 const XXH_PRIME32_1: u64 = 0x9E3779B1u64;
@@ -373,7 +373,7 @@ pure fn init_acc_lanes() -> Array<u64, 8> {
 ^attrs.compilation.inline_always
 unsafe fn mix_32b_unseeded(acc: Xxh128, in1: *u8, in2: *u8, sec: *u8) -> Xxh128
 where
-    outcomes read(in1) and read(in2) and read(sec),
+    outcomes read(in1, in2, sec),
 {
     let i1_lo = load_u64_le_at(in1, 0usize);
     let i1_hi = load_u64_le_at(in1, 8usize);
@@ -446,7 +446,7 @@ where
 
 unsafe fn len_17to128_128b(ptr: *u8, len: usize, sec: *u8) -> Xxh128
 where
-    outcomes read(ptr) and read(sec),
+    outcomes read(ptr, sec),
 {
     var acc = Xxh128 { lo: len.as(u64).wrapping_mul(XXH_PRIME64_1), hi: 0u64 }
     if len > 32usize {
@@ -467,7 +467,7 @@ where
 
 unsafe fn len_129to240_128b(ptr: *u8, len: usize, sec: *u8) -> Xxh128
 where
-    outcomes read(ptr) and read(sec),
+    outcomes read(ptr, sec),
 {
     var acc = Xxh128 { lo: len.as(u64).wrapping_mul(XXH_PRIME64_1), hi: 0u64 }
     let nb_rounds = len / 32usize;
@@ -500,7 +500,7 @@ where
 ^attrs.compilation.inline_always
 unsafe fn xxh3_128_short_ptr(ptr: *u8, len: usize, sec: *u8) -> Xxh128
 where
-    outcomes read(ptr) and read(sec),
+    outcomes read(ptr, sec),
 {
     if len <= 16usize {
         if len > 8usize {
@@ -523,7 +523,7 @@ where
 ^attrs.compilation.inline_always
 unsafe fn accumulate_512_scalar(acc: *Array<u64, 8>, stripe: *u8, sec: *u8)
 where
-    outcomes modify(acc) and read(stripe) and read(sec),
+    outcomes modify(acc) and read(stripe, sec),
 {
     for i in 0usize..8usize {
         let off = i * 8usize;
@@ -552,7 +552,7 @@ where
 ^attrs.compilation.inline_always
 unsafe fn merge_accs(acc: *Array<u64, 8>, sec: *u8, start: u64) -> u64
 where
-    outcomes read(acc) and read(sec),
+    outcomes read(acc, sec),
 {
     var res = start;
     for i in 0usize..4usize {
@@ -565,7 +565,7 @@ where
 
 unsafe fn finalize_long_accs(acc: *Array<u64, 8>, total_len: u64, sec: *u8) -> Xxh128
 where
-    outcomes read(acc) and read(sec),
+    outcomes read(acc, sec),
 {
     let lo = merge_accs(acc, sec.padding_add(XXH3_SECRET_MERGEACCS_START), total_len.wrapping_mul(XXH_PRIME64_1));
     let hi =
@@ -579,7 +579,7 @@ where
 
 unsafe fn xxh3_128_long_ptr(ptr: *u8, len: usize, sec: *u8) -> Xxh128
 where
-    outcomes read(ptr) and read(sec),
+    outcomes read(ptr, sec),
 {
     var acc = init_acc_lanes();
     let nb_blocks = (len - 1usize) / XXH3_BLOCK_LEN;
@@ -606,7 +606,7 @@ where
 ^attrs.compilation.inline_always
 unsafe fn accumulate_512_dispatch(acc: *Array<u64, 8>, stripe: *u8, sec: *u8)
 where
-    outcomes modify(acc) and read(stripe, sec, .heap, .external) and write(.heap) and system(),
+    outcomes modify(acc) and read(stripe, sec) and simd_hash_effect(),
 {
     inline if has_avx2() {
         accumulate_512_avx2(acc, stripe, sec);
@@ -618,7 +618,7 @@ where
 ^attrs.compilation.inline_always
 unsafe fn scramble_acc_dispatch(acc: *Array<u64, 8>, sec: *u8)
 where
-    outcomes modify(acc) and read(sec, .heap, .external) and write(.heap) and system(),
+    outcomes modify(acc) and read(sec) and simd_hash_effect(),
 {
     inline if has_avx2() {
         scramble_acc_avx2(acc, sec);
@@ -651,7 +651,7 @@ where
 ^attrs.compilation.inline_always
 pub fn xxh3_128(data: Slice<u8>) -> Xxh128
 where
-    outcomes read(data, .heap, .external) and write(.heap) and system(),
+    outcomes read(data) and simd_hash_effect(),
 {
     let len = data.len();
     return Xxh128 { lo: XXH3_EMPTY_LO, hi: XXH3_EMPTY_HI } while len == 0usize;
@@ -674,7 +674,7 @@ where
 ^attrs.compilation.inline_always
 pub fn xxh3_128_str(text: str) -> Xxh128
 where
-    outcomes read(text, .heap, .external) and write(.heap) and system(),
+    outcomes read(text) and simd_hash_effect(),
 {
     xxh3_128(str_as_bytes(text))
 }
@@ -777,10 +777,13 @@ impl Xxh3_128 {
         }
     }
 
+    spec fn update_effect(*self) -> MemoryEffect = modify(self) and simd_hash_effect();
+    spec fn finalize_effect(*self) -> MemoryEffect = read(self) and simd_hash_effect();
+
     ^attrs.compilation.inline_always
     unsafe fn consume_stripe(*self, stripe: *u8, sec: *u8)
     where
-        outcomes modify(self) and read(stripe, sec, .heap, .external) and write(.heap) and system(),
+        outcomes self.update_effect() and read(stripe, sec),
     {
         let s = self.nb_stripes.*;
         accumulate_512_dispatch(self.acc, stripe, sec.padding_add(s * 8usize));
@@ -795,7 +798,7 @@ impl Xxh3_128 {
 
     fn update_slow(*self, data: Slice<u8>)
     where
-        outcomes modify(self) and read(data, .heap, .external) and write(.heap) and system(),
+        outcomes self.update_effect() and read(data),
     {
         let n = data.len();
         let src = unsafe { data.ref.as_ptr() }
@@ -853,7 +856,7 @@ impl Xxh3_128 {
     ^attrs.compilation.inline_always
     pub fn update(*self, data: Slice<u8>)
     where
-        outcomes modify(self) and read(data, .heap, .external) and write(.heap) and system(),
+        outcomes self.update_effect() and read(data),
     {
         let n = data.len();
         return while n == 0usize;
@@ -873,7 +876,7 @@ impl Xxh3_128 {
     ^attrs.compilation.inline_always
     pub fn update_str(*self, text: str)
     where
-        outcomes modify(self) and read(text, .heap, .external) and write(.heap) and system(),
+        outcomes self.update_effect() and read(text),
     {
         self.update(str_as_bytes(text));
     }
@@ -881,7 +884,7 @@ impl Xxh3_128 {
     ^attrs.compilation.inline_always
     pub fn write_u8(*self, byte: u8)
     where
-        outcomes modify(self) and read(.heap, .external) and write(.heap) and system(),
+        outcomes self.update_effect(),
     {
         let bsz = self.buf_size.*;
         if bsz < XXH3_INTERNAL_BUF_SIZE {
@@ -897,7 +900,7 @@ impl Xxh3_128 {
     ^attrs.compilation.inline_always
     pub fn write_u32_le(*self, val: u32)
     where
-        outcomes modify(self) and read(.heap, .external) and write(.heap) and system(),
+        outcomes self.update_effect(),
     {
         let bsz = self.buf_size.*;
         if bsz <= XXH3_INTERNAL_BUF_SIZE - 4usize {
@@ -915,7 +918,7 @@ impl Xxh3_128 {
     ^attrs.compilation.inline_always
     pub fn write_u64_le(*self, val: u64)
     where
-        outcomes modify(self) and read(.heap, .external) and write(.heap) and system(),
+        outcomes self.update_effect(),
     {
         let bsz = self.buf_size.*;
         if bsz <= XXH3_INTERNAL_BUF_SIZE - 8usize {
@@ -933,7 +936,7 @@ impl Xxh3_128 {
     {- Non-destructive finalization: safe to call mid-stream and keep updating afterwards. -}
     pub fn finalize(*self) -> Xxh128
     where
-        outcomes read(self, .heap, .external) and write(.heap) and system(),
+        outcomes self.finalize_effect(),
     {
         let total = self.total_len.*;
         let sec = unsafe { XXH3_DEFAULT_SECRET.as_ptr() }
@@ -997,7 +1000,7 @@ impl Xxh3_128 {
     ^attrs.compilation.inline_always
     pub fn finalize_tuple(*self) -> Tuple<u64, u64>
     where
-        outcomes read(self, .heap, .external) and write(.heap) and system(),
+        outcomes self.finalize_effect(),
     {
         self.finalize().to_tuple()
     }
@@ -1005,7 +1008,7 @@ impl Xxh3_128 {
     ^attrs.compilation.inline_always
     pub fn finalize_bytes(*self) -> Array<u8, 16>
     where
-        outcomes read(self, .heap, .external) and write(.heap) and system(),
+        outcomes self.finalize_effect(),
     {
         self.finalize().to_be_bytes()
     }
@@ -1013,7 +1016,7 @@ impl Xxh3_128 {
     ^attrs.compilation.inline_always
     pub fn finalize_le_bytes(*self) -> Array<u8, 16>
     where
-        outcomes read(self, .heap, .external) and write(.heap) and system(),
+        outcomes self.finalize_effect(),
     {
         self.finalize().to_le_bytes()
     }

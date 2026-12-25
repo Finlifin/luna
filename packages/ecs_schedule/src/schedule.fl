@@ -36,16 +36,9 @@ where
     quote alloc: lift *A,
     c: Type.vars.Closure,
     d: Type.vars.Closure,
-    requires repeatable(execute),
-    requires nonescaping_args(execute),
+    requires repeatable_scoped(execute),
     requires repeatable(apply),
-    outcomes
-        modify(commands)
-            and verification.read(.external)
-            and verification.write(.external)
-            and kill(commands.buffer())
-            and kill(.external)
-            and system(),
+    outcomes modify(commands, .external) and kill(commands.buffer(), .external) and system(),
 {
     var active = Access { reads: 0u64, writes: 0u64 }
     var batch = 0usize;

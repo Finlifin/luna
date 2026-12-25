@@ -1,4 +1,4 @@
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc, realloc_effect}
 use std.prelude.*;
 
 pub enum AutomatonErr {
@@ -67,26 +67,14 @@ impl CharSet<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift
 
     pub fn add_range(*self, first: char, last: char) -> !DecideAllocErr(alloc) !AutomatonErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and kill(self.ranges.buffer(), self.ranges.sub_view(0usize, self.ranges.length()))
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, self.ranges.storage_view(), alloc),
     {
         deliver<alloc>(self.try_add_range(first, last))
     }
 
     pub fn try_add_range(*self, first: char, last: char) -> ![AllocErr, AutomatonErr] void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and kill(self.ranges.buffer(), self.ranges.sub_view(0usize, self.ranges.length()))
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, self.ranges.storage_view(), alloc),
     {
         var lo = rank(first);
         var hi = rank(last) + 1u32;

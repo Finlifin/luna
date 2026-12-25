@@ -100,13 +100,7 @@ impl TargetMachine {
     -- Running passes invalidates all borrowed functions and instructions.
     pub fn optimize(*self, module: *Module, pipeline: str) -> !LlvmErr void
     where
-        outcomes
-            modify(module)
-                and kill(module)
-                and read(self, pipeline, .heap, .external)
-                and write(.heap, .external)
-                and kill(.heap, .external)
-                and system(),
+        outcomes external_io_effect(module) and read(self, pipeline),
     {
         self.configure(module)!;
         module.verify()!;

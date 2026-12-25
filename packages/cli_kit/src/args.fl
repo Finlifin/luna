@@ -1,7 +1,7 @@
 use builtin.fmt.ByteWriter;
 use cli.CliErr;
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.mem.{AllocErr, Allocator, DefaultAllocator, realloc_effect}
 use std.prelude.*;
 use std.string.String;
 
@@ -145,15 +145,7 @@ where
 
     pub fn push(*self, arg: str) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(arg)
-                and kill(self.storage.buffer())
-                and kill(self.spans.buffer())
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, union_view(self.storage.buffer(), self.spans.buffer()), alloc) and read(arg),
     {
         self.spans.try_reserve(1usize)!;
         let start = self.storage.len();

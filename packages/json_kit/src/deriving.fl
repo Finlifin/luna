@@ -460,6 +460,14 @@ where
     T.decode_json_raw(reader, depth, max_depth)
 }
 
+pub spec fn decode_into_effect(reader: *JsonRawReader, target: MemoryView) -> MemoryEffect {
+    modify(reader, target) and connect(reader.pos.*, target) and heap_effect()
+}
+
+pub spec fn slot_store_effect(target: MemoryView, value_reach: MemoryView, value_cell: MemoryView) -> MemoryEffect {
+    modify(target, value_reach) and connect(value_cell, target) and heap_effect()
+}
+
 -- The slot chain is built in reverse field order. Decode in wire order,
 -- passing the live reader and depth explicitly across the staging boundary.
 pub fn fill_tuple_slots(reader: *JsonRawReader, depth: usize, max_depth: usize, slots: *S) -> &reader.pos.* !DeserializeErr void
@@ -468,13 +476,7 @@ where
     variant: usize,
     S: Type,
     requires Type.predicates.is_enum(E),
-    outcomes
-        modify(reader, slots)
-            and verification.read(.heap)
-            and verification.write(.heap)
-            and connect(reader.pos.*, slots)
-            and kill(.heap)
-            and system(),
+    outcomes decode_into_effect(reader, slots),
 {
     const variants = E.variants();
     const v = variant_at(variants, variant.as(Integer));
@@ -508,13 +510,7 @@ where
     requires FieldType :- JsonDecode,
     Slots: Type,
     requires Slots :- SlotAt<Path, FieldType>,
-    outcomes
-        modify(reader, slots)
-            and verification.read(.heap, raw_k'cell, field_key)
-            and verification.write(.heap)
-            and connect(reader.pos.*, slots)
-            and kill(.heap)
-            and system(),
+    outcomes decode_into_effect(reader, slots) and read(raw_k'cell, field_key),
 {
     return true while prev!;
     return false while not reader.key_equals(raw_k, field_key)!;
@@ -526,22 +522,10 @@ where
 pub trait SlotAt where Path: Type, FieldType: Type {
     fn set_slot(*self, value: FieldType) -> !DeserializeErr void
     where
-        outcomes
-            modify(self, value'reach)
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and connect(value'cell, self)
-                and kill(.heap)
-                and system();
+        outcomes slot_store_effect(self, value'reach, value'cell);
     fn set_slot_fast(*self, value: FieldType)
     where
-        outcomes
-            modify(self, value'reach)
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and connect(value'cell, self)
-                and kill(.heap)
-                and system();
+        outcomes slot_store_effect(self, value'reach, value'cell);
 }
 
 impl SlotAt<Here, H> for DecodePair<DecodeSlot<H>, T> where H, T {
@@ -587,13 +571,7 @@ where
     FieldType: Type,
     S: Type,
     requires S :- SlotAt<Path, FieldType>,
-    outcomes
-        modify(slots, value'reach)
-            and verification.read(.heap)
-            and verification.write(.heap)
-            and connect(value'cell, slots)
-            and kill(.heap)
-            and system(),
+    outcomes slot_store_effect(slots, value'reach, value'cell),
 {
     S.as(SlotAt<Path, FieldType>).set_slot(slots, value)
 }
@@ -604,13 +582,7 @@ where
     FieldType: Type,
     S: Type,
     requires S :- SlotAt<Path, FieldType>,
-    outcomes
-        modify(slots, value'reach)
-            and verification.read(.heap)
-            and verification.write(.heap)
-            and connect(value'cell, slots)
-            and kill(.heap)
-            and system(),
+    outcomes slot_store_effect(slots, value'reach, value'cell),
 {
     S.as(SlotAt<Path, FieldType>).set_slot_fast(slots, value)
 }
@@ -687,14 +659,7 @@ where
 pub fn set_decode_slot(slot: *DecodeSlot<T>, value: T) -> !DeserializeErr void
 where
     T,
-    outcomes
-        modify(slot, value'reach)
-            and verification.read(.heap)
-            and verification.write(.heap)
-            and connect(value'cell, slot)
-            and kill(slot.value.*'cell)
-            and kill(.heap)
-            and system(),
+    outcomes slot_store_effect(slot, value'reach, value'cell) and kill(slot.value.*'cell),
 {
     return error DeserializeErr.DuplicateField while slot.present.*;
     slot.present.* = true;
@@ -748,7 +713,7 @@ pub fn batch_decode_val(p: *u8, e: *u8, out: *T, depth: usize, max_depth: usize)
 where
     T: Type,
     requires T :- JsonDecode,
-    outcomes modify(p, e) and verification.read(.heap) and verification.write(out, .heap) and connect(p, out) and kill(.heap) and system(),
+    outcomes modify(p, e) and write(out) and connect(p, out) and heap_effect(),
 {
     -- Never read the destination. Publish a value only after the decoder
     -- has initialized the entire temporary slot.
@@ -796,13 +761,7 @@ pub fn field_match_and_decode_mask(
 where
     T: Type,
     requires T :- JsonDecode,
-    outcomes
-        modify(reader, fptr, seen_mask)
-            and verification.read(.heap)
-            and verification.write(.heap)
-            and connect(reader.pos.*, fptr)
-            and kill(.heap)
-            and system(),
+    outcomes decode_into_effect(reader, fptr) and modify(seen_mask),
 {
     return error DeserializeErr.DuplicateField while builtin.math.bit_and(seen_mask.*, bit) != 0u64;
     if next_depth < max_depth {
@@ -1748,13 +1707,7 @@ fn ordered_prefix(reader: *JsonRawReader, first: bool, dst: *T, seen: *u64, dept
 where
     T: Type,
     requires Type.predicates.is_struct(T),
-    outcomes
-        modify(reader, dst, seen)
-            and verification.read(.heap)
-            and verification.write(.heap)
-            and connect(reader.pos.*, dst)
-            and kill(.heap)
-            and system(),
+    outcomes decode_into_effect(reader, dst) and modify(seen),
 {
     const fields = T.fields(.include_private = true);
     return while depth >= max_depth;
@@ -1791,13 +1744,7 @@ pub fn decode_fields(
 where
     T: Type,
     requires Type.predicates.is_struct(T),
-    outcomes
-        modify(reader, dst, seen_mask)
-            and verification.read(.heap)
-            and verification.write(.heap)
-            and connect(reader.pos.*, dst)
-            and kill(.heap)
-            and system(),
+    outcomes decode_into_effect(reader, dst) and modify(seen_mask),
 {
     inline if grouped_record(T) {
         return grouped_fields<T>(reader, at_start, dst, seen_mask, next_depth, max_depth);
@@ -1930,13 +1877,7 @@ pub fn slow_field_try_match(
 where
     T: Type,
     requires T :- JsonDecode,
-    outcomes
-        modify(reader, fptr, present)
-            and verification.read(.heap, raw_key'cell, wire_key)
-            and verification.write(.heap)
-            and connect(reader.pos.*, fptr)
-            and kill(.heap)
-            and system(),
+    outcomes decode_into_effect(reader, fptr) and modify(present) and read(raw_key'cell, wire_key),
 {
     return false while not raw_key.has_escape and raw_key.len != wire_len;
     return false while not reader.key_equals(raw_key, wire_key)!;
@@ -2017,7 +1958,7 @@ pub fn field_write_default(out: *T)
 where
     T: Type,
     requires T :- Default,
-    outcomes verification.write(out, .heap) and verification.read(.heap) and kill(.heap) and system(),
+    outcomes write(out) and heap_effect(),
 {
     unsafe {
         out.write_ptr(T.default());
@@ -2029,7 +1970,7 @@ pub fn field_write_missing(out: *T) -> !DeserializeErr void
 where
     T: Type,
     requires T :- JsonDecode,
-    outcomes verification.write(out, .heap) and verification.read(.heap) and kill(.heap) and system(),
+    outcomes write(out) and heap_effect(),
 {
     let d = T.default_when_missing()!;
     unsafe {
@@ -2060,7 +2001,7 @@ derive Clone, Copy, Eq for EnumHeaderRaw;
 
 pub fn reader_restore_pos(reader: *JsonRawReader, pos: ?NonNull<u8>)
 where
-    outcomes modify(reader, pos'cell) and verification.read(.heap) and verification.write(.heap) and connect(pos'cell, reader) and system(),
+    outcomes modify(reader, pos'cell, .heap) and connect(pos'cell, reader) and system(),
 {
     pos match {
         nn? => reader.set_position(unsafe { nn.as_ptr() }),

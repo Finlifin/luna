@@ -252,14 +252,7 @@ where
         OA: Type,
         requires OA :- Allocator,
         quote oa: lift *OA,
-        outcomes
-            read(self)
-                and modify(out, OA.as(Allocator).alloc_state_view(oa))
-                and kill(out.buffer())
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and system(),
+        outcomes read(self) and out.grow_effect(oa),
     {
         let node? = self.nodes.get_ref(node_idx) else { return error JsonErr.SyntaxError; }
         node.* match {

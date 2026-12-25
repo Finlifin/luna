@@ -1,5 +1,5 @@
 use intern_kit.{Idx, Interner}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
 use std.prelude.*;
 
 pub enum QueryErr {
@@ -138,18 +138,20 @@ where
         null
     }
 
+    spec fn work_buffers(*self) -> MemoryView = union_view(self.stack.buffer(), self.rows.buffer());
+    spec fn all_buffers(*self) -> MemoryView = union_view(self.stack.buffer(), self.rows.buffer(), self.keys.buffer());
+
+    spec fn request_effect(*self, allocator: *A, key_cell: MemoryView) -> MemoryEffect {
+        realloc_effect(self, self.all_buffers(), allocator) and modify(key_cell) and verification.connect(key_cell, self)
+    }
+
+    spec fn finish_effect(*self, allocator: *A, value_cell: MemoryView) -> MemoryEffect {
+        realloc_effect(self, self.work_buffers(), allocator) and modify(value_cell) and verification.connect(value_cell, self)
+    }
+
     pub fn try_request(*self, key: K) -> ![AllocErr, QueryErr] ?V
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell)
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and verification.connect(key'cell, self)
-                and kill(self.stack.buffer())
-                and kill(self.rows.buffer())
-                and kill(self.keys.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.request_effect(alloc, key'cell),
     {
         let known = self.check_cycle(key)!;
         self.begin(key, known)
@@ -157,16 +159,7 @@ where
 
     pub fn request(*self, key: K) -> !DecideAllocErr(alloc) !QueryErr ?V
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), key'cell)
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and verification.connect(key'cell, self)
-                and kill(self.stack.buffer())
-                and kill(self.rows.buffer())
-                and kill(self.keys.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.request_effect(alloc, key'cell),
     {
         let known = self.check_cycle(key)!;
         deliver_alloc<alloc>(self.begin(key, known))
@@ -184,15 +177,7 @@ where
 
     pub fn try_finish(*self, value: V) -> ![AllocErr, QueryErr] void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell)
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and verification.connect(value'cell, self)
-                and kill(self.stack.buffer())
-                and kill(self.rows.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.finish_effect(alloc, value'cell),
     {
         let id? = self.stack.last() else { return error QueryErr.NoActiveQuery; }
         self.publish(id, value)
@@ -200,15 +185,7 @@ where
 
     pub fn finish(*self, value: V) -> !DecideAllocErr(alloc) !QueryErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell)
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and verification.connect(value'cell, self)
-                and kill(self.stack.buffer())
-                and kill(self.rows.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.finish_effect(alloc, value'cell),
     {
         let id? = self.stack.last() else { return error QueryErr.NoActiveQuery; }
         deliver_alloc<alloc>(self.publish(id, value))
@@ -222,14 +199,7 @@ where
 
     pub fn cancel(*self) -> !QueryErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and kill(self.stack.buffer())
-                and kill(self.rows.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, self.work_buffers(), alloc),
     {
         let id? = self.stack.pop() else { return error QueryErr.NoActiveQuery; }
         self.cycle.* = null;
@@ -239,14 +209,7 @@ where
 
     pub fn cancel_all(*self)
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and kill(self.stack.buffer())
-                and kill(self.rows.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, self.work_buffers(), alloc),
     {
         while not self.stack.is_empty() {
             self.cancel().unwrap();
@@ -278,13 +241,7 @@ where
 
     pub fn try_invalidate(*self, key: K) -> ![AllocErr, QueryErr] usize
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(key'cell, .heap)
-                and verification.write(.heap)
-                and kill(self.rows.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, self.rows.buffer(), alloc) and read(key'cell),
     {
         return error QueryErr.Busy while self.depth() != 0usize;
         self.evict(key)
@@ -292,13 +249,7 @@ where
 
     pub fn invalidate(*self, key: K) -> !DecideAllocErr(alloc) !QueryErr usize
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(key'cell, .heap)
-                and verification.write(.heap)
-                and kill(self.rows.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, self.rows.buffer(), alloc) and read(key'cell),
     {
         return error QueryErr.Busy while self.depth() != 0usize;
         deliver_alloc<alloc>(self.evict(key))

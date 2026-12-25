@@ -876,7 +876,7 @@ pub struct Llvm {
 }
 
 impl AsCell for Llvm {
-    spec fn as_cell(self) -> verification.MemoryView = self.owner;
+    spec fn as_cell(self) -> MemoryView = self.owner;
 }
 
 impl Llvm {

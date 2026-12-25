@@ -6,7 +6,7 @@ use builtin.fmt.ByteWriter;
 use cursor.{CsvCursor, CsvRowSlice, CsvSpan}
 use errors.CsvErr;
 use serialization.{Deserialize, DeserializeErr, Serialize, SerializeErr}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, is_default_allocator}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, is_default_allocator, realloc_effect}
 use std.prelude.*;
 use writer.{CsvWriter, QuoteMode, write_quote_runs}
 
@@ -79,6 +79,7 @@ where
     pub fn get(*self, row: usize, col: usize) -> &self.text_slab.buffer() ?str {
         let record = self.rows.get(row)?;
         return null while col >= record.cell_count();
+
         -- The row and its spans are private. Both parsing and replacement
         -- append complete UTF-8 strings before publishing the slab offsets.
         let span = self.cells.get(record.start_cell() + col)?;
@@ -89,14 +90,7 @@ where
     -- before publishing its span, leaving the old cell intact on allocation failure.
     pub fn replace_cell(*self, row: usize, col: usize, value: str) -> !AllocErr bool
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(value)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, self.buffer(), alloc) and read(value),
     {
         let record? = self.rows.get(row) else { return false; }
         return false while col >= record.cell_count();
@@ -130,7 +124,7 @@ where
     pub fn write_csv_into(*self, out: *W, .delimiter: u8 = 44u8, .quote_char: u8 = 34u8, .crlf: bool = false) -> !W.Err void
     where
         W :- ByteWriter,
-        outcomes modify(out) and read(self, .heap, .external) and write(.heap, .external) and kill(.heap, .external) and system(),
+        outcomes modify(out) and read(self) and io_effect(),
     {
         var writer = CsvWriter.new(.delimiter = delimiter, .quote_char = quote_char, .crlf = crlf);
 
@@ -180,6 +174,7 @@ where
         let row_start_cell = table.ref.cells.len();
         while true {
             let field = cursor.ref.scan_field()!;
+
             -- Both offsets have been validated against this exact input.
             let text = input.slice(field.start.as(u64), field.end.as(u64)).unwrap();
             let start = table.ref.text_slab.len();
@@ -240,7 +235,7 @@ where
     fn serialize_into(*self, writer: *W) -> ![SerializeErr, W.Err] void
     where
         W :- ByteWriter,
-        outcomes modify(writer) and read(self, .heap, .external) and write(.heap, .external) and kill(.heap, .external) and system(),
+        outcomes modify(writer) and read(self) and io_effect(),
     {
         self.write_csv_into(writer, .delimiter = 44u8, .quote_char = 34u8, .crlf = false)
     }

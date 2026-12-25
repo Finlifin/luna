@@ -1,6 +1,6 @@
 use builtin.{Type, bool, str, usize, void}
 use std.collections.Vec;
-use std.mem.{Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
+use std.mem.{Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc, realloc_effect}
 use std.string.String;
 
 {-
@@ -88,29 +88,14 @@ where
 
     pub fn append(*self, entry: HeaderEntry<.A = A, .allocator = alloc>) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and connect(entry'cell, self)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.entries.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, self.entries.buffer(), alloc) and connect(entry'cell, self),
     {
         self.entries.push(entry)
     }
 
     pub fn append_strs(*self, name: str, value: str) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(name)
-                and read(value)
-                and read(.heap)
-                and write(.heap)
-                and kill(self.entries.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, self.entries.buffer(), alloc) and read(name, value),
     {
         inline if Id<alloc> == Id<DefaultAllocator.default> {
             let entry = HeaderEntry<.A = A, .allocator = alloc>.from_strs(name, value);
@@ -123,13 +108,7 @@ where
 
     pub fn clear(*self)
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.entries.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, self.entries.buffer(), alloc),
     {
         self.entries.clear();
     }

@@ -1,5 +1,5 @@
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, drop}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, drop, realloc_effect}
 use std.prelude.*;
 
 {-
@@ -47,6 +47,10 @@ where
     pub spec fn directory(*self) -> MemoryView = self.chunks.buffer();
     pub spec fn buffer(*self) -> MemoryView = self.prefix_view(self.chunks.length());
 
+    spec fn push_effect(*self, allocator: *A, value_cell: MemoryView) -> MemoryEffect {
+        realloc_effect(self, self.directory(), allocator) and modify(value_cell) and connect(value_cell, self)
+    }
+
     pub fn get_ref(*self, index: usize) -> &self.buffer() ?*T {
         return null while index >= self.len();
         let chunk? = self.chunks.get_ref(index / self.width.*) else { return null; }
@@ -60,14 +64,7 @@ where
 
     pub fn try_push(*self, value: T) -> !AllocErr usize
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell)
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and connect(value'cell, self)
-                and kill(self.chunks.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.push_effect(alloc, value'cell),
     {
         let index = self.len();
         let next? = index.checked_add(1usize) else { return error AllocErr.InvalidLayout; }
@@ -87,14 +84,7 @@ where
 
     pub fn push(*self, value: T) -> !DecideAllocErr(alloc) usize
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell)
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and connect(value'cell, self)
-                and kill(self.chunks.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.push_effect(alloc, value'cell),
     {
         deliver_alloc<alloc>(self.try_push(value))
     }

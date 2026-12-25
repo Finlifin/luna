@@ -333,7 +333,7 @@ impl Blake3Output {
 
     pub fn fill(*self, dest: Slice<u8>)
     where
-        outcomes modify(self, dest) and read(.heap) and write(.heap) and kill(dest) and system(),
+        outcomes modify(self, dest, .heap) and kill(dest) and system(),
     {
         var written = 0usize;
         while written < dest.len() {
@@ -439,7 +439,7 @@ impl ChunkState {
 
     fn update(*self, input: Slice<u8>)
     where
-        outcomes modify(self) and read(input) and read(.heap) and write(.heap) and kill(self'cell) and system(),
+        outcomes modify(self, .heap) and read(input) and kill(self'cell) and system(),
     {
         let total = input.len();
         return while total == 0usize;
@@ -474,7 +474,7 @@ impl ChunkState {
 
     fn padded_words(*self) -> Array<u32, 16>
     where
-        outcomes read(self) and read(.heap) and write(.heap) and system(),
+        outcomes read(self) and modify(.heap) and system(),
     {
         let len = self.block_len.*;
         return [0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32, 0u32] while len == 0usize;
@@ -604,7 +604,7 @@ impl Blake3 {
 
     fn push_cv(*self, cv: Array<u32, 8>)
     where
-        outcomes modify(self) and read(.heap) and write(.heap),
+        outcomes modify(self, .heap),
     {
         let idx = self.cv_stack_len.*;
         assumes idx < 54usize;
@@ -632,9 +632,13 @@ impl Blake3 {
         self.push_cv(cv);
     }
 
+    spec fn update_effect(*self) -> MemoryEffect {
+        modify(self, .heap) and kill(self.chunk_state'cell) and system()
+    }
+
     fn update_slow(*self, input: Slice<u8>)
     where
-        outcomes modify(self) and read(input) and read(.heap) and write(.heap) and kill(self.chunk_state'cell) and system(),
+        outcomes self.update_effect() and read(input),
     {
         let len = input.len();
         var pos: usize = 0usize;
@@ -670,7 +674,7 @@ impl Blake3 {
     ^attrs.compilation.inline_always
     pub fn update(*self, input: Slice<u8>)
     where
-        outcomes modify(self) and read(input) and read(.heap) and write(.heap) and kill(self.chunk_state'cell) and system(),
+        outcomes self.update_effect() and read(input),
     {
         let len = input.len();
         return while len == 0usize;
@@ -689,7 +693,7 @@ impl Blake3 {
     ^attrs.compilation.inline_always
     pub fn update_str(*self, text: str)
     where
-        outcomes modify(self) and read(text) and read(.heap) and write(.heap) and kill(self.chunk_state'cell) and system(),
+        outcomes self.update_effect() and read(text),
     {
         self.update(str_as_bytes(text));
     }

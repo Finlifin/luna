@@ -18,7 +18,7 @@ use scanner.{decode_hex4_digit, is_json_ws}
 use serialization.{Deserialize, DeserializeErr, Serialize, SerializeErr}
 use simd;
 use simd_json;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use std.simd.{Mask, Simd, blsr64_fast, ctz64_usize, u8x16, u8x32, u8x64}
 use value.{JsonKind, JsonValue}
@@ -492,16 +492,14 @@ unsafe fn emit_grow_ctx(ctx: *EmitCtx, p_in: *u8, need: usize) -> ?*u8 {
     grown
 }
 
+spec fn emit_sink_effect(sink: MemoryView, p_ref: MemoryView, p_end_ref: MemoryView) -> MemoryEffect {
+    modify(sink, p_ref, p_end_ref, .heap) and connect(sink, p_ref) and connect(sink, p_end_ref) and system()
+}
+
 ^cold
 unsafe fn emit_grow_sink(sink: *JsonRawSink, p_ref: **u8, p_end_ref: **u8, need: usize) -> bool
 where
-    outcomes
-        modify(sink, p_ref, p_end_ref)
-            and verification.read(.external)
-            and verification.write(.external)
-            and connect(sink, p_ref)
-            and connect(sink, p_end_ref)
-            and system(),
+    outcomes modify(sink, p_ref, p_end_ref, .external) and connect(sink, p_ref) and connect(sink, p_end_ref) and system(),
 {
     sink.set_offset(p_ref.*.byte_diff(sink.base.*));
     let grown? = sink.grow_and_get(need) else { return false; }
@@ -785,13 +783,7 @@ unsafe fn emit_num_array_fast(
     first_tag: u32,
 ) -> u8
 where
-    outcomes
-        modify(sink, p_ref, p_end_ref, ip_ref, ip_end)
-            and verification.read(nodes_base, d100_lut, .heap)
-            and verification.write(.heap)
-            and connect(sink, p_ref)
-            and connect(sink, p_end_ref)
-            and system(),
+    outcomes emit_sink_effect(sink, p_ref, p_end_ref) and modify(ip_ref, ip_end) and read(nodes_base, d100_lut),
 {
     var p = p_ref.*;
     var p_end = p_end_ref.*;
@@ -873,13 +865,7 @@ unsafe fn emit_pair_array_fast(
     items_base: *u32,
 ) -> u8
 where
-    outcomes
-        modify(sink, p_ref, p_end_ref, ip_ref, ip_end)
-            and verification.read(nodes_base, items_base, .heap)
-            and verification.write(.heap)
-            and connect(sink, p_ref)
-            and connect(sink, p_end_ref)
-            and system(),
+    outcomes emit_sink_effect(sink, p_ref, p_end_ref) and modify(ip_ref, ip_end) and read(nodes_base, items_base),
 {
     var p = p_ref.*;
     var p_end = p_end_ref.*;
@@ -952,13 +938,7 @@ unsafe fn emit_clean_copy_64(dst: *u8, src: *u8) {
 ^inline_never
 unsafe fn emit_clean_long_str_dom(sink: *JsonRawSink, p_ref: **u8, p_end_ref: **u8, src: *u8, s_len: usize, append_colon: bool) -> u8
 where
-    outcomes
-        modify(sink, p_ref, p_end_ref, src)
-            and verification.read(.heap)
-            and verification.write(.heap)
-            and connect(sink, p_ref)
-            and connect(sink, p_end_ref)
-            and system(),
+    outcomes emit_sink_effect(sink, p_ref, p_end_ref) and modify(src),
 {
     var p = p_ref.*;
     if s_len <= 64usize {
@@ -1624,13 +1604,7 @@ where
 
     pub fn push_node(*self, node: JsonNode) -> !AllocErr JsonNodeId
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and kill(self.nodes.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, self.nodes.buffer(), alloc),
     {
         self.trusted_padded.* = false;
         let id = JsonNodeId.new(self.nodes.len());
@@ -1640,13 +1614,7 @@ where
 
     pub fn push_string_slice(*self, text: str) -> !AllocErr JsonSpan
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(text, .heap)
-                and verification.write(.heap)
-                and kill(self.string_slab.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, self.string_slab.buffer(), alloc) and read(text),
     {
         self.trusted_padded.* = false;
         let start = self.string_slab.len();
@@ -1657,13 +1625,7 @@ where
 
     pub fn push_array_items(*self, items: Slice<JsonNodeId>) -> !AllocErr Tuple<usize, usize>
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(items'cell, .heap)
-                and verification.write(.heap)
-                and kill(self.array_items.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, self.array_items.buffer(), alloc) and read(items'cell),
     {
         self.trusted_padded.* = false;
         let start = self.array_items.len();
@@ -1679,13 +1641,7 @@ where
 
     pub fn push_object_entries(*self, entries: Slice<JsonEntry>) -> !AllocErr Tuple<usize, usize>
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and verification.read(entries'cell, .heap)
-                and verification.write(.heap)
-                and kill(self.object_entries.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, self.object_entries.buffer(), alloc) and read(entries'cell),
     {
         self.trusted_padded.* = false;
         let start = self.object_entries.len();
@@ -3324,12 +3280,7 @@ fn parse_borrowed_string_sink(p_ref: **u8, input_base: *u8, end: *u8, sink: *Jso
 ^cold
 fn parse_number_slow_flat(p_in: *u8, end: *u8, out_tag: *u32, out_bits: *u64, out_p: **u8) -> u8
 where
-    outcomes
-        modify(p_in, end, out_tag, out_bits, out_p)
-            and verification.read(.external)
-            and verification.write(.external)
-            and connect(p_in, out_p)
-            and system(),
+    outcomes modify(p_in, end, out_tag, out_bits, out_p, .external) and connect(p_in, out_p) and system(),
 {
     let (is_float, bits, next_p) = unsafe { parse_json_number_dom(p_in, end) } match {
         ok! => ok,
@@ -3362,7 +3313,7 @@ impl ScratchBuffer<T> where T :- Copy {
     ^cold
     fn grow(*self, used: usize, need: usize, minimum: usize) -> u8
     where
-        outcomes modify(self, .heap) and kill(self.spill.buffer(), .heap) and system(),
+        outcomes modify(self) and kill(self.spill.buffer()) and heap_effect(),
     {
         return DOM_ERR_OVERFLOW while need > usize.MAX - used;
         if self.spill.capacity() == 0usize {
@@ -3522,13 +3473,7 @@ unsafe fn copy_items_fast(dst: *u32, src: *u32, cnt: usize) {
 fn spill_direct_obj(sc: *DomScratch, entries_base: *CompactEntry, entries_len_ref: *usize) -> u8
 where
     requires separated(sc, entries_base),
-    outcomes
-        modify(sc, entries_base, entries_len_ref)
-            and verification.read(.heap)
-            and verification.write(.heap)
-            and kill(sc.entries.spill.buffer())
-            and kill(.heap)
-            and system(),
+    outcomes modify(sc, entries_base, entries_len_ref) and kill(sc.entries.spill.buffer()) and heap_effect(),
 {
     let df_idx = sc.direct_obj_frame.*;
     return DOM_ERR_OK while df_idx == NO_DIRECT_FRAME;
@@ -3572,13 +3517,7 @@ where
 fn spill_direct_arr(sc: *DomScratch, items_base: *u32, items_len_ref: *usize) -> u8
 where
     requires separated(sc, items_base),
-    outcomes
-        modify(sc, items_base, items_len_ref)
-            and verification.read(.heap)
-            and verification.write(.heap)
-            and kill(sc.items.spill.buffer())
-            and kill(.heap)
-            and system(),
+    outcomes modify(sc, items_base, items_len_ref) and kill(sc.items.spill.buffer()) and heap_effect(),
 {
     let df_idx = sc.direct_arr_frame.*;
     return DOM_ERR_OK while df_idx == NO_DIRECT_FRAME;
@@ -3618,7 +3557,7 @@ where
 ^inline_always
 fn push_sc_entry_cold(sc: *DomScratch, k_start: u32, k_len: u32, val_idx: u32) -> u8
 where
-    outcomes modify(sc) and verification.read(.heap) and verification.write(.heap) and kill(sc.entries.spill.buffer()) and kill(.heap) and system(),
+    outcomes modify(sc) and kill(sc.entries.spill.buffer()) and heap_effect(),
 {
     let len = sc.entries_len.*;
     if len >= sc.entries_cap.* {
@@ -3636,7 +3575,7 @@ where
 ^inline_always
 fn push_sc_item_slow(sc: *DomScratch, val_idx: u32) -> u8
 where
-    outcomes modify(sc) and verification.read(.heap) and verification.write(.heap) and kill(sc.items.spill.buffer()) and kill(.heap) and system(),
+    outcomes modify(sc) and kill(sc.items.spill.buffer()) and heap_effect(),
 {
     let len = sc.items_len.*;
     if len >= sc.items_cap.* {
@@ -3756,11 +3695,7 @@ fn close_sc_obj_helper(
     out_count: *usize,
 ) -> u8
 where
-    outcomes
-        modify(sc, entries_base, entries_len_ref, out_start, out_count)
-            and verification.read(.external)
-            and verification.write(.external)
-            and system(),
+    outcomes modify(sc, entries_base, entries_len_ref, out_start, out_count, .external) and system(),
 {
     let cnt = sc.entries_len.wrapping_sub(cur_start);
     let dst = entries_len_ref.*;
@@ -3791,8 +3726,7 @@ fn close_sc_arr_helper(
     out_count: *usize,
 ) -> u8
 where
-    outcomes
-        modify(sc, items_base, items_len_ref, out_start, out_count) and verification.read(.external) and verification.write(.external) and system(),
+    outcomes modify(sc, items_base, items_len_ref, out_start, out_count, .external) and system(),
 {
     let cnt = sc.items_len.wrapping_sub(cur_start);
     let dst = items_len_ref.*;
@@ -3905,11 +3839,8 @@ where
             out_empty,
             end,
         )
-            and verification.read(.heap)
-            and verification.write(.heap)
             and kill(sc.all_buffers())
-            and kill(.heap)
-            and system(),
+            and heap_effect(),
 {
     let sp = sp_ref.*;
     if sp >= max_depth {
@@ -4004,9 +3935,8 @@ where
             items_base,
             items_len_ref,
             out_val_idx,
+            .heap,
         )
-            and verification.read(.heap)
-            and verification.write(.heap)
             and system(),
 {
     let nl = nodes_len_ref.*;
@@ -4139,7 +4069,7 @@ fn finish_num_arr_fast(
     arr_start_ptr: *u32,
 ) -> u8
 where
-    outcomes modify(cur, p_after, node_p, item_p, arr_start_ptr) and verification.read(.external) and verification.write(.external) and system(),
+    outcomes modify(cur, p_after, node_p, item_p, arr_start_ptr, .external) and system(),
 {
     return DOM_ERR_OVERFLOW while unsafe { cur.nodes_end.*.byte_diff(node_p) } == 0usize;
     let arr_count = unsafe { item_p.byte_diff(arr_start_ptr) }.wrapping_shr(2u32);
@@ -4165,11 +4095,7 @@ fn parse_num_array_tail_cold(
     cur: *DomCursors,
 ) -> u8
 where
-    outcomes
-        modify(cur, p_in, node_p_in, item_p_in, arr_start_ptr, arr_open_p)
-            and verification.read(.external)
-            and verification.write(.external)
-            and system(),
+    outcomes modify(cur, p_in, node_p_in, item_p_in, arr_start_ptr, arr_open_p, .external) and system(),
 {
     var p = p_in;
     var node_p = node_p_in;
@@ -4229,7 +4155,7 @@ where
 -- with `],[` continuation across arrays of numeric arrays (e.g., GeoJSON coordinate rings, matrices).
 fn parse_num_array_direct_fast(p_in: *u8, p_open_in: *u8, cur: *DomCursors, dst_p_ref: **u32, dst_end: *u32, allow_arr_cont: bool) -> u8
 where
-    outcomes modify(cur, dst_p_ref, p_in, p_open_in, dst_end) and verification.read(.external) and verification.write(.external) and system(),
+    outcomes modify(cur, dst_p_ref, p_in, p_open_in, dst_end, .external) and system(),
 {
     var arr_start_idx = cur.items_len.*;
     var arr_start_ptr = unsafe { cur.items_base.*.padding_add(arr_start_idx.wrapping_shl(2u32)) }

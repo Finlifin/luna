@@ -1,6 +1,6 @@
 use byte_class.{bytes_eq_ptr, find_byte_from_simd, read_byte_ptr}
 use errors.GlobErr;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, alloc_effect, deliver_alloc}
 use std.prelude.*;
 
 pure fn slice_u64(s: str, start: u64, end: u64) -> &s str {
@@ -191,10 +191,10 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes read(path, .heap) and modify(A.as(Allocator).alloc_state_view(alloc)) and write(.heap) and kill(.heap) and system(),
+    outcomes alloc_effect(alloc) and read(path),
 {
     let is_abs = path_is_absolute(path);
-    let ptr = unsafe { path.ptr() };
+    let ptr = unsafe { path.ptr() }
     let len = path.len();
     var stack = Vec<SegSpan, .A = A, .allocator = alloc>.new();
     var i: usize = 0;
@@ -297,15 +297,15 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes read(target, base, .heap) and modify(A.as(Allocator).alloc_state_view(alloc)) and write(.heap) and kill(.heap) and system(),
+    outcomes alloc_effect(alloc) and read(target, base),
 {
     let (t_abs, t_segs) = collect_normalized_segments<A, alloc>(target)!;
     let (b_abs, b_segs) = collect_normalized_segments<A, alloc>(base)!;
     if t_abs != b_abs {
         return error GlobErr.IncompatiblePathRoots;
     }
-    let t_ptr = unsafe { target.ptr() };
-    let b_ptr = unsafe { base.ptr() };
+    let t_ptr = unsafe { target.ptr() }
+    let b_ptr = unsafe { base.ptr() }
     let tlen = t_segs.ref.len();
     let blen = b_segs.ref.len();
     var common: usize = 0;

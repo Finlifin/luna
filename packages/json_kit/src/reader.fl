@@ -8,7 +8,7 @@ use scanner.decode_hex4_digit;
 use serialization.DeserializeErr;
 use simd;
 use simd_json;
-use std.mem.{AllocErr, Allocator, DefaultAllocator, Id, Layout, RawBlock}
+use std.mem.{AllocErr, Allocator, DefaultAllocator, Id, Layout, RawBlock, alloc_effect}
 use std.prelude.*;
 use std.string.CowStr as JsonStr;
 use std.text.encode_utf8_raw;
@@ -101,26 +101,26 @@ pub fn deserialize_finish_reader(reader: *JsonRawReader) -> !DeserializeErr void
 unsafe impl Allocator for JsonCursorAlloc<.Element = E> where E: Type {
     fn allocate(*self, _layout: Layout) -> !AllocErr RawBlock
     where
-        outcomes modify(Self.as(Allocator).alloc_state_view(self)) and read(.heap) and write(.heap) and kill(.heap),
+        outcomes alloc_effect(self),
     {
         error AllocErr.OutOfMemory
     }
 
     fn allocate_zeroed(*self, _layout: Layout) -> !AllocErr RawBlock
     where
-        outcomes modify(Self.as(Allocator).alloc_state_view(self)) and read(.heap) and write(.heap) and kill(.heap),
+        outcomes alloc_effect(self),
     {
         error AllocErr.OutOfMemory
     }
 
     unsafe fn deallocate(*self, _block: RawBlock)
     where
-        outcomes modify(Self.as(Allocator).alloc_state_view(self)) and read(.heap) and write(.heap) and kill(.heap),
+        outcomes alloc_effect(self),
     {}
 
     unsafe fn reallocate(*self, _block: RawBlock, _new_layout: Layout) -> !AllocErr RawBlock
     where
-        outcomes modify(Self.as(Allocator).alloc_state_view(self)) and read(.heap) and write(.heap) and kill(.heap),
+        outcomes alloc_effect(self),
     {
         error AllocErr.OutOfMemory
     }
@@ -401,7 +401,7 @@ unsafe fn decode_escape_at(p: *u8, end: *u8, dst: *u8, written: *usize) -> !Dese
 -}
 pub unsafe fn read_string_bounded(reader: *JsonRawReader, dst: *u8, capacity: usize) -> !DeserializeErr usize
 where
-    outcomes modify(reader, dst) and verification.read(.heap) and verification.write(.heap) and system(),
+    outcomes modify(reader, dst, .heap) and system(),
 {
     let (start, hit, end, _) = reader.scan_string_open(true) match {
         span! => span,
@@ -606,12 +606,7 @@ where
 ^inline_always
 unsafe fn unescape_chunk_64(p: *u8, e: *u8, base: *u8, out_len_ref: *usize, unesc_lut: *u8, done_pos_ref: *?*u8) -> &p !DeserializeErr ?*u8
 where
-    outcomes
-        modify(base, out_len_ref, done_pos_ref, p, e)
-            and verification.read(unesc_lut, .external)
-            and verification.write(.external)
-            and connect(p, done_pos_ref)
-            and system(),
+    outcomes modify(base, out_len_ref, done_pos_ref, p, e, .external) and read(unesc_lut) and connect(p, done_pos_ref) and system(),
 {
     -- The caller reserves 80 output bytes for at least 64 input bytes.
     -- Only the clean prefix survives each speculative store. A zero
@@ -801,7 +796,7 @@ impl JsonRawReader {
     ^inline_always
     pub fn set_batch(*self, dst: ?NonNull<u8>, limit: usize)
     where
-        outcomes modify(self) and verification.read(dst'cell, .heap) and verification.write(.heap) and connect(dst'cell, self.batch_dst) and system(),
+        outcomes modify(self, .heap) and read(dst'cell) and connect(dst'cell, self.batch_dst) and system(),
     {
         self.batch_dst.* = dst;
         self.batch_limit.* = limit;
@@ -846,7 +841,7 @@ impl JsonRawReader {
     ^inline_always
     pub fn set_position(*self, pos: *u8)
     where
-        outcomes modify(self, pos) and verification.read(.heap) and verification.write(.heap) and system(),
+        outcomes modify(self, pos, .heap) and system(),
     {
         let base = self.base.*;
         self.pos.* = unsafe { base.padding_add(pos.byte_diff(base)) }
@@ -1320,16 +1315,14 @@ impl JsonRawReader {
         p
     }
 
+    spec fn key_fast_effect(*self, out_start: MemoryView, out_len: MemoryView) -> MemoryEffect {
+        modify(self, out_start, out_len, .heap) and connect(self.pos.*, out_start) and connect(self.end.*, out_start) and system()
+    }
+
     ^inline_always
     fn try_object_key_fast_impl(*self, comptime expect_comma: bool, out_start: *?NonNull<u8>, out_len: *usize) -> i32
     where
-        outcomes
-            modify(self, out_start, out_len)
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and connect(self.pos.*, out_start)
-                and connect(self.end.*, out_start)
-                and system(),
+        outcomes self.key_fast_effect(out_start, out_len),
     {
         let e = self.end.*;
         inline if expect_comma {
@@ -1362,13 +1355,7 @@ impl JsonRawReader {
     ^inline_always
     pub fn try_first_object_key_fast(*self, out_start: *?NonNull<u8>, out_len: *usize) -> i32
     where
-        outcomes
-            modify(self, out_start, out_len)
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and connect(self.pos.*, out_start)
-                and connect(self.end.*, out_start)
-                and system(),
+        outcomes self.key_fast_effect(out_start, out_len),
     {
         self.try_object_key_fast_impl(false, out_start, out_len)
     }
@@ -1376,13 +1363,7 @@ impl JsonRawReader {
     ^inline_always
     pub fn try_next_object_key_fast(*self, out_start: *?NonNull<u8>, out_len: *usize) -> i32
     where
-        outcomes
-            modify(self, out_start, out_len)
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and connect(self.pos.*, out_start)
-                and connect(self.end.*, out_start)
-                and system(),
+        outcomes self.key_fast_effect(out_start, out_len),
     {
         self.try_object_key_fast_impl(true, out_start, out_len)
     }

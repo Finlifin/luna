@@ -1,5 +1,5 @@
 use chunks.ChunkedArena;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use std.sync.atomics.static_atomic_u64;
 use std.sync.{AtomicOrdering, AtomicU64}
@@ -82,20 +82,18 @@ where
 
     pub spec fn directory(*self) -> MemoryView = self.items.directory();
     pub spec fn buffer(*self) -> MemoryView = self.items.buffer();
+
+    spec fn insert_effect(*self, allocator: *A, value_cell: MemoryView) -> MemoryEffect {
+        realloc_effect(self, self.directory(), allocator) and modify(value_cell) and connect(value_cell, self)
+    }
+
     pub fn len(*self) -> usize = self.items.len();
     pub fn is_empty(*self) -> bool = self.items.is_empty();
     pub fn chunk_count(*self) -> usize = self.items.chunk_count();
 
     pub fn try_insert(*self, value: T) -> !AllocErr ArenaKey<T>
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell)
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and connect(value'cell, self)
-                and kill(self.items.directory())
-                and kill(.heap)
-                and system(),
+        outcomes self.insert_effect(alloc, value'cell),
     {
         let serial = self.next.*;
         let next? = serial.checked_add(1u64) else { return error AllocErr.InvalidLayout; }
@@ -106,14 +104,7 @@ where
 
     pub fn insert(*self, value: T) -> !DecideAllocErr(alloc) ArenaKey<T>
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), value'cell)
-                and verification.read(.heap)
-                and verification.write(.heap)
-                and connect(value'cell, self)
-                and kill(self.items.directory())
-                and kill(.heap)
-                and system(),
+        outcomes self.insert_effect(alloc, value'cell),
     {
         deliver_alloc<alloc>(self.try_insert(value))
     }
@@ -146,13 +137,7 @@ where
     -- last insertion witnesses the identity of the entire saved prefix.
     pub fn rollback(*self, saved: Checkpoint) -> !ArenaErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, self.buffer(), alloc),
     {
         return error ArenaErr.ForeignCheckpoint while saved.owner != self.owner.*;
         return error ArenaErr.ExpiredCheckpoint while saved.count > self.len() or saved.tail != self.tail_at(saved.count);
@@ -161,13 +146,7 @@ where
 
     pub fn clear(*self)
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, self.buffer(), alloc),
     {
         self.items.truncate(0usize);
     }

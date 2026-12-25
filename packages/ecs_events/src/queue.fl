@@ -1,5 +1,5 @@
 use std.collections.VecDeque;
-use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
+use std.mem.{Allocator, DecideAllocErr, DefaultAllocator, realloc_effect}
 use std.prelude.*;
 
 -- A single consumer sees a stable FIFO prefix between publication barriers.
@@ -27,13 +27,7 @@ impl Events<T, .A = A, .allocator = alloc> where T, A :- Allocator, quote alloc:
 
     pub fn emit(*self, event: T) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, self.buffer(), alloc),
     {
         self.queue.push_back(event)
     }
@@ -45,7 +39,7 @@ impl Events<T, .A = A, .allocator = alloc> where T, A :- Allocator, quote alloc:
 
     pub fn receive(*self) -> ?T
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+        outcomes modify(self) and kill(self.buffer()) and heap_effect(),
     {
         return null while self.visible.* == 0usize;
         self.visible.* -= 1usize;

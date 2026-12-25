@@ -43,7 +43,7 @@ pub struct BaseType {
 derive Clone, Copy, Eq, Debug for BaseType;
 
 impl AsCell for BaseType {
-    spec fn as_cell(self) -> verification.MemoryView = self.name;
+    spec fn as_cell(self) -> MemoryView = self.name;
 }
 
 pub struct Line {
@@ -65,7 +65,7 @@ pub struct Routine {
 derive Clone, Copy for Routine;
 
 impl AsCell for Routine {
-    spec fn as_cell(self) -> verification.MemoryView = verification.union_view(self.name, self.result, self.rows);
+    spec fn as_cell(self) -> MemoryView = union_view(self.name, self.result, self.rows);
 }
 
 pub struct DebugUnit {
@@ -76,7 +76,7 @@ pub struct DebugUnit {
 derive Clone, Copy for DebugUnit;
 
 impl AsCell for DebugUnit {
-    spec fn as_cell(self) -> verification.MemoryView = verification.union_view(self.source, self.routines);
+    spec fn as_cell(self) -> MemoryView = union_view(self.source, self.routines);
 }
 
 fn valid(name: str) -> bool = not name.is_empty() and not name.contains("\0");

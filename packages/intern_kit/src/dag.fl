@@ -1,6 +1,6 @@
 use index_vec.Idx;
 use std.hash.{Hash, Hasher, RapidHasher}
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use storage.Storage;
 
@@ -106,16 +106,13 @@ where
         self.nodes.insert_new(hash, Node<T, Tag, A, alloc> { label: label, edges: edges })
     }
 
+    spec fn intern_effect(*self, allocator: *A, label_cell: MemoryView, label_reach: MemoryView) -> MemoryEffect {
+        realloc_effect(self, self.nodes.insertion_view(), allocator) and modify(label_cell) and read(label_reach) and connect(label_cell, self)
+    }
+
     pub fn try_intern(*self, label: T, children: Slice<Idx<Tag>>) -> ![AllocErr, HashConsErr] Idx<Tag>
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), label'cell)
-                and read(label'reach, children, .heap)
-                and write(.heap)
-                and connect(label'cell, self)
-                and kill(self.nodes.insertion_view(), .heap)
-                and label'drop_outcomes
-                and system(),
+        outcomes self.intern_effect(alloc, label'cell, label'reach) and read(children) and label'drop_outcomes,
     {
         let hash = self.digest(label.ref, children)!;
         self.insert_checked(hash, label, children)
@@ -123,14 +120,7 @@ where
 
     pub fn intern(*self, label: T, children: Slice<Idx<Tag>>) -> !DecideAllocErr(alloc) !HashConsErr Idx<Tag>
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), label'cell)
-                and read(label'reach, children, .heap)
-                and write(.heap)
-                and connect(label'cell, self)
-                and kill(self.nodes.insertion_view(), .heap)
-                and label'drop_outcomes
-                and system(),
+        outcomes self.intern_effect(alloc, label'cell, label'reach) and read(children) and label'drop_outcomes,
     {
         let hash = self.digest(label.ref, children)!;
         deliver_alloc<alloc>(self.insert_checked(hash, label, children))
@@ -138,14 +128,7 @@ where
 
     pub fn try_leaf(*self, label: T) -> !AllocErr Idx<Tag>
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), label'cell)
-                and read(label'reach, .heap)
-                and write(.heap)
-                and connect(label'cell, self)
-                and kill(self.nodes.insertion_view(), .heap)
-                and label'drop_outcomes
-                and system(),
+        outcomes self.intern_effect(alloc, label'cell, label'reach) and label'drop_outcomes,
     {
         let empty = Slice<Idx<Tag>>.empty();
         let hash = Self.seed(label.ref, 0usize).finish();
@@ -154,14 +137,7 @@ where
 
     pub fn leaf(*self, label: T) -> !DecideAllocErr(alloc) Idx<Tag>
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc), label'cell)
-                and read(label'reach, .heap)
-                and write(.heap)
-                and connect(label'cell, self)
-                and kill(self.nodes.insertion_view(), .heap)
-                and label'drop_outcomes
-                and system(),
+        outcomes self.intern_effect(alloc, label'cell, label'reach) and label'drop_outcomes,
     {
         deliver_alloc<alloc>(self.try_leaf(label))
     }

@@ -503,7 +503,7 @@ where
     BA: Type,
     requires BA :- Allocator,
     quote balloc: lift *BA,
-    outcomes modify(head_buf) and kill(head_buf.buffer()) and read(.external) and write(.external) and kill(.external) and system(),
+    outcomes modify(head_buf, .external) and kill(head_buf.buffer(), .external) and system(),
 {
     validate_header_value(content_type)!;
     let start_len = head_buf.len();

@@ -183,8 +183,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(out, A.as(Allocator).alloc_state_view(alloc)) and kill(out.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+    outcomes out.grow_effect(alloc),
 {
     return while count == 0usize;
     out.ensure_spare(count)!;
@@ -200,8 +199,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(out, A.as(Allocator).alloc_state_view(alloc)) and kill(out.buffer()) and read(.heap) and write(.heap) and kill(.heap) and system(),
+    outcomes out.grow_effect(alloc),
 {
     return while match_len == 0usize;
     out.ensure_spare(match_len)!;

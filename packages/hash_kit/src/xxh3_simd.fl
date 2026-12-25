@@ -53,13 +53,17 @@ pure fn scramble_half_4(acc: u64x4, key: u64x4, prime32_1: u64x4) -> u64x4 {
     acc.bit_xor(acc.shr_scalar(47u64)).bit_xor(key).mul(prime32_1)
 }
 
+pub spec fn simd_hash_effect() -> MemoryEffect {
+    read(.heap, .external) and write(.heap) and system()
+}
+
 {-
     Single-stripe 512-bit SIMD accumulator step for streaming `Xxh3_128`.
 -}
 ^attrs.compilation.inline_always
 pub unsafe fn accumulate_512_avx2(acc: *Array<u64, 8>, stripe: *u8, sec: *u8)
 where
-    outcomes modify(acc) and read(stripe, sec, .heap, .external) and write(.heap) and system(),
+    outcomes modify(acc) and read(stripe, sec) and simd_hash_effect(),
 {
     let acc_addr = builtin.mem.ptr_addr(acc);
     let stripe_addr = stripe.addr();
@@ -83,7 +87,7 @@ where
 ^attrs.compilation.inline_always
 pub unsafe fn scramble_acc_avx2(acc: *Array<u64, 8>, sec: *u8)
 where
-    outcomes modify(acc) and read(sec, .heap, .external) and write(.heap) and system(),
+    outcomes modify(acc) and read(sec) and simd_hash_effect(),
 {
     let acc_addr = builtin.mem.ptr_addr(acc);
     let sec_addr = sec.addr();
@@ -104,7 +108,7 @@ where
 -}
 pub unsafe fn xxh3_128_long_avx2_accs(ptr: *u8, len: usize, sec: *u8) -> Array<u64, 8>
 where
-    outcomes read(ptr, sec, .heap, .external) and write(.heap) and system(),
+    outcomes read(ptr, sec) and simd_hash_effect(),
 {
     let base_addr = ptr.addr();
     let sec_addr = sec.addr();

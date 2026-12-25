@@ -8,7 +8,7 @@ pub struct BitCursor {
 }
 
 impl AsCell for BitCursor {
-    spec fn as_cell(self) -> verification.MemoryView = self.data;
+    spec fn as_cell(self) -> MemoryView = self.data;
 }
 
 impl BitCursor {

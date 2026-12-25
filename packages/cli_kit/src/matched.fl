@@ -1,7 +1,7 @@
 use cli.CliErr;
 use schema.{parse_i64_strict, parse_u64_strict}
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.mem.{AllocErr, Allocator, DefaultAllocator, realloc_effect}
 use std.prelude.*;
 use std.string.String;
 
@@ -81,14 +81,7 @@ where
 
     pub fn ensure_binding_string(*self, id: *String<.A = A, .allocator = alloc>) -> !AllocErr usize
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(id)
-                and kill(self.bindings.buffer())
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, self.bindings.buffer(), alloc) and read(id),
     {
         self.ensure_binding(id.as_str())
     }
@@ -125,14 +118,7 @@ where
 
     pub fn append_str_into(*self, id: str, out: *String<.A = A, .allocator = alloc>) -> !AllocErr bool
     where
-        outcomes
-            modify(self, out, A.as(Allocator).alloc_state_view(alloc))
-                and read(id)
-                and kill(out.buffer())
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and system(),
+        outcomes out.grow_effect(alloc) and modify(self) and read(id),
     {
         let b? = self.binding(id) else { return false; }
         let value? = b.last() else { return false; }
@@ -156,14 +142,7 @@ where
     pub fn clone_many_into(*self, id: str, out: *Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>) -> !AllocErr void
     where
         requires separated(self, out),
-        outcomes
-            modify(self, out, A.as(Allocator).alloc_state_view(alloc))
-                and read(id)
-                and kill(out.buffer())
-                and read(.heap)
-                and write(.heap)
-                and kill(.heap)
-                and system(),
+        outcomes out.grow_effect(alloc) and modify(self) and read(id),
     {
         let b? = self.binding(id) else { return; }
         out.try_reserve(b.values.len())!;

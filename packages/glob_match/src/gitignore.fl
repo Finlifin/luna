@@ -1,7 +1,7 @@
 use byte_class.{find_byte_from_simd, has_slash_in_range, read_byte_ptr}
 use errors.GlobErr;
 use glob.Glob;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id, deliver_alloc, realloc_effect}
 use std.prelude.*;
 
 pub enum RuleMatch {
@@ -48,7 +48,7 @@ where
 
 fn strip_leading_slash_or_dot_slash(path: str) -> &path str {
     let len = path.len();
-    let ptr = unsafe { path.ptr() };
+    let ptr = unsafe { path.ptr() }
     var start: usize = 0;
     if len >= 2 and unsafe { read_byte_ptr(ptr, 0) } == 46 and unsafe { read_byte_ptr(ptr, 1) } == 47 {
         start = 2;
@@ -107,15 +107,9 @@ where
 
     fn add_rule_raw(*self, raw_line: str) -> ![AllocErr, GlobErr] bool
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(raw_line, .heap)
-                and write(.heap)
-                and kill(self.rules.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, self.rules.buffer(), alloc) and read(raw_line),
     {
-        let ptr = unsafe { raw_line.ptr() };
+        let ptr = unsafe { raw_line.ptr() }
         let end = trim_gitignore_line_end(ptr, raw_line.len());
         if end == 0 {
             return false;
@@ -187,13 +181,7 @@ where
 
     pub fn add_rule(*self, raw_line: str) -> !DecideAllocErr(alloc) !GlobErr bool
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(raw_line, .heap)
-                and write(.heap)
-                and kill(self.rules.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes realloc_effect(self, self.rules.buffer(), alloc) and read(raw_line),
     {
         inline if Id<alloc> == Id<DefaultAllocator.default> {
             self.add_rule_raw(raw_line)! {
@@ -207,7 +195,7 @@ where
 
     fn parse_raw(content: str) -> ![AllocErr, GlobErr] Self {
         var set = RuleSet<.A = A, .allocator = alloc>.new();
-        let ptr = unsafe { content.ptr() };
+        let ptr = unsafe { content.ptr() }
         let len = content.len();
         var line_start: usize = 0;
         while line_start <= len {

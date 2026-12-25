@@ -442,11 +442,15 @@ where
     let len = unsafe { sink.cur.*.byte_diff(sink.base.*) }
     return 2u8 while len > vec.capacity() or additional > usize.MAX - 64usize;
     let previous = vec.len();
-    unsafe { vec.set_len(len); }
+    unsafe {
+        vec.set_len(len);
+    }
     vec.ensure_spare(additional + 64usize) match {
         _! => {},
         error e => {
-            unsafe { vec.set_len(previous); }
+            unsafe {
+                vec.set_len(previous);
+            }
             return e match {
                 .OutOfMemory => 1u8,
                 .InvalidLayout => 2u8,
@@ -474,7 +478,7 @@ impl JsonRawSink {
         A: Type,
         requires A :- Allocator,
         quote alloc: lift *A,
-        outcomes verification.read(vec, alloc),
+        outcomes read(vec, alloc),
     {
         let len = vec.len();
         let cap = vec.capacity();
@@ -503,7 +507,7 @@ impl JsonRawSink {
         A: Type,
         requires A :- Allocator,
         quote alloc: lift *A,
-        outcomes verification.read(self, alloc) and modify(vec),
+        outcomes read(self, alloc) and modify(vec),
     {
         let written = unsafe { self.cur.*.byte_diff(self.base.*) }
         unsafe {

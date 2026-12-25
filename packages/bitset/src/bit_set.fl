@@ -4,7 +4,7 @@
 -}
 use bit_types.{BitSetErr, WordSpan}
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use word_ops.{WORD_BITS, WordOp, apply_words, bulk_count_ones, bulk_is_zero, result_is_empty, words_for_bits}
 
@@ -37,6 +37,8 @@ where
     pub spec fn buffer(*self) -> MemoryView {
         self.words.buffer()
     }
+
+    pub spec fn grow_effect(*self, allocator: *A) -> MemoryEffect = realloc_effect(self, self.buffer(), allocator);
 
     pub fn new() -> Self {
         BitSet<.A = A, .allocator = alloc> { words: Vec<u64, .A = A, .allocator = alloc>.new(), bit_len: 0usize }
@@ -141,13 +143,7 @@ where
     -- Sets `bit` to 1, dynamically growing word storage if needed. Returns previous state.
     pub fn set(*self, bit: usize) -> !DecideAllocErr(alloc) bool
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.grow_effect(alloc),
     {
         deliver_alloc<alloc>(self.set_raw(bit))
     }
@@ -173,13 +169,7 @@ where
     -- Flips `bit`, growing if needed. Returns the new state of `bit`.
     pub fn toggle(*self, bit: usize) -> !DecideAllocErr(alloc) bool
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.grow_effect(alloc),
     {
         deliver_alloc<alloc>(self.toggle_raw(bit))
     }
@@ -208,12 +198,16 @@ where
 
     pub fn clear_all(*self)
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+        outcomes modify(self) and kill(self.buffer()) and heap_effect(),
     {
         self.fill_words(0usize, self.word_len(), false);
     }
 
-    pub fn for_each_set(*self, f: %c fn(usize)) where c: Type.vars.Closure, requires repeatable(f) {
+    pub fn for_each_set(*self, f: %c fn(usize))
+    where
+        c: Type.vars.Closure,
+        requires repeatable(f),
+    {
         for i in 0usize..self.word_len() {
             var word = self.word_as_bitvec(i);
             while word.any() {
@@ -225,7 +219,7 @@ where
 
     pub fn trim_trailing_zeros(*self)
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.words.sub_view(0usize, self.words.length())) and kill(.heap) and system(),
+        outcomes modify(self) and kill(self.words.live_view()) and heap_effect(),
     {
         let last? = self.last_set() else {
             self.words.clear();
@@ -291,13 +285,7 @@ where
 
     pub fn try_set_range(*self, start: usize, end: usize) -> !AllocErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.grow_effect(alloc),
     {
         return while start >= end;
         self.grow_to(end)!;
@@ -306,20 +294,14 @@ where
 
     pub fn set_range(*self, start: usize, end: usize) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.grow_effect(alloc),
     {
         deliver_alloc<alloc>(self.try_set_range(start, end))
     }
 
     pub fn clear_range(*self, start: usize, end: usize)
     where
-        outcomes modify(self) and read(.heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+        outcomes modify(self) and kill(self.buffer()) and heap_effect(),
     {
         let limit = end.min(self.bit_len.*);
         return while start >= limit;
@@ -337,13 +319,7 @@ where
 
     pub fn set_word_from_bitvec(*self, word_idx: usize, bits: BitVec<64>) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.grow_effect(alloc),
     {
         deliver_alloc<alloc>(self.set_word_from_bitvec_raw(word_idx, bits))
     }
@@ -369,13 +345,7 @@ where
     -- Writes `width` (1..=64) low bits of `value` starting at `start`, across word boundaries.
     pub fn write_bits_u64(*self, start: usize, width: u32, value: u64) -> !DecideAllocErr(alloc) !BitSetErr void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.grow_effect(alloc),
     {
         return error BitSetErr.WidthOutOfRange while width == 0u32 or width > 64u32;
         return error BitSetErr.IndexOutOfRange while start > usize.MAX - width.as(usize);
@@ -394,13 +364,7 @@ where
     -- Writes an unaligned 64-bit `BitVec<64>` starting at arbitrary bit offset `start`.
     pub fn write_bitvec64(*self, start: usize, bits: BitVec<64>) -> !DecideAllocErr(alloc) void
     where
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(.heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.grow_effect(alloc),
     {
         deliver_alloc<alloc>(self.write_bits_u64_raw(start, 64u32, bits.as(u64)))
     }
@@ -416,13 +380,7 @@ where
         B: Type,
         requires B :- Allocator,
         quote b: lift *B,
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(other, .heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.grow_effect(alloc) and read(other),
     {
         deliver_alloc<alloc>(self.try_combine<.merge>(other.as_words(), other.bit_len()))
     }
@@ -445,7 +403,7 @@ where
         B: Type,
         requires B :- Allocator,
         quote b: lift *B,
-        outcomes modify(self) and read(other, .heap) and write(.heap) and kill(self.buffer()) and kill(.heap) and system(),
+        outcomes modify(self) and read(other) and kill(self.buffer()) and heap_effect(),
     {
         let common = self.word_len().min(other.word_len());
         apply_words<.keep>(self.as_words(), other.as_words());
@@ -466,13 +424,7 @@ where
         B: Type,
         requires B :- Allocator,
         quote b: lift *B,
-        outcomes
-            modify(self, A.as(Allocator).alloc_state_view(alloc))
-                and read(other, .heap)
-                and write(.heap)
-                and kill(self.buffer())
-                and kill(.heap)
-                and system(),
+        outcomes self.grow_effect(alloc) and read(other),
     {
         deliver_alloc<alloc>(self.try_combine<.toggle>(other.as_words(), other.bit_len()))
     }

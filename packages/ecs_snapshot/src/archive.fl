@@ -17,7 +17,7 @@ const TRAILER: usize = 4usize;
 
 pub fn save(out: Slice<u8>, schema: u32, tick: u64, state: Slice<u8>) -> !SnapshotErr usize
 where
-    outcomes modify(out) and read(state) and read(.heap) and write(.heap) and kill(out) and system(),
+    outcomes modify(out, .heap) and read(state) and kill(out) and system(),
 {
     let body? = HEADER.checked_add(state.len()) else { return error SnapshotErr.Size; }
     let total? = body.checked_add(TRAILER) else { return error SnapshotErr.Size; }
@@ -38,7 +38,7 @@ where
 -- Validate the entire frame before touching the destination.
 pub fn restore(frame: Slice<u8>, schema: u32, state: Slice<u8>) -> !SnapshotErr u64
 where
-    outcomes modify(state) and read(frame) and read(.heap) and write(.heap) and kill(state) and system(),
+    outcomes modify(state, .heap) and read(frame) and kill(state) and system(),
 {
     return error SnapshotErr.Size while frame.len() < HEADER + TRAILER;
     let body = frame.len() - TRAILER;

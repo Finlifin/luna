@@ -3,7 +3,7 @@
     and ordering predicates shared by `BTreeMap` and `BTreeSet`.
 -}
 use std.collections.Vec;
-use std.mem.{AllocErr, Allocator, DefaultAllocator}
+use std.mem.{AllocErr, Allocator, DefaultAllocator, realloc_effect}
 use std.prelude.*;
 
 pub const DEFAULT_MIN_DEGREE: usize = 6;
@@ -71,14 +71,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(vec, value'cell, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and connect(value'cell, vec)
-            and kill(vec.buffer())
-            and kill(.heap)
-            and system(),
+    outcomes vec.grow_effect(alloc) and modify(value'cell) and connect(value'cell, vec),
 {
     let inserted = vec.insert(index, value)!;
     return error AllocErr.InvalidLayout while not inserted;
@@ -90,13 +83,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(vec, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(vec.sub_view(index, vec.length()))
-            and kill(.heap)
-            and system(),
+    outcomes realloc_effect(vec, vec.sub_view(index, vec.length()), alloc),
 {
     vec.remove(index)
 }
@@ -108,14 +95,7 @@ where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
-    outcomes
-        modify(src, dst, A.as(Allocator).alloc_state_view(alloc))
-            and read(.heap)
-            and write(.heap)
-            and kill(src.sub_view(src.length().saturating_sub(count), src.length()))
-            and kill(dst.buffer())
-            and kill(.heap)
-            and system(),
+    outcomes dst.grow_effect(alloc) and modify(src) and kill(src.sub_view(src.length().saturating_sub(count), src.length())),
 {
     return error AllocErr.InvalidLayout while count > src.len();
     return while count == 0usize;
