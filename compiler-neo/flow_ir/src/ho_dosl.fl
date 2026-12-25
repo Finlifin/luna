@@ -411,12 +411,16 @@ where
             return null while pkt.aux.len_usize() < 2usize;
             let d = bit_cast_i32_to_i64(graph.packet_aux(pkt, 0usize)?);
             let w = graph.packet_aux(pkt, 1usize)?;
+            return null while w > 8u32;
             (d, w, true, false)
         },
         .mem_store => {
             return null while pkt.aux.len_usize() < 2usize;
             let d = bit_cast_i32_to_i64(graph.packet_aux(pkt, 0usize)?);
             let w = graph.packet_aux(pkt, 1usize)?;
+            -- Wide aggregate `mem_store` (`w > 8`) copies memory from `val_in[1]` to `val_in[0]`
+            -- and therefore accesses two distinct memory roots; never model it as a single-root write.
+            return null while w > 8u32;
             (d, w, false, true)
         },
         .field_get => {
@@ -577,9 +581,12 @@ where
                     or .enum_tag_get
                     or .simd_mem
                     or .ptr_field
-                    or .ptr_elem
-                    or .bit_mem_write;
+                    or .ptr_elem;
             return false while not allowed;
+            if hot.op == .mem_load or hot.op == .mem_store {
+                let w = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
+                return false while w == 0u32 or w > 8u32;
+            }
         }
     }
 
@@ -789,6 +796,54 @@ where
     if has_any { max_g.saturating_add(1u32) } else { 1u32 }
 }
 
+fn try_append_chain_to_region(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    rid: FlowRegionId,
+    raw: u32,
+) -> ![AllocErr, FlowErr] void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var rrow = graph.region_row(rid).ok_or(FlowErr.InvalidRegionId)!;
+    var has_in = false;
+    for k in rrow.state_in.start_usize()..rrow.state_in.end_usize() {
+        if graph.extra_word(k) == raw {
+            has_in = true;
+            break;
+        }
+    }
+    if not has_in {
+        var next_in =
+            Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(rrow.state_in.len_usize() + 1usize)!;
+        for k in rrow.state_in.start_usize()..rrow.state_in.end_usize() {
+            next_in.try_push(graph.extra_word(k).unwrap())!;
+        }
+        next_in.try_push(raw)!;
+        rrow.state_in = graph.try_push_extra_words(next_in.as_slice())!;
+    }
+    var has_out = false;
+    for k in rrow.state_out.start_usize()..rrow.state_out.end_usize() {
+        if graph.extra_word(k) == raw {
+            has_out = true;
+            break;
+        }
+    }
+    if not has_out {
+        var next_out =
+            Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(rrow.state_out.len_usize() + 1usize)!;
+        for k in rrow.state_out.start_usize()..rrow.state_out.end_usize() {
+            next_out.try_push(graph.extra_word(k).unwrap())!;
+        }
+        next_out.try_push(raw)!;
+        rrow.state_out = graph.try_push_extra_words(next_out.as_slice())!;
+    }
+    if not has_in or not has_out {
+        graph.try_update_region_row(rid, rrow)!;
+    }
+}
+
 fn try_append_chain_to_enclosing(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     start_rid: FlowRegionId,
@@ -805,44 +860,19 @@ where
     while cur is rid? do {
         break while hops > graph.region_count();
         hops += 1usize;
-        var rrow = graph.region_row(rid).ok_or(FlowErr.InvalidRegionId)!;
-        var has_in = false;
-        for k in rrow.state_in.start_usize()..rrow.state_in.end_usize() {
-            if graph.extra_word(k) == raw {
-                has_in = true;
-                break;
-            }
-        }
-        if not has_in {
-            var next_in =
-                Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(rrow.state_in.len_usize() + 1usize)!;
-            for k in rrow.state_in.start_usize()..rrow.state_in.end_usize() {
-                next_in.try_push(graph.extra_word(k).unwrap())!;
-            }
-            next_in.try_push(raw)!;
-            rrow.state_in = graph.try_push_extra_words(next_in.as_slice())!;
-        }
-        var has_out = false;
-        for k in rrow.state_out.start_usize()..rrow.state_out.end_usize() {
-            if graph.extra_word(k) == raw {
-                has_out = true;
-                break;
-            }
-        }
-        if not has_out {
-            var next_out =
-                Vec<u32, .A = A, .allocator = alloc>
-                    .try_with_capacity(rrow.state_out.len_usize() + 1usize)!;
-            for k in rrow.state_out.start_usize()..rrow.state_out.end_usize() {
-                next_out.try_push(graph.extra_word(k).unwrap())!;
-            }
-            next_out.try_push(raw)!;
-            rrow.state_out = graph.try_push_extra_words(next_out.as_slice())!;
-        }
-        if not has_in or not has_out {
-            graph.try_update_region_row(rid, rrow)!;
-        }
+        try_append_chain_to_region(graph, rid, raw)!;
+        let rrow = graph.region_row(rid).ok_or(FlowErr.InvalidRegionId)!;
         if rrow.owner_node is own? do {
+            -- Ensure every sibling subregion of `own` (e.g., every branch of a `gamma`)
+            -- carries the same state-chain signature as `own`.
+            for sri in 0usize..graph.region_count() {
+                let sib_rid? = FlowRegionId.from_index(sri) else { continue; }
+                continue while sib_rid.raw_u32() == rid.raw_u32();
+                let sib_row? = graph.region_row(sib_rid) else { continue; }
+                if sib_row.owner_node == own {
+                    try_append_chain_to_region(graph, sib_rid, raw)!;
+                }
+            }
             var ohot = graph.hot_row(own).ok_or(FlowErr.InvalidNodeId)!;
             if not ohot.flags.is_dead and ohot.flags.is_packet {
                 let opkt = graph.decode_packet(own).ok_or(FlowErr.MalformedPacket)!;
@@ -956,11 +986,52 @@ where
     }
 
     -- 2. Assign each non-escaping local `stack_slot` its own dedicated `mem_disjoint(k)` chain
-    --    when its accesses currently share the conservative fallback (`mem_disjoint(0)` or `system_io`).
+    --    ONLY when EVERY access to that slot in the graph is a recognized single-root op
+    --    on a conservative fallback chain (`mem_disjoint(0)` or `system_io`). Never split a
+    --    slot partially across two disjoint state chains!
     var next_group = next_free_disjoint_group(graph);
     var slot_chains = Vec<?StateChainId, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+    var slot_blocked = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(n)!;
     for _ in 0usize..n {
         slot_chains.try_push(null)!;
+        slot_blocked.try_push(false)!;
+    }
+
+    -- Pre-scan: block any stack_slot that has even ONE access which cannot be moved atomically.
+    for i in 0usize..n {
+        let nid = FlowNodeId.from_index(i).ok_or(FlowErr.InvalidNodeId)!;
+        let hot = graph.hot_row(nid).ok_or(FlowErr.InvalidNodeId)!;
+        continue while hot.flags.is_dead or not hot.flags.is_packet;
+        let info? = resolve_mem_root_info(graph, nid) else { continue; }
+        continue while not info.is_stack_slot;
+        let slot_nid? = FlowNodeId.from_index(info.root_val.slot_index()) else { continue; }
+        if hot.flags.is_volatile or not hot.flags.has_state_edge {
+            slot_blocked.set(slot_nid.index(), true);
+            continue;
+        }
+        let pkt = graph.decode_packet(nid).ok_or(FlowErr.MalformedPacket)!;
+        var ok = pkt.state_in.len_usize() == 1usize;
+        if ok {
+            if graph.packet_state_in(pkt, 0usize) is cur_chain? do {
+                if pkt.state_out.len_usize() == 1usize {
+                    ok = graph.packet_state_out(pkt, 0usize) == cur_chain;
+                } else {
+                    ok = pkt.state_out.len_usize() == 0usize;
+                }
+                if ok {
+                    if graph.state_chain_kind(cur_chain) is cur_kind? do {
+                        ok = cur_kind matches .system_io or .mem_disjoint(0u32);
+                    } else {
+                        ok = false;
+                    }
+                }
+            } else {
+                ok = false;
+            }
+        }
+        if not ok {
+            slot_blocked.set(slot_nid.index(), true);
+        }
     }
 
     for i in 0usize..n {
@@ -973,6 +1044,7 @@ where
         let info? = resolve_mem_root_info(graph, nid) else { continue; }
         continue while not info.is_stack_slot;
         let slot_nid? = FlowNodeId.from_index(info.root_val.slot_index()) else { continue; }
+        continue while slot_blocked[slot_nid.index()].*;
         let pkt = graph.decode_packet(nid).ok_or(FlowErr.MalformedPacket)!;
         continue while pkt.state_in.len_usize() != 1usize;
         let cur_chain? = graph.packet_state_in(pkt, 0usize) else { continue; }
@@ -988,8 +1060,10 @@ where
         let target_chain = if slot_chains[slot_nid.index()].* is existing? do {
             existing
         } else {
-            continue while not is_non_escaping_stack_slot(graph, slot_nid);
-            continue while next_group >= MAX_DISJOINT_MEM_CHAINS;
+            if not is_non_escaping_stack_slot(graph, slot_nid) or next_group >= MAX_DISJOINT_MEM_CHAINS {
+                slot_blocked.set(slot_nid.index(), true);
+                continue;
+            }
             let created = graph.try_push_state_chain(StateChainKind.mem_disjoint(next_group))!;
             next_group += 1u32;
             slot_chains.set(slot_nid.index(), created);

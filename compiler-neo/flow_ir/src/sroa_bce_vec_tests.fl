@@ -1436,6 +1436,88 @@ test ho_dosl_refines_const_addr_and_nonescaping_slots_rejects_escaped {
     std.panic.assert_eq(ch_esc, shared);
 }
 
+test ho_dosl_keeps_wide_aggregate_copy_and_source_slot_on_shared_chain {
+    var pool = SemanticPool.new();
+    let u64_ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let unit_ty = TypeId.from_term(pool.ref, TermId.ty_unit).unwrap();
+
+    var g = FlowGraph.new(tests.test_phys_key(976u32), SymId.empty);
+    let shared = g.try_push_state_chain(StateChainKind.mem_disjoint(0u32)).unwrap();
+    let sh_arr = [shared];
+    let sh_w = [shared.raw_u32()];
+
+    let v_zero = g.alloc_region_arg_val().unwrap();
+    let root = region(g.ref, .fn_region, null, [v_zero.raw_u32()].as_slice());
+    g.root_region = root;
+
+    let slot_src = inline_node(g.ref, root, .stack_slot, u64_ty, 16u64);
+    let slot_dst = inline_node(g.ref, root, .stack_slot, u64_ty, 16u64);
+
+    let init_src =
+        stateful_node(
+            g.ref,
+            root,
+            .mem_store,
+            unit_ty,
+            [value(slot_src), v_zero].as_slice(),
+            sh_arr.as_slice(),
+            Slice<TypeId>.empty(),
+            sh_arr.as_slice(),
+            [0u32, 8u32].as_slice(),
+        );
+    -- 16-byte aggregate copy: reads `slot_src` (`val_in[1]`) and writes `slot_dst` (`val_in[0]`).
+    let copy_16 =
+        stateful_node(
+            g.ref,
+            root,
+            .mem_store,
+            unit_ty,
+            [value(slot_dst), value(slot_src)].as_slice(),
+            sh_arr.as_slice(),
+            Slice<TypeId>.empty(),
+            sh_arr.as_slice(),
+            [0u32, 16u32].as_slice(),
+        );
+    let read_dst =
+        stateful_node(
+            g.ref,
+            root,
+            .mem_load,
+            u64_ty,
+            [value(slot_dst)].as_slice(),
+            sh_arr.as_slice(),
+            [u64_ty].as_slice(),
+            Slice<StateChainId>.empty(),
+            [0u32, 8u32].as_slice(),
+        );
+
+    set_region_states(
+        g.ref,
+        root,
+        null,
+        sh_w.as_slice(),
+        sh_w.as_slice(),
+        [slot_src.raw_u32(), slot_dst.raw_u32(), init_src.raw_u32(), copy_16.raw_u32(), read_dst.raw_u32()]
+            .as_slice(),
+        [value(read_dst).raw_u32()].as_slice(),
+    );
+    verify_flow_graph(g.ref).unwrap();
+
+    -- Neither `slot_src` (read as `val_in[1]` of `copy_16`) nor `slot_dst` (written by 16B copy)
+    -- may be split onto a disjoint chain away from `copy_16`.
+    std.panic.assert(not is_non_escaping_stack_slot(g.ref, slot_src));
+    std.panic.assert(not is_non_escaping_stack_slot(g.ref, slot_dst));
+    std.panic.assert(not mem_accesses_separated(g.ref, init_src, copy_16));
+    std.panic.assert(not mem_accesses_separated(g.ref, copy_16, read_dst));
+
+    let refined = refine_ho_dosl_chains(g.ref).unwrap();
+    verify_flow_graph(g.ref).unwrap();
+    std.panic.assert_eq(refined, 0u32);
+    std.panic.assert_eq(g.packet_state_in(g.decode_packet(init_src).unwrap(), 0usize).unwrap(), shared);
+    std.panic.assert_eq(g.packet_state_in(g.decode_packet(copy_16).unwrap(), 0usize).unwrap(), shared);
+    std.panic.assert_eq(g.packet_state_in(g.decode_packet(read_dst).unwrap(), 0usize).unwrap(), shared);
+}
+
 -- ============================================================================
 -- 5. 2x64b SLP: `const_float` Splat, 2-Store Bundle, Hoisted `ptr_field` Base,
 --    Disjoint-Offset Interleaving, and Overlapping Alias Rejection
