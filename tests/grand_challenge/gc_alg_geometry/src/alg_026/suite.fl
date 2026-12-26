@@ -1,0 +1,189 @@
+use alg_026.{BooleanOp, ClipErr, Clipped, Fill, Outline}
+use alg_028.PlanePoint;
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+fn p(x: i32, y: i32) -> PlanePoint = PlanePoint { x: x, y: y }
+fn elbow() -> Array<PlanePoint, 6> = [p(0, 0), p(6, 0), p(6, 2), p(2, 2), p(2, 4), p(0, 4)];
+fn rect(x: i32, y: i32, w: i32, h: i32) -> Array<PlanePoint, 4> = [p(x, y), p(x + w, y), p(x + w, y + h), p(x, y + h)];
+
+pure comptime fn reference() -> u64 {
+    let a = 6u64 * 2u64 + 2u64 * 2u64;
+    let b = 4u64 * 4u64;
+    let both = 4u64 + 2u64;
+    (((a + b - both) * 100u64 + both) * 100u64 + (a - both)) * 100u64 + a + b - 2u64 * both
+}
+
+pub const EXPECTED: u64 = reference();
+
+fn operations() -> Array<BooleanOp, 4> = [.merge, .intersection, .difference, .symmetric_difference];
+
+fn exercise() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let first = elbow();
+    let second = rect(1, 1, 4, 4);
+    let a_ends: Array<usize, 1> = [6];
+    let b_ends: Array<usize, 1> = [4];
+    let a = Outline { points: first.as_slice(), ends: a_ends.as_slice() }
+    let b = Outline { points: second.as_slice(), ends: b_ends.as_slice() }
+    let ops = operations();
+    var trace = 0u64;
+    for i in 0usize..4usize {
+        let shape =
+            Clipped<.A = A, .allocator = alloc>.try_apply(a, b, ops[i].*)! {
+                ClipErr.Bounds or ClipErr.BadRing or ClipErr.OpenChain or ClipErr.IndexSpace => unreachable(),
+            }!;
+        assert(shape.verify_invariants());
+        trace = trace * 100u64 + (shape.twice_area() * 0.5f64).as(u64);
+    }
+    trace
+}
+
+struct Fixture {}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(exercise<A, allocator>())
+    }
+}
+
+struct Region {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+}
+
+impl Draw for Region {
+    fn draw() -> #Random !TestErr Self {
+        Self {
+            x: (Random()# % 10u64).as(i32) - 3i32,
+            y: (Random()# % 10u64).as(i32) - 3i32,
+            w: (Random()# % 6u64).as(i32) + 1i32,
+            h: (Random()# % 6u64).as(i32) + 1i32,
+        }
+    }
+}
+
+struct Sweep {
+    valid: bool,
+}
+
+impl NaiveOracle<Region, Array<u64, 4>> for Sweep {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, r: *Region) -> Array<u64, 4> {
+        let first = elbow();
+        let second = rect(r.x.*, r.y.*, r.w.*, r.h.*);
+        let a_ends: Array<usize, 1> = [6];
+        let b_ends: Array<usize, 1> = [4];
+        let a = Outline { points: first.as_slice(), ends: a_ends.as_slice() }
+        let b = Outline { points: second.as_slice(), ends: b_ends.as_slice() }
+        let ops = operations();
+        let areas = Array<u64, 4>.from_repeat(0u64);
+        for i in 0usize..4usize {
+            let result = Clipped.apply(a, b, ops[i].*).unwrap();
+            if not result.verify_invariants() {
+                self.valid.* = false;
+            }
+            let area = result.twice_area() * 0.5f64;
+            areas[i].* = area.as(u64);
+            if area != areas[i].*.as(f64) {
+                self.valid.* = false;
+            }
+        }
+        if areas[0usize].* + areas[1usize].* != 16u64 + (r.w.* * r.h.*).as(u64) {
+            self.valid.* = false;
+        }
+        areas
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct Cells {
+    valid: bool,
+}
+
+impl NaiveOracle<Region, Array<u64, 4>> for Cells {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, r: *Region) -> Array<u64, 4> {
+        let areas = Array<u64, 4>.from_repeat(0u64);
+        for ix in 0usize..15usize {
+            let x = ix.as(i32) - 3i32;
+            for iy in 0usize..15usize {
+                let y = iy.as(i32) - 3i32;
+                let a = x >= 0i32 and x < 6i32 and y >= 0i32 and y < 4i32 and (x < 2i32 or y < 2i32);
+                let b = x >= r.x.* and x < r.x.* + r.w.* and y >= r.y.* and y < r.y.* + r.h.*;
+                if not (not a and not b) {
+                    areas[0usize].* += 1u64;
+                }
+                if not (not a or not b) {
+                    areas[1usize].* += 1u64;
+                }
+                if a and not b {
+                    areas[2usize].* += 1u64;
+                }
+                if a != b {
+                    areas[3usize].* += 1u64;
+                }
+            }
+        }
+        self.valid.* = areas[0usize].* == areas[1usize].* + areas[3usize].* and areas[2usize].* + areas[1usize].* == 16u64;
+        areas
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+pub fn run() -> u64 {
+    assert(Type.size_of(?BooleanOp) == Type.size_of(BooleanOp));
+    let storage = scratch_bytes(262144usize);
+    assert(check_allocators(Fixture, storage.as_slice()).unwrap() > 0usize);
+    let failure = check_oracle(Sweep, Cells, Region, Array<u64, 4>, .seed = 26u64, .label = "ALG-026").unwrap();
+    assert(failure matches null);
+    let value: u64 = Fixture.run();
+    assert(value == EXPECTED);
+    value
+}
+
+test randomized_overlay {
+    assert(run() == EXPECTED);
+}
+
+test fill_rules_and_identical_rings {
+    let nested: Array<PlanePoint, 8> = [p(0, 0), p(8, 0), p(8, 8), p(0, 8), p(2, 2), p(6, 2), p(6, 6), p(2, 6)];
+    let cuts: Array<usize, 2> = [4, 8];
+    let outer = rect(-1, -1, 10, 10);
+    let one: Array<usize, 1> = [4];
+    let a = Outline { points: nested.as_slice(), ends: cuts.as_slice() }
+    let b = Outline { points: outer.as_slice(), ends: one.as_slice() }
+    let even = Clipped.apply(a, b, .intersection).unwrap();
+    let winding = Clipped.apply(a, b, .intersection, .rule = Fill.nonzero).unwrap();
+    assert(even.rings() == 2usize and even.twice_area() == 96.0f64);
+    assert(winding.rings() == 1usize and winding.twice_area() == 128.0f64);
+    assert(Clipped.apply(a, a, .symmetric_difference).unwrap().len() == 0usize);
+}
+
+test oblique_and_overlap {
+    let tri: Array<PlanePoint, 3> = [p(0, 0), p(3, 0), p(0, 2)];
+    let clip = rect(1, 0, 3, 3);
+    let e: Array<usize, 1> = [3];
+    let f: Array<usize, 1> = [4];
+    let a = Outline { points: tri.as_slice(), ends: e.as_slice() }
+    let b = Outline { points: clip.as_slice(), ends: f.as_slice() }
+    let result = Clipped.apply(a, b, .intersection).unwrap();
+    assert(result.len() == 3usize);
+    let v = result.vertex(2usize).unwrap();
+    assert(v.x == 3i128 and v.y == 4i128 and v.den == 3i128);
+    assert((result.twice_area() - 8.0f64 / 3.0f64).abs() < 0.0000001f64);
+    let bad = Outline { points: tri.as_slice(), ends: f.as_slice() }
+    assert(Clipped.apply(bad, b, .merge) matches error ClipErr.BadRing);
+}
