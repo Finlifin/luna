@@ -29,6 +29,17 @@ pub use dce.{
 }
 pub use dialect.{DialectOpSpec, DialectRegistry, FlowDialect}
 pub use display.{FlowDisplay, dump_flow_graph, write_flow_graph_sexpr, write_sexpr_str}
+pub use enum_ordinal.{
+    EnumTagShape,
+    discriminant_tag_bytes,
+    enum_repr_load_bytes,
+    resolve_enum_tag_shape_from_fcu,
+    resolve_enum_tag_shape_from_info,
+    try_emit_discrete_enum_tag_index,
+    try_emit_enum_repr_ordinal,
+    try_emit_enum_variant_index_for_shape,
+    try_emit_fallback_enum_tag_get,
+}
 pub use errors.{CursorErr, FlowErr, SplErr}
 pub use graph.{FlowGraph, FlowNodeColdRow, FlowNodeHotRow, FlowRegionRow, FlowUndoEntry}
 pub use ho_dosl.{
@@ -231,4 +242,5 @@ pub use views.{
     RegionNodePayload,
 }
 
+use enum_ordinal_tests;
 use tests;

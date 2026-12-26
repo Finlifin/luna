@@ -6,6 +6,7 @@
     - 递归降级结构化控制流至嵌套 `gamma_branch` / `theta_loop` / `seq_node` 区域；
     - 规范化 `int_binary` 有符号/无符号 `FlowIntBinOp` 编码并保持 HO-DOSL 状态链连贯性。
 -}
+use enum_ordinal.try_lower_iir_enum_variant_index;
 use errors.FlowErr;
 use graph.{FlowGraph, FlowNodeColdRow, FlowNodeHotRow, FlowRegionRow}
 use ho_dosl.{StatePartitionPlan, try_build_state_partition}
@@ -20,9 +21,9 @@ use lower_iir_common.{
 }
 use luna_base.{ExtraSlice, ItemRelSpan, PurityTier, deliver_domain_alloc}
 use luna_body_ir.RawOp;
-use luna_fcu.FnVerificationSummary;
-use luna_iir.{IirInstId, IirInstView, IirUnit, RawIirOp}
-use luna_pool.{RuntimeEnvId, TermId, TypeId}
+use luna_fcu.{Fcu, FnVerificationSummary}
+use luna_iir.{CodegenInfo, IirInstId, IirInstView, IirUnit, RawIirOp}
+use luna_pool.{RuntimeEnvId, SemanticPool, TermId, TypeId}
 use ops.{EarlyExitKind, FlowIntBinOp, FlowNodeFlags, FlowOpKind, OverflowMode, RegionKind}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
@@ -292,6 +293,9 @@ fn lower_inst_in_region(
     local_tys: *Vec<?TypeId, .A = A, .allocator = alloc>,
     escaped: Slice<bool>,
     param_local_to_idx: Slice<Tuple<u32, u32>>,
+    .fc: ?*Fcu = null,
+    .codegen_info: ?*CodegenInfo = null,
+    .pool: ?*SemanticPool = null,
 ) -> ![AllocErr, FlowErr] Tuple<FlowValId, ?u32, u32>
 where
     A: Type,
@@ -352,6 +356,9 @@ where
                     local_tys,
                     escaped,
                     param_local_to_idx,
+                    .fc = fc,
+                    .codegen_info = codegen_info,
+                    .pool = pool,
                 )!;
             count += rhs_cnt;
             if lidx < escaped.len() and not escaped[lidx].* {
@@ -386,6 +393,9 @@ where
                             local_tys,
                             escaped,
                             param_local_to_idx,
+                            .fc = fc,
+                            .codegen_info = codegen_info,
+                            .pool = pool,
                         )!;
                     count += sc;
                     last_val = sv;
@@ -430,6 +440,9 @@ where
                         local_tys,
                         escaped,
                         param_local_to_idx,
+                        .fc = fc,
+                        .codegen_info = codegen_info,
+                        .pool = pool,
                     )!;
                 region_memo.try_push((inst_id.raw_u32(), cv, ch))!;
                 return (cv, ch, cc + 1u32);
@@ -462,6 +475,9 @@ where
                         local_tys,
                         escaped,
                         param_local_to_idx,
+                        .fc = fc,
+                        .codegen_info = codegen_info,
+                        .pool = pool,
                     )!;
                 count += cond_cnt;
 
@@ -516,6 +532,9 @@ where
                         then_tys.ref,
                         escaped,
                         param_local_to_idx,
+                        .fc = fc,
+                        .codegen_info = codegen_info,
+                        .pool = pool,
                     )!;
                 count += then_cnt;
                 var then_res = Vec<u32, .A = A, .allocator = alloc>.new();
@@ -549,6 +568,9 @@ where
                             else_tys.ref,
                             escaped,
                             param_local_to_idx,
+                            .fc = fc,
+                            .codegen_info = codegen_info,
+                            .pool = pool,
                         )!;
                     count += ec;
                     ev
@@ -762,6 +784,9 @@ where
                         body_tys.ref,
                         escaped,
                         param_local_to_idx,
+                        .fc = fc,
+                        .codegen_info = codegen_info,
+                        .pool = pool,
                     )!;
                 count += body_cnt;
 
@@ -906,6 +931,9 @@ where
                         local_tys,
                         escaped,
                         param_local_to_idx,
+                        .fc = fc,
+                        .codegen_info = codegen_info,
+                        .pool = pool,
                     )!;
                 count += cc;
                 if j == 0usize {
@@ -924,6 +952,35 @@ where
                 }
             }
         }
+    }
+
+    if raw_op.code() == RawIirOp.enum_variant_index.code() and val_in.len() >= 1usize {
+        let src_val = val_in[0usize].*;
+        let maybe_chain = select_state_chain(raw_op, plan, ptr_param_hint);
+        let src_term: ?TermId = if unit.operands(inst_id) is ops? do {
+            unit.input(ops.inputs, 0usize).and_then(|c| unit.ty_of(c)).map(|t| t.term())
+        } else {
+            null
+        }
+        let out_val =
+            try_lower_iir_enum_variant_index(
+                graph,
+                cur_region,
+                cur_nodes,
+                src_val,
+                src_term,
+                fc,
+                codegen_info,
+                pool,
+                maybe_chain,
+                ty,
+                span,
+                inst_id,
+                env,
+                unit.link_attrs.is_cold.*,
+            )!;
+        region_memo.try_push((inst_id.raw_u32(), out_val, ptr_param_hint))!;
+        return (out_val, ptr_param_hint, count + 1u32);
     }
 
     raw_op match {
@@ -997,6 +1054,9 @@ fn try_lower_root_in_graph(
     param_local_to_idx: Slice<Tuple<u32, u32>>,
     init_env: Slice<?FlowValId>,
     init_tys: Slice<?TypeId>,
+    .fc: ?*Fcu = null,
+    .codegen_info: ?*CodegenInfo = null,
+    .pool: ?*SemanticPool = null,
 ) -> ![AllocErr, FlowErr] Tuple<FlowValId, u32, Vec<u32, .A = A, .allocator = alloc>>
 where
     A: Type,
@@ -1020,6 +1080,9 @@ where
             local_tys.ref,
             escaped,
             param_local_to_idx,
+            .fc = fc,
+            .codegen_info = codegen_info,
+            .pool = pool,
         )!;
     (rv, rc, root_nodes)
 }
@@ -1029,6 +1092,9 @@ pub fn try_lower_iir_to_flow_structured(
     unit: *IirUnit,
     summary: ?FnVerificationSummary,
     summary_extra: Slice<u32>,
+    .fc: ?*Fcu = null,
+    .codegen_info: ?*CodegenInfo = null,
+    .pool: ?*SemanticPool = null,
 ) -> ![AllocErr, FlowErr] LowerResult<.A = A, .allocator = alloc>
 where
     .A: Type = DefaultAllocator,
@@ -1101,6 +1167,9 @@ where
                 param_local_to_idx.as_slice(),
                 local_env.as_slice(),
                 local_tys.as_slice(),
+                .fc = fc,
+                .codegen_info = codegen_info,
+                .pool = pool,
             )!;
         lowered = rc;
         root_nodes = lowered_nodes;
@@ -1121,6 +1190,9 @@ pub fn lower_iir_to_flow_structured(
     unit: *IirUnit,
     summary: ?FnVerificationSummary,
     summary_extra: Slice<u32>,
+    .fc: ?*Fcu = null,
+    .codegen_info: ?*CodegenInfo = null,
+    .pool: ?*SemanticPool = null,
 ) -> !DecideAllocErr(alloc) !FlowErr LowerResult<.A = A, .allocator = alloc>
 where
     .A: Type = DefaultAllocator,
@@ -1130,6 +1202,13 @@ where
     deliver_domain_alloc<
         alloc>(
         FlowErr,
-        try_lower_iir_to_flow_structured<.A = A, .alloc = alloc>(unit, summary, summary_extra),
+        try_lower_iir_to_flow_structured<.A = A, .alloc = alloc>(
+            unit,
+            summary,
+            summary_extra,
+            .fc = fc,
+            .codegen_info = codegen_info,
+            .pool = pool,
+        ),
     )
 }

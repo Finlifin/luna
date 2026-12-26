@@ -112,4 +112,5 @@ pub use tpde.{
 }
 pub use tpde_control.FLOW_INTRINSIC_AARCH64_MAGIC;
 
+use enum_ordinal_tests;
 use tests;

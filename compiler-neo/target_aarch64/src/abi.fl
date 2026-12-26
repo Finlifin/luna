@@ -339,6 +339,7 @@ impl Clone for Aarch64ValAbiKind {
 impl Copy for Aarch64ValAbiKind {}
 
 impl Eq for Aarch64ValAbiKind {
+    spec fn eq_effect(*self, other: *Self) -> MemoryEffect = read(self) and read(other);
     fn eq(*self, other: *Self) -> bool = self.*.raw_u8() == other.*.raw_u8();
 }
 

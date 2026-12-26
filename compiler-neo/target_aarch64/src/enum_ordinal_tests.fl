@@ -1,0 +1,699 @@
+{-
+    `luna_target_aarch64.enum_ordinal_tests` — End-to-end Track-1 TPDE & Track-2 `max-opt`
+    AArch64 execution tests (verified under `/usr/bin/qemu-aarch64`) for `RawIirOp.enum_variant_index`
+    on `^attrs.layout.discrete_tag` (`EnumRepr`) enums:
+      - Contiguous non-zero (`1..=4`) -> exact `0..4`, invalid -> `4`
+      - Sparse (`0x10, 0x20, 0x40`) -> exact `0..3`, invalid -> `3`
+      - Uniform fixed-bit high-tag pattern (`0b00xx..0b11xx`) -> exact `0..4`
+      - Non-uniform fixed-bit masks + range + singleton -> exact `0..4`, gap -> `4`
+      - 16-bit range + fixed (`0xFFFF` vs `0..=0xFFFE`) -> exact `0..2`
+      - 128-bit `discrete_tag` enum (`repr.width = 128`) -> exact `0..2`, invalid -> `2`
+      - Register-packed (`is_addr = false`) `try_emit_discrete_enum_tag_index`
+-}
+use abi.CallingConv;
+use emit_mach.{EmitMachConfig, emit_mach_func_aarch64}
+use encode.CodeBuffer;
+use isa.IsaFeatureMask;
+use isel.{IselConfig, lower_flow_to_mach_aarch64}
+use luna_base.{DeclId, Digest128, Digest256, ExtraSlice, ItemRelSpan, PurityTier, StringPool, SymId}
+use luna_body_ir.LocalIdx;
+use luna_flow_ir.{
+    FLOW_RET_ABI_SCALAR,
+    FlowGraph,
+    FlowNodeColdRow,
+    FlowNodeFlags,
+    FlowNodeHotRow,
+    FlowOpKind,
+    FlowRegionRow,
+    FlowValId,
+    RegionKind,
+    StateChainId,
+    lower_iir_to_flow_structured,
+    try_emit_discrete_enum_tag_index,
+    verify_flow_graph,
+}
+use luna_iir.{
+    CodegenDecl,
+    CodegenInfo,
+    EnvAbiKind,
+    IirParam,
+    IirUnit,
+    MonoKey,
+    PhysicalCodegenKey,
+    PointerParamAttrs,
+    RawIirOp,
+    RuntimeEnvShapeId,
+}
+use luna_mach_ir.{MicroArchProfile, RegTargetConfig, allocate_hybrid_3tier, verify_allocation}
+use luna_pipeline.{AtomKind, CguAtomKey, DomainId, EntryRole, HydrateGroupId, ProductPayload}
+use luna_pool.{BitEncoding, EncodingTable, EnumRepr, RawTermTag, RuntimeEnvId, SemanticPool, TermId, TypeId}
+use regs.Gpr64;
+use schedule.aarch64_post_ra_desc;
+use std.prelude.*;
+use tpde.{TpdeConfig, compile_flow_tpde_aarch64}
+
+fn make_arm64_test_key(id: u32) -> CguAtomKey {
+    CguAtomKey {
+        domain: DomainId.HOST_NATIVE,
+        role: EntryRole.normal_fn,
+        kind: AtomKind.fn_unit,
+        augment_hash: Digest128.ZERO,
+        physical: PhysicalCodegenKey {
+            decl: DeclId.new(id).unwrap(),
+            erased_abi_args: Digest128.ZERO,
+            env_abi_kind: EnvAbiKind.zero_default_alloc,
+            dispatch_hash: Digest128.ZERO,
+        },
+    }
+}
+
+fn make_arm64_mono_key(id: u32) -> MonoKey {
+    MonoKey {
+        receiver: null,
+        decl: DeclId.new(id).unwrap(),
+        type_args: ExtraSlice.EMPTY,
+        env_shape: RuntimeEnvShapeId.empty,
+    }
+}
+
+fn extract_arm64_text_bytes(payload: *ProductPayload) -> Vec<u8> {
+    if payload is .native_sections { sections, relocs: _, debug_bytes: _ } do {
+        let sec = sections.get_ref(0usize).unwrap();
+        var out = Vec<u8>.with_capacity(sec.bytes.len());
+        for i in 0usize..sec.bytes.len() {
+            out.push(sec.bytes.get(i).unwrap());
+        }
+        out
+    } else {
+        std.panic.panic("expected native_sections payload")
+    }
+}
+
+fn push_le16(out: *Vec<u8>, v: u16) {
+    out.push(builtin.math.bit_and(v, 0xFFu16).as(u8));
+    out.push(builtin.math.wrapping_shr(v, 8u32).as(u8));
+}
+
+fn push_le32(out: *Vec<u8>, v: u32) {
+    for i in 0usize..4usize {
+        out.push(builtin.math.bit_and(builtin.math.wrapping_shr(v, (i * 8usize).as(u32)), 0xFFu32).as(u8));
+    }
+}
+
+fn push_le64(out: *Vec<u8>, v: u64) {
+    for i in 0usize..8usize {
+        out.push(builtin.math.bit_and(builtin.math.wrapping_shr(v, (i * 8usize).as(u32)), 0xFFu64).as(u8));
+    }
+}
+
+fn has_qemu_aarch64() -> bool = std.fs.path_exists("/usr/bin/qemu-aarch64");
+
+-- Zero-`unsafe` 1-page static AArch64 ELF64 harness invoking `fn(x0) -> x0` under `qemu-aarch64`.
+-- Stub is assembled cleanly with `luna_target_aarch64.encode.CodeBuffer` (zero hand-coded hex).
+fn run_aarch64_unary_fn(
+    tag: str,
+    fn_code: Slice<u8>,
+    mem_bytes: Slice<u8>,
+    pass_ptr: bool,
+    reg_arg: u64,
+) -> u64 {
+    std.panic.assert(fn_code.len() <= 0x1D00usize);
+    std.panic.assert(mem_bytes.len() <= 64usize);
+
+    let total_size: usize = 0x2100usize;
+    var img = Vec<u8>.new();
+    for _ in 0usize..total_size {
+        img.push(0u8);
+    }
+
+    var ehdr = Vec<u8>.new();
+    ehdr.push(0x7Fu8);
+    ehdr.push(0x45u8);
+    ehdr.push(0x4Cu8);
+    ehdr.push(0x46u8);
+    ehdr.push(2u8);
+    ehdr.push(1u8);
+    ehdr.push(1u8);
+    ehdr.push(0u8);
+    for _ in 0usize..8usize {
+        ehdr.push(0u8);
+    }
+    push_le16(ehdr.ref, 2u16);        -- ET_EXEC
+    push_le16(ehdr.ref, 183u16);      -- EM_AARCH64
+    push_le32(ehdr.ref, 1u32);        -- EV_CURRENT
+    push_le64(ehdr.ref, 0x400100u64); -- e_entry
+    push_le64(ehdr.ref, 64u64);       -- e_phoff
+    push_le64(ehdr.ref, 0u64);        -- e_shoff
+    push_le32(ehdr.ref, 0u32);        -- e_flags
+    push_le16(ehdr.ref, 64u16);       -- e_ehsize
+    push_le16(ehdr.ref, 56u16);       -- e_phentsize
+    push_le16(ehdr.ref, 1u16);        -- e_phnum
+    push_le16(ehdr.ref, 0u16);
+    push_le16(ehdr.ref, 0u16);
+    push_le16(ehdr.ref, 0u16);
+    for i in 0usize..ehdr.len() {
+        img.set(i, ehdr.get(i).unwrap());
+    }
+
+    var phdr = Vec<u8>.new();
+    push_le32(phdr.ref, 1u32);
+    push_le32(phdr.ref, 7u32);
+    push_le64(phdr.ref, 0u64);
+    push_le64(phdr.ref, 0x400000u64);
+    push_le64(phdr.ref, 0x400000u64);
+    push_le64(phdr.ref, total_size.as(u64));
+    push_le64(phdr.ref, total_size.as(u64));
+    push_le64(phdr.ref, 0x1000u64);
+    for i in 0usize..phdr.len() {
+        img.set(64usize + i, phdr.get(i).unwrap());
+    }
+
+    -- `_start` at 0x400100:
+    --   x0 = pass_ptr ? 0x402000 : reg_arg
+    --   x9 = 0x400200; blr x9
+    --   x9 = 0x402080; str x0, [x9]
+    --   SYS_write(1, 0x402080, 8)  (x8 = 64)
+    --   SYS_exit_group(0)          (x8 = 94)
+    var cb = CodeBuffer.new();
+    cb.try_mov_imm64(Gpr64.x0, if pass_ptr { 0x0040_2000u64 } else { reg_arg }).unwrap();
+    cb.try_mov_imm64(Gpr64.x9, 0x0040_0200u64).unwrap();
+    cb.try_blr(Gpr64.x9).unwrap();
+    cb.try_mov_imm64(Gpr64.x9, 0x0040_2080u64).unwrap();
+    cb.try_str_any_off(8u32, Gpr64.x0.as_zr(), Gpr64.x9.as_sp(), 0i32) match {
+        _! => {},
+        error _ => std.panic.panic("try_str_any_off failed"),
+    }
+    cb.try_mov_imm64(Gpr64.x0, 1u64).unwrap();
+    cb.try_mov_imm64(Gpr64.x1, 0x0040_2080u64).unwrap();
+    cb.try_mov_imm64(Gpr64.x2, 8u64).unwrap();
+    cb.try_mov_imm64(Gpr64.x8, 64u64).unwrap();
+    cb.try_svc(0u16).unwrap();
+    cb.try_mov_imm64(Gpr64.x0, 0u64).unwrap();
+    cb.try_mov_imm64(Gpr64.x8, 94u64).unwrap();
+    cb.try_svc(0u16).unwrap();
+    let stub = cb.bytes.as_slice();
+    std.panic.assert(stub.len() <= 0x100usize);
+    for i in 0usize..stub.len() {
+        img.set(0x100usize + i, stub[i].*);
+    }
+    for i in 0usize..fn_code.len() {
+        img.set(0x200usize + i, fn_code[i].*);
+    }
+    for i in 0usize..mem_bytes.len() {
+        img.set(0x2000usize + i, mem_bytes[i].*);
+    }
+
+    let bin_path = std.fmt.format("/tmp/flurry_arm64_enum_ord_{}_{}", std.process.id(), tag);
+    std.fs.write_slice(bin_path.as_str(), img.as_slice()).unwrap();
+    var ch = std.process.Command.new("/bin/chmod");
+    let _ = ch.arg("+x");
+    let _ = ch.arg(bin_path.as_str());
+    let ch_out = ch.output().unwrap();
+    std.panic.assert(ch_out.status.success());
+
+    var run = std.process.Command.new("/usr/bin/timeout");
+    let _ = run.arg("5").arg("/usr/bin/qemu-aarch64").arg(bin_path.as_str());
+    let out = run.output().unwrap();
+    let _ = std.fs.remove_file(bin_path.as_str());
+    std.panic.assert(out.status.success());
+    std.panic.assert_eq(out.stdout.len(), 8usize);
+
+    var x0: u64 = 0u64;
+    for i in 0usize..8usize {
+        x0 =
+            builtin
+                .math
+                .bit_or(
+                    x0,
+                    builtin.math.wrapping_shl(out.stdout.get(i).unwrap().as(u64), (i * 8usize).as(u32)),
+                );
+    }
+    x0
+}
+
+fn compile_arm64_tpde_and_maxopt(graph: *FlowGraph, id: u32) -> Tuple<Vec<u8>, Vec<u8>> {
+    let key = make_arm64_test_key(id);
+    let feats = IsaFeatureMask.armv8_2_lse();
+    let tcfg = TpdeConfig {
+        key: key,
+        hydrate_group: HydrateGroupId.primary,
+        call_conv: CallingConv.aapcs64,
+        features: feats,
+    }
+    let tpde_out = compile_flow_tpde_aarch64(graph, tcfg).unwrap();
+    let tpde_bytes = extract_arm64_text_bytes(tpde_out.product.payload.ref);
+
+    let reg_target = RegTargetConfig.aarch64_aapcs64();
+    let icfg = IselConfig { call_conv: CallingConv.aapcs64, features: feats }
+    var mf = lower_flow_to_mach_aarch64(graph, icfg).unwrap();
+    let _ra =
+        allocate_hybrid_3tier(
+            mf.ref,
+            reg_target,
+            MicroArchProfile.neoverse_v2,
+            aarch64_post_ra_desc,
+            .verify = true,
+        )
+            .unwrap();
+    verify_allocation(mf.ref, reg_target).unwrap();
+    let ecfg = EmitMachConfig {
+        key: key,
+        hydrate_group: HydrateGroupId.primary,
+        target: reg_target,
+        features: feats,
+    }
+    let opt_out = emit_mach_func_aarch64(mf.ref, ecfg).unwrap();
+    let opt_bytes = extract_arm64_text_bytes(opt_out.product.payload.ref);
+    (tpde_bytes, opt_bytes)
+}
+
+fn lower_arm64_enum_index_from_iir(
+    pool: *SemanticPool,
+    strings: *StringPool,
+    repr: EnumRepr,
+    variant_count: u32,
+    id: u32,
+) -> FlowGraph {
+    var info = CodegenInfo {
+        strings: strings,
+        declarations: Vec<CodegenDecl>.new(),
+        fields: Vec<TermId>.new(),
+        digest: Digest256.ZERO,
+    }
+    for _ in 0u32..variant_count {
+        info.fields.push(TermId.ty_unit);
+    }
+    info
+        .declarations
+        .push(
+            CodegenDecl {
+                name: SymId.empty,
+                kind: .enumeration,
+                fields: ExtraSlice.new(0u32, variant_count).unwrap(),
+                signature: null,
+                value: null,
+                encoding: repr,
+            },
+        );
+
+    let owner = pool.alloc_term(RawTermTag.nominal_nullary, 0u32);
+    let ptr_term = pool.alloc_term(RawTermTag.pointer, owner.raw_u32());
+    let ptr_ty = TypeId.from_term(pool, ptr_term).unwrap();
+    let usize_ty = TypeId.from_term(pool, TermId.ty_usize).unwrap();
+
+    var unit = IirUnit.new(make_arm64_mono_key(id), make_arm64_test_key(id).physical, usize_ty);
+    unit
+        .params
+        .push(
+            IirParam {
+                local: LocalIdx.from_index(0usize),
+                ty: ptr_ty,
+                env: RuntimeEnvId.empty,
+                ptr_attrs: PointerParamAttrs {
+                    noalias: false,
+                    readonly: true,
+                    writeonly: false,
+                    nocapture: true,
+                    nonnull: true,
+                    dereferenceable: true,
+                    _pad: 0u2,
+                },
+                by_move: false,
+            },
+        );
+    let p0 = unit.append(RawIirOp.local, 0u64, ptr_ty, RuntimeEnvId.empty, ItemRelSpan.SYNTHETIC);
+    let idx =
+        unit
+            .append(
+                RawIirOp.enum_variant_index,
+                unit.encode([p0].as_slice(), Slice<u32>.empty()),
+                usize_ty,
+                RuntimeEnvId.empty,
+                ItemRelSpan.SYNTHETIC,
+            );
+    let ret =
+        unit
+            .append(
+                RawIirOp.return_op,
+                unit.encode([idx].as_slice(), Slice<u32>.empty()),
+                usize_ty,
+                RuntimeEnvId.empty,
+                ItemRelSpan.SYNTHETIC,
+            );
+    unit.root = ret;
+
+    let res =
+        lower_iir_to_flow_structured(
+            unit.ref,
+            null,
+            Slice<u32>.empty(),
+            .codegen_info = info.ref,
+            .pool = pool,
+        )
+            .unwrap();
+    verify_flow_graph(res.graph.ref).unwrap();
+    res.graph
+}
+
+fn verify_arm64_enum_cases_u8(
+    tag: str,
+    repr: EnumRepr,
+    variant_count: u32,
+    id: u32,
+    pool: *SemanticPool,
+    strings: *StringPool,
+    cases: Slice<Tuple<u8, u64>>,
+) {
+    var g = lower_arm64_enum_index_from_iir(pool, strings, repr, variant_count, id);
+    let (tpde_code, opt_code) = compile_arm64_tpde_and_maxopt(g.ref, id);
+    std.panic.assert(tpde_code.len() >= 8usize);
+    std.panic.assert(opt_code.len() >= 8usize);
+    return while not has_qemu_aarch64();
+
+    for ci in 0usize..cases.len() {
+        let (raw_b, expected) = cases[ci].*;
+        let mem = [raw_b];
+        let r_tpde =
+            run_aarch64_unary_fn(
+                std.fmt.format("{}_t_{}", tag, ci).as_str(),
+                tpde_code.as_slice(),
+                mem.as_slice(),
+                true,
+                0u64,
+            );
+        let r_opt =
+            run_aarch64_unary_fn(
+                std.fmt.format("{}_o_{}", tag, ci).as_str(),
+                opt_code.as_slice(),
+                mem.as_slice(),
+                true,
+                0u64,
+            );
+        std.panic.assert_eq(r_tpde, expected);
+        std.panic.assert_eq(r_opt, expected);
+    }
+}
+
+test aarch64_discrete_tag_enum_variant_index_contiguous_sparse_and_fixed_bit_patterns {
+    var strings = StringPool.new();
+    var pool = SemanticPool.new();
+
+    -- 1. Contiguous non-zero tags (1..=4) -> 0..4, invalid 0/5/255 -> 4.
+    var enc_1_4 = EncodingTable.new(8u32).unwrap();
+    for raw in 1u128..5u128 {
+        std.panic.assert(enc_1_4.append(BitEncoding.fixed(8u32, raw).unwrap()));
+    }
+    let repr_1_4 = enc_1_4.freeze(pool.ref, TermId.ty_u8).unwrap();
+    verify_arm64_enum_cases_u8(
+        "c1_4",
+        repr_1_4,
+        4u32,
+        9801u32,
+        pool.ref,
+        strings.ref,
+        [(1u8, 0u64), (2u8, 1u64), (3u8, 2u64), (4u8, 3u64), (0u8, 4u64), (5u8, 4u64), (0xFFu8, 4u64)]
+            .as_slice(),
+    );
+
+    -- 2. Sparse tags (0x10, 0x20, 0x40) -> 0..3, invalid -> 3.
+    var enc_sparse = EncodingTable.new(8u32).unwrap();
+    std.panic.assert(enc_sparse.append(BitEncoding.fixed(8u32, 0x10u128).unwrap()));
+    std.panic.assert(enc_sparse.append(BitEncoding.fixed(8u32, 0x20u128).unwrap()));
+    std.panic.assert(enc_sparse.append(BitEncoding.fixed(8u32, 0x40u128).unwrap()));
+    let repr_sparse = enc_sparse.freeze(pool.ref, TermId.ty_u8).unwrap();
+    verify_arm64_enum_cases_u8(
+        "sparse",
+        repr_sparse,
+        3u32,
+        9802u32,
+        pool.ref,
+        strings.ref,
+        [(0x10u8, 0u64), (0x20u8, 1u64), (0x40u8, 2u64), (0x00u8, 3u64), (0x30u8, 3u64), (0xFFu8, 3u64)]
+            .as_slice(),
+    );
+
+    -- 3. Uniform fixed-bit high-tag pattern (`0b00xx_xxxx..0b11xx_xxxx`).
+    var enc_uni = EncodingTable.new(8u32).unwrap();
+    for ord in 0u128..4u128 {
+        std
+            .panic
+            .assert(
+                enc_uni
+                    .append(
+                        BitEncoding { mask: 0xC0u128, value: ord.wrapping_shl(6u32), captures: 0x3Fu128 },
+                    ),
+            );
+    }
+    let repr_uni = enc_uni.freeze(pool.ref, TermId.ty_u8).unwrap();
+    verify_arm64_enum_cases_u8(
+        "uni_mask",
+        repr_uni,
+        4u32,
+        9803u32,
+        pool.ref,
+        strings.ref,
+        [
+            (0x00u8, 0u64),
+            (0x3Fu8, 0u64),
+            (0x40u8, 1u64),
+            (0x6Au8, 1u64),
+            (0x80u8, 2u64),
+            (0xBFu8, 2u64),
+            (0xC0u8, 3u64),
+            (0xFFu8, 3u64),
+        ]
+            .as_slice(),
+    );
+
+    -- 4. Non-uniform fixed-bit masks + range + singleton.
+    var enc_mix = EncodingTable.new(8u32).unwrap();
+    std.panic.assert(enc_mix.append(BitEncoding { mask: 0x80u128, value: 0x00u128, captures: 0x7Fu128 }));
+    std.panic.assert(enc_mix.append(BitEncoding { mask: 0xC0u128, value: 0x80u128, captures: 0x3Fu128 }));
+    std.panic.assert(enc_mix.append(BitEncoding.range(8u32, 0xC0u128, 0xDFu128).unwrap()));
+    std.panic.assert(enc_mix.append(BitEncoding.fixed(8u32, 0xFFu128).unwrap()));
+    let repr_mix = enc_mix.freeze(pool.ref, TermId.ty_u8).unwrap();
+    verify_arm64_enum_cases_u8(
+        "mix_mask",
+        repr_mix,
+        4u32,
+        9804u32,
+        pool.ref,
+        strings.ref,
+        [
+            (0x00u8, 0u64),
+            (0x7Fu8, 0u64),
+            (0x80u8, 1u64),
+            (0xBFu8, 1u64),
+            (0xC0u8, 2u64),
+            (0xDFu8, 2u64),
+            (0xFFu8, 3u64),
+            (0xE0u8, 4u64),
+            (0xFEu8, 4u64),
+        ]
+            .as_slice(),
+    );
+}
+
+test aarch64_discrete_tag_enum_variant_index_u16_u128_and_register_packed {
+    var strings = StringPool.new();
+    var pool = SemanticPool.new();
+
+    -- 1. 16-bit SlotId-style range + fixed (`0xFFFF` -> 0, `0..=0xFFFE` -> 1).
+    var enc16 = EncodingTable.new(16u32).unwrap();
+    std.panic.assert(enc16.append(BitEncoding.fixed(16u32, 0xFFFFu128).unwrap()));
+    std.panic.assert(enc16.append(BitEncoding.range(16u32, 0u128, 0xFFFEu128).unwrap()));
+    let repr16 = enc16.freeze(pool.ref, TermId.ty_u16).unwrap();
+    var g16 = lower_arm64_enum_index_from_iir(pool.ref, strings.ref, repr16, 2u32, 9805u32);
+    let (tpde16, opt16) = compile_arm64_tpde_and_maxopt(g16.ref, 9805u32);
+    if has_qemu_aarch64() {
+        let cases16 = [(0xFFFFu16, 0u64), (0x0000u16, 1u64), (0x0029u16, 1u64), (0xFFFEu16, 1u64)];
+        for ci in 0usize..cases16.len() {
+            let (raw, expected) = cases16[ci].*;
+            let mem = [builtin.math.bit_and(raw, 0xFFu16).as(u8), raw.wrapping_shr(8u32).as(u8)];
+            std
+                .panic
+                .assert_eq(
+                    run_aarch64_unary_fn(
+                        std.fmt.format("u16_t_{}", ci).as_str(),
+                        tpde16.as_slice(),
+                        mem.as_slice(),
+                        true,
+                        0u64,
+                    ),
+                    expected,
+                );
+            std
+                .panic
+                .assert_eq(
+                    run_aarch64_unary_fn(
+                        std.fmt.format("u16_o_{}", ci).as_str(),
+                        opt16.as_slice(),
+                        mem.as_slice(),
+                        true,
+                        0u64,
+                    ),
+                    expected,
+                );
+        }
+    }
+
+    -- 2. 128-bit `discrete_tag` enum (`repr.width = 128`).
+    var enc128 = EncodingTable.new(128u32).unwrap();
+    let v0 = 0x0001_0000_0000_0000u128.wrapping_shl(64u32) + 0x11u128;
+    let v1 = 0x0002_0000_0000_0000u128.wrapping_shl(64u32) + 0x22u128;
+    std.panic.assert(enc128.append(BitEncoding.fixed(128u32, v0).unwrap()));
+    std.panic.assert(enc128.append(BitEncoding.fixed(128u32, v1).unwrap()));
+    let repr128 = enc128.freeze(pool.ref, TermId.ty_u128).unwrap();
+    var g128 = lower_arm64_enum_index_from_iir(pool.ref, strings.ref, repr128, 2u32, 9806u32);
+    let (tpde128, opt128) = compile_arm64_tpde_and_maxopt(g128.ref, 9806u32);
+    if has_qemu_aarch64() {
+        let cases128 =
+            [
+                (0x11u64, 0x0001_0000_0000_0000u64, 0u64),
+                (0x22u64, 0x0002_0000_0000_0000u64, 1u64),
+                (0x11u64, 0x0002_0000_0000_0000u64, 2u64),
+            ];
+        for ci in 0usize..cases128.len() {
+            let (lo, hi, expected) = cases128[ci].*;
+            var mem = Vec<u8>.new();
+            push_le64(mem.ref, lo);
+            push_le64(mem.ref, hi);
+            std
+                .panic
+                .assert_eq(
+                    run_aarch64_unary_fn(
+                        std.fmt.format("u128_t_{}", ci).as_str(),
+                        tpde128.as_slice(),
+                        mem.as_slice(),
+                        true,
+                        0u64,
+                    ),
+                    expected,
+                );
+            std
+                .panic
+                .assert_eq(
+                    run_aarch64_unary_fn(
+                        std.fmt.format("u128_o_{}", ci).as_str(),
+                        opt128.as_slice(),
+                        mem.as_slice(),
+                        true,
+                        0u64,
+                    ),
+                    expected,
+                );
+        }
+    }
+
+    -- 3. Register-packed (`is_addr = false`) sparse `0x10, 0x20, 0x40` passed directly in `x0`.
+    var enc_reg = EncodingTable.new(8u32).unwrap();
+    std.panic.assert(enc_reg.append(BitEncoding.fixed(8u32, 0x10u128).unwrap()));
+    std.panic.assert(enc_reg.append(BitEncoding.fixed(8u32, 0x20u128).unwrap()));
+    std.panic.assert(enc_reg.append(BitEncoding.fixed(8u32, 0x40u128).unwrap()));
+    let repr_reg = enc_reg.freeze(pool.ref, TermId.ty_u8).unwrap();
+    let usize_ty = TypeId.from_term(pool.ref, TermId.ty_usize).unwrap();
+    var greg = FlowGraph.new(make_arm64_test_key(9807u32).physical, SymId.empty);
+    let arg0 = greg.alloc_region_arg_val().unwrap();
+    let root =
+        greg
+            .append_region(
+                FlowRegionRow {
+                    kind: RegionKind.fn_region,
+                    purity_bound: PurityTier.p5,
+                    owner_node: null,
+                    parent: null,
+                    args: greg.push_extra_words([arg0.raw_u32()].as_slice()),
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    greg.root_region = root;
+    var nodes = Vec<u32>.new();
+    let ord_v = try_emit_discrete_enum_tag_index(
+        greg.ref,
+        root,
+        nodes.ref,
+        pool.ref,
+        arg0,
+        false,
+        repr_reg,
+        3u32,
+        null,
+        usize_ty,
+        ItemRelSpan.SYNTHETIC,
+        null,
+        RuntimeEnvId.empty,
+        false,
+    ) match {
+        v! => v,
+        error _ => std.panic.panic("try_emit_discrete_enum_tag_index failed"),
+    }
+    let ret_pkt =
+        greg
+            .encode_packet(
+                [ord_v].as_slice(),
+                Slice<StateChainId>.empty(),
+                [usize_ty].as_slice(),
+                Slice<StateChainId>.empty(),
+                [FLOW_RET_ABI_SCALAR].as_slice(),
+            );
+    let ret_nid =
+        greg
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.early_exit,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root,
+                    result_ty: usize_ty,
+                    data: ret_pkt,
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+    nodes.push(ret_nid.raw_u32());
+    var rrow = greg.region_row(root).unwrap();
+    rrow.nodes = greg.push_extra_words(nodes.as_slice());
+    rrow.results = greg.push_extra_words([ord_v.raw_u32()].as_slice());
+    greg.try_update_region_row(root, rrow) match {
+        _! => {},
+        error _ => std.panic.panic("update root failed"),
+    }
+    verify_flow_graph(greg.ref).unwrap();
+
+    let (tpde_reg, opt_reg) = compile_arm64_tpde_and_maxopt(greg.ref, 9807u32);
+    if has_qemu_aarch64() {
+        for (raw, expected) in [(0x10u64, 0u64), (0x20u64, 1u64), (0x40u64, 2u64), (0x77u64, 3u64)] {
+            std
+                .panic
+                .assert_eq(
+                    run_aarch64_unary_fn(
+                        std.fmt.format("reg_t_{}", raw).as_str(),
+                        tpde_reg.as_slice(),
+                        Slice<u8>.empty(),
+                        false,
+                        raw,
+                    ),
+                    expected,
+                );
+            std
+                .panic
+                .assert_eq(
+                    run_aarch64_unary_fn(
+                        std.fmt.format("reg_o_{}", raw).as_str(),
+                        opt_reg.as_slice(),
+                        Slice<u8>.empty(),
+                        false,
+                        raw,
+                    ),
+                    expected,
+                );
+        }
+    }
+}

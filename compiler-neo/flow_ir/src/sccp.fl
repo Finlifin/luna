@@ -829,6 +829,32 @@ where
                 },
             }
         },
+        .bit_slice => {
+            return .overdefined while pkt.val_in.len_usize() != 1usize or pkt.aux.len_usize() < 2usize;
+            return .overdefined while is_float_ty(hot.result_ty);
+            let lo = graph.packet_aux(pkt, 0usize).unwrap_or(0u32);
+            let hi = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
+            return .overdefined while hi <= lo or hi > 64u32;
+            let sv? = graph.packet_val_in(pkt, 0usize) else { return .overdefined; }
+            if val_type_of(graph, sv) is sty? do {
+                return .overdefined while is_float_ty(sty);
+            }
+            resolve_val_lat(node_lat, arg_lat, refinements, sv) match {
+                .unknown => .unknown,
+                .const_int { value: v, ty: sty } => {
+                    return .overdefined while is_float_ty(sty);
+                    let width = hi - lo;
+                    let shifted = v.wrapping_shr(lo);
+                    let masked = if width >= 64u32 {
+                        shifted
+                    } else {
+                        bit_and(shifted, 1u64.wrapping_shl(width) -% 1u64)
+                    }
+                    LatVal.const_int { value: masked, ty: hot.result_ty }
+                },
+                _ => .overdefined,
+            }
+        },
         _ => .overdefined,
     }
 }

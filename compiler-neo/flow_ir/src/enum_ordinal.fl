@@ -1,0 +1,1186 @@
+{-
+    `luna_flow_ir.enum_ordinal` — General 0-based variant ordinal lowering for
+    `RawIirOp.enum_variant_index` and `^attrs.layout.discrete_tag` (`EnumRepr`) enums.
+
+    Maps raw discriminant encodings (contiguous non-zero tags such as `1..=4`,
+    sparse tags such as `0x10, 0x20, 0x40`, fixed-bit masked patterns, ranges,
+    and mixed 1..=128-bit `EnumRepr` tables) to exact 0-based variant ordinals
+    `0..variants.len()` (or `variants.len()` if unmatched), using pure branchless
+    FlowIR (`enum_tag_get`, `bit_slice`, `int_binary`, `scalar_cmp`, `bool_logic`,
+    `cmov_select`) inherited uniformly by both x86-64 and AArch64 Track-1 TPDE
+    and Track-2 `max-opt`.
+-}
+use errors.FlowErr;
+use graph.{FlowGraph, FlowNodeColdRow, FlowNodeHotRow}
+use ids.{FlowRegionId, FlowValId, StateChainId}
+use luna_base.{DeclId, ItemRelSpan}
+use luna_fcu.Fcu;
+use luna_iir.{CodegenInfo, IirInstId}
+use luna_pool.{BitEncoding, EnumRepr, RawTermTag, RuntimeEnvId, SemanticPool, TermId, TypeId}
+use ops.{FlowCmpKind, FlowIntBinOp, FlowNodeFlags, FlowOpKind, OverflowMode}
+use std.mem.{AllocErr, Allocator}
+use std.prelude.*;
+
+pub struct EnumTagShape {
+    pub variant_count: u32,
+    pub encoding: ?EnumRepr = null,
+}
+
+derive Clone, Copy, Eq, Debug for EnumTagShape;
+
+pub pure fn discriminant_tag_bytes(variant_count: u32) -> u32 {
+    when {
+        variant_count <= 256u32 => 1u32,
+        variant_count <= 65536u32 => 2u32,
+        else => 4u32,
+    }
+}
+
+pub pure fn enum_repr_load_bytes(width_bits: u32) -> u32 {
+    when {
+        width_bits <= 8u32 => 1u32,
+        width_bits <= 16u32 => 2u32,
+        width_bits <= 32u32 => 4u32,
+        else => 8u32,
+    }
+}
+
+fn low_mask_u64(width_bits: u32) -> u64 {
+    if width_bits >= 64u32 { u64.MAX } else { 1u64.wrapping_shl(width_bits) - 1u64 }
+}
+
+fn unwrap_enum_nominal_decl(pool: *SemanticPool, term: TermId) -> ?Tuple<DeclId, bool> {
+    return null while not pool.contains(term);
+    let is_addr = pool.tag_of(term) == RawTermTag.pointer;
+    let enum_term = if is_addr { TermId.from_raw(pool.data_of(term))? } else { term }
+    return null while not pool.contains(enum_term);
+    let decl_raw = pool.tag_of(enum_term) match {
+        .nominal_nullary => pool.data_of(enum_term),
+        .nominal or .normal_form_type => pool.extra_word(enum_term, 0usize)?,
+        _ => return null,
+    }
+    let decl = DeclId.new(decl_raw)?;
+    (decl, is_addr)
+}
+
+pub fn resolve_enum_tag_shape_from_fcu(fc: *Fcu, term: TermId) -> ?Tuple<EnumTagShape, bool> {
+    let (decl, is_addr) = unwrap_enum_nominal_decl(fc.pool, term)?;
+    let meta = fc.metadata(decl) match {
+        m! => m,
+        error _ => return null,
+    }
+    return null while meta.kind != .enumeration;
+    (EnumTagShape { variant_count: meta.fields.len(), encoding: meta.encoding }, is_addr)
+}
+
+pub fn resolve_enum_tag_shape_from_info(
+    pool: *SemanticPool,
+    info: *CodegenInfo,
+    term: TermId,
+) -> ?Tuple<EnumTagShape, bool> {
+    let (decl_id, is_addr) = unwrap_enum_nominal_decl(pool, term)?;
+    let decl = info.declaration(decl_id)?;
+    return null while decl.kind != .enumeration;
+    (EnumTagShape { variant_count: decl.fields.len(), encoding: decl.encoding }, is_addr)
+}
+
+fn emit_const_u64_node(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    rid: FlowRegionId,
+    out_nodes: *Vec<u32, .A = A, .allocator = alloc>,
+    ty: TypeId,
+    value: u64,
+    span: ItemRelSpan,
+    origin: ?IirInstId,
+    env: RuntimeEnvId,
+) -> !AllocErr FlowValId
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    requires separated(out_nodes, graph.ir_views()),
+{
+    let nid =
+        graph
+            .try_append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: rid,
+                    result_ty: ty,
+                    data: value,
+                },
+                FlowNodeColdRow { span: span, origin_inst: origin, dialect_op: null, proof_tag: 0u32 },
+                env,
+            )!;
+    out_nodes.try_push(nid.raw_u32())!;
+    FlowValId.out_at(nid.raw_u32()).ok_or(AllocErr.InvalidLayout)!
+}
+
+fn emit_pure_packet_node(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    rid: FlowRegionId,
+    out_nodes: *Vec<u32, .A = A, .allocator = alloc>,
+    op: FlowOpKind,
+    ty: TypeId,
+    val_in: Slice<FlowValId>,
+    aux: Slice<u32>,
+    span: ItemRelSpan,
+    origin: ?IirInstId,
+    env: RuntimeEnvId,
+) -> !AllocErr FlowValId
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    requires separated(out_nodes, graph.ir_views()),
+{
+    let data =
+        graph
+            .try_encode_packet(
+                val_in,
+                Slice<StateChainId>.empty(),
+                [ty].as_slice(),
+                Slice<StateChainId>.empty(),
+                aux,
+            )!;
+    let nid =
+        graph
+            .try_append_node(
+                FlowNodeHotRow {
+                    op: op,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: rid,
+                    result_ty: ty,
+                    data: data,
+                },
+                FlowNodeColdRow { span: span, origin_inst: origin, dialect_op: null, proof_tag: 0u32 },
+                env,
+            )!;
+    out_nodes.try_push(nid.raw_u32())!;
+    FlowValId.out_at(nid.raw_u32()).ok_or(AllocErr.InvalidLayout)!
+}
+
+fn emit_raw_enum_tag_load(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    rid: FlowRegionId,
+    out_nodes: *Vec<u32, .A = A, .allocator = alloc>,
+    source: FlowValId,
+    byte_off: u32,
+    width_bytes: u32,
+    is_addr: bool,
+    state_chain: ?StateChainId,
+    result_ty: TypeId,
+    span: ItemRelSpan,
+    origin: ?IirInstId,
+    env: RuntimeEnvId,
+    is_cold: bool,
+) -> !AllocErr FlowValId
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    requires separated(out_nodes, graph.ir_views()),
+{
+    var st_in = Vec<StateChainId, .A = A, .allocator = alloc>.new();
+    var st_out = Vec<StateChainId, .A = A, .allocator = alloc>.new();
+    if is_addr {
+        if state_chain is cid? do {
+            st_in.try_push(cid)!;
+            st_out.try_push(cid)!;
+        }
+    }
+    let aux = [byte_off, width_bytes, if is_addr { 1u32 } else { 0u32 }];
+    let data =
+        graph
+            .try_encode_packet(
+                [source].as_slice(),
+                st_in.as_slice(),
+                [result_ty].as_slice(),
+                st_out.as_slice(),
+                aux.as_slice(),
+            )!;
+    var flags = if st_in.is_empty() { FlowNodeFlags.PURE_PACKET } else { FlowNodeFlags.STATEFUL_PACKET }
+    flags.is_cold = is_cold;
+    let nid =
+        graph
+            .try_append_node(
+                FlowNodeHotRow {
+                    op: .enum_tag_get,
+                    flags: flags,
+                    region: rid,
+                    result_ty: result_ty,
+                    data: data,
+                },
+                FlowNodeColdRow { span: span, origin_inst: origin, dialect_op: null, proof_tag: 0u32 },
+                env,
+            )!;
+    out_nodes.try_push(nid.raw_u32())!;
+    FlowValId.out_at(nid.raw_u32()).ok_or(AllocErr.InvalidLayout)!
+}
+
+fn emit_cmp_u64(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    rid: FlowRegionId,
+    out_nodes: *Vec<u32, .A = A, .allocator = alloc>,
+    cmp: FlowCmpKind,
+    lhs: FlowValId,
+    rhs: FlowValId,
+    ty_bool: TypeId,
+    span: ItemRelSpan,
+    origin: ?IirInstId,
+    env: RuntimeEnvId,
+) -> !AllocErr FlowValId
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    requires separated(out_nodes, graph.ir_views()),
+{
+    emit_pure_packet_node(
+        graph,
+        rid,
+        out_nodes,
+        .scalar_cmp,
+        ty_bool,
+        [lhs, rhs].as_slice(),
+        [cmp.code(), 0u32, 64u32].as_slice(),
+        span,
+        origin,
+        env,
+    )
+}
+
+fn emit_bool_binop(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    rid: FlowRegionId,
+    out_nodes: *Vec<u32, .A = A, .allocator = alloc>,
+    sub_op: u32,
+    lhs: FlowValId,
+    rhs: FlowValId,
+    ty_bool: TypeId,
+    span: ItemRelSpan,
+    origin: ?IirInstId,
+    env: RuntimeEnvId,
+) -> !AllocErr FlowValId
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    requires separated(out_nodes, graph.ir_views()),
+{
+    emit_pure_packet_node(
+        graph,
+        rid,
+        out_nodes,
+        .bool_logic,
+        ty_bool,
+        [lhs, rhs].as_slice(),
+        [sub_op].as_slice(),
+        span,
+        origin,
+        env,
+    )
+}
+
+fn emit_int_wrap_binop(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    rid: FlowRegionId,
+    out_nodes: *Vec<u32, .A = A, .allocator = alloc>,
+    bin_op: FlowIntBinOp,
+    ty: TypeId,
+    lhs: FlowValId,
+    rhs: FlowValId,
+    span: ItemRelSpan,
+    origin: ?IirInstId,
+    env: RuntimeEnvId,
+) -> !AllocErr FlowValId
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    requires separated(out_nodes, graph.ir_views()),
+{
+    emit_pure_packet_node(
+        graph,
+        rid,
+        out_nodes,
+        .int_binary,
+        ty,
+        [lhs, rhs].as_slice(),
+        [bin_op.code(), OverflowMode.wrapping.code(), 64u32, 0u32].as_slice(),
+        span,
+        origin,
+        env,
+    )
+}
+
+fn emit_cmov_select(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    rid: FlowRegionId,
+    out_nodes: *Vec<u32, .A = A, .allocator = alloc>,
+    cond: FlowValId,
+    then_v: FlowValId,
+    else_v: FlowValId,
+    ty: TypeId,
+    span: ItemRelSpan,
+    origin: ?IirInstId,
+    env: RuntimeEnvId,
+) -> !AllocErr FlowValId
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    requires separated(out_nodes, graph.ir_views()),
+{
+    emit_pure_packet_node(
+        graph,
+        rid,
+        out_nodes,
+        .int_binary,
+        ty,
+        [cond, then_v, else_v].as_slice(),
+        [FlowIntBinOp.cmov_select.code(), OverflowMode.wrapping.code()].as_slice(),
+        span,
+        origin,
+        env,
+    )
+}
+
+-- Complete power-of-2 contiguous bitfield `(shift, field_width)` where every leaf `i`
+-- occupies exact pattern `(raw & (((count - 1) << shift))) == (i << shift)`.
+fn detect_ordinal_bitfield(pool: *SemanticPool, repr: EnumRepr, count: u32) -> ?Tuple<u32, u32> {
+    return null while count < 2u32
+        or repr.width > 64u32
+        or builtin.math.bit_and(count, count - 1u32) != 0u32;
+    let first = repr.leaf(pool, 0usize)?;
+    return null while first.is_range;
+    let mask = first.mask'bitvec[0..64].as(u64);
+    return null while mask == 0u64;
+    var shift = 0u32;
+    while builtin.math.bit_and(mask.wrapping_shr(shift), 1u64) == 0u64 {
+        shift += 1u32;
+    }
+    return null while mask.wrapping_shr(shift) != (count - 1u32).as(u64);
+    var field_width = 0u32;
+    while 1u32.wrapping_shl(field_width) < count {
+        field_width += 1u32;
+    }
+    return null while shift + field_width > repr.width;
+    for i in 0u32..count {
+        let leaf = repr.leaf(pool, i.as(usize))?;
+        return null while leaf.is_range
+            or leaf.mask'bitvec[0..64].as(u64) != mask
+            or leaf.value'bitvec[0..64].as(u64) != i.as(u64).wrapping_shl(shift);
+    }
+    (shift, field_width)
+}
+
+fn leaf_singleton_u64(leaf: BitEncoding, full_mask: u64) -> ?u64 {
+    if leaf.is_range {
+        return null while leaf.range_lo != leaf.range_hi;
+        return leaf.range_lo'bitvec[0..64].as(u64);
+    }
+    let mask = leaf.mask'bitvec[0..64].as(u64);
+    return null while mask != full_mask;
+    leaf.value'bitvec[0..64].as(u64)
+}
+
+-- Contiguous singleton range `base..=base + count - 1` (e.g., `1..=4`).
+fn detect_contiguous_singletons(pool: *SemanticPool, repr: EnumRepr, count: u32) -> ?u64 {
+    return null while count == 0u32 or repr.width > 64u32;
+    let full_mask = low_mask_u64(repr.width);
+    let base = leaf_singleton_u64(repr.leaf(pool, 0usize)?, full_mask)?;
+    for i in 1u32..count {
+        let val = leaf_singleton_u64(repr.leaf(pool, i.as(usize))?, full_mask)?;
+        let expected = base.checked_add(i.as(u64))?;
+        return null while val != expected;
+    }
+    base
+}
+
+fn leaf_matches_always_u64(leaf: BitEncoding, full_mask: u64) -> bool {
+    if leaf.is_range {
+        leaf.range_lo'bitvec[0..64].as(u64) == 0u64 and leaf.range_hi'bitvec[0..64].as(u64) == full_mask
+    } else {
+        leaf.mask'bitvec[0..64].as(u64) == 0u64
+    }
+}
+
+fn leaf_matches_always_u128(leaf: BitEncoding, hi_full_mask: u64) -> bool {
+    if leaf.is_range {
+        leaf.range_lo == 0u128
+            and leaf.range_hi'bitvec[0..64].as(u64) == u64.MAX
+            and leaf.range_hi'bitvec[64..128].as(u64) == hi_full_mask
+    } else {
+        leaf.mask == 0u128
+    }
+}
+
+fn emit_leaf_matches_u64(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    rid: FlowRegionId,
+    out_nodes: *Vec<u32, .A = A, .allocator = alloc>,
+    full_mask: u64,
+    leaf: BitEncoding,
+    raw: FlowValId,
+    ty_u64: TypeId,
+    ty_bool: TypeId,
+    span: ItemRelSpan,
+    origin: ?IirInstId,
+    env: RuntimeEnvId,
+) -> !AllocErr FlowValId
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    requires separated(out_nodes, graph.ir_views()),
+{
+    if leaf.is_range {
+        let lo = leaf.range_lo'bitvec[0..64].as(u64);
+        let hi = leaf.range_hi'bitvec[0..64].as(u64);
+        return when {
+            lo == hi => {
+                let c = emit_const_u64_node(graph, rid, out_nodes, ty_u64, lo, span, origin, env)!;
+                emit_cmp_u64(graph, rid, out_nodes, .eq, raw, c, ty_bool, span, origin, env)!
+            },
+            lo == 0u64
+                and hi
+                    == full_mask =>
+                emit_const_u64_node(graph, rid, out_nodes, ty_bool, 1u64, span, origin, env)!,
+            lo == 0u64 => {
+                let c_hi = emit_const_u64_node(graph, rid, out_nodes, ty_u64, hi, span, origin, env)!;
+                emit_cmp_u64(graph, rid, out_nodes, .ule, raw, c_hi, ty_bool, span, origin, env)!
+            },
+            hi == full_mask => {
+                let c_lo = emit_const_u64_node(graph, rid, out_nodes, ty_u64, lo, span, origin, env)!;
+                emit_cmp_u64(graph, rid, out_nodes, .uge, raw, c_lo, ty_bool, span, origin, env)!
+            },
+            else => {
+                let c_lo = emit_const_u64_node(graph, rid, out_nodes, ty_u64, lo, span, origin, env)!;
+                let c_hi = emit_const_u64_node(graph, rid, out_nodes, ty_u64, hi, span, origin, env)!;
+                let ge = emit_cmp_u64(graph, rid, out_nodes, .uge, raw, c_lo, ty_bool, span, origin, env)!;
+                let le = emit_cmp_u64(graph, rid, out_nodes, .ule, raw, c_hi, ty_bool, span, origin, env)!;
+                emit_bool_binop(graph, rid, out_nodes, 1u32, ge, le, ty_bool, span, origin, env)!
+            },
+        }
+    }
+    let mask = builtin.math.bit_and(leaf.mask'bitvec[0..64].as(u64), full_mask);
+    if mask == 0u64 {
+        return emit_const_u64_node(graph, rid, out_nodes, ty_bool, 1u64, span, origin, env);
+    }
+    let expected = builtin.math.bit_and(leaf.value'bitvec[0..64].as(u64), mask);
+    let subject = if mask == full_mask {
+        raw
+    } else {
+        let m_c = emit_const_u64_node(graph, rid, out_nodes, ty_u64, mask, span, origin, env)!;
+        emit_int_wrap_binop(graph, rid, out_nodes, .bit_and, ty_u64, raw, m_c, span, origin, env)!
+    }
+    let val_c = emit_const_u64_node(graph, rid, out_nodes, ty_u64, expected, span, origin, env)!;
+    emit_cmp_u64(graph, rid, out_nodes, .eq, subject, val_c, ty_bool, span, origin, env)
+}
+
+fn emit_u128_ge(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    rid: FlowRegionId,
+    out_nodes: *Vec<u32, .A = A, .allocator = alloc>,
+    raw_hi: FlowValId,
+    raw_lo: FlowValId,
+    bound_hi: u64,
+    bound_lo: u64,
+    ty_u64: TypeId,
+    ty_bool: TypeId,
+    span: ItemRelSpan,
+    origin: ?IirInstId,
+    env: RuntimeEnvId,
+) -> !AllocErr FlowValId
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    requires separated(out_nodes, graph.ir_views()),
+{
+    if bound_hi == 0u64 and bound_lo == 0u64 {
+        return emit_const_u64_node(graph, rid, out_nodes, ty_bool, 1u64, span, origin, env);
+    }
+    let bh = emit_const_u64_node(graph, rid, out_nodes, ty_u64, bound_hi, span, origin, env)!;
+    if bound_lo == 0u64 {
+        return emit_cmp_u64(graph, rid, out_nodes, .uge, raw_hi, bh, ty_bool, span, origin, env);
+    }
+    let bl = emit_const_u64_node(graph, rid, out_nodes, ty_u64, bound_lo, span, origin, env)!;
+    let hi_gt = emit_cmp_u64(graph, rid, out_nodes, .ugt, raw_hi, bh, ty_bool, span, origin, env)!;
+    let hi_eq = emit_cmp_u64(graph, rid, out_nodes, .eq, raw_hi, bh, ty_bool, span, origin, env)!;
+    let lo_ge = emit_cmp_u64(graph, rid, out_nodes, .uge, raw_lo, bl, ty_bool, span, origin, env)!;
+    let eq_and = emit_bool_binop(graph, rid, out_nodes, 1u32, hi_eq, lo_ge, ty_bool, span, origin, env)!;
+    emit_bool_binop(graph, rid, out_nodes, 2u32, hi_gt, eq_and, ty_bool, span, origin, env)
+}
+
+fn emit_u128_le(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    rid: FlowRegionId,
+    out_nodes: *Vec<u32, .A = A, .allocator = alloc>,
+    raw_hi: FlowValId,
+    raw_lo: FlowValId,
+    bound_hi: u64,
+    bound_lo: u64,
+    hi_full_mask: u64,
+    ty_u64: TypeId,
+    ty_bool: TypeId,
+    span: ItemRelSpan,
+    origin: ?IirInstId,
+    env: RuntimeEnvId,
+) -> !AllocErr FlowValId
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    requires separated(out_nodes, graph.ir_views()),
+{
+    if bound_hi == hi_full_mask and bound_lo == u64.MAX {
+        return emit_const_u64_node(graph, rid, out_nodes, ty_bool, 1u64, span, origin, env);
+    }
+    let bh = emit_const_u64_node(graph, rid, out_nodes, ty_u64, bound_hi, span, origin, env)!;
+    if bound_lo == u64.MAX {
+        return emit_cmp_u64(graph, rid, out_nodes, .ule, raw_hi, bh, ty_bool, span, origin, env);
+    }
+    let bl = emit_const_u64_node(graph, rid, out_nodes, ty_u64, bound_lo, span, origin, env)!;
+    let hi_lt = emit_cmp_u64(graph, rid, out_nodes, .ult, raw_hi, bh, ty_bool, span, origin, env)!;
+    let hi_eq = emit_cmp_u64(graph, rid, out_nodes, .eq, raw_hi, bh, ty_bool, span, origin, env)!;
+    let lo_le = emit_cmp_u64(graph, rid, out_nodes, .ule, raw_lo, bl, ty_bool, span, origin, env)!;
+    let eq_and = emit_bool_binop(graph, rid, out_nodes, 1u32, hi_eq, lo_le, ty_bool, span, origin, env)!;
+    emit_bool_binop(graph, rid, out_nodes, 2u32, hi_lt, eq_and, ty_bool, span, origin, env)
+}
+
+fn emit_leaf_matches_u128(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    rid: FlowRegionId,
+    out_nodes: *Vec<u32, .A = A, .allocator = alloc>,
+    hi_full_mask: u64,
+    leaf: BitEncoding,
+    raw_lo: FlowValId,
+    raw_hi: FlowValId,
+    ty_u64: TypeId,
+    ty_bool: TypeId,
+    span: ItemRelSpan,
+    origin: ?IirInstId,
+    env: RuntimeEnvId,
+) -> !AllocErr FlowValId
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    requires separated(out_nodes, graph.ir_views()),
+{
+    if leaf.is_range {
+        let lo_lo = leaf.range_lo'bitvec[0..64].as(u64);
+        let lo_hi = leaf.range_lo'bitvec[64..128].as(u64);
+        let hi_lo = leaf.range_hi'bitvec[0..64].as(u64);
+        let hi_hi = leaf.range_hi'bitvec[64..128].as(u64);
+        if leaf.range_lo == leaf.range_hi {
+            let cl = emit_const_u64_node(graph, rid, out_nodes, ty_u64, lo_lo, span, origin, env)!;
+            let ch = emit_const_u64_node(graph, rid, out_nodes, ty_u64, lo_hi, span, origin, env)!;
+            let eq_lo = emit_cmp_u64(graph, rid, out_nodes, .eq, raw_lo, cl, ty_bool, span, origin, env)!;
+            let eq_hi = emit_cmp_u64(graph, rid, out_nodes, .eq, raw_hi, ch, ty_bool, span, origin, env)!;
+            return emit_bool_binop(graph, rid, out_nodes, 1u32, eq_lo, eq_hi, ty_bool, span, origin, env);
+        }
+        let ge =
+            emit_u128_ge(
+                graph,
+                rid,
+                out_nodes,
+                raw_hi,
+                raw_lo,
+                lo_hi,
+                lo_lo,
+                ty_u64,
+                ty_bool,
+                span,
+                origin,
+                env,
+            )!;
+        let le =
+            emit_u128_le(
+                graph,
+                rid,
+                out_nodes,
+                raw_hi,
+                raw_lo,
+                hi_hi,
+                hi_lo,
+                hi_full_mask,
+                ty_u64,
+                ty_bool,
+                span,
+                origin,
+                env,
+            )!;
+        return emit_bool_binop(graph, rid, out_nodes, 1u32, ge, le, ty_bool, span, origin, env);
+    }
+    let m_lo = leaf.mask'bitvec[0..64].as(u64);
+    let m_hi = builtin.math.bit_and(leaf.mask'bitvec[64..128].as(u64), hi_full_mask);
+    let v_lo = builtin.math.bit_and(leaf.value'bitvec[0..64].as(u64), m_lo);
+    let v_hi = builtin.math.bit_and(leaf.value'bitvec[64..128].as(u64), m_hi);
+    var cond: ?FlowValId = null;
+    if m_lo != 0u64 {
+        let sub_lo = if m_lo == u64.MAX {
+            raw_lo
+        } else {
+            let ml = emit_const_u64_node(graph, rid, out_nodes, ty_u64, m_lo, span, origin, env)!;
+            emit_int_wrap_binop(graph, rid, out_nodes, .bit_and, ty_u64, raw_lo, ml, span, origin, env)!
+        }
+        let vl = emit_const_u64_node(graph, rid, out_nodes, ty_u64, v_lo, span, origin, env)!;
+        cond = emit_cmp_u64(graph, rid, out_nodes, .eq, sub_lo, vl, ty_bool, span, origin, env)!;
+    }
+    if m_hi != 0u64 {
+        let sub_hi = if m_hi == hi_full_mask {
+            raw_hi
+        } else {
+            let mh = emit_const_u64_node(graph, rid, out_nodes, ty_u64, m_hi, span, origin, env)!;
+            emit_int_wrap_binop(graph, rid, out_nodes, .bit_and, ty_u64, raw_hi, mh, span, origin, env)!
+        }
+        let vh = emit_const_u64_node(graph, rid, out_nodes, ty_u64, v_hi, span, origin, env)!;
+        let eq_hi = emit_cmp_u64(graph, rid, out_nodes, .eq, sub_hi, vh, ty_bool, span, origin, env)!;
+        cond = if cond is prev? do {
+            emit_bool_binop(graph, rid, out_nodes, 1u32, prev, eq_hi, ty_bool, span, origin, env)!
+        } else {
+            eq_hi
+        }
+    }
+    if cond is c? do {
+        return c;
+    }
+    emit_const_u64_node(graph, rid, out_nodes, ty_bool, 1u64, span, origin, env)
+}
+
+{-
+    Map pre-loaded, domain-masked raw discriminant bits `(raw_lo, raw_hi?)` of an `EnumRepr`
+    to its exact 0-based variant ordinal in `0..variant_count` (or `variant_count` if
+    unmatched), matching Stage-0 `llvm_emit.rs` (`583f0722`) and Stage-1 `backend_llvm`.
+-}
+pub fn try_emit_enum_repr_ordinal(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    rid: FlowRegionId,
+    out_nodes: *Vec<u32, .A = A, .allocator = alloc>,
+    pool: *SemanticPool,
+    repr: EnumRepr,
+    variant_count: u32,
+    raw_lo: FlowValId,
+    raw_hi: ?FlowValId,
+    result_ty: TypeId,
+    span: ItemRelSpan,
+    origin: ?IirInstId,
+    env: RuntimeEnvId,
+) -> ![AllocErr, FlowErr] FlowValId
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    requires separated(out_nodes, graph.ir_views()),
+    outcomes
+        modify(graph, out_nodes, pool, alloc)
+            and kill(graph.ir_views(), out_nodes.buffer())
+            and heap_effect(),
+{
+    return error FlowErr.UnsupportedIirInst while repr.width == 0u32
+        or repr.width > 128u32
+        or repr.is_dst(pool);
+    if variant_count == 0u32 {
+        return emit_const_u64_node(graph, rid, out_nodes, result_ty, 0u64, span, origin, env)!;
+    }
+    let leaf_total = repr.leaf_count(pool).ok_or(FlowErr.UnsupportedIirInst)!;
+    return error FlowErr.UnsupportedIirInst while leaf_total < variant_count.as(usize);
+
+    let ty_u64 = TypeId.from_term(pool, TermId.ty_u64).ok_or(FlowErr.UnsupportedIirInst)!;
+    let ty_bool = TypeId.from_term(pool, TermId.ty_bool).ok_or(FlowErr.UnsupportedIirInst)!;
+
+    if repr.width <= 64u32 {
+        -- Fast path 1: complete power-of-2 contiguous bitfield -> single `bit_slice`.
+        if detect_ordinal_bitfield(pool, repr, variant_count) is (shift, width)? do {
+            return emit_pure_packet_node(
+                graph,
+                rid,
+                out_nodes,
+                .bit_slice,
+                result_ty,
+                [raw_lo].as_slice(),
+                [shift, shift + width].as_slice(),
+                span,
+                origin,
+                env,
+            )!;
+        }
+
+        -- Fast path 2: contiguous singleton tags `base..=base + count - 1` (e.g., `1..=4`).
+        -- Unsigned `(raw -% base) < count` holds iff `base <= raw < base + count`.
+        if detect_contiguous_singletons(pool, repr, variant_count) is base? do {
+            if
+                base == 0u64
+                    and repr.width < 64u32
+                    and variant_count.as(u64) == 1u64.wrapping_shl(repr.width)
+            {
+                return raw_lo;
+            }
+            let delta = if base == 0u64 {
+                raw_lo
+            } else {
+                let base_c = emit_const_u64_node(graph, rid, out_nodes, ty_u64, base, span, origin, env)!;
+                emit_int_wrap_binop(
+                    graph,
+                    rid,
+                    out_nodes,
+                    .int_sub,
+                    ty_u64,
+                    raw_lo,
+                    base_c,
+                    span,
+                    origin,
+                    env,
+                )!
+            }
+            let lim_c =
+                emit_const_u64_node(
+                    graph,
+                    rid,
+                    out_nodes,
+                    ty_u64,
+                    variant_count.as(u64),
+                    span,
+                    origin,
+                    env,
+                )!;
+            let in_bounds =
+                emit_cmp_u64(graph, rid, out_nodes, .ult, delta, lim_c, ty_bool, span, origin, env)!;
+            let fb_c =
+                emit_const_u64_node(
+                    graph,
+                    rid,
+                    out_nodes,
+                    result_ty,
+                    variant_count.as(u64),
+                    span,
+                    origin,
+                    env,
+                )!;
+            return emit_cmov_select(
+                graph,
+                rid,
+                out_nodes,
+                in_bounds,
+                delta,
+                fb_c,
+                result_ty,
+                span,
+                origin,
+                env,
+            )!;
+        }
+
+        -- General path: sparse tags, non-uniform fixed-bit masks, ranges, or mixed encodings.
+        let full_mask = low_mask_u64(repr.width);
+        var acc =
+            emit_const_u64_node(
+                graph,
+                rid,
+                out_nodes,
+                result_ty,
+                variant_count.as(u64),
+                span,
+                origin,
+                env,
+            )!;
+        var k = variant_count;
+        while k > 0u32 {
+            k -= 1u32;
+            let leaf = repr.leaf(pool, k.as(usize)).ok_or(FlowErr.UnsupportedIirInst)!;
+            let idx_c =
+                emit_const_u64_node(graph, rid, out_nodes, result_ty, k.as(u64), span, origin, env)!;
+            if leaf_matches_always_u64(leaf, full_mask) {
+                acc = idx_c;
+            } else {
+                let cond =
+                    emit_leaf_matches_u64(
+                        graph,
+                        rid,
+                        out_nodes,
+                        full_mask,
+                        leaf,
+                        raw_lo,
+                        ty_u64,
+                        ty_bool,
+                        span,
+                        origin,
+                        env,
+                    )!;
+                acc =
+                    emit_cmov_select(
+                        graph,
+                        rid,
+                        out_nodes,
+                        cond,
+                        idx_c,
+                        acc,
+                        result_ty,
+                        span,
+                        origin,
+                        env,
+                    )!;
+            }
+        }
+        return acc;
+    }
+
+    -- 65..=128-bit `EnumRepr` general ordinal mapping.
+    let hi_val = raw_hi.ok_or(FlowErr.UnsupportedIirInst)!;
+    let hi_full_mask = low_mask_u64(repr.width - 64u32);
+    var acc =
+        emit_const_u64_node(graph, rid, out_nodes, result_ty, variant_count.as(u64), span, origin, env)!;
+    var k = variant_count;
+    while k > 0u32 {
+        k -= 1u32;
+        let leaf = repr.leaf(pool, k.as(usize)).ok_or(FlowErr.UnsupportedIirInst)!;
+        let idx_c = emit_const_u64_node(graph, rid, out_nodes, result_ty, k.as(u64), span, origin, env)!;
+        if leaf_matches_always_u128(leaf, hi_full_mask) {
+            acc = idx_c;
+        } else {
+            let cond =
+                emit_leaf_matches_u128(
+                    graph,
+                    rid,
+                    out_nodes,
+                    hi_full_mask,
+                    leaf,
+                    raw_lo,
+                    hi_val,
+                    ty_u64,
+                    ty_bool,
+                    span,
+                    origin,
+                    env,
+                )!;
+            acc = emit_cmov_select(graph, rid, out_nodes, cond, idx_c, acc, result_ty, span, origin, env)!;
+        }
+    }
+    acc
+}
+
+{-
+    Load/extract raw discriminant bits from `source` (`is_addr = true` for `*E` pointer,
+    `false` for register-packed enum value) via `FlowOpKind.enum_tag_get`, mask to
+    `repr.width`, and map to the exact 0-based variant ordinal `0..variant_count`.
+-}
+pub fn try_emit_discrete_enum_tag_index(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    rid: FlowRegionId,
+    out_nodes: *Vec<u32, .A = A, .allocator = alloc>,
+    pool: *SemanticPool,
+    source: FlowValId,
+    is_addr: bool,
+    repr: EnumRepr,
+    variant_count: u32,
+    state_chain: ?StateChainId,
+    result_ty: TypeId,
+    span: ItemRelSpan,
+    origin: ?IirInstId,
+    env: RuntimeEnvId,
+    is_cold: bool,
+) -> ![AllocErr, FlowErr] FlowValId
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    requires separated(out_nodes, graph.ir_views()),
+    outcomes
+        modify(graph, out_nodes, pool, alloc)
+            and kill(graph.ir_views(), out_nodes.buffer())
+            and heap_effect(),
+{
+    return error FlowErr.UnsupportedIirInst while repr.width == 0u32
+        or repr.width > 128u32
+        or repr.is_dst(pool);
+    let ty_u64 = TypeId.from_term(pool, TermId.ty_u64).ok_or(FlowErr.UnsupportedIirInst)!;
+
+    if repr.width <= 64u32 {
+        let load_bytes = enum_repr_load_bytes(repr.width);
+        let raw0 =
+            emit_raw_enum_tag_load(
+                graph,
+                rid,
+                out_nodes,
+                source,
+                0u32,
+                load_bytes,
+                is_addr,
+                state_chain,
+                ty_u64,
+                span,
+                origin,
+                env,
+                is_cold,
+            )!;
+        let raw = if repr.width < load_bytes * 8u32 {
+            let mask_c =
+                emit_const_u64_node(
+                    graph,
+                    rid,
+                    out_nodes,
+                    ty_u64,
+                    low_mask_u64(repr.width),
+                    span,
+                    origin,
+                    env,
+                )!;
+            emit_int_wrap_binop(graph, rid, out_nodes, .bit_and, ty_u64, raw0, mask_c, span, origin, env)!
+        } else {
+            raw0
+        }
+        return try_emit_enum_repr_ordinal(
+            graph,
+            rid,
+            out_nodes,
+            pool,
+            repr,
+            variant_count,
+            raw,
+            null,
+            result_ty,
+            span,
+            origin,
+            env,
+        );
+    }
+
+    return error FlowErr.UnsupportedIirInst while not is_addr;
+    let raw_lo =
+        emit_raw_enum_tag_load(
+            graph,
+            rid,
+            out_nodes,
+            source,
+            0u32,
+            8u32,
+            true,
+            state_chain,
+            ty_u64,
+            span,
+            origin,
+            env,
+            is_cold,
+        )!;
+    let hi_bits = repr.width - 64u32;
+    let hi_bytes = enum_repr_load_bytes(hi_bits);
+    let raw_hi0 =
+        emit_raw_enum_tag_load(
+            graph,
+            rid,
+            out_nodes,
+            source,
+            8u32,
+            hi_bytes,
+            true,
+            state_chain,
+            ty_u64,
+            span,
+            origin,
+            env,
+            is_cold,
+        )!;
+    let raw_hi = if hi_bits < hi_bytes * 8u32 {
+        let mask_c =
+            emit_const_u64_node(graph, rid, out_nodes, ty_u64, low_mask_u64(hi_bits), span, origin, env)!;
+        emit_int_wrap_binop(graph, rid, out_nodes, .bit_and, ty_u64, raw_hi0, mask_c, span, origin, env)!
+    } else {
+        raw_hi0
+    }
+    try_emit_enum_repr_ordinal(
+        graph,
+        rid,
+        out_nodes,
+        pool,
+        repr,
+        variant_count,
+        raw_lo,
+        raw_hi,
+        result_ty,
+        span,
+        origin,
+        env,
+    )
+}
+
+pub fn try_emit_enum_variant_index_for_shape(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    rid: FlowRegionId,
+    out_nodes: *Vec<u32, .A = A, .allocator = alloc>,
+    pool: *SemanticPool,
+    source: FlowValId,
+    is_addr: bool,
+    shape: EnumTagShape,
+    state_chain: ?StateChainId,
+    result_ty: TypeId,
+    span: ItemRelSpan,
+    origin: ?IirInstId,
+    env: RuntimeEnvId,
+    is_cold: bool,
+) -> ![AllocErr, FlowErr] FlowValId
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    requires separated(out_nodes, graph.ir_views()),
+    outcomes
+        modify(graph, out_nodes, pool, alloc)
+            and kill(graph.ir_views(), out_nodes.buffer())
+            and heap_effect(),
+{
+    if shape.encoding is repr? do {
+        return try_emit_discrete_enum_tag_index(
+            graph,
+            rid,
+            out_nodes,
+            pool,
+            source,
+            is_addr,
+            repr,
+            shape.variant_count,
+            state_chain,
+            result_ty,
+            span,
+            origin,
+            env,
+            is_cold,
+        );
+    }
+    if shape.variant_count <= 1u32 {
+        return emit_const_u64_node(graph, rid, out_nodes, result_ty, 0u64, span, origin, env)!;
+    }
+    let tag_bytes = discriminant_tag_bytes(shape.variant_count);
+    emit_raw_enum_tag_load(
+        graph,
+        rid,
+        out_nodes,
+        source,
+        0u32,
+        tag_bytes,
+        is_addr,
+        state_chain,
+        result_ty,
+        span,
+        origin,
+        env,
+        is_cold,
+    )!
+}
+
+pub fn try_emit_fallback_enum_tag_get(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    rid: FlowRegionId,
+    out_nodes: *Vec<u32, .A = A, .allocator = alloc>,
+    source: FlowValId,
+    state_chain: ?StateChainId,
+    result_ty: TypeId,
+    span: ItemRelSpan,
+    origin: ?IirInstId,
+    env: RuntimeEnvId,
+    is_cold: bool,
+) -> !AllocErr FlowValId
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    requires separated(out_nodes, graph.ir_views()),
+    outcomes
+        modify(graph, out_nodes, alloc) and kill(graph.ir_views(), out_nodes.buffer()) and heap_effect(),
+{
+    emit_raw_enum_tag_load(
+        graph,
+        rid,
+        out_nodes,
+        source,
+        0u32,
+        1u32,
+        true,
+        state_chain,
+        result_ty,
+        span,
+        origin,
+        env,
+        is_cold,
+    )
+}
+
+fn try_lower_iir_enum_variant_index(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    rid: FlowRegionId,
+    out_nodes: *Vec<u32, .A = A, .allocator = alloc>,
+    source: FlowValId,
+    src_term: ?TermId,
+    fc: ?*Fcu,
+    codegen_info: ?*CodegenInfo,
+    pool: ?*SemanticPool,
+    state_chain: ?StateChainId,
+    result_ty: TypeId,
+    span: ItemRelSpan,
+    origin: ?IirInstId,
+    env: RuntimeEnvId,
+    is_cold: bool,
+) -> ![AllocErr, FlowErr] FlowValId
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    requires separated(out_nodes, graph.ir_views()),
+{
+    if src_term is sterm? do {
+        if fc is fcu? do {
+            if resolve_enum_tag_shape_from_fcu(fcu, sterm) is (shape, is_addr)? do {
+                return try_emit_enum_variant_index_for_shape(
+                    graph,
+                    rid,
+                    out_nodes,
+                    fcu.pool,
+                    source,
+                    is_addr,
+                    shape,
+                    state_chain,
+                    result_ty,
+                    span,
+                    origin,
+                    env,
+                    is_cold,
+                );
+            }
+        } else if codegen_info is cinfo? do {
+            if pool is p? do {
+                if resolve_enum_tag_shape_from_info(p, cinfo, sterm) is (shape, is_addr)? do {
+                    return try_emit_enum_variant_index_for_shape(
+                        graph,
+                        rid,
+                        out_nodes,
+                        p,
+                        source,
+                        is_addr,
+                        shape,
+                        state_chain,
+                        result_ty,
+                        span,
+                        origin,
+                        env,
+                        is_cold,
+                    );
+                }
+            }
+        }
+    }
+    try_emit_fallback_enum_tag_get(
+        graph,
+        rid,
+        out_nodes,
+        source,
+        state_chain,
+        result_ty,
+        span,
+        origin,
+        env,
+        is_cold,
+    )!
+}

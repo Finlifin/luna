@@ -109,6 +109,7 @@ pub pure fn map_raw_iir_op(op: RawIirOp) -> FlowOpKind {
 fn op_needs_state(op: RawIirOp) -> bool {
     op match {
         .read_ptr
+        or .enum_variant_index
         or .write_ptr
         or .assign_place
         or .bit_write_ptr
@@ -154,7 +155,7 @@ where
         or .effect_resume
         or .effect_using => { plan.effect_chain.*.unwrap_or(plan.io_chain.*) },
         .runtime_check or .abort_oom => plan.io_chain.*,
-        .read_ptr => {
+        .read_ptr or .enum_variant_index => {
             if param_hint is pidx? do {
                 if plan.access_for_param(pidx) is acc? do {
                     acc match {

@@ -7,6 +7,7 @@
     - `verify`：`verify_flow_graph` 图不变量与 Packet 完整性硬检验；
     - 本模块：扁平快速降级与统一公开入口（自动分派至结构化或扁平路径）。
 -}
+use enum_ordinal.try_lower_iir_enum_variant_index;
 use errors.FlowErr;
 use graph.{FlowGraph, FlowNodeColdRow, FlowNodeHotRow, FlowRegionRow}
 use ho_dosl.{StatePartitionPlan, try_build_state_partition}
@@ -16,9 +17,9 @@ use lower_iir_common.{build_child_region_for_op, build_flags, op_needs_state, se
 pub use lower_iir_structured.{lower_iir_to_flow_structured, try_lower_iir_to_flow_structured}
 use lower_iir_structured.unit_needs_structured_lowering;
 use luna_base.{ExtraSlice, ItemRelSpan, PurityTier, deliver_domain_alloc}
-use luna_fcu.FnVerificationSummary;
-use luna_iir.{IirInstId, IirUnit, RawIirOp}
-use luna_pool.{RuntimeEnvId, TypeId}
+use luna_fcu.{Fcu, FnVerificationSummary}
+use luna_iir.{CodegenInfo, IirInstId, IirUnit, RawIirOp}
+use luna_pool.{RuntimeEnvId, SemanticPool, TypeId}
 use ops.{EarlyExitKind, FlowOpKind, OverflowMode, RegionKind}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
@@ -28,6 +29,9 @@ pub fn try_lower_iir_to_flow(
     unit: *IirUnit,
     summary: ?FnVerificationSummary,
     summary_extra: Slice<u32>,
+    .fc: ?*Fcu = null,
+    .codegen_info: ?*CodegenInfo = null,
+    .pool: ?*SemanticPool = null,
 ) -> ![AllocErr, FlowErr] LowerResult<.A = A, .allocator = alloc>
 where
     .A: Type = DefaultAllocator,
@@ -35,7 +39,14 @@ where
     quote .alloc: lift *A = DefaultAllocator.default,
 {
     if unit_needs_structured_lowering(unit) {
-        return try_lower_iir_to_flow_structured<.A = A, .alloc = alloc>(unit, summary, summary_extra);
+        return try_lower_iir_to_flow_structured<.A = A, .alloc = alloc>(
+            unit,
+            summary,
+            summary_extra,
+            .fc = fc,
+            .codegen_info = codegen_info,
+            .pool = pool,
+        );
     }
     var graph = FlowGraph<.A = A, .allocator = alloc>.try_new(unit.physical_key.*, unit.symbol.*)!;
     var plan = try_build_state_partition(graph.ref, unit, summary, summary_extra)!;
@@ -133,6 +144,38 @@ where
                     aux_words.try_push(w)!;
                 }
             }
+        }
+
+        if raw_op.code() == RawIirOp.enum_variant_index.code() and val_in.len() >= 1usize {
+            let src_val = val_in[0usize].*;
+            let maybe_chain = select_state_chain(raw_op, plan.ref, ptr_param_hint);
+            let src_term: ?luna_pool.TermId = if unit.operands(inst_id) is ops? do {
+                unit.input(ops.inputs, 0usize).and_then(|c| unit.ty_of(c)).map(|t| t.term())
+            } else {
+                null
+            }
+            let out_val =
+                try_lower_iir_enum_variant_index(
+                    graph.ref,
+                    root_rid,
+                    root_nodes.ref,
+                    src_val,
+                    src_term,
+                    fc,
+                    codegen_info,
+                    pool,
+                    maybe_chain,
+                    ty,
+                    span,
+                    inst_id,
+                    env,
+                    unit.link_attrs.is_cold.*,
+                )!;
+            if inst_to_val.get(i).unwrap_or(null).is_none() {
+                inst_to_val.set(i, out_val);
+            }
+            lowered += 1u32;
+            continue;
         }
 
         -- 若为 early_exit (break/continue/return)，将具体退出种类编码进 aux[0]
@@ -252,6 +295,9 @@ pub fn lower_iir_to_flow(
     unit: *IirUnit,
     summary: ?FnVerificationSummary,
     summary_extra: Slice<u32>,
+    .fc: ?*Fcu = null,
+    .codegen_info: ?*CodegenInfo = null,
+    .pool: ?*SemanticPool = null,
 ) -> !DecideAllocErr(alloc) !FlowErr LowerResult<.A = A, .allocator = alloc>
 where
     .A: Type = DefaultAllocator,
@@ -259,7 +305,17 @@ where
     quote .alloc: lift *A = DefaultAllocator.default,
 {
     deliver_domain_alloc<
-        alloc>(FlowErr, try_lower_iir_to_flow<.A = A, .alloc = alloc>(unit, summary, summary_extra))
+        alloc>(
+        FlowErr,
+        try_lower_iir_to_flow<.A = A, .alloc = alloc>(
+            unit,
+            summary,
+            summary_extra,
+            .fc = fc,
+            .codegen_info = codegen_info,
+            .pool = pool,
+        ),
+    )
 }
 
 -- 校验 FlowGraph 四大核心结构不变量（区域归属、Packet 边界、状态链有效性、区域树无环）

@@ -1,0 +1,562 @@
+{-
+    `luna_flow_ir.enum_ordinal_tests` — Unit & SCCP verification tests for
+    `RawIirOp.enum_variant_index` and `^attrs.layout.discrete_tag` (`EnumRepr`)
+    0-based variant ordinal lowering in `flow_ir`.
+-}
+use enum_ordinal.{
+    EnumTagShape,
+    discriminant_tag_bytes,
+    enum_repr_load_bytes,
+    try_emit_enum_repr_ordinal,
+    try_emit_enum_variant_index_for_shape,
+}
+use graph.{FlowGraph, FlowNodeColdRow, FlowNodeHotRow, FlowRegionRow}
+use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
+use lower_iir.{lower_iir_to_flow, verify_flow_graph}
+use luna_base.{
+    DeclId,
+    Digest128,
+    Digest256,
+    ExtraSlice,
+    ItemRelSpan,
+    PurityTier,
+    StringPool,
+    SymId,
+    TargetSpec,
+}
+use luna_body_ir.LocalIdx;
+use luna_fcu.Fcu;
+use luna_iir.{
+    CodegenDecl,
+    CodegenInfo,
+    EnvAbiKind,
+    IirParam,
+    IirUnit,
+    MonoKey,
+    PhysicalCodegenKey,
+    PointerParamAttrs,
+    RawIirOp,
+    RuntimeEnvShapeId,
+}
+use luna_pool.{BitEncoding, EncodingTable, EnumRepr, RawTermTag, RuntimeEnvId, SemanticPool, TermId, TypeId}
+use ops.{FlowNodeFlags, FlowOpKind, RegionKind}
+use sccp.{SccpConfig, run_flow_sccp_and_copy_prop, summarize_flow_const_return}
+use std.prelude.*;
+
+fn test_phys_key(id: u32) -> PhysicalCodegenKey {
+    PhysicalCodegenKey {
+        decl: DeclId.new(id).unwrap(),
+        erased_abi_args: Digest128.ZERO,
+        env_abi_kind: EnvAbiKind.zero_default_alloc,
+        dispatch_hash: Digest128.ZERO,
+    }
+}
+
+fn test_mono_key(id: u32) -> MonoKey {
+    MonoKey {
+        receiver: null,
+        decl: DeclId.new(id).unwrap(),
+        type_args: ExtraSlice.EMPTY,
+        env_shape: RuntimeEnvShapeId.empty,
+    }
+}
+
+fn eval_repr_ordinal_via_sccp(
+    pool: *SemanticPool,
+    repr: EnumRepr,
+    variant_count: u32,
+    raw_lo_val: u64,
+    raw_hi_val: ?u64,
+) -> u64 {
+    let ty_u64 = TypeId.from_term(pool, TermId.ty_u64).unwrap();
+    let ty_usize = TypeId.from_term(pool, TermId.ty_usize).unwrap();
+    var g = FlowGraph.new(test_phys_key(901u32), SymId.empty);
+    let root =
+        g
+            .append_region(
+                FlowRegionRow {
+                    kind: RegionKind.fn_region,
+                    purity_bound: PurityTier.p5,
+                    owner_node: null,
+                    parent: null,
+                    args: ExtraSlice.EMPTY,
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    g.root_region = root;
+
+    var nodes = Vec<u32>.new();
+    let lo_nid =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: root,
+                    result_ty: ty_u64,
+                    data: raw_lo_val,
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+    nodes.push(lo_nid.raw_u32());
+    let lo_v = FlowValId.out_at(lo_nid.raw_u32()).unwrap();
+
+    let hi_v: ?FlowValId = if raw_hi_val is hv? do {
+        let hi_nid =
+            g
+                .append_node(
+                    FlowNodeHotRow {
+                        op: .const_int,
+                        flags: FlowNodeFlags.PURE_INLINE,
+                        region: root,
+                        result_ty: ty_u64,
+                        data: hv,
+                    },
+                    FlowNodeColdRow {
+                        span: ItemRelSpan.SYNTHETIC,
+                        origin_inst: null,
+                        dialect_op: null,
+                        proof_tag: 0u32,
+                    },
+                    RuntimeEnvId.empty,
+                );
+        nodes.push(hi_nid.raw_u32());
+        FlowValId.out_at(hi_nid.raw_u32()).unwrap()
+    } else {
+        null
+    }
+
+    let ord_v = try_emit_enum_repr_ordinal(
+        g.ref,
+        root,
+        nodes.ref,
+        pool,
+        repr,
+        variant_count,
+        lo_v,
+        hi_v,
+        ty_usize,
+        ItemRelSpan.SYNTHETIC,
+        null,
+        RuntimeEnvId.empty,
+    ) match {
+        v! => v,
+        error _ => std.panic.panic("try_emit_enum_repr_ordinal failed"),
+    }
+
+    var row = g.region_row(root).unwrap();
+    row.nodes = g.push_extra_words(nodes.as_slice());
+    row.results = g.push_extra_words([ord_v.raw_u32()].as_slice());
+    g.try_update_region_row(root, row) match {
+        _! => {},
+        error _ => std.panic.panic("try_update_region_row failed"),
+    }
+    verify_flow_graph(g.ref).unwrap();
+
+    let _rep = run_flow_sccp_and_copy_prop(g.ref, SccpConfig.DEFAULT).unwrap();
+    verify_flow_graph(g.ref).unwrap();
+    let summary = summarize_flow_const_return(g.ref);
+    std.panic.assert(summary.is_const_return);
+    summary.const_value
+}
+
+fn build_enum_variant_index_unit(pool: *SemanticPool, enum_term: TermId, structured: bool) -> IirUnit {
+    let ptr_term = pool.alloc_term(RawTermTag.pointer, enum_term.raw_u32());
+    let ptr_ty = TypeId.from_term(pool, ptr_term).unwrap();
+    let usize_ty = TypeId.from_term(pool, TermId.ty_usize).unwrap();
+    let void_ty = TypeId.from_term(pool, TermId.ty_void).unwrap();
+
+    var unit = IirUnit.new(test_mono_key(77u32), test_phys_key(77u32), usize_ty);
+    unit
+        .params
+        .push(
+            IirParam {
+                local: LocalIdx.from_index(0usize),
+                ty: ptr_ty,
+                env: RuntimeEnvId.empty,
+                ptr_attrs: PointerParamAttrs {
+                    noalias: false,
+                    readonly: true,
+                    writeonly: false,
+                    nocapture: true,
+                    nonnull: true,
+                    dereferenceable: true,
+                    _pad: 0u2,
+                },
+                by_move: false,
+            },
+        );
+    let p0 = unit.append(RawIirOp.local, 0u64, ptr_ty, RuntimeEnvId.empty, ItemRelSpan.SYNTHETIC);
+    let idx_pkt = unit.encode([p0].as_slice(), Slice<u32>.empty());
+    let idx =
+        unit
+            .append(
+                RawIirOp.enum_variant_index,
+                idx_pkt,
+                usize_ty,
+                RuntimeEnvId.empty,
+                ItemRelSpan.SYNTHETIC,
+            );
+    if structured {
+        let let_pkt = unit.encode([idx].as_slice(), [1u32].as_slice());
+        let st =
+            unit.append(RawIirOp.let_local, let_pkt, void_ty, RuntimeEnvId.empty, ItemRelSpan.SYNTHETIC);
+        let rd = unit.append(RawIirOp.local, 1u64, usize_ty, RuntimeEnvId.empty, ItemRelSpan.SYNTHETIC);
+        let blk_pkt = unit.encode([st, rd].as_slice(), [1u32].as_slice());
+        let blk = unit.append(RawIirOp.block, blk_pkt, usize_ty, RuntimeEnvId.empty, ItemRelSpan.SYNTHETIC);
+        unit.root = blk;
+    } else {
+        unit.root = idx;
+    }
+    unit
+}
+
+fn find_first_enum_tag_get(g: *FlowGraph) -> ?FlowNodeId {
+    for i in 0usize..g.node_count() {
+        let nid = FlowNodeId.from_index(i).unwrap();
+        let hot = g.hot_row(nid).unwrap();
+        continue while hot.flags.is_dead;
+        return nid while hot.op == .enum_tag_get;
+    }
+    null
+}
+
+test discrete_tag_contiguous_nonzero_1_to_4_maps_to_0_based_ordinals {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let shape = fc.decls.add();
+    var enc = EncodingTable.new(8u32).unwrap();
+    for raw in 1u128..5u128 {
+        std.panic.assert(enc.append(BitEncoding.fixed(8u32, raw).unwrap()));
+    }
+    let repr = enc.freeze(fc.pool.ref, TermId.ty_u8).unwrap();
+    let members = [TermId.ty_unit, TermId.ty_unit, TermId.ty_unit, TermId.ty_unit];
+    std
+        .panic
+        .assert(fc.decls.set_fields(shape, members.as_slice(), .kind = .enumeration, .encoding = repr));
+
+    -- Verify SCCP evaluates exact 0-based ordinals (0..4) and rejects out-of-domain tags (4).
+    std.panic.assert_eq(eval_repr_ordinal_via_sccp(fc.pool.ref, repr, 4u32, 1u64, null), 0u64);
+    std.panic.assert_eq(eval_repr_ordinal_via_sccp(fc.pool.ref, repr, 4u32, 2u64, null), 1u64);
+    std.panic.assert_eq(eval_repr_ordinal_via_sccp(fc.pool.ref, repr, 4u32, 3u64, null), 2u64);
+    std.panic.assert_eq(eval_repr_ordinal_via_sccp(fc.pool.ref, repr, 4u32, 4u64, null), 3u64);
+    std.panic.assert_eq(eval_repr_ordinal_via_sccp(fc.pool.ref, repr, 4u32, 0u64, null), 4u64);
+    std.panic.assert_eq(eval_repr_ordinal_via_sccp(fc.pool.ref, repr, 4u32, 5u64, null), 4u64);
+
+    -- Verify both flat and structured IIR->Flow lowering emit address-backed 1B load + ordinal mapping.
+    let owner = fc.pool.alloc_term(RawTermTag.nominal_nullary, shape.raw_u32());
+    for mode in 0usize..2usize {
+        var unit = build_enum_variant_index_unit(fc.pool.ref, owner, mode == 1usize);
+        let res = lower_iir_to_flow(unit.ref, null, Slice<u32>.empty(), .fc = fc.ref).unwrap();
+        verify_flow_graph(res.graph.ref).unwrap();
+
+        let tag_nid = find_first_enum_tag_get(res.graph.ref).unwrap();
+        let tag_pkt = res.graph.decode_packet(tag_nid).unwrap();
+        std.panic.assert_eq(res.graph.packet_aux(tag_pkt, 0usize), 0u32);
+        std.panic.assert_eq(res.graph.packet_aux(tag_pkt, 1usize), 1u32);
+        std.panic.assert_eq(res.graph.packet_aux(tag_pkt, 2usize), 1u32);
+
+        -- Must NOT return the raw tag directly: root result must be the ordinal mapping node.
+        let root_row = res.graph.region_row(res.graph.root_region.unwrap()).unwrap();
+        let ret_val = FlowValId.new(res.graph.extra_word(root_row.results.start_usize()).unwrap()).unwrap();
+        std.panic.assert(ret_val != FlowValId.out_at(tag_nid.raw_u32()).unwrap());
+    }
+}
+
+test discrete_tag_sparse_0x10_0x20_0x40_maps_to_0_based_ordinals {
+    var strings = StringPool.new();
+    var pool = SemanticPool.new();
+    var enc = EncodingTable.new(8u32).unwrap();
+    std.panic.assert(enc.append(BitEncoding.fixed(8u32, 0x10u128).unwrap()));
+    std.panic.assert(enc.append(BitEncoding.fixed(8u32, 0x20u128).unwrap()));
+    std.panic.assert(enc.append(BitEncoding.fixed(8u32, 0x40u128).unwrap()));
+    let repr = enc.freeze(pool.ref, TermId.ty_u8).unwrap();
+
+    std.panic.assert_eq(eval_repr_ordinal_via_sccp(pool.ref, repr, 3u32, 0x10u64, null), 0u64);
+    std.panic.assert_eq(eval_repr_ordinal_via_sccp(pool.ref, repr, 3u32, 0x20u64, null), 1u64);
+    std.panic.assert_eq(eval_repr_ordinal_via_sccp(pool.ref, repr, 3u32, 0x40u64, null), 2u64);
+    std.panic.assert_eq(eval_repr_ordinal_via_sccp(pool.ref, repr, 3u32, 0x00u64, null), 3u64);
+    std.panic.assert_eq(eval_repr_ordinal_via_sccp(pool.ref, repr, 3u32, 0x30u64, null), 3u64);
+    std.panic.assert_eq(eval_repr_ordinal_via_sccp(pool.ref, repr, 3u32, 0xFFu64, null), 3u64);
+
+    -- Also verify lowering via `(CodegenInfo, SemanticPool)` without an `Fcu`.
+    var info = CodegenInfo {
+        strings: strings.ref,
+        declarations: Vec<CodegenDecl>.new(),
+        fields: Vec<TermId>.new(),
+        digest: Digest256.ZERO,
+    }
+    info.fields.push(TermId.ty_unit);
+    info.fields.push(TermId.ty_unit);
+    info.fields.push(TermId.ty_unit);
+    info
+        .declarations
+        .push(
+            CodegenDecl {
+                name: SymId.empty,
+                kind: .enumeration,
+                fields: ExtraSlice.new(0u32, 3u32).unwrap(),
+                signature: null,
+                value: null,
+                encoding: repr,
+            },
+        );
+    let owner = pool.alloc_term(RawTermTag.nominal_nullary, 0u32);
+    var unit = build_enum_variant_index_unit(pool.ref, owner, false);
+    let res =
+        lower_iir_to_flow(unit.ref, null, Slice<u32>.empty(), .codegen_info = info.ref, .pool = pool.ref)
+            .unwrap();
+    verify_flow_graph(res.graph.ref).unwrap();
+    let tag_nid = find_first_enum_tag_get(res.graph.ref).unwrap();
+    let root_row = res.graph.region_row(res.graph.root_region.unwrap()).unwrap();
+    let ret_val = FlowValId.new(res.graph.extra_word(root_row.results.start_usize()).unwrap()).unwrap();
+    std.panic.assert(ret_val != FlowValId.out_at(tag_nid.raw_u32()).unwrap());
+}
+
+test discrete_tag_fixed_bit_masked_and_range_patterns_map_to_0_based_ordinals {
+    var pool = SemanticPool.new();
+
+    -- 1. Uniform power-of-2 high-bit tag (`0b00xx_xxxx..0b11xx_xxxx`) -> single `bit_slice [6, 8]`.
+    var uniform = EncodingTable.new(8u32).unwrap();
+    for ord in 0u128..4u128 {
+        std
+            .panic
+            .assert(
+                uniform
+                    .append(
+                        BitEncoding { mask: 0xC0u128, value: ord.wrapping_shl(6u32), captures: 0x3Fu128 },
+                    ),
+            );
+    }
+    let uni_repr = uniform.freeze(pool.ref, TermId.ty_u8).unwrap();
+    for ord in 0u64..4u64 {
+        for payload in [0x00u64, 0x05u64, 0x2Au64, 0x3Fu64] {
+            let raw = builtin.math.bit_or(ord.wrapping_shl(6u32), payload);
+            std.panic.assert_eq(eval_repr_ordinal_via_sccp(pool.ref, uni_repr, 4u32, raw, null), ord);
+        }
+    }
+
+    -- 2. Non-uniform fixed-bit masks + range + fixed singleton:
+    --    v0: 0b0xxx_xxxx (mask 0x80 == 0x00)
+    --    v1: 0b10xx_xxxx (mask 0xC0 == 0x80)
+    --    v2: range 0xC0..=0xDF
+    --    v3: fixed 0xFF
+    var mixed = EncodingTable.new(8u32).unwrap();
+    std.panic.assert(mixed.append(BitEncoding { mask: 0x80u128, value: 0x00u128, captures: 0x7Fu128 }));
+    std.panic.assert(mixed.append(BitEncoding { mask: 0xC0u128, value: 0x80u128, captures: 0x3Fu128 }));
+    std.panic.assert(mixed.append(BitEncoding.range(8u32, 0xC0u128, 0xDFu128).unwrap()));
+    std.panic.assert(mixed.append(BitEncoding.fixed(8u32, 0xFFu128).unwrap()));
+    let mixed_repr = mixed.freeze(pool.ref, TermId.ty_u8).unwrap();
+
+    std.panic.assert_eq(eval_repr_ordinal_via_sccp(pool.ref, mixed_repr, 4u32, 0x00u64, null), 0u64);
+    std.panic.assert_eq(eval_repr_ordinal_via_sccp(pool.ref, mixed_repr, 4u32, 0x7Fu64, null), 0u64);
+    std.panic.assert_eq(eval_repr_ordinal_via_sccp(pool.ref, mixed_repr, 4u32, 0x80u64, null), 1u64);
+    std.panic.assert_eq(eval_repr_ordinal_via_sccp(pool.ref, mixed_repr, 4u32, 0xBFu64, null), 1u64);
+    std.panic.assert_eq(eval_repr_ordinal_via_sccp(pool.ref, mixed_repr, 4u32, 0xC0u64, null), 2u64);
+    std.panic.assert_eq(eval_repr_ordinal_via_sccp(pool.ref, mixed_repr, 4u32, 0xDFu64, null), 2u64);
+    std.panic.assert_eq(eval_repr_ordinal_via_sccp(pool.ref, mixed_repr, 4u32, 0xFFu64, null), 3u64);
+
+    -- Unmatched gap 0xE0..=0xFE -> fallback 4.
+    std.panic.assert_eq(eval_repr_ordinal_via_sccp(pool.ref, mixed_repr, 4u32, 0xE0u64, null), 4u64);
+    std.panic.assert_eq(eval_repr_ordinal_via_sccp(pool.ref, mixed_repr, 4u32, 0xFEu64, null), 4u64);
+
+    -- 3. 16-bit SlotId-style range + fixed (`invalid = 0xFFFF` -> 0, `at = 0..=0xFFFE` -> 1).
+    var slot16 = EncodingTable.new(16u32).unwrap();
+    std.panic.assert(slot16.append(BitEncoding.fixed(16u32, 0xFFFFu128).unwrap()));
+    std.panic.assert(slot16.append(BitEncoding.range(16u32, 0u128, 0xFFFEu128).unwrap()));
+    let slot_repr = slot16.freeze(pool.ref, TermId.ty_u16).unwrap();
+    std.panic.assert_eq(eval_repr_ordinal_via_sccp(pool.ref, slot_repr, 2u32, 0xFFFFu64, null), 0u64);
+    std.panic.assert_eq(eval_repr_ordinal_via_sccp(pool.ref, slot_repr, 2u32, 0x0000u64, null), 1u64);
+    std.panic.assert_eq(eval_repr_ordinal_via_sccp(pool.ref, slot_repr, 2u32, 0x0029u64, null), 1u64);
+    std.panic.assert_eq(eval_repr_ordinal_via_sccp(pool.ref, slot_repr, 2u32, 0xFFFEu64, null), 1u64);
+}
+
+test discrete_tag_u128_and_standard_enum_variant_index_lowering {
+    var pool = SemanticPool.new();
+    var enc128 = EncodingTable.new(128u32).unwrap();
+    let v0_val = 0x0001_0000_0000_0000u128.wrapping_shl(64u32) + 0x11u128;
+    let v1_val = 0x0002_0000_0000_0000u128.wrapping_shl(64u32) + 0x22u128;
+    std.panic.assert(enc128.append(BitEncoding.fixed(128u32, v0_val).unwrap()));
+    std.panic.assert(enc128.append(BitEncoding.fixed(128u32, v1_val).unwrap()));
+    let repr128 = enc128.freeze(pool.ref, TermId.ty_u128).unwrap();
+
+    std
+        .panic
+        .assert_eq(
+            eval_repr_ordinal_via_sccp(pool.ref, repr128, 2u32, 0x11u64, 0x0001_0000_0000_0000u64),
+            0u64,
+        );
+    std
+        .panic
+        .assert_eq(
+            eval_repr_ordinal_via_sccp(pool.ref, repr128, 2u32, 0x22u64, 0x0002_0000_0000_0000u64),
+            1u64,
+        );
+    std
+        .panic
+        .assert_eq(
+            eval_repr_ordinal_via_sccp(pool.ref, repr128, 2u32, 0x11u64, 0x0002_0000_0000_0000u64),
+            2u64,
+        );
+
+    -- Standard enum helpers.
+    std.panic.assert_eq(discriminant_tag_bytes(4u32), 1u32);
+    std.panic.assert_eq(discriminant_tag_bytes(300u32), 2u32);
+    std.panic.assert_eq(discriminant_tag_bytes(70000u32), 4u32);
+    std.panic.assert_eq(enum_repr_load_bytes(8u32), 1u32);
+    std.panic.assert_eq(enum_repr_load_bytes(16u32), 2u32);
+    std.panic.assert_eq(enum_repr_load_bytes(32u32), 4u32);
+    std.panic.assert_eq(enum_repr_load_bytes(64u32), 8u32);
+
+    -- Single-variant non-discrete enum yields constant 0 with zero memory loads.
+    let ty_usize = TypeId.from_term(pool.ref, TermId.ty_usize).unwrap();
+    var g = FlowGraph.new(test_phys_key(902u32), SymId.empty);
+    let ptr_arg = g.alloc_region_arg_val().unwrap();
+    let root =
+        g
+            .append_region(
+                FlowRegionRow {
+                    kind: RegionKind.fn_region,
+                    purity_bound: PurityTier.p5,
+                    owner_node: null,
+                    parent: null,
+                    args: g.push_extra_words([ptr_arg.raw_u32()].as_slice()),
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    g.root_region = root;
+    var nodes = Vec<u32>.new();
+    let out = try_emit_enum_variant_index_for_shape(
+        g.ref,
+        root,
+        nodes.ref,
+        pool.ref,
+        ptr_arg,
+        true,
+        EnumTagShape { variant_count: 1u32, encoding: null },
+        StateChainId.root_io,
+        ty_usize,
+        ItemRelSpan.SYNTHETIC,
+        null,
+        RuntimeEnvId.empty,
+        false,
+    ) match {
+        v! => v,
+        error _ => std.panic.panic("try_emit_enum_variant_index_for_shape failed"),
+    }
+    var rrow = g.region_row(root).unwrap();
+    rrow.nodes = g.push_extra_words(nodes.as_slice());
+    rrow.results = g.push_extra_words([out.raw_u32()].as_slice());
+    g.try_update_region_row(root, rrow) match {
+        _! => {},
+        error _ => std.panic.panic("try_update_region_row failed"),
+    }
+    verify_flow_graph(g.ref).unwrap();
+    std.panic.assert(find_first_enum_tag_get(g.ref).is_none());
+    let summary = summarize_flow_const_return(g.ref);
+    std.panic.assert(summary.is_const_return);
+    std.panic.assert_eq(summary.const_value, 0u64);
+}
+
+fn check_sccp_bit_slice(ty_u64: TypeId, id: u32, raw_bits: u64, lo: u32, hi: u32, expect: u64) {
+    var g = FlowGraph.new(test_phys_key(id), SymId.empty);
+    let root =
+        g
+            .append_region(
+                FlowRegionRow {
+                    kind: RegionKind.fn_region,
+                    purity_bound: PurityTier.p5,
+                    owner_node: null,
+                    parent: null,
+                    args: ExtraSlice.EMPTY,
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    g.root_region = root;
+    let c_n =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .const_int,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: root,
+                    result_ty: ty_u64,
+                    data: raw_bits,
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+    let c_v = FlowValId.out_at(c_n.raw_u32()).unwrap();
+    let pkt_data =
+        g
+            .encode_packet(
+                [c_v].as_slice(),
+                Slice<StateChainId>.empty(),
+                [ty_u64].as_slice(),
+                Slice<StateChainId>.empty(),
+                [lo, hi].as_slice(),
+            );
+    let bs_n =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: .bit_slice,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root,
+                    result_ty: ty_u64,
+                    data: pkt_data,
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                RuntimeEnvId.empty,
+            );
+    let bs_v = FlowValId.out_at(bs_n.raw_u32()).unwrap();
+    var rrow = g.region_row(root).unwrap();
+    rrow.nodes = g.push_extra_words([c_n.raw_u32(), bs_n.raw_u32()].as_slice());
+    rrow.results = g.push_extra_words([bs_v.raw_u32()].as_slice());
+    g.try_update_region_row(root, rrow) match {
+        _! => {},
+        error _ => std.panic.panic("update region failed"),
+    }
+    verify_flow_graph(g.ref).unwrap();
+    let _rep = run_flow_sccp_and_copy_prop(g.ref, SccpConfig.DEFAULT).unwrap();
+    let summary = summarize_flow_const_return(g.ref);
+    std.panic.assert(summary.is_const_return);
+    std.panic.assert_eq(summary.const_value, expect);
+}
+
+test sccp_bit_slice_masks_non_power_of_two_widths {
+    var pool = SemanticPool.new();
+    let ty_u64 = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+
+    -- IEEE-754 f64 bit pattern for -3.5: sign=1, exp=0x400 (11 bits), mantissa=0xC0000... (52 bits)
+    let raw_bits = 0xC00C_0000_0000_0000u64;
+    check_sccp_bit_slice(ty_u64, 910u32, raw_bits, 0u32, 52u32, 0x000C_0000_0000_0000u64);
+    check_sccp_bit_slice(ty_u64, 911u32, raw_bits, 52u32, 63u32, 0x400u64);
+    check_sccp_bit_slice(ty_u64, 912u32, raw_bits, 63u32, 64u32, 1u64);
+    check_sccp_bit_slice(ty_u64, 913u32, raw_bits, 50u32, 55u32, 0x03u64);
+    check_sccp_bit_slice(ty_u64, 914u32, raw_bits, 0u32, 64u32, raw_bits);
+}

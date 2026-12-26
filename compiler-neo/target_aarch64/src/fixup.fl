@@ -117,6 +117,7 @@ impl Clone for RelocKind {
 impl Copy for RelocKind {}
 
 impl Eq for RelocKind {
+    spec fn eq_effect(*self, other: *Self) -> MemoryEffect = read(self) and read(other);
     fn eq(*self, other: *Self) -> bool = self.*.raw_u16() == other.*.raw_u16();
 }
 
