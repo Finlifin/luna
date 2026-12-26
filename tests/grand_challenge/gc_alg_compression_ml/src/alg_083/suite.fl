@@ -191,7 +191,9 @@ impl Reverse {
     }
 }
 
-struct Rescan {}
+struct Rescan {
+    valid: bool,
+}
 
 impl Rescan {
     -- Reconstruct one histogram by comparing the suffix byte by byte
@@ -255,17 +257,29 @@ impl Rescan {
 }
 
 impl NaiveOracle<Sample, Frame> for Rescan {
-    fn initial() -> Self = Self {}
+    fn initial() -> Self = Self { valid: true }
 
     fn apply(*self, sample: *Sample) -> Frame {
         let writer = Reverse.new();
+        let q = (u64.MAX.as(u128) + 1u128) / 4u128;
         for i in 0usize..sample.length.* {
             Self.encode_symbol(writer.ref, sample, i);
+
+            -- A normalized interval straddles the midpoint and cannot
+            -- fit wholly in the middle two quarters.
+            if writer.lo >= 2u128 * q or writer.hi <= 2u128 * q or writer.hi > 4u128 * q or (writer.lo >= q and writer.hi <= 3u128 * q) {
+                self.valid.* = false;
+            }
         }
-        writer.finish()
+        let frame = writer.finish();
+        let bits = writer.count + 64usize;
+        if frame.size * 8usize < bits or frame.size * 8usize >= bits + 8usize {
+            self.valid.* = false;
+        }
+        frame
     }
 
-    fn verify_invariants(*self) -> bool = true;
+    fn verify_invariants(*self) -> bool = self.valid.*;
 }
 
 pub fn run() -> u64 {

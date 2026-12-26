@@ -262,14 +262,23 @@ impl NaiveOracle<Fault, u8> for Engine {
 -- have no authority to bring a failed process back to life.
 struct Processes {
     live: Array<bool, 7>,
+    running: usize,
 }
 
 impl NaiveOracle<Fault, u8> for Processes {
-    fn initial() -> Self = Self { live: Array<bool, 7>.from_repeat(true) }
+    fn initial() -> Self = Self { live: Array<bool, 7>.from_repeat(true), running: 7usize }
 
     fn apply(*self, f: *Fault) -> u8 {
         if f.roll.* >= 950usize and f.roll.* < 968usize {
-            self.live[f.node.*].* = f.roll.* >= 955usize;
+            let up = f.roll.* >= 955usize;
+            if self.live[f.node.*].* != up {
+                if up {
+                    self.running.* += 1usize;
+                } else {
+                    self.running.* -= 1usize;
+                }
+                self.live[f.node.*].* = up;
+            }
         }
         var live = BitVec<8>.zero();
         for i in 0usize..7usize {
@@ -280,7 +289,15 @@ impl NaiveOracle<Fault, u8> for Processes {
         live.as(u8)
     }
 
-    fn verify_invariants(*self) -> bool = true;
+    fn verify_invariants(*self) -> bool {
+        var count = 0usize;
+        for i in 0usize..7usize {
+            if self.live[i].* {
+                count += 1usize;
+            }
+        }
+        self.running.* == count
+    }
 }
 
 fn replay() -> Engine {

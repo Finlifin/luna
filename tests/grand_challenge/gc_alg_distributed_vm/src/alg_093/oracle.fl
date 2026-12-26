@@ -166,15 +166,17 @@ impl NaiveOracle<History, Reply> for Engine {
 }
 
 struct Direct {
+    valid: bool,
     image: Array<u64, 4>,
 }
 
 impl NaiveOracle<History, Reply> for Direct {
-    fn initial() -> Self = Self { image: [0u64, 0u64, 0u64, 0u64] }
+    fn initial() -> Self = Self { image: [0u64, 0u64, 0u64, 0u64], valid: true }
 
     fn apply(*self, history: *History) -> Reply {
         -- Apply only accepted writes. No WAL, before images, disk
         -- flushes, checkpoint logic or rollback in the reference.
+        let previous = self.image.*;
         var lost = 0usize;
         for i in 0usize..10usize {
             let w = history.updates[i].*;
@@ -184,10 +186,29 @@ impl NaiveOracle<History, Reply> for Direct {
                 lost += 1usize;
             }
         }
+
+        -- Search backwards from the end of the batch per cell.
+        -- An untouched or aborted cell retains its previous durable value.
+        for cell in 0usize..4usize {
+            var expected = previous[cell].*;
+            if history.accepted[cell % 3usize].* {
+                var i = 10usize;
+                while i > 0usize {
+                    i -= 1usize;
+                    if history.updates[i].cell.* == cell {
+                        expected = history.updates[i].value.*;
+                        break;
+                    }
+                }
+            }
+            if self.image[cell].* != expected {
+                self.valid.* = false;
+            }
+        }
         Reply { image: self.image.*, compensated: lost }
     }
 
-    fn verify_invariants(*self) -> bool = true;
+    fn verify_invariants(*self) -> bool = self.valid.*;
 }
 
 fn compare() {
