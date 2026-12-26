@@ -1,0 +1,11 @@
+use gc_alg_geometry.{Segment, Sweep}
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let lines: Array<Segment, 1> = [Segment { x0: 0, y0: 1, x1: 1, y1: 2 }];
+    let a = Sweep.build(lines.as_slice()).unwrap();
+    let b = Sweep.build(lines.as_slice()).unwrap();
+    let foreign = a.handle<a.ref>(0usize).unwrap();
+    let _ = b.segment(foreign);
+    0i32
+}

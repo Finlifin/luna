@@ -1,0 +1,464 @@
+use soa_kit.{SoaRecord, SoaVec}
+use std.mem.{Id, deliver_domain_alloc}
+use std.prelude.*;
+pub use rational.{RationalPoint, Segment}
+pub use suite.{EXPECTED, run}
+
+pub inline effect on_intersection(point: RationalPoint, segments: Slice<u32>);
+
+pub enum SweepErr {
+    IndexSpace,
+}
+
+derive Clone, Copy, Eq, Debug for SweepErr;
+
+struct Node {
+    left: u32,
+    right: u32,
+    height: u32,
+}
+
+derive Clone, Copy, SoaRecord for Node;
+
+struct Event {
+    point: RationalPoint,
+    start: u32,
+    lower: u32,
+}
+
+derive Clone, Copy for Event;
+
+pub struct Sweep
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private lines: SoaVec<Segment, .A = A, .allocator = allocator>,
+    private nodes: SoaVec<Node, .A = A, .allocator = allocator>,
+    private extra: Vec<u32, .A = A, .allocator = allocator>,
+    private heap: Vec<Event, .A = A, .allocator = allocator>,
+    private slots: Vec<usize, .A = A, .allocator = allocator>,
+    private size: usize,
+    private count: usize,
+    private none: u32,
+    private root: u32,
+    private removed: u32,
+}
+
+impl Sweep<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn build(lines: Slice<Segment>) -> !DecideAllocErr(alloc) !SweepErr Self {
+        deliver_domain_alloc<alloc>(SweepErr, Self.try_build(lines))
+    }
+
+    pub fn try_build(lines: Slice<Segment>) -> ![AllocErr, SweepErr] Self {
+        let n = lines.len();
+        return error SweepErr.IndexSpace while n > u32.MAX.as(usize);
+        let cap = n.checked_mul(3usize).ok_or(AllocErr.InvalidLayout)!;
+        let none = n.as(u32);
+        let sweep = Self {
+            lines: SoaVec<Segment, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+            nodes: SoaVec<Node, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+            extra: Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+            heap: Vec<Event, .A = A, .allocator = alloc>.try_with_capacity(cap)!,
+            slots: Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+            size: 0usize,
+            count: 0usize,
+            none: none,
+            root: none,
+            removed: none,
+        }
+        let empty = Event { point: RationalPoint { x: 0i128, y: 0i128, den: 1i128 }, start: none, lower: none }
+        for i in 0usize..cap {
+            sweep.heap.try_push(empty)!;
+        }
+        for i in 0usize..n {
+            let s = lines[i].*.ordered();
+            sweep.lines.try_push(s)!;
+            sweep.nodes.try_push(Node { left: none, right: none, height: 0u32 })!;
+            sweep.extra.try_push(none)!;
+            sweep.slots.try_push(cap)!;
+            sweep.enqueue(Event { point: s.start(), start: i.as(u32), lower: none });
+            sweep.enqueue(Event { point: s.end(), start: none, lower: none });
+        }
+        sweep
+    }
+
+    pub fn handle(*self, i: usize) -> ?SegmentHandle<owner, .A = A, .allocator = alloc>
+    where
+        quote owner: *Sweep<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        return null while i >= self.lines.len();
+        SegmentHandle<owner, .A = A, .allocator = alloc> { id: i.as(u32) }
+    }
+
+    pub fn segment(*self, h: SegmentHandle<owner, .A = A, .allocator = alloc>) -> Segment
+    where
+        quote owner: *Sweep<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        h match {
+            .point(p) => Segment { x0: p.x.as(i32), y0: p.y.as(i32), x1: p.x.as(i32), y1: p.y.as(i32) },
+            .vertical(s) => s,
+            .ordinary(s) => s,
+        }
+    }
+
+    fn line(*self, i: u32) -> Segment = self.lines.get(i.as(usize)).unwrap();
+
+    -- Each active segment owns at most one event with its successor.
+    -- Moving heap entries always repairs the inverse index.
+    fn place(*self, i: usize, e: Event) {
+        self.heap[i].* = e;
+        if e.lower != self.none.* {
+            self.slots[e.lower.as(usize)].* = i;
+        }
+    }
+
+    fn lift_event(*self, i: usize, e: Event) {
+        var at = i;
+        while at > 0usize {
+            let parent = (at - 1usize) / 2usize;
+            let prev = self.heap[parent].*;
+            break while not e.point.before(prev.point);
+            self.place(at, prev);
+            at = parent;
+        }
+        self.place(at, e);
+    }
+
+    fn enqueue(*self, e: Event) {
+        let i = self.size.*;
+        assert(i < self.heap.len());
+        self.size.* += 1usize;
+        self.lift_event(i, e);
+    }
+
+    fn discard(*self, i: usize) {
+        let lower = self.heap[i].lower.*;
+        if lower != self.none.* {
+            self.slots[lower.as(usize)].* = self.heap.len();
+        }
+        self.size.* -= 1usize;
+        let n = self.size.*;
+        return while i == n;
+        let e = self.heap[n].*;
+        var at = i;
+        while at < n / 2usize {
+            var j = 2usize * at + 1usize;
+            if j + 1usize < n and self.heap[j + 1usize].point.*.before(self.heap[j].point.*) {
+                j += 1usize;
+            }
+            let child = self.heap[j].*;
+            break while not child.point.before(e.point);
+            self.place(at, child);
+            at = j;
+        }
+        self.lift_event(at, e);
+    }
+
+    fn cancel(*self, i: u32) {
+        return while i == self.none.*;
+        let at = self.slots[i.as(usize)].*;
+        if at < self.heap.len() {
+            self.discard(at);
+        }
+    }
+
+    fn schedule(*self, low: u32, high: u32, p: RationalPoint) {
+        return while low == self.none.* or high == self.none.*;
+        let q? = self.line(low).intersection(self.line(high)) else { return; }
+        if p.before(q) {
+            assert(self.slots[low.as(usize)].* == self.heap.len());
+            self.enqueue(Event { point: q, start: self.none.*, lower: low });
+        }
+    }
+
+    fn node(*self, id: u32) -> Node = self.nodes.get(id.as(usize)).unwrap();
+
+    fn height(*self, id: u32) -> u32 {
+        return 0u32 while id == self.none.*;
+        self.node(id).height
+    }
+
+    fn put(*self, id: u32, left: u32, right: u32) {
+        let h = 1u32 + self.height(left).max(self.height(right));
+        let written = self.nodes.set(id.as(usize), Node { left: left, right: right, height: h });
+        assert(written);
+    }
+
+    -- Rebuild the local AVL triple directly. Recursive callers change
+    -- one child height by at most one, including during deletion.
+    fn balance(*self, id: u32, left: u32, right: u32) -> u32 {
+        let l = self.height(left);
+        let r = self.height(right);
+        if l > r + 1u32 {
+            let a = self.node(left);
+            if self.height(a.left) >= self.height(a.right) {
+                self.put(id, a.right, right);
+                self.put(left, a.left, id);
+                return left;
+            }
+            let b = self.node(a.right);
+            self.put(left, a.left, b.left);
+            self.put(id, b.right, right);
+            self.put(a.right, left, id);
+            return a.right;
+        }
+        if r > l + 1u32 {
+            let a = self.node(right);
+            if self.height(a.right) >= self.height(a.left) {
+                self.put(id, left, a.left);
+                self.put(right, id, a.right);
+                return right;
+            }
+            let b = self.node(a.left);
+            self.put(id, left, b.left);
+            self.put(right, b.right, a.right);
+            self.put(a.left, id, right);
+            return a.left;
+        }
+        self.put(id, left, right);
+        id
+    }
+
+    fn insert(*self, id: u32, new_id: u32, p: RationalPoint) -> u32 {
+        if id == self.none.* {
+            self.put(new_id, id, id);
+            return new_id;
+        }
+        let a = self.node(id);
+        let s = self.line(id);
+        let side = s.side(p);
+        if side < 0i32 or (side == 0i32 and self.line(new_id).lower(s, new_id, id)) {
+            let child = self.insert(a.left, new_id, p);
+            return self.balance(id, child, a.right);
+        }
+        let child = self.insert(a.right, new_id, p);
+        self.balance(id, a.left, child)
+    }
+
+    fn drop_first(*self, id: u32) -> u32 {
+        let a = self.node(id);
+        return a.right while a.left == self.none.*;
+        let child = self.drop_first(a.left);
+        self.balance(id, child, a.right)
+    }
+
+    -- The segments through p are a contiguous interval even before
+    -- their relative order has been replaced by outgoing slope order.
+    fn take(*self, id: u32, p: RationalPoint) -> u32 {
+        return id while id == self.none.*;
+        let a = self.node(id);
+        let side = self.line(id).side(p);
+        if side < 0i32 {
+            let child = self.take(a.left, p);
+            return self.balance(id, child, a.right);
+        }
+        if side > 0i32 {
+            let child = self.take(a.right, p);
+            return self.balance(id, a.left, child);
+        }
+        self.removed.* = id;
+        let _ = self.nodes.set(id.as(usize), Node { left: self.none.*, right: self.none.*, height: 0u32 });
+        return a.left while a.right == self.none.*;
+        var next = a.right;
+        while self.node(next).left != self.none.* {
+            next = self.node(next).left;
+        }
+        let right = self.drop_first(a.right);
+        self.balance(next, a.left, right)
+    }
+
+    fn include(*self, id: u32) {
+        self.extra[self.count.*].* = id;
+        self.count.* += 1usize;
+    }
+
+    fn process(*self) -> RationalPoint {
+        let none = self.none.*;
+        let p = self.heap[0usize].point.*;
+        self.count.* = 0usize;
+        while self.size.* > 0usize and self.heap[0usize].point.* == p {
+            let id = self.heap[0usize].start.*;
+            if id != none {
+                self.include(id);
+            }
+            self.discard(0usize);
+        }
+        while true {
+            self.removed.* = none;
+            let root = self.take(self.root.*, p);
+            self.root.* = root;
+            let id = self.removed.*;
+            break while id == none;
+            self.include(id);
+            self.cancel(id);
+        }
+        var below = none;
+        var above = none;
+        var it = self.root.*;
+        while it != none {
+            if self.line(it).side(p) > 0i32 {
+                below = it;
+                it = self.node(it).right;
+            } else {
+                above = it;
+                it = self.node(it).left;
+            }
+        }
+        self.cancel(below);
+        var first = none;
+        var last = none;
+        for i in 0usize..self.count.* {
+            let id = self.extra[i].*;
+            let s = self.line(id);
+            continue while s.end() == p;
+            let root = self.insert(self.root.*, id, p);
+            self.root.* = root;
+            if first == none or s.lower(self.line(first), id, first) {
+                first = id;
+            }
+            if last == none or self.line(last).lower(s, last, id) {
+                last = id;
+            }
+        }
+        if first == none {
+            self.schedule(below, above, p);
+        } else {
+            self.schedule(below, first, p);
+            self.schedule(last, above, p);
+        }
+        p
+    }
+
+    pub fn next(*self) -> &self.extra.buffer() ?Intersection {
+        while self.size.* > 0usize {
+            let p = self.process();
+            if self.count.* > 1usize {
+                let ids = self.extra.as_slice();
+                return Intersection { point: p, segments: ids.slice(0usize, self.count.*).unwrap() }
+            }
+        }
+        null
+    }
+
+    fn valid_tree(*self, id: u32, parent_height: u32) -> bool {
+        return true while id == self.none.*;
+        let row = self.node(id);
+        let l = self.height(row.left);
+        let r = self.height(row.right);
+        row.height < parent_height
+            and row.height == 1u32 + l.max(r)
+            and l <= r + 1u32
+            and r <= l + 1u32
+            and self.valid_tree(row.left, row.height)
+            and self.valid_tree(row.right, row.height)
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        return false while self.size.* > self.heap.len() or self.count.* > self.extra.len();
+        for i in 0usize..self.size.* {
+            let e = self.heap[i].*;
+            return false while i > 0usize and e.point.before(self.heap[(i - 1usize) / 2usize].point.*);
+            return false while e.lower != self.none.* and self.slots[e.lower.as(usize)].* != i;
+        }
+        for i in 0usize..self.slots.len() {
+            let s = self.slots[i].*;
+            return false while s != self.heap.len() and (s >= self.size.* or self.heap[s].lower.* != i.as(u32));
+            return false while self.size.* == 0usize and self.node(i.as(u32)).height != 0u32;
+        }
+        self.valid_tree(self.root.*, u32.MAX)
+    }
+}
+
+pub struct SegmentHandle
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+    quote owner: *Sweep<.A = A, .allocator = allocator>,
+{
+    private id: u32,
+}
+
+enum Kind {
+    point,
+    vertical,
+    ordinary,
+}
+
+derive Clone, Copy, Eq for Kind;
+
+pure comptime fn Payload(tag: Symbol) -> Type {
+    tag match {
+        .point => RationalPoint,
+        .vertical => Segment,
+        .ordinary => Segment,
+        _ => NoReturn,
+    }
+}
+
+impl VariantPatternView
+    for SegmentHandle<owner, .A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A, quote owner: *Sweep<.A = A, .allocator = alloc> {
+    assoc Tag: Type = Kind;
+    assoc View: pure comptime fn(Symbol) -> Type = Payload;
+
+    fn variant_pattern_view_tag(*self) -> Kind {
+        let s = owner.line(self.id.*);
+        if s.x0 != s.x1 {
+            .ordinary
+        } else if s.y0 != s.y1 {
+            .vertical
+        } else {
+            .point
+        }
+    }
+
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
+        let s = owner.line(self.id.*);
+        inline if tag == .point { s.start() } else { s }
+    }
+}
+
+-- The status tree changes independently of the immutable endpoint columns.
+unsafe impl StableVariantPatternView
+    for SegmentHandle<
+        owner,
+        .A = A,
+        .allocator = alloc> where A :- Allocator, quote alloc: lift *A, quote owner: *Sweep<.A = A, .allocator = alloc> {}
+
+-- The event borrows one reused incidence list, valid until advancing.
+pub struct Intersection {
+    pub point: RationalPoint,
+    pub segments: Slice<u32>,
+}
+
+impl Intersection {
+    pub inline fn emit(*self) -> #on_intersection void {
+        on_intersection(self.point.*, self.segments.*)#;
+    }
+}
+
+test concurrent_pencil_reorders_the_whole_status {
+    let fan = Array<Segment, 129>.from_fn(|i| Segment { x0: -5, y0: i.as(i32) - 64i32, x1: 5, y1: 64i32 - i.as(i32) });
+    let sweep = Sweep.build(fan.as_slice()).unwrap();
+    var groups = 0usize;
+    while sweep.size > 0usize {
+        let p = sweep.process();
+        assert(sweep.verify_invariants());
+        if sweep.count > 1usize {
+            let seen = Array<bool, 129>.from_repeat(false);
+            groups += 1usize;
+            assert(p.x == 0i128 and p.y == 0i128 and p.den == 1i128);
+            assert(sweep.count == 129usize);
+            for j in 0usize..129usize {
+                let k = sweep.extra[j].*.as(usize);
+                assert(not seen[k].*);
+                seen[k].* = true;
+            }
+        }
+    }
+    assert(groups == 1usize);
+}
