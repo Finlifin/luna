@@ -1,0 +1,10 @@
+use gc_ds_graphs.Hdlt;
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let g = Hdlt.new(2usize, 1usize);
+    let other = Hdlt.new(2usize, 1usize);
+    let edge = g.insert<g.ref>(0usize, 0usize, 1usize).unwrap();
+    let _ = other.remove<g.ref>(edge);
+    0i32
+}

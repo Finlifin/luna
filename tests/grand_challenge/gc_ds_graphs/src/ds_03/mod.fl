@@ -1,0 +1,618 @@
+pub use suite.{EXPECTED, run}
+use soa_kit.{SoaRecord, SoaVec}
+use std.mem.Id;
+use std.prelude.*;
+
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+enum Pos {
+    at: 0..0x7FFF_FFFF,
+}
+
+impl Clone for Pos {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for Pos {}
+
+impl Pos {
+    fn id(self) -> usize = self'bitvec.as(usize);
+}
+
+fn pos(i: usize) -> Pos = Pos.at(i.as(u32));
+
+pub struct EdgeRef where T, quote owner: *T {
+    private slot: Pos,
+    private generation: u64,
+}
+
+impl Clone for EdgeRef<T, owner> where T, quote owner: *T {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for EdgeRef<T, owner> where T, quote owner: *T {}
+
+struct Edge {
+    a: usize,
+    b: usize,
+    level: usize,
+    tree: bool,
+    live: bool,
+    generation: u64,
+}
+
+derive Clone, Copy, SoaRecord for Edge;
+
+enum Kind {
+    tree,
+    spare,
+}
+
+derive Clone, Copy, Eq for Kind;
+pure comptime fn Payload(tag: Symbol) -> Type = usize;
+
+impl VariantPatternView for Edge {
+    assoc Tag: Type = Kind;
+    assoc View: pure comptime fn(Symbol) -> Type = Payload;
+
+    fn variant_pattern_view_tag(*self) -> Kind = if self.tree.* { .tree } else { .spare }
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) = self.level.*;
+}
+
+-- All pattern data lives in an immutable edge snapshot.
+unsafe impl StableVariantPatternView for Edge {}
+
+pub struct Promotion {
+    private id: usize,
+    private edge: Edge,
+}
+
+impl Linear for Promotion {}
+
+impl Promotion {
+    fn consume(self) -> Change {
+        let Promotion { id, edge } = self;
+        Change { id: id, edge: edge }
+    }
+}
+
+struct Change {
+    id: usize,
+    edge: Edge,
+}
+
+struct Incidence {
+    next: ?Pos,
+    prev: ?Pos,
+}
+
+derive Clone, Copy for Incidence;
+
+struct Node {
+    up: ?Pos,
+    left: ?Pos,
+    right: ?Pos,
+    jump: ?Pos,
+    height: usize,
+    size: usize,
+    vertex: bool,
+    head: ?Pos,
+    own: BitVec<8>,
+    mask: BitVec<8>,
+}
+
+derive Clone, Copy for Node;
+
+impl Node {
+    fn singleton(vertex: bool) -> Self {
+        let size = if vertex { 1usize } else { 0usize }
+        Self {
+            up: null,
+            left: null,
+            right: null,
+            jump: null,
+            height: 1usize,
+            size: size,
+            vertex: vertex,
+            head: null,
+            own: BitVec<8>.zero(),
+            mask: BitVec<8>.zero(),
+        }
+    }
+}
+
+pub struct Hdlt
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private n: usize,
+    private stride: usize,
+    private layers: usize,
+    private span: usize,
+    private nodes: Vec<Node, .A = A, .allocator = allocator>,
+    private edges: SoaVec<Edge, .A = A, .allocator = allocator>,
+    private adj: Vec<Incidence, .A = A, .allocator = allocator>,
+    private promotions: usize,
+    private replacements: usize,
+}
+
+impl Hdlt<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn new(n: usize, capacity: usize) -> !DecideAllocErr(alloc) Self = deliver_alloc<alloc>(Self.try_new(n, capacity));
+
+    pub fn try_new(n: usize, capacity: usize) -> !AllocErr Self {
+        return error AllocErr.InvalidLayout while n == 0usize or n >= 0x7FFF_FFFFusize or capacity >= 0x3FFF_FFFFusize;
+        var layers = 1usize;
+        var m = n;
+        while m > 1usize {
+            m /= 2usize;
+            layers += 1usize;
+        }
+        let stride = n + 2usize * capacity;
+        return error AllocErr.InvalidLayout while stride > 0x7FFF_FFFEusize / layers;
+        var span = 1usize;
+        var bound = 2usize;
+        while bound * 2usize <= layers {
+            span += 1usize;
+            bound *= 2usize;
+        }
+        let nodes = Vec<Node, .A = A, .allocator = alloc>.try_with_capacity(stride * layers)!;
+        let edges = SoaVec<Edge, .A = A, .allocator = alloc>.new();
+        edges.try_reserve(capacity)!;
+        let adj = Vec<Incidence, .A = A, .allocator = alloc>.try_with_capacity(2usize * capacity)!;
+        for i in 0usize..capacity {
+            edges.try_push(Edge { a: 0usize, b: 0usize, level: 0usize, tree: false, live: false, generation: 0u64 })!;
+            adj.try_push(Incidence { next: null, prev: null })!;
+            adj.try_push(Incidence { next: null, prev: null })!;
+        }
+        for i in 0usize..(stride * layers) {
+            nodes.try_push(Node.singleton(i % stride < n))!;
+        }
+        Self { n: n, stride: stride, layers: layers, span: span, nodes: nodes, edges: edges, adj: adj, promotions: 0usize, replacements: 0usize }
+    }
+
+    fn node(*self, id: Pos) -> Node = self.nodes[id.id()].*;
+    fn vertex(*self, v: usize, k: usize) -> Pos = pos(k * self.stride.* + v);
+    fn arc(*self, id: usize, k: usize) -> Pos = self.vertex(self.n.* + id * 2usize, k);
+
+    fn height(*self, id: ?Pos) -> usize {
+        let p? = id else { return 0usize; }
+        self.node(p).height
+    }
+
+    fn root(*self, start: Pos) -> Pos {
+        var p = start;
+        while self.node(p).up != null {
+            p = self.node(p).up.unwrap();
+        }
+        p
+    }
+
+    fn fast_root(*self, start: Pos) -> Pos {
+        var p = start;
+        while self.node(p).jump != null {
+            p = self.node(p).jump.unwrap();
+        }
+        self.root(p)
+    }
+
+    pub fn connected(*self, a: usize, b: usize) -> bool {
+        return false while a >= self.n.* or b >= self.n.*;
+        self.fast_root(pos(a)).id() == self.fast_root(pos(b)).id()
+    }
+
+    pub fn promoted(*self) -> usize = self.promotions.*;
+    pub fn replaced(*self) -> usize = self.replacements.*;
+}
+
+struct Split {
+    before: ?Pos,
+    after: ?Pos,
+}
+
+impl Hdlt<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn parent(*self, p: ?Pos, up: ?Pos) {
+        let id? = p else { return; }
+        self.nodes[id.id()].up.* = up;
+    }
+
+    fn refresh(*self, id: Pos) {
+        var n = self.node(id);
+        n.mask = n.own;
+        n.size = if n.vertex { 1usize } else { 0usize }
+        n.height = 1usize + self.height(n.left).max(self.height(n.right));
+        if n.left != null {
+            let l = self.node(n.left.unwrap());
+            n.mask = n.mask or l.mask;
+            n.size += l.size;
+        }
+        if n.right != null {
+            let r = self.node(n.right.unwrap());
+            n.mask = n.mask or r.mask;
+            n.size += r.size;
+        }
+        self.nodes[id.id()].* = n;
+    }
+
+    -- Each level-zero AVL join rewrites the ancestors exactly span steps
+    -- below every touched node. Clear shorter paths at the final root.
+    fn mark(*self, p: ?Pos, depth: usize, target: ?Pos) {
+        let id? = p else { return; }
+        if depth == 0usize {
+            if target != null {
+                self.nodes[id.id()].jump.* = target;
+            }
+            return;
+        }
+        if target == null {
+            self.nodes[id.id()].jump.* = null;
+        }
+        let n = self.node(id);
+        self.mark(n.left, depth - 1usize, target);
+        self.mark(n.right, depth - 1usize, target);
+    }
+
+    fn finish(*self, id: Pos) {
+        self.parent(id, null);
+        if id.id() < self.stride.* {
+            self.mark(id, self.span.*, null);
+        }
+    }
+
+    fn make(*self, l: ?Pos, id: Pos, r: ?Pos) -> Pos {
+        self.parent(l, id);
+        self.parent(r, id);
+        self.nodes[id.id()].up.* = null;
+        self.nodes[id.id()].left.* = l;
+        self.nodes[id.id()].right.* = r;
+        self.refresh(id);
+        if id.id() < self.stride.* {
+            self.mark(id, self.span.*, id);
+        }
+        id
+    }
+
+    fn balance(*self, l: ?Pos, x: Pos, r: ?Pos) -> Pos {
+        if self.height(l) > self.height(r) + 1usize {
+            let y = l.unwrap();
+            let a = self.node(y);
+            if self.height(a.left) >= self.height(a.right) {
+                let b = self.make(a.right, x, r);
+                return self.make(a.left, y, b);
+            }
+            let z = a.right.unwrap();
+            let b = self.node(z);
+            let first = self.make(a.left, y, b.left);
+            let second = self.make(b.right, x, r);
+            return self.make(first, z, second);
+        }
+        if self.height(r) > self.height(l) + 1usize {
+            let y = r.unwrap();
+            let a = self.node(y);
+            if self.height(a.right) >= self.height(a.left) {
+                let b = self.make(l, x, a.left);
+                return self.make(b, y, a.right);
+            }
+            let z = a.left.unwrap();
+            let b = self.node(z);
+            let first = self.make(l, x, b.left);
+            let second = self.make(b.right, y, a.right);
+            return self.make(first, z, second);
+        }
+        self.make(l, x, r)
+    }
+
+    fn join(*self, l: ?Pos, x: Pos, r: ?Pos) -> Pos {
+        if self.height(l) > self.height(r) + 1usize {
+            let id = l.unwrap();
+            let n = self.node(id);
+            let tail = self.join(n.right, x, r);
+            return self.balance(n.left, id, tail);
+        }
+        if self.height(r) > self.height(l) + 1usize {
+            let id = r.unwrap();
+            let n = self.node(id);
+            let head = self.join(l, x, n.left);
+            return self.balance(head, id, n.right);
+        }
+        self.make(l, x, r)
+    }
+
+    fn split(*self, p: Pos) -> Split {
+        let n = self.node(p);
+        var a = n.left;
+        var b = n.right;
+        self.parent(a, null);
+        self.parent(b, null);
+        let _ = self.make(null, p, null);
+        var prev = p;
+        var next = n.up;
+        while next != null {
+            let id = next.unwrap();
+            let row = self.node(id);
+            next = row.up;
+            if row.left != null and row.left.unwrap().id() == prev.id() {
+                b = self.join(b, id, row.right);
+            } else {
+                a = self.join(row.left, id, a);
+            }
+            prev = id;
+        }
+        Split { before: a, after: b }
+    }
+
+    fn concat(*self, l: ?Pos, r: ?Pos) -> ?Pos {
+        let first? = l else { return r; }
+        return first while r == null;
+        var p = first;
+        while self.node(p).right != null {
+            p = self.node(p).right.unwrap();
+        }
+        let s = self.split(p);
+        self.join(s.before, p, r)
+    }
+
+    fn rotate(*self, p: Pos) -> Pos {
+        let s = self.split(p);
+        let after = self.concat(s.after, s.before);
+        self.join(null, p, after)
+    }
+
+    fn link(*self, id: usize, e: Edge, k: usize) {
+        let l = self.rotate(self.vertex(e.a, k));
+        let r = self.rotate(self.vertex(e.b, k));
+        let p = self.arc(id, k);
+        let own: BitVec<8> = if k == e.level { BitVec<8>.from_bit(1usize) } else { BitVec<8>.zero() }
+        self.nodes[p.id()].own.* = own;
+        let first = self.join(l, p, r);
+        let root = self.join(first, pos(p.id() + 1usize), null);
+        self.finish(root);
+    }
+
+    fn cut(*self, id: usize, k: usize) {
+        let p = self.arc(id, k);
+        let _ = self.rotate(p);
+        let _ = self.split(p);
+        let s = self.split(pos(p.id() + 1usize));
+        self.finish(s.before.unwrap());
+        self.finish(s.after.unwrap());
+        self.nodes[p.id()].* = Node.singleton(false);
+    }
+}
+
+impl Hdlt<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn update(*self, id: Pos, bit: ?usize) {
+        let own: BitVec<8> = if bit == null { BitVec<8>.zero() } else { BitVec<8>.from_bit(bit) }
+        self.nodes[id.id()].own.* = own;
+        var next: ?Pos = id;
+        while next != null {
+            let p = next.unwrap();
+            self.refresh(p);
+            next = self.node(p).up;
+        }
+    }
+
+    fn find(*self, root: Pos, bit: usize) -> ?Pos {
+        var id = root;
+        return null while self.node(id).mask[bit] == 0;
+        while self.node(id).own[bit] == 0 {
+            let n = self.node(id);
+            if n.left != null and self.node(n.left.unwrap()).mask[bit] == 1 {
+                id = n.left.unwrap();
+            } else {
+                id = n.right.unwrap();
+            }
+        }
+        id
+    }
+
+    fn insert_end(*self, v: Pos, h: Pos) {
+        let head = self.node(v).head;
+        if head != null {
+            self.adj[head.id()].prev.* = h;
+        }
+        self.adj[h.id()].* = Incidence { next: head, prev: null }
+        self.nodes[v.id()].head.* = h;
+        self.update(v, 0usize);
+    }
+
+    fn remove_end(*self, v: Pos, h: Pos) {
+        let row = self.adj[h.id()].*;
+        if row.prev != null {
+            self.adj[row.prev.unwrap().id()].next.* = row.next;
+        } else {
+            self.nodes[v.id()].head.* = row.next;
+            if row.next == null {
+                self.update(v, null);
+            }
+        }
+        if row.next != null {
+            self.adj[row.next.unwrap().id()].prev.* = row.prev;
+        }
+    }
+
+    fn attach(*self, id: usize, e: Edge) {
+        self.insert_end(self.vertex(e.a, e.level), pos(id * 2usize));
+        self.insert_end(self.vertex(e.b, e.level), pos(id * 2usize + 1usize));
+    }
+
+    fn detach(*self, id: usize, e: Edge) {
+        self.remove_end(self.vertex(e.a, e.level), pos(id * 2usize));
+        self.remove_end(self.vertex(e.b, e.level), pos(id * 2usize + 1usize));
+    }
+
+    -- A promotion owns the removed exact-level marker. After taking
+    -- it, the only exit is to publish at the next level. No allocation.
+    fn take(*self, id: usize) -> Promotion {
+        let e = self.edges.get(id).unwrap();
+        assert(e.live and e.level + 1usize < self.layers.*);
+        e match {
+            .tree(k) => self.update(self.arc(id, k), null),
+            .spare(_) => self.detach(id, e),
+        }
+        Promotion { id: id, edge: e }
+    }
+
+    fn publish(*self, ticket: Promotion) {
+        let change = ticket.consume();
+        let id = change.id;
+        var e = change.edge;
+        e.level += 1usize;
+        if e.tree {
+            self.link(id, e, e.level);
+        } else {
+            self.attach(id, e);
+        }
+        assert(self.edges.set(id, e));
+        self.promotions.* += 1usize;
+    }
+
+    fn reconnect(*self, a: usize, b: usize, k: usize) -> bool {
+        let u = self.root(self.vertex(a, k));
+        let v = self.root(self.vertex(b, k));
+        let small = if self.node(u).size <= self.node(v).size { u } else { v }
+        while self.node(small).mask[1usize] == 1 {
+            let arc = self.find(small, 1usize).unwrap();
+            let id = (arc.id() % self.stride.* - self.n.*) / 2usize;
+            let transaction = self.take(id);
+            self.publish(transaction);
+        }
+        while self.node(small).mask[0usize] == 1 {
+            let end = self.find(small, 0usize).unwrap();
+            let id = self.node(end).head.unwrap().id() / 2usize;
+            var e = self.edges.get(id).unwrap();
+            if self.root(self.vertex(e.a, k)).id() == self.root(self.vertex(e.b, k)).id() {
+                let transaction = self.take(id);
+                self.publish(transaction);
+            } else {
+                self.detach(id, e);
+                e.tree = true;
+                assert(self.edges.set(id, e));
+                for layer in 0usize..(k + 1usize) {
+                    self.link(id, e, layer);
+                }
+                self.replacements.* += 1usize;
+                return true;
+            }
+        }
+        false
+    }
+}
+
+impl Hdlt<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn insert(*self, id: usize, a: usize, b: usize) -> ?EdgeRef<Self, owner>
+    where
+        quote owner: *Hdlt<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        return null while a >= self.n.* or b >= self.n.* or a == b;
+        let old? = self.edges.get(id) else { return null; }
+        return null while old.live or old.generation == u64.MAX;
+        let e = Edge { a: a, b: b, level: 0usize, tree: not self.connected(a, b), live: true, generation: old.generation + 1u64 }
+        assert(self.edges.set(id, e));
+        if e.tree {
+            self.link(id, e, 0usize);
+        } else {
+            self.attach(id, e);
+        }
+        EdgeRef<Self, owner> { slot: pos(id), generation: e.generation }
+    }
+
+    pub fn active(*self, id: usize) -> ?EdgeRef<Self, owner>
+    where
+        quote owner: *Hdlt<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        let e? = self.edges.get(id) else { return null; }
+        return null while not e.live;
+        EdgeRef<Self, owner> { slot: pos(id), generation: e.generation }
+    }
+
+    pub fn remove(*self, handle: EdgeRef<Self, owner>) -> bool
+    where
+        quote owner: *Hdlt<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        let id = handle.slot.id();
+        let e = self.edges.get(id).unwrap();
+        return false while not e.live or e.generation != handle.generation;
+        self.edges.col_ptr(.live, id).unwrap().* = false;
+        if not e.tree {
+            self.detach(id, e);
+            return true;
+        }
+        for k in 0usize..(e.level + 1usize) {
+            self.cut(id, k);
+        }
+        var next = e.level + 1usize;
+        while next > 0usize {
+            next -= 1usize;
+            break while self.reconnect(e.a, e.b, next);
+        }
+        true
+    }
+
+    fn valid_node(*self, id: Pos) -> bool {
+        let n = self.node(id);
+        let h = self.height(n.left);
+        let k = self.height(n.right);
+        return false while h > k + 1usize or k > h + 1usize or n.height != h.max(k) + 1usize;
+        var mask = n.own;
+        var count = if n.vertex { 1usize } else { 0usize }
+        if n.left != null {
+            let l = self.node(n.left.unwrap());
+            return false while l.up == null or l.up.unwrap().id() != id.id();
+            count += l.size;
+            mask = mask or l.mask;
+        }
+        if n.right != null {
+            let r = self.node(n.right.unwrap());
+            return false while r.up == null or r.up.unwrap().id() != id.id();
+            count += r.size;
+            mask = mask or r.mask;
+        }
+        count == n.size and mask == n.mask
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        var bound = self.n.*;
+        for k in 0usize..self.layers.* {
+            for v in 0usize..self.n.* {
+                let id = self.vertex(v, k);
+                let root = self.root(id);
+                return false while self.node(root).size > bound or not self.valid_node(id);
+                return false while k == 0usize and self.fast_root(id).id() != root.id();
+                let n = self.node(id);
+                return false while n.own[0usize] == 1 != (n.head != null);
+                var next = n.head;
+                var count = 0usize;
+                while next != null {
+                    let i = next.unwrap().id();
+                    let e = self.edges.get(i / 2usize).unwrap();
+                    let endpoint = if i % 2usize == 0usize { e.a } else { e.b }
+                    return false while not e.live or e.tree or e.level != k or endpoint != v;
+                    next = self.adj[i].next.*;
+                    count += 1usize;
+                    return false while count > self.edges.len();
+                }
+            }
+            for i in 0usize..self.edges.len() {
+                let e = self.edges.get(i).unwrap();
+                continue while not e.live or e.level < k;
+                let a = self.root(self.vertex(e.a, k));
+                let b = self.root(self.vertex(e.b, k));
+                return false while a.id() != b.id();
+                if e.tree {
+                    let p = self.arc(i, k);
+                    let q = pos(p.id() + 1usize);
+                    return false while self.root(p).id() != a.id() or self.root(q).id() != a.id();
+                    return false while not self.valid_node(p) or not self.valid_node(q) or self.node(p).own[1usize] == 1 != (e.level == k);
+                }
+            }
+            bound /= 2usize;
+        }
+        true
+    }
+}

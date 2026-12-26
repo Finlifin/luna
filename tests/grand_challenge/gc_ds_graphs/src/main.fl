@@ -1,4 +1,5 @@
 pub use ds_01.{Affine, DynamicTreeErr, LinkCut, Node}
+pub use ds_03.{EdgeRef, Hdlt, Promotion}
 pub use ds_04.{EulerForest, ForestEdge, Tour, TourErr, visit_vertex}
 pub use ds_06.{Cut, CutTree, Partition, crossing}
 pub use ds_08.{CfgArc, CfgErr, DjKind, Dominated, Dominators, Vertex}
@@ -8,6 +9,8 @@ use gc_harness.{Digest256, expected_digest, report_word}
 pub fn main() -> i32 {
     const PATHS: Digest256 = expected_digest([ds_01.EXPECTED]);
     report_word("DS-01", PATHS, ds_01.run());
+    const HDLT: Digest256 = expected_digest([ds_03.EXPECTED]);
+    report_word("DS-03", HDLT, ds_03.run());
     const TOURS: Digest256 = expected_digest([ds_04.EXPECTED]);
     report_word("DS-04", TOURS, ds_04.run());
     const CUTS: Digest256 = expected_digest([ds_06.EXPECTED]);
