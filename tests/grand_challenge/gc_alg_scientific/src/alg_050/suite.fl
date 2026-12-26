@@ -1,0 +1,190 @@
+use alg_047.{ComptimeDualOps, Dual, DualOps}
+use alg_050.{BoxConstraints, Lbfgsb, Objective, OptimizeErr}
+use builtin.math;
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+-- The sum of squares is zero only if every component equals one.
+pure comptime fn reference() -> u64 {
+    let x = Dual<f64> { value: 1.0f64, tangent: 1.0f64 }
+    let squared = x.times(x);
+    var word = squared.tangent.as(u64);
+    for i in 0..12 {
+        word = 10u64 * word + squared.value.as(u64);
+    }
+    word
+}
+
+pub const EXPECTED: u64 = reference();
+
+struct Rosenbrock {}
+
+impl Objective for Rosenbrock {
+    fn evaluate(*self, x: Slice<f64>, g: Slice<f64>) -> f64 {
+        var value = 0.0f64;
+        let one = Dual<f64> { value: 1.0f64, tangent: 0.0f64 }
+        for j in 0usize..x.len() {
+            var total = Dual<f64> { value: 0.0f64, tangent: 0.0f64 }
+            for i in 1usize..x.len() {
+                let a = Dual<f64> { value: x[i - 1usize].*, tangent: if j + 1usize == i { 1.0f64 } else { 0.0f64 } }
+                let b = Dual<f64> { value: x[i].*, tangent: if j == i { 1.0f64 } else { 0.0f64 } }
+                let u = b.plus(a.times(a).scale(-1.0f64));
+                let v = one.plus(a.scale(-1.0f64));
+                total = total.plus(u.times(u).scale(100.0f64)).plus(v.times(v));
+            }
+            value = total.value;
+            g[j].* = total.tangent;
+        }
+        value
+    }
+}
+
+struct Fixture {}
+
+fn evaluate() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let lo = Array<f64, 12>.from_repeat(-2.0f64);
+    let hi = Array<f64, 12>.from_repeat(2.0f64);
+    let x = Array<f64, 12>.from_repeat(0.0f64);
+    let f = Rosenbrock {}
+    let bounds = BoxConstraints { lower: lo.as_slice(), upper: hi.as_slice() }
+    let solver = Lbfgsb<.A = A, .allocator = alloc>.try_new(12usize, 5usize)!;
+    let result = solver.minimize(f.ref, bounds, x.as_slice(), 0.0000001f64, 500usize).unwrap();
+    assert(result.value < 0.00000000001f64 and result.active == 0usize and result.steps > 5usize);
+    assert(solver.verify_invariants() and solver.step_slot(4usize).unwrap().len() == 12usize);
+    let first = Dual<f64> { value: x[0usize].*, tangent: 1.0f64 }
+    var word = (first.times(first).tangent + 0.5f64).as(u64);
+    for i in 0usize..12usize {
+        assert(math.abs(1.0f64 - x[i].*) < 0.000001f64);
+        word = word * 10u64 + (x[i].* + 0.5f64).as(u64);
+    }
+    word
+}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(evaluate<A, allocator>())
+    }
+}
+
+struct Step {
+    a: u64,
+    b: u64,
+    cap: u64,
+    scale: u64,
+}
+
+impl Draw for Step {
+    fn draw() -> #Random !TestErr Self {
+        Self { a: Random()# % 10u64, b: Random()# % 10u64, cap: 1u64 + Random()# % 7u64, scale: 1u64 + Random()# % 5u64 }
+    }
+}
+
+impl Objective for Step {
+    fn evaluate(*self, x: Slice<f64>, g: Slice<f64>) -> f64 {
+        let a = x[0usize].* - self.a.*.as(f64);
+        let b = x[1usize].* - self.b.*.as(f64);
+        g[0usize].* = 2.0f64 * a * self.scale.*.as(f64);
+        g[1usize].* = 2.0f64 * b;
+        self.scale.*.as(f64) * a * a + b * b
+    }
+}
+
+struct Model {
+    valid: bool,
+}
+
+impl NaiveOracle<Step, u64> for Model {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, f: *Step) -> u64 {
+        let lo: Array<f64, 2> = [1, 1];
+        let hi: Array<f64, 2> = [f.cap.*.as(f64), 5];
+        let x: Array<f64, 2> = [8, -1];
+        let bounds = BoxConstraints { lower: lo.as_slice(), upper: hi.as_slice() }
+        let solver = Lbfgsb.new(2usize, 3usize);
+        let info = solver.minimize(f, bounds, x.as_slice(), 0.0000001f64, 100usize).unwrap();
+        self.valid.* = solver.verify_invariants() and info.projected_norm <= 0.0000001f64;
+        (x[0usize].* + 0.5f64).as(u64) * 10u64 + (x[1usize].* + 0.5f64).as(u64)
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct Grid {
+    valid: bool,
+}
+
+impl NaiveOracle<Step, u64> for Grid {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, f: *Step) -> u64 {
+        var best = u64.MAX;
+        var word = 0u64;
+        for a in 1u64..(f.cap.* + 1u64) {
+            for b in 1u64..6u64 {
+                let x = a.abs_diff(f.a.*);
+                let y = b.abs_diff(f.b.*);
+                let v = x * x * f.scale.* + y * y;
+                if v < best {
+                    best = v;
+                    word = 10u64 * a + b;
+                }
+            }
+        }
+        self.valid.* = word / 10u64 == f.a.*.min(f.cap.*).max(1u64) and word % 10u64 == f.b.*.min(5u64).max(1u64);
+        word
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+pub fn run() -> u64 {
+    let storage = scratch_bytes(32768usize);
+    assert(check_allocators(Fixture, storage.as_slice()).unwrap() > 0usize);
+    assert(check_oracle(Model, Grid, Step, u64, .label = "ALG-050", .seed = 50u64).unwrap() matches null);
+    let value: u64 = Fixture.run();
+    assert(value == EXPECTED);
+    value
+}
+
+test compare_box_grid_and_rosenbrock {
+    assert(run() == 2111111111111u64);
+}
+
+test iteration_limit_and_invalid_bounds {
+    let lo: Array<f64, 2> = [0, 0];
+    let hi: Array<f64, 2> = [4, 5];
+    let x: Array<f64, 2> = [1, 2];
+    let bounds = BoxConstraints { lower: lo.as_slice(), upper: hi.as_slice() }
+    let f = Step { a: 3u64, b: 3u64, cap: 4u64, scale: 1u64 }
+    let s = Lbfgsb.new(2usize, 2usize);
+    assert(s.minimize(f.ref, bounds, x.as_slice(), 0.0f64, 0usize) matches error OptimizeErr.IterationLimit);
+    assert(s.step_slot(0usize) matches null);
+    lo[1usize].* = 6.0f64;
+    assert(s.minimize(f.ref, bounds, x.as_slice(), 0.0f64, 8usize) matches error OptimizeErr.Layout);
+    assert(x[1usize].* == 2.0f64);
+}
+
+test bracketed_wolfe_and_boundary {
+    let lo: Array<f64, 2> = [0, 0];
+    let hi: Array<f64, 2> = [10, 5];
+    let x: Array<f64, 2> = [0, 3];
+    let d: Array<f64, 2> = [10, 0];
+    let trial: Array<f64, 2> = [0, 0];
+    let grad: Array<f64, 2> = [0, 0];
+    let bounds = BoxConstraints { lower: lo.as_slice(), upper: hi.as_slice() }
+    let f = Step { a: 3u64, b: 3u64, cap: 4u64, scale: 2u64 }
+    let value = alg_050.line.search(f.ref, bounds, x.as_slice(), 18.0f64, -120.0f64, d.as_slice(), trial.as_slice(), grad.as_slice()).unwrap();
+    assert(value <= 18.0f64 - 0.0012f64 * trial[0usize].*);
+    assert(math.abs(grad[0usize].* * 10.0f64) <= 108.0f64);
+    hi[0usize].* = 0.1f64;
+    let limited = alg_050.line.search(f.ref, bounds, x.as_slice(), 18.0f64, -120.0f64, d.as_slice(), trial.as_slice(), grad.as_slice()).unwrap();
+    assert(limited < 18.0f64 and trial[0usize].* == hi[0usize].* and grad[0usize].* < 0.0f64);
+}

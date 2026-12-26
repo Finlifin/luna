@@ -1,6 +1,7 @@
 pub use alg_045.{Budget, Csr, Krylov, KrylovErr, KrylovMethod, krylov_budget, on_iteration_residual}
 pub use alg_047.{ComptimeDualOps, Crossing, Dual, DualOps, Dynamics, Integrator, Interval, OdeErr, Scheme, Trajectory, on_trajectory_point}
 pub use alg_048.{LinearProgram, Simplex, SimplexErr, Verdict}
+pub use alg_050.{BoxConstraints, Lbfgsb, Minimum, Objective, OptimizeErr}
 use gc_harness.{Digest256, expected_digest, report_word}
 
 pub fn main() -> i32 {
@@ -10,5 +11,7 @@ pub fn main() -> i32 {
     report_word("ALG-047", ODE, alg_047.run());
     const LP: Digest256 = expected_digest([alg_048.EXPECTED]);
     report_word("ALG-048", LP, alg_048.run());
+    const BOX: Digest256 = expected_digest([alg_050.EXPECTED]);
+    report_word("ALG-050", BOX, alg_050.run());
     0i32
 }

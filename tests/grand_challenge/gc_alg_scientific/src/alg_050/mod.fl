@@ -1,0 +1,343 @@
+pub use suite.{EXPECTED, run}
+use builtin.math;
+use line.search;
+use std.prelude.*;
+
+pub enum OptimizeErr {
+    Layout,
+    NonFinite,
+    LineSearch,
+    IterationLimit,
+}
+
+derive Clone, Copy, Eq, Debug for OptimizeErr;
+
+pub trait Objective {
+    fn evaluate(*self, x: Slice<f64>, gradient: Slice<f64>) -> f64;
+}
+
+pub struct BoxConstraints {
+    pub lower: Slice<f64>,
+    pub upper: Slice<f64>,
+}
+
+derive Clone, Copy for BoxConstraints;
+
+pub struct Minimum {
+    pub value: f64,
+    pub projected_norm: f64,
+    pub steps: usize,
+    pub active: usize,
+}
+
+fn finite(x: f64) -> bool = x - x == 0.0f64;
+
+fn dot(x: Slice<f64>, y: Slice<f64>) -> f64 {
+    var s = 0.0f64;
+    for i in 0usize..x.len() {
+        s += x[i].* * y[i].*;
+    }
+    s
+}
+
+fn axpy(x: Slice<f64>, alpha: f64, y: Slice<f64>) {
+    for i in 0usize..x.len() {
+        x[i].* += alpha * y[i].*;
+    }
+}
+
+fn block(w: Slice<f64>, i: usize, n: usize) -> &w Slice<f64> = w.slice(i * n, (i + 1usize) * n).unwrap();
+
+impl BoxConstraints {
+    fn clip(self, i: usize, v: f64) -> f64 = v.clamp(self.lower[i].*, self.upper[i].*);
+
+    fn fixed(self, x: Slice<f64>, i: usize) -> bool = x[i].* == self.lower[i].* or x[i].* == self.upper[i].*;
+
+    fn limit(self, x: Slice<f64>, d: Slice<f64>) -> f64 {
+        var cap = 1.0e300f64;
+        for i in 0usize..x.len() {
+            continue while d[i].* == 0.0f64;
+            let edge = if d[i].* < 0.0f64 { self.lower[i].* } else { self.upper[i].* }
+            cap = cap.min((edge - x[i].*) / d[i].*);
+        }
+        cap
+    }
+}
+
+struct Memory {
+    s: Slice<f64>,
+    y: Slice<f64>,
+    bs: Slice<f64>,
+    alpha: Slice<f64>,
+    n: usize,
+    count: usize,
+    cursor: usize,
+    theta: f64,
+}
+
+impl Memory {
+    fn index(*self, i: usize) -> usize = (self.cursor.* + self.alpha.len() - self.count.* + i) % self.alpha.len();
+
+    -- Apply the first k symmetric rank-two updates to theta I.
+    fn multiply(*self, z: Slice<f64>, v: Slice<f64>, k: usize) {
+        for i in 0usize..self.n.* {
+            z[i].* = self.theta.* * v[i].*;
+        }
+        for j in 0usize..k {
+            let p = self.index(j);
+            let s = block(self.s.*, p, self.n.*);
+            let y = block(self.y.*, p, self.n.*);
+            let b = block(self.bs.*, p, self.n.*);
+            axpy(z, dot(y, v) / dot(s, y), y);
+            axpy(z, -dot(b, v) / dot(s, b), b);
+        }
+    }
+
+    -- Two-loop recursion on the same chronological ring.
+    fn inverse(*self, z: Slice<f64>, v: Slice<f64>) {
+        for i in 0usize..self.n.* {
+            z[i].* = v[i].*;
+        }
+        var k = self.count.*;
+        while k > 0usize {
+            k -= 1usize;
+            let p = self.index(k);
+            let s = block(self.s.*, p, self.n.*);
+            let y = block(self.y.*, p, self.n.*);
+            let a = dot(s, z) / dot(s, y);
+            self.alpha[k].* = a;
+            axpy(z, -a, y);
+        }
+        for i in 0usize..self.n.* {
+            z[i].* /= self.theta.*;
+        }
+        for j in 0usize..self.count.* {
+            let p = self.index(j);
+            let s = block(self.s.*, p, self.n.*);
+            let y = block(self.y.*, p, self.n.*);
+            axpy(z, self.alpha[j].* - dot(y, z) / dot(s, y), s);
+        }
+    }
+
+    fn remember(*self, s: Slice<f64>, y: Slice<f64>) {
+        let sy = dot(s, y);
+        let yy = dot(y, y);
+        return while sy <= 0.000000000001f64 * math.sqrt(yy * dot(s, s)) or not finite(yy / sy);
+        let p = self.cursor.*;
+        for j in 0usize..self.n.* {
+            self.s[p * self.n.* + j].* = s[j].*;
+            self.y[p * self.n.* + j].* = y[j].*;
+        }
+        self.count.* = (self.count.* + 1usize).min(self.alpha.len());
+        self.cursor.* = (p + 1usize) % self.alpha.len();
+        self.theta.* = yy / sy;
+        for j in 0usize..self.count.* {
+            let slot = self.index(j);
+            self.multiply(block(self.bs.*, slot, self.n.*), block(self.s.*, slot, self.n.*), j);
+        }
+    }
+}
+
+-- Follow P(x - t g) through its breakpoints until the one-sided
+-- derivative changes sign. All equal breakpoints are fixed together.
+fn cauchy(mem: *Memory, bounds: BoxConstraints, x: Slice<f64>, g: Slice<f64>, z: Slice<f64>, tmp: Slice<f64>) {
+    let n = x.len();
+    let d = block(tmp, 0usize, n);
+    let bd = block(tmp, 1usize, n);
+    let delta = block(tmp, 2usize, n);
+    let stops = block(tmp, 3usize, n);
+    for j in 0usize..n {
+        z[j].* = x[j].*;
+        delta[j].* = 0.0f64;
+        let v = -g[j].*;
+        let edge = if v < 0.0f64 { bounds.lower[j].* } else { bounds.upper[j].* }
+        let t = if v == 0.0f64 { 0.0f64 } else { (edge - x[j].*) / v }
+        stops[j].* = t;
+        d[j].* = if t <= 0.0f64 { 0.0f64 } else { v }
+    }
+    var time = 0.0f64;
+    for k in 0usize..n {
+        var stop = 1.0e300f64;
+        for i in 0usize..n {
+            if d[i].* != 0.0f64 {
+                stop = stop.min(stops[i].*);
+            }
+        }
+        mem.multiply(bd, d, mem.count.*);
+        let slope = dot(g, d) + dot(bd, delta);
+        return while slope >= 0.0f64;
+        let step = -slope / dot(bd, d);
+        let done = step < stop - time;
+        time = if done { time + step } else { stop }
+        for i in 0usize..n {
+            continue while d[i].* == 0.0f64;
+            if stops[i].* <= time {
+                z[i].* = if d[i].* < 0.0f64 { bounds.lower[i].* } else { bounds.upper[i].* }
+                d[i].* = 0.0f64;
+            } else {
+                z[i].* = bounds.clip(i, x[i].* + time * d[i].*);
+            }
+            delta[i].* = z[i].* - x[i].*;
+        }
+        return while done;
+    }
+}
+
+-- Solve the free-variable model by projected conjugate gradients,
+-- preconditioned with the restricted two-loop inverse. The departure
+-- from a scaled identity has rank at most 2m.
+fn refine(mem: *Memory, bounds: BoxConstraints, x: Slice<f64>, g: Slice<f64>, z: Slice<f64>, tmp: Slice<f64>) {
+    let n = x.len();
+    let r = block(tmp, 0usize, n);
+    let p = block(tmp, 1usize, n);
+    let q = block(tmp, 2usize, n);
+    let u = block(tmp, 3usize, n);
+    let step = block(tmp, 4usize, n);
+    for i in 0usize..n {
+        u[i].* = z[i].* - x[i].*;
+        step[i].* = 0.0f64;
+    }
+    mem.multiply(r, u, mem.count.*);
+    for i in 0usize..n {
+        r[i].* = if bounds.fixed(z, i) { 0.0f64 } else { -g[i].* - r[i].* }
+    }
+    let threshold = dot(r, r) * 1.0e-24f64;
+    var prev = 1.0f64;
+    for k in 0usize..(2usize * mem.count.* + 1usize).min(n) {
+        break while dot(r, r) <= threshold;
+        mem.inverse(u, r);
+        let rho = dot(r, u);
+        break while rho <= 0.0f64;
+        for i in 0usize..n {
+            p[i].* = when {
+                bounds.fixed(z, i) => 0.0f64,
+                k == 0usize => u[i].*,
+                else => u[i].* + rho / prev * p[i].*,
+            }
+        }
+        mem.multiply(q, p, mem.count.*);
+        let a = rho / dot(p, q);
+        axpy(step, a, p);
+        for i in 0usize..n {
+            if not bounds.fixed(z, i) {
+                r[i].* -= a * q[i].*;
+            }
+        }
+        prev = rho;
+    }
+    let cap = bounds.limit(z, step).min(1.0f64);
+    for i in 0usize..n {
+        z[i].* = bounds.clip(i, z[i].* + cap * step[i].*);
+    }
+}
+
+pub struct Lbfgsb
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private work: Vec<f64, .A = A, .allocator = allocator>,
+    private n: usize,
+    private history: usize,
+    private stored: usize,
+}
+
+impl Lbfgsb<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn new(n: usize, m: usize) -> !DecideAllocErr(alloc) Self {
+        deliver_alloc<alloc>(Self.try_new(n, m))
+    }
+
+    pub fn try_new(n: usize, m: usize) -> !AllocErr Self {
+        return error AllocErr.InvalidLayout while n == 0usize or m == 0usize or n > 0x0FFF_FFFFusize or m > 0x0FFF_FFFFusize;
+        let size = (3usize * m + 9usize) * n + m;
+        let w = Vec<f64, .A = A, .allocator = alloc>.try_with_capacity(size)!;
+        for i in 0usize..size {
+            w.try_push(0.0f64)!;
+        }
+        Self { work: w, n: n, history: m, stored: 0usize }
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        self.stored.* <= self.history.* and self.work.len() == (3usize * self.history.* + 9usize) * self.n.* + self.history.*
+    }
+
+    pub spec fn history_view(*self) -> MemoryView = self.work.sub_view(0usize, self.history.* * self.n.*);
+
+    pub fn step_slot(*self, index: usize) -> &self.history_view() ?Slice<f64>
+    where
+        outcomes read(self) and system(),
+    {
+        return null while index >= self.stored.*;
+        let n = self.n.*;
+        let w = self.work.as_slice();
+        w.slice(index * n, (index + 1usize) * n)
+    }
+
+    pub fn minimize(*self, f: *F, bounds: BoxConstraints, x: Slice<f64>, tol: f64, limit: usize) -> !OptimizeErr Minimum where F :- Objective {
+        let n = self.n.*;
+        let m = self.history.*;
+        return error OptimizeErr.Layout while x.len() != n
+            or bounds.lower.len() != n
+            or bounds.upper.len() != n
+            or not self.verify_invariants()
+            or not finite(tol)
+            or tol < 0.0f64;
+        for i in 0usize..n {
+            return error OptimizeErr.Layout while bounds.lower[i].* > bounds.upper[i].*
+                or not finite(bounds.upper[i].* - bounds.lower[i].*)
+                or not finite(x[i].*);
+        }
+        for i in 0usize..n {
+            x[i].* = bounds.clip(i, x[i].*);
+        }
+        self.stored.* = 0usize;
+        let w = self.work.as_slice();
+        let s = block(w, 0usize, n * m);
+        let y = block(w, 1usize, n * m);
+        let bs = block(w, 2usize, n * m);
+        let work = w.subslice_from(3usize * n * m).unwrap();
+        let alpha = work.subslice_from(9usize * n).unwrap();
+        let mem = Memory { s: s, y: y, bs: bs, alpha: alpha, n: n, count: 0usize, cursor: 0usize, theta: 1.0f64 }
+        let g = block(work, 0usize, n);
+        let d = block(work, 1usize, n);
+        let trial = block(work, 2usize, n);
+        let grad = block(work, 3usize, n);
+        let tmp = work.subslice_from(4usize * n).unwrap();
+        var cost = f.evaluate(x, g);
+        var steps = 0usize;
+        while true {
+            var norm = 0.0f64;
+            var active = 0usize;
+            return error OptimizeErr.NonFinite while not finite(cost);
+            for i in 0usize..n {
+                return error OptimizeErr.NonFinite while not finite(g[i].*);
+                norm = norm.max(math.abs(x[i].* - bounds.clip(i, x[i].* - g[i].*)));
+                if bounds.fixed(x, i) {
+                    active += 1usize;
+                }
+            }
+            if norm <= tol {
+                self.stored.* = mem.count;
+                return Minimum { value: cost, projected_norm: norm, steps: steps, active: active }
+            }
+            return error OptimizeErr.IterationLimit while steps >= limit;
+            cauchy(mem.ref, bounds, x, g, d, tmp);
+            refine(mem.ref, bounds, x, g, d, tmp);
+            for i in 0usize..n {
+                d[i].* -= x[i].*;
+            }
+            let slope = dot(d, g);
+            cost = search(f, bounds, x, cost, slope, d, trial, grad)!;
+            for i in 0usize..n {
+                d[i].* = trial[i].* - x[i].*;
+                x[i].* = trial[i].*;
+                let old = g[i].*;
+                g[i].* = grad[i].*;
+                grad[i].* -= old;
+            }
+            mem.remember(d, grad);
+            steps += 1usize;
+        }
+    }
+}

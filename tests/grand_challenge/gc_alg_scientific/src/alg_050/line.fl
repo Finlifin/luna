@@ -1,0 +1,139 @@
+use alg_050.{BoxConstraints, Objective, OptimizeErr, dot, finite}
+use builtin.math;
+use std.prelude.*;
+
+struct Point {
+    alpha: f64,
+    value: f64,
+    slope: f64,
+}
+
+derive Clone, Copy for Point;
+
+impl Point {
+    fn shifted(self, armijo: f64) -> Self {
+        Self { alpha: self.alpha, value: self.value - self.alpha * armijo, slope: self.slope - armijo }
+    }
+}
+
+fn midpoint(x: f64, y: f64) -> f64 = x + 0.5f64 * (y - x);
+fn opposite(x: f64, y: f64) -> bool = x < 0.0f64 != (y < 0.0f64);
+
+-- Minimum of the interpolating cubic at x and y. Use the scaled
+-- discriminant. If there is no finite minimum, use the safeguard.
+fn cubic(x: Point, y: Point, fallback: f64) -> f64 {
+    let h = y.alpha - x.alpha;
+    let theta = 3.0f64 * (x.value - y.value) / h + x.slope + y.slope;
+    let scale = math.abs(theta).max(math.abs(x.slope)).max(math.abs(y.slope));
+    return fallback while scale == 0.0f64 or not finite(scale);
+    let disc = theta / scale * (theta / scale) - x.slope / scale * (y.slope / scale);
+    return fallback while disc < 0.0f64;
+    let gamma = if h < 0.0f64 { -scale * math.sqrt(disc) } else { scale * math.sqrt(disc) }
+    let denom = 2.0f64 * gamma - x.slope + y.slope;
+    return fallback while denom == 0.0f64;
+    let candidate = x.alpha + h * (gamma - x.slope + theta) / denom;
+    if finite(candidate) { candidate } else { fallback }
+}
+
+struct Search {
+    best: Point,
+    other: Point,
+    bracket: bool,
+    width: f64,
+    prior: f64,
+}
+
+impl Search {
+    -- The first phase interpolates psi(a) = f(a) - a c1 f'(0).
+    -- Store unshifted endpoints across the transition to phase two.
+    fn next(*self, trial: Point, cap: f64, shift: f64) -> f64 {
+        let x = self.best.*.shifted(shift);
+        let y = self.other.*.shifted(shift);
+        let t = trial.shifted(shift);
+        let h = t.alpha - x.alpha;
+        let mid = midpoint(x.alpha, t.alpha);
+        let c = cubic(x, t, mid);
+        let secant = t.alpha + h * t.slope / (x.slope - t.slope);
+        var candidate = mid;
+        if t.value > x.value {
+            let q = x.alpha + h * x.slope / (2.0f64 * (x.slope - (t.value - x.value) / h));
+            candidate = if math.abs(c - x.alpha) < math.abs(q - x.alpha) { c } else { midpoint(c, q) }
+            self.other.* = trial;
+            self.bracket.* = true;
+        } else {
+            let flip = opposite(t.slope, x.slope);
+            if flip {
+                candidate = if math.abs(c - t.alpha) > math.abs(secant - t.alpha) { c } else { secant }
+                self.other.* = self.best.*;
+                self.bracket.* = true;
+            } else if math.abs(t.slope) < math.abs(x.slope) {
+                let far = if h > 0.0f64 { cap } else { 0.0f64 }
+                let extension = if (c - t.alpha) * h > 0.0f64 { c } else { far }
+                let nearer = math.abs(extension - t.alpha) < math.abs(secant - t.alpha);
+                candidate = if self.bracket.* == nearer { extension } else { secant }
+                if self.bracket.* {
+                    let fence = t.alpha + 0.66f64 * (y.alpha - t.alpha);
+                    candidate = if y.alpha > t.alpha { candidate.min(fence) } else { candidate.max(fence) }
+                }
+            } else if self.bracket.* {
+                candidate = cubic(t, y, midpoint(t.alpha, y.alpha));
+            } else {
+                candidate = t.alpha + 4.0f64 * h;
+            }
+            self.best.* = trial;
+        }
+        if not self.bracket.* {
+            let lo = (t.alpha + 0.1f64 * h).min(cap);
+            let hi = (t.alpha + 4.0f64 * h).min(cap);
+            return candidate.clamp(lo, hi);
+        }
+        let a = self.best.alpha.*;
+        let b = self.other.alpha.*;
+        let length = math.abs(b - a);
+        if length >= self.prior.* * 0.66f64 or not finite(candidate) or candidate <= a.min(b) or candidate >= a.max(b) {
+            candidate = midpoint(a, b);
+        }
+        self.prior.* = self.width.*;
+        self.width.* = length;
+        candidate
+    }
+}
+
+fn search(
+    f: *F,
+    bounds: BoxConstraints,
+    x: Slice<f64>,
+    value: f64,
+    slope: f64,
+    dir: Slice<f64>,
+    trial: Slice<f64>,
+    grad: Slice<f64>,
+) -> !OptimizeErr f64 where F :- Objective {
+    return error OptimizeErr.LineSearch while slope >= 0.0f64 or not finite(slope);
+    let feasible = bounds.limit(x, dir);
+    let cap = feasible.min(1000000.0f64);
+    let zero = Point { alpha: 0.0f64, value: value, slope: slope }
+    let s = Search { best: zero, other: zero, bracket: false, width: cap, prior: 2.0f64 * cap }
+    let armijo = 0.0001f64 * slope;
+    var alpha = cap.min(1.0f64);
+    var stage = true;
+    for pass in 0usize..64usize {
+        return error OptimizeErr.LineSearch while alpha <= 0.0f64 or not finite(alpha);
+        for i in 0usize..x.len() {
+            trial[i].* = bounds.clip(i, x[i].* + alpha * dir[i].*);
+        }
+        let cost = f.evaluate(trial, grad);
+        let d = dot(grad, dir);
+        return error OptimizeErr.NonFinite while not finite(cost) or not finite(d);
+        let adequate = cost <= value + armijo * alpha;
+        if adequate and (math.abs(d) <= -0.9f64 * slope or (alpha == feasible and d <= 0.0f64)) {
+            return cost;
+        }
+        if adequate and d >= 0.0f64 {
+            stage = false;
+        }
+        let shift = if stage and cost <= s.best.value and not adequate { armijo } else { 0.0f64 }
+        alpha = s.next(Point { alpha: alpha, value: cost, slope: d }, cap, shift);
+    }
+    error OptimizeErr.LineSearch
+}
