@@ -13,6 +13,7 @@
       5. `dev_dependencies` 仅作用于主包（`test`/`--example`），绝不传递；
       6. 确定性拓扑排序（同入度按字典序破平）并输出完整环路径诊断。
 -}
+use graph_inputs.GraphInputs;
 use decode.Decoder;
 use evaluate.evaluate;
 use graph.{Graph, Node}
@@ -161,6 +162,8 @@ pub pure fn is_builtin_impl_exempt_pkg(name: str) -> bool {
 pub fn parse_package_manifest(
     source: str,
     manifest_path: str,
+    .vfs: ?*vfs_kit.Vfs = null,
+    .inputs: ?*GraphInputs = null,
 ) -> !DecideAllocErr(allocator) !ManifestErr PackageManifest<.A = A, .allocator = allocator>
 where
     .A: Type = DefaultAllocator,
@@ -168,8 +171,8 @@ where
     quote .allocator: lift *A = DefaultAllocator.default,
 {
     var doc = evaluate(source, manifest_path)!;
-    let decoder = Decoder<A, allocator> { doc: doc.ref, root: parent(manifest_path) }
-    deliver_domain_alloc<allocator>(ManifestErr, decoder.package())
+    let decoder = Decoder<A, allocator> { doc: doc.ref, root: parent(manifest_path), inputs: inputs }
+    deliver_domain_alloc<allocator>(ManifestErr, decoder.package(.vfs = vfs))
 }
 
 pub fn parse_umbrella_manifest(
@@ -203,20 +206,24 @@ pub fn resolve_workspace_graph(
     .member: ?str = null,
     .workspace_all: bool = false,
     .cycle_path: ?*String = null,
+    .vfs: ?*vfs_kit.Vfs = null,
+    .inputs: ?*GraphInputs = null,
 ) -> !DecideAllocErr(allocator) !ManifestErr WorkspaceGraph<.A = A, .allocator = allocator>
 where
     .A: Type = DefaultAllocator,
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
     outcomes
-        modify(cycle_path)
+        modify(cycle_path, inputs)
             and alloc_effect(allocator)
-            and read(input_path, sysroot, member)
+            and read(input_path, sysroot, member, vfs)
             and kill(cycle_path_view(cycle_path))
             and io_effect(),
 {
     var graph = Graph.new();
     graph.manifest_only = manifest_only;
+    graph.vfs = vfs;
+    graph.inputs = inputs;
     return error ManifestErr.ParseFailed while manifest_only and (standalone or sysroot.is_some());
     if sysroot is path? do {
         graph.load_sysroot(path)!;

@@ -3,6 +3,7 @@
     keys and malformed unused optional fields are rejected during decoding,
     before any dependency lookup. Dependency paths may cross package roots.
 -}
+use graph_inputs.GraphInputs;
 use luna_base.{BuildMode, ExtraSlice}
 use manifest.{
     DepSpec,
@@ -92,6 +93,7 @@ fn mode(text: ?str) -> !ManifestErr ?BuildMode {
 struct Decoder where A :- Allocator, quote alloc: lift *A {
     doc: *Document,
     root: str,
+    inputs: ?*GraphInputs = null,
 }
 
 impl Decoder<A, alloc> where A :- Allocator, quote alloc: lift *A {
@@ -133,7 +135,7 @@ impl Decoder<A, alloc> where A :- Allocator, quote alloc: lift *A {
         for i in range.start_usize()..range.end_usize() {
             let item = self.doc.*.entries[i].*;
             let rel = self.doc.*.string(item.value)!;
-            check_relative(self.root.*, rel)!;
+            check_relative(self.root.*, rel, .inputs = self.inputs.*)!;
             let name = self.doc.*.text(item.key.unwrap());
             result
                 .try_push(
@@ -229,7 +231,7 @@ impl Decoder<A, alloc> where A :- Allocator, quote alloc: lift *A {
         }
     }
 
-    fn package(*self) -> ![AllocErr, ManifestErr] PackageManifest<.A = A, .allocator = alloc> {
+    fn package(*self, .vfs: ?*vfs_kit.Vfs = null) -> ![AllocErr, ManifestErr] PackageManifest<.A = A, .allocator = alloc> {
         let doc = self.doc.*;
         let obj = doc.root.*;
         return error ManifestErr.ParseFailed while not doc.is_package.*;
@@ -249,11 +251,11 @@ impl Decoder<A, alloc> where A :- Allocator, quote alloc: lift *A {
 
         let bin = doc.optional_string(obj, "bin")!;
         if bin is rel? do {
-            check_relative(self.root.*, rel)!;
+            check_relative(self.root.*, rel, .inputs = self.inputs.*)!;
         }
 
-        let entry = doc.optional_string(obj, "entry")!.unwrap_or(default_entry(self.root.*, bin));
-        check_relative(self.root.*, entry)!;
+        let entry = doc.optional_string(obj, "entry")!.unwrap_or(default_entry(self.root.*, bin, .vfs = vfs, .inputs = self.inputs.*));
+        check_relative(self.root.*, entry, .inputs = self.inputs.*)!;
         PackageManifest<.A = A, .allocator = alloc> {
             name: String<.A = A, .allocator = alloc>.try_from_str(name)!,
             namespace: Self.copy(doc.optional_string(obj, "namespace")!)!,
@@ -275,12 +277,12 @@ impl Decoder<A, alloc> where A :- Allocator, quote alloc: lift *A {
         }
     }
 
-    fn umbrella(*self) -> ![AllocErr, ManifestErr] UmbrellaManifest<.A = A, .allocator = alloc> {
+    fn umbrella(*self, .vfs: ?*vfs_kit.Vfs = null) -> ![AllocErr, ManifestErr] UmbrellaManifest<.A = A, .allocator = alloc> {
         let doc = self.doc.*;
         let obj = doc.root.*;
         if doc.is_package.* {
             return error ManifestErr.MissingMember while doc.field(obj, "members").is_none();
-            let _ = self.package()!;
+            let _ = self.package(.vfs = vfs)!;
         } else {
             self.validate(obj, Schema.umbrella)!;
         }

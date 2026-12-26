@@ -3,6 +3,7 @@
     Only the selected closure is frozen. Package IDs are assigned in a stable
     dependency-first order, with a closed sysroot prefix.
 -}
+use graph_inputs.GraphInputs;
 use luna_base.{PackageId, StringPool, SymId, str_as_bytes}
 use manifest.{
     DepSpec,
@@ -86,6 +87,8 @@ struct Graph {
     sysroot_count: usize,
     pending: Vec<usize>,
     disk: Vfs,
+    vfs: ?*Vfs = null,
+    inputs: ?*GraphInputs = null,
 }
 
 impl Graph {
@@ -101,6 +104,17 @@ impl Graph {
             pending: Vec<usize>.new(),
             disk: Vfs.new(),
         }
+    }
+
+    fn read_manifest(*self, path: str) -> !ManifestErr String {
+        let fs = self.vfs.*.unwrap_or(self.disk);
+        let text = fs.read_text(path)! {
+            _ => return error ManifestErr.IoFailed,
+        }
+        if self.inputs.* is track? do {
+            track.observe(path, .manifest(luna_base.Digest128.hash_str(text.as_str())));
+        }
+        text
     }
 
     fn intern(*self, text: str) -> !ManifestErr SymId {
@@ -139,11 +153,11 @@ impl Graph {
         let names = ["attrs", "verification", "builtin", "meta", "build", "std"];
         for i in 0usize..names.len() {
             let path = join_paths(dir, names[i].*);
-            let root = canonical(path.as_str())! {
+            let root = canonical(path.as_str(), .inputs = self.inputs.*)! {
                 _ => return error ManifestErr.MissingSysroot,
             }
             let entry = join_paths(root.as_str(), "lib.fl");
-            return error ManifestErr.MissingSysroot while not std.fs.path_exists(entry.as_str());
+            return error ManifestErr.MissingSysroot while not paths.path_present(self.vfs.*, entry.as_str(), self.inputs.*);
             var node =
                 Node
                     .new(
@@ -159,19 +173,19 @@ impl Graph {
     }
 
     fn load(*self, path: str) -> !ManifestErr usize {
-        let root = canonical(path)! {
+        let root = canonical(path, .vfs = self.vfs.*, .inputs = self.inputs.*)! {
             _ => return error ManifestErr.MissingMember,
         }
         let key = self.intern(root.as_str())!;
         if self.roots.get(key) is idx? do {
             return idx;
         }
-        check_relative(root.as_str(), "package.fl")!;
+        check_relative(root.as_str(), "package.fl", .inputs = self.inputs.*)!;
         let path_buf = join_paths(root.as_str(), "package.fl");
-        let source = self.disk.read_text(path_buf.as_str())! {
+        let source = self.read_manifest(path_buf.as_str())! {
             _ => return error ManifestErr.MissingMember,
         }
-        let pkg = parse_package_manifest(source.as_str(), path_buf.as_str())!;
+        let pkg = parse_package_manifest(source.as_str(), path_buf.as_str(), .vfs = self.vfs.*, .inputs = self.inputs.*)!;
         self.register_package(key, pkg)
     }
 

@@ -139,3 +139,17 @@ test overlay_enumeration_includes_whiteouts_without_reading_files {
     std.panic.assert(fs.clear_overlay("live"));
     std.panic.assert_eq(fs.overlay_len(), 1usize);
 }
+
+test overlay_directories_respect_boundaries_and_whiteouts {
+    var fs = Vfs.new(.backing = .memory);
+    let source = "/workspace/app/src/lib.fl";
+    std.panic.assert(not fs.path_exists(current()));
+    fs.set_text(source, "pub fn hello() {}").unwrap();
+    std.panic.assert(fs.path_exists(source));
+    std.panic.assert(fs.overlay_directory("/workspace/app/src"));
+    std.panic.assert(not fs.overlay_directory("/workspace/a"));
+    std.panic.assert(not fs.overlay_directory(source));
+    fs.hide(source).unwrap();
+    std.panic.assert(not fs.path_exists(source));
+    std.panic.assert(not fs.overlay_directory("/workspace/app/src"));
+}

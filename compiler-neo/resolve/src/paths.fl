@@ -3,7 +3,9 @@
     need not exist, but each existing ancestor must still resolve inside the
     root. Dependency paths, unlike entry paths, can name sibling packages.
 -}
+use graph_inputs.GraphInputs;
 use manifest.ManifestErr;
+use vfs_kit.Vfs;
 use std.path.{Path, PathBuf, join_paths}
 use std.prelude.*;
 
@@ -34,7 +36,24 @@ fn ends_with_dir_hint(raw: str) -> bool {
     raw == "." or raw == ".." or raw.ends_with("/") or raw.ends_with("/.") or raw.ends_with("/..")
 }
 
-fn canonical(path: str) -> !ManifestErr String {
+fn path_present(vfs: ?*Vfs, path: str, inputs: ?*GraphInputs) -> bool {
+    let result = if vfs is fs? do { fs.path_exists(path) } else { std.fs.path_exists(path) }
+    if inputs is track? do {
+        track.observe(path, .path_present(result));
+    }
+    result
+}
+
+fn virtual_directory(vfs: ?*Vfs, path: str) -> bool {
+    if vfs is fs? do {
+        return fs.overlay_directory(path);
+    }
+    false
+}
+
+-- Resolve every physical prefix, including symlinks, before accepting
+-- a suffix which exists only in the editor's namespace.
+fn canonical(path: str, .vfs: ?*Vfs = null, .inputs: ?*GraphInputs = null) -> !ManifestErr String {
     return error ManifestErr.InvalidPathEscape while path.contains("\0");
     return error ManifestErr.IoFailed while path.is_empty();
 
@@ -60,8 +79,15 @@ fn canonical(path: str) -> !ManifestErr String {
         resolved.push(part);
         let current = build_canonical(resolved.as_slice());
         let meta = std.fs.symlink_metadata(current.as_str())! {
+            err if err.kind() == std.io.IoErrKind.not_found and vfs.is_some() => {
+                if inputs is track? do { track.observe(current.as_str(), .absent); }
+                continue while virtual_directory(vfs, current.as_str());
+                continue while pending.is_empty() and not must_be_dir and path_present(vfs, current.as_str(), inputs);
+                return error ManifestErr.IoFailed;
+            },
             _ => return error ManifestErr.IoFailed,
         }
+        if inputs is track? do { track.metadata(current.as_str(), meta); }
         if meta.is_symlink() {
             symlinks += 1usize;
             return error ManifestErr.InvalidPathEscape while symlinks > 40usize;
@@ -85,8 +111,15 @@ fn canonical(path: str) -> !ManifestErr String {
 
     let final_path = build_canonical(resolved.as_slice());
     let final_meta = std.fs.symlink_metadata(final_path.as_str())! {
+        err if err.kind() == std.io.IoErrKind.not_found and vfs.is_some() => {
+            if inputs is track? do { track.observe(final_path.as_str(), .absent); }
+            return final_path while virtual_directory(vfs, final_path.as_str())
+                or (not must_be_dir and path_present(vfs, final_path.as_str(), inputs));
+            return error ManifestErr.IoFailed;
+        },
         _ => return error ManifestErr.IoFailed,
     }
+    if inputs is track? do { track.metadata(final_path.as_str(), final_meta); }
     return error ManifestErr.IoFailed while must_be_dir and not final_meta.is_dir();
     final_path
 }
@@ -103,7 +136,7 @@ fn contained(root: str, target: str) -> bool {
     target.starts_with(root) and target.byte(root.len().as(u64)) == 0x2Fu8
 }
 
-fn check_relative(root: str, rel: str) -> !ManifestErr void {
+fn check_relative(root: str, rel: str, .inputs: ?*GraphInputs = null) -> !ManifestErr void {
     return error ManifestErr.InvalidPathEscape while rel.trim().is_empty()
         or Path.new(rel).is_absolute()
         or rel.contains("\0");
@@ -114,9 +147,13 @@ fn check_relative(root: str, rel: str) -> !ManifestErr void {
         continue while part.is_empty() or part == ".";
         prefix.push(part);
         let meta = std.fs.symlink_metadata(prefix.as_str())! {
-            err if err.kind() == std.io.IoErrKind.not_found => continue,
+            err if err.kind() == std.io.IoErrKind.not_found => {
+                if inputs is track? do { track.observe(prefix.as_str(), .absent); }
+                continue;
+            },
             _ => return error ManifestErr.IoFailed,
         }
+        if inputs is track? do { track.metadata(prefix.as_str(), meta); }
         continue while not meta.is_symlink();
         if base_cache.is_empty() {
             base_cache = canonical(root)!;
@@ -128,12 +165,12 @@ fn check_relative(root: str, rel: str) -> !ManifestErr void {
     }
 }
 
-fn default_entry(root: str, bin: ?str) -> &bin str {
-    return "src/lib.fl" while std.fs.path_exists(join_paths(root, "src/lib.fl").as_str());
+fn default_entry(root: str, bin: ?str, .vfs: ?*Vfs = null, .inputs: ?*GraphInputs = null) -> &bin str {
+    return "src/lib.fl" while path_present(vfs, join_paths(root, "src/lib.fl").as_str(), inputs);
     if bin is path? do {
         return path;
     }
-    return "src/main.fl" while std.fs.path_exists(join_paths(root, "src/main.fl").as_str());
+    return "src/main.fl" while path_present(vfs, join_paths(root, "src/main.fl").as_str(), inputs);
     "src/lib.fl"
 }
 

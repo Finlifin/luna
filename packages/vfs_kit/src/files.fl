@@ -154,6 +154,26 @@ impl Vfs<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A 
         OverlayPath.present(item.path.as_str())
     }
 
+    -- Name resolution follows the same shadowing as read(), including
+    -- whiteouts. A directory can exist only in the editor until first save.
+    pub fn path_exists(*self, path: str) -> bool {
+        if self.overlay.find(path) is i? do {
+            return not self.overlay.files[i].hidden.*;
+        }
+        self.backing.* == .disk and std.fs.path_exists(path)
+    }
+
+    pub fn overlay_directory(*self, path: str) -> bool {
+        return false while path.is_empty() or self.overlay.find(path).is_some();
+        for i in 0usize..self.overlay.len() {
+            let file = self.overlay.files[i];
+            continue while file.hidden.*;
+            let relative? = std.path.Path.new(file.path.as_str()).strip_prefix(path) else { continue; }
+            return true while not relative.is_empty();
+        }
+        false
+    }
+
     spec fn overlay_effect(*self, allocator: *A) -> MemoryEffect {
         realloc_effect(self, self.overlay.buffer(), allocator)
     }

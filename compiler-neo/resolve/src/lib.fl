@@ -14,6 +14,7 @@ pub use ast_cache.{ParsedAstCache, SyntaxCache}
 pub use binding_names.BindingIndex;
 pub use construction.{MacroInput, MacroProvider, MacroRegistry}
 pub use expansion.ExpansionRecord;
+pub use graph_inputs.GraphInputs;
 pub use macros.{
     MacroBudget,
     MacroCallKind,
