@@ -1,0 +1,156 @@
+use builtin.math.{bit_and, bit_xor}
+use std.prelude.*;
+
+-- B = 2^51. The low limb may retain a final wrapped carry of up to
+-- 3 * 19. All other limbs stay below B. Thus 2p suffices before a
+-- subtraction, and the largest unreduced product fits in 109 bits.
+const MASK: u64 = 2251799813685247u64;
+
+pub struct Field {
+    private x0: u64,
+    private x1: u64,
+    private x2: u64,
+    private x3: u64,
+    private x4: u64,
+}
+
+derive Clone, Copy for Field;
+
+impl Field {
+    pub fn small(x: u32) -> Self = Self { x0: x.as(u64), x1: 0u64, x2: 0u64, x3: 0u64, x4: 0u64 }
+
+    pub fn decode(input: *Array<u8, 32>) -> Self {
+        let limbs = Array<u64, 5>.from_repeat(0u64);
+        for i in 0usize..255usize {
+            limbs[i / 51usize].* += input[i / 8usize].*'bitvec[i % 8usize].as(u64).wrapping_shl((i % 51usize).as(u32));
+        }
+        Self { x0: limbs[0usize].*, x1: limbs[1usize].*, x2: limbs[2usize].*, x3: limbs[3usize].*, x4: limbs[4usize].* }
+    }
+
+    fn canonical(self) -> Self {
+        -- Adding 19 crosses B^5 exactly when the input is at least p.
+        let t0 = self.x0 + 19u64;
+        let t1 = self.x1 + t0'bitvec[51..64].as(u64);
+        let t2 = self.x2 + t1'bitvec[51..64].as(u64);
+        let t3 = self.x3 + t2'bitvec[51..64].as(u64);
+        let t4 = self.x4 + t3'bitvec[51..64].as(u64);
+        let h0 = self.x0 + 19u64 * t4'bitvec[51..64].as(u64);
+        let h1 = self.x1 + h0'bitvec[51..64].as(u64);
+        let h2 = self.x2 + h1'bitvec[51..64].as(u64);
+        let h3 = self.x3 + h2'bitvec[51..64].as(u64);
+        let h4 = self.x4 + h3'bitvec[51..64].as(u64);
+        Self { x0: bit_and(h0, MASK), x1: bit_and(h1, MASK), x2: bit_and(h2, MASK), x3: bit_and(h3, MASK), x4: bit_and(h4, MASK) }
+    }
+
+    pub fn encode(self) -> Array<u8, 32> {
+        let v = self.canonical();
+        let limbs: Array<u64, 5> = [v.x0, v.x1, v.x2, v.x3, v.x4];
+        let output = Array<u8, 32>.from_repeat(0u8);
+        for i in 0usize..255usize {
+            output[i / 8usize].* += limbs[i / 51usize].*'bitvec[i % 51usize].as(u8).wrapping_shl((i % 8usize).as(u32));
+        }
+        output
+    }
+
+    pub fn verify_invariants(self) -> bool {
+        self.x0 <= MASK + 57u64 and self.x1 <= MASK and self.x2 <= MASK and self.x3 <= MASK and self.x4 <= MASK
+    }
+
+    fn fold(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> Self {
+        let h0 = a0;
+        let h1 = a1 + h0'bitvec[51..64].as(u64);
+        let h2 = a2 + h1'bitvec[51..64].as(u64);
+        let h3 = a3 + h2'bitvec[51..64].as(u64);
+        let h4 = a4 + h3'bitvec[51..64].as(u64);
+        Self {
+            x0: bit_and(h0, MASK) + 19u64 * h4'bitvec[51..64].as(u64),
+            x1: bit_and(h1, MASK),
+            x2: bit_and(h2, MASK),
+            x3: bit_and(h3, MASK),
+            x4: bit_and(h4, MASK),
+        }
+    }
+
+    pub fn add(self, b: Self) -> Self {
+        Self.fold(self.x0 + b.x0, self.x1 + b.x1, self.x2 + b.x2, self.x3 + b.x3, self.x4 + b.x4)
+    }
+
+    pub fn sub(self, b: Self) -> Self {
+        Self
+            .fold(
+                self.x0 + 4503599627370458u64 - b.x0,
+                self.x1 + 4503599627370494u64 - b.x1,
+                self.x2 + 4503599627370494u64 - b.x2,
+                self.x3 + 4503599627370494u64 - b.x3,
+                self.x4 + 4503599627370494u64 - b.x4,
+            )
+    }
+
+    pub fn mul(self, b: Self) -> Self {
+        let u0 = self.x0.as(u128);
+        let u1 = self.x1.as(u128);
+        let u2 = self.x2.as(u128);
+        let u3 = self.x3.as(u128);
+        let u4 = self.x4.as(u128);
+        let v0 = b.x0.as(u128);
+        let v1 = b.x1.as(u128);
+        let v2 = b.x2.as(u128);
+        let v3 = b.x3.as(u128);
+        let v4 = b.x4.as(u128);
+
+        -- Five independent sums, folding B^5 back to 19.
+        let p0 = u0 * v0 + 19u128 * (u1 * v4 + u2 * v3 + u3 * v2 + u4 * v1);
+        let p1 = u0 * v1 + u1 * v0 + 19u128 * (u2 * v4 + u3 * v3 + u4 * v2);
+        let p2 = u0 * v2 + u1 * v1 + u2 * v0 + 19u128 * (u3 * v4 + u4 * v3);
+        let p3 = u0 * v3 + u1 * v2 + u2 * v1 + u3 * v0 + 19u128 * (u4 * v4);
+        let p4 = u0 * v4 + u1 * v3 + u2 * v2 + u3 * v1 + u4 * v0;
+
+        -- Independent partial carries need their low limbs masked
+        -- before addition. A final pass absorbs the carries in order.
+        let v =
+            Self
+                .fold(
+                    p0'bitvec[0..51].as(u64) + 19u64 * p4'bitvec[51..115].as(u64),
+                    p1'bitvec[0..51].as(u64) + p0'bitvec[51..115].as(u64),
+                    p2'bitvec[0..51].as(u64) + p1'bitvec[51..115].as(u64),
+                    p3'bitvec[0..51].as(u64) + p2'bitvec[51..115].as(u64),
+                    p4'bitvec[0..51].as(u64) + p3'bitvec[51..115].as(u64),
+                );
+        Self.fold(v.x0, v.x1, v.x2, v.x3, v.x4)
+    }
+
+    pub fn square(self) -> Self = self.mul(self);
+
+    pub fn invert(self) -> Self {
+        -- Fermat exponent p - 2. Loop indices and the two omitted
+        -- multiplies are fixed independently of the input.
+        var acc = self;
+        var i = 254usize;
+        while i > 0usize {
+            i -= 1usize;
+            acc = acc.square();
+            if i != 2usize and i != 4usize {
+                acc = acc.mul(self);
+            }
+        }
+        acc
+    }
+
+    pub fn choose(self, b: Self, bit: u64) -> Self {
+        let mask = 0u64 -% bit;
+        Self {
+            x0: bit_xor(self.x0, bit_and(mask, bit_xor(self.x0, b.x0))),
+            x1: bit_xor(self.x1, bit_and(mask, bit_xor(self.x1, b.x1))),
+            x2: bit_xor(self.x2, bit_and(mask, bit_xor(self.x2, b.x2))),
+            x3: bit_xor(self.x3, bit_and(mask, bit_xor(self.x3, b.x3))),
+            x4: bit_xor(self.x4, bit_and(mask, bit_xor(self.x4, b.x4))),
+        }
+    }
+
+    pub fn cswap(a: *Self, b: *Self, bit: u64) -> void {
+        let lo = a.*.choose(b.*, bit);
+        let hi = b.*.choose(a.*, bit);
+        a.* = lo;
+        b.* = hi;
+    }
+}
