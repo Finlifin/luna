@@ -1,0 +1,225 @@
+use alg_039.IntegerMatrix;
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use num_big.{BigInt, NumericErr}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+pure comptime fn reference() -> u64 {
+    var factor = 1u64;
+    for d in 1..7 {
+        if 10 % d == 0 and 6 % d == 0 {
+            factor = d.as(u64);
+        }
+    }
+    let area = 6u64 * 10u64;
+    area * 10000u64 + factor * 100u64 + area / factor
+}
+
+pub const EXPECTED: u64 = reference();
+
+struct Fixture {}
+
+fn evaluate() -> ![AllocErr, NumericErr] u64 where A :- Allocator, quote alloc: lift *A {
+    let data = [0i64, 10i64, 6i64, 0i64];
+    let a = IntegerMatrix<.A = A, .allocator = alloc>.try_from_i64(2usize, 2usize, data.as_slice())!;
+    let d = a.try_determinant()!;
+    assert(d.is_negative());
+    let form = a.try_smith()!;
+    assert(form.rank == 2usize and form.try_verify(a.ref)!);
+    let row = form.reduced.row(0usize).unwrap();
+    let first = row[0usize].magnitude_word(0usize);
+    let second = form.reduced.get(1usize, 1usize).unwrap().magnitude_word(0usize);
+    d.magnitude_word(0usize).as(u64) * 10000u64 + first.as(u64) * 100u64 + second.as(u64)
+}
+
+fn measure() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    evaluate<A, alloc>()! {
+        NumericErr.DivisionByZero
+        or NumericErr.DomainError
+        or NumericErr.SingularMatrix
+        or NumericErr.DimensionMismatch
+        or NumericErr.Overflow
+        or NumericErr.NotInvertible
+        or NumericErr.ConvergenceFailed => unreachable(),
+    }
+}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(measure<A, allocator>())
+    }
+}
+
+struct Step {
+    values: Array<i64, 9>,
+}
+
+impl Draw for Step {
+    fn draw() -> #Random !TestErr Self {
+        let data = Array<i64, 9>.from_repeat(0i64);
+        for i in 0usize..9usize {
+            data[i].* = (Random()# % 13u64).as(i64) - 6i64;
+        }
+        if Random()# % 4u64 == 0u64 {
+            for i in 0usize..3usize {
+                data[6usize + i].* = data[i].* + data[3usize + i].*;
+            }
+        }
+        Self { values: data }
+    }
+}
+
+fn encode(det: i64, first: i64, second: i64, third: i64) -> u64 {
+    (((det + 2000i64) * 2000i64 + first) * 2000i64 + second).as(u64) * 2000u64 + third.as(u64)
+}
+
+fn small(x: *BigInt) -> i64 {
+    assert(x.bit_len() < 31usize);
+    let v = x.magnitude_word(0usize).as(i64);
+    if x.is_negative() { -v } else { v }
+}
+
+struct Subject {
+    valid: bool,
+}
+
+impl NaiveOracle<Step, u64> for Subject {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, s: *Step) -> u64 {
+        let a = IntegerMatrix.from_i64(3usize, 3usize, s.values.as_slice()).unwrap();
+        let det = a.determinant().unwrap();
+        let h = a.hermite().unwrap();
+        let normal = a.smith().unwrap();
+        self.valid.* = h.verify_invariants(a.ref).unwrap() and normal.verify_invariants(a.ref).unwrap() and h.rank == normal.rank;
+        let d = normal.reduced.ref;
+        encode(small(det.ref), small(d.at(0usize, 0usize)), small(d.at(1usize, 1usize)), small(d.at(2usize, 2usize)))
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+fn absolute(x: i64) -> i64 = if x < 0i64 { -x } else { x }
+
+fn gcd(a: i64, b: i64) -> i64 {
+    var x = absolute(a);
+    var y = absolute(b);
+    while y > 0i64 {
+        let r = x % y;
+        x = y;
+        y = r;
+    }
+    x
+}
+
+struct Minors {
+    valid: bool,
+}
+
+impl NaiveOracle<Step, u64> for Minors {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, s: *Step) -> u64 {
+        let a = s.values.as_slice();
+        var det = 0i64;
+        var one = 0i64;
+        var two = 0i64;
+        for i in 0usize..3usize {
+            let j = (i + 1usize) % 3usize;
+            let k = (i + 2usize) % 3usize;
+            det += a[i].* * (a[3usize + j].* * a[6usize + k].* - a[3usize + k].* * a[6usize + j].*);
+            for row in 0usize..3usize {
+                let u = 3usize * row;
+                let v = 3usize * ((row + 1usize) % 3usize);
+                one = gcd(one, a[u + i].*);
+                two = gcd(two, a[u + j].* * a[v + k].* - a[u + k].* * a[v + j].*);
+            }
+        }
+        self.valid.* = (one == 0i64 or two % one == 0i64) and (two == 0i64 or det % two == 0i64);
+        let second = if one == 0i64 { 0i64 } else { two / one }
+        let third = if two == 0i64 { 0i64 } else { absolute(det) / two }
+        encode(det, one, second, third)
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+pub fn run() -> u64 {
+    let storage = scratch_bytes(262144usize);
+    assert(check_allocators(Fixture, storage.as_slice()).unwrap() > 0usize);
+    assert(check_oracle(Subject, Minors, Step, u64, .label = "ALG-039", .seed = 39u64).unwrap() matches null);
+    let value: u64 = Fixture.run();
+    assert(value == EXPECTED);
+    value
+}
+
+test compare_smith_factors_with_minors {
+    assert(run() == 600230u64);
+}
+
+test rectangular_diophantine_solution_and_free_basis {
+    let entries = [2i64, 4i64, 6i64, 4i64, 10i64, 14i64];
+    let a = IntegerMatrix.from_i64(2usize, 3usize, entries.as_slice()).unwrap();
+    assert(a.determinant() matches error NumericErr.DimensionMismatch);
+    let rhs = [12i64, 28i64];
+    let b = IntegerMatrix.from_i64(2usize, 1usize, rhs.as_slice()).unwrap();
+    let normal = a.smith().unwrap();
+    assert(normal.rank == 2usize and normal.verify_invariants(a.ref).unwrap());
+    let sol = normal.solve(b.ref).unwrap().unwrap();
+    let image = a.multiply(sol.particular.ref).unwrap();
+    let zeros = a.multiply(sol.kernel.ref).unwrap();
+    assert(image.equals(b.ref) and zeros.cols() == 1usize);
+    assert(zeros.at(0usize, 0usize).is_zero() and zeros.at(1usize, 0usize).is_zero());
+    rhs[0usize].* = 11i64;
+    let odd = IntegerMatrix.from_i64(2usize, 1usize, rhs.as_slice()).unwrap();
+    assert(normal.solve(odd.ref).unwrap() matches null);
+    let h = a.hermite().unwrap();
+    assert(h.verify_invariants(a.ref).unwrap());
+    assert(h.solve(b.ref) matches error NumericErr.DomainError);
+}
+
+test fraction_free_beyond_machine_width {
+    let ten = BigInt.from_u64(10u64).unwrap();
+    let power = ten.pow(40u32).unwrap();
+    let one = BigInt.one().unwrap();
+    let large = power.add(one.ref).unwrap();
+    let values = Vec<BigInt>.new();
+    for i in 0usize..9usize {
+        if i % 4usize == 0usize {
+            values.push(large.try_clone().unwrap());
+        } else {
+            values.push(BigInt.zero());
+        }
+    }
+    let m = IntegerMatrix.from_big(3usize, 3usize, values.as_slice()).unwrap();
+    let determinant = m.determinant().unwrap();
+    let exact = large.pow(3u32).unwrap();
+    assert(determinant.bit_len() > 384usize and determinant.equals(exact.ref));
+    let normal = m.smith().unwrap();
+    assert(normal.verify_invariants(m.ref).unwrap() and normal.reduced.equals(m.ref));
+}
+
+test zero_rows_and_skipped_columns {
+    let entries = [0i64, 0i64, 0i64, 0i64, 0i64, -2i64];
+    let a = IntegerMatrix.from_i64(3usize, 2usize, entries.as_slice()).unwrap();
+    let h = a.hermite().unwrap();
+    assert(h.rank == 1usize and h.verify_invariants(a.ref).unwrap());
+    assert(small(h.reduced.at(0usize, 1usize)) == 2i64);
+    let d = a.smith().unwrap();
+    assert(d.rank == 1usize and d.verify_invariants(a.ref).unwrap());
+    assert(d.free_rank().unwrap() == 2usize and small(d.factor(0usize).unwrap()) == 2i64);
+    assert(h.free_rank() matches null);
+    let rhs = [1i64, 0i64, 2i64];
+    let b = IntegerMatrix.from_i64(3usize, 1usize, rhs.as_slice()).unwrap();
+    assert(d.solve(b.ref).unwrap() matches null);
+    let no_data = Vec<i64>.new();
+    let empty = IntegerMatrix.from_i64(0usize, 0usize, no_data.as_slice()).unwrap();
+    let one = empty.determinant().unwrap();
+    assert(small(one.ref) == 1i64);
+}
