@@ -84,7 +84,9 @@ pub trait JsonDecode {
         Returns `next_pos?` on success (having initialized `out.*`), or
         `null` WITHOUT modifying `out.*` to fall back to `decode_json_raw`.
     -}
-    fn try_decode_inline(p: *u8, e: *u8, out: *Self) -> &p ?*u8;
+    fn try_decode_inline(p: *u8, e: *u8, out: *Self) -> &p ?*u8
+    where
+        outcomes modify(p, e) and write(out) and connect(p, out) and heap_effect();
 
     -- A custom value decoder owns its representation. Only the blanket
     -- document adapter opts into batches supplied by a document deriver.
@@ -95,7 +97,10 @@ pub trait JsonDecode {
     -- Scalars do not consume depth. Composite decoders must propagate the
     -- caller's current depth even when speculating on the next field.
     ^inline_always
-    fn try_decode_at(p: *u8, e: *u8, out: *Self, depth: usize, max_depth: usize) -> &p ?*u8 {
+    fn try_decode_at(p: *u8, e: *u8, out: *Self, depth: usize, max_depth: usize) -> &p ?*u8
+    where
+        outcomes modify(p, e) and write(out) and connect(p, out) and heap_effect(),
+    {
         return null while depth >= max_depth;
         decode_leaf(p, e, out)
     }
@@ -122,6 +127,7 @@ fn decode_leaf(p: *u8, e: *u8, out: *T) -> &p ?*u8
 where
     T: Type,
     requires T :- JsonDecode,
+    outcomes modify(p, e) and write(out) and connect(p, out) and heap_effect(),
 {
     T.try_decode_inline(p, e, out)
 }
@@ -186,7 +192,10 @@ where
         Self.try_decode_at(p, e, out, 0usize, 64usize)
     }
 
-    fn try_decode_at(p: *u8, e: *u8, out: *Self, depth: usize, max_depth: usize) -> &p ?*u8 {
+    fn try_decode_at(p: *u8, e: *u8, out: *Self, depth: usize, max_depth: usize) -> &p ?*u8
+    where
+        outcomes modify(p, e) and write(out) and connect(p, out) and heap_effect(),
+    {
         return null while depth >= max_depth;
         inline if T :- CursorDeserialize<.json, JsonRawReader> {
             let rem_len = unsafe { e.byte_diff(p) }
@@ -727,7 +736,10 @@ where
     }
 
     ^inline_always
-    fn try_decode_at(p: *u8, e: *u8, out: *Self, depth: usize, max_depth: usize) -> &p ?*u8 {
+    fn try_decode_at(p: *u8, e: *u8, out: *Self, depth: usize, max_depth: usize) -> &p ?*u8
+    where
+        outcomes modify(p, e) and write(out) and connect(p, out) and heap_effect(),
+    {
         return null while depth >= max_depth;
         if unsafe { e.byte_diff(p) } >= 4usize and unsafe { p.read_padding(0, u32, .aligned = false) } == 0x6C6C756Eu32 {
             let none_val: ?T = null;

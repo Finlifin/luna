@@ -2106,7 +2106,10 @@ pub unsafe fn pow10_u64_at(idx: usize) -> u64 {
     Zero-sret 64-bit 8-digit SWAR fast paths for integers and binary floats.
 -}
 ^inline_always
-unsafe fn parse_uint_fast_inline_core(comptime is_u32: bool, pos: *u8, end: *u8, out: *u64) -> ?*u8 {
+unsafe fn parse_uint_fast_inline_core(comptime is_u32: bool, pos: *u8, end: *u8, out: *u64) -> ?*u8
+where
+    outcomes read(pos, end) and write(out) and system(),
+{
     const min_rem: usize = inline if is_u32 { 9usize } else { 19usize }
     return null while end.byte_diff(pos) < min_rem;
     let sub = swar_sub_zero8(pos.read_padding(0, u64, .aligned = false));
@@ -2134,12 +2137,18 @@ unsafe fn parse_uint_fast_inline_core(comptime is_u32: bool, pos: *u8, end: *u8,
 }
 
 ^inline_always
-pub unsafe fn parse_u64_fast_inline(pos: *u8, end: *u8, out: *u64) -> &pos ?*u8 {
+pub unsafe fn parse_u64_fast_inline(pos: *u8, end: *u8, out: *u64) -> &pos ?*u8
+where
+    outcomes read(pos, end) and write(out) and system(),
+{
     parse_uint_fast_inline_core(false, pos, end, out)
 }
 
 ^inline_always
-pub unsafe fn parse_u32_fast_inline(pos: *u8, end: *u8, out: *u32) -> &pos ?*u8 {
+pub unsafe fn parse_u32_fast_inline(pos: *u8, end: *u8, out: *u32) -> &pos ?*u8
+where
+    outcomes read(pos, end) and write(out) and system(),
+{
     var acc: u64 = 0u64;
     let p? = parse_uint_fast_inline_core(true, pos, end, acc.ref) else { return null; }
     out.* = acc'bitvec[0..32].as(u32);
@@ -2147,7 +2156,10 @@ pub unsafe fn parse_u32_fast_inline(pos: *u8, end: *u8, out: *u32) -> &pos ?*u8 
 }
 
 ^inline_always
-pub unsafe fn parse_i64_fast_inline(pos: *u8, end: *u8, out: *i64) -> &pos ?*u8 {
+pub unsafe fn parse_i64_fast_inline(pos: *u8, end: *u8, out: *i64) -> &pos ?*u8
+where
+    outcomes read(pos, end) and write(out) and system(),
+{
     return null while end.byte_diff(pos) < 10usize;
 
     -- Both loads are in bounds even with a sign and a delimiter.
@@ -2170,6 +2182,7 @@ pub unsafe fn parse_i64_fast_inline(pos: *u8, end: *u8, out: *i64) -> &pos ?*u8 
 unsafe fn parse_float_tail(comptime T: Type, p: *u8, end: *u8, neg: bool, sub: u64, dot_bits: u64, out: *T) -> ?*u8
 where
     requires T == f32 or T == f64,
+    outcomes read(p, end) and write(out) and system(),
 {
     let q0 = p.padding_add(8usize);
     return null while end.byte_diff(q0) < 13usize;
@@ -2190,13 +2203,13 @@ where
         }
         return null while end.byte_diff(next) == 0usize or not is_fast_num_delim(next.*);
         let value? = decimal_f32(mant, scale, neg) else { return null; }
-        out.* = value;
+        out.write_ptr(value);
         next
     } else {
         return null while not is_fast_num_delim(q.*);
         let bits = eisel_lemire_bits(mant, exp, neg);
         return null while bits == EISEL_LEMIRE_FAIL;
-        out.* = f64.from_bits(bits);
+        out.write_ptr(f64.from_bits(bits));
         q
     }
 }
@@ -2205,6 +2218,7 @@ where
 unsafe fn probe_float(comptime T: Type, pos: *u8, end: *u8, out: *T) -> &pos ?*u8
 where
     requires T == f32 or T == f64,
+    outcomes read(pos, end) and write(out) and system(),
 {
     return null while end.byte_diff(pos) < 10usize;
     let w = pos.read_padding(0, u64, .aligned = false);
@@ -2229,6 +2243,7 @@ where
 unsafe fn probe_magnitude(comptime T: Type, neg: bool, p: *u8, end: *u8, w: u64, out: *T) -> &p ?*u8
 where
     requires T == f32 or T == f64,
+    outcomes read(p, end) and write(out) and system(),
 {
     let sub = swar_sub_zero8(w);
     let non_dig = swar_non_digit_mask8(sub);
@@ -2253,16 +2268,19 @@ where
     let coefficient = mant'bitvec[0..32].as(i32);
     inline if T == f32 {
         let mag = coefficient.as(f32) / pow10_u64_at(places).as(u32).as(f32);
-        out.* = if neg { -mag } else { mag }
+        out.write_ptr(if neg { -mag } else { mag });
     } else {
         let mag = coefficient.as(f64) / pow10_f64_at(places);
-        out.* = if neg { -mag } else { mag }
+        out.write_ptr(if neg { -mag } else { mag });
     }
     end_p
 }
 
 ^inline_always
-pub unsafe fn parse_f64_fast_inline(pos: *u8, end: *u8, out: *f64) -> &pos ?*u8 {
+pub unsafe fn parse_f64_fast_inline(pos: *u8, end: *u8, out: *f64) -> &pos ?*u8
+where
+    outcomes read(pos, end) and write(out) and system(),
+{
     probe_float(f64, pos, end, out)
 }
 
