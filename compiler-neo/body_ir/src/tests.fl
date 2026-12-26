@@ -1338,6 +1338,104 @@ test access_packets_keep_the_operand_distinct_from_the_alignment_code {
     }
 }
 
+fn guarded_u8(b: *BodyIrBuilder, mutable: bool, with_call: bool, choice: bool) -> PatId {
+    let ty = TypeRef.pure_core(TermId.ty_u8);
+    let boolean = TypeRef.pure_core(TermId.ty_bool);
+    let local =
+        b
+            .push_local(
+                LocalMeta {
+                    name: SymId.empty,
+                    ty: ty,
+                    is_mutable: mutable,
+                    is_env_param: false,
+                    is_comptime: false,
+                    is_param: false,
+                },
+            )
+            .unwrap();
+    let wild = b.push_pattern(RawPatOp.wild, 0u64);
+    let inner = if choice {
+        let alternatives = [wild, wild];
+        b.or_pattern(alternatives.as_slice()).unwrap()
+    } else {
+        wild
+    }
+    let binding = b.bind_pattern(local, inner, .observe = not mutable).unwrap();
+    let read = b.local_read(local).unwrap();
+    let max = b.push_expr(RawOp.lit_u64, 255u64, ty);
+    let full = b.push_expr(RawOp.int_le, pack2(read.raw_u32(), max.raw_u32()), boolean);
+    let check = if with_call {
+        let slot = b.push_witness(implementation()).unwrap();
+        let call = b.call_witness(slot, [read].as_slice(), boolean).unwrap();
+        b.push_expr(RawOp.and_op, pack2(full.raw_u32(), call.raw_u32()), boolean)
+    } else {
+        full
+    }
+    b.push_pattern(RawPatOp.guard, pack2(binding.raw_u32(), check.raw_u32()))
+}
+
+fn check_guard(b: *BodyIrBuilder, pat: PatId, domains: Slice<VariantDomain>, runtime: bool) {
+    let val = b.push_expr(RawOp.lit_i64, 1u64, num());
+    let wild = b.push_pattern(RawPatOp.wild, 0u64);
+    let rows = [MatchArm { pattern: pat, body: val }, MatchArm { pattern: wild, body: val }];
+    let ty = TypeRef.pure_core(TermId.ty_u8);
+    let plan_id = b.compile_match(ty, rows.as_slice(), .domains = domains).unwrap();
+    let plan = b.body.plan_of(plan_id).unwrap();
+    std.panic.assert(plan.is_exhaustive and b.body.validate_plan(plan));
+    var has_guard = false;
+    for i in plan.nodes.start_usize()..plan.nodes.end_usize() {
+        has_guard = has_guard or b.body.decisions.get(i).unwrap().kind == DecisionKind.guard;
+    }
+    std.panic.assert_eq(has_guard, runtime);
+    std.panic.assert_eq(b.body.arms.get(plan.arms.end_usize() - 1usize).unwrap().reachable, runtime);
+}
+
+test integer_guards_require_direct_immutable_bindings_and_pure_operands {
+    var b = BodyIrBuilder.new(owner());
+    let empty = Slice<VariantDomain>.empty();
+    for
+        (
+            mutable,
+            call,
+            choice,
+        ) in [(false, false, false), (true, false, false), (false, true, false), (false, false, true)]
+    {
+        let guarded = guarded_u8(b.ref, mutable, call, choice);
+        check_guard(b.ref, guarded, empty, mutable or call or choice);
+    }
+}
+
+test then_call_is_retained_before_a_contradictory_guard {
+    let ty = TypeRef.pure_core(TermId.ty_u8);
+    var b = BodyIrBuilder.new(owner());
+    let zero = b.push_expr(RawOp.lit_u64, 0u64, ty);
+    let impossible = make_int_range_pat(b.ref, ty, null, zero, false);
+    let slot = b.push_witness(implementation()).unwrap();
+    let call = b.call_witness(slot, Slice<ExprId>.empty(), ty).unwrap();
+    let wild = b.push_pattern(RawPatOp.wild, 0u64);
+    let step = b.then_pattern(wild, call, impossible).unwrap();
+    let rows = [MatchArm { pattern: step, body: zero }, MatchArm { pattern: wild, body: zero }];
+    let id = b.compile_match(ty, rows.as_slice()).unwrap();
+    let plan = b.body.plan_of(id).unwrap();
+    let root = b.body.decisions.get(plan.root_decision.as(usize)).unwrap();
+    std.panic.assert_eq(root.kind, DecisionKind.bind_and_jump);
+    std.panic.assert_eq(root.pattern, step);
+    std.panic.assert_eq(root.value, call.raw_u32().as(u64));
+    std.panic.assert(b.body.arms.get(plan.arms.end_usize() - 1usize).unwrap().reachable);
+}
+
+test integer_guards_respect_view_stability {
+    var b = BodyIrBuilder.new(owner());
+    let guarded = guarded_u8(b.ref, false, false, false);
+    let pat = b.variant_pattern(owner(), 0u32, [guarded].as_slice()).unwrap();
+    let slot = b.push_witness(implementation()).unwrap();
+    for stable in [true, false] {
+        let view = [VariantDomain { decl: owner(), tag_count: 1u32, witness: slot, stable: stable }];
+        check_guard(b.ref, pat, view.as_slice(), not stable);
+    }
+}
+
 fn make_int_range_pat(
     b: *BodyIrBuilder,
     ty: TypeRef,
@@ -1379,11 +1477,7 @@ fn make_int_range_pat(
     b.push_pattern(RawPatOp.guard, pack2(obs.raw_u32(), cond.raw_u32()))
 }
 
-fn make_bit_slice_pat(
-    b: *BodyIrBuilder,
-    bv_ty: TypeRef,
-    segs: Slice<Tuple<u32, u32, TermId>>,
-) -> PatId {
+fn make_bit_slice_pat(b: *BodyIrBuilder, bv_ty: TypeRef, segs: Slice<Tuple<u32, u32, TermId>>) -> PatId {
     let local =
         b
             .push_local(
@@ -1538,6 +1632,78 @@ test matrix_int_i8_signed_ranges_and_overlapping_unreachable {
     }
 }
 
+test signed_literal_magnitudes_preserve_guard_gaps {
+    var pool = SemanticPool.new();
+    for core in [TermId.ty_i8, TermId.ty_i32, TermId.ty_i64, TermId.ty_i128] {
+        let ty = TypeRef.pure_core(core);
+        let dom = IntDomain.from_term(core).unwrap();
+        var b = BodyIrBuilder.new(owner());
+        let negative = pool.alloc_term(luna_pool.RawTermTag.val_int, (-128i32)'bitvec.as(u32));
+        let p = b.push_pattern(RawPatOp.lit_term, negative.raw_u32().as(u64));
+        let minus_one = b.push_pattern(RawPatOp.lit_term, TermId.val_int_neg1.raw_u32().as(u64));
+        let large = b.push_pattern(RawPatOp.lit_inline, pack_sub(5u8, u32.MAX));
+        let ev = try_extract_domain_evidence(b.body.ref, pool.ref, core).unwrap();
+        let terms = ev.int_terms.as_slice();
+        std
+            .panic
+            .assert_eq(
+                domain_prove.extract_pat_int_key(b.body.ref, dom, p, terms),
+                dom.encode_signed(-128i128),
+            );
+        std
+            .panic
+            .assert_eq(
+                domain_prove.extract_pat_int_key(b.body.ref, dom, minus_one, terms),
+                dom.encode_signed(-1i128),
+            );
+        std
+            .panic
+            .assert_eq(
+                domain_prove.extract_pat_int_key(b.body.ref, dom, large, terms),
+                dom.encode_signed(4294967295i128),
+            );
+        continue while dom.bits <= 32u32;
+
+        let cut = b.push_expr(RawOp.lit_i64, 4294967295u64, ty);
+        let next = b.push_expr(RawOp.lit_i64, 4294967296u64, ty);
+        let below = make_int_range_pat(b.ref, ty, null, cut, false);
+        let above = make_int_range_pat(b.ref, ty, next, null, true);
+        let rows =
+            [
+                MatchArm { pattern: minus_one, body: cut },
+                MatchArm { pattern: below, body: next },
+                MatchArm { pattern: above, body: next },
+                MatchArm { pattern: large, body: cut },
+            ];
+        let partial =
+            b
+                .compile_match(
+                    ty,
+                    rows.as_slice().slice(0usize, 3usize).unwrap(),
+                    .domain_evidence = ev.as_evidence(),
+                )
+                .unwrap();
+        let gap = b.body.plan_of(partial).unwrap();
+        std.panic.assert(not gap.is_exhaustive and b.body.validate_plan(gap));
+        let full = b.compile_match(ty, rows.as_slice(), .domain_evidence = ev.as_evidence()).unwrap();
+        let plan = b.body.plan_of(full).unwrap();
+        std.panic.assert(plan.is_exhaustive and b.body.validate_plan(plan));
+        std.panic.assert(b.body.arms.get(plan.arms.start_usize() + 3usize).unwrap().reachable);
+    }
+}
+
+test integer_evidence_does_not_wrap_oversize_negative_magnitudes {
+    var pool = SemanticPool.new();
+    let limbs = [0x8000_0004u32, u32.MAX, u32.MAX, u32.MAX, u32.MAX];
+    let big = pool.intern(luna_pool.RawTermTag.val_int_big, 0u32, limbs.as_slice());
+    var b = BodyIrBuilder.new(owner());
+    let p = b.push_pattern(RawPatOp.lit_term, big.raw_u32().as(u64));
+    let ev = try_extract_domain_evidence(b.body.ref, pool.ref, TermId.ty_i128).unwrap();
+    let key =
+        domain_prove.extract_pat_int_key(b.body.ref, IntDomain.i128_domain(), p, ev.int_terms.as_slice());
+    std.panic.assert(key.is_none());
+}
+
 test matrix_int_u128_and_i128_interval_splitting {
     let u128_dom = IntDomain.u128_domain();
     let full_u = IntervalSet.try_full(u128_dom).unwrap();
@@ -1607,6 +1773,7 @@ test matrix_bitvec_exhaustive_and_unreachable_bit_patterns {
         next! => next.unwrap(),
         error _ => std.panic.panic("subtract c0 failed"),
     }
+
     -- 0b1001 is strictly covered by 0b1x0x -> must not intersect remaining!
     std.panic.assert(not rem.intersects_cube(c_dead));
     rem = rem.try_subtract_cube(c1, fuel.ref) match {
@@ -1638,12 +1805,15 @@ test matrix_bitvec_exhaustive_and_unreachable_bit_patterns {
     -- Arm 0: 0b1x0x (bit 3 == 1, bit 1 == 0)
     let s0 = [(3u32, 4u32, bit1), (1u32, 2u32, bit0)];
     let p0 = make_bit_slice_pat(b.ref, bv4_ty, s0.as_slice());
+
     -- Arm 1: 0b1001 (overlapping subset of 0b1x0x -> unreachable!)
     let s1 = [(0u32, 4u32, lit1001)];
     let p1 = make_bit_slice_pat(b.ref, bv4_ty, s1.as_slice());
+
     -- Arm 2: 0b1x1x (bit 3 == 1, bit 1 == 1)
     let s2 = [(3u32, 4u32, bit1), (1u32, 2u32, bit1)];
     let p2 = make_bit_slice_pat(b.ref, bv4_ty, s2.as_slice());
+
     -- Arm 3: 0b0xxx (bit 3 == 0)
     let s3 = [(3u32, 4u32, bit0)];
     let p3 = make_bit_slice_pat(b.ref, bv4_ty, s3.as_slice());
@@ -1656,7 +1826,8 @@ test matrix_bitvec_exhaustive_and_unreachable_bit_patterns {
             MatchArm { pattern: p2, body: e2 },
             MatchArm { pattern: p3, body: e3 },
         ];
-    let full_idx = b.compile_match(bv4_ty, full_arms.as_slice(), .domain_evidence = ev.as_evidence()).unwrap();
+    let full_idx =
+        b.compile_match(bv4_ty, full_arms.as_slice(), .domain_evidence = ev.as_evidence()).unwrap();
     let full_plan = b.body.plan_of(full_idx).unwrap();
     std.panic.assert(full_plan.is_exhaustive);
     std.panic.assert(b.body.validate_plan(full_plan));
@@ -1667,7 +1838,8 @@ test matrix_bitvec_exhaustive_and_unreachable_bit_patterns {
 
     -- Partial BitVec<4> (missing 0b0xxx) must NOT be exhaustive
     let part_arms = [MatchArm { pattern: p0, body: e0 }, MatchArm { pattern: p2, body: e2 }];
-    let part_idx = b.compile_match(bv4_ty, part_arms.as_slice(), .domain_evidence = ev.as_evidence()).unwrap();
+    let part_idx =
+        b.compile_match(bv4_ty, part_arms.as_slice(), .domain_evidence = ev.as_evidence()).unwrap();
     let part_plan = b.body.plan_of(part_idx).unwrap();
     std.panic.assert(not part_plan.is_exhaustive);
     std.panic.assert(b.body.validate_plan(part_plan));

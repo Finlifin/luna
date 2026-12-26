@@ -35,17 +35,17 @@ pub struct IntDomain {
 derive Clone, Copy, Eq, Debug for IntDomain;
 
 impl IntDomain {
-    pub pure fn u8_domain() -> Self = Self { bits: 8u32, signed: false };
-    pub pure fn u16_domain() -> Self = Self { bits: 16u32, signed: false };
-    pub pure fn u32_domain() -> Self = Self { bits: 32u32, signed: false };
-    pub pure fn u64_domain() -> Self = Self { bits: 64u32, signed: false };
-    pub pure fn u128_domain() -> Self = Self { bits: 128u32, signed: false };
-    pub pure fn i8_domain() -> Self = Self { bits: 8u32, signed: true };
-    pub pure fn i16_domain() -> Self = Self { bits: 16u32, signed: true };
-    pub pure fn i32_domain() -> Self = Self { bits: 32u32, signed: true };
-    pub pure fn i64_domain() -> Self = Self { bits: 64u32, signed: true };
-    pub pure fn i128_domain() -> Self = Self { bits: 128u32, signed: true };
-    pub pure fn char_domain() -> Self = Self { bits: 32u32, signed: false, is_char: true };
+    pub pure fn u8_domain() -> Self = Self { bits: 8u32, signed: false }
+    pub pure fn u16_domain() -> Self = Self { bits: 16u32, signed: false }
+    pub pure fn u32_domain() -> Self = Self { bits: 32u32, signed: false }
+    pub pure fn u64_domain() -> Self = Self { bits: 64u32, signed: false }
+    pub pure fn u128_domain() -> Self = Self { bits: 128u32, signed: false }
+    pub pure fn i8_domain() -> Self = Self { bits: 8u32, signed: true }
+    pub pure fn i16_domain() -> Self = Self { bits: 16u32, signed: true }
+    pub pure fn i32_domain() -> Self = Self { bits: 32u32, signed: true }
+    pub pure fn i64_domain() -> Self = Self { bits: 64u32, signed: true }
+    pub pure fn i128_domain() -> Self = Self { bits: 128u32, signed: true }
+    pub pure fn char_domain() -> Self = Self { bits: 32u32, signed: false, is_char: true }
 
     pub pure fn from_term(term: TermId) -> ?Self {
         term match {
@@ -90,11 +90,7 @@ impl IntDomain {
 
     pub pure fn min_key(self) -> u128 {
         if self.signed {
-            if self.bits == 128u32 {
-                0u128
-            } else {
-                SIGN_BIT_U128 - 1u128.wrapping_shl(self.bits - 1u32)
-            }
+            if self.bits == 128u32 { 0u128 } else { SIGN_BIT_U128 - 1u128.wrapping_shl(self.bits - 1u32) }
         } else {
             0u128
         }
@@ -117,8 +113,7 @@ impl IntDomain {
         }
     }
 
-    pub pure fn full_interval(self) -> IntInterval =
-        IntInterval { lo: self.min_key(), hi: self.max_key() };
+    pub pure fn full_interval(self) -> IntInterval = IntInterval { lo: self.min_key(), hi: self.max_key() }
 }
 
 pub pure fn bitvec_width_from_term(term: TermId) -> ?u32 {
@@ -145,7 +140,7 @@ impl IntInterval {
         Self { lo: lo, hi: hi }
     }
 
-    pub pure fn point(k: u128) -> Self = Self { lo: k, hi: k };
+    pub pure fn point(k: u128) -> Self = Self { lo: k, hi: k }
 
     pub pure fn intersect(self, other: Self) -> ?Self {
         let lo = if self.lo > other.lo { self.lo } else { other.lo }
@@ -180,7 +175,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    pub fn empty() -> Self = Self { ranges: Vec<IntInterval, .A = A, .allocator = alloc>.new() };
+    pub fn empty() -> Self = Self { ranges: Vec<IntInterval, .A = A, .allocator = alloc>.new() }
 
     pub fn try_single(iv: IntInterval) -> !AllocErr Self {
         var ranges = Vec<IntInterval, .A = A, .allocator = alloc>.try_with_capacity(1usize)!;
@@ -193,7 +188,7 @@ where
             var ranges = Vec<IntInterval, .A = A, .allocator = alloc>.try_with_capacity(2usize)!;
             ranges.try_push(IntInterval { lo: 0u128, hi: 0xD7FFu128 })!;
             ranges.try_push(IntInterval { lo: 0xE000u128, hi: 0x10_FFFFu128 })!;
-            return Self { ranges: ranges };
+            return Self { ranges: ranges }
         }
         Self.try_single(domain.full_interval())
     }
@@ -242,7 +237,8 @@ where
     where
         outcomes std.mem.realloc_effect(self, self.ranges.buffer(), alloc),
     {
-        var merged = Vec<IntInterval, .A = A, .allocator = alloc>.try_with_capacity(self.ranges.len() + 1usize)!;
+        var merged =
+            Vec<IntInterval, .A = A, .allocator = alloc>.try_with_capacity(self.ranges.len() + 1usize)!;
         var cur = iv;
         var placed = false;
         for i in 0usize..self.ranges.len() {
@@ -298,7 +294,8 @@ where
     }
 
     pub fn try_subtract_interval(*self, cut: IntInterval) -> !AllocErr Self {
-        var out = Vec<IntInterval, .A = A, .allocator = alloc>.try_with_capacity(self.ranges.len() + 1usize)!;
+        var out =
+            Vec<IntInterval, .A = A, .allocator = alloc>.try_with_capacity(self.ranges.len() + 1usize)!;
         for i in 0usize..self.ranges.len() {
             let cur = self.ranges.get(i).unwrap();
             if cur.hi < cut.lo or cur.lo > cut.hi {
@@ -340,7 +337,6 @@ where
 }
 
 -- ── BitVec<N> Ternary Bit-Cube Algebra (inline up to 256 bits) ──────────────
-
 pub struct BitCube {
     pub width: u32,
     pub mask: Array<u64, 4usize>,
@@ -527,7 +523,7 @@ where
     quote alloc: lift *A,
 {
     pub fn empty(width: u32) -> Self =
-        Self { width: width, cubes: Vec<BitCube, .A = A, .allocator = alloc>.new() };
+        Self { width: width, cubes: Vec<BitCube, .A = A, .allocator = alloc>.new() }
 
     pub fn try_full(width: u32) -> !AllocErr Self {
         var cubes = Vec<BitCube, .A = A, .allocator = alloc>.try_with_capacity(1usize)!;
@@ -574,10 +570,7 @@ where
         Self { width: self.width.*, cubes: out }
     }
 
-    fn try_push_coalesced(
-        out: *Vec<BitCube, .A = A, .allocator = alloc>,
-        cube: BitCube,
-    ) -> !AllocErr void {
+    fn try_push_coalesced(out: *Vec<BitCube, .A = A, .allocator = alloc>, cube: BitCube) -> !AllocErr void {
         var cur = cube;
         var i = 0usize;
         while i < out.len() {
@@ -650,7 +643,6 @@ where
 }
 
 -- ── Optional Term-Value Metadata for Wide Integers & `BitVec<N>` Literals ────
-
 pub struct BitTermValue {
     pub term: TermId,
     pub width: u32,
@@ -687,10 +679,10 @@ derive Clone, Copy, Eq, Debug for IntTermValue;
 
 impl IntTermValue {
     pub pure fn unsigned(term: TermId, value: u128) -> Self =
-        Self { term: term, signed: false, bits: value };
+        Self { term: term, signed: false, bits: value }
 
     pub pure fn signed_val(term: TermId, value: i128) -> Self =
-        Self { term: term, signed: true, bits: value'bitvec.as(u128) };
+        Self { term: term, signed: true, bits: value'bitvec.as(u128) }
 }
 
 pub struct DomainEvidence {
@@ -723,7 +715,7 @@ where
             bitvec_width: self.bitvec_width.*,
             bit_terms: self.bit_terms.as_slice(),
             int_terms: self.int_terms.as_slice(),
-        };
+        }
 }
 
 -- Decode `primitive_bitvec`, `val_bitvec`, `val_int`, and `val_int_big` terms
@@ -766,11 +758,9 @@ where
         try_record_pool_term(pool, term, bit_terms.ref, int_terms.ref)!;
     }
 
-    OwnedDomainEvidence<.A = BA, .allocator = balloc> {
-        bitvec_width: bv_width,
-        bit_terms: bit_terms,
-        int_terms: int_terms,
-    }
+    OwnedDomainEvidence<
+        .A = BA,
+        .allocator = balloc> { bitvec_width: bv_width, bit_terms: bit_terms, int_terms: int_terms }
 }
 
 fn try_record_pool_term(
@@ -825,6 +815,9 @@ where
                 mag = bit_or(mag, lw.as(u128).wrapping_shl((k * 32usize).as(u32)));
             }
             if neg {
+                -- An arbitrary-precision negative magnitude may exceed the
+                -- signed domain. Do not wrap it back to a positive witness.
+                return while mag > SIGN_BIT_U128;
                 let signed_v = 0i128.wrapping_sub(mag'bitvec.as(i128));
                 int_terms.try_push(IntTermValue.signed_val(term, signed_v))!;
             } else {
@@ -836,11 +829,12 @@ where
 }
 
 -- ── BodyIr Pattern & Expression Domain Extractors ───────────────────────────
-
 fn lookup_int_term(terms: Slice<IntTermValue>, term: TermId, domain: IntDomain) -> ?u128 {
     term match {
-        .val_int_0 => return if domain.signed { domain.encode_signed(0i128) } else { domain.encode_unsigned(0u128) },
-        .val_int_1 => return if domain.signed { domain.encode_signed(1i128) } else { domain.encode_unsigned(1u128) },
+        .val_int_0 =>
+            return if domain.signed { domain.encode_signed(0i128) } else { domain.encode_unsigned(0u128) },
+        .val_int_1 =>
+            return if domain.signed { domain.encode_signed(1i128) } else { domain.encode_unsigned(1u128) },
         .val_int_neg1 => return domain.encode_signed(-1i128),
         _ => {},
     }
@@ -918,11 +912,7 @@ where
     }
 }
 
-fn is_local_read(
-    body: *BodyIr<.A = A, .allocator = alloc>,
-    expr: ExprId,
-    local: u32,
-) -> bool
+fn is_local_read(body: *BodyIr<.A = A, .allocator = alloc>, expr: ExprId, local: u32) -> bool
 where
     A: Type,
     requires A :- Allocator,
@@ -934,14 +924,10 @@ where
     data'bitvec[0..32].as(u32) == local
 }
 
-fn interval_from_cmp(
-    domain: IntDomain,
-    op: RawOp,
-    local_on_left: bool,
-    c: u128,
-) -> ?IntInterval {
+fn interval_from_cmp(domain: IntDomain, op: RawOp, local_on_left: bool, c: u128) -> ?IntInterval {
     let min_k = domain.min_key();
     let max_k = domain.max_key();
+
     -- Normalize so local is on the left: `local <op'> c`.
     let norm = if local_on_left {
         op
@@ -988,35 +974,47 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    return null while depth > 32usize;
+    let meta? = body.locals.get(obs_local.as(usize)) else { return null; }
+    return null while meta.is_mutable or meta.is_param or meta.is_env_param;
+    var fuel = 1024usize;
+    guard_set(body, domain, obs_local, expr, int_terms, depth, fuel.ref)
+}
+
+fn guard_set(
+    body: *BodyIr<.A = A, .allocator = alloc>,
+    domain: IntDomain,
+    obs_local: u32,
+    expr: ExprId,
+    int_terms: Slice<IntTermValue>,
+    depth: usize,
+    fuel: *usize,
+) -> !AllocErr ?IntervalSet<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    -- A DAG can reuse both arms of a logical operation. Bound total work
+    -- as well as recursion, falling back to the original guard on exhaustion.
+    return null while depth > 32usize or fuel.* == 0usize;
+    fuel.* -= 1usize;
+    let result? = body.ty_of(expr) else { return null; }
+    return null while result.core != TermId.ty_bool;
     let op? = body.op_of(expr) else { return null; }
     let data? = body.raw_data_of(expr) else { return null; }
-    let lo = data'bitvec[0..32].as(u32);
-    let hi = data'bitvec[32..64].as(u32);
+    let lhs? = ExprId.new(data'bitvec[0..32].as(u32)) else { return null; }
+    let rhs? = ExprId.new(data'bitvec[32..64].as(u32)) else { return null; }
+    return null while lhs.index() >= expr.index() or rhs.index() >= expr.index();
     op match {
-        .and_op => {
-            let lhs? = ExprId.new(lo) else { return null; }
-            let rhs? = ExprId.new(hi) else { return null; }
-            let a? = try_extract_int_guard_set(body, domain, obs_local, lhs, int_terms, depth + 1usize)! else {
+        .and_op or .or_op => {
+            let a? = guard_set(body, domain, obs_local, lhs, int_terms, depth + 1usize, fuel)! else {
                 return null;
             }
-            let b? = try_extract_int_guard_set(body, domain, obs_local, rhs, int_terms, depth + 1usize)! else {
+            let b? = guard_set(body, domain, obs_local, rhs, int_terms, depth + 1usize, fuel)! else {
                 return null;
             }
-            let inter = a.try_intersect_set(b.ref)!;
-            return inter;
-        },
-        .or_op => {
-            let lhs? = ExprId.new(lo) else { return null; }
-            let rhs? = ExprId.new(hi) else { return null; }
-            let a? = try_extract_int_guard_set(body, domain, obs_local, lhs, int_terms, depth + 1usize)! else {
-                return null;
-            }
-            let b? = try_extract_int_guard_set(body, domain, obs_local, rhs, int_terms, depth + 1usize)! else {
-                return null;
-            }
-            let uni = a.try_union_set(b.ref)!;
-            return uni;
+            return a.try_union_set(b.ref)! while op == RawOp.or_op;
+            return a.try_intersect_set(b.ref)!;
         },
         .int_le
         or .int_lt
@@ -1028,8 +1026,8 @@ where
         or .scalar_ge
         or .scalar_gt
         or .scalar_eq => {
-            let lhs? = ExprId.new(lo) else { return null; }
-            let rhs? = ExprId.new(hi) else { return null; }
+            let ty = body.locals.get(obs_local.as(usize)).unwrap().ty;
+            return null while body.ty_of(lhs) != ty or body.ty_of(rhs) != ty;
             let iv: ?IntInterval = if is_local_read(body, lhs, obs_local) {
                 let c? = extract_const_int_key(body, domain, rhs, int_terms) else { return null; }
                 interval_from_cmp(domain, op, true, c)
@@ -1068,14 +1066,11 @@ where
         .lit_inline => {
             lo match {
                 1u32 => domain.encode_unsigned(hi.as(u128)),
+                -- constant_pattern stores a nonnegative u32 magnitude for
+                -- both integer tags. Negatives are lit_term, whose val_int
+                -- payload is sign extended when reading the semantic pool.
                 5u32 => domain.encode_signed(hi.as(i128)),
-                6u32 => {
-                    if domain.signed {
-                        domain.encode_signed(hi.as(i128))
-                    } else {
-                        domain.encode_unsigned(hi.as(u128))
-                    }
-                },
+                6u32 => domain.encode_unsigned(hi.as(u128)),
                 _ => null,
             }
         },

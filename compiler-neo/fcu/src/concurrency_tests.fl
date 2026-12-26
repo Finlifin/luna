@@ -291,9 +291,8 @@ test all_kinds_share_state_machine {
 
 use dep_graph.Dependee;
 
--- A failed child must lose its private observations without discarding
--- or contaminating the caller's earlier observations. Publishing both
--- digests for the same input would fail the parent as inconsistent.
+-- A failed child keeps its observations in its own record. Only the
+-- child product, never its private reads, belongs to the caller.
 test failed_query_preserves_parent_observations {
     var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     var pt = PerThread<fc.ref>.new(0u16);
@@ -327,9 +326,77 @@ test failed_query_preserves_parent_observations {
     std.panic.assert_eq(result, value(7u32));
     std.panic.assert(pt.active_unit.is_none());
     let published = fc.ref.deps.dependencies(outer);
-    std.panic.assert_eq(published.len(), 1usize);
+    std.panic.assert_eq(published.len(), 2usize);
     std.panic.assert_eq(published.get(0usize).unwrap(), keep);
-    std.panic.assert(fc.ref.deps.dependencies(child).is_empty());
+    std.panic.assert_eq(published.get(1usize).unwrap(), Observation.failure(child));
+    let private_reads = fc.ref.deps.dependencies(child);
+    std.panic.assert_eq(private_reads.len(), 1usize);
+    std.panic.assert_eq(private_reads.get(0usize).unwrap(), discard);
+}
+
+test failed_and_transitive_slots_recompute_after_input_repair {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    var pt = PerThread<fc.ref>.new(0u16);
+    let leaf = key(10u32);
+    let root = key(11u32);
+    let fallback = key(12u32);
+    let before = Observation.new(.src_header_hash, 10u64, Digest128.ZERO);
+    let after = Observation.new(.src_header_hash, 10u64, value(5u32).digest);
+    let first =
+        pt
+            .ensure_unit(
+                root,
+                |p, _unit|
+                    p
+                        .ensure_unit(
+                            leaf,
+                            |q, _unit|
+                                do {
+                                    q.observe(before);
+                                    error QueryErr.Failed
+                                },
+                        ),
+            );
+    std.panic.assert(first matches error QueryErr.TransitiveFail);
+    let _ =
+        pt
+            .ensure_unit(
+                fallback,
+                |p, _unit|
+                    do {
+                        let cached = p.ensure_unit(leaf, |_q, _unit| value(99u32));
+                        std.panic.assert(cached matches error QueryErr.TransitiveFail);
+                        value(1u32)
+                    },
+            )
+            .unwrap();
+    let deps = fc.ref.deps;
+    std.panic.assert_eq(deps.dependents(Dependee.of(leaf)).len(), 2usize);
+    let changed = [after];
+    std.panic.assert(not deps.verify_or_invalidate(leaf, changed.as_slice()));
+    std.panic.assert(deps.maybe_dirty(leaf) and deps.maybe_dirty(root) and deps.maybe_dirty(fallback));
+
+    -- A value with the identical 128 bits still differs from failure.
+    let recovered = UnitResult { handle: 42u32, digest: Observation.failure(leaf).digest }
+    let fresh =
+        pt
+            .ensure_unit(
+                leaf,
+                |p, _unit|
+                    do {
+                        p.observe(after);
+                        recovered
+                    },
+            )
+            .unwrap();
+    std.panic.assert_eq(fresh, recovered);
+    std.panic.assert(not deps.maybe_dirty(leaf) and deps.maybe_dirty(root) and deps.maybe_dirty(fallback));
+    let live = pt.ensure_unit(root, |p, _unit| p.ensure_unit(leaf, |_q, _unit| value(99u32))).unwrap();
+    std.panic.assert_eq(live, recovered);
+    std.panic.assert_eq(pt.ensure_unit(fallback, |_p, _unit| value(2u32)).unwrap(), value(2u32));
+    std.panic.assert(not deps.maybe_dirty(root) and not deps.maybe_dirty(fallback));
+    std.panic.assert_eq(deps.dependents(Dependee.of(leaf)).len(), 1usize);
+    std.panic.assert_eq(deps.dependencies(leaf).get(0usize).unwrap(), after);
 }
 
 test transitive_cutoff_and_edge_replacement {
@@ -965,7 +1032,8 @@ impl Task for ReadContentionJob {
                 let res_d = pt.ensure_unit(u_dense, |_p, u| value(u.id + 1u32)).unwrap();
                 std.panic.assert_eq(res_d.handle, raw + 1u32);
 
-                let u_sub = AnalUnit.new(AnalUnitKind.impl_bucket.code(), raw, .sub = (raw % 7u32 + 1u32).as(u16));
+                let u_sub =
+                    AnalUnit.new(AnalUnitKind.impl_bucket.code(), raw, .sub = (raw % 7u32 + 1u32).as(u16));
                 let res_s = pt.ensure_unit(u_sub, |_p, u| value(u.id + u.sub.as(u32))).unwrap();
                 std.panic.assert_eq(res_s.handle, raw + (raw % 7u32 + 1u32));
                 acc = acc.wrapping_add(res_d.handle.as(u64)).wrapping_add(res_s.handle.as(u64));
@@ -1084,14 +1152,16 @@ impl Task for BodyReadContentionJob {
             }
             let ok = fc.decls.publish_verified(fc.pool, [rec].as_slice());
             std.panic.assert(ok);
+
             -- Also exercise concurrent `replace_body` while readers hold `BodyRead` to old `Arc`.
             var b = luna_body_ir.BodyIrBuilder.new(mut_id);
             let e =
-                b.push_expr(
-                    luna_body_ir.RawOp.lit_i64,
-                    (slot + 100u32).as(u64),
-                    luna_pool.TypeRef.pure_core(luna_pool.TermId.ty_i64),
-                );
+                b
+                    .push_expr(
+                        luna_body_ir.RawOp.lit_i64,
+                        (slot + 100u32).as(u64),
+                        luna_pool.TypeRef.pure_core(luna_pool.TermId.ty_i64),
+                    );
             std.panic.assert(fc.decls.replace_body(mut_id, b.finish(e).unwrap()));
             let _ = self.writes_done.fetch_add(1u64, .acq_rel);
         }
@@ -1112,11 +1182,12 @@ test lockfree_body_read_with_concurrent_publish_verified_never_deadlocks {
         let id = fc.ref.decls.add();
         var b = luna_body_ir.BodyIrBuilder.new(id);
         let e =
-            b.push_expr(
-                luna_body_ir.RawOp.lit_i64,
-                (i + 1u32).as(u64),
-                luna_pool.TypeRef.pure_core(luna_pool.TermId.ty_i64),
-            );
+            b
+                .push_expr(
+                    luna_body_ir.RawOp.lit_i64,
+                    (i + 1u32).as(u64),
+                    luna_pool.TypeRef.pure_core(luna_pool.TermId.ty_i64),
+                );
         std.panic.assert(fc.ref.decls.set_body(id, b.finish(e).unwrap()));
     }
 
@@ -1215,12 +1286,27 @@ test sharded_dep_graph_and_lockfree_contracts_match_serial {
 
     var serial_fc = Fcu.new(TargetSpec.host_x86_64_linux());
     var par_fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    std.panic.assert(par_fc.ref.deps.freeze().callers.is_empty());
     for i in 0u32..total {
         let s_id = serial_fc.ref.decls.add();
         let p_id = par_fc.ref.decls.add();
         let words = [i, i + 1u32];
-        std.panic.assert(serial_fc.ref.decls.set_contract(s_id, words.as_slice(), .direct_view = luna_pool.TermId.ty_u32));
-        std.panic.assert(par_fc.ref.decls.set_contract(p_id, words.as_slice(), .direct_view = luna_pool.TermId.ty_u32));
+        std
+            .panic
+            .assert(
+                serial_fc
+                    .ref
+                    .decls
+                    .set_contract(s_id, words.as_slice(), .direct_view = luna_pool.TermId.ty_u32),
+            );
+        std
+            .panic
+            .assert(
+                par_fc
+                    .ref
+                    .decls
+                    .set_contract(p_id, words.as_slice(), .direct_view = luna_pool.TermId.ty_u32),
+            );
     }
 
     do {
@@ -1237,12 +1323,15 @@ test sharded_dep_graph_and_lockfree_contracts_match_serial {
         }
         var group = TaskGroup<ShardedDepContractJob>.new();
         for w in 0usize..workers {
-            group.push(ShardedDepContractJob {
-                fc: par_fc.ref,
-                start_id: w.as(u32) * per_worker,
-                per_worker: per_worker,
-                gate: gate.ref,
-            });
+            group
+                .push(
+                    ShardedDepContractJob {
+                        fc: par_fc.ref,
+                        start_id: w.as(u32) * per_worker,
+                        per_worker: per_worker,
+                        gate: gate.ref,
+                    },
+                );
         }
         std.panic.assert_eq(threads.run(group).unwrap().completed(), workers);
     }
@@ -1254,8 +1343,10 @@ test sharded_dep_graph_and_lockfree_contracts_match_serial {
     for i in 0usize..s_frozen.digests.len() {
         std.panic.assert_eq(s_frozen.digests.get(i).unwrap(), p_frozen.digests.get(i).unwrap());
     }
+
     -- Verify invalidation still works cleanly after materializing sharded publications.
-    let changed = [dep_graph.Observation.new(.unit_result, key(0u32).word(), Digest128.hash_str("mutated"))];
+    let changed =
+        [dep_graph.Observation.new(.unit_result, key(0u32).word(), Digest128.hash_str("mutated"))];
     std.panic.assert(not par_fc.ref.deps.verify_or_invalidate(key(16u32), changed.as_slice()));
 }
 
@@ -1275,4 +1366,141 @@ test parallel_generated_names_preserve_the_sealed_source_prefix {
     std.panic.assert_eq(threads.run(group).unwrap().completed(), workers);
     std.panic.assert_eq(fc.ref.strings.len(), 2usize + (workers + 1usize) * 128usize);
     std.panic.assert_eq(fc.ref.strings.source_bytes().len(), 6usize);
+}
+
+-- A stale observer may resume after a complete reset, including when
+-- the new provider returns the same handle under a different digest.
+test cached_snapshot_rejects_a_changed_generation {
+    let fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let unit = key(81u32);
+    let old = InFlightGuard<fc.ref>.begin(unit, 0u16)! {
+        _ => abort(),
+    }
+    std.panic.assert(old.publish_done(4u32, .digest = value(4u32).digest));
+    let observed = fc.ref.units.lookup(unit).unwrap().load();
+    std.panic.assert(fc.ref.units.reset_if(fc.ref.units.lookup(unit).unwrap(), observed));
+    let next = InFlightGuard<fc.ref>.begin(unit, 1u16)! {
+        _ => abort(),
+    }
+    std.panic.assert(next.publish_done(4u32, .digest = value(5u32).digest));
+    let cell = fc.ref.units.lookup(unit).unwrap();
+    std.panic.assert(cell.result(observed).unwrap().is_none());
+    let actual = cell.result(cell.load()).unwrap().unwrap();
+    std.panic.assert_eq(actual.handle, 4u32);
+    std.panic.assert_eq(actual.digest, value(5u32).digest);
+}
+
+-- WAIT belongs to the exact owner and epoch. In particular an old
+-- subscriber cannot sleep on a new generation whose WAIT bit is clear.
+test subscription_rejects_a_replaced_owner {
+    let fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let unit = key(82u32);
+    let old = InFlightGuard<fc.ref>.begin(unit, 0u16)! {
+        _ => abort(),
+    }
+    let slot = old.slot;
+    std.panic.assert(slot.subscribe(slot.load()));
+    let stale = slot.load();
+    std.panic.assert(old.publish_failed());
+    std.panic.assert(fc.ref.units.reset(fc.ref.units.lookup(unit).unwrap()));
+    let new_owner = InFlightGuard<fc.ref>.begin(unit, 0u16)! {
+        _ => abort(),
+    }
+    let cell = new_owner.slot;
+    fc.ref.wait_graph.wait(fc.ref.units, 1u16, Vec<AnalUnit>.new(), unit, cell, stale).unwrap();
+    std.panic.assert(cell.load() == new_owner.claim_word);
+    std.panic.assert(new_owner.publish_done(8u32));
+}
+
+test dirty_epoch_exhaustion_is_a_cold_miss {
+    let fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let unit = key(83u32);
+    let cell = fc.ref.units.at(unit);
+    cell.word.store(slot.state(2u3, slot.MAX_SLOT_EPOCH - 1u32, 0u32), .release);
+    std.panic.assert(fc.ref.units.reset(cell));
+    var pt = PerThread<fc.ref>.new(0u16);
+    let before = Observation.new(.src_header_hash, 14u64, Digest128.ZERO);
+    let _ =
+        pt
+            .ensure_unit(
+                unit,
+                |p, _u|
+                    do {
+                        p.observe(before);
+                        value(1u32)
+                    },
+            )
+            .unwrap();
+    let dirty = [Observation.new(.src_header_hash, 14u64, value(1u32).digest)];
+    std
+        .panic
+        .assert(fc.try_verify_or_invalidate(unit, dirty.as_slice()) matches error QueryErr.EpochExhausted);
+    std.panic.assert(pt.ensure_unit(unit, |_p, _u| value(2u32)) matches error QueryErr.EpochExhausted);
+    std.panic.assert_eq(fc.capacity_telemetry().max_slot_epoch, slot.MAX_SLOT_EPOCH);
+}
+
+struct ManualCycle {
+    target: *Fcu,
+    barrier: *Barrier,
+    manual: bool,
+}
+
+-- Both borrowed objects live through the synchronous two-worker join.
+unsafe impl Send for ManualCycle {}
+
+impl Task for ManualCycle {
+    fn run(self, worker: usize) -> Control {
+        let fc = self.target;
+        var pt = PerThread<fc>.new(worker.as(u16));
+        let gate = self.barrier;
+        if self.manual {
+            let g = InFlightGuard<fc>.begin(key(0u32), worker.as(u16))! {
+                _ => abort(),
+            }
+            let result =
+                pt
+                    .ensure_unit(
+                        key(1u32),
+                        |p, _u|
+                            do {
+                                let _ = gate.wait();
+                                p.ensure_unit(key(2u32), |_q, _v| value(2u32))
+                            },
+                    );
+            std.panic.assert(result matches error _);
+            std.panic.assert(not g.publish_done(0u32));
+        } else {
+            let result =
+                pt
+                    .ensure_unit(
+                        key(2u32),
+                        |p, _u|
+                            do {
+                                let _ = gate.wait();
+                                p.ensure_unit(key(0u32), |_q, _v| value(0u32))
+                            },
+                    );
+            std.panic.assert(result matches error _);
+        }
+        Control.proceed
+    }
+}
+
+test manual_guard_participates_in_wait_chain {
+    let gate = Barrier.new(2usize);
+    let fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let pool = ThreadPool<ManualCycle>.new(2usize)! {
+        _ => abort(),
+    }
+    let jobs = TaskGroup<ManualCycle>.new();
+    jobs.push(ManualCycle { target: fc.ref, barrier: gate.ref, manual: true });
+    jobs.push(ManualCycle { target: fc.ref, barrier: gate.ref, manual: false });
+    std.panic.assert_eq(pool.run(jobs).unwrap().completed(), 2usize);
+    std.panic.assert_eq(fc.ref.wait_graph.cycle_count(), 1usize);
+    let path = fc.ref.wait_graph.cycle(0usize).unwrap();
+    std.panic.assert_eq(path.len(), 3usize);
+    for i in 0usize..3usize {
+        std.panic.assert_eq(path[i].*, key(i.as(u32)));
+        std.panic.assert_eq(fc.ref.units.status(key(i.as(u32))), UnitState.failed);
+    }
 }

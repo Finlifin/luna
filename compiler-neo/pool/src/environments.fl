@@ -94,9 +94,7 @@ impl:environments SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
             }
         }
         let guard = self.env_lock.write();
-        RuntimeEnvId
-            .new(self.environments.intern_bounded(digest, atoms, RuntimeEnvId.LAST_INDEX)!)
-            .unwrap()
+        RuntimeEnvId.new(self.environments.intern_bounded(digest, atoms, RuntimeEnvId.LAST_INDEX)!).unwrap()
     }
 
     pub fn try_intern_env(*self, atoms: Slice<RuntimeAtom>) -> !AllocErr RuntimeEnvId
@@ -129,33 +127,40 @@ impl:environments SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
             let sr = self.environments.range(sigma.raw_u32()).unwrap();
             let tr = self.environments.range(theta.raw_u32()).unwrap();
             n = sr.len_usize();
-            if n <= 8usize {
-                for i in 0usize..n {
-                    let a = self.environments.values.get(sr.start_usize() + i).unwrap();
-                    let x = if a.pending() and a.payload_a.as(usize) < tr.len_usize() {
-                        changed = true;
-                        self.environments.values.get(tr.start_usize() + a.payload_a.as(usize)).unwrap()
-                    } else {
-                        a
-                    }
-                    inline_buf[i].* = x;
-                }
-            } else {
+            if n > inline_buf.len() {
                 spill.try_reserve(n)!;
-                for i in 0usize..n {
-                    let a = self.environments.values.get(sr.start_usize() + i).unwrap();
-                    let x = if a.pending() and a.payload_a.as(usize) < tr.len_usize() {
-                        changed = true;
-                        self.environments.values.get(tr.start_usize() + a.payload_a.as(usize)).unwrap()
-                    } else {
-                        a
-                    }
+            }
+            for i in 0usize..n {
+                let a = self.environments.values.get(sr.start_usize() + i).unwrap();
+
+                -- Only sigma crosses the removed frame. A replacement from
+                -- theta already lives at the caller's depth.
+                let x = when {
+                    a.pending()
+                        and a.payload_a.as(usize)
+                            < tr
+                                .len_usize() =>
+                        self.environments.values.get(tr.start_usize() + a.payload_a.as(usize)).unwrap(),
+                    a
+                        .inherited_slot()
+                        .is_some() =>
+                        RuntimeAtom {
+                            kind: .bound_var,
+                            payload_a: a.payload_a,
+                            payload_b: a.payload_b - 1u32,
+                        },
+                    else => a,
+                }
+                changed = changed or x != a;
+                if n <= inline_buf.len() {
+                    inline_buf[i].* = x;
+                } else {
                     spill.try_push(x)!;
                 }
             }
         }
         return sigma while not changed;
-        if n <= 8usize {
+        if n <= inline_buf.len() {
             return self.try_intern_env(inline_buf.as_slice().slice(0usize, n).unwrap());
         }
         self.try_intern_env(spill.as_slice())

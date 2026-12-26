@@ -660,3 +660,64 @@ where
         }
     }
 }
+
+#[test]
+fn quoted_owner_of_a_stored_ticket_is_distinct_from_the_destination_buffer() {
+    let dir = TempDir::new("quote-ticket");
+    let sysroot = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../library");
+    let source = r#"use std.prelude.*;
+struct Ticket where T, quote owner: *T { id: usize }
+struct Queue
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    data: Vec<usize, .A = A, .allocator = allocator>,
+}
+impl Queue<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
+    fn ticket(*self) -> ?Ticket<Self, owner> where quote owner: *Self {
+        Ticket<Self, owner> { id: self.data.len() }
+    }
+
+    fn work() -> !AllocErr void {
+        let q = Self { data: Vec<usize, .A = A, .allocator = a>.new() }
+        let other = Self { data: Vec<usize, .A = A, .allocator = a>.new() }
+        let tickets = Vec<?Ticket<Queue<.A = A, .allocator = a>, q.ref>, .A = A, .allocator = a>.try_with_capacity(1usize)!;
+        tickets.try_push(null)!;
+        let held = tickets.as_slice();
+        tickets[0usize].* = q.ticket<q.ref>();
+        other.data.try_push(5usize)!;
+        assert(held.len() == 1usize);
+    }
+}
+pub fn main() -> i32 {
+    let arena = std.mem.ArenaAllocator.with_initial_capacity(4096usize);
+    Queue<.A = std.mem.ArenaAllocator, .allocator = arena.ref>.work().unwrap();
+    0i32
+}
+"#;
+    for (name, src, code) in [
+        ("same_owner", source.to_owned(), None),
+        (
+            "other_owner",
+            source.replace("q.ticket<q.ref>", "other.ticket<other.ref>"),
+            Some("E2202"),
+        ),
+        (
+            "same_buffer",
+            source.replace("other.data.try_push(5usize)", "tickets.try_push(null)"),
+            Some("E7302"),
+        ),
+    ] {
+        let path = dir.join(format!("{name}.fl"));
+        fs::write(&path, src).unwrap();
+        let report = check_path_fcu(&path, &sysroot, &dir.join("cache"), 2).unwrap();
+        let diagnostics = report.diagnostics.join("\n");
+        if let Some(code) = code {
+            assert!(diagnostics.contains(code), "{name}: {diagnostics}");
+        } else {
+            assert_eq!(report.error_count, 0, "{name}: {diagnostics}");
+        }
+    }
+}

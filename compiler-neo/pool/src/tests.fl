@@ -1235,16 +1235,35 @@ test runtime_import_preserves_existing_slots_and_distinct_identities {
     std.panic.assert_eq(pool.try_instantiate(reused, Slice<TypeRef>.empty()).unwrap(), t);
 }
 
-test an_enclosing_runtime_binder_survives_call_environment_composition {
+test environment_composition_removes_exactly_one_frame {
     var pool = SemanticPool.new();
-    let slot = RuntimeAtom.inherited(1u32, 0u32);
-    let formal = pool.intern_env([slot].as_slice());
+    let pending = RuntimeAtom { kind: .bound_var, payload_a: 0u32, payload_b: 0u32 }
+    let near = RuntimeAtom.inherited(0u32, 0u32);
+    let far = RuntimeAtom.inherited(1u32, 0u32);
+    let inner = RuntimeAtom.local_slot(4u32);
+    let outer = RuntimeAtom.local_slot(9u32);
+    let formal = pool.intern_env([pending, near, far].as_slice());
+    let first = pool.compose_env(formal, pool.intern_env([inner].as_slice()));
+    std.panic.assert_eq(first, pool.intern_env([inner, pending, near].as_slice()));
+    let second = pool.compose_env(first, pool.intern_env([outer].as_slice()));
+    std.panic.assert_eq(second, pool.intern_env([inner, outer, pending].as_slice()));
+    let caller = pool.intern_env([far].as_slice());
+    std.panic.assert_eq(pool.compose_env(second, caller), pool.intern_env([inner, outer, far].as_slice()));
+}
+
+test spilled_environment_shifts_even_without_pending_slots {
+    var pool = SemanticPool.new();
+    let formal = Array<RuntimeAtom, 9usize>.from_repeat(RuntimeAtom.inherited(1u32, 3u32));
     let caller = pool.intern_env([RuntimeAtom.local_slot(4u32)].as_slice());
-    std.panic.assert_eq(pool.compose_env(formal, caller), formal);
-    let hole = TypeRef.with_env(pool.runtime_hole(0u16), formal);
+    let shifted = pool.compose_env(pool.intern_env(formal.as_slice()), caller);
+    std.panic.assert_eq(pool.env_len(shifted), 9usize);
+    for i in 0usize..9usize {
+        std.panic.assert_eq(pool.env_atom(shifted, i).unwrap(), RuntimeAtom.inherited(0u32, 3u32));
+    }
+    let hole = TypeRef.with_env(pool.runtime_hole(8u16), shifted);
     let opened = pool.try_instantiate(hole, Slice<TypeRef>.empty()).unwrap();
     std.panic.assert(opened.env.is_empty());
-    std.panic.assert_eq(opened.core, pool.try_bound(1u32, 0u32, 2u32).unwrap());
+    std.panic.assert_eq(opened.core, pool.try_bound(0u32, 3u32, 2u32).unwrap());
 }
 
 test unsafe_contextual_code_terms_preserve_port_count_and_widening {
@@ -1691,6 +1710,8 @@ test type_id_global_runtime_env_and_non_global_rejection {
     let vec_proj_env = left.application(RawTermTag.nominal, vec_d1, [TermId.ty_u32, h1_l].as_slice());
     let rf_l = left.intern(RawTermTag.runtime_field, 0u32, [rg_l.raw_u32(), 2u32].as_slice());
     let vec_proj_inline = left.application(RawTermTag.nominal, vec_d1, [TermId.ty_u32, rf_l].as_slice());
+    let rf_hole = left.intern(RawTermTag.runtime_field, 0u32, [h0_l.raw_u32(), 2u32].as_slice());
+    let via_hole = left.application(RawTermTag.nominal, vec_d1, [TermId.ty_u32, rf_hole].as_slice());
     let local_env = left.intern_env([RuntimeAtom.local_slot(0u32)].as_slice());
     let rigid_env =
         left.intern_env([RuntimeAtom { kind: .rigid_param, payload_a: 0u32, payload_b: 0u32 }].as_slice());
@@ -1711,12 +1732,18 @@ test type_id_global_runtime_env_and_non_global_rejection {
     std.panic.assert_eq(env_id_l, env_id_r);
     std.panic.assert_eq(env_id_l, inline_id_l);
 
-    -- Global field projection in env matches inline runtime_field.
+    -- A real global projection carries a term for the base, inline or through a hole.
+    let projected = w1.abi_type_id(TypeRef.pure_core(vec_proj_inline)).unwrap();
+    std.panic.assert(projected != inline_id_l);
+    std.panic.assert_eq(w1.abi_type_id(TypeRef.with_env(via_hole, env_l)).unwrap(), projected);
+
+    -- Local slot zero coincides numerically with a preceding global environment
+    -- entry. The two index domains must remain disjoint.
     std
         .panic
-        .assert_eq(
-            w1.abi_type_id(TypeRef.with_env(vec_proj_env, proj_env)).unwrap(),
-            w1.abi_type_id(TypeRef.pure_core(vec_proj_inline)).unwrap(),
+        .assert(
+            w1.abi_type_id(TypeRef.with_env(vec_proj_env, proj_env))
+                matches error TypeIdErr.NonGlobalRuntimeOrigin,
         );
 
     -- Non-global local/rigid/bound runtime env MUST be rejected with NonGlobalRuntimeOrigin.
@@ -1732,7 +1759,8 @@ test type_id_global_runtime_env_and_non_global_rejection {
             w1.abi_type_id(TypeRef.with_env(vec_env_core_l, rigid_env))
                 matches error TypeIdErr.NonGlobalRuntimeOrigin,
         );
-    -- Out-of-order / forward field_proj in env is also rejected.
+
+    -- A local projection is also rejected as the sole environment entry.
     std
         .panic
         .assert(
@@ -1776,19 +1804,20 @@ test type_id_rejects_comptime_only_and_guarantees_non_zero {
     var world = PoolTypeIdWorld.new(pool.ref);
 
     -- Comptime-only primitives & domain markers must fail with ComptimeOnly.
-    let comptime_prims = [
-        TermId.ty_type,
-        TermId.ty_object,
-        TermId.ty_integer,
-        TermId.ty_float,
-        TermId.ty_unit,
-        TermId.ty_memory_view,
-        TermId.ty_memory_effect,
-        TermId.ty_any,
-        TermId.ty_effect_row,
-        TermId.ty_error_row,
-        TermId.ty_reachability,
-    ];
+    let comptime_prims =
+        [
+            TermId.ty_type,
+            TermId.ty_object,
+            TermId.ty_integer,
+            TermId.ty_float,
+            TermId.ty_unit,
+            TermId.ty_memory_view,
+            TermId.ty_memory_effect,
+            TermId.ty_any,
+            TermId.ty_effect_row,
+            TermId.ty_error_row,
+            TermId.ty_reachability,
+        ];
     for i in 0usize..comptime_prims.as_slice().len() {
         let ct = comptime_prims[i].*;
         std.panic.assert(world.abi_type_id(TypeRef.pure_core(ct)) matches error TypeIdErr.ComptimeOnly);
@@ -1800,7 +1829,11 @@ test type_id_rejects_comptime_only_and_guarantees_non_zero {
     std.panic.assert(world.abi_type_id(TypeRef.pure_core(code_ty)) matches error TypeIdErr.ComptimeOnly);
 
     -- Function with a comptime/type parameter (sort bitmap != 2) rejected; pure runtime fn succeeds.
-    std.panic.assert(world.abi_type_id(TypeRef.pure_core(fn_with_ty_param)) matches error TypeIdErr.ComptimeOnly);
+    std
+        .panic
+        .assert(
+            world.abi_type_id(TypeRef.pure_core(fn_with_ty_param)) matches error TypeIdErr.ComptimeOnly,
+        );
     std.panic.assert(world.abi_type_id_u128(TypeRef.pure_core(fn_runtime)).unwrap() != 0u128);
 
     -- Non-zero mapping guarantee on Digest128.ZERO.

@@ -21156,36 +21156,18 @@ fn try_eval_runtime_comptime_call(
 /// list is not its index in that substitution.
 fn clause_term_type_ref(elab: &UnitElab<'_, '_, '_>, term: TermId) -> TypeRef {
     if term_contains_hole(elab.pool(), term, 0) {
-        let physical: SmallVec<[RuntimeAtom; 4]> = elab
-            .locals
-            .slots
-            .iter()
-            .enumerate()
-            .filter(|(_, slot)| slot.flags.contains(LocalSlotFlags::ENV_PARAM))
-            .filter_map(|(i, _)| elab.locals.extra(LocalIdx(i as u32))?.runtime_atom)
-            .filter(|atom| {
-                matches!(
-                    atom.as_entry(),
-                    semantic_pool::RuntimeAtomKind::Local { .. }
-                        | semantic_pool::RuntimeAtomKind::Bound { .. }
-                )
-            })
-            .collect();
+        let physical = physical_runtime_atoms(elab);
         TypeRef::new(term, elab.intern_runtime_env(&physical))
     } else {
         TypeRef::from_closed(term)
     }
 }
 
-fn runtime_env_for_type_inputs(
-    elab: &mut UnitElab<'_, '_, '_>,
-    file: &OwnedFileHir,
-    inputs: &[OwnedExprId],
-    expected: Option<TypeRef>,
-    mut scope: Option<&mut TypeEvalScope>,
-) -> ElabResult<fcu::RuntimeEnvId> {
-    let mut physical: SmallVec<[RuntimeAtom; 4]> = elab
-        .locals
+// A type receiver and the associated call consuming its clause terms must
+// use the same coordinates. Runtime parameters already occupy physical
+// slots before any local quote in the receiver expression is elaborated.
+fn physical_runtime_atoms(elab: &UnitElab<'_, '_, '_>) -> SmallVec<[RuntimeAtom; 4]> {
+    elab.locals
         .slots
         .iter()
         .enumerate()
@@ -21198,7 +21180,17 @@ fn runtime_env_for_type_inputs(
                     | semantic_pool::RuntimeAtomKind::Bound { .. }
             )
         })
-        .collect();
+        .collect()
+}
+
+fn runtime_env_for_type_inputs(
+    elab: &mut UnitElab<'_, '_, '_>,
+    file: &OwnedFileHir,
+    inputs: &[OwnedExprId],
+    expected: Option<TypeRef>,
+    mut scope: Option<&mut TypeEvalScope>,
+) -> ElabResult<fcu::RuntimeEnvId> {
+    let mut physical = physical_runtime_atoms(elab);
     // Allocate ordinary inputs after the complete carried substitution.
     // Bind each occurrence before nominal argument alignment, so a fresh
     // local cannot acquire a hole already used by a specialized clause.
@@ -35615,17 +35607,22 @@ fn local_runtime_atoms_from_carried(
     elab: &mut UnitElab<'_, '_, '_>,
     args: &[CarriedEnvArg<'_>],
 ) -> ElabResult<SmallVec<[RuntimeAtom; 4]>> {
-    let mut atoms = SmallVec::new();
+    if args.is_empty() {
+        return Ok(SmallVec::new());
+    }
+    let mut atoms = physical_runtime_atoms(elab);
     for &arg in args {
         if let CarriedEnvArg::Caller(file, expr_id) = arg
             && let Some(loc) = checked_quote_local(elab, file, expr_id)?
         {
-            atoms.push(
-                elab.locals
-                    .extra(loc)
-                    .and_then(|ex| ex.runtime_atom)
-                    .unwrap_or_else(|| RuntimeAtom::local(elab.owner_decl.0, loc.0)),
-            );
+            let atom = elab
+                .locals
+                .extra(loc)
+                .and_then(|ex| ex.runtime_atom)
+                .unwrap_or_else(|| RuntimeAtom::local(elab.owner_decl.0, loc.0));
+            if !atoms.contains(&atom) {
+                atoms.push(atom);
+            }
         }
     }
     Ok(atoms)

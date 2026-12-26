@@ -17,6 +17,7 @@ use std.sync.Mutex;
 struct Blocked {
     tid: u16,
     wanted: AnalUnit,
+    generation: u32,
     stack: Vec<AnalUnit>,
 }
 
@@ -41,6 +42,11 @@ fn rotate(path: *Vec<AnalUnit>) -> Vec<AnalUnit> {
     out
 }
 
+-- WAIT is set on the subscribed generation only. A replacement owner
+-- may finish without taking this mutex or notifying any older waiter.
+fn same_claim(current: u64, word: u64) -> bool =
+    decode(current) == .in_progress and epoch(current) == epoch(word) and owner(current) == owner(word);
+
 impl WaitGraph {
     pub fn new() -> Self {
         Self { lock: Mutex<u8>.new(0u8), blocked: Vec<Blocked>.new(), cycles: Vec<Vec<AnalUnit>>.new() }
@@ -58,13 +64,14 @@ impl WaitGraph {
         null
     }
 
-    fn trace(*self, units: *UnitTable, tid: u16, target: AnalUnit) -> ?Vec<AnalUnit> {
+    fn trace(*self, units: *UnitTable, tid: u16, target: AnalUnit, gen: u32) -> ?Vec<AnalUnit> {
+        var expected = gen;
         var next = target;
         var path = Vec<AnalUnit>.new();
         for _ in 0usize..self.blocked.len() {
             let slot? = units.lookup(next) else { return null; }
             let word = slot.load();
-            return null while decode(word) != .in_progress;
+            return null while decode(word) != .in_progress or epoch(word) != expected;
             let who = owner(word);
             let pos? = self.locate(who) else { return null; }
             let edge = self.blocked[pos];
@@ -78,9 +85,16 @@ impl WaitGraph {
                     path.push(u);
                 }
             }
-            return null while not found;
+
+            -- A manually claimed guard may precede all nested queries.
+            -- Its owner still blocks on the recorded target.
+            if not found {
+                path.push(next);
+                path.extend_from_slice(edge.stack.as_slice());
+            }
             return rotate(path.ref) while who == tid;
             next = edge.wanted.*;
+            expected = edge.generation.*;
         }
         null
     }
@@ -104,13 +118,14 @@ impl WaitGraph {
         slot: *UnitSlot,
         word: u64,
     ) -> !QueryErr void {
-        let waiting = self.subscribe(units, tid, stack, target, slot, word)!;
+        let guard = self.lock.lock();
+        let waiting = self.subscribe_locked(units, tid, stack, target, slot, word)!;
         return while not waiting;
-        let held = slot.ready.wait_while(self.lock.lock(), |_lock| slot.status() == .in_progress);
+        let held = slot.ready.wait_while(guard, |_lock| same_claim(slot.load(), word));
         let _ = self.blocked.swap_remove(self.locate(tid).unwrap());
     }
 
-    fn subscribe(
+    fn subscribe_locked(
         *self,
         units: *UnitTable,
         tid: u16,
@@ -119,8 +134,8 @@ impl WaitGraph {
         slot: *UnitSlot,
         word: u64,
     ) -> !QueryErr bool {
-        let guard = self.lock.lock();
         return error QueryErr.InvalidUnit while self.locate(tid) matches _?;
+        return false while not same_claim(slot.load(), word);
 
         -- A manual guard held outside this stack is not reentrant.
         if owner(word) == tid {
@@ -133,8 +148,8 @@ impl WaitGraph {
             return error QueryErr.Busy while not found;
         }
         return false while not slot.subscribe(word);
-        self.blocked.push(Blocked { tid: tid, wanted: target, stack: stack });
-        if self.trace(units, tid, target) is path? do {
+        self.blocked.push(Blocked { tid: tid, wanted: target, generation: epoch(word), stack: stack });
+        if self.trace(units, tid, target, epoch(word)) is path? do {
             self.fail_cycle(units, path);
             let _ = self.blocked.pop();
             return error QueryErr.Cycle;

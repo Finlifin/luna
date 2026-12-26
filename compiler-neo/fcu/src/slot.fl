@@ -13,7 +13,7 @@ use luna_base.Digest128;
 use ordered_map.OrderedMap;
 use std.mem.Box;
 use std.prelude.*;
-use std.sync.{AtomicU64, AtomicUsize, Condvar, Mutex, RwLock, Send, Sync}
+use std.sync.{AtomicU32, AtomicU64, AtomicUsize, Condvar, Mutex, RwLock, Send, Sync}
 
 pub enum UnitState {
     unstarted,
@@ -33,6 +33,7 @@ pub enum QueryErr {
     Cycle,
     InvalidUnit,
     Busy,
+    EpochExhausted,
 }
 
 derive Clone, Copy, Eq, Debug for QueryErr;
@@ -84,7 +85,12 @@ fn decode(word: u64) -> UnitState {
 pub struct UnitSlot {
     ready: Condvar,
     word: AtomicU64,
-    digest: Digest128,
+
+    -- Atomic halves avoid a data race even if a reader has been
+    -- preempted between observing the terminal word and reading them.
+    digest_low: AtomicU64,
+    digest_high: AtomicU64,
+
     -- Pad past a 64B cache line so concurrent claims on adjacent boxed slots
     -- do not false-share under 16-32 worker contention.
     _pad: Array<u64, 4usize>,
@@ -95,9 +101,10 @@ impl UnitSlot {
         Self {
             ready: Condvar.new(),
             word: AtomicU64.new(0u64),
-            digest: Digest128.ZERO,
+            digest_low: AtomicU64.new(0u64),
+            digest_high: AtomicU64.new(0u64),
             _pad: Array<u64, 4usize>.from_repeat(0u64),
-        };
+        }
 
     ^attrs.compilation.inline_always
     fn load(*self) -> u64 = self.word.load(.acquire);
@@ -120,7 +127,7 @@ impl UnitSlot {
 
     fn subscribe(*self, old: u64) -> bool {
         -- Fast path: if another waiter already set `WAIT`, skip the CAS entirely.
-        return true while waiter(old);
+        return self.load() == old while waiter(old);
         let expected = bit_or(old, WAIT);
         self.word.compare_exchange(old, expected, .acq_rel, .acquire) match {
             _! => true,
@@ -128,24 +135,24 @@ impl UnitSlot {
         }
     }
 
-    fn reset(*self) -> bool = self.reset_if(self.load());
-
-    fn reset_if(*self, old: u64) -> bool {
-        return false while decode(old) == .in_progress;
-        let gen = epoch(old);
-
-        -- Refuse to wrap the 28-bit epoch counter; caller triggers a clean rebuild before wrap.
-        return false while gen >= MAX_SLOT_EPOCH;
-        let next = state(0u3, gen + 1u32, 0u32);
-        self.word.compare_exchange(old, next, .acq_rel, .acquire) match {
-            _! => true,
-            error _ => false,
-        }
+    fn stage(*self, digest: Digest128) {
+        let bits = u128.from_le_bytes(digest.bytes);
+        self.digest_low.store(bits'bitvec[0..64].as(u64), .release);
+        self.digest_high.store(bits'bitvec[64..128].as(u64), .release);
     }
 
-    fn result(*self, word: u64) -> !QueryErr UnitResult {
+    -- The acquired terminal word publishes both halves. Reading even
+    -- one half from a later owner synchronizes with that owner's claim,
+    -- so the second acquire cannot still observe the old generation.
+    fn result(*self, word: u64) -> !QueryErr ?UnitResult {
+        let lo = self.digest_low.load(.acquire);
+        let hi = self.digest_high.load(.acquire);
+        return null while self.load() != word;
         decode(word) match {
-            .done => UnitResult { handle: payload(word), digest: self.digest.* },
+            .done => {
+                let bytes = (hi'bitvec ++ lo'bitvec).as(u128).to_le_bytes();
+                UnitResult { handle: payload(word), digest: Digest128 { bytes: bytes } }
+            },
             .failed => error QueryErr.Failed,
             .transitive_fail => error QueryErr.TransitiveFail,
             .poisoned => error QueryErr.Poisoned,
@@ -190,18 +197,17 @@ struct DenseKindBucket {
 }
 
 unsafe impl Send for DenseKindBucket {}
+
 unsafe impl Sync for DenseKindBucket {}
 
 impl DenseKindBucket {
     fn new() -> Self {
         Self {
             page_ptrs: Array<AtomicUsize, SLOT_MAX_LEVELS>.from_fn(|_i| AtomicUsize.new(0usize)),
-            write_lock: Mutex<DenseKindOwned>.new(
-                DenseKindOwned {
-                    pages: Vec<Vec<AtomicUsize>>.new(),
-                    slots: Vec<Box<UnitSlot>>.new(),
-                },
-            ),
+            write_lock: Mutex<DenseKindOwned>
+                .new(
+                    DenseKindOwned { pages: Vec<Vec<AtomicUsize>>.new(), slots: Vec<Box<UnitSlot>>.new() },
+                ),
             _pad: Array<u64, 8usize>.from_repeat(0u64),
         }
     }
@@ -239,17 +245,17 @@ impl DenseKindBucket {
             for _ in 0usize..width {
                 block.push(AtomicUsize.new(0usize));
             }
-            page_addr = unsafe { builtin.mem.ptr_addr(block.as_slice()[0usize]) };
+            page_addr = unsafe { builtin.mem.ptr_addr(block.as_slice()[0usize]) }
             owned.pages.push(block);
             self.page_ptrs[level].store(page_addr, .release);
         }
         let slot_addr = page_addr + offset * builtin.mem.stride_of(AtomicUsize);
-        let slot_cell = unsafe { builtin.mem.raw_ptr(AtomicUsize, slot_addr) };
+        let slot_cell = unsafe { builtin.mem.raw_ptr(AtomicUsize, slot_addr) }
         let existing = slot_cell.load(.relaxed);
         return existing while existing != 0usize;
         owned.slots.push(Box<UnitSlot>.new(UnitSlot.new()));
         let ptr = owned.slots[owned.slots.len() - 1usize].as_ptr();
-        let addr = unsafe { builtin.mem.ptr_addr(ptr) };
+        let addr = unsafe { builtin.mem.ptr_addr(ptr) }
         slot_cell.store(addr, .release);
         addr
     }
@@ -262,6 +268,7 @@ struct OverflowShard {
 }
 
 unsafe impl Send for OverflowShard {}
+
 unsafe impl Sync for OverflowShard {}
 
 impl OverflowShard {
@@ -284,19 +291,26 @@ impl OverflowShard {
         return fast while fast != 0usize;
         let guard = self.directory.write();
         if self.slots.get_ref(key) is hit? do {
-            return unsafe { builtin.mem.ptr_addr(hit.as_ptr()) };
+            return unsafe { builtin.mem.ptr_addr(hit.as_ptr()) }
         }
         let _ = self.slots.insert(key, Box<UnitSlot>.new(UnitSlot.new()));
         unsafe { builtin.mem.ptr_addr(self.slots.get_ref(key).unwrap().as_ptr()) }
     }
 }
 
+^attrs.layout.align(64)
+struct EpochWatermark {
+    generation: AtomicU32,
+}
+
 pub struct UnitTable {
+    high: EpochWatermark,
     dense: Vec<DenseKindBucket>,
     overflow: Vec<OverflowShard>,
 }
 
 unsafe impl Send for UnitTable {}
+
 unsafe impl Sync for UnitTable {}
 
 impl UnitTable {
@@ -309,7 +323,7 @@ impl UnitTable {
         for _ in 0usize..OVERFLOW_SHARDS {
             overflow.push(OverflowShard.new());
         }
-        Self { dense: dense, overflow: overflow }
+        Self { dense: dense, overflow: overflow, high: EpochWatermark { generation: AtomicU32.new(0u32) } }
     }
 
     ^attrs.compilation.inline_always
@@ -339,31 +353,26 @@ impl UnitTable {
         slot.status()
     }
 
-    pub fn max_slot_epoch(*self) -> u32 {
-        var max_gen = 0u32;
-        for k in 0usize..self.dense.len() {
-            let guard = self.dense[k].write_lock.lock();
-            let owned = guard.as_ptr();
-            for i in 0usize..owned.slots.len() {
-                let gen = owned.slots[i].as_ptr().generation();
-                if gen > max_gen {
-                    max_gen = gen;
+    -- All generation advances, including source refresh, go through
+    -- this CAS. A losing contender must never advance the watermark.
+    fn reset_if(*self, slot: *UnitSlot, old: u64) -> bool {
+        let gen = epoch(old);
+        return false while decode(old) == .in_progress or gen >= MAX_SLOT_EPOCH;
+        let next = state(0u3, gen + 1u32, 0u32);
+        slot.word.compare_exchange(old, next, .acq_rel, .acquire) match {
+            _! => {
+                if self.high.generation.load(.relaxed) <= gen {
+                    let _ = self.high.generation.fetch_max(gen + 1u32, .release);
                 }
-            }
+                true
+            },
+            error _ => false,
         }
-        for s in 0usize..self.overflow.len() {
-            let shard = self.overflow[s];
-            let guard = shard.directory.read();
-            for i in 0usize..shard.slots.len() {
-                let box? = shard.slots.value_at(i) else { continue; }
-                let gen = box.as_ptr().generation();
-                if gen > max_gen {
-                    max_gen = gen;
-                }
-            }
-        }
-        max_gen
     }
+
+    fn reset(*self, slot: *UnitSlot) -> bool = self.reset_if(slot, slot.load());
+
+    pub fn max_slot_epoch(*self) -> u32 = self.high.generation.load(.acquire);
 
     pub fn near_epoch_limit(*self, .threshold: u32 = SLOT_EPOCH_HIGH_WATER) -> bool =
         self.max_slot_epoch() >= threshold;
@@ -391,14 +400,16 @@ impl InFlightGuard<fcu> where quote fcu: *Fcu {
         Self.claimed(unit, slot, fresh)
     }
 
-    fn close(self, tag: u3, data: u32, digest: Digest128) -> bool {
+    fn owns(*self) -> bool {
+        let word = self.slot.load();
+        word == self.claim_word.* or word == bit_or(self.claim_word.*, WAIT)
+    }
+
+    fn close(self, tag: u3, data: u32) -> bool {
         let InFlightGuard { unit: _, generation: _, slot, claim_word } = self;
         let final_word = state(tag, epoch(claim_word), data);
         let current = slot.load();
         return false while current != claim_word and current != bit_or(claim_word, WAIT);
-        if tag == 2u3 {
-            slot.digest.* = digest;
-        }
         var old = current;
         while true {
             slot.word.compare_exchange(old, final_word, .acq_rel, .acquire) match {
@@ -416,37 +427,46 @@ impl InFlightGuard<fcu> where quote fcu: *Fcu {
         }
     }
 
-    pub fn publish_done(self, handle: u32, .digest: Digest128 = Digest128.ZERO) -> bool =
-        self.close(2u3, handle, digest);
+    fn commit_staged(self, handle: u32) -> bool = self.close(2u3, handle);
 
-    pub fn publish_failed(self, .diagnostic: u32 = 0u32) -> bool =
-        self.close(3u3, diagnostic, Digest128.ZERO);
+    pub fn publish_done(self, handle: u32, .digest: Digest128 = Digest128.ZERO) -> bool {
+        if self.owns() {
+            self.slot.stage(digest);
+        }
+        self.commit_staged(handle)
+    }
 
-    pub fn transitive_fail(self) -> bool = self.close(4u3, 0u32, Digest128.ZERO);
+    pub fn publish_failed(self, .diagnostic: u32 = 0u32) -> bool = self.close(3u3, diagnostic);
 
-    pub fn poison(self) -> bool = self.close(5u3, 0u32, Digest128.ZERO);
+    pub fn transitive_fail(self) -> bool = self.close(4u3, 0u32);
+
+    pub fn poison(self) -> bool = self.close(5u3, 0u32);
 }
 
 test unit_slot_detects_28bit_epoch_wrap_and_reports_max_epoch {
     var table = UnitTable.new();
     let u0 = AnalUnit.of(.fn_body, 1u32);
-    let u1 = AnalUnit.of(.fn_body, 2u32);
+    let u1 = AnalUnit { kind: u0.kind, id: 2u32, sub: 1u16 }
     let _ = table.ref.at(u0);
     let _ = table.ref.at(u1);
     std.panic.assert_eq(table.ref.max_slot_epoch(), 0u32);
     std.panic.assert(not table.ref.near_epoch_limit());
 
     -- Advance s0 to the high-water mark and verify telemetry reports it.
-    table.ref.at(u0).word.store(state(2u3, SLOT_EPOCH_HIGH_WATER, 0u32), .release);
-    std.panic.assert(table.ref.at(u0).is_near_epoch_limit());
+    let a = table.ref.at(u0);
+    a.word.store(state(2u3, SLOT_EPOCH_HIGH_WATER - 1u32, 0u32), .release);
+    std.panic.assert(table.reset(a));
+    std.panic.assert(a.is_near_epoch_limit());
     std.panic.assert_eq(table.ref.max_slot_epoch(), SLOT_EPOCH_HIGH_WATER);
     std.panic.assert(table.ref.near_epoch_limit());
-    std.panic.assert(table.ref.at(u0).reset());
-    std.panic.assert_eq(table.ref.at(u0).generation(), SLOT_EPOCH_HIGH_WATER + 1u32);
+    std.panic.assert(table.reset(a));
+    std.panic.assert_eq(a.generation(), SLOT_EPOCH_HIGH_WATER + 1u32);
 
     -- Saturate s1 at MAX_SLOT_EPOCH (2^28 - 1) and verify reset refuses to wrap to 0.
-    table.ref.at(u1).word.store(state(2u3, MAX_SLOT_EPOCH, 0u32), .release);
+    let b = table.ref.at(u1);
+    b.word.store(state(2u3, MAX_SLOT_EPOCH - 1u32, 0u32), .release);
+    std.panic.assert(table.reset(b));
     std.panic.assert_eq(table.ref.max_slot_epoch(), MAX_SLOT_EPOCH);
-    std.panic.assert(not table.ref.at(u1).reset());
-    std.panic.assert_eq(table.ref.at(u1).generation(), MAX_SLOT_EPOCH);
+    std.panic.assert(not table.reset(b));
+    std.panic.assert_eq(b.generation(), MAX_SLOT_EPOCH);
 }

@@ -1,5 +1,5 @@
 {-
-    Publish only the completed query's observations. A pooled linked
+    Commit observations of both successful and failed queries. A pooled linked
     list per caller supports edge replacement without leaking obsolete
     dependencies. Verification compares product digests, never dirty
     source flags from an unrelated analysis. Freeze sorts both domains.
@@ -49,6 +49,13 @@ pub struct Observation {
 derive Clone, Copy, Eq, Debug for Observation;
 
 impl Observation {
+    -- Failure gets a stable observation value for diagnostics and
+    -- snapshots. The live graph additionally tracks the failure state:
+    -- a successful product with identical bytes still invalidates users.
+    fn failure(unit: AnalUnit) -> Self {
+        Self { dependee: Dependee.of(unit), digest: Digest128.hash_str("luna_fcu.failed") }
+    }
+
     pub fn new(kind: DependeeKind, key: u64, digest: Digest128) -> Self {
         Self { dependee: Dependee { kind: kind, key: key }, digest: digest }
     }
@@ -101,6 +108,7 @@ struct PendingPublish {
     unit: AnalUnit,
     digest: Digest128,
     obs: Vec<Observation>,
+    failed: bool,
 }
 
 unsafe impl std.sync.Send for PendingPublish {}
@@ -111,6 +119,7 @@ struct DepShard {
 }
 
 unsafe impl std.sync.Send for DepShard {}
+
 unsafe impl std.sync.Sync for DepShard {}
 
 impl DepShard {
@@ -128,7 +137,8 @@ pure fn dep_shard_index(unit: AnalUnit) -> usize =
 
 pub struct DepGraph {
     lock: RwLock<u8>,
-    materialized: AtomicBool,
+    applied: AtomicU64,
+    failures: HashMap<Dependee, bool>,
     seq: AtomicU64,
     shards: Vec<DepShard>,
     heads: OrderedMap<AnalUnit, ?DepEdgeId>,
@@ -154,7 +164,8 @@ impl DepGraph {
         }
         Self {
             lock: RwLock<u8>.new(0u8),
-            materialized: AtomicBool.new(false),
+            applied: AtomicU64.new(0u64),
+            failures: HashMap<Dependee, bool>.new(),
             seq: AtomicU64.new(0u64),
             shards: shards,
             heads: OrderedMap<AnalUnit, ?DepEdgeId>.new(),
@@ -210,7 +221,13 @@ impl DepGraph {
     -- A change marks downstream products as suspect. A freshly published
     -- digest can clear that suspicion, but cannot cancel an independent
     -- dirty input of the same user. Only clean/dirty transitions propagate.
-    fn update_users(*self, key: Dependee, digest: ?Digest128, queue: Vec<Dependee>) -> Vec<Dependee> {
+    fn update_users(
+        *self,
+        key: Dependee,
+        digest: ?Digest128,
+        queue: Vec<Dependee>,
+        .force: bool = false,
+    ) -> Vec<Dependee> {
         var pending = queue;
         let suspect = self.dirty_inputs.contains_key(key);
         var edge = self.users.get(key);
@@ -221,7 +238,7 @@ impl DepGraph {
             edge = row.next_user;
 
             if digest is value? do {
-                row.mismatch = value != row.value.digest;
+                row.mismatch = force or value != row.value.digest;
                 self.edges[i].mismatch.* = row.mismatch;
             }
 
@@ -247,15 +264,15 @@ impl DepGraph {
         pending
     }
 
-    fn propagate(*self, key: Dependee, digest: Digest128) {
+    fn propagate(*self, key: Dependee, digest: Digest128, .force: bool = false) {
         return while not self.users.contains_key(key);
-        var pending = self.update_users(key, digest, Vec<Dependee>.new());
+        var pending = self.update_users(key, digest, Vec<Dependee>.new(), .force = force);
         while pending.pop() is next? do {
             pending = self.update_users(next, null, pending);
         }
     }
 
-    fn commit_locked(*self, unit: AnalUnit, obs: Slice<Observation>, digest: Digest128) {
+    fn commit_locked(*self, unit: AnalUnit, obs: Slice<Observation>, digest: Digest128, failed: bool) {
         var old = self.heads.get(unit).unwrap_or(null);
         while old is id? do {
             old = self.edges[id.index()].next.*;
@@ -268,38 +285,76 @@ impl DepGraph {
         let _ = self.heads.insert(unit, head);
         let output = Dependee.of(unit);
         let _ = self.dirty_inputs.remove(output);
-        self.propagate(output, digest);
-        self.dirty.store(not self.dirty_inputs.is_empty(), .release);
+        let recovered = self.failures.remove(output).is_some();
+        if failed {
+            let _ = self.failures.insert(output, true);
+        }
+        self.propagate(output, digest, .force = failed or recovered);
     }
 
-    -- Caller must hold `self.lock.write()`. Marks the graph materialized and
-    -- drains all 32 per-shard fast-path logs in exact publication sequence order.
-    fn flush_pending_locked(*self) {
-        return while self.materialized.load(.acquire);
-        self.materialized.store(true, .release);
-        var drained = Vec<PendingPublish>.new();
+    -- Reserve sequence numbers under the respective shard mutex. After
+    -- reading the boundary, taking each mutex observes every preceding
+    -- reservation. Keep newer entries in their shard for the next drain.
+    fn drain_before(*self, limit: u64) -> Vec<PendingPublish> {
+        var out = Vec<PendingPublish>.new();
         for s in 0usize..self.shards.len() {
             let guard = self.shards[s].lock.lock();
             let list = guard.as_ptr();
+            var later = Vec<PendingPublish>.new();
             while list.pop() is entry? do {
-                drained.push(entry);
+                if entry.seq < limit {
+                    out.push(entry);
+                } else {
+                    later.push(entry);
+                }
+            }
+            while later.pop() is entry? do {
+                list.push(entry);
             }
         }
-        return while drained.is_empty();
+        out
+    }
+
+    -- The writer serializes commits, never admission. Publishers from
+    -- subsequent rounds can append during sorting and edge replacement.
+    fn flush_pending_locked(*self) {
+        let limit = self.seq.load(.acquire);
+        let start = self.applied.load(.relaxed);
+        return while limit == start;
+        var drained = self.drain_before(limit);
+        std.panic.assert_eq(drained.len().as(u64), limit - start);
         drained.as_slice().sort_unstable_by(|a, b| a.seq.*.cmp(b.seq));
         for i in 0usize..drained.len() {
             let e = drained[i];
-            self.commit_locked(e.unit.*, e.obs.as_slice(), e.digest.*);
+            self.commit_locked(e.unit.*, e.obs.as_slice(), e.digest.*, e.failed.*);
         }
+        self.dirty.store(not self.dirty_inputs.is_empty(), .release);
+        self.applied.store(limit, .release);
     }
 
     fn ensure_materialized(*self) {
-        return while self.materialized.load(.acquire);
+        return while self.seq.load(.acquire) == self.applied.load(.acquire);
         let guard = self.lock.write();
         self.flush_pending_locked();
     }
 
-    fn publish(*self, unit: AnalUnit, inputs: Slice<Observation>, digest: Digest128) -> bool {
+    fn enqueue(*self, unit: AnalUnit, digest: Digest128, obs: Vec<Observation>, failed: bool) {
+        let shard = self.shards[dep_shard_index(unit)];
+        let guard = shard.lock.lock();
+        let seq = self.seq.fetch_add(1u64, .acq_rel);
+        guard
+            .as_ptr()
+            .push(PendingPublish { seq: seq, unit: unit, digest: digest, obs: obs, failed: failed });
+    }
+
+    fn publish(
+        *self,
+        unit: AnalUnit,
+        inputs: Slice<Observation>,
+        digest: Digest128,
+        generation: u32,
+        .failed: bool = false,
+    ) -> bool {
         let input_len = inputs.len();
         var dedup = Vec<Observation>.with_capacity(input_len);
         if input_len == 1usize {
@@ -332,20 +387,14 @@ impl DepGraph {
             }
         }
 
-        if not self.materialized.load(.acquire) {
-            let shard = self.shards[dep_shard_index(unit)];
-            let guard = shard.lock.lock();
-            if not self.materialized.load(.acquire) {
-                let seq = self.seq.fetch_add(1u64, .relaxed);
-                guard
-                    .as_ptr()
-                    .push(PendingPublish { seq: seq, unit: unit, digest: digest, obs: dedup });
-                return true;
-            }
-        }
+        self.enqueue(unit, digest, dedup, failed);
 
-        let guard = self.lock.write();
-        self.commit_locked(unit, dedup.as_slice(), digest);
+        -- Only a replacement can release a previous generation's users.
+        -- Flush before publishing that terminal slot. Fresh units use
+        -- the same per-shard fast path even after freeze or a revision.
+        if generation != 0u32 {
+            self.ensure_materialized();
+        }
         true
     }
 
@@ -358,6 +407,7 @@ impl DepGraph {
     pub spec fn state_view(*self) -> MemoryView =
         union_view(
             self.dirty_inputs.buffer(),
+            self.failures.buffer(),
             self.edges.buffer(),
             self.heads.buffer(),
             self.heads.positions_view(),
@@ -473,4 +523,20 @@ test dep_edge_compact_niche_layout {
     std.panic.assert_eq(Type.size_of(DepEdgeId), 4usize);
     std.panic.assert_eq(Type.size_of(?DepEdgeId), 4usize);
     std.panic.assert(Type.size_of(Edge) <= 64usize);
+}
+
+test admission_remains_sharded_after_freeze {
+    var deps = DepGraph.new();
+    let a = AnalUnit.of(.fn_body, 42u32);
+    let b = AnalUnit.of(.fn_body, 43u32);
+    let source = Observation.new(.src_header_hash, 42u64, Digest128.ZERO);
+    let input = [source];
+    std.panic.assert(deps.publish(a, input.as_slice(), Digest128.ZERO, 0u32));
+    std.panic.assert_eq(deps.freeze().callers.len(), 1usize);
+    std.panic.assert_eq(deps.applied.load(.acquire), 1u64);
+    std.panic.assert(deps.publish(b, input.as_slice(), Digest128.ZERO, 0u32));
+    std.panic.assert_eq(deps.seq.load(.acquire), 2u64);
+    std.panic.assert_eq(deps.applied.load(.acquire), 1u64);
+    std.panic.assert_eq(deps.dependents(source.dependee).len(), 2usize);
+    std.panic.assert_eq(deps.applied.load(.acquire), 2u64);
 }

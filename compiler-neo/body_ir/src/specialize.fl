@@ -135,6 +135,11 @@ impl:specialize Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
 
             probe.kind match {
                 .bind_and_jump => {
+                    -- A then-pattern runs an expression before its test.
+                    -- Never prune that evaluation based on a later probe.
+                    let pat? = probe.pattern else { break; }
+                    let op? = self.body.*.pat_op(pat) else { break; }
+                    break while not (op matches .observe or .binding);
                     cur = probe.next;
                 },
                 .guard => {
@@ -153,7 +158,12 @@ impl:specialize Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
                                         )!;
                                     if gset is ivs? do {
                                         let rem =
-                                            self.current_int_remaining(probe.domain_path, probe.domain_scope, dom)!;
+                                            self
+                                                .current_int_remaining(
+                                                    probe.domain_path,
+                                                    probe.domain_scope,
+                                                    dom,
+                                                )!;
                                         return true while not rem.intersects_set(ivs.ref);
                                     }
                                 }
@@ -166,7 +176,11 @@ impl:specialize Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
                     if probe.bit_width > 0u32 {
                         if self.probe_bit_cube(probe) is cube? do {
                             if bit_origin is (op, os, ow)? do {
-                                if ow == probe.bit_width and os == probe.domain_scope and self.same_path(op, probe.domain_path) {
+                                if
+                                    ow == probe.bit_width
+                                        and os == probe.domain_scope
+                                        and self.same_path(op, probe.domain_path)
+                                {
                                     let prev = combined_cube.unwrap();
                                     let merged? = prev.intersect(cube) else { return true; }
                                     combined_cube = merged;
@@ -182,8 +196,16 @@ impl:specialize Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
                         }
                     } else if probe.int_domain is dom? do {
                         if probe.pattern is pat? do {
-                            if extract_pat_int_key(self.body.*, dom, pat, self.domain_evidence.int_terms.*) is k? do {
-                                let rem = self.current_int_remaining(probe.domain_path, probe.domain_scope, dom)!;
+                            if
+                                extract_pat_int_key(
+                                    self.body.*,
+                                    dom,
+                                    pat,
+                                    self.domain_evidence.int_terms.*,
+                                ) is k? do
+                            {
+                                let rem =
+                                    self.current_int_remaining(probe.domain_path, probe.domain_scope, dom)!;
                                 return true while not rem.intersects_interval(IntInterval.point(k));
                             }
                         }
@@ -338,7 +360,9 @@ impl:specialize Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
         self
             .bit_states
             .try_push(
-                BitColumnState<A, alloc> {
+                BitColumnState<
+                    A,
+                    alloc> {
                     path: probe.domain_path,
                     scope: probe.domain_scope,
                     width: probe.bit_width,
@@ -354,7 +378,9 @@ impl:specialize Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
             self
                 .bit_states
                 .try_push(
-                    BitColumnState<A, alloc> {
+                    BitColumnState<
+                        A,
+                        alloc> {
                         path: probe.domain_path,
                         scope: probe.domain_scope,
                         width: probe.bit_width,
@@ -486,7 +512,9 @@ impl:specialize Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
                 self
                     .int_states
                     .try_push(
-                        IntColumnState<A, alloc> {
+                        IntColumnState<
+                            A,
+                            alloc> {
                             path: column.domain_path,
                             scope: column.domain_scope,
                             domain: dom,
@@ -515,7 +543,9 @@ impl:specialize Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
             self
                 .int_states
                 .try_push(
-                    IntColumnState<A, alloc> {
+                    IntColumnState<
+                        A,
+                        alloc> {
                         path: column.domain_path,
                         scope: column.domain_scope,
                         domain: dom,
@@ -618,7 +648,8 @@ impl:specialize Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
                                 0usize,
                             )!;
                         if gset_opt is gset? do {
-                            let rem = self.current_int_remaining(probe.domain_path, probe.domain_scope, dom)!;
+                            let rem =
+                                self.current_int_remaining(probe.domain_path, probe.domain_scope, dom)!;
                             if not rem.intersects_set(gset.ref) {
                                 return self.compile(rows.subslice_from(1usize).unwrap(), depth + 1usize);
                             }
@@ -630,7 +661,9 @@ impl:specialize Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
                             self
                                 .int_states
                                 .try_push(
-                                    IntColumnState<A, alloc> {
+                                    IntColumnState<
+                                        A,
+                                        alloc> {
                                         path: probe.domain_path,
                                         scope: probe.domain_scope,
                                         domain: dom,
@@ -644,7 +677,9 @@ impl:specialize Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
                             self
                                 .int_states
                                 .try_push(
-                                    IntColumnState<A, alloc> {
+                                    IntColumnState<
+                                        A,
+                                        alloc> {
                                         path: probe.domain_path,
                                         scope: probe.domain_scope,
                                         domain: dom,
