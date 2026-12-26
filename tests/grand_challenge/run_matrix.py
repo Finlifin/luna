@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -167,6 +168,23 @@ def native_run(compiler, package, backend, arch, expected, work, sysroot, macos_
             "build": build_log.strip(), "run": run_log.strip(), "stdout": stdout.decode()}
 
 
+def pin_compiler(source: Path, dest: Path):
+    """Isolate every lane from concurrent rebuilds of a shared compiler."""
+    source = source.resolve(strict=True)
+    if not source.is_file() or not os.access(source, os.X_OK):
+        raise ValueError(f"not an executable compiler: {source}")
+    with source.open("rb") as src, dest.open("xb") as out:
+        before = os.fstat(src.fileno())
+        shutil.copyfileobj(src, out)
+        after = os.fstat(src.fileno())
+        if (before.st_size, before.st_mtime_ns) != (after.st_size, after.st_mtime_ns):
+            raise ValueError(f"compiler changed during copy: {source}")
+    dest.chmod(0o500)
+    with dest.open("rb") as pinned:
+        digest = hashlib.file_digest(pinned, "sha256").hexdigest()
+    return {"source": str(source), "snapshot": dest.name, "sha256": digest}
+
+
 def lanes(scope, host, stage0, stage1):
     arches = ARCHES if scope in ("full", "stage0-cross") else [host]
     for arch in arches:
@@ -205,8 +223,14 @@ def main():
     else:
         work = Path(tempfile.mkdtemp(prefix="grand-challenge-"))
     print(f"scope={args.scope} artifacts={work}", flush=True)
-    stage0 = args.stage0.resolve()
-    stage1 = args.stage1.resolve() if args.stage1 else None
+    stage0 = work / "stage0"
+    stage1 = work / "stage1" if args.scope in ("host", "full") else None
+    try:
+        compilers = {"stage0": pin_compiler(args.stage0, stage0)}
+        if stage1:
+            compilers["stage1"] = pin_compiler(args.stage1, stage1)
+    except (OSError, ValueError) as exc:
+        parser.error(str(exc))
     golden = tomllib.loads((HERE / "golden_digests.toml").read_text())
     selected = [c for c in cases.values() if not args.package or c.package in args.package]
     missing = [c.key for c in selected if not (c.source / "mod.fl").is_file()]
@@ -262,7 +286,7 @@ def main():
                 print(tasks[task], report["execution"], artifact["text_bytes"], "text bytes", flush=True)
             except (OSError, ValueError) as exc:
                 failures.append(f"{tasks[task]}: {exc}")
-    summary = {"scope": args.scope, "partial": args.available, "unimplemented": missing,
+    summary = {"compilers": compilers, "scope": args.scope, "partial": args.available, "unimplemented": missing,
                "tests": tests, "features": features, "owner_rejections": rejections, "selected": [c.key for c in selected],
                "reports": sorted(reports, key=lambda r: (r["package"], r["isa"], r["backend"])),
                "failures": sorted(failures)}

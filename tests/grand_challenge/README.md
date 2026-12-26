@@ -33,6 +33,10 @@ python3 -B tests/grand_challenge/run_matrix.py --stage0 "$S0" --stage1 "$S1"
 | host | 必须 | 主机 | 主机 |
 | full（默认） | 必须 | 双架构 | 双架构 |
 
+矩阵在启动前将本轮使用的编译器分别复制到输出目录，所有轨道使用同一组只读副本。
+`matrix.json` 的 `compilers` 记录源路径、副本文件名和 SHA-256，方便复测。
+原路径后续发生的重建不会影响正在执行的测试。
+
 每个任务经 `development/luna_safe.py` 取全机共享名额，最多四个任务并行，
 每次编译一个 worker。使用同一测试缓存的原生测试和拒绝例依次执行，
 独立输出目录的构建轨道按目标和包统一排队，本机单目标也能并行构建多个包。旧工作区持有的 `/tmp/luna-dev-002/luna-safe.lock` 占一个名额。

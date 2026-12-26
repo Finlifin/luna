@@ -1,4 +1,5 @@
 import contextlib
+import hashlib
 import io
 import json
 from pathlib import Path
@@ -15,6 +16,20 @@ else:
 
 
 class MatrixTests(unittest.TestCase):
+    def test_compiler_replacement_cannot_mix_versions(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "shared"
+            snapshot = Path(tmp) / "stage1"
+            source.write_bytes(b"first")
+            with self.assertRaises(ValueError):
+                matrix.pin_compiler(source, snapshot)
+            source.chmod(0o700)
+            info = matrix.pin_compiler(source, snapshot)
+            source.write_bytes(b"second")
+            self.assertEqual(snapshot.read_bytes(), b"first")
+            self.assertEqual(info["sha256"], hashlib.sha256(b"first").hexdigest())
+            self.assertEqual(snapshot.stat().st_mode & 0o777, 0o500)
+
     def test_only_preflight_refusals_requeue(self):
         refusal = b"[luna-safe] ABORT: MemAvailable=6000 MiB < min 6144 MiB"
         with patch.object(matrix.time, "sleep") as sleep, patch.object(matrix.subprocess, "run") as run:
@@ -61,7 +76,7 @@ class MatrixTests(unittest.TestCase):
 
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "run"
-            argv = ["driver", "--stage0", "s0", "--scope", "stage0", "--out", str(out)]
+            argv = ["driver", "--stage0", matrix.sys.executable, "--scope", "stage0", "--out", str(out)]
             with patch.object(matrix.sys, "argv", argv), patch.object(matrix, "catalog", return_value=subset), \
                     patch.object(matrix, "check_tests", return_value="ok"), \
                     patch.object(matrix, "check_features", return_value=[]), \
@@ -69,6 +84,7 @@ class MatrixTests(unittest.TestCase):
                     contextlib.redirect_stdout(io.StringIO()):
                 self.assertEqual(matrix.main(), 1)
             summary = json.loads((out / "matrix.json").read_text())
+            self.assertEqual(list(summary["compilers"]), ["stage0"])
             self.assertEqual(len(summary["reports"]), 3)
             self.assertEqual(len(summary["failures"]), 1)
             self.assertIn("deliberate lane failure", summary["failures"][0])
@@ -107,7 +123,7 @@ class MatrixTests(unittest.TestCase):
     def test_missing_projects_do_not_pass(self):
         with tempfile.TemporaryDirectory() as tmp:
             out = Path(tmp) / "run"
-            argv = ["driver", "--stage0", "s0", "--scope", "stage0", "--out", str(out)]
+            argv = ["driver", "--stage0", matrix.sys.executable, "--scope", "stage0", "--out", str(out)]
             with patch.object(matrix.sys, "argv", argv), patch.object(matrix, "check_tests", return_value="ok"), \
                     patch.object(matrix, "catalog", return_value={
                         "DS-01": matrix.Case("DS-01", "absent", 2, frozenset())}), \
