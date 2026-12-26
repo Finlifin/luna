@@ -1,0 +1,332 @@
+pub use suite.{EXPECTED, run}
+use alg_044.{LowerCsc, NotPositiveDefiniteErr, SparseCholesky}
+use builtin.math;
+use std.mem.deliver_domain_alloc;
+use std.prelude.*;
+
+pub struct ConvexProgram {
+    pub quadratic: Slice<f64>,
+    pub linear: Slice<f64>,
+    pub matrix: Slice<f64>,
+    pub floor: Slice<f64>,
+}
+
+derive Clone, Copy for ConvexProgram;
+
+pub enum InteriorErr {
+    Layout,
+    InvalidSystem,
+    Numerical,
+    IterationLimit,
+}
+
+derive Clone, Copy, Eq, Debug for InteriorErr;
+
+fn finite(x: f64) -> bool = x - x == 0.0f64;
+
+fn valid(xs: Slice<f64>) -> bool {
+    for i in 0usize..xs.len() {
+        return false while not finite(xs[i].*);
+    }
+    true
+}
+
+impl ConvexProgram {
+    fn verify_invariants(*self) -> bool {
+        let n = self.linear.len();
+        let m = self.floor.len();
+        return false while n == 0usize or n > 65535usize or m == 0usize or m > 0x7FFF_FFFFusize;
+        return false while self.matrix.len() != n * m or (self.quadratic.len() != 0usize and self.quadratic.len() != n * n);
+        if self.quadratic.len() > 0usize {
+            for i in 0usize..n {
+                for j in 0usize..i {
+                    return false while self.quadratic[i * n + j].* != self.quadratic[j * n + i].*;
+                }
+            }
+        }
+        valid(self.linear.*) and valid(self.floor.*) and valid(self.matrix.*) and valid(self.quadratic.*)
+    }
+
+    fn q(*self, i: usize, j: usize) -> f64 {
+        if self.quadratic.len() == 0usize { 0.0f64 } else { self.quadratic[i * self.linear.len() + j].* }
+    }
+
+    fn coupled(*self, i: usize, j: usize) -> bool {
+        return true while i == j or self.q(i, j) != 0.0f64;
+        let n = self.linear.len();
+        for k in 0usize..self.floor.len() {
+            return true while self.matrix[k * n + i].* != 0.0f64 and self.matrix[k * n + j].* != 0.0f64;
+        }
+        false
+    }
+}
+
+struct State {
+    x: Slice<f64>,
+    slack: Slice<f64>,
+    dual: Slice<f64>,
+    primal_r: Slice<f64>,
+    dual_r: Slice<f64>,
+    central_r: Slice<f64>,
+    dx: Slice<f64>,
+    ds: Slice<f64>,
+    dz: Slice<f64>,
+    rhs: Slice<f64>,
+    temp: Slice<f64>,
+}
+
+fn part(w: Slice<f64>, i: usize, n: usize) -> &w Slice<f64> = w.slice(i * n, (i + 1usize) * n).unwrap();
+
+fn length(x: Slice<f64>, d: Slice<f64>, fraction: f64) -> f64 {
+    var a = 1.0f64;
+    for i in 0usize..x.len() {
+        if d[i].* < 0.0f64 {
+            a = a.min(-fraction * x[i].* / d[i].*);
+        }
+    }
+    a
+}
+
+fn max_residual(x: Slice<f64>) -> f64 {
+    var s = 0.0f64;
+    for i in 0usize..x.len() {
+        s = s.max(math.abs(x[i].*));
+    }
+    s
+}
+
+impl State {
+    fn bind(w: Slice<f64>, n: usize, m: usize) -> &w Self {
+        let tail = w.subslice_from(5usize * n).unwrap();
+        Self {
+            x: part(w, 0usize, n),
+            dual_r: part(w, 1usize, n),
+            dx: part(w, 2usize, n),
+            rhs: part(w, 3usize, n),
+            temp: part(w, 4usize, n),
+            slack: part(tail, 0usize, m),
+            dual: part(tail, 1usize, m),
+            primal_r: part(tail, 2usize, m),
+            central_r: part(tail, 3usize, m),
+            ds: part(tail, 4usize, m),
+            dz: part(tail, 5usize, m),
+        }
+    }
+
+    fn residual(*self, p: ConvexProgram) -> !InteriorErr f64 {
+        let n = self.x.len();
+        let m = self.dual.len();
+        var gap = 0.0f64;
+        for i in 0usize..n {
+            var v = p.linear[i].*;
+            for j in 0usize..n {
+                v += p.q(i, j) * self.x[j].*;
+            }
+            for k in 0usize..m {
+                v -= p.matrix[k * n + i].* * self.dual[k].*;
+            }
+            self.dual_r[i].* = v;
+        }
+        for k in 0usize..m {
+            let s = self.slack[k].*;
+            let z = self.dual[k].*;
+            return error InteriorErr.Numerical while s <= 0.0f64 or z <= 0.0f64;
+            var v = -p.floor[k].* - s;
+            for j in 0usize..n {
+                v += p.matrix[k * n + j].* * self.x[j].*;
+            }
+            self.primal_r[k].* = v;
+            self.central_r[k].* = s * z;
+            gap += s * z;
+        }
+        return error InteriorErr.Numerical while not finite(gap) or not valid(self.primal_r.*) or not valid(self.dual_r.*);
+        gap / m.as(f64)
+    }
+
+    fn assemble(*self, p: ConvexProgram, h: LowerCsc) {
+        let n = self.x.len();
+        for j in 0usize..n {
+            for slot in h.offsets[j].*..h.offsets[j + 1usize].* {
+                let i = h.rows[slot].*;
+                var v = p.q(i, j);
+                for k in 0usize..self.dual.len() {
+                    v += p.matrix[k * n + i].* * p.matrix[k * n + j].* * (self.dual[k].* / self.slack[k].*);
+                }
+                h.values[slot].* = v;
+            }
+        }
+    }
+
+    -- Eliminate ds and dz. The affine and corrected right-hand sides
+    -- share the same numeric factorization of Q + A' diag(z/s) A.
+    fn direction(
+        *self,
+        p: ConvexProgram,
+        factor: *SparseCholesky<.A = A, .allocator = alloc>,
+    ) -> !InteriorErr void where A :- Allocator, quote alloc: lift *A {
+        let n = self.x.len();
+        for i in 0usize..n {
+            var v = -self.dual_r[i].*;
+            for k in 0usize..self.dual.len() {
+                v -= p.matrix[k * n + i].* * ((self.central_r[k].* + self.dual[k].* * self.primal_r[k].*) / self.slack[k].*);
+            }
+            self.rhs[i].* = v;
+        }
+        factor.solve(self.rhs.*, self.temp.*, self.dx.*)! {
+            _ => return error InteriorErr.Numerical,
+        }
+        for k in 0usize..self.dual.len() {
+            var v = self.primal_r[k].*;
+            for i in 0usize..n {
+                v += p.matrix[k * n + i].* * self.dx[i].*;
+            }
+            self.ds[k].* = v;
+            self.dz[k].* = -(self.central_r[k].* + self.dual[k].* * v) / self.slack[k].*;
+        }
+        return error InteriorErr.Numerical while not valid(self.ds.*) or not valid(self.dz.*);
+    }
+
+    fn correct(*self, mu: f64) {
+        let a = length(self.slack.*, self.ds.*, 1.0f64);
+        let b = length(self.dual.*, self.dz.*, 1.0f64);
+        var affine = 0.0f64;
+        for k in 0usize..self.dual.len() {
+            affine += (self.slack[k].* + a * self.ds[k].*) * (self.dual[k].* + b * self.dz[k].*);
+        }
+        let ratio = (affine / self.dual.len().as(f64) / mu).clamp(0.0f64, 1.0f64);
+        let target = ratio * ratio * ratio * mu;
+        for k in 0usize..self.dual.len() {
+            self.central_r[k].* += self.ds[k].* * self.dz[k].* - target;
+        }
+    }
+
+    fn advance(*self) {
+        let a = length(self.slack.*, self.ds.*, 0.995f64);
+        let b = length(self.dual.*, self.dz.*, 0.995f64);
+        for i in 0usize..self.x.len() {
+            self.x[i].* += a * self.dx[i].*;
+        }
+        for k in 0usize..self.dual.len() {
+            self.slack[k].* += a * self.ds[k].*;
+            self.dual[k].* += b * self.dz[k].*;
+        }
+    }
+}
+
+pub struct Interior
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private work: Vec<f64, .A = A, .allocator = allocator>,
+    private n: usize,
+    private m: usize,
+    private steps: usize,
+}
+
+impl Interior<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn solve(p: ConvexProgram, tolerance: f64, budget: usize) -> !DecideAllocErr(alloc) !InteriorErr Self {
+        deliver_domain_alloc<alloc>(InteriorErr, Self.try_solve(p, tolerance, budget))
+    }
+
+    pub fn try_solve(p: ConvexProgram, tolerance: f64, budget: usize) -> ![AllocErr, InteriorErr] Self {
+        return error InteriorErr.Layout while not p.verify_invariants() or tolerance <= 0.0f64 or not finite(tolerance);
+        let n = p.linear.len();
+        let m = p.floor.len();
+        let size = 5usize * n + 6usize * m;
+        let work = Vec<f64, .A = A, .allocator = alloc>.try_with_capacity(size)!;
+        for i in 0usize..size {
+            work.try_push(0.0f64)!;
+        }
+        let cols = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n + 1usize)!;
+        let rows = Vec<usize, .A = A, .allocator = alloc>.new();
+        let vals = Vec<f64, .A = A, .allocator = alloc>.new();
+        cols.try_push(0usize)!;
+        for j in 0usize..n {
+            for i in j..n {
+                if p.coupled(i, j) {
+                    rows.try_push(i)!;
+                    vals.try_push(0.0f64)!;
+                }
+            }
+            cols.try_push(rows.len())!;
+        }
+        let mat = LowerCsc { offsets: cols.as_slice(), rows: rows.as_slice(), values: vals.as_slice() }
+        let factor =
+            SparseCholesky<.A = A, .allocator = alloc>.try_analyze(mat)! {
+                NotPositiveDefiniteErr.Layout => return error InteriorErr.Layout,
+                NotPositiveDefiniteErr.Pivot { original: _ } => return error InteriorErr.InvalidSystem,
+                NotPositiveDefiniteErr.Pattern => return error InteriorErr.InvalidSystem,
+                NotPositiveDefiniteErr.NonFinite => return error InteriorErr.Numerical,
+            }!;
+        let state = State.bind(work.as_slice(), n, m);
+        for k in 0usize..m {
+            state.slack[k].* = 1.0f64;
+            state.dual[k].* = 1.0f64;
+        }
+        var steps = 0usize;
+        while true {
+            let mu = state.residual(p)!;
+            if max_residual(state.primal_r) <= tolerance and max_residual(state.dual_r) <= tolerance and max_residual(state.central_r) <= tolerance {
+                break;
+            }
+            return error InteriorErr.IterationLimit while steps >= budget;
+            state.assemble(p, mat);
+            factor.factor(mat)! {
+                _ => return error InteriorErr.InvalidSystem,
+            }
+            state.direction(p, factor.ref)!;
+            state.correct(mu);
+            state.direction(p, factor.ref)!;
+            state.advance();
+            steps += 1usize;
+        }
+        Self { work: work, n: n, m: m, steps: steps }
+    }
+
+    pub spec fn primal_view(*self) -> MemoryView = self.work.sub_view(0usize, self.n.*);
+
+    pub fn primal(*self) -> &self.primal_view() Slice<f64>
+    where
+        outcomes read(self) and system(),
+    {
+        let w = self.work.as_slice();
+        w.slice(0usize, self.n.*).unwrap()
+    }
+
+    pub fn iterations(*self) -> usize = self.steps.*;
+
+    pub fn multiplier(*self, i: usize) -> ?f64 {
+        return null while i >= self.m.*;
+        self.work[5usize * self.n.* + self.m.* + i].*
+    }
+
+    pub fn verify_invariants(*self, p: ConvexProgram, tol: f64) -> bool {
+        let n = self.n.*;
+        let m = self.m.*;
+        return false while not p.verify_invariants() or n != p.linear.len() or m != p.floor.len() or tol <= 0.0f64 or not finite(tol);
+        for i in 0usize..n {
+            var lhs = p.linear[i].*;
+            var rhs = 0.0f64;
+            for j in 0usize..n {
+                lhs += p.q(i, j) * self.work[j].*;
+            }
+            for k in 0usize..m {
+                rhs += p.matrix[k * n + i].* * self.multiplier(k).unwrap();
+            }
+            return false while not finite(lhs - rhs) or math.abs(lhs - rhs) > tol;
+        }
+        for k in 0usize..m {
+            var ax = 0.0f64;
+            for j in 0usize..n {
+                ax += p.matrix[k * n + j].* * self.work[j].*;
+            }
+            let s = self.work[5usize * n + k].*;
+            let z = self.multiplier(k).unwrap();
+            return false while s <= 0.0f64 or z <= 0.0f64 or not finite(ax - s * z);
+            return false while math.abs(ax - p.floor[k].* - s) > tol or s * z > tol;
+        }
+        true
+    }
+}

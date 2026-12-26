@@ -1,0 +1,161 @@
+use alg_049.{ConvexProgram, Interior, InteriorErr}
+use builtin.math;
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+pure comptime fn reference() -> u64 {
+    var best = 0u64;
+    for i in 0..3 {
+        for j in 0..4 {
+            continue while i + j > 4;
+            let score = ((3 * i + 2 * j) * 100 + i * 10 + j).as(u64);
+            if score > best {
+                best = score;
+            }
+        }
+    }
+
+    -- The dual inequalities are u + v >= 3 and u >= 2 when the cap on y is slack.
+    var price = 100u64;
+    var witness = 0u64;
+    for u in 2..5 {
+        for v in 0..5 {
+            continue while u + v < 3;
+            let cost = (4 * u + 2 * v).as(u64);
+            if cost < price {
+                price = cost;
+                witness = (10 * u + v).as(u64);
+            }
+        }
+    }
+    best * 100u64 + witness
+}
+
+pub const EXPECTED: u64 = reference();
+
+struct Fixture {}
+
+fn evaluate() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let c: Array<f64, 2> = [-3, -2];
+    let a: Array<f64, 10> = [-1, -1, -1, 0, 0, -1, 1, 0, 0, 1];
+    let b: Array<f64, 5> = [-4, -2, -3, 0, 0];
+    let q: Array<f64, 0> = [];
+    let p = ConvexProgram { quadratic: q.as_slice(), linear: c.as_slice(), matrix: a.as_slice(), floor: b.as_slice() }
+    let result =
+        Interior<.A = A, .allocator = alloc>.try_solve(p, 0.000000001f64, 30usize)! {
+            InteriorErr.Layout => abort(),
+            InteriorErr.Numerical => abort(),
+            InteriorErr.IterationLimit => abort(),
+            InteriorErr.InvalidSystem => abort(),
+        }!;
+    assert(result.verify_invariants(p, 0.00000001f64) and result.iterations() > 1usize);
+    assert(math.abs(result.multiplier(0usize).unwrap() - 2.0f64) < 0.0000001f64);
+    assert(math.abs(result.multiplier(1usize).unwrap() - 1.0f64) < 0.0000001f64);
+    let witness = (result.multiplier(0usize).unwrap() * 10.0f64 + result.multiplier(1usize).unwrap() + 0.5f64).as(u64);
+    let x = result.primal();
+    let point = (310.0f64 * x[0usize].* + 201.0f64 * x[1usize].* + 0.5f64).as(u64);
+    point * 100u64 + witness
+}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(evaluate<A, allocator>())
+    }
+}
+
+struct Step {
+    target: u64,
+    upper: u64,
+    weight: u64,
+}
+
+impl Draw for Step {
+    fn draw() -> #Random !TestErr Self {
+        Self { target: Random()# % 13u64, upper: 2u64 + Random()# % 7u64, weight: 1u64 + Random()# % 5u64 }
+    }
+}
+
+struct Path {
+    valid: bool,
+}
+
+impl NaiveOracle<Step, u64> for Path {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, s: *Step) -> u64 {
+        let w = s.weight.*.as(f64);
+        let q: Array<f64, 1> = [2.0f64 * w];
+        let c: Array<f64, 1> = [-2.0f64 * w * s.target.*.as(f64)];
+        let a: Array<f64, 2> = [1, -1];
+        let b: Array<f64, 2> = [1, -s.upper.*.as(f64)];
+        let p = ConvexProgram { quadratic: q.as_slice(), linear: c.as_slice(), matrix: a.as_slice(), floor: b.as_slice() }
+        let result = Interior.solve(p, 0.000000001f64, 40usize).unwrap();
+        self.valid.* = result.verify_invariants(p, 0.00000001f64);
+        (result.primal()[0usize].* + 0.5f64).as(u64)
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct Grid {
+    valid: bool,
+}
+
+impl NaiveOracle<Step, u64> for Grid {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, s: *Step) -> u64 {
+        var best = u64.MAX;
+        var pos = 0u64;
+        for i in 1u64..(s.upper.* + 1u64) {
+            let d = i.abs_diff(s.target.*);
+            let score = s.weight.* * d * d;
+            if score < best {
+                best = score;
+                pos = i;
+            }
+        }
+        self.valid.* = pos == s.target.*.max(1u64).min(s.upper.*);
+        pos
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+pub fn run() -> u64 {
+    let storage = scratch_bytes(65536usize);
+    assert(check_allocators(Fixture, storage.as_slice()).unwrap() > 0usize);
+    assert(check_oracle(Path, Grid, Step, u64, .label = "ALG-049", .seed = 49u64).unwrap() matches null);
+    let value: u64 = Fixture.run();
+    assert(value == EXPECTED);
+    value
+}
+
+test compare_kkt_and_integer_optima {
+    assert(run() == 102221u64);
+}
+
+test coupled_quadratic_and_singular_system {
+    let q: Array<f64, 4> = [2, 1, 1, 2];
+    let a: Array<f64, 2> = [1, 1];
+    let c: Array<f64, 2> = [0, 0];
+    let b: Array<f64, 1> = [2];
+    let p = ConvexProgram { quadratic: q.as_slice(), linear: c.as_slice(), matrix: a.as_slice(), floor: b.as_slice() }
+    assert(Interior.solve(p, 0.00000001f64, 0usize) matches error InteriorErr.IterationLimit);
+    let s = Interior.solve(p, 0.00000001f64, 40usize).unwrap();
+    assert(s.verify_invariants(p, 0.0000001f64));
+    assert(math.abs(s.primal()[0usize].* - 1.0f64) < 0.0000001f64);
+    assert(math.abs(s.multiplier(0usize).unwrap() - 3.0f64) < 0.000001f64);
+    q[0usize].* = 0.0f64;
+    q[1usize].* = 0.0f64;
+    q[2usize].* = 0.0f64;
+    a[0usize].* = 0.0f64;
+    assert(Interior.solve(p, 0.00000001f64, 8usize) matches error InteriorErr.InvalidSystem);
+}
