@@ -696,3 +696,140 @@ test editor_contract_retry_matches_cold_after_owner_and_method_changes {
         }
     }
 }
+
+-- One failing body blocks private peers and their public callers. A
+-- second, independent interface error must still appear on every edit.
+-- Compare the same files and positions with a fresh engine throughout.
+test editor_body_replay_tracks_unfinished_jobs_across_group_recovery {
+    var live = session();
+    let root = project.absolute("compiler-neo/driver/fixtures/wave5/app").unwrap();
+    let main = std.path.join_paths(root.as_str(), "main.fl");
+    let left = std.path.join_paths(root.as_str(), "left.fl");
+    let right = std.path.join_paths(root.as_str(), "right.fl");
+    let other = std.path.join_paths(root.as_str(), "other.fl");
+    let paths = [main.as_str(), left.as_str(), right.as_str(), other.as_str()];
+    let req = SemanticRequest { path: root.as_str() }
+    let entry = "pub mod left; pub mod right; pub mod other; pub fn main()->u32 { 0u32 }";
+    let broken = "fn local()->u32 { false } pub fn use_local()->u32 { local() }";
+    let fixed = "fn local()->u32 { 4u32 } pub fn use_local()->u32 { local() }";
+    let peer = "fn other_local()->u32 { 1u32 } pub fn peer()->u32 { other_local() } ";
+    let first = std.fmt.format("{}pub fn bad()->u32 {{ true }}", peer);
+    let second = std.fmt.format("{}pub fn bad()->u32 {{ 2u32 }}", peer);
+
+    for i in 0usize..6usize {
+        let a = if i < 2usize or i == 4usize { broken } else { fixed }
+        let b = if i < 3usize { first.as_str() } else { second.as_str() }
+        let c = if i == 0usize { "pub fn edit()->bool { false }" } else { "pub fn edit()->bool { true }" }
+        let texts = [entry, a, b, c];
+        var cold = session();
+        for j in 0usize..paths.len() {
+            cold.set_overlay(paths[j].*, texts[j].*).unwrap();
+            if i == 0usize or (i == 1usize and j == 3usize)
+                or ((i == 2usize or i >= 4usize) and j == 1usize)
+                or (i == 3usize and j == 2usize)
+            {
+                live.set_overlay(paths[j].*, texts[j].*).unwrap();
+            }
+        }
+        let before = live.check_stats();
+        let current = live.execute_semantic(.check_cmd, req).unwrap();
+        let reference = cold.execute_semantic(.check_cmd, req).unwrap();
+        std.panic.assert_eq(current.exit_code, reference.exit_code);
+        std.panic.assert_eq(current.exit_code, if i == 3usize or i == 5usize { 0i32 } else { 1i32 });
+        std.panic.assert_eq(current.diagnostics.len(), reference.diagnostics.len());
+        for j in 0usize..current.diagnostics.len() {
+            std.panic.assert_eq(current.diagnostics[j].code.number.*, reference.diagnostics[j].code.number.*);
+            std.panic.assert_eq(current.diagnostics[j].primary.*, reference.diagnostics[j].primary.*);
+            std.panic.assert_eq(current.diagnostics[j].message.as_str(), reference.diagnostics[j].message.as_str());
+        }
+
+        let unfinished = live.ref.state.epochs[0usize].incomplete.len();
+        if i < 2usize {
+            std.panic.assert_eq(current.diagnostics.len(), 2usize);
+            std.panic.assert_eq(unfinished, 5usize, .message = "private group, consumers and failed public body");
+        }
+        if i == 1usize {
+            std.panic.assert(live.check_stats().reused_files >= before.reused_files + 4usize);
+            std.panic.assert(live.check_stats().reused_bodies > before.reused_bodies);
+        }
+        if i == 2usize {
+            std.panic.assert_eq(unfinished, 1usize, .message = "only the independent public error remains");
+        }
+        if current.exit_code == 0i32 {
+            std.panic.assert_eq(unfinished, 0usize);
+        }
+    }
+}
+
+test editor_private_failure_withholds_an_unchanged_sibling_consumer {
+    var live = session();
+    let root = project.absolute("compiler-neo/driver/fixtures/wave5/app").unwrap();
+    let main = std.path.join_paths(root.as_str(), "main.fl");
+    let left = std.path.join_paths(root.as_str(), "left.fl");
+    let right = std.path.join_paths(root.as_str(), "right.fl");
+    let req = SemanticRequest { path: root.as_str() }
+    let entry = "pub mod left; pub mod right; pub fn main()->u32 { 0u32 }";
+    let sibling = "fn helper()->u32 { 1u32 } pub fn leak(x:str)->str { let _ = helper(); x }";
+    live.set_overlay(main.as_str(), entry).unwrap();
+    live.set_overlay(right.as_str(), sibling).unwrap();
+
+    for i in 0usize..3usize {
+        let text = if i == 1usize { "fn local()->u32 { false }" } else { "fn local()->u32 { 1u32 }" }
+        var cold = session();
+        cold.set_overlay(main.as_str(), entry).unwrap();
+        cold.set_overlay(left.as_str(), text).unwrap();
+        cold.set_overlay(right.as_str(), sibling).unwrap();
+        live.set_overlay(left.as_str(), text).unwrap();
+        let current = live.execute_semantic(.check_cmd, req).unwrap();
+        let reference = cold.execute_semantic(.check_cmd, req).unwrap();
+        std.panic.assert_eq(current.exit_code, 1i32);
+        std.panic.assert_eq(current.diagnostics.len(), reference.diagnostics.len());
+        std.panic.assert_eq(current.diagnostics.len(), 1usize);
+        std.panic.assert_eq(current.diagnostics[0usize].primary.*, reference.diagnostics[0usize].primary.*);
+        let number = current.diagnostics[0usize].code.number.*;
+        std.panic.assert_eq(number, if i == 1usize { 2202u16 } else { 7304u16 });
+    }
+}
+
+test editor_contract_replay_keeps_parse_warnings_in_unrelated_input {
+    var live = session();
+    let root = project.absolute("compiler-neo/driver/fixtures/wave5/app").unwrap();
+    let numbers = project.absolute("compiler-neo/driver/fixtures/wave5/numbers/lib.fl").unwrap();
+    let main = std.path.join_paths(root.as_str(), "main.fl");
+    let other = std.path.join_paths(root.as_str(), "other.fl");
+    let req = SemanticRequest { path: root.as_str() }
+    let warning = "pub fn answer(x:u32)->u32 { if (x == 1u32) { 2u32 } else { x } }";
+    let broken = "pub mod other; pub fn get(p:*u32)->u32 where outcomes 3u32 { p.* }";
+    let fixed = "pub mod other; pub fn get(p:*u32)->u32 where outcomes read(p) { p.* }";
+    live.set_overlay(numbers.as_str(), warning).unwrap();
+    live.set_overlay(main.as_str(), broken).unwrap();
+
+    for i in 0usize..3usize {
+        if i == 2usize {
+            live.set_overlay(main.as_str(), fixed).unwrap();
+        } else {
+            let text = if i == 0usize { "pub fn ok()->bool { true }" } else { "pub fn ok()->bool { false }" }
+            live.set_overlay(other.as_str(), text).unwrap();
+        }
+        let before = live.check_stats();
+        let result = live.execute_semantic(.check_cmd, req).unwrap();
+        std.panic.assert_eq(result.exit_code, if i == 2usize { 0i32 } else { 1i32 });
+        std.panic.assert_eq(result.diagnostics.len(), if i == 2usize { 1usize } else { 2usize });
+        var warnings = 0usize;
+        for j in 0usize..result.diagnostics.len() {
+            let d = result.diagnostics[j];
+            if d.code.* == luna_base.diag_codes.W2901 {
+                std.panic.assert_eq(result.ref.sources.name(d.primary.file.*).unwrap(), numbers.as_str());
+                std.panic.assert(not d.suggestions.is_empty());
+                warnings += 1usize;
+            }
+        }
+        std.panic.assert_eq(warnings, 1usize);
+        if i < 2usize {
+            std.panic.assert(live.ref.state.epochs[0usize].stopped_at_contracts.*);
+        }
+        if i != 0usize {
+            std.panic.assert(live.check_stats().reused_files > before.reused_files);
+        }
+    }
+}

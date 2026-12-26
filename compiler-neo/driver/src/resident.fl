@@ -200,6 +200,7 @@ struct Epoch {
     retry_from: ?usize = null,
     stopped_at_contracts: bool = false,
     contract_files: Vec<usize> = Vec<usize>.new(),
+    incomplete: Vec<DeclId> = Vec<DeclId>.new(),
     syntax: luna_resolve.SyntaxCache,
     hirs: Vec<luna_hir.FileHir>,
     bytes: usize,
@@ -464,12 +465,18 @@ fn retry_boundary(
             return null while i >= first;
         }
     }
-    return null while first == 0usize or first == count;
+    return null while (first == 0usize and edit.incomplete.is_empty()) or first == count;
     return null while diags.len() <= nav.front_messages.len();
     var reported = false;
     for i in nav.front_messages.len()..diags.len() {
         let file = edit.physical(diags[i].primary.file.*);
         return null while file < first or file >= count;
+        if not edit.incomplete.is_empty() {
+            -- Only incomplete jobs are replayed. A warning or an error
+            -- outside the owning files has no such provenance.
+            return null while diags[i].severity.* != .error_sev
+                or not edit.incomplete_files.get(file).unwrap_or(false);
+        }
         if not edit.contract_files.is_empty() {
             -- No diagnostic outside the known failed files can disappear
             -- when only those registrations are retried. A warning or a
@@ -526,7 +533,12 @@ fn adopt(epoch: Epoch, project: *Project, map: *SourceMap, fc: *Fcu, rev: *Revis
     rev.warm_revisions.* = epoch.warm_revisions + 1usize;
     let _ = world.verify_or_invalidate(epoch.root, inputs.as_slice());
     rev.resume_bodies.* = epoch.stopped_at_contracts;
-    let suffix = if epoch.contract_files.is_empty() { epoch.retry_from.unwrap_or(usize.MAX) } else { usize.MAX }
+    let suffix = if epoch.contract_files.is_empty() and epoch.incomplete.is_empty() {
+        epoch.retry_from.unwrap_or(usize.MAX)
+    } else {
+        usize.MAX
+    }
+    rev.pending_bodies.* = epoch.incomplete;
     rev.collect(world.ref, map.len(), suffix);
     -- Keep the full inverse dependency closure of real source edits.
     -- No ordinary contract job consumes another job from the same
@@ -788,16 +800,15 @@ impl Session {
             return while diags[i].code.* == luna_base.diag_codes.E3015;
         }
         -- Failed editor queries expose diagnostics and navigation only.
-        -- Only a diagnostic check can retain completed phases of earlier
-        -- packages. The failed suffix is always retried before any new
-        -- analysis. Same-revision queries still require a successful code
-        -- to perform type inference.
+        -- Only a diagnostic check can retain completed phases. Every
+        -- unfinished unit must be scheduled again on the next edit.
+        -- Same-revision inference requires a successful check.
         if self.editor.* and code != 0i32 {
             if revision.retry_from is first? do {
                 if timings.is_enabled() {
                     eprintln(
-                        "[resident] retry_from={} contracts={} failed_files={}",
-                        first, revision.stopped_at_contracts, revision.contract_files.len(),
+                        "[resident] retry_from={} contracts={} failed_files={} incomplete={}",
+                        first, revision.stopped_at_contracts, revision.contract_files.len(), revision.incomplete.len(),
                     );
                 }
             } else {
@@ -820,6 +831,7 @@ impl Session {
         let sources = if expanded or self.editor.* { map.duplicate() } else { SourceMap.new() }
         let bytes = if self.editor.* {
             snapshot_bytes(fc.ref, sources.ref, navigation.ref, revision.ref)
+                + revision.incomplete.len() * Type.size_of(DeclId)
         } else {
             0usize
         }
@@ -864,6 +876,11 @@ impl Session {
                     world: fc,
                     warm_revisions: revision.warm_revisions,
                     retry_from: revision.retry_from,
+                    incomplete: if revision.retry_from.is_some() {
+                        revision.incomplete
+                    } else {
+                        Vec<DeclId>.new()
+                    },
                     stopped_at_contracts: revision.stopped_at_contracts and revision.retry_from.is_some(),
                     contract_files: if revision.retry_from.is_some() {
                         revision.contract_files

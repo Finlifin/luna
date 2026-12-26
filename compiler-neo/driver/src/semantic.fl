@@ -2335,6 +2335,14 @@ fn process(
     -- scanning, resolution and lowering on the next revision.
     if navigation.ready {
         navigation.semantic_clean = diags.len() == navigation.front_messages.len();
+        if code != 0i32 and timings.is_enabled() {
+            eprintln(
+                "[resident] retry_inputs clean={} front={} total={} package={} sysroot={} isolated={} incomplete={}",
+                navigation.clean_lowering, navigation.front_messages.len(), diags.len(),
+                edit.failed_package.unwrap_or(usize.MAX), project.sysroot_count,
+                edit.contract_files.len(), edit.incomplete.len(),
+            );
+        }
         if code != 0i32 and edit.failed_package.is_some() {
             let first = resident.retry_boundary(edit.ref, project.ref, navigation.ref, diags.ref);
             edit.retry_from = first;

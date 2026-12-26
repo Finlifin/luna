@@ -636,29 +636,84 @@ impl Progress {
     }
 }
 
--- A package is reusable only after every scheduled body and proof
--- reached its successful terminal state. Keep no inference from a
--- session which still carries cycle, mapped or synthetic state.
-fn recoverable_prefix(fc: *Fcu, locals: Slice<Pending>, interfaces: Slice<Pending>) -> ?usize {
-    return null while fc.wait_graph.cycle_count() != 0usize
+-- Private verification publishes an entire group at once. Record every
+-- unfinished member, including successful bodies blocked by a sibling and
+-- public jobs suppressed by unavailable private summaries. Only a completed
+-- proof and its summary can remove a job from the next wave.
+fn retain_jobs(
+    fc: *Fcu,
+    edit: *revisions.Revision,
+    inputs: Slice<UnitInput>,
+    locals: Slice<Pending>,
+    interfaces: Slice<Pending>,
+    discharged: bool,
+) {
+    if timings.is_enabled() {
+        eprintln(
+            "[resident] retry_check callbacks={} cycles={} synthetic={} images={}",
+            discharged, fc.wait_graph.cycle_count(), fc.decls.synth_count(), fc.mounted_image_count(),
+        );
+    }
+    return while not discharged or fc.wait_graph.cycle_count() != 0usize
         or fc.decls.synth_count() != 0usize or fc.mounted_image_count() != 0usize;
     var first = usize.MAX;
+    var files = Vec<bool>.with_capacity(edit.source_count.*);
+    for _ in 0usize..edit.source_count.* { files.push(false); }
+    var retry = Vec<DeclId>.new();
     for batch in [locals, interfaces] {
         for i in 0usize..batch.len() {
             let item = batch[i].*;
             let id = item.decl;
-            let body = luna_fcu.AnalUnit.of(.fn_body, id.raw_u32());
-            let proof = luna_fcu.AnalUnit.of(.fn_verify, id.raw_u32());
-            if fc.units.status(body) != .done or fc.units.status(proof) != .done
-                or fc.decls.summary(id).is_none()
-            {
-                return null while item.pkg == usize.MAX;
-                first = first.min(item.pkg);
+            let body = fc.units.status(luna_fcu.AnalUnit.of(.fn_body, id.raw_u32()));
+            let proof = fc.units.status(luna_fcu.AnalUnit.of(.fn_verify, id.raw_u32()));
+            if proof == .done {
+                return while body != .done or fc.decls.summary(id).is_none();
+                continue;
+            }
+            return while item.pkg == usize.MAX or fc.decls.summary(id).is_some()
+                or body == .in_progress or body == .poisoned or proof == .in_progress or proof == .poisoned;
+            -- A completed body remains immutable and can enter verification
+            -- again. A failed body cannot have published a payload.
+            return while (body == .done) != fc.decls.body(id).is_some();
+            let physical = edit.physical(inputs[item.source].hir.*.file.*);
+            return while physical >= files.len();
+            files[physical].* = true;
+            retry.push(id);
+            first = first.min(item.pkg);
+        }
+    }
+    return while first == usize.MAX;
+    edit.failed_package.* = first;
+    edit.incomplete.* = retry;
+    edit.incomplete_files.* = files;
+}
+
+-- Dirty sources have already reset their products. For a clean source
+-- reset only terminal failures. Successful bodies in incomplete proof
+-- groups are still owned by the same FCU and keep their signatures,
+-- contracts, source positions and body expressions.
+fn replay_jobs(fc: *Fcu, pending: Slice<DeclId>) -> !DriverErr Vec<bool> {
+    var mask = Vec<bool>.new();
+    return mask while pending.is_empty();
+    for _ in 0usize..fc.decls.len() { mask.push(false); }
+    let empty = Vec<luna_fcu.Observation>.new();
+    for i in 0usize..pending.len() {
+        let id = pending[i].*;
+        return error DriverErr.CompilationFailed while id.index() >= mask.len();
+        mask[id.index()].* = true;
+        let units = [
+            luna_fcu.AnalUnit.of(.fn_body, id.raw_u32()),
+            luna_fcu.AnalUnit.of(.fn_verify, id.raw_u32()),
+        ];
+        for unit in units {
+            let state = fc.units.status(unit);
+            continue while state == .done or state == .unstarted;
+            let _ = fc.try_verify_or_invalidate(unit, empty.as_slice())! {
+                _ => return error DriverErr.CompilationFailed,
             }
         }
     }
-    return null while first == 0usize or first == usize.MAX;
-    first
+    mask
 }
 
 fn analyze_inputs(
@@ -754,9 +809,15 @@ fn analyze_inputs(
     -- or ordinary bodies ran. Reuse completed registrations only. Even
     -- the clean prefix must enter every subsequent wave after repair.
     let resume_bodies = refreshing and revision.unwrap().resume_bodies.*;
+    let replay = if refreshing {
+        replay_jobs(fc, revision.unwrap().pending_bodies.as_slice())!
+    } else {
+        Vec<bool>.new()
+    }
     for i in 0usize..inputs.len() {
         let registered = refreshing and not revision.unwrap().changed[i].*;
-        continue while registered and not resume_bodies;
+        let retry_only = registered and not resume_bodies;
+        continue while retry_only and replay.is_empty();
         let input = inputs[i].*;
 
         for j in 0usize..input.range.len_usize() {
@@ -765,6 +826,7 @@ fn analyze_inputs(
                 matches .fn_def or .fn_decl or .test_def or .case_def or .predicate_def);
             continue while derivations.template_member(input, owner)!;
             let id = input.decl(j).unwrap();
+            continue while retry_only and not replay[id.index()].*;
             var job = Pending { source: i, module: input.hir.module.*.index(), decl: id }
             if not registered {
                 if owner.modifiers.is_spec {
@@ -778,7 +840,7 @@ fn analyze_inputs(
             let body? = owner.body else { continue; }
             job.pkg = if fc.decls.source(id) is src? do { src.pkg.index() } else { usize.MAX }
             job.weight = body_weight(input, body);
-            if verify_units.exit_candidate(input, id) {
+            if not retry_only and verify_units.exit_candidate(input, id) {
                 exits.push(job);
             }
             if
@@ -821,6 +883,13 @@ fn analyze_inputs(
     progress.ref.start("contracts", contracts.len());
     run_units(fc, inputs, pool, cancel, contracts.as_slice(), .contracts, invalid_contract.share())!;
     if invalid_contract.any() {
+        if timings.is_enabled() {
+            eprintln(
+                "[resident] retry_contract cycles={} synthetic={} images={} refresh={} resume={}",
+                fc.wait_graph.cycle_count(), fc.decls.synth_count(), fc.mounted_image_count(),
+                refreshing, resume_bodies,
+            );
+        }
         -- Starting from a previously verified revision could leave
         -- published bodies in the clean prefix. Replaying their proofs
         -- is not idempotent, so only resume an initial contract wave.
@@ -890,6 +959,7 @@ fn analyze_inputs(
     progress.ref.start("private", local.len());
     var checks = luna_verify.CallbackChecks.new();
     var unavailable = Vec<usize>.new();
+    var failed_packages = Vec<usize>.new();
     while start < local.len() {
         cancellation.checkpoint(cancel)!;
         let pkg = local[start].pkg.*;
@@ -922,6 +992,9 @@ fn analyze_inputs(
             }
         }
         if not complete {
+            if refreshing and pkg != usize.MAX {
+                failed_packages.push(pkg);
+            }
             for bi in 0usize..batch.len() {
                 let m = batch[bi].module.*;
                 if not unavailable.as_slice().contains(m.ref) {
@@ -930,6 +1003,28 @@ fn analyze_inputs(
             }
         }
         start = end;
+    }
+
+    -- A cold check groups all private functions of a package, including
+    -- those in other modules. An incremental failure must withhold the
+    -- same public checks even when only some of that group ran again.
+    if not failed_packages.is_empty() {
+        for i in 0usize..inputs.len() {
+            let input = inputs[i].*;
+            let pkg = input.hir.pkg.*.index();
+            continue while not failed_packages.as_slice().contains(pkg.ref);
+            let module = input.hir.module.*.index();
+            continue while unavailable.as_slice().contains(module.ref);
+            for j in 0usize..input.range.len_usize() {
+                let owner = input.hir.owners_slice()[j].*;
+                continue while owner.body.is_none() or not (owner.item_tag
+                    matches .fn_def or .test_def or .case_def or .predicate_def);
+                continue while derivations.template_member(input, owner)!;
+                continue while luna_verify.boundary(fc, input.decl(j).unwrap());
+                unavailable.push(module);
+                break;
+            }
+        }
     }
 
     -- No public consumer may use a private batch until its calls
@@ -1035,8 +1130,8 @@ fn analyze_inputs(
     progress.ref.start("finished", unavailable.len());
     if not unavailable.is_empty() or failed.any() {
         if revision is edit? do {
-            if discharged and edit.syntax_budget.* != 0usize {
-                edit.failed_package.* = recoverable_prefix(fc, locals, public_jobs);
+            if edit.syntax_budget.* != 0usize {
+                retain_jobs(fc, edit, inputs, locals, public_jobs, discharged);
             }
         }
         return error DriverErr.CompilationFailed;

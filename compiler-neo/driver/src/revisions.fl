@@ -42,6 +42,11 @@ struct Revision {
     resume_bodies: bool = false,
     stopped_at_contracts: bool = false,
     contract_files: Vec<usize> = Vec<usize>.new(),
+    -- Input and output are separate. A new attempt may repair, add
+    -- or suppress a failure in a different verification group.
+    pending_bodies: Vec<DeclId> = Vec<DeclId>.new(),
+    incomplete: Vec<DeclId> = Vec<DeclId>.new(),
+    incomplete_files: Vec<bool> = Vec<bool>.new(),
     failed_package: ?usize = null,
     retry_from: ?usize = null,
 }
