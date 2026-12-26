@@ -1,0 +1,22 @@
+use std.prelude.*;
+
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+enum Id {
+    at: 0..0xFFFF_FFFF,
+}
+
+impl Clone for Id {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for Id {}
+
+impl Id {
+    pure fn index(self) -> usize = self'bitvec.as(usize);
+}
+
+pub use suite.{EXPECTED, run}
+pub use veb.VebTree;
+pub use yfast.YFastTrie;

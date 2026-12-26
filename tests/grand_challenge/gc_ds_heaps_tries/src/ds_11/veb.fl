@@ -1,0 +1,323 @@
+use ds_11.Id;
+use meta;
+use std.collections.HashMap;
+use std.mem.alloc_effect;
+use std.prelude.*;
+
+-- A singleton has no descendants. The minimum stays outside the clusters,
+-- so an insertion visits either an existing cluster or the summary.
+struct Node {
+    min: u64,
+    max: u64,
+    summary: ?Id,
+}
+
+derive Clone, Copy for Node;
+
+pure fn edge(parent: Id, high: u64) -> u64 = (parent'bitvec ++ high'bitvec[0..32]).as(u64);
+
+const WIDTHS: meta.List<usize> = [64usize, 32usize, 16usize, 8usize, 4usize, 2usize];
+
+fn split(comptime width: usize, key: u64) -> Tuple<u64, u64> {
+    inline for w in WIDTHS {
+        inline if w == width {
+            const half: usize = w / 2usize;
+            return (key'bitvec[half..w].as(u64), key'bitvec[0usize..half].as(u64));
+        }
+    }
+    unreachable()
+}
+
+fn join(comptime width: usize, high: u64, low: u64) -> u64 {
+    inline for w in WIDTHS {
+        inline if w == width {
+            const half: usize = w / 2usize;
+            return (high'bitvec[0usize..half] ++ low'bitvec[0usize..half]).as(u64);
+        }
+    }
+    unreachable()
+}
+
+struct Census {
+    nodes: usize,
+    edges: usize,
+}
+
+pub struct VebTree
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private nodes: Vec<Node, .A = A, .allocator = allocator>,
+    private clusters: HashMap<u64, Id, .A = A, .allocator = allocator>,
+    private root: ?Id,
+    private free: ?Id,
+    private size: usize,
+}
+
+impl VebTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn new() -> Self {
+        Self {
+            nodes: Vec<Node, .A = A, .allocator = alloc>.new(),
+            clusters: HashMap<u64, Id, .A = A, .allocator = alloc>.new(),
+            root: null,
+            free: null,
+            size: 0usize,
+        }
+    }
+
+    pub fn len(*self) -> usize = self.size.*;
+
+    fn singleton(*self, key: u64) -> Id {
+        let row = Node { min: key, max: key, summary: null }
+        if self.free.* is id? do {
+            self.free.* = self.nodes[id.index()].summary.*;
+            self.nodes[id.index()].* = row;
+            return id;
+        }
+        let id = Id.at(self.nodes.len().as(u32));
+        self.nodes.try_push(row).unwrap();
+        id
+    }
+
+    fn release(*self, id: Id) {
+        self.nodes[id.index()].summary.* = self.free.*;
+        self.free.* = id;
+    }
+
+    fn member(*self, id: Id, key: u64) -> bool where width: usize {
+        let node = self.nodes[id.index()].*;
+        return true while key == node.min or key == node.max;
+        inline if width == 1usize {
+            false
+        } else {
+            let (hi, lo) = split(width, key);
+            let child? = self.clusters.get(edge(id, hi)) else { return false; }
+            self.member<width / 2usize>(child, lo)
+        }
+    }
+
+    pub fn contains(*self, key: u64) -> bool {
+        let root? = self.root.* else { return false; }
+        self.member<64usize>(root, key)
+    }
+
+    fn add(*self, id: Id, key: u64) where width: usize {
+        let n = self.nodes[id.index()].*;
+        self.nodes[id.index()].min.* = key.min(n.min);
+        self.nodes[id.index()].max.* = key.max(n.max);
+        inline if width > 1usize {
+            let (hi, lo) = split(width, key.max(n.min));
+            let link = edge(id, hi);
+            if self.clusters.get(link) is child? do {
+                self.add<width / 2usize>(child, lo);
+                return;
+            }
+            let child = self.singleton(lo);
+            let old = self.clusters.try_insert(link, child).unwrap();
+            assert(old matches null);
+            if n.summary is summary? do {
+                self.add<width / 2usize>(summary, hi);
+            } else {
+                let summary = self.singleton(hi);
+                self.nodes[id.index()].summary.* = summary;
+            }
+        }
+    }
+
+    pub fn try_insert(*self, key: u64) -> !AllocErr bool
+    where
+        outcomes modify(self) and alloc_effect(alloc) and kill(self.nodes.buffer(), self.clusters.buffer()),
+    {
+        return false while self.contains(key);
+
+        -- Six splits create at most six cluster edges and one new summary.
+        -- Reserve before publishing even the minimum, including tombstones.
+        return error AllocErr.InvalidLayout while self.nodes.len() > 0xFFFF_FFFFusize - 7usize;
+        self.nodes.try_reserve(7usize)!;
+        if self.root.* is root? do {
+            self.clusters.try_reserve(6usize)!;
+            self.add<64usize>(root, key);
+        } else {
+            let root = self.singleton(key);
+            self.root.* = root;
+        }
+        self.size.* += 1usize;
+        true
+    }
+
+    pub fn insert(*self, key: u64) -> !DecideAllocErr(alloc) bool
+    where
+        outcomes modify(self) and alloc_effect(alloc) and kill(self.nodes.buffer(), self.clusters.buffer()),
+    {
+        deliver_alloc<alloc>(self.try_insert(key))
+    }
+
+    -- Only called for a present key. Return null when the node empties.
+    fn erase(*self, id: Id, key: u64) -> ?Id where width: usize {
+        let n = self.nodes[id.index()].*;
+        if n.min == n.max {
+            self.release(id);
+            return null;
+        }
+        inline if width == 1usize {
+            let left = 1u64 - key;
+            self.nodes[id.index()].* = Node { min: left, max: left, summary: null }
+        } else {
+            let summary = n.summary.unwrap();
+            var victim = key;
+            if key == n.min {
+                let first = self.nodes[summary.index()].min.*;
+                let child = self.clusters.get(edge(id, first)).unwrap();
+                victim = join(width, first, self.nodes[child.index()].min.*);
+                self.nodes[id.index()].min.* = victim;
+            }
+            let (hi, lo) = split(width, victim);
+            let link = edge(id, hi);
+            let child = self.clusters.get(link).unwrap();
+            if self.erase<width / 2usize>(child, lo) matches null {
+                let _ = self.clusters.remove(link);
+                let next = self.erase<width / 2usize>(summary, hi);
+                self.nodes[id.index()].summary.* = next;
+            }
+            if victim == n.max {
+                let current = self.nodes[id.index()].*;
+                var last = current.min;
+                if current.summary is s? do {
+                    let high = self.nodes[s.index()].max.*;
+                    let tail = self.clusters.get(edge(id, high)).unwrap();
+                    last = join(width, high, self.nodes[tail.index()].max.*);
+                }
+                self.nodes[id.index()].max.* = last;
+            }
+        }
+        id
+    }
+
+    pub fn remove(*self, key: u64) -> bool
+    where
+        outcomes modify(self) and alloc_effect(alloc) and kill(self.clusters.buffer()),
+    {
+        return false while not self.contains(key);
+        let root = self.erase<64usize>(self.root.*.unwrap(), key);
+        self.root.* = root;
+        self.size.* -= 1usize;
+        true
+    }
+
+    fn neighbor(*self, id: Id, key: u64, after: bool) -> ?u64 where width: usize {
+        let n = self.nodes[id.index()].*;
+        if after {
+            return n.min while key < n.min;
+            return null while key >= n.max;
+        } else {
+            return n.max while key > n.max;
+            return null while key <= n.min;
+        }
+        inline if width == 1usize {
+            if after { n.max } else { n.min }
+        } else {
+            let (hi, lo) = split(width, key);
+            if self.clusters.get(edge(id, hi)) is child? do {
+                let c = self.nodes[child.index()].*;
+                if (after and lo < c.max) or (not after and lo > c.min) {
+                    return join(width, hi, self.neighbor<width / 2usize>(child, lo, after).unwrap());
+                }
+            }
+            let high? = self.neighbor<width / 2usize>(n.summary.unwrap(), hi, after) else {
+                return null while after;
+                return n.min;
+            }
+            let other = self.clusters.get(edge(id, high)).unwrap();
+            let c = self.nodes[other.index()].*;
+            join(width, high, if after { c.min } else { c.max })
+        }
+    }
+
+    pub fn predecessor(*self, key: u64) -> ?u64 {
+        let root? = self.root.* else { return null; }
+        self.neighbor<64usize>(root, key, false)
+    }
+
+    pub fn successor(*self, key: u64) -> ?u64 {
+        let root? = self.root.* else { return null; }
+        self.neighbor<64usize>(root, key, true)
+    }
+
+    -- Count keys independently from the public traversal. The summary
+    -- enumerates exactly the high halves represented by nonempty children.
+    fn audit(*self, id: Id, count: *Census) -> ?usize where width: usize {
+        let node? = self.nodes.get(id.index()) else { return null; }
+        count.nodes.* += 1usize;
+        return null while count.nodes.* > self.nodes.len() or node.min > node.max;
+        return null while node.max'bitvec.shr(width.as(u32)) != 0;
+        inline if width == 1usize {
+            return null while node.summary != null;
+            if node.max == node.min { 1usize } else { 2usize }
+        } else {
+            let summary? = node.summary else {
+                return null while node.max != node.min;
+                return 1usize;
+            }
+            let groups? = self.audit<width / 2usize>(summary, count) else { return null; }
+            var high: ?u64 = self.nodes[summary.index()].min.*;
+            var last = node.min;
+            var total = 1usize;
+            for i in 0usize..groups {
+                let hi? = high else { return null; }
+                let child? = self.clusters.get(edge(id, hi)) else { return null; }
+                count.edges.* += 1usize;
+                let size? = self.audit<width / 2usize>(child, count) else { return null; }
+                let row = self.nodes[child.index()].*;
+                return null while join(width, hi, row.min) <= last;
+                last = join(width, hi, row.max);
+                total += size;
+                high = self.neighbor<width / 2usize>(summary, hi, true);
+            }
+            return null while high != null or last != node.max;
+            total
+        }
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        var count = Census { nodes: 0usize, edges: 0usize }
+        if self.root.* is root? do {
+            let size? = self.audit<64usize>(root, count.ref) else { return false; }
+            return false while size != self.len();
+        } else {
+            return false while self.len() != 0usize;
+        }
+        var it = self.free.*;
+        while it is id? do {
+            let row? = self.nodes.get(id.index()) else { return false; }
+            count.nodes += 1usize;
+            return false while count.nodes > self.nodes.len();
+            it = row.summary;
+        }
+        count.nodes == self.nodes.len() and count.edges == self.clusters.len()
+    }
+}
+
+test first_split {
+    let t = VebTree.new();
+    assert(t.insert(1u64));
+    assert(t.insert(4u64));
+    assert(t.insert(5u64));
+    assert(t.verify_invariants());
+    assert(t.successor(1u64).unwrap() == 4u64);
+    assert(t.predecessor(4u64).unwrap() == 1u64);
+    assert(t.remove(1u64));
+    assert(t.remove(5u64));
+    assert(t.remove(4u64));
+    assert(t.verify_invariants());
+}
+
+test bit_split {
+    let (a, b) = split(64usize, 42u64);
+    assert(a == 0u64 and b == 42u64);
+}
+
+test bit_join {
+    assert(join(64usize, 1u64, 42u64) == 4294967338u64);
+}

@@ -1935,3 +1935,4 @@ DR-0004 请在上述提交后一并合入 `codex/reviewed-semantics` 的 `b03474
 - [DS-23 局部优化档位](gc-wavelet-pipeline/README.md) 记录了公开 profile 属性在 Stage-0 的 E2001 和未通过的 F13 验收。
 - [ALG-015 静态数组长度求值](gc-ac-array-length/README.md) 对比了直接传入长度表达式与先绑定长度的两组编译期及原生特化行为。
 - [ALG-019 双运行时依赖](gc-span-owner-inference/README.md) 记录了同实例窗口被误拒与显式 owner 的对照。
+- [DS-11 递归位置参数](gc-veb-recursive-width/README.md) 记录了编译期宽度从 64 递归到 32 时被交付为 0 的最小复现。

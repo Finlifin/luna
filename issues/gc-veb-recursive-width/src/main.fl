@@ -1,0 +1,20 @@
+use std.prelude.*;
+
+struct Counter {}
+
+impl Counter {
+    fn descend(*self, comptime width: usize, remaining: usize) -> usize {
+        println("width {}", width);
+        return width while remaining == 0usize;
+        inline if width == 1usize {
+            width
+        } else {
+            self.descend(width / 2usize, remaining - 1usize)
+        }
+    }
+}
+
+test recursive_parameter {
+    let counter = Counter {}
+    assert(counter.descend(64usize, 6usize) == 1usize);
+}
