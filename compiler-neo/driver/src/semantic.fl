@@ -1153,7 +1153,10 @@ fn compile(
     .prof: ?*timings.PhaseTimings = null,
     .inc_ctx: ?*codegen_cache.IncrementalContext = null,
     .cancel: ?*cancellation.Token = null,
-) -> !DriverErr ?DeclId {
+) -> !DriverErr ?DeclId
+where
+    requires separated(revision'reach, union_view(project, sources, fc)),
+{
     timings.analysis_boundary("resolve");
     let t_res = timings.mark_opt(prof);
     let scope = resolve_inputs(
@@ -1166,6 +1169,9 @@ fn compile(
     )!;
     origins_out.extend_from_slice(scope.tree.expansions.as_slice());
     timings.add_resolve_us(prof, t_res);
+    if not has_errors(diags) {
+        if revision is edit? do { resident.activate_baseline(project, sources, fc, edit); }
+    }
     timings.analysis_boundary("hir");
     let t_hir = timings.mark_opt(prof);
     let files = lower_inputs(
@@ -1764,7 +1770,7 @@ fn process(
             if shared.begin_revision(req, project.ref, .checked, vfs) is old? do {
                 let epoch = shared.epochs.remove(old).unwrap();
                 if not cache or editor {
-                    resident.adopt(epoch, project.ref, sources.ref, fc.ref, edit.ref);
+                    resident.adopt(epoch, project.ref, sources.ref, fc.ref, edit.ref, .defer_check = editor);
                 }
             }
         }

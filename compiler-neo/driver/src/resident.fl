@@ -19,6 +19,7 @@ use requests.{DriverCommand, DriverErr, SemanticRequest}
 use resident_tests;
 use revisions.Revision;
 use source_map.{FileId, SourceMap}
+use std.mem.Box;
 use std.prelude.*;
 
 pub struct CheckStats {
@@ -196,7 +197,52 @@ enum Product {
 
 derive Clone, Copy, Eq for Product;
 
+-- The last checked inputs stay private while a recovered syntax tree
+-- answers navigation. No chains: a second parse error keeps the same
+-- baseline, never the preceding recovery's bindings or dependencies.
+struct Baseline {
+    root: AnalUnit,
+    bytes: usize,
+    retry_from: ?usize,
+    stopped_at_contracts: bool,
+    contract_files: Vec<usize>,
+    incomplete: Vec<DeclId>,
+    failures: Vec<jobs.FailedProof>,
+    hirs: Vec<luna_hir.FileHir>,
+    hits: Vec<outline.Hit>,
+    sources: SourceMap,
+    tree: ?luna_resolve.ModuleTree,
+}
+
+-- The visible FCU owns the append-only interner and no stale declarations.
+-- Both pools refer to its shared symbol keys. No mapped images are admitted.
+struct Suspended {
+    prior: Box<Baseline>,
+    units: luna_fcu.UnitTable,
+    deps: luna_fcu.DepGraph,
+    wait_graph: luna_fcu.WaitGraph,
+    decls: luna_fcu.DenseDeclTable,
+    impl_index: luna_fcu.FrozenImplIndex,
+    pool: luna_pool.SemanticPool,
+}
+
+fn suspend_world(fc: Fcu, prior: Box<Baseline>) -> Tuple<Fcu, Box<Suspended>> {
+    let visible = Fcu.with_strings(fc.target, fc.strings).unwrap();
+    let saved = Suspended {
+        prior: prior,
+        units: fc.units,
+        deps: fc.deps,
+        wait_graph: fc.wait_graph,
+        decls: fc.decls,
+        impl_index: fc.impl_index,
+        pool: fc.pool,
+    }
+    return (visible, Box<Suspended>.new(saved));
+}
+
 struct Epoch {
+    suspended: ?Box<Suspended> = null,
+    baseline_bytes: usize = 0usize,
     front_only: bool = false,
     retry_from: ?usize = null,
     stopped_at_contracts: bool = false,
@@ -251,19 +297,15 @@ fn failed_proof_bytes(groups: *Vec<jobs.FailedProof>) -> usize {
     bytes
 }
 
-fn snapshot_bytes(fc: *Fcu, map: *SourceMap, nav: *outline.Builder, revision: *Revision) -> usize {
+-- Charge the checked inputs separately from the current navigation
+-- index, syntax and interner. A suspended baseline keeps only the former.
+fn baseline_bytes(fc: *Fcu, map: *SourceMap, nav: *outline.Builder, revision: *Revision) -> usize {
     let usage = fc.capacity_telemetry();
-    var bytes = usage.string_bytes
-        + usage.local_terms * Type.size_of(luna_pool.TermId)
+    var bytes = usage.local_terms * Type.size_of(luna_pool.TermId)
         + usage.decl_count * Type.size_of(luna_fcu.DeclSource)
         + usage.summary_extra_words * Type.size_of(u32)
         + nav.hits.capacity() * Type.size_of(outline.Hit)
-        + nav.lookup.definitions.capacity() * Type.size_of(?usize)
-        + nav.lookup.names.storage_bytes()
-        + nav.lookup.members.storage_bytes()
-        + nav.lookup.calls.storage_bytes()
         + (if usage.decl_count == 0usize { 0usize } else { nav.lookup.body_bytes.* })
-        + revision.syntax.bytes.*
         + revision.hir_bytes.*;
     for i in 0usize..map.len() {
         let file = FileId.from_raw(i.as(u32)).unwrap();
@@ -523,15 +565,36 @@ fn retry_boundary(
     first
 }
 
-fn adopt(epoch: Epoch, project: *Project, map: *SourceMap, fc: *Fcu, rev: *Revision) {
+fn adopt(
+    epoch: Epoch, project: *Project, map: *SourceMap, fc: *Fcu, rev: *Revision,
+    .defer_check: bool = false,
+) {
     if not compatible(epoch.ref, project, fc) {
         if timings.is_enabled() {
             eprintln("[resident] rebuild=configuration epochs={}", epoch.warm_revisions);
         }
         return;
     }
-    rev.previous_syntax.* = epoch.syntax;
-    let world = epoch.world;
+    let baseline_bytes = epoch.baseline_bytes;
+    if rev.syntax_budget.* != 0usize {
+        rev.previous_syntax.* = epoch.syntax;
+    }
+    var world = epoch.world;
+    if defer_check and not epoch.front_only {
+        if epoch.suspended is boxed? do {
+            let saved = boxed.into_inner();
+            world.units = saved.units;
+            world.deps = saved.deps;
+            world.wait_graph = saved.wait_graph;
+            world.decls = saved.decls;
+            world.impl_index = saved.impl_index;
+            world.pool = saved.pool;
+            fc.* = world;
+            rev.warm_revisions.* = epoch.warm_revisions + 1usize;
+            rev.prior.* = saved.prior;
+            return;
+        }
+    }
     if epoch.front_only or (epoch.expanded and not epoch.navigation.ready)
         or (epoch.retry_from.is_none()
             and (epoch.code != 0i32 or (not epoch.messages.is_empty() and not epoch.navigation.semantic_clean)))
@@ -560,8 +623,43 @@ fn adopt(epoch: Epoch, project: *Project, map: *SourceMap, fc: *Fcu, rev: *Revis
         }
         return;
     }
-    let inputs = dependencies(project.configuration.*, map, project.original_files.*);
     rev.warm_revisions.* = epoch.warm_revisions + 1usize;
+    let nav = epoch.navigation;
+    let pending = defer_check and nav.ready and nav.clean_lowering
+        and not has_external_inputs(nav.ref.tree.expansions.as_slice());
+    let prior = Baseline {
+        root: epoch.root,
+        bytes: baseline_bytes,
+        retry_from: epoch.retry_from,
+        stopped_at_contracts: epoch.stopped_at_contracts,
+        contract_files: epoch.contract_files,
+        incomplete: epoch.incomplete,
+        failures: epoch.failures,
+        hirs: if nav.ready and nav.clean_lowering { epoch.hirs } else { Vec<luna_hir.FileHir>.new() },
+        hits: nav.hits,
+        sources: epoch.sources,
+        tree: if nav.ready { nav.tree } else { null },
+    }
+    fc.* = world;
+    if pending {
+        rev.prior.* = Box<Baseline>.new(prior);
+    } else {
+        apply_baseline(project, map, fc, rev, prior);
+    }
+}
+
+-- Invalidate against the last checked inputs only after successful
+-- resolution. The map may already contain macro output at this point.
+fn activate_baseline(project: *Project, map: *SourceMap, world: *Fcu, rev: *Revision)
+where
+    requires separated(rev, union_view(project, map, world)),
+{
+    let boxed? = rev.prior.take() else { return; }
+    apply_baseline(project, map, world, rev, boxed.into_inner());
+}
+
+fn apply_baseline(project: *Project, map: *SourceMap, world: *Fcu, rev: *Revision, epoch: Baseline) {
+    let inputs = dependencies(project.configuration.*, map, project.original_files.*);
     let _ = world.verify_or_invalidate(epoch.root, inputs.as_slice());
     rev.previous_failures.* = epoch.failures;
     rev.resume_bodies.* = epoch.stopped_at_contracts;
@@ -580,7 +678,7 @@ fn adopt(epoch: Epoch, project: *Project, map: *SourceMap, fc: *Fcu, rev: *Revis
         }
     }
     rev.pending_bodies.* = epoch.incomplete;
-    rev.collect(world.ref, map.len(), suffix);
+    rev.collect(world, project.original_files.*, suffix);
     -- Keep the full inverse dependency closure of real source edits.
     -- No ordinary contract job consumes another job from the same
     -- wave. A failed job alone need not invalidate a successful peer.
@@ -592,16 +690,12 @@ fn adopt(epoch: Epoch, project: *Project, map: *SourceMap, fc: *Fcu, rev: *Revis
         }
         rev.changed[index].* = true;
     }
-    let navigation = epoch.navigation;
-    rev.previous.* = navigation.hits;
-    if navigation.ready {
+    rev.previous.* = epoch.hits;
+    if epoch.tree is tree? do {
         rev.previous_sources.* = epoch.sources;
-        rev.previous_tree.* = navigation.tree;
-        if navigation.clean_lowering {
-            rev.hirs.* = epoch.hirs;
-        }
+        rev.previous_tree.* = tree;
+        rev.hirs.* = epoch.hirs;
     }
-    fc.* = world;
 }
 
 fn compatible(prev: *Epoch, project: *Project, fc: *Fcu) -> bool {
@@ -830,7 +924,7 @@ impl Session {
         req: SemanticRequest,
         project: *Project,
         map: *SourceMap,
-        fc: Fcu,
+        incoming: Fcu,
         code: i32,
         diags: *Vec<CompilerDiag>,
         product: Product,
@@ -842,6 +936,20 @@ impl Session {
         -- observe creation, permission changes or corrected encoding.
         for i in 0usize..diags.len() {
             return while diags[i].code.* == luna_base.diag_codes.E3015;
+        }
+        var suspended: ?Box<Suspended> = null;
+        var saved_bytes = 0usize;
+        var paused = false;
+        var fc = incoming;
+        if revision.ref.prior.take() is prior? do {
+            -- Only the recoverable resolver exit can bypass activation.
+            return while product != .editor or code == 0i32
+                or not frontend.has_errors(navigation.ref.front_messages);
+            saved_bytes = prior.ref.as_ptr().bytes.*;
+            let (fresh, saved) = suspend_world(fc, prior);
+            fc = fresh;
+            suspended = saved;
+            paused = true;
         }
         -- Failed editor queries expose diagnostics and navigation only.
         -- Only a diagnostic check can retain completed phases. Every
@@ -855,7 +963,7 @@ impl Session {
                         first, revision.stopped_at_contracts, revision.contract_files.len(), revision.incomplete.len(),
                     );
                 }
-            } else {
+            } else if not paused {
                 revisions.clear_products(fc.ref);
             }
         }
@@ -874,10 +982,19 @@ impl Session {
         copy_diagnostics(diags, messages.ref);
         let expanded = map.len() != project.original_files.*;
         let sources = if expanded or self.editor.* { map.duplicate() } else { SourceMap.new() }
-        let bytes = if self.editor.* {
-            snapshot_bytes(fc.ref, sources.ref, navigation.ref, revision.ref)
+        let retained = if self.editor.* {
+            baseline_bytes(fc.ref, sources.ref, navigation.ref, revision.ref)
                 + revision.incomplete.capacity() * Type.size_of(DeclId)
                 + (if revision.retry_from.is_some() { failed_proof_bytes(revision.ref.failures) } else { 0usize })
+        } else {
+            0usize
+        }
+        let bytes = if self.editor.* {
+            retained + saved_bytes + fc.strings.byte_len() + revision.syntax.bytes
+                + navigation.ref.lookup.definitions.capacity() * Type.size_of(?usize)
+                + navigation.ref.lookup.names.storage_bytes()
+                + navigation.ref.lookup.members.storage_bytes()
+                + navigation.ref.lookup.calls.storage_bytes()
         } else {
             0usize
         }
@@ -906,6 +1023,8 @@ impl Session {
             .epochs
             .push(
                 Epoch {
+                    suspended: suspended,
+                    baseline_bytes: retained,
                     syntax: revision.syntax,
                     hirs: revision.hirs,
                     bytes: bytes,

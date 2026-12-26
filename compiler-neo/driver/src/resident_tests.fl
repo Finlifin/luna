@@ -1276,3 +1276,65 @@ test editor_observes_folded_inherent_values_across_packages {
         }
     }
 }
+
+test editor_resumes_only_checked_inputs_after_incomplete_edits {
+    let root = project.absolute("compiler-neo/driver/fixtures/wave65_edit").unwrap();
+    let file = std.path.join_paths(root.as_str(), "src/lib.fl");
+    let api = std.path.join_paths(root.as_str(), "src/api.fl");
+    let req = SemanticRequest { path: root.as_str(), file: file.as_str(), recover_index: true }
+    let good = "pub mod api; pub mod unrelated; use api.load; pub fn read() -> u32 { load(42u32) }";
+    let broken = "pub mod api; pub mod unrelated; use api.load; pub fn draft() -> u32 { (load(42u32) }";
+    let mismatch = "\n\npub fn load(value: u32) -> u32 { true }";
+    for change_api in [false, true] {
+        var live = session();
+        live.set_overlay(file.as_str(), good).unwrap();
+        std.panic.assert_eq(live.execute_semantic(.check_cmd, req).unwrap().exit_code, 0i32);
+        let before = live.check_stats();
+        for i in 0usize..3usize {
+            let text = std.fmt.format("{} -- draft {}\n", broken, i);
+            live.set_overlay(file.as_str(), text.as_str()).unwrap();
+            if change_api and i == 1usize { live.set_overlay(api.as_str(), mismatch).unwrap(); }
+            let failure = live.execute_semantic(.check_cmd, req).unwrap();
+            std.panic.assert_eq(failure.exit_code, 1i32);
+            std.panic.assert(not failure.diagnostics.is_empty());
+            std.panic.assert_eq(live.ref.state.epochs[0usize].world.decls.len(), 0usize);
+            let outline = live.execute_semantic(.outline_cmd, req).unwrap();
+            std.panic.assert(outline.payload.contains("draft") and not outline.payload.contains("\"read\""));
+            std.panic.assert_eq(live.check_stats().retained_roots, 1usize);
+        }
+        let fixed = std.fmt.format("{}\n", good);
+        live.set_overlay(file.as_str(), fixed.as_str()).unwrap();
+        let actual = live.execute_semantic(.check_cmd, req).unwrap();
+        var fresh = session();
+        fresh.set_overlay(file.as_str(), fixed.as_str()).unwrap();
+        if change_api { fresh.set_overlay(api.as_str(), mismatch).unwrap(); }
+        let expected = fresh.execute_semantic(.check_cmd, req).unwrap();
+        std.panic.assert_eq(actual.exit_code, expected.exit_code);
+        std.panic.assert_eq(actual.diagnostics.len(), expected.diagnostics.len());
+        if change_api {
+            std.panic.assert_eq(actual.exit_code, 1i32);
+            std.panic.assert_eq(actual.diagnostics[0usize].code.number.*, luna_base.diag_codes.E2202.number);
+            std.panic.assert_eq(actual.diagnostics[0usize].primary.*, expected.diagnostics[0usize].primary.*);
+        } else {
+            std.panic.assert_eq(actual.exit_code, 0i32);
+        }
+        std.panic.assert(live.check_stats().reused_files > before.reused_files);
+    }
+}
+
+test editor_zero_syntax_budget_drops_trees_before_a_fresh_interner {
+    let root = project.absolute("compiler-neo/driver/fixtures/wave65_edit").unwrap();
+    let file = std.path.join_paths(root.as_str(), "src/lib.fl");
+    let api = std.path.join_paths(root.as_str(), "src/api.fl");
+    let req = SemanticRequest { path: root.as_str(), file: file.as_str() }
+    var live = session();
+    live.set_overlay(file.as_str(), "pub mod api; pub mod unrelated; pub fn read() -> u32 { api.load(1u32) }").unwrap();
+    let names = live.execute_semantic(.outline_cmd, req).unwrap();
+    std.panic.assert(names.payload.contains("read"));
+    live.set_resident_watermarks(resident.ResidentWatermarks { max_syntax_bytes: 0usize });
+    live.set_overlay(api.as_str(), "pub fn load(new_name: u32) -> u32 { new_name }").unwrap();
+    let current = live.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(current.exit_code, 0i32);
+    std.panic.assert_eq(live.check_stats().reused_syntax, 0usize);
+    std.panic.assert_eq(live.ref.state.epochs[0usize].syntax.bytes.*, 0usize);
+}

@@ -34,7 +34,7 @@ def sample(pid):
 
 def run(binary, root, source, needle, symbol, fixture, methods, *, profile=None, page_faults=False,
         queries_only=False, open_only=False, explicit_cache=True, jobs=None,
-        request_timeout=150, hint_lines=(), hot=0, edits=0, rename_rounds=0, disk_peers=False):
+        request_timeout=150, hint_lines=(), hot=0, edits=0, rename_rounds=0, disk_peers=False, repair=False):
     reserve = max(4096, memory("MemTotal:") * .10)
     if memory() < reserve:
         raise RuntimeError("insufficient available memory")
@@ -272,7 +272,20 @@ def run(binary, root, source, needle, symbol, fixture, methods, *, profile=None,
                 assert all(f.read_text() == originals[f] for f in editors)
                 if disk_peers:
                     assert all(f.read_text() == contents[f] for f in peers)
-            if not queries_only and not open_only and not rename_rounds:
+            if repair:
+                for version, extra in enumerate(("(", "((", "", "((", ""), 2):
+                    content = text[:needle_start] + extra + text[needle_start:]
+                    edit = dict(textDocument=dict(doc, version=version), contentChanges=[dict(text=content)])
+                    seen = []
+                    updates = call("textDocument/didChange", edit, notify=True, publication=True, seen=seen)
+                    codes = [x["code"] for x in updates]
+                    assert seen == [(doc["uri"], version, codes)], seen
+                    if extra:
+                        assert any(c.startswith("E2") for c in codes), (version, updates[:2])
+                    else:
+                        assert updates == diags, (version, updates[:2])
+                    print("repair", version, "diagnostics", codes, flush=True)
+            elif not queries_only and not open_only and not rename_rounds:
                 if fixture:
                     end = dict(line=line, character=start + len(symbol))
                     change = dict(range=dict(start=pos, end=end), text="")
@@ -362,12 +375,16 @@ if __name__ == "__main__":
     parser.add_argument("--page-faults", action="store_true",
                         help="sample userspace page faults instead of CPU time with --profile")
     parser.add_argument("--hot", type=int, default=0, help="repeat and compare warm queries")
+    parser.add_argument("--repair", action="store_true",
+                        help="break syntax repeatedly and compare both repairs with the initial diagnostics")
     parser.add_argument("--edits", type=int, default=0, help="alternate insertion and removal, one publication per edit")
     parser.add_argument("--rename-rounds", type=int, default=0,
                         help="rename and restore a function in all affected buffers, checking the target after each batch")
     parser.add_argument("--disk-peers", action="store_true",
                         help="rename closed dependencies by atomic saves in a private source copy")
     args = parser.parse_args()
+    if args.repair and (args.fixture or args.open_only or args.queries_only or args.edits or args.rename_rounds):
+        parser.error("--repair requires a project open without other edits")
     if args.disk_peers and not args.rename_rounds:
         parser.error("--disk-peers requires --rename-rounds")
     if args.rename_rounds < 0 or (args.rename_rounds and (args.fixture or args.queries_only or
@@ -399,7 +416,8 @@ if __name__ == "__main__":
     flags = dict(profile=args.profile, page_faults=args.page_faults, queries_only=args.queries_only, open_only=args.open_only,
                  jobs=args.jobs, request_timeout=args.request_timeout,
                  explicit_cache=not args.omit_cache_dir, hint_lines=args.hint_lines,
-                 hot=args.hot, edits=args.edits, rename_rounds=args.rename_rounds, disk_peers=args.disk_peers)
+                 hot=args.hot, edits=args.edits, rename_rounds=args.rename_rounds, disk_peers=args.disk_peers,
+                 repair=args.repair)
     if args.fixture:
         root = Path(__file__).resolve().parents[2]
         run(args.binary.resolve(), root, root / "compiler-neo/driver/fixtures/wave6_query/src/lib.fl",

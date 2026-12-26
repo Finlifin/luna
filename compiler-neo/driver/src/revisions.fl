@@ -11,6 +11,7 @@ use luna_hir.{FileHir, HirNodeId}
 use std.prelude.*;
 
 struct Revision {
+    prior: ?std.mem.Box<resident.Baseline> = null,
     source_count: usize = 0usize,
     previous_syntax: ?luna_resolve.SyntaxCache = null,
     syntax: luna_resolve.SyntaxCache = luna_resolve.SyntaxCache.new(),
@@ -368,7 +369,9 @@ impl Revision {
         }
         return null while not self.reuse_lowering.*;
         let cached? = self.hirs.pop() else { return null; }
-        let equal = unchanged or self.identical.get(self.physical(file)) == true;
+        -- A syntax hit can come from a more recent invalid edit.
+        -- HIR belongs to the last checked source snapshot.
+        let equal = self.identical.get(physical).unwrap_or(unchanged);
         return null while relink or not equal or cached.file != file or cached.module != module;
         self.reused_hirs.* += 1usize;
         cached
