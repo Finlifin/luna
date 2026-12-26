@@ -185,3 +185,23 @@ test rejects_at_package_paths_while_keeping_macros {
 
     std.panic.assert(issues("@use builtin.str.*; const s = @builtin.str.raw { hello };").is_empty());
 }
+
+test retained_tree_rebinds_only_an_identical_file_in_the_same_pool {
+    var strings = StringPool.new();
+    let source = "pub fn f(x: u32) -> u32 { x + 1u32 }";
+    var initial = SourceMap.new();
+    let first = initial.add("item.fl", source);
+    var tokens = scan<initial.ref, first>(strings.ref).unwrap();
+    let tree = parse(tokens.ref, strings.ref);
+    let saved = ast.RetainedTree.capture<initial.ref, first>(tree).unwrap();
+    var next = SourceMap.new();
+    let second = next.add("item.fl", source);
+    let restored = saved.restore<next.ref, second>().unwrap();
+    std.panic.assert_eq(restored.reused_count(), 1usize);
+    let node = restored.top_levels()[0usize].node.*;
+    std.panic.assert(restored.symbol(node) == strings.lookup("f"));
+    let carried = ast.RetainedTree.capture<next.ref, second>(restored).unwrap();
+    var changed = SourceMap.new();
+    let third = changed.add("item.fl", "pub fn f(x: u32) -> u32 { x + 2u32 }");
+    std.panic.assert(carried.restore<changed.ref, third>().is_none());
+}

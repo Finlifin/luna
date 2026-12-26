@@ -15,6 +15,8 @@ struct ParsedAst {
     map_addr: usize,
     file: ?FileId,
     raw_addr: usize,
+    cacheable: bool = false,
+    reused: bool = false,
 }
 
 impl Drop for ParsedAst {
@@ -94,7 +96,23 @@ impl ParsedAstCache {
         self.slots.clear();
     }
 
-    pub fn insert(*self, module: ModuleId, ast: AstTree<map, file>)
+    pub fn cacheable(*self, module: ModuleId) -> bool {
+        let row? = self.slots.get_ref(module.index()) else { return false; }
+        row.cacheable.*
+    }
+
+    pub fn reused(*self, module: ModuleId) -> bool {
+        let row? = self.slots.get_ref(module.index()) else { return false; }
+        row.reused.*
+    }
+
+    pub fn insert(
+        *self,
+        module: ModuleId,
+        ast: AstTree<map, file>,
+        .cacheable: bool = false,
+        .reused: bool = false,
+    )
     where
         quote map: *SourceMap,
         quote file: FileId,
@@ -105,6 +123,8 @@ impl ParsedAstCache {
             self.slots.push(ParsedAst.empty());
         }
         self.slots[idx].replace<map, file>(ast);
+        self.slots[idx].cacheable.* = cacheable;
+        self.slots[idx].reused.* = reused;
     }
 
     pub fn take(*self, module: ModuleId) -> ?AstTree<map, file>
@@ -116,5 +136,42 @@ impl ParsedAstCache {
         let idx = module.index();
         return null while idx >= self.slots.len();
         self.slots[idx].take<map, file>()
+    }
+}
+
+-- Revision state holds source-independent columns, never pointers
+-- into a previous SourceMap. Moving an entry consumes it exactly once.
+pub struct SyntaxCache {
+    trees: Vec<?luna_syntax.RetainedTree> = Vec<?luna_syntax.RetainedTree>.new(),
+    pub bytes: usize = 0usize,
+}
+
+impl SyntaxCache {
+    pub fn remember(*self, ast: AstTree<map, file>, budget: usize)
+    where
+        quote map: *SourceMap,
+        quote file: FileId,
+        outcomes modify(self) and read(map, ast'cell) and kill(self.trees.buffer()) and connect(ast'cell, self) and io_effect(),
+    {
+        return while self.bytes.* >= budget;
+        let tree? = luna_syntax.RetainedTree.capture<map, file>(ast) else { return; }
+        let bytes = tree.ref.storage_bytes();
+        return while bytes > budget - self.bytes.*;
+        while self.trees.len() <= file.index() {
+            self.trees.push(null);
+        }
+        self.bytes.* += bytes;
+        self.trees[file.index()].* = tree;
+    }
+
+    fn restore(*self) -> ?AstTree<map, file>
+    where
+        quote map: *SourceMap,
+        quote file: FileId,
+    {
+        let row? = self.trees.get_ref(file.index()) else { return null; }
+        let tree? = row.take() else { return null; }
+        self.bytes.* -= tree.ref.storage_bytes();
+        tree.restore<map, file>()
     }
 }

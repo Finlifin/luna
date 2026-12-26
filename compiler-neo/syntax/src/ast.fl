@@ -585,3 +585,69 @@ where
         had_errors: false,
     }
 }
+
+-- All AST columns own their storage. The source map and FileId are
+-- dependent parameters, so moving an AST between revisions requires
+-- checking the file identity and rebuilding that dependent type.
+-- Like the parser itself, this cache belongs to a single StringPool.
+pub struct RetainedTree {
+    file: FileId,
+    digest: Digest128,
+    hot: SoaVec<AstHotRow>,
+    cold: SoaVec<AstColdRow>,
+    extra: Vec<u32>,
+    atoms: Vec<Atom>,
+    modifiers: Vec<Header>,
+    top_levels: Vec<TopLevelEntry>,
+    root: ?AstId,
+}
+
+impl RetainedTree {
+    pub fn capture(ast: AstTree<map, file>) -> &ast.hot &ast.cold ?Self
+    where
+        quote map: *SourceMap,
+        quote file: FileId,
+    {
+        return null while ast.had_errors;
+        let source? = map.text(file) else { return null; }
+        Self {
+            file: file,
+            digest: Digest128.hash_str(source),
+            hot: ast.hot,
+            cold: ast.cold,
+            extra: ast.extra,
+            atoms: ast.atoms,
+            modifiers: ast.modifiers,
+            top_levels: ast.top_levels,
+            root: ast.root,
+        }
+    }
+
+    pub fn restore(self) -> &self.hot &self.cold ?AstTree<map, file>
+    where
+        quote map: *SourceMap,
+        quote file: FileId,
+    {
+        return null while self.file != file or self.digest != Digest128.hash_str(map.text(file)?);
+        let reused = self.top_levels.len();
+        AstTree<map, file> {
+            hot: self.hot,
+            cold: self.cold,
+            extra: self.extra,
+            atoms: self.atoms,
+            modifiers: self.modifiers,
+            top_levels: self.top_levels,
+            root: self.root,
+            reused: reused,
+            had_errors: false,
+        }
+    }
+
+    pub fn storage_bytes(*self) -> usize {
+        self.hot.len() * (Type.size_of(AstHotRow) + Type.size_of(AstColdRow))
+            + self.extra.capacity() * Type.size_of(u32)
+            + self.atoms.capacity() * Type.size_of(Atom)
+            + self.modifiers.capacity() * Type.size_of(Header)
+            + self.top_levels.capacity() * Type.size_of(TopLevelEntry)
+    }
+}
