@@ -4758,7 +4758,18 @@ fn term_to_type_desc_inner(
                         .meta(tag_decl)
                         .map(|m| elab.pool().sym_str(m.name).to_string())
                         .unwrap_or_else(|| format!("Enum{}", tag_decl.0));
-                    return TypeDesc::Enum(EnumType::closed(enum_name, map));
+                    let is_dst = elab
+                        .pt
+                        .fcu
+                        .pattern_enums
+                        .read()
+                        .get(&tag_decl)
+                        .is_some_and(|pe| pe.is_dst);
+                    return TypeDesc::Enum(if is_dst {
+                        EnumType::open(enum_name, map)
+                    } else {
+                        EnumType::closed(enum_name, map)
+                    });
                 }
                 if vv.tag_ty == TermId::SYMBOL {
                     let mut map = BTreeMap::new();
@@ -5018,7 +5029,18 @@ fn term_to_type_desc_inner(
                         .meta(decl)
                         .map(|m| elab.pool().sym_str(m.name).to_string())
                         .unwrap_or_else(|| format!("Enum{}", decl.0));
-                    return TypeDesc::Enum(EnumType::closed(enum_name, map));
+                    let is_dst = elab
+                        .pt
+                        .fcu
+                        .pattern_enums
+                        .read()
+                        .get(&decl)
+                        .is_some_and(|pe| pe.is_dst);
+                    return TypeDesc::Enum(if is_dst {
+                        EnumType::open(enum_name, map)
+                    } else {
+                        EnumType::closed(enum_name, map)
+                    });
                 }
                 if matches!(hdr.kind, DeclKind::Struct | DeclKind::SyntheticStruct)
                     && hdr.packed_mode != 2

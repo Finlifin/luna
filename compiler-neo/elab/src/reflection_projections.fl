@@ -7,7 +7,7 @@
 use calls.Argument;
 use exprs.{Expressions, ty}
 use input.UnitInput;
-use luna_base.SymId;
+use luna_base.{DeclId, SymId}
 use luna_body_ir.{BodyExprView, BodyOperand, ExprId, RawOp, pack2}
 use luna_fcu.Fcu;
 use luna_hir.{HirNode, HirNodeId, HirOwnerRecord}
@@ -107,6 +107,257 @@ fn binding(fc: *Fcu, file: UnitInput, item: HirOwnerRecord) -> ?Projection {
     kind
 }
 
+fn is_param_read(body: *luna_body_ir.BodyIr, id: ExprId, expected_idx: usize, expected_comptime: bool) -> bool {
+    var cur = id;
+    while true {
+        let v = BodyExprView<.body = body> { id: cur }
+        if v is .residual(inner) do {
+            cur = inner;
+            continue;
+        }
+        break;
+    }
+    let view = BodyExprView<.body = body> { id: cur }
+    let .local_read(slot) = view else { return false; }
+    return false while slot.index() != expected_idx;
+    let locals = body.locals_slice();
+    return false while expected_idx >= locals.len();
+    let meta = locals[expected_idx].*;
+    meta.is_param and not meta.is_mutable and meta.is_comptime == expected_comptime
+}
+
+-- Recognize a compiled reflection binding from a mounted upstream `.flimg`
+-- by matching the exact forwarding BodyIr emitted by `definition(...)`.
+fn mounted_binding(fc: *Fcu, decl: DeclId) -> ?Projection {
+    return null while fc.upstream(decl).is_none() or sigs.is_comptime_decl(fc, decl);
+    let meta = fc.metadata(decl)! {
+        _ => return null,
+    }
+    return null while meta.inherent_member or meta.comptime_phase;
+    let owned = sigs.load_owned_body(fc, decl)?;
+    let root = expr_stage.query_root(owned.ref)?;
+    let locals = owned.ref.locals_slice();
+    let view = BodyExprView<.body = owned.ref> { id: root }
+    view match {
+        .reflection(.binary { op: .field_ptr, left, right }) => {
+            return null while locals.len() != 2usize
+                or not is_param_read(owned.ref, left, 0usize, false)
+                or not is_param_read(owned.ref, right, 1usize, true);
+            let sel_ty = locals[1usize].ty.core.*;
+            return .record while sel_ty == TermId.ty_symbol;
+            return .product while sel_ty == TermId.ty_usize;
+            null
+        },
+        .reflection(.projection { op: .enum_variant_field_ptr, subject, variant, field }) => {
+            return null while locals.len() != 4usize
+                or not locals[0usize].is_param.*
+                or not locals[0usize].is_comptime.*
+                or not is_param_read(owned.ref, subject, 1usize, false)
+                or not is_param_read(owned.ref, variant, 2usize, true)
+                or not is_param_read(owned.ref, field, 3usize, true);
+            .variant
+        },
+        .reflection(.query { op: .reflect_unary, selector, operand })
+            if selector == RawOp.ENUM_VARIANT_INDEX_PTR => {
+            return null while locals.len() != 1usize or not is_param_read(owned.ref, operand, 0usize, false);
+            .variant_index
+        },
+        .reflection(.binary { op: .tuple_append, left, right }) => {
+            return null while locals.len() != 2usize
+                or not is_param_read(owned.ref, left, 0usize, false)
+                or not is_param_read(owned.ref, right, 1usize, false);
+            .append_product
+        },
+        .reflection(.binary { op: .list_concat, left, right }) => {
+            return null while locals.len() != 2usize
+                or not is_param_read(owned.ref, left, 0usize, false)
+                or not is_param_read(owned.ref, right, 1usize, false);
+            .concat_product
+        },
+        .reflection(.unary { op: .construct_struct, value }) => {
+            return null while locals.len() != 2usize
+                or not locals[0usize].is_param.*
+                or not locals[0usize].is_comptime.*
+                or not is_param_read(owned.ref, value, 1usize, false);
+            .construct_struct
+        },
+        .reflection(.binary { op: .construct_enum, left, right }) => {
+            return null while locals.len() != 3usize
+                or not locals[0usize].is_param.*
+                or not locals[0usize].is_comptime.*
+                or not is_param_read(owned.ref, left, 1usize, true)
+                or not is_param_read(owned.ref, right, 2usize, false);
+            .construct_enum
+        },
+        _ => null,
+    }
+}
+
+fn resolve_binding(fc: *Fcu, file: UnitInput, decl: DeclId) -> ?Projection {
+    if file.owner(decl) is item? do {
+        return binding(fc, file, item);
+    }
+    mounted_binding(fc, decl)
+}
+
+fn argument_semantic(args: Slice<Argument>, index: usize) -> ?TermId {
+    for i in 0usize..args.len() {
+        continue while args[i].index.* != index;
+        if args[i].semantic.* is sem? do {
+            return sem.core while not sem.has_runtime_env();
+        }
+    }
+    null
+}
+
+-- Resolve a forwarded argument from a wrapper body (e.g. `FieldOf.ptr`
+-- calling `bindings.field_ptr(base, self.raw_name)` or `VariantFieldOf.ptr`
+-- calling `bindings.enum_variant_field_ptr(E, base, self.raw_variant_index, self.raw_field_index)`).
+fn forward_arg(
+    state: *Expressions<fc, Phase>,
+    n: HirNode,
+    callee_body: *luna_body_ir.BodyIr,
+    callee_expr: ExprId,
+    caller_args: Slice<Argument>,
+) -> ?ExprId where quote fc: *Fcu, Phase: Type {
+    var cur = callee_expr;
+    while true {
+        let v = BodyExprView<.body = callee_body> { id: cur }
+        if v is .residual(inner) do {
+            cur = inner;
+            continue;
+        }
+        break;
+    }
+    let view = BodyExprView<.body = callee_body> { id: cur }
+    view match {
+        .local_read(slot) => {
+            let meta = callee_body.locals_slice()[slot.index()].*;
+            return null while not meta.is_param;
+            return argument(caller_args, slot.index()).ok();
+        },
+        .aggregate(.field { op: .field, value, index }) => {
+            let base_view = BodyExprView<.body = callee_body> { id: value }
+            let .local_read(slot) = base_view else { return null; }
+            let meta = callee_body.locals_slice()[slot.index()].*;
+            return null while not meta.is_param or not meta.is_comptime;
+            let raw = if argument_semantic(caller_args, slot.index()) is sem? do {
+                sem
+            } else {
+                let actual = argument(caller_args, slot.index()).ok()?;
+                constant_term(fc, state.unit.*.body.body, actual)?
+            }
+            return null while fc.pool.tag_of(raw) != RawTermTag.val_nominal;
+            let field_word = fc.pool.extra_word(raw, 3usize + index.as(usize))?;
+            let field_term = TermId.from_raw(field_word)?;
+            let tag = fc.pool.tag_of(field_term);
+            if tag == RawTermTag.val_symbol {
+                return state.emit(n, RawOp.lit_sym, fc.pool.data_of(field_term).as(u64), ty(TermId.ty_symbol));
+            }
+            if tag == RawTermTag.val_int {
+                let raw_val = fc.pool.data_of(field_term);
+                let signed = raw_val'bitvec.as(i32);
+                return null while signed < 0i32;
+                return state.emit(n, RawOp.lit_u64, signed.as(u64), ty(TermId.ty_usize));
+            }
+            null
+        },
+        _ => null,
+    }
+}
+
+fn constant_term(fc: *Fcu, body: *luna_body_ir.BodyIr, id: ExprId) -> ?TermId {
+    var current = id;
+    while true {
+        let source = BodyExprView<.body = body> { id: current }
+        let .local_read(slot) = source else { break; }
+        let local = body.locals_slice()[slot.index()].*;
+        return null while local.is_mutable or local.is_param or not local.is_comptime;
+        let (_, value) = expr_stage.local_binding(body, slot, current.index())?;
+        return null while value.index() >= current.index();
+        current = value;
+    }
+    let view = BodyExprView<.body = body> { id: current }
+    view match {
+        .constant(.term(t)) => t,
+        .constant(.comptime_value(t) or .staged_value(t)) if not t.has_runtime_env() => t.core,
+        _ => null,
+    }
+}
+
+-- Specialize a single-call wrapper over a reflection projection binding
+-- (such as `FieldOf.ptr` or `VariantFieldOf.ptr`), whether local or mounted.
+fn specialize_forwarding_wrapper(
+    state: *Expressions<fc, Phase>,
+    n: HirNode,
+    file: UnitInput,
+    decl: DeclId,
+    caller_args: Slice<Argument>,
+    out: TypeRef,
+) -> !ElabErr ?ExprId where quote fc: *Fcu, Phase: Type {
+    return null while sigs.is_comptime_decl(fc, decl);
+    let owned? = sigs.load_owned_body(fc, decl) else { return null; }
+    let root? = expr_stage.query_root(owned.ref) else { return null; }
+    let view = BodyExprView<.body = owned.ref> { id: root }
+    var target_decl: ?DeclId = null;
+    var callee_args = Vec<Tuple<usize, ExprId>>.new();
+    let extra = owned.ref.extra_slice();
+    view match {
+        .call(.simple { callee, arguments }) => {
+            let cv = BodyExprView<.body = owned.ref> { id: callee }
+            target_decl = cv match {
+                .constant(.function(d)) => d,
+                .call(.function { decl: d, ... }) => d,
+                _ => null,
+            }
+            for i in 0usize..arguments.len_usize() {
+                let expr? = ExprId.new(extra[arguments.start_usize() + i].*) else { return null; }
+                callee_args.push((i, expr));
+            }
+        },
+        .call(.general { callee, arguments, environments, bindings }) => {
+            return null while not environments.is_empty() or not bindings.is_empty();
+            let cv = BodyExprView<.body = owned.ref> { id: callee }
+            target_decl = cv match {
+                .constant(.function(d)) => d,
+                .call(.function { decl: d, ... }) => d,
+                _ => null,
+            }
+            let count = arguments.len_usize() / 2usize;
+            for i in 0usize..count {
+                let flags = extra[arguments.start_usize() + 2usize * i].*;
+                let expr? = ExprId.new(extra[arguments.start_usize() + 2usize * i + 1usize].*) else {
+                    return null;
+                }
+                callee_args.push(((flags / 256u32).as(usize), expr));
+            }
+        },
+        _ => return null,
+    }
+    let inner_decl? = target_decl else { return null; }
+    let op? = resolve_binding(fc, file, inner_decl) else { return null; }
+    return null while not (op matches .record or .product or .variant or .variant_index);
+
+    let mark = state.unit.*.body.checkpoint();
+    var mapped = Vec<Argument>.new();
+    for i in 0usize..callee_args.len() {
+        let (param_idx, inner_expr) = callee_args.get(i).unwrap();
+        if op == .variant and param_idx == 0usize {
+            continue;
+        }
+        let forwarded? = forward_arg(state, n, owned.ref, inner_expr, caller_args) else {
+            state.unit.*.body.rollback(mark);
+            return null;
+        }
+        mapped.push(Argument { index: param_idx, source: state.site.*, value: forwarded });
+    }
+    let result = specialize_op(state, n, op, mapped.as_slice(), out)!;
+    if result.is_none() {
+        state.unit.*.body.rollback(mark);
+    }
+    result
+}
+
 fn emit(
     state: *Expressions<fc, Phase>,
     n: HirNode,
@@ -138,9 +389,14 @@ fn variant_index(
     let tag = fc.pool.tag_of(owner.core);
     if not (tag matches .bound or .bound_large or .comptime_call) {
         let decl = state.nominal(owner.core).ok_or(ElabErr.TypeMismatch)!;
-        let file = state.input.*.for_decl(decl).ok_or(ElabErr.InvalidDeclaration)!;
-        let item = file.owner(decl).ok_or(ElabErr.InvalidDeclaration)!;
-        return error ElabErr.TypeMismatch while item.item_tag != .enum_def
+        let is_enum = if state.input.*.for_decl(decl) is file? do {
+            if file.owner(decl) is item? do { item.item_tag == .enum_def } else { false }
+        } else if fc.metadata(decl) is meta! do {
+            meta.kind == .enumeration
+        } else {
+            false
+        }
+        return error ElabErr.TypeMismatch while not is_enum
             and not shape_guards.admits(state, owner.core, type_members.ENUM_KIND);
     }
     let data = luna_body_ir.pack_sub(RawOp.ENUM_VARIANT_INDEX_PTR, ptr.raw_u32());
@@ -366,11 +622,11 @@ fn defer_inputs(
     state: *Expressions<fc, Phase>,
     n: HirNode,
     file: UnitInput,
-    item: HirOwnerRecord,
+    decl: DeclId,
     args: Slice<Argument>,
     out: TypeRef,
 ) -> !ElabErr ?ExprId where quote fc: *Fcu, Phase: Type {
-    let op? = binding(fc, file, item) else { return null; }
+    let op? = resolve_binding(fc, file, decl) else { return null; }
     let body = state.unit.*.body.body;
     let target = state.value_operand(out).ok_or(ElabErr.InvalidType)!;
     if op == .append_product {
@@ -404,11 +660,23 @@ fn specialize(
     state: *Expressions<fc, Phase>,
     n: HirNode,
     file: UnitInput,
-    item: HirOwnerRecord,
+    decl: DeclId,
     args: Slice<Argument>,
     out: TypeRef,
 ) -> !ElabErr ?ExprId where quote fc: *Fcu, Phase: Type {
-    let op? = binding(fc, file, item) else { return null; }
+    if resolve_binding(fc, file, decl) is op? do {
+        return specialize_op(state, n, op, args, out);
+    }
+    specialize_forwarding_wrapper(state, n, file, decl, args, out)
+}
+
+fn specialize_op(
+    state: *Expressions<fc, Phase>,
+    n: HirNode,
+    op: Projection,
+    args: Slice<Argument>,
+    out: TypeRef,
+) -> !ElabErr ?ExprId where quote fc: *Fcu, Phase: Type {
     if op == .append_product {
         return reflection_products.specialize(state, n, args, out);
     }
@@ -651,4 +919,107 @@ test reflected_capture_checks_the_field_type_after_selector_substitution {
     let bad = std.fmt.format("{}.flag{}", defs, tail);
     let wrong = expr_tests.program(bad.as_str(), code.ref, .builtin_protocols = true);
     std.panic.assert(wrong matches error ElabErr.TypeMismatch);
+}
+
+test mounted_field_ptr_and_forwarding_wrapper_specialize_across_packages {
+    let target = luna_base.TargetSpec.host_x86_64_linux();
+    let up_src =
+        "pub struct Pair { pub a: bool, pub b: u32, } "
+        "pub pure fn field_ptr(ptr: *S, comptime name: Symbol) -> &ptr *U where S, U { .field_ptr'builtin(ptr, name) } "
+        "pub struct FieldOf where S { pub raw_name: Symbol, } "
+        "impl FieldOf<S> where S { "
+        "    pub pure fn ptr(comptime self, base: *S) -> &base *u32 { field_ptr(base, self.raw_name) } "
+        "} "
+        "pub pure comptime fn make_field(comptime S: Type, comptime name: Symbol) -> FieldOf<S> { "
+        "    FieldOf<S> { raw_name: name } "
+        "} "
+        "fn caller_direct(p: *Pair) -> &p *u32 { field_ptr(p, .b) } "
+        "fn caller_wrapper(p: *Pair) -> &p *u32 { "
+        "    const f = make_field(Pair, .b); "
+        "    f.ptr(p) "
+        "}";
+    let path = "/tmp/luna_test_mounted_reflection_proj.flimg";
+    let (key, fp_id) = do {
+        var up = Fcu.new(target);
+        let file = expr_tests.frontend(up_src, up.ref.strings);
+        let range = ingest.ingest_file(up.ref, file.ref);
+        var uin = UnitInput.new(file.ref, range).unwrap();
+        uin.builtin_root = file.module;
+        literals.prepare_literals(up.ref, uin);
+        var builder = luna_fcu.ImplIndexBuilder.new();
+        do {
+            var pt = luna_fcu.PerThread<up.ref>.new(0u16);
+            infra_tests.register(uin, pt.ref);
+        }
+        let done = infra_impls.collect_impls(up.ref, uin, builder.ref)# {
+            luna_base.emit_diag(d) => std.panic.panic("up impl {} {}", d.code.number, d.message.as_str()),
+        }
+        done.unwrap();
+        up.ref.impl_index.* = builder.freeze();
+        let s_fp = up.ref.strings.intern("field_ptr").unwrap();
+        let s_ptr = up.ref.strings.intern("ptr").unwrap();
+        let s_mf = up.ref.strings.intern("make_field").unwrap();
+        let s_cd = up.ref.strings.intern("caller_direct").unwrap();
+        let s_cw = up.ref.strings.intern("caller_wrapper").unwrap();
+        var fp_decl = uin.decl(0usize).unwrap();
+        var ptr_decl = uin.decl(0usize).unwrap();
+        var mf_decl = uin.decl(0usize).unwrap();
+        var cd_decl = uin.decl(0usize).unwrap();
+        var cw_decl = uin.decl(0usize).unwrap();
+        for i in 0usize..uin.range.len_usize() {
+            let d = uin.decl(i).unwrap();
+            let o = uin.owner(d).unwrap();
+            if o.name == s_fp { fp_decl = d; }
+            if o.name == s_ptr { ptr_decl = d; }
+            if o.name == s_mf { mf_decl = d; }
+            if o.name == s_cd { cd_decl = d; }
+            if o.name == s_cw { cw_decl = d; }
+        }
+        do {
+            var pt = luna_fcu.PerThread<up.ref>.new(0u16);
+            let fp_b = freeze.elaborate_and_publish_body(pt.ref, uin, fp_decl)# {
+                luna_base.emit_diag(d) => std.panic.panic("fp {} {}", d.code.number, d.message.as_str()),
+            }
+            fp_b.unwrap();
+            let ptr_b = freeze.elaborate_and_publish_body(pt.ref, uin, ptr_decl)# {
+                luna_base.emit_diag(d) => std.panic.panic("ptr {} {}", d.code.number, d.message.as_str()),
+            }
+            ptr_b.unwrap();
+            let mf_b = freeze.elaborate_and_publish_body(pt.ref, uin, mf_decl)# {
+                luna_base.emit_diag(d) => std.panic.panic("mf {} {}", d.code.number, d.message.as_str()),
+            }
+            mf_b.unwrap();
+            let cd_b = freeze.elaborate_fn_body(pt.ref, uin, cd_decl)# {
+                luna_base.emit_diag(d) => std.panic.panic("cd {} {}", d.code.number, d.message.as_str()),
+            }
+            let cd_ok = cd_b.unwrap();
+            std.panic.assert(expr_tests.contains(cd_ok.ref, RawOp.field_ptr));
+            std.panic.assert(not expr_tests.contains(cd_ok.ref, RawOp.call_simple));
+            let cw_b = freeze.elaborate_fn_body(pt.ref, uin, cw_decl)# {
+                luna_base.emit_diag(d) => std.panic.panic(
+                    "cw {} {} at {}..{}",
+                    d.code.number,
+                    d.message.as_str(),
+                    d.primary.start,
+                    d.primary.len,
+                ),
+            }
+            let cw_ok = cw_b.unwrap();
+            std.panic.assert(expr_tests.contains(cw_ok.ref, RawOp.field_ptr));
+            std.panic.assert(not expr_tests.contains(cw_ok.ref, RawOp.call_simple));
+        }
+        let digest = up.export_flimg(file.pkg, path, .include_all_bodies = true).unwrap();
+        (digest, fp_decl)
+    }
+
+    -- Mount the exported `.flimg` into a fresh Fcu where `local_in.owner(fp_id)` is `null`,
+    -- proving cross-package `mounted_binding` and `resolve_binding` recognize `field_ptr`.
+    var mounted = Fcu.new(target);
+    mounted.mount_upstream_flimg(path, key).unwrap();
+    let local_file = expr_tests.frontend("fn dummy() -> u32 { 0u32 }", mounted.ref.strings);
+    let local_in = UnitInput.new(local_file.ref, ingest.ingest_file(mounted.ref, local_file.ref)).unwrap();
+    std.panic.assert(local_in.owner(fp_id).is_none());
+    std.panic.assert_eq(mounted_binding(mounted.ref, fp_id), Projection.record);
+    std.panic.assert_eq(resolve_binding(mounted.ref, local_in, fp_id), Projection.record);
+    let _ = std.fs.remove_file(path);
 }

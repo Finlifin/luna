@@ -194,6 +194,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             steps: u.budgets.steps.*,
             caller: self.source_owner(),
             site: self.site.*,
+            unit: u,
         }
         let trial = u.probe(commit) do || -> #[emit_diag, comptime_side_effect] ?SelectOutcome {
             select_trait_impl_with_normalizer(
@@ -846,6 +847,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             steps: unit.budgets.steps.*,
             caller: self.source_owner(),
             site: self.site.*,
+            unit: unit,
         }
         let universal = requirements.by_cases<fc>(self.input.*, unit, 0u32) do || -> !ElabErr bool {
             let result =
@@ -960,6 +962,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             steps: unit.budgets.steps.*,
             caller: self.source_owner(),
             site: self.site.*,
+            unit: unit,
         }
         for k in 0usize..fc.mounted_image_count() + 1usize {
             let lane = luna_fcu.impl_source_lane(k);

@@ -98,6 +98,7 @@ fn collect(pt: *PerThread<fc>, input: UnitInput, u: *UnitElab) -> !EvidenceErr v
         steps: u.budgets.steps.*,
         caller: u.owner.*,
         site: if input.owner(u.owner.*) is item? do { item.node } else { null },
+        unit: u,
     }
 
     for i in 0usize..count + u.body.body.expr_count() {

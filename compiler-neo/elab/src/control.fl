@@ -305,12 +305,89 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let fragments = self.fragments.len();
         let classifiers = self.classifiers.len();
         let observed = self.observed_types.len();
+        let cases = self.unit.*.const_cases.len();
         let result = self.block_body(n, tag, want);
+        self.unit.*.const_cases.truncate(cases);
         self.observed_types.truncate(observed);
         self.classifiers.truncate(classifiers);
         self.fragments.truncate(fragments);
         self.unit.*.ptc.rollback(evidence);
         result
+    }
+
+    -- Collect closed constant leaf values from a pure conditional initializer
+    -- (e.g. `const lanes: usize = if cond { 4usize } else { 8usize }`).
+    fn collect_const_leaves(
+        *self,
+        id: ExprId,
+        out: *Vec<TermId>,
+        depth: u32,
+    ) -> bool {
+        return false while depth >= 16u32 or out.len() >= 16usize;
+        let body = self.unit.*.body.body;
+        let view = luna_body_ir.BodyExprView<.body = body> { id: id }
+        let leaf: ?TermId = view match {
+            .residual(inner) => return self.collect_const_leaves(inner, out, depth + 1u32),
+            .control_flow(.block { statements, result, ... }) => {
+                return false while statements.len() != 0u32;
+                let tail? = result else { return false; }
+                return self.collect_const_leaves(tail, out, depth + 1u32);
+            },
+            .control_flow(.branch { condition: _, yes, no }) => {
+                let else_branch? = no else { return false; }
+                return self.collect_const_leaves(yes, out, depth + 1u32)
+                    and self.collect_const_leaves(else_branch, out, depth + 1u32);
+            },
+            .constant(.unsigned(n)) => {
+                if n <= i32.MAX.as(u64) {
+                    fc.pool.alloc_term(RawTermTag.val_int, n.as(u32), .local = self.pt.*.pool_local)
+                } else {
+                    literals.wide_integer(fc, n.as(u128), false)
+                }
+            },
+            .constant(.signed(n)) => {
+                if n >= i32.MIN.as(i64) and n <= i32.MAX.as(i64) {
+                    fc.pool.alloc_term(RawTermTag.val_int, n.as(i32)'bitvec.as(u32), .local = self.pt.*.pool_local)
+                } else {
+                    literals.wide_integer(fc, n.as(i128).unsigned_abs(), n < 0i64)
+                }
+            },
+            .constant(.boolean(b)) => if b { TermId.val_true } else { TermId.val_false },
+            .constant(.symbol(s)) => fc.pool.alloc_term(RawTermTag.val_symbol, s.raw_u32(), .local = self.pt.*.pool_local),
+            .constant(.comptime_value(v) or .staged_value(v) or .type_value(v))
+                if not v.has_runtime_env() and luna_pool.all_closed(fc.pool, [v.core].as_slice()) => v.core,
+            _ => null,
+        }
+        let term? = leaf else { return false; }
+        if not out.contains(term) {
+            out.push(term);
+        }
+        true
+    }
+
+    fn record_const_cases(*self, id: HirNodeId, e: ExprId) {
+        return while self.kind(id) != .const_stmt;
+        let u = self.unit.*;
+        let body = u.body.body;
+        let view = luna_body_ir.BodyExprView<.body = body> { id: e }
+        let .local_write(.bind { local, value }) = view else { return; }
+        let slot = body.locals_slice()[local.index()].*;
+        return while slot.is_mutable or not slot.is_comptime or slot.ty.has_runtime_env();
+
+        -- Only record when the initializer did not already fold to a single constant literal.
+        let init_view = luna_body_ir.BodyExprView<.body = body> { id: value }
+        return while init_view matches .constant(.comptime_value(_) or .type_value(_));
+
+        var leaves = Vec<TermId>.new();
+        return while not self.collect_const_leaves(value, leaves.ref, 0u32) or leaves.is_empty();
+        let base = infra_rows.frame_base(self.input.*, self.source_owner())! {
+            _ => return,
+        }
+        let sort = (slot.ty.core == TermId.ty_type).select(0u32, 1u32);
+        let slot_term = fc.pool.try_bound(0u32, local.raw_u32() + base, sort, .local = self.pt.*.pool_local)! {
+            _ => return,
+        }
+        u.const_cases.push(unit_elab.ConstCase { slot_term: slot_term, values: leaves });
     }
 
     -- A Type-valued constant keeps its physical slot for evaluation.
@@ -405,6 +482,7 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             } else {
                 statements.push(e);
                 self.local_equation(id, e);
+                self.record_const_cases(id, e);
                 receiver_cases.remember(self, id, e);
 
                 if self.value_type(e).core == TermId.ty_noreturn {

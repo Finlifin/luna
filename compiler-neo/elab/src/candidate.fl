@@ -22,6 +22,8 @@ use std.prelude.*;
 pub struct LocalMark {
     pub slots: usize,
     pub uninitialized: usize,
+    pub const_cases: usize,
+    pub case_subst: usize,
     pub expected: ?TermId,
     pub result: ?TypeRef,
     pub schedule: ScheduleMark,

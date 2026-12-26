@@ -524,12 +524,22 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                         found_domain = true;
                     }
                     if not found_domain {
+                        let domain_count = if witness.is_none() {
+                            let is_dst_domain = if fc.metadata(decl) is dm! do {
+                                if dm.encoding is enc? do { enc.is_dst(fc.pool) } else { false }
+                            } else {
+                                false
+                            }
+                            if is_dst_domain { 0u32 } else { count }
+                        } else {
+                            count
+                        }
                         domains
                             .variants
                             .push(
                                 VariantDomain {
                                     decl: decl,
-                                    tag_count: count,
+                                    tag_count: domain_count,
                                     witness: witness,
                                     stable: stable,
                                 },
@@ -629,9 +639,19 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         }
 
         if not found {
+            let domain_count = if witness.is_none() {
+                let is_dst_domain = if fc.metadata(decl) is dm! do {
+                    if dm.encoding is enc? do { enc.is_dst(fc.pool) } else { false }
+                } else {
+                    false
+                }
+                if is_dst_domain { 0u32 } else { count }
+            } else {
+                count
+            }
             domains
                 .variants
-                .push(VariantDomain { decl: decl, tag_count: count, witness: witness, stable: stable });
+                .push(VariantDomain { decl: decl, tag_count: domain_count, witness: witness, stable: stable });
         }
 
         let bare = kind == .symbol;
@@ -6268,4 +6288,44 @@ test struct_map_range_concat_pattern_views_elaborate_and_reject_noreturn_fields 
         err => std.panic.panic("ConcatPatternView failed {} {}", code, err'tag_name),
     }
     std.panic.assert(expr_tests.contains(cv_body.ref, RawOp.call_trait_witness));
+}
+
+test dst_enum_requires_wildcard_and_emits_no_unreachable_warning {
+    let header =
+        "pub typealias BitVec<n: Integer> = .BitVec'builtin<n>; "
+        "pub const dst = { __flurry_enum_dst: true } "
+        "pub const discrete_tag = { __flurry_enum_discrete_tag: true } "
+        "pub pure comptime fn base_type(t: Type) -> Object = { __flurry_enum_base_type: t } "
+        "^attrs.dst ^attrs.discrete_tag ^attrs.base_type(u8) "
+        "enum Wire { a: 0b0 (bits: BitVec<7>), b: 0b10 (bits: BitVec<6>), } ";
+    var diag_codes = Vec<luna_base.DiagCode>.new();
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let ok_src =
+        std.fmt.format("{}fn run(w: *Wire) -> u8 {{ w match {{ .a(_) => 1u8, .b(_) => 2u8, _ => 0u8, }} }}", header);
+    let file = expr_tests.frontend(ok_src.as_str(), fc.ref.strings);
+    var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    input.builtin_root = file.module;
+    input.attrs_root = file.module;
+    literals.prepare_literals(fc.ref, input);
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
+    infra_tests.register(input, pt.ref);
+    let run_id = infra_tests.find(fc.ref, input, "run");
+    let res = freeze.elaborate_fn_body(pt.ref, input, run_id)# {
+        luna_base.emit_diag(d) => diag_codes.push(d.code),
+    }
+    std.panic.assert(res matches _!);
+    for i in 0usize..diag_codes.len() {
+        std.panic.assert(diag_codes[i].* != luna_base.diag_codes.W2302);
+    }
+
+    var code = 0u16;
+    let missing_wild =
+        std.fmt.format("{}fn run(w: *Wire) -> u8 {{ w match {{ .a(_) => 1u8, .b(_) => 2u8, }} }}", header);
+    std
+        .panic
+        .assert(
+            expr_tests
+                .program(missing_wild.as_str(), code.ref, .builtin_protocols = true, .attrs_protocols = true)
+                .is_err(),
+        );
 }

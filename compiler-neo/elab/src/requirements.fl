@@ -103,10 +103,10 @@ fn by_cases(
             }
         }
 
-        let parent? = scope.ref.parent() else { return false; }
+        let parent? = scope.ref.parent() else { break; }
         let parent_file = file.for_decl(parent).ok_or(ElabErr.InvalidDeclaration)!;
         let outer = parent_file.owner(parent).ok_or(ElabErr.InvalidDeclaration)!;
-        return false while not (outer.item_tag
+        break while not (outer.item_tag
             matches .impl_def
             or .impl_trait_def
             or .trait_def
@@ -117,7 +117,43 @@ fn by_cases(
         level = scope.ref.outer_frames();
         owner = parent;
     }
-    error ElabErr.BudgetExhausted
+
+    -- Also split on proven finite constant-branch disjunctions recorded for
+    -- immutable comptime locals (e.g. `const lanes = if cond { 4usize } else { 8usize }`).
+    let case_count = unit.const_cases.len();
+    for ci in 0usize..case_count {
+        let slot_term = unit.const_cases[ci].slot_term.*;
+        var already_active = false;
+        for si in 0usize..unit.case_subst.len() {
+            let (from, _) = unit.case_subst.get(si).unwrap();
+            if from == slot_term {
+                already_active = true;
+                break;
+            }
+        }
+        continue while already_active;
+        let val_count = unit.const_cases[ci].values.len();
+        continue while val_count == 0usize;
+        var all = true;
+        for vi in 0usize..val_count {
+            unit.budgets.spend(1u64)!;
+            let val = unit.const_cases[ci].values.get(vi).unwrap();
+            let tx = unit.begin_trial();
+            let prop: PtcProp = if fc.pool.sort(slot_term) == .ty {
+                .ty_eq(slot_term, val)
+            } else {
+                .val_eq(slot_term, val)
+            }
+            unit.ptc.assume(prop);
+            unit.case_subst.push((slot_term, val));
+            let verdict = prove();
+            unit.rollback_trial(tx);
+            all = verdict!;
+            break while not all;
+        }
+        return true while all;
+    }
+    false
 }
 
 -- Requirements can mention the identity of an ordinary argument under
@@ -404,6 +440,7 @@ impl Requirements<fc> where quote fc: *Fcu {
                     steps: self.u.*.budgets.steps.*,
                     caller: b.decl.*,
                     site: b.owner.node.*,
+                    unit: self.u.*,
                 }
                 let pick =
                     select_trait_impl_with_normalizer(
@@ -629,17 +666,66 @@ fn reduce_comptime_call(
     null
 }
 
+fn subst_case_term(
+    pool: *luna_pool.SemanticPool,
+    term: TermId,
+    pairs: Slice<Tuple<TermId, TermId>>,
+    depth: u32,
+) -> TermId {
+    return term while pairs.is_empty() or depth >= 64u32;
+    for i in 0usize..pairs.len() {
+        let (from, to) = pairs[i].*;
+        return to while term == from;
+    }
+    let tag = pool.tag_of(term);
+    if data_is_term(tag) {
+        let raw = pool.data_of(term);
+        let child? = TermId.from_raw(raw) else { return term; }
+        let next = subst_case_term(pool, child, pairs, depth + 1u32);
+        return term while next == child;
+        return pool.alloc_term(tag, next.raw_u32());
+    }
+    let n = pool.extra_slice(term).len_usize();
+    return term while n == 0usize;
+    var words = Vec<u32>.new();
+    var changed = false;
+    for i in 0usize..n {
+        let raw = pool.extra_word(term, i).unwrap();
+        var w = raw;
+        if pool.extra_is_term(term, i) {
+            if TermId.from_raw(raw) is child? do {
+                let next = subst_case_term(pool, child, pairs, depth + 1u32);
+                w = next.raw_u32();
+                changed = changed or next != child;
+            }
+        }
+        words.push(w);
+    }
+    return term while not changed;
+    pool.intern(tag, pool.data_of(term), words.as_slice())
+}
+
 struct ElabNormalizer where quote fc: *Fcu {
     pt: *PerThread<fc>,
     input: ?UnitInput = null,
     steps: u64,
     caller: ?DeclId = null,
     site: ?HirNodeId = null,
+    unit: ?*UnitElab = null,
 }
 
 impl luna_resolution.TermNormalizer for ElabNormalizer<fc> where quote fc: *Fcu {
     fn normalize_comptime_call(*self, call: TermId) -> ?TermId {
-        reduce_comptime_call<fc>(self.pt.*, self.input.*, self.steps.*, self.caller.*, self.site.*, call)
+        let target = if self.unit.* is u? do {
+            if u.case_subst.is_empty() {
+                call
+            } else {
+                subst_case_term(fc.pool, call, u.case_subst.as_slice(), 0u32)
+            }
+        } else {
+            call
+        }
+        reduce_comptime_call<fc>(self.pt.*, self.input.*, self.steps.*, self.caller.*, self.site.*, target)
     }
 }
 
@@ -681,6 +767,7 @@ impl TraitQuery<fc> where quote fc: *Fcu {
             steps: u.budgets.steps.*,
             caller: self.caller.*,
             site: self.site.*,
+            unit: u,
         }
         var answer =
             select_trait_impl_with_normalizer(
@@ -1496,4 +1583,37 @@ test recursive_tuple_eq_with_self_referential_list_slice_methods {
             expr_tests.program(bad.as_str(), code.ref, .builtin_protocols = true, .load_bindings = true)
                 matches error ElabErr.TypeMismatch,
         );
+}
+
+test const_if_branch_cases_prove_comptime_predicate_requirements {
+    let header =
+        "pure comptime fn is_valid_lane_count(n: usize) -> bool { n == 2usize or n == 4usize or n == 8usize } "
+        "struct Simd where T: Type, N: usize, requires is_valid_lane_count(N) { lane: T, } "
+        "impl Simd<T, N> where T: Type, N: usize, requires is_valid_lane_count(N) { "
+        "    fn splat(v: T) -> Self { Simd<T, N> { lane: v } } "
+        "} ";
+    var code = 0u16;
+    let ok =
+        std
+            .fmt
+            .format(
+                "{}fn build(comptime count: usize, x: u64) -> u64 {{ "
+                "const lanes: usize = if count <= 4usize {{ 4usize }} else {{ 8usize }}; "
+                "let v = Simd<u64, lanes>.splat(x); v.lane }}",
+                header,
+            );
+    let _ = expr_tests.program(ok.as_str(), code.ref)! {
+        err => std.panic.panic("const if branch case split failed {} {}", code, err'tag_name),
+    }
+
+    let bad =
+        std
+            .fmt
+            .format(
+                "{}fn build(comptime count: usize, x: u64) -> u64 {{ "
+                "const lanes: usize = if count <= 4usize {{ 4usize }} else {{ 3usize }}; "
+                "let v = Simd<u64, lanes>.splat(x); v.lane }}",
+                header,
+            );
+    std.panic.assert(expr_tests.program(bad.as_str(), code.ref).is_err());
 }

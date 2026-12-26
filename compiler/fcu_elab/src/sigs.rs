@@ -3073,6 +3073,17 @@ pub fn eval_type_expr(
                                 ));
                             }
                         }
+                    } else if width_term != TermId::ANY_TYPE {
+                        if let Some(bv_decl) = resolve_expr_to_decl(pt, file, effective_head) {
+                            return Ok(pool.intern_term(
+                                tid,
+                                &TermKey::NormalForm {
+                                    head: bv_decl,
+                                    sort: Sort::Type,
+                                    args: &[width_term],
+                                },
+                            ));
+                        }
                     }
                 }
             }
@@ -3212,6 +3223,12 @@ pub fn eval_type_expr(
                     _ => sig_expr_head_name(file, *base_expr),
                 };
                 if base_concrete && args_concrete {
+                    if method_name == "as"
+                        && pos_args.len() == 1
+                        && let Some(casted) = eval_comptime_primitive_cast(pt, base_ty, pos_args[0])
+                    {
+                        return Ok(casted);
+                    }
                     // A clause input may be a value with an inherent
                     // comptime method. Resolve the impl on its declared
                     // domain and pass the value as its receiver.
@@ -3227,6 +3244,16 @@ pub fn eval_type_expr(
                         values.extend_from_slice(&pos_args);
                         if let Some(value) = eval_inherent_comptime_method_call(
                             exec, pt, *domain, method_sym, &values,
+                        ) {
+                            return Ok(value);
+                        }
+                    }
+                    if let Some(val_domain) = infer_comptime_val_domain(&pt.fcu.pool, base_ty) {
+                        let mut values = SmallVec::<[TermId; 4]>::new();
+                        values.push(base_ty);
+                        values.extend_from_slice(&pos_args);
+                        if let Some(value) = eval_inherent_comptime_method_call(
+                            exec, pt, val_domain, method_sym, &values,
                         ) {
                             return Ok(value);
                         }
@@ -3890,6 +3917,14 @@ pub fn eval_type_expr(
             }
             Ok(pt.fcu.pool.intern_term(pt.tid, &TermKey::ValRecord(&rec)))
         }
+        OwnedExprKind::Cast(base_e, target_e) => {
+            let base_v = eval_type_expr(exec, pt, file, *base_e, scope)?;
+            let target_t = eval_type_expr(exec, pt, file, *target_e, scope)?;
+            if let Some(casted) = eval_comptime_primitive_cast(pt, base_v, target_t) {
+                return Ok(casted);
+            }
+            Ok(TermId::ANY_TYPE)
+        }
         OwnedExprKind::TakeAttribute(target) => {
             if let Some(td) = resolve_expr_to_decl(pt, file, *target) {
                 if crate::nominals::is_attr_eval_active(td) {
@@ -3915,6 +3950,72 @@ pub fn eval_type_expr(
             Ok(pt.fcu.pool.intern_term(pt.tid, &TermKey::ValRecord(&[])))
         }
         _ => Ok(TermId::ANY_TYPE),
+    }
+}
+
+/// Returns `true` when `decl` is `builtin`'s `BitVec` typealias.
+pub(crate) fn is_builtin_bitvec_typealias(fcu: &fcu::Fcu, decl: DeclId) -> bool {
+    let Some(meta) = fcu.decls.meta(decl) else {
+        return false;
+    };
+    meta.kind == DeclKind::TypeAlias
+        && fcu.pool.sym_str(meta.name) == "BitVec"
+        && fcu.packages.is_builtin_impl_exempt(meta.pkg)
+}
+
+fn infer_comptime_val_domain(pool: &semantic_pool::SemanticPool, val: TermId) -> Option<TermId> {
+    match pool.view(val) {
+        TermData::ValListConcat { ty, .. } if ty != TermId::ANY_TYPE => Some(ty),
+        TermData::ValNominal { ty, .. } if ty != TermId::ANY_TYPE => Some(ty),
+        TermData::ValString(_) => Some(TermId::STR),
+        TermData::ValBool(_) => Some(TermId::BOOL),
+        TermData::ValChar(_) => Some(TermId::CHAR),
+        TermData::ValSymbol(_) => Some(TermId::SYMBOL),
+        TermData::ValInt(_) => Some(TermId::INTEGER),
+        _ => None,
+    }
+}
+
+fn eval_comptime_primitive_cast(
+    pt: &mut PerThread<'_>,
+    val: TermId,
+    target_ty: TermId,
+) -> Option<TermId> {
+    let is_int_target = matches!(
+        pt.fcu.pool.view(target_ty),
+        TermData::Primitive(
+            Primitive::I8
+                | Primitive::I16
+                | Primitive::I32
+                | Primitive::I64
+                | Primitive::I128
+                | Primitive::Isize
+                | Primitive::U8
+                | Primitive::U16
+                | Primitive::U32
+                | Primitive::U64
+                | Primitive::U128
+                | Primitive::Usize
+                | Primitive::SizedInt { .. }
+                | Primitive::Integer
+        )
+    );
+    if !is_int_target {
+        return None;
+    }
+    match pt.fcu.pool.view(val) {
+        TermData::ValInt(_) => Some(val),
+        TermData::ValBool(b) => Some(
+            pt.fcu
+                .pool
+                .intern_term(pt.tid, &TermKey::ValIntI32(i32::from(b))),
+        ),
+        TermData::ValChar(c) => Some(
+            pt.fcu
+                .pool
+                .intern_term(pt.tid, &TermKey::ValIntI32(c as i32)),
+        ),
+        _ => None,
     }
 }
 
@@ -5544,6 +5645,26 @@ pub(crate) fn resolve_decl_as_type_with_raw_args(
                         )?;
                     }
                 }
+                if is_builtin_bitvec_typealias(pt.fcu, decl) && bound.len() == 1 {
+                    if let TermData::ValInt(big) = pool.view(bound[0])
+                        && let Some(w) = big.to_i32()
+                        && w >= 0
+                    {
+                        return Ok(
+                            pool.intern_term(tid, &TermKey::Primitive(Primitive::BitVec(w as u32)))
+                        );
+                    }
+                    if bound[0] != TermId::ANY_TYPE {
+                        return Ok(pool.intern_term(
+                            tid,
+                            &TermKey::NormalForm {
+                                head: decl,
+                                sort: Sort::Type,
+                                args: &bound,
+                            },
+                        ));
+                    }
+                }
                 semantic_pool::subst_term(pool, tid, alias.target_ty, 0, &bound)
             };
             Ok(normalize_deferred_error_result(exec, pt, substituted))
@@ -6555,6 +6676,17 @@ pub(crate) fn normalize_error_result_with_self(
                     changed = true;
                 }
                 new_args.push(na);
+            }
+            if is_builtin_bitvec_typealias(pt.fcu, head)
+                && new_args.len() == 1
+                && let TermData::ValInt(big) = pt.fcu.pool.view(new_args[0])
+                && let Some(w) = big.to_i32()
+                && w >= 0
+            {
+                return pt
+                    .fcu
+                    .pool
+                    .intern_term(pt.tid, &TermKey::Primitive(Primitive::BitVec(w as u32)));
             }
             if changed {
                 pt.fcu.pool.intern_term(
@@ -7610,8 +7742,8 @@ pub(crate) fn match_impl_subject_with_variadic(
     match_impl_subject_pattern_sigs(&pt.fcu.pool, pat, concrete, bindings)
 }
 
-/// Evaluate an inherent `IS_COMPTIME` associated method on concrete type `subject_ty`
-/// (e.g., `Tuple<f32, f32, u64>.arity()` -> `3usize`, or any user type's `comptime fn`).
+/// Evaluate an inherent or trait `IS_COMPTIME`/`IS_PURE` method on concrete type `subject_ty`
+/// (e.g., `Tuple<f32, f32, u64>.arity()` -> `3usize`, `word.byte_length()`, or any user `comptime`/`pure` method).
 pub(crate) fn eval_inherent_comptime_method_call(
     exec: &FcuElabExecutor,
     pt: &mut PerThread<'_>,
@@ -7623,67 +7755,123 @@ pub(crate) fn eval_inherent_comptime_method_call(
     if head_key.kind == fcu::TypeHeadKind::Any {
         return None;
     }
-    let candidates = lookup_inherent_for_head(pt.fcu, pt.tid, head_key, method_sym);
-    for m_decl in candidates {
-        let Some(meta) = pt.fcu.decls.meta(m_decl).copied() else {
-            continue;
-        };
-        if !matches!(meta.kind, DeclKind::Function | DeclKind::Method)
-            || !meta.flags.contains(DeclFlags::IS_COMPTIME)
-        {
-            continue;
-        }
-        let Some(impl_decl) = meta.parent.get() else {
-            continue;
-        };
-        // Check arity match before evaluating in ComptimeVm so a 0-arg `FieldType` probe never
-        // invokes a parameterized `comptime fn` (e.g. `ElementType(index: usize)`) with 0 args.
-        if let Ok(m_sig) = pt.ensure_decl_sig(m_decl, exec).copied() {
-            let mut inner_sig = m_sig.sig;
-            for _ in 0..4 {
-                match pt.fcu.pool.view(inner_sig) {
-                    TermData::PureFunction(i)
-                    | TermData::UnsafeFunction(i)
-                    | TermData::ComptimeFunction(i)
-                    | TermData::AbiFunction { inner: i, .. }
-                    | TermData::NormalFormFunction { inner: i, .. } => inner_sig = i,
-                    _ => break,
+    let try_eval_method =
+        |pt: &mut PerThread<'_>, m_decl: DeclId, require_comptime: bool| -> Option<TermId> {
+            let meta = pt.fcu.decls.meta(m_decl).copied()?;
+            if !matches!(meta.kind, DeclKind::Function | DeclKind::Method) {
+                return None;
+            }
+            if require_comptime {
+                if !meta.flags.contains(DeclFlags::IS_COMPTIME) {
+                    return None;
+                }
+            } else if !meta.flags.contains(DeclFlags::IS_COMPTIME)
+                && !meta.flags.contains(DeclFlags::IS_PURE)
+            {
+                return None;
+            }
+            let impl_decl = meta.parent.get()?;
+            // Check arity match before evaluating in ComptimeVm so a 0-arg `FieldType` probe never
+            // invokes a parameterized `comptime fn` (e.g. `ElementType(index: usize)`) with 0 args.
+            if let Ok(m_sig) = pt.ensure_decl_sig(m_decl, exec).copied() {
+                let mut inner_sig = m_sig.sig;
+                for _ in 0..4 {
+                    match pt.fcu.pool.view(inner_sig) {
+                        TermData::PureFunction(i)
+                        | TermData::UnsafeFunction(i)
+                        | TermData::ComptimeFunction(i)
+                        | TermData::AbiFunction { inner: i, .. }
+                        | TermData::NormalFormFunction { inner: i, .. } => inner_sig = i,
+                        _ => break,
+                    }
+                }
+                if let TermData::Function { params, .. } = pt.fcu.pool.view(inner_sig) {
+                    if params.len() != extra_args.len() {
+                        return None;
+                    }
                 }
             }
-            if let TermData::Function { params, .. } = pt.fcu.pool.view(inner_sig) {
-                let param_count = params.len();
-                if param_count != extra_args.len() {
+            let hdr = pt.ensure_impl_header(impl_decl, exec).copied().ok()?;
+            let mut matched: SmallVec<[TermId; 8]> = SmallVec::new();
+            if !match_impl_subject_with_variadic(exec, pt, hdr.subject, subject_ty, &mut matched) {
+                return None;
+            }
+            if matched.iter().any(|&a| {
+                a == TermId::ANY_TYPE
+                    || term_contains_any_marker(&pt.fcu.pool, a, 0)
+                    || term_contains_symbolic(&pt.fcu.pool, a, 0)
+            }) {
+                return None;
+            }
+            let vm_args: SmallVec<[comptime_vm::VmVal; 8]> = extra_args
+                .iter()
+                .map(|&t| comptime_vm::VmVal::term(t))
+                .collect();
+            if matched.is_empty() {
+                if let Ok(val) = exec.eval_comptime_call(pt, m_decl, &vm_args) {
+                    return Some(val);
+                }
+            } else if let Ok(Some(spec_body)) =
+                exec.elaborate_specialized_fn_body(pt, m_decl, &matched, false)
+            {
+                if let Ok(val) = exec.eval_comptime_body(pt, m_decl, &spec_body, &vm_args) {
+                    return Some(val);
+                }
+            }
+            None
+        };
+
+    let candidates = lookup_inherent_for_head(pt.fcu, pt.tid, head_key, method_sym);
+    for m_decl in &candidates {
+        if let Some(val) = try_eval_method(pt, *m_decl, true) {
+            return Some(val);
+        }
+    }
+    // Also check `pure comptime trait` implementations first (two-phase comptime priority,
+    // e.g., `ComptimeTextBytes.byte_length`), before falling back to runtime `pure` methods.
+    let mut traits: SmallVec<[DeclId; 16]> = SmallVec::new();
+    pt.fcu.modules.for_each_all_exported_trait(|t| {
+        if !traits.contains(&t) {
+            traits.push(t);
+        }
+    });
+    for require_comptime in [true, false] {
+        for &trait_id in &traits {
+            let Ok(tr_hdr) = pt.ensure_trait_header(trait_id, exec).copied() else {
+                continue;
+            };
+            let has_method = fcu_tyres::decode_decl_slice(&pt.fcu.pool, tr_hdr.members)
+                .iter()
+                .any(|&m| {
+                    pt.fcu
+                        .decls
+                        .meta(m)
+                        .is_some_and(|meta| meta.name == method_sym)
+                });
+            if !has_method {
+                continue;
+            }
+            let mut impls = pt.fcu.impl_index.lookup_bucket(trait_id, head_key);
+            impls.extend(pt.fcu.impl_index.lookup_blankets(trait_id));
+            for impl_decl in impls {
+                if pt.fcu.decls.is_negative_impl(impl_decl) {
                     continue;
                 }
-            }
-        }
-        let Ok(hdr) = pt.ensure_impl_header(impl_decl, exec).copied() else {
-            continue;
-        };
-        let mut matched: SmallVec<[TermId; 8]> = SmallVec::new();
-        if !match_impl_subject_with_variadic(exec, pt, hdr.subject, subject_ty, &mut matched) {
-            continue;
-        }
-        if matched.iter().any(|&a| {
-            a == TermId::ANY_TYPE
-                || term_contains_any_marker(&pt.fcu.pool, a, 0)
-                || term_contains_symbolic(&pt.fcu.pool, a, 0)
-        }) {
-            continue;
-        }
-        let vm_args: SmallVec<[comptime_vm::VmVal; 8]> = extra_args
-            .iter()
-            .map(|&t| comptime_vm::VmVal::term(t))
-            .collect();
-        if matched.is_empty() {
-            if let Ok(val) = exec.eval_comptime_call(pt, m_decl, &vm_args) {
-                return Some(val);
-            }
-        } else if let Ok(Some(spec_body)) =
-            exec.elaborate_specialized_fn_body(pt, m_decl, &matched, false)
-        {
-            if let Ok(val) = exec.eval_comptime_body(pt, m_decl, &spec_body, &vm_args) {
-                return Some(val);
+                let Ok(hdr) = pt.ensure_impl_header(impl_decl, exec).copied() else {
+                    continue;
+                };
+                for m_decl in fcu_tyres::decode_decl_slice(&pt.fcu.pool, hdr.methods) {
+                    if pt
+                        .fcu
+                        .decls
+                        .meta(m_decl)
+                        .is_some_and(|meta| meta.name == method_sym)
+                    {
+                        if let Some(val) = try_eval_method(pt, m_decl, require_comptime) {
+                            return Some(val);
+                        }
+                    }
+                }
             }
         }
     }
@@ -9416,6 +9604,7 @@ const KNOWN_RESERVED_ATTR_KEYS: &[&str] = &[
     "__flurry_packed_mode",
     "__flurry_pattern_stable",
     "__flurry_pipeline",
+    "__flurry_pipeline_profile",
     "__flurry_pipeline_projection",
     "__flurry_purity",
     "__flurry_value_receiver",
@@ -10263,6 +10452,38 @@ pub(crate) fn validate_item_attrs(
                                     ));
                                 }
                             }
+                        }
+                    }
+                    if k == "__flurry_pipeline_profile" {
+                        let is_fn = matches!(
+                            &item.kind,
+                            OwnedItemKind::Fn(_, _) | OwnedItemKind::FnDeclaration(_)
+                        );
+                        if !is_fn {
+                            return Err(sig_error(
+                                pt.fcu,
+                                unit,
+                                file.file_id,
+                                attr.span,
+                                "`__flurry_pipeline_profile` attribute is only valid on function declarations",
+                            ));
+                        }
+                        let valid_profile = matches!(
+                            pt.fcu.pool.view(vterm),
+                            TermData::ValSymbol(psym)
+                                if matches!(
+                                    pt.fcu.pool.sym_str(psym),
+                                    "debug" | "o1" | "release_safe" | "max_opt" | "release_small"
+                                )
+                        );
+                        if !valid_profile {
+                            return Err(sig_error(
+                                pt.fcu,
+                                unit,
+                                file.file_id,
+                                attr.span,
+                                "`__flurry_pipeline_profile` value must be one of `.debug`, `.o1`, `.release_safe`, `.max_opt`, or `.release_small`",
+                            ));
                         }
                     }
                     if k == "__flurry_pipeline_projection" {

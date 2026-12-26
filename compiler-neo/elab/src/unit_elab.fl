@@ -90,6 +90,13 @@ struct TypeTest {
 
 derive Clone, Copy for TypeTest;
 
+-- Finite closed constant alternatives proved by a conditional initializer
+-- of an immutable comptime local (e.g. `const lanes = if cond { 4usize } else { 8usize }`).
+pub struct ConstCase {
+    pub slot_term: TermId,
+    pub values: Vec<TermId>,
+}
+
 pub struct UnitElab
 where
     .A: Type = DefaultAllocator,
@@ -103,6 +110,8 @@ where
     pub slots: Vec<LocalIdx, .A = A, .allocator = allocator>,
     pub uninitialized: Vec<LocalIdx, .A = A, .allocator = allocator>,
     type_tests: Vec<TypeTest> = Vec<TypeTest>.new(),
+    pub const_cases: Vec<ConstCase> = Vec<ConstCase>.new(),
+    pub case_subst: Vec<Tuple<TermId, TermId>> = Vec<Tuple<TermId, TermId>>.new(),
 
     -- Only populated while rechecking the trait declaration under an
     -- implementing receiver. It never selects the method's own clauses.
@@ -169,6 +178,8 @@ where
             locals: LocalMark {
                 slots: self.slots.len(),
                 uninitialized: self.uninitialized.len(),
+                const_cases: self.const_cases.len(),
+                case_subst: self.case_subst.len(),
                 expected: self.expected.*,
                 result: self.result.*,
                 schedule: self.scheduler.checkpoint(),
@@ -189,6 +200,8 @@ where
             self.slots.buffer(),
             self.deferred_diags.buffer(),
             self.uninitialized.buffer(),
+            self.const_cases.buffer(),
+            self.case_subst.buffer(),
             self.scheduler.state_view(),
             self.staged.state_view(),
         )
@@ -207,6 +220,8 @@ where
         self.pending_effect.* = locals.pending;
         self.slots.truncate(locals.slots);
         self.uninitialized.truncate(locals.uninitialized);
+        self.const_cases.truncate(locals.const_cases);
+        self.case_subst.truncate(locals.case_subst);
         self.expected.* = locals.expected;
         self.result.* = locals.result;
         self.inf.rollback(infer_mark);
