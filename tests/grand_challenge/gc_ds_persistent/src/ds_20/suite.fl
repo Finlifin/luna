@@ -1,0 +1,398 @@
+use ds_20.{Edit, Published, Sequence, SequenceErr, Slot}
+use gc_harness.{AllocationCase, Draw, FailingFixedAllocator, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use meta;
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+const BASE: meta.List<u64> = [2, 3, 5, 7, 11];
+
+-- Materialize a small history at compile time without sharing nodes.
+pure comptime fn reference() -> u64 {
+    let r = BASE.sliced(1, 5)! {
+        _ => meta.compilation.err("invalid seed"),
+    }
+    let reversed = [2u64] ++ r.reversed();
+    var changed: meta.List<u64> = [];
+    for j in 0..5 {
+        let value = reversed[j];
+        changed.push(if j >= 1 and j < 4 { 3u64 * value + 2u64 } else { value });
+    }
+    let doubled = changed ++ changed;
+    var digits: meta.List<u64> = [BASE[1], reversed[1], changed[1], doubled[7], doubled[3]];
+    for i in 0..6 {
+        let pos = if i == 0 or i == 5 { i } else { 5 - i }
+        digits.push(doubled[4 + pos]);
+    }
+    var result = 0u64;
+    for value in digits {
+        result = result * 64u64 + value;
+    }
+    result
+}
+
+pub const EXPECTED: u64 = reference();
+
+fn checked(seq: *Sequence<.A = A, .allocator = alloc>, op: Edit) -> !AllocErr Published where A :- Allocator, quote alloc: lift *A {
+    let before = seq.versions();
+    let nodes = seq.nodes();
+    let state = seq.rng.*;
+    let sum = seq.sum(before - 1usize).unwrap();
+    let result = seq.try_edit(op)! {
+        SequenceErr.UnknownVersion(_) => abort(),
+        SequenceErr.Bounds { start: _, end: _, size: _ } => abort(),
+        SequenceErr.LengthOverflow => abort(),
+    }! {
+        _ as err => {
+            assert(seq.versions() == before and seq.nodes() == nodes);
+            assert(seq.verify_invariants() and seq.rng.* == state);
+            assert(seq.sum(before - 1usize).unwrap() == sum);
+            return error err;
+        },
+    }
+    assert(seq.verify_invariants() and result.first == before);
+    result
+}
+
+fn exercise() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let history = Sequence<.A = A, .allocator = alloc>.new(20u64);
+    let seq = history.ref;
+    let data = Array<u64, 5>.from_comptime_list(BASE);
+    var original = 0usize;
+    for i in 0usize..5usize {
+        let next = checked<A, alloc>(seq, .append { base: original, value: data[i].* })!;
+        original = next.first;
+    }
+    let r = checked<A, alloc>(seq, .reverse { base: original, start: 1usize, end: 5usize })!;
+    let a = checked<A, alloc>(seq, .affine { base: r.first, start: 1usize, end: 4usize, scale: 3u64, shift: 2u64 })!;
+
+    -- The second result crosses the root vector's current capacity.
+    let pieces = checked<A, alloc>(seq, .split { base: a.first, at: 3usize })!;
+    assert(seq.len(pieces.first).unwrap() == 3usize and seq.len(pieces.second.unwrap()).unwrap() == 2usize);
+    let d = checked<A, alloc>(seq, .concat { left: a.first, right: a.first })!;
+    let both = checked<A, alloc>(seq, .split { base: d.first, at: 4usize })!;
+    let last = checked<A, alloc>(seq, .reverse { base: both.second.unwrap(), start: 1usize, end: 5usize })!;
+    var code = seq.get(original, 1usize).unwrap().unwrap();
+    code = code * 64u64 + seq.get(r.first, 1usize).unwrap().unwrap();
+    code = code * 64u64 + seq.get(a.first, 1usize).unwrap().unwrap();
+    code = code * 64u64 + seq.get(d.first, 7usize).unwrap().unwrap();
+    code = code * 64u64 + seq.get(both.first, 3usize).unwrap().unwrap();
+    for i in 0usize..6usize {
+        code = code * 64u64 + seq.get(last.first, i).unwrap().unwrap();
+    }
+    code
+}
+
+struct Fixture {}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(exercise<A, allocator>())
+    }
+}
+
+pub fn run() -> u64 {
+    assert(Type.size_of(?Slot) == Type.size_of(Slot));
+    let bytes = scratch_bytes(65536usize);
+    let requests = check_allocators(Fixture, bytes.as_slice()).unwrap();
+    assert(requests > 0usize);
+    let failure = check_oracle(Indexed, Flat, Step, Reply, .label = "DS-20", .seed = 20u64).unwrap();
+    assert(failure matches null);
+    let actual: u64 = Fixture.run();
+    assert(actual == EXPECTED);
+    actual
+}
+
+test history_and_rollback {
+    let result = run();
+    assert(result == 3666876848423186563u64);
+}
+
+test repeated_singleton_doubling {
+    let seq = Sequence.new(20u64);
+    var v = seq.edit(.append { base: 0usize, value: 7u64 }).unwrap().first;
+    var length = 1usize;
+    for power in 1usize..=63usize {
+        v = seq.edit(.concat { left: v, right: v }).unwrap().first;
+        length *= 2usize;
+        assert(seq.len(v).unwrap() == length);
+        assert(seq.height(v).unwrap() <= 8usize * power + 1usize);
+        assert(seq.verify_invariants());
+    }
+    assert(seq.nodes() < 50000usize);
+    let before = seq.versions();
+    assert(seq.edit(.concat { left: v, right: v }) matches error SequenceErr.LengthOverflow);
+    assert(seq.versions() == before);
+    let split = seq.edit(.split { base: v, at: length - 3usize }).unwrap();
+    let tail = split.second.unwrap();
+    let changed = seq.edit(.affine { base: tail, start: 0usize, end: 3usize, scale: 2u64, shift: 1u64 }).unwrap();
+    assert(seq.sum(changed.first).unwrap() == 45u64);
+    assert(seq.get(v, length - 1usize).unwrap().contains(7u64));
+    assert(seq.get(v, length).unwrap() matches null);
+    assert(seq.verify_invariants());
+}
+
+struct Step {
+    a: usize,
+    b: usize,
+    kind: u64,
+    x: usize,
+    y: usize,
+    scale: u64,
+    shift: u64,
+}
+
+impl Draw for Step {
+    fn draw() -> #Random !TestErr Self {
+        Self {
+            a: Random()#.as(usize),
+            b: Random()#.as(usize),
+            kind: Random()# % 8u64,
+            x: Random()#.as(usize),
+            y: Random()#.as(usize),
+            scale: Random()#,
+            shift: Random()#,
+        }
+    }
+}
+
+impl Step {
+    -- Choose old branches as well as extending the newest version.
+    -- Bound only the small reference traces, never the treap.
+    fn source(*self, count: usize) -> usize {
+        if self.a.* % 3usize == 0usize { count - 1usize } else { self.a.* % count }
+    }
+
+    fn edit(*self, a: usize, b: usize, m: usize, n: usize) -> Edit {
+        let x = self.x.* % (m + 1usize);
+        let y = self.y.* % (m + 1usize);
+        let l = x.min(y);
+        let r = x.max(y);
+        let kind = self.kind.*;
+        if m == 0usize or (kind < 3u64 and m < 32usize) {
+            return Edit.append { base: a, value: self.shift.* }
+        }
+        if kind == 3u64 and m + n <= 32usize {
+            return Edit.concat { left: a, right: b }
+        }
+        if kind == 4u64 and m <= 16usize {
+            return Edit.concat { left: a, right: a }
+        }
+        if kind == 5u64 {
+            return Edit.reverse { base: a, start: l, end: r }
+        }
+        if kind == 6u64 {
+            return Edit.affine { base: a, start: l, end: r, scale: self.scale.*, shift: self.shift.* }
+        }
+        Edit.split { base: a, at: x }
+    }
+}
+
+struct Snapshot {
+    size: usize,
+    data: Array<u64, 32>,
+}
+
+derive Clone, Copy, Eq for Snapshot;
+
+impl Snapshot {
+    fn blank() -> Self = Self { size: 0usize, data: Array<u64, 32>.from_repeat(0u64) }
+
+    fn read(seq: *Sequence, version: usize) -> Self {
+        let n = seq.len(version).unwrap();
+        let data = Array<u64, 32>.from_repeat(0u64);
+        var sum = 0u64;
+        for i in 0usize..n {
+            let value = seq.get(version, i).unwrap().unwrap();
+            data[i].* = value;
+            sum = sum +% value;
+        }
+        assert(seq.sum(version).unwrap() == sum);
+        Self { size: n, data: data }
+    }
+
+    fn slice(*self, start: usize, end: usize) -> Self {
+        let data = Array<u64, 32>.from_repeat(0u64);
+        for i in start..end {
+            data[i - start].* = self.data[i].*;
+        }
+        Self { size: end - start, data: data }
+    }
+}
+
+struct Reply {
+    versions: usize,
+    first: Snapshot,
+    second: ?Snapshot,
+    old: Snapshot,
+    other: Snapshot,
+}
+
+derive Clone, Copy, Eq for Reply;
+
+struct Indexed {
+    seq: Sequence,
+}
+
+impl NaiveOracle<Step, Reply> for Indexed {
+    fn initial() -> Self = Self { seq: Sequence.new(20u64) }
+
+    fn apply(*self, step: *Step) -> Reply {
+        let seq = self.seq;
+        let count = seq.versions();
+        let a = step.source(count);
+        let b = step.b.* % count;
+        let op = step.edit(a, b, seq.len(a).unwrap(), seq.len(b).unwrap());
+        let out = seq.edit(op).unwrap();
+        let second: ?Snapshot = out.second match {
+            v? => Snapshot.read(seq, v),
+            null => null,
+        }
+        Reply {
+            versions: seq.versions(),
+            first: Snapshot.read(seq, out.first),
+            second: second,
+            old: Snapshot.read(seq, a),
+            other: Snapshot.read(seq, b),
+        }
+    }
+
+    fn verify_invariants(*self) -> bool = self.seq.verify_invariants();
+}
+
+struct Flat {
+    copies: Vec<Snapshot>,
+}
+
+impl NaiveOracle<Step, Reply> for Flat {
+    fn initial() -> Self {
+        let copies = Vec<Snapshot>.new();
+        copies.push(Snapshot.blank());
+        Self { copies: copies }
+    }
+
+    fn apply(*self, step: *Step) -> Reply {
+        let count = self.copies.len();
+        let a = step.source(count);
+        let b = step.b.* % count;
+        let old = self.copies[a].*;
+        let other = self.copies[b].*;
+        var first = old;
+        var second: ?Snapshot = null;
+        step.edit(a, b, old.size, other.size) match {
+            .append { base: _, value: x } => {
+                first.data[old.size].* = x;
+                first.size += 1usize;
+            },
+            .concat { left: _, right: r } => {
+                let suffix = self.copies[r].*;
+                for i in 0usize..suffix.size {
+                    first.data[old.size + i].* = suffix.data[i].*;
+                }
+                first.size += suffix.size;
+            },
+            .split { base: _, at: k } => {
+                first = old.slice(0usize, k);
+                second = old.slice(k, old.size);
+            },
+            .reverse { base: _, start: l, end: r } => {
+                for i in l..r {
+                    first.data[i].* = old.data[l + r - 1usize - i].*;
+                }
+            },
+            .affine { base: _, start: l, end: r, scale: s, shift: t } => {
+                for i in l..r {
+                    first.data[i].* = s *% old.data[i].* +% t;
+                }
+            },
+        }
+        self.copies.push(first);
+        if second is split? do {
+            self.copies.push(split);
+        }
+        Reply { versions: self.copies.len(), first: first, second: second, old: old, other: other }
+    }
+
+    fn verify_invariants(*self) -> bool = self.copies[0usize].size.* == 0usize;
+}
+
+-- Leave exactly one free root slot. Splitting at zero allocates no
+-- nodes, so a failed growth here follows publication of the first root.
+fn split_retry(fail_at: ?usize) -> usize {
+    let bytes = scratch_bytes(8192usize);
+    let fixed = FailingFixedAllocator.new(bytes.as_slice(), .fail_at = fail_at);
+    var point = 0usize;
+    do {
+        let seq = Sequence<.A = FailingFixedAllocator, .allocator = fixed.ref>.new(20u64);
+        let seed = seq.edit(.append { base: 0usize, value: 99u64 })! {
+            _ => abort(),
+        }
+        let source = seed.first;
+        while seq.roots.len() + 1usize != seq.roots.capacity() {
+            let _ = seq.edit(.concat { left: source, right: 0usize })! {
+                _ => abort(),
+            }
+        }
+        let before = seq.versions();
+        point = fixed.requests() + 1usize;
+        let op = Edit.split { base: source, at: 0usize }
+        if fail_at != null {
+            let failed = seq.edit(op);
+            assert(failed matches error AllocErr.OutOfMemory);
+            assert(fixed.did_fail() and seq.versions() == before and seq.nodes() == 1usize);
+            assert(seq.verify_invariants() and seq.get(source, 0usize).unwrap().contains(99u64));
+        }
+        let result = seq.edit(op)! {
+            _ => abort(),
+        }
+        assert(result.first == before and result.second.contains(before + 1usize));
+        assert(seq.len(result.first).unwrap() == 0usize and seq.sum(result.second.unwrap()).unwrap() == 99u64);
+        assert(seq.verify_invariants());
+    }
+    assert(fixed.live_allocations() == 0usize);
+    point
+}
+
+test second_root_oom_and_retry {
+    let request = split_retry(null);
+    let replay = split_retry(request);
+    assert(request == replay);
+}
+
+test update_one_half_under_shared_tags {
+    let seq = Sequence.new(919u64);
+    var base = 0usize;
+    for i in 1u64..=8u64 {
+        base = seq.edit(.append { base: base, value: i }).unwrap().first;
+    }
+    let rev = seq.edit(.reverse { base: base, start: 0usize, end: 8usize }).unwrap().first;
+    let scaled = seq.edit(.affine { base: rev, start: 0usize, end: 8usize, scale: 3u64, shift: 1u64 }).unwrap().first;
+    let both = seq.edit(.concat { left: scaled, right: scaled }).unwrap().first;
+    let changed = seq.edit(.affine { base: both, start: 2usize, end: 7usize, scale: 5u64, shift: 4u64 }).unwrap().first;
+    let nodes = seq.nodes();
+    for i in 0usize..8usize {
+        let x = (8usize - i).as(u64) * 3u64 + 1u64;
+        let y = if i >= 2usize and i < 7usize { x * 5u64 + 4u64 } else { x }
+        assert(seq.get(base, i).unwrap().contains(i.as(u64) + 1u64));
+        assert(seq.get(scaled, i).unwrap().contains(x));
+        assert(seq.get(both, i).unwrap().contains(x));
+        assert(seq.get(changed, i).unwrap().contains(y));
+        assert(seq.get(changed, i + 8usize).unwrap().contains(x));
+    }
+    assert(seq.nodes() == nodes and seq.verify_invariants());
+}
+
+test reject_bad_ranges_without_publication {
+    let seq = Sequence.new(0u64);
+    assert(seq.get(1usize, 0usize) matches error SequenceErr.UnknownVersion(1usize));
+    let first = seq.edit(.split { base: 0usize, at: 1usize });
+    assert(first matches error SequenceErr.Bounds { start: 1usize, end: 1usize, size: 0usize });
+    let second = seq.edit(.reverse { base: 0usize, start: 1usize, end: 0usize });
+    assert(second matches error SequenceErr.Bounds { start: 1usize, end: 0usize, size: 0usize });
+    assert(seq.versions() == 1usize and seq.nodes() == 0usize and seq.verify_invariants());
+}

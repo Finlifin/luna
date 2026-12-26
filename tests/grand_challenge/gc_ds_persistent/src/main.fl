@@ -1,0 +1,10 @@
+pub use ds_20.{Edit, Published, Sequence, SequenceErr}
+use gc_harness.{Digest256, TraceDigest, expected_digest, report}
+
+pub fn main() -> i32 {
+    const SEQUENCE: Digest256 = expected_digest([ds_20.EXPECTED]);
+    let sequence = TraceDigest.new();
+    sequence.record(ds_20.run());
+    report("DS-20", SEQUENCE, sequence.finish());
+    0i32
+}

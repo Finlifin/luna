@@ -9,5 +9,6 @@ pub const UMBRELLA = {
         "gc_ds_storage_logic",
         "gc_ds_graphs",
         "gc_ds_heaps_tries",
+        "gc_ds_persistent",
     ],
 }
