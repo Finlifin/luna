@@ -31,6 +31,8 @@ python3 -B development/luna_safe.py --max-jobs 1 --timeout 120 --luna-bin "$S0" 
 ## 摘要
 
 `TraceDigest.record` 按小端序追加 u64 逻辑结果，运行期由 `crypto_hash.Blake3`
-流式计算，不写入地址、填充或机器字长字段。`expected_digest` 是独立的编译期单块
-BLAKE3 实现，接受 0 到 8 个 u64，超出时静态拒绝。运行期轨迹可跨块与分块边界。
+流式计算，不写入地址、填充或机器字长字段。`expected_digest` 是独立的编译期 BLAKE3 实现。
+每 8 个 u64 构成一个块，每 16 个块构成一个分块。树的左子树取严格小于分块数的
+最大二次幂，右子树可含不完整的末块。测试覆盖空输入、块和分块边界及三叶树，
+同时比对运行期流式结果与独立的 libblake3 金值。
 `report` 检查完整的 32 字节并输出一行编号和小写十六进制摘要。
