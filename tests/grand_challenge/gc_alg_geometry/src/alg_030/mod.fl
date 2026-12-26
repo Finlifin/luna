@@ -184,19 +184,26 @@ impl Simplifier<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
         Choice { a: a, b: b, point: point, cost: cost }
     }
 
-    -- Each original half-edge has one stable queue slot. Only changed
-    -- endpoints and previously rejected candidates need their costs reset.
+    -- Use one orientation per undirected edge. Retire all obsolete
+    -- slots before activating reversed orientations so that a queue
+    -- compaction never sees more than half the original slots live.
     fn refresh(*self, changed: ?usize) {
         for i in 0usize..self.faces.len() {
             let row = self.faces[i].*;
             for j in 0usize..3usize {
-                let slot = 3usize * i + j;
-                if not row.active {
-                    self.queue.remove(slot);
-                    continue;
+                if not row.active or row.t.at(j) > row.t.at(j + 1usize) {
+                    self.queue.remove(3usize * i + j);
                 }
+            }
+        }
+        for i in 0usize..self.faces.len() {
+            let row = self.faces[i].*;
+            continue while not row.active;
+            for j in 0usize..3usize {
                 let a = row.t.at(j);
                 let b = row.t.at(j + 1usize);
+                continue while a > b;
+                let slot = 3usize * i + j;
                 if changed == a or changed == b or not self.queue.present(slot) {
                     self.queue.update(slot, self.candidate(a, b));
                 }
@@ -274,7 +281,7 @@ impl Simplifier<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
         var steps = 0usize;
         while self.len() >= 6usize and self.len() - 2usize >= target {
             let slot? = self.queue.root() else { break; }
-            let c = self.queue.key(0usize);
+            let c = self.queue.key(slot);
             if not self.legal(c) {
                 self.queue.remove(slot);
                 continue;

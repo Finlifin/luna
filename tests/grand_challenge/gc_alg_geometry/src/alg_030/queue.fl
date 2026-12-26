@@ -1,94 +1,105 @@
-use alg_030.quadric.Choice;
+use alg_030.quadric.{Choice, Position}
+use gc_ds_heaps_tries.BrodalQueue;
 use std.prelude.*;
 
-struct Entry {
-    key: Choice,
-    position: ?usize,
+-- Nonnegative costs order by binary64 magnitude. The two original
+-- vertex numbers break ties independently of the queue's internal order.
+fn priority(c: Choice) -> u128 {
+    let magnitude = c.cost'bitvec[0..63].as(u128);
+    magnitude * 18446744073709551616u128 + c.a.as(u128) * 4294967296u128 + c.b.as(u128)
 }
 
-derive Clone, Copy for Entry;
-
 struct Schedule where A :- Allocator, quote alloc: lift *A {
-    items: Vec<Entry, .A = A, .allocator = alloc>,
-    heap: Vec<usize, .A = A, .allocator = alloc>,
+    items: Vec<?Choice, .A = A, .allocator = alloc>,
+    heap: BrodalQueue<.A = A, .allocator = alloc>,
 }
 
 impl Schedule<A, alloc> where A :- Allocator, quote alloc: lift *A {
     fn new(n: usize) -> !AllocErr Self {
-        Self {
-            items: Vec<Entry, .A = A, .allocator = alloc>.try_with_capacity(n)!,
-            heap: Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+        let items = Vec<?Choice, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        for i in 0usize..n {
+            items.try_push(null)!;
         }
+        Self { items: items, heap: BrodalQueue<.A = A, .allocator = alloc>.try_new(n)! }
     }
 
-    fn present(*self, k: usize) -> bool = k < self.items.len() and self.items[k].position.* != null;
+    fn present(*self, k: usize) -> bool = self.items[k].* != null;
 
-    fn key(*self, i: usize) -> Choice = self.items[self.heap[i].*].key.*;
-
-    fn exchange(*self, i: usize, j: usize) {
-        let a = self.heap[i].*;
-        let b = self.heap[j].*;
-        self.items[a].position.* = j;
-        self.items[b].position.* = i;
-        self.heap[i].* = b;
-        self.heap[j].* = a;
+    fn insert(*self, k: usize, c: Choice) {
+        let q = self.heap;
+        let _ = q.insert<q>(false, priority(c), k).unwrap();
     }
 
-    fn repair(*self, i: usize) {
-        var k = i;
-        while k > 0usize {
-            let p = (k - 1usize) / 2usize;
-            break while not self.key(k).before(self.key(p));
-            self.exchange(p, k);
-            k = p;
+    -- One live orientation per undirected edge. At capacity at least
+    -- half the records are stale. Compact in-place without allocating.
+    fn compact(*self) {
+        while self.heap.len(false) != 0usize {
+            let _ = self.heap.pop_min(false).unwrap();
         }
-        let n = self.heap.len();
-        while k < n / 2usize {
-            var child = 2usize * k + 1usize;
-            if child + 1usize < n and self.key(child + 1usize).before(self.key(child)) {
-                child += 1usize;
-            }
-            break while not self.key(child).before(self.key(k));
-            self.exchange(k, child);
-            k = child;
+        for i in 0usize..self.items.len() {
+            let c? = self.items[i].* else { continue; }
+            self.insert(i, c);
         }
     }
 
     fn update(*self, k: usize, c: Choice) {
-        if self.present(k) {
-            self.items[k].key.* = c;
-            self.repair(self.items[k].position.*.unwrap());
-            return;
-        }
-        let pos = self.heap.len();
-        let record = Entry { key: c, position: pos }
-        if k == self.items.len() {
-            self.items.try_push(record).unwrap();
+        let old = self.items[k].*;
+        self.items[k].* = c;
+        return while old != null and priority(old.unwrap()) == priority(c);
+        if self.heap.len(false) == self.items.len() {
+            self.compact();
         } else {
-            self.items[k].* = record;
+            self.insert(k, c);
         }
-        self.heap.try_push(k).unwrap();
-        self.repair(pos);
     }
 
     fn remove(*self, k: usize) {
-        return while not self.present(k);
-        let pos = self.items[k].position.*.unwrap();
-        self.exchange(pos, self.heap.len() - 1usize);
-        let _ = self.heap.pop();
-        self.items[k].position.* = null;
-        if pos < self.heap.len() {
-            self.repair(pos);
-        }
+        self.items[k].* = null;
     }
 
-    fn root(*self) -> ?usize = self.heap.get(0usize);
+    fn root(*self) -> ?usize {
+        while true {
+            let first? = self.heap.find_min(false) else { return null; }
+            let current = self.items[first.value].*;
+            if current != null and priority(current.unwrap()) == first.key {
+                return first.value;
+            }
+            let _ = self.heap.pop_min(false).unwrap();
+        }
+        null
+    }
+
+    fn key(*self, slot: usize) -> Choice = self.items[slot].*.unwrap();
 
     fn valid(*self) -> bool {
-        for k in 0usize..self.heap.len() {
-            return false while self.items[self.heap[k].*].position.* != k;
-            return false while k > 0usize and self.key(k).before(self.key((k - 1usize) / 2usize));
+        let first = self.root();
+        var count = 0usize;
+        for k in 0usize..self.items.len() {
+            let c? = self.items[k].* else { continue; }
+            count += 1usize;
+            return false while first == null or c.before(self.key(first.unwrap()));
         }
-        true
+        count <= self.items.len() / 2usize and count <= self.heap.len(false) and self.heap.verify_invariants()
     }
+}
+
+test repricing {
+    let schedule = Schedule<DefaultAllocator, DefaultAllocator.default>.new(4usize).unwrap();
+    let p = Position.new(0.0f64, 0.0f64, 0.0f64);
+    var a = Choice { a: 1usize, b: 2usize, point: p, cost: 0.0f64 }
+    let b = Choice { a: 0usize, b: 2usize, point: p, cost: 4.0f64 }
+    schedule.update(0usize, a);
+    schedule.update(1usize, b);
+    for i in 0usize..40usize {
+        a.cost = (i * 7usize % 11usize).as(f64);
+        schedule.update(0usize, a);
+    }
+    assert(schedule.valid());
+    a.cost = 4.0f64;
+    schedule.update(0usize, a);
+    assert(schedule.root() == 1usize);
+    schedule.remove(1usize);
+    assert(schedule.root() == 0usize);
+    schedule.remove(0usize);
+    assert(schedule.root() == null and schedule.valid());
 }

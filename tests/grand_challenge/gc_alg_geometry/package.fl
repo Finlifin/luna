@@ -11,6 +11,7 @@ pub const PACKAGE = {
         num_big: { path: "../../../packages/num_big" },
         property_test: { path: "../../../packages/property_test" },
         gc_harness: { path: "../gc_harness" },
+        gc_ds_heaps_tries: { path: "../gc_ds_heaps_tries" },
         gc_ds_spatial: { path: "../gc_ds_spatial" },
     },
 }
