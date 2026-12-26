@@ -433,12 +433,12 @@ fn dependencies(key: Digest256, map: *SourceMap, count: usize) -> Vec<Observatio
 fn publish(
     world: *Fcu,
     root: AnalUnit,
-    inputs: Slice<Observation>,
+    inputs: Vec<Observation>,
     code: i32,
     digest: Digest128,
 ) -> !DriverErr void
 where
-    outcomes modify(world) and read(inputs) and io_effect(),
+    outcomes modify(world) and read(inputs'reach) and io_effect(),
 {
     var pt = PerThread<world>.new(0u16);
     let _ = pt
@@ -447,7 +447,8 @@ where
             |worker, _key|
                 do {
                     for i in 0usize..inputs.len() {
-                        worker.observe(inputs[i].*);
+                        let input = inputs.get(i).unwrap();
+                        worker.observe(input);
                     }
                     UnitResult { handle: code.as(u32), digest: digest }
                 },
@@ -477,7 +478,7 @@ fn links(revision: *Revision, i: usize) -> Observation {
 fn register(
     world: *Fcu,
     root: AnalUnit,
-    inputs: Slice<Observation>,
+    inputs: Vec<Observation>,
     code: i32,
     key: Digest256,
     revision: *Revision,
@@ -493,9 +494,9 @@ fn register(
 
     var outputs = Vec<Observation>.new();
     var cursor = 0usize;
-    outputs.push(inputs[0usize].*);
+    outputs.push(inputs.get(0usize).unwrap());
     for i in 0usize..inputs.len() - 1usize {
-        let own = inputs[i + 1usize].*;
+        let own = inputs.get(i + 1usize).unwrap();
         let unit = module(i);
         outputs.push(Observation { dependee: Dependee.of(unit), digest: own.digest });
         continue while not revision.retraced(i);
@@ -505,12 +506,12 @@ fn register(
         cursor += 1usize;
         if revision.references.get_ref(i) is refs? do {
             for j in 0usize..refs.len() {
-                reads.push(inputs[refs.get(j).unwrap() + 1usize].*);
+                reads.push(inputs.get(refs.get(j).unwrap() + 1usize).unwrap());
             }
         }
-        publish(world, unit, reads.as_slice(), 0i32, own.digest)!;
+        publish(world, unit, reads, 0i32, own.digest)!;
     }
-    publish(world, root, outputs.as_slice(), code, Digest128.from_blake3_256(key.bytes))
+    publish(world, root, outputs, code, Digest128.from_blake3_256(key.bytes))
 }
 
 -- The resolver assigns complete packages contiguous file ranges in
@@ -619,7 +620,7 @@ fn adopt(
                 rev.previous_sources.* = epoch.sources;
                 rev.previous_tree.* = nav.tree;
                 rev.previous.* = nav.hits;
-                rev.hirs.* = epoch.hirs;
+                rev.previous_hirs.* = epoch.hirs;
             }
         }
         return;
@@ -700,7 +701,7 @@ fn apply_baseline(project: *Project, map: *SourceMap, world: *Fcu, rev: *Revisio
     if epoch.tree is tree? do {
         rev.previous_sources.* = epoch.sources;
         rev.previous_tree.* = tree;
-        rev.hirs.* = epoch.hirs;
+        rev.previous_hirs.* = epoch.hirs;
     }
 }
 
@@ -975,7 +976,7 @@ impl Session {
         }
         let root = AnalUnit.of(.package_attrs, project.primary.*.index().as(u32), .sub = 1u16);
         let inputs = dependencies(project.configuration.*, map, project.original_files.*);
-        register(fc.ref, root, inputs.as_slice(), code, project.key.*, revision.ref)!;
+        register(fc.ref, root, inputs, code, project.key.*, revision.ref)!;
         self.stats.reused_syntax.* += revision.reused_syntax;
         self.stats.reused_hirs.* += revision.reused_hirs;
         self.stats.traced_files.* += revision.traced_files;
@@ -1069,6 +1070,34 @@ impl Session {
                 },
             );
     }
+}
+
+test editor_zero_hir_budget_retires_the_last_checked_prefix {
+    let root = project.absolute("compiler-neo/driver/fixtures/wave65_edit").unwrap();
+    let path = std.path.join_paths(root.as_str(), "src/api.fl");
+    let req = SemanticRequest { path: root.as_str() }
+    var live = engine.DriverEngine.new(requests.SessionOptions.default_options());
+    live.ref.state.editor.* = true;
+    let first = live.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(first.exit_code, 0i32);
+    std.panic.assert(not live.ref.state.epochs[0usize].hirs.is_empty());
+
+    live.set_resident_watermarks(ResidentWatermarks { max_hir_bytes: 0usize });
+    live.set_overlay(path.as_str(), "pub fn load(value: u32) -> u32 { value + 1u32 }").unwrap();
+    let edited = live.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(edited.exit_code, 0i32);
+    std.panic.assert(live.ref.state.epochs[0usize].hirs.is_empty());
+    let stats = live.check_stats();
+
+    -- Lowering must now start without HIR even though syntax remains
+    -- available. Re-enabling the budget can retain only this new output.
+    live.set_resident_watermarks(ResidentWatermarks.default_watermarks());
+    live.set_overlay(path.as_str(), "pub fn load(value: u32) -> u32 { value + 2u32 }").unwrap();
+    let restored = live.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(restored.exit_code, 0i32);
+    std.panic.assert_eq(live.check_stats().reused_hirs, stats.reused_hirs);
+    std.panic.assert(live.check_stats().reused_syntax > stats.reused_syntax);
+    std.panic.assert(not live.ref.state.epochs[0usize].hirs.is_empty());
 }
 
 test resident_watermarks_trigger_cold_rebuild_and_reuse_body_slots {

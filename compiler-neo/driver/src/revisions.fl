@@ -23,7 +23,9 @@ struct Revision {
     hirs: Vec<FileHir> = Vec<FileHir>.new(),
     hir_budget: usize = 0usize,
     hir_bytes: usize = 0usize,
-    reuse_lowering: bool = false,
+    -- An interrupted or rejected input snapshot must never become the
+    -- output of this revision. Transfer it to the lowering pass once.
+    previous_hirs: ?Vec<FileHir> = null,
     bindings_changed: bool = false,
     binding_prefix: usize = usize.MAX,
     reuse_index: bool = false,
@@ -318,10 +320,10 @@ impl Revision {
         previous: ?luna_resolve.ModuleTree,
         map: *source_map.SourceMap,
         previous_map: ?source_map.SourceMap,
-    ) {
+    ) -> Vec<FileHir> {
         self.source_count.* = count;
         let mapped = self.map_expansions(tree, map.len());
-        let old? = previous else { return; }
+        let old? = previous else { return Vec<FileHir>.new(); }
         let comparable = if previous_map is before? do {
             if before.ref.is_empty() { tree.expansions.is_empty() } else { self.matching_sources(before.ref, map) }
         } else {
@@ -332,21 +334,24 @@ impl Revision {
             -- Imports can retarget existing names without changing owner
             -- IDs, source text, or previously observed reference edges.
             self.bindings_changed.* = true;
-            self.hirs.clear();
             self.previous.clear();
-            return;
+            self.previous_hirs.* = null;
+            return Vec<FileHir>.new();
         }
         self.binding_prefix.* = prefix.unwrap();
         self.reuse_index.* = true;
-        return while self.hirs.is_empty() or self.hirs.len() > count;
+        let saved? = self.previous_hirs else { return Vec<FileHir>.new(); }
+        if saved.is_empty() or saved.len() > count {
+            self.previous_hirs.* = null;
+            return Vec<FileHir>.new();
+        }
         -- Carry the over-approximation of absent lookups made while
         -- lowering reused files. New lookups can only add dependencies.
         for i in 0usize..old.negative_deps.len() {
             let key = old.negative_deps.key_at(i).unwrap();
             let _ = tree.negative_deps.insert(key, true);
         }
-        self.hirs.reverse();
-        self.reuse_lowering.* = true;
+        self.previous_hirs.take().unwrap()
     }
 
     fn take_hir(
@@ -355,6 +360,7 @@ impl Revision {
         module: luna_base.ModuleId,
         pkg: luna_base.PackageId,
         unchanged: bool,
+        prior: ?FileHir,
     ) -> ?FileHir {
         -- A newly visible name can affect lookups with no old reference
         -- edge. Re-lower and recheck the complete downstream suffix.
@@ -366,8 +372,7 @@ impl Revision {
         if unchanged {
             self.reused_syntax.* += 1usize;
         }
-        return null while not self.reuse_lowering.*;
-        let cached? = self.hirs.pop() else { return null; }
+        let cached? = prior else { return null; }
         -- A syntax hit can come from a more recent invalid edit.
         -- HIR belongs to the last checked source snapshot.
         let equal = self.identical.get(physical).unwrap_or(unchanged);
@@ -387,6 +392,9 @@ impl Revision {
         let (saved, bytes) = Self.compact_prefix(files, prefix, self.hir_budget.*);
         return while saved.is_empty();
         self.hir_bytes.* = bytes;
+        -- Store in consumption order so the next attempt can pop each
+        -- physical file without invalidating the whole input buffer.
+        saved.ref.reverse();
         self.hirs.* = saved;
     }
 

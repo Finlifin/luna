@@ -42,6 +42,7 @@ struct Project {
     sysroot_count: usize,
     packages: Vec<PackageSources>,
     asts: ParsedAstCache = ParsedAstCache.new(),
+    lowering: ?LoweringFiles = null,
     key: Digest256,
     configuration: Digest256,
     sysroot_key: Digest256 = Digest256.ZERO,
@@ -379,15 +380,21 @@ fn included_directory(
 -- Overlay entries are normalized absolute paths. Apply the same package
 -- boundaries as the disk walk, including for unsaved nested directories.
 fn overlay_member(
-    file: str,
+    fs: *Vfs,
+    index: usize,
     root: str,
     include_manifests: bool,
     exclude_bin: bool,
     exclude_subpackages: bool,
     exclusions: Slice<str>,
-    .vfs: ?*Vfs = null,
     .watch: ?*resident.Watch = null,
-) -> bool {
+) -> bool
+where
+    -- Overlay names belong to the VFS. The manifest watcher owns an
+    -- independent list of observations, including missing parents.
+    requires separated(fs'reach, watch'reach),
+{
+    let .present(file)? = fs.overlay_path(index) else { return false; }
     var path = Path.new(file);
     let relative? = path.strip_prefix(root) else { return false; }
     return false while relative.is_empty() or not file.ends_with(".fl") or is_excluded_path(file, exclusions);
@@ -412,7 +419,7 @@ fn overlay_member(
                 exclude_bin,
                 exclude_subpackages,
                 exclusions,
-                .vfs = vfs,
+                .vfs = fs,
                 .watch = watch,
             );
         }
@@ -431,7 +438,10 @@ fn merge_overlays(
     exclude_subpackages: bool,
     exclusions: Slice<str>,
     .watch: ?*resident.Watch = null,
-) {
+)
+where
+    requires separated(fs'reach, watch'reach),
+{
     for i in 0usize..fs.overlay_len() {
         let item? = fs.overlay_path(i) else { continue; }
         let (file, hidden) = item match {
@@ -454,8 +464,8 @@ fn merge_overlays(
         }
         continue while hidden;
         if overlay_member(
-            file, root, include_manifests, exclude_bin, exclude_subpackages, exclusions,
-            .vfs = fs, .watch = watch,
+            fs, i, root, include_manifests, exclude_bin, exclude_subpackages, exclusions,
+            .watch = watch,
         ) {
             paths.push(String.from_str(file));
         }
@@ -566,7 +576,10 @@ fn load_package(
     exclusions: Slice<str>,
     .watch: ?*resident.Watch = null,
     .cancel: ?*cancellation.Token = null,
-) -> !DriverErr PackageSources {
+) -> !DriverErr PackageSources
+where
+    requires separated(vfs'reach, watch'reach),
+{
     var scratch = Vfs.new();
     var disk = Vfs.new();
     let base = vfs.unwrap_or(disk.ref);
@@ -617,16 +630,18 @@ fn load_package(
                 owned.push(String.from_str(entry.as_str()));
             }
         }
-        merge_overlays(
-            base,
-            owned.ref,
-            root.as_str(),
-            include_manifests,
-            exclude_bin,
-            discover_standalone_siblings,
-            exclusions,
-            .watch = watch,
-        );
+        if vfs is fs? do {
+            merge_overlays(
+                fs,
+                owned.ref,
+                root.as_str(),
+                include_manifests,
+                exclude_bin,
+                discover_standalone_siblings,
+                exclusions,
+                .watch = watch,
+            );
+        }
         owned.as_slice().sort_unstable_by(|a, b| a.cmp_ref(b));
     }
 
@@ -879,7 +894,10 @@ fn read_project(
     .diagnostics: ?*Vec<CompilerDiag> = null,
     .watch: ?*resident.Watch = null,
     .cancel: ?*cancellation.Token = null,
-) -> !DriverErr Project {
+) -> !DriverErr Project
+where
+    requires separated(vfs'reach, watch'reach),
+{
     let inputs: ?*luna_resolve.GraphInputs = if watch is tracking? do {
         if tracking.enabled.* { tracking.graph } else { null }
     } else { null }
@@ -941,13 +959,18 @@ fn read_project(
             before = now.as_secs().as(i64);
         }
     }
+    -- Loading a package grows the string pool. Keep only owned request
+    -- text across that boundary, including an optional evaluation input.
+    let expression = String.from_str(req.expression);
+    let default_dir = req.cache_dir.is_empty();
+    let cache_dir = if before > 0i64 { semantic.effective_cache_dir(req, opts) } else { null }
     var primary_start = 0usize;
     var primary_end = 0usize;
     var other_boundaries = Vec<String>.new();
     for i in 0usize..graph.packages.len() {
         cancellation.checkpoint(cancel)!;
         let selected = i == graph.primary_index;
-        let expr = if selected { req.expression } else { "" }
+        let expr = if selected { expression.as_str() } else { "" }
         let pkg = graph.packages.get_ref(i).unwrap();
 
         if pkg.selected_root.* {
@@ -1057,7 +1080,7 @@ fn read_project(
         identity = namespace.finish_256();
         let raw = identity.bytes;
         let hex = crypto_hash.to_hex(raw.as_slice());
-        if semantic.effective_cache_dir(req, opts) is dir? do {
+        if cache_dir is dir? do {
             receipt = std.fmt.format("{}/{}.sysroot.flst", dir.as_str(), hex.as_str());
             old_key = read_sysroot_key(receipt.as_str(), identity, map, root_end, before);
         }
@@ -1080,7 +1103,7 @@ fn read_project(
         if not receipt.is_empty() {
             publish_sysroot_key(receipt.as_str(), identity, key, map, root_end, before);
         }
-        if req.cache_dir.is_empty() and not opts.no_cache and before > 0i64 and not root_ranges.is_empty() {
+        if default_dir and not opts.no_cache and before > 0i64 and not root_ranges.is_empty() {
             let sys_dir = semantic.sysroot_prebuilt_dir();
             if not sys_dir.is_empty() {
                 let raw = identity.bytes;
@@ -1135,7 +1158,12 @@ fn resolve_inputs(
     .cancel: ?*cancellation.Token = null,
     .inputs: ?*Vec<String> = null,
     .vfs: ?*Vfs = null,
-) -> !DriverErr ResolvedPackageSet {
+) -> !DriverErr ResolvedPackageSet
+where
+    -- The previous syntax columns never borrow expansion text or
+    -- diagnostics from the new attempt. Both tables may grow here.
+    requires separated(revision'reach, union_view(map, diags)),
+{
     cancellation.checkpoint(cancel)!;
     project.asts.clear();
     let previous = if revision is edit? do {
@@ -1174,6 +1202,13 @@ fn resolve_inputs(
     ResolvedPackageSet { tree: built.base.tree, upstream_decl_end: 0u32 }
 }
 
+-- Transfer each retained row to its new owner before indexing it.
+-- No row from a rejected or interrupted attempt escapes this batch.
+struct LoweringFiles {
+    prior: Vec<FileHir>,
+    current: Vec<FileHir> = Vec<FileHir>.new(),
+}
+
 fn lower_inputs(
     project: *Project,
     scope: *ResolvedPackageSet,
@@ -1185,13 +1220,44 @@ fn lower_inputs(
     .navigation: ?*outline.Builder = null,
     .revision: ?*revisions.Revision = null,
     .cancel: ?*cancellation.Token = null,
-) -> !DriverErr Vec<FileHir> {
-    var files = Vec<FileHir>.new();
-    if revision is edit? do {
+) -> !DriverErr Vec<FileHir>
+where
+    -- Retiring the old expansion map must leave the new map live.
+    requires separated(revision'reach, sources),
+    -- Previous HIR, the navigation builder, and the diagnostics vector
+    -- are separately owned throughout lowering.
+    requires separated(union_view(revision'reach, navigation'reach), diags),
+{
+    let prior = if revision is edit? do {
         let previous = edit.previous_tree.take();
         let old_map = edit.previous_sources.take();
-        edit.begin_lowering(scope.tree, project.original_files.*, project.sysroot_count.*, previous, sources, old_map);
+        edit.begin_lowering(scope.tree, project.original_files.*, project.sysroot_count.*, previous, sources, old_map)
+    } else {
+        Vec<FileHir>.new()
     }
+    project.lowering.* = LoweringFiles { prior: prior }
+    let result = lower_all(project, scope, sources, pool, diags, navigation, revision, upstream_count, cancel);
+    project.asts.clear();
+    let files = project.lowering.take().unwrap();
+    result!;
+    return error DriverErr.CompilationFailed while not recover and has_errors(diags);
+    files.current
+}
+
+fn lower_all(
+    project: *Project,
+    scope: *ResolvedPackageSet,
+    sources: *SourceMap,
+    pool: *StringPool,
+    diags: *Vec<CompilerDiag>,
+    navigation: ?*outline.Builder,
+    revision: ?*revisions.Revision,
+    upstream_count: usize,
+    cancel: ?*cancellation.Token,
+) -> !DriverErr void
+where
+    requires separated(union_view(revision'reach, navigation'reach), diags),
+{
     for i in 0usize..project.original_files.* {
         cancellation.checkpoint(cancel)!;
         let raw = FileId.from_raw(i.as(u32)).unwrap();
@@ -1204,14 +1270,10 @@ fn lower_inputs(
         let pkg = scope.tree.get(module).unwrap().pkg;
         continue while pkg.index() < upstream_count;
 
-        let lowered = lower_one<file>(
+        lower_one<file>(
             project, scope, sources, pool, diags, navigation, revision, module, pkg, file == raw,
         )!;
-        files.push(lowered);
     }
-    project.asts.clear();
-    return error DriverErr.CompilationFailed while not recover and has_errors(diags);
-    files
 }
 
 -- FileId is a value parameter of the dependent AST type. The retained
@@ -1227,7 +1289,7 @@ fn lower_one(
     module: luna_base.ModuleId,
     pkg: PackageId,
     original: bool,
-) -> !DriverErr FileHir
+) -> !DriverErr void
 where
     quote file: FileId,
 {
@@ -1244,12 +1306,13 @@ where
         }
         parse(tokens.ref, pool, parsed.ref)
     }
+    let files? = project.lowering else { return error DriverErr.CompilationFailed; }
     let before = diags.len();
     let prior = if revision is edit? do {
         if reused and tree.reused_count() < tree.top_levels().len() {
             edit.replayed_tokens.* += 1usize;
         }
-        edit.take_hir(file, module, pkg, reused)
+        edit.take_hir(file, module, pkg, reused, files.prior.pop())
     } else {
         null
     }
@@ -1260,13 +1323,14 @@ where
     } else {
         lowering.lower(tree.ref, scope, pool, pkg, module, diags, .editor = navigation.is_some())
     }
+    files.current.push(lowered);
     if navigation is builder? do {
         if diags.len() != before {
             builder.clean_lowering.* = false;
         }
         builder.add<sources, file>(
             tree.ref,
-            lowered.ref,
+            files.current[files.current.len() - 1usize],
             scope,
             pool,
             project.original_files.*,
@@ -1285,7 +1349,6 @@ where
             }
         }
     }
-    lowered
 }
 
 -- The table translates every resolver declaration once, before workers

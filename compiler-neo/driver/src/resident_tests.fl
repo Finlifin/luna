@@ -656,7 +656,9 @@ test resident_relink_replaces_dependencies_without_a_consumer_edit {
         rev.ref.changed.push(true);
         rev.ref.changed.push(false);
         rev.ref.changed.push(false);
-        resident.register(fc.ref, root, inputs.as_slice(), 0i32, key, rev.ref).unwrap();
+        var snapshots = Vec<luna_fcu.Observation>.new();
+        snapshots.extend_from_slice(inputs.as_slice());
+        resident.register(fc.ref, root, snapshots, 0i32, key, rev.ref).unwrap();
         let previous = fc.ref.deps.dependents(inputs[2usize].dependee.*);
         let current = fc.ref.deps.dependents(inputs[3usize].dependee.*);
         let consumer = resident.module(0usize);

@@ -258,7 +258,13 @@ impl Index {
                     },
                     _ => continue,
                 }
-                self.members.entry(decl).or_insert(Vec<Member>.new()).push(entry);
+                if self.members.get_mut(decl.ref) is existing? do {
+                    existing.push(entry);
+                } else {
+                    var rows = Vec<Member>.new();
+                    rows.push(entry);
+                    let _ = self.members.insert(decl, rows);
+                }
             }
         }
         if not contexts.is_empty() {

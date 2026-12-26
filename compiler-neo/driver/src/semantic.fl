@@ -1155,7 +1155,8 @@ fn compile(
     .cancel: ?*cancellation.Token = null,
 ) -> !DriverErr ?DeclId
 where
-    requires separated(revision'reach, union_view(project, sources, fc)),
+    requires separated(revision'reach, union_view(project, sources, fc, diags)),
+    requires separated(navigation'reach, diags),
 {
     timings.analysis_boundary("resolve");
     let t_res = timings.mark_opt(prof);
