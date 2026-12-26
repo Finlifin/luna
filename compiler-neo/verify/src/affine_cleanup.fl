@@ -702,6 +702,7 @@ struct Classification {
 derive Clone, Copy for Classification;
 
 struct Evidence {
+    frame: ?luna_resolution.FrameChoices = null,
     known: HashMap<TypeRef, Classification> = HashMap<TypeRef, Classification>.new(),
     inf: InferenceArena = InferenceArena.new(),
     ptc: *PtcSolver,
@@ -717,7 +718,9 @@ impl Evidence {
         if self.known.get(ty) is prior? do {
             return prior;
         }
-        let report = resource_report(pt, ty, overlay, self.inf, self.ptc.*, .include_sync_markers = false)! {
+        let report = resource_report(
+            pt, ty, overlay, self.inf, self.ptc.*, .include_sync_markers = false, .frame = self.frame.*,
+        )! {
             _ => return error VerifyErr.MissingWitness,
         }
         let r = Classification {
@@ -1086,6 +1089,9 @@ fn check_locals(
         return error VerifyErr.CfgMalformed while scope.owner.* != body.owner.*;
         active = scope.overlay;
         evidence.ptc = scope.ptc;
+        if scope.frame_base.* is base? do {
+            evidence.frame = luna_resolution.FrameChoices { body: body, base: base }
+        }
     }
     var m = Machine { cells: Vec<FlowCell>.with_capacity(n), work: Worklist.new(n) }
 

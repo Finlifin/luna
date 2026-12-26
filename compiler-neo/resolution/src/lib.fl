@@ -1,6 +1,7 @@
 {-
     `luna_resolution` — 单一权威 Trait Resolution 与 PTC 显式导出入口。
 -}
+pub use frame_choices.FrameChoices;
 pub use overlay.{BodyAssumptions, CallerAssumption, ImplOverlay, LocalImplEntry, OverlayMark, WaitKey}
 pub use ptc.{
     PtcCmpOp,

@@ -1,0 +1,228 @@
+{-
+    A frame supplies proof cases, never a replacement for the local in
+    the resulting substitution. Immutable scalar branches can be recovered
+    from checked BodyIr both before freezing and during affine verification.
+-}
+use luna_body_ir.{BodyExprView, BodyIr, ExprId, LocalIdx}
+use luna_pool.{RawTermTag, SemanticPool, TermId}
+use std.prelude.*;
+
+pub struct FrameChoices {
+    pub body: *BodyIr,
+    pub base: u32,
+}
+
+derive Clone, Copy for FrameChoices;
+
+-- BodyIr stores i64 and u64 literals. Wider integers are already frozen
+-- terms and are forwarded unchanged below.
+fn integer(pool: *SemanticPool, magnitude: u64, negative: bool) -> TermId {
+    let n = if negative { -magnitude.as(i128) } else { magnitude.as(i128) }
+    if n >= i32.MIN.as(i128) and n <= i32.MAX.as(i128) {
+        return pool.alloc_term(.val_int, n'bitvec[0..32].as(u32));
+    }
+    let mag = n.unsigned_abs();
+    let high = mag'bitvec[32..64].as(u32);
+    let count = if high == 0u32 { 1u32 } else { 2u32 }
+    let words = [count + (n < 0i128).select(0x80000000u32, 0u32), mag'bitvec[0..32].as(u32), high];
+    pool.intern(.val_int_big, 0u32, words.as_slice().slice(0usize, 1usize + count.as(usize)).unwrap())
+}
+
+pub struct FrameDomain {
+    pub term: TermId,
+    pub values: Vec<TermId>,
+}
+
+struct Collector {
+    frame: FrameChoices,
+    fuel: u32,
+    values: Vec<TermId>,
+}
+
+impl Collector {
+    fn collect(*self, pool: *SemanticPool, id: ExprId, depth: u32) -> bool {
+        return false while self.fuel.* == 0u32 or depth >= 128u32;
+        self.fuel.* -= 1u32;
+        let body = self.frame.body.*;
+        let view = BodyExprView<.body = body> { id: id }
+        let value = view match {
+            .residual(child) => return self.collect(pool, child, depth + 1u32),
+            .control_flow(.block { statements, result, ... }) => {
+                let tail? = result else { return false; }
+                return false while not statements.is_empty() or tail.index() >= id.index();
+                return self.collect(pool, tail, depth + 1u32);
+            },
+            .control_flow(.branch { yes, no, ... }) => {
+                let other? = no else { return false; }
+                return false while not self.collect(pool, yes, depth + 1u32);
+                return self.collect(pool, other, depth + 1u32);
+            },
+            .constant(.comptime_value(v)) if not v.has_runtime_env() => v.core,
+            .constant(.term(t)) => t,
+            .constant(.boolean(b)) => b.select(TermId.val_true, TermId.val_false),
+            .constant(.signed(n)) => integer(pool, n.unsigned_abs(), n < 0i64),
+            .constant(.unsigned(n)) => integer(pool, n, false),
+            .constant(.symbol(s)) => pool.alloc_term(.val_symbol, s.raw_u32()),
+            .constant(.character(c)) => pool.alloc_term(.val_char, c),
+            _ => return false,
+        }
+        return false while pool.sort(value) != .comptime_val
+            or not luna_pool.all_closed(pool, [value].as_slice());
+        if not self.values.contains(value) {
+            self.values.push(value);
+        }
+        true
+    }
+}
+
+impl FrameChoices {
+    pub fn domains(self, pool: *SemanticPool, subject: TermId, fuel: u32) -> Tuple<Vec<FrameDomain>, u32>
+    where
+        outcomes read(self.body) and pool.intern_outcomes(std.mem.DefaultAllocator.default),
+    {
+        var state = Collector { frame: self, fuel: fuel, values: Vec<TermId>.new() }
+        var pending = Vec<TermId>.new();
+        pending.push(subject);
+        var out = Vec<FrameDomain>.new();
+        let body = self.body;
+        while pending.len() != 0usize {
+            break while state.fuel == 0u32;
+            state.fuel -= 1u32;
+            let t = pending.pop().unwrap();
+            let tag = pool.tag_of(t);
+            if tag matches .bound or .bound_large {
+                let (level, index, sort) = pool.bound_parts(t);
+                continue while level != 0u32 or sort != 1u32 or index < self.base;
+                let slot? = LocalIdx.new(index - self.base) else { continue; }
+                let local? = body.locals_slice().get(slot.index()) else { continue; }
+                continue while local.is_mutable or local.is_param or not local.is_comptime;
+                var i = body.expr_count();
+                while i != 0usize {
+                    break while state.fuel == 0u32;
+                    state.fuel -= 1u32;
+                    i -= 1usize;
+                    let id = ExprId.new(i.as(u32)).unwrap();
+                    let view = BodyExprView<.body = body> { id: id }
+                    let .local_write(.bind { local: bound, value }) = view else { continue; }
+                    continue while bound != slot;
+                    state.values.clear();
+                    if state.ref.collect(pool, value, 0u32) and not state.values.is_empty() {
+                        var values = Vec<TermId>.new();
+                        values.extend_from_slice(state.values.as_slice());
+                        out.push(FrameDomain { term: t, values: values });
+                    }
+                    break;
+                }
+                continue;
+            }
+            continue while tag == RawTermTag.function;
+            if luna_pool.data_is_term(tag) {
+                pending.push(TermId.from_raw(pool.data_of(t)).unwrap());
+            }
+            for i in 0usize..pool.extra_slice(t).len_usize() {
+                continue while not pool.extra_is_term(t, i);
+                pending.push(TermId.from_raw(pool.extra_word(t, i).unwrap()).unwrap());
+            }
+        }
+        (out, state.fuel)
+    }
+}
+
+test frame_choices_prove_resource_obligations_only_for_all_immutable_arms {
+    use luna_base.{SymId, TargetSpec}
+    use luna_body_ir.{BodyIrBuilder, BodyOperand, LocalMeta, RawOp, pack2}
+    use luna_fcu.{Fcu, ImplEntry, ImplIndexBuilder, ImplRequirement, PerThread}
+    use luna_pool.{InferenceArena, TypeRef}
+    use overlay.ImplOverlay;
+    use ptc.PtcSolver;
+
+    var unit = Fcu.new(TargetSpec.host_x86_64_linux());
+    let pool = unit.ref.pool;
+    let decls = unit.ref.decls;
+    let owner = decls.add();
+    let width = decls.add();
+    let copy = decls.add();
+    let clone = decls.add();
+    let param = pool.try_bound(0u32, 0u32, 1u32).unwrap();
+    let pattern = pool.application(.nominal, width, [param].as_slice());
+    let three = pool.alloc_term(.val_int, 3u32);
+    let seven = pool.alloc_term(.val_int, 7u32);
+    let guard = [ImplRequirement.either(1u32, 1u32), .equal(param, three), .equal(param, seven)];
+    var builder = ImplIndexBuilder.new();
+    let reqs = builder.ref.requirements(guard.as_slice());
+    for id in [copy, clone] {
+        let entry = ImplEntry {
+            trait_decl: id,
+            impl_decl: decls.add(),
+            subject: pattern,
+            phase: .runtime,
+            params: 1u32,
+            constraints: reqs,
+        }
+        std.panic.assert(builder.ref.add_for(pool, entry));
+    }
+    unit.ref.impl_index.* = builder.freeze();
+    var world = ImplOverlay.new();
+    world.register(.resource(.copy), copy);
+    world.register(.resource(.clone), clone);
+    var pt = PerThread<unit.ref>.new(0u16);
+    var inf = InferenceArena.new();
+    var ptc = PtcSolver.new();
+    let ty = TypeRef.pure_core(TermId.ty_usize);
+    let bool_ty = TypeRef.pure_core(TermId.ty_bool);
+    for mode in 0u32..3u32 {
+        var b = BodyIrBuilder.new(owner);
+        let input =
+            b
+                .push_local(
+                    LocalMeta {
+                        name: SymId.empty,
+                        ty: bool_ty,
+                        is_param: true,
+                        is_mutable: false,
+                        is_env_param: false,
+                        is_comptime: true,
+                    },
+                )
+                .unwrap();
+        let slot =
+            b
+                .push_local(
+                    LocalMeta {
+                        name: SymId.empty,
+                        ty: ty,
+                        is_param: false,
+                        is_mutable: mode == 2u32,
+                        is_env_param: false,
+                        is_comptime: true,
+                    },
+                )
+                .unwrap();
+        let condition = b.local_read(input).unwrap();
+        let yes = b.push_expr(RawOp.lit_u64, 3u64, ty);
+        let no = b.push_expr(RawOp.lit_u64, if mode == 1u32 { 6u64 } else { 7u64 }, ty);
+        let arms = [BodyOperand.expr(yes), BodyOperand.expr(no)];
+        let init = b.packet_expr(RawOp.if_op, .expr(condition), arms.as_slice(), ty).unwrap();
+        let root =
+            b
+                .push_expr(
+                    RawOp.let_op,
+                    pack2(slot.raw_u32(), init.raw_u32()),
+                    TypeRef.pure_core(TermId.ty_void),
+                );
+        let body = b.finish(root).unwrap();
+        let frame = FrameChoices { body: body.ref, base: 1u32 }
+        let bound = pool.try_bound(0u32, frame.base + slot.raw_u32(), 1u32).unwrap();
+        let target = TypeRef.pure_core(pool.application(.nominal, width, [bound].as_slice()));
+        let unknown = resources.resource_report(pt.ref, target, world.ref, inf.ref, ptc.ref);
+        std.panic.assert(unknown matches error resources.ResourceErr.Unresolved(_, _, _));
+        let report = resources.resource_report(pt.ref, target, world.ref, inf.ref, ptc.ref, .frame = frame);
+        if mode == 0u32 {
+            let r = report.unwrap();
+            std.panic.assert(r.traits.is_copy and r.traits.is_clone);
+        } else {
+            std.panic.assert(report matches error resources.ResourceErr.Unresolved(_, _, _));
+        }
+        std.panic.assert(not (ptc.prove(.val_eq(bound, three), .pool = pool) matches .proved(_)));
+    }
+}

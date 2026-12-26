@@ -827,40 +827,8 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         }
     }
 
-    -- Prove a constraint on a frame value without evaluating its open
-    -- condition. Every possible result must satisfy the same implementation.
-    -- An unrecognized arm, a statement or a mutable read loses the proof.
-    fn frame_choices(
-        *self,
-        source: ExprId,
-        values: *Vec<TermId>,
-        depth: u32,
-    ) -> !ElabErr bool {
-        return error ElabErr.BudgetExhausted while depth >= 128u32;
-        self.unit.*.budgets.spend(1u64)!;
-        let body = self.unit.*.body.body;
-        let leaf? = expr_stage.query_root(body, .start = source) else { return false; }
-        let view = luna_body_ir.BodyExprView<.body = body> { id: leaf }
-        let value = view match {
-            .residual(child) => return self.frame_choices(child, values, depth + 1u32),
-            .control_flow(.branch { yes, no, ... }) => {
-                let other? = no else { return false; }
-                return false while not self.frame_choices(yes, values, depth + 1u32)!;
-                return self.frame_choices(other, values, depth + 1u32);
-            },
-            .constant(.comptime_value(v)) if not v.has_runtime_env() => v.core,
-            .constant(.term(t)) => t,
-            .constant(.boolean(_) or .signed(_) or .unsigned(_) or .symbol(_) or .character(_)) =>
-                self.fold_term(leaf)!,
-            _ => return false,
-        }
-        return false while not luna_pool.all_closed(fc.pool, [value].as_slice());
-        if not values.contains(value) {
-            values.push(value);
-        }
-        true
-    }
-
+    -- Check every possible result, retaining the original receiver's
+    -- substitution rather than specializing the method to a single arm.
     fn frame_cases(
         *self,
         subject: TypeRef,
@@ -868,47 +836,31 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         inputs: *Vec<TypeRef>,
     ) -> !ElabErr bool {
         let unit = self.unit.*;
-        let body = unit.body.body;
-        let base = infra_rows.frame_base(self.input.*, self.source_owner())!;
-        var pending = Vec<TermId>.new();
-        pending.push(subject.core);
-        while pending.len() != 0usize {
-            unit.budgets.spend(1u64)!;
-            let t = pending.pop().unwrap();
-            let tag = fc.pool.tag_of(t);
-            if tag matches .bound or .bound_large {
-                let (level, index, sort) = fc.pool.bound_parts(t);
-                continue while level != 0u32 or sort != 1u32 or index < base;
-                let slot? = luna_body_ir.LocalIdx.new(index - base) else { continue; }
-                let local? = body.locals_slice().get(slot.index()) else { continue; }
-                continue while local.is_mutable or local.is_param or not local.is_comptime;
-                let (_, init)? = expr_stage.local_binding(body, slot, body.expr_count()) else { continue; }
-                var values = Vec<TermId>.new();
-                continue while not self.frame_choices(init, values.ref, 0u32)!;
-                inputs.clear();
-                var all = true;
-                for i in 0usize..values.len() {
-                    unit.budgets.spend(1u64)!;
-                    let mark = unit.ptc.checkpoint();
-                    unit.ptc.assume(.val_eq(t, values.get(i).unwrap()));
-                    let trial = self.inherent_trial(subject, entry, inputs);
-                    unit.ptc.rollback(mark);
-                    if not (trial!) {
-                        all = false;
-                        break;
-                    }
+        let frame = luna_resolution.FrameChoices {
+            body: unit.body.body,
+            base: infra_rows.frame_base(self.input.*, self.source_owner())!,
+        }
+        let budget = unit.budgets.steps.*.min(u32.MAX.as(u64)).as(u32);
+        let (domains, left) = frame.domains(fc.pool, subject.core, budget);
+        unit.budgets.spend((budget - left).as(u64))!;
+        return error ElabErr.BudgetExhausted while left == 0u32;
+        for j in 0usize..domains.len() {
+            let t = domains[j].term.*;
+            let values = domains[j].values;
+            inputs.clear();
+            var all = true;
+            for i in 0usize..values.len() {
+                unit.budgets.spend(1u64)!;
+                let mark = unit.ptc.checkpoint();
+                unit.ptc.assume(.val_eq(t, values.get(i).unwrap()));
+                let trial = self.inherent_trial(subject, entry, inputs);
+                unit.ptc.rollback(mark);
+                if not (trial!) {
+                    all = false;
+                    break;
                 }
-                return true while all and not values.is_empty();
-                continue;
             }
-            continue while tag == RawTermTag.function;
-            if luna_pool.data_is_term(tag) {
-                pending.push(TermId.from_raw(fc.pool.data_of(t)).unwrap());
-            }
-            for i in 0usize..fc.pool.extra_slice(t).len_usize() {
-                continue while not fc.pool.extra_is_term(t, i);
-                pending.push(TermId.from_raw(fc.pool.extra_word(t, i).unwrap()).unwrap());
-            }
+            return true while all;
         }
         false
     }
