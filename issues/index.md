@@ -1957,3 +1957,12 @@ x86-64 原生 87 项测试通过，ALG-011 至 ALG-020、DS-11、DS-23、DS-28 �
 Apple Silicon macOS 原生输出比对。未对最终版本全量跨架构复测。
 新构建的 Stage-1 在这五项上的 Linux 双目标三后端均受
 [内置包签名诊断](gc-stage1-sysroot/README.md)阻塞。
+
+### Grand Challenge · 控制台输出的代码体积
+
+[最小复现和反汇编](gc-console-footprint/README.md) 显示，x86-64 Stage-0
+将四个相同的单字符格式串改为四个不同格式串后，输出调用次数不变，默认构建
+的 `.text` 仍增加 257392 字节。每个 `write_console_tuple` 特化都要搬运
+内联的 1024 字节缓冲区。优化级别 2 时，每个实例仍占 45239 字节。
+建议与[大数组值传递](gc-array-footprint/README.md)一起检查聚合返回与分支汇合的降码。
+本次反例诊断使用一个带切片的格式串，保留全部原始操作序号。
