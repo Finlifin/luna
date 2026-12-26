@@ -7,6 +7,7 @@ pub use alg_086.{Chain, ChainErr, Evidence}
 pub use alg_087.{Bounds, Grid, Trws}
 pub use alg_088.{Freight, Transport, TransportErr}
 pub use alg_089.{Hnsw, Metric, Nearest, Neighbor}
+pub use alg_090.{FieldErr, Fields, Force, Particle}
 use gc_harness.{Digest256, expected_digest, report_word}
 
 pub fn main() -> i32 {
@@ -28,5 +29,7 @@ pub fn main() -> i32 {
     report_word("ALG-088", TRANSPORT, alg_088.run());
     const HNSW: Digest256 = expected_digest([alg_089.EXPECTED]);
     report_word("ALG-089", HNSW, alg_089.run());
+    const FMM: Digest256 = expected_digest([alg_090.EXPECTED]);
+    report_word("ALG-090", FMM, alg_090.run());
     0i32
 }
