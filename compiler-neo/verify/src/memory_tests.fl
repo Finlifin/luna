@@ -537,7 +537,8 @@ fn branch_escape(which: u32) -> !VerifyErr void {
         },
 
         _ => {
-            let words = [1u32, 2u32, ptr.core.raw_u32()];
+            let field = fc.ref.strings.intern("value").unwrap();
+            let words = [1u32, field.raw_u32(), ptr.core.raw_u32()];
             let rec = TypeRef.pure_core(fc.ref.pool.intern(RawTermTag.record, 0u32, words.as_slice()));
             let fields = [BodyOperand.expr(addr)];
             let value = b.packet_expr(RawOp.anon_record, .word(1u32), fields.as_slice(), rec).unwrap();
@@ -724,7 +725,8 @@ test address_of_dereferenced_projection_preserves_the_borrowed_root {
     var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     let owner = fc.decls.add();
     let num = TypeRef.pure_core(TermId.ty_u32);
-    let words = [1u32, 2u32, num.core.raw_u32()];
+    let field = fc.ref.strings.intern("value").unwrap();
+    let words = [1u32, field.raw_u32(), num.core.raw_u32()];
     let rec = TypeRef.pure_core(fc.ref.pool.intern(RawTermTag.record, 0u32, words.as_slice()));
     let base = TypeRef.pure_core(fc.ref.pool.alloc_term(RawTermTag.pointer, rec.core.raw_u32()));
     let ptr = TypeRef.pure_core(fc.ref.pool.alloc_term(RawTermTag.pointer, num.core.raw_u32()));
