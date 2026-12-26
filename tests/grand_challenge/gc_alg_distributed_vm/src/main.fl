@@ -1,0 +1,8 @@
+pub use alg_098.{Call, ChannelOp, HistoryErr, Linearization, MapOp, Mapping, Queue, Register, RegisterOp, SequentialSpec, Slots, Stack}
+use gc_harness.{Digest256, expected_digest, report_word}
+
+pub fn main() -> i32 {
+    const LINEAR: Digest256 = expected_digest([alg_098.EXPECTED]);
+    report_word("ALG-098", LINEAR, alg_098.run());
+    0i32
+}

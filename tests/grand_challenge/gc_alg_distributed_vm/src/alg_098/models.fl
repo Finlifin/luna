@@ -1,0 +1,142 @@
+use alg_098.{Call, SequentialSpec}
+use meta;
+use std.prelude.*;
+
+pub struct Register {}
+
+pub enum RegisterOp {
+    load,
+    store(u64),
+    swap(u64),
+    fetch_add(u64),
+}
+
+derive Clone, Copy for RegisterOp;
+
+impl SequentialSpec<u64, RegisterOp, ?u64> for Register {
+    fn step(state: u64, op: RegisterOp, res: ?u64) -> ?u64 {
+        op match {
+            .store(value) => if res == null { value } else { null },
+            .load => if res != null and res.unwrap() == state { state } else { null },
+            .swap(value) => if res != null and res.unwrap() == state { value } else { null },
+            .fetch_add(delta) => if res != null and res.unwrap() == state { state +% delta } else { null },
+        }
+    }
+}
+
+comptime impl SequentialSpec<u64, RegisterOp, ?u64> for Register {
+    pure comptime fn accepts(initial: u64, serial: meta.List<Call<RegisterOp, ?u64>>) -> bool {
+        var current = initial;
+        for call in serial {
+            let prior = current;
+            var returns = true;
+            call.op match {
+                .load => (),
+                .store(value) => {
+                    current = value;
+                    returns = false;
+                },
+                .swap(value) => current = value,
+                .fetch_add(delta) => current = current +% delta,
+            }
+            if returns {
+                let actual? = call.res else { return false; }
+                return false while actual != prior;
+            } else {
+                return false while call.res != null;
+            }
+        }
+        true
+    }
+}
+
+-- For unbounded channels choose N at least the number of pushes.
+-- For a map N is the number of distinct key slots, indexed from zero.
+pub struct Slots where N: usize {
+    private items: Array<?u64, N>,
+}
+
+derive Clone, Copy, Eq for Slots<N> where N: usize;
+
+impl Slots<N> where N: usize {
+    pub fn empty() -> Self = Self { items: Array<?u64, N>.from_repeat(null) }
+
+    pub fn get(*self, index: usize) -> ?u64 {
+        return null while index >= N;
+        self.items[index].*
+    }
+
+    fn channel(self, op: ChannelOp, res: ?u64, lifo: bool) -> ?Self {
+        let next = self;
+        var len = 0usize;
+        while len < N and next.items[len].* != null {
+            len += 1usize;
+        }
+        op match {
+            .push(value) => {
+                return null while len == N or res != null;
+                next.items[len].* = value;
+            },
+            .pop => {
+                if len == 0usize {
+                    return null while res != null;
+                    return next;
+                }
+                let at = if lifo { len - 1usize } else { 0usize }
+                return null while next.items[at].* != res;
+                for i in (at + 1usize)..len {
+                    next.items[i - 1usize].* = next.items[i].*;
+                }
+                next.items[len - 1usize].* = null;
+            },
+        }
+        next
+    }
+}
+
+pub struct Queue {}
+
+pub struct Stack {}
+
+pub struct Mapping {}
+
+pub enum ChannelOp {
+    push(u64),
+    pop,
+}
+
+derive Clone, Copy for ChannelOp;
+
+pub enum MapOp {
+    get(usize),
+    put { key: usize, value: u64 },
+    remove(usize),
+}
+
+derive Clone, Copy for MapOp;
+
+impl SequentialSpec<Slots<N>, ChannelOp, ?u64> for Queue where N: usize {
+    fn step(state: Slots<N>, op: ChannelOp, res: ?u64) -> ?Slots<N> = state.channel(op, res, false);
+}
+
+impl SequentialSpec<Slots<N>, ChannelOp, ?u64> for Stack where N: usize {
+    fn step(state: Slots<N>, op: ChannelOp, res: ?u64) -> ?Slots<N> = state.channel(op, res, true);
+}
+
+impl SequentialSpec<Slots<N>, MapOp, ?u64> for Mapping where N: usize {
+    fn step(state: Slots<N>, op: MapOp, res: ?u64) -> ?Slots<N> {
+        let next = state;
+        let index = op match {
+            .get(i) => i,
+            .put { key: i, value: _ } => i,
+            .remove(i) => i,
+        }
+        return null while index >= N or next.items[index].* != res;
+        op match {
+            .get(_) => (),
+            .put { key: _, value: value } => next.items[index].* = value,
+            .remove(_) => next.items[index].* = null,
+        }
+        next
+    }
+}
