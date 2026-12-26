@@ -1,0 +1,269 @@
+use ds_07.{DynamicHld, Slot}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+pure comptime fn reference() -> u64 {
+    var first = 0u64;
+    var second = 0u64;
+    var third = 0u64;
+    var fourth = 0u64;
+    for v in 0..6 {
+        var w = (v + 1).as(u64);
+        if v == 1 or v == 3 or v == 4 {
+            w += 10u64;
+        }
+        if v != 4 {
+            w += 7u64;
+        }
+        if v == 1 or v == 3 or v == 4 {
+            first += w;
+        }
+        if v != 3 {
+            second += w;
+        }
+        if v == 0 or v == 2 or v == 5 {
+            w += 5u64;
+        }
+        if v == 3 or v == 2 or v == 5 {
+            third += w;
+        }
+        if v != 0 {
+            fourth += w;
+        }
+    }
+    first * 1000000u64 + second * 10000u64 + third * 100u64 + fourth
+}
+
+pub const EXPECTED: u64 = reference();
+
+struct Fixture {}
+
+fn evaluate() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let data = [1u64, 2u64, 3u64, 4u64, 5u64, 6u64];
+    let f = DynamicHld<.A = A, .allocator = alloc>.try_build(data.as_slice())!;
+    let a = f.vertex<f.ref>(0usize).unwrap();
+    let b = f.vertex<f.ref>(1usize).unwrap();
+    let c = f.vertex<f.ref>(2usize).unwrap();
+    let d = f.vertex<f.ref>(3usize).unwrap();
+    let e = f.vertex<f.ref>(4usize).unwrap();
+    let h = f.vertex<f.ref>(5usize).unwrap();
+    assert(f.link<f.ref>(b, a) and f.link<f.ref>(c, a));
+    assert(f.link<f.ref>(d, b) and f.link<f.ref>(e, b) and f.link<f.ref>(h, c));
+    f.add_subtree<f.ref>(b, 10u64);
+    assert(f.verify_invariants());
+    assert(f.add_path<f.ref>(d, h, 7u64));
+    let x = f.subtree_sum<f.ref>(b);
+    let y = f.path_sum<f.ref>(e, h).unwrap();
+    f.makeroot<f.ref>(e);
+    f.add_subtree<f.ref>(a, 5u64);
+    assert(f.cut<f.ref>(c, a));
+    assert(f.link<f.ref>(c, d));
+    let z = f.subtree_sum<f.ref>(d);
+    let w = f.path_sum<f.ref>(e, h).unwrap();
+    assert(f.verify_invariants());
+    x * 1000000u64 + y * 10000u64 + z * 100u64 + w
+}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(evaluate<A, allocator>())
+    }
+}
+
+struct Step {
+    a: usize,
+    b: usize,
+    op: usize,
+    delta: u64,
+}
+
+impl Draw for Step {
+    fn draw() -> #Random !TestErr Self {
+        Self { a: (Random()# % 10u64).as(usize), b: (Random()# % 10u64).as(usize), op: (Random()# % 6u64).as(usize), delta: Random()# }
+    }
+}
+
+struct Subject {
+    tree: DynamicHld,
+}
+
+fn encode(ok: bool, x: u64, y: u64, z: ?u64) -> u64 {
+    let flag = if ok { 1u64 } else { 0u64 }
+    return ((x * 31u64 + y) * 31u64 + z.unwrap_or(9u64)) * 31u64 + flag;
+}
+
+impl NaiveOracle<Step, u64> for Subject {
+    fn initial() -> Self {
+        let data = Array<u64, 10>.from_repeat(1u64);
+        Self { tree: DynamicHld.build(data.as_slice()) }
+    }
+
+    fn apply(*self, s: *Step) -> u64 {
+        let f = self.tree;
+        let a = f.vertex<f>(s.a.*).unwrap();
+        let b = f.vertex<f>(s.b.*).unwrap();
+        var ok = true;
+        if s.op.* < 2usize {
+            ok = f.link<f>(a, b);
+        } else if s.op.* == 2usize {
+            ok = f.cut<f>(a, b);
+        } else if s.op.* == 3usize {
+            f.makeroot<f>(a);
+        } else if s.op.* == 4usize {
+            ok = f.add_path<f>(a, b, s.delta.*);
+        } else {
+            f.add_subtree<f>(a, s.delta.*);
+        }
+        assert(f.verify_invariants());
+        let x = f.subtree_sum<f>(a);
+        let y = f.subtree_sum<f>(b);
+        encode(ok, x, y, f.path_sum<f>(a, b))
+    }
+
+    fn verify_invariants(*self) -> bool = self.tree.verify_invariants();
+}
+
+struct Flat {
+    parent: Array<usize, 10>,
+    weight: Array<u64, 10>,
+}
+
+impl Flat {
+    fn root(*self, i: usize) -> usize {
+        var v = i;
+        while self.parent[v].* < 10usize {
+            v = self.parent[v].*;
+        }
+        v
+    }
+
+    fn reroot(*self, i: usize) {
+        var v = i;
+        var last = 10usize;
+        while v < 10usize {
+            let next = self.parent[v].*;
+            self.parent[v].* = last;
+            last = v;
+            v = next;
+        }
+    }
+
+    fn below(*self, v: usize, a: usize) -> bool {
+        var x = v;
+        while x < 10usize {
+            return true while x == a;
+            x = self.parent[x].*;
+        }
+        false
+    }
+
+    fn subtree(*self, a: usize, delta: u64) -> u64 {
+        var sum = 0u64;
+        for v in 0usize..10usize {
+            if self.below(v, a) {
+                sum += self.weight[v].*;
+                self.weight[v].* += delta;
+            }
+        }
+        sum
+    }
+
+    fn path(*self, a: usize, b: usize, delta: u64) -> ?u64 {
+        let root = self.root(a);
+        return null while root != self.root(b);
+        self.reroot(a);
+        var sum = 0u64;
+        var v = b;
+        while v < 10usize {
+            sum += self.weight[v].*;
+            self.weight[v].* += delta;
+            v = self.parent[v].*;
+        }
+        self.reroot(root);
+        sum
+    }
+}
+
+impl NaiveOracle<Step, u64> for Flat {
+    fn initial() -> Self = Self { parent: Array<usize, 10>.from_repeat(10usize), weight: Array<u64, 10>.from_repeat(1u64) }
+
+    fn apply(*self, s: *Step) -> u64 {
+        let a = s.a.*;
+        let b = s.b.*;
+        var ok = true;
+        if s.op.* < 2usize {
+            ok = self.root(a) != self.root(b);
+            if ok {
+                self.reroot(a);
+                self.parent[a].* = b;
+            }
+        } else if s.op.* == 2usize {
+            if self.parent[a].* == b {
+                self.parent[a].* = 10usize;
+            } else if self.parent[b].* == a {
+                self.parent[b].* = 10usize;
+            } else {
+                ok = false;
+            }
+        } else if s.op.* == 3usize {
+            self.reroot(a);
+        } else if s.op.* == 4usize {
+            ok = not (self.path(a, b, s.delta.*) matches null);
+        } else {
+            let _ = self.subtree(a, s.delta.*);
+        }
+        let x = self.subtree(a, 0u64);
+        let y = self.subtree(b, 0u64);
+        encode(ok, x, y, self.path(a, b, 0u64))
+    }
+
+    fn verify_invariants(*self) -> bool {
+        for i in 0usize..10usize {
+            var v = i;
+            for k in 0usize..10usize {
+                break while v == 10usize;
+                v = self.parent[v].*;
+            }
+            return false while v != 10usize;
+        }
+        true
+    }
+}
+
+pub fn run() -> u64 {
+    assert(Type.size_of(?Slot) == Type.size_of(Slot));
+    let storage = scratch_bytes(65536usize);
+    assert(check_allocators(Fixture, storage.as_slice()).unwrap() > 0usize);
+    assert(check_oracle(Subject, Flat, Step, u64, .label = "DS-07", .seed = 7u64).unwrap() matches null);
+    let value: u64 = Fixture.run();
+    assert(value == EXPECTED);
+    value
+}
+
+test compare_dynamic_hld_with_parent_paths {
+    assert(run() == 55655488u64);
+}
+
+test delayed_virtual_tags_on_a_star {
+    let data = Array<u64, 129>.from_repeat(1u64);
+    let f = DynamicHld.build(data.as_slice());
+    let center = f.vertex<f.ref>(0usize).unwrap();
+    for i in 1usize..129usize {
+        let v = f.vertex<f.ref>(i).unwrap();
+        assert(f.link<f.ref>(v, center));
+    }
+    f.add_subtree<f.ref>(center, 10u64);
+    for i in 1usize..129usize {
+        let v = f.vertex<f.ref>(i).unwrap();
+        assert(f.add_path<f.ref>(v, center, 1u64));
+    }
+    assert(f.subtree_sum<f.ref>(center) == 1675u64);
+    assert(f.verify_invariants());
+}

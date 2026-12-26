@@ -1,0 +1,11 @@
+use gc_ds_graphs.DynamicHld;
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let data = [1u64, 2u64];
+    let f = DynamicHld.build(data.as_slice());
+    let other = DynamicHld.build(data.as_slice());
+    let v = f.vertex<f.ref>(0usize).unwrap();
+    other.makeroot<f.ref>(v);
+    0i32
+}

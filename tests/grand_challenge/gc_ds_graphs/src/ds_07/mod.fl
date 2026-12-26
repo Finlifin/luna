@@ -1,0 +1,536 @@
+pub use suite.{EXPECTED, run}
+use soa_kit.{SoaRecord, SoaVec}
+use std.mem.Id;
+use std.prelude.*;
+
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+enum Slot {
+    at: 0..0x7FFF_FFFF,
+}
+
+impl Clone for Slot {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for Slot {}
+
+impl Slot {
+    fn id(self) -> usize = self'bitvec.as(usize);
+}
+
+fn slot(i: usize) -> Slot = Slot.at(i.as(u32));
+
+pub struct BranchId where T, quote owner: *T {
+    private at: Slot,
+}
+
+impl Clone for BranchId<T, owner> where T, quote owner: *T {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for BranchId<T, owner> where T, quote owner: *T {}
+
+struct Links {
+    up: ?Slot,
+    left: ?Slot,
+    right: ?Slot,
+    owner: ?Slot,
+    bag: ?Slot,
+}
+
+derive Clone, Copy, SoaRecord for Links;
+
+impl Links {
+    fn empty() -> Self = Self { up: null, left: null, right: null, owner: null, bag: null }
+}
+
+enum Parent {
+    top,
+    chain,
+    light,
+}
+
+derive Clone, Copy, Eq for Parent;
+pure comptime fn Payload(tag: Symbol) -> Type = ?Slot;
+
+impl VariantPatternView for Links {
+    assoc Tag: Type = Parent;
+    assoc View: pure comptime fn(Symbol) -> Type = Payload;
+
+    fn variant_pattern_view_tag(*self) -> Parent {
+        if self.up.* != null {
+            .chain
+        } else if self.owner.* != null {
+            .light
+        } else {
+            .top
+        }
+    }
+
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
+        if self.up.* != null { self.up.* } else { self.owner.* }
+    }
+}
+
+-- The parent projections own all five links, including the path-parent.
+unsafe impl StableVariantPatternView for Links {}
+
+struct Weight {
+    first: Slot,
+    last: Slot,
+    value: u64,
+    units: u64,
+    sum: u64,
+    len: u64,
+    extra: u64,
+    branches: u64,
+    chain: u64,
+    light: u64,
+    credit: u64,
+    flip: bool,
+}
+
+derive Clone, Copy for Weight;
+
+impl Weight {
+    fn new(id: Slot, value: u64, units: u64) -> Self =
+        Self {
+            first: id,
+            last: id,
+            value: value,
+            units: units,
+            sum: value,
+            len: units,
+            extra: 0u64,
+            branches: 0u64,
+            chain: 0u64,
+            light: 0u64,
+            credit: 0u64,
+            flip: false,
+        }
+}
+
+struct Delta {
+    at: Slot,
+    chain: u64,
+    light: u64,
+    flip: bool,
+}
+
+pub struct PushGuard {
+    private delta: Delta,
+}
+
+impl Linear for PushGuard {}
+
+impl PushGuard {
+    fn take(self) -> Delta {
+        let PushGuard { delta } = self;
+        delta
+    }
+}
+
+pub struct DynamicHld
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private links: SoaVec<Links, .A = A, .allocator = allocator>,
+    private data: Vec<Weight, .A = A, .allocator = allocator>,
+    private stack: Vec<Slot, .A = A, .allocator = allocator>,
+    private n: usize,
+}
+
+impl DynamicHld<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn build(values: Slice<u64>) -> !DecideAllocErr(alloc) Self = deliver_alloc<alloc>(Self.try_build(values));
+
+    pub fn try_build(values: Slice<u64>) -> !AllocErr Self {
+        let n = values.len();
+        return error AllocErr.InvalidLayout while n > 0x3FFF_FFFFusize;
+        let links = SoaVec<Links, .A = A, .allocator = alloc>.new();
+        links.try_reserve(n * 2usize)!;
+        let data = Vec<Weight, .A = A, .allocator = alloc>.try_with_capacity(n * 2usize)!;
+        let stack = Vec<Slot, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        for i in 0usize..n {
+            links.try_push(Links.empty())!;
+            data.try_push(Weight.new(slot(i), values[i].*, 1u64))!;
+            stack.try_push(slot(i))!;
+        }
+        for i in 0usize..n {
+            links.try_push(Links.empty())!;
+            data.try_push(Weight.new(slot(i + n), 0u64, 0u64))!;
+        }
+        Self { links: links, data: data, stack: stack, n: n }
+    }
+
+    pub fn vertex(*self, i: usize) -> ?BranchId<Self, owner>
+    where
+        quote owner: *DynamicHld<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        return null while i >= self.n.*;
+        BranchId<Self, owner> { at: slot(i) }
+    }
+
+    fn row(*self, id: Slot) -> Links = self.links.get(id.id()).unwrap();
+    fn summary(*self, id: Slot) -> Weight = self.data[id.id()].*;
+
+    fn parent(*self, id: ?Slot, up: ?Slot) {
+        let x? = id else { return; }
+        self.links.col_ptr(.up, x.id()).unwrap().* = up;
+    }
+
+    fn pull(*self, id: Slot) {
+        let n = self.row(id);
+        let old = self.summary(id);
+        assert(old.chain == 0u64 and old.light == 0u64 and not old.flip);
+        var w = Weight.new(id, old.value, old.units);
+        w.credit = old.credit;
+        if n.left is l? do {
+            let a = self.summary(l);
+            w.first = a.first;
+            w.sum += a.sum;
+            w.len += a.len;
+            w.extra += a.extra;
+            w.branches += a.branches;
+        }
+        if n.right is r? do {
+            let b = self.summary(r);
+            w.last = b.last;
+            w.sum += b.sum;
+            w.len += b.len;
+            w.extra += b.extra;
+            w.branches += b.branches;
+        }
+        if n.bag is bag? do {
+            let c = self.summary(bag);
+            w.extra += c.sum;
+            w.branches += c.len;
+        }
+        self.data[id.id()].* = w;
+    }
+}
+
+impl DynamicHld<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn apply(*self, id: ?Slot, chain: u64, light: u64, flip: bool) {
+        let x? = id else { return; }
+        var w = self.summary(x);
+        w.value += w.units * chain;
+        w.sum += w.len * chain;
+        w.extra += w.branches * light;
+        w.chain += chain;
+        w.light += light;
+        if x.id() >= self.n.* {
+            w.credit += chain;
+        }
+        if flip {
+            let n = self.row(x);
+            self.links.col_ptr(.left, x.id()).unwrap().* = n.right;
+            self.links.col_ptr(.right, x.id()).unwrap().* = n.left;
+            let old = w.first;
+            w.first = w.last;
+            w.last = old;
+            w.flip = not w.flip;
+        }
+        self.data[x.id()].* = w;
+    }
+
+    fn pending(*self, id: Slot) -> PushGuard {
+        let w = self.summary(id);
+        self.data[id.id()].chain.* = 0u64;
+        self.data[id.id()].light.* = 0u64;
+        self.data[id.id()].flip.* = false;
+        PushGuard { delta: Delta { at: id, chain: w.chain, light: w.light, flip: w.flip } }
+    }
+
+    fn deliver(*self, guard: PushGuard) {
+        let d = guard.take();
+        return while not d.flip and d.chain == 0u64 and d.light == 0u64;
+        let n = self.row(d.at);
+        self.apply(n.left, d.chain, d.light, d.flip);
+        self.apply(n.right, d.chain, d.light, d.flip);
+        self.apply(n.bag, d.light, 0u64, false);
+    }
+
+    fn right(*self, p: Slot, x: Slot) -> bool {
+        let child? = self.row(p).right else { return false; }
+        child.id() == x.id()
+    }
+
+    fn attach(*self, p: Slot, r: bool, x: ?Slot) {
+        if r {
+            self.links.col_ptr(.right, p.id()).unwrap().* = x;
+        } else {
+            self.links.col_ptr(.left, p.id()).unwrap().* = x;
+        }
+        self.parent(x, p);
+    }
+
+    fn turn(*self, x: Slot, p: Slot) {
+        let parent = self.row(p);
+        let r = self.right(p, x);
+        let middle = if r { self.row(x).left } else { self.row(x).right }
+        if parent.up is g? do {
+            self.attach(g, self.right(g, p), x);
+        } else {
+            self.parent(x, null);
+            self.links.col_ptr(.owner, x.id()).unwrap().* = parent.owner;
+            self.links.col_ptr(.owner, p.id()).unwrap().* = null;
+        }
+        self.attach(p, r, middle);
+        self.attach(x, not r, p);
+        self.pull(p);
+        self.pull(x);
+    }
+
+    fn splay(*self, x: Slot) {
+        var count = 0usize;
+        var next: ?Slot = x;
+        while next is id? do {
+            self.stack[count].* = id;
+            count += 1usize;
+            next = self.row(id).up;
+        }
+        while count > 0usize {
+            count -= 1usize;
+            let guard = self.pending(self.stack[count].*);
+            self.deliver(guard);
+        }
+        while self.row(x).up is p? do {
+            if self.row(p).up is g? do {
+                if self.right(p, x) == self.right(g, p) {
+                    self.turn(p, g);
+                    self.turn(x, p);
+                } else {
+                    self.turn(x, p);
+                    self.turn(x, g);
+                }
+            } else {
+                self.turn(x, p);
+            }
+        }
+    }
+
+    fn merge(*self, l: ?Slot, r: ?Slot) -> ?Slot {
+        self.parent(l, null);
+        self.parent(r, null);
+        let left? = l else { return r; }
+        var x = left;
+        while self.row(x).right is child? do {
+            x = child;
+        }
+        self.splay(x);
+        self.attach(x, true, r);
+        self.pull(x);
+        x
+    }
+
+    -- Virtual entries are indexed by the shallowest vertex, which
+    -- remains stable while the preferred path splays below its owner.
+    fn park(*self, parent: Slot, child: Slot) {
+        let w = self.summary(child);
+        let key = slot(self.n.* + w.first.id());
+        let old = self.row(parent).bag;
+        self.parent(child, null);
+        self.links.col_ptr(.owner, child.id()).unwrap().* = parent;
+        assert(self.links.set(key.id(), Links.empty()));
+        self.data[key.id()].* = Weight.new(key, w.sum + w.extra, w.len + w.branches);
+        self.attach(key, false, old);
+        self.pull(key);
+        self.links.col_ptr(.bag, parent.id()).unwrap().* = key;
+    }
+
+    fn restore(*self, parent: Slot, child: Slot) {
+        let key = slot(self.n.* + self.summary(child).first.id());
+        self.splay(key);
+        let n = self.row(key);
+        let bag = self.merge(n.left, n.right);
+        let credit = self.summary(key).credit;
+        self.links.col_ptr(.bag, parent.id()).unwrap().* = bag;
+        self.links.col_ptr(.owner, child.id()).unwrap().* = null;
+        assert(self.links.set(key.id(), Links.empty()));
+        self.data[key.id()].* = Weight.new(key, 0u64, 0u64);
+        self.apply(child, credit, credit, false);
+    }
+
+    fn expose(*self, x: Slot) {
+        var tail: ?Slot = null;
+        var next: ?Slot = x;
+        while next is id? do {
+            self.splay(id);
+            let n = self.row(id);
+            next = n match {
+                .top(_) => null,
+                .light(parent) => parent,
+                .chain(_) => unreachable(),
+            }
+            if n.right is old? do {
+                self.park(id, old);
+            }
+            if tail is child? do {
+                self.restore(id, child);
+            }
+            self.attach(id, true, tail);
+            self.pull(id);
+            tail = id;
+        }
+        self.splay(x);
+    }
+}
+
+impl DynamicHld<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn root(*self, x: Slot) -> Slot {
+        self.expose(x);
+        self.summary(x).first
+    }
+
+    fn reroot(*self, x: Slot) {
+        self.expose(x);
+        self.apply(x, 0u64, 0u64, true);
+    }
+
+    pub fn makeroot(*self, x: BranchId<Self, owner>)
+    where
+        quote owner: *DynamicHld<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        self.reroot(x.at);
+    }
+
+    pub fn link(*self, a: BranchId<Self, owner>, b: BranchId<Self, owner>) -> bool
+    where
+        quote owner: *DynamicHld<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        return false while self.root(a.at).id() == self.root(b.at).id();
+        self.reroot(a.at);
+        self.expose(b.at);
+        self.park(b.at, a.at);
+        self.pull(b.at);
+        true
+    }
+
+    fn detach(*self, parent: Slot, child: Slot) -> bool {
+        self.expose(child);
+        let l? = self.row(child).left else { return false; }
+        return false while self.summary(l).last.id() != parent.id();
+        self.parent(l, null);
+        self.attach(child, false, null);
+        self.pull(child);
+        true
+    }
+
+    pub fn cut(*self, a: BranchId<Self, owner>, b: BranchId<Self, owner>) -> bool
+    where
+        quote owner: *DynamicHld<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        self.detach(a.at, b.at) or self.detach(b.at, a.at)
+    }
+
+    fn path(*self, a: Slot, b: Slot, delta: u64) -> ?u64 {
+        let before = self.root(a);
+        return null while before.id() != self.root(b).id();
+        self.reroot(a);
+        self.expose(b);
+        let sum = self.summary(b).sum;
+        self.apply(b, delta, 0u64, false);
+        self.reroot(before);
+        sum
+    }
+
+    pub fn path_sum(*self, a: BranchId<Self, owner>, b: BranchId<Self, owner>) -> ?u64
+    where
+        quote owner: *DynamicHld<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        self.path(a.at, b.at, 0u64)
+    }
+
+    pub fn add_path(*self, a: BranchId<Self, owner>, b: BranchId<Self, owner>, delta: u64) -> bool
+    where
+        quote owner: *DynamicHld<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        not (self.path(a.at, b.at, delta) matches null)
+    }
+
+    pub fn subtree_sum(*self, x: BranchId<Self, owner>) -> u64
+    where
+        quote owner: *DynamicHld<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        self.expose(x.at);
+        let node = self.summary(x.at);
+        let bag? = self.row(x.at).bag else { return node.value; }
+        node.value + self.summary(bag).sum
+    }
+
+    pub fn add_subtree(*self, x: BranchId<Self, owner>, delta: u64)
+    where
+        quote owner: *DynamicHld<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        self.expose(x.at);
+        self.data[x.at.id()].value.* += delta;
+        self.apply(self.row(x.at).bag, delta, 0u64, false);
+        self.pull(x.at);
+    }
+
+    fn check(*self, x: Slot) -> bool {
+        let n = self.row(x);
+        let w = self.summary(x);
+        var expected = Weight.new(x, w.value, w.units);
+        for side in 0usize..2usize {
+            let maybe = if side == 0usize { n.left } else { n.right }
+            let child? = maybe else { continue; }
+            let up? = self.row(child).up else { return false; }
+            return false while up.id() != x.id();
+            let part = self.summary(child);
+            expected.sum += part.sum + w.chain * part.len;
+            expected.len += part.len;
+            expected.extra += part.extra + w.light * part.branches;
+            expected.branches += part.branches;
+            if side == 0usize {
+                expected.first = if w.flip { part.last } else { part.first }
+            } else {
+                expected.last = if w.flip { part.first } else { part.last }
+            }
+        }
+        if n.bag is bag? do {
+            let b = self.summary(bag);
+            return false while self.row(bag).up != null;
+            expected.extra += b.sum + w.light * b.len;
+            expected.branches += b.len;
+        }
+        if n.owner is parent? do {
+            let key = slot(self.n.* + w.first.id());
+            let entry = self.summary(key);
+            return false while n.up != null or entry.units != w.len + w.branches;
+            return false while entry.value != w.sum + w.extra + entry.credit * entry.units;
+            return false while self.row(parent).bag == null;
+        }
+        expected.first.id() == w.first.id()
+            and expected.last.id() == w.last.id()
+            and expected.sum == w.sum
+            and expected.len == w.len
+            and expected.extra == w.extra
+            and expected.branches == w.branches
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        var total = 0u64;
+        for i in 0usize..self.data.len() {
+            return false while not self.check(slot(i));
+            let n = self.row(slot(i));
+            if i < self.n.* and n.up == null and n.owner == null {
+                let w = self.summary(slot(i));
+                total += w.len + w.branches;
+            }
+        }
+        total == self.n.*.as(u64)
+    }
+}

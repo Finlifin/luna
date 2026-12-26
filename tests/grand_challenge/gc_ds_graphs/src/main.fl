@@ -2,6 +2,7 @@ pub use ds_01.{Affine, DynamicTreeErr, LinkCut, Node}
 pub use ds_03.{EdgeRef, Hdlt, Promotion}
 pub use ds_04.{EulerForest, ForestEdge, Tour, TourErr, visit_vertex}
 pub use ds_06.{Cut, CutTree, Partition, crossing}
+pub use ds_07.{BranchId, DynamicHld, PushGuard}
 pub use ds_08.{CfgArc, CfgErr, DjKind, Dominated, Dominators, Vertex}
 pub use gc_alg_graph_flow.Arc;
 use gc_harness.{Digest256, expected_digest, report_word}
@@ -15,6 +16,8 @@ pub fn main() -> i32 {
     report_word("DS-04", TOURS, ds_04.run());
     const CUTS: Digest256 = expected_digest([ds_06.EXPECTED]);
     report_word("DS-06", CUTS, ds_06.run());
+    const HLD: Digest256 = expected_digest([ds_07.EXPECTED]);
+    report_word("DS-07", HLD, ds_07.run());
     const DOMINATORS: Digest256 = expected_digest([ds_08.EXPECTED]);
     report_word("DS-08", DOMINATORS, ds_08.run());
     0i32

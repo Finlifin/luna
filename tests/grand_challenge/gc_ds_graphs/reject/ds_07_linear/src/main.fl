@@ -1,0 +1,9 @@
+use gc_ds_graphs.PushGuard;
+
+fn lose_updates(guard: PushGuard) -> i32 {
+    0i32
+}
+
+pub fn main() -> i32 {
+    0i32
+}
