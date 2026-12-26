@@ -1,5 +1,6 @@
 use ds_11;
 use ds_12;
+pub use ds_15.{FrozenPgm, Pgm, PgmErr, baked_size}
 use gc_harness.{Digest256, expected_digest, report_word}
 
 pub fn main() -> i32 {
@@ -7,5 +8,7 @@ pub fn main() -> i32 {
     report_word("DS-11", EXPECTED, ds_11.run());
     const FUSION: Digest256 = expected_digest([ds_12.EXPECTED]);
     report_word("DS-12", FUSION, ds_12.run());
+    const PGM: Digest256 = expected_digest([ds_15.EXPECTED]);
+    report_word("DS-15", PGM, ds_15.run());
     0i32
 }
