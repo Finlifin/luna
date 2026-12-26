@@ -57,6 +57,16 @@ impl Root {
                 let _ = paths.insert(String.from_str(parent.as_str()));
             }
         }
+        -- Failed expansions never enter a reusable epoch. Their inputs
+        -- still matter to file watchers, including on the initial open.
+        if includes.is_empty() {
+            for i in 0usize..checked.external_paths.len() {
+                let file = checked.external_paths[i].as_str();
+                let parent? = Path.new(file).parent() else { continue; }
+                includes.push(String.from_str(file));
+                let _ = paths.insert(String.from_str(parent.as_str()));
+            }
+        }
         return (paths, includes);
     }
 
@@ -205,7 +215,7 @@ where
         root.inputs.* = inputs;
         -- A missing include must remain watched for recreation. A clean
         -- analysis supersedes its previous subscription list completely.
-        if checked.exit_code == 0i32 or root.includes.is_empty() {
+        if checked.exit_code == 0i32 or not includes.is_empty() {
             root.includes.* = includes;
         }
         -- Resolution failures can leave gaps in the source graph.

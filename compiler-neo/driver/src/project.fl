@@ -1133,6 +1133,7 @@ fn resolve_inputs(
     .recover: bool = false,
     .revision: ?*revisions.Revision = null,
     .cancel: ?*cancellation.Token = null,
+    .inputs: ?*Vec<String> = null,
 ) -> !DriverErr ResolvedPackageSet {
     cancellation.checkpoint(cancel)!;
     project.asts.clear();
@@ -1147,6 +1148,7 @@ fn resolve_inputs(
         pool,
         .recover = recover,
         .previous = previous,
+        .inputs = inputs,
     )# {
         emit_diag(d) => record(diags, d),
     }

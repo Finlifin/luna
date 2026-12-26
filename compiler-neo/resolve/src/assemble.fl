@@ -43,6 +43,7 @@ use std.mem.deliver_alloc;
 use std.prelude.*;
 
 struct Context {
+    inputs: ?*Vec<String> = null,
     macro_limits: MacroBudget,
     strings: *StringPool,
 }
@@ -442,6 +443,7 @@ impl Builder {
         depth: usize,
         budget: *MacroBudget,
         source: *PackageSources,
+        inputs: ?*Vec<String>,
     ) -> #emit_diag !ResolveErr ?Changes
     where
         quote map: *SourceMap,
@@ -526,6 +528,7 @@ impl Builder {
             self.registry,
             source,
             self.tree.files[self.tree.get(module).unwrap().files.start_usize()].*,
+            .inputs = inputs,
         )#! {
             err => return error ResolveErr.MacroFailed(err),
         }
@@ -590,7 +593,7 @@ impl Builder {
                     let changes? = self
                         .process<
                             map,
-                            file>(ctx.strings, meta.id, depth, budget.ref, packages[index])#! else {
+                            file>(ctx.strings, meta.id, depth, budget.ref, packages[index], ctx.inputs)#! else {
                         break;
                     }
 
@@ -691,6 +694,7 @@ fn build_package_set_internal(
     macro_registry: MacroRegistry,
     retain_asts: bool,
     .previous: ast_cache.SyntaxCache = ast_cache.SyntaxCache {},
+    .inputs: ?*Vec<String> = null,
 ) -> #emit_diag &previous !ResolveErr PackageSetBaseWithAsts {
     var b = Builder.new(ModuleTree.new());
     b.recover = recover;
@@ -700,7 +704,7 @@ fn build_package_set_internal(
     b.registry.prepare()#! {
         err => return error ResolveErr.MacroFailed(err),
     }
-    b.add_packages(packages, sources, Context { strings: strings, macro_limits: macro_limits })#!;
+    b.add_packages(packages, sources, Context { strings: strings, macro_limits: macro_limits, inputs: inputs })#!;
     let next_scope = b.ref.tree.module_count().as(u32);
     let next_decl = b.ref.tree.items.len().as(u32);
     var tree = b.tree;
@@ -740,6 +744,13 @@ where
     built.base
 }
 
+spec fn include_paths_view(paths: ?*Vec<String>) -> MemoryView {
+    paths match {
+        observed? => observed.buffer(),
+        null => empty_view(),
+    }
+}
+
 pub fn build_package_set_base_with_asts(
     packages: Slice<PackageSources>,
     sources: *SourceMap,
@@ -748,13 +759,16 @@ pub fn build_package_set_base_with_asts(
     .macro_limits: MacroBudget = MacroBudget {},
     .macro_registry: MacroRegistry = MacroRegistry.new(),
     .previous: ast_cache.SyntaxCache = ast_cache.SyntaxCache {},
+    .inputs: ?*Vec<String> = null,
 ) -> #emit_diag &previous !ResolveErr PackageSetBaseWithAsts
 where
-    outcomes strings.intern_io_outcomes() and modify(sources, packages) and kill(sources.buffer()),
+    outcomes strings.intern_io_outcomes() and modify(sources, packages, inputs)
+        and kill(sources.buffer()) and kill(include_paths_view(inputs)),
 {
     build_package_set_internal(
         packages, sources, strings, recover, macro_limits, macro_registry, true,
         .previous = previous,
+        .inputs = inputs,
     )#
 }
 

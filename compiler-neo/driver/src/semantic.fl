@@ -1138,6 +1138,7 @@ fn compile(
     discard: bool,
     bindings: ?*codegen.Bindings,
     origins_out: *Vec<luna_resolve.ExpansionRecord>,
+    .inputs: ?*Vec<String> = null,
     .revision: ?*Revision = null,
     .navigation: ?*outline.Builder = null,
     .keep_sources: bool = false,
@@ -1149,6 +1150,7 @@ fn compile(
     let scope = resolve_inputs(
         project, sources, fc.strings, diags,
         .recover = navigation.is_some(),
+        .inputs = inputs,
         .revision = revision,
         .cancel = cancel,
     )!;
@@ -1997,6 +1999,7 @@ fn process(
         }
     }
 
+    var external_paths = Vec<String>.new();
     if not compiled_via_mount {
         selected = compile(
             fc.ref,
@@ -2011,6 +2014,7 @@ fn process(
             expansions.ref,
             .revision = if checkable and cmd == .check_cmd and state.is_some() { edit.ref } else { null },
             .navigation = if editor { navigation.ref } else { null },
+            .inputs = if cmd == .check_cmd and state.is_some() { external_paths.ref } else { null },
             .keep_sources = use_p13_stack,
             .cancel = cancel,
             .prof = prof.ref,
@@ -2357,6 +2361,7 @@ fn process(
         sources: sources,
         diagnostics: diags,
         artifacts: artifacts,
+        external_paths: external_paths,
     }
 }
 

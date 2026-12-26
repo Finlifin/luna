@@ -94,6 +94,7 @@ fn expand_file(
     registry: *MacroRegistry,
     package: *PackageSources,
     caller: FileId,
+    .inputs: ?*Vec<String> = null,
 ) -> #emit_diag !MacroErr ?Changes where quote map: *SourceMap, quote file: FileId {
     let source? = map.text(file) else { return error MacroErr.InvalidMacroArgument; }
     let path? = map.name(file) else { return error MacroErr.InvalidMacroArgument; }
@@ -297,7 +298,24 @@ fn expand_file(
         }
 
         var replacement = expanded! {
-            err => return error failure(err, span, declaration, trace)#,
+            err => {
+                if inputs is observed? do {
+                    if included_argument.is_some()
+                        and (err matches .IncludeFileMissing or .InvalidIncludeEncoding or .IncludeTooLarge)
+                    {
+                        if macros.include_candidate(path, input) is candidate! do {
+                            let (_, requested) = candidate;
+                            observed.push(std.path.Path.new(requested.as_str()).normalize().into_string());
+                        }
+                    }
+                }
+                return error failure(err, span, declaration, trace)#;
+            },
+        }
+        if inputs is observed? do {
+            for i in 0usize..replacement.ref.tracked_files.len() {
+                observed.push(String.from_str(replacement.ref.tracked_files[i].as_str()));
+            }
         }
 
         output.push_str(source.slice(cursor, start).unwrap());

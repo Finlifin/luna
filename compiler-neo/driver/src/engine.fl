@@ -217,6 +217,8 @@ where
     ) -> ![AllocErr, DriverErr] DriverResponse<.A = A, .allocator = alloc> {
         var diags = Vec<CompilerDiag, .A = A, .allocator = alloc>.new();
         diags.try_append(result.ref.diagnostics)!;
+        var external = Vec<String, .A = A, .allocator = alloc>.new();
+        external.try_append(result.ref.external_paths)!;
         var artifacts = Vec<requests.ProjectionArtifact, .A = A, .allocator = alloc>.new();
         artifacts.try_append(result.ref.artifacts)!;
         DriverResponse<.A = A, .allocator = alloc> {
@@ -225,6 +227,7 @@ where
             sources: result.sources,
             diagnostics: diags,
             artifacts: artifacts,
+            external_paths: external,
         }
     }
 }

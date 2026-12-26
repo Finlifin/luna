@@ -491,6 +491,31 @@ def glob_lifecycle(client, root):
     assert not client.pull("glob-member-restore", manifest)
 
 
+def missing_include(client, root):
+    source = root / "lib.fl"
+    extra = root / "assets" / "init.txt"
+    extra.parent.mkdir()
+    source.write_text('pub const text = @builtin.include_str("assets/init.txt");\n')
+    expected = [[dict(globPattern=dict(baseUri=extra.parent.as_uri(), pattern=extra.name))]]
+    opened_first = client.barrier("include-missing", [opened(source)], source)
+    client.expect(opened_first, source, 1, ["E3015"])
+    assert list(client.watches.values()) == expected, client.watches
+    extra.write_text("ok")
+    created = frame("workspace/didChangeWatchedFiles", dict(changes=[document(extra, type=1)]))
+    restored = client.barrier("include-repair", [created], source)
+    client.expect(restored, source, 1, [])
+    assert not client.pull("include-repaired", source)
+    assert list(client.watches.values()) == expected, client.watches
+    # A path rejected for leaving the package must never reach the editor.
+    closed = frame("textDocument/didClose", dict(textDocument=document(source)))
+    client.exchange("include-retire", [closed], "workspace/symbol", dict(query="text"))
+    assert not client.watches, client.watches
+    source.write_text('pub const text = @builtin.include_str("../forbidden.txt");\n')
+    denied = client.barrier("include-denied", [opened(source)], source)
+    client.expect(denied, source, 1, ["E3015"])
+    assert not client.watches, client.watches
+
+
 def include_lifecycle(client, root):
     source = root / "lib.fl"
     extra = root / "assets" / "config.txt"
@@ -633,7 +658,7 @@ if __name__ == "__main__":
     signal.signal(signal.SIGALRM, timeout)
     cases = [(same_package, (args.count,)), (cross_package, ()), (ranges, ())]
     if not args.report_only:
-        cases.extend([(scheduling, ()), (file_lifecycle, ()), (include_lifecycle, ()),
+        cases.extend([(scheduling, ()), (file_lifecycle, ()), (include_lifecycle, ()), (missing_include, ()),
                       (manifest_lifecycle, ()), (manifest_cache, ()), (glob_lifecycle, ()),
                       (standalone_boundaries, ())])
     if args.cache_cases:
@@ -649,7 +674,7 @@ if __name__ == "__main__":
                             verify=not args.report_only)
             signal.alarm(60)
             try:
-                client.start(root, dynamic=case is include_lifecycle)
+                client.start(root, dynamic=case in (include_lifecycle, missing_include))
                 case(client, root, *params)
                 client.finish()
             finally:

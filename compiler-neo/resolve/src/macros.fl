@@ -175,7 +175,10 @@ impl MacroExpander {
     }
 }
 
-fn include_path(caller: str, input: str) -> !MacroErr String {
+-- Discovery may report a missing file to an editor. Only publish a
+-- path after validating every existing prefix and the literal. Expansion
+-- still requires a canonical file and rechecks containment before reading.
+fn include_candidate(caller: str, input: str) -> !MacroErr Tuple<String, String> {
     return error MacroErr.IncludeFileMissing while caller.is_empty();
     let literal = decode_string_literal(input.trim())! {
         _ => return error MacroErr.InvalidMacroArgument,
@@ -188,6 +191,11 @@ fn include_path(caller: str, input: str) -> !MacroErr String {
         _ => return error MacroErr.IncludeFileMissing,
     }
     let path = join_paths(base.as_str(), literal.as_str());
+    return (base, path.into_string());
+}
+
+fn include_path(caller: str, input: str) -> !MacroErr String {
+    let (base, path) = include_candidate(caller, input)!;
     let resolved = canonical(path.as_str())! {
         _ => return error MacroErr.IncludeFileMissing,
     }

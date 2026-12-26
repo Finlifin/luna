@@ -235,6 +235,9 @@ where
     pub payload: String<.A = A, .allocator = allocator>,
     pub sources: SourceMap,
     pub diagnostics: Vec<CompilerDiag, .A = A, .allocator = allocator>,
+    -- An unsuccessful expansion can still identify the file whose
+    -- creation or repair should schedule a new check.
+    pub external_paths: Vec<String, .A = A, .allocator = allocator> = Vec<String, .A = A, .allocator = allocator>.new(),
     pub artifacts: Vec<
         ProjectionArtifact,
         .A = A,
