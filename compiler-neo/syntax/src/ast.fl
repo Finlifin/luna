@@ -355,6 +355,9 @@ where
     root: ?AstId,
     reused: usize,
     had_errors: bool,
+    -- Only restore sets this. A published FileId has immutable text for
+    -- the lifetime of the source map. New parses start without a digest.
+    restored_digest: ?Digest128 = null,
 }
 
 impl AstTree<map, file, .A = A, .allocator = alloc>
@@ -609,10 +612,14 @@ impl RetainedTree {
         quote file: FileId,
     {
         return null while ast.had_errors;
-        let source? = map.text(file) else { return null; }
+        let digest = if ast.restored_digest is saved_hash? do {
+            saved_hash
+        } else {
+            Digest128.hash_str(map.text(file)?)
+        }
         Self {
             file: file,
-            digest: Digest128.hash_str(source),
+            digest: digest,
             hot: ast.hot,
             cold: ast.cold,
             extra: ast.extra,
@@ -639,6 +646,7 @@ impl RetainedTree {
             top_levels: self.top_levels,
             root: self.root,
             reused: reused,
+            restored_digest: self.digest,
             had_errors: false,
         }
     }

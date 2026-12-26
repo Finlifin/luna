@@ -349,6 +349,7 @@ impl RetainedTokens {
         var cursor = Cursor<map, file, DefaultAllocator, DefaultAllocator.default>.new(ParseConfig.default_config());
         cursor.reserve_nodes(self.atoms.len())! { _ => return null, }
         cursor.tree.atoms = self.atoms;
+        cursor.tree.restored_digest = self.digest;
         for i in 0usize..self.items.len() {
             let item = self.items[i].*;
             return null while cursor.peek() == TokenKind.eof or cursor.tok() != item.token_start;

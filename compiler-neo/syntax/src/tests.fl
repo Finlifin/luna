@@ -204,6 +204,7 @@ test retained_tree_rebinds_only_an_identical_file_in_the_same_pool {
     let second = next.add("item.fl", source);
     let restored = saved.restore<next.ref, second>().unwrap();
     std.panic.assert_eq(restored.reused_count(), 1usize);
+    std.panic.assert_eq(restored.restored_digest.unwrap(), luna_base.Digest128.hash_str(source));
     let node = restored.top_levels()[0usize].node.*;
     std.panic.assert(restored.symbol(node) == strings.lookup("f"));
     let carried = ast.RetainedTree.capture<next.ref, second>(restored).unwrap();
@@ -227,6 +228,8 @@ test replay_tokens_preserves_shape_symbols_and_both_hashes {
     let other = next.add("sum.fl", source);
     let recovered = compact.restore<next.ref, other>(strings.ref).unwrap();
     let expected = parse(tokens.ref, strings.ref);
+    std.panic.assert(expected.restored_digest.is_none());
+    std.panic.assert_eq(recovered.restored_digest.unwrap(), luna_base.Digest128.hash_str(source));
     std.panic.assert_eq(expected.len(), recovered.len());
     for i in 0usize..expected.len() {
         let node = ast.AstId.new(i.as(u32)).unwrap();
