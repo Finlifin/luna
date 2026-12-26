@@ -1,0 +1,255 @@
+use ds_18.{Layered, Location, RangeErr, Region, Window, hit}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use meta;
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+const SEED: meta.List<Location> =
+    [
+        Location { x: 0, y: 2, z: 3 },
+        Location { x: 0, y: 2, z: 4 },
+        Location { x: 1, y: 1, z: 4 },
+        Location { x: 1, y: 0, z: 5 },
+        Location { x: 2, y: 3, z: 3 },
+        Location { x: 3, y: 1, z: 3 },
+    ];
+
+pure comptime fn direct(updated: bool, spatial: bool) -> u64 {
+    var total = 0u64;
+    for i in 0..SEED.len() {
+        let p = SEED[i];
+        let y = if updated and i == 3 { 2i32 } else { p.y }
+        let z = if updated and i == 3 { 4i32 } else { p.z }
+        if p.x <= 2i32 and y >= 1i32 and y <= 2i32 and (not spatial or z == 4i32) {
+            total += 1u64;
+        }
+    }
+    total
+}
+
+pub const EXPECTED: u64 = ((direct(false, false) * 10u64 + direct(false, true)) * 10u64 + direct(true, true)) * 10u64 + direct(true, false);
+
+struct Fixture {}
+
+fn exercise() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let source = Array<Location, 6>.from_comptime_list(SEED);
+    let tree = Layered<.A = A, .allocator = alloc>.try_build(source.as_slice())! {
+        RangeErr.Unsorted => abort(),
+        RangeErr.BadRank => abort(),
+        RangeErr.TooLarge => abort(),
+    }
+    let region = Region { low: Location { x: 0, y: 1, z: 4 }, high: Location { x: 2, y: 2, z: 4 } }
+    let old = tree.revision<tree.ref>(0usize).unwrap();
+    let result = tree.try_revise<tree.ref>(old, 3usize, 2i32, 4i32)! {
+        RangeErr.Unsorted => abort(),
+        RangeErr.BadRank => abort(),
+        RangeErr.TooLarge => abort(),
+    }
+    let version = result! {
+        _ as err => {
+            assert(tree.versions() == 1usize and tree.verify_invariants());
+            assert(tree.window<tree.ref>(old, region, true).count() == 2usize);
+            return error err;
+        },
+    }
+    let next = tree.revision<tree.ref>(version).unwrap();
+    assert(tree.verify_invariants());
+    let a = tree.window<tree.ref>(old, region, false).count().as(u64);
+    let b = tree.window<tree.ref>(old, region, true).count().as(u64);
+    let c = tree.window<tree.ref>(next, region, true).count().as(u64);
+    let d = tree.window<tree.ref>(next, region, false).count().as(u64);
+    ((a * 10u64 + b) * 10u64 + c) * 10u64 + d
+}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(exercise<A, allocator>())
+    }
+}
+
+pub fn run() -> u64 {
+    let scratch = scratch_bytes(131072usize);
+    assert(check_allocators(Fixture, scratch.as_slice()).unwrap() > 0usize);
+    let failure = check_oracle(Index, Copies, Step, Answer, .seed = 18u64, .label = "DS-18").unwrap();
+    assert(failure matches null);
+    let value: u64 = Fixture.run();
+    assert(value == EXPECTED);
+    value
+}
+
+test versions {
+    assert(run() == EXPECTED);
+}
+
+struct Step {
+    base: usize,
+    observe: usize,
+    slot: usize,
+    y: i32,
+    z: i32,
+    region: Region,
+    spatial: bool,
+}
+
+fn draw_point() -> #Random Location {
+    Location { x: (Random()# % 6u64).as(i32) - 1i32, y: (Random()# % 7u64).as(i32) - 3i32, z: (Random()# % 7u64).as(i32) - 3i32 }
+}
+
+impl Draw for Step {
+    fn draw() -> #Random !TestErr Self {
+        let a = draw_point()#;
+        let b = draw_point()#;
+        let p = draw_point()#;
+        let lo = Location { x: a.x.min(b.x), y: a.y.min(b.y), z: a.z.min(b.z) }
+        let hi = Location { x: a.x.max(b.x), y: a.y.max(b.y), z: a.z.max(b.z) }
+        Self {
+            base: Random()#.as(usize),
+            observe: Random()#.as(usize),
+            slot: Random()#.as(usize) % 9usize,
+            y: p.y,
+            z: p.z,
+            region: Region { low: lo, high: hi },
+            spatial: Random()# % 2u64 == 0u64,
+        }
+    }
+}
+
+struct Answer {
+    base: u64,
+    next: u64,
+    historical: u64,
+}
+
+derive Clone, Copy, Eq for Answer;
+
+fn initial_points() -> Array<Location, 9> {
+    Array<Location, 9>.from_fn(|i| Location { x: (i / 3usize).as(i32), y: 0, z: 0 })
+}
+
+-- With y,z in [-3,3] a 6-bit digit encodes absence or an exact
+-- coordinate pair. Each occurrence has its own immutable input rank.
+fn digit(p: Location) -> u64 = 1u64 + (p.y + 3i32).as(u64) * 7u64 + (p.z + 3i32).as(u64);
+
+fn stream(w: Window) -> u64 {
+    var result = BitVec<64>.zero();
+    let bits = result.ref;
+    var seen = 0usize;
+    let total = seen.ref;
+    w.visit()# {
+        hit(i, p) => {
+            assert(i < 9usize and p.x == (i / 3usize).as(i32));
+            let start = 6usize * i;
+            assert(bits.*[start..start + 6usize] == 0);
+            bits.*[start..start + 6usize] = digit(p)'bitvec[0..6];
+            total.* += 1usize;
+        },
+    }
+    assert(seen == w.count());
+    result.as(u64)
+}
+
+struct Index {
+    tree: Layered,
+}
+
+impl NaiveOracle<Step, Answer> for Index {
+    fn initial() -> Self {
+        let source = initial_points();
+        Self { tree: Layered.build(source.as_slice()).unwrap() }
+    }
+
+    fn apply(*self, c: *Step) -> Answer {
+        let t = self.tree;
+        let base = t.revision<t>(c.base.* % t.versions()).unwrap();
+        let v = t.revise<t>(base, c.slot.*, c.y.*, c.z.*).unwrap();
+        let newest = t.revision<t>(v).unwrap();
+        let selected = t.revision<t>(c.observe.* % t.versions()).unwrap();
+        Answer {
+            base: stream(t.window<t>(base, c.region.*, c.spatial.*)),
+            next: stream(t.window<t>(newest, c.region.*, c.spatial.*)),
+            historical: stream(t.window<t>(selected, c.region.*, c.spatial.*)),
+        }
+    }
+
+    fn verify_invariants(*self) -> bool = self.tree.verify_invariants();
+}
+
+struct Copies {
+    versions: Vec<Array<Location, 9>>,
+}
+
+impl Copies {
+    fn scan(*self, id: usize, c: *Step) -> u64 {
+        let lo = c.region.low.*;
+        let hi = c.region.high.*;
+        var bits = 0u64;
+        for j in 0usize..9usize {
+            let p = self.versions[id][8usize - j].*;
+            bits *= 64u64;
+            continue while p.x < lo.x or p.x > hi.x or p.y < lo.y or p.y > hi.y;
+            continue while c.spatial.* and (p.z < lo.z or p.z > hi.z);
+            bits += digit(p);
+        }
+        bits
+    }
+}
+
+impl NaiveOracle<Step, Answer> for Copies {
+    fn initial() -> Self {
+        let history = Vec<Array<Location, 9>>.new();
+        history.push(initial_points());
+        Self { versions: history }
+    }
+
+    fn apply(*self, c: *Step) -> Answer {
+        let id = c.base.* % self.versions.len();
+        let before = self.versions[id].*;
+        let next = self.versions.len();
+        before[c.slot.*].y.* = c.y.*;
+        before[c.slot.*].z.* = c.z.*;
+        self.versions.push(before);
+        Answer { base: self.scan(id, c), next: self.scan(next, c), historical: self.scan(c.observe.* % self.versions.len(), c) }
+    }
+
+    fn verify_invariants(*self) -> bool = self.versions[0usize][0usize].y.* == 0i32 and self.versions[0usize][0usize].z.* == 0i32;
+}
+
+test empty_and_bad_input {
+    let empty = Vec<Location>.new();
+    let t = Layered.build(empty.as_slice()).unwrap();
+    let v = t.revision<t.ref>(0usize).unwrap();
+    let p = Location { x: 0, y: 0, z: 0 }
+    assert(t.window<t.ref>(v, Region { low: p, high: p }, true).count() == 0usize);
+    assert(t.revise<t.ref>(v, 0usize, 1i32, 2i32) matches error RangeErr.BadRank);
+    assert(t.versions() == 1usize and t.verify_invariants());
+    let descending: Array<Location, 2> = [p, Location { x: -1, y: 0, z: 0 }];
+    assert(Layered.build(descending.as_slice()) matches error RangeErr.Unsorted);
+}
+
+test thousands_of_coincident_points {
+    let points = Vec<Location>.new();
+    let p = Location { x: 7, y: -3, z: 4 }
+    for i in 0usize..2049usize {
+        points.push(p);
+    }
+    let t = Layered.build(points.as_slice()).unwrap();
+    assert(t.verify_invariants());
+    let v = t.revision<t.ref>(0usize).unwrap();
+    let w = t.window<t.ref>(v, Region { low: p, high: p }, true);
+    assert(w.count() == 2049usize);
+    var total = 0usize;
+    let index = total.ref;
+    w.visit()# {
+        hit(i, point) => {
+            assert(index.* == i and point == p);
+            index.* += 1usize;
+        },
+    }
+    assert(total == 2049usize);
+}
