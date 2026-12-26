@@ -4,8 +4,10 @@
     cross-block quote-mask tracking to `simd.lex`.
 -}
 use attrs.compilation.inline_always;
+use luts.ESC_U64_LUT;
+use simd;
 use simd.lex.{ByteEscapePolicy, DelimAndCtrlPolicy, QuoteMaskState, copy_clean_prefix, find_special_fast, skip_ws_fast}
-use std.simd.{Mask, native_lanes, u8x16, u8x32, u8x64}
+use std.simd.{Mask, blsr64_fast, ctz64_usize, native_lanes, u8x16, u8x32, u8x64}
 
 const N: usize = native_lanes(u8);
 
@@ -61,9 +63,57 @@ pub unsafe fn copy_json_clean_prefix(dst: usize, src: usize, len: usize) -> usiz
 }
 
 ^inline_always
+unsafe fn emit_escape_lut_raw(dst: usize, b: u8, esc_lut: *u64) -> usize {
+    let packed = esc_lut.padding_add(b.as(usize).wrapping_shl(3u32)).*;
+    builtin.mem.raw_ptr(u8, dst).write_padding(0, packed, .aligned = false);
+    packed.wrapping_shr(56u32).as(usize)
+}
+
+^inline_always
 pub unsafe fn write_escaped_copy_fast(dst: usize, src: usize, len: usize) -> usize {
+    let esc_lut = ESC_U64_LUT.as_ptr();
     var pos: usize = 0usize;
     var out: usize = 0usize;
+
+    inline if N >= 64usize {
+        -- Bitmask-driven 64-byte SIMD loop while >= 128B remain readable:
+        -- loads each 64B block once, drains all escapes in it via tzcnt/blsr
+        -- with branchless LUT stores and unbranched 64B clean-span copies.
+        while pos.wrapping_add(128usize) <= len {
+            let c_src = src +% pos;
+            let v = u8x64.load_unaligned_addr(c_src);
+            v.store_unaligned_addr(dst +% out);
+            var m = JsonEscapePolicy.as(ByteEscapePolicy).mask_u8x64(v).to_bitmask();
+            if m == 0u64 {
+                pos = pos.wrapping_add(64usize);
+                out = out.wrapping_add(64usize);
+                continue;
+            }
+            let first = ctz64_usize(m);
+            out = out.wrapping_add(first);
+            out = out.wrapping_add(emit_escape_lut_raw(dst +% out, builtin.mem.raw_read(u8, c_src +% first), esc_lut));
+            var cur_off = first.wrapping_add(1usize);
+            m = blsr64_fast(m);
+            while m != 0u64 {
+                let nxt = ctz64_usize(m);
+                let span = nxt.wrapping_sub(cur_off);
+                if span > 0usize {
+                    u8x64.load_unaligned_addr(c_src +% cur_off).store_unaligned_addr(dst +% out);
+                    out = out.wrapping_add(span);
+                }
+                out = out.wrapping_add(emit_escape_lut_raw(dst +% out, builtin.mem.raw_read(u8, c_src +% nxt), esc_lut));
+                cur_off = nxt.wrapping_add(1usize);
+                m = blsr64_fast(m);
+            }
+            let tail = 64usize.wrapping_sub(cur_off);
+            if tail > 0usize {
+                u8x64.load_unaligned_addr(c_src +% cur_off).store_unaligned_addr(dst +% out);
+                out = out.wrapping_add(tail);
+            }
+            pos = pos.wrapping_add(64usize);
+        }
+    }
+
     while pos < len {
         let clean = copy_json_clean_prefix(dst +% out, src +% pos, len - pos);
         pos += clean;
@@ -71,56 +121,7 @@ pub unsafe fn write_escaped_copy_fast(dst: usize, src: usize, len: usize) -> usi
         break while pos >= len;
         let b = builtin.mem.raw_read(u8, src +% pos);
         pos += 1usize;
-        when {
-            b == 34u8 => {
-                builtin.mem.raw_write(dst +% out, 92u8);
-                builtin.mem.raw_write(dst +% out +% 1usize, 34u8);
-                out += 2usize;
-            },
-            b == 92u8 => {
-                builtin.mem.raw_write(dst +% out, 92u8);
-                builtin.mem.raw_write(dst +% out +% 1usize, 92u8);
-                out += 2usize;
-            },
-            b == 10u8 => {
-                builtin.mem.raw_write(dst +% out, 92u8);
-                builtin.mem.raw_write(dst +% out +% 1usize, 110u8);
-                out += 2usize;
-            },
-            b == 13u8 => {
-                builtin.mem.raw_write(dst +% out, 92u8);
-                builtin.mem.raw_write(dst +% out +% 1usize, 114u8);
-                out += 2usize;
-            },
-            b == 9u8 => {
-                builtin.mem.raw_write(dst +% out, 92u8);
-                builtin.mem.raw_write(dst +% out +% 1usize, 116u8);
-                out += 2usize;
-            },
-            b == 8u8 => {
-                builtin.mem.raw_write(dst +% out, 92u8);
-                builtin.mem.raw_write(dst +% out +% 1usize, 98u8);
-                out += 2usize;
-            },
-            b == 12u8 => {
-                builtin.mem.raw_write(dst +% out, 92u8);
-                builtin.mem.raw_write(dst +% out +% 1usize, 102u8);
-                out += 2usize;
-            },
-            else => {
-                let hex_hi = b / 16u8;
-                let hex_lo = b % 16u8;
-                let c_hi = if hex_hi < 10u8 { 48u8 + hex_hi } else { 87u8 + hex_hi }
-                let c_lo = if hex_lo < 10u8 { 48u8 + hex_lo } else { 87u8 + hex_lo }
-                builtin.mem.raw_write(dst +% out, 92u8);
-                builtin.mem.raw_write(dst +% out +% 1usize, 117u8);
-                builtin.mem.raw_write(dst +% out +% 2usize, 48u8);
-                builtin.mem.raw_write(dst +% out +% 3usize, 48u8);
-                builtin.mem.raw_write(dst +% out +% 4usize, c_hi);
-                builtin.mem.raw_write(dst +% out +% 5usize, c_lo);
-                out += 6usize;
-            },
-        }
+        out += emit_escape_lut_raw(dst +% out, b, esc_lut);
     }
     out
 }

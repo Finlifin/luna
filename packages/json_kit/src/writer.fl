@@ -306,30 +306,9 @@ impl JsonRawSink {
         self.inner.set_offset(off);
     }
 
-    unsafe fn try_write_escaped_long_body(*self, src: *u8, len: usize) -> bool {
-        let chunk = if len > 4096 { 4096usize } else { len }
-        var pos: usize = 0;
-        while pos < chunk {
-            let rem = chunk.wrapping_sub(pos);
-            let dst? = self.try_ensure(rem.wrapping_add(66)) else { return false; }
-            let clean = simd_json.copy_json_clean_prefix(dst.addr(), src.padding_add(pos).addr(), rem);
-            self.advance(clean);
-            pos = pos.wrapping_add(clean);
-            if pos < chunk {
-                let b = src.padding_add(pos).*;
-                let esc_dst? = self.try_ensure(8) else { return false; }
-                let esc_len = write_single_escape_raw(esc_dst, b);
-                self.advance(esc_len);
-                pos = pos.wrapping_add(1);
-            }
-        }
-        return self.try_write_escaped_long_body(src.padding_add(4096), len.wrapping_sub(4096)) while len > 4096;
-        true
-    }
-
     ^inline_never
     unsafe fn try_write_escaped_long(*self, src: *u8, len: usize) -> bool {
-        if len <= 1024 {
+        if len <= 4096 {
             let need = len.wrapping_mul(6).wrapping_add(66);
             let dst? = self.try_ensure(need) else { return false; }
             let written = write_quoted_escaped_simd_long(dst, src, len);
@@ -339,7 +318,15 @@ impl JsonRawSink {
         let dst0? = self.try_ensure(len.wrapping_add(66)) else { return false; }
         dst0.* = 34;
         self.advance(1);
-        return false while not self.try_write_escaped_long_body(src, len);
+        var pos: usize = 0;
+        while pos < len {
+            let rem = len.wrapping_sub(pos);
+            let chunk = if rem > 4096 { 4096usize } else { rem }
+            let dst? = self.try_ensure(chunk.wrapping_mul(6).wrapping_add(66)) else { return false; }
+            let written = simd_json.write_escaped_copy_fast(dst.addr(), src.padding_add(pos).addr(), chunk);
+            self.set_cur(dst.padding_add(written));
+            pos = pos.wrapping_add(chunk);
+        }
         let end_dst? = self.try_ensure(1) else { return false; }
         end_dst.* = 34;
         self.advance(1);
@@ -556,6 +543,16 @@ pub unsafe fn sink_write_key_words2_p(out: *W, p: ?*u8, w0: u64, w1: u64, total_
 }
 
 ^inline_always
+pub unsafe fn sink_write_byte_p(out: *W, p: ?*u8, byte: u8) -> !W.Err void where W :- ByteWriter {
+    inline if W == JsonRawSink {
+        let bp? = p else { return; }
+        bp.* = byte;
+    } else {
+        out.write_byte(byte)!;
+    }
+}
+
+^inline_always
 pub unsafe fn sink_finish_byte_p(out: *W, p: ?*u8, byte: u8) -> !W.Err void where W :- ByteWriter {
     inline if W == JsonRawSink {
         let bp? = p else { return; }
@@ -563,6 +560,17 @@ pub unsafe fn sink_finish_byte_p(out: *W, p: ?*u8, byte: u8) -> !W.Err void wher
         out.set_cur(bp.padding_add(1));
     } else {
         out.write_byte(byte)!;
+    }
+}
+
+^inline_always
+pub unsafe fn sink_finish_empty_obj_p(out: *W, p: ?*u8) -> !W.Err void where W :- ByteWriter {
+    inline if W == JsonRawSink {
+        let bp? = p else { return; }
+        builtin.mem.write_padding(bp, 0, 0x7D7Bu16, .aligned = false);
+        out.set_cur(bp.padding_add(2));
+    } else {
+        out.write_u64_le_prefix(0x7D7Bu64, 2usize)!;
     }
 }
 

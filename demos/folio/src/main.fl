@@ -40,13 +40,9 @@ fn capture(source: str, prefix: str, width: u32, height: u32, theme: MarkdownThe
             _ => return 6i32,
         }
         let stats = view.last_stats();
-        index
-            .push_str(
-                std
-                    .fmt
-                    .format("{},{},{},{},{}\n", frame, view.scroll_y(), stats.visible_blocks, stats.emitted_text_runs, stats.sdf_instances)
-                    .as_str(),
-            );
+        std
+            .fmt
+            .format_into(index.ref, "{},{},{},{},{}\n", frame, view.scroll_y(), stats.visible_blocks, stats.emitted_text_runs, stats.sdf_instances);
         frame += 1usize;
         if y + height.as(f32) >= extent {
             break;

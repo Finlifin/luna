@@ -66,11 +66,32 @@ pure comptime fn scan_class(byte: usize) -> u8 {
     }
 }
 
+pure comptime fn hex_lower_ascii(n: usize) -> u64 {
+    if n < 10usize { (0x30usize + n).as(u64) } else { (0x61usize + n - 10usize).as(u64) }
+}
+
+-- Packed 64-bit little-endian escape entry for bytes `0x00..0x5F`:
+-- low 48 bits = 2-byte (`\n`, `\"`, `\\`, ...) or 6-byte (`\u00XX`) escape;
+-- top byte (bits 56..63) = exact byte length (2 or 6), or 0 for non-escaped bytes.
+pure comptime fn encode_escape_u64(byte: usize) -> u64 {
+    let short = encode_escape(byte);
+    if short != 0u8 {
+        return 0x0200_0000_0000_005Cu64 + meta.math.wrapping_shl(short.as(u64), 8u32);
+    }
+    if byte < 0x20usize {
+        let hi = hex_lower_ascii(byte / 16usize);
+        let lo = hex_lower_ascii(byte % 16usize);
+        return 0x0600_0000_3030_755Cu64 + meta.math.wrapping_shl(lo, 40u32) + meta.math.wrapping_shl(hi, 32u32);
+    }
+    0u64
+}
+
 pub static HEX_VAL_LUT: Array<u8, 256> = Array<u8, 256>.comptime_from_fn(|i: usize| -> u8 { hex_value(i) });
 pub static UNESC_CHAR_LUT: Array<u8, 256> = Array<u8, 256>.comptime_from_fn(|i: usize| -> u8 { decode_escape(i) });
 pub static JSON_STR_CLEAN_LUT: Array<u8, 256> = Array<u8, 256>.comptime_from_fn(|i: usize| -> u8 { clean_string_byte(i) });
 pub static SCAN_CLASS_LUT: Array<u8, 256> = Array<u8, 256>.comptime_from_fn(|i: usize| -> u8 { scan_class(i) });
 pub static ESC_CHAR_LUT: Array<u8, 128> = Array<u8, 128>.comptime_from_fn(|i: usize| -> u8 { encode_escape(i) });
+pub static ESC_U64_LUT: Array<u64, 96> = Array<u64, 96>.comptime_from_fn(|i: usize| -> u64 { encode_escape_u64(i) });
 pub static DIGITS_100_U16: Array<u16, 100> = fast_num.DIGITS_100_U16;
 
 test json_hex_and_decimal_tables {
@@ -103,6 +124,10 @@ test json_byte_classes_and_escape_roundtrip {
     std.panic.assert(ESC_CHAR_LUT[0x5Cusize].* == 0x5Cu8);
     std.panic.assert(UNESC_CHAR_LUT[0x2Fusize].* == 0x2Fu8);
     std.panic.assert(ESC_CHAR_LUT[0x2Fusize].* == 0u8);
+    std.panic.assert(ESC_U64_LUT[10usize].* == 0x0200000000006E5Cu64);
+    std.panic.assert(ESC_U64_LUT[34usize].* == 0x020000000000225Cu64);
+    std.panic.assert(ESC_U64_LUT[92usize].* == 0x0200000000005C5Cu64);
+    std.panic.assert(ESC_U64_LUT[11usize].* == 0x060062303030755Cu64);
     std.panic.assert(SCAN_CLASS_LUT[9usize].* == 9u8);
     std.panic.assert(SCAN_CLASS_LUT[0x36usize].* == 7u8);
     std.panic.assert(SCAN_CLASS_LUT[0xFFusize].* == 10u8);

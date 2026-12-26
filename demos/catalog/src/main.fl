@@ -72,6 +72,7 @@ where
 
 fn write_index(hir: *FileHir, d: Diagnostics, path: str, strings: *StringPool, symbols: *String, files: *String) -> bool {
     var writer = CsvWriter.new();
+    var scratch = String.with_capacity(64usize);
     let owners = hir.owners_slice();
     for i in 0usize..hir.owner_count() {
         let owner = owners[i].*;
@@ -83,16 +84,24 @@ fn write_index(hir: *FileHir, d: Diagnostics, path: str, strings: *StringPool, s
         writer.write_field(name, symbols)! {
             _ => return false,
         }
-        writer.write_field(std.fmt.format("{format: .debug}", owner.item_tag).as_str(), symbols)! {
+        scratch.clear();
+        std.fmt.format_into(scratch.ref, "{format: .debug}", owner.item_tag);
+        writer.write_field(scratch.as_str(), symbols)! {
             _ => return false,
         }
-        writer.write_field(std.fmt.format("{format: .debug}", owner.visibility).as_str(), symbols)! {
+        scratch.clear();
+        std.fmt.format_into(scratch.ref, "{format: .debug}", owner.visibility);
+        writer.write_field(scratch.as_str(), symbols)! {
             _ => return false,
         }
-        writer.write_field(std.fmt.format("{}", span.start).as_str(), symbols)! {
+        scratch.clear();
+        std.fmt.format_into(scratch.ref, "{}", span.start);
+        writer.write_field(scratch.as_str(), symbols)! {
             _ => return false,
         }
-        writer.write_field(std.fmt.format("{}", span.len).as_str(), symbols)! {
+        scratch.clear();
+        std.fmt.format_into(scratch.ref, "{}", span.len);
+        writer.write_field(scratch.as_str(), symbols)! {
             _ => return false,
         }
         writer.end_record(symbols)! {
@@ -102,7 +111,7 @@ fn write_index(hir: *FileHir, d: Diagnostics, path: str, strings: *StringPool, s
     writer.write_field(path, files)! {
         _ => return false,
     }
-    files.push_str(std.fmt.format(",{},{},{},{},{},{}\n", hir.owner_count(), hir.node_count(), d.lex, d.parse, d.resolve, d.lower).as_str());
+    std.fmt.format_into(files, ",{},{},{},{},{},{}\n", hir.owner_count(), hir.node_count(), d.lex, d.parse, d.resolve, d.lower);
     true
 }
 

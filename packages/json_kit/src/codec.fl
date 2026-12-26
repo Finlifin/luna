@@ -174,11 +174,9 @@ where
 
     fn decode_json_into(reader: *JsonRawReader, out: *Self, depth: usize, max_depth: usize) -> &reader.* !DeserializeErr void {
         inline if T :- InPlaceDeserialize<.json, JsonRawReader> {
-            T.as(InPlaceDeserialize<.json, JsonRawReader>).deserialize_into(
-                reader,
-                DecodeBudget.at(depth, max_depth),
-                unsafe { out.cast_ptr(MaybeUninit<Self>) },
-            )
+            T
+                .as(InPlaceDeserialize<.json, JsonRawReader>)
+                .deserialize_into(reader, DecodeBudget.at(depth, max_depth), unsafe { out.cast_ptr(MaybeUninit<Self>) })
         } else {
             let val = Self.decode_json_raw(reader, depth, max_depth)!;
             unsafe {
@@ -187,6 +185,7 @@ where
         }
     }
 
+    ^inline_always
     fn try_decode_inline(p: *u8, e: *u8, out: *Self) -> &p ?*u8 {
         Self.try_decode_at(p, e, out, 0usize, 64usize)
     }
@@ -290,6 +289,7 @@ derive fn numeric_json_decode for JsonDecode {
         reader.read_num(Self)
     }
 
+    ^inline_always
     fn try_decode_inline(p: *u8, e: *u8, out: *Self) -> &p ?*u8 {
         inline if Self is do {
             'i32 => {
@@ -391,6 +391,17 @@ where
 
     fn is_json_null(*self) -> bool {
         self matches null
+    }
+
+    ^inline_always
+    unsafe fn try_encode_raw_unchecked(*self, p: *u8) -> usize {
+        self match {
+            inner? => inner.try_encode_raw_unchecked(p),
+            null => {
+                p.write_padding(0, 0x6C6C756Eu32, .aligned = false);
+                4usize
+            },
+        }
     }
 }
 
@@ -546,6 +557,7 @@ impl JsonDecode for bool {
         reader.read_bool()
     }
 
+    ^inline_always
     fn try_decode_inline(p: *u8, e: *u8, out: *Self) -> &p ?*u8 {
         let rem = unsafe { e.byte_diff(p) }
         if rem >= 4usize and unsafe { p.read_padding(0, u32, .aligned = false) } == 0x65757274u32 {
@@ -631,6 +643,7 @@ where
         reader.read_string_owned<A, alloc>()
     }
 
+    ^inline_always
     fn try_decode_inline(p: *u8, e: *u8, out: *Self) -> &p ?*u8 {
         try_decode_string_inline_alloc<A, alloc>(p, e, out)
     }
@@ -663,6 +676,7 @@ where
         reader.read_json_str<A, alloc>()
     }
 
+    ^inline_always
     fn try_decode_inline(p: *u8, e: *u8, out: *Self) -> &p ?*u8 {
         try_decode_json_str_inline_alloc<A, alloc>(p, e, out)
     }
@@ -700,6 +714,7 @@ where
         }
     }
 
+    ^inline_always
     fn try_decode_inline(p: *u8, e: *u8, out: *Self) -> &p ?*u8 {
         Self.try_decode_at(p, e, out, 0usize, 64usize)
     }

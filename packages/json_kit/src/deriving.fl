@@ -34,13 +34,10 @@ use serialization.{
     variant_wire_name,
 }
 use staged_lookup.{
-    KeyTable32,
-    build_key_table32,
     compact_key_bit_at,
     decode_hashed_width,
     decode_offset_16,
     distinct_type_group_count,
-    field_byte_offsets,
     field_offset_simd16,
     field_offsets,
     field_type_mask,
@@ -58,7 +55,7 @@ use staged_lookup.{
 }
 use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
-use std.simd.{Simd, native_lanes}
+use std.simd.{Simd, native_lanes, u8x32}
 use writer.{
     JsonRawSink,
     advance_opt_ptr,
@@ -73,11 +70,13 @@ use writer.{
     pack_raw_str_word,
     sink_advance,
     sink_finish_byte_p,
+    sink_finish_empty_obj_p,
     sink_is_raw,
     sink_reserve_spare,
     sink_set_cur,
     sink_spare_ptr,
     sink_write_byte,
+    sink_write_byte_p,
     sink_write_key_word_p,
     sink_write_key_words2_p,
     sink_write_word_u64,
@@ -152,6 +151,7 @@ pub pure comptime fn field_fixed_scalar_budget(FieldType: Type) -> usize {
 -- backwards so each key is measured once, including renamed fields.
 pub struct EncodingPlan {
     first: Integer,
+    first_required: Integer,
     dynamic: bool,
     plain: bool,
     budget: usize,
@@ -161,6 +161,7 @@ pub struct EncodingPlan {
 pub comptime fn encoding_plan(subject: Type) -> EncodingPlan {
     let fields = subject.fields(.include_private = true);
     var first: Integer = -1;
+    var first_required: Integer = -1;
     var dynamic = false;
     var plain = true;
     var budget = 16usize;
@@ -173,13 +174,16 @@ pub comptime fn encoding_plan(subject: Type) -> EncodingPlan {
         let fa = decode_field_attrs(f.attrs());
         if not fa.skip {
             first = index;
+            if not fa.skip_if_null {
+                first_required = index;
+            }
             dynamic = dynamic or fa.skip_if_null;
             let key = fa.rename.unwrap_or(f.name()'tag_name);
             plain = plain and not str_needs_json_escape(key);
             budget = budget + baked_key_len(key, 123).as(usize) + 40usize;
         }
     }
-    EncodingPlan { first: first, dynamic: dynamic, plain: plain, budget: budget, suffixes: suffixes }
+    EncodingPlan { first: first, first_required: first_required, dynamic: dynamic, plain: plain, budget: budget, suffixes: suffixes }
 }
 
 pub pure comptime fn prefix_char_for(i: Integer, first: Integer) -> u8 {
@@ -202,7 +206,7 @@ pub comptime fn struct_can_swar_fast(subject: Type) -> bool {
     while i < fields.len() {
         let f = fields[i];
         let fa = decode_field_attrs(f.attrs());
-        return false while fa.skip or fa.skip_if_null;
+        return false while fa.skip;
         let key = fa.rename.unwrap_or(f.name()'tag_name);
         return false while str_needs_json_escape(key) or baked_key_word_count(baked_key_len(key, 123)) > 3;
         i = i + 1;
@@ -560,13 +564,14 @@ where
                 let quoted = unsafe { start.padding_sub(1usize) }
                 let avail = unsafe { reader.end_ptr().byte_diff(quoted) }
                 let need = key.len.wrapping_add(3usize);
-                if avail >= need and unsafe { quoted.padding_add(need.wrapping_sub(1usize)).* } == 58u8 {
-                    const keys = struct_wire_keys(T);
-                    const wmask = wide_hash_mask(T);
-                    const table: KeyTable32<32usize> =
-                        build_key_table32(keys, wmask, .prefix = "\"", .suffix = "\":", .metadata = field_byte_offsets(T));
-                    if unsafe { table.probe_prefix_ptr(wmask, quoted, avail) } is hit? do {
-                        return hit.index while hit.width == need;
+                if avail >= 32usize and avail >= need and unsafe { quoted.padding_add(need.wrapping_sub(1usize)).* } == 58u8 {
+                    let entry = wide_table_candidate(T, quoted);
+                    let width = unsafe { entry.padding_add(28usize).* }.as(usize);
+                    let actual = unsafe { u8x32.load_unaligned_addr(quoted.addr()) }
+                    let expected = unsafe { u8x32.load_unaligned_addr(entry.addr()) }
+                    let matched = actual.eq(expected).to_bitmask().trailing_ones().as(usize);
+                    if width == need and matched >= width {
+                        return unsafe { entry.padding_add(29usize).* }.as(usize);
                     }
                     return fields.len().as(usize);
                 }
@@ -913,14 +918,60 @@ comptime fn extended_record(subject: Type) -> bool {
     extended and uniform_key_width(subject) == 0u64 and not grouped_record(subject)
 }
 
--- Bound the table to 32 slots. With few distinct types we can
+-- Bound the table to 32 slots in `.rodata`. With few distinct types we can
 -- dispatch on type masks instead of branching to each field.
 comptime fn wide_record(subject: Type) -> bool {
     let fields = subject.fields(.include_private = true);
     return false while fields.len() < 9 or fields.len() > 16 or native_lanes(u8) < 32usize;
     return false while not extended_record(subject) or field_hash_mask(subject) != 0u64;
-    return false while Type.size_of(subject) > 65535usize or not has_aligned_field_offsets(subject);
+    return false while Type.size_of(subject) > 16383usize or not has_aligned_field_offsets(subject);
     distinct_type_group_count(subject) * 2 <= fields.len() and wide_hash_mask(subject) != 0u64
+}
+
+pure comptime fn ascii_table_byte(n: u32) -> str {
+    meta.str_from_char(char.as(meta.ComptimeTryFrom<u32>).try_from(n).unwrap())
+}
+
+{-
+    Emit the 32-slot wide key table as a single contiguous `.rodata` string
+    literal (zero stack alloca/copies inside hot loops). Each 32-byte slot
+    packs: bytes 0..28 = framed key `"<wire>":` padded with spaces, byte 28 =
+    width, byte 29 = field index, bytes 30..31 = 14-bit offset in two 7-bit
+    ASCII digits. Empty slots have width 0.
+-}
+pure comptime fn wide_key_table_rodata(subject: Type, mask: u64) -> str {
+    let fields = subject.fields(.include_private = true);
+    let keys = struct_wire_keys(subject);
+    let slots = key_hash_slots(keys, mask, .prefix = "\"", .suffix = "\":");
+    var table = "";
+    var i: Integer = 0;
+    while i < slots.len() {
+        if slots[i] is index? do {
+            let f = fields[index];
+            let wire = field_wire_name(f);
+            let width = baked_key_len(wire, 0u8);
+            let offset = f.byte_offset().unwrap_or(0usize).as(u32);
+            table = table.concat("\"").concat(wire).concat("\":").concat(" ".repeat(28u64 - width));
+            table = table.concat(ascii_table_byte(width.as(u32))).concat(ascii_table_byte(index.as(u32)));
+            table = table.concat(ascii_table_byte(offset % 128u32)).concat(ascii_table_byte(offset / 128u32));
+        } else {
+            table = table.concat("\x{00}".repeat(32u64));
+        }
+        i = i + 1;
+    }
+    table
+}
+
+^inline_always
+fn wide_table_candidate(comptime T: Type, key: *u8) -> *u8
+where
+    requires Type.predicates.is_struct(T),
+{
+    const mask = wide_hash_mask(T);
+    const table = wide_key_table_rodata(T, mask);
+    let word = unsafe { key.read_padding(0, u64, .aligned = false) }
+    let hash = pext64_staged(word, mask);
+    unsafe { table.ptr().padding_add(hash.as(usize).wrapping_shl(5u32)) }
 }
 
 ^inline_always
@@ -933,15 +984,18 @@ where
     let end = reader.end_ptr();
     let rem = unsafe { end.byte_diff(p) }
     return false while rem < 33usize or (not first and unsafe { p.* } != 44u8);
-    const keys = struct_wire_keys(T);
-    const mask = wide_hash_mask(T);
-    const table: KeyTable32<32usize> = build_key_table32(keys, mask, .prefix = "\"", .suffix = "\":", .metadata = field_byte_offsets(T));
-    let skip_b = first.select(0usize, 1usize);
-    let key = unsafe { p.padding_add(skip_b) }
-    let hit? = unsafe { table.probe_prefix_ptr(mask, key, rem.wrapping_sub(skip_b)) } else { return false; }
-    reader.set_position(member_ws(unsafe { key.padding_add(hit.width) }, end));
-    let bit = 1u64.wrapping_shl(hit.index.as(u32));
-    let target = unsafe { dst.padding_add(hit.metadata.as(usize)).cast_ptr(u8) }
+    let key = unsafe { p.padding_add(first.select(0usize, 1usize)) }
+    let entry = wide_table_candidate(T, key);
+    let width = unsafe { entry.padding_add(28usize).* }.as(usize);
+    let actual = unsafe { u8x32.load_unaligned_addr(key.addr()) }
+    let expected = unsafe { u8x32.load_unaligned_addr(entry.addr()) }
+    let matched = actual.eq(expected).to_bitmask().trailing_ones().as(usize);
+    return false while width == 0usize or matched < width;
+    reader.set_position(member_ws(unsafe { key.padding_add(width) }, end));
+    let index = unsafe { entry.padding_add(29usize).* }
+    let bit = 1u64.wrapping_shl(index.as(u32));
+    let offset = unsafe { entry.padding_add(30usize).*.as(usize) + entry.padding_add(31usize).*.as(usize) * 128usize }
+    let target = unsafe { dst.padding_add(offset).cast_ptr(u8) }
     decode_typed_field(T, reader, target, seen, bit, depth, max_depth)!;
     true
 }
@@ -2278,7 +2332,8 @@ pub derive fn without_allocation for Serialize<.json> {
                 const plan = encoding_plan(Self);
                 const has_dynamic_skip = plan.dynamic;
                 const first_active = plan.first;
-                const use_direct = not has_dynamic_skip and first_active >= 0 and plan.plain;
+                const first_required = plan.first_required;
+                const use_direct = first_active >= 0 and plan.plain and (not has_dynamic_skip or W == JsonRawSink);
                 const upfront_budget = plan.budget;
 
                 let _ = sink_reserve_spare(writer, upfront_budget)!;
@@ -2298,56 +2353,75 @@ pub derive fn without_allocation for Serialize<.json> {
                     inline if not field_is_skipped(f) and Type.predicates.has_field(Self, sym) {
                         const wire_key: str = field_wire_name(f);
                         inline if use_direct {
-                            const prefix_ch: u8 = prefix_char_for(i, first_active);
-                            const klen_u64: u64 = baked_key_len(wire_key, prefix_ch);
-                            const nwords: Integer = baked_key_word_count(klen_u64);
-                            const total_sz: usize = klen_u64.as(usize);
-                            inline when {
-                                nwords == 1 => {
-                                    const w0: u64 = pack_baked_key_word(wire_key, prefix_ch, 0);
+                            let should_emit = inline if field_skip_if_null(f) { not meta.structs.field_ptr(self, sym).is_json_null() } else { true }
+                            if should_emit {
+                                const static_open = i == first_active and not field_skip_if_null(f);
+                                const static_comma = first_required >= 0 and i > first_required;
+                                const dynamic_prefix = not static_open and not static_comma;
+                                inline if dynamic_prefix {
                                     unsafe {
-                                        sink_write_key_word_p(writer, p, w0, total_sz)!;
-                                        p = advance_opt_ptr(p, total_sz);
+                                        sink_write_byte_p(writer, p, wrote_any.select(44u8, 123u8))!;
+                                        p = advance_opt_ptr(p, 1usize);
                                     }
-                                },
-                                nwords == 2 => {
-                                    const w0: u64 = pack_baked_key_word(wire_key, prefix_ch, 0);
-                                    const w1: u64 = pack_baked_key_word(wire_key, prefix_ch, 1);
-                                    unsafe {
-                                        sink_write_key_words2_p(writer, p, w0, w1, total_sz)!;
-                                        p = advance_opt_ptr(p, total_sz);
-                                    }
-                                },
-                                else => {
-                                    inline for w in 0..nwords {
-                                        const word: u64 = pack_baked_key_word(wire_key, prefix_ch, w);
-                                        const clen: usize = pack_baked_key_chunk_len(klen_u64, w);
+                                }
+                                const prefix_ch: u8 = inline when {
+                                    static_open => 123u8,
+                                    static_comma => 44u8,
+                                    else => 0u8,
+                                }
+                                const klen_u64: u64 = baked_key_len(wire_key, prefix_ch);
+                                const nwords: Integer = baked_key_word_count(klen_u64);
+                                const total_sz: usize = klen_u64.as(usize);
+                                inline when {
+                                    nwords == 1 => {
+                                        const w0: u64 = pack_baked_key_word(wire_key, prefix_ch, 0);
                                         unsafe {
-                                            sink_write_key_word_p(writer, p, word, clen)!;
-                                            p = advance_opt_ptr(p, clen);
+                                            sink_write_key_word_p(writer, p, w0, total_sz)!;
+                                            p = advance_opt_ptr(p, total_sz);
                                         }
-                                    }
-                                },
-                            }
-                            inline if W == JsonRawSink {
-                                let n_sc = p match {
-                                    bp? => unsafe { meta.structs.field_ptr(self, sym).try_encode_raw_unchecked(bp) },
-                                    null => 0usize,
+                                    },
+                                    nwords == 2 => {
+                                        const w0: u64 = pack_baked_key_word(wire_key, prefix_ch, 0);
+                                        const w1: u64 = pack_baked_key_word(wire_key, prefix_ch, 1);
+                                        unsafe {
+                                            sink_write_key_words2_p(writer, p, w0, w1, total_sz)!;
+                                            p = advance_opt_ptr(p, total_sz);
+                                        }
+                                    },
+                                    else => {
+                                        inline for w in 0..nwords {
+                                            const word: u64 = pack_baked_key_word(wire_key, prefix_ch, w);
+                                            const clen: usize = pack_baked_key_chunk_len(klen_u64, w);
+                                            unsafe {
+                                                sink_write_key_word_p(writer, p, word, clen)!;
+                                                p = advance_opt_ptr(p, clen);
+                                            }
+                                        }
+                                    },
                                 }
-                                if n_sc > 0 {
-                                    return error SerializeErr.InvalidValue while n_sc == builtin.mem.usize_max();
-                                    p = unsafe { advance_opt_ptr(p, n_sc) }
+                                inline if W == JsonRawSink {
+                                    let n_sc = p match {
+                                        bp? => unsafe { meta.structs.field_ptr(self, sym).try_encode_raw_unchecked(bp) },
+                                        null => 0usize,
+                                    }
+                                    if n_sc > 0 {
+                                        return error SerializeErr.InvalidValue while n_sc == builtin.mem.usize_max();
+                                        p = unsafe { advance_opt_ptr(p, n_sc) }
+                                    } else {
+                                        unsafe {
+                                            sink_set_cur(writer, p);
+                                        }
+                                        meta.structs.field_ptr(self, sym).encode_json(writer)!;
+                                        const rem_budget: usize = plan.suffixes[fields.len() - 1 - i];
+                                        let _ = sink_reserve_spare(writer, rem_budget)!;
+                                        p = sink_spare_ptr(writer);
+                                    }
                                 } else {
-                                    unsafe {
-                                        sink_set_cur(writer, p);
-                                    }
                                     meta.structs.field_ptr(self, sym).encode_json(writer)!;
-                                    const rem_budget: usize = plan.suffixes[fields.len() - 1 - i];
-                                    let _ = sink_reserve_spare(writer, rem_budget)!;
-                                    p = sink_spare_ptr(writer);
                                 }
-                            } else {
-                                meta.structs.field_ptr(self, sym).encode_json(writer)!;
+                                inline if first_required < 0 or i < first_required {
+                                    wrote_any = true;
+                                }
                             }
                         } else {
                             inline if not has_dynamic_skip {
@@ -2373,8 +2447,20 @@ pub derive fn without_allocation for Serialize<.json> {
                     }
                 }
                 inline if use_direct {
-                    unsafe {
-                        sink_finish_byte_p(writer, p, 125u8)!;
+                    inline if first_required >= 0 {
+                        unsafe {
+                            sink_finish_byte_p(writer, p, 125u8)!;
+                        }
+                    } else {
+                        if wrote_any {
+                            unsafe {
+                                sink_finish_byte_p(writer, p, 125u8)!;
+                            }
+                        } else {
+                            unsafe {
+                                sink_finish_empty_obj_p(writer, p)!;
+                            }
+                        }
                     }
                 } else {
                     sink_write_byte(writer, 125u8)!;

@@ -2973,7 +2973,7 @@ fn parse_borrowed_escape_into_sink(
 ) -> u8 {
     let init_need = prefix_len.wrapping_add(256);
     if sink.remaining() < init_need {
-        let grow_req = if init_need < 4096 { 4096usize } else { init_need }
+        let grow_req = if init_need < 16384 { 16384usize } else { init_need }
         let _? = sink.grow_and_get(grow_req) else { return DOM_ERR_ALLOC; }
     }
     var slab_base = unsafe { sink.base_ptr() }
@@ -3231,11 +3231,12 @@ fn parse_borrowed_escape_into_sink(
 }
 
 -- Non-generic fast borrowed string scanner (zero-copy fast path, fast sink escape path).
+-- `skip_prefix` bytes at `start` have already been verified clean by the caller.
 ^inline_never
-fn parse_borrowed_string_sink(p_ref: **u8, input_base: *u8, end: *u8, sink: *JsonRawSink, out_start: *u32, out_len: *u32) -> u8 {
+fn parse_borrowed_string_sink(p_ref: **u8, input_base: *u8, end: *u8, sink: *JsonRawSink, skip_prefix: usize, out_start: *u32, out_len: *u32) -> u8 {
     let start = p_ref.*;
-    var p = start;
-    if unsafe { end.byte_diff(p) } >= 64usize {
+    var p = unsafe { start.padding_add(skip_prefix) }
+    if skip_prefix == 0usize and unsafe { end.byte_diff(p) } >= 64usize {
         let m64 = unsafe { simd_json.find_json_escape_mask_64(p.addr()) }
         if m64 != 0u64 {
             let off = ctz64_usize(m64);
@@ -4843,7 +4844,7 @@ fn parse_direct_object_fast(comptime borrowed: bool, p_in: *u8, cur: *DomCursors
                     let sm = dom_escape_mask(schunk).to_bitmask();
                     node_tag = TAG_STRING;
                     var str_ok = false;
-                    var s_esc_off: usize = 64usize;
+                    var s_esc_off: usize = 65usize;
                     if sm != 0u64 {
                         let slen = ctz64_usize(sm);
                         let sb = unsafe { sp_in.padding_add(slen).* }
@@ -5993,7 +5994,7 @@ where
     } else {
         unsafe { slab_base.padding_add(cur.slab_len.*) }
     }
-    var try_flat_obj = sc.entries_len.* == 0usize and sc.items_len.* == 0usize;
+    var try_flat_obj = sc.items_len.* == 0usize;
 
     while true {
         if unsafe { end.byte_diff(p) } == 0usize {
@@ -7296,7 +7297,7 @@ fn parse_borrowed_root_leaf_sink(rb: u8, p_in: *u8, base: *u8, end: *u8, cur: *D
         var tp = unsafe { p.padding_add(1usize) }
         var ss: u32 = 0u32;
         var sl: u32 = 0u32;
-        let rc = parse_borrowed_string_sink(tp.ref, base, end, sink, ss.ref, sl.ref);
+        let rc = parse_borrowed_string_sink(tp.ref, base, end, sink, 0usize, ss.ref, sl.ref);
         if rc != DOM_ERR_OK {
             return rc;
         }
@@ -7336,6 +7337,7 @@ fn parse_borrowed_root_leaf_sink(rb: u8, p_in: *u8, base: *u8, end: *u8, cur: *D
 ^inline_always
 fn parse_borrowed_str_fast_or_sink(p_ref: **u8, base: *u8, end: *u8, sink: *JsonRawSink, out_s: *u32, out_l: *u32) -> u8 {
     let s_in = p_ref.*;
+    var skip_p: usize = 0usize;
     if unsafe { end.byte_diff(s_in) } >= 64usize {
         var m: u64 = 0u64;
         let flen = unsafe { try_scan_borrowed_str_fast(s_in, m.ref) }
@@ -7356,8 +7358,11 @@ fn parse_borrowed_str_fast_or_sink(p_ref: **u8, base: *u8, end: *u8, sink: *Json
             return DOM_ERR_OK;
         }
         return DOM_ERR_CTRL while flen == 129usize;
+        inline if simd.x86.has_avx512bw() {
+            skip_p = 64usize;
+        }
     }
-    parse_borrowed_string_sink(p_ref, base, end, sink, out_s, out_l)
+    parse_borrowed_string_sink(p_ref, base, end, sink, skip_p, out_s, out_l)
 }
 
 ^inline_never
@@ -7375,7 +7380,7 @@ fn parse_rec_key_slow_borrowed(p_ref: **u8, k_esc_off: usize, km: u64, cur: *Dom
         }
         tp = ep;
     } else {
-        let krc = parse_borrowed_string_sink(tp.ref, base, end, sink, ks.ref, kl.ref);
+        let krc = parse_borrowed_string_sink(tp.ref, base, end, sink, 0usize, ks.ref, kl.ref);
         if krc != DOM_ERR_OK {
             return krc;
         }
@@ -7472,7 +7477,8 @@ fn parse_rec_str_slow_borrowed(
         }
         tp = ep;
     } else {
-        let src = parse_borrowed_string_sink(tp.ref, base, end, sink, ss.ref, sl.ref);
+        let skip_p = if s_esc_off == 65usize { 64usize } else { 0usize }
+        let src = parse_borrowed_string_sink(tp.ref, base, end, sink, skip_p, ss.ref, sl.ref);
         if src != DOM_ERR_OK {
             return src;
         }

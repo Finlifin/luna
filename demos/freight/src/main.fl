@@ -73,7 +73,15 @@ impl City {
                     lanes = 2u8;
                 } else if tile >= '1' and tile <= '9' {
                     stores
-                        .push(Store { position: roads.len(), demand: tile.as(u32).as(usize) - 48usize, stock: 0usize, trip: .idle, trail: Vec<usize>.new() });
+                        .push(
+                            Store {
+                                position: roads.len(),
+                                demand: tile.as(u32).as(usize) - 48usize,
+                                stock: 0usize,
+                                trip: .idle,
+                                trail: Vec<usize>.new(),
+                            },
+                        );
                 } else if tile != '.' {
                     return null;
                 }
@@ -203,23 +211,20 @@ impl City {
         }
         return false while ledger.produced.* != available + transit + ledger.delivered.*;
         return false while ledger.delivered.* != inventory + ledger.consumed.*;
-        report
-            .push_str(
-                std
-                    .fmt
-                    .format(
-                        "{},{},{},{},{},{},{},{},{}\n",
-                        tick,
-                        ledger.produced.*,
-                        available,
-                        transit,
-                        ledger.delivered.*,
-                        inventory,
-                        ledger.consumed.*,
-                        ledger.unmet.*,
-                        ledger.blocked.*,
-                    )
-                    .as_str(),
+        std
+            .fmt
+            .format_into(
+                report,
+                "{},{},{},{},{},{},{},{},{}\n",
+                tick,
+                ledger.produced.*,
+                available,
+                transit,
+                ledger.delivered.*,
+                inventory,
+                ledger.consumed.*,
+                ledger.unmet.*,
+                ledger.blocked.*,
             );
         true
     }
@@ -245,7 +250,8 @@ pub fn main() -> i32 {
     }
     let city? = City.load(source.as_str()) else { return 4i32; }
     var ledger = Ledger { produced: 0usize, consumed: 0usize, unmet: 0usize, delivered: 0usize, blocked: 0usize }
-    var report = String.from_str("tick,produced,depot,transit,delivered,inventory,consumed,unmet,blocked\n");
+    var report = String.with_capacity(ticks.saturating_mul(64usize).saturating_add(72usize));
+    report.push_str("tick,produced,depot,transit,delivered,inventory,consumed,unmet,blocked\n");
     for t in 0usize..ticks {
         city.tick(t, rate, ledger.ref);
         return 5i32 while not city.snapshot(t + 1usize, ledger.ref, report.ref);

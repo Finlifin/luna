@@ -33,14 +33,20 @@ impl CsvMatches {
     }
 }
 
-pub unsafe fn find_csv_special(base: *u8, start: usize, len: usize, delim: u8, qch: u8) -> usize {
+pub unsafe fn find_csv_special(base: *u8, start: usize, len: usize, delim: u8, qch: u8) -> usize
+where
+    outcomes read(base) and system(),
+{
     find_csv_matches(base, start, len, delim, qch).first()
 }
 
 -- Scans `base[start..len]` for any of `{delim, quote, '\n' (10), '\r' (13)}`.
 -- Vector matches are exact. SWAR subtraction can borrow across byte
 -- boundaries, so cache only its first match. EOF is a single sentinel.
-unsafe fn find_csv_matches(base: *u8, start: usize, len: usize, delim: u8, qch: u8) -> CsvMatches {
+unsafe fn find_csv_matches(base: *u8, start: usize, len: usize, delim: u8, qch: u8) -> CsvMatches
+where
+    outcomes read(base) and system(),
+{
     var i = start;
 
     if i < len and len - i >= SIMD_BYTES {
@@ -52,7 +58,7 @@ unsafe fn find_csv_matches(base: *u8, start: usize, len: usize, delim: u8, qch: 
             let chunk = Simd<u8, SIMD_BYTES>.load_unaligned_addr(base.padding_add(i).addr());
             let bits = chunk.eq(v_d).bit_or(chunk.eq(v_q)).bit_or(chunk.eq(v_lf)).bit_or(chunk.eq(v_cr)).to_bitmask();
             if bits != 0u64 {
-                return CsvMatches { origin: i, bits: bits };
+                return CsvMatches { origin: i, bits: bits }
             }
             i = i.wrapping_add(SIMD_BYTES);
         }
@@ -63,7 +69,7 @@ unsafe fn find_csv_matches(base: *u8, start: usize, len: usize, delim: u8, qch: 
         let m = math.bit_or(math.bit_or(swar_eq_mask(w, delim), swar_eq_mask(w, qch)), math.bit_or(swar_eq_mask(w, 10u8), swar_eq_mask(w, 13u8)));
         if m != 0u64 {
             let pos = i.wrapping_add(m.trailing_zeros().as(usize).wrapping_shr(3u32));
-            return CsvMatches { origin: pos, bits: 1u64 };
+            return CsvMatches { origin: pos, bits: 1u64 }
         }
         i = i.wrapping_add(8usize);
     }
@@ -71,7 +77,7 @@ unsafe fn find_csv_matches(base: *u8, start: usize, len: usize, delim: u8, qch: 
     while i < len {
         let b = base.read_padding(i, u8);
         if b == delim or b == qch or b == 10u8 or b == 13u8 {
-            return CsvMatches { origin: i, bits: 1u64 };
+            return CsvMatches { origin: i, bits: 1u64 }
         }
         i = i.wrapping_add(1usize);
     }
@@ -79,7 +85,10 @@ unsafe fn find_csv_matches(base: *u8, start: usize, len: usize, delim: u8, qch: 
 }
 
 -- Scans `base[start..len]` for either `qch` or `'\n' (10)` inside quoted fields.
-pub unsafe fn find_quote_or_lf(base: *u8, start: usize, len: usize, qch: u8) -> usize {
+pub unsafe fn find_quote_or_lf(base: *u8, start: usize, len: usize, qch: u8) -> usize
+where
+    outcomes read(base) and system(),
+{
     var i = start;
 
     if i.wrapping_add(SIMD_BYTES) <= len {
@@ -115,7 +124,10 @@ pub unsafe fn find_quote_or_lf(base: *u8, start: usize, len: usize, qch: u8) -> 
 }
 
 -- Scans `base[start..len]` for `needle` using `std.simd.bytes.find_byte_raw`.
-pub unsafe fn find_byte_from(base: *u8, start: usize, len: usize, needle: u8) -> usize {
+pub unsafe fn find_byte_from(base: *u8, start: usize, len: usize, needle: u8) -> usize
+where
+    outcomes read(base) and system(),
+{
     if start >= len {
         return len;
     }

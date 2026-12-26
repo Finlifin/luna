@@ -2946,3 +2946,85 @@ test optional_json_string_uses_inline_niche_and_drops_cleanly {
     }
     std.panic.assert(fixed.live_allocations() == 0usize, .message = "live after whole drop");
 }
+
+struct LeadingOptionalThenRequired {
+    ^serialization.attrs.skip_if_null
+    pre_a: ?JsonString,
+    ^serialization.attrs.skip_if_null
+    pre_b: ?u64,
+    id: u64,
+    ^serialization.attrs.skip_if_null
+    tag: ?JsonString,
+    flag: bool,
+}
+
+derive Serialize<.json>.use(without_allocation) for LeadingOptionalThenRequired;
+derive Deserialize<.json>.use(from_json) for LeadingOptionalThenRequired;
+derive CursorDeserialize<.json, JsonRawReader>.use(from_json_cursor) for LeadingOptionalThenRequired;
+derive InPlaceDeserialize<.json, JsonRawReader>.use(from_json_in_place) for LeadingOptionalThenRequired;
+derive BatchDeserialize<.json, JsonRawReader>.use(from_json_batch) for LeadingOptionalThenRequired;
+
+test dynamic_skip_if_null_direct_cursor_and_empty_object {
+    let all_null = SparseOptionalStrings { empty: null, max_inline: null, spilled: null, explicit_null: null, omitted_a: null, omitted_b: null }
+    std.panic.assert(to_json_string(all_null.ref).unwrap().as_str() == "{}");
+
+    let only_last = from_json_str(SparseOptionalStrings, "{\"omitted_b\":\"tail\"}").unwrap();
+    std.panic.assert(to_json_string(only_last.ref).unwrap().as_str() == "{\"omitted_b\":\"tail\"}");
+
+    let r1 = from_json_str(LeadingOptionalThenRequired, "{\"id\":7,\"flag\":true}").unwrap();
+    std.panic.assert(to_json_string(r1.ref).unwrap().as_str() == "{\"id\":7,\"flag\":true}");
+
+    let r2 = from_json_str(LeadingOptionalThenRequired, "{\"pre_b\":99,\"id\":7,\"tag\":\"ok\",\"flag\":false}").unwrap();
+    std.panic.assert(to_json_string(r2.ref).unwrap().as_str() == "{\"pre_b\":99,\"id\":7,\"tag\":\"ok\",\"flag\":false}");
+
+    let r3 = from_json_str(LeadingOptionalThenRequired, "{\"pre_a\":\"hi\\n\",\"pre_b\":1,\"id\":2,\"tag\":\"inline_clean\",\"flag\":true}").unwrap();
+    std.panic.assert(to_json_string(r3.ref).unwrap().as_str() == "{\"pre_a\":\"hi\\n\",\"pre_b\":1,\"id\":2,\"tag\":\"inline_clean\",\"flag\":true}");
+}
+
+test long_chunked_escaped_string_and_wrapped_flat_dom_roundtrip {
+    var payload = String.new();
+    for i in 0usize..260usize {
+        payload.push_str("line_");
+        std.fmt.format_into(payload.ref, "{}", i);
+        payload.push_str(": \"quoted\" \\ backslash \t tab \r\n");
+        if i % 64usize == 0usize {
+            payload.push_str("\x{00}\x{0B}\x{1F}");
+        }
+    }
+    std.panic.assert(payload.len() > 8192usize);
+    let encoded = to_json_string(payload.ref).unwrap();
+    let decoded_str = from_json_str(String, encoded.as_str()).unwrap();
+    std.panic.assert(decoded_str.as_str() == payload.as_str());
+
+    var wrapped = String.from_str("{\"meta\":42,\"items\":[");
+    for i in 0usize..4usize {
+        if i > 0usize {
+            wrapped.push_str(",");
+        }
+        wrapped.push_str("{\"id\":");
+        std.fmt.format_into(wrapped.ref, "{}", i);
+        wrapped.push_str(",\"clean_long\":\"0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_clean_tail\",\"escaped\":");
+        wrapped.push_str(encoded.as_str());
+        wrapped.push_str("}");
+    }
+    wrapped.push_str("]}");
+
+    let bor = parse_json_borrowed(wrapped.as_str()).unwrap();
+    let own = parse_json(wrapped.as_str()).unwrap();
+    std.panic.assert(bor.root().get("meta").as_i64().unwrap() == 42i64);
+    std.panic.assert(own.root().get("meta").as_i64().unwrap() == 42i64);
+    std.panic.assert(bor.root().get("items").len().unwrap() == 4usize);
+    std.panic.assert(own.root().get("items").len().unwrap() == 4usize);
+    for i in 0usize..4usize {
+        let bi = bor.root().get("items").at(i);
+        let oi = own.root().get("items").at(i);
+        std.panic.assert(bi.get("id").as_i64().unwrap() == i.as(i64));
+        std.panic.assert(oi.get("id").as_i64().unwrap() == i.as(i64));
+        std
+            .panic
+            .assert(bi.get("clean_long").as_str().unwrap() == "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_clean_tail");
+        std.panic.assert(oi.get("clean_long").as_str().unwrap() == bi.get("clean_long").as_str().unwrap());
+        std.panic.assert(bi.get("escaped").as_str().unwrap() == payload.as_str());
+        std.panic.assert(oi.get("escaped").as_str().unwrap() == payload.as_str());
+    }
+}

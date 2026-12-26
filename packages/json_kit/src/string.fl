@@ -185,4 +185,17 @@ where
         let text = self.as_str();
         text.encode_json(out)
     }
+
+    ^inline_always
+    unsafe fn try_encode_raw_unchecked(*self, p: *u8) -> usize {
+        if self.inner.is_inline() and self.inner.has_tag() {
+            let len = self.inner.len();
+            let src = self.inner.as_ptr();
+            p.* = 34u8;
+            builtin.mem.copy_bytes_nonoverlapping(p.padding_add(1usize).addr(), src.addr(), CAPACITY + 1usize);
+            p.padding_add(len.wrapping_add(1usize)).* = 34u8;
+            return len.wrapping_add(2usize);
+        }
+        0usize
+    }
 }
