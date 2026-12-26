@@ -1,0 +1,183 @@
+use ds_39.{SkipEntry, SkipErr, SkipList}
+use gc_alg_distributed_vm.MapOp;
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use map_race.MapRace;
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+pure comptime fn reference() -> u64 {
+    var sum = 0u64;
+    for i in 7u64..27u64 {
+        sum += (i * 3u64 + 1u64) * (i - 6u64);
+    }
+    sum
+}
+
+pub const EXPECTED: u64 = reference();
+
+struct Fixture {}
+
+fn evaluate() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let m = SkipList<.A = A, .allocator = alloc>.try_new(1usize, 48usize)!;
+    for i in 0u64..32u64 {
+        let key = i * 13u64 % 32u64;
+        let offer = m.try_prepare(key, key * 3u64 + 1u64)!;
+        assert(m.insert(offer).unwrap() == null);
+    }
+    let canceled = m.try_prepare(7u64, 5u64)!;
+    canceled.cancel();
+    let out = Array<SkipEntry, 32>.from_repeat(SkipEntry.empty());
+    let n = m.range_scan(7u64, 27u64, out.as_slice()).unwrap();
+    assert(n == 20usize);
+    var value = 0u64;
+    for i in 0usize..n {
+        assert(out[i].key.* == i.as(u64) + 7u64);
+        value += out[i].value.* * (i.as(u64) + 1u64);
+    }
+    assert(m.verify_invariants());
+    value
+}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(evaluate<A, allocator>())
+    }
+}
+
+struct Step {
+    id: usize,
+    action: u64,
+    value: u64,
+}
+
+impl Draw for Step {
+    fn draw() -> #Random !TestErr Self {
+        Self { id: (Random()# % 128u64).as(usize), action: Random()# % 5u64, value: Random()# }
+    }
+}
+
+impl NaiveOracle<Step, ?u64> for SkipList {
+    fn initial() -> Self = SkipList.new(1usize, 160usize);
+
+    fn apply(*self, s: *Step) -> ?u64 {
+        let key = s.id.*.as(u64);
+        if s.action.* < 2u64 {
+            return self.insert(self.prepare(key, s.value.*)).unwrap();
+        }
+        if s.action.* == 2u64 {
+            return self.remove(key).unwrap();
+        }
+        if s.action.* == 3u64 {
+            let out = Array<SkipEntry, 16>.from_repeat(SkipEntry.empty());
+            let n = self.range_scan(key, key + 16u64, out.as_slice()).unwrap();
+            var signature = 0u64;
+            for i in 0usize..n {
+                signature = signature *% 257u64 +% out[i].key.* +% out[i].value.*;
+            }
+            return signature;
+        }
+        self.get(key).unwrap()
+    }
+
+    fn verify_invariants(*self) -> bool = self.verify_invariants();
+}
+
+struct Flat {
+    rows: Array<?u64, 128>,
+    len: usize,
+}
+
+impl NaiveOracle<Step, ?u64> for Flat {
+    fn initial() -> Self = Self { rows: Array<?u64, 128>.from_repeat(null), len: 0usize }
+
+    fn apply(*self, s: *Step) -> ?u64 {
+        if s.action.* == 3u64 {
+            var signature = 0u64;
+            for i in s.id.*..(s.id.* + 16usize) {
+                break while i >= 128usize;
+                let found? = self.rows[i].* else { continue; }
+                signature = signature *% 257u64 +% i.as(u64) +% found;
+            }
+            return signature;
+        }
+        let prior = self.rows[s.id.*].*;
+        if s.action.* < 2u64 {
+            self.rows[s.id.*].* = s.value.*;
+            if prior == null {
+                self.len.* += 1usize;
+            }
+        } else {
+            if s.action.* == 2u64 and prior != null {
+                self.rows[s.id.*].* = null;
+                self.len.* -= 1usize;
+            }
+        }
+        prior
+    }
+
+    fn verify_invariants(*self) -> bool {
+        var n = 0usize;
+        for i in 0usize..128usize {
+            if self.rows[i].* != null {
+                n += 1usize;
+            }
+        }
+        n == self.len.*
+    }
+}
+
+pub fn run() -> u64 {
+    let scratch = scratch_bytes(65536usize);
+    assert(check_allocators(Fixture, scratch.as_slice()).unwrap() > 0usize);
+    assert(check_oracle(SkipList, Flat, Step, ?u64, .seed = 39u64, .label = "DS-39", .steps = 2048usize).unwrap() matches null);
+    let ans: u64 = Fixture.run();
+    assert(ans == EXPECTED);
+    map_race.measure(SkipList);
+    ans
+}
+
+test skip_ranges {
+    assert(run() == EXPECTED);
+}
+
+test full_tower_pool {
+    let map = SkipList.new(1usize, 1usize);
+    assert(map.insert(map.prepare(7u64, 40u64)).unwrap() == null);
+    assert(map.insert(map.prepare(8u64, 41u64)) matches error SkipErr.Full);
+    assert(map.remove(7u64).unwrap().unwrap() == 40u64);
+    assert(map.insert(map.prepare(8u64, 41u64)).unwrap() == null);
+    assert(map.verify_invariants());
+}
+
+impl MapRace for SkipList {
+    fn empty() -> Self = SkipList.new(4usize, 2048usize);
+
+    fn execute(*self, operation: MapOp) -> ?u64 {
+        operation match {
+            .get(i) => {
+                let out = Array<SkipEntry, 8>.from_repeat(SkipEntry.empty());
+                let n = self.range_scan(0u64, 8u64, out.as_slice()).unwrap();
+                var result: ?u64 = null;
+                for j in 0usize..n {
+                    if j > 0usize {
+                        assert(out[j - 1usize].key.* < out[j].key.*);
+                    }
+                    if out[j].key.* == i.as(u64) {
+                        result = out[j].value.*;
+                    }
+                }
+                result
+            },
+            .put { key, value } => self.insert(self.prepare(key.as(u64), value)).unwrap(),
+            .remove(i) => self.remove(i.as(u64)).unwrap(),
+        }
+    }
+
+    fn valid(*self) -> bool = self.verify_invariants();
+}

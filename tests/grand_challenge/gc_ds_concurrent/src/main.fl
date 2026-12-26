@@ -1,4 +1,5 @@
 pub use ds_38.{Domain, EpochPin, HazardShield}
+pub use ds_39.{SkipEntry, SkipErr, SkipList, SkipOffer}
 pub use ds_43.{SplitErr, SplitMap, SplitUpdate}
 pub use ds_44.{LeftRight, Publication}
 use gc_harness.{Digest256, expected_digest, report_word}
@@ -6,6 +7,8 @@ use gc_harness.{Digest256, expected_digest, report_word}
 pub fn main() -> i32 {
     const EPOCH: Digest256 = expected_digest([ds_38.EXPECTED]);
     report_word("DS-38", EPOCH, ds_38.run());
+    const SKIP: Digest256 = expected_digest([ds_39.EXPECTED]);
+    report_word("DS-39", SKIP, ds_39.run());
     const SPLIT: Digest256 = expected_digest([ds_43.EXPECTED]);
     report_word("DS-43", SPLIT, ds_43.run());
     const LEFT_RIGHT: Digest256 = expected_digest([ds_44.EXPECTED]);

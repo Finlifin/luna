@@ -1,0 +1,541 @@
+pub use suite.{EXPECTED, run}
+use ds_38.Domain;
+use std.mem.Box;
+use std.prelude.*;
+use std.sync.{AtomicOrdering, AtomicU64, AtomicUsize, Send, Sync}
+
+const HEIGHT: usize = 12usize;
+
+pub enum SkipErr {
+    Busy,
+    Full,
+    ClockExhausted,
+}
+
+derive Clone, Copy, Eq, Debug for SkipErr;
+
+^attrs.layout.base_type(u64)
+^attrs.layout.width(64)
+^attrs.layout.discrete_tag
+enum Tagged {
+    word: 0..0xffff_ffff_ffff_ffff,
+}
+
+impl Clone for Tagged {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for Tagged {}
+
+impl Tagged {
+    fn load(slot: *AtomicUsize) -> Self = Self.word(slot.load(AtomicOrdering.seq_cst).as(u64));
+    fn marked(self) -> bool = self'bitvec[0] == 1;
+    fn address(self) -> usize = (self'bitvec and 0xffff_ffff_ffff_fffeu64'bitvec).as(usize);
+
+    fn encode(addr: usize) -> usize {
+        assert(addr % 2usize == 0usize);
+        (addr'bitvec or 1usize'bitvec).as(usize)
+    }
+}
+
+fn change(slot: *AtomicUsize, old: usize, fresh: usize) -> bool {
+    slot.compare_exchange(old, fresh, AtomicOrdering.seq_cst, AtomicOrdering.acquire) match {
+        _! => true,
+        error _ => false,
+    }
+}
+
+fn height(key: u64) -> usize {
+    let x = (key +% 0x9e37_79b9_7f4a_7c15u64) *% 0xbf58_476d_1ce4_e5b9u64;
+    let bits = x'bitvec.xor(x'bitvec.shr(29u32));
+    let extra = bits.trailing_zeros().as(usize);
+    if extra >= HEIGHT { HEIGHT } else { extra + 1usize }
+}
+
+struct Tower {
+    key: u64,
+    value: u64,
+    levels: usize,
+    refs: AtomicUsize,
+    next: Array<AtomicUsize, HEIGHT>,
+}
+
+derive Send, Sync for Tower;
+
+impl Tower {
+    fn new(key: u64, value: u64) -> Self {
+        Self {
+            key: key,
+            value: value,
+            levels: height(key),
+            refs: AtomicUsize.new(1usize),
+            next: Array<AtomicUsize, HEIGHT>.from_fn(|i| AtomicUsize.new(0usize)),
+        }
+    }
+
+    fn mark_upper(*self) {
+        var level = self.levels.*;
+        while level > 1usize {
+            level -= 1usize;
+            let _ = self.next[level].fetch_or(1usize, AtomicOrdering.seq_cst);
+        }
+    }
+}
+
+fn tower(address: usize) -> *Tower {
+    assert(address != 0usize and address % 2usize == 0usize);
+    unsafe { builtin.mem.raw_ptr(Tower, address) }
+}
+
+pub struct SkipEntry {
+    key: u64,
+    value: u64,
+    private witness: usize,
+}
+
+derive Clone, Copy for SkipEntry;
+
+impl SkipEntry {
+    pub fn empty() -> Self = Self { key: 0u64, value: 0u64, witness: 0usize }
+}
+
+struct Path {
+    pred: Array<usize, HEIGHT>,
+    succ: Array<usize, HEIGHT>,
+    next: usize,
+}
+
+impl Path {
+    fn new() -> Self = Self { pred: Array<usize, HEIGHT>.from_repeat(0usize), succ: Array<usize, HEIGHT>.from_repeat(0usize), next: 0usize }
+    fn matched(*self, key: u64) -> bool = self.succ[0usize].* != 0usize and tower(self.succ[0usize].*).key.* == key;
+}
+
+pub struct SkipOffer
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private item: Box<Tower, .A = A, .allocator = allocator>,
+}
+
+impl Linear for SkipOffer<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {}
+
+impl SkipOffer<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn cancel(self) {
+        let SkipOffer { item } = self;
+    }
+}
+
+pub struct SkipList
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private domain: Domain<.A = A, .allocator = allocator>,
+    private heads: Array<AtomicUsize, HEIGHT>,
+    private removals: AtomicU64,
+    private credits: AtomicUsize,
+    private capacity: usize,
+}
+
+-- All mutable fields are atomic. The last incoming level and the inserting
+-- thread each release a reference before EBR can accept a retired tower.
+unsafe impl Send for SkipList<.A = A, .allocator = alloc> where A :- Allocator + Send + Sync, quote alloc: lift *A {}
+
+unsafe impl Sync for SkipList<.A = A, .allocator = alloc> where A :- Allocator + Send + Sync, quote alloc: lift *A {}
+
+impl SkipList<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn try_new(threads: usize, capacity: usize) -> !AllocErr Self {
+        let epoch = Domain<.A = A, .allocator = alloc>.try_new(threads, capacity)!;
+        Self {
+            domain: epoch,
+            heads: Array<AtomicUsize, HEIGHT>.from_fn(|i| AtomicUsize.new(0usize)),
+            credits: AtomicUsize.new(capacity),
+            capacity: capacity,
+            removals: AtomicU64.new(0u64),
+        }
+    }
+
+    pub fn new(threads: usize, capacity: usize) -> !DecideAllocErr(alloc) Self {
+        deliver_alloc<alloc>(Self.try_new(threads, capacity))
+    }
+
+    fn reserve(*self) -> bool {
+        var swept = false;
+        while true {
+            let credit = self.credits.load(AtomicOrdering.acquire);
+            if credit == 0usize {
+                return false while swept;
+                for i in 0usize..2usize {
+                    let _ = self.domain.advance();
+                }
+                let _ = self.credits.fetch_add(self.domain.collect(), AtomicOrdering.release);
+                swept = true;
+            } else {
+                return true while change(self.credits, credit, credit - 1usize);
+            }
+        }
+        abort()
+    }
+
+    fn release(*self, t: *Tower) {
+        if t.refs.fetch_sub(1usize, AtomicOrdering.acq_rel) == 1usize {
+            -- SAFETY: no level references this node and publication has
+            -- finished. Each admitted node holds one retirement credit.
+            while not unsafe { self.domain.retire(t) } {}
+        }
+    }
+
+    fn edge(*self, addr: usize, level: usize) -> *AtomicUsize {
+        if addr == 0usize { self.heads[level] } else { tower(addr).next[level] }
+    }
+
+    -- Start at the highest level. A marked predecessor is stale. Splice
+    -- marked successors immediately and restart if another helper won.
+    fn descend(*self, key: u64, path: *Path) -> bool {
+        var p = 0usize;
+        var k = HEIGHT;
+        while k > 0usize {
+            k -= 1usize;
+            while true {
+                let edge = self.edge(p, k);
+                let link = Tagged.load(edge);
+                return false while link.marked();
+                let addr = link.address();
+                if addr == 0usize {
+                    path.pred[k].* = p;
+                    path.succ[k].* = 0usize;
+                    break;
+                }
+                let t = tower(addr);
+                let after = Tagged.load(t.next[k]);
+                if after.marked() {
+                    return false while not change(edge, addr, after.address());
+                    self.release(t);
+                    continue;
+                }
+                if t.key.* >= key {
+                    path.pred[k].* = p;
+                    path.succ[k].* = addr;
+                    if k == 0usize {
+                        path.next.* = after.address();
+                    }
+                    break;
+                }
+                p = addr;
+            }
+        }
+        true
+    }
+
+    fn find(*self, key: u64) -> Path {
+        let path = Path.new();
+        while not self.descend(key, path.ref) {}
+        path
+    }
+
+    fn notice(*self) {
+        while true {
+            let n = self.removals.load(AtomicOrdering.seq_cst);
+            return while n == 0xffff_ffff_ffff_ffffu64;
+            self.removals.compare_exchange(n, n + 1u64, AtomicOrdering.seq_cst, AtomicOrdering.acquire) match {
+                _! => return,
+                error _ => (),
+            }
+        }
+    }
+
+    fn replace(*self, path: *Path, addr: usize) -> bool {
+        let old = tower(path.succ[0usize].*);
+        old.mark_upper();
+        self.notice();
+        change(old.next[0usize], path.next.*, Tagged.encode(addr))
+    }
+
+    fn build_upper(*self, t: *Tower, addr: usize) {
+        for k in 1usize..t.levels.* {
+            while true {
+                let path = self.find(t.key.*);
+                return while path.succ[0usize].* != addr;
+                let next = Tagged.load(t.next[k]);
+                return while next.marked();
+                continue while not change(t.next[k], next.address(), path.succ[k].*);
+                let _ = t.refs.fetch_add(1usize, AtomicOrdering.acq_rel);
+                if change(self.edge(path.pred[k].*, k), path.succ[k].*, addr) {
+                    -- Marking can race a successful late upper-level link.
+                    if Tagged.load(t.next[k]).marked() {
+                        let _ = self.find(t.key.*);
+                        return;
+                    }
+                    break;
+                }
+                self.release(t);
+            }
+        }
+    }
+
+    fn insert_pinned(*self, t: *Tower) -> ?u64 {
+        let addr = unsafe { builtin.mem.ptr_addr(t) }
+        let key = t.key.*;
+        var prior: ?u64 = null;
+        while true {
+            let path = self.find(key);
+            let _ = t.refs.fetch_add(1usize, AtomicOrdering.acq_rel);
+            if path.matched(key) {
+                t.next[0usize].store(path.next, AtomicOrdering.relaxed);
+                if self.replace(path.ref, addr) {
+                    prior = tower(path.succ[0usize].*).value.*;
+                    let _ = self.find(key);
+                    break;
+                }
+            } else {
+                t.next[0usize].store(path.succ[0usize].*, AtomicOrdering.relaxed);
+                if change(self.edge(path.pred[0usize].*, 0usize), path.succ[0usize].*, addr) {
+                    break;
+                }
+            }
+            self.release(t);
+        }
+        self.build_upper(t, addr);
+        self.release(t);
+        prior
+    }
+
+    fn prepare_node(*self, key: u64, value: u64) -> !AllocErr Box<Tower, .A = A, .allocator = alloc> {
+        Box<Tower, .A = A, .allocator = alloc>.try_new(Tower.new(key, value))
+    }
+
+    pub fn try_prepare(*self, key: u64, value: u64) -> !AllocErr SkipOffer<.A = A, .allocator = alloc> {
+        let box = self.prepare_node(key, value)!;
+        SkipOffer<.A = A, .allocator = alloc> { item: box }
+    }
+
+    pub fn prepare(*self, key: u64, value: u64) -> !DecideAllocErr(alloc) SkipOffer<.A = A, .allocator = alloc> {
+        let box = deliver_alloc<alloc>(self.prepare_node(key, value))!;
+        SkipOffer<.A = A, .allocator = alloc> { item: box }
+    }
+
+    fn publish(*self, d: *Domain<.A = A, .allocator = alloc>, node: Box<Tower, .A = A, .allocator = alloc>) -> !SkipErr ?u64 {
+        return error SkipErr.Full while not self.reserve();
+        let pin = d.pin<d>();
+        if not pin.held() {
+            d.unpin<d>(pin);
+            let _ = self.credits.fetch_add(1usize, AtomicOrdering.release);
+            return error SkipErr.Busy;
+        }
+        let prior = self.insert_pinned(node.into_raw());
+        d.unpin<d>(pin);
+        prior
+    }
+
+    pub fn insert(*self, offer: SkipOffer<.A = A, .allocator = alloc>) -> !SkipErr ?u64 {
+        let SkipOffer { item } = offer;
+        self.publish(self.domain, item)
+    }
+
+    fn lookup(*self, key: u64, erase: bool) -> ?u64 {
+        while true {
+            let path = self.find(key);
+            return null while not path.matched(key);
+            let prior = tower(path.succ[0usize].*).value.*;
+            return prior while not erase;
+            if self.replace(path.ref, path.next) {
+                let _ = self.find(key);
+                return prior;
+            }
+        }
+        abort()
+    }
+
+    fn access(*self, d: *Domain<.A = A, .allocator = alloc>, key: u64, erase: bool) -> !SkipErr ?u64 {
+        let pin = d.pin<d>();
+        if not pin.held() {
+            d.unpin<d>(pin);
+            return error SkipErr.Busy;
+        }
+        let result = self.lookup(key, erase);
+        d.unpin<d>(pin);
+        result
+    }
+
+    pub fn get(*self, key: u64) -> !SkipErr ?u64 = self.access(self.domain, key, false);
+    pub fn remove(*self, key: u64) -> !SkipErr ?u64 = self.access(self.domain, key, true);
+
+    -- Validate every bottom-level edge against its first observation.
+    -- A transient insertion restoring edge equality would need a deletion
+    -- attempt after the first pass began. Its notice invalidates the pass.
+    fn scan(*self, lo: u64, hi: u64, out: Slice<SkipEntry>) -> !SkipErr usize {
+        return 0usize while lo >= hi or out.len() == 0usize;
+        while true {
+            let stamp = self.removals.load(AtomicOrdering.seq_cst);
+            return error SkipErr.ClockExhausted while stamp == 0xffff_ffff_ffff_ffffu64;
+            let path = self.find(lo);
+            var addr = path.succ[0usize].*;
+            var n = 0usize;
+            var clean = true;
+            while n < out.len() and addr != 0usize {
+                let t = tower(addr);
+                break while t.key.* >= hi;
+                let next = Tagged.load(t.next[0usize]);
+                if next.marked() {
+                    let _ = self.find(t.key.*);
+                    clean = false;
+                    break;
+                }
+                out[n].* = SkipEntry { key: t.key.*, value: t.value.*, witness: addr }
+                n += 1usize;
+                addr = next.address();
+            }
+            continue while not clean;
+            var edge = self.edge(path.pred[0usize].*, 0usize);
+            for i in 0usize..n {
+                let witness = edge.load(AtomicOrdering.seq_cst);
+                if witness != out[i].witness.* or witness == 0usize or witness % 2usize != 0usize {
+                    clean = false;
+                    break;
+                }
+                edge = tower(witness).next[0usize];
+            }
+            continue while not clean or edge.load(AtomicOrdering.seq_cst) != addr;
+            continue while self.removals.load(AtomicOrdering.seq_cst) != stamp;
+            for i in 0usize..n {
+                out[i].witness.* = 0usize;
+            }
+            return n;
+        }
+        abort()
+    }
+
+    fn snapshot(*self, d: *Domain<.A = A, .allocator = alloc>, lo: u64, hi: u64, out: Slice<SkipEntry>) -> !SkipErr usize {
+        let pin = d.pin<d>();
+        if not pin.held() {
+            d.unpin<d>(pin);
+            return error SkipErr.Busy;
+        }
+        let result = self.scan(lo, hi, out);
+        d.unpin<d>(pin);
+        result
+    }
+
+    pub fn range_scan(*self, lo: u64, hi: u64, out: Slice<SkipEntry>) -> !SkipErr usize {
+        self.snapshot(self.domain, lo, hi, out)
+    }
+
+    fn ordered(*self) -> bool {
+        var base = self.heads[0usize].load(AtomicOrdering.acquire);
+        var n = 0usize;
+        while base != 0usize {
+            let t = tower(base);
+            return false while t.levels.* != height(t.key.*) or t.refs.load(AtomicOrdering.acquire) != t.levels.*;
+            let next = Tagged.load(t.next[0usize]);
+            return false while next.marked();
+            base = next.address();
+            n += 1usize;
+            return false while n > self.capacity.* or (base != 0usize and tower(base).key.* <= t.key.*);
+        }
+        for k in 1usize..HEIGHT {
+            var lower = self.heads[k - 1usize].load(AtomicOrdering.acquire);
+            var upper = self.heads[k].load(AtomicOrdering.acquire);
+            while lower != 0usize {
+                let t = tower(lower);
+                if t.levels.* > k {
+                    return false while upper != lower;
+                    let next = Tagged.load(t.next[k]);
+                    return false while next.marked();
+                    upper = next.address();
+                }
+                lower = Tagged.load(t.next[k - 1usize]).address();
+            }
+            return false while upper != 0usize;
+        }
+        true
+    }
+
+    fn verify_pinned(*self, d: *Domain<.A = A, .allocator = alloc>) -> bool {
+        let pin = d.pin<d>();
+        let ok = pin.held() and self.ordered() and d.verify_invariants();
+        d.unpin<d>(pin);
+        ok
+    }
+
+    pub fn verify_invariants(*self) -> bool = self.verify_pinned(self.domain);
+}
+
+impl Drop for SkipList<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn drop(*self) {
+        -- SAFETY: exclusive access. The last level owning each live node
+        -- releases it. Detached towers are owned exclusively by the domain.
+        for k in 0usize..HEIGHT {
+            var addr = self.heads[k].load(AtomicOrdering.relaxed);
+            while addr != 0usize {
+                let t = tower(addr);
+                addr = Tagged.load(t.next[k]).address();
+                if t.refs.fetch_sub(1usize, AtomicOrdering.relaxed) == 1usize {
+                    let item = unsafe { Box<Tower, .A = A, .allocator = alloc>.from_raw(t) }
+                }
+            }
+        }
+    }
+}
+
+test dense_marked_links {
+    assert(Type.size_of(?Tagged) == Type.size_of(Tagged) and Type.size_of(Tagged) == 8usize);
+    assert(Type.align_of(Tower) >= 2usize);
+    let link = AtomicUsize.new(Tagged.encode(16usize));
+    assert(Tagged.load(link.ref).marked() and Tagged.load(link.ref).address() == 16usize);
+}
+
+test ordered_ranges {
+    let h = SkipList.new(1usize, 200usize);
+    for i in 0u64..128u64 {
+        let key = i * 37u64 % 128u64;
+        assert(h.insert(h.prepare(key, key * 2u64)).unwrap() == null);
+        assert(h.verify_invariants());
+    }
+    let entries = Vec<SkipEntry>.new();
+    for i in 0usize..32usize {
+        entries.push(SkipEntry.empty());
+    }
+    assert(h.range_scan(16u64, 90u64, entries.as_slice()).unwrap() == 32usize);
+    for i in 0usize..32usize {
+        assert(entries[i].key.* == i.as(u64) + 16u64);
+    }
+    for i in 0u64..128u64 {
+        assert(h.remove(i).unwrap().unwrap() == i * 2u64);
+        assert(h.verify_invariants());
+    }
+}
+
+test stalled_marker {
+    let h = SkipList.new(2usize, 32usize);
+    var chosen = 0u64;
+    var best = 0usize;
+    for key in 0u64..24u64 {
+        assert(h.insert(h.prepare(key, key)).unwrap() == null);
+        if height(key) > best {
+            chosen = key;
+            best = height(key);
+        }
+    }
+    assert(best > 1usize);
+    let d = h.domain.ref;
+    let pin = d.pin<d>();
+    assert(pin.held());
+    let path = h.find(chosen);
+    let old = tower(path.succ[0usize].*);
+    assert(h.replace(path.ref, path.next));
+    for k in 0usize..best {
+        assert(Tagged.load(old.next[k]).marked());
+    }
+
+    -- Another operation must unlink all levels while this pin is stopped.
+    assert(h.get(chosen).unwrap() == null);
+    assert(old.refs.load(AtomicOrdering.acquire) == 0usize);
+    d.unpin<d>(pin);
+    assert(h.verify_invariants());
+    h.removals.store(0xffff_ffff_ffff_ffffu64, AtomicOrdering.seq_cst);
+    let dst = Array<SkipEntry, 2>.from_repeat(SkipEntry.empty());
+    assert(h.range_scan(0u64, 24u64, dst.as_slice()) matches error SkipErr.ClockExhausted);
+}
