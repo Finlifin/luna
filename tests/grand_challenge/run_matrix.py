@@ -20,10 +20,10 @@ import tomllib
 
 if __package__:
     from .artifact import inspect_elf, inspect_macho
-    from .feature_scan import scan, suite_calls
+    from .feature_scan import scan, suite_calls, uses_simd
 else:
     from artifact import inspect_elf, inspect_macho
-    from feature_scan import scan, suite_calls
+    from feature_scan import scan, suite_calls, uses_simd
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parents[1]
@@ -113,12 +113,27 @@ def check_tests(stage0, package, cache):
     return summary
 
 
-def check_features(stage0, case):
+def pipeline_blocker(stage0, cache):
+    probe = ROOT / "issues/gc-wavelet-pipeline/repro.fl"
+    stdout, stderr = invoke(stage0, "check", probe, "--sysroot", "library", "--cache-dir", cache,
+                            expected_exit=1)
+    log = stderr + stdout.decode(errors="replace")
+    if (re.findall(r"^\[(E[0-9]+)\]", log, re.MULTILINE) != ["E2001"]
+            or "unknown reserved attribute key `__flurry_pipeline_profile`" not in log
+            or f"{probe}:1:2" not in log):
+        raise ValueError(f"cannot reproduce F13 pipeline blocker: {log[:1000]}")
+    return "E2001 __flurry_pipeline_profile"
+
+
+def check_features(stage0, case, deferred=None):
     files = sorted(case.source.rglob("*.fl"))
     dumps = [invoke(stage0, "dump", f, "--emit", "ast", "--sysroot", "library")[0].decode()
              for f in files]
     missing = case.features - scan(dumps)
     calls = {"check_allocators", "check_oracle"} - suite_calls(dumps)
+    if deferred is not None and missing == {"F13"} and not calls and uses_simd(dumps):
+        deferred[case.key] = ["F13"]
+        return sorted(case.features - missing)
     if missing or calls:
         raise ValueError(f"missing AST evidence {sorted(missing | calls)}")
     return sorted(case.features)
@@ -247,6 +262,9 @@ def main():
     parser.add_argument("--scope", choices=("stage0", "stage0-cross", "host", "full"), default="full")
     parser.add_argument("--available", action="store_true",
                         help="Explicit partial run, require every implemented case in selected packages")
+    parser.add_argument("--defer-f13", action="store_true",
+                        help="Stage-0 partial run: report absent pipeline attributes separately "
+                             "only after reproducing E2001 and checking Simd use")
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--package", choices=sorted({c.package for c in cases.values()}), action="append")
     selection.add_argument("--case", choices=sorted(cases), action="append", metavar="ID",
@@ -257,6 +275,8 @@ def main():
     parser.add_argument("--test-cache", type=Path, help="Reuse a Stage-0 native test cache between runs")
     parser.add_argument("--out", type=Path, help="New directory for binaries, metrics and diagnostics")
     args = parser.parse_args()
+    if args.defer_f13 and args.scope != "stage0":
+        parser.error("--defer-f13 requires --scope stage0")
     if args.case and args.available:
         parser.error("explicit --case IDs must exist, omit --available")
     if args.scope in ("host", "full") and not args.stage1:
@@ -297,6 +317,12 @@ def main():
         failures.append(f"{len(missing)} unimplemented challenges: {', '.join(missing)}")
     packages = sorted({c.package for c in selected if c.key not in missing})
     cache = args.test_cache.resolve() if args.test_cache else work / "stage0-cache"
+    deferred, blocker = {}, None
+    if args.defer_f13 and any("F13" in c.features and c.key not in missing for c in selected):
+        try:
+            blocker = pipeline_blocker(stage0, cache)
+        except (OSError, ValueError) as exc:
+            failures.append(str(exc))
     try:
         tests["gc_harness"] = check_tests(stage0, "gc_harness", cache)
     except (OSError, ValueError) as exc:
@@ -308,7 +334,10 @@ def main():
         members = [c for c in selected if c.package == package and c.key not in missing]
         for case in members:
             try:
-                features[case.key] = check_features(stage0, case)
+                features[case.key] = check_features(stage0, case, deferred if blocker else None)
+            except (OSError, ValueError) as exc:
+                failures.append(f"{case.key}: {exc}")
+            try:
                 if "F02" in case.features:
                     rejections[case.key] = check_owner_rejection(stage0, case, cache)
                 if case.reject_escape:
@@ -345,7 +374,8 @@ def main():
                 print(tasks[task], report["execution"], artifact["text_bytes"], "text bytes", flush=True)
             except (OSError, ValueError) as exc:
                 failures.append(f"{tasks[task]}: {exc}")
-    summary = {"compilers": compilers, "scope": args.scope, "partial": args.available or bool(args.case),
+    summary = {"compilers": compilers, "scope": args.scope, "partial": args.available or bool(args.case) or bool(deferred),
+               "deferred_features": deferred, "pipeline_blocker": blocker,
                "unimplemented": missing,
                "tests": tests, "features": features, "owner_rejections": rejections,
                "linear_rejections": linear, "escape_rejections": escapes,
@@ -353,6 +383,8 @@ def main():
                "reports": sorted(reports, key=lambda r: (r["package"], r["isa"], r["backend"])),
                "failures": sorted(failures)}
     (work / "matrix.json").write_text(json.dumps(summary, indent=2) + "\n")
+    if deferred:
+        print(f"Partial run: {blocker}, deferred F13 for {sorted(deferred)}", flush=True)
     for failure in failures:
         print(failure, file=sys.stderr)
     return int(bool(failures))

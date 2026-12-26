@@ -326,3 +326,9 @@ def suite_calls(dumps: list[str]) -> set[str]:
     return {call.children[0].name()
             for dump in dumps for node in _parse(dump).walk() if node.kind == "Function"
             for call in node.children[-1].walk() if call.kind == "Application" and call.children}
+
+
+def uses_simd(dumps: list[str]) -> bool:
+    """Require an actual type application even when pipeline attributes are blocked."""
+    return any(node.kind == _NF and node.children and node.children[0].name() == "Simd"
+               for dump in dumps for node in _parse(dump).walk())

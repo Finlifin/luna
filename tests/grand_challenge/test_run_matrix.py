@@ -104,6 +104,43 @@ class MatrixTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     matrix.check_linear_rejection("s0", case, "cache")
 
+    def test_pipeline_probe_requires_the_specific_error(self):
+        probe = matrix.ROOT / "issues/gc-wavelet-pipeline/repro.fl"
+        diagnostic = f"[E2001] Error: unknown reserved attribute key `__flurry_pipeline_profile`\n{probe}:1:2"
+        with patch.object(matrix, "invoke", return_value=(b"", diagnostic)) as run:
+            self.assertIn("E2001", matrix.pipeline_blocker("s0", "cache"))
+            self.assertEqual(run.call_args.kwargs["expected_exit"], 1)
+            for bad in (diagnostic + "\n[E2237] wrong", diagnostic.replace("profile", "other"),
+                        diagnostic.replace(":1:2", ":2:2"), ""):
+                run.return_value = (b"", bad)
+                with self.assertRaises(ValueError):
+                    matrix.pipeline_blocker("s0", "cache")
+
+    def test_partial_scan_preserves_other_requirements(self):
+        case = matrix.catalog()["DS-23"]
+        simd = b"(FileScope (NormalFormHeadApplication (Id Simd) (Id u32)))"
+        with (patch.object(matrix, "invoke", return_value=(simd, "")) as run,
+              patch.object(matrix, "scan", return_value=case.features - {"F13"}) as scan,
+              patch.object(matrix, "suite_calls", return_value={"check_allocators", "check_oracle"}) as calls):
+            with self.assertRaises(ValueError):
+                matrix.check_features("s0", case)
+            held = {}
+            self.assertEqual(matrix.check_features("s0", case, held), sorted(case.features - {"F13"}))
+            self.assertEqual(held, {"DS-23": ["F13"]})
+            scan.return_value = case.features
+            self.assertEqual(matrix.check_features("s0", case, {}), sorted(case.features))
+            scan.return_value = {"F04"}
+            with self.assertRaises(ValueError):
+                matrix.check_features("s0", case, {})
+            scan.return_value = case.features - {"F13"}
+            run.return_value = (b"(FileScope (UseStatement (Id Simd)))", "")
+            with self.assertRaises(ValueError):
+                matrix.check_features("s0", case, {})
+            run.return_value = (simd, "")
+            calls.return_value = {"check_oracle"}
+            with self.assertRaises(ValueError):
+                matrix.check_features("s0", case, {})
+
     def test_one_target_can_fill_all_slots_across_packages(self):
         barrier = Barrier(4, timeout=5)
         cases = matrix.catalog()
