@@ -1932,3 +1932,4 @@ DR-0004 请在上述提交后一并合入 `codex/reviewed-semantics` 的 `b03474
 - [ALG-016 符号位宽](gc-myers-symbolic-width/README.md) 记录了局部 BitVec<W> 与具象宽度的 E2202 对照。
 - [ALG-016 编译期宽度交付](gc-myers-clause-value/README.md) 记录了同一显式实参 31 在方法子句中变成 0 的原生复现。
 - [Stage-1 空入口编译失败](gc-stage1-sysroot/README.md) 记录了内置包签名错误和三后端双架构受阻范围。
+- [DS-23 局部优化档位](gc-wavelet-pipeline/README.md) 记录了公开 profile 属性在 Stage-0 的 E2001 和未通过的 F13 验收。

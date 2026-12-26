@@ -1,0 +1,10 @@
+use ds_23;
+use gc_harness.{Digest256, TraceDigest, expected_digest, report}
+
+pub fn main() -> i32 {
+    const MEDIANS: Digest256 = expected_digest([ds_23.EXPECTED]);
+    let trace = TraceDigest.new();
+    trace.record(ds_23.run());
+    report("DS-23", MEDIANS, trace.finish());
+    0i32
+}

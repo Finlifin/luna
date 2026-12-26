@@ -1,0 +1,361 @@
+use partition.scatter;
+use std.prelude.*;
+
+pub use suite.{EXPECTED, run}
+
+pure fn groups(n: usize, width: usize) -> usize
+where
+    requires width > 0usize,
+{
+    if n % width == 0usize { n / width } else { n / width + 1usize }
+}
+
+pure fn height(sigma: usize) -> usize {
+    return 0usize while sigma <= 1usize;
+    32usize - (sigma - 1usize).as(u32).leading_zeros().as(usize)
+}
+
+fn lower_bound(keys: Slice<u32>, value: u64) -> usize {
+    var lo = 0usize;
+    var hi = keys.len();
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2usize;
+        if keys[mid].*.as(u64) < value {
+            lo = mid + 1usize;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+-- A borrowed plane only exposes copies of words and individual bits.
+pub struct Plane {
+    private words: Slice<BitVec<64>>,
+    private size: usize,
+}
+
+derive Clone, Copy for Plane;
+
+impl Plane {
+    pub fn len(*self) -> usize = self.size.*;
+    pub fn word(*self, index: usize) -> ?BitVec<64> = self.words.get(index);
+
+    pub fn bit(*self, i: usize) -> ?bool {
+        return null while i >= self.len();
+        let word = self.words[i / 64usize].*;
+        word[i % 64usize] == 1
+    }
+}
+
+-- Each level stores n bits, a u16 prefix per word and an absolute
+-- prefix per eight words. The dictionary maps dense codes to u32 keys.
+pub struct WaveletMatrix
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private size: usize,
+    private alphabet: Vec<u32, .A = A, .allocator = allocator>,
+    private zeros: Vec<usize, .A = A, .allocator = allocator>,
+    private words: Vec<BitVec<64>, .A = A, .allocator = allocator>,
+    private supers: Vec<usize, .A = A, .allocator = allocator>,
+    private blocks: Vec<u16, .A = A, .allocator = allocator>,
+}
+
+impl WaveletMatrix<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub spec fn length(*self) -> usize = self.size.*;
+
+    pub fn len(*self) -> result: usize
+    where
+        outcomes read(self),
+        ensures result == self.length(),
+    {
+        self.size.*
+    }
+
+    pub fn levels(*self) -> usize
+    where
+        outcomes read(self),
+    {
+        self.zeros.len()
+    }
+
+    fn stride(*self) -> usize
+    where
+        outcomes read(self),
+    {
+        groups(self.len(), 64usize)
+    }
+
+    fn pages(*self) -> usize = groups(self.len(), 512usize);
+
+    pub spec fn plane_view(*self, level: usize) -> MemoryView {
+        let n = self.length();
+        let width = if n % 64usize == 0usize { n / 64usize } else { n / 64usize + 1usize }
+        if level < self.zeros.length() { self.words.sub_view(level * width, (level + 1usize) * width) } else { self.words.sub_view(0usize, 0usize) }
+    }
+
+    pub fn plane(*self, level: usize) -> &self.plane_view(level) ?Plane
+    where
+        outcomes read(self) and system(),
+    {
+        return null while level >= self.levels();
+        let start = level * self.stride();
+        let all = self.words.as_slice();
+        let part = all.slice(start, start + self.stride());
+        let words = part.unwrap();
+        Plane { words: words, size: self.len() }
+    }
+
+    pub fn build(input: Slice<u32>) -> !DecideAllocErr(alloc) Self {
+        deliver_alloc<alloc>(Self.try_build(input))
+    }
+
+    pub fn try_build(input: Slice<u32>) -> !AllocErr Self {
+        let n = input.len();
+        let current = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        current.try_extend_from_slice(input)!;
+        current.as_slice().sort_unstable();
+        let alphabet = Vec<u32, .A = A, .allocator = alloc>.new();
+        for i in 0usize..n {
+            if i == 0usize or current[i].* != current[i - 1usize].* {
+                alphabet.try_push(current[i].*)!;
+            }
+        }
+        let depth = height(alphabet.len());
+        let width = groups(n, 64usize);
+        let count = width.checked_mul(depth).ok_or(AllocErr.InvalidLayout)!;
+        let pages = groups(n, 512usize).checked_mul(depth).ok_or(AllocErr.InvalidLayout)!;
+        let index = Self {
+            size: n,
+            alphabet: alphabet,
+            zeros: Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(depth)!,
+            words: Vec<BitVec<64>, .A = A, .allocator = alloc>.try_with_capacity(count)!,
+            supers: Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(pages)!,
+            blocks: Vec<u16, .A = A, .allocator = alloc>.try_with_capacity(count)!,
+        }
+        return index while depth == 0usize;
+        let next = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        for i in 0usize..n {
+            current[i].* = lower_bound(index.alphabet.as_slice(), input[i].*.as(u64)).as(u32);
+            next.try_push(0u32)!;
+        }
+        for level in 0usize..depth {
+            let shift = depth - level - 1usize;
+            let even = level % 2usize == 0usize;
+            let src = if even { current.as_slice() } else { next.as_slice() }
+            let dst = if even { next.as_slice() } else { current.as_slice() }
+            var zeros = 0usize;
+            for i in 0usize..n {
+                if src[i].*'bitvec[shift] == 0 {
+                    zeros += 1usize;
+                }
+            }
+            index.zeros.try_push(zeros)!;
+            let start = index.words.len();
+            for j in 0usize..width {
+                index.words.try_push(BitVec<64>.zero())!;
+            }
+            let all = index.words.as_slice();
+            let part = all.slice(start, start + width);
+            let words = part.unwrap();
+            scatter(src, dst, words, shift, zeros);
+            var total = 0usize;
+            var base = 0usize;
+            for j in 0usize..width {
+                if j % 8usize == 0usize {
+                    base = total;
+                    index.supers.try_push(total)!;
+                }
+                index.blocks.try_push((total - base).as(u16))!;
+                total += words[j].*.count_ones().as(usize);
+            }
+        }
+        index
+    }
+
+    fn ones(*self, level: usize, pos: usize) -> usize {
+        return self.len() - self.zeros[level].* while pos == self.len();
+        let slot = level * self.stride() + pos / 64usize;
+        let base = self.supers[level * self.pages() + pos / 512usize].*;
+        let partial = self.words[slot].* and BitVec<64>.low_mask(pos % 64usize);
+        base + self.blocks[slot].*.as(usize) + partial.count_ones().as(usize)
+    }
+
+    fn descend(*self, code: u32, pos: usize) -> usize {
+        var end = pos;
+        for level in 0usize..self.levels() {
+            let hits = self.ones(level, end);
+            if code'bitvec[self.levels() - level - 1usize] == 0 {
+                end -= hits;
+            } else {
+                end = self.zeros[level].* + hits;
+            }
+        }
+        end
+    }
+
+    -- Count occurrences of value in [0, pos).
+    pub fn rank(*self, value: u32, pos: usize) -> ?usize {
+        return null while pos > self.len();
+        let id = lower_bound(self.alphabet.as_slice(), value.as(u64));
+        return 0usize while id == self.alphabet.len() or self.alphabet[id].* != value;
+        let code = id.as(u32);
+        self.descend(code, pos) - self.descend(code, 0usize)
+    }
+
+    fn prefix(*self, level: usize, page: usize, one: bool) -> usize {
+        let count = self.supers[level * self.pages() + page].*;
+        if one { count } else { page * 512usize - count }
+    }
+
+    -- Locate the last superblock whose prefix does not exceed k,
+    -- then inspect at most eight words. Mask padding on zero selects.
+    fn locate(*self, level: usize, k: usize, one: bool) -> usize {
+        var lo = 0usize;
+        var hi = self.pages();
+        while hi - lo > 1usize {
+            let mid = lo + (hi - lo) / 2usize;
+            if self.prefix(level, mid, one) <= k {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        var remaining = k - self.prefix(level, lo, one);
+        for j in (lo * 8usize)..(hi * 8usize).min(self.stride()) {
+            let word = self.words[level * self.stride() + j].*;
+            let valid = (self.len() - j * 64usize).min(64usize);
+            var bits = if one { word } else { (not word) and BitVec<64>.low_mask(valid) }
+            let count = bits.count_ones().as(usize);
+            if remaining < count {
+                for t in 0usize..remaining {
+                    bits = bits and (bits.to_uint() - 1u64)'bitvec;
+                }
+                return j * 64usize + bits.trailing_zeros().as(usize);
+            }
+            remaining -= count;
+        }
+        unreachable()
+    }
+
+    -- Invert stable partition from the zero-based k-th occurrence.
+    pub fn select(*self, value: u32, k: usize) -> ?usize {
+        let id = lower_bound(self.alphabet.as_slice(), value.as(u64));
+        return null while id == self.alphabet.len() or self.alphabet[id].* != value;
+        let code = id.as(u32);
+        let begin = self.descend(code, 0usize);
+        return null while k >= self.descend(code, self.len()) - begin;
+        var pos = begin + k;
+        for shift in 0usize..self.levels() {
+            let level = self.levels() - shift - 1usize;
+            let one = code'bitvec[shift] == 1;
+            let offset = if one { self.zeros[level].* } else { 0usize }
+            pos = self.locate(level, pos - offset, one);
+        }
+        pos
+    }
+
+    -- All intervals are half open. k is zero based in the sorted subarray.
+    pub fn quantile(*self, lo: usize, hi: usize, k: usize) -> ?u32 {
+        return null while lo > hi or hi > self.len() or k >= hi - lo;
+        var code: BitVec<32> = 0;
+        var a = lo;
+        var b = hi;
+        var order = k;
+        for level in 0usize..self.levels() {
+            let first = self.ones(level, a);
+            let last = self.ones(level, b);
+            let below = b - a - (last - first);
+            if order < below {
+                a -= first;
+                b -= last;
+            } else {
+                code[self.levels() - level - 1usize] = 1;
+                order -= below;
+                a = self.zeros[level].* + first;
+                b = self.zeros[level].* + last;
+            }
+        }
+        self.alphabet.get(code.to_uint().as(usize))
+    }
+
+    fn count_below(*self, lo: usize, hi: usize, upper: u64) -> usize {
+        let bound = lower_bound(self.alphabet.as_slice(), upper);
+        return hi - lo while bound == self.alphabet.len();
+        let code = bound.as(u32);
+        var a = lo;
+        var b = hi;
+        var sum = 0usize;
+        for level in 0usize..self.levels() {
+            let first = self.ones(level, a);
+            let last = self.ones(level, b);
+            if code'bitvec[self.levels() - level - 1usize] == 0 {
+                a -= first;
+                b -= last;
+            } else {
+                sum += b - a - (last - first);
+                a = self.zeros[level].* + first;
+                b = self.zeros[level].* + last;
+            }
+        }
+        sum
+    }
+
+    -- Count points (i, input[i]) inside [lo, hi) x [low, high).
+    -- Widened bounds allow the exclusive endpoint u32.MAX + 1.
+    pub fn count(*self, lo: usize, hi: usize, low: u64, high: u64) -> ?usize {
+        return null while lo > hi or hi > self.len() or low > high;
+        self.count_below(lo, hi, high) - self.count_below(lo, hi, low)
+    }
+
+    -- Nearest strictly smaller or larger key in the selected interval.
+    pub fn predecessor(*self, lo: usize, hi: usize, value: u32) -> ?u32 {
+        return null while lo > hi or hi > self.len();
+        let before = self.count_below(lo, hi, value.as(u64));
+        return null while before == 0usize;
+        self.quantile(lo, hi, before - 1usize)
+    }
+
+    pub fn successor(*self, lo: usize, hi: usize, value: u32) -> ?u32 {
+        return null while lo > hi or hi > self.len();
+        self.quantile(lo, hi, self.count_below(lo, hi, value.as(u64) + 1u64))
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        let sigma = self.alphabet.len();
+        return false while sigma > self.len() or self.len() == 0usize != (sigma == 0usize);
+        return false while self.levels() != height(sigma);
+        return false while self.words.len() != self.levels() * self.stride();
+        return false while self.blocks.len() != self.words.len();
+        return false while self.supers.len() != self.levels() * self.pages();
+        for level in 0usize..self.levels() {
+            var sum = 0usize;
+            var base = 0usize;
+            for j in 0usize..self.stride() {
+                let slot = level * self.stride() + j;
+                if j % 8usize == 0usize {
+                    base = sum;
+                    return false while self.supers[level * self.pages() + j / 8usize].* != base;
+                }
+                return false while self.blocks[slot].*.as(usize) != sum - base;
+                let word = self.words[slot].*;
+                let valid = (self.len() - j * 64usize).min(64usize);
+                return false while (word and (not BitVec<64>.low_mask(valid))) != 0;
+                sum += word.count_ones().as(usize);
+            }
+            return false while self.zeros[level].* != self.len() - sum;
+        }
+        var used = 0usize;
+        for i in 0usize..sigma {
+            let key = self.alphabet[i].*;
+            return false while i > 0usize and key <= self.alphabet[i - 1usize].*;
+            let count = self.rank(key, self.len()).unwrap();
+            return false while count == 0usize;
+            used += count;
+        }
+        used == self.len()
+    }
+}

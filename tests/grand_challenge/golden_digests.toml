@@ -1,7 +1,8 @@
-# BLAKE3 over independently calculated LE64 seed results. See gc_alg_strings/README.md.
+# BLAKE3 over independently calculated LE64 seed results. See individual package READMEs.
 ALG-011 = "8b00adc87d042cc938d73fc14da86e627d1d47a6236ec3e49006b1299a9dc7d8"
 ALG-012 = "bfff66ffad068d235794d0f3cdef7126f39ca44d84bfb808dcf505783973c68f"
 ALG-013 = "ea7860653a8202d7b7ba30f371d7e9b75bec77dfd3a1494c1e5354993f648799"
 ALG-014 = "f4fb595f93bd953be0cfa8563ca16c85f5d002532155b83f9dcc57dd885df215"
 ALG-016 = "bf24db328c2604e0389ea6d6566cc7e0d15bc64fc11d67660e76429e4a53b059"
 ALG-017 = "3004919c6df008f468fa739a150e7deb9156955a265924ea38dd48b2a3389d8c"
+DS-23 = "779a9fb070ba23f23ceed9c3df499b390919e33e165013a4a5ca82a14fd42ac3"
