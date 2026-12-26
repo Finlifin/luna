@@ -248,6 +248,7 @@ fn try_emit_phys_move(
     src: PhysLoc,
     dst: PhysLoc,
     reg_class: RegClass,
+    .use_vex: bool = true,
 ) -> ![AllocErr, X86CodegenErr] void
 where
     FA: Type,
@@ -295,7 +296,11 @@ where
             }
             if preg_to_ymm(sp) is sy? and preg_to_ymm(dp) is dy? do {
                 if reg_class == .vec128 {
-                    code.try_vmovdqu_xx(dy.as_xmm(), sy.as_xmm())!;
+                    if use_vex {
+                        code.try_vmovdqu_xx(dy.as_xmm(), sy.as_xmm())!;
+                    } else {
+                        code.try_movdqu_xx(dy.as_xmm(), sy.as_xmm())!;
+                    }
                 } else {
                     code.try_vmovdqu_yy(dy, sy)!;
                 }
@@ -313,7 +318,11 @@ where
             }
             if preg_to_ymm(sp) is sy? do {
                 if reg_class == .vec128 {
-                    code.try_vmovdqu_mx(addr, sy.as_xmm())!;
+                    if use_vex {
+                        code.try_vmovdqu_mx(addr, sy.as_xmm())!;
+                    } else {
+                        code.try_movdqu_mx(addr, sy.as_xmm())!;
+                    }
                 } else {
                     code.try_vmovdqu_my(addr, sy)!;
                 }
@@ -333,7 +342,11 @@ where
             }
             if preg_to_ymm(dp) is dy? do {
                 if reg_class == .vec128 {
-                    code.try_vmovdqu_xm(dy.as_xmm(), addr)!;
+                    if use_vex {
+                        code.try_vmovdqu_xm(dy.as_xmm(), addr)!;
+                    } else {
+                        code.try_movdqu_xm(dy.as_xmm(), addr)!;
+                    }
                 } else {
                     code.try_vmovdqu_ym(dy, addr)!;
                 }
@@ -350,8 +363,13 @@ where
                 },
                 reg_class == .vec128 => {
                     let x15 = XmmReg.from_u8(15u8).unwrap();
-                    code.try_vmovdqu_xm(x15, addr)!;
-                    code.try_vmovdqu_mx(to, x15)!;
+                    if use_vex {
+                        code.try_vmovdqu_xm(x15, addr)!;
+                        code.try_vmovdqu_mx(to, x15)!;
+                    } else {
+                        code.try_movdqu_xm(x15, addr)!;
+                        code.try_movdqu_mx(to, x15)!;
+                    }
                 },
                 reg_class == .vec256 or reg_class == .vec512 => {
                     let y15 = YmmReg.from_u8(15u8).unwrap();
@@ -421,6 +439,7 @@ fn try_emit_mov_lea_inst(
     func: *MachFunc<.A = FA, .allocator = fa>,
     op: X86MachOp,
     ops: Slice<MachOperand>,
+    use_vex: bool,
     preserve_flags: bool,
     code: *CodeBuffer<.A = A, .allocator = alloc>,
 ) -> ![AllocErr, X86CodegenErr] bool
@@ -438,7 +457,11 @@ where
                 let dst = resolve_operand_ymm(func, ops[0usize].*)!.as_xmm();
                 let src = resolve_operand_ymm(func, ops[1usize].*)!.as_xmm();
                 if dst != src {
-                    code.try_vmovdqu_xx(dst, src)!;
+                    if use_vex {
+                        code.try_vmovdqu_xx(dst, src)!;
+                    } else {
+                        code.try_movdqu_xx(dst, src)!;
+                    }
                 }
                 return true;
             }
@@ -1247,6 +1270,65 @@ where
     }
 }
 
+fn try_emit_sse_p66_3op(
+    code: *CodeBuffer<.A = A, .allocator = alloc>,
+    opcode: u8,
+    dst: XmmReg,
+    s1: XmmReg,
+    s2: XmmReg,
+    commutative: bool,
+) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    when {
+        dst == s1 => code.try_sse_p66_xx(opcode, dst, s2)!,
+        commutative and dst == s2 => code.try_sse_p66_xx(opcode, dst, s1)!,
+        dst != s2 => {
+            code.try_movdqu_xx(dst, s1)!;
+            code.try_sse_p66_xx(opcode, dst, s2)!;
+        },
+        else => {
+            let x15 = XmmReg.from_u8(15u8).unwrap();
+            code.try_movdqu_xx(x15, s1)!;
+            code.try_sse_p66_xx(opcode, x15, s2)!;
+            code.try_movdqu_xx(dst, x15)!;
+        },
+    }
+}
+
+fn try_emit_sse_float_3op(
+    code: *CodeBuffer<.A = A, .allocator = alloc>,
+    opcode: u8,
+    double: bool,
+    dst: XmmReg,
+    s1: XmmReg,
+    s2: XmmReg,
+    commutative: bool,
+) -> !AllocErr void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    when {
+        dst == s1 => code.try_sse_packed_float(opcode, double, dst, s2)!,
+        commutative and dst == s2 => code.try_sse_packed_float(opcode, double, dst, s1)!,
+        dst != s2 => {
+            code.try_movdqu_xx(dst, s1)!;
+            code.try_sse_packed_float(opcode, double, dst, s2)!;
+        },
+        else => {
+            let x15 = XmmReg.from_u8(15u8).unwrap();
+            code.try_movdqu_xx(x15, s1)!;
+            code.try_sse_packed_float(opcode, double, x15, s2)!;
+            code.try_movdqu_xx(dst, x15)!;
+        },
+    }
+}
+
 fn try_emit_simd_inst(
     func: *MachFunc<.A = FA, .allocator = fa>,
     op: X86MachOp,
@@ -1267,6 +1349,14 @@ where
             let dst = resolve_operand_ymm(func, ops[0usize].*)!;
             let disp = if ops.len() > 2usize { ops[2usize].*.payload'bitvec.as(i32) } else { 0i32 }
             let addr = resolve_disp_addr(func, ops[1usize].*, disp, .depth = code.fixed_frame_depth.*)!;
+            if not use_vex {
+                op match {
+                    .vmovdqu_xm => code.try_movdqu_xm(dst.as_xmm(), addr)!,
+                    .vmovdqa_xm => code.try_movdqa_xm(dst.as_xmm(), addr)!,
+                    _ => return error X86CodegenErr.UnsupportedMachOpcode,
+                }
+                return true;
+            }
             op match {
                 .vmovdqa_ym => code.try_vmovdqa_ym(dst, addr)!,
                 .vmovdqu_xm => code.try_vmovdqu_xm(dst.as_xmm(), addr)!,
@@ -1285,6 +1375,14 @@ where
                     .unwrap_or(Scale.x1);
             let disp = if ops.len() > 4usize { ops[4usize].*.payload'bitvec.as(i32) } else { 0i32 }
             let addr = require_indexed_addr(base, index, scale, disp)!;
+            if not use_vex {
+                op match {
+                    .vmovdqu_xm_sib => code.try_movdqu_xm(dst.as_xmm(), addr)!,
+                    .vmovdqa_xm_sib => code.try_movdqa_xm(dst.as_xmm(), addr)!,
+                    _ => return error X86CodegenErr.UnsupportedMachOpcode,
+                }
+                return true;
+            }
             op match {
                 .vmovdqa_ym_sib => code.try_vmovdqa_ym(dst, addr)!,
                 .vmovdqu_xm_sib => code.try_vmovdqu_xm(dst.as_xmm(), addr)!,
@@ -1297,6 +1395,14 @@ where
             let src = resolve_operand_ymm(func, ops[1usize].*)!;
             let disp = if ops.len() > 2usize { ops[2usize].*.payload'bitvec.as(i32) } else { 0i32 }
             let addr = resolve_disp_addr(func, ops[0usize].*, disp, .depth = code.fixed_frame_depth.*)!;
+            if not use_vex {
+                op match {
+                    .vmovdqu_mx => code.try_movdqu_mx(addr, src.as_xmm())!,
+                    .vmovdqa_mx => code.try_movdqa_mx(addr, src.as_xmm())!,
+                    _ => return error X86CodegenErr.UnsupportedMachOpcode,
+                }
+                return true;
+            }
             op match {
                 .vmovdqa_my => code.try_vmovdqa_my(addr, src)!,
                 .vmovdqu_mx => code.try_vmovdqu_mx(addr, src.as_xmm())!,
@@ -1315,6 +1421,14 @@ where
                     .unwrap_or(Scale.x1);
             let disp = if ops.len() > 4usize { ops[4usize].*.payload'bitvec.as(i32) } else { 0i32 }
             let addr = require_indexed_addr(base, index, scale, disp)!;
+            if not use_vex {
+                op match {
+                    .vmovdqu_mx_sib => code.try_movdqu_mx(addr, src.as_xmm())!,
+                    .vmovdqa_mx_sib => code.try_movdqa_mx(addr, src.as_xmm())!,
+                    _ => return error X86CodegenErr.UnsupportedMachOpcode,
+                }
+                return true;
+            }
             op match {
                 .vmovdqa_my_sib => code.try_vmovdqa_my(addr, src)!,
                 .vmovdqu_mx_sib => code.try_vmovdqu_mx(addr, src.as_xmm())!,
@@ -1325,7 +1439,33 @@ where
         },
         .vpbroadcastb_yr or .vpbroadcastw_yr or .vpbroadcastd_yr or .vpbroadcastq_yr => {
             let dst = resolve_operand_ymm(func, ops[0usize].*)!;
-            code.try_vmovq_xr(dst.as_xmm(), resolve_operand_gpr(func, ops[1usize].*)!)!;
+            let src = resolve_operand_gpr(func, ops[1usize].*)!;
+            if not use_vex {
+                let xd = dst.as_xmm();
+                op match {
+                    .vpbroadcastq_yr => {
+                        code.try_movq_xr(xd, src)!;
+                        code.try_sse_p66_xx(0x6Cu8, xd, xd)!; -- punpcklqdq
+                    },
+                    .vpbroadcastd_yr => {
+                        code.try_movd_xr(xd, src)!;
+                        code.try_pshufd_xxi(xd, xd, 0x00u8)!;
+                    },
+                    .vpbroadcastw_yr => {
+                        code.try_movd_xr(xd, src)!;
+                        code.try_pshuflw_xxi(xd, xd, 0x00u8)!;
+                        code.try_pshufd_xxi(xd, xd, 0x00u8)!;
+                    },
+                    _ => {
+                        code.try_movd_xr(xd, src)!;
+                        code.try_sse_p66_xx(0x60u8, xd, xd)!; -- punpcklbw
+                        code.try_pshuflw_xxi(xd, xd, 0x00u8)!;
+                        code.try_pshufd_xxi(xd, xd, 0x00u8)!;
+                    },
+                }
+                return true;
+            }
+            code.try_vmovq_xr(dst.as_xmm(), src)!;
             op match {
                 .vpbroadcastw_yr => code.try_vpbroadcastw_yx(dst, dst.as_xmm())!,
                 .vpbroadcastd_yr => code.try_vpbroadcastd_yx(dst, dst.as_xmm())!,
@@ -1336,13 +1476,26 @@ where
         },
         .vmovq_yr => {
             let dst = resolve_operand_ymm(func, ops[0usize].*)!;
-            code.try_vmovq_xr(dst.as_xmm(), resolve_operand_gpr(func, ops[1usize].*)!)!;
+            let src = resolve_operand_gpr(func, ops[1usize].*)!;
+            if use_vex {
+                code.try_vmovq_xr(dst.as_xmm(), src)!;
+            } else {
+                code.try_movq_xr(dst.as_xmm(), src)!;
+            }
             true
         },
         .vmov_imm128_dup_yrr => {
             let dst = resolve_operand_ymm(func, ops[0usize].*)!;
             let lo = resolve_operand_gpr(func, ops[1usize].*)!;
             let hi = resolve_operand_gpr(func, ops[2usize].*)!;
+            if not use_vex {
+                let xd = dst.as_xmm();
+                let x15 = XmmReg.from_u8(15u8).unwrap();
+                code.try_movq_xr(xd, lo)!;
+                code.try_movq_xr(x15, hi)!;
+                code.try_sse_p66_xx(0x6Cu8, xd, x15)!; -- punpcklqdq
+                return true;
+            }
             code.try_vmovq_xr(dst.as_xmm(), lo)!;
             code.try_vpinsrq_xxri(dst.as_xmm(), dst.as_xmm(), hi, 1u1)!;
             code.try_vinserti128_yyxi(dst, dst, dst.as_xmm(), 1u1)!;
@@ -1350,12 +1503,20 @@ where
         },
         .vpxor_zero_x => {
             let dst = resolve_operand_ymm(func, ops[0usize].*)!;
-            code.try_vpxor_xxx(dst.as_xmm(), dst.as_xmm(), dst.as_xmm())!;
+            if use_vex {
+                code.try_vpxor_xxx(dst.as_xmm(), dst.as_xmm(), dst.as_xmm())!;
+            } else {
+                code.try_sse_p66_xx(0xEFu8, dst.as_xmm(), dst.as_xmm())!;
+            }
             true
         },
         .vpcmpeqd_ones_y => {
             let dst = resolve_operand_ymm(func, ops[0usize].*)!;
-            code.try_vpcmpeqd_yyy(dst, dst, dst)!;
+            if use_vex {
+                code.try_vpcmpeqd_yyy(dst, dst, dst)!;
+            } else {
+                code.try_pcmpeqd_xx(dst.as_xmm(), dst.as_xmm())!;
+            }
             true
         },
         .vpcmpeqb_yyy
@@ -1425,6 +1586,63 @@ where
             let dst = resolve_operand_ymm(func, ops[0usize].*)!;
             let s1 = resolve_operand_ymm(func, ops[1usize].*)!;
             let s2 = resolve_operand_ymm(func, ops[2usize].*)!;
+            if not use_vex {
+                let xd = dst.as_xmm();
+                let x1 = s1.as_xmm();
+                let x2 = s2.as_xmm();
+                op match {
+                    .vpcmpeqb_yyy => try_emit_sse_p66_3op(code, 0x74u8, xd, x1, x2, true)!,
+                    .vpcmpeqw_yyy => try_emit_sse_p66_3op(code, 0x75u8, xd, x1, x2, true)!,
+                    .vpcmpeqd_yyy => try_emit_sse_p66_3op(code, 0x76u8, xd, x1, x2, true)!,
+                    .vpcmpeqq_yyy => {
+                        let x14 = XmmReg.from_u8(14u8).unwrap();
+                        let x15 = XmmReg.from_u8(15u8).unwrap();
+                        code.try_movdqu_xx(x14, x1)!;
+                        code.try_pcmpeqd_xx(x14, x2)!;
+                        code.try_pshufd_xxi(x15, x14, 0xB1u8)!;
+                        code.try_sse_p66_xx(0xDBu8, x14, x15)!;
+                        code.try_movdqu_xx(xd, x14)!;
+                    },
+                    .vpcmpgtb_yyy => try_emit_sse_p66_3op(code, 0x64u8, xd, x1, x2, false)!,
+                    .vpcmpgtw_yyy => try_emit_sse_p66_3op(code, 0x65u8, xd, x1, x2, false)!,
+                    .vpcmpgtd_yyy => try_emit_sse_p66_3op(code, 0x66u8, xd, x1, x2, false)!,
+                    .vpmaxub_yyy => try_emit_sse_p66_3op(code, 0xDEu8, xd, x1, x2, true)!,
+                    .vpminub_yyy => try_emit_sse_p66_3op(code, 0xDAu8, xd, x1, x2, true)!,
+                    .vpminsw_yyy => try_emit_sse_p66_3op(code, 0xEAu8, xd, x1, x2, true)!,
+                    .vpmaxsw_yyy => try_emit_sse_p66_3op(code, 0xEEu8, xd, x1, x2, true)!,
+                    .vpand_yyy => try_emit_sse_p66_3op(code, 0xDBu8, xd, x1, x2, true)!,
+                    .vpandn_yyy => try_emit_sse_p66_3op(code, 0xDFu8, xd, x1, x2, false)!,
+                    .vpor_yyy => try_emit_sse_p66_3op(code, 0xEBu8, xd, x1, x2, true)!,
+                    .vpxor_yyy => try_emit_sse_p66_3op(code, 0xEFu8, xd, x1, x2, true)!,
+                    .vpaddb_yyy => try_emit_sse_p66_3op(code, 0xFCu8, xd, x1, x2, true)!,
+                    .vpaddw_yyy => try_emit_sse_p66_3op(code, 0xFDu8, xd, x1, x2, true)!,
+                    .vpaddd_yyy => try_emit_sse_p66_3op(code, 0xFEu8, xd, x1, x2, true)!,
+                    .vpaddq_yyy => try_emit_sse_p66_3op(code, 0xD4u8, xd, x1, x2, true)!,
+                    .vpsubb_yyy => try_emit_sse_p66_3op(code, 0xF8u8, xd, x1, x2, false)!,
+                    .vpsubw_yyy => try_emit_sse_p66_3op(code, 0xF9u8, xd, x1, x2, false)!,
+                    .vpsubd_yyy => try_emit_sse_p66_3op(code, 0xFAu8, xd, x1, x2, false)!,
+                    .vpsubq_yyy => try_emit_sse_p66_3op(code, 0xFBu8, xd, x1, x2, false)!,
+                    .vpmuludq_yyy => try_emit_sse_p66_3op(code, 0xF4u8, xd, x1, x2, true)!,
+                    .vaddps_xxx => try_emit_sse_float_3op(code, 0x58u8, false, xd, x1, x2, true)!,
+                    .vaddpd_xxx => try_emit_sse_float_3op(code, 0x58u8, true, xd, x1, x2, true)!,
+                    .vsubps_xxx => try_emit_sse_float_3op(code, 0x5Cu8, false, xd, x1, x2, false)!,
+                    .vsubpd_xxx => try_emit_sse_float_3op(code, 0x5Cu8, true, xd, x1, x2, false)!,
+                    .vmulps_xxx => try_emit_sse_float_3op(code, 0x59u8, false, xd, x1, x2, true)!,
+                    .vmulpd_xxx => try_emit_sse_float_3op(code, 0x59u8, true, xd, x1, x2, true)!,
+                    .vdivps_xxx => try_emit_sse_float_3op(code, 0x5Eu8, false, xd, x1, x2, false)!,
+                    .vdivpd_xxx => try_emit_sse_float_3op(code, 0x5Eu8, true, xd, x1, x2, false)!,
+                    .vpunpcklbw_yyy => try_emit_sse_p66_3op(code, 0x60u8, xd, x1, x2, false)!,
+                    .vpunpckhbw_yyy => try_emit_sse_p66_3op(code, 0x68u8, xd, x1, x2, false)!,
+                    .vpunpcklwd_yyy => try_emit_sse_p66_3op(code, 0x61u8, xd, x1, x2, false)!,
+                    .vpunpckhwd_yyy => try_emit_sse_p66_3op(code, 0x69u8, xd, x1, x2, false)!,
+                    .vpunpckldq_yyy => try_emit_sse_p66_3op(code, 0x62u8, xd, x1, x2, false)!,
+                    .vpunpckhdq_yyy => try_emit_sse_p66_3op(code, 0x6Au8, xd, x1, x2, false)!,
+                    .vpunpcklqdq_yyy => try_emit_sse_p66_3op(code, 0x6Cu8, xd, x1, x2, false)!,
+                    .vpunpckhqdq_yyy => try_emit_sse_p66_3op(code, 0x6Du8, xd, x1, x2, false)!,
+                    _ => return error X86CodegenErr.UnsupportedMachOpcode,
+                }
+                return true;
+            }
             op match {
                 .vpcmpeqb_yyy => code.try_vpcmpeqb_yyy(dst, s1, s2)!,
                 .vpcmpeqw_yyy => code.try_vpcmpeqw_yyy(dst, s1, s2)!,
@@ -1497,6 +1715,17 @@ where
             let dst = resolve_operand_ymm(func, ops[0usize].*)!;
             let s1 = resolve_operand_ymm(func, ops[1usize].*)!;
             let cnt = resolve_operand_ymm(func, ops[2usize].*)!.as_xmm();
+            if not use_vex {
+                let opc = op match {
+                    .vpslld_yyx => 0xF2u8,
+                    .vpsrld_yyx => 0xD2u8,
+                    .vpsrad_yyx => 0xE2u8,
+                    .vpsllq_yyx => 0xF3u8,
+                    _ => 0xD3u8,
+                }
+                try_emit_sse_p66_3op(code, opc, dst.as_xmm(), s1.as_xmm(), cnt, false)!;
+                return true;
+            }
             op match {
                 .vpslld_yyx => code.try_vpslld_yyx(dst, s1, cnt)!,
                 .vpsrld_yyx => code.try_vpsrld_yyx(dst, s1, cnt)!,
@@ -1510,6 +1739,25 @@ where
             let dst = resolve_operand_ymm(func, ops[0usize].*)!;
             let src = resolve_operand_ymm(func, ops[1usize].*)!;
             let imm8 = if ops.len() > 2usize { ops[2usize].*.payload.as(u8) } else { 0u8 }
+            if not use_vex {
+                let xd = dst.as_xmm();
+                let xs = src.as_xmm();
+                if op == .vpshufd_yyi {
+                    code.try_pshufd_xxi(xd, xs, imm8)!;
+                    return true;
+                }
+                if xd != xs {
+                    code.try_movdqu_xx(xd, xs)!;
+                }
+                op match {
+                    .vpslld_yyi => code.try_sse_shift_xxi(0x72u8, 6, xd, imm8)!,
+                    .vpsrad_yyi => code.try_sse_shift_xxi(0x72u8, 4, xd, imm8)!,
+                    .vpsllq_yyi => code.try_sse_shift_xxi(0x73u8, 6, xd, imm8)!,
+                    .vpsrlq_yyi => code.try_sse_shift_xxi(0x73u8, 2, xd, imm8)!,
+                    _ => code.try_sse_shift_xxi(0x72u8, 2, xd, imm8)!,
+                }
+                return true;
+            }
             op match {
                 .vpslld_yyi => code.try_vpslld_yyi(dst, src, imm8)!,
                 .vpsrad_yyi => code.try_vpsrad_yyi(dst, src, imm8)!,
@@ -1521,6 +1769,7 @@ where
             true
         },
         .vperm2i128_yyyi => {
+            return error X86CodegenErr.UnsupportedMachOpcode while not use_vex;
             let dst = resolve_operand_ymm(func, ops[0usize].*)!;
             let s1 = resolve_operand_ymm(func, ops[1usize].*)!;
             let s2 = resolve_operand_ymm(func, ops[2usize].*)!;
@@ -1529,22 +1778,40 @@ where
             true
         },
         .vpblendvb_yyyy => {
-            code
-                .try_vpblendvb_yyyy(
-                    resolve_operand_ymm(func, ops[0usize].*)!,
-                    resolve_operand_ymm(func, ops[1usize].*)!,
-                    resolve_operand_ymm(func, ops[2usize].*)!,
-                    resolve_operand_ymm(func, ops[3usize].*)!,
-                )!;
+            let dst = resolve_operand_ymm(func, ops[0usize].*)!;
+            let false_src = resolve_operand_ymm(func, ops[1usize].*)!;
+            let true_src = resolve_operand_ymm(func, ops[2usize].*)!;
+            let mask = resolve_operand_ymm(func, ops[3usize].*)!;
+            if not use_vex {
+                -- Baseline SSE2 byte MSB select using reserved `xmm14`/`xmm15` (zero SSE4.1!):
+                -- `pcmpgtb(0, mask)` expands bit 7 of each byte into full `0xFF`/`0x00` byte mask.
+                let x14 = XmmReg.from_u8(14u8).unwrap();
+                let x15 = XmmReg.from_u8(15u8).unwrap();
+                code.try_sse_p66_xx(0xEFu8, x14, x14)!; -- pxor x14, x14
+                code.try_sse_p66_xx(0x64u8, x14, mask.as_xmm())!; -- pcmpgtb x14, mask
+                code.try_movdqu_xx(x15, true_src.as_xmm())!;
+                code.try_sse_p66_xx(0xDBu8, x15, x14)!; -- pand x15, x14
+                code.try_sse_p66_xx(0xDFu8, x14, false_src.as_xmm())!; -- pandn x14, false_src
+                code.try_sse_p66_xx(0xEBu8, x14, x15)!; -- por x14, x15
+                code.try_movdqu_xx(dst.as_xmm(), x14)!;
+                return true;
+            }
+            code.try_vpblendvb_yyyy(dst, false_src, true_src, mask)!;
             true
         },
         .vpmovmskb_ry => {
-            code
-                .try_vpmovmskb_ry(
-                    resolve_operand_gpr(func, ops[0usize].*)!,
-                    resolve_operand_ymm(func, ops[1usize].*)!,
-                    .narrow = ops.len() > 2usize and ops[2usize].*.payload == 16u32,
-                )!;
+            let dst = resolve_operand_gpr(func, ops[0usize].*)!;
+            let src = resolve_operand_ymm(func, ops[1usize].*)!;
+            if not use_vex {
+                code.try_pmovmskb_rx(dst, src.as_xmm())!;
+            } else {
+                code
+                    .try_vpmovmskb_ry(
+                        dst,
+                        src,
+                        .narrow = ops.len() > 2usize and ops[2usize].*.payload == 16u32,
+                    )!;
+            }
             true
         },
         .vextract_byte_ryi => {
@@ -1554,6 +1821,16 @@ where
                 builtin.math.bit_and(ops[2usize].*.payload, 31u32).as(u8)
             } else {
                 0u8
+            }
+            if not use_vex {
+                return error X86CodegenErr.UnsupportedMachOpcode while lane >= 16u8;
+                let word_lane = (lane / 2u8)'bitvec[0..3].as(u3);
+                code.try_pextrw_rxi(dst, src.as_xmm(), word_lane)!;
+                if builtin.math.bit_and(lane, 1u8) != 0u8 {
+                    code.try_shr_ri8_w32(dst, 8u5)!;
+                }
+                code.try_movzx_r64_r8(dst, dst)!;
+                return true;
             }
             if lane >= 16u8 {
                 let x15 = XmmReg.from_u8(15u8).unwrap();
@@ -1737,6 +2014,53 @@ where
             map_enc(code.try_jcc_label(CondCode.b, loop_lbl))!;
             true
         },
+        .simd_swizzle_mem => {
+            -- `ops = [fixed_use(dst=rdi), fixed_use(table=rsi), fixed_use(idx=rdx), imm(lb), imm(lanes), clobber(rax,rcx,r8)]`.
+            -- Portable `idx < lanes ? table[idx] : 0` lookup with zero SSSE3/AVX2 instructions.
+            let lb = ops[3usize].*.payload;
+            let lanes = ops[4usize].*.payload;
+            let sc = Scale.from_factor(lb.as(u8)).unwrap_or(Scale.x1);
+            -- Zero 16-byte destination slot first so trailing lanes (if `lanes * lb < 16`) are 0.
+            code.try_xor_rr32(Gpr64.rax, Gpr64.rax)!;
+            code.try_mov_mr64(MemAddr.disp(Gpr64.rdi, 0i32), Gpr64.rax)!;
+            code.try_mov_mr64(MemAddr.disp(Gpr64.rdi, 8i32), Gpr64.rax)!;
+            code.try_xor_rr32(Gpr64.rcx, Gpr64.rcx)!;
+            let loop_lbl = map_enc(code.try_alloc_label())!;
+            let zero_lbl = map_enc(code.try_alloc_label())!;
+            let store_lbl = map_enc(code.try_alloc_label())!;
+            code.bind_label(loop_lbl)! {
+                e => return error X86CodegenErr.EncodeFailure(e),
+            }
+            code.try_movzx_r64_m8(Gpr64.r8, MemAddr.indexed(Gpr64.rdx, IndexReg.rcx, Scale.x1, 0i32))!;
+            code.try_cmp_ri32(Gpr64.r8, lanes.as(i32))!;
+            map_enc(code.try_jcc_label(CondCode.ae, zero_lbl))!;
+            let src_a = MemAddr.indexed(Gpr64.rsi, IndexReg.r8, sc, 0i32);
+            lb match {
+                1u32 => code.try_movzx_r64_m8(Gpr64.rax, src_a)!,
+                2u32 => code.try_movzx_r64_m16(Gpr64.rax, src_a)!,
+                4u32 => code.try_mov_rm32(Gpr64.rax, src_a)!,
+                _ => code.try_mov_rm64(Gpr64.rax, src_a)!,
+            }
+            map_enc(code.try_jmp_label(store_lbl))!;
+            code.bind_label(zero_lbl)! {
+                e => return error X86CodegenErr.EncodeFailure(e),
+            }
+            code.try_xor_rr32(Gpr64.rax, Gpr64.rax)!;
+            code.bind_label(store_lbl)! {
+                e => return error X86CodegenErr.EncodeFailure(e),
+            }
+            let dst_a = MemAddr.indexed(Gpr64.rdi, IndexReg.rcx, sc, 0i32);
+            lb match {
+                1u32 => code.try_mov_mr8(dst_a, Gpr64.rax)!,
+                2u32 => code.try_mov_mr16(dst_a, Gpr64.rax)!,
+                4u32 => code.try_mov_mr32(dst_a, Gpr64.rax)!,
+                _ => code.try_mov_mr64(dst_a, Gpr64.rax)!,
+            }
+            code.try_add_ri32(Gpr64.rcx, 1i32)!;
+            code.try_cmp_ri32(Gpr64.rcx, lanes.as(i32))!;
+            map_enc(code.try_jcc_label(CondCode.b, loop_lbl))!;
+            true
+        },
         _ => false,
     }
 }
@@ -1849,7 +2173,7 @@ where
         return;
     }
 
-    return while try_emit_mov_lea_inst(func, op, ops, preserve_flags, code)!;
+    return while try_emit_mov_lea_inst(func, op, ops, use_vex, preserve_flags, code)!;
     return while try_emit_alu_bit_inst(func, op, ops, code)!;
     return while try_emit_simd_inst(func, op, ops, use_vex, code)!;
 

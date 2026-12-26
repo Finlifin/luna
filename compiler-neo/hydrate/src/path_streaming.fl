@@ -220,6 +220,22 @@ pub struct StreamingLinkFileOutput {
       - Phase C: streams Region 2 through `dwarf_stream.stream_dwarf_regions`.
     Guaranteed 100% bit-for-bit identical ELF64 bytes to `path_parallel.link_path_parallel`!
 -}
+fn clone_str_slice_owned(src: Slice<str>) -> !AllocErr Vec<String> {
+    var out = Vec<String>.try_with_capacity(src.len())!;
+    for i in 0usize..src.len() {
+        out.try_push(String.try_from_str(src[i].*)!)!;
+    }
+    out
+}
+
+fn owned_strings_to_strs(src: *Vec<String>) -> &src !AllocErr Vec<str> {
+    var out = Vec<str>.try_with_capacity(src.len())!;
+    for i in 0usize..src.len() {
+        out.try_push(src.get_ref(i).unwrap().as_str())!;
+    }
+    out
+}
+
 pub fn link_path_streaming(
     flprod_sources: Slice<Slice<u8>>,
     strings: *StringPool,
@@ -229,6 +245,9 @@ where
     outcomes strings.intern_outcomes() and read(flprod_sources, flprod_sources'reach, cfg'reach),
 {
     let entry_copy = String.try_from_str(cfg.link.entry_symbol)!;
+    let needed_owned = clone_str_slice_owned(cfg.link.needed_libs)!;
+    let search_owned = clone_str_slice_owned(cfg.link.extra_search_dirs)!;
+    let libs_owned = clone_str_slice_owned(cfg.link.extra_libs)!;
     let link_arch = cfg.link.arch;
     let link_base_vaddr = cfg.link.base_vaddr;
     let link_is_pie = cfg.link.is_pie;
@@ -269,6 +288,9 @@ where
         hdr_ptrs.try_push(decoded_r0.get_ref(orig_i).unwrap().header)!;
     }
 
+    let needed_views = owned_strings_to_strs(needed_owned.ref)!;
+    let search_views = owned_strings_to_strs(search_owned.ref)!;
+    let libs_views = owned_strings_to_strs(libs_owned.ref)!;
     let owned_link = LinkConfig {
         arch: link_arch,
         base_vaddr: link_base_vaddr,
@@ -281,6 +303,9 @@ where
         emit_got_for_globals: link_emit_got,
         fast_debug_link: link_fast_debug,
         allow_dynamic_extern_c: link_allow_dyn,
+        needed_libs: needed_views.as_slice(),
+        extra_search_dirs: search_views.as_slice(),
+        extra_libs: libs_views.as_slice(),
     }
     let plan = compute_global_link_plan(hdr_ptrs.as_slice(), strings, owned_link)!;
 
@@ -547,6 +572,9 @@ where
 {
     let entry_copy = String.try_from_str(cfg.link.entry_symbol)!;
     let out_path_copy = String.try_from_str(out_path)!;
+    let needed_owned = clone_str_slice_owned(cfg.link.needed_libs)!;
+    let search_owned = clone_str_slice_owned(cfg.link.extra_search_dirs)!;
+    let libs_owned = clone_str_slice_owned(cfg.link.extra_libs)!;
     let link_arch = cfg.link.arch;
     let link_base_vaddr = cfg.link.base_vaddr;
     let link_is_pie = cfg.link.is_pie;
@@ -587,6 +615,9 @@ where
     }
 
     let order = sort_indices_by_cgu_key(keys.as_slice())!;
+    let needed_views = owned_strings_to_strs(needed_owned.ref)!;
+    let search_views = owned_strings_to_strs(search_owned.ref)!;
+    let libs_views = owned_strings_to_strs(libs_owned.ref)!;
     let owned_link = LinkConfig {
         arch: link_arch,
         base_vaddr: link_base_vaddr,
@@ -599,6 +630,9 @@ where
         emit_got_for_globals: link_emit_got,
         fast_debug_link: link_fast_debug,
         allow_dynamic_extern_c: link_allow_dyn,
+        needed_libs: needed_views.as_slice(),
+        extra_search_dirs: search_views.as_slice(),
+        extra_libs: libs_views.as_slice(),
     }
     let plan = if direct {
         plan_direct_products(products, order.as_slice(), strings, owned_link, native_icf)!
@@ -1007,6 +1041,9 @@ where
 {
     let entry_copy = String.try_from_str(cfg.link.entry_symbol)!;
     let out_path_copy = String.try_from_str(out_path)!;
+    let needed_owned = clone_str_slice_owned(cfg.link.needed_libs)!;
+    let search_owned = clone_str_slice_owned(cfg.link.extra_search_dirs)!;
+    let libs_owned = clone_str_slice_owned(cfg.link.extra_libs)!;
     let link_arch = cfg.link.arch;
     let link_base_vaddr = cfg.link.base_vaddr;
     let link_is_pie = cfg.link.is_pie;
@@ -1095,6 +1132,9 @@ where
         hdr_ptrs.try_push(decoded_r0.get_ref(orig_i).unwrap().header)!;
     }
 
+    let needed_views = owned_strings_to_strs(needed_owned.ref)!;
+    let search_views = owned_strings_to_strs(search_owned.ref)!;
+    let libs_views = owned_strings_to_strs(libs_owned.ref)!;
     let owned_link = LinkConfig {
         arch: link_arch,
         base_vaddr: link_base_vaddr,
@@ -1107,6 +1147,9 @@ where
         emit_got_for_globals: link_emit_got,
         fast_debug_link: link_fast_debug,
         allow_dynamic_extern_c: link_allow_dyn,
+        needed_libs: needed_views.as_slice(),
+        extra_search_dirs: search_views.as_slice(),
+        extra_libs: libs_views.as_slice(),
     }
     let plan = compute_global_link_plan(hdr_ptrs.as_slice(), strings, owned_link)!;
 

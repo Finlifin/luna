@@ -56,25 +56,163 @@ where
         self.try_emit_legacy_unchecked(LegacyInst.sse_mem(prefix, OpcodeBytes.op2_0f(opcode), reg, addr))
     }
 
+    pub fn try_movdqu_xx(*self, dst: XmmReg, src: XmmReg) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_sse_xx(LegacyPrefix.pf3, 0x6Fu8, dst, src)
+    }
+
+    pub fn try_movdqu_xm(*self, dst: XmmReg, src: MemAddr) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_sse_xm(LegacyPrefix.pf3, 0x6Fu8, dst, src)
+    }
+
+    pub fn try_movdqu_mx(*self, dst: MemAddr, src: XmmReg) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_sse_xm(LegacyPrefix.pf3, 0x7Fu8, src, dst)
+    }
+
+    pub fn try_movdqa_xm(*self, dst: XmmReg, src: MemAddr) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_sse_xm(LegacyPrefix.p66, 0x6Fu8, dst, src)
+    }
+
+    pub fn try_movdqa_mx(*self, dst: MemAddr, src: XmmReg) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_sse_xm(LegacyPrefix.p66, 0x7Fu8, src, dst)
+    }
+
+    pub fn try_sse_p66_xx(*self, opcode: u8, dst: XmmReg, src: XmmReg) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self.try_sse_xx(LegacyPrefix.p66, opcode, dst, src)
+    }
+
+    pub fn try_sse_packed_float(
+        *self,
+        opcode: u8,
+        double: bool,
+        dst: XmmReg,
+        src: XmmReg,
+    ) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        let prefix = if double { LegacyPrefix.p66 } else { LegacyPrefix.none }
+        self.try_sse_xx(prefix, opcode, dst, src)
+    }
+
+    pub fn try_sse_shift_xxi(
+        *self,
+        opcode: u8,
+        reg_ext: BitVec<3>,
+        dst: XmmReg,
+        imm8: u8,
+    ) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self
+            .try_emit_legacy_unchecked(
+                LegacyInst
+                    .sse_rr(
+                        LegacyPrefix.p66,
+                        OpcodeBytes.op2_0f(opcode),
+                        reg_ext,
+                        0,
+                        dst.low3(),
+                        dst.bit3(),
+                        .imm = InstImm.imm8(imm8),
+                    ),
+            )
+    }
+
+    pub fn try_pshufd_xxi(*self, dst: XmmReg, src: XmmReg, imm8: u8) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self
+            .try_emit_legacy_unchecked(
+                LegacyInst
+                    .sse_rr(
+                        LegacyPrefix.p66,
+                        OpcodeBytes.op2_0f(0x70u8),
+                        dst.low3(),
+                        dst.bit3(),
+                        src.low3(),
+                        src.bit3(),
+                        .imm = InstImm.imm8(imm8),
+                    ),
+            )
+    }
+
+    pub fn try_pshuflw_xxi(*self, dst: XmmReg, src: XmmReg, imm8: u8) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self
+            .try_emit_legacy_unchecked(
+                LegacyInst
+                    .sse_rr(
+                        LegacyPrefix.pf2,
+                        OpcodeBytes.op2_0f(0x70u8),
+                        dst.low3(),
+                        dst.bit3(),
+                        src.low3(),
+                        src.bit3(),
+                        .imm = InstImm.imm8(imm8),
+                    ),
+            )
+    }
+
+    pub fn try_pextrw_rxi(*self, dst: Gpr64, src: XmmReg, lane: u3) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self
+            .try_emit_legacy_unchecked(
+                LegacyInst
+                    .sse_rr(
+                        LegacyPrefix.p66,
+                        OpcodeBytes.op2_0f(0xC5u8),
+                        dst.low3(),
+                        dst.hi1(),
+                        src.low3(),
+                        src.bit3(),
+                        .imm = InstImm.imm8(lane.as(u8)),
+                    ),
+            )
+    }
+
     pub fn movdqu_xx(*self, dst: XmmReg, src: XmmReg) -> !DecideAllocErr(alloc) void
     where
         outcomes self.emit_outcomes(alloc),
     {
-        deliver_alloc<alloc>(self.try_sse_xx(LegacyPrefix.pf3, 0x6Fu8, dst, src))
+        deliver_alloc<alloc>(self.try_movdqu_xx(dst, src))
     }
 
     pub fn movdqu_xm(*self, dst: XmmReg, src: MemAddr) -> !DecideAllocErr(alloc) void
     where
         outcomes self.emit_outcomes(alloc),
     {
-        deliver_alloc<alloc>(self.try_sse_xm(LegacyPrefix.pf3, 0x6Fu8, dst, src))
+        deliver_alloc<alloc>(self.try_movdqu_xm(dst, src))
     }
 
     pub fn movdqu_mx(*self, dst: MemAddr, src: XmmReg) -> !DecideAllocErr(alloc) void
     where
         outcomes self.emit_outcomes(alloc),
     {
-        deliver_alloc<alloc>(self.try_sse_xm(LegacyPrefix.pf3, 0x7Fu8, src, dst))
+        deliver_alloc<alloc>(self.try_movdqu_mx(dst, src))
     }
 
     pub fn pcmpeqb_xx(*self, dst: XmmReg, src: XmmReg) -> !DecideAllocErr(alloc) void

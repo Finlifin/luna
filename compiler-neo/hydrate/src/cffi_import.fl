@@ -16,6 +16,9 @@ use std.prelude.*;
 
 pub const LINUX_X86_64_INTERP: str = "/lib64/ld-linux-x86-64.so.2";
 pub const LINUX_AARCH64_INTERP: str = "/lib/ld-linux-aarch64.so.1";
+const SHT_DYNAMIC_TAG: u32 = 6u32;
+const SHT_DYNSYM_TAG: u32 = 11u32;
+const DT_SONAME_TAG: u64 = 14u64;
 
 pub struct ExternalSection {
     pub name: SymId,
@@ -243,15 +246,72 @@ fn rd64(data: Slice<u8>, off: usize) -> !CffiImportErr u64 {
 }
 
 {-
+    Extract the embedded `DT_SONAME` string from an ELF64 shared library (`ET_DYN`)
+    by scanning `SHT_DYNAMIC` and its linked `.dynstr` section. Returns `null` when
+    the library has no `DT_SONAME` entry or no section header table.
+-}
+pub fn extract_so_soname(
+    so_bytes: Slice<u8>,
+    strings: *StringPool,
+) -> ![AllocErr, CffiImportErr] ?SymId
+where
+    outcomes strings.intern_outcomes() and read(so_bytes),
+{
+    return null while so_bytes.len() < 64usize;
+    let shoff = rd64(so_bytes, 40usize)!.as(usize);
+    let shentsize = rd16(so_bytes, 58usize)!.as(usize);
+    let shnum = rd16(so_bytes, 60usize)!.as(usize);
+    let sh_bytes? = shnum.checked_mul(64usize) else { return null; }
+    let sh_end? = shoff.checked_add(sh_bytes) else { return null; }
+    return null while shoff == 0usize or shentsize != 64usize or sh_end > so_bytes.len();
+
+    for i in 0usize..shnum {
+        let hdr = shoff + i * 64usize;
+        let sh_type = rd32(so_bytes, hdr + 4usize)!;
+        continue while sh_type != SHT_DYNAMIC_TAG;
+        let dyn_off = rd64(so_bytes, hdr + 24usize)!.as(usize);
+        let dyn_size = rd64(so_bytes, hdr + 32usize)!.as(usize);
+        let str_idx = rd32(so_bytes, hdr + 40usize)!.as(usize);
+        let dyn_end? = dyn_off.checked_add(dyn_size) else { continue; }
+        continue while str_idx >= shnum or dyn_end > so_bytes.len();
+        let str_hdr = shoff + str_idx * 64usize;
+        let str_off = rd64(so_bytes, str_hdr + 24usize)!.as(usize);
+        let str_size = rd64(so_bytes, str_hdr + 32usize)!.as(usize);
+        let str_end? = str_off.checked_add(str_size) else { continue; }
+        continue while str_end > so_bytes.len();
+        let dynstr = so_bytes.slice(str_off, str_end).unwrap();
+
+        let entries = dyn_size / 16usize;
+        for e in 0usize..entries {
+            let row = dyn_off + e * 16usize;
+            let d_tag = rd64(so_bytes, row)!;
+            break while d_tag == 0u64;
+            continue while d_tag != DT_SONAME_TAG;
+            let name_off = rd64(so_bytes, row + 8usize)!.as(usize);
+            continue while name_off >= dynstr.len();
+            var end = name_off;
+            while end < dynstr.len() and dynstr[end].* != 0u8 {
+                end += 1usize;
+            }
+            continue while end == name_off;
+            return intern_bytes_name(dynstr.slice(name_off, end).unwrap(), strings)!;
+        }
+    }
+    null
+}
+
+{-
     Validate and inspect an external ELF64 shared library (`.so`, `ET_DYN`), extracting its
-    `.dynsym`/`.dynstr` exported global symbols so `luna_hydrate` can synthesize `PT_INTERP`
-    and `PT_DYNAMIC` without ever invoking system `ld`.
+    `.dynsym`/`.dynstr` exported global/weak symbols and optional `DT_SONAME` so `luna_hydrate`
+    can synthesize `PT_INTERP`, `PT_DYNAMIC`, `DT_NEEDED`, `.dynsym`, `.rela.dyn`, and `.plt`
+    without ever invoking system `ld`.
 -}
 pub fn import_shared_library(
     so_bytes: Slice<u8>,
     soname: str,
     strings: *StringPool,
     .expected_arch: ?ElfArch = null,
+    .prefer_elf_soname: bool = false,
 ) -> ![AllocErr, CffiImportErr] SharedLibraryImport
 where
     outcomes strings.intern_outcomes() and read(so_bytes, soname),
@@ -272,10 +332,19 @@ where
         return error CffiImportErr.InvalidSharedLibrary while detected_arch != want;
     }
 
-    let soname_sym = strings.try_intern(soname)! {
-        luna_base.BaseErr.SymbolTableOverflow => return error CffiImportErr.InvalidSharedLibrary,
-        luna_base.BaseErr.BufferOverflow => return error CffiImportErr.InvalidSharedLibrary,
-        luna_base.BaseErr.InvalidUtf8Slice => return error CffiImportErr.InvalidSharedLibrary,
+    let elf_soname: ?SymId = if prefer_elf_soname or soname.is_empty() {
+        extract_so_soname(so_bytes, strings)!
+    } else {
+        null
+    }
+    let soname_sym = if elf_soname is embedded? do {
+        embedded
+    } else {
+        strings.try_intern(soname)! {
+            luna_base.BaseErr.SymbolTableOverflow => return error CffiImportErr.InvalidSharedLibrary,
+            luna_base.BaseErr.BufferOverflow => return error CffiImportErr.InvalidSharedLibrary,
+            luna_base.BaseErr.InvalidUtf8Slice => return error CffiImportErr.InvalidSharedLibrary,
+        }
     }
     var exported = Vec<SymId>.new();
 
@@ -289,7 +358,7 @@ where
         for i in 0usize..shnum {
             let hdr = shoff + i * 64usize;
             let sh_type = rd32(so_bytes, hdr + 4usize)!;
-            continue while sh_type != 11u32; -- SHT_DYNSYM
+            continue while sh_type != SHT_DYNSYM_TAG;
             let sym_off = rd64(so_bytes, hdr + 24usize)!.as(usize);
             let sym_size = rd64(so_bytes, hdr + 32usize)!.as(usize);
             let str_idx = rd32(so_bytes, hdr + 40usize)!.as(usize);
@@ -306,8 +375,10 @@ where
             for s in 1usize..count {
                 let row = sym_off + s * 24usize;
                 let st_name = rd32(so_bytes, row)!.as(usize);
+                let st_info = so_bytes[row + 4usize].*;
+                let st_bind = builtin.math.wrapping_shr(st_info.as(u32), 4u32);
                 let st_shndx = rd16(so_bytes, row + 6usize)!;
-                continue while st_shndx == 0u16 or st_name >= dynstr.len();
+                continue while st_shndx == 0u16 or st_bind == 0u32 or st_name >= dynstr.len();
                 var end = st_name;
                 while end < dynstr.len() and dynstr[end].* != 0u8 {
                     end += 1usize;
@@ -325,6 +396,403 @@ where
         interp_path: detected_arch.interp_path(),
         exported_symbols: exported,
     }
+}
+
+fn is_elf_magic(bytes: Slice<u8>) -> bool =
+    bytes.len() >= 4usize
+        and bytes[0usize].* == 0x7Fu8
+        and bytes[1usize].* == 0x45u8
+        and bytes[2usize].* == 0x4Cu8
+        and bytes[3usize].* == 0x46u8;
+
+fn str_starts_with_bytes(s: str, prefix: str) -> bool {
+    let sb = str_as_bytes(s);
+    let pb = str_as_bytes(prefix);
+    return false while sb.len() < pb.len();
+    for i in 0usize..pb.len() {
+        return false while sb[i].* != pb[i].*;
+    }
+    true
+}
+
+fn str_contains_byte(s: str, needle: u8) -> bool {
+    let sb = str_as_bytes(s);
+    for i in 0usize..sb.len() {
+        return true while sb[i].* == needle;
+    }
+    false
+}
+
+fn str_contains_sub(s: str, sub: str) -> bool {
+    let sb = str_as_bytes(s);
+    let nb = str_as_bytes(sub);
+    return true while nb.is_empty();
+    return false while sb.len() < nb.len();
+    let limit = sb.len() - nb.len() + 1usize;
+    for i in 0usize..limit {
+        var matched = true;
+        for j in 0usize..nb.len() {
+            if sb[i + j].* != nb[j].* {
+                matched = false;
+                break;
+            }
+        }
+        return true while matched;
+    }
+    false
+}
+
+fn path_basename_str(path: str) -> str {
+    let sb = str_as_bytes(path);
+    var last_slash: ?usize = null;
+    for i in 0usize..sb.len() {
+        if sb[i].* == 0x2Fu8 { -- '/'
+            last_slash = i;
+        }
+    }
+    if last_slash is idx? do {
+        if idx + 1usize < sb.len() {
+            let tail = sb.slice(idx + 1usize, sb.len()).unwrap();
+            std.text.from_utf8(tail.ref) match {
+                t! => t,
+                error _ => path,
+            }
+        } else {
+            path
+        }
+    } else {
+        path
+    }
+}
+
+fn path_dirname_string(path: str) -> !AllocErr String {
+    let sb = str_as_bytes(path);
+    var last_slash: ?usize = null;
+    for i in 0usize..sb.len() {
+        if sb[i].* == 0x2Fu8 {
+            last_slash = i;
+        }
+    }
+    if last_slash is idx? do {
+        let head = sb.slice(0usize, idx).unwrap();
+        std.text.from_utf8(head.ref) match {
+            t! => String.try_from_str(t),
+            error _ => String.try_from_str("."),
+        }
+    } else {
+        String.try_from_str(".")
+    }
+}
+
+fn join_dir_and_name(dir: str, name: str) -> !AllocErr String {
+    let db = str_as_bytes(dir);
+    let nb = str_as_bytes(name);
+    var buf = Vec<u8>.try_with_capacity(db.len() + nb.len() + 1usize)!;
+    buf.try_extend_from_slice(db)!;
+    if not db.is_empty() and db[db.len() - 1usize].* != 0x2Fu8 {
+        buf.try_push(0x2Fu8)!;
+    }
+    buf.try_extend_from_slice(nb)!;
+    let bs = buf.as_slice();
+    let joined = std.text.from_utf8(bs.ref) match {
+        t! => t,
+        error _ => name,
+    }
+    String.try_from_str(joined)
+}
+
+{-
+    Extract shared-library paths referenced inside a GNU `ld` ASCII linker script
+    (`GROUP ( ... )` / `INPUT ( ... )`, including `AS_NEEDED ( ... )` entries),
+    such as `/usr/lib/libm.so` -> `/usr/lib/libm.so.6`.
+-}
+pub fn parse_gnu_ld_script_paths(bytes: Slice<u8>) -> !AllocErr Vec<String> {
+    var out = Vec<String>.new();
+    return out while is_elf_magic(bytes) or bytes.len() > 65536usize;
+
+    -- Strip `/* ... */` comments into a clean token buffer.
+    var cleaned = Vec<u8>.try_with_capacity(bytes.len())!;
+    var i: usize = 0usize;
+    while i < bytes.len() {
+        if i + 1usize < bytes.len() and bytes[i].* == 0x2Fu8 and bytes[i + 1usize].* == 0x2Au8 {
+            i += 2usize;
+            while i + 1usize < bytes.len() and not (bytes[i].* == 0x2Au8 and bytes[i + 1usize].* == 0x2Fu8) {
+                i += 1usize;
+            }
+            if i + 1usize < bytes.len() {
+                i += 2usize;
+            }
+            cleaned.try_push(0x20u8)!;
+        } else {
+            cleaned.try_push(bytes[i].*)!;
+            i += 1usize;
+        }
+    }
+
+    -- Tokenize on whitespace, `(`, `)`, `,`, `;` and scan inside `GROUP(...)` / `INPUT(...)`.
+    var tokens = Vec<String>.new();
+    var pos: usize = 0usize;
+    let cl = cleaned.as_slice();
+    while pos < cl.len() {
+        let b = cl[pos].*;
+        if b == 0x20u8 or b == 0x09u8 or b == 0x0Au8 or b == 0x0Du8 or b == 0x2Cu8 or b == 0x3Bu8 {
+            pos += 1usize;
+            continue;
+        }
+        if b == 0x28u8 {
+            tokens.try_push(String.try_from_str("(")!)!;
+            pos += 1usize;
+            continue;
+        }
+        if b == 0x29u8 {
+            tokens.try_push(String.try_from_str(")")!)!;
+            pos += 1usize;
+            continue;
+        }
+        let start = pos;
+        while pos < cl.len() {
+            let c = cl[pos].*;
+            break while c == 0x20u8 or c == 0x09u8 or c == 0x0Au8 or c == 0x0Du8 or c == 0x2Cu8 or c == 0x3Bu8
+                or c == 0x28u8 or c == 0x29u8;
+            pos += 1usize;
+        }
+        if std.text.from_utf8(cl.slice(start, pos).unwrap().ref) is tok! do {
+            tokens.try_push(String.try_from_str(tok)!)!;
+        }
+    }
+
+    var ti: usize = 0usize;
+    while ti < tokens.len() {
+        let kw = tokens.get_ref(ti).unwrap().as_str();
+        if kw == "GROUP" or kw == "INPUT" {
+            ti += 1usize;
+            if ti < tokens.len() and tokens.get_ref(ti).unwrap().as_str() == "(" {
+                var depth: usize = 1usize;
+                ti += 1usize;
+                while ti < tokens.len() and depth > 0usize {
+                    let cur = tokens.get_ref(ti).unwrap().as_str();
+                    if cur == "(" {
+                        depth += 1usize;
+                    } else if cur == ")" {
+                        depth -= 1usize;
+                    } else if cur != "AS_NEEDED" and str_contains_sub(cur, ".so") {
+                        out.try_push(String.try_from_str(cur)!)!;
+                    }
+                    ti += 1usize;
+                }
+                continue;
+            }
+        }
+        ti += 1usize;
+    }
+    out
+}
+
+{-
+    Resolve a `-l<name>` / `-l:<filename>` / direct `.so` library specification across
+    user `-L` directories and standard target sysroot library search paths.
+-}
+pub fn resolve_shared_library_path(
+    lib_spec: str,
+    extra_search_dirs: Slice<str>,
+    arch: ElfArch,
+) -> !AllocErr ?String {
+    return null while lib_spec.is_empty();
+    let lib_name = if str_starts_with_bytes(lib_spec, "-l") {
+        let sb = str_as_bytes(lib_spec);
+        let tail = sb.slice(2usize, sb.len()).unwrap();
+        std.text.from_utf8(tail.ref) match {
+            t! => t,
+            error _ => lib_spec,
+        }
+    } else {
+        lib_spec
+    }
+    return null while lib_name.is_empty();
+
+    -- Direct path specification containing '/'
+    if str_contains_byte(lib_name, 0x2Fu8) {
+        if std.fs.path_exists(lib_name) {
+            return String.try_from_str(lib_name)!;
+        }
+        return null;
+    }
+
+    let is_colon = str_starts_with_bytes(lib_name, ":");
+    let colon_name = if is_colon {
+        let sb = str_as_bytes(lib_name);
+        let tail = sb.slice(1usize, sb.len()).unwrap();
+        std.text.from_utf8(tail.ref) match {
+            t! => t,
+            error _ => lib_name,
+        }
+    } else {
+        lib_name
+    }
+
+    let lib_so_name = if is_colon {
+        String.try_from_str(colon_name)!
+    } else {
+        let sb = str_as_bytes(lib_name);
+        var buf = Vec<u8>.try_with_capacity(sb.len() + 6usize)!;
+        buf.try_extend_from_slice(str_as_bytes("lib"))!;
+        buf.try_extend_from_slice(sb)!;
+        buf.try_extend_from_slice(str_as_bytes(".so"))!;
+        let bs = buf.as_slice();
+        let s_txt = std.text.from_utf8(bs.ref) match {
+            t! => t,
+            error _ => lib_name,
+        }
+        String.try_from_str(s_txt)!
+    }
+    let has_so_suffix = str_contains_sub(lib_name, ".so");
+
+    -- Search user `-L` directories first, then standard Linux multiarch/sysroot dirs.
+    for i in 0usize..extra_search_dirs.len() {
+        let raw_dir = extra_search_dirs[i].*;
+        continue while raw_dir.is_empty();
+        let dir = if str_starts_with_bytes(raw_dir, "-L") {
+            let db = str_as_bytes(raw_dir);
+            let tail = db.slice(2usize, db.len()).unwrap();
+            std.text.from_utf8(tail.ref) match {
+                t! => t,
+                error _ => raw_dir,
+            }
+        } else {
+            raw_dir
+        }
+        let cand = join_dir_and_name(dir, lib_so_name.as_str())!;
+        if std.fs.path_exists(cand.as_str()) {
+            return cand;
+        }
+        if not is_colon and has_so_suffix {
+            let exact = join_dir_and_name(dir, lib_name)!;
+            if std.fs.path_exists(exact.as_str()) {
+                return exact;
+            }
+        }
+    }
+
+    let sys_dirs = arch match {
+        .x86_64 => [
+            "/lib/x86_64-linux-gnu",
+            "/usr/lib/x86_64-linux-gnu",
+            "/lib64",
+            "/usr/lib64",
+            "/lib",
+            "/usr/lib",
+        ],
+        .aarch64 => [
+            "/lib/aarch64-linux-gnu",
+            "/usr/lib/aarch64-linux-gnu",
+            "/lib64",
+            "/usr/lib64",
+            "/lib",
+            "/usr/lib",
+        ],
+    }
+    for i in 0usize..sys_dirs.len() {
+        let dir = sys_dirs[i].*;
+        let cand = join_dir_and_name(dir, lib_so_name.as_str())!;
+        if std.fs.path_exists(cand.as_str()) {
+            return cand;
+        }
+        if not is_colon and has_so_suffix {
+            let exact = join_dir_and_name(dir, lib_name)!;
+            if std.fs.path_exists(exact.as_str()) {
+                return exact;
+            }
+        }
+    }
+    null
+}
+
+{-
+    Resolve and import all external shared libraries specified via `-L` / `-l`
+    (including GNU `ld` `GROUP`/`INPUT` linker scripts such as `/usr/lib/libm.so`),
+    deduplicating by resolved `DT_SONAME`.
+-}
+pub fn resolve_external_shared_libs(
+    extra_libs: Slice<str>,
+    extra_search_dirs: Slice<str>,
+    arch: ElfArch,
+    strings: *StringPool,
+) -> ![AllocErr, CffiImportErr] Vec<SharedLibraryImport>
+where
+    outcomes strings.intern_outcomes() and read(extra_libs, extra_search_dirs),
+{
+    var libs = Vec<SharedLibraryImport>.new();
+    for i in 0usize..extra_libs.len() {
+        let lib_spec = extra_libs[i].*;
+        continue while lib_spec.is_empty();
+        let path? = resolve_shared_library_path(lib_spec, extra_search_dirs, arch)! else {
+            return error CffiImportErr.InvalidSharedLibrary;
+        }
+        let raw_bytes = std.fs.read(path.as_str())! {
+            _ => return error CffiImportErr.InvalidSharedLibrary,
+        }
+        if is_elf_magic(raw_bytes.as_slice()) {
+            let fallback_soname = path_basename_str(path.as_str());
+            let imp =
+                import_shared_library(
+                    raw_bytes.as_slice(),
+                    fallback_soname,
+                    strings,
+                    .expected_arch = arch,
+                    .prefer_elf_soname = true,
+                )!;
+            var dup = false;
+            for k in 0usize..libs.len() {
+                if libs.get_ref(k).unwrap().soname.* == imp.soname {
+                    dup = true;
+                    break;
+                }
+            }
+            if not dup {
+                libs.try_push(imp)!;
+            }
+        } else {
+            let script_paths = parse_gnu_ld_script_paths(raw_bytes.as_slice())!;
+            return error CffiImportErr.InvalidSharedLibrary while script_paths.is_empty();
+            let base_dir = path_dirname_string(path.as_str())!;
+            var loaded_any = false;
+            for sp_i in 0usize..script_paths.len() {
+                let target_raw = script_paths.get_ref(sp_i).unwrap().as_str();
+                let target_path = if str_starts_with_bytes(target_raw, "/") {
+                    String.try_from_str(target_raw)!
+                } else {
+                    join_dir_and_name(base_dir.as_str(), target_raw)!
+                }
+                continue while not std.fs.path_exists(target_path.as_str());
+                let sub_bytes = std.fs.read(target_path.as_str())! {
+                    _ => continue,
+                }
+                continue while not is_elf_magic(sub_bytes.as_slice());
+                let fallback_soname = path_basename_str(target_path.as_str());
+                let imp =
+                    import_shared_library(
+                        sub_bytes.as_slice(),
+                        fallback_soname,
+                        strings,
+                        .expected_arch = arch,
+                        .prefer_elf_soname = true,
+                    )!;
+                loaded_any = true;
+                var dup = false;
+                for k in 0usize..libs.len() {
+                    if libs.get_ref(k).unwrap().soname.* == imp.soname {
+                        dup = true;
+                        break;
+                    }
+                }
+                if not dup {
+                    libs.try_push(imp)!;
+                }
+            }
+            return error CffiImportErr.InvalidSharedLibrary while not loaded_any;
+        }
+    }
+    libs
 }
 
 {-

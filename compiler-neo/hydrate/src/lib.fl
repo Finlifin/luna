@@ -13,10 +13,14 @@ pub use cffi_import.{
     LINUX_AARCH64_INTERP,
     LINUX_X86_64_INTERP,
     SharedLibraryImport,
+    extract_so_soname,
     gnu_hash_symbol,
     import_elf64_object,
     import_shared_library,
     import_static_archive,
+    parse_gnu_ld_script_paths,
+    resolve_external_shared_libs,
+    resolve_shared_library_path,
 }
 pub use display.{CguProductDisplay, HydrationGraphDisplay, HydrationManifestDisplay, write_sexpr_quoted}
 pub use dwarf_stream.{
@@ -348,10 +352,15 @@ pub use wasm_merge.{
     WASM_SEC_CODE,
     WASM_SEC_CUSTOM,
     WASM_SEC_DATA,
+    WASM_SEC_DATA_COUNT,
+    WASM_SEC_ELEMENT,
     WASM_SEC_EXPORT,
     WASM_SEC_FUNCTION,
+    WASM_SEC_GLOBAL,
     WASM_SEC_IMPORT,
     WASM_SEC_MEMORY,
+    WASM_SEC_START,
+    WASM_SEC_TABLE,
     WASM_SEC_TYPE,
     WasmSectionSlice,
     is_valid_wasm_header,
@@ -363,3 +372,4 @@ pub use wasm_merge.{
 
 use aarch64_tests;
 use tests;
+use wasm_and_cffi_tests;

@@ -101,4 +101,5 @@ pub use tpde.{
     try_compile_flow_tpde,
 }
 
+use simd_swizzle_sse2_tests;
 use tests;

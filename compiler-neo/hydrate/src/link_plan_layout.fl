@@ -43,11 +43,11 @@ use ids.{GlobalSecId, GlobalSymId}
 use ipra.AppliedIpraPatch;
 use layout_ext_tsp.{LayoutBlock, LayoutEdge, compute_function_ext_tsp_order}
 use link_plan_collect.{CollectedLinkGraph, LinkConfig}
-use luna_base.{Blake3Hasher, Digest256, StringPool, str_as_bytes}
+use luna_base.{Blake3Hasher, Digest256, StringPool, SymId, str_as_bytes}
 use luna_pipeline.{BB_FLAG_COLD, CguProductHeader, FLPROD_FLAG_HAS_TLS_CFFI, SectionKind}
 use std.mem.AllocErr;
 use std.prelude.*;
-use symtab.{GlobalSymbolTable, GotSlotId, PltSlotId, RANK_UNDEF, RANK_WEAK}
+use symtab.{GlobalSymbolTable, GotSlotId, PltSlotId, RANK_SHARED, RANK_UNDEF, RANK_WEAK}
 
 pub struct PlacedSection {
     pub global_sec_id: GlobalSecId,
@@ -639,21 +639,26 @@ pub fn layout_collected_link_graph(
         )!;
     var data_cursor = rels.data_size;
 
-    -- Collect deterministic live unresolved `is_extern_c` dynamic imports (empty for pure-Flurry builds)
-    -- and reserve deterministic 8B GOT slots in `.data`.
+    -- Collect deterministic live dynamic imports (external `RANK_SHARED` symbols or
+    -- unresolved `is_extern_c` imports; empty for pure-Flurry builds) and reserve 8B GOT slots.
     var dyn_sym_indices = Vec<usize>.new();
     var sym_dyn_slot = Vec<?usize>.try_with_capacity(symtab.len())!;
     var sym_got_rel_off = Vec<?u64>.try_with_capacity(symtab.len())!;
     var got_count: u32 = 0u32;
+    var has_unresolved_extern_c = false;
     for i in 0usize..symtab.len() {
         let gid = GlobalSymId.from_index(i).unwrap();
         let slot = symtab.slot_ref(gid).unwrap();
         let is_live = live_sym_flags.get(i).unwrap();
-        let is_dyn_import =
-            is_live
-                and config.allow_dynamic_extern_c
+        let is_shared_sym = slot.winner_rank() == RANK_SHARED;
+        let is_unresolved_extern_c =
+            config.allow_dynamic_extern_c
                 and slot.winner_rank() <= RANK_UNDEF
                 and slot.is_extern_c_import.*;
+        let is_dyn_import = is_live and (is_shared_sym or is_unresolved_extern_c);
+        if is_live and is_unresolved_extern_c {
+            has_unresolved_extern_c = true;
+        }
         if is_dyn_import {
             let d_idx = dyn_sym_indices.len();
             dyn_sym_indices.try_push(i)!;
@@ -679,18 +684,48 @@ pub fn layout_collected_link_graph(
         }
     }
 
-    -- Build `.dynstr` and `Elf64DynSizes` ONLY when unresolved extern-C dynamic imports exist
+    -- Build `.dynstr` and `Elf64DynSizes` ONLY when dynamic imports exist (zero dynamic sections for pure-Flurry)
     let dyn_count = dyn_sym_indices.len();
     var dynstr = Vec<u8>.new();
+    var needed_str_offs = Vec<u32>.new();
     var dyn_str_offs = Vec<u32>.try_with_capacity(dyn_count)!;
     var dyn_sizes = Elf64DynSizes.NONE;
     if dyn_count > 0usize {
+        var needed_sonames = Vec<SymId>.try_with_capacity(collected.needed_sonames.len())!;
+        var has_libc = false;
+        for ni in 0usize..collected.needed_sonames.len() {
+            let sym = collected.needed_sonames.get(ni).unwrap();
+            var dup = false;
+            for ki in 0usize..needed_sonames.len() {
+                if needed_sonames.get(ki).unwrap() == sym {
+                    dup = true;
+                    break;
+                }
+            }
+            if not dup {
+                if strings.get(sym).unwrap_or("") == LINUX_LIBC_SONAME {
+                    has_libc = true;
+                }
+                needed_sonames.try_push(sym)!;
+            }
+        }
+        let append_libc = (has_unresolved_extern_c or needed_sonames.is_empty()) and not has_libc;
+
         let raw_interp = str_as_bytes(config.arch.dynamic_interp());
-        let raw_libc = str_as_bytes(LINUX_LIBC_SONAME);
-        dynstr.try_reserve(1usize + raw_libc.len() + 1usize + dyn_count * 20usize)!;
+        dynstr.try_reserve(1usize + (needed_sonames.len() + 1usize) * 16usize + dyn_count * 20usize)!;
         dynstr.try_push(0u8)!;
-        dynstr.try_extend_from_slice(raw_libc)!;
-        dynstr.try_push(0u8)!;
+        for ni in 0usize..needed_sonames.len() {
+            let soname = strings.get(needed_sonames.get(ni).unwrap()).unwrap_or("");
+            continue while soname.is_empty();
+            needed_str_offs.try_push(dynstr.len().as(u32))!;
+            dynstr.try_extend_from_slice(str_as_bytes(soname))!;
+            dynstr.try_push(0u8)!;
+        }
+        if append_libc {
+            needed_str_offs.try_push(dynstr.len().as(u32))!;
+            dynstr.try_extend_from_slice(str_as_bytes(LINUX_LIBC_SONAME))!;
+            dynstr.try_push(0u8)!;
+        }
         for dj in 0usize..dyn_count {
             let sym_i = dyn_sym_indices.get(dj).unwrap();
             let slot = symtab.slot_ref(GlobalSymId.from_index(sym_i).unwrap()).unwrap();
@@ -699,6 +734,7 @@ pub fn layout_collected_link_graph(
             dynstr.try_extend_from_slice(str_as_bytes(name))!;
             dynstr.try_push(0u8)!;
         }
+        let dynamic_entries = needed_str_offs.len() + 11usize;
         dyn_sizes = Elf64DynSizes {
             interp_size: raw_interp.len().as(u64),
             hash_size: ((4usize + dyn_count) * 4usize).as(u64),
@@ -706,7 +742,7 @@ pub fn layout_collected_link_graph(
             dynstr_size: dynstr.len().as(u64),
             rela_dyn_size: (dyn_count * 24usize).as(u64),
             plt_size: (dyn_count * 16usize).as(u64),
-            dynamic_size: (12usize * 16usize).as(u64),
+            dynamic_size: (dynamic_entries * 16usize).as(u64),
         }
     }
 
@@ -725,11 +761,13 @@ pub fn layout_collected_link_graph(
 
         -- Keep global IDs stable for relocations. A discarded definition
         -- has no address and must not alias the first byte of the segment.
-        if slot.winner_cgu() is wc? do {
-            let gidx = cgu_sec_base.get(wc.index()).unwrap() + slot.def_section_idx.*.as(usize);
-            if gidx < total_secs and not placed.get(gidx).unwrap().alive {
-                sym_str_offs.try_push(0u32)!;
-                continue;
+        if slot.winner_rank() >= RANK_WEAK {
+            if slot.winner_cgu() is wc? do {
+                let gidx = cgu_sec_base.get(wc.index()).unwrap() + slot.def_section_idx.*.as(usize);
+                if gidx < total_secs and not placed.get(gidx).unwrap().alive {
+                    sym_str_offs.try_push(0u32)!;
+                    continue;
+                }
             }
         } else if not live_sym_flags.get(i).unwrap() {
             sym_str_offs.try_push(0u32)!;
@@ -928,9 +966,11 @@ pub fn layout_collected_link_graph(
             plt.try_extend_from_slice(stub.as_slice())!;
         }
 
-        -- `.dynamic`: eager BIND_NOW table pointing to libc.so.6 and all dynamic tables
-        var dynamic = Vec<u8>.try_with_capacity(12usize * 16usize)!;
-        push_dyn_entry(dynamic.ref, DT_NEEDED, 1u64)!;
+        -- `.dynamic`: eager BIND_NOW table with all dynamic `DT_NEEDED` SONAMEs and dynamic tables
+        var dynamic = Vec<u8>.try_with_capacity((needed_str_offs.len() + 11usize) * 16usize)!;
+        for ni in 0usize..needed_str_offs.len() {
+            push_dyn_entry(dynamic.ref, DT_NEEDED, needed_str_offs.get(ni).unwrap().as(u64))!;
+        }
         push_dyn_entry(dynamic.ref, DT_HASH, elf_layout.hash_vaddr)!;
         push_dyn_entry(dynamic.ref, DT_STRTAB, elf_layout.dynstr_vaddr)!;
         push_dyn_entry(dynamic.ref, DT_SYMTAB, elf_layout.dynsym_vaddr)!;

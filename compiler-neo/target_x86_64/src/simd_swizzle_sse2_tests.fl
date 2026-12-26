@@ -1,0 +1,899 @@
+{-
+    `luna_target_x86_64.simd_swizzle_sse2_tests` — End-to-end & native x86-64 hardware execution tests for:
+      - `SND-NAT-01`: Portable `simd_swizzle_dyn(table, idx)` across Track-1 TPDE (AVX2 + baseline)
+        and Track-2 `max-opt` (AVX2 + baseline SSE2) for:
+          * `Simd<u8, 16>` (indices `0..15`, `16`, `31`, `127`, `128`, `255` -> `>= 16` MUST produce `0`)
+          * `Simd<u8, 32>` (full cross-lane `0..31` in both directions + `32`, `63`, `127`, `128`, `255` -> `0`)
+          * `Simd<u16, 8>`, `Simd<u32, 4>`, `Simd<f32, 4>`, `Simd<u32, 8>`, `Simd<u64, 2>`
+      - `NAT-6`: Baseline x86-64 SSE2 128-bit SIMD in Track-2 `max-opt` (`IsaFeatureMask.baseline_x86_64()`):
+        verifies `lower_flow_to_mach_x86` + `allocate_chordal` + `verify_allocation` + `emit_mach_func_x86`,
+        real x86-64 hardware execution, and ZERO VEX/SSSE3/SSE4 instructions in emitted code!
+-}
+use abi.CallingConv;
+use emit_mach.{EmitMachConfig, emit_mach_func_x86}
+use isa.IsaFeatureMask;
+use isel.{IselConfig, lower_flow_to_mach_x86}
+use luna_base.{DeclId, Digest128, ExtraSlice, ItemRelSpan, PurityTier, SymId}
+use luna_flow_ir.{
+    FlowGraph,
+    FlowNodeColdRow,
+    FlowNodeFlags,
+    FlowNodeHotRow,
+    FlowOpKind,
+    FlowRegionRow,
+    FlowValId,
+    RegionKind,
+    StateChainId,
+}
+use luna_iir.{EnvAbiKind, PhysicalCodegenKey}
+use luna_mach_ir.{RegTargetConfig, allocate_chordal, verify_allocation}
+use luna_pipeline.{AtomKind, CguAtomKey, DomainId, EntryRole, HydrateGroupId, ProductPayload}
+use luna_pool.{RuntimeEnvId, SemanticPool, TermId, TypeId}
+use std.prelude.*;
+use tpde.{TpdeConfig, compile_flow_tpde}
+
+fn make_test_key(id: u32) -> CguAtomKey {
+    CguAtomKey {
+        domain: DomainId.HOST_NATIVE,
+        role: EntryRole.normal_fn,
+        kind: AtomKind.fn_unit,
+        augment_hash: Digest128.ZERO,
+        physical: PhysicalCodegenKey {
+            decl: DeclId.new(id).unwrap(),
+            erased_abi_args: Digest128.ZERO,
+            env_abi_kind: EnvAbiKind.zero_default_alloc,
+            dispatch_hash: Digest128.ZERO,
+        },
+    }
+}
+
+fn extract_first_text_bytes(payload: *ProductPayload) -> Vec<u8> {
+    if payload is .native_sections { sections, relocs: _, debug_bytes: _ } do {
+        let sec = sections.get_ref(0usize).unwrap();
+        var out = Vec<u8>.with_capacity(sec.bytes.len());
+        for i in 0usize..sec.bytes.len() {
+            out.push(sec.bytes.get(i).unwrap());
+        }
+        out
+    } else {
+        std.panic.panic("expected native_sections payload")
+    }
+}
+
+fn push_le16(out: *Vec<u8>, v: u16) {
+    out.push(builtin.math.bit_and(v, 0xFFu16).as(u8));
+    out.push(builtin.math.wrapping_shr(v, 8u32).as(u8));
+}
+
+fn push_le32(out: *Vec<u8>, v: u32) {
+    for i in 0usize..4usize {
+        out.push(builtin.math.bit_and(builtin.math.wrapping_shr(v, (i * 8usize).as(u32)), 0xFFu32).as(u8));
+    }
+}
+
+fn push_le64(out: *Vec<u8>, v: u64) {
+    for i in 0usize..8usize {
+        out.push(builtin.math.bit_and(builtin.math.wrapping_shr(v, (i * 8usize).as(u32)), 0xFFu64).as(u8));
+    }
+}
+
+fn host_is_x86_64_linux() -> bool = std.fs.path_exists("/lib64/ld-linux-x86-64.so.2");
+
+{-
+    Zero-`unsafe` x86-64 native execution harness:
+    Wraps a compiled SysV function `fn(arg0: *u8, arg1: *u8, arg2: *u8) -> u64` into a
+    minimal 1-page static ELF64 executable (`0x400000`) that calls the function with
+    `(buf0, buf1, out_buf)`, writes `[out_buf[0..out_len], rax_le64]` to stdout, and exits 0.
+-}
+fn run_x86_64_fn_3ptrs(
+    tag: str,
+    fn_code: Slice<u8>,
+    buf0: Slice<u8>,
+    buf1: Slice<u8>,
+    out_len: usize,
+) -> Tuple<Vec<u8>, u64> {
+    -- Layout in 1 static RWX PT_LOAD segment at vaddr `0x400000`:
+    --   0x000..0x040 : ELF64 Ehdr (e_entry = 0x400100)
+    --   0x040..0x078 : ELF64 Phdr (PT_LOAD RWX)
+    --   0x100..0x180 : `_start` stub calling `0x400200` and writing stdout
+    --   0x200..      : `fn_code` (up to 0x1E00 bytes)
+    --   0x2000..     : `buf0` (64B)
+    --   0x2040..     : `buf1` (64B)
+    --   0x2080..     : `out_buf` (64B)
+    --   0x20C0..     : `rax_slot` (8B)
+    std.panic.assert(fn_code.len() <= 0x1D00usize);
+    std.panic.assert(buf0.len() <= 64usize);
+    std.panic.assert(buf1.len() <= 64usize);
+    std.panic.assert(out_len <= 64usize);
+
+    let total_size: usize = 0x2100usize;
+    var img = Vec<u8>.new();
+    for _ in 0usize..total_size {
+        img.push(0u8);
+    }
+
+    -- ELF64 Header at 0x000
+    var ehdr = Vec<u8>.new();
+    ehdr.push(0x7Fu8); ehdr.push(0x45u8); ehdr.push(0x4Cu8); ehdr.push(0x46u8);
+    ehdr.push(2u8); ehdr.push(1u8); ehdr.push(1u8); ehdr.push(0u8);
+    for _ in 0usize..8usize {
+        ehdr.push(0u8);
+    }
+    push_le16(ehdr.ref, 2u16);            -- ET_EXEC
+    push_le16(ehdr.ref, 62u16);           -- EM_X86_64
+    push_le32(ehdr.ref, 1u32);            -- EV_CURRENT
+    push_le64(ehdr.ref, 0x400100u64);     -- e_entry
+    push_le64(ehdr.ref, 64u64);           -- e_phoff
+    push_le64(ehdr.ref, 0u64);            -- e_shoff
+    push_le32(ehdr.ref, 0u32);            -- e_flags
+    push_le16(ehdr.ref, 64u16);           -- e_ehsize
+    push_le16(ehdr.ref, 56u16);           -- e_phentsize
+    push_le16(ehdr.ref, 1u16);            -- e_phnum
+    push_le16(ehdr.ref, 0u16);
+    push_le16(ehdr.ref, 0u16);
+    push_le16(ehdr.ref, 0u16);
+    for i in 0usize..ehdr.len() {
+        img.set(i, ehdr.get(i).unwrap());
+    }
+
+    -- ELF64 Program Header at 0x040
+    var phdr = Vec<u8>.new();
+    push_le32(phdr.ref, 1u32);                  -- PT_LOAD
+    push_le32(phdr.ref, 7u32);                  -- PF_R | PF_W | PF_X
+    push_le64(phdr.ref, 0u64);                  -- p_offset
+    push_le64(phdr.ref, 0x400000u64);           -- p_vaddr
+    push_le64(phdr.ref, 0x400000u64);           -- p_paddr
+    push_le64(phdr.ref, total_size.as(u64));    -- p_filesz
+    push_le64(phdr.ref, total_size.as(u64));    -- p_memsz
+    push_le64(phdr.ref, 0x1000u64);             -- p_align
+    for i in 0usize..phdr.len() {
+        img.set(64usize + i, phdr.get(i).unwrap());
+    }
+
+    -- `_start` stub at 0x100 (vaddr 0x400100):
+    --   and rsp, -16                 ; 48 83 E4 F0
+    --   mov edi, 0x402000            ; BF <u32>
+    --   mov esi, 0x402040            ; BE <u32>
+    --   mov edx, 0x402080            ; BA <u32>
+    --   call 0x400200                ; E8 <rel32>
+    --   mov r8d, 0x4020C0            ; 41 B8 <u32>
+    --   mov [r8], rax                ; 49 89 00
+    --   mov eax, 1 (SYS_write)       ; B8 01 00 00 00
+    --   mov edi, 1 (stdout)          ; BF 01 00 00 00
+    --   mov esi, 0x402080            ; BE <u32>
+    --   mov edx, 72 (64B out + 8B rax); BA 48 00 00 00
+    --   syscall                      ; 0F 05
+    --   mov eax, 231 (SYS_exit_group); B8 E7 00 00 00
+    --   xor edi, edi                 ; 31 FF
+    --   syscall                      ; 0F 05
+    var stub = Vec<u8>.new();
+    stub.push(0x48u8); stub.push(0x83u8); stub.push(0xE4u8); stub.push(0xF0u8);
+    stub.push(0xBFu8); push_le32(stub.ref, 0x0040_2000u32);
+    stub.push(0xBEu8); push_le32(stub.ref, 0x0040_2040u32);
+    stub.push(0xBAu8); push_le32(stub.ref, 0x0040_2080u32);
+    let call_next_vaddr = 0x400100u64 + stub.len().as(u64) + 5u64;
+    let rel32 = (0x400200i64 - call_next_vaddr.as(i64)).as(i32)'bitvec.as(u32);
+    stub.push(0xE8u8); push_le32(stub.ref, rel32);
+    stub.push(0x41u8); stub.push(0xB8u8); push_le32(stub.ref, 0x0040_20C0u32);
+    stub.push(0x49u8); stub.push(0x89u8); stub.push(0x00u8);
+    stub.push(0xB8u8); push_le32(stub.ref, 1u32);
+    stub.push(0xBFu8); push_le32(stub.ref, 1u32);
+    stub.push(0xBEu8); push_le32(stub.ref, 0x0040_2080u32);
+    stub.push(0xBAu8); push_le32(stub.ref, 72u32);
+    stub.push(0x0Fu8); stub.push(0x05u8);
+    stub.push(0xB8u8); push_le32(stub.ref, 231u32);
+    stub.push(0x31u8); stub.push(0xFFu8);
+    stub.push(0x0Fu8); stub.push(0x05u8);
+    for i in 0usize..stub.len() {
+        img.set(0x100usize + i, stub.get(i).unwrap());
+    }
+
+    for i in 0usize..fn_code.len() {
+        img.set(0x200usize + i, fn_code[i].*);
+    }
+    for i in 0usize..buf0.len() {
+        img.set(0x2000usize + i, buf0[i].*);
+    }
+    for i in 0usize..buf1.len() {
+        img.set(0x2040usize + i, buf1[i].*);
+    }
+
+    let bin_path = std.fmt.format("/tmp/flurry_x86_simd_{}_{}", std.process.id(), tag);
+    std.fs.write_slice(bin_path.as_str(), img.as_slice()).unwrap();
+    var ch = std.process.Command.new("/bin/chmod");
+    let _ = ch.arg("+x");
+    let _ = ch.arg(bin_path.as_str());
+    let ch_out = ch.output().unwrap();
+    std.panic.assert(ch_out.status.success());
+
+    var run = std.process.Command.new(bin_path.as_str());
+    let out = run.output().unwrap();
+    let _ = std.fs.remove_file(bin_path.as_str());
+    std.panic.assert(out.status.success());
+    std.panic.assert_eq(out.stdout.len(), 72usize);
+
+    var res_buf = Vec<u8>.new();
+    for i in 0usize..out_len {
+        res_buf.push(out.stdout.get(i).unwrap());
+    }
+    var rax: u64 = 0u64;
+    for i in 0usize..8usize {
+        rax = builtin
+            .math
+            .bit_or(rax, builtin.math.wrapping_shl(out.stdout.get(64usize + i).unwrap().as(u64), (i * 8usize).as(u32)));
+    }
+    (res_buf, rax)
+}
+
+{-
+    Build `fn(table_ptr: *u8, idx_ptr: *u8, out_ptr: *u8) -> u64`:
+      t = simd_mem.loadu(table_ptr, width = lanes * elem_bytes)
+      i = simd_mem.loadu(idx_ptr, width = lanes) -- `Simd<u8, lanes>`!
+      r = simd_op.swizzle_dyn(t, i, elem_tag, lanes)
+      simd_mem.storeu(out_ptr, r, width = lanes * elem_bytes)
+      return 0
+-}
+fn build_swizzle_dyn_flow(lane_bits: u32, elem_bytes: u32, lanes: u32) -> FlowGraph {
+    let total_bytes = elem_bytes * lanes;
+    let key = make_test_key(9100u32 + lane_bits * 64u32 + lanes).physical;
+    var g = FlowGraph.new(key, SymId.new(910u32).unwrap());
+    var pool = SemanticPool.new();
+    let ty_i64 = TypeId.from_term(pool.ref, TermId.ty_i64).unwrap();
+    let cold = FlowNodeColdRow {
+        span: ItemRelSpan.SYNTHETIC,
+        origin_inst: null,
+        dialect_op: null,
+        proof_tag: 0u32,
+    }
+
+    let arg_tbl = g.alloc_region_arg_val().unwrap();
+    let arg_idx = g.alloc_region_arg_val().unwrap();
+    let arg_out = g.alloc_region_arg_val().unwrap();
+    let root_rid =
+        g
+            .append_region(
+                FlowRegionRow {
+                    kind: RegionKind.fn_region,
+                    purity_bound: PurityTier.p4,
+                    owner_node: null,
+                    parent: null,
+                    args: g.push_extra_words([arg_tbl.raw_u32(), arg_idx.raw_u32(), arg_out.raw_u32()].as_slice()),
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    g.root_region = root_rid;
+
+    let n_tbl =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.simd_mem,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root_rid,
+                    result_ty: ty_i64,
+                    data: g
+                        .encode_packet(
+                            [arg_tbl].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_i64].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [0u32, total_bytes, 0u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let v_tbl = FlowValId.out_at(n_tbl.raw_u32()).unwrap();
+
+    let n_idx =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.simd_mem,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root_rid,
+                    result_ty: ty_i64,
+                    data: g
+                        .encode_packet(
+                            [arg_idx].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_i64].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [0u32, lanes, 0u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let v_idx = FlowValId.out_at(n_idx.raw_u32()).unwrap();
+
+    let n_swz =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.simd_op,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root_rid,
+                    result_ty: ty_i64,
+                    data: g
+                        .encode_packet(
+                            [v_tbl, v_idx].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_i64].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [12u32, lane_bits, lanes, 0u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let v_swz = FlowValId.out_at(n_swz.raw_u32()).unwrap();
+
+    let n_st =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.simd_mem,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root_rid,
+                    result_ty: ty_i64,
+                    data: g
+                        .encode_packet(
+                            [arg_out, v_swz].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            Slice<TypeId>.empty(),
+                            Slice<StateChainId>.empty(),
+                            [2u32, total_bytes, 0u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+
+    let n_zero =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.const_int,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root_rid,
+                    result_ty: ty_i64,
+                    data: g
+                        .encode_packet(
+                            Slice<FlowValId>.empty(),
+                            Slice<StateChainId>.empty(),
+                            [ty_i64].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [0u32, 0u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let v_zero = FlowValId.out_at(n_zero.raw_u32()).unwrap();
+    var rrow = g.region_row(root_rid).unwrap();
+    rrow.nodes =
+        g
+            .push_extra_words(
+                [n_tbl.raw_u32(), n_idx.raw_u32(), n_swz.raw_u32(), n_st.raw_u32(), n_zero.raw_u32()].as_slice(),
+            );
+    rrow.results = g.push_extra_words([v_zero.raw_u32()].as_slice());
+    g.try_update_region_row(root_rid, rrow)! {
+        _ => std.panic.panic("update swizzle root failed"),
+    }
+    g
+}
+
+fn compile_max_opt_code(g: *FlowGraph, features: IsaFeatureMask) -> Vec<u8> {
+    let target = RegTargetConfig.x86_64_sysv();
+    var mfunc =
+        lower_flow_to_mach_x86(g, IselConfig { call_conv: CallingConv.sysv64, features: features }).unwrap();
+    let _ra = allocate_chordal(mfunc.ref, target).unwrap();
+    let _ver = verify_allocation(mfunc.ref, target).unwrap();
+    let emit_cfg = EmitMachConfig {
+        key: make_test_key(9200u32),
+        hydrate_group: HydrateGroupId.primary,
+        target: target,
+        features: features,
+        interface_hash: Digest128.ZERO,
+    }
+    let out = emit_mach_func_x86(mfunc.ref, emit_cfg).unwrap();
+    extract_first_text_bytes(out.product.payload.ref)
+}
+
+fn compile_tpde_code(g: *FlowGraph, features: IsaFeatureMask) -> Vec<u8> {
+    let cfg = TpdeConfig {
+        key: make_test_key(9201u32),
+        hydrate_group: HydrateGroupId.primary,
+        call_conv: CallingConv.sysv64,
+        features: features,
+        interface_hash: Digest128.ZERO,
+    }
+    let out = compile_flow_tpde(g, cfg).unwrap();
+    extract_first_text_bytes(out.product.payload.ref)
+}
+
+fn assert_bytes_match(actual: Slice<u8>, expected: Slice<u8>) {
+    std.panic.assert_eq(actual.len(), expected.len());
+    for i in 0usize..expected.len() {
+        std.panic.assert_eq(actual[i].*, expected[i].*);
+    }
+}
+
+test snd_nat_01_simd_swizzle_dyn_u8_16_u8_32_and_wide_lanes_tpde_and_max_opt {
+    let avx2 = IsaFeatureMask.x86_64_v3();
+    let sse2 = IsaFeatureMask.baseline_x86_64();
+
+    -- 1. `Simd<u8, 16>`: indices include in-range `0..15` AND out-of-range `16, 17, 31, 127, 128, 255`!
+    --    Previously `vpshufb` silently wrapped `16..127` mod 16; portable semantics MUST produce `0`!
+    let g_u8x16 = build_swizzle_dyn_flow(8u32, 1u32, 16u32);
+    let tbl16 = [
+        0x10u8, 0x11u8, 0x12u8, 0x13u8, 0x14u8, 0x15u8, 0x16u8, 0x17u8,
+        0x18u8, 0x19u8, 0x1Au8, 0x1Bu8, 0x1Cu8, 0x1Du8, 0x1Eu8, 0x1Fu8,
+    ];
+    let idx16 = [
+        0u8, 15u8, 16u8, 17u8, 31u8, 127u8, 128u8, 255u8,
+        7u8, 8u8, 32u8, 63u8, 1u8, 14u8, 100u8, 15u8,
+    ];
+    let exp16 = [
+        0x10u8, 0x1Fu8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+        0x17u8, 0x18u8, 0u8, 0u8, 0x11u8, 0x1Eu8, 0u8, 0x1Fu8,
+    ];
+
+    let tpde_avx_16 = compile_tpde_code(g_u8x16.ref, avx2);
+    let tpde_base_16 = compile_tpde_code(g_u8x16.ref, sse2);
+    let opt_avx_16 = compile_max_opt_code(g_u8x16.ref, avx2);
+    let opt_sse2_16 = compile_max_opt_code(g_u8x16.ref, sse2);
+
+    -- 2. `Simd<u8, 32>`: full cross-lane lookup `0..31` (low->high and high->low) + `32..255` -> `0`!
+    let g_u8x32 = build_swizzle_dyn_flow(8u32, 1u32, 32u32);
+    var tbl32 = Vec<u8>.new();
+    for i in 0usize..32usize {
+        tbl32.push((0xA0usize + i).as(u8));
+    }
+    let idx32 = [
+        31u8, 16u8, 15u8, 0u8, 32u8, 33u8, 63u8, 127u8,
+        128u8, 255u8, 20u8, 19u8, 17u8, 18u8, 30u8, 29u8,
+        0u8, 1u8, 14u8, 15u8, 16u8, 31u8, 32u8, 48u8,
+        127u8, 200u8, 5u8, 25u8, 10u8, 26u8, 12u8, 31u8,
+    ];
+    var exp32 = Vec<u8>.new();
+    for i in 0usize..32usize {
+        let k = idx32[i].*.as(usize);
+        exp32.push(if k < 32usize { tbl32.get(k).unwrap() } else { 0u8 });
+    }
+    let tpde_avx_32 = compile_tpde_code(g_u8x32.ref, avx2);
+    let tpde_base_32 = compile_tpde_code(g_u8x32.ref, sse2);
+    let opt_avx_32 = compile_max_opt_code(g_u8x32.ref, avx2);
+
+    -- 3. `Simd<u32, 4>` / `Simd<f32, 4>` (`lane_bits = 32, lanes = 4`): element indices in `Simd<u8, 4>` expanded to 4-byte lanes, `>= 4` -> 0!
+    let g_u32x4 = build_swizzle_dyn_flow(32u32, 4u32, 4u32);
+    let g_u16x8 = build_swizzle_dyn_flow(16u32, 2u32, 8u32);
+    let tbl_w4 = [
+        0x01u8, 0x02u8, 0x03u8, 0x04u8, -- lane 0
+        0x11u8, 0x12u8, 0x13u8, 0x14u8, -- lane 1
+        0x21u8, 0x22u8, 0x23u8, 0x24u8, -- lane 2
+        0x31u8, 0x32u8, 0x33u8, 0x34u8, -- lane 3
+    ];
+    let idx_w4 = [3u8, 4u8, 1u8, 127u8];
+    let exp_w4 = [
+        0x31u8, 0x32u8, 0x33u8, 0x34u8,
+        0u8, 0u8, 0u8, 0u8,
+        0x11u8, 0x12u8, 0x13u8, 0x14u8,
+        0u8, 0u8, 0u8, 0u8,
+    ];
+    let idx_u16x8 = [7u8, 8u8, 0u8, 3u8, 127u8, 255u8, 5u8, 2u8];
+    var exp_u16x8 = Vec<u8>.new();
+    for lane in 0usize..8usize {
+        let k = idx_u16x8[lane].*.as(usize);
+        exp_u16x8.push(if k < 8usize { tbl_w4[k * 2usize].* } else { 0u8 });
+        exp_u16x8.push(if k < 8usize { tbl_w4[k * 2usize + 1usize].* } else { 0u8 });
+    }
+    let tpde_avx_u32x4 = compile_tpde_code(g_u32x4.ref, avx2);
+    let opt_avx_u32x4 = compile_max_opt_code(g_u32x4.ref, avx2);
+    let opt_sse2_u32x4 = compile_max_opt_code(g_u32x4.ref, sse2);
+    let tpde_avx_u16x8 = compile_tpde_code(g_u16x8.ref, avx2);
+    let opt_avx_u16x8 = compile_max_opt_code(g_u16x8.ref, avx2);
+    let opt_sse2_u16x8 = compile_max_opt_code(g_u16x8.ref, sse2);
+
+    -- 4. `Simd<u32, 8>` (32B cross-lane wide elements!) and `Simd<u64, 2>` (16B 64-bit lanes)
+    let g_u32x8 = build_swizzle_dyn_flow(32u32, 4u32, 8u32);
+    var tbl_u32x8 = Vec<u8>.new();
+    for lane in 0usize..8usize {
+        for b in 0usize..4usize {
+            tbl_u32x8.push(((lane + 1usize) * 16usize + b + 1usize).as(u8));
+        }
+    }
+    let idx_u32x8 = [7u8, 0u8, 8u8, 4u8, 3u8, 127u8, 255u8, 6u8];
+    var exp_u32x8 = Vec<u8>.new();
+    for lane in 0usize..8usize {
+        let k = idx_u32x8[lane].*.as(usize);
+        for b in 0usize..4usize {
+            exp_u32x8.push(if k < 8usize { tbl_u32x8.get(k * 4usize + b).unwrap() } else { 0u8 });
+        }
+    }
+    let tpde_avx_u32x8 = compile_tpde_code(g_u32x8.ref, avx2);
+    let opt_avx_u32x8 = compile_max_opt_code(g_u32x8.ref, avx2);
+
+    let g_u64x2 = build_swizzle_dyn_flow(64u32, 8u32, 2u32);
+    let tbl_u64x2 = [
+        1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8,
+        9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+    ];
+    let idx_u64x2 = [1u8, 2u8];
+    let exp_u64x2 = [
+        9u8, 10u8, 11u8, 12u8, 13u8, 14u8, 15u8, 16u8,
+        0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8,
+    ];
+    let opt_avx_u64x2 = compile_max_opt_code(g_u64x2.ref, avx2);
+    let opt_sse2_u64x2 = compile_max_opt_code(g_u64x2.ref, sse2);
+
+    if host_is_x86_64_linux() {
+        let (r1, _) = run_x86_64_fn_3ptrs("tpde_avx_16", tpde_avx_16.as_slice(), tbl16.as_slice(), idx16.as_slice(), 16usize);
+        assert_bytes_match(r1.as_slice(), exp16.as_slice());
+
+        let (r2, _) = run_x86_64_fn_3ptrs("tpde_base_16", tpde_base_16.as_slice(), tbl16.as_slice(), idx16.as_slice(), 16usize);
+        assert_bytes_match(r2.as_slice(), exp16.as_slice());
+
+        let (r3, _) = run_x86_64_fn_3ptrs("opt_avx_16", opt_avx_16.as_slice(), tbl16.as_slice(), idx16.as_slice(), 16usize);
+        assert_bytes_match(r3.as_slice(), exp16.as_slice());
+
+        let (r4, _) = run_x86_64_fn_3ptrs("opt_sse2_16", opt_sse2_16.as_slice(), tbl16.as_slice(), idx16.as_slice(), 16usize);
+        assert_bytes_match(r4.as_slice(), exp16.as_slice());
+
+        let (r5, _) = run_x86_64_fn_3ptrs("tpde_avx_32", tpde_avx_32.as_slice(), tbl32.as_slice(), idx32.as_slice(), 32usize);
+        assert_bytes_match(r5.as_slice(), exp32.as_slice());
+
+        let (r6, _) = run_x86_64_fn_3ptrs("tpde_base_32", tpde_base_32.as_slice(), tbl32.as_slice(), idx32.as_slice(), 32usize);
+        assert_bytes_match(r6.as_slice(), exp32.as_slice());
+
+        let (r7, _) = run_x86_64_fn_3ptrs("opt_avx_32", opt_avx_32.as_slice(), tbl32.as_slice(), idx32.as_slice(), 32usize);
+        assert_bytes_match(r7.as_slice(), exp32.as_slice());
+
+        let (r8, _) = run_x86_64_fn_3ptrs("tpde_avx_u32x4", tpde_avx_u32x4.as_slice(), tbl_w4.as_slice(), idx_w4.as_slice(), 16usize);
+        assert_bytes_match(r8.as_slice(), exp_w4.as_slice());
+
+        let (r9, _) = run_x86_64_fn_3ptrs("opt_avx_u32x4", opt_avx_u32x4.as_slice(), tbl_w4.as_slice(), idx_w4.as_slice(), 16usize);
+        assert_bytes_match(r9.as_slice(), exp_w4.as_slice());
+
+        let (r10, _) = run_x86_64_fn_3ptrs("opt_sse2_u32x4", opt_sse2_u32x4.as_slice(), tbl_w4.as_slice(), idx_w4.as_slice(), 16usize);
+        assert_bytes_match(r10.as_slice(), exp_w4.as_slice());
+
+        let (r11, _) = run_x86_64_fn_3ptrs("tpde_avx_u16x8", tpde_avx_u16x8.as_slice(), tbl_w4.as_slice(), idx_u16x8.as_slice(), 16usize);
+        assert_bytes_match(r11.as_slice(), exp_u16x8.as_slice());
+
+        let (r12, _) = run_x86_64_fn_3ptrs("opt_avx_u16x8", opt_avx_u16x8.as_slice(), tbl_w4.as_slice(), idx_u16x8.as_slice(), 16usize);
+        assert_bytes_match(r12.as_slice(), exp_u16x8.as_slice());
+
+        let (r13, _) = run_x86_64_fn_3ptrs("opt_sse2_u16x8", opt_sse2_u16x8.as_slice(), tbl_w4.as_slice(), idx_u16x8.as_slice(), 16usize);
+        assert_bytes_match(r13.as_slice(), exp_u16x8.as_slice());
+
+        let (r14, _) = run_x86_64_fn_3ptrs("tpde_avx_u32x8", tpde_avx_u32x8.as_slice(), tbl_u32x8.as_slice(), idx_u32x8.as_slice(), 32usize);
+        assert_bytes_match(r14.as_slice(), exp_u32x8.as_slice());
+
+        let (r15, _) = run_x86_64_fn_3ptrs("opt_avx_u32x8", opt_avx_u32x8.as_slice(), tbl_u32x8.as_slice(), idx_u32x8.as_slice(), 32usize);
+        assert_bytes_match(r15.as_slice(), exp_u32x8.as_slice());
+
+        let (r16, _) = run_x86_64_fn_3ptrs("opt_avx_u64x2", opt_avx_u64x2.as_slice(), tbl_u64x2.as_slice(), idx_u64x2.as_slice(), 16usize);
+        assert_bytes_match(r16.as_slice(), exp_u64x2.as_slice());
+
+        let (r17, _) = run_x86_64_fn_3ptrs("opt_sse2_u64x2", opt_sse2_u64x2.as_slice(), tbl_u64x2.as_slice(), idx_u64x2.as_slice(), 16usize);
+        assert_bytes_match(r17.as_slice(), exp_u64x2.as_slice());
+    }
+}
+
+test nat_6_baseline_sse2_max_opt_128bit_simd_end_to_end {
+    -- Verify baseline x86-64 SSE2 (`IsaFeatureMask.baseline_x86_64()`, NO AVX2/SSSE3/SSE4.1)
+    -- lowers, register-allocates, verifies, emits, and executes 128-bit SIMD in Track-2 `max-opt`!
+    -- Function `fn(a_ptr: *u8, b_ptr: *u8, out_ptr: *u8) -> u64`:
+    --   va = loadu128(a_ptr)        (Simd<u32, 4>)
+    --   vb = loadu128(b_ptr)        (Simd<u32, 4>)
+    --   vm = mul_u32x4(va, vb)      (SSE2 pmuludq+pshufd+punpckldq lowering!)
+    --   vs = add_u32x4(vm, va)
+    --   cmp = cmplt_u32x4(va, vb)   (SSE2 sign-flip + pcmpgtd lowering!)
+    --   sel = select_u32x4(cmp, vs, vb) (SSE2 pand+pandn+por lowering!)
+    --   storeu128(out_ptr, sel)
+    --   return msb_mask_u8x16(cmp)
+    let sse2 = IsaFeatureMask.baseline_x86_64();
+    let key = make_test_key(9600u32).physical;
+    var g = FlowGraph.new(key, SymId.new(960u32).unwrap());
+    var pool = SemanticPool.new();
+    let ty_i64 = TypeId.from_term(pool.ref, TermId.ty_i64).unwrap();
+    let cold = FlowNodeColdRow {
+        span: ItemRelSpan.SYNTHETIC,
+        origin_inst: null,
+        dialect_op: null,
+        proof_tag: 0u32,
+    }
+
+    let arg_a = g.alloc_region_arg_val().unwrap();
+    let arg_b = g.alloc_region_arg_val().unwrap();
+    let arg_out = g.alloc_region_arg_val().unwrap();
+    let root_rid =
+        g
+            .append_region(
+                FlowRegionRow {
+                    kind: RegionKind.fn_region,
+                    purity_bound: PurityTier.p4,
+                    owner_node: null,
+                    parent: null,
+                    args: g.push_extra_words([arg_a.raw_u32(), arg_b.raw_u32(), arg_out.raw_u32()].as_slice()),
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    g.root_region = root_rid;
+
+    let n_a =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.simd_mem,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root_rid,
+                    result_ty: ty_i64,
+                    data: g
+                        .encode_packet(
+                            [arg_a].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_i64].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [0u32, 16u32, 0u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let v_a = FlowValId.out_at(n_a.raw_u32()).unwrap();
+
+    let n_b =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.simd_mem,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root_rid,
+                    result_ty: ty_i64,
+                    data: g
+                        .encode_packet(
+                            [arg_b].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_i64].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [0u32, 16u32, 0u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let v_b = FlowValId.out_at(n_b.raw_u32()).unwrap();
+
+    -- sub=31 (mul), lane_bits=32, lanes=4
+    let n_mul =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.simd_op,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root_rid,
+                    result_ty: ty_i64,
+                    data: g
+                        .encode_packet(
+                            [v_a, v_b].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_i64].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [31u32, 32u32, 4u32, 0u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let v_mul = FlowValId.out_at(n_mul.raw_u32()).unwrap();
+
+    -- sub=8 (add), lane_bits=32, lanes=4
+    let n_add =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.simd_op,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root_rid,
+                    result_ty: ty_i64,
+                    data: g
+                        .encode_packet(
+                            [v_mul, v_a].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_i64].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [8u32, 32u32, 4u32, 0u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let v_add = FlowValId.out_at(n_add.raw_u32()).unwrap();
+
+    -- sub=3 (cmplt_u), lane_bits=32, lanes=4
+    let n_cmp =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.simd_op,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root_rid,
+                    result_ty: ty_i64,
+                    data: g
+                        .encode_packet(
+                            [v_a, v_b].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_i64].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [3u32, 32u32, 4u32, 0u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let v_cmp = FlowValId.out_at(n_cmp.raw_u32()).unwrap();
+
+    -- sub=15 (select), lane_bits=32, lanes=4
+    let n_sel =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.simd_op,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root_rid,
+                    result_ty: ty_i64,
+                    data: g
+                        .encode_packet(
+                            [v_cmp, v_add, v_b].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_i64].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [15u32, 32u32, 4u32, 0u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let v_sel = FlowValId.out_at(n_sel.raw_u32()).unwrap();
+
+    let n_st =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.simd_mem,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root_rid,
+                    result_ty: ty_i64,
+                    data: g
+                        .encode_packet(
+                            [arg_out, v_sel].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            Slice<TypeId>.empty(),
+                            Slice<StateChainId>.empty(),
+                            [2u32, 16u32, 0u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+
+    -- sub=13 (msb_mask), lane_bits=8, lanes=16
+    let n_msk =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.simd_op,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: root_rid,
+                    result_ty: ty_i64,
+                    data: g
+                        .encode_packet(
+                            [v_cmp].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_i64].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [13u32, 8u32, 16u32, 0u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let v_msk = FlowValId.out_at(n_msk.raw_u32()).unwrap();
+    var rrow = g.region_row(root_rid).unwrap();
+    rrow.nodes =
+        g
+            .push_extra_words(
+                [
+                    n_a.raw_u32(),
+                    n_b.raw_u32(),
+                    n_mul.raw_u32(),
+                    n_add.raw_u32(),
+                    n_cmp.raw_u32(),
+                    n_sel.raw_u32(),
+                    n_st.raw_u32(),
+                    n_msk.raw_u32(),
+                ]
+                    .as_slice(),
+            );
+    rrow.results = g.push_extra_words([v_msk.raw_u32()].as_slice());
+    g.try_update_region_row(root_rid, rrow)! {
+        _ => std.panic.panic("update nat6 root failed"),
+    }
+
+    -- Must succeed on Track-2 `max-opt` with baseline SSE2 (NO downgrade to TPDE!)
+    let code_sse2 = compile_max_opt_code(g.ref, sse2);
+    std.panic.assert(not code_sse2.is_empty());
+
+    -- Verify ZERO VEX / SSSE3 / SSE4.1 instructions via `objdump` when available
+    if std.fs.path_exists("/usr/bin/objdump") {
+        let raw_path = std.fmt.format("/tmp/flurry_sse2_code_{}.bin", std.process.id());
+        std.fs.write_slice(raw_path.as_str(), code_sse2.as_slice()).unwrap();
+        var od = std.process.Command.new("/usr/bin/objdump");
+        let _ = od.arg("-D");
+        let _ = od.arg("-b");
+        let _ = od.arg("binary");
+        let _ = od.arg("-m");
+        let _ = od.arg("i386:x86-64");
+        let _ = od.arg(raw_path.as_str());
+        let rep = od.output().unwrap();
+        let _ = std.fs.remove_file(raw_path.as_str());
+        std.panic.assert(rep.status.success());
+        let dis = rep.stdout_str().unwrap();
+        std.panic.assert(not dis.contains("\tv"));
+        std.panic.assert(not dis.contains("pshufb"));
+        std.panic.assert(not dis.contains("pblendvb"));
+        std.panic.assert(not dis.contains("pmulld"));
+        std.panic.assert(not dis.contains("pcmpeqq"));
+        std.panic.assert(dis.contains("pmuludq"));
+        std.panic.assert(dis.contains("pmovmskb"));
+    }
+
+    -- Execute on real x86-64 hardware!
+    -- a = [3, 10, 0x80000000, 5], b = [7, 4, 0x90000000, 5]
+    -- Unsigned `<`: lane0 (3 < 7 -> true), lane1 (10 < 4 -> false),
+    --               lane2 (0x80000000 < 0x90000000 -> true!), lane3 (5 < 5 -> false)
+    -- Expected out:
+    --   lane0 = 3*7 + 3 = 24
+    --   lane1 = b[1]    = 4
+    --   lane2 = 0x80000000 * 0x90000000 + 0x80000000 = 0x80000000
+    --   lane3 = b[3]    = 5
+    -- Expected msb_mask = 0x0F0F (lanes 0 & 2 all-ones, lanes 1 & 3 all-zeros)
+    if host_is_x86_64_linux() {
+        var buf_a = Vec<u8>.new();
+        push_le32(buf_a.ref, 3u32);
+        push_le32(buf_a.ref, 10u32);
+        push_le32(buf_a.ref, 0x8000_0000u32);
+        push_le32(buf_a.ref, 5u32);
+
+        var buf_b = Vec<u8>.new();
+        push_le32(buf_b.ref, 7u32);
+        push_le32(buf_b.ref, 4u32);
+        push_le32(buf_b.ref, 0x9000_0000u32);
+        push_le32(buf_b.ref, 5u32);
+
+        var exp_out = Vec<u8>.new();
+        push_le32(exp_out.ref, 24u32);
+        push_le32(exp_out.ref, 4u32);
+        push_le32(exp_out.ref, 0x8000_0000u32);
+        push_le32(exp_out.ref, 5u32);
+
+        let (actual_out, rax) =
+            run_x86_64_fn_3ptrs("nat6_sse2", code_sse2.as_slice(), buf_a.as_slice(), buf_b.as_slice(), 16usize);
+        assert_bytes_match(actual_out.as_slice(), exp_out.as_slice());
+        std.panic.assert_eq(rax, 0x0F0Fu64);
+    }
+
+    -- Also verify 256-bit SIMD still cleanly rejects on baseline SSE2 (requires AVX2)
+    let g_32b = build_swizzle_dyn_flow(8u32, 1u32, 32u32);
+    let rej = lower_flow_to_mach_x86(g_32b.ref, IselConfig { call_conv: CallingConv.sysv64, features: sse2 });
+    std.panic.assert(rej matches error _);
+}

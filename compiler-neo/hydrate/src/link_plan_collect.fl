@@ -6,6 +6,7 @@
       3. Zero-payload 1-WL Safe ICF
       4. Bottom-up IPRA with hard `CertifiedBound` monotonic gate
 -}
+use cffi_import.resolve_external_shared_libs;
 use elf64_emit.{DEFAULT_BASE_VADDR, ElfArch, verify_zero_flurry_tls_for_arch}
 use errors.HydrateErr;
 use gc_icf.{GcSecNode, IcfSectionInput, run_gc_sections, run_safe_icf}
@@ -23,7 +24,16 @@ use luna_pipeline.{
 }
 use std.mem.AllocErr;
 use std.prelude.*;
-use symtab.{GlobalSymbolTable, RANK_STRONG, RANK_UNDEF, RANK_WEAK, SymbolDefRecord, hash_sym_name}
+use symtab.{
+    GlobalSymbolTable,
+    MAX_FILE_PRIO,
+    RANK_SHARED,
+    RANK_STRONG,
+    RANK_UNDEF,
+    RANK_WEAK,
+    SymbolDefRecord,
+    hash_sym_name,
+}
 
 pub struct LinkConfig {
     pub arch: ElfArch = ElfArch.x86_64,
@@ -37,6 +47,9 @@ pub struct LinkConfig {
     pub emit_got_for_globals: bool = false,
     pub fast_debug_link: bool = false,
     pub allow_dynamic_extern_c: bool = true,
+    pub needed_libs: Slice<str> = Slice<str>.empty(),
+    pub extra_search_dirs: Slice<str> = Slice<str>.empty(),
+    pub extra_libs: Slice<str> = Slice<str>.empty(),
 }
 
 derive Clone, Copy, Eq, Debug for LinkConfig;
@@ -55,6 +68,9 @@ impl LinkConfig {
             emit_got_for_globals: false,
             fast_debug_link: false,
             allow_dynamic_extern_c: true,
+            needed_libs: Slice<str>.empty(),
+            extra_search_dirs: Slice<str>.empty(),
+            extra_libs: Slice<str>.empty(),
         }
     }
 
@@ -71,6 +87,9 @@ impl LinkConfig {
             emit_got_for_globals: false,
             fast_debug_link: true,
             allow_dynamic_extern_c: true,
+            needed_libs: Slice<str>.empty(),
+            extra_search_dirs: Slice<str>.empty(),
+            extra_libs: Slice<str>.empty(),
         }
     }
 
@@ -96,6 +115,24 @@ impl LinkConfig {
         next
     }
 
+    pub pure fn with_needed_libs(self, libs: Slice<str>) -> &self &libs Self {
+        var next = self;
+        next.needed_libs = libs;
+        next
+    }
+
+    pub pure fn with_extra_search_dirs(self, dirs: Slice<str>) -> &self &dirs Self {
+        var next = self;
+        next.extra_search_dirs = dirs;
+        next
+    }
+
+    pub pure fn with_extra_libs(self, libs: Slice<str>) -> &self &libs Self {
+        var next = self;
+        next.extra_libs = libs;
+        next
+    }
+
     pub pure fn default_exec_with_got() -> Self = Self.default_exec().with_got();
 }
 
@@ -111,6 +148,7 @@ pub struct CollectedLinkGraph {
     pub icf_folded_count: usize,
     pub ipra_saved_bytes: u64,
     pub applied_ipra_patches: Vec<AppliedIpraPatch>,
+    pub needed_sonames: Vec<SymId>,
 }
 
 struct SymtabRegistration {
@@ -119,6 +157,14 @@ struct SymtabRegistration {
     symtab: GlobalSymbolTable,
     cgu_import_sym_ids: Vec<Vec<GlobalSymId>>,
     entry_gid: ?GlobalSymId,
+    needed_sonames: Vec<SymId>,
+}
+
+fn push_unique_sym(out: *Vec<SymId>, sym: SymId) -> !AllocErr void {
+    for i in 0usize..out.len() {
+        return while out.get(i).unwrap() == sym;
+    }
+    out.try_push(sym)
 }
 
 fn register_global_symbols(
@@ -201,6 +247,54 @@ fn register_global_symbols(
         cgu_import_sym_ids.try_push(imp_ids)!;
     }
 
+    -- Register explicit `needed_libs` and `-L`/`-l` external shared libraries via `cffi_import`.
+    var needed_sonames = Vec<SymId>.new();
+    for ni in 0usize..config.needed_libs.len() {
+        let soname_str = config.needed_libs[ni].*;
+        continue while soname_str.is_empty();
+        let sym = strings.try_intern(soname_str)! {
+            _ => return error HydrateErr.BudgetExhausted,
+        }
+        push_unique_sym(needed_sonames.ref, sym)!;
+    }
+    if not config.extra_libs.is_empty() {
+        let shared_libs =
+            resolve_external_shared_libs(
+                config.extra_libs,
+                config.extra_search_dirs,
+                config.arch,
+                strings,
+            )! {
+                _ => return error HydrateErr.ExternalObjectUnsupported,
+            }
+        let shared_cgu = InputCguId.new(MAX_FILE_PRIO).unwrap();
+        for li in 0usize..shared_libs.len() {
+            let lib = shared_libs.get_ref(li).unwrap();
+            push_unique_sym(needed_sonames.ref, lib.soname.*)!;
+            for ei in 0usize..lib.exported_symbols.len() {
+                let sym = lib.exported_symbols.get(ei).unwrap();
+                let text = strings.get(sym).unwrap_or("");
+                let _ =
+                    symtab
+                        .try_register(
+                            SymbolDefRecord {
+                                name: sym,
+                                name_text_hash: hash_sym_name(text),
+                                rank: RANK_SHARED,
+                                cgu: shared_cgu,
+                                local_idx: li.as(u32),
+                                section_idx: 0u32,
+                                offset: 0u32,
+                                size: 0u64,
+                                is_flurry_cgu: false,
+                                is_extern_c_import: false,
+                                interface_hash: null,
+                            },
+                        )!;
+            }
+        }
+    }
+
     -- Check interface_hash contracts on imported references
     for cgu_i in 0usize..cgu_count {
         let h = headers[cgu_i].*;
@@ -235,6 +329,7 @@ fn register_global_symbols(
         symtab: symtab,
         cgu_import_sym_ids: cgu_import_sym_ids,
         entry_gid: entry_gid,
+        needed_sonames: needed_sonames,
     }
 }
 
@@ -343,7 +438,7 @@ fn run_ipra_stage(
                     continue while target_h.key.kind.* == .data_unit;
                     call_pairs.try_push((cgu_i.as(u32), wc.raw_u32()))!;
                 }
-            } else if slot.is_extern_c_import.* {
+            } else if slot.is_extern_c_import.* or slot.winner_rank() == RANK_SHARED {
                 summary.abi_flags = builtin.math.bit_or(summary.abi_flags, IPRA_FLAG_EXTERN_C);
             }
         }
@@ -369,7 +464,10 @@ pub fn collect_link_graph(
     headers: Slice<*CguProductHeader>,
     strings: *StringPool,
     config: LinkConfig,
-) -> ![AllocErr, HydrateErr] CollectedLinkGraph {
+) -> ![AllocErr, HydrateErr] CollectedLinkGraph
+where
+    outcomes strings.intern_outcomes() and read(headers, headers'reach, config'reach) and write(headers, headers'reach),
+{
     let cgu_count = headers.len();
     var reg = register_global_symbols(headers, strings, config)!;
     let total_secs = reg.total_secs;
@@ -494,6 +592,7 @@ pub fn collect_link_graph(
         icf_folded_count: icf_folded_count,
         ipra_saved_bytes: ipra_saved_bytes,
         applied_ipra_patches: applied_ipra_patches,
+        needed_sonames: reg.needed_sonames,
     }
 }
 
@@ -507,7 +606,10 @@ pub fn find_unresolved_symbols_in_headers(
     headers: Slice<*CguProductHeader>,
     strings: *StringPool,
     config: LinkConfig,
-) -> !AllocErr Vec<SymId> {
+) -> !AllocErr Vec<SymId>
+where
+    outcomes strings.intern_outcomes() and read(headers, headers'reach, config'reach),
+{
     var missing = Vec<SymId>.new();
     let cgu_count = headers.len();
     var cgu_sec_base = Vec<usize>.try_with_capacity(cgu_count)!;
@@ -588,6 +690,54 @@ pub fn find_unresolved_symbols_in_headers(
             imp_ids.try_push(gid)!;
         }
         cgu_import_sym_ids.try_push(imp_ids)!;
+    }
+
+    if not config.extra_libs.is_empty() {
+        let libs_res =
+            resolve_external_shared_libs(
+                config.extra_libs,
+                config.extra_search_dirs,
+                config.arch,
+                strings,
+            );
+        libs_res match {
+            shared_libs! => {
+                let shared_cgu = InputCguId.new(MAX_FILE_PRIO).unwrap();
+                for li in 0usize..shared_libs.len() {
+                    let lib = shared_libs.get_ref(li).unwrap();
+                    for ei in 0usize..lib.exported_symbols.len() {
+                        let sym = lib.exported_symbols.get(ei).unwrap();
+                        let text = strings.get(sym).unwrap_or("");
+                        let reg_res =
+                            symtab
+                                .try_register(
+                                    SymbolDefRecord {
+                                        name: sym,
+                                        name_text_hash: hash_sym_name(text),
+                                        rank: RANK_SHARED,
+                                        cgu: shared_cgu,
+                                        local_idx: li.as(u32),
+                                        section_idx: 0u32,
+                                        offset: 0u32,
+                                        size: 0u64,
+                                        is_flurry_cgu: false,
+                                        is_extern_c_import: false,
+                                        interface_hash: null,
+                                    },
+                                );
+                        reg_res match {
+                            _! => {},
+                            error AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
+                            error AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
+                            error _ => continue,
+                        }
+                    }
+                }
+            },
+            error AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
+            error AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
+            error _ => {},
+        }
     }
 
     let entry_sym = strings.lookup(config.entry_symbol);

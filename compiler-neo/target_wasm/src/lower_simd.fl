@@ -91,7 +91,100 @@ where
                 body.try_simd_op(WasmSimdNullaryOp.v128_andnot)!;
                 body.try_local_set(dst)!;
             },
-            sub >= 1u32 and sub <= 12u32 => {
+            sub == 12u32 => {
+                -- `12=simd_swizzle_dyn`: portable element lookup (`idx < lanes ? table[idx] : 0`)
+                -- for 128-bit SIMD across 8/16/32/64-bit lanes (`i8x16.swizzle` + index expansion).
+                let v1? = graph.packet_val_in(pkt, 1usize) else { return error WasmErr.MalformedFlowGraph; }
+                let lane_bits = graph.packet_aux(pkt, 1usize).unwrap_or(8u32);
+                let lanes_aux = graph.packet_aux(pkt, 2usize).unwrap_or(16u32);
+                let lb = when {
+                    lane_bits >= 64u32 => 8u32,
+                    lane_bits >= 32u32 => 4u32,
+                    lane_bits >= 16u32 => 2u32,
+                    else => 1u32,
+                }
+                let lanes = if lanes_aux == 0u32 { 16u32 / lb } else { lanes_aux }
+                let byte_limit = lanes * lb;
+                return error WasmErr.UnsupportedFlowOp while byte_limit > 16u32;
+
+                let a_loc = self.try_ensure_vec_val(body, v0)!;
+                let b_loc = self.try_ensure_vec_val(body, v1)!;
+                let dst = self.try_ensure_vec_node_out(body, nid)!;
+
+                if lb == 1u32 and lanes == 16u32 {
+                    body.try_local_get(a_loc)!;
+                    body.try_local_get(b_loc)!;
+                    body.try_simd_op(WasmSimdNullaryOp.i8x16_swizzle)!;
+                    body.try_local_set(dst)!;
+                } else {
+                    -- Clamp `idx >= lanes` to `0xFF`, scale by `lb`, replicate each byte `lb` times,
+                    -- and OR intra-lane offsets (`[0..lb-1]`, with `0xFF` past `byte_limit`).
+                    let tmp_idx = body.try_alloc_local(types.ValType.v128)!;
+                    let tmp_lim = body.try_alloc_local(types.ValType.v128)!;
+                    body.try_i32_const(lanes.as(i32))!;
+                    body.try_simd_op(WasmSimdNullaryOp.i8x16_splat)!;
+                    body.try_local_set(tmp_lim)!;
+
+                    -- `oob = (min_u(idx, lanes) == lanes)` -> `0xFF` if `idx >= lanes` else `0x00`
+                    body.try_local_get(b_loc)!;
+                    body.try_local_get(tmp_lim)!;
+                    body.try_simd_op(WasmSimdNullaryOp.i8x16_min_u)!;
+                    body.try_local_get(tmp_lim)!;
+                    body.try_simd_op(WasmSimdNullaryOp.i8x16_eq)!;
+                    body.try_local_set(tmp_lim)!; -- reuse `tmp_lim` as `oob`
+
+                    body.try_local_get(b_loc)!;
+                    body.try_local_set(tmp_idx)!;
+                    if lb >= 2u32 {
+                        body.try_local_get(tmp_idx)!;
+                        body.try_local_get(tmp_idx)!;
+                        body.try_simd_op(WasmSimdNullaryOp.i8x16_add)!;
+                        body.try_local_set(tmp_idx)!;
+                    }
+                    if lb >= 4u32 {
+                        body.try_local_get(tmp_idx)!;
+                        body.try_local_get(tmp_idx)!;
+                        body.try_simd_op(WasmSimdNullaryOp.i8x16_add)!;
+                        body.try_local_set(tmp_idx)!;
+                    }
+                    if lb >= 8u32 {
+                        body.try_local_get(tmp_idx)!;
+                        body.try_local_get(tmp_idx)!;
+                        body.try_simd_op(WasmSimdNullaryOp.i8x16_add)!;
+                        body.try_local_set(tmp_idx)!;
+                    }
+                    body.try_local_get(tmp_idx)!;
+                    body.try_local_get(tmp_lim)!;
+                    body.try_simd_op(WasmSimdNullaryOp.v128_or)!;
+
+                    if lb > 1u32 {
+                        var rep_mask = Array<u8, 16usize>.from_repeat(0xFFu8);
+                        var off_mask = Array<u8, 16usize>.from_repeat(0xFFu8);
+                        for bi in 0u32..byte_limit {
+                            rep_mask[bi.as(usize)].* = (bi / lb).as(u8);
+                            off_mask[bi.as(usize)].* = (bi % lb).as(u8);
+                        }
+                        body.try_simd_v128_const(rep_mask)!;
+                        body.try_simd_op(WasmSimdNullaryOp.i8x16_swizzle)!;
+                        body.try_simd_v128_const(off_mask)!;
+                        body.try_simd_op(WasmSimdNullaryOp.v128_or)!;
+                    } else if byte_limit < 16u32 {
+                        var tail_mask = Array<u8, 16usize>.from_repeat(0xFFu8);
+                        for bi in 0u32..byte_limit {
+                            tail_mask[bi.as(usize)].* = 0u8;
+                        }
+                        body.try_simd_v128_const(tail_mask)!;
+                        body.try_simd_op(WasmSimdNullaryOp.v128_or)!;
+                    }
+                    body.try_local_set(tmp_idx)!;
+
+                    body.try_local_get(a_loc)!;
+                    body.try_local_get(tmp_idx)!;
+                    body.try_simd_op(WasmSimdNullaryOp.i8x16_swizzle)!;
+                    body.try_local_set(dst)!;
+                }
+            },
+            sub >= 1u32 and sub <= 11u32 => {
                 let v1? = graph.packet_val_in(pkt, 1usize) else { return error WasmErr.MalformedFlowGraph; }
                 let a_loc = self.try_ensure_vec_val(body, v0)!;
                 let b_loc = self.try_ensure_vec_val(body, v1)!;
@@ -106,8 +199,7 @@ where
                     8u32 => WasmSimdNullaryOp.i8x16_add,
                     9u32 => WasmSimdNullaryOp.i8x16_sub,
                     10u32 => WasmSimdNullaryOp.i8x16_min_u,
-                    11u32 => WasmSimdNullaryOp.i8x16_max_u,
-                    _ => WasmSimdNullaryOp.i8x16_swizzle,
+                    _ => WasmSimdNullaryOp.i8x16_max_u,
                 }
                 body.try_local_get(a_loc)!;
                 body.try_local_get(b_loc)!;

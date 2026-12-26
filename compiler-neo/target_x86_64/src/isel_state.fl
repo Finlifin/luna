@@ -601,30 +601,39 @@ where
         tmp
     }
 
-    {- Coerce a `FlowValId` to `RegClass.vec256`, reloading from a GPR64 16B/32B slot pointer if needed. -}
+    fn simd_vec_class(*self) -> RegClass =
+        if self.features.avx2.* { RegClass.vec256 } else { RegClass.vec128 };
+
+    {- Coerce a `FlowValId` to the active SIMD vector class (`vec256` on AVX2, `vec128` on baseline SSE2), reloading from a GPR64 16B/32B slot pointer if needed. -}
     fn try_get_val_as_vec256(
         *self,
         insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
         fv: FlowValId,
         .width_bytes: u32 = 32u32,
     ) -> ![AllocErr, X86CodegenErr] VReg {
-        let v = self.try_get_val_vreg(fv, RegClass.vec256)!;
-        if self.func.vreg_class(v) == RegClass.vec256 {
+        let vcls = self.simd_vec_class();
+        let v = self.try_get_val_vreg(fv, vcls)!;
+        let cur_cls = self.func.vreg_class(v);
+        if cur_cls == RegClass.vec256 or cur_cls == RegClass.vec128 {
             return v;
         }
-        let vec_v = self.func.try_new_vreg(RegClass.vec256)! {
+        let vec_v = self.func.try_new_vreg(vcls)! {
             _ => return error X86CodegenErr.MachIrFailure,
         }
         var rf = MachInstFlags.empty();
         rf.has_mem_read = true;
-        -- A pointer-backed ABI input can be exactly one XMM wide.
-        let load = if width_bytes <= 16u32 { X86MachOp.vmovdqu_xm } else { X86MachOp.vmovdqu_ym }
+        -- A pointer-backed ABI input can be exactly one XMM wide (or baseline SSE2).
+        let load = if width_bytes <= 16u32 or not self.features.avx2.* {
+            X86MachOp.vmovdqu_xm
+        } else {
+            X86MachOp.vmovdqu_ym
+        }
         let id = self
             .func
             .try_push_inst(
                 load.code(),
                 [
-                    MachOperand.def_reg(vec_v, RegClass.vec256),
+                    MachOperand.def_reg(vec_v, vcls),
                     MachOperand.use_reg(v, RegClass.gpr64),
                     MachOperand.imm_i32(0i32),
                 ]
@@ -637,7 +646,7 @@ where
         vec_v
     }
 
-    {- Coerce a `FlowValId` to `RegClass.gpr64`, spilling a `vec256` into a 32B stack slot and yielding its pointer if needed. -}
+    {- Coerce a `FlowValId` to `RegClass.gpr64`, spilling a `vec256`/`vec128` into a 32B/16B stack slot and yielding its pointer if needed. -}
     fn try_get_val_as_gpr64_or_vec_slot(
         *self,
         insts: *Vec<MachInstId, .A = A, .allocator = alloc>,
@@ -649,10 +658,15 @@ where
         if cls == RegClass.gpr64 or (scalar_xmm and cls == RegClass.vec128) {
             return v;
         }
+        let is_128 = cls == RegClass.vec128;
         let slot_id = self
             .func
             .try_add_spill_slot(
-                SpillSlotDesc { size_bytes: 32u32, align_bytes: 16u32, kind: SpillSlotKind.local_var },
+                SpillSlotDesc {
+                    size_bytes: if is_128 { 16u32 } else { 32u32 },
+                    align_bytes: 16u32,
+                    kind: SpillSlotKind.local_var,
+                },
             )! {
             _ => return error X86CodegenErr.MachIrFailure,
         }
@@ -671,13 +685,15 @@ where
         insts.try_push(lid)!;
         var wf = MachInstFlags.empty();
         wf.has_mem_write = true;
+        let st_op = if is_128 { X86MachOp.vmovdqu_mx } else { X86MachOp.vmovdqu_my }
+        let st_cls = if is_128 { RegClass.vec128 } else { RegClass.vec256 }
         let sid = self
             .func
             .try_push_inst(
-                X86MachOp.vmovdqu_my.code(),
+                st_op.code(),
                 [
                     MachOperand.use_reg(ptr_v, RegClass.gpr64),
-                    MachOperand.use_reg(v, RegClass.vec256),
+                    MachOperand.use_reg(v, st_cls),
                     MachOperand.imm_i32(0i32),
                 ]
                     .as_slice(),

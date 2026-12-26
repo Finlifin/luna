@@ -76,7 +76,10 @@ pub fn compute_global_link_plan(
     headers: Slice<*CguProductHeader>,
     strings: *StringPool,
     config: LinkConfig,
-) -> ![AllocErr, HydrateErr] GlobalLinkPlan {
+) -> ![AllocErr, HydrateErr] GlobalLinkPlan
+where
+    outcomes strings.intern_outcomes() and read(headers, headers'reach, config'reach) and write(headers, headers'reach),
+{
     let collected = collect_link_graph(headers, strings, config)!;
     layout_collected_link_graph(headers, strings, config, collected)!
 }
@@ -255,7 +258,10 @@ pub fn find_unresolved_symbols_in_products(
     products: Slice<*CguProduct>,
     strings: *StringPool,
     config: LinkConfig,
-) -> !AllocErr Vec<SymId> {
+) -> !AllocErr Vec<SymId>
+where
+    outcomes strings.intern_outcomes() and read(products, products'reach, config'reach),
+{
     let n = products.len();
     var keys = Vec<CguAtomKey>.try_with_capacity(n)!;
     for i in 0usize..n {
@@ -286,6 +292,22 @@ pub struct LinkedElfOutput {
     cold 10,000-CGU debug builds while remaining 100% bit-for-bit identical to
     `link_path_parallel` and `link_path_streaming`!).
 -}
+fn clone_str_slice_owned(src: Slice<str>) -> !AllocErr Vec<String> {
+    var out = Vec<String>.try_with_capacity(src.len())!;
+    for i in 0usize..src.len() {
+        out.try_push(String.try_from_str(src[i].*)!)!;
+    }
+    out
+}
+
+fn owned_strings_to_strs(src: *Vec<String>) -> &src !AllocErr Vec<str> {
+    var out = Vec<str>.try_with_capacity(src.len())!;
+    for i in 0usize..src.len() {
+        out.try_push(src.get_ref(i).unwrap().as_str())!;
+    }
+    out
+}
+
 pub fn link_path_parallel_products(
     products: Slice<*CguProduct>,
     strings: *StringPool,
@@ -297,6 +319,12 @@ where
     outcomes strings.intern_io_outcomes() and read(products, products'reach, config'reach),
 {
     let entry_copy = String.try_from_str(config.entry_symbol)!;
+    let needed_owned = clone_str_slice_owned(config.needed_libs)!;
+    let search_owned = clone_str_slice_owned(config.extra_search_dirs)!;
+    let libs_owned = clone_str_slice_owned(config.extra_libs)!;
+    let needed_views = owned_strings_to_strs(needed_owned.ref)!;
+    let search_views = owned_strings_to_strs(search_owned.ref)!;
+    let libs_views = owned_strings_to_strs(libs_owned.ref)!;
     let owned_cfg = LinkConfig {
         arch: config.arch,
         base_vaddr: config.base_vaddr,
@@ -309,6 +337,9 @@ where
         emit_got_for_globals: config.emit_got_for_globals,
         fast_debug_link: config.fast_debug_link,
         allow_dynamic_extern_c: config.allow_dynamic_extern_c,
+        needed_libs: needed_views.as_slice(),
+        extra_search_dirs: search_views.as_slice(),
+        extra_libs: libs_views.as_slice(),
     }
 
     let n = products.len();
@@ -366,6 +397,9 @@ where
     outcomes strings.intern_io_outcomes() and read(flprod_buffers, config'reach),
 {
     let entry_copy = String.try_from_str(config.entry_symbol)!;
+    let needed_owned = clone_str_slice_owned(config.needed_libs)!;
+    let search_owned = clone_str_slice_owned(config.extra_search_dirs)!;
+    let libs_owned = clone_str_slice_owned(config.extra_libs)!;
     let link_arch = config.arch;
     let base_vaddr = config.base_vaddr;
     let is_pie = config.is_pie;
@@ -388,6 +422,9 @@ where
     for i in 0usize..n {
         prod_ptrs.try_push(products.get_ref(i).unwrap())!;
     }
+    let needed_views = owned_strings_to_strs(needed_owned.ref)!;
+    let search_views = owned_strings_to_strs(search_owned.ref)!;
+    let libs_views = owned_strings_to_strs(libs_owned.ref)!;
     let owned_cfg = LinkConfig {
         arch: link_arch,
         base_vaddr: base_vaddr,
@@ -400,6 +437,9 @@ where
         emit_got_for_globals: emit_got_for_globals,
         fast_debug_link: fast_debug_link,
         allow_dynamic_extern_c: allow_dynamic_extern_c,
+        needed_libs: needed_views.as_slice(),
+        extra_search_dirs: search_views.as_slice(),
+        extra_libs: libs_views.as_slice(),
     }
     link_path_parallel_products(prod_ptrs.as_slice(), strings, owned_cfg)
 }

@@ -95,6 +95,7 @@ pub fn x86_post_ra_desc(raw_op: u16) -> SchedInstDesc {
         .vpbroadcastb_yr => SchedInstDesc { latency: 3u8, uops: 1u8, port_mask: 0x0020u16'bitvec },
         .tzcnt_rr64 => SchedInstDesc { latency: 2u8, uops: 2u8, port_mask: 0x0003u16'bitvec },
         .vpshufb_yyy => SchedInstDesc { latency: 2u8, uops: 1u8, port_mask: 0x0020u16'bitvec },
+        .simd_swizzle_mem => SchedInstDesc { latency: 8u8, uops: 6u8, port_mask: 0x000Fu16'bitvec },
         .vpblendvb_yyyy => SchedInstDesc { latency: 2u8, uops: 2u8, port_mask: 0x0020u16'bitvec },
         .vpmovmskb_ry
         or .vextract_byte_ryi => SchedInstDesc { latency: 3u8, uops: 1u8, port_mask: 0x0001u16'bitvec },

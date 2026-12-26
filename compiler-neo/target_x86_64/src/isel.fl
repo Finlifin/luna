@@ -295,6 +295,7 @@ pub enum X86MachOp {
     vmulpd_xxx = 262,
     vdivps_xxx = 263,
     vdivpd_xxx = 264,
+    simd_swizzle_mem = 267,
 }
 
 derive Clone, Copy, Eq, Debug for X86MachOp;
@@ -596,6 +597,7 @@ impl X86MachOp {
             .float_conv => "x86.float_conv",
             .bextr_rrr64 => "x86.bextr_rrr64",
             .bit_bextr_fallback => "x86.bit_bextr_fallback",
+            .simd_swizzle_mem => "x86.simd_swizzle_mem",
         }
     }
 }

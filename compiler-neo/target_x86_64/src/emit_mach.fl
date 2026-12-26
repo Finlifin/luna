@@ -394,6 +394,7 @@ fn try_emit_edge_copies_for(
     from_bb: MachBlockId,
     to_bb: MachBlockId,
     code: *CodeBuffer<.A = A, .allocator = alloc>,
+    .use_vex: bool = true,
 ) -> ![AllocErr, X86CodegenErr] void
 where
     FA: Type,
@@ -406,7 +407,7 @@ where
     for ci in 0usize..func.edge_copies.len() {
         let ec = func.edge_copies.get(ci).unwrap();
         if ec.from_block == from_bb and ec.to_block == to_bb {
-            try_emit_phys_move(func, code, ec.src, ec.dst, ec.reg_class)!;
+            try_emit_phys_move(func, code, ec.src, ec.dst, ec.reg_class, .use_vex = use_vex)!;
         }
     }
 }
@@ -1165,6 +1166,7 @@ fn try_handle_term_edge_split(
     epilogue: ?SharedEpilogue,
     cross_fixups: *Vec<CrossSectionFixup, .A = A, .allocator = alloc>,
     code: *CodeBuffer<.A = A, .allocator = alloc>,
+    .use_vex: bool = true,
 ) -> ![AllocErr, X86CodegenErr] bool
 where
     FA: Type,
@@ -1197,7 +1199,7 @@ where
 
     if term_op == .jmp {
         let target_bb? = ops[0usize].*.as_block() else { return false; }
-        try_emit_edge_copies_for(func, b_id, target_bb, code)!;
+        try_emit_edge_copies_for(func, b_id, target_bb, code, .use_vex = use_vex)!;
         return pos + 1usize == inst_len
             and placement[bi].*.following == placement[target_bb.index()].*.destination
             and not has_non_noop_edit_at(func, index, b_id, pos, false);
@@ -1217,7 +1219,7 @@ where
             },
         }
         map_enc(code.try_jcc_label(inv_cc, skip_lbl))!;
-        try_emit_edge_copies_for(func, b_id, taken_bb, code)!;
+        try_emit_edge_copies_for(func, b_id, taken_bb, code, .use_vex = use_vex)!;
         let ti = taken_bb.index();
         try_emit_jmp_target(cur_sec, block_sec[ti].*, bb_labels[ti].*, cross_fixups, code)!;
         code.bind_label(skip_lbl)! {
@@ -1569,7 +1571,7 @@ where
                     e => return error X86CodegenErr.EncodeFailure(e),
                 }
                 let before_len = code.len();
-                try_emit_phys_move(func, code, src, ed.dst, ed.reg_class)!;
+                try_emit_phys_move(func, code, src, ed.dst, ed.reg_class, .use_vex = use_vex)!;
                 let patch_len = code.len() - before_len;
                 if patch_len > 0usize and patch_len <= u16.MAX.as(usize) {
                     pending_call_patches
@@ -1585,7 +1587,7 @@ where
                         )!;
                 }
             } else {
-                try_emit_phys_move(func, code, src, ed.dst, ed.reg_class)!;
+                try_emit_phys_move(func, code, src, ed.dst, ed.reg_class, .use_vex = use_vex)!;
             }
         }
         if end == start + 1usize {
@@ -1596,7 +1598,7 @@ where
                     -- The removed scratch definition has no live uses.
                     scratch = ScalarScratch {}
                     let src = reloads.edit_source(func, store);
-                    try_emit_phys_move(func, code, src, store.dst, store.reg_class)!;
+                    try_emit_phys_move(func, code, src, store.dst, store.reg_class, .use_vex = use_vex)!;
                     continue;
                 }
             }
@@ -1614,7 +1616,7 @@ where
             if plan is .invert { cc, next, target } do {
                 let ti = target.index();
                 try_emit_jcc_target(cur_sec, block_sec[ti].*, cc, bb_labels[ti].*, cross_fixups, code)!;
-                try_emit_edge_copies_for(func, b_id, next, code)!;
+                try_emit_edge_copies_for(func, b_id, next, code, .use_vex = use_vex)!;
                 return;
             }
         }
@@ -1622,7 +1624,7 @@ where
             if pos == hoist_pos {
                 reloads.known = 0u32;
                 scratch = ScalarScratch {}
-                try_emit_edge_copies_for(func, b_id, hoisted_taken_bb, code)!;
+                try_emit_edge_copies_for(func, b_id, hoisted_taken_bb, code, .use_vex = use_vex)!;
             }
             if pos + 2usize == n_inst {
                 skip_split_for_hoisted_jcc = true;
@@ -1646,6 +1648,7 @@ where
                 epilogue,
                 cross_fixups,
                 code,
+                .use_vex = use_vex,
             )!
         }
         if not handled {
@@ -1723,7 +1726,7 @@ where
                     e => return error X86CodegenErr.EncodeFailure(e),
                 }
                 let before_len = code.len();
-                try_emit_phys_move(func, code, src, ed.dst, ed.reg_class)!;
+                try_emit_phys_move(func, code, src, ed.dst, ed.reg_class, .use_vex = use_vex)!;
                 let patch_len = code.len() - before_len;
                 if patch_len > 0usize and patch_len <= u16.MAX.as(usize) {
                     pending_call_patches
@@ -1739,7 +1742,7 @@ where
                         )!;
                 }
             } else {
-                try_emit_phys_move(func, code, src, ed.dst, ed.reg_class)!;
+                try_emit_phys_move(func, code, src, ed.dst, ed.reg_class, .use_vex = use_vex)!;
             }
         }
     }
@@ -1896,6 +1899,12 @@ where
             },
             .simd_masked_copy => {
                 gpr = builtin.math.bit_or(gpr, 0x0807u16); -- rax, rcx, rdx, r11
+            },
+            .simd_swizzle_mem => {
+                gpr = builtin.math.bit_or(gpr, 0x0103u16); -- rax, rcx, r8
+            },
+            .vpcmpeqq_yyy or .vpblendvb_yyyy or .vmov_imm128_dup_yrr => {
+                vec = builtin.math.bit_or(vec, 0xC000u32); -- baseline SSE2 scratch xmm14/xmm15
             },
             _ => {},
         }
@@ -2395,6 +2404,17 @@ where
             if not ops.is_empty() and operand_phys_reg(func, ops[0usize].*) == PReg.gp(11u8) {
                 ipra_mach.gpr_clobber_mask =
                     builtin.math.bit_or(ipra_mach.gpr_clobber_mask, Gpr64.r10.bit_mask().as(u16).as(u32));
+            }
+        }
+        if not config.features.avx2 {
+            let ops = func.inst_operands(iid);
+            for j in 0usize..ops.len() {
+                let operand = ops[j].*;
+                if operand.reg_class == .vec128 {
+                    ipra_mach.vec_clobber_mask = builtin.math.bit_or(ipra_mach.vec_clobber_mask, 0xC000u32);
+                    own_vec = builtin.math.bit_or(own_vec, 0xC000u32);
+                    break;
+                }
             }
         }
         mop match {

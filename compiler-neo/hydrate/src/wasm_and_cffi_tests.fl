@@ -1,0 +1,882 @@
+{-
+    `luna_hydrate.wasm_and_cffi_tests` — End-to-end tests for:
+      - `SND-NAT-02`: Wasm Core 2.0 multi-CGU linker (`wasm_merge.merge_wasm32_modules`)
+      - `NAT-3`: External shared library `-L`/`-l` + `DT_SONAME` + multi-`DT_NEEDED` linking
+-}
+use cffi_import.{
+    extract_so_soname,
+    import_shared_library,
+    parse_gnu_ld_script_paths,
+    resolve_external_shared_libs,
+    resolve_shared_library_path,
+}
+use elf64_emit.{
+    DT_NEEDED,
+    DT_NULL,
+    ELF_CLASS_64,
+    ELF_DATA_2LSB,
+    EM_X86_64,
+    ET_DYN,
+    EV_CURRENT,
+    ElfArch,
+    R_X86_64_PLT32,
+    push_u16_le,
+    push_u32_le,
+    push_u64_le,
+}
+use errors.HydrateErr;
+use luna_base.{DeclId, Digest128, DiskHandle, StringPool, str_as_bytes}
+use luna_iir.{EnvAbiKind, PhysicalCodegenKey}
+use luna_pipeline.{
+    AtomKind,
+    CguAtomKey,
+    CguProduct,
+    CguProductHeader,
+    CompactReloc,
+    DomainId,
+    EntryRole,
+    ExportedSymbol,
+    HydrateGroupId,
+    ImportedRef,
+    IpraFnSummary,
+    ProductPayload,
+    ProductPayloadKind,
+    SectionBlob,
+    SectionKind,
+    SectionToc,
+    SymbolVisibility,
+}
+use path_parallel.{LinkConfig, link_path_parallel}
+use path_streaming.{StreamingLinkConfig, link_path_streaming}
+use product_format.{compute_canonical_section_hash, encode_flprod}
+use std.prelude.*;
+use wasm_merge.{
+    WASM_MAGIC_0,
+    WASM_MAGIC_1,
+    WASM_MAGIC_2,
+    WASM_MAGIC_3,
+    WASM_SEC_CODE,
+    WASM_SEC_DATA,
+    WASM_SEC_ELEMENT,
+    WASM_SEC_EXPORT,
+    WASM_SEC_FUNCTION,
+    WASM_SEC_GLOBAL,
+    WASM_SEC_IMPORT,
+    WASM_SEC_MEMORY,
+    WASM_SEC_TABLE,
+    WASM_SEC_TYPE,
+    is_valid_wasm_header,
+    merge_wasm32_modules,
+    parse_wasm_sections,
+    read_uleb128,
+    write_uleb128,
+}
+
+fn push_wasm_hdr(out: *Vec<u8>) {
+    out.push(WASM_MAGIC_0);
+    out.push(WASM_MAGIC_1);
+    out.push(WASM_MAGIC_2);
+    out.push(WASM_MAGIC_3);
+    out.push(1u8);
+    out.push(0u8);
+    out.push(0u8);
+    out.push(0u8);
+}
+
+fn push_wasm_name(out: *Vec<u8>, s: str) {
+    let raw = str_as_bytes(s);
+    write_uleb128(out, raw.len().as(u32)).unwrap();
+    for i in 0usize..raw.len() {
+        out.push(raw[i].*);
+    }
+}
+
+fn push_wasm_vec_sec(out: *Vec<u8>, sec_id: u8, count: u32, items: Slice<u8>) {
+    var payload = Vec<u8>.new();
+    write_uleb128(payload.ref, count).unwrap();
+    for i in 0usize..items.len() {
+        payload.push(items[i].*);
+    }
+    out.push(sec_id);
+    write_uleb128(out, payload.len().as(u32)).unwrap();
+    for i in 0usize..payload.len() {
+        out.push(payload.get(i).unwrap());
+    }
+}
+
+fn push_wasm_code_body(out: *Vec<u8>, body_bytes: Slice<u8>) {
+    write_uleb128(out, body_bytes.len().as(u32)).unwrap();
+    for i in 0usize..body_bytes.len() {
+        out.push(body_bytes[i].*);
+    }
+}
+
+fn read_u64_le_slice(buf: Slice<u8>, off: usize) -> u64 {
+    var v: u64 = 0u64;
+    for i in 0usize..8usize {
+        v = builtin.math.bit_or(v, builtin.math.wrapping_shl(buf[off + i].*.as(u64), (i * 8usize).as(u32)));
+    }
+    v
+}
+
+fn read_cstr_at(buf: Slice<u8>, off: usize) -> String {
+    var end = off;
+    while end < buf.len() and buf[end].* != 0u8 {
+        end += 1usize;
+    }
+    let slice = buf.slice(off, end).unwrap();
+    let txt = std.text.from_utf8(slice.ref).unwrap();
+    String.try_from_str(txt).unwrap()
+}
+
+fn build_synthetic_elf64_so(soname: str, exported_syms: Slice<str>) -> Vec<u8> {
+    -- Layout:
+    --   [0..64)        Ehdr (ET_DYN, EM_X86_64)
+    --   [64..dynstr)   .dynstr (NUL + soname + NUL + exported_syms...)
+    --   aligned 8      .dynsym (STN_UNDEF + N * Elf64_Sym STB_GLOBAL STT_FUNC shndx=1)
+    --   aligned 8      .dynamic (DT_SONAME + DT_NULL)
+    --   aligned 8      Shdr[4] (0=NULL, 1=.dynstr, 2=.dynsym(link=1), 3=.dynamic(link=1))
+    var dynstr = Vec<u8>.new();
+    dynstr.push(0u8);
+    let soname_off = dynstr.len().as(u64);
+    let sb = str_as_bytes(soname);
+    for i in 0usize..sb.len() {
+        dynstr.push(sb[i].*);
+    }
+    dynstr.push(0u8);
+
+    var sym_offs = Vec<u32>.new();
+    for i in 0usize..exported_syms.len() {
+        sym_offs.push(dynstr.len().as(u32));
+        let nb = str_as_bytes(exported_syms[i].*);
+        for j in 0usize..nb.len() {
+            dynstr.push(nb[j].*);
+        }
+        dynstr.push(0u8);
+    }
+
+    var dynsym = Vec<u8>.new();
+    for _ in 0usize..24usize {
+        dynsym.push(0u8);
+    }
+    for i in 0usize..exported_syms.len() {
+        push_u32_le(dynsym.ref, sym_offs.get(i).unwrap()).unwrap();
+        dynsym.push(0x12u8); -- STB_GLOBAL | STT_FUNC
+        dynsym.push(0u8);
+        push_u16_le(dynsym.ref, 1u16).unwrap(); -- defined section index != 0
+        push_u64_le(dynsym.ref, 0x1000u64 + (i * 16usize).as(u64)).unwrap();
+        push_u64_le(dynsym.ref, 16u64).unwrap();
+    }
+
+    var dynamic = Vec<u8>.new();
+    push_u64_le(dynamic.ref, 14u64).unwrap(); -- DT_SONAME
+    push_u64_le(dynamic.ref, soname_off).unwrap();
+    push_u64_le(dynamic.ref, DT_NULL).unwrap();
+    push_u64_le(dynamic.ref, 0u64).unwrap();
+
+    var img = Vec<u8>.new();
+    for _ in 0usize..64usize {
+        img.push(0u8);
+    }
+    let dynstr_off = img.len().as(u64);
+    for i in 0usize..dynstr.len() {
+        img.push(dynstr.get(i).unwrap());
+    }
+    while img.len() % 8usize != 0usize {
+        img.push(0u8);
+    }
+    let dynsym_off = img.len().as(u64);
+    for i in 0usize..dynsym.len() {
+        img.push(dynsym.get(i).unwrap());
+    }
+    while img.len() % 8usize != 0usize {
+        img.push(0u8);
+    }
+    let dynamic_off = img.len().as(u64);
+    for i in 0usize..dynamic.len() {
+        img.push(dynamic.get(i).unwrap());
+    }
+    while img.len() % 8usize != 0usize {
+        img.push(0u8);
+    }
+    let shoff = img.len().as(u64);
+
+    -- Shdr 0: SHT_NULL
+    for _ in 0usize..64usize {
+        img.push(0u8);
+    }
+    -- Shdr 1: .dynstr (SHT_STRTAB = 3)
+    push_u32_le(img.ref, 0u32).unwrap();
+    push_u32_le(img.ref, 3u32).unwrap();
+    push_u64_le(img.ref, 2u64).unwrap();
+    push_u64_le(img.ref, dynstr_off).unwrap();
+    push_u64_le(img.ref, dynstr_off).unwrap();
+    push_u64_le(img.ref, dynstr.len().as(u64)).unwrap();
+    push_u32_le(img.ref, 0u32).unwrap();
+    push_u32_le(img.ref, 0u32).unwrap();
+    push_u64_le(img.ref, 1u64).unwrap();
+    push_u64_le(img.ref, 0u64).unwrap();
+
+    -- Shdr 2: .dynsym (SHT_DYNSYM = 11, sh_link = 1)
+    push_u32_le(img.ref, 0u32).unwrap();
+    push_u32_le(img.ref, 11u32).unwrap();
+    push_u64_le(img.ref, 2u64).unwrap();
+    push_u64_le(img.ref, dynsym_off).unwrap();
+    push_u64_le(img.ref, dynsym_off).unwrap();
+    push_u64_le(img.ref, dynsym.len().as(u64)).unwrap();
+    push_u32_le(img.ref, 1u32).unwrap();
+    push_u32_le(img.ref, 1u32).unwrap();
+    push_u64_le(img.ref, 8u64).unwrap();
+    push_u64_le(img.ref, 24u64).unwrap();
+
+    -- Shdr 3: .dynamic (SHT_DYNAMIC = 6, sh_link = 1)
+    push_u32_le(img.ref, 0u32).unwrap();
+    push_u32_le(img.ref, 6u32).unwrap();
+    push_u64_le(img.ref, 3u64).unwrap();
+    push_u64_le(img.ref, dynamic_off).unwrap();
+    push_u64_le(img.ref, dynamic_off).unwrap();
+    push_u64_le(img.ref, dynamic.len().as(u64)).unwrap();
+    push_u32_le(img.ref, 1u32).unwrap();
+    push_u32_le(img.ref, 0u32).unwrap();
+    push_u64_le(img.ref, 8u64).unwrap();
+    push_u64_le(img.ref, 16u64).unwrap();
+
+    -- Populate ELF64 header at [0..64)
+    img.set(0usize, 0x7Fu8);
+    img.set(1usize, 0x45u8);
+    img.set(2usize, 0x4Cu8);
+    img.set(3usize, 0x46u8);
+    img.set(4usize, ELF_CLASS_64);
+    img.set(5usize, ELF_DATA_2LSB);
+    img.set(6usize, EV_CURRENT.as(u8));
+    img.set(16usize, builtin.math.bit_and(ET_DYN, 0xFFu16).as(u8));
+    img.set(17usize, builtin.math.wrapping_shr(ET_DYN, 8u32).as(u8));
+    img.set(18usize, builtin.math.bit_and(EM_X86_64, 0xFFu16).as(u8));
+    img.set(19usize, builtin.math.wrapping_shr(EM_X86_64, 8u32).as(u8));
+    img.set(20usize, 1u8);
+    for b in 0usize..8usize {
+        img.set(40usize + b, builtin.math.bit_and(builtin.math.wrapping_shr(shoff, (b * 8usize).as(u32)), 0xFFu64).as(u8));
+    }
+    img.set(52usize, 64u8); -- e_ehsize
+    img.set(58usize, 64u8); -- e_shentsize
+    img.set(60usize, 4u8);  -- e_shnum
+    img
+}
+
+fn make_atom_key(decl_raw: u32) -> CguAtomKey {
+    CguAtomKey {
+        domain: DomainId.HOST_NATIVE,
+        role: EntryRole.normal_fn,
+        kind: AtomKind.fn_unit,
+        augment_hash: Digest128.ZERO,
+        physical: PhysicalCodegenKey {
+            decl: DeclId.new(decl_raw).unwrap(),
+            erased_abi_args: Digest128.ZERO,
+            env_abi_kind: EnvAbiKind.zero_default_alloc,
+            dispatch_hash: Digest128.ZERO,
+        },
+    }
+}
+
+fn make_cgu_flprod(
+    strings: *StringPool,
+    key_id: u32,
+    export_name: str,
+    code: Slice<u8>,
+    imports: Slice<Tuple<str, bool>>,
+    relocs: Slice<CompactReloc>,
+) -> Vec<u8> {
+    var hdr =
+        CguProductHeader
+            .new(make_atom_key(key_id), HydrateGroupId.primary, ProductPayloadKind.native_sections);
+    hdr.ipra = IpraFnSummary.empty();
+    let content_hash = compute_canonical_section_hash(SectionKind.text_normal, 4u8, 0u8, code, relocs);
+    let sec_name = strings.intern(".text").unwrap();
+    let toc = SectionToc {
+        kind: SectionKind.text_normal,
+        align_log2: 4u8,
+        icf_flags: 0u8,
+        _pad0: 0u8,
+        name_str_off: 0u32,
+        payload_rel_off: 0u32,
+        byte_len: code.len().as(u32),
+        reloc_start: 0u32,
+        reloc_count: relocs.len().as(u32),
+        canonical_content_hash: content_hash,
+    }
+    hdr.section_tocs.push(toc);
+    hdr.section_names.push(sec_name);
+    let exp_sym = strings.intern(export_name).unwrap();
+    hdr
+        .exports
+        .push(
+            ExportedSymbol {
+                name: exp_sym,
+                section_idx: 0u32,
+                visibility: SymbolVisibility.global_export,
+                offset: 0u32,
+                size: code.len().as(u32),
+                align: 16u32,
+            },
+        );
+    for i in 0usize..imports.len() {
+        let (imp_name, is_ext_c) = imports[i].*;
+        let sym = strings.intern(imp_name).unwrap();
+        hdr
+            .imports
+            .push(
+                ImportedRef {
+                    symbol: sym,
+                    expected_interface: null,
+                    is_extern_c: is_ext_c,
+                    is_weak_extern: false,
+                },
+            );
+    }
+    var sec_bytes = Vec<u8>.with_capacity(code.len());
+    for i in 0usize..code.len() {
+        sec_bytes.push(code[i].*);
+    }
+    var sections = Vec<SectionBlob>.new();
+    sections.push(SectionBlob { toc: toc, bytes: sec_bytes });
+
+    var rel_vec = Vec<CompactReloc>.with_capacity(relocs.len());
+    for i in 0usize..relocs.len() {
+        rel_vec.push(relocs[i].*);
+    }
+    let prod = CguProduct {
+        header: hdr,
+        payload: ProductPayload.native_sections {
+            sections: sections,
+            relocs: rel_vec,
+            debug_bytes: Vec<u8>.new(),
+        },
+    }
+    encode_flprod(prod.ref, strings).unwrap()
+}
+
+test wasm_merge_full_wasm2_remapping_and_single_memory {
+    -- Build Module A:
+    --   Types:    t0 = (i32) -> (i32), t1 = () -> (i32)
+    --   Imports:  ("env","log", func t0) [func 0], ("env","g_imp", const i32) [global 0]
+    --   Funcs:    f1 (t0), f2 (t1)
+    --   Table:    table 0 (funcref, min=1, max=4)
+    --   Memory:   mem 0 (min=1, max=4)
+    --   Globals:  g1 (mut i32, init=65536 — shadow stack `$sp`)
+    --   Exports:  "memory" -> (mem, 0), "func_a" -> (func, 2)
+    --   Element:  active table 0 offset 0 -> [1, 2]
+    --   Code:     f1 uses global.get 1 / global.set 1 / call 0; f2 uses call 1 / call_indirect (t0, table 0)
+    --   Data:     active mem 0 offset 16 -> "AAA"
+    var ma = Vec<u8>.new();
+    push_wasm_hdr(ma.ref);
+
+    var ta = Vec<u8>.new();
+    ta.push(0x60u8); ta.push(1u8); ta.push(0x7Fu8); ta.push(1u8); ta.push(0x7Fu8);
+    ta.push(0x60u8); ta.push(0u8); ta.push(1u8); ta.push(0x7Fu8);
+    push_wasm_vec_sec(ma.ref, WASM_SEC_TYPE, 2u32, ta.as_slice());
+
+    var ia = Vec<u8>.new();
+    push_wasm_name(ia.ref, "env"); push_wasm_name(ia.ref, "log"); ia.push(0x00u8); ia.push(0u8);
+    push_wasm_name(ia.ref, "env"); push_wasm_name(ia.ref, "g_imp"); ia.push(0x03u8); ia.push(0x7Fu8); ia.push(0u8);
+    push_wasm_vec_sec(ma.ref, WASM_SEC_IMPORT, 2u32, ia.as_slice());
+
+    push_wasm_vec_sec(ma.ref, WASM_SEC_FUNCTION, 2u32, [0u8, 1u8].as_slice());
+    push_wasm_vec_sec(ma.ref, WASM_SEC_TABLE, 1u32, [0x70u8, 0x01u8, 1u8, 4u8].as_slice());
+    push_wasm_vec_sec(ma.ref, WASM_SEC_MEMORY, 1u32, [0x01u8, 1u8, 4u8].as_slice());
+
+    -- Global 1 ($sp = 65536 = 0x10000 -> sleb32: 0x80, 0x80, 0x04)
+    push_wasm_vec_sec(
+        ma.ref,
+        WASM_SEC_GLOBAL,
+        1u32,
+        [0x7Fu8, 0x01u8, 0x41u8, 0x80u8, 0x80u8, 0x04u8, 0x0Bu8].as_slice(),
+    );
+
+    var ea = Vec<u8>.new();
+    push_wasm_name(ea.ref, "memory"); ea.push(0x02u8); ea.push(0u8);
+    push_wasm_name(ea.ref, "func_a"); ea.push(0x00u8); ea.push(2u8);
+    push_wasm_vec_sec(ma.ref, WASM_SEC_EXPORT, 2u32, ea.as_slice());
+
+    -- Element segment (flags=0, i32.const 0, end, count=2, [1, 2])
+    push_wasm_vec_sec(
+        ma.ref,
+        WASM_SEC_ELEMENT,
+        1u32,
+        [0x00u8, 0x41u8, 0x00u8, 0x0Bu8, 0x02u8, 0x01u8, 0x02u8].as_slice(),
+    );
+
+    var ca = Vec<u8>.new();
+    -- f1: locals=0, global.get 1, i32.const 16, i32.sub, global.set 1, local.get 0, call 0, end
+    push_wasm_code_body(
+        ca.ref,
+        [0x00u8, 0x23u8, 0x01u8, 0x41u8, 0x10u8, 0x6Bu8, 0x24u8, 0x01u8, 0x20u8, 0x00u8, 0x10u8, 0x00u8, 0x0Bu8]
+            .as_slice(),
+    );
+    -- f2: locals=0, i32.const 7, call 1, i32.const 0, call_indirect (type 0, table 0), end
+    push_wasm_code_body(
+        ca.ref,
+        [0x00u8, 0x41u8, 0x07u8, 0x10u8, 0x01u8, 0x41u8, 0x00u8, 0x11u8, 0x00u8, 0x00u8, 0x0Bu8].as_slice(),
+    );
+    push_wasm_vec_sec(ma.ref, WASM_SEC_CODE, 2u32, ca.as_slice());
+
+    -- Data segment (flags=0, i32.const 16, end, len=3, "AAA")
+    push_wasm_vec_sec(
+        ma.ref,
+        WASM_SEC_DATA,
+        1u32,
+        [0x00u8, 0x41u8, 0x10u8, 0x0Bu8, 0x03u8, 0x41u8, 0x41u8, 0x41u8].as_slice(),
+    );
+
+    -- Build Module B:
+    --   Types:    t0 = (i64) -> (i64), t1 = (i32) -> (i32) [DUPLICATE of ma.t0!]
+    --   Imports:  ("env","log", func t1) [DUPLICATE -> merged func 0], ("env","ext_b", func t0) [NEW -> merged func 1]
+    --   Funcs:    f2 (t1 -> merged t0), f3 (t0 -> merged t2)
+    --   Table:    table 0 (funcref, min=2, max=8) -> merged table 1
+    --   Memory:   mem 0 (min=2, max=16) -> merged into SINGLE Memory (min=2, max=16)
+    --   Globals:  g0 (mut i32, init=131072 — second `$sp`) -> merged global 2
+    --   Exports:  "memory" -> (mem, 0) [DEDUP], "func_b" -> (func, 2 -> merged func 4)
+    --   Element:  flags=2, table 0 -> 1, offset 0, elemkind 0, [2 -> 4]
+    --   Code:     f2 uses global.get 0 / global.set 0 / call 0 / call_indirect (t1, table 0) / table.size 0;
+    --             f3 uses call 1
+    --   Data:     active mem 0 offset 64 -> "BBB"
+    var mb = Vec<u8>.new();
+    push_wasm_hdr(mb.ref);
+
+    var tb = Vec<u8>.new();
+    tb.push(0x60u8); tb.push(1u8); tb.push(0x7Eu8); tb.push(1u8); tb.push(0x7Eu8);
+    tb.push(0x60u8); tb.push(1u8); tb.push(0x7Fu8); tb.push(1u8); tb.push(0x7Fu8);
+    push_wasm_vec_sec(mb.ref, WASM_SEC_TYPE, 2u32, tb.as_slice());
+
+    var ib = Vec<u8>.new();
+    push_wasm_name(ib.ref, "env"); push_wasm_name(ib.ref, "log"); ib.push(0x00u8); ib.push(1u8);
+    push_wasm_name(ib.ref, "env"); push_wasm_name(ib.ref, "ext_b"); ib.push(0x00u8); ib.push(0u8);
+    push_wasm_vec_sec(mb.ref, WASM_SEC_IMPORT, 2u32, ib.as_slice());
+
+    push_wasm_vec_sec(mb.ref, WASM_SEC_FUNCTION, 2u32, [1u8, 0u8].as_slice());
+    push_wasm_vec_sec(mb.ref, WASM_SEC_TABLE, 1u32, [0x70u8, 0x01u8, 2u8, 8u8].as_slice());
+    push_wasm_vec_sec(mb.ref, WASM_SEC_MEMORY, 1u32, [0x01u8, 2u8, 16u8].as_slice());
+    push_wasm_vec_sec(
+        mb.ref,
+        WASM_SEC_GLOBAL,
+        1u32,
+        [0x7Fu8, 0x01u8, 0x41u8, 0x80u8, 0x80u8, 0x08u8, 0x0Bu8].as_slice(),
+    );
+
+    var eb = Vec<u8>.new();
+    push_wasm_name(eb.ref, "memory"); eb.push(0x02u8); eb.push(0u8);
+    push_wasm_name(eb.ref, "func_b"); eb.push(0x00u8); eb.push(2u8);
+    push_wasm_vec_sec(mb.ref, WASM_SEC_EXPORT, 2u32, eb.as_slice());
+
+    push_wasm_vec_sec(
+        mb.ref,
+        WASM_SEC_ELEMENT,
+        1u32,
+        [0x02u8, 0x00u8, 0x41u8, 0x00u8, 0x0Bu8, 0x00u8, 0x01u8, 0x02u8].as_slice(),
+    );
+
+    var cb = Vec<u8>.new();
+    -- f2: locals=0, global.get 0, i32.const 32, i32.sub, global.set 0, local.get 0, call 0,
+    --     i32.const 0, call_indirect (type 1, table 0), 0xFC 16 (table.size 0), i32.add, end
+    push_wasm_code_body(
+        cb.ref,
+        [
+            0x00u8,
+            0x23u8, 0x00u8,
+            0x41u8, 0x20u8,
+            0x6Bu8,
+            0x24u8, 0x00u8,
+            0x20u8, 0x00u8,
+            0x10u8, 0x00u8,
+            0x41u8, 0x00u8,
+            0x11u8, 0x01u8, 0x00u8,
+            0xFCu8, 0x10u8, 0x00u8,
+            0x6Au8,
+            0x0Bu8,
+        ].as_slice(),
+    );
+    -- f3: locals=0, local.get 0, call 1, end
+    push_wasm_code_body(cb.ref, [0x00u8, 0x20u8, 0x00u8, 0x10u8, 0x01u8, 0x0Bu8].as_slice());
+    push_wasm_vec_sec(mb.ref, WASM_SEC_CODE, 2u32, cb.as_slice());
+
+    push_wasm_vec_sec(
+        mb.ref,
+        WASM_SEC_DATA,
+        1u32,
+        [0x00u8, 0x41u8, 0x40u8, 0x0Bu8, 0x03u8, 0x42u8, 0x42u8, 0x42u8].as_slice(),
+    );
+
+    let merged = merge_wasm32_modules([ma.as_slice(), mb.as_slice()].as_slice())! {
+        _ => std.panic.panic("merge_wasm32_modules failed"),
+    }
+    std.panic.assert(is_valid_wasm_header(merged.as_slice()));
+    let secs = parse_wasm_sections(merged.as_slice())! {
+        _ => std.panic.panic("parse_wasm_sections failed"),
+    }
+
+    -- Canonical section sequence: Type, Import, Function, Table, Memory, Global, Export, Element, Code, Data
+    std.panic.assert_eq(secs.len(), 10usize);
+    std.panic.assert_eq(secs.get(0usize).unwrap().sec_id, WASM_SEC_TYPE);
+    std.panic.assert_eq(secs.get(1usize).unwrap().sec_id, WASM_SEC_IMPORT);
+    std.panic.assert_eq(secs.get(2usize).unwrap().sec_id, WASM_SEC_FUNCTION);
+    std.panic.assert_eq(secs.get(3usize).unwrap().sec_id, WASM_SEC_TABLE);
+    std.panic.assert_eq(secs.get(4usize).unwrap().sec_id, WASM_SEC_MEMORY);
+    std.panic.assert_eq(secs.get(5usize).unwrap().sec_id, WASM_SEC_GLOBAL);
+    std.panic.assert_eq(secs.get(6usize).unwrap().sec_id, WASM_SEC_EXPORT);
+    std.panic.assert_eq(secs.get(7usize).unwrap().sec_id, WASM_SEC_ELEMENT);
+    std.panic.assert_eq(secs.get(8usize).unwrap().sec_id, WASM_SEC_CODE);
+    std.panic.assert_eq(secs.get(9usize).unwrap().sec_id, WASM_SEC_DATA);
+
+    let m = merged.as_slice();
+
+    -- Type section deduplicated to 3 types: (i32)->(i32), ()->(i32), (i64)->(i64)
+    let (ty_cnt, _) = read_uleb128(m, secs.get(0usize).unwrap().payload_start).unwrap();
+    std.panic.assert_eq(ty_cnt, 3u32);
+
+    -- Import section deduplicated to 3 imports (env.log deduped, env.g_imp, env.ext_b)
+    let (imp_cnt, _) = read_uleb128(m, secs.get(1usize).unwrap().payload_start).unwrap();
+    std.panic.assert_eq(imp_cnt, 3u32);
+
+    -- Function section: 4 defined functions with remapped types [0, 1, 0, 2]
+    let fsec = secs.get(2usize).unwrap();
+    let (fn_cnt, fp0) = read_uleb128(m, fsec.payload_start).unwrap();
+    std.panic.assert_eq(fn_cnt, 4u32);
+    let (ft0, fp1) = read_uleb128(m, fp0).unwrap();
+    let (ft1, fp2) = read_uleb128(m, fp1).unwrap();
+    let (ft2, fp3) = read_uleb128(m, fp2).unwrap();
+    let (ft3, _) = read_uleb128(m, fp3).unwrap();
+    std.panic.assert_eq(ft0, 0u32);
+    std.panic.assert_eq(ft1, 1u32);
+    std.panic.assert_eq(ft2, 0u32);
+    std.panic.assert_eq(ft3, 2u32);
+
+    -- Table section: 2 tables
+    let (tbl_cnt, _) = read_uleb128(m, secs.get(3usize).unwrap().payload_start).unwrap();
+    std.panic.assert_eq(tbl_cnt, 2u32);
+
+    -- Memory section: EXACTLY 1 valid Wasm 2.0 Memory with merged limits (min=2, max=16)
+    let msec = secs.get(4usize).unwrap();
+    let (mem_cnt, mp0) = read_uleb128(m, msec.payload_start).unwrap();
+    std.panic.assert_eq(mem_cnt, 1u32);
+    std.panic.assert_eq(m[mp0].*, 0x01u8);
+    let (mem_min, mp1) = read_uleb128(m, mp0 + 1usize).unwrap();
+    let (mem_max, _) = read_uleb128(m, mp1).unwrap();
+    std.panic.assert_eq(mem_min, 2u32);
+    std.panic.assert_eq(mem_max, 16u32);
+
+    -- Global section: BOTH `$sp` shadow stack globals preserved!
+    let (glob_cnt, _) = read_uleb128(m, secs.get(5usize).unwrap().payload_start).unwrap();
+    std.panic.assert_eq(glob_cnt, 2u32);
+
+    -- Export section: 3 unique exports ("memory"->mem 0, "func_a"->func 3, "func_b"->func 4)
+    let esec = secs.get(6usize).unwrap();
+    let (exp_cnt, ep0) = read_uleb128(m, esec.payload_start).unwrap();
+    std.panic.assert_eq(exp_cnt, 3u32);
+    -- Verify export #1 ("memory" -> mem 0), #2 ("func_a" -> func 3), #3 ("func_b" -> func 4)
+    let (n0, ep1) = read_uleb128(m, ep0).unwrap();
+    let ep1_after = ep1 + n0.as(usize);
+    std.panic.assert_eq(m[ep1_after].*, 0x02u8);
+    let (ex0_idx, ep2) = read_uleb128(m, ep1_after + 1usize).unwrap();
+    std.panic.assert_eq(ex0_idx, 0u32);
+    let (n1, ep3) = read_uleb128(m, ep2).unwrap();
+    let ep3_after = ep3 + n1.as(usize);
+    std.panic.assert_eq(m[ep3_after].*, 0x00u8);
+    let (ex1_idx, ep4) = read_uleb128(m, ep3_after + 1usize).unwrap();
+    std.panic.assert_eq(ex1_idx, 3u32);
+    let (n2, ep5) = read_uleb128(m, ep4).unwrap();
+    let ep5_after = ep5 + n2.as(usize);
+    std.panic.assert_eq(m[ep5_after].*, 0x00u8);
+    let (ex2_idx, _) = read_uleb128(m, ep5_after + 1usize).unwrap();
+    std.panic.assert_eq(ex2_idx, 4u32);
+
+    -- Element section: 2 segments with remapped func & table indices
+    let elsec = secs.get(7usize).unwrap();
+    let (el_cnt, elp0) = read_uleb128(m, elsec.payload_start).unwrap();
+    std.panic.assert_eq(el_cnt, 2u32);
+    -- Seg 0: [0x00, 0x41, 0x00, 0x0B, 0x02, 2, 3]
+    std.panic.assert_eq(m[elp0 + 5usize].*, 2u8);
+    std.panic.assert_eq(m[elp0 + 6usize].*, 3u8);
+    -- Seg 1: [0x02, table=1, 0x41, 0x00, 0x0B, 0x00, 0x01, func=4]
+    let elp1 = elp0 + 7usize;
+    std.panic.assert_eq(m[elp1].*, 0x02u8);
+    std.panic.assert_eq(m[elp1 + 1usize].*, 1u8);
+    std.panic.assert_eq(m[elp1 + 7usize].*, 4u8);
+
+    -- Code section: verify rewritten call / call_indirect / global.get / global.set / table.size
+    let csec = secs.get(8usize).unwrap();
+    let (code_cnt, cp0) = read_uleb128(m, csec.payload_start).unwrap();
+    std.panic.assert_eq(code_cnt, 4u32);
+    -- Body 0 (ma.f1 -> merged func 2): global.get 1, global.set 1, call 0
+    let (b0_len, b0_s) = read_uleb128(m, cp0).unwrap();
+    std.panic.assert_eq(m[b0_s + 2usize].*, 1u8);  -- global.get 1
+    std.panic.assert_eq(m[b0_s + 7usize].*, 1u8);  -- global.set 1
+    std.panic.assert_eq(m[b0_s + 11usize].*, 0u8); -- call 0
+    -- Body 1 (ma.f2 -> merged func 3): call 2 (was call 1), call_indirect (type 0, table 0)
+    let (b1_len, b1_s) = read_uleb128(m, b0_s + b0_len.as(usize)).unwrap();
+    std.panic.assert_eq(m[b1_s + 4usize].*, 2u8); -- call 2
+    std.panic.assert_eq(m[b1_s + 8usize].*, 0u8); -- call_indirect type 0
+    std.panic.assert_eq(m[b1_s + 9usize].*, 0u8); -- call_indirect table 0
+    -- Body 2 (mb.f2 -> merged func 4): global.get 2, global.set 2, call 0, call_indirect (type 0, table 1), table.size 1
+    let (b2_len, b2_s) = read_uleb128(m, b1_s + b1_len.as(usize)).unwrap();
+    std.panic.assert_eq(m[b2_s + 2usize].*, 2u8);  -- global.get 2
+    std.panic.assert_eq(m[b2_s + 7usize].*, 2u8);  -- global.set 2
+    std.panic.assert_eq(m[b2_s + 11usize].*, 0u8); -- call 0 (deduped env.log)
+    std.panic.assert_eq(m[b2_s + 15usize].*, 0u8); -- call_indirect type 0 (deduped)
+    std.panic.assert_eq(m[b2_s + 16usize].*, 1u8); -- call_indirect table 1 (remapped!)
+    std.panic.assert_eq(m[b2_s + 19usize].*, 1u8); -- table.size 1 (remapped!)
+    -- Body 3 (mb.f3 -> merged func 5): call 1 (env.ext_b)
+    let (_, b3_s) = read_uleb128(m, b2_s + b2_len.as(usize)).unwrap();
+    std.panic.assert_eq(m[b3_s + 4usize].*, 1u8); -- call 1
+
+    -- Data section: 2 data segments
+    let (data_cnt, _) = read_uleb128(m, secs.get(9usize).unwrap().payload_start).unwrap();
+    std.panic.assert_eq(data_cnt, 2u32);
+}
+
+test wasm_merge_rejects_conflicting_exports {
+    var m = Vec<u8>.new();
+    push_wasm_hdr(m.ref);
+    push_wasm_vec_sec(m.ref, WASM_SEC_TYPE, 1u32, [0x60u8, 0u8, 0u8].as_slice());
+    push_wasm_vec_sec(m.ref, WASM_SEC_FUNCTION, 1u32, [0u8].as_slice());
+    var ex = Vec<u8>.new();
+    push_wasm_name(ex.ref, "same_fn"); ex.push(0x00u8); ex.push(0u8);
+    push_wasm_vec_sec(m.ref, WASM_SEC_EXPORT, 1u32, ex.as_slice());
+    var code = Vec<u8>.new();
+    push_wasm_code_body(code.ref, [0x00u8, 0x0Bu8].as_slice());
+    push_wasm_vec_sec(m.ref, WASM_SEC_CODE, 1u32, code.as_slice());
+
+    let res = merge_wasm32_modules([m.as_slice(), m.as_slice()].as_slice());
+    var rejected = false;
+    res match {
+        _! => {},
+        error HydrateErr.DuplicateStrongSymbol => rejected = true,
+        error _ => {},
+    }
+    std.panic.assert(rejected);
+}
+
+test hydrate_external_shared_libs_and_multi_dt_needed_e2e {
+    -- 1. Verify GNU ld script parsing (`GROUP` + `AS_NEEDED`)
+    let script = "/* GNU ld script */\nOUTPUT_FORMAT(elf64-x86-64)\nGROUP ( /usr/lib/libm.so.6  AS_NEEDED ( /usr/lib/libmvec.so.1 ) )\n";
+    let parsed_paths = parse_gnu_ld_script_paths(str_as_bytes(script)).unwrap();
+    std.panic.assert_eq(parsed_paths.len(), 2usize);
+    std.panic.assert_eq(parsed_paths.get_ref(0usize).unwrap().as_str(), "/usr/lib/libm.so.6");
+    std.panic.assert_eq(parsed_paths.get_ref(1usize).unwrap().as_str(), "/usr/lib/libmvec.so.1");
+
+    -- 2. Write synthetic ELF64 ET_DYN shared library into temp `-L` directory
+    let tmp_dir = std.fmt.format("/tmp/flurry_hydrate_nat3_{}", std.process.id());
+    let _ = std.fs.create_dir_all(tmp_dir.as_str());
+    let so_path = std.fmt.format("{}/libflurrytest.so", tmp_dir.as_str());
+    let so_bytes =
+        build_synthetic_elf64_so("libflurrytest.so.7", ["custom_ext_add", "custom_ext_mul"].as_slice());
+    std.fs.write_slice(so_path.as_str(), so_bytes.as_slice()).unwrap();
+
+    var strings = StringPool.new();
+    let soname_sym = (extract_so_soname(so_bytes.as_slice(), strings.ref)! {
+        _ => std.panic.panic("extract_so_soname failed"),
+    })
+        .unwrap();
+    std.panic.assert_eq(strings.get(soname_sym).unwrap(), "libflurrytest.so.7");
+
+    let resolved_path =
+        resolve_shared_library_path("-lflurrytest", [tmp_dir.as_str()].as_slice(), ElfArch.x86_64)
+            .unwrap()
+            .unwrap();
+    std.panic.assert_eq(resolved_path.as_str(), so_path.as_str());
+
+    let imported =
+        resolve_external_shared_libs(
+            ["-lflurrytest"].as_slice(),
+            [tmp_dir.as_str()].as_slice(),
+            ElfArch.x86_64,
+            strings.ref,
+        )! {
+            _ => std.panic.panic("resolve_external_shared_libs failed"),
+        }
+    std.panic.assert_eq(imported.len(), 1usize);
+    std.panic.assert_eq(strings.get(imported.get_ref(0usize).unwrap().soname.*).unwrap(), "libflurrytest.so.7");
+    std.panic.assert_eq(imported.get_ref(0usize).unwrap().exported_symbols.len(), 2usize);
+
+    -- 3. Link `_start` calling `custom_ext_add` (from `-lflurrytest`) AND `printf` (extern "C" libc)
+    let code_two = [
+        0xE8u8, 0u8, 0u8, 0u8, 0u8, -- call custom_ext_add
+        0xE8u8, 0u8, 0u8, 0u8, 0u8, -- call printf
+        0xC3u8,
+    ];
+    let relocs_two = [
+        CompactReloc {
+            section_idx: 0u32,
+            kind: R_X86_64_PLT32,
+            _pad0: 0u8,
+            offset: 1u32,
+            target: DiskHandle.imported_at(0u32).unwrap(),
+            addend: -4i32,
+        },
+        CompactReloc {
+            section_idx: 0u32,
+            kind: R_X86_64_PLT32,
+            _pad0: 0u8,
+            offset: 6u32,
+            target: DiskHandle.imported_at(1u32).unwrap(),
+            addend: -4i32,
+        },
+    ];
+    let cgu_two =
+        make_cgu_flprod(
+            strings.ref,
+            1u32,
+            "_start",
+            code_two.as_slice(),
+            [("custom_ext_add", false), ("printf", true)].as_slice(),
+            relocs_two.as_slice(),
+        );
+
+    let search_dirs = [tmp_dir.as_str()];
+    let extra_libs = ["-lflurrytest"];
+    let cfg_two =
+        LinkConfig
+            .default_exec()
+            .with_extra_search_dirs(search_dirs.as_slice())
+            .with_extra_libs(extra_libs.as_slice());
+
+    let linked_p2 = link_path_parallel([cgu_two.as_slice()].as_slice(), strings.ref, cfg_two)! {
+        _ => std.panic.panic("link_path_parallel two failed"),
+    }
+    let linked_p3 =
+        link_path_streaming(
+            [cgu_two.as_slice()].as_slice(),
+            strings.ref,
+            StreamingLinkConfig { link: cfg_two, mem_budget_bytes: 1_048_576usize, max_chunk_bytes: 65536usize },
+        )! {
+            _ => std.panic.panic("link_path_streaming two failed"),
+        }
+
+    -- Path 2 == Path 3 bit-for-bit identical!
+    std.panic.assert_eq(linked_p2.bytes.len(), linked_p3.elf.bytes.len());
+    for i in 0usize..linked_p2.bytes.len() {
+        std.panic.assert_eq(linked_p2.bytes.get(i).unwrap(), linked_p3.elf.bytes.get(i).unwrap());
+    }
+
+    -- Inspect emitted `.dynamic` and `.dynstr`: MUST contain BOTH `libflurrytest.so.7` and `libc.so.6`
+    let lay = linked_p2.layout;
+    std.panic.assert(lay.dynamic_size == (13usize * 16usize).as(u64)); -- 2 DT_NEEDED + 11 fixed entries
+    std.panic.assert_eq(lay.rela_dyn_size, (2usize * 24usize).as(u64));
+    std.panic.assert_eq(lay.plt_size, (2usize * 16usize).as(u64));
+    let p2_bytes = linked_p2.bytes.as_slice();
+    let dyn_slice =
+        p2_bytes
+            .slice(lay.dynamic_file_off.as(usize), (lay.dynamic_file_off + lay.dynamic_size).as(usize))
+            .unwrap();
+    let dynstr_slice =
+        p2_bytes
+            .slice(lay.dynstr_file_off.as(usize), (lay.dynstr_file_off + lay.dynstr_size).as(usize))
+            .unwrap();
+
+    var found_custom = false;
+    var found_libc = false;
+    var needed_count: usize = 0usize;
+    for e in 0usize..(dyn_slice.len() / 16usize) {
+        let tag = read_u64_le_slice(dyn_slice, e * 16usize);
+        let val = read_u64_le_slice(dyn_slice, e * 16usize + 8usize);
+        break while tag == DT_NULL;
+        if tag == DT_NEEDED {
+            needed_count += 1usize;
+            let s = read_cstr_at(dynstr_slice, val.as(usize));
+            if s.as_str() == "libflurrytest.so.7" {
+                found_custom = true;
+            } else if s.as_str() == "libc.so.6" {
+                found_libc = true;
+            }
+        }
+    }
+    std.panic.assert_eq(needed_count, 2usize);
+    std.panic.assert(found_custom);
+    std.panic.assert(found_libc);
+
+    -- 4. Link with ONLY `custom_ext_add` (`allow_dynamic_extern_c = false`): resolves cleanly from
+    --    `libflurrytest.so` with ONLY `libflurrytest.so.7` in `DT_NEEDED` (no unnecessary `libc.so.6`)!
+    let code_one = [0xE8u8, 0u8, 0u8, 0u8, 0u8, 0xC3u8];
+    let relocs_one = [
+        CompactReloc {
+            section_idx: 0u32,
+            kind: R_X86_64_PLT32,
+            _pad0: 0u8,
+            offset: 1u32,
+            target: DiskHandle.imported_at(0u32).unwrap(),
+            addend: -4i32,
+        },
+    ];
+    let cgu_one =
+        make_cgu_flprod(
+            strings.ref,
+            2u32,
+            "_start",
+            code_one.as_slice(),
+            [("custom_ext_add", false)].as_slice(),
+            relocs_one.as_slice(),
+        );
+    var cfg_shared_only =
+        LinkConfig
+            .default_exec()
+            .with_extra_search_dirs(search_dirs.as_slice())
+            .with_extra_libs(extra_libs.as_slice());
+    cfg_shared_only.allow_dynamic_extern_c = false;
+    let linked_one = link_path_parallel([cgu_one.as_slice()].as_slice(), strings.ref, cfg_shared_only)! {
+        _ => std.panic.panic("link_path_parallel shared_only failed"),
+    }
+    std.panic.assert_eq(linked_one.layout.dynamic_size, (12usize * 16usize).as(u64));
+    let one_bytes = linked_one.bytes.as_slice();
+    let dyn1 =
+        one_bytes
+            .slice(
+                linked_one.layout.dynamic_file_off.as(usize),
+                (linked_one.layout.dynamic_file_off + linked_one.layout.dynamic_size).as(usize),
+            )
+            .unwrap();
+    let ds1 =
+        one_bytes
+            .slice(
+                linked_one.layout.dynstr_file_off.as(usize),
+                (linked_one.layout.dynstr_file_off + linked_one.layout.dynstr_size).as(usize),
+            )
+            .unwrap();
+    std.panic.assert_eq(read_u64_le_slice(dyn1, 0usize), DT_NEEDED);
+    let only_soname = read_cstr_at(ds1, read_u64_le_slice(dyn1, 8usize).as(usize));
+    std.panic.assert_eq(only_soname.as_str(), "libflurrytest.so.7");
+
+    -- 5. Local `RANK_STRONG` definition overrides `RANK_SHARED` -> pure static binary (zero PT_DYNAMIC!)
+    let cgu_local_def =
+        make_cgu_flprod(
+            strings.ref,
+            3u32,
+            "custom_ext_add",
+            [0xC3u8].as_slice(),
+            Slice<Tuple<str, bool>>.empty(),
+            Slice<CompactReloc>.empty(),
+        );
+    let linked_static =
+        link_path_parallel([cgu_one.as_slice(), cgu_local_def.as_slice()].as_slice(), strings.ref, cfg_shared_only)! {
+            _ => std.panic.panic("link_path_parallel static override failed"),
+        }
+    std.panic.assert_eq(linked_static.layout.dynamic_size, 0u64);
+    std.panic.assert_eq(linked_static.layout.interp_size, 0u64);
+
+    -- 6. Explicit `needed_libs` emits every requested `DT_NEEDED` entry alongside `libc.so.6`
+    let explicit_libs = ["libm.so.6", "libfontconfig.so.1"];
+    let cfg_explicit = LinkConfig.default_exec().with_needed_libs(explicit_libs.as_slice());
+    let cgu_libc_only =
+        make_cgu_flprod(
+            strings.ref,
+            4u32,
+            "_start",
+            code_one.as_slice(),
+            [("printf", true)].as_slice(),
+            relocs_one.as_slice(),
+        );
+    let linked_exp = link_path_parallel([cgu_libc_only.as_slice()].as_slice(), strings.ref, cfg_explicit)! {
+        _ => std.panic.panic("link_path_parallel explicit needed_libs failed"),
+    }
+    std.panic.assert_eq(linked_exp.layout.dynamic_size, (14usize * 16usize).as(u64)); -- 3 DT_NEEDED + 11
+
+    let _ = std.fs.remove_file(so_path.as_str());
+    let _ = std.fs.remove_dir(tmp_dir.as_str());
+}

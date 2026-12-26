@@ -468,12 +468,66 @@ where
                 self.last_written_slot.* = out_slot;
                 return;
             },
-            sub >= 1u32 and sub <= 12u32 or sub == 31u32 or sub == 40u32 or sub == 41u32 => {
-                -- Multi-lane binary ops: `cmpeq`/`cmpgt_s`/`cmplt_u`/`add`/`sub`/`min`/`max`/`mul`/`shuf_lut`.
+            sub == 12u32 => {
+                -- `12=simd_swizzle_dyn`: portable cross-lane element lookup (`idx < lanes ? table[idx] : 0`).
+                -- `idx` (`v1`) is ALWAYS `Simd<u8, lanes>` (1 byte per logical lane).
                 let v1? = graph.packet_val_in(pkt, 1usize) else {
                     return error X86CodegenErr.MalformedFlowGraph;
                 }
-                let eff_lb = if sub == 12u32 { 1u32 } else { lb }
+                let sc = Scale.from_factor(lb.as(u8)).unwrap_or(Scale.x1);
+                let dst_off = self.ensure_vec_home_off(out_slot)!;
+                self.try_spill_all_non_fixed()!;
+                self.regs.mark_used_mask16(simd_caller_scratch_mask());
+                self.try_materialize_vec_ptr(self.val_slot_of(v0), Gpr64.rsi)!;
+                self.try_materialize_vec_ptr(self.val_slot_of(v1), Gpr64.rdi)!;
+                self.code.try_lea(Gpr64.r9, MemAddr.disp(Gpr64.rbp, dst_off))!;
+                -- Zero destination home slot first so any trailing bytes past `lanes * lb` are clean.
+                self.code.try_xor_rr32(Gpr64.rax, Gpr64.rax)!;
+                for q in 0i32..4i32 {
+                    self.code.try_mov_mr64(MemAddr.disp(Gpr64.rbp, dst_off + q * 8i32), Gpr64.rax)!;
+                }
+                self.code.try_xor_rr32(Gpr64.rcx, Gpr64.rcx)!;
+                let loop_lbl = map_tpde_enc(self.code.try_alloc_label())!;
+                let zero_lbl = map_tpde_enc(self.code.try_alloc_label())!;
+                let done_lbl = map_tpde_enc(self.code.try_alloc_label())!;
+                map_tpde_enc_err(self.code.bind_label(loop_lbl))!;
+                self
+                    .code
+                    .try_movzx_r64_m8(
+                        Gpr64.rdx,
+                        MemAddr.indexed(Gpr64.rdi, IndexReg.rcx, Scale.x1, 0i32),
+                    )!;
+                self.code.try_cmp_ri32(Gpr64.rdx, lanes.as(i32))!;
+                map_tpde_enc(self.code.try_jcc_label(CondCode.ae, zero_lbl))!;
+                self
+                    .try_emit_load_lane(
+                        Gpr64.rax,
+                        MemAddr.indexed(Gpr64.rsi, IndexReg.rdx, sc, 0i32),
+                        lb,
+                        false,
+                    )!;
+                map_tpde_enc(self.code.try_jmp_label(done_lbl))!;
+                map_tpde_enc_err(self.code.bind_label(zero_lbl))!;
+                self.code.try_xor_rr32(Gpr64.rax, Gpr64.rax)!;
+                map_tpde_enc_err(self.code.bind_label(done_lbl))!;
+                self
+                    .try_emit_store_lane(
+                        MemAddr.indexed(Gpr64.r9, IndexReg.rcx, sc, 0i32),
+                        Gpr64.rax,
+                        lb,
+                    )!;
+                self.code.try_add_ri32(Gpr64.rcx, 1i32)!;
+                self.code.try_cmp_ri32(Gpr64.rcx, lanes.as(i32))!;
+                map_tpde_enc(self.code.try_jcc_label(CondCode.b, loop_lbl))!;
+                self.last_written_slot.* = out_slot;
+                return;
+            },
+            sub >= 1u32 and sub <= 11u32 or sub == 31u32 or sub == 40u32 or sub == 41u32 => {
+                -- Multi-lane binary ops: `cmpeq`/`cmpgt_s`/`cmplt_u`/`add`/`sub`/`min`/`max`/`mul`.
+                let v1? = graph.packet_val_in(pkt, 1usize) else {
+                    return error X86CodegenErr.MalformedFlowGraph;
+                }
+                let eff_lb = lb;
                 let n_lanes = packet_bytes / eff_lb;
                 let sc = Scale.from_factor(eff_lb.as(u8)).unwrap_or(Scale.x1);
                 let is_signed = sub == 2u32 or sub == 40u32 or sub == 41u32;
@@ -524,32 +578,9 @@ where
                         self.code.try_cmp_rr64(Gpr64.rdx, Gpr64.rax)!;
                         self.code.try_cmovcc_rr64(CondCode.l, Gpr64.rax, Gpr64.rdx)!;
                     },
-                    41u32 => {
+                    _ => {
                         self.code.try_cmp_rr64(Gpr64.rdx, Gpr64.rax)!;
                         self.code.try_cmovcc_rr64(CondCode.g, Gpr64.rax, Gpr64.rdx)!;
-                    },
-                    _ => {
-                        -- `12=shuf_lut`: AVX2 `vpshufb` per-128b-lane lookup (bit 7 set => 0, else table[lane_base + (idx & 15)]).
-                        let zero_lbl = map_tpde_enc(self.code.try_alloc_label())!;
-                        let done_lbl = map_tpde_enc(self.code.try_alloc_label())!;
-                        self.code.try_mov_rr64(Gpr64.r11, Gpr64.rdx)!;
-                        self.code.try_and_ri32_w32(Gpr64.r11, 0x80i32)!;
-                        self.code.try_test_rr64(Gpr64.r11, Gpr64.r11)!;
-                        map_tpde_enc(self.code.try_jcc_label(CondCode.ne, zero_lbl))!;
-                        self.code.try_and_ri32_w32(Gpr64.rdx, 0x0Fi32)!;
-                        self.code.try_mov_rr64(Gpr64.r8, Gpr64.rcx)!;
-                        self.code.try_and_ri32_w32(Gpr64.r8, 0x10i32)!;
-                        self.code.try_or_rr64(Gpr64.rdx, Gpr64.r8)!;
-                        self
-                            .code
-                            .try_movzx_r64_m8(
-                                Gpr64.rax,
-                                MemAddr.indexed(Gpr64.rsi, IndexReg.rdx, Scale.x1, 0i32),
-                            )!;
-                        map_tpde_enc(self.code.try_jmp_label(done_lbl))!;
-                        map_tpde_enc_err(self.code.bind_label(zero_lbl))!;
-                        self.code.try_xor_rr32(Gpr64.rax, Gpr64.rax)!;
-                        map_tpde_enc_err(self.code.bind_label(done_lbl))!;
                     },
                 }
                 self
@@ -960,7 +991,150 @@ where
                 rc!;
                 self.bind_slot_reg(out_slot, dst_reg, true, false);
             },
-            sub >= 1u32 and sub <= 12u32 or sub == 40u32 or sub == 41u32 => {
+            sub == 12u32 => {
+                -- `12=simd_swizzle_dyn`: exact portable semantics (`idx < lanes ? table[idx] : 0`),
+                -- full cross-lane `Simd<u8, 32>` and multi-byte element index expansion (`u16`/`u32`/`f32`/`u64`/`f64`).
+                let v1? = graph.packet_val_in(pkt, 1usize) else {
+                    return error X86CodegenErr.MalformedFlowGraph;
+                }
+                let lb = packet_lane;
+                let lanes = simd_effective_lanes(lanes_aux, lb);
+                let byte_limit = lanes * lb;
+                self.vec_used.* = (self.vec_used.*'bitvec or 0x003Fu16'bitvec).as(u16);
+                let y4 = YmmReg.from_u8(4u8).unwrap();
+                let y5 = YmmReg.from_u8(5u8).unwrap();
+                self.try_load_vec_to_ymm(self.val_slot_of(v0), y0, packet_bytes)!;
+                -- Load `v1` (`Simd<u8, lanes>`) without over-reading past narrow index slots.
+                let v1_slot = self.val_slot_of(v1);
+                self.try_ensure_slot(v1_slot)!;
+                let v1_sl = self.vals.get_slot(v1_slot).unwrap();
+                if v1_sl.is_vec_home() and v1_sl.frame_off != 0i32 {
+                    self.try_load_vec_to_ymm(v1_slot, y1, if lanes <= 16u32 { 16u32 } else { 32u32 })!;
+                } else if lanes <= 2u32 {
+                    self.try_materialize_slot_into(v1_slot, Gpr64.r11)!;
+                    self.code.try_movzx_r64_m16(Gpr64.r11, MemAddr.disp(Gpr64.r11, 0i32))!;
+                    self.code.try_vmovq_xr(y1.as_xmm(), Gpr64.r11)!;
+                } else if lanes <= 4u32 {
+                    self.try_materialize_slot_into(v1_slot, Gpr64.r11)!;
+                    self.code.try_mov_rm32(Gpr64.r11, MemAddr.disp(Gpr64.r11, 0i32))!;
+                    self.code.try_vmovq_xr(y1.as_xmm(), Gpr64.r11)!;
+                } else if lanes <= 8u32 {
+                    self.try_materialize_slot_into(v1_slot, Gpr64.r11)!;
+                    self.code.try_mov_rm64(Gpr64.r11, MemAddr.disp(Gpr64.r11, 0i32))!;
+                    self.code.try_vmovq_xr(y1.as_xmm(), Gpr64.r11)!;
+                } else {
+                    self.try_load_vec_to_ymm(v1_slot, y1, if lanes <= 16u32 { 16u32 } else { 32u32 })!;
+                }
+                let dst_off = self.ensure_vec_home_off(out_slot)!;
+
+                -- Expand multi-byte element indices `k in 0..lanes` into `lanes * lb` byte shuffle indices
+                -- (`[k*lb, k*lb+1, ..., k*lb+lb-1]` for `k < lanes`, `0xFF` for `k >= lanes`).
+                if lb > 1u32 {
+                    self.code.try_mov_ri32(Gpr64.r11, lanes)!;
+                    self.code.try_vmovq_xr(y3.as_xmm(), Gpr64.r11)!;
+                    self.code.try_vpbroadcastb_yx(y3, y3.as_xmm())!;
+                    self.code.try_vpminub_yyy(y4, y1, y3)!;
+                    self.code.try_vpcmpeqb_yyy(y4, y4, y3)!;
+                    self.code.try_vpaddb_yyy(y1, y1, y1)!; -- * 2
+                    if lb >= 4u32 {
+                        self.code.try_vpaddb_yyy(y1, y1, y1)!; -- * 4
+                    }
+                    if lb >= 8u32 {
+                        self.code.try_vpaddb_yyy(y1, y1, y1)!; -- * 8
+                    }
+                    self.code.try_vpor_yyy(y1, y1, y4)!;
+                    if byte_limit <= 16u32 {
+                        self.code.try_vpunpcklbw_yyy(y1, y1, y1)!;
+                        if lb >= 4u32 {
+                            self.code.try_vpunpcklwd_yyy(y1, y1, y1)!;
+                        }
+                        if lb >= 8u32 {
+                            self.code.try_vpunpckldq_yyy(y1, y1, y1)!;
+                        }
+                    } else {
+                        lb match {
+                            2u32 => {
+                                self.code.try_vpunpcklbw_yyy(y3, y1, y1)!;
+                                self.code.try_vpunpckhbw_yyy(y4, y1, y1)!;
+                                self.code.try_vperm2i128_yyyi(y1, y3, y4, Perm2i128Ctrl.from_raw_masked(0x20u8))!;
+                            },
+                            4u32 => {
+                                self.code.try_vpunpcklbw_yyy(y1, y1, y1)!;
+                                self.code.try_vpunpcklwd_yyy(y3, y1, y1)!;
+                                self.code.try_vpunpckhwd_yyy(y4, y1, y1)!;
+                                self.code.try_vperm2i128_yyyi(y1, y3, y4, Perm2i128Ctrl.from_raw_masked(0x20u8))!;
+                            },
+                            _ => {
+                                self.code.try_vpunpcklbw_yyy(y1, y1, y1)!;
+                                self.code.try_vpunpcklwd_yyy(y1, y1, y1)!;
+                                self.code.try_vpunpckldq_yyy(y3, y1, y1)!;
+                                self.code.try_vpunpckhdq_yyy(y4, y1, y1)!;
+                                self.code.try_vperm2i128_yyyi(y1, y3, y4, Perm2i128Ctrl.from_raw_masked(0x20u8))!;
+                            },
+                        }
+                    }
+                    lb match {
+                        2u32 => {
+                            self.code.try_mov_ri32(Gpr64.r11, 0x0100u32)!;
+                            self.code.try_vmovq_xr(y3.as_xmm(), Gpr64.r11)!;
+                            self.code.try_vpbroadcastw_yx(y3, y3.as_xmm())!;
+                        },
+                        4u32 => {
+                            self.code.try_mov_ri32(Gpr64.r11, 0x0302_0100u32)!;
+                            self.code.try_vmovq_xr(y3.as_xmm(), Gpr64.r11)!;
+                            self.code.try_vpbroadcastd_yx(y3, y3.as_xmm())!;
+                        },
+                        _ => {
+                            self.code.try_mov_ri64(Gpr64.r11, 0x0706_0504_0302_0100u64)!;
+                            self.code.try_vmovq_xr(y3.as_xmm(), Gpr64.r11)!;
+                            self.code.try_vpbroadcastq_yx(y3, y3.as_xmm())!;
+                        },
+                    }
+                    self.code.try_vpor_yyy(y1, y1, y3)!;
+                }
+
+                if byte_limit <= 16u32 {
+                    if lb == 1u32 {
+                        -- Clamp any `idx >= byte_limit` (`16..127`, etc.) to `0xFF` so `vpshufb` outputs 0.
+                        self.code.try_mov_ri32(Gpr64.r11, byte_limit)!;
+                        self.code.try_vmovq_xr(y3.as_xmm(), Gpr64.r11)!;
+                        self.code.try_vpbroadcastb_yx(y3, y3.as_xmm())!;
+                        self.code.try_vpminub_yyy(y4, y1, y3)!;
+                        self.code.try_vpcmpeqb_yyy(y4, y4, y3)!;
+                        self.code.try_vpor_yyy(y1, y1, y4)!;
+                    }
+                    self.code.try_vpshufb_yyy(y2, y0, y1)!;
+                } else {
+                    -- Full cross-lane 32-byte lookup via `vperm2i128` + dual `vpshufb` + `vpor`.
+                    self.code.try_vperm2i128_yyyi(y3, y0, y0, Perm2i128Ctrl.from_raw_masked(0x00u8))!;
+                    self.code.try_vperm2i128_yyyi(y4, y0, y0, Perm2i128Ctrl.from_raw_masked(0x11u8))!;
+                    self.code.try_mov_ri32(Gpr64.r11, 16u32)!;
+                    self.code.try_vmovq_xr(y5.as_xmm(), Gpr64.r11)!;
+                    self.code.try_vpbroadcastb_yx(y5, y5.as_xmm())!;
+
+                    -- Low 16 table bytes (`byte_idx in 0..15`):
+                    self.code.try_vpminub_yyy(y2, y1, y5)!;
+                    self.code.try_vpcmpeqb_yyy(y2, y2, y5)!;
+                    self.code.try_vpor_yyy(y2, y1, y2)!;
+                    self.code.try_vpshufb_yyy(y2, y3, y2)!;
+
+                    -- High 16 table bytes (`byte_idx in 16..byte_limit-1`):
+                    self.code.try_vpsubb_yyy(y1, y1, y5)!;
+                    if byte_limit != 32u32 {
+                        self.code.try_mov_ri32(Gpr64.r11, byte_limit - 16u32)!;
+                        self.code.try_vmovq_xr(y5.as_xmm(), Gpr64.r11)!;
+                        self.code.try_vpbroadcastb_yx(y5, y5.as_xmm())!;
+                    }
+                    self.code.try_vpminub_yyy(y3, y1, y5)!;
+                    self.code.try_vpcmpeqb_yyy(y3, y3, y5)!;
+                    self.code.try_vpor_yyy(y3, y1, y3)!;
+                    self.code.try_vpshufb_yyy(y3, y4, y3)!;
+
+                    self.code.try_vpor_yyy(y2, y2, y3)!;
+                }
+                self.code.try_vmovdqu_my(MemAddr.disp(Gpr64.rbp, dst_off), y2)!;
+            },
+            sub >= 1u32 and sub <= 11u32 or sub == 40u32 or sub == 41u32 => {
                 let v1? = graph.packet_val_in(pkt, 1usize) else {
                     return error X86CodegenErr.MalformedFlowGraph;
                 }
@@ -1027,7 +1201,7 @@ where
                             lane_bits >= 16u32 => self.code.try_vpsubw_yyy(y2, y0, y1)!,
                             else => self.code.try_vpsubb_yyy(y2, y0, y1)!,
                         },
-                    10u32 or 11u32 or 40u32 or 41u32 => {
+                    _ => {
                         if lane_bits >= 64u32 {
                             let is_unsigned = sub == 10u32 or sub == 11u32;
                             let is_min = sub == 10u32 or sub == 40u32;
@@ -1077,7 +1251,6 @@ where
                             }
                         }
                     },
-                    _ => self.code.try_vpshufb_yyy(y2, y0, y1)!,
                 }
                 self.code.try_vmovdqu_my(MemAddr.disp(Gpr64.rbp, dst_off), y2)!;
             },

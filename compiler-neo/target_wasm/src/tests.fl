@@ -2500,3 +2500,196 @@ test wasm_import_freeze_order_and_signature_consistency {
     let bin = m.emit_binary().unwrap();
     std.panic.assert(verify_wasm_binary_header(bin.as_slice()));
 }
+
+test snd_nat_01_wasm_simd_swizzle_dyn_u8_u32_f32_and_32b_reject {
+    let key = make_wasm_cgu_key().physical;
+    let sym = SymId.new(911u32).unwrap();
+    var pool = SemanticPool.new();
+    let ty_i64 = TypeId.from_term(pool.ref, TermId.ty_i64).unwrap();
+    let cold = FlowNodeColdRow {
+        span: ItemRelSpan.SYNTHETIC,
+        origin_inst: null,
+        dialect_op: null,
+        proof_tag: 0u32,
+    }
+    let cfg = WasmLowerConfig {
+        key: make_wasm_cgu_key(),
+        hydrate_group: HydrateGroupId.primary,
+        export_name: "swz",
+        enable_simd128: true,
+        tier1_plugin: true,
+    }
+
+    -- 1. `Simd<u32, 4>` (elem=4, lanes=4): expands element indices into 4-byte lane shuffle via `i8x16.swizzle`
+    var g4 = FlowGraph.new(key, sym);
+    let a0 = g4.alloc_region_arg_val().unwrap();
+    let a1 = g4.alloc_region_arg_val().unwrap();
+    let a2 = g4.alloc_region_arg_val().unwrap();
+    let r4 =
+        g4
+            .append_region(
+                FlowRegionRow {
+                    kind: RegionKind.fn_region,
+                    purity_bound: PurityTier.p4,
+                    owner_node: null,
+                    parent: null,
+                    args: g4.push_extra_words([a0.raw_u32(), a1.raw_u32(), a2.raw_u32()].as_slice()),
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    g4.root_region = r4;
+    let n_t =
+        g4
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.simd_mem,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: r4,
+                    result_ty: ty_i64,
+                    data: g4
+                        .encode_packet(
+                            [a0].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_i64].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [0u32, 16u32, 0u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let n_i =
+        g4
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.simd_mem,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: r4,
+                    result_ty: ty_i64,
+                    data: g4
+                        .encode_packet(
+                            [a1].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_i64].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [0u32, 4u32, 0u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let n_s =
+        g4
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.simd_op,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: r4,
+                    result_ty: ty_i64,
+                    data: g4
+                        .encode_packet(
+                            [FlowValId.out_at(n_t.raw_u32()).unwrap(), FlowValId.out_at(n_i.raw_u32()).unwrap()]
+                                .as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_i64].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [12u32, 32u32, 4u32, 0u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let n_st =
+        g4
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.simd_mem,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: r4,
+                    result_ty: ty_i64,
+                    data: g4
+                        .encode_packet(
+                            [a2, FlowValId.out_at(n_s.raw_u32()).unwrap()].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            Slice<TypeId>.empty(),
+                            Slice<StateChainId>.empty(),
+                            [2u32, 16u32, 0u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    var rrow4 = g4.region_row(r4).unwrap();
+    rrow4.nodes = g4.push_extra_words([n_t.raw_u32(), n_i.raw_u32(), n_s.raw_u32(), n_st.raw_u32()].as_slice());
+    rrow4.results = g4.push_extra_words([a0.raw_u32()].as_slice());
+    g4.try_update_region_row(r4, rrow4)! {
+        _ => std.panic.panic("update r4 failed"),
+    }
+
+    let out4 = lower_flow_to_wasm(g4.ref, cfg).unwrap();
+    let code4 = out4.module.code_at(0usize).unwrap().code_bytes();
+    -- Must emit `v128.const` (`0xFD 0x0C`) + `i8x16.swizzle` (`0xFD 0x0E`) for multi-byte lane expansion
+    std.panic.assert(contains_byte(code4, OP_PREFIX_FD));
+    var has_swizzle = false;
+    for bi in 0usize..(code4.len() - 1usize) {
+        if code4[bi].* == OP_PREFIX_FD and code4[bi + 1usize].* == 0x0Eu8 {
+            has_swizzle = true;
+            break;
+        }
+    }
+    std.panic.assert(has_swizzle);
+    let bin4 = out4.module.emit_binary().unwrap();
+    std.panic.assert(verify_wasm_binary_header(bin4.as_slice()));
+
+    -- 2. `Simd<u8, 32>` (> 16B) MUST reject with `UnsupportedFlowOp` instead of silently truncating to 16B!
+    var g32 = FlowGraph.new(key, sym);
+    let b0 = g32.alloc_region_arg_val().unwrap();
+    let b1 = g32.alloc_region_arg_val().unwrap();
+    let r32 =
+        g32
+            .append_region(
+                FlowRegionRow {
+                    kind: RegionKind.fn_region,
+                    purity_bound: PurityTier.p4,
+                    owner_node: null,
+                    parent: null,
+                    args: g32.push_extra_words([b0.raw_u32(), b1.raw_u32()].as_slice()),
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    g32.root_region = r32;
+    let n_s32 =
+        g32
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.simd_op,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: r32,
+                    result_ty: ty_i64,
+                    data: g32
+                        .encode_packet(
+                            [b0, b1].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_i64].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [12u32, 8u32, 32u32, 0u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    var rrow32 = g32.region_row(r32).unwrap();
+    rrow32.nodes = g32.push_extra_words([n_s32.raw_u32()].as_slice());
+    rrow32.results = g32.push_extra_words([FlowValId.out_at(n_s32.raw_u32()).unwrap().raw_u32()].as_slice());
+    g32.try_update_region_row(r32, rrow32)! {
+        _ => std.panic.panic("update r32 failed"),
+    }
+    let rej32 = lower_flow_to_wasm(g32.ref, cfg);
+    std.panic.assert(rej32 matches error WasmErr.UnsupportedFlowOp);
+}
