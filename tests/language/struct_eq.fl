@@ -1,0 +1,41 @@
+struct Pair where T: Type {
+    tag: u8,
+    value: T,
+}
+
+derive Clone, Eq for Pair<T> where T :- Clone + Eq;
+
+^attrs.packed.byte
+struct Wire {
+    tag: u8,
+    count: u32,
+    flags: u8,
+}
+
+derive Clone, Eq for Wire;
+
+^attrs.packed.bit
+struct Bits {
+    ready: bool,
+    code: u16,
+    busy: bool,
+}
+
+derive Clone, Eq for Bits;
+
+test derived_structs_compare_aligned_and_unaligned_fields {
+    let data = Wire { tag: 9u8, count: 0x01020304u32, flags: 3u8 }
+    let other = Wire { tag: 9u8, count: 0x01020305u32, flags: 3u8 }
+    std.panic.assert(data.clone() == data);
+    std.panic.assert(data != other);
+    let wrap = Pair<Wire> { tag: 5u8, value: data.clone() }
+    std.panic.assert(wrap.clone() == wrap);
+    std.panic.assert(wrap != Pair<Wire> { tag: 5u8, value: other });
+}
+
+test derived_bits_preserve_neighbors_and_compare_the_whole_value {
+    let data = Bits { ready: true, code: 0xFF01u16, busy: false }
+    std.panic.assert(data.clone() == data);
+    std.panic.assert(data != Bits { ready: true, code: 0xFF01u16, busy: true });
+    std.panic.assert(data != Bits { ready: true, code: 0xFE01u16, busy: false });
+}
