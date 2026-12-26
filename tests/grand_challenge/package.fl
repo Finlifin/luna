@@ -1,4 +1,4 @@
 pub const UMBRELLA = {
     name: "grand_challenge",
-    members: ["gc_harness", "gc_alg_strings", "gc_ds_succinct_text", "gc_ds_storage_logic", "gc_ds_heaps_tries"],
+    members: ["gc_harness", "gc_alg_strings", "gc_alg_algebra", "gc_ds_succinct_text", "gc_ds_storage_logic", "gc_ds_heaps_tries"],
 }

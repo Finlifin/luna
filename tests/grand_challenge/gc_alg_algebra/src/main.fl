@@ -1,0 +1,10 @@
+use alg_033;
+use gc_harness.{Digest256, TraceDigest, expected_digest, report}
+
+pub fn main() -> i32 {
+    const EXPECTED: Digest256 = expected_digest([alg_033.EXPECTED]);
+    let trace = TraceDigest.new();
+    trace.record(alg_033.run());
+    report("ALG-033", EXPECTED, trace.finish());
+    0i32
+}

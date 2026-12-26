@@ -1,0 +1,135 @@
+use alg_033.ntt.power;
+use alg_033.{Extrapolate, MAX_ORDER, MOD, Solver}
+use meta;
+use std.prelude.*;
+
+-- The comptime implementation uses value-semantic lists. Keeping the
+-- previous coefficient snapshot therefore needs no temporary storage API.
+pure comptime fn connection(sample: meta.List<u64>) -> meta.List<u64> {
+    var q: meta.List<u64> = [1u64];
+    for x in sample {
+        if x >= MOD {
+            meta.compilation.err("sample is outside the prime field");
+        }
+        q.push(0u64);
+    }
+    var previous = q;
+    var last = 1u64;
+    var offset = 1;
+    var degree = 0;
+    var old_degree = 0;
+    for i in 0..sample.len() {
+        var d = 0u64;
+        for j in 0..=degree {
+            d = (d + q[j] * sample[i - j]) % MOD;
+        }
+        if d == 0u64 {
+            offset += 1;
+            continue;
+        }
+        let saved = q;
+        let factor = d * power(last, MOD - 2u64) % MOD;
+        for j in 0..=old_degree {
+            let value = (q[offset + j] + MOD - factor * previous[j] % MOD) % MOD;
+            let _ = q.set(offset + j, value)! {
+                _ => meta.compilation.err("invalid connection coefficient"),
+            }
+        }
+        if 2 * degree <= i {
+            previous = saved;
+            old_degree = degree;
+            degree = i + 1 - degree;
+            last = d;
+            offset = 1;
+        } else {
+            offset += 1;
+        }
+    }
+    q.sliced(0, degree + 1)! {
+        _ => meta.compilation.err("invalid recurrence degree"),
+    }
+}
+
+-- Decimation in time gives a separate check of the in-place bit
+-- permutation and the opposite-frequency products used at runtime.
+pure comptime fn transform(values: meta.List<u64>, root: u64) -> meta.List<u64> {
+    return values while values.len() == 1;
+    var even: meta.List<u64> = [];
+    var odd: meta.List<u64> = [];
+    let half = values.len() / 2;
+    for i in 0..half {
+        even.push(values[2 * i]);
+        odd.push(values[2 * i + 1]);
+    }
+    let a = transform(even, root * root % MOD);
+    let b = transform(odd, root * root % MOD);
+    var low: meta.List<u64> = [];
+    var high: meta.List<u64> = [];
+    var w = 1u64;
+    for i in 0..half {
+        let v = b[i] * w % MOD;
+        low.push((a[i] + v) % MOD);
+        high.push((a[i] + MOD - v) % MOD);
+        w = w * root % MOD;
+    }
+    low ++ high
+}
+
+comptime impl Extrapolate for Solver {
+    pure comptime fn bake(sample: meta.List<u64>, index: u64) -> u64 {
+        if sample.len() == 0 {
+            meta.compilation.err("a prefix is required");
+        }
+        var q = connection(sample);
+        let k = q.len() - 1;
+        return 0u64 while k == 0;
+        if k > MAX_ORDER.as(Integer) {
+            meta.compilation.err("transform length exceeds the field limit");
+        }
+        var p: meta.List<u64> = [];
+        for i in 0..k {
+            var y = 0u64;
+            for j in 0..=i {
+                y = (y + q[j] * sample[i - j]) % MOD;
+            }
+            p.push(y);
+        }
+        var n = 1;
+        while n <= 2 * k {
+            n *= 2;
+        }
+        let root = power(3u64, (MOD - 1u64) / n.as(u64));
+        let inverse = power(root, MOD - 2u64);
+        let scale = power(n.as(u64), MOD - 2u64);
+        var target = index;
+        while target > 0u64 {
+            while p.len() < n {
+                p.push(0u64);
+            }
+            while q.len() < n {
+                q.push(0u64);
+            }
+            let a = transform(p, root);
+            let b = transform(q, root);
+            var numerator: meta.List<u64> = [];
+            var denominator: meta.List<u64> = [];
+            for i in 0..n {
+                let opposite = b[(i + n / 2) % n];
+                numerator.push(a[i] * opposite % MOD);
+                denominator.push(b[i] * opposite % MOD);
+            }
+            let u = transform(numerator, inverse);
+            let v = transform(denominator, inverse);
+            let parity = (target % 2u64).as(Integer);
+            p = [];
+            q = [];
+            for i in 0..k {
+                p.push(u[2 * i + parity] * scale % MOD);
+                q.push(v[2 * i] * scale % MOD);
+            }
+            q.push(v[2 * k] * scale % MOD);
+            target /= 2u64;
+        }
+        p[0]
+    }
+}
