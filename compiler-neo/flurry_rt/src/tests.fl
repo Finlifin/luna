@@ -217,10 +217,17 @@ use soft_math.{
     flurry_f64_trunc,
 }
 use soft_math_x86_64.{
+    flurry_f32_atan2_x86_64_bytes,
+    flurry_f32_cbrt_x86_64_bytes,
     flurry_f32_cos_x86_64_bytes,
+    flurry_f32_exp_x86_64_bytes,
     flurry_f32_pow_x86_64_bytes,
     flurry_f32_sin_x86_64_bytes,
+    flurry_f64_atan2_x86_64_bytes,
+    flurry_f64_cbrt_x86_64_bytes,
     flurry_f64_cos_x86_64_bytes,
+    flurry_f64_exp_x86_64_bytes,
+    flurry_f64_pow_x86_64_bytes,
     flurry_f64_sin_x86_64_bytes,
 }
 use start_linux_aarch64.{
@@ -1139,21 +1146,70 @@ test zero_libm_scalar_trig_accuracy_and_x86_64_stubs {
     std.panic.assert(builtin.math.bit_and(s_inf, 0x7FF0_0000_0000_0000u64) == 0x7FF0_0000_0000_0000u64);
     std.panic.assert(builtin.math.bit_and(s_inf, 0x000F_FFFF_FFFF_FFFFu64) != 0u64);
 
-    -- Verify zero-libm x86-64 machine-code stubs
+    -- Verify zero-libm, zero-x87, zero-red-zone SSE2 x86-64 trig stubs via live execution
     let f32s = flurry_f32_sin_x86_64_bytes();
     let f32c = flurry_f32_cos_x86_64_bytes();
     let f64s = flurry_f64_sin_x86_64_bytes();
     let f64c = flurry_f64_cos_x86_64_bytes();
-    std.panic.assert_eq(f32s.len(), 45usize);
-    std.panic.assert_eq(f32c.len(), 45usize);
-    std.panic.assert_eq(f64s.len(), 47usize);
-    std.panic.assert_eq(f64c.len(), 47usize);
-    std.panic.assert_eq(f32s[9usize].*, 0xFEu8); -- fsin
-    std.panic.assert_eq(f32c[9usize].*, 0xFFu8); -- fcos
-    std.panic.assert_eq(f64s[10usize].*, 0xFEu8); -- fsin
-    std.panic.assert_eq(f64c[10usize].*, 0xFFu8); -- fcos
-    std.panic.assert_eq(f32s[44usize].*, 0xC3u8); -- ret
-    std.panic.assert_eq(f64c[46usize].*, 0xC3u8); -- ret
+    std.panic.assert_eq(f32s.len(), 632usize);
+    std.panic.assert_eq(f32c.len(), 632usize);
+    std.panic.assert_eq(f64s.len(), 1072usize);
+    std.panic.assert_eq(f64c.len(), 1072usize);
+
+    let trig_page = unsafe { flurry_rt_mmap_anon(4096usize) }
+    std.panic.assert(trig_page > 0i64);
+    let tbase = trig_page.as(usize);
+    let off_f32s = 0usize;
+    let off_f32c = 640usize;
+    let off_f64s = 1280usize;
+    let off_f64c = 2368usize;
+    unsafe {
+        let _ = flurry_memcpy(tbase + off_f32s, f32s.as_slice().ptr().addr(), f32s.len());
+        let _ = flurry_memcpy(tbase + off_f32c, f32c.as_slice().ptr().addr(), f32c.len());
+        let _ = flurry_memcpy(tbase + off_f64s, f64s.as_slice().ptr().addr(), f64s.len());
+        let _ = flurry_memcpy(tbase + off_f64c, f64c.as_slice().ptr().addr(), f64c.len());
+        let prot_rc =
+            linux.mprotect(tbase, 4096usize, builtin.math.bit_or(linux.PROT_READ, linux.PROT_EXEC));
+        std.panic.assert_eq(prot_rc, 0i64);
+    }
+    var p_f32s = tbase + off_f32s;
+    var p_f32c = tbase + off_f32c;
+    var p_f64s = tbase + off_f64s;
+    var p_f64c = tbase + off_f64c;
+    let fn_f32s = unsafe { builtin.mem.raw_ptr(fn(u32) -> u32, builtin.mem.ptr_addr(p_f32s.ref)).* }
+    let fn_f32c = unsafe { builtin.mem.raw_ptr(fn(u32) -> u32, builtin.mem.ptr_addr(p_f32c.ref)).* }
+    let fn_f64s = unsafe { builtin.mem.raw_ptr(fn(u64) -> u64, builtin.mem.ptr_addr(p_f64s.ref)).* }
+    let fn_f64c = unsafe { builtin.mem.raw_ptr(fn(u64) -> u64, builtin.mem.ptr_addr(p_f64c.ref)).* }
+
+    -- Exact -0.0 preservation, quadrants, Inf/NaN -> qNaN, and Payne-Hanek huge arguments
+    std.panic.assert_eq(fn_f32s(0x8000_0000u32), 0x8000_0000u32);
+    std.panic.assert_eq(fn_f32c(0x8000_0000u32), 0x3F80_0000u32);
+    std.panic.assert_eq(fn_f64s(0x8000_0000_0000_0000u64), 0x8000_0000_0000_0000u64);
+    std.panic.assert_eq(fn_f64c(0x8000_0000_0000_0000u64), 0x3FF0_0000_0000_0000u64);
+    std.panic.assert(f32_ulp_diff(fn_f32s(1.0f32'bitvec.as(u32)), 0.84147096f32'bitvec.as(u32)) <= 1u32);
+    std.panic.assert(f32_ulp_diff(fn_f32c(1.0f32'bitvec.as(u32)), 0.54030230f32'bitvec.as(u32)) <= 1u32);
+    std.panic.assert(f32_is_nan_bits(fn_f32s(0x7F80_0000u32)'bitvec.as(f32)));
+    std.panic.assert(f32_is_nan_bits(fn_f32c(0xFF80_0000u32)'bitvec.as(f32)));
+    std.panic.assert(f64_is_nan_bits(fn_f64s(0x7FF0_0000_0000_0000u64)'bitvec.as(f64)));
+    std.panic.assert(f64_is_nan_bits(fn_f64c(0xFFF0_0000_0000_0000u64)'bitvec.as(f64)));
+
+    -- Pythagorean identity sin^2(x) + cos^2(x) == 1 even on huge Payne-Hanek inputs (`1e20`, `1e38`, `1e100`, `1e300`)
+    let huge_f32s = [1.0e7f32, -1.0e20f32, 1.0e38f32];
+    for hx in huge_f32s {
+        let sx = fn_f32s(hx'bitvec.as(u32))'bitvec.as(f32);
+        let cx = fn_f32c(hx'bitvec.as(u32))'bitvec.as(f32);
+        assert_f32_near(sx * sx + cx * cx, 1.0f32, 1.0e-5f32);
+    }
+    let huge_f64s = [1.0e7f64, -1.0e50f64, 1.0e100f64, -1.0e300f64];
+    for hx in huge_f64s {
+        let sx = fn_f64s(hx'bitvec.as(u64))'bitvec.as(f64);
+        let cx = fn_f64c(hx'bitvec.as(u64))'bitvec.as(f64);
+        assert_f64_near(sx * sx + cx * cx, 1.0f64, 1.0e-14f64);
+    }
+    assert_f64_near(fn_f64s(half_pi'bitvec.as(u64))'bitvec.as(f64), 1.0f64, 1.0e-15f64);
+    assert_f64_near(fn_f64c(pi'bitvec.as(u64))'bitvec.as(f64), -1.0f64, 1.0e-15f64);
+
+    std.panic.assert_eq(unsafe { flurry_rt_munmap_anon(tbase, 4096usize) }, 0i64);
 }
 
 fn f32_ulp_diff(a_bits: u32, b_bits: u32) -> u32 {
@@ -1167,9 +1223,20 @@ fn f32_ulp_diff(a_bits: u32, b_bits: u32) -> u32 {
     if a_bits >= b_bits { a_bits - b_bits } else { b_bits - a_bits }
 }
 
+fn f64_ulp_diff(a_bits: u64, b_bits: u64) -> u64 {
+    let a_nan = builtin.math.bit_and(a_bits, 0x7FFF_FFFF_FFFF_FFFFu64) > 0x7FF0_0000_0000_0000u64;
+    let b_nan = builtin.math.bit_and(b_bits, 0x7FFF_FFFF_FFFF_FFFFu64) > 0x7FF0_0000_0000_0000u64;
+    return 0u64 while a_nan and b_nan;
+    return u64.MAX while a_nan or b_nan;
+    return 0u64 while a_bits == b_bits;
+    return u64.MAX while builtin.math.bit_and(a_bits, 0x8000_0000_0000_0000u64)
+        != builtin.math.bit_and(b_bits, 0x8000_0000_0000_0000u64);
+    if a_bits >= b_bits { a_bits - b_bits } else { b_bits - a_bits }
+}
+
 test fast_f32_pow_x86_64_accuracy_and_ieee_edges {
     let stub = flurry_f32_pow_x86_64_bytes();
-    std.panic.assert_eq(stub.len(), 1584usize);
+    std.panic.assert_eq(stub.len(), 2288usize);
 
     -- Map an executable page and live-call the emitted SSE2/f64 machine code stub.
     let page = unsafe { flurry_rt_mmap_anon(4096usize) }
@@ -1219,12 +1286,17 @@ test fast_f32_pow_x86_64_accuracy_and_ieee_edges {
         std.panic.assert(diff24 > -1.0e-5f32 and diff24 < 1.0e-5f32);
     }
 
-    -- 3. Negative base + odd/even integer vs non-integer exponents
+    -- 3. Negative base + odd/even integer (including 2^23+1 boundary) vs non-integer exponents
     std.panic.assert_eq(call_pow(-2.0f32, 3.0f32), (-8.0f32)'bitvec.as(u32));
     std.panic.assert_eq(call_pow(-2.0f32, -3.0f32), (-0.125f32)'bitvec.as(u32));
     std.panic.assert_eq(call_pow(-2.0f32, 2.0f32), 4.0f32'bitvec.as(u32));
     std.panic.assert_eq(call_pow(-2.0f32, 4.0f32), 16.0f32'bitvec.as(u32));
     std.panic.assert_eq(call_pow(-2.0f32, -2.0f32), 0.25f32'bitvec.as(u32));
+    std.panic.assert_eq(call_bits(0xBF80_0000u32, 0x4B00_0001u32), 0xBF80_0000u32); -- (-1)^(2^23 + 1) == -1
+    std.panic.assert_eq(call_bits(0xBF80_0000u32, 0x4B00_0000u32), 0x3F80_0000u32); -- (-1)^(2^23) == +1
+    std.panic.assert_eq(call_bits(0xBF80_0000u32, 0x4B80_0000u32), 0x3F80_0000u32); -- (-1)^(2^24) == +1
+    std.panic.assert_eq(call_bits(0x8000_0000u32, 0x3FC0_0000u32), 0x0000_0000u32); -- (-0.0)^1.5 == +0.0
+    std.panic.assert_eq(call_bits(0x8000_0000u32, 0xBFC0_0000u32), 0x7F80_0000u32); -- (-0.0)^(-1.5) == +Inf
     std.panic.assert(builtin.math.bit_and(call_pow(-2.0f32, 0.5f32), 0x7FFF_FFFFu32) > 0x7F80_0000u32);
     std.panic.assert(builtin.math.bit_and(call_pow(-2.0f32, 2.2f32), 0x7FFF_FFFFu32) > 0x7F80_0000u32);
 
@@ -1280,6 +1352,129 @@ test fast_f32_pow_x86_64_accuracy_and_ieee_edges {
 
     let unmap_rc = unsafe { flurry_rt_munmap_anon(base, 4096usize) }
     std.panic.assert_eq(unmap_rc, 0i64);
+}
+
+test sse2_x86_64_exp_cbrt_atan2_pow64_accuracy_and_ieee_edges {
+    let b_exp32 = flurry_f32_exp_x86_64_bytes();
+    let b_exp64 = flurry_f64_exp_x86_64_bytes();
+    let b_cbrt32 = flurry_f32_cbrt_x86_64_bytes();
+    let b_cbrt64 = flurry_f64_cbrt_x86_64_bytes();
+    let b_atan32 = flurry_f32_atan2_x86_64_bytes();
+    let b_atan64 = flurry_f64_atan2_x86_64_bytes();
+    let b_pow64 = flurry_f64_pow_x86_64_bytes();
+
+    -- Map 3 executable pages (12 KiB) to live-call all 7 SSE2 zero-x87/zero-red-zone stubs
+    let page = unsafe { flurry_rt_mmap_anon(12288usize) }
+    std.panic.assert(page > 0i64);
+    let base = page.as(usize);
+    let o_exp32 = 0usize;
+    let o_exp64 = 1024usize;
+    let o_cbrt32 = 2560usize;
+    let o_cbrt64 = 3072usize;
+    let o_atan32 = 3584usize;
+    let o_atan64 = 4608usize;
+    let o_pow64 = 6144usize;
+    unsafe {
+        let _ = flurry_memcpy(base + o_exp32, b_exp32.as_slice().ptr().addr(), b_exp32.len());
+        let _ = flurry_memcpy(base + o_exp64, b_exp64.as_slice().ptr().addr(), b_exp64.len());
+        let _ = flurry_memcpy(base + o_cbrt32, b_cbrt32.as_slice().ptr().addr(), b_cbrt32.len());
+        let _ = flurry_memcpy(base + o_cbrt64, b_cbrt64.as_slice().ptr().addr(), b_cbrt64.len());
+        let _ = flurry_memcpy(base + o_atan32, b_atan32.as_slice().ptr().addr(), b_atan32.len());
+        let _ = flurry_memcpy(base + o_atan64, b_atan64.as_slice().ptr().addr(), b_atan64.len());
+        let _ = flurry_memcpy(base + o_pow64, b_pow64.as_slice().ptr().addr(), b_pow64.len());
+        let prot_rc =
+            linux.mprotect(base, 12288usize, builtin.math.bit_or(linux.PROT_READ, linux.PROT_EXEC));
+        std.panic.assert_eq(prot_rc, 0i64);
+    }
+
+    var p_exp32 = base + o_exp32;
+    var p_exp64 = base + o_exp64;
+    var p_cbrt32 = base + o_cbrt32;
+    var p_cbrt64 = base + o_cbrt64;
+    var p_atan32 = base + o_atan32;
+    var p_atan64 = base + o_atan64;
+    var p_pow64 = base + o_pow64;
+    let fn_exp32 = unsafe { builtin.mem.raw_ptr(fn(u32) -> u32, builtin.mem.ptr_addr(p_exp32.ref)).* }
+    let fn_exp64 = unsafe { builtin.mem.raw_ptr(fn(u64) -> u64, builtin.mem.ptr_addr(p_exp64.ref)).* }
+    let fn_cbrt32 = unsafe { builtin.mem.raw_ptr(fn(u32) -> u32, builtin.mem.ptr_addr(p_cbrt32.ref)).* }
+    let fn_cbrt64 = unsafe { builtin.mem.raw_ptr(fn(u64) -> u64, builtin.mem.ptr_addr(p_cbrt64.ref)).* }
+    let fn_atan32 = unsafe { builtin.mem.raw_ptr(fn(u32, u32) -> u32, builtin.mem.ptr_addr(p_atan32.ref)).* }
+    let fn_atan64 = unsafe { builtin.mem.raw_ptr(fn(u64, u64) -> u64, builtin.mem.ptr_addr(p_atan64.ref)).* }
+    let fn_pow64 = unsafe { builtin.mem.raw_ptr(fn(u64, u64) -> u64, builtin.mem.ptr_addr(p_pow64.ref)).* }
+
+    -- 1. SSE2 f32_exp & f64_exp (normal, subnormal, overflow, underflow, +-Inf, NaN)
+    std.panic.assert_eq(fn_exp32(0u32), 0x3F80_0000u32);
+    std.panic.assert(f32_ulp_diff(fn_exp32(1.0f32'bitvec.as(u32)), 2.7182817f32'bitvec.as(u32)) <= 1u32);
+    std.panic.assert_eq(fn_exp32(100.0f32'bitvec.as(u32)), 0x7F80_0000u32);
+    std.panic.assert_eq(fn_exp32((-104.0f32)'bitvec.as(u32)), 0u32);
+    std.panic.assert(fn_exp32((-100.0f32)'bitvec.as(u32))'bitvec.as(f32) > 0.0f32); -- subnormal output
+    std.panic.assert(f32_is_nan_bits(fn_exp32(0x7FC0_0000u32)'bitvec.as(f32)));
+
+    std.panic.assert_eq(fn_exp64(0u64), 0x3FF0_0000_0000_0000u64);
+    std
+        .panic
+        .assert(f64_ulp_diff(fn_exp64(1.0f64'bitvec.as(u64)), 2.718281828459045f64'bitvec.as(u64)) <= 1u64);
+    std.panic.assert_eq(fn_exp64(800.0f64'bitvec.as(u64)), 0x7FF0_0000_0000_0000u64);
+    std.panic.assert_eq(fn_exp64((-800.0f64)'bitvec.as(u64)), 0u64);
+    std.panic.assert(fn_exp64((-720.0f64)'bitvec.as(u64))'bitvec.as(f64) > 0.0f64); -- subnormal output
+    std.panic.assert(f64_is_nan_bits(fn_exp64(0x7FF8_0000_0000_0000u64)'bitvec.as(f64)));
+
+    -- 2. SSE2 f32_cbrt & f64_cbrt (exact roots, negative, subnormal, -0.0, -Inf, NaN)
+    std.panic.assert_eq(fn_cbrt32(27.0f32'bitvec.as(u32)), 3.0f32'bitvec.as(u32));
+    std.panic.assert_eq(fn_cbrt32((-8.0f32)'bitvec.as(u32)), (-2.0f32)'bitvec.as(u32));
+    std.panic.assert_eq(fn_cbrt32(0x8000_0000u32), 0x8000_0000u32);
+    std.panic.assert_eq(fn_cbrt32(0xFF80_0000u32), 0xFF80_0000u32);
+    std.panic.assert(f32_ulp_diff(fn_cbrt32(2.0f32'bitvec.as(u32)), 1.25992105f32'bitvec.as(u32)) <= 1u32);
+
+    std.panic.assert_eq(fn_cbrt64(27.0f64'bitvec.as(u64)), 3.0f64'bitvec.as(u64));
+    std.panic.assert_eq(fn_cbrt64((-0.125f64)'bitvec.as(u64)), (-0.5f64)'bitvec.as(u64));
+    std.panic.assert_eq(fn_cbrt64(0x8000_0000_0000_0000u64), 0x8000_0000_0000_0000u64);
+    std.panic.assert_eq(fn_cbrt64(0xFFF0_0000_0000_0000u64), 0xFFF0_0000_0000_0000u64);
+    assert_f64_near(fn_cbrt64(1u64)'bitvec.as(f64), 1.7031839360032603e-108f64, 1.0e-121f64);
+
+    -- 3. SSE2 f32_atan2 & f64_atan2 (all 4 quadrants, signed zeros, +-Inf, extreme ratios, NaN)
+    let pi64 = 3.14159265358979323846f64;
+    std.panic.assert_eq(fn_atan32(0x8000_0000u32, 0u32), 0x8000_0000u32);
+    std.panic.assert(f32_ulp_diff(fn_atan32(0u32, 0x8000_0000u32), 3.1415927f32'bitvec.as(u32)) <= 1u32);
+    std
+        .panic
+        .assert(f32_ulp_diff(fn_atan32(1.0f32'bitvec.as(u32), 1.0f32'bitvec.as(u32)), 0.7853982f32'bitvec.as(u32)) <= 1u32);
+    std.panic.assert(f32_is_nan_bits(fn_atan32(0x7FC0_0000u32, 0x3F80_0000u32)'bitvec.as(f32)));
+
+    assert_f64_near(fn_atan64(1.0f64'bitvec.as(u64), 1.0f64'bitvec.as(u64))'bitvec.as(f64), pi64 * 0.25f64, 1.0e-15f64);
+    assert_f64_near(fn_atan64((-1.0f64)'bitvec.as(u64), (-1.0f64)'bitvec.as(u64))'bitvec.as(f64), -0.75f64 * pi64, 1.0e-15f64);
+    assert_f64_near(fn_atan64(1.0e300f64'bitvec.as(u64), 1.0e-300f64'bitvec.as(u64))'bitvec.as(f64), pi64 * 0.5f64, 1.0e-15f64);
+    std.panic.assert_eq(fn_atan64(0x8000_0000_0000_0000u64, 0u64), 0x8000_0000_0000_0000u64);
+    assert_f64_near(fn_atan64(0x7FF0_0000_0000_0000u64, 0xFFF0_0000_0000_0000u64)'bitvec.as(f64), 0.75f64 * pi64, 1.0e-15f64);
+
+    -- 4. SSE2 f64_pow (accuracy <= 1 ULP, gamma, negative base parity up to 2^52+1 & 2^53, subnormals, +-Inf/NaN)
+    let pos_inf64 = 0x7FF0_0000_0000_0000u64;
+    let neg_inf64 = 0xFFF0_0000_0000_0000u64;
+    let qnan64 = 0x7FF8_0000_0000_0000u64;
+    let one64 = 0x3FF0_0000_0000_0000u64;
+    let neg_one64 = 0xBFF0_0000_0000_0000u64;
+    std.panic.assert_eq(fn_pow64(2.0f64'bitvec.as(u64), 10.0f64'bitvec.as(u64)), 1024.0f64'bitvec.as(u64));
+    std.panic.assert_eq(fn_pow64(qnan64, 0u64), one64);
+    std.panic.assert_eq(fn_pow64(one64, qnan64), one64);
+    std.panic.assert_eq(fn_pow64(neg_one64, pos_inf64), one64);
+    std.panic.assert_eq(fn_pow64(neg_one64, neg_inf64), one64);
+    std.panic.assert_eq(fn_pow64(2.0f64'bitvec.as(u64), pos_inf64), pos_inf64);
+    std.panic.assert_eq(fn_pow64(2.0f64'bitvec.as(u64), neg_inf64), 0u64);
+    std.panic.assert_eq(fn_pow64(0.5f64'bitvec.as(u64), pos_inf64), 0u64);
+    std.panic.assert_eq(fn_pow64(0.5f64'bitvec.as(u64), neg_inf64), pos_inf64);
+    std.panic.assert_eq(fn_pow64(neg_one64, 4503599627370497.0f64'bitvec.as(u64)), neg_one64); -- (-1)^(2^52+1) == -1
+    std.panic.assert_eq(fn_pow64(neg_one64, 9007199254740992.0f64'bitvec.as(u64)), one64);     -- (-1)^(2^53) == +1
+    std.panic.assert(f64_is_nan_bits(fn_pow64((-2.0f64)'bitvec.as(u64), 2.2f64'bitvec.as(u64))'bitvec.as(f64)));
+    std.panic.assert_eq(fn_pow64(1u64, one64), 1u64); -- min subnormal^1 == min subnormal
+    std
+        .panic
+        .assert(f64_ulp_diff(fn_pow64(0.5f64'bitvec.as(u64), 2.2f64'bitvec.as(u64)), 0.21763764082403103f64'bitvec.as(u64)) <= 1u64);
+    std
+        .panic
+        .assert(f64_ulp_diff(fn_pow64(1.0233533708291145f64'bitvec.as(u64), 919.650390625f64'bitvec.as(u64)), 0x41D8_BBD5_6C3B_E013u64) <= 1u64);
+    std.panic.assert_eq(fn_pow64(2.0f64'bitvec.as(u64), (-1050.0f64)'bitvec.as(u64)), 0x0000_0000_0100_0000u64); -- exact subnormal 2^-1050
+
+    std.panic.assert_eq(unsafe { flurry_rt_munmap_anon(base, 12288usize) }, 0i64);
 }
 
 fn read_u32_le(bytes: Slice<u8>, off: usize) -> u32 {
@@ -1533,11 +1728,19 @@ test soft_math_exp_log_f64_f32 {
     assert_f64_exact(flurry_f64_exp(neg_inf), 0.0f64);
     std.panic.assert(flurry_f64_exp(-720.0f64) > 0.0f64); -- subnormal output!
     assert_f32_near(flurry_f32_exp(1.0f32), 2.7182818f32, 1.0e-6f32);
+    assert_f32_exact(flurry_f32_exp(0.0f32), 1.0f32);
+    assert_f32_exact(flurry_f32_exp(100.0f32), 0x7F80_0000u32'bitvec.as(f32));
+    assert_f32_exact(flurry_f32_exp(-104.0f32), 0.0f32);
+    std.panic.assert(flurry_f32_exp(-100.0f32) > 0.0f32); -- subnormal f32 output
+    std.panic.assert(f32_is_nan_bits(flurry_f32_exp(0x7FC0_0000u32'bitvec.as(f32))));
 
     assert_f64_exact(flurry_f64_exp2(10.0f64), 1024.0f64);
     assert_f64_exact(flurry_f64_exp2(-10.0f64), 0.0009765625f64);
     assert_f64_near(flurry_f64_exp2(0.5f64), 1.4142135623730951f64, 1.0e-14f64);
     assert_f32_exact(flurry_f32_exp2(8.0f32), 256.0f32);
+    assert_f32_exact(flurry_f32_exp2(-140.0f32), 0x0000_0200u32'bitvec.as(f32));
+    assert_f32_exact(flurry_f32_exp2(200.0f32), 0x7F80_0000u32'bitvec.as(f32));
+    assert_f32_exact(flurry_f32_exp2(-200.0f32), 0.0f32);
 
     assert_f64_exact(flurry_f64_log(1.0f64), 0.0f64);
     assert_f64_near(flurry_f64_log(2.71828182845904523536f64), 1.0f64, 1.0e-14f64);
@@ -1549,9 +1752,14 @@ test soft_math_exp_log_f64_f32 {
     assert_f64_exact(flurry_f64_log2(0.0625f64), -4.0f64);
     assert_f64_near(flurry_f64_log10(1000.0f64), 3.0f64, 1.0e-14f64);
     assert_f64_near(flurry_f64_log10(0.001f64), -3.0f64, 1.0e-14f64);
+    assert_f32_exact(flurry_f32_log(1.0f32), 0.0f32);
     assert_f32_near(flurry_f32_log(2.7182818f32), 1.0f32, 1.0e-6f32);
-    assert_f32_near(flurry_f32_log2(32.0f32), 5.0f32, 1.0e-6f32);
+    assert_f32_near(flurry_f32_log(0x0000_0001u32'bitvec.as(f32)), -103.27893f32, 1.0e-4f32);
+    assert_f32_exact(flurry_f32_log2(32.0f32), 5.0f32);
+    assert_f32_exact(flurry_f32_log2(0x0000_0001u32'bitvec.as(f32)), -149.0f32);
     assert_f32_near(flurry_f32_log10(100.0f32), 2.0f32, 1.0e-6f32);
+    std.panic.assert(f32_is_nan_bits(flurry_f32_log(-1.0f32)));
+    assert_f32_exact(flurry_f32_log2(0.0f32), 0xFF80_0000u32'bitvec.as(f32));
 }
 
 test soft_math_pow_f64_f32 {
@@ -1576,9 +1784,49 @@ test soft_math_pow_f64_f32 {
     assert_f64_exact(flurry_f64_pow(-0.0f64, 3.0f64), -0.0f64);
     assert_f64_exact(flurry_f64_pow(neg_inf, 3.0f64), neg_inf);
     assert_f64_exact(flurry_f64_pow(neg_inf, 2.0f64), pos_inf);
+    -- Pure-Flurry fast f32_pow IEEE-754 special cases & folio sRGB/gamma curves (<= 1 ULP)
+    let pos_inf32 = 0x7F80_0000u32'bitvec.as(f32);
+    let neg_inf32 = 0xFF80_0000u32'bitvec.as(f32);
+    let qnan32 = 0x7FC0_0000u32'bitvec.as(f32);
     assert_f32_exact(flurry_f32_pow(min_sub_f32, 1.0f32), min_sub_f32);
-    assert_f32_near(flurry_f32_pow(0.5f32, 2.2f32), 0.21763764f32, 1.0e-6f32);
+    assert_f32_exact(flurry_f32_pow(0x0008_0000u32'bitvec.as(f32), 0.5f32), 0x1F00_0000u32'bitvec.as(f32));
+    assert_f32_exact(flurry_f32_pow(2.0f32, -140.0f32), 0x0000_0200u32'bitvec.as(f32));
+    assert_f32_exact(flurry_f32_pow(2.0f32, 200.0f32), pos_inf32);
+    assert_f32_exact(flurry_f32_pow(2.0f32, -200.0f32), 0.0f32);
+    assert_f32_exact(flurry_f32_pow(qnan32, 0.0f32), 1.0f32);
+    assert_f32_exact(flurry_f32_pow(qnan32, -0.0f32), 1.0f32);
+    assert_f32_exact(flurry_f32_pow(1.0f32, qnan32), 1.0f32);
+    assert_f32_exact(flurry_f32_pow(-1.0f32, pos_inf32), 1.0f32);
+    assert_f32_exact(flurry_f32_pow(-1.0f32, neg_inf32), 1.0f32);
+    assert_f32_exact(flurry_f32_pow(-0.0f32, -3.0f32), neg_inf32);
+    assert_f32_exact(flurry_f32_pow(-0.0f32, -2.0f32), pos_inf32);
+    assert_f32_exact(flurry_f32_pow(-0.0f32, 1.5f32), 0.0f32);
+    assert_f32_exact(flurry_f32_pow(-0.0f32, -1.5f32), pos_inf32);
+    assert_f32_exact(flurry_f32_pow(-0.0f32, 3.0f32), -0.0f32);
+    assert_f32_exact(flurry_f32_pow(neg_inf32, 3.0f32), neg_inf32);
+    assert_f32_exact(flurry_f32_pow(neg_inf32, 2.0f32), pos_inf32);
+    assert_f32_exact(flurry_f32_pow(-1.0f32, 0x4B00_0001u32'bitvec.as(f32)), -1.0f32); -- (-1)^(2^23+1) == -1
+    assert_f32_exact(flurry_f32_pow(-1.0f32, 0x4B80_0000u32'bitvec.as(f32)), 1.0f32);  -- (-1)^(2^24) == +1
     std.panic.assert(f32_is_nan_bits(flurry_f32_pow(-3.0f32, 1.5f32)));
+
+    let g22 = 2.2f32;
+    let ig22 = 1.0f32 / 2.2f32;
+    let g24 = 2.4f32;
+    let ig24 = 1.0f32 / 2.4f32;
+    std.panic.assert(f32_ulp_diff(flurry_f32_pow(0.5f32, g22)'bitvec.as(u32), 0.21763764f32'bitvec.as(u32)) <= 1u32);
+    std.panic.assert(f32_ulp_diff(flurry_f32_pow(0.5f32, ig22)'bitvec.as(u32), 0.72974005f32'bitvec.as(u32)) <= 1u32);
+    std.panic.assert(f32_ulp_diff(flurry_f32_pow(0.5f32, g24)'bitvec.as(u32), 0.18946457f32'bitvec.as(u32)) <= 1u32);
+    std.panic.assert(f32_ulp_diff(flurry_f32_pow(0.5f32, ig24)'bitvec.as(u32), 0.74915354f32'bitvec.as(u32)) <= 1u32);
+    std.panic.assert(f32_ulp_diff(flurry_f32_pow(2.0f32, 0.5f32)'bitvec.as(u32), 1.41421356f32'bitvec.as(u32)) <= 1u32);
+    for i in 1u32..256u32 {
+        let s = i.as(f32) / 255.0f32;
+        let lin22 = flurry_f32_pow(s, g22);
+        let back22 = flurry_f32_pow(lin22, ig22);
+        assert_f32_near(back22, s, 1.0e-5f32);
+        let lin24 = flurry_f32_pow(s, g24);
+        let back24 = flurry_f32_pow(lin24, ig24);
+        assert_f32_near(back24, s, 1.0e-5f32);
+    }
 }
 
 test soft_math_trig_atan_f64_f32 {

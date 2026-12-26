@@ -49,6 +49,8 @@ const CW_PIO2_3: f64 = 2.02226624879595063154e-21f64;  -- 0x3BA3198A2E037073
 
 const LN2_HI: f64 = 0.693147180369123816490f64;        -- 0x3FE62E42FEE00000 (33 exact bits)
 const LN2_LO: f64 = 1.90821492927058770002e-10f64;     -- 0x3DEA39EF35793C76
+const LN2_FULL: f64 = 0.693147180559945309417f64;      -- 0x3FE62E42FEFA39EF
+const LOG10_2: f64 = 0.301029995663981195214f64;       -- log10(2)
 const INV_LN2: f64 = 1.44269504088896340736f64;
 const INV_LN2_HI: f64 = 1.44269504072144627571f64;     -- 0x3FF7154765200000 (33 exact bits)
 const INV_LN2_LO: f64 = 1.67517131648865118353e-10f64; -- 0x3DE705FC2EFA2000
@@ -541,37 +543,68 @@ pub pure fn flurry_f32_fmod(x: f32, y: f32) -> f32 {
 
 -- ── Exponentials & Logarithms: `exp`, `exp2`, `log`, `log2`, `log10`, `pow` ──
 
--- Degree-13 polynomial for `exp(r)` on `|r| <= ln(2)/2 ≈ 0.3466` (< 1e-16 relative error).
+-- Parallel Estrin degree-13 polynomial for `exp(r)` on `|r| <= ln(2)/2 ≈ 0.3466` (< 1e-16 relative error).
 pure fn exp_poly_f64(r: f64) -> f64 {
-    let p =
-        1.0f64
-            + r
-                * (1.0f64
-                    + r
-                        * (0.5f64
-                            + r
-                                * (1.66666666666666657415e-1f64
-                                    + r
-                                        * (4.16666666666666643537e-2f64
-                                            + r
-                                                * (8.33333333333333321769e-3f64
-                                                    + r
-                                                        * (1.38888888888888894193e-3f64
-                                                            + r
-                                                                * (1.98412698412698412529e-4f64
-                                                                    + r
-                                                                        * (2.48015873015873015661e-5f64
-                                                                            + r
-                                                                                * (2.75573192239858925107e-6f64
-                                                                                    + r
-                                                                                        * (2.75573192239858882738e-7f64
-                                                                                            + r
-                                                                                                * (2.50521083854417202299e-8f64
-                                                                                                    + r
-                                                                                                        * (2.08767569878681001916e-9f64
-                                                                                                            + r
-                                                                                                                * 1.60590438368216145994e-10f64))))))))))));
-    p
+    let r2 = r * r;
+    let r4 = r2 * r2;
+    let r8 = r4 * r4;
+    let p01 = 1.0f64 + r;
+    let p23 = 0.5f64 + r * 1.66666666666666657415e-1f64;
+    let p45 = 4.16666666666666643537e-2f64 + r * 8.33333333333333321769e-3f64;
+    let p67 = 1.38888888888888894193e-3f64 + r * 1.98412698412698412529e-4f64;
+    let p89 = 2.48015873015873015661e-5f64 + r * 2.75573192239858925107e-6f64;
+    let p1011 = 2.75573192239858882738e-7f64 + r * 2.50521083854417202299e-8f64;
+    let p1213 = 2.08767569878681001916e-9f64 + r * 1.60590438368216145994e-10f64;
+    ((p01 + r2 * p23) + r4 * (p45 + r2 * p67)) + r8 * ((p89 + r2 * p1011) + r4 * p1213)
+}
+
+{-
+    Fast `f64`-intermediate `log2(x)` for positive normal `f32` bits (`e_bias` is `0` for normal,
+    `-24` for scaled subnormal). Uses branchless `[sqrt(2)/2, sqrt(2)]` range reduction and a
+    degree-13 odd Estrin polynomial (`err < 7e-13`, giving <= 1 ULP for `powf`/`logf`/`log2f`/`log10f`).
+-}
+pure fn log2_f32_core(xb: u32, e_bias: i32) -> f64 {
+    let u = xb +% 0x004A_FB0Du32;
+    let e_local = builtin.math.wrapping_shr(u, 23u32).as(i32) - 127i32;
+    let m_bits = xb -% (builtin.math.bit_and(u, 0xFF80_0000u32) -% F32_ONE_BITS);
+    let m = f32_from_bits(m_bits).as(f64);
+    let s = (m - 1.0f64) / (m + 1.0f64);
+    let w = s * s;
+    let w2 = w * w;
+    let w4 = w2 * w2;
+    let p01 = 2.88539008177792681472f64 + w * 9.61796693925975604906e-1f64;
+    let p23 = 5.77078016355585362944e-1f64 + w * 4.12198583111132402103e-1f64;
+    let p45 = 3.20598897975325201635e-1f64 + w * 2.62308189252538801338e-1f64;
+    let poly = (p01 + w2 * p23) + w4 * (p45 + w2 * 2.21953083213686678055e-1f64);
+    (e_local + e_bias).as(f64) + s * poly
+}
+
+{-
+    Fast `f64`-intermediate `exp2(z)` narrowed to `f32` with optional sign bit (`0` or `F32_SIGN_MASK`).
+    Handles normal, subnormal, overflow (`+-Inf`), and underflow (`+-0.0`) with zero `ldexp` branches
+    and a degree-9 parallel Estrin polynomial (`err < 1e-11`, giving <= 1 ULP for `powf`/`expf`/`exp2f`).
+-}
+pure fn exp2_f32_core(z: f64, sign_bits: u32) -> f32 {
+    if z >= 128.0f64 {
+        return f32_from_bits(builtin.math.bit_or(F32_POS_INF_BITS, sign_bits));
+    }
+    if z <= -150.0f64 {
+        return f32_from_bits(sign_bits);
+    }
+    let kf = if z >= 0.0f64 { z + 0.5f64 } else { z - 0.5f64 }
+    let k = kf.as(i32);
+    let f = z - k.as(f64);
+    let f2 = f * f;
+    let f4 = f2 * f2;
+    let p01 = 1.0f64 + f * 6.93147180559945309417e-1f64;
+    let p23 = 2.40226506959100712334e-1f64 + f * 5.55041086648215799531e-2f64;
+    let p45 = 9.61812910762847716198e-3f64 + f * 1.33335581464284434234e-3f64;
+    let p67 = 1.54035303933816095545e-4f64 + f * 1.52527338040598402800e-5f64;
+    let p89 = 1.32154867901443094884e-6f64 + f * 1.01780860092396987022e-7f64;
+    let poly = (p01 + f2 * p23) + f4 * ((p45 + f2 * p67) + f4 * p89);
+    let scale = f64_from_bits(builtin.math.wrapping_shl((k + 1023i32).as(u64), 52u32));
+    let mag = (poly * scale).as(f32);
+    if sign_bits == 0u32 { mag } else { f32_from_bits(builtin.math.bit_or(f32_bits(mag), sign_bits)) }
 }
 
 pub pure fn flurry_f64_exp(x: f64) -> f64 {
@@ -592,12 +625,13 @@ pub pure fn flurry_f64_exp(x: f64) -> f64 {
 }
 
 pub pure fn flurry_f32_exp(x: f32) -> f32 {
-    return f32_qnan() while f32_is_nan(x);
-    if f32_is_inf(x) {
-        return if x > 0.0f32 { x } else { 0.0f32 }
+    let xb = f32_bits(x);
+    let ax = builtin.math.bit_and(xb, F32_ABS_MASK);
+    if ax < 0x42D0_0000u32 {
+        return exp2_f32_core(x.as(f64) * INV_LN2, 0u32);
     }
-    return 1.0f32 while f32_is_zero(x);
-    flurry_f64_exp(x.as(f64)).as(f32)
+    return f32_qnan() while ax > F32_EXP_MASK;
+    if builtin.math.bit_and(xb, F32_SIGN_MASK) != 0u32 { 0.0f32 } else { f32_from_bits(F32_POS_INF_BITS) }
 }
 
 pub pure fn flurry_f64_exp2(x: f64) -> f64 {
@@ -618,12 +652,13 @@ pub pure fn flurry_f64_exp2(x: f64) -> f64 {
 }
 
 pub pure fn flurry_f32_exp2(x: f32) -> f32 {
-    return f32_qnan() while f32_is_nan(x);
-    if f32_is_inf(x) {
-        return if x > 0.0f32 { x } else { 0.0f32 }
+    let xb = f32_bits(x);
+    let ax = builtin.math.bit_and(xb, F32_ABS_MASK);
+    if ax < 0x4318_0000u32 {
+        return exp2_f32_core(x.as(f64), 0u32);
     }
-    return 1.0f32 while f32_is_zero(x);
-    flurry_f64_exp2(x.as(f64)).as(f32)
+    return f32_qnan() while ax > F32_EXP_MASK;
+    if builtin.math.bit_and(xb, F32_SIGN_MASK) != 0u32 { 0.0f32 } else { f32_from_bits(F32_POS_INF_BITS) }
 }
 
 {-
@@ -676,12 +711,16 @@ pub pure fn flurry_f64_log(x: f64) -> f64 {
 }
 
 pub pure fn flurry_f32_log(x: f32) -> f32 {
+    let xb = f32_bits(x);
+    if xb -% 0x0080_0000u32 < 0x7F00_0000u32 {
+        return (log2_f32_core(xb, 0i32) * LN2_FULL).as(f32);
+    }
     return f32_qnan() while f32_is_nan(x);
     return f32_from_bits(F32_NEG_INF_BITS) while f32_is_zero(x);
     return f32_qnan() while x < 0.0f32;
     return x while f32_is_inf(x);
-    return 0.0f32 while x == 1.0f32;
-    flurry_f64_log(x.as(f64)).as(f32)
+    let scaled = f32_bits(x * 16777216.0f32);
+    (log2_f32_core(scaled, -24i32) * LN2_FULL).as(f32)
 }
 
 pure fn log2_hi_lo_f64(x: f64) -> Tuple<f64, f64> {
@@ -707,12 +746,16 @@ pub pure fn flurry_f64_log2(x: f64) -> f64 {
 }
 
 pub pure fn flurry_f32_log2(x: f32) -> f32 {
+    let xb = f32_bits(x);
+    if xb -% 0x0080_0000u32 < 0x7F00_0000u32 {
+        return log2_f32_core(xb, 0i32).as(f32);
+    }
     return f32_qnan() while f32_is_nan(x);
     return f32_from_bits(F32_NEG_INF_BITS) while f32_is_zero(x);
     return f32_qnan() while x < 0.0f32;
     return x while f32_is_inf(x);
-    return 0.0f32 while x == 1.0f32;
-    flurry_f64_log2(x.as(f64)).as(f32)
+    let scaled = f32_bits(x * 16777216.0f32);
+    log2_f32_core(scaled, -24i32).as(f32)
 }
 
 pub pure fn flurry_f64_log10(x: f64) -> f64 {
@@ -729,12 +772,16 @@ pub pure fn flurry_f64_log10(x: f64) -> f64 {
 }
 
 pub pure fn flurry_f32_log10(x: f32) -> f32 {
+    let xb = f32_bits(x);
+    if xb -% 0x0080_0000u32 < 0x7F00_0000u32 {
+        return (log2_f32_core(xb, 0i32) * LOG10_2).as(f32);
+    }
     return f32_qnan() while f32_is_nan(x);
     return f32_from_bits(F32_NEG_INF_BITS) while f32_is_zero(x);
     return f32_qnan() while x < 0.0f32;
     return x while f32_is_inf(x);
-    return 0.0f32 while x == 1.0f32;
-    flurry_f64_log10(x.as(f64)).as(f32)
+    let scaled = f32_bits(x * 16777216.0f32);
+    (log2_f32_core(scaled, -24i32) * LOG10_2).as(f32)
 }
 
 pure fn classify_int_parity_f64(y: f64) -> Tuple<bool, bool> {
@@ -761,31 +808,35 @@ pub pure fn flurry_f64_pow(x: f64, y: f64) -> f64 {
         return if gt_one == y_pos { f64_from_bits(F64_POS_INF_BITS) } else { 0.0f64 }
     }
 
-    let (y_is_int, y_is_odd) = classify_int_parity_f64(y);
     let x_neg = builtin.math.bit_and(f64_bits(x), F64_SIGN_MASK) != 0u64;
-
-    if f64_is_zero(x) {
-        let neg_out = x_neg and y_is_odd;
-        if y < 0.0f64 {
-            return if neg_out { f64_from_bits(F64_NEG_INF_BITS) } else { f64_from_bits(F64_POS_INF_BITS) }
+    let x_zero = f64_is_zero(x);
+    let x_inf = f64_is_inf(x);
+    let mut_neg_out = if x_neg or x_zero or x_inf {
+        let (y_is_int, y_is_odd) = classify_int_parity_f64(y);
+        if x_zero {
+            let neg_out = x_neg and y_is_odd;
+            if y < 0.0f64 {
+                return if neg_out { f64_from_bits(F64_NEG_INF_BITS) } else { f64_from_bits(F64_POS_INF_BITS) }
+            }
+            return if neg_out { -0.0f64 } else { 0.0f64 }
         }
-        return if neg_out { -0.0f64 } else { 0.0f64 }
-    }
-
-    if f64_is_inf(x) {
-        let neg_out = x_neg and y_is_odd;
-        if y > 0.0f64 {
-            return if neg_out { f64_from_bits(F64_NEG_INF_BITS) } else { f64_from_bits(F64_POS_INF_BITS) }
+        if x_inf {
+            let neg_out = x_neg and y_is_odd;
+            if y > 0.0f64 {
+                return if neg_out { f64_from_bits(F64_NEG_INF_BITS) } else { f64_from_bits(F64_POS_INF_BITS) }
+            }
+            return if neg_out { -0.0f64 } else { 0.0f64 }
         }
-        return if neg_out { -0.0f64 } else { 0.0f64 }
-    }
-
-    if x_neg and not y_is_int {
-        return f64_qnan();
+        if not y_is_int {
+            return f64_qnan();
+        }
+        y_is_odd
+    } else {
+        false
     }
 
     let ax = f64_abs(x);
-    let neg_out = x_neg and y_is_odd;
+    let neg_out = mut_neg_out;
     if ax == 1.0f64 {
         return if neg_out { -1.0f64 } else { 1.0f64 }
     }
@@ -823,10 +874,66 @@ pub pure fn flurry_f64_pow(x: f64, y: f64) -> f64 {
 }
 
 pub pure fn flurry_f32_pow(x: f32, y: f32) -> f32 {
-    return 1.0f32 while f32_is_zero(y);
-    return 1.0f32 while x == 1.0f32;
-    return f32_qnan() while f32_is_nan(x) or f32_is_nan(y);
-    flurry_f64_pow(x.as(f64), y.as(f64)).as(f32)
+    let xb = f32_bits(x);
+    let yb = f32_bits(y);
+    let ux = xb -% 0x0080_0000u32;
+    let ay = builtin.math.bit_and(yb, F32_ABS_MASK);
+
+    -- Hot path: positive normal `x`, finite `y` (zero parity checks, zero double-double, <= 1 ULP)
+    if ux < 0x7F00_0000u32 and ay < F32_EXP_MASK {
+        return exp2_f32_core(y.as(f64) * log2_f32_core(xb, 0i32), 0u32);
+    }
+
+    -- IEEE-754-2008 special cases: `pow(x, +-0) == 1.0`, `pow(+1.0, y) == 1.0` even for NaN/Inf
+    return 1.0f32 while ay == 0u32;
+    return 1.0f32 while xb == F32_ONE_BITS;
+    let ax = builtin.math.bit_and(xb, F32_ABS_MASK);
+    return f32_qnan() while ax > F32_EXP_MASK or ay > F32_EXP_MASK;
+
+    if ay == F32_EXP_MASK {
+        return 1.0f32 while ax == F32_ONE_BITS;
+        let gt_one = ax > F32_ONE_BITS;
+        let y_pos = builtin.math.bit_and(yb, F32_SIGN_MASK) == 0u32;
+        return if gt_one == y_pos { f32_from_bits(F32_POS_INF_BITS) } else { 0.0f32 }
+    }
+
+    let x_neg = builtin.math.bit_and(xb, F32_SIGN_MASK) != 0u32;
+    var y_is_int = false;
+    var y_is_odd = false;
+    if x_neg {
+        let ey = builtin.math.wrapping_shr(ay, 23u32);
+        if ey > 150u32 {
+            y_is_int = true;
+        } else if ey >= 127u32 {
+            let shift = ey - 127u32;
+            let m = builtin.math.wrapping_shl(builtin.math.wrapping_shl(ay, 8u32), shift);
+            y_is_int = builtin.math.wrapping_shl(m, 1u32) == 0u32;
+            y_is_odd = y_is_int and builtin.math.bit_and(m, F32_SIGN_MASK) != 0u32;
+        }
+    }
+    let sign_out = if x_neg and y_is_odd { F32_SIGN_MASK } else { 0u32 }
+
+    if ax == 0u32 or ax == F32_EXP_MASK {
+        let mag_bits = if builtin.math.bit_and(yb, F32_SIGN_MASK) != 0u32 {
+            builtin.math.bit_xor(ax, F32_EXP_MASK)
+        } else {
+            ax
+        }
+        return f32_from_bits(builtin.math.bit_or(mag_bits, sign_out));
+    }
+    if x_neg and not y_is_int {
+        return f32_qnan();
+    }
+    if ax == F32_ONE_BITS {
+        return f32_from_bits(builtin.math.bit_or(F32_ONE_BITS, sign_out));
+    }
+
+    let (x_norm, e_bias) = if ax < 0x0080_0000u32 {
+        (f32_bits(f32_from_bits(ax) * 16777216.0f32), -24i32)
+    } else {
+        (ax, 0i32)
+    }
+    exp2_f32_core(y.as(f64) * log2_f32_core(x_norm, e_bias), sign_out)
 }
 
 -- ── Trigonometry: `sin`, `cos`, `tan`, `atan`, `atan2` ───────────────────────
