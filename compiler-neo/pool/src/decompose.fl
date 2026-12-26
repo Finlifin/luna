@@ -119,6 +119,28 @@ fn project(
     pool.try_intern(tag, 0u32, buf)!
 }
 
+-- Compare an origin in the coordinate system after the application.
+-- An explicit outer Bound skips the consumed frame. An inherited hole
+-- already names the caller, so it only crosses the nested binders.
+fn projected_origin(
+    pool: *SemanticPool<.A = P, .allocator = pa>,
+    ty: TypeRef,
+    args: ExtraSlice,
+    depth: u32,
+) -> !AllocErr TypeRef where P :- Allocator, quote pa: lift *P {
+    let tag = pool.tag_of(ty.core);
+    if tag == RawTermTag.hole {
+        return pool.try_instantiate(ty, Slice<TypeRef>.empty(), .under = depth);
+    }
+    if not args.is_empty() and (tag matches .bound or .bound_large) {
+        let (level, index, sort) = pool.bound_parts(ty.core);
+        if level > depth {
+            return TypeRef.pure_core(pool.try_bound(level - 1u32, index, sort)!);
+        }
+    }
+    TypeRef.pure_core(ty.core)
+}
+
 impl:decomposition InferenceArena<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
     -- Freeze a projection without forcing unrelated call arguments. A
     -- lambda can supply its capture context once its own signature is
@@ -162,6 +184,13 @@ impl:decomposition InferenceArena<.A = A, .allocator = alloc> where A :- Allocat
         id: InferTermId,
     ) -> ![AllocErr, FreezeErr] InferTerm where P :- Allocator, quote pa: lift *P {
         let term = self.term(id).unwrap();
+
+        -- Compare frozen references in the same canonical form as fully
+        -- applied templates, including duplicate and reordered local slots.
+        if term is .frozen(ty) do {
+            return term while not ty.has_runtime_env();
+            return InferTerm.frozen(self.try_freeze_to_type_ref(pool, id, u32.MAX)!);
+        }
         if (term matches .instantiate { ... }) {
             let ty = self.try_freeze_to_type_ref(pool, id, u32.MAX);
             return term while ty matches error FreezeErr.UnresolvedMeta(_);
@@ -292,6 +321,15 @@ impl:decomposition InferenceArena<.A = A, .allocator = alloc> where A :- Allocat
                 continue;
             }
 
+            -- A hole can materialize to a bound variable. Resolve it before
+            -- comparing explicit bound heads, in either operand order.
+            if tag == RawTermTag.hole or pool.tag_of(b) == RawTermTag.hole {
+                let left = projected_origin(pool, TypeRef.with_env(a, pattern.env), args, pair.depth)!;
+                let right = projected_origin(pool, TypeRef.with_env(b, actual.env), other, pair.depth)!;
+                return false while left != right;
+                continue;
+            }
+
             if (tag matches .bound or .bound_large) {
                 let rhs = pool.tag_of(b);
                 return false while rhs != RawTermTag.bound and rhs != RawTermTag.bound_large;
@@ -301,13 +339,6 @@ impl:decomposition InferenceArena<.A = A, .allocator = alloc> where A :- Allocat
                 let l = level - (level > pair.depth and not args.is_empty()).select(1u32, 0u32);
                 let r = rlevel - (rlevel > pair.depth and not other.is_empty()).select(1u32, 0u32);
                 return false while index != rindex or sort != rsort or l != r;
-                continue;
-            }
-
-            if tag == RawTermTag.hole or pool.tag_of(b) == RawTermTag.hole {
-                let left = pool.try_instantiate(TypeRef.with_env(a, pattern.env), empty.as_slice())!;
-                let right = pool.try_instantiate(TypeRef.with_env(b, actual.env), empty.as_slice())!;
-                return false while left != right;
                 continue;
             }
 
@@ -477,4 +508,62 @@ test reachability_formals_do_not_alias_type_parameters {
         let shifted = pool.try_lift_under_binders(output, 1u32).unwrap();
         std.panic.assert_eq(pool.extra_word(shifted, 2usize).unwrap(), path.raw_u32());
     }
+}
+
+test open_equations_distinguish_outer_runtime_holes_from_local_parameters {
+    var pool = SemanticPool.new();
+    let owner = luna_base.DeclId.new(8u32).unwrap();
+    let hole = pool.runtime_hole(0u16);
+    let env = pool.intern_env([runtime_env.RuntimeAtom.inherited(0u32, 1u32)].as_slice());
+    let inner = pool.try_bound(0u32, 1u32, 2u32).unwrap();
+    let outer = pool.try_bound(1u32, 1u32, 2u32).unwrap();
+    let external = pool.try_bound(2u32, 1u32, 2u32).unwrap();
+    let param = pool.try_bound(1u32, 0u32, 0u32).unwrap();
+    let pattern_shape = pool.application(.nominal, owner, [param, hole].as_slice());
+    let explicit = pool.application(.nominal, owner, [param, external].as_slice());
+    let generic = pool.intern(.function, 0u32, [pattern_shape.raw_u32(), 0u32].as_slice());
+    let generic_explicit = pool.intern(.function, 0u32, [explicit.raw_u32(), 0u32].as_slice());
+    var inf = InferenceArena.new();
+    let m = inf.fresh_meta(.ty, luna_base.ItemRelSpan.SYNTHETIC);
+    let x = inf.try_intern_term(.meta(m)).unwrap();
+    let left = inf.try_instantiate(generic, env, [x].as_slice()).unwrap();
+    let right = inf.try_instantiate(generic_explicit, .empty, [x].as_slice()).unwrap();
+    std.panic.assert(inf.unify_in(pool.ref, right, left).unwrap());
+    std.panic.assert(inf.unify_in(pool.ref, left, right).unwrap());
+    std.panic.assert(inf.solution(m).is_none());
+    for origin in [inner, outer] {
+        let ty = pool.application(.nominal, owner, [TermId.ty_i32, origin].as_slice());
+        let sig = pool.intern(.function, 0u32, [ty.raw_u32(), 0u32].as_slice());
+        let frozen = inf.try_intern_term(.frozen(TypeRef.pure_core(sig))).unwrap();
+        let matched = inf.unify_in(pool.ref, left, frozen).unwrap();
+        std.panic.assert_eq(matched, origin == outer);
+        std.panic.assert_eq(inf.solution(m).is_some(), matched);
+    }
+    std.panic.assert_eq(inf.freeze_to_type_ref(pool.ref, x, 0u32).unwrap().core, TermId.ty_i32);
+}
+
+test frozen_unification_compares_canonical_runtime_origins {
+    var pool = SemanticPool.new();
+    var inf = InferenceArena.new();
+    let g = luna_base.GlobalRuntimeId.new(12u32).unwrap();
+    let a = runtime_env.RuntimeAtom.local_slot(4u32);
+    let b = runtime_env.RuntimeAtom.local_slot(8u32);
+    let same = pool.intern_env([a, a, runtime_env.RuntimeAtom.global(g)].as_slice());
+    let other = pool.intern_env([a, b, runtime_env.RuntimeAtom.global(g)].as_slice());
+    let compact = pool.intern_env([a].as_slice());
+    let global = pool.alloc_term(.runtime_global, g.raw_u32());
+    let owner = luna_base.DeclId.new(9u32).unwrap();
+    let h0 = pool.runtime_hole(0u16);
+    let args = [h0, pool.runtime_hole(1u16), pool.runtime_hole(2u16)];
+    let raw = pool.application(.nominal, owner, args.as_slice());
+    let canonical = pool.application(.nominal, owner, [h0, h0, global].as_slice());
+    let left = inf.try_intern_term(.frozen(TypeRef.with_env(raw, same))).unwrap();
+    let right = inf.try_intern_term(.frozen(TypeRef.with_env(canonical, compact))).unwrap();
+    let wrong = inf.try_intern_term(.frozen(TypeRef.with_env(raw, other))).unwrap();
+    std.panic.assert(inf.unify_in(pool.ref, left, right).unwrap());
+    std.panic.assert(not inf.unify_in(pool.ref, left, wrong).unwrap());
+    let m = inf.fresh_meta(.ty, luna_base.ItemRelSpan.SYNTHETIC);
+    let meta_id = inf.try_intern_term(.meta(m)).unwrap();
+    std.panic.assert(inf.unify_in(pool.ref, meta_id, left).unwrap());
+    std.panic.assert(inf.unify_in(pool.ref, meta_id, right).unwrap());
 }

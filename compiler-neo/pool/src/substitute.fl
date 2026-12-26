@@ -1,3 +1,9 @@
+{-
+    Substitute one caller frame in a TypeRef or canonicalize several inputs
+    against one alpha map. Explicit Bound levels are relative to their node,
+    inherited environment slots to the type root. Neither may capture an
+    intervening function's parameters. Name resolution is the caller's job.
+-}
 use encoding.{Roles, Word, data_is_term}
 use luna_base.{DeclId, ExtraSlice}
 use pool.SemanticPool;
@@ -50,6 +56,18 @@ impl Rewrite<A, alloc> where A :- Allocator, quote alloc: lift *A {
         pool.try_runtime_hole(i.as(u16), .local = self.local.*)
     }
 
+    -- Lift the explicit variables first. With no argument frame left to
+    -- consume, run only rebases the environment and materializes its holes.
+    fn insert(
+        *self,
+        pool: *SemanticPool<.A = A, .allocator = alloc>,
+        replacement: TypeRef,
+        depth: u32,
+    ) -> !AllocErr TermId {
+        let shifted = pool.shift_bound(replacement.core, depth, 0u32, .local = self.local.*)!;
+        self.run(pool, TypeRef.with_env(shifted, replacement.env), Slice<TypeRef>.empty(), depth)
+    }
+
     fn run(
         *self,
         pool: *SemanticPool<.A = A, .allocator = alloc>,
@@ -68,7 +86,8 @@ impl Rewrite<A, alloc> where A :- Allocator, quote alloc: lift *A {
         if tag == RawTermTag.hole and data / 65_536u32 == 2u32 {
             let a? = pool.env_atom(ty.env, data'bitvec[0..16].as(usize)) else { return id; }
             if a.inherited_slot() is index? do {
-                return pool.try_bound(a.payload_b - 1u32, index, 2u32, .local = self.local.*);
+                let level = (a.payload_b - 1u32).checked_add(depth).ok_or(AllocErr.InvalidLayout)!;
+                return pool.try_bound(level, index, 2u32, .local = self.local.*);
             }
             return self.atom(pool, a);
         }
@@ -83,8 +102,7 @@ impl Rewrite<A, alloc> where A :- Allocator, quote alloc: lift *A {
             let (owner, replacement)? = receiver else { return id; }
             return id while data != owner.raw_u32();
 
-            let shifted = pool.shift_bound(replacement.core, depth, 0u32, .local = self.local.*)!;
-            return self.run(pool, TypeRef.with_env(shifted, replacement.env), Slice<TypeRef>.empty(), 0u32);
+            return self.insert(pool, replacement, depth);
         }
 
         if (tag matches .bound or .bound_large) {
@@ -93,18 +111,26 @@ impl Rewrite<A, alloc> where A :- Allocator, quote alloc: lift *A {
 
             if level == depth {
                 return id while index.as(usize) >= args.len();
-                let replacement = args[index.as(usize)].*;
-                let empty = args.slice(0usize, 0usize).unwrap();
-                let shifted = pool.shift_bound(replacement.core, depth, 0u32, .local = self.local.*)!;
-
-                return self.run(pool, TypeRef.with_env(shifted, replacement.env), empty, 0u32);
+                return self.insert(pool, args[index.as(usize)].*, depth);
             }
             return pool.try_bound(level - 1u32, index, sort, .local = self.local.*);
         }
 
         if data_is_term(tag) {
             let sub = TypeRef.with_env(TermId.from_raw(data).unwrap(), ty.env);
-            let inner = self.run(pool, sub, args, depth, .receiver = receiver, .path = path)!;
+            let qualified =
+                tag matches .comptime_function or .unsafe_function or .pure_function or .nf_function;
+            let inner =
+                self
+                    .run(
+                        pool,
+                        sub,
+                        args,
+                        depth,
+                        .receiver = receiver,
+                        .open_function = open_function and qualified,
+                        .path = path,
+                    )!;
             return id while inner.raw_u32() == data;
 
             return pool.try_alloc_term(tag, inner.raw_u32(), .local = self.local.*);
@@ -113,7 +139,7 @@ impl Rewrite<A, alloc> where A :- Allocator, quote alloc: lift *A {
         return id while n == 0usize;
 
         let inner_depth = if tag == RawTermTag.function and not open_function {
-            depth + 1u32
+            depth.checked_add(1u32).ok_or(AllocErr.InvalidLayout)!
         } else {
             depth
         }
@@ -135,7 +161,9 @@ impl Rewrite<A, alloc> where A :- Allocator, quote alloc: lift *A {
             dst
         }
         let is_reach_refinement =
-            tag == RawTermTag.refinement and n > 2usize and buf[1usize].* == TermId.ty_reachability.raw_u32();
+            tag == RawTermTag.refinement
+                and n > 2usize
+                and buf[1usize].* == TermId.ty_reachability.raw_u32();
         var roles = Roles.new(tag);
         var changed = false;
 
@@ -145,9 +173,18 @@ impl Rewrite<A, alloc> where A :- Allocator, quote alloc: lift *A {
             if kind == .term {
                 let sub = TypeRef.with_env(TermId.from_raw(raw).unwrap(), ty.env);
                 let nested_path = path or (is_reach_refinement and i == 2usize);
+                let open_child = open_function and tag == RawTermTag.nf_function_collected and i == 0usize;
                 let w =
                     self
-                        .run(pool, sub, args, inner_depth, .receiver = receiver, .path = nested_path)!
+                        .run(
+                            pool,
+                            sub,
+                            args,
+                            inner_depth,
+                            .receiver = receiver,
+                            .open_function = open_child,
+                            .path = nested_path,
+                        )!
                         .raw_u32();
                 if w != raw {
                     buf[i].* = w;
@@ -340,7 +377,9 @@ impl:substitutions SemanticPool<.A = A, .allocator = alloc> where A :- Allocator
             dst
         }
         let is_reach_refinement =
-            tag == RawTermTag.refinement and n > 2usize and buf[1usize].* == TermId.ty_reachability.raw_u32();
+            tag == RawTermTag.refinement
+                and n > 2usize
+                and buf[1usize].* == TermId.ty_reachability.raw_u32();
         var roles = Roles.new(tag);
         var changed = false;
         for i in 0usize..n {
@@ -564,4 +603,74 @@ test external_method_clauses_preserve_their_local_frame_during_outer_substitutio
     std.panic.assert_eq(pool.extra_word(full.core, 2usize).unwrap(), TermId.ty_bool.raw_u32());
     std.panic.assert_eq(pool.extra_word(full.core, 3usize).unwrap(), inner.raw_u32());
     std.panic.assert_eq(pool.extra_word(full.core, 4usize).unwrap(), inner.raw_u32());
+}
+
+test inherited_slots_and_explicit_arguments_cross_the_same_binders {
+    var pool = SemanticPool.new();
+    let owner = DeclId.new(8u32).unwrap();
+    let hole = pool.runtime_hole(0u16);
+    let env = pool.intern_env([RuntimeAtom.inherited(0u32, 1u32)].as_slice());
+    let caller = pool.try_bound(0u32, 1u32, 2u32).unwrap();
+    let nested = pool.try_bound(1u32, 1u32, 2u32).unwrap();
+    let ty = pool.application(.nominal, owner, [hole, caller].as_slice());
+    let expected = pool.application(.nominal, owner, [nested, nested].as_slice());
+    let argument = TypeRef.with_env(ty, env);
+    let receiver = pool.alloc_term(.rigid_type, owner.raw_u32());
+    let formal = pool.try_bound(1u32, 0u32, 0u32).unwrap();
+    let signature =
+        pool.intern(.function, 0u32, [receiver.raw_u32(), 1u32, formal.raw_u32(), 0u32].as_slice());
+    let result =
+        pool
+            .try_instantiate(
+                TypeRef.pure_core(signature),
+                [argument].as_slice(),
+                .receiver = (owner, argument),
+            )
+            .unwrap();
+    std.panic.assert(result.env.is_empty());
+    std.panic.assert_eq(pool.extra_word(result.core, 0usize).unwrap(), expected.raw_u32());
+    std.panic.assert_eq(pool.extra_word(result.core, 2usize).unwrap(), expected.raw_u32());
+
+    let root = pool.application(.nominal, owner, [hole].as_slice());
+    let inner = pool.intern(.function, 0u32, [root.raw_u32(), 0u32].as_slice());
+    let outer = pool.intern(.function, 0u32, [inner.raw_u32(), 0u32].as_slice());
+    let lifted = pool.try_instantiate(TypeRef.with_env(outer, env), Slice<TypeRef>.empty()).unwrap();
+    let child = TermId.from_raw(pool.extra_word(lifted.core, 0usize).unwrap()).unwrap();
+    let ret = TermId.from_raw(pool.extra_word(child, 0usize).unwrap()).unwrap();
+    let under_two = pool.try_bound(2u32, 1u32, 2u32).unwrap();
+    std.panic.assert_eq(pool.extra_word(ret, 2usize).unwrap(), under_two.raw_u32());
+    let too_far = pool.intern_env([RuntimeAtom.inherited(u32.MAX - 1u32, 1u32)].as_slice());
+    std
+        .panic
+        .assert(
+            pool.try_instantiate(TypeRef.with_env(outer, too_far), Slice<TypeRef>.empty())
+                matches error AllocErr.InvalidLayout,
+        );
+}
+
+test opening_a_qualified_signature_consumes_only_its_outer_frame {
+    var pool = SemanticPool.new();
+    let local = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let nested = pool.intern(.function, 0u32, [local.raw_u32(), 0u32].as_slice());
+    let sig = pool.intern(.function, 0u32, [local.raw_u32(), 1u32, nested.raw_u32(), 0u32].as_slice());
+    let args = [TypeRef.pure_core(TermId.ty_i32)];
+    var wrapped = sig;
+    for
+        tag in [
+            RawTermTag.pure_function,
+            RawTermTag.unsafe_function,
+            RawTermTag.comptime_function,
+            RawTermTag.nf_function,
+        ]
+    {
+        wrapped = pool.alloc_term(tag, wrapped.raw_u32());
+    }
+    let collected = pool.intern(.nf_function_collected, 0u32, [wrapped.raw_u32(), 7u32].as_slice());
+    let closed = pool.subst_term(collected, args.as_slice());
+    std.panic.assert_eq(closed.core, collected);
+    let opened = pool.try_instantiate(closed, args.as_slice(), .open_function = true).unwrap();
+    let bare = pool.function_core(opened.core).unwrap();
+    std.panic.assert_eq(pool.extra_word(opened.core, 1usize).unwrap(), 7u32);
+    std.panic.assert_eq(pool.extra_word(bare, 0usize).unwrap(), TermId.ty_i32.raw_u32());
+    std.panic.assert_eq(pool.extra_word(bare, 2usize).unwrap(), nested.raw_u32());
 }
