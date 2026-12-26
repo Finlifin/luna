@@ -1,4 +1,5 @@
 use ds_23;
+use ds_25;
 pub use ds_28.{Eertree, Series}
 use ds_29;
 use ds_30;
@@ -9,6 +10,10 @@ pub fn main() -> i32 {
     let trace = TraceDigest.new();
     trace.record(ds_23.run());
     report("DS-23", MEDIANS, trace.finish());
+    const MOVES: Digest256 = expected_digest([ds_25.EXPECTED]);
+    let moves = TraceDigest.new();
+    moves.record(ds_25.run());
+    report("DS-25", MOVES, moves.finish());
     const SUFFIXES: Digest256 = expected_digest([ds_28.EXPECTED]);
     let suffixes = TraceDigest.new();
     suffixes.record(ds_28.run());

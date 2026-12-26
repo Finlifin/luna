@@ -1,0 +1,254 @@
+use ds_25.{Id, MoveErr, MoveIndex, Row, Run}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use meta;
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+const TEXT: str = "aaaaabaaaaacaaaaadaaaaaeaaaaafaaaaa\$";
+const LAST: str = "aaaaaf\$bcdeaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+-- Rank each suffix by full lexicographic comparison against the original
+-- text. Its unique final byte is smallest, so row zero names that suffix.
+pure comptime fn reference() -> u64 {
+    var text: meta.List<u8> = [];
+    for byte in TEXT.bytes() {
+        text.push(byte);
+    }
+    let n = text.len();
+    var ranks: meta.List<u64> = [];
+    for i in 0..n {
+        ranks.push(0u64);
+    }
+
+    -- Each unordered pair contributes to exactly one suffix rank.
+    for i in 0..n {
+        for j in (i + 1)..n {
+            var k = 0;
+            while text[i + k] == text[j + k] {
+                k += 1;
+            }
+            let larger = if text[i + k] < text[j + k] { j } else { i }
+            let _ = ranks.set(larger, ranks[larger] + 1u64)! {
+                _ => meta.compilation.err("suffix outside text"),
+            }
+        }
+    }
+    var trace = 0u64;
+    for step in 0..n {
+        trace = trace *% 257u64 +% ranks[(2 * n - 2 - step) % n];
+    }
+    trace
+}
+
+pub const EXPECTED: u64 = reference();
+
+struct Fixture {}
+
+impl Fixture {
+    fn attempt() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+        let input = Array<u8, 36>.from_repeat(0u8);
+        for i in 0u64..LAST.byte_length() {
+            input[i.as(usize)].* = LAST.byte(i).unwrap();
+        }
+        let attempt = MoveIndex<.A = A, .allocator = alloc>.try_build(input.as_slice());
+        for i in 0u64..LAST.byte_length() {
+            assert(input[i.as(usize)].* == LAST.byte(i).unwrap());
+        }
+        let index =
+            attempt! {
+                MoveErr.TooLong => abort(),
+                MoveErr.EmptyRun { index: _ } => abort(),
+                MoveErr.AdjacentEqual { index: _ } => abort(),
+            }!;
+        assert(index.verify_invariants() and index.runs() == 8usize and index.pieces() > index.runs());
+        var cursor = index.first().unwrap();
+        var trace = 0u64;
+        for i in 0u64..TEXT.byte_length() {
+            let original = if i + 2u64 > TEXT.byte_length() { TEXT.byte_length() - 1u64 } else { TEXT.byte_length() - 2u64 - i }
+            assert(index.symbol(cursor).unwrap() == TEXT.byte(original).unwrap());
+            cursor = index.advance(cursor).unwrap();
+            trace = trace *% 257u64 +% cursor.position().as(u64);
+        }
+        assert(cursor.position() == 0u32);
+        trace
+    }
+}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(Fixture.attempt<A, allocator>())
+    }
+}
+
+struct Input {
+    data: Array<u8, 64>,
+    n: usize,
+    from: usize,
+}
+
+impl Draw for Input {
+    fn draw() -> #Random !TestErr Self {
+        let n = (Random()# % 65u64).as(usize);
+        let sigma = (Random()# % 4u64) match {
+            0u64 => 1u64,
+            1u64 => 2u64,
+            2u64 => 5u64,
+            _ => 256u64,
+        }
+        let data = Array<u8, 64>.from_repeat(0u8);
+        let length = Random()# % 9u64 + 1u64;
+        var symbol = 0u8;
+        for i in 0usize..n {
+            if i == 0usize or Random()# % length == 0u64 {
+                symbol = (Random()# % sigma).as(u8);
+            }
+            data[i].* = symbol;
+        }
+        Self { data: data, n: n, from: Random()#.as(usize) % n.max(1usize) }
+    }
+}
+
+struct Reply {
+    images: Array<u8, 64>,
+    chain: Array<u8, 64>,
+    runs: usize,
+}
+
+derive Clone, Copy, Eq for Reply;
+
+struct Subject {
+    valid: bool,
+}
+
+impl NaiveOracle<Input, Reply> for Subject {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, step: *Input) -> Reply {
+        let n = step.n.*;
+        let contents = step.data.as_slice();
+        let input = contents.slice(0usize, n).unwrap();
+        let index = MoveIndex.build(input).unwrap();
+        self.valid.* = index.verify_invariants() and index.len().as(usize) == n and index.at(n.as(u32)) == null;
+        let images = Array<u8, 64>.from_repeat(0u8);
+        let chain = Array<u8, 64>.from_repeat(0u8);
+        var cursor = index.at(step.from.*.as(u32));
+        for i in 0usize..n {
+            let at = index.at(i.as(u32)).unwrap();
+            images[i].* = index.advance(at).unwrap().position().as(u8);
+            self.valid.* = self.valid.* and index.symbol(at).contains(input[i].*);
+            cursor = index.advance(cursor.unwrap());
+            chain[i].* = cursor.unwrap().position().as(u8);
+        }
+        Reply { images: images, chain: chain, runs: index.runs() }
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct Direct {
+    valid: bool,
+}
+
+impl NaiveOracle<Input, Reply> for Direct {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, step: *Input) -> Reply {
+        let images = Array<u8, 64>.from_repeat(0u8);
+        let chain = Array<u8, 64>.from_repeat(0u8);
+        var runs = 0usize;
+        var seen: BitVec<64> = 0;
+        for i in 0usize..step.n.* {
+            let key = step.data[i].*;
+            if i == 0usize or step.data[i - 1usize].* != key {
+                runs += 1usize;
+            }
+            var rank = 0u8;
+            for j in 0usize..step.n.* {
+                let other = step.data[j].*;
+                if other < key or (other == key and j < i) {
+                    rank += 1u8;
+                }
+            }
+            images[i].* = rank;
+            seen = seen or BitVec<64>.from_bit(rank.as(usize));
+        }
+        var pos = step.from.*;
+        for i in 0usize..step.n.* {
+            chain[i].* = images[pos].*;
+            pos = chain[i].*.as(usize);
+        }
+        self.valid.* = seen == BitVec<64>.low_mask(step.n.*);
+        Reply { images: images, chain: chain, runs: runs }
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+pub fn run() -> u64 {
+    assert(Type.size_of(?Id) == Type.size_of(Id));
+    assert(Type.size_of(Row) == 16usize);
+    let scratch = scratch_bytes(32768usize);
+    assert(check_allocators(Fixture, scratch.as_slice()).unwrap() > 0usize);
+    let failure = check_oracle(Subject, Direct, Input, Reply, .label = "DS-25", .seed = 25u64).unwrap();
+    assert(failure matches null);
+    let trace: u64 = Fixture.run();
+    assert(trace == EXPECTED);
+    trace
+}
+
+test repeated_text {
+    assert(run() == EXPECTED);
+}
+
+test cascade {
+    -- Splitting at source 12 makes the already processed image of
+    -- source 15 cross a third boundary. That interval must be revisited.
+    let text: str = "aaaaab\$bacaaaabaaaaaaa";
+    let input = Array<u8, 22>.from_repeat(0u8);
+    for i in 0u64..text.byte_length() {
+        input[i.as(usize)].* = text.byte(i).unwrap();
+    }
+    let index = MoveIndex.build(input.as_slice()).unwrap();
+    assert(index.runs() == 9usize and index.pieces() == 11usize and index.verify_invariants());
+    let expected: Array<u32, 22> = [1, 2, 3, 4, 5, 18, 0, 19, 6, 21, 7, 8, 9, 10, 20, 11, 12, 13, 14, 15, 16, 17];
+    for i in 0usize..22usize {
+        let cursor = index.at(i.as(u32)).unwrap();
+        assert(index.advance(cursor).unwrap().position() == expected[i].*);
+    }
+}
+
+test compressed_limit {
+    let input: Array<Run, 2> = [Run { symbol: 255u8, length: 4294967294u32 }, Run { symbol: 0u8, length: 1u32 }];
+    let index = MoveIndex.from_runs(input.as_slice()).unwrap();
+    assert(index.verify_invariants() and index.len() == 4294967295u32 and index.pieces() == 2usize);
+    assert(index.at(4294967295u32) == null);
+    let penultimate = index.at(4294967293u32).unwrap();
+    let last = index.advance(penultimate).unwrap();
+    assert(last.position() == 4294967294u32 and index.symbol(last).unwrap() == 0u8);
+    assert(index.advance(last).unwrap().position() == 0u32);
+    input[1usize].length.* = 2u32;
+    assert(MoveIndex.from_runs(input.as_slice()) matches error MoveErr.TooLong);
+    input[1usize].length.* = 0u32;
+    assert(MoveIndex.from_runs(input.as_slice()) matches error MoveErr.EmptyRun { index: 1usize });
+    input[1usize].length.* = 1u32;
+    input[1usize].symbol.* = 255u8;
+    assert(MoveIndex.from_runs(input.as_slice()) matches error MoveErr.AdjacentEqual { index: 1usize });
+}
+
+test empty_and_foreign_cursor {
+    let sample: Array<u8, 2> = [0, 255];
+    let empty = MoveIndex.build(sample.as_slice().slice(0usize, 0usize).unwrap()).unwrap();
+    assert(empty.first() == null and empty.at(0u32) == null and empty.verify_invariants());
+    let split = MoveIndex.build(sample.as_slice()).unwrap();
+    let right = split.at(1u32).unwrap();
+    sample[1usize].* = 0u8;
+    let single = MoveIndex.build(sample.as_slice()).unwrap();
+    assert(single.advance(right) == null and single.symbol(right) == null);
+    assert(split.advance(single.at(1u32).unwrap()) == null);
+}

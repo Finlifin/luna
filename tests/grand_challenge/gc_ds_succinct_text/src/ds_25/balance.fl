@@ -1,0 +1,128 @@
+use ds_25.{Id, Row, Run}
+use radix.Directory;
+use soa_kit.SoaVec;
+use std.prelude.*;
+
+struct Piece {
+    source: u32,
+    image: u32,
+    length: u32,
+    symbol: u8,
+    next: ?Id,
+    ordinal: ?Id,
+}
+
+derive Clone, Copy for Piece;
+
+struct Builder
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pieces: Vec<Piece, .A = A, .allocator = allocator>,
+    inputs: Directory<.A = A, .allocator = allocator>,
+    outputs: Directory<.A = A, .allocator = allocator>,
+    pending: Vec<Id, .A = A, .allocator = allocator>,
+}
+
+impl Builder<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn append(*self, piece: Piece) -> !AllocErr Id {
+        let id = Id.at(self.pieces.len().as(u32));
+        self.pieces.try_push(piece)!;
+        self.inputs.add(piece.source, id)!;
+        self.outputs.add(piece.image, id)!;
+        self.pending.try_push(id)!;
+        id
+    }
+
+    fn initialize(*self, runs: Slice<Run>) -> !AllocErr void {
+        let heads = Array<u32, 256>.from_repeat(0u32);
+        for i in 0usize..runs.len() {
+            let run = runs[i].*;
+            heads[run.symbol.as(usize)].* += run.length;
+        }
+        var total = 0u32;
+        for i in 0usize..256usize {
+            let count = heads[i].*;
+            heads[i].* = total;
+            total += count;
+        }
+
+        -- LF maps consecutive occurrences of the same byte to consecutive
+        -- positions in its first-column bucket, preserving source order.
+        var source = 0u32;
+        for i in 0usize..runs.len() {
+            let run = runs[i].*;
+            let c = run.symbol.as(usize);
+            let next: ?Id = if i + 1usize < runs.len() { Id.at((i + 1usize).as(u32)) } else { null }
+            let piece = Piece { source: source, image: heads[c].*, length: run.length, symbol: run.symbol, next: next, ordinal: null }
+            let _ = self.append(piece)!;
+            heads[c].* += run.length;
+            source += run.length;
+        }
+    }
+
+    -- Split at the second strictly interior input boundary if there
+    -- are at least three. The new source boundary can affect one
+    -- other image, found by a predecessor lookup after the split.
+    fn divide(*self, id: Id) -> !AllocErr void {
+        let piece = self.pieces[id.index()].*;
+        let base = self.inputs.floor(piece.image);
+        let first? = self.pieces[base.index()].next.* else { return; }
+        let second? = self.pieces[first.index()].next.* else { return; }
+        let third? = self.pieces[second.index()].next.* else { return; }
+        return while self.pieces[third.index()].source.* >= piece.image + piece.length;
+        let image = self.pieces[second.index()].source.*;
+        let cut = image - piece.image;
+        let source = piece.source + cut;
+        let suffix = Piece { source: source, image: image, length: piece.length - cut, symbol: piece.symbol, next: piece.next, ordinal: null }
+        let right = self.append(suffix)!;
+        self.pieces[id.index()].next.* = right;
+        self.pieces[id.index()].length.* = cut;
+        let affected = self.outputs.floor(source);
+        if self.pieces[affected.index()].image.* != source {
+            self.pending.try_push(affected)!;
+        }
+    }
+
+    fn finish(*self) -> !AllocErr SoaVec<Row, .A = A, .allocator = alloc> {
+        while self.pending.pop() is id? do {
+            self.divide(id)!;
+        }
+        let n = self.pieces.len();
+        let result = SoaVec<Row, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        return result while n == 0usize;
+        var it: ?Id = Id.at(0u32);
+        for i in 0usize..n {
+            let id = it.unwrap();
+            self.pieces[id.index()].ordinal.* = Id.at(i.as(u32));
+            it = self.pieces[id.index()].next.*;
+        }
+        it = Id.at(0u32);
+        while it is id? do {
+            let piece = self.pieces[id.index()].*;
+            let first = self.inputs.floor(piece.image);
+            let last = self.inputs.floor(piece.image + piece.length - 1u32);
+            let target = self.pieces[first.index()].*;
+            let dest = target.ordinal.unwrap();
+            let hops = self.pieces[last.index()].ordinal.*.unwrap().index() - dest.index();
+            assert(hops <= 2usize);
+            let code = (hops.as(u8)'bitvec ++ piece.symbol'bitvec).as(u16);
+            result.try_push(Row { start: piece.source, target: dest, offset: piece.image - target.source, code: code })!;
+            it = piece.next;
+        }
+        result
+    }
+
+    fn encode(runs: Slice<Run>) -> !AllocErr SoaVec<Row, .A = A, .allocator = alloc> {
+        let builder = Self {
+            pieces: Vec<Piece, .A = A, .allocator = alloc>.try_with_capacity(runs.len())!,
+            inputs: Directory<.A = A, .allocator = alloc>.new(),
+            outputs: Directory<.A = A, .allocator = alloc>.new(),
+            pending: Vec<Id, .A = A, .allocator = alloc>.try_with_capacity(runs.len())!,
+        }
+        builder.initialize(runs)!;
+        builder.finish()
+    }
+}

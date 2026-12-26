@@ -1,0 +1,9 @@
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let bytes: Array<u8, 3> = [4, 8, 12];
+    let whole = bytes.as_slice();
+    let sub = whole.slice(1usize, 3usize).unwrap();
+    assert(sub[0usize].* == 8u8);
+    0i32
+}

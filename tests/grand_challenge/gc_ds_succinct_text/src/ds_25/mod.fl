@@ -1,0 +1,264 @@
+use balance.Builder;
+use soa_kit.{SoaRecord, SoaVec}
+use std.mem.deliver_domain_alloc;
+use std.prelude.*;
+
+pub use suite.{EXPECTED, run}
+
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+enum Id {
+    at: 0..0xFFFF_FFFF,
+}
+
+impl Clone for Id {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for Id {}
+
+impl Id {
+    pure fn index(self) -> usize = self'bitvec.as(usize);
+}
+
+pub struct Run {
+    pub symbol: u8,
+    pub length: u32,
+}
+
+derive Clone, Copy for Run;
+
+pub enum MoveErr {
+    TooLong,
+    EmptyRun { index: usize },
+    AdjacentEqual { index: usize },
+}
+
+derive Clone, Copy, Eq, Debug for MoveErr;
+
+struct Row {
+    start: u32,
+    target: Id,
+    offset: u32,
+    code: u16,
+}
+
+derive Clone, Copy, SoaRecord for Row;
+
+enum Route {
+    local,
+    cross,
+}
+
+derive Clone, Copy, Eq for Route;
+
+pure comptime fn Payload(tag: Symbol) -> Type {
+    tag match {
+        .local => void,
+        .cross => u8,
+        _ => NoReturn,
+    }
+}
+
+impl VariantPatternView for Row {
+    assoc Tag: Type = Route;
+    assoc View: pure comptime fn(Symbol) -> Type = Payload;
+
+    fn variant_pattern_view_tag(*self) -> Route {
+        if self.code.*'bitvec[8..16] == 0 { .local } else { .cross }
+    }
+
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
+        inline if tag == .cross { self.code.*'bitvec[8..16].as(u8) } else { () }
+    }
+}
+
+-- The tag and maximum correction count come from the same immutable code.
+unsafe impl StableVariantPatternView for Row {}
+
+pub struct Cursor {
+    private piece: Id,
+    private pos: u32,
+}
+
+derive Clone, Copy for Cursor;
+
+impl Cursor {
+    pub pure fn position(self) -> u32 = self.pos;
+}
+
+-- Moving within one piece preserves the distance to its left endpoint.
+pure fn translate(source: u32, stop: u32, image: u32, pos: u32) -> target: u32
+where
+    requires source <= pos and pos < stop and image <= 0xFFFFFFFFu32 - (stop - source),
+    ensures image <= target and target < image + (stop - source) and target - image == pos - source,
+{
+    image + (pos - source)
+}
+
+pub struct MoveIndex
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private rows: SoaVec<Row, .A = A, .allocator = allocator>,
+    private size: u32,
+    private count: usize,
+}
+
+impl MoveIndex<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn try_from_runs(runs: Slice<Run>) -> ![AllocErr, MoveErr] Self {
+        var size = 0u32;
+        for i in 0usize..runs.len() {
+            let run = runs[i].*;
+            return error MoveErr.EmptyRun { index: i } while run.length == 0u32;
+            return error MoveErr.AdjacentEqual { index: i } while i > 0usize and run.symbol == runs[i - 1usize].symbol.*;
+            size = size.checked_add(run.length).ok_or(MoveErr.TooLong)!;
+        }
+        let rows = Builder<.A = A, .allocator = alloc>.encode(runs)!;
+        Self { rows: rows, size: size, count: runs.len() }
+    }
+
+    pub fn from_runs(runs: Slice<Run>) -> !DecideAllocErr(alloc) !MoveErr Self {
+        deliver_domain_alloc<alloc>(MoveErr, Self.try_from_runs(runs))
+    }
+
+    pub fn try_build(last: Slice<u8>) -> ![AllocErr, MoveErr] Self {
+        return error MoveErr.TooLong while last.len() > 0xFFFF_FFFFusize;
+        let runs = Vec<Run, .A = A, .allocator = alloc>.new();
+        var i = 0usize;
+        while i < last.len() {
+            let symbol = last[i].*;
+            let start = i;
+            i += 1usize;
+            while i < last.len() and last[i].* == symbol {
+                i += 1usize;
+            }
+            runs.try_push(Run { symbol: symbol, length: (i - start).as(u32) })!;
+        }
+        Self.try_from_runs(runs.as_slice())
+    }
+
+    pub fn build(last: Slice<u8>) -> !DecideAllocErr(alloc) !MoveErr Self {
+        deliver_domain_alloc<alloc>(MoveErr, Self.try_build(last))
+    }
+
+    pub fn len(*self) -> u32 = self.size.*;
+    pub fn runs(*self) -> usize = self.count.*;
+    pub fn pieces(*self) -> usize = self.rows.len();
+
+    fn start(*self, i: usize) -> u32 {
+        if i == self.pieces() { self.len() } else { self.rows.col_get(.start, i).unwrap() }
+    }
+
+    -- Starting at row zero is constant time. An arbitrary position
+    -- needs one predecessor search before the first move.
+    pub fn first(*self) -> ?Cursor {
+        return null while self.len() == 0u32;
+        Cursor { piece: Id.at(0u32), pos: 0u32 }
+    }
+
+    pub fn at(*self, pos: u32) -> ?Cursor {
+        return null while pos >= self.len();
+        var lo = 0usize;
+        var hi = self.pieces();
+        while hi - lo > 1usize {
+            let mid = lo + (hi - lo) / 2usize;
+            if self.start(mid) <= pos {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        Cursor { piece: Id.at(lo.as(u32)), pos: pos }
+    }
+
+    fn read(*self, cursor: Cursor) -> ?Row {
+        let i = cursor.piece.index();
+        let row? = self.rows.get(i) else { return null; }
+        return null while cursor.pos < row.start or cursor.pos >= self.start(i + 1usize);
+        row
+    }
+
+    pub fn symbol(*self, cursor: Cursor) -> ?u8 {
+        let row? = self.read(cursor) else { return null; }
+        row.code'bitvec[0..8].as(u8)
+    }
+
+    pub fn advance(*self, cursor: Cursor) -> ?Cursor {
+        let row? = self.read(cursor) else { return null; }
+        let first = row.target.index();
+        let image = self.start(first) + row.offset;
+        let pos = translate(row.start, self.start(cursor.piece.index() + 1usize), image, cursor.pos);
+        let dest = row match {
+            .local => first,
+            .cross(limit) => {
+                when {
+                    pos < self.start(first + 1usize) => first,
+                    limit == 1u8 or pos < self.start(first + 2usize) => first + 1usize,
+                    else => first + 2usize,
+                }
+            },
+        }
+        Cursor { piece: Id.at(dest.as(u32)), pos: pos }
+    }
+
+    -- Reconstruct C and the ordered symbol buckets from source intervals.
+    -- Contiguous coverage within each disjoint bucket proves bijectivity
+    -- without a visited array proportional to the uncompressed length.
+    pub fn verify_invariants(*self) -> bool {
+        let n = self.pieces();
+        return self.len() == 0u32 and self.runs() == 0usize while n == 0usize;
+        return false while self.start(0usize) != 0u32 or n < self.runs() or n - self.runs() >= self.runs();
+        let heads = Array<u32, 256>.from_repeat(0u32);
+        var runs = 0usize;
+        var prev: ?u8 = null;
+        for i in 0usize..n {
+            let row = self.rows.get(i).unwrap();
+            let end = self.start(i + 1usize);
+            return false while row.start >= end or end > self.len();
+            let symbol = row.code'bitvec[0..8].as(u8);
+            if not prev.contains(symbol) {
+                runs += 1usize;
+            }
+            prev = symbol;
+            heads[symbol.as(usize)].* += end - row.start;
+        }
+        return false while runs != self.runs();
+        var sum = 0u32;
+        for c in 0usize..256usize {
+            let count = heads[c].*;
+            heads[c].* = sum;
+            sum += count;
+        }
+        return false while sum != self.len();
+        for i in 0usize..n {
+            let row = self.rows.get(i).unwrap();
+            let first = row.target.index();
+            let hops = row.code'bitvec[8..16].as(usize);
+            return false while hops > 2usize or first >= n or hops >= n - first;
+            return false while row.offset >= self.start(first + 1usize) - self.start(first);
+            let image = self.start(first) + row.offset;
+            let c = row.code'bitvec[0..8].as(usize);
+            return false while image != heads[c].*;
+            let stop = self.start(i + 1usize);
+            let end = image + (stop - row.start);
+            return false while self.start(first + hops) >= end or end > self.start(first + hops + 1usize);
+            heads[c].* = end;
+        }
+        true
+    }
+}
+
+test banana {
+    let last: Array<u8, 7> = [97, 110, 110, 98, 36, 97, 97];
+    let index = MoveIndex.build(last.as_slice()).unwrap();
+    var cursor = index.first().unwrap();
+    let positions: Array<u32, 7> = [1, 5, 2, 6, 3, 4, 0];
+    for i in 0usize..7usize {
+        cursor = index.advance(cursor).unwrap();
+        assert(cursor.position() == positions[i].*);
+    }
+}
