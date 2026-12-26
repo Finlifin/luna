@@ -1,0 +1,159 @@
+use alg_041.DenseView;
+use alg_042.{Svd, SvdErr}
+use builtin.math;
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+-- Gram matrix of the two columns of the rectangular fixture.
+pure comptime fn reference() -> u64 {
+    let d = 1u64 + 9u64 + 25u64;
+    let f = 4u64 + 16u64 + 36u64;
+    let b = 2u64 + 12u64 + 30u64;
+    (d + f) * 1000u64 + d * f - b * b
+}
+
+pub const EXPECTED: u64 = reference();
+
+struct Fixture {}
+
+fn evaluate() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let values: Array<f64, 6> = [1, 2, 3, 4, 5, 6];
+    let a = DenseView.packed(values.as_slice(), 3usize, 2usize);
+    let f =
+        Svd<.A = A, .allocator = alloc>.try_solve(a, 64usize)! {
+            SvdErr.Shape => abort(),
+            SvdErr.Numerical => abort(),
+            SvdErr.IterationLimit => abort(),
+        }!;
+    assert(f.verify_invariants(a, 0.000000001f64) and f.iterations() > 0usize);
+    for i in 0usize..2usize {
+        for j in 0usize..2usize {
+            var v = if i == j { -1.0f64 } else { 0.0f64 }
+            for k in 0usize..3usize {
+                v += f.pinv(i, k, 0.0f64).unwrap() * a.get(k, j).unwrap();
+            }
+            assert(math.abs(v) < 0.00000001f64);
+        }
+    }
+    let s = f.singular_values();
+    let x = s[0usize].* * s[0usize].*;
+    let y = s[1usize].* * s[1usize].*;
+    ((x + y) * 1000.0f64 + x * y + 0.5f64).as(u64)
+}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(evaluate<A, allocator>())
+    }
+}
+
+struct Step {
+    data: Array<i64, 9>,
+}
+
+impl Draw for Step {
+    fn draw() -> #Random !TestErr Self {
+        let data = Array<i64, 9>.from_repeat(0i64);
+        for i in 0usize..9usize {
+            data[i].* = (Random()# % 9u64).as(i64) - 4i64;
+        }
+        Self { data: data }
+    }
+}
+
+struct Decompose {
+    valid: bool,
+}
+
+impl NaiveOracle<Step, u64> for Decompose {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, v: *Step) -> u64 {
+        let data = Array<f64, 9>.from_repeat(0.0f64);
+        for i in 0usize..9usize {
+            data[i].* = v.data[i].*.as(f64);
+        }
+        let a = DenseView.packed(data.as_slice(), 3usize, 3usize);
+        let f = Svd.solve(a, 200usize).unwrap();
+        self.valid.* = f.verify_invariants(a, 0.00000001f64);
+        let s = f.singular_values();
+        var norm = 0.0f64;
+        var prod = 1.0f64;
+        for i in 0usize..3usize {
+            norm += s[i].* * s[i].*;
+            prod *= s[i].*;
+        }
+        (norm + 0.5f64).as(u64) * 1000u64 + (prod + 0.5f64).as(u64)
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct Invariants {
+    valid: bool,
+}
+
+impl NaiveOracle<Step, u64> for Invariants {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, v: *Step) -> u64 {
+        let x = v.data.*;
+        var det = 0i64;
+        var norm = 0i64;
+        for i in 0usize..3usize {
+            let j = (i + 1usize) % 3usize;
+            let k = (i + 2usize) % 3usize;
+            det += x[i].* * (x[3usize + j].* * x[6usize + k].* - x[3usize + k].* * x[6usize + j].*);
+        }
+        for i in 0usize..9usize {
+            norm += x[i].* * x[i].*;
+        }
+        self.valid.* = 27i64 * det * det <= norm * norm * norm;
+        norm.as(u64) * 1000u64 + det.abs_diff(0i64)
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+pub fn run() -> u64 {
+    let storage = scratch_bytes(32768usize);
+    assert(check_allocators(Fixture, storage.as_slice()).unwrap() > 0usize);
+    assert(check_oracle(Decompose, Invariants, Step, u64, .label = "ALG-042", .seed = 42u64).unwrap() matches null);
+    let value: u64 = Fixture.run();
+    assert(value == EXPECTED);
+    value
+}
+
+test compare_singular_values_with_gram_and_determinant {
+    assert(run() == 91024u64);
+}
+
+test wide_rank_one_and_moore_penrose {
+    let values: Array<f64, 6> = [1, 2, 3, 2, 4, 6];
+    let a = DenseView.packed(values.as_slice(), 2usize, 3usize);
+    let s = Svd.solve(a, 64usize).unwrap();
+    assert(s.verify_invariants(a, 0.00000001f64));
+    for i in 0usize..3usize {
+        for j in 0usize..2usize {
+            assert(math.abs(s.pinv(i, j, 0.00000001f64).unwrap() - a.get(j, i).unwrap() / 70.0f64) < 0.00000001f64);
+        }
+    }
+    assert(s.pinv(0usize, 2usize, 0.0f64) matches null);
+}
+
+test tiny_singular_value_preserves_relative_accuracy {
+    let values: Array<f64, 4> = [1, 1, 0, 1.0e-20f64];
+    let a = DenseView.packed(values.as_slice(), 2usize, 2usize);
+    assert(Svd.solve(a, 0usize) matches error SvdErr.IterationLimit);
+    let f = Svd.solve(a, 64usize).unwrap();
+    assert(f.verify_invariants(a, 1.0e-12f64));
+    let s = f.singular_values();
+    assert(math.abs(s[0usize].* * s[1usize].* / 1.0e-20f64 - 1.0f64) < 1.0e-12f64);
+}
