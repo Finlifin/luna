@@ -13,14 +13,6 @@ use gc_icf.{GcSecNode, IcfSectionInput, run_gc_sections, run_safe_icf}
 use ids.{GlobalSecId, GlobalSymId, InputCguId}
 use ipra.{AppliedIpraPatch, CallGraphCsr, run_bottom_up_ipra}
 use luna_base.{StringPool, SymId, TargetSpec}
-use macho64_emit.{
-    MACHO_DEFAULT_BASE_VADDR,
-    MachOArch,
-    TargetOs,
-    darwin_demangle_symbol,
-    darwin_mangle_symbol,
-    verify_zero_flurry_tls_macho64,
-}
 use luna_pipeline.{
     CguProductHeader,
     FLPROD_FLAG_HAS_TLS_CFFI,
@@ -29,6 +21,14 @@ use luna_pipeline.{
     PatchPointEntry,
     SECTION_FLAG_WRITABLE,
     SectionKind,
+}
+use macho64_emit.{
+    MACHO_DEFAULT_BASE_VADDR,
+    MachOArch,
+    TargetOs,
+    darwin_demangle_symbol,
+    darwin_mangle_symbol,
+    verify_zero_flurry_tls_macho64,
 }
 use std.mem.AllocErr;
 use std.prelude.*;
@@ -235,6 +235,7 @@ pub struct CollectedLinkGraph {
     pub ipra_saved_bytes: u64,
     pub applied_ipra_patches: Vec<AppliedIpraPatch>,
     pub needed_sonames: Vec<SymId>,
+    pub shared_lib_sonames: Vec<SymId>,
 }
 
 struct SymtabRegistration {
@@ -244,6 +245,7 @@ struct SymtabRegistration {
     cgu_import_sym_ids: Vec<Vec<GlobalSymId>>,
     entry_gid: ?GlobalSymId,
     needed_sonames: Vec<SymId>,
+    shared_lib_sonames: Vec<SymId>,
 }
 
 fn push_unique_sym(out: *Vec<SymId>, sym: SymId) -> !AllocErr void {
@@ -266,6 +268,7 @@ fn lookup_entry_symbol(
         }
     }
     return null while os != .darwin;
+
     -- On Darwin, accept both `_main` and `main` spellings seamlessly
     if darwin_demangle_symbol(entry_name) is bare? do {
         if strings.lookup(bare) is bs? do {
@@ -302,7 +305,12 @@ fn register_global_symbols(
         for s in 0usize..h.section_names.len() {
             let sname = strings.get(h.section_names.get(s).unwrap()).unwrap_or("");
             if config.os == .darwin {
-                verify_zero_flurry_tls_macho64(MachOArch.from_elf_arch(config.arch), is_flurry, sname, null)!;
+                verify_zero_flurry_tls_macho64(
+                    MachOArch.from_elf_arch(config.arch),
+                    is_flurry,
+                    sname,
+                    null,
+                )!;
             } else {
                 verify_zero_flurry_tls_for_arch(config.arch, is_flurry, sname, 0u32)!;
             }
@@ -369,6 +377,7 @@ fn register_global_symbols(
 
     -- Register explicit `needed_libs` and `-L`/`-l` external shared libraries via `cffi_import`.
     var needed_sonames = Vec<SymId>.new();
+    var shared_lib_sonames = Vec<SymId>.new();
     for ni in 0usize..config.needed_libs.len() {
         let soname_str = config.needed_libs[ni].*;
         continue while soname_str.is_empty();
@@ -378,19 +387,19 @@ fn register_global_symbols(
         push_unique_sym(needed_sonames.ref, sym)!;
     }
     if not config.extra_libs.is_empty() {
-        let shared_libs =
-            resolve_external_shared_libs(
-                config.extra_libs,
-                config.extra_search_dirs,
-                config.arch,
-                strings,
-            )! {
-                _ => return error HydrateErr.ExternalObjectUnsupported,
-            }
+        let shared_libs = resolve_external_shared_libs(
+            config.extra_libs,
+            config.extra_search_dirs,
+            config.arch,
+            strings,
+        )! {
+            _ => return error HydrateErr.ExternalObjectUnsupported,
+        }
         let shared_cgu = InputCguId.new(MAX_FILE_PRIO).unwrap();
         for li in 0usize..shared_libs.len() {
             let lib = shared_libs.get_ref(li).unwrap();
             push_unique_sym(needed_sonames.ref, lib.soname.*)!;
+            shared_lib_sonames.try_push(lib.soname.*)!;
             for ei in 0usize..lib.exported_symbols.len() {
                 let sym = lib.exported_symbols.get(ei).unwrap();
                 let text = strings.get(sym).unwrap_or("");
@@ -445,6 +454,7 @@ fn register_global_symbols(
         cgu_import_sym_ids: cgu_import_sym_ids,
         entry_gid: entry_gid,
         needed_sonames: needed_sonames,
+        shared_lib_sonames: shared_lib_sonames,
     }
 }
 
@@ -538,6 +548,7 @@ fn run_ipra_stage(
         if h.certified_max_frame() is bound? do {
             return error HydrateErr.CertifiedBoundExceeded while summary.actual_frame_bytes > bound;
         }
+
         -- Hand-assembled `flurry_rt` primitives leave `gpr_clobber_mask == 0` when unannotated;
         -- treat them conservatively as SysV clobbering so IPRA never elides live caller saves.
         if h.key.role.* == .rt_primitive and summary.gpr_clobber_mask == 0u32 {
@@ -581,7 +592,10 @@ pub fn collect_link_graph(
     config: LinkConfig,
 ) -> ![AllocErr, HydrateErr] CollectedLinkGraph
 where
-    outcomes strings.intern_outcomes() and read(headers, headers'reach, config'reach) and write(headers, headers'reach),
+    outcomes
+        strings.intern_outcomes()
+            and read(headers, headers'reach, config'reach)
+            and write(headers, headers'reach),
 {
     let cgu_count = headers.len();
     var reg = register_global_symbols(headers, strings, config)!;
@@ -708,6 +722,7 @@ where
         ipra_saved_bytes: ipra_saved_bytes,
         applied_ipra_patches: applied_ipra_patches,
         needed_sonames: reg.needed_sonames,
+        shared_lib_sonames: reg.shared_lib_sonames,
     }
 }
 
@@ -809,12 +824,7 @@ where
 
     if not config.extra_libs.is_empty() {
         let libs_res =
-            resolve_external_shared_libs(
-                config.extra_libs,
-                config.extra_search_dirs,
-                config.arch,
-                strings,
-            );
+            resolve_external_shared_libs(config.extra_libs, config.extra_search_dirs, config.arch, strings);
         libs_res match {
             shared_libs! => {
                 let shared_cgu = InputCguId.new(MAX_FILE_PRIO).unwrap();

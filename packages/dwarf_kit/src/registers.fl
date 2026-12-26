@@ -1,0 +1,239 @@
+use std.prelude.*;
+
+-- DWARF target architecture profile (register numbering and CFI alignment factors).
+pub enum DwarfArch {
+    x86_64,
+    aarch64,
+}
+
+derive Clone, Copy, Eq, Debug for DwarfArch;
+
+-- AArch64 DWARF register numbers (ARM IHI 0057 / DWARF for the Arm 64-bit Architecture).
+pub const AARCH64_REG_X0: u16 = 0u16;
+pub const AARCH64_REG_X28: u16 = 28u16;
+pub const AARCH64_REG_FP: u16 = 29u16;
+pub const AARCH64_REG_LR: u16 = 30u16;
+pub const AARCH64_REG_SP: u16 = 31u16;
+pub const AARCH64_REG_PC: u16 = 32u16;
+pub const AARCH64_REG_ELR_MODE: u16 = 33u16;
+pub const AARCH64_REG_RA_SIGN_STATE: u16 = 34u16;
+pub const AARCH64_REG_VG: u16 = 46u16;
+pub const AARCH64_REG_FFR: u16 = 47u16;
+pub const AARCH64_REG_P0_BASE: u16 = 48u16;
+pub const AARCH64_REG_V0_BASE: u16 = 64u16;
+pub const AARCH64_REG_Z0_BASE: u16 = 96u16;
+
+-- x86-64 DWARF register numbers (System V AMD64 ABI Figure 3.36).
+pub const X86_64_REG_RAX: u16 = 0u16;
+pub const X86_64_REG_RDX: u16 = 1u16;
+pub const X86_64_REG_RCX: u16 = 2u16;
+pub const X86_64_REG_RBX: u16 = 3u16;
+pub const X86_64_REG_RSI: u16 = 4u16;
+pub const X86_64_REG_RDI: u16 = 5u16;
+pub const X86_64_REG_RBP: u16 = 6u16;
+pub const X86_64_REG_RSP: u16 = 7u16;
+pub const X86_64_REG_R8_BASE: u16 = 8u16;
+pub const X86_64_REG_RIP: u16 = 16u16;
+pub const X86_64_REG_XMM0_BASE: u16 = 17u16;
+
+-- AArch64 general-purpose register `x0..x30` -> DWARF 0..30 (`null` if > 30).
+pub pure fn aarch64_gpr(index: u8) -> ?u16 {
+    return null while index > 30u8;
+    index.as(u16)
+}
+
+-- AArch64 stack pointer `sp` -> DWARF 31.
+pub pure fn aarch64_sp() -> u16 = AARCH64_REG_SP;
+
+-- AArch64 FP/SIMD register `v0..v31` -> DWARF 64..95 (`null` if > 31).
+pub pure fn aarch64_vec(index: u8) -> ?u16 {
+    return null while index > 31u8;
+    AARCH64_REG_V0_BASE + index.as(u16)
+}
+
+-- AArch64 SVE predicate register `p0..p15` -> DWARF 48..63 (`null` if > 15).
+pub pure fn aarch64_sve_p(index: u8) -> ?u16 {
+    return null while index > 15u8;
+    AARCH64_REG_P0_BASE + index.as(u16)
+}
+
+-- AArch64 SVE scalable vector register `z0..z31` -> DWARF 96..127 (`null` if > 31).
+pub pure fn aarch64_sve_z(index: u8) -> ?u16 {
+    return null while index > 31u8;
+    AARCH64_REG_Z0_BASE + index.as(u16)
+}
+
+-- x86-64 GPR DWARF register number (`0..15` in System V DWARF order).
+pub pure fn x86_64_gpr(index: u8) -> ?u16 {
+    return null while index > 15u8;
+    index.as(u16)
+}
+
+-- x86-64 XMM vector register (`xmm0..xmm15` -> 17..32; `xmm16..xmm31` -> 67..82).
+pub pure fn x86_64_xmm(index: u8) -> ?u16 {
+    when {
+        index <= 15u8 => X86_64_REG_XMM0_BASE + index.as(u16),
+        index <= 31u8 => 67u16 + (index - 16u8).as(u16),
+        else => null,
+    }
+}
+
+impl DwarfArch {
+    pub pure fn address_size(self) -> u8 = 8u8;
+
+    pub pure fn code_alignment_factor(self) -> u8 {
+        self match {
+            .x86_64 => 1u8,
+            .aarch64 => 4u8,
+        }
+    }
+
+    pub pure fn data_alignment_factor(self) -> i8 = -8i8;
+
+    pub pure fn frame_pointer_register(self) -> u16 {
+        self match {
+            .x86_64 => X86_64_REG_RBP,
+            .aarch64 => AARCH64_REG_FP,
+        }
+    }
+
+    pub pure fn stack_pointer_register(self) -> u16 {
+        self match {
+            .x86_64 => X86_64_REG_RSP,
+            .aarch64 => AARCH64_REG_SP,
+        }
+    }
+
+    pub pure fn return_address_register(self) -> u16 {
+        self match {
+            .x86_64 => X86_64_REG_RIP,
+            .aarch64 => AARCH64_REG_LR,
+        }
+    }
+
+    pub pure fn gpr(self, index: u8) -> ?u16 {
+        self match {
+            .x86_64 => x86_64_gpr(index),
+            .aarch64 => aarch64_gpr(index),
+        }
+    }
+
+    pub pure fn vec(self, index: u8) -> ?u16 {
+        self match {
+            .x86_64 => x86_64_xmm(index),
+            .aarch64 => aarch64_vec(index),
+        }
+    }
+
+    pub pure fn register_name(self, reg: u16) -> ?str {
+        self match {
+            .aarch64 =>
+                reg match {
+                    0u16 => "x0",
+                    1u16 => "x1",
+                    2u16 => "x2",
+                    3u16 => "x3",
+                    4u16 => "x4",
+                    5u16 => "x5",
+                    6u16 => "x6",
+                    7u16 => "x7",
+                    8u16 => "x8",
+                    9u16 => "x9",
+                    10u16 => "x10",
+                    11u16 => "x11",
+                    12u16 => "x12",
+                    13u16 => "x13",
+                    14u16 => "x14",
+                    15u16 => "x15",
+                    16u16 => "x16",
+                    17u16 => "x17",
+                    18u16 => "x18",
+                    19u16 => "x19",
+                    20u16 => "x20",
+                    21u16 => "x21",
+                    22u16 => "x22",
+                    23u16 => "x23",
+                    24u16 => "x24",
+                    25u16 => "x25",
+                    26u16 => "x26",
+                    27u16 => "x27",
+                    28u16 => "x28",
+                    29u16 => "fp",
+                    30u16 => "lr",
+                    31u16 => "sp",
+                    32u16 => "pc",
+                    34u16 => "ra_sign_state",
+                    64u16 => "v0",
+                    65u16 => "v1",
+                    66u16 => "v2",
+                    67u16 => "v3",
+                    68u16 => "v4",
+                    69u16 => "v5",
+                    70u16 => "v6",
+                    71u16 => "v7",
+                    72u16 => "v8",
+                    73u16 => "v9",
+                    74u16 => "v10",
+                    75u16 => "v11",
+                    76u16 => "v12",
+                    77u16 => "v13",
+                    78u16 => "v14",
+                    79u16 => "v15",
+                    80u16 => "v16",
+                    81u16 => "v17",
+                    82u16 => "v18",
+                    83u16 => "v19",
+                    84u16 => "v20",
+                    85u16 => "v21",
+                    86u16 => "v22",
+                    87u16 => "v23",
+                    88u16 => "v24",
+                    89u16 => "v25",
+                    90u16 => "v26",
+                    91u16 => "v27",
+                    92u16 => "v28",
+                    93u16 => "v29",
+                    94u16 => "v30",
+                    95u16 => "v31",
+                    _ => null,
+                },
+            .x86_64 =>
+                reg match {
+                    0u16 => "rax",
+                    1u16 => "rdx",
+                    2u16 => "rcx",
+                    3u16 => "rbx",
+                    4u16 => "rsi",
+                    5u16 => "rdi",
+                    6u16 => "rbp",
+                    7u16 => "rsp",
+                    8u16 => "r8",
+                    9u16 => "r9",
+                    10u16 => "r10",
+                    11u16 => "r11",
+                    12u16 => "r12",
+                    13u16 => "r13",
+                    14u16 => "r14",
+                    15u16 => "r15",
+                    16u16 => "rip",
+                    17u16 => "xmm0",
+                    18u16 => "xmm1",
+                    19u16 => "xmm2",
+                    20u16 => "xmm3",
+                    21u16 => "xmm4",
+                    22u16 => "xmm5",
+                    23u16 => "xmm6",
+                    24u16 => "xmm7",
+                    25u16 => "xmm8",
+                    26u16 => "xmm9",
+                    27u16 => "xmm10",
+                    28u16 => "xmm11",
+                    29u16 => "xmm12",
+                    30u16 => "xmm13",
+                    31u16 => "xmm14",
+                    32u16 => "xmm15",
+                    _ => null,
+                },
+        }
+    }
+}

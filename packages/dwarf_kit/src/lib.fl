@@ -1,4 +1,39 @@
-pub use info.write_abbrev;
+pub use info.{write_abbrev, write_eh_frame_cie}
+pub use registers.{
+    AARCH64_REG_ELR_MODE,
+    AARCH64_REG_FFR,
+    AARCH64_REG_FP,
+    AARCH64_REG_LR,
+    AARCH64_REG_P0_BASE,
+    AARCH64_REG_PC,
+    AARCH64_REG_RA_SIGN_STATE,
+    AARCH64_REG_SP,
+    AARCH64_REG_V0_BASE,
+    AARCH64_REG_VG,
+    AARCH64_REG_X0,
+    AARCH64_REG_X28,
+    AARCH64_REG_Z0_BASE,
+    DwarfArch,
+    X86_64_REG_R8_BASE,
+    X86_64_REG_RAX,
+    X86_64_REG_RBP,
+    X86_64_REG_RBX,
+    X86_64_REG_RCX,
+    X86_64_REG_RDI,
+    X86_64_REG_RDX,
+    X86_64_REG_RIP,
+    X86_64_REG_RSI,
+    X86_64_REG_RSP,
+    X86_64_REG_XMM0_BASE,
+    aarch64_gpr,
+    aarch64_sp,
+    aarch64_sve_p,
+    aarch64_sve_z,
+    aarch64_vec,
+    x86_64_gpr,
+    x86_64_xmm,
+}
+pub use sections.{DebugFormat, DebugSectionKind, DebugSectionName, MACHO_DWARF_SEGMENT, MACHO_MAX_SECTNAME_BYTES, MACHO_TEXT_SEGMENT}
 pub use unit.{BaseType, DebugUnit, DwarfErr, Encoding, Line, Routine}
 use lines;
 use tests;

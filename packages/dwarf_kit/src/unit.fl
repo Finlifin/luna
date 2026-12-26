@@ -1,6 +1,7 @@
 use binary_kit.{BinaryErr, Cursor}
 use builtin.fmt.ByteWriter;
-use lines.{header, sequence}
+use lines.{header, sequence, write_unit_lines_with_arch}
+use registers.DwarfArch;
 use std.prelude.*;
 
 pub enum DwarfErr {
@@ -181,5 +182,10 @@ impl DebugUnit {
             sequence(out.ref, routine)!;
         }
         finish(out.ref)!
+    }
+
+    pub fn write_lines_for_arch(self, arch: DwarfArch, output: Slice<u8>) -> ![DwarfErr, BinaryErr] usize {
+        self.validate()!;
+        write_unit_lines_with_arch(self, arch, output)
     }
 }

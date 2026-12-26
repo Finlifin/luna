@@ -51,7 +51,13 @@ use elf64_emit.{
     write_u32_le_at,
 }
 use errors.{HydrateErr, ProductErr}
-use flpack.{SlidingMmapPool, decode_flpack_index, parse_auxv_page_size, runtime_os_page_size, write_sharded_flpacks}
+use flpack.{
+    SlidingMmapPool,
+    decode_flpack_index,
+    parse_auxv_page_size,
+    runtime_os_page_size,
+    write_sharded_flpacks,
+}
 use gc_icf.{GcSecNode, ICF_MAX_ROUNDS, IcfSectionInput, run_gc_sections, run_safe_icf}
 use graph.{
     BridgeKind,
@@ -4295,9 +4301,13 @@ test flprod_v2_roundtrip_exceeds_u16_export_and_callee_limits {
     legacy_buf.set(9usize, 0u8);
     legacy_buf.set(10usize, 0u8);
     legacy_buf.set(11usize, 0u8);
-    std.panic.assert(decode_flprod_header(legacy_buf.as_slice()) matches error ProductErr.UnsupportedVersion);
+    std
+        .panic
+        .assert(decode_flprod_header(legacy_buf.as_slice()) matches error ProductErr.UnsupportedVersion);
     legacy_buf.set(8usize, 2u8);
-    std.panic.assert(decode_flprod_header(legacy_buf.as_slice()) matches error ProductErr.UnsupportedVersion);
+    std
+        .panic
+        .assert(decode_flprod_header(legacy_buf.as_slice()) matches error ProductErr.UnsupportedVersion);
 }
 
 test ipra_32bit_arm64_masks_roundtrip_and_high_reg_patch_points {
@@ -4387,8 +4397,18 @@ test ipra_32bit_arm64_masks_roundtrip_and_high_reg_patch_points {
                 [0u32, 0u32, 0u32, 0u32].as_slice(),
             ),
         );
-    std.panic.assert_eq(res.summaries.get(0usize).unwrap().gpr_clobber_mask, builtin.math.bit_or(caller.gpr_clobber_mask, gpr_hi));
-    std.panic.assert_eq(res.summaries.get(0usize).unwrap().vec_clobber_mask, builtin.math.bit_or(caller.vec_clobber_mask, vec_hi));
+    std
+        .panic
+        .assert_eq(
+            res.summaries.get(0usize).unwrap().gpr_clobber_mask,
+            builtin.math.bit_or(caller.gpr_clobber_mask, gpr_hi),
+        );
+    std
+        .panic
+        .assert_eq(
+            res.summaries.get(0usize).unwrap().vec_clobber_mask,
+            builtin.math.bit_or(caller.vec_clobber_mask, vec_hi),
+        );
     std.panic.assert_eq(res.total_frame_bytes_saved, 24u64);
     std.panic.assert_eq(res.applied_patches.len(), 2usize);
     std.panic.assert_eq(res.applied_patches.get(0usize).unwrap().offset, 0u32);
@@ -4406,6 +4426,7 @@ test sliding_mmap_pool_aligns_16k_and_64k_page_granularities {
     for si in 0usize..auxv_sizes.len() {
         let ps = auxv_sizes[si].*;
         var blob = Vec<u8>.new();
+
         -- AT_PHDR (3) = 0x1000, AT_PAGESZ (6) = ps, AT_NULL (0) = 0
         for pair in [(3u64, 4096u64), (6u64, ps), (0u64, 0u64)] {
             let (tag, val) = pair;
@@ -4453,12 +4474,20 @@ test sliding_mmap_pool_aligns_16k_and_64k_page_granularities {
         );
     let dir = std.env.temp_dir();
     let prefix = std.fmt.format("luna_pA2_page_align_{}", std.process.id());
-    let paths = unwrap_ok(write_sharded_flpacks([cgu0.as_slice(), cgu1.as_slice()].as_slice(), dir.as_str(), prefix.as_str()));
+    let paths =
+        unwrap_ok(
+            write_sharded_flpacks(
+                [cgu0.as_slice(), cgu1.as_slice()].as_slice(),
+                dir.as_str(),
+                prefix.as_str(),
+            ),
+        );
     let shard_path = paths.get_ref(0usize).unwrap().as_str();
     let shard_bytes = std.fs.read(shard_path).unwrap();
     let idx_info = unwrap_ok(decode_flpack_index(shard_bytes.as_slice()));
     let e0 = idx_info.entries.get(0usize).unwrap();
     let e1 = idx_info.entries.get(1usize).unwrap();
+
     -- e0 starts at 4096 (sub-page under both 16K and 64K); e1 starts at 12288 (sub-page under 16K and 64K).
     std.panic.assert_eq(e0.cgu_offset, 4096u64);
     std.panic.assert(e1.cgu_offset % 4096u64 == 0u64);
@@ -4469,19 +4498,40 @@ test sliding_mmap_pool_aligns_16k_and_64k_page_granularities {
         std.panic.assert_eq(pool.page_size(), ps.max(runtime_os_page_size()));
 
         let w0 = unwrap_ok(unsafe { pool.map_window(file.ref, e0.cgu_offset, e0.cgu_bytes.as(usize)) });
-        std.panic.assert_eq(pool.window_sub_page_offset(w0).unwrap(), (e0.cgu_offset % pool.page_size()).as(usize));
+        std
+            .panic
+            .assert_eq(
+                pool.window_sub_page_offset(w0).unwrap(),
+                (e0.cgu_offset % pool.page_size()).as(usize),
+            );
         std.panic.assert_eq(pool.window_logical_len(w0).unwrap(), e0.cgu_bytes.as(usize));
         let b0 = unwrap_ok(pool.ref.read_window_bytes(w0, 0usize, FLPROD_HEADER_BYTES));
         let h0 = decode_flprod_header(b0.as_slice()).unwrap();
         std.panic.assert_eq(h0.magic, FLPROD_MAGIC);
 
-        let w1 = unwrap_ok(unsafe { pool.map_window(file.ref, e1.cgu_offset, e1.cgu_bytes.as(usize)) });
-        std.panic.assert_eq(pool.window_sub_page_offset(w1).unwrap(), (e1.cgu_offset % pool.page_size()).as(usize));
+        let w1 = unwrap_ok(unsafe { pool.map_cgu_range(file.ref, e1, 0u64, e1.cgu_bytes.as(usize)) });
+        std
+            .panic
+            .assert_eq(
+                pool.window_sub_page_offset(w1).unwrap(),
+                (e1.cgu_offset % pool.page_size()).as(usize),
+            );
+        let v1 = pool.ref.window_view(w1).unwrap();
+        std.panic.assert_eq(v1.len(), e1.cgu_bytes.as(usize));
+        std.panic.assert_eq(v1.read_u64_le(0usize).unwrap(), FLPROD_MAGIC);
         let b1 = unwrap_ok(pool.ref.read_window_bytes(w1, 0usize, e1.cgu_bytes.as(usize)));
         std.panic.assert_eq(b1.len(), cgu1.len());
         for bi in 0usize..cgu1.len() {
             std.panic.assert_eq(b1.get(bi).unwrap(), cgu1.get(bi).unwrap());
         }
+
+        -- Out-of-bounds range against `entry.cgu_bytes` must be rejected before `mmap`
+        std
+            .panic
+            .assert(
+                unsafe { pool.map_cgu_range(file.ref, e1, 0u64, e1.cgu_bytes.as(usize) + 1usize) }
+                    matches error HydrateErr.CorruptProductFormat,
+            );
         pool.clear();
     }
 

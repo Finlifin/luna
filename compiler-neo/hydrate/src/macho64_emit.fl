@@ -196,10 +196,19 @@ pub const LC_LOAD_DYLINKER: u32 = 0x0000_000Eu32;
 pub const LC_SEGMENT_64: u32 = 0x0000_0019u32;
 pub const LC_UUID: u32 = 0x0000_001Bu32;
 pub const LC_CODE_SIGNATURE: u32 = 0x0000_001Du32;
+pub const LC_FUNCTION_STARTS: u32 = 0x0000_0026u32;
+pub const LC_DATA_IN_CODE: u32 = 0x0000_0029u32;
 pub const LC_SOURCE_VERSION: u32 = 0x0000_002Au32;
 pub const LC_BUILD_VERSION: u32 = 0x0000_0032u32;
 pub const LC_MAIN: u32 = 0x8000_0028u32;
 pub const LC_DYLD_CHAINED_FIXUPS: u32 = 0x8000_0034u32;
+
+-- LC_DATA_IN_CODE entry kinds (`<mach-o/loader.h>`)
+pub const DICE_KIND_DATA: u16 = 1u16;
+pub const DICE_KIND_JUMP_TABLE8: u16 = 2u16;
+pub const DICE_KIND_JUMP_TABLE16: u16 = 3u16;
+pub const DICE_KIND_JUMP_TABLE32: u16 = 4u16;
+pub const DICE_KIND_ABS_JUMP_TABLE32: u16 = 5u16;
 
 -- VM protection & segment flags
 pub const VM_PROT_NONE: u32 = 0u32;
@@ -230,12 +239,22 @@ pub const MACHO_PAGEZERO_SIZE: u64 = 0x0000_0001_0000_0000u64; -- 4 GiB
 pub const MACHO_DEFAULT_BASE_VADDR: u64 = 0x0000_0001_0000_0000u64;
 pub const MACHO_ARM64_STUB_BYTES: u64 = 12u64;
 pub const MACHO_X86_64_STUB_BYTES: u64 = 6u64;
+pub const MACHO_ARM64_BRANCH26_MIN: i64 = -134_217_728i64;
+pub const MACHO_ARM64_BRANCH26_MAX: i64 = 134_217_724i64;
+pub const MACHO_ARM64_ISLAND_BYTES: u64 = 16u64;
 
 -- nlist_64 flags
 pub const N_UNDF: u8 = 0x00u8;
 pub const N_SECT: u8 = 0x0Eu8;
 pub const N_EXT: u8 = 0x01u8;
 pub const NO_SECT: u8 = 0u8;
+pub const N_WEAK_REF: u16 = 0x0040u16;
+pub const N_WEAK_DEF: u16 = 0x0080u16;
+
+-- Special Mach-O two-level/flat bind library ordinals (encoded in low byte of `lib_ordinal`)
+pub const BIND_SPECIAL_DYLIB_SELF: u8 = 0u8;
+pub const BIND_SPECIAL_DYLIB_MAIN_EXECUTABLE: u8 = 0xFFu8;
+pub const BIND_SPECIAL_DYLIB_FLAT_LOOKUP: u8 = 0xFEu8;
 
 -- LC_DYLD_CHAINED_FIXUPS constants
 pub const DYLD_CHAINED_IMPORT: u32 = 1u32;
@@ -791,6 +810,161 @@ pub fn build_macho64_x86_64_stub_bytes(
     [0xFFu8, 0x25u8, db[0].*, db[1].*, db[2].*, db[3].*]
 }
 
+-- ── ARM64 Mach-O Range-Extension Branch Island Thunks (> ±128 MiB) ───────────
+pub struct MachOArm64IslandEntry {
+    pub target_vaddr: u64,
+    pub island_vaddr: u64,
+    pub island_file_off: u64,
+}
+
+derive Clone, Copy, Eq, Debug for MachOArm64IslandEntry;
+
+pub pure fn macho64_arm64_branch26_in_range(place_vaddr: u64, target_vaddr: u64) -> bool {
+    let delta = target_vaddr.as(i64) -% place_vaddr.as(i64);
+    builtin.math.bit_and(delta'bitvec.as(u64), 3u64) == 0u64
+        and delta >= MACHO_ARM64_BRANCH26_MIN
+        and delta <= MACHO_ARM64_BRANCH26_MAX
+}
+
+{-
+    16-byte position-independent ARM64 Mach-O branch island thunk (reaches ±4 GiB from
+    `__TEXT` without requiring runtime fixups inside RX pages):
+      adrp x16, target@PAGE
+      add  x16, x16, target@PAGEOFF
+      br   x16
+      nop
+-}
+pub fn build_macho64_arm64_branch_island(
+    island_vaddr: u64,
+    target_vaddr: u64,
+) -> !MachOErr Array<u8, 16usize> {
+    var out = Array<u8, 16usize>.from_repeat(0u8);
+    let s = out.as_slice();
+    macho_write_u32_le(s, 0usize, 0x9000_0010u32)!;  -- adrp x16, #0
+    macho_write_u32_le(s, 4usize, 0x9100_0210u32)!;  -- add  x16, x16, #0
+    macho_write_u32_le(s, 8usize, 0xD61F_0200u32)!;  -- br   x16
+    macho_write_u32_le(s, 12usize, 0xD503_201Fu32)!; -- nop
+    apply_macho64_arm64_reloc(s, 0usize, ARM64_RELOC_PAGE21, target_vaddr, 0i64, island_vaddr, 0u64, 0u64)!;
+    apply_macho64_arm64_reloc(
+        s,
+        4usize,
+        ARM64_RELOC_PAGEOFF12,
+        target_vaddr,
+        0i64,
+        island_vaddr + 4u64,
+        0u64,
+        0u64,
+    )!;
+    out
+}
+
+-- ── `LC_FUNCTION_STARTS` & `LC_DATA_IN_CODE` Builders ────────────────────────
+pub struct DataInCodeEntry {
+    pub offset: u32,
+    pub length: u16,
+    pub kind: u16,
+}
+
+derive Clone, Copy, Eq, Debug for DataInCodeEntry;
+
+fn push_macho_uleb128(out: *Vec<u8>, value: u64) -> !AllocErr void
+where
+    outcomes modify(out) and kill(out.buffer()) and heap_effect(),
+{
+    var v = value;
+    while true {
+        let low = builtin.math.bit_and(v, 0x7Fu64).as(u8);
+        v = builtin.math.wrapping_shr(v, 7u32);
+        if v != 0u64 {
+            out.try_push(builtin.math.bit_or(low, 0x80u8))!;
+        } else {
+            out.try_push(low)!;
+            break;
+        }
+    }
+}
+
+{-
+    Build an Apple `LC_FUNCTION_STARTS` ULEB128 delta-encoded table from sorted,
+    deduplicated function start virtual addresses relative to `text_seg_vaddr`.
+    Terminated by a zero byte and padded to an 8-byte boundary.
+-}
+pub fn build_macho64_function_starts(text_seg_vaddr: u64, func_vaddrs: Slice<u64>) -> !AllocErr Vec<u8> {
+    var sorted = Vec<u64>.try_with_capacity(func_vaddrs.len())!;
+    for i in 0usize..func_vaddrs.len() {
+        let va = func_vaddrs[i].*;
+        if va > text_seg_vaddr {
+            sorted.try_push(va)!;
+        }
+    }
+    var out = Vec<u8>.new();
+    return out while sorted.is_empty();
+
+    sorted.as_slice().sort_unstable();
+    var prev = text_seg_vaddr;
+    for i in 0usize..sorted.len() {
+        let va = sorted.get(i).unwrap();
+        continue while va == prev;
+        push_macho_uleb128(out.ref, va - prev)!;
+        prev = va;
+    }
+    out.try_push(0u8)!;
+    while (out.len() % 8usize) != 0usize {
+        out.try_push(0u8)!;
+    }
+    out
+}
+
+{-
+    Decode a `LC_FUNCTION_STARTS` ULEB128 delta stream back into absolute virtual addresses.
+-}
+pub fn decode_macho64_function_starts(text_seg_vaddr: u64, bytes: Slice<u8>) -> !AllocErr Vec<u64> {
+    var out = Vec<u64>.new();
+    var pos: usize = 0usize;
+    var cur = text_seg_vaddr;
+    while pos < bytes.len() {
+        var delta: u64 = 0u64;
+        var shift: u32 = 0u32;
+        var done = false;
+        while pos < bytes.len() {
+            let b = bytes[pos].*;
+            pos += 1usize;
+            if shift < 64u32 {
+                delta =
+                    builtin
+                        .math
+                        .bit_or(
+                            delta,
+                            builtin.math.wrapping_shl(builtin.math.bit_and(b, 0x7Fu8).as(u64), shift),
+                        );
+            }
+            if builtin.math.bit_and(b, 0x80u8) == 0u8 {
+                done = true;
+                break;
+            }
+            shift += 7u32;
+        }
+        break while not done or delta == 0u64;
+        cur += delta;
+        out.try_push(cur)!;
+    }
+    out
+}
+
+{-
+    Serialize `LC_DATA_IN_CODE` 8-byte `data_in_code_entry` records (`offset: u32, length: u16, kind: u16`).
+-}
+pub fn build_macho64_data_in_code(entries: Slice<DataInCodeEntry>) -> !AllocErr Vec<u8> {
+    var out = Vec<u8>.try_with_capacity(entries.len() * 8usize)!;
+    for i in 0usize..entries.len() {
+        let e = entries[i].*;
+        push_u32_le(out.ref, e.offset)!;
+        push_u16_le(out.ref, e.length)!;
+        push_u16_le(out.ref, e.kind)!;
+    }
+    out
+}
+
 -- ── Ad-Hoc SHA-256 Code Signature (`LC_CODE_SIGNATURE`, Big-Endian!) ─────────
 
 {-
@@ -995,11 +1169,27 @@ pub pure fn encode_chained_ptr_64_bind(ordinal: u32, next_stride_4b: u16) -> u64
 }
 
 {-
+    Encode an 8-byte `dyld_chained_ptr_64_rebase` (`DYLD_CHAINED_PTR_64_OFFSET`) slot inside
+    `__DATA_CONST,__got` for PIE-rebased local pointers:
+      bit 63:      bind = 0
+      bits 51..63: next_stride_4b (stride in 4B units to next fixup in same page, 0 if last)
+      bits 36..51: reserved/high8 = 0
+      bits 0..36:  target (offset from `__TEXT` image base `text_seg_vaddr`)
+-}
+pub pure fn encode_chained_ptr_64_rebase(target_offset_from_base: u64, next_stride_4b: u16) -> u64 {
+    let next_bits =
+        builtin.math.wrapping_shl(builtin.math.bit_and(next_stride_4b.as(u64), 0xFFFu64), 51u32);
+    let target_bits = builtin.math.bit_and(target_offset_from_base, 0x000F_FFFF_FFFFu64);
+    builtin.math.bit_or(next_bits, target_bits)
+}
+
+{-
     Build the `LC_DYLD_CHAINED_FIXUPS` payload for `__LINKEDIT`.
     - `total_seg_count`: number of `LC_SEGMENT_64` load commands (including `__PAGEZERO` & `__LINKEDIT`).
-    - `data_const_seg_idx`: index of `__DATA_CONST` segment (or `null` when no GOT binds exist).
+    - `data_const_seg_idx`: index of `__DATA_CONST` segment (or `null` when no GOT fixups exist).
     - `data_const_seg_offset`: `data_const.vmaddr - text.vmaddr`.
     - `data_const_vmsize`: `__DATA_CONST` vmsize (page-aligned).
+    - `rebase_offsets`: optional segment-relative offsets of local PIE rebase slots in `__DATA_CONST`.
 -}
 pub fn build_dyld_chained_fixups(
     arch: MachOArch,
@@ -1008,6 +1198,7 @@ pub fn build_dyld_chained_fixups(
     data_const_seg_offset: u64,
     data_const_vmsize: u64,
     imports: Slice<*MachOImportEntry>,
+    .rebase_offsets: Slice<u64> = Slice<u64>.empty(),
 ) -> !AllocErr Vec<u8> {
     var out = Vec<u8>.new();
     let page_size = arch.page_size();
@@ -1031,7 +1222,7 @@ pub fn build_dyld_chained_fixups(
     }
 
     if data_const_seg_idx is dc_idx? do {
-        if not imports.is_empty() and dc_idx < total_seg_count {
+        if (not imports.is_empty() or not rebase_offsets.is_empty()) and dc_idx < total_seg_count {
             -- Align `dyld_chained_starts_in_segment` to 4 bytes
             while (starts.len() % 4usize) != 0usize {
                 starts.try_push(0u8)!;
@@ -1051,8 +1242,22 @@ pub fn build_dyld_chained_fixups(
                 let off_in_seg = imports[i].*.got_slot_offset_in_seg.*;
                 let p_idx = (off_in_seg / page_size).as(usize);
                 let in_page = (off_in_seg % page_size).as(u16);
-                if p_idx < page_count and page_starts.get(p_idx).unwrap() == DYLD_CHAINED_PTR_START_NONE {
-                    page_starts.set(p_idx, in_page);
+                if p_idx < page_count {
+                    let cur = page_starts.get(p_idx).unwrap();
+                    if cur == DYLD_CHAINED_PTR_START_NONE or in_page < cur {
+                        page_starts.set(p_idx, in_page);
+                    }
+                }
+            }
+            for i in 0usize..rebase_offsets.len() {
+                let off_in_seg = rebase_offsets[i].*;
+                let p_idx = (off_in_seg / page_size).as(usize);
+                let in_page = (off_in_seg % page_size).as(u16);
+                if p_idx < page_count {
+                    let cur = page_starts.get(p_idx).unwrap();
+                    if cur == DYLD_CHAINED_PTR_START_NONE or in_page < cur {
+                        page_starts.set(p_idx, in_page);
+                    }
                 }
             }
 
@@ -1136,6 +1341,11 @@ pub struct MachO64ImageLayout {
     pub text_file_off: u64,
     pub text_size: u64,
     pub text_sect_idx: u8,
+    pub has_text_cold: bool,
+    pub text_cold_vaddr: u64,
+    pub text_cold_file_off: u64,
+    pub text_cold_size: u64,
+    pub text_cold_sect_idx: u8,
     pub has_stubs: bool,
     pub stubs_vaddr: u64,
     pub stubs_file_off: u64,
@@ -1151,6 +1361,11 @@ pub struct MachO64ImageLayout {
     pub const_file_off: u64,
     pub const_size: u64,
     pub const_sect_idx: u8,
+    pub has_eh_frame: bool,
+    pub eh_frame_vaddr: u64,
+    pub eh_frame_file_off: u64,
+    pub eh_frame_size: u64,
+    pub eh_frame_sect_idx: u8,
 
     -- __DATA_CONST segment (`__got`, optional)
     pub has_data_const: bool,
@@ -1186,6 +1401,12 @@ pub struct MachO64ImageLayout {
     pub linkedit_vmsize: u64,
     pub fixups_file_off: u64,
     pub fixups_size: u64,
+    pub has_function_starts: bool,
+    pub function_starts_file_off: u64,
+    pub function_starts_size: u64,
+    pub has_data_in_code: bool,
+    pub data_in_code_file_off: u64,
+    pub data_in_code_size: u64,
     pub symtab_file_off: u64,
     pub symtab_count: u32,
     pub indirectsym_file_off: u64,
@@ -1232,13 +1453,21 @@ pub fn compute_macho64_layout(
     entry_offset_in_text: u64,
     dylib_paths: Slice<str>,
     codesig_ident: str,
+    .text_cold_size: u64 = 0u64,
+    .eh_frame_size: u64 = 0u64,
+    .function_starts_size: u64 = 0u64,
+    .data_in_code_size: u64 = 0u64,
 ) -> MachO64ImageLayout {
     let page_size = arch.page_size();
     let base_vaddr = MACHO_DEFAULT_BASE_VADDR;
 
+    let has_text_cold = text_cold_size > 0u64;
     let has_stubs = stubs_size > 0u64;
     let has_cstring = cstring_size > 0u64;
     let has_const = const_size > 0u64;
+    let has_eh_frame = eh_frame_size > 0u64;
+    let has_function_starts = function_starts_size > 0u64;
+    let has_data_in_code = data_in_code_size > 0u64;
     let has_data_const = got_size > 0u64;
     let has_data_sect = data_size > 0u64;
     let has_bss_sect = bss_size > 0u64;
@@ -1250,6 +1479,12 @@ pub fn compute_macho64_layout(
     next_sect += 1u8;
     var text_nsects: u64 = 1u64;
 
+    var text_cold_sect_idx: u8 = 0u8;
+    if has_text_cold {
+        text_cold_sect_idx = next_sect;
+        next_sect += 1u8;
+        text_nsects += 1u64;
+    }
     var stubs_sect_idx: u8 = 0u8;
     if has_stubs {
         stubs_sect_idx = next_sect;
@@ -1265,6 +1500,12 @@ pub fn compute_macho64_layout(
     var const_sect_idx: u8 = 0u8;
     if has_const {
         const_sect_idx = next_sect;
+        next_sect += 1u8;
+        text_nsects += 1u64;
+    }
+    var eh_frame_sect_idx: u8 = 0u8;
+    if has_eh_frame {
+        eh_frame_sect_idx = next_sect;
         next_sect += 1u8;
         text_nsects += 1u64;
     }
@@ -1307,11 +1548,21 @@ pub fn compute_macho64_layout(
     cmds_bytes += SEGMENT_COMMAND_64_SIZE; -- __LINKEDIT
 
     -- Non-segment load commands:
-    -- LC_DYLD_CHAINED_FIXUPS (16), LC_SYMTAB (24), LC_DYSYMTAB (80),
-    -- LC_LOAD_DYLINKER (32), LC_UUID (24), LC_BUILD_VERSION (24),
-    -- LC_SOURCE_VERSION (16), LC_MAIN (24), LC_LOAD_DYLIB[], LC_CODE_SIGNATURE (16)
+    -- LC_DYLD_CHAINED_FIXUPS (16), [LC_FUNCTION_STARTS (16)], [LC_DATA_IN_CODE (16)],
+    -- LC_SYMTAB (24), LC_DYSYMTAB (80), LC_LOAD_DYLINKER (32), LC_UUID (24),
+    -- LC_BUILD_VERSION (24), LC_SOURCE_VERSION (16), LC_MAIN (24),
+    -- LC_LOAD_DYLIB[], LC_CODE_SIGNATURE (16)
     let dylinker_cmd_sz = load_dylinker_cmd_size(DARWIN_DYLINKER_PATH).as(u64);
+    var extra_linkedit_cmds: usize = 0usize;
     cmds_bytes += 16u64; -- LC_DYLD_CHAINED_FIXUPS
+    if has_function_starts {
+        cmds_bytes += 16u64; -- LC_FUNCTION_STARTS
+        extra_linkedit_cmds += 1usize;
+    }
+    if has_data_in_code {
+        cmds_bytes += 16u64; -- LC_DATA_IN_CODE
+        extra_linkedit_cmds += 1usize;
+    }
     cmds_bytes += 24u64; -- LC_SYMTAB
     cmds_bytes += 80u64; -- LC_DYSYMTAB
     cmds_bytes += dylinker_cmd_sz; -- LC_LOAD_DYLINKER
@@ -1330,16 +1581,28 @@ pub fn compute_macho64_layout(
     }
     cmds_bytes += 16u64; -- LC_CODE_SIGNATURE
 
-    let ncmds: u32 = (total_seg_count + 9usize + dylib_count).as(u32);
+    let ncmds: u32 = (total_seg_count + 9usize + extra_linkedit_cmds + dylib_count).as(u32);
     let headers_end = MACH_HEADER_64_SIZE + cmds_bytes;
 
-    -- Place `__TEXT` sections right after headers (16B aligned for `__text`)
+    -- Place `__TEXT` sections right after headers:
+    --   `__text` (hot+normal, contiguous) -> `__text_cold` (64B/page isolated) ->
+    --   `__stubs` -> `__cstring` -> `__const` -> `__eh_frame`
     let text_file_off = align_up(headers_end, 16u64);
     let text_vaddr = base_vaddr + text_file_off;
     let eff_text_size = text_size.max(4u64);
     let entry_vaddr = text_vaddr + entry_offset_in_text;
     let entry_off_in_text_seg = text_file_off + entry_offset_in_text;
     var text_cur = text_file_off + eff_text_size;
+
+    var text_cold_file_off: u64 = 0u64;
+    var text_cold_vaddr: u64 = 0u64;
+    if has_text_cold {
+        let cold_align = if eff_text_size >= page_size { page_size } else { 64u64 }
+        text_cur = align_up(text_cur, cold_align);
+        text_cold_file_off = text_cur;
+        text_cold_vaddr = base_vaddr + text_cur;
+        text_cur += text_cold_size;
+    }
 
     var stubs_file_off: u64 = 0u64;
     var stubs_vaddr: u64 = 0u64;
@@ -1366,6 +1629,15 @@ pub fn compute_macho64_layout(
         const_file_off = text_cur;
         const_vaddr = base_vaddr + text_cur;
         text_cur += const_size;
+    }
+
+    var eh_frame_file_off: u64 = 0u64;
+    var eh_frame_vaddr: u64 = 0u64;
+    if has_eh_frame {
+        text_cur = align_up(text_cur, 8u64);
+        eh_frame_file_off = text_cur;
+        eh_frame_vaddr = base_vaddr + text_cur;
+        text_cur += eh_frame_size;
     }
 
     let text_seg_filesize = align_up(text_cur, page_size);
@@ -1423,6 +1695,18 @@ pub fn compute_macho64_layout(
     let fixups_file_off = le_cur;
     le_cur = align_up(le_cur + fixups_size, 8u64);
 
+    var function_starts_file_off: u64 = 0u64;
+    if has_function_starts {
+        function_starts_file_off = le_cur;
+        le_cur = align_up(le_cur + function_starts_size, 8u64);
+    }
+
+    var data_in_code_file_off: u64 = 0u64;
+    if has_data_in_code {
+        data_in_code_file_off = le_cur;
+        le_cur = align_up(le_cur + data_in_code_size, 8u64);
+    }
+
     let symtab_file_off = le_cur;
     le_cur += symtab_count.as(u64) * NLIST_64_SIZE;
 
@@ -1454,6 +1738,11 @@ pub fn compute_macho64_layout(
         text_file_off: text_file_off,
         text_size: eff_text_size,
         text_sect_idx: text_sect_idx,
+        has_text_cold: has_text_cold,
+        text_cold_vaddr: text_cold_vaddr,
+        text_cold_file_off: text_cold_file_off,
+        text_cold_size: text_cold_size,
+        text_cold_sect_idx: text_cold_sect_idx,
         has_stubs: has_stubs,
         stubs_vaddr: stubs_vaddr,
         stubs_file_off: stubs_file_off,
@@ -1469,6 +1758,11 @@ pub fn compute_macho64_layout(
         const_file_off: const_file_off,
         const_size: const_size,
         const_sect_idx: const_sect_idx,
+        has_eh_frame: has_eh_frame,
+        eh_frame_vaddr: eh_frame_vaddr,
+        eh_frame_file_off: eh_frame_file_off,
+        eh_frame_size: eh_frame_size,
+        eh_frame_sect_idx: eh_frame_sect_idx,
         has_data_const: has_data_const,
         data_const_seg_idx: data_const_seg_idx,
         data_const_vaddr: data_const_vaddr,
@@ -1498,6 +1792,12 @@ pub fn compute_macho64_layout(
         linkedit_vmsize: linkedit_vmsize,
         fixups_file_off: fixups_file_off,
         fixups_size: fixups_size,
+        has_function_starts: has_function_starts,
+        function_starts_file_off: function_starts_file_off,
+        function_starts_size: function_starts_size,
+        has_data_in_code: has_data_in_code,
+        data_in_code_file_off: data_in_code_file_off,
+        data_in_code_size: data_in_code_size,
         symtab_file_off: symtab_file_off,
         symtab_count: symtab_count,
         indirectsym_file_off: indirectsym_file_off,
@@ -1599,6 +1899,8 @@ pub fn write_macho64_skeleton(
     dylib_paths: Slice<str>,
     stubs_indirect_idx: u32,
     got_indirect_idx: u32,
+    .function_starts_bytes: Slice<u8> = Slice<u8>.empty(),
+    .data_in_code_bytes: Slice<u8> = Slice<u8>.empty(),
 ) -> !MachOErr void {
     return error MachOErr.LayoutOverflow while image.len() < layout.total_file_bytes.as(usize);
 
@@ -1630,8 +1932,11 @@ pub fn write_macho64_skeleton(
             0u32,
         )!;
 
-    -- 3. `__TEXT` segment + sections (`__text`, optional `__stubs`, `__cstring`, `__const`)
+    -- 3. `__TEXT` segment + sections (`__text`, optional `__text_cold`, `__stubs`, `__cstring`, `__const`, `__eh_frame`)
     var text_nsects: u32 = 1u32;
+    if layout.has_text_cold {
+        text_nsects += 1u32;
+    }
     if layout.has_stubs {
         text_nsects += 1u32;
     }
@@ -1639,6 +1944,9 @@ pub fn write_macho64_skeleton(
         text_nsects += 1u32;
     }
     if layout.has_const {
+        text_nsects += 1u32;
+    }
+    if layout.has_eh_frame {
         text_nsects += 1u32;
     }
     let rx_prot = builtin.math.bit_or(VM_PROT_READ, VM_PROT_EXECUTE);
@@ -1673,6 +1981,24 @@ pub fn write_macho64_skeleton(
             0u32,
             0u32,
         )!;
+    if layout.has_text_cold {
+        cur =
+            write_section_64(
+                image,
+                cur,
+                "__text_cold",
+                "__TEXT",
+                layout.text_cold_vaddr,
+                layout.text_cold_size,
+                layout.text_cold_file_off.as(u32),
+                6u32,
+                0u32,
+                0u32,
+                code_flags,
+                0u32,
+                0u32,
+            )!;
+    }
     if layout.has_stubs {
         let stub_flags = builtin.math.bit_or(S_SYMBOL_STUBS, code_flags);
         cur =
@@ -1721,6 +2047,24 @@ pub fn write_macho64_skeleton(
                 layout.const_size,
                 layout.const_file_off.as(u32),
                 4u32,
+                0u32,
+                0u32,
+                S_REGULAR,
+                0u32,
+                0u32,
+            )!;
+    }
+    if layout.has_eh_frame {
+        cur =
+            write_section_64(
+                image,
+                cur,
+                "__eh_frame",
+                "__TEXT",
+                layout.eh_frame_vaddr,
+                layout.eh_frame_size,
+                layout.eh_frame_file_off.as(u32),
+                3u32,
                 0u32,
                 0u32,
                 S_REGULAR,
@@ -1841,12 +2185,28 @@ pub fn write_macho64_skeleton(
             0u32,
         )!;
 
-    -- 7. `LC_DYLD_CHAINED_FIXUPS` (16B)
+    -- 7. `LC_DYLD_CHAINED_FIXUPS` (16B) + optional `LC_FUNCTION_STARTS` (16B) & `LC_DATA_IN_CODE` (16B)
     macho_write_u32_le(image, cur, LC_DYLD_CHAINED_FIXUPS)!;
     macho_write_u32_le(image, cur + 4usize, 16u32)!;
     macho_write_u32_le(image, cur + 8usize, layout.fixups_file_off.as(u32))!;
     macho_write_u32_le(image, cur + 12usize, layout.fixups_size.as(u32))!;
     cur += 16usize;
+
+    if layout.has_function_starts {
+        macho_write_u32_le(image, cur, LC_FUNCTION_STARTS)!;
+        macho_write_u32_le(image, cur + 4usize, 16u32)!;
+        macho_write_u32_le(image, cur + 8usize, layout.function_starts_file_off.as(u32))!;
+        macho_write_u32_le(image, cur + 12usize, layout.function_starts_size.as(u32))!;
+        cur += 16usize;
+    }
+
+    if layout.has_data_in_code {
+        macho_write_u32_le(image, cur, LC_DATA_IN_CODE)!;
+        macho_write_u32_le(image, cur + 4usize, 16u32)!;
+        macho_write_u32_le(image, cur + 8usize, layout.data_in_code_file_off.as(u32))!;
+        macho_write_u32_le(image, cur + 12usize, layout.data_in_code_size.as(u32))!;
+        cur += 16usize;
+    }
 
     -- 8. `LC_SYMTAB` (24B)
     macho_write_u32_le(image, cur, LC_SYMTAB)!;
@@ -1928,8 +2288,14 @@ pub fn write_macho64_skeleton(
     return error MachOErr.InvalidLoadCommand while (cur - MACH_HEADER_64_SIZE.as(usize))
         != layout.sizeofcmds.as(usize);
 
-    -- 17. Populate `__LINKEDIT` tables (`fixups`, `symtab`, `indirectsyms`, `strtab`)
+    -- 17. Populate `__LINKEDIT` tables (`fixups`, `function_starts`, `data_in_code`, `symtab`, `indirectsyms`, `strtab`)
     macho_copy_bytes_at(image, layout.fixups_file_off.as(usize), fixups_bytes)!;
+    if layout.has_function_starts and not function_starts_bytes.is_empty() {
+        macho_copy_bytes_at(image, layout.function_starts_file_off.as(usize), function_starts_bytes)!;
+    }
+    if layout.has_data_in_code and not data_in_code_bytes.is_empty() {
+        macho_copy_bytes_at(image, layout.data_in_code_file_off.as(usize), data_in_code_bytes)!;
+    }
 
     var sym_pos = layout.symtab_file_off.as(usize);
     for i in 0usize..syms.len() {

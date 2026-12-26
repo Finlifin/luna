@@ -1,25 +1,89 @@
-use triple.{Architecture, TargetErr}
+use triple.{Architecture, OperatingSystem, TargetErr}
 
 pub use binary_kit.Endian;
 
 pub struct DataLayout {
+    arch: Architecture,
+    os: OperatingSystem,
     byte_order: Endian,
     pointer_size: usize,
     pointer_align: usize,
+    stack_align: usize,
+    min_page_size: usize,
+    max_page_size: usize,
+    insn_align: usize,
 }
 
 derive Clone, Copy, Eq, Debug for DataLayout;
 
 impl DataLayout {
     pub fn for_arch(arch: Architecture) -> Self {
+        let default_os = arch match {
+            .wasm32 or .wasm64 => OperatingSystem.wasi,
+            _ => OperatingSystem.linux,
+        }
+        Self.for_target(arch, default_os)
+    }
+
+    pub fn for_target(arch: Architecture, os: OperatingSystem) -> Self {
         let size = if arch matches .x86 or .wasm32 { 4usize } else { 8usize }
         let order = if arch matches .powerpc64 { Endian.big } else { Endian.little }
-        DataLayout { byte_order: order, pointer_size: size, pointer_align: size }
+        let stack_align = arch match {
+            .x86 => if os matches .macos or .linux { 16usize } else { 4usize },
+            _ => 16usize,
+        }
+        let (min_page, max_page) = (arch, os) match {
+            (.aarch64, .macos) => (16384usize, 16384usize),
+            (.aarch64, .linux) => (4096usize, 65536usize),
+            (.wasm32, _) or (.wasm64, _) => (65536usize, 65536usize),
+            (.powerpc64, _) or (.powerpc64le, _) => (4096usize, 65536usize),
+            _ => (4096usize, 4096usize),
+        }
+        let insn_align = arch match {
+            .aarch64 or .powerpc64 or .powerpc64le => 4usize,
+            .riscv64 => 2usize,
+            _ => 1usize,
+        }
+        DataLayout {
+            arch: arch,
+            os: os,
+            byte_order: order,
+            pointer_size: size,
+            pointer_align: size,
+            stack_align: stack_align,
+            min_page_size: min_page,
+            max_page_size: max_page,
+            insn_align: insn_align,
+        }
     }
 
     pub fn endian(self) -> Endian = self.byte_order;
     pub fn pointer_bytes(self) -> usize = self.pointer_size;
     pub fn pointer_alignment(self) -> usize = self.pointer_align;
+    pub fn stack_alignment(self) -> usize = self.stack_align;
+    pub fn min_page_bytes(self) -> usize = self.min_page_size;
+    pub fn max_page_bytes(self) -> usize = self.max_page_size;
+    pub fn instruction_alignment(self) -> usize = self.insn_align;
+    pub pure fn symbol_prefix(self) -> str = if self.os matches .macos { "_" } else { "" }
+
+    pub pure fn llvm_data_layout(self) -> str {
+        (self.arch, self.os) match {
+            (.aarch64, .macos) => "e-m:o-i64:64-i128:128-n32:64-S128-Fn32",
+            (.aarch64, .windows) => "e-m:w-p:64:64-i32:32-i64:64-i128:128-n32:64-S128-Fn32",
+            (.aarch64, _) => "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128-Fn32",
+            (.x86_64, .macos) => "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
+            (.x86_64, .windows) => "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
+            (.x86_64, _) => "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
+            (.x86, .macos) => "e-m:o-p:32:32-p270:32:32-p271:32:32-p272:64:64-f64:32:64-f80:128-n8:16:32-S128",
+            (.x86, .windows) => "e-m:x-p:32:32-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:32-n8:16:32-a:0:32-S32",
+            (.x86, _) => "e-m:e-p:32:32-p270:32:32-p271:32:32-p272:64:64-f64:32:64-f80:32-n8:16:32-S128",
+            (.riscv64, _) => "e-m:e-p:64:64-i64:64-i128:128-n32:64-S128",
+            (.powerpc64, _) => "E-m:e-Fi64-i64:64-i128:128-n32:64-S128",
+            (.powerpc64le, _) => "e-m:e-Fn32-i64:64-i128:128-n32:64-S128",
+            (.wasm32, _) => "e-m:e-p:32:32-p10:8:8-p20:8:8-i64:64-n32:64-S128-ni:1:10:20",
+            (.wasm64, _) => "e-m:e-p:64:64-p10:8:8-p20:8:8-i64:64-n32:64-S128-ni:1:10:20",
+        }
+    }
 
     pub fn align_to(offset: usize, alignment: usize) -> !TargetErr usize {
         return error TargetErr.Alignment while alignment == 0usize or not alignment.is_power_of_two();

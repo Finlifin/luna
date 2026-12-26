@@ -1,5 +1,23 @@
 use binary_kit.{BinaryErr, Cursor}
-use info.write_abbrev;
+use info.{write_abbrev, write_eh_frame_cie}
+use registers.{
+    AARCH64_REG_FP,
+    AARCH64_REG_LR,
+    AARCH64_REG_RA_SIGN_STATE,
+    AARCH64_REG_SP,
+    DwarfArch,
+    X86_64_REG_RBP,
+    X86_64_REG_RIP,
+    X86_64_REG_RSP,
+    aarch64_gpr,
+    aarch64_sp,
+    aarch64_sve_p,
+    aarch64_sve_z,
+    aarch64_vec,
+    x86_64_gpr,
+    x86_64_xmm,
+}
+use sections.{DebugFormat, DebugSectionKind, MACHO_DWARF_SEGMENT, MACHO_TEXT_SEGMENT}
 use std.prelude.*;
 use unit.{BaseType, DebugUnit, DwarfErr, Line, Routine}
 
@@ -55,4 +73,167 @@ test malformed_debug_input {
     let functions = [Routine { name: "bad", start: 3u64, end: 8u64, result: ty, rows: rows.as_slice() }];
     let unit = DebugUnit { source: "bad.fl", routines: functions.as_slice() }
     expect(unit.write_info(Slice<u8>.empty()) matches error DwarfErr.InvalidLine);
+}
+
+test aarch64_and_x86_64_dwarf_registers {
+    -- AArch64: x0..x30 = 0..30, sp = 31, v0..v31 = 64..95
+    for i in 0u8..=30u8 {
+        expect(aarch64_gpr(i) matches r? if r == i.as(u16));
+        expect(DwarfArch.aarch64.gpr(i) matches r? if r == i.as(u16));
+    }
+    expect(aarch64_gpr(31u8) matches null);
+    expect(aarch64_sp() == 31u16);
+    expect(AARCH64_REG_FP == 29u16);
+    expect(AARCH64_REG_LR == 30u16);
+    expect(AARCH64_REG_SP == 31u16);
+    expect(AARCH64_REG_RA_SIGN_STATE == 34u16);
+
+    for i in 0u8..=31u8 {
+        expect(aarch64_vec(i) matches r? if r == 64u16 + i.as(u16));
+        expect(DwarfArch.aarch64.vec(i) matches r? if r == 64u16 + i.as(u16));
+    }
+    expect(aarch64_vec(32u8) matches null);
+    expect(aarch64_sve_p(0u8) matches 48u16?);
+    expect(aarch64_sve_p(15u8) matches 63u16?);
+    expect(aarch64_sve_p(16u8) matches null);
+    expect(aarch64_sve_z(0u8) matches 96u16?);
+    expect(aarch64_sve_z(31u8) matches 127u16?);
+    expect(aarch64_sve_z(32u8) matches null);
+
+    expect(DwarfArch.aarch64.frame_pointer_register() == 29u16);
+    expect(DwarfArch.aarch64.return_address_register() == 30u16);
+    expect(DwarfArch.aarch64.stack_pointer_register() == 31u16);
+    expect(DwarfArch.aarch64.code_alignment_factor() == 4u8);
+    expect(DwarfArch.aarch64.data_alignment_factor() == -8i8);
+    expect(DwarfArch.aarch64.register_name(0u16) matches "x0"?);
+    expect(DwarfArch.aarch64.register_name(29u16) matches "fp"?);
+    expect(DwarfArch.aarch64.register_name(30u16) matches "lr"?);
+    expect(DwarfArch.aarch64.register_name(31u16) matches "sp"?);
+    expect(DwarfArch.aarch64.register_name(64u16) matches "v0"?);
+    expect(DwarfArch.aarch64.register_name(95u16) matches "v31"?);
+    expect(DwarfArch.aarch64.register_name(96u16) matches null);
+
+    -- x86-64 System V AMD64 DWARF registers
+    expect(X86_64_REG_RBP == 6u16);
+    expect(X86_64_REG_RSP == 7u16);
+    expect(X86_64_REG_RIP == 16u16);
+    expect(DwarfArch.x86_64.return_address_register() == 16u16);
+    expect(DwarfArch.x86_64.stack_pointer_register() == 7u16);
+    expect(DwarfArch.x86_64.code_alignment_factor() == 1u8);
+    expect(x86_64_gpr(0u8) matches 0u16?);
+    expect(x86_64_gpr(15u8) matches 15u16?);
+    expect(x86_64_gpr(16u8) matches null);
+    expect(x86_64_xmm(0u8) matches 17u16?);
+    expect(x86_64_xmm(15u8) matches 32u16?);
+    expect(x86_64_xmm(16u8) matches 67u16?);
+    expect(x86_64_xmm(32u8) matches null);
+    expect(DwarfArch.x86_64.register_name(7u16) matches "rsp"?);
+    expect(DwarfArch.x86_64.register_name(16u16) matches "rip"?);
+}
+
+test macho_and_elf_dwarf_section_names {
+    let info_macho = DebugSectionKind.debug_info.section_name(.mach_o);
+    expect(info_macho.segment matches s? if s == MACHO_DWARF_SEGMENT);
+    expect(info_macho.section == "__debug_info");
+    expect(info_macho.is_valid_macho_name());
+
+    let line_macho = DebugSectionKind.debug_line.section_name(.mach_o);
+    expect(line_macho.segment matches s? if s == "__DWARF");
+    expect(line_macho.section == "__debug_line");
+
+    let abbrev_macho = DebugSectionKind.debug_abbrev.section_name(.mach_o);
+    expect(abbrev_macho.segment matches s? if s == "__DWARF");
+    expect(abbrev_macho.section == "__debug_abbrev");
+
+    let str_offs_macho = DebugSectionKind.debug_str_offsets.section_name(.mach_o);
+    expect(str_offs_macho.section == "__debug_str_offs");
+    expect(str_offs_macho.is_valid_macho_name());
+
+    let eh_macho = DebugSectionKind.eh_frame.section_name(.mach_o);
+    expect(eh_macho.segment matches s? if s == MACHO_TEXT_SEGMENT);
+    expect(eh_macho.section == "__eh_frame");
+    expect(eh_macho.is_valid_macho_name());
+
+    let unwind_macho = DebugSectionKind.compact_unwind.section_name(.mach_o);
+    expect(unwind_macho.segment matches s? if s == "__TEXT");
+    expect(unwind_macho.section == "__unwind_info");
+
+    -- Verify every single section kind fits the 16-byte Mach-O `sectname[16]` limit.
+    let all_kinds =
+        [
+            DebugSectionKind.debug_info,
+            DebugSectionKind.debug_abbrev,
+            DebugSectionKind.debug_line,
+            DebugSectionKind.debug_str,
+            DebugSectionKind.debug_ranges,
+            DebugSectionKind.debug_aranges,
+            DebugSectionKind.debug_loc,
+            DebugSectionKind.debug_frame,
+            DebugSectionKind.debug_line_str,
+            DebugSectionKind.debug_rnglists,
+            DebugSectionKind.debug_loclists,
+            DebugSectionKind.debug_str_offsets,
+            DebugSectionKind.debug_addr,
+            DebugSectionKind.eh_frame,
+            DebugSectionKind.eh_frame_hdr,
+            DebugSectionKind.compact_unwind,
+        ];
+    for i in 0usize..all_kinds.len() {
+        expect(all_kinds[i].*.section_name(.mach_o).is_valid_macho_name());
+    }
+
+    -- ELF naming parity
+    let info_elf = DebugSectionKind.debug_info.section_name(.elf);
+    expect(info_elf.segment matches null);
+    expect(info_elf.section == ".debug_info");
+    let eh_elf = DebugSectionKind.eh_frame.section_name(.elf);
+    expect(eh_elf.section == ".eh_frame");
+}
+
+test aarch64_lines_and_eh_frame_cie {
+    let rows = [Line { address: 4096u64, number: 10u32, column: 1u32 }, Line { address: 4108u64, number: 11u32, column: 5u32 }];
+    let ty = BaseType { name: "i64", encoding: .signed, bytes: 8u8 }
+    let functions = [Routine { name: "arm_fn", start: 4096u64, end: 4116u64, result: ty, rows: rows.as_slice() }];
+    let unit = DebugUnit { source: "arm.fl", routines: functions.as_slice() }
+
+    let buf = Array<u8, 256>.from_repeat(0u8);
+    let bytes = buf.as_slice();
+    let arm_lines_len = unit.write_lines_for_arch(.aarch64, bytes)! {
+        _ => fail(),
+    }
+
+    -- Offset 10 in DWARF 4 line header is `minimum_instruction_length` (4 for AArch64).
+    expect(bytes[10usize].* == 4u8);
+    let cursor = Cursor.new(bytes);
+    expect(
+        cursor.read_at(0usize, 4usize)! {
+            _ => fail(),
+        }
+            == arm_lines_len.as(u64) - 4u64,
+    );
+
+    -- Unaligned AArch64 PC delta must be rejected cleanly.
+    let bad_rows = [Line { address: 4096u64, number: 1u32, column: 1u32 }, Line { address: 4098u64, number: 2u32, column: 1u32 }];
+    let bad_fns = [Routine { name: "bad_arm", start: 4096u64, end: 4100u64, result: ty, rows: bad_rows.as_slice() }];
+    let bad_unit = DebugUnit { source: "bad_arm.fl", routines: bad_fns.as_slice() }
+    expect(bad_unit.write_lines_for_arch(.aarch64, bytes) matches error DwarfErr.InvalidRange);
+
+    -- Emit AArch64 and x86-64 `.eh_frame` CIEs and check alignment + return address registers.
+    let cie_buf = Array<u8, 64>.from_repeat(0u8);
+    let cie_bytes = cie_buf.as_slice();
+    let arm_cie_len = write_eh_frame_cie(.aarch64, cie_bytes)! {
+        _ => fail(),
+    }
+    expect(arm_cie_len > 16usize and (arm_cie_len % 8usize) == 0usize);
+    expect(cie_bytes[12usize].* == 4u8); -- code_alignment_factor = 4
+    expect(cie_bytes[13usize].* == 0x78u8); -- SLEB128(-8) = 0x78
+    expect(cie_bytes[14usize].* == 30u8); -- return_address_register = x30 (LR)
+
+    let x64_cie_len = write_eh_frame_cie(.x86_64, cie_bytes)! {
+        _ => fail(),
+    }
+    expect(x64_cie_len > 16usize and (x64_cie_len % 8usize) == 0usize);
+    expect(cie_bytes[12usize].* == 1u8); -- code_alignment_factor = 1
+    expect(cie_bytes[13usize].* == 0x78u8); -- SLEB128(-8) = 0x78
+    expect(cie_bytes[14usize].* == 16u8); -- return_address_register = rip (16)
 }

@@ -8,6 +8,7 @@ pub enum TargetErr {
     Environment,
     Incompatible,
     Feature,
+    Profile,
     Alignment,
     Overflow,
 }
@@ -72,16 +73,36 @@ impl Architecture {
     }
 }
 
+fn is_valid_version_suffix(suffix: str) -> bool {
+    return true while suffix.is_empty();
+    var prev_dot = true;
+    for b in suffix.bytes() {
+        if b matches 48u8..=57u8 {
+            prev_dot = false;
+        } else if b == 46u8 and not prev_dot {
+            prev_dot = true;
+        } else {
+            return false;
+        }
+    }
+    not prev_dot
+}
+
+fn is_versioned_os_name(name: str, prefix: str) -> bool {
+    let suffix? = name.strip_prefix(prefix) else { return false; }
+    is_valid_version_suffix(suffix)
+}
+
 impl OperatingSystem {
     pub fn parse(name: str) -> !TargetErr Self {
-        name match {
-            "linux" => .linux,
-            "windows" or "win32" => .windows,
-            "macos" or "darwin" or "macosx" => .macos,
-            "freebsd" => .freebsd,
-            "wasi" or "wasip1" or "wasip2" => .wasi,
-            "unknown" => .unknown,
-            _ => error TargetErr.OperatingSystem,
+        when {
+            name == "linux" => .linux,
+            name matches "windows" or "win32" => .windows,
+            is_versioned_os_name(name, "macos") or is_versioned_os_name(name, "darwin") or is_versioned_os_name(name, "macosx") => .macos,
+            is_versioned_os_name(name, "freebsd") => .freebsd,
+            name matches "wasi" or "wasip1" or "wasip2" => .wasi,
+            name == "unknown" => .unknown,
+            else => error TargetErr.OperatingSystem,
         }
     }
 }
@@ -111,6 +132,22 @@ impl AsCell for Triple {
 }
 
 impl Triple {
+    pub pure fn aarch64_apple_darwin() -> Self {
+        Triple { arch: .aarch64, os: .macos, vendor: "apple", environment: .unspecified }
+    }
+
+    pub pure fn x86_64_apple_darwin() -> Self {
+        Triple { arch: .x86_64, os: .macos, vendor: "apple", environment: .unspecified }
+    }
+
+    pub pure fn aarch64_linux_gnu() -> Self {
+        Triple { arch: .aarch64, os: .linux, vendor: "unknown", environment: .gnu }
+    }
+
+    pub pure fn x86_64_linux_gnu() -> Self {
+        Triple { arch: .x86_64, os: .linux, vendor: "unknown", environment: .gnu }
+    }
+
     pub fn parse(text: str) -> &text !TargetErr Self {
         let (cpu, rest)? = text.split_once("-") else { return error TargetErr.Malformed; }
         let (vendor, platform)? = rest.split_once("-") else { return error TargetErr.Malformed; }
@@ -141,6 +178,8 @@ impl Triple {
     pub fn operating_system(self) -> OperatingSystem = self.os;
     pub fn vendor_name(self) -> &self str = self.vendor;
     pub fn abi(self) -> Environment = self.environment;
+    pub pure fn is_darwin(self) -> bool = self.os matches .macos;
+    pub pure fn symbol_prefix(self) -> str = if self.os matches .macos { "_" } else { "" }
 
     pub fn format(self) -> ObjectFormat {
         self.os match {
@@ -151,5 +190,5 @@ impl Triple {
         }
     }
 
-    pub fn layout(self) -> DataLayout = DataLayout.for_arch(self.arch);
+    pub fn layout(self) -> DataLayout = DataLayout.for_target(self.arch, self.os);
 }

@@ -1,5 +1,5 @@
 use std.prelude.*;
-use triple.TargetErr;
+use triple.{Architecture, OperatingSystem, TargetErr, Triple}
 
 -- Explicit command-line overrides, distinct from implied CPU capabilities.
 pub struct CpuFeatures {
@@ -13,6 +13,8 @@ impl AsCell for CpuFeatures {
 }
 
 impl CpuFeatures {
+    pub pure fn empty() -> Self = CpuFeatures { overrides: "" }
+
     pub fn parse(text: str) -> &text !TargetErr Self {
         return CpuFeatures { overrides: text } while text.is_empty();
         for flag in text.split(",") {
@@ -34,5 +36,110 @@ impl CpuFeatures {
             return flag.starts_with("+") while feature == name;
         }
         null
+    }
+}
+
+-- Named CPU/ISA microarchitecture profiles with canonical implied feature sets.
+pub enum CpuProfile {
+    x86_64,
+    x86_64_v2,
+    x86_64_v3,
+    x86_64_v4,
+    armv8_a,
+    armv8_2_a,
+    apple_m1,
+    apple_m4,
+    neoverse_n1,
+    neoverse_v2,
+}
+
+derive Clone, Copy, Eq, Debug for CpuProfile;
+
+impl CpuProfile {
+    pub fn parse(name: str) -> !TargetErr Self {
+        name match {
+            "x86-64" or "x86_64" => .x86_64,
+            "x86-64-v2" => .x86_64_v2,
+            "x86-64-v3" => .x86_64_v3,
+            "x86-64-v4" => .x86_64_v4,
+            "armv8-a" or "generic-aarch64" => .armv8_a,
+            "armv8.2-a" => .armv8_2_a,
+            "apple-m1" => .apple_m1,
+            "apple-m4" => .apple_m4,
+            "neoverse-n1" => .neoverse_n1,
+            "neoverse-v2" => .neoverse_v2,
+            _ => error TargetErr.Profile,
+        }
+    }
+
+    pub fn default_for(triple: Triple) -> ?Self {
+        (triple.architecture(), triple.operating_system()) match {
+            (.aarch64, .macos) => .apple_m1,
+            (.aarch64, _) => .armv8_a,
+            (.x86_64, _) => .x86_64,
+            _ => null,
+        }
+    }
+
+    pub fn for_triple(name: str, triple: Triple) -> !TargetErr Self {
+        let profile = Self.parse(name)!;
+        return error TargetErr.Incompatible while profile.architecture() != triple.architecture();
+        profile
+    }
+
+    pub pure fn architecture(self) -> Architecture {
+        self match {
+            .x86_64 or .x86_64_v2 or .x86_64_v3 or .x86_64_v4 => .x86_64,
+            .armv8_a or .armv8_2_a or .apple_m1 or .apple_m4 or .neoverse_n1 or .neoverse_v2 => .aarch64,
+        }
+    }
+
+    pub pure fn canonical_name(self) -> str {
+        self match {
+            .x86_64 => "x86-64",
+            .x86_64_v2 => "x86-64-v2",
+            .x86_64_v3 => "x86-64-v3",
+            .x86_64_v4 => "x86-64-v4",
+            .armv8_a => "armv8-a",
+            .armv8_2_a => "armv8.2-a",
+            .apple_m1 => "apple-m1",
+            .apple_m4 => "apple-m4",
+            .neoverse_n1 => "neoverse-n1",
+            .neoverse_v2 => "neoverse-v2",
+        }
+    }
+
+    pub pure fn default_features(self) -> str {
+        self match {
+            .x86_64 => "+sse,+sse2",
+            .x86_64_v2 => "+sse,+sse2,+sse3,+ssse3,+sse4.1,+sse4.2,+popcnt,+cx16",
+            .x86_64_v3 => "+sse,+sse2,+sse3,+ssse3,+sse4.1,+sse4.2,+popcnt,+cx16,+avx,+avx2,+bmi,+bmi2,+fma,+lzcnt,+movbe,+f16c",
+            .x86_64_v4 =>
+                "+sse,+sse2,+sse3,+ssse3,+sse4.1,+sse4.2,+popcnt,+cx16,+avx,+avx2,+bmi,+bmi2,+fma,+lzcnt,+movbe,+f16c,+avx512f,+avx512bw,+avx512cd,+avx512dq,+avx512vl",
+            .armv8_a => "+neon,+fp-armv8",
+            .armv8_2_a => "+neon,+fp-armv8,+crc,+lse,+rdm,+ras,+dpb",
+            .apple_m1 =>
+                "+neon,+fp-armv8,+crc,+lse,+rdm,+ras,+dpb,+fullfp16,+fp16fml,+dotprod,+rcpc,+aes,+sha2,+sha3,+sb,+ssbs,+pauth,+jsconv,+complxnum,+flagm,+frintts,+lse2",
+            .apple_m4 =>
+                "+neon,+fp-armv8,+crc,+lse,+rdm,+ras,+dpb,+dpb2,+fullfp16,+fp16fml,+dotprod,+rcpc,+rcpc2,+aes,+sha2,+sha3,+sb,+ssbs,+pauth,+jsconv,+complxnum,+flagm,+flagm2,+frintts,+lse2,+bf16,+i8mm,+bti,+dit,+wfxt,+sme,+sme2,+sme-f64f64,+sme-i16i64",
+            .neoverse_n1 => "+neon,+fp-armv8,+crc,+lse,+rdm,+ras,+dpb,+fullfp16,+dotprod,+rcpc,+ssbs,+aes,+sha2,+spe",
+            .neoverse_v2 =>
+                "+neon,+fp-armv8,+crc,+lse,+rdm,+ras,+dpb,+dpb2,+fullfp16,+dotprod,+rcpc,+rcpc2,+ssbs,+sb,+aes,+sha2,+sha3,+flagm,+flagm2,+frintts,+lse2,+bf16,+i8mm,+sve,+sve2,+sve2-bitperm,+bti,+pauth,+dit,+rand",
+        }
+    }
+
+    pub fn implies_feature(self, feature: str) -> bool {
+        for flag in self.default_features().split(",") {
+            let name? = flag.strip_prefix("+") else { continue; }
+            return true while name == feature;
+        }
+        false
+    }
+
+    pub fn has_feature(self, feature: str, overrides: CpuFeatures) -> bool {
+        overrides.get(feature) match {
+            explicit? => explicit,
+            null => self.implies_feature(feature),
+        }
     }
 }

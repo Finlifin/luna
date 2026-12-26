@@ -1,4 +1,4 @@
-use features.CpuFeatures;
+use features.{CpuFeatures, CpuProfile}
 use layout.{DataLayout, Endian}
 use triple.{Architecture, Environment, ObjectFormat, OperatingSystem, TargetErr, Triple}
 
@@ -58,4 +58,124 @@ test feature_overrides {
     expect(CpuFeatures.parse("+") matches error TargetErr.Feature);
     expect(CpuFeatures.parse("+avx,") matches error TargetErr.Feature);
     expect(CpuFeatures.parse("avx") matches error TargetErr.Feature);
+}
+
+test darwin_and_aarch64_layouts {
+    let arm_mac = Triple.parse("aarch64-apple-darwin")! {
+        _ => fail(),
+    }
+    expect(arm_mac.eq(Triple.aarch64_apple_darwin().ref));
+    expect(arm_mac.is_darwin());
+    expect(arm_mac.symbol_prefix() == "_");
+    expect(arm_mac.format() matches .mach_o);
+    let arm_mac_layout = arm_mac.layout();
+    expect(arm_mac_layout.pointer_bytes() == 8usize);
+    expect(arm_mac_layout.stack_alignment() == 16usize);
+    expect(arm_mac_layout.min_page_bytes() == 16384usize);
+    expect(arm_mac_layout.max_page_bytes() == 16384usize);
+    expect(arm_mac_layout.instruction_alignment() == 4usize);
+    expect(arm_mac_layout.llvm_data_layout() == "e-m:o-i64:64-i128:128-n32:64-S128-Fn32");
+
+    -- Versioned Darwin & macOS triples normalize cleanly while invalid suffixes fail.
+    let arm_mac_ver = Triple.parse("aarch64-apple-darwin23.5.0")! {
+        _ => fail(),
+    }
+    expect(arm_mac_ver.eq(arm_mac.ref));
+    let arm_macos_ver = Triple.parse("arm64-apple-macos14.0")! {
+        _ => fail(),
+    }
+    expect(arm_macos_ver.eq(arm_mac.ref));
+    expect(Triple.parse("aarch64-apple-darwinfoo") matches error TargetErr.OperatingSystem);
+    expect(Triple.parse("aarch64-apple-darwin23.") matches error TargetErr.OperatingSystem);
+
+    let x64_mac = Triple.parse("x86_64-apple-darwin")! {
+        _ => fail(),
+    }
+    expect(x64_mac.eq(Triple.x86_64_apple_darwin().ref));
+    expect(x64_mac.is_darwin());
+    expect(x64_mac.format() matches .mach_o);
+    let x64_mac_layout = x64_mac.layout();
+    expect(x64_mac_layout.min_page_bytes() == 4096usize);
+    expect(x64_mac_layout.max_page_bytes() == 4096usize);
+    expect(x64_mac_layout.instruction_alignment() == 1usize);
+    expect(x64_mac_layout.symbol_prefix() == "_");
+    expect(x64_mac_layout.llvm_data_layout() == "e-m:o-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128");
+
+    let arm_lin = Triple.aarch64_linux_gnu();
+    expect(not arm_lin.is_darwin());
+    expect(arm_lin.symbol_prefix() == "");
+    expect(arm_lin.layout().min_page_bytes() == 4096usize);
+    expect(arm_lin.layout().max_page_bytes() == 65536usize);
+    expect(arm_lin.layout().instruction_alignment() == 4usize);
+}
+
+test arm64_and_x86_cpu_profiles {
+    let v8 = CpuProfile.parse("armv8-a")! {
+        _ => fail(),
+    }
+    expect(v8.architecture() matches .aarch64);
+    expect(v8.canonical_name() == "armv8-a");
+    expect(v8.implies_feature("neon"));
+    expect(not v8.implies_feature("lse"));
+    expect(not v8.implies_feature("sve"));
+
+    let v82 = CpuProfile.parse("armv8.2-a")! {
+        _ => fail(),
+    }
+    expect(v82.implies_feature("lse"));
+    expect(v82.implies_feature("crc"));
+    expect(v82.implies_feature("ras"));
+    expect(not v82.implies_feature("sme"));
+
+    let m1 = CpuProfile.parse("apple-m1")! {
+        _ => fail(),
+    }
+    expect(m1.implies_feature("lse"));
+    expect(m1.implies_feature("dotprod"));
+    expect(m1.implies_feature("pauth"));
+    expect(m1.implies_feature("sha3"));
+    expect(not m1.implies_feature("bf16"));
+    expect(not m1.implies_feature("sme2"));
+    expect(CpuProfile.default_for(Triple.aarch64_apple_darwin()) matches CpuProfile.apple_m1?);
+
+    let m4 = CpuProfile.parse("apple-m4")! {
+        _ => fail(),
+    }
+    expect(m4.implies_feature("bf16"));
+    expect(m4.implies_feature("i8mm"));
+    expect(m4.implies_feature("sme"));
+    expect(m4.implies_feature("sme2"));
+    expect(m4.implies_feature("bti"));
+    expect(not m4.implies_feature("sve2"));
+
+    let n1 = CpuProfile.parse("neoverse-n1")! {
+        _ => fail(),
+    }
+    expect(n1.implies_feature("lse"));
+    expect(n1.implies_feature("dotprod"));
+    expect(n1.implies_feature("spe"));
+    expect(not n1.implies_feature("sve"));
+
+    let v2 = CpuProfile.parse("neoverse-v2")! {
+        _ => fail(),
+    }
+    expect(v2.implies_feature("sve"));
+    expect(v2.implies_feature("sve2"));
+    expect(v2.implies_feature("bf16"));
+    expect(v2.implies_feature("i8mm"));
+    expect(v2.implies_feature("bti"));
+    expect(not v2.implies_feature("sme2"));
+
+    -- Explicit CLI overrides take precedence over profile defaults.
+    let overrides = CpuFeatures.parse("-dotprod,+bf16")! {
+        _ => fail(),
+    }
+    expect(not m1.has_feature("dotprod", overrides));
+    expect(m1.has_feature("bf16", overrides));
+    expect(m1.has_feature("lse", overrides));
+
+    -- Cross-architecture profile mismatch and unknown profile rejection.
+    expect(CpuProfile.for_triple("apple-m4", Triple.aarch64_apple_darwin()) matches CpuProfile.apple_m4!);
+    expect(CpuProfile.for_triple("apple-m4", Triple.x86_64_apple_darwin()) matches error TargetErr.Incompatible);
+    expect(CpuProfile.parse("unknown-cpu") matches error TargetErr.Profile);
 }

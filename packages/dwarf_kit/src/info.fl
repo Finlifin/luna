@@ -1,5 +1,7 @@
 use binary_kit.{BinaryErr, Cursor}
 use builtin.fmt.ByteWriter;
+use codec_base.{encode_sleb128_i64_into, encode_varint_u64_into}
+use registers.DwarfArch;
 use std.prelude.*;
 
 -- All codes in this abbreviation table fit one ULEB128 byte.
@@ -26,4 +28,49 @@ pub fn write_abbrev(output: Slice<u8>) -> !BinaryErr usize {
     }
     out.write_byte(0u8)!;
     out.position()
+}
+
+-- Emit an 8-byte-aligned `.eh_frame` / `__TEXT,__eh_frame` CIE (version 1, `zR` augmentation)
+-- using target-accurate alignment factors, return address register (`x30` = 30 on AArch64,
+-- `rip` = 16 on x86-64), and initial CFA rule (`DW_CFA_def_cfa` SP + 0; x86-64 SP + 8 + RA).
+pub fn write_eh_frame_cie(arch: DwarfArch, output: Slice<u8>) -> !BinaryErr usize {
+    let out = Cursor.new(output);
+    out.put(4usize, 0u64)!; -- CIE length placeholder
+    out.put(4usize, 0u64)!; -- CIE_id = 0 for `.eh_frame`
+    out.write_byte(1u8)!;   -- CIE version = 1
+    out.write_byte(122u8)!; -- 'z'
+    out.write_byte(82u8)!;  -- 'R'
+    out.write_byte(0u8)!;   -- NUL-terminated augmentation string "zR"
+    let _ = encode_varint_u64_into(arch.code_alignment_factor().as(u64), out.ref)!;
+    let _ = encode_sleb128_i64_into(arch.data_alignment_factor().as(i64), out.ref)!;
+    let _ = encode_varint_u64_into(arch.return_address_register().as(u64), out.ref)!;
+
+    -- Augmentation data: length = 1, FDE pointer encoding = DW_EH_PE_pcrel | DW_EH_PE_sdata4 (0x1B)
+    out.write_byte(1u8)!;
+    out.write_byte(0x1Bu8)!;
+
+    -- Initial instructions: DW_CFA_def_cfa (0x0C) with SP and initial CFA offset
+    out.write_byte(0x0Cu8)!;
+    let _ = encode_varint_u64_into(arch.stack_pointer_register().as(u64), out.ref)!;
+    arch match {
+        .aarch64 => {
+            let _ = encode_varint_u64_into(0u64, out.ref)!;
+        },
+        .x86_64 => {
+            let _ = encode_varint_u64_into(8u64, out.ref)!;
+
+            -- DW_CFA_offset | reg(16) cannot fit in 6-bit low field cleanly -> DW_CFA_offset_extended (0x05)
+            out.write_byte(0x05u8)!;
+            let _ = encode_varint_u64_into(arch.return_address_register().as(u64), out.ref)!;
+            let _ = encode_varint_u64_into(1u64, out.ref)!; -- offset = 1 * (-8) = -8
+        },
+    }
+
+    -- Pad CIE body with DW_CFA_nop (0x00) to 8-byte boundary
+    while (out.position() % 8usize) != 0usize {
+        out.write_byte(0u8)!;
+    }
+    let total = out.position();
+    out.write_at(0usize, 4usize, (total - 4usize).as(u64))!;
+    total
 }

@@ -19,6 +19,8 @@
 use elf64_emit.{
     ElfArch,
     R_AARCH64_ABS64,
+    R_AARCH64_CALL26,
+    R_AARCH64_JUMP26,
     R_AARCH64_NONE,
     R_X86_64_64,
     R_X86_64_NONE,
@@ -32,7 +34,7 @@ use errors.{HydrateErr, elf_to_hydrate, macho_to_hydrate, product_to_hydrate}
 use ids.{GlobalSecId, GlobalSymId}
 use ipra.AppliedIpraPatch;
 use link_plan_collect.{CollectedLinkGraph, LinkConfig, collect_link_graph}
-use link_plan_layout.PlacedSection;
+use link_plan_layout.{AArch64VeneerSite, PlacedSection, compute_hot_text_order}
 use link_plan_reloc.fill_canonical_nops;
 use luna_base.{Digest256, StringPool, SymId, str_as_bytes}
 use luna_pipeline.{
@@ -48,17 +50,21 @@ use macho64_emit.{
     ARM64_RELOC_GOT_LOAD_PAGE21,
     ARM64_RELOC_PAGE21,
     ARM64_RELOC_UNSIGNED,
+    BIND_SPECIAL_DYLIB_FLAT_LOOKUP,
     DARWIN_LIBSYSTEM_PATH,
+    MACHO_ARM64_ISLAND_BYTES,
     MachO64ImageLayout,
     MachO64ObjReloc,
     MachO64ObjSectionInput,
     MachO64SymEntry,
     MachOArch,
+    MachOArm64IslandEntry,
     MachOImportEntry,
     NO_SECT,
     N_EXT,
     N_SECT,
     N_UNDF,
+    N_WEAK_REF,
     S_ATTR_PURE_INSTRUCTIONS,
     S_ATTR_SOME_INSTRUCTIONS,
     S_CSTRING_LITERALS,
@@ -75,7 +81,9 @@ use macho64_emit.{
     X86_64_RELOC_UNSIGNED,
     apply_macho64_reloc_for_arch,
     build_dyld_chained_fixups,
+    build_macho64_arm64_branch_island,
     build_macho64_arm64_stub_bytes,
+    build_macho64_function_starts,
     build_macho64_x86_64_stub_bytes,
     compute_macho64_layout,
     darwin_normalize_symbol,
@@ -84,6 +92,8 @@ use macho64_emit.{
     elf_reloc_to_macho64_x86_64,
     emit_macho64_object,
     encode_chained_ptr_64_bind,
+    encode_chained_ptr_64_rebase,
+    macho64_arm64_branch26_in_range,
     macho_write_u64_le,
     stamp_macho64_uuid_and_codesig,
     verify_zero_flurry_tls_macho64,
@@ -113,8 +123,10 @@ pub struct LinkedMachO64Output {
 
 enum MachOSecBucket {
     text,
+    text_cold,
     cstring,
     roconst,
+    eh_frame,
     data,
     bss,
 }
@@ -123,14 +135,16 @@ derive Clone, Copy, Eq, Debug for MachOSecBucket;
 
 fn classify_macho_section(kind: SectionKind, sec_name: str) -> MachOSecBucket {
     kind match {
-        .text_hot or .text_normal or .text_cold => .text,
+        .text_hot or .text_normal => .text,
+        .text_cold => .text_cold,
         .rodata =>
             if sec_name == ".cstring" or sec_name == "__cstring" or sec_name == ".rodata.str1.1" {
                 .cstring
             } else {
                 .roconst
             },
-        .eh_frame or .flurry_meta or .custom_named => .roconst,
+        .eh_frame => .eh_frame,
+        .flurry_meta or .custom_named => .roconst,
         .data_rw => .data,
         .bss_zero => .bss,
     }
@@ -174,12 +188,18 @@ struct MachO64LinkPlan {
     sym_stub_vaddrs: Vec<u64>,
     got_base_vaddr: u64,
 
-    -- Each GOT entry: `(file_off, value_u64)` where external binds already encode `dyld_chained_ptr_64_bind`.
+    -- Each GOT entry: `(file_off, value_u64)` encoded as `dyld_chained_ptr_64_{bind,rebase}`.
     got_entries: Vec<Tuple<u64, u64>>,
 
     -- Each dynamic stub: `(stub_file_off, stub_vaddr, got_slot_vaddr)`.
     stub_entries: Vec<Tuple<u64, u64, u64>>,
+    island_slab_vaddr: u64,
+    island_slab_file_off: u64,
+    island_slab_bytes: u64,
+    islands: Vec<MachOArm64IslandEntry>,
+    island_sites: Vec<AArch64VeneerSite>,
     fixups_bytes: Vec<u8>,
+    function_starts_bytes: Vec<u8>,
     macho_syms: Vec<MachO64SymEntry>,
     nlocalsym: u32,
     nextdefsym: u32,
@@ -196,6 +216,39 @@ struct MachO64LinkPlan {
     ipra_saved_bytes: u64,
     live_cgu_count: usize,
     codesig_ident: String,
+}
+
+impl MachO64LinkPlan {
+    fn lookup_island_vaddr(*self, cgu_idx: usize, section_idx: u32, offset: u32) -> ?u64 {
+        for i in 0usize..self.island_sites.len() {
+            let site? = self.island_sites.get(i) else { continue; }
+            return site.veneer_vaddr while site.cgu_idx == cgu_idx
+                and site.section_idx == section_idx
+                and site.offset == offset;
+        }
+        null
+    }
+}
+
+fn resolve_import_dylib_ordinal(
+    winner_rank: u8,
+    def_local_idx: u32,
+    strings: *StringPool,
+    shared_lib_sonames: Slice<SymId>,
+    dylibs: *Vec<String>,
+) -> u8 {
+    if winner_rank == RANK_SHARED {
+        let li = def_local_idx.as(usize);
+        if li < shared_lib_sonames.len() {
+            let soname = strings.get(shared_lib_sonames[li].*).unwrap_or("");
+            for di in 0usize..dylibs.len() {
+                if dylibs.get_ref(di).unwrap().as_str() == soname {
+                    return (di + 1usize).as(u8);
+                }
+            }
+        }
+    }
+    if dylibs.len() > 1usize { BIND_SPECIAL_DYLIB_FLAT_LOOKUP } else { 1u8 }
 }
 
 fn collect_dylib_paths(strings: *StringPool, needed_sonames: Slice<SymId>) -> !AllocErr Vec<String> {
@@ -230,6 +283,8 @@ fn compute_macho64_link_plan(
     headers: Slice<*CguProductHeader>,
     strings: *StringPool,
     config: LinkConfig,
+    .island_after_sec: ?usize = null,
+    .island_slot_count: usize = 0usize,
 ) -> ![AllocErr, HydrateErr] MachO64LinkPlan {
     var darwin_cfg = config;
     darwin_cfg.os = TargetOs.darwin;
@@ -249,6 +304,10 @@ fn compute_macho64_link_plan(
     let sec_alive = collected.sec_alive;
     let live_sym_flags = collected.live_sym_flags;
     let icf_leaders = collected.icf_leaders;
+    let needed_sonames = collected.needed_sonames;
+    let shared_lib_sonames = collected.shared_lib_sonames;
+    let dylibs_owned = collect_dylib_paths(strings, needed_sonames.as_slice())!;
+    let dylib_strs = dylib_views(dylibs_owned.ref)!;
 
     var placed = Vec<PlacedSection>.try_with_capacity(total_secs)!;
     var sec_buckets = Vec<MachOSecBucket>.try_with_capacity(total_secs)!;
@@ -286,37 +345,119 @@ fn compute_macho64_link_plan(
         }
     }
 
-    -- Assign deterministic relative offsets per Mach-O bucket
+    -- Assign deterministic relative offsets per Mach-O bucket:
+    --   `__text` (hot Ext-TSP -> normal, contiguous + optional ARM64 branch islands),
+    --   `__text_cold` (isolated cold code right after `__text` for optimal L1i locality),
+    --   `__cstring`, `__const`, `__eh_frame`, `__data`, `__bss`.
     var sec_rel_off = Vec<u64>.try_with_capacity(total_secs)!;
     for _ in 0usize..total_secs {
         sec_rel_off.try_push(0u64)!;
     }
     var text_cur: u64 = 0u64;
+    var text_cold_cur: u64 = 0u64;
     var cstring_cur: u64 = 0u64;
     var const_cur: u64 = 0u64;
+    var eh_frame_cur: u64 = 0u64;
     var data_cur: u64 = 0u64;
     var bss_cur: u64 = 0u64;
+    let island_bytes = island_slot_count.as(u64) * MACHO_ARM64_ISLAND_BYTES;
+    var island_rel_off: u64 = 0u64;
+    var island_placed = false;
+    let min_text_al: u64 = if elf_arch == .aarch64 { 4u64 } else { 16u64 }
+    let run_ext_tsp = darwin_cfg.enable_ext_tsp and not darwin_cfg.fast_debug_link;
 
-    -- Pass 1: text_hot -> text_normal -> text_cold
-    for pass in 0u8..3u8 {
-        for gidx in 0usize..total_secs {
+    -- Pass 1a: `text_hot` (Ext-TSP hot call-chain clustering when enabled)
+    if run_ext_tsp and total_secs > 0usize {
+        let hot_order =
+            compute_hot_text_order(
+                headers,
+                placed.as_slice(),
+                cgu_sec_base.as_slice(),
+                symtab.ref,
+                cgu_import_sym_ids.ref,
+                entry_gid,
+            )!;
+        for hi in 0usize..hot_order.len() {
+            let gidx = hot_order.get(hi).unwrap();
             let p = placed.get(gidx).unwrap();
-            continue while not p.alive or p.leader_sec.index() != gidx;
-            let matches_pass = pass match {
-                0u8 => p.kind matches .text_hot,
-                1u8 => p.kind matches .text_normal,
-                _ => p.kind matches .text_cold,
-            }
-            continue while not matches_pass;
-            let min_al: u64 = if elf_arch == .aarch64 { 4u64 } else { 16u64 }
-            let al = sec_align_bytes(headers, p, min_al);
+            let al = sec_align_bytes(headers, p, min_text_al);
             text_cur = align_up(text_cur, al);
             sec_rel_off.set(gidx, text_cur);
             text_cur += p.byte_len.as(u64);
+            if island_bytes > 0u64 and not island_placed {
+                if island_after_sec is after_gidx? do {
+                    if gidx == after_gidx {
+                        text_cur = align_up(text_cur, 16u64);
+                        island_rel_off = text_cur;
+                        text_cur += island_bytes;
+                        island_placed = true;
+                    }
+                }
+            }
+        }
+    } else {
+        for gidx in 0usize..total_secs {
+            let p = placed.get(gidx).unwrap();
+            continue while not p.alive or p.leader_sec.index() != gidx;
+            continue while not (p.kind matches .text_hot);
+            let al = sec_align_bytes(headers, p, min_text_al);
+            text_cur = align_up(text_cur, al);
+            sec_rel_off.set(gidx, text_cur);
+            text_cur += p.byte_len.as(u64);
+            if island_bytes > 0u64 and not island_placed {
+                if island_after_sec is after_gidx? do {
+                    if gidx == after_gidx {
+                        text_cur = align_up(text_cur, 16u64);
+                        island_rel_off = text_cur;
+                        text_cur += island_bytes;
+                        island_placed = true;
+                    }
+                }
+            }
         }
     }
 
-    -- Pass 2: __cstring, __const, __data, __bss
+    -- Pass 1b: `text_normal`
+    for gidx in 0usize..total_secs {
+        let p = placed.get(gidx).unwrap();
+        continue while not p.alive or p.leader_sec.index() != gidx;
+        continue while not (p.kind matches .text_normal);
+        let al = sec_align_bytes(headers, p, min_text_al);
+        text_cur = align_up(text_cur, al);
+        sec_rel_off.set(gidx, text_cur);
+        text_cur += p.byte_len.as(u64);
+        if island_bytes > 0u64 and not island_placed {
+            if island_after_sec is after_gidx? do {
+                if gidx == after_gidx {
+                    text_cur = align_up(text_cur, 16u64);
+                    island_rel_off = text_cur;
+                    text_cur += island_bytes;
+                    island_placed = true;
+                }
+            }
+        }
+    }
+
+    if island_bytes > 0u64 and not island_placed {
+        text_cur = align_up(text_cur, 16u64);
+        island_rel_off = text_cur;
+        text_cur += island_bytes;
+        island_placed = true;
+    }
+
+    -- Pass 1c: `text_cold` -> dedicated `__TEXT,__text_cold` section (L1i/iTLB isolated!)
+    for gidx in 0usize..total_secs {
+        let p = placed.get(gidx).unwrap();
+        continue while not p.alive or p.leader_sec.index() != gidx;
+        continue while not (p.kind matches .text_cold);
+        let min_cold_al: u64 = if elf_arch == .aarch64 { 4u64 } else { 1u64 }
+        let al = sec_align_bytes(headers, p, min_cold_al);
+        text_cold_cur = align_up(text_cold_cur, al);
+        sec_rel_off.set(gidx, text_cold_cur);
+        text_cold_cur += p.byte_len.as(u64);
+    }
+
+    -- Pass 2: `__cstring`, `__const`, `__eh_frame`, `__data`, `__bss`
     for gidx in 0usize..total_secs {
         let p = placed.get(gidx).unwrap();
         continue while not p.alive or p.leader_sec.index() != gidx;
@@ -332,6 +473,12 @@ fn compute_macho64_link_plan(
                 sec_rel_off.set(gidx, const_cur);
                 const_cur += p.byte_len.as(u64);
             },
+            .eh_frame => {
+                let eh_al = al.max(8u64);
+                eh_frame_cur = align_up(eh_frame_cur, eh_al);
+                sec_rel_off.set(gidx, eh_frame_cur);
+                eh_frame_cur += p.byte_len.as(u64);
+            },
             .data => {
                 data_cur = align_up(data_cur, al);
                 sec_rel_off.set(gidx, data_cur);
@@ -342,7 +489,7 @@ fn compute_macho64_link_plan(
                 sec_rel_off.set(gidx, bss_cur);
                 bss_cur += p.byte_len.as(u64);
             },
-            .text => {},
+            .text or .text_cold => {},
         }
     }
 
@@ -444,19 +591,32 @@ fn compute_macho64_link_plan(
     let nundefsym: u32 = undef_sym_indices.len().as(u32);
     let total_nsyms: u32 = nlocalsym + nextdefsym + nundefsym;
 
-    -- Build `MachOImportEntry[]` for `LC_DYLD_CHAINED_FIXUPS`
+    -- Build `MachOImportEntry[]` for `LC_DYLD_CHAINED_FIXUPS` with per-dylib ordinals & weak flags
     var import_entries = Vec<MachOImportEntry>.try_with_capacity(dyn_count)!;
+    var sym_import_ordinals = Vec<u8>.try_with_capacity(dyn_count)!;
+    var sym_import_weak = Vec<bool>.try_with_capacity(dyn_count)!;
     for dj in 0usize..dyn_count {
         let sym_i = dyn_sym_indices.get(dj).unwrap();
         let slot = symtab.slot_ref(GlobalSymId.from_index(sym_i).unwrap()).unwrap();
         let raw_name = strings.get(slot.name.*).unwrap_or("");
         let norm = darwin_normalize_symbol(raw_name)!;
         let got_off = sym_got_rel_off.get(sym_i).unwrap().unwrap_or(0u64);
+        let lib_ord =
+            resolve_import_dylib_ordinal(
+                slot.winner_rank(),
+                slot.winner_sym_local(),
+                strings,
+                shared_lib_sonames.as_slice(),
+                dylibs_owned.ref,
+            );
+        let is_weak = slot.winner_rank() == RANK_WEAK and slot.is_extern_c_import.*;
+        sym_import_ordinals.try_push(lib_ord)!;
+        sym_import_weak.try_push(is_weak)!;
         import_entries
             .try_push(
                 MachOImportEntry {
-                    lib_ordinal: 1u8, -- libSystem.B.dylib
-                    weak_import: false,
+                    lib_ordinal: lib_ord,
+                    weak_import: is_weak,
                     name: norm,
                     got_slot_offset_in_seg: got_off,
                 },
@@ -467,6 +627,18 @@ fn compute_macho64_link_plan(
         import_ptrs.try_push(import_entries.get_ref(i).unwrap())!;
     }
 
+    -- Collect all GOT slot owners in ascending segment offset order + local PIE rebase offsets
+    var got_sym_indices = Vec<usize>.try_with_capacity(got_count.as(usize))!;
+    var rebase_offsets = Vec<u64>.new();
+    for i in 0usize..symtab.len() {
+        if sym_got_rel_off.get(i).unwrap() is rel_off? do {
+            got_sym_indices.try_push(i)!;
+            if sym_dyn_ordinal.get(i).unwrap().is_none() {
+                rebase_offsets.try_push(rel_off)!;
+            }
+        }
+    }
+
     -- Build indirect symbol table (`__stubs` entries followed by `__got` entries)
     var indirect_syms = Vec<u32>.new();
     let stubs_indirect_idx: u32 = 0u32;
@@ -475,16 +647,16 @@ fn compute_macho64_link_plan(
         indirect_syms.try_push(nextdefsym + dj.as(u32))!;
     }
     let got_indirect_idx: u32 = indirect_syms.len().as(u32);
-    for i in 0usize..symtab.len() {
-        continue while sym_got_rel_off.get(i).unwrap().is_none();
-        if sym_dyn_ordinal.get(i).unwrap() is ord? do {
+    for gi in 0usize..got_sym_indices.len() {
+        let si = got_sym_indices.get(gi).unwrap();
+        if sym_dyn_ordinal.get(si).unwrap() is ord? do {
             indirect_syms.try_push(nextdefsym + ord.as(u32))!;
         } else {
             indirect_syms.try_push(0x8000_0000u32)!; -- INDIRECT_SYMBOL_LOCAL
         }
     }
 
-    -- Determine total segment count & preliminary fixups size (size depends only on seg count, page count, imports)
+    -- Determine total segment count & preliminary fixups size (size depends only on seg count, page count, fixups)
     let has_data_const = got_size > 0u64;
     let has_data_seg = data_cur > 0u64 or bss_cur > 0u64;
     var seg_count: usize = 3usize; -- __PAGEZERO, __TEXT, __LINKEDIT
@@ -505,11 +677,8 @@ fn compute_macho64_link_plan(
             0u64,
             dc_vmsize,
             import_ptrs.as_slice(),
+            .rebase_offsets = rebase_offsets.as_slice(),
         )!;
-
-    let needed_sonames = collected.needed_sonames;
-    let dylibs_owned = collect_dylib_paths(strings, needed_sonames.as_slice())!;
-    let dylib_strs = dylib_views(dylibs_owned.ref)!;
 
     -- Entry offset inside `__text`
     var entry_offset_in_text: u64 = 0u64;
@@ -524,11 +693,73 @@ fn compute_macho64_link_plan(
         }
     }
 
+    -- Detect whether any live defined executable symbols exist for `LC_FUNCTION_STARTS`
+    var has_exec_funcs = false;
+    for k in 0usize..extdef_sym_indices.len() {
+        let si = extdef_sym_indices.get(k).unwrap();
+        let slot = symtab.slot_ref(GlobalSymId.from_index(si).unwrap()).unwrap();
+        if slot.winner_cgu() is wc? do {
+            let gidx = cgu_sec_base.get(wc.index()).unwrap() + slot.def_section_idx.*.as(usize);
+            if gidx < total_secs {
+                let b = sec_buckets.get(placed.get(gidx).unwrap().leader_sec.index()).unwrap();
+                if b matches .text or .text_cold {
+                    has_exec_funcs = true;
+                    break;
+                }
+            }
+        }
+    }
+
     let ident_owned =
         String
             .try_from_str(
                 if darwin_cfg.codesig_ident.is_empty() { "a.out" } else { darwin_cfg.codesig_ident },
             )!;
+
+    -- Preliminary layout reserves `LC_FUNCTION_STARTS` (16B) so `__text` / `__text_cold` offsets are frozen!
+    let prelim_layout =
+        compute_macho64_layout(
+            macho_arch,
+            text_cur,
+            stubs_size,
+            cstring_cur,
+            const_cur,
+            got_size,
+            data_cur,
+            bss_cur,
+            prelim_fixups.len().as(u64),
+            total_nsyms,
+            indirect_syms.len().as(u32),
+            strtab.len().as(u64),
+            entry_offset_in_text,
+            dylib_strs.as_slice(),
+            ident_owned.as_str(),
+            .text_cold_size = text_cold_cur,
+            .eh_frame_size = eh_frame_cur,
+            .function_starts_size = if has_exec_funcs { 8u64 } else { 0u64 },
+        );
+
+    -- Build exact `LC_FUNCTION_STARTS` table using frozen `__text` & `__text_cold` VAs
+    var exec_func_vaddrs = Vec<u64>.new();
+    for k in 0usize..extdef_sym_indices.len() {
+        let si = extdef_sym_indices.get(k).unwrap();
+        let slot = symtab.slot_ref(GlobalSymId.from_index(si).unwrap()).unwrap();
+        if slot.winner_cgu() is wc? do {
+            let gidx = cgu_sec_base.get(wc.index()).unwrap() + slot.def_section_idx.*.as(usize);
+            if gidx < total_secs {
+                let leader = placed.get(gidx).unwrap().leader_sec.index();
+                let rel = sec_rel_off.get(leader).unwrap() + slot.def_offset.*.as(u64);
+                sec_buckets.get(leader).unwrap() match {
+                    .text => exec_func_vaddrs.try_push(prelim_layout.text_vaddr + rel)!,
+                    .text_cold => exec_func_vaddrs.try_push(prelim_layout.text_cold_vaddr + rel)!,
+                    _ => {},
+                }
+            }
+        }
+    }
+    let function_starts_bytes =
+        build_macho64_function_starts(prelim_layout.text_seg_vaddr, exec_func_vaddrs.as_slice())!;
+
     let layout =
         compute_macho64_layout(
             macho_arch,
@@ -546,6 +777,9 @@ fn compute_macho64_link_plan(
             entry_offset_in_text,
             dylib_strs.as_slice(),
             ident_owned.as_str(),
+            .text_cold_size = text_cold_cur,
+            .eh_frame_size = eh_frame_cur,
+            .function_starts_size = function_starts_bytes.len().as(u64),
         );
 
     -- Rebuild final chained fixups with exact `data_const_vaddr - text_seg_vaddr`
@@ -562,6 +796,7 @@ fn compute_macho64_link_plan(
             dc_seg_off,
             layout.data_const_filesize,
             import_ptrs.as_slice(),
+            .rebase_offsets = rebase_offsets.as_slice(),
         )!;
 
     -- Assign final frozen `(vaddr, file_off)` to every section
@@ -571,8 +806,10 @@ fn compute_macho64_link_plan(
         let rel = sec_rel_off.get(leader).unwrap();
         let (va, fo) = sec_buckets.get(leader).unwrap() match {
             .text => (layout.text_vaddr + rel, layout.text_file_off + rel),
+            .text_cold => (layout.text_cold_vaddr + rel, layout.text_cold_file_off + rel),
             .cstring => (layout.cstring_vaddr + rel, layout.cstring_file_off + rel),
             .roconst => (layout.const_vaddr + rel, layout.const_file_off + rel),
+            .eh_frame => (layout.eh_frame_vaddr + rel, layout.eh_frame_file_off + rel),
             .data => (layout.data_vaddr + rel, layout.data_file_off + rel),
             .bss => (layout.bss_vaddr + rel, 0u64),
         }
@@ -603,8 +840,10 @@ fn compute_macho64_link_plan(
                     va = p.vaddr + slot.def_offset.*.as(u64);
                     sect_idx = sec_buckets.get(p.leader_sec.index()).unwrap() match {
                         .text => layout.text_sect_idx,
+                        .text_cold => layout.text_cold_sect_idx,
                         .cstring => layout.cstring_sect_idx,
                         .roconst => layout.const_sect_idx,
+                        .eh_frame => layout.eh_frame_sect_idx,
                         .data => layout.data_sect_idx,
                         .bss => layout.bss_sect_idx,
                     }
@@ -617,26 +856,10 @@ fn compute_macho64_link_plan(
 
         if sym_got_rel_off.get(i).unwrap() is rel_off? do {
             let got_va = layout.got_vaddr + rel_off;
-            let got_fo = layout.got_file_off + rel_off;
             if got_base_vaddr == 0u64 {
                 got_base_vaddr = got_va;
             }
             sym_got_vaddrs.try_push(got_va)!;
-            if sym_dyn_ordinal.get(i).unwrap() is ord? do {
-                -- Compute next_stride_4b to next dynamic bind on the same VM page
-                var next_stride: u16 = 0u16;
-                if ord + 1usize < dyn_count {
-                    let next_sym = dyn_sym_indices.get(ord + 1usize).unwrap();
-                    let next_rel = sym_got_rel_off.get(next_sym).unwrap().unwrap_or(0u64);
-                    if (next_rel / page_size) == (rel_off / page_size) and next_rel > rel_off {
-                        next_stride = ((next_rel - rel_off) / 4u64).as(u16);
-                    }
-                }
-                let encoded_bind = encode_chained_ptr_64_bind(ord.as(u32), next_stride);
-                got_entries.try_push((got_fo, encoded_bind))!;
-            } else {
-                got_entries.try_push((got_fo, va))!;
-            }
         } else {
             sym_got_vaddrs.try_push(0u64)!;
         }
@@ -650,6 +873,33 @@ fn compute_macho64_link_plan(
             stub_entries.try_push((stub_fo, stub_va, got_va))!;
         } else {
             sym_stub_vaddrs.try_push(0u64)!;
+        }
+    }
+
+    -- Build unified per-page chained fixups across ALL GOT entries (both dynamic binds and local PIE rebases)
+    for gi in 0usize..got_sym_indices.len() {
+        let si = got_sym_indices.get(gi).unwrap();
+        let rel_off = sym_got_rel_off.get(si).unwrap().unwrap_or(0u64);
+        let got_fo = layout.got_file_off + rel_off;
+        var next_stride: u16 = 0u16;
+        if gi + 1usize < got_sym_indices.len() {
+            let next_si = got_sym_indices.get(gi + 1usize).unwrap();
+            let next_rel = sym_got_rel_off.get(next_si).unwrap().unwrap_or(0u64);
+            if (next_rel / page_size) == (rel_off / page_size) and next_rel > rel_off {
+                next_stride = ((next_rel - rel_off) / 4u64).as(u16);
+            }
+        }
+        if sym_dyn_ordinal.get(si).unwrap() is ord? do {
+            let encoded_bind = encode_chained_ptr_64_bind(ord.as(u32), next_stride);
+            got_entries.try_push((got_fo, encoded_bind))!;
+        } else {
+            let va = sym_vaddrs.get(si).unwrap();
+            let encoded_rebase = if va >= layout.text_seg_vaddr {
+                encode_chained_ptr_64_rebase(va - layout.text_seg_vaddr, next_stride)
+            } else {
+                encode_chained_ptr_64_rebase(0u64, next_stride)
+            }
+            got_entries.try_push((got_fo, encoded_rebase))!;
         }
     }
 
@@ -670,13 +920,22 @@ fn compute_macho64_link_plan(
     }
     for k in 0usize..undef_sym_indices.len() {
         let si = undef_sym_indices.get(k).unwrap();
+        let ord_u8 = if k < sym_import_ordinals.len() { sym_import_ordinals.get(k).unwrap() } else { 1u8 }
+        let is_weak = if k < sym_import_weak.len() { sym_import_weak.get(k).unwrap() } else { false }
+        let desc =
+            builtin
+                .math
+                .bit_or(
+                    builtin.math.wrapping_shl(ord_u8.as(u16), 8u32),
+                    if is_weak { N_WEAK_REF } else { 0u16 },
+                );
         macho_syms
             .try_push(
                 MachO64SymEntry {
                     strx: sym_strx.get(si).unwrap(),
                     n_type: builtin.math.bit_or(N_UNDF, N_EXT),
                     n_sect: NO_SECT,
-                    n_desc: 0x0100u16, -- library ordinal 1 (`libSystem.B.dylib`)
+                    n_desc: desc,
                     n_value: 0u64,
                 },
             )!;
@@ -697,6 +956,17 @@ fn compute_macho64_link_plan(
         }
     }
 
+    let island_slab_vaddr = if island_placed and island_bytes > 0u64 {
+        layout.text_vaddr + island_rel_off
+    } else {
+        0u64
+    }
+    let island_slab_file_off = if island_placed and island_bytes > 0u64 {
+        layout.text_file_off + island_rel_off
+    } else {
+        0u64
+    }
+
     MachO64LinkPlan {
         arch: macho_arch,
         elf_arch: elf_arch,
@@ -711,7 +981,13 @@ fn compute_macho64_link_plan(
         got_base_vaddr: got_base_vaddr,
         got_entries: got_entries,
         stub_entries: stub_entries,
+        island_slab_vaddr: island_slab_vaddr,
+        island_slab_file_off: island_slab_file_off,
+        island_slab_bytes: if island_placed { island_bytes } else { 0u64 },
+        islands: Vec<MachOArm64IslandEntry>.new(),
+        island_sites: Vec<AArch64VeneerSite>.new(),
         fixups_bytes: fixups_bytes,
+        function_starts_bytes: function_starts_bytes,
         macho_syms: macho_syms,
         nlocalsym: nlocalsym,
         nextdefsym: nextdefsym,
@@ -728,6 +1004,140 @@ fn compute_macho64_link_plan(
         ipra_saved_bytes: collected.ipra_saved_bytes,
         live_cgu_count: live_cgu_count,
         codesig_ident: ident_owned,
+    }
+}
+
+fn is_arm64_branch26_reloc(rel: CompactReloc) -> bool {
+    if decode_macho_compact_reloc(rel) is mk? do {
+        return mk == ARM64_RELOC_BRANCH26;
+    }
+    let rk = compact_reloc_kind(rel);
+    rk == R_AARCH64_CALL26 or rk == R_AARCH64_JUMP26
+}
+
+fn resolve_macho_arm64_branch_target(plan: *MachO64LinkPlan, cgu_idx: usize, rel: CompactReloc) -> ?u64 {
+    let sec_base = plan.cgu_sec_base.get(cgu_idx).unwrap();
+    let imp_ids = plan.cgu_import_sym_ids.get_ref(cgu_idx)?;
+    let base_va = rel.target match {
+        .local { index } => {
+            let tgt_gidx = sec_base + index.as(usize);
+            if tgt_gidx < plan.placed_sections.len() {
+                plan.placed_sections.get(tgt_gidx).unwrap().vaddr
+            } else {
+                return null;
+            }
+        },
+        .imported { index } => {
+            let imp_idx = index.as(usize);
+            return null while imp_idx >= imp_ids.len();
+            let gid = imp_ids.get(imp_idx).unwrap();
+            let va = plan.sym_vaddrs.get(gid.index()).unwrap();
+            let sva = plan.sym_stub_vaddrs.get(gid.index()).unwrap();
+            if va == 0u64 and sva != 0u64 { sva } else { va }
+        },
+    }
+    let res = (base_va.as(i64) +% rel.addend.as(i64))'bitvec.as(u64);
+    res
+}
+
+fn scan_macho_arm64_out_of_range_relocs(
+    plan: *MachO64LinkPlan,
+    cgu_idx: usize,
+    relocs: Slice<CompactReloc>,
+    first_caller: *?usize,
+    unique_targets: *Vec<u64>,
+) -> !AllocErr void {
+    let sec_base = plan.cgu_sec_base.get(cgu_idx).unwrap();
+    for ri in 0usize..relocs.len() {
+        let rel = relocs[ri].*;
+        continue while not is_arm64_branch26_reloc(rel);
+        let gidx = sec_base + rel.section_idx.as(usize);
+        continue while gidx >= plan.placed_sections.len();
+        let p = plan.placed_sections.get(gidx).unwrap();
+        continue while not p.alive or p.leader_sec.index() != gidx;
+        let tgt_va? = resolve_macho_arm64_branch_target(plan, cgu_idx, rel) else { continue; }
+        let place_va = p.vaddr + rel.offset.as(u64);
+        continue while macho64_arm64_branch26_in_range(place_va, tgt_va);
+        if first_caller.*.is_none() {
+            first_caller.* = gidx;
+        }
+        var seen = false;
+        for ui in 0usize..unique_targets.len() {
+            if unique_targets.get(ui).unwrap() == tgt_va {
+                seen = true;
+                break;
+            }
+        }
+        if not seen {
+            unique_targets.try_push(tgt_va)!;
+        }
+    }
+}
+
+fn record_macho_arm64_islands_for_cgu(
+    plan: *MachO64LinkPlan,
+    cgu_idx: usize,
+    relocs: Slice<CompactReloc>,
+) -> ![AllocErr, HydrateErr] void {
+    let sec_base = plan.cgu_sec_base.get(cgu_idx).unwrap();
+    for ri in 0usize..relocs.len() {
+        let rel = relocs[ri].*;
+        continue while not is_arm64_branch26_reloc(rel);
+        let gidx = sec_base + rel.section_idx.as(usize);
+        continue while gidx >= plan.placed_sections.len();
+        let p = plan.placed_sections.get(gidx).unwrap();
+        continue while not p.alive or p.leader_sec.index() != gidx;
+        let tgt_va? = resolve_macho_arm64_branch_target(plan, cgu_idx, rel) else { continue; }
+        let place_va = p.vaddr + rel.offset.as(u64);
+        continue while macho64_arm64_branch26_in_range(place_va, tgt_va);
+
+        var existing: ?u64 = null;
+        for vi in 0usize..plan.islands.len() {
+            let ie = plan.islands.get(vi).unwrap();
+            if ie.target_vaddr == tgt_va {
+                existing = ie.island_vaddr;
+                break;
+            }
+        }
+        let island_va = if existing is found? do {
+            found
+        } else {
+            let next_off = plan.islands.len().as(u64) * MACHO_ARM64_ISLAND_BYTES;
+            return error HydrateErr.RelocationOverflow while next_off + MACHO_ARM64_ISLAND_BYTES
+                > plan.island_slab_bytes.*;
+            let va = plan.island_slab_vaddr.* + next_off;
+            let fo = plan.island_slab_file_off.* + next_off;
+            plan
+                .islands
+                .try_push(
+                    MachOArm64IslandEntry { target_vaddr: tgt_va, island_vaddr: va, island_file_off: fo },
+                )!;
+            va
+        }
+        plan
+            .island_sites
+            .try_push(
+                AArch64VeneerSite {
+                    cgu_idx: cgu_idx,
+                    section_idx: rel.section_idx,
+                    offset: rel.offset,
+                    veneer_vaddr: island_va,
+                },
+            )!;
+    }
+}
+
+fn emit_macho64_arm64_islands(image: Slice<u8>, plan: *MachO64LinkPlan) -> !HydrateErr void {
+    for i in 0usize..plan.islands.len() {
+        let isl = plan.islands.get(i).unwrap();
+        let bytes =
+            build_macho64_arm64_branch_island(isl.island_vaddr, isl.target_vaddr).use(macho_to_hydrate)!;
+        let off = isl.island_file_off.as(usize);
+        let end? = off.checked_add(16usize) else { return error HydrateErr.RelocationOverflow; }
+        return error HydrateErr.RelocationOverflow while end > image.len();
+        for b in 0usize..16usize {
+            image[off + b].* = bytes[b].*;
+        }
     }
 }
 
@@ -817,7 +1227,16 @@ fn relocate_macho64_section_slice(
 
         let patch_off = rel.offset.as(usize);
         let place_vaddr = p.vaddr + rel.offset.as(u64);
-        let addend = rel.addend.as(i64);
+        var eff_sym_va = sym_va;
+        var eff_stub_va = stub_va;
+        var addend = rel.addend.as(i64);
+        if elf_arch == .aarch64 and is_arm64_branch26_reloc(rel) {
+            if plan.lookup_island_vaddr(cgu_idx, local_sec_idx, rel.offset) is island_va? do {
+                eff_sym_va = island_va;
+                eff_stub_va = 0u64;
+                addend = 0i64;
+            }
+        }
 
         if macho_kind_opt is mk? do {
             apply_macho64_reloc_for_arch(
@@ -825,11 +1244,11 @@ fn relocate_macho64_section_slice(
                 sec_buf,
                 patch_off,
                 mk,
-                sym_va,
+                eff_sym_va,
                 addend,
                 place_vaddr,
                 got_va,
-                stub_va,
+                eff_stub_va,
                 relax_got_local,
             )
                 .use(macho_to_hydrate)!;
@@ -839,12 +1258,12 @@ fn relocate_macho64_section_slice(
                 sec_buf,
                 patch_off,
                 compact_reloc_kind(rel),
-                sym_va,
+                eff_sym_va,
                 addend,
                 place_vaddr,
                 got_va,
                 plan.got_base_vaddr.*,
-                stub_va,
+                eff_stub_va,
                 relax_got_local,
             )
                 .use(elf_to_hydrate)!;
@@ -951,7 +1370,39 @@ where
         hdr_ptrs.try_push(products[order.get(i).unwrap()].*.header)!;
     }
 
-    let plan = compute_macho64_link_plan(hdr_ptrs.as_slice(), strings, config)!;
+    var plan = compute_macho64_link_plan(hdr_ptrs.as_slice(), strings, config)!;
+    if plan.elf_arch == .aarch64 {
+        var first_caller: ?usize = null;
+        var unique_targets = Vec<u64>.new();
+        for sorted_i in 0usize..n {
+            let prod = products[order.get(sorted_i).unwrap()].*;
+            let .native_sections { sections: _, relocs, debug_bytes: _ } = prod.payload else { continue; }
+            scan_macho_arm64_out_of_range_relocs(
+                plan.ref,
+                sorted_i,
+                relocs.as_slice(),
+                first_caller.ref,
+                unique_targets.ref,
+            )!;
+        }
+        if not unique_targets.is_empty() {
+            plan =
+                compute_macho64_link_plan(
+                    hdr_ptrs.as_slice(),
+                    strings,
+                    config,
+                    .island_after_sec = first_caller,
+                    .island_slot_count = unique_targets.len(),
+                )!;
+            for sorted_i in 0usize..n {
+                let prod = products[order.get(sorted_i).unwrap()].*;
+                let .native_sections { sections: _, relocs, debug_bytes: _ } = prod.payload else {
+                    continue;
+                }
+                record_macho_arm64_islands_for_cgu(plan.ref, sorted_i, relocs.as_slice())!;
+            }
+        }
+    }
     var image = alloc_zeroed_bytes(plan.layout.total_file_bytes.as(usize))!;
     let dylibs = dylib_views(plan.dylib_paths.ref)!;
 
@@ -968,9 +1419,11 @@ where
         dylibs.as_slice(),
         plan.stubs_indirect_idx,
         plan.got_indirect_idx,
+        .function_starts_bytes = plan.function_starts_bytes.as_slice(),
     )
         .use(macho_to_hydrate)!;
     emit_macho64_got_and_stubs(image.as_slice(), plan.ref)!;
+    emit_macho64_arm64_islands(image.as_slice(), plan.ref)!;
 
     for sorted_i in 0usize..n {
         let orig_i = order.get(sorted_i).unwrap();
@@ -1070,7 +1523,75 @@ where
         hdr_ptrs.try_push(decoded_r0.get_ref(order.get(i).unwrap()).unwrap().header)!;
     }
 
-    let plan = compute_macho64_link_plan(hdr_ptrs.as_slice(), strings, config)!;
+    var plan = compute_macho64_link_plan(hdr_ptrs.as_slice(), strings, config)!;
+    if plan.elf_arch == .aarch64 {
+        var first_caller: ?usize = null;
+        var unique_targets = Vec<u64>.new();
+        for sorted_i in 0usize..n {
+            let orig_i = order.get(sorted_i).unwrap();
+            let r0_ref = decoded_r0.get_ref(orig_i).unwrap();
+            let wire = r0_ref.header.wire.*;
+            let src = flprod_sources[orig_i].*;
+            let r1_start = wire.region1_offset.as(usize);
+            let r1_end? = r1_start.checked_add(wire.region1_bytes.as(usize)) else {
+                return error HydrateErr.CorruptProductFormat;
+            }
+            let r1_slice? = src.slice(r1_start, r1_end) else {
+                return error HydrateErr.CorruptProductFormat;
+            }
+            let r1 = decode_flprod_region1(
+                r1_slice,
+                r0_ref.header.section_tocs.as_slice(),
+                r0_ref.reloc_count.*,
+                r0_ref.relocs_rel_off.*,
+            )! {
+                AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
+                AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
+                _ => return error HydrateErr.CorruptProductFormat,
+            }
+            scan_macho_arm64_out_of_range_relocs(
+                plan.ref,
+                sorted_i,
+                r1.relocs.as_slice(),
+                first_caller.ref,
+                unique_targets.ref,
+            )!;
+        }
+        if not unique_targets.is_empty() {
+            plan =
+                compute_macho64_link_plan(
+                    hdr_ptrs.as_slice(),
+                    strings,
+                    config,
+                    .island_after_sec = first_caller,
+                    .island_slot_count = unique_targets.len(),
+                )!;
+            for sorted_i in 0usize..n {
+                let orig_i = order.get(sorted_i).unwrap();
+                let r0_ref = decoded_r0.get_ref(orig_i).unwrap();
+                let wire = r0_ref.header.wire.*;
+                let src = flprod_sources[orig_i].*;
+                let r1_start = wire.region1_offset.as(usize);
+                let r1_end? = r1_start.checked_add(wire.region1_bytes.as(usize)) else {
+                    return error HydrateErr.CorruptProductFormat;
+                }
+                let r1_slice? = src.slice(r1_start, r1_end) else {
+                    return error HydrateErr.CorruptProductFormat;
+                }
+                let r1 = decode_flprod_region1(
+                    r1_slice,
+                    r0_ref.header.section_tocs.as_slice(),
+                    r0_ref.reloc_count.*,
+                    r0_ref.relocs_rel_off.*,
+                )! {
+                    AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
+                    AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
+                    _ => return error HydrateErr.CorruptProductFormat,
+                }
+                record_macho_arm64_islands_for_cgu(plan.ref, sorted_i, r1.relocs.as_slice())!;
+            }
+        }
+    }
     var image = alloc_zeroed_bytes(plan.layout.total_file_bytes.as(usize))!;
     let dylibs = dylib_views(plan.dylib_paths.ref)!;
 
@@ -1087,9 +1608,11 @@ where
         dylibs.as_slice(),
         plan.stubs_indirect_idx,
         plan.got_indirect_idx,
+        .function_starts_bytes = plan.function_starts_bytes.as_slice(),
     )
         .use(macho_to_hydrate)!;
     emit_macho64_got_and_stubs(image.as_slice(), plan.ref)!;
+    emit_macho64_arm64_islands(image.as_slice(), plan.ref)!;
 
     for sorted_i in 0usize..n {
         let orig_i = order.get(sorted_i).unwrap();
@@ -1301,8 +1824,10 @@ pub fn link_macho64_object(
         }
         let (sectname, segname, flags) = classify_macho_section(toc.kind, sname) match {
             .text => ("__text", "__TEXT", code_flags),
+            .text_cold => ("__text_cold", "__TEXT", code_flags),
             .cstring => ("__cstring", "__TEXT", S_CSTRING_LITERALS),
             .roconst => ("__const", "__TEXT", S_REGULAR),
+            .eh_frame => ("__eh_frame", "__TEXT", S_REGULAR),
             .data => ("__data", "__DATA", S_REGULAR),
             .bss => ("__bss", "__DATA", S_ZEROFILL),
         }

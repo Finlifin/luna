@@ -1,0 +1,103 @@
+use std.prelude.*;
+
+pub const MACHO_DWARF_SEGMENT: str = "__DWARF";
+pub const MACHO_TEXT_SEGMENT: str = "__TEXT";
+pub const MACHO_MAX_SECTNAME_BYTES: usize = 16usize;
+
+pub enum DebugFormat {
+    elf,
+    mach_o,
+}
+
+derive Clone, Copy, Eq, Debug for DebugFormat;
+
+pub enum DebugSectionKind {
+    debug_info,
+    debug_abbrev,
+    debug_line,
+    debug_str,
+    debug_ranges,
+    debug_aranges,
+    debug_loc,
+    debug_frame,
+    debug_line_str,
+    debug_rnglists,
+    debug_loclists,
+    debug_str_offsets,
+    debug_addr,
+    eh_frame,
+    eh_frame_hdr,
+    compact_unwind,
+}
+
+derive Clone, Copy, Eq, Debug for DebugSectionKind;
+
+pub struct DebugSectionName {
+    pub segment: ?str,
+    pub section: str,
+}
+
+derive Clone, Copy, Eq, Debug for DebugSectionName;
+
+impl AsCell for DebugSectionName {
+    spec fn as_cell(self) -> MemoryView = union_view(self.segment, self.section);
+}
+
+impl DebugSectionName {
+    pub fn is_valid_macho_name(self) -> bool {
+        let seg_ok = self.segment match {
+            seg? => seg.byte_length() <= MACHO_MAX_SECTNAME_BYTES.as(u64),
+            null => true,
+        }
+        seg_ok and self.section.byte_length() <= MACHO_MAX_SECTNAME_BYTES.as(u64)
+    }
+}
+
+impl DebugSectionKind {
+    pub pure fn section_name(self, format: DebugFormat) -> DebugSectionName {
+        format match {
+            .elf =>
+                DebugSectionName {
+                    segment: null,
+                    section: self match {
+                        .debug_info => ".debug_info",
+                        .debug_abbrev => ".debug_abbrev",
+                        .debug_line => ".debug_line",
+                        .debug_str => ".debug_str",
+                        .debug_ranges => ".debug_ranges",
+                        .debug_aranges => ".debug_aranges",
+                        .debug_loc => ".debug_loc",
+                        .debug_frame => ".debug_frame",
+                        .debug_line_str => ".debug_line_str",
+                        .debug_rnglists => ".debug_rnglists",
+                        .debug_loclists => ".debug_loclists",
+                        .debug_str_offsets => ".debug_str_offsets",
+                        .debug_addr => ".debug_addr",
+                        .eh_frame => ".eh_frame",
+                        .eh_frame_hdr => ".eh_frame_hdr",
+                        .compact_unwind => ".eh_frame",
+                    },
+                },
+            .mach_o =>
+                self match {
+                    .debug_info => DebugSectionName { segment: MACHO_DWARF_SEGMENT, section: "__debug_info" },
+                    .debug_abbrev => DebugSectionName { segment: MACHO_DWARF_SEGMENT, section: "__debug_abbrev" },
+                    .debug_line => DebugSectionName { segment: MACHO_DWARF_SEGMENT, section: "__debug_line" },
+                    .debug_str => DebugSectionName { segment: MACHO_DWARF_SEGMENT, section: "__debug_str" },
+                    .debug_ranges => DebugSectionName { segment: MACHO_DWARF_SEGMENT, section: "__debug_ranges" },
+                    .debug_aranges => DebugSectionName { segment: MACHO_DWARF_SEGMENT, section: "__debug_aranges" },
+                    .debug_loc => DebugSectionName { segment: MACHO_DWARF_SEGMENT, section: "__debug_loc" },
+                    .debug_frame => DebugSectionName { segment: MACHO_DWARF_SEGMENT, section: "__debug_frame" },
+                    .debug_line_str => DebugSectionName { segment: MACHO_DWARF_SEGMENT, section: "__debug_line_str" },
+                    .debug_rnglists => DebugSectionName { segment: MACHO_DWARF_SEGMENT, section: "__debug_rnglists" },
+                    .debug_loclists => DebugSectionName { segment: MACHO_DWARF_SEGMENT, section: "__debug_loclists" },
+                    -- Truncated to 16 bytes per Mach-O `section_64.sectname[16]` ABI.
+                    .debug_str_offsets => DebugSectionName { segment: MACHO_DWARF_SEGMENT, section: "__debug_str_offs" },
+                    .debug_addr => DebugSectionName { segment: MACHO_DWARF_SEGMENT, section: "__debug_addr" },
+                    .eh_frame => DebugSectionName { segment: MACHO_TEXT_SEGMENT, section: "__eh_frame" },
+                    .eh_frame_hdr => DebugSectionName { segment: MACHO_TEXT_SEGMENT, section: "__eh_frame" },
+                    .compact_unwind => DebugSectionName { segment: MACHO_TEXT_SEGMENT, section: "__unwind_info" },
+                },
+        }
+    }
+}

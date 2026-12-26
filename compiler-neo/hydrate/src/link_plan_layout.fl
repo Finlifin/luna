@@ -128,7 +128,7 @@ fn section_align_bytes(headers: Slice<*CguProductHeader>, p: PlacedSection, min_
     builtin.math.wrapping_shl(1u64, clamped_log2.as(u32)).max(min_align)
 }
 
-fn compute_hot_text_order(
+pub fn compute_hot_text_order(
     headers: Slice<*CguProductHeader>,
     placed: Slice<PlacedSection>,
     cgu_sec_base: Slice<usize>,
@@ -954,10 +954,7 @@ pub fn layout_collected_link_graph(
             let got_va = sym_got_vaddrs.get(sym_i).unwrap();
             let plt_va = elf_layout.plt_vaddr + (dj * 16usize).as(u64);
             let sym_idx_u64 = (dj + 1usize).as(u64);
-            let r_info =
-                builtin
-                    .math
-                    .bit_or(builtin.math.wrapping_shl(sym_idx_u64, 32u32), glob_dat_type);
+            let r_info = builtin.math.bit_or(builtin.math.wrapping_shl(sym_idx_u64, 32u32), glob_dat_type);
             push_u64_le(rela_dyn.ref, got_va)!;
             push_u64_le(rela_dyn.ref, r_info)!;
             push_u64_le(rela_dyn.ref, 0u64)!;

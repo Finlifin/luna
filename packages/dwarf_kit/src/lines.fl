@@ -1,19 +1,20 @@
 use binary_kit.{BinaryErr, Cursor}
 use builtin.fmt.ByteWriter;
 use codec_base.{encode_sleb128_i64_into, encode_varint_u64_into}
+use registers.DwarfArch;
 use unit.{DebugUnit, DwarfErr, Routine, finish, string}
 
-fn header(out: *Cursor, source: str) -> !BinaryErr void {
+fn header(out: *Cursor, source: str, .min_insn_len: u8 = 1u8) -> !BinaryErr void {
     out.put(4usize, 0u64)!;
     out.put(2usize, 4u64)!;
     out.put(4usize, 0u64)!;
 
     -- Minimum instruction length, maximum operations, is_stmt,
     -- line base (-5), line range and first special opcode.
-    const parameters = [1u8, 1u8, 1u8, 251u8, 14u8, 13u8];
+    let parameters = [min_insn_len, 1u8, 1u8, 251u8, 14u8, 13u8];
     const operands = [0u8, 1u8, 1u8, 1u8, 1u8, 0u8, 0u8, 0u8, 1u8, 0u8, 0u8, 1u8];
-    inline for byte in parameters {
-        out.write_byte(byte)!;
+    for i in 0usize..parameters.len() {
+        out.write_byte(parameters[i].*)!;
     }
     inline for byte in operands {
         out.write_byte(byte)!;
@@ -26,13 +27,18 @@ fn header(out: *Cursor, source: str) -> !BinaryErr void {
     out.write_at(6usize, 4usize, out.position().as(u64) - 10u64)
 }
 
-fn advance(out: *Cursor, delta: u64) -> !BinaryErr void {
+fn advance(out: *Cursor, delta: u64, min_insn_len: u8) -> ![DwarfErr, BinaryErr] void {
     return while delta == 0u64;
+    let step = min_insn_len.as(u64);
+    return error DwarfErr.InvalidRange while step == 0u64 or (delta % step) != 0u64;
     out.write_byte(2u8)!;
-    let _ = encode_varint_u64_into(delta, out)!;
+    let _ = encode_varint_u64_into(delta / step, out)!;
 }
 
-fn sequence(out: *Cursor, routine: Routine) -> ![DwarfErr, BinaryErr] void {
+fn sequence(out: *Cursor, routine: Routine, .min_insn_len: u8 = 1u8) -> ![DwarfErr, BinaryErr] void {
+    let step = min_insn_len.as(u64);
+    return error DwarfErr.InvalidRange while step == 0u64 or (routine.start % step) != 0u64 or (routine.end % step) != 0u64;
+
     -- DW_LNE_set_address, followed by absolute machine address.
     const begin = [0u8, 9u8, 2u8];
     inline for byte in begin {
@@ -44,7 +50,7 @@ fn sequence(out: *Cursor, routine: Routine) -> ![DwarfErr, BinaryErr] void {
     var column = 0u32;
     for i in 0usize..routine.rows.len() {
         let row? = routine.rows.get(i) else { return error DwarfErr.Empty; }
-        advance(out, row.address - pc)!;
+        advance(out, row.address - pc, min_insn_len)!;
         pc = row.address;
         if row.number.as(i64) != line {
             out.write_byte(3u8)!;
@@ -58,11 +64,22 @@ fn sequence(out: *Cursor, routine: Routine) -> ![DwarfErr, BinaryErr] void {
         }
         out.write_byte(1u8)!;
     }
-    advance(out, routine.end - pc)!;
+    advance(out, routine.end - pc, min_insn_len)!;
 
     -- DW_LNE_end_sequence resets all line machine registers.
     const end = [0u8, 1u8, 1u8];
     inline for byte in end {
         out.write_byte(byte)!;
     }
+}
+
+fn write_unit_lines_with_arch(unit: DebugUnit, arch: DwarfArch, output: Slice<u8>) -> ![DwarfErr, BinaryErr] usize {
+    let min_insn = arch.code_alignment_factor();
+    let out = Cursor.new(output);
+    header(out.ref, unit.source, .min_insn_len = min_insn)!;
+    for i in 0usize..unit.routines.len() {
+        let routine? = unit.routines.get(i) else { return error DwarfErr.Empty; }
+        sequence(out.ref, routine, .min_insn_len = min_insn)!;
+    }
+    finish(out.ref)!
 }
