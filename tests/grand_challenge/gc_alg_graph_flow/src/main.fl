@@ -1,5 +1,6 @@
 pub use alg_001.{Arc, FlowErr, MaxFlow}
 pub use alg_002.{CostArc, FlowInfeasibleErr, MinCostFlow}
+pub use alg_003.{Basis, Pivot, SimplexFlowErr}
 pub use alg_004.{Edge, GraphErr, Matching, Pairs, Vertex, on_pair}
 use alg_006;
 pub use alg_007.{CfgArc, CfgErr, LtTree, LtVertex, Regions, Targets}
@@ -11,6 +12,8 @@ pub fn main() -> i32 {
     report_word("ALG-001", EXPECTED, alg_001.run());
     const COST: Digest256 = expected_digest([alg_002.EXPECTED]);
     report_word("ALG-002", COST, alg_002.run());
+    const SIMPLEX: Digest256 = expected_digest([alg_003.EXPECTED]);
+    report_word("ALG-003", SIMPLEX, alg_003.run());
     const MATCHING: Digest256 = expected_digest([alg_004.EXPECTED]);
     report_word("ALG-004", MATCHING, alg_004.run());
     const MATROID: Digest256 = expected_digest([alg_006.EXPECTED]);

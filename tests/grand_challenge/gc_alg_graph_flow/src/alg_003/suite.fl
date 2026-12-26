@@ -1,0 +1,173 @@
+use alg_002.{CostArc, MinCostFlow}
+use alg_003.{Basis, SimplexFlowErr}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use meta;
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+const GRAPH: meta.List<CostArc> =
+    [
+        CostArc { tail: 0, head: 1, capacity: 4, cost: 3 },
+        CostArc { tail: 1, head: 2, capacity: 3, cost: 1 },
+        CostArc { tail: 0, head: 2, capacity: 4, cost: 7 },
+        CostArc { tail: 1, head: 0, capacity: 2, cost: -6 },
+        CostArc { tail: 2, head: 2, capacity: 1, cost: -9 },
+    ];
+
+-- Eliminate the tree variables by conservation. The remaining free
+-- variables are the indirect flow, reverse circulation and self-loop.
+pure comptime fn reference() -> u64 {
+    var best = 100i64;
+    for x in 0i64..=3i64 {
+        for y in 0i64..=2i64 {
+            continue while x + y > 4i64;
+            for z in 0i64..=1i64 {
+                let value = 3i64 * (x + y) + x + 7i64 * (4i64 - x) - 6i64 * y - 9i64 * z;
+                if value < best {
+                    best = value;
+                }
+            }
+        }
+    }
+    (100i64 + best).as(u64)
+}
+
+pub const EXPECTED: u64 = reference();
+
+struct Fixture {}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        let b: Array<i64, 3> = [4, 0, -4];
+        let edges = Array<CostArc, 5>.from_comptime_list(GRAPH);
+        let tree =
+            Basis<.A = A, .allocator = allocator>.start(b.as_slice(), edges.as_slice())! {
+                SimplexFlowErr.BadEndpoint or SimplexFlowErr.Infeasible or SimplexFlowErr.IndexSpace or SimplexFlowErr.Imbalanced => unreachable(),
+            }!;
+        assert(tree.verify_invariants());
+        let before = tree.snapshot()!;
+        let p = tree.begin<tree.ref>();
+        assert(tree.commit<tree.ref>(p));
+        let value = tree.solve<tree.ref>().unwrap();
+        assert(tree.verify_invariants() and tree.pivots() > 1usize);
+        assert(tree.flow(4usize).unwrap() == 1u64 and tree.flow(5usize) matches null);
+        let result = tree.snapshot()!;
+        assert(before[4usize].* == 0u64 and result[4usize].* == 1u64);
+        (100i128 + value).as(u64)
+    }
+}
+
+struct Instance {
+    arcs: Array<CostArc, 6>,
+    b: Array<i64, 3>,
+}
+
+impl Draw for Instance {
+    fn draw() -> #Random !TestErr Self {
+        let arcs = Array<CostArc, 6>.from_repeat(CostArc { tail: 0usize, head: 0usize, capacity: 0u64, cost: 0i32 });
+        for i in 0usize..6usize {
+            arcs[i]
+                .* = CostArc {
+                tail: (Random()# % 3u64).as(usize),
+                head: (Random()# % 3u64).as(usize),
+                capacity: Random()# % 3u64,
+                cost: (Random()# % 11u64).as(i32) - 5i32,
+            }
+        }
+        let units = (Random()# % 3u64).as(i64);
+        Self { arcs: arcs, b: [units, 0i64, -units] }
+    }
+}
+
+struct Optimize {
+    valid: bool,
+}
+
+impl NaiveOracle<Instance, i128> for Optimize {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, x: *Instance) -> i128 {
+        let tree = Basis.start(x.b.as_slice(), x.arcs.as_slice()).unwrap();
+        let result = tree.solve<tree.ref>()! {
+            SimplexFlowErr.Infeasible => return i128.MAX,
+            _ => unreachable(),
+        }
+        let f = Array<u64, 6>.from_repeat(0u64);
+        for i in 0usize..6usize {
+            f[i].* = tree.flow(i).unwrap();
+        }
+        let proof = MinCostFlow.certify(x.b.as_slice(), x.arcs.as_slice(), f.as_slice()).unwrap();
+        self.valid.* = tree.verify_invariants() and proof.cost() == result;
+        result
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct Exhaust {
+    visited: usize,
+}
+
+impl NaiveOracle<Instance, i128> for Exhaust {
+    fn initial() -> Self = Self { visited: 1usize }
+
+    fn apply(*self, x: *Instance) -> i128 {
+        var total = 1u64;
+        for i in 0usize..6usize {
+            total *= x.arcs[i].capacity.* + 1u64;
+        }
+        self.visited.* = 0usize;
+        var best = i128.MAX;
+        for mask in 0u64..total {
+            var rest = mask;
+            let b = x.b.*;
+            var cost = 0i128;
+            for j in 0usize..6usize {
+                let e = x.arcs[j].*;
+                let f = (rest % (e.capacity + 1u64)).as(i64);
+                rest /= e.capacity + 1u64;
+                b[e.tail].* -= f;
+                b[e.head].* += f;
+                cost += f.as(i128) * e.cost.as(i128);
+            }
+            if b[0usize].* == 0i64 and b[1usize].* == 0i64 and b[2usize].* == 0i64 {
+                best = best.min(cost);
+            }
+            self.visited.* += 1usize;
+        }
+        best
+    }
+
+    fn verify_invariants(*self) -> bool = self.visited.* > 0usize and self.visited.* <= 729usize;
+}
+
+pub fn run() -> u64 {
+    let scratch = scratch_bytes(32768usize);
+    assert(check_allocators(Fixture, scratch.as_slice()).unwrap() > 0usize);
+    assert(check_oracle(Optimize, Exhaust, Instance, i128, .seed = 3u64, .label = "ALG-003").unwrap() matches null);
+    let word = Fixture.run();
+    assert(word == EXPECTED);
+    word
+}
+
+test networks {
+    assert(run() == 107u64);
+}
+
+test artificial_tree {
+    let b: Array<i64, 3> = [1, 0, -1];
+    let e: Array<CostArc, 1> = [CostArc { tail: 0usize, head: 1usize, capacity: 1u64, cost: 1i32 }];
+    let t = Basis.start(b.as_slice(), e.as_slice()).unwrap();
+    assert(t.solve<t.ref>() matches error SimplexFlowErr.Infeasible);
+    assert(t.verify_invariants());
+    b[2usize].* = 0i64;
+    assert(Basis.start(b.as_slice(), e.as_slice()) matches error SimplexFlowErr.Imbalanced);
+    e[0usize].head.* = 3usize;
+    assert(Basis.start(b.as_slice(), e.as_slice()) matches error SimplexFlowErr.BadEndpoint);
+}
