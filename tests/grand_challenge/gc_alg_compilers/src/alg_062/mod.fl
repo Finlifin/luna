@@ -1,0 +1,474 @@
+use bitset.{BitSet, low_mask_u64, words_for_bits}
+use soa_kit.{SoaRecord, SoaVec}
+use std.mem.deliver_domain_alloc;
+use std.prelude.*;
+pub use suite.{EXPECTED, run}
+
+pub struct Arc {
+    pub source: usize,
+    pub target: usize,
+}
+
+derive Clone, Copy for Arc;
+
+-- A normalized block evaluates each listed pure expression at entry
+-- and invalidates expressions affected by its definitions on the way out.
+pub struct Facts {
+    pub uses: u64,
+    pub kills: u64,
+}
+
+derive Clone, Copy for Facts;
+
+pub struct Placement {
+    pub insert: u64,
+    pub replace: u64,
+}
+
+derive Clone, Copy, Eq, SoaRecord for Placement;
+
+pub enum MotionErr {
+    BadShape,
+    BadEdge,
+    Disconnected,
+    NoExit,
+}
+
+derive Clone, Copy, Eq, Debug for MotionErr;
+
+pub struct Motion
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private actions: SoaVec<Placement, .A = A, .allocator = allocator>,
+    private blocks: usize,
+    private words: usize,
+    private last: u64,
+}
+
+enum Kind {
+    block,
+    edge,
+}
+
+derive Clone, Copy, Eq for Kind;
+
+pure comptime fn Location(tag: Symbol) -> Type {
+    tag match {
+        .block => usize,
+        .edge => usize,
+        _ => NoReturn,
+    }
+}
+
+struct Domain {
+    blocks: usize,
+}
+
+struct Site where quote owner: *Domain {
+    id: u32,
+}
+
+impl VariantPatternView for Site<owner> where quote owner: *Domain {
+    assoc Tag: Type = Kind;
+    assoc View: pure comptime fn(Symbol) -> Type = Location;
+
+    fn variant_pattern_view_tag(*self) -> Kind {
+        if self.id.*.as(usize) < owner.blocks.* { .block } else { .edge }
+    }
+
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
+        inline if tag == .block { self.id.*.as(usize) } else { self.id.*.as(usize) - owner.blocks.* }
+    }
+}
+
+-- The domain is frozen during normalization. IDs and the block/edge
+-- boundary do not depend on any of the mutable dataflow columns.
+unsafe impl StableVariantPatternView for Site<owner> where quote owner: *Domain {}
+
+struct Neighborhood {
+    begin: usize,
+    middle: usize,
+    end: usize,
+}
+
+derive Clone, Copy, SoaRecord for Neighborhood;
+
+struct Flow {
+    uses: u64,
+    kills: u64,
+    anticipated: u64,
+    available: u64,
+    postponed: u64,
+    latest: u64,
+    needed: u64,
+}
+
+derive Clone, Copy, SoaRecord for Flow;
+
+struct Network
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    rows: SoaVec<Neighborhood, .A = A, .allocator = allocator>,
+    extra: Vec<u32, .A = A, .allocator = allocator>,
+}
+
+impl Network<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn build(n: usize, arcs: Slice<Arc>) -> ![AllocErr, MotionErr] Self {
+        return error MotionErr.BadShape while n > 0xFFFF_FFFFusize or arcs.len() > 0xFFFF_FFFFusize - n;
+        let count = n + arcs.len();
+        let cursor = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(count * 2usize)!;
+        for i in 0usize..(count * 2usize) {
+            cursor.try_push(0usize)!;
+        }
+        for i in 0usize..arcs.len() {
+            let e = arcs[i].*;
+            return error MotionErr.BadEdge while e.source >= n or e.target >= n or e.target == 0usize;
+            let mid = n + i;
+            cursor[2usize * e.source + 1usize].* += 1usize;
+            cursor[2usize * e.target].* += 1usize;
+            cursor[2usize * mid].* = 1usize;
+            cursor[2usize * mid + 1usize].* = 1usize;
+        }
+        let rows = SoaVec<Neighborhood, .A = A, .allocator = alloc>.try_with_capacity(count)!;
+        var offset = 0usize;
+        for v in 0usize..count {
+            let split = offset + cursor[2usize * v].*;
+            let end = split + cursor[2usize * v + 1usize].*;
+            rows.try_push(Neighborhood { begin: offset, middle: split, end: end })!;
+            cursor[2usize * v].* = offset;
+            cursor[2usize * v + 1usize].* = split;
+            offset = end;
+        }
+        let extra = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(offset)!;
+        for i in 0usize..offset {
+            extra.try_push(0u32)!;
+        }
+        for i in 0usize..arcs.len() {
+            let e = arcs[i].*;
+            let mid = n + i;
+            let a = 2usize * e.source + 1usize;
+            let b = 2usize * e.target;
+            extra[cursor[a].*].* = mid.as(u32);
+            extra[cursor[b].*].* = mid.as(u32);
+            cursor[a].* += 1usize;
+            cursor[b].* += 1usize;
+            extra[cursor[2usize * mid].*].* = e.source.as(u32);
+            extra[cursor[2usize * mid + 1usize].*].* = e.target.as(u32);
+        }
+        let graph = Self { rows: rows, extra: extra }
+        return error MotionErr.Disconnected while not graph.covers(cursor.as_slice(), false)!;
+        return error MotionErr.NoExit while not graph.covers(cursor.as_slice(), true)!;
+        graph
+    }
+
+    fn covers(*self, queue: Slice<usize>, reverse: bool) -> !AllocErr bool {
+        let n = self.rows.len();
+        let marked = BitSet<.A = A, .allocator = alloc>.try_with_bits(n)!;
+        var tail = 0usize;
+        for i in 0usize..n {
+            let row = self.rows.get(i).unwrap();
+            if (reverse and row.middle == row.end) or (not reverse and i == 0usize) {
+                let _ = marked.set_in_bounds(i).unwrap();
+                queue[tail].* = i;
+                tail += 1usize;
+            }
+        }
+        var head = 0usize;
+        while head < tail {
+            let row = self.rows.get(queue[head].*).unwrap();
+            head += 1usize;
+            let start = if reverse { row.begin } else { row.middle }
+            let end = if reverse { row.middle } else { row.end }
+            for i in start..end {
+                let next = self.extra[i].*.as(usize);
+                continue while marked.contains(next);
+                let _ = marked.set_in_bounds(next).unwrap();
+                queue[tail].* = next;
+                tail += 1usize;
+            }
+        }
+        tail == n
+    }
+}
+
+-- Process one independent word at a time. The same contiguous scratch
+-- columns serve every 64-expression batch, including a partial last word.
+struct Passes {
+    first: Slice<usize>,
+    split: Slice<usize>,
+    end: Slice<usize>,
+    extra: Slice<u32>,
+    uses: Slice<u64>,
+    kills: Slice<u64>,
+    ant: Slice<u64>,
+    avail: Slice<u64>,
+    post: Slice<u64>,
+    latest: Slice<u64>,
+    need: Slice<u64>,
+}
+
+impl Passes {
+    fn anticipate(*self, top: u64) {
+        var changed = true;
+        while changed {
+            changed = false;
+            var i = self.ant.len();
+            while i > 0usize {
+                i -= 1usize;
+                let first = self.split[i].*;
+                let end = self.end[i].*;
+                var common = if first == end { 0u64'bitvec } else { top'bitvec }
+                for j in first..end {
+                    common = common and self.ant[self.extra[j].*.as(usize)].*'bitvec;
+                }
+                let next = (self.uses[i].*'bitvec or (common and not self.kills[i].*'bitvec)).to_uint();
+                if self.ant[i].* != next {
+                    self.ant[i].* = next;
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    fn availability(*self, top: u64) {
+        var changed = true;
+        while changed {
+            changed = false;
+            for i in 0usize..self.avail.len() {
+                var common = if i == 0usize { 0u64'bitvec } else { top'bitvec }
+                for j in self.first[i].*..self.split[i].* {
+                    let p = self.extra[j].*.as(usize);
+                    common = common and (self.avail[p].*'bitvec or self.ant[p].*'bitvec) and not self.kills[p].*'bitvec;
+                }
+                if self.avail[i].* != common.to_uint() {
+                    self.avail[i].* = common.to_uint();
+                    changed = true;
+                }
+            }
+        }
+
+        -- Availability is dead. Reuse this column for Earliest.
+        for i in 0usize..self.avail.len() {
+            self.avail[i].* = (self.ant[i].*'bitvec and not self.avail[i].*'bitvec).to_uint();
+        }
+    }
+
+    fn postpone(*self, top: u64) {
+        var changed = true;
+        while changed {
+            changed = false;
+            for i in 0usize..self.post.len() {
+                var common = if i == 0usize { 0u64'bitvec } else { top'bitvec }
+                for j in self.first[i].*..self.split[i].* {
+                    let p = self.extra[j].*.as(usize);
+                    common = common and self.post[p].*'bitvec and not (self.uses[p].*'bitvec or self.kills[p].*'bitvec);
+                }
+
+                -- Store Earliest union PostponableIn directly.
+                let next = (common or self.avail[i].*'bitvec).to_uint();
+                if self.post[i].* != next {
+                    self.post[i].* = next;
+                    changed = true;
+                }
+            }
+        }
+        for i in 0usize..self.post.len() {
+            var common = top'bitvec;
+            for j in self.split[i].*..self.end[i].* {
+                common = common and self.post[self.extra[j].*.as(usize)].*'bitvec;
+            }
+            self.latest[i].* = (self.post[i].*'bitvec and (self.uses[i].*'bitvec or not common)).to_uint();
+        }
+    }
+
+    fn demand(*self) {
+        var changed = true;
+        while changed {
+            changed = false;
+            var i = self.need.len();
+            while i > 0usize {
+                i -= 1usize;
+                var later = 0u64'bitvec;
+                for j in self.split[i].*..self.end[i].* {
+                    let s = self.extra[j].*.as(usize);
+                    later = later or ((self.uses[s].*'bitvec or self.need[s].*'bitvec) and not self.latest[s].*'bitvec);
+                }
+                let next = (later and not self.kills[i].*'bitvec).to_uint();
+                if self.need[i].* != next {
+                    self.need[i].* = next;
+                    changed = true;
+                }
+            }
+        }
+    }
+
+    -- Two independent postconditions on the emitted plan. At every
+    -- replacement, all paths supply a value of the current generation.
+    -- At every insertion, all paths to an exit encounter a replaced
+    -- read before a kill or a second definition of the temporary.
+    fn certifies(*self, top: u64) -> bool {
+        for i in 0usize..self.avail.len() {
+            self.avail[i].* = top;
+            self.post[i].* = top;
+        }
+        var changed = true;
+        while changed {
+            changed = false;
+            for i in 0usize..self.avail.len() {
+                var incoming = if i == 0usize { 0u64'bitvec } else { top'bitvec }
+                for j in self.first[i].*..self.split[i].* {
+                    incoming = incoming and self.avail[self.extra[j].*.as(usize)].*'bitvec;
+                }
+                let plan = self.action(i);
+                let ready = incoming or plan.insert'bitvec;
+                return false while (plan.replace'bitvec and not ready) != 0;
+                let after = (ready and not self.kills[i].*'bitvec).to_uint();
+                if after != self.avail[i].* {
+                    self.avail[i].* = after;
+                    changed = true;
+                }
+            }
+        }
+        changed = true;
+        while changed {
+            changed = false;
+            var i = self.post.len();
+            while i > 0usize {
+                i -= 1usize;
+                var consumed = if self.split[i].* == self.end[i].* { 0u64'bitvec } else { top'bitvec }
+                for j in self.split[i].*..self.end[i].* {
+                    consumed = consumed and self.post[self.extra[j].*.as(usize)].*'bitvec;
+                }
+                let plan = self.action(i);
+                let paid = plan.replace'bitvec or (consumed and not self.kills[i].*'bitvec);
+                return false while (plan.insert'bitvec and not paid) != 0;
+                let before = (paid and not plan.insert'bitvec).to_uint();
+                if before != self.post[i].* {
+                    self.post[i].* = before;
+                    changed = true;
+                }
+            }
+        }
+        true
+    }
+
+    fn action(*self, i: usize) -> Placement {
+        let live = self.need[i].*'bitvec;
+        let latest = self.latest[i].*'bitvec;
+        Placement { insert: (latest and live).to_uint(), replace: (self.uses[i].*'bitvec and (not latest or live)).to_uint() }
+    }
+}
+
+pure fn word_tail(expressions: usize) -> result: u64
+where
+    requires expressions > 0usize,
+    ensures result > 0u64,
+{
+    low_mask_u64(((expressions - 1usize) % 64usize + 1usize).as(u32))
+}
+
+impl Motion<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn solve(expressions: usize, data: Slice<Facts>, edges: Slice<Arc>) -> !DecideAllocErr(alloc) !MotionErr Self {
+        deliver_domain_alloc<alloc>(MotionErr, Self.try_solve(expressions, data, edges))
+    }
+
+    pub fn try_solve(expressions: usize, data: Slice<Facts>, edges: Slice<Arc>) -> ![AllocErr, MotionErr] Self {
+        let width = words_for_bits(expressions);
+        return error MotionErr.BadShape while width == 0usize or data.len() == 0usize or data.len() % width != 0usize;
+        let n = data.len() / width;
+        let span = Domain { blocks: n }
+        assert(Type.size_of(Site<span.ref>) == 4usize);
+        let last = word_tail(expressions);
+        for i in 0usize..n {
+            let f = data[(i + 1usize) * width - 1usize].*;
+            return error MotionErr.BadShape while ((f.uses'bitvec or f.kills'bitvec) and not last'bitvec) != 0;
+        }
+        let network = Network<.A = A, .allocator = alloc>.build(n, edges)!;
+        let count = network.rows.len();
+        let total = count.checked_mul(width).ok_or(AllocErr.InvalidLayout)!;
+        let output = SoaVec<Placement, .A = A, .allocator = alloc>.try_with_capacity(total)!;
+        let scratch = SoaVec<Flow, .A = A, .allocator = alloc>.try_with_capacity(count)!;
+        for word in 0usize..width {
+            let mask = if word + 1usize == width { last } else { low_mask_u64(64u32) }
+            for i in 0usize..count {
+                let site = Site<span.ref> { id: i.as(u32) }
+                let facts = site match {
+                    .block(v) => data[v * width + word].*,
+                    .edge(_) => Facts { uses: 0u64, kills: 0u64 },
+                }
+                let row = Flow {
+                    uses: facts.uses,
+                    kills: facts.kills,
+                    anticipated: mask,
+                    available: mask,
+                    postponed: mask,
+                    latest: 0u64,
+                    needed: 0u64,
+                }
+                if word == 0usize {
+                    scratch.try_push(row)!;
+                } else {
+                    assert(scratch.set(i, row));
+                }
+            }
+            let passes = Passes {
+                first: network.rows.col(.begin),
+                split: network.rows.col(.middle),
+                end: network.rows.col(.end),
+                extra: network.extra.as_slice(),
+                uses: scratch.col(.uses),
+                kills: scratch.col(.kills),
+                ant: scratch.col(.anticipated),
+                avail: scratch.col(.available),
+                post: scratch.col(.postponed),
+                latest: scratch.col(.latest),
+                need: scratch.col(.needed),
+            }
+            passes.anticipate(mask);
+            passes.availability(mask);
+            passes.postpone(mask);
+            passes.demand();
+            assert(passes.certifies(mask));
+            for i in 0usize..count {
+                output.try_push(passes.action(i))!;
+            }
+        }
+        Self { actions: output, blocks: n, words: width, last: last }
+    }
+
+    pub fn sites(*self) -> usize = self.actions.len() / self.words.*;
+
+    pub fn block(*self, index: usize, word: usize) -> ?Placement {
+        return null while index >= self.blocks.* or word >= self.words.*;
+        self.actions.get(word * self.sites() + index)
+    }
+
+    pub fn edge(*self, index: usize, word: usize) -> ?Placement {
+        return null while index >= self.sites() - self.blocks.* or word >= self.words.*;
+        self.actions.get(word * self.sites() + self.blocks.* + index)
+    }
+
+    pub fn verify_invariants(*self, data: Slice<Facts>) -> bool {
+        return false while self.words.* == 0usize or self.blocks.* == 0usize or self.actions.len() % self.words.* != 0usize;
+        return false while data.len() != self.words.* * self.blocks.* or self.blocks.* > self.sites();
+        for w in 0usize..self.words.* {
+            for i in 0usize..self.sites() {
+                let a = self.actions.get(w * self.sites() + i).unwrap();
+                if w + 1usize == self.words.* {
+                    return false while ((a.insert'bitvec or a.replace'bitvec) and not self.last.*'bitvec) != 0;
+                }
+                let f = if i < self.blocks.* { data[i * self.words.* + w].* } else { Facts { uses: 0u64, kills: 0u64 } }
+                return false while (a.replace'bitvec and not f.uses'bitvec) != 0;
+                return false while (a.insert'bitvec and f.kills'bitvec) != 0;
+                return false while (a.insert'bitvec and f.uses'bitvec and not a.replace'bitvec) != 0;
+            }
+        }
+        true
+    }
+}

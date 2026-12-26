@@ -1,0 +1,10 @@
+pub use alg_062.{Arc, Facts, Motion, MotionErr, Placement}
+use gc_harness.{Digest256, TraceDigest, expected_digest, report}
+
+pub fn main() -> i32 {
+    const MOTION: Digest256 = expected_digest([alg_062.EXPECTED]);
+    let motion = TraceDigest.new();
+    motion.record(alg_062.run());
+    report("ALG-062", MOTION, motion.finish());
+    0i32
+}

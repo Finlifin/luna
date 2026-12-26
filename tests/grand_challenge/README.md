@@ -3,7 +3,7 @@
 [清单](challenges.toml) 包含 17 组、50 个数据结构编号和 100 个算法编号。
 Wave 0 提供[共用底座](gc_harness/README.md)与矩阵驱动。后续按原计划的编号分组，
 Wave 1 至 5 分别有 25、27、37、37、24 项。只有已接线的包才列入
-[工作区](package.fl)。已接线的挑战见[图与网络流](gc_alg_graph_flow/README.md)、[字符串](gc_alg_strings/README.md)、[代数](gc_alg_algebra/README.md)、
+[工作区](package.fl)。已接线的挑战见[图与网络流](gc_alg_graph_flow/README.md)、[字符串](gc_alg_strings/README.md)、[代数](gc_alg_algebra/README.md)、[编译器算法](gc_alg_compilers/README.md)、
 [图结构](gc_ds_graphs/README.md)、[有序集合](gc_ds_heaps_tries/README.md)、[持久化结构](gc_ds_persistent/README.md)、[简洁索引与回文树](gc_ds_succinct_text/README.md)和
 [计数商过滤器](gc_ds_storage_logic/README.md)。
 
