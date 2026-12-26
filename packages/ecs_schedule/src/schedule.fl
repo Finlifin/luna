@@ -58,3 +58,99 @@ where
     return 0usize while systems.is_empty();
     batch + 1usize
 }
+
+use std.mem.DefaultAllocator;
+
+pure comptime fn mask(resources: Type, keys: meta.List<Symbol>) -> u64 {
+    let fields = meta.reflection.struct_field_names(resources);
+    if fields.len() > 64 {
+        meta.compilation.err("a schedule supports at most 64 resources")
+    }
+    var bits = 0u64;
+    for key in keys {
+        var found = false;
+        for i in 0..fields.len() {
+            if fields[i] == key {
+                let bit = meta.math.wrapping_shl<u64>(1u64, i.as(u32));
+                if meta.math.bit_and<u64>(bits, bit) != 0u64 {
+                    meta.compilation.err("duplicate schedule resource")
+                }
+                bits += bit;
+                found = true;
+            }
+        }
+        if not found {
+            meta.compilation.err(meta.str_concat("unknown schedule resource: ", meta.symbol_to_str(key)))
+        }
+    }
+    bits
+}
+
+pub struct Schedule
+where
+    Resources, T,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    commands: Events<T, .A = A, .allocator = allocator>,
+    active: Access,
+    batches: usize,
+}
+
+impl Schedule<R, T, .A = A, .allocator = alloc> where R, T, A :- Allocator, quote alloc: lift *A {
+    pub fn new() -> Self {
+        Self {
+            commands: Events<T, .A = A, .allocator = alloc>.new(),
+            active: Access { reads: 0u64, writes: 0u64 },
+            batches: 0usize,
+        }
+    }
+
+    pub fn step(
+        *self,
+        lambda execute: %c fn(*Events<T, .A = A, .allocator = alloc>),
+        comptime .reads: meta.List<Symbol> = [],
+        comptime .writes: meta.List<Symbol> = [],
+    ) -> usize
+    where
+        c: Type.vars.Closure, requires nonescaping_args(execute),
+        outcomes modify(self, .external) and kill(self.commands.buffer(), .external) and system(),
+    {
+        const read_bits = mask(R, reads);
+        const write_bits = mask(R, writes);
+        let next = Access { reads: read_bits, writes: write_bits }
+        if self.batches.* == 0usize or self.active.*.conflicts(next) {
+            self.active.* = next;
+            self.batches.* += 1usize;
+        } else {
+            self.active.* = self.active.*.merge(next);
+        }
+        execute(self.commands);
+        self.batches.* - 1usize
+    }
+
+    pub fn finish(self, lambda apply: %d fn(T)) -> usize
+    where d: Type.vars.Closure, requires repeatable(apply)
+    {
+        self.commands.publish();
+        while self.commands.receive() is command? do {
+            apply(command);
+        }
+        self.batches
+    }
+}
+
+struct State { position: i32, velocity: i32 }
+
+test resource_names_and_command_barrier {
+    var schedule = Schedule<State, usize>.new();
+    let a = schedule.ref.step(|q| q.emit(1usize), .reads = [.velocity], .writes = [.position]);
+    let b = schedule.ref.step(|q| q.emit(2usize), .reads = [.velocity]);
+    let c = schedule.ref.step(|q| q.emit(3usize), .reads = [.position]);
+    std.panic.assert(a == 0usize and b == 0usize and c == 1usize);
+    var result = 0usize;
+    let dst = result.ref;
+    let n = schedule.finish(|x| { dst.* = dst.* * 10usize + x; });
+    std.panic.assert(n == 2usize and result == 123usize);
+}
