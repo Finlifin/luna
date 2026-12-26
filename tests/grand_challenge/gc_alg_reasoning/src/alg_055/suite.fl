@@ -1,0 +1,172 @@
+use alg_055.{Cube, Pdr, PdrErr, Slot}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+pure comptime fn reference() -> u64 {
+    var n = 0u64;
+    var state = 0u64;
+    while state != 3u64 {
+        state = (state + 1u64) % 4u64;
+        n += 1u64;
+    }
+    n + 1u64
+}
+
+pub const EXPECTED: u64 = reference();
+
+-- The first two variables are current-state bits and the next two
+-- are successor bits. Each absent edge forbids one assignment.
+struct System {
+    edges: u32,
+    start: u32,
+    bad: u32,
+}
+
+impl System {
+    fn encode(*self, out: Slice<i32>) -> usize {
+        var pos = 0usize;
+        for i in 0usize..16usize {
+            continue while self.edges.*'bitvec[i] == 1;
+            for j in 0usize..4usize {
+                let bit = if j < 2usize { j + 2usize } else { j - 2usize }
+                let lit = j.as(i32) + 1i32;
+                out[pos].* = if i'bitvec[bit] == 1 { -lit } else { lit }
+                pos += 1usize;
+            }
+            out[pos].* = 0i32;
+            pos += 1usize;
+        }
+        pos
+    }
+}
+
+impl Draw for System {
+    fn draw() -> #Random !TestErr Self {
+        Self { edges: (Random()# % 65536u64).as(u32), start: (Random()# % 4u64).as(u32), bad: (Random()# % 4u64).as(u32) }
+    }
+}
+
+struct Fixture {}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        let s = System { edges: 6210u32, start: 0u32, bad: 3u32 }
+        let data = Array<i32, 80>.from_repeat(0i32);
+        let size = s.encode(data.as_slice());
+        let proof =
+            Pdr<.A = A, .allocator = allocator>
+                .prove(2usize, Cube.full(2usize, 0u32), Cube.full(2usize, 3u32), data.as_slice().slice(0usize, size).unwrap())! {
+                PdrErr.InvalidInput or PdrErr.IndexSpace => unreachable(),
+            }!;
+        let valid = proof.verify_invariants()!;
+        assert(valid and not proof.safe());
+        for i in 0usize..proof.steps() {
+            assert(proof.state(i).unwrap() == i.as(u32));
+        }
+        proof.steps().as(u64)
+    }
+}
+
+struct Symbolic {
+    valid: bool,
+}
+
+impl NaiveOracle<System, bool> for Symbolic {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, s: *System) -> bool {
+        let data = Array<i32, 80>.from_repeat(0i32);
+        let size = s.encode(data.as_slice());
+        let result =
+            Pdr.prove(2usize, Cube.full(2usize, s.start.*), Cube.full(2usize, s.bad.*), data.as_slice().slice(0usize, size).unwrap()).unwrap();
+        self.valid.* = result.verify_invariants();
+        if result.safe() {
+            let blocks = result.certificate();
+            var admitted = BitVec<8>.zero();
+            for x in 0usize..4usize {
+                var inside = true;
+                for j in 0usize..blocks.len() {
+                    if blocks[j].*.holds(x.as(u32)) {
+                        inside = false;
+                    }
+                }
+                if inside {
+                    admitted[x] = 1;
+                }
+            }
+            if admitted[s.start.*.as(usize)] != 1 or admitted[s.bad.*.as(usize)] != 0 {
+                self.valid.* = false;
+            }
+            for e in 0usize..16usize {
+                if s.edges.*'bitvec[e] == 1 and admitted[e / 4usize] == 1 and admitted[e % 4usize] == 0 {
+                    self.valid.* = false;
+                }
+            }
+        } else {
+            for j in 1usize..result.steps() {
+                let e = result.state(j - 1usize).unwrap() * 4u32 + result.state(j).unwrap();
+                if s.edges.*'bitvec[e.as(usize)] != 1 {
+                    self.valid.* = false;
+                }
+            }
+        }
+        result.safe()
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct Explicit {
+    valid: bool,
+}
+
+impl NaiveOracle<System, bool> for Explicit {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, s: *System) -> bool {
+        let reachable = Array<bool, 4>.from_repeat(false);
+        reachable[s.start.*.as(usize)].* = true;
+        for round in 0usize..4usize {
+            for i in 0usize..16usize {
+                if reachable[i / 4usize].* and s.edges.*'bitvec[i] == 1 {
+                    reachable[i % 4usize].* = true;
+                }
+            }
+        }
+        for i in 0usize..16usize {
+            if reachable[i / 4usize].* and s.edges.*'bitvec[i] == 1 and not reachable[i % 4usize].* {
+                self.valid.* = false;
+            }
+        }
+        not reachable[s.bad.*.as(usize)].*
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+pub fn run() -> u64 {
+    assert(Type.size_of(?Slot) == Type.size_of(Slot));
+    let scratch = scratch_bytes(262144usize);
+    assert(check_allocators(Fixture, scratch.as_slice()).unwrap() > 0usize);
+    assert(check_oracle(Symbolic, Explicit, System, bool, .seed = 55u64, .label = "ALG-055").unwrap() matches null);
+    let value = Fixture.run();
+    assert(value == EXPECTED);
+    value
+}
+
+test certificates {
+    assert(run() == 4u64);
+}
+
+test invalid {
+    let words: Array<i32, 2> = [5, 0];
+    let q = Cube.full(2usize, 0u32);
+    assert(Pdr.prove(2usize, q, q, words.as_slice()) matches error PdrErr.InvalidInput);
+}
