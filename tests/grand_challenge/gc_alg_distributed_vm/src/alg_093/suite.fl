@@ -1,0 +1,305 @@
+use alg_093.wal.{Frame, Kind, Lsn}
+use alg_093.{Aries, DiskIo, Phase, RecoveryErr}
+use gc_harness.{AllocationCase, FailingFixedAllocator, check_allocators, scratch_bytes}
+use meta;
+use std.prelude.*;
+
+pure comptime fn reference() -> u64 {
+    let writes: meta.List<u64> = [7, 11, 13, 17];
+    let owner: meta.List<usize> = [0, 1, 1, 2];
+    var value = 0u64;
+    for i in 0usize..4usize {
+        value *= 100u64;
+        if owner[i] != 1usize {
+            value += writes[i];
+        }
+    }
+    value
+}
+
+pub const EXPECTED: u64 = reference();
+
+fn scenario(db: *Aries<.A = A, .allocator = alloc>) -> ![AllocErr, RecoveryErr] u64 where A :- Allocator, quote alloc: lift *A {
+    db.try_begin(0usize)!;
+    assert(db.verify_invariants());
+    db.try_update(0usize, 0usize, 0usize, 7u64)!;
+    assert(db.verify_invariants());
+    db.try_begin(1usize)!;
+    assert(db.verify_invariants());
+    db.try_update(1usize, 0usize, 1usize, 11u64)!;
+    assert(db.verify_invariants());
+    db.try_checkpoint_begin()!;
+    assert(db.verify_invariants());
+    db.try_commit(0usize)!;
+    assert(db.verify_invariants());
+    db.try_update(1usize, 1usize, 0usize, 13u64)!;
+    assert(db.verify_invariants());
+    db.try_begin(2usize)!;
+    assert(db.verify_invariants());
+    db.try_update(2usize, 1usize, 1usize, 17u64)!;
+    assert(db.verify_invariants());
+    db.try_commit(2usize)!;
+    assert(db.verify_invariants());
+    let steal = db.flush(0usize)# {
+        DiskIo(phase, page, lsn) => true,
+    }
+    steal!;
+    assert(db.verify_invariants());
+    db.try_checkpoint_end()!;
+    assert(db.verify_invariants());
+    assert(db.checkpoint_lsn().unwrap() == 4usize);
+    let start = db.log_len();
+    db.power_loss();
+    let first = db.try_recover()# {
+        DiskIo(phase, page, lsn) => phase != Phase.undo,
+    }
+    first match {
+        error RecoveryErr.PowerLoss { phase: phase, page: page, lsn: lsn } => {
+            assert(phase == Phase.undo and page == 1usize and lsn == start + 2usize);
+        },
+        error err => return error err,
+        _! => abort(),
+    }
+    assert(db.log_len() == start + 3usize and db.durable(1usize, 0usize).unwrap() == 13u64);
+    assert(db.durable(0usize, 1usize).unwrap() == 11u64 and db.verify_invariants());
+    let second = db.try_recover()# {
+        DiskIo(phase, page, lsn) => true,
+    }
+    let report = second!;
+    assert(report.dirty == 2usize and report.redo_start.unwrap() == 1usize);
+    assert(report.losers == 1usize and report.winners == 0usize and report.redone == 1usize);
+    assert(report.skipped_clrs == 1usize and report.compensated == 1usize and report.flushes == 2usize);
+    assert(db.log_len() == start + 5usize and db.verify_invariants());
+    let third = db.try_recover()# {
+        DiskIo(phase, page, lsn) => false,
+    }
+    let stable = third!;
+    assert(stable.redone == 0usize and stable.flushes == 0usize and stable.losers == 0usize);
+    assert(db.log_len() == start + 5usize and db.verify_invariants());
+    var value = 0u64;
+    for i in 0usize..4usize {
+        value *= 100u64;
+        value += db.durable(i / 2usize, i % 2usize).unwrap();
+    }
+    value
+}
+
+fn workload() -> ![AllocErr, RecoveryErr] u64 where A :- Allocator, quote alloc: lift *A {
+    let db = Aries<.A = A, .allocator = alloc>.try_new(2usize, 3usize)!;
+    scenario<A, alloc>(db.ref) match {
+        value! => value,
+        error err => {
+            assert(db.verify_invariants());
+            return error err;
+        },
+    }
+}
+
+fn evaluate() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    workload<A, alloc>()! {
+        AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
+        AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
+        _ => abort(),
+    }
+}
+
+struct Fixture {}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(evaluate<A, allocator>())
+    }
+}
+
+pub fn run() -> u64 {
+    assert(Type.size_of(?Kind) == Type.size_of(Kind) and Type.size_of(Kind) == 1usize);
+    assert(Type.size_of(?Lsn) == Type.size_of(Lsn));
+    assert(Type.size_of(Frame) == 44usize and Type.align_of(Frame) == 1usize);
+    let scratch = scratch_bytes(32768usize);
+    assert(check_allocators(Fixture, scratch.as_slice()).unwrap() > 0usize);
+    oracle.compare();
+    let actual: u64 = Fixture.run();
+    assert(actual == EXPECTED);
+    actual
+}
+
+test undo_restart {
+    assert(run() == 7000017u64);
+}
+
+fn interleaved() -> Aries {
+    let db = Aries.new(2usize, 2usize).unwrap();
+    db.begin(0usize).unwrap();
+    db.begin(1usize).unwrap();
+    for i in 0usize..4usize {
+        db.update(i % 2usize, i % 2usize, 0usize, i.as(u64) + 1u64).unwrap();
+        assert(db.verify_invariants());
+    }
+    db
+}
+
+struct Blackout {
+    after: usize,
+    count: usize,
+}
+
+impl Blackout {
+    fn allow(*self) -> bool {
+        self.count.* += 1usize;
+        self.count.* != self.after.*
+    }
+}
+
+test every_page_write_boundary {
+    -- Two redo flushes then four undo flushes, globally descending
+    -- by update LSN even when the two transactions alternate.
+    let touched: Array<usize, 6> = [0, 1, 1, 0, 1, 0];
+    for k in 1usize..8usize {
+        let db = interleaved();
+        let cut = Blackout { after: k, count: 0usize }
+        let target = cut.ref;
+        let attempt = db.recover()# {
+            DiskIo(phase, page, lsn) => target.allow(),
+        }
+        attempt match {
+            report! => {
+                assert(k == 7usize and report.losers == 2usize and report.compensated == 4usize);
+                assert(report.redone == 4usize and report.flushes == 6usize and cut.count == 6usize);
+            },
+            error RecoveryErr.PowerLoss { phase: phase, page: page, lsn: lsn } => {
+                assert(cut.count == k and page == touched[k - 1usize].*);
+                if k <= 2usize {
+                    assert(phase == Phase.redo and db.log_len() == 6usize and lsn == 3usize + k);
+                } else {
+                    assert(phase == Phase.undo and db.log_len() == 4usize + k and lsn + 1usize == db.log_len());
+                }
+                assert(db.verify_invariants());
+                let resumed = db.recover()# {
+                    DiskIo(kind, p, i) => true,
+                }
+                let _ = resumed.unwrap();
+            },
+            error _ => abort(),
+        }
+        assert(db.log_len() == 12usize and db.verify_invariants());
+        assert(db.durable(0usize, 0usize).unwrap() == 0u64 and db.durable(1usize, 0usize).unwrap() == 0u64);
+        let left = db.page_lsn(0usize);
+        let right = db.page_lsn(1usize);
+        let idle = db.recover()# {
+            DiskIo(phase, page, lsn) => false,
+        }
+        assert(idle.unwrap().flushes == 0usize and db.log_len() == 12usize);
+        assert(left == db.page_lsn(0usize) and right == db.page_lsn(1usize));
+    }
+}
+
+test every_undo_fails_once {
+    let db = interleaved();
+    for i in 0usize..4usize {
+        let attempt = db.recover()# {
+            DiskIo(phase, page, lsn) => phase != Phase.undo,
+        }
+        assert(attempt matches error RecoveryErr.PowerLoss { phase: Phase.undo, page: _, lsn: _ });
+        assert(db.log_len() == 7usize + i and db.verify_invariants());
+    }
+    let last = db.recover()# {
+        DiskIo(phase, page, lsn) => phase != Phase.undo,
+    }
+    let report = last.unwrap();
+    assert(report.redone == 1usize and report.compensated == 0usize and report.skipped_clrs == 2usize);
+    assert(db.log_len() == 12usize and db.verify_invariants());
+    assert(db.durable(0usize, 0usize).unwrap() == 0u64 and db.durable(1usize, 0usize).unwrap() == 0u64);
+}
+
+test offline_and_conflicts {
+    let db = Aries.new(1usize, 2usize).unwrap();
+    db.begin(0usize).unwrap();
+    db.begin(1usize).unwrap();
+    db.update(0usize, 0usize, 0usize, 20u64).unwrap();
+    assert(db.update(1usize, 0usize, 0usize, 8u64) matches error RecoveryErr.Busy);
+    assert(db.update(0usize, 0usize, 2usize, 9u64) matches error RecoveryErr.BadPage);
+    assert(db.checkpoint_end() matches error RecoveryErr.CheckpointState);
+    assert(db.log_len() == 3usize and db.verify_invariants());
+    db.commit(0usize).unwrap();
+    db.update(1usize, 0usize, 0usize, 30u64).unwrap();
+    let lost = db.flush(0usize)# {
+        DiskIo(phase, page, lsn) => false,
+    }
+    assert(lost matches error RecoveryErr.PowerLoss { phase: Phase.normal, page: 0usize, lsn: 4usize });
+    assert(db.page_lsn(0usize) == null and db.commit(1usize) matches error RecoveryErr.Offline);
+    let resumed = db.recover()# {
+        DiskIo(phase, page, lsn) => true,
+    }
+    assert(resumed.unwrap().compensated == 1usize and db.durable(0usize, 0usize).unwrap() == 20u64);
+    assert(db.verify_invariants());
+}
+
+test stale_att_cannot_replace_a_new_incarnation {
+    let db = Aries.new(1usize, 1usize).unwrap();
+    db.begin(0usize).unwrap();
+    db.update(0usize, 0usize, 0usize, 41u64).unwrap();
+    db.checkpoint_begin().unwrap();
+    db.commit(0usize).unwrap();
+    db.begin(0usize).unwrap();
+    db.update(0usize, 0usize, 0usize, 42u64).unwrap();
+    db.checkpoint_end().unwrap();
+    db.checkpoint_begin().unwrap();
+    assert(db.checkpoint_lsn().unwrap() == 2usize);
+    let n = db.log_len();
+    let result = db.recover()# {
+        DiskIo(phase, page, lsn) => true,
+    }
+    let report = result.unwrap();
+    assert(report.analyzed == n - 2usize and report.losers == 1usize and report.winners == 0usize);
+    assert(report.redone == 2usize and report.compensated == 1usize);
+    assert(db.durable(0usize, 0usize).unwrap() == 41u64 and db.verify_invariants());
+}
+
+fn retry_in_place(fixed: *FailingFixedAllocator, inject: bool) -> usize {
+    let db = Aries<.A = FailingFixedAllocator, .allocator = fixed>.new(1usize, 1usize)! {
+        _ => abort(),
+    }
+    db.begin(0usize)! {
+        _ => abort(),
+    }
+    db.update(0usize, 0usize, 0usize, 88u64)! {
+        _ => abort(),
+    }
+    let ok = db.flush(0usize)# {
+        DiskIo(phase, page, lsn) => true,
+    }
+    ok.unwrap();
+    let at = fixed.requests() + 1usize;
+    if inject {
+        let failed = db.recover()# {
+            DiskIo(phase, page, lsn) => false,
+        }
+        assert(failed matches error AllocErr.OutOfMemory);
+        assert(db.log_len() == 2usize and db.verify_invariants());
+        assert(db.durable(0usize, 0usize).unwrap() == 88u64 and db.page_lsn(0usize).unwrap() == 1usize);
+    }
+    let restarted = db.recover()# {
+        DiskIo(phase, page, lsn) => true,
+    }
+    let report = restarted! {
+        _ => abort(),
+    }
+    assert(report.compensated == 1usize and db.log_len() == 4usize);
+    assert(db.durable(0usize, 0usize).unwrap() == 0u64 and db.verify_invariants());
+    at
+}
+
+test retry_after_undo_plan_oom {
+    let first = scratch_bytes(4096usize);
+    let baseline = FailingFixedAllocator.new(first.as_slice());
+    let at = retry_in_place(baseline.ref, false);
+    assert(baseline.live_allocations() == 0usize);
+    let second = scratch_bytes(4096usize);
+    let fixed = FailingFixedAllocator.new(second.as_slice(), .fail_at = at);
+    assert(retry_in_place(fixed.ref, true) == at and fixed.did_fail() and fixed.live_allocations() == 0usize);
+}

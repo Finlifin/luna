@@ -1,0 +1,197 @@
+use alg_093.{Aries, DiskIo, RecoveryErr, RecoveryReport}
+use gc_harness.{Draw, NaiveOracle, check_oracle}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+struct Write {
+    cell: usize,
+    value: u64,
+    flush: bool,
+}
+
+derive Clone, Copy for Write;
+
+struct History {
+    updates: Array<Write, 10>,
+    accepted: Array<bool, 3>,
+    fail_at: usize,
+    finish: bool,
+}
+
+impl Draw for History {
+    fn draw() -> #Random !TestErr Self {
+        let updates = Array<Write, 10>.from_repeat(Write { cell: 0usize, value: 0u64, flush: false });
+        for i in 0usize..10usize {
+            updates[i].* = Write { cell: (Random()# % 4u64).as(usize), value: Random()#, flush: Random()# % 5u64 == 0u64 }
+        }
+        let accepted = Array<bool, 3>.from_repeat(false);
+        for i in 0usize..3usize {
+            accepted[i].* = Random()# % 2u64 == 0u64;
+        }
+        Self { updates: updates, accepted: accepted, fail_at: (Random()# % 13u64).as(usize) + 1usize, finish: Random()# % 3u64 != 0u64 }
+    }
+}
+
+struct Reply {
+    image: Array<u64, 4>,
+    compensated: usize,
+}
+
+derive Clone, Copy, Eq for Reply;
+
+struct Cut {
+    fail_at: usize,
+    count: usize,
+    rejected: ?usize,
+}
+
+impl Cut {
+    fn allow(*self, lsn: usize) -> bool {
+        self.count.* += 1usize;
+        return true while self.count.* != self.fail_at.*;
+        self.rejected.* = lsn;
+        false
+    }
+}
+
+struct Interrupted {}
+
+impl HandleError<RecoveryErr, ?usize> for Interrupted {
+    fn handle_error(*self, err: RecoveryErr) -> ?usize {
+        err match {
+            .PowerLoss { phase: _, page: _, lsn: lsn } => lsn,
+            _ => abort(),
+        }
+    }
+}
+
+const INTERRUPTED: Interrupted = Interrupted {}
+
+fn outcome(result: !RecoveryErr RecoveryReport) -> !RecoveryErr ?usize {
+    let _ = result!;
+    null
+}
+
+struct Engine {
+    image: Array<u64, 4>,
+    valid: bool,
+}
+
+impl NaiveOracle<History, Reply> for Engine {
+    fn initial() -> Self = Self { image: [0u64, 0u64, 0u64, 0u64], valid: true }
+
+    fn apply(*self, history: *History) -> Reply {
+        -- Start each batch with the previous durable image. Reuse the
+        -- bootstrap writer's id after its commit and write a clean checkpoint.
+        let db = Aries.new(2usize, 3usize).unwrap();
+        db.begin(0usize).unwrap();
+        for i in 0usize..4usize {
+            db.update(0usize, i / 2usize, i % 2usize, self.image[i].*).unwrap();
+        }
+        db.commit(0usize).unwrap();
+        for page in 0usize..2usize {
+            let ok = db.flush(page)# {
+                DiskIo(phase, p, lsn) => true,
+            }
+            ok.unwrap();
+        }
+        db.checkpoint_begin().unwrap();
+        db.checkpoint_end().unwrap();
+        for i in 0usize..3usize {
+            db.begin(i).unwrap();
+        }
+        for i in 0usize..10usize {
+            let w = history.updates[i].*;
+            let page = w.cell / 2usize;
+            db.update(w.cell % 3usize, page, w.cell % 2usize, w.value).unwrap();
+            if i == 3usize {
+                db.checkpoint_begin().unwrap();
+            }
+            if w.flush {
+                let ok = db.flush(page)# {
+                    DiskIo(phase, p, lsn) => true,
+                }
+                ok.unwrap();
+            }
+            if not db.verify_invariants() {
+                self.valid.* = false;
+            }
+        }
+        for i in 0usize..3usize {
+            if history.accepted[i].* {
+                db.commit(i).unwrap();
+            }
+            if i == 1usize and history.finish.* {
+                db.checkpoint_end().unwrap();
+            }
+        }
+        let base = db.log_len();
+        let gate = Cut { fail_at: history.fail_at.*, count: 0usize, rejected: null }
+        let target = gate.ref;
+        let restart = db.recover()# {
+            DiskIo(phase, p, lsn) => target.allow(lsn),
+        }
+        let failed = outcome(restart).use(INTERRUPTED)!;
+        if failed != gate.rejected {
+            self.valid.* = false;
+        }
+        if failed != null {
+            if gate.count != gate.fail_at {
+                self.valid.* = false;
+            }
+            let finish = db.recover()# {
+                DiskIo(phase, p, lsn) => true,
+            }
+            let _ = finish.unwrap();
+        }
+        let done = db.log_len();
+        let again = db.recover()# {
+            DiskIo(phase, p, lsn) => false,
+        }
+        let report = again.unwrap();
+        if done != db.log_len() or report.redone != 0usize or not db.verify_invariants() {
+            self.valid.* = false;
+        }
+        for i in 0usize..4usize {
+            self.image[i].* = db.durable(i / 2usize, i % 2usize).unwrap();
+        }
+
+        -- Exactly one END per open transaction. Every other new record
+        -- must be a compensation, even after a power loss in undo.
+        Reply { image: self.image.*, compensated: done - base - 3usize }
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct Direct {
+    image: Array<u64, 4>,
+}
+
+impl NaiveOracle<History, Reply> for Direct {
+    fn initial() -> Self = Self { image: [0u64, 0u64, 0u64, 0u64] }
+
+    fn apply(*self, history: *History) -> Reply {
+        -- Apply only accepted writes. No WAL, before images, disk
+        -- flushes, checkpoint logic or rollback in the reference.
+        var lost = 0usize;
+        for i in 0usize..10usize {
+            let w = history.updates[i].*;
+            if history.accepted[w.cell % 3usize].* {
+                self.image[w.cell].* = w.value;
+            } else {
+                lost += 1usize;
+            }
+        }
+        Reply { image: self.image.*, compensated: lost }
+    }
+
+    fn verify_invariants(*self) -> bool = true;
+}
+
+fn compare() {
+    assert(Type.size_of(Interrupted) == 0usize);
+    let failure = check_oracle(Engine, Direct, History, Reply, .label = "ALG-093", .seed = 93u64).unwrap();
+    assert(failure matches null);
+}

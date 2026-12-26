@@ -1,0 +1,209 @@
+use alg_093.RecoveryErr;
+use hash_kit.crc32c;
+use std.prelude.*;
+
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+enum Lsn {
+    at: 0..0x8000_0000,
+}
+
+impl Clone for Lsn {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for Lsn {}
+
+impl Lsn {
+    pure fn index(self) -> usize = self'bitvec.as(usize);
+}
+
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+enum Kind {
+    begin: 1,
+    update: 2,
+    commit: 3,
+    end: 4,
+    compensation: 5,
+    checkpoint: 6,
+    active: 7,
+    dirty: 8,
+    complete: 9,
+}
+
+impl Clone for Kind {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for Kind {}
+
+impl Eq for Kind {
+    fn eq(*self, other: *Self) -> bool = self.*.byte() == other.*.byte();
+}
+
+impl Kind {
+    pure fn byte(self) -> u8 = self'bitvec.as(u8);
+
+    fn parse(tag: u8) -> ?Self {
+        tag match {
+            1u8 => Self.begin,
+            2u8 => Self.update,
+            3u8 => Self.commit,
+            4u8 => Self.end,
+            5u8 => Self.compensation,
+            6u8 => Self.checkpoint,
+            7u8 => Self.active,
+            8u8 => Self.dirty,
+            9u8 => Self.complete,
+            _ => null,
+        }
+    }
+
+    fn changes_page(self) -> bool = self == Kind.update or self == Kind.compensation;
+}
+
+struct Record {
+    kind: Kind,
+    tx: usize,
+    page: usize,
+    slot: usize,
+    prev: ?Lsn,
+    next: ?Lsn,
+    winner: bool,
+    before: u64,
+    after: u64,
+}
+
+derive Clone, Copy for Record;
+
+impl Record {
+    fn make(kind: Kind, tx: usize, prev: ?Lsn) -> Self {
+        Self { kind: kind, tx: tx, page: 0usize, slot: 0usize, prev: prev, next: null, winner: false, before: 0u64, after: 0u64 }
+    }
+
+    -- For checkpoint table rows prev identifies the checkpoint begin,
+    -- while next contains the recorded lastLSN or recLSN.
+    fn valid(self, i: usize, pages: usize, slots: usize) -> bool {
+        return false while self.prev != null and self.prev.unwrap().index() >= i;
+        return false while self.next != null and self.next.unwrap().index() >= i;
+        return false while self.kind != Kind.active and self.winner;
+        let table = self.kind == Kind.active or self.kind == Kind.dirty;
+        if table {
+            let mark? = self.prev else { return false; }
+            let target? = self.next else { return false; }
+            return false while target.index() >= mark.index();
+        }
+        return false while self.next != null != (table or self.kind == Kind.compensation);
+        return false while self.prev == null != (self.kind == Kind.begin or self.kind == Kind.checkpoint);
+        if self.kind.changes_page() {
+            return self.page < pages and self.tx < slots and self.slot < 2usize;
+        }
+        return false while self.before != 0u64 or self.after != 0u64 or self.slot != 0usize;
+        return self.page < pages and self.tx == 0usize while self.kind == Kind.dirty;
+        return false while self.page != 0usize;
+        if self.kind == Kind.checkpoint or self.kind == Kind.complete { self.tx == 0usize } else { self.tx < slots }
+    }
+}
+
+-- The first 24 bytes are the header. Both images and the trailer are
+-- also little endian. LSN 0 is valid; presence bits represent absence.
+^attrs.packed.byte
+struct Frame {
+    magic: u16,
+    tag: u8,
+    flags: u8,
+    lsn: u32,
+    tx: u32,
+    page: u32,
+    prev: u32,
+    next: u32,
+    before: u64,
+    after: u64,
+    checksum: u32,
+}
+
+impl Clone for Frame {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for Frame {}
+
+pure fn flag(bit: bool) -> u1 = if bit { 1u1 } else { 0u1 }
+
+impl Frame {
+    fn crc(*self) -> u32 {
+        -- SAFETY: byte packing excludes padding. Every field is
+        -- initialized before this call. CRC reads only the 40-byte
+        -- prefix of the live frame and retains no reference.
+        let bytes = unsafe { Slice<u8>.from_raw_parts(self.addr(), Type.size_of(Frame) - 4usize) }
+        crc32c(bytes)
+    }
+
+    fn encode(i: usize, row: Record) -> Self {
+        let flags =
+            BitVec<4>.zero()
+                ++ flag(row.winner)'bitvec
+                ++ flag(row.slot == 1usize)'bitvec
+                ++ flag(row.next != null)'bitvec
+                ++ flag(row.prev != null)'bitvec;
+        let prev = if row.prev != null { row.prev.unwrap().index().as(u32) } else { 0u32 }
+        let next = if row.next != null { row.next.unwrap().index().as(u32) } else { 0u32 }
+        var out = Self {
+            magic: 0x5741u16.to_le(),
+            tag: row.kind.byte(),
+            flags: flags.to_uint(),
+            lsn: i.as(u32).to_le(),
+            tx: row.tx.as(u32).to_le(),
+            page: row.page.as(u32).to_le(),
+            prev: prev.to_le(),
+            next: next.to_le(),
+            before: row.before.to_le(),
+            after: row.after.to_le(),
+            checksum: 0u32,
+        }
+        out.checksum = out.crc().to_le();
+        out
+    }
+
+    fn decode(*self, index: usize, pages: usize, slots: usize) -> !RecoveryErr Record {
+        return error RecoveryErr.Checksum { lsn: index } while self.crc() != u32.from_le(self.checksum.*);
+        let kind? = Kind.parse(self.tag.*) else { return error RecoveryErr.Malformed { lsn: index } }
+        let flags = self.flags.*'bitvec;
+        return error RecoveryErr.Malformed {
+            lsn: index,
+        } while u16.from_le(self.magic.*) != 0x5741u16 or u32.from_le(self.lsn.*).as(usize) != index or flags[4..8].any();
+        let prev = u32.from_le(self.prev.*);
+        let next = u32.from_le(self.next.*);
+        return error RecoveryErr.Malformed { lsn: index } while prev > 0x7FFF_FFFFu32 or next > 0x7FFF_FFFFu32;
+        return error RecoveryErr.Malformed { lsn: index } while (flags[0] == 0 and prev != 0u32) or (flags[1] == 0 and next != 0u32);
+        let row = Record {
+            kind: kind,
+            tx: u32.from_le(self.tx.*).as(usize),
+            page: u32.from_le(self.page.*).as(usize),
+            slot: if flags[2] == 1 { 1usize } else { 0usize },
+            winner: flags[3] == 1,
+            prev: if flags[0] == 1 { Lsn.at(prev) } else { null },
+            next: if flags[1] == 1 { Lsn.at(next) } else { null },
+            before: u64.from_le(self.before.*),
+            after: u64.from_le(self.after.*),
+        }
+        return error RecoveryErr.Malformed { lsn: index } while not row.valid(index, pages, slots);
+        row
+    }
+}
+
+test invalid_log_links_and_reserved_flags {
+    let row = Record.make(.update, 0usize, Lsn.at(0u32));
+    var frame = Frame.encode(1usize, row);
+    assert(frame.decode(1usize, 1usize, 1usize).unwrap().prev.unwrap().index() == 0usize);
+    frame.prev = 1u32.to_le();
+    frame.checksum = frame.crc().to_le();
+    assert(frame.decode(1usize, 1usize, 1usize) matches error RecoveryErr.Malformed { lsn: 1usize });
+    frame.prev = 0u32;
+    frame.flags = 129u8;
+    frame.checksum = frame.crc().to_le();
+    assert(frame.decode(1usize, 1usize, 1usize) matches error RecoveryErr.Malformed { lsn: 1usize });
+}

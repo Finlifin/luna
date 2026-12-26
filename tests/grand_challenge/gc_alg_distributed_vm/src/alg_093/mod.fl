@@ -1,0 +1,694 @@
+use std.collections.BinaryHeap;
+use std.mem.{alloc_effect, deliver_domain_alloc}
+use std.prelude.*;
+use wal.{Frame, Kind, Lsn, Record}
+pub use suite.{EXPECTED, run}
+
+pub enum Phase {
+    normal,
+    redo,
+    undo,
+}
+
+derive Clone, Copy, Eq, Debug for Phase;
+
+-- One event immediately before each atomic data-page write. A false
+-- response drops the volatile state and leaves that page unchanged.
+pub effect DiskIo(phase: Phase, page: usize, lsn: usize) -> bool;
+
+pub enum RecoveryErr {
+    IndexSpace,
+    Offline,
+    BadPage,
+    BadTransaction,
+    Busy,
+    CheckpointState,
+    Checksum { lsn: usize },
+    Malformed { lsn: usize },
+    PowerLoss { phase: Phase, page: usize, lsn: usize },
+}
+
+derive Clone, Copy, Eq, Debug for RecoveryErr;
+
+pub struct RecoveryReport {
+    pub analyzed: usize,
+    pub dirty: usize,
+    pub winners: usize,
+    pub losers: usize,
+    pub redo_start: ?usize,
+    pub redone: usize,
+    pub compensated: usize,
+    pub skipped_clrs: usize,
+    pub flushes: usize,
+}
+
+derive Clone, Copy, Eq for RecoveryReport;
+
+struct Page {
+    values: Array<u64, 2>,
+    lsn: ?Lsn,
+}
+
+derive Clone, Copy for Page;
+
+impl Page {
+    fn zero() -> Self = Self { values: [0u64, 0u64], lsn: null }
+
+    fn older(self, i: usize) -> bool {
+        let last? = self.lsn else { return true; }
+        last.index() < i
+    }
+}
+
+struct Buffer {
+    image: Page,
+    rec: ?Lsn,
+    saved: ?Lsn,
+    locks: Array<?usize, 2>,
+    changed: bool,
+}
+
+derive Clone, Copy for Buffer;
+
+impl Buffer {
+    fn clean(page: Page) -> Self = Self { image: page, rec: null, saved: null, locks: [null, null], changed: false }
+}
+
+enum Status {
+    idle,
+    active,
+    winner,
+    ended,
+}
+
+derive Clone, Copy, Eq for Status;
+
+struct Entry {
+    status: Status,
+    last: ?Lsn,
+}
+
+derive Clone, Copy for Entry;
+
+impl Entry {
+    fn idle() -> Self = Self { status: .idle, last: null }
+}
+
+struct Transaction {
+    current: Entry,
+    saved: Entry,
+}
+
+derive Clone, Copy for Transaction;
+
+pub struct Aries
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    -- Durable state. Appending a frame synchronously forces the WAL.
+    private pages: Vec<Page, .A = A, .allocator = allocator>,
+    private wal: Vec<Frame, .A = A, .allocator = allocator>,
+    private master: ?Lsn,
+
+    -- Volatile state. Losing power destroys even a partially collected
+    -- checkpoint. Only its completed predecessor remains authoritative.
+    private pool: Vec<Buffer, .A = A, .allocator = allocator>,
+    private transactions: Vec<Transaction, .A = A, .allocator = allocator>,
+    private pending: ?Lsn,
+    private online: bool,
+}
+
+impl Aries<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn new(pages: usize, transactions: usize) -> !DecideAllocErr(alloc) !RecoveryErr Self {
+        deliver_domain_alloc<alloc>(RecoveryErr, Self.try_new(pages, transactions))
+    }
+
+    pub fn try_new(pages: usize, transactions: usize) -> ![AllocErr, RecoveryErr] Self {
+        return error RecoveryErr.IndexSpace while pages > 0x7FFF_FFFFusize or transactions > 0x7FFF_FFFFusize;
+        let db = Self {
+            pages: Vec<Page, .A = A, .allocator = alloc>.try_with_capacity(pages)!,
+            wal: Vec<Frame, .A = A, .allocator = alloc>.new(),
+            master: null,
+            pool: Vec<Buffer, .A = A, .allocator = alloc>.try_with_capacity(pages)!,
+            transactions: Vec<Transaction, .A = A, .allocator = alloc>.try_with_capacity(transactions)!,
+            pending: null,
+            online: true,
+        }
+        for i in 0usize..pages {
+            db.pages.try_push(Page.zero())!;
+            db.pool.try_push(Buffer.clean(Page.zero()))!;
+        }
+        for i in 0usize..transactions {
+            db.transactions.try_push(Transaction { current: Entry.idle(), saved: Entry.idle() })!;
+        }
+        db
+    }
+
+    pub fn log_len(*self) -> usize = self.wal.len();
+
+    pub fn durable(*self, page: usize, slot: usize) -> ?u64 {
+        return null while page >= self.pages.len() or slot >= 2usize;
+        self.pages[page].values[slot].*
+    }
+
+    pub fn page_lsn(*self, page: usize) -> ?usize {
+        return null while page >= self.pages.len();
+        let lsn? = self.pages[page].lsn.* else { return null; }
+        lsn.index()
+    }
+
+    pub fn checkpoint_lsn(*self) -> ?usize {
+        let lsn? = self.master.* else { return null; }
+        lsn.index()
+    }
+
+    pub spec fn log_effect(*self, allocator: *A) -> MemoryEffect {
+        modify(self) and system() and alloc_effect(allocator) and kill(self.wal.buffer())
+    }
+
+    fn reserve(*self, count: usize) -> ![AllocErr, RecoveryErr] void {
+        return error RecoveryErr.IndexSpace while count > log_space(self.wal.len());
+        self.wal.try_reserve(count)!;
+    }
+
+    fn append(*self, record: Record) -> Lsn {
+        assert(self.wal.spare_capacity_len() != 0usize);
+        let index = self.wal.len();
+        assert(record.valid(index, self.pages.len(), self.transactions.len()));
+        self.wal.try_push(Frame.encode(index, record)).unwrap();
+        Lsn.at(index.as(u32))
+    }
+
+    fn log(*self, row: Record, status: Status) -> Lsn {
+        let pos = self.append(row);
+        self.transactions[row.tx].current.* = Entry { status: status, last: pos }
+        pos
+    }
+
+    fn record(*self, i: usize) -> !RecoveryErr Record {
+        return error RecoveryErr.Malformed { lsn: i } while i >= self.wal.len();
+        self.wal[i].decode(i, self.pages.len(), self.transactions.len())
+    }
+
+    fn active(*self, tx: usize) -> !RecoveryErr Entry {
+        return error RecoveryErr.Offline while not self.online.*;
+        return error RecoveryErr.BadTransaction while tx >= self.transactions.len();
+        let entry = self.transactions[tx].current.*;
+        return error RecoveryErr.BadTransaction while entry.status != Status.active;
+        entry
+    }
+
+    pub fn try_begin(*self, tx: usize) -> ![AllocErr, RecoveryErr] void
+    where
+        outcomes self.log_effect(alloc),
+    {
+        return error RecoveryErr.Offline while not self.online.*;
+        return error RecoveryErr.BadTransaction while tx >= self.transactions.len() or self.transactions[tx].current.status.* == Status.active;
+        let prior = self.transactions[tx].current.*;
+        self.reserve(if prior.status == Status.winner { 2usize } else { 1usize })!;
+        if prior.status == Status.winner {
+            let _ = self.log(Record.make(.end, tx, prior.last), .ended);
+        }
+        let _ = self.log(Record.make(.begin, tx, null), .active);
+    }
+
+    pub fn begin(*self, tx: usize) -> !DecideAllocErr(alloc) !RecoveryErr void
+    where
+        outcomes self.log_effect(alloc),
+    {
+        deliver_domain_alloc<alloc>(RecoveryErr, self.try_begin(tx))
+    }
+
+    fn apply(*self, row: Record, at: Lsn) {
+        let page = self.pool[row.page];
+        page.image.values[row.slot].* = row.after;
+        page.image.lsn.* = at;
+        if page.rec.* == null {
+            page.rec.* = at;
+        }
+        page.changed.* = true;
+    }
+
+    pub fn try_update(*self, tx: usize, page: usize, slot: usize, value: u64) -> ![AllocErr, RecoveryErr] void
+    where
+        outcomes self.log_effect(alloc),
+    {
+        let entry = self.active(tx)!;
+        return error RecoveryErr.BadPage while page >= self.pages.len() or slot >= 2usize;
+        let owner = self.pool[page].locks[slot].*;
+        return error RecoveryErr.Busy while owner != null and owner.unwrap() != tx;
+        self.reserve(1usize)!;
+        var row = Record.make(.update, tx, entry.last);
+        row.page = page;
+        row.slot = slot;
+        row.before = self.pool[page].image.values[slot].*;
+        row.after = value;
+        let at = self.log(row, .active);
+        self.pool[page].locks[slot].* = tx;
+        self.apply(row, at);
+    }
+
+    pub fn update(*self, tx: usize, page: usize, slot: usize, value: u64) -> !DecideAllocErr(alloc) !RecoveryErr void
+    where
+        outcomes self.log_effect(alloc),
+    {
+        deliver_domain_alloc<alloc>(RecoveryErr, self.try_update(tx, page, slot, value))
+    }
+
+    pub fn try_commit(*self, tx: usize) -> ![AllocErr, RecoveryErr] void
+    where
+        outcomes self.log_effect(alloc),
+    {
+        let entry = self.active(tx)!;
+        self.reserve(1usize)!;
+        let _ = self.log(Record.make(.commit, tx, entry.last), .winner);
+        for p in 0usize..self.pool.len() {
+            for k in 0usize..2usize {
+                let holder? = self.pool[p].locks[k].* else { continue; }
+                if holder == tx {
+                    self.pool[p].locks[k].* = null;
+                }
+            }
+        }
+    }
+
+    pub fn commit(*self, tx: usize) -> !DecideAllocErr(alloc) !RecoveryErr void
+    where
+        outcomes self.log_effect(alloc),
+    {
+        deliver_domain_alloc<alloc>(RecoveryErr, self.try_commit(tx))
+    }
+
+    pub fn try_checkpoint_begin(*self) -> ![AllocErr, RecoveryErr] void
+    where
+        outcomes self.log_effect(alloc),
+    {
+        return error RecoveryErr.Offline while not self.online.*;
+        return error RecoveryErr.CheckpointState while self.pending.* != null;
+        self.reserve(1usize)!;
+        self.pending.* = self.append(Record.make(.checkpoint, 0usize, null));
+        for i in 0usize..self.transactions.len() {
+            self.transactions[i].saved.* = self.transactions[i].current.*;
+        }
+        for i in 0usize..self.pool.len() {
+            self.pool[i].saved.* = self.pool[i].rec.*;
+        }
+    }
+
+    pub fn checkpoint_begin(*self) -> !DecideAllocErr(alloc) !RecoveryErr void
+    where
+        outcomes self.log_effect(alloc),
+    {
+        deliver_domain_alloc<alloc>(RecoveryErr, self.try_checkpoint_begin())
+    }
+
+    pub fn try_checkpoint_end(*self) -> ![AllocErr, RecoveryErr] void
+    where
+        outcomes self.log_effect(alloc),
+    {
+        return error RecoveryErr.Offline while not self.online.*;
+        let mark? = self.pending.* else { return error RecoveryErr.CheckpointState; }
+        var count = 1usize;
+        for i in 0usize..self.transactions.len() {
+            let status = self.transactions[i].saved.status.*;
+            if status == Status.active or status == Status.winner {
+                count += 1usize;
+            }
+        }
+        for i in 0usize..self.pool.len() {
+            if self.pool[i].saved.* != null {
+                count += 1usize;
+            }
+        }
+        self.reserve(count)!;
+        for i in 0usize..self.transactions.len() {
+            let entry = self.transactions[i].saved.*;
+            continue while entry.status == Status.idle or entry.status == Status.ended;
+            var row = Record.make(.active, i, mark);
+            row.next = entry.last;
+            row.winner = entry.status == Status.winner;
+            let _ = self.append(row);
+        }
+        for i in 0usize..self.pool.len() {
+            let first? = self.pool[i].saved.* else { continue; }
+            var row = Record.make(.dirty, 0usize, mark);
+            row.page = i;
+            row.next = first;
+            let _ = self.append(row);
+        }
+        let _ = self.append(Record.make(.complete, 0usize, mark));
+        self.master.* = mark;
+        self.pending.* = null;
+    }
+
+    pub fn checkpoint_end(*self) -> !DecideAllocErr(alloc) !RecoveryErr void
+    where
+        outcomes self.log_effect(alloc),
+    {
+        deliver_domain_alloc<alloc>(RecoveryErr, self.try_checkpoint_end())
+    }
+
+    pub fn power_loss(*self) {
+        self.online.* = false;
+        self.pending.* = null;
+        for i in 0usize..self.pages.len() {
+            self.pool[i].* = Buffer.clean(self.pages[i].*);
+        }
+        for i in 0usize..self.transactions.len() {
+            self.transactions[i].* = Transaction { current: Entry.idle(), saved: Entry.idle() }
+        }
+    }
+
+    fn persist(*self, page: usize, phase: Phase) -> #DiskIo !RecoveryErr void {
+        let image = self.pool[page].image.*;
+        let index = image.lsn.unwrap().index();
+        assert(index < self.wal.len());
+        let allowed = DiskIo(phase, page, index)#;
+        if not allowed {
+            self.power_loss();
+            return error RecoveryErr.PowerLoss { phase: phase, page: page, lsn: index }
+        }
+        self.pages[page].* = image;
+        self.pool[page].rec.* = null;
+        self.pool[page].changed.* = false;
+    }
+
+    pub fn flush(*self, page: usize) -> #DiskIo !RecoveryErr void {
+        return error RecoveryErr.Offline while not self.online.*;
+        return error RecoveryErr.BadPage while page >= self.pool.len();
+        return while not self.pool[page].changed.*;
+        self.persist(page, .normal)#
+    }
+
+    fn note_dirty(*self, page: usize, pos: Lsn) {
+        let old = self.pool[page].rec.*;
+        if old == null or old.unwrap().index() > pos.index() {
+            self.pool[page].rec.* = pos;
+        }
+    }
+
+    fn analyze(*self) -> !RecoveryErr RecoveryReport {
+        let mark = self.checkpoint_lsn();
+        let start = mark.unwrap_or(0usize);
+        let n = self.wal.len();
+        var report = RecoveryReport {
+            analyzed: n - start,
+            dirty: 0usize,
+            winners: 0usize,
+            losers: 0usize,
+            redo_start: null,
+            redone: 0usize,
+            compensated: 0usize,
+            skipped_clrs: 0usize,
+            flushes: 0usize,
+        }
+        var complete = mark == null;
+        for i in start..n {
+            let row = self.record(i)!;
+            let here = Lsn.at(i.as(u32));
+            if row.kind == Kind.checkpoint {
+                continue;
+            }
+            if row.kind == Kind.complete {
+                if row.prev.unwrap().index() == start {
+                    complete = true;
+                }
+                continue;
+            }
+            if row.kind == Kind.dirty or row.kind == Kind.active {
+                continue while mark == null or row.prev.unwrap().index() != start;
+                let saved = row.next.unwrap();
+                if row.kind == Kind.dirty {
+                    self.note_dirty(row.page, saved);
+                } else {
+                    -- A commit, END or new incarnation after BEGIN_CKPT
+                    -- outranks the stale lastLSN in the saved table.
+                    let recent = self.transactions[row.tx].current.last.*;
+                    if recent == null or recent.unwrap().index() < saved.index() {
+                        let status = if row.winner { Status.winner } else { Status.active }
+                        self.transactions[row.tx].current.* = Entry { status: status, last: saved }
+                    }
+                }
+                continue;
+            }
+            if row.kind.changes_page() {
+                self.note_dirty(row.page, here);
+            }
+            let status = row.kind match {
+                .commit => Status.winner,
+                .end => Status.ended,
+                _ => Status.active,
+            }
+            self.transactions[row.tx].current.* = Entry { status: status, last: here }
+        }
+        return error RecoveryErr.Malformed { lsn: start } while not complete;
+        for i in 0usize..self.pool.len() {
+            let rec? = self.pool[i].rec.* else { continue; }
+            report.dirty += 1usize;
+            let earliest = report.redo_start.unwrap_or(rec.index());
+            report.redo_start = earliest.min(rec.index());
+        }
+        for i in 0usize..self.transactions.len() {
+            let status = self.transactions[i].current.status.*;
+            if status == Status.active {
+                report.losers += 1usize;
+            }
+            if status == Status.winner {
+                report.winners += 1usize;
+            }
+        }
+        report
+    }
+
+    -- Validate every remaining undo path, including links preceding
+    -- the checkpoint. Reserve all CLRs and ENDs before changing a page.
+    fn plan(*self, report: RecoveryReport) -> ![AllocErr, RecoveryErr] BinaryHeap<usize, .A = A, .allocator = alloc> {
+        let work = BinaryHeap<usize, .A = A, .allocator = alloc>.try_with_capacity(report.losers)!;
+        var needed = report.winners + report.losers;
+        for i in 0usize..self.transactions.len() {
+            let tx = self.transactions[i].current.*;
+            continue while tx.status != Status.active;
+            var cursor = tx.last.unwrap().index();
+            work.try_push(cursor)!;
+            while true {
+                let row = self.record(cursor)!;
+                return error RecoveryErr.Malformed { lsn: cursor } while row.tx != i;
+                if row.kind == Kind.begin {
+                    break;
+                }
+                if row.kind == Kind.compensation {
+                    cursor = row.next.unwrap().index();
+                } else {
+                    return error RecoveryErr.Malformed { lsn: cursor } while row.kind != Kind.update;
+                    cursor = row.prev.unwrap().index();
+                    needed += 1usize;
+                }
+            }
+        }
+        self.reserve(needed)!;
+        work
+    }
+
+    fn redo(*self, report: *RecoveryReport) -> #DiskIo !RecoveryErr void {
+        let start? = report.redo_start.* else { return; }
+        for i in start..self.wal.len() {
+            let row = self.record(i)!;
+            continue while not row.kind.changes_page();
+            let first? = self.pool[row.page].rec.* else { continue; }
+            continue while i < first.index() or not self.pool[row.page].image.*.older(i);
+
+            -- Repeat history for losers and winners alike, including CLRs.
+            self.apply(row, Lsn.at(i.as(u32)));
+            report.redone.* += 1usize;
+        }
+        for i in 0usize..self.pool.len() {
+            if self.pool[i].changed.* {
+                self.persist(i, .redo)#!;
+                report.flushes.* += 1usize;
+            }
+            self.pool[i].rec.* = null;
+        }
+    }
+
+    fn undo(*self, work: *BinaryHeap<usize, .A = A, .allocator = alloc>, report: *RecoveryReport) -> #DiskIo !RecoveryErr void {
+        for i in 0usize..self.transactions.len() {
+            let tx = self.transactions[i].current.*;
+            if tx.status == Status.winner {
+                let _ = self.log(Record.make(.end, i, tx.last), .ended);
+            }
+        }
+        while work.len() > 0usize {
+            let cursor = work.pop().unwrap();
+            let row = self.record(cursor)!;
+            let last = self.transactions[row.tx].current.last.*;
+            if row.kind == Kind.begin {
+                let _ = self.log(Record.make(.end, row.tx, last), .ended);
+                continue;
+            }
+            if row.kind == Kind.compensation {
+                -- Skip the compensated update, never undo a CLR.
+                report.skipped_clrs.* += 1usize;
+                work.try_push(row.next.unwrap().index()).unwrap();
+                continue;
+            }
+            assert(row.kind == Kind.update);
+            var clr = Record.make(.compensation, row.tx, last);
+            clr.page = row.page;
+            clr.slot = row.slot;
+            clr.before = row.after;
+            clr.after = row.before;
+            clr.next = row.prev;
+
+            -- Persist the new undoNextLSN before the fallible data write.
+            let at = self.log(clr, .active);
+            self.apply(clr, at);
+            self.persist(clr.page, .undo)#!;
+            report.compensated.* += 1usize;
+            report.flushes.* += 1usize;
+            work.try_push(clr.next.unwrap().index()).unwrap();
+        }
+    }
+
+    pub fn try_recover(*self) -> #DiskIo ![AllocErr, RecoveryErr] RecoveryReport
+    where
+        outcomes self.log_effect(alloc),
+    {
+        self.power_loss();
+        var report = self.analyze()!;
+        let work = self.plan(report)!;
+        self.redo(report.ref)#!;
+        self.undo(work.ref, report.ref)#!;
+        self.online.* = true;
+        report
+    }
+
+    pub fn recover(*self) -> #DiskIo !DecideAllocErr(alloc) !RecoveryErr RecoveryReport
+    where
+        outcomes self.log_effect(alloc),
+    {
+        deliver_domain_alloc<alloc>(RecoveryErr, self.try_recover()#)
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        let n = self.wal.len();
+        return false while self.pool.len() != self.pages.len();
+        for i in 0usize..n {
+            let row = self.record(i)! {
+                _ => return false,
+            }
+            if row.kind == Kind.begin or row.kind == Kind.checkpoint {
+                continue;
+            }
+            let previous = self.record(row.prev.unwrap().index())! {
+                _ => return false,
+            }
+            if row.kind == Kind.complete or row.kind == Kind.dirty or row.kind == Kind.active {
+                return false while previous.kind != Kind.checkpoint;
+            } else {
+                return false while previous.tx != row.tx or previous.kind == Kind.end;
+            }
+            if row.kind == Kind.compensation {
+                -- Follow the prior compensation's undoNextLSN to find
+                -- the original record, even across multiple restarts.
+                var source = previous;
+                if previous.kind == Kind.compensation {
+                    source = self.record(previous.next.unwrap().index())! {
+                        _ => return false,
+                    }
+                }
+                return false while source.kind != Kind.update or source.tx != row.tx;
+                return false while row.page != source.page or row.slot != source.slot;
+                return false while row.after != source.before or row.before != source.after;
+                return false while row.next.unwrap().index() != source.prev.unwrap().index();
+            }
+            if row.kind == Kind.active or row.kind == Kind.dirty {
+                let saved = self.record(row.next.unwrap().index())! {
+                    _ => return false,
+                }
+                if row.kind == Kind.active {
+                    return false while saved.tx != row.tx or row.winner != (saved.kind == Kind.commit);
+                } else {
+                    return false while not saved.kind.changes_page() or saved.page != row.page;
+                }
+            }
+        }
+        if self.online.* {
+            for i in 0usize..self.transactions.len() {
+                let tx = self.transactions[i].current.*;
+                return false while tx.status == Status.idle != (tx.last == null);
+                let pos? = tx.last else { continue; }
+                let last = self.record(pos.index())! {
+                    _ => return false,
+                }
+                return false while last.tx != i;
+                return false while tx.status == Status.winner != (last.kind == Kind.commit);
+                return false while tx.status == Status.ended != (last.kind == Kind.end);
+            }
+        }
+        for i in 0usize..self.pool.len() {
+            let disk = self.pages[i].*;
+            let page = self.pool[i].*;
+            if self.online.* {
+                return false while page.changed != (page.rec != null);
+                for k in 0usize..2usize {
+                    let owner? = page.locks[k].* else { continue; }
+                    return false while owner >= self.transactions.len() or self.transactions[owner].current.status.* != Status.active;
+                }
+                if page.changed {
+                    return false while page.image.lsn == null or page.rec.unwrap().index() > page.image.lsn.unwrap().index();
+                    let first = self.record(page.rec.unwrap().index())! {
+                        _ => return false,
+                    }
+                    let last = self.record(page.image.lsn.unwrap().index())! {
+                        _ => return false,
+                    }
+                    return false while not first.kind.changes_page() or first.page != i;
+                    return false while not last.kind.changes_page() or last.page != i or last.after != page.image.values[last.slot].*;
+                } else {
+                    return false while disk.values != page.image.values;
+                }
+            }
+            let pos? = disk.lsn else { continue; }
+            let last = self.record(pos.index())! {
+                _ => return false,
+            }
+            return false while not last.kind.changes_page() or last.page != i or last.after != disk.values[last.slot].*;
+        }
+        true
+    }
+}
+
+pure fn log_space(used: usize) -> available: usize
+where
+    requires used <= 0x8000_0000usize,
+    ensures available + used == 0x8000_0000usize,
+{
+    0x8000_0000usize - used
+}
+
+test crc_is_checked_before_recovery_writes {
+    let db = Aries.new(1usize, 1usize).unwrap();
+    db.begin(0usize).unwrap();
+    db.update(0usize, 0usize, 0usize, 7u64).unwrap();
+    db.commit(0usize).unwrap();
+    var frame = db.wal[1usize].*;
+
+    -- Independent reflected Castagnoli calculation over the 40-byte
+    -- prefix for UPDATE(LSN 1, tx 0, page 0, slot 0, prev 0, 0 -> 7).
+    assert(u32.from_le(frame.checksum) == 0x499882FBu32);
+    frame.after = 6u64.to_le();
+    db.wal[1usize].* = frame;
+    let corrupted = db.recover()# {
+        DiskIo(phase, page, lsn) => false,
+    }
+    assert(corrupted matches error RecoveryErr.Checksum { lsn: 1usize });
+    assert(db.page_lsn(0usize) == null and db.log_len() == 3usize and not db.verify_invariants());
+    frame.after = 7u64.to_le();
+    db.wal[1usize].* = frame;
+    let healthy = db.recover()# {
+        DiskIo(phase, page, lsn) => true,
+    }
+    assert(healthy.unwrap().redone == 1usize and db.verify_invariants());
+}
