@@ -1,0 +1,10 @@
+use meta;
+
+pure comptime fn first() -> u32 {
+    let values: meta.List<u32> = [2u32, 1u32];
+    values.sorted()[0]
+}
+
+const MINIMUM: u32 = first();
+
+pub fn main() -> i32 = MINIMUM.as(i32) - 1i32;

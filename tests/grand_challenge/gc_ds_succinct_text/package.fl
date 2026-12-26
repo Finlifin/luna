@@ -10,6 +10,7 @@ pub const PACKAGE = {
         soa_kit: { path: "../../../packages/soa_kit" },
         property_test: { path: "../../../packages/property_test" },
         gc_harness: { path: "../gc_harness" },
+        sais: { path: "../gc_alg_strings/src/alg_011/implementation" },
         gc_ds_graphs: { path: "../gc_ds_graphs" },
     },
 }

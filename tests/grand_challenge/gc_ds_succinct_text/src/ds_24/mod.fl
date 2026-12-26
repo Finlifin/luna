@@ -1,0 +1,266 @@
+pub use baked.{Dictionary, dictionary_size}
+pub use suite.{EXPECTED, run}
+use builder.encode;
+use std.mem.deliver_domain_alloc;
+use std.prelude.*;
+
+pub inline effect on_match(position: usize);
+
+pub enum FmErr {
+    TooLong,
+    Bounds,
+    ShortBuffer,
+}
+
+derive Clone, Copy, Eq, Debug for FmErr;
+
+pub struct FmIndex
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private cells: Vec<u32, .A = A, .allocator = allocator>,
+}
+
+impl FmIndex<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn try_build(input: Slice<u8>) -> ![AllocErr, FmErr] Self {
+        return error FmErr.TooLong while input.len() >= 0xFFFFFFFFusize;
+        Self { cells: encode<A, alloc>(input)! }
+    }
+
+    pub fn build(input: Slice<u8>) -> !DecideAllocErr(alloc) !FmErr Self {
+        deliver_domain_alloc<alloc>(FmErr, Self.try_build(input))
+    }
+
+    pub spec fn storage(*self) -> MemoryView = self.cells.buffer();
+
+    pub fn view(*self) -> &self.storage() FmView
+    where
+        outcomes read(self) and system(),
+    {
+        FmView.open(self.cells.as_slice())
+    }
+
+    pub fn bytes(*self) -> usize = Type.size_of(Self) + self.cells.capacity() * Type.size_of(u32);
+}
+
+pure fn groups(n: usize, stride: usize) -> count: usize
+where
+    requires n > 0usize and stride > 0usize,
+    ensures count >= 1usize and count <= n,
+{
+    (n - 1usize) / stride + 1usize
+}
+
+-- Offsets in the flat u32 image. All ranks are exclusive.
+struct Layout {
+    starts: usize,
+    flags: usize,
+    sa: usize,
+    isa: usize,
+    heads: usize,
+    matrix: usize,
+    stride: usize,
+    weights: usize,
+}
+
+derive Clone, Copy for Layout;
+
+impl Layout {
+    fn new(size: usize, sigma: usize, runs: usize, levels: usize) -> Self {
+        let starts = 4usize + 2usize * sigma;
+        let flags = starts + 2usize * groups(size, 32usize);
+        let sa = flags + 2usize * groups(size, 32usize);
+        let isa = sa + groups(size, 64usize);
+        let heads = isa + groups(size, 64usize);
+        let matrix = heads + 2usize * runs;
+        let stride = 1usize + 2usize * groups(runs, 32usize);
+        Self { starts: starts, flags: flags, sa: sa, isa: isa, heads: heads, matrix: matrix, stride: stride, weights: matrix + levels * stride }
+    }
+}
+
+pub struct FmView {
+    private cells: Slice<u32>,
+    private map: Layout,
+}
+
+derive Clone, Copy for FmView;
+
+impl AsCell for FmView {
+    spec fn as_cell(self) -> MemoryView = self.cells;
+}
+
+impl FmView {
+    fn open(cells: Slice<u32>) -> &cells Self
+    where
+        outcomes read(cells) and system(),
+    {
+        let map = Layout.new(cells[0usize].*.as(usize), cells[1usize].*.as(usize), cells[2usize].*.as(usize), cells[3usize].*.as(usize));
+        Self { cells: cells, map: map }
+    }
+
+    fn word(self, i: usize) -> usize = self.cells[i].*.as(usize);
+    pub fn len(self) -> usize = self.word(0usize) - 1usize;
+    pub fn runs(self) -> usize = self.word(2usize);
+    fn symbol(self, code: usize) -> usize = self.word(4usize + 2usize * code);
+    fn cumulative(self, code: usize) -> usize = self.word(5usize + 2usize * code);
+    fn start(self, run: usize) -> usize = self.word(self.map.heads + 2usize * run);
+    fn head(self, run: usize) -> usize = self.word(self.map.heads + 2usize * run + 1usize);
+
+    fn lookup(self, symbol: usize) -> ?usize {
+        var lo = 0usize;
+        var hi = self.word(1usize);
+        while lo < hi {
+            let mid = (lo + hi) / 2usize;
+            let current = self.symbol(mid);
+            return mid while current == symbol;
+            if current < symbol {
+                lo = mid + 1usize;
+            } else {
+                hi = mid;
+            }
+        }
+        null
+    }
+
+    fn rank1(self, base: usize, end: usize) -> usize {
+        return 0usize while end == 0usize;
+        let last = end - 1usize;
+        let slot = base + 2usize * (last / 32usize);
+        let bits = self.cells[slot + 1usize].*'bitvec and BitVec<32>.low_mask(last % 32usize + 1usize);
+        self.word(slot) + bits.count_ones().as(usize)
+    }
+
+    fn marked(self, base: usize, pos: usize) -> bool {
+        let bits = self.cells[base + 2usize * (pos / 32usize) + 1usize].*'bitvec;
+        (bits and BitVec<32>.from_bit(pos % 32usize)).any()
+    }
+
+    -- Project the prefix of complete runs through the matrix. Equal
+    -- heads keep their relative order, so a single weighted sum at the
+    -- leaves counts the represented bytes. Add the final partial run.
+    fn rank(self, code: usize, end: usize) -> usize {
+        return 0usize while end == 0usize;
+        let run = self.rank1(self.map.starts, end) - 1usize;
+        var lo = 0usize;
+        var hi = run;
+        let levels = self.word(3usize);
+        for level in 0usize..levels {
+            let base = self.map.matrix + level * self.map.stride;
+            let a = self.rank1(base + 1usize, lo);
+            let b = self.rank1(base + 1usize, hi);
+            let bit = levels - 1usize - level;
+            if (code.as(u32)'bitvec and BitVec<32>.from_bit(bit)).any() {
+                lo = self.word(base) + a;
+                hi = self.word(base) + b;
+            } else {
+                lo -= a;
+                hi -= b;
+            }
+        }
+        let partial = if self.head(run) == code { end - self.start(run) } else { 0usize }
+        self.word(self.map.weights + hi) - self.word(self.map.weights + lo) + partial
+    }
+
+    fn interval(self, pattern: Slice<u8>) -> Tuple<usize, usize> {
+        var lo = 0usize;
+        var hi = self.word(0usize);
+        var i = pattern.len();
+        while i > 0usize and lo < hi {
+            i -= 1usize;
+            if self.lookup(pattern[i].*.as(usize) + 1usize) is code? do {
+                let base = self.cumulative(code);
+                lo = base + self.rank(code, lo);
+                hi = base + self.rank(code, hi);
+            } else {
+                return (0usize, 0usize);
+            }
+        }
+        (lo, hi)
+    }
+
+    pub fn count(self, pattern: Slice<u8>) -> usize {
+        let (lo, hi) = self.interval(pattern);
+        hi - lo
+    }
+
+    fn access(self, row: usize) -> usize = self.head(self.rank1(self.map.starts, row + 1usize) - 1usize);
+
+    fn lf(self, row: usize) -> usize {
+        let code = self.access(row);
+        self.cumulative(code) + self.rank(code, row)
+    }
+
+    -- Samples are periodic in text coordinates, never in suffix order.
+    fn locate_row(self, row: usize) -> usize {
+        var at = row;
+        for delta in 0usize..64usize {
+            if self.marked(self.map.flags, at) {
+                return self.word(self.map.sa + self.rank1(self.map.flags, at)) + delta;
+            }
+            at = self.lf(at);
+        }
+        unreachable()
+    }
+
+    pub inline fn locate(self, pattern: Slice<u8>) -> #on_match void {
+        let (lo, hi) = self.interval(pattern);
+        for row in lo..hi {
+            on_match(self.locate_row(row))#;
+        }
+    }
+
+    pub fn extract(self, lo: usize, hi: usize, out: Slice<u8>) -> !FmErr usize {
+        return error FmErr.Bounds while lo > hi or hi > self.len();
+        return error FmErr.ShortBuffer while out.len() < hi - lo;
+        return 0usize while lo == hi;
+        let sample = groups(hi, 64usize);
+        var pos = sample * 64usize;
+        var row = 0usize;
+        if pos > self.len() {
+            pos = self.len();
+        } else {
+            row = self.word(self.map.isa + sample);
+        }
+        while pos > lo {
+            pos -= 1usize;
+            if pos < hi {
+                out[pos - lo].* = (self.symbol(self.access(row)) - 1usize).as(u8);
+            }
+            row = self.lf(row);
+        }
+        hi - lo
+    }
+
+    pub fn verify_invariants(self) -> bool {
+        let n = self.len();
+        let sigma = self.word(1usize);
+        let r = self.runs();
+        return false while self.map.weights + r + 1usize != self.cells.len() or self.word(self.map.weights + r) != n + 1usize;
+        return false while self.symbol(0usize) != 0usize or self.cumulative(0usize) != 0usize;
+        for c in 0usize..sigma {
+            let limit = if c + 1usize == sigma { n + 1usize } else { self.cumulative(c + 1usize) }
+            return false while c > 0usize and self.symbol(c) <= self.symbol(c - 1usize);
+            return false while self.rank(c, n + 1usize) + self.cumulative(c) != limit;
+        }
+        return false while self.rank1(self.map.starts, n + 1usize) != r;
+        for j in 0usize..r {
+            let pos = self.start(j);
+            return false while pos > n or not self.marked(self.map.starts, pos) or self.rank1(self.map.starts, pos) != j;
+            return false while self.head(j) >= sigma or (j > 0usize and self.head(j - 1usize) == self.head(j));
+        }
+        var row = 0usize;
+        for step in 0usize..(n + 1usize) {
+            let pos = n - step;
+            return false while row > n or (step > 0usize and row == 0usize);
+            return false while self.access(row) == 0usize != (pos == 0usize);
+            return false while self.marked(self.map.flags, row) != (pos % 64usize == 0usize);
+            if pos % 64usize == 0usize {
+                return false while self.word(self.map.isa + pos / 64usize) != row or self.locate_row(row) != pos;
+            }
+            row = self.lf(row);
+        }
+        row == 0usize
+    }
+}

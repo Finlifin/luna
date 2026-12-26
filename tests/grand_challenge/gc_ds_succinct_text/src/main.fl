@@ -1,4 +1,5 @@
 use ds_23;
+pub use ds_24.{Dictionary, FmErr, FmIndex, FmView, dictionary_size, on_match}
 use ds_25;
 pub use ds_27.{Gsam, IndexErr, Pattern}
 pub use ds_28.{Eertree, Series}
@@ -11,6 +12,10 @@ pub fn main() -> i32 {
     let trace = TraceDigest.new();
     trace.record(ds_23.run());
     report("DS-23", MEDIANS, trace.finish());
+    const QUERIES: Digest256 = expected_digest([ds_24.EXPECTED]);
+    let queries = TraceDigest.new();
+    queries.record(ds_24.run());
+    report("DS-24", QUERIES, queries.finish());
     const MOVES: Digest256 = expected_digest([ds_25.EXPECTED]);
     let moves = TraceDigest.new();
     moves.record(ds_25.run());
