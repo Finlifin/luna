@@ -1893,7 +1893,11 @@ impl WorkspaceRequest {
                     include_dev_dependencies: include_dev,
                     ..FcuBuildOptions::default()
                 };
-                build_path_fcu(&entry, &sysroot, &cache_dir, &out_path, fcu_opts)?;
+                let tree = crate::agent::overlay::materialize_overlay_workspace(
+                    &entry,
+                    &self.options.overlays,
+                )?;
+                build_path_fcu(&tree.effective_entry, &sysroot, &cache_dir, &out_path, fcu_opts)?;
                 if is_batch {
                     let _ = writeln!(
                         io::stdout().lock(),

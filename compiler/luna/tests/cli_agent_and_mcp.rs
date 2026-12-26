@@ -547,3 +547,61 @@ fn mcp_stdio_server_handles_lifecycle_and_tool_calls() {
     let status = child.wait().unwrap();
     assert!(status.success(), "luna mcp exit status: {status}");
 }
+
+#[test]
+fn build_uses_dependency_overlays_without_contaminating_the_disk_build() {
+    let dir = fresh_temp_dir("build_overlays");
+    let app = dir.join("app");
+    let dep = dir.join("numbers");
+    std::fs::create_dir(&app).unwrap();
+    std::fs::create_dir(&dep).unwrap();
+    std::fs::write(
+        app.join("package.fl"),
+        r#"pub const PACKAGE = {
+            name: "app", version: "0.1.0", namespace: "sample", entry: "main.fl",
+            dependencies: { numbers: { path: "../numbers" } },
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        dep.join("package.fl"),
+        r#"pub const PACKAGE = {
+            name: "numbers", version: "0.1.0", namespace: "sample", entry: "lib.fl",
+        }"#,
+    )
+    .unwrap();
+    std::fs::write(
+        app.join("main.fl"),
+        "use numbers.answer;\npub fn main() -> i32 { answer() }\n",
+    )
+    .unwrap();
+    let src = dep.join("lib.fl");
+    let original = "pub fn answer() -> i32 { 11i32 }\n";
+    std::fs::write(&src, original).unwrap();
+    let draft = dir.join("draft.fl");
+    std::fs::write(&draft, "pub fn answer() -> i32 { 23i32 }\n").unwrap();
+    let overlay = format!("{}={}", src.display(), draft.display());
+    let exe = dir.join("program");
+    for (use_overlay, expected) in [(false, 11), (true, 23), (false, 11)] {
+        let mut cmd = Command::new(luna_bin());
+        cmd.arg("build")
+            .arg(&app)
+            .arg("--sysroot")
+            .arg(sysroot_dir())
+            .arg("--cache-dir")
+            .arg(dir.join("cache"))
+            .arg("-o")
+            .arg(&exe);
+        if use_overlay {
+            cmd.arg("--overlay").arg(&overlay);
+        }
+        let out = cmd.output().unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert_eq!(Command::new(&exe).status().unwrap().code(), Some(expected));
+        assert_eq!(std::fs::read_to_string(&src).unwrap(), original);
+    }
+}
