@@ -1,4 +1,5 @@
-use bindings.{str_byte, str_byte_length, usize_representation}
+use bindings.{str_byte, str_byte_length, str_slice, usize_representation}
+use control.runtime_abort;
 use mem.raw;
 use primitives.*;
 use protocols.formatting.display.Display;
@@ -153,14 +154,25 @@ impl Debug for str {
         output.write_byte(34)!;
         let text = self.*;
         let length = str_byte_length(text);
+        -- Only ASCII can require escaping. Flush whole UTF-8 runs so a
+        -- text sink never receives the bytes of a scalar one at a time.
+        var start: u64 = 0;
         var index: u64 = 0;
         while index < length {
-            let byte = str_byte(text, index) match {
-                found? => found,
-                null => break,
+            let byte? = str_byte(text, index) else { runtime_abort(); }
+            if byte < 32 or byte == 34 or byte == 92 or byte == 127 {
+                if start < index {
+                    let run? = str_slice(text, start, index) else { runtime_abort(); }
+                    output.write_str(run)!;
+                }
+                write_escaped_byte(byte, 34, output)!;
+                start = index + 1;
             }
-            write_escaped_byte(byte, 34, output)!;
             index = index + 1;
+        }
+        if start < length {
+            let run? = str_slice(text, start, length) else { runtime_abort(); }
+            output.write_str(run)!;
         }
         output.write_byte(34)
     }

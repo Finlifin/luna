@@ -1,0 +1,16 @@
+use builtin.fmt.Debug;
+use std.prelude.*;
+
+fn check_text(value: str, expected: str) {
+    var output = String.new();
+    value.write_debug(output.ref)! { _ => std.panic.panic("format failed"), }
+    std.panic.assert_eq(output.as_str(), expected);
+}
+
+test debug_str_preserves_utf8_between_ascii_escapes {
+    check_text("", "\"\"");
+    check_text("增量", "\"增量\"");
+    check_text("é\n中\t🙂\\\"", "\"é\\n中\\t🙂\\\\\\\"\"");
+    check_text("\x{0}à\x{7F}\x{1}ß", "\"\\0à\\x7f\\x01ß\"");
+    check_text("a\x{0301}", "\"a\x{0301}\"");
+}
