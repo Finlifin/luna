@@ -1,0 +1,688 @@
+use gc_alg_graph_flow.{CfgArc, CfgErr, LtTree}
+use soa_kit.{SoaRecord, SoaVec}
+use std.mem.{Id, deliver_domain_alloc}
+use std.prelude.*;
+pub use suite.{EXPECTED, run}
+
+pub struct Statement {
+    pub block: usize,
+    pub variable: usize,
+    pub write: bool,
+}
+
+derive Clone, Copy, Eq for Statement;
+
+pub enum SsaErr {
+    Shape,
+    Edge,
+    Ordering,
+    Unfinished,
+    Unreachable,
+}
+
+derive Clone, Copy, Eq, Debug for SsaErr;
+
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+enum Slot {
+    at: 0..0xFFFF_FFFF,
+}
+
+impl Clone for Slot {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for Slot {}
+
+impl Slot {
+    pure fn index(self) -> usize = self'bitvec.as(usize);
+}
+
+pure fn compact(i: usize) -> result: Slot
+where
+    requires i < 0xFFFF_FFFFusize,
+    ensures result'bitvec.as(usize) == i,
+{
+    Slot.at(i.as(u32))
+}
+
+-- The three disjoint ID ranges are arguments, defining instructions
+-- (reads leave holes) and potential merge sites ordered by block and local.
+pub struct SsaName where T, quote owner: *T {
+    private slot: Slot,
+}
+
+impl Clone for SsaName<T, owner> where T, quote owner: *T {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for SsaName<T, owner> where T, quote owner: *T {}
+
+pub enum Origin {
+    argument(usize),
+    definition(usize),
+    merge { block: usize, variable: usize },
+}
+
+derive Clone, Copy, Eq for Origin;
+
+struct IndexSpace {
+    variables: usize,
+    base: usize,
+}
+
+struct Label where quote owner: *IndexSpace {
+    slot: Slot,
+}
+
+enum Kind {
+    argument,
+    definition,
+    merge,
+}
+
+derive Clone, Copy, Eq for Kind;
+
+pure comptime fn Payload(tag: Symbol) -> Type {
+    tag match {
+        .argument => usize,
+        .definition => usize,
+        .merge => usize,
+        _ => NoReturn,
+    }
+}
+
+impl VariantPatternView for Label<owner> where quote owner: *IndexSpace {
+    assoc Tag: Type = Kind;
+    assoc View: pure comptime fn(Symbol) -> Type = Payload;
+
+    fn variant_pattern_view_tag(*self) -> Kind {
+        let id = self.slot.*.index();
+        return Kind.argument while id < owner.variables.*;
+        if id < owner.base.* { .definition } else { .merge }
+    }
+
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
+        let i = self.slot.*.index();
+        inline when {
+            tag == .argument => i,
+            tag == .definition => i - owner.variables.*,
+            else => i - owner.base.*,
+        }
+    }
+}
+
+-- Decoding only depends on the immutable local ID partition.
+unsafe impl StableVariantPatternView for Label<owner> where quote owner: *IndexSpace {}
+
+struct Block {
+    first: ?usize,
+    sealed: bool,
+    reached: bool,
+}
+
+struct Cell {
+    current: ?Slot,
+    active: bool,
+    alias: ?Slot,
+    written: bool,
+    live: bool,
+    mark: bool,
+}
+
+derive Clone, Copy for Block;
+derive Clone, Copy, SoaRecord for Cell;
+
+pub struct Ssa
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private vars: usize,
+    private blocks: Vec<Block, .A = A, .allocator = allocator>,
+    private code: Vec<Statement, .A = A, .allocator = allocator>,
+    private uses: Vec<?Slot, .A = A, .allocator = allocator>,
+    private edges: Vec<CfgArc, .A = A, .allocator = allocator>,
+    private next: Vec<?usize, .A = A, .allocator = allocator>,
+    private operands: Vec<?Slot, .A = A, .allocator = allocator>,
+    private cells: SoaVec<Cell, .A = A, .allocator = allocator>,
+    private queue: Vec<usize, .A = A, .allocator = allocator>,
+}
+
+impl Ssa<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn blank(n: usize, vars: usize, statements: usize, edges: usize) -> ![AllocErr, SsaErr] Self {
+        return error SsaErr.Shape while n == 0usize or vars == 0usize or statements >= 0xFFFF_FFFFusize;
+        let cells = n.checked_mul(vars).ok_or(SsaErr.Shape)!;
+        let operands = edges.checked_mul(vars).ok_or(SsaErr.Shape)!;
+        return error SsaErr.Shape while cells >= 0xFFFF_FFFFusize or cells + vars + statements > 0xFFFF_FFFFusize;
+        let g = Self {
+            vars: vars,
+            blocks: Vec<Block, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+            code: Vec<Statement, .A = A, .allocator = alloc>.try_with_capacity(statements)!,
+            uses: Vec<?Slot, .A = A, .allocator = alloc>.try_with_capacity(statements)!,
+            edges: Vec<CfgArc, .A = A, .allocator = alloc>.try_with_capacity(edges)!,
+            next: Vec<?usize, .A = A, .allocator = alloc>.try_with_capacity(edges)!,
+            operands: Vec<?Slot, .A = A, .allocator = alloc>.try_with_capacity(operands)!,
+            cells: SoaVec<Cell, .A = A, .allocator = alloc>.try_with_capacity(cells)!,
+            queue: Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+        }
+        for i in 0usize..n {
+            g.blocks.try_push(Block { first: null, sealed: false, reached: i == 0usize })!;
+            g.queue.try_push(0usize)!;
+        }
+        for i in 0usize..statements {
+            g.code.try_push(Statement { block: 0usize, variable: 0usize, write: false })!;
+            g.uses.try_push(null)!;
+        }
+        for i in 0usize..edges {
+            g.edges.try_push(CfgArc { tail: 0usize, head: 0usize })!;
+            g.next.try_push(null)!;
+        }
+        for i in 0usize..operands {
+            g.operands.try_push(null)!;
+        }
+        for i in 0usize..cells {
+            let arg: ?Slot = if i < vars { compact(i) } else { null }
+            g.cells.try_push(Cell { current: arg, active: false, alias: null, written: false, live: false, mark: false })!;
+        }
+        g
+    }
+
+    fn base(*self) -> usize = self.vars.* + self.code.len();
+    fn id(*self, b: usize, variable: usize) -> usize = b * self.vars.* + variable;
+    fn active(*self, i: usize) -> bool = self.cells.col_get(.active, i).unwrap();
+    fn current(*self, i: usize) -> ?Slot = self.cells.col_get(.current, i).unwrap();
+
+    fn attach(*self, i: usize, edge: CfgArc) {
+        self.edges[i].* = edge;
+        self.next[i].* = self.blocks[edge.head].first.*;
+        self.blocks[edge.head].first.* = i;
+    }
+
+    pub fn name(*self, position: usize) -> ?SsaName<Self, owner>
+    where
+        quote owner: *Ssa<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        return null while position >= self.code.len();
+        SsaName<Self, owner> { slot: self.uses[position].*.unwrap() }
+    }
+
+    pub fn operand(*self, edge: usize, variable: usize) -> ?SsaName<Self, owner>
+    where
+        quote owner: *Ssa<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        return null while edge >= self.edges.len() or variable >= self.vars.*;
+        let id? = self.operands[self.id(edge, variable)].* else { return null; }
+        SsaName<Self, owner> { slot: id }
+    }
+
+    pub fn origin(*self, name: SsaName<Self, owner>) -> Origin
+    where
+        quote owner: *Ssa<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        let space = IndexSpace { variables: self.vars.*, base: self.base() }
+        let label = Label<space.ref> { slot: name.slot }
+        label match {
+            .argument(v) => Origin.argument(v),
+            .definition(op) => Origin.definition(op),
+            .merge(cell) => Origin.merge { block: cell / self.vars.*, variable: cell % self.vars.* },
+        }
+    }
+
+    pub fn has_phi(*self, b: usize, variable: usize) -> bool {
+        b < self.blocks.len() and variable < self.vars.* and self.active(self.id(b, variable))
+    }
+
+    pub fn merges(*self) -> usize {
+        var count = 0usize;
+        for i in 0usize..self.cells.len() {
+            if self.active(i) {
+                count += 1usize;
+            }
+        }
+        count
+    }
+
+    fn same_variable(*self, value: Slot, variable: usize) -> bool {
+        let id = value.index();
+        return id == variable while id < self.vars.*;
+        if id < self.base() {
+            let stmt = self.code[id - self.vars.*].*;
+            return stmt.write and stmt.variable == variable;
+        }
+        let cell = id - self.base();
+        cell < self.cells.len() and cell % self.vars.* == variable and self.active(cell)
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        for i in 0usize..self.code.len() {
+            let stmt = self.code[i].*;
+            let value? = self.uses[i].* else { return false; }
+            return false while not self.same_variable(value, stmt.variable);
+            return false while stmt.write and value.index() != self.vars.* + i;
+        }
+        for i in 0usize..self.cells.len() {
+            let b = i / self.vars.*;
+            let v = i % self.vars.*;
+            let expects_phi = self.active(i);
+            var edge = self.blocks[b].first.*;
+            var first: ?Slot = null;
+            var different = false;
+            while edge is e? do {
+                let value = self.operands[self.id(e, v)].*;
+                if value is arg? do {
+                    return false while not expects_phi or not self.same_variable(arg, v);
+                    if arg.index() != self.base() + i {
+                        if first is f? do {
+                            if f.index() != arg.index() {
+                                different = true;
+                            }
+                        } else {
+                            first = arg;
+                        }
+                    }
+                } else if expects_phi {
+                    return false;
+                }
+                edge = self.next[e].*;
+            }
+            return false while expects_phi and not different;
+        }
+        true
+    }
+
+    fn equal_id(x: ?Slot, y: ?Slot) -> bool {
+        let a? = x else { return y matches null; }
+        let b? = y else { return false; }
+        a.index() == b.index()
+    }
+
+    pub fn equivalent(*self, other: *Self) -> bool {
+        return false while self.vars.* != other.vars.*
+            or self.blocks.len() != other.blocks.len()
+            or self.code.len() != other.code.len()
+            or self.edges.len() != other.edges.len();
+        for i in 0usize..self.code.len() {
+            return false while self.code[i].* != other.code[i].* or not Self.equal_id(self.uses[i].*, other.uses[i].*);
+        }
+        for i in 0usize..self.edges.len() {
+            return false while self.edges[i].* != other.edges[i].*;
+        }
+        for i in 0usize..self.cells.len() {
+            return false while self.active(i) != other.active(i);
+        }
+        for i in 0usize..self.operands.len() {
+            return false while not Self.equal_id(self.operands[i].*, other.operands[i].*);
+        }
+        true
+    }
+
+    -- Propagate exposed reads back to writes. Then take the iterated
+    -- dominance frontier, restricted to live-in positions of this local.
+    fn place(*self, tree: *LtTree<.A = A, .allocator = alloc>, v: usize) {
+        let n = self.blocks.len();
+        var start = 0usize;
+        var end = 0usize;
+        for b in 0usize..n {
+            if self.cells.col_get(.live, self.id(b, v)).unwrap() {
+                self.queue[end].* = b;
+                end += 1usize;
+            }
+        }
+        while start < end {
+            let b = self.queue[start].*;
+            start += 1usize;
+            var edge = self.blocks[b].first.*;
+            while edge is e? do {
+                let p = self.edges[e].tail.*;
+                let i = self.id(p, v);
+                if not self.cells.col_get(.written, i).unwrap() and not self.cells.col_get(.live, i).unwrap() {
+                    self.cells.col_ptr(.live, i).unwrap().* = true;
+                    self.queue[end].* = p;
+                    end += 1usize;
+                }
+                edge = self.next[e].*;
+            }
+        }
+        start = 0usize;
+        end = 0usize;
+        for b in 0usize..n {
+            if b == 0usize or self.cells.col_get(.written, self.id(b, v)).unwrap() {
+                self.queue[end].* = b;
+                end += 1usize;
+            }
+        }
+        while start < end {
+            let x = tree.vertex<tree>(self.queue[start].*).unwrap();
+            start += 1usize;
+            for b in 1usize..n {
+                let i = self.id(b, v);
+                continue while self.active(i) or not self.cells.col_get(.live, i).unwrap();
+                let y = tree.vertex<tree>(b).unwrap();
+                continue while not tree.frontier_contains<tree>(x, y);
+                self.cells.col_ptr(.active, i).unwrap().* = true;
+                if not self.cells.col_get(.written, i).unwrap() {
+                    self.queue[end].* = b;
+                    end += 1usize;
+                }
+            }
+        }
+    }
+
+    fn entering(*self, tree: *LtTree<.A = A, .allocator = alloc>, block: usize, v: usize) -> Slot {
+        var b = block;
+        while b != 0usize {
+            let i = self.id(b, v);
+            return compact(self.base() + i) while self.active(i);
+            let x = tree.vertex<tree>(b).unwrap();
+            b = tree.idom<tree>(x).unwrap();
+            if self.current(self.id(b, v)) is value? do {
+                return value;
+            }
+        }
+        compact(v)
+    }
+
+    pub fn cytron(n: usize, vars: usize, code: Slice<Statement>, edges: Slice<CfgArc>) -> !DecideAllocErr(alloc) !SsaErr Self {
+        deliver_domain_alloc<alloc>(SsaErr, Self.try_cytron(n, vars, code, edges))
+    }
+
+    pub fn try_cytron(n: usize, vars: usize, code: Slice<Statement>, edges: Slice<CfgArc>) -> ![AllocErr, SsaErr] Self {
+        let graph = Self.blank(n, vars, code.len(), edges.len())!;
+        let tree =
+            LtTree<.A = A, .allocator = alloc>.try_build(n, 0usize, edges)! {
+                CfgErr.BadEndpoint => return error SsaErr.Edge,
+                CfgErr.BadEntry => return error SsaErr.Shape,
+                CfgErr.IndexSpace => return error SsaErr.Shape,
+            }!;
+        return error SsaErr.Unreachable while tree.reachable_count() != n;
+        for e in 0usize..edges.len() {
+            return error SsaErr.Edge while edges[e].head.* == 0usize;
+            graph.attach(e, edges[e].*);
+        }
+
+        -- Save the last definition per block for predecessor arguments.
+        for i in 0usize..code.len() {
+            let op = code[i].*;
+            return error SsaErr.Shape while op.block >= n or op.variable >= vars;
+            return error SsaErr.Ordering while i > 0usize and op.block < code[i - 1usize].block.*;
+            graph.code[i].* = op;
+            let cell = graph.id(op.block, op.variable);
+            if op.write {
+                graph.cells.col_ptr(.written, cell).unwrap().* = true;
+                graph.cells.col_ptr(.current, cell).unwrap().* = compact(vars + i);
+            } else if not graph.cells.col_get(.written, cell).unwrap() {
+                graph.cells.col_ptr(.live, cell).unwrap().* = true;
+            }
+        }
+        for v in 0usize..vars {
+            graph.place(tree.ref, v);
+        }
+        for e in 0usize..edges.len() {
+            let edge = edges[e].*;
+            for v in 0usize..vars {
+                continue while not graph.has_phi(edge.head, v);
+                let name = graph.current(graph.id(edge.tail, v)) match {
+                    id? => id,
+                    null => graph.entering(tree.ref, edge.tail, v),
+                }
+                graph.operands[graph.id(e, v)].* = name;
+            }
+        }
+
+        -- Keep final writes intact while following idom links to compute
+        -- incoming names. Replay the block in a disjoint temporary column.
+        for cell in 0usize..graph.cells.len() {
+            graph.cells.col_ptr(.alias, cell).unwrap().* = graph.entering(tree.ref, cell / vars, cell % vars);
+        }
+        for i in 0usize..code.len() {
+            let op = code[i].*;
+            let cell = graph.id(op.block, op.variable);
+            let running = graph.cells.col_ptr(.alias, cell).unwrap();
+            if op.write {
+                running.* = compact(vars + i);
+            }
+            graph.uses[i].* = running.*;
+        }
+        graph
+    }
+}
+
+-- Only the counts are known at construction. A predecessor is announced
+-- after its instructions have been emitted. A block may be filled before
+-- its last incoming edge is known, or sealed before its first instruction.
+pub struct Braun
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private graph: Ssa<.A = A, .allocator = allocator>,
+    private block: usize,
+    private statements: usize,
+    private edges: usize,
+}
+
+impl Braun<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn begin(n: usize, vars: usize, statements: usize, edges: usize) -> !DecideAllocErr(alloc) !SsaErr Self {
+        deliver_domain_alloc<alloc>(SsaErr, Self.try_begin(n, vars, statements, edges))
+    }
+
+    pub fn try_begin(n: usize, vars: usize, statements: usize, edges: usize) -> ![AllocErr, SsaErr] Self {
+        let g = Ssa<.A = A, .allocator = alloc>.blank(n, vars, statements, edges)!;
+        g.blocks[0usize].sealed.* = true;
+        Self { graph: g, block: 0usize, statements: 0usize, edges: 0usize }
+    }
+
+    fn reserve(*self, i: usize) -> Slot {
+        let g = self.graph;
+        let token = compact(g.base() + i);
+        g.cells.col_ptr(.active, i).unwrap().* = true;
+        g.cells.col_ptr(.current, i).unwrap().* = token;
+        token
+    }
+
+    -- Recursive readVariable with an explicit stack. Memoize a local
+    -- before descending so a backedge can read the provisional name.
+    fn complete(*self, b: usize, v: usize) {
+        let g = self.graph;
+        g.queue[0usize].* = b;
+        var count = 1usize;
+        while count > 0usize {
+            count -= 1usize;
+            let x = g.queue[count].*;
+            var edge = g.blocks[x].first.*;
+            while edge is e? do {
+                let from = g.edges[e].tail.*;
+                let cell = g.id(from, v);
+                let value = g.current(cell) match {
+                    def? => def,
+                    null => {
+                        let name = self.reserve(cell);
+                        if g.blocks[from].sealed.* {
+                            g.queue[count].* = from;
+                            count += 1usize;
+                        }
+                        name
+                    },
+                }
+                g.operands[g.id(e, v)].* = value;
+                edge = g.next[e].*;
+            }
+        }
+    }
+
+    pub fn emit(*self, variable: usize, write: bool) -> !SsaErr void {
+        let g = self.graph;
+        let b = self.block.*;
+        let i = self.statements.*;
+        return error SsaErr.Shape while b >= g.blocks.len() or i >= g.code.len() or variable >= g.vars.*;
+        g.code[i].* = Statement { block: b, variable: variable, write: write }
+        let cell = g.id(b, variable);
+        if write {
+            g.cells.col_ptr(.current, cell).unwrap().* = compact(g.vars.* + i);
+        } else if g.current(cell) matches null {
+            let _ = self.reserve(cell);
+            if g.blocks[b].sealed.* {
+                self.complete(b, variable);
+            }
+        }
+        g.uses[i].* = g.current(cell);
+        self.statements.* += 1usize;
+    }
+
+    pub fn close_block(*self) -> !SsaErr void {
+        return error SsaErr.Ordering while self.block.* >= self.graph.blocks.len();
+        self.block.* += 1usize;
+    }
+
+    pub fn connect(*self, edge: CfgArc) -> !SsaErr void {
+        let g = self.graph;
+        return error SsaErr.Edge while edge.head == 0usize
+            or edge.head >= g.blocks.len()
+            or edge.tail >= g.blocks.len()
+            or self.edges.* == g.edges.len();
+        return error SsaErr.Ordering while edge.tail >= self.block.* or g.blocks[edge.head].sealed.*;
+        g.attach(self.edges.*, edge);
+        self.edges.* += 1usize;
+    }
+
+    pub fn seal(*self, b: usize) -> !SsaErr void {
+        let g = self.graph;
+        return error SsaErr.Ordering while b >= g.blocks.len() or g.blocks[b].sealed.*;
+        return error SsaErr.Unreachable while g.blocks[b].first.* matches null;
+        g.blocks[b].sealed.* = true;
+        for v in 0usize..g.vars.* {
+            if g.has_phi(b, v) {
+                self.complete(b, v);
+            }
+        }
+    }
+
+    fn reachable(*self) -> bool {
+        let g = self.graph;
+        var count = 1usize;
+        var changed = true;
+        while changed {
+            changed = false;
+            for i in 0usize..g.edges.len() {
+                let e = g.edges[i].*;
+                if g.blocks[e.tail].reached.* and not g.blocks[e.head].reached.* {
+                    g.blocks[e.head].reached.* = true;
+                    count += 1usize;
+                    changed = true;
+                }
+            }
+        }
+        count == g.blocks.len()
+    }
+
+    fn resolve(*self, name: Slot) -> Slot {
+        let g = self.graph;
+        let base = g.base();
+        var current = name;
+        while current.index() >= base {
+            let target? = g.cells.col_get(.alias, current.index() - base).unwrap() else { break; }
+            current = target;
+        }
+        if current.index() != name.index() {
+            g.cells.col_ptr(.alias, name.index() - base).unwrap().* = current;
+        }
+        current
+    }
+
+    -- Test a candidate incoming value as a cut. If all backward paths
+    -- through phi operands meet this value before any other definition,
+    -- the visited phi web, including inner irreducible cycles, is trivial.
+    fn collapse(*self, cell: usize, candidate: Slot) -> bool {
+        let g = self.graph;
+        let v = cell % g.vars.*;
+        let base = g.base();
+        var count = 1usize;
+        var cursor = 0usize;
+        g.queue[0usize].* = cell;
+        g.cells.col_ptr(.mark, cell).unwrap().* = true;
+        var unique = true;
+        while unique and cursor < count {
+            let b = g.queue[cursor].* / g.vars.*;
+            cursor += 1usize;
+            var edge = g.blocks[b].first.*;
+            while edge is e? do {
+                let arg = self.resolve(g.operands[g.id(e, v)].*.unwrap()).index();
+                edge = g.next[e].*;
+                continue while arg == candidate.index();
+                if arg < base {
+                    unique = false;
+                    break;
+                }
+                let i = arg - base;
+                continue while g.cells.col_get(.mark, i).unwrap();
+                g.cells.col_ptr(.mark, i).unwrap().* = true;
+                g.queue[count].* = i;
+                count += 1usize;
+            }
+        }
+        for pos in 0usize..count {
+            let i = g.queue[pos].*;
+            g.cells.col_ptr(.mark, i).unwrap().* = false;
+            if unique {
+                g.cells.col_ptr(.active, i).unwrap().* = false;
+                g.cells.col_ptr(.alias, i).unwrap().* = candidate;
+            }
+        }
+        unique
+    }
+
+    fn simplify(*self) {
+        let g = self.graph;
+        var changed = true;
+        while changed {
+            changed = false;
+            for i in 0usize..g.cells.len() {
+                continue while not g.active(i);
+                let v = i % g.vars.*;
+                var edge = g.blocks[i / g.vars.*].first.*;
+                while edge is e? do {
+                    let value = self.resolve(g.operands[g.id(e, v)].*.unwrap());
+                    if value.index() != g.base() + i and self.collapse(i, value) {
+                        changed = true;
+                        break;
+                    }
+                    edge = g.next[e].*;
+                }
+            }
+        }
+        for i in 0usize..g.uses.len() {
+            g.uses[i].* = self.resolve(g.uses[i].*.unwrap());
+        }
+        for e in 0usize..g.edges.len() {
+            let b = g.edges[e].head.*;
+            for v in 0usize..g.vars.* {
+                let index = g.id(e, v);
+                if g.has_phi(b, v) {
+                    g.operands[index].* = self.resolve(g.operands[index].*.unwrap());
+                } else {
+                    g.operands[index].* = null;
+                }
+            }
+        }
+    }
+
+    pub fn finish(self) -> !SsaErr Ssa<.A = A, .allocator = alloc> {
+        return error SsaErr.Unfinished while self.block != self.graph.blocks.len()
+            or self.statements != self.graph.code.len()
+            or self.edges != self.graph.edges.len();
+        for b in 0usize..self.block {
+            return error SsaErr.Unfinished while not self.graph.blocks[b].sealed.*;
+        }
+        return error SsaErr.Unreachable while not self.reachable();
+        self.simplify();
+        let Braun { graph, block: _, statements: _, edges: _ } = self;
+        graph
+    }
+}

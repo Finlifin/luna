@@ -1,9 +1,12 @@
+pub use alg_061.{Braun, Origin, Ssa, SsaErr, SsaName, Statement}
 pub use alg_062.{Arc, Facts, Motion, MotionErr, Placement}
 pub use alg_066.{Access, Allocation, CopyPlan, Move, Reg, RegErr, SplitPlan, Use, Value}
 pub use alg_067.{Dependency, Issue, LoopCode, Operation, Pipeline, Section, SmsErr, issue}
 use gc_harness.{Digest256, expected_digest, report_word}
 
 pub fn main() -> i32 {
+    const SSA: Digest256 = expected_digest([alg_061.EXPECTED]);
+    report_word("ALG-061", SSA, alg_061.run());
     const MOTION: Digest256 = expected_digest([alg_062.EXPECTED]);
     report_word("ALG-062", MOTION, alg_062.run());
     const REGISTERS: Digest256 = expected_digest([alg_066.EXPECTED]);

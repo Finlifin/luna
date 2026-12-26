@@ -1,0 +1,302 @@
+use alg_061.{Braun, Origin, Slot, Ssa, SsaErr, SsaName, Statement}
+use gc_alg_graph_flow.CfgArc;
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+fn edge(tail: usize, head: usize) -> CfgArc = CfgArc { tail: tail, head: head }
+fn op(b: usize, v: usize, write: bool) -> Statement = Statement { block: b, variable: v, write: write }
+
+-- Two paths carry definitions at statements 0 and 1 to block 3.
+-- Encode the read's merge block, then the incoming defining positions.
+pub const EXPECTED: u64 = (3u64 * 10u64 + 0u64) * 10u64 + 1u64;
+
+fn diamond_plan() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let edges: Array<CfgArc, 4> = [edge(0, 1), edge(0, 2), edge(1, 3), edge(2, 3)];
+    let code: Array<Statement, 3> = [op(1, 0, true), op(2, 0, true), op(3, 0, false)];
+    let online = Braun<.A = A, .allocator = alloc>.try_begin(4usize, 1usize, 3usize, 4usize)! {
+        SsaErr.Shape => unreachable(),
+        SsaErr.Ordering => unreachable(),
+        SsaErr.Edge => unreachable(),
+        SsaErr.Unfinished => unreachable(),
+        SsaErr.Unreachable => unreachable(),
+    }
+    online.close_block().unwrap();
+    online.connect(edges[0usize].*).unwrap();
+    online.connect(edges[1usize].*).unwrap();
+    online.seal(1usize).unwrap();
+    online.seal(2usize).unwrap();
+    for i in 1usize..3usize {
+        online.emit(0usize, true).unwrap();
+        online.close_block().unwrap();
+        online.connect(edges[i + 1usize].*).unwrap();
+    }
+    online.emit(0usize, false).unwrap();
+    online.close_block().unwrap();
+    online.seal(3usize).unwrap();
+    let g = online.finish().unwrap();
+    let other = Ssa<.A = A, .allocator = alloc>.try_cytron(4usize, 1usize, code.as_slice(), edges.as_slice())! {
+        SsaErr.Shape => unreachable(),
+        SsaErr.Ordering => unreachable(),
+        SsaErr.Edge => unreachable(),
+        SsaErr.Unfinished => unreachable(),
+        SsaErr.Unreachable => unreachable(),
+    }! {
+        _ as err => {
+            assert(g.verify_invariants() and g.merges() == 1usize);
+            return error err;
+        },
+    }
+    assert(g.verify_invariants() and other.verify_invariants() and g.equivalent(other.ref));
+    let id = g.name<g.ref>(2usize).unwrap();
+    let Origin.merge { block, variable: _ } = g.origin<g.ref>(id) else { unreachable(); }
+    var result = block.as(u64);
+    for i in 2usize..4usize {
+        let arg = g.operand<g.ref>(i, 0usize).unwrap();
+        let Origin.definition(index) = g.origin<g.ref>(arg) else { unreachable(); }
+        result = result * 10u64 + index.as(u64);
+    }
+    result
+}
+
+test diamond {
+    assert(run() == EXPECTED);
+}
+
+struct Fixture {}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(diamond_plan<A, allocator>())
+    }
+}
+
+-- Replay a source-ordered stream. Knowing which edges are last is a
+-- scheduling choice of this client, not a requirement of the builder.
+fn build(n: usize, vars: usize, code: Slice<Statement>, edges: Slice<CfgArc>, late: bool) -> Ssa {
+    let online = Braun.begin(n, vars, code.len(), edges.len()).unwrap();
+    var pc = 0usize;
+    var next = 0usize;
+    for b in 0usize..n {
+        while pc < code.len() and code[pc].block.* == b {
+            online.emit(code[pc].variable.*, code[pc].write.*).unwrap();
+            pc += 1usize;
+        }
+        online.close_block().unwrap();
+        while next < edges.len() and edges[next].tail.* == b {
+            let curr = edges[next].*;
+            online.connect(curr).unwrap();
+            next += 1usize;
+            if not late {
+                var last = true;
+                for i in next..edges.len() {
+                    if edges[i].head.* == curr.head {
+                        last = false;
+                        break;
+                    }
+                }
+                if last {
+                    online.seal(curr.head).unwrap();
+                }
+            }
+        }
+    }
+    if late {
+        for b in 1usize..n {
+            online.seal(b).unwrap();
+        }
+    }
+    online.finish().unwrap()
+}
+
+struct Program {
+    code: Array<Statement, 12>,
+    edges: Array<CfgArc, 12>,
+    late: bool,
+}
+
+impl Draw for Program {
+    fn draw() -> #Random !TestErr Self {
+        let code = Array<Statement, 12>.from_repeat(op(0, 0, false));
+        let edges = Array<CfgArc, 12>.from_repeat(edge(0, 1));
+        for i in 0usize..12usize {
+            let b = i / 2usize;
+            code[i].* = op(b, Random()#.as(usize) % 3usize, Random()# % 5u64 < 2u64);
+            let target = if b < 5usize and i % 2usize == 0usize { b + 1usize } else { 1usize + Random()#.as(usize) % 5usize }
+            edges[i].* = edge(b, target);
+        }
+        Self { code: code, edges: edges, late: Random()# % 2u64 == 0u64 }
+    }
+}
+
+-- The comparison retains each defining operation and every labelled
+-- predecessor operand. A matching phi count alone is insufficient.
+struct Image {
+    entries: Array<?Origin, 48>,
+    merges: usize,
+}
+
+derive Clone, Copy, Eq for Image;
+
+impl Image {
+    fn read(g: *Ssa) -> Self {
+        let entries = Array<?Origin, 48>.from_repeat(null);
+        for i in 0usize..12usize {
+            let id = g.name<g>(i).unwrap();
+            entries[i].* = g.origin<g>(id);
+            for v in 0usize..3usize {
+                if g.operand<g>(i, v) is arg? do {
+                    entries[12usize + 3usize * i + v].* = g.origin<g>(arg);
+                }
+            }
+        }
+        Self { entries: entries, merges: g.merges() }
+    }
+}
+
+struct Sealed {
+    valid: bool,
+}
+
+impl NaiveOracle<Program, Image> for Sealed {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, input: *Program) -> Image {
+        let g = build(6usize, 3usize, input.code.as_slice(), input.edges.as_slice(), input.late.*);
+        let image = Image.read(g.ref);
+        self.valid.* = g.verify_invariants() and Trace.check(image.ref, input);
+        image
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct Frontier {
+    valid: bool,
+}
+
+impl NaiveOracle<Program, Image> for Frontier {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, input: *Program) -> Image {
+        let g = Ssa.cytron(6usize, 3usize, input.code.as_slice(), input.edges.as_slice()).unwrap();
+        let image = Image.read(g.ref);
+        self.valid.* = g.verify_invariants() and Trace.check(image.ref, input);
+        image
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+pub fn run() -> u64 {
+    assert(Type.size_of(?Slot) == Type.size_of(Slot));
+    let scratch = scratch_bytes(65536usize);
+    assert(check_allocators(Fixture, scratch.as_slice()).unwrap() > 0usize);
+    let failure = check_oracle(Sealed, Frontier, Program, Image, .label = "ALG-061", .seed = 61u64).unwrap();
+    assert(failure matches null);
+    let value: u64 = Fixture.run();
+    assert(value == EXPECTED);
+    value
+}
+
+-- Each write receives a fresh dynamic serial, even on a repeated visit
+-- to the same block. Evaluate all operand bindings before entering a join.
+struct Trace {
+    variables: Array<usize, 3>,
+    defs: Array<?usize, 12>,
+    phi: Array<?usize, 18>,
+}
+
+impl Trace {
+    fn read(*self, origin: Origin) -> ?usize {
+        origin match {
+            .argument(v) => v,
+            .definition(pos) => self.defs[pos].*,
+            .merge { block, variable } => self.phi[block * 3usize + variable].*,
+        }
+    }
+
+    fn check(image: *Image, input: *Program) -> bool {
+        for route in 0u64..16u64 {
+            let t = Trace { variables: [0usize, 1usize, 2usize], defs: Array<?usize, 12>.from_repeat(null), phi: Array<?usize, 18>.from_repeat(null) }
+            var b = 0usize;
+            for step in 0usize..5usize {
+                for j in 0usize..2usize {
+                    let i = b * 2usize + j;
+                    let op = input.code[i].*;
+                    if op.write {
+                        let serial = 3usize + 2usize * step + j;
+                        t.variables[op.variable].* = serial;
+                        t.defs[i].* = serial;
+                    }
+                    let source = image.entries[i].*.unwrap();
+                    return false while not t.read(source).contains(t.variables[op.variable].*);
+                }
+                break while step == 4usize;
+                let edge_id = b * 2usize + route'bitvec[step].as(usize);
+                b = input.edges[edge_id].head.*;
+                let pending = Array<?usize, 3>.from_repeat(null);
+                for v in 0usize..3usize {
+                    let arg? = image.entries[12usize + edge_id * 3usize + v].* else { continue; }
+                    let token = t.read(arg);
+                    return false while not token.contains(t.variables[v].*);
+                    pending[v].* = token;
+                }
+                for v in 0usize..3usize {
+                    t.phi[b * 3usize + v].* = pending[v].*;
+                }
+            }
+        }
+        true
+    }
+}
+
+test irreducible_component_with_one_input {
+    let edges: Array<CfgArc, 4> = [edge(0, 1), edge(0, 2), edge(1, 2), edge(2, 1)];
+    let code: Array<Statement, 4> = [op(0, 0, true), op(1, 0, false), op(2, 0, false), op(2, 1, false)];
+    let a = build(3usize, 2usize, code.as_slice(), edges.as_slice(), true);
+    let b = build(3usize, 2usize, code.as_slice(), edges.as_slice(), false);
+    let c = Ssa.cytron(3usize, 2usize, code.as_slice(), edges.as_slice()).unwrap();
+    assert(a.equivalent(b.ref) and a.equivalent(c.ref) and a.verify_invariants());
+    assert(a.merges() == 0usize);
+    assert(a.origin<a.ref>(a.name<a.ref>(1usize).unwrap()) == Origin.definition(0usize));
+    assert(a.origin<a.ref>(a.name<a.ref>(2usize).unwrap()) == Origin.definition(0usize));
+    assert(a.origin<a.ref>(a.name<a.ref>(3usize).unwrap()) == Origin.argument(1usize));
+}
+
+test loop_carried_and_dead_definitions {
+    let edges: Array<CfgArc, 4> = [edge(0, 1), edge(1, 2), edge(1, 3), edge(2, 1)];
+    let code: Array<Statement, 5> = [op(0, 0, true), op(1, 0, false), op(2, 0, true), op(2, 1, true), op(3, 0, false)];
+    let a = build(4usize, 2usize, code.as_slice(), edges.as_slice(), false);
+    let b = Ssa.cytron(4usize, 2usize, code.as_slice(), edges.as_slice()).unwrap();
+    assert(a.equivalent(b.ref) and a.verify_invariants());
+    assert(a.merges() == 1usize and a.has_phi(1usize, 0usize));
+    assert(a.origin<a.ref>(a.operand<a.ref>(0usize, 0usize).unwrap()) == Origin.definition(0usize));
+    assert(a.origin<a.ref>(a.operand<a.ref>(3usize, 0usize).unwrap()) == Origin.definition(2usize));
+    assert(a.origin<a.ref>(a.name<a.ref>(4usize).unwrap()) == Origin.merge { block: 1usize, variable: 0usize });
+    assert(Type.size_of(SsaName<Ssa, a.ref>) == 4usize);
+}
+
+test schedule_errors {
+    let a = Braun.begin(2usize, 1usize, 0usize, 2usize).unwrap();
+    assert(a.connect(edge(0, 1)) matches error SsaErr.Ordering);
+    a.close_block().unwrap();
+    a.connect(edge(0, 1)).unwrap();
+    a.seal(1usize).unwrap();
+    assert(a.connect(edge(0, 1)) matches error SsaErr.Ordering);
+    assert(a.seal(1usize) matches error SsaErr.Ordering);
+    assert(a.finish() matches error SsaErr.Unfinished);
+    let cycle = Braun.begin(2usize, 1usize, 0usize, 1usize).unwrap();
+    cycle.close_block().unwrap();
+    cycle.close_block().unwrap();
+    cycle.connect(edge(1, 1)).unwrap();
+    cycle.seal(1usize).unwrap();
+    assert(cycle.finish() matches error SsaErr.Unreachable);
+    assert(Ssa.cytron(2usize, 1usize, Slice<Statement>.empty(), Slice<CfgArc>.empty()) matches error SsaErr.Unreachable);
+}

@@ -1,0 +1,16 @@
+use gc_alg_compilers.Braun;
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let a = Braun.begin(1usize, 1usize, 1usize, 0usize).unwrap();
+    let b = Braun.begin(1usize, 1usize, 1usize, 0usize).unwrap();
+    a.emit(0usize, true).unwrap();
+    b.emit(0usize, true).unwrap();
+    a.close_block().unwrap();
+    b.close_block().unwrap();
+    let first = a.finish().unwrap();
+    let second = b.finish().unwrap();
+    let id = first.name<first.ref>(0usize).unwrap();
+    let _ = second.origin(id);
+    0i32
+}
