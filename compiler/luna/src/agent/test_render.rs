@@ -289,7 +289,7 @@ fn write_failure_detail(out: &mut String, case: &FcuTestCaseResult, trim_outer: 
                 let _ = writeln!(out, "exit code: {code}");
             }
             None => {
-                out.push_str("exit code: terminated by signal\n");
+                out.push_str("exit code: unavailable (signal or execution failure)\n");
             }
         }
     }

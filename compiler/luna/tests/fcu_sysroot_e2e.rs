@@ -163,6 +163,38 @@ fn sysroot_declaration_edits_invalidate_shared_image_handles() {
 }
 
 #[test]
+fn native_deadline_is_per_case_and_does_not_stop_the_suite() {
+    let work = make_temp_dir("native_deadline");
+    let entry = work.join("slow.fl");
+    fs::write(
+        &entry,
+        "use std.prelude.*;\n\
+        test slow { std.time.sleep(std.time.Duration.from_millis(3000u64)); }\n\
+        test later { std.panic.assert(true); }\n",
+    )
+    .unwrap();
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_luna"))
+        .arg("test")
+        .arg(&entry)
+        .arg("--sysroot")
+        .arg(repo_root().join("library"))
+        .arg("--cache-dir")
+        .arg(work.join("cache"))
+        .args(["--timeout-ms", "500", "-j", "2"])
+        .output()
+        .unwrap();
+    let text = format!(
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(!output.status.success(), "{text}");
+    assert!(text.contains("native test timed out"), "{text}");
+    assert!(text.contains("test later ... ok"), "{text}");
+    assert!(text.contains("1 passed; 1 failed"), "{text}");
+}
+
+#[test]
 fn test_1_real_sysroot_std_prelude() {
     let root = repo_root();
     let sysroot = root.join("library");

@@ -5,7 +5,8 @@ use luna::cli::{self, Command, Emit, HostOutput, InspectCommand, QueryCommand};
 use luna::fcu_driver::{
     FcuBuildOptions, FlimgBuildContext, build_path_fcu, dump_ast_or_hir,
     dump_iir_path_fcu_with_options, emit_artifact_path_fcu, fcu_default_lto_mode, fcu_opt_level,
-    format_test_report_with_options, invoke_comptime_entry_fcu_with_options, test_path_fcu,
+    format_test_report_with_options, invoke_comptime_entry_fcu_with_options,
+    test_path_fcu_with_timeout,
 };
 use luna::host::fcu_codegen::SingleModuleArtifact;
 use luna::pkg::sysroot::{SysrootContext, resolve_sysroot};
@@ -222,8 +223,9 @@ fn main() -> ExitCode {
             list_only,
             filter,
             protocols,
+            timeout,
             ..
-        } => run_fcu_test(&options, optimization, list_only, filter, protocols),
+        } => run_fcu_test(&options, optimization, list_only, filter, protocols, timeout),
         Command::Compile(options) => {
             let materialized = if !options.overlays.is_empty() {
                 Some(luna::agent::overlay::materialize_overlay_workspace(
@@ -600,6 +602,7 @@ fn run_fcu_test(
     list_only: bool,
     filter: Option<String>,
     protocols: Option<(String, String)>,
+    timeout: std::time::Duration,
 ) -> Result<(), String> {
     let sysroot = resolve_bare_sysroot(options)?;
     let cache_dir = options.incremental.acquire_cache_dir();
@@ -646,7 +649,14 @@ fn run_fcu_test(
         .as_ref()
         .map(|m| m.effective_entry.as_path())
         .unwrap_or(options.input.as_path());
-    let report = test_path_fcu(effective_entry, &sysroot, &cache_dir, &out_dir, fcu_opts);
+    let report = test_path_fcu_with_timeout(
+        effective_entry,
+        &sysroot,
+        &cache_dir,
+        &out_dir,
+        fcu_opts,
+        Some(timeout),
+    );
     let _ = std::fs::remove_dir_all(&out_dir);
     let report = report?;
     let rendered = format_test_report_with_options(&report, list_only, &options.output_options);

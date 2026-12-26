@@ -510,13 +510,22 @@ impl CompiledExecutable {
         args: &[&str],
         timeout: std::time::Duration,
     ) -> Result<NativeOutput, String> {
+        Self::run_path(&self.path, args, timeout, Capture::LIMIT)
+    }
+
+    fn run_path(
+        path: &std::path::Path,
+        args: &[&str],
+        timeout: std::time::Duration,
+        limit: usize,
+    ) -> Result<NativeOutput, String> {
         if timeout.is_zero() {
             return Err("native test timeout must be positive".into());
         }
-        let (mut stdout, out) = Capture::new()?;
-        let (mut stderr, err) = Capture::new()?;
+        let (mut stdout, out) = Capture::with_limit(limit)?;
+        let (mut stderr, err) = Capture::with_limit(limit)?;
         let mut child = spawn_native(
-            Command::new(&self.path)
+            Command::new(path)
                 .args(args)
                 .stdin(Stdio::null())
                 .stdout(out)
@@ -566,6 +575,22 @@ impl CompiledExecutable {
             stderr,
         })
     }
+}
+
+/// The FCU runner links a shared test shard rather than a temporary
+/// CompiledExecutable. Apply the same process-group deadline and preserve
+/// both output streams for the per-case report.
+pub(crate) fn run_test_shard(
+    path: &std::path::Path,
+    args: &[&str],
+    timeout: std::time::Duration,
+) -> Result<std::process::Output, String> {
+    let output = CompiledExecutable::run_path(path, args, timeout, usize::MAX)?;
+    Ok(std::process::Output {
+        status: output.status,
+        stdout: output.stdout.bytes,
+        stderr: output.stderr.bytes,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]

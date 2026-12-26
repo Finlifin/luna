@@ -2587,6 +2587,19 @@ pub fn test_path_fcu(
     output_dir: &Path,
     options: FcuBuildOptions,
 ) -> Result<FcuTestReport, String> {
+    test_path_fcu_with_timeout(entry, sysroot, cache_dir, output_dir, options, None)
+}
+
+/// Run each native test in a separate process group with its own deadline
+/// when requested. A timed-out test must not prevent later cases from running.
+pub fn test_path_fcu_with_timeout(
+    entry: &Path,
+    sysroot: &Path,
+    cache_dir: &Path,
+    output_dir: &Path,
+    options: FcuBuildOptions,
+    timeout: Option<std::time::Duration>,
+) -> Result<FcuTestReport, String> {
     let t_total = Instant::now();
     let t_fe = Instant::now();
     let protos = options
@@ -2767,17 +2780,32 @@ pub fn test_path_fcu(
     let mut failed_tests = 0usize;
     for (idx, (name, _, _)) in test_entries.iter().enumerate() {
         let t_case = Instant::now();
-        let mut cmd = Command::new(&shard_exe);
-        // Pass `idx + 1` dummy args so `argc == (idx + 2) as i32`.
-        for _ in 0..=idx {
-            cmd.arg("t");
-        }
-        let output = cmd.output().map_err(|e| {
-            format!(
-                "failed to execute native test binary '{}' for test `{name}`: {e}",
-                shard_exe.display()
-            )
-        })?;
+        // Pass idx + 1 dummy args so argc selects this test in the shard.
+        let args = vec!["t"; idx + 1];
+        let output = if let Some(deadline) = timeout {
+            match crate::host::run_test_shard(&shard_exe, &args, deadline) {
+                Ok(output) => output,
+                Err(error) => {
+                    failed_tests += 1;
+                    cases.push(FcuTestCaseResult {
+                        name: name.clone(),
+                        passed: false,
+                        exit_code: None,
+                        stdout: String::new(),
+                        stderr: error,
+                        duration_ms: elapsed_ms(t_case),
+                    });
+                    continue;
+                }
+            }
+        } else {
+            Command::new(&shard_exe).args(args).output().map_err(|e| {
+                format!(
+                    "failed to execute native test binary '{}' for test `{name}`: {e}",
+                    shard_exe.display()
+                )
+            })?
+        };
         let passed = output.status.success();
         if passed {
             passed_tests += 1;

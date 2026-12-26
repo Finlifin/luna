@@ -5,7 +5,7 @@
 use crate::cli::{Emit, HostOutput, Options};
 use crate::fcu_driver::{
     FcuBuildOptions, build_path_fcu, dump_ast_or_hir, fcu_default_lto_mode, fcu_opt_level,
-    test_path_fcu,
+    test_path_fcu_with_timeout,
 };
 use crate::host::OptimizationLevel;
 use crate::pkg::lockfile;
@@ -2168,12 +2168,16 @@ impl WorkspaceRequest {
             include_dev_dependencies: true,
             ..FcuBuildOptions::default()
         };
-        test_path_fcu(
+        test_path_fcu_with_timeout(
             effective_entry,
             &sysroot,
             &cache_dir,
             &test_out_dir,
             fcu_opts,
+            match &self.action {
+                WorkspaceAction::Test { timeout, .. } => Some(*timeout),
+                _ => None,
+            },
         )
     }
 
