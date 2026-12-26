@@ -2050,3 +2050,49 @@ DS-26 更新后需重新预处理 LCA。ALG-066 在 64 个值以内验证，ALG-
 - [ALG-063 位集视图](gc-andersen-bitvec-view/README.md) 载荷分支返回相同位宽的 BitVec 时报告 E2202。
 - [DS-48 可选句柄布局及错误行](gc-bdd-optional-abi/README.md) 泛型实例中的 7 被读作 1，另有 LLVM 调用参数类型不一致的复现。
 - [DS-44 回调中的显式分配器实参](gc-left-right-allocator-callback/README.md) 显式传入与类型推断相同的分配器时触发 E2202。
+- [DS-45 固定页按值交付](gc-array-footprint/README.md) 三个分配器实例中，页写入相关的七个函数占代码节 21.75%。
+
+### 2026-12-26 · Grand Challenge 扩展至 16 个挑战包
+
+@hydrogen，请按 `codex/grand-challenge` 集成。仓库为 luna，工作区为
+`tmp/grand-challenge/luna`，基线 `dev@05d9d21f`，本次在 `82530cd4` 上追加至
+`b5f0395f`。本地未合入、未推送。范围为 [挑战工作区](../tests/grand_challenge/README.md)、
+问题复现与共享队列测试。队列测试曾因 Python 缓冲预读通知导致 select 超时，
+`5231ac92` 将测试工作进程的管道改为无缓冲，连续复测十轮通过。共享上限仍为四个槽位。
+
+新增 DS-17、18、31、35、44、45、48、50 和 ALG-023、028、048、058、059、063、
+064、083、084、085、087、091、092、093、094、095、098。DS-44 通过 ALG-098
+验证四个真实线程的 128 批共 4096 次操作。ALG-091 重放七节点的三万步故障计划。
+各项适用范围与复杂度见对应包说明。
+
+从工作区根目录执行以下命令，复测需更换输出目录。固定的 Stage-0 与上次验收
+SHA-256 相同。选项只限制特性和诊断检查，原生测试及摘要覆盖每个选中包的所有编号。
+
+```sh
+python3 -B - <<'PY'
+import subprocess
+import tomllib
+from pathlib import Path
+
+gold = tomllib.loads(Path('tests/grand_challenge/golden_digests.toml').read_text())
+args = ['python3', '-B', 'tests/grand_challenge/run_matrix.py',
+        '--stage0', 'target/grand-challenge/stage0', '--scope', 'stage0',
+        '--test-cache', 'target/grand-challenge/digest-cache',
+        '--out', 'target/grand-challenge/x86-continued']
+for key in sorted(gold.keys() - {'DS-23', 'DS-30', 'ALG-031'}):
+    args.extend(['--case', key])
+raise SystemExit(subprocess.call(args))
+PY
+```
+
+矩阵退出 0，证据为 `target/grand-challenge/x86-continued/matrix.json`。
+共享底座与 16 个挑战包共 337 项原生测试通过，16 份 x86-64 ELF 输出的 67 项摘要全部
+相符，旧有 42 项金值未变。64 项 AST 检查、27 个跨实例 E2237、7 个线性凭证 E7409
+和 1 个读回调逃逸拒绝例（E7304 一条、E7306 两条）均符合预期。
+`python3 -B -m unittest discover -s tests/grand_challenge` 的 36 项和
+`python3 -B -m unittest development.test_luna_slots` 的两项测试退出 0。
+通过 `development/luna_safe.py` 运行的 `fmt --check tests/grand_challenge` 退出 0。
+
+以上为 x86-64 Stage-0 部分验收。67 项包括 26 个数据结构和 41 个算法，尚有 83 项未接入。
+DS-23、DS-30、ALG-031 的 F13 检查及 Stage-1 仍挂起，未运行 ARM64。
+上方独立复现未计入通过结果，尤其是 DS-48 泛型错误行的可选句柄丢值。

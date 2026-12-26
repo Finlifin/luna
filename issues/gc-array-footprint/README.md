@@ -62,3 +62,31 @@ nm -S -t d --size-sort "$OUT/gc_ds_succinct_text-x86_64-stage0/suite" | grep -E 
 
 包内八项输出逐字节一致，代码节缩小 103888 字节。该对照只说明重复生成的代价，
 尚不能判断构造、复制和清理各占多少。另见[控制台输出体积](../gc-console-footprint/README.md)。
+
+### DS-45 通过 Vec 交付固定页
+
+`b5f0395f` 使用上节的 Stage-0。[PageFrame](../../tests/grand_challenge/gc_ds_storage_logic/src/ds_45/codec.fl)
+按字节压紧，页头、4064 字节页体与校验和共占 4096 字节。页格式需要保留这个尺寸。
+同一个 x86-64 原生产物中，`VariadicArrayBuffer.into_array` 占 562983 字节。
+另有 7 个按值传递页的函数共占 1590837 字节，约为整个代码节 7313071 字节的 21.75%。
+
+| 操作 | 实例数 | 各函数机器码字节 |
+| --- | ---: | --- |
+| Vec.try_push | 3 | 228367、228412、228412 |
+| Vec.push_reserved | 3 | 227880、227888、227888 |
+| raw.write | 1 | 221990 |
+
+三个 try_push 的序言均先保存六个寄存器。默认分配器随后从 rsp 减去
+0xdef8（57080 字节），另两者减去 0xdf08（57096 字节）。随后可见以 8 字节
+间隔从参数栈逐一取字节到 al 并回写。这里只统计单个函数的序言，
+没有把调用链栈深或运行耗时从机器码大小推算出来。
+建议对照检查聚合参数的 ABI 分类和按值转移，覆盖数组作为压紧结构体字段的情形。
+
+从仓库根目录设置 `OUT` 为新目录并执行
+
+```sh
+python3 -B tests/grand_challenge/run_matrix.py --stage0 "$S0" --scope stage0 --case DS-45 --out "$OUT"
+suite="$OUT/gc_ds_storage_logic-x86_64-stage0/suite"
+nm -S -t d --size-sort "$suite" | awk '/N9_PageFrameG0/ && /N8_try_pushG3_|N13_push_reservedG3_|N5_writeG1_/{ print $2, $4; bytes += $2 } END {print bytes}'
+objdump -d --no-show-raw-insn "$suite" | awk '/<.*N8_try_pushG3_.*N9_PageFrameG0_.*>:$/{n=12} n>0{print;n--}'
+```
