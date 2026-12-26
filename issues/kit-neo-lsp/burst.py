@@ -809,6 +809,63 @@ def timeout(signum, frame):
     raise TimeoutError("burst probe exceeded 60 seconds")
 
 
+def derivation_case(client, root):
+    # Keep the on-disk files fixed so every result must reflect the current
+    # combination of overlays, including the unchanged application.
+    src = root / "src"
+    src.mkdir()
+    shutil.copyfile(FIXTURES / "wave65_edit/package.fl", root / "package.fl")
+    caller, provider, site = (src / f"{name}.fl" for name in ("lib", "api", "unrelated"))
+    main = "pub mod api; pub mod unrelated;\n"
+    strategy = ("pub trait Flag { fn enabled(self) -> bool; }\n"
+                "pub derive fn yes for Flag { fn enabled(self) -> bool { true } }\n")
+    application = ("use api.{Flag, yes}\nstruct Mark {}\nderive Flag.use(yes) for Mark;\n"
+                   "fn run(x: Mark) -> bool { x.as(Flag).enabled() }\n")
+    files = (caller, provider, site)
+    texts = (main, strategy, application)
+    for file, text in zip(files, texts):
+        file.write_text(text)
+    bad = strategy.replace("true", "5u32")
+    alternate = strategy.replace("yes", "second")
+    updated = application.replace("yes", "second")
+    # Changes, expected affected application line (zero-based), and
+    # whether a provider-only change must also notify the application.
+    steps = [
+        ([], None, False),
+        ([(caller, main + "\n")], None, False),
+        ([(provider, bad)], 2, True),
+        ([(caller, main)], 2, False),
+        ([(site, "\n" + application)], 3, False),
+        ([(site, updated), (provider, alternate)], None, False),
+        ([(caller, main + "pub const one = 1u32;\n")], None, False),
+        ([(provider, bad), (site, application)], 2, False),
+        ([(provider, strategy)], None, True),
+    ]
+    versions = dict.fromkeys(files, 1)
+    for edits, line, notify_site in steps:
+        events = []
+        notified = set()
+        for file, source in edits:
+            versions[file] += 1
+            events.append(changed(file, versions[file], source))
+            notified.add(file)
+        if not edits:
+            events = list(map(opened, files))
+            notified.update(files)
+        if notify_site:
+            notified.add(site)
+        seen = client.barrier(None, events, caller)
+        codes = ["E2202"] if line is not None else []
+        expected = [(f.name, versions[f], codes if f == site else []) for f in notified]
+        assert sorted(seen) == sorted(expected), (seen, expected)
+        diagnostics = client.pull(None, site)
+        assert [d["code"] for d in diagnostics] == codes, diagnostics
+        if line is not None:
+            assert diagnostics[0]["range"]["start"]["line"] == line, diagnostics
+    assert tuple(file.read_text() for file in files) == texts
+    print(json.dumps(dict(case="derivation", batches=len(steps), files=len(files))), flush=True)
+
+
 def initializer_case(client, root, kind, initially_broken):
     # A fresh process establishes each starting state. Only api.fl advances
     # after the open. Consumers must receive both new and cleared diagnostics
@@ -898,7 +955,7 @@ if __name__ == "__main__":
     signal.signal(signal.SIGALRM, timeout)
     cases = [(same_package, (args.count,)), (cross_package, ()), (ranges, ())]
     if not args.report_only:
-        cases.extend([(scheduling, ()), (file_lifecycle, ()), (include_lifecycle, ()), (missing_include, ()),
+        cases.extend([(derivation_case, ()), (scheduling, ()), (file_lifecycle, ()), (include_lifecycle, ()), (missing_include, ()),
                       (virtual_include, ()), (manifest_lifecycle, ()), (manifest_cache, ()), (glob_lifecycle, ()),
                       (standalone_boundaries, ()), (linked_package, ())])
     if args.initializer_cases:
