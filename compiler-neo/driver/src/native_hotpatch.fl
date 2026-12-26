@@ -2317,7 +2317,7 @@ fn compile_dirty_file_patches(
     mini_opts.jobs = 1u16;
 
     var mini_sources = SourceMap.new();
-    var mini_strings = StringPool.new();
+    var mini_strings = StringPool.with_keys();
     var mini_diags = Vec<CompilerDiag>.new();
     let built? = build_dirty_module_project(
         snap.primary_entry_path.as_str(),
@@ -2425,8 +2425,7 @@ fn compile_dirty_file_patches(
     return true while changed_ords.is_empty();
 
     -- Defer `Fcu.new` (`SemanticPool` 128 lanes / 64 shards) until a real code body changed!
-    var mini_fc = Fcu.new(opts.target);
-    mini_fc.strings = mini_strings;
+    var mini_fc = Fcu.with_strings(opts.target, mini_strings).unwrap();
 
     var mini_bindings = codegen.Bindings {}
     var changed_decls = Vec<DeclId>.with_capacity(changed_ords.len());

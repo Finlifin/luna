@@ -86,9 +86,13 @@ fn record(fc: *Fcu, name: SymId) -> TermId {
     fc.pool.intern(RawTermTag.record, 0u32, row.as_slice())
 }
 
-fn save(path: str, field: str) -> !FlimgErr Digest256 {
+fn save(path: str, field: str, .shift: bool = false) -> !FlimgErr Digest256 {
     var source = Fcu.new(TargetSpec.host_x86_64_linux());
     let _ = source.ref.strings.intern("not exported").unwrap();
+    if shift {
+        source.ref.strings.seal_source();
+        let _ = source.ref.strings.intern_generated("unrelated generated symbol").unwrap();
+    }
     let name = source.ref.strings.intern(field).unwrap();
     let owner = source.ref.decls.add(.name = name, .exported = true);
     let core = record(source.ref, name);
@@ -633,4 +637,30 @@ test mounted_name_index_preserves_distinct_owners_and_dense_order {
     std.panic.assert_eq(both[0usize].*, owners[0usize].*);
     std.panic.assert_eq(both[1usize].*, owners[1usize].*);
     std.fs.remove_file(path.as_str()).unwrap();
+}
+
+test dependency_wave_symbol_keys_survive_export_and_mount {
+    let a = std.fmt.format("/tmp/luna-key-a-{}.flimg", std.process.id());
+    let b = std.fmt.format("/tmp/luna-key-b-{}.flimg", std.process.id());
+    let key = save(a.as_str(), "fieldλ").unwrap();
+    let shifted = save(b.as_str(), "fieldλ", .shift = true).unwrap();
+    std.panic.assert_eq(key, shifted);
+    let first = std.fs.read_str(a.as_str()).unwrap();
+    let second = std.fs.read_str(b.as_str()).unwrap();
+    std.panic.assert_eq(first.len(), second.len());
+    for i in 0usize..first.len() {
+        std.panic.assert_eq(first[i].*, second[i].*);
+    }
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let name = fc.ref.strings.intern("fieldλ").unwrap();
+    let existing = record(fc.ref, name);
+    fc.mount_upstream_flimg(b.as_str(), shifted).unwrap();
+    let mounted = check_name(fc.ref, 128u32, "fieldλ").unwrap();
+    std.panic.assert_eq(mounted, existing);
+    std.panic.assert(
+        fc.ref.pool.intern_checked(RawTermTag.val_symbol, 9999u32, Slice<u32>.empty())
+            matches error luna_pool.PoolErr.InvalidReference,
+    );
+    std.fs.remove_file(a.as_str()).unwrap();
+    std.fs.remove_file(b.as_str()).unwrap();
 }

@@ -54,7 +54,7 @@ fn clear_products(fc: *Fcu) {
     fc.units.* = luna_fcu.UnitTable.new();
     fc.deps.* = luna_fcu.DepGraph.new();
     fc.wait_graph.* = luna_fcu.WaitGraph.new();
-    fc.pool.* = luna_pool.SemanticPool.new();
+    fc.pool.* = luna_pool.SemanticPool.with_symbol_keys(fc.strings.symbol_keys().unwrap());
 }
 
 fn reject(reason: str, index: usize) -> bool {

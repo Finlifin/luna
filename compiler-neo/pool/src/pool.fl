@@ -12,6 +12,7 @@ use encoding.{
     Roles,
     Word,
     data_is_decl,
+    data_is_symbol,
     data_is_term,
     reserved,
     reserved_data,
@@ -67,6 +68,9 @@ where
     quote .allocator: lift *A = DefaultAllocator.default,
 {
     session: u64,
+    -- Owned directory handle, never a pointer into a movable FCU. Pools used
+    -- without an interner still work in their isolated numeric namespace.
+    symbol_keys: ?luna_base.SymbolKeys = null,
     local: LocalSlab<A, allocator>,
     shards: Vec<Shard<A, allocator>, .A = A, .allocator = allocator>,
     mounted: MountedTable<A, allocator>,
@@ -135,6 +139,12 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
     }
 
     pub fn new() -> !DecideAllocErr(alloc) Self = deliver_alloc<alloc>(Self.try_new());
+
+    pub fn with_symbol_keys(directory: luna_base.SymbolKeys) -> !DecideAllocErr(alloc) Self {
+        var pool = Self.new()!;
+        pool.symbol_keys = directory;
+        pool
+    }
 
     pub fn local_term_count(*self) -> usize = self.local.count();
 
@@ -286,7 +296,7 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
                 image.structural_remap.try_push(id)!;
                 let hash = computed_hash match {
                     h? => h,
-                    null => self.hash_key_installing(row.tag, row.data, words_slice, image),
+                    null => self.hash_key_installing(row.tag, row.data, words_slice, image)!,
                 }
                 to_register.try_push((hash, id))!;
             }
@@ -314,7 +324,7 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
             let w = words[i].*;
             return (null, null) while roles.step(i, w) == .term and w >= cur_base and w < cur_end;
         }
-        let hash = self.hash_key(tag, data, words);
+        let hash = self.hash_key(tag, data, words)!;
         let shard = self.shards.get_ref(builtin.math.bit_and(hash, SHARD_MASK).as(usize)).unwrap();
 
         -- install_image owns all shard locks for the whole prefix.
@@ -639,13 +649,27 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
         self.content_hash(id)
     }
 
+    -- The symbol table publishes text keys before exposing a new symbol
+    -- to other workers. Read only that directory here, never the interner's
+    -- insertion lock. Equality still compares the actual relocated symbol.
+    fn hash_symbol(*self, hash: *StableHasher, raw: u32) -> !PoolErr void {
+        if self.symbol_keys is keys? do {
+            let name = SymId.new(raw).ok_or(PoolErr.InvalidReference)!;
+            let key = keys.get(name).ok_or(PoolErr.InvalidReference)!;
+            var bytes = key.bytes;
+            hash.write_bytes(bytes.as_slice());
+        } else {
+            hash.write_u32(raw);
+        }
+    }
+
     fn hash_key_installing(
         *self,
         tag: RawTermTag,
         data: u32,
         words: Slice<u32>,
         installing: ?*ReadonlyLane,
-    ) -> u64 {
+    ) -> !PoolErr u64 {
         var hash = StableHasher.new();
         hash.write_u8(tag.code());
         hash.write_u64(words.len().as(u64));
@@ -653,14 +677,21 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
             if data_is_term(tag) {
                 hash.write_u64(self.content_hash_or_installing(TermId.from_raw(data).unwrap(), installing));
             } else {
-                hash.write_u32(data);
+                if data_is_symbol(tag) {
+                    self.hash_symbol(hash.ref, data)!;
+                } else {
+                    hash.write_u32(data);
+                }
             }
         }
         var fields = Roles { tag: tag }
         for i in 0usize..words.len() {
             let word = words[i].*;
-            if fields.step(i, word) == .term {
+            let kind = fields.step(i, word);
+            if kind == .term {
                 hash.write_u64(self.content_hash_or_installing(TermId.from_raw(word).unwrap(), installing));
+            } else if kind == .symbol {
+                self.hash_symbol(hash.ref, word)!;
             } else {
                 hash.write_u32(word);
             }
@@ -668,7 +699,7 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
         hash.finish()
     }
 
-    fn hash_key(*self, tag: RawTermTag, data: u32, words: Slice<u32>) -> u64 =
+    fn hash_key(*self, tag: RawTermTag, data: u32, words: Slice<u32>) -> !PoolErr u64 =
         self.hash_key_installing(tag, data, words, null);
 
     -- Trusted construction requires a healthy session. Input-facing
@@ -702,7 +733,7 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
                 return found;
             }
         }
-        let hash = self.hash_key(tag, data, words);
+        let hash = self.hash_key(tag, data, words)!;
         let shard = self.shards.get_ref(builtin.math.bit_and(hash, SHARD_MASK).as(usize)).unwrap();
 
         -- Fast read-only dedup probe avoids write-lock contention on both shard hits

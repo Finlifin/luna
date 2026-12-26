@@ -74,13 +74,22 @@ where
         modify(self) and kill(self.decls.storage) and io_effect();
 
     pub fn new(target: TargetSpec) -> !DecideAllocErr(alloc) Self {
-        let pool = SemanticPool<.A = A, .allocator = alloc>.new()!;
+        let ready = Self.with_strings(target, StringPool.with_keys())!;
+        ready.unwrap()
+    }
+
+    -- A prepopulated source pool must carry keys for every symbol already
+    -- assigned by the resolver. A detached array of raw IDs is not enough.
+    pub fn with_strings(target: TargetSpec, source: StringPool) -> !DecideAllocErr(alloc) ?Self {
+        var strings = source;
+        let keys? = strings.ref.symbol_keys() else { return null; }
+        let pool = SemanticPool<.A = A, .allocator = alloc>.with_symbol_keys(keys)!;
         Self {
             target: target,
             units: UnitTable.new(),
             deps: DepGraph.new(),
             wait_graph: WaitGraph.new(),
-            strings: StringPool.new(),
+            strings: strings,
             decls: DenseDeclTable.new(),
             impl_index: FrozenImplIndex.new(),
             pool: pool,
