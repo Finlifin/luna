@@ -1,0 +1,234 @@
+use meta;
+use std.prelude.*;
+
+-- Native specializations to emit. The kernel partitions any requested
+-- positive width into full limbs and an optional narrow high limb.
+pub const WIDTHS: meta.List<usize> = [31usize, 64usize, 128usize, 256usize];
+
+pub pure comptime fn supported(width: usize) -> bool {
+    for bits in WIDTHS {
+        return true while width == bits and width > 0usize;
+    }
+    false
+}
+
+pub enum Boundary {
+    global,
+    substring,
+}
+
+derive Clone, Copy, Eq for Boundary;
+
+pub enum Edit {
+    equal,
+    replace,
+    insert,
+    delete,
+}
+
+derive Clone, Copy, Eq for Edit;
+
+pub struct Alignment
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    first: usize,
+    last: usize,
+    score: usize,
+    path: Vec<Edit, .A = A, .allocator = allocator>,
+}
+
+impl Alignment<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn start(*self) -> usize = self.first.*;
+    pub fn end(*self) -> usize = self.last.*;
+    pub fn distance(*self) -> usize = self.score.*;
+    pub fn len(*self) -> usize = self.path.len();
+    pub fn edit(*self, i: usize) -> ?Edit = self.path.get(i);
+
+    -- Replay the transcript against both inputs. Edits transform the
+    -- pattern into text[start..end], including every paid substitution.
+    pub fn verify_invariants(*self, pattern: Slice<u8>, text: Slice<u8>, mode: Boundary) -> bool {
+        return false while self.start() > self.end() or self.end() > text.len();
+        if mode == .global {
+            return false while self.start() != 0usize or self.end() != text.len();
+        }
+        var i = 0usize;
+        var j = self.start();
+        var cost = 0usize;
+        for k in 0usize..self.len() {
+            let edit = self.edit(k).unwrap();
+            if edit == .replace or edit == .equal {
+                return false while i >= pattern.len() or j >= self.end();
+                return false while pattern[i].* == text[j].* != (edit == .equal);
+            }
+            if edit != .insert {
+                i += 1usize;
+            }
+            if edit != .delete {
+                j += 1usize;
+            }
+            if edit != .equal {
+                cost += 1usize;
+            }
+        }
+        i == pattern.len() and j == self.end() and cost == self.score.*
+    }
+
+    pub fn align(comptime W: usize, pattern: Slice<u8>, text: Slice<u8>, mode: Boundary) -> !DecideAllocErr(alloc) Self
+    where
+        requires supported(W),
+    {
+        deliver_alloc<alloc>(Self.try_align(W, pattern, text, mode))
+    }
+
+    pub fn try_align(comptime W: usize, pattern: Slice<u8>, text: Slice<u8>, mode: Boundary) -> !AllocErr Self
+    where
+        requires supported(W),
+    {
+        let m = pattern.len();
+        let n = text.len();
+        let limit = m.checked_add(n).ok_or(AllocErr.InvalidLayout)!;
+        let blocks = m / W + (m % W != 0usize).select(1usize, 0usize);
+        let cells = blocks.checked_mul(n).ok_or(AllocErr.InvalidLayout)!;
+        let global = mode == .global;
+        let path = Vec<Edit, .A = A, .allocator = alloc>.try_with_capacity(limit)!;
+        var best = m;
+        var end = 0usize;
+        var start = 0usize;
+        inline for width in WIDTHS {
+            inline if W == width {
+                let zero: BitVec<width> = 0;
+                let ones = not zero;
+                let masks = Vec<BitVec<width>, .A = A, .allocator = alloc>.new();
+                let offsets = Array<?usize, 256>.from_repeat(null);
+                let pv = Vec<BitVec<width>, .A = A, .allocator = alloc>.try_with_capacity(blocks)!;
+                let mv = Vec<BitVec<width>, .A = A, .allocator = alloc>.try_with_capacity(blocks)!;
+                let vertical = Vec<BitVec<width>, .A = A, .allocator = alloc>.try_with_capacity(cells)!;
+                let horizontal = Vec<BitVec<width>, .A = A, .allocator = alloc>.try_with_capacity(cells)!;
+                for b in 0usize..blocks {
+                    pv.try_push(ones)!;
+                    mv.try_push(zero)!;
+                }
+
+                -- Only letters present in the pattern need a mask column.
+                for i in 0usize..m {
+                    let key = pattern[i].*.as(usize);
+                    if offsets[key].* == null {
+                        offsets[key].* = masks.len();
+                        masks.try_reserve(blocks)!;
+                        for b in 0usize..blocks {
+                            masks.try_push(zero)!;
+                        }
+                    }
+                    let at = offsets[key].*.unwrap() + i / width;
+                    var word = masks[at].*;
+                    word[i % width] = 1;
+                    masks[at].* = word;
+                }
+                var score = m;
+                for j in 0usize..n {
+                    let base = offsets[text[j].*.as(usize)].*;
+                    var carry = false;
+                    var in_p: BitVec<1> = BitVec<1>.from_bool(global);
+                    var in_m: BitVec<1> = 0;
+                    for b in 0usize..blocks {
+                        let p = pv[b].*;
+                        let q = mv[b].*;
+                        let eq = base match {
+                            offset? => masks[offset + b].*,
+                            null => zero,
+                        }
+                        let xv = eq or q;
+                        let addend = eq and p;
+
+                        -- One unsigned addition across the full bit vector.
+                        -- Carry continues across both limbs and word edges.
+                        var sum: BitVec<width> = 0;
+                        inline for lane in 0usize..((width + 127usize) / 128usize) {
+                            const lo: usize = lane * 128usize;
+                            const hi: usize = if lo + 128usize < width { lo + 128usize } else { width }
+                            let x = p[lo..hi].as(u128);
+                            let y = addend[lo..hi].as(u128);
+                            let total = x +% y +% carry.select(1u128, 0u128);
+                            inline if hi - lo == 128usize {
+                                carry = total < x or (carry and total == x);
+                            } else {
+                                carry = total'bitvec[hi - lo] == 1;
+                            }
+                            sum[lo..hi] = total'bitvec[0usize..hi - lo];
+                        }
+                        let xh = ((sum or p) and not (sum and p)) or eq;
+                        let ph = q or not (xh or p);
+                        let mh = p and xh;
+                        if b + 1usize == blocks {
+                            let bit = (m - 1usize) % width;
+                            if ph[bit] == 1 {
+                                score += 1usize;
+                            }
+                            if mh[bit] == 1 {
+                                score -= 1usize;
+                            }
+                        }
+                        let hp = ph[0usize..width - 1usize] ++ in_p;
+                        let hm = mh[0usize..width - 1usize] ++ in_m;
+                        in_p = ph[width - 1usize];
+                        in_m = mh[width - 1usize];
+                        let next_p = hm or not (xv or hp);
+                        pv[b].* = next_p;
+                        mv[b].* = hp and xv;
+                        vertical.try_push(next_p)!;
+                        horizontal.try_push(ph)!;
+                    }
+                    if global and m == 0usize {
+                        score += 1usize;
+                    }
+                    if global or score < best {
+                        best = score;
+                        end = j + 1usize;
+                    }
+                }
+
+                -- Positive differences witness an optimal predecessor
+                -- above or to the left. Otherwise diagonal is optimal.
+                var i = m;
+                var j = end;
+                while i > 0usize and j > 0usize {
+                    let bit = (i - 1usize) % width;
+                    let idx = (j - 1usize) * blocks + (i - 1usize) / width;
+                    when {
+                        vertical[idx].*[bit] == 1 => {
+                            path.try_push(.delete)!;
+                            i -= 1usize;
+                        },
+                        horizontal[idx].*[bit] == 1 => {
+                            path.try_push(.insert)!;
+                            j -= 1usize;
+                        },
+                        else => {
+                            i -= 1usize;
+                            j -= 1usize;
+                            let edit: Edit = if pattern[i].* == text[j].* { .equal } else { .replace }
+                            path.try_push(edit)!;
+                        },
+                    }
+                }
+                for row in 0usize..i {
+                    path.try_push(.delete)!;
+                }
+                if global {
+                    for column in 0usize..j {
+                        path.try_push(.insert)!;
+                    }
+                } else {
+                    start = j;
+                }
+            }
+        }
+        path.reverse();
+        Self { first: start, last: end, score: best, path: path }
+    }
+}
+
+pub use suite.{EXPECTED, run}

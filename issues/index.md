@@ -1929,3 +1929,5 @@ DR-0004 请在上述提交后一并合入 `codex/reviewed-semantics` 的 `b03474
 - [ALG-011 子切片分离证据](gc-sais-subview/README.md) 对比了可反驳绑定与 `unwrap()` 的 E7307 诊断。
 - [ALG-014 向量缓冲区分离证据](gc-lyndon-vec-separation/README.md) 对比了所有者与切片的 E7307 诊断。
 - [定长数组按值交付的代码体积](gc-array-footprint/README.md) 记录了两种数组长度、两个目标的代码体积及优化构建的内存熔断。
+- [ALG-016 符号位宽](gc-myers-symbolic-width/README.md) 记录了局部 BitVec<W> 与具象宽度的 E2202 对照。
+- [ALG-016 编译期宽度交付](gc-myers-clause-value/README.md) 记录了同一显式实参 31 在方法子句中变成 0 的原生复现。
