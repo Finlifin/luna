@@ -1532,113 +1532,101 @@ struct EffectBinding {
     facts: Vec<Fact>,
 }
 
+-- Jobs contain only stable IDs and indices. Never keep a slice into
+-- a growable binding or result stack across the next job.
+enum EffectJob {
+    visit { id: ExprId, depth: u32 },
+    statement { id: ExprId, depth: u32, inline_control: bool },
+    leave_scope,
+    capture,
+    assign(luna_body_ir.LocalIdx),
+    intersect { id: ExprId, start: usize },
+    disjunction(ExprId),
+}
+
+derive Clone, Copy for EffectJob;
+
+struct EffectScope {
+    views: Vec<Binding> = Vec<Binding>.new(),
+    effects: Vec<EffectBinding> = Vec<EffectBinding>.new(),
+    use_choices: bool = true,
+}
+
+impl EffectScope {
+    fn open(bindings: Slice<Binding>, effects: Slice<EffectBinding>, use_choices: bool) -> Self {
+        var scope = Self { use_choices: use_choices }
+        scope.ref.views.extend_from_slice(bindings);
+        for i in 0usize..effects.len() {
+            var copied = Vec<Fact>.new();
+            copied.extend_from_slice(effects[i].facts.as_slice());
+            scope.ref.effects.push(EffectBinding { local: effects[i].local.*, facts: copied });
+        }
+        scope
+    }
+
+    fn assign(*self, local: luna_body_ir.LocalIdx, facts: Vec<Fact>) {
+        for i in 0usize..self.effects.len() {
+            if self.effects[i].local.* == local {
+                self.effects[i].facts.* = facts;
+                return;
+            }
+        }
+        self.effects.push(EffectBinding { local: local, facts: facts });
+    }
+}
+
+fn visit(id: ExprId, depth: u32) -> EffectJob = .visit { id: id, depth: depth }
+
+fn statement(id: ExprId, depth: u32, inline_control: bool) -> EffectJob =
+    .statement { id: id, depth: depth, inline_control: inline_control }
+
+fn schedule_statements(
+    jobs: *Vec<EffectJob>,
+    body: *BodyIr,
+    statements: ExtraSlice,
+    depth: u32,
+    inline_control: bool,
+) -> !VerifyErr void {
+    var i = statements.len_usize();
+    while i > 0usize {
+        i -= 1usize;
+        jobs.push(statement(extra_expr(body, statements, i)!, depth, inline_control));
+    }
+}
+
 fn effect_step(
     pool: ?*SemanticPool,
     body: *BodyIr,
     id: ExprId,
-    scope: *Vec<EffectBinding>,
     depth: u32,
+    in_inline_control: bool,
     bindings: *Vec<Binding>,
-    choices: ?Slice<Place>,
-    .in_inline_control: bool = false,
-    .fc: ?*Fcu = null,
+    jobs: *Vec<EffectJob>,
+    fc: ?*Fcu,
 ) -> !VerifyErr void {
     return error VerifyErr.MemoryBudgetExceeded(id) while depth >= 128u32;
     let node = BodyExprView<.body = body> { id: id }
+    let next_depth = depth + 1u32;
     node match {
         .unit_val or .constant(_) => {},
         .control_flow(.leave { ... }) or .control_flow(.repeat(_)) if in_inline_control => {},
-        .control_flow(
-            .scope { op: .unsafe_scope or .discard_op, child },
-        ) => effect_step(
-            pool,
-            body,
-            child,
-            scope,
-            depth + 1u32,
-            bindings,
-            choices,
-            .in_inline_control = in_inline_control,
-            .fc = fc,
-        )!,
-        .control_flow(
-            .scope { op: .inline_control, child },
-        ) => effect_step(
-            pool,
-            body,
-            child,
-            scope,
-            depth + 1u32,
-            bindings,
-            choices,
-            .in_inline_control = true,
-            .fc = fc,
-        )!,
+        .control_flow(.scope { op: .unsafe_scope or .discard_op, child }) =>
+            jobs.push(statement(child, next_depth, in_inline_control)),
+        .control_flow(.scope { op: .inline_control, child }) =>
+            jobs.push(statement(child, next_depth, true)),
         .control_flow(.cycle { body: loop_body, ... }) if in_inline_control =>
-            effect_step(
-                pool,
-                body,
-                loop_body,
-                scope,
-                depth + 1u32,
-                bindings,
-                choices,
-                .in_inline_control = true,
-                .fc = fc,
-            )!,
+            jobs.push(statement(loop_body, next_depth, true)),
         .control_flow(.branch { yes, no, ... }) if in_inline_control => {
-            effect_step(
-                pool,
-                body,
-                yes,
-                scope,
-                depth + 1u32,
-                bindings,
-                choices,
-                .in_inline_control = true,
-                .fc = fc,
-            )!;
             if no is alt? do {
-                effect_step(
-                    pool,
-                    body,
-                    alt,
-                    scope,
-                    depth + 1u32,
-                    bindings,
-                    choices,
-                    .in_inline_control = true,
-                    .fc = fc,
-                )!;
+                jobs.push(statement(alt, next_depth, true));
             }
+            jobs.push(statement(yes, next_depth, true));
         },
         .control_flow(.block { statements, result, ... }) => {
-            for i in 0usize..statements.len_usize() {
-                effect_step(
-                    pool,
-                    body,
-                    extra_expr(body, statements, i)!,
-                    scope,
-                    depth + 1u32,
-                    bindings,
-                    choices,
-                    .in_inline_control = in_inline_control,
-                    .fc = fc,
-                )!;
-            }
             if result is last? do {
-                effect_step(
-                    pool,
-                    body,
-                    last,
-                    scope,
-                    depth + 1u32,
-                    bindings,
-                    choices,
-                    .in_inline_control = in_inline_control,
-                    .fc = fc,
-                )!;
+                jobs.push(statement(last, next_depth, in_inline_control));
             }
+            schedule_statements(jobs, body, statements, next_depth, in_inline_control)!;
         },
         .local_write(.bind { local, value }) or .local_write(.assign { local, value }) => {
             let meta = body.locals_slice().get(local.index()).ok_or(VerifyErr.CfgMalformed)!;
@@ -1692,29 +1680,17 @@ fn effect_step(
                 }
                 return;
             }
-            var next = Vec<Fact>.new();
-            collect(
-                pool,
-                body,
-                value,
-                next.ref,
-                depth + 1u32,
-                false,
-                .bindings = bindings.as_slice(),
-                .choices = choices,
-                .effect_bindings = scope.as_slice(),
-                .fc = fc,
-            )!;
-            for i in 0usize..scope.len() {
-                if scope.get_ref(i).unwrap().local.* == local {
-                    scope.get_ref(i).unwrap().facts.* = next;
-                    return;
-                }
-            }
-            scope.push(EffectBinding { local: local, facts: next });
+            jobs.push(.assign(local));
+            jobs.push(visit(value, next_depth));
+            jobs.push(.capture);
         },
         _ => return error VerifyErr.CfgMalformed,
     }
+}
+
+fn output(out: *Vec<Fact>, captures: *Vec<Vec<Fact>>) -> *Vec<Fact> {
+    return out while captures.is_empty();
+    captures[captures.len() - 1usize]
 }
 
 fn collect(
@@ -1726,74 +1702,88 @@ fn collect(
     requirement: bool,
     .bindings: Slice<Binding> = Slice<Binding>.empty(),
     .choices: ?Slice<Place> = null,
-    .effect_bindings: Slice<EffectBinding> = Slice<EffectBinding>.empty(),
     .fc: ?*Fcu = null,
 ) -> !VerifyErr void {
+    var jobs = Vec<EffectJob>.new();
+    var scopes = Vec<EffectScope>.new();
+    var captures = Vec<Vec<Fact>>.new();
+    scopes.push(EffectScope.open(bindings, Slice<EffectBinding>.empty(), choices.is_some()));
+    jobs.push(visit(id, depth));
+    while jobs.pop() is job? do {
+        let scope = scopes[scopes.len() - 1usize];
+        job match {
+            .visit { id: expr, depth: level } => {
+                let child = collect_one(
+                    pool,
+                    body,
+                    expr,
+                    output(out, captures.ref),
+                    level,
+                    requirement,
+                    scope.views.as_slice(),
+                    scope.effects.as_slice(),
+                    if scope.use_choices.* { choices } else { null },
+                    jobs.ref,
+                    fc,
+                )!;
+                if child is nested? do {
+                    scopes.push(nested);
+                }
+            },
+            .statement { id: expr, depth: level, inline_control } =>
+                effect_step(pool, body, expr, level, inline_control, scope.views, jobs.ref, fc)!,
+            .leave_scope => {
+                let _ = scopes.pop();
+            },
+            .capture => captures.push(Vec<Fact>.new()),
+            .assign(local) => scope.assign(local, captures.pop().unwrap()),
+            .intersect { id: expr, start } => {
+                var other = captures.pop().unwrap();
+                outcome_cases.intersect_facts(expr, output(out, captures.ref), start, other.ref)!;
+            },
+            .disjunction(expr) => {
+                var rhs = captures.pop().unwrap();
+                var lhs = captures.pop().unwrap();
+                let dest = output(out, captures.ref);
+                for i in 0usize..lhs.len() {
+                    let fact = lhs.get(i).unwrap();
+                    if rhs.as_slice().contains(fact.ref) {
+                        return error VerifyErr.MemoryBudgetExceeded(expr) while dest.len() >= 65536usize;
+                        dest.push(fact);
+                    }
+                }
+            },
+        }
+    }
+}
+
+fn collect_one(
+    pool: ?*SemanticPool,
+    body: *BodyIr,
+    id: ExprId,
+    out: *Vec<Fact>,
+    depth: u32,
+    requirement: bool,
+    bindings: Slice<Binding>,
+    effect_bindings: Slice<EffectBinding>,
+    choices: ?Slice<Place>,
+    jobs: *Vec<EffectJob>,
+    fc: ?*Fcu,
+) -> !VerifyErr ?EffectScope {
     return error VerifyErr.MemoryBudgetExceeded(id) while depth >= 128u32;
+    let next_depth = depth + 1u32;
     let v = BodyExprView<.body = body> { id: id }
     v match {
-        .control_flow(.ret(operand?)) if not requirement => {
-            collect(
-                pool,
-                body,
-                operand,
-                out,
-                depth + 1u32,
-                false,
-                .bindings = bindings,
-                .choices = choices,
-                .effect_bindings = effect_bindings,
-                .fc = fc,
-            )!;
-        },
+        .control_flow(.ret(operand?)) if not requirement => jobs.push(visit(operand, next_depth)),
         .control_flow(.block { statements, result: operand?, ... }) if not requirement => {
             if statements.is_empty() {
-                collect(
-                    pool,
-                    body,
-                    operand,
-                    out,
-                    depth + 1u32,
-                    false,
-                    .bindings = bindings,
-                    .choices = choices,
-                    .effect_bindings = effect_bindings,
-                    .fc = fc,
-                )!;
-                return;
+                jobs.push(visit(operand, next_depth));
+                return null;
             }
-            var view_scope = Vec<Binding>.new();
-            view_scope.extend_from_slice(bindings);
-            var scope = Vec<EffectBinding>.new();
-            for i in 0usize..effect_bindings.len() {
-                var copied = Vec<Fact>.new();
-                copied.extend_from_slice(effect_bindings[i].facts.as_slice());
-                scope.push(EffectBinding { local: effect_bindings[i].local.*, facts: copied });
-            }
-            for i in 0usize..statements.len_usize() {
-                effect_step(
-                    pool,
-                    body,
-                    extra_expr(body, statements, i)!,
-                    scope.ref,
-                    depth + 1u32,
-                    view_scope.ref,
-                    choices,
-                    .fc = fc,
-                )!;
-            }
-            collect(
-                pool,
-                body,
-                operand,
-                out,
-                depth + 1u32,
-                false,
-                .bindings = view_scope.as_slice(),
-                .choices = choices,
-                .effect_bindings = scope.as_slice(),
-                .fc = fc,
-            )!;
+            jobs.push(.leave_scope);
+            jobs.push(visit(operand, next_depth));
+            schedule_statements(jobs, body, statements, next_depth, false)!;
+            return EffectScope.open(bindings, effect_bindings, choices.is_some());
         },
         .local_read(local) if not requirement => {
             var found = false;
@@ -1821,7 +1811,7 @@ fn collect(
                 .unwrap_outer_optional = is_synthetic_optional(pool, body, scrutinee, bindings),
             )!;
             let mark = out.len();
-            var restrict = false;
+            var arms = Vec<ExprId>.new();
             for i in p.arms.start_usize()..p.arms.end_usize() {
                 let arm = body.arms_slice()[i].*;
                 continue while not arm.reachable;
@@ -1831,21 +1821,20 @@ fn collect(
                         continue while outcome_cases.excluded(selected, base.get(0usize).unwrap(), tag);
                     }
                 }
-                outcome_cases
-                    .alternative(
-                        pool,
-                        body,
-                        arm.body,
-                        out,
-                        depth + 1u32,
-                        mark,
-                        restrict,
-                        .bindings = scope.as_slice(),
-                        .choices = choices,
-                        .fc = fc,
-                    )!;
-                restrict = choices.is_some();
+                arms.push(arm.body);
             }
+            jobs.push(.leave_scope);
+            while arms.pop() is arm? do {
+                let restrict = choices.is_some() and not arms.is_empty();
+                if restrict {
+                    jobs.push(.intersect { id: arm, start: mark });
+                }
+                jobs.push(visit(arm, next_depth));
+                if restrict {
+                    jobs.push(.capture);
+                }
+            }
+            return EffectScope { views: scope, use_choices: choices.is_some() }
         },
         .spec_op(.capability { value, required }) if requirement => {
             let path = formal_path(pool, body, value, bindings, .fc = fc)!;
@@ -1873,20 +1862,8 @@ fn collect(
                 out.push(Fact { action: .call_argument, place: function, target: path });
             }
         },
-        .control_flow(.scope { op: .unsafe_scope or .inline_control, child }) if not requirement => {
-            collect(
-                pool,
-                body,
-                child,
-                out,
-                depth + 1u32,
-                false,
-                .bindings = bindings,
-                .choices = choices,
-                .effect_bindings = effect_bindings,
-                .fc = fc,
-            )!;
-        },
+        .control_flow(.scope { op: .unsafe_scope or .inline_control, child }) if not requirement =>
+            jobs.push(visit(child, next_depth)),
         .call_witness(w) if not requirement => {
             let ty? = body.ty_of(id) else { return error VerifyErr.CfgMalformed; }
             return error VerifyErr.CfgMalformed while ty.core != luna_pool.TermId.ty_memory_effect;
@@ -1948,27 +1925,27 @@ fn collect(
                 return error VerifyErr.CfgMalformed;
             }
         },
-        .control_flow(.branch { ... })
-            if not requirement =>
-            outcome_cases
-                .collect(
-                    pool,
-                    body,
-                    id,
-                    out,
-                    depth,
-                    .bindings = bindings,
-                    .effect_bindings = effect_bindings,
-                    .fc = fc,
-                )!,
-        .control_flow(.block { statements, result: operand?, ... }) if requirement => {
-            if statements.is_empty() {
-                collect(pool, body, operand, out, depth + 1u32, true, .bindings = bindings, .fc = fc)!;
+        .control_flow(.branch { ... }) if not requirement => {
+            var arms = outcome_cases.alternatives(pool, body, id, depth, fc)!;
+            if choices.is_some() {
+                jobs.push(.leave_scope);
+            }
+            while arms.pop() is arm? do {
+                jobs.push(visit(arm.id, arm.depth));
+            }
+            -- A conditional declaration uses entry facts without assuming
+            -- the implementation's site-specific discriminant choices.
+            if choices.is_some() {
+                return EffectScope.open(bindings, effect_bindings, false);
             }
         },
-        .control_flow(.scope { op: .unsafe_scope, child }) if requirement => {
-            collect(pool, body, child, out, depth + 1u32, true, .bindings = bindings, .fc = fc)!;
+        .control_flow(.block { statements, result: operand?, ... }) if requirement => {
+            if statements.is_empty() {
+                jobs.push(visit(operand, next_depth));
+            }
         },
+        .control_flow(.scope { op: .unsafe_scope, child }) if requirement =>
+            jobs.push(visit(child, next_depth)),
         .spec_op(.atomic_effect { kind, view, target }) if not requirement => {
             action(
                 pool,
@@ -1984,27 +1961,17 @@ fn collect(
         },
 
         .arithmetic(.binary { op, left, right }) if op == RawOp.and_op and requirement => {
-            collect(pool, body, left, out, depth + 1u32, true, .bindings = bindings, .fc = fc)!;
-            collect(pool, body, right, out, depth + 1u32, true, .bindings = bindings, .fc = fc)!;
+            jobs.push(visit(right, next_depth));
+            jobs.push(visit(left, next_depth));
         },
         .arithmetic(.binary { op, left, right }) if op == RawOp.or_op and requirement => {
-            var lhs = Vec<Fact>.new();
-            var rhs = Vec<Fact>.new();
-            collect(pool, body, left, lhs.ref, depth + 1u32, true, .bindings = bindings, .fc = fc)!;
-            collect(pool, body, right, rhs.ref, depth + 1u32, true, .bindings = bindings, .fc = fc)!;
-            for i in 0usize..lhs.len() {
-                let fact = lhs.get(i).unwrap();
-                if rhs.as_slice().contains(fact.ref) {
-                    return error VerifyErr.MemoryBudgetExceeded(id) while out.len() >= 65536usize;
-                    out.push(fact);
-                }
-            }
+            jobs.push(.disjunction(id));
+            jobs.push(visit(right, next_depth));
+            jobs.push(.capture);
+            jobs.push(visit(left, next_depth));
+            jobs.push(.capture);
         },
-
-        .spec_op(
-            .condition_check { role: _, condition },
-        ) =>
-            collect(pool, body, condition, out, depth + 1u32, requirement, .bindings = bindings, .fc = fc)!,
+        .spec_op(.condition_check { role: _, condition }) => jobs.push(visit(condition, next_depth)),
         .spec_op(.reach_static(x)) if requirement => {
             var sources = Vec<Place>.new();
             views(pool, body, x, sources.ref, 0u32, .bindings = bindings, .fc = fc)!;
@@ -2048,35 +2015,13 @@ fn collect(
                 and requirement =>
             action(pool, body, id, .separated, left, right, out, .bindings = bindings, .fc = fc)!,
         .spec_op(.binary { op, left, right }) if op == RawOp.mem_effect_join => {
-            collect(
-                pool,
-                body,
-                left,
-                out,
-                depth + 1u32,
-                requirement,
-                .bindings = bindings,
-                .choices = choices,
-                .effect_bindings = effect_bindings,
-                .fc = fc,
-            )!;
-            collect(
-                pool,
-                body,
-                right,
-                out,
-                depth + 1u32,
-                requirement,
-                .bindings = bindings,
-                .choices = choices,
-                .effect_bindings = effect_bindings,
-                .fc = fc,
-            )!;
+            jobs.push(visit(right, next_depth));
+            jobs.push(visit(left, next_depth));
         },
-
         _ if requirement => {},
         _ => return error VerifyErr.CfgMalformed,
     }
+    null
 }
 
 fn declared(body: *BodyIr, .pool: ?*SemanticPool = null, .fc: ?*Fcu = null) -> !VerifyErr Vec<Fact> {
@@ -2421,6 +2366,33 @@ test memory_effect_block_accumulator_collects_joined_facts {
     std.panic.assert_eq(facts.len(), 2usize);
     std.panic.assert_eq(facts.get(0usize).unwrap().place, Place { root: .param, ordinal: 0u32 });
     std.panic.assert_eq(facts.get(1usize).unwrap().place, Place { root: .param, ordinal: 1u32 });
+}
+
+test nested_effect_collection_obeys_logical_depth_without_worker_recursion {
+    var pool = SemanticPool.new();
+    var b = BodyIrBuilder.new(DeclId.new(4u32).unwrap());
+    let p = b.push_local(memory_tests.param(TypeRef.pure_core(TermId.ty_ptr_u8))).unwrap();
+    let read = b.local_read(p).unwrap();
+    let ty = TypeRef.pure_core(TermId.ty_memory_effect);
+    let leaf = b
+        .packet_expr(
+            RawOp.mem_effect_atomic,
+            .word(0u32),
+            [BodyOperand.expr(read), .word(u32.MAX)].as_slice(),
+            ty,
+        )
+        .unwrap();
+    var root = leaf;
+    for _ in 0usize..96usize {
+        root = b.push_expr(RawOp.mem_effect_join, pack2(root.raw_u32(), leaf.raw_u32()), ty);
+    }
+    let body = b.finish(root).unwrap();
+    var facts = Vec<Fact>.new();
+    collect(pool.ref, body.ref, root, facts.ref, 0u32, false).unwrap();
+    std.panic.assert_eq(facts.len(), 97usize);
+    facts.ref.clear();
+    let result = collect(pool.ref, body.ref, root, facts.ref, 32u32, false);
+    std.panic.assert(result matches error VerifyErr.MemoryBudgetExceeded(_));
 }
 
 test separated_contracts_preserve_each_checked_projection {
