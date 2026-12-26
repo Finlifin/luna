@@ -145,15 +145,16 @@ impl NaiveOracle<Step, u64> for Subject {
                 let b = e.a.max(e.b);
                 let key = a * 10usize + b;
                 if e.real() {
-                    let original = data[e.source].*;
-                    assert(a == original.a.min(original.b) and b == original.a.max(original.b) and not seen[e.source].*);
-                    seen[e.source].* = true;
+                    let source = e.source.unwrap();
+                    let original = data[source].*;
+                    assert(a == original.a.min(original.b) and b == original.a.max(original.b) and not seen[source].*);
+                    seen[source].* = true;
                     continue;
                 }
                 degrees[a].* += 1usize;
                 degrees[b].* += 1usize;
                 adjacent[key].* = true;
-                let other = graph.family(e.other).unwrap();
+                let other = graph.family(e.other.unwrap()).unwrap();
                 if other != .leaf {
                     branches += 1usize;
                     if other != .parallel and sk.family != .parallel and sk.family != .leaf {
@@ -269,6 +270,8 @@ test single_real_edge_snapshot_and_articulation {
     let single = [pair(0usize, 1usize)];
     let graph = Spqr.build(2usize, single.as_slice()).unwrap();
     let leaf = graph.skeleton(0usize).unwrap();
+    let real = leaf.edge(0usize).unwrap();
+    assert(real.source == 0usize and real.other == null and real.twin == null);
     let description = std.fmt.format("{}", leaf);
     assert(description.as_str() == "(Q (edge (a 0) (b 1) (source 0) (other -) (twin -)))");
     let path = [pair(0usize, 1usize), pair(1usize, 2usize)];
@@ -297,6 +300,8 @@ test paired_leaves_and_multiedge_bond {
     let all = edges.as_slice();
     let twins = Spqr.build(2usize, all.slice(0usize, 2usize).unwrap()).unwrap();
     assert(twins.verify_invariants() and twins.len() == 2usize);
+    let virtual_edge = twins.skeleton(1usize).unwrap().edge(1usize).unwrap();
+    assert(virtual_edge.source == null and virtual_edge.other == 0usize and virtual_edge.twin == 1usize);
     let bond = Spqr.build(2usize, all).unwrap();
     assert(bond.verify_invariants() and bond.family(0usize).unwrap() == .parallel);
 }

@@ -183,22 +183,20 @@ fn connect(x: Cluster, y: Cluster) -> Cluster where M :- Monoid {
     merge<M>(first, y, false, false)
 }
 
-const NONE: usize = usize.MAX;
-
 struct Links {
-    up: usize,
-    l: usize,
-    r: usize,
-    owner: usize,
-    bag: usize,
-    anchor: usize,
+    up: ?usize,
+    l: ?usize,
+    r: ?usize,
+    owner: ?usize,
+    bag: ?usize,
+    anchor: ?usize,
     rev: bool,
 }
 
 derive Clone, Copy, SoaRecord for Links;
 
 impl Links {
-    fn empty() -> Self = Self { up: NONE, l: NONE, r: NONE, owner: NONE, bag: NONE, anchor: NONE, rev: false }
+    fn empty() -> Self = Self { up: null, l: null, r: null, owner: null, bag: null, anchor: null, rev: false }
 }
 
 pub struct TopTree
@@ -255,8 +253,8 @@ where
     fn row(*self, i: usize) -> Links = self.links.get(i).unwrap();
     fn sum(*self, i: usize) -> Cluster = self.sums[i].*;
 
-    fn up(*self, x: usize, p: usize) {
-        if x != NONE {
+    fn up(*self, x: ?usize, p: ?usize) {
+        if x != null {
             self.links.col_ptr(.up, x).unwrap().* = p;
         }
     }
@@ -264,22 +262,22 @@ where
     fn point(*self, i: usize) -> Cluster {
         let c = self.local[i].*;
         let bag = self.row(i).bag;
-        if bag == NONE { c } else { merge<M>(c, self.sum(bag), false, true) }
+        if bag == null { c } else { merge<M>(c, self.sum(bag), false, true) }
     }
 
     fn recompute(*self, i: usize) -> Cluster {
         let n = self.row(i);
         var c = self.point(i);
-        if n.l != NONE {
-            let l = self.sum(n.l);
+        if n.l != null {
+            let l = self.sum(n.l.unwrap());
             if i < self.n.* {
                 c = connect<M>(if n.rev { l.reverse() } else { l }, c);
             } else {
                 c = merge<M>(l, c, false, true);
             }
         }
-        if n.r != NONE {
-            let r = self.sum(n.r);
+        if n.r != null {
+            let r = self.sum(n.r.unwrap());
             if i < self.n.* {
                 c = connect<M>(c, if n.rev { r.reverse() } else { r });
             } else {
@@ -294,8 +292,8 @@ where
         self.sums[i].* = c;
     }
 
-    fn flip(*self, i: usize) {
-        return while i == NONE;
+    fn flip(*self, index: ?usize) {
+        let i? = index else { return; }
         let n = self.row(i);
         self.links.col_ptr(.l, i).unwrap().* = n.r;
         self.links.col_ptr(.r, i).unwrap().* = n.l;
@@ -312,7 +310,7 @@ where
         }
     }
 
-    fn child(*self, p: usize, x: usize, right: bool) {
+    fn child(*self, p: usize, x: ?usize, right: bool) {
         if right {
             self.links.col_ptr(.r, p).unwrap().* = x;
         } else {
@@ -323,19 +321,19 @@ where
 
     fn rotate(*self, x: usize) {
         let n = self.row(x);
-        let p = n.up;
+        let p = n.up.unwrap();
         let q = self.row(p);
         let right = q.r == x;
-        if q.up == NONE {
-            if q.owner != NONE {
+        if q.up == null {
+            if q.owner != null {
                 let key = self.n.* + self.sum(p).a;
                 self.links.col_ptr(.anchor, key).unwrap().* = x;
             }
-            self.up(x, NONE);
+            self.up(x, null);
             self.links.col_ptr(.owner, x).unwrap().* = q.owner;
-            self.links.col_ptr(.owner, p).unwrap().* = NONE;
+            self.links.col_ptr(.owner, p).unwrap().* = null;
         } else {
-            self.child(q.up, x, self.row(q.up).r == p);
+            self.child(q.up.unwrap(), x, self.row(q.up.unwrap()).r == p);
         }
         self.child(p, if right { n.l } else { n.r }, right);
         self.child(x, p, not right);
@@ -344,21 +342,22 @@ where
     }
 
     fn splay(*self, x: usize) {
-        var path = x;
+        var path: ?usize = x;
         var len = 0usize;
-        while path != NONE {
-            self.stack[len].* = path;
+        while path != null {
+            let current = path.unwrap();
+            self.stack[len].* = current;
             len += 1usize;
-            path = self.row(path).up;
+            path = self.row(current).up;
         }
         while len > 0usize {
             len -= 1usize;
             self.push(self.stack[len].*);
         }
-        while self.row(x).up != NONE {
-            let p = self.row(x).up;
+        while self.row(x).up != null {
+            let p = self.row(x).up.unwrap();
             let g = self.row(p).up;
-            if g != NONE {
+            if g != null {
                 let same = self.row(g).r == p == (self.row(p).r == x);
                 self.rotate(if same { p } else { x });
             }
@@ -394,56 +393,61 @@ where
 
     -- Replace the promoted path's rake leaf with the demoted one.
     -- The rake tree uses the branch's first vertex as its stable slot.
-    fn exchange(*self, p: usize, old: usize, tail: usize) {
+    fn exchange(*self, p: usize, old: ?usize, tail: ?usize) {
         var left = self.row(p).bag;
-        var right = NONE;
-        if tail != NONE {
+        var right: ?usize = null;
+        if tail != null {
             let key = self.n.* + self.sum(tail).a;
             self.splay(key);
             let n = self.row(key);
             left = n.l;
             right = n.r;
-            self.up(left, NONE);
-            self.up(right, NONE);
-            assert(self.links.set(key, Links.empty()));
+            self.up(left, null);
+            self.up(right, null);
+            let restored = self.links.set(key, Links.empty());
+            assert(restored);
             self.sums[key].* = self.local[key].*;
-            self.links.col_ptr(.owner, tail).unwrap().* = NONE;
+            self.links.col_ptr(.owner, tail).unwrap().* = null;
         }
         var root = left;
-        if old != NONE {
-            self.up(old, NONE);
+        if old != null {
+            self.up(old, null);
             self.links.col_ptr(.owner, old).unwrap().* = p;
-            root = self.n.* + self.sum(old).a;
+            let key = self.n.* + self.sum(old).a;
+            root = key;
             let side = self.raked(p, old);
-            self.local[root].* = side;
-            self.links.col_ptr(.anchor, root).unwrap().* = old;
-            self.child(root, left, false);
-            self.child(root, right, true);
-            self.pull(root);
-        } else if left == NONE {
+            self.local[key].* = side;
+            self.links.col_ptr(.anchor, key).unwrap().* = old;
+            self.child(key, left, false);
+            self.child(key, right, true);
+            self.pull(key);
+        } else if left == null {
             root = right;
-        } else if right != NONE {
-            while self.row(root).r != NONE {
-                root = self.row(root).r;
+        } else if right != null {
+            var key = left;
+            while self.row(key).r != null {
+                key = self.row(key).r.unwrap();
             }
-            self.splay(root);
-            self.child(root, right, true);
-            self.pull(root);
+            self.splay(key);
+            self.child(key, right, true);
+            self.pull(key);
+            root = key;
         }
         self.links.col_ptr(.bag, p).unwrap().* = root;
     }
 
     fn expose(*self, id: usize) {
-        var x = id;
-        var tail = NONE;
-        while x != NONE {
+        var path: ?usize = id;
+        var tail: ?usize = null;
+        while path != null {
+            let x = path.unwrap();
             self.splay(x);
             let n = self.row(x);
             self.exchange(x, n.r, tail);
             self.child(x, tail, true);
             self.pull(x);
             tail = x;
-            x = n.owner;
+            path = n.owner;
         }
         self.splay(id);
     }
@@ -461,7 +465,7 @@ where
         return false while self.root(a.index) == self.root(b.index);
         self.expose(a.index);
         self.flip(a.index);
-        self.exchange(b.index, a.index, NONE);
+        self.exchange(b.index, a.index, null);
         self.pull(b.index);
         true
     }
@@ -469,9 +473,9 @@ where
     fn remove(*self, p: usize, c: usize) -> bool {
         self.expose(c);
         let l = self.row(c).l;
-        return false while l == NONE or self.sum(l).b != p;
-        self.up(l, NONE);
-        self.child(c, NONE, false);
+        return false while l == null or self.sum(l.unwrap()).b != p;
+        self.up(l, null);
+        self.child(c, null, false);
         self.pull(c);
         true
     }
@@ -543,18 +547,18 @@ where
         while true {
             self.push(x);
             let n = self.row(x);
-            let l = if n.l == NONE { left } else { left + self.sum(n.l).size }
-            let r = if n.r == NONE { right } else { right + self.sum(n.r).size }
+            let l = if n.l == null { left } else { left + self.sum(n.l.unwrap()).size }
+            let r = if n.r == null { right } else { right + self.sum(n.r.unwrap()).size }
             if l > half {
                 right = full - l;
-                x = n.l;
+                x = n.l.unwrap();
             } else if r > half {
                 left = full - r;
-                x = n.r;
+                x = n.r.unwrap();
             } else {
                 let c = self.point(x);
                 break while c.peak <= half;
-                x = self.row(self.n.* + c.branch).anchor;
+                x = self.row(self.n.* + c.branch).anchor.unwrap();
                 left = full - c.peak;
                 right = 0usize;
             }
@@ -562,7 +566,7 @@ where
         self.expose(x);
         if full % 2usize == 0usize {
             let parent = self.row(x).l;
-            if parent != NONE and self.sum(parent).size == half {
+            if parent != null and self.sum(parent.unwrap()).size == half {
                 return x.min(self.sum(parent).b);
             }
             let c = self.point(x);
@@ -578,12 +582,12 @@ where
         for x in 0usize..self.sums.len() {
             let n = self.row(x);
             return false while self.sum(x) != self.recompute(x);
-            return false while n.l != NONE and self.row(n.l).up != x;
-            return false while n.r != NONE and self.row(n.r).up != x;
-            if n.owner != NONE {
+            return false while n.l != null and self.row(n.l.unwrap()).up != x;
+            return false while n.r != null and self.row(n.r.unwrap()).up != x;
+            if n.owner != null {
                 let key = self.n.* + self.sum(x).a;
-                return false while n.up != NONE or self.row(key).anchor != x or self.raked(n.owner, x) != self.local[key].*;
-            } else if x < self.n.* and n.up == NONE {
+                return false while n.up != null or self.row(key).anchor != x or self.raked(n.owner.unwrap(), x) != self.local[key].*;
+            } else if x < self.n.* and n.up == null {
                 count += self.sum(x).size;
             }
         }
