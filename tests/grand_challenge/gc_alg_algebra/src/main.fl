@@ -1,4 +1,4 @@
-use alg_031;
+pub use alg_031.{CosetDomain, CosetErr}
 pub use alg_032.{Function, Series, SeriesErr}
 use alg_033;
 pub use alg_034.{Factor, FactorErr, Factorization}

@@ -1,3 +1,4 @@
+pub use transform.{CosetDomain, CosetErr}
 use std.mem.deliver_domain_alloc;
 use std.prelude.*;
 use transform.product_mod;

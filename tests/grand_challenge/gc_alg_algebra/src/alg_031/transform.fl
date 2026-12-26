@@ -382,3 +382,104 @@ fn product_mod(x: Slice<u64>, y: Slice<u64>, out: Slice<u64>, scratch: Slice<u64
         out[i].* = if i < n { a[i].* } else { 0u64 }
     }
 }
+
+pub enum CosetErr {
+    InvalidSize,
+    InvalidOffset,
+    InvalidCoefficient,
+    TooManyTerms,
+}
+
+pub struct CosetDomain {
+    private size: usize,
+    private offset: u64,
+    private omega: u64,
+}
+
+derive Clone, Copy for CosetDomain;
+
+impl CosetDomain {
+    pub const MODULUS: u64 = P;
+
+    pub fn new(n: usize, shift: u64) -> !CosetErr Self {
+        return error CosetErr.InvalidSize while n == 0usize or n > 2usize * TILE or n.as(u64).count_ones() != 1u32;
+        return error CosetErr.InvalidOffset while shift == 0u64 or shift >= P;
+        let field = FIELDS[0usize];
+        let stage = field.roots[n.as(u64).trailing_zeros().as(usize)];
+        Self { size: n, offset: shift, omega: mont(stage.forward.*, 1u64, P, field.neg.*) }
+    }
+
+    pub fn len(self) -> usize = self.size;
+
+    pub fn point(self, index: usize) -> ?u64 {
+        return null while index >= self.size;
+        var base = self.omega;
+        var k = index;
+        var result = self.offset;
+        while k > 0usize {
+            if k % 2usize == 1usize {
+                result = result * base % P;
+            }
+            base = base * base % P;
+            k /= 2usize;
+        }
+        result
+    }
+
+    pub fn evaluate(self, coefficients: Slice<u64>) -> !DecideAllocErr(allocator) !CosetErr Vec<u64, .A = A, .allocator = allocator>
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        std.mem.deliver_domain_alloc<allocator>(CosetErr, self.try_evaluate<A, allocator>(coefficients))
+    }
+
+    pub fn try_evaluate(self, coefficients: Slice<u64>) -> ![AllocErr, CosetErr] Vec<u64, .A = A, .allocator = allocator>
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        return error CosetErr.TooManyTerms while coefficients.len() > self.size;
+        for i in 0usize..coefficients.len() {
+            return error CosetErr.InvalidCoefficient while coefficients[i].* >= P;
+        }
+        let data = Vec<u64, .A = A, .allocator = allocator>.try_with_capacity(self.size)!;
+        var factor = 1u64;
+        for i in 0usize..coefficients.len() {
+            data.try_push(coefficients[i].* * factor % P)!;
+            factor = factor * self.offset % P;
+        }
+        for i in coefficients.len()..self.size {
+            data.try_push(0u64)!;
+        }
+
+        -- Twiddles are in Montgomery form. Ordinary coefficients therefore
+        -- stay ordinary through the forward-only butterfly pass.
+        if self.size > 1usize {
+            transform(data.as_slice(), FIELDS[0usize], false);
+        }
+        data
+    }
+}
+
+test coset_values_match_horner {
+    let coefficients = [7u64, 2u64, 0u64, P - 1u64, 4u64];
+    let domain = CosetDomain.new(32usize, 3u64).unwrap();
+    let values = domain.evaluate(coefficients.as_slice()).unwrap();
+    for j in 0usize..domain.len() {
+        let x = domain.point(j).unwrap();
+        let expected = (((4u64 * x + P - 1u64) % P * x % P * x + 2u64) % P * x + 7u64) % P;
+        assert(values[j].* == expected);
+    }
+    assert(coefficients[3usize].* == P - 1u64 and domain.point(32usize) matches null);
+    let one = CosetDomain.new(1usize, 1u64).unwrap();
+    let zero = one.evaluate(Slice<u64>.empty()).unwrap();
+    assert(zero[0usize].* == 0u64);
+    assert(one.evaluate(coefficients.as_slice()) matches error CosetErr.TooManyTerms);
+    let invalid = [P];
+    assert(one.evaluate(invalid.as_slice()) matches error CosetErr.InvalidCoefficient);
+    assert(CosetDomain.new(5usize, 1u64) matches error CosetErr.InvalidSize);
+    assert(CosetDomain.new(1usize, 0u64) matches error CosetErr.InvalidOffset);
+}
