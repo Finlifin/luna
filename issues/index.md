@@ -2046,3 +2046,4 @@ DS-26 更新后需重新预处理 LCA。ALG-066 在 64 个值以内验证，ALG-
 - [ALG-083 模式视图的标量可达性](gc-ppm-scalar-view/README.md) 解构得到的 u32 写回外部标量时误报 E7306。
 - [DS-17 未选分支的内存效果](gc-finger-inline-outcomes/README.md) 静态选择追加时，未执行的分支仍导致 E7301。
 - [ALG-092 消费线性资源的错误分支](gc-ssi-linear-handler/README.md) 已捕获整个错误行并关闭资源仍触发 E7409。
+- [ALG-059 泛型分配器的句柄切片](gc-remy-handle-slice/README.md) 扩容后读取容器新长度时误报 E7302。

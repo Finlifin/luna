@@ -17,7 +17,7 @@ Wave 1 至 5 分别有 25、27、37、37、24 项。只有已接线的包才列�
 | [字符串算法](gc_alg_strings/README.md) | ALG-011、ALG-012、ALG-013、ALG-014、ALG-015、ALG-016、ALG-017、ALG-018、ALG-019、ALG-020 |
 | [计算几何](gc_alg_geometry/README.md) | ALG-023、ALG-028、ALG-029 |
 | [代数](gc_alg_algebra/README.md) | ALG-031、ALG-033 |
-| [自动机与形式推理](gc_alg_reasoning/README.md) | ALG-056、ALG-057、ALG-058 |
+| [自动机与形式推理](gc_alg_reasoning/README.md) | ALG-056、ALG-057、ALG-058、ALG-059 |
 | [编译器算法](gc_alg_compilers/README.md) | ALG-061、ALG-062、ALG-064、ALG-066、ALG-067 |
 | [压缩与机器学习](gc_alg_compression_ml/README.md) | ALG-083、ALG-084、ALG-085、ALG-087 |
 | [分布式系统与虚拟机](gc_alg_distributed_vm/README.md) | ALG-092、ALG-093、ALG-094、ALG-095、ALG-098 |

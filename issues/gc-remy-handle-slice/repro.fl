@@ -1,0 +1,52 @@
+use std.mem.{Id, alloc_effect}
+use std.prelude.*;
+
+struct Key where T, quote pool: *T {
+    id: u32,
+}
+
+impl Clone for Key<T, pool> where T, quote pool: *T {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for Key<T, pool> where T, quote pool: *T {}
+
+struct Pool
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    data: Vec<u32, .A = A, .allocator = allocator>,
+}
+
+impl Pool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn key(*self) -> Key<Self, owner>
+    where
+        quote owner: *Pool<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        Key<Self, owner> { id: 7u32 }
+    }
+
+    fn append(*self, t: Key<Self, owner>, options: Slice<Key<Self, owner>>) -> !AllocErr void
+    where
+        quote owner: *Pool<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        outcomes read(options) and modify(self, owner) and system() and alloc_effect(alloc) and kill(self.data.buffer()),
+    {
+        self.data.try_push(t.id + options[0usize].id.*)!;
+    }
+}
+
+fn attempt() -> !AllocErr usize where A :- Allocator, quote alloc: lift *A {
+    let p = Pool<.A = A, .allocator = alloc> { data: Vec<u32, .A = A, .allocator = alloc>.new() }
+    let t = p.key<p.ref>();
+    let options = Array<Key<Pool<.A = A, .allocator = alloc>, p.ref>, 2>.from_repeat(t);
+    p.append<p.ref>(t, options.as_slice())!;
+    p.data.len()
+}
+
+test handle {
+    assert(attempt<DefaultAllocator, DefaultAllocator.default>().unwrap() == 1usize);
+}

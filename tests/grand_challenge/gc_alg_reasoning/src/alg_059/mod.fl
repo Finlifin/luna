@@ -1,0 +1,751 @@
+pub use suite.{EXPECTED, run}
+use soa_kit.{SoaRecord, SoaVec}
+use std.mem.{Id, alloc_effect, deliver_domain_alloc}
+use std.prelude.*;
+
+pub enum InferErr {
+    InvalidSource,
+    Unbound,
+    Mismatch,
+    Missing,
+    Duplicate,
+    Occurs,
+    Exhausted,
+    Active,
+    NoCandidate,
+}
+
+derive Clone, Copy, Eq, Debug for InferErr;
+
+pub effect emit_diag(problem: InferErr);
+pub effect spend_fuel() -> bool;
+
+fn report(problem: InferErr) -> #emit_diag InferErr {
+    emit_diag(problem)#;
+    problem
+}
+
+fn spend() -> #[emit_diag, spend_fuel] !InferErr void {
+    if not (spend_fuel()#) {
+        return error report(InferErr.Exhausted)#;
+    }
+}
+
+pub enum RowKind {
+    record,
+    errors,
+    effects,
+}
+
+pub enum Shape {
+    free,
+    link,
+    integer,
+    boolean,
+    arrow,
+    pair,
+    row,
+    empty,
+    field,
+}
+
+derive Clone, Copy, Eq, Debug for RowKind;
+derive Clone, Copy, Eq, Debug for Shape;
+
+-- Postorder expression DAG. Bound occurrences use de Bruijn indices.
+pub enum Expr {
+    integer,
+    boolean,
+    bound(usize),
+    abstract_fn(usize),
+    apply { callee: usize, argument: usize },
+    pair { first: usize, second: usize },
+    let_in { value: usize, body: usize },
+    empty(RowKind),
+    add_field { kind: RowKind, label: u8, payload: usize, tail: usize },
+    select { kind: RowKind, label: u8, base: usize },
+}
+
+derive Clone, Copy for Expr;
+
+pub struct TypeRef where T, quote owner: *T {
+    private id: u32,
+}
+
+impl Clone for TypeRef<T, owner> where T, quote owner: *T {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for TypeRef<T, owner> where T, quote owner: *T {}
+
+struct Node {
+    shape: Shape,
+    sort: ?RowKind,
+    level: usize,
+    label: u8,
+    lacks: BitVec<64>,
+    a: u32,
+    b: u32,
+}
+
+derive Clone, Copy, SoaRecord for Node;
+
+impl Node {
+    fn make(shape: Shape, sort: ?RowKind, a: u32, b: u32) -> Self {
+        Self { shape: shape, sort: sort, level: 0usize, label: 0u8, lacks: BitVec<64>.zero(), a: a, b: b }
+    }
+}
+
+struct Scheme {
+    root: u32,
+    boundary: ?usize,
+}
+
+struct CopyEntry {
+    original: u32,
+    copy: u32,
+}
+
+struct Edit {
+    id: u32,
+    old: Node,
+}
+
+derive Clone, Copy for Edit;
+derive Clone, Copy for Scheme;
+derive Clone, Copy for CopyEntry;
+
+struct Mark {
+    nodes: usize,
+    edits: usize,
+    env: usize,
+    copies: usize,
+}
+
+derive Clone, Copy for Mark;
+
+pub struct Trial where T, quote owner: *T {
+    private mark: Mark,
+}
+
+impl Linear for Trial<T, owner> where T, quote owner: *T {}
+
+impl Trial<T, owner> where T, quote owner: *T {
+    fn close(self) -> Mark {
+        let Trial { mark } = self;
+        mark
+    }
+}
+
+pub struct Inference
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private nodes: SoaVec<Node, .A = A, .allocator = allocator>,
+    private edits: Vec<Edit, .A = A, .allocator = allocator>,
+    private env: Vec<Scheme, .A = A, .allocator = allocator>,
+    private copies: Vec<CopyEntry, .A = A, .allocator = allocator>,
+    private pending: bool,
+}
+
+struct TypeView where A :- Allocator, quote alloc: lift *A, quote pool: *Inference<.A = A, .allocator = alloc> {
+    id: u32,
+}
+
+enum Form {
+    meta_var,
+    leaf,
+    wrapped,
+    binary,
+}
+
+derive Clone, Copy, Eq for Form;
+
+pure comptime fn Payload(tag: Symbol) -> Type {
+    tag match {
+        .meta_var => usize,
+        .leaf => void,
+        .wrapped => u32,
+        .binary => Node,
+        _ => NoReturn,
+    }
+}
+
+impl VariantPatternView for TypeView<A, alloc, pool> where A :- Allocator, quote alloc: lift *A, quote pool: *Inference<.A = A, .allocator = alloc> {
+    assoc Tag: Type = Form;
+    assoc View: pure comptime fn(Symbol) -> Type = Payload;
+
+    fn variant_pattern_view_tag(*self) -> Form {
+        let tag = pool.nodes.col_get(.shape, self.id.*.as(usize)).unwrap();
+        tag match {
+            .free => .meta_var,
+            .row => .wrapped,
+            .field => .binary,
+            .pair => .binary,
+            .arrow => .binary,
+            _ => .leaf,
+        }
+    }
+
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
+        let i = self.id.*.as(usize);
+        inline if tag == .meta_var {
+            pool.nodes.col_get(.level, i).unwrap()
+        } else {
+            inline if tag == .leaf { () } else { inline if tag == .wrapped { pool.nodes.col_get(.a, i).unwrap() } else { pool.node(self.id.*) } }
+        }
+    }
+}
+
+-- The private view is matched on a representative. No write, effect,
+-- or callback separates its tag and payload projections.
+unsafe impl StableVariantPatternView
+    for TypeView<A, alloc, pool> where A :- Allocator, quote alloc: lift *A, quote pool: *Inference<.A = A, .allocator = alloc> {}
+
+pure fn deeper(level: usize) -> next: usize
+where
+    requires level < usize.MAX,
+    ensures next > level,
+{
+    level + 1usize
+}
+
+impl Inference<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn new() -> Self {
+        Self {
+            nodes: SoaVec<Node, .A = A, .allocator = alloc>.new(),
+            edits: Vec<Edit, .A = A, .allocator = alloc>.new(),
+            env: Vec<Scheme, .A = A, .allocator = alloc>.new(),
+            copies: Vec<CopyEntry, .A = A, .allocator = alloc>.new(),
+            pending: false,
+        }
+    }
+
+    fn mark(*self) -> Mark {
+        Mark { nodes: self.nodes.len(), edits: self.edits.len(), env: self.env.len(), copies: self.copies.len() }
+    }
+
+    fn restore(*self, mark: Mark) {
+        while self.edits.len() > mark.edits {
+            let edit = self.edits.pop().unwrap();
+            let ok = self.nodes.set(edit.id.as(usize), edit.old);
+            assert(ok);
+        }
+        self.nodes.truncate(mark.nodes);
+        self.env.truncate(mark.env);
+        self.copies.truncate(mark.copies);
+    }
+
+    fn node(*self, id: u32) -> Node = self.nodes.get(id.as(usize)).unwrap();
+
+    fn root(*self, id: u32) -> u32 {
+        var at = id;
+        while self.nodes.col_get(.shape, at.as(usize)).unwrap() == .link {
+            at = self.nodes.col_get(.a, at.as(usize)).unwrap();
+        }
+        at
+    }
+
+    fn change(*self, id: u32, next: Node) -> !AllocErr void {
+        self.edits.try_push(Edit { id: id, old: self.node(id) })!;
+        let ok = self.nodes.set(id.as(usize), next);
+        assert(ok);
+    }
+
+    fn push(*self, node: Node) -> !AllocErr u32 {
+        let id = self.nodes.len();
+        return error AllocErr.InvalidLayout while id > 0xFFFFFFFFusize;
+        self.nodes.try_push(node)!;
+        id.as(u32)
+    }
+
+    fn fresh(*self, level: usize, sort: ?RowKind) -> !AllocErr u32 {
+        var n = Node.make(.free, sort, 0u32, 0u32);
+        n.level = level;
+        self.push(n)!
+    }
+
+    -- Occurs check and level lowering share the traversal. An outer
+    -- variable must not capture a younger polymorphic component.
+    fn lower(*self, variable: u32, term: u32, bound: usize) -> #[emit_diag, spend_fuel] ![AllocErr, InferErr] void {
+        spend()#!;
+        let id = self.root(term);
+        return error report(InferErr.Occurs)# while id == variable;
+        let view = TypeView<A, alloc, self> { id: id }
+        view match {
+            .leaf => (),
+            .meta_var(level) => {
+                if level > bound {
+                    var n = self.node(id);
+                    n.level = bound;
+                    self.change(id, n)!;
+                }
+            },
+            .wrapped(child) => self.lower(variable, child, bound)#!,
+            .binary(node) => {
+                self.lower(variable, node.a, bound)#!;
+                self.lower(variable, node.b, bound)#!;
+            },
+        }
+    }
+
+    -- A row tail lacks every label already present in its prefix.
+    fn forbid(*self, row: u32, mask: BitVec<64>) -> #[emit_diag, spend_fuel] ![AllocErr, InferErr] void {
+        spend()#!;
+        let id = self.root(row);
+        var n = self.node(id);
+        if n.shape == .free {
+            let next = n.lacks or mask;
+            if next != n.lacks {
+                n.lacks = next;
+                self.change(id, n)!;
+            }
+        } else if n.shape == .field {
+            return error report(InferErr.Duplicate)# while (mask and BitVec<64>.from_bit(n.label.as(usize))).any();
+            self.forbid(n.b, mask)#!;
+        } else {
+            return error report(InferErr.Mismatch)# while n.shape != .empty;
+        }
+    }
+
+    fn bind(*self, id: u32, target: u32) -> #[emit_diag, spend_fuel] ![AllocErr, InferErr] void {
+        var n = self.node(id);
+        self.lower(id, target, n.level)#!;
+        if n.lacks.any() {
+            self.forbid(target, n.lacks)#!;
+        }
+        self.change(id, Node.make(.link, n.sort, target, 0u32))!;
+    }
+
+    fn field(*self, kind: RowKind, label: u8, payload: u32, tail: u32) -> #[emit_diag, spend_fuel] ![AllocErr, InferErr] u32 {
+        return error report(InferErr.InvalidSource)# while label >= 64u8;
+        self.forbid(tail, BitVec<64>.from_bit(label.as(usize)))#!;
+        var n = Node.make(.field, kind, payload, tail);
+        n.label = label;
+        self.push(n)!
+    }
+
+    -- Permute a label to the front. At an unknown tail, expose a
+    -- payload and a new tail at the original variable's level.
+    fn expose(*self, row: u32, label: u8) -> #[emit_diag, spend_fuel] ![AllocErr, InferErr] Node {
+        spend()#!;
+        let id = self.root(row);
+        var n = self.node(id);
+        let kind? = n.sort else { return error report(InferErr.Mismatch)#; }
+        if n.shape == .free {
+            return error report(InferErr.Duplicate)# while (n.lacks and BitVec<64>.from_bit(label.as(usize))).any();
+            let payload = self.fresh(n.level, null)!;
+            let tail = self.fresh(n.level, kind)!;
+            let head = self.field(kind, label, payload, tail)#!;
+            self.bind(id, head)#!;
+            return self.node(head);
+        }
+        return error report(InferErr.Missing)# while n.shape != .field;
+        return n while n.label == label;
+        var found: Node = self.expose(n.b, label)#!;
+        found.b = self.field(kind, n.label, n.a, found.b)#!;
+        found
+    }
+
+    fn unify(*self, left: u32, right: u32) -> #[emit_diag, spend_fuel] ![AllocErr, InferErr] void {
+        spend()#!;
+        let a = self.root(left);
+        let b = self.root(right);
+        return while a == b;
+        let x = self.node(a);
+        let y = self.node(b);
+        return error report(InferErr.Mismatch)# while x.sort != y.sort;
+        if x.shape == .free {
+            self.bind(a, b)#!;
+            return;
+        }
+        if y.shape == .free {
+            self.bind(b, a)#!;
+            return;
+        }
+        if x.shape == .field {
+            let aligned = self.expose(b, x.label)#!;
+            self.unify(x.a, aligned.a)#!;
+            self.unify(x.b, aligned.b)#!;
+            return;
+        }
+        return error report(InferErr.Missing)# while y.shape == .field;
+        return error report(InferErr.Mismatch)# while x.shape != y.shape;
+        if x.shape == .row or x.shape == .arrow or x.shape == .pair {
+            self.unify(x.a, y.a)#!;
+        }
+        if x.shape == .arrow or x.shape == .pair {
+            self.unify(x.b, y.b)#!;
+        }
+    }
+}
+
+impl Inference<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    -- Scheme creation only stores the cutoff. Variables below it
+    -- remain shared, even through a link created after a let.
+    fn instantiate(*self, term: u32, boundary: usize, level: usize) -> #[emit_diag, spend_fuel] ![AllocErr, InferErr] u32 {
+        spend()#!;
+        let id = self.root(term);
+        var n = self.node(id);
+        if n.shape == .free {
+            return id while n.level <= boundary;
+            for i in 0usize..self.copies.len() {
+                return self.copies[i].copy.* while self.copies[i].original.* == id;
+            }
+            n.level = level;
+            let fresh = self.push(n)!;
+            self.copies.try_push(CopyEntry { original: id, copy: fresh })!;
+            return fresh;
+        }
+        return id while n.shape == .integer or n.shape == .boolean or n.shape == .empty;
+        let first = self.instantiate(n.a, boundary, level)#!;
+        let second = if n.shape == .row { n.b } else { self.instantiate(n.b, boundary, level)#! }
+        return id while n.a == first and n.b == second;
+        n.a = first;
+        n.b = second;
+        self.push(n)!
+    }
+
+    fn lookup(*self, index: usize, level: usize) -> #[emit_diag, spend_fuel] ![AllocErr, InferErr] u32 {
+        return error report(InferErr.Unbound)# while index >= self.env.len();
+        let entry = self.env[self.env.len() - 1usize - index].*;
+        let boundary? = entry.boundary else { return entry.root; }
+        let fresh = self.instantiate(entry.root, boundary, level)#!;
+        self.copies.clear();
+        fresh
+    }
+
+    fn infer_at(*self, code: Slice<Expr>, at: usize, level: usize, expected: ?u32) -> #[emit_diag, spend_fuel] ![AllocErr, InferErr] u32 {
+        spend()#!;
+        return error report(InferErr.InvalidSource)# while at >= code.len();
+        let prefix = code.slice(0usize, at).unwrap();
+        let source = code[at].*;
+        let actual: u32 = source match {
+            .integer => self.push(Node.make(.integer, null, 0u32, 0u32))!,
+            .boolean => self.push(Node.make(.boolean, null, 0u32, 0u32))!,
+            .bound(i) => self.lookup(i, level)#!,
+            .abstract_fn(body) => {
+                if expected is wanted? do {
+                    let goal = self.node(self.root(wanted));
+                    if goal.shape == .arrow {
+                        self.env.try_push(Scheme { root: goal.a, boundary: null })!;
+                        let _ = self.infer_at(prefix, body, level, goal.b)#!;
+                        let _ = self.env.pop();
+                        return wanted;
+                    }
+                }
+                let arg = self.fresh(level, null)!;
+                self.env.try_push(Scheme { root: arg, boundary: null })!;
+                let result = self.infer_at(prefix, body, level, null)#!;
+                let _ = self.env.pop();
+                self.push(Node.make(.arrow, null, arg, result))!
+            },
+            .apply { callee: f, argument: x } => {
+                let fun = self.infer_at(prefix, f, level, null)#!;
+                let goal = self.node(self.root(fun));
+                if goal.shape == .arrow {
+                    let _ = self.infer_at(prefix, x, level, goal.a)#!;
+                    goal.b
+                } else {
+                    let arg = self.fresh(level, null)!;
+                    let result = self.fresh(level, null)!;
+                    let arrow = self.push(Node.make(.arrow, null, arg, result))!;
+                    self.unify(fun, arrow)#!;
+                    let _ = self.infer_at(prefix, x, level, arg)#!;
+                    result
+                }
+            },
+            .pair { first: x, second: y } => {
+                let a = self.infer_at(prefix, x, level, null)#!;
+                let b = self.infer_at(prefix, y, level, null)#!;
+                self.push(Node.make(.pair, null, a, b))!
+            },
+            .let_in { value: x, body: y } => {
+                let root = self.infer_at(prefix, x, deeper(level), null)#!;
+                self.env.try_push(Scheme { root: root, boundary: level })!;
+                let result = self.infer_at(prefix, y, level, expected)#!;
+                let _ = self.env.pop();
+                return result;
+            },
+            .empty(kind) => {
+                let row = self.push(Node.make(.empty, kind, 0u32, 0u32))!;
+                self.push(Node.make(.row, null, row, 0u32))!
+            },
+            .add_field { kind: kind, label: key, payload: x, tail: y } => {
+                let payload = self.infer_at(prefix, x, level, null)#!;
+                let tail = self.fresh(level, kind)!;
+                let wanted = self.push(Node.make(.row, null, tail, 0u32))!;
+                let _ = self.infer_at(prefix, y, level, wanted)#!;
+                let row = self.field(kind, key, payload, tail)#!;
+                self.push(Node.make(.row, null, row, 0u32))!
+            },
+            .select { kind: kind, label: key, base: x } => {
+                let payload = self.fresh(level, null)!;
+                let tail = self.fresh(level, kind)!;
+                let row = self.field(kind, key, payload, tail)#!;
+                let wanted = self.push(Node.make(.row, null, row, 0u32))!;
+                let _ = self.infer_at(prefix, x, level, wanted)#!;
+                payload
+            },
+        }
+        if expected is goal? do {
+            self.unify(actual, goal)#!;
+        }
+        actual
+    }
+
+    fn solve(*self, code: Slice<Expr>, expected: ?u32) -> #[emit_diag, spend_fuel] ![AllocErr, InferErr] u32 {
+        return error report(InferErr.Active)# while self.pending.*;
+        return error report(InferErr.InvalidSource)# while code.len() == 0usize;
+        let checkpoint = self.mark();
+        let result = self.infer_at(code, code.len() - 1usize, 0usize, expected)#;
+        result match {
+            error err => {
+                self.restore(checkpoint);
+                return error err;
+            },
+            id! => {
+                self.edits.clear();
+                id
+            },
+        }
+    }
+
+    pub fn try_infer(*self, code: Slice<Expr>) -> #[emit_diag, spend_fuel] ![AllocErr, InferErr] TypeRef<Self, owner>
+    where
+        quote owner: *Inference<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        outcomes
+            read(code)
+                and modify(self)
+                and system()
+                and alloc_effect(alloc)
+                and kill(self.nodes.buffer(), self.edits.buffer(), self.env.buffer(), self.copies.buffer()),
+    {
+        TypeRef<Self, owner> { id: self.solve(code, null)#! }
+    }
+
+    pub fn infer(*self, code: Slice<Expr>) -> #[emit_diag, spend_fuel] !DecideAllocErr(alloc) !InferErr TypeRef<Self, owner>
+    where
+        quote owner: *Inference<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        outcomes
+            read(code)
+                and modify(self, owner)
+                and system()
+                and alloc_effect(alloc)
+                and kill(self.nodes.buffer(), self.edits.buffer(), self.env.buffer(), self.copies.buffer()),
+    {
+        deliver_domain_alloc<alloc>(InferErr, self.try_infer<owner>(code)#)
+    }
+
+    pub fn check(*self, code: Slice<Expr>, expected: TypeRef<Self, owner>) -> #[emit_diag, spend_fuel] !DecideAllocErr(alloc) !InferErr void
+    where
+        quote owner: *Inference<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        outcomes
+            read(code)
+                and modify(self)
+                and system()
+                and alloc_effect(alloc)
+                and kill(self.nodes.buffer(), self.edits.buffer(), self.env.buffer(), self.copies.buffer()),
+    {
+        let _ = deliver_domain_alloc<alloc>(InferErr, self.solve(code, expected.id)#)!;
+    }
+
+    pub fn shape(*self, t: TypeRef<Self, owner>) -> Shape
+    where
+        quote owner: *Inference<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        self.node(self.root(t.id)).shape
+    }
+
+    pub fn child(*self, t: TypeRef<Self, owner>, index: usize) -> ?TypeRef<Self, owner>
+    where
+        quote owner: *Inference<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        return null while self.pending.*;
+        let n = self.node(self.root(t.id));
+        let binary = n.shape == .arrow or n.shape == .pair or n.shape == .field;
+        return null while not binary and n.shape != .row;
+        return null while index > 1usize or (not binary and index != 0usize);
+        let value = if index == 0usize { n.a } else { n.b }
+        TypeRef<Self, owner> { id: value }
+    }
+
+    pub fn slots(*self) -> usize = self.nodes.len();
+}
+
+impl Inference<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    -- No provisional type handles can escape. Child projections and
+    -- new inference requests are blocked until the trial is resolved.
+    pub fn probe(
+        *self,
+        actual: TypeRef<Self, owner>,
+        candidate: TypeRef<Self, owner>,
+    ) -> #[emit_diag, spend_fuel] !DecideAllocErr(alloc) !InferErr Trial<Self, owner>
+    where
+        quote owner: *Inference<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        outcomes
+            modify(self, owner)
+                and system()
+                and alloc_effect(alloc)
+                and kill(self.nodes.buffer(), self.edits.buffer(), self.env.buffer(), self.copies.buffer()),
+    {
+        let mark = deliver_domain_alloc<alloc>(InferErr, self.begin(actual.id, candidate.id)#)!;
+        Trial<Self, owner> { mark: mark }
+    }
+
+    pub fn try_probe(
+        *self,
+        actual: TypeRef<Self, owner>,
+        candidate: TypeRef<Self, owner>,
+    ) -> #[emit_diag, spend_fuel] ![AllocErr, InferErr] Trial<Self, owner>
+    where
+        quote owner: *Inference<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        outcomes
+            modify(self)
+                and system()
+                and alloc_effect(alloc)
+                and kill(self.nodes.buffer(), self.edits.buffer(), self.env.buffer(), self.copies.buffer()),
+    {
+        let mark = self.begin(actual.id, candidate.id)#!;
+        Trial<Self, owner> { mark: mark }
+    }
+
+    fn begin(*self, actual: u32, candidate: u32) -> #[emit_diag, spend_fuel] ![AllocErr, InferErr] Mark {
+        return error report(InferErr.Active)# while self.pending.*;
+        let mark = self.mark();
+        let result = self.unify(actual, candidate)#;
+        result match {
+            error err => {
+                self.restore(mark);
+                return error err;
+            },
+            _! => {
+                self.pending.* = true;
+                mark
+            },
+        }
+    }
+
+    pub fn finish(*self, trial: Trial<Self, owner>, commit: bool)
+    where
+        quote owner: *Inference<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        outcomes
+            modify(self)
+                and system()
+                and alloc_effect(alloc)
+                and kill(self.nodes.buffer(), self.edits.buffer(), self.env.buffer(), self.copies.buffer()),
+    {
+        let mark = trial.close();
+        if commit {
+            self.edits.clear();
+        } else {
+            self.restore(mark);
+        }
+        self.pending.* = false;
+    }
+
+    pub fn try_choose(
+        *self,
+        actual: TypeRef<Self, owner>,
+        candidates: Slice<TypeRef<Self, owner>>,
+    ) -> #[emit_diag, spend_fuel] ![AllocErr, InferErr] usize
+    where
+        quote owner: *Inference<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        outcomes
+            read(candidates)
+                and modify(self, owner)
+                and system()
+                and alloc_effect(alloc)
+                and kill(self.nodes.buffer(), self.edits.buffer(), self.env.buffer(), self.copies.buffer()),
+    {
+        return error report(InferErr.Active)# while self.pending.*;
+        for i in 0usize..candidates.len() {
+            let trial =
+                self.try_probe<owner>(actual, candidates[i].*)#! {
+                    InferErr.Mismatch => {
+                        continue;
+                    },
+                    InferErr.Missing => {
+                        continue;
+                    },
+                    InferErr.Occurs => {
+                        continue;
+                    },
+                    InferErr.Duplicate => {
+                        continue;
+                    },
+                }!;
+            self.finish<owner>(trial, true);
+            return i;
+        }
+        error report(InferErr.NoCandidate)#
+    }
+
+    pub fn choose(
+        *self,
+        actual: TypeRef<Self, owner>,
+        candidates: Slice<TypeRef<Self, owner>>,
+    ) -> #[emit_diag, spend_fuel] !DecideAllocErr(alloc) !InferErr usize
+    where
+        quote owner: *Inference<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        outcomes
+            read(candidates)
+                and modify(self, owner)
+                and system()
+                and alloc_effect(alloc)
+                and kill(self.nodes.buffer(), self.edits.buffer(), self.env.buffer(), self.copies.buffer()),
+    {
+        deliver_domain_alloc<alloc>(InferErr, self.try_choose<owner>(actual, candidates)#)
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        return false while Type.size_of(TypeView<A, alloc, self>) != 4usize;
+        return false while self.env.len() != 0usize or self.copies.len() != 0usize;
+        return false while not self.pending.* and self.edits.len() != 0usize;
+        for i in 0usize..self.nodes.len() {
+            let n = self.node(i.as(u32));
+            if n.shape == .link {
+                var at = n.a;
+                var left = self.nodes.len();
+                while true {
+                    return false while at.as(usize) >= self.nodes.len() or left == 0usize;
+                    let next = self.node(at);
+                    return false while next.sort != n.sort;
+                    break while next.shape != .link;
+                    at = next.a;
+                    left -= 1usize;
+                }
+            } else if n.shape == .arrow or n.shape == .pair {
+                return false while n.sort != null or n.a.as(usize) >= i or n.b.as(usize) >= i;
+                return false while self.node(n.a).sort != null or self.node(n.b).sort != null;
+            } else if n.shape == .row {
+                return false while n.sort != null or n.a.as(usize) >= i or self.node(n.a).sort == null;
+            } else if n.shape == .field {
+                return false while n.sort == null or n.a.as(usize) >= i or n.b.as(usize) >= i;
+                return false while n.label >= 64u8 or self.node(n.a).sort != null or self.node(n.b).sort != n.sort;
+                let bit = BitVec<64>.from_bit(n.label.as(usize));
+                var tail = self.node(self.root(n.b));
+                while tail.shape == .field {
+                    return false while tail.label == n.label;
+                    tail = self.node(self.root(tail.b));
+                }
+                return false while tail.shape == .free and (tail.lacks and bit).none();
+            } else if n.shape == .empty {
+                return false while n.sort == null;
+            }
+        }
+        true
+    }
+}
