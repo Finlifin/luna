@@ -171,10 +171,14 @@ fn read_loop(reader: Reader) -> i32 {
                         exit = packet.kind(params) matches .object? or .nil?;
                     }
                 }
-                if mutation(method) {
+                if mutation(method) or exit {
                     let _ = reader.inbox.revision.as_ref().fetch_add(1u64, .acq_rel);
                 }
-            } else if not method.is_empty() and method != "initialize" and method != "shutdown" {
+            } else if method == "shutdown" {
+                -- Stop background work promptly. The serving thread still
+                -- validates the request and answers earlier queries in order.
+                let _ = reader.inbox.revision.as_ref().fetch_add(1u64, .acq_rel);
+            } else if not method.is_empty() and method != "initialize" {
                 let id = request_id(packet.ref, 0usize);
                 if not id.is_empty() {
                     signal = reader.inbox.register(id);
@@ -246,7 +250,7 @@ where
 {
     return while not session.workspace.pending.* or frame.packet.field(0usize, "id").is_none();
     let method? = frame.packet.text(0usize, "method") else { return; }
-    return while method == "textDocument/formatting";
+    return while method == "textDocument/formatting" or method == "shutdown";
     if frame.signal is flag? do {
         engine.state.cancel.request.* = Arc<AtomicBool>.as(Clone).clone(flag);
     }
@@ -381,4 +385,39 @@ test editor_cancelled_barrier_keeps_diagnostics_pending_for_the_next_observer {
     let _ = lsp_sync.flush(session.ref, engine.ref);
     std.panic.assert(not session.workspace.pending and session.notifications.len() == 1usize);
     std.panic.assert(session.notifications[0usize].contains("\"version\":1,\"diagnostics\":[]"));
+}
+
+test editor_shutdown_discards_pending_diagnostics_only_after_validation {
+    var engine = DriverEngine.new(requests.SessionOptions.default_options());
+    var session = Session {
+        protocol: String.from_str("lsp"),
+        sysroot: String.new(),
+        cache_dir: String.new(),
+        initialized: true,
+        workspace: lsp_sync.Workspace { deferred: true },
+    }
+    let _ = session.handle(
+        engine.ref,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\","
+        "\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/luna-shutdown.fl\","
+        "\"version\":1,\"languageId\":\"flurry\",\"text\":\"pub fn f() -> u32 { 1u32 }\"}}}",
+    );
+    let inbox = Inbox.new();
+    for valid in [false, true] {
+        let params = if valid { "null" } else { "42" }
+        let packet = std.fmt.format(
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"shutdown\",\"params\":{}}}", params,
+        );
+        let frame = Frame {
+            packet: Json.parse(packet.as_str()).unwrap(),
+            queued: null,
+            signal: null,
+            revision: 2u64,
+        }
+        prepare(session.ref, engine.ref, frame.ref);
+        std.panic.assert(session.workspace.pending and session.notifications.is_empty());
+        let reply = dispatch(session.ref, engine.ref, inbox.ref, frame.ref);
+        std.panic.assert(reply.contains("\"result\":null") == valid);
+        std.panic.assert(session.shutdown == valid and session.workspace.pending != valid);
+    }
 }

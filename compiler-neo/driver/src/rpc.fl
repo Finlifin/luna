@@ -99,6 +99,9 @@ impl Session {
         if method == "shutdown" and not notification {
             self.shutdown.* = true;
             self.finished.* = not editor;
+            if editor {
+                self.workspace.pending.* = false;
+            }
 
             return String.from_str(if editor { "null" } else { "{}" });
         }
