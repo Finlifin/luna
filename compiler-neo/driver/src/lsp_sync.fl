@@ -127,6 +127,43 @@ const FAILED: str =
     "[{\"range\":{\"start\":{\"line\":0,\"character\":0},\"end\":{\"line\":0,"
     "\"character\":0}},\"severity\":1,\"source\":\"luna\",\"message\":\"Cannot analyze document or project\"}]";
 
+-- A batch is visible only after all roots have seen the same revision.
+-- Analysis can update dependency watches as it goes, but a dropped
+-- notification must not suppress the next publication for that document.
+struct Publications {
+    before: usize,
+    digests: Vec<?luna_base.Digest128>,
+}
+
+impl Publications {
+    fn begin(session: *Session) -> Self {
+        var digests = Vec<?luna_base.Digest128>.with_capacity(session.documents.len());
+        for i in 0usize..session.documents.len() {
+            digests.push(session.documents[i].last.*);
+        }
+        Self { before: session.notifications.len(), digests: digests }
+    }
+
+    fn finish(*self, session: *Session, interrupted: bool)
+    where
+        requires separated(self, session),
+    {
+        if interrupted {
+            -- Only flush appends here. Preserve notifications queued before
+            -- the batch, including a closed document's empty diagnostics.
+            session.notifications.truncate(self.before.*);
+            for i in 0usize..self.digests.len() {
+                session.documents[i].last.* = self.digests[i].*;
+            }
+        } else {
+            for i in 0usize..session.workspace.roots.len() {
+                session.workspace.roots[i].dirty.* = false;
+            }
+        }
+        session.workspace.pending.* = interrupted;
+    }
+}
+
 -- A direct caller can request its own notification as the return value.
 -- Stdio batches instead enqueue all affected documents in Session order.
 fn flush(
@@ -146,7 +183,11 @@ where
     return result while not state.pending.*;
     state.pending.* = false;
     let began = if timings.is_enabled() { std.time.Instant.now() } else { null }
-    let before = session.notifications.len();
+    let batch = Publications.begin(session);
+    if latest is counter? do {
+        engine.state.cancel.latest.* = Arc<AtomicU64>.as(Clone).clone(counter);
+        engine.state.cancel.applied.* = applied;
+    }
     var checks = 0usize;
     for i in 0usize..state.roots.len() {
         state.roots[i].active.* = false;
@@ -166,34 +207,16 @@ where
     for i in 0usize..state.roots.len() {
         let root = state.roots[i];
         continue while not root.active.* or not root.dirty.*;
-        root.dirty.* = false;
         let path = root.name.as_str();
         let req = SemanticRequest {
             path: path,
             cache_dir: session.cache_dir.as_str(),
             sysroot: session.sysroot.as_str(),
         }
-        if latest is counter? do {
-            engine.state.cancel.latest.* = Arc<AtomicU64>.as(Clone).clone(counter);
-            engine.state.cancel.applied.* = applied;
-        }
-        if engine.state.cancel.stopped() {
-            engine.state.cancel.latest.* = null;
-            root.dirty.* = true;
-            state.pending.* = true;
-            break;
-        }
+        break while engine.state.cancel.stopped();
         checks += 1usize;
         let analysis = engine.execute_semantic(.check_cmd, req);
-        let interrupted = engine.state.cancel.stopped();
-        engine.state.cancel.latest.* = null;
-        if interrupted {
-            -- The read was cancelled or a newer edit superseded an idle
-            -- check. Retry this root without publishing a synthetic failure.
-            root.dirty.* = true;
-            state.pending.* = true;
-            break;
-        }
+        break while engine.state.cancel.stopped();
         let checked = analysis! {
             _ => {
                 root.known.* = false;
@@ -231,6 +254,12 @@ where
         }
         lsp.neighbors(session, checked.ref, primary, path, .vfs = engine.fs);
     }
+    -- Check once more after grouping and formatting the last result.
+    -- A later edit belongs to the next batch. No root is clean until
+    -- this point, so interruption retries every unpublished result.
+    let interrupted = engine.state.cancel.stopped();
+    engine.state.cancel.latest.* = null;
+    batch.ref.finish(session, interrupted);
     var next = state.roots.len();
     while next > 0usize {
         next -= 1usize;
@@ -241,10 +270,11 @@ where
     if began.is_some() {
         eprintln(
             "[lsp] roots={} checks={} superseded={} publications={} flush_us={}",
-            state.roots.len(), checks, state.pending.*, session.notifications.len() - before,
+            state.roots.len(), checks, state.pending.*, session.notifications.len() - batch.before,
             timings.PhaseTimings.elapsed_us(began),
         );
     }
+    return String.new() while interrupted;
     let registration = state.watches.refresh(state.roots);
     if not registration.is_empty() {
         session.notifications.push(registration);
@@ -291,4 +321,36 @@ test deferred_open_and_edits_publish_only_the_final_document {
     let _ = flush(session.ref, engine.ref, .latest = latest.ref, .applied = 2u64);
     std.panic.assert(not session.workspace.pending and session.notifications.len() == 1usize);
     std.panic.assert(session.notifications[0usize].contains("\"version\":2,\"diagnostics\":[]"));
+}
+
+test editor_interrupted_batch_preserves_queued_events_and_resends_unpublished_diagnostics {
+    var engine = DriverEngine.new(requests.SessionOptions.default_options());
+    var session = Session {
+        protocol: String.from_str("lsp"),
+        sysroot: String.new(),
+        cache_dir: String.new(),
+        initialized: true,
+        workspace: Workspace { deferred: true },
+    }
+    let _ = session.handle(
+        engine.ref,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\","
+        "\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/luna-editor-batch-retry.fl\","
+        "\"version\":1,\"languageId\":\"flurry\",\"text\":\"pub fn f() -> u32 { 7u32 }\"}}}",
+    );
+    session.notifications.push(String.from_str("prior"));
+    let batch = Publications.begin(session.ref);
+    let _ = flush(session.ref, engine.ref);
+    std.panic.assert_eq(session.notifications.len(), 2usize);
+    let expected = String.from_str(session.notifications[1usize].as_str());
+    session.workspace.invalidate();
+    batch.ref.finish(session.ref, true);
+    std.panic.assert(session.workspace.pending and session.workspace.roots[0usize].dirty.*);
+    std.panic.assert_eq(session.notifications.len(), 1usize);
+    std.panic.assert_eq(session.notifications[0usize].as_str(), "prior");
+    std.panic.assert(session.documents[0usize].last.*.is_none());
+    let _ = flush(session.ref, engine.ref);
+    std.panic.assert_eq(session.notifications.len(), 2usize);
+    std.panic.assert_eq(session.notifications[1usize].as_str(), expected.as_str());
+    std.panic.assert(not session.workspace.pending and not session.workspace.roots[0usize].dirty.*);
 }
