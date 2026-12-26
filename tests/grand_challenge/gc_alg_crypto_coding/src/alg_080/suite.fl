@@ -1,0 +1,189 @@
+use alg_080.{Digest, FriProof, InvalidFriProofErr, P, bind_scalar, challenge, combine, get_word, leaf, verify_fri}
+use crypto_hash.ct_eq_array;
+use gc_alg_algebra.CosetDomain;
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+pure comptime fn reference() -> u64 {
+    let words = 1u64 + 4u64 * (2u64 + 2u64);
+    let hashes = 1u64 + 4u64 * (3u64 + 2u64);
+    let at_three = 1u64 + 3u64 * (2u64 + 3u64 * (3u64 + 3u64 * 4u64));
+    (words * 4u64 + hashes * 32u64) * 1000u64 + at_three
+}
+
+pub const EXPECTED: u64 = reference();
+
+fn horner(data: Slice<u64>, x: u64) -> u64 {
+    var n = data.len();
+    var value = 0u64;
+    while n > 0usize {
+        n -= 1usize;
+        value = (value * x + data[n].*) % P;
+    }
+    value
+}
+
+fn direct_root(coefficients: Slice<u64>, domain: CosetDomain, first: usize, length: usize) -> Digest {
+    if length == 1usize {
+        let x = domain.point(first).unwrap();
+        return leaf(horner(coefficients, x), horner(coefficients, P - x));
+    }
+    let half = length / 2usize;
+    let a = direct_root(coefficients, domain, first, half);
+    let b = direct_root(coefficients, domain, first + half, half);
+    combine(1u8, a, b)
+}
+
+struct Fixture {}
+
+fn evaluate() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let data = [1u64, 2u64, 3u64, 4u64];
+    let proof = FriProof<.A = A, .allocator = alloc>.try_prove(data.as_slice(), 4usize)! {
+        InvalidFriProofErr.InvalidBound
+        or InvalidFriProofErr.InvalidLength
+        or InvalidFriProofErr.NonCanonical
+        or InvalidFriProofErr.InconsistentPath
+        or InvalidFriProofErr.InconsistentFold => unreachable(),
+    }
+    let domain = CosetDomain.new(16usize, 3u64).unwrap();
+    let root = direct_root(data.as_slice(), domain, 0usize, 8usize);
+    let actual = proof.commitment();
+    assert(ct_eq_array(root.ref, actual.ref) and proof.verify_invariants());
+    let wire = proof.bytes();
+    let _ = verify_fri(root, 4usize, wire).unwrap();
+    wire.len().as(u64) * 1000u64 + horner(data.as_slice(), domain.point(0usize).unwrap())
+}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(evaluate<A, allocator>())
+    }
+}
+
+struct Step {
+    coefficients: Array<u64, 16>,
+    bound: usize,
+}
+
+impl Draw for Step {
+    fn draw() -> #Random !TestErr Self {
+        let bound = BitVec<64>.from_bit(1usize + (Random()# % 4u64).as(usize)).as(usize);
+        let coefficients = Array<u64, 16>.from_repeat(0u64);
+        for i in 0usize..bound {
+            coefficients[i].* = Random()# % P;
+        }
+        Self { coefficients: coefficients, bound: bound }
+    }
+}
+
+struct Subject {
+    valid: bool,
+}
+
+impl NaiveOracle<Step, u64> for Subject {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, s: *Step) -> u64 {
+        let input = s.coefficients.as_slice();
+        let proof = FriProof.prove(input.slice(0usize, s.bound.*).unwrap(), s.bound.*).unwrap();
+        self.valid.* = proof.verify_invariants();
+        let root = proof.commitment();
+        let folded = verify_fri(root, s.bound.*, proof.bytes()).unwrap();
+        get_word(root.as_slice(), 0usize) * P + folded
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct Coefficients {}
+
+impl NaiveOracle<Step, u64> for Coefficients {
+    fn initial() -> Self = Self {}
+
+    fn apply(*self, s: *Step) -> u64 {
+        let data = s.coefficients.*;
+        let all = data.as_slice();
+        var length = s.bound.*;
+        var shift = 3u64;
+        var transcript = bind_scalar(2u8, Array<u8, 32>.from_repeat(0u8), length.as(u64));
+        var prefix = 0u64;
+        while length > 1usize {
+            let domain = CosetDomain.new(4usize * length, shift).unwrap();
+            let root = direct_root(all.slice(0usize, length).unwrap(), domain, 0usize, 2usize * length);
+            if length == s.bound.* {
+                prefix = get_word(root.as_slice(), 0usize);
+            }
+            transcript = combine(3u8, transcript, root);
+            let alpha = challenge(transcript);
+            length /= 2usize;
+
+            -- Work only in the coefficient basis, with no evaluation-domain folding.
+            for i in 0usize..length {
+                data[i].* = (data[2usize * i].* + alpha * data[2usize * i + 1usize].*) % P;
+            }
+            shift = shift * shift % P;
+        }
+        prefix * P + data[0usize].*
+    }
+
+    fn verify_invariants(*self) -> bool = true;
+}
+
+pub fn run() -> u64 {
+    let storage = scratch_bytes(65536usize);
+    assert(check_allocators(Fixture, storage.as_slice()).unwrap() > 0usize);
+    assert(check_oracle(Subject, Coefficients, Step, u64, .label = "ALG-080", .seed = 80u64).unwrap() matches null);
+    let value: u64 = Fixture.run();
+    assert(value == EXPECTED);
+    value
+}
+
+test compare_fri_with_coefficient_folding {
+    assert(run() == 740142u64);
+}
+
+test detect_single_bit_transmission_errors {
+    let data = [1u64, 2u64, 3u64, 4u64];
+    let proof = FriProof.prove(data.as_slice(), 4usize).unwrap();
+    let root = proof.commitment();
+    let wire = proof.bytes();
+    assert(wire.len() == 740usize);
+    for i in 0usize..wire.len() {
+        let saved = wire[i].*;
+        for bit in 0usize..8usize {
+            wire[i].* = builtin.math.bit_xor(saved, BitVec<8>.from_bit(bit).as(u8));
+            assert(not proof.verify_invariants());
+        }
+        wire[i].* = saved;
+    }
+    assert(proof.verify_invariants());
+    let short = wire.slice(0usize, wire.len() - 1usize).unwrap();
+    assert(verify_fri(root, 4usize, short) matches error InvalidFriProofErr.InvalidLength);
+}
+
+test external_root_bound_and_field_encoding {
+    let zero = Slice<u64>.empty();
+    let proof = FriProof.prove(zero, 2usize).unwrap();
+    assert(verify_fri(proof.commitment(), 2usize, proof.bytes()).unwrap() == 0u64);
+    let other = [9u64];
+    let distinct = FriProof.prove(other.as_slice(), 2usize).unwrap();
+    assert(verify_fri(distinct.commitment(), 2usize, proof.bytes()) matches error InvalidFriProofErr.InconsistentPath);
+    assert(FriProof.prove(zero, 3usize) matches error InvalidFriProofErr.InvalidBound);
+    let malformed = [P];
+    assert(FriProof.prove(malformed.as_slice(), 2usize) matches error InvalidFriProofErr.NonCanonical);
+    let long = [0u64, 0u64, 1u64];
+    assert(FriProof.prove(long.as_slice(), 2usize) matches error InvalidFriProofErr.InvalidBound);
+}
+
+test large_coset_extension {
+    let data = Array<u64, 1024>.from_fn(|i| i.as(u64) + 1u64);
+    let proof = FriProof.prove(data.as_slice(), 1024usize).unwrap();
+    assert(proof.verify_invariants());
+}

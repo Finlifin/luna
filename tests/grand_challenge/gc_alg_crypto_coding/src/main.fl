@@ -3,6 +3,7 @@ pub use alg_073.{Batch, BatchErr, Ed25519, NonCanonicalPointErr, SignatureForged
 pub use alg_075.{CauchyCode, TooManyErasuresErr}
 pub use alg_076.{Droplet, Fountain, FountainErr, emit_packet}
 pub use alg_077.Bch;
+pub use alg_080.{FriProof, InvalidFriProofErr, verify_fri}
 use gc_harness.{Digest256, expected_digest, report_word}
 
 pub fn main() -> i32 {
@@ -16,5 +17,7 @@ pub fn main() -> i32 {
     report_word("ALG-076", LT, alg_076.run());
     const BCH: Digest256 = expected_digest([alg_077.EXPECTED]);
     report_word("ALG-077", BCH, alg_077.run());
+    const FRI: Digest256 = expected_digest([alg_080.EXPECTED]);
+    report_word("ALG-080", FRI, alg_080.run());
     0i32
 }
