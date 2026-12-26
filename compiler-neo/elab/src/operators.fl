@@ -100,7 +100,15 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                 or tag == RawTermTag.pointer
                 or sigs.function_core(fc, target.core).is_some();
         }
-        let traits = luna_resolution.classify_resource_traits(self.pt.*, target, u.overlay, u.inf, u.ptc)! {
+        let traits = luna_resolution
+            .classify_resource_traits(
+                self.pt.*,
+                target,
+                u.overlay,
+                u.inf,
+                u.ptc,
+                .include_sync_markers = false,
+            )! {
             _ => return false,
         }
         not traits.is_copy
@@ -538,9 +546,20 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
 
                 return self.apply_binary(n, left, right);
             }
-            let left = self.check(a, if infer_left { context } else { null })!;
+            let list_context = if sign == "++" and self.kind(a) == .list_expr {
+                if self.operand_type(want) is expected? do {
+                    if self.list_element(expected).is_some() { expected } else { null }
+                } else {
+                    null
+                }
+            } else {
+                null
+            }
+            let left_hint = if list_context.is_some() { list_context } else if infer_left { context } else { null }
+            let left = self.check(a, left_hint)!;
             let t = self.value_operand(self.value_type(left)).ok_or(ElabErr.InvalidType)!;
             let hint: ?TypeRef = when {
+                sign == "++" and self.kind(b) == .list_expr and self.list_element(t).is_some() => t,
                 shorthand_right or (self.kind(b) matches .null_val or .symbol) => t,
                 infer_right
                     and (self.bit_vector(t) or int_info(fc, t.core).is_some() or is_float(t.core)) => t,

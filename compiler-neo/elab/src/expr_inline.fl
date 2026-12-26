@@ -166,6 +166,13 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         let view = luna_body_ir.BodyExprView<.body = body> { id: id }
         view match {
             .constant(.boolean(flag)) => return flag,
+            .constant(.comptime_value(v))
+                if not v.has_runtime_env()
+                    and (v.core == TermId.val_true or v.core == TermId.val_false) =>
+                return v.core == TermId.val_true,
+            .residual(inner) => {
+                return self.known_instance_bool(inner, depth + 1u32, allow_rigid_env);
+            },
             .arithmetic(.unary { op: .not_op, value }) => {
                 return not self.known_instance_bool(value, depth + 1u32, allow_rigid_env)?;
             },
@@ -193,6 +200,142 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
                 return null while not closed_instance_type(fc.pool, tl, .allow_rigid_env = allow_rigid_env)
                     or not closed_instance_type(fc.pool, tr, .allow_rigid_env = allow_rigid_env);
                 return tl == tr;
+            },
+            .control_flow(.block { statements, result: inner?, ... }) => {
+                if statements.is_empty() {
+                    return self.known_instance_bool(inner, depth + 1u32, allow_rigid_env);
+                }
+                -- A comptime value-receiver method call on a type literal (such as
+                -- `Self.is_byte_packed()`) lowers to `{ let tmp = type_value(T); call(f, [tmp]) }`.
+                if statements.len() == 1u32 {
+                    let stmt_id = ExprId.new(body.extra_slice()[statements.start_usize()].*)?;
+                    let stmt = luna_body_ir.BodyExprView<.body = body> { id: stmt_id }
+                    if stmt is .local_write(.bind { local: bound_slot, value: bound_val }) do {
+                        let bound_view = luna_body_ir.BodyExprView<.body = body> { id: bound_val }
+                        if bound_view is .constant(.type_value(t)) do {
+                            let raw_inner = luna_body_ir.BodyExprView<.body = body> { id: inner }
+                            let call_id = if raw_inner is .residual(inner_raw) do { inner_raw } else { inner }
+                            let inner_view = luna_body_ir.BodyExprView<.body = body> { id: call_id }
+                            let call_parts: ?Tuple<ExprId, ExprId> = inner_view match {
+                                .call(.simple { callee, arguments }) if arguments.len() == 1u32 => {
+                                    let arg_id = ExprId.new(body.extra_slice()[arguments.start_usize()].*)?;
+                                    (callee, arg_id)
+                                },
+                                .call(.general { callee, arguments, ... }) if arguments.len() == 2u32 => {
+                                    let arg_id = ExprId.new(body.extra_slice()[arguments.start_usize() + 1usize].*)?;
+                                    (callee, arg_id)
+                                },
+                                _ => null,
+                            }
+                            if call_parts is (callee, arg_id)? do {
+                                let target = luna_body_ir.BodyExprView<.body = body> { id: callee }
+                                if target is .constant(.function(d)) do {
+                                    let arg = luna_body_ir.BodyExprView<.body = body> { id: arg_id }
+                                    let matches_slot = arg match {
+                                        .local_read(slot) => slot == bound_slot,
+                                        .memory(.unary { op: .address_of, value }) => {
+                                            let av = luna_body_ir.BodyExprView<.body = body> { id: value }
+                                            if av is .local_read(slot) do { slot == bound_slot } else { false }
+                                        },
+                                        _ => false,
+                                    }
+                                    if
+                                        matches_slot
+                                            and fc.pool.tag_of(t.core) == .nominal
+                                            and expr_stage.body_nominal_attr_query(fc, d, 0u32)
+                                            and expr_stage.fixed_nominal_attrs(fc, self.input.*, t.core)
+                                    {
+                                        let eval_id = if raw_inner is .residual(_) do {
+                                            let core_tv = self.unit.*.body.push_expr(
+                                                RawOp.type_value,
+                                                t.core.raw_u32().as(u64),
+                                                ty(TermId.ty_type),
+                                            );
+                                            self.unit.*.body.call(callee, [core_tv].as_slice(), ty(TermId.ty_bool))! {
+                                                _ => return null,
+                                            }
+                                        } else {
+                                            id
+                                        }
+                                        let folded = self.fold_term(eval_id)! {
+                                            _ => return null,
+                                        }
+                                        if folded == TermId.val_true or folded == TermId.val_false {
+                                            return folded == TermId.val_true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                return null;
+            },
+            .control_flow(.branch { condition, yes, no }) => {
+                let cond = self.known_instance_bool(condition, depth + 1u32, allow_rigid_env)?;
+                if cond {
+                    return self.known_instance_bool(yes, depth + 1u32, allow_rigid_env);
+                }
+                let alt? = no else { return null; }
+                return self.known_instance_bool(alt, depth + 1u32, allow_rigid_env);
+            },
+            .call(.simple { callee, arguments }) if arguments.len() == 1u32 => {
+                let target = luna_body_ir.BodyExprView<.body = body> { id: callee }
+                if target is .constant(.function(d)) do {
+                    let arg_id = ExprId.new(body.extra_slice()[arguments.start_usize()].*)?;
+                    let arg = luna_body_ir.BodyExprView<.body = body> { id: arg_id }
+                    let type_opt: ?TypeRef = arg match {
+                        .constant(.type_value(t)) => t,
+                        .memory(.unary { op: .address_of, value }) => {
+                            let inner = luna_body_ir.BodyExprView<.body = body> { id: value }
+                            if inner is .constant(.type_value(t)) do { t } else { null }
+                        },
+                        _ => null,
+                    }
+                    if type_opt is t? do {
+                        if
+                            fc.pool.tag_of(t.core) == .nominal
+                                and expr_stage.body_nominal_attr_query(fc, d, 0u32)
+                                and expr_stage.fixed_nominal_attrs(fc, self.input.*, t.core)
+                        {
+                            let folded = self.fold_term(id)! {
+                                _ => return null,
+                            }
+                            if folded == TermId.val_true or folded == TermId.val_false {
+                                return folded == TermId.val_true;
+                            }
+                        }
+                    }
+                }
+            },
+            .call(.general { callee, arguments, ... }) if arguments.len() == 2u32 => {
+                let target = luna_body_ir.BodyExprView<.body = body> { id: callee }
+                if target is .constant(.function(d)) do {
+                    let arg_id = ExprId.new(body.extra_slice()[arguments.start_usize() + 1usize].*)?;
+                    let arg = luna_body_ir.BodyExprView<.body = body> { id: arg_id }
+                    let type_opt: ?TypeRef = arg match {
+                        .constant(.type_value(t)) => t,
+                        .memory(.unary { op: .address_of, value }) => {
+                            let inner = luna_body_ir.BodyExprView<.body = body> { id: value }
+                            if inner is .constant(.type_value(t)) do { t } else { null }
+                        },
+                        _ => null,
+                    }
+                    if type_opt is t? do {
+                        if
+                            fc.pool.tag_of(t.core) == .nominal
+                                and expr_stage.body_nominal_attr_query(fc, d, 0u32)
+                                and expr_stage.fixed_nominal_attrs(fc, self.input.*, t.core)
+                        {
+                            let folded = self.fold_term(id)! {
+                                _ => return null,
+                            }
+                            if folded == TermId.val_true or folded == TermId.val_false {
+                                return folded == TermId.val_true;
+                            }
+                        }
+                    }
+                }
             },
             _ => {},
         }
@@ -315,9 +458,13 @@ impl:inline_controls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
 
         -- A shape proof selects a head but supplies no actuals for
         -- the method body. Do not run the VM with an empty frame.
+        -- Still allow short-circuiting selectors whose known side already
+        -- determines the result (e.g. `Self.is_byte_packed() and ...`).
         if unresolved {
+            let known = self.known_selector(expression);
             self.unit.*.body.rollback(mark);
-            return null;
+            let value? = known else { return null; }
+            return (ty(value), expr_ty);
         }
         -- Matching a known type needs its identity, not a VM value.
         -- Keep its environment until the pattern comparison is complete.
@@ -1571,4 +1718,41 @@ test scoped_type_queries_freeze_text_before_the_selector_frame_ends {
     let body = expr_tests.program(source, code.ref).unwrap();
     std.panic.assert(expr_tests.contains(body.ref, RawOp.comptime_value));
     std.panic.assert(not expr_tests.contains(body.ref, RawOp.residual_comptime));
+}
+
+test open_nominal_is_byte_packed_folds_in_inline_if {
+    var code = 0u16;
+    let source =
+        "const compiler_struct_is_byte_packed: comptime fn(Type) -> bool = .struct_is_byte_packed'builtin; "
+        "const compiler_object_get: comptime fn(comptime T: Type, Object, Symbol) -> ?T = .object_get'builtin; "
+        "const compiler_align_of: comptime fn(Type) -> usize = .align_of'builtin; "
+        "pure comptime fn struct_is_byte_packed(subject: Type) -> bool { compiler_struct_is_byte_packed(subject) } "
+        "impl Object { pub pure comptime fn get(self, key: Symbol, comptime T: Type) -> ?T { compiler_object_get(T, self, key) } } "
+        "impl Type { "
+        "    pub pure comptime fn packed_mode(self) -> ?Symbol { "
+        "        self'attribute.get(.__flurry_packed_mode, Symbol) match { "
+        "            mode? => if mode == .byte or mode == .bit { mode } else { null }, "
+        "            null => null, "
+        "        } "
+        "    } "
+        "    pub pure comptime fn is_byte_packed(self) -> bool { "
+        "        if struct_is_byte_packed(self) { return true; } "
+        "        self.packed_mode() match { mode? => mode == .byte, null => false, } "
+        "    } "
+        "} "
+        "struct Pair where T { a: usize, b: usize } "
+        "fn run(x: *Pair<T>) -> u32 where T { "
+        "    inline if Pair<T>.is_byte_packed() and compiler_align_of(T) > 1usize { 1u32 } else { 2u32 } "
+        "}";
+    let body = expr_tests.program(source, code.ref, .builtin_protocols = true)! {
+        err => std.panic.panic("is_byte_packed elab failed code={} err={}", code, err'tag_name),
+    }
+    if expr_tests.contains(body.ref, RawOp.inline_control) {
+        var ops = String.new();
+        for i in 0usize..body.expr_count() {
+            ops.push_str(body.ops_slice()[i].name());
+            ops.push_str(" ");
+        }
+        std.panic.panic("still has inline_control! ops={}", ops.as_str());
+    }
 }

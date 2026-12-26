@@ -130,15 +130,32 @@ fn load_body(
 fn project_method(
     pt: *PerThread<fc>,
     unit: *UnitElab,
-    file: UnitInput,
+    input: ?UnitInput,
     iface: DeclId,
     member: DeclId,
     subject: TypeRef,
     arguments: Slice<TypeRef>,
 ) -> HostObserveReply where quote fc: *Fcu {
-    let contract? = file.owner(member) else { return failed(); }
-    let parent? = contract.lexical_parent else { return failed(); }
-    return failed() while file.relocate(parent) != iface or not contract.modifiers.is_comptime;
+    let member_name: SymId = if input is src? do {
+        if src.for_decl(member) is file? do {
+            let contract? = file.owner(member) else { return failed(); }
+            let parent? = contract.lexical_parent else { return failed(); }
+            return failed() while file.relocate(parent) != iface or not contract.modifiers.is_comptime;
+            contract.name
+        } else {
+            return failed() while not sigs.is_comptime_decl(fc, member);
+            let meta = fc.metadata(member)! {
+                _ => return failed(),
+            }
+            meta.name
+        }
+    } else {
+        return failed() while not sigs.is_comptime_decl(fc, member);
+        let meta = fc.metadata(member)! {
+            _ => return failed(),
+        }
+        meta.name
+    }
 
     var scratch = luna_body_ir.BodyIrBuilder.new(member);
     let outcome =
@@ -160,11 +177,54 @@ fn project_method(
         _ => return failed(),
     }
 
-    let source? = file.for_decl(owner) else { return failed(); }
-    let target = infra_scopes.child_named(source, owner, contract.name).unwrap_or(member);
-    let scope? = file.for_decl(target) else { return failed(); }
-    let decl? = scope.owner(target) else { return failed(); }
-    return failed() while not decl.modifiers.is_comptime or decl.body.is_none();
+    var target = member;
+    if input is src? do {
+        if src.for_decl(owner) is source? do {
+            target = infra_scopes.child_named(source, owner, member_name).unwrap_or(member);
+        } else {
+            let owner_meta = fc.metadata(owner)! {
+                _ => return failed(),
+            }
+            for i in 0usize..owner_meta.associated.len_usize() {
+                let cand = fc.associated(owner, i)! {
+                    _ => continue,
+                }
+                let cand_meta = fc.metadata(cand)! {
+                    _ => continue,
+                }
+                if cand_meta.name == member_name {
+                    target = cand;
+                    break;
+                }
+            }
+        }
+    } else {
+        let owner_meta = fc.metadata(owner)! {
+            _ => return failed(),
+        }
+        for i in 0usize..owner_meta.associated.len_usize() {
+            let cand = fc.associated(owner, i)! {
+                _ => continue,
+            }
+            let cand_meta = fc.metadata(cand)! {
+                _ => continue,
+            }
+            if cand_meta.name == member_name {
+                target = cand;
+                break;
+            }
+        }
+    }
+    if input is src? do {
+        if src.for_decl(target) is scope? do {
+            let decl? = scope.owner(target) else { return failed(); }
+            return failed() while not decl.modifiers.is_comptime or decl.body.is_none();
+        } else {
+            return failed() while not sigs.is_comptime_decl(fc, target);
+        }
+    } else {
+        return failed() while not sigs.is_comptime_decl(fc, target);
+    }
 
     let actuals = expr_methods.type_arguments(scratch.body.ref, record.impl_subst)! {
         _ => return failed(),
@@ -209,22 +269,26 @@ fn project_value(
         args.push(TypeRef.pure_core(arg));
     }
 
-    if input is source? do {
+    let is_method: bool = if input is source? do {
         if source.for_decl(member) is file? do {
             let owner? = file.owner(member) else { return failed(); }
-
-            if owner.item_tag matches .fn_decl or .fn_def {
-                return project_method(
-                    pt,
-                    unit,
-                    file,
-                    iface,
-                    member,
-                    TypeRef.pure_core(core),
-                    args.as_slice(),
-                );
-            }
+            owner.item_tag matches .fn_decl or .fn_def
+        } else {
+            sigs.is_comptime_decl(fc, member)
         }
+    } else {
+        sigs.is_comptime_decl(fc, member)
+    }
+    if is_method {
+        return project_method(
+            pt,
+            unit,
+            input,
+            iface,
+            member,
+            TypeRef.pure_core(core),
+            args.as_slice(),
+        );
     }
 
     let meta = fc.metadata(iface)! {

@@ -122,7 +122,34 @@ impl:scopes Binder {
     fn member(*self, d: DeclId, name: SymId) -> ?DeclId {
         let fc = self.fc.*;
         if self.input.*.for_decl(d) is file? do {
-            return child_named(file, d, name);
+            if child_named(file, d, name) is direct? do {
+                return direct;
+            }
+            let input = self.input.*;
+            let count = if input.files is files? do { files.len() } else { 1usize }
+            for i in 0usize..count {
+                let f = if input.files is files? do { files[i] } else { input.hir }
+                let range = if input.ranges is ranges? do { ranges[i].* } else { input.range }
+                let owners = f.owners_slice();
+                for j in 0usize..owners.len() {
+                    let row = owners[j].*;
+                    continue while row.name != name or row.item_tag != .const_def;
+                    let local? = row.lexical_parent else { continue; }
+                    let id = DeclId.new(range.start() + j.as(u32)).unwrap();
+                    let source? = input.for_decl(id) else { continue; }
+                    let parent? = source.relocate(local) else { continue; }
+                    let item? = source.owner(parent) else { continue; }
+                    continue while item.item_tag != .impl_def or item.named_impl_or_derive.is_some();
+                    var binder = self.nested(parent)! {
+                        _ => continue,
+                    }
+                    let subject = binder.subject()! {
+                        _ => continue,
+                    }
+                    return id while infra_reflect.head(fc, subject) == d;
+                }
+            }
+            return null;
         }
         let md = fc.metadata(d)! {
             _ => return null,

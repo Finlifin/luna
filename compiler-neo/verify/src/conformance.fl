@@ -171,7 +171,13 @@ fn has_trait_effect_contract(fc: *Fcu, required: DeclId) -> !VerifyErr bool {
     false
 }
 
-fn check_method(fc: *Fcu, member: DeclId, root: ExprId, resources: *ResourceGraph) -> !VerifyErr void {
+fn check_method(
+    fc: *Fcu,
+    member: DeclId,
+    root: ExprId,
+    resources: *ResourceGraph,
+    .body: ?*luna_body_ir.BodyIr = null,
+) -> !VerifyErr void {
     let required? = requirement(fc, member)! else { return; }
 
     -- A pure comptime method promises that its result can be reused.
@@ -184,6 +190,69 @@ fn check_method(fc: *Fcu, member: DeclId, root: ExprId, resources: *ResourceGrap
     let trusted = interface.comptime_phase and interface_pure;
     var contract = Draft.from_signature(fc, interface, required, .implementation = member)!;
     if not contract.default_bound and (has_trait_effect_contract(fc, required)!) {
+        let trait_bound_words = fc.contract_words(member, .trait_bound = true)! {
+            _ => return error VerifyErr.CfgMalformed,
+        }
+        if trait_bound_words.is_none() {
+            var extra_facts = Vec<Fact>.new();
+            for i in 0usize..contract.facts.len() {
+                let f = contract.facts.get(i).unwrap();
+                continue while f.action != .trait_effect;
+                let te_member? = DeclId.new(f.target.ordinal) else { continue; }
+                let concrete? = view_member(fc, member, te_member)! else { continue; }
+                let eff_words = fc.contract_words(concrete)! {
+                    _ => return error VerifyErr.CfgMalformed,
+                }
+                var expanded_from_words = false;
+                if eff_words is words? do {
+                    if not words.is_empty() {
+                        expanded_from_words = true;
+                        var expanded = Draft.seed();
+                        let eff_views = fc.effect_views(concrete)! {
+                            _ => return error VerifyErr.CfgMalformed,
+                        }
+                        if eff_views is list? do {
+                            expanded.decode(words.as_slice(), .spec_projection = true, .views = list.ref)!;
+                        } else {
+                            expanded.decode(words.as_slice(), .spec_projection = true)!;
+                        }
+                        for j in 0usize..expanded.facts.len() {
+                            let ef = expanded.facts.get(j).unwrap();
+                            continue while ef.action matches .separated or .sub_view or .capability;
+                            extra_facts.push(ef);
+                        }
+                    }
+                }
+                if not expanded_from_words {
+                    -- Copy `concrete`'s body out before releasing the read guard so nested
+                    -- `fc.decls` reads inside `contracts.collect` never recurse on the lock.
+                    let cloned_body = contracts.clone_local_body(fc, concrete);
+                    if cloned_body is owned? do {
+                        let eff_body = owned.ref;
+                        if eff_body.root.* is eff_root? do {
+                            var collected = Vec<Fact>.new();
+                            let ok = contracts.collect(
+                                fc.pool,
+                                eff_body,
+                                eff_root,
+                                collected.ref,
+                                0u32,
+                                false,
+                                .fc = fc,
+                            );
+                            if ok is _! do {
+                                for j in 0usize..collected.len() {
+                                    let ef = collected.get(j).unwrap();
+                                    continue while ef.action matches .separated or .sub_view or .capability;
+                                    extra_facts.push(ef);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            contract.facts.extend_from_slice(extra_facts.as_slice());
+        }
         for i in 0usize..contract.facts.len() {
             if contract.facts.get(i).unwrap().action == .system_event {
                 contract.default_bound = true;
@@ -192,7 +261,7 @@ fn check_method(fc: *Fcu, member: DeclId, root: ExprId, resources: *ResourceGrap
         }
     }
     resources.requirement.* = required;
-    check_bounds(resources, contract.ref, root, .explicit_return = explicit_return)!;
+    check_bounds(resources, contract.ref, root, .explicit_return = explicit_return, .fc = fc, .body = body)!;
     let value_receiver = receiver_input(fc, required)!;
     if interface_pure or value_receiver {
         let sig = signatures.Signature.read(fc, member)!;
@@ -211,7 +280,14 @@ fn check_method(fc: *Fcu, member: DeclId, root: ExprId, resources: *ResourceGrap
     }
 }
 
-fn check_bounds(resources: *ResourceGraph, contract: *Draft, root: ExprId, .explicit_return: bool = false) -> !VerifyErr void {
+fn check_bounds(
+    resources: *ResourceGraph,
+    contract: *Draft,
+    root: ExprId,
+    .explicit_return: bool = false,
+    .fc: ?*Fcu = null,
+    .body: ?*luna_body_ir.BodyIr = null,
+) -> !VerifyErr void {
     let required = contract.facts.as_slice();
     for i in 0usize..resources.obligations.len() {
         let obligation = resources.obligations.get(i).unwrap();
@@ -262,10 +338,27 @@ fn check_bounds(resources: *ResourceGraph, contract: *Draft, root: ExprId, .expl
         continue while access.action matches .separated or .sub_view or .capability;
         if access.action == .returned {
             continue while not (access.place.root matches .param or .env_param or .impl_quote);
+            if not explicit_return and access.place.root == .impl_quote {
+                var trait_returns_self = false;
+                for j in 0usize..required.len() {
+                    let rf = required[j].*;
+                    if rf.action == .returned and rf.place.root == .param and rf.place.ordinal == 0u32 {
+                        trait_returns_self = true;
+                        break;
+                    }
+                }
+                continue while trait_returns_self;
+            }
             -- A method may return a field of the indirect view promised
-            -- by its trait. Inferred element transport is not that promise.
-            if explicit_return {
-                continue while graphs.indirect_return_allowed(required, true, access.place, root, null, null)!;
+            -- by its trait, or step through a raw storage handle when
+            -- using automatic element transport.
+            if explicit_return or body.is_some() {
+                continue while graphs.indirect_return_allowed(
+                    required, explicit_return, access.place, root, fc, body,
+                )!
+                    or graphs.struct_fields_return_allowed(
+                        required, explicit_return, access.place, root, fc, body,
+                    )!;
             }
         } else {
             -- The signature default permits a read or mutation of the

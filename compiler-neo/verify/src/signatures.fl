@@ -406,7 +406,7 @@ impl Signature {
         if inherited and sig.views.len() == 1usize {
             sig.inherited_roots(fc, member)!;
         }
-        sig.resolve_views(fc, member)!;
+        sig.resolve_views(fc, member, .inherited = inherited)!;
         if
             not sig.declares_reach
                 and sig.result.is_some()
@@ -499,7 +499,7 @@ impl Signature {
 
     -- Substitute the actual argument path for the spec's formal. The
     -- frozen footprint is relative to its parameter, not to the callee.
-    fn resolve_views(*self, fc: *Fcu, member: DeclId) -> !VerifyErr void {
+    fn resolve_views(*self, fc: *Fcu, member: DeclId, .inherited: bool = false) -> !VerifyErr void {
         let pool = fc.pool;
         var unresolved = Vec<TermId>.new();
         for i in 0usize..self.views.len() {
@@ -513,17 +513,34 @@ impl Signature {
             let count = pool.extra_word(call, 3usize).ok_or(VerifyErr.CfgMalformed)!.as(usize);
             return error VerifyErr.CfgMalformed while pool.extra_slice(call).len_usize()
                 != 4usize + types + count;
-            if (projection(pool, call)!) is direct? do {
-                self.returns.push(direct);
-                let _ = unresolved.pop();
-                continue;
-            }
             var selected = view_decl;
+            var resolved_concrete = false;
+            var allow_concrete = inherited;
+            if not allow_concrete and count > 0usize {
+                let actual = term(pool, call, 4usize + types)!;
+                if (return_root(pool, actual)!) is r? do {
+                    allow_concrete = r.root == .param and r.depth == 0u32 and r.indirect == 0u32;
+                }
+            }
             if types != 0usize {
-                let concrete? = conformance.view_member(fc, member, view_decl)! else { continue; }
-                selected = concrete;
-            } else if (conformance.view_member(fc, member, view_decl)!) is concrete? do {
-                selected = concrete;
+                if allow_concrete {
+                    if (conformance.view_member(fc, member, view_decl)!) is concrete? do {
+                        selected = concrete;
+                        resolved_concrete = true;
+                    }
+                }
+                if not resolved_concrete {
+                    if (projection(pool, call)!) is direct? do {
+                        self.returns.push(direct);
+                        let _ = unresolved.pop();
+                    }
+                    continue;
+                }
+            } else if allow_concrete {
+                if (conformance.view_member(fc, member, view_decl)!) is concrete? do {
+                    selected = concrete;
+                    resolved_concrete = true;
+                }
             }
 
             let paths_opt = fc.forwarded_views(selected)! {
@@ -549,7 +566,15 @@ impl Signature {
             let contract = fc.contract_words(selected)! {
                 _ => return error VerifyErr.CfgMalformed,
             }
-            let words? = contract else { continue; }
+            let words? = contract else {
+                if resolved_concrete {
+                    if (projection(pool, call)!) is direct? do {
+                        self.returns.push(direct);
+                        let _ = unresolved.pop();
+                    }
+                }
+                continue;
+            }
             let width = places.Fact.WIDTH;
             return error VerifyErr.CfgMalformed while words.len() % width != 0usize;
             let declared = fc.signature(selected)! {

@@ -3,11 +3,12 @@
     Freeze one witness for each distinct custom destructor reachable from
     an owned slot or temporary, including nested representation fields.
 -}
+use input.UnitInput;
 use luna_base.{GlobalRuntimeId, emit_diag}
 use luna_body_ir.{ExprId, RuntimeDelivery}
 use luna_fcu.{Fcu, PerThread}
 use luna_pool.{EnvDeliverySource, TypeRef}
-use luna_resolution.{ResourceErr, SelectOutcome, resource_report, select_trait_impl}
+use luna_resolution.{ResourceErr, SelectOutcome, resource_report_with_normalizer, select_trait_impl}
 use std.collections.HashSet;
 use std.prelude.*;
 use unit_elab.{ElabErr, UnitElab}
@@ -86,11 +87,18 @@ enum EvidenceErr {
     Missing(TypeRef, ElabErr, str, str),
 }
 
-fn collect(pt: *PerThread<fc>, u: *UnitElab) -> !EvidenceErr void where quote fc: *Fcu {
+fn collect(pt: *PerThread<fc>, input: UnitInput, u: *UnitElab) -> !EvidenceErr void where quote fc: *Fcu {
     let iface? = u.overlay.lookup(.resource(.drop)) else { return; }
     var seen = HashSet<TypeRef>.new();
     var subjects = Vec<TypeRef>.new();
     let count = u.body.body.locals_slice().len();
+    var norm = requirements.ElabNormalizer<fc> {
+        pt: pt,
+        input: input,
+        steps: u.budgets.steps.*,
+        caller: u.owner.*,
+        site: if input.owner(u.owner.*) is item? do { item.node } else { null },
+    }
 
     for i in 0usize..count + u.body.body.expr_count() {
         let t = if i < count {
@@ -101,7 +109,16 @@ fn collect(pt: *PerThread<fc>, u: *UnitElab) -> !EvidenceErr void where quote fc
 
         continue while seen.contains(t);
         let _ = seen.insert(t);
-        let report = resource_report(pt, t, u.overlay, u.inf, u.ptc)! {
+        let report =
+            resource_report_with_normalizer(
+                pt,
+                t,
+                u.overlay,
+                u.inf,
+                u.ptc,
+                norm.ref,
+                .include_sync_markers = false,
+            )! {
             err => {
                 let cause = if err == ResourceErr.BudgetExceeded {
                     ElabErr.BudgetExhausted

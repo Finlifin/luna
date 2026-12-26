@@ -261,7 +261,7 @@ fn elaborate(
 
     let root = checked!;
     if not owner.modifiers.is_comptime {
-        drop_evidence.collect(pt, unit.ref)! {
+        drop_evidence.collect(pt, input, unit.ref)! {
             .Missing(subject, err, capability, reason) => {
                 let printer = type_display.TypePrinter {
                     fc: fc,

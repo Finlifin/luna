@@ -185,7 +185,14 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         }
         let unit = self.unit.*;
         let traits = luna_resolution
-            .classify_resource_traits(self.pt.*, target, unit.overlay, unit.inf, unit.ptc)! {
+            .classify_resource_traits(
+                self.pt.*,
+                target,
+                unit.overlay,
+                unit.inf,
+                unit.ptc,
+                .include_sync_markers = false,
+            )! {
             _ => return error ElabErr.TypeMismatch,
         }
         return error ElabErr.TypeMismatch while not traits.is_copy;
@@ -356,6 +363,31 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         return false while not self.proven_envs_compatible(actual, target);
         return true while self.unit.*.ptc.prove(.ty_eq(actual.core, target.core), .pool = fc.pool)
             matches .proved(_);
+        if
+            fc.pool.tag_of(target.core) == RawTermTag.comptime_call
+                or fc.pool.tag_of(actual.core) == RawTermTag.comptime_call
+        {
+            let a_red = if fc.pool.tag_of(actual.core) == RawTermTag.comptime_call {
+                self.reduce_type_call(actual)! {
+                    _ => actual,
+                }
+            } else {
+                actual
+            }
+            let t_red = if fc.pool.tag_of(target.core) == RawTermTag.comptime_call {
+                self.reduce_type_call(target)! {
+                    _ => target,
+                }
+            } else {
+                target
+            }
+            if a_red != actual or t_red != target {
+                return true while a_red == t_red;
+                return true while self.proven_envs_compatible(a_red, t_red)
+                    and (self.unit.*.ptc.prove(.ty_eq(a_red.core, t_red.core), .pool = fc.pool)
+                        matches .proved(_));
+            }
+        }
         if fc.pool.tag_of(target.core) == RawTermTag.comptime_call {
             return reflection_products.observed_product(fc, self.input.*, self.unit.*, target, actual);
         }
@@ -380,7 +412,9 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
     }
 
     fn open_comptime_call_compatible(*self, raw_actual: TypeRef, raw_target: TypeRef) -> bool {
-        return false while not self.checking_inline.*;
+        return false while not self.checking_inline.*
+            and not self.allow_open_defer.*
+            and self.quote_scope.*.is_none();
         var actual = raw_actual;
         var target = raw_target;
         for depth in 0usize..16usize {
@@ -397,6 +431,18 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
                     and not luna_pool.all_closed(fc.pool, [t.core].as_slice());
             if a_open and t_open {
                 return true;
+            }
+            if (a_open or t_open) and self.allow_open_defer.* {
+                return true;
+            }
+            if (a_open or t_open) and (self.checking_inline.* or self.quote_scope.*.is_some()) {
+                let other = if a_open { t.core } else { a.core }
+                let other_tag = fc.pool.tag_of(other);
+                if (other_tag matches .bound or .bound_large)
+                    or (self.frame_dependent(other, 0u32)! { _ => false })
+                {
+                    return true;
+                }
             }
             if
                 (a_open or t_open)
@@ -463,7 +509,8 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             self.phase() == .comptime_phase
                 and actual == ty(TermId.ty_any)
                 and not target.has_runtime_env()
-                and (fc.pool.tag_of(target.core) matches .contextual_code or .code_pattern)
+                and (fc.pool.tag_of(target.core)
+                    matches .contextual_code or .code_pattern or .bound or .bound_large or .rigid_type)
         {
             return self.emit(n, RawOp.reflect_unary, pack_sub(RawOp.VALUE_AS, e.raw_u32()), target);
         }

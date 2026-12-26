@@ -510,6 +510,9 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         if symbol == "tuple_append" {
             return reflection_products.definition(self, n, out);
         }
+        if symbol == "tuple_concat" {
+            return reflection_products.definition_concat(self, n, out);
+        }
         if symbol == "construct_struct" or symbol == "construct_enum" {
             return reflection_construction.definition(self, n, symbol == "construct_enum", out);
         }
@@ -883,6 +886,98 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         self.emit(n, RawOp.field, luna_body_ir.pack2(value.raw_u32(), field.index.as(u32)), out)
     }
 
+    fn staged_unary_reflect(*self, n: HirNode, d: DeclId, selector: u8) -> !ElabErr ExprId {
+        let sig = self.staged_signature(n, d, 1usize)!;
+        let out = ty(self.signature_term(sig, 0usize)!);
+        return error ElabErr.InvalidDeclaration while self.signature_term(sig, 2usize)! != TermId.ty_type;
+        let mark = self.unit.*.body.checkpoint();
+        let before = self.staging.*;
+        self.staging.* = true;
+        let source = self.check(self.child(n, 1usize)!, ty(TermId.ty_type));
+        self.staging.* = before;
+        let subject = source!;
+        let data = luna_body_ir.pack_sub(selector, subject.raw_u32());
+        let call = self.emit(n, RawOp.reflect_unary, data, out);
+        if self.phase() == .runtime_phase { self.fold_call(n, call, mark) } else { call }
+    }
+
+    fn staged_packed_reflect(*self, n: HirNode, d: DeclId, selector: u8, arity: usize) -> !ElabErr ExprId {
+        let sig = self.staged_signature(n, d, arity)!;
+        let out = ty(self.signature_term(sig, 0usize)!);
+        let mark = self.unit.*.body.checkpoint();
+        let before = self.staging.*;
+        self.staging.* = true;
+        var args = Vec<ExprId>.new();
+        for i in 0usize..arity {
+            let domain = ty(self.signature_term(sig, 2usize + i)!);
+            let checked = self.check(self.child(n, 1usize + i)!, domain);
+            let val = checked! {
+                err => {
+                    self.staging.* = before;
+                    return error err;
+                },
+            }
+            args.push(val);
+        }
+        self.staging.* = before;
+        let packet = self.argument_tuple(n, Slice<ExprId>.empty(), args.as_slice())!;
+        let data = luna_body_ir.pack_sub(selector, packet.raw_u32());
+        let call = self.emit(n, RawOp.reflect_unary, data, out);
+        if self.phase() == .runtime_phase { self.fold_call(n, call, mark) } else { call }
+    }
+
+    fn comptime_array_from_list_call(*self, n: HirNode, d: DeclId) -> !ElabErr ExprId {
+        let sig = self.staged_signature(n, d, 3usize)!;
+        return error ElabErr.InvalidDeclaration while self.signature_term(sig, 2usize)! != TermId.ty_type
+            or self.signature_term(sig, 3usize)! != TermId.ty_usize;
+        let elem_ty = self.type_at(self.child(n, 1usize)!)!;
+        let len_term = self.type_at(self.child(n, 2usize)!)!;
+        let subst = [ty(elem_ty), ty(len_term)];
+        let list_ty = fc.pool.subst_term(self.signature_term(sig, 4usize)!, subst.as_slice());
+        let out_ty = fc.pool.subst_term(self.signature_term(sig, 0usize)!, subst.as_slice());
+        let mark = self.unit.*.body.checkpoint();
+        let before = self.staging.*;
+        self.staging.* = true;
+        let a0 = self.check(self.child(n, 1usize)!, ty(TermId.ty_type));
+        let v0 = a0! {
+            err => {
+                self.staging.* = before;
+                return error err;
+            },
+        }
+        let a1 = self.check(self.child(n, 2usize)!, ty(TermId.ty_usize));
+        let v1 = a1! {
+            err => {
+                self.staging.* = before;
+                return error err;
+            },
+        }
+        let a2 = self.check(self.child(n, 3usize)!, list_ty);
+        let v2 = a2! {
+            err => {
+                self.staging.* = before;
+                return error err;
+            },
+        }
+        self.staging.* = before;
+        let args = [v0, v1, v2];
+        let packet = self.argument_tuple(n, Slice<ExprId>.empty(), args.as_slice())!;
+        let data = luna_body_ir.pack_sub(luna_comptime.SEL_ARRAY_FROM_LIST, packet.raw_u32());
+        let call = self.emit(n, RawOp.reflect_unary, data, out_ty);
+        if self.phase() == .runtime_phase { self.fold_call(n, call, mark) } else { call }
+    }
+
+    fn implicit_src_call(*self, n: HirNode, d: DeclId) -> !ElabErr ExprId {
+        let sig = self.staged_signature(n, d, 1usize)!;
+        let domain = ty(self.signature_term(sig, 2usize)!);
+        let out = ty(self.signature_term(sig, 0usize)!);
+        let mark = self.unit.*.body.checkpoint();
+        let arg = self.check(self.child(n, 1usize)!, domain)!;
+        let data = luna_body_ir.pack_sub(luna_comptime.SEL_IMPLICIT_SRC, arg.raw_u32());
+        let call = self.emit(n, RawOp.reflect_unary, data, out);
+        if self.phase() == .runtime_phase { self.fold_call(n, call, mark) } else { call }
+    }
+
     fn plain_call(*self, n: HirNode, want: ?TypeRef) -> !ElabErr ExprId {
         let head = self.child(n, 0usize)!;
         if self.kind(head) == .take_view {
@@ -990,6 +1085,33 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
             "struct_field_attributes" => return self.metadata_list_call(n, d, RawOp.STRUCT_FIELD_ATTRIBUTES),
             "record_field_types" => return self.metadata_list_call(n, d, 8u8),
             "record_field_names" => return self.metadata_list_call(n, d, RECORD_NAMES),
+            "comptime_array_from_list" => return self.comptime_array_from_list_call(n, d),
+            "implicit_src" => return self.implicit_src_call(n, d),
+            "emit_diagnostic" => return self.staged_packed_reflect(n, d, luna_comptime.SEL_EMIT_DIAGNOSTIC, 5usize),
+            "object_get_entry_as" => return self.staged_packed_reflect(n, d, luna_comptime.SEL_OBJECT_GET_ENTRY_AS, 3usize),
+            "struct_field_is_visible" => return self.staged_packed_reflect(n, d, luna_comptime.SEL_STRUCT_FIELD_IS_VISIBLE, 3usize),
+            "struct_field_default_entry" => return self.staged_packed_reflect(n, d, luna_comptime.SEL_STRUCT_FIELD_DEFAULT_ENTRY, 2usize),
+            "struct_field_visibilities" => return self.staged_unary_reflect(n, d, luna_comptime.SEL_STRUCT_FIELD_VISIBILITIES),
+            "struct_field_byte_offsets" => return self.staged_unary_reflect(n, d, luna_comptime.SEL_STRUCT_FIELD_BYTE_OFFSETS),
+            "struct_is_bit_packed" => return self.staged_unary_reflect(n, d, luna_comptime.SEL_STRUCT_IS_BIT_PACKED),
+            "struct_is_byte_packed" => return self.staged_unary_reflect(n, d, luna_comptime.SEL_STRUCT_IS_BYTE_PACKED),
+            "enum_encoding" => return self.staged_unary_reflect(n, d, luna_comptime.SEL_ENUM_ENCODING),
+            "enum_symbol_values" => return self.staged_unary_reflect(n, d, luna_comptime.SEL_ENUM_SYMBOL_VALUES),
+            "enum_bit_width" => return self.staged_unary_reflect(n, d, luna_comptime.SEL_ENUM_BIT_WIDTH),
+            "enum_bit_base_type" => return self.staged_unary_reflect(n, d, luna_comptime.SEL_ENUM_BIT_BASE_TYPE),
+            "enum_bit_masks" => return self.staged_unary_reflect(n, d, luna_comptime.SEL_ENUM_BIT_MASKS),
+            "enum_bit_values" => return self.staged_unary_reflect(n, d, luna_comptime.SEL_ENUM_BIT_VALUES),
+            "enum_bit_offsets" => return self.staged_unary_reflect(n, d, luna_comptime.SEL_ENUM_BIT_OFFSETS),
+            "union_field_names" => return self.staged_unary_reflect(n, d, luna_comptime.SEL_UNION_FIELD_NAMES),
+            "union_field_types" => return self.staged_unary_reflect(n, d, luna_comptime.SEL_UNION_FIELD_TYPES),
+            "union_field_spans" => return self.staged_unary_reflect(n, d, luna_comptime.SEL_UNION_FIELD_SPANS),
+            "union_field_attributes" => return self.staged_unary_reflect(n, d, luna_comptime.SEL_UNION_FIELD_ATTRIBUTES),
+            "union_is_c_abi" => return self.staged_unary_reflect(n, d, luna_comptime.SEL_UNION_IS_C_ABI),
+            "struct_field_spans" => return self.staged_unary_reflect(n, d, luna_comptime.SEL_STRUCT_FIELD_SPANS),
+            "record_field_spans" => return self.staged_unary_reflect(n, d, luna_comptime.SEL_RECORD_FIELD_SPANS),
+            "declaration_span" => return self.staged_unary_reflect(n, d, luna_comptime.SEL_DECLARATION_SPAN),
+            "enum_variant_spans" => return self.staged_unary_reflect(n, d, luna_comptime.SEL_ENUM_VARIANT_SPANS),
+            "enum_variant_field_spans" => return self.staged_unary_reflect(n, d, luna_comptime.SEL_ENUM_VARIANT_FIELD_SPANS),
             _ => {},
         }
 

@@ -20,6 +20,7 @@ enum Projection {
     product,
     variant,
     append_product,
+    concat_product,
     variant_index,
     construct_struct,
     construct_enum,
@@ -30,6 +31,7 @@ derive Copy, Clone, Eq for Projection;
 fn operation(symbol: str) -> ?Projection {
     symbol match {
         "tuple_append" => .append_product,
+        "tuple_concat" => .concat_product,
         "enum_variant_index" => .variant_index,
         "construct_struct" => .construct_struct,
         "construct_enum" => .construct_enum,
@@ -94,7 +96,8 @@ fn binding(fc: *Fcu, file: UnitInput, item: HirOwnerRecord) -> ?Projection {
         let .expr(use_site)? = h.element(arg) else { return null; }
         return null while h.expr_tag(use_site) != .resolved_param
             or h.node(arg)?.name != formal
-            or infra_binders.has(node.flags, 2u16) != (index != runtime and kind != .append_product);
+            or infra_binders.has(node.flags, 2u16)
+                != (index != runtime and kind != .append_product and kind != .concat_product);
         if index == runtime and kind != .variant_index {
             origin = formal;
         }
@@ -156,6 +159,9 @@ fn definition(
     return error ElabErr.InvalidDeclaration while binding(fc, file, item) != op;
     if op == .append_product {
         return reflection_products.definition(state, n, out);
+    }
+    if op == .concat_product {
+        return reflection_products.definition_concat(state, n, out);
     }
     if op matches .construct_struct or .construct_enum {
         let value = state.value_operand(out).ok_or(ElabErr.InvalidType)!;
@@ -231,7 +237,9 @@ fn deferred(body: *luna_body_ir.BodyIr, id: ExprId) -> bool {
         }
         let view = BodyExprView<.body = body> { id: current }
         view match {
-            .splice(_) or .reflection(.binary { op: .tuple_append, ... }) => return true,
+            .splice(_)
+            or .reflection(.binary { op: .tuple_append, ... })
+            or .reflection(.binary { op: .list_concat, ... }) => return true,
             .control_flow(.block { op: _, statements: _, result }) => {
                 let tail? = result else { return false; }
                 current = tail;
@@ -240,6 +248,118 @@ fn deferred(body: *luna_body_ir.BodyIr, id: ExprId) -> bool {
         }
     }
     false
+}
+
+fn defer_tuple_method(
+    state: *Expressions<fc, Phase>,
+    n: HirNode,
+    decl: luna_base.DeclId,
+    args: Slice<Argument>,
+) -> !ElabErr ?ExprId where quote fc: *Fcu, Phase: Type {
+    return null while args.len() != 2usize;
+    let left = argument(args, 0usize)!;
+    let right = argument(args, 1usize)!;
+    let body = state.unit.*.body.body;
+    let lhs_ty = state.value_operand(state.value_type(left)).ok_or(ElabErr.InvalidType)!;
+    return null while lhs_ty.core != TermId.ty_any
+        or (not deferred(body, left) and not state.checking_inline.*);
+    if sigs.load_owned_body(fc, decl) is owned? do {
+        let root? = expr_stage.query_root(owned.ref) else { return null; }
+        let view = BodyExprView<.body = owned.ref> { id: root }
+        if view is .reflection(.binary { op: .list_concat, left: a, right: b }) do {
+            let av = BodyExprView<.body = owned.ref> { id: a }
+            let bv = BodyExprView<.body = owned.ref> { id: b }
+            if av is .local_read(la) do {
+                if la.index() == 0usize {
+                    if bv is .local_read(lb) do {
+                        if lb.index() == 1usize {
+                            return state.emit(
+                                n,
+                                RawOp.list_concat,
+                                pack2(left.raw_u32(), right.raw_u32()),
+                                ty(TermId.ty_any),
+                            );
+                        }
+                    }
+                    if bv is .aggregate(.sequence { op: .tuple, items }) do {
+                        if items.len() == 1u32 {
+                            if ExprId.new(owned.ref.extra_slice()[items.start_usize()].*) is elem_id? do {
+                                let ev = BodyExprView<.body = owned.ref> { id: elem_id }
+                                if ev is .local_read(le) do {
+                                    if le.index() == 1usize {
+                                        return state.emit(
+                                            n,
+                                            RawOp.tuple_append,
+                                            pack2(left.raw_u32(), right.raw_u32()),
+                                            ty(TermId.ty_any),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if state.input.*.for_decl(decl) is file? do {
+        if file.owner(decl) is item? do {
+            if item.item_tag == .fn_def and not item.modifiers.is_comptime {
+                if item.body is root? do {
+                    let h = file.hir;
+                    var call = root;
+                    if h.element(call) is .expr(e)? do {
+                        if h.expr_tag(e) == .block_expr {
+                            if h.node(call) is blk? do {
+                                if blk.children.len() == 1u32 {
+                                    call = h.child(call, 0usize).unwrap();
+                                }
+                            }
+                        }
+                    }
+                    if h.element(call) is .expr(ce)? do {
+                        if h.expr_tag(ce) == .call {
+                            if h.node(call) is cnode? do {
+                                if cnode.children.len() == 3u32 {
+                                    let callee = h.child(call, 0usize).unwrap();
+                                    var target = callee;
+                                    if h.element(callee) is .expr(te)? do {
+                                        if h.expr_tag(te) == .nf_call {
+                                            target = h.child(callee, 0usize).unwrap();
+                                        }
+                                    }
+                                    if file.resolved(target) is fn_id? do {
+                                        if ingest.compiler_symbol(file, fn_id) is sym? do {
+                                            if fc.strings.get(sym) == "tuple_concat" {
+                                                let second = h.child(call, 2usize).unwrap();
+                                                if h.element(second) is .expr(se)? do {
+                                                    if h.expr_tag(se) == .tuple_expr {
+                                                        return state.emit(
+                                                            n,
+                                                            RawOp.tuple_append,
+                                                            pack2(left.raw_u32(), right.raw_u32()),
+                                                            ty(TermId.ty_any),
+                                                        );
+                                                    }
+                                                }
+                                                return state.emit(
+                                                    n,
+                                                    RawOp.list_concat,
+                                                    pack2(left.raw_u32(), right.raw_u32()),
+                                                    ty(TermId.ty_any),
+                                                );
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    null
 }
 
 fn defer_inputs(
@@ -263,6 +383,12 @@ fn defer_inputs(
             .result_type(fc, state.input.*, target.core, lhs.core, rhs.core);
         return state.emit(n, RawOp.tuple_append, pack2(left.raw_u32(), right.raw_u32()), ty(TermId.ty_any));
     }
+    if op == .concat_product {
+        let left = argument(args, 0usize)!;
+        let right = argument(args, 1usize)!;
+        return null while not deferred(body, left) and not deferred(body, right);
+        return state.emit(n, RawOp.list_concat, pack2(left.raw_u32(), right.raw_u32()), ty(TermId.ty_any));
+    }
     return null while not (op matches .construct_struct or .construct_enum);
     let tagged = op == .construct_enum;
     let pack = argument(args, tagged.select(2usize, 1usize))!;
@@ -285,6 +411,9 @@ fn specialize(
     let op? = binding(fc, file, item) else { return null; }
     if op == .append_product {
         return reflection_products.specialize(state, n, args, out);
+    }
+    if op == .concat_product {
+        return reflection_products.specialize_concat(state, n, args, out);
     }
     if op matches .construct_struct or .construct_enum {
         let value = state.value_operand(out).ok_or(ElabErr.InvalidType)!;
@@ -378,6 +507,7 @@ fn position(
     var index = 0usize;
     let field = op match {
         .append_product
+        or .concat_product
         or .variant_index
         or .construct_struct
         or .construct_enum => return error ElabErr.InvalidCall,

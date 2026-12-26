@@ -48,7 +48,9 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     for i in 2usize..fc.pool.extra_slice(current.core).len_usize() {
                         let candidate =
                             TermId.from_raw(fc.pool.extra_word(current.core, i).unwrap()).unwrap();
-                        return true while self.component(current, candidate) == member;
+                        let cand_ref = self.component(current, candidate);
+                        return true while cand_ref == member
+                            or (self.proven_equal(cand_ref, member)! { _ => false });
                     }
                     let raw? = fc.pool.extra_word(current.core, 0usize) else { return false; }
                     let inner? = TermId.from_raw(raw) else { return false; }
@@ -288,13 +290,18 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             return self.row_alternatives(members, binder.ref, body, recipe, 0u32);
         }
         return error ElabErr.TypeMismatch while not sigs.is_pure_comptime_decl(fc, decl);
-        let loaded = fc.body_or_load(decl)! {
-            _ => return error ElabErr.TypeMismatch,
+        let snap: ?luna_body_ir.BodyIr = do {
+            let loaded = fc.body_or_load(decl)! {
+                _ => return error ElabErr.TypeMismatch,
+            }
+            let guard? = loaded else { return error ElabErr.TypeMismatch; }
+            guard.view().try_snapshot()! {
+                _ => return error ElabErr.TypeMismatch,
+            }
         }
-        let guard? = loaded else { return error ElabErr.TypeMismatch; }
-        let body = guard.view();
-        let root? = body.root.* else { return error ElabErr.TypeMismatch; }
-        self.body_row_alternatives(members, body, root, 0u32)
+        let owned? = snap else { return error ElabErr.TypeMismatch; }
+        let root? = owned.root else { return error ElabErr.TypeMismatch; }
+        self.body_row_alternatives(members, owned.ref, root, 0u32)
     }
 
     -- Widening into a postponed row needs a lower bound: every
@@ -330,13 +337,18 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             return self.guaranteed_in(binder.ref, body, recipe, member, 0u32);
         }
         return false while not sigs.is_pure_comptime_decl(fc, decl);
-        let loaded = fc.body_or_load(decl)! {
-            _ => return false,
+        let snap: ?luna_body_ir.BodyIr = do {
+            let loaded = fc.body_or_load(decl)! {
+                _ => return false,
+            }
+            let guard? = loaded else { return false; }
+            guard.view().try_snapshot()! {
+                _ => return false,
+            }
         }
-        let guard? = loaded else { return false; }
-        let body = guard.view();
-        let root? = body.root.* else { return false; }
-        self.body_guaranteed_in(body, root, member, 0u32)
+        let owned? = snap else { return false; }
+        let root? = owned.root else { return false; }
+        self.body_guaranteed_in(owned.ref, root, member, 0u32)
     }
 
     fn type_comparison(*self, b: *sigs.Binder, id: HirNodeId, recipe: TypeRef) -> ?unit_elab.TypeTest {
@@ -575,14 +587,20 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         actuals: Slice<TypeRef>,
         where_count: usize,
     ) -> !ElabErr ?Vec<TermId> {
-        let loaded = fc.body_or_load(decl)! { _ => return null, }
-        let guard? = loaded else { return null; }
-        let root? = guard.root() else { return null; }
+        let snap: ?luna_body_ir.BodyIr = do {
+            let loaded = fc.body_or_load(decl)! { _ => return null, }
+            let guard? = loaded else { return null; }
+            guard.view().try_snapshot()! {
+                _ => return null,
+            }
+        }
+        let owned? = snap else { return null; }
+        let root? = owned.root else { return null; }
         var current = root;
         var members = Vec<TermId>.new();
         for _ in 0usize..128usize {
             self.unit.*.budgets.spend(1u64)!;
-            let body = guard.view();
+            let body = owned.ref;
             let view = luna_body_ir.BodyExprView<.body = body> { id: current }
             view match {
                 .control_flow(.block { op: _, statements, result }) if statements.is_empty() => {
@@ -709,11 +727,17 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let sig = sig_opt?;
         let core = sigs.function_core(fc, sig.term())?;
         return null while fc.pool.extra_word(core, 1usize) != arguments.len();
-        let loaded = fc.body_or_load(decl)! {
-            _ => return null,
+        let snap: ?luna_body_ir.BodyIr = do {
+            let loaded = fc.body_or_load(decl)! {
+                _ => return null,
+            }
+            let guard = loaded?;
+            guard.view().try_snapshot()! {
+                _ => return null,
+            }
         }
-        let guard = loaded?;
-        let pred_body = guard.view();
+        let owned = snap?;
+        let pred_body = owned.ref;
         let pred_root = pred_body.root.*?;
         var env_actuals = Vec<TypeRef>.with_capacity(actuals.len());
         for i in 0usize..actuals.len() {
@@ -725,6 +749,41 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     }
 
     fn row_condition(*self, b: *sigs.Binder, id: HirNodeId, recipe: TypeRef) -> ?bool {
+        let input = b.input.*;
+        if input.hir.element(id) is el? do {
+            if el is .expr(e) do {
+                let tag = input.hir.expr_tag(e)?;
+                if tag == .unary and infra_contracts.op<fc>(input, id) == "not" {
+                    let inner = self.row_condition(b, input.hir.child(id, 0usize)?, recipe)?;
+                    return not inner;
+                }
+                if tag == .binary {
+                    let op = infra_contracts.op<fc>(input, id);
+                    if op == "and" {
+                        let l = self.row_condition(b, input.hir.child(id, 0usize)?, recipe);
+                        let r = self.row_condition(b, input.hir.child(id, 1usize)?, recipe);
+                        if l == false or r == false {
+                            return false;
+                        }
+                        if l == true and r == true {
+                            return true;
+                        }
+                        return null;
+                    }
+                    if op == "or" {
+                        let l = self.row_condition(b, input.hir.child(id, 0usize)?, recipe);
+                        let r = self.row_condition(b, input.hir.child(id, 1usize)?, recipe);
+                        if l == true or r == true {
+                            return true;
+                        }
+                        if l == false and r == false {
+                            return false;
+                        }
+                        return null;
+                    }
+                }
+            }
+        }
         let comparison = self.type_comparison(b, id, recipe)?;
         self.decide_type_test(comparison)
     }
@@ -963,9 +1022,15 @@ impl:errors Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let unit = self.unit.*;
         return null while not unit.normalized_instance.* or unit.owner.* != self.source_owner()
             or n.span == luna_base.ItemRelSpan.SYNTHETIC;
-        let loaded = fc.body_or_load(unit.owner.*)! { _ => return null, }
-        let guard? = loaded else { return null; }
-        let body = guard.view();
+        let snap: ?luna_body_ir.BodyIr = do {
+            let loaded = fc.body_or_load(unit.owner.*)! { _ => return null, }
+            let guard? = loaded else { return null; }
+            guard.view().try_snapshot()! {
+                _ => return null,
+            }
+        }
+        let owned? = snap else { return null; }
+        let body = owned.ref;
         var found: ?TypeRef = null;
         for i in 0usize..body.expr_count() {
             continue while body.ops_slice()[i].* != RawOp.error_propagate

@@ -333,6 +333,7 @@ struct Attributes {
     enum_base: ?TermId = null,
     enum_width: ?u32 = null,
     discrete: bool = false,
+    enum_dst: bool = false,
     phase: bool = false,
 }
 
@@ -430,6 +431,16 @@ fn apply(
                 return error ElabErr.InvalidType while tag(source, rhs) != .lit
                     or fc.strings.get(raw.token.ok_or(ElabErr.InvalidType)!) != "true";
                 attributes.discrete.* = true;
+            },
+
+            "__flurry_enum_dst" => {
+                return error ElabErr.InvalidDeclaration while called
+                    or fn_type
+                    or attributes.enum_dst.*
+                    or owner.item_tag != .enum_def;
+                return error ElabErr.InvalidType while tag(source, rhs) != .lit
+                    or fc.strings.get(raw.token.ok_or(ElabErr.InvalidType)!) != "true";
+                attributes.enum_dst.* = true;
             },
 
             "__flurry_enum_base_type" or "__flurry_enum_width" => {

@@ -94,7 +94,24 @@ fn representation(fc: *Fcu, subject: TypeRef, .local: ?*PoolLocal = null) -> !Re
         continue while meta.kind != .product;
 
         let items = pool.product_items(arg.core)! {
-            _ => return error ResourceErr.MissingLayout,
+            _ => {
+                let atag = pool.tag_of(arg.core);
+                if
+                    atag
+                        matches .bound
+                        or .bound_large
+                        or .rigid_type
+                        or .rigid_value
+                        or .comptime_call
+                        or .val_list_concat
+                        or .associated_type
+                        or .associated_value
+                        or .associated_type_call
+                {
+                    return Representation { kind: meta.kind, unresolved: true, owned: inputs }
+                }
+                return error ResourceErr.MissingLayout;
+            },
         }
 
         for j in 0usize..items.len() {

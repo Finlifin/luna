@@ -120,10 +120,10 @@ fn member_nodes(input: UnitInput, owner: DeclId, variants: bool) -> ?Vec<luna_hi
             _ => return null,
         }
     } else {
-        return null while item.item_tag != .struct_def;
+        return null while item.item_tag != .struct_def and item.item_tag != .union_def;
         for i in 0usize..file.hir.node(item.node).unwrap().children.len_usize() {
             let field = file.hir.child(item.node, i).unwrap();
-            if file.hir.element(field) matches .clause(.field)? {
+            if file.hir.element(field) matches .clause(.field)? or .clause(.union_variant)? {
                 nodes.push(field);
             }
         }
@@ -749,14 +749,9 @@ fn stack_bound_of(
     visiting.push(decl);
     var outcome = StackBoundResult.unbounded;
     var resolved = false;
-    if fc.mounted_image_count() > 0usize {
-        if sigs.load_owned_body(fc, decl) is owned? do {
-            resolved = true;
-            outcome = inspect_body_stack(pt, input, owned.ref, subst, visiting, memo, depth);
-        }
-    } else if fc.decls.body(decl) is published? do {
+    if sigs.load_owned_body(fc, decl) is owned? do {
         resolved = true;
-        outcome = inspect_body_stack(pt, input, published.view(), subst, visiting, memo, depth);
+        outcome = inspect_body_stack(pt, input, owned.ref, subst, visiting, memo, depth);
     }
     if not resolved {
         if input is src? do {
@@ -982,6 +977,147 @@ fn reflect_callable(fc: *Fcu, input: ?UnitInput, subject: TermId) -> HostObserve
     HostObserveReply.ready(ComptimeVal.from_term_id(record))
 }
 
+fn encode_u128_term(fc: *Fcu, value: u128) -> TermId {
+    return encode_u64_term(fc, value.as(u64)) while value <= u64.MAX.as(u128);
+    var words = Vec<u32>.new();
+    words.push(0u32);
+    var rem = value;
+    while rem != 0u128 {
+        words.push(rem'bitvec[0..32].as(u32));
+        rem = rem.wrapping_shr(32u32);
+    }
+    words[0usize].* = (words.len() - 1usize).as(u32);
+    fc.pool.intern(RawTermTag.val_int_big, 0u32, words.as_slice())
+}
+
+fn make_source_span(fc: *Fcu, span_ty: TermId, span: luna_base.DiagSpan) -> ?TermId {
+    let file_sym = fc.strings.intern("<source>")! {
+        _ => return null,
+    }
+    let file_term = fc.pool.alloc_term(RawTermTag.val_str, file_sym.raw_u32());
+    let start_term = encode_u64_term(fc, span.start.as(u64));
+    let end_term = encode_u64_term(fc, (span.start + span.len).as(u64));
+    let exp_term = fc.pool.alloc_term(RawTermTag.val_int, 0u32);
+    let words =
+        [
+            span_ty.raw_u32(),
+            u32.MAX,
+            4u32,
+            file_term.raw_u32(),
+            start_term.raw_u32(),
+            end_term.raw_u32(),
+            exp_term.raw_u32(),
+        ];
+    fc.pool.intern(RawTermTag.val_nominal, 0u32, words.as_slice())
+}
+
+fn make_synthetic_span(fc: *Fcu, span_ty: TermId) -> ?TermId {
+    let file_sym = fc.strings.intern("<synthetic>")! {
+        _ => return null,
+    }
+    let file_term = fc.pool.alloc_term(RawTermTag.val_str, file_sym.raw_u32());
+    let zero = fc.pool.alloc_term(RawTermTag.val_int, 0u32);
+    let words = [span_ty.raw_u32(), u32.MAX, 4u32, file_term.raw_u32(), zero.raw_u32(), zero.raw_u32(), zero.raw_u32()];
+    fc.pool.intern(RawTermTag.val_nominal, 0u32, words.as_slice())
+}
+
+fn field_visibility_code(fc: *Fcu, input: ?UnitInput, owner: DeclId, index: usize) -> u8 {
+    if input is scope? do {
+        if member_nodes(scope, owner, false) is nodes? do {
+            if nodes.get(index) is node? do {
+                if scope.for_decl(owner) is file? do {
+                    if file.hir.node(node) is row? do {
+                        return row.flags.as(u8);
+                    }
+                }
+            }
+        }
+    }
+    1u8
+}
+
+fn struct_field_is_visible(fc: *Fcu, input: ?UnitInput, packed: TermId) -> HostObserveReply {
+    let pool = fc.pool;
+    return failed() while pool.tag_of(packed) != RawTermTag.val_nominal
+        or pool.extra_slice(packed).len_usize() < 7usize;
+    let subj? = TermId.from_raw(pool.extra_word(packed, 3usize).unwrap_or(u32.MAX)) else { return failed(); }
+    let idx_term? = TermId.from_raw(pool.extra_word(packed, 4usize).unwrap_or(u32.MAX)) else { return failed(); }
+    let pkg_term? = TermId.from_raw(pool.extra_word(packed, 5usize).unwrap_or(u32.MAX)) else { return failed(); }
+    let mod_term? = TermId.from_raw(pool.extra_word(packed, 6usize).unwrap_or(u32.MAX)) else { return failed(); }
+    let fidx = pool.data_of(idx_term).as(usize);
+    let owner? = head(fc, subj) else { return .ready(ComptimeVal.TRUE); }
+    let code = field_visibility_code(fc, input, owner, fidx);
+    return .ready(ComptimeVal.TRUE) while code == 1u8;
+    let scope? = input else { return .ready(ComptimeVal.TRUE); }
+    let file? = scope.for_decl(owner) else { return .ready(ComptimeVal.TRUE); }
+    let caller_pkg = fc.strings.get(SymId.new(pool.data_of(pkg_term)).unwrap_or(SymId.empty)).unwrap_or("");
+    let decl_pkg = if file.package_name is psym? do { fc.strings.get(psym).unwrap_or("") } else { "" }
+    if caller_pkg != decl_pkg {
+        return .ready(ComptimeVal.FALSE);
+    }
+    return .ready(ComptimeVal.TRUE) while code == 0u8;
+    let caller_mod = fc.strings.get(SymId.new(pool.data_of(mod_term)).unwrap_or(SymId.empty)).unwrap_or("");
+    let decl_mod = if file.module_name is msym? do { fc.strings.get(msym).unwrap_or("") } else { "" }
+    if caller_mod == decl_mod {
+        return .ready(ComptimeVal.TRUE);
+    }
+    let prefix = std.fmt.format("{}.", decl_mod);
+    let ok = caller_mod.starts_with(prefix.as_str());
+    .ready(ComptimeVal.from_bool(ok))
+}
+
+fn struct_field_default_entry(
+    pt: *PerThread<fc>,
+    input: ?UnitInput,
+    subject: TermId,
+    fidx: usize,
+) -> HostObserveReply where quote fc: *Fcu {
+    let empty = fc.pool.intern(RawTermTag.val_record, 0u32, [0u32].as_slice());
+    let owner? = head(fc, subject) else { return .ready(ComptimeVal.from_term_id(empty)); }
+    let scope? = input else { return .ready(ComptimeVal.from_term_id(empty)); }
+    let file? = scope.for_decl(owner) else { return .ready(ComptimeVal.from_term_id(empty)); }
+    let owner_rec? = file.owner(owner) else { return .ready(ComptimeVal.from_term_id(empty)); }
+    let nodes? = member_nodes(scope, owner, false) else { return .ready(ComptimeVal.from_term_id(empty)); }
+    let field_node? = nodes.get(fidx) else { return .ready(ComptimeVal.from_term_id(empty)); }
+    let frow? = file.hir.node(field_node) else { return .ready(ComptimeVal.from_term_id(empty)); }
+    return .ready(ComptimeVal.from_term_id(empty)) while frow.children.len_usize() < 2usize;
+    let def_expr? = file.hir.child(field_node, 1usize) else { return .ready(ComptimeVal.from_term_id(empty)); }
+    let raw_field_ty? = fc.field_type(owner, fidx) else { return .ready(ComptimeVal.from_term_id(empty)); }
+    var unit = unit_elab.UnitElab.new(owner);
+    let tag = fc.pool.tag_of(subject);
+    if tag matches .nominal or .normal_form_type {
+        for i in 2usize..fc.pool.extra_slice(subject).len_usize() {
+            let value? = TermId.from_raw(fc.pool.extra_word(subject, i).unwrap()) else {
+                return .ready(ComptimeVal.from_term_id(empty));
+            }
+            unit.subst.push(TypeRef.pure_core(value));
+        }
+    }
+    let field_ty = if not unit.subst.is_empty() {
+        fc.pool.subst_term(raw_field_ty, unit.subst.as_slice()).core
+    } else {
+        raw_field_ty
+    }
+    ingest.register_protocols<fc>(file, unit.ref);
+    var state = exprs.Expressions<fc, exprs.ComptimeOwner> {
+        pt: pt,
+        input: file,
+        unit: unit.ref,
+        returns: null,
+        site: owner_rec.node,
+        frames: Vec<closures.Frame>.new(),
+    }
+    let checked = state.ref.check(def_expr, TypeRef.pure_core(field_ty))! {
+        _ => return .ready(ComptimeVal.from_term_id(empty)),
+    }
+    let resolved = state.ref.fold_term(checked)! {
+        _ => return .ready(ComptimeVal.from_term_id(empty)),
+    }
+    let words = [1u32, 0u32, resolved.raw_u32(), field_ty.raw_u32()];
+    let rec = fc.pool.intern(RawTermTag.val_record, 0u32, words.as_slice());
+    .ready(ComptimeVal.from_term_id(rec))
+}
+
 fn query(
     pt: *PerThread<fc>,
     op: u8,
@@ -1000,6 +1136,12 @@ fn query(
     }
     if op == RawOp.reflect_unary.code() and selector == RawOp.BOUNDED_STACK_BYTES.as(u32) {
         return bounded_stack_bytes(pt, input, t);
+    }
+    if op == RawOp.reflect_unary.code() and selector == luna_comptime.SEL_STRUCT_FIELD_IS_VISIBLE.as(u32) {
+        return struct_field_is_visible(fc, input, t);
+    }
+    if op == RawOp.reflect_unary.code() and selector == luna_comptime.SEL_STRUCT_FIELD_DEFAULT_ENTRY.as(u32) {
+        return struct_field_default_entry(pt, input, t, key.as(usize));
     }
 
     let d = head(fc, t);
@@ -1097,10 +1239,247 @@ fn query(
     }
 
     return failed() while op != RawOp.reflect_unary.code();
-    if selector == RawOp.STRUCT_FIELD_ATTRIBUTES.as(u32) or selector == RawOp.ENUM_VARIANT_ATTRIBUTES.as(u32) {
+    if
+        selector == RawOp.STRUCT_FIELD_ATTRIBUTES.as(u32)
+            or selector == RawOp.ENUM_VARIANT_ATTRIBUTES.as(u32)
+            or selector == luna_comptime.SEL_UNION_FIELD_ATTRIBUTES.as(u32)
+    {
         let owner? = d else { return failed(); }
         let scope? = input else { return failed(); }
         return member_attributes(pt, scope, t, owner, selector == RawOp.ENUM_VARIANT_ATTRIBUTES.as(u32));
+    }
+    if selector == luna_comptime.SEL_STRUCT_FIELD_VISIBILITIES.as(u32) {
+        let fields? = members(fc, t, true, input) else { return failed(); }
+        var out = Vec<ComptimeVal>.with_capacity(fields.len());
+        for i in 0usize..fields.len() {
+            let code = if d is owner? do { field_visibility_code(fc, input, owner, i) } else { 1u8 }
+            let val? = ComptimeVal.from_u64(code.as(u64), .size = false) else { return failed(); }
+            out.push(val);
+        }
+        return .items(out);
+    }
+    if selector == luna_comptime.SEL_STRUCT_FIELD_BYTE_OFFSETS.as(u32) {
+        let fields? = members(fc, t, true, input) else { return failed(); }
+        let is_bit = if d is owner? do {
+            let md = fc.metadata(owner)! {
+                _ => return failed(),
+            }
+            md.kind == .packed_bit
+        } else {
+            false
+        }
+        var out = Vec<ComptimeVal>.with_capacity(fields.len());
+        for i in 0usize..fields.len() {
+            if is_bit {
+                out.push(ComptimeVal.null_of(TermId.ty_opt_usize));
+            } else if layout(fc, t, 4u32, i.as(u32), .input = input) is off? do {
+                let payload = encode_u64_term(fc, off);
+                let words = [TermId.ty_opt_usize.raw_u32(), payload.raw_u32()];
+                let some = fc.pool.intern(RawTermTag.val_opt_some, 0u32, words.as_slice());
+                out.push(ComptimeVal.from_term_id(some));
+            } else {
+                out.push(ComptimeVal.null_of(TermId.ty_opt_usize));
+            }
+        }
+        return .items(out);
+    }
+    if
+        selector == luna_comptime.SEL_STRUCT_IS_BIT_PACKED.as(u32)
+            or selector == luna_comptime.SEL_STRUCT_IS_BYTE_PACKED.as(u32)
+    {
+        let owner? = d else { return .ready(ComptimeVal.FALSE); }
+        let md = fc.metadata(owner)! {
+            _ => return .ready(ComptimeVal.FALSE),
+        }
+        let want: luna_pool.NominalKind = if selector == luna_comptime.SEL_STRUCT_IS_BIT_PACKED.as(u32) {
+            .packed_bit
+        } else {
+            .packed_byte
+        }
+        return .ready(ComptimeVal.from_bool(md.kind == want));
+    }
+    if selector == luna_comptime.SEL_UNION_FIELD_NAMES.as(u32) or selector == luna_comptime.SEL_UNION_FIELD_TYPES.as(u32) {
+        let fields? = members(fc, t, selector == luna_comptime.SEL_UNION_FIELD_NAMES.as(u32), input) else {
+            return failed();
+        }
+        return .items(fields);
+    }
+    if selector == luna_comptime.SEL_UNION_IS_C_ABI.as(u32) {
+        let owner? = d else { return .ready(ComptimeVal.FALSE); }
+        let md = fc.metadata(owner)! {
+            _ => return .ready(ComptimeVal.FALSE),
+        }
+        return .ready(ComptimeVal.from_bool(md.kind == .shared_storage));
+    }
+    if selector == luna_comptime.SEL_ENUM_ENCODING.as(u32) {
+        let owner? = d else { return .ready(ComptimeVal.from_u64(0u64).unwrap()); }
+        let md = fc.metadata(owner)! {
+            _ => return .ready(ComptimeVal.from_u64(0u64).unwrap()),
+        }
+        if md.encoding.is_some() {
+            return .ready(ComptimeVal.from_u64(2u64).unwrap());
+        }
+        if input is scope? do {
+            if member_nodes(scope, owner, true) is leaves? do {
+                if leaves.get(0usize) is first? do {
+                    if scope.for_decl(owner) is file? do {
+                        if layouts.explicit_encoding(fc, file, owner, first) is enc? do {
+                            if fc.pool.tag_of(enc) == RawTermTag.val_symbol {
+                                return .ready(ComptimeVal.from_u64(1u64).unwrap());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return .ready(ComptimeVal.from_u64(0u64).unwrap());
+    }
+    if selector == luna_comptime.SEL_ENUM_SYMBOL_VALUES.as(u32) {
+        let owner? = d else { return failed(); }
+        let scope? = input else { return failed(); }
+        let file? = scope.for_decl(owner) else { return failed(); }
+        let leaves? = member_nodes(scope, owner, true) else { return failed(); }
+        var out = Vec<ComptimeVal>.with_capacity(leaves.len());
+        for i in 0usize..leaves.len() {
+            let enc? = layouts.explicit_encoding(fc, file, owner, leaves.get(i).unwrap()) else {
+                return failed();
+            }
+            return failed() while fc.pool.tag_of(enc) != RawTermTag.val_symbol;
+            out.push(ComptimeVal.from_term_id(enc));
+        }
+        return .items(out);
+    }
+    if
+        selector == luna_comptime.SEL_ENUM_BIT_WIDTH.as(u32)
+            or selector == luna_comptime.SEL_ENUM_BIT_BASE_TYPE.as(u32)
+            or selector == luna_comptime.SEL_ENUM_BIT_MASKS.as(u32)
+            or selector == luna_comptime.SEL_ENUM_BIT_VALUES.as(u32)
+            or selector == luna_comptime.SEL_ENUM_BIT_OFFSETS.as(u32)
+    {
+        let owner? = d else { return failed(); }
+        let md = fc.metadata(owner)! {
+            _ => return failed(),
+        }
+        let repr? = md.encoding else {
+            if selector == luna_comptime.SEL_ENUM_BIT_BASE_TYPE.as(u32) {
+                let opt_ty = fc.pool.alloc_term(RawTermTag.optional, TermId.ty_type.raw_u32());
+                return .ready(ComptimeVal.null_of(opt_ty));
+            }
+            return failed();
+        }
+        if selector == luna_comptime.SEL_ENUM_BIT_WIDTH.as(u32) {
+            return .ready(ComptimeVal.from_term_id(encode_u64_term(fc, repr.width.as(u64))));
+        }
+        if selector == luna_comptime.SEL_ENUM_BIT_BASE_TYPE.as(u32) {
+            let opt_ty = fc.pool.alloc_term(RawTermTag.optional, TermId.ty_type.raw_u32());
+            let words = [opt_ty.raw_u32(), repr.base.raw_u32()];
+            let some = fc.pool.intern(RawTermTag.val_opt_some, 0u32, words.as_slice());
+            return .ready(ComptimeVal.from_term_id(some));
+        }
+        let count? = repr.leaf_count(fc.pool) else { return failed(); }
+        if selector == luna_comptime.SEL_ENUM_BIT_OFFSETS.as(u32) {
+            var groups = Vec<Vec<ComptimeVal>>.with_capacity(count);
+            for i in 0usize..count {
+                let leaf? = repr.leaf(fc.pool, i) else { return failed(); }
+                let mut_row = Vec<ComptimeVal>.new();
+                var row = mut_row;
+                var caps = leaf.captures;
+                var bit = 0u32;
+                while caps != 0u128 {
+                    if builtin.math.bit_and(caps, 1u128) != 0u128 {
+                        row.push(ComptimeVal.from_term_id(encode_u64_term(fc, bit.as(u64))));
+                    }
+                    caps = caps.wrapping_shr(1u32);
+                    bit += 1u32;
+                }
+                groups.push(row);
+            }
+            return .groups(groups);
+        }
+        var items = Vec<ComptimeVal>.with_capacity(count);
+        for i in 0usize..count {
+            let leaf? = repr.leaf(fc.pool, i) else { return failed(); }
+            let raw_val = if selector == luna_comptime.SEL_ENUM_BIT_MASKS.as(u32) {
+                leaf.mask
+            } else {
+                leaf.value
+            }
+            items.push(ComptimeVal.from_term_id(encode_u128_term(fc, raw_val)));
+        }
+        return .items(items);
+    }
+    if
+        selector == luna_comptime.SEL_DECLARATION_SPAN.as(u32)
+            or selector == luna_comptime.SEL_STRUCT_FIELD_SPANS.as(u32)
+            or selector == luna_comptime.SEL_RECORD_FIELD_SPANS.as(u32)
+            or selector == luna_comptime.SEL_UNION_FIELD_SPANS.as(u32)
+            or selector == luna_comptime.SEL_ENUM_VARIANT_SPANS.as(u32)
+            or selector == luna_comptime.SEL_ENUM_VARIANT_FIELD_SPANS.as(u32)
+    {
+        let span_ty? = TermId.from_raw(key) else { return failed(); }
+        if selector == luna_comptime.SEL_DECLARATION_SPAN.as(u32) {
+            let term = if d is owner? do {
+                if input is scope? do {
+                    if scope.for_decl(owner) is file? do {
+                        if file.owner(owner) is item? do {
+                            make_source_span(fc, span_ty, file.span(item.node))
+                        } else {
+                            make_synthetic_span(fc, span_ty)
+                        }
+                    } else {
+                        make_synthetic_span(fc, span_ty)
+                    }
+                } else {
+                    make_synthetic_span(fc, span_ty)
+                }
+            } else {
+                make_synthetic_span(fc, span_ty)
+            }
+            let ready? = term else { return failed(); }
+            return .ready(ComptimeVal.from_term_id(ready));
+        }
+        if selector == luna_comptime.SEL_RECORD_FIELD_SPANS.as(u32) {
+            let count = if fc.pool.tag_of(t) == RawTermTag.record {
+                fc.pool.extra_word(t, 0usize).unwrap_or(0u32).as(usize)
+            } else {
+                0usize
+            }
+            var out = Vec<ComptimeVal>.with_capacity(count);
+            for _ in 0usize..count {
+                let s? = make_synthetic_span(fc, span_ty) else { return failed(); }
+                out.push(ComptimeVal.from_term_id(s));
+            }
+            return .items(out);
+        }
+        let owner? = d else { return failed(); }
+        let scope? = input else { return failed(); }
+        let file? = scope.for_decl(owner) else { return failed(); }
+        let is_enum = selector == luna_comptime.SEL_ENUM_VARIANT_SPANS.as(u32)
+            or selector == luna_comptime.SEL_ENUM_VARIANT_FIELD_SPANS.as(u32);
+        let nodes? = member_nodes(scope, owner, is_enum) else { return failed(); }
+        if selector == luna_comptime.SEL_ENUM_VARIANT_FIELD_SPANS.as(u32) {
+            var groups = Vec<Vec<ComptimeVal>>.with_capacity(nodes.len());
+            for i in 0usize..nodes.len() {
+                let leaf = nodes.get(i).unwrap();
+                let lrow = file.hir.node(leaf).unwrap();
+                var row = Vec<ComptimeVal>.new();
+                if lrow.flags != 5u16 {
+                    for j in 0usize..lrow.children.len_usize() {
+                        let c = file.hir.child(leaf, j).unwrap();
+                        let s? = make_source_span(fc, span_ty, file.span(c)) else { return failed(); }
+                        row.push(ComptimeVal.from_term_id(s));
+                    }
+                }
+                groups.push(row);
+            }
+            return .groups(groups);
+        }
+        var out = Vec<ComptimeVal>.with_capacity(nodes.len());
+        for i in 0usize..nodes.len() {
+            let s? = make_source_span(fc, span_ty, file.span(nodes.get(i).unwrap())) else { return failed(); }
+            out.push(ComptimeVal.from_term_id(s));
+        }
+        return .items(out);
     }
     selector match {
         4u32 => {

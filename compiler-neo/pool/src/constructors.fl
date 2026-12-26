@@ -281,6 +281,130 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
         deliver_domain_alloc<alloc>(PoolErr, self.try_intern_checked(tag, data, words, .local = local))
     }
 
+    fn push_error_item(
+        *self,
+        item: TermId,
+        words: *Vec<u32, .A = A, .allocator = alloc>,
+        depth: u32,
+    ) -> !AllocErr void {
+        if depth < 16u32 {
+            let tag = self.tag_of(item);
+            if tag == RawTermTag.val_list_concat {
+                for i in 2usize..self.extra_slice(item).len_usize() {
+                    let sub = TermId.from_raw(self.extra_word(item, i).unwrap()).unwrap();
+                    self.push_error_item(sub, words, depth + 1u32)!;
+                }
+                return;
+            }
+            if tag == RawTermTag.val_nominal and self.extra_word(item, 1usize) == u32.MAX {
+                for i in 3usize..self.extra_slice(item).len_usize() {
+                    let sub = TermId.from_raw(self.extra_word(item, i).unwrap()).unwrap();
+                    self.push_error_item(sub, words, depth + 1u32)!;
+                }
+                return;
+            }
+        }
+        words.try_push(item.raw_u32())
+    }
+
+    fn flatten_list_part(
+        *self,
+        list_ty: TermId,
+        flatten_untyped: bool,
+        item: TermId,
+        out: *Vec<TermId, .A = A, .allocator = alloc>,
+        depth: u32,
+    ) -> !AllocErr void {
+        if depth < 16u32 {
+            let tag = self.tag_of(item);
+            if tag == RawTermTag.val_list_concat {
+                let p_ty = TermId.from_raw(self.extra_word(item, 0usize).unwrap()).unwrap();
+                if p_ty == list_ty or (flatten_untyped and p_ty == TermId.ty_any) {
+                    for i in 2usize..self.extra_slice(item).len_usize() {
+                        let sub = TermId.from_raw(self.extra_word(item, i).unwrap()).unwrap();
+                        self.flatten_list_part(list_ty, flatten_untyped, sub, out, depth + 1u32)!;
+                    }
+                    return;
+                }
+            }
+            if tag == RawTermTag.val_nominal and self.extra_word(item, 1usize) == u32.MAX {
+                let p_ty = TermId.from_raw(self.extra_word(item, 0usize).unwrap()).unwrap();
+                if p_ty == list_ty or (flatten_untyped and p_ty == TermId.ty_any) {
+                    for i in 3usize..self.extra_slice(item).len_usize() {
+                        let sub = TermId.from_raw(self.extra_word(item, i).unwrap()).unwrap();
+                        out.try_push(sub)!;
+                    }
+                    return;
+                }
+            }
+        }
+        out.try_push(item)
+    }
+
+    pub fn try_list_concat(
+        *self,
+        list_ty: TermId,
+        parts: Slice<TermId>,
+        .local: ?*PoolLocal = null,
+    ) -> !AllocErr TermId
+    where
+        outcomes self.intern_local_outcomes(alloc, local) and read(parts),
+    {
+        var is_type_list = false;
+        var flatten_untyped = false;
+        if
+            list_ty != TermId.ty_any
+                and self.tag_of(list_ty) == RawTermTag.normal_form_type
+                and self.extra_word(list_ty, 1usize) == 1u32
+        {
+            let elem = TermId.from_raw(self.extra_word(list_ty, 2usize).unwrap()).unwrap();
+            is_type_list = elem == TermId.ty_type;
+            flatten_untyped = self.tag_of(elem) == RawTermTag.primitive and elem != TermId.ty_object;
+        }
+        var flat = Vec<TermId, .A = A, .allocator = alloc>.try_with_capacity(parts.len())!;
+        for i in 0usize..parts.len() {
+            self.flatten_list_part(list_ty, flatten_untyped, parts[i].*, flat.ref, 0u32)!;
+        }
+        if is_type_list {
+            var all_types = true;
+            for i in 0usize..flat.len() {
+                if self.sort(flat.get(i).unwrap()) != .ty {
+                    all_types = false;
+                    break;
+                }
+            }
+            if all_types {
+                var words = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(3usize + flat.len())!;
+                words.try_push(list_ty.raw_u32())!;
+                words.try_push(u32.MAX)!;
+                words.try_push(flat.len().as(u32))!;
+                for i in 0usize..flat.len() {
+                    words.try_push(flat.get(i).unwrap().raw_u32())!;
+                }
+                return self.try_intern(RawTermTag.val_nominal, 0u32, words.as_slice(), .local = local);
+            }
+        }
+        var words = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(2usize + flat.len())!;
+        words.try_push(list_ty.raw_u32())!;
+        words.try_push(flat.len().as(u32))!;
+        for i in 0usize..flat.len() {
+            words.try_push(flat.get(i).unwrap().raw_u32())!;
+        }
+        self.try_intern(RawTermTag.val_list_concat, 0u32, words.as_slice(), .local = local)
+    }
+
+    pub fn list_concat(
+        *self,
+        list_ty: TermId,
+        parts: Slice<TermId>,
+        .local: ?*PoolLocal = null,
+    ) -> !DecideAllocErr(alloc) TermId
+    where
+        outcomes self.intern_local_outcomes(alloc, local) and read(parts),
+    {
+        deliver_alloc<alloc>(self.try_list_concat(list_ty, parts, .local = local))
+    }
+
     pub fn try_error_result(
         *self,
         result: TermId,
@@ -306,7 +430,7 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
         words.set(0usize, core.raw_u32());
 
         for i in 0usize..errors.len() {
-            words.try_push(errors[i].*.raw_u32())!;
+            self.push_error_item(errors[i].*, words.ref, 0u32)!;
         }
 
         -- Small sorted set, deterministic structural hashes across worker lanes.
@@ -341,6 +465,7 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
         }
 
         words.truncate(end);
+        return core while end == 2usize;
         words.set(1usize, (end - 2usize).as(u32));
         self.try_intern(RawTermTag.error_qualified, 0u32, words.as_slice(), .local = local)
     }

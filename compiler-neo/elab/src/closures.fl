@@ -262,7 +262,14 @@ impl:closures Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
             for j in 0usize..context.len() {
                 let cap_ty = context.get(j).unwrap();
                 let droppable = luna_resolution
-                    .classify_resource_traits(self.pt.*, cap_ty, u.overlay, u.inf, u.ptc) match {
+                    .classify_resource_traits(
+                        self.pt.*,
+                        cap_ty,
+                        u.overlay,
+                        u.inf,
+                        u.ptc,
+                        .include_sync_markers = false,
+                    ) match {
                     traits! => traits.needs_drop,
                     error _ => true,
                 }

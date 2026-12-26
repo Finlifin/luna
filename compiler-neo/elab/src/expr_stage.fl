@@ -32,7 +32,7 @@ use luna_comptime.{
     eval_generator,
 }
 use luna_fcu.{Fcu, PerThread}
-use luna_hir.HirNode;
+use luna_hir.{HirNode, HirNodeId}
 use luna_pool.{RawTermTag, TermId, TypeRef}
 use std.prelude.*;
 use unit_elab.{ElabErr, UnitElab}
@@ -252,6 +252,126 @@ fn body_metadata_query(fc: *Fcu, decl: DeclId) -> ?Tuple<RawOp, u8> {
     (op, selector)
 }
 
+-- A pure 1-parameter `Type -> ...` helper whose `self` parameter is only
+-- consumed by declaration-level packing / attribute queries (`struct_is_byte_packed`,
+-- `struct_is_bit_packed`, `self'attribute`, or transitive helpers) depends
+-- solely on the nominal declaration and its type-independent attributes.
+fn scan_nominal_attr_query(fc: *Fcu, decl: DeclId) -> ?Vec<DeclId> {
+    let loaded = fc.body_or_load(decl)! {
+        _ => return null,
+    }
+    let guard = loaded?;
+    let body = guard.view();
+    let locals = body.locals_slice();
+    return null while locals.is_empty()
+        or not locals[0usize].is_param.*
+        or locals[0usize].ty.* != ty(TermId.ty_type);
+    var subs = Vec<DeclId>.new();
+    var used_param = false;
+    var ok = true;
+    for i in 0usize..body.expr_count() {
+        let eid = ExprId.new(i.as(u32)).unwrap();
+        let view = BodyExprView<.body = body> { id: eid }
+        if view is .local_read(slot) do {
+            continue while slot.index() != 0usize;
+            used_param = true;
+            var safe_use = false;
+            var tracked = Vec<ExprId>.new();
+            var tracked_locals = Vec<LocalIdx>.new();
+            tracked.push(eid);
+            for j in i + 1usize..body.expr_count() {
+                let cid = ExprId.new(j.as(u32)).unwrap();
+                let consumer = BodyExprView<.body = body> { id: cid }
+                consumer match {
+                    .memory(.unary { op: .address_of, value }) if tracked.as_slice().contains(value.ref) => {
+                        tracked.push(cid);
+                    },
+                    .local_write(.bind { local: alias_slot, value })
+                        if tracked.as_slice().contains(value.ref) => {
+                        tracked_locals.push(alias_slot);
+                    },
+                    .local_read(alias_slot) if tracked_locals.as_slice().contains(alias_slot.ref) => {
+                        tracked.push(cid);
+                    },
+                    .reflection(.query { op: .reflect_unary, selector, operand })
+                        if tracked.as_slice().contains(operand.ref) => {
+                        if
+                            selector == luna_comptime.SEL_STRUCT_IS_BIT_PACKED
+                                or selector == luna_comptime.SEL_STRUCT_IS_BYTE_PACKED
+                                or selector == RawOp.TYPE_ATTRIBUTES.as(u8)
+                        {
+                            safe_use = true;
+                        } else {
+                            ok = false;
+                        }
+                    },
+                    .call(.simple { callee, arguments }) => {
+                        for a in 0usize..arguments.len_usize() {
+                            let arg_raw = body.extra_slice()[arguments.start_usize() + a].*;
+                            let arg_id? = ExprId.new(arg_raw) else { continue; }
+                            continue while not tracked.as_slice().contains(arg_id.ref);
+                            if arguments.len() == 1u32 {
+                                let target = BodyExprView<.body = body> { id: callee }
+                                if target is .constant(.function(sub)) do {
+                                    if not subs.contains(sub) {
+                                        subs.push(sub);
+                                    }
+                                    safe_use = true;
+                                    continue;
+                                }
+                            }
+                            ok = false;
+                        }
+                    },
+                    .call(.general { callee, arguments, ... }) => {
+                        let argc = arguments.len_usize() / 2usize;
+                        for a in 0usize..argc {
+                            let arg_raw = body.extra_slice()[arguments.start_usize() + 2usize * a + 1usize].*;
+                            let arg_id? = ExprId.new(arg_raw) else { continue; }
+                            continue while not tracked.as_slice().contains(arg_id.ref);
+                            if argc == 1usize {
+                                let target = BodyExprView<.body = body> { id: callee }
+                                if target is .constant(.function(sub)) do {
+                                    if not subs.contains(sub) {
+                                        subs.push(sub);
+                                    }
+                                    safe_use = true;
+                                    continue;
+                                }
+                            }
+                            ok = false;
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            return null while not safe_use or not ok;
+        }
+    }
+    return null while not used_param or not ok;
+    subs
+}
+
+fn body_nominal_attr_query(fc: *Fcu, decl: DeclId, depth: u32) -> bool {
+    return false while depth >= 6u32 or not sigs.is_pure_comptime_decl(fc, decl);
+    let subs? = scan_nominal_attr_query(fc, decl) else { return false; }
+    for i in 0usize..subs.len() {
+        return false while not body_nominal_attr_query(fc, subs.get(i).unwrap(), depth + 1u32);
+    }
+    true
+}
+
+fn fixed_nominal_attrs(fc: *Fcu, input: UnitInput, subject: TermId) -> bool {
+    let owner? = infra_reflect.head(fc, subject) else { return false; }
+    let file? = input.for_decl(owner) else { return false; }
+    let record? = file.owner(owner) else { return false; }
+    let attrs_ok = record.attrs.is_empty()
+        or infra_attrs.independent_prefixes(fc, file, owner, record.attrs);
+    let configs_ok = record.configs.is_empty()
+        or infra_attrs.independent_prefixes(fc, file, owner, record.configs);
+    attrs_ok and configs_ok
+}
+
 impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
     fn record_events(*self, events: *Vec<host.Event>) -> !ElabErr void {
         let u = self.unit.*;
@@ -307,8 +427,39 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let body = self.unit.*.body.body;
         let view = BodyExprView<.body = body> { id: id }
         var wrapper: ?ExprId = null;
+        var temp_subject: ?TypeRef = null;
         let (operation, sel, argument) = view match {
             .reflection(.query { op, selector, operand }) => (op, selector, operand),
+            .control_flow(.block { statements, result: inner?, ... }) if statements.len() == 1u32 => {
+                let stmt_id = ExprId.new(body.extra_slice()[statements.start_usize()].*)?;
+                let stmt = BodyExprView<.body = body> { id: stmt_id }
+                let .local_write(.bind { local: bound_slot, value: bound_val }) = stmt else { return null; }
+                let bound_view = BodyExprView<.body = body> { id: bound_val }
+                let .constant(.type_value(t)) = bound_view else { return null; }
+                let inner_view = BodyExprView<.body = body> { id: inner }
+                let (callee, arg_id) = inner_view match {
+                    .call(.simple { callee, arguments }) if arguments.len() == 1u32 =>
+                        (callee, ExprId.new(body.extra_slice()[arguments.start_usize()].*)?),
+                    .call(.general { callee, arguments, ... }) if arguments.len() == 2u32 =>
+                        (callee, ExprId.new(body.extra_slice()[arguments.start_usize() + 1usize].*)?),
+                    _ => return null,
+                }
+                let target = BodyExprView<.body = body> { id: callee }
+                let .constant(.function(d)) = target else { return null; }
+                let av = BodyExprView<.body = body> { id: arg_id }
+                let matches_slot = av match {
+                    .local_read(slot) => slot == bound_slot,
+                    .memory(.unary { op: .address_of, value }) => {
+                        let iv = BodyExprView<.body = body> { id: value }
+                        if iv is .local_read(slot) do { slot == bound_slot } else { false }
+                    },
+                    _ => false,
+                }
+                return null while not matches_slot or not sigs.is_pure_comptime_decl(fc, d);
+                return null while not body_nominal_attr_query(fc, d, 0u32);
+                temp_subject = t;
+                (RawOp.reflect_unary, RawOp.TYPE_ATTRIBUTES.as(u8), bound_val)
+            },
             .call(.simple { callee, arguments }) => {
                 return null while arguments.len() == 0u32 or arguments.len() > 2u32;
                 let target = BodyExprView<.body = body> { id: callee }
@@ -323,15 +474,61 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     return id;
                 }
                 return null while not sigs.is_pure_comptime_decl(fc, d);
-                let (op, selector) = body_metadata_query(fc, d)?;
+                if body_metadata_query(fc, d) is (op, selector)? do {
+                    wrapper = callee;
+                    (op, selector, arg)
+                } else {
+                    return null while not body_nominal_attr_query(fc, d, 0u32);
+                    wrapper = callee;
+                    (RawOp.reflect_unary, RawOp.TYPE_ATTRIBUTES.as(u8), arg)
+                }
+            },
+            .call(.general { callee, arguments, ... }) if arguments.len() == 2u32 => {
+                let target = BodyExprView<.body = body> { id: callee }
+                let .constant(.function(d)) = target else { return null; }
+                let arg = ExprId.new(body.extra_slice()[arguments.start_usize() + 1usize].*)?;
+                return null while not sigs.is_pure_comptime_decl(fc, d);
+                return null while not body_nominal_attr_query(fc, d, 0u32);
                 wrapper = callee;
-                (op, selector, arg)
+                (RawOp.reflect_unary, RawOp.TYPE_ATTRIBUTES.as(u8), arg)
             },
             _ => return null,
         }
-        let arg = BodyExprView<.body = body> { id: argument }
-        let .constant(.type_value(t)) = arg else { return null; }
-        return null while argument.index() < mark.expr_len;
+        var from_type_local = false;
+        let t = if temp_subject is ts? do {
+            ts
+        } else {
+            let arg = BodyExprView<.body = body> { id: argument }
+            arg match {
+                .constant(.type_value(tv)) => tv,
+                .local_read(slot) => {
+                    let (_, rhs) = local_binding(body, slot, id.index())?;
+                    let rhs_view = BodyExprView<.body = body> { id: rhs }
+                    let .constant(.type_value(tv)) = rhs_view else { return null; }
+                    from_type_local = true;
+                    tv
+                },
+                .memory(.unary { op: .address_of, value }) => {
+                    let inner = BodyExprView<.body = body> { id: value }
+                    inner match {
+                        .constant(.type_value(tv)) => {
+                            from_type_local = true;
+                            tv
+                        },
+                        .local_read(slot) => {
+                            let (_, rhs) = local_binding(body, slot, id.index())?;
+                            let rhs_view = BodyExprView<.body = body> { id: rhs }
+                            let .constant(.type_value(tv)) = rhs_view else { return null; }
+                            from_type_local = true;
+                            tv
+                        },
+                        _ => return null,
+                    }
+                },
+                _ => return null,
+            }
+        }
+        return null while not from_type_local and argument.index() < mark.expr_len;
         let tag = fc.pool.tag_of(t.core);
         let fixed = operation match {
             .reflect_unary => when {
@@ -341,13 +538,17 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     tag == .nominal and infra_reflect.fixed_member_attributes(
                         fc, self.input.*, t.core, sel == RawOp.ENUM_VARIANT_ATTRIBUTES,
                     ),
+                sel == luna_comptime.SEL_STRUCT_IS_BIT_PACKED
+                    or sel == luna_comptime.SEL_STRUCT_IS_BYTE_PACKED => tag == .nominal,
+                sel == RawOp.TYPE_ATTRIBUTES.as(u8) =>
+                    tag == .nominal and fixed_nominal_attrs(fc, self.input.*, t.core),
                 else => false,
             },
             .enum_structure => sel <= 3u8 and tag == .nominal,
             _ => false,
         }
         return null while not fixed;
-        return id while not t.has_runtime_env();
+        return id while not t.has_runtime_env() and not from_type_local;
         let result = self.value_type(id);
         let core = self.emit(n, RawOp.type_value, t.core.raw_u32().as(u64), ty(TermId.ty_type));
         if wrapper is callee? do {
@@ -402,8 +603,8 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 .normalized = self.unit.*.normalized_instance.*,
             )
         {
-            return self.emit(n, RawOp.residual_comptime, root.raw_u32().as(u64), t) while open_receiver;
             let fixed? = self.fixed_projection(n, root, mark) else {
+                return self.emit(n, RawOp.residual_comptime, root.raw_u32().as(u64), t) while open_receiver;
                 self.unit.*.body.rollback(before);
                 if self.fixed_layout_value(root, mark) is measured? do {
                     self.unit.*.body.rollback(mark);
@@ -598,22 +799,18 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             let src = self.private_source(proof.ref)!;
             return copy_pattern_into(self, self.unit.*.body, n.span, proof.ref, ports.as_slice(), src, null);
         }
-        if fc.mounted_image_count() > 0usize {
-            let owned? = sigs.load_owned_body(fc, proof.owner) else {
-                return error ElabErr.InvalidDeclaration;
-            }
-            return copy_pattern_into(
-                self,
-                self.unit.*.body,
-                n.span,
-                proof.ref,
-                ports.as_slice(),
-                owned.ref,
-                null,
-            );
+        let owned? = sigs.load_owned_body(fc, proof.owner) else {
+            return error ElabErr.InvalidDeclaration;
         }
-        let frozen? = fc.decls.body(proof.owner) else { return error ElabErr.InvalidDeclaration; }
-        copy_pattern_into(self, self.unit.*.body, n.span, proof.ref, ports.as_slice(), frozen.view(), null)
+        copy_pattern_into(
+            self,
+            self.unit.*.body,
+            n.span,
+            proof.ref,
+            ports.as_slice(),
+            owned.ref,
+            null,
+        )
     }
 
     fn declare_pattern_ports(
@@ -864,7 +1061,7 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     u.body.body,
                     u.body.body,
                 )!
-            } else if fc.mounted_image_count() > 0usize {
+            } else {
                 let owned? = sigs.load_owned_body(fc, proof.owner.*) else {
                     return error ElabErr.InvalidDeclaration;
                 }
@@ -875,17 +1072,6 @@ impl:staged Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     proof,
                     ports.as_slice(),
                     owned.ref,
-                    u.body.body,
-                )!
-            } else {
-                let frozen? = fc.decls.body(proof.owner.*) else { return error ElabErr.InvalidDeclaration; }
-                copy_pattern_into(
-                    self,
-                    buffer.ref,
-                    n.span,
-                    proof,
-                    ports.as_slice(),
-                    frozen.view(),
                     u.body.body,
                 )!
             }
@@ -1000,12 +1186,8 @@ fn expand_fragment(
             return copy_fragment(caller, dest, span, w, ports, body, .record = record, .lexical = true);
         }
     }
-    if fc.mounted_image_count() > 0usize {
-        let owned? = sigs.load_owned_body(fc, w.owner.*) else { return error ElabErr.InvalidDeclaration; }
-        return copy_fragment(caller, dest, span, w, ports, owned.ref, .active = active, .record = record);
-    }
-    let frozen? = fc.decls.body(w.owner.*) else { return error ElabErr.InvalidDeclaration; }
-    copy_fragment(caller, dest, span, w, ports, frozen.view(), .active = active, .record = record)
+    let owned? = sigs.load_owned_body(fc, w.owner.*) else { return error ElabErr.InvalidDeclaration; }
+    copy_fragment(caller, dest, span, w, ports, owned.ref, .active = active, .record = record)
 }
 
 -- Child ports use the source fragment's local numbering. Only the
@@ -1303,6 +1485,134 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         )
     }
 
+    fn bind_positional_actuals(
+        *self,
+        target: ExprId,
+        arg_ids: Slice<ExprId>,
+        arg_indices: ?Slice<usize>,
+    ) -> !ElabErr ExprId {
+        let body = self.dest.*.body;
+        let view = BodyExprView<.body = body> { id: target }
+        var decl_opt: ?DeclId = null;
+        var existing = Vec<TypeRef>.new();
+        var env = luna_pool.RuntimeEnvId.empty;
+        view match {
+            .call(.function { decl, arguments }) => {
+                decl_opt = decl;
+                existing = expr_methods.type_arguments(body, arguments.types)!;
+                env = arguments.runtime;
+            },
+            .constant(.function(decl)) => {
+                decl_opt = decl;
+            },
+            _ => return target,
+        }
+        let decl = decl_opt.unwrap();
+        let file? = self.caller.*.input.*.for_decl(decl) else { return target; }
+        let owner? = file.owner(decl) else { return target; }
+        return target while owner.modifiers.is_comptime or owner.modifiers.is_quote;
+        let hir = file.hir;
+        let node = hir.node(owner.node).unwrap();
+        var params = Vec<HirNodeId>.new();
+        var expected_ordinary = 0usize;
+        for i in 0usize..node.children.len_usize() {
+            let cid = hir.child(owner.node, i).unwrap();
+            let c = hir.node(cid).unwrap();
+            if c.element matches .clause(.parameter) {
+                params.push(cid);
+            } else if (c.element matches .clause(.clause_parameter)) and not infra_binders.has(c.flags, 1u16) {
+                expected_ordinary += 1usize;
+            }
+        }
+        if owner.lexical_parent is parent? do {
+            if file.owner(parent) is outer? do {
+                if outer.item_tag matches .impl_def or .impl_trait_def or .trait_def {
+                    let pnode = hir.node(outer.node).unwrap();
+                    for i in 0usize..pnode.children.len_usize() {
+                        let c = hir.node(hir.child(outer.node, i).unwrap()).unwrap();
+                        if
+                            (c.element matches .clause(.clause_parameter))
+                                and not infra_binders.has(c.flags, 1u16)
+                        {
+                            expected_ordinary += 1usize;
+                        }
+                    }
+                }
+            }
+        }
+        return target while existing.len() != expected_ordinary;
+        var positional = Vec<TypeRef>.new();
+        for i in 0usize..params.len() {
+            let param = hir.node(params.get(i).unwrap()).unwrap();
+            continue while not infra_binders.has(param.flags, 2u16);
+            var matched: ?ExprId = null;
+            if arg_indices is idxs? do {
+                for j in 0usize..idxs.len() {
+                    continue while idxs[j].* != i;
+                    matched = arg_ids[j].*;
+                    break;
+                }
+            } else if i < arg_ids.len() {
+                matched = arg_ids[i].*;
+            }
+            let arg_expr? = matched else { return target; }
+            let arg_view = BodyExprView<.body = body> { id: arg_expr }
+            arg_view match {
+                .constant(.comptime_value(v)) or .constant(.type_value(v)) => {
+                    return target while v.has_runtime_env()
+                        or fc.pool.sort(v.core) == .runtime_val;
+                    positional.push(v);
+                },
+                _ => return target,
+            }
+        }
+        return target while positional.is_empty();
+        let saved_sig = fc.signature(decl)! {
+            _ => return error ElabErr.InvalidDeclaration,
+        }
+        let sig_core = if saved_sig is value? do { sigs.function_core(fc, value.term()) } else { null }
+        for i in 0usize..params.len() {
+            let flags = hir.node(params.get(i).unwrap()).unwrap().flags;
+            var need = infra_binders.has(flags, 256u16);
+            if not need and not infra_binders.has(flags, 2u16) {
+                if sig_core is core? do {
+                    if fc.pool.extra_word(core, i + 2usize) is raw? do {
+                        if TermId.from_raw(raw) is formal_ty? do {
+                            need = sigs.needs_carrier_actual(fc.pool, flags, formal_ty);
+                        }
+                    }
+                }
+            }
+            continue while not need;
+            var matched: ?ExprId = null;
+            if arg_indices is idxs? do {
+                for j in 0usize..idxs.len() {
+                    continue while idxs[j].* != i;
+                    matched = arg_ids[j].*;
+                    break;
+                }
+            } else if i < arg_ids.len() {
+                matched = arg_ids[i].*;
+            }
+            if matched is arg_expr? do {
+                if body.ty_of(arg_expr) is aty? do {
+                    positional.push(aty);
+                }
+            }
+        }
+        var words = Vec<BodyOperand>.new();
+        words.push(.word((existing.len() + positional.len()).as(u32)));
+        words.push(.env(env));
+        for i in 0usize..existing.len() {
+            words.push(.ty(existing.get(i).unwrap()));
+        }
+        for i in 0usize..positional.len() {
+            words.push(.ty(positional.get(i).unwrap()));
+        }
+        let target_ty = body.ty_of(target).ok_or(ElabErr.InvalidType)!;
+        self.packet(RawOp.function_instance, .decl(decl), words.as_slice(), target_ty)
+    }
+
     fn emit(*self, id: ExprId, op: RawOp, t: TypeRef) -> !ElabErr ExprId {
         let src = self.source.*;
         let view = BodyExprView<.body = src> { id: id }
@@ -1535,20 +1845,40 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             },
             .call_witness(call) => return self.witness_call(call, t),
             .call(.simple { callee, arguments }) => {
-                let target = self.copy_node(callee.raw_u32())!;
+                let raw_target = self.copy_node(callee.raw_u32())!;
+                var arg_ids = Vec<ExprId>.new();
+                for i in arguments.start_usize()..arguments.end_usize() {
+                    arg_ids.push(self.copy_node(self.extra(i)!)!);
+                }
+                let target = self.bind_positional_actuals(raw_target, arg_ids.as_slice(), null)!;
                 var words = Vec<BodyOperand>.new();
                 words.push(.word(arguments.len()));
-                self.append_children(arguments, words.ref)!;
+                for i in 0usize..arg_ids.len() {
+                    words.push(.expr(arg_ids.get(i).unwrap()));
+                }
 
                 return self.packet(op, .expr(target), words.as_slice(), t);
             },
             .call(.general { callee, arguments, environments, bindings }) => {
-                let target = self.copy_node(callee.raw_u32())!;
+                let raw_target = self.copy_node(callee.raw_u32())!;
+                var arg_ids = Vec<ExprId>.new();
+                var arg_indices = Vec<usize>.new();
+                var pos = arguments.start_usize();
+                while pos + 1usize < arguments.end_usize() {
+                    arg_indices.push(self.extra(pos)!.as(usize));
+                    arg_ids.push(self.copy_node(self.extra(pos + 1usize)!)!);
+                    pos += 2usize;
+                }
+                let target =
+                    self.bind_positional_actuals(raw_target, arg_ids.as_slice(), arg_indices.as_slice())!;
                 var words = Vec<BodyOperand>.new();
                 words.push(.word(arguments.len() / 2u32));
                 words.push(.word(environments.len()));
                 words.push(.word(bindings.len()));
-                self.append_indexed(arguments, words.ref)!;
+                for i in 0usize..arg_ids.len() {
+                    words.push(.word(arg_indices.get(i).unwrap().as(u32)));
+                    words.push(.expr(arg_ids.get(i).unwrap()));
+                }
                 self.append_children(environments, words.ref)!;
                 for i in bindings.start_usize()..bindings.end_usize() {
                     words.push(.word(self.extra(i)!));
@@ -1569,6 +1899,13 @@ impl Remap<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                 let expected: ?TypeRef = if t == ty(TermId.ty_any) { null } else { t }
                 return reflection_products
                     .append(self.caller.*, self.dest.*, self.span.*, prefix, value, expected);
+            },
+            .reflection(.binary { op: .list_concat, left, right }) => {
+                let lhs = self.copy_node(left.raw_u32())!;
+                let rhs = self.copy_node(right.raw_u32())!;
+                let expected: ?TypeRef = if t == ty(TermId.ty_any) { null } else { t }
+                return reflection_products
+                    .concat(self.caller.*, self.dest.*, self.span.*, lhs, rhs, expected);
             },
             .reflection(.unary { op: .construct_struct, value }) => {
                 let fields = self.copy_node(value.raw_u32())!;

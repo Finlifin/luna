@@ -89,6 +89,7 @@ struct Expressions where quote fc: *Fcu, OwnerPhase: Type {
     scope_start: usize = 0usize,
     holes: ?u8 = null,
     staging: bool = false,
+    allow_open_defer: bool = false,
     open_selector: bool = false,
     const_initializer: bool = false,
     checking_inline: bool = false,
@@ -182,7 +183,7 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let args = self.field_arguments()!;
         if not args.is_empty() {
             binder.alias_args = args.as_slice();
-        } else if self.input.default_owner.*.is_none() {
+        } else if self.input.default_owner.*.is_none() or unit.owner.* == self.source_owner() {
             binder.alias_args = sigs.unit_alias_args(unit);
         }
         binder.resolve(id)
@@ -997,7 +998,7 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                     spec_views.referent(self, n, value)!
                 } else if
                     self.checking_contract.*
-                        and not self.in_predicate.*
+                        and not (self.in_predicate.* and self.value_type(value).core == TermId.ty_bool)
                         and spec_views.scalar_observation(fc.pool, self.value_type(value).core)
                 {
                     spec_views.observation(self, value)!
@@ -1023,6 +1024,13 @@ impl Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             },
             .inline_control => self.inline_control(n, want)!,
             .attributed => self.check(self.child(n, n.children.len_usize().saturating_sub(1usize))!, want)!,
+            .defer_expr => {
+                let prev_defer = self.allow_open_defer.*;
+                self.allow_open_defer.* = true;
+                let res = self.check(self.child(n, 0usize)!, want);
+                self.allow_open_defer.* = prev_defer;
+                res!
+            },
             .nf_call => self.type_application(id, n)!,
             .itself_expr => self.itself_value.*.ok_or(ElabErr.InvalidExpression)!,
             .ty_self => self.named_type_value(id, n, self.type_at(id)!)!,

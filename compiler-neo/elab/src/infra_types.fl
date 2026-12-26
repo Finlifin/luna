@@ -658,6 +658,7 @@ impl:types Binder {
                 self.address(base)
             },
 
+            .self_value => self.formal_self(),
             .resolved_local => self.local_term(node.name.ok_or(ElabErr.InvalidType)!),
             .path
             or .resolved_def
@@ -851,6 +852,25 @@ impl:types Binder {
                         literals.joined_key(fc, input, node)!.raw_u32(),
                         .local = self.pool_local.*,
                     ),
+            .list_expr => {
+                var elems = Vec<TermId>.new();
+                for i in 0usize..node.children.len_usize() {
+                    elems.push(self.resolve(self.child(id, i)!)!);
+                }
+                pool.list_concat(TermId.ty_any, elems.as_slice(), .local = self.pool_local.*)
+            },
+            .binary if fc.strings.get(node.token.unwrap_or(SymId.empty)) == "++" => {
+                let lhs_id = self.child(id, 0usize)!;
+                let rhs_id = self.child(id, 1usize)!;
+                let lv = self.resolve(lhs_id)!;
+                let rv = self.resolve(rhs_id)!;
+                let list_ty = self.list_domain_of(lhs_id, lv)! match {
+                    d? => d,
+                    null => self.list_domain_of(rhs_id, rv)!.unwrap_or(self.default_type_list_domain()),
+                }
+                let pair = [lv, rv];
+                pool.list_concat(list_ty, pair.as_slice(), .local = self.pool_local.*)
+            },
             .unary if fc.strings.get(node.token.unwrap_or(SymId.empty)) == "-" => {
                 let child = input.hir.node(self.child(id, 0usize)!).unwrap();
                 let .expr(arg) = child.element else { return error ElabErr.InvalidType; }
@@ -938,6 +958,90 @@ impl:types Binder {
         var outer = self.nested(parent)!;
         outer.frames = self.outer_frames();
         outer.lexical_associate(name)
+    }
+
+    fn default_type_list_domain(*self) -> TermId {
+        let fc = self.fc.*;
+        if ingest.builtin_binding(fc, self.input.*, "List") is list_decl? do {
+            let nf = [list_decl.raw_u32(), 1u32, TermId.ty_type.raw_u32()];
+            return fc.pool.intern(RawTermTag.normal_form_type, 0u32, nf.as_slice(), .local = self.pool_local.*);
+        }
+        TermId.ty_any
+    }
+
+    fn is_list_domain(*self, domain: TermId) -> bool {
+        let fc = self.fc.*;
+        let pool = fc.pool;
+        return false while pool.tag_of(domain) != RawTermTag.normal_form_type
+            or pool.extra_word(domain, 1usize) != 1u32;
+        if ingest.builtin_binding(fc, self.input.*, "List") is list_decl? do {
+            return pool.extra_word(domain, 0usize) == list_decl.raw_u32();
+        }
+        true
+    }
+
+    fn list_domain_of(*self, id: HirNodeId, term: TermId) -> !ElabErr ?TermId {
+        let pool = self.fc.*.pool;
+        let tag = pool.tag_of(term);
+        if tag == RawTermTag.val_list_concat or (tag == RawTermTag.val_nominal and pool.extra_word(term, 1usize) == u32.MAX) {
+            let ty = TermId.from_raw(pool.extra_word(term, 0usize).unwrap()).unwrap();
+            return ty while ty != TermId.ty_any;
+        }
+        if self.value_domain(id, term)! is dom? do {
+            return dom while self.is_list_domain(dom);
+        }
+        null
+    }
+
+    fn value_domain(*self, id: HirNodeId, term: TermId) -> !ElabErr ?TermId {
+        let fc = self.fc.*;
+        let pool = fc.pool;
+        let tag = pool.tag_of(term);
+        if tag == RawTermTag.val_list_concat or tag == RawTermTag.val_nominal {
+            let ty = TermId.from_raw(pool.extra_word(term, 0usize).unwrap()).unwrap();
+            return ty while ty != TermId.ty_any;
+        }
+        if tag == RawTermTag.comptime_call {
+            let ty = TermId.from_raw(pool.extra_word(term, 1usize).unwrap()).unwrap();
+            return ty while ty != TermId.ty_any;
+        }
+        let hir = self.input.hir.*;
+        let node = hir.node(id).unwrap();
+        let .expr(e) = node.element else { return null; }
+        let etag = hir.expr_tag(e).unwrap();
+        if etag == .self_value {
+            return self.receiver()!;
+        }
+        if etag == .resolved_local {
+            let unit? = self.evidence.* else { return null; }
+            let name? = node.name else { return null; }
+            var pos = unit.slots.len();
+            while pos > self.scope_start.* {
+                pos -= 1usize;
+                let idx = unit.slots.get(pos).unwrap();
+                let local = unit.body.body.locals_slice()[idx.index()].*;
+                return local.ty.core while local.name == name;
+            }
+            return null;
+        }
+        let name? = node.name else { return null; }
+        if etag == .resolved_param {
+            let owner = self.owner.node.*;
+            for i in 0usize..hir.node(owner).unwrap().children.len_usize() {
+                let edge = self.child(owner, i)!;
+                let param = hir.node(edge).unwrap();
+                continue while not (param.element matches .clause(.parameter)) or param.name != name;
+                return self.parameter(edge)!;
+            }
+            return null;
+        }
+        if etag == .resolved_clause_param or etag == .path {
+            let dom = self.clause_domain(name)! {
+                _ => return null,
+            }
+            return dom;
+        }
+        null
     }
 
     -- A method can read a value declared on the enclosing impl. Resolve

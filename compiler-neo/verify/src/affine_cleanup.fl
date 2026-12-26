@@ -715,7 +715,7 @@ impl Evidence {
         if self.known.get(ty) is prior? do {
             return prior;
         }
-        let report = resource_report(pt, ty, overlay, self.inf, self.ptc.*)! {
+        let report = resource_report(pt, ty, overlay, self.inf, self.ptc.*, .include_sync_markers = false)! {
             _ => return error VerifyErr.MissingWitness,
         }
         let r = Classification {
@@ -951,6 +951,39 @@ fn discarded(body: *BodyIr, graph: *Cfg, id: ExprId) -> bool {
     }
 }
 
+-- A direct call to a `NoReturn` function whose declared outcomes are
+-- `empty_effect()` (such as `builtin.control.runtime_abort()`) terminates
+-- execution immediately without unwinding or running arm-exit drops.
+fn is_empty_effect_abort(fc: *Fcu, body: *BodyIr, id: ExprId) -> bool {
+    var cur = id;
+    for _ in 0usize..8usize {
+        let view = BodyExprView<.body = body> { id: cur }
+        if view is .control_flow(.block { statements, result: inner?, ... }) do {
+            return false while not statements.is_empty();
+            cur = inner;
+            continue;
+        }
+        break;
+    }
+    let ty? = body.ty_of(cur) else { return false; }
+    return false while ty.core != luna_pool.TermId.ty_noreturn;
+    let call_res = calls.Call.read(body, cur)! {
+        _ => return false,
+    }
+    let call? = call_res else { return false; }
+    let decl? = call.callee else { return false; }
+    let words_res = fc.contract_words(decl)! {
+        _ => return false,
+    }
+    let words? = words_res else { return false; }
+    let width = places.Fact.WIDTH;
+    return false while words.is_empty() or words.len() % width != 0usize;
+    for i in 0usize..words.len() / width {
+        return false while words.get(i * width) != places.Action.empty.tag();
+    }
+    true
+}
+
 pub fn verify_affine_cleanup(
     pt: *PerThread<fc>,
     body: *BodyIr,
@@ -1092,6 +1125,7 @@ fn check_locals(
                             continue while not arm.reachable;
                             continue while is_local_select_scrut
                                 and not program.arm_consumes.get(j).map(|a| a.whole).unwrap_or(false);
+                            continue while is_empty_effect_abort(fc, body, arm.body);
                             m
                                 .plan
                                 .temporary(
@@ -1534,10 +1568,30 @@ fn projected_calls(
         continue while not graph.reachable_including_closures(id);
         let call? = calls.Call.read(body, id)! else { continue; }
         let decl? = call.callee else { continue; }
-        let contract = fc.contract_words(decl)! {
+        let own_contract = fc.contract_words(decl)! {
             _ => return error VerifyErr.CfgMalformed,
         }
-        let words? = contract else { continue; }
+        var chosen: ?Vec<u32> = null;
+        var has_chosen = false;
+        if own_contract is own_words? do {
+            let width = places.Fact.WIDTH;
+            return error VerifyErr.CfgMalformed while own_words.len() % width != 0usize;
+            for j in 0usize..own_words.len() / width {
+                if own_words.get(j * width) == places.Action.drop_outcomes.tag() {
+                    chosen = own_words;
+                    has_chosen = true;
+                    break;
+                }
+            }
+        }
+        if not has_chosen {
+            if (conformance.requirement(fc, decl)!) is req? do {
+                chosen = fc.contract_words(req)! {
+                    _ => return error VerifyErr.CfgMalformed,
+                }
+            }
+        }
+        let words? = chosen else { continue; }
         let width = places.Fact.WIDTH;
         return error VerifyErr.CfgMalformed while words.len() % width != 0usize;
         for j in 0usize..words.len() / width {

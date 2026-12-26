@@ -17,6 +17,7 @@ pub struct BitEncoding {
     pub range_lo: u128 = 0u128,
     pub range_hi: u128 = 0u128,
     pub is_range: bool = false,
+    pub var_width: u32 = 0u32,
 }
 
 derive Clone, Copy, Eq, Debug for BitEncoding;
@@ -214,9 +215,24 @@ impl BitEncoding {
 -- the last bit separately keeps a complete u128 domain representable.
 pub struct EncodingTable {
     width: u32,
+    unit_width: u32 = 0u32,
+    is_dst: bool = false,
     leaves: Vec<BitEncoding> = Vec<BitEncoding>.new(),
     fraction: u128 = 0u128,
     complete: bool = false,
+}
+
+fn dst_overlaps(a: BitEncoding, b: BitEncoding) -> bool {
+    let wa = a.var_width;
+    let wb = b.var_width;
+    let w = wa.max(wb);
+    let sa = w - wa;
+    let sb = w - wb;
+    let ma = a.mask.wrapping_shl(sa);
+    let va = a.value.wrapping_shl(sa);
+    let mb = b.mask.wrapping_shl(sb);
+    let vb = b.value.wrapping_shl(sb);
+    builtin.math.bit_and(builtin.math.bit_xor(va, vb), builtin.math.bit_and(ma, mb)) == 0u128
 }
 
 impl EncodingTable {
@@ -225,12 +241,33 @@ impl EncodingTable {
         Self { width: width }
     }
 
+    pub fn new_dst(unit_width: u32, max_width: u32) -> ?Self {
+        return null while unit_width == 0u32
+            or max_width == 0u32
+            or max_width > 128u32
+            or max_width % unit_width != 0u32;
+        Self { width: max_width, unit_width: unit_width, is_dst: true }
+    }
+
     pub fn entries(*self) -> &self Slice<BitEncoding> = self.leaves.as_slice();
 
     pub fn append(*self, leaf: BitEncoding) -> bool
     where
         outcomes modify(self) and kill(self.leaves.buffer()) and heap_effect(),
     {
+        if self.is_dst.* {
+            let vw = leaf.var_width;
+            return false while leaf.is_range
+                or vw == 0u32
+                or vw > self.width.*
+                or vw % self.unit_width.* != 0u32
+                or not leaf.valid(vw);
+            for i in 0usize..self.leaves.len() {
+                return false while dst_overlaps(leaf, self.leaves.get(i).unwrap());
+            }
+            self.leaves.push(leaf);
+            return true;
+        }
         return false while self.complete.* or not leaf.valid(self.width.*);
         for i in 0usize..self.leaves.len() {
             return false while leaf.overlaps(self.leaves.get(i).unwrap());
@@ -320,22 +357,33 @@ impl EncodingTable {
     {
         let width = self.width.*;
         let count = limbs(width);
+        let dst = self.is_dst.*;
         var has_range = false;
-        for i in 0usize..self.leaves.len() {
-            if self.leaves.get(i).unwrap().is_range {
-                has_range = true;
-                break;
+        if not dst {
+            for i in 0usize..self.leaves.len() {
+                if self.leaves.get(i).unwrap().is_range {
+                    has_range = true;
+                    break;
+                }
             }
         }
-        let stride = if has_range { 1usize + 3usize * count } else { 3usize * count }
+        let tagged = dst or has_range;
+        let stride = if tagged { 1usize + 3usize * count } else { 3usize * count }
         let size = 1usize + self.leaves.len() * stride;
         return null while size > (u32.MAX / 32u32).as(usize);
         var words = Vec<u32>.new();
         words.push(size.as(u32) * 32u32);
-        words.push(if has_range { width + 0x8000_0000u32 } else { width });
+        let header_word = when {
+            dst => width + 0x4000_0000u32,
+            has_range => width + 0x8000_0000u32,
+            else => width,
+        }
+        words.push(header_word);
         for i in 0usize..self.leaves.len() {
             let leaf = self.leaves.get(i).unwrap();
-            if has_range {
+            if dst {
+                words.push(leaf.var_width);
+            } else if has_range {
                 words.push(leaf.is_range.select(1u32, 0u32));
             }
             if leaf.is_range {
@@ -348,7 +396,7 @@ impl EncodingTable {
             put(words.ref, leaf.captures, count);
         }
         let bits = pool.intern(RawTermTag.val_bitvec, 0u32, words.as_slice());
-        EnumRepr { base: base, bits: bits, width: width, exhaustive: self.complete.* }
+        EnumRepr { base: base, bits: bits, width: width, exhaustive: if dst { false } else { self.complete.* } }
     }
 }
 
@@ -367,6 +415,14 @@ fn plane(
 }
 
 impl EnumRepr {
+    pub fn is_dst(
+        self,
+        pool: *SemanticPool<.A = A, .allocator = a>,
+    ) -> bool where A :- Allocator, quote a: lift *A {
+        let raw_w? = pool.extra_word(self.bits, 1usize) else { return false; }
+        builtin.math.bit_and(raw_w, 0x4000_0000u32) != 0u32
+    }
+
     pub fn leaf(
         self,
         pool: *SemanticPool<.A = A, .allocator = a>,
@@ -374,7 +430,8 @@ impl EnumRepr {
     ) -> ?BitEncoding where A :- Allocator, quote a: lift *A {
         let n = limbs(self.width);
         let raw_w = pool.extra_word(self.bits, 1usize)?;
-        let tagged = raw_w >= 0x8000_0000u32;
+        let dst = builtin.math.bit_and(raw_w, 0x4000_0000u32) != 0u32;
+        let tagged = dst or raw_w >= 0x8000_0000u32;
         let stride = if tagged { 1usize + 3usize * n } else { 3usize * n }
         let offset = index.checked_mul(stride)?.checked_add(2usize)?;
         return null while offset + stride > pool.extra_slice(self.bits).len_usize();
@@ -387,6 +444,15 @@ impl EnumRepr {
         }
         let kind = pool.extra_word(self.bits, offset)?;
         let base_off = offset + 1usize;
+        if dst {
+            return null while kind == 0u32 or kind > self.width;
+            return BitEncoding {
+                mask: plane(pool, self.bits, base_off, n)?,
+                value: plane(pool, self.bits, base_off + n, n)?,
+                captures: plane(pool, self.bits, base_off + 2usize * n, n)?,
+                var_width: kind,
+            }
+        }
         if kind == 1u32 {
             return BitEncoding {
                 mask: 0u128,
@@ -412,7 +478,7 @@ impl EnumRepr {
         return null while self.width == 0u32 or self.width > 128u32;
         let n = limbs(self.width);
         let raw_w = pool.extra_word(self.bits, 1usize)?;
-        let tagged = raw_w >= 0x8000_0000u32;
+        let tagged = builtin.math.bit_and(raw_w, 0xC000_0000u32) != 0u32;
         let stride = if tagged { 1usize + 3usize * n } else { 3usize * n }
         let words = pool.extra_slice(self.bits).len_usize();
         return null while words < 2usize or (words - 2usize) % stride != 0usize;
@@ -443,7 +509,7 @@ impl EnumRepr {
         self,
         pool: *SemanticPool<.A = A, .allocator = a>,
     ) -> ?Tuple<u128, u128, u128> where A :- Allocator, quote a: lift *A {
-        return null while self.exhaustive or self.width == 0u32 or self.width > 128u32;
+        return null while self.exhaustive or self.width == 0u32 or self.width > 128u32 or self.is_dst(pool);
         let count = self.leaf_count(pool)?;
         return null while count == 0usize;
         let width = self.width;
@@ -502,8 +568,9 @@ impl EnumRepr {
             or not pool.contains(bits)
             or pool.tag_of(bits) != RawTermTag.val_bitvec;
         let raw_w = pool.extra_word(bits, 1usize)?;
-        let tagged = raw_w >= 0x8000_0000u32;
-        let width = if tagged { raw_w - 0x8000_0000u32 } else { raw_w }
+        let dst = builtin.math.bit_and(raw_w, 0x4000_0000u32) != 0u32;
+        let tagged = dst or raw_w >= 0x8000_0000u32;
+        let width = builtin.math.bit_and(raw_w, 0x3FFF_FFFFu32);
         let base_width = if base == TermId.ty_usize {
             return null while width != 32u32 and width != 64u32;
             width
@@ -514,8 +581,12 @@ impl EnumRepr {
             return null while shape.signed;
             shape.width.as(u32)
         }
-        return null while width != base_width;
-        var set = EncodingTable.new(width)?;
+        if dst {
+            return null while width == 0u32 or width > 128u32 or width % base_width != 0u32;
+        } else {
+            return null while width != base_width;
+        }
+        var set = if dst { EncodingTable.new_dst(base_width, width)? } else { EncodingTable.new(width)? }
         let words = pool.extra_slice(bits).len_usize();
         let stride = if tagged { 1usize + 3usize * limbs(width) } else { 3usize * limbs(width) }
         return null while words != 2usize + count.checked_mul(stride)?
@@ -524,7 +595,7 @@ impl EnumRepr {
         for i in 0usize..count {
             return null while not set.append(repr.leaf(pool, i)?);
         }
-        repr.exhaustive = set.exhaustive();
+        repr.exhaustive = if dst { false } else { set.exhaustive() }
         repr
     }
 }
@@ -537,7 +608,8 @@ pub struct CaptureFields {
 }
 
 impl CaptureFields {
-    pub fn new(repr: EnumRepr, leaf: BitEncoding) -> Self = Self { bits: leaf.captures, cursor: repr.width }
+    pub fn new(repr: EnumRepr, leaf: BitEncoding) -> Self =
+        Self { bits: leaf.captures, cursor: if leaf.var_width > 0u32 { leaf.var_width } else { repr.width } }
 
     pub fn empty(*self) -> bool = self.bits.* == 0u128;
 

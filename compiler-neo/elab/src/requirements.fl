@@ -569,33 +569,8 @@ fn reduce_comptime_call(
     -- Fast path: evaluate an already-published pure comptime body directly.
     -- Works even when `input` is absent (e.g. deferred `Bound` goals in `call_goals`).
     if n == 0usize {
-        if fc.mounted_image_count() > 0usize {
-            if sigs.load_owned_body(fc, d) is owned? do {
-                if not owned.flags.has_inline_control {
-                    var budget = luna_comptime.VmBudget.default_budget();
-                    budget.max_steps = steps;
-                    var messages = Vec<luna_base.CompilerDiag>.new();
-                    let memo = if input is src? do { src.memo } else { null }
-                    let res = infra_eval
-                        .eval_frozen(
-                            pt,
-                            owned.ref,
-                            args.as_slice(),
-                            budget.ref,
-                            .memo = memo,
-                            .input = input,
-                            .caller = caller,
-                        )# {
-                        luna_base.emit_diag(diag) => host.capture(messages.ref, diag),
-                    }
-                    if res is value! do {
-                        return value;
-                    }
-                    return null;
-                }
-            }
-        } else if fc.decls.body(d) is read? do {
-            if not read.view().flags.*.has_inline_control {
+        if sigs.load_owned_body(fc, d) is owned? do {
+            if not owned.flags.has_inline_control {
                 var budget = luna_comptime.VmBudget.default_budget();
                 budget.max_steps = steps;
                 var messages = Vec<luna_base.CompilerDiag>.new();
@@ -603,7 +578,7 @@ fn reduce_comptime_call(
                 let res = infra_eval
                     .eval_frozen(
                         pt,
-                        read.view(),
+                        owned.ref,
                         args.as_slice(),
                         budget.ref,
                         .memo = memo,

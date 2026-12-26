@@ -387,8 +387,12 @@ fn is_comptime_decl(fc: *Fcu, id: DeclId) -> bool {
     }
     let raw? = published_sig(fc, id) else { return false; }
     var inner = raw;
-    for _ in 0usize..4usize {
-        if fc.pool.tag_of(inner) matches .pure_function or .unsafe_function {
+    for _ in 0usize..8usize {
+        let tag = fc.pool.tag_of(inner);
+        if tag == RawTermTag.type_core {
+            let next? = fc.pool.extra_word(inner, 0usize) else { break; }
+            inner = TermId.from_raw(next).unwrap_or(inner);
+        } else if tag matches .pure_function or .unsafe_function {
             inner = TermId.from_raw(fc.pool.data_of(inner)).unwrap_or(inner);
         } else {
             break;
@@ -402,13 +406,30 @@ fn is_pure_comptime_decl(fc: *Fcu, id: DeclId) -> bool {
         return src.owner.modifiers.is_comptime and src.owner.modifiers.is_pure;
     }
     let raw? = published_sig(fc, id) else { return false; }
-    return false while fc.pool.tag_of(raw) != RawTermTag.pure_function;
-    var inner? = TermId.from_raw(fc.pool.data_of(raw)) else { return false; }
-    if fc.pool.tag_of(inner) == RawTermTag.unsafe_function {
-        let next? = TermId.from_raw(fc.pool.data_of(inner)) else { return false; }
-        inner = next;
+    var inner = raw;
+    var has_pure = false;
+    var has_comptime = if fc.metadata(id) is meta! do { meta.comptime_phase } else { false }
+    for _ in 0usize..12usize {
+        let tag = fc.pool.tag_of(inner);
+        if tag == RawTermTag.type_core {
+            let next? = fc.pool.extra_word(inner, 0usize) else { break; }
+            inner = TermId.from_raw(next).unwrap_or(inner);
+        } else if tag == RawTermTag.pure_function {
+            has_pure = true;
+            let next? = TermId.from_raw(fc.pool.data_of(inner)) else { break; }
+            inner = next;
+        } else if tag == RawTermTag.unsafe_function {
+            let next? = TermId.from_raw(fc.pool.data_of(inner)) else { break; }
+            inner = next;
+        } else if tag matches .comptime_function or .nf_function or .nf_function_collected {
+            has_comptime = true;
+            let next? = TermId.from_raw(fc.pool.data_of(inner)) else { break; }
+            inner = next;
+        } else {
+            break;
+        }
     }
-    fc.pool.tag_of(inner) matches .comptime_function or .nf_function or .nf_function_collected
+    has_pure and has_comptime
 }
 
 fn is_spec_decl(fc: *Fcu, id: DeclId) -> bool {
@@ -510,11 +531,7 @@ fn load_owned_body(fc: *Fcu, id: DeclId) -> ?luna_body_ir.BodyIr {
         _ => return null,
     }
     let guard = loaded?;
-    var wire = BodyCloneWire { words: Vec<u32>.with_capacity(64usize) }
-    guard.view().write_words(wire.ref)! {
-        _ => return null,
-    }
-    luna_body_ir.BodyIr.read_words(wire.ref)! {
+    guard.view().try_snapshot()! {
         _ => return null,
     }
 }

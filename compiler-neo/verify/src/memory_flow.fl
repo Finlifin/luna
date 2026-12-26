@@ -216,7 +216,24 @@ impl:origins Analysis {
             subject = body.ty_of(source).ok_or(VerifyErr.CfgMalformed)!.core;
         }
         var address = borrowed;
-        if node.op matches .optional_present or .optional_absent or .error_result {
+        var variant_indirect = false;
+        var variant_owner = Place { root: .param, ordinal: 0u32 }
+        if node.op == .variant_op and node.variant.is_some() {
+            if subject is t? do {
+                let core = argument_carrier(pool, t)!;
+                if address.is_some() or pool.tag_of(core) == RawTermTag.pointer {
+                    variant_indirect = true;
+                    variant_owner = if address is outer? do {
+                        outer.value
+                    } else {
+                        Place { root: .param, ordinal: 0u32 }
+                    }
+                    let tag_path = BorrowedSum { owner: variant_owner, value: variant_owner }
+                    self.payload_origin(graph, source, tag_path, null)!;
+                }
+            }
+            subject = null;
+        } else if node.op matches .optional_present or .optional_absent or .error_result {
             if subject is t? do {
                 var core = argument_carrier(pool, t)!;
                 let indirect = address.is_some() or pool.tag_of(core) == RawTermTag.pointer;
@@ -290,8 +307,9 @@ impl:origins Analysis {
         }
         for i in 0usize..node.children {
             var path = component;
+            var child_borrowed = address;
             var next_unwrapped_sum = unwrapped_sum;
-            if node.op == luna_body_ir.RawPatOp.tuple {
+            if node.op matches .tuple or .record or .anon_record {
                 let base = path.unwrap_or(Place { root: .param, ordinal: 0u32 });
                 path = base.project(i.as(u32), source)!;
                 next_unwrapped_sum = false;
@@ -307,8 +325,16 @@ impl:origins Analysis {
                 next_unwrapped_sum = true;
             }
             if node.variant is tag? do {
-                let base = path.unwrap_or(Place { root: .param, ordinal: 0u32 });
-                path = base.payload(tag, i.as(u32), source)!;
+                if variant_indirect {
+                    child_borrowed =
+                        BorrowedSum {
+                            owner: variant_owner,
+                            value: variant_owner.payload(tag, i.as(u32), source)!,
+                        };
+                } else {
+                    let base = path.unwrap_or(Place { root: .param, ordinal: 0u32 });
+                    path = base.payload(tag, i.as(u32), source)!;
+                }
                 next_unwrapped_sum = false;
             }
             if
@@ -330,7 +356,7 @@ impl:origins Analysis {
                     .payload = field,
                     .component = path,
                     .carrier = subject,
-                    .borrowed = address,
+                    .borrowed = child_borrowed,
                     .unwrapped_sum = next_unwrapped_sum,
                 )!;
         }
@@ -378,19 +404,29 @@ impl:origins Analysis {
         source: ExprId,
         target: ?ExprId,
     ) -> !VerifyErr void {
+        let concrete_target_view = if target is id? do {
+            let ret_ty = self.body.*.ty_of(id).ok_or(VerifyErr.CfgMalformed)!;
+            not element_origins.is_generic_return(self.fc.*.pool, ret_ty.core)
+                and not element_origins.dependency_free(self.fc.*, ret_ty, .transported = true)
+        } else {
+            false
+        }
         var pos = handlers.start_usize();
         while pos < handlers.end_usize() {
+            let abi = self.body.*.extra_slice().get(pos + 2usize).ok_or(VerifyErr.CfgMalformed)!;
             let count =
                 self.body.*.extra_slice().get(pos + 6usize).ok_or(VerifyErr.CfgMalformed)!.as(usize);
             pos += 7usize;
             return error VerifyErr.CfgMalformed while pos + 3usize * count > handlers.end_usize();
             for i in 0usize..count {
                 if target is id? do {
-                    let arm =
-                        ExprId
-                            .new(self.body.*.extra_slice()[pos + 2usize].*)
-                            .ok_or(VerifyErr.CfgMalformed)!;
-                    graph.transfer(.register(arm), .register(id), id)!;
+                    if abi == 2u32 or concrete_target_view {
+                        let arm =
+                            ExprId
+                                .new(self.body.*.extra_slice()[pos + 2usize].*)
+                                .ok_or(VerifyErr.CfgMalformed)!;
+                        graph.transfer(.register(arm), .register(id), id)!;
+                    }
                 } else {
                     let pat = PatId.new(self.body.*.extra_slice()[pos].*).ok_or(VerifyErr.CfgMalformed)!;
                     self.bind(graph, pat, source, 0usize)!;
@@ -437,6 +473,7 @@ impl:origins Analysis {
         .projected: bool = false,
         .result_view: bool = false,
         .observe: bool = false,
+        .skip_write: bool = false,
     ) -> !VerifyErr void {
         let t = self.body.*.ty_of(actual).ok_or(VerifyErr.CfgMalformed)!;
         return while not carries_view(self.fc.*, t, 0u32, .ptc = self.ptc.*);
@@ -470,6 +507,7 @@ impl:origins Analysis {
             -- publish a write to the caller's storage.
             if
                 not observe
+                    and not skip_write
                     and not read_only_view_type(self.fc.*, carrier)
                     and (not origin_is_read_only_param(self.fc.*, self.body.*, p) or pointer)
                     and (not p.direct_constant() or pointer)

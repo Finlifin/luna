@@ -140,7 +140,7 @@ where
             return self.capture(slots, index, value) while level == binders;
         }
 
-        if abstract_head(pool.tag_of(b)) and not abstract_head(tag) {
+        if pool.sort(b) == .ty and abstract_head(pool.tag_of(b)) and not abstract_head(tag) {
             if self.constructor_of(b)! is rep? do {
                 let child = self.projected(TypeRef.with_env(rep, value.env))!;
 

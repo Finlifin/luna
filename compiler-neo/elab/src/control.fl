@@ -250,7 +250,8 @@ impl:control Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let floor = self.loop_floor.*;
         let unsafe_scope = self.unsafe_scope.*;
         let staging = self.staging.*;
-        let result = self.check(id, expected)! {
+        let deliver = tail and self.result_context.* and self.ambient.*.is_some();
+        let result = self.check(id, expected, .deliver_value = deliver)! {
             err => {
                 u.scheduler.rollback(pending);
                 u.staged.rollback(staged);

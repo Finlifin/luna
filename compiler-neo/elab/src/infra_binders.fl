@@ -609,6 +609,46 @@ impl:binders Binder {
             }
         }
 
+        if tag == RawTermTag.normal_form_type {
+            if ingest.compiler_symbol(input, decl) is bsym? do {
+                let bname = fc.strings.get(bsym).unwrap_or("");
+                if bname == "Pointer" and values.len() == 1usize {
+                    return fc
+                        .pool
+                        .alloc_term(
+                            RawTermTag.pointer,
+                            values.get(0usize).unwrap().core.raw_u32(),
+                            .local = self.pool_local.*,
+                        );
+                }
+                if bname == "Optional" and values.len() == 1usize {
+                    return fc
+                        .pool
+                        .alloc_term(
+                            RawTermTag.optional,
+                            values.get(0usize).unwrap().core.raw_u32(),
+                            .local = self.pool_local.*,
+                        );
+                }
+                if bname == "ErrorQualified" and values.len() == 2usize {
+                    let errs_arg = values.get(0usize).unwrap().core;
+                    let val_arg = values.get(1usize).unwrap().core;
+                    let etag = fc.pool.tag_of(errs_arg);
+                    if
+                        etag == RawTermTag.comptime_call
+                            or (fc.pool.sort(errs_arg) == .comptime_val
+                                and etag != RawTermTag.val_list_concat
+                                and not (etag == RawTermTag.val_nominal
+                                    and fc.pool.extra_word(errs_arg, 1usize) == u32.MAX))
+                    {
+                        return self.deferred_errors(errs_arg, val_arg);
+                    }
+                    let single = [errs_arg];
+                    return fc.pool.error_result(val_arg, single.as_slice(), .local = self.pool_local.*);
+                }
+            }
+        }
+
         var words = Vec<u32>.new();
         words.push(decl.raw_u32());
         words.push(values.len().as(u32));

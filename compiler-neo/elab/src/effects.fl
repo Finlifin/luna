@@ -360,7 +360,7 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
                 if fc.pool.tag_of(base.core) == RawTermTag.effect_qualified {
                     self.ambient.* = base;
                     self.returns.* = self.operand_type(base);
-                    let value = self.check(id, self.returns.*)!;
+                    let value = self.check(id, self.returns.*, .deliver_value = true)!;
                     let slots = self.operations(base)!;
                     var packet = Vec<BodyOperand>.new();
                     packet.push(.word(slots.len().as(u32)));
@@ -389,7 +389,14 @@ impl:effects Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let yielded = ty(self.signature_term(op.sig, 0usize)!);
         let unit = self.unit.*;
         let traits = luna_resolution
-            .classify_resource_traits(self.pt.*, yielded, unit.overlay, unit.inf, unit.ptc)! {
+            .classify_resource_traits(
+                self.pt.*,
+                yielded,
+                unit.overlay,
+                unit.inf,
+                unit.ptc,
+                .include_sync_markers = false,
+            )! {
             .BudgetExceeded => return error ElabErr.BudgetExhausted,
             _ => return error ElabErr.UnresolvedMandatoryObligation,
         }

@@ -3028,6 +3028,46 @@ fn expand_selected(
                 }
             }
         }
+        if impl_frame.is_none() {
+            let head_view = BodyExprView<.body = body> { id: call.target }
+            head_view match {
+                .call(.function { arguments, ... }) => {
+                    if arguments.runtime == luna_pool.RuntimeEnvId.empty {
+                        let fn_args = expr_methods.type_arguments(body, arguments.types)!;
+                        if not fn_args.is_empty() {
+                            impl_args = fn_args;
+                            impl_frame = ImplFrame { ordinary: 0u32, quotes: 0u32, nested: true }
+                        }
+                    }
+                },
+                .call(.method { interface_arguments, method_arguments, ... }) => {
+                    var binder = sigs.Binder.open(fc, file, call.func)!;
+                    if binder.ref.parent() is parent? do {
+                        if witness_impl_frame(fc, file, call.func, parent)! is frame? do {
+                            let iargs = expr_methods.type_arguments(body, interface_arguments)!;
+                            if iargs.len() >= frame.prefix() {
+                                var ok = true;
+                                for i in frame.ordinary.as(usize)..frame.prefix() {
+                                    if iargs.get(i).unwrap().has_runtime_env() {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                                if ok {
+                                    impl_args = iargs;
+                                    if method_arguments is mslice? do {
+                                        let margs = expr_methods.type_arguments(body, mslice)!;
+                                        impl_args.extend_from_slice(margs.as_slice());
+                                    }
+                                    impl_frame = frame;
+                                }
+                            }
+                        }
+                    }
+                },
+                _ => {},
+            }
+        }
     }
     expand(
         state,

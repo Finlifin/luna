@@ -735,7 +735,8 @@ impl Builder {
                 self.append(field)!;
             },
 
-            .reflection(.binary { op, left, right }) if op matches .field_ptr or .tuple_append => {
+            .reflection(.binary { op, left, right })
+                if op matches .field_ptr or .tuple_append or .list_concat => {
                 self.append(left)!;
                 self.append(right)!;
             },
@@ -780,6 +781,11 @@ impl Builder {
 
         if self.tail.* is last? do {
             self.link(last, id, .normal);
+        }
+        if body.ty_of(id) is t? do {
+            if t.core == luna_pool.TermId.ty_noreturn {
+                self.terminal[idx].* = true;
+            }
         }
     }
 

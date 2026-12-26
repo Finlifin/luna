@@ -776,7 +776,7 @@ impl Analysis {
                 if selector
                     == RawOp.ENUM_VARIANT_INDEX_PTR =>
                 self.pointers(graph, id, operand, null, false, .discriminant = true)!,
-            .reflection(.binary { op: .tuple_append, left, right }) => {
+            .reflection(.binary { op: .tuple_append or .list_concat, left, right }) => {
                 graph.transfer(.register(left), reg, id)!;
                 graph.transfer(.register(right), reg, id)!;
             },
@@ -850,7 +850,12 @@ impl Analysis {
                         self.escaping_exit.* = true;
                     }
                 }
-                graph.transfer(.register(x), reg, id)!;
+                if
+                    not element_origins
+                        .dependency_free(self.fc.*, body.ty_of(id).ok_or(VerifyErr.CfgMalformed)!)
+                {
+                    graph.transfer(.register(x), reg, id)!;
+                }
                 if
                     self.isolated_exprs.get(x.index()).unwrap_or(false)
                         and not graph.has_origin(.register(x))
@@ -1703,6 +1708,23 @@ impl Analysis {
             (true, true)
         }
         let pure_trait_call = if self.empty_views.* is ev? do { ev.is_pure_trait_site(id) } else { false }
+        let comptime_noreturn_call = if site.callee is target? do {
+            let is_never = if body.ty_of(id) is t? do { t.core == TermId.ty_noreturn } else { false }
+            if is_never {
+                if fc.decls.source(target) is src? do {
+                    src.owner.modifiers.is_comptime
+                } else {
+                    if fc.metadata(target) is meta! do { meta.comptime_phase } else { false }
+                }
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+        if comptime_noreturn_call {
+            d.default_bound = false;
+        }
         var has_delegated_te = false;
         var post_inst_read_only = not d.default_bound;
         for i in 0usize..d.facts.len() {
@@ -1721,7 +1743,7 @@ impl Analysis {
         }
         var behavior = d.behavior;
         var flags = behavior.flags;
-        if pure_trait_call {
+        if pure_trait_call or comptime_noreturn_call {
             behavior.purity = behavior.purity.max(4u8);
             flags.no_sync = true;
             flags.no_free = true;
@@ -1734,7 +1756,8 @@ impl Analysis {
                 and flags.no_sync
                 and flags.no_free
                 and not flags.has_non_direct_effect
-                and flow_slots.direct_effects_handled(fc, body, cfg, id, d.effects)
+                and (d.effects == luna_pool.EffectRowId.EMPTY
+                    or flow_slots.direct_effects_handled(fc, body, cfg, id, d.effects))
         {
             behavior.purity = behavior.purity.max(4u8);
         }
@@ -1775,6 +1798,7 @@ impl Analysis {
             var confined = false;
             var through_result = false;
             var unsafe_ffi = false;
+            var scoped_generic_closure = false;
             if site.callee.is_none() {
                 if site.function is value? do {
                     let ty = body.ty_of(value).ok_or(VerifyErr.CfgMalformed)!;
@@ -1786,6 +1810,11 @@ impl Analysis {
                             or self.output.scoped.contains(body, value, .allow_result = true);
                     if in_unsafe_scope(body, cfg, id, self.is_unsafe.*) {
                         unsafe_ffi = is_unsafe_or_ffi_fn(fc.pool, ty.core);
+                    }
+                    if fc.pool.tag_of(ty.core) == RawTermTag.contextual_closure {
+                        if body.ty_of(id) is ret_ty? do {
+                            scoped_generic_closure = element_origins.is_generic_return(fc.pool, ret_ty.core);
+                        }
                     }
                 }
             }
@@ -1803,7 +1832,10 @@ impl Analysis {
             }
             var infer_result = not d.empty_result and not scalar_result;
             for i in 0usize..d.facts.len() {
-                if not d.parametric_returns and d.facts.get(i).unwrap().action == .returned {
+                if
+                    (not d.parametric_returns or d.transports_elements)
+                        and d.facts.get(i).unwrap().action == .returned
+                {
                     infer_result = false;
                     break;
                 }
@@ -1831,16 +1863,31 @@ impl Analysis {
                         d.facts.push(Fact { action: .kill, place: path, target: Place.ALLOC_ONLY_KILL });
                     }
                 }
+                let scoped_ptr_arg = if scoped_generic_closure {
+                    if self.body.*.ty_of(actual) is arg_ty? do {
+                        let carrier = memory_flow.argument_carrier(input_fc.pool, arg_ty.core)!;
+                        input_fc.pool.tag_of(carrier) == RawTermTag.pointer
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
                 self
                     .opaque_operand(
                         graph,
                         id,
                         actual,
-                        unknown_contract and not confined and not through_result and not unsafe_ffi,
-                        infer_result and not confined,
+                        unknown_contract
+                            and not confined
+                            and not through_result
+                            and not unsafe_ffi
+                            and not scoped_ptr_arg,
+                        infer_result and not confined and not scoped_ptr_arg,
                         .projected = projected,
                         .result_view = result_view,
                         .observe = observe,
+                        .skip_write = i == 0usize and d.read_only_receiver,
                     )!;
             }
 
@@ -2511,6 +2558,26 @@ fn analyze(
     for i in 0usize..sig.returns.len() {
         resources.obligations.push(Fact { action: .returned, place: sig.returns.get(i).unwrap() });
     }
+    if not sig.declares_reach.* and not sig.returns.is_empty() {
+        let envs = body.env_params_slice();
+        for i in 0usize..envs.len() {
+            let carrier = memory_flow.argument_carrier(fc.pool, envs[i].ty.*)!;
+            continue while fc.pool.tag_of(carrier) != RawTermTag.pointer;
+            let inner? = TermId.from_raw(fc.pool.data_of(carrier)) else { continue; }
+            if element_origins.open_parameter(fc.pool, inner) or fc.pool.tag_of(inner) == RawTermTag.rigid_type {
+                let env_place = Place { root: .env_param, ordinal: i.as(u32) }
+                let pointee = env_place.pointee(cfg.entry.*)!;
+                resources.obligations.push(Fact { action: .returned, place: pointee });
+            }
+        }
+        if body.impl_frame.* is frame? do {
+            for q in 0u32..frame.quotes {
+                let iq_place = Place { root: .impl_quote, ordinal: frame.ordinary + q }
+                let pointee = iq_place.pointee(cfg.entry.*)!;
+                resources.obligations.push(Fact { action: .returned, place: pointee });
+            }
+        }
+    }
 
     -- When a trait implementation method omits its own `outcomes` clause while
     -- its trait method declares explicit concrete outcomes (not an unexpanded
@@ -2690,7 +2757,13 @@ fn analyze(
 
         return error VerifyErr.UndeclaredReachability(issue);
     }
-    conformance.check_method(fc, id, body.root.*.ok_or(VerifyErr.CfgMalformed)!, ctx.ref.output.resources)!;
+    conformance.check_method(
+        fc,
+        id,
+        body.root.*.ok_or(VerifyErr.CfgMalformed)!,
+        ctx.ref.output.resources,
+        .body = body,
+    )!;
     ctx.output
 }
 

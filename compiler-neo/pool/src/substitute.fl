@@ -160,6 +160,26 @@ impl Rewrite<A, alloc> where A :- Allocator, quote alloc: lift *A {
             }
             return pool.try_error_result(result, errors.as_slice(), .local = self.local.*);
         }
+        if tag == RawTermTag.deferred_error_result and words.len() == 2usize {
+            let err_term = TermId.from_raw(words.get(0usize).unwrap()).unwrap();
+            let err_tag = pool.tag_of(err_term);
+            if
+                err_tag == RawTermTag.val_list_concat
+                    or (err_tag == RawTermTag.val_nominal and pool.extra_word(err_term, 1usize) == u32.MAX)
+            {
+                let result = TermId.from_raw(words.get(1usize).unwrap()).unwrap();
+                let single = [err_term];
+                return pool.try_error_result(result, single.as_slice(), .local = self.local.*);
+            }
+        }
+        if tag == RawTermTag.val_list_concat and words.len() >= 2usize {
+            let list_ty = TermId.from_raw(words.get(0usize).unwrap()).unwrap();
+            var parts = Vec<TermId, .A = A, .allocator = alloc>.new();
+            for i in 2usize..words.len() {
+                parts.try_push(TermId.from_raw(words.get(i).unwrap()).unwrap())!;
+            }
+            return pool.try_list_concat(list_ty, parts.as_slice(), .local = self.local.*);
+        }
         pool.try_intern(tag, 0u32, words.as_slice(), .local = self.local.*)
     }
 }

@@ -419,27 +419,44 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
     -- complete argument vector, including those obtained from caller facts,
     -- still goes through the same transactional selection as a qualifier.
     fn method_instances(*self, iface: DeclId, t: TypeRef) -> !ElabErr Vec<Vec<TypeRef>> {
+        var fallback: ?Vec<TypeRef> = null;
         if self.trait_arguments(iface, t, null)! is defaults? do {
-            var direct = Vec<Vec<TypeRef>>.new();
-            direct.push(defaults);
-            return direct;
+            if defaults.is_empty() {
+                var direct = Vec<Vec<TypeRef>>.new();
+                direct.push(defaults);
+                return direct;
+            }
+            fallback = defaults;
         }
         let u = self.unit.*;
-        luna_resolution.member_instances(self.pt.*, t, iface, u.overlay, u.inf, u.ptc) match {
+        var found = luna_resolution.member_instances(self.pt.*, t, iface, u.overlay, u.inf, u.ptc) match {
             .found(instances) => instances,
-            .failed(.budget_exceeded) => error ElabErr.BudgetExhausted,
-            .failed(.blocked { ... }) => error ElabErr.UnresolvedMandatoryObligation,
+            .failed(.budget_exceeded) => return error ElabErr.BudgetExhausted,
+            .failed(.blocked { ... }) => return error ElabErr.UnresolvedMandatoryObligation,
             .failed(
                 .ambiguous { ... },
             ) =>
-                error self
+                return error self
                     .reject(
                         ElabErr.Ambiguous,
                         luna_base.diag_codes.E2601,
                         "ambiguous implementation while inferring trait arguments from this receiver",
                     ),
-            .failed(_) => error ElabErr.InvalidCall,
+            .failed(_) => Vec<Vec<TypeRef>>.new(),
         }
+        if fallback is defaults? do {
+            var already = false;
+            for i in 0usize..found.len() {
+                if found.get_ref(i).unwrap().as_slice() == defaults.as_slice() {
+                    already = true;
+                    break;
+                }
+            }
+            if not already {
+                found.push(defaults);
+            }
+        }
+        found
     }
 
     fn trait_candidates(*self, name: SymId) -> Vec<DeclId> {
@@ -471,12 +488,34 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         }
     }
 
+    fn is_blanket_impl(*self, record: BodyWitnessRecord) -> bool {
+        let impl_decl: ?DeclId = record.kind match {
+            .frozen_impl(d) or .mounted_named_impl(d) => d,
+            _ => null,
+        }
+        let target? = impl_decl else { return false; }
+        for k in 0usize..fc.mounted_image_count() + 1usize {
+            let lane = luna_fcu.impl_source_lane(k);
+            let group = fc.impl_bucket(lane, record.trait_decl, luna_fcu.BLANKET)! {
+                _ => continue,
+            }
+            for i in group.start_usize()..group.end_usize() {
+                let entry = fc.impl_entry(lane, i)! {
+                    _ => continue,
+                }
+                return true while entry.impl_decl == target;
+            }
+        }
+        false
+    }
+
     fn trait_layer(
         *self,
         t: TypeRef,
         name: SymId,
         staged: bool,
         chosen: *Vec<TypeRef>,
+        .skip_blanket: bool = false,
     ) -> !ElabErr ?DeclId {
         var selected: ?DeclId = null;
         var concrete: ?DeclId = null;
@@ -494,6 +533,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             for j in 0usize..instances.len() {
                 let args = instances.get_ref(j).unwrap().as_slice();
                 let record? = self.trial_method(t, iface, args, false, .requested = phase)! else { continue; }
+                continue while skip_blanket and self.is_blanket_impl(record);
 
                 -- Two heads can produce one interface instance. Different
                 -- arguments of the same trait remain distinct sources.
@@ -540,13 +580,19 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         selected
     }
 
-    fn trait_member(*self, t: TypeRef, name: SymId, chosen: *Vec<TypeRef>) -> !ElabErr ?DeclId {
+    fn trait_member(
+        *self,
+        t: TypeRef,
+        name: SymId,
+        chosen: *Vec<TypeRef>,
+        .skip_blanket: bool = false,
+    ) -> !ElabErr ?DeclId {
         if self.phase() == .comptime_phase {
-            if self.trait_layer(t, name, true, chosen)! is iface? do {
+            if self.trait_layer(t, name, true, chosen, .skip_blanket = skip_blanket)! is iface? do {
                 return iface;
             }
         }
-        self.trait_layer(t, name, false, chosen)
+        self.trait_layer(t, name, false, chosen, .skip_blanket = skip_blanket)
     }
 
     fn unique_dependent_trait(*self, t: TypeRef, name: SymId, chosen: *Vec<TypeRef>) -> !ElabErr ?DeclId {
@@ -577,6 +623,26 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         found
     }
 
+    fn lower_operator_signature(*self, sig: TypeRef, member: DeclId) -> !ElabErr TypeRef {
+        return sig while self.phase() != .comptime_phase or not self.member_binder(member)!;
+        let pool = fc.pool;
+        var wrappers = Vec<RawTermTag>.new();
+        var cur = sig.core;
+        while cur != TermId.ty_void and (pool.tag_of(cur) matches .pure_function or .comptime_function or .unsafe_function) {
+            wrappers.push(pool.tag_of(cur));
+            cur = TermId.from_raw(pool.data_of(cur)).ok_or(ElabErr.InvalidCall)!;
+        }
+        return sig while pool.tag_of(cur) != RawTermTag.function;
+        let count = pool.extra_word(cur, 1usize).ok_or(ElabErr.InvalidCall)!.as(usize);
+        var rewritten = self.rewrite_signature(cur, count, null, 0usize, .consume = true)!;
+        var idx = wrappers.len();
+        while idx > 0usize {
+            idx -= 1usize;
+            rewritten = pool.alloc_term(wrappers.get(idx).unwrap(), rewritten.raw_u32(), .local = self.pt.*.pool_local);
+        }
+        TypeRef.with_env(rewritten, sig.env)
+    }
+
     fn dependent_trait_invocation(
         *self,
         n: HirNode,
@@ -585,6 +651,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         name: SymId,
         receiver: ?ExprId,
         arguments: Slice<TypeRef>,
+        .consume_positional: bool = false,
     ) -> !ElabErr Invocation {
         let member = self.method_id(iface, name).ok_or(ElabErr.UnknownName)!;
         let member_comptime = if self.input.*.for_decl(member) is file? do {
@@ -594,7 +661,10 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         }
         return error ElabErr.InvalidCall while member_comptime != (self.phase() == .comptime_phase);
 
-        let sig = self.instance_signature(self.signature(member)!, iface, t, arguments, member)!;
+        var sig = self.instance_signature(self.signature(member)!, iface, t, arguments, member)!;
+        if consume_positional {
+            sig = self.lower_operator_signature(sig, member)!;
+        }
         let pending = BodyWitnessRecord {
             kind: .dependent_member(member),
             trait_decl: iface,
@@ -654,6 +724,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         receiver: ?ExprId,
         iface: DeclId,
         arguments: Slice<TypeRef>,
+        .consume_positional: bool = false,
     ) -> !ElabErr Invocation {
         let index = self.unit.*.body.body.witnesses_slice().len().as(u32);
         let slot = WitnessIdx.new(index).unwrap();
@@ -679,7 +750,15 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         if pending {
             let checked = self.trial_method(t, iface, arguments, false, .requested = phase)!;
             return error ElabErr.InvalidCall while checked.is_none();
-            return self.dependent_trait_invocation(n, iface, t, name, receiver, arguments);
+            return self.dependent_trait_invocation(
+                n,
+                iface,
+                t,
+                name,
+                receiver,
+                arguments,
+                .consume_positional = consume_positional,
+            );
         }
         let record? = self.trial_method(t, iface, arguments, true, .requested = phase)! else {
             return error ElabErr.InvalidCall;
@@ -709,7 +788,10 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         let original = self.signature(d)!;
         let inputs = self.witness_inputs(record)!;
         let subst = if contract == d { arguments } else { inputs.as_slice() }
-        let sig = self.instance_signature(original, interface, t, subst, d)!;
+        var sig = self.instance_signature(original, interface, t, subst, d)!;
+        if consume_positional {
+            sig = self.lower_operator_signature(sig, d)!;
+        }
         self.method_packet(n, record, slot, d, sig, receiver, contract, arguments)
     }
 
@@ -851,7 +933,13 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         null
     }
 
-    fn inherent_member(*self, t: TypeRef, name: SymId, constant: bool) -> !ElabErr ?Inherent {
+    fn inherent_member(
+        *self,
+        t: TypeRef,
+        name: SymId,
+        constant: bool,
+        .deferred_tuple: bool = false,
+    ) -> !ElabErr ?Inherent {
         var picked: ?Inherent = null;
         var depth: ?u32 = null;
         var tied = false;
@@ -941,7 +1029,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         -- A type parameter proven to be a tuple via `Type.predicates.is_tuple(T)`
         -- may invoke unconstrained parametric inherent methods on `Tuple`
         -- (for example `src_ptr.elem_ptr(i)` inside `inline for`).
-        if (picked matches null) and (self.is_proven_tuple(t)!) {
+        if (picked matches null) and (deferred_tuple or (self.is_proven_tuple(t)!)) {
             if ingest.builtin_binding(fc, self.input.*, "Tuple") is tuple_decl? do {
                 let tuple_key =
                     fc
@@ -1206,7 +1294,27 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
             if fc.pool.sort(local.core) == .ty {
                 let key = n.name.ok_or(ElabErr.InvalidCall)!;
-                return self.lookup_method(id, base, qualified, key, local, null);
+                let issues_mark = self.issues.len();
+                let res = self.lookup_method(id, base, qualified, key, local, null);
+                if res is inv! do {
+                    return inv;
+                } else if (res matches error .UnknownName) and qualified.is_none() {
+                    self.issues.truncate(issues_mark);
+                    let src =
+                        self
+                            .emit(
+                                self.node(origin),
+                                RawOp.type_value,
+                                luna_body_ir.pack2(local.core.raw_u32(), local.env.raw_u32()),
+                                ty(TermId.ty_type),
+                            );
+                    let domain = ty(TermId.ty_type);
+                    let args = Slice<TypeRef>.empty();
+                    if self.method_at(n, domain, key, src, null, args)! is invocation? do {
+                        return self.adapt_receiver(n, invocation, domain);
+                    }
+                }
+                return res;
             }
         }
 
@@ -1254,7 +1362,20 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             carrier
         }
         let receiver: ?ExprId = if static_call { null } else { source }
-        self.lookup_method(id, base, qualified, name, t, receiver)
+        let issues_mark = self.issues.len();
+        let looked = self.lookup_method(id, base, qualified, name, t, receiver);
+        if looked is inv! do {
+            return inv;
+        }
+        if static_call and qualified.is_none() and (looked matches error .UnknownName) {
+            self.issues.truncate(issues_mark);
+            let domain = self.value_type(source);
+            let args = Slice<TypeRef>.empty();
+            if self.method_at(n, domain, name, source, null, args)! is invocation? do {
+                return self.adapt_receiver(n, invocation, domain);
+            }
+        }
+        looked
     }
 
     fn lookup_method(
@@ -1285,10 +1406,30 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             } else {
                 Vec<TypeRef>.new()
             }
-            if self.method_at(n, t, name, receiver, qualified, arguments.as_slice())! is invocation? do {
+            let skip_blanket = qualified.is_none() and not static_call and self.pointee(t).is_some();
+            if
+                self
+                    .method_at(n, t, name, receiver, qualified, arguments.as_slice(), .skip_blanket = skip_blanket)! is invocation? do
+            {
                 return self.adapt_receiver(n, invocation, t);
             }
             if static_call or self.pointee(t).is_none() {
+                if qualified.is_none() and not static_call and self.pointee(subject).is_some() {
+                    if
+                        self
+                            .method_at(
+                                n,
+                                subject,
+                                name,
+                                receiver,
+                                qualified,
+                                Slice<TypeRef>.empty(),
+                                .skip_blanket = false,
+                            )! is fallback? do
+                    {
+                        return self.adapt_receiver(n, fallback, subject);
+                    }
+                }
                 return error ElabErr.InvalidCall while qualified.is_some();
                 return error self.missing_member(id, t, name, "method");
             }
@@ -1306,6 +1447,7 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         receiver: ?ExprId,
         qualified: ?DeclId,
         arguments: Slice<TypeRef>,
+        .skip_blanket: bool = false,
     ) -> !ElabErr ?Invocation {
         if qualified is iface? do {
             -- Inline observation and deferred open inline control check a body
@@ -1341,7 +1483,12 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
             }
             return null;
         }
-        let picked = self.inherent_member(t, name, false)!;
+        let deferred_tuple =
+            t == ty(TermId.ty_any)
+                and receiver.is_some()
+                and (reflection_projections.deferred(self.unit.*.body.body, receiver.unwrap())
+                    or self.checking_inline.*);
+        let picked = self.inherent_member(t, name, false, .deferred_tuple = deferred_tuple)!;
 
         if picked is member? do {
             if member.open_receiver and self.staging.* {
@@ -1414,12 +1561,12 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
         }
 
         var inferred = Vec<TypeRef>.new();
-        if self.trait_member(t, name, inferred.ref)! is iface? do {
+        if self.trait_member(t, name, inferred.ref, .skip_blanket = skip_blanket)! is iface? do {
             return self.commit_method(n, t, name, receiver, iface, inferred.as_slice())!;
         }
         if self.proven_concrete_type(t) is concrete? do {
             inferred.clear();
-            if self.trait_member(concrete, name, inferred.ref)! is iface? do {
+            if self.trait_member(concrete, name, inferred.ref, .skip_blanket = skip_blanket)! is iface? do {
                 var inv = self.commit_method(n, concrete, name, receiver, iface, inferred.as_slice())!;
                 inv.narrowed_receiver = concrete;
                 return inv;

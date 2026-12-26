@@ -151,7 +151,7 @@ impl:overloads Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         }
         let key = fc.strings.lookup(op.member).ok_or(ElabErr.InvalidCall)!;
         var steps = Vec<ExprId>.new();
-        var invocation = self.commit_method(n, subject, key, left, iface, parameters)!;
+        var invocation = self.commit_method(n, subject, key, left, iface, parameters, .consume_positional = true)!;
         let pre_sig = self.callable(self.value_type(invocation.callee).core).ok_or(ElabErr.InvalidCall)!;
         let pre_first = self.signature_term(pre_sig, 2usize)!;
         if

@@ -1046,11 +1046,14 @@ fn explicit_cell(
 
         -- A pointee cell describes the addressed storage. Loading the
         -- pointee here would move a possibly affine value into the spec.
+        -- Preserve the outer `'cell` wrapper so `kill(p.*'cell)` remains
+        -- distinguishable from bare `kill(p)` (adapted via `AsCell`).
         if role == .deref {
             let pointer = state.check(state.child(state.node(target), 0usize)!, null)!;
             let operand = state.value_operand(state.value_type(pointer)).ok_or(ElabErr.InvalidType)!;
             return error ElabErr.TypeMismatch while state.pointee(operand).is_none();
-            return state.emit(row, RawOp.mem_ref_cell_view, pack2(pointer.raw_u32(), u32.MAX), m);
+            let rc = state.emit(row, RawOp.mem_ref_cell_view, pack2(pointer.raw_u32(), u32.MAX), m);
+            return state.emit(row, RawOp.mem_spec_unary, pack_sub(0u8, rc.raw_u32()), m);
         }
 
         if static_cell(state, target) is decl? do {
@@ -1198,11 +1201,17 @@ fn predicate_view_inner(
         let formal = body.locals_slice()[slot.index()].*;
         let base_core = fc.pool.callback_base(formal.ty.core);
         let tag = fc.pool.tag_of(base_core);
+        let spec_generic_param = if state.input.*.owner(state.source_owner()) is own? do {
+            own.modifiers.is_spec and (tag matches .bound or .bound_large or .rigid_type)
+        } else {
+            false
+        }
         return error ElabErr.InvalidCall while not formal.is_param
             or formal.is_env_param
             or formal.is_mutable
             or formal.is_comptime
-            or (not (tag matches .contextual_closure or .closure_qualified)
+            or (not spec_generic_param
+                and not (tag matches .contextual_closure or .closure_qualified)
                 and fc.pool.function_core(base_core).is_none());
         let operation = when {
             protocol == "repeatable" => RawOp.callback_repeatable,
@@ -1465,7 +1474,38 @@ fn lower(
         for j in 0usize..n.children.len_usize() {
             let item = h.child(child, j).unwrap();
             if role == .outcomes_clause {
-                effects.push(effect_word(state, item, 0u32)!);
+                let is_trait_decl = if owner.item_tag == .fn_decl {
+                    if owner.lexical_parent is pid? do {
+                        if file.relocate(pid) is parent_decl? do {
+                            if file.for_decl(parent_decl) is pfile? do {
+                                if pfile.owner(parent_decl) is powner? do {
+                                    powner.item_tag == .trait_def
+                                } else {
+                                    false
+                                }
+                            } else {
+                                false
+                            }
+                        } else {
+                            false
+                        }
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+                let body_mark = state.unit.*.body.checkpoint();
+                let issues_mark = state.issues.len();
+                let lowered = effect_word(state, item, 0u32);
+                lowered match {
+                    expr! => effects.push(expr),
+                    error (.TypeMismatch if is_trait_decl) => {
+                        state.unit.*.body.rollback(body_mark);
+                        state.issues.truncate(issues_mark);
+                    },
+                    error err => return error err,
+                }
                 continue;
             }
 
@@ -2208,7 +2248,10 @@ fn check_branch_inner(
                     var any_positive = false;
                     for i in 0usize..disjuncts.len() {
                         let d = disjuncts.get(i).unwrap();
-                        if has_positive_refinement(state, d.expr, d.truth, 0u32) {
+                        if
+                            has_positive_refinement(state, d.expr, d.truth, 0u32)
+                                or state.predicate_comparison(d.expr).is_some()
+                        {
                             any_positive = true;
                             break;
                         }

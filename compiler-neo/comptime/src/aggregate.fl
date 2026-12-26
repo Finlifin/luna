@@ -82,35 +82,45 @@ impl:aggregate Vm {
             if append and (source == ComptimeVal.UNIT or source.as_term_id() == TermId.val_unit) {
                 return self.arena.aggregate(ArenaObjKind.TUPLE, i.ty, u32.MAX, [right].as_slice());
             }
-            let left = self.object(source)!;
-            let l = self.arena.row(left)!;
-            if append and l.kind != ArenaObjKind.TUPLE {
-                -- Frozen products re-enter the VM as untagged nominal
-                -- records. Both NF heads must be the same declaration.
-                let pool = self.pool.*;
-                return error ComptimeErr.InvalidValue while l.kind != ArenaObjKind.STRUCT
-                    or pool.tag_of(l.ty) != luna_pool.RawTermTag.normal_form_type
-                    or pool.tag_of(i.ty) != luna_pool.RawTermTag.normal_form_type
-                    or pool.extra_word(l.ty, 0usize) != pool.extra_word(i.ty, 0usize);
-            }
             var values = Vec<ComptimeVal>.new();
-
-            for j in 0usize..l.count {
-                values.push(self.arena.field(left, j)!);
+            var kind = ArenaObjKind.TUPLE;
+            let left_unit = source == ComptimeVal.UNIT or source.as_term_id() == TermId.val_unit;
+            if not left_unit {
+                let left = self.object(source)!;
+                let l = self.arena.row(left)!;
+                if append and l.kind != ArenaObjKind.TUPLE {
+                    -- Frozen products re-enter the VM as untagged nominal
+                    -- records. Both NF heads must be the same declaration.
+                    let pool = self.pool.*;
+                    return error ComptimeErr.InvalidValue while l.kind != ArenaObjKind.STRUCT
+                        or pool.tag_of(l.ty) != luna_pool.RawTermTag.normal_form_type
+                        or pool.tag_of(i.ty) != luna_pool.RawTermTag.normal_form_type
+                        or pool.extra_word(l.ty, 0usize) != pool.extra_word(i.ty, 0usize);
+                }
+                if not append {
+                    kind = if l.kind == ArenaObjKind.STRUCT { ArenaObjKind.TUPLE } else { l.kind }
+                }
+                for j in 0usize..l.count {
+                    values.push(self.arena.field(left, j)!);
+                }
             }
 
             if append {
                 values.push(right);
             } else {
-                let other = self.object(right)!;
-                let r = self.arena.row(other)!;
-
-                for j in 0usize..r.count {
-                    values.push(self.arena.field(other, j)!);
+                let right_unit = right == ComptimeVal.UNIT or right.as_term_id() == TermId.val_unit;
+                if not right_unit {
+                    let other = self.object(right)!;
+                    let r = self.arena.row(other)!;
+                    if left_unit {
+                        kind = if r.kind == ArenaObjKind.STRUCT { ArenaObjKind.TUPLE } else { r.kind }
+                    }
+                    for j in 0usize..r.count {
+                        values.push(self.arena.field(other, j)!);
+                    }
                 }
             }
 
-            let kind = if append { ArenaObjKind.TUPLE } else { l.kind }
             return self.arena.aggregate(kind, i.ty, u32.MAX, values.as_slice());
         }
         if op == 18u8 {
@@ -141,7 +151,8 @@ impl:construction Vm {
         let row = self.arena.row(fields)!;
         return error ComptimeErr.InvalidValue while row.kind != ArenaObjKind.LIST
             and row.kind != ArenaObjKind.TUPLE
-            and row.kind != ArenaObjKind.STRUCT;
+            and row.kind != ArenaObjKind.STRUCT
+            and row.kind != ArenaObjKind.OBJECT;
         let result =
             self
                 .arena

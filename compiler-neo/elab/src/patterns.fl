@@ -680,8 +680,10 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         let decl_meta = fc.metadata(decl)! {
             _ => return error ElabErr.InvalidDeclaration,
         }
+        let is_dst_encoded = if decl_meta.encoding is enc? do { enc.is_dst(fc.pool) } else { false }
         return error ElabErr.InvalidPattern while borrowed
             and decl_meta.encoding.is_some()
+            and not is_dst_encoded
             and not bare
             and not v.children.is_empty();
         let encoded_positional =
@@ -717,7 +719,7 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
                 if not borrowed {
                     self.partial_move(shape, t, child)!;
                 }
-                let field = if borrowed { self.pointer_to(t) } else { t }
+                let field = if borrowed and not is_dst_encoded { self.pointer_to(t) } else { t }
                 fields[at].* = self.pattern(child, field, domains)!;
             }
         }
@@ -2713,7 +2715,14 @@ impl:patterns Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type
         return while not (self.input.hir.*.pat_tag(p).unwrap() matches .binding or .as_bind);
         let u = self.unit.*;
         let traits = luna_resolution
-            .classify_resource_traits(self.pt.*, subject, u.overlay, u.inf, u.ptc)! {
+            .classify_resource_traits(
+                self.pt.*,
+                subject,
+                u.overlay,
+                u.inf,
+                u.ptc,
+                .include_sync_markers = false,
+            )! {
             _ => return,
         }
         if traits.has_custom_drop and self.needs_move(field) {

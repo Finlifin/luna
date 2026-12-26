@@ -170,7 +170,8 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                         e => return error e,
                     }
                     let input = TypeRef.with_env(core, env);
-                    inputs.push(arena.try_freeze_application(fc.pool, input, metas, limit)!);
+                    let frozen_input = arena.try_freeze_application(fc.pool, input, metas, limit)!;
+                    inputs.push(self.reduce_type_call(frozen_input)!);
                 }
                 return null;
             },
@@ -180,6 +181,49 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         -- can still be unsolved, but associated inputs must be normalized
         -- before comparing explicit annotations or typing the lambda body.
         self.reduce_type_call(target)!
+    }
+
+    fn infer_closure_signature(
+        *self,
+        fn_formal: TermId,
+        signature: TypeRef,
+        metas: Slice<InferTermId>,
+        env: RuntimeEnvId,
+        inputs: Slice<TypeRef>,
+    ) -> !ElabErr void {
+        if self.infer_argument(fn_formal, signature, metas, env) is _! do {
+            return;
+        }
+        return error ElabErr.TypeMismatch while inputs.is_empty()
+            or fc.pool.tag_of(fn_formal) != RawTermTag.function
+            or fc.pool.tag_of(signature.core) != RawTermTag.function;
+        let count = fc.pool.extra_word(fn_formal, 1usize).unwrap().as(usize);
+        return error ElabErr.TypeMismatch while count != inputs.len()
+            or fc.pool.extra_word(signature.core, 1usize).unwrap().as(usize) != count
+            or fc.pool.extra_slice(fn_formal).len_usize()
+                != fc.pool.extra_slice(signature.core).len_usize();
+        for i in 2usize + count..fc.pool.extra_slice(fn_formal).len_usize() {
+            return error ElabErr.TypeMismatch while fc.pool.extra_word(fn_formal, i)
+                != fc.pool.extra_word(signature.core, i);
+        }
+        for i in 0usize..count {
+            let raw = fc.pool.extra_word(signature.core, 2usize + i).unwrap();
+            let opened = self.open_slot(TermId.from_raw(raw).unwrap(), 0u32)! {
+                _ => return error ElabErr.TypeMismatch,
+            }
+            let actual_param = self.component(signature, opened);
+            let eq = self.proven_equal(actual_param, inputs[i].*)!;
+            return error ElabErr.TypeMismatch while not eq;
+        }
+        let formal_ret_raw = fc.pool.extra_word(fn_formal, 0usize).unwrap();
+        let actual_ret_raw = fc.pool.extra_word(signature.core, 0usize).unwrap();
+        let formal_ret = self.open_slot(TermId.from_raw(formal_ret_raw).unwrap(), 0u32)! {
+            _ => return error ElabErr.TypeMismatch,
+        }
+        let actual_ret = self.open_slot(TermId.from_raw(actual_ret_raw).unwrap(), 0u32)! {
+            _ => return error ElabErr.TypeMismatch,
+        }
+        self.infer_argument(formal_ret, self.component(signature, actual_ret), metas, env)
     }
 
     fn closure_argument(
@@ -206,7 +250,7 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
         let value = result!;
         let actual = self.value_type(value);
         if not contextual {
-            self.infer_argument(formal, actual, metas, env)!;
+            self.infer_closure_signature(formal, actual, metas, env, inputs)!;
             return value;
         }
         let captured = fc.pool.tag_of(actual.core) == RawTermTag.contextual_closure;
@@ -216,7 +260,13 @@ impl:goals Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
             } else {
                 actual
             }
-            self.infer_argument(self.signature_term(formal, 1usize)!, signature, metas, env)!;
+            self.infer_closure_signature(
+                self.signature_term(formal, 1usize)!,
+                signature,
+                metas,
+                env,
+                inputs,
+            )!;
         }
         let context = if captured {
             self.component(actual, self.signature_term(actual.core, 0usize)!)

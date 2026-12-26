@@ -43,16 +43,67 @@ struct Binding {
 
 derive Clone, Copy for Binding;
 
-fn is_synthetic_optional(body: *BodyIr, id: ExprId, bindings: Slice<Binding>, .depth: u32 = 0u32) -> bool {
+fn is_comptime_temp_stmt(body: *BodyIr, id: ExprId) -> bool {
+    let v = BodyExprView<.body = body> { id: id }
+    let .local_write(.bind { local, value }) = v else { return false; }
+    let meta? = body.locals_slice().get(local.index()) else { return false; }
+    return true while meta.is_comptime;
+    let rv = BodyExprView<.body = body> { id: value }
+    rv match {
+        .constant(.comptime_value(_) or .type_value(_) or .term(_)) => true,
+        .local_read(src) =>
+            if body.locals_slice().get(src.index()) is sm? do { sm.is_comptime } else { false },
+        _ => false,
+    }
+}
+
+fn all_comptime_temp_stmts(body: *BodyIr, statements: ExtraSlice) -> bool {
+    for i in 0usize..statements.len_usize() {
+        let sid = extra_expr(body, statements, i)! {
+            _ => return false,
+        }
+        return false while not is_comptime_temp_stmt(body, sid);
+    }
+    true
+}
+
+fn is_synthetic_optional(
+    pool: ?*SemanticPool,
+    body: *BodyIr,
+    id: ExprId,
+    bindings: Slice<Binding>,
+    .depth: u32 = 0u32,
+) -> bool {
     return false while depth >= 32u32;
     let v = BodyExprView<.body = body> { id: id }
     v match {
         .reflection(.projection { op: .enum_variant_field_ptr, ... }) => true,
+        .call(_) or .call_witness(_) => {
+            let store? = pool else { return false; }
+            let ty? = body.ty_of(id) else { return false; }
+            var core = ty.core;
+            while store.tag_of(core) == .refinement {
+                let raw? = store.extra_word(core, 0usize) else { return false; }
+                let next? = TermId.from_raw(raw) else { return false; }
+                core = next;
+            }
+            return false while store.tag_of(core) != .optional;
+            let inner? = TermId.from_raw(store.data_of(core)) else { return false; }
+            store.tag_of(inner) == .pointer
+        },
         .control_flow(
             .scope { op: .unsafe_scope, child },
-        ) => is_synthetic_optional(body, child, bindings, .depth = depth + 1u32),
-        .control_flow(.block { statements, result: child?, ... })
-            if statements.is_empty() => is_synthetic_optional(body, child, bindings, .depth = depth + 1u32),
+        ) => is_synthetic_optional(pool, body, child, bindings, .depth = depth + 1u32),
+        .control_flow(.block { op, statements, result: child?, ... })
+            if statements.is_empty()
+                or op == .call_prep
+                or all_comptime_temp_stmts(body, statements) => is_synthetic_optional(
+            pool,
+            body,
+            child,
+            bindings,
+            .depth = depth + 1u32,
+        ),
         .local_read(local) => {
             for i in 0usize..bindings.len() {
                 let entry = bindings[i].*;
@@ -228,7 +279,9 @@ impl PendingView {
 
 -- Inverse of signatures.return_root for a single-receiver spec.
 fn receiver_term(pool: *SemanticPool, path: Place) -> !VerifyErr TermId {
-    return error VerifyErr.CfgMalformed while path.ordinal != 0u32 or path.root != .param or path.carried;
+    return error VerifyErr.CfgMalformed while path.ordinal != 0u32
+        or path.root != .param
+        or (path.carried and path.indirect == 0u32);
     var actual = pool.try_bound(0u32, path.ordinal, 2u32)! {
         _ => return error VerifyErr.CfgMalformed,
     }
@@ -303,7 +356,7 @@ fn view_step(
         .local_write(.bind { local, value }) or .local_write(.assign { local, value }) => {
             let meta = body.locals_slice().get(local.index()).ok_or(VerifyErr.CfgMalformed)!;
             return error VerifyErr.CfgMalformed while meta.is_param or meta.is_env_param;
-            if meta.is_comptime {
+            if meta.is_comptime or is_comptime_temp_stmt(body, id) {
                 return;
             }
             let pointer_carrier = if pool is store? do {
@@ -314,7 +367,7 @@ fn view_step(
             return error VerifyErr.CfgMalformed while meta.ty.core != TermId.ty_memory_view
                 and meta.ty.core != TermId.ty_str
                 and not pointer_carrier;
-            let synth_opt = is_synthetic_optional(body, value, scope.as_slice());
+            let synth_opt = is_synthetic_optional(pool, body, value, scope.as_slice());
             var paths = Vec<Place>.new();
             views(
                 pool,
@@ -451,6 +504,210 @@ fn spec_is_alloc_only_cell(fc: *Fcu, decl: DeclId) -> bool {
     false
 }
 
+fn body_atomic_effect_step(body: *BodyIr) -> ?Tuple<?Action, ?DeclId> {
+    let root? = body.root.* else { return null; }
+    var cur = root;
+    for _ in 0usize..16usize {
+        let v = BodyExprView<.body = body> { id: cur }
+        v match {
+            .spec_op(.atomic_effect { kind, ... }) => return (Action.decode(kind.as(u32)), null),
+            .control_flow(.ret(next?)) => cur = next,
+            .control_flow(.scope { op: .unsafe_scope, child }) => cur = child,
+            .control_flow(.block { statements, result: next?, ... }) if statements.is_empty() => cur = next,
+            .call(.simple { callee, ... }) or .call(.general { callee, ... }) => {
+                let target = BodyExprView<.body = body> { id: callee }
+                let .constant(.function(next_decl)) = target else { return null; }
+                return (null, next_decl);
+            },
+            _ => return null,
+        }
+    }
+    null
+}
+
+-- Inspect a `spec fn` body (local or mounted `.flimg`, without mutating `fc.decls`)
+-- to recognize direct wrappers around atomic memory effects such as `empty_effect()`,
+-- `system()`, `read(...)`, `write(...)`, `kill(...)`, `move(...)`, and `connect(...)`.
+struct BodyCloneWire {
+    words: Vec<u32>,
+    pos: usize = 0usize,
+}
+
+impl BodyCloneWire {
+    spec fn write_outcomes(*self) -> MemoryEffect =
+        modify(self) and kill(self.words.buffer()) and heap_effect();
+}
+
+impl luna_body_ir.BodyWordSink for BodyCloneWire {
+    assoc Err: Type = VerifyErr;
+
+    fn put(*self, word: u32) -> !VerifyErr void
+    where
+        outcomes self.write_outcomes(),
+    {
+        self.words.push(word);
+    }
+
+    fn put_term(*self, term: TermId) -> !VerifyErr void
+    where
+        outcomes self.write_outcomes(),
+    {
+        self.words.push(term.raw_u32());
+    }
+
+    fn put_env(*self, env: luna_pool.RuntimeEnvId) -> !VerifyErr void
+    where
+        outcomes self.write_outcomes(),
+    {
+        self.words.push(env.raw_u32());
+    }
+
+    fn put_decl(*self, decl: DeclId) -> !VerifyErr void
+    where
+        outcomes self.write_outcomes(),
+    {
+        self.words.push(decl.raw_u32());
+    }
+
+    fn put_symbol(*self, sym: luna_base.SymId) -> !VerifyErr void
+    where
+        outcomes self.write_outcomes(),
+    {
+        self.words.push(sym.raw_u32());
+    }
+}
+
+impl luna_body_ir.BodyWordSource for BodyCloneWire {
+    assoc Err: Type = VerifyErr;
+
+    fn get(*self) -> !VerifyErr u32 {
+        let idx = self.pos.*;
+        let w = self.words.get(idx).ok_or(VerifyErr.CfgMalformed)!;
+        self.pos.* = idx + 1usize;
+        w
+    }
+
+    fn resolve_term(*self, raw: u32) -> !VerifyErr TermId {
+        TermId.from_raw(raw).ok_or(VerifyErr.CfgMalformed)
+    }
+
+    fn resolve_env(*self, raw: u32) -> !VerifyErr luna_pool.RuntimeEnvId {
+        luna_pool.RuntimeEnvId.new(raw).ok_or(VerifyErr.CfgMalformed)
+    }
+
+    fn resolve_decl(*self, raw: u32) -> !VerifyErr DeclId {
+        DeclId.new(raw).ok_or(VerifyErr.CfgMalformed)
+    }
+
+    fn resolve_symbol(*self, raw: u32) -> !VerifyErr luna_base.SymId {
+        luna_base.SymId.new(raw).ok_or(VerifyErr.CfgMalformed)
+    }
+}
+
+fn clone_local_body(fc: *Fcu, decl: DeclId) -> ?BodyIr {
+    let guard? = fc.decls.body(decl) else { return null; }
+    var wire = BodyCloneWire { words: Vec<u32>.with_capacity(64usize) }
+    guard.view().write_words(wire.ref)! {
+        _ => return null,
+    }
+    BodyIr.read_words(wire.ref)! {
+        _ => return null,
+    }
+}
+
+fn spec_atomic_effect_kind(fc: *Fcu, start: DeclId) -> ?Action {
+    var decl = start;
+    for _ in 0usize..8usize {
+        return null while not oracle.is_spec_decl(fc, decl);
+        if fc.upstream(decl) is img? do {
+            let mapped_opt = img.body(decl.raw_u32() - img.decl_base.*)! {
+                _ => return null,
+            }
+            let mapped? = mapped_opt else { return null; }
+            let root_raw = mapped.word(2usize)! {
+                _ => return null,
+            }
+            return null while root_raw == u32.MAX;
+            let n = mapped.expr_count()! {
+                _ => return null,
+            }
+            let envs = mapped.word(7usize)! {
+                _ => return null,
+            }
+            let extra_len = mapped.word(8usize)! {
+                _ => return null,
+            }
+            return null while envs.as(usize) != 0usize and envs.as(usize) != n;
+            let extra_start = 32usize + 6usize * n + envs.as(usize);
+            let atomic_code = RawOp.mem_effect_atomic.code().as(u32);
+            let ret_code = RawOp.return_op.code().as(u32);
+            let unsafe_code = RawOp.unsafe_scope.code().as(u32);
+            let block_code = RawOp.block.code().as(u32);
+            let call_simple_code = RawOp.call_simple.code().as(u32);
+            let call_code = RawOp.call.code().as(u32);
+            let fn_code = RawOp.function.code().as(u32);
+            var cur = root_raw.as(usize);
+            var next_hop: ?DeclId = null;
+            for _ in 0usize..16usize {
+                return null while cur >= n;
+                let op_code = mapped.word(32usize + cur)! {
+                    _ => return null,
+                }
+                let x = mapped.word(32usize + n + 2usize * cur)! {
+                    _ => return null,
+                }
+                let y = mapped.word(32usize + n + 2usize * cur + 1usize)! {
+                    _ => return null,
+                }
+                if op_code == atomic_code {
+                    return Action.decode(x);
+                }
+                if op_code == ret_code or op_code == unsafe_code {
+                    return null while x == u32.MAX;
+                    cur = x.as(usize);
+                    continue;
+                }
+                if op_code == block_code {
+                    return null while x == u32.MAX or y.as(usize) >= extra_len.as(usize);
+                    let stmt_count = mapped.word(extra_start + y.as(usize))! {
+                        _ => return null,
+                    }
+                    return null while stmt_count != 0u32;
+                    cur = x.as(usize);
+                    continue;
+                }
+                if op_code == call_simple_code or op_code == call_code {
+                    return null while x.as(usize) >= n;
+                    let callee_op = mapped.word(32usize + x.as(usize))! {
+                        _ => return null,
+                    }
+                    return null while callee_op != fn_code;
+                    let callee_raw = mapped.word(32usize + n + 2usize * x.as(usize))! {
+                        _ => return null,
+                    }
+                    next_hop = fc.pool.mapped_decl_in(img.image_idx.*, callee_raw);
+                    break;
+                }
+                return null;
+            }
+            let hop? = next_hop else { return null; }
+            decl = hop;
+            continue;
+        }
+        let step_opt: ?Tuple<?Action, ?DeclId> = do {
+            let guard? = fc.decls.body(decl) else { return null; }
+            body_atomic_effect_step(guard.view())
+        }
+        let (found, next_decl)? = step_opt else { return null; }
+        if found is act? do {
+            return act;
+        }
+        let hop? = next_decl else { return null; }
+        decl = hop;
+    }
+    null
+}
+
 fn expand_spec_view_call(
     fc: *Fcu,
     pool: ?*SemanticPool,
@@ -528,9 +785,86 @@ fn views(
     let start_len = out.len();
     let v = BodyExprView<.body = body> { id: id }
     v match {
-        .call_witness(
-            _,
-        ) => abstract_view(pool.ok_or(VerifyErr.CfgMalformed)!, body, id, out, depth, bindings, symbolic)!,
+        .call_witness(w) => {
+            if symbolic.is_none() {
+                if fc is unit? do {
+                    let witness = body.witness_of(w.witness).ok_or(VerifyErr.CfgMalformed)!;
+                    let impl_opt: ?DeclId = witness.kind match {
+                        .frozen_impl(d) or .mounted_named_impl(d) => d,
+                        _ => null,
+                    }
+                    if impl_opt is impl_decl? do {
+                        let call = (calls.Call.read(body, id)!).ok_or(VerifyErr.CfgMalformed)!;
+                        if call.count() == 1usize {
+                            if call.function is fn_id? do {
+                                let head = BodyExprView<.body = body> { id: fn_id }
+                                if head is .call(.method { member, ... }) do {
+                                    let member_meta = unit.metadata(member)! {
+                                        _ => return error VerifyErr.CfgMalformed,
+                                    }
+                                    let impl_meta = unit.metadata(impl_decl)! {
+                                        _ => return error VerifyErr.CfgMalformed,
+                                    }
+                                    var target: ?DeclId = null;
+                                    for j in 0usize..impl_meta.associated.len_usize() {
+                                        let cand = unit.associated(impl_decl, j)! {
+                                            _ => continue,
+                                        }
+                                        let cand_meta = unit.metadata(cand)! {
+                                            _ => continue,
+                                        }
+                                        if cand_meta.name == member_meta.name {
+                                            target = cand;
+                                            break;
+                                        }
+                                    }
+                                    let arg = call.argument(body, 0usize)!;
+                                    if target is concrete_method? do {
+                                        if
+                                            (expand_spec_view_call(
+                                                unit,
+                                                pool,
+                                                body,
+                                                id,
+                                                concrete_method,
+                                                arg,
+                                                out,
+                                                depth,
+                                                bindings,
+                                                kill_kinds,
+                                            )!)
+                                        {
+                                            return;
+                                        }
+                                    }
+                                    -- Fallback for concrete single-argument `AsCell.as_cell`
+                                    -- implementations whose contract reduces to their input view.
+                                    if
+                                        unit.strings.get(member_meta.name) == "as_cell"
+                                            and body.ty_of(id).ok_or(VerifyErr.CfgMalformed)!.core
+                                                == TermId.ty_memory_view
+                                    {
+                                        views(
+                                            pool,
+                                            body,
+                                            arg,
+                                            out,
+                                            depth + 1u32,
+                                            .bindings = bindings,
+                                            .kill_kinds = kill_kinds,
+                                            .fc = fc,
+                                        )!;
+                                        sync_kill_kinds(kill_kinds, out.len());
+                                        return;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            abstract_view(pool.ok_or(VerifyErr.CfgMalformed)!, body, id, out, depth, bindings, symbolic)!;
+        },
         .call(.simple { ... }) or .call(.general { ... }) or .call(.planned { ... })
             if symbolic.is_none() => {
             let out_ty = body.ty_of(id).ok_or(VerifyErr.CfgMalformed)!.core;
@@ -617,10 +951,13 @@ fn views(
                 .kill_kinds = kill_kinds,
                 .fc = fc,
             )!,
-        .control_flow(.block { statements, result: operand?, ... }) => {
-            -- Only a complete spec body can introduce an accumulator.
-            -- Never ignore a mutation inside a nested operand.
-            return error VerifyErr.CfgMalformed while not allow_steps and not statements.is_empty();
+        .control_flow(.block { op, statements, result: operand?, ... }) => {
+            -- Only a complete spec body can introduce an accumulator, except
+            -- compiler-synthesized `call_prep` blocks and pure comptime temps.
+            return error VerifyErr.CfgMalformed while not allow_steps
+                and op != .call_prep
+                and not statements.is_empty()
+                and not all_comptime_temp_stmts(body, statements);
             var scope = Vec<Binding>.new();
             scope.extend_from_slice(bindings);
             for i in 0usize..statements.len_usize() {
@@ -689,7 +1026,7 @@ fn views(
                 base.as_slice(),
                 id,
                 scope.ref,
-                .unwrap_outer_optional = is_synthetic_optional(body, scrutinee, bindings),
+                .unwrap_outer_optional = is_synthetic_optional(pool, body, scrutinee, bindings),
             )!;
             for i in p.arms.start_usize()..p.arms.end_usize() {
                 let arm = body.arms_slice()[i].*;
@@ -785,7 +1122,27 @@ fn views(
                     return;
                 }
             }
-            views(pool, body, x, out, depth + 1u32, .bindings = bindings, .slot = true, .fc = fc)!;
+            views(
+                pool,
+                body,
+                x,
+                out,
+                depth + 1u32,
+                .bindings = bindings,
+                .slot = true,
+                .kill_kinds = kill_kinds,
+                .fc = fc,
+            )!;
+            if kill_kinds is kinds? do {
+                if operand is .spec_op(.cell { target: _, range: null }) do {
+                    sync_kill_kinds(kill_kinds, out.len());
+                    for i in start_len..out.len() {
+                        kinds.set(i, 1u8);
+                    }
+                } else {
+                    mark_cell_roots(out, start_len, kinds, true);
+                }
+            }
         },
         .memory(.unary { op: .read_ptr, value: x }) => {
             -- A receiver adjustment can introduce a temporary address.
@@ -1130,9 +1487,9 @@ fn effect_step(
     return error VerifyErr.MemoryBudgetExceeded(id) while depth >= 128u32;
     let node = BodyExprView<.body = body> { id: id }
     node match {
-        .unit_val => {},
+        .unit_val or .constant(_) => {},
         .control_flow(
-            .scope { op: .unsafe_scope, child },
+            .scope { op: .unsafe_scope or .discard_op, child },
         ) => effect_step(pool, body, child, scope, depth + 1u32, bindings, choices, .fc = fc)!,
         .control_flow(.block { statements, result, ... }) => {
             for i in 0usize..statements.len_usize() {
@@ -1154,11 +1511,11 @@ fn effect_step(
         .local_write(.bind { local, value }) or .local_write(.assign { local, value }) => {
             let meta = body.locals_slice().get(local.index()).ok_or(VerifyErr.CfgMalformed)!;
             return error VerifyErr.CfgMalformed while meta.is_param or meta.is_env_param;
-            if meta.is_comptime {
+            if meta.is_comptime or is_comptime_temp_stmt(body, id) {
                 return;
             }
             if meta.ty.core != TermId.ty_memory_effect {
-                let synth_opt = is_synthetic_optional(body, value, bindings.as_slice());
+                let synth_opt = is_synthetic_optional(pool, body, value, bindings.as_slice());
                 var paths = Vec<Place>.new();
                 views(
                     pool,
@@ -1229,6 +1586,20 @@ fn collect(
     return error VerifyErr.MemoryBudgetExceeded(id) while depth >= 128u32;
     let v = BodyExprView<.body = body> { id: id }
     v match {
+        .control_flow(.ret(operand?)) if not requirement => {
+            collect(
+                pool,
+                body,
+                operand,
+                out,
+                depth + 1u32,
+                false,
+                .bindings = bindings,
+                .choices = choices,
+                .effect_bindings = effect_bindings,
+                .fc = fc,
+            )!;
+        },
         .control_flow(.block { statements, result: operand?, ... }) if not requirement => {
             if statements.is_empty() {
                 collect(
@@ -1301,7 +1672,7 @@ fn collect(
                 base.as_slice(),
                 id,
                 scope.ref,
-                .unwrap_outer_optional = is_synthetic_optional(body, scrutinee, bindings),
+                .unwrap_outer_optional = is_synthetic_optional(pool, body, scrutinee, bindings),
             )!;
             let mark = out.len();
             var restrict = false;
@@ -1389,6 +1760,30 @@ fn collect(
                         target: Place { root: .global, ordinal: member.raw_u32() },
                     },
                 );
+        },
+        .call(.simple { ... }) or .call(.general { ... }) or .call(.planned { ... }) if not requirement => {
+            let ty? = body.ty_of(id) else { return error VerifyErr.CfgMalformed; }
+            return error VerifyErr.CfgMalformed while ty.core != luna_pool.TermId.ty_memory_effect;
+            let unit = fc.ok_or(VerifyErr.CfgMalformed)!;
+            let site = (calls.Call.read(body, id)!).ok_or(VerifyErr.CfgMalformed)!;
+            let callee = site.callee.ok_or(VerifyErr.CfgMalformed)!;
+            let kind = spec_atomic_effect_kind(unit, callee).ok_or(VerifyErr.CfgMalformed)!;
+            if kind matches .empty or .system_event {
+                return error VerifyErr.CfgMalformed while site.count() != 0usize;
+                action(pool, body, id, kind, null, null, out, .bindings = bindings, .fc = fc)!;
+            } else if kind == .connect {
+                return error VerifyErr.CfgMalformed while site.count() != 2usize;
+                let a = site.argument(body, 0usize)!;
+                let b = site.argument(body, 1usize)!;
+                action(pool, body, id, kind, a, b, out, .bindings = bindings, .fc = fc)!;
+            } else if kind matches .read or .write or .kill or .move {
+                for i in 0usize..site.count() {
+                    let a = site.argument(body, i)!;
+                    action(pool, body, id, kind, a, null, out, .bindings = bindings, .fc = fc)!;
+                }
+            } else {
+                return error VerifyErr.CfgMalformed;
+            }
         },
         .control_flow(.branch { ... })
             if not requirement =>

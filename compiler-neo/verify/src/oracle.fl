@@ -72,6 +72,7 @@ struct Draft {
     callback_views: Vec<luna_pool.TermId> = Vec<luna_pool.TermId>.new(),
     callback_result_only: bool = false,
     default_bound: bool = false,
+    read_only_receiver: bool = false,
     default_signature: ?luna_pool.TermId = null,
     declared_bound: bool = false,
     parametric_returns: bool = false,
@@ -427,7 +428,8 @@ impl Draft {
                 let qualified = signatures.term(fc.pool, callable, 0usize)!;
                 d.empty_result =
                     luna_pool.all_closed(fc.pool, [qualified].as_slice())
-                        or luna_pool.all_closed(fc.pool, formals.as_slice());
+                        or luna_pool.all_closed(fc.pool, formals.as_slice())
+                        or element_origins.parameters(fc, qualified, .include_rigid = true)!.is_empty();
             }
         }
         d
@@ -647,7 +649,10 @@ impl Oracle {
         let local_private = not boundary(fc, id);
         let mounted = fc.decls.metadata(id).is_none();
         let caller_spec = is_spec_decl(fc, caller);
-        if local_private or mounted or caller_spec {
+        let concrete_trait_impl = (conformance.requirement(fc, id)!).is_some();
+        var receiver_read_only = false;
+        var verified_empty_return = false;
+        if local_private or mounted or caller_spec or concrete_trait_impl {
             if (published_scope(fc, caller, id)!) {
                 let cert = fc.certificate(id)! {
                     _ => return error VerifyErr.CfgMalformed,
@@ -693,10 +698,45 @@ impl Oracle {
                         }
                         return d;
                     }
+                    if concrete_trait_impl and s.contract_boundary != 0u8 {
+                        var checked = Draft.seed();
+                        let physical =
+                            s.words(value.words.as_slice(), 0usize).ok_or(VerifyErr.CfgMalformed)!;
+                        checked.decode(physical, .views = value.ref.effect_members)!;
+                        var mutates_receiver = false;
+                        for i in 0usize..checked.facts.len() {
+                            let f = checked.facts.get(i).unwrap();
+                            if
+                                f.place.root == .param
+                                    and f.place.ordinal == 0u32
+                                    and (f.action matches .write or .kill or .move)
+                            {
+                                mutates_receiver = true;
+                                break;
+                            }
+                        }
+                        receiver_read_only = not mutates_receiver;
+                        verified_empty_return = s.reachability.len() == 0u32;
+                    }
                 }
             }
         }
-        Draft.from_declaration(fc, id)
+        var d = Draft.from_declaration(fc, id)!;
+        if d.default_bound and receiver_read_only {
+            d.read_only_receiver = true;
+        }
+        if verified_empty_return {
+            var kept = Vec<Fact>.new();
+            for i in 0usize..d.facts.len() {
+                let f = d.facts.get(i).unwrap();
+                if f.action != .returned {
+                    kept.push(f);
+                }
+            }
+            d.facts = kept;
+            d.empty_result = true;
+        }
+        d
     }
 }
 

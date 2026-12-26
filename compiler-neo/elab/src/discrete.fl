@@ -222,13 +222,88 @@ fn leaf(b: *Binder, id: HirNodeId, width: u32, base: TermId) -> !ElabErr BitEnco
     bitvec_leaf(b, root, width, base, true)
 }
 
-fn analyze(b: *Binder, base_type: ?TermId, declared_width: ?u32) -> !ElabErr EncodingTable {
+fn digit_bit_count(text: str, start: u64, step: u32) -> !ElabErr u32 {
+    var total = 0u32;
+    var at = start;
+    while at < text.byte_length() {
+        let byte = text.byte(at).unwrap();
+        at += 1u64;
+        continue while byte == 95u8;
+        total = total.checked_add(step).ok_or(ElabErr.InvalidPattern)!;
+    }
+    total
+}
+
+fn dst_variant_width(b: *Binder, id: HirNodeId) -> !ElabErr u32 {
+    let h = b.input.hir.*;
+    let variant = h.node(id).unwrap();
+    return error ElabErr.InvalidPattern while variant.flags != 4u16;
+    let root = h.child(id, 0usize).ok_or(ElabErr.InvalidPattern)!;
+    let node = h.node(root).unwrap();
+    let .pattern(pat) = node.element else { return error ElabErr.InvalidPattern; }
+    return error ElabErr.InvalidPattern while h.pat_tag(pat) != .bitvec_pat;
+    let strings = b.fc.*.strings;
+    let token = strings.get(node.token.ok_or(ElabErr.InvalidPattern)!).ok_or(ElabErr.InvalidPattern)!;
+    let step = token.byte(1u64).ok_or(ElabErr.InvalidPattern)! match {
+        98u8 or 66u8 => 1u32,
+        111u8 or 79u8 => 3u32,
+        120u8 or 88u8 => 4u32,
+        _ => return error ElabErr.InvalidPattern,
+    }
+    var total = digit_bit_count(token, 2u64, step)!;
+    for i in 0usize..node.children.len_usize() {
+        let edge = h.child(root, i).unwrap();
+        let child = h.node(edge).unwrap();
+        let .pattern(p) = child.element else { return error ElabErr.InvalidPattern; }
+        h.pat_tag(p).ok_or(ElabErr.InvalidPattern)! match {
+            .typed_pat => {
+                let field = b.resolve(b.child(edge, 1usize)!)!;
+                return error ElabErr.InvalidPattern while b.fc.*.pool.tag_of(field) != .primitive_bitvec;
+                let seg_width = width_of(b, field)!;
+                total = total.checked_add(seg_width).ok_or(ElabErr.InvalidPattern)!;
+            },
+            .const_pat => {
+                let key = child.token.ok_or(ElabErr.InvalidPattern)!;
+                let part = digit_bit_count(strings.get(key).ok_or(ElabErr.InvalidPattern)!, 0u64, step)!;
+                total = total.checked_add(part).ok_or(ElabErr.InvalidPattern)!;
+            },
+            _ => return error ElabErr.InvalidPattern,
+        }
+    }
+    return error ElabErr.InvalidPattern while total == 0u32 or total > 128u32;
+    total
+}
+
+fn analyze(b: *Binder, base_type: ?TermId, declared_width: ?u32, .is_dst: bool = false) -> !ElabErr EncodingTable {
     let base = base_type.ok_or(ElabErr.InvalidType)!;
     let width = width_of(b, base)!;
     return error ElabErr.InvalidType while declared_width.unwrap_or(width) != width;
-    var table = EncodingTable.new(width).ok_or(ElabErr.InvalidType)!;
     var variants = Vec<HirNodeId>.new();
     infra_headers.leaves(b.input.*, b.owner.node.*, variants.ref, 0u32)!;
+    if is_dst {
+        return error ElabErr.InvalidPattern while variants.is_empty();
+        var widths = Vec<u32>.new();
+        var max_width = width;
+        for i in 0usize..variants.len() {
+            let vw = dst_variant_width(b, variants.get(i).unwrap())!;
+            return error ElabErr.InvalidPattern while vw % width != 0u32;
+            widths.push(vw);
+            if vw > max_width {
+                max_width = vw;
+            }
+        }
+        var table = EncodingTable.new_dst(width, max_width).ok_or(ElabErr.InvalidType)!;
+        for i in 0usize..variants.len() {
+            let vid = variants.get(i).unwrap();
+            let vw = widths.get(i).unwrap();
+            let root = b.input.hir.*.child(vid, 0usize).ok_or(ElabErr.InvalidPattern)!;
+            var item = bitvec_leaf(b, root, vw, base, false)!;
+            item.var_width = vw;
+            return error ElabErr.InvalidPattern while not table.append(item);
+        }
+        return table;
+    }
+    var table = EncodingTable.new(width).ok_or(ElabErr.InvalidType)!;
     for i in 0usize..variants.len() {
         let item = leaf(b, variants.get(i).unwrap(), width, base)!;
         return error ElabErr.InvalidPattern while not table.append(item);

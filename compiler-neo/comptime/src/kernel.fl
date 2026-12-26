@@ -602,17 +602,20 @@ impl Vm {
         var step = inst;
         return error ComptimeErr.InvalidBody while not self.pool.*.contains(inst.ty);
         let tag = self.pool.*.tag_of(inst.ty);
-        if f.instance.is_some() or tag == RawTermTag.comptime_call {
+        let needs_instance_resolve = f.instance.is_some() or tag == RawTermTag.comptime_call;
+        if needs_instance_resolve or not luna_pool.all_closed(self.pool.*, [inst.ty].as_slice()) {
             step.ty = self.resolve_operand(f, inst.ty, 0u32)#!;
-            if inst.op == RawOp.type_value.code() or inst.op == RawOp.comptime_value.code() {
-                step.x =
-                    self
-                        .resolve_operand(f, TermId.from_raw(inst.x).ok_or(ComptimeErr.InvalidBody)!, 0u32)#!
-                        .raw_u32();
-            }
-            if inst.op == RawOp.intrinsic_op.code() and not tail.is_empty() {
-                step.y =
-                    self.specialize(f, TermId.from_raw(inst.y).ok_or(ComptimeErr.InvalidBody)!)!.raw_u32();
+            if needs_instance_resolve {
+                if inst.op == RawOp.type_value.code() or inst.op == RawOp.comptime_value.code() {
+                    step.x =
+                        self
+                            .resolve_operand(f, TermId.from_raw(inst.x).ok_or(ComptimeErr.InvalidBody)!, 0u32)#!
+                            .raw_u32();
+                }
+                if inst.op == RawOp.intrinsic_op.code() and not tail.is_empty() {
+                    step.y =
+                        self.specialize(f, TermId.from_raw(inst.y).ok_or(ComptimeErr.InvalidBody)!)!.raw_u32();
+                }
             }
         }
         let value = self.operation(f, step, tail)#!;

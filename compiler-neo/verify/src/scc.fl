@@ -139,8 +139,14 @@ struct PrivateGroup {
 -- calls as well as function-value references conservatively because
 -- the caller has no verified CFG yet.
 pub fn uses_local_summary(fc: *Fcu, owner: DeclId, .unavailable: ?Slice<usize> = null) -> !VerifyErr bool {
-    let guard = fc.decls.body(owner).ok_or(VerifyErr.CfgMalformed)!;
-    let body = guard.view();
+    let snap: ?BodyIr = do {
+        let guard = fc.decls.body(owner).ok_or(VerifyErr.CfgMalformed)!;
+        guard.view().try_snapshot()! {
+            _ => return error VerifyErr.CfgMalformed,
+        }
+    }
+    let owned = snap.ok_or(VerifyErr.CfgMalformed)!;
+    let body = owned.ref;
     let owner_meta = fc.metadata(body.owner.*)! {
         _ => return error VerifyErr.CfgMalformed,
     }

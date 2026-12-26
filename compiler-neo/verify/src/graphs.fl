@@ -17,6 +17,77 @@ struct ClosureScope {
 
 derive Clone, Copy for ClosureScope;
 
+fn struct_fields_return_allowed(
+    obs: Slice<Fact>,
+    explicit_return: bool,
+    p: Place,
+    id: ExprId,
+    fc: ?*luna_fcu.Fcu,
+    body: ?*luna_body_ir.BodyIr,
+    .depth: u32 = 0u32,
+) -> !VerifyErr bool {
+    return false while depth >= 4u32 or not explicit_return;
+    let unit? = fc else { return false; }
+    let ir? = body else { return false; }
+    var st = alias_domain.PlaceStorage {}
+    var lookup = p;
+    if
+        p.depth >= 1u32
+            and (p.root matches .param or .env_param)
+            and builtin.math.bit_and(p.indirect.wrapping_shr(p.depth - 1u32), 1u32) != 0u32
+    {
+        let root_place = Place { root: p.root, ordinal: p.ordinal }
+        lookup = if p.depth == 1u32 { root_place } else { p.tail(p.depth - 1u32, root_place, id)! }
+    }
+    return false while not alias_domain.resolve_place_storage(unit, ir, lookup, st.ref);
+    let .direct_slot { ty, owner_ty: _ } = st.region else { return false; }
+    let pool = unit.pool;
+    let rt = alias_domain.resolve_in_env(pool, ty, st.env.as_slice());
+    return false while not (pool.tag_of(rt.core) matches .nominal or .nominal_nullary);
+    let decl? = luna_resolution.nominal_head(unit, rt.core) else { return false; }
+    let meta = unit.metadata(decl)! {
+        _ => return false,
+    }
+    return false while meta.kind != .structure or meta.has_quote_params or meta.fields.is_empty();
+    var args = Vec<luna_pool.TermId>.new();
+    return false while not alias_domain
+        .resolve_nominal_args(pool, rt.core, rt.env, args.ref, .reject_captured_bound = true);
+    var checked_view_field = false;
+    let empty = Slice<luna_pool.TermId>.empty();
+    for fi in 0usize..meta.fields.len_usize() {
+        let raw_fty? = unit.field_type(decl, fi) else { return false; }
+        let fty = alias_domain.resolve_in_env(pool, raw_fty, args.as_slice());
+        continue while element_origins.scalar(pool, fty.core);
+        continue while fty.env.is_empty()
+            and not memory_effects.carries_view(unit, luna_pool.TypeRef.pure_core(fty.core), 0u32)
+            and not alias_domain.nominal_has_memory_view_spec(unit, fty.core, empty, 0u32);
+        checked_view_field = true;
+        let fp = p.project(fi.as(u32), id)!;
+        let field_fact = Fact { action: .returned, place: fp }
+        continue while field_fact.permits(obs);
+        var direct_ok = false;
+        for j in 0usize..obs.len() {
+            let ob = obs[j].*;
+            continue while ob.action != .returned;
+            if (signatures.direct_projection(ob.place, fp)!) {
+                direct_ok = true;
+                break;
+            }
+        }
+        continue while direct_ok;
+        return false while not struct_fields_return_allowed(
+            obs,
+            explicit_return,
+            fp,
+            id,
+            fc,
+            body,
+            .depth = depth + 1u32,
+        )!;
+    }
+    checked_view_field
+}
+
 struct ResourceGraph {
     default_signature: ?luna_pool.TermId = null,
     aliases: alias_domain.AliasMemo = alias_domain.AliasMemo {},
@@ -212,40 +283,15 @@ impl ResourceGraph {
         body: ?*luna_body_ir.BodyIr,
         .depth: u32 = 0u32,
     ) -> !VerifyErr bool {
-        return false while depth >= 4u32 or not self.explicit_return.*;
-        let unit? = fc else { return false; }
-        let ir? = body else { return false; }
-        var st = alias_domain.PlaceStorage {}
-        return false while not alias_domain.resolve_place_storage(unit, ir, p, st.ref);
-        let .direct_slot { ty, owner_ty: _ } = st.region else { return false; }
-        let pool = unit.pool;
-        let rt = alias_domain.resolve_in_env(pool, ty, st.env.as_slice());
-        return false while not (pool.tag_of(rt.core) matches .nominal or .nominal_nullary);
-        let decl? = luna_resolution.nominal_head(unit, rt.core) else { return false; }
-        let meta = unit.metadata(decl)! {
-            _ => return false,
-        }
-        return false while meta.kind != .structure or meta.has_quote_params or meta.fields.is_empty();
-        var args = Vec<luna_pool.TermId>.new();
-        return false while not alias_domain
-            .resolve_nominal_args(pool, rt.core, rt.env, args.ref, .reject_captured_bound = true);
-        var checked_view_field = false;
-        let empty = Slice<luna_pool.TermId>.empty();
-        for fi in 0usize..meta.fields.len_usize() {
-            let raw_fty? = unit.field_type(decl, fi) else { return false; }
-            let fty = alias_domain.resolve_in_env(pool, raw_fty, args.as_slice());
-            continue while element_origins.scalar(pool, fty.core);
-            continue while fty.env.is_empty()
-                and not memory_effects.carries_view(unit, luna_pool.TypeRef.pure_core(fty.core), 0u32)
-                and not alias_domain.nominal_has_memory_view_spec(unit, fty.core, empty, 0u32);
-            checked_view_field = true;
-            let fp = p.project(fi.as(u32), id)!;
-            let field_fact = Fact { action: .returned, place: fp }
-            continue while field_fact.permits(self.obligations.as_slice());
-            return false while not self
-                .permits_struct_fields_return(fp, id, fc, body, .depth = depth + 1u32)!;
-        }
-        checked_view_field
+        struct_fields_return_allowed(
+            self.obligations.as_slice(),
+            self.explicit_return.*,
+            p,
+            id,
+            fc,
+            body,
+            .depth = depth,
+        )
     }
 
     -- An empty origin set supplies no receiver coordinate in the caller.
@@ -275,21 +321,59 @@ impl ResourceGraph {
     fn permits_default_allocation_kill(
         *self,
         f: Fact,
+        id: ExprId,
         fc: ?*luna_fcu.Fcu,
         body: ?*luna_body_ir.BodyIr,
     ) -> !VerifyErr bool {
         let p = f.place;
-        return false while p.root != .param or f.target != Place.ALLOC_ONLY_KILL;
+        return false while p.root != .param;
         let unit? = fc else { return false; }
-        return false while self.scope.*.is_some()
-            or not alias_domain.abstract_pointer_input(unit.pool, self.default_signature.*, p.ordinal.as(usize));
+        return false while self.scope.*.is_some();
         let ir? = body else { return false; }
         let typed? = alias_domain.scoped_formal(ir, p.root, p.ordinal, self.scope.*) else { return false; }
         let carrier = memory_flow.argument_carrier(unit.pool, typed.core)!;
+        var abstract_param =
+            alias_domain.abstract_pointer_input(unit.pool, self.default_signature.*, p.ordinal.as(usize));
+        if not abstract_param {
+            if self.requirement.* is req? do {
+                let req_sig = signatures.Signature.declared(unit, req)!;
+                abstract_param =
+                    alias_domain.abstract_pointer_input(unit.pool, req_sig.function, p.ordinal.as(usize));
+            }
+        }
         let paths = alias_domain.default_allocations(unit, self.drop_trait.*, carrier)!;
+        if
+            abstract_param
+                and self.requirement.*.is_some()
+                and p.depth == 0u32
+                and p.indirect == 0u32
+                and unit.pool.tag_of(carrier) == luna_pool.RawTermTag.pointer
+        {
+            return true while paths.is_empty();
+        }
+        return false while f.target != Place.ALLOC_ONLY_KILL or not abstract_param;
         var relative = p;
         relative.ordinal = 0u32;
-        paths.as_slice().contains(relative.ref)
+        return true while paths.as_slice().contains(relative.ref);
+        if p.depth > 2u32 and builtin.math.bit_and(p.indirect, 1u32) != 0u32 {
+            let prefix_len = p.depth - 2u32;
+            let prefix_ind = p.indirect.wrapping_shr(2u32);
+            if prefix_ind == 0u32 {
+                let prefix = p.prefix(prefix_len, id)!;
+                var st = alias_domain.PlaceStorage {}
+                if alias_domain.resolve_place_storage(unit, ir, prefix, st.ref) {
+                    if st.region is .direct_slot { ty, owner_ty: _ } do {
+                        let pool = unit.pool;
+                        let resolved = alias_domain.resolve_in_env(pool, ty, st.env.as_slice());
+                        let field_ptr = pool.alloc_term(luna_pool.RawTermTag.pointer, resolved.core.raw_u32());
+                        let field_paths = alias_domain.default_allocations(unit, self.drop_trait.*, field_ptr)!;
+                        let suffix = p.tail(2u32, Place { root: .param, ordinal: 0u32 }, id)!;
+                        return true while field_paths.as_slice().contains(suffix.ref);
+                    }
+                }
+            }
+        }
+        false
     }
 
     fn record(
@@ -405,7 +489,7 @@ impl ResourceGraph {
                 .FootprintExceeded(
                     issue,
                 ) while fact.action == .kill and (p.root matches .param or .env_param)
-                    and not (self.permits_default_allocation_kill(fact, fc, body)!);
+                    and not (self.permits_default_allocation_kill(fact, id, fc, body)!);
             if p.root == .global or p.root == .tls {
                 return error VerifyErr.FootprintExceeded(issue) while fact.action != .returned;
             }
@@ -1284,7 +1368,8 @@ impl DependencyGraph {
                         at,
                         .alloc_only = fact.target == Place.ALLOC_ONLY_KILL,
                         .preserve_structural_root = preserve_structural_root
-                            or fact.target == Place.SPEC_VIEW_KILL,
+                            or fact.target == Place.SPEC_VIEW_KILL
+                            or fact.target == Place.ALLOC_ONLY_KILL,
                         .resources = resources,
                         .fc = fc,
                         .body = body,

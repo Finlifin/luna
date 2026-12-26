@@ -644,7 +644,7 @@ fn materialize_impls(
             infra_eval.flush_source_diags(unit.ref)#!;
             let root = checked!;
             if not is_comptime {
-                drop_evidence.collect(pt, unit.ref)! {
+                drop_evidence.collect(pt, synth_input, unit.ref)! {
                     .Missing(subject, err, capability, reason) => {
                         let printer = type_display.TypePrinter {
                             fc: fc,

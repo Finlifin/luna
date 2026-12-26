@@ -252,6 +252,14 @@ fn parameters(
             continue;
         }
         let owned = fields(fc, item)!;
+        if
+            owned.is_empty()
+                and fc.pool.tag_of(item) == RawTermTag.normal_form_type
+                and not luna_pool.all_closed(fc.pool, [item].as_slice())
+        {
+            out.push(item);
+            continue;
+        }
         pending.extend_from_slice(owned.as_slice());
     }
     out
@@ -265,12 +273,67 @@ struct Input {
 
 derive Clone, Copy for Input;
 
+fn key_matches_under_fn_binder(pool: *SemanticPool, candidate: TermId, keys: Slice<TermId>) -> bool {
+    return true while keys.contains(candidate.ref);
+    if pool.tag_of(candidate) matches .bound or .bound_large {
+        let (level, index, sort) = pool.bound_parts(candidate);
+        if level > 0u32 {
+            if pool.try_bound(level - 1u32, index, sort) is shifted! do {
+                return true while keys.contains(shifted.ref);
+            }
+        }
+    }
+    false
+}
+
+fn is_generic_return(pool: *SemanticPool, term: TermId) -> bool {
+    var cur = term;
+    for _ in 0usize..16usize {
+        let tag = pool.tag_of(cur);
+        return true while tag matches .bound or .bound_large or .rigid_type;
+        if tag == RawTermTag.optional {
+            let next? = TermId.from_raw(pool.data_of(cur)) else { return false; }
+            cur = next;
+            continue;
+        }
+        if tag matches .error_qualified or .effect_qualified or .refinement {
+            let raw? = pool.extra_word(cur, 0usize) else { return false; }
+            let next? = TermId.from_raw(raw) else { return false; }
+            cur = next;
+            continue;
+        }
+        if tag == RawTermTag.deferred_error_result {
+            let raw? = pool.extra_word(cur, 1usize) else { return false; }
+            let next? = TermId.from_raw(raw) else { return false; }
+            cur = next;
+            continue;
+        }
+        return false;
+    }
+    false
+}
+
 -- An input descriptor can carry elements in indirect storage that
 -- does not appear among its layout fields. An element can itself be
 -- a record containing the returned parameter. Follow only actual value
 -- fields inside that element, never pointers or phantom type arguments.
 fn carries_element(fc: *Fcu, input: TermId, keys: Slice<TermId>, proof: ?*PtcSolver) -> !VerifyErr bool {
     let pool = fc.pool;
+    var fn_candidate = input;
+    if pool.tag_of(fn_candidate) == RawTermTag.contextual_closure {
+        fn_candidate = term(pool, fn_candidate, 1usize)!;
+    } else if pool.tag_of(fn_candidate) == RawTermTag.closure_qualified {
+        fn_candidate = term(pool, fn_candidate, 0usize)!;
+    }
+    if pool.function_core(fn_candidate) is fn_core? do {
+        let ret = term(pool, fn_core, 0usize)!;
+        return true while key_matches_under_fn_binder(pool, ret, keys);
+        let nested = parameters(fc, ret, .proof = proof, .include_rigid = true)!;
+        for j in 0usize..nested.len() {
+            return true while key_matches_under_fn_binder(pool, nested.get(j).unwrap(), keys);
+        }
+        return false;
+    }
     return false while not (pool.tag_of(input) matches .nominal or .normal_form_type);
     let n = pool.extra_slice(input).len_usize();
     for i in 2usize..n {
@@ -421,7 +484,8 @@ fn abstract_inputs(fc: *Fcu, function: TermId) -> !VerifyErr Vec<Place> {
         } else {
             formal
         }
-        continue while pool.tag_of(inner) != RawTermTag.rigid_type;
+        continue while pool.tag_of(inner) != RawTermTag.rigid_type
+            and not (i == 0usize and open_parameter(pool, inner));
         if roots.is_empty() {
             let result = term(pool, function, 0usize)!;
             let keys = parameters(fc, result, .include_rigid = true)!;

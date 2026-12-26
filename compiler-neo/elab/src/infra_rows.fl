@@ -30,6 +30,17 @@ fn frame_base(file: input.UnitInput, decl: DeclId) -> !ElabErr u32 {
 impl:rows Binder {
     fn domain_sort(*self, id: HirNodeId, n: HirNode) -> u32 {
         return 2u32 while has(n.flags, 1u16);
+        if (n.element matches .clause(.parameter)) and n.name.is_none() {
+            return 2u32 while has(n.flags, 512u16);
+            let recv = self.receiver()! {
+                _ => return 1u32,
+            }
+            return when {
+                recv == TermId.ty_type => 0u32,
+                self.binds_formal(n.flags) => 1u32,
+                else => 2u32,
+            }
+        }
         return 0u32 while has(n.flags, 1024u16) or n.children.is_empty();
         let h = self.input.hir.*;
         let first = h.node(h.child(id, 0usize).unwrap()).unwrap();
@@ -134,6 +145,38 @@ impl:rows Binder {
             }
         }
         error ElabErr.UnknownName
+    }
+
+    fn formal_self(*self) -> !ElabErr TermId {
+        let input = self.input.*;
+        let hir = input.hir;
+        let owner = self.owner.*;
+        let count = hir.node(owner.node).unwrap().children.len_usize();
+        var index = 0u32;
+        for i in 0usize..count {
+            let node = hir.node(self.child(owner.node, i)!).unwrap();
+            if (node.element matches .clause(.clause_parameter)) and not has(node.flags, 1u16) {
+                index += 1u32;
+            }
+        }
+        for i in 0usize..count {
+            let edge = self.child(owner.node, i)!;
+            let node = hir.node(edge).unwrap();
+            continue while not (node.element matches .clause(.parameter));
+            continue while not self.binds_formal(node.flags);
+            if node.name.is_none() {
+                if owner.modifiers.is_comptime and self.quote_captures.*.is_some() {
+                    if self.evidence.* is unit? do {
+                        if self.fc.*.strings.lookup("self") is self_sym? do {
+                            return self.local_term(self_sym) while unit.owner.* == self.decl.*;
+                        }
+                    }
+                }
+                return self.formal_term(index, self.domain_sort(edge, node));
+            }
+            index += 1u32;
+        }
+        error ElabErr.InvalidType
     }
 
     -- Where-binders precede explicit compile-time formals. Their numbers
@@ -301,17 +344,37 @@ impl:rows Binder {
 
                 if not is_view and recv_tag != .resolved_module {
                     let resolved_receiver = self.resolve(base)!;
-                    decl =
-                        infra_inherent
-                            .lookup(
-                                self,
-                                resolved_receiver,
-                                name,
-                                false,
-                                .symbol = hir.node(base).unwrap().name,
-                            )!;
-                    receiver_type = resolved_receiver;
-                    types.push(resolved_receiver);
+                    if fc.pool.sort(resolved_receiver) == .comptime_val {
+                        let dom = self.value_domain(base, resolved_receiver)!.ok_or(ElabErr.UnknownName)!;
+                        decl = infra_inherent.lookup(self, dom, name, false)!;
+                        receiver_type = dom;
+                        types.push(dom);
+                        args.push(resolved_receiver);
+                    } else {
+                        let direct =
+                            infra_inherent
+                                .lookup(
+                                    self,
+                                    resolved_receiver,
+                                    name,
+                                    false,
+                                    .symbol = hir.node(base).unwrap().name,
+                                );
+                        direct match {
+                            found! => {
+                                decl = found;
+                                receiver_type = resolved_receiver;
+                                types.push(resolved_receiver);
+                            },
+                            error .UnknownName => {
+                                decl = infra_inherent.lookup(self, TermId.ty_type, name, false)!;
+                                receiver_type = TermId.ty_type;
+                                types.push(TermId.ty_type);
+                                args.push(resolved_receiver);
+                            },
+                            error err => return error err,
+                        }
+                    }
                 }
             }
         }

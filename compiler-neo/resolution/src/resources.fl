@@ -11,7 +11,7 @@ use overlay.ImplOverlay;
 use protocols.ResourceKind;
 use ptc.PtcSolver;
 use search.{Query, Search}
-use solver.{ResourceTraits, SelectOutcome}
+use solver.{NoNormalizer, ResourceTraits, SelectOutcome, TermNormalizer}
 use std.collections.HashMap;
 use std.mem.Allocator;
 use std.prelude.*;
@@ -111,14 +111,17 @@ where
     quote ia: lift *IA,
     PA :- Allocator,
     quote pa: lift *PA,
+    .N: Type = NoNormalizer,
+    requires N :- TermNormalizer,
 {
-    search: Search<OA, oa, IA, ia, PA, pa>,
+    search: Search<OA, oa, IA, ia, PA, pa, .N = N>,
     path: Vec<TypeRef>,
     custom_drops: Vec<TypeRef>,
     cache: HashMap<TypeRef, CachedWalk>,
     cached_drops: Vec<TypeRef>,
     declared_linear: bool = false,
     representation: ?TypeRef = null,
+    include_sync_markers: bool = true,
 }
 
 fn opposite_split_gate(gate: ImplRequirement) -> ?ImplRequirement {
@@ -130,7 +133,7 @@ fn opposite_split_gate(gate: ImplRequirement) -> ?ImplRequirement {
     }
 }
 
-impl Classifier<OA, oa, IA, ia, PA, pa>
+impl Classifier<OA, oa, IA, ia, PA, pa, .N = N>
 where
     OA :- Allocator,
     quote oa: lift *OA,
@@ -138,6 +141,8 @@ where
     quote ia: lift *IA,
     PA :- Allocator,
     quote pa: lift *PA,
+    N: Type,
+    requires N :- TermNormalizer,
 {
     fn evidence(*self, subject: TypeRef, key: ResourceKind) -> !ResourceErr bool {
         let (present, _) = self.evidence_at(subject, key, 0u32)!;
@@ -550,8 +555,8 @@ where
             return error ResourceErr.InvalidCopy(subject, .field_destructor) while fields.drop_fields;
             return error ResourceErr.InvalidCopy(subject, .missing_clone) while not clone;
         }
-        let send = self.evidence(subject, .send)!;
-        let sync = self.evidence(subject, .sync)!;
+        let send = if self.include_sync_markers.* { self.evidence(subject, .send)! } else { false }
+        let sync = if self.include_sync_markers.* { self.evidence(subject, .sync)! } else { false }
         let result = ResourceTraits {
             is_copy: copy,
             is_clone: clone,
@@ -595,6 +600,7 @@ pub fn classify_resource_traits(
     inf: *InferenceArena<.A = IA, .allocator = ia>,
     ptc: *PtcSolver<.A = PA, .allocator = pa>,
     .fuel: u32 = 65536u32,
+    .include_sync_markers: bool = true,
 ) -> !ResourceErr ResourceTraits
 where
     quote fcu: *Fcu,
@@ -605,7 +611,8 @@ where
     PA :- Allocator,
     quote pa: lift *PA,
 {
-    let report = resource_report(pt, ty, overlay, inf, ptc, .fuel = fuel)!;
+    let report =
+        resource_report(pt, ty, overlay, inf, ptc, .fuel = fuel, .include_sync_markers = include_sync_markers)!;
     report.traits
 }
 
@@ -616,6 +623,7 @@ pub fn resource_report(
     inf: *InferenceArena<.A = IA, .allocator = ia>,
     ptc: *PtcSolver<.A = PA, .allocator = pa>,
     .fuel: u32 = 65536u32,
+    .include_sync_markers: bool = true,
 ) -> !ResourceErr ResourceReport
 where
     quote fcu: *Fcu,
@@ -639,6 +647,61 @@ where
         custom_drops: Vec<TypeRef>.new(),
         cache: HashMap<TypeRef, CachedWalk>.new(),
         cached_drops: Vec<TypeRef>.new(),
+        include_sync_markers: include_sync_markers,
+    }
+    let result = classifier.universal(ty, 0u32)!;
+    ResourceReport {
+        representation: classifier.representation.unwrap_or(ty),
+        traits: result,
+        declared_linear: classifier.declared_linear,
+        custom_drops: classifier.custom_drops,
+    }
+}
+
+pub fn resource_report_with_normalizer(
+    pt: *PerThread<fcu>,
+    ty: TypeRef,
+    overlay: *ImplOverlay<.A = OA, .allocator = oa>,
+    inf: *InferenceArena<.A = IA, .allocator = ia>,
+    ptc: *PtcSolver<.A = PA, .allocator = pa>,
+    normalizer: *N,
+    .fuel: u32 = 65536u32,
+    .include_sync_markers: bool = true,
+) -> !ResourceErr ResourceReport
+where
+    quote fcu: *Fcu,
+    OA :- Allocator,
+    quote oa: lift *OA,
+    IA :- Allocator,
+    quote ia: lift *IA,
+    PA :- Allocator,
+    quote pa: lift *PA,
+    N: Type,
+    requires N :- TermNormalizer,
+{
+    let search = Search<
+        OA,
+        oa,
+        IA,
+        ia,
+        PA,
+        pa,
+        .N = N> {
+        unit: fcu,
+        world: overlay,
+        inf: inf,
+        ptc: ptc,
+        fuel: fuel,
+        local: pt.pool_local,
+        normalizer: normalizer,
+    }
+    var classifier = Classifier<OA, oa, IA, ia, PA, pa, .N = N> {
+        search: search,
+        path: Vec<TypeRef>.new(),
+        custom_drops: Vec<TypeRef>.new(),
+        cache: HashMap<TypeRef, CachedWalk>.new(),
+        cached_drops: Vec<TypeRef>.new(),
+        include_sync_markers: include_sync_markers,
     }
     let result = classifier.universal(ty, 0u32)!;
     ResourceReport {

@@ -2972,7 +2972,7 @@ fn abstract_pointer_input(pool: *SemanticPool, signature: ?TermId, index: usize)
     let formal = signatures.term(pool, callable, 2usize + index)! { _ => return false, }
     return false while pool.tag_of(formal) != RawTermTag.pointer;
     let target? = TermId.from_raw(pool.data_of(formal)) else { return false; }
-    element_origins.open_parameter(pool, target)
+    element_origins.open_parameter(pool, target) or pool.tag_of(target) == RawTermTag.rigid_type
 }
 
 -- The implicit mutation bound includes the backing allocation of a
@@ -3508,6 +3508,57 @@ fn kill_may_invalidate_view(
         return false;
     }
 
+    -- A pure allocation kill (`alloc_only`, e.g. `kill(base.*'cell)` from
+    -- `FieldOf.with_ref`) invalidates only heap allocations owned by `p`'s
+    -- pointee, never a separate direct pointer parameter `q` unless `p`'s
+    -- pointee is opaque/raw, owns a buffer of `q`'s pointee, or mutates an
+    -- enum/optional discriminant. Run this before `resolve_place_storage`,
+    -- which classifies an indirect step through a plain struct as
+    -- `.opaque_buffer`.
+    if
+        not same_param
+            and alloc_only
+            and p_is_opt_ptr
+            and q_is_opt_ptr
+            and q.depth == 0u32
+            and q.indirect == 0u32
+            and ((p.depth == 0u32 and p.indirect == 0u32)
+                or (p.depth == 1u32 and p.indirect == 1u32))
+    {
+        if
+            TermId.from_raw(fc.pool.data_of(p_opt_ptr_ty)) is a?
+                and TermId.from_raw(fc.pool.data_of(q_opt_ptr_ty)) is b?
+        do {
+            return false while not pointee_types_may_alias(fc, body, a, raw_p.env, b, raw_q.env);
+            let pa = peel_type(fc.pool, a);
+            let pb = peel_type(fc.pool, b);
+            return false while pa == pb;
+            if
+                not is_opaque_or_raw(fc.pool, pa, false)
+                    and not container_owns_buffer_of_elem(
+                        fc,
+                        pa,
+                        pb,
+                        Slice<TermId>.empty(),
+                        0u32,
+                        .body = body,
+                        .ty_env = raw_p.env,
+                        .drop_trait = drop_trait,
+                    )
+            {
+                let mutates_discriminant = if luna_resolution.nominal_head(fc, pa) is decl? do {
+                    let meta = fc.metadata(decl)! {
+                        _ => return true,
+                    }
+                    meta.kind matches .enumeration or .shared_storage
+                } else {
+                    fc.pool.tag_of(pa) matches .optional or .error_qualified or .deferred_error_result
+                }
+                return false while not mutates_discriminant;
+            }
+        }
+    }
+
     var sp = PlaceStorage {}
     let has_sp = resolve_place_storage(
         fc,
@@ -3640,6 +3691,40 @@ fn kill_may_invalidate_view(
         let b? = TermId.from_raw(fc.pool.data_of(q_opt_ptr_ty)) else { return true; }
         if not pointee_types_may_alias(fc, body, a, raw_p.env, b, raw_q.env) {
             return false;
+        }
+        if
+            alloc_only
+                and link.structural
+                and q.depth == 0u32
+                and ((p.depth == 0u32 and p.indirect == 0u32)
+                    or (p.depth == 1u32 and p.indirect == 1u32))
+        {
+            let pa = peel_type(fc.pool, a);
+            let pb = peel_type(fc.pool, b);
+            return false while pa == pb;
+            if
+                not is_opaque_or_raw(fc.pool, pa, false)
+                    and not container_owns_buffer_of_elem(
+                        fc,
+                        pa,
+                        pb,
+                        Slice<TermId>.empty(),
+                        0u32,
+                        .body = body,
+                        .ty_env = raw_p.env,
+                        .drop_trait = drop_trait,
+                    )
+            {
+                let mutates_discriminant = if luna_resolution.nominal_head(fc, pa) is decl? do {
+                    let meta = fc.metadata(decl)! {
+                        _ => return true,
+                    }
+                    meta.kind matches .enumeration or .shared_storage
+                } else {
+                    fc.pool.tag_of(pa) matches .optional or .error_qualified or .deferred_error_result
+                }
+                return false while not mutates_discriminant;
+            }
         }
         if has_sp and p.indirect == 0u32 and p.depth > 0u32 {
             if sp.region is .direct_slot { ty: p_slot_ty, owner_ty: _ } do {

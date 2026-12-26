@@ -190,6 +190,102 @@ fn append(
     }
 }
 
+fn tuple_is_known(fc: *Fcu, input: UnitInput, t: TermId) -> bool {
+    return true while empty(t);
+    let head? = ingest.builtin_binding(fc, input, "Tuple") else { return false; }
+    let pool = fc.pool;
+    return false while pool.tag_of(t) != RawTermTag.normal_form_type
+        or pool.extra_word(t, 0usize) != head.raw_u32();
+    for i in 2usize..pool.extra_slice(t).len_usize() {
+        let arg? = TermId.from_raw(pool.extra_word(t, i).unwrap()) else { return false; }
+        let items = pool.product_items(arg)! {
+            _ => return false,
+        }
+        let _ = items;
+    }
+    true
+}
+
+fn definition_concat(
+    state: *Expressions<fc, Phase>,
+    n: HirNode,
+    out: TypeRef,
+) -> !ElabErr ExprId where quote fc: *Fcu, Phase: Type {
+    return error ElabErr.InvalidCall while n.children.len() != 3u32;
+    let left = state.check(state.child(n, 1usize)!, null)!;
+    let right = state.check(state.child(n, 2usize)!, null)!;
+    let result = state.value_operand(out).ok_or(ElabErr.InvalidType)!;
+    let head = ingest.builtin_binding(fc, state.input.*, "Tuple").ok_or(ElabErr.InvalidDeclaration)!;
+    return error ElabErr.TypeMismatch while fc.pool.tag_of(result.core) != RawTermTag.normal_form_type
+        or fc.pool.extra_word(result.core, 0usize) != head.raw_u32();
+    state.emit(n, RawOp.list_concat, pack2(left.raw_u32(), right.raw_u32()), result)
+}
+
+fn specialize_concat(
+    state: *Expressions<fc, Phase>,
+    n: HirNode,
+    args: Slice<Argument>,
+    out: TypeRef,
+) -> !ElabErr ?ExprId where quote fc: *Fcu, Phase: Type {
+    let left = reflection_projections.argument(args, 0usize)!;
+    let right = reflection_projections.argument(args, 1usize)!;
+    let lhs = state.value_operand(state.value_type(left)).ok_or(ElabErr.InvalidType)!;
+    let rhs = state.value_operand(state.value_type(right)).ok_or(ElabErr.InvalidType)!;
+    return null while not tuple_is_known(fc, state.input.*, lhs.core)
+        or not tuple_is_known(fc, state.input.*, rhs.core);
+    let expected = state.value_operand(out).ok_or(ElabErr.InvalidType)!;
+    concat(state, state.unit.*.body, n.span, left, right, expected)!
+}
+
+fn concat(
+    state: *Expressions<fc, Phase>,
+    dest: *BodyIrBuilder,
+    span: ItemRelSpan,
+    left: ExprId,
+    right: ExprId,
+    expected: ?TypeRef,
+) -> !ElabErr ExprId where quote fc: *Fcu, Phase: Type {
+    let lhs =
+        state
+            .value_operand(dest.body.ty_of(left).ok_or(ElabErr.InvalidExpression)!)
+            .ok_or(ElabErr.InvalidType)!;
+    let rhs =
+        state
+            .value_operand(dest.body.ty_of(right).ok_or(ElabErr.InvalidExpression)!)
+            .ok_or(ElabErr.InvalidType)!;
+    var left_terms = Vec<TypeRef>.new();
+    if not empty(lhs.core) {
+        let row = state.shape(lhs)!;
+        return error ElabErr.TypeMismatch while row.element.is_some();
+        left_terms.extend_from_slice(row.fields.as_slice());
+    }
+    var right_terms = Vec<TypeRef>.new();
+    if not empty(rhs.core) {
+        let row = state.shape(rhs)!;
+        return error ElabErr.TypeMismatch while row.element.is_some();
+        right_terms.extend_from_slice(row.fields.as_slice());
+    }
+    var words = Vec<BodyOperand>.new();
+    let step_l = reflection_construction.unpack(state, dest, span, left, left_terms.as_slice(), words.ref)!;
+    let step_r = reflection_construction.unpack(state, dest, span, right, right_terms.as_slice(), words.ref)!;
+    var terms = Vec<TypeRef>.new();
+    terms.extend_from_slice(left_terms.as_slice());
+    terms.extend_from_slice(right_terms.as_slice());
+    let head = ingest.builtin_binding(fc, state.input.*, "Tuple").ok_or(ElabErr.InvalidDeclaration)!;
+    let result = state.literal_instance(head, terms.as_slice())!;
+    if expected is check? do {
+        return error ElabErr.TypeMismatch while check != result;
+    }
+    let value = dest
+        .packet_expr(RawOp.tuple, .word(words.len().as(u32)), words.as_slice(), result, .span = span)! {
+        _ => return error ElabErr.InvalidExpression,
+    }
+    let steps = [step_l, step_r];
+    dest.block(steps.as_slice(), value, result, .span = span)! {
+        _ => return error ElabErr.InvalidExpression,
+    }
+}
+
 test reflected_append_validates_the_type_observer_and_both_inputs {
     let sig =
         "pure comptime fn Extend(comptime T:Type, comptime E:Type) -> Type { "

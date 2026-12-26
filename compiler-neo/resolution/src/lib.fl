@@ -32,7 +32,7 @@ pub use protocols.{
     resolve_capability,
     resolve_pattern_view,
 }
-pub use resources.{CopyConflict, ResourceErr, ResourceReport, classify_resource_traits, resource_report}
+pub use resources.{CopyConflict, ResourceErr, ResourceReport, classify_resource_traits, resource_report, resource_report_with_normalizer}
 
 use obligations_tests;
 use protocol_tests;

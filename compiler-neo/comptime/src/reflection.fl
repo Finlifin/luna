@@ -9,6 +9,34 @@ use luna_pool.{PoolTypeIdWorld, RawTermTag, TermId, TypeRef}
 use std.prelude.*;
 use val.ComptimeVal;
 
+pub const SEL_ARRAY_FROM_LIST: u8 = 40u8;
+pub const SEL_STRUCT_FIELD_VISIBILITIES: u8 = 41u8;
+pub const SEL_STRUCT_FIELD_IS_VISIBLE: u8 = 42u8;
+pub const SEL_STRUCT_FIELD_BYTE_OFFSETS: u8 = 43u8;
+pub const SEL_STRUCT_IS_BIT_PACKED: u8 = 44u8;
+pub const SEL_STRUCT_IS_BYTE_PACKED: u8 = 45u8;
+pub const SEL_STRUCT_FIELD_DEFAULT_ENTRY: u8 = 46u8;
+pub const SEL_OBJECT_GET_ENTRY_AS: u8 = 47u8;
+pub const SEL_ENUM_ENCODING: u8 = 48u8;
+pub const SEL_ENUM_SYMBOL_VALUES: u8 = 49u8;
+pub const SEL_ENUM_BIT_WIDTH: u8 = 50u8;
+pub const SEL_ENUM_BIT_BASE_TYPE: u8 = 51u8;
+pub const SEL_ENUM_BIT_MASKS: u8 = 52u8;
+pub const SEL_ENUM_BIT_VALUES: u8 = 53u8;
+pub const SEL_ENUM_BIT_OFFSETS: u8 = 54u8;
+pub const SEL_UNION_FIELD_NAMES: u8 = 55u8;
+pub const SEL_UNION_FIELD_TYPES: u8 = 56u8;
+pub const SEL_UNION_FIELD_SPANS: u8 = 57u8;
+pub const SEL_UNION_FIELD_ATTRIBUTES: u8 = 58u8;
+pub const SEL_UNION_IS_C_ABI: u8 = 59u8;
+pub const SEL_STRUCT_FIELD_SPANS: u8 = 60u8;
+pub const SEL_RECORD_FIELD_SPANS: u8 = 61u8;
+pub const SEL_DECLARATION_SPAN: u8 = 62u8;
+pub const SEL_ENUM_VARIANT_SPANS: u8 = 63u8;
+pub const SEL_ENUM_VARIANT_FIELD_SPANS: u8 = 64u8;
+pub const SEL_IMPLICIT_SRC: u8 = 65u8;
+pub const SEL_EMIT_DIAGNOSTIC: u8 = 66u8;
+
 struct Staged {
     key: ComptimeVal,
     payload: ComptimeVal,
@@ -249,6 +277,75 @@ impl:reflection Vm {
             return self.build_impl(mut_input, i.ty)#;
         }
 
+        if i.op == RawOp.reflect_unary.code() and selector == SEL_ARRAY_FROM_LIST.as(u32) {
+            return self.eval_array_from_list(f, i, mut_input)#;
+        }
+        if i.op == RawOp.reflect_unary.code() and selector == SEL_OBJECT_GET_ENTRY_AS.as(u32) {
+            return self.eval_object_get_entry_as(f, i, mut_input)#;
+        }
+        if i.op == RawOp.reflect_unary.code() and selector == SEL_IMPLICIT_SRC.as(u32) {
+            return self.eval_implicit_src(i.ty);
+        }
+        if i.op == RawOp.reflect_unary.code() and selector == SEL_EMIT_DIAGNOSTIC.as(u32) {
+            return self.eval_emit_diagnostic(mut_input)#;
+        }
+        if
+            i.op == RawOp.reflect_unary.code()
+                and (selector == SEL_STRUCT_FIELD_IS_VISIBLE.as(u32)
+                    or selector == SEL_STRUCT_FIELD_DEFAULT_ENTRY.as(u32))
+        {
+            let tuple = self.object(mut_input)!;
+            let trow = self.arena.row(tuple)!;
+            return error ComptimeErr.InvalidValue while trow.count < 2usize;
+            let subj_val = self.arena.field(tuple, 0usize)!;
+            let subj = subj_val.as_term_id().ok_or(ComptimeErr.InvalidValue)!;
+            let idx = self.index_of(self.arena.field(tuple, 1usize)!)!;
+            if selector == SEL_STRUCT_FIELD_IS_VISIBLE.as(u32) {
+                var pkg_sym = 0u32;
+                var mod_sym = 0u32;
+                if trow.count >= 3usize {
+                    let ctx = self.object(self.arena.field(tuple, 2usize)!)!;
+                    let crow = self.arena.row(ctx)!;
+                    if crow.count >= 2usize {
+                        if self.index_of(self.arena.field(ctx, 0usize)!) is psym! do {
+                            pkg_sym = psym;
+                        }
+                        if self.index_of(self.arena.field(ctx, 1usize)!) is msym! do {
+                            mod_sym = msym;
+                        }
+                    }
+                }
+                let pool = self.pool.*;
+                let packed_words =
+                    [
+                        TermId.ty_unit.raw_u32(),
+                        u32.MAX,
+                        4u32,
+                        subj.raw_u32(),
+                        pool.alloc_term(RawTermTag.val_int, idx, .local = self.pool_local.*).raw_u32(),
+                        pool.alloc_term(RawTermTag.val_symbol, pkg_sym, .local = self.pool_local.*).raw_u32(),
+                        pool.alloc_term(RawTermTag.val_symbol, mod_sym, .local = self.pool_local.*).raw_u32(),
+                    ];
+                let packed = pool.intern(RawTermTag.val_nominal, 0u32, packed_words.as_slice(), .local = self.pool_local.*);
+                let req = HostObserveReq.reflect {
+                    op: i.op,
+                    selector: selector,
+                    subject: packed,
+                    key: idx,
+                    variant: u32.MAX,
+                }
+                return self.observed(req, i.ty)#;
+            }
+            let req = HostObserveReq.reflect {
+                op: i.op,
+                selector: selector,
+                subject: subj,
+                key: idx,
+                variant: u32.MAX,
+            }
+            return self.observed(req, i.ty)#;
+        }
+
         if i.op == RawOp.reflect_unary.code() and selector == RawOp.BOUNDED_STACK_BYTES.as(u32) {
             let fn_term = if mut_input.is_arena_handle() {
                 let obj = self.arena.row(mut_input)!;
@@ -358,6 +455,32 @@ impl:reflection Vm {
             }
         }
 
+        if i.op == RawOp.reflect_unary.code() {
+            if selector == SEL_DECLARATION_SPAN.as(u32) {
+                key = i.ty.raw_u32();
+            } else if
+                selector == SEL_STRUCT_FIELD_SPANS.as(u32)
+                    or selector == SEL_RECORD_FIELD_SPANS.as(u32)
+                    or selector == SEL_UNION_FIELD_SPANS.as(u32)
+                    or selector == SEL_ENUM_VARIANT_SPANS.as(u32)
+            {
+                if pool.tag_of(i.ty) == RawTermTag.normal_form_type and pool.extra_word(i.ty, 1usize) == 1u32 {
+                    key = pool.extra_word(i.ty, 2usize).unwrap_or(u32.MAX);
+                }
+            } else if selector == SEL_ENUM_VARIANT_FIELD_SPANS.as(u32) {
+                if pool.tag_of(i.ty) == RawTermTag.normal_form_type and pool.extra_word(i.ty, 1usize) == 1u32 {
+                    if TermId.from_raw(pool.extra_word(i.ty, 2usize).unwrap_or(u32.MAX)) is inner? do {
+                        if
+                            pool.tag_of(inner) == RawTermTag.normal_form_type
+                                and pool.extra_word(inner, 1usize) == 1u32
+                        {
+                            key = pool.extra_word(inner, 2usize).unwrap_or(u32.MAX);
+                        }
+                    }
+                }
+            }
+        }
+
         let req: HostObserveReq = if i.op == 123u8 and selector == 0u32 {
             .type_layout(subject)
         } else {
@@ -393,7 +516,7 @@ impl:reflection Vm {
                 if v.as_term_id() is term? do {
                     return error ComptimeErr.InvalidValue while not pool.contains(term);
 
-                    if pool.tag_of(term) matches .val_record or .val_opt_some {
+                    if pool.tag_of(term) matches .val_record or .val_opt_some or .val_nominal {
                         return self.arena.materialize(pool, term);
                     }
                     if pool.tag_of(term) == RawTermTag.val_opt_none {
@@ -445,6 +568,138 @@ impl:reflection Vm {
         let result = comptime_side_effect(event)#!;
         return error ComptimeErr.CompileErrorEmitted while i.op == 140u8;
         result
+    }
+
+    fn eval_array_from_list(
+        *self,
+        f: Frame,
+        i: Inst,
+        packet: ComptimeVal,
+    ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
+        let tup = self.object(packet)!;
+        let trow = self.arena.row(tup)!;
+        return error ComptimeErr.InvalidValue while trow.count != 3usize;
+        let n_val = self.arena.field(tup, 1usize)!;
+        let expected_len = self.index_of(n_val)!.as(usize);
+        let items_val = self.object(self.arena.field(tup, 2usize)!)!;
+        let irow = self.arena.row(items_val)!;
+        return error ComptimeErr.IndexOutOfBounds while irow.count != expected_len;
+        let resolved_ty = self.resolve_operand(f, i.ty, 0u32)#!;
+        let out = self.arena.allocate(ArenaObjKind.LIST, resolved_ty, u32.MAX, expected_len, 0usize)!;
+        for j in 0usize..expected_len {
+            let elem = self.arena.field(items_val, j)!;
+            self.arena.replace(out, j, elem)!;
+        }
+        out
+    }
+
+    fn is_integer_domain(*self, t: TermId) -> bool {
+        t == TermId.ty_integer
+            or t == TermId.ty_usize
+            or t == TermId.ty_isize
+            or self.pool.*.integer_shape(t).is_some()
+    }
+
+    fn is_float_domain(*self, t: TermId) -> bool {
+        t matches .ty_float or .ty_f16 or .ty_bf16 or .ty_f32 or .ty_f64
+    }
+
+    fn entry_domain_compatible(*self, actual: TermId, wanted: TermId) -> bool {
+        return true while actual == wanted or wanted == TermId.ty_any or actual == TermId.ty_any;
+        return true while actual == TermId.ty_integer and self.is_integer_domain(wanted);
+        return true while actual == TermId.ty_float and self.is_float_domain(wanted);
+        false
+    }
+
+    fn eval_object_get_entry_as(
+        *self,
+        f: Frame,
+        i: Inst,
+        packet: ComptimeVal,
+    ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
+        let tup = self.object(packet)!;
+        let trow = self.arena.row(tup)!;
+        return error ComptimeErr.InvalidValue while trow.count != 3usize;
+        let raw_ty = self.arena.field(tup, 0usize)!.as_term_id().ok_or(ComptimeErr.InvalidValue)!;
+        let wanted = self.resolve_operand(f, raw_ty, 0u32)#!;
+        let obj = self.object(self.arena.field(tup, 1usize)!)!;
+        let key = self.index_of(self.arena.field(tup, 2usize)!)!;
+        let orow = self.arena.row(obj)!;
+        return error ComptimeErr.InvalidValue while orow.kind != ArenaObjKind.OBJECT;
+        let pool = self.pool.*;
+
+        var found: ?ComptimeVal = null;
+        for offset in 0usize..orow.count {
+            let j = orow.count - offset - 1usize;
+            continue while self.arena.data.get(orow.words + j) != key;
+            let stored_ty =
+                TermId
+                    .from_raw(self.arena.data.get(orow.words + orow.count + j).unwrap())
+                    .unwrap_or(TermId.ty_any);
+            let stored_val = self.arena.field(obj, j)!;
+            if self.entry_domain_compatible(stored_ty, wanted) {
+                found = self.unpack(stored_val, wanted)!;
+            } else if pool.tag_of(wanted) == RawTermTag.optional {
+                let inner = TermId.from_raw(pool.data_of(wanted)).ok_or(ComptimeErr.InvalidValue)!;
+                let is_absent = stored_val.imm_subtag() == ComptimeVal.IMM_NULL
+                    or (stored_val.as_term_id() match {
+                        st? => pool.tag_of(st) == RawTermTag.val_opt_none,
+                        null => false,
+                    });
+                if is_absent {
+                    found = ComptimeVal.null_of(wanted);
+                } else if self.entry_domain_compatible(stored_ty, inner) {
+                    let unwrapped = self.unpack(stored_val, inner)!;
+                    found = self.arena.aggregate(ArenaObjKind.OPTIONAL, wanted, u32.MAX, [unwrapped].as_slice())!;
+                }
+            }
+            break;
+        }
+
+        let matched_val? = found else {
+            return self.arena.allocate(ArenaObjKind.OBJECT, TermId.ty_object, u32.MAX, 0usize, 0usize);
+        }
+        let out = self.arena.allocate(ArenaObjKind.OBJECT, TermId.ty_object, u32.MAX, 1usize, 2usize)!;
+        let row = self.arena.row(out)!;
+        self.arena.data[row.words].* = 0u32;
+        self.arena.data[row.words + 1usize].* = wanted.raw_u32();
+        self.arena.replace(out, 0usize, matched_val)!;
+        out
+    }
+
+    fn eval_implicit_src(*self, span_ty: TermId) -> !ComptimeErr ComptimeVal {
+        self.replayable.* = false;
+        let file_val = if self.implicit_site.* is (file, _)? do {
+            self.string_id(file)!
+        } else {
+            self.arena.allocate(ArenaObjKind.STR, TermId.ty_str, 0u32, 0usize, 0usize)!
+        }
+        let zero_u = self.arena.unsigned(0u64, TermId.ty_usize)!;
+        let zero_i = self.arena.signed(0i64, TermId.ty_isize)!;
+        let fields = [file_val, zero_u, zero_u, zero_i];
+        self.arena.aggregate(ArenaObjKind.STRUCT, span_ty, u32.MAX, fields.as_slice())
+    }
+
+    fn eval_emit_diagnostic(
+        *self,
+        packet: ComptimeVal,
+    ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr ComptimeVal {
+        let tup = self.object(packet)!;
+        let trow = self.arena.row(tup)!;
+        return error ComptimeErr.InvalidValue while trow.count != 5usize;
+        let level = self.index_of(self.arena.field(tup, 0usize)!)!;
+        let msg_raw = self.index_of(self.arena.field(tup, 1usize)!)!;
+        let msg = SymId.new(msg_raw).ok_or(ComptimeErr.InvalidValue)!;
+        let owner = luna_base.DeclId.new(0u32).unwrap();
+        let event: ComptimeSideEffect = if level == 0u32 {
+            .emit_compile_err { owner: owner, span: ItemRelSpan.SYNTHETIC, msg: msg }
+        } else {
+            .emit_compile_warn { owner: owner, span: ItemRelSpan.SYNTHETIC, msg: msg }
+        }
+        self.replayable.* = false;
+        let _ = comptime_side_effect(event)#!;
+        return error ComptimeErr.CompileErrorEmitted while level == 0u32;
+        ComptimeVal.UNIT
     }
 
     fn structure_fields(*self, def: luna_fcu.SynthDefinition) -> !ComptimeErr ComptimeVal {

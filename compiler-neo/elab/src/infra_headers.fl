@@ -404,7 +404,11 @@ fn fields(binder: *Binder, layout: ?NominalKind, encoding: ?luna_pool.EnumRepr) 
         for i in 0usize..variants.len() {
             let variant = variants.get(i).unwrap();
             let leaf = if encoding is repr? do { repr.leaf(binder.fc.*.pool, i) } else { null }
-            let width = if encoding is repr? do { repr.width } else { 0u32 }
+            let width = if leaf is entry? do {
+                if entry.var_width > 0u32 { entry.var_width } else { encoding.unwrap().width }
+            } else {
+                0u32
+            }
             variant_payloads(
                 binder,
                 variant,
@@ -452,7 +456,7 @@ fn source_fields(
     if attrs.discrete {
         if attrs.enum_base is base? do {
             if base != TermId.ty_symbol {
-                var table = discrete.analyze(binder.ref, base, attrs.enum_width)!;
+                var table = discrete.analyze(binder.ref, base, attrs.enum_width, .is_dst = attrs.enum_dst)!;
                 encoding = table.freeze(fc.pool, base).ok_or(ElabErr.InvalidType)!;
             }
         }
@@ -488,7 +492,11 @@ fn source_fields(
         for i in 0usize..variants.len() {
             let variant = variants.get(i).unwrap();
             let leaf = if encoding is repr? do { repr.leaf(fc.pool, i) } else { null }
-            let width = if encoding is repr? do { repr.width } else { 0u32 }
+            let width = if leaf is entry? do {
+                if entry.var_width > 0u32 { entry.var_width } else { encoding.unwrap().width }
+            } else {
+                0u32
+            }
             variant_payloads(
                 binder.ref,
                 variant,
@@ -558,7 +566,7 @@ fn header(
         .struct_def or .enum_def or .newtype_def or .union_def => {
             var encoding: ?luna_pool.EnumRepr = null;
             if attrs.discrete and attrs.enum_base != TermId.ty_symbol {
-                var table = discrete.analyze(binder.ref, attrs.enum_base, attrs.enum_width)!;
+                var table = discrete.analyze(binder.ref, attrs.enum_base, attrs.enum_width, .is_dst = attrs.enum_dst)!;
                 encoding = table.freeze(fc.pool, attrs.enum_base.unwrap()).ok_or(ElabErr.InvalidType)!;
             }
             let nominal = fields(binder.ref, attrs.layout, encoding)!;
