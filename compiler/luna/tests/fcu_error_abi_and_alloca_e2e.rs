@@ -435,3 +435,77 @@ fn main() -> i32 {
         }
     }
 }
+
+#[test]
+fn indirect_error_returns_do_not_load_the_whole_union() {
+    let dir = temp_case_dir("indirect_error");
+    let src = dir.join("main.fl");
+    fs::write(
+        &src,
+        r#"
+enum SampleErr { Missing }
+^attrs.layout.align(64)
+struct Packet { serial: u64, data: u64, }
+
+^attrs.compilation.inline_never
+fn receive(n: u64) -> !SampleErr ?Packet {
+    if n == 1u64 { return error SampleErr.Missing; }
+    if n == 2u64 { return null; }
+    return Packet { serial: n, data: 7u64 };
+}
+
+fn inspect(n: u64) -> u64 {
+    let packet? = receive(n)! { SampleErr.Missing => return 1u64 } else { return 2u64; }
+    packet.serial + packet.data
+}
+
+fn main() -> i32 {
+    if inspect(1u64) == 1u64 and inspect(2u64) == 2u64 and inspect(3u64) == 10u64 {
+        0i32
+    } else {
+        1i32
+    }
+}
+"#,
+    )
+    .unwrap();
+
+    for opt_level in [OptimizationLevel::O0, OptimizationLevel::O2] {
+        let opts = FcuBuildOptions {
+            opt_level,
+            lto_mode: LtoMode::None,
+            jobs: 2,
+            verify_modules: true,
+            ..FcuBuildOptions::default()
+        };
+        let ir = emit_artifact_path_fcu(
+            &src,
+            &sysroot_dir(),
+            shared_cache_dir(),
+            opts.clone(),
+            SingleModuleArtifact::LlvmIr,
+        )
+        .expect("emit LLVM IR");
+        let ir = String::from_utf8(ir).unwrap();
+        let receive = ir
+            .split("define ")
+            .skip(1)
+            .find(|f| f.lines().next().unwrap().contains("receive"))
+            .and_then(|f| f.split_once("\n}"))
+            .expect("receive body")
+            .0;
+        assert!(
+            receive.lines().next().unwrap().contains("sret("),
+            "{receive}"
+        );
+        assert!(
+            !receive.contains("load { i8, { [") && !receive.contains("insertvalue { i8, { ["),
+            "{receive}"
+        );
+        let bin = dir.join(format!("receive_{opt_level:?}"));
+        build_path_fcu(&src, &sysroot_dir(), shared_cache_dir(), &bin, opts)
+            .expect("build indirect returns");
+        let out = Command::new(bin).output().unwrap();
+        assert!(out.status.success(), "{opt_level:?}: {out:?}");
+    }
+}

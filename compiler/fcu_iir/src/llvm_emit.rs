@@ -5276,6 +5276,32 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             IirInstView::UnsafeScope(inner) => {
                 self.emit_inst_into(ctx, inner, dest_ptr, dest_byte_packed)
             }
+            IirInstView::ErrorWrap { conversion, value } => {
+                if dest_byte_packed {
+                    return self.emit_inst_into_via_tmp(ctx, id, dest_ptr, inst_ty_term);
+                }
+                self.emit_error_wrap(ctx, conversion, value, inst_ty_term, Some((dest_ptr, size)))?;
+                Ok(())
+            }
+            IirInstView::OptionalPresent(inner) if matches!(self.fcu.pool.view(inst_ty_term), TermData::Optional(t) if t != TermId::NEVER) =>
+            {
+                let TermData::Optional(t) = self.fcu.pool.view(inst_ty_term) else {
+                    unreachable!()
+                };
+                if self.fcu.has_option_case_impl(t) {
+                    return self.emit_inst_into(ctx, inner, dest_ptr, dest_byte_packed);
+                }
+                let tag_ptr = self
+                    .sink
+                    .build_struct_gep(inst_ty, dest_ptr, 0, "opt_tag_ptr");
+                let i1 = self.sink.define_type(LlvmTypeDesc::Int(1));
+                let tag = self.sink.const_int(i1, 1, false);
+                self.sink.build_store(tag, tag_ptr);
+                let payload = self
+                    .sink
+                    .build_struct_gep(inst_ty, dest_ptr, 1, "opt_payload");
+                self.emit_inst_into(ctx, inner, payload, dest_byte_packed)
+            }
             IirInstView::Block { stmts, result } => {
                 for s in stmts {
                     if ctx.terminated {
@@ -6976,6 +7002,102 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         let u = self.sink.const_undef(arr_ty);
         let u0 = self.sink.build_insert_value(u, lo, 0, "etid_lo");
         self.sink.build_insert_value(u0, hi, 1, "etid_hi")
+    }
+
+    /// Use the caller's fresh aligned destination for indirect results. Reloading an
+    /// over-aligned error union from a temporary lets SROA expand the entire byte
+    /// array into a chain of insertvalue instructions at every return site.
+    fn emit_error_wrap(
+        &mut self,
+        ctx: &mut FnEmitCtx<'_>,
+        conversion: ErrorConversion,
+        value: IirId,
+        inst_term: TermId,
+        dest: Option<(LlvmValId, u64)>,
+    ) -> Result<LlvmValId, EmitError> {
+        let inst_ty = self.lower_type(inst_term);
+        let mut val_term = ctx.unit.tys[value.index()].core;
+        let mut target = inst_term;
+        for ty in [&mut val_term, &mut target] {
+            for _ in 0..8 {
+                if let TermData::Computation { result, .. } = self.fcu.pool.view(*ty) {
+                    *ty = result;
+                } else {
+                    break;
+                }
+            }
+        }
+        let embed = conversion == ErrorConversion::Embed
+            || (conversion == ErrorConversion::Failure
+                && matches!(self.fcu.pool.view(val_term), TermData::ErrorResult { errors, .. } if !errors.is_empty()));
+        let row = match self.fcu.pool.view(target) {
+            TermData::ErrorResult { errors, result } if !errors.is_empty() && !embed => {
+                Some((errors, result))
+            }
+            _ => None,
+        };
+        let Some((errors, ok_term)) = row else {
+            let mut v = self.emit_inst(ctx, value)?;
+            if !ctx.terminated {
+                if embed {
+                    v = self.emit_error_coerce(v, val_term, target)?;
+                }
+                if let Some((slot, _)) = dest {
+                    self.sink.build_store(v, slot);
+                }
+            }
+            return Ok(v);
+        };
+        let tag_repr = self.error_tag_repr(&errors)?;
+        let canon_errs = self.canonical_error_order(errors)?;
+        let (tag, err_term) = match conversion {
+            ErrorConversion::Failure => (
+                Self::error_member_tag(&canon_errs, val_term)?,
+                Some(val_term),
+            ),
+            _ => (0, None),
+        };
+        let slot = if let Some((slot, size)) = dest {
+            self.emit_memset_zero_bytes(slot, size);
+            slot
+        } else {
+            let slot = self.sink.build_alloca(inst_ty, "err_tmp");
+            let zero = self.sink.const_null(inst_ty);
+            self.sink.build_store(zero, slot);
+            slot
+        };
+        self.emit_store_error_tag(tag_repr, inst_ty, slot, tag, err_term);
+        if self.is_void_term(val_term) {
+            self.emit_inst(ctx, value)?;
+        } else {
+            let pay_ptr = self.sink.build_struct_gep(inst_ty, slot, 1, "err_pay_ptr");
+            if conversion == ErrorConversion::Success
+                && matches!(ctx.unit.inst_view(value), Some(IirInstView::OptionalAbsent))
+                && val_term != ok_term
+                && let TermData::Optional(inner) = self.fcu.pool.view(ok_term)
+            {
+                // Ordinary absence is already zero. A niche may require a custom null.
+                if self.fcu.has_option_case_impl(inner) {
+                    let ty = self.lower_type(ok_term);
+                    let null = self.emit_option_case_null(ctx, inner, ty)?;
+                    if !ctx.terminated {
+                        self.sink.build_store(null, pay_ptr);
+                    }
+                }
+            } else if dest.is_some() && self.is_large_aggregate_term(val_term) {
+                self.emit_inst_into(ctx, value, pay_ptr, false)?;
+            } else {
+                let v = self.emit_inst(ctx, value)?;
+                if !ctx.terminated {
+                    self.sink.build_store(v, pay_ptr);
+                }
+            }
+        }
+        if dest.is_some() || ctx.terminated {
+            Ok(self.sink.const_undef(inst_ty))
+        } else {
+            Ok(self.sink.build_load(inst_ty, slot, "err_val"))
+        }
     }
 
     fn emit_store_error_tag(
@@ -11208,78 +11330,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 Ok(self.sink.build_insert_value(agg, v, 1, "opt_val"))
             }
             IirInstView::ErrorWrap { conversion, value } => {
-                let v = self.emit_inst(ctx, value)?;
-                let mut val_term = ctx.unit.tys[value.index()].core;
-                for _ in 0..8 {
-                    if let TermData::Computation { result, .. } = self.fcu.pool.view(val_term) {
-                        val_term = result;
-                    } else {
-                        break;
-                    }
-                }
-                let mut eff_inst_ty_term = inst_ty_term;
-                for _ in 0..8 {
-                    if let TermData::Computation { result, .. } =
-                        self.fcu.pool.view(eff_inst_ty_term)
-                    {
-                        eff_inst_ty_term = result;
-                    } else {
-                        break;
-                    }
-                }
-                if conversion == ErrorConversion::Embed
-                    || (conversion == ErrorConversion::Failure
-                        && matches!(
-                            self.fcu.pool.view(val_term),
-                            TermData::ErrorResult { errors, .. } if !errors.is_empty()
-                        ))
-                {
-                    return self.emit_error_coerce(v, val_term, eff_inst_ty_term);
-                }
-                let err_tag_info = match self.fcu.pool.view(eff_inst_ty_term) {
-                    TermData::ErrorResult { errors, result } if !errors.is_empty() => {
-                        let tag_repr = self.error_tag_repr(&errors)?;
-                        let canon_errs = self.canonical_error_order(errors)?;
-                        let (tag_idx, err_term) = match conversion {
-                            ErrorConversion::Success => (0u64, None),
-                            ErrorConversion::Failure => (
-                                Self::error_member_tag(&canon_errs, val_term)?,
-                                Some(val_term),
-                            ),
-                            ErrorConversion::Embed | ErrorConversion::Product => (0u64, None),
-                        };
-                        Some((tag_repr, tag_idx, err_term, result))
-                    }
-                    _ => None,
-                };
-                let Some((tag_repr, err_tag_idx, err_term, ok_result_term)) = err_tag_info else {
-                    return Ok(v);
-                };
-                let slot = self.sink.build_alloca(inst_ty, "err_tmp");
-                let zero = self.sink.const_null(inst_ty);
-                self.sink.build_store(zero, slot);
-                self.emit_store_error_tag(tag_repr, inst_ty, slot, err_tag_idx, err_term);
-                if !self.is_void_term(val_term) {
-                    let pay_val = if conversion == ErrorConversion::Success
-                        && matches!(ctx.unit.inst_view(value), Some(IirInstView::OptionalAbsent))
-                        && val_term != ok_result_term
-                        && matches!(self.fcu.pool.view(ok_result_term), TermData::Optional(_))
-                    {
-                        let ok_ll_ty = self.lower_type(ok_result_term);
-                        if let TermData::Optional(inner) = self.fcu.pool.view(ok_result_term)
-                            && self.fcu.has_option_case_impl(inner)
-                        {
-                            self.emit_option_case_null(ctx, inner, ok_ll_ty)?
-                        } else {
-                            self.sink.const_null(ok_ll_ty)
-                        }
-                    } else {
-                        v
-                    };
-                    let pay_ptr = self.sink.build_struct_gep(inst_ty, slot, 1, "err_pay_ptr");
-                    self.sink.build_store(pay_val, pay_ptr);
-                }
-                Ok(self.sink.build_load(inst_ty, slot, "err_val"))
+                self.emit_error_wrap(ctx, conversion, value, inst_ty_term, None)
             }
             IirInstView::EffectComputation { body, .. } => self.emit_inst(ctx, body),
             IirInstView::EffectRun { computation, .. } => self.emit_inst(ctx, computation),
