@@ -373,7 +373,7 @@ impl Builder {
     {
         let start = self.hits.len();
         self.lookup.members.add(h, scope, strings);
-        self.lookup.calls.add<map, file>(tree, h);
+        self.lookup.calls.add<map, file>(tree, h, revision, reused_hir);
 
         if revision is edit? do {
             -- Reuse only after the complete resolver namespace and

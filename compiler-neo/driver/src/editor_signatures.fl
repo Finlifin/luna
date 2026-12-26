@@ -64,7 +64,9 @@ impl Index {
         bytes
     }
 
-    fn add(*self, tree: *AstTree<map, file>, h: *FileHir) where quote map: *SourceMap, quote file: FileId {
+    -- Argument boundaries depend only on the parsed text and interner.
+    -- Declaration parameter spans belong to the current HIR namespace.
+    fn scan(tree: *AstTree<map, file>) -> Calls where quote map: *SourceMap, quote file: FileId {
         var calls = Calls {}
         let tags = tree.tags_slice();
         for i in 0usize..tags.len() {
@@ -121,6 +123,33 @@ impl Index {
                         generic: generic,
                     },
                 );
+        }
+        calls
+    }
+
+    fn add(
+        *self,
+        tree: *AstTree<map, file>,
+        h: *FileHir,
+        revision: ?*revisions.Revision,
+        reused_hir: bool,
+    )
+    where quote map: *SourceMap, quote file: FileId,
+    {
+        let cached = if revision is edit? do {
+            if reused_hir and edit.reuse_index.* {
+                edit.previous_calls.remove(file.index())
+            } else {
+                null
+            }
+        } else {
+            null
+        }
+        let calls = if cached is prior? do {
+            revision.unwrap().reused_calls.* += 1usize;
+            prior
+        } else {
+            Self.scan<map, file>(tree)
         }
         if not calls.rows.is_empty() {
             let _ = self.files.insert(file.index(), calls);

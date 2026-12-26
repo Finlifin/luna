@@ -38,6 +38,7 @@ pub struct CheckStats {
     pub traced_files: usize = 0usize,
     pub reused_bodies: usize = 0usize,
     pub reused_failed_groups: usize = 0usize,
+    pub reused_calls: usize = 0usize,
     pub reused_indices: usize = 0usize,
     pub watermark_rebuilds: usize = 0usize,
 }
@@ -627,6 +628,11 @@ fn adopt(
     let nav = epoch.navigation;
     let pending = defer_check and nav.ready and nav.clean_lowering
         and not has_external_inputs(nav.ref.tree.expansions.as_slice());
+    -- Never pair calls from a recovered tree with a suspended baseline.
+    -- Only uninterrupted checked epochs can transfer these file tables.
+    let lookup = nav.lookup;
+    let calls = lookup.calls;
+    rev.previous_calls.* = calls.files;
     let prior = Baseline {
         root: epoch.root,
         bytes: baseline_bytes,
@@ -976,6 +982,7 @@ impl Session {
         self.stats.reused_files.* += revision.reused_files;
         self.stats.reused_bodies.* += revision.reused_bodies;
         self.stats.reused_failed_groups.* += revision.reused_failures;
+        self.stats.reused_calls.* += revision.reused_calls;
         self.stats.reused_indices.* += revision.reused_indices;
 
         var messages = Vec<CompilerDiag>.new();

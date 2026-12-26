@@ -37,6 +37,9 @@ struct Revision {
     reused_files: usize = 0usize,
     traced_files: usize = 0usize,
     reused_bodies: usize = 0usize,
+    previous_calls: std.collections.HashMap<usize, editor_signatures.Calls> =
+        std.collections.HashMap<usize, editor_signatures.Calls>.new(),
+    reused_calls: usize = 0usize,
     reused_indices: usize = 0usize,
     warm_revisions: usize = 0usize,
     incremental: bool = false,

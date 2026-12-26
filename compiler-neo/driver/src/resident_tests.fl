@@ -1338,3 +1338,30 @@ test editor_zero_syntax_budget_drops_trees_before_a_fresh_interner {
     std.panic.assert_eq(live.check_stats().reused_syntax, 0usize);
     std.panic.assert_eq(live.ref.state.epochs[0usize].syntax.bytes.*, 0usize);
 }
+
+test editor_signature_help_reuses_calls_and_refreshes_parameter_spans {
+    let root = project.absolute("compiler-neo/driver/fixtures/wave65_edit").unwrap();
+    let file = std.path.join_paths(root.as_str(), "src/lib.fl");
+    let api = std.path.join_paths(root.as_str(), "src/api.fl");
+    let req = SemanticRequest { path: root.as_str(), file: file.as_str() }
+    let source = "pub mod api; pub mod unrelated; use api.load; pub fn here() -> u32 { load(42u32) }";
+    var live = session();
+    for i in 0usize..3usize {
+        let text = if i == 2usize { std.fmt.format("\n\n{}", source) } else { String.from_str(source) }
+        let name = if i == 0usize { "before" } else { "longer_name" }
+        let provider = std.fmt.format("pub fn load({}: u32) -> u32 {{ {} }}", name, name);
+        live.set_overlay(api.as_str(), provider.as_str()).unwrap();
+        live.set_overlay(file.as_str(), text.as_str()).unwrap();
+        let checked = live.execute_semantic(.check_cmd, req).unwrap();
+        std.panic.assert_eq(checked.exit_code, 0i32);
+        let ask_signature = SemanticRequest {
+            path: root.as_str(), file: file.as_str(), editor: .signature_help(false),
+            offset: text.as_str().find("42u32").unwrap().as(usize), recover_index: true,
+        }
+        let help = live.execute_semantic(.outline_cmd, ask_signature).unwrap();
+        std.panic.assert(help.payload.contains(name));
+        std.panic.assert(help.payload.contains("\"activeParameter\":0"));
+        if i > 0usize { std.panic.assert(not help.payload.contains("before")); }
+        if i == 1usize { std.panic.assert(live.check_stats().reused_calls > 0usize); }
+    }
+}
