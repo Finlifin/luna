@@ -9,6 +9,7 @@ pub const PACKAGE = {
         prng: { path: "../../../packages/prng" },
         soa_kit: { path: "../../../packages/soa_kit" },
         property_test: { path: "../../../packages/property_test" },
+        gc_ds_heaps_tries: { path: "../gc_ds_heaps_tries" },
         gc_harness: { path: "../gc_harness" },
         dj_graph: { path: "../gc_ds_graphs/src/ds_08/implementation" },
     },

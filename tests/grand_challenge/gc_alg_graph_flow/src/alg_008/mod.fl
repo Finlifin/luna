@@ -1,0 +1,493 @@
+use gc_ds_heaps_tries.{BrodalHandle, BrodalQueue}
+pub use suite.{EXPECTED, run}
+use alg_001.Arc;
+use soa_kit.{SoaRecord, SoaVec}
+use std.mem.{Id, deliver_domain_alloc}
+use std.prelude.*;
+
+const AWAKE: usize = usize.MAX;
+
+pub enum CutErr {
+    Small,
+    Endpoint,
+    TooLarge,
+}
+
+derive Clone, Copy, Eq, Debug for CutErr;
+
+pub inline effect on_cut_vertex(i: usize);
+
+pub struct CutVertex where T, quote owner: *T {
+    private id: u32,
+}
+
+impl Clone for CutVertex<T, owner> where T, quote owner: *T {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for CutVertex<T, owner> where T, quote owner: *T {}
+
+pub struct GlobalCut
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private side: Vec<bool, .A = A, .allocator = allocator>,
+    private cost: u128,
+    private naps: usize,
+    private wakes: usize,
+    private symmetric: bool,
+}
+
+impl GlobalCut<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn directed(n: usize, edges: Slice<Arc>) -> !DecideAllocErr(alloc) !CutErr Self {
+        deliver_domain_alloc<alloc>(CutErr, Self.try_directed(n, edges))
+    }
+
+    fn initialize(n: usize, edges: Slice<Arc>, symmetric: bool) -> ![AllocErr, CutErr] Self {
+        return error CutErr.Small while n < 2usize;
+        return error CutErr.TooLarge while n > 0x7fffffffusize or edges.len() > 0x7fffffffusize;
+        for i in 0usize..edges.len() {
+            return error CutErr.Endpoint while edges[i].tail.* >= n or edges[i].head.* >= n;
+        }
+        let out = Self {
+            side: Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+            cost: u128.MAX,
+            naps: 0usize,
+            wakes: 0usize,
+            symmetric: symmetric,
+        }
+        for v in 0usize..n {
+            out.side.try_push(false)!;
+        }
+        out
+    }
+
+    pub fn try_directed(n: usize, edges: Slice<Arc>) -> ![AllocErr, CutErr] Self {
+        let best = Self.initialize(n, edges, false)!;
+        let h = Network<.A = A, .allocator = alloc>.new(n, edges)!;
+        h.search(edges, false, best.ref);
+        h.search(edges, true, best.ref);
+        best
+    }
+
+    pub fn capacity(*self) -> u128 = self.cost.*;
+    pub fn sleeps(*self) -> usize = self.naps.*;
+    pub fn wakeups(*self) -> usize = self.wakes.*;
+
+    pub fn vertex(*self, i: usize) -> ?CutVertex<Self, owner>
+    where
+        quote owner: *GlobalCut<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        return null while i >= self.side.len();
+        CutVertex<Self, owner> { id: i.as(u32) }
+    }
+
+    pub fn contains(*self, v: CutVertex<Self, owner>) -> bool
+    where
+        quote owner: *GlobalCut<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        self.side[v.id.as(usize)].*
+    }
+
+    pub fn source_side(*self) -> &self.side.buffer() CutSide {
+        CutSide { side: self.side.as_slice() }
+    }
+
+    pub fn verify_invariants(*self, edges: Slice<Arc>) -> bool {
+        let n = self.side.len();
+        var count = 0usize;
+        for i in 0usize..n {
+            if self.side[i].* {
+                count += 1usize;
+            }
+        }
+        return false while count == 0usize or count == n or self.naps.* != self.wakes.*;
+        var total = 0u128;
+        for i in 0usize..edges.len() {
+            let e = edges[i].*;
+            return false while e.tail >= n or e.head >= n;
+            let x = self.side[e.tail].*;
+            let y = self.side[e.head].*;
+            if x != y and (self.symmetric.* or x) {
+                total += e.capacity.as(u128);
+            }
+        }
+        total == self.cost.*
+    }
+}
+
+struct Lane {
+    to: usize,
+    next: usize,
+    cap: u64,
+}
+
+derive Clone, Copy, SoaRecord for Lane;
+
+enum Kind {
+    zero,
+    live,
+}
+
+derive Clone, Copy, Eq for Kind;
+
+pure comptime fn Payload(tag: Symbol) -> Type {
+    tag match {
+        .live => u64,
+        .zero => void,
+        _ => NoReturn,
+    }
+}
+
+impl VariantPatternView for Lane {
+    assoc Tag: Type = Kind;
+    assoc View: pure comptime fn(Symbol) -> Type = Payload;
+
+    fn variant_pattern_view_tag(*self) -> Kind = if self.cap.* == 0u64 { .zero } else { .live }
+
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
+        inline if tag == .live { self.cap.* } else { () }
+    }
+}
+
+-- Both projections read the same copied residual capacity.
+unsafe impl StableVariantPatternView for Lane {}
+
+struct Node {
+    first: usize,
+    cursor: usize,
+    group: usize,
+    distance: usize,
+    excess: u128,
+    queued: bool,
+}
+
+derive Clone, Copy for Node;
+
+impl Node {
+    fn blank() -> Self = Self { first: AWAKE, cursor: AWAKE, group: AWAKE, distance: 1usize, excess: 0u128, queued: false }
+}
+
+struct Network
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    vertices: Vec<Node, .A = A, .allocator = allocator>,
+    arcs: SoaVec<Lane, .A = A, .allocator = allocator>,
+    queue: Vec<usize, .A = A, .allocator = allocator>,
+    frequency: Vec<usize, .A = A, .allocator = allocator>,
+    sink: usize,
+    depth: usize,
+    first: usize,
+    next: usize,
+    sleeps: usize,
+    wakes: usize,
+}
+
+impl Network<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn new(n: usize, edges: Slice<Arc>) -> !AllocErr Self {
+        let h = Self {
+            vertices: Vec<Node, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+            arcs: SoaVec<Lane, .A = A, .allocator = alloc>.try_with_capacity(2usize * edges.len())!,
+            queue: Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n + 1usize)!,
+            frequency: Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n + 1usize)!,
+            sink: 1usize,
+            depth: 0usize,
+            first: 0usize,
+            next: 0usize,
+            sleeps: 0usize,
+            wakes: 0usize,
+        }
+        for i in 0usize..n {
+            h.vertices.try_push(Node.blank())!;
+        }
+        for i in 0usize..(n + 1usize) {
+            h.queue.try_push(0usize)!;
+            h.frequency.try_push(0usize)!;
+        }
+        for i in 0usize..edges.len() {
+            let e = edges[i].*;
+            for j in 0usize..2usize {
+                let u = if j == 0usize { e.tail } else { e.head }
+                let v = if j == 0usize { e.head } else { e.tail }
+                h.arcs.try_push(Lane { to: v, next: h.vertices[u].first.*, cap: 0u64 })!;
+                h.vertices[u].first.* = 2usize * i + j;
+            }
+        }
+        h
+    }
+
+    fn awake(*self, i: usize) -> bool = self.vertices[i].group.* == AWAKE;
+    fn height(*self, i: usize) -> usize = self.vertices[i].distance.*;
+
+    fn offer(*self, i: usize) {
+        let v = self.vertices[i].*;
+        return while v.queued or v.excess == 0u128 or v.group != AWAKE or i == self.sink.*;
+        self.vertices[i].queued.* = true;
+        self.queue[self.next.*].* = i;
+        self.next.* = (self.next.* + 1usize) % self.queue.len();
+    }
+
+    fn send(*self, k: usize, amount: u64) {
+        let opposite = if k % 2usize == 0usize { k + 1usize } else { k - 1usize }
+        var forward = self.arcs.get(k).unwrap();
+        var back = self.arcs.get(opposite).unwrap();
+        forward.cap -= amount;
+        back.cap += amount;
+        assert(self.arcs.set(k, forward) and self.arcs.set(opposite, back));
+        self.vertices[forward.to].excess.* += amount.as(u128);
+    }
+
+    fn source(*self, u: usize) {
+        self.vertices[u].group.* = 0usize;
+        var k = self.vertices[u].first.*;
+        while k != AWAKE {
+            let a = self.arcs.get(k).unwrap();
+            if a.cap > 0u64 and self.vertices[a.to].group.* != 0usize {
+                self.send(k, a.cap);
+            }
+            k = a.next;
+        }
+    }
+
+    -- A gap cuts off an entire suffix of labels, whereas a vertex
+    -- with no residual successor can sleep alone. Preserve its excess.
+    fn relabel(*self, i: usize) {
+        let h = self.height(i);
+        let unique = self.frequency[h].* == 1usize;
+        var low = AWAKE;
+        if not unique {
+            var k = self.vertices[i].first.*;
+            while k != AWAKE {
+                let a = self.arcs.get(k).unwrap();
+                if a.to != i and a.cap > 0u64 and self.awake(a.to) {
+                    low = low.min(self.height(a.to));
+                }
+                k = a.next;
+            }
+        }
+        if low == AWAKE {
+            self.depth.* += 1usize;
+            self.sleeps.* += 1usize;
+            for u in 0usize..self.vertices.len() {
+                if self.awake(u) and (u == i or (unique and self.height(u) >= h)) {
+                    self.vertices[u].group.* = self.depth.*;
+                    self.frequency[self.height(u)].* -= 1usize;
+                }
+            }
+        } else {
+            assert(low + 1usize > h);
+            self.frequency[h].* -= 1usize;
+            self.vertices[i].distance.* = low + 1usize;
+            self.frequency[low + 1usize].* += 1usize;
+            self.vertices[i].cursor.* = self.vertices[i].first.*;
+        }
+    }
+
+    fn discharge(*self, i: usize) {
+        while self.awake(i) and self.vertices[i].excess.* != 0u128 {
+            let k = self.vertices[i].cursor.*;
+            if k == AWAKE {
+                self.relabel(i);
+                continue;
+            }
+            let a = self.arcs.get(k).unwrap();
+            a match {
+                .zero => {},
+                .live(cap) => {
+                    if self.awake(a.to) and self.height(i) == self.height(a.to) + 1usize {
+                        let amount = self.vertices[i].excess.*.min(cap.as(u128));
+                        self.send(k, amount.as(u64));
+                        self.vertices[i].excess.* -= amount;
+                        self.offer(a.to);
+                        continue;
+                    }
+                },
+            }
+            self.vertices[i].cursor.* = a.next;
+        }
+    }
+
+    fn select_sink(*self) {
+        let n = self.vertices.len();
+        var chosen = AWAKE;
+        for k in 0usize..2usize {
+            if k == 1usize {
+                assert(self.depth.* != 0usize);
+                for i in 0usize..n {
+                    if self.vertices[i].group.* == self.depth.* {
+                        self.vertices[i].group.* = AWAKE;
+                    }
+                }
+                self.depth.* -= 1usize;
+                self.wakes.* += 1usize;
+            }
+            for i in 0usize..n {
+                if self.awake(i) and (chosen == AWAKE or self.height(i) < self.height(chosen)) {
+                    chosen = i;
+                }
+            }
+            break while chosen != AWAKE;
+        }
+        self.sink.* = chosen;
+    }
+
+    fn search(*self, edges: Slice<Arc>, reverse: bool, best: *GlobalCut<.A = A, .allocator = alloc>) {
+        let n = self.vertices.len();
+        for i in 0usize..n {
+            let first = self.vertices[i].first.*;
+            self.vertices[i].* = Node.blank();
+            self.vertices[i].first.* = first;
+        }
+        for i in 0usize..edges.len() {
+            let a = 2usize * i;
+            let weight = edges[i].capacity.*;
+            var x = self.arcs.get(a).unwrap();
+            var y = self.arcs.get(a + 1usize).unwrap();
+            x.cap = if reverse { 0u64 } else { weight }
+            y.cap = if reverse { weight } else { 0u64 }
+            assert(self.arcs.set(a, x) and self.arcs.set(a + 1usize, y));
+        }
+        self.sleeps.* = 0usize;
+        self.wakes.* = 0usize;
+        self.depth.* = 0usize;
+        self.source(0usize);
+        self.sink.* = 1usize;
+        self.vertices[1usize].distance.* = 0usize;
+        for step in 1usize..n {
+            for i in 0usize..(n + 1usize) {
+                self.frequency[i].* = 0usize;
+            }
+            self.first.* = 0usize;
+            self.next.* = 0usize;
+            for i in 0usize..n {
+                if self.awake(i) {
+                    self.frequency[self.height(i)].* += 1usize;
+                    self.vertices[i].cursor.* = self.vertices[i].first.*;
+                    self.offer(i);
+                }
+            }
+            while self.first.* != self.next.* {
+                let x = self.queue[self.first.*].*;
+                self.first.* = (self.first.* + 1usize) % self.queue.len();
+                self.vertices[x].queued.* = false;
+                self.discharge(x);
+            }
+            let value = self.vertices[self.sink.*].excess.*;
+            if value < best.cost.* {
+                best.cost.* = value;
+                for i in 0usize..n {
+                    best.side[i].* = self.awake(i) == reverse;
+                }
+            }
+            self.source(self.sink.*);
+            if step + 1usize < n {
+                self.select_sink();
+            }
+        }
+        assert(self.depth.* == 0usize);
+        best.naps.* += self.sleeps.*;
+        best.wakes.* += self.wakes.*;
+    }
+}
+
+pub struct CutSide {
+    private side: Slice<bool>,
+}
+
+impl CutSide {
+    pub inline fn visit(*self) -> #on_cut_vertex void {
+        for i in 0usize..self.side.len() {
+            if self.side[i].* {
+                on_cut_vertex(i)#;
+            }
+        }
+    }
+}
+
+-- Contractions retain the immutable incidence lists. Each live bag is
+-- a chain of original vertices, so all phases scan each input dart once.
+struct Group {
+    leader: usize,
+    last: usize,
+    next: usize,
+    weight: u128,
+}
+
+derive Clone, Copy for Group;
+
+impl GlobalCut<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn undirected(n: usize, edges: Slice<Arc>) -> !DecideAllocErr(alloc) !CutErr Self {
+        deliver_domain_alloc<alloc>(CutErr, Self.try_undirected(n, edges))
+    }
+
+    pub fn try_undirected(n: usize, edges: Slice<Arc>) -> ![AllocErr, CutErr] Self {
+        return error CutErr.TooLarge while n > 0x3fff_ffffusize;
+        var best = Self.initialize(n, edges, true)!;
+        let network = Network<.A = A, .allocator = alloc>.new(n, edges)!;
+        let groups = Vec<Group, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        let queue = BrodalQueue<.A = A, .allocator = alloc>.try_new(n)!;
+        let tickets = Vec<?BrodalHandle<BrodalQueue<.A = A, .allocator = alloc>, queue.ref>, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        for i in 0usize..n {
+            groups.try_push(Group { leader: i, last: i, next: AWAKE, weight: 0u128 })!;
+            tickets.try_push(null)!;
+        }
+        for phase in 1usize..n {
+            for i in 0usize..n {
+                if groups[i].leader.* == i {
+                    groups[i].weight.* = 0u128;
+                    tickets[i].* = queue.insert<queue.ref>(false, u128.MAX, i);
+                    assert(tickets[i].* != null);
+                }
+            }
+            var prev = AWAKE;
+            while queue.len(false) != 0usize {
+                let top = queue.pop_min(false).unwrap();
+                let t = top.value;
+                tickets[t].* = null;
+                let degree = groups[t].weight.*;
+                assert(top.key == u128.MAX - degree);
+                if queue.len(false) == 0usize {
+                    if degree < best.cost {
+                        best.cost = degree;
+                        for i in 0usize..n {
+                            best.side[i].* = groups[i].leader.* == t;
+                        }
+                    }
+                    let end = groups[prev].last.*;
+                    groups[end].next.* = t;
+                    groups[prev].last.* = groups[t].last.*;
+                    var v = t;
+                    while v != AWAKE {
+                        groups[v].leader.* = prev;
+                        v = groups[v].next.*;
+                    }
+                    break;
+                }
+                var v = t;
+                while v != AWAKE {
+                    var k = network.vertices[v].first.*;
+                    while k != AWAKE {
+                        let edge = network.arcs.get(k).unwrap();
+                        let x = groups[edge.to].leader.*;
+                        let capacity = edges[k / 2usize].capacity.*;
+                        k = edge.next;
+                        continue while capacity == 0u64;
+                        let ticket? = tickets[x].* else { continue; }
+                        groups[x].weight.* += capacity.as(u128);
+                        assert(queue.decrease_key<queue.ref>(ticket, u128.MAX - groups[x].weight.*));
+                    }
+                    v = groups[v].next.*;
+                }
+                prev = t;
+            }
+        }
+        best
+    }
+}
