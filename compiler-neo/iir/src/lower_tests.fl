@@ -940,7 +940,10 @@ test projected_quote_carriers_precede_explicit_slots_and_preserve_aliases {
     let decl = fc.decls.add();
     let callee = fc.decls.add();
     var b = BodyIrBuilder.new(decl);
-    let fields = [2u32, 1u32, TermId.ty_u32.raw_u32(), 2u32, TermId.ty_ptr_u8.raw_u32()];
+    let count = fc.strings.intern("count").unwrap();
+    let data = fc.strings.intern("data").unwrap();
+    let fields =
+        [2u32, count.raw_u32(), TermId.ty_u32.raw_u32(), data.raw_u32(), TermId.ty_ptr_u8.raw_u32()];
     let rec = TypeRef.pure_core(fc.pool.intern(RawTermTag.record, 0u32, fields.as_slice()));
     var meta = LocalMeta {
         name: SymId.empty,
@@ -1000,7 +1003,8 @@ test projected_quote_carriers_precede_explicit_slots_and_preserve_aliases {
 
 test reflected_field_addresses_preserve_variant_guard {
     var fc = Fcu.new(TargetSpec.host_x86_64_linux());
-    let fields = [1u32, 7u32, TermId.ty_u32.raw_u32()];
+    let payload = fc.strings.intern("payload").unwrap();
+    let fields = [1u32, payload.raw_u32(), TermId.ty_u32.raw_u32()];
     let rec = fc.pool.intern(RawTermTag.record, 0u32, fields.as_slice());
     let d = fc.decls.add();
     std.panic.assert(fc.decls.set_fields(d, [TermId.ty_unit, rec].as_slice(), .kind = .enumeration));
