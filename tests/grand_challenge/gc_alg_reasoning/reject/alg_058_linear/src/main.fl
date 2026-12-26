@@ -1,0 +1,12 @@
+use gc_alg_reasoning.KnuthBendix;
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let pool = KnuthBendix.new();
+    let x = pool.try_variable<pool.ref>(0u32).unwrap();
+    let a = pool.try_constant<pool.ref>(1u32).unwrap();
+    let pending = pool.unify(x, a)! {
+        _ => abort(),
+    }
+    0i32
+}

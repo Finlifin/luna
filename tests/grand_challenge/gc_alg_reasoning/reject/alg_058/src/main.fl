@@ -1,0 +1,10 @@
+use gc_alg_reasoning.KnuthBendix;
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let a = KnuthBendix.new();
+    let b = KnuthBendix.new();
+    let foreign = a.try_variable<a.ref>(0u32).unwrap();
+    let _ = b.try_unary(1u32, foreign);
+    0i32
+}

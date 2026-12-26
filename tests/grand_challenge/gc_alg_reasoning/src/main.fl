@@ -1,5 +1,6 @@
 pub use alg_056.{Buchi, Formula, LtlErr, Operands, Run, State, Transition as LtlTransition}
 pub use alg_057.{LexDfa, RefineErr, Refinement, StateClass, Transition, lexical_size}
+pub use alg_058.{KnuthBendix, Term, Trail, UnificationErr, UnorientableEquationErr}
 use gc_harness.{Digest256, expected_digest, report_word}
 
 pub fn main() -> i32 {
@@ -7,5 +8,7 @@ pub fn main() -> i32 {
     report_word("ALG-056", FAIRNESS, alg_056.run());
     const PARTITIONS: Digest256 = expected_digest([alg_057.EXPECTED]);
     report_word("ALG-057", PARTITIONS, alg_057.run());
+    const KB: Digest256 = expected_digest([alg_058.EXPECTED]);
+    report_word("ALG-058", KB, alg_058.run());
     0i32
 }

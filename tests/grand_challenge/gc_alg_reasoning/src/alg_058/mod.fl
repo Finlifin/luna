@@ -1,0 +1,707 @@
+pub use suite.{EXPECTED, run}
+use soa_kit.{SoaRecord, SoaVec}
+use std.mem.{Id, alloc_effect, deliver_domain_alloc}
+use std.prelude.*;
+
+pub enum UnificationErr {
+    Pending,
+    Occurs,
+    Mismatch,
+}
+
+pub enum UnorientableEquationErr {
+    Pending,
+    Incomparable,
+    Limit,
+}
+
+derive Clone, Copy, Eq, Debug for UnificationErr;
+derive Clone, Copy, Eq, Debug for UnorientableEquationErr;
+
+pub struct Term where T, quote owner: *T {
+    private id: u32,
+}
+
+impl Clone for Term<T, owner> where T, quote owner: *T {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for Term<T, owner> where T, quote owner: *T {}
+
+pub struct Trail where T, quote owner: *T {
+    private mark: ?u32,
+}
+
+impl Linear for Trail<T, owner> where T, quote owner: *T {}
+
+impl Trail<T, owner> where T, quote owner: *T {
+    fn close(self) -> ?u32 {
+        let Trail { mark } = self;
+        mark
+    }
+}
+
+-- Tags 0/1 are variables in disjoint namespaces. A function has
+-- tag 2 + arity. Only the two substitution columns ever change.
+struct Node {
+    tag: u8,
+    name: u32,
+    first: u32,
+    second: u32,
+    binding: ?u32,
+    previous: ?u32,
+}
+
+derive Clone, Copy, SoaRecord for Node;
+
+struct Equation {
+    left: u32,
+    right: u32,
+}
+
+derive Clone, Copy for Equation;
+
+enum Kind {
+    variable,
+    function,
+}
+
+derive Clone, Copy, Eq for Kind;
+
+pure comptime fn Payload(tag: Symbol) -> Type {
+    tag match {
+        .variable => u32,
+        .function => Node,
+        _ => NoReturn,
+    }
+}
+
+struct ViewTerm where A :- Allocator, quote alloc: lift *A, quote pool: *KnuthBendix<.A = A, .allocator = alloc> {
+    id: u32,
+}
+
+impl VariantPatternView
+    for ViewTerm<A, alloc, pool> where A :- Allocator, quote alloc: lift *A, quote pool: *KnuthBendix<.A = A, .allocator = alloc> {
+    assoc Tag: Type = Kind;
+    assoc View: pure comptime fn(Symbol) -> Type = Payload;
+
+    fn variant_pattern_view_tag(*self) -> Kind {
+        if pool.nodes.col_get(.tag, self.id.*.as(usize)).unwrap() < 2u8 { .variable } else { .function }
+    }
+
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
+        inline if tag == .variable { self.id.* } else { pool.node(self.id.*) }
+    }
+}
+
+-- No mutable substitution operation occurs between the tag and
+-- payload projections of a term in this private view.
+unsafe impl StableVariantPatternView
+    for ViewTerm<A, alloc, pool> where A :- Allocator, quote alloc: lift *A, quote pool: *KnuthBendix<.A = A, .allocator = alloc> {}
+
+pub struct KnuthBendix
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private nodes: SoaVec<Node, .A = A, .allocator = allocator>,
+    private axioms: Vec<Equation, .A = A, .allocator = allocator>,
+    private rules: Vec<Equation, .A = A, .allocator = allocator>,
+    private top: ?u32,
+    private pending: bool,
+    private finished: bool,
+    private generated: usize,
+    private collapsed: usize,
+}
+
+pure fn precedence(symbol: u32, tag: u8) -> value: u64
+where
+    requires tag >= 2u8 and tag <= 4u8,
+    ensures value / 8u64 == symbol.as(u64),
+{
+    symbol.as(u64) * 8u64 + tag.as(u64)
+}
+
+impl KnuthBendix<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn new() -> Self {
+        Self {
+            nodes: SoaVec<Node, .A = A, .allocator = alloc>.new(),
+            axioms: Vec<Equation, .A = A, .allocator = alloc>.new(),
+            rules: Vec<Equation, .A = A, .allocator = alloc>.new(),
+            top: null,
+            pending: false,
+            finished: false,
+            generated: 0usize,
+            collapsed: 0usize,
+        }
+    }
+
+    fn node(*self, id: u32) -> Node = self.nodes.get(id.as(usize)).unwrap();
+
+    fn intern(*self, tag: u8, name: u32, x: u32, y: u32) -> !AllocErr u32 {
+        for i in 0usize..self.nodes.len() {
+            continue while self.nodes.col_get(.tag, i).unwrap() != tag or self.nodes.col_get(.name, i).unwrap() != name;
+            if self.nodes.col_get(.first, i).unwrap() == x and self.nodes.col_get(.second, i).unwrap() == y {
+                return i.as(u32);
+            }
+        }
+        let id = self.nodes.len();
+        return error AllocErr.InvalidLayout while id > 0xFFFFFFFFusize;
+        self.nodes.try_push(Node { tag: tag, name: name, first: x, second: y, binding: null, previous: null })!;
+        id.as(u32)
+    }
+
+    pub fn variable(*self, name: u32) -> !DecideAllocErr(alloc) Term<Self, owner>
+    where
+        quote owner: *KnuthBendix<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        deliver_alloc<alloc>(self.try_variable<owner>(name))
+    }
+
+    pub fn try_variable(*self, name: u32) -> !AllocErr Term<Self, owner>
+    where
+        quote owner: *KnuthBendix<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        Term<Self, owner> { id: self.intern(0u8, name, 0u32, 0u32)! }
+    }
+
+    pub fn constant(*self, name: u32) -> !DecideAllocErr(alloc) Term<Self, owner>
+    where
+        quote owner: *KnuthBendix<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        deliver_alloc<alloc>(self.try_constant<owner>(name))
+    }
+
+    pub fn try_constant(*self, name: u32) -> !AllocErr Term<Self, owner>
+    where
+        quote owner: *KnuthBendix<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        Term<Self, owner> { id: self.intern(2u8, name, 0u32, 0u32)! }
+    }
+
+    pub fn unary(*self, name: u32, x: Term<Self, owner>) -> !DecideAllocErr(alloc) Term<Self, owner>
+    where
+        quote owner: *KnuthBendix<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        deliver_alloc<alloc>(self.try_unary<owner>(name, x))
+    }
+
+    pub fn try_unary(*self, name: u32, x: Term<Self, owner>) -> !AllocErr Term<Self, owner>
+    where
+        quote owner: *KnuthBendix<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        Term<Self, owner> { id: self.intern(3u8, name, x.id, 0u32)! }
+    }
+
+    pub fn binary(*self, name: u32, x: Term<Self, owner>, y: Term<Self, owner>) -> !DecideAllocErr(alloc) Term<Self, owner>
+    where
+        quote owner: *KnuthBendix<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        deliver_alloc<alloc>(self.try_binary<owner>(name, x, y))
+    }
+
+    pub fn try_binary(*self, name: u32, x: Term<Self, owner>, y: Term<Self, owner>) -> !AllocErr Term<Self, owner>
+    where
+        quote owner: *KnuthBendix<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        Term<Self, owner> { id: self.intern(4u8, name, x.id, y.id)! }
+    }
+
+    pub fn equal(*self, x: Term<Self, owner>, y: Term<Self, owner>) -> bool
+    where
+        quote owner: *KnuthBendix<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        x.id == y.id
+    }
+
+    pub fn equation(*self, x: Term<Self, owner>, y: Term<Self, owner>) -> !DecideAllocErr(alloc) void
+    where
+        quote owner: *KnuthBendix<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        outcomes modify(self, owner) and system() and alloc_effect(alloc) and kill(self.axioms.buffer(), self.rules.buffer()),
+    {
+        deliver_alloc<alloc>(self.try_equation<owner>(x, y))
+    }
+
+    pub fn try_equation(*self, x: Term<Self, owner>, y: Term<Self, owner>) -> !AllocErr void
+    where
+        quote owner: *KnuthBendix<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        outcomes modify(self) and system() and alloc_effect(alloc) and kill(self.axioms.buffer(), self.rules.buffer()),
+    {
+        self.axioms.try_push(Equation { left: x.id, right: y.id })!;
+        self.finished.* = false;
+        self.rules.clear();
+        self.generated.* = 0usize;
+        self.collapsed.* = 0usize;
+    }
+
+    fn bind(*self, id: u32, value: u32) {
+        let i = id.as(usize);
+        self.nodes.col_ptr(.binding, i).unwrap().* = value;
+        self.nodes.col_ptr(.previous, i).unwrap().* = self.top.*;
+        self.top.* = id;
+    }
+
+    fn begin(*self) -> Trail<Self, owner>
+    where
+        quote owner: *KnuthBendix<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        assert(not self.pending.*);
+        self.pending.* = true;
+        Trail<Self, owner> { mark: self.top.* }
+    }
+
+    pub fn rollback(*self, token: Trail<Self, owner>)
+    where
+        quote owner: *KnuthBendix<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        let mark = token.close();
+        while self.top.* != mark {
+            let i = self.top.*.unwrap().as(usize);
+            self.top.* = self.nodes.col_get(.previous, i).unwrap();
+            self.nodes.col_ptr(.binding, i).unwrap().* = null;
+            self.nodes.col_ptr(.previous, i).unwrap().* = null;
+        }
+        self.pending.* = false;
+    }
+
+    fn walk(*self, id: u32) -> u32 {
+        var current = id;
+        while self.nodes.col_get(.binding, current.as(usize)).unwrap() is next? do {
+            current = next;
+        }
+        current
+    }
+
+    fn occurs(*self, variable: u32, id: u32) -> bool {
+        let value = ViewTerm<A, alloc, self> { id: self.walk(id) }
+        value match {
+            .variable(x) => x == variable,
+            .function(f) => (f.tag >= 3u8 and self.occurs(variable, f.first)) or (f.tag == 4u8 and self.occurs(variable, f.second)),
+        }
+    }
+
+    fn unify_pair(*self, a: u32, b: u32) -> ?UnificationErr {
+        let x = self.walk(a);
+        let y = self.walk(b);
+        return null while x == y;
+        let f = self.node(x);
+        let g = self.node(y);
+        if f.tag < 2u8 {
+            return UnificationErr.Occurs while self.occurs(x, y);
+            self.bind(x, y);
+        } else if g.tag < 2u8 {
+            return UnificationErr.Occurs while self.occurs(y, x);
+            self.bind(y, x);
+        } else {
+            return UnificationErr.Mismatch while f.tag != g.tag or f.name != g.name;
+            if f.tag >= 3u8 {
+                if self.unify_pair(f.first, g.first) is failure? do {
+                    return failure;
+                }
+            }
+            if f.tag == 4u8 {
+                return self.unify_pair(f.second, g.second);
+            }
+        }
+        null
+    }
+
+    pub fn unify(*self, a: Term<Self, owner>, b: Term<Self, owner>) -> !UnificationErr Trail<Self, owner>
+    where
+        quote owner: *KnuthBendix<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        return error UnificationErr.Pending while self.pending.*;
+        let token = self.begin<owner>();
+        if self.unify_pair(a.id, b.id) is problem? do {
+            self.rollback(token);
+            return error problem;
+        }
+        token
+    }
+
+    pub fn equivalent(*self, a: Term<Self, owner>, b: Term<Self, owner>) -> bool
+    where
+        quote owner: *KnuthBendix<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        self.same(self.walk(a.id), self.walk(b.id))
+    }
+
+    fn same(*self, x: u32, y: u32) -> bool {
+        return true while x == y;
+        let f = self.node(x);
+        let g = self.node(y);
+        return false while f.tag < 2u8 or f.tag != g.tag or f.name != g.name;
+        return false while f.tag >= 3u8 and not self.same(self.walk(f.first), self.walk(g.first));
+        f.tag < 4u8 or self.same(self.walk(f.second), self.walk(g.second))
+    }
+
+    -- Lexicographic path order. Equal heads compare at the first
+    -- different child, but the larger term must dominate every child
+    -- of the right term even if the lexicographic test succeeds.
+    fn greater(*self, x: u32, y: u32) -> bool {
+        return false while x == y;
+        let f = self.node(x);
+        return false while f.tag < 2u8;
+        return true while f.tag >= 3u8 and (f.first == y or self.greater(f.first, y));
+        return true while f.tag == 4u8 and (f.second == y or self.greater(f.second, y));
+        let g = self.node(y);
+        return false while g.tag < 2u8;
+        return false while g.tag >= 3u8 and not self.greater(x, g.first);
+        return false while g.tag == 4u8 and not self.greater(x, g.second);
+        if f.tag != g.tag or f.name != g.name {
+            return precedence(f.name, f.tag) > precedence(g.name, g.tag);
+        }
+        return self.greater(f.first, g.first) while f.tag >= 3u8 and f.first != g.first;
+        f.tag == 4u8 and self.greater(f.second, g.second)
+    }
+
+    pub fn dominates(*self, a: Term<Self, owner>, b: Term<Self, owner>) -> bool
+    where
+        quote owner: *KnuthBendix<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        self.greater(a.id, b.id)
+    }
+}
+
+enum Action {
+    fresh,
+    rename,
+    rewrite,
+    substitute,
+}
+
+derive Clone, Copy, Eq for Action;
+
+struct Crumb {
+    parent: u32,
+    right: bool,
+}
+
+derive Clone, Copy for Crumb;
+
+impl KnuthBendix<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    -- Matching binds pattern variables to subject terms, without
+    -- interpreting similarly named subject variables as substitutions.
+    fn accepts(*self, lhs: u32, value: u32) -> bool {
+        let term = ViewTerm<A, alloc, self> { id: lhs }
+        term match {
+            .variable(x) => {
+                if self.node(x).binding is bound? do {
+                    return bound == value;
+                }
+                self.bind(x, value);
+                true
+            },
+            .function(f) => {
+                let g = self.node(value);
+                f.tag == g.tag
+                    and f.name == g.name
+                    and (f.tag < 3u8 or self.accepts(f.first, g.first))
+                    and (f.tag < 4u8 or self.accepts(f.second, g.second))
+            },
+        }
+    }
+
+    fn apply(*self, id: u32, mode: Action, number: *u32) -> !AllocErr u32 {
+        let cur = if mode == .substitute { self.walk(id) } else { id }
+        let node = self.node(cur);
+        if node.tag < 2u8 {
+            if mode == .fresh {
+                return self.intern(1u8, node.name, 0u32, 0u32)!;
+            }
+            if node.binding is value? do {
+                return value;
+            }
+            if mode == .rename {
+                let value = self.intern(0u8, number.*, 0u32, 0u32)!;
+                number.* += 1u32;
+                self.bind(cur, value);
+                return value;
+            }
+            return cur;
+        }
+        return cur while node.tag == 2u8;
+        let x = self.apply(node.first, mode, number)!;
+        let y = if node.tag == 4u8 { self.apply(node.second, mode, number)! } else { 0u32 }
+        return cur while x == node.first and y == node.second;
+        self.intern(node.tag, node.name, x, y)!
+    }
+
+    fn both(*self, e: Equation, mode: Action) -> !AllocErr Equation {
+        var number = 0u32;
+        let x = self.apply(e.left, mode, number.ref)!;
+        let y = self.apply(e.right, mode, number.ref)!;
+        Equation { left: x, right: y }
+    }
+
+    fn replace(*self, term: u32, rule: Equation) -> !AllocErr ?u32 {
+        let token = self.begin<self>();
+        if not self.accepts(rule.left, term) {
+            self.rollback<self>(token);
+            return null;
+        }
+        var number = 0u32;
+        let result = self.apply(rule.right, .rewrite, number.ref);
+        self.rollback<self>(token);
+        result!
+    }
+
+    fn normal(*self, start: u32, skip: ?usize) -> !AllocErr u32 {
+        var current = start;
+        while true {
+            let f = self.node(current);
+            return current while f.tag < 2u8;
+            if f.tag >= 3u8 {
+                let x = self.normal(f.first, skip)!;
+                let y = if f.tag == 4u8 { self.normal(f.second, skip)! } else { 0u32 }
+                if x != f.first or y != f.second {
+                    current = self.intern(f.tag, f.name, x, y)!;
+                }
+            }
+            var changed = false;
+            for i in 0usize..self.rules.len() {
+                continue while skip.contains(i);
+                let result = self.replace(current, self.rules[i].*)!;
+                if result is next? do {
+                    assert(self.greater(current, next));
+                    current = next;
+                    changed = true;
+                    break;
+                }
+            }
+            return current while not changed;
+        }
+        unreachable()
+    }
+
+    -- Rebuild exactly one occurrence by replaying its ancestor path.
+    -- Equal siblings may share an id without sharing an occurrence.
+    fn peak(*self, outer: Equation, inner: Equation, path: Slice<Crumb>) -> !AllocErr Equation {
+        var value = inner.right;
+        var n = path.len();
+        while n > 0usize {
+            n -= 1usize;
+            let step = path[n].*;
+            let f = self.node(step.parent);
+            let x = if step.right { f.first } else { value }
+            let y = if step.right { value } else { f.second }
+            value = self.intern(f.tag, f.name, x, y)!;
+        }
+        self.both(Equation { left: outer.right, right: value }, .substitute)!
+    }
+
+    fn overlap(*self, outer: Equation, inner: Equation, at: u32, path: *Vec<Crumb, .A = A, .allocator = alloc>) -> !AllocErr ?Equation {
+        let f = self.node(at);
+        return null while f.tag < 2u8;
+        let token = self.begin<self>();
+        let failure = self.unify_pair(at, inner.left);
+        if failure matches null {
+            let candidate = self.peak(outer, inner, path.as_slice());
+            self.rollback<self>(token);
+            let pair = candidate!;
+            let x = self.normal(pair.left, null)!;
+            let y = self.normal(pair.right, null)!;
+            if x != y {
+                let rename = self.begin<self>();
+                let result = self.both(Equation { left: x, right: y }, .rename);
+                self.rollback<self>(rename);
+                return result!;
+            }
+        } else {
+            self.rollback<self>(token);
+        }
+        for k in 0usize..(f.tag - 2u8).as(usize) {
+            let right = k == 1usize;
+            let child = if right { f.second } else { f.first }
+            path.try_push(Crumb { parent: at, right: right })!;
+            let found = self.overlap(outer, inner, child, path)!;
+            let _ = path.pop();
+            if found is pair? do {
+                return pair;
+            }
+        }
+        null
+    }
+
+    fn critical(*self) -> !AllocErr ?Equation {
+        let path = Vec<Crumb, .A = A, .allocator = alloc>.new();
+        for i in 0usize..self.rules.len() {
+            let outer = self.rules[i].*;
+            for j in 0usize..self.rules.len() {
+                let inner = self.both(self.rules[j].*, .fresh)!;
+                let result = self.overlap(outer, inner, outer.left, path.ref)!;
+                if result is pair? do {
+                    return pair;
+                }
+            }
+        }
+        null
+    }
+
+    -- Collapse reducible left sides into the pending equations.
+    -- Compose every surviving right side with the remaining rules.
+    fn reduce(*self, todo: *Vec<Equation, .A = A, .allocator = alloc>) -> !AllocErr void {
+        var i = 0usize;
+        while i < self.rules.len() {
+            let e = self.rules[i].*;
+            let left = self.normal(e.left, i)!;
+            if left != e.left {
+                todo.try_push(Equation { left: left, right: e.right })!;
+                let _ = self.rules.swap_remove(i);
+                self.collapsed.* += 1usize;
+            } else {
+                let right = self.normal(e.right, null)!;
+                self.rules[i].right.* = right;
+                i += 1usize;
+            }
+        }
+    }
+
+    fn saturate(*self, budget: usize) -> ![AllocErr, UnorientableEquationErr] usize {
+        let todo = Vec<Equation, .A = A, .allocator = alloc>.new();
+        for i in 0usize..self.axioms.len() {
+            todo.try_push(self.axioms[i].*)!;
+        }
+        var head = 0usize;
+        var oriented = 0usize;
+        while true {
+            while head < todo.len() {
+                let e = todo[head].*;
+                head += 1usize;
+                let x = self.normal(e.left, null)!;
+                let y = self.normal(e.right, null)!;
+                continue while x == y;
+                let forward = self.greater(x, y);
+                return error UnorientableEquationErr.Incomparable while not forward and not self.greater(y, x);
+                return error UnorientableEquationErr.Limit while oriented == budget;
+                oriented += 1usize;
+                let rule = if forward { Equation { left: x, right: y } } else { Equation { left: y, right: x } }
+                self.rules.try_push(rule)!;
+                self.reduce(todo.ref)!;
+            }
+            let conflict = self.critical()!;
+            let pair? = conflict else { return self.rules.len(); }
+            self.generated.* += 1usize;
+            todo.clear();
+            head = 0usize;
+            todo.try_push(pair)!;
+        }
+        unreachable()
+    }
+
+    pub fn try_complete(*self, budget: usize) -> ![AllocErr, UnorientableEquationErr] usize
+    where
+        outcomes modify(self) and system() and alloc_effect(alloc) and kill(self.nodes.buffer(), self.rules.buffer()),
+    {
+        return error UnorientableEquationErr.Pending while self.pending.*;
+        return self.rules.len() while self.finished.*;
+        let saved = self.nodes.len();
+        let count = self.saturate(budget)! {
+            problem => {
+                self.rules.clear();
+                self.nodes.truncate(saved);
+                self.collapsed.* = 0usize;
+                self.generated.* = 0usize;
+                return error problem;
+            },
+        }
+        self.finished.* = true;
+        count
+    }
+
+    pub fn complete(*self, budget: usize) -> !DecideAllocErr(alloc) !UnorientableEquationErr usize
+    where
+        outcomes modify(self) and system() and alloc_effect(alloc) and kill(self.nodes.buffer(), self.rules.buffer()),
+    {
+        deliver_domain_alloc<alloc>(UnorientableEquationErr, self.try_complete(budget))
+    }
+
+    pub fn normal_form(*self, x: Term<Self, owner>) -> !DecideAllocErr(alloc) ?Term<Self, owner>
+    where
+        quote owner: *KnuthBendix<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        outcomes modify(self, owner) and system() and alloc_effect(alloc) and kill(self.nodes.buffer()),
+    {
+        deliver_alloc<alloc>(self.try_normal_form<owner>(x))
+    }
+
+    pub fn try_normal_form(*self, x: Term<Self, owner>) -> !AllocErr ?Term<Self, owner>
+    where
+        quote owner: *KnuthBendix<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        outcomes modify(self) and system() and alloc_effect(alloc) and kill(self.nodes.buffer()),
+    {
+        return null while self.pending.* or not self.finished.*;
+        let saved = self.nodes.len();
+        let result = self.normal(x.id, null)! {
+            problem => {
+                self.nodes.truncate(saved);
+                return error problem;
+            },
+        }
+        Term<Self, owner> { id: result }
+    }
+
+    pub fn rule_side(*self, index: usize, right: bool) -> ?Term<Self, owner>
+    where
+        quote owner: *KnuthBendix<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        return null while not self.finished.* or index >= self.rules.len();
+        let rule = self.rules[index].*;
+        let value = if right { rule.right } else { rule.left }
+        Term<Self, owner> { id: value }
+    }
+
+    pub fn critical_pairs(*self) -> usize = self.generated.*;
+    pub fn collapses(*self) -> usize = self.collapsed.*;
+    pub fn terms(*self) -> usize = self.nodes.len();
+
+    pub fn verify_invariants(*self) -> bool {
+        return false while Type.size_of(ViewTerm<A, alloc, self>) != 4usize;
+        var bound = 0usize;
+        for i in 0usize..self.nodes.len() {
+            let n = self.node(i.as(u32));
+            return false while n.tag > 4u8;
+            return false while n.tag >= 3u8 and n.first.as(usize) >= i;
+            return false while n.tag == 4u8 and n.second.as(usize) >= i;
+            if n.binding is value? do {
+                return false while n.tag >= 2u8 or value.as(usize) >= self.nodes.len();
+                bound += 1usize;
+            } else if n.previous != null {
+                return false;
+            }
+        }
+        var next = self.top.*;
+        while next is id? do {
+            return false while not self.pending.* or bound == 0usize;
+            let n = self.node(id);
+            return false while n.binding == null;
+            bound -= 1usize;
+            next = n.previous;
+        }
+        return false while bound != 0usize or (not self.finished.* and self.rules.len() != 0usize);
+        for i in 0usize..self.rules.len() {
+            let rule = self.rules[i].*;
+            return false while not self.greater(rule.left, rule.right);
+        }
+        true
+    }
+}
