@@ -1004,8 +1004,32 @@ impl<'a> UnitLowerer<'a> {
                     } else {
                         self.fcu.pool.alloc_term_slice(self.tid, &oc.type_args)
                     };
+                    let mut carriers = Vec::new();
+                    fcu::runtime_env::collect_carried_runtime_holes(
+                        self.fcu,
+                        self.tid,
+                        inner,
+                        &mut carriers,
+                    );
+                    let oc_env_shape = if carriers.is_empty() {
+                        RuntimeEnvShapeId::EMPTY
+                    } else {
+                        carriers.sort_unstable_by_key(|&(hole, _)| hole);
+                        carriers.dedup_by_key(|(hole, _)| *hole);
+                        let slots: SmallVec<[crate::mono::RuntimeEnvSlotSpec; 4]> = carriers
+                            .into_iter()
+                            .map(|(hole, cty)| {
+                                crate::mono::RuntimeEnvSlotSpec::physical(&self.fcu.pool, hole, cty)
+                            })
+                            .collect();
+                        intern_runtime_env_shape(RuntimeEnvShape {
+                            slots,
+                            eliminates_alloc_err: false,
+                            alloc_err_ty: None,
+                        })
+                    };
                     for mdecl in [oc.null_decl, oc.is_some_decl] {
-                        let mkey = MonoKey::new(mdecl, args_slice, RuntimeEnvShapeId::EMPTY);
+                        let mkey = MonoKey::new(mdecl, args_slice, oc_env_shape);
                         if !self.unit.callees.contains(&mkey) {
                             self.unit.callees.push(mkey);
                         }
@@ -1502,8 +1526,8 @@ impl<'a> UnitLowerer<'a> {
     }
 
     fn subst_type_ref_concrete(&self, ty: TypeRef) -> TypeRef {
-        let core = self.subst_term_concrete(ty.core);
         let mut env = self.subst_runtime_env(ty.env);
+        let core = self.subst_term_concrete_with_runtime_holes(ty.core, None, Some(env));
         if let Some(max_hole) = max_runtime_hole_index(&self.fcu.pool, core, 0) {
             let needed = max_hole as usize + 1;
             let existing: SmallVec<[RuntimeAtom; 4]> = if env.is_empty() {
@@ -1645,14 +1669,14 @@ impl<'a> UnitLowerer<'a> {
     }
 
     fn subst_term_concrete(&self, term: TermId) -> TermId {
-        self.subst_term_concrete_with_runtime_holes(term, None)
+        self.subst_term_concrete_with_runtime_holes(term, None, None)
     }
 
     fn subst_callee_arg_concrete(&self, term: TermId, raw_env_args: &[ExprId]) -> TermId {
         if raw_env_args.is_empty() {
             self.subst_term_concrete(term)
         } else {
-            self.subst_term_concrete_with_runtime_holes(term, Some(raw_env_args))
+            self.subst_term_concrete_with_runtime_holes(term, Some(raw_env_args), None)
         }
     }
 
@@ -1660,6 +1684,7 @@ impl<'a> UnitLowerer<'a> {
         &self,
         term: TermId,
         raw_env_args: Option<&[ExprId]>,
+        local_env: Option<RuntimeEnvId>,
     ) -> TermId {
         let pool = &self.fcu.pool;
         let tid = self.tid;
@@ -1772,6 +1797,21 @@ impl<'a> UnitLowerer<'a> {
                         ));
                     }
                     return None;
+                }
+                // When substituting a `TypeRef` carrying its own `RuntimeEnvId`, a `Sort::Runtime`
+                // hole at `idx` refers to `local_env[idx]` (e.g. a local `owner = p.ref` or `self`),
+                // NOT directly to the enclosing unit's `self.shape.slots[idx]`. Only fold it into
+                // `RuntimeGlobal` when `local_env[idx]` itself resolved to a `Global` singleton!
+                if let Some(env_id) = local_env
+                    && !env_id.is_empty()
+                    && let Some(atom) = pool.env_atoms(env_id).get(idx as usize)
+                {
+                    return match atom.as_entry() {
+                        RuntimeAtomKind::Global(gid) => {
+                            Some(pool.intern_term(tid, &TermKey::RuntimeGlobal(gid)))
+                        }
+                        _ => None,
+                    };
                 }
                 let slot = self
                     .shape
@@ -8099,7 +8139,130 @@ impl<'a> UnitLowerer<'a> {
                     _ => None,
                 }
             }
+            ExprView::IntNeg(inner) => {
+                let v = self.extract_comptime_int_val(inner)?;
+                let neg = v.checked_neg()?;
+                Some(self.intern_comptime_i128(neg))
+            }
+            ExprView::IntBinary { op, left, right } => {
+                let lv = self.extract_comptime_int_val(left)?;
+                let rv = self.extract_comptime_int_val(right)?;
+                match op {
+                    body_ir::IntegerOp::Add | body_ir::IntegerOp::WrappingAdd => {
+                        Some(self.intern_comptime_i128(lv.wrapping_add(rv)))
+                    }
+                    body_ir::IntegerOp::Subtract | body_ir::IntegerOp::WrappingSubtract => {
+                        Some(self.intern_comptime_i128(lv.wrapping_sub(rv)))
+                    }
+                    body_ir::IntegerOp::Multiply | body_ir::IntegerOp::WrappingMultiply => {
+                        Some(self.intern_comptime_i128(lv.wrapping_mul(rv)))
+                    }
+                    body_ir::IntegerOp::DivideTrunc | body_ir::IntegerOp::WrappingDivideTrunc => {
+                        if rv == 0 {
+                            return None;
+                        }
+                        Some(self.intern_comptime_i128(lv.wrapping_div(rv)))
+                    }
+                    body_ir::IntegerOp::RemainderTrunc => {
+                        if rv == 0 {
+                            return None;
+                        }
+                        Some(self.intern_comptime_i128(lv.wrapping_rem(rv)))
+                    }
+                    body_ir::IntegerOp::Equal => {
+                        Some(pool.intern_term(self.tid, &TermKey::ValBool(lv == rv)))
+                    }
+                    body_ir::IntegerOp::NotEqual => {
+                        Some(pool.intern_term(self.tid, &TermKey::ValBool(lv != rv)))
+                    }
+                    body_ir::IntegerOp::Less => {
+                        Some(pool.intern_term(self.tid, &TermKey::ValBool(lv < rv)))
+                    }
+                    body_ir::IntegerOp::LessEqual => {
+                        Some(pool.intern_term(self.tid, &TermKey::ValBool(lv <= rv)))
+                    }
+                    body_ir::IntegerOp::Greater => {
+                        Some(pool.intern_term(self.tid, &TermKey::ValBool(lv > rv)))
+                    }
+                    body_ir::IntegerOp::GreaterEqual => {
+                        Some(pool.intern_term(self.tid, &TermKey::ValBool(lv >= rv)))
+                    }
+                }
+            }
+            ExprView::Not(inner) => {
+                let iv = self.extract_comptime_arg_term(inner)?;
+                match pool.view(iv) {
+                    TermData::ValBool(b) => Some(pool.intern_term(self.tid, &TermKey::ValBool(!b))),
+                    _ => None,
+                }
+            }
+            ExprView::UnaryConv {
+                op: body_ir::UnaryConvOp::PrimitiveConvert,
+                operand,
+            } => {
+                let iv = self.extract_comptime_arg_term(operand)?;
+                match pool.view(iv) {
+                    TermData::ValInt(_) => Some(iv),
+                    TermData::ValBool(b) => Some(self.intern_comptime_i128(i128::from(b))),
+                    TermData::ValChar(c) => Some(self.intern_comptime_i128(i128::from(c as u32))),
+                    _ => None,
+                }
+            }
+            ExprView::Block { statements, result } if statements.is_empty() && result.is_some() => {
+                self.extract_comptime_arg_term(result)
+            }
+            ExprView::If {
+                condition,
+                then_branch,
+                else_branch,
+            } => {
+                let cv = self.extract_comptime_arg_term(condition)?;
+                match pool.view(cv) {
+                    TermData::ValBool(true) if then_branch.is_some() => {
+                        self.extract_comptime_arg_term(then_branch)
+                    }
+                    TermData::ValBool(false) if else_branch.is_some() => {
+                        self.extract_comptime_arg_term(else_branch)
+                    }
+                    _ => None,
+                }
+            }
             _ => None,
+        }
+    }
+
+    fn extract_comptime_int_val(&self, expr: ExprId) -> Option<i128> {
+        let term = self.extract_comptime_arg_term(expr)?;
+        match self.fcu.pool.view(term) {
+            TermData::ValInt(bi) => {
+                let mut mag = 0u128;
+                for &limb in bi.limbs.iter().rev() {
+                    mag = mag.checked_shl(32)? | u128::from(limb);
+                }
+                if bi.negative {
+                    i128::try_from(mag).ok().and_then(i128::checked_neg)
+                } else {
+                    i128::try_from(mag).ok()
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn intern_comptime_i128(&self, v: i128) -> TermId {
+        let bi = semantic_pool::BigIntData::from_i128(v);
+        if let Some(i32_v) = bi.to_i32() {
+            self.fcu
+                .pool
+                .intern_term(self.tid, &TermKey::ValIntI32(i32_v))
+        } else {
+            self.fcu.pool.intern_term(
+                self.tid,
+                &TermKey::ValIntBig {
+                    negative: bi.negative,
+                    limbs: &bi.limbs,
+                },
+            )
         }
     }
 

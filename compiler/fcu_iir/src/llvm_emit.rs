@@ -676,6 +676,8 @@ pub trait LlvmBuilderSink {
 
     fn build_memcpy(&mut self, _dst: LlvmValId, _src: LlvmValId, _bytes: LlvmValId) {}
 
+    fn build_memset(&mut self, _dst: LlvmValId, _byte: LlvmValId, _bytes: LlvmValId) {}
+
     /// Atomic load with LLVM `LLVMAtomicOrdering` code (4 = Acquire, 5 = Release, 7 = SeqCst).
     fn build_atomic_load(
         &mut self,
@@ -988,7 +990,10 @@ fn subst_term_has_unresolved_binder(fcu: &Fcu, st: &SubstTerm, depth: u32) -> bo
     match fcu.pool.view(resolved.term) {
         TermData::Bound { .. }
         | TermData::Rigid { .. }
-        | TermData::Hole { .. }
+        | TermData::Hole {
+            sort: semantic_pool::Sort::Type | semantic_pool::Sort::ComptimeValue,
+            ..
+        }
         | TermData::DomainMarker(_) => true,
         TermData::Nominal { args, .. } | TermData::NormalForm { args, .. } => {
             args.into_iter().any(|a| {
@@ -2945,9 +2950,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         let ev_param_count: usize = ev_slots.iter().map(|s| s.param_count()).sum();
         let takes_exec_ctx = crate::unit::unit_takes_exec_ctx(self.fcu, unit);
         let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
-        let is_c_abi = unit.link_attrs.abi != CallConv::FlurryFast;
         let orig_ret_ty = self.lower_type(unit.return_ty.core);
-        let (ret_class, param_classes) = if is_c_abi {
+        let (ret_class, param_classes) = {
             let p_terms: Vec<TermId> = unit.params.iter().map(|p| p.ty.core).collect();
             crate::c_abi::classify_c_abi_signature(
                 self.fcu,
@@ -2955,11 +2959,6 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 unit.link_attrs.abi,
                 &p_terms,
                 unit.return_ty.core,
-            )
-        } else {
-            (
-                crate::c_abi::CAbiClass::Direct,
-                vec![crate::c_abi::CAbiClass::Direct; unit.params.len()],
             )
         };
 
@@ -3002,7 +3001,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
 
         enum ParamIncoming {
             Direct(u32),
-            ByVal(u32, LlvmTypeId),
+            ByVal(u32, LlvmTypeId, u64),
             Coerced(u32, smallvec::SmallVec<[u64; 2]>, LlvmTypeId, u64, u64),
         }
         let mut param_incomings: Vec<ParamIncoming> = Vec::with_capacity(unit.params.len());
@@ -3016,12 +3015,12 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     param_incomings.push(ParamIncoming::Direct(phys_idx));
                     param_phys_indices.push(Some(phys_idx));
                 }
-                crate::c_abi::CAbiClass::Indirect { byval, .. } => {
+                crate::c_abi::CAbiClass::Indirect { byval, size, .. } => {
                     param_tys.push(ptr_ty);
                     if byval {
                         param_type_attrs.push((phys_idx, LlvmTypeParamAttr::ByVal, orig_p_ty));
                     }
-                    param_incomings.push(ParamIncoming::ByVal(phys_idx, orig_p_ty));
+                    param_incomings.push(ParamIncoming::ByVal(phys_idx, orig_p_ty, size));
                     param_phys_indices.push(None);
                 }
                 crate::c_abi::CAbiClass::Coerced {
@@ -3113,28 +3112,49 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             local_slots.push(slot);
         }
         for (pi, (p, incoming)) in unit.params.iter().zip(param_incomings.iter()).enumerate() {
-            let val = match incoming {
-                ParamIncoming::Direct(phys_idx) => self.sink.fn_param(func, *phys_idx),
-                ParamIncoming::ByVal(phys_idx, orig_p_ty) => {
+            let dst_slot = local_slots[p.local.index()];
+            let dbg_val = match incoming {
+                ParamIncoming::Direct(phys_idx) => {
+                    let v = self.sink.fn_param(func, *phys_idx);
+                    self.sink.build_store(v, dst_slot);
+                    v
+                }
+                ParamIncoming::ByVal(phys_idx, orig_p_ty, size) => {
                     let byval_ptr = self.sink.fn_param(func, *phys_idx);
-                    self.sink.build_load(*orig_p_ty, byval_ptr, "c_byval_arg")
+                    if *size > crate::c_abi::FLURRY_FAST_INDIRECT_THRESHOLD_BYTES
+                        && !term_contains_volatile(self.fcu, p.ty.core)
+                    {
+                        self.emit_memcpy_bytes(dst_slot, byval_ptr, *size);
+                        byval_ptr
+                    } else {
+                        let v = self.sink.build_load(*orig_p_ty, byval_ptr, "c_byval_arg");
+                        self.sink.build_store(v, dst_slot);
+                        v
+                    }
                 }
                 ParamIncoming::Coerced(phys_idx, part_offsets, orig_p_ty, size, align) => {
                     let mut part_vals = smallvec::SmallVec::<[LlvmValId; 2]>::new();
                     for k in 0..part_offsets.len() {
                         part_vals.push(self.sink.fn_param(func, *phys_idx + k as u32));
                     }
-                    self.c_abi_unpack_coerced(*orig_p_ty, &part_vals, part_offsets, *size, *align)
+                    let v = self.c_abi_unpack_coerced(
+                        *orig_p_ty,
+                        &part_vals,
+                        part_offsets,
+                        *size,
+                        *align,
+                    );
+                    self.sink.build_store(v, dst_slot);
+                    v
                 }
             };
-            self.sink.build_store(val, local_slots[p.local.index()]);
             self.sink.debug_binding(
                 self.fcu,
                 unit,
                 p.local.index(),
                 Some(pi as u32 + 1),
-                local_slots[p.local.index()],
-                val,
+                dst_slot,
+                dbg_val,
             );
         }
         for (ei, ep) in unit.env_params.iter().enumerate() {
@@ -3256,7 +3276,22 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         if unit.root.is_some() {
             let entry_live: FxHashSet<LocalIdx> = unit.params.iter().map(|p| p.local).collect();
             self.setup_osdc_frame(&mut fn_ctx, &[unit.root], &entry_live, &unit.symbol, None)?;
-            let root_val = self.emit_inst(&mut fn_ctx, unit.root)?;
+            let root_term = unit.tys[unit.root.index()].core;
+            let direct_sret = if let Some((sret_ptr, _)) = fn_ctx.fn_sret_slot
+                && !self.is_void_term(unit.return_ty.core)
+                && unwrap_value_term(self.fcu, root_term)
+                    == unwrap_value_term(self.fcu, unit.return_ty.core)
+            {
+                Some(sret_ptr)
+            } else {
+                None
+            };
+            let root_val_opt = if let Some(sret_ptr) = direct_sret {
+                self.emit_inst_into(&mut fn_ctx, unit.root, sret_ptr, false)?;
+                None
+            } else {
+                Some(self.emit_inst(&mut fn_ctx, unit.root)?)
+            };
             if !fn_ctx.terminated {
                 let mut tail = unit.root;
                 while let Some(IirInstView::Block { result, .. }) = unit.inst_view(tail) {
@@ -3267,10 +3302,10 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 }
                 self.sink.debug_location(unit.span(tail).start);
                 self.emit_fn_epilogue_cleanup(&fn_ctx);
-                if self.is_void_term(unit.return_ty.core) {
+                if self.is_void_term(unit.return_ty.core) || direct_sret.is_some() {
                     self.sink.build_ret_void();
                 } else {
-                    let root_term = unit.tys[unit.root.index()].core;
+                    let root_val = root_val_opt.expect("non-sret root value");
                     let ret_val =
                         self.emit_error_coerce(root_val, root_term, unit.return_ty.core)?;
                     self.emit_unit_return(&fn_ctx, ret_val);
@@ -3300,6 +3335,11 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 let cl_fn =
                     self.sink
                         .define_fn(&cl.symbol, CallConv::FlurryFast, &cl.param_tys, cl.ret_ty);
+                if let Some(orig_ret_ty) = cl.sret_ty {
+                    self.sink
+                        .add_param_type_attr(cl_fn, 0, LlvmTypeParamAttr::SRet, orig_ret_ty);
+                    self.sink.add_param_attr(cl_fn, 0, LlvmParamAttr::NoAlias);
+                }
                 self.sink.debug_function(
                     self.fcu,
                     unit,
@@ -3321,15 +3361,15 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     }
                     cl_slots.push(slot);
                 }
-                // Only capturing closures take param 0 = opaque `ptr %env`; 0-capture closures
-                // share the exact C ABI of plain function pointers `fn(arg0, ...)`!
-                let param_offset = if cl.captures.is_empty() {
-                    0usize
-                } else {
-                    1usize
-                };
+                let sret_offset = usize::from(cl.sret_ty.is_some());
+                let cl_sret_slot = cl
+                    .sret_ty
+                    .map(|orig_ty| (self.sink.fn_param(cl_fn, 0), orig_ty));
+                // Only capturing closures take opaque `ptr %env` (right after optional `sret`);
+                // 0-capture closures share the exact FlurryFast ABI of plain function pointers!
+                let param_offset = sret_offset + usize::from(!cl.captures.is_empty());
                 if !cl.captures.is_empty() {
-                    let env_ptr = self.sink.fn_param(cl_fn, 0);
+                    let env_ptr = self.sink.fn_param(cl_fn, sret_offset as u32);
                     if cl.is_oneshot {
                         // Mark the closure environment consumed by nulling slot 0 (`fn_ptr`),
                         // so caller/callee drop glue skips already-moved captures even on
@@ -3356,11 +3396,15 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         }
                     }
                 }
-                // Ordinary parameters start at index `param_offset` (0 for 0-capture, 1 for capturing).
+                // Ordinary parameters start at index `param_offset`.
                 for (pi, p_loc) in cl.params.iter().enumerate() {
                     let pval = self.sink.fn_param(cl_fn, (pi + param_offset) as u32);
                     if let Some(&slot) = cl_slots.get(p_loc.index()) {
-                        self.sink.build_store(pval, slot);
+                        if let Some(Some(sz)) = cl.param_indirect_sizes.get(pi) {
+                            self.emit_memcpy_bytes(slot, pval, *sz);
+                        } else {
+                            self.sink.build_store(pval, slot);
+                        }
                     }
                 }
 
@@ -3440,10 +3484,10 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     loop_depth: 0,
                     current_bb: cl_entry,
                     terminated: false,
-                    fn_ret_ty: cl.ret_ty,
+                    fn_ret_ty: cl.sret_ty.unwrap_or(cl.ret_ty),
                     fn_ret_term: cl.ret_term,
                     fn_is_void: cl_is_void,
-                    fn_sret_slot: None,
+                    fn_sret_slot: cl_sret_slot,
                     fn_coerced_ret: None,
                     in_capturing_body: false,
                     may_abort_unwind: cl.takes_exec_ctx || may_abort_unwind,
@@ -3477,13 +3521,28 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     .chain(cl.captures.iter().map(|&(l, _)| l))
                     .collect();
                 self.setup_osdc_frame(&mut cl_ctx, &[cl.body], &cl_entry_live, &cl.symbol, None)?;
-                let body_val = self.emit_inst(&mut cl_ctx, cl.body)?;
+                let cl_body_term = unit.tys[cl.body.index()].core;
+                let cl_direct_sret = if let Some((sret_ptr, _)) = cl_ctx.fn_sret_slot
+                    && !cl_is_void
+                    && unwrap_value_term(self.fcu, cl_body_term)
+                        == unwrap_value_term(self.fcu, cl.ret_term)
+                {
+                    Some(sret_ptr)
+                } else {
+                    None
+                };
+                let body_val_opt = if let Some(sret_ptr) = cl_direct_sret {
+                    self.emit_inst_into(&mut cl_ctx, cl.body, sret_ptr, false)?;
+                    None
+                } else {
+                    Some(self.emit_inst(&mut cl_ctx, cl.body)?)
+                };
                 if !cl_ctx.terminated {
                     self.emit_fn_epilogue_cleanup(&cl_ctx);
-                    if cl_is_void {
+                    if cl_is_void || cl_direct_sret.is_some() {
                         self.sink.build_ret_void();
                     } else {
-                        self.sink.build_ret(body_val);
+                        self.emit_unit_return(&cl_ctx, body_val_opt.expect("closure body value"));
                     }
                 }
                 pending.extend(cl_ctx.pending_closures);
@@ -5067,6 +5126,1194 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             self.sink.build_store(pv, ptr);
         }
         self.sink.build_load(orig_ty, scratch, "c_unpack_val")
+    }
+
+    fn emit_memcpy_bytes(&mut self, dst: LlvmValId, src: LlvmValId, size: u64) {
+        if size == 0 {
+            return;
+        }
+        let i64_ty = self.sink.define_type(LlvmTypeDesc::Int(64));
+        let len_val = self.sink.const_int(i64_ty, size, false);
+        self.sink.build_memcpy(dst, src, len_val);
+    }
+
+    fn emit_memset_zero_bytes(&mut self, dst: LlvmValId, size: u64) {
+        if size == 0 {
+            return;
+        }
+        let i8_ty = self.sink.define_type(LlvmTypeDesc::Int(8));
+        let i64_ty = self.sink.define_type(LlvmTypeDesc::Int(64));
+        let zero = self.sink.const_int(i8_ty, 0, false);
+        let len_val = self.sink.const_int(i64_ty, size, false);
+        self.sink.build_memset(dst, zero, len_val);
+    }
+
+    fn is_large_aggregate_term(&self, term: TermId) -> bool {
+        matches!(
+            crate::c_abi::classify_flurry_fast_type(self.fcu, term),
+            crate::c_abi::CAbiClass::Indirect { .. }
+        )
+    }
+
+    /// Destination-driven emission: materialize instruction `id` directly into `dest_ptr`
+    /// using `sret`, `llvm.memcpy`, `llvm.memset`, or in-place field initialization so large
+    /// aggregates never pass through multi-kilobyte LLVM SSA `load`/`store`/`phi` values.
+    fn emit_inst_into(
+        &mut self,
+        ctx: &mut FnEmitCtx<'_>,
+        id: IirId,
+        dest_ptr: LlvmValId,
+        dest_byte_packed: bool,
+    ) -> Result<(), EmitError> {
+        if !id.is_some() || ctx.terminated {
+            return Ok(());
+        }
+        let Some(view) = ctx.unit.inst_view(id) else {
+            return Ok(());
+        };
+        let inst_ty_term = ctx.unit.tys[id.index()].core;
+        let unwrapped_ty = unwrap_value_term(self.fcu, inst_ty_term);
+        if unwrapped_ty == TermId::NEVER {
+            let _ = self.emit_inst(ctx, id)?;
+            return Ok(());
+        }
+        let inst_ty = self.lower_type(inst_ty_term);
+        let phys = lower_term_to_physical_type(self.fcu, inst_ty_term);
+        let (size, _) = physical_type_size_align_for_target(&phys, fcu_target_data(self.fcu));
+        if size == 0 || term_contains_volatile(self.fcu, inst_ty_term) {
+            let v = self.emit_inst(ctx, id)?;
+            if !ctx.terminated && size > 0 {
+                if term_contains_volatile(self.fcu, inst_ty_term) {
+                    self.sink.build_store_volatile(v, dest_ptr);
+                } else if dest_byte_packed {
+                    self.sink.build_store_aligned(v, dest_ptr, 1);
+                } else {
+                    self.sink.build_store(v, dest_ptr);
+                }
+            }
+            return Ok(());
+        }
+        self.sink.debug_location(ctx.unit.span(id).start);
+
+        match view {
+            IirInstView::Local(l) => {
+                let src = self
+                    .narrowed_optional_local_ptr(ctx, l, inst_ty_term)
+                    .unwrap_or(ctx.local_slots[l.index()]);
+                self.emit_memcpy_bytes(dest_ptr, src, size);
+                Ok(())
+            }
+            IirInstView::ReadPtr(e)
+                if self.resolve_bit_packed_ptr_chain(ctx.unit, e).is_none()
+                    && !self.is_volatile_ptr(ctx.unit, e) =>
+            {
+                let src = self.emit_inst(ctx, e)?;
+                if !ctx.terminated {
+                    self.emit_memcpy_bytes(dest_ptr, src, size);
+                }
+                Ok(())
+            }
+            IirInstView::UnsafeScope(inner) => {
+                self.emit_inst_into(ctx, inner, dest_ptr, dest_byte_packed)
+            }
+            IirInstView::Block { stmts, result } => {
+                for s in stmts {
+                    if ctx.terminated {
+                        return Ok(());
+                    }
+                    let _ = self.emit_inst(ctx, s)?;
+                }
+                if !ctx.terminated && result.is_some() {
+                    self.emit_inst_into(ctx, result, dest_ptr, dest_byte_packed)?;
+                }
+                Ok(())
+            }
+            IirInstView::CleanupScope {
+                body,
+                drops,
+                synthetic,
+            } => {
+                ctx.active_cleanup_scopes.push(ActiveCleanupScope {
+                    drops: drops.to_vec(),
+                    loop_depth: ctx.loop_depth,
+                    synthetic,
+                });
+                self.emit_inst_into(ctx, body, dest_ptr, dest_byte_packed)?;
+                ctx.active_cleanup_scopes.pop();
+                if !ctx.terminated {
+                    for d in drops {
+                        if ctx.terminated {
+                            break;
+                        }
+                        let _ = self.emit_inst(ctx, d)?;
+                    }
+                }
+                Ok(())
+            }
+            IirInstView::If {
+                cond,
+                then_br,
+                else_br,
+            } => {
+                let cond_val = self.emit_inst(ctx, cond)?;
+                let base_init_locals = ctx.initialized_locals.clone();
+                let then_lbl = self.fresh_label("if_then");
+                let else_lbl = self.fresh_label("if_else");
+                let merge_lbl = self.fresh_label("if_merge");
+                let then_bb = self.sink.append_block(ctx.func, &then_lbl);
+                let else_bb = self.sink.append_block(ctx.func, &else_lbl);
+                let merge_bb = self.sink.append_block(ctx.func, &merge_lbl);
+                self.sink.build_cond_br(cond_val, then_bb, else_bb);
+
+                let mut any_reaches_merge = false;
+
+                self.sink.position_at_end(then_bb);
+                ctx.current_bb = then_bb;
+                ctx.terminated = false;
+                let then_is_never = then_br.is_some()
+                    && then_br.index() < ctx.unit.tys.len()
+                    && unwrap_value_term(self.fcu, ctx.unit.tys[then_br.index()].core)
+                        == TermId::NEVER;
+                self.emit_inst_into(ctx, then_br, dest_ptr, dest_byte_packed)?;
+                let then_init = ctx.initialized_locals.clone();
+                if !ctx.terminated {
+                    if then_is_never {
+                        self.sink.build_unreachable();
+                        ctx.terminated = true;
+                    } else {
+                        self.sink.build_br(merge_bb);
+                        any_reaches_merge = true;
+                    }
+                }
+
+                self.sink.position_at_end(else_bb);
+                ctx.current_bb = else_bb;
+                ctx.terminated = false;
+                ctx.initialized_locals = base_init_locals.clone();
+                let else_is_never = else_br.is_some()
+                    && else_br.index() < ctx.unit.tys.len()
+                    && unwrap_value_term(self.fcu, ctx.unit.tys[else_br.index()].core)
+                        == TermId::NEVER;
+                if else_br.is_some() {
+                    self.emit_inst_into(ctx, else_br, dest_ptr, dest_byte_packed)?;
+                }
+                let else_init = ctx.initialized_locals.clone();
+                if !ctx.terminated {
+                    if else_is_never {
+                        self.sink.build_unreachable();
+                        ctx.terminated = true;
+                    } else {
+                        self.sink.build_br(merge_bb);
+                        any_reaches_merge = true;
+                    }
+                }
+
+                self.sink.position_at_end(merge_bb);
+                ctx.current_bb = merge_bb;
+                if !any_reaches_merge {
+                    self.sink.build_unreachable();
+                    ctx.terminated = true;
+                } else {
+                    ctx.terminated = false;
+                    ctx.initialized_locals = base_init_locals
+                        .union(&then_init)
+                        .copied()
+                        .collect::<FxHashSet<_>>()
+                        .union(&else_init)
+                        .copied()
+                        .collect();
+                }
+                Ok(())
+            }
+            IirInstView::CallDirect {
+                callee_idx,
+                args,
+                env_args,
+                ..
+            } if {
+                let callee_abi = ctx
+                    .unit
+                    .callees
+                    .get(callee_idx as usize)
+                    .map_or(CallConv::FlurryFast, |k| self.decl_call_conv(k.decl));
+                callee_abi == CallConv::FlurryFast
+                    && matches!(
+                        crate::c_abi::classify_flurry_fast_type(self.fcu, inst_ty_term),
+                        crate::c_abi::CAbiClass::Indirect { .. }
+                    )
+            } =>
+            {
+                let args_vec: smallvec::SmallVec<[IirId; 8]> = args.into_iter().collect();
+                let env_vec: smallvec::SmallVec<[IirId; 4]> = env_args.into_iter().collect();
+                let _ = self.emit_call_direct(
+                    ctx,
+                    callee_idx,
+                    &args_vec,
+                    &env_vec,
+                    inst_ty_term,
+                    inst_ty,
+                    Some(dest_ptr),
+                )?;
+                Ok(())
+            }
+            IirInstView::CallIndirect {
+                callee,
+                args,
+                env_args,
+                ..
+            } if {
+                let callee_ty = ctx.unit.tys[callee.index()].core;
+                let is_abi_c_call = matches!(
+                    self.fcu.pool.view(callee_ty),
+                    TermData::AbiFunction { abi, .. }
+                        if CallConv::from_abi_kind(abi) != CallConv::FlurryFast
+                );
+                !is_abi_c_call
+                    && matches!(
+                        crate::c_abi::classify_flurry_fast_type(self.fcu, inst_ty_term),
+                        crate::c_abi::CAbiClass::Indirect { .. }
+                    )
+            } =>
+            {
+                let args_vec: smallvec::SmallVec<[IirId; 8]> = args.into_iter().collect();
+                let env_vec: smallvec::SmallVec<[IirId; 4]> = env_args.into_iter().collect();
+                let _ = self.emit_call_indirect(
+                    ctx,
+                    callee,
+                    &args_vec,
+                    &env_vec,
+                    inst_ty_term,
+                    inst_ty,
+                    Some(dest_ptr),
+                )?;
+                Ok(())
+            }
+            IirInstView::DynCall {
+                receiver,
+                interface,
+                member,
+                args,
+                ..
+            } if matches!(
+                crate::c_abi::classify_flurry_fast_type(self.fcu, inst_ty_term),
+                crate::c_abi::CAbiClass::Indirect { .. }
+            ) =>
+            {
+                let args_vec: smallvec::SmallVec<[IirId; 8]> = args.into_iter().collect();
+                let _ = self.emit_dyn_call(
+                    ctx,
+                    receiver,
+                    interface,
+                    member,
+                    &args_vec,
+                    inst_ty_term,
+                    inst_ty,
+                    Some(dest_ptr),
+                )?;
+                Ok(())
+            }
+            IirInstView::Intrinsic {
+                variant, inputs, ..
+            } => {
+                let canon_name = self.fcu.pool.try_sym_str(SymId(variant)).unwrap_or("");
+                let op_short = canon_name.rsplit('.').next().unwrap_or(canon_name);
+                match op_short {
+                    "uninit" => Ok(()),
+                    "zeroed" => {
+                        self.emit_memset_zero_bytes(dest_ptr, size);
+                        Ok(())
+                    }
+                    "raw_read" | "ptr_read" | "read_unaligned" if inputs.len() == 1 => {
+                        let mut src_ptr = self.emit_inst(ctx, inputs[0])?;
+                        if !ctx.terminated {
+                            let addr_ty =
+                                unwrap_value_term(self.fcu, ctx.unit.tys[inputs[0].index()].core);
+                            if !matches!(self.fcu.pool.view(addr_ty), TermData::Pointer(_)) {
+                                let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
+                                src_ptr = self.sink.build_int_to_ptr(src_ptr, ptr_ty, "rptr_i2p");
+                            }
+                            self.emit_memcpy_bytes(dest_ptr, src_ptr, size);
+                        }
+                        Ok(())
+                    }
+                    "manually_drop_wrap" | "manually_drop_unwrap" if inputs.len() == 1 => {
+                        self.emit_inst_into(ctx, inputs[0], dest_ptr, dest_byte_packed)
+                    }
+                    _ => {
+                        let v = self.emit_inst(ctx, id)?;
+                        if !ctx.terminated {
+                            if dest_byte_packed {
+                                self.sink.build_store_aligned(v, dest_ptr, 1);
+                            } else {
+                                self.sink.build_store(v, dest_ptr);
+                            }
+                        }
+                        Ok(())
+                    }
+                }
+            }
+            IirInstView::Tuple(items)
+            | IirInstView::AnonRecord(items)
+            | IirInstView::Record { fields: items, .. } => {
+                let is_bit_packed =
+                    if let TermData::Nominal { decl, args } = self.fcu.pool.view(inst_ty_term) {
+                        let arg_vec: Vec<TermId> = args.into_iter().collect();
+                        bit_packed_struct_fields(self.fcu, decl, &arg_vec, 0).is_some()
+                    } else {
+                        false
+                    };
+                if is_bit_packed {
+                    let v = self.emit_inst(ctx, id)?;
+                    if !ctx.terminated {
+                        if dest_byte_packed {
+                            self.sink.build_store_aligned(v, dest_ptr, 1);
+                        } else {
+                            self.sink.build_store(v, dest_ptr);
+                        }
+                    }
+                    return Ok(());
+                }
+                let is_newtype =
+                    if let TermData::Nominal { decl, .. } = self.fcu.pool.view(inst_ty_term) {
+                        self.fcu
+                            .decls
+                            .nominals
+                            .get(decl.0)
+                            .is_some_and(|h| h.kind == DeclKind::Newtype)
+                    } else {
+                        false
+                    };
+                let items_vec: smallvec::SmallVec<[IirId; 8]> = items.into_iter().collect();
+                if is_newtype {
+                    if let Some(&first) = items_vec.first() {
+                        let fld_ptr = if is_overaligned_newtype(self.fcu, inst_ty_term) {
+                            self.sink.build_struct_gep(inst_ty, dest_ptr, 0, "nt_dest")
+                        } else {
+                            dest_ptr
+                        };
+                        self.emit_inst_into(ctx, first, fld_ptr, dest_byte_packed)?;
+                    }
+                    return Ok(());
+                }
+                let child_packed = dest_byte_packed || self.is_byte_packed_nominal(inst_ty_term);
+                for (fi, &item) in items_vec.iter().enumerate() {
+                    if ctx.terminated {
+                        return Ok(());
+                    }
+                    let phys_idx = struct_physical_field_index(self.fcu, inst_ty_term, fi as u32);
+                    let fld_ptr = self
+                        .sink
+                        .build_struct_gep(inst_ty, dest_ptr, phys_idx, "rec_dest");
+                    let item_term = ctx.unit.tys[item.index()].core;
+                    if self.is_large_aggregate_term(item_term) {
+                        self.emit_inst_into(ctx, item, fld_ptr, child_packed)?;
+                    } else {
+                        let fv = self.emit_inst(ctx, item)?;
+                        if !ctx.terminated {
+                            if child_packed {
+                                self.sink.build_store_aligned(fv, fld_ptr, 1);
+                            } else {
+                                self.sink.build_store(fv, fld_ptr);
+                            }
+                        }
+                    }
+                }
+                if !ctx.terminated {
+                    self.emit_osdc_clear_hoisted_operands(ctx, &items_vec);
+                }
+                Ok(())
+            }
+            IirInstView::Array(items) => {
+                let items_vec: smallvec::SmallVec<[IirId; 8]> = items.into_iter().collect();
+                let i64_ty = self.sink.define_type(LlvmTypeDesc::Int(64));
+                let zero = self.sink.const_int(i64_ty, 0, false);
+                for (ei, &item) in items_vec.iter().enumerate() {
+                    if ctx.terminated {
+                        return Ok(());
+                    }
+                    let idx_v = self.sink.const_int(i64_ty, ei as u64, false);
+                    let elem_ptr =
+                        self.sink
+                            .build_gep(inst_ty, dest_ptr, &[zero, idx_v], "arr_dest");
+                    let item_term = ctx.unit.tys[item.index()].core;
+                    if self.is_large_aggregate_term(item_term) {
+                        self.emit_inst_into(ctx, item, elem_ptr, dest_byte_packed)?;
+                    } else {
+                        let ev = self.emit_inst(ctx, item)?;
+                        if !ctx.terminated {
+                            if dest_byte_packed {
+                                self.sink.build_store_aligned(ev, elem_ptr, 1);
+                            } else {
+                                self.sink.build_store(ev, elem_ptr);
+                            }
+                        }
+                    }
+                }
+                if !ctx.terminated {
+                    self.emit_osdc_clear_hoisted_operands(ctx, &items_vec);
+                }
+                Ok(())
+            }
+            IirInstView::Field { value, index, .. } | IirInstView::AnonField { value, index } => {
+                if let Some((fld_ptr, _is_packed)) =
+                    self.try_address_large_field(ctx, value, index)?
+                {
+                    if !ctx.terminated {
+                        self.emit_memcpy_bytes(dest_ptr, fld_ptr, size);
+                    }
+                    return Ok(());
+                }
+                let v = self.emit_inst(ctx, id)?;
+                if !ctx.terminated {
+                    if dest_byte_packed {
+                        self.sink.build_store_aligned(v, dest_ptr, 1);
+                    } else {
+                        self.sink.build_store(v, dest_ptr);
+                    }
+                }
+                Ok(())
+            }
+            _ => {
+                let v = self.emit_inst(ctx, id)?;
+                if !ctx.terminated {
+                    if dest_byte_packed {
+                        self.sink.build_store_aligned(v, dest_ptr, 1);
+                    } else {
+                        self.sink.build_store(v, dest_ptr);
+                    }
+                }
+                Ok(())
+            }
+        }
+    }
+
+    /// If `value` is an addressable local or pointer dereference of a non-volatile, non-bit-packed,
+    /// non-union aggregate, compute the direct field pointer `(fld_ptr, is_byte_packed)` without
+    /// loading the entire enclosing aggregate into SSA registers.
+    fn try_address_large_field(
+        &mut self,
+        ctx: &mut FnEmitCtx<'_>,
+        value: IirId,
+        index: u32,
+    ) -> Result<Option<(LlvmValId, bool)>, EmitError> {
+        let val_term = ctx.unit.tys[value.index()].core;
+        if term_contains_volatile(self.fcu, val_term) {
+            return Ok(None);
+        }
+        if matches!(
+            self.fcu.pool.view(val_term),
+            TermData::ErrorResult { errors, .. } if !errors.is_empty()
+        ) {
+            return Ok(None);
+        }
+        let mut is_newtype = false;
+        if let TermData::Nominal { decl, args } = self.fcu.pool.view(val_term) {
+            if let Some(hdr) = self.fcu.decls.nominals.get(decl.0) {
+                if hdr.kind == DeclKind::Union {
+                    return Ok(None);
+                }
+                if hdr.kind == DeclKind::Newtype {
+                    is_newtype = true;
+                }
+            }
+            let arg_vec: Vec<TermId> = args.into_iter().collect();
+            if bit_packed_struct_fields(self.fcu, decl, &arg_vec, 0).is_some() {
+                return Ok(None);
+            }
+        }
+        let (base_ptr, base_packed) = match ctx.unit.inst_view(value) {
+            Some(IirInstView::Local(l)) => {
+                let ptr = self
+                    .narrowed_optional_local_ptr(ctx, l, val_term)
+                    .unwrap_or(ctx.local_slots[l.index()]);
+                (ptr, self.is_byte_packed_nominal(val_term))
+            }
+            Some(IirInstView::ReadPtr(p))
+                if self.resolve_bit_packed_ptr_chain(ctx.unit, p).is_none()
+                    && !self.is_volatile_ptr(ctx.unit, p) =>
+            {
+                let ptr = self.emit_inst(ctx, p)?;
+                if ctx.terminated {
+                    return Ok(None);
+                }
+                let packed =
+                    self.is_packed_byte_ptr(ctx.unit, p) || self.is_byte_packed_nominal(val_term);
+                (ptr, packed)
+            }
+            _ => return Ok(None),
+        };
+        let struct_ty = self.lower_type(val_term);
+        let fld_ptr = if is_newtype {
+            if is_overaligned_newtype(self.fcu, val_term) {
+                self.sink
+                    .build_struct_gep(struct_ty, base_ptr, 0, "lg_nt_gep")
+            } else {
+                base_ptr
+            }
+        } else {
+            let phys_idx = struct_physical_field_index(self.fcu, val_term, index);
+            self.sink
+                .build_struct_gep(struct_ty, base_ptr, phys_idx, "lg_fld_gep")
+        };
+        Ok(Some((fld_ptr, base_packed)))
+    }
+
+    fn emit_call_direct(
+        &mut self,
+        ctx: &mut FnEmitCtx<'_>,
+        callee_idx: u32,
+        args_vec: &[IirId],
+        env_args: &[IirId],
+        inst_ty_term: TermId,
+        inst_ty: LlvmTypeId,
+        dest_sret: Option<LlvmValId>,
+    ) -> Result<LlvmValId, EmitError> {
+        let callee_eff_row = ctx
+            .unit
+            .callee_effect_rows
+            .get(callee_idx as usize)
+            .copied()
+            .unwrap_or(TermId::EMPTY_ROW);
+        let callee_ev_slots = crate::unit::collect_evidence_slots(self.fcu, callee_eff_row);
+        let callee_takes_ctx = ctx
+            .unit
+            .callee_takes_exec_ctx
+            .get(callee_idx as usize)
+            .copied()
+            .unwrap_or(false);
+        let ev_count: usize = callee_ev_slots.iter().map(|s| s.param_count()).sum();
+        let callee_abi = ctx
+            .unit
+            .callees
+            .get(callee_idx as usize)
+            .map_or(CallConv::FlurryFast, |callee_key| {
+                self.decl_call_conv(callee_key.decl)
+            });
+        let callee_is_c_abi = callee_abi != CallConv::FlurryFast;
+        let fast_ret_indirect = !callee_is_c_abi
+            && !self.is_void_term(inst_ty_term)
+            && matches!(
+                crate::c_abi::classify_flurry_fast_type(self.fcu, inst_ty_term),
+                crate::c_abi::CAbiClass::Indirect { .. }
+            );
+        let fast_sret_slot = if fast_ret_indirect {
+            Some(dest_sret.unwrap_or_else(|| self.sink.build_alloca(inst_ty, "fast_sret")))
+        } else {
+            None
+        };
+        let mut call_vals = Vec::with_capacity(
+            usize::from(fast_ret_indirect)
+                + args_vec.len()
+                + env_args.len()
+                + ev_count
+                + usize::from(callee_takes_ctx),
+        );
+        if let Some(slot) = fast_sret_slot {
+            call_vals.push(slot);
+        }
+        let mut arg_terms = Vec::new();
+        if callee_is_c_abi {
+            arg_terms.reserve(args_vec.len());
+        }
+        for &a in args_vec {
+            let a_term = ctx.unit.tys[a.index()].core;
+            if callee_is_c_abi {
+                arg_terms.push(a_term);
+                call_vals.push(self.emit_inst(ctx, a)?);
+            } else if self.is_large_aggregate_term(a_term) {
+                let arg_ll_ty = self.lower_type(a_term);
+                let arg_slot = self.sink.build_alloca(arg_ll_ty, "fast_arg");
+                self.emit_inst_into(ctx, a, arg_slot, false)?;
+                call_vals.push(arg_slot);
+            } else {
+                call_vals.push(self.emit_inst(ctx, a)?);
+            }
+        }
+        for &e in env_args {
+            call_vals.push(self.emit_inst(ctx, e)?);
+        }
+        if !ctx.terminated {
+            self.emit_osdc_clear_hoisted_operands(ctx, args_vec);
+        }
+        if !callee_ev_slots.is_empty() {
+            let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
+            let prefer_ctx_ev = ctx.exec_ctx.is_some() && ctx.may_abort_unwind;
+            for slot in &callee_ev_slots {
+                let key = (slot.op_decl, slot.op_args_hash);
+                let active_ev = if prefer_ctx_ev {
+                    None
+                } else {
+                    ctx.active_evidence.get(&key).copied()
+                };
+                match (slot.abi, active_ev) {
+                    (EffectAbi::DirectPassing, Some(ActiveEvidence::DirectPassing { val_ptr })) => {
+                        call_vals.push(val_ptr);
+                    }
+                    (EffectAbi::Direct, Some(ActiveEvidence::Direct { fn_ptr, env_ptr })) => {
+                        call_vals.push(fn_ptr);
+                        call_vals.push(env_ptr);
+                    }
+                    (EffectAbi::DirectPassing, _) => {
+                        if let Some(exec_ctx) = ctx.exec_ctx {
+                            let op_key = self.effect_op_key_hashed(slot.op_decl, slot.op_args_hash);
+                            let (_, val_ptr) = self.emit_ev_lookup(exec_ctx, op_key, false);
+                            call_vals.push(val_ptr);
+                        } else {
+                            call_vals.push(self.sink.const_null(ptr_ty));
+                        }
+                    }
+                    (EffectAbi::Direct, _) => {
+                        if let Some(exec_ctx) = ctx.exec_ctx {
+                            let op_key = self.effect_op_key_hashed(slot.op_decl, slot.op_args_hash);
+                            let (fn_opt, env_ptr) = self.emit_ev_lookup(exec_ctx, op_key, true);
+                            call_vals.push(fn_opt.expect("ev fn"));
+                            call_vals.push(env_ptr);
+                        } else {
+                            let null_p = self.sink.const_null(ptr_ty);
+                            call_vals.push(null_p);
+                            call_vals.push(null_p);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if callee_takes_ctx {
+            let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
+            call_vals.push(ctx.exec_ctx.unwrap_or_else(|| self.sink.const_null(ptr_ty)));
+        }
+        let call_ret_ty = if fast_ret_indirect {
+            self.sink.define_type(LlvmTypeDesc::Void)
+        } else {
+            inst_ty
+        };
+        let sym = format!("callee_{callee_idx}");
+        let fid = if let Some(&f) = self.fn_cache.get(&sym) {
+            f
+        } else {
+            let f = self
+                .sink
+                .declare_external_fn(&sym, CallConv::FlurryFast, &[], call_ret_ty);
+            self.fn_cache.insert(sym, f);
+            f
+        };
+        let c_barrier = if self.sink.supports_direct_effect_dispatch()
+            && let Some(exec_ctx) = ctx.exec_ctx
+            && let Some(callee_key) = ctx.unit.callees.get(callee_idx as usize)
+            && self.decl_is_external_c_abi(callee_key.decl)
+        {
+            Some((exec_ctx, self.emit_c_barrier_push(exec_ctx)))
+        } else {
+            None
+        };
+        let call_res = if callee_is_c_abi {
+            let plan = self.prepare_c_abi_call(
+                callee_abi,
+                inst_ty_term,
+                inst_ty,
+                &arg_terms,
+                &call_vals,
+                None,
+            );
+            let raw_res = self
+                .sink
+                .build_call(fid, &plan.phys_args, plan.call_ret_ty, "call");
+            self.finish_c_abi_call(&plan, raw_res, inst_ty)
+        } else {
+            let raw_res = self.sink.build_call(
+                fid,
+                &call_vals,
+                call_ret_ty,
+                if fast_ret_indirect { "" } else { "call" },
+            );
+            if let Some(slot) = fast_sret_slot {
+                self.sink
+                    .add_last_call_site_type_attr(0, LlvmTypeParamAttr::SRet, inst_ty);
+                if dest_sret.is_some() {
+                    self.sink.const_undef(inst_ty)
+                } else {
+                    self.sink.build_load(inst_ty, slot, "fast_sret_val")
+                }
+            } else {
+                raw_res
+            }
+        };
+        if let Some((exec_ctx, barrier_node)) = c_barrier {
+            self.emit_c_barrier_pop(exec_ctx, barrier_node);
+        }
+        if inst_ty_term == TermId::NEVER {
+            self.sink.build_unreachable();
+            ctx.terminated = true;
+        } else if ctx.may_direct_abort_unwind || !ctx.active_local_direct_aborts.is_empty() {
+            self.emit_check_abort_after_call(ctx)?;
+        }
+        Ok(call_res)
+    }
+
+    fn emit_call_indirect(
+        &mut self,
+        ctx: &mut FnEmitCtx<'_>,
+        callee: IirId,
+        args_vec: &[IirId],
+        env_args: &[IirId],
+        inst_ty_term: TermId,
+        inst_ty: LlvmTypeId,
+        dest_sret: Option<LlvmValId>,
+    ) -> Result<LlvmValId, EmitError> {
+        let callee_ty = ctx.unit.tys[callee.index()].core;
+        if matches!(
+            self.fcu.pool.view(callee_ty),
+            TermData::Primitive(_) | TermData::DomainMarker(_)
+        ) {
+            let owner_name = self
+                .fcu
+                .cold_meta
+                .decl_path(ctx.unit.key.decl)
+                .unwrap_or_else(|| format!("decl#{}", ctx.unit.key.decl.0));
+            return Err(EmitError::MalformedUnit(format!(
+                "indirect call in `{owner_name}` at {:?} has non-callable callee (op={:?}, ty={:?}, ret_ty={:?})",
+                ctx.unit.spans[callee.index()],
+                ctx.unit.ops[callee.index()],
+                self.fcu.pool.view(callee_ty),
+                self.fcu.pool.view(inst_ty_term),
+            )));
+        }
+        let is_abi_c_call = matches!(
+            self.fcu.pool.view(callee_ty),
+            TermData::AbiFunction { abi, .. }
+                if CallConv::from_abi_kind(abi) != CallConv::FlurryFast
+        );
+        let fast_ret_indirect = !is_abi_c_call
+            && !self.is_void_term(inst_ty_term)
+            && matches!(
+                crate::c_abi::classify_flurry_fast_type(self.fcu, inst_ty_term),
+                crate::c_abi::CAbiClass::Indirect { .. }
+            );
+        let fast_sret_slot = if fast_ret_indirect {
+            Some(dest_sret.unwrap_or_else(|| self.sink.build_alloca(inst_ty, "icall_sret")))
+        } else {
+            None
+        };
+        let (is_closure, has_captures) = match self.fcu.pool.view(callee_ty) {
+            TermData::Closure { environment, .. } => (true, !environment.is_empty()),
+            TermData::ContextualClosure { context, .. } => {
+                let non_empty = match self.fcu.pool.view(context) {
+                    TermData::ClosureContextValue(env) | TermData::Tuple(env) => !env.is_empty(),
+                    _ => false,
+                };
+                (true, non_empty)
+            }
+            _ => (false, false),
+        };
+        let mut call_vals = Vec::with_capacity(
+            usize::from(fast_ret_indirect)
+                + usize::from(has_captures)
+                + args_vec.len()
+                + env_args.len(),
+        );
+        if let Some(slot) = fast_sret_slot {
+            call_vals.push(slot);
+        }
+        let fn_ptr = if is_closure && has_captures {
+            let cl_ty = self.lower_type(callee_ty);
+            let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
+            match ctx.unit.inst_view(callee) {
+                Some(IirInstView::Local(loc)) => {
+                    let cl_slot = ctx.local_slots[loc.index()];
+                    call_vals.push(cl_slot);
+                    let fn_gep = self.sink.build_struct_gep(cl_ty, cl_slot, 0, "cl_fn_p");
+                    self.sink.build_load(ptr_ty, fn_gep, "cl_fn")
+                }
+                Some(IirInstView::ReadPtr(ptr_e)) => {
+                    let cl_slot = self.emit_inst(ctx, ptr_e)?;
+                    call_vals.push(cl_slot);
+                    let fn_gep = self.sink.build_struct_gep(cl_ty, cl_slot, 0, "cl_fn_p");
+                    self.sink.build_load(ptr_ty, fn_gep, "cl_fn")
+                }
+                _ => {
+                    let callee_val = self.emit_inst(ctx, callee)?;
+                    let cl_slot = self.sink.build_alloca(cl_ty, "cl_env");
+                    self.sink.build_store(callee_val, cl_slot);
+                    call_vals.push(cl_slot);
+                    self.sink.build_extract_value(callee_val, 0, "cl_fn")
+                }
+            }
+        } else {
+            self.emit_inst(ctx, callee)?
+        };
+        let mut indirect_arg_terms = Vec::new();
+        if is_abi_c_call {
+            indirect_arg_terms.reserve(args_vec.len());
+        }
+        for &a in args_vec {
+            let a_term = ctx.unit.tys[a.index()].core;
+            if is_abi_c_call {
+                indirect_arg_terms.push(a_term);
+                call_vals.push(self.emit_inst(ctx, a)?);
+            } else if self.is_large_aggregate_term(a_term) {
+                let arg_ll_ty = self.lower_type(a_term);
+                let arg_slot = self.sink.build_alloca(arg_ll_ty, "icall_arg");
+                self.emit_inst_into(ctx, a, arg_slot, false)?;
+                call_vals.push(arg_slot);
+            } else {
+                call_vals.push(self.emit_inst(ctx, a)?);
+            }
+        }
+        for &e in env_args {
+            call_vals.push(self.emit_inst(ctx, e)?);
+        }
+        if !ctx.terminated {
+            self.emit_osdc_clear_hoisted_operands(ctx, args_vec);
+            self.emit_osdc_clear_hoisted_operands(ctx, &[callee]);
+        }
+        let indirect_eff_row = crate::unit::callable_effect_row(self.fcu, callee_ty);
+        let indirect_ev_slots = crate::unit::collect_evidence_slots(self.fcu, indirect_eff_row);
+        let indirect_takes_ctx =
+            crate::unit::callable_type_takes_exec_ctx(self.fcu, callee_ty, indirect_eff_row);
+        if !indirect_ev_slots.is_empty() {
+            let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
+            let prefer_ctx_ev = ctx.exec_ctx.is_some() && ctx.may_abort_unwind;
+            for slot in &indirect_ev_slots {
+                let key = (slot.op_decl, slot.op_args_hash);
+                let active_ev = if prefer_ctx_ev {
+                    None
+                } else {
+                    ctx.active_evidence.get(&key).copied()
+                };
+                match (slot.abi, active_ev) {
+                    (EffectAbi::DirectPassing, Some(ActiveEvidence::DirectPassing { val_ptr })) => {
+                        call_vals.push(val_ptr);
+                    }
+                    (EffectAbi::Direct, Some(ActiveEvidence::Direct { fn_ptr, env_ptr })) => {
+                        call_vals.push(fn_ptr);
+                        call_vals.push(env_ptr);
+                    }
+                    (EffectAbi::DirectPassing, _) => {
+                        if let Some(exec_ctx) = ctx.exec_ctx {
+                            let op_key = self.effect_op_key_hashed(slot.op_decl, slot.op_args_hash);
+                            let (_, val_ptr) = self.emit_ev_lookup(exec_ctx, op_key, false);
+                            call_vals.push(val_ptr);
+                        } else {
+                            call_vals.push(self.sink.const_null(ptr_ty));
+                        }
+                    }
+                    (EffectAbi::Direct, _) => {
+                        if let Some(exec_ctx) = ctx.exec_ctx {
+                            let op_key = self.effect_op_key_hashed(slot.op_decl, slot.op_args_hash);
+                            let (fn_opt, env_ptr) = self.emit_ev_lookup(exec_ctx, op_key, true);
+                            call_vals.push(fn_opt.expect("ev fn"));
+                            call_vals.push(env_ptr);
+                        } else {
+                            let null_p = self.sink.const_null(ptr_ty);
+                            call_vals.push(null_p);
+                            call_vals.push(null_p);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if indirect_takes_ctx {
+            let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
+            call_vals.push(ctx.exec_ctx.unwrap_or_else(|| self.sink.const_null(ptr_ty)));
+        }
+        let call_ret_ty = if self.is_void_term(inst_ty_term) || fast_ret_indirect {
+            self.sink.define_type(LlvmTypeDesc::Void)
+        } else {
+            inst_ty
+        };
+        let c_barrier = if is_abi_c_call
+            && self.sink.supports_direct_effect_dispatch()
+            && let Some(exec_ctx) = ctx.exec_ctx
+        {
+            Some((exec_ctx, self.emit_c_barrier_push(exec_ctx)))
+        } else {
+            None
+        };
+        let call_res = if let TermData::AbiFunction {
+            abi,
+            variadic,
+            inner,
+        } = self.fcu.pool.view(callee_ty)
+        {
+            let cc = CallConv::from_abi_kind(abi);
+            if variadic {
+                let mut fixed_count = call_vals.len();
+                let mut cur = inner;
+                for _ in 0..4 {
+                    match self.fcu.pool.view(cur) {
+                        TermData::Function { params, .. } => {
+                            fixed_count = params
+                                .iter()
+                                .filter(|p| p.sort == semantic_pool::Sort::Runtime)
+                                .count();
+                            break;
+                        }
+                        TermData::PureFunction(i)
+                        | TermData::UnsafeFunction(i)
+                        | TermData::AbiFunction { inner: i, .. } => cur = i,
+                        _ => break,
+                    }
+                }
+                if is_abi_c_call {
+                    let plan = self.prepare_c_abi_call(
+                        cc,
+                        inst_ty_term,
+                        inst_ty,
+                        &indirect_arg_terms,
+                        &call_vals,
+                        Some(fixed_count),
+                    );
+                    let raw_res = self.sink.build_indirect_variadic_call_with_cc(
+                        fn_ptr,
+                        cc,
+                        plan.phys_fixed_count,
+                        &plan.phys_args,
+                        plan.call_ret_ty,
+                        "icall",
+                    );
+                    self.finish_c_abi_call(&plan, raw_res, inst_ty)
+                } else {
+                    self.sink.build_indirect_variadic_call_with_cc(
+                        fn_ptr,
+                        cc,
+                        fixed_count,
+                        &call_vals,
+                        call_ret_ty,
+                        "icall",
+                    )
+                }
+            } else if is_abi_c_call {
+                let plan = self.prepare_c_abi_call(
+                    cc,
+                    inst_ty_term,
+                    inst_ty,
+                    &indirect_arg_terms,
+                    &call_vals,
+                    None,
+                );
+                let raw_res = self.sink.build_indirect_call_with_cc(
+                    fn_ptr,
+                    cc,
+                    &plan.phys_args,
+                    plan.call_ret_ty,
+                    "icall",
+                );
+                self.finish_c_abi_call(&plan, raw_res, inst_ty)
+            } else {
+                let raw_res = self.sink.build_indirect_call_with_cc(
+                    fn_ptr,
+                    cc,
+                    &call_vals,
+                    call_ret_ty,
+                    if fast_ret_indirect { "" } else { "icall" },
+                );
+                if let Some(slot) = fast_sret_slot {
+                    self.sink
+                        .add_last_call_site_type_attr(0, LlvmTypeParamAttr::SRet, inst_ty);
+                    if dest_sret.is_some() {
+                        self.sink.const_undef(inst_ty)
+                    } else {
+                        self.sink.build_load(inst_ty, slot, "icall_sret_val")
+                    }
+                } else {
+                    raw_res
+                }
+            }
+        } else {
+            let raw_res = self.sink.build_indirect_call_with_cc(
+                fn_ptr,
+                CallConv::FlurryFast,
+                &call_vals,
+                call_ret_ty,
+                if fast_ret_indirect { "" } else { "icall" },
+            );
+            if let Some(slot) = fast_sret_slot {
+                self.sink
+                    .add_last_call_site_type_attr(0, LlvmTypeParamAttr::SRet, inst_ty);
+                if dest_sret.is_some() {
+                    self.sink.const_undef(inst_ty)
+                } else {
+                    self.sink.build_load(inst_ty, slot, "icall_sret_val")
+                }
+            } else {
+                raw_res
+            }
+        };
+        if let Some((exec_ctx, barrier_node)) = c_barrier {
+            self.emit_c_barrier_pop(exec_ctx, barrier_node);
+        }
+        if inst_ty_term == TermId::NEVER {
+            self.sink.build_unreachable();
+            ctx.terminated = true;
+        } else if ctx.may_direct_abort_unwind || !ctx.active_local_direct_aborts.is_empty() {
+            self.emit_check_abort_after_call(ctx)?;
+        }
+        Ok(call_res)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_dyn_call(
+        &mut self,
+        ctx: &mut FnEmitCtx<'_>,
+        receiver: IirId,
+        interface: DeclId,
+        member: DeclId,
+        args_vec: &[IirId],
+        inst_ty_term: TermId,
+        inst_ty: LlvmTypeId,
+        dest_sret: Option<LlvmValId>,
+    ) -> Result<LlvmValId, EmitError> {
+        let recv = self.emit_inst(ctx, receiver)?;
+        let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
+        let i64_ty = self.sink.define_type(LlvmTypeDesc::Int(64));
+        let data_ptr = self.sink.build_extract_value(recv, 0, "dyn_data");
+        let vtable_ptr = self.sink.build_extract_value(recv, 1, "dyn_vt");
+        let recv_ty_core = ctx.unit.tys[receiver.index()].core;
+        let env_ptr = self.pack_dyn_env_ptr(recv, recv_ty_core, ptr_ty, i64_ty);
+        let methods = crate::unit::trait_vtable_methods(self.fcu, interface);
+        let Some(method_pos) = methods.iter().position(|&m| m == member) else {
+            return Err(EmitError::MalformedUnit(format!(
+                "dyn call member {} not found in vtable for interface {}",
+                member.0, interface.0
+            )));
+        };
+        let slot_off = self.sink.const_int(i64_ty, (1 + method_pos) as u64, false);
+        let fn_slot_ptr = self
+            .sink
+            .build_gep(ptr_ty, vtable_ptr, &[slot_off], "vt_slot");
+        let fn_ptr = self.sink.build_load(ptr_ty, fn_slot_ptr, "vt_fn");
+        let iface_args = crate::unit::trait_object_interface_args(self.fcu, recv_ty_core);
+        let (dyn_ev_slots, dyn_takes_ctx) =
+            crate::unit::trait_method_effect_abi(self.fcu, member, &iface_args);
+        let ev_count: usize = dyn_ev_slots.iter().map(|s| s.param_count()).sum();
+        let ret_is_void = self.is_void_term(inst_ty_term);
+        let fast_ret_indirect = !ret_is_void
+            && matches!(
+                crate::c_abi::classify_flurry_fast_type(self.fcu, inst_ty_term),
+                crate::c_abi::CAbiClass::Indirect { .. }
+            );
+        let fast_sret_slot = if fast_ret_indirect {
+            Some(dest_sret.unwrap_or_else(|| self.sink.build_alloca(inst_ty, "dyn_sret")))
+        } else {
+            None
+        };
+        let mut call_args = Vec::with_capacity(
+            usize::from(fast_ret_indirect)
+                + 2
+                + args_vec.len()
+                + ev_count
+                + usize::from(dyn_takes_ctx),
+        );
+        if let Some(slot) = fast_sret_slot {
+            call_args.push(slot);
+        }
+        call_args.push(data_ptr);
+        call_args.push(env_ptr);
+        for &a in args_vec {
+            let a_term = ctx.unit.tys[a.index()].core;
+            if self.is_large_aggregate_term(a_term) {
+                let arg_ll_ty = self.lower_type(a_term);
+                let arg_slot = self.sink.build_alloca(arg_ll_ty, "dyn_arg");
+                self.emit_inst_into(ctx, a, arg_slot, false)?;
+                call_args.push(arg_slot);
+            } else {
+                call_args.push(self.emit_inst(ctx, a)?);
+            }
+        }
+        if !ctx.terminated {
+            self.emit_osdc_clear_hoisted_operands(ctx, args_vec);
+        }
+        if !dyn_ev_slots.is_empty() {
+            let prefer_ctx_ev = ctx.exec_ctx.is_some() && ctx.may_abort_unwind;
+            for slot in &dyn_ev_slots {
+                let key = (slot.op_decl, slot.op_args_hash);
+                let active_ev = if prefer_ctx_ev {
+                    None
+                } else {
+                    ctx.active_evidence.get(&key).copied()
+                };
+                match (slot.abi, active_ev) {
+                    (EffectAbi::DirectPassing, Some(ActiveEvidence::DirectPassing { val_ptr })) => {
+                        call_args.push(val_ptr);
+                    }
+                    (EffectAbi::Direct, Some(ActiveEvidence::Direct { fn_ptr, env_ptr })) => {
+                        call_args.push(fn_ptr);
+                        call_args.push(env_ptr);
+                    }
+                    (EffectAbi::DirectPassing, _) => {
+                        if let Some(exec_ctx) = ctx.exec_ctx {
+                            let op_key = self.effect_op_key_hashed(slot.op_decl, slot.op_args_hash);
+                            let (_, val_ptr) = self.emit_ev_lookup(exec_ctx, op_key, false);
+                            call_args.push(val_ptr);
+                        } else {
+                            call_args.push(self.sink.const_null(ptr_ty));
+                        }
+                    }
+                    (EffectAbi::Direct, _) => {
+                        if let Some(exec_ctx) = ctx.exec_ctx {
+                            let op_key = self.effect_op_key_hashed(slot.op_decl, slot.op_args_hash);
+                            let (fn_opt, env_ptr) = self.emit_ev_lookup(exec_ctx, op_key, true);
+                            call_args.push(fn_opt.expect("ev fn"));
+                            call_args.push(env_ptr);
+                        } else {
+                            let null_p = self.sink.const_null(ptr_ty);
+                            call_args.push(null_p);
+                            call_args.push(null_p);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if dyn_takes_ctx {
+            call_args.push(ctx.exec_ctx.unwrap_or_else(|| self.sink.const_null(ptr_ty)));
+        }
+        let call_ret_ty = if ret_is_void || fast_ret_indirect {
+            self.sink.define_type(LlvmTypeDesc::Void)
+        } else {
+            inst_ty
+        };
+        let res = self.sink.build_indirect_call_with_cc(
+            fn_ptr,
+            CallConv::FlurryFast,
+            &call_args,
+            call_ret_ty,
+            if ret_is_void || fast_ret_indirect {
+                ""
+            } else {
+                "dyn_call"
+            },
+        );
+        if let Some(slot) = fast_sret_slot {
+            self.sink
+                .add_last_call_site_type_attr(0, LlvmTypeParamAttr::SRet, inst_ty);
+            if inst_ty_term == TermId::NEVER {
+                self.sink.build_unreachable();
+                ctx.terminated = true;
+            } else if (ctx.may_direct_abort_unwind || !ctx.active_local_direct_aborts.is_empty())
+                && !ctx.terminated
+            {
+                self.emit_check_abort_after_call(ctx)?;
+            }
+            if dest_sret.is_some() {
+                return Ok(self.sink.const_undef(inst_ty));
+            }
+            return Ok(self.sink.build_load(inst_ty, slot, "dyn_sret_val"));
+        }
+        if inst_ty_term == TermId::NEVER {
+            self.sink.build_unreachable();
+            ctx.terminated = true;
+        } else if (ctx.may_direct_abort_unwind || !ctx.active_local_direct_aborts.is_empty())
+            && !ctx.terminated
+        {
+            self.emit_check_abort_after_call(ctx)?;
+        }
+        if ret_is_void {
+            Ok(self.sink.const_null(inst_ty))
+        } else {
+            Ok(res)
+        }
     }
 
     fn emit_unit_return(&mut self, ctx: &FnEmitCtx<'_>, val: LlvmValId) {
@@ -6996,17 +8243,29 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 root: binding,
                 value,
             } => {
-                let v = self.emit_inst(ctx, value)?;
-                if !ctx.terminated {
-                    let loc_term = ctx.unit.locals[binding.index()].ty.core;
-                    if ctx.unit.op(id) == Some(crate::IirOp::AssignLocal)
-                        && term_contains_volatile(self.fcu, loc_term)
-                    {
-                        self.sink
-                            .build_store_volatile(v, ctx.local_slots[binding.index()]);
-                    } else {
-                        self.sink.build_store(v, ctx.local_slots[binding.index()]);
+                let loc_term = ctx.unit.locals[binding.index()].ty.core;
+                let dst_slot = ctx.local_slots[binding.index()];
+                let use_dest_into = self.is_large_aggregate_term(loc_term)
+                    && !term_contains_volatile(self.fcu, loc_term)
+                    && unwrap_value_term(self.fcu, ctx.unit.tys[value.index()].core)
+                        == unwrap_value_term(self.fcu, loc_term);
+                let dbg_v = if use_dest_into {
+                    self.emit_inst_into(ctx, value, dst_slot, false)?;
+                    dst_slot
+                } else {
+                    let v = self.emit_inst(ctx, value)?;
+                    if !ctx.terminated {
+                        if ctx.unit.op(id) == Some(crate::IirOp::AssignLocal)
+                            && term_contains_volatile(self.fcu, loc_term)
+                        {
+                            self.sink.build_store_volatile(v, dst_slot);
+                        } else {
+                            self.sink.build_store(v, dst_slot);
+                        }
                     }
+                    v
+                };
+                if !ctx.terminated {
                     if ctx.unit.op(id) == Some(crate::IirOp::Let) {
                         if ctx.unit.locals[binding.index()].is_osdc_hoisted()
                             && let Some(IirInstView::Local(src_loc)) = ctx.unit.inst_view(value)
@@ -7018,8 +8277,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                             ctx.unit,
                             binding.index(),
                             None,
-                            ctx.local_slots[binding.index()],
-                            v,
+                            dst_slot,
+                            dbg_v,
                         );
                     }
                     self.emit_osdc_set_local_live(ctx, binding);
@@ -7181,9 +8440,16 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 fields,
                 value,
             } => {
-                let v = self.emit_inst(ctx, value)?;
                 let val_term = ctx.unit.tys[value.index()].core;
                 let place = self.project_store_place(ctx, root, &fields);
+                if place.packed.is_none()
+                    && !place.volatile
+                    && self.is_large_aggregate_term(val_term)
+                {
+                    self.emit_inst_into(ctx, value, place.ptr, place.byte_packed)?;
+                    return Ok(self.sink.const_null(inst_ty));
+                }
+                let v = self.emit_inst(ctx, value)?;
                 if let Some((outer_ty, acc_off, target_w)) = place.packed {
                     let v_bits = if is_float_term(self.fcu, val_term) {
                         let int_ty = self.sink.define_type(LlvmTypeDesc::Int(target_w.max(1)));
@@ -7591,23 +8857,44 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 }
                 if !ctx.fn_is_void {
                     if val.is_some() {
-                        let v = self.emit_inst(ctx, val)?;
-                        if !ctx.terminated {
-                            let val_term = ctx.unit.tys[val.index()].core;
-                            let ret_val = self.emit_error_coerce(v, val_term, ctx.fn_ret_term)?;
-                            // Issue 0164: Flush enclosing lowering-synthesized temp scopes and
-                            // match-guard wild drops (unseen by `affine_cleanup`) in LIFO order.
-                            self.emit_active_guard_wild_drops_lifo(ctx, None)?;
-                            self.emit_active_cleanup_scopes_lifo(
-                                ctx,
-                                None,
-                                &mut already_dropped,
-                                None,
-                                true,
-                            )?;
-                            self.emit_active_dp_drop_frames(ctx, None);
-                            self.emit_fn_epilogue_cleanup(ctx);
-                            self.emit_unit_return(ctx, ret_val);
+                        let val_term = ctx.unit.tys[val.index()].core;
+                        if let Some((sret_ptr, _)) = ctx.fn_sret_slot
+                            && unwrap_value_term(self.fcu, val_term)
+                                == unwrap_value_term(self.fcu, ctx.fn_ret_term)
+                        {
+                            self.emit_inst_into(ctx, val, sret_ptr, false)?;
+                            if !ctx.terminated {
+                                self.emit_active_guard_wild_drops_lifo(ctx, None)?;
+                                self.emit_active_cleanup_scopes_lifo(
+                                    ctx,
+                                    None,
+                                    &mut already_dropped,
+                                    None,
+                                    true,
+                                )?;
+                                self.emit_active_dp_drop_frames(ctx, None);
+                                self.emit_fn_epilogue_cleanup(ctx);
+                                self.sink.build_ret_void();
+                            }
+                        } else {
+                            let v = self.emit_inst(ctx, val)?;
+                            if !ctx.terminated {
+                                let ret_val =
+                                    self.emit_error_coerce(v, val_term, ctx.fn_ret_term)?;
+                                // Issue 0164: Flush enclosing lowering-synthesized temp scopes and
+                                // match-guard wild drops (unseen by `affine_cleanup`) in LIFO order.
+                                self.emit_active_guard_wild_drops_lifo(ctx, None)?;
+                                self.emit_active_cleanup_scopes_lifo(
+                                    ctx,
+                                    None,
+                                    &mut already_dropped,
+                                    None,
+                                    true,
+                                )?;
+                                self.emit_active_dp_drop_frames(ctx, None);
+                                self.emit_fn_epilogue_cleanup(ctx);
+                                self.emit_unit_return(ctx, ret_val);
+                            }
                         }
                     } else {
                         // Bare `return;` inside a `-> !E void` function returns `Ok(())` (`tag = 0`).
@@ -7896,150 +9183,17 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 env_args,
                 ..
             } => {
-                let callee_eff_row = ctx
-                    .unit
-                    .callee_effect_rows
-                    .get(callee_idx as usize)
-                    .copied()
-                    .unwrap_or(TermId::EMPTY_ROW);
-                let callee_ev_slots = crate::unit::collect_evidence_slots(self.fcu, callee_eff_row);
-                let callee_takes_ctx = ctx
-                    .unit
-                    .callee_takes_exec_ctx
-                    .get(callee_idx as usize)
-                    .copied()
-                    .unwrap_or(false);
-                let ev_count: usize = callee_ev_slots.iter().map(|s| s.param_count()).sum();
-                let mut call_vals = Vec::with_capacity(
-                    args.len() + env_args.len() + ev_count + usize::from(callee_takes_ctx),
-                );
-                let callee_abi = ctx
-                    .unit
-                    .callees
-                    .get(callee_idx as usize)
-                    .map_or(CallConv::FlurryFast, |callee_key| {
-                        self.decl_call_conv(callee_key.decl)
-                    });
-                let callee_is_c_abi = callee_abi != CallConv::FlurryFast;
-                let mut arg_terms = Vec::new();
-                if callee_is_c_abi {
-                    arg_terms.reserve(args.len());
-                }
                 let args_vec: smallvec::SmallVec<[IirId; 8]> = args.into_iter().collect();
-                for &a in &args_vec {
-                    if callee_is_c_abi {
-                        arg_terms.push(ctx.unit.tys[a.index()].core);
-                    }
-                    call_vals.push(self.emit_inst(ctx, a)?);
-                }
-                for e in env_args {
-                    call_vals.push(self.emit_inst(ctx, e)?);
-                }
-                if !ctx.terminated {
-                    self.emit_osdc_clear_hoisted_operands(ctx, &args_vec);
-                }
-                if !callee_ev_slots.is_empty() {
-                    let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
-                    let prefer_ctx_ev = ctx.exec_ctx.is_some() && ctx.may_abort_unwind;
-                    for slot in &callee_ev_slots {
-                        let key = (slot.op_decl, slot.op_args_hash);
-                        let active_ev = if prefer_ctx_ev {
-                            None
-                        } else {
-                            ctx.active_evidence.get(&key).copied()
-                        };
-                        match (slot.abi, active_ev) {
-                            (
-                                EffectAbi::DirectPassing,
-                                Some(ActiveEvidence::DirectPassing { val_ptr }),
-                            ) => {
-                                call_vals.push(val_ptr);
-                            }
-                            (
-                                EffectAbi::Direct,
-                                Some(ActiveEvidence::Direct { fn_ptr, env_ptr }),
-                            ) => {
-                                call_vals.push(fn_ptr);
-                                call_vals.push(env_ptr);
-                            }
-                            (EffectAbi::DirectPassing, _) => {
-                                if let Some(exec_ctx) = ctx.exec_ctx {
-                                    let op_key =
-                                        self.effect_op_key_hashed(slot.op_decl, slot.op_args_hash);
-                                    let (_, val_ptr) = self.emit_ev_lookup(exec_ctx, op_key, false);
-                                    call_vals.push(val_ptr);
-                                } else {
-                                    call_vals.push(self.sink.const_null(ptr_ty));
-                                }
-                            }
-                            (EffectAbi::Direct, _) => {
-                                if let Some(exec_ctx) = ctx.exec_ctx {
-                                    let op_key =
-                                        self.effect_op_key_hashed(slot.op_decl, slot.op_args_hash);
-                                    let (fn_opt, env_ptr) =
-                                        self.emit_ev_lookup(exec_ctx, op_key, true);
-                                    call_vals.push(fn_opt.expect("ev fn"));
-                                    call_vals.push(env_ptr);
-                                } else {
-                                    let null_p = self.sink.const_null(ptr_ty);
-                                    call_vals.push(null_p);
-                                    call_vals.push(null_p);
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                if callee_takes_ctx {
-                    let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
-                    call_vals.push(ctx.exec_ctx.unwrap_or_else(|| self.sink.const_null(ptr_ty)));
-                }
-                let sym = format!("callee_{callee_idx}");
-                let fid = if let Some(&f) = self.fn_cache.get(&sym) {
-                    f
-                } else {
-                    let f = self
-                        .sink
-                        .declare_external_fn(&sym, CallConv::FlurryFast, &[], inst_ty);
-                    self.fn_cache.insert(sym, f);
-                    f
-                };
-                let c_barrier = if self.sink.supports_direct_effect_dispatch()
-                    && let Some(exec_ctx) = ctx.exec_ctx
-                    && let Some(callee_key) = ctx.unit.callees.get(callee_idx as usize)
-                    && self.decl_is_external_c_abi(callee_key.decl)
-                {
-                    Some((exec_ctx, self.emit_c_barrier_push(exec_ctx)))
-                } else {
-                    None
-                };
-                let call_res = if callee_is_c_abi {
-                    let plan = self.prepare_c_abi_call(
-                        callee_abi,
-                        inst_ty_term,
-                        inst_ty,
-                        &arg_terms,
-                        &call_vals,
-                        None,
-                    );
-                    let raw_res =
-                        self.sink
-                            .build_call(fid, &plan.phys_args, plan.call_ret_ty, "call");
-                    self.finish_c_abi_call(&plan, raw_res, inst_ty)
-                } else {
-                    self.sink.build_call(fid, &call_vals, inst_ty, "call")
-                };
-                if let Some((exec_ctx, barrier_node)) = c_barrier {
-                    self.emit_c_barrier_pop(exec_ctx, barrier_node);
-                }
-                if inst_ty_term == TermId::NEVER {
-                    self.sink.build_unreachable();
-                    ctx.terminated = true;
-                } else if ctx.may_direct_abort_unwind || !ctx.active_local_direct_aborts.is_empty()
-                {
-                    self.emit_check_abort_after_call(ctx)?;
-                }
-                Ok(call_res)
+                let env_vec: smallvec::SmallVec<[IirId; 4]> = env_args.into_iter().collect();
+                self.emit_call_direct(
+                    ctx,
+                    callee_idx,
+                    &args_vec,
+                    &env_vec,
+                    inst_ty_term,
+                    inst_ty,
+                    None,
+                )
             }
             IirInstView::CallIndirect {
                 callee,
@@ -8047,267 +9201,17 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 env_args,
                 ..
             } => {
-                let callee_ty = ctx.unit.tys[callee.index()].core;
-                if matches!(
-                    self.fcu.pool.view(callee_ty),
-                    TermData::Primitive(_) | TermData::DomainMarker(_)
-                ) {
-                    let owner_name = self
-                        .fcu
-                        .cold_meta
-                        .decl_path(ctx.unit.key.decl)
-                        .unwrap_or_else(|| format!("decl#{}", ctx.unit.key.decl.0));
-                    return Err(EmitError::MalformedUnit(format!(
-                        "indirect call in `{owner_name}` at {:?} has non-callable callee (op={:?}, ty={:?}, ret_ty={:?})",
-                        ctx.unit.spans[callee.index()],
-                        ctx.unit.ops[callee.index()],
-                        self.fcu.pool.view(callee_ty),
-                        self.fcu.pool.view(inst_ty_term),
-                    )));
-                }
-                let (is_closure, has_captures) = match self.fcu.pool.view(callee_ty) {
-                    TermData::Closure { environment, .. } => (true, !environment.is_empty()),
-                    TermData::ContextualClosure { context, .. } => {
-                        let non_empty = match self.fcu.pool.view(context) {
-                            TermData::ClosureContextValue(env) | TermData::Tuple(env) => {
-                                !env.is_empty()
-                            }
-                            _ => false,
-                        };
-                        (true, non_empty)
-                    }
-                    _ => (false, false),
-                };
-                let mut call_vals =
-                    Vec::with_capacity(usize::from(has_captures) + args.len() + env_args.len());
-                let fn_ptr = if is_closure && has_captures {
-                    let cl_ty = self.lower_type(callee_ty);
-                    let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
-                    match ctx.unit.inst_view(callee) {
-                        Some(IirInstView::Local(loc)) => {
-                            let cl_slot = ctx.local_slots[loc.index()];
-                            call_vals.push(cl_slot);
-                            let fn_gep = self.sink.build_struct_gep(cl_ty, cl_slot, 0, "cl_fn_p");
-                            self.sink.build_load(ptr_ty, fn_gep, "cl_fn")
-                        }
-                        Some(IirInstView::ReadPtr(ptr_e)) => {
-                            let cl_slot = self.emit_inst(ctx, ptr_e)?;
-                            call_vals.push(cl_slot);
-                            let fn_gep = self.sink.build_struct_gep(cl_ty, cl_slot, 0, "cl_fn_p");
-                            self.sink.build_load(ptr_ty, fn_gep, "cl_fn")
-                        }
-                        _ => {
-                            let callee_val = self.emit_inst(ctx, callee)?;
-                            let cl_slot = self.sink.build_alloca(cl_ty, "cl_env");
-                            self.sink.build_store(callee_val, cl_slot);
-                            call_vals.push(cl_slot);
-                            self.sink.build_extract_value(callee_val, 0, "cl_fn")
-                        }
-                    }
-                } else {
-                    self.emit_inst(ctx, callee)?
-                };
-                let is_abi_c_call = matches!(
-                    self.fcu.pool.view(callee_ty),
-                    TermData::AbiFunction { abi, .. }
-                        if CallConv::from_abi_kind(abi) != CallConv::FlurryFast
-                );
-                let mut indirect_arg_terms = Vec::new();
-                if is_abi_c_call {
-                    indirect_arg_terms.reserve(args.len());
-                }
                 let args_vec: smallvec::SmallVec<[IirId; 8]> = args.into_iter().collect();
-                for &a in &args_vec {
-                    if is_abi_c_call {
-                        indirect_arg_terms.push(ctx.unit.tys[a.index()].core);
-                    }
-                    call_vals.push(self.emit_inst(ctx, a)?);
-                }
-                for e in env_args {
-                    call_vals.push(self.emit_inst(ctx, e)?);
-                }
-                if !ctx.terminated {
-                    self.emit_osdc_clear_hoisted_operands(ctx, &args_vec);
-                    self.emit_osdc_clear_hoisted_operands(ctx, &[callee]);
-                }
-                // Thread Evidence Passing ABI hidden `ptr` arguments for effectful indirect calls
-                // (function pointers `fn(T) -> #[eff] U` and effectful closures `%c fn(T) -> #[eff] U`).
-                let indirect_eff_row = crate::unit::callable_effect_row(self.fcu, callee_ty);
-                let indirect_ev_slots =
-                    crate::unit::collect_evidence_slots(self.fcu, indirect_eff_row);
-                let indirect_takes_ctx = crate::unit::callable_type_takes_exec_ctx(
-                    self.fcu,
-                    callee_ty,
-                    indirect_eff_row,
-                );
-                if !indirect_ev_slots.is_empty() {
-                    let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
-                    let prefer_ctx_ev = ctx.exec_ctx.is_some() && ctx.may_abort_unwind;
-                    for slot in &indirect_ev_slots {
-                        let key = (slot.op_decl, slot.op_args_hash);
-                        let active_ev = if prefer_ctx_ev {
-                            None
-                        } else {
-                            ctx.active_evidence.get(&key).copied()
-                        };
-                        match (slot.abi, active_ev) {
-                            (
-                                EffectAbi::DirectPassing,
-                                Some(ActiveEvidence::DirectPassing { val_ptr }),
-                            ) => {
-                                call_vals.push(val_ptr);
-                            }
-                            (
-                                EffectAbi::Direct,
-                                Some(ActiveEvidence::Direct { fn_ptr, env_ptr }),
-                            ) => {
-                                call_vals.push(fn_ptr);
-                                call_vals.push(env_ptr);
-                            }
-                            (EffectAbi::DirectPassing, _) => {
-                                if let Some(exec_ctx) = ctx.exec_ctx {
-                                    let op_key =
-                                        self.effect_op_key_hashed(slot.op_decl, slot.op_args_hash);
-                                    let (_, val_ptr) = self.emit_ev_lookup(exec_ctx, op_key, false);
-                                    call_vals.push(val_ptr);
-                                } else {
-                                    call_vals.push(self.sink.const_null(ptr_ty));
-                                }
-                            }
-                            (EffectAbi::Direct, _) => {
-                                if let Some(exec_ctx) = ctx.exec_ctx {
-                                    let op_key =
-                                        self.effect_op_key_hashed(slot.op_decl, slot.op_args_hash);
-                                    let (fn_opt, env_ptr) =
-                                        self.emit_ev_lookup(exec_ctx, op_key, true);
-                                    call_vals.push(fn_opt.expect("ev fn"));
-                                    call_vals.push(env_ptr);
-                                } else {
-                                    let null_p = self.sink.const_null(ptr_ty);
-                                    call_vals.push(null_p);
-                                    call_vals.push(null_p);
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                if indirect_takes_ctx {
-                    let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
-                    call_vals.push(ctx.exec_ctx.unwrap_or_else(|| self.sink.const_null(ptr_ty)));
-                }
-                let call_ret_ty = if self.is_void_term(inst_ty_term) {
-                    self.sink.define_type(LlvmTypeDesc::Void)
-                } else {
-                    inst_ty
-                };
-                let c_barrier = if is_abi_c_call
-                    && self.sink.supports_direct_effect_dispatch()
-                    && let Some(exec_ctx) = ctx.exec_ctx
-                {
-                    Some((exec_ctx, self.emit_c_barrier_push(exec_ctx)))
-                } else {
-                    None
-                };
-                let call_res = if let TermData::AbiFunction {
-                    abi,
-                    variadic,
-                    inner,
-                } = self.fcu.pool.view(callee_ty)
-                {
-                    let cc = CallConv::from_abi_kind(abi);
-                    if variadic {
-                        let mut fixed_count = call_vals.len();
-                        let mut cur = inner;
-                        for _ in 0..4 {
-                            match self.fcu.pool.view(cur) {
-                                TermData::Function { params, .. } => {
-                                    fixed_count = params
-                                        .iter()
-                                        .filter(|p| p.sort == semantic_pool::Sort::Runtime)
-                                        .count();
-                                    break;
-                                }
-                                TermData::PureFunction(i)
-                                | TermData::UnsafeFunction(i)
-                                | TermData::AbiFunction { inner: i, .. } => cur = i,
-                                _ => break,
-                            }
-                        }
-                        if is_abi_c_call {
-                            let plan = self.prepare_c_abi_call(
-                                cc,
-                                inst_ty_term,
-                                inst_ty,
-                                &indirect_arg_terms,
-                                &call_vals,
-                                Some(fixed_count),
-                            );
-                            let raw_res = self.sink.build_indirect_variadic_call_with_cc(
-                                fn_ptr,
-                                cc,
-                                plan.phys_fixed_count,
-                                &plan.phys_args,
-                                plan.call_ret_ty,
-                                "icall",
-                            );
-                            self.finish_c_abi_call(&plan, raw_res, inst_ty)
-                        } else {
-                            self.sink.build_indirect_variadic_call_with_cc(
-                                fn_ptr,
-                                cc,
-                                fixed_count,
-                                &call_vals,
-                                call_ret_ty,
-                                "icall",
-                            )
-                        }
-                    } else if is_abi_c_call {
-                        let plan = self.prepare_c_abi_call(
-                            cc,
-                            inst_ty_term,
-                            inst_ty,
-                            &indirect_arg_terms,
-                            &call_vals,
-                            None,
-                        );
-                        let raw_res = self.sink.build_indirect_call_with_cc(
-                            fn_ptr,
-                            cc,
-                            &plan.phys_args,
-                            plan.call_ret_ty,
-                            "icall",
-                        );
-                        self.finish_c_abi_call(&plan, raw_res, inst_ty)
-                    } else {
-                        self.sink.build_indirect_call_with_cc(
-                            fn_ptr,
-                            cc,
-                            &call_vals,
-                            call_ret_ty,
-                            "icall",
-                        )
-                    }
-                } else {
-                    self.sink.build_indirect_call_with_cc(
-                        fn_ptr,
-                        CallConv::FlurryFast,
-                        &call_vals,
-                        call_ret_ty,
-                        "icall",
-                    )
-                };
-                if let Some((exec_ctx, barrier_node)) = c_barrier {
-                    self.emit_c_barrier_pop(exec_ctx, barrier_node);
-                }
-                if inst_ty_term == TermId::NEVER {
-                    self.sink.build_unreachable();
-                    ctx.terminated = true;
-                } else if ctx.may_direct_abort_unwind || !ctx.active_local_direct_aborts.is_empty()
-                {
-                    self.emit_check_abort_after_call(ctx)?;
-                }
-                Ok(call_res)
+                let env_vec: smallvec::SmallVec<[IirId; 4]> = env_args.into_iter().collect();
+                self.emit_call_indirect(
+                    ctx,
+                    callee,
+                    &args_vec,
+                    &env_vec,
+                    inst_ty_term,
+                    inst_ty,
+                    None,
+                )
             }
             IirInstView::Intrinsic {
                 family,
@@ -8317,6 +9221,31 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             } => {
                 let canon_name = self.fcu.pool.try_sym_str(SymId(variant)).unwrap_or("");
                 let op_short = canon_name.rsplit('.').next().unwrap_or(canon_name);
+                if matches!(op_short, "raw_write" | "ptr_write" | "write_unaligned")
+                    && inputs.len() == 2
+                {
+                    let val_term = ctx.unit.tys[inputs[1].index()].core;
+                    if self.is_large_aggregate_term(val_term)
+                        && !term_contains_volatile(self.fcu, val_term)
+                    {
+                        let mut ptr = self.emit_inst(ctx, inputs[0])?;
+                        if !ctx.terminated {
+                            let addr_ty =
+                                unwrap_value_term(self.fcu, ctx.unit.tys[inputs[0].index()].core);
+                            if !matches!(self.fcu.pool.view(addr_ty), TermData::Pointer(_)) {
+                                let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
+                                ptr = self.sink.build_int_to_ptr(ptr, ptr_ty, "wptr_i2p");
+                            }
+                            self.emit_inst_into(
+                                ctx,
+                                inputs[1],
+                                ptr,
+                                op_short == "write_unaligned",
+                            )?;
+                        }
+                        return Ok(self.sink.const_null(inst_ty));
+                    }
+                }
                 if self.sink.supports_direct_effect_dispatch()
                     && (op_short == "abort" || op_short == "panic")
                     && (canon_name.contains("Control.")
@@ -8543,8 +9472,8 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         self.sink.build_load(inst_ty, byte, "repr_byte")
                     });
                 }
-                if family == DeclId(0x4249_4C54)
-                    && canon_name == "enum_variant_index"
+                if (family == DeclId(0x4249_4C54) || op_short == "enum_variant_index")
+                    && op_short == "enum_variant_index"
                     && inputs.len() == 1
                 {
                     let ptr_val = self.emit_inst(ctx, inputs[0])?;
@@ -8553,6 +9482,90 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         TermData::Pointer(inner) => inner,
                         _ => ptr_term,
                     };
+                    if let TermData::Nominal { decl, .. } = self.fcu.pool.view(enum_term)
+                        && let Some(pe) = self.fcu.pattern_enums.read().get(&decl).cloned()
+                        && !pe.is_dst
+                    {
+                        let width = pe.bit_width.max(1);
+                        let raw_ty = self.sink.define_type(LlvmTypeDesc::Int(width));
+                        let raw_val = self.sink.build_load(raw_ty, ptr_val, "pe_raw");
+                        let full_mask = if width >= 128 {
+                            u128::MAX
+                        } else {
+                            (1u128 << width) - 1
+                        };
+                        let mut acc = self
+                            .sink
+                            .const_int(inst_ty, pe.variants.len() as u64, false);
+                        for (v_idx, var) in pe.variants.iter().enumerate().rev() {
+                            let matched = if !var.ranges.is_empty() {
+                                let mut any_range: Option<LlvmValId> = None;
+                                for &(lo, hi) in &var.ranges {
+                                    let lo_c = self.const_int_u128(raw_ty, width, lo);
+                                    let in_r = if lo == hi {
+                                        self.sink.build_int_binop_signedness(
+                                            IntegerOp::Equal,
+                                            raw_val,
+                                            lo_c,
+                                            true,
+                                            "pe_eq",
+                                        )
+                                    } else {
+                                        let hi_c = self.const_int_u128(raw_ty, width, hi);
+                                        let ge = self.sink.build_int_binop_signedness(
+                                            IntegerOp::GreaterEqual,
+                                            raw_val,
+                                            lo_c,
+                                            true,
+                                            "pe_ge",
+                                        );
+                                        let le = self.sink.build_int_binop_signedness(
+                                            IntegerOp::LessEqual,
+                                            raw_val,
+                                            hi_c,
+                                            true,
+                                            "pe_le",
+                                        );
+                                        self.sink.build_and(ge, le, "pe_in_r")
+                                    };
+                                    any_range = Some(match any_range {
+                                        Some(prev) => self.sink.build_or(prev, in_r, "pe_or_r"),
+                                        None => in_r,
+                                    });
+                                }
+                                any_range.unwrap_or_else(|| {
+                                    let i1_ty = self.sink.define_type(LlvmTypeDesc::Int(1));
+                                    self.sink.const_int(i1_ty, 0, false)
+                                })
+                            } else {
+                                let lhs = if (var.fixed_mask & full_mask) == full_mask {
+                                    raw_val
+                                } else {
+                                    let mask_c = self.const_int_u128(
+                                        raw_ty,
+                                        width,
+                                        var.fixed_mask & full_mask,
+                                    );
+                                    self.sink.build_and(raw_val, mask_c, "pe_masked")
+                                };
+                                let val_c = self.const_int_u128(
+                                    raw_ty,
+                                    width,
+                                    var.fixed_value & var.fixed_mask & full_mask,
+                                );
+                                self.sink.build_int_binop_signedness(
+                                    IntegerOp::Equal,
+                                    lhs,
+                                    val_c,
+                                    true,
+                                    "pe_meq",
+                                )
+                            };
+                            let idx_c = self.sink.const_int(inst_ty, v_idx as u64, false);
+                            acc = self.sink.build_select(matched, idx_c, acc, "pe_vidx");
+                        }
+                        return Ok(acc);
+                    }
                     let tag_bits_opt = match self.fcu.pool.view(enum_term) {
                         TermData::Nominal { decl, args } => {
                             let arg_vec: Vec<TermId> = args.into_iter().collect();
@@ -8835,121 +9848,17 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 args,
                 ..
             } => {
-                let recv = self.emit_inst(ctx, receiver)?;
-                let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
-                let i64_ty = self.sink.define_type(LlvmTypeDesc::Int(64));
-                let data_ptr = self.sink.build_extract_value(recv, 0, "dyn_data");
-                let vtable_ptr = self.sink.build_extract_value(recv, 1, "dyn_vt");
-                let recv_ty_core = ctx.unit.tys[receiver.index()].core;
-                let env_ptr = self.pack_dyn_env_ptr(recv, recv_ty_core, ptr_ty, i64_ty);
-                let methods = crate::unit::trait_vtable_methods(self.fcu, interface);
-                let Some(method_pos) = methods.iter().position(|&m| m == member) else {
-                    return Err(EmitError::MalformedUnit(format!(
-                        "dyn call member {} not found in vtable for interface {}",
-                        member.0, interface.0
-                    )));
-                };
-                let slot_off = self.sink.const_int(i64_ty, (1 + method_pos) as u64, false);
-                let fn_slot_ptr = self
-                    .sink
-                    .build_gep(ptr_ty, vtable_ptr, &[slot_off], "vt_slot");
-                let fn_ptr = self.sink.build_load(ptr_ty, fn_slot_ptr, "vt_fn");
-                let iface_args = crate::unit::trait_object_interface_args(self.fcu, recv_ty_core);
-                let (dyn_ev_slots, dyn_takes_ctx) =
-                    crate::unit::trait_method_effect_abi(self.fcu, member, &iface_args);
-                let ev_count: usize = dyn_ev_slots.iter().map(|s| s.param_count()).sum();
-                let mut call_args =
-                    Vec::with_capacity(2 + args.len() + ev_count + usize::from(dyn_takes_ctx));
-                call_args.push(data_ptr);
-                call_args.push(env_ptr);
                 let args_vec: smallvec::SmallVec<[IirId; 8]> = args.into_iter().collect();
-                for &a in &args_vec {
-                    call_args.push(self.emit_inst(ctx, a)?);
-                }
-                if !ctx.terminated {
-                    self.emit_osdc_clear_hoisted_operands(ctx, &args_vec);
-                }
-                if !dyn_ev_slots.is_empty() {
-                    let prefer_ctx_ev = ctx.exec_ctx.is_some() && ctx.may_abort_unwind;
-                    for slot in &dyn_ev_slots {
-                        let key = (slot.op_decl, slot.op_args_hash);
-                        let active_ev = if prefer_ctx_ev {
-                            None
-                        } else {
-                            ctx.active_evidence.get(&key).copied()
-                        };
-                        match (slot.abi, active_ev) {
-                            (
-                                EffectAbi::DirectPassing,
-                                Some(ActiveEvidence::DirectPassing { val_ptr }),
-                            ) => {
-                                call_args.push(val_ptr);
-                            }
-                            (
-                                EffectAbi::Direct,
-                                Some(ActiveEvidence::Direct { fn_ptr, env_ptr }),
-                            ) => {
-                                call_args.push(fn_ptr);
-                                call_args.push(env_ptr);
-                            }
-                            (EffectAbi::DirectPassing, _) => {
-                                if let Some(exec_ctx) = ctx.exec_ctx {
-                                    let op_key =
-                                        self.effect_op_key_hashed(slot.op_decl, slot.op_args_hash);
-                                    let (_, val_ptr) = self.emit_ev_lookup(exec_ctx, op_key, false);
-                                    call_args.push(val_ptr);
-                                } else {
-                                    call_args.push(self.sink.const_null(ptr_ty));
-                                }
-                            }
-                            (EffectAbi::Direct, _) => {
-                                if let Some(exec_ctx) = ctx.exec_ctx {
-                                    let op_key =
-                                        self.effect_op_key_hashed(slot.op_decl, slot.op_args_hash);
-                                    let (fn_opt, env_ptr) =
-                                        self.emit_ev_lookup(exec_ctx, op_key, true);
-                                    call_args.push(fn_opt.expect("ev fn"));
-                                    call_args.push(env_ptr);
-                                } else {
-                                    let null_p = self.sink.const_null(ptr_ty);
-                                    call_args.push(null_p);
-                                    call_args.push(null_p);
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                if dyn_takes_ctx {
-                    call_args.push(ctx.exec_ctx.unwrap_or_else(|| self.sink.const_null(ptr_ty)));
-                }
-                let ret_is_void = self.is_void_term(inst_ty_term);
-                let call_ret_ty = if ret_is_void {
-                    self.sink.define_type(LlvmTypeDesc::Void)
-                } else {
-                    inst_ty
-                };
-                let res = self.sink.build_indirect_call_with_cc(
-                    fn_ptr,
-                    CallConv::FlurryFast,
-                    &call_args,
-                    call_ret_ty,
-                    if ret_is_void { "" } else { "dyn_call" },
-                );
-                if inst_ty_term == TermId::NEVER {
-                    self.sink.build_unreachable();
-                    ctx.terminated = true;
-                } else if (ctx.may_direct_abort_unwind
-                    || !ctx.active_local_direct_aborts.is_empty())
-                    && !ctx.terminated
-                {
-                    self.emit_check_abort_after_call(ctx)?;
-                }
-                if ret_is_void {
-                    Ok(self.sink.const_null(inst_ty))
-                } else {
-                    Ok(res)
-                }
+                self.emit_dyn_call(
+                    ctx,
+                    receiver,
+                    interface,
+                    member,
+                    &args_vec,
+                    inst_ty_term,
+                    inst_ty,
+                    None,
+                )
             }
             IirInstView::Tuple(items)
             | IirInstView::Array(items)
@@ -9276,6 +10185,16 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     };
                     return Ok(self.sink.build_load_volatile(inst_ty, fld_ptr, "vfld_load"));
                 }
+                if self.is_large_aggregate_term(val_term)
+                    && let Some((fld_ptr, is_packed)) =
+                        self.try_address_large_field(ctx, value, index)?
+                {
+                    return Ok(if is_packed {
+                        self.sink.build_load_aligned(inst_ty, fld_ptr, 1, "lg_pfld")
+                    } else {
+                        self.sink.build_load(inst_ty, fld_ptr, "lg_fld")
+                    });
+                }
                 let v = self.emit_inst(ctx, value)?;
                 if index == 0
                     && let TermData::ErrorResult { errors, .. } = self.fcu.pool.view(val_term)
@@ -9337,18 +10256,62 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 is_oneshot,
             } => {
                 let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
-                let mut cl_param_tys =
-                    Vec::with_capacity(usize::from(!captures.is_empty()) + params.len());
+                let void_ty = self.sink.define_type(LlvmTypeDesc::Void);
+                // A body ending in an explicit return diverges locally. The
+                // lifted function still delivers the signature's result.
+                let mut ret_term = crate::unit::callable_result(self.fcu, inst_ty_term)
+                    .ok_or_else(|| {
+                        EmitError::MalformedUnit("closure has no callable signature".into())
+                    })?;
+                while let TermData::Computation { result, .. } = self.fcu.pool.view(ret_term) {
+                    ret_term = result;
+                }
+                let cl_ret_class = if self.is_void_term(ret_term) {
+                    crate::c_abi::CAbiClass::Direct
+                } else {
+                    crate::c_abi::classify_flurry_fast_type(self.fcu, ret_term)
+                };
+                let (cl_ret_ty, cl_sret_ty) = match cl_ret_class {
+                    crate::c_abi::CAbiClass::Indirect { .. } => {
+                        (void_ty, Some(self.lower_type(ret_term)))
+                    }
+                    _ => {
+                        let rty = if self.is_void_term(ret_term) {
+                            void_ty
+                        } else {
+                            self.lower_type(ret_term)
+                        };
+                        (rty, None)
+                    }
+                };
+                let mut cl_param_tys = Vec::with_capacity(
+                    usize::from(cl_sret_ty.is_some())
+                        + usize::from(!captures.is_empty())
+                        + params.len(),
+                );
+                if cl_sret_ty.is_some() {
+                    cl_param_tys.push(ptr_ty);
+                }
                 if !captures.is_empty() {
                     cl_param_tys.push(ptr_ty);
                 }
+                let mut cl_param_indirect_sizes: Vec<Option<u64>> =
+                    Vec::with_capacity(params.len());
                 for &p in &params {
                     let p_term = ctx
                         .unit
                         .locals
                         .get(p.index())
                         .map_or(TermId::U64, |l| l.ty.core);
-                    cl_param_tys.push(self.lower_type(p_term));
+                    if let crate::c_abi::CAbiClass::Indirect { size, .. } =
+                        crate::c_abi::classify_flurry_fast_type(self.fcu, p_term)
+                    {
+                        cl_param_tys.push(ptr_ty);
+                        cl_param_indirect_sizes.push(Some(size));
+                    } else {
+                        cl_param_tys.push(self.lower_type(p_term));
+                        cl_param_indirect_sizes.push(None);
+                    }
                 }
                 let cl_eff_row = crate::unit::callable_effect_row(self.fcu, inst_ty_term);
                 let cl_ev_slots = crate::unit::collect_evidence_slots(self.fcu, cl_eff_row);
@@ -9362,20 +10325,6 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 if cl_takes_ctx {
                     cl_param_tys.push(ptr_ty);
                 }
-                // A body ending in an explicit return diverges locally. The
-                // lifted function still delivers the signature's result.
-                let mut ret_term = crate::unit::callable_result(self.fcu, inst_ty_term)
-                    .ok_or_else(|| {
-                        EmitError::MalformedUnit("closure has no callable signature".into())
-                    })?;
-                while let TermData::Computation { result, .. } = self.fcu.pool.view(ret_term) {
-                    ret_term = result;
-                }
-                let cl_ret_ty = if self.is_void_term(ret_term) {
-                    self.sink.define_type(LlvmTypeDesc::Void)
-                } else {
-                    self.lower_type(ret_term)
-                };
                 let cl_sym = helper(self.fcu, ctx.unit, Helper::Closure(id));
                 let cl_fn = self.sink.declare_external_fn(
                     &cl_sym,
@@ -9383,13 +10332,19 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     &cl_param_tys,
                     cl_ret_ty,
                 );
+                if let Some(orig_ret_ty) = cl_sret_ty {
+                    self.sink
+                        .add_param_type_attr(cl_fn, 0, LlvmTypeParamAttr::SRet, orig_ret_ty);
+                }
                 let fn_ptr = self.sink.fn_ptr_val(cl_fn);
 
                 if captures.is_empty() {
                     ctx.pending_closures.push(PendingClosure {
                         symbol: cl_sym,
                         param_tys: cl_param_tys,
+                        param_indirect_sizes: cl_param_indirect_sizes,
                         ret_ty: cl_ret_ty,
+                        sret_ty: cl_sret_ty,
                         ret_term,
                         effect_row: cl_eff_row,
                         takes_exec_ctx: cl_takes_ctx,
@@ -9424,7 +10379,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 ctx.pending_closures.push(PendingClosure {
                     symbol: cl_sym,
                     param_tys: cl_param_tys,
+                    param_indirect_sizes: cl_param_indirect_sizes,
                     ret_ty: cl_ret_ty,
+                    sret_ty: cl_sret_ty,
                     ret_term,
                     effect_row: cl_eff_row,
                     takes_exec_ctx: cl_takes_ctx,
@@ -10184,9 +11141,17 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     return Ok(self.sink.const_undef(inst_ty));
                 }
                 let ptr = self.emit_inst(ctx, pointer)?;
-                let mut val = self.emit_inst(ctx, value)?;
                 let ptr_term = ctx.unit.tys[pointer.index()].core;
                 let val_term = ctx.unit.tys[value.index()].core;
+                if !self.is_volatile_ptr(ctx.unit, pointer)
+                    && self.is_large_aggregate_term(val_term)
+                    && matches!(self.fcu.pool.view(ptr_term), TermData::Pointer(p) if p == val_term)
+                {
+                    let is_packed = self.is_packed_byte_ptr(ctx.unit, pointer);
+                    self.emit_inst_into(ctx, value, ptr, is_packed)?;
+                    return Ok(self.sink.const_undef(inst_ty));
+                }
+                let mut val = self.emit_inst(ctx, value)?;
                 if let TermData::Pointer(pointee) = self.fcu.pool.view(ptr_term) {
                     if pointee != val_term {
                         let pt_phys = lower_term_to_physical_type(self.fcu, pointee);
@@ -11593,7 +12558,6 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
     ) -> Option<usize> {
         unit.callees.iter().position(|k| {
             k.decl == target_decl
-                && k.env_shape == crate::mono::RuntimeEnvShapeId::EMPTY
                 && self.fcu.pool.term_slice(k.type_args).as_slice() == expected_args
         })
     }
@@ -11725,19 +12689,68 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             && let Some(callee_idx) =
                 self.find_option_case_callee_idx(ctx.unit, oc.null_decl, &oc.type_args)
         {
+            let ret_indirect = matches!(
+                crate::c_abi::classify_flurry_fast_type(self.fcu, inner_ty),
+                crate::c_abi::CAbiClass::Indirect { .. }
+            );
+            let shape =
+                crate::mono::resolve_runtime_env_shape(ctx.unit.callees[callee_idx].env_shape);
+            let mut env_param_tys: smallvec::SmallVec<[LlvmTypeId; 4]> = smallvec::SmallVec::new();
+            let mut call_args: smallvec::SmallVec<[LlvmValId; 4]> = smallvec::SmallVec::new();
+            let sret_slot = if ret_indirect {
+                let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
+                let slot = self.sink.build_alloca(inner_llvm_ty, "opt_niche_sret");
+                env_param_tys.push(ptr_ty);
+                call_args.push(slot);
+                Some(slot)
+            } else {
+                None
+            };
+            for slot in &shape.slots {
+                if matches!(
+                    slot.kind,
+                    crate::mono::EnvSlotDeliveryKind::RuntimePointer
+                        | crate::mono::EnvSlotDeliveryKind::RuntimeValue
+                ) {
+                    let slot_ty = self.lower_type(slot.carrier_ty);
+                    env_param_tys.push(slot_ty);
+                    call_args.push(self.sink.const_null(slot_ty));
+                }
+            }
+            let call_ret_ty = if ret_indirect {
+                self.sink.define_type(LlvmTypeDesc::Void)
+            } else {
+                inner_llvm_ty
+            };
             let sym = format!("callee_{callee_idx}");
             let fid = if let Some(&f) = self.fn_cache.get(&sym) {
                 f
             } else {
-                let f =
+                let f = self.sink.declare_external_fn(
+                    &sym,
+                    CallConv::FlurryFast,
+                    &env_param_tys,
+                    call_ret_ty,
+                );
+                if ret_indirect {
                     self.sink
-                        .declare_external_fn(&sym, CallConv::FlurryFast, &[], inner_llvm_ty);
+                        .add_param_type_attr(f, 0, LlvmTypeParamAttr::SRet, inner_llvm_ty);
+                }
                 self.fn_cache.insert(sym, f);
                 f
             };
-            return Ok(self
-                .sink
-                .build_call(fid, &[], inner_llvm_ty, "opt_niche_null"));
+            let raw = self.sink.build_call(
+                fid,
+                &call_args,
+                call_ret_ty,
+                if ret_indirect { "" } else { "opt_niche_null" },
+            );
+            if let Some(slot) = sret_slot {
+                self.sink
+                    .add_last_call_site_type_attr(0, LlvmTypeParamAttr::SRet, inner_llvm_ty);
+                return Ok(self.sink.build_load(inner_llvm_ty, slot, "opt_niche_null"));
+            }
+            return Ok(raw);
         }
         if let Some(niche) = self.fcu.structural_pattern_enum_niche(inner_ty) {
             let phys = lower_term_to_physical_type(self.fcu, inner_ty);
@@ -11768,19 +12781,34 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
             let tmp_slot = self.sink.build_alloca(inner_llvm_ty, "opt_niche_tmp");
             self.sink.build_store(scrut_val, tmp_slot);
+            let shape =
+                crate::mono::resolve_runtime_env_shape(ctx.unit.callees[callee_idx].env_shape);
+            let mut param_tys: smallvec::SmallVec<[LlvmTypeId; 4]> = smallvec::smallvec![ptr_ty];
+            let mut call_args: smallvec::SmallVec<[LlvmValId; 4]> = smallvec::smallvec![tmp_slot];
+            for slot in &shape.slots {
+                if matches!(
+                    slot.kind,
+                    crate::mono::EnvSlotDeliveryKind::RuntimePointer
+                        | crate::mono::EnvSlotDeliveryKind::RuntimeValue
+                ) {
+                    let slot_ty = self.lower_type(slot.carrier_ty);
+                    param_tys.push(slot_ty);
+                    call_args.push(self.sink.const_null(slot_ty));
+                }
+            }
             let sym = format!("callee_{callee_idx}");
             let fid = if let Some(&f) = self.fn_cache.get(&sym) {
                 f
             } else {
-                let f = self
-                    .sink
-                    .declare_external_fn(&sym, CallConv::FlurryFast, &[ptr_ty], i1_ty);
+                let f =
+                    self.sink
+                        .declare_external_fn(&sym, CallConv::FlurryFast, &param_tys, i1_ty);
                 self.fn_cache.insert(sym, f);
                 f
             };
             return Ok(self
                 .sink
-                .build_call(fid, &[tmp_slot], i1_ty, "opt_niche_is_some"));
+                .build_call(fid, &call_args, i1_ty, "opt_niche_is_some"));
         }
         if let Some(niche) = self.fcu.structural_pattern_enum_niche(inner_ty) {
             let mut cur = scrut_val;
@@ -16893,9 +17921,34 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         let (ev_slots, takes_exec_ctx) =
             crate::unit::trait_method_effect_abi(self.fcu, member_decl, &iface_args_vec);
         let ev_param_count: usize = ev_slots.iter().map(|s| s.param_count()).sum();
+        let ret_resolved = resolve_in_env(self.fcu, ret, &iface_env);
+        let phys_ret = lower_term_with_subst(self.fcu, ret_resolved.term, &ret_resolved.env, 0);
+        let ret_is_void =
+            matches!(phys_ret, PhysicalLlvmType::Void) || self.is_void_term(ret_resolved.term);
+        let sret_ty = if !ret_is_void
+            && matches!(
+                crate::c_abi::classify_flurry_fast_physical(self.fcu, &phys_ret),
+                crate::c_abi::CAbiClass::Indirect { .. }
+            ) {
+            Some(self.intern_physical_type(&phys_ret))
+        } else {
+            None
+        };
+        let ret_ty = if ret_is_void || sret_ty.is_some() {
+            void_ty
+        } else {
+            self.intern_physical_type(&phys_ret)
+        };
         let mut thunk_params = Vec::with_capacity(
-            2 + params.len().saturating_sub(1) + ev_param_count + usize::from(takes_exec_ctx),
+            usize::from(sret_ty.is_some())
+                + 2
+                + params.len().saturating_sub(1)
+                + ev_param_count
+                + usize::from(takes_exec_ctx),
         );
+        if sret_ty.is_some() {
+            thunk_params.push(ptr_ty); // %sret
+        }
         thunk_params.push(ptr_ty); // %data
         thunk_params.push(ptr_ty); // %env_ptr
         let mut explicit_param_count = 0usize;
@@ -16904,7 +17957,14 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 continue;
             }
             let phys = lower_term_with_subst(self.fcu, p.ty, &iface_env, 0);
-            thunk_params.push(self.intern_physical_type(&phys));
+            if matches!(
+                crate::c_abi::classify_flurry_fast_physical(self.fcu, &phys),
+                crate::c_abi::CAbiClass::Indirect { .. }
+            ) {
+                thunk_params.push(ptr_ty);
+            } else {
+                thunk_params.push(self.intern_physical_type(&phys));
+            }
             explicit_param_count += 1;
         }
         for _ in 0..ev_param_count {
@@ -16913,15 +17973,6 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         if takes_exec_ctx {
             thunk_params.push(ptr_ty);
         }
-        let ret_resolved = resolve_in_env(self.fcu, ret, &iface_env);
-        let phys_ret = lower_term_with_subst(self.fcu, ret_resolved.term, &ret_resolved.env, 0);
-        let ret_is_void =
-            matches!(phys_ret, PhysicalLlvmType::Void) || self.is_void_term(ret_resolved.term);
-        let ret_ty = if ret_is_void {
-            void_ty
-        } else {
-            self.intern_physical_type(&phys_ret)
-        };
         let _ = interface;
         Ok(VtableMethodThunkSig {
             param_tys: thunk_params,
@@ -16929,6 +17980,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             ev_slots,
             takes_exec_ctx,
             ret_ty,
+            sret_ty,
             ret_is_void,
             by_value_self,
         })
@@ -16986,6 +18038,10 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     &sig.param_tys,
                     sig.ret_ty,
                 );
+                if let Some(orig_ret_ty) = sig.sret_ty {
+                    self.sink
+                        .add_param_type_attr(m_fn, 0, LlvmTypeParamAttr::SRet, orig_ret_ty);
+                }
                 if self.emitted_vtable_thunks.insert(m_sym.clone()) {
                     self.pending_vtable_thunks.push(PendingVtableThunk::Method {
                         symbol: m_sym,
@@ -16997,6 +18053,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         thunk_ev_slots: sig.ev_slots,
                         thunk_takes_ctx: sig.takes_exec_ctx,
                         ret_ty: sig.ret_ty,
+                        sret_ty: sig.sret_ty,
                         ret_is_void: sig.ret_is_void,
                         by_value_self: sig.by_value_self,
                     });
@@ -17069,27 +18126,51 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 thunk_ev_slots,
                 thunk_takes_ctx,
                 ret_ty,
+                sret_ty,
                 ret_is_void,
                 by_value_self,
             } => {
                 let thunk_fn =
                     self.sink
                         .define_fn(symbol, CallConv::FlurryFast, param_tys, *ret_ty);
+                if let Some(orig_ret_ty) = *sret_ty {
+                    self.sink.add_param_type_attr(
+                        thunk_fn,
+                        0,
+                        LlvmTypeParamAttr::SRet,
+                        orig_ret_ty,
+                    );
+                    self.sink
+                        .add_param_attr(thunk_fn, 0, LlvmParamAttr::NoAlias);
+                }
                 self.sink.set_fn_weak_odr(thunk_fn);
                 let bb = self.sink.append_block(thunk_fn, "entry");
                 self.sink.position_at_end(bb);
-                let data_ptr = self.sink.fn_param(thunk_fn, 0);
-                let env_ptr = self.sink.fn_param(thunk_fn, 1);
+                let sret_off = usize::from(sret_ty.is_some());
+                let data_ptr = self.sink.fn_param(thunk_fn, sret_off as u32);
+                let env_ptr = self.sink.fn_param(thunk_fn, (sret_off + 1) as u32);
                 let self_arg = if *by_value_self {
-                    let subj_llvm = self.lower_type(*subject_ty);
-                    self.sink.build_load(subj_llvm, data_ptr, "vt_self")
+                    if let crate::c_abi::CAbiClass::Indirect { size, .. } =
+                        crate::c_abi::classify_flurry_fast_type(self.fcu, *subject_ty)
+                    {
+                        let subj_llvm = self.lower_type(*subject_ty);
+                        let copy_slot = self.sink.build_alloca(subj_llvm, "vt_self_copy");
+                        self.emit_memcpy_bytes(copy_slot, data_ptr, size);
+                        copy_slot
+                    } else {
+                        let subj_llvm = self.lower_type(*subject_ty);
+                        self.sink.build_load(subj_llvm, data_ptr, "vt_self")
+                    }
                 } else {
                     data_ptr
                 };
                 let mut call_args = Vec::with_capacity(param_tys.len() + 2);
+                if sret_ty.is_some() {
+                    call_args.push(self.sink.fn_param(thunk_fn, 0));
+                }
                 call_args.push(self_arg);
                 for pi in 0..*explicit_param_count {
-                    call_args.push(self.sink.fn_param(thunk_fn, (2 + pi) as u32));
+                    call_args.push(self.sink.fn_param(thunk_fn, (sret_off + 2 + pi) as u32));
                 }
                 let shape = crate::mono::resolve_runtime_env_shape(*env_shape);
                 for slot in shape.physical_slots() {
@@ -17106,7 +18187,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 }
                 // Bind the trailing effect evidence and `exec_ctx` parameters received
                 // by the trait-method thunk, then forward them to the concrete impl method.
-                let mut next_param = (2 + *explicit_param_count) as u32;
+                let mut next_param = (sret_off + 2 + *explicit_param_count) as u32;
                 let mut thunk_ev_map: FxHashMap<(DeclId, u64), ActiveEvidence> =
                     FxHashMap::default();
                 for slot in thunk_ev_slots {
@@ -17211,9 +18292,17 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     fid,
                     &call_args,
                     *ret_ty,
-                    if *ret_is_void { "" } else { "vt_res" },
+                    if *ret_is_void || sret_ty.is_some() {
+                        ""
+                    } else {
+                        "vt_res"
+                    },
                 );
-                if *ret_is_void {
+                if let Some(orig_ret_ty) = *sret_ty {
+                    self.sink
+                        .add_last_call_site_type_attr(0, LlvmTypeParamAttr::SRet, orig_ret_ty);
+                }
+                if *ret_is_void || sret_ty.is_some() {
                     self.sink.build_ret_void();
                 } else {
                     self.sink.build_ret(res);
@@ -17753,7 +18842,9 @@ struct PatternDropState {
 struct PendingClosure {
     symbol: String,
     param_tys: Vec<LlvmTypeId>,
+    param_indirect_sizes: Vec<Option<u64>>,
     ret_ty: LlvmTypeId,
+    sret_ty: Option<LlvmTypeId>,
     ret_term: TermId,
     effect_row: TermId,
     takes_exec_ctx: bool,
@@ -17998,6 +19089,7 @@ struct VtableMethodThunkSig {
     ev_slots: Vec<crate::unit::EvidenceSlot>,
     takes_exec_ctx: bool,
     ret_ty: LlvmTypeId,
+    sret_ty: Option<LlvmTypeId>,
     ret_is_void: bool,
     by_value_self: bool,
 }
@@ -18018,6 +19110,7 @@ enum PendingVtableThunk {
         thunk_ev_slots: Vec<crate::unit::EvidenceSlot>,
         thunk_takes_ctx: bool,
         ret_ty: LlvmTypeId,
+        sret_ty: Option<LlvmTypeId>,
         ret_is_void: bool,
         by_value_self: bool,
     },

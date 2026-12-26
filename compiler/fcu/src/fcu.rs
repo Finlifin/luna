@@ -1275,6 +1275,7 @@ impl Fcu {
                 &[],
                 proven_copy_rigids,
                 proven_linear_rigids,
+                &[],
                 0,
                 &mut visited,
             )
@@ -1290,6 +1291,39 @@ impl Fcu {
             guard.1.insert((trait_decl, ty), res);
         }
         res
+    }
+
+    /// Resolve a matching trait implementation for `ty` under additional lexical trait bounds
+    /// `proven_bounds` (pairs of `(subject_term, trait_decl)` already assumed in the caller's
+    /// generic scope, e.g. `A :- Allocator` from `DeclSigData::capabilities`).
+    pub fn find_matching_trait_impl_with_bounds(
+        &self,
+        trait_decl: DeclId,
+        ty: TermId,
+        proven_copy_rigids: &[TermId],
+        proven_linear_rigids: &[TermId],
+        proven_bounds: &[(TermId, DeclId)],
+    ) -> Option<DeclId> {
+        if proven_bounds.is_empty() {
+            return self.find_matching_trait_impl(
+                trait_decl,
+                ty,
+                proven_copy_rigids,
+                proven_linear_rigids,
+            );
+        }
+        let mut visited = smallvec::SmallVec::<[(DeclId, DeclId); 8]>::new();
+        self.resolve_trait_impl_rec(
+            trait_decl,
+            EnvBinding::Closed(ty),
+            &[],
+            proven_copy_rigids,
+            proven_linear_rigids,
+            proven_bounds,
+            0,
+            &mut visited,
+        )
+        .map(|(decl, _)| decl)
     }
 
     /// Resolve a matching trait implementation for concrete type `ty` with explicit positional
@@ -1311,6 +1345,7 @@ impl Fcu {
             &arg_bindings,
             proven_copy_rigids,
             proven_linear_rigids,
+            &[],
             0,
             &mut visited,
         )
@@ -1334,6 +1369,7 @@ impl Fcu {
             &[],
             proven_copy_rigids,
             proven_linear_rigids,
+            &[],
             0,
             &mut visited,
         )?;
@@ -1374,6 +1410,7 @@ impl Fcu {
             &[],
             &[],
             &[],
+            &[],
             0,
             &mut visited,
         );
@@ -1409,7 +1446,7 @@ impl Fcu {
             EnvBinding::InEnv(ty, &env_bindings)
         };
         let mut visited = smallvec::SmallVec::<[(DeclId, DeclId); 8]>::new();
-        self.satisfies_trait_rec(trait_decl, target, &[], &[], &[], 0, &mut visited)
+        self.satisfies_trait_rec(trait_decl, target, &[], &[], &[], &[], 0, &mut visited)
     }
 
     /// Return `(bit_width, sentinel)` if `decl` is a non-DST fixed-width pattern-encoded enum
@@ -1567,7 +1604,7 @@ impl Fcu {
             return false;
         };
         let mut visited = smallvec::SmallVec::<[(DeclId, DeclId); 8]>::new();
-        self.resolve_trait_impl_rec(opt_tr, target, &[], &[], &[], 0, &mut visited)
+        self.resolve_trait_impl_rec(opt_tr, target, &[], &[], &[], &[], 0, &mut visited)
             .is_some()
     }
 
@@ -1583,6 +1620,7 @@ impl Fcu {
         let (impl_decl, subst) = self.resolve_trait_impl_rec(
             opt_tr,
             EnvBinding::Closed(ty),
+            &[],
             &[],
             &[],
             &[],
@@ -1651,6 +1689,7 @@ impl Fcu {
             .is_some()
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn satisfies_trait_rec<'a>(
         &self,
         trait_decl: DeclId,
@@ -1658,6 +1697,7 @@ impl Fcu {
         trait_args: &[EnvBinding<'a>],
         proven_copy: &[TermId],
         proven_linear: &[TermId],
+        proven_bounds: &[(TermId, DeclId)],
         depth: usize,
         visited: &mut smallvec::SmallVec<[(DeclId, DeclId); 8]>,
     ) -> bool {
@@ -1665,6 +1705,13 @@ impl Fcu {
             return false;
         }
         let target = resolve_env_binding(&self.pool, raw_target);
+        if trait_args.is_empty()
+            && proven_bounds
+                .iter()
+                .any(|&(subj, tr)| tr == trait_decl && subj == target.term())
+        {
+            return true;
+        }
         if self.protocols.copy_trait == Some(trait_decl) && trait_args.is_empty() {
             let t = target.term();
             let env = target.env();
@@ -1691,6 +1738,7 @@ impl Fcu {
                         &[],
                         proven_copy,
                         proven_linear,
+                        proven_bounds,
                         depth + 1,
                         visited,
                     );
@@ -1703,6 +1751,7 @@ impl Fcu {
                             &[],
                             proven_copy,
                             proven_linear,
+                            proven_bounds,
                             depth + 1,
                             visited,
                         )
@@ -1716,6 +1765,7 @@ impl Fcu {
                             &[],
                             proven_copy,
                             proven_linear,
+                            proven_bounds,
                             depth + 1,
                             visited,
                         )
@@ -1728,6 +1778,7 @@ impl Fcu {
                         &[],
                         proven_copy,
                         proven_linear,
+                        proven_bounds,
                         depth + 1,
                         visited,
                     ) && errors.into_iter().all(|e| {
@@ -1737,6 +1788,7 @@ impl Fcu {
                             &[],
                             proven_copy,
                             proven_linear,
+                            proven_bounds,
                             depth + 1,
                             visited,
                         )
@@ -1752,6 +1804,7 @@ impl Fcu {
                                     &[],
                                     proven_copy,
                                     proven_linear,
+                                    proven_bounds,
                                     depth + 1,
                                     visited,
                                 )
@@ -1765,6 +1818,7 @@ impl Fcu {
                                     &[],
                                     proven_copy,
                                     proven_linear,
+                                    proven_bounds,
                                     depth + 1,
                                     visited,
                                 )
@@ -1782,6 +1836,7 @@ impl Fcu {
                     &[],
                     proven_copy,
                     proven_linear,
+                    proven_bounds,
                     depth + 1,
                     visited,
                 )
@@ -1806,6 +1861,7 @@ impl Fcu {
             trait_args,
             proven_copy,
             proven_linear,
+            proven_bounds,
             depth,
             visited,
         )
@@ -1820,6 +1876,7 @@ impl Fcu {
         trait_args: &[EnvBinding<'a>],
         proven_copy: &[TermId],
         proven_linear: &[TermId],
+        proven_bounds: &[(TermId, DeclId)],
         depth: usize,
         visited: &mut smallvec::SmallVec<[(DeclId, DeclId); 8]>,
     ) -> Option<(DeclId, smallvec::SmallVec<[Option<EnvBinding<'a>>; 4]>)> {
@@ -1939,6 +1996,7 @@ impl Fcu {
                             &b_args,
                             proven_copy,
                             proven_linear,
+                            proven_bounds,
                             depth + 1,
                             visited,
                         ) {
@@ -2011,6 +2069,7 @@ impl Fcu {
                             &b_args,
                             proven_copy,
                             proven_linear,
+                            proven_bounds,
                             depth + 1,
                             visited,
                         ) {
@@ -2209,7 +2268,10 @@ fn term_has_symbolic_binder_shallow(pool: &SemanticPool, ty: TermId, depth: usiz
     match pool.view(ty) {
         semantic_pool::TermData::Bound { .. }
         | semantic_pool::TermData::Rigid { .. }
-        | semantic_pool::TermData::Hole { .. }
+        | semantic_pool::TermData::Hole {
+            sort: semantic_pool::Sort::Type | semantic_pool::Sort::ComptimeValue,
+            ..
+        }
         | semantic_pool::TermData::DomainMarker(_) => true,
         semantic_pool::TermData::Nominal { args, .. }
         | semantic_pool::TermData::NormalForm { args, .. } => args
@@ -2323,7 +2385,10 @@ fn env_binding_is_symbolic(pool: &SemanticPool, raw: EnvBinding<'_>, depth: usiz
     match pool.view(b.term()) {
         semantic_pool::TermData::Bound { .. }
         | semantic_pool::TermData::Rigid { .. }
-        | semantic_pool::TermData::Hole { .. }
+        | semantic_pool::TermData::Hole {
+            sort: semantic_pool::Sort::Type | semantic_pool::Sort::ComptimeValue,
+            ..
+        }
         | semantic_pool::TermData::DomainMarker(_) => true,
         semantic_pool::TermData::Nominal { args, .. }
         | semantic_pool::TermData::NormalForm { args, .. } => args

@@ -667,23 +667,10 @@ impl CguSymbolResolver {
             };
             let ev_param_count: usize = ev_slots.iter().map(|s| s.param_count()).sum();
             let takes_ctx = usize::from(fcu_iir::unit_takes_exec_ctx(fcu, u));
-            let (mut param_tys, ret_ty, param_type_attrs) =
-                if u.link_attrs.abi != fcu_iir::CallConv::FlurryFast {
-                    let raw_params: Vec<TermId> = u.params.iter().map(|p| p.ty.core).collect();
-                    lower_c_abi_signature(fcu, u.link_attrs.abi, &raw_params, u.return_ty.core)
-                } else {
-                    let mut pts = Vec::with_capacity(
-                        u.params.len() + u.env_params.len() + ev_param_count + takes_ctx,
-                    );
-                    for p in &u.params {
-                        pts.push(ResolvedLlvmType::from_term(fcu, p.ty.core));
-                    }
-                    (
-                        pts,
-                        ResolvedLlvmType::from_term(fcu, u.return_ty.core),
-                        Vec::new(),
-                    )
-                };
+            let (mut param_tys, ret_ty, param_type_attrs) = {
+                let raw_params: Vec<TermId> = u.params.iter().map(|p| p.ty.core).collect();
+                lower_c_abi_signature(fcu, u.link_attrs.abi, &raw_params, u.return_ty.core)
+            };
             for ep in &u.env_params {
                 param_tys.push(ResolvedLlvmType::from_term(fcu, ep.ty.core));
             }
@@ -787,7 +774,6 @@ fn resolve_external_decl_spec(fcu: &Fcu, key: MonoKey) -> ResolvedCalleeSpec {
     let symbol = fcu_iir::symbol::fixed_name(fcu, key).unwrap_or_default();
 
     let decl_abi = fcu_iir::FunctionLinkAttrs::from_decl(flags, attrs, false).abi;
-    let uses_c_abi = decl_abi != CallConv::FlurryFast;
 
     // If the declaration has a concrete function signature in `fcu.decls.sigs`
     // (unwrapping `unsafe`/`pure`/`comptime`/NF function qualifiers), extract its
@@ -806,20 +792,9 @@ fn resolve_external_decl_spec(fcu: &Fcu, key: MonoKey) -> ResolvedCalleeSpec {
                                 .filter(|p| p.sort == fcu::Sort::Runtime)
                                 .map(|p| p.ty)
                                 .collect();
-                            if uses_c_abi {
-                                let (ptys, rty, tattrs) =
-                                    lower_c_abi_signature(fcu, decl_abi, &raw_params, result);
-                                return Some((Some(ptys), Some(rty), tattrs));
-                            }
-                            let ptys = raw_params
-                                .into_iter()
-                                .map(|t| ResolvedLlvmType::from_term(fcu, t))
-                                .collect();
-                            return Some((
-                                Some(ptys),
-                                Some(ResolvedLlvmType::from_term(fcu, result)),
-                                Vec::new(),
-                            ));
+                            let (ptys, rty, tattrs) =
+                                lower_c_abi_signature(fcu, decl_abi, &raw_params, result);
+                            return Some((Some(ptys), Some(rty), tattrs));
                         }
                         TermData::PureFunction(inner)
                         | TermData::UnsafeFunction(inner)
@@ -4680,11 +4655,23 @@ mod imp {
         fn build_memcpy(&mut self, dst: LlvmValId, src: LlvmValId, bytes: LlvmValId) {
             let Some(active) = &self.active else { return };
             let sym = &self.engine.sym;
-            let dst_v = self.get_val(dst);
-            let src_v = self.get_val(src);
+            let raw_dst = self.get_val(dst);
+            let raw_src = self.get_val(src);
             let len_v = self.get_val(bytes);
             unsafe {
                 let ptr_ty = (sym.pointer_type_in_context)(active.context, 0);
+                let dst_v = if (sym.get_type_kind)((sym.type_of)(raw_dst)) == LLVM_POINTER_TYPE_KIND
+                {
+                    raw_dst
+                } else {
+                    (sym.build_int_to_ptr)(active.builder, raw_dst, ptr_ty, c"mc_dst".as_ptr())
+                };
+                let src_v = if (sym.get_type_kind)((sym.type_of)(raw_src)) == LLVM_POINTER_TYPE_KIND
+                {
+                    raw_src
+                } else {
+                    (sym.build_int_to_ptr)(active.builder, raw_src, ptr_ty, c"mc_src".as_ptr())
+                };
                 let i1_ty = (sym.int_type_in_context)(active.context, 1);
                 let len_ty = (sym.type_of)(len_v);
                 let is_vol = (sym.const_int)(i1_ty, 0, 0);
@@ -4696,6 +4683,35 @@ mod imp {
                 let f = (sym.get_intrinsic_declaration)(active.module, id, ov.as_mut_ptr(), 3);
                 let fty = (sym.global_get_value_type)(f);
                 let mut args = [dst_v, src_v, len_v, is_vol];
+                (sym.build_call2)(active.builder, fty, f, args.as_mut_ptr(), 4, c"".as_ptr());
+            }
+        }
+
+        fn build_memset(&mut self, dst: LlvmValId, byte: LlvmValId, bytes: LlvmValId) {
+            let Some(active) = &self.active else { return };
+            let sym = &self.engine.sym;
+            let raw_dst = self.get_val(dst);
+            let byte_v = self.get_val(byte);
+            let len_v = self.get_val(bytes);
+            unsafe {
+                let ptr_ty = (sym.pointer_type_in_context)(active.context, 0);
+                let dst_v = if (sym.get_type_kind)((sym.type_of)(raw_dst)) == LLVM_POINTER_TYPE_KIND
+                {
+                    raw_dst
+                } else {
+                    (sym.build_int_to_ptr)(active.builder, raw_dst, ptr_ty, c"ms_dst".as_ptr())
+                };
+                let i1_ty = (sym.int_type_in_context)(active.context, 1);
+                let len_ty = (sym.type_of)(len_v);
+                let is_vol = (sym.const_int)(i1_ty, 0, 0);
+                let id = (sym.lookup_intrinsic_id)(c"llvm.memset".as_ptr(), "llvm.memset".len());
+                if id == 0 {
+                    return;
+                }
+                let mut ov = [ptr_ty, len_ty];
+                let f = (sym.get_intrinsic_declaration)(active.module, id, ov.as_mut_ptr(), 2);
+                let fty = (sym.global_get_value_type)(f);
+                let mut args = [dst_v, byte_v, len_v, is_vol];
                 (sym.build_call2)(active.builder, fty, f, args.as_mut_ptr(), 4, c"".as_ptr());
             }
         }

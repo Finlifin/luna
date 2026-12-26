@@ -369,9 +369,18 @@ fn callee_type_may_perform(fcu: &Fcu, callee_ty: TermId, target: DeclId) -> bool
 }
 
 fn is_void_term(fcu: &Fcu, t: TermId) -> bool {
-    t == TermId::VOID
-        || t == TermId::NEVER
-        || matches!(fcu.pool.view(t), TermData::Tuple(elems) if elems.is_empty())
+    let mut cur = unwrap_computation_term(fcu, t);
+    for _ in 0..8 {
+        match fcu.pool.view(cur) {
+            TermData::ErrorResult { errors, result } if errors.is_empty() => {
+                cur = unwrap_computation_term(fcu, result);
+            }
+            _ => break,
+        }
+    }
+    cur == TermId::VOID
+        || cur == TermId::NEVER
+        || matches!(fcu.pool.view(cur), TermData::Tuple(elems) if elems.is_empty())
 }
 
 fn op_args_equal(fcu: &Fcu, a: ExtraSlice, b: ExtraSlice) -> bool {
@@ -386,6 +395,91 @@ fn op_args_equal(fcu: &Fcu, a: ExtraSlice, b: ExtraSlice) -> bool {
     sa.iter()
         .zip(sb.iter())
         .all(|(&x, &y)| x == y || fcu.pool.stable_hash(x) == fcu.pool.stable_hash(y))
+}
+
+fn remap_type_ref_env(
+    fcu: &Fcu,
+    src: &IirUnit,
+    dst_decl: DeclId,
+    local_remap: &FxHashMap<LocalIdx, LocalIdx>,
+    tr: TypeRef,
+) -> TypeRef {
+    if tr.env.is_empty() {
+        return tr;
+    }
+    let atoms = fcu.pool.env_atoms(tr.env);
+    let mut changed = false;
+    let mut out: SmallVec<[semantic_pool::RuntimeAtom; 4]> = SmallVec::with_capacity(atoms.len());
+    for atom in atoms {
+        let mapped = match atom.as_entry() {
+            semantic_pool::RuntimeAtomKind::Local { owner, slot } => {
+                if (owner == src.key.decl.0 || owner == 0)
+                    && let Some(&new_loc) = local_remap.get(&LocalIdx(slot))
+                {
+                    changed = true;
+                    semantic_pool::RuntimeAtom::local(dst_decl.0, new_loc.0)
+                } else {
+                    atom
+                }
+            }
+            semantic_pool::RuntimeAtomKind::Bound {
+                depth: 0,
+                param_index,
+            } => {
+                if let Some(ep) = src
+                    .env_params
+                    .iter()
+                    .find(|ep| ep.hole_id == param_index)
+                    .or_else(|| src.env_params.get(param_index as usize))
+                    && let Some(&new_loc) = local_remap.get(&ep.local)
+                {
+                    changed = true;
+                    semantic_pool::RuntimeAtom::local(dst_decl.0, new_loc.0)
+                } else if let Some(entry) = src.env_delivery_plan.find_by_hole(param_index) {
+                    match entry.source {
+                        crate::EnvDeliverySource::DefaultAllocatorZeroSize => {
+                            changed = true;
+                            semantic_pool::RuntimeAtom::global(semantic_pool::GlobalRuntimeId(0))
+                        }
+                        crate::EnvDeliverySource::GlobalSingleton(gid) => {
+                            changed = true;
+                            semantic_pool::RuntimeAtom::global(gid)
+                        }
+                        crate::EnvDeliverySource::EnvParam(ep_idx) => {
+                            if let Some(ep) = src.env_params.get(ep_idx as usize)
+                                && let Some(&new_loc) = local_remap.get(&ep.local)
+                            {
+                                changed = true;
+                                semantic_pool::RuntimeAtom::local(dst_decl.0, new_loc.0)
+                            } else {
+                                atom
+                            }
+                        }
+                        _ => atom,
+                    }
+                } else {
+                    atom
+                }
+            }
+            semantic_pool::RuntimeAtomKind::Rigid(decl) => {
+                if let Some(ep) = src.env_params.iter().find(|ep| ep.decl == decl)
+                    && let Some(&new_loc) = local_remap.get(&ep.local)
+                {
+                    changed = true;
+                    semantic_pool::RuntimeAtom::local(dst_decl.0, new_loc.0)
+                } else {
+                    atom
+                }
+            }
+            _ => atom,
+        };
+        out.push(mapped);
+    }
+    if !changed {
+        return tr;
+    }
+    let new_env = fcu.pool.intern_env(fcu::ThreadId(0), &out);
+    TypeRef::new(tr.core, new_env)
 }
 
 struct RewriteCtx<'a> {
@@ -646,10 +740,7 @@ impl<'a> RewriteCtx<'a> {
                                             .decls
                                             .target_features(self.unit.key.decl)
                                             .as_deref(),
-                                        self.fcu
-                                            .decls
-                                            .target_features(target.key.decl)
-                                            .as_deref(),
+                                        self.fcu.decls.target_features(target.key.decl).as_deref(),
                                     )
                                     && (target.link_attrs.inline_hint == InlineHint::Always
                                         || (target.ops.len() <= MAX_AUTO_INLINE_OPS
@@ -872,7 +963,11 @@ impl<'a> RewriteCtx<'a> {
                     || env_args
                         .iter()
                         .any(|&a| self.inst_may_perform(a, op_decl, op_args))
-                    || callee_type_may_perform(self.fcu, self.unit.tys[callee.index()].core, op_decl)
+                    || callee_type_may_perform(
+                        self.fcu,
+                        self.unit.tys[callee.index()].core,
+                        op_decl,
+                    )
             }
             IirInstView::DynCall { .. } => true,
             IirInstView::Closure { captures, .. } => captures
@@ -935,10 +1030,15 @@ impl<'a> RewriteCtx<'a> {
         // 1. Remap all locals of `callee` to fresh locals in `self.unit`.
         let mut local_remap: FxHashMap<LocalIdx, LocalIdx> =
             FxHashMap::with_capacity_and_hasher(callee.locals.len(), Default::default());
+        let first_new_local = self.unit.locals.len();
         for (i, loc) in callee.locals.iter().enumerate() {
             let new_idx = LocalIdx(self.unit.locals.len() as u32);
             self.unit.locals.push(*loc);
             local_remap.insert(LocalIdx(i as u32), new_idx);
+        }
+        let dst_decl = self.unit.key.decl;
+        for loc in &mut self.unit.locals[first_new_local..] {
+            loc.ty = remap_type_ref_env(self.fcu, callee, dst_decl, &local_remap, loc.ty);
         }
 
         // 2. Remap loop labels defined in `callee`.
@@ -970,7 +1070,17 @@ impl<'a> RewriteCtx<'a> {
         let mp_base = self.unit.match_plans.len() as u32;
         self.unit
             .match_plans
-            .extend(callee.match_plans.iter().cloned());
+            .extend(callee.match_plans.iter().map(|mp| {
+                let mut cloned = mp.clone();
+                cloned.scrutinee_ty = remap_type_ref_env(
+                    self.fcu,
+                    callee,
+                    dst_decl,
+                    &local_remap,
+                    cloned.scrutinee_ty,
+                );
+                cloned
+            }));
         for &st in &callee.statics {
             if !self.unit.statics.contains(&st) {
                 self.unit.statics.push(st);
@@ -1068,7 +1178,8 @@ impl<'a> RewriteCtx<'a> {
             cloner.dst.match_plans[dst_idx].view_calls = remapped;
         }
 
-        let coerced_body = coerce_error_return(self.fcu, self.unit, cloned_body, call_ty, call_span);
+        let coerced_body =
+            coerce_error_return(self.fcu, self.unit, cloned_body, call_ty, call_span);
 
         if let Some(lbl) = ret_label {
             let mut loop_stmts: SmallVec<[IirId; 8]> = SmallVec::new();
@@ -1195,10 +1306,9 @@ impl<'a> RewriteCtx<'a> {
                     .map(|a| self.eliminate_handlers_requests(a, active_handlers))
                     .collect();
 
-                if let Some(hd) = active_handlers
-                    .iter()
-                    .find(|hd| hd.op_decl == op_decl && op_args_equal(self.fcu, op_args, hd.op_args))
-                {
+                if let Some(hd) = active_handlers.iter().find(|hd| {
+                    hd.op_decl == op_decl && op_args_equal(self.fcu, op_args, hd.op_args)
+                }) {
                     self.stats.requests_eliminated += 1;
                     return self.inline_request_with_handler(
                         &new_args,
@@ -1508,10 +1618,7 @@ impl<'a> RewriteCtx<'a> {
             for arm in &mut cloned_arms {
                 if !pat_moves_or_observes_drop(self.fcu, self.unit, arm.pattern) {
                     let discard_loc = self.fresh_local(scrut_ty, false);
-                    arm.pattern = self
-                        .unit
-                        .patterns
-                        .push_binding(discard_loc, arm.pattern);
+                    arm.pattern = self.unit.patterns.push_binding(discard_loc, arm.pattern);
                     let drop_call = push_inst_view(
                         self.unit,
                         IirInstView::DropCall {
@@ -3088,8 +3195,16 @@ impl<'a> UnitCloner<'a> {
                 self.dst.patterns.push_remap(np, &nb)
             }
             PatView::CodeEvidence(outs) => {
-                let no: Vec<(LocalIdx, TypeRef)> =
-                    outs.iter().map(|(l, t)| (self.map_local(l), t)).collect();
+                let dst_decl = self.dst.key.decl;
+                let no: Vec<(LocalIdx, TypeRef)> = outs
+                    .iter()
+                    .map(|(l, t)| {
+                        (
+                            self.map_local(l),
+                            remap_type_ref_env(self.fcu, self.src, dst_decl, self.local_remap, t),
+                        )
+                    })
+                    .collect();
                 self.dst.patterns.push_code_evidence(&no)
             }
             PatView::Unknown(..) => self.dst.patterns.push_wild(),
@@ -3109,7 +3224,14 @@ impl<'a> UnitCloner<'a> {
         let Some(view) = self.src.inst_view(id) else {
             return IirId::NONE;
         };
-        let ty = self.src.tys[id.index()];
+        let dst_decl = self.dst.key.decl;
+        let ty = remap_type_ref_env(
+            self.fcu,
+            self.src,
+            dst_decl,
+            self.local_remap,
+            self.src.tys[id.index()],
+        );
         let span = self.src.spans[id.index()];
 
         let new_view = match view {
@@ -3401,11 +3523,21 @@ impl<'a> UnitCloner<'a> {
                     let mut stmts: SmallVec<[IirId; 8]> = SmallVec::new();
                     if let Some(slot) = slot_opt {
                         let coerced = coerce_error_return(self.fcu, self.dst, nv, ret_ty, span);
+                        let assign_val = if coerced.is_some() {
+                            coerced
+                        } else {
+                            push_inst_view(
+                                self.dst,
+                                IirInstView::Unit,
+                                TypeRef::from_closed(TermId::VOID),
+                                span,
+                            )
+                        };
                         stmts.push(push_inst_view(
                             self.dst,
                             IirInstView::AssignLocal {
                                 root: slot,
-                                value: coerced,
+                                value: assign_val,
                             },
                             TypeRef::from_closed(TermId::VOID),
                             span,
@@ -3482,11 +3614,21 @@ impl<'a> UnitCloner<'a> {
                 if let Some((lbl, slot_opt)) = self.resume_target {
                     let mut stmts: SmallVec<[IirId; 8]> = SmallVec::new();
                     if let Some(slot) = slot_opt {
+                        let assign_val = if nv.is_some() {
+                            nv
+                        } else {
+                            push_inst_view(
+                                self.dst,
+                                IirInstView::Unit,
+                                TypeRef::from_closed(TermId::VOID),
+                                span,
+                            )
+                        };
                         stmts.push(push_inst_view(
                             self.dst,
                             IirInstView::AssignLocal {
                                 root: slot,
-                                value: nv,
+                                value: assign_val,
                             },
                             TypeRef::from_closed(TermId::VOID),
                             span,
@@ -4931,5 +5073,292 @@ pub(crate) fn push_inst_view(
             unit.push_inst(IirOp::RuntimeCheck, condition.0 as u64, ty, span)
         }
         IirInstView::AbortOom => unit.push_inst(IirOp::AbortOom, 0, ty, span),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lower::lower_mono_unit;
+    use crate::unit::{IirLocalMeta, IirUnit};
+    use crate::verify::verify_iir_unit;
+    use body_ir::{
+        AnalUnitId, BodyIrBuilder, ContractBoundary as BodyBoundary, FunctionPhase,
+        SafetyLevel as BodySafety,
+    };
+    use fcu::{
+        ContractBoundary, DeclAttrBits, DeclFlags, DeclKind, DeclMeta, DeclSigData, ExtraSlice,
+        Fcu, FileId, FnVerificationSummary, MemoryEffect, ModuleId, OptDeclId, OptSymId, PackageId,
+        PurityTier, SafetyLevel, StableDefHash128, SummaryInput, ThreadId, VerifyFlags,
+    };
+    use semantic_pool::{EffectOpRef, GlobalRuntimeId, RuntimeAtom, RuntimeEnvId, TermKey};
+
+    fn sp(s: u32, e: u32) -> SourceRange {
+        SourceRange::new(s, e)
+    }
+
+    fn reg_decl(fcu: &Fcu, name: &str, kind: DeclKind) -> DeclId {
+        let sym = fcu.pool.intern_sym(ThreadId::MAIN, name);
+        let digest = flurry_hash::Sha256::digest(name.as_bytes());
+        let mut stable = [0u8; 16];
+        stable.copy_from_slice(&digest[..16]);
+        let decl = fcu.decls.alloc_static_decl(DeclMeta {
+            pkg: PackageId(0),
+            kind,
+            boundary: ContractBoundary::Public,
+            file: FileId(0),
+            module: ModuleId(0),
+            flags: DeclFlags::IS_PUBLIC,
+            hir_item: 0,
+            name: sym,
+            parent: OptDeclId::NONE,
+            stable_hash: StableDefHash128(stable),
+        });
+        fcu.cold_meta.set_decl_path(decl, format!("test.{name}"));
+        fcu.decls.sigs.publish(
+            decl.0,
+            DeclSigData {
+                sig: TermId::VOID,
+                type_params: ExtraSlice::EMPTY,
+                normal_params: ExtraSlice::EMPTY,
+                param_domains: ExtraSlice::EMPTY,
+                capabilities: ExtraSlice::EMPTY,
+                requirements: ExtraSlice::EMPTY,
+                result_guarantees: ExtraSlice::EMPTY,
+                defaults: ExtraSlice::EMPTY,
+                lexical_plan_id: 0,
+                safety_level: SafetyLevel::Safe,
+                attrs: DeclAttrBits::empty(),
+            },
+        );
+        decl
+    }
+
+    fn empty_unit(fcu: &Fcu, decl: DeclId) -> IirUnit {
+        let mut b = BodyIrBuilder::new(
+            AnalUnitId::ZERO,
+            decl,
+            FunctionPhase::Runtime,
+            BodySafety::Safe,
+            BodyBoundary::Public,
+            sp(0, 1),
+        );
+        let u = b.emit_unit(TypeRef::from_closed(TermId::VOID), sp(0, 1));
+        let body = b.finish(u);
+        let id = fcu.summaries.publish(&SummaryInput {
+            flags: VerifyFlags(0),
+            safety_level: SafetyLevel::Safe,
+            purity_tier: PurityTier::P1,
+            memory_effect: MemoryEffect::Unknown,
+            boundary: ContractBoundary::Public,
+            ..SummaryInput::default()
+        });
+        let sum: FnVerificationSummary = *fcu.summaries.get(id).expect("summary");
+        let mut pt = fcu.per_thread(ThreadId::MAIN);
+        lower_mono_unit(&mut pt, crate::MonoKey::monomorphic(decl), body.as_ref(), &sum)
+            .expect("lower empty unit")
+    }
+
+    #[test]
+    fn gc_sms_inline_return_void_computation_and_bare_return() {
+        let fcu = Fcu::new(1);
+        let tid = ThreadId::MAIN;
+        let op = reg_decl(&fcu, "issue", DeclKind::EffectOp);
+        let comp_void = fcu.pool.intern_term(
+            tid,
+            &TermKey::Computation {
+                effects: &[EffectOpRef {
+                    decl: op,
+                    args: &[],
+                }],
+                result: TermId::VOID,
+            },
+        );
+        let err_empty_comp_void = fcu.pool.intern_term(
+            tid,
+            &TermKey::ErrorResult {
+                errors: &[],
+                result: comp_void,
+            },
+        );
+        assert!(is_void_term(&fcu, comp_void));
+        assert!(is_void_term(&fcu, err_empty_comp_void));
+        assert!(!is_void_term(&fcu, TermId::U32));
+
+        // Verify UnitCloner converts bare Return(IirId::NONE) safely without creating AssignLocal(_, NONE).
+        let caller_decl = reg_decl(&fcu, "caller", DeclKind::Function);
+        let callee_decl = reg_decl(&fcu, "callee", DeclKind::Function);
+        let span = sp(0, 1);
+
+        let mut callee = empty_unit(&fcu, callee_decl);
+        callee.root = push_inst_view(
+            &mut callee,
+            IirInstView::Return(IirId::NONE),
+            TypeRef::from_closed(TermId::NEVER),
+            span,
+        );
+
+        let mut caller = empty_unit(&fcu, caller_decl);
+        let ret_slot = LocalIdx(caller.locals.len() as u32);
+        caller.locals.push(IirLocalMeta {
+            ty: TypeRef::from_closed(TermId::VOID),
+            name: OptSymId::NONE,
+            flags: body_ir::LocalFlags::MUTABLE,
+            scope_depth: 0,
+        });
+        let exit_lbl = LocalIdx(0);
+        let local_remap = FxHashMap::default();
+        let label_remap = FxHashMap::default();
+        let mut cloner = UnitCloner {
+            fcu: &fcu,
+            src: &callee,
+            dst: &mut caller,
+            local_remap: &local_remap,
+            label_remap: &label_remap,
+            callee_remap: None,
+            drop_remap: None,
+            vtable_remap: None,
+            mp_base: 0,
+            return_target: Some((exit_lbl, Some(ret_slot), TypeRef::from_closed(TermId::VOID))),
+            resume_target: None,
+            arm_drops: Vec::new(),
+            arm_initialized_locals: FxHashSet::default(),
+            callee_drops: &[],
+            outer_drops: &[],
+            in_handler_arm: false,
+            pending_callee_drops_for_break: false,
+        };
+        let cloned_root = cloner.clone_inst(callee.root);
+        let brk_exit = push_inst_view(
+            &mut caller,
+            IirInstView::Break(exit_lbl),
+            TypeRef::from_closed(TermId::NEVER),
+            span,
+        );
+        let loop_body = push_inst_view(
+            &mut caller,
+            IirInstView::Block {
+                stmts: smallvec::smallvec![cloned_root],
+                result: brk_exit,
+            },
+            TypeRef::from_closed(TermId::VOID),
+            span,
+        );
+        let loop_inst = push_inst_view(
+            &mut caller,
+            IirInstView::Loop {
+                label: exit_lbl,
+                body: loop_body,
+            },
+            TypeRef::from_closed(TermId::VOID),
+            span,
+        );
+        let unit_res = push_inst_view(
+            &mut caller,
+            IirInstView::Unit,
+            TypeRef::from_closed(TermId::VOID),
+            span,
+        );
+        caller.root = push_inst_view(
+            &mut caller,
+            IirInstView::Block {
+                stmts: smallvec::smallvec![loop_inst],
+                result: unit_res,
+            },
+            TypeRef::from_closed(TermId::VOID),
+            span,
+        );
+        verify_iir_unit(&fcu, &caller).expect("bare return inlining must verify cleanly");
+    }
+
+    #[test]
+    fn gc_blossom_inline_owner_remaps_runtime_env_atoms() {
+        let fcu = Fcu::new(1);
+        let tid = ThreadId::MAIN;
+        let src_decl = reg_decl(&fcu, "callee_owner", DeclKind::Function);
+        let dst_decl = reg_decl(&fcu, "caller_owner", DeclKind::Function);
+
+        let mut src = empty_unit(&fcu, src_decl);
+        src.locals.push(IirLocalMeta {
+            ty: TypeRef::from_closed(TermId::TY_PTR_VOID),
+            name: OptSymId::NONE,
+            flags: body_ir::LocalFlags::PARAM,
+            scope_depth: 0,
+        });
+        src.env_params.push(crate::IirEnvParam {
+            decl: src_decl,
+            local: LocalIdx(0),
+            hole_id: 0,
+            ty: TypeRef::from_closed(TermId::TY_PTR_VOID),
+            delivery_kind: crate::EnvSlotDeliveryKind::RuntimePointer,
+            global_id: None,
+        });
+
+        let mut local_remap = FxHashMap::default();
+        local_remap.insert(LocalIdx(0), LocalIdx(7));
+
+        let env_local = fcu
+            .pool
+            .intern_env(tid, &[RuntimeAtom::local(src_decl.0, 0)]);
+        let mapped_local = remap_type_ref_env(
+            &fcu,
+            &src,
+            dst_decl,
+            &local_remap,
+            TypeRef::new(TermId::U64, env_local),
+        );
+        assert_eq!(
+            fcu.pool.env_atoms(mapped_local.env).as_slice(),
+            &[RuntimeAtom::local(dst_decl.0, 7)]
+        );
+
+        let env_bound = fcu.pool.intern_env(tid, &[RuntimeAtom::bound(0, 0)]);
+        let mapped_bound = remap_type_ref_env(
+            &fcu,
+            &src,
+            dst_decl,
+            &local_remap,
+            TypeRef::new(TermId::U64, env_bound),
+        );
+        assert_eq!(
+            fcu.pool.env_atoms(mapped_bound.env).as_slice(),
+            &[RuntimeAtom::local(dst_decl.0, 7)]
+        );
+
+        let env_rigid = fcu.pool.intern_env(tid, &[RuntimeAtom::rigid(src_decl)]);
+        let mapped_rigid = remap_type_ref_env(
+            &fcu,
+            &src,
+            dst_decl,
+            &local_remap,
+            TypeRef::new(TermId::U64, env_rigid),
+        );
+        assert_eq!(
+            fcu.pool.env_atoms(mapped_rigid.env).as_slice(),
+            &[RuntimeAtom::local(dst_decl.0, 7)]
+        );
+
+        // Global atoms stay untouched.
+        let g = RuntimeAtom::global(GlobalRuntimeId(42));
+        let env_global = fcu.pool.intern_env(tid, &[g]);
+        let mapped_global = remap_type_ref_env(
+            &fcu,
+            &src,
+            dst_decl,
+            &local_remap,
+            TypeRef::new(TermId::U64, env_global),
+        );
+        assert_eq!(mapped_global.env, env_global);
+        assert_eq!(
+            remap_type_ref_env(
+                &fcu,
+                &src,
+                dst_decl,
+                &local_remap,
+                TypeRef::new(TermId::U64, RuntimeEnvId::EMPTY),
+            )
+            .env,
+            RuntimeEnvId::EMPTY
+        );
     }
 }

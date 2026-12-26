@@ -440,8 +440,7 @@ fn flatten_physical_type_for_target(
                     offset = align_up(offset, fal);
                     max_align = max_align.max(fal);
                 }
-                let info =
-                    flatten_physical_type_for_target(f, base_offset + offset, target, out);
+                let info = flatten_physical_type_for_target(f, base_offset + offset, target, out);
                 unaligned |= info.unaligned;
                 truncated |= info.truncated;
                 offset += fsz;
@@ -844,7 +843,8 @@ fn flatten_term_for_c_abi(
                     for (fi, w) in words.chunks_exact(2).enumerate() {
                         let fty = TermId(w[1]);
                         let fphys = lower_term_with_subst(fcu, fty, &resolved_args, depth + 1);
-                        let (fsz, natural_fal) = physical_type_size_align_for_target(&fphys, target);
+                        let (fsz, natural_fal) =
+                            physical_type_size_align_for_target(&fphys, target);
                         let fal = if packed {
                             natural_fal
                         } else {
@@ -1329,10 +1329,7 @@ pub fn classify_physical_signature(
                         out.push(CAbiClass::Direct);
                     }
                     CAbiClass::Coerced {
-                        parts,
-                        size,
-                        align,
-                        ..
+                        parts, size, align, ..
                     } => {
                         let (need_gp, need_sse) = coerced_parts_reg_cost(parts, target);
                         if need_gp <= gp_rem && need_sse <= sse_rem {
@@ -1385,9 +1382,43 @@ fn is_void_c_abi_term(fcu: &Fcu, raw_ty: TermId) -> bool {
     }
 }
 
-/// Statefully classify an entire C ABI function signature `(ret_class, param_classes)` under
+/// Aggregates larger than this threshold (in bytes) are passed and returned indirectly
+/// via pointer / `sret` under `CallConv::FlurryFast` so LLVM never scalarizes multi-kilobyte
+/// arrays or structs into thousands of byte-by-byte loads, stores, and stack spills.
+pub const FLURRY_FAST_INDIRECT_THRESHOLD_BYTES: u64 = 64;
+
+/// Classify a lowered physical type for `CallConv::FlurryFast` parameter/return passing.
+pub fn classify_flurry_fast_physical(fcu: &Fcu, phys: &PhysicalLlvmType) -> CAbiClass {
+    if !matches!(
+        phys,
+        PhysicalLlvmType::Struct { .. } | PhysicalLlvmType::Array { .. }
+    ) {
+        return CAbiClass::Direct;
+    }
+    let (size, align) = physical_type_size_align_for_target(phys, fcu_target_data(fcu));
+    if size > FLURRY_FAST_INDIRECT_THRESHOLD_BYTES {
+        CAbiClass::Indirect {
+            size,
+            align: align.max(1),
+            byval: false,
+        }
+    } else {
+        CAbiClass::Direct
+    }
+}
+
+/// Classify a Flurry `TermId` for `CallConv::FlurryFast` parameter/return passing.
+pub fn classify_flurry_fast_type(fcu: &Fcu, raw_ty: TermId) -> CAbiClass {
+    if is_void_c_abi_term(fcu, raw_ty) {
+        return CAbiClass::Direct;
+    }
+    let phys = lower_term_to_physical_type(fcu, raw_ty);
+    classify_flurry_fast_physical(fcu, &phys)
+}
+
+/// Statefully classify an entire function signature `(ret_class, param_classes)` under
 /// `(target_triple, call_conv)`, enforcing target GP/SSE/FP register-exhaustion spilling rules
-/// (Issue 0168).
+/// for C ABI (Issue 0168) and indirect `sret`/pointer passing for large `FlurryFast` aggregates.
 pub fn classify_c_abi_signature(
     fcu: &Fcu,
     target_triple: &str,
@@ -1395,6 +1426,18 @@ pub fn classify_c_abi_signature(
     param_terms: &[TermId],
     ret_term: TermId,
 ) -> (CAbiClass, Vec<CAbiClass>) {
+    if call_conv == CallConv::FlurryFast {
+        let ret_class = if is_void_c_abi_term(fcu, ret_term) {
+            CAbiClass::Direct
+        } else {
+            classify_flurry_fast_type(fcu, ret_term)
+        };
+        let param_classes = param_terms
+            .iter()
+            .map(|&pt| classify_flurry_fast_type(fcu, pt))
+            .collect();
+        return (ret_class, param_classes);
+    }
     let target = resolve_c_abi_target(target_triple, call_conv, fcu);
     let ret_class = if is_void_c_abi_term(fcu, ret_term) {
         CAbiClass::Direct
@@ -2228,7 +2271,9 @@ mod tests {
     #[test]
     fn issue_0286_sysv_nested_float_unions_classify_as_sse() {
         use fcu::{ContractBoundary, DeclMeta, NominalHeaderData, OptTermId, StableDefHash128};
-        use semantic_pool::{ExtraSlice, FileId, ModuleId, OptDeclId, PackageId, Sort, TermKey, ThreadId};
+        use semantic_pool::{
+            ExtraSlice, FileId, ModuleId, OptDeclId, PackageId, Sort, TermKey, ThreadId,
+        };
 
         let fcu = Fcu::new(1);
         let tid = ThreadId::MAIN;
@@ -2274,12 +2319,32 @@ mod tests {
                 fcu.pool.intern_term(tid, &TermKey::Nominal { decl, args })
             };
 
-        let float_union = reg_nominal("FloatUnion", DeclKind::Union, &[TermId::F64, TermId::F32], &[]);
+        let float_union = reg_nominal(
+            "FloatUnion",
+            DeclKind::Union,
+            &[TermId::F64, TermId::F32],
+            &[],
+        );
         let wrap_union = reg_nominal("WrapUnion", DeclKind::Struct, &[float_union], &[]);
-        let outer_union = reg_nominal("OuterUnion", DeclKind::Union, &[float_union, TermId::F32], &[]);
+        let outer_union = reg_nominal(
+            "OuterUnion",
+            DeclKind::Union,
+            &[float_union, TermId::F32],
+            &[],
+        );
         let single_f64_union = reg_nominal("SingleF64Union", DeclKind::Union, &[TermId::F64], &[]);
-        let wrap_single = reg_nominal("WrapSingleF64Union", DeclKind::Struct, &[single_f64_union], &[]);
-        let pair_union = reg_nominal("PairUnion", DeclKind::Struct, &[float_union, TermId::I64], &[]);
+        let wrap_single = reg_nominal(
+            "WrapSingleF64Union",
+            DeclKind::Struct,
+            &[single_f64_union],
+            &[],
+        );
+        let pair_union = reg_nominal(
+            "PairUnion",
+            DeclKind::Struct,
+            &[float_union, TermId::I64],
+            &[],
+        );
 
         // Generic nested union: `WrapGeneric<T> { u: T }` instantiated with `FloatUnion`.
         let bound0 = fcu.pool.intern_term(
@@ -2290,12 +2355,8 @@ mod tests {
                 sort: Sort::Type,
             },
         );
-        let generic_wrap_float_union = reg_nominal(
-            "WrapGeneric",
-            DeclKind::Struct,
-            &[bound0],
-            &[float_union],
-        );
+        let generic_wrap_float_union =
+            reg_nominal("WrapGeneric", DeclKind::Struct, &[bound0], &[float_union]);
 
         let expected_f64 = CAbiClass::Coerced {
             parts: smallvec![PhysicalLlvmType::Float64],
@@ -2323,6 +2384,142 @@ mod tests {
                 part_offsets: smallvec![0, 8],
                 size: 16,
                 align: 8,
+            }
+        );
+    }
+
+    #[test]
+    fn gc_footprint_flurry_fast_indirect_threshold() {
+        let arr64 = PhysicalLlvmType::Array {
+            elem: Box::new(PhysicalLlvmType::Int(8)),
+            len: 64,
+        };
+        let arr1024 = PhysicalLlvmType::Array {
+            elem: Box::new(PhysicalLlvmType::Int(8)),
+            len: 1024,
+        };
+        let arr8192 = PhysicalLlvmType::Array {
+            elem: Box::new(PhysicalLlvmType::Int(8)),
+            len: 8192,
+        };
+        let struct_small = PhysicalLlvmType::Struct {
+            fields: vec![PhysicalLlvmType::Int(64), PhysicalLlvmType::Int(64)],
+            packed: false,
+        };
+        let struct_large = PhysicalLlvmType::Struct {
+            fields: vec![arr8192.clone(), PhysicalLlvmType::Int(64)],
+            packed: false,
+        };
+        let vec64 = PhysicalLlvmType::Vector {
+            elem: Box::new(PhysicalLlvmType::Int(8)),
+            len: 64,
+        };
+
+        let fcu = Fcu::new(1);
+        let tid = fcu::ThreadId::MAIN;
+
+        // Scalars, vectors, and aggregates <= 64B stay Direct; aggregates > 64B become Indirect.
+        assert_eq!(
+            classify_flurry_fast_physical(&fcu, &PhysicalLlvmType::Int(64)),
+            CAbiClass::Direct
+        );
+        assert_eq!(
+            classify_flurry_fast_physical(&fcu, &vec64),
+            CAbiClass::Direct
+        );
+        assert_eq!(
+            classify_flurry_fast_physical(&fcu, &arr64),
+            CAbiClass::Direct
+        );
+        assert_eq!(
+            classify_flurry_fast_physical(&fcu, &struct_small),
+            CAbiClass::Direct
+        );
+        assert_eq!(
+            classify_flurry_fast_physical(&fcu, &arr1024),
+            CAbiClass::Indirect {
+                size: 1024,
+                align: 1,
+                byval: false,
+            }
+        );
+        assert_eq!(
+            classify_flurry_fast_physical(&fcu, &arr8192),
+            CAbiClass::Indirect {
+                size: 8192,
+                align: 1,
+                byval: false,
+            }
+        );
+        assert_eq!(
+            classify_flurry_fast_physical(&fcu, &struct_large),
+            CAbiClass::Indirect {
+                size: 8200,
+                align: 8,
+                byval: false,
+            }
+        );
+
+        // End-to-end Fcu TermId + CallConv::FlurryFast signature classification.
+        let big_decl = {
+            let sym = fcu.pool.intern_sym(tid, "BigArrayWrap");
+            let d = fcu.decls.alloc_static_decl(fcu::DeclMeta {
+                pkg: fcu::PackageId(0),
+                kind: fcu::DeclKind::Struct,
+                boundary: fcu::ContractBoundary::Public,
+                file: fcu::FileId(0),
+                module: fcu::ModuleId(0),
+                flags: fcu::DeclFlags::IS_PUBLIC,
+                hir_item: 0,
+                name: sym,
+                parent: fcu::OptDeclId::NONE,
+                stable_hash: fcu::StableDefHash128([9u8; 16]),
+            });
+            let mut words = Vec::with_capacity(18);
+            for i in 0..9 {
+                let fsym = fcu.pool.intern_sym(tid, &format!("f{i}"));
+                words.push(fsym.0);
+                words.push(TermId::U64.0);
+            }
+            fcu.decls.nominals.publish(
+                d.0,
+                fcu::NominalHeaderData {
+                    kind: fcu::DeclKind::Struct,
+                    packed_mode: 0,
+                    is_sized: true,
+                    is_comptime_only: false,
+                    align_override: 0,
+                    type_params: fcu::ExtraSlice::EMPTY,
+                    fields: fcu.pool.alloc_extra(tid, &words),
+                    variants: fcu::ExtraSlice::EMPTY,
+                    nf_result_ty: fcu::OptTermId::NONE,
+                },
+            );
+            fcu.pool
+                .intern_term(tid, &semantic_pool::TermKey::Nominal { decl: d, args: &[] })
+        };
+        let (ret_cls, param_cls) = classify_c_abi_signature(
+            &fcu,
+            "x86_64-unknown-linux-gnu",
+            CallConv::FlurryFast,
+            &[TermId::U64, big_decl],
+            big_decl,
+        );
+        assert_eq!(
+            ret_cls,
+            CAbiClass::Indirect {
+                size: 72,
+                align: 8,
+                byval: false,
+            }
+        );
+        assert_eq!(param_cls[0], CAbiClass::Direct);
+        assert_eq!(
+            param_cls[1],
+            CAbiClass::Indirect {
+                size: 72,
+                align: 8,
+                byval: false,
             }
         );
     }
