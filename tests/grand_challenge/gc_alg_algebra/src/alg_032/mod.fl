@@ -1,0 +1,376 @@
+pub use suite.{EXPECTED, run}
+use alg_031.product_mod;
+use std.mem.deliver_domain_alloc;
+use std.prelude.*;
+
+pub const MOD: u64 = 998244353u64;
+
+pub enum SeriesErr {
+    Size,
+    Residue,
+    Constant,
+    NonSquare,
+    Duplicate,
+}
+
+derive Clone, Copy, Eq, Debug for SeriesErr;
+
+pub enum Function {
+    inverse,
+    logarithm,
+    exponential,
+    square_root,
+    power,
+}
+
+derive Clone, Copy, Eq for Function;
+
+pure fn pow_mod(x: u64, k: u64) -> u64 {
+    var y = 1u64;
+    var f = x;
+    var n = k;
+    while n != 0u64 {
+        if n % 2u64 == 1u64 {
+            y = y * f % MOD;
+        }
+        f = f * f % MOD;
+        n /= 2u64;
+    }
+    y
+}
+
+fn root(x: u64) -> ?u64 {
+    return 0u64 while x == 0u64;
+    return null while pow_mod(x, (MOD - 1u64) / 2u64) != 1u64;
+    var v = pow_mod(x, 60u64);
+    var t = pow_mod(x, 119u64);
+    var z = pow_mod(3u64, 119u64);
+    var s = 23usize;
+    while t != 1u64 {
+        var i = 0usize;
+        var b = t;
+        while b != 1u64 {
+            b = b * b % MOD;
+            i += 1usize;
+        }
+        b = z;
+        for j in (i + 1usize)..s {
+            b = b * b % MOD;
+        }
+        s = i;
+        v = v * b % MOD;
+        z = b * b % MOD;
+        t = t * z % MOD;
+    }
+    v.min(MOD - v)
+}
+
+pub struct Series
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private limit: usize,
+    private scratch: Vec<u64, .A = A, .allocator = allocator>,
+    private reciprocals: Vec<u64, .A = A, .allocator = allocator>,
+}
+
+impl Series<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
+    pub fn new(n: usize) -> !DecideAllocErr(a) !SeriesErr Self {
+        return error SeriesErr.Size while n == 0usize or n > 1048576usize;
+        deliver_alloc<a>(Self.reserve(n))
+    }
+
+    fn zeroes(n: usize) -> !AllocErr Vec<u64, .A = A, .allocator = a> {
+        let p = Vec<u64, .A = A, .allocator = a>.try_with_capacity(n)!;
+        for i in 0usize..n {
+            p.try_push(0u64)!;
+        }
+        p
+    }
+
+    fn reserve(n: usize) -> !AllocErr Self {
+        var m = 1usize;
+        while m < n {
+            m *= 2usize;
+        }
+        let rec = Self.zeroes(n + 1usize)!;
+        rec[1usize].* = 1u64;
+        for i in 2usize..=n {
+            let x = i.as(u64);
+            rec[i].* = MOD - MOD / x * rec[(MOD % x).as(usize)].* % MOD;
+        }
+        Self { limit: n, scratch: Self.zeroes(4usize * m)!, reciprocals: rec }
+    }
+
+    pub spec fn workspace(*self) -> MemoryView = self.scratch.buffer();
+
+    fn buffer(*self) -> &self.workspace() Slice<u64>
+    where
+        outcomes read(self) and system(),
+    {
+        self.scratch.as_slice()
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        return false while self.scratch.len() < self.limit.* * 4usize;
+        for i in 1usize..=self.limit.* {
+            return false while i.as(u64) * self.reciprocals[i].* % MOD != 1u64;
+        }
+        true
+    }
+
+    fn check(*self, x: Slice<u64>) -> !SeriesErr void {
+        return error SeriesErr.Size while x.len() == 0usize or x.len() > self.limit.*;
+        for i in 0usize..x.len() {
+            return error SeriesErr.Residue while x[i].* >= MOD;
+        }
+    }
+
+    fn mul(*self, x: Slice<u64>, y: Slice<u64>, n: usize) -> !AllocErr Vec<u64, .A = A, .allocator = a> {
+        let out = Self.zeroes(n)!;
+        if x.len() != 0usize and y.len() != 0usize {
+            product_mod(x, y, out.as_slice(), self.buffer());
+        }
+        out
+    }
+
+    fn inv(*self, x: Slice<u64>) -> !AllocErr Vec<u64, .A = A, .allocator = a> {
+        var g = Self.zeroes(1usize)!;
+        g[0usize].* = pow_mod(x[0usize].*, MOD - 2u64);
+        while g.len() < x.len() {
+            let n = (g.len() * 2usize).min(x.len());
+            let h = self.mul(x.slice(0usize, n).unwrap(), g.as_slice(), n)!;
+            for i in 0usize..n {
+                h[i].* = (MOD - h[i].*) % MOD;
+            }
+            h[0usize].* = (h[0usize].* + 2u64) % MOD;
+            g = self.mul(g.as_slice(), h.as_slice(), n)!;
+        }
+        g
+    }
+
+    fn derivative(x: Slice<u64>) -> !AllocErr Vec<u64, .A = A, .allocator = a> {
+        let d = Self.zeroes(x.len() - 1usize)!;
+        for i in 1usize..x.len() {
+            d[i - 1usize].* = i.as(u64) * x[i].* % MOD;
+        }
+        d
+    }
+
+    fn log_series(*self, x: Slice<u64>) -> !AllocErr Vec<u64, .A = A, .allocator = a> {
+        let d = Self.derivative(x)!;
+        let r = self.inv(x)!;
+        let g = self.mul(r.as_slice(), d.as_slice(), x.len())!;
+        var i = x.len() - 1usize;
+        while i > 0usize {
+            g[i].* = g[i - 1usize].* * self.reciprocals[i].* % MOD;
+            i -= 1usize;
+        }
+        g[0usize].* = 0u64;
+        g
+    }
+
+    fn exp_series(*self, x: Slice<u64>) -> !AllocErr Vec<u64, .A = A, .allocator = a> {
+        let g = Self.zeroes(x.len())!;
+        g[0usize].* = 1u64;
+        var width = 1usize;
+        while width < x.len() {
+            let n = (width * 2usize).min(x.len());
+            let h = self.log_series(g.as_slice().slice(0usize, n).unwrap())!;
+            h[0usize].* = 1u64;
+            for i in 1usize..n {
+                h[i].* = (x[i].* + MOD - h[i].*) % MOD;
+            }
+            let next = self.mul(g.as_slice().slice(0usize, width).unwrap(), h.as_slice(), n)!;
+            for i in width..n {
+                g[i].* = next[i].*;
+            }
+            width = n;
+        }
+        g
+    }
+
+    pub fn apply(*self, op: Function, x: Slice<u64>, k: u64) -> !DecideAllocErr(a) !SeriesErr Vec<u64, .A = A, .allocator = a> {
+        deliver_domain_alloc<a>(SeriesErr, self.compute(op, x, k))
+    }
+
+    fn compute(*self, op: Function, x: Slice<u64>, k: u64) -> ![AllocErr, SeriesErr] Vec<u64, .A = A, .allocator = a> {
+        self.check(x)!;
+        if op == Function.inverse {
+            return error SeriesErr.Constant while x[0usize].* == 0u64;
+            return self.inv(x)!;
+        }
+        if op == Function.logarithm {
+            return error SeriesErr.Constant while x[0usize].* != 1u64;
+            return self.log_series(x)!;
+        }
+        if op == Function.exponential {
+            return error SeriesErr.Constant while x[0usize].* != 0u64;
+            return self.exp_series(x)!;
+        }
+        let out = Self.zeroes(x.len())!;
+        if op == Function.power and k == 0u64 {
+            out[0usize].* = 1u64;
+            return out;
+        }
+        var d = 0usize;
+        while d < x.len() and x[d].* == 0u64 {
+            d += 1usize;
+        }
+        return out while d == x.len();
+        let c = x[d].*;
+        var scale = 1u64;
+        var start = 0usize;
+        var exponent = 0u64;
+        if op == Function.square_root {
+            return error SeriesErr.NonSquare while d % 2usize == 1usize;
+            scale = root(c).ok_or(SeriesErr.NonSquare)!;
+            start = d / 2usize;
+            exponent = (MOD + 1u64) / 2u64;
+        } else {
+            return out while d != 0usize and k > ((x.len() - 1usize) / d).as(u64);
+            start = d * k.as(usize);
+            scale = pow_mod(c, k);
+            exponent = k % MOD;
+        }
+        let size = (x.len() - d).min(x.len() - start);
+        let normal = Self.zeroes(size)!;
+        let inv_c = pow_mod(c, MOD - 2u64);
+        for i in 0usize..size {
+            normal[i].* = x[i + d].* * inv_c % MOD;
+        }
+        let h = self.log_series(normal.as_slice())!;
+        for i in 0usize..size {
+            h[i].* = h[i].* * exponent % MOD;
+        }
+        let g = self.exp_series(h.as_slice())!;
+        for i in 0usize..size {
+            out[start + i].* = g[i].* * scale % MOD;
+        }
+        out
+    }
+}
+
+test binomial {
+    let w = Series.new(6usize).unwrap();
+    let x: Array<u64, 6> = [1, 1, 0, 0, 0, 0];
+    let p = w.apply(Function.power, x.as_slice(), 5u64).unwrap();
+    assert(p[2usize].* == 10u64 and p[5usize].* == 1u64);
+}
+
+-- Every level is partitioned into disjoint runs of 2n slots. A run
+-- of size n stores the n+1 coefficients of the reversed node product.
+fn part(tree: Slice<u64>, lo: usize, n: usize) -> &tree Slice<u64> {
+    tree.slice(lo, lo + n + 1usize).unwrap()
+}
+
+impl Series<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
+    fn build(*self, x: Slice<u64>, tree: Slice<u64>, pos: usize, stride: usize) -> !AllocErr void {
+        let n = x.len();
+        if n == 1usize {
+            tree[pos].* = 1u64;
+            tree[pos + 1usize].* = (MOD - x[0usize].*) % MOD;
+            return;
+        }
+        let l = n / 2usize;
+        let left = pos + stride;
+        let right = left + 2usize * l;
+        self.build(x.slice(0usize, l).unwrap(), tree, left, stride)!;
+        self.build(x.slice(l, n).unwrap(), tree, right, stride)!;
+        product_mod(part(tree, left, l), part(tree, right, n - l), part(tree, pos, n), self.buffer());
+    }
+
+    fn middle(*self, w: Slice<u64>, tree: Slice<u64>, pos: usize, stride: usize, out: Slice<u64>) -> !AllocErr void {
+        let n = w.len();
+        if n == 1usize {
+            out[0usize].* = w[0usize].*;
+            return;
+        }
+        let l = n / 2usize;
+        let r = n - l;
+        let left = pos + stride;
+        let right = left + 2usize * l;
+        let low = self.mul(w, part(tree, right, r), n)!;
+        let high = self.mul(w, part(tree, left, l), n)!;
+        self.middle(low.as_slice().slice(r, n).unwrap(), tree, left, stride, out.slice(0usize, l).unwrap())!;
+        self.middle(high.as_slice().slice(l, n).unwrap(), tree, right, stride, out.slice(l, n).unwrap())!;
+    }
+
+    fn rebuild(*self, weights: Slice<u64>, tree: Slice<u64>, pos: usize, stride: usize) -> !AllocErr Vec<u64, .A = A, .allocator = a> {
+        let n = weights.len();
+        if n == 1usize {
+            let poly = Self.zeroes(1usize)!;
+            poly[0usize].* = weights[0usize].*;
+            return poly;
+        }
+        let l = n / 2usize;
+        let left = pos + stride;
+        let right = left + 2usize * l;
+        let u = self.rebuild(weights.slice(0usize, l).unwrap(), tree, left, stride)!;
+        let v = self.rebuild(weights.slice(l, n).unwrap(), tree, right, stride)!;
+        let first = self.mul(u.as_slice(), part(tree, right, n - l), n)!;
+        let second = self.mul(v.as_slice(), part(tree, left, l), n)!;
+        for i in 0usize..n {
+            first[i].* = (first[i].* + second[i].*) % MOD;
+        }
+        first
+    }
+
+    pub fn multipoint(*self, x: Slice<u64>, y: Slice<u64>, interpolate: bool) -> !DecideAllocErr(a) !SeriesErr Vec<u64, .A = A, .allocator = a> {
+        deliver_domain_alloc<a>(SeriesErr, self.try_multipoint(x, y, interpolate))
+    }
+
+    fn try_multipoint(*self, x: Slice<u64>, y: Slice<u64>, interpolate: bool) -> ![AllocErr, SeriesErr] Vec<u64, .A = A, .allocator = a> {
+        self.check(x)!;
+        self.check(y)!;
+        let n = x.len();
+        return error SeriesErr.Size while y.len() > n or (interpolate and y.len() != n);
+        var levels = 1usize;
+        var size = 1usize;
+        while size < n {
+            size *= 2usize;
+            levels += 1usize;
+        }
+        let stride = n * 2usize;
+        let tree = Self.zeroes(levels * stride)!;
+        self.build(x, tree.as_slice(), 0usize, stride)!;
+        let rev = Self.zeroes(n)!;
+        if interpolate {
+            for i in 0usize..n {
+                rev[i].* = tree[i].* * (n - i).as(u64) % MOD;
+            }
+        } else {
+            for i in 0usize..y.len() {
+                rev[n - 1usize - i].* = y[i].*;
+            }
+        }
+        let den = self.inv(tree.as_slice().slice(0usize, n).unwrap())!;
+        let w = self.mul(rev.as_slice(), den.as_slice(), n)!;
+        let out = Self.zeroes(n)!;
+        self.middle(w.as_slice(), tree.as_slice(), 0usize, stride, out.as_slice())!;
+        return out while not interpolate;
+        for i in 0usize..n {
+            return error SeriesErr.Duplicate while out[i].* == 0u64;
+            out[i].* = y[i].* * pow_mod(out[i].*, MOD - 2u64) % MOD;
+        }
+        let g = self.rebuild(out.as_slice(), tree.as_slice(), 0usize, stride)!;
+        for i in 0usize..n {
+            out[i].* = g[n - 1usize - i].*;
+        }
+        out
+    }
+}
+
+test transpose_roundtrip {
+    let x: Array<u64, 5> = [2, 0, 1, 3, 8];
+    let y: Array<u64, 3> = [3, 0, 1];
+    let w = Series.new(5usize).unwrap();
+    let f = w.multipoint(x.as_slice(), y.as_slice(), false).unwrap();
+    for i in 0usize..5usize {
+        assert(f[i].* == x[i].* * x[i].* + 3u64);
+    }
+    let g = w.multipoint(x.as_slice(), f.as_slice(), true).unwrap();
+    assert(g[0usize].* == 3u64 and g[2usize].* == 1u64 and g[4usize].* == 0u64);
+}

@@ -1,5 +1,6 @@
 use std.mem.deliver_domain_alloc;
 use std.prelude.*;
+use transform.product_mod;
 use transform.{TILE, accumulate}
 
 pub use decimal.{multiply, try_multiply}

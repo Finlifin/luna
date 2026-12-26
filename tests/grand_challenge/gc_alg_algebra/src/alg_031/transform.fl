@@ -359,3 +359,26 @@ where
     }
     result
 }
+
+-- Single-field path for formal power series. Input and output are
+-- ordinary residues. The transform scratch is owned by the caller.
+fn product_mod(x: Slice<u64>, y: Slice<u64>, out: Slice<u64>, scratch: Slice<u64>) {
+    let field = FIELDS[0usize];
+    let n = rounded(x.len() + y.len() - 1usize);
+    assert(n <= TILE * 2usize and n * 2usize <= scratch.len());
+    let a = scratch.slice(0usize, n).unwrap();
+    let b = scratch.slice(n, 2usize * n).unwrap();
+    for i in 0usize..n {
+        a[i].* = if i < x.len() { mont(x[i].*, field.square.*, P, field.neg.*) } else { 0u64 }
+        b[i].* = if i < y.len() { mont(y[i].*, field.square.*, P, field.neg.*) } else { 0u64 }
+    }
+    transform(a, field, false);
+    transform(b, field, false);
+    for i in 0usize..n {
+        a[i].* = mont(a[i].*, b[i].*, P, field.neg.*);
+    }
+    transform(a, field, true);
+    for i in 0usize..out.len() {
+        out[i].* = if i < n { a[i].* } else { 0u64 }
+    }
+}
