@@ -1,4 +1,5 @@
 use ds_23;
+pub use ds_28.{Eertree, Series}
 use gc_harness.{Digest256, TraceDigest, expected_digest, report}
 
 pub fn main() -> i32 {
@@ -6,5 +7,9 @@ pub fn main() -> i32 {
     let trace = TraceDigest.new();
     trace.record(ds_23.run());
     report("DS-23", MEDIANS, trace.finish());
+    const SUFFIXES: Digest256 = expected_digest([ds_28.EXPECTED]);
+    let suffixes = TraceDigest.new();
+    suffixes.record(ds_28.run());
+    report("DS-28", SUFFIXES, suffixes.finish());
     0i32
 }

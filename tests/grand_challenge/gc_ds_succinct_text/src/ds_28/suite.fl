@@ -1,0 +1,187 @@
+use ds_28.{Eertree, Id}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+const SAMPLE: str = "abacabba";
+
+-- One four-bit digit per prefix, containing its longest palindromic suffix.
+pure comptime fn reference(text: str) -> u64 {
+    var result = 0u64;
+    for end in 1u64..=text.byte_length() {
+        for i in 0u64..end {
+            var k = 0u64;
+            while k < end - i and text.byte(i + k) == text.byte(end - 1u64 - k) {
+                k += 1u64;
+            }
+            if k == end - i {
+                result = result * 16u64 + k;
+                break;
+            }
+        }
+    }
+    result
+}
+
+pub const EXPECTED: u64 = reference(SAMPLE);
+
+struct Example {}
+
+impl Example {
+    fn attempt() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+        let tree = Eertree<.A = A, .allocator = alloc>.try_new()!;
+        var trace = 0u64;
+        for i in 0u64..SAMPLE.byte_length() {
+            let before = tree.distinct();
+            let suffix = tree.longest();
+            tree.try_append(SAMPLE.byte(i).unwrap())! {
+                _ as err => {
+                    assert(tree.len() == i.as(usize) and tree.distinct() == before and tree.longest() == suffix);
+                    assert(tree.verify_invariants());
+                    return error err;
+                },
+            }
+            assert(tree.verify_invariants());
+            trace = trace * 16u64 + tree.series(tree.longest()).unwrap().length.as(u64);
+        }
+        trace
+    }
+}
+
+impl AllocationCase for Example {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(Example.attempt<A, allocator>())
+    }
+}
+
+struct Step {
+    byte: u8,
+    reset: bool,
+}
+
+impl Draw for Step {
+    fn draw() -> #Random !TestErr Self {
+        Self { byte: (Random()# % 4u64).as(u8), reset: Random()# % 19u64 == 0u64 }
+    }
+}
+
+struct Reply {
+    distinct: usize,
+    longest: usize,
+    suffixes: usize,
+    sum: usize,
+}
+
+derive Clone, Copy, Eq for Reply;
+
+struct Indexed {
+    tree: Eertree,
+}
+
+impl NaiveOracle<Step, Reply> for Indexed {
+    fn initial() -> Self = Self { tree: Eertree.new() }
+
+    fn apply(*self, action: *Step) -> Reply {
+        if action.reset.* {
+            self.tree.* = Eertree.new();
+        }
+        self.tree.append(action.byte.*);
+        var count = 0usize;
+        var sum = 0usize;
+        var i = self.tree.longest();
+        let length = self.tree.series(i).unwrap().length;
+        while i > 1usize {
+            let n = self.tree.series(i).unwrap();
+            let last = self.tree.series(n.jump).unwrap().length;
+            let size = (n.length - last) / n.diff;
+            count += size;
+            sum += size * (n.length + last + n.diff) / 2usize;
+            i = n.jump;
+        }
+        Reply { distinct: self.tree.distinct(), longest: length, suffixes: count, sum: sum }
+    }
+
+    fn verify_invariants(*self) -> bool = self.tree.verify_invariants();
+}
+
+struct Brute {
+    data: Vec<u8>,
+    total: usize,
+}
+
+impl NaiveOracle<Step, Reply> for Brute {
+    fn initial() -> Self = Self { data: Vec<u8>.new(), total: 0usize }
+
+    fn apply(*self, action: *Step) -> Reply {
+        if action.reset.* {
+            self.data.truncate(0usize);
+            self.total.* = 0usize;
+        }
+        self.data.push(action.byte.*);
+        let n = self.data.len();
+        var count = 0usize;
+        var sum = 0usize;
+        var longest = 0usize;
+        for i in 0usize..n {
+            let len = n - i;
+            var k = 0usize;
+            while k < len and self.data[i + k].* == self.data[n - 1usize - k].* {
+                k += 1usize;
+            }
+            continue while k < len;
+            count += 1usize;
+            sum += len;
+            longest = longest.max(len);
+            var novel = true;
+            for j in 0usize..i {
+                var p = 0usize;
+                while p < len and self.data[j + p].* == self.data[i + p].* {
+                    p += 1usize;
+                }
+                if p == len {
+                    novel = false;
+                    break;
+                }
+            }
+            if novel {
+                self.total.* += 1usize;
+            }
+        }
+        Reply { distinct: self.total.*, longest: longest, suffixes: count, sum: sum }
+    }
+
+    fn verify_invariants(*self) -> bool = self.total.* <= self.data.len();
+}
+
+pub fn run() -> u64 {
+    assert(Type.size_of(?Id) == Type.size_of(Id));
+    let scratch = scratch_bytes(16384usize);
+    assert(check_allocators(Example, scratch.as_slice()).unwrap() > 0usize);
+    let failure = check_oracle(Indexed, Brute, Step, Reply, .seed = 28u64).unwrap();
+    assert(failure matches null);
+    let result: u64 = Example.run();
+    assert(result == EXPECTED);
+    result
+}
+
+test odd_even_and_series {
+    assert(run() == EXPECTED);
+}
+
+test unary_series_jumps_to_empty {
+    let tree = Eertree.new();
+    assert(tree.longest() == 1usize and tree.distinct() == 0usize);
+    for i in 1usize..=256usize {
+        tree.append(0xffu8);
+        let node = tree.series(tree.longest()).unwrap();
+        assert(node.length == i and node.diff == 1usize and node.jump == 1usize);
+    }
+    assert(tree.verify_invariants() and tree.distinct() == 256usize);
+    assert(tree.series(258usize) matches null);
+}
