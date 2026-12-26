@@ -30,7 +30,7 @@ where
                 acc
             }
         } else {
-            inline if enum_encoding(Self) == 2u8 {
+            inline if enum_encoding(Self) == 2u8 or enums.fieldless(Self) {
                 empty_view()
             } else {
                 const variants = Self.variants();
