@@ -2432,7 +2432,16 @@ mod imp {
                 CallConv::Win64 => LLVM_WIN64_CALL_CONV,
                 CallConv::Sysv64 => LLVM_X86_64_SYSV_CALL_CONV,
                 CallConv::FlurryFast => LLVM_FAST_CALL_CONV,
-                CallConv::Cold => LLVM_COLD_CALL_CONV,
+                CallConv::Cold => {
+                    let arch =
+                        crate::host::tools::TargetTripleInfo::parse(&self.options.target.triple)
+                            .arch;
+                    if matches!(arch, "x86_64" | "x86" | "i386" | "i686") {
+                        LLVM_COLD_CALL_CONV
+                    } else {
+                        LLVM_C_CALL_CONV
+                    }
+                }
             }
         }
 
