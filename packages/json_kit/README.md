@@ -40,6 +40,18 @@ document. Navigation and iteration allocate no memory.
 - `id()` returns the optional document-local handle for use with the
   existing node API. Use `root_id()` and `pointer()` for direct handle access.
 
+## Nested typed values
+
+With `derive Deserialize<.json>.use(from_json)`, decoding a field or array
+element consumes one value directly from the JSON reader. The same applies
+to `deserialize_json` with its configured depth limit and unknown-field
+policy. A standalone document still checks UTF-8 and the end of input.
+
+An explicit `CursorDeserialize` implementation takes precedence. A custom
+document decoder can leave `try_deserialize_cursor` at its default and
+receive the exact bytes of one value. A cursor implementation may return
+`null` to decline only before consuming input. Errors propagate directly.
+
 ## Owned string fields
 
 Use `JsonString` for immutable text that must outlive the input. Its three

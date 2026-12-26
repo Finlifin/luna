@@ -147,9 +147,8 @@ where
     T.as(Deserialize<.json>).deserialize(exact)
 }
 
--- Precision 0 blanket bridge: dispatches directly to Tier 2 `CursorDeserialize`
--- and `InPlaceDeserialize` when implemented, with a cold fallback to
--- `Deserialize<.json>` for hand-written custom deserializers.
+-- Explicit cursor implementations take precedence over document derivers.
+-- Only document-only codecs require an exact slice and a separate scan.
 impl JsonDecode for T
 where
     T: Type,
@@ -160,6 +159,10 @@ where
         inline if T :- CursorDeserialize<.json, JsonRawReader> {
             T.as(CursorDeserialize<.json, JsonRawReader>).deserialize_cursor(reader, DecodeBudget.at(depth, max_depth))
         } else {
+            let budget = DecodeBudget.at(depth, max_depth);
+            if T.as(Deserialize<.json>).try_deserialize_cursor(reader, budget)! is value? do {
+                return value;
+            }
             let saved_pos = unsafe { skip_ws_ptr(reader.position(), reader.end_ptr()) }
             decode_custom_deserialize_fallback(T, reader, saved_pos, depth, max_depth)
         }

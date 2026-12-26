@@ -12,6 +12,7 @@ use serialization.{
     BatchDeserialize,
     CursorDeserialize,
     DecodeBudget,
+    DecodeCursor,
     Deserialize,
     DeserializeErr,
     EnumReprMode,
@@ -2710,6 +2711,20 @@ pub derive fn from_json_batch for BatchDeserialize<.json, JsonRawReader> {
     Usage: `derive Deserialize<.json>.use(json_kit.from_json) for MyType;`
 -}
 pub derive fn from_json for Deserialize<.json> {
+    fn try_deserialize_cursor(cursor: *C, budget: DecodeBudget) -> &cursor.* !DecideAllocErr(allocator) !DeserializeErr ?Self
+    where
+        C :- DecodeCursor,
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        inline if C == JsonRawReader {
+            return decode_cursor<Self>(cursor, budget)!;
+        } else {
+            null
+        }
+    }
+
     fn deserialize(input: Slice<u8>) -> !DecideAllocErr(allocator) !DeserializeErr Self
     where
         .A: Type = DefaultAllocator,
@@ -2752,6 +2767,22 @@ pub derive fn deserialize_json_cursor(.deny_unknown_fields: bool = false, .max_d
     - `.max_depth`: maximum nesting depth before `DepthLimitExceeded`
 -}
 pub derive fn deserialize_json(.deny_unknown_fields: bool = false, .max_depth: usize = 64usize) for Deserialize<.json> {
+    fn try_deserialize_cursor(cursor: *C, budget: DecodeBudget) -> &cursor.* !DecideAllocErr(allocator) !DeserializeErr ?Self
+    where
+        C :- DecodeCursor,
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        inline if C == JsonRawReader and Type.predicates.is_struct(Self) {
+            let end = budget.max_depth().min(max_depth);
+            return error DeserializeErr.DepthLimitExceeded while budget.depth() >= end;
+            return decode_struct_via_init<Self>(cursor, budget.depth() + 1usize, end, deny_unknown_fields)!;
+        } else {
+            null
+        }
+    }
+
     fn deserialize(input: Slice<u8>) -> !DecideAllocErr(allocator) !DeserializeErr Self
     where
         .A: Type = DefaultAllocator,

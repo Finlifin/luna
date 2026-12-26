@@ -1185,3 +1185,17 @@ test json_cursor_in_place_and_batch_protocols {
     expect(p3.x == 5i64 and p3.y == 6i64);
     expect(r3.as(DecodeCursor).is_eof());
 }
+
+test document_derivation_consumes_one_value_with_the_callers_budget {
+    var input = JsonRawReader.from_str("{\"city\":\"SF\",\"zip\":42},false");
+    let parsed = Address.as(Deserialize<.json>).try_deserialize_cursor(input.ref, DecodeBudget.new()).unwrap().unwrap();
+    expect(parsed.zip == 42u32 and parsed.city.equals_str("SF"));
+    expect(input.as(DecodeCursor).remaining_bytes() == 6usize);
+
+    let wire = "[{\"host\":\"test\",\"port\":1,\"addr\":{\"city\":\"SF\",\"zip\":2}}]";
+    expect(from_json_str(Vec<StrictConfig>, wire, .max_depth = 2usize).contains_err(DeserializeErr.DepthLimitExceeded));
+    let values = from_json_str(Vec<StrictConfig>, wire, .max_depth = 3usize).unwrap();
+    expect(values.len() == 1usize);
+    let unknown = "[{\"host\":\"test\",\"port\":1,\"addr\":{\"city\":\"SF\",\"zip\":2},\"extra\":1}]";
+    expect(from_json_str(Vec<StrictConfig>, unknown).contains_err(DeserializeErr.UnknownField));
+}

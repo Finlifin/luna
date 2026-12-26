@@ -63,6 +63,18 @@ pub trait StreamingSerialize where format: Symbol {
 }
 
 pub trait Deserialize where format: Symbol {
+    -- Decode one value from a supported cursor. Returning null declines the
+    -- operation without consuming input. A decoding error is final.
+    fn try_deserialize_cursor(cursor: *C, budget: DecodeBudget) -> &cursor.* !DecideAllocErr(allocator) !DeserializeErr ?Self
+    where
+        C :- DecodeCursor,
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        null
+    }
+
     fn deserialize(input: Slice<u8>) -> !DecideAllocErr(allocator) !DeserializeErr Self
     where
         .A: Type = DefaultAllocator,
