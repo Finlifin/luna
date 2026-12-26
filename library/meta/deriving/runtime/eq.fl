@@ -1,8 +1,18 @@
-use bindings.{NewtypeRepresentation, enum_encoding}
+use bindings.{NewtypeRepresentation, enum_encoding, enum_variant_field_types}
 use builtin.mem.{ManuallyDrop, ptr_addr, raw_read_unaligned, read as mem_read}
 use builtin.{Eq, Type, bool, usize}
 use compilation;
 use enums as enums;
+
+-- For a unit-only enum equality needs just the two validated ordinals.
+-- Avoid residualising a field traversal for every empty variant.
+pure comptime fn fieldless(subject: Type) -> bool {
+    let fields = enum_variant_field_types(subject);
+    for i in 0..fields.len() {
+        return false while fields[i].len() != 0;
+    }
+    true
+}
 
 ^attrs.derivation.default
 pub derive fn by_fields for Eq
@@ -109,34 +119,36 @@ where
                     if lv != rv {
                         return false;
                     }
-                    inline for vi in 0..variants.len() {
-                        const v = variants.get(vi) match {
-                            x? => x,
-                            null => compilation.err("variant index out of bounds"),
-                        }
-                        const vfields = v.fields();
-                        inline if vfields.len() > 0 {
-                            if lv == v.index() {
-                                inline for fi in 0..vfields.len() {
-                                    const vf = vfields.get(fi) match {
-                                        x? => x,
-                                        null => compilation.err("variant field index out of bounds"),
+                    inline if not fieldless(Self) {
+                        inline for vi in 0..variants.len() {
+                            const v = variants.get(vi) match {
+                                x? => x,
+                                null => compilation.err("variant index out of bounds"),
+                            }
+                            const vfields = v.fields();
+                            inline if vfields.len() > 0 {
+                                if lv == v.index() {
+                                    inline for fi in 0..vfields.len() {
+                                        const vf = vfields.get(fi) match {
+                                            x? => x,
+                                            null => compilation.err("variant field index out of bounds"),
+                                        }
+                                        let lopt = vf.ptr(self);
+                                        let ropt = vf.ptr(other);
+                                        let eq_ok = lopt match {
+                                            lp? =>
+                                                ropt match {
+                                                    rp? => lp.as(Eq).eq(rp),
+                                                    null => false,
+                                                },
+                                            null => false,
+                                        }
+                                        if not eq_ok {
+                                            return false;
+                                        }
                                     }
-                                    let lopt = vf.ptr(self);
-                                    let ropt = vf.ptr(other);
-                                    let eq_ok = lopt match {
-                                        lp? =>
-                                            ropt match {
-                                                rp? => lp.as(Eq).eq(rp),
-                                                null => false,
-                                            },
-                                        null => false,
-                                    }
-                                    if not eq_ok {
-                                        return false;
-                                    }
+                                    return true;
                                 }
-                                return true;
                             }
                         }
                     }
