@@ -2107,3 +2107,9 @@ DS-23、DS-30、ALG-031 的 F13 检查及 Stage-1 仍挂起，未运行 ARM64。
 - [ALG-097 栈界推导](gc-stack-bound/README.md) 派生枚举相等判断无法确认 64 KiB 栈界，模式匹配对照通过。
 - [ALG-097 自定义栈池环境](gc-pool-delivery/README.md) 在效应处理器上安装带 quote 分配器的栈池导致未解析的洞或环境参数个数不匹配。
 - [ALG-069 CMTT 组合分支](gc-cmtt-branch/README.md) 在生成循环中捕获局部标量使拼接后的运行时函数报 E7404。
+
+### 2026-12-26 · ALG-052 的越界实参被识别为常量（已修复）
+
+[复现与前后对照](gc-euf-term-kind/README.md) 记录了 `Ground.app(2u32, usize.MAX, usize.MAX)`
+与常量共用同一表示造成的误接受。测试包修复 `d7fd7a54` 改用可选实参对。
+同一 x86-64 复现在父提交退出 42，修复后因正确返回 `TheoryErr.InvalidTerm` 退出 0。
