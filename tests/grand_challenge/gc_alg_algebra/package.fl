@@ -7,6 +7,7 @@ pub const PACKAGE = {
     dependencies: {
         std: { namespace: "lang.flurry" },
         prng: { path: "../../../packages/prng" },
+        soa_kit: { path: "../../../packages/soa_kit" },
         num_big: { path: "../../../packages/num_big" },
         property_test: { path: "../../../packages/property_test" },
         gc_harness: { path: "../gc_harness" },
