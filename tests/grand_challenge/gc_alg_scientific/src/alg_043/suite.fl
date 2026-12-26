@@ -1,0 +1,218 @@
+use alg_041.DenseView;
+use alg_043.{BlockErr, Blocked}
+use builtin.math;
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+pure comptime fn reference() -> u64 {
+    var sum = 0u64;
+    for i in 1..12 {
+        sum += (i * i * 4).as(u64);
+        if i < 11 {
+            sum -= (2 * i * (i + 1)).as(u64);
+        }
+    }
+    sum
+}
+
+pub const EXPECTED: u64 = reference();
+
+struct Fixture {}
+
+fn evaluate() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let n = 11usize;
+    let plan = Blocked<.A = A, .allocator = alloc>.try_new(n)!;
+    let a = Array<f64, 121>.from_repeat(0.0f64);
+    for i in 0usize..n {
+        a[i * n + i].* = 4.0f64;
+        if i > 0usize {
+            a[i * n + i - 1usize].* = -1.0f64;
+            a[(i - 1usize) * n + i].* = -1.0f64;
+        }
+    }
+    let l = a;
+    let r = a;
+    let q = Array<f64, 121>.from_repeat(0.0f64);
+    let packed = Array<f64, 121>.from_repeat(0.0f64);
+    let p = Array<usize, 11>.from_repeat(0usize);
+    for i in 0usize..n {
+        for j in 0usize..n {
+            packed[i * n + j].* = a[(n - 1usize - i) * n + j].*;
+        }
+    }
+    plan.cholesky(l.as_slice(), n).unwrap();
+    plan.lu(packed.as_slice(), n, p.as_slice()).unwrap();
+    plan.qr(r.as_slice(), q.as_slice(), n).unwrap();
+    assert(plan.verify_invariants() and p[0usize].* == 10usize);
+    var energy = 0.0f64;
+    for i in 0usize..n {
+        var projection = 0.0f64;
+        for j in 0usize..n {
+            projection += l[j * n + i].* * (j + 1usize).as(f64);
+            var chol = 0.0f64;
+            var lu = 0.0f64;
+            var qr = 0.0f64;
+            var gram = 0.0f64;
+            for k in 0usize..n {
+                chol += l[i * n + k].* * l[j * n + k].*;
+                qr += q[i * n + k].* * r[k * n + j].*;
+                gram += q[k * n + i].* * q[k * n + j].*;
+                if k <= i and k <= j {
+                    let v = if k == i { 1.0f64 } else { packed[i * n + k].* }
+                    lu += v * packed[k * n + j].*;
+                }
+            }
+            let diagonal = if i == j { 1.0f64 } else { 0.0f64 }
+            assert(math.abs(gram - diagonal) < 1.0e-10f64);
+            assert(math.abs(qr - a[i * n + j].*) < 1.0e-10f64);
+            assert(math.abs(chol - a[i * n + j].*) < 1.0e-10f64);
+            assert(math.abs(lu - a[(n - 1usize - p[i].*) * n + j].*) < 1.0e-10f64);
+        }
+        energy += projection * projection;
+    }
+    (energy + 0.5f64).as(u64)
+}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(evaluate<A, allocator>())
+    }
+}
+
+struct Step {
+    m: usize,
+    n: usize,
+    k: usize,
+    a: u64,
+    b: u64,
+}
+
+impl Draw for Step {
+    fn draw() -> #Random !TestErr Self {
+        Self {
+            m: 1usize + (Random()# % 6u64).as(usize),
+            n: 1usize + (Random()# % 10u64).as(usize),
+            k: 1usize + (Random()# % 5u64).as(usize),
+            a: Random()# % 11u64,
+            b: Random()# % 7u64,
+        }
+    }
+}
+
+struct Microkernel {
+    valid: bool,
+}
+
+impl NaiveOracle<Step, u64> for Microkernel {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, s: *Step) -> u64 {
+        let m = s.m.*;
+        let n = s.n.*;
+        let k = s.k.*;
+        let a = Array<f64, 30>.from_repeat(0.0f64);
+        let b = Array<f64, 50>.from_repeat(0.0f64);
+        let c = Array<f64, 60>.from_repeat(1.0f64);
+        for i in 0usize..(m * k) {
+            a[i].* = ((i.as(u64) + s.a.*) % 11u64).as(f64);
+        }
+        for j in 0usize..(n * k) {
+            b[j].* = ((j.as(u64) + s.b.*) % 7u64).as(f64);
+        }
+        let engine = Blocked.new(1usize);
+        let right = DenseView { data: b.as_slice(), rows: k, cols: n, row_stride: 1usize, col_stride: k }
+        engine.accumulate(DenseView.packed(a.as_slice(), m, k), right, DenseView.packed(c.as_slice(), m, n), 2.0f64).unwrap();
+        self.valid.* = engine.verify_invariants();
+        var word = 0u64;
+        for i in 0usize..(m * n) {
+            word = word *% 619u64 +% c[i].*.as(u64);
+        }
+        for i in (m * n)..60usize {
+            if c[i].* != 1.0f64 {
+                self.valid.* = false;
+            }
+        }
+        word
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct Scalar {
+    valid: bool,
+}
+
+impl NaiveOracle<Step, u64> for Scalar {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, s: *Step) -> u64 {
+        var word = 0u64;
+        for i in 0usize..s.m.* {
+            for j in 0usize..s.n.* {
+                var v = 1u64;
+                for p in 0usize..s.k.* {
+                    v += 2u64 * (((i * s.k.* + p).as(u64) + s.a.*) % 11u64) * (((j * s.k.* + p).as(u64) + s.b.*) % 7u64);
+                }
+                self.valid.* = self.valid.* and v % 2u64 == 1u64 and v <= 601u64;
+                word = word *% 619u64 +% v;
+            }
+        }
+        word
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+pub fn run() -> u64 {
+    let storage = scratch_bytes(131072usize);
+    assert(check_allocators(Fixture, storage.as_slice()).unwrap() > 0usize);
+    assert(check_oracle(Microkernel, Scalar, Step, u64, .label = "ALG-043", .seed = 43u64).unwrap() matches null);
+    let value: u64 = Fixture.run();
+    assert(value == EXPECTED);
+    value
+}
+
+test compare_packed_panels_and_factorizations {
+    assert(run() == 1144u64);
+}
+
+test cross_three_packing_boundaries {
+    let engine = Blocked.new(1usize);
+    let a = Vec<f64>.new();
+    let b = Vec<f64>.new();
+    let c = Vec<f64>.new();
+    for i in 0usize..(33usize * 33usize) {
+        a.push(2.0f64);
+    }
+    for i in 0usize..(33usize * 65usize) {
+        b.push(3.0f64);
+        c.push(1.0f64);
+    }
+    engine
+        .accumulate(
+            DenseView.packed(a.as_slice(), 33usize, 33usize),
+            DenseView.packed(b.as_slice(), 33usize, 65usize),
+            DenseView.packed(c.as_slice(), 33usize, 65usize),
+            1.0f64,
+        )
+        .unwrap();
+    for j in 0usize..c.len() {
+        assert(c[j].* == 199.0f64);
+    }
+}
+
+test block_rejection {
+    let engine = Blocked.new(2usize);
+    let a: Array<f64, 4> = [0, 0, 0, 2];
+    let p: Array<usize, 2> = [0, 0];
+    assert(engine.cholesky(a.as_slice(), 2usize) matches error BlockErr.NotPositive);
+    assert(engine.lu(a.as_slice(), 2usize, p.as_slice()) matches error BlockErr.Singular);
+    assert(engine.cholesky(a.as_slice(), 3usize) matches error BlockErr.Layout);
+}

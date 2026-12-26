@@ -1,5 +1,6 @@
 pub use alg_041.{ConvergenceTimeoutErr, DenseView, Eigenvalue, Francis}
 pub use alg_042.{Svd, SvdErr}
+pub use alg_043.{BlockErr, Blocked}
 pub use alg_044.{EliminationColumn, LowerCsc, NotPositiveDefiniteErr, SparseCholesky}
 pub use alg_045.{Budget, Csr, Krylov, KrylovErr, KrylovMethod, krylov_budget, on_iteration_residual}
 pub use alg_046.{Bluestein, Complex, Dct2, TransformErr}
@@ -14,6 +15,8 @@ pub fn main() -> i32 {
     report_word("ALG-041", QR, alg_041.run());
     const SVD: Digest256 = expected_digest([alg_042.EXPECTED]);
     report_word("ALG-042", SVD, alg_042.run());
+    const GEMM: Digest256 = expected_digest([alg_043.EXPECTED]);
+    report_word("ALG-043", GEMM, alg_043.run());
     const SPARSE: Digest256 = expected_digest([alg_044.EXPECTED]);
     report_word("ALG-044", SPARSE, alg_044.run());
     const SOLVER: Digest256 = expected_digest([alg_045.EXPECTED]);
