@@ -39,6 +39,9 @@ struct Expansion {
     next: u32,
     span: ItemRelSpan,
     seed: Digest128,
+    -- One stack per expansion. Keep indices across recursive calls because
+    -- a descendant may grow the buffer. Copy edges only after its return.
+    pending: Vec<HirNodeId> = Vec<HirNodeId>.new(),
     param_consts: Vec<StrategyParamConst> = Vec<StrategyParamConst>.new(),
 }
 
@@ -150,7 +153,7 @@ impl Expansion {
     {
         return error DeriveErr.LimitExceeded while depth >= 256u32;
         var node = src.node(id).ok_or(DeriveErr.InvalidTemplate)!;
-        var children = Vec<HirNodeId>.new();
+        let start = self.pending.len();
         var key = parent;
         var body: ?HirNodeId = null;
         var owner: ?HirOwnerRecord = null;
@@ -161,7 +164,7 @@ impl Expansion {
         }
 
         for i in 0usize..node.children.len_usize() {
-            let child = src.child(id, i).unwrap();
+            let child = src.edge(node.children, i).unwrap();
             let mapped = self.copy_node(src, child, key, depth + 1u32, .remap_params = remap_params)!;
 
             if owner is original? do {
@@ -170,23 +173,26 @@ impl Expansion {
                 }
             }
 
-            children.push(mapped);
+            self.pending.push(mapped);
         }
+        let split = self.pending.len();
         if owner is original? do {
             var copied = original;
             if remap_params { copied.template_module = original.module; }
-            return self.member(copied, key, parent, body, children.as_slice());
+            let children = self.pending.as_slice().slice(start, split).unwrap();
+            let member = self.member(copied, key, parent, body, children)!;
+            self.pending.truncate(start);
+            return member;
         }
 
-        var cloned_attrs = Vec<HirNodeId>.new();
         let src_attrs = src.member_attrs_of(id);
         for i in 0usize..src_attrs.len_usize() {
             let attr_child = src.edge(src_attrs, i).unwrap();
-            cloned_attrs
-                .push(self.copy_node(src, attr_child, key, depth + 1u32, .remap_params = remap_params)!);
+            let mapped = self.copy_node(src, attr_child, key, depth + 1u32, .remap_params = remap_params)!;
+            self.pending.push(mapped);
         }
 
-        let range = self.edges(children.as_slice());
+        let range = self.edges(self.pending.as_slice().slice(start, split).unwrap());
         node.children = range;
         node.span = self.span.*;
 
@@ -245,10 +251,12 @@ impl Expansion {
             _ => return error DeriveErr.InvalidTemplate,
         }
         let new_id = self.add(node)!;
-        if not cloned_attrs.is_empty() {
-            let attr_range = self.edges(cloned_attrs.as_slice());
+        if not src_attrs.is_empty() {
+            let attrs = self.pending.as_slice().slice(split, self.pending.len()).unwrap();
+            let attr_range = self.edges(attrs);
             self.out.member_attrs.push((new_id, attr_range));
         }
+        self.pending.truncate(start);
         new_id
     }
 }
@@ -632,8 +640,9 @@ impl Derivation {
 test derive_instantiation_relocates_owners_and_typed_edges {
     var strings = luna_base.StringPool.new();
     let src =
+        "const first = { rank: 1u32 } const second = { rank: 2u32 } "
         "trait Bits { fn read(value:u8) -> u8; } derive fn produce for Bits { fn "
-        "read(value:u8) -> u8 { let x = value; x'bitvec.as(u8) } } struct Key {}\nderive "
+        "read(^first ^second value:u8) -> u8 { let x = value; x'bitvec.as(u8) } } struct Key {}\nderive "
         "Bits.use(produce) for Key;";
     let file = regression.build(src, strings.ref);
     var original: ?HirOwnerRecord = null;
@@ -673,8 +682,24 @@ test derive_instantiation_relocates_owners_and_typed_edges {
     std.panic.assert_eq(filename, source);
     std.panic.assert_eq(line, number);
     var views = 0usize;
+    var attributed = 0usize;
     for i in 0usize..out.ref.node_count() {
-        let node = out.ref.node(HirNodeId.new(i).unwrap()).unwrap();
+        let id = HirNodeId.new(i).unwrap();
+        let node = out.ref.node(id).unwrap();
+        let attrs = out.ref.member_attrs_of(id);
+        if not attrs.is_empty() {
+            std.panic.assert(node.element matches .clause(.parameter));
+            std.panic.assert_eq(node.children.len_usize(), 1usize);
+            std.panic.assert(out.ref.element(out.ref.child(id, 0usize).unwrap()) matches .expr(_)?);
+            let names = [strings.lookup("first").unwrap(), strings.lookup("second").unwrap()];
+            std.panic.assert_eq(attrs.len_usize(), names.len());
+            for j in 0usize..names.len() {
+                let attr = out.ref.edge(attrs, j).unwrap();
+                std.panic.assert(out.ref.element(attr) matches .clause(.attribute)?);
+                std.panic.assert(out.ref.node_name(out.ref.child(attr, 0usize).unwrap()) == names[j].*);
+            }
+            attributed += 1usize;
+        }
         if node.view is v? do {
             let operand = out.ref.edge(node.children, 0usize).unwrap();
             std.panic.assert(out.ref.element(operand) == HirElement.expr(v.operand));
@@ -682,6 +707,7 @@ test derive_instantiation_relocates_owners_and_typed_edges {
         }
     }
     std.panic.assert_eq(views, 1usize);
+    std.panic.assert_eq(attributed, 1usize);
     let other = selected.instantiate(file.ref, file.ref, 400u32).unwrap();
     std.panic.assert_eq(instance.header_hash, other.ref.owners_slice()[1usize].header_hash.*);
     std.panic.assert_eq(out.strategy_pkg, file.pkg);
