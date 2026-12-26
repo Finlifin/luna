@@ -1,0 +1,72 @@
+--- a/compiler-neo/driver/src/query.fl
++++ b/compiler-neo/driver/src/query.fl
+@@ -147,6 +147,7 @@
+ ) -> !DriverErr String {
+     -- Keep the in-progress world private until both binding and inference
+     -- succeed. Reacquire its view after draining the diagnostic queue.
++    let start_trace = std.time.Instant.now();
+     var pending = Vec<Fcu>.new();
+     pending.push(Fcu.new(opts.target));
+
+@@ -156,6 +157,7 @@
+     settings.path = path.as_str();
+
+     let proj = project.read_project(settings, opts, map, fc.strings, .vfs = fs, .diagnostics = diags)!;
++    std.fmt.eprintln("LSP_TRACE project us={} files={} packages={}", timings.PhaseTimings.elapsed_us(start_trace), map.len(), proj.packages.len())! { _ => {}, }
+     let path_hint = if not req.file.is_empty() {
+         req.file
+     } else if req.path.ends_with(".fl") {
+@@ -179,6 +181,7 @@
+             if cache.take(settings, proj.ref, map, need) is epoch? do {
+                 var response = String.new();
+                 render(cmd, req, opts, map, epoch.ref.world, epoch.ref.index, file, response.ref)!;
++                std.fmt.eprintln("LSP_TRACE hit us={} ", timings.PhaseTimings.elapsed_us(start_trace))! { _ => {}, }
+                 cache.stats.index_hits.* += 1usize;
+                 cache.epochs.push(epoch);
+
+@@ -193,12 +196,14 @@
+     let pool = fc.strings;
+     let recover = req.recover_index and (cmd matches .query_cmd(_) or .outline_cmd);
+     let scope = project.resolve_inputs(proj.ref, map, pool, diags, .recover = recover)!;
++    std.fmt.eprintln("LSP_TRACE resolved us={} sources={} diagnostics={}", timings.PhaseTimings.elapsed_us(start_trace), map.len(), diags.len())! { _ => {}, }
+     let files = project.lower_inputs(proj.ref, scope.ref, map, pool, diags, .recover = recover)!;
+
+     if file is raw? do {
+         file = scope.ref.tree.expanded_file(raw);
+     }
+
++    std.fmt.eprintln("LSP_TRACE lowered us={} hir_files={}", timings.PhaseTimings.elapsed_us(start_trace), files.len())! { _ => {}, }
+     let hits = if cmd == .expand_cmd {
+         Vec<Hit>.new()
+     } else {
+@@ -214,6 +219,7 @@
+             )!
+     }
+
++    std.fmt.eprintln("LSP_TRACE indexed us={} hits={} reused={}", timings.PhaseTimings.elapsed_us(start_trace), hits.len(), edit.reused_indices)! { _ => {}, }
+     let items = if cmd == .expand_cmd {
+         expand.items(files.ref, proj.primary)
+     } else {
+@@ -271,10 +277,12 @@
+     }
+
+     var response = String.new();
++    std.fmt.eprintln("LSP_TRACE gate us={} complete={} reuse={} diagnostics={} sources={} original={} state={}", timings.PhaseTimings.elapsed_us(start_trace), complete, reusable, diags.len(), map.len(), proj.original_files, state.is_some())! { _ => {}, }
+     if complete and reusable and diags.is_empty() and map.len() == proj.original_files {
+         if state is cache? do {
+             cache.remember(settings, proj.ref, map, pending.pop().unwrap(), 0i32, diags, need, hits, edit)!;
+
++            std.fmt.eprintln("LSP_TRACE stored us={} ", timings.PhaseTimings.elapsed_us(start_trace))! { _ => {}, }
+             let epoch = cache.epochs[cache.epochs.len() - 1usize];
+             render(cmd, req, opts, map, epoch.world, epoch.index, file, response.ref)!;
+             return response;
+--- a/compiler-neo/driver/src/resident.fl
++++ b/compiler-neo/driver/src/resident.fl
+@@ -366,6 +366,7 @@
+         revision: Revision,
+     ) -> !DriverErr void {
+         -- Expanded sources require their generated source map for diagnostics.
++        std.fmt.eprintln("LSP_TRACE remember original={} sources={} diagnostics={} reused_files={} reused_bodies={} reused_indices={}", project.original_files.*, map.len(), diags.len(), revision.reused_files, revision.reused_bodies, revision.reused_indices)! { _ => {}, }
+         return while map.len() != project.original_files.* and not diags.is_empty();
+         let root = AnalUnit.of(.package_attrs, project.primary.*.index().as(u32), .sub = 1u16);
+         let inputs = dependencies(project.configuration.*, map);

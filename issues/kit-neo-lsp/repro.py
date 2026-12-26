@@ -28,7 +28,7 @@ def sample(pid):
     return fields.get("VmRSS", 0), fields.get("VmHWM", 0), cpu
 
 
-def run(binary, root, source, needle, symbol, fixture, methods):
+def run(binary, root, source, needle, symbol, fixture, methods, profile=None, queries_only=False):
     reserve = max(4096, memory("MemTotal:") * .10)
     if memory() < reserve:
         raise RuntimeError("insufficient available memory")
@@ -63,6 +63,7 @@ def run(binary, root, source, needle, symbol, fixture, methods):
         watcher = threading.Thread(target=monitor, daemon=True)
         watcher.start()
         seq = 0
+        recorder = None
 
         def call(method, params=None, *, notify=False, publication=False, idle=0):
             nonlocal seq
@@ -75,7 +76,9 @@ def run(binary, root, source, needle, symbol, fixture, methods):
             signal.alarm(150)
             initial = sample(proc.pid)
             mark = len(samples)
-            begin = time.perf_counter()
+            begin = time.monotonic()
+            if profile:
+                print("BEGIN", method, begin, flush=True)
             proc.stdin.write(b"Content-Length: %d\r\n\r\n" % len(data) + data)
             proc.stdin.flush()
             result = None
@@ -99,7 +102,9 @@ def run(binary, root, source, needle, symbol, fixture, methods):
                         raise RuntimeError(reply["error"])
                     result = reply["result"]
                     break
-            elapsed = time.perf_counter() - begin
+            elapsed = time.monotonic() - begin
+            if profile:
+                print("END", method, begin + elapsed, flush=True)
             signal.alarm(0)
             if method == "exit":
                 return
@@ -115,13 +120,20 @@ def run(binary, root, source, needle, symbol, fixture, methods):
                                     workspaceFolders=[dict(uri=root.as_uri(), name=root.name)],
                                     capabilities={"general": {"positionEncodings": ["utf-16"]}}))
             print("launch to initialized response ms", round((time.perf_counter() - start_time) * 1000, 2))
+            if profile:
+                recorder = subprocess.Popen(
+                    ["perf", "record", "-e", "cpu-clock:u", "-F", "151", "--clockid", "mono",
+                     "-o", profile, "-p", str(proc.pid)], stdin=subprocess.DEVNULL)
             call("initialized", {}, notify=True, idle=0 if fixture else 3)
+            if recorder and recorder.poll() is not None:
+                raise RuntimeError("perf did not attach to the LSP process")
             print("workspace matches before open", len(call("workspace/symbol", dict(query=symbol))))
-            opened = dict(doc, version=1, languageId="flurry", text=text)
-            diags = call("textDocument/didOpen", dict(textDocument=opened), notify=True, publication=True)
-            print("diagnostics", len(diags), [x.get("code") for x in diags[:4]], flush=True)
-            if fixture:
-                assert not diags, diags[:2]
+            if not queries_only:
+                opened = dict(doc, version=1, languageId="flurry", text=text)
+                diags = call("textDocument/didOpen", dict(textDocument=opened), notify=True, publication=True)
+                print("diagnostics", len(diags), [x.get("code") for x in diags[:4]], flush=True)
+                if fixture:
+                    assert not diags, diags[:2]
             at = dict(textDocument=doc, position=pos)
             for method in methods:
                 result = call("textDocument/" + method, at)
@@ -134,21 +146,22 @@ def run(binary, root, source, needle, symbol, fixture, methods):
                         assert result[0]["uri"] == source.with_name("api.fl").as_uri(), result
                 else:
                     print("hover", str(result)[:130], flush=True)
-            if fixture:
-                end = dict(line=line, character=start + len(symbol))
-                change = dict(range=dict(start=pos, end=end), text="")
-            else:
-                offset = len(needle[:needle.index(symbol)].encode("utf-16-le")) // 2
-                point = dict(line=line, character=start - offset)
-                change = dict(range=dict(start=point, end=point), text=" ")
-            edit = dict(textDocument=dict(doc, version=2), contentChanges=[change])
-            diags = call("textDocument/didChange", edit, notify=True, publication=True)
-            print("diagnostics after edit", len(diags), flush=True)
-            if fixture:
-                after = call("textDocument/completion", at)
-                edited = [item["label"] for item in after["items"]]
-                print("completion at lo|ad and lo|", labels, edited, flush=True)
-            call("textDocument/didClose", dict(textDocument=doc), notify=True, publication=True)
+            if not queries_only:
+                if fixture:
+                    end = dict(line=line, character=start + len(symbol))
+                    change = dict(range=dict(start=pos, end=end), text="")
+                else:
+                    offset = len(needle[:needle.index(symbol)].encode("utf-16-le")) // 2
+                    point = dict(line=line, character=start - offset)
+                    change = dict(range=dict(start=point, end=point), text=" ")
+                edit = dict(textDocument=dict(doc, version=2), contentChanges=[change])
+                diags = call("textDocument/didChange", edit, notify=True, publication=True)
+                print("diagnostics after edit", len(diags), flush=True)
+                if fixture:
+                    after = call("textDocument/completion", at)
+                    edited = [item["label"] for item in after["items"]]
+                    print("completion at lo|ad and lo|", labels, edited, flush=True)
+                call("textDocument/didClose", dict(textDocument=doc), notify=True, publication=True)
             call("shutdown")
             call("exit", notify=True)
             proc.stdin.close()
@@ -168,6 +181,21 @@ def run(binary, root, source, needle, symbol, fixture, methods):
                 proc.kill()
             proc.wait()
             watcher.join()
+            if recorder:
+                try:
+                    status = recorder.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    recorder.send_signal(signal.SIGINT)
+                    try:
+                        status = recorder.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        recorder.kill()
+                        recorder.wait()
+                        raise
+                    if status in (-signal.SIGINT, 128 + signal.SIGINT) and profile.stat().st_size:
+                        status = 0
+                if status:
+                    raise RuntimeError(f"perf exited with status {status}")
 
 
 def timeout(_signum, _frame):
@@ -181,22 +209,31 @@ if __name__ == "__main__":
     cases = parser.add_mutually_exclusive_group()
     cases.add_argument("--fixture", action="store_true", help="check imported completion on wave6_query")
     cases.add_argument("--kit", action="store_true", help="open cli_kit tests instead of Neo main")
-    parser.add_argument("--edit-only", action="store_true", help="skip definition, completion and hover")
+    subset = parser.add_mutually_exclusive_group()
+    subset.add_argument("--queries-only", action="store_true", help="query files directly from disk")
+    subset.add_argument("--edit-only", action="store_true", help="skip definition, completion and hover")
+    parser.add_argument("--profile", type=Path, help="write per-process perf samples to a new file")
     args = parser.parse_args()
+    if args.profile and (args.fixture or args.profile.exists()):
+        parser.error("--profile requires a project and a new output file")
     signal.signal(signal.SIGALRM, timeout)
-    if args.fixture and args.edit_only:
-        parser.error("--fixture tests completion and cannot use --edit-only")
+    if args.fixture and (args.edit_only or args.queries_only):
+        parser.error("--fixture tests completion and requires the full session")
     root = args.root.resolve()
     methods = [] if args.edit_only else [
         "definition", "definition", "completion", "completion", "hover", "hover",
     ]
+    if args.profile and not args.edit_only:
+        methods = ["definition", "definition", "completion", "hover"]
+    if args.queries_only:
+        methods = ["definition", "definition", "completion"]
     if args.fixture:
         root = Path(__file__).resolve().parents[2]
         run(args.binary.resolve(), root, root / "compiler-neo/driver/fixtures/wave6_query/src/lib.fl",
             "load(", "load", True, ["definition", "completion"])
     elif args.kit:
         run(args.binary.resolve(), root, root / "packages/cli_kit/src/tests.fl",
-            "parse_argv(", "parse_argv", False, methods)
+            "parse_argv(", "parse_argv", False, methods, args.profile, args.queries_only)
     else:
         run(args.binary.resolve(), root, root / "compiler-neo/luna/src/main.fl",
-            "arguments.parse(", "parse", False, methods)
+            "arguments.parse(", "parse", False, methods, args.profile, args.queries_only)
