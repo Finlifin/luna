@@ -482,12 +482,23 @@ impl:verified_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quot
         refreshed.trait_impl = old.trait_impl;
         cols.sources[i].* = refreshed;
 
-        if header {
+        -- A dirty initializer can depend on a changed declaration without
+        -- changing its own syntax. Its inferred type and frozen value must
+        -- be recomputed together. Explicit annotations still require a new
+        -- value check, including for statics.
+        let initializer = next.owner.item_tag matches .const_def or .static_def;
+        if header or initializer {
             if self.units.lookup(anal_unit.AnalUnit.of(.decl_sig, id.raw_u32())) is slot? do {
                 return false while not self.units.reset(slot);
             }
 
             cols.signatures[i].* = null;
+        }
+        if initializer {
+            if self.units.lookup(anal_unit.AnalUnit.of(.const_val, id.raw_u32())) is slot? do {
+                return false while not self.units.reset(slot);
+            }
+            cols.values[i].* = null;
         }
         if
             not (next.owner.item_tag
@@ -691,13 +702,9 @@ test applied_trait_views_keep_their_own_fact_indices {
     std.panic.assert_eq(table.contract_words(id, .trait_bound = true).unwrap().len(), 2usize);
 }
 
-test editor_reuses_only_exclusive_verified_word_ranges {
-    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
-    let table = fc.ref.decls;
-    let a = table.add();
-    let b = table.add();
+fn editor_source(a: DeclId, tag: luna_hir.HirItemTag) -> decl_table.DeclSource {
     let node = luna_hir.HirNodeId.new(0usize).unwrap();
-    let source = decl_table.DeclSource {
+    decl_table.DeclSource {
         pkg: luna_base.PackageId.new(0u16).unwrap(),
         byte_origin: 0u32,
         file: source_map.FileId.from_raw(0u32).unwrap(),
@@ -706,7 +713,7 @@ test editor_reuses_only_exclusive_verified_word_ranges {
             item_id: luna_hir.HirItemId.new(0u32).unwrap(),
             node: node,
             body: node,
-            item_tag: .fn_def,
+            item_tag: tag,
             name: luna_base.SymId.empty,
             module: luna_base.ModuleId.new(0u32).unwrap(),
             lexical_parent: null,
@@ -722,6 +729,46 @@ test editor_reuses_only_exclusive_verified_word_ranges {
             configs: ExtraSlice.EMPTY,
         },
     }
+}
+
+test editor_refresh_discards_both_initializer_products_without_syntax_changes {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let table = fc.ref.decls;
+    for tag in [luna_hir.HirItemTag.const_def, luna_hir.HirItemTag.static_def] {
+        let id = table.add();
+        let source = editor_source(id, tag);
+        std.panic.assert(table.set_source(id, source));
+        let signature = anal_unit.AnalUnit.of(.decl_sig, id.raw_u32());
+        let value = anal_unit.AnalUnit.of(.const_val, id.raw_u32());
+        for term in [TermId.val_true, TermId.val_false] {
+            var pt = fcu.PerThread<fc.ref>.new(0u16);
+            let ty = luna_pool.TypeId.from_term(fc.ref.pool, TermId.ty_bool).unwrap();
+            let frozen = luna_pool.FrozenConstant.from_term(fc.ref.pool, term).unwrap();
+            std.panic.assert(table.set_signature(id, ty));
+            std.panic.assert(table.set_const_value(id, frozen));
+            for unit in [signature, value] {
+                let _ = pt.ensure_unit(unit, |_worker, _key| slot.UnitResult {
+                    handle: id.raw_u32(),
+                    digest: luna_base.Digest128.ZERO,
+                }).unwrap();
+                std.panic.assert(fc.ref.units.status(unit) == .done);
+            }
+            std.panic.assert_eq(table.signature(id).unwrap(), ty);
+            std.panic.assert_eq(table.const_term(id).unwrap(), term);
+            std.panic.assert(fc.ref.refresh_source(id, source, .reuse_body_slot = true));
+            std.panic.assert(table.signature(id).is_none() and table.const_term(id).is_none());
+            std.panic.assert(fc.ref.units.status(signature) == .unstarted);
+            std.panic.assert(fc.ref.units.status(value) == .unstarted);
+        }
+    }
+}
+
+test editor_reuses_only_exclusive_verified_word_ranges {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let table = fc.ref.decls;
+    let a = table.add();
+    let b = table.add();
+    let source = editor_source(a, .fn_def);
     std.panic.assert(table.set_source(a, source));
     let initial = [1u32, 2u32];
     var summary = FnVerificationSummary.new(luna_pool.ErrorRowId.EMPTY, luna_pool.EffectRowId.EMPTY);

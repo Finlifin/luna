@@ -263,6 +263,51 @@ test editor_refresh_keeps_derived_inputs_on_their_application_file {
     std.panic.assert_eq(repaired.exit_code, 0i32);
 }
 
+test editor_indirect_initializer_rechecks_inferred_and_declared_types {
+    let root = project.absolute("compiler-neo/driver/fixtures/wave65_edit").unwrap();
+    let entry = std.path.join_paths(root.as_str(), "src/lib.fl");
+    let provider = std.path.join_paths(root.as_str(), "src/api.fl");
+    let alias = std.path.join_paths(root.as_str(), "src/unrelated.fl");
+    let req = SemanticRequest { path: root.as_str() }
+    let good = "pub fn load(value: u32) -> u32 { value }";
+    let bad = "pub fn load(value: u32) -> bool { true }";
+    let inferred = "pub const call = api.load;";
+    let modules = "pub mod api; pub mod unrelated;";
+    let use_alias = "pub mod api; pub mod unrelated; pub fn read() -> u32 { unrelated.call(42u32) }";
+
+    for def in [
+        inferred,
+        "pub const call: fn(u32) -> u32 = api.load;",
+        "pub static call: fn(u32) -> u32 = api.load;",
+    ] {
+        var live = session();
+        let caller = if def == inferred { use_alias } else { modules }
+        let affected = if def == inferred { entry.as_str() } else { alias.as_str() }
+        live.set_overlay(entry.as_str(), caller).unwrap();
+        live.set_overlay(alias.as_str(), def).unwrap();
+        for source in [good, bad, good, bad] {
+            live.set_overlay(provider.as_str(), source).unwrap();
+            let actual = live.execute_semantic(.check_cmd, req).unwrap();
+            var cold = session();
+            cold.set_overlay(entry.as_str(), caller).unwrap();
+            cold.set_overlay(alias.as_str(), def).unwrap();
+            cold.set_overlay(provider.as_str(), source).unwrap();
+            let expected = cold.execute_semantic(.check_cmd, req).unwrap();
+            let broken = source == bad;
+            std.panic.assert_eq(actual.exit_code, if broken { 1i32 } else { 0i32 });
+            std.panic.assert_eq(actual.exit_code, expected.exit_code);
+            std.panic.assert_eq(actual.diagnostics.len(), expected.diagnostics.len());
+            if broken {
+                std.panic.assert_eq(actual.diagnostics.len(), 1usize);
+                let problem = actual.diagnostics[0usize];
+                std.panic.assert_eq(problem.code.number.*, luna_base.diag_codes.E2202.number);
+                std.panic.assert_eq(problem.primary.*, expected.diagnostics[0usize].primary.*);
+                std.panic.assert_eq(actual.ref.sources.name(problem.primary.file.*).unwrap(), affected);
+            }
+        }
+    }
+}
+
 test editor_retargets_unchanged_sources_when_a_reexport_changes {
     var engine = session();
     let root = project.absolute("compiler-neo/driver/fixtures/wave65_edit").unwrap();
