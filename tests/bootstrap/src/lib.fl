@@ -3,6 +3,7 @@ use diagnostic.{Code, Config, Kind, Label, Location, Report}
 use index_vec.{Idx, IndexVec}
 use intern_kit.StringInterner;
 use source_map.{GlobalSpan, SourceMap, SourceSpan}
+use std.collections.VecDeque;
 use std.prelude.*;
 
 struct Binding {}
@@ -82,4 +83,27 @@ test diagnose_shadow {
     let styled = bright.render(files.ref);
     let colors = styled.contains("\x{1b}[31m") and styled.contains("\x{1b}[36m");
     asserts colors;
+}
+
+test deque_reserved_append_and_cloned_wrapped_view {
+    var queue = VecDeque<usize>.new();
+    let rejected = queue.push_back_within_capacity(9usize).unwrap();
+    asserts rejected == 9usize;
+    queue.reserve(4usize);
+    let cap = queue.capacity();
+    for i in 0usize..cap {
+        let added = queue.push_back_within_capacity(i).is_none();
+        asserts added;
+    }
+    let full = queue.push_back_within_capacity(cap).unwrap();
+    let popped = queue.pop_front().unwrap();
+    let wrapped = queue.push_back_within_capacity(cap).is_none();
+    let stable = queue.capacity() == cap and queue.len() == cap;
+    asserts full == cap and popped == 0usize and wrapped and stable;
+    var parts = queue.as_slices();
+    var copy = parts.clone();
+    for i in 0usize..cap {
+        let value = copy.get(i).unwrap();
+        asserts value == i + 1usize;
+    }
 }

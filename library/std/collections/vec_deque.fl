@@ -145,7 +145,10 @@ where
 
     pub fn len(*self) -> usize = self.raw_len.*;
 
-    pub fn capacity(*self) -> usize {
+    pub fn capacity(*self) -> usize
+    where
+        outcomes read(self),
+    {
         return builtin.mem.usize_max() while Type.size_of(T) == 0usize;
         self.raw_cap.*
     }
@@ -223,6 +226,17 @@ where
         let next_len? = builtin.mem.checked_add_usize(len, 1usize) else { return error AllocErr.InvalidLayout; }
         self.try_reserve(1usize)!;
         self.push_back_reserved(len, next_len, value);
+    }
+
+    -- Append without reallocating. Return the original value if the ring is full.
+    pub fn push_back_within_capacity(*self, value: T) -> ?T
+    where
+        outcomes modify(self) and write(.heap),
+    {
+        let len = self.raw_len.*;
+        return value while len >= self.capacity();
+        self.push_back_reserved(len, len + 1usize, value);
+        null
     }
 
     -- The caller has capacity for the next element and a checked length.
@@ -586,7 +600,17 @@ pub struct VecDequeSlice where T {
     second_part: Slice<T>,
 }
 
-derive Clone, Copy for VecDequeSlice<T> where T;
+impl Clone for VecDequeSlice<T> where T {
+    spec fn clone_view(*self) -> MemoryView {
+        self.view()
+    }
+
+    fn clone(*self) -> Self {
+        VecDequeSlice<T> { first_part: self.first_part.*, second_part: self.second_part.* }
+    }
+}
+
+impl Copy for VecDequeSlice<T> where T {}
 
 impl VecDequeSlice<T> where T {
     pub spec fn view(*self) -> MemoryView {

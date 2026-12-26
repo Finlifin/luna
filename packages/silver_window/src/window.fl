@@ -455,9 +455,9 @@ impl WindowManager {
             },
             _ => {},
         }
-        self.windows[idx].events.push_back(ev)! {
-            _ => return error WindowErr.OutOfMemory,
-        };
+        if self.windows[idx].events.push_back_within_capacity(ev).is_some() {
+            builtin.control.runtime_abort();
+        }
     }
 
     pub fn poll_event(*self, id: WindowId) -> &self.windows.buffer() ?WindowEvent
@@ -483,8 +483,8 @@ impl WindowManager {
             _ => return error WindowErr.OutOfMemory,
         }
         let dt = self.windows[idx].pacer.begin_frame(now_ns);
-        self.windows[idx].events.push_back(WindowEvent.frame_tick(now_ns, dt))! {
-            _ => return error WindowErr.OutOfMemory,
+        if self.windows[idx].events.push_back_within_capacity(WindowEvent.frame_tick(now_ns, dt)).is_some() {
+            builtin.control.runtime_abort();
         }
         dt
     }

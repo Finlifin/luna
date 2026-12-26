@@ -527,12 +527,10 @@ where
             let _ = value;
             return error ChannelErr.Full;
         }
-        inline if is_default_allocator(alloc) {
-            st.buf.try_push_back(value)! {
-                _ => builtin.control.runtime_abort(),
-            }
-        } else {
-            st.buf.try_push_back(value)!;
+        st.buf.reserve(1usize)!;
+        -- No suspension between the reservation and publication.
+        if st.buf.push_back_within_capacity(value).is_some() {
+            builtin.control.runtime_abort();
         }
         let _ = st.recv_waiters.wake_one();
     }
@@ -587,12 +585,10 @@ where
             let _ = value;
             return error ChannelErr.Closed;
         }
-        inline if is_default_allocator(alloc) {
-            st.buf.try_push_back(value)! {
-                _ => builtin.control.runtime_abort(),
-            }
-        } else {
-            st.buf.try_push_back(value)!;
+        st.buf.reserve(1usize)!;
+        -- No suspension between the reservation and publication.
+        if st.buf.push_back_within_capacity(value).is_some() {
+            builtin.control.runtime_abort();
         }
         let _ = st.recv_waiters.wake_one();
     }
