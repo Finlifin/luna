@@ -1,0 +1,195 @@
+use ds_29.{Order, ShapeErr, Tree}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use meta;
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+-- Same ordered tree, with node numbers assigned in the two orders.
+-- Each parent list omits the root.
+pure comptime fn trace(parents: meta.List<Integer>, start: u64) -> u64 {
+    var code = start;
+    for i in 0..=parents.len() {
+        var size = 0u64;
+        for j in i..=parents.len() {
+            var v = j;
+            while v > i {
+                v = parents[v - 1];
+            }
+            if v == i {
+                size += 1u64;
+            }
+        }
+        code = code * 7u64 + size;
+    }
+    code
+}
+
+pub const EXPECTED: u64 = trace([0, 1, 1, 0, 4], trace([0, 0, 1, 1, 2], 0u64));
+
+struct Example {}
+
+impl Example {
+    fn measure(order: Order, degrees: Slice<usize>, first: u64) -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+        let tree = Tree<.A = A, .allocator = alloc>.try_build(order, degrees)! {
+            ShapeErr.EmptyTree => unreachable(),
+            ShapeErr.ExtraNode => unreachable(),
+            ShapeErr.MissingChild => unreachable(),
+        }
+        assert(tree.verify_invariants());
+        var code = first;
+        for i in 0usize..tree.len() {
+            code = code * 7u64 + tree.subtree_size(i).unwrap().as(u64);
+        }
+        code
+    }
+}
+
+impl AllocationCase for Example {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        let levels: Array<usize, 6> = [2, 2, 1, 0, 0, 0];
+        let preorder: Array<usize, 6> = [2, 2, 0, 0, 1, 0];
+        let first = deliver_alloc<allocator>(Example.measure<A, allocator>(.louds, levels.as_slice(), 0u64))!;
+        deliver_alloc<allocator>(Example.measure<A, allocator>(.dfuds, preorder.as_slice(), first))
+    }
+}
+
+struct Input {
+    order: Order,
+    degrees: Array<usize, 33>,
+    n: usize,
+    a: usize,
+    b: usize,
+    k: usize,
+}
+
+impl Draw for Input {
+    fn draw() -> #Random !TestErr Self {
+        let degrees = Array<usize, 33>.from_repeat(0usize);
+        let n = 1usize + Random()#.as(usize) % 33usize;
+        var introduced = 1usize;
+        for i in 0usize..n {
+            let min = if introduced == i + 1usize and introduced < n { 1usize } else { 0usize }
+            let limit = (n - introduced).min(5usize);
+            let d = min + Random()#.as(usize) % (limit + 1usize - min);
+            introduced += d;
+            degrees[i].* = d;
+        }
+        let a = Random()#.as(usize) % n;
+        let b = Random()#.as(usize) % n;
+        let k = Random()#.as(usize) % (degrees[a].* + 1usize);
+        let order: Order = if Random()# % 2u64 == 0u64 { .louds } else { .dfuds }
+        Self { order: order, degrees: degrees, n: n, a: a, b: b, k: k }
+    }
+}
+
+struct Reply {
+    parent: ?usize,
+    child: ?usize,
+    subtree: usize,
+    ancestor: usize,
+}
+
+derive Clone, Copy, Eq for Reply;
+
+struct Packed {
+    valid: bool,
+}
+
+impl NaiveOracle<Input, Reply> for Packed {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, x: *Input) -> Reply {
+        let all = x.degrees.as_slice();
+        let index = Tree.build(x.order.*, all.slice(0usize, x.n.*).unwrap()).unwrap();
+        self.valid.* = index.verify_invariants();
+        for i in 0usize..x.n.* {
+            self.valid.* = self.valid.* and index.degree(i) == x.degrees[i].*;
+        }
+        Reply {
+            parent: index.parent(x.a.*),
+            child: index.kth_child(x.a.*, x.k.*),
+            subtree: index.subtree_size(x.a.*).unwrap(),
+            ancestor: index.lca(x.a.*, x.b.*).unwrap(),
+        }
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct Plain {}
+
+-- Build explicit parent pointers with a queue or a stack of open child slots.
+impl NaiveOracle<Input, Reply> for Plain {
+    fn initial() -> Self = Self {}
+
+    fn apply(*self, x: *Input) -> Reply {
+        let parent = Array<usize, 33>.from_repeat(0usize);
+        let slots = Array<usize, 33>.from_repeat(0usize);
+        let size = Array<usize, 33>.from_repeat(1usize);
+        var top = 0usize;
+        var seen = 0usize;
+        var child: ?usize = null;
+        for i in 0usize..x.n.* {
+            if i > 0usize {
+                if x.order.* == .dfuds {
+                    top -= 1usize;
+                    parent[i].* = slots[top].*;
+                } else {
+                    parent[i].* = slots[i - 1usize].*;
+                }
+                if parent[i].* == x.a.* {
+                    if seen == x.k.* {
+                        child = i;
+                    }
+                    seen += 1usize;
+                }
+            }
+            for j in 0usize..x.degrees[i].* {
+                slots[top].* = i;
+                top += 1usize;
+            }
+        }
+        var i = x.n.*;
+        while i > 1usize {
+            i -= 1usize;
+            size[parent[i].*].* += size[i].*;
+        }
+        let marked = Array<bool, 33>.from_repeat(false);
+        var a = x.a.*;
+        while a > 0usize {
+            marked[a].* = true;
+            a = parent[a].*;
+        }
+        var b = x.b.*;
+        while b != 0usize and not marked[b].* {
+            b = parent[b].*;
+        }
+        var p: ?usize = null;
+        if x.a.* > 0usize {
+            p = parent[x.a.*].*;
+        }
+        Reply { parent: p, child: child, subtree: size[x.a.*].*, ancestor: b }
+    }
+
+    fn verify_invariants(*self) -> bool = true;
+}
+
+pub fn run() -> u64 {
+    let scratch = scratch_bytes(8192usize);
+    assert(check_allocators(Example, scratch.as_slice()).unwrap() > 0usize);
+    let witness = check_oracle(Packed, Plain, Input, Reply, .seed = 29u64).unwrap();
+    assert(witness matches null);
+    let result: u64 = Example.run();
+    assert(result == EXPECTED);
+    result
+}
+
+test tree_navigation_against_parent_pointers {
+    assert(run() == EXPECTED);
+}

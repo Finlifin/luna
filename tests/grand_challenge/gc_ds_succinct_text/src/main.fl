@@ -1,5 +1,6 @@
 use ds_23;
 pub use ds_28.{Eertree, Series}
+use ds_29;
 use gc_harness.{Digest256, TraceDigest, expected_digest, report}
 
 pub fn main() -> i32 {
@@ -11,5 +12,9 @@ pub fn main() -> i32 {
     let suffixes = TraceDigest.new();
     suffixes.record(ds_28.run());
     report("DS-28", SUFFIXES, suffixes.finish());
+    const TREES: Digest256 = expected_digest([ds_29.EXPECTED]);
+    let sizes = TraceDigest.new();
+    sizes.record(ds_29.run());
+    report("DS-29", TREES, sizes.finish());
     0i32
 }

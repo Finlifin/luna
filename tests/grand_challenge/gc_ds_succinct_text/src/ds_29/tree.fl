@@ -1,0 +1,176 @@
+use ds_29.Rrr;
+use std.mem.deliver_domain_alloc;
+use std.prelude.*;
+
+pub enum Order {
+    louds,
+    dfuds,
+}
+
+derive Clone, Copy, Eq for Order;
+
+pub enum ShapeErr {
+    EmptyTree,
+    ExtraNode,
+    MissingChild,
+}
+
+derive Clone, Copy, Eq, Debug for ShapeErr;
+
+pub struct Tree
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    order: Order,
+    bits: Rrr<.A = A, .allocator = allocator>,
+}
+
+impl Tree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    -- Input degrees use level order for LOUDS and preorder for DFUDS.
+    -- The extra leading one balances the depth-first representation.
+    pub fn try_build(order: Order, degrees: Slice<usize>) -> ![ShapeErr, AllocErr] Self {
+        let n = degrees.len();
+        return error ShapeErr.EmptyTree while n == 0usize;
+        let capacity = n.checked_mul(2usize).ok_or(AllocErr.InvalidLayout)!;
+        let bits = Vec<u8, .A = A, .allocator = alloc>.try_with_capacity(capacity)!;
+        if order == .dfuds {
+            bits.try_push(1u8)!;
+        }
+        var waiting = 1usize;
+        for i in 0usize..n {
+            return error ShapeErr.ExtraNode while waiting == 0usize;
+            let d = degrees[i].*;
+            return error ShapeErr.MissingChild while d > n - i - waiting;
+            waiting = waiting - 1usize + d;
+            for j in 0usize..d {
+                bits.try_push(1u8)!;
+            }
+            bits.try_push(0u8)!;
+        }
+        return error ShapeErr.MissingChild while waiting != 0usize;
+        Self { order: order, bits: Rrr<.A = A, .allocator = alloc>.try_build(bits.as_slice())! }
+    }
+
+    pub fn build(order: Order, degrees: Slice<usize>) -> !DecideAllocErr(alloc) !ShapeErr Self {
+        deliver_domain_alloc<alloc>(ShapeErr, Self.try_build(order, degrees))
+    }
+
+    pub fn len(*self) -> usize = (self.bits.len() + 1usize) / 2usize;
+
+    fn boundary(*self, i: usize) -> usize {
+        return self.bits.select(false, i - 1usize).unwrap() + 1usize while i != 0usize;
+        if self.order.* == .louds { 0usize } else { 1usize }
+    }
+
+    pub fn degree(*self, i: usize) -> ?usize {
+        return null while i >= self.len();
+        self.boundary(i + 1usize) - self.boundary(i) - 1usize
+    }
+
+    pub fn parent(*self, node: usize) -> ?usize {
+        return null while node == 0usize or node >= self.len();
+        if self.order.* == .louds {
+            return self.bits.select(true, node - 1usize).unwrap() - (node - 1usize);
+        }
+
+        -- Account for all complete sibling subtrees to our left.
+        var required = 1usize;
+        var i = node;
+        while i > 0usize {
+            i -= 1usize;
+            let children = self.degree(i).unwrap();
+            return i while children >= required;
+            required = required - children + 1usize;
+        }
+        null
+    }
+
+    -- Map the boundary before node i to the first outgoing edge.
+    fn below(*self, i: usize) -> usize = 1usize + self.boundary(i) - i;
+
+    pub fn subtree_size(*self, node: usize) -> ?usize {
+        return null while node >= self.len();
+        if self.order.* == .louds {
+            var begin = node;
+            var end = node + 1usize;
+            var total = 0usize;
+            while begin < end {
+                total += end - begin;
+                begin = self.below(begin);
+                end = self.below(end);
+            }
+            return total;
+        }
+        var pending = 1usize;
+        var i = node;
+        while pending != 0usize {
+            pending = pending - 1usize + self.degree(i).unwrap();
+            i += 1usize;
+        }
+        i - node
+    }
+
+    pub fn kth_child(*self, node: usize, k: usize) -> ?usize {
+        let degree? = self.degree(node) else { return null; }
+        return null while k >= degree;
+        return self.below(node) + k while self.order.* == .louds;
+        var first = node + 1usize;
+        for i in 0usize..k {
+            first += self.subtree_size(first).unwrap();
+        }
+        first
+    }
+
+    pub fn lca(*self, first: usize, second: usize) -> ?usize {
+        return null while first >= self.len() or second >= self.len();
+        var a = first;
+        var b = second;
+
+        -- Both numbering orders put each parent before its children.
+        while a != b {
+            if a > b {
+                a = self.parent(a).unwrap();
+            } else {
+                b = self.parent(b).unwrap();
+            }
+        }
+        a
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        return false while not self.bits.verify_invariants() or self.subtree_size(0usize) != self.len();
+        var edges = 0usize;
+        for i in 0usize..self.len() {
+            for k in 0usize..self.degree(i).unwrap() {
+                let child? = self.kth_child(i, k) else { return false; }
+                return false while child <= i or self.parent(child) != i;
+                edges += 1usize;
+            }
+        }
+        edges + 1usize == self.len()
+    }
+}
+
+test tree_orders {
+    let levels: Array<usize, 6> = [2, 2, 1, 0, 0, 0];
+    let preorder: Array<usize, 6> = [2, 2, 0, 0, 1, 0];
+    let a = Tree.build(.louds, levels.as_slice()).unwrap();
+    let b = Tree.build(.dfuds, preorder.as_slice()).unwrap();
+    assert(a.verify_invariants() and b.verify_invariants());
+    assert(a.lca(3usize, 4usize) == 1usize and b.lca(2usize, 3usize) == 1usize);
+    assert(a.kth_child(0usize, 1usize) == 2usize and b.kth_child(0usize, 1usize) == 4usize);
+    assert(a.subtree_size(1usize) == 3usize and b.subtree_size(1usize) == 3usize);
+    assert(a.parent(0usize) matches null);
+    assert(b.kth_child(0usize, 2usize) matches null);
+    assert(a.lca(0usize, 6usize) matches null);
+}
+
+test reject_degree_sequences {
+    let too_many: Array<usize, 2> = [0, 0];
+    let missing: Array<usize, 2> = [2, 0];
+    assert(Tree.build(.louds, Slice<usize>.empty()) matches error ShapeErr.EmptyTree);
+    assert(Tree.build(.dfuds, too_many.as_slice()) matches error ShapeErr.ExtraNode);
+    assert(Tree.build(.louds, missing.as_slice()) matches error ShapeErr.MissingChild);
+}

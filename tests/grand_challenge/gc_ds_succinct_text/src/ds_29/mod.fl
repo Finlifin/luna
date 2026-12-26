@@ -1,0 +1,245 @@
+pub use suite.{EXPECTED, run}
+pub use tree.{Order, ShapeErr, Tree}
+use std.prelude.*;
+use tables.{decode, offset, width}
+
+test all_classes {
+    for x in 0usize..32768usize {
+        let word = x.as(u16);
+        let c = word.count_ones().as(usize);
+        assert(decode(c, offset(word)) == word);
+    }
+}
+
+struct Checkpoint {
+    offset: usize,
+    ones: usize,
+}
+
+derive Clone, Copy for Checkpoint;
+
+-- Keep a sample per 32 matches of either polarity. Store explicit
+-- positions only for groups spanning more than 1024 source bits.
+struct Samples
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    starts: Vec<usize, .A = A, .allocator = allocator>,
+    sparse: Vec<usize, .A = A, .allocator = allocator>,
+}
+
+impl Samples<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn build(bits: Slice<u8>, one: bool) -> !AllocErr Self {
+        let index = Self { starts: Vec<usize, .A = A, .allocator = alloc>.new(), sparse: Vec<usize, .A = A, .allocator = alloc>.new() }
+        let batch = Array<usize, 32>.from_repeat(0usize);
+        var count = 0usize;
+        for i in 0usize..bits.len() {
+            if bits[i].* != 0u8 == one {
+                batch[count].* = i;
+                count += 1usize;
+            }
+            continue while count == 0usize or (count < 32usize and i + 1usize < bits.len());
+            if batch[count - 1usize].* - batch[0usize].* >= 1024usize {
+                index.starts.try_push(bits.len().checked_add(index.sparse.len()).ok_or(AllocErr.InvalidLayout)!)!;
+                for k in 0usize..count {
+                    index.sparse.try_push(batch[k].*)!;
+                }
+            } else {
+                index.starts.try_push(batch[0usize].*)!;
+            }
+            count = 0usize;
+        }
+        index
+    }
+}
+
+pub struct Rrr
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    stream: Vec<BitVec<64>, .A = A, .allocator = allocator>,
+    pages: Vec<Checkpoint, .A = A, .allocator = allocator>,
+    zeros: Samples<.A = A, .allocator = allocator>,
+    ones: Samples<.A = A, .allocator = allocator>,
+    size: usize,
+    used: usize,
+    count: usize,
+}
+
+impl Rrr<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn write(*self, value: usize, size: usize) -> !AllocErr void {
+        var left = size;
+        var raw = value.as(u64)'bitvec;
+        while left > 0usize {
+            let i = self.used.* / 64usize;
+            let low = self.used.* % 64usize;
+            if low == 0usize {
+                self.stream.try_push(BitVec<64>.zero())!;
+            }
+            let take = left.min(64usize - low);
+            let word = self.stream[i];
+            word.* = word.* or (raw << low.as(u32));
+            self.used.* += take;
+            raw = raw >> take.as(u32);
+            left -= take;
+        }
+    }
+
+    fn read(*self, start: usize, size: usize) -> usize {
+        return 0usize while size == 0usize;
+        let i = start / 64usize;
+        let low = start % 64usize;
+        var value = self.stream[i].* >> low.as(u32);
+        if low + size > 64usize {
+            value = value or (self.stream[i + 1usize].* << (64usize - low).as(u32));
+        }
+        (value and BitVec<64>.low_mask(size)).to_uint().as(usize)
+    }
+
+    pub fn try_build(bits: Slice<u8>) -> !AllocErr Self {
+        let n = bits.len();
+        return error AllocErr.InvalidLayout while n > usize.MAX / 2usize;
+        let result = Self {
+            stream: Vec<BitVec<64>, .A = A, .allocator = alloc>.new(),
+            pages: Vec<Checkpoint, .A = A, .allocator = alloc>.new(),
+            zeros: Samples<.A = A, .allocator = alloc>.build(bits, false)!,
+            ones: Samples<.A = A, .allocator = alloc>.build(bits, true)!,
+            size: n,
+            used: 0usize,
+            count: 0usize,
+        }
+        result.pack(bits)!;
+        result
+    }
+
+    pub fn build(bits: Slice<u8>) -> !DecideAllocErr(alloc) Self = deliver_alloc<alloc>(Self.try_build(bits));
+
+    fn pack(*self, bits: Slice<u8>) -> !AllocErr void {
+        for i in 0usize..((bits.len() + 14usize) / 15usize) {
+            if i % 16usize == 0usize {
+                self.pages.try_push(Checkpoint { offset: self.used.*, ones: self.count.* })!;
+            }
+            var word: BitVec<16> = 0;
+            for j in 0usize..15usize.min(bits.len() - i * 15usize) {
+                word[j] = BitVec<1>.from_bool(bits[i * 15usize + j].* != 0u8);
+            }
+            let c = word.count_ones().as(usize);
+            self.write(c, 4usize)!;
+            self.write(offset(word.to_uint()), width(c))!;
+            self.count.* += c;
+        }
+    }
+
+    pub fn len(*self) -> usize = self.size.*;
+    pub fn payload_bits(*self) -> usize = self.used.*;
+
+    fn locate(*self, block: usize) -> Checkpoint {
+        var page = self.pages[block / 16usize].*;
+        for j in 0usize..(block % 16usize) {
+            let c = self.read(page.offset, 4usize);
+            page.ones += c;
+            page.offset += 4usize + width(c);
+        }
+        page
+    }
+
+    fn word(*self, at: usize) -> BitVec<16> {
+        let c = self.read(at, 4usize);
+        decode(c, self.read(at + 4usize, width(c)))'bitvec
+    }
+
+    pub fn access(*self, i: usize) -> ?bool {
+        return null while i >= self.len();
+        let bits = self.word(self.locate(i / 15usize).offset);
+        bits[i % 15usize] == 1
+    }
+
+    pub fn rank(*self, end: usize) -> ?usize {
+        return null while end > self.len();
+        return self.count.* while end == self.len();
+        let page = self.locate(end / 15usize);
+        let mask = BitVec<16>.low_mask(end % 15usize);
+        page.ones + (self.word(page.offset) and mask).count_ones().as(usize)
+    }
+
+    pub fn select(*self, one: bool, k: usize) -> ?usize {
+        let limit = if one { self.count.* } else { self.len() - self.count.* }
+        return null while k >= limit;
+        let samples = if one { self.ones } else { self.zeros }
+        let start = samples.starts[k / 32usize].*;
+        var remaining = k % 32usize;
+        return samples.sparse[start - self.len() + remaining].* while start >= self.len();
+        var block = start / 15usize;
+        var cursor = self.locate(block).offset;
+        var mask = not BitVec<16>.low_mask(start % 15usize);
+        while block * 15usize < self.len() {
+            let word = self.word(cursor);
+            let valid = BitVec<16>.low_mask(15usize.min(self.len() - block * 15usize));
+            var matching = (if one { word } else { not word }) and valid and mask;
+            let hits = matching.count_ones().as(usize);
+            if remaining < hits {
+                for i in 0usize..remaining {
+                    matching = matching and (matching.to_uint() - 1u16)'bitvec;
+                }
+                return block * 15usize + matching.trailing_zeros().as(usize);
+            }
+            remaining -= hits;
+            mask = BitVec<16>.low_mask(15usize);
+            cursor += 4usize + width(self.read(cursor, 4usize));
+            block += 1usize;
+        }
+        unreachable()
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        var ones = 0usize;
+        for i in 0usize..self.len() {
+            let bit = self.access(i).unwrap();
+            let index = if bit { ones } else { i - ones }
+            return false while self.rank(i).unwrap() != ones or self.select(bit, index) != i;
+            if bit {
+                ones += 1usize;
+            }
+        }
+        ones == self.count.* and self.stream.len() == (self.payload_bits() + 63usize) / 64usize
+    }
+}
+
+test pages_and_tail {
+    let values = Vec<u8>.with_capacity(2049usize);
+    for i in 0usize..2049usize {
+        values.push(if i % 73usize == 0usize { 1u8 } else { 0u8 });
+    }
+    let r = Rrr.build(values.as_slice());
+    assert(r.verify_invariants() and r.payload_bits() < values.len());
+    for i in 0usize..values.len() {
+        assert(r.access(i).unwrap() == (i % 73usize == 0usize));
+        assert(r.rank(i).unwrap() == (i + 72usize) / 73usize);
+    }
+}
+
+test dense_offsets_straddle_words {
+    let empty = Rrr.build(Slice<u8>.empty());
+    assert(empty.verify_invariants() and empty.rank(0usize) == 0usize);
+    assert(empty.select(false, 0usize) matches null);
+    let input = Array<u8, 493>.from_fn(|i| ((i * 23usize + i / 7usize) % 11usize < 5usize).select(1u8, 0u8));
+    let r = Rrr.build(input.as_slice());
+    var count = 0usize;
+    for i in 0usize..input.len() {
+        let bit = input[i].* != 0u8;
+        assert(r.access(i).unwrap() == bit);
+        assert(r.rank(i) == count);
+        assert(r.select(bit, if bit { count } else { i - count }) == i);
+        if bit {
+            count += 1usize;
+        }
+    }
+    assert(r.access(input.len()) matches null);
+    assert(r.rank(input.len() + 1usize) matches null);
+    assert(r.select(true, count) matches null);
+    assert(r.select(false, input.len() - count) matches null);
+}
