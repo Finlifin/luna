@@ -139,3 +139,8 @@ impl Decode for Vec<u8> {
         out
     }
 }
+
+fn first(comptime T: Type, cursor: sqlite.Cursor) -> !SqlErr ?T {
+    return null while not cursor.advance()!;
+    read(T, cursor.ref)!
+}

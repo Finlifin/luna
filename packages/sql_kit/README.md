@@ -89,8 +89,8 @@ let removed = db.people.filter { id: ada.id }.delete()!;
 
 Use public row fields across package boundaries. The schema produces a
 typed group of table handles, borrowing the session. Use
-`conn.table(Person, "people")` for a single handle. For a transaction, declare
-the same schema with `Schema<.E = sqlite.Tx>`. No DDL runs implicitly.
+`conn.table(Person, "people")` for a single handle. Reuse the same schema with
+`tx.tables(App)` inside a transaction. No DDL runs implicitly.
 
 Properties are combined with AND. Supply a plain value for equality or use
 `lt`, `le`, `gt`, `ge`, `ne`, `between`, `like`, `one_of`, `is_null` or
@@ -181,3 +181,13 @@ single-column primary and unique keys, foreign keys and multi-column
 indexes are supported. `create` runs the table statement then its indexes.
 Use a transaction for atomic creation. The driver enables foreign keys on
 open. Use `authors.source()` to reference a definition in a projection.
+
+Use `table.by_key(value)` for an update or delete against a declared
+single-column primary key, including keys with names other than id.
+A plain row struct has no primary-key metadata. Use `filter` or `by_id`
+with those tables.
+
+Table handles support `first` and `rows` with the same filters and clauses
+as `all`. Reusable Query and Select types also provide `first`, `rows` and
+`views`. A schema now describes both connection and transaction handles.
+Drop the old executor clause when migrating transaction declarations.

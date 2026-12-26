@@ -6,7 +6,7 @@ use sqlite;
 use std.mem.{Allocator, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
 
-pub struct Table where E, T, name: str {
+pub struct Table where E, T, name: str, .primary: meta.List<Symbol> = [] {
     source: *Session<E>,
 }
 
@@ -299,7 +299,7 @@ impl Filters<T> where T {
     }
 }
 
-impl Table<E, T, name> where E :- Prepare, T, name: str {
+impl Table<E, T, name, .primary = pk> where E :- Prepare, T, name: str, pk: meta.List<Symbol> {
     fn select_rows(*self, filters: *Filters<T>, opts: *Options) -> &self !SqlErr sqlite.Cursor {
         if filters.failure.* is e? do {
             return error e;
@@ -323,6 +323,14 @@ impl Table<E, T, name> where E :- Prepare, T, name: str {
         var result = Vec<T, .A = A, .allocator = allocator>.new();
         session.collect_into(self.select_rows(filters.ref, clauses.ref)!, result.ref)!;
         result
+    }
+
+    pub fn first(*self, ...clauses: Options, ...filters: Filters<T>) -> !SqlErr ?T {
+        decoding.first(T, self.select_rows(filters.ref, clauses.ref)!)
+    }
+
+    pub fn rows(*self, ...clauses: Options, ...filters: Filters<T>) -> &self !SqlErr stream.Rows<T> {
+        stream.Rows<T> { cursor: self.select_rows(filters.ref, clauses.ref)! }
     }
 
     pub fn one(*self, ...props: P) -> ![CardinalityErr, SqlErr] T where P {
@@ -394,12 +402,21 @@ fn assignments(comptime T: Type, w: *Writer, values: *P, comptime insert: bool) 
     }
 }
 
+comptime fn key_column(pk: meta.List<Symbol>, row: Type, value: Type) -> str {
+    if pk.len() != 1 { meta.compilation.err("by_key requires a declared primary key") }
+    let key = pk[0];
+    if not check_value(meta.structs.FieldType(row, key), value) {
+        meta.compilation.err("SQL column and value types disagree")
+    }
+    column(row, key)
+}
+
 pub struct Selection where E, T, name: str {
     source: *Session<E>,
     filters: Filters<T>,
 }
 
-impl Table<E, T, name> where E :- Prepare, T, name: str {
+impl Table<E, T, name, .primary = pk> where E :- Prepare, T, name: str, pk: meta.List<Symbol> {
     pub fn insert(*self, ...values: P) -> ![SqlErr, CardinalityErr] T where P {
         const table_name = quoted(name);
         var w = Writer.new();
@@ -415,6 +432,19 @@ impl Table<E, T, name> where E :- Prepare, T, name: str {
     pub fn filter(*self, ...props: P) -> &self Selection<E, T, name> where P {
         let filters = Filters<T>.make(props);
         Selection<E, T, name> { source: self.source.*, filters: filters }
+    }
+
+    pub fn by_key(*self, value: K) -> &(self, value) Selection<E, T, name> where K :- ToSql<.sqlite> {
+        const col = key_column(pk, T, K);
+        var w = Writer.new();
+        w.write(" WHERE ");
+        w.write(col);
+        w.write(" = ");
+        let failure: ?SqlErr = w.ref.param(value.ref) match {
+            _! => null,
+            error e => e,
+        }
+        Selection<E, T, name> { source: self.source.*, filters: Filters<T> { w: w, failure: failure } }
     }
 
     pub fn by_id(*self, id: K) -> &(self, id) Selection<E, T, name> where K :- ToSql<.sqlite> {

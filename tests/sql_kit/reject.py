@@ -9,6 +9,7 @@ package = root / "tests/sql_kit"
 src = package / "src/lib.fl"
 luna = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else root / "target/release/luna"
 cases = [
+    ('db.users.by_key(1).delete()', 'by_key requires a declared primary key'),
     ('sql.table { "items", id: sql.primary_key(?i64) }', "primary key cannot be nullable"),
     ('sql.table { "items", id: i64, sql.index { .missing } }', "unknown index column"),
     ('sql.Select { sql.from(users), sql.select { bio: profiles.col(.bio) } }', 'unknown projection source'),
