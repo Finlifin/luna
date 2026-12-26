@@ -1,4 +1,5 @@
 use ds_11;
+use ds_12;
 use gc_harness.{Digest256, TraceDigest, expected_digest, report}
 
 pub fn main() -> i32 {
@@ -6,5 +7,9 @@ pub fn main() -> i32 {
     let trace = TraceDigest.new();
     trace.record(ds_11.run());
     report("DS-11", EXPECTED, trace.finish());
+    const FUSION: Digest256 = expected_digest([ds_12.EXPECTED]);
+    let ranks = TraceDigest.new();
+    ranks.record(ds_12.run());
+    report("DS-12", FUSION, ranks.finish());
     0i32
 }

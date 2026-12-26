@@ -1,0 +1,74 @@
+use meta;
+use std.prelude.*;
+
+{-
+    Translate three selected source bits to {0, p, q}. A multiplier
+    with set bits {63, b, c} produces nine partial products. Two
+    overlap iff the shift difference is in {0, ±p, ±q, ±(q-p)}.
+    Choosing the middle and top destinations greedily excludes at
+    most 7 and 14 positions respectively, so the result fits 24 bits.
+-}
+pure comptime fn disjoint(a: Integer, b: Integer, p: Integer, q: Integer) -> bool {
+    let d = if a > b { a - b } else { b - a }
+    d != 0 and d != p and d != q and d != q - p
+}
+
+pure comptime fn bit(i: Integer) -> u128 = meta.math.wrapping_shl<u128>(1u128, i.as(u32));
+
+pure comptime fn solve(p: Integer, q: Integer) -> u128 {
+    var mid = 1;
+    while not disjoint(63, 63 - p + mid, p, q) {
+        mid += 1;
+    }
+    let b = 63 - p + mid;
+    var top = mid + 1;
+    while not disjoint(63, 63 - q + top, p, q) or not disjoint(b, 63 - q + top, p, q) {
+        top += 1;
+    }
+    if top > 23 {
+        meta.compilation.err("fusion sketch overflow");
+    }
+    let m = meta.math.bit_or<u128>(bit(63), meta.math.bit_or<u128>(bit(b), bit(63 - q + top)));
+    let mask = meta.math.bit_or<u128>(1u128, meta.math.bit_or<u128>(bit(mid), bit(top)));
+
+    -- Exhaust all eight assignments in increasing source order.
+    var prev = 0u128;
+    for i in 1u128..8u128 {
+        let lo = i'bitvec[0].as(u128);
+        let middle = meta.math.wrapping_shl<u128>(i'bitvec[1].as(u128), p.as(u32));
+        let high = meta.math.wrapping_shl<u128>(i'bitvec[2].as(u128), q.as(u32));
+        let x = meta.math.bit_or<u128>(lo, meta.math.bit_or<u128>(middle, high));
+        let value = meta.math.bit_and<u128>((x *% m)'bitvec[63..94].as(u128), mask);
+        if value <= prev {
+            meta.compilation.err("fusion sketch violates order");
+        }
+        prev = value;
+    }
+    (mask'bitvec[0..32] ++ m'bitvec[0..96]).as(u128)
+}
+
+pure comptime fn multipliers() -> Array<u128, 1953> {
+    var rows: meta.List<u128> = [];
+    for q in 2..64 {
+        for p in 1..q {
+            rows.push(solve(p, q));
+        }
+    }
+    Array<u128, 1953>.from_comptime_list(rows)
+}
+
+static COEFFICIENTS: Array<u128, 1953> = multipliers();
+
+fn coefficient(p: usize, q: usize) -> u128
+where
+    requires p > 0usize and p < q and q < 64usize,
+{
+    COEFFICIENTS[(q - 2usize) * (q - 1usize) / 2usize + p - 1usize].*
+}
+
+test extreme_gaps {
+    const FIRST: u128 = solve(1, 2);
+    const LAST: u128 = solve(62, 63);
+    assert(coefficient(1usize, 2usize) == FIRST);
+    assert(coefficient(62usize, 63usize) == LAST);
+}
