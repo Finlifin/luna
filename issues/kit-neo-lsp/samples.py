@@ -38,9 +38,10 @@ class Span:
         self.counts[symbol] += 1
         self.threads.add(tid)
 
-    def show(self, prefix=""):
+    def show(self, prefix="", *, occurrences=None):
         total = sum(self.counts.values())
-        print(f"{prefix}{self.name} {self.stop-self.start:.3f}s {total} samples, "
+        detail = "" if occurrences is None else f" x{occurrences}, total"
+        print(f"{prefix}{self.name}{detail} {self.stop-self.start:.3f}s {total} samples, "
               f"{len(self.threads)} threads")
         for symbol, n in self.counts.most_common(12):
             print(f"{prefix}  {n/total:6.2%}  {symbol}")
@@ -88,7 +89,26 @@ def bucket(starts, intervals, timestamp):
     return None
 
 
-def report(trace, samples, *, stages=False):
+def grouped(spans):
+    # Merge after attribution. The wall time is the sum of completed
+    # intervals, without time between requests or across other methods.
+    groups = {}
+    for span in spans:
+        groups.setdefault(span.name, []).append(span)
+    for name, items in groups.items():
+        combined = Span(name, 0.0, sum(s.stop - s.start for s in items))
+        for item in items:
+            combined.counts.update(item.counts)
+            combined.threads.update(item.threads)
+            combined.stages.extend(item.stages)
+        yield combined, len(items)
+
+
+def separate(spans):
+    return ((item, None) for item in spans)
+
+
+def report(trace, samples, *, stages=False, aggregate=False):
     requests = intervals(trace.read_text().splitlines())
     phases = [phase for request in requests for phase in request.stages]
     if stages and not phases:
@@ -114,14 +134,15 @@ def report(trace, samples, *, stages=False):
                 phases[phase].record(tid, symbol)
     if not any(request.counts for request in requests):
         raise ValueError("no matching samples, check the clock and the trace")
-    for request in requests:
+    entries = grouped if aggregate else separate
+    for request, occurrences in entries(requests):
         if not request.counts:
             continue
-        request.show()
+        request.show(occurrences=occurrences)
         if stages and request.stages:
             remaining = sum(request.counts.values())
-            for phase in request.stages:
-                phase.show("  ")
+            for phase, n in entries(request.stages):
+                phase.show("  ", occurrences=n)
                 remaining -= sum(phase.counts.values())
             print(f"  outside recorded stages: {remaining} samples")
 
@@ -132,8 +153,10 @@ if __name__ == "__main__":
     parser.add_argument("samples", type=Path)
     parser.add_argument("--stages", action="store_true",
                         help="also report monotonic analysis intervals from LUNA_TIMINGS=1")
+    parser.add_argument("--aggregate", action="store_true",
+                        help="sum times and samples by method and optionally by stage within each method")
     args = parser.parse_args()
     try:
-        report(args.trace, args.samples, stages=args.stages)
+        report(args.trace, args.samples, stages=args.stages, aggregate=args.aggregate)
     except ValueError as error:
         parser.error(str(error))
