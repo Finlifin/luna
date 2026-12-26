@@ -1,0 +1,11 @@
+pub use ds_06.{Cut, CutTree, Partition, crossing}
+pub use gc_alg_graph_flow.Arc;
+use gc_harness.{Digest256, TraceDigest, expected_digest, report}
+
+pub fn main() -> i32 {
+    const CUTS: Digest256 = expected_digest([ds_06.EXPECTED]);
+    let cuts = TraceDigest.new();
+    cuts.record(ds_06.run());
+    report("DS-06", CUTS, cuts.finish());
+    0i32
+}
