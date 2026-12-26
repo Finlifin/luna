@@ -326,7 +326,7 @@ def main():
     try:
         tests["gc_harness"] = check_tests(stage0, "gc_harness", cache)
     except (OSError, ValueError) as exc:
-        failures.append(str(exc))
+        failures.append(f"gc_harness: {exc}")
     # Test and rejection commands share one Stage-0 cache. Only build
     # lanes with private output directories can run concurrently.
     package_goldens = {}
@@ -349,7 +349,7 @@ def main():
         try:
             tests[package] = check_tests(stage0, package, cache)
         except (OSError, ValueError) as exc:
-            failures.append(str(exc))
+            failures.append(f"{package}: {exc}")
         # Focused checks still run the package entry point and must validate
         # every implemented sibling even when its AST is out of scope.
         outputs = [c.key for c in cases.values()

@@ -20,7 +20,10 @@ cases = [
     ('conn.one { i64, "SELECT 1", idx: 42 }', 'unused SQL parameter: idx'),
     ('conn.one { i64, "SELECT ?1", id: 42 }', 'use :name'),
 ]
-with tempfile.TemporaryDirectory(dir=root / "target") as folder:
+target_dir = root / "target"
+target_dir.mkdir(parents=True, exist_ok=True)
+safe = root / "development/luna_safe.py"
+with tempfile.TemporaryDirectory(dir=target_dir) as folder:
     overlay = Path(folder) / 'consumer.fl'
     for expr, message in cases:
         if expr.startswith(("sql.Select", "sql.table")):
@@ -35,8 +38,10 @@ test {{
 '''
         overlay.write_text(src.read_text() + addition)
         run = subprocess.run(
-            [luna, 'test', package, '--sysroot', root / 'library',
-             '--overlay', f'{src}={overlay}'], cwd=root, timeout=60,
+            [sys.executable, '-B', str(safe), '--quiet-summary', '--max-jobs', '1',
+             '--timeout', '60', '--luna-bin', str(luna), '--',
+             'test', str(package), '--sysroot', str(root / 'library'),
+             '--overlay', f'{src}={overlay}'], cwd=root, timeout=90,
             stderr=subprocess.STDOUT, stdout=subprocess.PIPE, text=True,
         )
         if run.returncode != 1 or message not in run.stdout:

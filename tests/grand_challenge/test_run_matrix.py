@@ -292,6 +292,31 @@ class MatrixTests(unittest.TestCase):
                 self.assertEqual(matrix.main(), 1)
             self.assertIn("DS-01", json.loads((out / "matrix.json").read_text())["failures"][0])
 
+    def test_package_test_failure_records_package_name(self):
+        cases = matrix.catalog()
+        subset = {"DS-11": cases["DS-11"]}
+        package = subset["DS-11"].package
+        report = dict(package=package, backend="stage0", isa="x86_64",
+                      execution="linux-native", elf={"text_bytes": 1})
+
+        def fail_package(_stage0, pkg, _cache):
+            if pkg == package:
+                raise ValueError("stage0 test exit 137\n[luna-safe] KILLED")
+            return "ok"
+
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "run"
+            argv = ["driver", "--stage0", matrix.sys.executable, "--scope", "stage0", "--out", str(out)]
+            with (patch.object(matrix.sys, "argv", argv), patch.object(matrix, "catalog", return_value=subset),
+                  patch.object(matrix, "check_tests", side_effect=fail_package),
+                  patch.object(matrix, "check_features", return_value=[]),
+                  patch.object(matrix, "native_run", return_value=report),
+                  contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO())):
+                self.assertEqual(matrix.main(), 1)
+            failures = json.loads((out / "matrix.json").read_text())["failures"]
+            self.assertEqual(len(failures), 1)
+            self.assertTrue(failures[0].startswith(f"{package}: "))
+
     def test_backend_flags_qemu_and_stage1_identity(self):
         with tempfile.TemporaryDirectory() as tmp, patch.object(matrix.platform, "machine", return_value="x86_64"), \
                 patch.object(matrix, "inspect_elf", return_value={}), \

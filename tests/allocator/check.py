@@ -1,4 +1,5 @@
 """Run the allocator integration cases with stage 0 and the checkout sysroot."""
+import argparse
 import os
 from pathlib import Path
 import select
@@ -64,6 +65,19 @@ def check_pressure(binary):
 
 
 def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument(
+        "--luna-bin", "--binary", dest="luna_bin", type=Path,
+        default=ROOT / "target/release/luna",
+        help="Path to the Stage-0 luna binary (default: target/release/luna)",
+    )
+    parser.add_argument(
+        "--max-jobs", type=int, default=2,
+        help="Maximum parallel jobs passed to luna_safe.py and luna build (default: 2)",
+    )
+    args = parser.parse_args()
+    luna_bin = args.luna_bin.resolve()
+    jobs = str(max(1, args.max_jobs))
     os.chdir(ROOT)
     with tempfile.TemporaryDirectory(prefix="luna-slab-") as work:
         cases = ["medium"]
@@ -72,10 +86,12 @@ def main():
         for case in cases:
             binary = Path(work) / case
             subprocess.run([
-                sys.executable, "-B", "development/reproduce.py", "--timeout", "150",
-                "--binary", "target/release/luna", "--", "build", f"tests/allocator/{case}.fl",
+                sys.executable, "-B", "development/luna_safe.py",
+                "--max-jobs", jobs, "--timeout", "150",
+                "--luna-bin", str(luna_bin), "--",
+                "build", f"tests/allocator/{case}.fl",
                 "--sysroot", "library", "--opt-level", "3", "--target-cpu", "native",
-                "--cache-dir", str(Path(work) / "cache"), "-o", binary,
+                "--cache-dir", str(Path(work) / "cache"), "-j", jobs, "-o", str(binary),
             ], check=True)
             if case == "reuse":
                 check_residency(binary)
