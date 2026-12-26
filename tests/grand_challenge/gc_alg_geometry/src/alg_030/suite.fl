@@ -1,0 +1,171 @@
+use alg_024.Triangle;
+use alg_030.{MeshErr, Position, Simplifier, VertexId}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+fn octahedron(x: f64, y: f64, z: f64) -> Array<Position, 6> =
+    [
+        Position.new(x, 0.0f64, 0.0f64),
+        Position.new(0.0f64, y, 0.0f64),
+        Position.new(-x, 0.0f64, 0.0f64),
+        Position.new(0.0f64, -y, 0.0f64),
+        Position.new(0.0f64, 0.0f64, z),
+        Position.new(0.0f64, 0.0f64, -z),
+    ];
+
+fn faces() -> Array<Triangle, 8> {
+    Array<Triangle, 8>
+        .from_fn(
+            |i| {
+                let j = i % 4usize;
+                let k = (i + 1usize) % 4usize;
+                if i < 4usize { Triangle { a: j, b: k, c: 4usize } } else { Triangle { a: k, b: j, c: 5usize } }
+            },
+        )
+}
+
+pure comptime fn reference() -> u64 {
+    let steps = (8u64 - 4u64) / 2u64;
+    let vertices = 6u64 - steps;
+    let edges = 12u64 - 3u64 * steps;
+    1000000u64 * steps + 10000u64 * vertices + 100u64 * edges + (2u64 + edges - vertices)
+}
+
+pub const EXPECTED: u64 = reference();
+
+fn exercise() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let points = octahedron(1.0f64, 1.0f64, 1.0f64);
+    let triangles = faces();
+    let mesh =
+        Simplifier<.A = A, .allocator = alloc>.try_build(points.as_slice(), triangles.as_slice())! {
+            MeshErr.BadFace or MeshErr.BadVertex or MeshErr.NonManifold or MeshErr.IndexSpace => unreachable(),
+        }!;
+    assert(Type.size_of(VertexId<Simplifier<.A = A, .allocator = alloc>, mesh.ref>) == 4usize);
+    assert(mesh.verify_invariants() and mesh.simplify(7usize).steps == 0usize);
+    let reduction = mesh.simplify(0usize);
+    assert(reduction.cost > 0.0f64 and reduction.remaining == 4usize);
+    assert(mesh.verify_invariants());
+    var live = 0usize;
+    for i in 0usize..6usize {
+        let h = mesh.handle<mesh.ref>(i).unwrap();
+        if mesh.position<mesh.ref>(h) != null {
+            live += 1usize;
+        }
+    }
+    let graph =
+        mesh.try_embedding()! {
+            MeshErr.BadFace or MeshErr.BadVertex or MeshErr.NonManifold or MeshErr.IndexSpace => unreachable(),
+        }!;
+    let t = graph.topology();
+    assert(t.vertices == live and graph.verify_invariants());
+    1000000u64 * reduction.steps.as(u64) + 10000u64 * t.vertices.as(u64) + 100u64 * t.edges.as(u64) + t.faces.as(u64)
+}
+
+struct Fixture {}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(exercise<A, allocator>())
+    }
+}
+
+struct Scale {
+    x: f64,
+    y: f64,
+    z: f64,
+}
+
+fn length() -> #Random f64 = (1u64 + Random()# % 32u64).as(f64);
+
+impl Draw for Scale {
+    fn draw() -> #Random !TestErr Self {
+        Self { x: length()#, y: length()#, z: length()# }
+    }
+}
+
+struct Heap {
+    valid: bool,
+}
+
+impl NaiveOracle<Scale, u64> for Heap {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, d: *Scale) -> u64 {
+        let points = octahedron(d.x.*, d.y.*, d.z.*);
+        let triangles = faces();
+        let m = Simplifier.build(points.as_slice(), triangles.as_slice()).unwrap();
+        let one = m.simplify(6usize);
+        self.valid.* = one.steps == 1usize and m.verify_invariants();
+        let final = m.simplify(4usize);
+        self.valid.* = self.valid.* and final.steps == 1usize and m.verify_invariants();
+        (one.cost * 1000000.0f64 + 0.5f64).as(u64)
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+-- In coordinates scaled to the unit octahedron, merging adjacent x,y
+-- corners minimizes 4*((x-1)^2 + x^2 + y^2 + (y-1)^2 + 2*z^2).
+-- The minimum at (1/2,1/2,0) is invariant under signed permutations.
+struct Analytic {
+    valid: bool,
+}
+
+impl NaiveOracle<Scale, u64> for Analytic {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, d: *Scale) -> u64 {
+        let x = d.x.* * d.x.*;
+        let y = d.y.* * d.y.*;
+        let z = d.z.* * d.z.*;
+        let minimum = 4.0f64 * x * y * z / (x * y + y * z + x * z);
+        self.valid.* = minimum > 0.0f64 and minimum <= 4.0f64 * x.min(y).min(z);
+        (minimum * 1000000.0f64 + 0.5f64).as(u64)
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+pub fn run() -> u64 {
+    let storage = scratch_bytes(131072usize);
+    assert(check_allocators(Fixture, storage.as_slice()).unwrap() > 0usize);
+    let failure = check_oracle(Heap, Analytic, Scale, u64, .label = "ALG-030", .seed = 30u64).unwrap();
+    assert(failure matches null);
+    let value: u64 = Fixture.run();
+    assert(value == EXPECTED);
+    value
+}
+
+test octahedra {
+    assert(run() == EXPECTED);
+}
+
+test invalid_complex {
+    let pts = octahedron(1.0f64, 1.0f64, 1.0f64);
+    let tris = faces();
+    tris[1usize].* = tris[0usize].*;
+    assert(Simplifier.build(pts.as_slice(), tris.as_slice()) matches error MeshErr.NonManifold);
+    tris[0usize].b.* = tris[0usize].a.*;
+    assert(Simplifier.build(pts.as_slice(), tris.as_slice()) matches error MeshErr.BadFace);
+    tris[0usize].c.* = 6usize;
+    assert(Simplifier.build(pts.as_slice(), tris.as_slice()) matches error MeshErr.BadVertex);
+}
+
+test collapse_guards {
+    let pts = octahedron(1.0f64, 1.0f64, 1.0f64);
+    let tris = faces();
+    let m = Simplifier.build(pts.as_slice(), tris.as_slice()).unwrap();
+    var edge = m.candidate(0usize, 1usize);
+    assert(m.legal(edge));
+    edge.point = Position.new(-4.0f64, -4.0f64, -4.0f64);
+    assert(not m.legal(edge));
+    assert(not m.legal(m.candidate(0usize, 2usize)));
+    assert(m.verify_invariants());
+}

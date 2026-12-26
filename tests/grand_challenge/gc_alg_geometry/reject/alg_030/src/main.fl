@@ -1,0 +1,16 @@
+use gc_alg_geometry.{Position, Simplifier, Triangle}
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let pts = Array<Position, 4>.from_repeat(Position.new(0.0f64, 0.0f64, 0.0f64));
+    pts[1usize].x.* = 1.0f64;
+    pts[2usize].y.* = 1.0f64;
+    pts[3usize].z.* = 1.0f64;
+    let tris: Array<Triangle, 4> =
+        [Triangle { a: 0, b: 1, c: 3 }, Triangle { a: 1, b: 2, c: 3 }, Triangle { a: 2, b: 0, c: 3 }, Triangle { a: 0, b: 2, c: 1 }];
+    let a = Simplifier.build(pts.as_slice(), tris.as_slice()).unwrap();
+    let b = Simplifier.build(pts.as_slice(), tris.as_slice()).unwrap();
+    let foreign = a.handle<a.ref>(0usize).unwrap();
+    let _ = b.position(foreign);
+    0i32
+}

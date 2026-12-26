@@ -1,0 +1,94 @@
+use alg_030.quadric.Choice;
+use std.prelude.*;
+
+struct Entry {
+    key: Choice,
+    position: ?usize,
+}
+
+derive Clone, Copy for Entry;
+
+struct Schedule where A :- Allocator, quote alloc: lift *A {
+    items: Vec<Entry, .A = A, .allocator = alloc>,
+    heap: Vec<usize, .A = A, .allocator = alloc>,
+}
+
+impl Schedule<A, alloc> where A :- Allocator, quote alloc: lift *A {
+    fn new(n: usize) -> !AllocErr Self {
+        Self {
+            items: Vec<Entry, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+            heap: Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+        }
+    }
+
+    fn present(*self, k: usize) -> bool = k < self.items.len() and self.items[k].position.* != null;
+
+    fn key(*self, i: usize) -> Choice = self.items[self.heap[i].*].key.*;
+
+    fn exchange(*self, i: usize, j: usize) {
+        let a = self.heap[i].*;
+        let b = self.heap[j].*;
+        self.items[a].position.* = j;
+        self.items[b].position.* = i;
+        self.heap[i].* = b;
+        self.heap[j].* = a;
+    }
+
+    fn repair(*self, i: usize) {
+        var k = i;
+        while k > 0usize {
+            let p = (k - 1usize) / 2usize;
+            break while not self.key(k).before(self.key(p));
+            self.exchange(p, k);
+            k = p;
+        }
+        let n = self.heap.len();
+        while k < n / 2usize {
+            var child = 2usize * k + 1usize;
+            if child + 1usize < n and self.key(child + 1usize).before(self.key(child)) {
+                child += 1usize;
+            }
+            break while not self.key(child).before(self.key(k));
+            self.exchange(k, child);
+            k = child;
+        }
+    }
+
+    fn update(*self, k: usize, c: Choice) {
+        if self.present(k) {
+            self.items[k].key.* = c;
+            self.repair(self.items[k].position.*.unwrap());
+            return;
+        }
+        let pos = self.heap.len();
+        let record = Entry { key: c, position: pos }
+        if k == self.items.len() {
+            self.items.try_push(record).unwrap();
+        } else {
+            self.items[k].* = record;
+        }
+        self.heap.try_push(k).unwrap();
+        self.repair(pos);
+    }
+
+    fn remove(*self, k: usize) {
+        return while not self.present(k);
+        let pos = self.items[k].position.*.unwrap();
+        self.exchange(pos, self.heap.len() - 1usize);
+        let _ = self.heap.pop();
+        self.items[k].position.* = null;
+        if pos < self.heap.len() {
+            self.repair(pos);
+        }
+    }
+
+    fn root(*self) -> ?usize = self.heap.get(0usize);
+
+    fn valid(*self) -> bool {
+        for k in 0usize..self.heap.len() {
+            return false while self.items[self.heap[k].*].position.* != k;
+            return false while k > 0usize and self.key(k).before(self.key((k - 1usize) / 2usize));
+        }
+        true
+    }
+}
