@@ -1,0 +1,173 @@
+use alg_024.Triangle;
+use alg_025.{SelfIntersectingPolygonErr, lower}
+use alg_028.PlanePoint;
+use std.prelude.*;
+
+struct Side {
+    a: usize,
+    b: usize,
+    next: usize,
+    enabled: bool,
+}
+
+derive Clone, Copy for Side;
+
+fn reverse(i: usize) -> usize = if i % 2usize == 0usize { i + 1usize } else { i - 1usize }
+
+fn upper(o: PlanePoint, a: PlanePoint) -> bool = a.y > o.y or (a.y == o.y and a.x > o.x);
+
+fn earlier(p: Slice<PlanePoint>, x: Side, y: Side) -> bool {
+    return x.a < y.a while x.a != y.a;
+    let o = p[x.a].*;
+    let a = p[x.b].*;
+    let b = p[y.b].*;
+    if upper(o, a) != upper(o, b) { upper(o, a) } else { o.cross(a, b) > 0i128 }
+}
+
+struct Partition where A :- Allocator, quote alloc: lift *A {
+    sides: Vec<Side, .A = A, .allocator = alloc>,
+}
+
+impl Partition<A, alloc> where A :- Allocator, quote alloc: lift *A {
+    fn new() -> Self = Self { sides: Vec<Side, .A = A, .allocator = alloc>.new() }
+
+    fn add(*self, a: usize, b: usize, diagonal: bool) -> !AllocErr void {
+        self.sides.try_push(Side { a: a, b: b, next: 0usize, enabled: true })!;
+        self.sides.try_push(Side { a: b, b: a, next: 0usize, enabled: diagonal })!;
+    }
+
+    fn link(*self, p: Slice<PlanePoint>) -> !AllocErr void {
+        let n = self.sides.len();
+        let order = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        let work = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        for i in 0usize..n {
+            order.try_push(i)!;
+            work.try_push(i)!;
+        }
+        var width = 1usize;
+        while width < n {
+            var lo = 0usize;
+            while lo < n {
+                let mid = (lo + width).min(n);
+                let hi = (mid + width).min(n);
+                var i = lo;
+                var j = mid;
+                for k in lo..hi {
+                    if i < mid and (j == hi or earlier(p, self.sides[order[i].*].*, self.sides[order[j].*].*)) {
+                        work[k].* = order[i].*;
+                        i += 1usize;
+                    } else {
+                        work[k].* = order[j].*;
+                        j += 1usize;
+                    }
+                }
+                lo = hi;
+            }
+            for k in 0usize..n {
+                order[k].* = work[k].*;
+            }
+            width *= 2usize;
+        }
+        var start = 0usize;
+        while start < n {
+            let a = self.sides[order[start].*].a.*;
+            var end = start + 1usize;
+            while end < n and self.sides[order[end].*].a.* == a {
+                end += 1usize;
+            }
+            for i in start..end {
+                let j = if i == start { end - 1usize } else { i - 1usize }
+                self.sides[reverse(order[i].*)].next.* = order[j].*;
+            }
+            start = end;
+        }
+    }
+
+    fn triangulate(*self, p: Slice<PlanePoint>, out: *Vec<Triangle, .A = A, .allocator = alloc>) -> ![AllocErr, SelfIntersectingPolygonErr] usize {
+        self.link(p)!;
+        let face = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(p.len())!;
+        let stack = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(p.len())!;
+        var pieces = 0usize;
+        for i in 0usize..self.sides.len() {
+            continue while not self.sides[i].enabled.*;
+            var e = i;
+            var low = 0usize;
+            face.truncate(0usize);
+            while true {
+                let row = self.sides[e].*;
+                return error SelfIntersectingPolygonErr.Inconsistent while not row.enabled;
+                self.sides[e].enabled.* = false;
+                if face.len() != 0usize and lower(p[row.a].*, p[face[low].*].*) {
+                    low = face.len();
+                }
+                face.try_push(row.a)!;
+                e = row.next;
+                break while e == i;
+            }
+            return error SelfIntersectingPolygonErr.Inconsistent while face.len() < 3usize;
+            Self.monotone(p, face.as_slice(), low, stack.ref, out)!;
+            pieces += 1usize;
+        }
+        pieces
+    }
+
+    fn fan(
+        p: Slice<PlanePoint>,
+        stack: *Vec<usize, .A = A, .allocator = alloc>,
+        v: usize,
+        out: *Vec<Triangle, .A = A, .allocator = alloc>,
+    ) -> !AllocErr void {
+        while stack.len() >= 2usize {
+            let b = stack.pop().unwrap();
+            let a = stack[stack.len() - 1usize].*;
+            let turn = p[a].*.cross(p[b].*, p[v].*);
+            let t = if turn > 0i128 { Triangle { a: a, b: b, c: v } } else { Triangle { a: b, b: a, c: v } }
+            out.try_push(t)!;
+        }
+    }
+
+    fn monotone(
+        p: Slice<PlanePoint>,
+        face: Slice<usize>,
+        low: usize,
+        stack: *Vec<usize, .A = A, .allocator = alloc>,
+        out: *Vec<Triangle, .A = A, .allocator = alloc>,
+    ) -> !AllocErr void {
+        let n = face.len();
+        var left = (low + n - 1usize) % n;
+        var right = (low + 1usize) % n;
+        stack.truncate(0usize);
+        stack.try_push(face[low].*)!;
+        var on_left = false;
+        while left != right {
+            let l = face[left].*;
+            let r = face[right].*;
+            let pick_left = lower(p[l].*, p[r].*);
+            let v = if pick_left { l } else { r }
+            if stack.len() >= 2usize and pick_left != on_left {
+                let last = stack[stack.len() - 1usize].*;
+                Self.fan(p, stack, v, out)!;
+                stack.truncate(0usize);
+                stack.try_push(last)!;
+            } else {
+                while stack.len() >= 2usize {
+                    let a = stack[stack.len() - 2usize].*;
+                    let b = stack[stack.len() - 1usize].*;
+                    let turn = p[a].*.cross(p[b].*, p[v].*);
+                    break while (pick_left and turn >= 0i128) or (not pick_left and turn <= 0i128);
+                    let t = if turn > 0i128 { Triangle { a: a, b: b, c: v } } else { Triangle { a: b, b: a, c: v } }
+                    out.try_push(t)!;
+                    let _ = stack.pop();
+                }
+            }
+            stack.try_push(v)!;
+            on_left = pick_left;
+            if pick_left {
+                left = (left + n - 1usize) % n;
+            } else {
+                right = (right + 1usize) % n;
+            }
+        }
+        Self.fan(p, stack, face[left].*, out)
+    }
+}

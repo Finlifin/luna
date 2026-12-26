@@ -344,6 +344,22 @@ impl Sweep<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *
         null
     }
 
+    -- After processing p, equal-height outgoing segments form one
+    -- contiguous block. Find the strict predecessor for slab clients.
+    fn lower_neighbor(*self, p: RationalPoint) -> ?usize {
+        var id = self.root.*;
+        var below: ?usize = null;
+        while id != self.none.* {
+            if self.line(id).side(p) > 0i32 {
+                below = id.as(usize);
+                id = self.node(id).right;
+            } else {
+                id = self.node(id).left;
+            }
+        }
+        below
+    }
+
     fn valid_tree(*self, id: u32, parent_height: u32) -> bool {
         return true while id == self.none.*;
         let row = self.node(id);

@@ -1,0 +1,267 @@
+pub use suite.{EXPECTED, run}
+use alg_023.{Segment, Sweep, SweepErr}
+use alg_024.Triangle;
+use alg_028.PlanePoint;
+use monotone.Partition;
+use soa_kit.{SoaRecord, SoaVec}
+use std.mem.deliver_domain_alloc;
+use std.prelude.*;
+
+pub enum SelfIntersectingPolygonErr {
+    BadRing,
+    Intersection,
+    IndexSpace,
+    Inconsistent,
+}
+
+derive Clone, Copy, Debug, Eq for SelfIntersectingPolygonErr;
+
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+enum Event {
+    start = 0,
+    stop = 1,
+    split = 2,
+    merge = 3,
+    regular = 4,
+}
+
+derive Clone, Copy for Event;
+
+pub struct Trapezoid {
+    pub left: usize,
+    pub right: usize,
+    pub low: usize,
+    pub high: usize,
+}
+
+derive Clone, Copy, SoaRecord for Trapezoid;
+
+-- An active even-odd interval is stored at its opening segment.
+struct Gap {
+    right: usize,
+    helper: usize,
+    merge: bool,
+    open: bool,
+    left_wall: bool,
+}
+
+derive Clone, Copy for Gap;
+
+enum State {
+    inside,
+    outside,
+}
+
+derive Clone, Copy, Eq for State;
+
+pure comptime fn Payload(tag: Symbol) -> Type {
+    tag match {
+        .inside => Gap,
+        .outside => void,
+        _ => NoReturn,
+    }
+}
+
+impl VariantPatternView for Gap {
+    assoc Tag: Type = State;
+    assoc View: pure comptime fn(Symbol) -> Type = Payload;
+
+    fn variant_pattern_view_tag(*self) -> State = if self.open.* { .inside } else { .outside }
+
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
+        inline if tag == .inside { self.* } else { () }
+    }
+}
+
+-- A copy of one gap record never changes during matching.
+unsafe impl StableVariantPatternView for Gap {}
+
+struct Slabs where A :- Allocator, quote alloc: lift *A {
+    gaps: Vec<Gap, .A = A, .allocator = alloc>,
+    completed: SoaVec<Trapezoid, .A = A, .allocator = alloc>,
+    partition: Partition<A, alloc>,
+    area: i128,
+}
+
+fn lower(a: PlanePoint, b: PlanePoint) -> bool = a.y < b.y or (a.y == b.y and a.x < b.x);
+
+impl Slabs<A, alloc> where A :- Allocator, quote alloc: lift *A {
+    fn begin(*self, left: usize, right: usize, v: usize, merge: bool) {
+        self.gaps[left].* = Gap { right: right, helper: v, merge: merge, open: true, left_wall: true }
+    }
+
+    fn finish(*self, left: usize, v: usize, force: bool) -> !AllocErr usize {
+        let old = self.gaps[left].*;
+        old match {
+            .inside(g) => {
+                if force or g.merge {
+                    self.partition.add(g.helper, v, true)!;
+                }
+                self.completed.try_push(Trapezoid { left: left, right: g.right, low: g.helper, high: v })!;
+                self.gaps[left].open.* = false;
+                g.right
+            },
+            .outside => unreachable(),
+        }
+    }
+
+    fn change(*self, v: usize, a: usize, b: usize, left: ?usize, event: Event) -> !AllocErr void {
+        event match {
+            .start => self.begin(a, b, v, false),
+            .stop => {
+                let _ = self.finish(a, v, false)!;
+            },
+            .split => {
+                let opening = left.unwrap();
+                let right = self.finish(opening, v, true)!;
+                self.begin(opening, a, v, false);
+                self.begin(b, right, v, false);
+            },
+            .merge => {
+                let opening = left.unwrap();
+                let _ = self.finish(opening, v, false)!;
+                let right = self.finish(b, v, false)!;
+                self.begin(opening, right, v, true);
+            },
+            .regular => {
+                if self.gaps[a].open.* {
+                    let right = self.finish(a, v, false)!;
+                    self.begin(b, right, v, false);
+                } else {
+                    let opening = left.unwrap();
+                    let _ = self.finish(opening, v, false)!;
+                    self.begin(opening, b, v, false);
+                }
+            },
+        }
+    }
+
+    fn sweep(*self, p: Slice<PlanePoint>, next: Slice<usize>) -> ![AllocErr, SelfIntersectingPolygonErr] void {
+        let n = p.len();
+        let seg = Vec<Segment, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        for i in 0usize..n {
+            let a = p[i].*;
+            let b = p[next[i].*].*;
+            return error SelfIntersectingPolygonErr.BadRing while a == b;
+            seg.try_push(Segment { x0: a.y, y0: a.x, x1: b.y, y1: b.x }.ordered())!;
+            self.gaps.try_push(Gap { right: 0usize, helper: 0usize, merge: false, open: false, left_wall: false })!;
+        }
+        let sweep =
+            Sweep<.A = A, .allocator = alloc>.try_build(seg.as_slice())! {
+                SweepErr.IndexSpace => return error SelfIntersectingPolygonErr.IndexSpace,
+            }!;
+        var count = 0usize;
+        while true {
+            let e? = sweep.next() else { break; }
+            return error SelfIntersectingPolygonErr.Intersection while e.segments.len() != 2usize;
+            let i = e.segments[0usize].*.as(usize);
+            let j = e.segments[1usize].*.as(usize);
+            let v = if next[i].* == j {
+                j
+            } else if next[j].* == i {
+                i
+            } else {
+                return error SelfIntersectingPolygonErr.Intersection;
+            }
+            return error SelfIntersectingPolygonErr.Intersection while e.point.x != p[v].y.*.as(i128) or e.point.y != p[v].x.*.as(i128);
+            count += 1usize;
+            let left = sweep.lower_neighbor(e.point);
+            let a = seg[i].*;
+            let b = seg[j].*;
+            let i_in = a.end() == e.point;
+            let j_in = b.end() == e.point;
+            if i_in != j_in {
+                self.change(v, if i_in { i } else { j }, if i_in { j } else { i }, left, .regular)!;
+                continue;
+            }
+            return error SelfIntersectingPolygonErr.Intersection while a.cross(b) == 0i128;
+            let first = a.lower(b, i.as(u32), j.as(u32)) != i_in;
+            let low = if first { i } else { j }
+            let high = if first { j } else { i }
+            let kind: Event = if i_in {
+                if self.gaps[low].open.* { .stop } else { .merge }
+            } else if left != null and self.gaps[left.unwrap()].open.* {
+                .split
+            } else {
+                .start
+            }
+            self.change(v, low, high, left, kind)!;
+        }
+        return error SelfIntersectingPolygonErr.Intersection while count != n;
+        for i in 0usize..n {
+            let j = next[i].*;
+            let forward = lower(p[i].*, p[j].*) != self.gaps[i].left_wall.*;
+            let a = if forward { i } else { j }
+            let b = if forward { j } else { i }
+            self.area.* += p[a].x.*.as(i128) * p[b].y.*.as(i128) - p[a].y.*.as(i128) * p[b].x.*.as(i128);
+            self.partition.add(a, b, false)!;
+        }
+    }
+}
+
+pub struct PolygonMesh
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private slabs: SoaVec<Trapezoid, .A = A, .allocator = allocator>,
+    private tris: Vec<Triangle, .A = A, .allocator = allocator>,
+    private area: i128,
+    private pieces: usize,
+}
+
+impl PolygonMesh<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn build(points: Slice<PlanePoint>, ends: Slice<usize>) -> !DecideAllocErr(alloc) !SelfIntersectingPolygonErr Self {
+        deliver_domain_alloc<alloc>(SelfIntersectingPolygonErr, Self.try_build(points, ends))
+    }
+
+    pub fn try_build(points: Slice<PlanePoint>, ends: Slice<usize>) -> ![AllocErr, SelfIntersectingPolygonErr] Self {
+        let n = points.len();
+        return error SelfIntersectingPolygonErr.IndexSpace while n > 0x3fffffffusize;
+        let next = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        var lo = 0usize;
+        for i in 0usize..ends.len() {
+            let hi = ends[i].*;
+            return error SelfIntersectingPolygonErr.BadRing while hi > n or hi < lo + 3usize;
+            for j in lo..hi {
+                next.try_push(if j + 1usize == hi { lo } else { j + 1usize })!;
+            }
+            lo = hi;
+        }
+        return error SelfIntersectingPolygonErr.BadRing while lo != n or n == 0usize;
+        let chart = Slabs<A, alloc> {
+            gaps: Vec<Gap, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+            completed: SoaVec<Trapezoid, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+            partition: Partition<A, alloc>.new(),
+            area: 0i128,
+        }
+        chart.sweep(points, next.as_slice())!;
+        let triangles = Vec<Triangle, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        let pieces = chart.partition.triangulate(points, triangles.ref)!;
+        let result = Self { slabs: chart.completed, tris: triangles, area: chart.area, pieces: pieces }
+        return error SelfIntersectingPolygonErr.Inconsistent while not result.verify_invariants(points);
+        result
+    }
+
+    pub fn piece_count(*self) -> usize = self.pieces.*;
+    pub fn twice_area(*self) -> i128 = self.area.*;
+    pub fn len(*self) -> usize = self.tris.len();
+    pub fn triangle(*self, i: usize) -> ?Triangle = self.tris.get(i);
+    pub fn trapezoid(*self, i: usize) -> ?Trapezoid = self.slabs.get(i);
+    pub fn trapezoids(*self) -> usize = self.slabs.len();
+
+    pub fn verify_invariants(*self, p: Slice<PlanePoint>) -> bool {
+        var sum = 0i128;
+        for i in 0usize..self.len() {
+            let t = self.tris[i].*;
+            return false while t.a >= p.len() or t.b >= p.len() or t.c >= p.len();
+            let det = p[t.a].*.cross(p[t.b].*, p[t.c].*);
+            return false while det <= 0i128;
+            sum += det;
+        }
+        sum > 0i128 and sum == self.area.*
+    }
+}
