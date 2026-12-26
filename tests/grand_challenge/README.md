@@ -19,14 +19,14 @@ Wave 1 至 5 分别有 25、27、37、37、24 项。只有已接线的包才列�
 | [代数](gc_alg_algebra/README.md) | ALG-031、ALG-032、ALG-033、ALG-034、ALG-035、ALG-039、ALG-040 |
 | [自动机与形式推理](gc_alg_reasoning/README.md) | ALG-051、ALG-052、ALG-053、ALG-054、ALG-055、ALG-056、ALG-057、ALG-058、ALG-059、ALG-060 |
 | [编译器算法](gc_alg_compilers/README.md) | ALG-061、ALG-062、ALG-063、ALG-064、ALG-065、ALG-066、ALG-067、ALG-068、ALG-069、ALG-070 |
-| [信道编码](gc_alg_crypto_coding/README.md) | ALG-071、ALG-072、ALG-073、ALG-074、ALG-075、ALG-076、ALG-077、ALG-078、ALG-080 |
+| [密码实现与信道编码](gc_alg_crypto_coding/README.md) | ALG-071、ALG-072、ALG-073、ALG-074、ALG-075、ALG-076、ALG-077、ALG-078、ALG-080 |
 | [压缩与机器学习](gc_alg_compression_ml/README.md) | ALG-081、ALG-082、ALG-083、ALG-084、ALG-085、ALG-086、ALG-087、ALG-088、ALG-089、ALG-090 |
 | [分布式系统与虚拟机](gc_alg_distributed_vm/README.md) | ALG-091、ALG-092、ALG-093、ALG-094、ALG-095、ALG-096、ALG-097、ALG-098、ALG-099、ALG-100 |
 | [空间与区间结构](gc_ds_spatial/README.md) | DS-31、DS-32、DS-33、DS-34、DS-35、DS-36、DS-37 |
 | [科学计算与连续优化](gc_alg_scientific/README.md) | ALG-041、ALG-042、ALG-043、ALG-044、ALG-045、ALG-046、ALG-047、ALG-048、ALG-049、ALG-050 |
 | [并发结构](gc_ds_concurrent/README.md) | DS-38、DS-39、DS-40、DS-41、DS-42、DS-43、DS-44 |
 
-已挂起的 [F13 优化属性](../../issues/gc-wavelet-pipeline/README.md) 影响 DS-23、DS-30 和 ALG-031，
+清单中有 26 项要求 [F13 优化属性](../../issues/gc-wavelet-pipeline/README.md)。本次选中且实际挂起的编号见矩阵报告的 `deferred_features`。
 [Stage-1 签名检查](../../issues/gc-stage1-sysroot/README.md) 影响多后端验证。
 默认矩阵会如实报告这些失败。仅在本机 `--scope stage0` 下可加 `--defer-f13`。
 驱动会先检查独立复现是否仍只触发指定的 E2001，随后逐项检查真实 Simd 类型应用、
@@ -40,8 +40,17 @@ Wave 1 至 5 分别有 25、27、37、37、24 项。只有已接线的包才列�
 日常开发优先使用本机 `--scope stage0`。Linux 交叉运行需要目标链接工具、QEMU 用户模式和目标动态库，默认从
 `/usr/<guest>-linux-gnu` 加载，允许通过 `--qemu-root` 覆盖。
 
+当前已接入用例的本机部分验收使用以下命令。复测时请指定新的输出目录。
+
 ```sh
 python3 -B -m unittest discover -s tests/grand_challenge
+python3 -B -m unittest development.test_luna_slots
+python3 -B tests/grand_challenge/run_matrix.py --stage0 "$S0" --available --scope stage0 --defer-f13 --out target/grand-challenge/host-check
+```
+
+以下命令保留严格的特性检查。遇到上述编译器问题时会报告失败。
+
+```sh
 python3 -B tests/grand_challenge/run_matrix.py --stage0 "$S0" --available --scope stage0
 python3 -B tests/grand_challenge/run_matrix.py --stage0 "$S0" --available --scope stage0-cross
 python3 -B tests/grand_challenge/run_matrix.py --stage0 "$S0" --stage1 "$S1" --available --scope host
@@ -98,11 +107,11 @@ macOS 通过只能证明该目标的结果一致，Linux AArch64 ABI 仍需单�
 2. 每项使用三种分配器和逐点 OOM，运行独立参考模型，保留失败命令及可重放的缩减结果。
    运行规则及错误接口见[底座](gc_harness/README.md)。
 3. 纯确定性样例以同一输入计算编译期结果和运行期轨迹。包入口调用
-   `report` 比较 32 字节摘要，按编号升序输出 `ID 空格 64位小写十六进制 换行`。
+   `report_word` 或 `report` 比较 32 字节摘要，按编号升序输出 `ID 空格 64位小写十六进制 换行`。
    [金值](golden_digests.toml) 独立计算，驱动不会从被测程序自动更新金值。
 4. 同一 Stage-1 分别以 TPDE 0、max-opt 3、LLVM 2 构建包。
    每条轨道都必须独立匹配完整的预期标准输出。任一失败不会抹掉其他轨道的结果。
-5. 双架构检查在执行前确认 ELF 目标、装载段、入口和代码段。
+5. Linux 双架构检查在执行前确认 ELF 目标、装载段、入口和代码段。
    [静态审计](artifact.py) 记录文件与代码段指纹、大小、对齐、TLS 和栈声明。
    栈声明无法测量运行时栈峰值。不同架构比较逻辑输出，不要求二进制相同。
 

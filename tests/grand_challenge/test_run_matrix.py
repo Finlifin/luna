@@ -3,6 +3,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import tomllib
@@ -228,6 +229,28 @@ class MatrixTests(unittest.TestCase):
         self.assertEqual(cases["ALG-011"].features,
                          {"F01", "F03", "F04", "F06", "F11", "F12"})
         self.assertEqual(cases["DS-23"].features, {"F01", "F04", "F06", "F12", "F13"})
+
+    def test_workspace_and_indexes_cover_all_implemented_cases(self):
+        # The driver runs packages directly. Also exercise the separate
+        # umbrella and index used to discover them from a fresh checkout.
+        root = matrix.HERE
+        by_package = {}
+        for case in matrix.catalog().values():
+            if (case.source / "mod.fl").is_file():
+                by_package.setdefault(case.package, []).append(case.key)
+        members = re.findall(r'"(gc_[a-z_]+)"', (root / "package.fl").read_text())
+        self.assertCountEqual(members, [*by_package, "gc_harness"])
+        index = (root / "README.md").read_text()
+        rows = re.findall(r'\((gc_\w+)/README\.md\) \| ([^|]+) \|', index)
+        self.assertCountEqual((name for name, _ in rows), by_package.keys())
+        for name, listed in rows:
+            ids = sorted(by_package[name])
+            self.assertEqual(listed.split("、"), ids, name)
+            package = root / name
+            sections = re.findall(r"^## ((?:ALG|DS)-\d+) ", (package / "README.md").read_text(), re.M)
+            self.assertEqual(sections, ids, name)
+            for path in re.findall(r'path:\s*"([^"]+)"', (package / "package.fl").read_text()):
+                self.assertTrue((package / path / "package.fl").is_file(), (name, path))
 
     def test_goldens_and_rejections_cover_the_implemented_catalog(self):
         catalog = matrix.catalog()
