@@ -7,7 +7,19 @@ use luna_base.DeclId;
 use luna_body_ir.{ExprId, LocalIdx}
 use passes.{MemoryIssue, VerifyErr}
 use places.{Action, Fact, Place, Root}
+use std.collections.HashMap;
 use std.prelude.*;
+
+struct JoinScratch {
+    heads: Vec<usize> = Vec<usize>.new(),
+    next: Vec<usize> = Vec<usize>.new(),
+}
+
+fn fact_bucket_key(f: Fact) -> u64 {
+    let act = f.action.tag().as(u64);
+    let rt = f.place.root.tag().as(u64);
+    act.wrapping_shl(40u32) + rt.wrapping_shl(32u32) + f.place.ordinal.as(u64)
+}
 
 -- Offsets in BodyIr.extra, independent of the borrowed expression view.
 struct ClosureScope {
@@ -109,6 +121,9 @@ struct ResourceGraph {
     clone_trait: ?luna_base.DeclId = null,
     drop_trait: ?luna_base.DeclId = null,
     result_views: Vec<luna_pool.TermId> = Vec<luna_pool.TermId>.new(),
+    fact_heads: HashMap<u64, usize> = HashMap<u64, usize>.new(),
+    fact_next: Vec<usize> = Vec<usize>.new(),
+    immortal_facts: Vec<usize> = Vec<usize>.new(),
 }
 
 fn immutable_scalar_or_array(fc: *luna_fcu.Fcu, raw_ty: luna_pool.TermId, depth: u32) -> bool {
@@ -129,12 +144,18 @@ fn immutable_scalar_or_array(fc: *luna_fcu.Fcu, raw_ty: luna_pool.TermId, depth:
 -- The global root preserves the nominal address for call and quote
 -- substitution. Only the declaration's own bytes and inline fields
 -- inherit constness, never storage behind a pointer read from them.
-fn immutable_storage(fc: ?*luna_fcu.Fcu, p: Place, .allow_array: bool = false) -> bool {
+fn immutable_storage(
+    fc: ?*luna_fcu.Fcu,
+    p: Place,
+    .allow_array: bool = false,
+    .hir: volatile_attrs.HirLookup = volatile_attrs.HirLookup.EMPTY,
+) -> bool {
     return true while p.root == .constant;
     return false while p.root != .global
         or (p.indirect != 0u32 and not (allow_array and p.depth == 1u32 and p.indirect == 1u32));
     let unit? = fc else { return false; }
     let decl? = luna_base.DeclId.new(p.ordinal) else { return false; }
+    return false while volatile_attrs.is_volatile_static(unit, hir, decl);
     if unit.decls.source(decl) is source? do {
         if source.owner.item_tag == .const_def {
             return true while p.indirect == 0u32;
@@ -387,9 +408,10 @@ impl ResourceGraph {
         .verified_drop: bool = false,
         .created: ?ExprId = null,
         .local: ?LocalIdx = null,
+        .hir: volatile_attrs.HirLookup = volatile_attrs.HirLookup.EMPTY,
     ) -> !VerifyErr void {
         let p = fact.place;
-        let immutable = immutable_storage(fc, p);
+        let immutable = immutable_storage(fc, p, .hir = hir);
         let restricted = immutable or view_relations.read_only(self.obligations.as_slice(), p);
         let issue = MemoryIssue {
             id: id,
@@ -418,7 +440,8 @@ impl ResourceGraph {
             and p.ordinal == fact.target.ordinal
             and fact.target.indirect == 0u32;
         return while p.private_storage()
-            or (fact.action == .read and (immutable or immutable_storage(fc, p, .allow_array = true)));
+            or (fact.action == .read
+                and (immutable or immutable_storage(fc, p, .allow_array = true, .hir = hir)));
 
         if fact.action == .read and (not receiver_read or p.root != .param or p.ordinal != 0u32) {
             self.indirect_read.* = true;
@@ -495,10 +518,54 @@ impl ResourceGraph {
             }
         }
 
-        return while fact.permits(self.facts.as_slice());
+        return while self.has_covering_fact(fact);
         return error VerifyErr.MemoryBudgetExceeded(id) while self.facts.len() >= 65536usize;
+        let idx = self.facts.len();
         self.facts.push(fact);
         self.sites.push(id);
+        if not self.fact_next.is_empty() {
+            self.index_fact_row(idx, fact);
+        } else if self.facts.len() >= 16usize {
+            self.build_fact_index();
+        }
+    }
+
+    fn index_fact_row(*self, idx: usize, fact: Fact) {
+        let key = fact_bucket_key(fact);
+        let prev = self.fact_heads.get(key).unwrap_or(usize.MAX);
+        self.fact_next.push(prev);
+        let _ = self.fact_heads.insert(key, idx);
+        if fact.place.root == .immortal {
+            self.immortal_facts.push(idx);
+        }
+    }
+
+    fn build_fact_index(*self) {
+        self.fact_heads.clear();
+        self.fact_next.clear();
+        self.immortal_facts.clear();
+        self.fact_next.reserve(self.facts.len());
+        for i in 0usize..self.facts.len() {
+            self.index_fact_row(i, self.facts[i].*);
+        }
+    }
+
+    fn has_covering_fact(*self, fact: Fact) -> bool {
+        if self.fact_next.len() != self.facts.len() or self.fact_next.is_empty() {
+            return fact.permits(self.facts.as_slice());
+        }
+        var at = self.fact_heads.get(fact_bucket_key(fact)).unwrap_or(usize.MAX);
+        while at != usize.MAX {
+            return true while self.facts[at].*.covers(fact);
+            at = self.fact_next[at].*;
+        }
+        if fact.place.root matches .global or .constant {
+            for i in 0usize..self.immortal_facts.len() {
+                let idx = self.immortal_facts[i].*;
+                return true while self.facts[idx].*.covers(fact);
+            }
+        }
+        false
     }
 
     fn separated(*self, a: Place, b: Place, .fc: ?*luna_fcu.Fcu = null) -> bool {
@@ -939,7 +1006,7 @@ impl DependencyGraph {
         true
     }
 
-    fn join(*self, incoming: *Self) -> bool {
+    fn join(*self, incoming: *Self, .scratch: ?*JoinScratch = null) -> bool {
         let next_isolated = builtin.math.bit_and(self.isolated_mask.*, incoming.isolated_mask.*);
         let next_unescaped =
             builtin.math.bit_and(self.unescaped_addr_mask.*, incoming.unescaped_addr_mask.*);
@@ -958,40 +1025,47 @@ impl DependencyGraph {
             return changed;
         }
 
-        -- Build chains only for a large join. Projections and swap removals
-        -- outside this call can mutate keys, so snapshots need no index.
+        -- Build chains only for a large join, reusing caller scratch buffers when available.
         let prior_count = self.edges.len();
         let count = prior_count + n;
-        var heads = Vec<usize>.with_capacity(count);
-        var next = Vec<usize>.with_capacity(count);
+        var local_scratch = JoinScratch {}
+        let buf = if scratch is s? do { s } else { local_scratch.ref }
+        buf.heads.clear();
+        buf.next.clear();
+        if buf.heads.capacity() < count {
+            buf.heads.reserve(count - buf.heads.len());
+        }
+        if buf.next.capacity() < count {
+            buf.next.reserve(count - buf.next.len());
+        }
         for _ in 0usize..count {
-            heads.push(usize.MAX);
+            buf.heads.push(usize.MAX);
         }
-        for _ in 0usize..self.edges.len() {
-            next.push(usize.MAX);
+        for _ in 0usize..prior_count {
+            buf.next.push(usize.MAX);
         }
-        var i = self.edges.len();
+        var i = prior_count;
         while i > 0usize {
             i -= 1usize;
             let key = self.edges[i].*.bucket(count);
-            next[i].* = heads[key].*;
-            heads[key].* = i;
+            buf.next[i].* = buf.heads[key].*;
+            buf.heads[key].* = i;
         }
         for j in 0usize..n {
             let link = incoming.edges[j].*;
             let key = link.bucket(count);
-            var at = heads[key].*;
+            var at = buf.heads[key].*;
             while at != usize.MAX {
                 let old = self.edges[at].*;
                 if old.same_origin(link) {
                     changed = self.merge_at(at, old, link) or changed;
                     break;
                 }
-                at = next[at].*;
+                at = buf.next[at].*;
             }
             if at == usize.MAX {
-                next.push(heads[key].*);
-                heads[key].* = self.edges.len();
+                buf.next.push(buf.heads[key].*);
+                buf.heads[key].* = self.edges.len();
                 self.edges.push(link);
                 changed = true;
             }
@@ -1017,20 +1091,12 @@ impl DependencyGraph {
             return;
         }
 
-        let first = self.find_slot(slot, usize.MAX);
-        return while first == usize.MAX;
-        var at = self.find_slot(slot, first);
-        if at != usize.MAX {
-            var rest = Vec<usize>.new();
-            while at != usize.MAX {
-                rest.push(at);
-                at = self.find_slot(slot, at);
-            }
-            while rest.pop() is row? do {
-                self.remove_row(row);
-            }
+        -- Remove matching rows in-place from the bucket without temporary heap allocation.
+        var row = self.find_slot(slot, usize.MAX);
+        while row != usize.MAX {
+            self.remove_row(row);
+            row = self.find_slot(slot, usize.MAX);
         }
-        self.remove_row(first);
     }
 
     fn depend(
@@ -1170,9 +1236,15 @@ impl DependencyGraph {
         found
     }
 
-    fn origins(*self, source: Slot, id: ExprId, .component: ?Place = null) -> !VerifyErr Vec<Place> {
-        var list = Vec<Place>.new();
-        return list while self.edges.is_empty();
+    fn origins_into(
+        *self,
+        source: Slot,
+        id: ExprId,
+        list: *Vec<Place>,
+        .component: ?Place = null,
+    ) -> !VerifyErr void {
+        list.clear();
+        return while self.edges.is_empty();
         self.ensure_slots();
         let limit = self.edges.len();
         var row = self.find_slot(source, usize.MAX);
@@ -1181,11 +1253,6 @@ impl DependencyGraph {
             row = self.find_slot(source, i);
             let link = self.edges[i].*;
             link.validate(id)!;
-
-            -- A field path selects a component of an intact input.
-            -- Repacked values already carry the union of their sources.
-            -- Projecting onto those independent sources would fabricate
-            -- fields of the element on every pack/unpack iteration.
             if link.structural {
                 if component is path? do {
                     let rebased = path.rebase(link.place, id)! {
@@ -1198,6 +1265,11 @@ impl DependencyGraph {
             }
             list.push(link.place);
         }
+    }
+
+    fn origins(*self, source: Slot, id: ExprId, .component: ?Place = null) -> !VerifyErr Vec<Place> {
+        var list = Vec<Place>.new();
+        self.origins_into(source, id, list.ref, .component = component)!;
         list
     }
 

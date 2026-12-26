@@ -55,13 +55,26 @@ fn prepare(
     let is_verified = if fc.decls.source(body.owner.*) is src? do {
         src.owner.modifiers.is_verified
     } else {
-        true
+        false
     }
-    let scalar = verify_scalar_flow(fc.pool, body, graph.ref, .require_static_assertions = is_verified)!;
-    let text = verify_text_regions(fc.pool, body, graph.ref)!;
-    let cleanup =
+    let scalar =
+        verify_scalar_flow(
+            fc.pool,
+            body,
+            graph.ref,
+            .require_static_assertions = is_verified,
+            .is_verified = is_verified,
+            .fc = fc,
+        )!;
+    let text = verify_text_regions(fc.pool, body, graph.ref, .fc = fc)!;
+    var cleanup =
         affine_cleanup
             .check_locals(pt, body, graph.ref, overlay, private_group, .assumptions = assumptions)!;
+    let has_non_direct =
+        body.flags.*.has_capturing_effect
+            or body.flags.*.has_async_effect
+            or flow_slots.non_direct_row(fc, sig.effects);
+    affine_cleanup.plan_root_cleanup(fc, body, sig.effects, cleanup.ref, has_non_direct);
     var views = select_empty_views(pt, body, overlay)!;
     select_drop_empty_views(pt, body, overlay, cleanup.sites.as_slice(), views.ref)!;
     select_drop_empty_views(pt, body, overlay, cleanup.drop_calls.sites.as_slice(), views.ref)!;
@@ -88,6 +101,7 @@ fn solve(
     .checks: ?*callbacks.CallbackChecks = null,
     .ptc: ?*luna_resolution.PtcSolver = null,
     .runtime: luna_pool.RuntimeEnvId = luna_pool.RuntimeEnvId.empty,
+    .hir: volatile_attrs.HirLookup = volatile_attrs.HirLookup.EMPTY,
 ) -> !VerifyErr Certified {
     let memory =
         analyze(
@@ -106,6 +120,7 @@ fn solve(
             .drop_trait = proof.drop_trait.*,
             .copy_locals = proof.cleanup.copy_locals.as_slice(),
             .runtime = runtime,
+            .hir = hir,
         )!;
     let required =
         callbacks
@@ -198,6 +213,18 @@ fn body_has_effect_or_ptr_capture(body: *BodyIr) -> Tuple<bool, bool> {
 }
 
 fn callee_captures_params(fc: *Fcu, body: *BodyIr, words: *Vec<u32>, .oracle: ?*Oracle = null) {
+    let locals = body.locals_slice();
+    var param_ordinals = Vec<?usize>.with_capacity(locals.len());
+    var next_ord = 0usize;
+    for k in 0usize..locals.len() {
+        if locals[k].is_param.* and not locals[k].is_env_param.* {
+            param_ordinals.push(next_ord);
+            next_ord += 1usize;
+        } else {
+            param_ordinals.push(null);
+        }
+    }
+    var cert_words = Vec<u32>.new();
     for i in 0usize..body.expr_count() {
         let op = body.ops_slice()[i].*;
         continue while not (op matches .call or .call_simple or .call_trait_witness);
@@ -216,7 +243,7 @@ fn callee_captures_params(fc: *Fcu, body: *BodyIr, words: *Vec<u32>, .oracle: ?*
         if oracle is table? do {
             draft_idx = table.lookup(callee);
         }
-        var cert_words = Vec<u32>.new();
+        cert_words.clear();
         if draft_idx is idx? do {
             let saved = oracle.unwrap().source().table.get_ref(idx).unwrap().captured_params.as_slice();
             cert_words.extend_from_slice(saved);
@@ -237,18 +264,8 @@ fn callee_captures_params(fc: *Fcu, body: *BodyIr, words: *Vec<u32>, .oracle: ?*
             let av = luna_body_ir.BodyExprView<.body = body> { id: arg_id }
             var target_ord: ?usize = null;
             if av is .local_read(local) do {
-                let locals = body.locals_slice();
-                if local.index() < locals.len() {
-                    let meta = locals[local.index()].*;
-                    if meta.is_param and not meta.is_env_param {
-                        var ord = 0usize;
-                        for k in 0usize..local.index() {
-                            if locals[k].is_param.* and not locals[k].is_env_param.* {
-                                ord += 1usize;
-                            }
-                        }
-                        target_ord = ord;
-                    }
+                if local.index() < param_ordinals.len() {
+                    target_ord = param_ordinals[local.index()].*;
                 }
             }
             if target_ord is ord? do {
@@ -428,9 +445,19 @@ where
     }
     var oracle = Oracle {}
     let ptc: ?*luna_resolution.PtcSolver = if assumptions is scope? do { scope.ptc } else { null }
-    let solved = solve(fc, body, proof.ref, oracle.ref, false, .ptc = ptc, .runtime = runtime)! {
-        e => return error diagnostic(fc, body, e, hir, .sig = proof.ref.sig)#,
-    }
+    let solved =
+        solve(
+            fc,
+            body,
+            proof.ref,
+            oracle.ref,
+            false,
+            .ptc = ptc,
+            .runtime = runtime,
+            .hir = volatile_attrs.HirLookup.single(hir),
+        )! {
+            e => return error diagnostic(fc, body, e, hir, .sig = proof.ref.sig)#,
+        }
     publish(fc, body, proof.ref, solved.ref)! {
         e => return error diagnostic(fc, body, e, hir)#,
     }

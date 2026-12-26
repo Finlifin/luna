@@ -28,6 +28,8 @@ pub struct CleanupPlan {
     pub sites: Vec<CleanupSite> = Vec<CleanupSite>.new(),
     pub drop_glue_roots: Vec<TermId> = Vec<TermId>.new(),
     pub has_drop_across_unwind: bool = false,
+    pub has_drop_on_root: bool = false,
+    pub drop_root_bridge_bytes: ?u32 = null,
     callback_evidence: callbacks.Evidence = callbacks.Evidence {},
     copy_locals: Vec<bool> = Vec<bool>.new(),
 }
@@ -995,6 +997,76 @@ where
     outcomes pt_verify_outcomes(pt, fc) and read(body, graph, overlay),
 {
     check_locals(pt, body, graph, overlay, false)
+}
+
+-- OSDCU root-stack cleanup planning (aligned with Stage-0 `flow_behavior.rs:58-125`).
+-- Promotes whole-value, environment-free, non-conditional scope-exit `drop_local`
+-- sites to `drop_on_root = true` when the function runs under a caller-supplied
+-- non-direct (capturing/async) effect row so coroutine suspension frames keep
+-- bounded root-stack bridge cost instead of duplicating destructor stack depth.
+pub fn plan_root_cleanup(
+    fc: *Fcu,
+    body: *BodyIr,
+    effect_row: luna_pool.EffectRowId,
+    plan: *CleanupPlan,
+    has_non_direct_effect: bool,
+)
+where
+    outcomes modify(fc, plan) and kill(plan.sites.buffer()) and read(body) and io_effect(),
+{
+    return while not has_non_direct_effect
+        or plan.sites.is_empty()
+        or plan.drop_glue_roots.is_empty()
+        or effect_row == luna_pool.EffectRowId.EMPTY
+        or not flow_slots.non_direct_row(fc, effect_row);
+
+    let locals = body.locals_slice();
+    var planned = Vec<TermId>.new();
+    for i in 0usize..plan.sites.len() {
+        let site = plan.sites.get(i).unwrap();
+        return while site.conditional or not site.path.is_empty();
+        let .drop_local(local) = site.kind else { return; }
+        return while local.index() >= locals.len();
+        let meta = locals[local.index()].*;
+        return while not meta.ty.env.is_empty();
+        return while fc.pool.tag_of(meta.ty.core) != RawTermTag.nominal_nullary;
+        var seen = false;
+        for j in 0usize..planned.len() {
+            if planned[j].* == meta.ty.core {
+                seen = true;
+                break;
+            }
+        }
+        if not seen {
+            planned.push(meta.ty.core);
+        }
+    }
+
+    for i in 0usize..plan.drop_glue_roots.len() {
+        let root = plan.drop_glue_roots[i].*;
+        var covered = false;
+        for j in 0usize..planned.len() {
+            if planned[j].* == root {
+                covered = true;
+                break;
+            }
+        }
+        return while not covered;
+    }
+
+    -- Suspension bridge budget: 3 pointer slots (exec_ctx, drop glue, slot ptr)
+    -- plus the synchronous runtime call bridge frame, aligned to 16 bytes.
+    let ptr_bytes = (fc.target.pointer_bits.*.as(u32) / 8u32).max(4u32);
+    let raw_bridge = ptr_bytes * 3u32 + 128u32;
+    let aligned_bridge = ((raw_bridge + 15u32) / 16u32) * 16u32;
+
+    for i in 0usize..plan.sites.len() {
+        var site = plan.sites.get(i).unwrap();
+        site.drop_on_root = true;
+        plan.sites.set(i, site);
+    }
+    plan.has_drop_on_root.* = true;
+    plan.drop_root_bridge_bytes.* = aligned_bridge;
 }
 
 fn check_locals(
@@ -2297,4 +2369,88 @@ test wave26d_null_arm_vacates_optional_payload_without_spurious_drop {
     let graph2 = cfg.build_cfg(body2.ref).unwrap();
     let plan2 = verify_affine_cleanup(pt.ref, body2.ref, graph2.ref, ov.ref).unwrap();
     std.panic.assert(plan2.sites.is_empty());
+}
+
+test osdcu_plan_root_cleanup_promotes_whole_local_drops_only_under_non_direct_effect {
+    var fcu = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let fc = fcu.ref;
+    let pool = fc.pool;
+    let res_decl = fc.decls.add(.exported = true);
+    let res_ty = TypeRef.pure_core(pool.alloc_term(RawTermTag.nominal_nullary, res_decl.raw_u32()));
+    let eff_op = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_effect_abi(eff_op, 2u8));
+    let eff_term = pool.alloc_term(RawTermTag.nominal_nullary, eff_op.raw_u32());
+    let row_term = pool.intern(RawTermTag.effect_row, 0u32, [0u32, eff_term.raw_u32()].as_slice());
+    let non_direct = luna_pool.EffectRowId.from_term(pool, row_term).unwrap();
+
+    var b = luna_body_ir.BodyIrBuilder.new(fc.decls.add());
+    let loc =
+        b
+            .push_local(
+                luna_body_ir.LocalMeta {
+                    name: luna_base.SymId.empty,
+                    ty: res_ty,
+                    is_param: true,
+                    is_mutable: false,
+                    is_env_param: false,
+                    is_comptime: false,
+                },
+            )
+            .unwrap();
+    let unit = b.push_expr(RawOp.unit, 0u64, TypeRef.pure_core(TermId.ty_void));
+    let body = b.finish(unit).unwrap();
+
+    -- Positive: capturing effect row + unconditional whole drop_local promotes to DropOnRoot.
+    var plan = CleanupPlan {}
+    plan
+        .ref
+        .save(
+            CleanupSite {
+                site_expr: unit,
+                kind: .drop_local(loc),
+                runs_on_unwind: true,
+                conditional: false,
+                witness: WitnessIdx.new(0u32),
+            },
+            res_ty.core,
+        );
+    plan_root_cleanup(fc, body.ref, non_direct, plan.ref, true);
+    std.panic.assert(plan.has_drop_on_root);
+    std.panic.assert(plan.drop_root_bridge_bytes.is_some());
+    std.panic.assert(plan.sites.get(0usize).unwrap().drop_on_root);
+
+    -- Negative 1: conditional drop MUST NOT promote to DropOnRoot.
+    var cond_plan = CleanupPlan {}
+    cond_plan
+        .ref
+        .save(
+            CleanupSite {
+                site_expr: unit,
+                kind: .drop_local(loc),
+                runs_on_unwind: true,
+                conditional: true,
+                witness: WitnessIdx.new(0u32),
+            },
+            res_ty.core,
+        );
+    plan_root_cleanup(fc, body.ref, non_direct, cond_plan.ref, true);
+    std.panic.assert(not cond_plan.has_drop_on_root);
+    std.panic.assert(not cond_plan.sites.get(0usize).unwrap().drop_on_root);
+
+    -- Negative 2: direct-only effect row MUST NOT promote to DropOnRoot.
+    var direct_plan = CleanupPlan {}
+    direct_plan
+        .ref
+        .save(
+            CleanupSite {
+                site_expr: unit,
+                kind: .drop_local(loc),
+                runs_on_unwind: false,
+                conditional: false,
+                witness: WitnessIdx.new(0u32),
+            },
+            res_ty.core,
+        );
+    plan_root_cleanup(fc, body.ref, luna_pool.EffectRowId.EMPTY, direct_plan.ref, false);
+    std.panic.assert(not direct_plan.has_drop_on_root);
 }

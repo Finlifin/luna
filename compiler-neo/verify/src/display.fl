@@ -1,0 +1,373 @@
+{-
+    `luna_verify.display` — Canonical Lisp-style S-expression `Display` adapters
+    matching `compiler-neo/pipeline/src/display.fl` style for `VerifyOutput`,
+    `CleanupPlan`, `MemoryEffects`, and `VerifyErr`.
+-}
+use affine_cleanup.CleanupPlan;
+use builtin.fmt.{ByteWriter, Display}
+use luna_base.str_as_bytes;
+use memory_effects.MemoryEffects;
+use passes.{CleanupKind, CleanupSite, MemoryIssue, OwnershipIssue, VerifyErr, VerifyOutput}
+use places.{Action, Fact, Place}
+use std.mem.{Allocator, DefaultAllocator}
+use std.prelude.*;
+
+const ASCII_TAB: u8 = 0x09u8;
+const ASCII_LF: u8 = 0x0Au8;
+const ASCII_CR: u8 = 0x0Du8;
+const ASCII_SPACE: u8 = 0x20u8;
+const ASCII_QUOTE: u8 = 0x22u8;
+const ASCII_ZERO: u8 = 0x30u8;
+const ASCII_BACKSLASH: u8 = 0x5Cu8;
+const ASCII_LOWER_A_MINUS_10: u8 = 0x57u8;
+const ASCII_DEL: u8 = 0x7Fu8;
+
+pure fn hex_nibble(n: u8) -> u8 {
+    if n < 10u8 { ASCII_ZERO + n } else { ASCII_LOWER_A_MINUS_10 + n }
+}
+
+-- Canonical S-expression double-quoted string escaping (zero temporary heap allocation).
+pub fn write_sexpr_str(output: *W, text: str) -> !W.Err void where W :- ByteWriter {
+    output.write_byte(ASCII_QUOTE)!;
+    let bytes = str_as_bytes(text);
+    for i in 0usize..bytes.len() {
+        let b = bytes[i].*;
+        when {
+            b == ASCII_QUOTE => output.write_str("\\\"")!,
+            b == ASCII_BACKSLASH => output.write_str("\\\\")!,
+            b == ASCII_LF => output.write_str("\\n")!,
+            b == ASCII_CR => output.write_str("\\r")!,
+            b == ASCII_TAB => output.write_str("\\t")!,
+            b < ASCII_SPACE or b == ASCII_DEL => {
+                output.write_str("\\x")!;
+                output.write_byte(hex_nibble(b / 16u8))!;
+                output.write_byte(hex_nibble(b % 16u8))!;
+            },
+            else => output.write_byte(b)!,
+        }
+    }
+    output.write_byte(ASCII_QUOTE)
+}
+
+fn write_bool(output: *W, v: bool) -> !W.Err void where W :- ByteWriter {
+    output.write_str(if v { "true" } else { "false" })
+}
+
+fn write_place(output: *W, p: Place) -> !W.Err void where W :- ByteWriter {
+    let head = std.fmt.format("(place {} {}", p.root'tag_name, p.ordinal);
+    output.write_str(head.as_str())!;
+    if p.depth > 0u32 {
+        let proj = std.fmt.format(" (depth {}) (path {}) (indirect {})", p.depth, p.path, p.indirect);
+        output.write_str(proj.as_str())!;
+    }
+    if p.projection is member? do {
+        let m = std.fmt.format(" (proj {})", member.raw_u32());
+        output.write_str(m.as_str())!;
+    }
+    if p.carried {
+        output.write_str(" (carried true)")!;
+    }
+    output.write_str(")")
+}
+
+fn write_fact(output: *W, f: Fact) -> !W.Err void where W :- ByteWriter {
+    let head = std.fmt.format("(fact (action {}) ", f.action'tag_name);
+    output.write_str(head.as_str())!;
+    write_place(output, f.place)!;
+    if f.action matches .connect or .separated or .sub_view or .capability or .call_argument {
+        output.write_str(" ")!;
+        write_place(output, f.target)!;
+    }
+    output.write_str(")")
+}
+
+fn write_cleanup_site(output: *W, site: CleanupSite) -> !W.Err void where W :- ByteWriter {
+    let head = std.fmt.format("(site (expr {}) ", site.site_expr.raw_u32());
+    output.write_str(head.as_str())!;
+    site.kind match {
+        .drop_local(l) => {
+            let k = std.fmt.format("(kind drop-local {})", l.raw_u32());
+            output.write_str(k.as_str())!;
+        },
+        .drop_field { local, field_idx } => {
+            let k = std.fmt.format("(kind drop-field {} {})", local.raw_u32(), field_idx);
+            output.write_str(k.as_str())!;
+        },
+        .drop_trait_object(l) => {
+            let k = std.fmt.format("(kind drop-trait-object {})", l.raw_u32());
+            output.write_str(k.as_str())!;
+        },
+        .drop_temporary(e) => {
+            let k = std.fmt.format("(kind drop-temporary {})", e.raw_u32());
+            output.write_str(k.as_str())!;
+        },
+    }
+    output.write_str(" (unwind ")!;
+    write_bool(output, site.runs_on_unwind)!;
+    output.write_str(") (conditional ")!;
+    write_bool(output, site.conditional)!;
+    output.write_str(") (drop-on-root ")!;
+    write_bool(output, site.drop_on_root)!;
+    output.write_str(")")!;
+    if not site.path.is_empty() {
+        let p = std.fmt.format(" (path {} {})", site.path.start(), site.path.len());
+        output.write_str(p.as_str())!;
+    }
+    if site.witness is w? do {
+        let ws = std.fmt.format(" (witness {})", w.raw_u32());
+        output.write_str(ws.as_str())!;
+    }
+    output.write_str(")")
+}
+
+fn write_ownership_err(output: *W, tag: str, issue: OwnershipIssue) -> !W.Err void where W :- ByteWriter {
+    let head =
+        std.fmt.format("(verify-err {} (expr {}) (kind {})", tag, issue.id.raw_u32(), issue.kind'tag_name);
+    output.write_str(head.as_str())!;
+    if issue.local is l? do {
+        let s = std.fmt.format(" (local {})", l.raw_u32());
+        output.write_str(s.as_str())!;
+    }
+    if issue.previous is p? do {
+        let s = std.fmt.format(" (prev {})", p.raw_u32());
+        output.write_str(s.as_str())!;
+    }
+    output.write_str(")")
+}
+
+fn write_memory_err(output: *W, tag: str, issue: MemoryIssue) -> !W.Err void where W :- ByteWriter {
+    let head = std.fmt.format("(verify-err {} (expr {}) ", tag, issue.id.raw_u32());
+    output.write_str(head.as_str())!;
+    write_fact(output, issue.fact)!;
+    if issue.declaration is d? do {
+        let s = std.fmt.format(" (decl {})", d.raw_u32());
+        output.write_str(s.as_str())!;
+    }
+    if issue.local is l? do {
+        let s = std.fmt.format(" (local {})", l.raw_u32());
+        output.write_str(s.as_str())!;
+    }
+    output.write_str(")")
+}
+
+fn write_verify_err(err: VerifyErr, output: *W) -> !W.Err void where W :- ByteWriter {
+    err match {
+        .CfgMalformed => output.write_str("(verify-err cfg-malformed)"),
+        .SccBudgetExceeded => output.write_str("(verify-err scc-budget-exceeded)"),
+        .MissingWitness => output.write_str("(verify-err missing-witness)"),
+        .UnsafeOperation(id) => {
+            let s = std.fmt.format("(verify-err unsafe-operation (expr {}))", id.raw_u32());
+            output.write_str(s.as_str())
+        },
+        .InvalidTextRegion(id) => {
+            let s = std.fmt.format("(verify-err invalid-text-region (expr {}))", id.raw_u32());
+            output.write_str(s.as_str())
+        },
+        .InvalidArithmetic(id) => {
+            let s = std.fmt.format("(verify-err invalid-arithmetic (expr {}))", id.raw_u32());
+            output.write_str(s.as_str())
+        },
+        .UnprovedAssertion(id) => {
+            let s = std.fmt.format("(verify-err unproved-assertion (expr {}))", id.raw_u32());
+            output.write_str(s.as_str())
+        },
+        .MemoryBudgetExceeded(id) => {
+            let s = std.fmt.format("(verify-err memory-budget-exceeded (expr {}))", id.raw_u32());
+            output.write_str(s.as_str())
+        },
+        .PurityViolation(id) => {
+            let s = std.fmt.format("(verify-err purity-violation (expr {}))", id.raw_u32());
+            output.write_str(s.as_str())
+        },
+        .UseAfterMove(issue) => write_ownership_err(output, "use-after-move", issue),
+        .MissingCleanup(issue) => write_ownership_err(output, "missing-cleanup", issue),
+        .UnconsumedLinear(issue) => write_ownership_err(output, "unconsumed-linear", issue),
+        .LinearAcrossEffect(issue) => write_ownership_err(output, "linear-across-effect", issue),
+        .LocalReachability(issue) => write_memory_err(output, "local-reachability", issue),
+        .MutableConflict(issue) => write_memory_err(output, "mutable-conflict", issue),
+        .FootprintExceeded(issue) => write_memory_err(output, "footprint-exceeded", issue),
+        .UseAfterKill(issue) => write_memory_err(output, "use-after-kill", issue),
+        .LayoutInvalidated(issue) => write_memory_err(output, "layout-invalidated", issue),
+        .UndeclaredReachability(issue) => write_memory_err(output, "undeclared-reachability", issue),
+        .ReadOnlyWrite(issue) => write_memory_err(output, "read-only-write", issue),
+        .StackEscape(issue) => write_memory_err(output, "stack-escape", issue),
+        .SeparationUnproven(issue) => write_memory_err(output, "separation-unproven", issue),
+        .TraitContract(issue) => write_memory_err(output, "trait-contract", issue),
+    }
+}
+
+pub struct VerifyErrDisplay {
+    pub err: VerifyErr,
+}
+
+impl Display for VerifyErrDisplay {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
+        let _ = format;
+        write_verify_err(self.err.*, output)
+    }
+}
+
+pub struct CleanupPlanDisplay {
+    pub plan: *CleanupPlan,
+}
+
+impl Display for CleanupPlanDisplay {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
+        let p = self.plan.*;
+        output.write_str("(cleanup-plan (unwind ")!;
+        write_bool(output, p.has_drop_across_unwind.*)!;
+        output.write_str(") (drop-on-root ")!;
+        write_bool(output, p.has_drop_on_root.*)!;
+        output.write_str(")")!;
+        if p.drop_root_bridge_bytes.* is bytes? do {
+            let b = std.fmt.format(" (root-bridge-bytes {})", bytes);
+            output.write_str(b.as_str())!;
+        }
+        let roots = std.fmt.format(" (roots {}) (sites", p.drop_glue_roots.len());
+        output.write_str(roots.as_str())!;
+        for i in 0usize..p.sites.len() {
+            output.write_str("\n  ")!;
+            write_cleanup_site(output, p.sites.get(i).unwrap())!;
+        }
+        output.write_str("))")
+    }
+}
+
+pub struct MemoryEffectsDisplay {
+    pub effects: *MemoryEffects,
+}
+
+impl Display for MemoryEffectsDisplay {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
+        let m = self.effects.*;
+        let head = std.fmt.format("(memory-effects (kind {}) (volatile ", m.memory_kind());
+        output.write_str(head.as_str())!;
+        write_bool(output, m.has_volatile_access.*)!;
+        let p = std.fmt.format(") (purity {}) (facts", m.calls.purity.*);
+        output.write_str(p.as_str())!;
+        for i in 0usize..m.resources.facts.len() {
+            output.write_str("\n  ")!;
+            write_fact(output, m.resources.facts.get(i).unwrap())!;
+        }
+        output.write_str("))")
+    }
+}
+
+pub struct VerifyOutputDisplay
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub output: *VerifyOutput<.A = A, .allocator = allocator>,
+}
+
+impl Display for VerifyOutputDisplay<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
+        let vo = self.output.*;
+        let s = vo.summary.*;
+        let f = s.flags;
+        let head =
+            std
+                .fmt
+                .format(
+                    "(verify-output (purity {}) (safety {}) (memory-effect {}) (boundary {}) (stack-bound {} {})",
+                    s.purity,
+                    s.safety,
+                    s.memory_effect,
+                    s.contract_boundary,
+                    s.stack_bound_kind,
+                    s.stack_bytes,
+                );
+        output.write_str(head.as_str())!;
+        output.write_str("\n  (flags (pure ")!;
+        write_bool(output, f.is_pure)!;
+        output.write_str(") (unsafe ")!;
+        write_bool(output, f.is_unsafe)!;
+        output.write_str(") (spec ")!;
+        write_bool(output, f.is_spec)!;
+        output.write_str(") (terminates ")!;
+        write_bool(output, f.terminates)!;
+        output.write_str(") (no-trap ")!;
+        write_bool(output, f.no_trap_or_unwind)!;
+        output.write_str(") (no-free ")!;
+        write_bool(output, f.no_free)!;
+        output.write_str(") (no-sync ")!;
+        write_bool(output, f.no_sync)!;
+        output.write_str(") (non-direct-effect ")!;
+        write_bool(output, f.has_non_direct_effect)!;
+        output.write_str(") (needs-drop ")!;
+        write_bool(output, f.needs_drop_glue)!;
+        output.write_str(") (drop-unwind ")!;
+        write_bool(output, f.has_drop_across_unwind)!;
+        output.write_str("))")!;
+        output.write_str("\n  (cleanup-sites")!;
+        for i in 0usize..vo.cleanup_sites.len() {
+            output.write_str("\n    ")!;
+            write_cleanup_site(output, vo.cleanup_sites.get(i).unwrap())!;
+        }
+        let roots = std.fmt.format(")\n  (drop-glue-roots {}))", vo.drop_glue_roots.len());
+        output.write_str(roots.as_str())
+    }
+}
+
+test verify_display_formats_canonical_sexprs {
+    let err = VerifyErr.UnprovedAssertion(luna_body_ir.ExprId.new(7u32).unwrap());
+    let rendered_err = std.fmt.format("{}", err);
+    std.panic.assert_eq(rendered_err.as_str(), "(verify-err unproved-assertion (expr 7))");
+
+    let err_adapter = VerifyErrDisplay { err: VerifyErr.PurityViolation(luna_body_ir.ExprId.new(3u32).unwrap()) }
+    std.panic.assert_eq(
+        std.fmt.format("{}", err_adapter).as_str(),
+        "(verify-err purity-violation (expr 3))",
+    );
+
+    var plan = CleanupPlan {}
+    plan
+        .ref
+        .save(
+            CleanupSite {
+                site_expr: luna_body_ir.ExprId.new(9u32).unwrap(),
+                kind: .drop_local(luna_body_ir.LocalIdx.new(1u32).unwrap()),
+                runs_on_unwind: true,
+                conditional: false,
+                witness: luna_body_ir.WitnessIdx.new(2u32),
+                drop_on_root: true,
+            },
+            luna_pool.TermId.ty_u32,
+        );
+    plan.has_drop_on_root = true;
+    plan.drop_root_bridge_bytes = 160u32;
+    let plan_text = std.fmt.format("{}", CleanupPlanDisplay { plan: plan.ref });
+    std.panic.assert(plan_text.as_str().contains("(cleanup-plan (unwind true) (drop-on-root true)"));
+    std.panic.assert(plan_text.as_str().contains("(root-bridge-bytes 160)"));
+    std.panic.assert(plan_text.as_str().contains("(kind drop-local 1)"));
+    std.panic.assert(plan_text.as_str().contains("(drop-on-root true)"));
+
+    var vo = VerifyOutput {
+        summary: luna_fcu.FnVerificationSummary.new(
+            luna_pool.ErrorRowId.EMPTY,
+            luna_pool.EffectRowId.EMPTY,
+        ),
+        effect_members: Vec<u32>.new(),
+        extra_words: Vec<u32>.new(),
+        cleanup_sites: Vec<CleanupSite>.new(),
+        drop_glue_roots: Vec<luna_pool.TermId>.new(),
+    }
+    vo.summary.purity = 5u8;
+    vo.summary.flags.is_pure = true;
+    vo.summary.flags.terminates = true;
+    let vo_text = std.fmt.format("{}", VerifyOutputDisplay { output: vo.ref });
+    std.panic.assert(vo_text.as_str().contains("(verify-output (purity 5)"));
+    std.panic.assert(vo_text.as_str().contains("(pure true)"));
+    std.panic.assert(vo_text.as_str().contains("(terminates true)"));
+
+    var buf = String.new();
+    write_sexpr_str(buf.ref, "a\"b\\c\n").unwrap();
+    std.panic.assert_eq(buf.as_str(), "\"a\\\"b\\\\c\\n\"");
+}

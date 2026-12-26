@@ -27,6 +27,8 @@ pub struct MemoryEffects {
     callsite_behaviors: Vec<u32>,
     non_delegated_no_sync: bool = true,
     non_delegated_no_free: bool = true,
+    pub has_volatile_access: bool = false,
+    pub volatile_site: ?ExprId = null,
 }
 
 struct Analysis {
@@ -52,6 +54,8 @@ struct Analysis {
     empty_views: ?*pipeline.EmptyViews = null,
     ptc: ?*luna_resolution.PtcSolver = null,
     copy_locals: Slice<bool> = Slice<bool>.empty(),
+    hir: volatile_attrs.HirLookup = volatile_attrs.HirLookup.EMPTY,
+    scratch_origins: Vec<Place> = Vec<Place>.new(),
 }
 
 fn borrowed(pool: *SemanticPool, ty: TermId) -> bool {
@@ -157,9 +161,9 @@ where
 }
 
 fn returned(ctx: *Analysis, graph: *DependencyGraph, value: ExprId, at: ExprId) -> !VerifyErr void {
-    let origins = graph.origins(.register(value), at)!;
-    for i in 0usize..origins.len() {
-        let p = origins.get(i).unwrap();
+    graph.origins_into(.register(value), at, ctx.scratch_origins)!;
+    for i in 0usize..ctx.scratch_origins.len() {
+        let p = ctx.scratch_origins.get(i).unwrap();
 
         -- Open value parameters conservatively carry views at entry. A
         -- branch proving T == u32, for example, delivers an independent
@@ -529,6 +533,24 @@ impl Analysis {
 
         if op != RawOp.loop_op and not graph.edges.is_empty() {
             graph.reset(reg);
+        }
+
+        if volatile_attrs.expr_is_volatile_access(self.fc.*, self.hir.*, body, id) {
+            self.output.has_volatile_access.* = true;
+            if self.output.volatile_site.*.is_none() {
+                self.output.volatile_site.* = id;
+            }
+            self.output.non_delegated_no_sync.* = false;
+            self.output.non_delegated_no_free.* = false;
+            self
+                .output
+                .resources
+                .record(
+                    Fact { action: .system_event, place: Place.EXTERNAL },
+                    id,
+                    .fc = self.fc.*,
+                    .hir = self.hir.*,
+                )!;
         }
 
         -- Fast-path pure scalar constants, arithmetic/bit ops, local reads, and local binds
@@ -2268,6 +2290,7 @@ struct FlowTable {
     degree: Vec<u8> = Vec<u8>.new(),
     first: Vec<?usize> = Vec<?usize>.new(),
     next: Vec<?usize> = Vec<?usize>.new(),
+    join_scratch: graphs.JoinScratch = graphs.JoinScratch {},
 }
 
 impl FlowTable {
@@ -2328,7 +2351,7 @@ impl FlowTable {
             let next = edges[j].to.*.index();
             let old = self.incoming.get_ref(next).unwrap();
             if old is prior? do {
-                continue while not prior.join(state.ref);
+                continue while not prior.join(state.ref, .scratch = self.join_scratch);
             } else if j + 1usize == edges.len() {
                 -- The final successor can take ownership, including the
                 -- first arrival at a join. Keep earlier states independent.
@@ -2355,7 +2378,7 @@ fn run_region(
 ) -> !VerifyErr void {
     let count = ctx.body.*.expr_count();
     ctx.bounds.* = outcome_cases.Bounds {}
-    ctx.output.resources.aliases.* = alias_domain.AliasMemo { active: true }
+    ctx.output.resources.aliases.reset_active();
 
     if region.closure.is_none() {
         ctx
@@ -2516,6 +2539,7 @@ fn analyze(
     .drop_trait: ?DeclId = null,
     .copy_locals: Slice<bool> = Slice<bool>.empty(),
     .runtime: luna_pool.RuntimeEnvId = luna_pool.RuntimeEnvId.empty,
+    .hir: volatile_attrs.HirLookup = volatile_attrs.HirLookup.EMPTY,
 ) -> !VerifyErr MemoryEffects {
     let bounds = declared(body, .pool = fc.pool, .fc = fc)!;
     let id = body.owner.*;
@@ -2633,6 +2657,7 @@ fn analyze(
         isolated_exprs: Vec<bool>.with_capacity(count),
         empty_views: empty_views,
         ptc: ptc,
+        hir: hir,
     }
     ctx.drop_calls = drop_calls;
     for _ in 0usize..count {
@@ -2839,9 +2864,9 @@ impl Analysis {
         var bound = Signature.empty();
         bound.read_result(pool, ty)!;
         return while bound.returns.is_empty();
-        let origins = graph.origins(.register(value), id)!;
-        for i in 0usize..origins.len() {
-            let p = origins.get(i).unwrap();
+        graph.origins_into(.register(value), id, self.scratch_origins)!;
+        for i in 0usize..self.scratch_origins.len() {
+            let p = self.scratch_origins.get(i).unwrap();
             continue while not (p.root matches .param or .env_param or .stack or .temporary);
             var covered = false;
             for j in 0usize..bound.returns.len() {

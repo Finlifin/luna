@@ -92,6 +92,13 @@ pub enum VerifyErr {
 
 derive Clone, Copy, Eq, Debug for VerifyErr;
 
+impl builtin.fmt.Display for VerifyErr {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- builtin.fmt.ByteWriter {
+        let _ = format;
+        display.write_verify_err(self.*, output)
+    }
+}
+
 pub enum CleanupKind {
     drop_local(LocalIdx),
     drop_field { local: LocalIdx, field_idx: u16 },
@@ -112,6 +119,7 @@ pub struct CleanupSite {
     pub runs_on_unwind: bool,
     pub conditional: bool = false,
     pub witness: ?WitnessIdx = null,
+    pub drop_on_root: bool = false,
 }
 
 derive Clone, Copy, Eq, Debug for CleanupSite;
@@ -136,7 +144,7 @@ impl CleanupSite {
 
     fn encode(self, words: *Vec<u32>) {
         let (tag, local, field) = self.kind match {
-            .drop_local(idx) => (0u32, idx.raw_u32(), 0u32),
+            .drop_local(idx) => (self.drop_on_root.select(4u32, 0u32), idx.raw_u32(), 0u32),
             .drop_field { local: idx, field_idx: field } => (1u32, idx.raw_u32(), field.as(u32)),
             .drop_trait_object(idx) => (2u32, idx.raw_u32(), 0u32),
             .drop_temporary(id) => (3u32, id.raw_u32(), 0u32),
@@ -184,8 +192,10 @@ pub fn cleanup_site(words: Slice<u32>, index: usize) -> ?CleanupSite {
         field = if k == 1u32 { words[path.start_usize()].* } else { 0u32 }
     }
 
-    let kind = words[start + 1usize].* match {
-        0u32 if field == 0u32 => CleanupKind.drop_local(LocalIdx.new(raw)?),
+    let raw_tag = words[start + 1usize].*;
+    let drop_on_root = raw_tag == 4u32;
+    let kind = raw_tag match {
+        0u32 or 4u32 if field == 0u32 => CleanupKind.drop_local(LocalIdx.new(raw)?),
         1u32
             if field
                 <= u16
@@ -206,6 +216,7 @@ pub fn cleanup_site(words: Slice<u32>, index: usize) -> ?CleanupSite {
         runs_on_unwind: unwind % 2u32 == 1u32,
         conditional: unwind >= 2u32,
         witness: WitnessIdx.new(words[start + 5usize].*),
+        drop_on_root: drop_on_root,
     }
 }
 
@@ -245,4 +256,21 @@ test extended_cleanup_records_check_the_projected_path_arena {
     var broken = words;
     broken[7usize].* = 1u32;
     std.panic.assert(cleanup_site(broken.as_slice(), 0usize).is_none());
+}
+
+test drop_on_root_cleanup_site_roundtrip {
+    let local = LocalIdx.new(3u32).unwrap();
+    let site = CleanupSite {
+        site_expr: ExprId.new(42u32).unwrap(),
+        kind: .drop_local(local),
+        runs_on_unwind: true,
+        conditional: false,
+        witness: WitnessIdx.new(0u32),
+        drop_on_root: true,
+    }
+    var words = Vec<u32>.new();
+    site.encode(words.ref);
+    let decoded = cleanup_site(words.as_slice(), 0usize).unwrap();
+    std.panic.assert_eq(decoded, site);
+    std.panic.assert(decoded.drop_on_root);
 }

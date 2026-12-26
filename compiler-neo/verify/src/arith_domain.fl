@@ -1,0 +1,1226 @@
+{-
+    Sound in-process linear arithmetic, Interval + Difference-Bound Matrix (DBM)
+    relational domain, and well-founded lexicographic termination prover.
+
+    Design invariants:
+    - Every bound operation uses checked `i128` arithmetic, widening to
+      `Bound.neg_inf` / `Bound.pos_inf` on overflow; the prover never panics
+      or wraps.
+    - Difference constraints (`u - v <= c`) are capped at `MAX_DBM_VARS = 64`
+      active variables per environment so verification time stays deterministic
+      and bounded even on large functions.
+    - Ghost ranking functions (`decreases`) are evaluated in mathematical
+      integers `Z`, proving well-foundedness (`M_before >= 0`) and strict
+      lexicographic descent (`M_after <_{lex} M_before`).
+-}
+use luna_body_ir.RawOp;
+use luna_pool.{SemanticPool, TermId}
+use std.collections.HashMap;
+use std.prelude.*;
+
+pub const MAX_DBM_VARS: usize = 64usize;
+pub const LOOP_SNAP_BASE: u32 = 0x6000_0000u32;
+pub const LOOP_SNAP_STRIDE: u32 = 64u32;
+pub const CALLEE_PARAM_BASE: u32 = 0x5000_0000u32;
+pub const ENTRY_SNAP_BASE: u32 = 0x4000_0000u32;
+
+pub enum Bound {
+    neg_inf,
+    finite(i128),
+    pos_inf,
+}
+
+derive Clone, Copy, Eq, Debug for Bound;
+
+impl Bound {
+    pub fn is_finite(self) -> bool = self matches .finite(_);
+
+    pub fn as_finite(self) -> ?i128 {
+        self match {
+            .finite(v) => v,
+            _ => null,
+        }
+    }
+
+    pub fn cmp_order(self, other: Self) -> i32 {
+        self match {
+            .neg_inf => if other == .neg_inf { 0i32 } else { -1i32 },
+            .pos_inf => if other == .pos_inf { 0i32 } else { 1i32 },
+            .finite(a) =>
+                other match {
+                    .neg_inf => 1i32,
+                    .pos_inf => -1i32,
+                    .finite(b) =>
+                        when {
+                            a < b => -1i32,
+                            a > b => 1i32,
+                            else => 0i32,
+                        },
+                },
+        }
+    }
+
+    pub fn lt(self, other: Self) -> bool = self.cmp_order(other) < 0i32;
+
+    pub fn le(self, other: Self) -> bool = self.cmp_order(other) <= 0i32;
+
+    pub fn gt(self, other: Self) -> bool = self.cmp_order(other) > 0i32;
+
+    pub fn ge(self, other: Self) -> bool = self.cmp_order(other) >= 0i32;
+
+    pub fn min_bound(self, other: Self) -> Self = if self.le(other) { self } else { other }
+
+    pub fn max_bound(self, other: Self) -> Self = if self.ge(other) { self } else { other }
+
+    pub fn neg(self) -> Self {
+        self match {
+            .neg_inf => .pos_inf,
+            .pos_inf => .neg_inf,
+            .finite(v) =>
+                if v.checked_neg() is n? do {
+                    .finite(n)
+                } else {
+                    .pos_inf
+                },
+        }
+    }
+
+    pub fn add_lo(self, rhs: Self) -> Self {
+        return .neg_inf while self == .neg_inf or rhs == .neg_inf;
+        return .pos_inf while self == .pos_inf or rhs == .pos_inf;
+        let .finite(a) = self else { return .neg_inf; }
+        let .finite(b) = rhs else { return .neg_inf; }
+        if a.checked_add(b) is s? do {
+            return .finite(s);
+        }
+        if a < 0i128 { .neg_inf } else { .pos_inf }
+    }
+
+    pub fn add_hi(self, rhs: Self) -> Self {
+        return .pos_inf while self == .pos_inf or rhs == .pos_inf;
+        return .neg_inf while self == .neg_inf or rhs == .neg_inf;
+        let .finite(a) = self else { return .pos_inf; }
+        let .finite(b) = rhs else { return .pos_inf; }
+        if a.checked_add(b) is s? do {
+            return .finite(s);
+        }
+        if a > 0i128 { .pos_inf } else { .neg_inf }
+    }
+
+    pub fn mul_const(self, k: i128, is_upper: bool) -> Self {
+        return .finite(0i128) while k == 0i128;
+        self match {
+            .neg_inf => if k > 0i128 { .neg_inf } else { .pos_inf },
+            .pos_inf => if k > 0i128 { .pos_inf } else { .neg_inf },
+            .finite(v) => {
+                if v.checked_mul(k) is p? do {
+                    return .finite(p);
+                }
+                let positive = (v > 0i128) == (k > 0i128);
+                when {
+                    positive and is_upper => .pos_inf,
+                    positive => .finite(i128.MAX),
+                    is_upper => .finite(i128.MIN),
+                    else => .neg_inf,
+                }
+            },
+        }
+    }
+}
+
+pub struct Interval {
+    pub lo: Bound = .neg_inf,
+    pub hi: Bound = .pos_inf,
+}
+
+derive Clone, Copy, Eq, Debug for Interval;
+
+impl Interval {
+    pub const TOP: Self = Self { lo: .neg_inf, hi: .pos_inf }
+
+    pub fn finite(lo: i128, hi: i128) -> Self = Self { lo: .finite(lo), hi: .finite(hi) }
+
+    pub fn exact(v: i128) -> Self = Self { lo: .finite(v), hi: .finite(v) }
+
+    pub fn is_empty(self) -> bool = self.lo.gt(self.hi);
+
+    pub fn as_exact(self) -> ?i128 {
+        if self.lo is .finite(a) and self.hi is .finite(b) do {
+            return a while a == b;
+        }
+        null
+    }
+
+    pub fn is_proven_nonzero(self) -> bool =
+        not self.is_empty() and (self.lo.gt(.finite(0i128)) or self.hi.lt(.finite(0i128)));
+
+    pub fn is_proven_not_neg_one(self) -> bool =
+        not self.is_empty() and (self.lo.gt(.finite(-1i128)) or self.hi.lt(.finite(-1i128)));
+
+    pub fn is_proven_nonneg(self) -> bool = not self.is_empty() and self.lo.ge(.finite(0i128));
+
+    pub fn is_subset_of(self, other: Self) -> bool = self.lo.ge(other.lo) and self.hi.le(other.hi);
+
+    pub fn intersect(self, other: Self) -> Self =
+        Self { lo: self.lo.max_bound(other.lo), hi: self.hi.min_bound(other.hi) }
+
+    pub fn hull(self, other: Self) -> Self {
+        return other while self.is_empty();
+        return self while other.is_empty();
+        Self { lo: self.lo.min_bound(other.lo), hi: self.hi.max_bound(other.hi) }
+    }
+
+    pub fn neg(self) -> Self = Self { lo: self.hi.neg(), hi: self.lo.neg() }
+
+    pub fn add(self, rhs: Self) -> Self =
+        Self { lo: self.lo.add_lo(rhs.lo), hi: self.hi.add_hi(rhs.hi) }
+
+    pub fn sub(self, rhs: Self) -> Self = self.add(rhs.neg());
+
+    pub fn mul_const(self, k: i128) -> Self {
+        return Self.exact(0i128) while k == 0i128;
+        if k > 0i128 {
+            Self { lo: self.lo.mul_const(k, false), hi: self.hi.mul_const(k, true) }
+        } else {
+            Self { lo: self.hi.mul_const(k, false), hi: self.lo.mul_const(k, true) }
+        }
+    }
+
+    pub fn mul(self, rhs: Self) -> Self {
+        if self.lo is .finite(a0) and self.hi is .finite(a1) and rhs.lo is .finite(b0) and rhs.hi is .finite(b1) do {
+            if a0.checked_mul(b0) is p0?
+                and a0.checked_mul(b1) is p1?
+                and a1.checked_mul(b0) is p2?
+                and a1.checked_mul(b1) is p3?
+            do {
+                let lo = p0.min(p1).min(p2).min(p3);
+                let hi = p0.max(p1).max(p2).max(p3);
+                return Self.finite(lo, hi);
+            }
+        }
+        Self.TOP
+    }
+}
+
+pub fn int_domain(pool: *SemanticPool, core: TermId, .pointer_bits: u32 = 64u32) -> ?Interval {
+    return Interval.finite(0i128, 1i128) while core == TermId.ty_bool;
+    if core == TermId.ty_usize {
+        let hi = if pointer_bits == 32u32 { u32.MAX.as(i128) } else { u64.MAX.as(i128) }
+        return Interval.finite(0i128, hi);
+    }
+    if core == TermId.ty_isize {
+        return if pointer_bits == 32u32 {
+            Interval.finite(i32.MIN.as(i128), i32.MAX.as(i128))
+        } else {
+            Interval.finite(i64.MIN.as(i128), i64.MAX.as(i128))
+        }
+    }
+    let shape = pool.integer_shape(core)?;
+    return null while shape.width > 128u16 or (not shape.signed and shape.width == 128u16);
+    if shape.width == 0u16 {
+        return Interval.exact(0i128);
+    }
+    let width = shape.width.as(u32) - shape.signed.select(1u32, 0u32);
+    let ceiling = i128.MAX.wrapping_shr(127u32 - width);
+    Interval.finite(if shape.signed { -ceiling - 1i128 } else { 0i128 }, ceiling)
+}
+
+-- Canonical linear integer expression `constant + sum coeff_i * var_i`
+-- with `terms` kept sorted by `var_i` and strictly non-zero coefficients.
+pub struct LinExpr {
+    pub constant: i128 = 0i128,
+    pub terms: Vec<Tuple<u32, i128>> = Vec<Tuple<u32, i128>>.new(),
+}
+
+impl LinExpr {
+    pub fn constant(c: i128) -> Self = Self { constant: c, terms: Vec<Tuple<u32, i128>>.new() }
+
+    pub fn variable(v: u32) -> Self {
+        var terms = Vec<Tuple<u32, i128>>.with_capacity(1usize);
+        terms.push((v, 1i128));
+        Self { constant: 0i128, terms: terms }
+    }
+
+    pub fn copy(*self) -> Self {
+        var terms = Vec<Tuple<u32, i128>>.with_capacity(self.terms.len());
+        terms.extend_from_slice(self.terms.as_slice());
+        Self { constant: self.constant.*, terms: terms }
+    }
+
+    pub fn as_constant(*self) -> ?i128 {
+        return self.constant.* while self.terms.is_empty();
+        null
+    }
+
+    pub fn as_var_plus_const(*self) -> ?Tuple<u32, i128> {
+        return null while self.terms.len() != 1usize;
+        let (v, c) = self.terms[0usize].*;
+        return (v, self.constant.*) while c == 1i128;
+        null
+    }
+
+    pub fn as_diff_plus_const(*self) -> ?Tuple<u32, u32, i128> {
+        return null while self.terms.len() != 2usize;
+        let (v0, c0) = self.terms[0usize].*;
+        let (v1, c1) = self.terms[1usize].*;
+        if c0 == 1i128 and c1 == -1i128 {
+            return (v0, v1, self.constant.*);
+        }
+        if c0 == -1i128 and c1 == 1i128 {
+            return (v1, v0, self.constant.*);
+        }
+        null
+    }
+
+    pub fn mentions(*self, v: u32) -> bool {
+        for i in 0usize..self.terms.len() {
+            let (l, _) = self.terms[i].*;
+            return true while l == v;
+            return false while l > v;
+        }
+        false
+    }
+
+    pub fn add(*self, other: *Self) -> ?Self {
+        let constant = self.constant.*.checked_add(other.constant.*)?;
+        var terms = Vec<Tuple<u32, i128>>.with_capacity(self.terms.len() + other.terms.len());
+        var i = 0usize;
+        var j = 0usize;
+        while i < self.terms.len() and j < other.terms.len() {
+            let (li, ci) = self.terms[i].*;
+            let (lj, cj) = other.terms[j].*;
+            when {
+                li < lj => {
+                    terms.push((li, ci));
+                    i += 1usize;
+                },
+                lj < li => {
+                    terms.push((lj, cj));
+                    j += 1usize;
+                },
+                else => {
+                    let sum = ci.checked_add(cj)?;
+                    if sum != 0i128 {
+                        terms.push((li, sum));
+                    }
+                    i += 1usize;
+                    j += 1usize;
+                },
+            }
+        }
+        while i < self.terms.len() {
+            terms.push(self.terms[i].*);
+            i += 1usize;
+        }
+        while j < other.terms.len() {
+            terms.push(other.terms[j].*);
+            j += 1usize;
+        }
+        Self { constant: constant, terms: terms }
+    }
+
+    pub fn neg(*self) -> ?Self {
+        let constant = self.constant.*.checked_neg()?;
+        var terms = Vec<Tuple<u32, i128>>.with_capacity(self.terms.len());
+        for i in 0usize..self.terms.len() {
+            let (l, c) = self.terms[i].*;
+            terms.push((l, c.checked_neg()?));
+        }
+        Self { constant: constant, terms: terms }
+    }
+
+    pub fn sub(*self, other: *Self) -> ?Self {
+        let negated = other.neg()?;
+        self.add(negated.ref)
+    }
+
+    pub fn scale(*self, k: i128) -> ?Self {
+        return Self.constant(0i128) while k == 0i128;
+        let constant = self.constant.*.checked_mul(k)?;
+        var terms = Vec<Tuple<u32, i128>>.with_capacity(self.terms.len());
+        for i in 0usize..self.terms.len() {
+            let (l, c) = self.terms[i].*;
+            terms.push((l, c.checked_mul(k)?));
+        }
+        Self { constant: constant, terms: terms }
+    }
+
+    pub fn rename_vars(*self, rename: *HashMap<u32, u32>) -> ?Self {
+        var acc = Self.constant(self.constant.*);
+        for i in 0usize..self.terms.len() {
+            let (l, c) = self.terms[i].*;
+            let target = rename.get(l).unwrap_or(l);
+            var single = Vec<Tuple<u32, i128>>.with_capacity(1usize);
+            single.push((target, c));
+            let term = Self { constant: 0i128, terms: single }
+            acc = acc.ref.add(term.ref)?;
+        }
+        acc
+    }
+
+    pub fn substitute(*self, subst: *Vec<LinEq>) -> ?Self {
+        var acc = Self.constant(self.constant.*);
+        for i in 0usize..self.terms.len() {
+            let (l, c) = self.terms[i].*;
+            var found: ?usize = null;
+            for j in 0usize..subst.len() {
+                if subst[j].lhs.* == l {
+                    found = j;
+                    break;
+                }
+            }
+            if found is idx? do {
+                let scaled = subst[idx].expr.scale(c)?;
+                acc = acc.ref.add(scaled.ref)?;
+            } else {
+                var single = Vec<Tuple<u32, i128>>.with_capacity(1usize);
+                single.push((l, c));
+                let term = Self { constant: 0i128, terms: single }
+                acc = acc.ref.add(term.ref)?;
+            }
+        }
+        acc
+    }
+}
+
+pub struct LinEq {
+    pub lhs: u32,
+    pub expr: LinExpr,
+}
+
+fn dbm_key(u: u32, v: u32) -> u64 = u.as(u64).wrapping_shl(32u32) + v.as(u64);
+
+fn dbm_u(key: u64) -> u32 = key.wrapping_shr(32u32).as(u32);
+
+fn dbm_v(key: u64) -> u32 = builtin.math.bit_and(key, 0xFFFF_FFFFu64).as(u32);
+
+pub struct ArithEnv {
+    pub unreachable: bool = false,
+    type_domains: HashMap<u32, Interval> = HashMap<u32, Interval>.new(),
+    intervals: HashMap<u32, Interval> = HashMap<u32, Interval>.new(),
+    non_zero: HashMap<u32, bool> = HashMap<u32, bool>.new(),
+    not_neg_one: HashMap<u32, bool> = HashMap<u32, bool>.new(),
+    tags: HashMap<u32, u32> = HashMap<u32, u32>.new(),
+    lengths: HashMap<u32, u32> = HashMap<u32, u32>.new(),
+    -- Relational upper bounds `(u << 32 | v) -> c` representing `u - v <= c`.
+    diff_upper: HashMap<u64, i128> = HashMap<u64, i128>.new(),
+    -- Active DBM variable list (capped at `MAX_DBM_VARS`) for deterministic closure/join.
+    dbm_vars: Vec<u32> = Vec<u32>.new(),
+    -- Linear equalities `var == LinExpr` (where `LinExpr` does not mention `var`).
+    lin_eqs: Vec<LinEq> = Vec<LinEq>.new(),
+}
+
+impl ArithEnv {
+    fn new() -> Self = Self {}
+
+    fn unreachable_env() -> Self = Self { unreachable: true }
+
+    fn copy(*self) -> Self {
+        var out = Self { unreachable: self.unreachable.* }
+        for (k, v) in self.type_domains.iter() {
+            let _ = out.type_domains.insert(k.*, v.*);
+        }
+        for (k, v) in self.intervals.iter() {
+            let _ = out.intervals.insert(k.*, v.*);
+        }
+        for (k, v) in self.non_zero.iter() {
+            let _ = out.non_zero.insert(k.*, v.*);
+        }
+        for (k, v) in self.not_neg_one.iter() {
+            let _ = out.not_neg_one.insert(k.*, v.*);
+        }
+        for (k, v) in self.tags.iter() {
+            let _ = out.tags.insert(k.*, v.*);
+        }
+        for (k, v) in self.lengths.iter() {
+            let _ = out.lengths.insert(k.*, v.*);
+        }
+        for (k, v) in self.diff_upper.iter() {
+            let _ = out.diff_upper.insert(k.*, v.*);
+        }
+        out.dbm_vars.extend_from_slice(self.dbm_vars.as_slice());
+        for i in 0usize..self.lin_eqs.len() {
+            let k = self.lin_eqs[i].lhs.*;
+            let expr = self.lin_eqs[i].expr.copy();
+            out.lin_eqs.push(LinEq { lhs: k, expr: expr });
+        }
+        out
+    }
+
+    fn seed_type(*self, v: u32, domain: Interval) {
+        let _ = self.type_domains.insert(v, domain);
+        let cur = self.intervals.get(v).unwrap_or(Interval.TOP);
+        let next = cur.intersect(domain);
+        if next.is_empty() {
+            self.unreachable.* = true;
+        }
+        let _ = self.intervals.insert(v, next);
+    }
+
+    fn interval_of(*self, v: u32) -> Interval {
+        if self.intervals.get(v) is iv? do {
+            return iv;
+        }
+        self.type_domains.get(v).unwrap_or(Interval.TOP)
+    }
+
+    fn tag_of(*self, v: u32) -> ?u32 = self.tags.get(v);
+
+    fn set_tag(*self, v: u32, tag: u32) {
+        let _ = self.tags.insert(v, tag);
+    }
+
+    fn length_of(*self, v: u32) -> ?u32 = self.lengths.get(v);
+
+    fn set_length(*self, v: u32, length: u32) {
+        let _ = self.lengths.insert(v, length);
+    }
+
+    fn is_nonzero(*self, v: u32) -> bool =
+        self.non_zero.get(v).unwrap_or(false) or self.interval_of(v).is_proven_nonzero();
+
+    fn is_not_neg_one(*self, v: u32) -> bool =
+        self.not_neg_one.get(v).unwrap_or(false) or self.interval_of(v).is_proven_not_neg_one();
+
+    fn diff_bound(*self, u: u32, v: u32) -> ?i128 {
+        return 0i128 while u == v;
+        self.diff_upper.get(dbm_key(u, v))
+    }
+
+    fn has_dbm_var(*self, v: u32) -> bool {
+        for i in 0usize..self.dbm_vars.len() {
+            return true while self.dbm_vars[i].* == v;
+        }
+        false
+    }
+
+    fn ensure_dbm_var(*self, v: u32) -> bool {
+        return true while self.has_dbm_var(v);
+        return false while self.dbm_vars.len() >= MAX_DBM_VARS;
+        self.dbm_vars.push(v);
+        true
+    }
+
+    fn set_lin_eq(*self, v: u32, expr: LinExpr) {
+        for i in 0usize..self.lin_eqs.len() {
+            if self.lin_eqs[i].lhs.* == v {
+                self.lin_eqs[i].expr.* = expr;
+                return;
+            }
+        }
+        self.lin_eqs.push(LinEq { lhs: v, expr: expr });
+    }
+
+    fn get_lin_eq(*self, v: u32) -> ?LinExpr {
+        for i in 0usize..self.lin_eqs.len() {
+            return self.lin_eqs[i].expr.copy() while self.lin_eqs[i].lhs.* == v;
+        }
+        null
+    }
+
+    fn set_nonzero(*self, v: u32) {
+        return while self.unreachable.*;
+        let iv = self.interval_of(v);
+        if iv.as_exact() == 0i128 {
+            self.unreachable.* = true;
+            return;
+        }
+        let _ = self.non_zero.insert(v, true);
+        if iv.lo == .finite(0i128) {
+            self.tighten_interval(v, Interval { lo: .finite(1i128), hi: iv.hi });
+        } else if iv.hi == .finite(0i128) {
+            self.tighten_interval(v, Interval { lo: iv.lo, hi: .finite(-1i128) });
+        }
+    }
+
+    fn set_not_neg_one(*self, v: u32) {
+        return while self.unreachable.*;
+        let iv = self.interval_of(v);
+        if iv.as_exact() == -1i128 {
+            self.unreachable.* = true;
+            return;
+        }
+        let _ = self.not_neg_one.insert(v, true);
+        if iv.lo == .finite(-1i128) {
+            self.tighten_interval(v, Interval { lo: .finite(0i128), hi: iv.hi });
+        } else if iv.hi == .finite(-1i128) {
+            self.tighten_interval(v, Interval { lo: iv.lo, hi: .finite(-2i128) });
+        }
+    }
+
+    fn tighten_interval(*self, v: u32, bound: Interval) {
+        return while self.unreachable.*;
+        let prev = self.interval_of(v);
+        let next = prev.intersect(bound);
+        if next.is_empty() {
+            self.unreachable.* = true;
+            return;
+        }
+        if next == prev and self.intervals.get(v).is_some() {
+            return;
+        }
+        let _ = self.intervals.insert(v, next);
+        if next.as_exact() == 0i128 and self.non_zero.get(v).unwrap_or(false) {
+            self.unreachable.* = true;
+            return;
+        }
+        if next.as_exact() == -1i128 and self.not_neg_one.get(v).unwrap_or(false) {
+            self.unreachable.* = true;
+            return;
+        }
+        if next.is_proven_nonzero() {
+            let _ = self.non_zero.insert(v, true);
+        }
+        if next.is_proven_not_neg_one() {
+            let _ = self.not_neg_one.insert(v, true);
+        }
+
+        if self.has_dbm_var(v) {
+            for i in 0usize..self.dbm_vars.len() {
+                let other = self.dbm_vars[i].*;
+                continue while other == v;
+                -- other - v <= c => other <= hi(v) + c
+                if next.hi.is_finite() {
+                    if self.diff_upper.get(dbm_key(other, v)) is c? do {
+                        let o_prev = self.interval_of(other);
+                        let o_next = o_prev.intersect(Interval { lo: .neg_inf, hi: next.hi.add_hi(.finite(c)) });
+                        if o_next.is_empty() {
+                            self.unreachable.* = true;
+                            return;
+                        }
+                        if o_next != o_prev {
+                            let _ = self.intervals.insert(other, o_next);
+                        }
+                    }
+                }
+                -- v - other <= c => other >= lo(v) - c
+                if next.lo.is_finite() {
+                    if self.diff_upper.get(dbm_key(v, other)) is c? do {
+                        let o_prev = self.interval_of(other);
+                        let o_next =
+                            o_prev.intersect(Interval { lo: next.lo.add_lo(Bound.finite(c).neg()), hi: .pos_inf });
+                        if o_next.is_empty() {
+                            self.unreachable.* = true;
+                            return;
+                        }
+                        if o_next != o_prev {
+                            let _ = self.intervals.insert(other, o_next);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    -- Add relational constraint `u - v <= c` with incremental DBM closure
+    -- and immediate interval propagation.
+    fn add_diff_bound(*self, u: u32, v: u32, c: i128) {
+        return while self.unreachable.*;
+        if u == v {
+            if c < 0i128 {
+                self.unreachable.* = true;
+            }
+            return;
+        }
+
+        -- Always propagate onto intervals even if DBM var cap is full.
+        let iv_u = self.interval_of(u);
+        let iv_v = self.interval_of(v);
+        if iv_v.hi.is_finite() {
+            self.tighten_interval(u, Interval { lo: .neg_inf, hi: iv_v.hi.add_hi(.finite(c)) });
+        }
+        return while self.unreachable.*;
+        if iv_u.lo.is_finite() {
+            self.tighten_interval(v, Interval { lo: iv_u.lo.add_lo(Bound.finite(c).neg()), hi: .pos_inf });
+        }
+        return while self.unreachable.*;
+
+        return while not self.ensure_dbm_var(u) or not self.ensure_dbm_var(v);
+        let key = dbm_key(u, v);
+        if self.diff_upper.get(key) is prev? do {
+            return while prev <= c;
+        }
+        -- Negative cycle check: if `v - u <= c_rev` and `c + c_rev < 0` -> unreachable!
+        if self.diff_upper.get(dbm_key(v, u)) is c_rev? do {
+            if c.checked_add(c_rev) is sum? do {
+                if sum < 0i128 {
+                    self.unreachable.* = true;
+                    return;
+                }
+            }
+        }
+        let _ = self.diff_upper.insert(key, c);
+
+        -- Incremental 2-hop Floyd-Warshall tightening through edge (u, v, c):
+        -- For every w in dbm_vars:
+        --   w - u <= c1  =>  w - v <= c1 + c
+        --   v - w <= c2  =>  u - w <= c + c2
+        -- And combined: w1 - u <= c1 and v - w2 <= c2 => w1 - w2 <= c1 + c + c2.
+        let n = self.dbm_vars.len();
+        for i in 0usize..n {
+            let w = self.dbm_vars[i].*;
+            continue while w == u or w == v;
+            if self.diff_upper.get(dbm_key(w, u)) is c1? do {
+                if c1.checked_add(c) is sum? do {
+                    let kwv = dbm_key(w, v);
+                    if self.diff_upper.get(kwv).unwrap_or(i128.MAX) > sum {
+                        if self.diff_upper.get(dbm_key(v, w)) is rev? do {
+                            if sum.checked_add(rev) is cyc? do {
+                                if cyc < 0i128 {
+                                    self.unreachable.* = true;
+                                    return;
+                                }
+                            }
+                        }
+                        let _ = self.diff_upper.insert(kwv, sum);
+                    }
+                }
+            }
+            if self.diff_upper.get(dbm_key(v, w)) is c2? do {
+                if c.checked_add(c2) is sum? do {
+                    let kuw = dbm_key(u, w);
+                    if self.diff_upper.get(kuw).unwrap_or(i128.MAX) > sum {
+                        if self.diff_upper.get(dbm_key(w, u)) is rev? do {
+                            if sum.checked_add(rev) is cyc? do {
+                                if cyc < 0i128 {
+                                    self.unreachable.* = true;
+                                    return;
+                                }
+                            }
+                        }
+                        let _ = self.diff_upper.insert(kuw, sum);
+                    }
+                }
+            }
+        }
+    }
+
+    fn add_eq_offset(*self, u: u32, v: u32, offset: i128) {
+        -- u == v + offset  <=>  u - v <= offset AND v - u <= -offset
+        self.add_diff_bound(u, v, offset);
+        if offset.checked_neg() is neg_off? do {
+            self.add_diff_bound(v, u, neg_off);
+        }
+    }
+
+    fn bind_snapshot(*self, snap: u32, src: u32) {
+        let dom = self.type_domains.get(src);
+        if dom is d? do {
+            let _ = self.type_domains.insert(snap, d);
+        }
+        let iv = self.interval_of(src);
+        let _ = self.intervals.insert(snap, iv);
+        if self.is_nonzero(src) {
+            let _ = self.non_zero.insert(snap, true);
+        }
+        if self.is_not_neg_one(src) {
+            let _ = self.not_neg_one.insert(snap, true);
+        }
+        self.add_eq_offset(snap, src, 0i128);
+        self.set_lin_eq(snap, LinExpr.variable(src));
+    }
+
+    fn havoc_var(*self, v: u32) {
+        if self.type_domains.get(v) is dom? do {
+            let _ = self.intervals.insert(v, dom);
+        } else {
+            let _ = self.intervals.remove(v);
+        }
+        let _ = self.non_zero.remove(v);
+        let _ = self.not_neg_one.remove(v);
+        let _ = self.tags.remove(v);
+        let _ = self.lengths.remove(v);
+
+        -- Remove every DBM edge incident to `v`.
+        if self.has_dbm_var(v) {
+            for i in 0usize..self.dbm_vars.len() {
+                let other = self.dbm_vars[i].*;
+                let _ = self.diff_upper.remove(dbm_key(v, other));
+                let _ = self.diff_upper.remove(dbm_key(other, v));
+            }
+        }
+
+        -- Remove linear equalities defining or mentioning `v`.
+        var keep = 0usize;
+        for i in 0usize..self.lin_eqs.len() {
+            let lhs = self.lin_eqs[i].lhs.*;
+            continue while lhs == v or self.lin_eqs[i].expr.mentions(v);
+            if keep != i {
+                let expr = self.lin_eqs[i].expr.copy();
+                self.lin_eqs[keep].* = LinEq { lhs: lhs, expr: expr };
+            }
+            keep += 1usize;
+        }
+        self.lin_eqs.truncate(keep);
+    }
+
+    -- Assign `dst = expr` with sound interval and DBM preservation, including
+    -- self-updates like `i = i + 1` or `i = i - 1`!
+    fn assign_val(
+        *self,
+        dst: u32,
+        interval: Interval,
+        lin: ?*LinExpr,
+        nonzero: bool,
+        tag: ?u32,
+        length: ?u32,
+    ) {
+        return while self.unreachable.*;
+        -- Special sound fast-path for self-shift `dst = dst + delta`!
+        if lin is l? do {
+            if l.as_var_plus_const() is (src, delta)? do {
+                if src == dst {
+                    -- Shift every DBM constraint involving `dst`:
+                    -- old: dst - w <= c  =>  new_dst - w <= c + delta
+                    -- old: w - dst <= c  =>  w - new_dst <= c - delta
+                    if self.has_dbm_var(dst) {
+                        for i in 0usize..self.dbm_vars.len() {
+                            let w = self.dbm_vars[i].*;
+                            continue while w == dst;
+                            let k1 = dbm_key(dst, w);
+                            if self.diff_upper.get(k1) is c1? do {
+                                if c1.checked_add(delta) is shifted? do {
+                                    let _ = self.diff_upper.insert(k1, shifted);
+                                } else {
+                                    let _ = self.diff_upper.remove(k1);
+                                }
+                            }
+                            let k2 = dbm_key(w, dst);
+                            if self.diff_upper.get(k2) is c2? do {
+                                if c2.checked_sub(delta) is shifted? do {
+                                    let _ = self.diff_upper.insert(k2, shifted);
+                                } else {
+                                    let _ = self.diff_upper.remove(k2);
+                                }
+                            }
+                        }
+                    }
+                    -- Update linear equalities mentioning `dst` or drop them.
+                    var keep = 0usize;
+                    for i in 0usize..self.lin_eqs.len() {
+                        let lhs = self.lin_eqs[i].lhs.*;
+                        continue while lhs == dst or self.lin_eqs[i].expr.mentions(dst);
+                        if keep != i {
+                            let e = self.lin_eqs[i].expr.copy();
+                            self.lin_eqs[keep].* = LinEq { lhs: lhs, expr: e };
+                        }
+                        keep += 1usize;
+                    }
+                    self.lin_eqs.truncate(keep);
+                    let dom = self.type_domains.get(dst).unwrap_or(Interval.TOP);
+                    let next_iv = interval.intersect(dom);
+                    let _ = self.intervals.insert(dst, next_iv);
+                    let _ = self.non_zero.remove(dst);
+                    let _ = self.not_neg_one.remove(dst);
+                    if nonzero or next_iv.is_proven_nonzero() {
+                        let _ = self.non_zero.insert(dst, true);
+                    }
+                    if next_iv.is_proven_not_neg_one() {
+                        let _ = self.not_neg_one.insert(dst, true);
+                    }
+                    return;
+                }
+            }
+        }
+
+        -- General assignment: havoc `dst`, then install interval + relational bounds!
+        self.havoc_var(dst);
+        let dom = self.type_domains.get(dst).unwrap_or(Interval.TOP);
+        let next_iv = interval.intersect(dom);
+        let _ = self.intervals.insert(dst, next_iv);
+        if nonzero or next_iv.is_proven_nonzero() {
+            let _ = self.non_zero.insert(dst, true);
+        }
+        if next_iv.is_proven_not_neg_one() {
+            let _ = self.not_neg_one.insert(dst, true);
+        }
+        if tag is t? do {
+            let _ = self.tags.insert(dst, t);
+        }
+        if length is len? do {
+            let _ = self.lengths.insert(dst, len);
+        }
+        if lin is l? do {
+            if not l.mentions(dst) {
+                if l.as_var_plus_const() is (src, offset)? do {
+                    self.add_eq_offset(dst, src, offset);
+                }
+                self.set_lin_eq(dst, l.copy());
+            }
+        }
+    }
+
+    -- Evaluate a mathematical linear expression `e` in `Z`, exploiting DBM
+    -- difference bounds (`u - v <= c`) and linear equalities for cancellation!
+    fn eval_linexpr_interval(*self, expr: *LinExpr) -> Interval {
+        return Interval.exact(expr.constant.*) while expr.terms.is_empty();
+
+        -- 1. Direct difference `u - v + c` checked via DBM!
+        var best = Interval.TOP;
+        if expr.as_diff_plus_const() is (u, v, c)? do {
+            var hi = Bound.pos_inf;
+            var lo = Bound.neg_inf;
+            if self.diff_bound(u, v) is ub? do {
+                hi = Bound.finite(ub).add_hi(.finite(c));
+            }
+            if self.diff_bound(v, u) is rev? do {
+                lo = Bound.finite(rev).neg().add_lo(.finite(c));
+            }
+            best = Interval { lo: lo, hi: hi }
+        }
+
+        -- 2. Direct interval sum of terms.
+        var acc = Interval.exact(expr.constant.*);
+        for i in 0usize..expr.terms.len() {
+            let (v, coeff) = expr.terms[i].*;
+            let iv = self.interval_of(v);
+            acc = acc.add(iv.mul_const(coeff));
+        }
+        best = best.intersect(acc);
+
+        -- 3. Substitute one level of known linear equalities (`v == L`) for cancellation.
+        if not self.lin_eqs.is_empty() {
+            if expr.substitute(self.lin_eqs) is rewritten? do {
+                if rewritten.terms.len() <= expr.terms.len() {
+                    if rewritten.ref.as_diff_plus_const() is (u2, v2, c2)? do {
+                        var hi2 = Bound.pos_inf;
+                        var lo2 = Bound.neg_inf;
+                        if self.diff_bound(u2, v2) is ub2? do {
+                            hi2 = Bound.finite(ub2).add_hi(.finite(c2));
+                        }
+                        if self.diff_bound(v2, u2) is rev2? do {
+                            lo2 = Bound.finite(rev2).neg().add_lo(.finite(c2));
+                        }
+                        best = best.intersect(Interval { lo: lo2, hi: hi2 });
+                    }
+                    var acc2 = Interval.exact(rewritten.constant);
+                    for i in 0usize..rewritten.terms.len() {
+                        let (v2, coeff2) = rewritten.terms[i].*;
+                        acc2 = acc2.add(self.interval_of(v2).mul_const(coeff2));
+                    }
+                    best = best.intersect(acc2);
+                }
+            }
+        }
+        best
+    }
+
+    fn eval_cmp_linexpr(*self, op: RawOp, lhs: *LinExpr, rhs: *LinExpr) -> ?bool {
+        let diff? = lhs.sub(rhs) else { return null; }
+        let iv = self.eval_linexpr_interval(diff.ref);
+        op match {
+            .int_lt or .scalar_lt => {
+                return true while iv.hi.lt(.finite(0i128));
+                return false while iv.lo.ge(.finite(0i128));
+            },
+            .int_le or .scalar_le => {
+                return true while iv.hi.le(.finite(0i128));
+                return false while iv.lo.gt(.finite(0i128));
+            },
+            .int_gt or .scalar_gt => {
+                return true while iv.lo.gt(.finite(0i128));
+                return false while iv.hi.le(.finite(0i128));
+            },
+            .int_ge or .scalar_ge => {
+                return true while iv.lo.ge(.finite(0i128));
+                return false while iv.hi.lt(.finite(0i128));
+            },
+            .int_eq or .scalar_eq => {
+                return true while iv.as_exact() == 0i128;
+                return false while iv.is_proven_nonzero();
+            },
+            .int_ne => {
+                return true while iv.is_proven_nonzero();
+                return false while iv.as_exact() == 0i128;
+            },
+            _ => {},
+        }
+        null
+    }
+
+    -- Refine environment using relational comparison `lhs <op> rhs` (or its negation).
+    fn refine_cmp_linexpr(*self, op: RawOp, lhs: *LinExpr, rhs: *LinExpr, yes: bool) {
+        return while self.unreachable.*;
+        -- Normalize negated operator:
+        let eff = if yes {
+            op
+        } else {
+            op match {
+                .int_eq => RawOp.int_ne,
+                .int_ne => RawOp.int_eq,
+                .int_lt => RawOp.int_ge,
+                .int_ge => RawOp.int_lt,
+                .int_le => RawOp.int_gt,
+                .int_gt => RawOp.int_le,
+                .scalar_lt => RawOp.scalar_ge,
+                .scalar_ge => RawOp.scalar_lt,
+                .scalar_le => RawOp.scalar_gt,
+                .scalar_gt => RawOp.scalar_le,
+                .scalar_eq => RawOp.int_ne,
+                _ => return,
+            }
+        }
+
+        let diff? = lhs.sub(rhs) else { return; }
+        -- Check contradiction immediately.
+        let iv = self.eval_linexpr_interval(diff.ref);
+        eff match {
+            .int_lt or .scalar_lt if iv.lo.ge(.finite(0i128)) => {
+                self.unreachable.* = true;
+                return;
+            },
+            .int_le or .scalar_le if iv.lo.gt(.finite(0i128)) => {
+                self.unreachable.* = true;
+                return;
+            },
+            .int_gt or .scalar_gt if iv.hi.le(.finite(0i128)) => {
+                self.unreachable.* = true;
+                return;
+            },
+            .int_ge or .scalar_ge if iv.hi.lt(.finite(0i128)) => {
+                self.unreachable.* = true;
+                return;
+            },
+            .int_eq or .scalar_eq if iv.is_proven_nonzero() => {
+                self.unreachable.* = true;
+                return;
+            },
+            .int_ne if iv.as_exact() == 0i128 => {
+                self.unreachable.* = true;
+                return;
+            },
+            _ => {},
+        }
+
+        -- Case A: single variable `v + c <op> 0`  <=>  `v <op> -c`
+        if diff.ref.as_var_plus_const() is (v, c)? do {
+            if c.checked_neg() is k? do {
+                eff match {
+                    .int_lt or .scalar_lt => {
+                        if k.checked_sub(1i128) is hi? do {
+                            self.tighten_interval(v, Interval { lo: .neg_inf, hi: .finite(hi) });
+                        }
+                    },
+                    .int_le or .scalar_le => {
+                        self.tighten_interval(v, Interval { lo: .neg_inf, hi: .finite(k) });
+                    },
+                    .int_gt or .scalar_gt => {
+                        if k.checked_add(1i128) is lo? do {
+                            self.tighten_interval(v, Interval { lo: .finite(lo), hi: .pos_inf });
+                        }
+                    },
+                    .int_ge or .scalar_ge => {
+                        self.tighten_interval(v, Interval { lo: .finite(k), hi: .pos_inf });
+                    },
+                    .int_eq or .scalar_eq => {
+                        self.tighten_interval(v, Interval.exact(k));
+                    },
+                    .int_ne => {
+                        if k == 0i128 {
+                            self.set_nonzero(v);
+                        } else if k == -1i128 {
+                            self.set_not_neg_one(v);
+                        } else {
+                            let cur = self.interval_of(v);
+                            if cur.lo == .finite(k) {
+                                if k.checked_add(1i128) is lo? do {
+                                    self.tighten_interval(v, Interval { lo: .finite(lo), hi: cur.hi });
+                                }
+                            } else if cur.hi == .finite(k) {
+                                if k.checked_sub(1i128) is hi? do {
+                                    self.tighten_interval(v, Interval { lo: cur.lo, hi: .finite(hi) });
+                                }
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            return;
+        }
+        -- Symmetric case: `-v + c <op> 0` <=> `v <flip(op)> c`
+        if diff.terms.len() == 1usize {
+            let (v, coeff) = diff.terms[0usize].*;
+            if coeff == -1i128 {
+                let k = diff.constant;
+                let flipped = eff match {
+                    .int_lt => RawOp.int_gt,
+                    .int_le => RawOp.int_ge,
+                    .int_gt => RawOp.int_lt,
+                    .int_ge => RawOp.int_le,
+                    .scalar_lt => RawOp.scalar_gt,
+                    .scalar_le => RawOp.scalar_ge,
+                    .scalar_gt => RawOp.scalar_lt,
+                    .scalar_ge => RawOp.scalar_le,
+                    _ => eff,
+                }
+                let lv = LinExpr.variable(v);
+                let rk = LinExpr.constant(k);
+                self.refine_cmp_linexpr(flipped, lv.ref, rk.ref, true);
+                return;
+            }
+        }
+
+        -- Case B: two-variable difference `u - v + c <op> 0`!
+        if diff.ref.as_diff_plus_const() is (u, v, c)? do {
+            eff match {
+                .int_lt or .scalar_lt => {
+                    -- u - v + c <= -1  <=>  u - v <= -c - 1
+                    if c.checked_neg() is nc? do {
+                        if nc.checked_sub(1i128) is bound? do {
+                            self.add_diff_bound(u, v, bound);
+                        }
+                    }
+                },
+                .int_le or .scalar_le => {
+                    -- u - v + c <= 0  <=>  u - v <= -c
+                    if c.checked_neg() is bound? do {
+                        self.add_diff_bound(u, v, bound);
+                    }
+                },
+                .int_gt or .scalar_gt => {
+                    -- u - v + c >= 1  <=>  v - u <= c - 1
+                    if c.checked_sub(1i128) is bound? do {
+                        self.add_diff_bound(v, u, bound);
+                    }
+                },
+                .int_ge or .scalar_ge => {
+                    -- u - v + c >= 0  <=>  v - u <= c
+                    self.add_diff_bound(v, u, c);
+                },
+                .int_eq or .scalar_eq => {
+                    -- u - v + c == 0  <=>  u == v - c
+                    if c.checked_neg() is offset? do {
+                        self.add_eq_offset(u, v, offset);
+                    }
+                },
+                _ => {},
+            }
+        }
+    }
+
+    -- Sound join (convex hull on intervals, intersection of non-zero/tag/length/DBM facts).
+    fn join(*self, other: *Self) -> Self {
+        return other.copy() while self.unreachable.*;
+        return self.copy() while other.unreachable.*;
+        var out = Self.new();
+
+        -- Preserve shared type domains.
+        for (k, v) in self.type_domains.iter() {
+            let _ = out.type_domains.insert(k.*, v.*);
+        }
+        for (k, v) in other.type_domains.iter() {
+            if out.type_domains.get(k.*).is_none() {
+                let _ = out.type_domains.insert(k.*, v.*);
+            }
+        }
+
+        -- Hull intervals for every variable tracked on either side.
+        for (k, iv_a) in self.intervals.iter() {
+            let iv_b = other.interval_of(k.*);
+            let _ = out.intervals.insert(k.*, iv_a.*.hull(iv_b));
+        }
+        for (k, iv_b) in other.intervals.iter() {
+            if out.intervals.get(k.*).is_none() {
+                let iv_a = self.interval_of(k.*);
+                let _ = out.intervals.insert(k.*, iv_a.hull(iv_b.*));
+            }
+        }
+
+        -- Intersection of non-zero, not-neg-one, tag, and length facts.
+        for (k, v) in self.non_zero.iter() {
+            if v.* and other.is_nonzero(k.*) {
+                let _ = out.non_zero.insert(k.*, true);
+            }
+        }
+        for (k, v) in self.not_neg_one.iter() {
+            if v.* and other.is_not_neg_one(k.*) {
+                let _ = out.not_neg_one.insert(k.*, true);
+            }
+        }
+        for (k, v) in self.tags.iter() {
+            if other.tags.get(k.*) == v.* {
+                let _ = out.tags.insert(k.*, v.*);
+            }
+        }
+        for (k, v) in self.lengths.iter() {
+            if other.lengths.get(k.*) == v.* {
+                let _ = out.lengths.insert(k.*, v.*);
+            }
+        }
+
+        -- Pointwise max of shared DBM constraints `u - v <= max(c1, c2)`.
+        for (key, c1) in self.diff_upper.iter() {
+            if other.diff_upper.get(key.*) is c2? do {
+                let u = dbm_u(key.*);
+                let v = dbm_v(key.*);
+                if out.ref.ensure_dbm_var(u) and out.ref.ensure_dbm_var(v) {
+                    let _ = out.diff_upper.insert(key.*, c1.*.max(c2));
+                }
+            }
+        }
+        out
+    }
+}
+
+-- Prove every component of a `decreases` tuple measure is well-founded (`>= 0` in `Z`).
+pub fn prove_measures_well_founded(env: *ArithEnv, measures: Slice<LinExpr>) -> bool {
+    return false while measures.is_empty();
+    for i in 0usize..measures.len() {
+        let iv = env.eval_linexpr_interval(measures[i]);
+        return false while not iv.is_proven_nonneg();
+    }
+    true
+}
+
+-- Prove strict lexicographic decrease `after <_{lex} before` in `Z`:
+-- there exists component `k` such that for all `j < k`, `after[j] <= before[j]`
+-- AND `after[k] < before[k]`.
+pub fn prove_lex_strict_decrease(
+    env: *ArithEnv,
+    before: Slice<LinExpr>,
+    after: Slice<LinExpr>,
+) -> bool {
+    return false while before.is_empty() or before.len() != after.len();
+    for i in 0usize..before.len() {
+        let diff? = after[i].sub(before[i]) else { return false; }
+        let iv = env.eval_linexpr_interval(diff.ref);
+        -- Strictly decreased at component `i`!
+        return true while iv.hi.lt(.finite(0i128));
+        -- Must be non-increasing (`after[i] <= before[i]`) to continue to next lex component.
+        return false while not iv.hi.le(.finite(0i128));
+    }
+    false
+}
+
+test dbm_transitivity_and_lex_termination_proof {
+    var env = ArithEnv.new();
+    let v_i = 0u32;
+    let v_j = 1u32;
+    let v_n = 2u32;
+    env.ref.seed_type(v_i, Interval.finite(0i128, 1000i128));
+    env.ref.seed_type(v_j, Interval.finite(0i128, 1000i128));
+    env.ref.seed_type(v_n, Interval.finite(0i128, 1000i128));
+
+    -- Refine `i < j` and `j <= n` => proves `i < n` transitively!
+    let ei = LinExpr.variable(v_i);
+    let ej = LinExpr.variable(v_j);
+    let en = LinExpr.variable(v_n);
+    env.ref.refine_cmp_linexpr(RawOp.int_lt, ei.ref, ej.ref, true);
+    env.ref.refine_cmp_linexpr(RawOp.int_le, ej.ref, en.ref, true);
+    std.panic.assert_eq(env.ref.eval_cmp_linexpr(RawOp.int_lt, ei.ref, en.ref), true);
+    std.panic.assert_eq(env.ref.eval_cmp_linexpr(RawOp.int_ge, ei.ref, en.ref), false);
+
+    -- Snapshot `n_before = n`, then decrement `n = n - 1` => proves well-founded strict decrease!
+    let snap = LOOP_SNAP_BASE;
+    env.ref.tighten_interval(v_n, Interval.finite(1i128, 1000i128));
+    env.ref.bind_snapshot(snap, v_n);
+    let one = LinExpr.constant(1i128);
+    let next_n = en.ref.sub(one.ref).unwrap();
+    let next_iv = env.ref.eval_linexpr_interval(next_n.ref);
+    env.ref.assign_val(v_n, next_iv, next_n.ref, false, null, null);
+    let before = [LinExpr.variable(snap)];
+    let after = [LinExpr.variable(v_n)];
+    std.panic.assert(prove_measures_well_founded(env.ref, before.as_slice()));
+    std.panic.assert(prove_lex_strict_decrease(env.ref, before.as_slice(), after.as_slice()));
+}

@@ -3419,6 +3419,11 @@ fn place_hash(p: Place) -> u64 {
 }
 
 impl AliasMemo {
+    fn reset_active(*self) {
+        self.rows.clear();
+        self.active.* = true;
+    }
+
     fn check(
         *self,
         fc: *luna_fcu.Fcu, body: *luna_body_ir.BodyIr, p: Place, link: graphs.Link,

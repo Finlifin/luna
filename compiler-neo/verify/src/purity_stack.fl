@@ -192,7 +192,11 @@ fn controls(body: *BodyIr, graph: *Cfg, scalar: *ScalarFlow, behavior: *Behavior
         }
 
         op match {
-            .loop_op => flags.terminates = false,
+            .loop_op => {
+                if not scalar.loop_terminates(id) {
+                    flags.terminates = false;
+                }
+            },
             .dyn_call => flags.has_dynamic_call = true,
             .effect_using => {
                 behavior.purity.* = 0u8;
@@ -317,6 +321,13 @@ fn controls(body: *BodyIr, graph: *Cfg, scalar: *ScalarFlow, behavior: *Behavior
 fn classify(memory: *MemoryEffects, behavior: *Behavior) {
     let kind = memory.memory_kind();
     var f = behavior.flags.*;
+    if memory.has_volatile_access.* {
+        f.no_free = false;
+        f.no_sync = false;
+        f.no_trap_or_unwind = false;
+        f.terminates = false;
+        behavior.purity.* = 0u8;
+    }
     for i in 0usize..memory.resources.facts.len() {
         let item = memory.resources.facts.get(i).unwrap();
         item.action match {
@@ -366,10 +377,28 @@ fn certify(
     classify(memory, behavior.ref);
     var body_controls = Behavior.identity();
     controls(body, graph, scalar, body_controls.ref)!;
+    if memory.has_volatile_access.* {
+        body_controls.purity = 0u8;
+        body_controls.flags.no_sync = false;
+        body_controls.flags.no_free = false;
+        body_controls.flags.no_trap_or_unwind = false;
+        body_controls.flags.terminates = false;
+    }
     behavior.absorb(body_controls);
 
     if recursive {
-        behavior.recurse();
+        if scalar.has_self_recursion.* and scalar.self_recursion_terminates() {
+            -- Proven self-recursive termination still has unbounded recursion stack depth,
+            -- so clear stack bound while preserving `flags.terminates`.
+            behavior.stack = null;
+        } else {
+            behavior.recurse();
+        }
+    } else if scalar.has_self_recursion.* {
+        behavior.stack = null;
+        if not scalar.self_recursion_terminates() {
+            behavior.flags.terminates = false;
+        }
     }
 
     var flags = behavior.flags;
@@ -420,7 +449,7 @@ fn certify(
                 or not body_controls.flags.no_free);
     return error VerifyErr
         .PurityViolation(
-            impure_site(body, graph, memory, root),
+            memory.volatile_site.*.unwrap_or_else(|| impure_site(body, graph, memory, root)),
         ) while (not sig.comptime_phase.* and sig.pure_call.* and not flags.is_pure)
         or (flags.is_spec and behavior.purity < 3u8)
         or (not sig.comptime_phase.* and (violates_read_only or violates_delegated));

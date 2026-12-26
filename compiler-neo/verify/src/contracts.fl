@@ -443,63 +443,65 @@ fn body_is_alloc_only_cell(body: *BodyIr) -> bool {
 }
 
 fn spec_is_alloc_only_cell(fc: *Fcu, decl: DeclId) -> bool {
-    if fc.decls.body(decl) is guard? do {
-        return body_is_alloc_only_cell(guard.view());
-    }
-    let img? = fc.upstream(decl) else { return false; }
-    let mapped_opt = img.body(decl.raw_u32() - img.decl_base.*)! {
-        _ => return false,
-    }
-    let mapped? = mapped_opt else { return false; }
-    let root_raw = mapped.word(2usize)! {
-        _ => return false,
-    }
-    return false while root_raw == u32.MAX;
-    let n = mapped.expr_count()! {
-        _ => return false,
-    }
-    let envs = mapped.word(7usize)! {
-        _ => return false,
-    }
-    let extra_len = mapped.word(8usize)! {
-        _ => return false,
-    }
-    return false while envs.as(usize) != 0usize and envs.as(usize) != n;
-    let extra_start = 32usize + 6usize * n + envs.as(usize);
-    let cell_code = RawOp.mem_ref_cell_view.code().as(u32);
-    let ret_code = RawOp.return_op.code().as(u32);
-    let unsafe_code = RawOp.unsafe_scope.code().as(u32);
-    let block_code = RawOp.block.code().as(u32);
-    var cur = root_raw.as(usize);
-    for _ in 0usize..16usize {
-        return false while cur >= n;
-        let op_code = mapped.word(32usize + cur)! {
+    if fc.upstream(decl) is img? do {
+        let mapped_opt = img.body(decl.raw_u32() - img.decl_base.*)! {
             _ => return false,
         }
-        let x = mapped.word(32usize + n + 2usize * cur)! {
+        let mapped? = mapped_opt else { return false; }
+        let root_raw = mapped.word(2usize)! {
             _ => return false,
         }
-        let y = mapped.word(32usize + n + 2usize * cur + 1usize)! {
+        return false while root_raw == u32.MAX;
+        let n = mapped.expr_count()! {
             _ => return false,
         }
-        if op_code == cell_code {
-            return x != u32.MAX and y == u32.MAX;
+        let envs = mapped.word(7usize)! {
+            _ => return false,
         }
-        if op_code == ret_code or op_code == unsafe_code {
-            return false while x == u32.MAX;
-            cur = x.as(usize);
-            continue;
+        let extra_len = mapped.word(8usize)! {
+            _ => return false,
         }
-        if op_code == block_code {
-            return false while x == u32.MAX or y.as(usize) >= extra_len.as(usize);
-            let stmt_count = mapped.word(extra_start + y.as(usize))! {
+        return false while envs.as(usize) != 0usize and envs.as(usize) != n;
+        let extra_start = 32usize + 6usize * n + envs.as(usize);
+        let cell_code = RawOp.mem_ref_cell_view.code().as(u32);
+        let ret_code = RawOp.return_op.code().as(u32);
+        let unsafe_code = RawOp.unsafe_scope.code().as(u32);
+        let block_code = RawOp.block.code().as(u32);
+        var cur = root_raw.as(usize);
+        for _ in 0usize..16usize {
+            return false while cur >= n;
+            let op_code = mapped.word(32usize + cur)! {
                 _ => return false,
             }
-            return false while stmt_count != 0u32;
-            cur = x.as(usize);
-            continue;
+            let x = mapped.word(32usize + n + 2usize * cur)! {
+                _ => return false,
+            }
+            let y = mapped.word(32usize + n + 2usize * cur + 1usize)! {
+                _ => return false,
+            }
+            if op_code == cell_code {
+                return x != u32.MAX and y == u32.MAX;
+            }
+            if op_code == ret_code or op_code == unsafe_code {
+                return false while x == u32.MAX;
+                cur = x.as(usize);
+                continue;
+            }
+            if op_code == block_code {
+                return false while x == u32.MAX or y.as(usize) >= extra_len.as(usize);
+                let stmt_count = mapped.word(extra_start + y.as(usize))! {
+                    _ => return false,
+                }
+                return false while stmt_count != 0u32;
+                cur = x.as(usize);
+                continue;
+            }
+            return false;
         }
         return false;
+    }
+    if fc.decls.body(decl) is guard? do {
+        return body_is_alloc_only_cell(guard.view());
     }
     false
 }
@@ -605,11 +607,17 @@ impl luna_body_ir.BodyWordSource for BodyCloneWire {
 }
 
 fn clone_local_body(fc: *Fcu, decl: DeclId) -> ?BodyIr {
-    let guard? = fc.decls.body(decl) else { return null; }
+    return null while fc.upstream(decl).is_some();
     var wire = BodyCloneWire { words: Vec<u32>.with_capacity(64usize) }
-    guard.view().write_words(wire.ref)! {
-        _ => return null,
+    var copied = false;
+    do {
+        if fc.decls.body(decl) is guard? do {
+            if guard.view().write_words(wire.ref) is _! do {
+                copied = true;
+            }
+        }
     }
+    return null while not copied;
     BodyIr.read_words(wire.ref)! {
         _ => return null,
     }

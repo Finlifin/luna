@@ -16,6 +16,8 @@ use places;
 use quote_origins;
 use tests;
 use view_relations;
+use arith_domain;
+use volatile_attrs;
 pub use conformance.requirement;
 pub use contracts.{
     append_view_decision,
@@ -32,7 +34,21 @@ pub use signatures.{append_parametric_roots, append_view_root}
 use alias_domain;
 use graphs;
 use oracle;
-pub use affine_cleanup.{CleanupPlan, ConcreteCleanup, ConcreteDrop, concrete_cleanup, verify_affine_cleanup}
+pub use affine_cleanup.{
+    CleanupPlan,
+    ConcreteCleanup,
+    ConcreteDrop,
+    concrete_cleanup,
+    plan_root_cleanup,
+    verify_affine_cleanup,
+}
+pub use display.{
+    CleanupPlanDisplay,
+    MemoryEffectsDisplay,
+    VerifyErrDisplay,
+    VerifyOutputDisplay,
+    write_sexpr_str,
+}
 pub use scc.uses_local_summary;
 use flow_tests;
 pub use memory_effects.{MemoryEffects, verify_memory_effects}

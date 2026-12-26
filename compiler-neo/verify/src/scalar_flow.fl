@@ -1,13 +1,31 @@
 {-
-    A frame is a persistent list of local refinements. An edge carries a
-    frame index, so straight-line evaluation does not copy the local table
-    for each expression. Different incoming frames widen to unknown. A loop
-    resets its facts at the backedge. Only the stabilized certificates may
-    be consumed by lowering.
+    Path-sensitive relational scalar, bounds, precondition, loop-invariant,
+    and well-founded termination (`decreases`) verifier.
+
+    Built on `arith_domain` (Interval + Difference-Bound Matrix `u - v <= c`
+    + symbolic `LinExpr` equalities). Enforces complete `verified fn`
+    soundness gating (`SND-03`): unproven overflow, division/remainder by
+    zero, OOB index/bit_index/bit_window, call-site arithmetic `requires`,
+    assertions, and unproven loop/self-recursion termination are all rejected.
 -}
-use cfg.{Cfg, EdgeKind, build_cfg}
-use dataflow.Worklist;
-use luna_base.{DeclId, SymId}
+use arith_domain.{
+    ArithEnv,
+    Bound,
+    CALLEE_PARAM_BASE,
+    ENTRY_SNAP_BASE,
+    Interval,
+    LOOP_SNAP_BASE,
+    LOOP_SNAP_STRIDE,
+    LinEq,
+    LinExpr,
+    int_domain,
+    prove_lex_strict_decrease,
+    prove_measures_well_founded,
+}
+use calls.Call;
+use cfg.{Cfg, build_cfg}
+use contracts.extra_expr;
+use luna_base.{DeclId, ExtraSlice, SymId}
 use luna_body_ir.{
     BodyExprView,
     BodyIr,
@@ -18,16 +36,24 @@ use luna_body_ir.{
     LocalMeta,
     MatchArm,
     PatId,
+    PredicateRole,
     RawOp,
     RawPatOp,
     VariantDomain,
 }
+use luna_fcu.Fcu;
 use luna_pool.{RawTermTag, SemanticPool, TermId, TypeRef}
 use passes.VerifyErr;
+use std.collections.HashMap;
 use std.prelude.*;
 
 pub struct ScalarFlow {
     pub elisions: Vec<u32>,
+    pub proven_loops: Vec<u32> = Vec<u32>.new(),
+    pub has_loop: bool = false,
+    pub has_unproven_loop: bool = false,
+    pub has_self_recursion: bool = false,
+    pub has_unproven_self_recursion: bool = false,
 }
 
 impl ScalarFlow {
@@ -35,158 +61,56 @@ impl ScalarFlow {
         let i = id.index() / 32usize;
         i < self.elisions.len() and builtin.math.bit_and(self.elisions[i].*, mask(id)) != 0u32
     }
+
+    pub fn loop_terminates(*self, id: ExprId) -> bool {
+        let i = id.index() / 32usize;
+        i < self.proven_loops.len() and builtin.math.bit_and(self.proven_loops[i].*, mask(id)) != 0u32
+    }
+
+    pub fn self_recursion_terminates(*self) -> bool = not self.has_unproven_self_recursion.*;
 }
 
 fn mask(id: ExprId) -> u32 = 1u32.wrapping_shl(id.raw_u32() % 32u32);
 
-struct Fact {
-    lo: i128 = i128.MIN,
-    hi: i128 = i128.MAX,
-    excludes_zero: bool = false,
+struct ValInfo {
+    iv: Interval = Interval.TOP,
+    lin: ?LinExpr = null,
+    nonzero: bool = false,
     tag: ?u32 = null,
     length: ?u32 = null,
 }
 
-derive Clone, Copy, Eq for Fact;
-
-impl Fact {
-    fn exact(n: i128) -> Self = Self { lo: n, hi: n }
-
-    fn single(self) -> bool = self.lo == self.hi;
-
-    fn nonzero(self) -> bool = self.excludes_zero or self.lo > 0i128 or self.hi < 0i128;
-
-    fn within(self, limit: Self) -> bool = self.lo >= limit.lo and self.hi <= limit.hi;
-}
-
-fn limits(pool: *SemanticPool, core: TermId) -> ?Fact {
-    return Fact { lo: 0i128, hi: 1i128 } while core == TermId.ty_bool;
-    let shape = pool.integer_shape(core)?;
-    return null while shape.width > 128u16 or (not shape.signed and shape.width == 128u16);
-    let width = shape.width.as(u32) - shape.signed.select(1u32, 0u32);
-    let ceiling = i128.MAX.wrapping_shr(127u32 - width);
-    Fact { lo: if shape.signed { -ceiling - 1i128 } else { 0i128 }, hi: ceiling }
-}
-
-struct Binding {
-    local: LocalIdx,
-    fact: Fact,
-    parent: usize,
-}
-
-derive Clone, Copy for Binding;
-
-const EMPTY: usize = usize.MAX;
-
-const UNSEEN: usize = usize.MAX - 1usize;
-
-struct Analysis {
-    frames: Vec<usize>,
-    facts: Vec<Fact>,
-    history: Vec<Binding>,
-    safe: Vec<bool>,
-    invalid: Vec<bool>,
-    work: Worklist,
-}
-
-fn multiply(a: Fact, b: Fact) -> ?Fact {
-    let aa = a.lo.checked_mul(b.lo)?;
-    let ab = a.lo.checked_mul(b.hi)?;
-    let ba = a.hi.checked_mul(b.lo)?;
-    let bb = a.hi.checked_mul(b.hi)?;
-    Fact { lo: aa.min(ab).min(ba).min(bb), hi: aa.max(ab).max(ba).max(bb) }
-}
-
-fn calculate(op: RawOp, a: Fact, b: Fact) -> ?Fact {
-    op match {
-        .int_neg => Fact { lo: 0i128.checked_sub(a.hi)?, hi: 0i128.checked_sub(a.lo)? },
-        .int_add => Fact { lo: a.lo.checked_add(b.lo)?, hi: a.hi.checked_add(b.hi)? },
-        .int_sub => Fact { lo: a.lo.checked_sub(b.hi)?, hi: a.hi.checked_sub(b.lo)? },
-        .int_mul => multiply(a, b),
-        .int_div_trunc if a.single() and b.single() => Fact.exact(a.lo.checked_div(b.lo)?),
-        .int_rem_trunc if a.single() and b.single() => Fact.exact(a.lo.checked_rem(b.lo)?),
-        _ => null,
+impl ValInfo {
+    fn copy(*self) -> Self {
+        Self {
+            iv: self.iv.*,
+            lin: if self.lin is l? do { l.copy() } else { null },
+            nonzero: self.nonzero.*,
+            tag: self.tag.*,
+            length: self.length.*,
+        }
     }
+
+    fn exact(n: i128) -> Self =
+        Self { iv: Interval.exact(n), lin: LinExpr.constant(n), nonzero: n != 0i128 }
+
+    fn single(*self) -> bool = self.iv.as_exact().is_some();
+
+    fn is_nonzero(*self) -> bool = self.nonzero.* or self.iv.is_proven_nonzero();
 }
 
-fn compare(op: RawOp, a: Fact, b: Fact) -> ?bool {
-    let disjoint =
-        a.hi < b.lo
-            or b.hi < a.lo
-            or a.nonzero() and b.single() and b.lo == 0i128
-            or b.nonzero() and a.single() and a.lo == 0i128;
-    op match {
-        .int_eq or .int_ne or .scalar_eq => {
-            return op == RawOp.int_ne while disjoint;
-            return op != RawOp.int_ne while a.single() and b.single();
-        },
-
-        .int_lt or .scalar_lt => {
-            return true while a.hi < b.lo;
-            return false while a.lo >= b.hi;
-        },
-
-        .int_le or .scalar_le => {
-            return true while a.hi <= b.lo;
-            return false while a.lo > b.hi;
-        },
-
-        .int_gt or .scalar_gt => {
-            return true while a.lo > b.hi;
-            return false while a.hi <= b.lo;
-        },
-
-        .int_ge or .scalar_ge => {
-            return true while a.lo >= b.hi;
-            return false while a.hi < b.lo;
-        },
-
-        _ => {},
-    }
-    null
+struct LoopFrame {
+    label: LocalIdx,
+    break_envs: Vec<ArithEnv> = Vec<ArithEnv>.new(),
+    continue_envs: Vec<ArithEnv> = Vec<ArithEnv>.new(),
 }
 
-fn restrict(a: Fact, op: RawOp, v: i128, yes: bool) -> ?Fact {
-    var result = a;
-    op match {
-        .int_eq or .int_ne or .scalar_eq => {
-            if yes != (op == RawOp.int_ne) {
-                return Fact.exact(v);
-            }
-
-            if v == 0i128 {
-                result.excludes_zero = true;
-            }
-
-            if a.lo == v {
-                result.lo = v.checked_add(1i128)?;
-            }
-
-            if a.hi == v {
-                result.hi = v.checked_sub(1i128)?;
-            }
-        },
-
-        .int_lt or .int_ge or .scalar_lt or .scalar_ge => {
-            if yes == ((op matches .int_lt or .scalar_lt)) {
-                result.hi = result.hi.min(v.checked_sub(1i128)?);
-            } else {
-                result.lo = result.lo.max(v);
-            }
-        },
-
-        .int_le or .int_gt or .scalar_le or .scalar_gt => {
-            if yes == ((op matches .int_le or .scalar_le)) {
-                result.hi = result.hi.min(v);
-            } else {
-                result.lo = result.lo.max(v.checked_add(1i128)?);
-            }
-        },
-
-        _ => return null,
-    }
-    return null while result.lo > result.hi;
-    result
+struct LoopHeaderInfo {
+    stmts: Vec<ExprId> = Vec<ExprId>.new(),
+    leading_guard: ?Tuple<ExprId, bool> = null,
+    invariants: Vec<Tuple<ExprId, ExprId>> = Vec<Tuple<ExprId, ExprId>>.new(),
+    decrease_clause: ?Tuple<ExprId, ExprId> = null,
+    start_idx: usize = 0usize,
 }
 
 fn discriminant(body: *BodyIr, ordinal: u32) -> ?u32 {
@@ -204,13 +128,13 @@ fn discriminant(body: *BodyIr, ordinal: u32) -> ?u32 {
     extra[high.as(usize)].*
 }
 
-fn decode_comptime_scalar(pool: *SemanticPool, t: TermId) -> ?Fact {
+fn decode_comptime_scalar(pool: *SemanticPool, t: TermId) -> ?i128 {
     let tag = pool.tag_of(t);
     if tag == RawTermTag.val_bool {
-        return Fact.exact((pool.data_of(t) != 0u32).select(1i128, 0i128));
+        return (pool.data_of(t) != 0u32).select(1i128, 0i128);
     }
     if tag == RawTermTag.val_int {
-        return Fact.exact(pool.data_of(t)'bitvec.as(i32).as(i128));
+        return pool.data_of(t)'bitvec.as(i32).as(i128);
     }
     return null while tag != RawTermTag.val_int_big;
     let header = pool.extra_word(t, 0usize)?;
@@ -218,253 +142,1636 @@ fn decode_comptime_scalar(pool: *SemanticPool, t: TermId) -> ?Fact {
     let limbs = header'bitvec[0..31].as(u32);
     if limbs == 1u32 {
         let mag = pool.extra_word(t, 1usize)?.as(i128);
-        return Fact.exact(if neg { 0i128 - mag } else { mag });
+        return if neg { 0i128 - mag } else { mag }
     }
     if limbs == 2u32 {
         let low = pool.extra_word(t, 1usize)?.as(i128);
         let high = pool.extra_word(t, 2usize)?.as(i128);
         let mag = low + high.wrapping_shl(32u32);
-        return Fact.exact(if neg { 0i128 - mag } else { mag });
+        return if neg { 0i128 - mag } else { mag }
     }
     null
 }
 
-impl Analysis {
-    fn local(*self, frame: usize, idx: LocalIdx, fallback: Fact) -> Fact {
-        var cursor = frame;
-        while cursor != EMPTY {
-            let binding = self.history[cursor].*;
-            return binding.fact while binding.local == idx;
-            cursor = binding.parent;
+fn interval_compare(op: RawOp, a: Interval, a_nz: bool, b: Interval, b_nz: bool) -> ?bool {
+    let a_exact = a.as_exact();
+    let b_exact = b.as_exact();
+    let disjoint =
+        a.hi.lt(b.lo)
+            or b.hi.lt(a.lo)
+            or (a_nz and b_exact == 0i128)
+            or (b_nz and a_exact == 0i128);
+    op match {
+        .int_eq or .int_ne or .scalar_eq => {
+            return op == RawOp.int_ne while disjoint;
+            return op != RawOp.int_ne while a_exact.is_some() and b_exact.is_some() and a_exact == b_exact;
+        },
+        .int_lt or .scalar_lt => {
+            return true while a.hi.lt(b.lo);
+            return false while a.lo.ge(b.hi);
+        },
+        .int_le or .scalar_le => {
+            return true while a.hi.le(b.lo);
+            return false while a.lo.gt(b.hi);
+        },
+        .int_gt or .scalar_gt => {
+            return true while a.lo.gt(b.hi);
+            return false while a.hi.le(b.lo);
+        },
+        .int_ge or .scalar_ge => {
+            return true while a.lo.ge(b.hi);
+            return false while a.hi.lt(b.lo);
+        },
+        _ => {},
+    }
+    null
+}
+
+fn is_non_arith_precondition(body: *BodyIr, id: ExprId) -> bool {
+    let op? = body.op_of(id) else { return true; }
+    return true while op
+        matches .mem_separated
+        or .mem_sub_view
+        or .mem_capability
+        or .mem_reach_static
+        or .mem_reach_subset
+        or .mem_effect_atomic
+        or .mem_effect_join
+        or .mem_spec_nullary
+        or .mem_spec_unary
+        or .mem_ref_cell_view
+        or .mem_view_union
+        or .callback_repeatable
+        or .callback_nonescaping_args
+        or .callback_returns_only;
+    let v = BodyExprView<.body = body> { id: id }
+    v match {
+        .spec_op(_) => true,
+        .call(_) or .call_witness(_) => true,
+        _ => false,
+    }
+}
+
+-- Scan locals modified or address-taken inside an expression subtree.
+fn scan_locals_in_expr(
+    body: *BodyIr,
+    root: ExprId,
+    modified: *Vec<u32>,
+    addr_taken: *Vec<u32>,
+) {
+    var stack = Vec<ExprId>.new();
+    var seen = Vec<bool>.with_capacity(body.expr_count());
+    for _ in 0usize..body.expr_count() {
+        seen.push(false);
+    }
+    stack.push(root);
+    while stack.pop() is id? do {
+        continue while id.index() >= body.expr_count() or seen[id.index()].*;
+        seen[id.index()].* = true;
+        let v = BodyExprView<.body = body> { id: id }
+        v match {
+            .local_write(.bind { local, value }) or .local_write(.assign { local, value }) => {
+                push_unique_u32(modified, local.raw_u32());
+                stack.push(value);
+            },
+            .local_write(.place { local, fields: _, value }) => {
+                push_unique_u32(modified, local.raw_u32());
+                stack.push(value);
+            },
+            .local_write(.pattern { pattern: _, value, guard, otherwise }) => {
+                stack.push(value);
+                if guard is g? do { stack.push(g); }
+                if otherwise is o? do { stack.push(o); }
+            },
+            .memory(.store_field { local, field: _, value }) => {
+                push_unique_u32(modified, local.raw_u32());
+                stack.push(value);
+            },
+            .memory(.store_index { local, index, value }) => {
+                push_unique_u32(modified, local.raw_u32());
+                stack.push(index);
+                stack.push(value);
+            },
+            .memory(.unary { op, value }) => {
+                if op == RawOp.address_of {
+                    if (BodyExprView<.body = body> { id: value }) is .local_read(l) do {
+                        push_unique_u32(addr_taken, l.raw_u32());
+                    }
+                }
+                stack.push(value);
+            },
+            .memory(.write { pointer, value }) => {
+                stack.push(pointer);
+                stack.push(value);
+            },
+            .memory(.field { pointer, ... }) => stack.push(pointer),
+            .memory(.index { value, index }) => {
+                stack.push(value);
+                stack.push(index);
+            },
+            .arithmetic(.unary { value, ... }) or .arithmetic(.convert { value, ... }) or .arithmetic(.slice_bits { value, ... }) => stack.push(value),
+            .arithmetic(.binary { left, right, ... }) => {
+                stack.push(left);
+                stack.push(right);
+            },
+            .arithmetic(.window { value, start, end }) => {
+                stack.push(value);
+                stack.push(start);
+                stack.push(end);
+            },
+            .arithmetic(.store_bits { local, value, ... }) or .arithmetic(.update_bits { local, value, ... }) => {
+                push_unique_u32(modified, local.raw_u32());
+                stack.push(value);
+            },
+            .arithmetic(.write_pointer { pointer, value, ... }) => {
+                stack.push(pointer);
+                stack.push(value);
+            },
+            .control_flow(.block { statements, result, ... }) => {
+                for i in 0usize..statements.len_usize() {
+                    if extra_expr(body, statements, i) is s! do { stack.push(s); }
+                }
+                if result is r? do { stack.push(r); }
+            },
+            .control_flow(.branch { condition, yes, no }) => {
+                stack.push(condition);
+                stack.push(yes);
+                if no is n? do { stack.push(n); }
+            },
+            .control_flow(.cycle { body: inner, ... }) => stack.push(inner),
+            .control_flow(.leave { value: v?, ... }) => stack.push(v),
+            .control_flow(.ret(v?)) => stack.push(v),
+            .control_flow(.scope { child, ... }) => stack.push(child),
+            .control_flow(.select_arm { scrutinee, plan, ... }) => {
+                stack.push(scrutinee);
+                if body.plan_of(plan) is p? do {
+                    for i in p.arms.start_usize()..p.arms.end_usize() {
+                        let arm = body.arms_slice()[i].*;
+                        if arm.reachable {
+                            stack.push(arm.body);
+                        }
+                    }
+                }
+            },
+            .spec_op(.condition_check { condition, ... }) => stack.push(condition),
+            .constant(.present(x)) or .error_op(.propagate(x)) or .error_op(.convert { value: x, ... }) or .take_view(x) or .residual(x) => stack.push(x),
+            .call(.simple { callee, arguments }) => {
+                stack.push(callee);
+                for i in 0usize..arguments.len_usize() {
+                    if extra_expr(body, arguments, i) is a! do { stack.push(a); }
+                }
+            },
+            .call(.general { callee, arguments, environments, ... }) => {
+                stack.push(callee);
+                for i in 0usize..arguments.len_usize() {
+                    if extra_expr(body, arguments, i) is a! do { stack.push(a); }
+                }
+                for i in 0usize..environments.len_usize() {
+                    if extra_expr(body, environments, i) is a! do { stack.push(a); }
+                }
+            },
+            .call(.intrinsic { inputs, ... }) => {
+                for i in 0usize..inputs.len_usize() {
+                    if extra_expr(body, inputs, i) is a! do { stack.push(a); }
+                }
+            },
+            .aggregate(.sequence { items, ... }) => {
+                for i in 0usize..items.len_usize() {
+                    if extra_expr(body, items, i) is a! do { stack.push(a); }
+                }
+            },
+            .aggregate(.record { fields, ... }) or .aggregate(.variant { fields, ... }) => {
+                for i in 0usize..fields.len_usize() {
+                    if extra_expr(body, fields, i) is a! do { stack.push(a); }
+                }
+            },
+            .aggregate(.field { value, ... }) or .aggregate(.named { value, ... }) => stack.push(value),
+            _ => {},
         }
-        fallback
     }
+}
 
-    fn bind(*self, frame: usize, idx: LocalIdx, fact: Fact) -> usize {
-        self.history.push(Binding { local: idx, fact: fact, parent: frame });
-        self.history.len() - 1usize
+fn push_unique_u32(list: *Vec<u32>, v: u32) {
+    for i in 0usize..list.len() {
+        return while list[i].* == v;
     }
+    list.push(v);
+}
 
-    fn on_edge(*self, body: *BodyIr, id: ExprId, kind: EdgeKind, frame: usize) -> ?usize {
-        -- Only the success edge leaves a synchronous check. Refine
-        -- subsequent facts exactly as for the true edge of a branch.
-        if kind == EdgeKind.normal and body.op_of(id) == RawOp.predicate_op {
-            let check = BodyExprView<.body = body> { id: id }
+fn expr_is_break_for(body: *BodyIr, id: ExprId, label: LocalIdx) -> bool {
+    let v = BodyExprView<.body = body> { id: id }
+    v match {
+        .control_flow(.leave { label: target, ... }) => target == label,
+        .control_flow(.block { statements, result, ... }) => {
+            if statements.is_empty() {
+                if result is r? do {
+                    return expr_is_break_for(body, r, label);
+                }
+            } else if statements.len_usize() == 1usize and result.is_none() {
+                if extra_expr(body, statements, 0usize) is s! do {
+                    return expr_is_break_for(body, s, label);
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
 
-            if check is .spec_op(.condition_check { role: _, condition }) do {
-                return self.on_edge(body, condition, .yes, frame);
+fn expr_is_noop(body: *BodyIr, id: ExprId) -> bool {
+    return true while body.op_of(id) == RawOp.unit;
+    let v = BodyExprView<.body = body> { id: id }
+    v match {
+        .control_flow(.block { statements, result, ... }) =>
+            statements.is_empty() and (result.is_none() or expr_is_noop(body, result.unwrap())),
+        _ => false,
+    }
+}
+
+fn inspect_loop_header(body: *BodyIr, label: LocalIdx, loop_body: ExprId) -> LoopHeaderInfo {
+    var info = LoopHeaderInfo {}
+    let v = BodyExprView<.body = body> { id: loop_body }
+    if v is .control_flow(.block { statements, result, ... }) do {
+        for i in 0usize..statements.len_usize() {
+            if extra_expr(body, statements, i) is s! do {
+                info.stmts.push(s);
             }
         }
+        if result is r? do {
+            info.stmts.push(r);
+        }
+    } else {
+        info.stmts.push(loop_body);
+    }
 
-        if kind is .arm(index) do {
-            if self.facts[id.index()].tag.* is tag? do {
-                if discriminant(body, index) is required? do {
-                    return null while tag != required;
+    var idx = 0usize;
+    while idx < info.stmts.len() {
+        let s = info.stmts[idx].*;
+        let sv = BodyExprView<.body = body> { id: s }
+        if sv is .spec_op(.condition_check { role, condition }) do {
+            if role == PredicateRole.loop_invariant {
+                info.invariants.push((s, condition));
+                idx += 1usize;
+                continue;
+            }
+            if role == PredicateRole.loop_decreases and info.decrease_clause.is_none() {
+                info.decrease_clause = (s, condition);
+                idx += 1usize;
+                continue;
+            }
+        }
+        if info.leading_guard.is_none() {
+            if sv is .control_flow(.branch { condition, yes, no }) do {
+                let yes_breaks = expr_is_break_for(body, yes, label);
+                let no_breaks = if no is n? do { expr_is_break_for(body, n, label) } else { false }
+                let yes_noop = expr_is_noop(body, yes);
+                let no_noop = if no is n? do { expr_is_noop(body, n) } else { true }
+                if yes_breaks and no_noop {
+                    info.leading_guard = (condition, false);
+                    info.start_idx = idx + 1usize;
+                    idx += 1usize;
+                    continue;
+                }
+                if no_breaks and yes_noop {
+                    info.leading_guard = (condition, true);
+                    info.start_idx = idx + 1usize;
+                    idx += 1usize;
+                    continue;
+                }
+            }
+        }
+        break;
+    }
+    info
+}
+
+-- Pure expression extraction into mathematical `LinExpr` (GhostMath mode in `Z`)
+-- for `decreases` measures and pure predicate evaluation.
+fn extract_ghost_linexpr(
+    pool: *SemanticPool,
+    body: *BodyIr,
+    id: ExprId,
+    .param_base: ?u32 = null,
+    .depth: u32 = 0u32,
+) -> ?LinExpr {
+    return null while depth >= 24u32 or id.index() >= body.expr_count();
+    let v = BodyExprView<.body = body> { id: id }
+    v match {
+        .constant(c) =>
+            c match {
+                .signed(n) => LinExpr.constant(n.as(i128)),
+                .unsigned(n) => LinExpr.constant(n.as(i128)),
+                .boolean(b) => LinExpr.constant(b.select(1i128, 0i128)),
+                .term(t) => LinExpr.constant(decode_comptime_scalar(pool, t)?),
+                .comptime_value(tr) if tr.env.is_empty() => LinExpr.constant(decode_comptime_scalar(pool, tr.core)?),
+                _ => null,
+            },
+        .local_read(local) => {
+            if param_base is base? do {
+                let locals = body.locals_slice();
+                if local.index() < locals.len() and locals[local.index()].is_param.* and not locals[local.index()].is_env_param.* {
+                    var ord = 0u32;
+                    for k in 0usize..local.index() {
+                        if locals[k].is_param.* and not locals[k].is_env_param.* {
+                            ord += 1u32;
+                        }
+                    }
+                    return LinExpr.variable(base + ord);
+                }
+                return null;
+            }
+            LinExpr.variable(local.raw_u32())
+        },
+        .arithmetic(.unary { op: .int_neg, value }) => {
+            let inner = extract_ghost_linexpr(pool, body, value, .param_base = param_base, .depth = depth + 1u32)?;
+            inner.ref.neg()
+        },
+        .arithmetic(.binary { op, left, right }) => {
+            let l = extract_ghost_linexpr(pool, body, left, .param_base = param_base, .depth = depth + 1u32)?;
+            let r = extract_ghost_linexpr(pool, body, right, .param_base = param_base, .depth = depth + 1u32)?;
+            op match {
+                .int_add => l.ref.add(r.ref),
+                .int_sub => l.ref.sub(r.ref),
+                .int_mul => {
+                    if l.ref.as_constant() is k? do {
+                        return r.ref.scale(k);
+                    }
+                    if r.ref.as_constant() is k? do {
+                        return l.ref.scale(k);
+                    }
+                    null
+                },
+                _ => null,
+            }
+        },
+        .control_flow(.block { statements, result: r?, ... }) if statements.is_empty() =>
+            extract_ghost_linexpr(pool, body, r, .param_base = param_base, .depth = depth + 1u32),
+        .control_flow(.scope { child, ... }) =>
+            extract_ghost_linexpr(pool, body, child, .param_base = param_base, .depth = depth + 1u32),
+        _ => null,
+    }
+}
+
+fn extract_decreases_measures(
+    pool: *SemanticPool,
+    body: *BodyIr,
+    id: ExprId,
+    .param_base: ?u32 = null,
+) -> ?Vec<LinExpr> {
+    var out = Vec<LinExpr>.new();
+    let v = BodyExprView<.body = body> { id: id }
+    if v is .aggregate(.sequence { items, ... }) do {
+        return null while items.is_empty();
+        for i in 0usize..items.len_usize() {
+            let item = extra_expr(body, items, i)! {
+                _ => return null,
+            }
+            let m = extract_ghost_linexpr(pool, body, item, .param_base = param_base)?;
+            out.push(m);
+        }
+        return out;
+    }
+    let single = extract_ghost_linexpr(pool, body, id, .param_base = param_base)?;
+    out.push(single);
+    out
+}
+
+-- Pure boolean predicate evaluation in `env` (for Houdini loop invariants,
+-- entry `requires`, and call-site callee `requires`).
+fn eval_bool_predicate(
+    pool: *SemanticPool,
+    body: *BodyIr,
+    env: *ArithEnv,
+    id: ExprId,
+    .param_base: ?u32 = null,
+    .depth: u32 = 0u32,
+) -> ?bool {
+    return true while env.unreachable.*;
+    return null while depth >= 24u32 or id.index() >= body.expr_count();
+    let v = BodyExprView<.body = body> { id: id }
+    v match {
+        .constant(.boolean(b)) => b,
+        .constant(.term(t)) => {
+            let n = decode_comptime_scalar(pool, t)?;
+            n != 0i128
+        },
+        .local_read(local) => {
+            let var_id = if param_base is base? do {
+                let locals = body.locals_slice();
+                return null while local.index() >= locals.len()
+                    or not locals[local.index()].is_param.*
+                    or locals[local.index()].is_env_param.*;
+                var ord = 0u32;
+                for k in 0usize..local.index() {
+                    if locals[k].is_param.* and not locals[k].is_env_param.* {
+                        ord += 1u32;
+                    }
+                }
+                base + ord
+            } else {
+                local.raw_u32()
+            }
+            let iv = env.interval_of(var_id);
+            return iv.as_exact().unwrap() != 0i128 while iv.as_exact().is_some();
+            return true while env.is_nonzero(var_id);
+            null
+        },
+        .arithmetic(.unary { op: .not_op, value }) => {
+            let inner = eval_bool_predicate(pool, body, env, value, .param_base = param_base, .depth = depth + 1u32)?;
+            not inner
+        },
+        .arithmetic(.binary { op: .and_op, left, right }) => {
+            let l = eval_bool_predicate(pool, body, env, left, .param_base = param_base, .depth = depth + 1u32);
+            return false while l == false;
+            let r = eval_bool_predicate(pool, body, env, right, .param_base = param_base, .depth = depth + 1u32);
+            return false while r == false;
+            return true while l == true and r == true;
+            null
+        },
+        .arithmetic(.binary { op: .or_op, left, right }) => {
+            let l = eval_bool_predicate(pool, body, env, left, .param_base = param_base, .depth = depth + 1u32);
+            return true while l == true;
+            let r = eval_bool_predicate(pool, body, env, right, .param_base = param_base, .depth = depth + 1u32);
+            return true while r == true;
+            return false while l == false and r == false;
+            null
+        },
+        .arithmetic(.binary { op, left, right }) => {
+            if extract_ghost_linexpr(pool, body, left, .param_base = param_base, .depth = depth + 1u32) is lhs? do {
+                if extract_ghost_linexpr(pool, body, right, .param_base = param_base, .depth = depth + 1u32) is rhs? do {
+                    return env.eval_cmp_linexpr(op, lhs.ref, rhs.ref);
+                }
+            }
+            null
+        },
+        .control_flow(.block { statements, result: r?, ... }) if statements.is_empty() =>
+            eval_bool_predicate(pool, body, env, r, .param_base = param_base, .depth = depth + 1u32),
+        .control_flow(.scope { child, ... }) =>
+            eval_bool_predicate(pool, body, env, child, .param_base = param_base, .depth = depth + 1u32),
+        _ => null,
+    }
+}
+
+fn refine_env_with_expr(
+    pool: *SemanticPool,
+    body: *BodyIr,
+    env: *ArithEnv,
+    id: ExprId,
+    yes: bool,
+    .depth: u32 = 0u32,
+) {
+    return while env.unreachable.* or depth >= 24u32 or id.index() >= body.expr_count();
+    let v = BodyExprView<.body = body> { id: id }
+    v match {
+        .constant(.boolean(b)) => {
+            if b != yes {
+                env.unreachable.* = true;
+            }
+        },
+        .local_read(local) => {
+            env.tighten_interval(local.raw_u32(), Interval.exact(yes.select(1i128, 0i128)));
+        },
+        .arithmetic(.unary { op: .not_op, value }) =>
+            refine_env_with_expr(pool, body, env, value, not yes, .depth = depth + 1u32),
+        .arithmetic(.binary { op: .and_op, left, right }) => {
+            if yes {
+                refine_env_with_expr(pool, body, env, left, true, .depth = depth + 1u32);
+                refine_env_with_expr(pool, body, env, right, true, .depth = depth + 1u32);
+            }
+        },
+        .arithmetic(.binary { op: .or_op, left, right }) => {
+            if not yes {
+                refine_env_with_expr(pool, body, env, left, false, .depth = depth + 1u32);
+                refine_env_with_expr(pool, body, env, right, false, .depth = depth + 1u32);
+            }
+        },
+        .arithmetic(.binary { op, left, right }) => {
+            if extract_ghost_linexpr(pool, body, left, .depth = depth + 1u32) is lhs? do {
+                if extract_ghost_linexpr(pool, body, right, .depth = depth + 1u32) is rhs? do {
+                    env.refine_cmp_linexpr(op, lhs.ref, rhs.ref, yes);
+                }
+            }
+        },
+        .control_flow(.block { statements, result: r?, ... }) if statements.is_empty() =>
+            refine_env_with_expr(pool, body, env, r, yes, .depth = depth + 1u32),
+        .control_flow(.scope { child, ... }) =>
+            refine_env_with_expr(pool, body, env, child, yes, .depth = depth + 1u32),
+        _ => {},
+    }
+}
+
+struct Prover {
+    pool: *SemanticPool,
+    body: *BodyIr,
+    fc: ?*Fcu,
+    require_static_assertions: bool,
+    is_verified: bool,
+    in_probe: bool = false,
+    loop_depth: u32 = 0u32,
+    safe: Vec<bool>,
+    invalid: Vec<bool>,
+    unproved: Vec<bool>,
+    proven_loops: Vec<bool>,
+    has_loop: bool = false,
+    has_unproven_loop: bool = false,
+    has_self_recursion: bool = false,
+    has_unproven_self_recursion: bool = false,
+    address_taken: Vec<u32> = Vec<u32>.new(),
+    loop_stack: Vec<LoopFrame> = Vec<LoopFrame>.new(),
+    self_dec_param_measures: ?Vec<LinExpr> = null,
+    self_dec_entry_measures: ?Vec<LinExpr> = null,
+}
+
+impl Prover {
+    fn mark_safe(*self, id: ExprId, ok: bool) {
+        return while self.in_probe.*;
+        let idx = id.index();
+        if not ok {
+            self.safe[idx].* = false;
+        }
+    }
+
+    fn record_check(*self, id: ExprId, is_safe: bool, is_invalid: bool) {
+        return while self.in_probe.*;
+        let idx = id.index();
+        self.safe[idx].* = is_safe;
+        if is_invalid {
+            self.invalid[idx].* = true;
+        } else if self.is_verified.* and not is_safe {
+            self.unproved[idx].* = true;
+        }
+    }
+
+    fn havoc_address_taken(*self, env: *ArithEnv) {
+        for i in 0usize..self.address_taken.len() {
+            env.havoc_var(self.address_taken[i].*);
+        }
+    }
+
+    fn seed_entry_env(*self, env: *ArithEnv) {
+        let locals = self.body.*.locals_slice();
+        var param_ord = 0u32;
+        for i in 0usize..locals.len() {
+            let meta = locals[i].*;
+            continue while meta.is_comptime;
+            if int_domain(self.pool.*, meta.ty.core) is dom? do {
+                env.seed_type(i.as(u32), dom);
+            }
+            if meta.is_param and not meta.is_env_param {
+                if self.self_dec_entry_measures is _? do {
+                    env.bind_snapshot(ENTRY_SNAP_BASE + param_ord, i.as(u32));
+                }
+                param_ord += 1u32;
+            }
+        }
+        -- Refine entry environment with the function's own arithmetic `requires` clauses!
+        let pre = self.body.*.contracts.requires_exprs.*;
+        for i in 0usize..pre.len_usize() {
+            if extra_expr(self.body.*, pre, i) is cond! do {
+                continue while is_non_arith_precondition(self.body.*, cond);
+                refine_env_with_expr(self.pool.*, self.body.*, env, cond, true);
+            }
+        }
+    }
+
+    fn check_callee_requires_in_body(
+        *self,
+        env: *ArithEnv,
+        call_id: ExprId,
+        callee_body: *BodyIr,
+        args: Slice<ValInfo>,
+    ) {
+        return while self.in_probe.* or env.unreachable.*;
+        let pre = callee_body.contracts.requires_exprs.*;
+        return while pre.is_empty();
+
+        var eval_env = env.copy();
+        let locals = callee_body.locals_slice();
+        var param_ord = 0usize;
+        for i in 0usize..locals.len() {
+            let meta = locals[i].*;
+            continue while not meta.is_param or meta.is_env_param;
+            let synth = CALLEE_PARAM_BASE + param_ord.as(u32);
+            if int_domain(self.pool.*, meta.ty.core) is dom? do {
+                eval_env.ref.seed_type(synth, dom);
+            }
+            if param_ord < args.len() {
+                let av = args[param_ord];
+                let lin_ptr: ?*LinExpr = if av.lin is l? do { l } else { null }
+                eval_env.ref.assign_val(synth, av.iv.*, lin_ptr, av.nonzero.*, av.tag.*, av.length.*);
+            }
+            param_ord += 1usize;
+        }
+
+        for i in 0usize..pre.len_usize() {
+            let cond = extra_expr(callee_body, pre, i)! {
+                _ => continue,
+            }
+            continue while is_non_arith_precondition(callee_body, cond);
+            let verdict =
+                eval_bool_predicate(self.pool.*, callee_body, eval_env.ref, cond, .param_base = CALLEE_PARAM_BASE);
+            if verdict == false {
+                -- Statically false callee `requires` fails with E7504 in ALL functions!
+                self.unproved[call_id.index()].* = true;
+            } else if verdict.is_none() and self.is_verified.* {
+                -- Unproven callee `requires` fails with E7504 in `verified fn`!
+                self.unproved[call_id.index()].* = true;
+            }
+        }
+    }
+
+    fn check_self_recursion(*self, env: *ArithEnv, call_id: ExprId, args: Slice<ValInfo>) {
+        return while self.in_probe.*;
+        self.has_self_recursion.* = true;
+        return while env.unreachable.*;
+        let param_measures? = self.self_dec_param_measures else {
+            self.has_unproven_self_recursion.* = true;
+            if self.is_verified.* {
+                self.unproved[call_id.index()].* = true;
+            }
+            return;
+        }
+        let entry_measures? = self.self_dec_entry_measures else {
+            self.has_unproven_self_recursion.* = true;
+            if self.is_verified.* {
+                self.unproved[call_id.index()].* = true;
+            }
+            return;
+        }
+
+        if not prove_measures_well_founded(env, entry_measures.as_slice()) {
+            self.has_unproven_self_recursion.* = true;
+            if self.is_verified.* {
+                self.unproved[call_id.index()].* = true;
+            }
+            return;
+        }
+
+        -- Build substitution `param_local -> arg_lin` for each formal parameter.
+        var subst = Vec<LinEq>.new();
+        let locals = self.body.*.locals_slice();
+        var ord = 0usize;
+        for i in 0usize..locals.len() {
+            let meta = locals[i].*;
+            continue while not meta.is_param or meta.is_env_param;
+            if ord < args.len() {
+                if args[ord].lin is arg_lin? do {
+                    subst.push(LinEq { lhs: i.as(u32), expr: arg_lin.copy() });
+                } else if args[ord].iv.as_exact() is exact? do {
+                    subst.push(LinEq { lhs: i.as(u32), expr: LinExpr.constant(exact) });
+                }
+            }
+            ord += 1usize;
+        }
+
+        var call_measures = Vec<LinExpr>.with_capacity(param_measures.len());
+        for i in 0usize..param_measures.len() {
+            let m = param_measures[i];
+            -- Every local mentioned in `m` must have a linear argument expression!
+            for j in 0usize..m.terms.len() {
+                let (v, _) = m.terms[j].*;
+                var found = false;
+                for k in 0usize..subst.len() {
+                    if subst[k].lhs.* == v {
+                        found = true;
+                        break;
+                    }
+                }
+                if not found {
+                    self.has_unproven_self_recursion.* = true;
+                    if self.is_verified.* {
+                        self.unproved[call_id.index()].* = true;
+                    }
+                    return;
+                }
+            }
+            let cm? = m.substitute(subst.ref) else {
+                self.has_unproven_self_recursion.* = true;
+                if self.is_verified.* {
+                    self.unproved[call_id.index()].* = true;
+                }
+                return;
+            }
+            call_measures.push(cm);
+        }
+
+        if not prove_lex_strict_decrease(env, entry_measures.as_slice(), call_measures.as_slice()) {
+            self.has_unproven_self_recursion.* = true;
+            if self.is_verified.* {
+                self.unproved[call_id.index()].* = true;
+            }
+        }
+    }
+
+    fn probe_loop_back_edges(
+        *self,
+        label: LocalIdx,
+        start_env: ArithEnv,
+        stmts: Slice<ExprId>,
+    ) -> Vec<ArithEnv> {
+        let saved_probe = self.in_probe.*;
+        self.in_probe.* = true;
+        var saved_loops = Vec<LoopFrame>.new();
+        while self.loop_stack.pop() is f? do {
+            saved_loops.push(f);
+        }
+        self.loop_stack.push(LoopFrame { label: label });
+
+        var env = start_env;
+        for i in 0usize..stmts.len() {
+            break while env.unreachable;
+            let _ = self.walk_expr(env.ref, stmts[i].*);
+        }
+
+        var back_edges = Vec<ArithEnv>.new();
+        if self.loop_stack.pop() is frame? do {
+            var f = frame;
+            while f.continue_envs.pop() is ce? do {
+                if not ce.unreachable {
+                    back_edges.push(ce);
+                }
+            }
+        }
+        if not env.unreachable {
+            back_edges.push(env);
+        }
+
+        while saved_loops.pop() is f? do {
+            self.loop_stack.push(f);
+        }
+        self.in_probe.* = saved_probe;
+        back_edges
+    }
+
+    fn verify_loop(*self, env: *ArithEnv, loop_id: ExprId, label: LocalIdx, loop_body: ExprId) -> ValInfo {
+        let entry_env = env.copy();
+        var modified = Vec<u32>.new();
+        var loop_addr = Vec<u32>.new();
+        scan_locals_in_expr(self.body.*, loop_body, modified.ref, loop_addr.ref);
+
+        var havoc_env = env.copy();
+        for i in 0usize..modified.len() {
+            havoc_env.ref.havoc_var(modified[i].*);
+        }
+        for i in 0usize..self.address_taken.len() {
+            havoc_env.ref.havoc_var(self.address_taken[i].*);
+        }
+        for i in 0usize..loop_addr.len() {
+            havoc_env.ref.havoc_var(loop_addr[i].*);
+        }
+
+        if self.in_probe.* {
+            self.loop_stack.push(LoopFrame { label: label });
+            var iter_env = havoc_env;
+            let _ = self.walk_expr(iter_env.ref, loop_body);
+            var exit_env = ArithEnv.unreachable_env();
+            if self.loop_stack.pop() is frame? do {
+                for i in 0usize..frame.break_envs.len() {
+                    exit_env = exit_env.ref.join(frame.break_envs[i]);
+                }
+            }
+            env.* = exit_env;
+            return ValInfo {}
+        }
+
+        self.has_loop.* = true;
+        let header = inspect_loop_header(self.body.*, label, loop_body);
+
+        -- 1. Houdini inductive subset verification for top-level `loop_invariant` clauses.
+        var active_header_invs = Vec<Tuple<ExprId, ExprId>>.new();
+        for i in 0usize..header.invariants.len() {
+            let (pe, cond) = header.invariants[i].*;
+            if eval_bool_predicate(self.pool.*, self.body.*, entry_env.ref, cond) == true {
+                active_header_invs.push((pe, cond));
+            }
+        }
+        if not active_header_invs.is_empty() {
+            let max_rounds = active_header_invs.len() + 1usize;
+            for _ in 0usize..max_rounds {
+                var test_env = havoc_env.copy();
+                for i in 0usize..active_header_invs.len() {
+                    let (_, cond) = active_header_invs[i].*;
+                    refine_env_with_expr(self.pool.*, self.body.*, test_env.ref, cond, true);
+                }
+                let back_edges = self.probe_loop_back_edges(label, test_env, header.stmts.as_slice());
+                let prev_len = active_header_invs.len();
+                var keep = 0usize;
+                for i in 0usize..active_header_invs.len() {
+                    let (pe, cond) = active_header_invs[i].*;
+                    var all_hold = true;
+                    for j in 0usize..back_edges.len() {
+                        if eval_bool_predicate(self.pool.*, self.body.*, back_edges[j], cond) != true {
+                            all_hold = false;
+                            break;
+                        }
+                    }
+                    if all_hold {
+                        active_header_invs[keep].* = (pe, cond);
+                        keep += 1usize;
+                    }
+                }
+                active_header_invs.truncate(keep);
+                break while active_header_invs.len() == prev_len;
+            }
+        }
+        for i in 0usize..active_header_invs.len() {
+            let (pe, _) = active_header_invs[i].*;
+            self.safe[pe.index()].* = true;
+        }
+
+        -- Body-only invariants (hold under leading guard).
+        var active_body_invs = Vec<Tuple<ExprId, ExprId>>.new();
+        if header.leading_guard is (guard_cond, cont_truth)? do {
+            var guarded_entry = entry_env.copy();
+            refine_env_with_expr(self.pool.*, self.body.*, guarded_entry.ref, guard_cond, cont_truth);
+            for i in 0usize..header.invariants.len() {
+                let (pe, cond) = header.invariants[i].*;
+                continue while self.safe[pe.index()].*;
+                if eval_bool_predicate(self.pool.*, self.body.*, guarded_entry.ref, cond) == true {
+                    active_body_invs.push((pe, cond));
+                }
+            }
+            if not active_body_invs.is_empty() {
+                let max_rounds = active_body_invs.len() + 1usize;
+                for _ in 0usize..max_rounds {
+                    var test_env = havoc_env.copy();
+                    for i in 0usize..active_header_invs.len() {
+                        let (_, cond) = active_header_invs[i].*;
+                        refine_env_with_expr(self.pool.*, self.body.*, test_env.ref, cond, true);
+                    }
+                    refine_env_with_expr(self.pool.*, self.body.*, test_env.ref, guard_cond, cont_truth);
+                    for i in 0usize..active_body_invs.len() {
+                        let (_, cond) = active_body_invs[i].*;
+                        refine_env_with_expr(self.pool.*, self.body.*, test_env.ref, cond, true);
+                    }
+                    let back_edges = self.probe_loop_back_edges(label, test_env, header.stmts.as_slice());
+                    let prev_len = active_body_invs.len();
+                    var keep = 0usize;
+                    for i in 0usize..active_body_invs.len() {
+                        let (pe, cond) = active_body_invs[i].*;
+                        var all_hold = true;
+                        for j in 0usize..back_edges.len() {
+                            var be_g = back_edges[j].copy();
+                            refine_env_with_expr(self.pool.*, self.body.*, be_g.ref, guard_cond, cont_truth);
+                            if eval_bool_predicate(self.pool.*, self.body.*, be_g.ref, cond) != true {
+                                all_hold = false;
+                                break;
+                            }
+                        }
+                        if all_hold {
+                            active_body_invs[keep].* = (pe, cond);
+                            keep += 1usize;
+                        }
+                    }
+                    active_body_invs.truncate(keep);
+                    break while active_body_invs.len() == prev_len;
+                }
+                for i in 0usize..active_body_invs.len() {
+                    let (pe, _) = active_body_invs[i].*;
+                    self.safe[pe.index()].* = true;
                 }
             }
         }
 
-        return frame while kind != EdgeKind.yes
-            and kind != EdgeKind.no
-            and not (kind matches .guard_miss(_));
-        let yes = kind == EdgeKind.yes;
-        let fact = self.facts[id.index()].*;
+        -- 2. Well-founded `decreases` termination proof across every reachable back-edge.
+        var loop_proven = false;
+        if header.decrease_clause is (dec_pred_e, dec_measure_e)? do {
+            var dec_env = havoc_env.copy();
+            for i in 0usize..active_header_invs.len() {
+                let (_, cond) = active_header_invs[i].*;
+                refine_env_with_expr(self.pool.*, self.body.*, dec_env.ref, cond, true);
+            }
+            if header.leading_guard is (guard_cond, cont_truth)? do {
+                refine_env_with_expr(self.pool.*, self.body.*, dec_env.ref, guard_cond, cont_truth);
+            }
+            for i in 0usize..active_body_invs.len() {
+                let (_, cond) = active_body_invs[i].*;
+                refine_env_with_expr(self.pool.*, self.body.*, dec_env.ref, cond, true);
+            }
 
-        if body.ty_of(id).unwrap().core == TermId.ty_bool and fact.single() and yes != fact.nonzero() {
-            return null;
-        }
-
-        let cond = BodyExprView<.body = body> { id: id }
-        if cond is .local_read(local) do {
-            return self.bind(frame, local, Fact.exact(yes.select(1i128, 0i128)));
-        }
-
-        if cond is .arithmetic(.binary { op, left, right }) do {
-            let lhs = BodyExprView<.body = body> { id: left }
-            let rhs = BodyExprView<.body = body> { id: right }
-
-            if lhs is .local_read(local) do {
-                let b = self.facts[right.index()].*;
-                if b.single() and rhs matches .constant(_) {
-                    if restrict(self.facts[left.index()].*, op, b.lo, yes) is adjusted? do {
-                        return self.bind(frame, local, adjusted);
+            if extract_decreases_measures(self.pool.*, self.body.*, dec_measure_e) is after_measures? do {
+                let snap_base = LOOP_SNAP_BASE + self.loop_depth.* * LOOP_SNAP_STRIDE;
+                var rename = HashMap<u32, u32>.new();
+                var next_snap = 0u32;
+                var snap_ok = true;
+                for i in 0usize..after_measures.len() {
+                    let m = after_measures[i];
+                    for j in 0usize..m.terms.len() {
+                        let (loc, _) = m.terms[j].*;
+                        continue while rename.get(loc).is_some();
+                        if next_snap >= LOOP_SNAP_STRIDE {
+                            snap_ok = false;
+                            break;
+                        }
+                        let snap = snap_base + next_snap;
+                        next_snap += 1u32;
+                        dec_env.ref.bind_snapshot(snap, loc);
+                        let _ = rename.insert(loc, snap);
+                    }
+                }
+                if snap_ok {
+                    var before_measures = Vec<LinExpr>.with_capacity(after_measures.len());
+                    var rename_ok = true;
+                    for i in 0usize..after_measures.len() {
+                        if after_measures[i].rename_vars(rename.ref) is bm? do {
+                            before_measures.push(bm);
+                        } else {
+                            rename_ok = false;
+                            break;
+                        }
+                    }
+                    if rename_ok {
+                        var tail_stmts = Vec<ExprId>.new();
+                        for s_i in header.start_idx..header.stmts.len() {
+                            tail_stmts.push(header.stmts[s_i].*);
+                        }
+                        let back_edges = self.probe_loop_back_edges(label, dec_env, tail_stmts.as_slice());
+                        var all_ok = true;
+                        for j in 0usize..back_edges.len() {
+                            let be = back_edges[j];
+                            if
+                                not prove_measures_well_founded(be, before_measures.as_slice())
+                                    or not prove_lex_strict_decrease(
+                                        be,
+                                        before_measures.as_slice(),
+                                        after_measures.as_slice(),
+                                    )
+                            {
+                                all_ok = false;
+                                break;
+                            }
+                        }
+                        if all_ok {
+                            loop_proven = true;
+                            self.proven_loops[loop_id.index()].* = true;
+                            self.safe[dec_pred_e.index()].* = true;
+                        }
                     }
                 }
             }
         }
-        frame
+
+        if not loop_proven {
+            self.has_unproven_loop.* = true;
+            if self.is_verified.* {
+                self.unproved[loop_id.index()].* = true;
+            }
+        }
+
+        -- 3. Single real walk of `loop_body` with proven header invariants active.
+        var body_env = havoc_env;
+        for i in 0usize..active_header_invs.len() {
+            let (_, cond) = active_header_invs[i].*;
+            refine_env_with_expr(self.pool.*, self.body.*, body_env.ref, cond, true);
+        }
+        self.loop_depth.* += 1u32;
+        self.loop_stack.push(LoopFrame { label: label });
+        let _ = self.walk_expr(body_env.ref, loop_body);
+        self.loop_depth.* -= 1u32;
+
+        var exit_env = ArithEnv.unreachable_env();
+        if self.loop_stack.pop() is frame? do {
+            for i in 0usize..frame.break_envs.len() {
+                exit_env = exit_env.ref.join(frame.break_envs[i]);
+            }
+        }
+        env.* = exit_env;
+        ValInfo {}
     }
 
-    fn numeric(
+    fn eval_binary(
         *self,
-        pool: *SemanticPool,
-        body: *BodyIr,
+        env: *ArithEnv,
         id: ExprId,
         op: RawOp,
         left: ExprId,
-        rhs: ?ExprId,
-    ) -> Fact {
-        let a = self.facts[left.index()].*;
-        let b = self.facts[rhs.unwrap_or(left).index()].*;
+        right: ExprId,
+        a: *ValInfo,
+        b: *ValInfo,
+    ) -> ValInfo {
+        let pool = self.pool.*;
+        let body = self.body.*;
         let ty = body.ty_of(id).unwrap().core;
-        let index = id.index();
 
-        if (op matches .bit_index or .index) {
-            var length = a.length;
+        if op == RawOp.bit_index or op == RawOp.index {
+            var length = a.length.*;
             let source = body.ty_of(left).unwrap().core;
-
             if op == RawOp.bit_index and pool.tag_of(source) == RawTermTag.primitive_bitvec {
                 length = pool.data_of(source);
             }
-
             if length is size? do {
-                self.safe[index].* = b.lo >= 0i128 and b.hi < size.as(i128);
-                self.invalid[index].* = b.hi < 0i128 or b.lo >= size.as(i128);
+                let hi_bound = Bound.finite(size.as(i128));
+                let is_safe = b.iv.lo.ge(.finite(0i128)) and b.iv.hi.lt(hi_bound);
+                let is_invalid = b.iv.hi.lt(.finite(0i128)) or b.iv.lo.ge(hi_bound);
+                self.record_check(id, is_safe, is_invalid);
+            } else {
+                self.record_check(id, false, false);
             }
-
-            return Fact {}
+            return ValInfo { iv: int_domain(pool, ty).unwrap_or(Interval.TOP) }
         }
+
+        if op == RawOp.and_op {
+            if a.iv.as_exact() == 0i128 or b.iv.as_exact() == 0i128 {
+                return ValInfo.exact(0i128);
+            }
+            if a.is_nonzero() and b.is_nonzero() {
+                return ValInfo.exact(1i128);
+            }
+            return ValInfo { iv: Interval.finite(0i128, 1i128) }
+        }
+        if op == RawOp.or_op {
+            if a.is_nonzero() or b.is_nonzero() {
+                return ValInfo.exact(1i128);
+            }
+            if a.iv.as_exact() == 0i128 and b.iv.as_exact() == 0i128 {
+                return ValInfo.exact(0i128);
+            }
+            return ValInfo { iv: Interval.finite(0i128, 1i128) }
+        }
+
         let left_ty = body.ty_of(left).unwrap().core;
         let is_int_cmp = op matches .int_eq or .int_ne or .int_lt or .int_le or .int_gt or .int_ge;
         let ptr_sized_int = left_ty == TermId.ty_usize or left_ty == TermId.ty_isize;
-        if
-            (is_int_cmp
-                or (op
-                    matches .float_neg
-                    or .float_add
-                    or .float_sub
-                    or .float_mul
-                    or .float_div
-                    or .float_rem
-                    or .scalar_eq
-                    or .template_eq
-                    or .scalar_le
-                    or .scalar_lt
-                    or .scalar_gt
-                    or .scalar_ge))
-                and limits(pool, left_ty).is_none()
-                and not (is_int_cmp and ptr_sized_int)
-        {
-            return Fact {}
-        }
+        let is_cmp =
+            is_int_cmp
+                or (op matches .scalar_eq or .scalar_le or .scalar_lt or .scalar_gt or .scalar_ge);
 
-        if compare(op, a, b) is known? do {
-            return Fact.exact(known.select(1i128, 0i128));
-        }
-
-        let range? = limits(pool, ty) else { return Fact {} }
-        if
-            not (op
-                matches .int_neg or .int_add or .int_sub or .int_mul or .int_div_trunc or .int_rem_trunc)
-        {
-            return range;
-        }
-
-        if (op matches .int_div_trunc or .int_rem_trunc) {
-            let overflow = range.lo < 0i128 and a.lo <= range.lo and b.lo <= -1i128 and b.hi >= -1i128;
-            self.safe[index].* = b.nonzero() and not overflow;
-            self.invalid[index].* = b.single() and (b.lo == 0i128 or a.single() and overflow);
-
-            return calculate(op, a, b).unwrap_or(range);
-        }
-        if calculate(op, a, b) is r? do {
-            self.safe[index].* = r.within(range);
-            self.invalid[index].* = r.lo > range.hi or r.hi < range.lo;
-
-            if r.within(range) {
-                return r;
+        if is_cmp {
+            if int_domain(pool, left_ty).is_none() and not (is_int_cmp and ptr_sized_int) {
+                return ValInfo {}
             }
-        } else {
-            self.invalid[index].* = a.single() and b.single();
+            -- First try DBM relational comparison on linear expressions!
+            if a.lin is al? and b.lin is bl? do {
+                if env.eval_cmp_linexpr(op, al, bl) is known? do {
+                    return ValInfo.exact(known.select(1i128, 0i128));
+                }
+            }
+            -- Fallback to interval comparison.
+            if interval_compare(op, a.iv.*, a.is_nonzero(), b.iv.*, b.is_nonzero()) is known? do {
+                return ValInfo.exact(known.select(1i128, 0i128));
+            }
+            return ValInfo { iv: Interval.finite(0i128, 1i128) }
         }
-        range
+
+        let range? = int_domain(pool, ty) else { return ValInfo {} }
+        if not (op matches .int_add or .int_sub or .int_mul or .int_div_trunc or .int_rem_trunc) {
+            return ValInfo { iv: range }
+        }
+
+        if op == RawOp.int_div_trunc or op == RawOp.int_rem_trunc {
+            let b_nz = b.is_nonzero();
+            let may_min_div_neg1 =
+                range.lo.lt(.finite(0i128))
+                    and a.iv.lo.le(range.lo)
+                    and b.iv.lo.le(.finite(-1i128))
+                    and b.iv.hi.ge(.finite(-1i128));
+            let is_safe = b_nz and not may_min_div_neg1;
+            let b_zero = b.iv.as_exact() == 0i128;
+            let exact_min_neg1 =
+                a.iv.as_exact().is_some()
+                    and b.iv.as_exact() == -1i128
+                    and range.lo == a.iv.lo.*;
+            let is_invalid = b_zero or exact_min_neg1;
+            self.record_check(id, is_safe, is_invalid);
+            if a.iv.as_exact() is av? and b.iv.as_exact() is bv? do {
+                if bv != 0i128 and not exact_min_neg1 {
+                    let res = if op == RawOp.int_div_trunc {
+                        av.checked_div(bv)
+                    } else {
+                        av.checked_rem(bv)
+                    }
+                    if res is rv? do {
+                        return ValInfo.exact(rv);
+                    }
+                }
+            }
+            return ValInfo { iv: range }
+        }
+
+        -- `int_add`, `int_sub`, `int_mul`:
+        var math_iv = op match {
+            .int_add => a.iv.add(b.iv.*),
+            .int_sub => a.iv.sub(b.iv.*),
+            .int_mul => a.iv.mul(b.iv.*),
+            _ => Interval.TOP,
+        }
+        var lin_opt: ?LinExpr = null;
+        if a.lin is al? and b.lin is bl? do {
+            lin_opt = op match {
+                .int_add => al.add(bl),
+                .int_sub => al.sub(bl),
+                .int_mul =>
+                    if al.as_constant() is k? do {
+                        bl.scale(k)
+                    } else if bl.as_constant() is k? do {
+                        al.scale(k)
+                    } else {
+                        null
+                    },
+                _ => null,
+            }
+            if lin_opt is l? do {
+                math_iv = math_iv.intersect(env.eval_linexpr_interval(l.ref));
+                let is_safe = not math_iv.is_empty() and math_iv.is_subset_of(range);
+                let is_invalid =
+                    not math_iv.is_empty() and (math_iv.lo.gt(range.hi) or math_iv.hi.lt(range.lo));
+                self.record_check(id, is_safe, is_invalid);
+                if is_safe {
+                    return ValInfo {
+                        iv: math_iv,
+                        lin: l,
+                        nonzero: math_iv.is_proven_nonzero(),
+                    }
+                }
+                return ValInfo { iv: range }
+            }
+        }
+        let is_safe = not math_iv.is_empty() and math_iv.is_subset_of(range);
+        let is_invalid =
+            not math_iv.is_empty() and (math_iv.lo.gt(range.hi) or math_iv.hi.lt(range.lo));
+        self.record_check(id, is_safe, is_invalid);
+        if is_safe {
+            return ValInfo {
+                iv: math_iv,
+                lin: null,
+                nonzero: math_iv.is_proven_nonzero(),
+            }
+        }
+        ValInfo { iv: range }
     }
 
-    fn step(
-        *self,
-        pool: *SemanticPool,
-        body: *BodyIr,
-        id: ExprId,
-        .require_static_assertions: bool = true,
-    ) -> usize {
-        let i = id.index();
-        var frame = self.frames[i].*;
-        let range = limits(pool, body.ty_of(id).unwrap().core).unwrap_or(Fact {});
-        self.safe[i].* = false;
-        self.invalid[i].* = false;
+    fn eval_unary(*self, env: *ArithEnv, id: ExprId, op: RawOp, a: *ValInfo) -> ValInfo {
+        let pool = self.pool.*;
+        let ty = self.body.*.ty_of(id).unwrap().core;
+        if op == RawOp.not_op {
+            if a.iv.as_exact() is v? do {
+                return ValInfo.exact((v == 0i128).select(1i128, 0i128));
+            }
+            return ValInfo { iv: Interval.finite(0i128, 1i128) }
+        }
+        let range? = int_domain(pool, ty) else { return ValInfo {} }
+        if op != RawOp.int_neg {
+            return ValInfo { iv: range }
+        }
+        var math_iv = a.iv.neg();
+        let lin_opt: ?LinExpr = if a.lin is al? do { al.neg() } else { null }
+        if lin_opt is l? do {
+            math_iv = math_iv.intersect(env.eval_linexpr_interval(l.ref));
+            let is_safe = not math_iv.is_empty() and math_iv.is_subset_of(range);
+            let is_invalid =
+                not math_iv.is_empty() and (math_iv.lo.gt(range.hi) or math_iv.hi.lt(range.lo));
+            self.record_check(id, is_safe, is_invalid);
+            if is_safe {
+                return ValInfo { iv: math_iv, lin: l, nonzero: math_iv.is_proven_nonzero() }
+            }
+            return ValInfo { iv: range }
+        }
+        let is_safe = not math_iv.is_empty() and math_iv.is_subset_of(range);
+        let is_invalid =
+            not math_iv.is_empty() and (math_iv.lo.gt(range.hi) or math_iv.hi.lt(range.lo));
+        self.record_check(id, is_safe, is_invalid);
+        if is_safe {
+            return ValInfo { iv: math_iv, lin: null, nonzero: math_iv.is_proven_nonzero() }
+        }
+        ValInfo { iv: range }
+    }
 
-        var result = range;
+    fn walk_expr(*self, env: *ArithEnv, id: ExprId) -> ValInfo {
+        return ValInfo {} while env.unreachable.* or id.index() >= self.body.*.expr_count();
+        let body = self.body.*;
+        let pool = self.pool.*;
+        let range = int_domain(pool, body.ty_of(id).unwrap().core).unwrap_or(Interval.TOP);
         let view = BodyExprView<.body = body> { id: id }
+
         view match {
-            .constant(
-                c,
-            ) =>
+            .constant(c) =>
                 c match {
-                    .signed(n) => result = Fact.exact(n.as(i128)),
-                    .unsigned(n) => result = Fact.exact(n.as(i128)),
-                    .boolean(v) => result = Fact.exact(v.select(1i128, 0i128)),
-                    .present(_) => result.tag = 1u32,
-                    .absent => result.tag = 0u32,
-                    .term(t) => {
+                    .signed(n) => ValInfo.exact(n.as(i128)),
+                    .unsigned(n) => ValInfo.exact(n.as(i128)),
+                    .boolean(v) => ValInfo.exact(v.select(1i128, 0i128)),
+                    .present(inner) => {
+                        let _ = self.walk_expr(env, inner);
+                        ValInfo { iv: range, tag: 1u32 }
+                    },
+                    .absent => ValInfo { iv: range, tag: 0u32 },
+                    .term(t) =>
                         if decode_comptime_scalar(pool, t) is exact? do {
-                            result = exact;
-                        }
-                    },
-                    .comptime_value(tr) if tr.env.is_empty() => {
+                            ValInfo.exact(exact)
+                        } else {
+                            ValInfo { iv: range }
+                        },
+                    .comptime_value(tr) if tr.env.is_empty() =>
                         if decode_comptime_scalar(pool, tr.core) is exact? do {
-                            result = exact;
-                        }
-                    },
-                    _ => {},
+                            ValInfo.exact(exact)
+                        } else {
+                            ValInfo { iv: range }
+                        },
+                    _ => ValInfo { iv: range },
                 },
 
-            .local_read(local) => result = self.local(frame, local, range),
-            .local_write(
-                w,
-            ) =>
-                w match {
-                    .bind { local, value }
-                    or .assign {
-                        local,
-                        value,
-                    } => frame = self.bind(frame, local, self.facts[value.index()].*),
-                    _ => frame = EMPTY,
-                },
-
-            .control_flow(
-                .block { op: _, statements: _, result: value? },
-            ) => result = self.facts[value.index()].*,
-            .aggregate(.sequence { op: _, items }) => result.length = items.len(),
-            .aggregate(.variant { decl: _, index, fields: _ }) => result.tag = index,
-            .arithmetic(
-                op,
-            ) =>
-                op match {
-                    .binary { op, left, right } => result = self.numeric(pool, body, id, op, left, right),
-                    .unary { op, value } => result = self.numeric(pool, body, id, op, value, null),
-                    .store_bits { value: _, storage: _, local: _, fields: _, start: _, end: _ }
-                    or .update_bits { value: _, storage: _, local: _, fields: _, selections: _ }
-                    or .write_pointer { pointer: _, value: _, selections: _ } => frame = EMPTY,
-                    _ => {},
-                },
-
-            .memory(
-                .index { value, index },
-            ) => result = self.numeric(pool, body, id, RawOp.index, value, index),
-            .memory(_) or .call(_) or .call_witness(_) or .effect_op(_) => frame = EMPTY,
-            .spec_op(.condition_check { role, condition }) => {
-                let proof = self.facts[condition.index()].*;
-                self.safe[i].* = proof.nonzero();
-                let statically_false = proof.single() and not proof.nonzero();
-                self.invalid[i].* =
-                    role == .assertion
-                        and (statically_false or (require_static_assertions and not self.safe[i].*));
+            .local_read(local) => {
+                let v = local.raw_u32();
+                ValInfo {
+                    iv: env.interval_of(v),
+                    lin: LinExpr.variable(v),
+                    nonzero: env.is_nonzero(v),
+                    tag: env.tag_of(v),
+                    length: env.length_of(v),
+                }
             },
 
-            _ => {},
+            .local_write(w) =>
+                w match {
+                    .bind { local, value } or .assign { local, value } => {
+                        let val = self.walk_expr(env, value);
+                        let lin_ptr: ?*LinExpr = if val.lin is l? do { l.ref } else { null }
+                        env.assign_val(local.raw_u32(), val.iv, lin_ptr, val.nonzero, val.tag, val.length);
+                        ValInfo { iv: range }
+                    },
+                    .place { local, fields: _, value } => {
+                        let _ = self.walk_expr(env, value);
+                        env.havoc_var(local.raw_u32());
+                        ValInfo { iv: range }
+                    },
+                    .pattern { pattern: _, value, guard, otherwise } => {
+                        let _ = self.walk_expr(env, value);
+                        if guard is g? do {
+                            let _ = self.walk_expr(env, g);
+                        }
+                        if otherwise is o? do {
+                            var alt = env.copy();
+                            let _ = self.walk_expr(alt.ref, o);
+                        }
+                        ValInfo { iv: range }
+                    },
+                },
+
+            .control_flow(.block { op: _, statements, result }) => {
+                for i in 0usize..statements.len_usize() {
+                    break while env.unreachable.*;
+                    if extra_expr(body, statements, i) is stmt! do {
+                        let _ = self.walk_expr(env, stmt);
+                    }
+                }
+                if not env.unreachable.* {
+                    if result is r? do {
+                        return self.walk_expr(env, r);
+                    }
+                }
+                ValInfo { iv: range }
+            },
+
+            .control_flow(.scope { op: _, child }) => self.walk_expr(env, child),
+
+            .control_flow(.branch { condition, yes, no }) => {
+                let cv = self.walk_expr(env, condition);
+                let exact = cv.iv.as_exact();
+                var yes_env = env.copy();
+                var no_env = env.copy();
+                if exact == 0i128 {
+                    yes_env.unreachable = true;
+                } else if exact.is_some() or cv.is_nonzero() {
+                    no_env.unreachable = true;
+                } else {
+                    refine_env_with_expr(pool, body, yes_env.ref, condition, true);
+                    refine_env_with_expr(pool, body, no_env.ref, condition, false);
+                }
+
+                let yes_val = if not yes_env.unreachable {
+                    self.walk_expr(yes_env.ref, yes)
+                } else {
+                    ValInfo { iv: Interval.TOP }
+                }
+                let no_val = if not no_env.unreachable {
+                    if no is n? do {
+                        self.walk_expr(no_env.ref, n)
+                    } else {
+                        ValInfo { iv: range }
+                    }
+                } else {
+                    ValInfo { iv: Interval.TOP }
+                }
+
+                env.* = yes_env.ref.join(no_env.ref);
+                if yes_env.unreachable {
+                    return no_val;
+                }
+                if no_env.unreachable {
+                    return yes_val;
+                }
+                ValInfo {
+                    iv: yes_val.iv.hull(no_val.iv),
+                    nonzero: yes_val.is_nonzero() and no_val.is_nonzero(),
+                    tag: if yes_val.tag == no_val.tag { yes_val.tag } else { null },
+                    length: if yes_val.length == no_val.length { yes_val.length } else { null },
+                }
+            },
+
+            .control_flow(.select_arm { scrutinee, plan, ... }) => {
+                let sv = self.walk_expr(env, scrutinee);
+                let p? = body.plan_of(plan) else { return ValInfo { iv: range }; }
+                var joined = ArithEnv.unreachable_env();
+                var out_iv: ?Interval = null;
+                var all_nz = true;
+                for i in p.arms.start_usize()..p.arms.end_usize() {
+                    let arm = body.arms_slice()[i].*;
+                    continue while not arm.reachable;
+                    if sv.tag is known_tag? do {
+                        if discriminant(body, i.as(u32)) is required? do {
+                            continue while known_tag != required;
+                        }
+                    }
+                    var arm_env = env.copy();
+                    let av = self.walk_expr(arm_env.ref, arm.body);
+                    if not arm_env.unreachable {
+                        joined = joined.ref.join(arm_env.ref);
+                        out_iv = if out_iv is prev? do { prev.hull(av.iv) } else { av.iv }
+                        all_nz = all_nz and av.is_nonzero();
+                    }
+                }
+                env.* = joined;
+                ValInfo { iv: out_iv.unwrap_or(range), nonzero: all_nz and out_iv.is_some() }
+            },
+
+            .control_flow(.cycle { label, body: loop_body }) =>
+                self.verify_loop(env, id, label, loop_body),
+
+            .control_flow(.leave { label, value }) => {
+                if value is v? do {
+                    let _ = self.walk_expr(env, v);
+                }
+                var k = self.loop_stack.len();
+                while k > 0usize {
+                    k -= 1usize;
+                    if self.loop_stack[k].label.* == label {
+                        self.loop_stack[k].break_envs.push(env.copy());
+                        break;
+                    }
+                }
+                env.unreachable.* = true;
+                ValInfo {}
+            },
+
+            .control_flow(.repeat(label)) => {
+                var k = self.loop_stack.len();
+                while k > 0usize {
+                    k -= 1usize;
+                    if self.loop_stack[k].label.* == label {
+                        self.loop_stack[k].continue_envs.push(env.copy());
+                        break;
+                    }
+                }
+                env.unreachable.* = true;
+                ValInfo {}
+            },
+
+            .control_flow(.ret(value)) => {
+                if value is v? do {
+                    let _ = self.walk_expr(env, v);
+                }
+                env.unreachable.* = true;
+                ValInfo {}
+            },
+
+            .aggregate(.sequence { op: _, items }) => {
+                for i in 0usize..items.len_usize() {
+                    if extra_expr(body, items, i) is item! do {
+                        let _ = self.walk_expr(env, item);
+                    }
+                }
+                ValInfo { iv: range, length: items.len() }
+            },
+
+            .aggregate(.variant { decl: _, index, fields }) => {
+                for i in 0usize..fields.len_usize() {
+                    if extra_expr(body, fields, i) is f! do {
+                        let _ = self.walk_expr(env, f);
+                    }
+                }
+                ValInfo { iv: range, tag: index }
+            },
+
+            .aggregate(.record { decl: _, fields }) => {
+                for i in 0usize..fields.len_usize() {
+                    if extra_expr(body, fields, i) is f! do {
+                        let _ = self.walk_expr(env, f);
+                    }
+                }
+                ValInfo { iv: range }
+            },
+
+            .aggregate(.field { value, ... }) or .aggregate(.named { value, ... }) => {
+                let _ = self.walk_expr(env, value);
+                ValInfo { iv: range }
+            },
+
+            .arithmetic(op) =>
+                op match {
+                    .binary { op: bop, left, right } => {
+                        let a = self.walk_expr(env, left);
+                        let b = self.walk_expr(env, right);
+                        self.eval_binary(env, id, bop, left, right, a.ref, b.ref)
+                    },
+                    .unary { op: uop, value } => {
+                        let a = self.walk_expr(env, value);
+                        self.eval_unary(env, id, uop, a.ref)
+                    },
+                    .window { value, start, end } => {
+                        let _ = self.walk_expr(env, value);
+                        let s = self.walk_expr(env, start);
+                        let e = self.walk_expr(env, end);
+                        let src_ty = body.ty_of(value).unwrap().core;
+                        if pool.tag_of(src_ty) == RawTermTag.primitive_bitvec {
+                            let width = pool.data_of(src_ty).as(i128);
+                            let start_le_end =
+                                if s.ref.lin is sl? and e.ref.lin is el? do {
+                                    env.eval_cmp_linexpr(RawOp.int_le, sl, el)
+                                } else {
+                                    interval_compare(RawOp.int_le, s.iv, s.ref.is_nonzero(), e.iv, e.ref.is_nonzero())
+                                }
+                            let is_safe =
+                                s.iv.lo.ge(.finite(0i128))
+                                    and e.iv.hi.le(.finite(width))
+                                    and start_le_end == true;
+                            let is_invalid =
+                                s.iv.hi.lt(.finite(0i128))
+                                    or e.iv.lo.gt(.finite(width))
+                                    or start_le_end == false;
+                            self.record_check(id, is_safe, is_invalid);
+                        } else {
+                            self.record_check(id, false, false);
+                        }
+                        ValInfo { iv: range }
+                    },
+                    .convert { conversion: _, value } => {
+                        let a = self.walk_expr(env, value);
+                        if a.iv.is_subset_of(range) {
+                            ValInfo { iv: a.iv, lin: a.lin, nonzero: a.nonzero }
+                        } else {
+                            ValInfo { iv: range }
+                        }
+                    },
+                    .slice_bits { value, ... } => {
+                        let _ = self.walk_expr(env, value);
+                        ValInfo { iv: range }
+                    },
+                    .store_bits { local, value, ... } or .update_bits { local, value, ... } => {
+                        let _ = self.walk_expr(env, value);
+                        env.havoc_var(local.raw_u32());
+                        ValInfo { iv: range }
+                    },
+                    .write_pointer { pointer, value, ... } => {
+                        let _ = self.walk_expr(env, pointer);
+                        let _ = self.walk_expr(env, value);
+                        self.havoc_address_taken(env);
+                        ValInfo { iv: range }
+                    },
+                },
+
+            .memory(.index { value, index }) => {
+                let a = self.walk_expr(env, value);
+                let b = self.walk_expr(env, index);
+                self.eval_binary(env, id, RawOp.index, value, index, a.ref, b.ref)
+            },
+
+            .memory(.write { pointer, value }) => {
+                let _ = self.walk_expr(env, pointer);
+                let _ = self.walk_expr(env, value);
+                self.havoc_address_taken(env);
+                ValInfo { iv: range }
+            },
+
+            .memory(.store_field { local, field: _, value }) => {
+                let _ = self.walk_expr(env, value);
+                env.havoc_var(local.raw_u32());
+                ValInfo { iv: range }
+            },
+
+            .memory(.store_index { local, index, value }) => {
+                let _ = self.walk_expr(env, index);
+                let _ = self.walk_expr(env, value);
+                env.havoc_var(local.raw_u32());
+                ValInfo { iv: range }
+            },
+
+            .memory(.unary { value, ... }) or .memory(.field { pointer: value, ... }) => {
+                let _ = self.walk_expr(env, value);
+                ValInfo { iv: range }
+            },
+
+            .spec_op(.condition_check { role, condition }) => {
+                let cv = self.walk_expr(env, condition);
+                let proven_true = cv.is_nonzero() or eval_bool_predicate(pool, body, env, condition) == true;
+                let proven_false =
+                    cv.iv.as_exact() == 0i128 or eval_bool_predicate(pool, body, env, condition) == false;
+                if not self.in_probe.* {
+                    role match {
+                        .assertion => {
+                            self.safe[id.index()].* = proven_true;
+                            if
+                                proven_false
+                                    or ((self.require_static_assertions.* or self.is_verified.*)
+                                        and not proven_true)
+                            {
+                                self.unproved[id.index()].* = true;
+                            }
+                        },
+                        .assumption or .checked => {
+                            self.safe[id.index()].* = proven_true;
+                        },
+                        .loop_invariant or .loop_decreases => {
+                            if self.is_verified.* and not self.safe[id.index()].* {
+                                self.unproved[id.index()].* = true;
+                            }
+                        },
+                    }
+                }
+                if role matches .assertion or .assumption or .checked or .loop_invariant {
+                    refine_env_with_expr(pool, body, env, condition, true);
+                }
+                ValInfo { iv: range }
+            },
+
+            .call(_) or .call_witness(_) => {
+                if Call.read(body, id) is found! do {
+                    if found is site? do {
+                        if site.function is fexpr? do {
+                            let _ = self.walk_expr(env, fexpr);
+                        }
+                        var arg_vals = Vec<ValInfo>.with_capacity(site.count());
+                        for k in 0usize..site.count() {
+                            if site.argument(body, k) is aexpr! do {
+                                arg_vals.push(self.walk_expr(env, aexpr));
+                            }
+                        }
+                        if site.callee is callee_decl? do {
+                            if callee_decl == body.owner.* {
+                                self.check_callee_requires_in_body(env, id, body, arg_vals.as_slice());
+                                self.check_self_recursion(env, id, arg_vals.as_slice());
+                            } else if self.fc.* is unit? do {
+                                if unit.upstream(callee_decl).is_none() {
+                                    if unit.decls.body(callee_decl) is callee_read? do {
+                                        self
+                                            .check_callee_requires_in_body(
+                                                env,
+                                                id,
+                                                callee_read.view(),
+                                                arg_vals.as_slice(),
+                                            );
+                                    }
+                                }
+                            }
+                        }
+                        self.havoc_address_taken(env);
+                        return ValInfo { iv: range }
+                    }
+                }
+                -- Intrinsic / other call forms: walk inputs conservatively.
+                if view is .call(.intrinsic { inputs, ... }) do {
+                    for i in 0usize..inputs.len_usize() {
+                        if extra_expr(body, inputs, i) is a! do {
+                            let _ = self.walk_expr(env, a);
+                        }
+                    }
+                }
+                self.havoc_address_taken(env);
+                ValInfo { iv: range }
+            },
+
+            .error_op(.propagate(x)) or .error_op(.convert { value: x, ... }) or .take_view(x) or .residual(x) =>
+                self.walk_expr(env, x),
+
+            .error_op(.handle { value, before, after, ... }) => {
+                let vres = self.walk_expr(env, value);
+                if before is b? do {
+                    let _ = self.walk_expr(env, b);
+                }
+                if after is a? do {
+                    let _ = self.walk_expr(env, a);
+                }
+                vres
+            },
+
+            .effect_op(.computation { body: x, ... })
+            or .effect_op(.run { computation: x, ... })
+            or .effect_op(.using_pool { computation: x, ... })
+            or .effect_op(.handle { computation: x, ... })
+            or .effect_op(.resume_with(x))
+            or .effect_op(.async_op(x))
+            or .effect_op(.propagate(x)) => self.walk_expr(env, x),
+
+            .effect_op(.request { arguments, ... }) => {
+                for i in 0usize..arguments.len_usize() {
+                    if extra_expr(body, arguments, i) is a! do {
+                        let _ = self.walk_expr(env, a);
+                    }
+                }
+                self.havoc_address_taken(env);
+                ValInfo { iv: range }
+            },
+
+            _ => ValInfo { iv: range },
         }
-        self.facts[i].* = result;
-        frame
     }
 }
 
@@ -473,113 +1780,113 @@ pub fn verify_scalar_flow(
     body: *BodyIr,
     graph: *Cfg,
     .require_static_assertions: bool = true,
+    .is_verified: bool = false,
+    .fc: ?*Fcu = null,
 ) -> !VerifyErr ScalarFlow {
     let n = body.expr_count();
-    var a = Analysis {
-        frames: Vec<usize>.new(),
-        facts: Vec<Fact>.new(),
-        history: Vec<Binding>.new(),
-        safe: Vec<bool>.new(),
-        invalid: Vec<bool>.new(),
-        work: Worklist.new(n),
+    var p = Prover {
+        pool: pool,
+        body: body,
+        fc: fc,
+        require_static_assertions: require_static_assertions,
+        is_verified: is_verified,
+        safe: Vec<bool>.with_capacity(n),
+        invalid: Vec<bool>.with_capacity(n),
+        unproved: Vec<bool>.with_capacity(n),
+        proven_loops: Vec<bool>.with_capacity(n),
+    }
+    for _ in 0usize..n {
+        p.safe.push(false);
+        p.invalid.push(false);
+        p.unproved.push(false);
+        p.proven_loops.push(false);
     }
 
-    for i in 0usize..n {
-        a.frames.push(UNSEEN);
-        a.facts.push(Fact {});
-        a.safe.push(false);
-        a.invalid.push(false);
+    -- Pre-scan address-taken locals across the body.
+    if body.root.* is root_expr? do {
+        var ignored_mod = Vec<u32>.new();
+        scan_locals_in_expr(body, root_expr, ignored_mod.ref, p.address_taken.ref);
     }
 
-    -- Wait for every forward predecessor, including those proven dead.
-    -- A later incoming assignment must not leave a stale proof downstream.
-    var degree = Vec<usize>.new();
-    var loop_header = Vec<bool>.new();
-
-    for i in 0usize..n {
-        degree.push(0usize);
-        loop_header.push(false);
-    }
-
-    var count = 0usize;
-    for i in 0usize..n {
-        let id = ExprId.new(i.as(u32)).unwrap();
-        continue while not graph.reachable_including_closures(id);
-        count += 1usize;
-
-        let edges = graph.outgoing(id);
-        for j in 0usize..edges.len() {
-            let edge = edges[j].*;
-
-            if edge.kind.is_back() {
-                loop_header[edge.to.index()].* = true;
-            } else {
-                degree[edge.to.index()].* += 1usize;
-            }
-        }
-    }
-
-    for k in 0usize..graph.regions.len() {
-        let entry = graph.regions[k].entry.*.index();
-        return error VerifyErr.CfgMalformed while degree[entry].* != 0usize;
-        a.frames[entry].* = EMPTY;
-
-        let _ = a.work.schedule(entry).unwrap();
-    }
-    while a.work.pop() is i? do {
-        count -= 1usize;
-
-        let id = ExprId.new(i.as(u32)).unwrap();
-        let live = a.frames[i].* != UNSEEN;
-        if loop_header[i].* {
-            a.frames[i].* = EMPTY;
-        }
-
-        let frame = if live {
-            a.step(pool, body, id, .require_static_assertions = require_static_assertions)
-        } else {
-            EMPTY
-        }
-        let edges = graph.outgoing(id);
-        for j in 0usize..edges.len() {
-            let edge = edges[j].*;
-            continue while edge.kind.is_back();
-
-            let k = edge.to.index();
-            if live {
-                if a.on_edge(body, id, edge.kind, frame) is next? do {
-                    let old = a.frames[k].*;
-                    a.frames[k].* = if old == UNSEEN or old == next { next } else { EMPTY }
+    -- Extract function-level `decreases` measure (if present) for direct self-recursion proofs.
+    if body.contracts.decreases_expr.* is dec_expr? do {
+        if extract_decreases_measures(pool, body, dec_expr) is param_ms? do {
+            var rename = HashMap<u32, u32>.new();
+            let locals = body.locals_slice();
+            var ord = 0u32;
+            for i in 0usize..locals.len() {
+                if locals[i].is_param.* and not locals[i].is_env_param.* {
+                    let _ = rename.insert(i.as(u32), ENTRY_SNAP_BASE + ord);
+                    ord += 1u32;
                 }
             }
-
-            degree[k].* -= 1usize;
-            if degree[k].* == 0usize {
-                let _ = a.work.schedule(k).unwrap();
+            var entry_ms = Vec<LinExpr>.with_capacity(param_ms.len());
+            var ok = true;
+            for i in 0usize..param_ms.len() {
+                if param_ms[i].rename_vars(rename.ref) is em? do {
+                    entry_ms.push(em);
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                p.self_dec_param_measures = param_ms;
+                p.self_dec_entry_measures = entry_ms;
             }
         }
     }
 
-    return error VerifyErr.CfgMalformed while count != 0usize;
+    -- Walk each region (main body + nested closure regions).
+    for r in 0usize..graph.regions.len() {
+        var env = ArithEnv.new();
+        if r == 0usize {
+            p.ref.seed_entry_env(env.ref);
+        } else {
+            let locals = body.locals_slice();
+            for i in 0usize..locals.len() {
+                if not locals[i].is_comptime.* {
+                    if int_domain(pool, locals[i].ty.core.*) is dom? do {
+                        env.ref.seed_type(i.as(u32), dom);
+                    }
+                }
+            }
+        }
+        let region_root = graph.regions[r].root.*;
+        let _ = p.ref.walk_expr(env.ref, region_root);
+    }
+
+    -- Emit diagnostics and pack bitmasks deterministically in expression order.
     var words = Vec<u32>.new();
+    var loop_words = Vec<u32>.new();
     for i in 0usize..n {
         let id = ExprId.new(i.as(u32)).unwrap();
-
-        if a.invalid[i].* {
-            return error VerifyErr.UnprovedAssertion(id) while body.op_of(id) == RawOp.predicate_op;
+        if p.invalid[i].* {
             return error VerifyErr.InvalidArithmetic(id);
         }
-
+        if p.unproved[i].* {
+            return error VerifyErr.UnprovedAssertion(id);
+        }
         if i % 32usize == 0usize {
             words.push(0u32);
+            loop_words.push(0u32);
         }
-
-        if a.safe[i].* {
-            let j = i / 32usize;
+        let j = i / 32usize;
+        if p.safe[i].* {
             words[j].* = builtin.math.bit_or(words[j].*, mask(id));
         }
+        if p.proven_loops[i].* {
+            loop_words[j].* = builtin.math.bit_or(loop_words[j].*, mask(id));
+        }
     }
-    ScalarFlow { elisions: words }
+    ScalarFlow {
+        elisions: words,
+        proven_loops: loop_words,
+        has_loop: p.has_loop,
+        has_unproven_loop: p.has_unproven_loop,
+        has_self_recursion: p.has_self_recursion,
+        has_unproven_self_recursion: p.has_unproven_self_recursion,
+    }
 }
 
 test flow_nonzero_requires_dominating_true_branch {
@@ -709,5 +2016,210 @@ test assertion_requires_proof_and_dynamic_checks_refine_their_successor {
         } else {
             std.panic.assert(analysis matches error VerifyErr.UnprovedAssertion(_));
         }
+    }
+}
+
+test snd03_verified_fn_rejects_unproven_overflow_div_oob_requires_and_loop {
+    let pool = SemanticPool.new();
+    let u32_ty = TypeRef.pure_core(TermId.ty_u32);
+    let bool_ty = TypeRef.pure_core(TermId.ty_bool);
+    let void_ty = TypeRef.pure_core(TermId.ty_void);
+
+    -- 1. Unproven overflow `a + b` in `verified fn` MUST fail E7504; in safe fn it succeeds (unelided).
+    if true {
+        var b = BodyIrBuilder.new(DeclId.new(10u32).unwrap());
+        let a = b.push_local(LocalMeta { name: SymId.empty, ty: u32_ty, is_param: true, is_mutable: false, is_env_param: false, is_comptime: false }).unwrap();
+        let c = b.push_local(LocalMeta { name: SymId.empty, ty: u32_ty, is_param: true, is_mutable: false, is_env_param: false, is_comptime: false }).unwrap();
+        let ra = b.local_read(a).unwrap();
+        let rc = b.local_read(c).unwrap();
+        let add = b.binary(RawOp.int_add, ra, rc, u32_ty).unwrap();
+        let body = b.finish(add).unwrap();
+        let g = build_cfg(body.ref).unwrap();
+        let safe_res = verify_scalar_flow(pool.ref, body.ref, g.ref, .require_static_assertions = false, .is_verified = false).unwrap();
+        std.panic.assert(not safe_res.proven(add));
+        let ver_res = verify_scalar_flow(pool.ref, body.ref, g.ref, .require_static_assertions = true, .is_verified = true);
+        std.panic.assert(ver_res matches error (VerifyErr.UnprovedAssertion(at) if at == add));
+    }
+
+    -- 2. Proven overflow-free `a + b` with `requires a <= 100 and b <= 100` PASSES in `verified fn`!
+    if true {
+        var b = BodyIrBuilder.new(DeclId.new(11u32).unwrap());
+        let a = b.push_local(LocalMeta { name: SymId.empty, ty: u32_ty, is_param: true, is_mutable: false, is_env_param: false, is_comptime: false }).unwrap();
+        let c = b.push_local(LocalMeta { name: SymId.empty, ty: u32_ty, is_param: true, is_mutable: false, is_env_param: false, is_comptime: false }).unwrap();
+        let ra0 = b.local_read(a).unwrap();
+        let rc0 = b.local_read(c).unwrap();
+        let lim1 = b.push_expr(RawOp.lit_u64, 100u64, u32_ty);
+        let lim2 = b.push_expr(RawOp.lit_u64, 100u64, u32_ty);
+        let p1 = b.binary(RawOp.int_le, ra0, lim1, bool_ty).unwrap();
+        let p2 = b.binary(RawOp.int_le, rc0, lim2, bool_ty).unwrap();
+        var contracts = luna_body_ir.BodyContracts.EMPTY;
+        contracts.requires_exprs = b.push_exprs([p1, p2].as_slice()).unwrap();
+        b.set_contracts(contracts).unwrap();
+        let ra = b.local_read(a).unwrap();
+        let rc = b.local_read(c).unwrap();
+        let add = b.binary(RawOp.int_add, ra, rc, u32_ty).unwrap();
+        let body = b.finish(add).unwrap();
+        let g = build_cfg(body.ref).unwrap();
+        let flow = verify_scalar_flow(pool.ref, body.ref, g.ref, .require_static_assertions = true, .is_verified = true).unwrap();
+        std.panic.assert(flow.proven(add));
+    }
+
+    -- 3. Unproven division by zero in `verified fn` MUST fail E7504.
+    if true {
+        var b = BodyIrBuilder.new(DeclId.new(12u32).unwrap());
+        let d = b.push_local(LocalMeta { name: SymId.empty, ty: u32_ty, is_param: true, is_mutable: false, is_env_param: false, is_comptime: false }).unwrap();
+        let ten = b.push_expr(RawOp.lit_u64, 10u64, u32_ty);
+        let rd = b.local_read(d).unwrap();
+        let div = b.binary(RawOp.int_div_trunc, ten, rd, u32_ty).unwrap();
+        let body = b.finish(div).unwrap();
+        let g = build_cfg(body.ref).unwrap();
+        let ver_res = verify_scalar_flow(pool.ref, body.ref, g.ref, .require_static_assertions = true, .is_verified = true);
+        std.panic.assert(ver_res matches error (VerifyErr.UnprovedAssertion(at) if at == div));
+    }
+
+    -- 4. Relational DBM proof: `if i < j and j < 8 { assert(i < 8); bv8[i] }` PASSES in `verified fn`!
+    if true {
+        var b = BodyIrBuilder.new(DeclId.new(13u32).unwrap());
+        let i_loc = b.push_local(LocalMeta { name: SymId.empty, ty: u32_ty, is_param: true, is_mutable: false, is_env_param: false, is_comptime: false }).unwrap();
+        let j_loc = b.push_local(LocalMeta { name: SymId.empty, ty: u32_ty, is_param: true, is_mutable: false, is_env_param: false, is_comptime: false }).unwrap();
+        let ri0 = b.local_read(i_loc).unwrap();
+        let rj0 = b.local_read(j_loc).unwrap();
+        let c1 = b.binary(RawOp.int_lt, ri0, rj0, bool_ty).unwrap();
+        let rj1 = b.local_read(j_loc).unwrap();
+        let eight1 = b.push_expr(RawOp.lit_u64, 8u64, u32_ty);
+        let c2 = b.binary(RawOp.int_lt, rj1, eight1, bool_ty).unwrap();
+        let cond = b.binary(RawOp.and_op, c1, c2, bool_ty).unwrap();
+
+        let ri1 = b.local_read(i_loc).unwrap();
+        let eight2 = b.push_expr(RawOp.lit_u64, 8u64, u32_ty);
+        let claim = b.binary(RawOp.int_lt, ri1, eight2, bool_ty).unwrap();
+        let assert_e = b.push_expr(RawOp.predicate_op, luna_body_ir.pack_sub(PredicateRole.assertion.code(), claim.raw_u32()), void_ty);
+        let bv = b.push_expr(RawOp.lit_u64, 0u64, TypeRef.pure_core(TermId.ty_bv8));
+        let ri2 = b.local_read(i_loc).unwrap();
+        let bidx = b.binary(RawOp.bit_index, bv, ri2, bool_ty).unwrap();
+        let yes_blk = b.block([assert_e].as_slice(), bidx, bool_ty).unwrap();
+        let no_val = b.push_expr(RawOp.lit_bool, 0u64, bool_ty);
+        let root = b.packet_expr(RawOp.if_op, .expr(cond), [BodyOperand.expr(yes_blk), BodyOperand.expr(no_val)].as_slice(), bool_ty).unwrap();
+        let body = b.finish(root).unwrap();
+        let g = build_cfg(body.ref).unwrap();
+        let flow = verify_scalar_flow(pool.ref, body.ref, g.ref, .require_static_assertions = true, .is_verified = true).unwrap();
+        std.panic.assert(flow.proven(assert_e));
+        std.panic.assert(flow.proven(bidx));
+    }
+
+    -- 5. Loop with valid `decreases n` (where `if n == 0 { break }; n = n - 1`) proves termination!
+    --    Same loop WITHOUT `decreases` is REJECTED in `verified fn`!
+    for with_dec in 0usize..2usize {
+        var b = BodyIrBuilder.new(DeclId.new(14u32 + with_dec.as(u32)).unwrap());
+        let n_loc = b.push_local(LocalMeta { name: SymId.empty, ty: u32_ty, is_param: true, is_mutable: true, is_env_param: false, is_comptime: false }).unwrap();
+        let lbl = b.push_local(LocalMeta { name: SymId.empty, ty: void_ty, is_param: false, is_mutable: false, is_env_param: false, is_comptime: false }).unwrap();
+
+        let rn0 = b.local_read(n_loc).unwrap();
+        let zero = b.push_expr(RawOp.lit_u64, 0u64, u32_ty);
+        let eq0 = b.binary(RawOp.int_eq, rn0, zero, bool_ty).unwrap();
+        let brk = b.push_expr(RawOp.break_op, luna_body_ir.pack2(lbl.raw_u32(), 0u32), TypeRef.pure_core(TermId.ty_noreturn));
+        let nop = b.push_expr(RawOp.unit, 0u64, void_ty);
+        let guard = b.packet_expr(RawOp.if_op, .expr(eq0), [BodyOperand.expr(brk), BodyOperand.expr(nop)].as_slice(), void_ty).unwrap();
+
+        let rn1 = b.local_read(n_loc).unwrap();
+        let one = b.push_expr(RawOp.lit_u64, 1u64, u32_ty);
+        let sub = b.binary(RawOp.int_sub, rn1, one, u32_ty).unwrap();
+        let assign = b.push_expr(RawOp.assign_local, luna_body_ir.pack2(n_loc.raw_u32(), sub.raw_u32()), void_ty);
+
+        var stmts = Vec<ExprId>.new();
+        stmts.push(guard);
+        if with_dec != 0usize {
+            let rn_m = b.local_read(n_loc).unwrap();
+            let dec = b.push_expr(RawOp.predicate_op, luna_body_ir.pack_sub(PredicateRole.loop_decreases.code(), rn_m.raw_u32()), void_ty);
+            stmts.push(dec);
+        }
+        stmts.push(assign);
+        let lbody = b.block(stmts.as_slice(), null, void_ty).unwrap();
+        let lp = b.push_expr(RawOp.loop_op, luna_body_ir.pack2(lbl.raw_u32(), lbody.raw_u32()), void_ty);
+        let body = b.finish(lp).unwrap();
+        let g = build_cfg(body.ref).unwrap();
+        let res = verify_scalar_flow(pool.ref, body.ref, g.ref, .require_static_assertions = true, .is_verified = true);
+        if with_dec != 0usize {
+            let flow = res.unwrap();
+            std.panic.assert(flow.loop_terminates(lp));
+            std.panic.assert(not flow.has_unproven_loop);
+        } else {
+            std.panic.assert(res matches error (VerifyErr.UnprovedAssertion(at) if at == lp));
+        }
+    }
+}
+
+test cmp_callsite_requires_and_self_recursion_decreases {
+    var fcu = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let fc = fcu.ref;
+    let pool = fc.pool;
+    let u32_ty = TypeRef.pure_core(TermId.ty_u32);
+    let bool_ty = TypeRef.pure_core(TermId.ty_bool);
+
+    -- Callee `fn need_pos(x: u32) -> u32 where requires x > 0`
+    let callee_decl = fc.decls.add(.exported = true);
+    let callee_sig = pool.intern(RawTermTag.function, 0u32, [TermId.ty_u32.raw_u32(), 1u32, TermId.ty_u32.raw_u32()].as_slice());
+    std.panic.assert(fc.decls.set_signature(callee_decl, luna_pool.TypeId.from_term(pool, callee_sig).unwrap()));
+    var cb = BodyIrBuilder.new(callee_decl);
+    let cx = cb.push_local(LocalMeta { name: SymId.empty, ty: u32_ty, is_param: true, is_mutable: false, is_env_param: false, is_comptime: false }).unwrap();
+    let crx = cb.local_read(cx).unwrap();
+    let czero = cb.push_expr(RawOp.lit_u64, 0u64, u32_ty);
+    let cpre = cb.binary(RawOp.int_gt, crx, czero, bool_ty).unwrap();
+    var ccontracts = luna_body_ir.BodyContracts.EMPTY;
+    ccontracts.requires_exprs = cb.push_exprs([cpre].as_slice()).unwrap();
+    cb.set_contracts(ccontracts).unwrap();
+    let cret = cb.local_read(cx).unwrap();
+    std.panic.assert(fc.decls.set_body(callee_decl, cb.finish(cret).unwrap()));
+
+    -- Caller 1 (negative): calls `need_pos(0)` -> statically FALSE `requires` rejected in BOTH safe & verified!
+    if true {
+        var b = BodyIrBuilder.new(fc.decls.add());
+        let fref = b.push_expr(RawOp.function, callee_decl.raw_u32().as(u64), TypeRef.pure_core(callee_sig));
+        let arg0 = b.push_expr(RawOp.lit_u64, 0u64, u32_ty);
+        let call = b.call(fref, [arg0].as_slice(), u32_ty).unwrap();
+        let body = b.finish(call).unwrap();
+        let g = build_cfg(body.ref).unwrap();
+        let res = verify_scalar_flow(pool, body.ref, g.ref, .require_static_assertions = false, .is_verified = false, .fc = fc);
+        std.panic.assert(res matches error (VerifyErr.UnprovedAssertion(at) if at == call));
+    }
+
+    -- Caller 2 (positive): calls `need_pos(5)` -> proven in `verified fn`!
+    if true {
+        var b = BodyIrBuilder.new(fc.decls.add());
+        let fref = b.push_expr(RawOp.function, callee_decl.raw_u32().as(u64), TypeRef.pure_core(callee_sig));
+        let arg5 = b.push_expr(RawOp.lit_u64, 5u64, u32_ty);
+        let call = b.call(fref, [arg5].as_slice(), u32_ty).unwrap();
+        let body = b.finish(call).unwrap();
+        let g = build_cfg(body.ref).unwrap();
+        let _ = verify_scalar_flow(pool, body.ref, g.ref, .require_static_assertions = true, .is_verified = true, .fc = fc).unwrap();
+    }
+
+    -- Direct self-recursion `fn countdown(n: u32) -> u32 where decreases n`:
+    -- `if n == 0 { 0 } else { countdown(n - 1) }` -> proves `self_recursion_terminates()`!
+    if true {
+        let rec_decl = fc.decls.add();
+        std.panic.assert(fc.decls.set_signature(rec_decl, luna_pool.TypeId.from_term(pool, callee_sig).unwrap()));
+        var b = BodyIrBuilder.new(rec_decl);
+        let n = b.push_local(LocalMeta { name: SymId.empty, ty: u32_ty, is_param: true, is_mutable: false, is_env_param: false, is_comptime: false }).unwrap();
+        let dec_m = b.local_read(n).unwrap();
+        var rcontracts = luna_body_ir.BodyContracts.EMPTY;
+        rcontracts.decreases_expr = dec_m;
+        b.set_contracts(rcontracts).unwrap();
+
+        let rn0 = b.local_read(n).unwrap();
+        let z0 = b.push_expr(RawOp.lit_u64, 0u64, u32_ty);
+        let eq0 = b.binary(RawOp.int_eq, rn0, z0, bool_ty).unwrap();
+        let base_ret = b.push_expr(RawOp.lit_u64, 0u64, u32_ty);
+        let rn1 = b.local_read(n).unwrap();
+        let one = b.push_expr(RawOp.lit_u64, 1u64, u32_ty);
+        let next_n = b.binary(RawOp.int_sub, rn1, one, u32_ty).unwrap();
+        let fref = b.push_expr(RawOp.function, rec_decl.raw_u32().as(u64), TypeRef.pure_core(callee_sig));
+        let rec_call = b.call(fref, [next_n].as_slice(), u32_ty).unwrap();
+        let root = b.packet_expr(RawOp.if_op, .expr(eq0), [BodyOperand.expr(base_ret), BodyOperand.expr(rec_call)].as_slice(), u32_ty).unwrap();
+        let body = b.finish(root).unwrap();
+        let g = build_cfg(body.ref).unwrap();
+        let flow = verify_scalar_flow(pool, body.ref, g.ref, .require_static_assertions = true, .is_verified = true, .fc = fc).unwrap();
+        std.panic.assert(flow.has_self_recursion);
+        std.panic.assert(flow.self_recursion_terminates());
     }
 }

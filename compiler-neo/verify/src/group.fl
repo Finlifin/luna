@@ -35,6 +35,7 @@ derive Clone, Copy, Eq for Step;
 struct Member {
     body: *BodyIr,
     facts: ?*BodyAssumptions,
+    hir: volatile_attrs.HirLookup = volatile_attrs.HirLookup.EMPTY,
     proof: ?LocalEvidence = null,
     draft: ?Draft = null,
     output: ?VerifyOutput = null,
@@ -69,7 +70,8 @@ impl Member {
         let ptc: ?*luna_resolution.PtcSolver = if self.facts.* is scope? do { scope.ptc } else { null }
         var pending = callbacks.CallbackChecks.new();
         let checks = if step == .seal and defer_checks { pending.ref } else { null }
-        let result = solve(fc, body, proof, oracle, self.cyclic.*, .checks = checks, .ptc = ptc)!;
+        let result =
+            solve(fc, body, proof, oracle, self.cyclic.*, .checks = checks, .ptc = ptc, .hir = self.hir.*)!;
         if step == .seal {
             let final_proof? = self.proof else { return error VerifyErr.CfgMalformed; }
             self.output.* = publish(fc, self.body.*, final_proof, result.ref, .oracle = oracle)!;
@@ -324,7 +326,8 @@ where
     var slots = Vec<Member>.new();
     for i in 0usize..bodies.len() {
         let scope = if assumptions is scopes? do { scopes[i] } else { null }
-        slots.push(Member { body: bodies[i].*, facts: scope });
+        let lookup = volatile_attrs.HirLookup.from_slice(body_hir(hir, hirs, i), hirs);
+        slots.push(Member { body: bodies[i].*, facts: scope, hir: lookup });
     }
     verify_members(fc, bodies, overlay, slots.as_slice(), hir, hirs, checks)#!;
     var outputs = Vec<VerifyOutput>.new();

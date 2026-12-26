@@ -20,6 +20,7 @@ use luna_body_ir.{
     RawOp,
     pack2,
 }
+use luna_fcu.Fcu;
 use luna_pool.{RawTermTag, SemanticPool, TermId, TypeRef}
 use passes.VerifyErr;
 use places.Place;
@@ -102,6 +103,28 @@ fn text_type(pool: *SemanticPool, core: TermId) -> bool {
         return false;
     }
     false
+}
+
+fn immutable_static_storage(fc: ?*Fcu, decl: DeclId) -> bool {
+    let unit? = fc else { return false; }
+    if unit.decls.source(decl) is source? do {
+        return true while source.owner.item_tag == .const_def;
+        return false while source.owner.item_tag != .static_def
+            or source.owner.modifiers.is_mutable
+            or source.owner.body.is_none();
+        return not volatile_attrs.is_volatile_static(unit, volatile_attrs.HirLookup.EMPTY, decl);
+    }
+    let meta = unit.metadata(decl)! {
+        _ => return false,
+    }
+    if not meta.is_static {
+        let val = unit.const_value(decl)! {
+            _ => return false,
+        }
+        return val.is_some();
+    }
+    return false while meta.is_mutable_static or meta.is_uninit_static;
+    true
 }
 
 impl Trace {
@@ -207,12 +230,17 @@ impl Trace {
         graph: *Cfg,
         id: ExprId,
         derived: bool,
+        .fc: ?*Fcu = null,
     ) -> !VerifyErr void {
         let v = BodyExprView<.body = body> { id: id }
         v match {
             .constant(.text(_))
-            or .memory(.constant { ... })
-            or .memory(.address(_)) => self.out.record(.literal, 0u32, true),
+            or .memory(.constant { ... }) => self.out.record(.literal, 0u32, true),
+            .memory(.address(decl)) => {
+                if immutable_static_storage(fc, decl) {
+                    self.out.record(.literal, 0u32, true);
+                }
+            },
             .constant(.term(term))
                 if pool.tag_of(term) == RawTermTag.val_str => self.out.record(.literal, 0u32, true),
             .local_read(slot) => self.local(body, graph, id, slot, derived)!,
@@ -299,7 +327,12 @@ impl Trace {
     }
 }
 
-pub fn verify_text_regions(pool: *SemanticPool, body: *BodyIr, graph: *Cfg) -> !VerifyErr TextFlow
+pub fn verify_text_regions(
+    pool: *SemanticPool,
+    body: *BodyIr,
+    graph: *Cfg,
+    .fc: ?*Fcu = null,
+) -> !VerifyErr TextFlow
 where
     outcomes modify(pool, .external) and read(body, graph) and kill(pool.intern_view()) and heap_effect(),
 {
@@ -362,7 +395,7 @@ where
 
         while state.pending.pop() is key? do {
             let id = ExprId.new((key / 2usize).as(u32)).unwrap();
-            state.trace(pool, body, graph, id, key % 2usize == 1usize)!;
+            state.trace(pool, body, graph, id, key % 2usize == 1usize, .fc = fc)!;
         }
 
         if not main {
@@ -507,4 +540,43 @@ test escaping_closure_retains_text_origin_but_not_its_body_literals {
         }
         std.panic.assert(good);
     }
+}
+
+test snd05_mutable_static_str_is_not_classified_as_literal {
+    var fcu = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let fc = fcu.ref;
+    let ty = TypeRef.pure_core(TermId.ty_str);
+    let ty_id = luna_pool.TypeId.from_term(fc.pool, TermId.ty_str).unwrap();
+
+    let imm_static = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_static_storage(imm_static, .mutable = false));
+    std.panic.assert(fc.decls.set_signature(imm_static, ty_id));
+
+    let mut_static = fc.decls.add(.exported = true);
+    std.panic.assert(fc.decls.set_static_storage(mut_static, .mutable = true));
+    std.panic.assert(fc.decls.set_signature(mut_static, ty_id));
+
+    -- Immutable `static` str IS classified as Source.literal (tag 0).
+    var b_imm = BodyIrBuilder.new(fc.decls.add());
+    let e_imm = b_imm.push_expr(RawOp.static_address, imm_static.raw_u32().as(u64), ty);
+    let body_imm = b_imm.finish(e_imm).unwrap();
+    let cfg_imm = build_cfg(body_imm.ref).unwrap();
+    let out_imm = verify_text_regions(fc.pool, body_imm.ref, cfg_imm.ref, .fc = fc).unwrap();
+    std.panic.assert(out_imm.has_provenance);
+    std.panic.assert_eq(out_imm.regions.len(), 3usize);
+    std.panic.assert_eq(out_imm.regions.get(0usize), 0u32);
+
+    -- Mutable `static var s: str` MUST NOT be classified as Source.literal!
+    var b_mut = BodyIrBuilder.new(fc.decls.add());
+    let e_mut = b_mut.push_expr(RawOp.static_address, mut_static.raw_u32().as(u64), ty);
+    let body_mut = b_mut.finish(e_mut).unwrap();
+    let cfg_mut = build_cfg(body_mut.ref).unwrap();
+    let out_mut = verify_text_regions(fc.pool, body_mut.ref, cfg_mut.ref, .fc = fc).unwrap();
+    std.panic.assert(not out_mut.has_provenance);
+    std.panic.assert(out_mut.regions.is_empty());
+
+    -- Without FCU metadata, fail closed (do not misclassify as Source.literal).
+    let out_no_fc = verify_text_regions(fc.pool, body_mut.ref, cfg_mut.ref).unwrap();
+    std.panic.assert(not out_no_fc.has_provenance);
+    std.panic.assert(out_no_fc.regions.is_empty());
 }
