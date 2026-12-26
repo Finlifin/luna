@@ -73,6 +73,22 @@ GMRES(m) 适用于非对称系统，要求 1 ≤ m ≤ n。Arnoldi 正交化执�
 由编译期整数枚举验证。已测试零预算、负主元、不对称和重复列。
 SIMD 热路径已运行，[F13 局部优化属性](../../../issues/gc-wavelet-pipeline/README.md) 仍挂起。
 
+## ALG-046 · Bluestein Chirp-Z 与二维余弦变换
+
+用 `Bluestein.new(n)` 预计算 n 个相位和长度 m ≥ 2n−1 的最小二次幂循环卷积核。
+相位平方先按 2n 取余。复乘用双路 f64，基二蝶形中 8、16、32、64 点的
+旋转因子由编译期三角函数计算。`transform` 原地正变换不归一化，逆变换除以 n。
+`chirps` 借用计划的相位表。n 范围 1 至 2³¹−1，时间 O(n log n)，空间 O(n)。
+
+`Dct2.new(rows, cols)` 预留两套计划和转置空间。行列上分别以偶延拓和半步相移
+实现正交归一的 DCT-II，反向由共轭对称谱重建 DCT-III，中间按 16×16 块转置。
+维度分别不超过 2³⁰−1。R×C 变换时间 O(RC log(RC))，空间 O(RC)。
+所有变换复用内存，要求输入有限，长度错误在写入前拒绝。结果受 f64 舍入影响。
+
+三分配器检查二维直流分量、能量和往返。种子 46 的 500 个复数输入
+逐频点与直接 DFT 对照至小数点后四位，另测 17×3 非整块脉冲的解析系数。
+[局部优化属性](../../../issues/gc-wavelet-pipeline/README.md) 仍挂起。
+
 ## ALG-047 · 自适应 Dormand–Prince 与 Rosenbrock 积分
 
 用 `Integrator.new(n, scheme)` 选择 `.dopri` 或 `.ros2`，以 `Dynamics.component`

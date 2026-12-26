@@ -1,0 +1,291 @@
+pub use suite.{EXPECTED, run}
+use builtin.math;
+use meta;
+use std.prelude.*;
+use std.simd.Simd;
+
+pub struct Complex {
+    pub real: f64,
+    pub imag: f64,
+}
+
+derive Clone, Copy for Complex;
+
+const ZERO: Complex = Complex { real: 0.0f64, imag: 0.0f64 }
+const PI: f64 = math.consts.f64.PI;
+
+impl Complex {
+    fn plus(self, y: Self) -> Self = Self { real: self.real + y.real, imag: self.imag + y.imag }
+    fn sub(self, y: Self) -> Self = Self { real: self.real - y.real, imag: self.imag - y.imag }
+    fn conj(self) -> Self = Self { real: self.real, imag: -self.imag }
+    fn scale(self, x: f64) -> Self = Self { real: self.real * x, imag: self.imag * x }
+    fn cis(angle: f64) -> Self = Self { real: math.cos(angle), imag: math.sin(angle) }
+
+    fn mul(self, rhs: Self) -> Self {
+        let a: Array<f64, 2> = [self.real, self.imag];
+        let b: Array<f64, 2> = [-self.imag, self.real];
+        let r = Simd<f64, 2>.from_array(a).mul(Simd<f64, 2>.splat(rhs.real));
+        let i = Simd<f64, 2>.from_array(b).mul(Simd<f64, 2>.splat(rhs.imag));
+        let lanes = r.add(i).to_array();
+        Self { real: lanes[0usize].*, imag: lanes[1usize].* }
+    }
+}
+
+pure comptime fn baked(length: usize) -> Complex {
+    let angle = -2.0f64 * PI / length.as(f64);
+    Complex { real: meta.math.cos(angle), imag: meta.math.sin(angle) }
+}
+
+fn twiddle(length: usize) -> Complex {
+    const W8: Complex = baked(8usize);
+    const W16: Complex = baked(16usize);
+    const W32: Complex = baked(32usize);
+    const W64: Complex = baked(64usize);
+    length match {
+        2usize => Complex { real: -1.0f64, imag: 0.0f64 },
+        4usize => Complex { real: 0.0f64, imag: -1.0f64 },
+        8usize => W8,
+        16usize => W16,
+        32usize => W32,
+        64usize => W64,
+        _ => Complex.cis(-2.0f64 * PI / length.as(f64)),
+    }
+}
+
+fn fft(buf: Slice<Complex>, inverse: bool) {
+    let n = buf.len();
+    var j = 0usize;
+    for i in 1usize..n {
+        var bit = n / 2usize;
+        while j >= bit {
+            j -= bit;
+            bit /= 2usize;
+        }
+        j += bit;
+        if j > i {
+            let old = buf[i].*;
+            buf[i].* = buf[j].*;
+            buf[j].* = old;
+        }
+    }
+    var size = 2usize;
+    while size <= n {
+        let half = size / 2usize;
+        let z = twiddle(size);
+        let w = if inverse { z.conj() } else { z }
+        var start = 0usize;
+        while start < n {
+            var root = Complex { real: 1.0f64, imag: 0.0f64 }
+            for k in 0usize..half {
+                let lo = start + k;
+                let hi = lo + half;
+                let a = buf[lo].*;
+                let b = buf[hi].*.mul(root);
+                buf[lo].* = a.plus(b);
+                buf[hi].* = a.sub(b);
+                root = root.mul(w);
+            }
+            start += size;
+        }
+        size *= 2usize;
+    }
+    if inverse {
+        let scale = 1.0f64 / n.as(f64);
+        for i in 0usize..n {
+            buf[i].* = buf[i].*.scale(scale);
+        }
+    }
+}
+
+pub enum TransformErr {
+    Shape,
+}
+
+derive Clone, Copy, Eq, Debug for TransformErr;
+
+pub struct Bluestein
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private phase: Vec<Complex, .A = A, .allocator = allocator>,
+    private kernel: Vec<Complex, .A = A, .allocator = allocator>,
+    private work: Vec<Complex, .A = A, .allocator = allocator>,
+}
+
+impl Bluestein<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn new(n: usize) -> !DecideAllocErr(alloc) Self {
+        deliver_alloc<alloc>(Self.try_new(n))
+    }
+
+    pub fn try_new(n: usize) -> !AllocErr Self {
+        return error AllocErr.InvalidLayout while n == 0usize or n > 0x7FFF_FFFFusize;
+        var m = 1usize;
+        while m < 2usize * n - 1usize {
+            m *= 2usize;
+        }
+        let phase = Vec<Complex, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        let kernel = Vec<Complex, .A = A, .allocator = alloc>.try_with_capacity(m)!;
+        let work = Vec<Complex, .A = A, .allocator = alloc>.try_with_capacity(m)!;
+        for i in 0usize..m {
+            kernel.try_push(ZERO)!;
+            work.try_push(ZERO)!;
+        }
+        for i in 0usize..n {
+            let residue = i * i % (2usize * n);
+            let c = Complex.cis(-PI * residue.as(f64) / n.as(f64));
+            phase.try_push(c)!;
+            kernel[i].* = c.conj();
+            if i > 0usize {
+                kernel[m - i].* = c.conj();
+            }
+        }
+        fft(kernel.as_slice(), false);
+        Self { phase: phase, kernel: kernel, work: work }
+    }
+
+    pub spec fn phase_view(*self) -> MemoryView = self.phase.buffer();
+
+    pub fn chirps(*self) -> &self.phase_view() Slice<Complex>
+    where
+        outcomes read(self) and system(),
+    {
+        self.phase.as_slice()
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        let n = self.phase.len();
+        let m = self.kernel.len();
+        return false while n == 0usize or m != self.work.len() or m < 2usize * n - 1usize or m'bitvec.count_ones() != 1u32;
+        for i in 0usize..n {
+            let c = self.phase[i].*;
+            if math.abs(c.real * c.real + c.imag * c.imag - 1.0f64) > 1.0e-12f64 {
+                return false;
+            }
+        }
+        true
+    }
+
+    pub fn transform(*self, data: Slice<Complex>, inverse: bool) -> !TransformErr void {
+        let n = self.phase.len();
+        return error TransformErr.Shape while data.len() != n;
+        for i in 0usize..n {
+            let value = if inverse { data[i].*.conj() } else { data[i].* }
+            self.work[i].* = value.mul(self.phase[i].*);
+        }
+        for i in n..self.work.len() {
+            self.work[i].* = ZERO;
+        }
+        fft(self.work.as_slice(), false);
+        for i in 0usize..self.work.len() {
+            self.work[i].* = self.work[i].*.mul(self.kernel[i].*);
+        }
+        fft(self.work.as_slice(), true);
+        for i in 0usize..n {
+            let z = self.work[i].*.mul(self.phase[i].*);
+            data[i].* = if inverse { z.conj().scale(1.0f64 / n.as(f64)) } else { z }
+        }
+    }
+
+    fn cosine(*self, data: Slice<f64>, tmp: Slice<Complex>, inverse: bool) {
+        let n = data.len();
+        let len = 2usize * n;
+        let scale = math.sqrt(2.0f64 / n.as(f64));
+        for j in 0usize..n {
+            if inverse {
+                let factor = if j == 0usize { scale * math.sqrt(0.5f64) } else { scale }
+                let phase = Complex.cis(PI * j.as(f64) / len.as(f64));
+                tmp[j].* = phase.scale(2.0f64 * data[j].* / factor);
+                if j > 0usize {
+                    tmp[len - j].* = tmp[j].*.conj();
+                }
+            } else {
+                let z = Complex { real: data[j].*, imag: 0.0f64 }
+                tmp[j].* = z;
+                tmp[len - 1usize - j].* = z;
+            }
+        }
+        if inverse {
+            tmp[n].* = ZERO;
+        }
+        self.transform(tmp, inverse).unwrap();
+        for k in 0usize..n {
+            if inverse {
+                data[k].* = tmp[k].real.*;
+            } else {
+                let factor = if k == 0usize { scale * math.sqrt(0.5f64) } else { scale }
+                let phase = Complex.cis(-PI * k.as(f64) / len.as(f64));
+                data[k].* = 0.5f64 * factor * tmp[k].*.mul(phase).real;
+            }
+        }
+    }
+}
+
+fn transpose(from: Slice<f64>, to: Slice<f64>, rows: usize, cols: usize) {
+    var r = 0usize;
+    while r < rows {
+        var c = 0usize;
+        while c < cols {
+            for i in r..(r + 16usize).min(rows) {
+                for j in c..(c + 16usize).min(cols) {
+                    to[j * rows + i].* = from[i * cols + j].*;
+                }
+            }
+            c += 16usize;
+        }
+        r += 16usize;
+    }
+}
+
+pub struct Dct2
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private row: Bluestein<.A = A, .allocator = allocator>,
+    private col: Bluestein<.A = A, .allocator = allocator>,
+    private scratch: Vec<Complex, .A = A, .allocator = allocator>,
+    private transposed: Vec<f64, .A = A, .allocator = allocator>,
+    private rows: usize,
+    private cols: usize,
+}
+
+impl Dct2<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn new(rows: usize, cols: usize) -> !DecideAllocErr(alloc) Self {
+        deliver_alloc<alloc>(Self.try_new(rows, cols))
+    }
+
+    pub fn try_new(rows: usize, cols: usize) -> !AllocErr Self {
+        return error AllocErr.InvalidLayout while rows == 0usize or cols == 0usize or rows.max(cols) > 0x3FFF_FFFFusize;
+        let row = Bluestein<.A = A, .allocator = alloc>.try_new(2usize * cols)!;
+        let col = Bluestein<.A = A, .allocator = alloc>.try_new(2usize * rows)!;
+        let size = 2usize * rows.max(cols);
+        let scratch = Vec<Complex, .A = A, .allocator = alloc>.try_with_capacity(size)!;
+        for i in 0usize..size {
+            scratch.try_push(ZERO)!;
+        }
+        let t = Vec<f64, .A = A, .allocator = alloc>.try_with_capacity(rows * cols)!;
+        for i in 0usize..(rows * cols) {
+            t.try_push(0.0f64)!;
+        }
+        Self { row: row, col: col, scratch: scratch, transposed: t, rows: rows, cols: cols }
+    }
+
+    pub fn transform(*self, data: Slice<f64>, inverse: bool) -> !TransformErr void {
+        let m = self.rows.*;
+        let n = self.cols.*;
+        return error TransformErr.Shape while data.len() != m * n;
+        let work = self.scratch.as_slice();
+        let t = self.transposed.as_slice();
+        for i in 0usize..m {
+            self.row.cosine(data.slice(i * n, (i + 1usize) * n).unwrap(), work.slice(0usize, 2usize * n).unwrap(), inverse);
+        }
+        transpose(data, t, m, n);
+        for j in 0usize..n {
+            self.col.cosine(t.slice(j * m, (j + 1usize) * m).unwrap(), work.slice(0usize, 2usize * m).unwrap(), inverse);
+        }
+        transpose(t, data, n, m);
+    }
+}

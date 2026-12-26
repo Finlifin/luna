@@ -2,6 +2,7 @@ pub use alg_041.{ConvergenceTimeoutErr, DenseView, Eigenvalue, Francis}
 pub use alg_042.{Svd, SvdErr}
 pub use alg_044.{EliminationColumn, LowerCsc, NotPositiveDefiniteErr, SparseCholesky}
 pub use alg_045.{Budget, Csr, Krylov, KrylovErr, KrylovMethod, krylov_budget, on_iteration_residual}
+pub use alg_046.{Bluestein, Complex, Dct2, TransformErr}
 pub use alg_047.{ComptimeDualOps, Crossing, Dual, DualOps, Dynamics, Integrator, Interval, OdeErr, Scheme, Trajectory, on_trajectory_point}
 pub use alg_048.{LinearProgram, Simplex, SimplexErr, Verdict}
 pub use alg_049.{ConvexProgram, Interior, InteriorErr}
@@ -17,6 +18,8 @@ pub fn main() -> i32 {
     report_word("ALG-044", SPARSE, alg_044.run());
     const SOLVER: Digest256 = expected_digest([alg_045.EXPECTED]);
     report_word("ALG-045", SOLVER, alg_045.run());
+    const FFT: Digest256 = expected_digest([alg_046.EXPECTED]);
+    report_word("ALG-046", FFT, alg_046.run());
     const ODE: Digest256 = expected_digest([alg_047.EXPECTED]);
     report_word("ALG-047", ODE, alg_047.run());
     const LP: Digest256 = expected_digest([alg_048.EXPECTED]);
