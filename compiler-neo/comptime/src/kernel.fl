@@ -29,6 +29,26 @@ struct Frame {
 
 derive Clone, Copy for Frame;
 
+-- These tables belong to one VM and its append-only pool. A direct-map
+-- collision replaces one entry. No result depends on a live register,
+-- caller slot, host observation or the remaining execution budget.
+struct TermFacts {
+    term: ?TermId = null,
+    closed: bool = false,
+    dynamic: ?bool = null,
+}
+
+derive Clone, Copy for TermFacts;
+
+struct Specialization {
+    instance: ?TermId = null,
+    term: TermId = TermId.ty_void,
+    impl_prefix: u32 = 0u32,
+    result: TermId = TermId.ty_void,
+}
+
+derive Clone, Copy for Specialization;
+
 struct Vm {
     pool: *SemanticPool,
     pool_local: ?*PoolLocal = null,
@@ -37,6 +57,9 @@ struct Vm {
     budget: VmBudget,
     structural: bool = false,
     regs: Vec<?ComptimeVal>,
+    facts: Array<TermFacts, 8usize> = Array<TermFacts, 8usize>.from_repeat(TermFacts {}),
+    specialized: Array<Specialization, 4usize> =
+        Array<Specialization, 4usize>.from_repeat(Specialization {}),
     depth: u32 = 0u32,
     spent: u64 = 0u64,
     staged: Vec<reflection.Staged>,
@@ -181,11 +204,28 @@ impl Vm {
         let _ = self.slots.push(cooked, ty, self.depth.*.as(u16))!;
     }
 
+    -- The empty environment and binder depth are part of this question.
+    -- A nested binder must go through the pool's full scope traversal.
+    fn closed_term(*self, id: TermId) -> bool {
+        let at = id.raw_u32()'bitvec[0..3].as(usize);
+        let entry = self.facts[at];
+        return true while entry.term.* == id and entry.closed.*;
+        let pool = self.pool.*;
+        -- Do not keep negative answers. An unavailable row may become
+        -- readable as the pool grows.
+        return false while not pool.contains(id) or not luna_pool.all_closed(pool, [id].as_slice());
+        if entry.term.* != id {
+            entry.* = TermFacts { term: id }
+        }
+        entry.closed.* = true;
+        true
+    }
+
     -- A projected Type or value may still refer to caller binders. Such a
     -- leaf can be transported in an aggregate but cannot decide control flow.
     fn require_concrete(*self, v: ComptimeVal) -> !ComptimeErr void {
         let id? = v.as_term_id() else { return; }
-        return error ComptimeErr.UnsupportedOp while not luna_pool.all_closed(self.pool.*, [id].as_slice());
+        return error ComptimeErr.UnsupportedOp while not self.closed_term(id);
     }
 
     fn unpack(*self, v: ComptimeVal, ty: TermId) -> !ComptimeErr ComptimeVal {
@@ -384,6 +424,12 @@ impl Vm {
         return error ComptimeErr.InvalidBody while not pool.contains(term);
         let instance? = f.instance else { return term; }
         return term while pool.tag_of(term) == RawTermTag.primitive;
+        -- Instantiation consumes only the immutable instance arguments.
+        -- Resolve live operands separately, even on a substitution hit.
+        let at = term.raw_u32()'bitvec[0..2].as(usize);
+        let hit = self.specialized[at];
+        return hit.result.* while hit.term.* == term and hit.instance.* == instance
+            and hit.impl_prefix.*.as(usize) == f.impl_prefix;
         let n = pool.extra_word(instance, 1usize).ok_or(ComptimeErr.InvalidBody)!.as(usize);
         return error ComptimeErr.InvalidBody while n + 2usize != pool.extra_slice(instance).len_usize();
         var args = Vec<TypeRef>.with_capacity(n);
@@ -409,6 +455,14 @@ impl Vm {
             pool.try_instantiate(inner, local, .local = self.pool_local.*).unwrap()
         }
         return error ComptimeErr.EscapingReference while actual.has_runtime_env();
+
+        -- A successful split bounds impl_prefix by the u32 argument count.
+        self.specialized[at].* = Specialization {
+            instance: instance,
+            term: term,
+            impl_prefix: f.impl_prefix.as(u32),
+            result: actual.core,
+        }
         actual.core
     }
 
@@ -786,23 +840,41 @@ impl Vm {
         true
     }
 
-    fn has_dynamic_tuple_term(*self, id: TermId, depth: u32) -> bool {
+    -- A missing child or a truncated walk cannot prove absence. Keep
+    -- searching siblings for a positive witness, as in the uncached walk.
+    fn scan_dynamic(*self, id: TermId, depth: u32) -> ?bool {
+        return null while depth >= 128u32;
+        return false while id.is_preinterned();
         let pool = self.pool.*;
-        return false while depth >= 128u32 or not pool.contains(id);
-        let tag = pool.tag_of(id);
-        return true while tag == RawTermTag.rigid_value or tag == RawTermTag.field_type;
-        if luna_pool.data_is_term(tag) {
-            let inner? = TermId.from_raw(pool.data_of(id)) else { return false; }
-            return self.has_dynamic_tuple_term(inner, depth + 1u32);
+        let row = pool.row_info(id)?;
+        return true while row.tag == RawTermTag.rigid_value or row.tag == RawTermTag.field_type;
+        if luna_pool.data_is_term(row.tag) {
+            return self.scan_dynamic(TermId.from_raw(row.data)?, depth + 1u32);
         }
-        let count = pool.extra_slice(id).len_usize();
-        for i in 0usize..count {
+        var absent: ?bool = false;
+        for i in 0usize..row.len.as(usize) {
             continue while not pool.extra_is_term(id, i);
-            let raw? = pool.extra_word(id, i) else { continue; }
-            let child? = TermId.from_raw(raw) else { continue; }
-            return true while self.has_dynamic_tuple_term(child, depth + 1u32);
+            let raw? = pool.extra_word(id, i) else { absent = null; continue; }
+            let child? = TermId.from_raw(raw) else { absent = null; continue; }
+            let found? = self.scan_dynamic(child, depth + 1u32) else { absent = null; continue; }
+            return true while found;
         }
-        false
+        absent
+    }
+
+    fn has_dynamic_tuple_term(*self, id: TermId) -> bool {
+        return false while id.is_preinterned();
+        let at = id.raw_u32()'bitvec[0..3].as(usize);
+        let entry = self.facts[at];
+        if entry.term.* == id {
+            if entry.dynamic.* is value? do { return value; }
+        }
+        let answer? = self.scan_dynamic(id, 0u32) else { return false; }
+        if self.facts[at].term.* != id {
+            self.facts[at].* = TermFacts { term: id }
+        }
+        self.facts[at].dynamic.* = answer;
+        answer
     }
 
     fn apply(
@@ -822,33 +894,21 @@ impl Vm {
         return error ComptimeErr.InvalidBody while not pool.contains(inst.ty);
         let tag = pool.tag_of(inst.ty);
         let needs_instance_resolve = f.instance.is_some() or tag == RawTermTag.comptime_call;
-        let needs_term_const_resolve = if is_term_const {
-            let raw_x = TermId.from_raw(inst.x).ok_or(ComptimeErr.InvalidBody)!;
-            needs_instance_resolve or self.has_dynamic_tuple_term(raw_x, 0u32)
-        } else {
-            false
+        var operand: ?TermId = null;
+        if is_term_const {
+            let term = TermId.from_raw(inst.x).ok_or(ComptimeErr.InvalidBody)!;
+            if needs_instance_resolve or self.has_dynamic_tuple_term(term) {
+                operand = term;
+            }
         }
-        if
-            needs_instance_resolve
-                or (tag != RawTermTag.primitive and not luna_pool.all_closed(pool, [inst.ty].as_slice()))
-                or needs_term_const_resolve
-        {
-            if
-                needs_instance_resolve
-                    or (tag != RawTermTag.primitive and not luna_pool.all_closed(pool, [inst.ty].as_slice()))
-            {
-                step.ty = self.resolve_operand(f, inst.ty, 0u32)#!;
-            }
-            if needs_term_const_resolve {
-                let term = TermId.from_raw(inst.x).ok_or(ComptimeErr.InvalidBody)!;
-                step.x = self.resolve_operand(f, term, 0u32)#!.raw_u32();
-            }
-            if needs_instance_resolve {
-                if inst.op == RawOp.intrinsic_op.code() and not tail.is_empty() {
-                    step.y =
-                        self.specialize(f, TermId.from_raw(inst.y).ok_or(ComptimeErr.InvalidBody)!)!.raw_u32();
-                }
-            }
+        if needs_instance_resolve or (tag != RawTermTag.primitive and not self.closed_term(inst.ty)) {
+            step.ty = self.resolve_operand(f, inst.ty, 0u32)#!;
+        }
+        if operand is term? do {
+            step.x = self.resolve_operand(f, term, 0u32)#!.raw_u32();
+        }
+        if needs_instance_resolve and inst.op == RawOp.intrinsic_op.code() and not tail.is_empty() {
+            step.y = self.specialize(f, TermId.from_raw(inst.y).ok_or(ComptimeErr.InvalidBody)!)!.raw_u32();
         }
         let value = self.operation(f, step, tail)#!;
         self.put(f, inst.dst, value)
@@ -1044,4 +1104,93 @@ impl Vm {
             _ => error ComptimeErr.UnsupportedOp,
         }
     }
+}
+
+test vm_fixed_term_tables_fit_two_cache_lines {
+    std.panic.assert(Type.size_of(Array<TermFacts, 8usize>) <= 64usize);
+    std.panic.assert(Type.size_of(Array<Specialization, 4usize>) <= 64usize);
+}
+
+test vm_specialization_separates_instances_and_lexical_prefixes {
+    var pool = SemanticPool.new();
+    let formal = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    let outer = pool.try_bound(1u32, 0u32, 0u32).unwrap();
+    let a = [3u32, 2u32, TermId.ty_bool.raw_u32(), TermId.ty_u32.raw_u32()];
+    let b = [3u32, 2u32, TermId.ty_i8.raw_u32(), TermId.ty_u8.raw_u32()];
+    let first = pool.intern(.val_fn, 0u32, a.as_slice());
+    let second = pool.intern(.val_fn, 0u32, b.as_slice());
+    let invalid = pool.intern(.val_fn, 0u32, [3u32, 2u32].as_slice());
+    var vm = Vm.new(pool.ref, VmBudget.default_budget());
+    var frame = vm.enter(0usize).unwrap();
+    frame.instance = first;
+    std.panic.assert_eq(vm.specialize(frame, formal).unwrap(), TermId.ty_bool);
+    std.panic.assert_eq(vm.specialize(frame, formal).unwrap(), TermId.ty_bool);
+    frame.impl_prefix = 1usize;
+    std.panic.assert_eq(vm.specialize(frame, formal).unwrap(), TermId.ty_u32);
+    std.panic.assert_eq(vm.specialize(frame, outer).unwrap(), TermId.ty_bool);
+    frame.instance = second;
+    std.panic.assert_eq(vm.specialize(frame, formal).unwrap(), TermId.ty_u8);
+    std.panic.assert_eq(vm.specialize(frame, outer).unwrap(), TermId.ty_i8);
+    frame.impl_prefix = 3usize;
+    std.panic.assert(vm.specialize(frame, formal) matches error ComptimeErr.InvalidBody);
+    frame.impl_prefix = 1usize;
+    frame.instance = invalid;
+    std.panic.assert(vm.specialize(frame, formal) matches error ComptimeErr.InvalidBody);
+    frame.instance = first;
+    std.panic.assert_eq(vm.specialize(frame, formal).unwrap(), TermId.ty_u32);
+}
+
+test vm_dynamic_operand_reads_the_current_slot_and_charges_every_use {
+    var pool = SemanticPool.new();
+    let slot = pool.alloc_term(.rigid_value, 0u32);
+    var budget = VmBudget.default_budget();
+    budget.max_steps = 2u64;
+    var vm = Vm.new(pool.ref, budget);
+    let frame = vm.enter(1usize).unwrap();
+    vm.local(TermId.ty_integer, null).unwrap();
+    let inst = Inst {
+        op: RawOp.comptime_value.code(),
+        dst: 0u32,
+        x: slot.raw_u32(),
+        ty: TermId.ty_integer,
+    }
+    std.panic.assert(not vm.closed_term(slot));
+    std.panic.assert(vm.has_dynamic_tuple_term(slot));
+    for n in 0usize..3usize {
+        vm.slots.assign(0usize, ComptimeVal.from_i64(n.as(i64)).unwrap()).unwrap();
+        let result = vm.apply(frame, inst, Slice<u32>.empty())# {
+            comptime_host_observe(_, _) => error ComptimeErr.HostFailed,
+            comptime_side_effect(_) => error ComptimeErr.HostFailed,
+        }
+        if n == 2usize {
+            std.panic.assert(result matches error ComptimeErr.StepBudgetExhausted);
+        } else {
+            result.unwrap();
+            let value = vm.get(frame, 0u32).unwrap();
+            std.panic.assert_eq(vm.arena.int_value(value).unwrap(), n.as(i128));
+        }
+    }
+    std.panic.assert_eq(vm.spent, 2u64);
+}
+
+test vm_dynamic_term_facts_respect_depth_and_unavailable_rows {
+    var pool = SemanticPool.new();
+    let slot = pool.alloc_term(.rigid_value, 0u32);
+    let missing = TermId.from_raw(0x7FFF_FFFEu32).unwrap();
+    var nested = slot;
+    for _ in 0usize..128usize {
+        nested = pool.alloc_term(.optional, nested.raw_u32());
+    }
+    let args = [3u32, 2u32, nested.raw_u32(), slot.raw_u32()];
+    let both = pool.intern(.val_fn, 0u32, args.as_slice());
+    var vm = Vm.new(pool.ref, VmBudget.default_budget());
+    std.panic.assert(vm.has_dynamic_tuple_term(slot));
+    std.panic.assert(vm.closed_term(TermId.ty_opt_bool));
+    std.panic.assert(vm.closed_term(TermId.ty_opt_bool));
+    std.panic.assert(not vm.closed_term(missing));
+    std.panic.assert(vm.scan_dynamic(missing, 0u32).is_none());
+    std.panic.assert(not vm.has_dynamic_tuple_term(missing));
+    std.panic.assert(vm.scan_dynamic(nested, 0u32).is_none());
+    std.panic.assert(not vm.has_dynamic_tuple_term(nested));
+    std.panic.assert(vm.has_dynamic_tuple_term(both));
 }
