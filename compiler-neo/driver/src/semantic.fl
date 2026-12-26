@@ -1486,6 +1486,25 @@ fn process(
     var fc = Fcu.new(opts.target);
     var prof = timings.PhaseTimings.from_env();
 
+    -- Resolve the artifact directory once for the entire native request.
+    -- Keep the original request for project keys and sysroot publication:
+    -- only an explicit directory should redirect the shared upstream tier.
+    let artifact_dir = if
+        cmd == .build_cmd(.native_object)
+            and vfs.is_none()
+            and not opts.no_cache
+            and (opts.backend == .tpde or opts.backend == .max_opt)
+            and opts.hydrate_mode != .hotpatch
+    {
+        codegen_cache.directory(req.cache_dir, false)!
+    } else {
+        String.new()
+    }
+    var build_req = req;
+    if not artifact_dir.is_empty() {
+        build_req.cache_dir = artifact_dir.as_str();
+    }
+
     -- Stat-first Path-1 incremental hot-patch BEFORE `read_project`: when no in-memory
     -- VFS overlays are active, avoid full workspace scanning and untouched file reads.
     let t_pre_hp = prof.ref.mark();
@@ -1532,11 +1551,11 @@ fn process(
     let cache_executable =
         vfs.is_none()
             and diags.is_empty()
-            and native_hotpatch.can_reuse_executable(project.ref, cmd, req, opts);
+            and native_hotpatch.can_reuse_executable(project.ref, cmd, build_req, opts);
     if
         (cache_executable
-            and native_hotpatch.matches_executable(project.ref, req, opts, sources.ref, diags.ref))
-            or native_hotpatch.try_fast_incremental_hotpatch(project.ref, sources.ref, cmd, req, opts)
+            and native_hotpatch.matches_executable(project.ref, build_req, opts, sources.ref, diags.ref))
+            or native_hotpatch.try_fast_incremental_hotpatch(project.ref, sources.ref, cmd, build_req, opts)
     {
         prof.ref.report_if_enabled();
         return DriverResponse {
@@ -1556,7 +1575,7 @@ fn process(
                 .try_exact_bundle_hydrate(
                     project.ref,
                     cmd,
-                    req,
+                    build_req,
                     opts,
                     fc.ref,
                     if cache_executable { exact_digest.ref } else { null },
@@ -1565,7 +1584,7 @@ fn process(
         {
             if cache_executable {
                 native_hotpatch
-                    .persist_executable(project.ref, req, opts, exact_digest, diags.ref, input_files);
+                    .persist_executable(project.ref, build_req, opts, exact_digest, diags.ref, input_files);
             }
             prof.ref.report_if_enabled();
             return DriverResponse {
@@ -1667,10 +1686,13 @@ fn process(
         vfs.is_none()
             and not edit.incremental
             and use_p13_stack
-            and codegen_cache.is_inc_eligible_build(cmd, req, opts, project.ref)
+            and codegen_cache.is_inc_eligible_build(cmd, build_req, opts, project.ref)
     {
         let active_be = native_pipeline.active_backend(cmd, opts);
-        if codegen_cache.inc_bundle_path(req.cache_dir, project.ref, active_be, opts, req) is bpath? do {
+        if
+            codegen_cache
+                .inc_bundle_path(build_req.cache_dir, project.ref, active_be, opts, build_req) is bpath? do
+        {
             let loaded_bundle = codegen_cache.load_inc_bundle(bpath.as_str());
             inc_ctx_storage.bundle_path = bpath;
             inc_ctx_storage.bundle = loaded_bundle;
@@ -2002,7 +2024,7 @@ fn process(
         if maybe_inc_ctx is ctx? do {
             if ctx.bundle is bundle? do {
                 let active_be = native_pipeline.active_backend(cmd, opts);
-                let out_path = native_build.destination(req, "")! {
+                let out_path = native_build.destination(build_req, "")! {
                     _ => String.new(),
                 }
                 if not out_path.is_empty() {
@@ -2016,7 +2038,7 @@ fn process(
                                 opts,
                                 out_path.as_str(),
                                 if cache_executable { image_digest.ref } else { null },
-                                .link_args = req.link_args,
+                                .link_args = build_req.link_args,
                             );
                     timings.add_hydrate_us(prof.ref, t_hyd);
                     if hydrated_ok {
@@ -2029,7 +2051,7 @@ fn process(
         if hydrated_ok {
             if cache_executable {
                 native_hotpatch
-                    .persist_executable(project.ref, req, opts, image_digest, diags.ref, input_files);
+                    .persist_executable(project.ref, build_req, opts, image_digest, diags.ref, input_files);
             }
             prof.ref.report_if_enabled();
             return DriverResponse {
@@ -2084,7 +2106,7 @@ fn process(
                     project.primary,
                     selected,
                     cmd,
-                    req,
+                    build_req,
                     opts,
                     bindings.ref,
                     payload.ref,
@@ -2183,7 +2205,8 @@ fn process(
     code = finish_analysis(sources.ref, diags.ref, expansions.as_slice(), code, native);
 
     if cache_executable and code == 0i32 and payload.is_empty() and bindings.pipeline.artifacts.is_empty() {
-        native_hotpatch.persist_executable(project.ref, req, opts, image_digest, diags.ref, input_files);
+        native_hotpatch
+            .persist_executable(project.ref, build_req, opts, image_digest, diags.ref, input_files);
     }
 
     -- Resident worlds retain old interner entries. Publishing those would
