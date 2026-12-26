@@ -19,7 +19,7 @@ Wave 1 至 5 分别有 25、27、37、37、24 项。只有已接线的包才列�
 | [代数](gc_alg_algebra/README.md) | ALG-031、ALG-032、ALG-033、ALG-034、ALG-035、ALG-039、ALG-040 |
 | [自动机与形式推理](gc_alg_reasoning/README.md) | ALG-051、ALG-052、ALG-053、ALG-054、ALG-055、ALG-056、ALG-057、ALG-058、ALG-059、ALG-060 |
 | [编译器算法](gc_alg_compilers/README.md) | ALG-061、ALG-062、ALG-063、ALG-064、ALG-065、ALG-066、ALG-067、ALG-068、ALG-069、ALG-070 |
-| [信道编码](gc_alg_crypto_coding/README.md) | ALG-072、ALG-073、ALG-075、ALG-076、ALG-077、ALG-080 |
+| [信道编码](gc_alg_crypto_coding/README.md) | ALG-071、ALG-072、ALG-073、ALG-075、ALG-076、ALG-077、ALG-080 |
 | [压缩与机器学习](gc_alg_compression_ml/README.md) | ALG-081、ALG-082、ALG-083、ALG-084、ALG-085、ALG-086、ALG-087、ALG-088、ALG-089、ALG-090 |
 | [分布式系统与虚拟机](gc_alg_distributed_vm/README.md) | ALG-091、ALG-092、ALG-093、ALG-094、ALG-095、ALG-097、ALG-098、ALG-099、ALG-100 |
 | [空间与区间结构](gc_ds_spatial/README.md) | DS-31、DS-32、DS-33、DS-34、DS-35、DS-36、DS-37 |

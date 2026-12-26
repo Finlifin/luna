@@ -1,0 +1,162 @@
+use alg_071.{Gcm, GcmErr, product, read}
+use alg_072.suite.bytes;
+use builtin.math.bit_xor;
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+const ZERO: str = "cea7403d4d606b6e074ec5d3baf39d18d0d1c8a799996bf0265b98b5d48ab919";
+const LONG: str =
+    "0ebdb7ddb12985ba00a1a33e14219f96c25244403c9476389887a998d9e243496e7ec49f0ed79e211bea5bdeede34761993673d54d447092688f051d765d70dba92e7c49d59416a59bc0998c5a6906d60d4464ca74fd13166cff4e18a2028fefb7302c64483a8ace71100c5fef49d4325ccc20189c0967eba86b5d81185945fdfe3f140f6fac89fe94ef5270ccfbf7c84badb4f063f664e5c6a769de84";
+
+pure comptime fn reference() -> u64 {
+    let v = bytes(ZERO);
+    var word = 0u64;
+    for i in 0..8 {
+        word = word * 256u64 + v[i].as(u64);
+    }
+    word
+}
+
+pub const EXPECTED: u64 = reference();
+
+struct Fixture {}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        let zero = Array<u8, 32>.from_repeat(0u8);
+        let expected = Array<u8, 32>.from_comptime_list(bytes(ZERO));
+        let g = Gcm<.A = A, .allocator = allocator>.new(zero.ref)!;
+        let buf = zero.as_slice();
+        let empty = buf.slice(0usize, 0usize).unwrap();
+        let data = Array<u8, 16>.from_repeat(0u8);
+        let ticket =
+            (g.reserve<g.ref>()! {
+                _ => abort(),
+            });
+        let (seq, auth) = g.seal<g.ref>(ticket, empty, data.as_slice()).unwrap();
+        assert(seq == 0u64 and g.verify_invariants());
+        let x = read(data.as_slice(), 0usize);
+        assert(x == read(expected.as_slice(), 0usize));
+        assert(auth == read(expected.as_slice(), 16usize));
+        assert(g.open(seq, bit_xor(auth, 1u128), empty, data.as_slice()) matches error GcmErr.InvalidTag);
+        assert(x == read(data.as_slice(), 0usize));
+        g.open(seq, auth, empty, data.as_slice()).unwrap();
+        assert(read(data.as_slice(), 0usize) == 0u128);
+        x.wrapping_shr(64u32).as(u64)
+    }
+}
+
+test multi_batch {
+    let key = Array<u8, 32>.from_repeat(0u8);
+    for i in 0usize..32usize {
+        key[i].* = i.as(u8);
+    }
+    let g = Gcm.new(key.ref);
+    let expected = Array<u8, 157>.from_comptime_list(bytes(LONG));
+    let data = Array<u8, 141>.from_repeat(0u8);
+    for i in 0usize..141usize {
+        data[i].* = i.as(u8);
+    }
+    let aad: Array<u8, 2> = [103, 99];
+    let ticket =
+        (g.reserve<g.ref>()! {
+            _ => abort(),
+        });
+    let (seq, auth) = g.seal<g.ref>(ticket, aad.as_slice(), data.as_slice()).unwrap();
+    let out = expected.as_slice();
+    assert(data.as_slice() == out.slice(0usize, 141usize).unwrap());
+    assert(auth == read(expected.as_slice(), 141usize));
+    g.open(seq, auth, aad.as_slice(), data.as_slice()).unwrap();
+    for i in 0usize..141usize {
+        assert(data[i].* == i.as(u8));
+    }
+    (g.reserve<g.ref>()! {
+        _ => abort(),
+    })
+        .discard();
+    let buf = data.as_slice();
+    let empty = buf.slice(0usize, 0usize).unwrap();
+    let next =
+        (g.reserve<g.ref>()! {
+            _ => abort(),
+        });
+    let (n, t) = g.seal<g.ref>(next, empty, empty).unwrap();
+    assert(n == 2u64);
+    g.open(n, t, empty, empty).unwrap();
+}
+
+struct Pair {
+    x: u128,
+    y: u128,
+}
+
+impl Draw for Pair {
+    fn draw() -> #Random !TestErr Self {
+        let x = Random()#.as(u128).wrapping_shl(64u32) + Random()#.as(u128);
+        let y = Random()#.as(u128).wrapping_shl(64u32) + Random()#.as(u128);
+        Self { x: x, y: y }
+    }
+}
+
+struct Split {
+    valid: bool,
+}
+
+struct Direct {
+    valid: bool,
+}
+
+impl NaiveOracle<Pair, u128> for Split {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, p: *Pair) -> u128 {
+        let z = product(p.x.*, p.y.*);
+        self.valid.* = z == product(p.y.*, p.x.*) and product(p.x.*, 1u128) == p.x.*;
+        z
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+impl NaiveOracle<Pair, u128> for Direct {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, p: *Pair) -> u128 {
+        var z = 0u128;
+        var x = p.x.*;
+        for i in 0usize..128usize {
+            if p.y.*'bitvec[i].as(u8) == 1u8 {
+                z = bit_xor(z, x);
+            }
+            let high = x'bitvec[127];
+            x = x.wrapping_shl(1u32);
+            if high.as(u8) == 1u8 {
+                x = bit_xor(x, 135u128);
+            }
+        }
+        self.valid.* = p.y.* != 0u128 or z == 0u128;
+        z
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+pub fn run() -> u64 {
+    let scratch = scratch_bytes(4096usize);
+    assert(check_allocators(Fixture, scratch.as_slice()).unwrap() > 0usize);
+    assert(check_oracle(Split, Direct, Pair, u128, .seed = 71u64, .label = "ALG-071").unwrap() matches null);
+    let word = Fixture.run();
+    assert(word == EXPECTED);
+    word
+}
+
+test interoperability {
+    assert(run() == 14890941324959181678u64);
+}

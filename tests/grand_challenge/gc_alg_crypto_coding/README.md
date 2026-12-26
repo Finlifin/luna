@@ -1,5 +1,23 @@
 # 密钥交换、纠删码与信道编码
 
+## ALG-071 · 比特切片 AES-256-GCM
+
+按 [FIPS 197](https://csrc.nist.gov/pubs/fips/197/final) 与
+[SP 800-38D](https://csrc.nist.gov/pubs/sp/800/38/d/final) 实作 96 位 IV 和 128 位标签。
+密钥扩展和最多八块并行的 SubBytes 用 Boyar–Peralta 布尔电路，
+轮密钥异或用 Simd。GHASH 反转位序后作三次定长 64 位无进位乘法及两次多项式折叠。
+设计参考 [BearSSL](https://bearssl.org/constanttime.html)。处理时间随公开长度线性增长。
+固定输入长度下没有按密钥索引的查表。F13 优化属性仍被 E2001 阻塞。
+
+每个实例使用独立测试密钥空间，IV 高 32 位为零，低 64 位递增，最多发放 2³² 次。
+绑定实例的线性票据只能封装一次或销毁。open 先验证标签，失败保留密文。
+Drop 用 volatile 写清空轮密钥。实例间无持久化去重，不可用相同密钥重建发送实例。
+仅供互操作测试，未审计机器码恒时性或临时副本的擦除。
+
+零输入向量与 141 字节跨批向量对照 Python cryptography 的 AESGCM.encrypt。
+后者用递增字节密钥和消息、全零 IV 及 ASCII 附加数据 gc。
+编译期摘要取第一组密文的前八字节，另用 500 组移位累加对照 GHASH 域乘法。
+
 ## ALG-072 · X25519 Montgomery 阶梯
 
 `Ephemeral.new` 接收调用方提供的 32 字节，在分配的工作副本中按

@@ -1,0 +1,12 @@
+use gc_alg_crypto_coding.Gcm;
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let key = Array<u8, 32>.from_repeat(0u8);
+    let g = Gcm.new(key.ref);
+    let pending =
+        (g.reserve<g.ref>()! {
+            _ => abort(),
+        });
+    0i32
+}

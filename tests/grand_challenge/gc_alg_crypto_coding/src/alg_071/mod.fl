@@ -1,0 +1,239 @@
+pub use suite.{EXPECTED, run}
+use box.substitute;
+use builtin.math.{bit_and, bit_xor}
+use std.mem.{Id, deliver_alloc}
+use std.prelude.*;
+use std.simd.Simd;
+
+fn double(x: u8) -> u8 = bit_xor(x.wrapping_shl(1u32), 27u8 * x'bitvec[7].as(u8));
+
+fn expand(schedule: Slice<u8>, input: *Array<u8, 32>) {
+    for i in 0usize..32usize {
+        schedule[i].* = input[i].*;
+    }
+    var rc = 1u8;
+    for i in 8usize..60usize {
+        let t = Array<u8, 4>.from_repeat(0u8);
+        let start = 4usize * i;
+        for j in 0usize..4usize {
+            t[j].* = schedule[start - 4usize + j].*;
+        }
+        if i % 4usize == 0usize {
+            substitute(t.as_slice());
+        }
+        if i % 8usize == 0usize {
+            let first = t[0usize].*;
+            t[0usize].* = bit_xor(t[1usize].*, rc);
+            t[1usize].* = t[2usize].*;
+            t[2usize].* = t[3usize].*;
+            t[3usize].* = first;
+            rc = double(rc);
+        }
+        for j in 0usize..4usize {
+            schedule[start + j].* = bit_xor(schedule[start - 32usize + j].*, t[j].*);
+        }
+    }
+}
+
+fn encrypt(keys: Slice<u8>, state: Slice<u8>) {
+    for round in 0usize..15usize {
+        let key = Simd<u8, 16>.from_slice(keys.slice(16usize * round, 16usize * round + 16usize).unwrap()).unwrap();
+        if round > 0usize {
+            substitute(state);
+        }
+        for block in 0usize..state.len() / 16usize {
+            let bytes = state.slice(block * 16usize, block * 16usize + 16usize).unwrap();
+            if round > 0usize {
+                let old = Simd<u8, 16>.from_slice(bytes).unwrap().to_array();
+                for col in 0usize..4usize {
+                    let t = Array<u8, 4>.from_repeat(0u8);
+                    var sum = 0u8;
+                    for row in 0usize..4usize {
+                        t[row].* = old[4usize * ((col + row) % 4usize) + row].*;
+                        sum = bit_xor(sum, t[row].*);
+                    }
+                    for row in 0usize..4usize {
+                        let x = t[row].*;
+                        bytes[4usize * col + row]
+                            .* = if round == 14usize { x } else { bit_xor(bit_xor(sum, x), double(bit_xor(x, t[(row + 1usize) % 4usize].*))) }
+                    }
+                }
+            }
+            let x = Simd<u8, 16>.from_slice(bytes).unwrap();
+            assert(x.bit_xor(key).copy_to_slice(bytes));
+        }
+    }
+}
+
+-- A bit at position i represents the coefficient of X^i.
+fn clmul(x: u64, y: u64) -> u128 {
+    var z = 0u128;
+    for i in 0usize..64usize {
+        let mask = 0u128.wrapping_sub(y'bitvec[i].as(u128));
+        z = bit_xor(z, bit_and(mask, x.as(u128).wrapping_shl(i.as(u32))));
+    }
+    z
+}
+
+fn fold(x: u128) -> u128 = bit_xor(bit_xor(x, x.wrapping_shl(7u32)), bit_xor(x.wrapping_shl(1u32), x.wrapping_shl(2u32)));
+
+fn product(x: u128, y: u128) -> u128 {
+    let a = x.as(u64);
+    let b = x.wrapping_shr(64u32).as(u64);
+    let c = y.as(u64);
+    let d = y.wrapping_shr(64u32).as(u64);
+    let lo = clmul(a, c);
+    let hi = clmul(b, d);
+    let mid = bit_xor(bit_xor(lo, hi), clmul(bit_xor(a, b), bit_xor(c, d)));
+    let upper = bit_xor(hi, mid.wrapping_shr(64u32));
+    let tail = bit_xor(upper.wrapping_shr(121u32), bit_xor(upper.wrapping_shr(126u32), upper.wrapping_shr(127u32)));
+    bit_xor(bit_xor(lo, mid.wrapping_shl(64u32)), bit_xor(fold(upper), fold(tail)))
+}
+
+fn read(bytes: Slice<u8>, at: usize) -> u128 {
+    var x = 0u128;
+    for j in 0usize..16usize {
+        x = x.wrapping_shl(8u32);
+        if at + j < bytes.len() {
+            x += bytes[at + j].*.as(u128);
+        }
+    }
+    x
+}
+
+fn absorb(h: u128, acc: u128, data: Slice<u8>) -> u128 {
+    var z = acc;
+    var i = 0usize;
+    while i < data.len() {
+        z = product(h, bit_xor(z, read(data, i).reverse_bits()));
+        i += 16usize;
+    }
+    z
+}
+
+fn counter(dst: Slice<u8>, at: usize, nonce: u64, count: u32) {
+    for j in 0usize..8usize {
+        dst[at + 11usize - j].* = nonce.wrapping_shr((8usize * j).as(u32)).as(u8);
+    }
+    for j in 0usize..4usize {
+        dst[at + 15usize - j].* = count.wrapping_shr((8usize * j).as(u32)).as(u8);
+    }
+}
+
+fn tag(keys: Slice<u8>, nonce: u64, aad: Slice<u8>, data: Slice<u8>) -> u128 {
+    let pair = Array<u8, 32>.from_repeat(0u8);
+    counter(pair.as_slice(), 16usize, nonce, 1u32);
+    encrypt(keys, pair.as_slice());
+    let h = read(pair.as_slice(), 0usize).reverse_bits();
+    let z = absorb(h, absorb(h, 0u128, aad), data);
+    let lengths = aad.len().as(u128).wrapping_shl(67u32) + data.len().as(u128) * 8u128;
+    bit_xor(read(pair.as_slice(), 16usize), product(h, bit_xor(z, lengths.reverse_bits())).reverse_bits())
+}
+
+fn apply_stream(keys: Slice<u8>, nonce: u64, data: Slice<u8>) {
+    var pos = 0usize;
+    while pos < data.len() {
+        let stream = Array<u8, 128>.from_repeat(0u8);
+        let n = if data.len() - pos < 128usize { data.len() - pos } else { 128usize }
+        let blocks = (n + 15usize) / 16usize;
+        for j in 0usize..blocks {
+            counter(stream.as_slice(), 16usize * j, nonce, 2u32 + (pos / 16usize + j).as(u32));
+        }
+        encrypt(keys, stream.as_slice().slice(0usize, 16usize * blocks).unwrap());
+        for j in 0usize..n {
+            data[pos + j].* = bit_xor(data[pos + j].*, stream[j].*);
+        }
+        pos += n;
+    }
+}
+
+pub enum GcmErr {
+    TooLong,
+    InvalidTag,
+    Exhausted,
+}
+
+derive Clone, Copy, Eq, Debug for GcmErr;
+
+pub struct NonceGuard where T, quote owner: *T {
+    private seq: u64,
+}
+
+impl Linear for NonceGuard<T, owner> where T, quote owner: *T {}
+
+impl NonceGuard<T, owner> where T, quote owner: *T {
+    pub fn discard(self) {
+        let NonceGuard { seq } = self;
+    }
+
+    fn consume(self) -> u64 {
+        let NonceGuard { seq } = self;
+        seq
+    }
+}
+
+pub struct Gcm
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private schedule: Vec<u8, .A = A, .allocator = allocator>,
+    private next: u64,
+}
+
+impl Drop for Gcm<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
+    fn drop(*self) {
+        for i in 0usize..self.schedule.len() {
+            unsafe {
+                builtin.mem.volatile_write(self.schedule[i], 0u8);
+            }
+        }
+    }
+}
+
+impl Gcm<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
+    pub fn new(key: *Array<u8, 32>) -> !DecideAllocErr(a) Self {
+        let schedule = deliver_alloc<a>(Self.allocate())!;
+        expand(schedule.as_slice(), key);
+        Self { schedule: schedule, next: 0u64 }
+    }
+
+    fn allocate() -> !AllocErr Vec<u8, .A = A, .allocator = a> {
+        let v = Vec<u8, .A = A, .allocator = a>.try_with_capacity(240usize)!;
+        for i in 0usize..240usize {
+            v.try_push(0u8)!;
+        }
+        v
+    }
+
+    pub fn reserve(*self) -> !GcmErr NonceGuard<Self, owner>
+    where
+        quote owner: *Gcm<.A = A, .allocator = a>,
+        requires Id<owner> == Id<self>,
+    {
+        return error GcmErr.Exhausted while self.next.* == 4294967296u64;
+        let seq = self.next.*;
+        self.next.* += 1u64;
+        NonceGuard<Self, owner> { seq: seq }
+    }
+
+    pub fn seal(*self, ticket: NonceGuard<Self, owner>, aad: Slice<u8>, data: Slice<u8>) -> !GcmErr Tuple<u64, u128>
+    where
+        quote owner: *Gcm<.A = A, .allocator = a>,
+        requires Id<owner> == Id<self>,
+    {
+        let seq = ticket.consume();
+        return error GcmErr.TooLong while data.len().as(u64) > 68719476704u64 or aad.len().as(u64) > 2305843009213693951u64;
+        apply_stream(self.schedule.as_slice(), seq, data);
+        (seq, tag(self.schedule.as_slice(), seq, aad, data))
+    }
+
+    pub fn open(*self, seq: u64, auth: u128, aad: Slice<u8>, data: Slice<u8>) -> !GcmErr void {
+        return error GcmErr.TooLong while data.len().as(u64) > 68719476704u64 or aad.len().as(u64) > 2305843009213693951u64;
+        return error GcmErr.InvalidTag while tag(self.schedule.as_slice(), seq, aad, data) != auth;
+        apply_stream(self.schedule.as_slice(), seq, data);
+    }
+
+    pub fn verify_invariants(*self) -> bool = self.schedule.len() == 240usize and self.next.* <= 4294967296u64;
+}
