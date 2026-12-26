@@ -23,6 +23,7 @@ derive Send for Pending;
 struct Inbox {
     active: Arc<Mutex<Vec<Pending>>>,
     revision: Arc<AtomicU64>,
+    format_first: Arc<AtomicBool>,
 }
 
 derive Send for Inbox;
@@ -44,6 +45,7 @@ impl Inbox {
         Self {
             active: Arc<Mutex<Vec<Pending>>>.new(Mutex<Vec<Pending>>.new(Vec<Pending>.new())),
             revision: Arc<AtomicU64>.new(AtomicU64.new(0u64)),
+            format_first: Arc<AtomicBool>.new(AtomicBool.new(false)),
         }
     }
 
@@ -51,14 +53,19 @@ impl Inbox {
         Self {
             active: Arc<Mutex<Vec<Pending>>>.as(Clone).clone(self.active),
             revision: Arc<AtomicU64>.as(Clone).clone(self.revision),
+            format_first: Arc<AtomicBool>.as(Clone).clone(self.format_first),
         }
     }
 
-    fn register(*self, id: String) -> Arc<AtomicBool> {
+    fn register(*self, id: String, .format: bool = false) -> Arc<AtomicBool> {
         let flag = Arc<AtomicBool>.new(AtomicBool.new(false));
         let view = self.active.as_ref();
         let guard = view.lock();
-        guard.as_ptr().push(Pending { id: id, signal: flag.clone() });
+        let pending = guard.as_ptr();
+        if format and pending.is_empty() {
+            self.format_first.as_ref().store(true, .release);
+        }
+        pending.push(Pending { id: id, signal: flag.clone() });
         flag
     }
 
@@ -80,6 +87,9 @@ impl Inbox {
         let pending = guard.as_ptr();
         for i in 0usize..pending.len() {
             if pending[i].signal.as_const_addr() == flag.as_const_addr() {
+                -- The serving thread dispatches in frame order. Only the
+                -- first registration after an empty queue can set this.
+                self.format_first.as_ref().store(false, .release);
                 let _ = pending.swap_remove(i);
                 break;
             }
@@ -198,7 +208,7 @@ fn read_loop(reader: Reader) -> i32 {
             } else if not method.is_empty() and method != "initialize" {
                 let id = request_id(packet.ref, 0usize);
                 if not id.is_empty() {
-                    signal = reader.inbox.register(id);
+                    signal = reader.inbox.register(id, .format = method == "textDocument/formatting");
                 }
             }
         }
@@ -220,6 +230,31 @@ fn read_loop(reader: Reader) -> i32 {
         break while exit;
     }
     0i32
+}
+
+{-
+    A cancelled observer may have spent seconds obtaining its snapshot.
+    Start a fresh quiet window once, so the old timer cannot launch the
+    same work ahead of the next edit. Let the first retry yield once to
+    a waiting formatter. Further input is still processed in FIFO order.
+-}
+struct Retry {
+    started: Instant,
+    cancelled: bool = false,
+    attempted: bool = false,
+}
+
+impl Retry {
+    fn interrupted(*self, now: Instant) {
+        return while self.cancelled.*;
+        self.cancelled.* = true;
+        self.started.* = now;
+    }
+
+    fn may_yield(*self, now: Instant) -> bool {
+        self.cancelled.* and not self.attempted.*
+            and now.duration_since(self.started.*).as_millis() < 200u128
+    }
 }
 
 fn next(rx: *MpscReceiver<Event>, pending: bool, started: Instant) -> Event {
@@ -269,18 +304,20 @@ where
 -- All preceding edits have already been applied to the VFS. Formatting
 -- consumes exactly that text and needs no semantic snapshot. For queries
 -- that do need one, cancellation also covers the check that acquires it.
-fn prepare(session: *Session, engine: *DriverEngine, frame: *Frame)
+fn prepare(session: *Session, engine: *DriverEngine, frame: *Frame) -> bool
 where
     requires separated(session, engine),
 {
-    return while not session.workspace.pending.* or frame.packet.field(0usize, "id").is_none();
-    let method? = frame.packet.text(0usize, "method") else { return; }
-    return while method == "textDocument/formatting" or method == "shutdown";
+    return false while not session.workspace.pending.* or frame.packet.field(0usize, "id").is_none();
+    let method? = frame.packet.text(0usize, "method") else { return false; }
+    return false while method == "textDocument/formatting" or method == "shutdown";
     if frame.signal is flag? do {
+        return false while flag.as_ref().load(.acquire);
         engine.state.cancel.request.* = Arc<AtomicBool>.as(Clone).clone(flag);
     }
     let _ = lsp_sync.flush(session, engine);
     engine.state.cancel.request.* = null;
+    session.workspace.pending.*
 }
 
 -- Log known method names only. Never log IDs, URIs or arbitrary input.
@@ -315,10 +352,10 @@ where
         _ => return 1i32,
     }
     session.workspace.deferred.* = true;
-    var started = Instant.now();
+    var retry = Retry { started: Instant.now() }
     var applied = 0u64;
     while not session.finished.* {
-        let event = next(rx.ref, session.workspace.pending.*, started);
+        let event = next(rx.ref, session.workspace.pending.*, retry.started);
         let frame = event match {
             .message(f) => {
                 -- Each outstanding message costs at least one unit. The
@@ -342,19 +379,26 @@ where
                 break;
             },
             .idle => {
+                if retry.ref.may_yield(Instant.now()) {
+                    engine.state.cancel.request.* = Arc<AtomicBool>.as(Clone).clone(inbox.ref.format_first);
+                }
                 let _ = lsp_sync.flush(session, engine, .latest = inbox.ref.revision, .applied = applied);
+                engine.state.cancel.request.* = null;
                 send_updates(session)! { _ => return 1i32, }
-                started = Instant.now();
+                retry.attempted = retry.cancelled;
+                retry.started = Instant.now();
                 continue;
             },
         }
         let queue_us = timings.PhaseTimings.elapsed_us(frame.queued);
-        prepare(session, engine, frame.ref);
+        if prepare(session, engine, frame.ref) {
+            retry.ref.interrupted(Instant.now());
+        }
         if not session.notifications.is_empty() {
             send_updates(session)! { _ => return 1i32, }
         }
         if not session.workspace.pending.* {
-            started = Instant.now();
+            retry = Retry { started: Instant.now() }
         }
         applied = frame.revision;
         let output = dispatch(session, engine, inbox.ref, frame.ref);
@@ -395,6 +439,31 @@ test cancellation_is_scoped_to_an_active_typed_id {
     std.panic.assert(not inbox.finish(reused.ref));
 }
 
+test editor_cancelled_barrier_has_one_bounded_retry_window {
+    let start = Instant.now();
+    let later = start.checked_add(Duration.from_millis(500u64)).unwrap();
+    var retry = Retry { started: start }
+    std.panic.assert(not retry.ref.may_yield(start));
+    retry.ref.interrupted(later);
+    std.panic.assert(retry.ref.may_yield(later));
+    let due = later.checked_add(Duration.from_millis(200u64)).unwrap();
+    retry.ref.interrupted(due);
+    std.panic.assert(not retry.ref.may_yield(due));
+    retry.attempted = true;
+    std.panic.assert(not retry.ref.may_yield(later));
+
+    let inbox = Inbox.new();
+    let observer = inbox.register(String.from_str("1"));
+    let queued = inbox.register(String.from_str("2"), .format = true);
+    std.panic.assert(not inbox.format_first.as_ref().load(.acquire));
+    let _ = inbox.finish(observer.ref);
+    let _ = inbox.finish(queued.ref);
+    let active = inbox.register(String.from_str("3"), .format = true);
+    std.panic.assert(inbox.format_first.as_ref().load(.acquire));
+    let _ = inbox.finish(active.ref);
+    std.panic.assert(not inbox.format_first.as_ref().load(.acquire));
+}
+
 test editor_cancelled_barrier_keeps_diagnostics_pending_for_the_next_observer {
     var engine = DriverEngine.new(requests.SessionOptions.default_options());
     var session = Session {
@@ -418,7 +487,7 @@ test editor_cancelled_barrier_keeps_diagnostics_pending_for_the_next_observer {
         revision: 1u64,
     }
     inbox.cancel("42");
-    prepare(session.ref, engine.ref, frame.ref);
+    let _ = prepare(session.ref, engine.ref, frame.ref);
     let response = dispatch(session.ref, engine.ref, inbox.ref, frame.ref);
     std.panic.assert(response.contains("-32800"));
     std.panic.assert(session.workspace.pending and session.notifications.is_empty());
@@ -455,7 +524,7 @@ test editor_shutdown_discards_pending_diagnostics_only_after_validation {
             signal: null,
             revision: 2u64,
         }
-        prepare(session.ref, engine.ref, frame.ref);
+        let _ = prepare(session.ref, engine.ref, frame.ref);
         std.panic.assert(session.workspace.pending and session.notifications.is_empty());
         let reply = dispatch(session.ref, engine.ref, inbox.ref, frame.ref);
         std.panic.assert(reply.contains("\"result\":null") == valid);
