@@ -7,8 +7,8 @@
 
     Invariants (aligned with `01-semantic-pool.md` §7.3 and Stage-0 `type_id.rs`):
     - Global runtime origins (`RawTermTag.runtime_global` or `RuntimeAtomKind.global_singleton`)
-      and their projections (`runtime_field` / `field_proj`) participate canonically in the
-      Merkle fingerprint, whether inline in `core` or carried by `TypeRef.env`.
+      may be projected with `runtime_field` in the core. An environment's `field_proj`
+      is rooted in a local slot and never carries a global identity.
     - Non-global local/dynamic/rigid runtime origins are rejected with
       `TypeIdErr.NonGlobalRuntimeOrigin`.
     - Comptime-only types (`Type`, `meta.Object`, `Integer`, `Float`, `Unit`, `MemoryView`,
@@ -19,7 +19,6 @@
 use encoding.{Word, data_is_decl, data_is_symbol, data_is_term}
 use luna_base.{Blake3Hasher, DeclId, Digest128, GlobalRuntimeId, SymId, deliver_domain_alloc}
 use pool.SemanticPool;
-use runtime_env.RuntimeAtomKind;
 use std.collections.HashMap;
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
 use std.prelude.*;
@@ -154,7 +153,7 @@ fn function_has_non_runtime_param(
     return false while bitmap_start + bitmap_words > extra_len;
     for k in 0usize..count {
         let word = p.extra_word(id, bitmap_start + k / 16usize).unwrap_or(0u32);
-        let shift = ((k % 16usize) * 2usize).as(u32);
+        let shift = (k % 16usize * 2usize).as(u32);
         let sort_code = builtin.math.bit_and(word.wrapping_shr(shift), 3u32);
         return true while sort_code != 2u32;
     }
@@ -242,7 +241,8 @@ impl PoolTypeIdWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
     where
         outcomes self.bind_outcomes(alloc) and read(pkg_name, pkg_version, module_path, name),
     {
-        let digest = canonical_decl_digest(pkg_name, pkg_version, module_path, name, .stable_since = stable_since);
+        let digest =
+            canonical_decl_digest(pkg_name, pkg_version, module_path, name, .stable_since = stable_since);
         deliver_alloc<alloc>(self.bind(0u32, id.raw_u32(), digest))
     }
 
@@ -265,7 +265,8 @@ impl PoolTypeIdWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
     where
         outcomes self.bind_outcomes(alloc) and read(pkg_name, pkg_version, module_path, name),
     {
-        let digest = canonical_global_digest(pkg_name, pkg_version, module_path, name, .stable_since = stable_since);
+        let digest =
+            canonical_global_digest(pkg_name, pkg_version, module_path, name, .stable_since = stable_since);
         deliver_alloc<alloc>(self.bind(1u32, id.raw_u32(), digest))
     }
 
@@ -316,11 +317,7 @@ impl PoolTypeIdWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
             let atom = p.env_atom(ty.env, i).ok_or(TypeIdErr.NonGlobalRuntimeOrigin)!;
             let digest = atom.kind match {
                 .global_singleton => self.global_origin_digest(atom.payload_a),
-                .field_proj => {
-                    let base_idx = atom.payload_a.as(usize);
-                    let base = out.get(base_idx).ok_or(TypeIdErr.NonGlobalRuntimeOrigin)!;
-                    runtime_field_digest(base, atom.payload_b)
-                },
+                -- field_proj.payload_a is a LocalIdx, never an index into out.
                 _ => return error TypeIdErr.NonGlobalRuntimeOrigin,
             }
             out.try_push(digest)!;
@@ -358,8 +355,7 @@ impl PoolTypeIdWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
         let d = info.data;
 
         -- Canonical runtime-origin equivalence: `runtime_global(g)` and
-        -- `runtime_hole(i)` bound to `global_singleton(g)` share one digest,
-        -- and `runtime_field(base, idx)` matches `field_proj(base_i, idx)`.
+        -- `runtime_hole(i)` bound to `global_singleton(g)` share one digest.
         if tag == RawTermTag.runtime_global {
             return self.global_origin_digest(d);
         }
@@ -394,6 +390,7 @@ impl PoolTypeIdWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
                 let word = p.extra_word(id, i).unwrap();
                 labels.try_push(self.lookup_child(local_cache, use_global_cache, word)!)!;
             }
+
             -- Insertion sort by canonical child digest so session DeclId order never affects ABI.
             for i in 1usize..labels.len() {
                 let cur = labels.get(i).unwrap();
@@ -490,6 +487,7 @@ impl PoolTypeIdWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
             for i in 0usize..r.len.as(usize) {
                 continue while not p.extra_is_term(id, i);
                 let inner = TermId.from_raw(p.extra_word(id, i).unwrap()).ok_or(TypeIdErr.IncompleteType)!;
+
                 -- Comptime value containers (`val_nominal`, `val_list_concat`) carry their own
                 -- comptime-only type header (e.g. `meta.List<Type>`) at word 0; hash that header
                 -- structurally without rejecting it as `ComptimeOnly`, while still checking their
