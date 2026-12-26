@@ -1,0 +1,1017 @@
+{-
+    Directional subtyping (`Subtype`), non-transitive partial-information compatibility
+    (`Compatible`), trait implication with supertrait closure (`HasTrait`), type
+    classification lattice (`HasKind`), field membership (`HasField`), layout sizedness
+    (`NotSized`), and structural pattern matching (`Matches`) for `luna_resolution.ptc`.
+
+    Aligned with Stage-0 `compiler/fcu_ptc/src/{subtype.rs, classification.rs}`.
+-}
+use luna_base.{DeclId, StagePhase, SymId}
+use luna_pool.{RawTermTag, SemanticPool, TermId, TypeRef}
+use ptc.{PtcCompatibilityDomain, PtcMatchDomain, PtcMatchPattern, PtcTypeKind, SuperTraitEdge}
+use ptc_rows.{SubsetGraph, extract_error_row, is_closed_non_error_class}
+use ptc_theories.TheoryGraph;
+use std.prelude.*;
+
+pub enum RelTheoryStatus {
+    consistent,
+    conflict,
+    unknown,
+    budget_exhausted,
+}
+
+derive Clone, Copy, Eq, Debug for RelTheoryStatus;
+
+pub struct SubtypeItem {
+    pub sub: usize,
+    pub sup: usize,
+    pub truth: bool,
+}
+
+derive Clone, Copy for SubtypeItem;
+
+pub struct CompatItem {
+    pub domain: PtcCompatibilityDomain,
+    pub left: usize,
+    pub right: usize,
+    pub truth: bool,
+}
+
+derive Clone, Copy for CompatItem;
+
+pub struct TraitItem {
+    pub subject: usize,
+    pub trait_decl: DeclId,
+    pub args_start: usize,
+    pub args_len: usize,
+    pub phase: StagePhase,
+    pub truth: bool,
+}
+
+derive Clone, Copy for TraitItem;
+
+pub struct KindItem {
+    pub node: usize,
+    pub kind: PtcTypeKind,
+    pub truth: bool,
+}
+
+derive Clone, Copy for KindItem;
+
+pub struct FieldItem {
+    pub subject: usize,
+    pub field: SymId,
+    pub field_ty: ?usize,
+    pub truth: bool,
+}
+
+derive Clone, Copy for FieldItem;
+
+pub struct NotSizedItem {
+    pub node: usize,
+    pub truth: bool,
+}
+
+derive Clone, Copy for NotSizedItem;
+
+pub struct MatchItem {
+    pub domain: PtcMatchDomain,
+    pub subject: usize,
+    pub pattern: u32,
+    pub truth: bool,
+}
+
+derive Clone, Copy for MatchItem;
+
+pub struct RelationConstraints {
+    pub subtypes: Vec<SubtypeItem>,
+    pub compatibles: Vec<CompatItem>,
+    pub traits: Vec<TraitItem>,
+    pub trait_arg_nodes: Vec<usize>,
+    pub kinds: Vec<KindItem>,
+    pub fields: Vec<FieldItem>,
+    pub not_sized: Vec<NotSizedItem>,
+    pub match_items: Vec<MatchItem>,
+}
+
+impl RelationConstraints {
+    pub fn new() -> Self {
+        Self {
+            subtypes: Vec<SubtypeItem>.new(),
+            compatibles: Vec<CompatItem>.new(),
+            traits: Vec<TraitItem>.new(),
+            trait_arg_nodes: Vec<usize>.new(),
+            kinds: Vec<KindItem>.new(),
+            fields: Vec<FieldItem>.new(),
+            not_sized: Vec<NotSizedItem>.new(),
+            match_items: Vec<MatchItem>.new(),
+        }
+    }
+}
+
+fn vec_contains_usize(v: *Vec<usize>, item: usize) -> bool {
+    for i in 0usize..v.len() {
+        return true while v.get(i).unwrap() == item;
+    }
+    false
+}
+
+fn vec_insert_unique(v: *Vec<usize>, item: usize) {
+    if not vec_contains_usize(v, item) {
+        v.push(item);
+    }
+}
+
+-- ── 1. Directional Subtyping (`Subtype`) ─────────────────────────────────────
+
+enum SubEval {
+    yes,
+    no,
+    unknown,
+    budget,
+}
+
+derive Clone, Copy, Eq for SubEval;
+
+fn eval_structural_subtype(
+    pool: *SemanticPool,
+    g: *TheoryGraph,
+    sub_root: usize,
+    sup_root: usize,
+    err_sub: *SubsetGraph,
+    depth: usize,
+) -> SubEval {
+    return .budget while not g.tick();
+    return .unknown while depth >= 32usize;
+    let sr = g.find(sub_root);
+    let tr = g.find(sup_root);
+    return .yes while sr == tr;
+
+    -- 1. `noreturn <: T` for all types `T`.
+    for i in 0usize..g.nodes.len() {
+        continue while g.find(i) != sr;
+        if g.nodes.get(i).unwrap().core == TermId.ty_noreturn {
+            return .yes;
+        }
+    }
+
+    -- 2. `pure_function(f) <: sup` when `f <: sup`.
+    for i in 0usize..g.nodes.len() {
+        continue while g.find(i) != sr;
+        let node_tr = g.nodes.get(i).unwrap();
+        if pool.contains(node_tr.core) and pool.tag_of(node_tr.core) == RawTermTag.pure_function {
+            let inner_t = TermId.from_raw(pool.data_of(node_tr.core)).unwrap();
+            let inner_idx? = g.intern_type_ref(pool, TypeRef.with_env(inner_t, node_tr.env)) else {
+                return .budget;
+            }
+            let res = eval_structural_subtype(pool, g, inner_idx, tr, err_sub, depth + 1usize);
+            return .budget while res == .budget;
+            return .yes while res == .yes;
+        }
+    }
+
+    -- 3. `sub <: optional(inner)` when `sub <: inner` (`T <: ?T`, `T <: ??T`).
+    --    Explicitly NEVER grants `?A <: ?B` covariance!
+    for i in 0usize..g.nodes.len() {
+        continue while g.find(i) != tr;
+        let node_tr = g.nodes.get(i).unwrap();
+        if pool.contains(node_tr.core) and pool.tag_of(node_tr.core) == RawTermTag.optional {
+            let inner_t = TermId.from_raw(pool.data_of(node_tr.core)).unwrap();
+            let inner_idx? = g.intern_type_ref(pool, TypeRef.with_env(inner_t, node_tr.env)) else {
+                return .budget;
+            }
+            let res = eval_structural_subtype(pool, g, sr, inner_idx, err_sub, depth + 1usize);
+            return .budget while res == .budget;
+            return .yes while res == .yes;
+        }
+    }
+
+    -- 4. Error result widening & lifting (`T <: !E T`, `!R1 T1 <: !R2 T2`).
+    var sub_err: ?usize = null;
+    var sup_err: ?usize = null;
+    for i in 0usize..g.nodes.len() {
+        let r = g.find(i);
+        let t = g.nodes.get(i).unwrap().core;
+        continue while not pool.contains(t) or pool.tag_of(t) != RawTermTag.error_qualified;
+        if r == sr and sub_err.is_none() {
+            sub_err = i;
+        }
+        if r == tr and sup_err.is_none() {
+            sup_err = i;
+        }
+    }
+
+    if sup_err is sup_eid? do {
+        let sup_sum? = extract_error_row(pool, g, sup_eid) else { return .budget; }
+        if sub_err is sub_eid? do {
+            let sub_sum? = extract_error_row(pool, g, sub_eid) else { return .budget; }
+            if g.nodes.get(sub_eid).unwrap().env != g.nodes.get(sup_eid).unwrap().env {
+                return .no;
+            }
+            if g.same(sub_sum.tail_root, sup_sum.tail_root) {
+                var all_in = true;
+                for li in 0usize..sub_sum.labels.len() {
+                    let sl = sub_sum.labels.get(li).unwrap();
+                    var found = false;
+                    for lj in 0usize..sup_sum.labels.len() {
+                        if g.same(sl, sup_sum.labels.get(lj).unwrap()) {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if not found {
+                        all_in = false;
+                        break;
+                    }
+                }
+                return .yes while all_in or err_sub.contains_edge(sr, tr);
+                if sup_sum.tail_closed {
+                    for li in 0usize..sub_sum.labels.len() {
+                        let sl = sub_sum.labels.get(li).unwrap();
+                        var distinct_from_all = true;
+                        for lj in 0usize..sup_sum.labels.len() {
+                            if not g.are_provably_distinct(pool, sl, sup_sum.labels.get(lj).unwrap()) {
+                                distinct_from_all = false;
+                                break;
+                            }
+                        }
+                        return .no while distinct_from_all;
+                    }
+                }
+                return .unknown;
+            }
+            if
+                sub_sum.tail_closed
+                    and sup_sum.tail_closed
+                    and g.are_provably_distinct(pool, sub_sum.tail_root, sup_sum.tail_root)
+            {
+                return .no;
+            }
+            return .unknown;
+        }
+        let lift_res = eval_structural_subtype(pool, g, sr, sup_sum.tail_root, err_sub, depth + 1usize);
+        return .budget while lift_res == .budget;
+        return .yes while lift_res == .yes;
+        if is_closed_non_error_class(pool, g, sr) and sup_sum.tail_closed and lift_res == .no {
+            return .no;
+        }
+        return .unknown;
+    }
+
+    -- `!E T <: T` (where `T` is closed non-error) is REFUTED!
+    if sub_err.is_some() and is_closed_non_error_class(pool, g, tr) {
+        return .no;
+    }
+
+    -- 5. Distinct concrete constructors or distinct `RuntimeEnvId`s => REFUTED!
+    return .no while g.are_provably_distinct(pool, sr, tr);
+    .unknown
+}
+
+fn check_subtypes(
+    pool: *SemanticPool,
+    g: *TheoryGraph,
+    err_sub: *SubsetGraph,
+    subtypes: *Vec<SubtypeItem>,
+) -> RelTheoryStatus {
+    return .consistent while subtypes.is_empty();
+
+    var participants = Vec<usize>.new();
+    for i in 0usize..subtypes.len() {
+        let item = subtypes.get(i).unwrap();
+        vec_insert_unique(participants.ref, g.find(item.sub));
+        vec_insert_unique(participants.ref, g.find(item.sup));
+    }
+    let n = participants.len();
+    var reach = Vec<bool>.with_capacity(n * n);
+    for _ in 0usize..(n * n) {
+        reach.push(false);
+    }
+    for i in 0usize..n {
+        reach.set(i * n + i, true);
+    }
+
+    for i in 0usize..subtypes.len() {
+        return .budget_exhausted while not g.tick();
+        let item = subtypes.get(i).unwrap();
+        continue while not item.truth;
+        let rs = g.find(item.sub);
+        let rt = g.find(item.sup);
+        eval_structural_subtype(pool, g, rs, rt, err_sub, 0usize) match {
+            .budget => return .budget_exhausted,
+            .no => return .conflict,
+            _ => {},
+        }
+        var is_i = 0usize;
+        var it_i = 0usize;
+        for k in 0usize..n {
+            if participants.get(k).unwrap() == rs {
+                is_i = k;
+            }
+            if participants.get(k).unwrap() == rt {
+                it_i = k;
+            }
+        }
+        reach.set(is_i * n + it_i, true);
+    }
+
+    -- Seed structural positive subtype edges among participants.
+    for a in 0usize..n {
+        let ra = participants.get(a).unwrap();
+        for b in 0usize..n {
+            continue while a == b or reach.get(a * n + b).unwrap();
+            let rb = participants.get(b).unwrap();
+            eval_structural_subtype(pool, g, ra, rb, err_sub, 0usize) match {
+                .budget => return .budget_exhausted,
+                .yes => {
+                    let _ = reach.set(a * n + b, true);
+                },
+                _ => {},
+            }
+        }
+    }
+
+    -- Transitive closure.
+    for k in 0usize..n {
+        for i in 0usize..n {
+            continue while not reach.get(i * n + k).unwrap();
+            for j in 0usize..n {
+                return .budget_exhausted while not g.tick();
+                if reach.get(k * n + j).unwrap() {
+                    reach.set(i * n + j, true);
+                }
+            }
+        }
+    }
+
+    -- Verify derived transitive pairs against concrete structural refutation (e.g. `u8 <: X <: u32`).
+    for a in 0usize..n {
+        let ra = participants.get(a).unwrap();
+        for b in 0usize..n {
+            continue while a == b or not reach.get(a * n + b).unwrap();
+            let rb = participants.get(b).unwrap();
+            eval_structural_subtype(pool, g, ra, rb, err_sub, 0usize) match {
+                .budget => return .budget_exhausted,
+                .no => return .conflict,
+                _ => {},
+            }
+        }
+    }
+
+    -- Verify negative `¬Subtype(sub, sup)` against transitive closure and structural evaluation.
+    for i in 0usize..subtypes.len() {
+        return .budget_exhausted while not g.tick();
+        let item = subtypes.get(i).unwrap();
+        continue while item.truth;
+        let rs = g.find(item.sub);
+        let rt = g.find(item.sup);
+        var is_i = 0usize;
+        var it_i = 0usize;
+        for k in 0usize..n {
+            if participants.get(k).unwrap() == rs {
+                is_i = k;
+            }
+            if participants.get(k).unwrap() == rt {
+                it_i = k;
+            }
+        }
+        return .conflict while reach.get(is_i * n + it_i).unwrap();
+        eval_structural_subtype(pool, g, rs, rt, err_sub, 0usize) match {
+            .budget => return .budget_exhausted,
+            .yes => return .conflict,
+            _ => {},
+        }
+    }
+
+    .consistent
+}
+
+-- ── 2. Partial-Information Compatibility (`Compatible`, Non-Transitive) ──────
+
+fn class_is_any_type(g: *TheoryGraph, root: usize) -> bool {
+    for i in 0usize..g.nodes.len() {
+        continue while g.find(i) != root;
+        return true while g.nodes.get(i).unwrap().core == TermId.ty_any;
+    }
+    false
+}
+
+fn check_compatibles(
+    pool: *SemanticPool,
+    g: *TheoryGraph,
+    compatibles: *Vec<CompatItem>,
+) -> RelTheoryStatus {
+    return .consistent while compatibles.is_empty();
+
+    -- Symmetric unordered pairs `(domain, min(ra, rb), max(ra, rb))`, deliberately NO transitivity!
+    var seen_dom = Vec<PtcCompatibilityDomain>.new();
+    var seen_a = Vec<usize>.new();
+    var seen_b = Vec<usize>.new();
+    var seen_truth = Vec<bool>.new();
+
+    for i in 0usize..compatibles.len() {
+        return .budget_exhausted while not g.tick();
+        let item = compatibles.get(i).unwrap();
+        let ra = g.find(item.left);
+        let rb = g.find(item.right);
+
+        if ra == rb {
+            return .conflict while not item.truth;
+            continue;
+        }
+        if item.domain == .ty and (class_is_any_type(g, ra) or class_is_any_type(g, rb)) {
+            return .conflict while not item.truth;
+            continue;
+        }
+        if item.truth and g.are_provably_distinct(pool, ra, rb) {
+            return .conflict;
+        }
+
+        let lo = if ra <= rb { ra } else { rb }
+        let hi = if ra <= rb { rb } else { ra }
+        var matched = false;
+        for j in 0usize..seen_a.len() {
+            if seen_dom.get(j).unwrap() == item.domain and seen_a.get(j).unwrap() == lo and seen_b.get(j).unwrap() == hi {
+                return .conflict while seen_truth.get(j).unwrap() != item.truth;
+                matched = true;
+                break;
+            }
+        }
+        if not matched {
+            seen_dom.push(item.domain);
+            seen_a.push(lo);
+            seen_b.push(hi);
+            seen_truth.push(item.truth);
+        }
+    }
+
+    .consistent
+}
+
+-- ── 3. Trait Implication & Supertrait Closure (`HasTrait`) ───────────────────
+
+struct BoundEntry {
+    subject: usize,
+    trait_decl: DeclId,
+    args_start: usize,
+    args_len: usize,
+    phase: StagePhase,
+}
+
+derive Clone, Copy for BoundEntry;
+
+fn same_trait_entry(g: *TheoryGraph, arg_pool: Slice<usize>, a: BoundEntry, b: BoundEntry) -> bool {
+    return false while a.trait_decl != b.trait_decl
+        or a.phase != b.phase
+        or a.args_len != b.args_len
+        or not g.same(a.subject, b.subject);
+    for i in 0usize..a.args_len {
+        return false while not g.same(arg_pool[a.args_start + i].*, arg_pool[b.args_start + i].*);
+    }
+    true
+}
+
+fn check_traits(
+    g: *TheoryGraph,
+    traits: *Vec<TraitItem>,
+    arg_pool: Slice<usize>,
+    super_traits: Slice<SuperTraitEdge>,
+) -> RelTheoryStatus {
+    return .consistent while traits.is_empty();
+
+    var pos = Vec<BoundEntry>.new();
+    var neg = Vec<BoundEntry>.new();
+    for i in 0usize..traits.len() {
+        return .budget_exhausted while not g.tick();
+        let item = traits.get(i).unwrap();
+        let entry = BoundEntry {
+            subject: g.find(item.subject),
+            trait_decl: item.trait_decl,
+            args_start: item.args_start,
+            args_len: item.args_len,
+            phase: item.phase,
+        }
+        if item.truth {
+            pos.push(entry);
+        } else {
+            neg.push(entry);
+        }
+    }
+
+    -- Transitive supertrait closure for zero-arg trait bounds (`SubTrait => SupTrait`).
+    var wi = 0usize;
+    while wi < pos.len() {
+        return .budget_exhausted while not g.tick();
+        let cur = pos.get(wi).unwrap();
+        wi += 1usize;
+        continue while cur.args_len != 0usize;
+        for si in 0usize..super_traits.len() {
+            let edge = super_traits[si].*;
+            continue while edge.sub_trait != cur.trait_decl;
+            let derived = BoundEntry {
+                subject: cur.subject,
+                trait_decl: edge.sup_trait,
+                args_start: 0usize,
+                args_len: 0usize,
+                phase: cur.phase,
+            }
+            var dup = false;
+            for pi in 0usize..pos.len() {
+                if same_trait_entry(g, arg_pool, pos.get(pi).unwrap(), derived) {
+                    dup = true;
+                    break;
+                }
+            }
+            if not dup {
+                pos.push(derived);
+            }
+        }
+    }
+
+    for ni in 0usize..neg.len() {
+        return .budget_exhausted while not g.tick();
+        let n_entry = neg.get(ni).unwrap();
+        for pi in 0usize..pos.len() {
+            return .conflict while same_trait_entry(g, arg_pool, pos.get(pi).unwrap(), n_entry);
+        }
+    }
+
+    .consistent
+}
+
+-- ── 4. `HasKind` Classification Lattice ──────────────────────────────────────
+
+fn check_kinds(pool: *SemanticPool, g: *TheoryGraph, kinds: *Vec<KindItem>) -> RelTheoryStatus {
+    return .consistent while kinds.is_empty();
+
+    for i in 0usize..kinds.len() {
+        return .budget_exhausted while not g.tick();
+        let item = kinds.get(i).unwrap();
+        let root = g.find(item.node);
+
+        -- Check against every concrete member in `root`'s equivalence class.
+        for mi in 0usize..g.nodes.len() {
+            continue while g.find(mi) != root;
+            let t = g.nodes.get(mi).unwrap().core;
+            if item.kind.evaluate_pool(pool, t) is eval? do {
+                return .conflict while eval != item.truth;
+            }
+        }
+
+        -- Pairwise lattice consistency across all `HasKind` literals on this class.
+        for j in 0usize..i {
+            let prev = kinds.get(j).unwrap();
+            continue while g.find(prev.node) != root;
+            if prev.kind.consequence(prev.truth, item.kind) is expected? do {
+                return .conflict while expected != item.truth;
+            }
+            if item.kind.consequence(item.truth, prev.kind) is expected_prev? do {
+                return .conflict while expected_prev != prev.truth;
+            }
+        }
+    }
+
+    .consistent
+}
+
+-- ── 5. `HasField` Structural Inspection & Field-Type Unification ─────────────
+
+enum FieldEval {
+    present(usize),
+    absent,
+    unknown,
+    budget,
+}
+
+derive Clone, Copy for FieldEval;
+
+fn eval_has_field(pool: *SemanticPool, g: *TheoryGraph, tr: TypeRef, field: SymId) -> FieldEval {
+    return .unknown while not pool.contains(tr.core);
+    let tag = pool.tag_of(tr.core);
+    if tag == RawTermTag.record {
+        let count = pool.extra_word(tr.core, 0usize).unwrap_or(0u32).as(usize);
+        for i in 0usize..count {
+            let sym_raw = pool.extra_word(tr.core, 1usize + i * 2usize).unwrap_or(u32.MAX);
+            if sym_raw == field.raw_u32() {
+                let fty_t = TermId.from_raw(pool.extra_word(tr.core, 2usize + i * 2usize).unwrap()).unwrap();
+                let node? = g.intern_type_ref(pool, TypeRef.with_env(fty_t, tr.env)) else { return .budget; }
+                return .present(node);
+            }
+        }
+        return .absent;
+    }
+    let provably_fieldless = tag match {
+        .primitive
+        or .primitive_bitvec
+        or .domain_marker
+        or .optional
+        or .pointer
+        or .lift_op
+        or .function
+        or .comptime_function
+        or .unsafe_function
+        or .pure_function
+        or .nf_function
+        or .nf_function_collected
+        or .trait_object_nullary
+        or .trait_object
+        or .error_qualified
+        or .effect_qualified
+        or .contextual_closure
+        or .closure_qualified => true,
+        _ => false,
+    }
+    return .absent while provably_fieldless;
+    .unknown
+}
+
+fn check_fields(
+    pool: *SemanticPool,
+    g: *TheoryGraph,
+    fields: *Vec<FieldItem>,
+    implied_unions: *Vec<Tuple<usize, usize>>,
+) -> RelTheoryStatus {
+    return .consistent while fields.is_empty();
+
+    var pos_roots = Vec<usize>.new();
+    var pos_syms = Vec<SymId>.new();
+    var pos_tys = Vec<?usize>.new();
+
+    for i in 0usize..fields.len() {
+        return .budget_exhausted while not g.tick();
+        let item = fields.get(i).unwrap();
+        let root = g.find(item.subject);
+        var concrete_has: ?bool = null;
+        var resolved_ty: ?usize = null;
+
+        for mi in 0usize..g.nodes.len() {
+            continue while g.find(mi) != root;
+            eval_has_field(pool, g, g.nodes.get(mi).unwrap(), item.field) match {
+                .budget => return .budget_exhausted,
+                .present(actual_node) => {
+                    concrete_has = true;
+                    if resolved_ty.is_none() {
+                        resolved_ty = actual_node;
+                    }
+                },
+                .absent => concrete_has = false,
+                .unknown => {},
+            }
+        }
+
+        if item.truth {
+            return .conflict while concrete_has == false;
+            if resolved_ty is actual? and item.field_ty is expected? do {
+                return .conflict while g.are_provably_distinct(pool, actual, expected);
+                if not g.same(actual, expected) {
+                    implied_unions.push((actual, expected));
+                }
+            }
+            for pi in 0usize..pos_roots.len() {
+                continue while pos_roots.get(pi).unwrap() != root or pos_syms.get(pi).unwrap() != item.field;
+                if pos_tys.get(pi).unwrap() is prev_ty? do {
+                    if item.field_ty is expected? do {
+                        return .conflict while g.are_provably_distinct(pool, prev_ty, expected);
+                        if not g.same(prev_ty, expected) {
+                            implied_unions.push((prev_ty, expected));
+                        }
+                    }
+                    if resolved_ty is actual? do {
+                        return .conflict while g.are_provably_distinct(pool, prev_ty, actual);
+                        if not g.same(prev_ty, actual) {
+                            implied_unions.push((prev_ty, actual));
+                        }
+                    }
+                }
+            }
+            pos_roots.push(root);
+            pos_syms.push(item.field);
+            pos_tys.push(item.field_ty);
+            if resolved_ty is actual? do {
+                pos_roots.push(root);
+                pos_syms.push(item.field);
+                pos_tys.push(actual);
+            }
+        } else {
+            if item.field_ty is expected? do {
+                if concrete_has == true {
+                    if resolved_ty is actual? do {
+                        return .conflict while g.same(actual, expected);
+                    }
+                }
+            } else if concrete_has == true {
+                return .conflict;
+            }
+        }
+    }
+
+    -- Cross-check negative field atoms against collected positive field claims.
+    for i in 0usize..fields.len() {
+        let item = fields.get(i).unwrap();
+        continue while item.truth;
+        let root = g.find(item.subject);
+        for pi in 0usize..pos_roots.len() {
+            continue while pos_roots.get(pi).unwrap() != root or pos_syms.get(pi).unwrap() != item.field;
+            if item.field_ty is nty? do {
+                if pos_tys.get(pi).unwrap() is pty? do {
+                    return .conflict while g.same(pty, nty);
+                }
+            } else {
+                return .conflict;
+            }
+        }
+    }
+
+    .consistent
+}
+
+-- ── 6. `NotSized` (Rejects Comptime-Only Types as Unknown) ───────────────────
+
+enum NotSizedEval {
+    known(bool),
+    comptime_only,
+    unknown,
+}
+
+derive Clone, Copy, Eq for NotSizedEval;
+
+fn eval_not_sized(pool: *SemanticPool, ty: TermId, depth: usize) -> NotSizedEval {
+    return .unknown while depth >= 64usize or not pool.contains(ty);
+    let tag = pool.tag_of(ty);
+    tag match {
+        .primitive => {
+            let d = pool.data_of(ty);
+            let is_ct = d match {
+                0u32 or 1u32 or 6u32 or 7u32 or 8u32 or 12u32 or 13u32 => true,
+                _ => false,
+            }
+            if is_ct { .comptime_only } else { .known(false) }
+        },
+        .primitive_bitvec => .known(false),
+        .domain_marker
+        or .comptime_function
+        or .nf_function
+        or .nf_function_collected
+        or .lift_op
+        or .contextual_code
+        or .code_pattern => .comptime_only,
+        .function => {
+            let count = pool.extra_word(ty, 1usize).unwrap_or(0u32).as(usize);
+            let bstart = 2usize + count;
+            for k in 0usize..count {
+                let w = pool.extra_word(ty, bstart + k / 16usize).unwrap_or(0u32);
+                let shift = ((k % 16usize) * 2usize).as(u32);
+                return .comptime_only while builtin.math.bit_and(w.wrapping_shr(shift), 3u32) != 2u32;
+            }
+            .known(false)
+        },
+        .unsafe_function or .pure_function or .optional => {
+            let inner = TermId.from_raw(pool.data_of(ty)).unwrap();
+            eval_not_sized(pool, inner, depth + 1usize)
+        },
+        .pointer => .known(false),
+        .trait_object_nullary or .trait_object => .known(true),
+        .error_qualified or .effect_qualified => {
+            let res = TermId.from_raw(pool.extra_word(ty, 0usize).unwrap()).unwrap();
+            eval_not_sized(pool, res, depth + 1usize)
+        },
+        .record => {
+            let count = pool.extra_word(ty, 0usize).unwrap_or(0u32).as(usize);
+            var saw_unknown = false;
+            for i in 0usize..count {
+                let fty = TermId.from_raw(pool.extra_word(ty, 2usize + i * 2usize).unwrap()).unwrap();
+                eval_not_sized(pool, fty, depth + 1usize) match {
+                    .comptime_only => return .comptime_only,
+                    .known(true) => return .known(true),
+                    .known(false) => {},
+                    .unknown => saw_unknown = true,
+                }
+            }
+            if saw_unknown { .unknown } else { .known(false) }
+        },
+        _ => .unknown,
+    }
+}
+
+fn check_not_sized(pool: *SemanticPool, g: *TheoryGraph, items: *Vec<NotSizedItem>) -> RelTheoryStatus {
+    return .consistent while items.is_empty();
+    for i in 0usize..items.len() {
+        return .budget_exhausted while not g.tick();
+        let item = items.get(i).unwrap();
+        let root = g.find(item.node);
+        for j in 0usize..i {
+            let prev = items.get(j).unwrap();
+            if g.find(prev.node) == root and prev.truth != item.truth {
+                return .conflict;
+            }
+        }
+        for mi in 0usize..g.nodes.len() {
+            continue while g.find(mi) != root;
+            eval_not_sized(pool, g.nodes.get(mi).unwrap().core, 0usize) match {
+                .known(v) => return .conflict while v != item.truth,
+                .comptime_only => return .unknown,
+                .unknown => {},
+            }
+        }
+    }
+    .consistent
+}
+
+-- ── 7. `Matches` Structural Pattern Checking ─────────────────────────────────
+
+fn eval_matches(
+    pool: *SemanticPool,
+    g: *TheoryGraph,
+    patterns: Slice<PtcMatchPattern>,
+    pat_children: Slice<u32>,
+    domain: PtcMatchDomain,
+    subj: usize,
+    pat_id: u32,
+    depth: usize,
+) -> SubEval {
+    return .budget while not g.tick();
+    return .unknown while depth >= 32usize or pat_id.as(usize) >= patterns.len();
+    let pat = patterns[pat_id.as(usize)].*;
+    pat match {
+        .wild => .yes,
+        .exact(target_t) => {
+            let target_idx? = g.intern_term(pool, target_t) else { return .budget; }
+            return .yes while g.same(subj, target_idx);
+            return .no while g.are_provably_distinct(pool, subj, target_idx);
+            .unknown
+        },
+        .head(expected_decl) => {
+            let t = g.nodes.get(subj).unwrap().core;
+            return .unknown while not pool.contains(t);
+            let tag = pool.tag_of(t);
+            let actual: ?DeclId = tag match {
+                .nominal_nullary or .trait_object_nullary => DeclId.new(pool.data_of(t)),
+                .nominal
+                or .trait_object
+                or .normal_form_type
+                or .normal_form_value
+                or .normal_form_runtime => DeclId.new(pool.extra_word(t, 0usize).unwrap_or(u32.MAX)),
+                .primitive
+                or .primitive_bitvec
+                or .optional
+                or .pointer
+                or .record
+                or .function => return .no,
+                _ => null,
+            }
+            actual match {
+                d? => if d == expected_decl { .yes } else { .no },
+                null => .unknown,
+            }
+        },
+        .tuple(slice) => {
+            let root = g.find(subj);
+            let expected_len = slice.len_usize();
+            for mi in 0usize..g.nodes.len() {
+                continue while g.find(mi) != root;
+                let tr = g.nodes.get(mi).unwrap();
+                continue while not pool.contains(tr.core);
+                let tag = pool.tag_of(tr.core);
+                var elems = Vec<TermId>.new();
+                var matched_tuple = false;
+
+                if domain == .ty and tag == RawTermTag.normal_form_type and pool.extra_slice(tr.core).len_usize() == 3usize {
+                    let arg0 = TermId.from_raw(pool.extra_word(tr.core, 2usize).unwrap()).unwrap();
+                    if pool.contains(arg0) and pool.tag_of(arg0) == RawTermTag.val_nominal {
+                        let an = pool.extra_slice(arg0).len_usize();
+                        for k in 3usize..an {
+                            elems.push(TermId.from_raw(pool.extra_word(arg0, k).unwrap()).unwrap());
+                        }
+                        matched_tuple = true;
+                    }
+                } else if domain == .val and tag == RawTermTag.val_nominal {
+                    let an = pool.extra_slice(tr.core).len_usize();
+                    for k in 3usize..an {
+                        elems.push(TermId.from_raw(pool.extra_word(tr.core, k).unwrap()).unwrap());
+                    }
+                    matched_tuple = true;
+                } else if
+                    domain == .ty
+                        and (tag
+                            matches .primitive
+                            or .primitive_bitvec
+                            or .pointer
+                            or .optional
+                            or .record
+                            or .nominal_nullary
+                            or .nominal
+                            or .function)
+                {
+                    return .no;
+                }
+
+                if matched_tuple {
+                    return .no while elems.len() != expected_len;
+                    var all_yes = true;
+                    for k in 0usize..expected_len {
+                        let item_idx? = g.intern_type_ref(pool, TypeRef.with_env(elems.get(k).unwrap(), tr.env))
+                        else {
+                            return .budget;
+                        }
+                        let sub_pat = pat_children[slice.start_usize() + k].*;
+                        eval_matches(pool, g, patterns, pat_children, domain, item_idx, sub_pat, depth + 1usize)
+                            match {
+                            .budget => return .budget,
+                            .no => return .no,
+                            .yes => {},
+                            .unknown => all_yes = false,
+                        }
+                    }
+                    return if all_yes { .yes } else { .unknown }
+                }
+            }
+            .unknown
+        },
+        .or_pat(slice) => {
+            return .no while slice.is_empty();
+            var all_no = true;
+            for k in 0usize..slice.len_usize() {
+                let alt = pat_children[slice.start_usize() + k].*;
+                eval_matches(pool, g, patterns, pat_children, domain, subj, alt, depth + 1usize) match {
+                    .budget => return .budget,
+                    .yes => return .yes,
+                    .no => {},
+                    .unknown => all_no = false,
+                }
+            }
+            if all_no { .no } else { .unknown }
+        },
+    }
+}
+
+fn check_matches(
+    pool: *SemanticPool,
+    g: *TheoryGraph,
+    patterns: Slice<PtcMatchPattern>,
+    pat_children: Slice<u32>,
+    items: *Vec<MatchItem>,
+    implied_unions: *Vec<Tuple<usize, usize>>,
+) -> RelTheoryStatus {
+    return .consistent while items.is_empty();
+    var head_subjs = Vec<usize>.new();
+    var head_decls = Vec<DeclId>.new();
+
+    for i in 0usize..items.len() {
+        return .budget_exhausted while not g.tick();
+        let item = items.get(i).unwrap();
+        return .unknown while item.pattern.as(usize) >= patterns.len();
+        let pat = patterns[item.pattern.as(usize)].*;
+        if item.truth {
+            if pat is .head(decl) do {
+                for hi in 0usize..head_subjs.len() {
+                    if head_subjs.get(hi).unwrap() == item.subject {
+                        return .conflict while head_decls.get(hi).unwrap() != decl;
+                    }
+                }
+                head_subjs.push(item.subject);
+                head_decls.push(decl);
+            }
+        }
+        eval_matches(pool, g, patterns, pat_children, item.domain, item.subject, item.pattern, 0usize) match {
+            .budget => return .budget_exhausted,
+            .yes => return .conflict while not item.truth,
+            .no => return .conflict while item.truth,
+            .unknown => {},
+        }
+        if item.truth {
+            if pat is .exact(target_t) do {
+                let target_idx? = g.intern_term(pool, target_t) else { return .budget_exhausted; }
+                return .conflict while g.are_provably_distinct(pool, item.subject, target_idx);
+                if not g.same(item.subject, target_idx) {
+                    implied_unions.push((item.subject, target_idx));
+                }
+            }
+        }
+    }
+    .consistent
+}
+
+fn check_relations_and_classification(
+    pool: *SemanticPool,
+    g: *TheoryGraph,
+    err_sub: *SubsetGraph,
+    constraints: *RelationConstraints,
+    super_traits: Slice<SuperTraitEdge>,
+    patterns: Slice<PtcMatchPattern>,
+    pat_children: Slice<u32>,
+    implied_unions: *Vec<Tuple<usize, usize>>,
+) -> RelTheoryStatus {
+    let s1 = check_subtypes(pool, g, err_sub, constraints.subtypes);
+    return s1 while s1 != .consistent;
+    let s2 = check_compatibles(pool, g, constraints.compatibles);
+    return s2 while s2 != .consistent;
+    let s3 = check_traits(g, constraints.traits, constraints.trait_arg_nodes.as_slice(), super_traits);
+    return s3 while s3 != .consistent;
+    let s4 = check_kinds(pool, g, constraints.kinds);
+    return s4 while s4 != .consistent;
+    let s5 = check_fields(pool, g, constraints.fields, implied_unions);
+    return s5 while s5 != .consistent;
+    let s6 = check_not_sized(pool, g, constraints.not_sized);
+    return s6 while s6 != .consistent;
+    check_matches(pool, g, patterns, pat_children, constraints.match_items, implied_unions)
+}

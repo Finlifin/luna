@@ -415,6 +415,14 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
         outcomes self.intern_local_outcomes(alloc, local) and read(errors),
     {
         return result while errors.is_empty();
+        if errors.len() == 1usize and self.tag_of(result) != RawTermTag.error_qualified {
+            let err0 = errors[0usize].*;
+            let etag = self.tag_of(err0);
+            if etag != RawTermTag.val_list_concat and etag != RawTermTag.val_nominal {
+                let single = [result.raw_u32(), 1u32, err0.raw_u32()];
+                return self.try_intern(RawTermTag.error_qualified, 0u32, single.as_slice(), .local = local);
+            }
+        }
         var words = Vec<u32, .A = A, .allocator = alloc>.new();
         words.try_push(result.raw_u32())!;
         words.try_push(0u32)!;
@@ -492,6 +500,23 @@ impl:constructors SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
     where
         outcomes self.intern_local_outcomes(alloc, local) and read(args),
     {
+        if args.len() <= 12usize {
+            var inline_words = Array<u32, 16usize>.from_repeat(0u32);
+            inline_words[0usize].* = result.raw_u32();
+            inline_words[1usize].* = 1u32;
+            inline_words[2usize].* = op.raw_u32();
+            inline_words[3usize].* = args.len().as(u32);
+            for i in 0usize..args.len() {
+                inline_words[i + 4usize].* = args[i].*.raw_u32();
+            }
+            return self
+                .try_intern(
+                    RawTermTag.effect_qualified,
+                    0u32,
+                    inline_words.as_slice().slice(0usize, args.len() + 4usize).unwrap(),
+                    .local = local,
+                );
+        }
         var words = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(args.len() + 4usize)!;
         words.try_push(result.raw_u32())!;
         words.try_push(1u32)!;

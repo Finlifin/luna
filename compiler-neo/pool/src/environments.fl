@@ -75,14 +75,41 @@ impl:environments SemanticPool<.A = A, .allocator = alloc> where A :- Allocator,
     {
         return theta while sigma.is_empty();
         return sigma while theta.is_empty();
-        let n = self.env_len(sigma);
-        var result = Vec<RuntimeAtom, .A = A, .allocator = alloc>.try_with_capacity(n)!;
-        for i in 0usize..n {
-            let a = self.env_atom(sigma, i).unwrap();
-            let x = if a.pending() { self.env_atom(theta, a.payload_a.as(usize)).unwrap_or(a) } else { a }
-            result.try_push(x)!;
+        var inline_buf = Array<RuntimeAtom, 8usize>.from_repeat(RuntimeAtom.local_slot(0u32));
+        var spill = Vec<RuntimeAtom, .A = A, .allocator = alloc>.new();
+        var n = 0usize;
+        do {
+            let guard = self.env_lock.read();
+            let sr = self.environments.range(sigma.raw_u32()).unwrap();
+            let tr = self.environments.range(theta.raw_u32()).unwrap();
+            n = sr.len_usize();
+            if n <= 8usize {
+                for i in 0usize..n {
+                    let a = self.environments.values.get(sr.start_usize() + i).unwrap();
+                    let x = if a.pending() and a.payload_a.as(usize) < tr.len_usize() {
+                        self.environments.values.get(tr.start_usize() + a.payload_a.as(usize)).unwrap()
+                    } else {
+                        a
+                    }
+                    inline_buf[i].* = x;
+                }
+            } else {
+                spill.try_reserve(n)!;
+                for i in 0usize..n {
+                    let a = self.environments.values.get(sr.start_usize() + i).unwrap();
+                    let x = if a.pending() and a.payload_a.as(usize) < tr.len_usize() {
+                        self.environments.values.get(tr.start_usize() + a.payload_a.as(usize)).unwrap()
+                    } else {
+                        a
+                    }
+                    spill.try_push(x)!;
+                }
+            }
         }
-        self.try_intern_env(result.as_slice())
+        if n <= 8usize {
+            return self.try_intern_env(inline_buf.as_slice().slice(0usize, n).unwrap());
+        }
+        self.try_intern_env(spill.as_slice())
     }
 
     pub fn compose_env(

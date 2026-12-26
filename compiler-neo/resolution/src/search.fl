@@ -93,8 +93,7 @@ impl Choice {
         required: usize,
     ) -> SelectOutcome {
         let .selected(record) = self.outcome.* else { return self.outcome.*; }
-        let none = Vec<RuntimeDelivery>.new();
-        let plans = sources.unwrap_or(none.as_slice());
+        let plans = sources.unwrap_or(Slice<RuntimeDelivery>.empty());
         return .invalid_witness(.InvalidDelivery) while plans.len() != required;
         for i in 0usize..plans.len() {
             return .invalid_witness(.InvalidDelivery) while plans[i].target_hole.*.as(usize) >= required;
@@ -412,16 +411,14 @@ where
         -- Canonicalize the complete interface instance in declaration
         -- order. Shared origins across arguments require one delivery.
         let pool = self.unit.*.pool;
-        let ordinary = Vec<?TypeRef>.new();
-        let domains = Vec<TypeRef>.new();
         let (_, env) =
             pool
                 .canonicalize_open_key(
                     query.trait_decl,
                     query.args,
-                    ordinary.as_slice(),
+                    Slice<?TypeRef>.empty(),
                     query.subject,
-                    domains.as_slice(),
+                    Slice<TypeRef>.empty(),
                 );
         let n = pool.env_len(env);
         choice.install(sink, request.sources.*, n)

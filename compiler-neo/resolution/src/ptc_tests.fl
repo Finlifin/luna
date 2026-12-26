@@ -357,3 +357,436 @@ test disjoint_type_alternatives_prove_only_their_common_predicates {
     std.panic.assert(solver.proven_type_pred(pool.ref, t, 19u32));
     std.panic.assert(not solver.proven_type_pred(pool.ref, t, 20u32));
 }
+
+use luna_base.{GlobalRuntimeId, SymId}
+use luna_pool.{RuntimeAtom, RuntimeEnvId}
+use ptc.{PtcCmpOp, PtcCompatibilityDomain, PtcMatchDomain, PtcProp, PtcTypeKind}
+
+test ptc_type_ref_eq_and_neq_preserve_runtime_env {
+    var pool = SemanticPool.new();
+    var solver = PtcSolver.new();
+    let x = pool.alloc_term(RawTermTag.rigid_type, 1u32);
+    let y = pool.alloc_term(RawTermTag.rigid_type, 2u32);
+    let px = pool.alloc_term(RawTermTag.pointer, x.raw_u32());
+    let py = pool.alloc_term(RawTermTag.pointer, y.raw_u32());
+    let env1 = pool.intern_env([RuntimeAtom.local_slot(1u32)].as_slice());
+    let env2 = pool.intern_env([RuntimeAtom.local_slot(2u32)].as_slice());
+    let x1 = TypeRef.with_env(x, env1);
+    let x2 = TypeRef.with_env(x, env2);
+    let y1 = TypeRef.with_env(y, env1);
+    let px1 = TypeRef.with_env(px, env1);
+    let py1 = TypeRef.with_env(py, env1);
+    let py2 = TypeRef.with_env(py, env2);
+
+    -- Same core + same env => proved; same core + distinct env => refuted / neq proved.
+    std.panic.assert(solver.prove(PtcProp.type_eq(x1, x1), .pool = pool.ref) matches .proved(_));
+    std.panic.assert(solver.prove(PtcProp.type_neq(x1, x1), .pool = pool.ref) matches .refuted(_));
+    std.panic.assert(solver.prove(PtcProp.type_eq(x1, x2), .pool = pool.ref) matches .refuted(_));
+    std.panic.assert(solver.prove(PtcProp.type_neq(x1, x2), .pool = pool.ref) matches .proved(_));
+    std.panic.assert_eq(solver.prove(PtcProp.type_eq(x1, y1), .pool = pool.ref), PtcOutcome.unknown(.unprovable));
+
+    -- Congruence preserves RuntimeEnvId and isolates distinct envs.
+    let m = solver.checkpoint();
+    solver.assume(PtcProp.type_eq(x1, y1));
+    std.panic.assert(solver.prove(PtcProp.type_eq(px1, py1), .pool = pool.ref) matches .proved(_));
+    std.panic.assert(solver.prove(PtcProp.type_eq(px1, py2), .pool = pool.ref) matches .refuted(_));
+    std.panic.assert(solver.prove(PtcProp.type_neq(px1, py2), .pool = pool.ref) matches .proved(_));
+    solver.rollback(m);
+    std.panic.assert_eq(solver.prove(PtcProp.type_eq(px1, py1), .pool = pool.ref), PtcOutcome.unknown(.unprovable));
+}
+
+test ptc_subtype_and_compatible_theories {
+    var pool = SemanticPool.new();
+    var solver = PtcSolver.new();
+    let a = pool.alloc_term(RawTermTag.rigid_type, 10u32);
+    let b = pool.alloc_term(RawTermTag.rigid_type, 11u32);
+    let c = pool.alloc_term(RawTermTag.rigid_type, 12u32);
+    let opt_u8 = pool.alloc_term(RawTermTag.optional, TermId.ty_u8.raw_u32());
+    let opt_opt_u8 = pool.alloc_term(RawTermTag.optional, opt_u8.raw_u32());
+    let opt_u32 = pool.alloc_term(RawTermTag.optional, TermId.ty_u32.raw_u32());
+    let ptr_u8 = TermId.ty_ptr_u8;
+    let ptr_u32 = pool.alloc_term(RawTermTag.pointer, TermId.ty_u32.raw_u32());
+    let fn_plain = pool.intern(RawTermTag.function, 0u32, [TermId.ty_i32.raw_u32(), 0u32].as_slice());
+    let fn_pure = pool.alloc_term(RawTermTag.pure_function, fn_plain.raw_u32());
+    let err_io = pool.alloc_term(RawTermTag.nominal_nullary, 50u32);
+    let err_parse = pool.alloc_term(RawTermTag.nominal_nullary, 51u32);
+    let res_io = pool.error_result(TermId.ty_i32, [err_io].as_slice());
+    let res_both = pool.error_result(TermId.ty_i32, [err_io, err_parse].as_slice());
+    let nf_id = pool.intern(RawTermTag.normal_form_type, 0u32, [60u32, 1u32, TermId.ty_u32.raw_u32()].as_slice());
+    let env1 = pool.intern_env([RuntimeAtom.local_slot(1u32)].as_slice());
+    let env2 = pool.intern_env([RuntimeAtom.local_slot(2u32)].as_slice());
+
+    -- Provable structural subtyping.
+    std.panic.assert(solver.prove(.subtype(TypeRef.pure_core(TermId.ty_i32), TypeRef.pure_core(TermId.ty_i32)), .pool = pool.ref) matches .proved(_));
+    std.panic.assert(solver.prove(.subtype(TypeRef.pure_core(TermId.ty_noreturn), TypeRef.pure_core(TermId.ty_i32)), .pool = pool.ref) matches .proved(_));
+    std.panic.assert(solver.prove(.subtype(TypeRef.pure_core(fn_pure), TypeRef.pure_core(fn_plain)), .pool = pool.ref) matches .proved(_));
+    std.panic.assert(solver.prove(.subtype(TypeRef.pure_core(TermId.ty_u8), TypeRef.pure_core(opt_u8)), .pool = pool.ref) matches .proved(_));
+    std.panic.assert(solver.prove(.subtype(TypeRef.pure_core(TermId.ty_u8), TypeRef.pure_core(opt_opt_u8)), .pool = pool.ref) matches .proved(_));
+    std.panic.assert(solver.prove(.subtype(TypeRef.pure_core(TermId.ty_i32), TypeRef.pure_core(res_io)), .pool = pool.ref) matches .proved(_));
+    std.panic.assert(solver.prove(.subtype(TypeRef.pure_core(res_io), TypeRef.pure_core(res_both)), .pool = pool.ref) matches .proved(_));
+
+    -- Refuted subtyping (no numeric widening, no optional/pointer covariance, no NF unfolding, no env mismatch).
+    std.panic.assert(solver.prove(.subtype(TypeRef.pure_core(TermId.ty_u8), TypeRef.pure_core(TermId.ty_u32)), .pool = pool.ref) matches .refuted(_));
+    std.panic.assert(solver.prove(.subtype(TypeRef.pure_core(opt_u8), TypeRef.pure_core(opt_u32)), .pool = pool.ref) matches .refuted(_));
+    std.panic.assert(solver.prove(.subtype(TypeRef.pure_core(ptr_u8), TypeRef.pure_core(ptr_u32)), .pool = pool.ref) matches .refuted(_));
+    std.panic.assert(solver.prove(.subtype(TypeRef.pure_core(res_io), TypeRef.pure_core(TermId.ty_i32)), .pool = pool.ref) matches .refuted(_));
+    std.panic.assert(solver.prove(.subtype(TypeRef.pure_core(res_both), TypeRef.pure_core(res_io)), .pool = pool.ref) matches .refuted(_));
+    std.panic.assert(solver.prove(.subtype(TypeRef.pure_core(nf_id), TypeRef.pure_core(TermId.ty_u32)), .pool = pool.ref) matches .refuted(_));
+    std.panic.assert(solver.prove(.subtype(TypeRef.with_env(a, env1), TypeRef.with_env(a, env2)), .pool = pool.ref) matches .refuted(_));
+    std.panic.assert_eq(solver.prove(.subtype(TypeRef.pure_core(a), TypeRef.pure_core(b)), .pool = pool.ref), PtcOutcome.unknown(.unprovable));
+
+    -- Transitive subtype chain & contradictory chain (`u8 <: A <: u32`).
+    let m1 = solver.checkpoint();
+    solver.assume(.subtype(TypeRef.pure_core(a), TypeRef.pure_core(b)));
+    solver.assume(.subtype(TypeRef.pure_core(b), TypeRef.pure_core(c)));
+    std.panic.assert(solver.prove(.subtype(TypeRef.pure_core(a), TypeRef.pure_core(c)), .pool = pool.ref) matches .proved(_));
+    solver.rollback(m1);
+
+    let m2 = solver.checkpoint();
+    solver.assume(.subtype(TypeRef.pure_core(TermId.ty_u8), TypeRef.pure_core(a)));
+    solver.assume(.subtype(TypeRef.pure_core(a), TypeRef.pure_core(TermId.ty_u32)));
+    std.panic.assert(solver.prove(.subtype(TypeRef.pure_core(a), TypeRef.pure_core(a)), .pool = pool.ref) matches .refuted(_));
+    solver.rollback(m2);
+
+    -- Compatible: reflexive, symmetric, AnyType, concrete incompatibility, and explicitly NOT transitive.
+    std.panic.assert(solver.prove(.compatible { domain: .ty, left: TypeRef.pure_core(TermId.ty_any), right: TypeRef.pure_core(TermId.ty_u32) }, .pool = pool.ref) matches .proved(_));
+    std.panic.assert(solver.prove(.compatible { domain: .ty, left: TypeRef.pure_core(TermId.ty_u8), right: TypeRef.pure_core(TermId.ty_u32) }, .pool = pool.ref) matches .refuted(_));
+    let m3 = solver.checkpoint();
+    solver.assume(.compatible { domain: .ty, left: TypeRef.pure_core(a), right: TypeRef.pure_core(b) });
+    solver.assume(.compatible { domain: .ty, left: TypeRef.pure_core(b), right: TypeRef.pure_core(c) });
+    std.panic.assert(solver.prove(.compatible { domain: .ty, left: TypeRef.pure_core(b), right: TypeRef.pure_core(a) }, .pool = pool.ref) matches .proved(_));
+    std.panic.assert_eq(
+        solver.prove(.compatible { domain: .ty, left: TypeRef.pure_core(a), right: TypeRef.pure_core(c) }, .pool = pool.ref),
+        PtcOutcome.unknown(.unprovable),
+    );
+    solver.rollback(m3);
+}
+
+test ptc_has_trait_supertraits_and_has_kind_lattice {
+    var pool = SemanticPool.new();
+    var solver = PtcSolver.new();
+    let t = pool.alloc_term(RawTermTag.rigid_type, 1u32);
+    let eq_trait = DeclId.new(10u32).unwrap();
+    let ord_trait = DeclId.new(11u32).unwrap();
+    let hash_trait = DeclId.new(12u32).unwrap();
+
+    let m = solver.checkpoint();
+    solver.assume_super_trait(ord_trait, eq_trait);
+    solver.assume(.trait_sat { subject: TypeRef.pure_core(t), trait_decl: ord_trait, args: ExtraSlice.EMPTY, phase: .runtime_phase });
+    std.panic.assert(solver.prove(.trait_sat { subject: TypeRef.pure_core(t), trait_decl: eq_trait, args: ExtraSlice.EMPTY, phase: .runtime_phase }, .pool = pool.ref) matches .proved(_));
+    std.panic.assert(solver.prove(.trait_not_sat { subject: TypeRef.pure_core(t), trait_decl: eq_trait, args: ExtraSlice.EMPTY, phase: .runtime_phase }, .pool = pool.ref) matches .refuted(_));
+    std.panic.assert_eq(
+        solver.prove(.trait_sat { subject: TypeRef.pure_core(t), trait_decl: hash_trait, args: ExtraSlice.EMPTY, phase: .runtime_phase }, .pool = pool.ref),
+        PtcOutcome.unknown(.unprovable),
+    );
+    solver.rollback(m);
+
+    -- HasKind concrete + lattice + proven_type_pred bridge.
+    std.panic.assert(solver.prove(.has_kind(TermId.ty_i32, .signed_integer), .pool = pool.ref) matches .proved(_));
+    std.panic.assert(solver.prove(.has_kind(TermId.ty_i32, .integer), .pool = pool.ref) matches .proved(_));
+    std.panic.assert(solver.prove(.has_kind(TermId.ty_i32, .unsigned_integer), .pool = pool.ref) matches .refuted(_));
+    std.panic.assert(solver.prove(.has_kind(TermId.ty_bool, .integer), .pool = pool.ref) matches .refuted(_));
+    std.panic.assert(solver.prove(.has_kind(TermId.ty_bv8, .bitvec), .pool = pool.ref) matches .proved(_));
+    std.panic.assert(solver.prove(.has_kind(TermId.ty_ptr_u8, .pointer), .pool = pool.ref) matches .proved(_));
+
+    let mk = solver.checkpoint();
+    solver.assume(.has_kind(t, .signed_integer));
+    std.panic.assert(solver.prove(.has_kind(t, .integer), .pool = pool.ref) matches .proved(_));
+    std.panic.assert(solver.prove(.has_kind(t, .unsigned_integer), .pool = pool.ref) matches .refuted(_));
+    std.panic.assert(solver.prove(.has_kind(t, .boolean), .pool = pool.ref) matches .refuted(_));
+    std.panic.assert(solver.proven_type_pred(pool.ref, t, 19u32));
+    std.panic.assert(solver.proven_type_pred(pool.ref, t, 20u32));
+    std.panic.assert(not solver.proven_type_pred(pool.ref, t, 21u32));
+    solver.rollback(mk);
+
+    let mi = solver.checkpoint();
+    solver.assume(.has_kind(t, .integer));
+    std.panic.assert_eq(solver.prove(.has_kind(t, .signed_integer), .pool = pool.ref), PtcOutcome.unknown(.unprovable));
+    solver.rollback(mi);
+}
+
+test ptc_has_field_not_sized_and_matches {
+    var pool = SemanticPool.new();
+    var solver = PtcSolver.new();
+    let fx = SymId.new(10u32).unwrap();
+    let fy = SymId.new(11u32).unwrap();
+    let fz = SymId.new(12u32).unwrap();
+    let rec =
+        pool
+            .intern(
+                RawTermTag.record,
+                0u32,
+                [2u32, fx.raw_u32(), TermId.ty_i32.raw_u32(), fy.raw_u32(), TermId.ty_bool.raw_u32()].as_slice(),
+            );
+    let r_open = pool.alloc_term(RawTermTag.rigid_type, 1u32);
+    let t1 = pool.alloc_term(RawTermTag.rigid_type, 2u32);
+    let t2 = pool.alloc_term(RawTermTag.rigid_type, 3u32);
+
+    -- HasField on concrete record and primitive.
+    std.panic.assert(solver.prove(.has_field { subject: rec, field: fx, field_ty: TermId.ty_i32 }, .pool = pool.ref) matches .proved(_));
+    std.panic.assert(solver.prove(.has_field { subject: rec, field: fx, field_ty: null }, .pool = pool.ref) matches .proved(_));
+    std.panic.assert(solver.prove(.has_field { subject: rec, field: fx, field_ty: TermId.ty_u64 }, .pool = pool.ref) matches .refuted(_));
+    std.panic.assert(solver.prove(.has_field { subject: rec, field: fz, field_ty: null }, .pool = pool.ref) matches .refuted(_));
+    std.panic.assert(solver.prove(.has_field { subject: TermId.ty_i32, field: fx, field_ty: null }, .pool = pool.ref) matches .refuted(_));
+    std.panic.assert_eq(
+        solver.prove(.has_field { subject: r_open, field: fx, field_ty: null }, .pool = pool.ref),
+        PtcOutcome.unknown(.unprovable),
+    );
+
+    -- Field-type unification via Nelson-Oppen.
+    let mf = solver.checkpoint();
+    solver.assume(.has_field { subject: r_open, field: fx, field_ty: t1 });
+    solver.assume(.has_field { subject: r_open, field: fx, field_ty: t2 });
+    std.panic.assert(solver.prove(.ty_eq(t1, t2), .pool = pool.ref) matches .proved(_));
+    solver.rollback(mf);
+
+    -- NotSized: sized primitives/pointers refuted, trait_object proved, comptime-only unknown!
+    let dyn_obj = pool.alloc_term(RawTermTag.trait_object_nullary, 70u32);
+    let ptr_dyn = pool.alloc_term(RawTermTag.pointer, dyn_obj.raw_u32());
+    let rec_unsized =
+        pool.intern(RawTermTag.record, 0u32, [2u32, fx.raw_u32(), TermId.ty_i32.raw_u32(), fy.raw_u32(), dyn_obj.raw_u32()].as_slice());
+    std.panic.assert(solver.prove(.not_sized(TermId.ty_i32), .pool = pool.ref) matches .refuted(_));
+    std.panic.assert(solver.prove(.not_sized(ptr_dyn), .pool = pool.ref) matches .refuted(_));
+    std.panic.assert(solver.prove(.not_sized(rec), .pool = pool.ref) matches .refuted(_));
+    std.panic.assert(solver.prove(.not_sized(dyn_obj), .pool = pool.ref) matches .proved(_));
+    std.panic.assert(solver.prove(.not_sized(rec_unsized), .pool = pool.ref) matches .proved(_));
+    std.panic.assert_eq(solver.prove(.not_sized(TermId.ty_type), .pool = pool.ref), PtcOutcome.unknown(.unprovable));
+    std.panic.assert_eq(solver.prove(.not_sized(TermId.ty_integer), .pool = pool.ref), PtcOutcome.unknown(.unprovable));
+    std.panic.assert_eq(solver.prove(.not_sized(r_open), .pool = pool.ref), PtcOutcome.unknown(.unprovable));
+
+    -- Matches: wild, exact (+ EUF propagation), head, tuple, or_pat.
+    let d1 = DeclId.new(80u32).unwrap();
+    let d2 = DeclId.new(81u32).unwrap();
+    let nom1 = pool.alloc_term(RawTermTag.nominal_nullary, d1.raw_u32());
+    let nom2 = pool.alloc_term(RawTermTag.nominal_nullary, d2.raw_u32());
+    let list_ty = pool.application(RawTermTag.normal_form_type, DeclId.new(82u32).unwrap(), [TermId.ty_type].as_slice());
+    let elem_list =
+        pool
+            .intern(
+                RawTermTag.val_nominal,
+                0u32,
+                [list_ty.raw_u32(), u32.MAX, 2u32, TermId.ty_i32.raw_u32(), TermId.ty_bool.raw_u32()].as_slice(),
+            );
+    let tup_ty = pool.application(RawTermTag.normal_form_type, DeclId.new(83u32).unwrap(), [elem_list].as_slice());
+
+    let pw = solver.pat_wild();
+    let pe_i32 = solver.pat_exact(TermId.ty_i32);
+    let pe_u32 = solver.pat_exact(TermId.ty_u32);
+    let ph1 = solver.pat_head(d1);
+    let ptup_ok = solver.pat_tuple([pe_i32, pw].as_slice());
+    let ptup_bad = solver.pat_tuple([pe_u32, pw].as_slice());
+    let por = solver.pat_or([pe_i32, pe_u32].as_slice());
+
+    std.panic.assert(solver.prove(.matches_pat { domain: .ty, subject: r_open, pattern: pw }, .pool = pool.ref) matches .proved(_));
+    std.panic.assert(solver.prove(.matches_pat { domain: .ty, subject: TermId.ty_i32, pattern: pe_i32 }, .pool = pool.ref) matches .proved(_));
+    std.panic.assert(solver.prove(.matches_pat { domain: .ty, subject: TermId.ty_u32, pattern: pe_i32 }, .pool = pool.ref) matches .refuted(_));
+    std.panic.assert(solver.prove(.matches_pat { domain: .ty, subject: nom1, pattern: ph1 }, .pool = pool.ref) matches .proved(_));
+    std.panic.assert(solver.prove(.matches_pat { domain: .ty, subject: nom2, pattern: ph1 }, .pool = pool.ref) matches .refuted(_));
+    std.panic.assert(solver.prove(.matches_pat { domain: .ty, subject: TermId.ty_i32, pattern: ph1 }, .pool = pool.ref) matches .refuted(_));
+    std.panic.assert(solver.prove(.matches_pat { domain: .ty, subject: tup_ty, pattern: ptup_ok }, .pool = pool.ref) matches .proved(_));
+    std.panic.assert(solver.prove(.matches_pat { domain: .ty, subject: tup_ty, pattern: ptup_bad }, .pool = pool.ref) matches .refuted(_));
+    std.panic.assert(solver.prove(.matches_pat { domain: .ty, subject: TermId.ty_u32, pattern: por }, .pool = pool.ref) matches .proved(_));
+    std.panic.assert(solver.prove(.matches_pat { domain: .ty, subject: TermId.ty_bool, pattern: por }, .pool = pool.ref) matches .refuted(_));
+    std.panic.assert_eq(
+        solver.prove(.matches_pat { domain: .ty, subject: r_open, pattern: por }, .pool = pool.ref),
+        PtcOutcome.unknown(.unprovable),
+    );
+
+    let mm = solver.checkpoint();
+    solver.assume(.matches_pat { domain: .ty, subject: r_open, pattern: pe_i32 });
+    std.panic.assert(solver.prove(.ty_eq(r_open, TermId.ty_i32), .pool = pool.ref) matches .proved(_));
+    solver.rollback(mm);
+}
+
+test ptc_integer_difference_logic_and_congruence_crt {
+    var pool = SemanticPool.new();
+    var solver = PtcSolver.new();
+    let x = pool.alloc_term(RawTermTag.rigid_value, 1u32);
+    let y = pool.alloc_term(RawTermTag.rigid_value, 2u32);
+    let z = pool.alloc_term(RawTermTag.rigid_value, 3u32);
+    let v0 = TermId.val_int_0;
+    let v1 = TermId.val_int_1;
+    let v2 = pool.alloc_term(RawTermTag.val_int, 2u32);
+    let v5 = pool.alloc_term(RawTermTag.val_int, 5u32);
+    let v6 = pool.alloc_term(RawTermTag.val_int, 6u32);
+
+    -- Constants.
+    std.panic.assert(solver.prove(.int_cmp { op: .lt, left: v2, right: v5 }, .pool = pool.ref) matches .proved(_));
+    std.panic.assert(solver.prove(.int_cmp { op: .lt, left: v5, right: v2 }, .pool = pool.ref) matches .refuted(_));
+    std.panic.assert_eq(solver.prove(.int_cmp { op: .lt, left: x, right: y }, .pool = pool.ref), PtcOutcome.unknown(.unprovable));
+
+    -- Transitivity + squeeze + Nelson-Oppen equality propagation.
+    let m1 = solver.checkpoint();
+    solver.assume(.int_cmp { op: .lt, left: x, right: y });
+    solver.assume(.int_cmp { op: .lt, left: y, right: z });
+    std.panic.assert(solver.prove(.int_cmp { op: .lt, left: x, right: z }, .pool = pool.ref) matches .proved(_));
+    std.panic.assert(solver.prove(.int_cmp { op: .le, left: z, right: x }, .pool = pool.ref) matches .refuted(_));
+    solver.rollback(m1);
+
+    let m2 = solver.checkpoint();
+    solver.assume(.int_cmp { op: .lt, left: v0, right: x });
+    solver.assume(.int_cmp { op: .lt, left: x, right: v2 });
+    std.panic.assert(solver.prove(.int_cmp { op: .eq, left: x, right: v1 }, .pool = pool.ref) matches .proved(_));
+    std.panic.assert(solver.prove(.val_eq(x, v1), .pool = pool.ref) matches .proved(_));
+    std.panic.assert(solver.prove(.int_congruent { term: x, remainder: 0i128, modulus: 2i128 }, .pool = pool.ref) matches .refuted(_));
+    solver.rollback(m2);
+
+    -- Antisymmetry (`x <= y ∧ y <= x => x == y`).
+    let m3 = solver.checkpoint();
+    solver.assume(.int_cmp { op: .le, left: x, right: y });
+    solver.assume(.int_cmp { op: .le, left: y, right: x });
+    std.panic.assert(solver.prove(.val_eq(x, y), .pool = pool.ref) matches .proved(_));
+    std.panic.assert(solver.prove(.int_cmp { op: .ne, left: x, right: y }, .pool = pool.ref) matches .refuted(_));
+    solver.rollback(m3);
+
+    -- Modular congruence + CRT + invalid modulus <= 0 -> unknown.
+    std.panic.assert(solver.prove(.int_congruent { term: v6, remainder: 0i128, modulus: 2i128 }, .pool = pool.ref) matches .proved(_));
+    std.panic.assert(solver.prove(.int_congruent { term: v6, remainder: 1i128, modulus: 2i128 }, .pool = pool.ref) matches .refuted(_));
+    std.panic.assert_eq(
+        solver.prove(.int_congruent { term: x, remainder: 0i128, modulus: 0i128 }, .pool = pool.ref),
+        PtcOutcome.unknown(.unprovable),
+    );
+
+    let m4 = solver.checkpoint();
+    solver.assume(.int_congruent { term: x, remainder: 1i128, modulus: 2i128 });
+    solver.assume(.int_congruent { term: x, remainder: 2i128, modulus: 3i128 });
+    std.panic.assert(solver.prove(.int_congruent { term: x, remainder: 5i128, modulus: 6i128 }, .pool = pool.ref) matches .proved(_));
+    std.panic.assert(solver.prove(.int_congruent { term: x, remainder: 0i128, modulus: 2i128 }, .pool = pool.ref) matches .refuted(_));
+    solver.rollback(m4);
+}
+
+test ptc_bitvec_width_and_signed_unsigned_orders {
+    var pool = SemanticPool.new();
+    var solver = PtcSolver.new();
+    let w = pool.alloc_term(RawTermTag.rigid_value, 10u32);
+    let a = pool.alloc_term(RawTermTag.rigid_value, 11u32);
+    let b = pool.alloc_term(RawTermTag.rigid_value, 12u32);
+    let v8 = pool.alloc_term(RawTermTag.val_int, 8u32);
+    let v16 = pool.alloc_term(RawTermTag.val_int, 16u32);
+    let bv_01 = pool.intern(RawTermTag.val_bitvec, 0u32, [8u32, 0x01u32].as_slice());
+    let bv_ff = pool.intern(RawTermTag.val_bitvec, 0u32, [8u32, 0xFFu32].as_slice());
+
+    -- BitVecWidthEq + cross-theory integer comparison.
+    std.panic.assert(solver.prove(.bitvec_width_eq(TermId.ty_bv8, TermId.ty_bv8), .pool = pool.ref) matches .proved(_));
+    std.panic.assert(solver.prove(.bitvec_width_eq(TermId.ty_bv8, TermId.ty_bv16), .pool = pool.ref) matches .refuted(_));
+    let m1 = solver.checkpoint();
+    solver.assume(.bitvec_width_eq(TermId.ty_bv8, w));
+    std.panic.assert(solver.prove(.int_cmp { op: .lt, left: w, right: v16 }, .pool = pool.ref) matches .proved(_));
+    std.panic.assert(solver.prove(.int_cmp { op: .gt, left: w, right: v8 }, .pool = pool.ref) matches .refuted(_));
+    solver.rollback(m1);
+
+    -- Unsigned vs Signed 8-bit orders on 0x01 vs 0xFF (+1 vs -1 / 255).
+    std.panic.assert(solver.prove(.bv_unsigned_le { left: bv_01, right: bv_ff, width: 8u32 }, .pool = pool.ref) matches .proved(_));
+    std.panic.assert(solver.prove(.bv_unsigned_le { left: bv_ff, right: bv_01, width: 8u32 }, .pool = pool.ref) matches .refuted(_));
+    std.panic.assert(solver.prove(.bv_signed_le { left: bv_ff, right: bv_01, width: 8u32 }, .pool = pool.ref) matches .proved(_));
+    std.panic.assert(solver.prove(.bv_signed_le { left: bv_01, right: bv_ff, width: 8u32 }, .pool = pool.ref) matches .refuted(_));
+    std.panic.assert_eq(
+        solver.prove(.bv_unsigned_le { left: a, right: b, width: 0u32 }, .pool = pool.ref),
+        PtcOutcome.unknown(.unprovable),
+    );
+
+    -- Domain partitioning + antisymmetric equality propagation back to EUF.
+    let m2 = solver.checkpoint();
+    solver.assume(.bv_unsigned_le { left: a, right: b, width: 8u32 });
+    std.panic.assert_eq(
+        solver.prove(.bv_signed_le { left: a, right: b, width: 8u32 }, .pool = pool.ref),
+        PtcOutcome.unknown(.unprovable),
+    );
+    std.panic.assert_eq(
+        solver.prove(.bv_unsigned_le { left: a, right: b, width: 16u32 }, .pool = pool.ref),
+        PtcOutcome.unknown(.unprovable),
+    );
+    solver.assume(.bv_unsigned_le { left: b, right: a, width: 8u32 });
+    std.panic.assert(solver.prove(.val_eq(a, b), .pool = pool.ref) matches .proved(_));
+    solver.rollback(m2);
+}
+
+test ptc_error_and_effect_rows_strictly_separated {
+    var pool = SemanticPool.new();
+    var solver = PtcSolver.new();
+    let err_a = pool.alloc_term(RawTermTag.nominal_nullary, 100u32);
+    let err_b = pool.alloc_term(RawTermTag.nominal_nullary, 101u32);
+    let row_a = pool.error_result(TermId.ty_i32, [err_a].as_slice());
+    let row_b = pool.error_result(TermId.ty_i32, [err_b].as_slice());
+    let row_ab = pool.error_result(TermId.ty_i32, [err_a, err_b].as_slice());
+    let open_r1 = pool.alloc_term(RawTermTag.rigid_type, 102u32);
+    let open_r2 = pool.alloc_term(RawTermTag.rigid_type, 103u32);
+
+    -- Error row subset / contains / disjoint.
+    std.panic.assert(solver.prove(.error_row_subset(row_a, row_ab), .pool = pool.ref) matches .proved(_));
+    std.panic.assert(solver.prove(.error_row_subset(row_ab, row_a), .pool = pool.ref) matches .refuted(_));
+    std.panic.assert(solver.prove(.error_row_contains { row: row_ab, label: err_a }, .pool = pool.ref) matches .proved(_));
+    std.panic.assert(solver.prove(.error_row_contains { row: row_a, label: err_b }, .pool = pool.ref) matches .refuted(_));
+    std.panic.assert(solver.prove(.error_row_disjoint(row_a, row_b), .pool = pool.ref) matches .proved(_));
+    std.panic.assert(solver.prove(.error_row_disjoint(row_ab, row_b), .pool = pool.ref) matches .refuted(_));
+    std.panic.assert_eq(
+        solver.prove(.error_row_contains { row: open_r1, label: err_a }, .pool = pool.ref),
+        PtcOutcome.unknown(.unprovable),
+    );
+
+    -- Forward membership propagation along error_row_subset.
+    let m1 = solver.checkpoint();
+    solver.assume(.error_row_contains { row: open_r1, label: err_a });
+    solver.assume(.error_row_subset(open_r1, open_r2));
+    std.panic.assert(solver.prove(.error_row_contains { row: open_r2, label: err_a }, .pool = pool.ref) matches .proved(_));
+    std.panic.assert(solver.prove(.error_row_disjoint(open_r2, row_a), .pool = pool.ref) matches .refuted(_));
+    solver.rollback(m1);
+
+    -- Effect row subset / contains / disjoint + strict separation from error rows.
+    let op_a = DeclId.new(200u32).unwrap();
+    let op_b = DeclId.new(201u32).unwrap();
+    let eff_a = pool.effect_result(TermId.ty_i32, op_a, [TermId.ty_u32].as_slice());
+    let eff_b = pool.effect_result(TermId.ty_i32, op_b, Slice<TermId>.empty());
+    let eff_ab = pool.effect_result(eff_a, op_b, Slice<TermId>.empty());
+    let arg_u32 = solver.arguments([TypeRef.pure_core(TermId.ty_u32)].as_slice());
+    let arg_i32 = solver.arguments([TypeRef.pure_core(TermId.ty_i32)].as_slice());
+
+    std.panic.assert(solver.prove(.effect_row_subset(eff_a, eff_ab), .pool = pool.ref) matches .proved(_));
+    std.panic.assert(solver.prove(.effect_row_subset(eff_ab, eff_a), .pool = pool.ref) matches .refuted(_));
+    std.panic.assert(solver.prove(.effect_row_contains { row: eff_ab, op: op_a, args: arg_u32 }, .pool = pool.ref) matches .proved(_));
+    std.panic.assert(solver.prove(.effect_row_contains { row: eff_a, op: op_a, args: arg_i32 }, .pool = pool.ref) matches .refuted(_));
+    std.panic.assert(solver.prove(.effect_row_contains { row: eff_a, op: op_b, args: ExtraSlice.EMPTY }, .pool = pool.ref) matches .refuted(_));
+    std.panic.assert(solver.prove(.effect_row_disjoint(eff_a, eff_b), .pool = pool.ref) matches .proved(_));
+    std.panic.assert(solver.prove(.effect_row_disjoint(eff_ab, eff_b), .pool = pool.ref) matches .refuted(_));
+
+    -- Strict error/effect row separation: effect-qualified has closed empty error row, and vice versa!
+    std.panic.assert(solver.prove(.error_row_contains { row: eff_a, label: err_a }, .pool = pool.ref) matches .refuted(_));
+    std.panic.assert(solver.prove(.effect_row_contains { row: row_a, op: op_a, args: arg_u32 }, .pool = pool.ref) matches .refuted(_));
+}
+
+test ptc_boolean_formulas_and_scoped_rollback {
+    var pool = SemanticPool.new();
+    var solver = PtcSolver.new();
+    let x = pool.alloc_term(RawTermTag.rigid_value, 1u32);
+    let y = pool.alloc_term(RawTermTag.rigid_value, 2u32);
+    let z = pool.alloc_term(RawTermTag.rigid_value, 3u32);
+    let a = pool.alloc_term(RawTermTag.rigid_type, 4u32);
+
+    let f_xy = solver.f_atom(.int_cmp { op: .lt, left: x, right: y });
+    let f_yz = solver.f_atom(.int_cmp { op: .lt, left: y, right: z });
+    let f_xz = solver.f_atom(.int_cmp { op: .lt, left: x, right: z });
+    let f_both = solver.f_and([f_xy, f_yz].as_slice());
+    let f_trans = solver.f_implies(f_both, f_xz);
+    let f_not_xy = solver.f_not(f_xy);
+    let f_taut = solver.f_or([f_xy, f_not_xy].as_slice());
+    let f_contra = solver.f_and([f_xy, f_not_xy].as_slice());
+
+    -- Tautology, contradiction, and theory-backed implication without assumptions.
+    std.panic.assert(solver.prove_formula(f_taut, .pool = pool.ref) matches .proved(_));
+    std.panic.assert(solver.prove_formula(f_contra, .pool = pool.ref) matches .refuted(_));
+    std.panic.assert(solver.prove_formula(f_trans, .pool = pool.ref) matches .proved(_));
+    std.panic.assert(solver.is_satisfiable(f_both, .pool = pool.ref) matches .proved(_));
+    std.panic.assert(solver.is_satisfiable(f_contra, .pool = pool.ref) matches .refuted(_));
+
+    -- Scoped disjunctive syllogism & rollback isolation.
+    let f_a_i32 = solver.f_atom(.ty_eq(a, TermId.ty_i32));
+    let f_a_u32 = solver.f_atom(.ty_eq(a, TermId.ty_u32));
+    let f_or_ty = solver.f_or([f_a_i32, f_a_u32].as_slice());
+    let mark = solver.checkpoint();
+    solver.assume_formula(f_or_ty);
+    std.panic.assert_eq(solver.prove(.ty_eq(a, TermId.ty_u32), .pool = pool.ref), PtcOutcome.unknown(.unprovable));
+    solver.assume_not(.ty_eq(a, TermId.ty_i32));
+    std.panic.assert(solver.prove(.ty_eq(a, TermId.ty_u32), .pool = pool.ref) matches .proved(_));
+    solver.rollback(mark);
+    std.panic.assert_eq(solver.prove(.ty_eq(a, TermId.ty_u32), .pool = pool.ref), PtcOutcome.unknown(.unprovable));
+}

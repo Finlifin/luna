@@ -362,26 +362,29 @@ struct Candidate {
 
 derive Clone, Copy for Candidate;
 
--- Most concrete lookups have one visible candidate. Each recursive
--- probe owns its first slot and only allocates for competing entries.
--- Reuse overflow capacity across visibility layers.
+-- Most concrete lookups have 1-4 visible candidates (exact + blanket + phase pair).
+-- Keep 4 inline slots on the stack to avoid heap allocation on the hot path,
+-- spilling to `others` only for larger candidate sets.
 struct Candidates {
-    first: ?Candidate = null,
+    inline_slots: Array<?Candidate, 4usize> = [null, null, null, null],
+    inline_len: usize = 0usize,
     others: Vec<Candidate> = Vec<Candidate>.new(),
 }
 
 impl Candidates {
     ^attrs.compilation.inline_always
-    fn len(*self) -> usize = self.first.*.is_some().select(1usize, 0usize) + self.others.len();
+    fn len(*self) -> usize = self.inline_len.* + self.others.len();
 
     fn clear(*self) {
-        self.first.* = null;
+        self.inline_len.* = 0usize;
         self.others.clear();
     }
 
     fn push(*self, value: Candidate) {
-        if self.first.*.is_none() {
-            self.first.* = value;
+        let n = self.inline_len.*;
+        if n < 4usize {
+            self.inline_slots[n].* = value;
+            self.inline_len.* = n + 1usize;
         } else {
             self.others.push(value);
         }
@@ -389,18 +392,20 @@ impl Candidates {
 
     ^attrs.compilation.inline_always
     fn get(*self, index: usize) -> ?Candidate {
-        return self.first.* while index == 0usize;
-        self.others.get(index - 1usize)
+        if index < 4usize {
+            return if index < self.inline_len.* { self.inline_slots[index].* } else { null }
+        }
+        self.others.get(index - 4usize)
     }
 
     fn set_phase(*self, index: usize, phase: ImplPhase, track: ?DeclId) {
         var value = self.get(index).unwrap();
         value.entry.phase = phase;
         value.track = track;
-        if index == 0usize {
-            self.first.* = value;
+        if index < 4usize {
+            self.inline_slots[index].* = value;
         } else {
-            self.others[index - 1usize].* = value;
+            self.others[index - 4usize].* = value;
         }
     }
 }

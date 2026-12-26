@@ -190,7 +190,7 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
     fn install_image(*self, index: usize, incoming: ReadonlyLane) -> ![AllocErr, PoolErr] MountedHandle {
         if index < self.shards.len() {
             let shard = self.shards.get_ref(index).unwrap();
-            let guard = shard.lock.lock();
+            let guard = shard.lock.write();
             return self.install_image(index + 1usize, incoming);
         }
         var image = incoming;
@@ -416,14 +416,22 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
     fn next_word(*self, cursor: *PayloadCursor) -> ?Tuple<Word, u32> {
         let i = cursor.index.*;
         let id = cursor.id.*;
-        let raw = self.read_word(id, cursor.row.*, i, .scalar)?;
-        let kind = cursor.roles.step(i, raw);
-        cursor.index.* += 1usize;
-        if not id.is_mounted() or kind == .scalar {
+        let row = cursor.row.*;
+        return null while i >= row.len.as(usize);
+        if not id.is_mounted() {
+            let raw = self.local.word_in(id, row, i)?;
+            let kind = cursor.roles.step(i, raw);
+            cursor.index.* += 1usize;
             return (kind, raw);
         }
         let idx = self.mounted.find_by_term(id.raw_u32())?;
         let image = self.mounted.get(idx)?;
+        let raw = image.read(row, i, .scalar)?;
+        let kind = cursor.roles.step(i, raw);
+        cursor.index.* += 1usize;
+        if kind == .scalar {
+            return (kind, raw);
+        }
         (kind, image.relocate_word(raw, kind))
     }
 
@@ -652,7 +660,18 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
         }
         let hash = self.hash_key(tag, data, words);
         let shard = self.shards.get_ref(builtin.math.bit_and(hash, 63u64).as(usize)).unwrap();
-        let guard = shard.lock.lock();
+
+        -- Fast read-only dedup probe avoids write-lock contention on the common hit path.
+        do {
+            let rguard = shard.lock.read();
+            var cursor = shard.heads.get(hash);
+            while cursor is id? do {
+                return id while self.matches_key(id, tag, data, words);
+                cursor = if id.is_mounted() { shard.mounted_chains.get(id) } else { self.local.next(id) }
+            }
+        }
+
+        let guard = shard.lock.write();
         let head = shard.heads.get(hash);
         var cursor = head;
         while cursor is id? do {
@@ -727,6 +746,21 @@ impl SemanticPool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc:
             if tag == RawTermTag.trait_object {
                 return self.try_alloc_term(RawTermTag.trait_object_nullary, head.raw_u32(), .local = local);
             }
+        }
+        if args.len() <= 14usize {
+            var inline_words = Array<u32, 16usize>.from_repeat(0u32);
+            inline_words[0usize].* = head.raw_u32();
+            inline_words[1usize].* = args.len().as(u32);
+            for i in 0usize..args.len() {
+                inline_words[i + 2usize].* = args[i].*.raw_u32();
+            }
+            return self
+                .try_intern(
+                    tag,
+                    0u32,
+                    inline_words.as_slice().slice(0usize, args.len() + 2usize).unwrap(),
+                    .local = local,
+                );
         }
         let mut_words = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(args.len() + 2usize)!;
         mut_words.try_push(head.raw_u32())!;

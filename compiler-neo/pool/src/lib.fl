@@ -8,7 +8,14 @@ pub use storage.PoolLocal;
 pub use term_ids.{RawTermTag, RuntimeEnvId, Sort, TermId, TypeRef}
 pub use worlds.{DiscreteNiche, LayoutErr, LayoutWorld, NicheKind, TypeIdErr, TypeIdWorld, TypeLayout}
 
-pub use abi.PoolTypeIdWorld;
+pub use abi.{
+    PoolTypeIdWorld,
+    canonical_decl_digest,
+    canonical_global_digest,
+    canonical_symbol_digest,
+    digest_to_non_zero_u128,
+    non_zero_digest,
+}
 pub use encoding.{PoolErr, data_is_decl, data_is_symbol, data_is_term}
 pub use layout.{NominalKind, PoolLayoutWorld}
 pub use mapped_bytes.MappedBytes;

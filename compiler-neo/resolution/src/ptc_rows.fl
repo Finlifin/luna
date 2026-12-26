@@ -1,0 +1,1179 @@
+{-
+    Strictly separated Error Row (`ErrorRowSubset`, `ErrorRowDisjoint`, `ErrorRowContains`)
+    and Effect Row (`EffectRowSubset`, `EffectRowDisjoint`, `EffectRowContains`) decision
+    procedures for `luna_resolution.ptc`.
+
+    Invariants (aligned with `AGENTS.md` §5 and Stage-0 `compiler/fcu_ptc/src/rows.rs`):
+    - Error rows and effect rows are strictly separated domains: an error label NEVER enters
+      an effect row, and an effect operation NEVER enters an error row.
+    - Open row tails (rigids, bound vars, opaque calls/projections) NEVER imply label absence.
+    - Error rows are set-like and flatten across nested `error_qualified` layers.
+    - Effect rows preserve operation `DeclId` and argument equivalence modulo EUF.
+-}
+use luna_base.DeclId;
+use luna_pool.{RawTermTag, SemanticPool, TermId, TypeRef}
+use ptc_theories.TheoryGraph;
+use std.prelude.*;
+
+pub enum RowTheoryStatus {
+    consistent,
+    conflict,
+    budget_exhausted,
+}
+
+derive Clone, Copy, Eq, Debug for RowTheoryStatus;
+
+pub struct RowPairItem {
+    pub left: usize,
+    pub right: usize,
+    pub truth: bool,
+}
+
+derive Clone, Copy for RowPairItem;
+
+pub struct EffectContainsItem {
+    pub row: usize,
+    pub op: DeclId,
+    pub args_start: usize,
+    pub args_len: usize,
+    pub truth: bool,
+}
+
+derive Clone, Copy for EffectContainsItem;
+
+pub struct RowConstraints {
+    pub error_subsets: Vec<RowPairItem>,
+    pub error_disjoints: Vec<RowPairItem>,
+    pub error_contains: Vec<RowPairItem>,
+    pub effect_subsets: Vec<RowPairItem>,
+    pub effect_disjoints: Vec<RowPairItem>,
+    pub effect_contains: Vec<EffectContainsItem>,
+    pub effect_arg_nodes: Vec<usize>,
+}
+
+impl RowConstraints {
+    pub fn new() -> Self {
+        Self {
+            error_subsets: Vec<RowPairItem>.new(),
+            error_disjoints: Vec<RowPairItem>.new(),
+            error_contains: Vec<RowPairItem>.new(),
+            effect_subsets: Vec<RowPairItem>.new(),
+            effect_disjoints: Vec<RowPairItem>.new(),
+            effect_contains: Vec<EffectContainsItem>.new(),
+            effect_arg_nodes: Vec<usize>.new(),
+        }
+    }
+}
+
+pub struct ErrorRowSummary {
+    pub labels: Vec<usize>,
+    pub tail_root: usize,
+    pub tail_closed: bool,
+}
+
+pub struct EffectOpEntry {
+    pub op: DeclId,
+    pub args_start: usize,
+    pub args_len: usize,
+}
+
+derive Clone, Copy for EffectOpEntry;
+
+pub struct EffectRowSummary {
+    pub ops: Vec<EffectOpEntry>,
+    pub op_args: Vec<usize>,
+    pub tail_root: usize,
+    pub tail_closed: bool,
+}
+
+pub struct SubsetGraph {
+    pub nodes: Vec<usize>,
+    pub reach: Vec<bool>,
+}
+
+impl SubsetGraph {
+    pub fn empty() -> Self {
+        Self { nodes: Vec<usize>.new(), reach: Vec<bool>.new() }
+    }
+
+    pub fn index_of(*self, root: usize) -> ?usize {
+        for i in 0usize..self.nodes.len() {
+            return i while self.nodes.get(i).unwrap() == root;
+        }
+        null
+    }
+
+    pub fn contains_edge(*self, a_root: usize, b_root: usize) -> bool {
+        let ia? = self.index_of(a_root) else { return false; }
+        let ib? = self.index_of(b_root) else { return false; }
+        let n = self.nodes.len();
+        self.reach.get(ia * n + ib).unwrap_or(false)
+    }
+}
+
+fn vec_contains_usize(v: *Vec<usize>, item: usize) -> bool {
+    for i in 0usize..v.len() {
+        return true while v.get(i).unwrap() == item;
+    }
+    false
+}
+
+fn vec_insert_unique(v: *Vec<usize>, item: usize) {
+    if not vec_contains_usize(v, item) {
+        v.push(item);
+    }
+}
+
+fn is_closed_non_error_tag(tag: RawTermTag) -> bool {
+    tag match {
+        .primitive
+        or .primitive_bitvec
+        or .domain_marker
+        or .optional
+        or .pointer
+        or .lift_op
+        or .comptime_function
+        or .unsafe_function
+        or .pure_function
+        or .nf_function
+        or .nf_function_collected
+        or .nominal_nullary
+        or .nominal
+        or .trait_object_nullary
+        or .trait_object
+        or .normal_form_type
+        or .function
+        or .effect_qualified
+        or .contextual_closure
+        or .closure_qualified
+        or .record => true,
+        _ => false,
+    }
+}
+
+fn is_closed_non_effect_tag(tag: RawTermTag) -> bool {
+    tag match {
+        .primitive
+        or .primitive_bitvec
+        or .domain_marker
+        or .optional
+        or .pointer
+        or .lift_op
+        or .comptime_function
+        or .unsafe_function
+        or .pure_function
+        or .nf_function
+        or .nf_function_collected
+        or .nominal_nullary
+        or .nominal
+        or .trait_object_nullary
+        or .trait_object
+        or .normal_form_type
+        or .function
+        or .error_qualified
+        or .contextual_closure
+        or .closure_qualified
+        or .record => true,
+        _ => false,
+    }
+}
+
+pub fn is_closed_non_error_class(pool: *SemanticPool, g: *TheoryGraph, root: usize) -> bool {
+    let r = g.find(root);
+    for i in 0usize..g.nodes.len() {
+        continue while g.find(i) != r;
+        let t = g.nodes.get(i).unwrap().core;
+        continue while not pool.contains(t);
+        let tag = pool.tag_of(t);
+        return false while tag == RawTermTag.error_qualified or tag == RawTermTag.error_row;
+        return true while is_closed_non_error_tag(tag);
+    }
+    false
+}
+
+pub fn is_closed_non_effect_class(pool: *SemanticPool, g: *TheoryGraph, root: usize) -> bool {
+    let r = g.find(root);
+    for i in 0usize..g.nodes.len() {
+        continue while g.find(i) != r;
+        let t = g.nodes.get(i).unwrap().core;
+        continue while not pool.contains(t);
+        let tag = pool.tag_of(t);
+        return false while tag == RawTermTag.effect_qualified or tag == RawTermTag.effect_row;
+        return true while is_closed_non_effect_tag(tag);
+    }
+    false
+}
+
+-- Extract error labels from either `RawTermTag.error_row` (explicit error row value)
+-- or nested `RawTermTag.error_qualified` (`![E1, E2] T`) modulo EUF.
+fn extract_error_row(pool: *SemanticPool, g: *TheoryGraph, start: usize) -> ?ErrorRowSummary {
+    var labels = Vec<usize>.new();
+    var cur = g.find(start);
+    var visited = Vec<usize>.new();
+    var closed_row_val = false;
+
+    while true {
+        return null while not g.tick();
+        break while vec_contains_usize(visited.ref, cur);
+        visited.push(cur);
+
+        var found_qual: ?usize = null;
+        var found_row: ?usize = null;
+        for i in 0usize..g.nodes.len() {
+            continue while g.find(i) != cur;
+            let t = g.nodes.get(i).unwrap().core;
+            continue while not pool.contains(t);
+            let tag = pool.tag_of(t);
+            if tag == RawTermTag.error_qualified {
+                found_qual = i;
+                break;
+            }
+            if tag == RawTermTag.error_row and found_row.is_none() {
+                found_row = i;
+            }
+        }
+
+        if found_qual is q_idx? do {
+            let tr = g.nodes.get(q_idx).unwrap();
+            let n = pool.extra_slice(tr.core).len_usize();
+            break while n < 2usize;
+            for j in 2usize..n {
+                let err_t = TermId.from_raw(pool.extra_word(tr.core, j).unwrap()).unwrap();
+                let err_node = g.intern_type_ref(pool, TypeRef.with_env(err_t, tr.env))?;
+                vec_insert_unique(labels.ref, g.find(err_node));
+            }
+            let res_t = TermId.from_raw(pool.extra_word(tr.core, 0usize).unwrap()).unwrap();
+            let res_node = g.intern_type_ref(pool, TypeRef.with_env(res_t, tr.env))?;
+            cur = g.find(res_node);
+            continue;
+        }
+
+        if found_row is r_idx? do {
+            let tr = g.nodes.get(r_idx).unwrap();
+            let n = pool.extra_slice(tr.core).len_usize();
+            if n >= 1usize {
+                for j in 1usize..n {
+                    let err_t = TermId.from_raw(pool.extra_word(tr.core, j).unwrap()).unwrap();
+                    let err_node = g.intern_type_ref(pool, TypeRef.with_env(err_t, tr.env))?;
+                    vec_insert_unique(labels.ref, g.find(err_node));
+                }
+            }
+            closed_row_val = true;
+            break;
+        }
+        break;
+    }
+
+    let tail_closed = closed_row_val or is_closed_non_error_class(pool, g, cur);
+    ErrorRowSummary { labels: labels, tail_root: cur, tail_closed: tail_closed }
+}
+
+-- Extract effect operations from either `RawTermTag.effect_row` (explicit effect row)
+-- or nested `RawTermTag.effect_qualified` (`#[Op(args)] T`) modulo EUF.
+fn extract_effect_row(pool: *SemanticPool, g: *TheoryGraph, start: usize) -> ?EffectRowSummary {
+    var ops = Vec<EffectOpEntry>.new();
+    var op_args = Vec<usize>.new();
+    var cur = g.find(start);
+    var visited = Vec<usize>.new();
+    var closed_row_val = false;
+
+    while true {
+        return null while not g.tick();
+        break while vec_contains_usize(visited.ref, cur);
+        visited.push(cur);
+
+        var found_qual: ?usize = null;
+        var found_row: ?usize = null;
+        for i in 0usize..g.nodes.len() {
+            continue while g.find(i) != cur;
+            let t = g.nodes.get(i).unwrap().core;
+            continue while not pool.contains(t);
+            let tag = pool.tag_of(t);
+            if tag == RawTermTag.effect_qualified {
+                found_qual = i;
+                break;
+            }
+            if tag == RawTermTag.effect_row and found_row.is_none() {
+                found_row = i;
+            }
+        }
+
+        if found_qual is q_idx? do {
+            let tr = g.nodes.get(q_idx).unwrap();
+            let n = pool.extra_slice(tr.core).len_usize();
+            break while n < 2usize;
+            let op_count = pool.extra_word(tr.core, 1usize).unwrap().as(usize);
+            var pos = 2usize;
+            for _ in 0usize..op_count {
+                break while pos + 2usize > n;
+                let op_raw = pool.extra_word(tr.core, pos).unwrap();
+                let argc = pool.extra_word(tr.core, pos + 1usize).unwrap().as(usize);
+                pos += 2usize;
+                break while pos + argc > n;
+                if DeclId.new(op_raw) is op_decl? do {
+                    let astart = op_args.len();
+                    for k in 0usize..argc {
+                        let arg_t = TermId.from_raw(pool.extra_word(tr.core, pos + k).unwrap()).unwrap();
+                        let arg_node = g.intern_type_ref(pool, TypeRef.with_env(arg_t, tr.env))?;
+                        op_args.push(g.find(arg_node));
+                    }
+                    ops.push(EffectOpEntry { op: op_decl, args_start: astart, args_len: argc });
+                }
+                pos += argc;
+            }
+            let res_t = TermId.from_raw(pool.extra_word(tr.core, 0usize).unwrap()).unwrap();
+            let res_node = g.intern_type_ref(pool, TypeRef.with_env(res_t, tr.env))?;
+            cur = g.find(res_node);
+            continue;
+        }
+
+        if found_row is r_idx? do {
+            let tr = g.nodes.get(r_idx).unwrap();
+            let n = pool.extra_slice(tr.core).len_usize();
+            -- Explicit empty effect row `TermId.val_empty_effect_row` (`n == 0`) or `[count, elem...]`.
+            if n >= 1usize {
+                for j in 1usize..n {
+                    let elem_t = TermId.from_raw(pool.extra_word(tr.core, j).unwrap()).unwrap();
+                    let etag = pool.tag_of(elem_t);
+                    if etag == RawTermTag.nominal_nullary or etag == RawTermTag.trait_object_nullary {
+                        if DeclId.new(pool.data_of(elem_t)) is op_decl? do {
+                            ops.push(EffectOpEntry { op: op_decl, args_start: op_args.len(), args_len: 0usize });
+                        }
+                    } else if
+                        etag == RawTermTag.nominal
+                            or etag == RawTermTag.trait_object
+                            or etag == RawTermTag.normal_form_type
+                    {
+                        let en = pool.extra_slice(elem_t).len_usize();
+                        if en >= 2usize {
+                            if DeclId.new(pool.extra_word(elem_t, 0usize).unwrap()) is op_decl? do {
+                                let astart = op_args.len();
+                                for k in 2usize..en {
+                                    let arg_t = TermId.from_raw(pool.extra_word(elem_t, k).unwrap()).unwrap();
+                                    let arg_node = g.intern_type_ref(pool, TypeRef.with_env(arg_t, tr.env))?;
+                                    op_args.push(g.find(arg_node));
+                                }
+                                ops.push(EffectOpEntry { op: op_decl, args_start: astart, args_len: en - 2usize });
+                            }
+                        }
+                    }
+                }
+            }
+            closed_row_val = true;
+            break;
+        }
+        break;
+    }
+
+    let tail_closed = closed_row_val or is_closed_non_effect_class(pool, g, cur);
+    EffectRowSummary { ops: ops, op_args: op_args, tail_root: cur, tail_closed: tail_closed }
+}
+
+fn error_label_provably_absent(
+    pool: *SemanticPool,
+    g: *TheoryGraph,
+    label: usize,
+    dst_labels: *Vec<usize>,
+) -> bool {
+    for i in 0usize..dst_labels.len() {
+        return false while not g.are_provably_distinct(pool, label, dst_labels.get(i).unwrap());
+    }
+    true
+}
+
+fn error_labels_same_set(g: *TheoryGraph, a: *Vec<usize>, b: *Vec<usize>) -> bool {
+    for i in 0usize..a.len() {
+        let la = g.find(a.get(i).unwrap());
+        var found = false;
+        for j in 0usize..b.len() {
+            if g.same(la, b.get(j).unwrap()) {
+                found = true;
+                break;
+            }
+        }
+        return false while not found;
+    }
+    for i in 0usize..b.len() {
+        let lb = g.find(b.get(i).unwrap());
+        var found = false;
+        for j in 0usize..a.len() {
+            if g.same(lb, a.get(j).unwrap()) {
+                found = true;
+                break;
+            }
+        }
+        return false while not found;
+    }
+    true
+}
+
+fn effect_ops_equal(
+    g: *TheoryGraph,
+    op_a: DeclId,
+    args_a: Slice<usize>,
+    a_start: usize,
+    a_len: usize,
+    op_b: DeclId,
+    args_b: Slice<usize>,
+    b_start: usize,
+    b_len: usize,
+) -> bool {
+    return false while op_a != op_b or a_len != b_len;
+    for i in 0usize..a_len {
+        return false while not g.same(args_a[a_start + i].*, args_b[b_start + i].*);
+    }
+    true
+}
+
+fn effect_ops_provably_distinct(
+    pool: *SemanticPool,
+    g: *TheoryGraph,
+    op_a: DeclId,
+    args_a: Slice<usize>,
+    a_start: usize,
+    a_len: usize,
+    op_b: DeclId,
+    args_b: Slice<usize>,
+    b_start: usize,
+    b_len: usize,
+) -> bool {
+    return true while op_a != op_b or a_len != b_len;
+    for i in 0usize..a_len {
+        return true while g.are_provably_distinct(pool, args_a[a_start + i].*, args_b[b_start + i].*);
+    }
+    false
+}
+
+fn transitive_close_matrix(n: usize, reach: *Vec<bool>, g: *TheoryGraph) -> bool {
+    for k in 0usize..n {
+        for i in 0usize..n {
+            continue while not reach.get(i * n + k).unwrap();
+            for j in 0usize..n {
+                return false while not g.tick();
+                if reach.get(k * n + j).unwrap() {
+                    reach.set(i * n + j, true);
+                }
+            }
+        }
+    }
+    true
+}
+
+fn check_rows(
+    pool: *SemanticPool,
+    g: *TheoryGraph,
+    constraints: *RowConstraints,
+    implied_unions: *Vec<Tuple<usize, usize>>,
+    err_graph_out: *SubsetGraph,
+) -> RowTheoryStatus {
+    -- ── Part A: Flattened/reordered ErrorResult EUF equivalence & conflict ───
+    var error_nodes = Vec<usize>.new();
+    for i in 0usize..g.nodes.len() {
+        let t = g.nodes.get(i).unwrap().core;
+        if pool.contains(t) and pool.tag_of(t) == RawTermTag.error_qualified {
+            error_nodes.push(i);
+        }
+    }
+    if error_nodes.len() >= 2usize {
+        var summaries = Vec<ErrorRowSummary>.with_capacity(error_nodes.len());
+        for i in 0usize..error_nodes.len() {
+            let sum? = extract_error_row(pool, g, error_nodes.get(i).unwrap()) else {
+                return .budget_exhausted;
+            }
+            summaries.push(sum);
+        }
+        for i in 0usize..summaries.len() {
+            let na = error_nodes.get(i).unwrap();
+            for j in (i + 1usize)..summaries.len() {
+                return .budget_exhausted while not g.tick();
+                let nb = error_nodes.get(j).unwrap();
+                let same_env = g.nodes.get(na).unwrap().env == g.nodes.get(nb).unwrap().env;
+                let sa = summaries.get_ref(i).unwrap();
+                let sb = summaries.get_ref(j).unwrap();
+                let same_tail = g.same(sa.tail_root.*, sb.tail_root.*);
+                if same_env and same_tail and error_labels_same_set(g, sa.labels, sb.labels) {
+                    if not g.same(na, nb) {
+                        implied_unions.push((na, nb));
+                    }
+                } else if g.same(na, nb) and sa.tail_closed.* and sb.tail_closed.* {
+                    return .conflict while g.are_provably_distinct(pool, sa.tail_root.*, sb.tail_root.*);
+                    if not same_tail {
+                        implied_unions.push((sa.tail_root.*, sb.tail_root.*));
+                    }
+                    for li in 0usize..sa.labels.len() {
+                        return .conflict while error_label_provably_absent(
+                            pool,
+                            g,
+                            sa.labels.get(li).unwrap(),
+                            sb.labels,
+                        );
+                    }
+                    for li in 0usize..sb.labels.len() {
+                        return .conflict while error_label_provably_absent(
+                            pool,
+                            g,
+                            sb.labels.get(li).unwrap(),
+                            sa.labels,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    -- ── Part B: Error Row Subset / Disjoint / Contains ───────────────────────
+    var err_nodes = Vec<usize>.new();
+    for i in 0usize..constraints.error_subsets.len() {
+        let item = constraints.error_subsets.get(i).unwrap();
+        vec_insert_unique(err_nodes.ref, g.find(item.left));
+        vec_insert_unique(err_nodes.ref, g.find(item.right));
+    }
+    for i in 0usize..constraints.error_disjoints.len() {
+        let item = constraints.error_disjoints.get(i).unwrap();
+        vec_insert_unique(err_nodes.ref, g.find(item.left));
+        vec_insert_unique(err_nodes.ref, g.find(item.right));
+    }
+    for i in 0usize..constraints.error_contains.len() {
+        let item = constraints.error_contains.get(i).unwrap();
+        vec_insert_unique(err_nodes.ref, g.find(item.left));
+    }
+
+    let en = err_nodes.len();
+    var err_reach = Vec<bool>.with_capacity(en * en);
+    for _ in 0usize..(en * en) {
+        err_reach.push(false);
+    }
+    if en > 0usize {
+        var err_sums = Vec<ErrorRowSummary>.with_capacity(en);
+        for i in 0usize..en {
+            let sum? = extract_error_row(pool, g, err_nodes.get(i).unwrap()) else {
+                return .budget_exhausted;
+            }
+            err_sums.push(sum);
+            err_reach.set(i * en + i, true);
+        }
+
+        -- Seed assumed positive subset edges.
+        for i in 0usize..constraints.error_subsets.len() {
+            let item = constraints.error_subsets.get(i).unwrap();
+            continue while not item.truth;
+            let rl = g.find(item.left);
+            let rr = g.find(item.right);
+            var il = 0usize;
+            var ir = 0usize;
+            for k in 0usize..en {
+                if err_nodes.get(k).unwrap() == rl {
+                    il = k;
+                }
+                if err_nodes.get(k).unwrap() == rr {
+                    ir = k;
+                }
+            }
+            err_reach.set(il * en + ir, true);
+        }
+
+        -- Seed syntactic subset edges between participants.
+        for a in 0usize..en {
+            let sa = err_sums.get_ref(a).unwrap();
+            for b in 0usize..en {
+                continue while a == b;
+                return .budget_exhausted while not g.tick();
+                let sb = err_sums.get_ref(b).unwrap();
+                continue while not sa.tail_closed.* and not g.same(sa.tail_root.*, sb.tail_root.*);
+                var all_in = true;
+                for li in 0usize..sa.labels.len() {
+                    let la = sa.labels.get(li).unwrap();
+                    var found = false;
+                    for lj in 0usize..sb.labels.len() {
+                        if g.same(la, sb.labels.get(lj).unwrap()) {
+                            found = true;
+                            break;
+                        }
+                    }
+                    if not found {
+                        all_in = false;
+                        break;
+                    }
+                }
+                if all_in {
+                    err_reach.set(a * en + b, true);
+                }
+            }
+        }
+
+        return .budget_exhausted while not transitive_close_matrix(en, err_reach.ref, g);
+
+        -- Check positive subsets against closed target rows.
+        for i in 0usize..constraints.error_subsets.len() {
+            let item = constraints.error_subsets.get(i).unwrap();
+            continue while not item.truth;
+            return .budget_exhausted while not g.tick();
+            let rl = g.find(item.left);
+            let rr = g.find(item.right);
+            var il = 0usize;
+            var ir = 0usize;
+            for k in 0usize..en {
+                if err_nodes.get(k).unwrap() == rl {
+                    il = k;
+                }
+                if err_nodes.get(k).unwrap() == rr {
+                    ir = k;
+                }
+            }
+            let sa = err_sums.get_ref(il).unwrap();
+            let sb = err_sums.get_ref(ir).unwrap();
+            if sb.tail_closed.* {
+                for li in 0usize..sa.labels.len() {
+                    return .conflict while error_label_provably_absent(
+                        pool,
+                        g,
+                        sa.labels.get(li).unwrap(),
+                        sb.labels,
+                    );
+                }
+            }
+        }
+
+        -- Check negative subsets against entailed reachability.
+        for i in 0usize..constraints.error_subsets.len() {
+            let item = constraints.error_subsets.get(i).unwrap();
+            continue while item.truth;
+            return .budget_exhausted while not g.tick();
+            let rl = g.find(item.left);
+            let rr = g.find(item.right);
+            var il = 0usize;
+            var ir = 0usize;
+            for k in 0usize..en {
+                if err_nodes.get(k).unwrap() == rl {
+                    il = k;
+                }
+                if err_nodes.get(k).unwrap() == rr {
+                    ir = k;
+                }
+            }
+            return .conflict while err_reach.get(il * en + ir).unwrap();
+        }
+
+        -- Propagate known error memberships forward along subset edges.
+        var known = Vec<Vec<usize>>.with_capacity(en);
+        for i in 0usize..en {
+            var m = Vec<usize>.new();
+            let s = err_sums.get_ref(i).unwrap();
+            for li in 0usize..s.labels.len() {
+                vec_insert_unique(m.ref, g.find(s.labels.get(li).unwrap()));
+            }
+            known.push(m);
+        }
+        for i in 0usize..constraints.error_contains.len() {
+            let item = constraints.error_contains.get(i).unwrap();
+            continue while not item.truth;
+            let rrow = g.find(item.left);
+            let rlab = g.find(item.right);
+            for k in 0usize..en {
+                if err_nodes.get(k).unwrap() == rrow {
+                    vec_insert_unique(known.get_ref(k).unwrap(), rlab);
+                }
+            }
+        }
+        for src in 0usize..en {
+            for dst in 0usize..en {
+                continue while src == dst or not err_reach.get(src * en + dst).unwrap();
+                return .budget_exhausted while not g.tick();
+                let slen = known.get_ref(src).unwrap().len();
+                for li in 0usize..slen {
+                    let lab = known.get_ref(src).unwrap().get(li).unwrap();
+                    vec_insert_unique(known.get_ref(dst).unwrap(), lab);
+                }
+            }
+        }
+
+        -- Verify known memberships against closed rows.
+        for i in 0usize..en {
+            let s = err_sums.get_ref(i).unwrap();
+            continue while not s.tail_closed.*;
+            let m = known.get_ref(i).unwrap();
+            for li in 0usize..m.len() {
+                return .budget_exhausted while not g.tick();
+                return .conflict while error_label_provably_absent(pool, g, m.get(li).unwrap(), s.labels);
+            }
+        }
+
+        -- Verify negative contains against known memberships.
+        for i in 0usize..constraints.error_contains.len() {
+            let item = constraints.error_contains.get(i).unwrap();
+            continue while item.truth;
+            return .budget_exhausted while not g.tick();
+            let rrow = g.find(item.left);
+            let rlab = g.find(item.right);
+            for k in 0usize..en {
+                if err_nodes.get(k).unwrap() == rrow {
+                    let m = known.get_ref(k).unwrap();
+                    for li in 0usize..m.len() {
+                        return .conflict while g.same(m.get(li).unwrap(), rlab);
+                    }
+                }
+            }
+        }
+
+        -- Verify positive disjoints (shared known labels + symmetry/monotonicity vs negative disjoints).
+        for i in 0usize..constraints.error_disjoints.len() {
+            let item = constraints.error_disjoints.get(i).unwrap();
+            continue while not item.truth;
+            return .budget_exhausted while not g.tick();
+            let ra = g.find(item.left);
+            let rb = g.find(item.right);
+            var ia = 0usize;
+            var ib = 0usize;
+            for k in 0usize..en {
+                if err_nodes.get(k).unwrap() == ra {
+                    ia = k;
+                }
+                if err_nodes.get(k).unwrap() == rb {
+                    ib = k;
+                }
+            }
+            let ma = known.get_ref(ia).unwrap();
+            let mb = known.get_ref(ib).unwrap();
+            for li in 0usize..ma.len() {
+                let la = ma.get(li).unwrap();
+                for lj in 0usize..mb.len() {
+                    return .conflict while g.same(la, mb.get(lj).unwrap());
+                }
+            }
+            for ni in 0usize..constraints.error_disjoints.len() {
+                let nitem = constraints.error_disjoints.get(ni).unwrap();
+                continue while nitem.truth;
+                let nra = g.find(nitem.left);
+                let nrb = g.find(nitem.right);
+                var ina = 0usize;
+                var inb = 0usize;
+                for k in 0usize..en {
+                    if err_nodes.get(k).unwrap() == nra {
+                        ina = k;
+                    }
+                    if err_nodes.get(k).unwrap() == nrb {
+                        inb = k;
+                    }
+                }
+                let sub_dir = err_reach.get(ina * en + ia).unwrap() and err_reach.get(inb * en + ib).unwrap();
+                let sub_sym = err_reach.get(ina * en + ib).unwrap() and err_reach.get(inb * en + ia).unwrap();
+                return .conflict while sub_dir or sub_sym;
+            }
+        }
+
+        -- Verify negative disjoints against provably disjoint closed rows.
+        for i in 0usize..constraints.error_disjoints.len() {
+            let item = constraints.error_disjoints.get(i).unwrap();
+            continue while item.truth;
+            return .budget_exhausted while not g.tick();
+            let ra = g.find(item.left);
+            let rb = g.find(item.right);
+            var ia = 0usize;
+            var ib = 0usize;
+            for k in 0usize..en {
+                if err_nodes.get(k).unwrap() == ra {
+                    ia = k;
+                }
+                if err_nodes.get(k).unwrap() == rb {
+                    ib = k;
+                }
+            }
+            let sa = err_sums.get_ref(ia).unwrap();
+            let sb = err_sums.get_ref(ib).unwrap();
+            if sa.tail_closed.* and sb.tail_closed.* {
+                var all_distinct = true;
+                for li in 0usize..sa.labels.len() {
+                    let la = sa.labels.get(li).unwrap();
+                    for lj in 0usize..sb.labels.len() {
+                        if not g.are_provably_distinct(pool, la, sb.labels.get(lj).unwrap()) {
+                            all_distinct = false;
+                            break;
+                        }
+                    }
+                    break while not all_distinct;
+                }
+                return .conflict while all_distinct;
+            }
+        }
+    }
+
+    err_graph_out.* = SubsetGraph { nodes: err_nodes, reach: err_reach }
+
+    -- ── Part C: Effect Row Subset / Disjoint / Contains (STRICTLY SEPARATE!) ─
+    var eff_nodes = Vec<usize>.new();
+    for i in 0usize..constraints.effect_subsets.len() {
+        let item = constraints.effect_subsets.get(i).unwrap();
+        vec_insert_unique(eff_nodes.ref, g.find(item.left));
+        vec_insert_unique(eff_nodes.ref, g.find(item.right));
+    }
+    for i in 0usize..constraints.effect_disjoints.len() {
+        let item = constraints.effect_disjoints.get(i).unwrap();
+        vec_insert_unique(eff_nodes.ref, g.find(item.left));
+        vec_insert_unique(eff_nodes.ref, g.find(item.right));
+    }
+    for i in 0usize..constraints.effect_contains.len() {
+        let item = constraints.effect_contains.get(i).unwrap();
+        vec_insert_unique(eff_nodes.ref, g.find(item.row));
+    }
+
+    let fn_n = eff_nodes.len();
+    return .consistent while fn_n == 0usize;
+
+    var eff_sums = Vec<EffectRowSummary>.with_capacity(fn_n);
+    var eff_reach = Vec<bool>.with_capacity(fn_n * fn_n);
+    for _ in 0usize..(fn_n * fn_n) {
+        eff_reach.push(false);
+    }
+    for i in 0usize..fn_n {
+        let sum? = extract_effect_row(pool, g, eff_nodes.get(i).unwrap()) else { return .budget_exhausted; }
+        eff_sums.push(sum);
+        eff_reach.set(i * fn_n + i, true);
+    }
+
+    for i in 0usize..constraints.effect_subsets.len() {
+        let item = constraints.effect_subsets.get(i).unwrap();
+        continue while not item.truth;
+        let rl = g.find(item.left);
+        let rr = g.find(item.right);
+        var il = 0usize;
+        var ir = 0usize;
+        for k in 0usize..fn_n {
+            if eff_nodes.get(k).unwrap() == rl {
+                il = k;
+            }
+            if eff_nodes.get(k).unwrap() == rr {
+                ir = k;
+            }
+        }
+        eff_reach.set(il * fn_n + ir, true);
+    }
+
+    for a in 0usize..fn_n {
+        let sa = eff_sums.get_ref(a).unwrap();
+        for b in 0usize..fn_n {
+            continue while a == b;
+            return .budget_exhausted while not g.tick();
+            let sb = eff_sums.get_ref(b).unwrap();
+            continue while not sa.tail_closed.* and not g.same(sa.tail_root.*, sb.tail_root.*);
+            var subset = true;
+            for oa in 0usize..sa.ops.len() {
+                let ea = sa.ops.get(oa).unwrap();
+                var found = false;
+                for ob in 0usize..sb.ops.len() {
+                    let eb = sb.ops.get(ob).unwrap();
+                    if
+                        effect_ops_equal(
+                            g,
+                            ea.op,
+                            sa.op_args.as_slice(),
+                            ea.args_start,
+                            ea.args_len,
+                            eb.op,
+                            sb.op_args.as_slice(),
+                            eb.args_start,
+                            eb.args_len,
+                        )
+                    {
+                        found = true;
+                        break;
+                    }
+                }
+                if not found {
+                    subset = false;
+                    break;
+                }
+            }
+            if subset {
+                eff_reach.set(a * fn_n + b, true);
+            }
+        }
+    }
+
+    return .budget_exhausted while not transitive_close_matrix(fn_n, eff_reach.ref, g);
+
+    for i in 0usize..constraints.effect_subsets.len() {
+        let item = constraints.effect_subsets.get(i).unwrap();
+        return .budget_exhausted while not g.tick();
+        let rl = g.find(item.left);
+        let rr = g.find(item.right);
+        var il = 0usize;
+        var ir = 0usize;
+        for k in 0usize..fn_n {
+            if eff_nodes.get(k).unwrap() == rl {
+                il = k;
+            }
+            if eff_nodes.get(k).unwrap() == rr {
+                ir = k;
+            }
+        }
+        if item.truth {
+            let sa = eff_sums.get_ref(il).unwrap();
+            let sb = eff_sums.get_ref(ir).unwrap();
+            if sb.tail_closed.* {
+                for oa in 0usize..sa.ops.len() {
+                    let ea = sa.ops.get(oa).unwrap();
+                    var absent = true;
+                    for ob in 0usize..sb.ops.len() {
+                        let eb = sb.ops.get(ob).unwrap();
+                        if
+                            not effect_ops_provably_distinct(
+                                pool,
+                                g,
+                                ea.op,
+                                sa.op_args.as_slice(),
+                                ea.args_start,
+                                ea.args_len,
+                                eb.op,
+                                sb.op_args.as_slice(),
+                                eb.args_start,
+                                eb.args_len,
+                            )
+                        {
+                            absent = false;
+                            break;
+                        }
+                    }
+                    return .conflict while absent;
+                }
+            }
+        } else {
+            return .conflict while eff_reach.get(il * fn_n + ir).unwrap();
+        }
+    }
+
+    -- Collect known effect ops per row and propagate along `eff_reach`.
+    var known_ops = Vec<Vec<EffectOpEntry>>.with_capacity(fn_n);
+    var known_args = Vec<usize>.new();
+    for i in 0usize..fn_n {
+        var row_ops = Vec<EffectOpEntry>.new();
+        let s = eff_sums.get_ref(i).unwrap();
+        for oi in 0usize..s.ops.len() {
+            let e = s.ops.get(oi).unwrap();
+            let start = known_args.len();
+            for k in 0usize..e.args_len {
+                known_args.push(s.op_args.get(e.args_start + k).unwrap());
+            }
+            row_ops.push(EffectOpEntry { op: e.op, args_start: start, args_len: e.args_len });
+        }
+        known_ops.push(row_ops);
+    }
+    for i in 0usize..constraints.effect_contains.len() {
+        let item = constraints.effect_contains.get(i).unwrap();
+        continue while not item.truth;
+        let rrow = g.find(item.row);
+        for k in 0usize..fn_n {
+            if eff_nodes.get(k).unwrap() == rrow {
+                let start = known_args.len();
+                for ai in 0usize..item.args_len {
+                    known_args.push(g.find(constraints.effect_arg_nodes.get(item.args_start + ai).unwrap()));
+                }
+                known_ops
+                    .get_ref(k)
+                    .unwrap()
+                    .push(EffectOpEntry { op: item.op, args_start: start, args_len: item.args_len });
+            }
+        }
+    }
+    for src in 0usize..fn_n {
+        for dst in 0usize..fn_n {
+            continue while src == dst or not eff_reach.get(src * fn_n + dst).unwrap();
+            return .budget_exhausted while not g.tick();
+            let slen = known_ops.get_ref(src).unwrap().len();
+            for oi in 0usize..slen {
+                let e = known_ops.get_ref(src).unwrap().get(oi).unwrap();
+                let dst_list = known_ops.get_ref(dst).unwrap();
+                var dup = false;
+                for di in 0usize..dst_list.len() {
+                    let de = dst_list.get(di).unwrap();
+                    if
+                        effect_ops_equal(
+                            g,
+                            e.op,
+                            known_args.as_slice(),
+                            e.args_start,
+                            e.args_len,
+                            de.op,
+                            known_args.as_slice(),
+                            de.args_start,
+                            de.args_len,
+                        )
+                    {
+                        dup = true;
+                        break;
+                    }
+                }
+                if not dup {
+                    dst_list.push(e);
+                }
+            }
+        }
+    }
+
+    -- Verify known effect ops against closed rows.
+    for i in 0usize..fn_n {
+        let s = eff_sums.get_ref(i).unwrap();
+        continue while not s.tail_closed.*;
+        let list = known_ops.get_ref(i).unwrap();
+        for oi in 0usize..list.len() {
+            return .budget_exhausted while not g.tick();
+            let e = list.get(oi).unwrap();
+            var absent = true;
+            for ob in 0usize..s.ops.len() {
+                let eb = s.ops.get(ob).unwrap();
+                if
+                    not effect_ops_provably_distinct(
+                        pool,
+                        g,
+                        e.op,
+                        known_args.as_slice(),
+                        e.args_start,
+                        e.args_len,
+                        eb.op,
+                        s.op_args.as_slice(),
+                        eb.args_start,
+                        eb.args_len,
+                    )
+                {
+                    absent = false;
+                    break;
+                }
+            }
+            return .conflict while absent;
+        }
+    }
+
+    -- Verify negative effect_contains.
+    for i in 0usize..constraints.effect_contains.len() {
+        let item = constraints.effect_contains.get(i).unwrap();
+        continue while item.truth;
+        return .budget_exhausted while not g.tick();
+        let rrow = g.find(item.row);
+        for k in 0usize..fn_n {
+            if eff_nodes.get(k).unwrap() == rrow {
+                let list = known_ops.get_ref(k).unwrap();
+                for oi in 0usize..list.len() {
+                    let e = list.get(oi).unwrap();
+                    return .conflict while effect_ops_equal(
+                        g,
+                        e.op,
+                        known_args.as_slice(),
+                        e.args_start,
+                        e.args_len,
+                        item.op,
+                        constraints.effect_arg_nodes.as_slice(),
+                        item.args_start,
+                        item.args_len,
+                    );
+                }
+            }
+        }
+    }
+
+    -- Verify positive effect disjoints.
+    for i in 0usize..constraints.effect_disjoints.len() {
+        let item = constraints.effect_disjoints.get(i).unwrap();
+        continue while not item.truth;
+        return .budget_exhausted while not g.tick();
+        let ra = g.find(item.left);
+        let rb = g.find(item.right);
+        var ia = 0usize;
+        var ib = 0usize;
+        for k in 0usize..fn_n {
+            if eff_nodes.get(k).unwrap() == ra {
+                ia = k;
+            }
+            if eff_nodes.get(k).unwrap() == rb {
+                ib = k;
+            }
+        }
+        let la = known_ops.get_ref(ia).unwrap();
+        let lb = known_ops.get_ref(ib).unwrap();
+        for oa in 0usize..la.len() {
+            let ea = la.get(oa).unwrap();
+            for ob in 0usize..lb.len() {
+                let eb = lb.get(ob).unwrap();
+                return .conflict while effect_ops_equal(
+                    g,
+                    ea.op,
+                    known_args.as_slice(),
+                    ea.args_start,
+                    ea.args_len,
+                    eb.op,
+                    known_args.as_slice(),
+                    eb.args_start,
+                    eb.args_len,
+                );
+            }
+        }
+        for ni in 0usize..constraints.effect_disjoints.len() {
+            let nitem = constraints.effect_disjoints.get(ni).unwrap();
+            continue while nitem.truth;
+            let nra = g.find(nitem.left);
+            let nrb = g.find(nitem.right);
+            var ina = 0usize;
+            var inb = 0usize;
+            for k in 0usize..fn_n {
+                if eff_nodes.get(k).unwrap() == nra {
+                    ina = k;
+                }
+                if eff_nodes.get(k).unwrap() == nrb {
+                    inb = k;
+                }
+            }
+            let sub_dir = eff_reach.get(ina * fn_n + ia).unwrap() and eff_reach.get(inb * fn_n + ib).unwrap();
+            let sub_sym = eff_reach.get(ina * fn_n + ib).unwrap() and eff_reach.get(inb * fn_n + ia).unwrap();
+            return .conflict while sub_dir or sub_sym;
+        }
+    }
+
+    -- Verify negative effect disjoints against closed disjoint rows.
+    for i in 0usize..constraints.effect_disjoints.len() {
+        let item = constraints.effect_disjoints.get(i).unwrap();
+        continue while item.truth;
+        return .budget_exhausted while not g.tick();
+        let ra = g.find(item.left);
+        let rb = g.find(item.right);
+        var ia = 0usize;
+        var ib = 0usize;
+        for k in 0usize..fn_n {
+            if eff_nodes.get(k).unwrap() == ra {
+                ia = k;
+            }
+            if eff_nodes.get(k).unwrap() == rb {
+                ib = k;
+            }
+        }
+        let sa = eff_sums.get_ref(ia).unwrap();
+        let sb = eff_sums.get_ref(ib).unwrap();
+        if sa.tail_closed.* and sb.tail_closed.* {
+            var all_distinct = true;
+            for oa in 0usize..sa.ops.len() {
+                let ea = sa.ops.get(oa).unwrap();
+                for ob in 0usize..sb.ops.len() {
+                    let eb = sb.ops.get(ob).unwrap();
+                    if
+                        not effect_ops_provably_distinct(
+                            pool,
+                            g,
+                            ea.op,
+                            sa.op_args.as_slice(),
+                            ea.args_start,
+                            ea.args_len,
+                            eb.op,
+                            sb.op_args.as_slice(),
+                            eb.args_start,
+                            eb.args_len,
+                        )
+                    {
+                        all_distinct = false;
+                        break;
+                    }
+                }
+                break while not all_distinct;
+            }
+            return .conflict while all_distinct;
+        }
+    }
+
+    .consistent
+}

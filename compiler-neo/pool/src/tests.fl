@@ -1620,3 +1620,204 @@ test niche_kind_type_layout_and_p2_niche_propagation {
     world.register(fat_wrap_decl, .structure, [fat_ptr].as_slice());
     std.panic.assert_eq(world.layout_of(fat_wrap).unwrap().niche, NicheKind.none);
 }
+
+test type_id_canonical_metadata_and_stable_since {
+    var left = SemanticPool.new();
+    var right = SemanticPool.new();
+    let d1 = DeclId.new(11u32).unwrap();
+    let d2 = DeclId.new(99u32).unwrap();
+    let t1 = left.application(RawTermTag.nominal, d1, [TermId.ty_u32].as_slice());
+    let t2 = right.application(RawTermTag.nominal, d2, [TermId.ty_u32].as_slice());
+
+    var w1 = PoolTypeIdWorld.new(left.ref);
+    var w2 = PoolTypeIdWorld.new(right.ref);
+    let mod_path = ["std", "collections"];
+
+    -- Same (pkg_name, pkg_version, module_path, name) => identical type_id across distinct DeclIds.
+    w1.bind_decl_metadata(d1, "std", "1.0.0", mod_path.as_slice(), "Vec");
+    w2.bind_decl_metadata(d2, "std", "1.0.0", mod_path.as_slice(), "Vec");
+    let id1 = w1.abi_type_id(TypeRef.pure_core(t1)).unwrap();
+    let id2 = w2.abi_type_id(TypeRef.pure_core(t2)).unwrap();
+    std.panic.assert_eq(id1, id2);
+    std.panic.assert(w1.abi_type_id_u128(TypeRef.pure_core(t1)).unwrap() != 0u128);
+
+    -- Bumping pkg_version without stable_since changes type_id.
+    w2.bind_decl_metadata(d2, "std", "1.1.0", mod_path.as_slice(), "Vec");
+    let id_bumped = w2.abi_type_id(TypeRef.pure_core(t2)).unwrap();
+    std.panic.assert(id1 != id_bumped);
+
+    -- With stable_since="1.0.0", pkg_version="1.2.0" matches pkg_version="1.0.0"!
+    w2.bind_decl_metadata(d2, "std", "1.2.0", mod_path.as_slice(), "Vec", .stable_since = "1.0.0");
+    let id_stable = w2.abi_type_id(TypeRef.pure_core(t2)).unwrap();
+    std.panic.assert_eq(id1, id_stable);
+
+    -- Different package name or module path yields distinct type_id.
+    w2.bind_decl_metadata(d2, "other_pkg", "1.0.0", mod_path.as_slice(), "Vec");
+    std.panic.assert(id1 != w2.abi_type_id(TypeRef.pure_core(t2)).unwrap());
+    let alt_mod = ["std", "vec"];
+    w2.bind_decl_metadata(d2, "std", "1.0.0", alt_mod.as_slice(), "Vec");
+    std.panic.assert(id1 != w2.abi_type_id(TypeRef.pure_core(t2)).unwrap());
+}
+
+test type_id_global_runtime_env_and_non_global_rejection {
+    var left = SemanticPool.new();
+    var right = SemanticPool.new();
+    let vec_d1 = DeclId.new(10u32).unwrap();
+    let vec_d2 = DeclId.new(42u32).unwrap();
+    let g1 = GlobalRuntimeId.new(3u32).unwrap();
+    let g2 = GlobalRuntimeId.new(17u32).unwrap();
+
+    -- Vec<u32, runtime_hole(0)> with env=[global_singleton(g)] vs Vec<u32, runtime_global(g)> with empty env.
+    let h0_l = left.runtime_hole(0u16);
+    let h0_r = right.runtime_hole(0u16);
+    let vec_env_core_l = left.application(RawTermTag.nominal, vec_d1, [TermId.ty_u32, h0_l].as_slice());
+    let vec_env_core_r = right.application(RawTermTag.nominal, vec_d2, [TermId.ty_u32, h0_r].as_slice());
+    let env_l = left.intern_env([RuntimeAtom.global(g1)].as_slice());
+    let env_r = right.intern_env([RuntimeAtom.global(g2)].as_slice());
+
+    let rg_l = left.alloc_term(RawTermTag.runtime_global, g1.raw_u32());
+    let vec_inline_l = left.application(RawTermTag.nominal, vec_d1, [TermId.ty_u32, rg_l].as_slice());
+
+    let h1_l = left.runtime_hole(1u16);
+    let proj_env =
+        left
+            .intern_env(
+                [
+                    RuntimeAtom.global(g1),
+                    RuntimeAtom { kind: .field_proj, payload_a: 0u32, payload_b: 2u32 },
+                ]
+                    .as_slice(),
+            );
+    let vec_proj_env = left.application(RawTermTag.nominal, vec_d1, [TermId.ty_u32, h1_l].as_slice());
+    let rf_l = left.intern(RawTermTag.runtime_field, 0u32, [rg_l.raw_u32(), 2u32].as_slice());
+    let vec_proj_inline = left.application(RawTermTag.nominal, vec_d1, [TermId.ty_u32, rf_l].as_slice());
+    let local_env = left.intern_env([RuntimeAtom.local_slot(0u32)].as_slice());
+    let rigid_env =
+        left.intern_env([RuntimeAtom { kind: .rigid_param, payload_a: 0u32, payload_b: 0u32 }].as_slice());
+    let bad_proj_env =
+        left.intern_env([RuntimeAtom { kind: .field_proj, payload_a: 0u32, payload_b: 0u32 }].as_slice());
+
+    var w1 = PoolTypeIdWorld.new(left.ref);
+    var w2 = PoolTypeIdWorld.new(right.ref);
+    let mod_path = ["std", "mem"];
+    w1.bind_decl_metadata(vec_d1, "std", "1.0.0", mod_path.as_slice(), "Vec");
+    w2.bind_decl_metadata(vec_d2, "std", "1.0.0", mod_path.as_slice(), "Vec");
+    w1.bind_global_metadata(g1, "std", "1.0.0", mod_path.as_slice(), "DefaultAllocator.default");
+    w2.bind_global_metadata(g2, "std", "1.0.0", mod_path.as_slice(), "DefaultAllocator.default");
+
+    let env_id_l = w1.abi_type_id(TypeRef.with_env(vec_env_core_l, env_l)).unwrap();
+    let env_id_r = w2.abi_type_id(TypeRef.with_env(vec_env_core_r, env_r)).unwrap();
+    let inline_id_l = w1.abi_type_id(TypeRef.pure_core(vec_inline_l)).unwrap();
+    std.panic.assert_eq(env_id_l, env_id_r);
+    std.panic.assert_eq(env_id_l, inline_id_l);
+
+    -- Global field projection in env matches inline runtime_field.
+    std
+        .panic
+        .assert_eq(
+            w1.abi_type_id(TypeRef.with_env(vec_proj_env, proj_env)).unwrap(),
+            w1.abi_type_id(TypeRef.pure_core(vec_proj_inline)).unwrap(),
+        );
+
+    -- Non-global local/rigid/bound runtime env MUST be rejected with NonGlobalRuntimeOrigin.
+    std
+        .panic
+        .assert(
+            w1.abi_type_id(TypeRef.with_env(vec_env_core_l, local_env))
+                matches error TypeIdErr.NonGlobalRuntimeOrigin,
+        );
+    std
+        .panic
+        .assert(
+            w1.abi_type_id(TypeRef.with_env(vec_env_core_l, rigid_env))
+                matches error TypeIdErr.NonGlobalRuntimeOrigin,
+        );
+    -- Out-of-order / forward field_proj in env is also rejected.
+    std
+        .panic
+        .assert(
+            w1.abi_type_id(TypeRef.with_env(vec_env_core_l, bad_proj_env))
+                matches error TypeIdErr.NonGlobalRuntimeOrigin,
+        );
+}
+
+test type_id_rejects_comptime_only_and_guarantees_non_zero {
+    var pool = SemanticPool.new();
+
+    let ct_fn = pool.alloc_term(RawTermTag.comptime_function, TermId.ty_void.raw_u32());
+    let lift_ty = pool.alloc_term(RawTermTag.lift_op, TermId.ty_u32.raw_u32());
+    let code_ty = pool.intern(RawTermTag.contextual_code, 0u32, [TermId.ty_i32.raw_u32(), 0u32].as_slice());
+    let fn_with_ty_param =
+        pool
+            .intern(
+                RawTermTag.function,
+                0u32,
+                [TermId.ty_void.raw_u32(), 1u32, TermId.ty_type.raw_u32(), 0u32].as_slice(),
+            );
+    let fn_runtime =
+        pool
+            .intern(
+                RawTermTag.function,
+                0u32,
+                [TermId.ty_void.raw_u32(), 1u32, TermId.ty_u32.raw_u32(), 2u32].as_slice(),
+            );
+
+    let e_a1 = DeclId.new(5u32).unwrap();
+    let e_b1 = DeclId.new(6u32).unwrap();
+    let e_a2 = DeclId.new(90u32).unwrap();
+    let e_b2 = DeclId.new(10u32).unwrap();
+    let ta1 = pool.alloc_term(RawTermTag.nominal_nullary, e_a1.raw_u32());
+    let tb1 = pool.alloc_term(RawTermTag.nominal_nullary, e_b1.raw_u32());
+    let ta2 = pool.alloc_term(RawTermTag.nominal_nullary, e_a2.raw_u32());
+    let tb2 = pool.alloc_term(RawTermTag.nominal_nullary, e_b2.raw_u32());
+    let er1 = pool.error_result(TermId.ty_i32, [ta1, tb1].as_slice());
+    let er2 = pool.error_result(TermId.ty_i32, [tb2, ta2].as_slice());
+
+    var world = PoolTypeIdWorld.new(pool.ref);
+
+    -- Comptime-only primitives & domain markers must fail with ComptimeOnly.
+    let comptime_prims = [
+        TermId.ty_type,
+        TermId.ty_object,
+        TermId.ty_integer,
+        TermId.ty_float,
+        TermId.ty_unit,
+        TermId.ty_memory_view,
+        TermId.ty_memory_effect,
+        TermId.ty_any,
+        TermId.ty_effect_row,
+        TermId.ty_error_row,
+        TermId.ty_reachability,
+    ];
+    for i in 0usize..comptime_prims.as_slice().len() {
+        let ct = comptime_prims[i].*;
+        std.panic.assert(world.abi_type_id(TypeRef.pure_core(ct)) matches error TypeIdErr.ComptimeOnly);
+    }
+
+    -- Comptime-only wrapper constructors (comptime_function, lift_op, contextual_code) rejected.
+    std.panic.assert(world.abi_type_id(TypeRef.pure_core(ct_fn)) matches error TypeIdErr.ComptimeOnly);
+    std.panic.assert(world.abi_type_id(TypeRef.pure_core(lift_ty)) matches error TypeIdErr.ComptimeOnly);
+    std.panic.assert(world.abi_type_id(TypeRef.pure_core(code_ty)) matches error TypeIdErr.ComptimeOnly);
+
+    -- Function with a comptime/type parameter (sort bitmap != 2) rejected; pure runtime fn succeeds.
+    std.panic.assert(world.abi_type_id(TypeRef.pure_core(fn_with_ty_param)) matches error TypeIdErr.ComptimeOnly);
+    std.panic.assert(world.abi_type_id_u128(TypeRef.pure_core(fn_runtime)).unwrap() != 0u128);
+
+    -- Non-zero mapping guarantee on Digest128.ZERO.
+    let nz = abi.non_zero_digest(Digest128.ZERO);
+    std.panic.assert(nz != Digest128.ZERO);
+    std.panic.assert_eq(abi.digest_to_non_zero_u128(Digest128.ZERO), 1u128);
+    std.panic.assert_eq(abi.digest_to_non_zero_u128(nz), 1u128);
+
+    -- Error label order independence: ![A, B] i32 == ![B, A] i32 across distinct DeclIds.
+    world.bind_decl_metadata(e_a1, "app", "1.0.0", ["err"].as_slice(), "IoErr");
+    world.bind_decl_metadata(e_b1, "app", "1.0.0", ["err"].as_slice(), "ParseErr");
+    world.bind_decl_metadata(e_a2, "app", "1.0.0", ["err"].as_slice(), "IoErr");
+    world.bind_decl_metadata(e_b2, "app", "1.0.0", ["err"].as_slice(), "ParseErr");
+    std
+        .panic
+        .assert_eq(
+            world.abi_type_id(TypeRef.pure_core(er1)).unwrap(),
+            world.abi_type_id(TypeRef.pure_core(er2)).unwrap(),
+        );
+}

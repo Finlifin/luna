@@ -12,7 +12,7 @@ use readonly.ReadonlyLane;
 use std.collections.HashMap;
 use std.mem.{AllocErr, Allocator, Box}
 use std.prelude.*;
-use std.sync.{AtomicBool, AtomicU32, AtomicUsize, Mutex, Send}
+use std.sync.{AtomicBool, AtomicU32, AtomicUsize, Mutex, RwLock, Send}
 use term_ids.{RawTermTag, TermId}
 
 -- Local writable space: 16,384 entries per chunk * 131,072 chunks = 2^31 terms.
@@ -467,7 +467,7 @@ impl LocalSlab<A, alloc> where A :- Allocator, quote alloc: lift *A {
 -- prefix terms. Local terms chain intrusively through `RowEntry.chain`; mounted
 -- structural terms chain through `mounted_chains` only on 64-bit hash collisions.
 struct Shard where A :- Allocator, quote alloc: lift *A {
-    lock: Mutex<usize>,
+    lock: RwLock<usize>,
     heads: HashMap<u64, TermId, .A = A, .allocator = alloc>,
     mounted_chains: HashMap<TermId, TermId, .A = A, .allocator = alloc>,
 }
@@ -495,7 +495,7 @@ impl Shard<A, alloc> where A :- Allocator, quote alloc: lift *A {
 
     fn new() -> Self =
         Self {
-            lock: Mutex<usize>.new(0usize),
+            lock: RwLock<usize>.new(0usize),
             heads: HashMap<u64, TermId, .A = A, .allocator = alloc>.new(),
             mounted_chains: HashMap<TermId, TermId, .A = A, .allocator = alloc>.new(),
         }

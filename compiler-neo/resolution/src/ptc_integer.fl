@@ -1,0 +1,985 @@
+{-
+    Linear integer difference logic (`IntCmp`), modular congruence / CRT (`IntCongruent`),
+    `BitVec` width constraints (`BitVecWidthEq`), and fixed-width unsigned/signed bit-vector
+    orders (`BvUnsignedLe`, `BvSignedLe`) for `luna_resolution.ptc`.
+
+    Invariants (aligned with Stage-0 `compiler/fcu_ptc/src/integer.rs`):
+    - `i128` is an implementation capacity, NEVER a source wrap-around rule: any overflow
+      returns `IntTheoryStatus.unknown` (never `conflict`).
+    - `modulus <= 0` or `width == 0` returns `IntTheoryStatus.unknown`.
+    - Bit-vector `(width, signed)` domains are strictly partitioned and NEVER interact.
+    - Implied equalities (`x <= y and y <= x`) propagate back to EUF via `implied_unions`.
+-}
+use luna_pool.{RawTermTag, SemanticPool, TermId}
+use ptc.PtcCmpOp;
+use ptc_theories.TheoryGraph;
+use std.collections.HashMap;
+use std.prelude.*;
+
+pub enum IntTheoryStatus {
+    consistent,
+    conflict,
+    unknown,
+    budget_exhausted,
+}
+
+derive Clone, Copy, Eq, Debug for IntTheoryStatus;
+
+pub struct IntCmpItem {
+    pub op: PtcCmpOp,
+    pub left: usize,
+    pub right: usize,
+}
+
+derive Clone, Copy for IntCmpItem;
+
+pub struct IntCongItem {
+    pub node: usize,
+    pub remainder: i128,
+    pub modulus: i128,
+    pub truth: bool,
+}
+
+derive Clone, Copy for IntCongItem;
+
+pub struct BvWidthEqItem {
+    pub left: usize,
+    pub right: usize,
+    pub truth: bool,
+}
+
+derive Clone, Copy for BvWidthEqItem;
+
+pub struct BvLeItem {
+    pub width: u32,
+    pub signed: bool,
+    pub left: usize,
+    pub right: usize,
+    pub truth: bool,
+}
+
+derive Clone, Copy for BvLeItem;
+
+pub struct IntConstraints {
+    pub cmps: Vec<IntCmpItem>,
+    pub congruences: Vec<IntCongItem>,
+    pub bv_width_eqs: Vec<BvWidthEqItem>,
+    pub bv_les: Vec<BvLeItem>,
+}
+
+impl IntConstraints {
+    pub fn new() -> Self {
+        Self {
+            cmps: Vec<IntCmpItem>.new(),
+            congruences: Vec<IntCongItem>.new(),
+            bv_width_eqs: Vec<BvWidthEqItem>.new(),
+            bv_les: Vec<BvLeItem>.new(),
+        }
+    }
+
+    pub fn is_empty(*self) -> bool =
+        self.cmps.is_empty()
+            and self.congruences.is_empty()
+            and self.bv_width_eqs.is_empty()
+            and self.bv_les.is_empty();
+}
+
+enum IntDecode {
+    none,
+    value(i128),
+    overflow,
+}
+
+derive Clone, Copy for IntDecode;
+
+-- Decode `RawTermTag.val_int` or `RawTermTag.val_int_big` to exact `i128` without silent wrapping.
+fn decode_int_term(pool: *SemanticPool, term: TermId) -> IntDecode {
+    return .none while not pool.contains(term);
+    let tag = pool.tag_of(term);
+    if tag == RawTermTag.val_int {
+        let raw = pool.data_of(term);
+        return .value(raw'bitvec.as(i32).as(i128));
+    }
+    if tag == RawTermTag.val_int_big {
+        let header = pool.extra_word(term, 0usize).unwrap_or(0u32);
+        let neg = header >= 0x8000_0000u32;
+        var trimmed = header'bitvec[0..31].as(usize);
+        while trimmed > 0usize and pool.extra_word(term, trimmed).unwrap_or(0u32) == 0u32 {
+            trimmed -= 1usize;
+        }
+        return .value(0i128) while trimmed == 0usize;
+        return .overflow while trimmed > 4usize;
+        var mag = 0u128;
+        for i in 0usize..trimmed {
+            let limb = pool.extra_word(term, 1usize + i).unwrap_or(0u32).as(u128);
+            mag += limb.wrapping_shl((i * 32usize).as(u32));
+        }
+        if not neg {
+            return .overflow while mag > i128.MAX.as(u128);
+            return .value(mag.as(i128));
+        }
+        if mag == 1u128.wrapping_shl(127u32) {
+            return .value(i128.MIN);
+        }
+        return .overflow while mag > i128.MAX.as(u128);
+        return .value(0i128 - mag.as(i128));
+    }
+    .none
+}
+
+fn class_int_const(pool: *SemanticPool, g: *TheoryGraph, root: usize) -> IntDecode {
+    for i in 0usize..g.nodes.len() {
+        continue while g.find(i) != root;
+        let dec = decode_int_term(pool, g.nodes.get(i).unwrap().core);
+        return dec while not (dec matches .none);
+    }
+    .none
+}
+
+fn class_bv_width_const(pool: *SemanticPool, g: *TheoryGraph, root: usize) -> IntDecode {
+    for i in 0usize..g.nodes.len() {
+        continue while g.find(i) != root;
+        let t = g.nodes.get(i).unwrap().core;
+        continue while not pool.contains(t);
+        let tag = pool.tag_of(t);
+        if tag == RawTermTag.primitive_bitvec {
+            return .value(pool.data_of(t).as(i128));
+        }
+        if tag == RawTermTag.val_bitvec {
+            return .value(pool.extra_word(t, 0usize).unwrap_or(0u32).as(i128));
+        }
+        let dec = decode_int_term(pool, t);
+        return dec while not (dec matches .none);
+    }
+    .none
+}
+
+fn class_is_bv_term(pool: *SemanticPool, g: *TheoryGraph, root: usize) -> bool {
+    for i in 0usize..g.nodes.len() {
+        continue while g.find(i) != root;
+        let t = g.nodes.get(i).unwrap().core;
+        continue while not pool.contains(t);
+        let tag = pool.tag_of(t);
+        return true while tag == RawTermTag.primitive_bitvec or tag == RawTermTag.val_bitvec;
+    }
+    false
+}
+
+struct DiffVar {
+    is_bv_width: bool,
+    root: usize,
+}
+
+derive Clone, Copy, Eq, Hash for DiffVar;
+
+struct DiffEdge {
+    u: usize,
+    v: usize,
+    w: i128,
+}
+
+derive Clone, Copy for DiffEdge;
+
+fn get_diff_var(
+    pool: *SemanticPool,
+    g: *TheoryGraph,
+    key: DiffVar,
+    var_to_idx: *HashMap<DiffVar, usize>,
+    idx_to_var: *Vec<DiffVar>,
+    edges: *Vec<DiffEdge>,
+) -> ?usize {
+    if var_to_idx.get(key) is hit? do {
+        return hit;
+    }
+    let idx = idx_to_var.len() + 1usize;
+    idx_to_var.push(key);
+    let _ = var_to_idx.insert(key, idx);
+    let dec = if key.is_bv_width {
+        class_bv_width_const(pool, g, key.root)
+    } else {
+        class_int_const(pool, g, key.root)
+    }
+    dec match {
+        .none => idx,
+        .overflow => null,
+        .value(c) => {
+            let neg_c? = c.checked_neg() else { return null; }
+            edges.push(DiffEdge { u: 0usize, v: idx, w: c });
+            edges.push(DiffEdge { u: idx, v: 0usize, w: neg_c });
+            idx
+        },
+    }
+}
+
+fn shortest_paths_from(
+    num_verts: usize,
+    edges: Slice<DiffEdge>,
+    src: usize,
+    g: *TheoryGraph,
+    out: *Vec<?i128>,
+) -> IntTheoryStatus {
+    out.clear();
+    for _ in 0usize..num_verts {
+        out.push(null);
+    }
+    out.set(src, 0i128);
+    for _ in 0usize..num_verts {
+        var changed = false;
+        for ei in 0usize..edges.len() {
+            return .budget_exhausted while not g.tick();
+            let e = edges[ei].*;
+            let du? = out.get(e.u).unwrap() else { continue; }
+            let cand? = du.checked_add(e.w) else { return .unknown; }
+            let cur = out.get(e.v).unwrap();
+            let better = cur match {
+                prev? => cand < prev,
+                null => true,
+            }
+            if better {
+                out.set(e.v, cand);
+                changed = true;
+            }
+        }
+        break while not changed;
+    }
+    .consistent
+}
+
+fn gcd_i128(a_in: i128, b_in: i128) -> i128 {
+    var a = a_in.checked_abs().unwrap_or(0i128);
+    var b = b_in.checked_abs().unwrap_or(0i128);
+    while b != 0i128 {
+        let t = a % b;
+        a = b;
+        b = t;
+    }
+    a
+}
+
+fn ext_gcd_i128(a: i128, b: i128) -> Tuple<i128, i128, i128> {
+    return (a, 1i128, 0i128) while b == 0i128;
+    let (g, x1, y1) = ext_gcd_i128(b, a % b);
+    let q = a / b;
+    (g, y1, x1.saturating_sub(q.saturating_mul(y1)))
+}
+
+enum CrtMerge {
+    ok(i128, i128),
+    conflict,
+    overflow,
+}
+
+derive Clone, Copy for CrtMerge;
+
+fn crt_merge(r1: i128, m1: i128, r2: i128, m2: i128) -> CrtMerge {
+    let (g, x, _) = ext_gcd_i128(m1, m2);
+    let diff? = r2.checked_sub(r1) else { return .overflow; }
+    return .conflict while diff.rem_euclid(g) != 0i128;
+    let m2_g = m2 / g;
+    let lcm? = (m1 / g).checked_mul(m2) else { return .overflow; }
+    let k_num? = (diff / g).checked_mul(x) else { return .overflow; }
+    let k = k_num.rem_euclid(m2_g);
+    let step? = m1.checked_mul(k) else { return .overflow; }
+    let r? = r1.checked_add(step) else { return .overflow; }
+    .ok(r.rem_euclid(lcm), lcm)
+}
+
+fn solve_difference_logic(
+    pool: *SemanticPool,
+    g: *TheoryGraph,
+    constraints: *IntConstraints,
+    implied_unions: *Vec<Tuple<usize, usize>>,
+) -> IntTheoryStatus {
+    return .consistent while constraints.cmps.is_empty()
+        and constraints.congruences.is_empty()
+        and constraints.bv_width_eqs.is_empty();
+
+    var var_to_idx = HashMap<DiffVar, usize>.new();
+    var idx_to_var = Vec<DiffVar>.new();
+    var edges = Vec<DiffEdge>.new();
+    var neq_pairs = Vec<Tuple<usize, usize>>.new();
+
+    for i in 0usize..constraints.cmps.len() {
+        return .budget_exhausted while not g.tick();
+        let item = constraints.cmps.get(i).unwrap();
+        let ka = DiffVar { is_bv_width: false, root: g.find(item.left) }
+        let kb = DiffVar { is_bv_width: false, root: g.find(item.right) }
+        let a? = get_diff_var(pool, g, ka, var_to_idx.ref, idx_to_var.ref, edges.ref) else {
+            return .unknown;
+        }
+        let b? = get_diff_var(pool, g, kb, var_to_idx.ref, idx_to_var.ref, edges.ref) else {
+            return .unknown;
+        }
+        item.op match {
+            .le => edges.push(DiffEdge { u: b, v: a, w: 0i128 }),
+            .lt => edges.push(DiffEdge { u: b, v: a, w: -1i128 }),
+            .ge => edges.push(DiffEdge { u: a, v: b, w: 0i128 }),
+            .gt => edges.push(DiffEdge { u: a, v: b, w: -1i128 }),
+            .eq => {
+                edges.push(DiffEdge { u: b, v: a, w: 0i128 });
+                edges.push(DiffEdge { u: a, v: b, w: 0i128 });
+            },
+            .ne => {
+                return .conflict while a == b;
+                neq_pairs.push((a, b));
+            },
+        }
+    }
+
+    for i in 0usize..constraints.bv_width_eqs.len() {
+        return .budget_exhausted while not g.tick();
+        let item = constraints.bv_width_eqs.get(i).unwrap();
+        let ra = g.find(item.left);
+        let rb = g.find(item.right);
+        let ka = DiffVar { is_bv_width: class_is_bv_term(pool, g, ra), root: ra }
+        let kb = DiffVar { is_bv_width: class_is_bv_term(pool, g, rb), root: rb }
+        let a? = get_diff_var(pool, g, ka, var_to_idx.ref, idx_to_var.ref, edges.ref) else {
+            return .unknown;
+        }
+        let b? = get_diff_var(pool, g, kb, var_to_idx.ref, idx_to_var.ref, edges.ref) else {
+            return .unknown;
+        }
+        if item.truth {
+            edges.push(DiffEdge { u: b, v: a, w: 0i128 });
+            edges.push(DiffEdge { u: a, v: b, w: 0i128 });
+        } else {
+            return .conflict while a == b;
+            neq_pairs.push((a, b));
+        }
+    }
+
+    var cong_vars = Vec<usize>.new();
+    var cong_rems = Vec<i128>.new();
+    var cong_mods = Vec<i128>.new();
+    var cong_truths = Vec<bool>.new();
+    for i in 0usize..constraints.congruences.len() {
+        return .budget_exhausted while not g.tick();
+        let item = constraints.congruences.get(i).unwrap();
+        let kv = DiffVar { is_bv_width: false, root: g.find(item.node) }
+        let v? = get_diff_var(pool, g, kv, var_to_idx.ref, idx_to_var.ref, edges.ref) else {
+            return .unknown;
+        }
+        cong_vars.push(v);
+        cong_rems.push(item.remainder.rem_euclid(item.modulus));
+        cong_mods.push(item.modulus);
+        cong_truths.push(item.truth);
+    }
+
+    -- Bridge EUF disequalities (`val_eq` / `ty_neq`) into difference logic when either
+    -- side participates in integer constraints, so e.g. `0 < x ∧ x < 2` proves `val_eq(x, 1)`.
+    for i in 0usize..g.diseqs.len() {
+        return .budget_exhausted while not g.tick();
+        let (dx, dy) = g.diseqs.get(i).unwrap();
+        let ka = DiffVar { is_bv_width: false, root: g.find(dx) }
+        let kb = DiffVar { is_bv_width: false, root: g.find(dy) }
+        continue while var_to_idx.get(ka).is_none() and var_to_idx.get(kb).is_none();
+        let a? = get_diff_var(pool, g, ka, var_to_idx.ref, idx_to_var.ref, edges.ref) else {
+            return .unknown;
+        }
+        let b? = get_diff_var(pool, g, kb, var_to_idx.ref, idx_to_var.ref, edges.ref) else {
+            return .unknown;
+        }
+        return .conflict while a == b;
+        neq_pairs.push((a, b));
+    }
+
+    let num_verts = idx_to_var.len() + 1usize;
+
+    -- 1. Bellman-Ford negative cycle detection.
+    var dist = Vec<i128>.with_capacity(num_verts);
+    for _ in 0usize..num_verts {
+        dist.push(0i128);
+    }
+    for round in 0usize..num_verts {
+        var changed = false;
+        for ei in 0usize..edges.len() {
+            return .budget_exhausted while not g.tick();
+            let e = edges.get(ei).unwrap();
+            let cand? = dist.get(e.u).unwrap().checked_add(e.w) else { return .unknown; }
+            if cand < dist.get(e.v).unwrap() {
+                dist.set(e.v, cand);
+                changed = true;
+                return .conflict while round + 1usize == num_verts;
+            }
+        }
+        break while not changed;
+    }
+
+    -- 2. Shortest paths for `!=`, implied equalities (`x <= y and y <= x`), and congruence bounds.
+    var sp_a = Vec<?i128>.new();
+    var sp_b = Vec<?i128>.new();
+    for i in 0usize..neq_pairs.len() {
+        let (a, b) = neq_pairs.get(i).unwrap();
+        let sa = shortest_paths_from(num_verts, edges.as_slice(), a, g, sp_a.ref);
+        return sa while sa != .consistent;
+        let sb = shortest_paths_from(num_verts, edges.as_slice(), b, g, sp_b.ref);
+        return sb while sb != .consistent;
+        let a_le_b = sp_b.get(a).unwrap() match {
+            w? => w <= 0i128,
+            null => false,
+        }
+        let b_le_a = sp_a.get(b).unwrap() match {
+            w? => w <= 0i128,
+            null => false,
+        }
+        return .conflict while a_le_b and b_le_a;
+    }
+
+    -- Propagate antisymmetric equalities back to EUF (Nelson-Oppen).
+    if num_verts <= 64usize {
+        for i in 1usize..num_verts {
+            let vi = idx_to_var.get(i - 1usize).unwrap();
+            continue while vi.is_bv_width;
+            let si = shortest_paths_from(num_verts, edges.as_slice(), i, g, sp_a.ref);
+            return si while si != .consistent;
+            for j in (i + 1usize)..num_verts {
+                let vj = idx_to_var.get(j - 1usize).unwrap();
+                continue while vj.is_bv_width or g.same(vi.root, vj.root);
+                let j_le_i = sp_a.get(j).unwrap() match {
+                    w? => w <= 0i128,
+                    null => false,
+                }
+                continue while not j_le_i;
+                let sj = shortest_paths_from(num_verts, edges.as_slice(), j, g, sp_b.ref);
+                return sj while sj != .consistent;
+                let i_le_j = sp_b.get(i).unwrap() match {
+                    w? => w <= 0i128,
+                    null => false,
+                }
+                if i_le_j {
+                    implied_unions.push((vi.root, vj.root));
+                }
+            }
+        }
+    }
+
+    -- 3. Modular congruence checks (CRT + interval bounds + negative residue covering).
+    if not cong_vars.is_empty() {
+        var sp0 = Vec<?i128>.new();
+        let s0 = shortest_paths_from(num_verts, edges.as_slice(), 0usize, g, sp0.ref);
+        return s0 while s0 != .consistent;
+
+        for v in 1usize..num_verts {
+            var has_any = false;
+            for ci in 0usize..cong_vars.len() {
+                if cong_vars.get(ci).unwrap() == v {
+                    has_any = true;
+                    break;
+                }
+            }
+            continue while not has_any;
+
+            let upper = sp0.get(v).unwrap();
+            let sv = shortest_paths_from(num_verts, edges.as_slice(), v, g, sp_a.ref);
+            return sv while sv != .consistent;
+            let lower: ?i128 = sp_a.get(0usize).unwrap() match {
+                w? => w.checked_neg() match {
+                    lo? => lo,
+                    null => return .unknown,
+                },
+                null => null,
+            }
+
+            if lower is lo? and upper is hi? do {
+                return .conflict while lo > hi;
+                if hi.checked_sub(lo) is span? do {
+                    if span <= 4096i128 {
+                        var found = false;
+                        var cur = lo;
+                        while cur <= hi {
+                            return .budget_exhausted while not g.tick();
+                            var ok = true;
+                            for ci in 0usize..cong_vars.len() {
+                                continue while cong_vars.get(ci).unwrap() != v;
+                                let rem = cong_rems.get(ci).unwrap();
+                                let m = cong_mods.get(ci).unwrap();
+                                let truth = cong_truths.get(ci).unwrap();
+                                if (cur.rem_euclid(m) == rem) != truth {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                            if ok {
+                                found = true;
+                                break;
+                            }
+                            break while cur == hi;
+                            cur += 1i128;
+                        }
+                        return .conflict while not found;
+                        continue;
+                    }
+                }
+            }
+
+            var has_pos = false;
+            var r0 = 0i128;
+            var m0 = 1i128;
+            for ci in 0usize..cong_vars.len() {
+                continue while cong_vars.get(ci).unwrap() != v or not cong_truths.get(ci).unwrap();
+                let rem = cong_rems.get(ci).unwrap();
+                let m = cong_mods.get(ci).unwrap();
+                if not has_pos {
+                    r0 = rem;
+                    m0 = m;
+                    has_pos = true;
+                } else {
+                    crt_merge(r0, m0, rem, m) match {
+                        .ok(rn, mn) => {
+                            r0 = rn;
+                            m0 = mn;
+                        },
+                        .conflict => return .conflict,
+                        .overflow => return .unknown,
+                    }
+                }
+            }
+
+            if has_pos {
+                for ci in 0usize..cong_vars.len() {
+                    continue while cong_vars.get(ci).unwrap() != v or cong_truths.get(ci).unwrap();
+                    let rem = cong_rems.get(ci).unwrap();
+                    let m = cong_mods.get(ci).unwrap();
+                    return .conflict while m0 % m == 0i128 and r0.rem_euclid(m) == rem;
+                }
+                if lower is lo? and upper is hi? do {
+                    let rem_diff? = r0.checked_sub(lo.rem_euclid(m0)) else { return .unknown; }
+                    let offset = rem_diff.rem_euclid(m0);
+                    let first? = lo.checked_add(offset) else { return .unknown; }
+                    return .conflict while first > hi;
+                }
+            } else {
+                var lcm = 1i128;
+                var overflow = false;
+                for ci in 0usize..cong_vars.len() {
+                    continue while cong_vars.get(ci).unwrap() != v or cong_truths.get(ci).unwrap();
+                    let m = cong_mods.get(ci).unwrap();
+                    let gg = gcd_i128(lcm, m);
+                    let next? = (lcm / gg).checked_mul(m) else {
+                        overflow = true;
+                        break;
+                    }
+                    if next > 4096i128 {
+                        overflow = true;
+                        break;
+                    }
+                    lcm = next;
+                }
+                if not overflow {
+                    var any_allowed = false;
+                    var r = 0i128;
+                    while r < lcm {
+                        return .budget_exhausted while not g.tick();
+                        var ok = true;
+                        for ci in 0usize..cong_vars.len() {
+                            continue while cong_vars.get(ci).unwrap() != v or cong_truths.get(ci).unwrap();
+                            let rem = cong_rems.get(ci).unwrap();
+                            let m = cong_mods.get(ci).unwrap();
+                            if r.rem_euclid(m) == rem {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if ok {
+                            any_allowed = true;
+                            break;
+                        }
+                        r += 1i128;
+                    }
+                    return .conflict while not any_allowed;
+                }
+            }
+        }
+    }
+
+    .consistent
+}
+
+-- ── Fixed-Width Bit-Vector Order Solver (`BvUnsignedLe` / `BvSignedLe`) ──────
+
+struct BvVal {
+    width: u32,
+    words: Vec<u32>,
+}
+
+fn bv_word_count(width: u32) -> usize = (width.as(usize) + 31usize) / 32usize;
+
+fn bv_top_mask(width: u32) -> u32 {
+    let rem = width % 32u32;
+    if rem == 0u32 { u32.MAX } else { 1u32.wrapping_shl(rem) - 1u32 }
+}
+
+impl BvVal {
+    fn clone_val(*self) -> Self {
+        var out = Vec<u32>.with_capacity(self.words.len());
+        for i in 0usize..self.words.len() {
+            out.push(self.words.get(i).unwrap());
+        }
+        Self { width: self.width.*, words: out }
+    }
+
+    fn eq_val(*self, other: *Self) -> bool {
+        return false while self.width.* != other.width.* or self.words.len() != other.words.len();
+        for i in 0usize..self.words.len() {
+            return false while self.words.get(i).unwrap() != other.words.get(i).unwrap();
+        }
+        true
+    }
+
+    fn min_val(width: u32, signed: bool) -> Self {
+        let wc = bv_word_count(width);
+        var words = Vec<u32>.with_capacity(wc);
+        for _ in 0usize..wc {
+            words.push(0u32);
+        }
+        if signed {
+            let sign_bit = (width - 1u32).as(usize);
+            words.set(sign_bit / 32usize, 1u32.wrapping_shl((sign_bit % 32usize).as(u32)));
+        }
+        Self { width: width, words: words }
+    }
+
+    fn max_val(width: u32, signed: bool) -> Self {
+        let wc = bv_word_count(width);
+        var words = Vec<u32>.with_capacity(wc);
+        for _ in 0usize..wc {
+            words.push(u32.MAX);
+        }
+        if wc > 0usize {
+            let last = wc - 1usize;
+            words.set(last, builtin.math.bit_and(words.get(last).unwrap(), bv_top_mask(width)));
+        }
+        if signed {
+            let sign_bit = (width - 1u32).as(usize);
+            let wi = sign_bit / 32usize;
+            let mask = builtin.math.bit_xor(u32.MAX, 1u32.wrapping_shl((sign_bit % 32usize).as(u32)));
+            words.set(wi, builtin.math.bit_and(words.get(wi).unwrap(), mask));
+        }
+        Self { width: width, words: words }
+    }
+
+    fn from_term(pool: *SemanticPool, term: TermId, width: u32, signed: bool) -> ?Self {
+        return null while not pool.contains(term);
+        let tag = pool.tag_of(term);
+        let wc = bv_word_count(width);
+        if tag == RawTermTag.val_bitvec {
+            let tw = pool.extra_word(term, 0usize).unwrap_or(0u32);
+            return null while tw != width;
+            var words = Vec<u32>.with_capacity(wc);
+            let avail = pool.extra_slice(term).len_usize() - 1usize;
+            for i in 0usize..wc {
+                let w = if i < avail { pool.extra_word(term, 1usize + i).unwrap_or(0u32) } else { 0u32 }
+                words.push(w);
+            }
+            if wc > 0usize {
+                let last = wc - 1usize;
+                words.set(last, builtin.math.bit_and(words.get(last).unwrap(), bv_top_mask(width)));
+            }
+            return Self { width: width, words: words }
+        }
+        if width <= 128u32 {
+            let .value(val) = decode_int_term(pool, term) else { return null; }
+            let raw: u128 = if signed {
+                let min_s = if width == 128u32 {
+                    i128.MIN
+                } else {
+                    0i128 - 1i128.wrapping_shl(width - 1u32)
+                }
+                let max_s = if width == 128u32 {
+                    i128.MAX
+                } else {
+                    1i128.wrapping_shl(width - 1u32) - 1i128
+                }
+                return null while val < min_s or val > max_s;
+                val'bitvec.as(u128)
+            } else {
+                return null while val < 0i128;
+                let u = val.as(u128);
+                return null while width < 128u32 and u >= 1u128.wrapping_shl(width);
+                u
+            }
+            var words = Vec<u32>.with_capacity(wc);
+            for i in 0usize..wc {
+                words.push(raw.wrapping_shr((i * 32usize).as(u32)).as(u32));
+            }
+            if wc > 0usize {
+                let last = wc - 1usize;
+                words.set(last, builtin.math.bit_and(words.get(last).unwrap(), bv_top_mask(width)));
+            }
+            return Self { width: width, words: words }
+        }
+        null
+    }
+
+    fn sign_bit(*self) -> bool {
+        let bit = (self.width.* - 1u32).as(usize);
+        let w = self.words.get(bit / 32usize).unwrap();
+        builtin.math.bit_and(w.wrapping_shr((bit % 32usize).as(u32)), 1u32) != 0u32
+    }
+
+    -- Returns -1 (Less), 0 (Equal), 1 (Greater).
+    fn cmp_domain(*self, other: *Self, signed: bool) -> i32 {
+        if signed {
+            let sa = self.sign_bit();
+            let sb = other.sign_bit();
+            return -1i32 while sa and not sb;
+            return 1i32 while not sa and sb;
+        }
+        var i = self.words.len();
+        while i > 0usize {
+            i -= 1usize;
+            let a = self.words.get(i).unwrap();
+            let b = other.words.get(i).unwrap();
+            return -1i32 while a < b;
+            return 1i32 while a > b;
+        }
+        0i32
+    }
+
+    fn checked_inc(*self, signed: bool) -> ?Self {
+        let max_v = Self.max_val(self.width.*, signed);
+        return null while self.eq_val(max_v.ref);
+        var next = self.clone_val();
+        var carry = 1u64;
+        for i in 0usize..next.words.len() {
+            let sum = next.words.get(i).unwrap().as(u64) + carry;
+            next.words.set(i, sum.as(u32));
+            carry = sum.wrapping_shr(32u32);
+            break while carry == 0u64;
+        }
+        let wc = next.words.len();
+        if wc > 0usize {
+            let last = wc - 1usize;
+            next.words.set(last, builtin.math.bit_and(next.words.get(last).unwrap(), bv_top_mask(next.width)));
+        }
+        next
+    }
+
+    fn checked_dec(*self, signed: bool) -> ?Self {
+        let min_v = Self.min_val(self.width.*, signed);
+        return null while self.eq_val(min_v.ref);
+        var next = self.clone_val();
+        var borrow = 1u64;
+        for i in 0usize..next.words.len() {
+            let cur = next.words.get(i).unwrap().as(u64);
+            if cur >= borrow {
+                next.words.set(i, (cur - borrow).as(u32));
+                break;
+            } else {
+                next.words.set(i, (1u64.wrapping_shl(32u32) + cur - borrow).as(u32));
+                borrow = 1u64;
+            }
+        }
+        let wc = next.words.len();
+        if wc > 0usize {
+            let last = wc - 1usize;
+            next.words.set(last, builtin.math.bit_and(next.words.get(last).unwrap(), bv_top_mask(next.width)));
+        }
+        next
+    }
+}
+
+fn class_bv_val(pool: *SemanticPool, g: *TheoryGraph, root: usize, width: u32, signed: bool) -> ?BvVal {
+    for i in 0usize..g.nodes.len() {
+        continue while g.find(i) != root;
+        if BvVal.from_term(pool, g.nodes.get(i).unwrap().core, width, signed) is v? do {
+            return v;
+        }
+    }
+    null
+}
+
+struct BvDomainKey {
+    width: u32,
+    signed: bool,
+}
+
+derive Clone, Copy, Eq, Hash for BvDomainKey;
+
+struct BvEdge {
+    u: usize,
+    v: usize,
+    strict: bool,
+}
+
+derive Clone, Copy for BvEdge;
+
+fn solve_bitvec_orders(
+    pool: *SemanticPool,
+    g: *TheoryGraph,
+    constraints: *IntConstraints,
+    implied_unions: *Vec<Tuple<usize, usize>>,
+) -> IntTheoryStatus {
+    return .consistent while constraints.bv_les.is_empty();
+
+    -- Collect unique `(width, signed)` domains so distinct domains NEVER interact.
+    var domains = Vec<BvDomainKey>.new();
+    for i in 0usize..constraints.bv_les.len() {
+        let item = constraints.bv_les.get(i).unwrap();
+        let dk = BvDomainKey { width: item.width, signed: item.signed }
+        var seen = false;
+        for j in 0usize..domains.len() {
+            if domains.get(j).unwrap() == dk {
+                seen = true;
+                break;
+            }
+        }
+        if not seen {
+            domains.push(dk);
+        }
+    }
+
+    for di in 0usize..domains.len() {
+        let dk = domains.get(di).unwrap();
+        let width = dk.width;
+        let signed = dk.signed;
+
+        var node_list = Vec<usize>.new();
+        var node_to_idx = HashMap<usize, usize>.new();
+        var edges = Vec<BvEdge>.new();
+
+        for i in 0usize..constraints.bv_les.len() {
+            return .budget_exhausted while not g.tick();
+            let item = constraints.bv_les.get(i).unwrap();
+            continue while item.width != width or item.signed != signed;
+            let rl = g.find(item.left);
+            let rr = g.find(item.right);
+            let li = if node_to_idx.get(rl) is hit? do {
+                hit
+            } else {
+                let idx = node_list.len();
+                node_list.push(rl);
+                let _ = node_to_idx.insert(rl, idx);
+                idx
+            }
+            let ri = if node_to_idx.get(rr) is hit? do {
+                hit
+            } else {
+                let idx = node_list.len();
+                node_list.push(rr);
+                let _ = node_to_idx.insert(rr, idx);
+                idx
+            }
+            if item.truth {
+                edges.push(BvEdge { u: li, v: ri, strict: false });
+            } else {
+                return .conflict while li == ri;
+                edges.push(BvEdge { u: ri, v: li, strict: true });
+            }
+        }
+
+        let n = node_list.len();
+        var lo = Vec<BvVal>.with_capacity(n);
+        var hi = Vec<BvVal>.with_capacity(n);
+        for i in 0usize..n {
+            let root = node_list.get(i).unwrap();
+            if class_bv_val(pool, g, root, width, signed) is c? do {
+                lo.push(c.ref.clone_val());
+                hi.push(c);
+            } else {
+                lo.push(BvVal.min_val(width, signed));
+                hi.push(BvVal.max_val(width, signed));
+            }
+        }
+
+        -- Fixed-point interval tightening.
+        let rounds = n * 2usize + 2usize;
+        for _ in 0usize..rounds {
+            var changed = false;
+            for ei in 0usize..edges.len() {
+                return .budget_exhausted while not g.tick();
+                let e = edges.get(ei).unwrap();
+                let req_lo_v = if e.strict {
+                    let inc? = lo.get_ref(e.u).unwrap().checked_inc(signed) else { return .conflict; }
+                    inc
+                } else {
+                    lo.get_ref(e.u).unwrap().clone_val()
+                }
+                if req_lo_v.ref.cmp_domain(lo.get_ref(e.v).unwrap(), signed) > 0i32 {
+                    lo[e.v].* = req_lo_v;
+                    changed = true;
+                }
+                let req_hi_u = if e.strict {
+                    let dec? = hi.get_ref(e.v).unwrap().checked_dec(signed) else { return .conflict; }
+                    dec
+                } else {
+                    hi.get_ref(e.v).unwrap().clone_val()
+                }
+                if req_hi_u.ref.cmp_domain(hi.get_ref(e.u).unwrap(), signed) < 0i32 {
+                    hi[e.u].* = req_hi_u;
+                    changed = true;
+                }
+                return .conflict while lo.get_ref(e.u).unwrap().cmp_domain(hi.get_ref(e.u).unwrap(), signed) > 0i32
+                    or lo.get_ref(e.v).unwrap().cmp_domain(hi.get_ref(e.v).unwrap(), signed) > 0i32;
+            }
+            break while not changed;
+        }
+
+        -- Transitive reachability for strict cycles and antisymmetric implied equalities.
+        var reach_le = Vec<bool>.with_capacity(n * n);
+        var reach_lt = Vec<bool>.with_capacity(n * n);
+        for _ in 0usize..(n * n) {
+            reach_le.push(false);
+            reach_lt.push(false);
+        }
+        for i in 0usize..n {
+            reach_le.set(i * n + i, true);
+        }
+        for ei in 0usize..edges.len() {
+            let e = edges.get(ei).unwrap();
+            reach_le.set(e.u * n + e.v, true);
+            if e.strict {
+                reach_lt.set(e.u * n + e.v, true);
+            }
+        }
+        for k in 0usize..n {
+            for i in 0usize..n {
+                continue while not reach_le.get(i * n + k).unwrap();
+                let ik_lt = reach_lt.get(i * n + k).unwrap();
+                for j in 0usize..n {
+                    return .budget_exhausted while not g.tick();
+                    continue while not reach_le.get(k * n + j).unwrap();
+                    let kj_lt = reach_lt.get(k * n + j).unwrap();
+                    reach_le.set(i * n + j, true);
+                    if ik_lt or kj_lt {
+                        reach_lt.set(i * n + j, true);
+                        return .conflict while i == j;
+                    }
+                }
+            }
+        }
+
+        for i in 0usize..n {
+            let ri = node_list.get(i).unwrap();
+            for j in (i + 1usize)..n {
+                let rj = node_list.get(j).unwrap();
+                if reach_le.get(i * n + j).unwrap() and reach_le.get(j * n + i).unwrap() {
+                    return .conflict while g.are_provably_distinct(pool, ri, rj);
+                    if not g.same(ri, rj) {
+                        implied_unions.push((ri, rj));
+                    }
+                }
+            }
+        }
+    }
+
+    .consistent
+}
+
+fn check_integer_and_bitvec(
+    pool: *SemanticPool,
+    g: *TheoryGraph,
+    constraints: *IntConstraints,
+    implied_unions: *Vec<Tuple<usize, usize>>,
+) -> IntTheoryStatus {
+    return .consistent while constraints.is_empty();
+    for i in 0usize..constraints.congruences.len() {
+        return .unknown while constraints.congruences.get(i).unwrap().modulus <= 0i128;
+    }
+    for i in 0usize..constraints.bv_les.len() {
+        return .unknown while constraints.bv_les.get(i).unwrap().width == 0u32;
+    }
+    let diff = solve_difference_logic(pool, g, constraints, implied_unions);
+    return diff while diff != .consistent;
+    solve_bitvec_orders(pool, g, constraints, implied_unions)
+}

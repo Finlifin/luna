@@ -106,6 +106,7 @@ impl Graph<A, alloc> where A :- Allocator, quote alloc: lift *A {
             } => self.add(subject.core) and self.add_args(args, r),
             .predicate_app(_, r) => self.add_args(args, r),
             .unsupported_fragment => self.unsupported(),
+            _ => true,
         }
     }
 
@@ -399,6 +400,27 @@ impl Active<A, alloc> where A :- Allocator, quote alloc: lift *A {
             return a.data == b.data or self.clash() while not data_is_term(a.tag);
             return self.equate(TermId.from_raw(a.data).unwrap(), TermId.from_raw(b.data).unwrap());
         }
+        if a.extra_len <= 8usize {
+            var merge_lhs = Array<TermId, 8usize>.from_repeat(TermId.ty_void);
+            var merge_rhs = Array<TermId, 8usize>.from_repeat(TermId.ty_void);
+            var merge_count = 0usize;
+            for j in 0usize..a.extra_len {
+                return false while not self.graph.tick();
+
+                let ea = extras[a.extra_start + j].*;
+                let eb = extras[b.extra_start + j].*;
+                return self.clash() while ea.is_term != eb.is_term;
+                continue while ea.word == eb.word;
+                return self.clash() while not ea.is_term;
+                merge_lhs[merge_count].* = TermId.from_raw(ea.word).unwrap();
+                merge_rhs[merge_count].* = TermId.from_raw(eb.word).unwrap();
+                merge_count += 1usize;
+            }
+            for k in 0usize..merge_count {
+                return false while not self.equate(merge_lhs[k].*, merge_rhs[k].*);
+            }
+            return true;
+        }
         var merges = Vec<Tuple<TermId, TermId>, .A = A, .allocator = alloc>.new();
         for j in 0usize..a.extra_len {
             return false while not self.graph.tick();
@@ -481,7 +503,10 @@ impl Active<A, alloc> where A :- Allocator, quote alloc: lift *A {
     fn activate(*self, facts: Slice<Assertion>, depth: u32) -> bool {
         for i in 0usize..facts.len() {
             let assertion = facts[i].*;
-            continue while assertion.depth > depth or assertion.prop matches .unsupported_fragment;
+            continue while assertion.depth > depth
+                or assertion.negated
+                or not assertion.prop.is_pure_euf()
+                or assertion.prop matches .unsupported_fragment;
             self.facts.try_push(i)! {
                 _ => return self.graph.failed(),
             }
@@ -672,7 +697,10 @@ impl Active<A, alloc> where A :- Allocator, quote alloc: lift *A {
         let initial = self.graph.fuel.*;
         for i in 0usize..facts.len() {
             let assertion = facts[i].*;
-            continue while assertion.depth > depth or assertion.prop matches .unsupported_fragment;
+            continue while assertion.depth > depth
+                or assertion.negated
+                or not assertion.prop.is_pure_euf()
+                or assertion.prop matches .unsupported_fragment;
             return false while not self.graph.tick() or not self.graph.include(pool, args, assertion.prop);
         }
 

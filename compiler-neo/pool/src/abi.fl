@@ -2,16 +2,31 @@
     Type identity follows the structural DAG. Each edge contributes the
     digest of its child, never its transient lane/index or extra offset.
     A caller loading several packages can bind session IDs to canonical
-    path, symbol and global-origin digests before querying the world.
+    `(pkg_name, pkg_version / stable_since, module_path, name)`, symbol,
+    and global-runtime-origin digests before querying the world.
+
+    Invariants (aligned with `01-semantic-pool.md` §7.3 and Stage-0 `type_id.rs`):
+    - Global runtime origins (`RawTermTag.runtime_global` or `RuntimeAtomKind.global_singleton`)
+      and their projections (`runtime_field` / `field_proj`) participate canonically in the
+      Merkle fingerprint, whether inline in `core` or carried by `TypeRef.env`.
+    - Non-global local/dynamic/rigid runtime origins are rejected with
+      `TypeIdErr.NonGlobalRuntimeOrigin`.
+    - Comptime-only types (`Type`, `meta.Object`, `Integer`, `Float`, `Unit`, `MemoryView`,
+      `MemoryEffect`, domain markers, comptime/NF/code/lift types, and functions with
+      non-runtime parameters) are rejected with `TypeIdErr.ComptimeOnly`.
+    - Output digests and `u128` IDs are guaranteed non-zero (0 remaps deterministically to 1).
 -}
 use encoding.{Word, data_is_decl, data_is_symbol, data_is_term}
 use luna_base.{Blake3Hasher, DeclId, Digest128, GlobalRuntimeId, SymId, deliver_domain_alloc}
 use pool.SemanticPool;
+use runtime_env.RuntimeAtomKind;
 use std.collections.HashMap;
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
 use std.prelude.*;
-use term_ids.{RawTermTag, TermId, TypeRef}
+use term_ids.{RawTermTag, Sort, TermId, TypeRef}
 use worlds.{TypeIdErr, TypeIdWorld}
+
+const TYPE_ID_DOMAIN: str = "flurry:type_id:v1";
 
 pub struct PoolTypeIdWorld
 where
@@ -27,6 +42,7 @@ where
 struct Visit {
     id: TermId,
     exiting: bool = false,
+    check_comptime: bool = true,
 }
 
 derive Clone, Copy for Visit;
@@ -36,7 +52,153 @@ fn feed(h: *Blake3Hasher, digest: Digest128) {
     h.write_bytes(bytes.as_slice());
 }
 
+fn feed_str(h: *Blake3Hasher, text: str) {
+    h.write_u64(text.len().as(u64));
+    h.write_str(text);
+}
+
 fn key(domain: u32, value: u32) -> u64 = domain.as(u64) * 4_294_967_296u64 + value.as(u64);
+
+-- Guarantee non-zero 128-bit digest (matches Stage-0 `digest_to_non_zero_u128` 0 -> 1 mapping).
+pub fn non_zero_digest(digest: Digest128) -> Digest128 {
+    return digest while digest != Digest128.ZERO;
+    var out = Array<u8, 16usize>.from_repeat(0u8);
+    out[15usize].* = 1u8;
+    Digest128 { bytes: out }
+}
+
+pub fn digest_to_non_zero_u128(digest: Digest128) -> u128 {
+    let bytes = digest.bytes;
+    var acc = 0u128;
+    for i in 0usize..16usize {
+        acc = acc.wrapping_shl(8u32) + bytes[i].*.as(u128);
+    }
+    if acc == 0u128 { 1u128 } else { acc }
+}
+
+-- Canonical declaration identity digest over `(pkg_name, version / stable_since, module_path, name)`.
+pub fn canonical_decl_digest(
+    pkg_name: str,
+    pkg_version: str,
+    module_path: Slice<str>,
+    name: str,
+    .stable_since: ?str = null,
+) -> Digest128 {
+    var h = Blake3Hasher.new();
+    h.write_str(TYPE_ID_DOMAIN);
+    feed_str(h.ref, "decl");
+    feed_str(h.ref, pkg_name);
+    feed_str(h.ref, stable_since.unwrap_or(pkg_version));
+    h.write_u64(module_path.len().as(u64));
+    for i in 0usize..module_path.len() {
+        feed_str(h.ref, module_path[i].*);
+    }
+    feed_str(h.ref, name);
+    non_zero_digest(h.finish_128())
+}
+
+-- Canonical global runtime singleton digest over `(pkg_name, version / stable_since, module_path, name)`.
+pub fn canonical_global_digest(
+    pkg_name: str,
+    pkg_version: str,
+    module_path: Slice<str>,
+    name: str,
+    .stable_since: ?str = null,
+) -> Digest128 {
+    var h = Blake3Hasher.new();
+    h.write_str(TYPE_ID_DOMAIN);
+    feed_str(h.ref, "global");
+    feed_str(h.ref, pkg_name);
+    feed_str(h.ref, stable_since.unwrap_or(pkg_version));
+    h.write_u64(module_path.len().as(u64));
+    for i in 0usize..module_path.len() {
+        feed_str(h.ref, module_path[i].*);
+    }
+    feed_str(h.ref, name);
+    non_zero_digest(h.finish_128())
+}
+
+pub fn canonical_symbol_digest(text: str) -> Digest128 {
+    var h = Blake3Hasher.new();
+    h.write_str(TYPE_ID_DOMAIN);
+    feed_str(h.ref, "symbol");
+    feed_str(h.ref, text);
+    non_zero_digest(h.finish_128())
+}
+
+fn runtime_field_digest(base: Digest128, field_index: u32) -> Digest128 {
+    var h = Blake3Hasher.new();
+    h.write_str(TYPE_ID_DOMAIN);
+    feed_str(h.ref, "runtime-field");
+    feed(h.ref, base);
+    h.write_u32(field_index);
+    h.finish_128()
+}
+
+fn is_comptime_only_primitive(data: u32) -> bool {
+    data match {
+        0u32 or 1u32 or 6u32 or 7u32 or 8u32 or 12u32 or 13u32 => true,
+        _ => false,
+    }
+}
+
+fn function_has_non_runtime_param(
+    p: *SemanticPool<.A = A, .allocator = alloc>,
+    id: TermId,
+    extra_len: usize,
+) -> bool where A :- Allocator, quote alloc: lift *A {
+    let count = p.extra_word(id, 1usize).unwrap_or(0u32).as(usize);
+    return false while count == 0usize;
+    let bitmap_start = 2usize + count;
+    let bitmap_words = (count + 15usize) / 16usize;
+    return false while bitmap_start + bitmap_words > extra_len;
+    for k in 0usize..count {
+        let word = p.extra_word(id, bitmap_start + k / 16usize).unwrap_or(0u32);
+        let shift = ((k % 16usize) * 2usize).as(u32);
+        let sort_code = builtin.math.bit_and(word.wrapping_shr(shift), 3u32);
+        return true while sort_code != 2u32;
+    }
+    false
+}
+
+fn is_comptime_only_type(
+    p: *SemanticPool<.A = A, .allocator = alloc>,
+    id: TermId,
+    tag: RawTermTag,
+    data: u32,
+    extra_len: usize,
+) -> bool where A :- Allocator, quote alloc: lift *A {
+    tag match {
+        .primitive => is_comptime_only_primitive(data),
+        .domain_marker
+        or .comptime_function
+        or .nf_function
+        or .nf_function_collected
+        or .lift_op
+        or .contextual_code
+        or .code_pattern => true,
+        .function => function_has_non_runtime_param(p, id, extra_len),
+        _ => false,
+    }
+}
+
+fn is_incomplete_term(tag: RawTermTag) -> bool {
+    tag match {
+        .val_store_handle
+        or .rigid_type
+        or .rigid_value
+        or .bound
+        or .bound_large
+        or .associated_type
+        or .associated_value
+        or .associated_type_call
+        or .comptime_call
+        or .deferred_error_result
+        or .field_type
+        or .variant_field_type => true,
+        _ => false,
+    }
+}
 
 impl PoolTypeIdWorld<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
     spec fn bind_outcomes(*self, allocator: *A) -> MemoryEffect =
@@ -68,10 +230,42 @@ impl PoolTypeIdWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
         deliver_alloc<alloc>(self.bind(0u32, id.raw_u32(), digest))
     }
 
+    pub fn bind_decl_metadata(
+        *self,
+        id: DeclId,
+        pkg_name: str,
+        pkg_version: str,
+        module_path: Slice<str>,
+        name: str,
+        .stable_since: ?str = null,
+    ) -> !DecideAllocErr(alloc) void
+    where
+        outcomes self.bind_outcomes(alloc) and read(pkg_name, pkg_version, module_path, name),
+    {
+        let digest = canonical_decl_digest(pkg_name, pkg_version, module_path, name, .stable_since = stable_since);
+        deliver_alloc<alloc>(self.bind(0u32, id.raw_u32(), digest))
+    }
+
     pub fn bind_global(*self, id: GlobalRuntimeId, digest: Digest128) -> !DecideAllocErr(alloc) void
     where
         outcomes self.bind_outcomes(alloc),
     {
+        deliver_alloc<alloc>(self.bind(1u32, id.raw_u32(), digest))
+    }
+
+    pub fn bind_global_metadata(
+        *self,
+        id: GlobalRuntimeId,
+        pkg_name: str,
+        pkg_version: str,
+        module_path: Slice<str>,
+        name: str,
+        .stable_since: ?str = null,
+    ) -> !DecideAllocErr(alloc) void
+    where
+        outcomes self.bind_outcomes(alloc) and read(pkg_name, pkg_version, module_path, name),
+    {
+        let digest = canonical_global_digest(pkg_name, pkg_version, module_path, name, .stable_since = stable_since);
         deliver_alloc<alloc>(self.bind(1u32, id.raw_u32(), digest))
     }
 
@@ -80,6 +274,13 @@ impl PoolTypeIdWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
         outcomes self.bind_outcomes(alloc),
     {
         deliver_alloc<alloc>(self.bind(2u32, id.raw_u32(), digest))
+    }
+
+    pub fn bind_symbol_str(*self, id: SymId, text: str) -> !DecideAllocErr(alloc) void
+    where
+        outcomes self.bind_outcomes(alloc) and read(text),
+    {
+        deliver_alloc<alloc>(self.bind(2u32, id.raw_u32(), canonical_symbol_digest(text)))
     }
 
     fn identity(*self, domain: u32, value: u32) -> Digest128 {
@@ -93,21 +294,126 @@ impl PoolTypeIdWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
         h.finish_128()
     }
 
-    fn row(*self, id: TermId) -> !TypeIdErr Digest128 {
+    fn global_origin_digest(*self, raw_id: u32) -> Digest128 {
+        var h = Blake3Hasher.new();
+        h.write_str(TYPE_ID_DOMAIN);
+        feed_str(h.ref, "runtime-global");
+        feed(h.ref, self.identity(1u32, raw_id));
+        h.finish_128()
+    }
+
+    fn resolve_env(
+        *self,
+        ty: TypeRef,
+        out: *Vec<Digest128, .A = A, .allocator = alloc>,
+    ) -> ![AllocErr, TypeIdErr] void {
+        return while not ty.has_runtime_env();
+        let p = self.pool.*;
+        return error TypeIdErr.NonGlobalRuntimeOrigin while not p.has_env(ty.env);
+        let n = p.env_len(ty.env);
+        out.try_reserve(n)!;
+        for i in 0usize..n {
+            let atom = p.env_atom(ty.env, i).ok_or(TypeIdErr.NonGlobalRuntimeOrigin)!;
+            let digest = atom.kind match {
+                .global_singleton => self.global_origin_digest(atom.payload_a),
+                .field_proj => {
+                    let base_idx = atom.payload_a.as(usize);
+                    let base = out.get(base_idx).ok_or(TypeIdErr.NonGlobalRuntimeOrigin)!;
+                    runtime_field_digest(base, atom.payload_b)
+                },
+                _ => return error TypeIdErr.NonGlobalRuntimeOrigin,
+            }
+            out.try_push(digest)!;
+        }
+    }
+
+    fn lookup_child(
+        *self,
+        local_cache: *HashMap<TermId, Digest128, .A = A, .allocator = alloc>,
+        use_global_cache: bool,
+        raw: u32,
+    ) -> !TypeIdErr Digest128 {
+        let id = TermId.from_raw(raw).ok_or(TypeIdErr.IncompleteType)!;
+        if local_cache.get(id) is hit? do {
+            return hit;
+        }
+        if use_global_cache {
+            if self.cache.get(id) is hit? do {
+                return hit;
+            }
+        }
+        error TypeIdErr.IncompleteType
+    }
+
+    fn row(
+        *self,
+        id: TermId,
+        env_digests: Slice<Digest128>,
+        local_cache: *HashMap<TermId, Digest128, .A = A, .allocator = alloc>,
+        use_global_cache: bool,
+    ) -> ![AllocErr, TypeIdErr] Digest128 {
         let p = self.pool.*;
         let info = p.lookup(id).ok_or(TypeIdErr.IncompleteType)!;
         let tag = info.tag;
         let d = info.data;
+
+        -- Canonical runtime-origin equivalence: `runtime_global(g)` and
+        -- `runtime_hole(i)` bound to `global_singleton(g)` share one digest,
+        -- and `runtime_field(base, idx)` matches `field_proj(base_i, idx)`.
+        if tag == RawTermTag.runtime_global {
+            return self.global_origin_digest(d);
+        }
+        if tag == RawTermTag.runtime_field {
+            let base_raw = p.extra_word(id, 0usize).ok_or(TypeIdErr.IncompleteType)!;
+            let field_idx = p.extra_word(id, 1usize).ok_or(TypeIdErr.IncompleteType)!;
+            let base = self.lookup_child(local_cache, use_global_cache, base_raw)!;
+            return runtime_field_digest(base, field_idx);
+        }
+        if tag == RawTermTag.hole {
+            let sort_code = d / 65_536u32;
+            let hole_idx = (d % 65_536u32).as(usize);
+            return error TypeIdErr.NonGlobalRuntimeOrigin while sort_code == 2u32
+                and hole_idx >= env_digests.len();
+            return error TypeIdErr.IncompleteType while sort_code != 2u32;
+            return env_digests[hole_idx].*;
+        }
+
         var h = Blake3Hasher.new();
         h.write_str("luna.abi.term.v4");
         h.write_u32(tag.code().as(u32));
         h.write_u32(info.len);
 
+        if tag == RawTermTag.error_qualified and info.len >= 2u32 {
+            let res_word = p.extra_word(id, 0usize).unwrap();
+            let err_count = p.extra_word(id, 1usize).unwrap();
+            feed(h.ref, self.lookup_child(local_cache, use_global_cache, res_word)!);
+            h.write_u32(err_count);
+            let k = info.len.as(usize) - 2usize;
+            var labels = Vec<Digest128, .A = A, .allocator = alloc>.try_with_capacity(k)!;
+            for i in 2usize..info.len.as(usize) {
+                let word = p.extra_word(id, i).unwrap();
+                labels.try_push(self.lookup_child(local_cache, use_global_cache, word)!)!;
+            }
+            -- Insertion sort by canonical child digest so session DeclId order never affects ABI.
+            for i in 1usize..labels.len() {
+                let cur = labels.get(i).unwrap();
+                var j = i;
+                while j > 0usize and cur < labels.get(j - 1usize).unwrap() {
+                    labels.set(j, labels.get(j - 1usize).unwrap());
+                    j -= 1usize;
+                }
+                labels.set(j, cur);
+            }
+            for i in 0usize..labels.len() {
+                feed(h.ref, labels.get(i).unwrap());
+            }
+            return h.finish_128();
+        }
+
         if info.len == 0u32 {
             when {
-                data_is_term(tag) => feed(h.ref, self.child(d)!),
+                data_is_term(tag) => feed(h.ref, self.lookup_child(local_cache, use_global_cache, d)!),
                 data_is_decl(tag) => feed(h.ref, self.identity(0u32, d)),
-                tag == RawTermTag.runtime_global => feed(h.ref, self.identity(1u32, d)),
                 data_is_symbol(tag) => feed(h.ref, self.identity(2u32, d)),
                 else => h.write_u32(d),
             }
@@ -117,7 +423,7 @@ impl PoolTypeIdWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
             let word = p.extra_word(id, i).unwrap();
             p.word_role(id, info, i) match {
                 .scalar => h.write_u32(word),
-                .term => feed(h.ref, self.child(word)!),
+                .term => feed(h.ref, self.lookup_child(local_cache, use_global_cache, word)!),
                 .decl => feed(h.ref, self.identity(0u32, word)),
                 .symbol => feed(h.ref, self.identity(2u32, word)),
             }
@@ -125,47 +431,86 @@ impl PoolTypeIdWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
         h.finish_128()
     }
 
-    fn child(*self, raw: u32) -> !TypeIdErr Digest128 {
-        let id = TermId.from_raw(raw).ok_or(TypeIdErr.IncompleteType)!;
-        self.cache.get(id).ok_or(TypeIdErr.IncompleteType)
-    }
-
     pub fn try_abi_type_id(*self, ty: TypeRef) -> ![AllocErr, TypeIdErr] Digest128
     where
         outcomes self.cache_outcomes(alloc),
     {
-        return error TypeIdErr.NonGlobalRuntimeOrigin while ty.has_runtime_env();
         let p = self.pool.*;
+        let has_env = ty.has_runtime_env();
+        var env_digests = Vec<Digest128, .A = A, .allocator = alloc>.new();
+        self.resolve_env(ty, env_digests.ref)!;
+
+        let root_check_comptime = p.contains(ty.core) and p.sort(ty.core) == Sort.ty;
+        let use_global_cache = not has_env and root_check_comptime;
+        var local_cache = HashMap<TermId, Digest128, .A = A, .allocator = alloc>.new();
         var todo = Vec<Visit, .A = A, .allocator = alloc>.new();
-        todo.try_push(Visit { id: ty.core })!;
+        todo.try_push(Visit { id: ty.core, check_comptime: root_check_comptime })!;
 
         while todo.pop() is visit? do {
             let id = visit.id;
-            continue while self.cache.get(id).is_some();
+            let store_global = not has_env and visit.check_comptime;
+            if store_global {
+                continue while self.cache.get(id).is_some();
+            } else {
+                continue while local_cache.get(id).is_some();
+            }
 
             let r = p.lookup(id).ok_or(TypeIdErr.IncompleteType)!;
-            return error TypeIdErr.NonGlobalRuntimeOrigin while (r.tag matches .hole or .rigid_runtime);
-            return error TypeIdErr.IncompleteType while (r.tag
-                matches .val_store_handle or .rigid_type or .rigid_value);
+            if r.tag == RawTermTag.rigid_runtime {
+                return error TypeIdErr.NonGlobalRuntimeOrigin;
+            }
+            if r.tag == RawTermTag.hole {
+                let sort_code = r.data / 65_536u32;
+                let hole_idx = (r.data % 65_536u32).as(usize);
+                return error TypeIdErr.NonGlobalRuntimeOrigin while sort_code == 2u32
+                    and hole_idx >= env_digests.len();
+                return error TypeIdErr.IncompleteType while sort_code != 2u32;
+            }
+            return error TypeIdErr.IncompleteType while is_incomplete_term(r.tag);
+            if visit.check_comptime and is_comptime_only_type(p, id, r.tag, r.data, r.len.as(usize)) {
+                return error TypeIdErr.ComptimeOnly;
+            }
+
             if visit.exiting {
-                let value = self.row(id)!;
-                let _ = self.cache.try_insert(id, value)!;
+                let value = self.row(id, env_digests.as_slice(), local_cache.ref, use_global_cache)!;
+                if store_global {
+                    let _ = self.cache.try_insert(id, value)!;
+                } else {
+                    let _ = local_cache.try_insert(id, value)!;
+                }
                 continue;
             }
 
-            todo.try_push(Visit { id: id, exiting: true })!;
+            todo.try_push(Visit { id: id, exiting: true, check_comptime: visit.check_comptime })!;
             if data_is_term(r.tag) {
                 let inner = TermId.from_raw(r.data).ok_or(TypeIdErr.IncompleteType)!;
-                todo.try_push(Visit { id: inner })!;
+                todo.try_push(Visit { id: inner, check_comptime: visit.check_comptime })!;
             }
 
             for i in 0usize..r.len.as(usize) {
                 continue while not p.extra_is_term(id, i);
                 let inner = TermId.from_raw(p.extra_word(id, i).unwrap()).ok_or(TypeIdErr.IncompleteType)!;
-                todo.try_push(Visit { id: inner })!;
+                -- Comptime value containers (`val_nominal`, `val_list_concat`) carry their own
+                -- comptime-only type header (e.g. `meta.List<Type>`) at word 0; hash that header
+                -- structurally without rejecting it as `ComptimeOnly`, while still checking their
+                -- type elements (e.g. `Tuple<Type>` still rejects `Type`).
+                let child_check = if
+                    i == 0usize and (r.tag matches .val_nominal or .val_list_concat or .val_closure)
+                {
+                    false
+                } else {
+                    visit.check_comptime
+                }
+                todo.try_push(Visit { id: inner, check_comptime: child_check })!;
             }
         }
-        self.cache.get(ty.core).unwrap()
+
+        let raw_digest = if use_global_cache {
+            self.cache.get(ty.core).unwrap()
+        } else {
+            local_cache.get(ty.core).unwrap()
+        }
+        non_zero_digest(raw_digest)
     }
 
     pub fn abi_type_id(*self, ty: TypeRef) -> !DecideAllocErr(alloc) !TypeIdErr Digest128
@@ -173,6 +518,20 @@ impl PoolTypeIdWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
         outcomes self.cache_outcomes(alloc),
     {
         deliver_domain_alloc<alloc>(TypeIdErr, self.try_abi_type_id(ty))
+    }
+
+    pub fn try_abi_type_id_u128(*self, ty: TypeRef) -> ![AllocErr, TypeIdErr] u128
+    where
+        outcomes self.cache_outcomes(alloc),
+    {
+        digest_to_non_zero_u128(self.try_abi_type_id(ty)!)
+    }
+
+    pub fn abi_type_id_u128(*self, ty: TypeRef) -> !DecideAllocErr(alloc) !TypeIdErr u128
+    where
+        outcomes self.cache_outcomes(alloc),
+    {
+        deliver_domain_alloc<alloc>(TypeIdErr, self.try_abi_type_id_u128(ty))
     }
 }
 

@@ -4,14 +4,18 @@
     核心不变量（严格遵守 `AGENTS.md` §5 与 `docs/compilation/candidate-solving.md`）：
     - PTC **只处理类型命题**；内存视图、可达性 `&r T` 与程序状态规格归 `luna_verify`，
       即使伴随类型/接口交付也不得进入 PTC。
+    - 覆盖 Stage-0 全部 20 类原子命题（TypeEq/TypeNeq 含 `RuntimeEnvId`、Subtype、Compatible、
+      HasTrait、HasKind、HasField、IntCmp、IntCongruent、BitVecWidthEq、BvUnsignedLe、
+      BvSignedLe、ErrorRowSubset/Disjoint/Contains、EffectRowSubset/Disjoint/Contains、
+      NotSized、Matches）及布尔公式（合取、析取、否定、蕴含）与作用域回滚。
     - `PtcOutcome.unknown(reason)` 保留精确原因（预算耗尽 / 不支持片段 / 不可证），
       绝不伪装为 `refuted`（负命题）或 `blocked`（待输入）。
     - 学习结论带 scoped activation guard，候选回滚后绝不泄露到外围上下文。
 -}
 use congruence.Active;
-use luna_base.{DeclId, ExtraSlice, StagePhase}
+use luna_base.{DeclId, ExtraSlice, StagePhase, SymId}
 use luna_fcu.ImplRequirement;
-use luna_pool.{SemanticPool, TermId, TypeRef}
+use luna_pool.{RawTermTag, SemanticPool, TermId, TypeRef}
 use overlay.WaitKey;
 use std.mem.{Allocator, DecideAllocErr, DefaultAllocator, realloc_effect}
 use std.prelude.*;
@@ -25,6 +29,185 @@ pub enum PtcUnknownReason {
 
 derive Clone, Copy, Eq, Debug for PtcUnknownReason;
 
+pub enum PtcCmpOp {
+    lt,
+    le,
+    eq,
+    ne,
+    ge,
+    gt,
+}
+
+derive Clone, Copy, Eq, Hash, Debug for PtcCmpOp;
+
+impl PtcCmpOp {
+    pub pure fn negate(self) -> Self {
+        self match {
+            .lt => .ge,
+            .le => .gt,
+            .eq => .ne,
+            .ne => .eq,
+            .ge => .lt,
+            .gt => .le,
+        }
+    }
+
+    pub pure fn flip(self) -> Self {
+        self match {
+            .lt => .gt,
+            .le => .ge,
+            .eq => .eq,
+            .ne => .ne,
+            .ge => .le,
+            .gt => .lt,
+        }
+    }
+
+    pub pure fn eval_i128(self, a: i128, b: i128) -> bool {
+        self match {
+            .lt => a < b,
+            .le => a <= b,
+            .eq => a == b,
+            .ne => a != b,
+            .ge => a >= b,
+            .gt => a > b,
+        }
+    }
+}
+
+pub enum PtcCompatibilityDomain {
+    ty,
+    val,
+}
+
+derive Clone, Copy, Eq, Hash, Debug for PtcCompatibilityDomain;
+
+pub enum PtcMatchDomain {
+    ty,
+    val,
+}
+
+derive Clone, Copy, Eq, Hash, Debug for PtcMatchDomain;
+
+pub enum PtcTypeKind {
+    boolean,
+    char_ty,
+    symbol,
+    integer,
+    signed_integer,
+    unsigned_integer,
+    floating_point,
+    struct_ty,
+    enum_ty,
+    newtype_ty,
+    union_ty,
+    record,
+    module_ty,
+    tuple,
+    pointer,
+    function,
+    bitvec,
+}
+
+derive Clone, Copy, Eq, Hash, Debug for PtcTypeKind;
+
+impl PtcTypeKind {
+    pub pure fn implies(self, other: Self) -> bool {
+        return true while self == other;
+        (self matches .signed_integer or .unsigned_integer) and other == .integer
+    }
+
+    pub pure fn disjoint(self, other: Self) -> bool = not self.implies(other) and not other.implies(self);
+
+    pub pure fn consequence(self, truth: bool, query: Self) -> ?bool {
+        when {
+            truth and self.implies(query) => true,
+            (truth and self.disjoint(query)) or (not truth and query.implies(self)) => false,
+            else => null,
+        }
+    }
+
+    pub pure fn from_pred_code(code: u32) -> ?Self {
+        code match {
+            16u32 => .boolean,
+            17u32 => .char_ty,
+            18u32 => .symbol,
+            19u32 => .integer,
+            20u32 => .signed_integer,
+            21u32 => .unsigned_integer,
+            22u32 => .floating_point,
+            _ => null,
+        }
+    }
+
+    pub fn evaluate_pool(self, pool: *SemanticPool, ty: TermId) -> ?bool {
+        return null while not pool.contains(ty);
+        let tag = pool.tag_of(ty);
+        if tag == RawTermTag.primitive {
+            if ty == TermId.ty_bool {
+                return Self.boolean.implies(self);
+            }
+            if ty == TermId.ty_char {
+                return Self.char_ty.implies(self);
+            }
+            if ty == TermId.ty_symbol {
+                return Self.symbol.implies(self);
+            }
+            if ty == TermId.ty_integer {
+                return null while self matches .signed_integer or .unsigned_integer;
+                return Self.integer.implies(self);
+            }
+            if ty == TermId.ty_isize {
+                return Self.signed_integer.implies(self);
+            }
+            if ty == TermId.ty_usize {
+                return Self.unsigned_integer.implies(self);
+            }
+            if pool.integer_shape(ty) is shape? do {
+                let actual = if shape.signed { Self.signed_integer } else { Self.unsigned_integer }
+                return actual.implies(self);
+            }
+            let n = ty.raw_u32();
+            if ty == TermId.ty_float or (n >= TermId.ty_f16.raw_u32() and n <= TermId.ty_f64.raw_u32()) {
+                return Self.floating_point.implies(self);
+            }
+            return null while ty == TermId.ty_unit;
+            return false;
+        }
+        let actual: ?Self = tag match {
+            .primitive_bitvec => .bitvec,
+            .record => .record,
+            .pointer => .pointer,
+            .function
+            or .comptime_function
+            or .unsafe_function
+            or .pure_function
+            or .nf_function
+            or .nf_function_collected => .function,
+            .optional
+            or .lift_op
+            or .error_qualified
+            or .effect_qualified
+            or .domain_marker => return false,
+            _ => null,
+        }
+        actual match {
+            k? => k.implies(self),
+            null => null,
+        }
+    }
+}
+
+pub enum PtcMatchPattern {
+    wild,
+    exact(TermId),
+    head(DeclId),
+    tuple(ExtraSlice),
+    or_pat(ExtraSlice),
+}
+
+derive Clone, Copy, Eq, Debug for PtcMatchPattern;
+
 pub enum PtcProp {
     unsupported_fragment,
     ty_eq(TermId, TermId),
@@ -33,9 +216,60 @@ pub enum PtcProp {
     trait_sat { subject: TypeRef, trait_decl: DeclId, args: ExtraSlice, phase: StagePhase },
     trait_not_sat { subject: TypeRef, trait_decl: DeclId, args: ExtraSlice, phase: StagePhase },
     predicate_app(DeclId, ExtraSlice),
+    -- Full Stage-0 20-atom coverage:
+    type_ref_eq(TypeRef, TypeRef),
+    type_ref_neq(TypeRef, TypeRef),
+    subtype(TypeRef, TypeRef),
+    compatible { domain: PtcCompatibilityDomain, left: TypeRef, right: TypeRef },
+    has_kind(TermId, PtcTypeKind),
+    has_field { subject: TermId, field: SymId, field_ty: ?TermId },
+    int_cmp { op: PtcCmpOp, left: TermId, right: TermId },
+    int_congruent { term: TermId, remainder: i128, modulus: i128 },
+    bitvec_width_eq(TermId, TermId),
+    bv_unsigned_le { left: TermId, right: TermId, width: u32 },
+    bv_signed_le { left: TermId, right: TermId, width: u32 },
+    error_row_subset(TermId, TermId),
+    error_row_disjoint(TermId, TermId),
+    error_row_contains { row: TermId, label: TermId },
+    effect_row_subset(TermId, TermId),
+    effect_row_disjoint(TermId, TermId),
+    effect_row_contains { row: TermId, op: DeclId, args: ExtraSlice },
+    not_sized(TermId),
+    matches_pat { domain: PtcMatchDomain, subject: TermId, pattern: u32 },
 }
 
 derive Clone, Copy, Eq, Debug for PtcProp;
+
+impl PtcProp {
+    pub pure fn type_eq(left: TypeRef, right: TypeRef) -> Self = .type_ref_eq(left, right);
+
+    pub pure fn type_neq(left: TypeRef, right: TypeRef) -> Self = .type_ref_neq(left, right);
+
+    pub pure fn is_pure_euf(self) -> bool {
+        self match {
+            .unsupported_fragment
+            or .ty_eq(_, _)
+            or .ty_neq(_, _)
+            or .val_eq(_, _)
+            or .trait_sat { ... }
+            or .trait_not_sat { ... }
+            or .predicate_app(_, _) => true,
+            _ => false,
+        }
+    }
+}
+
+pub enum PtcFormulaNode {
+    const_true,
+    const_false,
+    atom(PtcProp),
+    not_f(u32),
+    and_f(ExtraSlice),
+    or_f(ExtraSlice),
+    implies_f(u32, u32),
+}
+
+derive Clone, Copy, Eq, Debug for PtcFormulaNode;
 
 pub enum PtcOutcome {
     proved(u32),
@@ -59,6 +293,13 @@ pub struct PtcMark {
     pub prop_len: usize,
     pub arg_len: usize,
     pub guard_len: usize,
+    pub extended_assumptions: usize,
+    pub pattern_len: usize,
+    pub pattern_child_len: usize,
+    pub formula_len: usize,
+    pub formula_child_len: usize,
+    pub formula_assumption_len: usize,
+    pub super_trait_len: usize,
 }
 
 derive Clone, Copy, Eq, Debug for PtcMark;
@@ -68,9 +309,24 @@ struct Assertion {
     depth: u32,
     wait: ?WaitKey,
     generation: u64,
+    negated: bool = false,
 }
 
 derive Clone, Copy for Assertion;
+
+struct FormulaAssumption {
+    formula: u32,
+    depth: u32,
+}
+
+derive Clone, Copy for FormulaAssumption;
+
+struct SuperTraitEdge {
+    sub_trait: DeclId,
+    sup_trait: DeclId,
+}
+
+derive Clone, Copy for SuperTraitEdge;
 
 pub struct PtcSolver
 where
@@ -83,6 +339,13 @@ where
     scope_depth: u32,
     args: Vec<TypeRef, .A = A, .allocator = allocator>,
     assumptions: Vec<Assertion, .A = A, .allocator = allocator>,
+    extended_assumptions: usize,
+    patterns: Vec<PtcMatchPattern, .A = A, .allocator = allocator>,
+    pattern_children: Vec<u32, .A = A, .allocator = allocator>,
+    formulas: Vec<PtcFormulaNode, .A = A, .allocator = allocator>,
+    formula_children: Vec<u32, .A = A, .allocator = allocator>,
+    formula_assumptions: Vec<FormulaAssumption, .A = A, .allocator = allocator>,
+    super_traits: Vec<SuperTraitEdge, .A = A, .allocator = allocator>,
 }
 
 impl PtcSolver<.A = A, .allocator = alloc>
@@ -98,6 +361,13 @@ where
             scope_depth: 0u32,
             args: Vec<TypeRef, .A = A, .allocator = alloc>.new(),
             assumptions: Vec<Assertion, .A = A, .allocator = alloc>.new(),
+            extended_assumptions: 0usize,
+            patterns: Vec<PtcMatchPattern, .A = A, .allocator = alloc>.new(),
+            pattern_children: Vec<u32, .A = A, .allocator = alloc>.new(),
+            formulas: Vec<PtcFormulaNode, .A = A, .allocator = alloc>.new(),
+            formula_children: Vec<u32, .A = A, .allocator = alloc>.new(),
+            formula_assumptions: Vec<FormulaAssumption, .A = A, .allocator = alloc>.new(),
+            super_traits: Vec<SuperTraitEdge, .A = A, .allocator = alloc>.new(),
         }
     }
 
@@ -107,6 +377,13 @@ where
             prop_len: self.assumptions.len(),
             arg_len: self.args.len(),
             guard_len: self.guards.len(),
+            extended_assumptions: self.extended_assumptions.*,
+            pattern_len: self.patterns.len(),
+            pattern_child_len: self.pattern_children.len(),
+            formula_len: self.formulas.len(),
+            formula_child_len: self.formula_children.len(),
+            formula_assumption_len: self.formula_assumptions.len(),
+            super_trait_len: self.super_traits.len(),
         }
         self.scope_depth.* += 1u32;
         mark
@@ -128,6 +405,12 @@ where
             self.assumptions.storage_view(),
             self.args.storage_view(),
             self.guards.storage_view(),
+            self.patterns.storage_view(),
+            self.pattern_children.storage_view(),
+            self.formulas.storage_view(),
+            self.formula_children.storage_view(),
+            self.formula_assumptions.storage_view(),
+            self.super_traits.storage_view(),
             self.proof_view(),
         )
     }
@@ -140,6 +423,13 @@ where
                     self.assumptions.sub_view(mark.prop_len, self.assumptions.length()),
                     self.args.sub_view(mark.arg_len, self.args.length()),
                     self.guards.sub_view(mark.guard_len, self.guards.length()),
+                    self.patterns.sub_view(mark.pattern_len, self.patterns.length()),
+                    self.pattern_children.sub_view(mark.pattern_child_len, self.pattern_children.length()),
+                    self.formulas.sub_view(mark.formula_len, self.formulas.length()),
+                    self.formula_children.sub_view(mark.formula_child_len, self.formula_children.length()),
+                    self.formula_assumptions
+                        .sub_view(mark.formula_assumption_len, self.formula_assumptions.length()),
+                    self.super_traits.sub_view(mark.super_trait_len, self.super_traits.length()),
                     self.active.uf.checkpoint_view(),
                     self.active.facts.live_view(),
                     self.active.graph.terms.live_view(),
@@ -151,12 +441,24 @@ where
             self.active.invalidate();
         }
         self.scope_depth.* = mark.scope_depth;
+        self.extended_assumptions.* = mark.extended_assumptions;
         self.assumptions.truncate(mark.prop_len);
         self.args.truncate(mark.arg_len);
         self.guards.truncate(mark.guard_len);
+        self.patterns.truncate(mark.pattern_len);
+        self.pattern_children.truncate(mark.pattern_child_len);
+        self.formulas.truncate(mark.formula_len);
+        self.formula_children.truncate(mark.formula_child_len);
+        self.formula_assumptions.truncate(mark.formula_assumption_len);
+        self.super_traits.truncate(mark.super_trait_len);
     }
 
     pub fn scope_depth(*self) -> u32 = self.scope_depth.*;
+
+    fn has_extended_theories(*self) -> bool =
+        self.extended_assumptions.* > 0usize
+            or not self.formula_assumptions.is_empty()
+            or not self.super_traits.is_empty();
 
     pub fn assume(
         *self,
@@ -167,9 +469,173 @@ where
     where
         outcomes realloc_effect(self, self.assumptions.buffer(), alloc),
     {
+        if not prop.is_pure_euf() {
+            self.extended_assumptions.* += 1usize;
+        }
         self
             .assumptions
             .push(Assertion { prop: prop, depth: self.scope_depth.*, wait: wait, generation: generation })
+    }
+
+    pub fn assume_not(
+        *self,
+        prop: PtcProp,
+        .wait: ?WaitKey = null,
+        .generation: u64 = 0u64,
+    ) -> !DecideAllocErr(alloc) void
+    where
+        outcomes realloc_effect(self, self.assumptions.buffer(), alloc),
+    {
+        self.extended_assumptions.* += 1usize;
+        self
+            .assumptions
+            .push(
+                Assertion {
+                    prop: prop,
+                    depth: self.scope_depth.*,
+                    wait: wait,
+                    generation: generation,
+                    negated: true,
+                },
+            )
+    }
+
+    pub fn assume_super_trait(*self, sub_trait: DeclId, sup_trait: DeclId) -> !DecideAllocErr(alloc) void
+    where
+        outcomes realloc_effect(self, self.super_traits.buffer(), alloc),
+    {
+        self.super_traits.push(SuperTraitEdge { sub_trait: sub_trait, sup_trait: sup_trait })
+    }
+
+    pub fn assume_formula(*self, formula: u32) -> !DecideAllocErr(alloc) void
+    where
+        outcomes realloc_effect(self, self.formula_assumptions.buffer(), alloc),
+    {
+        self.formula_assumptions.push(FormulaAssumption { formula: formula, depth: self.scope_depth.* })
+    }
+
+    pub fn pat_wild(*self) -> !DecideAllocErr(alloc) u32
+    where
+        outcomes realloc_effect(self, self.patterns.buffer(), alloc),
+    {
+        let id = self.patterns.len().as(u32);
+        self.patterns.push(.wild)!;
+        id
+    }
+
+    pub fn pat_exact(*self, term: TermId) -> !DecideAllocErr(alloc) u32
+    where
+        outcomes realloc_effect(self, self.patterns.buffer(), alloc),
+    {
+        let id = self.patterns.len().as(u32);
+        self.patterns.push(.exact(term))!;
+        id
+    }
+
+    pub fn pat_head(*self, decl: DeclId) -> !DecideAllocErr(alloc) u32
+    where
+        outcomes realloc_effect(self, self.patterns.buffer(), alloc),
+    {
+        let id = self.patterns.len().as(u32);
+        self.patterns.push(.head(decl))!;
+        id
+    }
+
+    pub fn pat_tuple(*self, children: Slice<u32>) -> !DecideAllocErr(alloc) u32
+    where
+        outcomes
+            realloc_effect(self, union_view(self.patterns.buffer(), self.pattern_children.buffer()), alloc)
+                and read(children),
+    {
+        let range = ExtraSlice.new(self.pattern_children.len().as(u32), children.len().as(u32)).unwrap();
+        self.pattern_children.extend_from_slice(children)!;
+        let id = self.patterns.len().as(u32);
+        self.patterns.push(.tuple(range))!;
+        id
+    }
+
+    pub fn pat_or(*self, alts: Slice<u32>) -> !DecideAllocErr(alloc) u32
+    where
+        outcomes
+            realloc_effect(self, union_view(self.patterns.buffer(), self.pattern_children.buffer()), alloc)
+                and read(alts),
+    {
+        let range = ExtraSlice.new(self.pattern_children.len().as(u32), alts.len().as(u32)).unwrap();
+        self.pattern_children.extend_from_slice(alts)!;
+        let id = self.patterns.len().as(u32);
+        self.patterns.push(.or_pat(range))!;
+        id
+    }
+
+    pub fn f_true(*self) -> !DecideAllocErr(alloc) u32
+    where
+        outcomes realloc_effect(self, self.formulas.buffer(), alloc),
+    {
+        let id = self.formulas.len().as(u32);
+        self.formulas.push(.const_true)!;
+        id
+    }
+
+    pub fn f_false(*self) -> !DecideAllocErr(alloc) u32
+    where
+        outcomes realloc_effect(self, self.formulas.buffer(), alloc),
+    {
+        let id = self.formulas.len().as(u32);
+        self.formulas.push(.const_false)!;
+        id
+    }
+
+    pub fn f_atom(*self, prop: PtcProp) -> !DecideAllocErr(alloc) u32
+    where
+        outcomes realloc_effect(self, self.formulas.buffer(), alloc),
+    {
+        let id = self.formulas.len().as(u32);
+        self.formulas.push(.atom(prop))!;
+        id
+    }
+
+    pub fn f_not(*self, inner: u32) -> !DecideAllocErr(alloc) u32
+    where
+        outcomes realloc_effect(self, self.formulas.buffer(), alloc),
+    {
+        let id = self.formulas.len().as(u32);
+        self.formulas.push(.not_f(inner))!;
+        id
+    }
+
+    pub fn f_and(*self, children: Slice<u32>) -> !DecideAllocErr(alloc) u32
+    where
+        outcomes
+            realloc_effect(self, union_view(self.formulas.buffer(), self.formula_children.buffer()), alloc)
+                and read(children),
+    {
+        let range = ExtraSlice.new(self.formula_children.len().as(u32), children.len().as(u32)).unwrap();
+        self.formula_children.extend_from_slice(children)!;
+        let id = self.formulas.len().as(u32);
+        self.formulas.push(.and_f(range))!;
+        id
+    }
+
+    pub fn f_or(*self, children: Slice<u32>) -> !DecideAllocErr(alloc) u32
+    where
+        outcomes
+            realloc_effect(self, union_view(self.formulas.buffer(), self.formula_children.buffer()), alloc)
+                and read(children),
+    {
+        let range = ExtraSlice.new(self.formula_children.len().as(u32), children.len().as(u32)).unwrap();
+        self.formula_children.extend_from_slice(children)!;
+        let id = self.formulas.len().as(u32);
+        self.formulas.push(.or_f(range))!;
+        id
+    }
+
+    pub fn f_implies(*self, lhs: u32, rhs: u32) -> !DecideAllocErr(alloc) u32
+    where
+        outcomes realloc_effect(self, self.formulas.buffer(), alloc),
+    {
+        let id = self.formulas.len().as(u32);
+        self.formulas.push(.implies_f(lhs, rhs))!;
+        id
     }
 
     pub fn arguments(*self, items: Slice<TypeRef>) -> !DecideAllocErr(alloc) ExtraSlice
@@ -244,9 +710,28 @@ where
     }
 
     fn prove_in(*self, prop: PtcProp, pool: ?*SemanticPool, fuel: u32) -> Evidence {
-        self
-            .active
-            .prove(self.assumptions.as_slice(), self.args.as_slice(), self.scope_depth.*, prop, pool, fuel)
+        if prop.is_pure_euf() and not self.has_extended_theories() {
+            return self
+                .active
+                .prove(self.assumptions.as_slice(), self.args.as_slice(), self.scope_depth.*, prop, pool, fuel);
+        }
+        let outcome =
+            ptc_theories
+                .prove_theory_prop(
+                    pool,
+                    self.assumptions.as_slice(),
+                    self.scope_depth.*,
+                    self.formula_assumptions.as_slice(),
+                    self.args.as_slice(),
+                    self.super_traits.as_slice(),
+                    self.patterns.as_slice(),
+                    self.pattern_children.as_slice(),
+                    self.formulas.as_slice(),
+                    self.formula_children.as_slice(),
+                    prop,
+                    fuel,
+                );
+        Evidence { outcome: outcome, remaining: fuel, representative: null }
     }
 
     fn guard_branches(*self, i: usize, a: u32, b: u32, end: usize) -> bool {
@@ -330,7 +815,7 @@ where
         return null while not (pool.tag_of(projection) matches .associated_type or .associated_type_call);
         for i in 0usize..self.assumptions.len() {
             let fact = self.assumptions.get(i)?;
-            continue while fact.wait.is_some() or fact.depth > self.scope_depth.*;
+            continue while fact.wait.is_some() or fact.depth > self.scope_depth.* or fact.negated;
             let .ty_eq(left, right) = fact.prop else { continue; }
             continue while left != projection or right == projection or pool.sort(right) != .ty;
             let proof = self.prove_in(fact.prop, pool, 65536u32);
@@ -344,9 +829,19 @@ where
     -- Callers must not retain it after rolling back the supporting facts.
     pub fn proven_constructor(*self, pool: *SemanticPool, term: TermId) -> ?TermId
     where
-        outcomes realloc_effect(union_view(self, pool), self.proof_view(), alloc),
+        outcomes realloc_effect(self, self.proof_view(), alloc) and read(pool),
     {
-        let proof = self.prove_in(.ty_eq(term, term), pool, 65536u32);
+        let proof =
+            self
+                .active
+                .prove(
+                    self.assumptions.as_slice(),
+                    self.args.as_slice(),
+                    self.scope_depth.*,
+                    .ty_eq(term, term),
+                    pool,
+                    65536u32,
+                );
         return null while not (proof.outcome matches .proved(_));
         proof.representative
     }
@@ -390,6 +885,11 @@ where
     where
         outcomes realloc_effect(union_view(self, pool), self.proof_view(), alloc),
     {
+        if self.has_extended_theories() {
+            if PtcTypeKind.from_pred_code(code) is kind? do {
+                return true while self.prove_in(.has_kind(term, kind), pool, 4096u32).outcome matches .proved(_);
+            }
+        }
         var at = 0usize;
         while at < self.guards.len() {
             let item = self.guards.get(at).unwrap();
@@ -418,6 +918,57 @@ where
                 and read(pool),
     {
         self.prove_in(prop, pool, fuel).outcome
+    }
+
+    pub fn prove_formula(*self, formula: u32, .pool: ?*SemanticPool = null, .fuel: u32 = 65536u32) -> PtcOutcome
+    where
+        outcomes
+            realloc_effect(union_view(self, pool'cell, pool'reach), self.proof_view(), alloc)
+                and read(pool),
+    {
+        ptc_theories
+            .prove_formula_in(
+                pool,
+                self.assumptions.as_slice(),
+                self.scope_depth.*,
+                self.formula_assumptions.as_slice(),
+                self.args.as_slice(),
+                self.super_traits.as_slice(),
+                self.patterns.as_slice(),
+                self.pattern_children.as_slice(),
+                self.formulas.as_slice(),
+                self.formula_children.as_slice(),
+                formula,
+                fuel,
+            )
+    }
+
+    pub fn is_satisfiable(
+        *self,
+        formula: u32,
+        .pool: ?*SemanticPool = null,
+        .fuel: u32 = 65536u32,
+    ) -> PtcOutcome
+    where
+        outcomes
+            realloc_effect(union_view(self, pool'cell, pool'reach), self.proof_view(), alloc)
+                and read(pool),
+    {
+        ptc_theories
+            .is_satisfiable_in(
+                pool,
+                self.assumptions.as_slice(),
+                self.scope_depth.*,
+                self.formula_assumptions.as_slice(),
+                self.args.as_slice(),
+                self.super_traits.as_slice(),
+                self.patterns.as_slice(),
+                self.pattern_children.as_slice(),
+                self.formulas.as_slice(),
+                self.formula_children.as_slice(),
+                formula,
+                fuel,
+            )
     }
 }
 

@@ -94,8 +94,7 @@ where
     quote pa: lift *PA,
 {
     let iface? = overlay.lookup(.pattern(proto)) else { return .rejected(.no_matching_impl); }
-    let empty = Vec<TypeRef>.new();
-    let inputs = args.unwrap_or(empty.as_slice());
+    let inputs = args.unwrap_or(Slice<TypeRef>.empty());
     var stable = false;
 
     if overlay.lookup(.stable(proto)) is marker? do {
@@ -184,12 +183,11 @@ where
     quote pa: lift *PA,
 {
     let iface? = overlay.lookup(.capability(cap)) else { return .no_matching_impl; }
-    let empty = Vec<TypeRef>.new();
     select_trait_impl(
         pt,
         subject,
         iface,
-        args.unwrap_or(empty.as_slice()),
+        args.unwrap_or(Slice<TypeRef>.empty()),
         phase,
         overlay,
         inf,

@@ -1,0 +1,1276 @@
+{-
+    Unified Nelson-Oppen theory combiner (TypeRef-aware EUF + Integer/BitVec +
+    Error/Effect Rows + Subtype/Compatible/HasTrait/HasKind/HasField/NotSized/Matches)
+    and bounded Boolean formula tableau solver for `luna_resolution.ptc`.
+-}
+use congruence.constructor;
+use luna_base.{DeclId, ExtraSlice}
+use luna_pool.{RawTermTag, SemanticPool, TermId, TypeRef, data_is_term}
+use ptc.{
+    Assertion,
+    FormulaAssumption,
+    PtcFormulaNode,
+    PtcMatchPattern,
+    PtcOutcome,
+    PtcProp,
+    PtcUnknownReason,
+    SuperTraitEdge,
+}
+use ptc_integer.{BvLeItem, BvWidthEqItem, IntCmpItem, IntCongItem, IntConstraints, check_integer_and_bitvec}
+use ptc_relations.{
+    CompatItem,
+    FieldItem,
+    KindItem,
+    MatchItem,
+    NotSizedItem,
+    RelationConstraints,
+    SubtypeItem,
+    TraitItem,
+    check_relations_and_classification,
+}
+use ptc_rows.{EffectContainsItem, RowConstraints, RowPairItem, SubsetGraph, check_rows}
+use std.collections.HashMap;
+use std.prelude.*;
+use union_find.RollbackUnionFind;
+
+pub struct SignedLit {
+    pub prop: PtcProp,
+    pub truth: bool,
+}
+
+derive Clone, Copy for SignedLit;
+
+pub enum TheoryOutcome {
+    consistent,
+    conflict,
+    unknown(PtcUnknownReason),
+}
+
+derive Clone, Copy, Eq for TheoryOutcome;
+
+pub struct TheoryGraph {
+    pub nodes: Vec<TypeRef>,
+    pub node_ids: HashMap<TypeRef, usize>,
+    pub uf: RollbackUnionFind,
+    pub diseqs: Vec<Tuple<usize, usize>>,
+    pub fuel: u32,
+    pub reason: PtcUnknownReason,
+}
+
+fn is_forbidden_term(pool: *SemanticPool, id: TermId) -> bool {
+    return true while not pool.contains(id);
+    let tag = pool.tag_of(id);
+    let n = pool.extra_slice(id).len_usize();
+    id == TermId.ty_memory_view
+        or id == TermId.ty_memory_effect
+        or id == TermId.ty_reachability
+        or tag == RawTermTag.val_store_handle
+        or (tag == RawTermTag.refinement and n == 3usize)
+}
+
+impl TheoryGraph {
+    pub fn new(fuel: u32) -> Self {
+        Self {
+            nodes: Vec<TypeRef>.new(),
+            node_ids: HashMap<TypeRef, usize>.new(),
+            uf: RollbackUnionFind.try_new(0usize).unwrap(),
+            diseqs: Vec<Tuple<usize, usize>>.new(),
+            fuel: fuel,
+            reason: .budget_exhausted,
+        }
+    }
+
+    pub fn tick(*self) -> bool {
+        if self.fuel.* == 0u32 {
+            self.reason.* = .budget_exhausted;
+            return false;
+        }
+        self.fuel.* -= 1u32;
+        true
+    }
+
+    fn ensure_uf(*self) -> bool {
+        let count = self.nodes.len();
+        return true while count <= self.uf.len();
+        let next = count.max(self.uf.len().saturating_mul(2usize).max(16usize));
+        var forest = RollbackUnionFind.try_new(next)! {
+            _ => {
+                self.reason.* = .allocation_failed;
+                return false;
+            },
+        }
+        for i in 0usize..self.uf.len() {
+            let r = self.uf.find(i).unwrap();
+            continue while r == i;
+            let _ = forest.try_merge(i, r)! {
+                _ => {
+                    self.reason.* = .allocation_failed;
+                    return false;
+                },
+            }
+        }
+        self.uf.* = forest;
+        true
+    }
+
+    pub fn find(*self, idx: usize) -> usize = self.uf.find(idx).unwrap();
+
+    pub fn same(*self, a: usize, b: usize) -> bool = self.uf.connected(a, b).unwrap();
+
+    fn merge(*self, a: usize, b: usize) -> ?bool {
+        self.uf.try_merge(a, b)! {
+            _ => {
+                self.reason.* = .allocation_failed;
+                return null;
+            },
+        }
+    }
+
+    fn intern_term(*self, pool: *SemanticPool, term: TermId) -> ?usize =
+        self.intern_type_ref(pool, TypeRef.pure_core(term));
+
+    fn intern_type_ref(*self, pool: *SemanticPool, tr: TypeRef) -> ?usize {
+        if self.node_ids.get(tr) is hit? do {
+            return hit;
+        }
+        return null while not self.tick();
+        if is_forbidden_term(pool, tr.core) {
+            self.reason.* = .unsupported_fragment;
+            return null;
+        }
+        let idx = self.nodes.len();
+        self.nodes.push(tr);
+        let _ = self.node_ids.insert(tr, idx);
+        return null while not self.ensure_uf();
+
+        -- Recursively intern subterms so congruence & decomposition see full structure.
+        let tag = pool.tag_of(tr.core);
+        if data_is_term(tag) {
+            let child = TermId.from_raw(pool.data_of(tr.core)).unwrap();
+            let _ = self.intern_type_ref(pool, TypeRef.with_env(child, tr.env))?;
+        }
+        let n = pool.extra_slice(tr.core).len_usize();
+        for j in 0usize..n {
+            return null while not self.tick();
+            continue while not pool.extra_is_term(tr.core, j);
+            let child = TermId.from_raw(pool.extra_word(tr.core, j).unwrap()).unwrap();
+            let _ = self.intern_type_ref(pool, TypeRef.with_env(child, tr.env))?;
+        }
+        idx
+    }
+
+    fn congruent_nodes(*self, pool: *SemanticPool, ai: usize, bi: usize) -> bool {
+        let ta = self.nodes.get(ai).unwrap();
+        let tb = self.nodes.get(bi).unwrap();
+        return false while ta.env != tb.env;
+        let tag_a = pool.tag_of(ta.core);
+        let tag_b = pool.tag_of(tb.core);
+        return false while tag_a != tag_b;
+        let na = pool.extra_slice(ta.core).len_usize();
+        let nb = pool.extra_slice(tb.core).len_usize();
+        return false while na != nb;
+        if na == 0usize {
+            return pool.data_of(ta.core) == pool.data_of(tb.core) while not data_is_term(tag_a);
+            let ca = TermId.from_raw(pool.data_of(ta.core)).unwrap();
+            let cb = TermId.from_raw(pool.data_of(tb.core)).unwrap();
+            let ia? = self.node_ids.get(TypeRef.with_env(ca, ta.env)) else { return false; }
+            let ib? = self.node_ids.get(TypeRef.with_env(cb, tb.env)) else { return false; }
+            return self.same(ia, ib);
+        }
+        for j in 0usize..na {
+            let is_t = pool.extra_is_term(ta.core, j);
+            return false while is_t != pool.extra_is_term(tb.core, j);
+            let wa = pool.extra_word(ta.core, j).unwrap();
+            let wb = pool.extra_word(tb.core, j).unwrap();
+            continue while wa == wb;
+            return false while not is_t;
+            let ia? = self.node_ids.get(TypeRef.with_env(TermId.from_raw(wa).unwrap(), ta.env)) else {
+                return false;
+            }
+            let ib? = self.node_ids.get(TypeRef.with_env(TermId.from_raw(wb).unwrap(), tb.env)) else {
+                return false;
+            }
+            return false while not self.same(ia, ib);
+        }
+        true
+    }
+
+    fn nodes_clash(*self, pool: *SemanticPool, ai: usize, bi: usize, depth: usize) -> bool {
+        return false while depth >= 16usize;
+        let ta = self.nodes.get(ai).unwrap();
+        let tb = self.nodes.get(bi).unwrap();
+        return true while ta.env != tb.env;
+        let tag_a = pool.tag_of(ta.core);
+        let tag_b = pool.tag_of(tb.core);
+        return false while not constructor(tag_a) or not constructor(tag_b);
+        return true while tag_a != tag_b;
+        -- ErrorResult and EffectQualified may have distinct syntactic shapes while being
+        -- row-equivalent (flattened/reordered); row theory handles their conflicts!
+        return false while tag_a == RawTermTag.error_qualified or tag_a == RawTermTag.effect_qualified;
+        let na = pool.extra_slice(ta.core).len_usize();
+        let nb = pool.extra_slice(tb.core).len_usize();
+        return true while na != nb;
+        if na == 0usize {
+            return pool.data_of(ta.core) != pool.data_of(tb.core) while not data_is_term(tag_a);
+            let ca = TermId.from_raw(pool.data_of(ta.core)).unwrap();
+            let cb = TermId.from_raw(pool.data_of(tb.core)).unwrap();
+            let ia? = self.node_ids.get(TypeRef.with_env(ca, ta.env)) else { return false; }
+            let ib? = self.node_ids.get(TypeRef.with_env(cb, tb.env)) else { return false; }
+            return self.are_provably_distinct_depth(pool, ia, ib, depth + 1usize);
+        }
+        for j in 0usize..na {
+            let is_t = pool.extra_is_term(ta.core, j);
+            return true while is_t != pool.extra_is_term(tb.core, j);
+            let wa = pool.extra_word(ta.core, j).unwrap();
+            let wb = pool.extra_word(tb.core, j).unwrap();
+            continue while wa == wb;
+            return true while not is_t;
+            let ia? = self.node_ids.get(TypeRef.with_env(TermId.from_raw(wa).unwrap(), ta.env)) else {
+                return false;
+            }
+            let ib? = self.node_ids.get(TypeRef.with_env(TermId.from_raw(wb).unwrap(), tb.env)) else {
+                return false;
+            }
+            return true while self.are_provably_distinct_depth(pool, ia, ib, depth + 1usize);
+        }
+        false
+    }
+
+    pub fn are_provably_distinct(*self, pool: *SemanticPool, a: usize, b: usize) -> bool =
+        self.are_provably_distinct_depth(pool, a, b, 0usize);
+
+    fn are_provably_distinct_depth(*self, pool: *SemanticPool, a: usize, b: usize, depth: usize) -> bool {
+        let ra = self.find(a);
+        let rb = self.find(b);
+        return false while ra == rb or depth >= 16usize;
+        for i in 0usize..self.diseqs.len() {
+            let (dx, dy) = self.diseqs.get(i).unwrap();
+            let rdx = self.find(dx);
+            let rdy = self.find(dy);
+            return true while (rdx == ra and rdy == rb) or (rdx == rb and rdy == ra);
+        }
+        for i in 0usize..self.nodes.len() {
+            continue while self.find(i) != ra;
+            for j in 0usize..self.nodes.len() {
+                continue while self.find(j) != rb;
+                return true while self.nodes_clash(pool, i, j, depth);
+            }
+        }
+        false
+    }
+
+    fn decompose_pair(*self, pool: *SemanticPool, ai: usize, bi: usize, changed: *bool) -> TheoryOutcome {
+        let ta = self.nodes.get(ai).unwrap();
+        let tb = self.nodes.get(bi).unwrap();
+        return .conflict while ta.env != tb.env;
+        let tag_a = pool.tag_of(ta.core);
+        let tag_b = pool.tag_of(tb.core);
+        return .consistent while not constructor(tag_a) or not constructor(tag_b);
+        return .conflict while tag_a != tag_b;
+        return .consistent while tag_a == RawTermTag.error_qualified or tag_a == RawTermTag.effect_qualified;
+        let na = pool.extra_slice(ta.core).len_usize();
+        let nb = pool.extra_slice(tb.core).len_usize();
+        return .conflict while na != nb;
+        if na == 0usize {
+            return if pool.data_of(ta.core) == pool.data_of(tb.core) { .consistent } else { .conflict }
+                while not data_is_term(tag_a);
+            let ca = TermId.from_raw(pool.data_of(ta.core)).unwrap();
+            let cb = TermId.from_raw(pool.data_of(tb.core)).unwrap();
+            let ia = self.node_ids.get(TypeRef.with_env(ca, ta.env)).unwrap();
+            let ib = self.node_ids.get(TypeRef.with_env(cb, tb.env)).unwrap();
+            let linked? = self.merge(ia, ib) else { return .unknown(self.reason.*); }
+            changed.* = changed.* or linked;
+            return .consistent;
+        }
+        for j in 0usize..na {
+            return .unknown(.budget_exhausted) while not self.tick();
+            let is_t = pool.extra_is_term(ta.core, j);
+            return .conflict while is_t != pool.extra_is_term(tb.core, j);
+            let wa = pool.extra_word(ta.core, j).unwrap();
+            let wb = pool.extra_word(tb.core, j).unwrap();
+            continue while wa == wb;
+            return .conflict while not is_t;
+            let ia = self.node_ids.get(TypeRef.with_env(TermId.from_raw(wa).unwrap(), ta.env)).unwrap();
+            let ib = self.node_ids.get(TypeRef.with_env(TermId.from_raw(wb).unwrap(), tb.env)).unwrap();
+            let linked? = self.merge(ia, ib) else { return .unknown(self.reason.*); }
+            changed.* = changed.* or linked;
+        }
+        .consistent
+    }
+
+    fn saturate(*self, pool: *SemanticPool) -> TheoryOutcome {
+        var changed = true;
+        while changed {
+            changed = false;
+            let n = self.nodes.len();
+            for i in 0usize..n {
+                for j in 0usize..i {
+                    return .unknown(.budget_exhausted) while not self.tick();
+                    if self.same(i, j) {
+                        let d = self.decompose_pair(pool, i, j, changed.ref);
+                        return d while d != .consistent;
+                    } else if self.congruent_nodes(pool, i, j) {
+                        let linked? = self.merge(i, j) else { return .unknown(self.reason.*); }
+                        changed = changed or linked;
+                    }
+                }
+            }
+        }
+        for i in 0usize..self.diseqs.len() {
+            let (a, b) = self.diseqs.get(i).unwrap();
+            return .conflict while self.same(a, b);
+        }
+        .consistent
+    }
+}
+
+fn same_pred_args(
+    g: *TheoryGraph,
+    pred_args: Slice<usize>,
+    a_start: usize,
+    a_len: usize,
+    b_start: usize,
+    b_len: usize,
+) -> bool {
+    return false while a_len != b_len;
+    for i in 0usize..a_len {
+        return false while not g.same(pred_args[a_start + i].*, pred_args[b_start + i].*);
+    }
+    true
+}
+
+struct PredEntry {
+    decl: DeclId,
+    args_start: usize,
+    args_len: usize,
+    truth: bool,
+}
+
+derive Clone, Copy for PredEntry;
+
+fn check_signed_literals(
+    pool: *SemanticPool,
+    lits: Slice<SignedLit>,
+    args: Slice<TypeRef>,
+    super_traits: Slice<SuperTraitEdge>,
+    patterns: Slice<PtcMatchPattern>,
+    pat_children: Slice<u32>,
+    fuel: *u32,
+) -> TheoryOutcome {
+    var g = TheoryGraph.new(fuel.*);
+    var int_c = IntConstraints.new();
+    var row_c = RowConstraints.new();
+    var rel_c = RelationConstraints.new();
+    var preds = Vec<PredEntry>.new();
+    var pred_args = Vec<usize>.new();
+    var saw_unknown = false;
+
+    for i in 0usize..lits.len() {
+        if not g.tick() {
+            fuel.* = g.fuel;
+            return .unknown(.budget_exhausted);
+        }
+        let lit = lits[i].*;
+        let truth = lit.truth;
+        lit.prop match {
+            .unsupported_fragment => {
+                fuel.* = g.fuel;
+                return .unknown(.unsupported_fragment);
+            },
+            .ty_eq(a, b) or .val_eq(a, b) => {
+                let ia? = g.ref.intern_term(pool, a) else {
+                    fuel.* = g.fuel;
+                    return .unknown(g.reason);
+                }
+                let ib? = g.ref.intern_term(pool, b) else {
+                    fuel.* = g.fuel;
+                    return .unknown(g.reason);
+                }
+                if truth {
+                    let _? = g.ref.merge(ia, ib) else {
+                        fuel.* = g.fuel;
+                        return .unknown(g.reason);
+                    }
+                } else {
+                    g.diseqs.push((ia, ib));
+                }
+            },
+            .ty_neq(a, b) => {
+                let ia? = g.ref.intern_term(pool, a) else {
+                    fuel.* = g.fuel;
+                    return .unknown(g.reason);
+                }
+                let ib? = g.ref.intern_term(pool, b) else {
+                    fuel.* = g.fuel;
+                    return .unknown(g.reason);
+                }
+                if truth {
+                    g.diseqs.push((ia, ib));
+                } else {
+                    let _? = g.ref.merge(ia, ib) else {
+                        fuel.* = g.fuel;
+                        return .unknown(g.reason);
+                    }
+                }
+            },
+            .type_ref_eq(a, b) => {
+                let ia? = g.ref.intern_type_ref(pool, a) else {
+                    fuel.* = g.fuel;
+                    return .unknown(g.reason);
+                }
+                let ib? = g.ref.intern_type_ref(pool, b) else {
+                    fuel.* = g.fuel;
+                    return .unknown(g.reason);
+                }
+                if truth {
+                    let _? = g.ref.merge(ia, ib) else {
+                        fuel.* = g.fuel;
+                        return .unknown(g.reason);
+                    }
+                } else {
+                    g.diseqs.push((ia, ib));
+                }
+            },
+            .type_ref_neq(a, b) => {
+                let ia? = g.ref.intern_type_ref(pool, a) else {
+                    fuel.* = g.fuel;
+                    return .unknown(g.reason);
+                }
+                let ib? = g.ref.intern_type_ref(pool, b) else {
+                    fuel.* = g.fuel;
+                    return .unknown(g.reason);
+                }
+                if truth {
+                    g.diseqs.push((ia, ib));
+                } else {
+                    let _? = g.ref.merge(ia, ib) else {
+                        fuel.* = g.fuel;
+                        return .unknown(g.reason);
+                    }
+                }
+            },
+            .subtype(sub, sup) => {
+                let isub? = g.ref.intern_type_ref(pool, sub) else {
+                    fuel.* = g.fuel;
+                    return .unknown(g.reason);
+                }
+                let isup? = g.ref.intern_type_ref(pool, sup) else {
+                    fuel.* = g.fuel;
+                    return .unknown(g.reason);
+                }
+                rel_c.subtypes.push(SubtypeItem { sub: isub, sup: isup, truth: truth });
+            },
+            .compatible { domain, left, right } => {
+                let il? = g.ref.intern_type_ref(pool, left) else {
+                    fuel.* = g.fuel;
+                    return .unknown(g.reason);
+                }
+                let ir? = g.ref.intern_type_ref(pool, right) else {
+                    fuel.* = g.fuel;
+                    return .unknown(g.reason);
+                }
+                rel_c.compatibles.push(CompatItem { domain: domain, left: il, right: ir, truth: truth });
+            },
+            .trait_sat { subject, trait_decl, args: r, phase } => {
+                if r.end_usize() > args.len() {
+                    fuel.* = g.fuel;
+                    return .unknown(.unsupported_fragment);
+                }
+                let isubj? = g.ref.intern_type_ref(pool, subject) else {
+                    fuel.* = g.fuel;
+                    return .unknown(g.reason);
+                }
+                let start = rel_c.trait_arg_nodes.len();
+                for k in r.start_usize()..r.end_usize() {
+                    let ia? = g.ref.intern_type_ref(pool, args[k].*) else {
+                        fuel.* = g.fuel;
+                        return .unknown(g.reason);
+                    }
+                    rel_c.trait_arg_nodes.push(ia);
+                }
+                rel_c
+                    .traits
+                    .push(
+                        TraitItem {
+                            subject: isubj,
+                            trait_decl: trait_decl,
+                            args_start: start,
+                            args_len: r.len_usize(),
+                            phase: phase,
+                            truth: truth,
+                        },
+                    );
+            },
+            .trait_not_sat { subject, trait_decl, args: r, phase } => {
+                if r.end_usize() > args.len() {
+                    fuel.* = g.fuel;
+                    return .unknown(.unsupported_fragment);
+                }
+                let isubj? = g.ref.intern_type_ref(pool, subject) else {
+                    fuel.* = g.fuel;
+                    return .unknown(g.reason);
+                }
+                let start = rel_c.trait_arg_nodes.len();
+                for k in r.start_usize()..r.end_usize() {
+                    let ia? = g.ref.intern_type_ref(pool, args[k].*) else {
+                        fuel.* = g.fuel;
+                        return .unknown(g.reason);
+                    }
+                    rel_c.trait_arg_nodes.push(ia);
+                }
+                rel_c
+                    .traits
+                    .push(
+                        TraitItem {
+                            subject: isubj,
+                            trait_decl: trait_decl,
+                            args_start: start,
+                            args_len: r.len_usize(),
+                            phase: phase,
+                            truth: not truth,
+                        },
+                    );
+            },
+            .predicate_app(decl, r) => {
+                if r.end_usize() > args.len() {
+                    fuel.* = g.fuel;
+                    return .unknown(.unsupported_fragment);
+                }
+                let start = pred_args.len();
+                for k in r.start_usize()..r.end_usize() {
+                    let ia? = g.ref.intern_type_ref(pool, args[k].*) else {
+                        fuel.* = g.fuel;
+                        return .unknown(g.reason);
+                    }
+                    pred_args.push(ia);
+                }
+                preds.push(PredEntry { decl: decl, args_start: start, args_len: r.len_usize(), truth: truth });
+            },
+            .has_kind(term, kind) => {
+                let it? = g.ref.intern_term(pool, term) else {
+                    fuel.* = g.fuel;
+                    return .unknown(g.reason);
+                }
+                rel_c.kinds.push(KindItem { node: it, kind: kind, truth: truth });
+            },
+            .has_field { subject, field, field_ty } => {
+                let isubj? = g.ref.intern_term(pool, subject) else {
+                    fuel.* = g.fuel;
+                    return .unknown(g.reason);
+                }
+                let ifty: ?usize = if field_ty is ft? do {
+                    let idx? = g.ref.intern_term(pool, ft) else {
+                        fuel.* = g.fuel;
+                        return .unknown(g.reason);
+                    }
+                    idx
+                } else {
+                    null
+                }
+                rel_c.fields.push(FieldItem { subject: isubj, field: field, field_ty: ifty, truth: truth });
+            },
+            .int_cmp { op, left, right } => {
+                let il? = g.ref.intern_term(pool, left) else {
+                    fuel.* = g.fuel;
+                    return .unknown(g.reason);
+                }
+                let ir? = g.ref.intern_term(pool, right) else {
+                    fuel.* = g.fuel;
+                    return .unknown(g.reason);
+                }
+                let eff_op = if truth { op } else { op.negate() }
+                int_c.cmps.push(IntCmpItem { op: eff_op, left: il, right: ir });
+            },
+            .int_congruent { term, remainder, modulus } => {
+                let it? = g.ref.intern_term(pool, term) else {
+                    fuel.* = g.fuel;
+                    return .unknown(g.reason);
+                }
+                int_c
+                    .congruences
+                    .push(IntCongItem { node: it, remainder: remainder, modulus: modulus, truth: truth });
+            },
+            .bitvec_width_eq(left, right) => {
+                let il? = g.ref.intern_term(pool, left) else {
+                    fuel.* = g.fuel;
+                    return .unknown(g.reason);
+                }
+                let ir? = g.ref.intern_term(pool, right) else {
+                    fuel.* = g.fuel;
+                    return .unknown(g.reason);
+                }
+                int_c.bv_width_eqs.push(BvWidthEqItem { left: il, right: ir, truth: truth });
+            },
+            .bv_unsigned_le { left, right, width } => {
+                let il? = g.ref.intern_term(pool, left) else {
+                    fuel.* = g.fuel;
+                    return .unknown(g.reason);
+                }
+                let ir? = g.ref.intern_term(pool, right) else {
+                    fuel.* = g.fuel;
+                    return .unknown(g.reason);
+                }
+                int_c.bv_les.push(BvLeItem { width: width, signed: false, left: il, right: ir, truth: truth });
+            },
+            .bv_signed_le { left, right, width } => {
+                let il? = g.ref.intern_term(pool, left) else {
+                    fuel.* = g.fuel;
+                    return .unknown(g.reason);
+                }
+                let ir? = g.ref.intern_term(pool, right) else {
+                    fuel.* = g.fuel;
+                    return .unknown(g.reason);
+                }
+                int_c.bv_les.push(BvLeItem { width: width, signed: true, left: il, right: ir, truth: truth });
+            },
+            .error_row_subset(left, right) => {
+                let il? = g.ref.intern_term(pool, left) else {
+                    fuel.* = g.fuel;
+                    return .unknown(g.reason);
+                }
+                let ir? = g.ref.intern_term(pool, right) else {
+                    fuel.* = g.fuel;
+                    return .unknown(g.reason);
+                }
+                row_c.error_subsets.push(RowPairItem { left: il, right: ir, truth: truth });
+            },
+            .error_row_disjoint(left, right) => {
+                let il? = g.ref.intern_term(pool, left) else {
+                    fuel.* = g.fuel;
+                    return .unknown(g.reason);
+                }
+                let ir? = g.ref.intern_term(pool, right) else {
+                    fuel.* = g.fuel;
+                    return .unknown(g.reason);
+                }
+                row_c.error_disjoints.push(RowPairItem { left: il, right: ir, truth: truth });
+            },
+            .error_row_contains { row, label } => {
+                let ir? = g.ref.intern_term(pool, row) else {
+                    fuel.* = g.fuel;
+                    return .unknown(g.reason);
+                }
+                let il? = g.ref.intern_term(pool, label) else {
+                    fuel.* = g.fuel;
+                    return .unknown(g.reason);
+                }
+                row_c.error_contains.push(RowPairItem { left: ir, right: il, truth: truth });
+            },
+            .effect_row_subset(left, right) => {
+                let il? = g.ref.intern_term(pool, left) else {
+                    fuel.* = g.fuel;
+                    return .unknown(g.reason);
+                }
+                let ir? = g.ref.intern_term(pool, right) else {
+                    fuel.* = g.fuel;
+                    return .unknown(g.reason);
+                }
+                row_c.effect_subsets.push(RowPairItem { left: il, right: ir, truth: truth });
+            },
+            .effect_row_disjoint(left, right) => {
+                let il? = g.ref.intern_term(pool, left) else {
+                    fuel.* = g.fuel;
+                    return .unknown(g.reason);
+                }
+                let ir? = g.ref.intern_term(pool, right) else {
+                    fuel.* = g.fuel;
+                    return .unknown(g.reason);
+                }
+                row_c.effect_disjoints.push(RowPairItem { left: il, right: ir, truth: truth });
+            },
+            .effect_row_contains { row, op, args: r } => {
+                if r.end_usize() > args.len() {
+                    fuel.* = g.fuel;
+                    return .unknown(.unsupported_fragment);
+                }
+                let ir? = g.ref.intern_term(pool, row) else {
+                    fuel.* = g.fuel;
+                    return .unknown(g.reason);
+                }
+                let start = row_c.effect_arg_nodes.len();
+                for k in r.start_usize()..r.end_usize() {
+                    let ia? = g.ref.intern_type_ref(pool, args[k].*) else {
+                        fuel.* = g.fuel;
+                        return .unknown(g.reason);
+                    }
+                    row_c.effect_arg_nodes.push(ia);
+                }
+                row_c
+                    .effect_contains
+                    .push(
+                        EffectContainsItem {
+                            row: ir,
+                            op: op,
+                            args_start: start,
+                            args_len: r.len_usize(),
+                            truth: truth,
+                        },
+                    );
+            },
+            .not_sized(term) => {
+                let it? = g.ref.intern_term(pool, term) else {
+                    fuel.* = g.fuel;
+                    return .unknown(g.reason);
+                }
+                rel_c.not_sized.push(NotSizedItem { node: it, truth: truth });
+            },
+            .matches_pat { domain, subject, pattern } => {
+                let isubj? = g.ref.intern_term(pool, subject) else {
+                    fuel.* = g.fuel;
+                    return .unknown(g.reason);
+                }
+                rel_c
+                    .match_items
+                    .push(MatchItem { domain: domain, subject: isubj, pattern: pattern, truth: truth });
+            },
+        }
+    }
+
+    -- Nelson-Oppen fixed-point combination loop.
+    var implied = Vec<Tuple<usize, usize>>.new();
+    var err_sub = SubsetGraph.empty();
+
+    for _ in 0usize..32usize {
+        let sat = g.ref.saturate(pool);
+        if sat != .consistent {
+            fuel.* = g.fuel;
+            return sat;
+        }
+
+        -- Check predicate_app contradictions modulo EUF.
+        for pi in 0usize..preds.len() {
+            let a = preds.get(pi).unwrap();
+            continue while not a.truth;
+            for pj in 0usize..preds.len() {
+                let b = preds.get(pj).unwrap();
+                continue while b.truth or a.decl != b.decl;
+                if same_pred_args(g.ref, pred_args.as_slice(), a.args_start, a.args_len, b.args_start, b.args_len) {
+                    fuel.* = g.fuel;
+                    return .conflict;
+                }
+            }
+        }
+
+        implied.clear();
+
+        check_integer_and_bitvec(pool, g.ref, int_c.ref, implied.ref) match {
+            .consistent => {},
+            .conflict => {
+                fuel.* = g.fuel;
+                return .conflict;
+            },
+            .unknown => saw_unknown = true,
+            .budget_exhausted => {
+                fuel.* = g.fuel;
+                return .unknown(.budget_exhausted);
+            },
+        }
+
+        check_rows(pool, g.ref, row_c.ref, implied.ref, err_sub.ref) match {
+            .consistent => {},
+            .conflict => {
+                fuel.* = g.fuel;
+                return .conflict;
+            },
+            .budget_exhausted => {
+                fuel.* = g.fuel;
+                return .unknown(.budget_exhausted);
+            },
+        }
+
+        check_relations_and_classification(
+            pool,
+            g.ref,
+            err_sub.ref,
+            rel_c.ref,
+            super_traits,
+            patterns,
+            pat_children,
+            implied.ref,
+        ) match {
+            .consistent => {},
+            .conflict => {
+                fuel.* = g.fuel;
+                return .conflict;
+            },
+            .unknown => saw_unknown = true,
+            .budget_exhausted => {
+                fuel.* = g.fuel;
+                return .unknown(.budget_exhausted);
+            },
+        }
+
+        var merged_any = false;
+        for ui in 0usize..implied.len() {
+            let (a, b) = implied.get(ui).unwrap();
+            let linked? = g.ref.merge(a, b) else {
+                fuel.* = g.fuel;
+                return .unknown(g.reason);
+            }
+            merged_any = merged_any or linked;
+        }
+        break while not merged_any;
+    }
+
+    fuel.* = g.fuel;
+    if saw_unknown { .unknown(.unprovable) } else { .consistent }
+}
+
+-- ── Boolean Formula Tableau / DPLL Satisfiability ────────────────────────────
+
+struct SignedFormula {
+    id: u32,
+    truth: bool,
+}
+
+derive Clone, Copy for SignedFormula;
+
+struct SatResult {
+    status: TheoryOutcome,
+    fuel: u32,
+}
+
+derive Clone, Copy for SatResult;
+
+fn check_formula_sat_rec(
+    pool: *SemanticPool,
+    pending_in: Slice<SignedFormula>,
+    lits: *Vec<SignedLit>,
+    args: Slice<TypeRef>,
+    super_traits: Slice<SuperTraitEdge>,
+    patterns: Slice<PtcMatchPattern>,
+    pat_children: Slice<u32>,
+    formulas: Slice<PtcFormulaNode>,
+    formula_children: Slice<u32>,
+    fuel_in: u32,
+    depth: usize,
+) -> SatResult {
+    var fuel = fuel_in;
+    return SatResult { status: .unknown(.budget_exhausted), fuel: 0u32 } while depth >= 16usize or fuel == 0u32;
+    let saved_lits = lits.len();
+    var work = Vec<SignedFormula>.new();
+    for i in 0usize..pending_in.len() {
+        work.push(pending_in[i].*);
+    }
+    var branches = Vec<SignedFormula>.new();
+
+    -- 1. Decompose all conjunctive formulas directly onto `lits` (no branching).
+    var wi = 0usize;
+    while wi < work.len() {
+        if fuel == 0u32 {
+            lits.truncate(saved_lits);
+            return SatResult { status: .unknown(.budget_exhausted), fuel: 0u32 };
+        }
+        fuel -= 1u32;
+        let sf = work.get(wi).unwrap();
+        wi += 1usize;
+        if sf.id.as(usize) >= formulas.len() {
+            lits.truncate(saved_lits);
+            return SatResult { status: .unknown(.unsupported_fragment), fuel: fuel };
+        }
+        let node = formulas[sf.id.as(usize)].*;
+        node match {
+            .const_true => {
+                if not sf.truth {
+                    lits.truncate(saved_lits);
+                    return SatResult { status: .conflict, fuel: fuel };
+                }
+            },
+            .const_false => {
+                if sf.truth {
+                    lits.truncate(saved_lits);
+                    return SatResult { status: .conflict, fuel: fuel };
+                }
+            },
+            .atom(p) => lits.push(SignedLit { prop: p, truth: sf.truth }),
+            .not_f(inner) => work.push(SignedFormula { id: inner, truth: not sf.truth }),
+            .and_f(r) => {
+                if sf.truth {
+                    for k in r.start_usize()..r.end_usize() {
+                        work.push(SignedFormula { id: formula_children[k].*, truth: true });
+                    }
+                } else {
+                    branches.push(sf);
+                }
+            },
+            .or_f(r) => {
+                if not sf.truth {
+                    for k in r.start_usize()..r.end_usize() {
+                        work.push(SignedFormula { id: formula_children[k].*, truth: false });
+                    }
+                } else {
+                    branches.push(sf);
+                }
+            },
+            .implies_f(a, b) => {
+                if not sf.truth {
+                    -- ¬(A -> B)  <=>  A ∧ ¬B
+                    work.push(SignedFormula { id: a, truth: true });
+                    work.push(SignedFormula { id: b, truth: false });
+                } else {
+                    branches.push(sf);
+                }
+            },
+        }
+    }
+
+    -- 2. Check theory consistency of the current literal conjunction immediately.
+    let base_status = check_signed_literals(
+        pool,
+        lits.as_slice(),
+        args,
+        super_traits,
+        patterns,
+        pat_children,
+        fuel.ref,
+    );
+    if base_status != .consistent {
+        lits.truncate(saved_lits);
+        return SatResult { status: base_status, fuel: fuel };
+    }
+
+    -- 3. If no disjunctive branches remain, the conjunction is satisfiable!
+    if branches.is_empty() {
+        lits.truncate(saved_lits);
+        return SatResult { status: .consistent, fuel: fuel };
+    }
+
+    -- 4. Split on the first disjunctive formula.
+    let split = branches.get(0usize).unwrap();
+    var tail = Vec<SignedFormula>.with_capacity(branches.len());
+    for i in 1usize..branches.len() {
+        tail.push(branches.get(i).unwrap());
+    }
+    var alts = Vec<SignedFormula>.new();
+    let split_node = formulas[split.id.as(usize)].*;
+    split_node match {
+        .or_f(r) => {
+            for k in r.start_usize()..r.end_usize() {
+                alts.push(SignedFormula { id: formula_children[k].*, truth: true });
+            }
+        },
+        .and_f(r) => {
+            -- Negated conjunction: ¬(A ∧ B) <=> ¬A ∨ ¬B
+            for k in r.start_usize()..r.end_usize() {
+                alts.push(SignedFormula { id: formula_children[k].*, truth: false });
+            }
+        },
+        .implies_f(a, b) => {
+            -- A -> B  <=>  ¬A ∨ B
+            alts.push(SignedFormula { id: a, truth: false });
+            alts.push(SignedFormula { id: b, truth: true });
+        },
+        _ => {},
+    }
+
+    if alts.is_empty() {
+        lits.truncate(saved_lits);
+        return SatResult { status: .conflict, fuel: fuel };
+    }
+
+    var unknown_reason: ?PtcUnknownReason = null;
+    for ai in 0usize..alts.len() {
+        var next_pending = Vec<SignedFormula>.with_capacity(tail.len() + 1usize);
+        next_pending.push(alts.get(ai).unwrap());
+        for ti in 0usize..tail.len() {
+            next_pending.push(tail.get(ti).unwrap());
+        }
+        let branch_res = check_formula_sat_rec(
+            pool,
+            next_pending.as_slice(),
+            lits,
+            args,
+            super_traits,
+            patterns,
+            pat_children,
+            formulas,
+            formula_children,
+            fuel,
+            depth + 1usize,
+        );
+        fuel = branch_res.fuel;
+        branch_res.status match {
+            .consistent => {
+                lits.truncate(saved_lits);
+                return SatResult { status: .consistent, fuel: fuel };
+            },
+            .conflict => {},
+            .unknown(r) => {
+                if unknown_reason.is_none() {
+                    unknown_reason = r;
+                }
+            },
+        }
+    }
+
+    lits.truncate(saved_lits);
+    if unknown_reason is r? do {
+        return SatResult { status: .unknown(r), fuel: fuel };
+    }
+    SatResult { status: .conflict, fuel: fuel }
+}
+
+fn prove_theory_prop(
+    pool: ?*SemanticPool,
+    facts: Slice<Assertion>,
+    depth: u32,
+    formula_assumptions: Slice<FormulaAssumption>,
+    args: Slice<TypeRef>,
+    super_traits: Slice<SuperTraitEdge>,
+    patterns: Slice<PtcMatchPattern>,
+    pat_children: Slice<u32>,
+    formulas: Slice<PtcFormulaNode>,
+    formula_children: Slice<u32>,
+    prop: PtcProp,
+    fuel_in: u32,
+) -> PtcOutcome {
+    return .unknown(.unsupported_fragment) while prop matches .unsupported_fragment;
+    let p? = pool else { return .unknown(.unsupported_fragment); }
+    var fuel = fuel_in;
+    return .unknown(.budget_exhausted) while fuel == 0u32;
+
+    var base_lits = Vec<SignedLit>.new();
+    for i in 0usize..facts.len() {
+        let a = facts[i].*;
+        continue while a.depth > depth or a.wait.is_some() or a.prop matches .unsupported_fragment;
+        base_lits.push(SignedLit { prop: a.prop, truth: not a.negated });
+    }
+    var base_formulas = Vec<SignedFormula>.new();
+    for i in 0usize..formula_assumptions.len() {
+        let fa = formula_assumptions[i].*;
+        continue while fa.depth > depth;
+        base_formulas.push(SignedFormula { id: fa.formula, truth: true });
+    }
+
+    -- 1. Check if active context alone is inconsistent.
+    let ctx_res = check_formula_sat_rec(
+        p,
+        base_formulas.as_slice(),
+        base_lits.ref,
+        args,
+        super_traits,
+        patterns,
+        pat_children,
+        formulas,
+        formula_children,
+        fuel,
+        0usize,
+    );
+    fuel = ctx_res.fuel;
+    ctx_res.status match {
+        .conflict => return .refuted(0u32),
+        .unknown(.budget_exhausted) => return .unknown(.budget_exhausted),
+        .unknown(.unsupported_fragment) => return .unknown(.unsupported_fragment),
+        _ => {},
+    }
+
+    -- 2. Refutation test for validity: `context ∧ ¬prop` UNSAT => `proved`!
+    base_lits.push(SignedLit { prop: prop, truth: false });
+    let neg_res = check_formula_sat_rec(
+        p,
+        base_formulas.as_slice(),
+        base_lits.ref,
+        args,
+        super_traits,
+        patterns,
+        pat_children,
+        formulas,
+        formula_children,
+        fuel,
+        0usize,
+    );
+    fuel = neg_res.fuel;
+    let _ = base_lits.pop();
+    neg_res.status match {
+        .conflict => return .proved(0u32),
+        .unknown(.budget_exhausted) => return .unknown(.budget_exhausted),
+        .unknown(.unsupported_fragment) => return .unknown(.unsupported_fragment),
+        _ => {},
+    }
+
+    -- 3. Refutation test for refutability: `context ∧ prop` UNSAT => `refuted`!
+    base_lits.push(SignedLit { prop: prop, truth: true });
+    let pos_res = check_formula_sat_rec(
+        p,
+        base_formulas.as_slice(),
+        base_lits.ref,
+        args,
+        super_traits,
+        patterns,
+        pat_children,
+        formulas,
+        formula_children,
+        fuel,
+        0usize,
+    );
+    let _ = base_lits.pop();
+    pos_res.status match {
+        .conflict => return .refuted(0u32),
+        .unknown(.budget_exhausted) => return .unknown(.budget_exhausted),
+        .unknown(.unsupported_fragment) => return .unknown(.unsupported_fragment),
+        _ => {},
+    }
+
+    -- 4. Check waiting (blocked) assertions matching `prop`.
+    for i in 0usize..facts.len() {
+        let a = facts[i].*;
+        continue while a.depth > depth;
+        if a.wait is key? do {
+            if a.prop == prop {
+                return .blocked { wait_key: key, observed_gen: a.generation }
+            }
+        }
+    }
+
+    PtcOutcome.unknown(.unprovable)
+}
+
+fn prove_formula_in(
+    pool: ?*SemanticPool,
+    facts: Slice<Assertion>,
+    depth: u32,
+    formula_assumptions: Slice<FormulaAssumption>,
+    args: Slice<TypeRef>,
+    super_traits: Slice<SuperTraitEdge>,
+    patterns: Slice<PtcMatchPattern>,
+    pat_children: Slice<u32>,
+    formulas: Slice<PtcFormulaNode>,
+    formula_children: Slice<u32>,
+    formula_id: u32,
+    fuel_in: u32,
+) -> PtcOutcome {
+    let p? = pool else { return .unknown(.unsupported_fragment); }
+    var fuel = fuel_in;
+    return .unknown(.budget_exhausted) while fuel == 0u32;
+
+    var base_lits = Vec<SignedLit>.new();
+    for i in 0usize..facts.len() {
+        let a = facts[i].*;
+        continue while a.depth > depth or a.wait.is_some() or a.prop matches .unsupported_fragment;
+        base_lits.push(SignedLit { prop: a.prop, truth: not a.negated });
+    }
+    var base_formulas = Vec<SignedFormula>.new();
+    for i in 0usize..formula_assumptions.len() {
+        let fa = formula_assumptions[i].*;
+        continue while fa.depth > depth;
+        base_formulas.push(SignedFormula { id: fa.formula, truth: true });
+    }
+
+    let ctx_res = check_formula_sat_rec(
+        p,
+        base_formulas.as_slice(),
+        base_lits.ref,
+        args,
+        super_traits,
+        patterns,
+        pat_children,
+        formulas,
+        formula_children,
+        fuel,
+        0usize,
+    );
+    fuel = ctx_res.fuel;
+    ctx_res.status match {
+        .conflict => return .refuted(0u32),
+        .unknown(.budget_exhausted) => return .unknown(.budget_exhausted),
+        .unknown(.unsupported_fragment) => return .unknown(.unsupported_fragment),
+        _ => {},
+    }
+
+    base_formulas.push(SignedFormula { id: formula_id, truth: false });
+    let neg_res = check_formula_sat_rec(
+        p,
+        base_formulas.as_slice(),
+        base_lits.ref,
+        args,
+        super_traits,
+        patterns,
+        pat_children,
+        formulas,
+        formula_children,
+        fuel,
+        0usize,
+    );
+    fuel = neg_res.fuel;
+    let _ = base_formulas.pop();
+    neg_res.status match {
+        .conflict => return .proved(0u32),
+        .unknown(.budget_exhausted) => return .unknown(.budget_exhausted),
+        .unknown(.unsupported_fragment) => return .unknown(.unsupported_fragment),
+        _ => {},
+    }
+
+    base_formulas.push(SignedFormula { id: formula_id, truth: true });
+    let pos_res = check_formula_sat_rec(
+        p,
+        base_formulas.as_slice(),
+        base_lits.ref,
+        args,
+        super_traits,
+        patterns,
+        pat_children,
+        formulas,
+        formula_children,
+        fuel,
+        0usize,
+    );
+    let _ = base_formulas.pop();
+    pos_res.status match {
+        .conflict => return .refuted(0u32),
+        .unknown(.budget_exhausted) => return .unknown(.budget_exhausted),
+        .unknown(.unsupported_fragment) => return .unknown(.unsupported_fragment),
+        _ => {},
+    }
+
+    PtcOutcome.unknown(.unprovable)
+}
+
+fn is_satisfiable_in(
+    pool: ?*SemanticPool,
+    facts: Slice<Assertion>,
+    depth: u32,
+    formula_assumptions: Slice<FormulaAssumption>,
+    args: Slice<TypeRef>,
+    super_traits: Slice<SuperTraitEdge>,
+    patterns: Slice<PtcMatchPattern>,
+    pat_children: Slice<u32>,
+    formulas: Slice<PtcFormulaNode>,
+    formula_children: Slice<u32>,
+    formula_id: u32,
+    fuel_in: u32,
+) -> PtcOutcome {
+    let p? = pool else { return .unknown(.unsupported_fragment); }
+    return .unknown(.budget_exhausted) while fuel_in == 0u32;
+
+    var base_lits = Vec<SignedLit>.new();
+    for i in 0usize..facts.len() {
+        let a = facts[i].*;
+        continue while a.depth > depth or a.wait.is_some() or a.prop matches .unsupported_fragment;
+        base_lits.push(SignedLit { prop: a.prop, truth: not a.negated });
+    }
+    var base_formulas = Vec<SignedFormula>.new();
+    for i in 0usize..formula_assumptions.len() {
+        let fa = formula_assumptions[i].*;
+        continue while fa.depth > depth;
+        base_formulas.push(SignedFormula { id: fa.formula, truth: true });
+    }
+    base_formulas.push(SignedFormula { id: formula_id, truth: true });
+    let res = check_formula_sat_rec(
+        p,
+        base_formulas.as_slice(),
+        base_lits.ref,
+        args,
+        super_traits,
+        patterns,
+        pat_children,
+        formulas,
+        formula_children,
+        fuel_in,
+        0usize,
+    );
+    res.status match {
+        .consistent => .proved(0u32),
+        .conflict => .refuted(0u32),
+        .unknown(r) => .unknown(r),
+    }
+}

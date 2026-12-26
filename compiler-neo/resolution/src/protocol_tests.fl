@@ -231,9 +231,10 @@ test protocols_follow_the_same_overlay {
             PatternProtoKind.concat_view,
             PatternProtoKind.map_view,
             PatternProtoKind.struct_view,
+            PatternProtoKind.tuple_view,
             PatternProtoKind.variant_view,
         ];
-    for i in 0usize..7usize {
+    for i in 0usize..patterns.as_slice().len() {
         let kind = patterns[i].*;
         bind(overlay.ref, .pattern(kind), id(i.as(u32)), subject);
         let marker = overlay.checkpoint();

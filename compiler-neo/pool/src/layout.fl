@@ -317,7 +317,13 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
     ) -> ![AllocErr, LayoutErr] TypeLayout {
         var size = 0u64;
         var align = 1u32;
+        let use_inline = fields.len() <= 16usize;
+        var inline_offsets = Array<u64, 16usize>.from_repeat(0u64);
+        var inline_len = 0usize;
         var offsets = Vec<u64, .A = A, .allocator = alloc>.new();
+        if not use_inline and kind != .enumeration {
+            offsets.try_reserve(fields.len())!;
+        }
         let can_propagate =
             not is_volatile
                 and owner.is_some()
@@ -340,7 +346,12 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
 
             if kind == .enumeration or kind == .shared_storage {
                 if kind == .shared_storage {
-                    offsets.try_push(0u64)!;
+                    if use_inline {
+                        inline_offsets[inline_len].* = 0u64;
+                        inline_len += 1usize;
+                    } else {
+                        offsets.try_push(0u64)!;
+                    }
                 }
 
                 size = size.max(field.size);
@@ -348,7 +359,12 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
             }
 
             let start = pad(size, alignment)!;
-            offsets.try_push(start)!;
+            if use_inline {
+                inline_offsets[inline_len].* = start;
+                inline_len += 1usize;
+            } else {
+                offsets.try_push(start)!;
+            }
             if can_propagate and propagated.is_none() and start <= (u32.MAX / 8u32).as(u64) {
                 let base_bits = (start * 8u64).as(u32);
                 field.niche match {
@@ -409,7 +425,8 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
 
             return result;
         }
-        return error LayoutErr.LayoutOverflow while offsets.len() > u32.MAX.as(usize) - self.offsets.len();
+        let total_offsets = if use_inline { inline_len } else { offsets.len() }
+        return error LayoutErr.LayoutOverflow while total_offsets > u32.MAX.as(usize) - self.offsets.len();
 
         var final_niche = if is_volatile or niche == .discrete_sentinel { NicheKind.none } else { niche }
         if owner is owner_id? do {
@@ -421,8 +438,12 @@ impl PoolLayoutWorld<.A = A, .allocator = alloc> where A :- Allocator, quote all
 
         var result = scalar(pad(size, align)!, align, .niche = final_niche);
         result.fields =
-            ExtraSlice.from_range(self.offsets.len(), offsets.len()).ok_or(LayoutErr.LayoutOverflow)!;
-        self.offsets.try_extend_from_slice(offsets.as_slice())!;
+            ExtraSlice.from_range(self.offsets.len(), total_offsets).ok_or(LayoutErr.LayoutOverflow)!;
+        if use_inline {
+            self.offsets.try_extend_from_slice(inline_offsets.as_slice().slice(0usize, inline_len).unwrap())!;
+        } else {
+            self.offsets.try_extend_from_slice(offsets.as_slice())!;
+        }
         result
     }
 
