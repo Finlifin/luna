@@ -7,8 +7,8 @@
               runtime-env-capturing `%c dyn Trait` + `sret`, and non-trivial effect handler patterns
     - LLVM-6: ISO C variadic default argument promotions (`i8`/`u8`/`bool` -> `i32`, `f32` -> `f64`)
 -}
-use backend.LlvmBackend;
-use luna_base.{DeclId, Digest128, Digest256, ExtraSlice, ItemRelSpan, StringPool, SymId}
+use backend.{AbiClass, LlvmBackend}
+use luna_base.{DeclId, Digest128, Digest256, ExtraSlice, ItemRelSpan, StringPool, SymId, TargetSpec}
 use luna_body_ir.{LocalIdx, PatId, RawOp, RawPatOp}
 use luna_iir.{
     BehaviorAttributes,
@@ -93,6 +93,7 @@ test large_aggregate_over_1mib_uses_byte_array_and_executes {
 
     var u = emit_data.test_unit(pool.ref);
     u.locals.push(TypeRef.pure_core(core));
+
     -- Write 42 to element 299999 (at byte offset 1,199,996 inside the 1.2 MiB array).
     let at = u.append(RawIirOp.lit_u64, 299999u64, usize_ty, e, s);
     let val = u.append(RawIirOp.lit_u64, 42u64, u.return_ty, e, s);
@@ -118,8 +119,7 @@ test large_aggregate_over_1mib_uses_byte_array_and_executes {
     units.push(u);
     let planned = CguPlan.build(units, cfg, pool.ref);
     let cgu = planned.groups[0usize];
-    let ir_text =
-        String.from_utf8_vec(backend.compile_cgu(cgu, pool.ref, cfg.ref).unwrap()).unwrap();
+    let ir_text = String.from_utf8_vec(backend.compile_cgu(cgu, pool.ref, cfg.ref).unwrap()).unwrap();
     std.panic.assert(ir_text.as_str().contains("[1200000 x i8]"));
     std.panic.assert(not ir_text.as_str().contains("i9600000"));
 
@@ -144,6 +144,7 @@ test debug_full_handles_simd_local_without_crashing {
         fields: Vec<TermId>.new(),
         digest: Digest256.ZERO,
     }
+
     -- DeclId(0) = Simd storage nominal; DeclId(1) = entry function with source_path.
     info
         .declarations
@@ -172,7 +173,8 @@ test debug_full_handles_simd_local_without_crashing {
 
     let owner = DeclId.new(1u32).unwrap();
     let dims = [TermId.ty_i32, pool.alloc_term(RawTermTag.val_int, 4u32)];
-    let vec_core = pool.application(RawTermTag.normal_form_type, DeclId.new(0u32).unwrap(), dims.as_slice());
+    let vec_core =
+        pool.application(RawTermTag.normal_form_type, DeclId.new(0u32).unwrap(), dims.as_slice());
     let ret_ty = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
     let key = PhysicalCodegenKey {
         decl: owner,
@@ -197,7 +199,13 @@ test debug_full_handles_simd_local_without_crashing {
     info
         .debug
         .locals
-        .push(DebugLocal { name: local_sym, position: DebugPosition { line: 11u32, column: 9u32 }, argument: null });
+        .push(
+            DebugLocal {
+                name: local_sym,
+                position: DebugPosition { line: 11u32, column: 9u32 },
+                argument: null,
+            },
+        );
     info
         .debug
         .ranges
@@ -218,7 +226,9 @@ test debug_full_handles_simd_local_without_crashing {
     units.push(u);
     let planned = CguPlan.build(units, cfg, pool.ref);
     let ir =
-        String.from_utf8_vec(backend.compile_cgu(planned.groups[0usize], pool.ref, cfg.ref).unwrap()).unwrap();
+        String
+            .from_utf8_vec(backend.compile_cgu(planned.groups[0usize], pool.ref, cfg.ref).unwrap())
+            .unwrap();
     std.panic.assert(ir.as_str().contains("DILocalVariable(name: \"lanes\""));
     std.panic.assert(ir.as_str().contains("DIFlagVector"));
 }
@@ -263,7 +273,8 @@ test layer2_safety_scan_and_target_string_attributes {
     let u32_ty = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
     let bool_ty = TypeId.from_term(pool.ref, TermId.ty_bool).unwrap();
     let void_ty = TypeId.from_term(pool.ref, TermId.ty_void).unwrap();
-    let ptr_u32 = TypeId.from_term(pool.ref, pool.alloc_term(RawTermTag.pointer, TermId.ty_u32.raw_u32())).unwrap();
+    let ptr_u32 =
+        TypeId.from_term(pool.ref, pool.alloc_term(RawTermTag.pointer, TermId.ty_u32.raw_u32())).unwrap();
     let e = RuntimeEnvId.empty;
     let s = ItemRelSpan.direct(1u32, 1u32).unwrap();
     let optimistic = BehaviorAttributes {
@@ -294,7 +305,7 @@ test layer2_safety_scan_and_target_string_attributes {
         unit.behavior = optimistic;
         unit.link_attrs.no_mangle = true;
         unit
-    };
+    }
 
     -- 0: clean leaf function
     var u_clean = make_unit(0u32, u32_ty);
@@ -352,7 +363,15 @@ test layer2_safety_scan_and_target_string_attributes {
     let brk_in = [brk_val];
     let brk_aux = [0u32];
     let brk_pkt = u_loop.encode(brk_in.as_slice(), brk_aux.as_slice());
-    let brk = u_loop.append(RawIirOp.break_op, brk_pkt, TypeId.from_term(pool.ref, TermId.ty_noreturn).unwrap(), e, s);
+    let brk =
+        u_loop
+            .append(
+                RawIirOp.break_op,
+                brk_pkt,
+                TypeId.from_term(pool.ref, TermId.ty_noreturn).unwrap(),
+                e,
+                s,
+            );
     let lp_in = [brk];
     let lp_aux = [0u32, 0u32];
     let lp_pkt = u_loop.encode(lp_in.as_slice(), lp_aux.as_slice());
@@ -369,8 +388,10 @@ test layer2_safety_scan_and_target_string_attributes {
         cfg.target_cpu = "x86-64-v3";
         cfg.target_features = "+avx2";
         let planned = CguPlan.build(units, cfg, pool.ref);
-        String.from_utf8_vec(backend.compile_cgu(planned.groups[0usize], pool.ref, cfg.ref).unwrap()).unwrap()
-    };
+        String
+            .from_utf8_vec(backend.compile_cgu(planned.groups[0usize], pool.ref, cfg.ref).unwrap())
+            .unwrap()
+    }
 
     let ir_clean = check_ir(u_clean);
     std.panic.assert(ir_clean.as_str().contains("\"target-cpu\"=\"x86-64-v3\""));
@@ -399,6 +420,7 @@ test c_variadic_default_argument_promotions_ir_and_runtime {
     var strings = StringPool.new();
     let vararg_sym = strings.intern("flurry_s2_sum_vararg").unwrap();
     var pool = SemanticPool.new();
+
     -- Extern variadic signature: (i32, ...) -> i32  (fixed_count = 1).
     let sig_words = [TermId.ty_i32.raw_u32(), 1u32, TermId.ty_i32.raw_u32(), 0u32];
     let sig_term = pool.intern(RawTermTag.function, 0u32, sig_words.as_slice());
@@ -414,6 +436,7 @@ test c_variadic_default_argument_promotions_ir_and_runtime {
         fields: Vec<TermId>.new(),
         digest: Digest256.ZERO,
     }
+
     -- DeclId(0) = entry function, DeclId(1) = extern C variadic function.
     info
         .declarations
@@ -450,11 +473,13 @@ test c_variadic_default_argument_promotions_ir_and_runtime {
     var u = emit_data.test_unit(pool.ref);
     u.return_ty = i32_ty;
     let void_ty = TypeId.from_term(pool.ref, TermId.ty_void).unwrap();
+
     -- Store variadic args in locals so -O0 IR emits explicit sext/zext/fpext instructions.
     u.locals.push(TypeRef.pure_core(TermId.ty_i8));
     u.locals.push(TypeRef.pure_core(TermId.ty_u8));
     u.locals.push(TypeRef.pure_core(TermId.ty_bool));
     u.locals.push(TypeRef.pure_core(TermId.ty_f32));
+
     -- fixed=10, a=-5i8, b=7u8, c=true(1), d=29.0f32 (0x41E8_0000) => 10 - 5 + 7 + 1 + 29 = 42.
     let fixed_arg = u.append(RawIirOp.lit_i64, 10i64'bitvec.as(u64), i32_ty, e, s);
     let a_lit = u.append(RawIirOp.lit_i64, (-5i64)'bitvec.as(u64), i8_ty, e, s);
@@ -470,6 +495,7 @@ test c_variadic_default_argument_promotions_ir_and_runtime {
     let c_bool = u.append(RawIirOp.local, 2u64, bool_ty, e, s);
     let d_f32 = u.append(RawIirOp.local, 3u64, f32_ty, e, s);
     let call_inputs = [fixed_arg, a_i8, b_u8, c_bool, d_f32];
+
     -- Direct call aux: [decl_raw, ordinary(5), env(0), bound(0), flags_0..flags_4, type_args(0), env_id(0)].
     let call_aux = [1u32, 5u32, 0u32, 0u32, 0u32, 256u32, 512u32, 768u32, 1024u32, 0u32, 0u32];
     let call_pkt = u.encode(call_inputs.as_slice(), call_aux.as_slice());
@@ -485,8 +511,7 @@ test c_variadic_default_argument_promotions_ir_and_runtime {
     units.push(u);
     let planned = CguPlan.build(units, cfg, pool.ref);
     let cgu = planned.groups[0usize];
-    let ir =
-        String.from_utf8_vec(backend.compile_cgu(cgu, pool.ref, cfg.ref).unwrap()).unwrap();
+    let ir = String.from_utf8_vec(backend.compile_cgu(cgu, pool.ref, cfg.ref).unwrap()).unwrap();
     std.panic.assert(ir.as_str().contains("sext i8"));
     std.panic.assert(ir.as_str().contains("zext i8"));
     std.panic.assert(ir.as_str().contains("zext i1"));
@@ -597,16 +622,11 @@ test custom_option_case_global_folds_intracgu_and_emits_ctor_crosscgu {
         -- Entry unit reads static DeclId(2) as raw u32 via pointer read.
         var u = emit_data.test_unit(pool.ref);
         let addr =
-            u
-                .append(
-                    RawIirOp.static_addr,
-                    2u64,
-                    TypeId.from_term(pool.ref, ptr_opt_term).unwrap(),
-                    e,
-                    s,
-                );
+            u.append(RawIirOp.static_addr, 2u64, TypeId.from_term(pool.ref, ptr_opt_term).unwrap(), e, s);
         let ptr_u32_ty =
-            TypeId.from_term(pool.ref, pool.alloc_term(RawTermTag.pointer, TermId.ty_u32.raw_u32())).unwrap();
+            TypeId
+                .from_term(pool.ref, pool.alloc_term(RawTermTag.pointer, TermId.ty_u32.raw_u32()))
+                .unwrap();
         let cast_in = [addr];
         let cast_aux = [0u32];
         let cast_pkt = u.encode(cast_in.as_slice(), cast_aux.as_slice());
@@ -647,10 +667,7 @@ test custom_option_case_global_folds_intracgu_and_emits_ctor_crosscgu {
             cfg.info = info.ref;
             let planned = legacy_bucket.bucket_for_llvm(units, cfg, pool.ref, .single_module = true);
             let cgu = planned.groups[0usize];
-            let ir =
-                String
-                    .from_utf8_vec(backend.compile_cgu(cgu, pool.ref, cfg.ref).unwrap())
-                    .unwrap();
+            let ir = String.from_utf8_vec(backend.compile_cgu(cgu, pool.ref, cfg.ref).unwrap()).unwrap();
             std.panic.assert(not ir.as_str().contains("llvm.global_ctors"));
 
             cfg.artifact = .native_object;
@@ -665,10 +682,7 @@ test custom_option_case_global_folds_intracgu_and_emits_ctor_crosscgu {
             cfg.info = info.ref;
             let planned = legacy_bucket.bucket_for_llvm(units, cfg, pool.ref, .single_module = true);
             let cgu = planned.groups[0usize];
-            let ir =
-                String
-                    .from_utf8_vec(backend.compile_cgu(cgu, pool.ref, cfg.ref).unwrap())
-                    .unwrap();
+            let ir = String.from_utf8_vec(backend.compile_cgu(cgu, pool.ref, cfg.ref).unwrap()).unwrap();
             std.panic.assert(ir.as_str().contains("llvm.global_ctors"));
             std.panic.assert(ir.as_str().contains("appending"));
 
@@ -681,7 +695,12 @@ test custom_option_case_global_folds_intracgu_and_emits_ctor_crosscgu {
                 let word = ctx.integer(32u32).unwrap();
                 let f =
                     comp_mod
-                        .declare("custom_opt_make_null", word, Slice<llvm_kit.Type>.empty(), .convention = .fast)
+                        .declare(
+                            "custom_opt_make_null",
+                            word,
+                            Slice<llvm_kit.Type>.empty(),
+                            .convention = .fast,
+                        )
                         .unwrap();
                 let b = f.entry().builder();
                 b.ret(f.constant_of(word, 42u64).unwrap()).unwrap();
@@ -703,6 +722,7 @@ test dyn_trait_captures_runtime_env_and_supports_sret_return {
         fields: Vec<TermId>.new(),
         digest: Digest256.ZERO,
     }
+
     -- DeclId(0) = entry, DeclId(1) = Big32 struct { u64, u64, u64, u64 }.
     info.fields.push(TermId.ty_u64);
     info.fields.push(TermId.ty_u64);
@@ -742,6 +762,7 @@ test dyn_trait_captures_runtime_env_and_supports_sret_return {
         dispatch_hash: Digest128.ZERO,
     }
     let iface_ty = pool.alloc_term(RawTermTag.trait_object_nullary, iface.raw_u32());
+
     -- Signature: (self: u32, delta: u32) -> Big32 (captured runtime env u32 appended by witness adapter).
     let sig_words = [big_term.raw_u32(), 2u32, TermId.ty_u32.raw_u32(), TermId.ty_u32.raw_u32(), 10u32];
     let signature = pool.intern(RawTermTag.function, 0u32, sig_words.as_slice());
@@ -766,10 +787,21 @@ test dyn_trait_captures_runtime_env_and_supports_sret_return {
     let subj = u.append(RawIirOp.lit_u64, 10u64, u.return_ty, e, s);
     let env_bonus = u.append(RawIirOp.lit_u64, 20u64, u.return_ty, e, s);
     let cast_inputs = [subj, env_bonus];
+
     -- dyn_cast aux: [iface, subject_core, subject_env, by_pointer(0), selected_impl, type_subst_count(0), env_term_0]
-    let cast_aux = [iface.raw_u32(), TermId.ty_u32.raw_u32(), 0u32, 0u32, target.decl.raw_u32(), 0u32, TermId.ty_u32.raw_u32()];
+    let cast_aux =
+        [
+            iface.raw_u32(),
+            TermId.ty_u32.raw_u32(),
+            0u32,
+            0u32,
+            target.decl.raw_u32(),
+            0u32,
+            TermId.ty_u32.raw_u32(),
+        ];
     let cast_pkt = u.encode(cast_inputs.as_slice(), cast_aux.as_slice());
-    let obj_val = u.append(RawIirOp.dyn_cast, cast_pkt, TypeId.from_term(pool.ref, iface_ty).unwrap(), e, s);
+    let obj_val =
+        u.append(RawIirOp.dyn_cast, cast_pkt, TypeId.from_term(pool.ref, iface_ty).unwrap(), e, s);
 
     let delta = u.append(RawIirOp.lit_u64, 12u64, u.return_ty, e, s);
     let call_inputs = [obj_val, delta];
@@ -801,7 +833,9 @@ test dyn_trait_captures_runtime_env_and_supports_sret_return {
         let api = backend.api().unwrap();
         let ctx = llvm_kit.Context.new(api.ref);
         let ir = ctx.module("dyn_env_sret_companion").unwrap();
-        let sym = tests.companion_symbol(ctx.ref, ir.ref, planned.groups[0usize], pool.ref, cfg.ref, target);
+        let sym =
+            tests.companion_symbol(ctx.ref, ir.ref, planned.groups[0usize], pool.ref, cfg.ref, target);
+
         -- Companion signature: fastcc void @sym(ptr sret([32 x i8]) %out, i32 %subj, i32 %delta, i32 %env_bonus)
         let i32_t = ctx.integer(32u32).unwrap();
         let i64_t = ctx.integer(64u32).unwrap();
@@ -836,6 +870,7 @@ test effect_handler_arm_supports_nontrivial_tuple_pattern {
         fields: Vec<TermId>.new(),
         digest: Digest256.ZERO,
     }
+
     -- DeclId(0) = entry, DeclId(1) = Tuple2 product(u32, u32), DeclId(2) = effect op.
     info.fields.push(TermId.ty_u32);
     info.fields.push(TermId.ty_u32);
@@ -866,6 +901,7 @@ test effect_handler_arm_supports_nontrivial_tuple_pattern {
     let pair_ty = TypeId.from_term(pool.ref, pair_term).unwrap();
     let u32_ty = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
     let op_decl = DeclId.new(2u32).unwrap();
+
     -- Effect operation signature: fn(pair: (u32, u32)) -> u32
     let op_sig_words = [TermId.ty_u32.raw_u32(), 1u32, pair_term.raw_u32(), 10u32];
     let op_sig = pool.intern(RawTermTag.function, 0u32, op_sig_words.as_slice());
@@ -873,6 +909,7 @@ test effect_handler_arm_supports_nontrivial_tuple_pattern {
     let e = RuntimeEnvId.empty;
     let s = ItemRelSpan.direct(1u32, 1u32).unwrap();
     var u = emit_data.test_unit(pool.ref);
+
     -- Locals 0 and 1 hold the destructured tuple elements `a` and `b`.
     u.locals.push(TypeRef.pure_core(TermId.ty_u32));
     u.locals.push(TypeRef.pure_core(TermId.ty_u32));
@@ -896,6 +933,7 @@ test effect_handler_arm_supports_nontrivial_tuple_pattern {
     let tup_pkt = u.encode(tup_in.as_slice(), [1u32].as_slice());
     let pair_val = u.append(RawIirOp.record, tup_pkt, pair_ty, e, s);
     let req_in = [pair_val];
+
     -- effect_request aux: [op_decl, abi(0 = direct), allowed_index(0), op_args(0), sig_core, sig_env(0)]
     let req_aux = [op_decl.raw_u32(), 0u32, 0u32, 0u32, op_sig.raw_u32(), 0u32];
     let req_pkt = u.encode(req_in.as_slice(), req_aux.as_slice());
@@ -951,7 +989,550 @@ test effect_handler_arm_supports_nontrivial_tuple_pattern {
                 std.panic.panic("compile_cgu failed at O{}: {}", 2u8 * mode, e'tag_name);
                 Vec<u8>.new()
             },
-        };
+        }
         std.panic.assert_eq(tests.run(obj.as_slice()), 42i32);
     }
+}
+
+test multi_arch_linux_and_darwin_triples_datalayouts_and_objects {
+    let backend = LlvmBackend.open().unwrap();
+    var pool = SemanticPool.new();
+    let targets =
+        [
+            TargetSpec.aarch64_linux_gnu(),
+            TargetSpec.aarch64_apple_darwin(),
+            TargetSpec.x86_64_apple_darwin(),
+        ];
+    let expected_triples =
+        [
+            "target triple = \"aarch64-unknown-linux-gnu\"",
+            "target triple = \"aarch64-apple-darwin\"",
+            "target triple = \"x86_64-apple-darwin\"",
+        ];
+
+    for idx in 0usize..targets.as_slice().len() {
+        var cfg = tests.config(2u8, .llvm_ir_text);
+        cfg.target = targets[idx].*;
+        let planned = tests.plan(pool.ref, cfg);
+        let cgu = planned.groups[0usize];
+        let ir = String.from_utf8_vec(backend.compile_cgu(cgu, pool.ref, cfg.ref).unwrap()).unwrap();
+        std.panic.assert(ir.as_str().contains(expected_triples[idx].*));
+        if idx == 0usize {
+            std.panic.assert(ir.as_str().contains("m:e"));
+        } else {
+            std.panic.assert(ir.as_str().contains("m:o"));
+        }
+
+        cfg.artifact = .native_object;
+        let obj = backend.compile_cgu(cgu, pool.ref, cfg.ref).unwrap();
+        std.panic.assert(obj.len() > 64usize);
+        if idx == 0usize {
+            -- ELF64 AArch64 (e_machine = 183)
+            std.panic.assert_eq(obj.get(0usize), 127u8);
+            std.panic.assert_eq(obj.get(18usize), 183u8);
+        } else if idx == 1usize {
+            -- Mach-O 64 ARM64 (magic 0xFEEDFACF, CPU_TYPE_ARM64 = 0x0100000C)
+            std.panic.assert_eq(obj.get(0usize), 0xCFu8);
+            std.panic.assert_eq(obj.get(1usize), 0xFAu8);
+            std.panic.assert_eq(obj.get(2usize), 0xEDu8);
+            std.panic.assert_eq(obj.get(3usize), 0xFEu8);
+            std.panic.assert_eq(obj.get(4usize), 0x0Cu8);
+            std.panic.assert_eq(obj.get(7usize), 0x01u8);
+        } else {
+            -- Mach-O 64 x86-64 (magic 0xFEEDFACF, CPU_TYPE_X86_64 = 0x01000007)
+            std.panic.assert_eq(obj.get(0usize), 0xCFu8);
+            std.panic.assert_eq(obj.get(1usize), 0xFAu8);
+            std.panic.assert_eq(obj.get(2usize), 0xEDu8);
+            std.panic.assert_eq(obj.get(3usize), 0xFEu8);
+            std.panic.assert_eq(obj.get(4usize), 0x07u8);
+            std.panic.assert_eq(obj.get(7usize), 0x01u8);
+        }
+    }
+
+    -- Cross-compiling with `target_cpu = "native"` must not inject host x86-64 CPU/features into AArch64 Darwin.
+    var cross = tests.config(2u8, .llvm_ir_text);
+    cross.target = TargetSpec.aarch64_apple_darwin();
+    cross.target_cpu = "native";
+    let cross_plan = tests.plan(pool.ref, cross);
+    let cross_ir =
+        String
+            .from_utf8_vec(backend.compile_cgu(cross_plan.groups[0usize], pool.ref, cross.ref).unwrap())
+            .unwrap();
+    inline if build.target.is_arch(.x86_64) {
+        std.panic.assert(not cross_ir.as_str().contains("+avx"));
+        std.panic.assert(not cross_ir.as_str().contains("x86-64"));
+    }
+    cross.artifact = .native_object;
+    let cross_obj = backend.compile_cgu(cross_plan.groups[0usize], pool.ref, cross.ref).unwrap();
+    std.panic.assert_eq(cross_obj.get(4usize), 0x0Cu8);
+}
+
+test darwin_continuation_runtime_emits_macho_arm64_and_x86_64 {
+    let backend = LlvmBackend.open().unwrap();
+    let darwin_targets = [TargetSpec.aarch64_apple_darwin(), TargetSpec.x86_64_apple_darwin()];
+    for i in 0usize..2usize {
+        var cfg = tests.config(2u8, .llvm_ir_text);
+        cfg.target = darwin_targets[i].*;
+        let ir = String.from_utf8_vec(backend.compile_cont_runtime(cfg.ref).unwrap()).unwrap();
+        let text = ir.as_str();
+        std.panic.assert(text.contains(".private_extern _flurry_ctx_switch"));
+        std.panic.assert(text.contains(".private_extern _flurry_ctx_seed"));
+        std.panic.assert(text.contains("Lflurry_ctx_trampoline"));
+        std.panic.assert(not text.contains(".type flurry_ctx_switch"));
+        std.panic.assert(not text.contains(".size flurry_ctx_switch"));
+
+        -- Darwin MAP_PRIVATE | MAP_ANON == 4098 (0x1002)
+        std.panic.assert(text.contains("i32 4098"));
+
+        cfg.artifact = .native_object;
+        let obj = backend.compile_cont_runtime(cfg.ref).unwrap();
+        std.panic.assert(obj.len() > 128usize);
+        std.panic.assert_eq(obj.get(0usize), 0xCFu8);
+        std.panic.assert_eq(obj.get(1usize), 0xFAu8);
+        std.panic.assert_eq(obj.get(2usize), 0xEDu8);
+        std.panic.assert_eq(obj.get(3usize), 0xFEu8);
+        let expected_cpu: u8 = if i == 0usize { 0x0Cu8 } else { 0x07u8 }
+        std.panic.assert_eq(obj.get(4usize), expected_cpu);
+        std.panic.assert_eq(obj.get(7usize), 0x01u8);
+    }
+}
+
+test aapcs64_hfa_hva_and_packed_non_hfa_abi_classification {
+    let backend = LlvmBackend.open().unwrap();
+    let api = backend.api().unwrap();
+    let ctx = llvm_kit.Context.new(api.ref);
+    let ir = ctx.module("aapcs64_hva").unwrap();
+
+    var pool = SemanticPool.new();
+    var strings = StringPool.new();
+    var info = CodegenInfo {
+        strings: strings.ref,
+        declarations: Vec<CodegenDecl>.new(),
+        fields: Vec<TermId>.new(),
+        digest: Digest256.ZERO,
+    }
+
+    -- DeclId(0): Simd<T, N> vector storage
+    info
+        .declarations
+        .push(
+            CodegenDecl {
+                name: SymId.empty,
+                kind: .vector,
+                fields: ExtraSlice.EMPTY,
+                signature: null,
+                value: null,
+            },
+        );
+    let simd_decl = DeclId.new(0u32).unwrap();
+    let v_f32x4 =
+        pool
+            .application(
+                RawTermTag.normal_form_type,
+                simd_decl,
+                [TermId.ty_f32, pool.alloc_term(RawTermTag.val_int, 4u32)].as_slice(),
+            );
+    let v_i32x4 =
+        pool
+            .application(
+                RawTermTag.normal_form_type,
+                simd_decl,
+                [TermId.ty_i32, pool.alloc_term(RawTermTag.val_int, 4u32)].as_slice(),
+            );
+    let v_u8x8 =
+        pool
+            .application(
+                RawTermTag.normal_form_type,
+                simd_decl,
+                [TermId.ty_u8, pool.alloc_term(RawTermTag.val_int, 8u32)].as_slice(),
+            );
+
+    -- Helper records:
+    -- 1. HVA: 4 x Simd<f32, 4> (64 bytes!)
+    let hva4_f32 =
+        pool
+            .intern(
+                RawTermTag.record,
+                0u32,
+                [
+                    4u32,
+                    0u32,
+                    v_f32x4.raw_u32(),
+                    1u32,
+                    v_f32x4.raw_u32(),
+                    2u32,
+                    v_f32x4.raw_u32(),
+                    3u32,
+                    v_f32x4.raw_u32(),
+                ]
+                    .as_slice(),
+            );
+
+    -- 2. HVA: 3 x Simd<u8, 8> (24 bytes, 64-bit short vectors)
+    let hva3_u8x8 =
+        pool
+            .intern(
+                RawTermTag.record,
+                0u32,
+                [3u32, 0u32, v_u8x8.raw_u32(), 1u32, v_u8x8.raw_u32(), 2u32, v_u8x8.raw_u32()].as_slice(),
+            );
+
+    -- 3. Mixed-element 128-bit HVA: (Simd<f32, 4>, Simd<i32, 4>) -> normalized to [2 x <16 x i8>]
+    let hva2_mixed128 =
+        pool
+            .intern(
+                RawTermTag.record,
+                0u32,
+                [2u32, 0u32, v_f32x4.raw_u32(), 1u32, v_i32x4.raw_u32()].as_slice(),
+            );
+
+    -- 4. Oversized: 5 x Simd<f32, 4> (80 bytes > 4 elements) -> indirect sret / byval
+    let too_many_vecs =
+        pool
+            .intern(
+                RawTermTag.record,
+                0u32,
+                [
+                    5u32,
+                    0u32,
+                    v_f32x4.raw_u32(),
+                    1u32,
+                    v_f32x4.raw_u32(),
+                    2u32,
+                    v_f32x4.raw_u32(),
+                    3u32,
+                    v_f32x4.raw_u32(),
+                    4u32,
+                    v_f32x4.raw_u32(),
+                ]
+                    .as_slice(),
+            );
+
+    -- 5. Non-homogeneous mix of scalar f64 + 64-bit vector Simd<u8, 8> (16B)
+    let mix_fp_vec =
+        pool
+            .intern(
+                RawTermTag.record,
+                0u32,
+                [2u32, 0u32, TermId.ty_f64.raw_u32(), 1u32, v_u8x8.raw_u32()].as_slice(),
+            );
+
+    -- 6. Packed struct of 2 x f32 (align 1 < 4) -> NOT an HFA
+    let packed_decl = DeclId.new(1u32).unwrap();
+    let f32_pair_fields = [TermId.ty_f32, TermId.ty_f32];
+    info.fields.extend_from_slice(f32_pair_fields.as_slice());
+    info
+        .declarations
+        .push(
+            CodegenDecl {
+                name: SymId.empty,
+                kind: .packed_byte,
+                fields: ExtraSlice.new(0u32, 2u32).unwrap(),
+                signature: null,
+                value: null,
+            },
+        );
+    let packed_f32x2 = pool.alloc_term(RawTermTag.nominal_nullary, packed_decl.raw_u32());
+
+    var world = luna_pool.PoolLayoutWorld.new(pool.ref);
+    world.register(simd_decl, .vector, Slice<TermId>.empty());
+    world.register(packed_decl, .packed_byte, f32_pair_fields.as_slice());
+
+    let arm_targets = [TargetSpec.aarch64_linux_gnu(), TargetSpec.aarch64_apple_darwin()];
+    for ti in 0usize..2usize {
+        var cfg = tests.config(0u8, .llvm_ir_text);
+        cfg.info = info.ref;
+        cfg.target = arm_targets[ti].*;
+        let plan = tests.plan(pool.ref, cfg);
+        let program = emit.Program {
+            ctx: ctx.ref,
+            ir: ir.ref,
+            cgu: plan.groups[0usize],
+            pool: pool.ref,
+            cfg: cfg.ref,
+            world: world.ref,
+        }
+
+        let p4 = program.abi(hva4_f32, program.kind(hva4_f32).unwrap(), .c_abi, true).unwrap();
+        std.panic.assert_eq(p4.class, AbiClass.direct_reg);
+        std
+            .panic
+            .assert_eq(
+                p4.wire_ty,
+                types.LlvmTypeKind.hva { count: 4u8, width: 32u8, lanes: 4u8, real: true },
+            );
+
+        let p3 = program.abi(hva3_u8x8, program.kind(hva3_u8x8).unwrap(), .c_abi, false).unwrap();
+        std.panic.assert_eq(p3.class, AbiClass.direct_reg);
+        std
+            .panic
+            .assert_eq(
+                p3.wire_ty,
+                types.LlvmTypeKind.hva { count: 3u8, width: 8u8, lanes: 8u8, real: false },
+            );
+
+        let pmix = program.abi(hva2_mixed128, program.kind(hva2_mixed128).unwrap(), .c_abi, true).unwrap();
+        std.panic.assert_eq(pmix.class, AbiClass.direct_reg);
+        std
+            .panic
+            .assert_eq(
+                pmix.wire_ty,
+                types.LlvmTypeKind.hva { count: 2u8, width: 8u8, lanes: 16u8, real: false },
+            );
+
+        let p5 = program.abi(too_many_vecs, program.kind(too_many_vecs).unwrap(), .c_abi, true).unwrap();
+        std.panic.assert_eq(p5.class, AbiClass.indirect_sret);
+
+        let pbad = program.abi(mix_fp_vec, program.kind(mix_fp_vec).unwrap(), .c_abi, false).unwrap();
+        std.panic.assert_eq(pbad.class, AbiClass.direct_reg);
+        std.panic.assert(not (pbad.wire_ty matches .hva { count: _, width: _, lanes: _, real: _ }));
+
+        let ppack = program.abi(packed_f32x2, program.kind(packed_f32x2).unwrap(), .c_abi, true).unwrap();
+        std.panic.assert_eq(ppack.class, AbiClass.direct_reg);
+        std.panic.assert_eq(ppack.wire_ty, types.LlvmTypeKind.integer(64u32));
+    }
+
+    -- End-to-end LLVM IR + Mach-O 64 ARM64 object emission for a 64B HVA `[4 x <4 x float>]` C function!
+    let hva_fn_name = strings.intern("id_hva4").unwrap();
+    let hva_decl_idx = info.declarations.len().as(u32);
+    info
+        .declarations
+        .push(
+            CodegenDecl {
+                name: hva_fn_name,
+                kind: .structure,
+                fields: ExtraSlice.EMPTY,
+                signature: null,
+                value: null,
+            },
+        );
+    let hva4_ty = TypeId.from_term(pool.ref, hva4_f32).unwrap();
+    let e = RuntimeEnvId.empty;
+    let s = ItemRelSpan.direct(1u32, 1u32).unwrap();
+    var hu = emit_data.test_unit(pool.ref);
+    hu.key.decl = DeclId.new(hva_decl_idx).unwrap();
+    hu.physical_key.decl = DeclId.new(hva_decl_idx).unwrap();
+    hu.return_ty = hva4_ty;
+    hu.link_attrs.export_c = true;
+    hu.link_attrs.call_conv = .c_abi;
+    hu.locals.push(TypeRef.pure_core(hva4_f32));
+    hu
+        .params
+        .push(
+            luna_iir.IirParam {
+                local: luna_body_ir.LocalIdx.from_index(0usize),
+                ty: hva4_ty,
+                env: e,
+                ptr_attrs: luna_iir.PointerParamAttrs {
+                    noalias: false,
+                    readonly: false,
+                    writeonly: false,
+                    nocapture: false,
+                    nonnull: false,
+                    dereferenceable: false,
+                    _pad: 0u2,
+                },
+                by_move: false,
+            },
+        );
+    hu.root = hu.append(RawIirOp.local, 0u64, hva4_ty, e, s);
+    hu.refresh_hash(pool.ref);
+    var hunits = Vec<IirUnit>.new();
+    hunits.push(hu);
+    var hcfg = tests.config(2u8, .llvm_ir_text);
+    hcfg.entry = null;
+    hcfg.info = info.ref;
+    hcfg.target = TargetSpec.aarch64_apple_darwin();
+    let hplan = CguPlan.build(hunits, hcfg, pool.ref);
+    let hir =
+        String
+            .from_utf8_vec(backend.compile_cgu(hplan.groups[0usize], pool.ref, hcfg.ref).unwrap())
+            .unwrap();
+    std.panic.assert(hir.as_str().contains("define [4 x <4 x float>] @id_hva4([4 x <4 x float>]"));
+    hcfg.artifact = .native_object;
+    let hobj = backend.compile_cgu(hplan.groups[0usize], pool.ref, hcfg.ref).unwrap();
+    std.panic.assert_eq(hobj.get(4usize), 0x0Cu8);
+}
+
+test aapcs64_sret_thunks_and_darwin_small_int_extensions {
+    let backend = LlvmBackend.open().unwrap();
+
+    -- 1. Verify Darwin AAPCS64 attaches `signext`/`zeroext` on C-ABI sub-32-bit ints,
+    --    while Linux AAPCS64 does not force Darwin extension attrs, and both emit valid objects.
+    var pool = SemanticPool.new();
+    var strings = StringPool.new();
+    let fn_name = strings.intern("small_int_c").unwrap();
+    var info = CodegenInfo {
+        strings: strings.ref,
+        declarations: Vec<CodegenDecl>.new(),
+        fields: Vec<TermId>.new(),
+        digest: Digest256.ZERO,
+    }
+    info
+        .declarations
+        .push(
+            CodegenDecl {
+                name: fn_name,
+                kind: .structure,
+                fields: ExtraSlice.EMPTY,
+                signature: null,
+                value: null,
+            },
+        );
+    let i8_ty = TypeId.from_term(pool.ref, TermId.ty_i8).unwrap();
+    let u16_ty = TypeId.from_term(pool.ref, TermId.ty_u16).unwrap();
+    let e = RuntimeEnvId.empty;
+    let s = ItemRelSpan.direct(1u32, 1u32).unwrap();
+    var u = emit_data.test_unit(pool.ref);
+    u.return_ty = i8_ty;
+    u.link_attrs.export_c = true;
+    u.link_attrs.call_conv = .c_abi;
+    u.locals.push(TypeRef.pure_core(TermId.ty_i8));
+    u.locals.push(TypeRef.pure_core(TermId.ty_u16));
+    let zero_attrs = luna_iir.PointerParamAttrs {
+        noalias: false,
+        readonly: false,
+        writeonly: false,
+        nocapture: false,
+        nonnull: false,
+        dereferenceable: false,
+        _pad: 0u2,
+    }
+    u
+        .params
+        .push(
+            luna_iir.IirParam {
+                local: luna_body_ir.LocalIdx.from_index(0usize),
+                ty: i8_ty,
+                env: e,
+                ptr_attrs: zero_attrs,
+                by_move: false,
+            },
+        );
+    u
+        .params
+        .push(
+            luna_iir.IirParam {
+                local: luna_body_ir.LocalIdx.from_index(1usize),
+                ty: u16_ty,
+                env: e,
+                ptr_attrs: zero_attrs,
+                by_move: false,
+            },
+        );
+    u.root = u.append(RawIirOp.local, 0u64, i8_ty, e, s);
+    u.refresh_hash(pool.ref);
+
+    var units = Vec<IirUnit>.new();
+    units.push(u);
+    var cfg_darwin = tests.config(0u8, .llvm_ir_text);
+    cfg_darwin.entry = null;
+    cfg_darwin.info = info.ref;
+    cfg_darwin.target = TargetSpec.aarch64_apple_darwin();
+    let plan_darwin = CguPlan.build(units, cfg_darwin, pool.ref);
+    let ir_darwin =
+        String
+            .from_utf8_vec(
+                backend.compile_cgu(plan_darwin.groups[0usize], pool.ref, cfg_darwin.ref).unwrap(),
+            )
+            .unwrap();
+    std.panic.assert(ir_darwin.as_str().contains("define signext i8 @small_int_c(i8 signext"));
+    std.panic.assert(ir_darwin.as_str().contains("i16 zeroext"));
+    cfg_darwin.artifact = .native_object;
+    let obj_darwin = backend.compile_cgu(plan_darwin.groups[0usize], pool.ref, cfg_darwin.ref).unwrap();
+    std.panic.assert_eq(obj_darwin.get(4usize), 0x0Cu8);
+
+    var cfg_linux = cfg_darwin;
+    cfg_linux.artifact = .llvm_ir_text;
+    cfg_linux.target = TargetSpec.aarch64_linux_gnu();
+    let ir_linux =
+        String
+            .from_utf8_vec(
+                backend.compile_cgu(plan_darwin.groups[0usize], pool.ref, cfg_linux.ref).unwrap(),
+            )
+            .unwrap();
+    std.panic.assert(ir_linux.as_str().contains("define i8 @small_int_c(i8"));
+
+    -- 2. Verify `.witness` dyn-trait thunk carries `sret([24 x i8])` on param 0 for AAPCS64 Darwin.
+    var dpool = SemanticPool.new();
+    var dstrings = StringPool.new();
+    var dinfo = CodegenInfo {
+        strings: dstrings.ref,
+        declarations: Vec<CodegenDecl>.new(),
+        fields: Vec<TermId>.new(),
+        digest: Digest256.ZERO,
+    }
+    let triple_fields =
+        [3u32, 0u32, TermId.ty_u64.raw_u32(), 1u32, TermId.ty_u64.raw_u32(), 2u32, TermId.ty_u64.raw_u32()];
+    let triple_term = dpool.intern(RawTermTag.record, 0u32, triple_fields.as_slice());
+    let triple_ty = TypeId.from_term(dpool.ref, triple_term).unwrap();
+    let iface = DeclId.new(1u32).unwrap();
+    let member = DeclId.new(2u32).unwrap();
+    let target_key = PhysicalCodegenKey {
+        decl: DeclId.new(3u32).unwrap(),
+        erased_abi_args: Digest128.ZERO,
+        env_abi_kind: .zero_default_alloc,
+        dispatch_hash: Digest128.ZERO,
+    }
+    let iface_ty = dpool.alloc_term(RawTermTag.trait_object_nullary, iface.raw_u32());
+    let sig_words = [triple_term.raw_u32(), 1u32, TermId.ty_u32.raw_u32(), 10u32];
+    let sig = dpool.intern(RawTermTag.function, 0u32, sig_words.as_slice());
+    dinfo
+        .methods
+        .push(
+            CodegenMethod {
+                interface_type: iface_ty,
+                impl_decl: target_key.decl,
+                iface: iface,
+                member: member,
+                subject: TermId.ty_u32,
+                target: target_key,
+                signature: sig,
+                slot: 1u32,
+            },
+        );
+
+    var du = emit_data.test_unit(dpool.ref);
+    let subj = du.append(RawIirOp.lit_u64, 7u64, du.return_ty, e, s);
+    let cast_aux = [iface.raw_u32(), TermId.ty_u32.raw_u32(), 0u32, 0u32, target_key.decl.raw_u32(), 0u32];
+    let dyn_obj =
+        du
+            .append(
+                RawIirOp.dyn_cast,
+                du.encode([subj].as_slice(), cast_aux.as_slice()),
+                TypeId.from_term(dpool.ref, iface_ty).unwrap(),
+                e,
+                s,
+            );
+    let call_aux = [member.raw_u32(), iface.raw_u32(), 1u32, 1u32];
+    let res =
+        du.append(RawIirOp.dyn_call, du.encode([dyn_obj].as_slice(), call_aux.as_slice()), triple_ty, e, s);
+    let f0 =
+        du
+            .append(
+                RawIirOp.anon_field,
+                du.encode([res].as_slice(), [0u32].as_slice()),
+                TypeId.from_term(dpool.ref, TermId.ty_u64).unwrap(),
+                e,
+                s,
+            );
+    du.root =
+        du.append(RawIirOp.unary_conv, du.encode([f0].as_slice(), [6u32].as_slice()), du.return_ty, e, s);
+    du.refresh_hash(dpool.ref);
+    var dunits = Vec<IirUnit>.new();
+    dunits.push(du);
+    var dcfg = tests.config(0u8, .llvm_ir_text);
+    dcfg.entry = null;
+    dcfg.info = dinfo.ref;
+    dcfg.target = TargetSpec.aarch64_apple_darwin();
+    let dplan = CguPlan.build(dunits, dcfg, dpool.ref);
+    let dir =
+        String
+            .from_utf8_vec(backend.compile_cgu(dplan.groups[0usize], dpool.ref, dcfg.ref).unwrap())
+            .unwrap();
+    std.panic.assert(dir.as_str().contains("define internal fastcc void @.witness"));
+    std.panic.assert(dir.as_str().contains("ptr sret([24 x i8]) align 8"));
+    dcfg.artifact = .native_object;
+    let dobj = backend.compile_cgu(dplan.groups[0usize], dpool.ref, dcfg.ref).unwrap();
+    std.panic.assert_eq(dobj.get(4usize), 0x0Cu8);
 }

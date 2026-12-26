@@ -34,6 +34,15 @@ impl CallSite {
         let value = attributes.parameter(ctx, param, result, index, attr)!;
         unsafe { api.LLVMAddCallSiteAttribute.get()(v.raw, index + 1u32, value) }
     }
+
+    pub fn return_attribute(self, attr: attributes.ParameterAttribute) -> !LlvmErr void {
+        let v = self.instruction;
+        let ctx = v.module.context.*;
+        let api = ctx.api.*;
+        let result = unsafe { api.LLVMTypeOf.get()(v.raw) }
+        let value = attributes.return_attr(ctx, result, attr)!;
+        unsafe { api.LLVMAddCallSiteAttribute.get()(v.raw, 0u32, value) }
+    }
 }
 
 impl:sites Builder {

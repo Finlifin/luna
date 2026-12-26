@@ -114,7 +114,9 @@ fn run_bounded(install: bool) {
         std.fs.write_slice(obj.as_str(), bytes.as_slice()).unwrap();
         var cc = Command.new("cc");
         let _ = cc.arg("-shared");
-        let _ = cc.arg("-Wl,-Bsymbolic");
+        inline if not build.target.is_macos() {
+            let _ = cc.arg("-Wl,-Bsymbolic");
+        }
         let _ = cc.arg(obj.as_str());
         let _ = cc.arg("-o");
         let _ = cc.arg(name.as_str());
@@ -140,7 +142,7 @@ fn probe_object(owner: *LlvmBackend, cfg: *luna_iir.CodegenConfig, include: bool
     if include {
         cont_rt.runtime(ctx.ref, m.ref, cfg.target.*).unwrap();
     }
-    probe.harness(ctx.ref, m.ref).unwrap();
+    probe.harness(ctx.ref, m.ref, cfg.target.*).unwrap();
     session.compile(api.ref, m, cfg).unwrap()
 }
 

@@ -79,6 +79,7 @@ impl:dynamic Writer {
         var param_idx = 0u32;
         if indirect_ret {
             thunk.frame.result_address = addr_of(thunk.ir.param(.pointer, 0u32));
+            abi.parameter(m.ctx.*, ret_plan, m.cfg.*.target.*, 0u32, f, null, .foreign = false)!;
             param_idx = 1u32;
         }
         let erased_ptr = thunk.ir.param(.pointer, param_idx);
@@ -99,6 +100,7 @@ impl:dynamic Writer {
             let plan = explicit_plans.get(i).unwrap();
             let p_kind = explicit_kinds.get(i).unwrap();
             let p_core = explicit_cores.get(i).unwrap();
+            abi.parameter(m.ctx.*, plan, m.cfg.*.target.*, param_idx, f, null, .foreign = false)!;
             let raw_arg = thunk.ir.param(plan.wire_ty, param_idx);
             param_idx += 1u32;
             let val = if plan.class == .indirect_byval {
@@ -126,7 +128,16 @@ impl:dynamic Writer {
 
         let result =
             thunk
-                .invoke_abi(null, name.as_str(), target_conv, null, ret, args.as_slice(), reps.as_slice(), null)!;
+                .invoke_abi(
+                    null,
+                    name.as_str(),
+                    target_conv,
+                    null,
+                    ret,
+                    args.as_slice(),
+                    reps.as_slice(),
+                    null,
+                )!;
         thunk.finish(result);
         f
     }
@@ -210,7 +221,8 @@ impl:dynamic Writer {
             let env_layout = m.layout(env_core)!;
             let a = env_layout.align.as(u64).max(1u64);
             frame_bytes += (a - frame_bytes % a) % a;
-            captured_envs.push(CapturedEnvField { core: env_core, kind: env_kind, byte_offset: frame_bytes });
+            captured_envs
+                .push(CapturedEnvField { core: env_core, kind: env_kind, byte_offset: frame_bytes });
             env_vals.push(env_val);
             frame_bytes += env_kind.byte_size(m.bits());
         }
@@ -227,7 +239,9 @@ impl:dynamic Writer {
             self.ir.put_at_byte(frame_slot.ptr, frame_bytes, subject_ptr, 0u64)!;
             for i in 0usize..captured_envs.len() {
                 let field = captured_envs.get(i).unwrap();
-                self.ir.put_at_byte(frame_slot.ptr, frame_bytes, env_vals.get(i).unwrap(), field.byte_offset)!;
+                self
+                    .ir
+                    .put_at_byte(frame_slot.ptr, frame_bytes, env_vals.get(i).unwrap(), field.byte_offset)!;
             }
             emit_fn.pointer(frame_slot.ptr)
         }
@@ -302,6 +316,7 @@ impl:dynamic Writer {
             args.set(target, value);
             reps.set(target, m.abi(param_core, kind_of(value), .flurry_fast, false)!);
         }
+
         -- Validate any quote-binding local slots recorded on the call site.
         for j in c.bindings.start_usize()..c.bindings.end_usize() {
             let raw_local = u.extra_slice()[j].*;
@@ -313,7 +328,17 @@ impl:dynamic Writer {
             args.push(emit_fn.pointer(self.rt.active.*.unwrap()));
             reps.push(abi.direct(.pointer));
         }
-        self.invoke_abi(id, "", .flurry_fast, fnptr, self.frame.core(id)!, args.as_slice(), reps.as_slice(), null)
+        self
+            .invoke_abi(
+                id,
+                "",
+                .flurry_fast,
+                fnptr,
+                self.frame.core(id)!,
+                args.as_slice(),
+                reps.as_slice(),
+                null,
+            )
     }
 }
 

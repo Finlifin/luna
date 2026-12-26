@@ -27,8 +27,21 @@ fn tool(api: *Llvm, name: str) -> !LlvmErr String {
     let expected = std.fmt.format("LLVM version {}.{}.{}\n", major, minor, patch);
     return String.from_str(name) while compatible(name, expected.as_str());
     let versioned = std.fmt.format("{}-{}", name, major);
-    return error LlvmErr.Unsupported while not compatible(versioned.as_str(), expected.as_str());
-    versioned
+    return versioned while compatible(versioned.as_str(), expected.as_str());
+    inline if build.target.is_macos() {
+        let brew_paths =
+            [
+                std.fmt.format("/opt/homebrew/opt/llvm/bin/{}", name),
+                std.fmt.format("/opt/homebrew/opt/llvm@{}/bin/{}", major, name),
+                std.fmt.format("/usr/local/opt/llvm/bin/{}", name),
+                std.fmt.format("/usr/local/opt/llvm@{}/bin/{}", major, name),
+            ];
+        for i in 0usize..brew_paths.as_slice().len() {
+            let candidate = brew_paths[i].as_str();
+            return String.from_str(candidate) while compatible(candidate, expected.as_str());
+        }
+    }
+    error LlvmErr.Unsupported
 }
 
 struct ToolInput {
@@ -43,8 +56,10 @@ impl ToolInput {
             let name = std.fmt.format(".llvm-kit-{}-{}", std.process.id(), i);
             let dir = std.path.join_paths(base.as_str(), name.as_str());
             std.fs.mkdir(dir.as_str(), .mode = 448u32)! {
-                .Os(17i64) => continue,
-                _ => return error LlvmErr.Emit,
+                e => {
+                    continue while e.kind() == std.io.IoErrKind.already_exists;
+                    return error LlvmErr.Emit;
+                },
             }
             let path = std.path.join_paths(dir.as_str(), "input.bc");
             return Self { directory: dir.into_string(), path: path.into_string() }

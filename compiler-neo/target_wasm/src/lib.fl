@@ -49,6 +49,7 @@ pub use module.{
     WasmImportDesc,
     WasmModule,
     WasmTableDesc,
+    validate_wasm_binary,
     verify_wasm_binary_header,
 }
 pub use types.{

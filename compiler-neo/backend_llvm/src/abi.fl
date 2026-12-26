@@ -117,8 +117,48 @@ fn direct(ty: LlvmTypeKind) -> CAbiParamPlan {
     CAbiParamPlan { class: .direct_reg, byte_size: 0u64, align: 1u32, wire_ty: ty }
 }
 
+fn needs_small_int_ext(
+    plan: CAbiParamPlan,
+    target: TargetSpec,
+    foreign: bool,
+) -> ?llvm_kit.ParameterAttribute {
+    return null while not foreign or plan.class != .direct_reg;
+    return null while target.arch != .aarch64 or target.os != .macos;
+    if plan.wire_ty is .integer(w) do {
+        if w < 32u32 {
+            return if plan.signed {
+                llvm_kit.ParameterAttribute.signext
+            } else {
+                llvm_kit.ParameterAttribute.zeroext
+            }
+        }
+    }
+    null
+}
+
+fn result_attr(
+    plan: CAbiParamPlan,
+    target: TargetSpec,
+    def: ?llvm_kit.Function,
+    site: ?llvm_kit.CallSite,
+    .foreign: bool = true,
+) -> !LlvmBackendErr void {
+    let attr? = needs_small_int_ext(plan, target, foreign) else { return; }
+    if def is f? do {
+        f.return_attribute(attr)! {
+            _ => return error LlvmBackendErr.VerificationFailed,
+        }
+    }
+    if site is c? do {
+        c.return_attribute(attr)! {
+            _ => return error LlvmBackendErr.VerificationFailed,
+        }
+    }
+}
+
 -- Native AArch64 and Win64 callees receive a pointer to the caller's copy.
 -- SysV uses byval and the stack copy is materialized by the target backend.
+-- Darwin AAPCS64 extends sub-32-bit C integer parameters via signext/zeroext.
 fn parameter(
     ctx: *llvm_kit.Context,
     plan: CAbiParamPlan,
@@ -128,6 +168,19 @@ fn parameter(
     site: ?llvm_kit.CallSite,
     .foreign: bool = true,
 ) -> !LlvmBackendErr void {
+    if needs_small_int_ext(plan, target, foreign) is ext? do {
+        if def is f? do {
+            f.parameter_attribute(index, ext)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+        }
+        if site is c? do {
+            c.parameter_attribute(index, ext)! {
+                _ => return error LlvmBackendErr.VerificationFailed,
+            }
+        }
+        return;
+    }
     return while plan.class != .indirect_sret and plan.class != .indirect_byval;
 
     let storage = ctx.array(ctx.integer(8u32).unwrap(), plan.byte_size).unwrap();
@@ -144,7 +197,9 @@ fn parameter(
     for i in 0usize..2usize {
         continue while i == 0usize
             and plan.class == .indirect_byval
-            and (not foreign or target.arch == .aarch64 or (target.arch == .x86_64 and target.os == .windows));
+            and (not foreign
+                or target.arch == .aarch64
+                or (target.arch == .x86_64 and target.os == .windows));
         if def is f? do {
             f.parameter_attribute(index, attrs[i].*)! {
                 _ => return error LlvmBackendErr.VerificationFailed,
@@ -164,8 +219,13 @@ struct Classification {
     unaligned: bool = false,
     count: u32 = 0u32,
     lane: u32 = 0u32,
+    base_align: u32 = 0u32,
     homogeneous: bool = true,
     bf: bool = false,
+    is_vec: bool = false,
+    vec_width: u8 = 0u8,
+    vec_lanes: u8 = 0u8,
+    vec_real: bool = false,
 }
 
 impl:classify Program {
@@ -239,20 +299,55 @@ impl:classify Program {
             parts.unaligned.* = true;
         }
         let fp = ty.floating();
-        if parts.lane.* != 0u32 and parts.bf.* != (ty == .bfloat) {
-            parts.homogeneous.* = false;
+        let short_vec = if ty is .vector(v) do {
+            layout.size == 8u64 or layout.size == 16u64
+        } else {
+            false
         }
-
-        parts.bf.* = ty == .bfloat;
-        if not fp or (parts.lane.* != 0u32 and parts.lane.* != layout.size.as(u32)) {
+        if short_vec {
+            if ty is .vector(v) do {
+                if parts.count.* == 0u32 {
+                    parts.is_vec.* = true;
+                    parts.vec_width.* = v.width.as(u8);
+                    parts.vec_lanes.* = v.lanes.as(u8);
+                    parts.vec_real.* = v.real;
+                } else if not parts.is_vec.* or parts.lane.* != layout.size.as(u32) {
+                    parts.homogeneous.* = false;
+                } else if
+                    parts.vec_width.* != v.width.as(u8)
+                        or parts.vec_lanes.* != v.lanes.as(u8)
+                        or parts.vec_real.* != v.real
+                {
+                    -- Per AAPCS64 §5.9.5, short vectors of the same total bit width (64b or 128b)
+                    -- are homogeneous; normalize mixed element shapes to `<N x i8>`.
+                    parts.vec_width.* = 8u8;
+                    parts.vec_lanes.* = layout.size.as(u8);
+                    parts.vec_real.* = false;
+                }
+            }
+            parts.base_align.* = parts.base_align.*.max(layout.align);
+        } else if fp {
+            if parts.is_vec.* {
+                parts.homogeneous.* = false;
+            }
+            if parts.lane.* != 0u32 and parts.bf.* != (ty == .bfloat) {
+                parts.homogeneous.* = false;
+            }
+            parts.bf.* = ty == .bfloat;
+            if parts.lane.* != 0u32 and parts.lane.* != layout.size.as(u32) {
+                parts.homogeneous.* = false;
+            }
+            parts.base_align.* = parts.base_align.*.max(layout.align);
+        } else {
             parts.homogeneous.* = false;
         }
         parts.count.* += 1u32;
         parts.lane.* = layout.size.as(u32);
 
         for i in offset / 8u64..((offset + layout.size + 7u64) / 8u64) {
+            break while i >= 8u64;
             let bit = 1u8.wrapping_shl(i.as(u32));
-            if fp {
+            if fp or short_vec {
                 parts.fp.* = builtin.math.bit_or(parts.fp.*, bit);
             } else {
                 parts.integer.* = builtin.math.bit_or(parts.integer.*, bit);
@@ -275,7 +370,7 @@ impl:classify Program {
                 align: 1u32,
                 wire_ty: ty,
                 signed: is_signed,
-            };
+            }
         }
 
         let layout = self.layout(core)!;
@@ -295,7 +390,7 @@ impl:classify Program {
                     align: layout.align,
                     wire_ty: .integer(size.as(u32) * 8u32),
                     signed: is_signed,
-                };
+                }
             }
             if size <= 16u64 {
                 return CAbiParamPlan {
@@ -304,7 +399,7 @@ impl:classify Program {
                     align: layout.align,
                     wire_ty: .registers { bytes: size.as(u32), mask: 0u8, lane: null },
                     signed: is_signed,
-                };
+                }
             }
             return CAbiParamPlan {
                 class: if result { .indirect_sret } else { .indirect_byval },
@@ -312,7 +407,7 @@ impl:classify Program {
                 align: layout.align,
                 wire_ty: .pointer,
                 signed: is_signed,
-            };
+            }
         }
 
         let target = target_abi(self.cfg.*.target.*, cc);
@@ -322,7 +417,7 @@ impl:classify Program {
             plan.wire_ty = .integer(layout.size.as(u32) * 8u32);
         }
 
-        return plan while layout.size == 0u64 or layout.size > 32u64;
+        return plan while layout.size == 0u64 or layout.size > 64u64;
         var parts = Classification {}
         self.classify_fields(core, 0u64, parts.ref, 0u32)!;
         let size = layout.size.as(u32);
@@ -332,7 +427,16 @@ impl:classify Program {
                 plan.wire_ty = .pointer;
             } else if size <= 16u32 {
                 let fp = builtin.math.bit_and(parts.fp, builtin.math.bit_xor(parts.integer, 3u8));
-                if size == 2u32 and fp != 0u8 {
+                if size == 16u32 and parts.is_vec and parts.count == 1u32 and parts.lane == 16u32 {
+                    plan.wire_ty =
+                        .vector(
+                            types.VectorShape {
+                                width: parts.vec_width.as(u32),
+                                lanes: parts.vec_lanes.as(u32),
+                                real: parts.vec_real,
+                            },
+                        );
+                } else if size == 2u32 and fp != 0u8 {
                     plan.wire_ty = if parts.bf { .bfloat } else { .half }
                 } else if fp != 0u8 {
                     plan.wire_ty = .registers { bytes: size, mask: fp, lane: null }
@@ -343,17 +447,29 @@ impl:classify Program {
         if
             target.arch == .aarch64
                 and parts.homogeneous
+                and not parts.unaligned
+                and layout.align >= parts.base_align
+                and parts.count >= 1u32
                 and parts.count <= 4u32
                 and parts.lane * parts.count == size
         {
             plan.class = .direct_reg;
-            let lane: llvm_kit.FloatKind = parts.lane match {
-                2u32 => if parts.bf { .bfloat } else { .half },
-                4u32 => .single,
-                8u32 => .double,
-                _ => return error LlvmBackendErr.VerificationFailed,
+            if parts.is_vec {
+                plan.wire_ty = .hva {
+                    count: parts.count.as(u8),
+                    width: parts.vec_width,
+                    lanes: parts.vec_lanes,
+                    real: parts.vec_real,
+                }
+            } else {
+                let lane: llvm_kit.FloatKind = parts.lane match {
+                    2u32 => if parts.bf { .bfloat } else { .half },
+                    4u32 => .single,
+                    8u32 => .double,
+                    _ => return error LlvmBackendErr.VerificationFailed,
+                }
+                plan.wire_ty = .registers { bytes: size, mask: 0u8, lane: lane }
             }
-            plan.wire_ty = .registers { bytes: size, mask: 0u8, lane: lane }
         }
         plan
     }
@@ -375,8 +491,11 @@ impl:abi_values IrEmit {
         }
         if src_k.is_bytes() {
             let n = src_k.byte_size(bits);
-            if (k matches .registers { bytes: _, mask: _, lane: _ }) {
-                let padded = n.max(16u64).as(u32);
+            if
+                (k matches .registers { bytes: _, mask: _, lane: _ })
+                    or (k matches .hva { count: _, width: _, lanes: _, real: _ })
+            {
+                let padded = n.max(k.byte_size(bits)).max(16u64).as(u32);
                 let slot = self.alloc_slot(.aggregate(padded * 8u32));
                 self.zero_mem(slot.ptr, padded.as(u64));
                 self.copy_mem(slot.ptr, self.byte_ptr(v), n);
@@ -393,8 +512,11 @@ impl:abi_values IrEmit {
         }
         if k.is_bytes() {
             let n = k.byte_size(bits);
-            let alloc_bytes = if (src_k matches .registers { bytes: _, mask: _, lane: _ }) {
-                n.max(16u64)
+            let alloc_bytes = if
+                (src_k matches .registers { bytes: _, mask: _, lane: _ })
+                    or (src_k matches .hva { count: _, width: _, lanes: _, real: _ })
+            {
+                n.max(src_k.byte_size(bits)).max(16u64)
             } else {
                 n.max(src_k.byte_size(bits))
             }
@@ -413,6 +535,8 @@ impl:abi_values IrEmit {
         if
             (src_k matches .registers { bytes: _, mask: _, lane: _ })
                 or (k matches .registers { bytes: _, mask: _, lane: _ })
+                or (src_k matches .hva { count: _, width: _, lanes: _, real: _ })
+                or (k matches .hva { count: _, width: _, lanes: _, real: _ })
         {
             let padded = (a.max(b) + 7u32) / 8u32;
             let bytes = padded.max(16u32);

@@ -100,6 +100,7 @@ impl:closures Writer {
         var index = 0u32;
         if indirect_ret {
             child.frame.result_address = addr_of(child.ir.param(.pointer, 0u32));
+            abi.parameter(m.ctx.*, result_plan, m.cfg.*.target.*, 0u32, f, null, .foreign = false)!;
             index += 1u32;
         }
         let context: ?PtrRef = if k == .pointer {
@@ -115,6 +116,7 @@ impl:closures Writer {
             let ty = param_kinds.get(i).unwrap();
             continue while ty == .unit_type;
             let plan = param_plans.get(i).unwrap();
+            abi.parameter(m.ctx.*, plan, m.cfg.*.target.*, index, f, null, .foreign = false)!;
             let raw_arg = child.ir.param(plan.wire_ty, index);
             let val = if plan.class == .indirect_byval {
                 child.ir.load(ty, addr_of(raw_arg))
@@ -242,6 +244,16 @@ impl:closures Writer {
                         )!,
                 );
         }
-        self.invoke_abi(id, "", .flurry_fast, code, self.frame.core(id)!, args.as_slice(), reps.as_slice(), null)
+        self
+            .invoke_abi(
+                id,
+                "",
+                .flurry_fast,
+                code,
+                self.frame.core(id)!,
+                args.as_slice(),
+                reps.as_slice(),
+                null,
+            )
     }
 }

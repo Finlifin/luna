@@ -63,7 +63,7 @@ fn triple(target: TargetSpec) -> !LlvmErr String {
     }
 }
 
-fn compile(api: *Llvm, module: llvm_kit.Module, cfg: *CodegenConfig) -> !LlvmErr Vec<u8> {
+fn create_machine(api: *Llvm, cfg: *CodegenConfig) -> &api !LlvmErr TargetMachine {
     let name = triple(cfg.target.*)!;
     let options = TargetOptions {
         triple: name.as_str(),
@@ -71,8 +71,15 @@ fn compile(api: *Llvm, module: llvm_kit.Module, cfg: *CodegenConfig) -> !LlvmErr
         features: cfg.target_features.*,
         opt_level: if cfg.opt_size.* > 0u8 { 2u8 } else { cfg.opt_level.* },
     }
+    TargetMachine.create(api, options)
+}
 
-    let machine = TargetMachine.create(api, options)!;
+fn finish(
+    api: *Llvm,
+    machine: *TargetMachine,
+    module: llvm_kit.Module,
+    cfg: *CodegenConfig,
+) -> !LlvmErr Vec<u8> {
     machine.configure(module.ref)!;
     module.verify()!;
     let (major, _, _) = api.version();
@@ -111,4 +118,9 @@ fn compile(api: *Llvm, module: llvm_kit.Module, cfg: *CodegenConfig) -> !LlvmErr
         _ => return error LlvmErr.Unsupported,
     }
     bytes
+}
+
+fn compile(api: *Llvm, module: llvm_kit.Module, cfg: *CodegenConfig) -> !LlvmErr Vec<u8> {
+    let machine = create_machine(api, cfg)!;
+    finish(api, machine.ref, module, cfg)
 }

@@ -64,7 +64,7 @@ use std.process.Command;
 
 fn config(opt: u8, artifact: ArtifactKind) -> CodegenConfig {
     CodegenConfig {
-        target: TargetSpec.host_x86_64_linux(),
+        target: TargetSpec.host(),
         opt_level: opt,
         artifact: artifact,
         debug: .none,
@@ -229,14 +229,15 @@ fn signed_operation(op: luna_body_ir.RawOp, x: i64, y: i64, expected: i32) {
 }
 
 test checked_integers_trap_at_both_optimization_levels {
+    let trap_code: i32 = inline if build.target.is_arch(.aarch64) { 133i32 } else { 132i32 }
     let division = [luna_body_ir.RawOp.int_div_trunc, luna_body_ir.RawOp.int_rem_trunc];
     for op in division {
-        signed_operation(op, 42i64, 0i64, 132i32);
-        signed_operation(op, -2147483648i64, -1i64, 132i32);
+        signed_operation(op, 42i64, 0i64, trap_code);
+        signed_operation(op, -2147483648i64, -1i64, trap_code);
     }
-    signed_operation(luna_body_ir.RawOp.int_add, 2147483647i64, 1i64, 132i32);
-    signed_operation(luna_body_ir.RawOp.int_sub, -2147483648i64, 1i64, 132i32);
-    signed_operation(luna_body_ir.RawOp.int_mul, 1073741824i64, 2i64, 132i32);
+    signed_operation(luna_body_ir.RawOp.int_add, 2147483647i64, 1i64, trap_code);
+    signed_operation(luna_body_ir.RawOp.int_sub, -2147483648i64, 1i64, trap_code);
+    signed_operation(luna_body_ir.RawOp.int_mul, 1073741824i64, 2i64, trap_code);
     signed_operation(luna_body_ir.RawOp.int_div_trunc, -84i64, -2i64, 42i32);
 }
 
@@ -251,23 +252,25 @@ test logical_not_supports_wide_bitvec_widths {
         let bv_ty = TypeId.from_term(pool.ref, bv_term).unwrap();
         u.return_ty = bv_ty;
         u.locals.push(luna_pool.TypeRef.pure_core(bv_term));
-        u.params.push(
-            luna_iir.IirParam {
-                local: luna_body_ir.LocalIdx.from_index(0usize),
-                ty: bv_ty,
-                env: RuntimeEnvId.empty,
-                ptr_attrs: luna_iir.PointerParamAttrs {
-                    noalias: false,
-                    readonly: false,
-                    writeonly: false,
-                    nocapture: false,
-                    nonnull: false,
-                    dereferenceable: false,
-                    _pad: 0u2,
+        u
+            .params
+            .push(
+                luna_iir.IirParam {
+                    local: luna_body_ir.LocalIdx.from_index(0usize),
+                    ty: bv_ty,
+                    env: RuntimeEnvId.empty,
+                    ptr_attrs: luna_iir.PointerParamAttrs {
+                        noalias: false,
+                        readonly: false,
+                        writeonly: false,
+                        nocapture: false,
+                        nonnull: false,
+                        dereferenceable: false,
+                        _pad: 0u2,
+                    },
+                    by_move: false,
                 },
-                by_move: false,
-            },
-        );
+            );
         u.behavior.terminates = true;
         let span = ItemRelSpan.direct(1u32, 1u32).unwrap();
         let local_raw = luna_body_ir.LocalIdx.from_index(0usize).unwrap().raw_u32().as(u64);
@@ -287,7 +290,7 @@ test logical_not_supports_wide_bitvec_widths {
                 std.panic.panic("compile_cgu failed for bits={}: {}", bits, e'tag_name);
                 Vec<u8>.new()
             },
-        };
+        }
         let ir = String.from_utf8_vec(ir_bytes).unwrap();
         let expect_xor = std.fmt.format("xor i{}", bits);
         if not ir.as_str().contains(expect_xor.as_str()) {
@@ -306,8 +309,18 @@ test logical_not_supports_wide_bitvec_widths {
     let raw = u.append(RawIirOp.lit_u64, 0xFFFF_FFFF_FFFF_FFD5u64, u64_ty, env, span);
     let to_bv = u.encode([raw].as_slice(), [3u32].as_slice());
     let bits = u.append(RawIirOp.unary_conv, to_bv, bv64_ty, env, span);
-    let inv = u.append(RawIirOp.not_op, u.encode([bits].as_slice(), Slice<u32>.empty()), bv64_ty, env, span);
-    let as_u64 = u.append(RawIirOp.unary_conv, u.encode([inv].as_slice(), [0u32].as_slice()), u64_ty, env, span);
-    u.root = u.append(RawIirOp.unary_conv, u.encode([as_u64].as_slice(), [2u32].as_slice()), u.return_ty, env, span);
+    let inv =
+        u.append(RawIirOp.not_op, u.encode([bits].as_slice(), Slice<u32>.empty()), bv64_ty, env, span);
+    let as_u64 =
+        u.append(RawIirOp.unary_conv, u.encode([inv].as_slice(), [0u32].as_slice()), u64_ty, env, span);
+    u.root =
+        u
+            .append(
+                RawIirOp.unary_conv,
+                u.encode([as_u64].as_slice(), [2u32].as_slice()),
+                u.return_ty,
+                env,
+                span,
+            );
     emit_data.execute(pool.ref, u, 42i32);
 }

@@ -91,13 +91,20 @@ fn runtime_api(t: RuntimeTypes, m: *Module) -> &(t, m) !LlvmErr RuntimeApi {
 }
 
 fn runtime(ctx: *Context, m: *Module, target: TargetSpec) -> !LlvmErr void {
-    return error LlvmErr.Unsupported while target.os != .linux
-        or target.object_format != .elf
+    let linux_elf = target.os == .linux and target.object_format == .elf;
+    let macos_macho = target.os == .macos and target.object_format == .mach_o;
+    return error LlvmErr.Unsupported while (not linux_elf and not macos_macho)
         or target.pointer_bits != 64u8
         or target.endian != .little;
     let amd = target.arch == .x86_64;
     return error LlvmErr.Unsupported while not amd and target.arch != .aarch64;
-    m.set_inline_asm(if amd { rt_switch.switch_amd64() } else { rt_switch.switch_aarch64() });
+    let asm_src = when {
+        macos_macho and amd => rt_switch.switch_amd64_darwin(),
+        macos_macho => rt_switch.switch_aarch64_darwin(),
+        amd => rt_switch.switch_amd64(),
+        else => rt_switch.switch_aarch64(),
+    }
+    m.set_inline_asm(asm_src);
     let drop_cc = if amd { llvm_kit.CallingConvention.cold } else { llvm_kit.CallingConvention.c }
 
     let t = RuntimeTypes.new(ctx)!;
@@ -128,7 +135,7 @@ fn runtime(ctx: *Context, m: *Module, target: TargetSpec) -> !LlvmErr void {
     let fn_cont_prepare = declare(m, "flurry_cont_prepare", null, [t.ptr, t.ptr, t.i64].as_slice())!;
     let fn_cont_continue = declare(m, "flurry_cont_continue", t.ptr, [t.ptr, t.ptr, t.ptr].as_slice())!;
 
-    let (fn_stack_acquire, fn_stack_release) = stacks(ctx, m, t, api.cont_swap_pool)!;
+    let (fn_stack_acquire, fn_stack_release) = stacks(ctx, m, t, api.cont_swap_pool, target)!;
     let g_switch_frame_bytes =
         m
             .global_constant(
@@ -197,6 +204,7 @@ fn stacks(
     m: *Module,
     t: RuntimeTypes,
     swap: Function,
+    target: TargetSpec,
 ) -> &(ctx, m, t) !LlvmErr Tuple<Function, Function> {
     let fn_getpagesize = declare(m, "getpagesize", t.i32, Slice<Ty>.empty())!;
     let fn_mmap = declare(m, "mmap", t.ptr, [t.ptr, t.i64, t.i32, t.i32, t.i32, t.i64].as_slice())!;
@@ -209,6 +217,11 @@ fn stacks(
         declare(m, "flurry_stack_release", null, [t.ptr, t.ptr, t.i64, t.ptr].as_slice())!;
     let g_slots = m.global_variable(fn_stack_acquire.zero(ctx.array(t.ptr, rt_stack.CACHE_SLOTS)!)!)!;
     g_slots.alignment(64u32)!;
+    let map_flags = if target.os == .macos or target.os == .freebsd {
+        rt_stack.MAP_PRIVATE_ANONYMOUS_BSD
+    } else {
+        rt_stack.MAP_PRIVATE_ANONYMOUS_LINUX
+    }
     rt_stack.build_flurry_cont_swap_pool(t, swap)!;
     rt_stack
         .build_flurry_stack_acquire(
@@ -219,6 +232,7 @@ fn stacks(
             fn_mmap,
             fn_mprotect,
             fn_munmap,
+            map_flags,
         )!;
     rt_stack.build_flurry_stack_release(t, fn_stack_release, g_slots, fn_getpagesize, fn_munmap)!;
     (fn_stack_acquire, fn_stack_release)

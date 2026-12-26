@@ -1,8 +1,9 @@
 use llvm_kit.{Context, Function, LlvmErr, Module, Type as Ty}
+use luna_base.TargetSpec;
 use runtime_abi.RuntimeTypes;
 use std.prelude.*;
 
-fn harness(ctx: *Context, m: *Module) -> !LlvmErr void {
+fn harness(ctx: *Context, m: *Module, target: TargetSpec) -> !LlvmErr void {
     let t = RuntimeTypes.new(ctx)!;
     let api = cont_rt.runtime_api(t, m)!;
 
@@ -10,8 +11,13 @@ fn harness(ctx: *Context, m: *Module) -> !LlvmErr void {
     let fn_acquire = m.declare("acquire", t.ptr, args_acquire.as_slice(), .reuse = true)!;
     let args_release = [t.ptr, t.ptr, t.i64, t.ptr];
     let fn_release = m.procedure("release", args_release.as_slice(), .reuse = true)!;
+    let drop_cc = if target.arch == .x86_64 {
+        llvm_kit.CallingConvention.cold
+    } else {
+        llvm_kit.CallingConvention.c
+    }
     let args_destroy = [t.ptr, t.i32, t.ptr];
-    let fn_destroy = m.procedure("destroy", args_destroy.as_slice(), .convention = .cold, .reuse = true)!;
+    let fn_destroy = m.procedure("destroy", args_destroy.as_slice(), .convention = drop_cc, .reuse = true)!;
 
     let args_body = [t.ptr, t.ptr, t.ptr];
     let fn_body = m.procedure("body", args_body.as_slice(), .reuse = true)!;

@@ -98,6 +98,13 @@ impl LlvmBackend {
         let module = context.module("luna")! {
             _ => return error LlvmBackendErr.EmitFailed,
         }
+        let machine = session.create_machine(api.ref, cfg)! {
+            .Unsupported or .Target => return error LlvmBackendErr.UnsupportedTarget,
+            _ => return error LlvmBackendErr.EmitFailed,
+        }
+        machine.configure(module.ref)! {
+            _ => return error LlvmBackendErr.EmitFailed,
+        }
         if runtime {
             cont_rt.runtime(context.ref, module.ref, cfg.target.*)! {
                 .Unsupported => return error LlvmBackendErr.UnsupportedTarget,
@@ -116,7 +123,7 @@ impl LlvmBackend {
                 )!;
         }
 
-        session.compile(api.ref, module, cfg)! {
+        session.finish(api.ref, machine.ref, module, cfg)! {
             .Malformed => return error LlvmBackendErr.VerificationFailed,
             .Unsupported or .Target => return error LlvmBackendErr.UnsupportedTarget,
             _ => return error LlvmBackendErr.EmitFailed,

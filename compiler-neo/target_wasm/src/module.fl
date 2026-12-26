@@ -8,7 +8,7 @@
 -}
 use encode.WasmFuncBody;
 use errors.WasmErr;
-use leb128.{try_checked_u32_len, try_encode_sleb32, try_encode_sleb64, try_encode_uleb32}
+use leb128.{decode_uleb32, try_checked_u32_len, try_encode_sleb32, try_encode_sleb64, try_encode_uleb32}
 use luna_base.{ExtraSlice, deliver_domain_alloc, str_as_bytes}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
@@ -186,6 +186,8 @@ where
     data_bytes: Vec<u8, .A = A, .allocator = allocator>,
     types: Vec<FuncType, .A = A, .allocator = allocator>,
     imports: Vec<WasmImport, .A = A, .allocator = allocator>,
+    imported_func_types: Vec<WasmTypeId, .A = A, .allocator = allocator>,
+    imported_table_elem_tys: Vec<RefType, .A = A, .allocator = allocator>,
     imported_func_count: u32,
     imported_table_count: u32,
     imported_memory_count: u32,
@@ -300,6 +302,8 @@ where
             data_bytes: Vec<u8, .A = A, .allocator = alloc>.new(),
             types: Vec<FuncType, .A = A, .allocator = alloc>.new(),
             imports: Vec<WasmImport, .A = A, .allocator = alloc>.new(),
+            imported_func_types: Vec<WasmTypeId, .A = A, .allocator = alloc>.new(),
+            imported_table_elem_tys: Vec<RefType, .A = A, .allocator = alloc>.new(),
             imported_func_count: 0u32,
             imported_table_count: 0u32,
             imported_memory_count: 0u32,
@@ -505,8 +509,14 @@ where
         let field_slice = self.try_intern_bytes(str_as_bytes(field_name))!;
         self.imports.try_push(WasmImport { module_name: mod_slice, field_name: field_slice, desc: desc })!;
         desc match {
-            .func(_) => self.imported_func_count.* += 1u32,
-            .table { elem_ty: _, limits: _ } => self.imported_table_count.* += 1u32,
+            .func(tid) => {
+                self.imported_func_types.try_push(tid)!;
+                self.imported_func_count.* += 1u32;
+            },
+            .table { elem_ty, limits: _ } => {
+                self.imported_table_elem_tys.try_push(elem_ty)!;
+                self.imported_table_count.* += 1u32;
+            },
             .memory(_) => self.imported_memory_count.* += 1u32,
             .global { ty: _, mutable: _ } => self.imported_global_count.* += 1u32,
         }
@@ -652,7 +662,18 @@ where
     }
 
     pub fn set_start(*self, func_id: WasmFuncId) -> !WasmErr void {
-        return error WasmErr.InvalidFuncIndex while func_id.index() >= self.total_func_count();
+        let idx = func_id.index();
+        return error WasmErr.InvalidFuncIndex while idx >= self.total_func_count();
+        let imp_n = self.imported_func_count.*.as(usize);
+        let type_id = if idx < imp_n {
+            self.imported_func_types.get(idx).unwrap()
+        } else {
+            self.func_type_indices.get(idx - imp_n).unwrap()
+        }
+        let ft? = self.types.get(type_id.index()) else { return error WasmErr.InvalidTypeIndex; }
+
+        -- Wasm Core 2.0 §2.5.7: start function MUST have signature `[] -> []`.
+        return error WasmErr.SignatureMismatch while ft.params.len() != 0u32 or ft.results.len() != 0u32;
         self.start_func.* = func_id;
     }
 
@@ -667,7 +688,17 @@ where
             self.build_outcomes(alloc, union_view(self.elem_funcs.buffer(), self.elements.buffer()))
                 and read(funcs),
     {
-        return error WasmErr.InvalidTableIndex while table_id.index() >= self.total_table_count();
+        let tidx = table_id.index();
+        return error WasmErr.InvalidTableIndex while tidx >= self.total_table_count();
+        let imp_t = self.imported_table_count.*.as(usize);
+        let elem_ty = if tidx < imp_t {
+            self.imported_table_elem_tys.get(tidx).unwrap()
+        } else {
+            self.tables.get(tidx - imp_t).unwrap().elem_ty
+        }
+
+        -- Wasm Core 2.0 §3.4.5: active funcref element segments MUST target a `funcref` table.
+        return error WasmErr.SignatureMismatch while elem_ty != RefType.funcref;
         let total_funcs = self.total_func_count();
         for i in 0usize..funcs.len() {
             return error WasmErr.InvalidFuncIndex while funcs[i].*.index() >= total_funcs;
@@ -1074,4 +1105,261 @@ where
     pub fn emit_binary(*self) -> !DecideAllocErr(alloc) !WasmErr Vec<u8, .A = A, .allocator = alloc> {
         deliver_domain_alloc<alloc>(WasmErr, self.try_emit_binary())
     }
+}
+
+fn read_u8(bytes: Slice<u8>, pos: usize, end: usize) -> !WasmErr Tuple<u8, usize> {
+    return error WasmErr.UnexpectedEof while pos >= end;
+    (bytes[pos].*, pos + 1usize)
+}
+
+fn validate_limits_wire(bytes: Slice<u8>, pos: usize, end: usize, is_memory: bool) -> !WasmErr usize {
+    let (flags, p0) = read_u8(bytes, pos, end)!;
+    return error WasmErr.InvalidLimits while flags != 0x00u8 and flags != 0x01u8;
+    let (min_v, p1) = decode_uleb32(bytes.slice(0usize, end).unwrap(), p0)!;
+    if is_memory {
+        if flags == 0x01u8 {
+            let (max_v, p2) = decode_uleb32(bytes.slice(0usize, end).unwrap(), p1)!;
+            let _ = MemoryLimits.new(min_v, max_v)!;
+            return p2;
+        }
+        let _ = MemoryLimits.unbounded(min_v)!;
+        return p1;
+    }
+    if flags == 0x01u8 {
+        let (max_v, p2) = decode_uleb32(bytes.slice(0usize, end).unwrap(), p1)!;
+        let _ = Limits.new(min_v, max_v)!;
+        return p2;
+    }
+    p1
+}
+
+fn validate_name_wire(bytes: Slice<u8>, pos: usize, end: usize) -> !WasmErr Tuple<usize, usize> {
+    let (len_u32, p0) = decode_uleb32(bytes.slice(0usize, end).unwrap(), pos)!;
+    let len = len_u32.as(usize);
+    return error WasmErr.UnexpectedEof while len > end - p0;
+    (p0, p0 + len)
+}
+
+fn slices_equal(bytes: Slice<u8>, a_start: usize, a_end: usize, b_start: usize, b_end: usize) -> bool {
+    let n = a_end - a_start;
+    return false while n != b_end - b_start;
+    for i in 0usize..n {
+        return false while bytes[a_start + i].* != bytes[b_start + i].*;
+    }
+    true
+}
+
+{-
+    Structural WebAssembly Core 2.0 binary validator:
+    checks 8-byte header, strictly ascending standard section order (`1..=11`),
+    exact section bounds, `Type`/`Import`/`Function`/`Table`/`Memory`/`Global`/
+    `Export`/`Start`/`Code` index spaces, `MemoryLimits`, `RefType`, export
+    uniqueness, `start` `[] -> []` signature, and `Function` == `Code` count.
+-}
+pub fn validate_wasm_binary(bytes: Slice<u8>) -> !WasmErr void {
+    return error WasmErr.UnexpectedEof while not verify_wasm_binary_header(bytes);
+    var pos = 8usize;
+    var last_std_sec: u8 = 0u8;
+
+    -- Track `[] -> []` eligibility per type index and type index per function.
+    var type_is_void_void = Vec<bool>.new();
+    var func_type_idx = Vec<u32>.new();
+    var total_tables = 0usize;
+    var total_memories = 0usize;
+    var total_globals = 0usize;
+    var defined_funcs = 0usize;
+    var code_bodies = 0usize;
+
+    while pos < bytes.len() {
+        let (sec_raw, p0) = read_u8(bytes, pos, bytes.len())!;
+        let sec_id? = SectionId.from_code(sec_raw) else { return error WasmErr.InvalidSectionId; }
+        let (sec_len_u32, p1) = decode_uleb32(bytes, p0)!;
+        let sec_len = sec_len_u32.as(usize);
+        return error WasmErr.UnexpectedEof while sec_len > bytes.len() - p1;
+        let sec_end = p1 + sec_len;
+
+        if sec_id != .custom {
+            return error WasmErr.InvalidSectionId while sec_raw <= last_std_sec;
+            last_std_sec = sec_raw;
+        }
+
+        let sec_slice = bytes.slice(0usize, sec_end).unwrap();
+        var cur = p1;
+        sec_id match {
+            .custom => {
+                let (_, p_after_name) = validate_name_wire(bytes, cur, sec_end)!;
+                cur = sec_end;
+                let _ = p_after_name;
+            },
+            .type_sec => {
+                let (cnt, p2) = decode_uleb32(sec_slice, cur)!;
+                cur = p2;
+                for _ in 0u32..cnt {
+                    let (tag, p3) = read_u8(bytes, cur, sec_end)!;
+                    return error WasmErr.SignatureMismatch while tag != 0x60u8;
+                    let (np, p4) = decode_uleb32(sec_slice, p3)!;
+                    cur = p4;
+                    for _ in 0u32..np {
+                        let (vt, p5) = read_u8(bytes, cur, sec_end)!;
+                        return error WasmErr.SignatureMismatch while ValType.from_code(vt).is_none();
+                        cur = p5;
+                    }
+                    let (nr, p6) = decode_uleb32(sec_slice, cur)!;
+                    cur = p6;
+                    for _ in 0u32..nr {
+                        let (vt, p7) = read_u8(bytes, cur, sec_end)!;
+                        return error WasmErr.SignatureMismatch while ValType.from_code(vt).is_none();
+                        cur = p7;
+                    }
+                    type_is_void_void.push(np == 0u32 and nr == 0u32);
+                }
+                return error WasmErr.UnexpectedEof while cur != sec_end;
+            },
+            .import_sec => {
+                let (cnt, p2) = decode_uleb32(sec_slice, cur)!;
+                cur = p2;
+                for _ in 0u32..cnt {
+                    let (_, p_mod_end) = validate_name_wire(bytes, cur, sec_end)!;
+                    let (_, p_fld_end) = validate_name_wire(bytes, p_mod_end, sec_end)!;
+                    let (kind, p3) = read_u8(bytes, p_fld_end, sec_end)!;
+                    cur = p3;
+                    kind match {
+                        0u8 => {
+                            let (tid, p4) = decode_uleb32(sec_slice, cur)!;
+                            return error WasmErr.InvalidTypeIndex while tid.as(usize)
+                                >= type_is_void_void.len();
+                            func_type_idx.push(tid);
+                            cur = p4;
+                        },
+                        1u8 => {
+                            let (rt, p4) = read_u8(bytes, cur, sec_end)!;
+                            return error WasmErr.SignatureMismatch while RefType.from_code(rt).is_none();
+                            cur = validate_limits_wire(bytes, p4, sec_end, false)!;
+                            total_tables += 1usize;
+                        },
+                        2u8 => {
+                            cur = validate_limits_wire(bytes, cur, sec_end, true)!;
+                            total_memories += 1usize;
+                        },
+                        3u8 => {
+                            let (vt, p4) = read_u8(bytes, cur, sec_end)!;
+                            return error WasmErr.SignatureMismatch while ValType.from_code(vt).is_none();
+                            let (mut_b, p5) = read_u8(bytes, p4, sec_end)!;
+                            return error WasmErr.SignatureMismatch while mut_b > 1u8;
+                            cur = p5;
+                            total_globals += 1usize;
+                        },
+                        _ => return error WasmErr.SignatureMismatch,
+                    }
+                }
+                return error WasmErr.UnexpectedEof while cur != sec_end;
+            },
+            .function_sec => {
+                let (cnt, p2) = decode_uleb32(sec_slice, cur)!;
+                cur = p2;
+                defined_funcs = cnt.as(usize);
+                for _ in 0u32..cnt {
+                    let (tid, p3) = decode_uleb32(sec_slice, cur)!;
+                    return error WasmErr.InvalidTypeIndex while tid.as(usize) >= type_is_void_void.len();
+                    func_type_idx.push(tid);
+                    cur = p3;
+                }
+                return error WasmErr.UnexpectedEof while cur != sec_end;
+            },
+            .table_sec => {
+                let (cnt, p2) = decode_uleb32(sec_slice, cur)!;
+                cur = p2;
+                for _ in 0u32..cnt {
+                    let (rt, p3) = read_u8(bytes, cur, sec_end)!;
+                    return error WasmErr.SignatureMismatch while RefType.from_code(rt).is_none();
+                    cur = validate_limits_wire(bytes, p3, sec_end, false)!;
+                    total_tables += 1usize;
+                }
+                return error WasmErr.UnexpectedEof while cur != sec_end;
+            },
+            .memory_sec => {
+                let (cnt, p2) = decode_uleb32(sec_slice, cur)!;
+                cur = p2;
+                for _ in 0u32..cnt {
+                    cur = validate_limits_wire(bytes, cur, sec_end, true)!;
+                    total_memories += 1usize;
+                }
+                return error WasmErr.UnexpectedEof while cur != sec_end;
+            },
+            .global_sec => {
+                let (cnt, p2) = decode_uleb32(sec_slice, cur)!;
+                cur = p2;
+                total_globals += cnt.as(usize);
+
+                -- Verify header of each global (full expr scan skipped to sec_end).
+                if cnt > 0u32 {
+                    let (vt, p3) = read_u8(bytes, cur, sec_end)!;
+                    return error WasmErr.SignatureMismatch while ValType.from_code(vt).is_none();
+                    let (mut_b, _) = read_u8(bytes, p3, sec_end)!;
+                    return error WasmErr.SignatureMismatch while mut_b > 1u8;
+                }
+                cur = sec_end;
+            },
+            .export_sec => {
+                let (cnt, p2) = decode_uleb32(sec_slice, cur)!;
+                cur = p2;
+                var exp_starts = Vec<usize>.new();
+                var exp_ends = Vec<usize>.new();
+                for _ in 0u32..cnt {
+                    let (ns, ne) = validate_name_wire(bytes, cur, sec_end)!;
+                    for ei in 0usize..exp_starts.len() {
+                        return error WasmErr.DuplicateExport while slices_equal(
+                            bytes,
+                            exp_starts.get(ei).unwrap(),
+                            exp_ends.get(ei).unwrap(),
+                            ns,
+                            ne,
+                        );
+                    }
+                    exp_starts.push(ns);
+                    exp_ends.push(ne);
+                    let (kind, p3) = read_u8(bytes, ne, sec_end)!;
+                    let (idx, p4) = decode_uleb32(sec_slice, p3)!;
+                    let i_us = idx.as(usize);
+                    kind match {
+                        0u8 => return error WasmErr.InvalidFuncIndex while i_us >= func_type_idx.len(),
+                        1u8 => return error WasmErr.InvalidTableIndex while i_us >= total_tables,
+                        2u8 => return error WasmErr.InvalidMemoryIndex while i_us >= total_memories,
+                        3u8 => return error WasmErr.InvalidGlobalIndex while i_us >= total_globals,
+                        _ => return error WasmErr.SignatureMismatch,
+                    }
+                    cur = p4;
+                }
+                return error WasmErr.UnexpectedEof while cur != sec_end;
+            },
+            .start_sec => {
+                let (fid, p2) = decode_uleb32(sec_slice, cur)!;
+                return error WasmErr.UnexpectedEof while p2 != sec_end;
+                let f_us = fid.as(usize);
+                return error WasmErr.InvalidFuncIndex while f_us >= func_type_idx.len();
+                let tid = func_type_idx.get(f_us).unwrap().as(usize);
+                return error WasmErr.SignatureMismatch while not type_is_void_void.get(tid).unwrap();
+                cur = p2;
+            },
+            .code_sec => {
+                let (cnt, p2) = decode_uleb32(sec_slice, cur)!;
+                cur = p2;
+                code_bodies = cnt.as(usize);
+                for _ in 0u32..cnt {
+                    let (body_sz, p3) = decode_uleb32(sec_slice, cur)!;
+                    let sz = body_sz.as(usize);
+                    return error WasmErr.UnexpectedEof while sz == 0usize or sz > sec_end - p3;
+                    return error WasmErr.InvalidControlNesting while bytes[p3 + sz - 1usize].* != OP_END;
+                    cur = p3 + sz;
+                }
+                return error WasmErr.UnexpectedEof while cur != sec_end;
+            },
+            .element_sec or .data_sec => {
+                cur = sec_end;
+            },
+        }
+        pos = sec_end;
+    }
+
+    return error WasmErr.SignatureMismatch while defined_funcs != code_bodies;
 }

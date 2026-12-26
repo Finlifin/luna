@@ -110,33 +110,41 @@ fn lookup(api: *Llvm, arch: str, triple: c.ConstPtr<u8>) -> !LlvmErr Handle {
     target.ok_or(LlvmErr.Target)
 }
 
+fn arch_for_triple(name: str) -> ?str {
+    when {
+        name.starts_with("x86_64-")
+            or name.starts_with("i386-")
+            or name.starts_with("i486-")
+            or name.starts_with("i586-")
+            or name.starts_with("i686-") => "X86",
+        name.starts_with("aarch64-") or name.starts_with("aarch64_be-") or name.starts_with("arm64-") or name.starts_with("arm64e-") => "AArch64",
+        name.starts_with("arm") or name.starts_with("thumb") => "ARM",
+        name.starts_with("riscv32-") or name.starts_with("riscv64-") => "RISCV",
+        name.starts_with("wasm32-") or name.starts_with("wasm64-") => "WebAssembly",
+        else => null,
+    }
+}
+
 impl:machine TargetMachine {
     pub fn initialize_target(api: *Llvm, arch: str) -> !LlvmErr void = register_locked(api, arch);
 
     pub fn initialize_aarch64(api: *Llvm) -> !LlvmErr void = register_locked(api, "AArch64");
 
-    pub fn host_cpu_name(api: *Llvm) -> &api Message = unsafe { Message.take(api, api.LLVMGetHostCPUName.get()()) };
+    pub fn default_triple(api: *Llvm) -> &api Message = unsafe { Message.take(api, api.LLVMGetDefaultTargetTriple.get()()) }
 
-    pub fn host_cpu_features(api: *Llvm) -> &api Message = unsafe { Message.take(api, api.LLVMGetHostCPUFeatures.get()()) };
+    pub fn host_cpu_name(api: *Llvm) -> &api Message = unsafe { Message.take(api, api.LLVMGetHostCPUName.get()()) }
+
+    pub fn host_cpu_features(api: *Llvm) -> &api Message = unsafe { Message.take(api, api.LLVMGetHostCPUFeatures.get()()) }
 
     pub fn host(api: *Llvm) -> &api !LlvmErr Self = Self.create(api, TargetOptions {});
 
     pub fn create(api: *Llvm, options: TargetOptions) -> &api !LlvmErr Self {
         return error LlvmErr.Parameter while options.opt_level > 3u8;
-        let host = unsafe { Message.take(api, api.LLVMGetDefaultTargetTriple.get()()) }
-        let name = if options.triple.is_empty() { host.as_str()! } else { options.triple }
-        let arch = when {
-            name.starts_with("x86_64-")
-                or name.starts_with("i386-")
-                or name.starts_with("i486-")
-                or name.starts_with("i586-")
-                or name.starts_with("i686-") => "X86",
-            name.starts_with("aarch64-") or name.starts_with("arm64-") => "AArch64",
-            name.starts_with("arm") or name.starts_with("thumb") => "ARM",
-            name.starts_with("riscv32-") or name.starts_with("riscv64-") => "RISCV",
-            name.starts_with("wasm32-") or name.starts_with("wasm64-") => "WebAssembly",
-            else => return error LlvmErr.Unsupported,
-        }
+        let host = Self.default_triple(api);
+        let host_str = host.as_str()!;
+        let name = if options.triple.is_empty() { host_str } else { options.triple }
+        let arch? = arch_for_triple(name) else { return error LlvmErr.Unsupported; }
+        let is_host_arch = if arch_for_triple(host_str) is ha? do { ha == arch } else { false }
         return error LlvmErr.Unsupported while arch != "X86" and (options.model == .kernel or options.model == .medium);
         return error LlvmErr.Unsupported while arch != "X86" and arch != "AArch64" and options.model == .large;
         let triple = CString.new(name)! {
@@ -147,14 +155,18 @@ impl:machine TargetMachine {
         let resolved_cpu = when {
             options.cpu.is_empty() => "generic",
             options.cpu == "native" => {
-                let detected = host_cpu.as_str()! {
-                    _ => "generic",
+                if not is_host_arch {
+                    "generic"
+                } else {
+                    let detected = host_cpu.as_str()! {
+                        _ => "generic",
+                    }
+                    if detected.is_empty() { "generic" } else { detected }
                 }
-                if detected.is_empty() { "generic" } else { detected }
             },
             else => options.cpu,
         }
-        let resolved_features = if options.features.is_empty() and options.cpu == "native" {
+        let resolved_features = if options.features.is_empty() and options.cpu == "native" and is_host_arch {
             host_features.as_str()! {
                 _ => "",
             }

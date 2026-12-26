@@ -74,12 +74,7 @@ impl:calls Writer {
                 .set(
                     idx,
                     module
-                        .abi(
-                            self.frame.core(arg.value)!,
-                            kind_of(values.get(idx).unwrap()),
-                            conv,
-                            false,
-                        )!,
+                        .abi(self.frame.core(arg.value)!, kind_of(values.get(idx).unwrap()), conv, false)!,
                 );
         }
         let env_base = call.arguments.len();
@@ -89,13 +84,7 @@ impl:calls Writer {
             reps
                 .set(
                     idx,
-                    module
-                        .abi(
-                            self.frame.core(arg)!,
-                            kind_of(values.get(idx).unwrap()),
-                            conv,
-                            false,
-                        )!,
+                    module.abi(self.frame.core(arg)!, kind_of(values.get(idx).unwrap()), conv, false)!,
                 );
         }
 
@@ -230,6 +219,7 @@ impl:calls Writer {
                 value = emit_fn.pointer(ptr.ptr);
             } else {
                 value = self.ir.transfer(val, plan.wire_ty);
+
                 -- ISO C default argument promotions for variadic arguments past `fixed`:
                 -- f16/bf16/f32 -> f64; bool/i8/u8/i16/u16 -> i32 (sext/zext).
                 if is_vararg and i >= fixed_limit {
@@ -274,6 +264,9 @@ impl:calls Writer {
         }
 
         let foreign = abi.is_foreign(conv);
+        if not indirect {
+            abi.result_attr(output, target, def, call, .foreign = foreign)!;
+        }
         for i in 0usize..plans.len() {
             abi
                 .parameter(
@@ -401,18 +394,21 @@ impl:references FnCtx {
             adapter_in_plans.push(fp);
             adapter_params.push(fp.wire_ty);
         }
-        let f = m.declare(label.as_str(), adapter_ret_wire, adapter_params.as_slice(), .fast, .local = true)!;
+        let f =
+            m.declare(label.as_str(), adapter_ret_wire, adapter_params.as_slice(), .fast, .local = true)!;
         var thunk = Writer.new(u, m, f);
         thunk.frame.returns = k;
         thunk.frame.result_wire = adapter_ret_wire;
         var param_off = 0u32;
         if adapter_sret {
             thunk.frame.result_address = ir_helpers.addr_of(thunk.ir.param(.pointer, 0u32));
+            abi.parameter(m.ctx.*, adapter_ret_plan, m.cfg.*.target.*, 0u32, f, null, .foreign = false)!;
             param_off = 1u32;
         }
         var args = Vec<Operand>.new();
         for i in 0usize..inputs.len() {
             let fp = adapter_in_plans.get(i).unwrap();
+            abi.parameter(m.ctx.*, fp, m.cfg.*.target.*, param_off + i.as(u32), f, null, .foreign = false)!;
             let raw_p = thunk.ir.param(fp.wire_ty, param_off + i.as(u32));
             let val = if fp.class == .indirect_byval {
                 thunk.ir.load(inputs.get(i).unwrap(), ir_helpers.addr_of(raw_p))

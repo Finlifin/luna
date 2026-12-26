@@ -237,6 +237,8 @@ fn function(unit: *IirUnit, module: *Program, .debug: ?*llvm_kit.DebugInfo = nul
     if indirect {
         w.frame.result_address = addr_of(w.ir.param(.pointer, 0u32));
         abi.parameter(module.ctx.*, result_plan, target, 0u32, f, null, .foreign = foreign)!;
+    } else {
+        abi.result_attr(result_plan, target, f, null, .foreign = foreign)!;
     }
 
     if layout.needs_ctx {
@@ -663,31 +665,56 @@ fn scan_emit_safety(root: *IirUnit, module: *Program) -> EmitSafety {
     out
 }
 
+fn host_arch_matches_target(ctx: *llvm_kit.Context, target: luna_base.TargetSpec) -> bool {
+    let host_triple = ctx.default_triple();
+    let triple_str = host_triple.as_str()! {
+        _ => return false,
+    }
+    target.arch match {
+        .x86_64 => triple_str.starts_with("x86_64-"),
+        .x86 =>
+            triple_str.starts_with("i386-")
+                or triple_str.starts_with("i486-")
+                or triple_str.starts_with("i586-")
+                or triple_str.starts_with("i686-"),
+        .aarch64 =>
+            triple_str.starts_with("aarch64-")
+                or triple_str.starts_with("arm64-")
+                or triple_str.starts_with("arm64e-"),
+        .riscv64 => triple_str.starts_with("riscv64-"),
+        .wasm32 => triple_str.starts_with("wasm32-"),
+        .wasm64 => triple_str.starts_with("wasm64-"),
+        _ => false,
+    }
+}
+
 fn attach_target_string_attributes(module: *Program, f: llvm_kit.Function) {
     let cfg = module.cfg.*;
     let req_cpu = cfg.target_cpu.*;
     let req_features = cfg.target_features.*;
     if not req_cpu.is_empty() {
         if req_cpu == "native" {
-            let host_cpu = module.ctx.*.host_cpu_name();
-            let cpu_text = host_cpu.as_str()! {
-                _ => "",
-            }
-            if not cpu_text.is_empty() {
-                let _ = f.string_attribute("target-cpu", cpu_text) match {
-                    _! => {},
-                    error _ => {},
-                }
-            }
-            if req_features.is_empty() {
-                let host_feat = module.ctx.*.host_cpu_features();
-                let feat_text = host_feat.as_str()! {
+            if host_arch_matches_target(module.ctx.*, cfg.target.*) {
+                let host_cpu = module.ctx.*.host_cpu_name();
+                let cpu_text = host_cpu.as_str()! {
                     _ => "",
                 }
-                if not feat_text.is_empty() {
-                    let _ = f.string_attribute("target-features", feat_text) match {
+                if not cpu_text.is_empty() {
+                    let _ = f.string_attribute("target-cpu", cpu_text) match {
                         _! => {},
                         error _ => {},
+                    }
+                }
+                if req_features.is_empty() {
+                    let host_feat = module.ctx.*.host_cpu_features();
+                    let feat_text = host_feat.as_str()! {
+                        _ => "",
+                    }
+                    if not feat_text.is_empty() {
+                        let _ = f.string_attribute("target-features", feat_text) match {
+                            _! => {},
+                            error _ => {},
+                        }
                     }
                 }
             }
@@ -738,7 +765,12 @@ fn function_attributes(
 
     let scan = scan_emit_safety(unit, module);
     let returns_never = unit.return_ty.*.term() == TermId.ty_noreturn;
-    let may_trap = scan.may_trap or scan.has_cycle or returns_never or not attrs.no_trap_or_unwind or scan.has_opaque_call;
+    let may_trap =
+        scan.may_trap
+            or scan.has_cycle
+            or returns_never
+            or not attrs.no_trap_or_unwind
+            or scan.has_opaque_call;
 
     if attrs.no_trap_or_unwind and not scan.has_opaque_call {
         try_attribute(f, .nounwind);
@@ -756,7 +788,13 @@ fn function_attributes(
         if attrs.terminates and not may_trap and not scan.has_loop {
             try_attribute(f, .willreturn);
         }
-        if not indirect and not byval and not may_trap and not scan.has_volatile_or_atomic and not scan.has_opaque_call {
+        if
+            not indirect
+                and not byval
+                and not may_trap
+                and not scan.has_volatile_or_atomic
+                and not scan.has_opaque_call
+        {
             if attrs.readnone_mem and not scan.may_write_mem and not scan.may_read_mem {
                 try_attribute(f, .readnone);
             } else if attrs.readonly_mem and not scan.may_write_mem {

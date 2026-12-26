@@ -53,6 +53,10 @@ impl Context {
         Context { api: api, raw: unsafe { api.LLVMContextCreate.get()() } }
     }
 
+    pub fn default_triple(*self) -> &self.api.* Message {
+        machine.TargetMachine.default_triple(self.api.*)
+    }
+
     pub fn host_cpu_name(*self) -> &self.api.* Message {
         machine.TargetMachine.host_cpu_name(self.api.*)
     }

@@ -42,7 +42,14 @@ use luna_pipeline.{
     ProductPayloadKind,
 }
 use luna_pool.{RuntimeEnvId, SemanticPool, TermId, TypeId}
-use module.{WasmExportTarget, WasmGlobalInit, WasmImportDesc, WasmModule, verify_wasm_binary_header}
+use module.{
+    WasmExportTarget,
+    WasmGlobalInit,
+    WasmImportDesc,
+    WasmModule,
+    validate_wasm_binary,
+    verify_wasm_binary_header,
+}
 use std.mem.ArenaAllocator;
 use std.prelude.*;
 use types.{
@@ -2591,7 +2598,10 @@ test snd_nat_01_wasm_simd_swizzle_dyn_u8_u32_f32_and_32b_reject {
                     result_ty: ty_i64,
                     data: g4
                         .encode_packet(
-                            [FlowValId.out_at(n_t.raw_u32()).unwrap(), FlowValId.out_at(n_i.raw_u32()).unwrap()]
+                            [
+                                FlowValId.out_at(n_t.raw_u32()).unwrap(),
+                                FlowValId.out_at(n_i.raw_u32()).unwrap(),
+                            ]
                                 .as_slice(),
                             Slice<StateChainId>.empty(),
                             [ty_i64].as_slice(),
@@ -2623,7 +2633,8 @@ test snd_nat_01_wasm_simd_swizzle_dyn_u8_u32_f32_and_32b_reject {
                 RuntimeEnvId.empty,
             );
     var rrow4 = g4.region_row(r4).unwrap();
-    rrow4.nodes = g4.push_extra_words([n_t.raw_u32(), n_i.raw_u32(), n_s.raw_u32(), n_st.raw_u32()].as_slice());
+    rrow4.nodes =
+        g4.push_extra_words([n_t.raw_u32(), n_i.raw_u32(), n_s.raw_u32(), n_st.raw_u32()].as_slice());
     rrow4.results = g4.push_extra_words([a0.raw_u32()].as_slice());
     g4.try_update_region_row(r4, rrow4)! {
         _ => std.panic.panic("update r4 failed"),
@@ -2631,6 +2642,7 @@ test snd_nat_01_wasm_simd_swizzle_dyn_u8_u32_f32_and_32b_reject {
 
     let out4 = lower_flow_to_wasm(g4.ref, cfg).unwrap();
     let code4 = out4.module.code_at(0usize).unwrap().code_bytes();
+
     -- Must emit `v128.const` (`0xFD 0x0C`) + `i8x16.swizzle` (`0xFD 0x0E`) for multi-byte lane expansion
     std.panic.assert(contains_byte(code4, OP_PREFIX_FD));
     var has_swizzle = false;
@@ -2686,10 +2698,487 @@ test snd_nat_01_wasm_simd_swizzle_dyn_u8_u32_f32_and_32b_reject {
             );
     var rrow32 = g32.region_row(r32).unwrap();
     rrow32.nodes = g32.push_extra_words([n_s32.raw_u32()].as_slice());
-    rrow32.results = g32.push_extra_words([FlowValId.out_at(n_s32.raw_u32()).unwrap().raw_u32()].as_slice());
+    rrow32.results =
+        g32.push_extra_words([FlowValId.out_at(n_s32.raw_u32()).unwrap().raw_u32()].as_slice());
     g32.try_update_region_row(r32, rrow32)! {
         _ => std.panic.panic("update r32 failed"),
     }
     let rej32 = lower_flow_to_wasm(g32.ref, cfg);
     std.panic.assert(rej32 matches error WasmErr.UnsupportedFlowOp);
+}
+
+test wasm_start_signature_and_funcref_element_table_validation {
+    var m = WasmModule.new();
+    let t_void = m.add_type(Slice<ValType>.empty(), Slice<ValType>.empty()).unwrap();
+    let t_arg = m.add_type([ValType.i32].as_slice(), Slice<ValType>.empty()).unwrap();
+    let t_ret = m.add_type(Slice<ValType>.empty(), [ValType.i64].as_slice()).unwrap();
+
+    -- Import a funcref table (index 0) and an externref table (index 1)
+    m
+        .add_import(
+            "env",
+            "tbl_fn",
+            WasmImportDesc.table { elem_ty: RefType.funcref, limits: Limits.unbounded(1u32) },
+        )
+        .unwrap();
+    m
+        .add_import(
+            "env",
+            "tbl_ext",
+            WasmImportDesc.table { elem_ty: RefType.externref, limits: Limits.unbounded(1u32) },
+        )
+        .unwrap();
+
+    -- Import a `[] -> []` func (index 0) and an `[i32] -> []` func (index 1)
+    m.add_import("env", "init_ok", WasmImportDesc.func(t_void)).unwrap();
+    m.add_import("env", "init_bad", WasmImportDesc.func(t_arg)).unwrap();
+
+    let def_ret = m.add_func(t_ret, WasmFuncBody.new(0u32)).unwrap();
+    let def_void = m.add_func(t_void, WasmFuncBody.new(0u32)).unwrap();
+    let def_ext_tbl = m.add_table(RefType.externref, Limits.unbounded(1u32)).unwrap();
+
+    -- Wasm Core 2.0 §2.5.7: `start` MUST be `[] -> []`
+    std.panic.assert(m.set_start(WasmFuncId.new(1u32).unwrap()) matches error WasmErr.SignatureMismatch);
+    std.panic.assert(m.set_start(def_ret) matches error WasmErr.SignatureMismatch);
+    m.set_start(WasmFuncId.new(0u32).unwrap()).unwrap();
+    m.set_start(def_void).unwrap();
+
+    -- Wasm Core 2.0 §3.4.5: active funcref element segments MUST target a `funcref` table
+    m.add_element(WasmTableId.new(0u32).unwrap(), 0i32, [def_void].as_slice()).unwrap();
+    std
+        .panic
+        .assert(
+            m.add_element(WasmTableId.new(1u32).unwrap(), 0i32, [def_void].as_slice())
+                matches error WasmErr.SignatureMismatch,
+        );
+    std
+        .panic
+        .assert(
+            m.add_element(def_ext_tbl, 0i32, [def_void].as_slice()) matches error WasmErr.SignatureMismatch,
+        );
+
+    let bin = m.emit_binary().unwrap();
+    validate_wasm_binary(bin.as_slice()).unwrap();
+}
+
+test wasm_core20_binary_structural_validator_accepts_and_rejects {
+    -- Valid module with type, import, func, table, memory, global, export, start, elem, code, data, custom
+    var m = WasmModule.new();
+    let t_void = m.add_type(Slice<ValType>.empty(), Slice<ValType>.empty()).unwrap();
+    let t_id = m.add_type([ValType.i64].as_slice(), [ValType.i64].as_slice()).unwrap();
+    let tbl = m.add_table(RefType.funcref, Limits.new(1u32, 4u32).unwrap()).unwrap();
+    let mem = m.add_memory(MemoryLimits.new(1u32, 8u32).unwrap()).unwrap();
+    let _g = m.add_global(true, WasmGlobalInit.i32(65536i32)).unwrap();
+
+    var b_start = WasmFuncBody.new(0u32);
+    b_start.op(WasmNullaryOp.nop);
+    let f_start = m.add_func(t_void, b_start).unwrap();
+
+    var b_id = WasmFuncBody.new(1u32);
+    b_id.local_get(WasmLocalId.new(0u32).unwrap());
+    let f_id = m.add_func(t_id, b_id).unwrap();
+
+    m.add_export("id", WasmExportTarget.func(f_id)).unwrap();
+    m.add_export("memory", WasmExportTarget.memory(mem)).unwrap();
+    m.set_start(f_start).unwrap();
+    m.add_element(tbl, 0i32, [f_start].as_slice()).unwrap();
+    m.add_data(mem, 0i32, [0x42u8].as_slice()).unwrap();
+    m.add_custom_section("flurry", [1u8, 2u8, 3u8].as_slice()).unwrap();
+
+    let valid_bin = m.emit_binary().unwrap();
+    validate_wasm_binary(valid_bin.as_slice()).unwrap();
+
+    -- Reject truncated header
+    std
+        .panic
+        .assert(
+            validate_wasm_binary([0x00u8, 0x61u8, 0x73u8].as_slice()) matches error WasmErr.UnexpectedEof,
+        );
+
+    -- Reject out-of-order standard sections (Memory(5) before Type(1))
+    let bad_order =
+        [
+            0x00u8,
+            0x61u8,
+            0x73u8,
+            0x6Du8,
+            0x01u8,
+            0x00u8,
+            0x00u8,
+            0x00u8,
+            5u8,
+            3u8,
+            1u8,
+            0u8,
+            1u8,
+            1u8,
+            1u8,
+            0u8,
+        ];
+    std.panic.assert(validate_wasm_binary(bad_order.as_slice()) matches error WasmErr.InvalidSectionId);
+
+    -- Reject Function section without matching Code section count
+    let bad_fc_mismatch =
+        [
+            0x00u8,
+            0x61u8,
+            0x73u8,
+            0x6Du8,
+            0x01u8,
+            0x00u8,
+            0x00u8,
+            0x00u8,
+            1u8,
+            4u8,
+            1u8,
+            0x60u8,
+            0u8,
+            0u8,
+            3u8,
+            2u8,
+            1u8,
+            0u8,
+        ];
+    std
+        .panic
+        .assert(validate_wasm_binary(bad_fc_mismatch.as_slice()) matches error WasmErr.SignatureMismatch);
+
+    -- Reject duplicate export names in raw binary
+    let bad_dup_export =
+        [
+            0x00u8,
+            0x61u8,
+            0x73u8,
+            0x6Du8,
+            0x01u8,
+            0x00u8,
+            0x00u8,
+            0x00u8,
+            5u8,
+            3u8,
+            1u8,
+            0u8,
+            1u8,
+            7u8,
+            9u8,
+            2u8,
+            1u8,
+            0x61u8,
+            2u8,
+            0u8,
+            1u8,
+            0x61u8,
+            2u8,
+            0u8,
+        ];
+    std.panic.assert(validate_wasm_binary(bad_dup_export.as_slice()) matches error WasmErr.DuplicateExport);
+
+    -- Reject memory limits > 65536 pages in raw binary (min = 65537 -> [0x81, 0x80, 0x04])
+    let bad_mem_cap =
+        [
+            0x00u8,
+            0x61u8,
+            0x73u8,
+            0x6Du8,
+            0x01u8,
+            0x00u8,
+            0x00u8,
+            0x00u8,
+            5u8,
+            5u8,
+            1u8,
+            0u8,
+            0x81u8,
+            0x80u8,
+            0x04u8,
+        ];
+    std.panic.assert(validate_wasm_binary(bad_mem_cap.as_slice()) matches error WasmErr.InvalidLimits);
+
+    -- Reject non-void start function in raw binary
+    let bad_start =
+        [
+            0x00u8,
+            0x61u8,
+            0x73u8,
+            0x6Du8,
+            0x01u8,
+            0x00u8,
+            0x00u8,
+            0x00u8,
+            1u8,
+            5u8,
+            1u8,
+            0x60u8,
+            1u8,
+            0x7Fu8,
+            0u8,
+            3u8,
+            2u8,
+            1u8,
+            0u8,
+            8u8,
+            1u8,
+            0u8,
+            10u8,
+            4u8,
+            1u8,
+            2u8,
+            0u8,
+            0x0Bu8,
+        ];
+    std.panic.assert(validate_wasm_binary(bad_start.as_slice()) matches error WasmErr.SignatureMismatch);
+}
+
+test wasm_multiwidth_simd128_i16x8_i32x4_i64x2_lowering {
+    let key = make_wasm_cgu_key().physical;
+    let sym = SymId.new(912u32).unwrap();
+    var pool = SemanticPool.new();
+    let ty_i64 = TypeId.from_term(pool.ref, TermId.ty_i64).unwrap();
+    let cold = FlowNodeColdRow {
+        span: ItemRelSpan.SYNTHETIC,
+        origin_inst: null,
+        dialect_op: null,
+        proof_tag: 0u32,
+    }
+    let cfg = WasmLowerConfig {
+        key: make_wasm_cgu_key(),
+        hydrate_group: HydrateGroupId.primary,
+        export_name: "simd_mw",
+        enable_simd128: true,
+        tier1_plugin: true,
+    }
+
+    -- Build a graph exercising i32x4 splat(0), i32x4 add(8), i32x4 eq(1), i32x4 bitmask(13), and i64x2 splat(0) + extract_lane(16)
+    var g = FlowGraph.new(key, sym);
+    let a0 = g.alloc_region_arg_val().unwrap();
+    let a1 = g.alloc_region_arg_val().unwrap();
+    let r0 =
+        g
+            .append_region(
+                FlowRegionRow {
+                    kind: RegionKind.fn_region,
+                    purity_bound: PurityTier.p4,
+                    owner_node: null,
+                    parent: null,
+                    args: g.push_extra_words([a0.raw_u32(), a1.raw_u32()].as_slice()),
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    g.root_region = r0;
+    let n_splat32_a =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.simd_op,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: r0,
+                    result_ty: ty_i64,
+                    data: g
+                        .encode_packet(
+                            [a0].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_i64].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [0u32, 32u32, 4u32, 0u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let n_splat32_b =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.simd_op,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: r0,
+                    result_ty: ty_i64,
+                    data: g
+                        .encode_packet(
+                            [a1].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_i64].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [0u32, 32u32, 4u32, 0u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let n_add32 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.simd_op,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: r0,
+                    result_ty: ty_i64,
+                    data: g
+                        .encode_packet(
+                            [
+                                FlowValId.out_at(n_splat32_a.raw_u32()).unwrap(),
+                                FlowValId.out_at(n_splat32_b.raw_u32()).unwrap(),
+                            ]
+                                .as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_i64].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [8u32, 32u32, 4u32, 0u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let n_bmask32 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.simd_op,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: r0,
+                    result_ty: ty_i64,
+                    data: g
+                        .encode_packet(
+                            [FlowValId.out_at(n_add32.raw_u32()).unwrap()].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_i64].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [13u32, 32u32, 4u32, 0u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let n_splat64 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.simd_op,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: r0,
+                    result_ty: ty_i64,
+                    data: g
+                        .encode_packet(
+                            [FlowValId.out_at(n_bmask32.raw_u32()).unwrap()].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_i64].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [0u32, 64u32, 2u32, 0u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    let n_ext64 =
+        g
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.simd_op,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: r0,
+                    result_ty: ty_i64,
+                    data: g
+                        .encode_packet(
+                            [FlowValId.out_at(n_splat64.raw_u32()).unwrap()].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_i64].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [16u32, 64u32, 2u32, 1u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    var rrow = g.region_row(r0).unwrap();
+    rrow.nodes =
+        g
+            .push_extra_words(
+                [
+                    n_splat32_a.raw_u32(),
+                    n_splat32_b.raw_u32(),
+                    n_add32.raw_u32(),
+                    n_bmask32.raw_u32(),
+                    n_splat64.raw_u32(),
+                    n_ext64.raw_u32(),
+                ]
+                    .as_slice(),
+            );
+    rrow.results = g.push_extra_words([FlowValId.out_at(n_ext64.raw_u32()).unwrap().raw_u32()].as_slice());
+    g.try_update_region_row(r0, rrow)! {
+        _ => std.panic.panic("update r0 failed"),
+    }
+
+    let out = lower_flow_to_wasm(g.ref, cfg).unwrap();
+    let code = out.module.code_at(0usize).unwrap().code_bytes();
+
+    -- Must emit i32x4.splat (`0xFD 0x11`), i32x4.add (`0xFD 0xAE 0x01`), i64x2.splat (`0xFD 0x12`), i64x2.extract_lane 1 (`0xFD 0x1D 0x01`)
+    var has_i32x4_splat = false;
+    var has_i32x4_add = false;
+    var has_i64x2_ext = false;
+    for bi in 0usize..(code.len() - 2usize) {
+        if code[bi].* == OP_PREFIX_FD and code[bi + 1usize].* == 17u8 {
+            has_i32x4_splat = true;
+        }
+        if code[bi].* == OP_PREFIX_FD and code[bi + 1usize].* == 0xAEu8 and code[bi + 2usize].* == 0x01u8 {
+            has_i32x4_add = true;
+        }
+        if code[bi].* == OP_PREFIX_FD and code[bi + 1usize].* == 29u8 and code[bi + 2usize].* == 1u8 {
+            has_i64x2_ext = true;
+        }
+    }
+    std.panic.assert(has_i32x4_splat and has_i32x4_add and has_i64x2_ext);
+    let bin = out.module.emit_binary().unwrap();
+    validate_wasm_binary(bin.as_slice()).unwrap();
+
+    -- Unsupported `i64x2.min_u` (sub=10, lane_bits=64) MUST reject with `UnsupportedFlowOp`
+    var gbad = FlowGraph.new(key, sym);
+    let b0 = gbad.alloc_region_arg_val().unwrap();
+    let b1 = gbad.alloc_region_arg_val().unwrap();
+    let rb =
+        gbad
+            .append_region(
+                FlowRegionRow {
+                    kind: RegionKind.fn_region,
+                    purity_bound: PurityTier.p4,
+                    owner_node: null,
+                    parent: null,
+                    args: gbad.push_extra_words([b0.raw_u32(), b1.raw_u32()].as_slice()),
+                    results: ExtraSlice.EMPTY,
+                    state_in: ExtraSlice.EMPTY,
+                    state_out: ExtraSlice.EMPTY,
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    gbad.root_region = rb;
+    let n_bad =
+        gbad
+            .append_node(
+                FlowNodeHotRow {
+                    op: FlowOpKind.simd_op,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: rb,
+                    result_ty: ty_i64,
+                    data: gbad
+                        .encode_packet(
+                            [b0, b1].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_i64].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [10u32, 64u32, 2u32, 0u32].as_slice(),
+                        ),
+                },
+                cold,
+                RuntimeEnvId.empty,
+            );
+    var rrowb = gbad.region_row(rb).unwrap();
+    rrowb.nodes = gbad.push_extra_words([n_bad.raw_u32()].as_slice());
+    rrowb.results =
+        gbad.push_extra_words([FlowValId.out_at(n_bad.raw_u32()).unwrap().raw_u32()].as_slice());
+    gbad.try_update_region_row(rb, rrowb)! {
+        _ => std.panic.panic("update rb failed"),
+    }
+    std.panic.assert(lower_flow_to_wasm(gbad.ref, cfg) matches error WasmErr.UnsupportedFlowOp);
 }

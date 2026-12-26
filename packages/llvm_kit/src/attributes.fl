@@ -35,6 +35,8 @@ pub enum ParameterAttribute {
     dereferenceable(u64),
     sret(LlvmType),
     byval(LlvmType),
+    signext,
+    zeroext,
 }
 
 pub enum Linkage {
@@ -210,11 +212,32 @@ impl:function_properties Function {
         let value = parameter(ctx, param.raw, self.ty, index, attr)!;
         unsafe { api.LLVMAddAttributeAtIndex.get()(self.raw, index + 1u32, value) }
     }
+
+    pub fn return_attribute(self, attr: ParameterAttribute) -> !LlvmErr void {
+        let ctx = self.module.context.*;
+        let api = ctx.api.*;
+        let value = return_attr(ctx, self.ty, attr)!;
+        unsafe { api.LLVMAddAttributeAtIndex.get()(self.raw, 0u32, value) }
+    }
+}
+
+fn return_attr(ctx: *ir.Context, result_ty: Handle, attr: ParameterAttribute) -> !LlvmErr Handle {
+    let api = ctx.api.*;
+    return error LlvmErr.Parameter while not (attr matches .signext or .zeroext);
+    return error LlvmErr.Parameter while unsafe { api.LLVMGetTypeKind.get()(result_ty) } != 8i32;
+    let code = kind(api, attr'tag_name)!;
+    unsafe { api.LLVMCreateEnumAttribute.get()(ctx.raw.*, code, 0u64) }
 }
 
 fn parameter(ctx: *ir.Context, param: Handle, result: Handle, index: u32, attr: ParameterAttribute) -> !LlvmErr Handle {
     let api = ctx.api.*;
-    return error LlvmErr.Parameter while unsafe { api.LLVMGetTypeKind.get()(api.LLVMTypeOf.get()(param)) } != 12i32;
+    let ty_kind = unsafe { api.LLVMGetTypeKind.get()(api.LLVMTypeOf.get()(param)) }
+    if attr matches .signext or .zeroext {
+        return error LlvmErr.Parameter while ty_kind != 8i32;
+        let code = kind(api, attr'tag_name)!;
+        return unsafe { api.LLVMCreateEnumAttribute.get()(ctx.raw.*, code, 0u64) }
+    }
+    return error LlvmErr.Parameter while ty_kind != 12i32;
     var name = attr'tag_name;
     var bits = 0u64;
     attr match {

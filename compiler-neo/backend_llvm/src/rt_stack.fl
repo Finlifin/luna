@@ -4,7 +4,8 @@ use std.prelude.*;
 
 const CACHE_SLOTS: u64 = 16u64;
 const DEFAULT_BYTES: u64 = 262144u64;
-const MAP_PRIVATE_ANONYMOUS: u64 = 34u64;
+const MAP_PRIVATE_ANONYMOUS_LINUX: u64 = 34u64;
+const MAP_PRIVATE_ANONYMOUS_BSD: u64 = 4098u64;
 const READ_WRITE: u64 = 3u64;
 
 fn build_flurry_cont_swap_pool(t: RuntimeTypes, f: Function) -> !LlvmErr void {
@@ -28,6 +29,7 @@ fn build_flurry_stack_acquire(
     fn_mmap: Function,
     fn_mprotect: Function,
     fn_munmap: Function,
+    map_flags: u64,
 ) -> !LlvmErr void {
     let v_table = f.parameter(0u32)!;
     let v_request = f.parameter(1u32)!;
@@ -86,7 +88,7 @@ fn build_flurry_stack_acquire(
             f.zero(t.ptr)!,
             v_len,
             f.constant_of(t.i32, 0u64)!,
-            f.constant_of(t.i32, MAP_PRIVATE_ANONYMOUS)!,
+            f.constant_of(t.i32, map_flags)!,
             f.constant_of(t.i32, u64.MAX)!,
             f.constant_of(t.i64, 0u64)!,
         ];
