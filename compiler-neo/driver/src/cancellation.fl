@@ -56,6 +56,20 @@ fn checkpoint(token: ?*Token) -> !DriverErr void {
     return error DriverErr.Cancelled while stopped(token);
 }
 
+test editor_cancelled_dependency_trace_keeps_the_previous_edges {
+    var revision = revisions.Revision { source_count: 2usize }
+    var edges = Vec<usize>.new();
+    edges.push(1usize);
+    revision.references.push(edges);
+    revision.references.push(Vec<usize>.new());
+    let interrupted = Token { request: Arc<AtomicBool>.new(AtomicBool.new(true)) }
+    var fc = luna_fcu.Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let no_files = Slice<luna_elab.UnitInput>.empty();
+    std.panic.assert(revision.ref.trace(fc.ref, no_files, interrupted.ref) matches error DriverErr.Cancelled);
+    std.panic.assert_eq(revision.traced_files, 0usize);
+    std.panic.assert_eq(revision.references[0usize].get(0usize).unwrap(), 1usize);
+}
+
 test cancelled_checks_never_replace_a_complete_epoch {
     var engine = engine.DriverEngine.new(requests.SessionOptions.default_options());
     let path = "compiler-neo/driver/fixtures/wave6_query";

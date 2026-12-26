@@ -228,10 +228,17 @@ impl Revision {
         }
     }
 
-    fn trace(*self, fc: *Fcu, inputs: Slice<UnitInput>) {
+    fn trace(
+        *self,
+        fc: *Fcu,
+        inputs: Slice<UnitInput>,
+        cancel: ?*cancellation.Token,
+    ) -> !requests.DriverErr void {
+        cancellation.checkpoint(cancel)!;
         -- Dependencies are between physical files, not HIR inputs. A single
         -- file can own many appended implementations from derive applications.
         let count = self.source_count.*;
+        var traced = 0usize;
         var references = Vec<Vec<usize>>.new();
         var owners = Vec<usize>.new();
         var seen = Vec<std.collections.HashSet<usize>>.new();
@@ -239,7 +246,7 @@ impl Revision {
             references.push(Vec<usize>.new());
             seen.push(std.collections.HashSet<usize>.new());
             if not self.incremental.* or self.changed[i].* {
-                self.traced_files.* += 1usize;
+                traced += 1usize;
             }
         }
         for i in 0usize..inputs.len() {
@@ -254,6 +261,10 @@ impl Revision {
             let file = self.physical(source.hir.file.*);
             continue while file >= count or (self.incremental.* and not self.changed[i].*);
             for j in 0usize..source.hir.node_count() {
+                -- A single file can have more nodes than a small package.
+                if j % 1024usize == 0usize {
+                    cancellation.checkpoint(cancel)!;
+                }
                 let node = HirNodeId.new(j).unwrap();
                 let id? = luna_elab.initializer_reference(fc, source, node) else { continue; }
                 let origin? = owners.get(id.index()) else { continue; }
@@ -262,6 +273,8 @@ impl Revision {
                 references[file].push(origin);
             }
         }
+        cancellation.checkpoint(cancel)!;
+        self.traced_files.* += traced;
         self.references.* = references;
     }
 

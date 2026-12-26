@@ -1198,6 +1198,7 @@ fn compile(
             .inc_ctx = inc_ctx,
         );
     timings.add_elab_us(prof, t_elab);
+    cancellation.checkpoint(cancel)!;
     if navigation is builder? do {
         builder.lookup.add_owners(fc);
         builder.tree.* = scope.tree;
@@ -1256,6 +1257,7 @@ fn compile_resolved(
     let paths = module_paths<scope>(fc)!;
     var problems = Vec<CompilerDiag>.new();
     let markers = collect_structural_markers(fc, files.as_slice(), standard, paths.as_slice());
+    cancellation.checkpoint(cancel)!;
     var generated =
         derivations.expand(fc, files.as_slice(), problems.ref, .structural_markers = markers.as_slice())!;
 
@@ -1375,6 +1377,7 @@ fn compile_resolved(
         _ => return error DriverErr.CompilationFailed,
     }
 
+    cancellation.checkpoint(cancel)!;
     let source_names = luna_elab.SourceNames.collect(files.as_slice(), ranges.as_slice());
 
     -- Worker views must expire before their owners can move into
@@ -1408,7 +1411,7 @@ fn compile_resolved(
         }
 
         if revision is edit? do {
-            edit.trace(fc, inputs.as_slice());
+            edit.trace(fc, inputs.as_slice(), cancel)!;
         }
 
         analyze(
