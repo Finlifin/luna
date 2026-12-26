@@ -255,7 +255,7 @@ fn insert_sorted_hir(
         pos += 1usize;
     }
     if names is index? do {
-        index.add_mounted_constants(hir.owners_slice(), range);
+        index.add_mounted_members(hir.owners_slice(), range);
     }
     files.push(hir);
     ranges.push(range);

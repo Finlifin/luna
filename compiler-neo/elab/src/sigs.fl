@@ -60,20 +60,30 @@ struct NameEntry {
 
 derive Clone, Copy for NameEntry;
 
-struct ConstantEntry {
+struct MemberEntry {
     decl: DeclId,
+    constant: bool,
     next: ?usize,
 }
 
-derive Clone, Copy for ConstantEntry;
+derive Clone, Copy for MemberEntry;
+
+-- At signature time the impl index is not frozen yet. Keep all candidate
+-- declarations in source order and defer applicability to the binder.
+fn early_member(row: HirOwnerRecord) -> bool {
+    return false while row.lexical_parent.is_none();
+    row.item_tag == .const_def
+        or ((row.item_tag matches .fn_def or .fn_decl)
+            and (row.modifiers.is_spec or row.modifiers.is_comptime))
+}
 
 -- Lookup order must agree with the dense FCU fallback. Resolved references
 -- bypass this table. Mounted rows stay lazy and are queried only as needed.
 pub struct SourceNames {
     heads: HashMap<SymId, usize>,
     entries: Vec<NameEntry>,
-    constant_heads: HashMap<SymId, usize> = HashMap<SymId, usize>.new(),
-    constants: Vec<ConstantEntry> = Vec<ConstantEntry>.new(),
+    member_heads: HashMap<SymId, usize> = HashMap<SymId, usize>.new(),
+    members: Vec<MemberEntry> = Vec<MemberEntry>.new(),
     methods: HashMap<SymId, Vec<DeclId>> = HashMap<SymId, Vec<DeclId>>.new(),
 }
 
@@ -90,9 +100,9 @@ impl SourceNames {
                 -- Mounted HIR participates in inherent member lookup too.
                 -- Prepending in reverse file and owner order preserves the
                 -- first applicable declaration of the original search.
-                if row.item_tag == .const_def and row.lexical_parent.is_some() {
-                    let next = index.constant_heads.insert(row.name, index.constants.len());
-                    index.constants.push(ConstantEntry { decl: id, next: next });
+                if early_member(row) {
+                    let next = index.member_heads.insert(row.name, index.members.len());
+                    index.members.push(MemberEntry { decl: id, constant: row.item_tag == .const_def, next: next });
                 }
                 continue while i < local_start;
                 if row.item_tag == .trait_def {
@@ -117,28 +127,28 @@ impl SourceNames {
 
     -- Late hydration can insert an earlier declaration range. Keep the
     -- candidate chain in declaration order without rebuilding local names.
-    pub fn add_mounted_constants(*self, owners: Slice<HirOwnerRecord>, range: luna_base.ExtraSlice)
+    pub fn add_mounted_members(*self, owners: Slice<HirOwnerRecord>, range: luna_base.ExtraSlice)
     where
-        outcomes modify(self) and read(owners) and kill(self.constants.buffer(), self.constant_heads.buffer()) and heap_effect(),
+        outcomes modify(self) and read(owners) and kill(self.members.buffer(), self.member_heads.buffer()) and heap_effect(),
     {
         for i in 0usize..owners.len() {
             let row = owners.get(i).unwrap();
-            continue while row.item_tag != .const_def or row.lexical_parent.is_none();
+            continue while not early_member(row);
             let id = DeclId.new(range.start() + i.as(u32)).unwrap();
             var prev: ?usize = null;
-            var next = self.constant_heads.get(row.name);
+            var next = self.member_heads.get(row.name);
             while next is at? do {
-                let entry = self.constants.get(at).unwrap();
+                let entry = self.members.get(at).unwrap();
                 break while entry.decl.index() >= id.index();
                 prev = at;
                 next = entry.next;
             }
-            let slot = self.constants.len();
-            self.constants.push(ConstantEntry { decl: id, next: next });
+            let slot = self.members.len();
+            self.members.push(MemberEntry { decl: id, constant: row.item_tag == .const_def, next: next });
             if prev is at? do {
-                self.constants[at].next.* = slot;
+                self.members[at].next.* = slot;
             } else {
-                let _ = self.constant_heads.insert(row.name, slot);
+                let _ = self.member_heads.insert(row.name, slot);
             }
         }
     }
