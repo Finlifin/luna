@@ -13,6 +13,7 @@ pub use ra_affinity.{
     pick_free_preg,
     pick_free_preg_with_avoid,
     resolve_affinity_preg,
+    resolve_affinity_preg_with_hints,
     resolve_incoming_edge_arg_preg,
 }
 pub use ra_color.{ChordalAllocResult, allocate_chordal, allocate_chordal_with_liveness}

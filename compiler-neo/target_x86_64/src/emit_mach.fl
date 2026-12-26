@@ -28,7 +28,7 @@ use encode.{CodeBuffer, ResolvedCode}
 use errors.X86CodegenErr;
 use fixup.{LabelId, RelocKind}
 use isa.IsaFeatureMask;
-use isel.X86MachOp;
+use isel.{X86MachOp, remat_recipe}
 use luna_base.{Digest128, DiskHandle, deliver_domain_alloc}
 use luna_flow_ir.FlowScalarConvKind;
 use luna_mach_ir.{
@@ -361,19 +361,22 @@ fn forwarding_target(
     func: *MachFunc<.A = FA, .allocator = fa>,
     index: Slice<usize>,
     bi: usize,
+    save_block: usize,
+    in_frame: Slice<bool>,
 ) -> ?LabelTarget
 where
     FA: Type,
     requires FA :- Allocator,
     quote fa: lift *FA,
 {
-    return null while bi == 0usize;
+    return null while bi == 0usize or (save_block > 0usize and bi == save_block);
     let row = func.blocks.get(bi).unwrap();
     return null while row.insts.len() != 1u32 or row.is_loop_header or row.align_bytes > 1u8;
     let block = MachBlockId.from_index(bi).unwrap();
     let end = func.block_inst_slice(block)[0usize].*;
     let term = func.inst_row(end).unwrap();
-    let returns = term.opcode == X86MachOp.ret.code() and row.is_cold and row.succs.is_empty();
+    let returns =
+        term.opcode == X86MachOp.ret.code() and row.is_cold and row.succs.is_empty() and in_frame[bi].*;
     return null while not term.flags.is_terminator or (not returns and term.opcode != X86MachOp.jmp.code());
     let previous = func.block_inst_slice(MachBlockId.from_index(bi - 1usize).unwrap());
     return null while previous.is_empty();
@@ -1530,7 +1533,9 @@ impl ReloadState {
             or .cmp_ri32
             or .cmp_ri32_w32
             or .test_rr64
-            or .test_rr32 => {},
+            or .test_rr32
+            or .vmovq_ry
+            or .vmovd_ry => {},
             _ => {
                 self.known.* = 0u32;
                 return;
@@ -2433,6 +2438,466 @@ where
     }
 }
 
+struct ShrinkWrapPlan
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    save_block: usize,
+    in_frame: Vec<bool, .A = A, .allocator = allocator>,
+}
+
+fn phys_loc_needs_frame(
+    func: *MachFunc<.A = FA, .allocator = fa>,
+    loc: PhysLoc,
+    frame_reg_mask: u16,
+) -> bool
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
+{
+    return true while loc.is_stack();
+    if loc.as_reg() is p? do {
+        return p.bank_bits() == 0u8
+            and builtin.math.bit_and(frame_reg_mask, 1u16.wrapping_shl(p.hw_index().as(u32))) != 0u16;
+    }
+    if loc.as_recipe() is rid? do {
+        let r? = remat_recipe(func, rid) else { return true; }
+        return r matches .frame { base: _, disp: _ };
+    }
+    false
+}
+
+fn try_default_shrink_wrap_plan(
+    n_blocks: usize,
+) -> !AllocErr ShrinkWrapPlan<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    var in_frame = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(n_blocks)!;
+    for _ in 0usize..n_blocks {
+        in_frame.try_push(true)!;
+    }
+    ShrinkWrapPlan<.A = A, .allocator = alloc> { save_block: 0usize, in_frame: in_frame }
+}
+
+-- Compute sound shrink-wrapping placement for a framed function:
+-- finds the lowest common dominator `P` of all blocks that touch the stack frame,
+-- callee-saved registers, calls, or upper YMM lanes (when `emit_vzeroupper`).
+-- Defers the prologue from entry `0` to `P` iff `P != 0`, `P` is outside loops,
+-- `in_frame = reachable(P)` has no back-edge to `P`, every edge into `in_frame`
+-- enters exclusively at `P` (`P` dominates all of `in_frame`), `RFLAGS` is not
+-- live-in to `P`, and (if an inline `r11` stack probe is needed) `r11` is dead at `P`.
+fn try_compute_shrink_wrap_plan(
+    func: *MachFunc<.A = FA, .allocator = fa>,
+    index: Slice<usize>,
+    has_frame: bool,
+    saved_mask: u16,
+    emit_vzeroupper: bool,
+    needs_stack_probe: bool,
+    live_in_gpr: Slice<u16>,
+) -> !AllocErr ShrinkWrapPlan<.A = A, .allocator = alloc>
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let n_blocks = func.block_count();
+    if not has_frame or n_blocks < 2usize {
+        return try_default_shrink_wrap_plan<.A = A, .alloc = alloc>(n_blocks);
+    }
+
+    let frame_reg_mask = builtin.math.bit_or(saved_mask, 0x0030u16);
+    var needs_frame = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(n_blocks)!;
+    for bi in 0usize..n_blocks {
+        let b_id = MachBlockId.from_index(bi).unwrap();
+        var need = false;
+        let params = func.block_param_slice(b_id);
+        for pi in 0usize..params.len() {
+            if func.assigned_loc(params[pi].*) is loc? do {
+                if phys_loc_needs_frame(func, loc, frame_reg_mask) {
+                    need = true;
+                    break;
+                }
+            }
+        }
+        let insts = func.block_inst_slice(b_id);
+        if not need {
+            for pos in 0usize..insts.len() {
+                let (start, end) = edit_range(index, bi, pos);
+                for ei in start..end {
+                    let ed = func.edits.get(index[ei].*).unwrap();
+                    if ed.src != ed.dst
+                        and (phys_loc_needs_frame(func, ed.src, frame_reg_mask)
+                            or phys_loc_needs_frame(func, ed.dst, frame_reg_mask))
+                    {
+                        need = true;
+                        break;
+                    }
+                }
+                break while need;
+                let iid = insts[pos].*;
+                let row? = func.inst_row(iid) else { continue; }
+                let mop? = X86MachOp.from_code(row.opcode) else {
+                    need = true;
+                    break;
+                }
+                if row.flags.is_call or (mop matches .sub_rsp_imm32 or .add_rsp_imm32) {
+                    need = true;
+                    break;
+                }
+                let ops = func.inst_operands(iid);
+                for oi in 0usize..ops.len() {
+                    let op = ops[oi].*;
+                    if op.role == .mem_slot {
+                        need = true;
+                        break;
+                    }
+                    if emit_vzeroupper and op.reg_class == .vec256 and op.is_def() and mop != .vpxor_zero_x {
+                        need = true;
+                        break;
+                    }
+                    if op.as_fixed_preg() is fp? do {
+                        if phys_loc_needs_frame(func, PhysLoc.from_reg(fp), frame_reg_mask) {
+                            need = true;
+                            break;
+                        }
+                    }
+                    if op.as_vreg() is v? do {
+                        if func.assigned_loc(v) is loc? do {
+                            if phys_loc_needs_frame(func, loc, frame_reg_mask) {
+                                need = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                break while need;
+            }
+        }
+        needs_frame.try_push(need)!;
+    }
+
+    for ci in 0usize..func.edge_copies.len() {
+        let ec = func.edge_copies.get(ci).unwrap();
+        if ec.src != ec.dst
+            and (phys_loc_needs_frame(func, ec.src, frame_reg_mask)
+                or phys_loc_needs_frame(func, ec.dst, frame_reg_mask))
+        {
+            let fb = ec.from_block.index();
+            if fb < n_blocks {
+                needs_frame.set(fb, true);
+            }
+        }
+    }
+
+    if needs_frame.get(0usize).unwrap() {
+        return try_default_shrink_wrap_plan<.A = A, .alloc = alloc>(n_blocks);
+    }
+
+    -- Compute iterative DFS postorder / reverse-postorder from entry block 0.
+    var visited = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(n_blocks)!;
+    var rpo_pos = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n_blocks)!;
+    for _ in 0usize..n_blocks {
+        visited.try_push(false)!;
+        rpo_pos.try_push(usize.MAX)!;
+    }
+    var dfs_blk = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n_blocks)!;
+    var dfs_si = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n_blocks)!;
+    var postorder = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n_blocks)!;
+    visited.set(0usize, true);
+    dfs_blk.try_push(0usize)!;
+    dfs_si.try_push(0usize)!;
+    while not dfs_blk.is_empty() {
+        let top = dfs_blk.len() - 1usize;
+        let u = dfs_blk.get(top).unwrap();
+        let si = dfs_si.get(top).unwrap();
+        let succs = func.block_succ_slice(MachBlockId.from_index(u).unwrap());
+        if si < succs.len() {
+            dfs_si.set(top, si + 1usize);
+            let s = succs[si].*.index();
+            if s < n_blocks and not visited.get(s).unwrap() {
+                visited.set(s, true);
+                dfs_blk.try_push(s)!;
+                dfs_si.try_push(0usize)!;
+            }
+        } else {
+            let _ = dfs_blk.pop();
+            let _ = dfs_si.pop();
+            postorder.try_push(u)!;
+        }
+    }
+
+    let rpo_len = postorder.len();
+    var rpo_order = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(rpo_len)!;
+    for i in 0usize..rpo_len {
+        let b = postorder.get(rpo_len - 1usize - i).unwrap();
+        rpo_order.try_push(b)!;
+        rpo_pos.set(b, i);
+    }
+
+    var any_reachable_need = false;
+    for bi in 0usize..n_blocks {
+        if needs_frame.get(bi).unwrap() {
+            if rpo_pos.get(bi).unwrap() == usize.MAX {
+                -- Conservatively keep entry frame if an unreachable block references stack/frame state.
+                return try_default_shrink_wrap_plan<.A = A, .alloc = alloc>(n_blocks);
+            }
+            any_reachable_need = true;
+        }
+    }
+    if not any_reachable_need {
+        return try_default_shrink_wrap_plan<.A = A, .alloc = alloc>(n_blocks);
+    }
+
+    -- Edge-driven Cooper-Harvey-Kennedy immediate dominators over reachable blocks.
+    var idom = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n_blocks)!;
+    for _ in 0usize..n_blocks {
+        idom.try_push(usize.MAX)!;
+    }
+    idom.set(0usize, 0usize);
+    var dom_converged = false;
+    for _iter in 0usize..(n_blocks + 8usize) {
+        var changed = false;
+        for pos in 0usize..rpo_len {
+            let u = rpo_order.get(pos).unwrap();
+            continue while idom.get(u).unwrap() == usize.MAX;
+            let succs = func.block_succ_slice(MachBlockId.from_index(u).unwrap());
+            for si in 0usize..succs.len() {
+                let s = succs[si].*.index();
+                continue while s == 0usize or s >= n_blocks or rpo_pos.get(s).unwrap() == usize.MAX;
+                let cur = idom.get(s).unwrap();
+                let next = if cur == usize.MAX {
+                    u
+                } else {
+                    var f1 = cur;
+                    var f2 = u;
+                    while f1 != f2 {
+                        while rpo_pos.get(f1).unwrap() > rpo_pos.get(f2).unwrap() {
+                            f1 = idom.get(f1).unwrap();
+                        }
+                        while rpo_pos.get(f2).unwrap() > rpo_pos.get(f1).unwrap() {
+                            f2 = idom.get(f2).unwrap();
+                        }
+                    }
+                    f1
+                }
+                if next != cur {
+                    idom.set(s, next);
+                    changed = true;
+                }
+            }
+        }
+        if not changed {
+            dom_converged = true;
+            break;
+        }
+    }
+    if not dom_converged {
+        return try_default_shrink_wrap_plan<.A = A, .alloc = alloc>(n_blocks);
+    }
+
+    -- Lowest common dominator `save_block` of all frame-needing reachable blocks.
+    var save_block = usize.MAX;
+    for pos in 0usize..rpo_len {
+        let u = rpo_order.get(pos).unwrap();
+        continue while not needs_frame.get(u).unwrap();
+        if save_block == usize.MAX {
+            save_block = u;
+        } else {
+            var f1 = save_block;
+            var f2 = u;
+            while f1 != f2 {
+                while rpo_pos.get(f1).unwrap() > rpo_pos.get(f2).unwrap() {
+                    f1 = idom.get(f1).unwrap();
+                }
+                while rpo_pos.get(f2).unwrap() > rpo_pos.get(f1).unwrap() {
+                    f2 = idom.get(f2).unwrap();
+                }
+            }
+            save_block = f1;
+        }
+    }
+    if save_block == usize.MAX
+        or save_block == 0usize
+        or func.blocks.get(save_block).unwrap().loop_depth != 0u16
+    {
+        return try_default_shrink_wrap_plan<.A = A, .alloc = alloc>(n_blocks);
+    }
+    if needs_stack_probe and builtin.math.bit_and(live_in_gpr[save_block].*, 0x0800u16) != 0u16 {
+        return try_default_shrink_wrap_plan<.A = A, .alloc = alloc>(n_blocks);
+    }
+
+    -- Compute `in_frame = reachable(save_block)`.
+    var in_frame = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(n_blocks)!;
+    for _ in 0usize..n_blocks {
+        in_frame.try_push(false)!;
+    }
+    var queue = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n_blocks)!;
+    in_frame.set(save_block, true);
+    queue.try_push(save_block)!;
+    var qh = 0usize;
+    while qh < queue.len() {
+        let u = queue.get(qh).unwrap();
+        qh += 1usize;
+        let succs = func.block_succ_slice(MachBlockId.from_index(u).unwrap());
+        for si in 0usize..succs.len() {
+            let s = succs[si].*.index();
+            if s == save_block {
+                -- Back-edge into `save_block` would push the frame twice on a single invocation.
+                return try_default_shrink_wrap_plan<.A = A, .alloc = alloc>(n_blocks);
+            }
+            if s < n_blocks and not in_frame.get(s).unwrap() {
+                in_frame.set(s, true);
+                queue.try_push(s)!;
+            }
+        }
+    }
+    if in_frame.get(0usize).unwrap() {
+        return try_default_shrink_wrap_plan<.A = A, .alloc = alloc>(n_blocks);
+    }
+
+    -- Verify every reachable edge entering `in_frame` from outside targets `save_block` exclusively.
+    for pos in 0usize..rpo_len {
+        let u = rpo_order.get(pos).unwrap();
+        continue while in_frame.get(u).unwrap();
+        let succs = func.block_succ_slice(MachBlockId.from_index(u).unwrap());
+        for si in 0usize..succs.len() {
+            let s = succs[si].*.index();
+            if s < n_blocks and in_frame.get(s).unwrap() and s != save_block {
+                return try_default_shrink_wrap_plan<.A = A, .alloc = alloc>(n_blocks);
+            }
+        }
+    }
+
+    -- Verify `RFLAGS` is not live-in at `save_block` (since `sub rsp, imm` in prologue clobbers flags).
+    var fl_ubd = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(n_blocks)!;
+    var fl_trans = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(n_blocks)!;
+    var fl_in = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(n_blocks)!;
+    for bi in 0usize..n_blocks {
+        let b_id = MachBlockId.from_index(bi).unwrap();
+        let insts = func.block_inst_slice(b_id);
+        var ubd = false;
+        var writes = false;
+        for ii in 0usize..insts.len() {
+            let iid = insts[ii].*;
+            let row = func.inst_row(iid).unwrap();
+            let ops = func.inst_operands(iid);
+            var uses_f = row.flags.uses_flags;
+            var defs_f = row.flags.defs_flags or row.flags.is_call;
+            if X86MachOp.from_code(row.opcode) is mop? do {
+                if mop matches .ret or .ud2 or .jmp_sym or .jmp_r {
+                    defs_f = true;
+                }
+            }
+            for oi in 0usize..ops.len() {
+                let op = ops[oi].*;
+                if op.reg_class == .flags or op.as_fixed_preg() == PReg.flags_reg() {
+                    if op.is_use() {
+                        uses_f = true;
+                    }
+                    if op.is_def() or op.role == .clobber_preg {
+                        defs_f = true;
+                    }
+                }
+            }
+            if uses_f {
+                ubd = true;
+                break;
+            }
+            if defs_f {
+                writes = true;
+                break;
+            }
+        }
+        fl_ubd.try_push(ubd)!;
+        fl_trans.try_push(not ubd and not writes)!;
+        fl_in.try_push(ubd)!;
+    }
+    var fl_converged = false;
+    for _iter in 0usize..(n_blocks + 4usize) {
+        var changed = false;
+        var bi = n_blocks;
+        while bi > 0usize {
+            bi -= 1usize;
+            continue while not fl_trans.get(bi).unwrap() or fl_in.get(bi).unwrap();
+            let succs = func.block_succ_slice(MachBlockId.from_index(bi).unwrap());
+            for si in 0usize..succs.len() {
+                let s = succs[si].*.index();
+                if s < n_blocks and fl_in.get(s).unwrap() {
+                    fl_in.set(bi, true);
+                    changed = true;
+                    break;
+                }
+            }
+        }
+        if not changed {
+            fl_converged = true;
+            break;
+        }
+    }
+    if not fl_converged or fl_in.get(save_block).unwrap() {
+        return try_default_shrink_wrap_plan<.A = A, .alloc = alloc>(n_blocks);
+    }
+
+    ShrinkWrapPlan<.A = A, .allocator = alloc> { save_block: save_block, in_frame: in_frame }
+}
+
+fn try_emit_deferred_prologue(
+    cur_sec: u16,
+    saved_regs: Slice<Gpr64>,
+    aligned_below_rbp: u32,
+    saved_bytes: u32,
+    pending_call_patches: *Vec<PendingCallPatch, .A = A, .allocator = alloc>,
+    code: *CodeBuffer<.A = A, .allocator = alloc>,
+) -> ![AllocErr, X86CodegenErr] void
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    code.try_push_r(Gpr64.rbp)!;
+    code.try_mov_rr64(Gpr64.rbp, Gpr64.rsp)!;
+    for si in 0usize..saved_regs.len() {
+        let gpr = saved_regs[si].*;
+        let lbl = map_enc(code.try_alloc_label())!;
+        code.bind_label(lbl)! {
+            e => return error X86CodegenErr.EncodeFailure(e),
+        }
+        let before_len = code.len();
+        code.try_push_r(gpr)!;
+        let patch_len = code.len() - before_len;
+        if patch_len > 0usize and patch_len <= u16.MAX.as(usize) {
+            pending_call_patches
+                .try_push(
+                    PendingCallPatch {
+                        sec: cur_sec,
+                        reg_id: gpr.raw_u8(),
+                        patch_kind: 1u8,
+                        label: lbl,
+                        byte_len: patch_len.as(u16),
+                        frame_delta: 8u16,
+                    },
+                )!;
+        }
+    }
+    if aligned_below_rbp > saved_bytes {
+        let sub_imm = aligned_below_rbp - saved_bytes;
+        if sub_imm >= 4096u32 {
+            map_enc(code.try_emit_inline_stack_probe_r11(sub_imm))!;
+        } else {
+            code.try_sub_ri32(Gpr64.rsp, sub_imm.as(i32))!;
+        }
+    }
+}
+
 pub spec fn emit_mach_func_outcomes(
     func: *MachFunc<.A = FA, .allocator = fa>,
     fa_alloc: *FA,
@@ -2579,32 +3044,14 @@ where
     let callee_used =
         builtin.math.bit_and(ipra_mach.gpr_clobber_mask, config.target.gpr_callee_saved_mask);
 
-    if has_frame {
-        code.try_push_r(Gpr64.rbp)!;
-        code.try_mov_rr64(Gpr64.rbp, Gpr64.rsp)!;
-    }
     var saved_mask: u16 = if has_frame { 0x0020u16 } else { 0u16 }
     for r_idx in 0usize..16usize {
         let r_bit = r_idx.as(u8);
         continue while r_bit == 5u8
             or builtin.math.bit_and(callee_used, 1u32.wrapping_shl(r_idx.as(u32))) == 0u32;
         let gpr = Gpr64.from_u8(r_bit).unwrap();
-        let pp_off = code.len().as(u32);
-        code.try_push_r(gpr)!;
         saved_regs.try_push(gpr)!;
         saved_mask = builtin.math.bit_or(saved_mask, 1u16.wrapping_shl(r_idx.as(u32)));
-        patch_points
-            .try_push(
-                PatchPointEntry {
-                    section_idx: 0u32,
-                    reg_id: r_bit,
-                    patch_kind: 1u8,
-                    offset: pp_off,
-                    byte_len: (code.len().as(u32) - pp_off).as(u16),
-                    frame_delta_bytes: 8u16,
-                    _pad0: 0u16,
-                },
-            )!;
     }
 
     let saved_bytes = (saved_regs.len() * 8usize).as(u32);
@@ -2613,6 +3060,7 @@ where
     } else {
         0u32
     }
+    let needs_stack_probe = aligned_below_rbp > saved_bytes and (aligned_below_rbp - saved_bytes) >= 4096u32;
     if aligned_below_rbp > saved_bytes {
         -- This includes all pushes following MOV RBP, RSP. The prologue
         -- push patches are unpaired and cannot be removed by IPRA.
@@ -2620,14 +3068,10 @@ where
             code.fixed_frame_depth = aligned_below_rbp.as(i32);
             cold_code.fixed_frame_depth = aligned_below_rbp.as(i32);
         }
-        let sub_imm = aligned_below_rbp - saved_bytes;
-        if sub_imm >= 4096u32 {
-            map_enc(code.try_emit_inline_stack_probe_r11(sub_imm))!;
+        if needs_stack_probe {
             ipra_mach.gpr_clobber_mask =
                 builtin.math.bit_or(ipra_mach.gpr_clobber_mask, Gpr64.r11.bit_mask().as(u16).as(u32));
             own_gpr = (own_gpr'bitvec or Gpr64.r11.bit_mask()).as(u16);
-        } else {
-            code.try_sub_ri32(Gpr64.rsp, sub_imm.as(i32))!;
         }
     }
 
@@ -2657,6 +3101,49 @@ where
     let index = try_index_edits<.FA = FA, .fa = fa, .A = A, .alloc = alloc>(func)!;
     let (live_in_gpr, live_in_vec) =
         try_compute_block_phys_live_in<.FA = FA, .fa = fa, .A = A, .alloc = alloc>(func, index.as_slice())!;
+    let sw_plan = try_compute_shrink_wrap_plan<.FA = FA, .fa = fa, .A = A, .alloc = alloc>(
+        func,
+        index.as_slice(),
+        has_frame,
+        saved_mask,
+        emit_vzeroupper,
+        needs_stack_probe,
+        live_in_gpr.as_slice(),
+    )!;
+    let shrink_wrapped = sw_plan.save_block > 0usize;
+
+    if not shrink_wrapped {
+        if has_frame {
+            code.try_push_r(Gpr64.rbp)!;
+            code.try_mov_rr64(Gpr64.rbp, Gpr64.rsp)!;
+        }
+        for si in 0usize..saved_regs.len() {
+            let gpr = saved_regs.get(si).unwrap();
+            let pp_off = code.len().as(u32);
+            code.try_push_r(gpr)!;
+            patch_points
+                .try_push(
+                    PatchPointEntry {
+                        section_idx: 0u32,
+                        reg_id: gpr.raw_u8(),
+                        patch_kind: 1u8,
+                        offset: pp_off,
+                        byte_len: (code.len().as(u32) - pp_off).as(u16),
+                        frame_delta_bytes: 8u16,
+                        _pad0: 0u16,
+                    },
+                )!;
+        }
+        if aligned_below_rbp > saved_bytes {
+            let sub_imm = aligned_below_rbp - saved_bytes;
+            if needs_stack_probe {
+                map_enc(code.try_emit_inline_stack_probe_r11(sub_imm))!;
+            } else {
+                code.try_sub_ri32(Gpr64.rsp, sub_imm.as(i32))!;
+            }
+        }
+    }
+
     let truly_cold = try_classify_cold_blocks<.FA = FA, .fa = fa, .A = A, .alloc = alloc>(func)!;
     let allow_call_patches = func.call_conv.* == .flurry_fast and not has_indirect_call;
     let exclusive_slots = if allow_call_patches {
@@ -2679,7 +3166,7 @@ where
     -- loop always retains a real instruction and a bound target label.
     for bi in 0usize..n_blocks {
         var entry = placement.get(bi).unwrap();
-        if forwarding_target(func, index.as_slice(), bi) is target? do {
+        if forwarding_target(func, index.as_slice(), bi, sw_plan.save_block, sw_plan.in_frame.as_slice()) is target? do {
             target match {
                 .jump(to) => {
                     entry.destination = label_root(placement.ref, to);
@@ -2796,7 +3283,11 @@ where
         let b_id = MachBlockId.from_index(bi).unwrap();
         let b_meta = func.blocks.get(bi).unwrap();
         let entry = placement.get(bi).unwrap();
-        if share_returns and entry.destination == bi and ends_in_return(func, b_id) {
+        if share_returns
+            and sw_plan.in_frame.get(bi).unwrap()
+            and entry.destination == bi
+            and ends_in_return(func, b_id)
+        {
             let weight = if entry.detached or b_meta.is_cold {
                 0u64
             } else {
@@ -2859,6 +3350,11 @@ where
             let late = entry.detached;
             let b_id = MachBlockId.from_index(bi).unwrap();
             let b_meta = func.blocks.get(bi).unwrap();
+            let block_in_frame = not shrink_wrapped or sw_plan.in_frame.get(bi).unwrap();
+            let block_has_frame = has_frame and block_in_frame;
+            let block_saved_regs = if block_in_frame { saved_regs.as_slice() } else { Slice<Gpr64>.empty() }
+            let block_emit_vzeroupper = emit_vzeroupper and block_in_frame;
+            let block_epilogue = if block_in_frame { epilogue } else { null }
             let req_align = when {
                 b_meta.align_bytes >= 32u8 or (b_meta.is_loop_header and not b_meta.is_cold) => 32usize,
                 b_meta.align_bytes >= 16u8 => 16usize,
@@ -2883,6 +3379,16 @@ where
                     e => return error X86CodegenErr.EncodeFailure(e),
                 }
                 let first_fixup = cold_code.fixup_table().fixup_count();
+                if shrink_wrapped and bi == sw_plan.save_block {
+                    try_emit_deferred_prologue(
+                        cur_sec,
+                        saved_regs.as_slice(),
+                        aligned_below_rbp,
+                        saved_bytes,
+                        pending_call_patches.ref,
+                        cold_code.ref,
+                    )!;
+                }
                 try_emit_block_body(
                     func,
                     index.as_slice(),
@@ -2894,14 +3400,14 @@ where
                     bb_labels.as_slice(),
                     live_in_gpr.as_slice(),
                     live_in_vec.as_slice(),
-                    saved_regs.as_slice(),
-                    has_frame,
-                    emit_vzeroupper,
+                    block_saved_regs,
+                    block_has_frame,
+                    block_emit_vzeroupper,
                     config.features.avx2,
                     config.target,
                     allow_call_patches,
                     exclusive_slots.as_slice(),
-                    epilogue,
+                    block_epilogue,
                     cold_pending_tables.ref,
                     pending_call_patches.ref,
                     cross_fixups.ref,
@@ -2939,6 +3445,16 @@ where
                     e => return error X86CodegenErr.EncodeFailure(e),
                 }
                 let first_fixup = code.fixup_table().fixup_count();
+                if shrink_wrapped and bi == sw_plan.save_block {
+                    try_emit_deferred_prologue(
+                        cur_sec,
+                        saved_regs.as_slice(),
+                        aligned_below_rbp,
+                        saved_bytes,
+                        pending_call_patches.ref,
+                        code.ref,
+                    )!;
+                }
                 try_emit_block_body(
                     func,
                     index.as_slice(),
@@ -2950,14 +3466,14 @@ where
                     bb_labels.as_slice(),
                     live_in_gpr.as_slice(),
                     live_in_vec.as_slice(),
-                    saved_regs.as_slice(),
-                    has_frame,
-                    emit_vzeroupper,
+                    block_saved_regs,
+                    block_has_frame,
+                    block_emit_vzeroupper,
                     config.features.avx2,
                     config.target,
                     allow_call_patches,
                     exclusive_slots.as_slice(),
-                    epilogue,
+                    block_epilogue,
                     pending_tables.ref,
                     pending_call_patches.ref,
                     cross_fixups.ref,

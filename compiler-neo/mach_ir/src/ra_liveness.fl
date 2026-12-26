@@ -1234,9 +1234,10 @@ pub struct VRegConstraint {
     pub spill_protected: bool = false,
 
     -- Never relax the ordinary masks. This second mask in the value's
-    -- own bank excludes only the clobber of a single returning call.
+    -- own bank excludes only the clobber of returning call(s) eligible for splitting.
     pub split_forbidden: u32 = 0u32,
     pub call_weight: u64 = 0u64,
+    pub only_cold_calls: bool = true,
 }
 
 derive Clone, Copy for VRegConstraint;
@@ -1376,9 +1377,10 @@ where
             var inst_kill_mask = compute_inst_clobber_mask(func, iid, target);
             let flags = func.inst_row(iid).unwrap().flags;
             let call = split_calls and flags.is_call and not flags.is_terminator;
+            let block = func.blocks.get(bi).unwrap();
+            let is_cold_call = call and (block.is_cold or flags.is_cold);
             let cost = if call {
-                let block = func.blocks.get(bi).unwrap();
-                if block.is_cold or flags.is_cold {
+                if is_cold_call {
                     1u64
                 } else {
                     loop_depth_weight(block.loop_depth) * block.exec_weight.max(1u32).as(u64)
@@ -1433,7 +1435,19 @@ where
                         var rule = constraints[vi].*;
                         rule.split_forbidden = builtin.math.bit_or(rule.split_forbidden, hard[bank].*);
                         if call {
-                            rule.call_weight = if rule.call_weight == 0u64 { cost } else { u64.MAX }
+                            if is_cold_call {
+                                if rule.call_weight == 0u64 {
+                                    rule.call_weight = 1u64;
+                                } else if rule.only_cold_calls and rule.call_weight < 4u64 {
+                                    rule.call_weight += 1u64;
+                                } else {
+                                    rule.call_weight = u64.MAX;
+                                    rule.only_cold_calls = false;
+                                }
+                            } else {
+                                rule.only_cold_calls = false;
+                                rule.call_weight = if rule.call_weight == 0u64 { cost } else { u64.MAX }
+                            }
                         }
                         constraints.set(vi, rule);
                     }

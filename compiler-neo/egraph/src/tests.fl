@@ -5838,3 +5838,57 @@ test statewalk_field_get_and_enum_tag_get_cse_slf_and_no_clobber {
     std.panic.assert(not g.hot_row(fg_vol).unwrap().flags.is_dead);
     std.panic.assert(not g.hot_row(fg16_after_vol).unwrap().flags.is_dead);
 }
+
+test egglog_bit_range_folds_proven_unsigned_bounds_and_preserves_ambiguous_or_signed {
+    var pool = SemanticPool.new();
+    let u64_ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let u8_ty = TypeId.from_term(pool.ref, TermId.ty_u8).unwrap();
+    let i8_ty = TypeId.from_term(pool.ref, TermId.ty_i8).unwrap();
+    let bool_ty = TypeId.from_term(pool.ref, TermId.ty_bool).unwrap();
+
+    var eg = SlottedEGraph.new();
+    var db = EgglogRelDb.new();
+    let zc = Digest128.ZERO;
+
+    let x64 = ok_eg(eg.try_add_slot_var(u64_ty, 1u8));
+    let c15 = ok_eg(eg.try_add_const(u64_ty, 15u64));
+    let c16 = ok_eg(eg.try_add_const(u64_ty, 16u64));
+    let c10 = ok_eg(eg.try_add_const(u64_ty, 10u64));
+    let c100 = ok_eg(eg.try_add_const(u64_ty, 100u64));
+
+    -- 1. `(x & 15) <u 16` => constant `1`; `(x & 15) >=u 16` => constant `0`
+    let masked = ok_eg(eg.try_add_node(.int_binary, .bit_and, u64_ty, x64, c15, null, 0u64, 0u32, .p5, false, false, zc));
+    let cmp_and_lt = ok_eg(eg.try_add_node(.scalar_cmp, .scalar_cmp, bool_ty, masked, c16, null, FlowCmpKind.ult.code().as(u64), 0u32, .p5, false, false, zc));
+    let cmp_and_ge = ok_eg(eg.try_add_node(.scalar_cmp, .scalar_cmp, bool_ty, masked, c16, null, FlowCmpKind.uge.code().as(u64), 0u32, .p5, false, false, zc));
+    -- Ambiguous: `(x & 15) <u 10` MUST NOT fold
+    let cmp_and_amb = ok_eg(eg.try_add_node(.scalar_cmp, .scalar_cmp, bool_ty, masked, c10, null, FlowCmpKind.ult.code().as(u64), 0u32, .p5, false, false, zc));
+
+    -- 2. `(x % 100) <u 100` => constant `1`
+    let rem100 = ok_eg(eg.try_add_node(.int_binary, .int_urem, u64_ty, x64, c100, null, 0u64, 0u32, .p5, false, false, zc));
+    let cmp_rem_lt = ok_eg(eg.try_add_node(.scalar_cmp, .scalar_cmp, bool_ty, rem100, c100, null, FlowCmpKind.ult.code().as(u64), 0u32, .p5, false, false, zc));
+
+    -- 3. Narrow `u8`: `(b >> 4) <u 16` => constant `1`
+    let b8 = ok_eg(eg.try_add_slot_var(u8_ty, 2u8));
+    let c4_8 = ok_eg(eg.try_add_const(u8_ty, 4u64));
+    let c16_8 = ok_eg(eg.try_add_const(u8_ty, 16u64));
+    let nibble = ok_eg(eg.try_add_node(.int_binary, .bit_shr, u8_ty, b8, c4_8, null, 0u64, 0u32, .p5, false, false, zc));
+    let cmp_shr_lt = ok_eg(eg.try_add_node(.scalar_cmp, .scalar_cmp, bool_ty, nibble, c16_8, null, FlowCmpKind.ult.code().as(u64), 0u32, .p5, false, false, zc));
+
+    -- 4. Negative soundness: signed `(s & 0xFF) <s 200` on `i8` MUST NOT fold using unsigned range!
+    let s8 = ok_eg(eg.try_add_slot_var(i8_ty, 3u8));
+    let c7f_8 = ok_eg(eg.try_add_const(i8_ty, 0xFFu64));
+    let c80_8 = ok_eg(eg.try_add_const(i8_ty, 0x80u64));
+    let s_masked = ok_eg(eg.try_add_node(.int_binary, .bit_and, i8_ty, s8, c7f_8, null, 0u64, 0u32, .p5, false, false, zc));
+    let cmp_signed = ok_eg(eg.try_add_node(.scalar_cmp, .scalar_cmp, bool_ty, s_masked, c80_8, null, FlowCmpKind.slt.code().as(u64), 0u32, .p5, false, false, zc));
+
+    let _rep = ok_eg(try_run_bounded_saturation(eg.ref, db.ref, SaturationBudget.DEFAULT));
+
+    std.panic.assert_eq(db.lookup_bit_range_canonical(eg.ref, cmp_and_lt.class_id).unwrap().umin, 1u64);
+    std.panic.assert_eq(db.lookup_bit_range_canonical(eg.ref, cmp_and_lt.class_id).unwrap().umax, 1u64);
+    std.panic.assert_eq(db.lookup_bit_range_canonical(eg.ref, cmp_and_ge.class_id).unwrap().umin, 0u64);
+    std.panic.assert_eq(db.lookup_bit_range_canonical(eg.ref, cmp_and_ge.class_id).unwrap().umax, 0u64);
+    std.panic.assert(db.lookup_bit_range_canonical(eg.ref, cmp_and_amb.class_id).is_none());
+    std.panic.assert_eq(db.lookup_bit_range_canonical(eg.ref, cmp_rem_lt.class_id).unwrap().umin, 1u64);
+    std.panic.assert_eq(db.lookup_bit_range_canonical(eg.ref, cmp_shr_lt.class_id).unwrap().umin, 1u64);
+    std.panic.assert(db.lookup_bit_range_canonical(eg.ref, cmp_signed.class_id).is_none());
+}

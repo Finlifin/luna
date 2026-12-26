@@ -17,11 +17,12 @@
     - 全程包裹 `Linear FlowTx` 事务并校验 `verify_flow_graph`，失败零污染回滚。
 -}
 use errors.FlowErr;
-use graph.{FlowGraph, FlowNodeHotRow}
+use graph.{FlowGraph, FlowNodeHotRow, FlowRegionRow}
 use ho_dosl.{mem_accesses_separated, resolve_mem_root_info}
 use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
 use local_cse.same_expression;
 use luna_base.{ExtraSlice, deliver_domain_alloc}
+use luna_pool.{TermId, TypeId}
 use ops.{FlowCmpKind, FlowIntBinOp, FlowOpKind, OverflowMode, SimdMemMode, StateChainKind, purity_rank}
 use std.mem.{AllocErr, Allocator, DecideAllocErr}
 use std.prelude.*;
@@ -469,15 +470,196 @@ where
     same_expression(graph, a, b, row, Slice<?FlowValId>.empty(), .cross_region = true)
 }
 
--- The loop may stop at a smaller limit than the slice length. A bound
--- proven on an enclosing branch remains valid on both theta edges if
--- both compare their induction value to the same immutable upper bound.
--- Do not use a proof about a loaded length for a later reload.
-fn upper_bound_proven(
+pure fn is_unsigned_int_ty(ty: TypeId) -> bool {
+    let t = ty.term().raw_u32();
+    t == TermId.ty_u8.raw_u32()
+        or t == TermId.ty_u16.raw_u32()
+        or t == TermId.ty_u32.raw_u32()
+        or t == TermId.ty_u64.raw_u32()
+        or t == TermId.ty_usize.raw_u32()
+}
+
+-- Match an unsigned `base + const_c` expression, returning `(base, const_c, no_overflow)`.
+-- `no_overflow` is true when `c == 0` or the node is `checked_trap` / `elided_proven`.
+fn match_unsigned_add_const(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
-    region: FlowRegionId,
+    val: FlowValId,
+) -> ?Tuple<FlowValId, u64, bool>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    return null while not val.is_node_out();
+    let nid = FlowNodeId.from_index(val.slot_index())?;
+    let hot = graph.hot_row(nid)?;
+    return null while hot.flags.is_dead
+        or hot.flags.is_volatile
+        or not hot.flags.is_packet
+        or hot.flags.has_state_edge
+        or hot.flags.has_dialect_ext
+        or hot.op != .int_binary
+        or not is_unsigned_int_ty(hot.result_ty);
+    let pkt = graph.decode_packet(nid)?;
+    return null while pkt.val_in.len_usize() != 2usize
+        or pkt.aux.len_usize() < 1usize
+        or graph.packet_aux(pkt, 0usize) != FlowIntBinOp.int_add.code();
+    let ov = if pkt.aux.len_usize() >= 2usize {
+        graph.packet_aux(pkt, 1usize).unwrap_or(OverflowMode.wrapping.code())
+    } else {
+        OverflowMode.wrapping.code()
+    }
+    return null while ov == OverflowMode.saturating.code();
+    let lhs = graph.packet_val_in(pkt, 0usize)?;
+    let rhs = graph.packet_val_in(pkt, 1usize)?;
+    let (base, c) = if flow_const_int_of(graph, rhs) is k? do {
+        (lhs, k)
+    } else if flow_const_int_of(graph, lhs) is k? do {
+        (rhs, k)
+    } else {
+        return null;
+    }
+    let no_ov = c == 0u64
+        or ov == OverflowMode.checked_trap.code()
+        or ov == OverflowMode.elided_proven.code();
+    (base, c, no_ov)
+}
+
+-- Match a provably non-underflowing unsigned subtraction `base - k`:
+-- - `saturating`: always `val <=u base` (`exact_const_k = null` since `val` may clamp at 0).
+-- - `checked_trap`: any dominated use proves `base >=u k`, so `val + k == base` with no overflow.
+-- - `wrapping` / `elided_proven`: requires `k == 0` or a dominating proof that `k <=u base`.
+fn match_unsigned_sub_bound(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    region: ?FlowRegionId,
+    before: ?FlowNodeId,
+    val: FlowValId,
+) -> ?Tuple<FlowValId, FlowValId, ?u64>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    return null while not val.is_node_out();
+    let nid = FlowNodeId.from_index(val.slot_index())?;
+    let hot = graph.hot_row(nid)?;
+    return null while hot.flags.is_dead
+        or hot.flags.is_volatile
+        or not hot.flags.is_packet
+        or hot.flags.has_state_edge
+        or hot.flags.has_dialect_ext
+        or hot.op != .int_binary
+        or not is_unsigned_int_ty(hot.result_ty);
+    let pkt = graph.decode_packet(nid)?;
+    return null while pkt.val_in.len_usize() != 2usize
+        or pkt.aux.len_usize() < 1usize
+        or graph.packet_aux(pkt, 0usize) != FlowIntBinOp.int_sub.code();
+    let base = graph.packet_val_in(pkt, 0usize)?;
+    let sub_k = graph.packet_val_in(pkt, 1usize)?;
+    let ov = if pkt.aux.len_usize() >= 2usize {
+        graph.packet_aux(pkt, 1usize).unwrap_or(OverflowMode.wrapping.code())
+    } else {
+        OverflowMode.wrapping.code()
+    }
+    if ov == OverflowMode.saturating.code() {
+        return (base, sub_k, null);
+    }
+    let kc = flow_const_int_of(graph, sub_k);
+    if ov == OverflowMode.checked_trap.code() or kc == 0u64 {
+        return (base, sub_k, kc);
+    }
+    if region is rid? do {
+        var dummy = IntegerTest { lhs: sub_k, rhs: base, kind: .ule }
+        var facts = Array<IntegerTest, 16usize>.from_repeat(dummy);
+        let n_facts = collect_dominating_facts(graph, rid, .before = before, facts.ref);
+        for i in 0usize..n_facts {
+            if compare_with_fact_basic(graph, dummy, facts[i].*, true) == 1u64 {
+                return (base, sub_k, kc);
+            }
+        }
+    }
+    null
+}
+
+-- Match an unsigned minimum `min_u(a, b)` expressed either as `cmov_select`
+-- or as a pure empty-arm `gamma_branch` returning `(a, b)`.
+fn match_unsigned_min_operands(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    val: FlowValId,
+) -> ?Tuple<FlowValId, FlowValId>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    return null while not val.is_node_out();
+    let nid = FlowNodeId.from_index(val.slot_index())?;
+    let hot = graph.hot_row(nid)?;
+    return null while hot.flags.is_dead
+        or hot.flags.is_volatile
+        or not hot.flags.is_packet
+        or hot.flags.has_state_edge
+        or hot.flags.has_dialect_ext;
+    let pkt = graph.decode_packet(nid)?;
+
+    let (cond_v, tv, fv): Tuple<FlowValId, FlowValId, FlowValId> = if hot.op == .int_binary {
+        return null while pkt.val_in.len_usize() != 3usize
+            or pkt.aux.len_usize() < 1usize
+            or graph.packet_aux(pkt, 0usize) != FlowIntBinOp.cmov_select.code();
+        (graph.packet_val_in(pkt, 0usize)?, graph.packet_val_in(pkt, 1usize)?, graph.packet_val_in(pkt, 2usize)?)
+    } else if hot.op == .gamma_branch {
+        return null while pkt.val_in.len_usize() != 1usize
+            or pkt.aux.len_usize() < 2usize
+            or pkt.val_out_tys.len_usize() != 1usize;
+        let tr = FlowRegionId.new(graph.packet_aux(pkt, 0usize)?)?;
+        let er = FlowRegionId.new(graph.packet_aux(pkt, 1usize)?)?;
+        let trow = graph.region_row(tr)?;
+        let erow = graph.region_row(er)?;
+        return null while trow.kind != .gamma
+            or erow.kind != .gamma
+            or trow.owner_node != nid
+            or erow.owner_node != nid
+            or trow.results.len_usize() != 1usize
+            or erow.results.len_usize() != 1usize
+            or not trow.args.is_empty()
+            or not erow.args.is_empty();
+        for pos in trow.nodes.start_usize()..trow.nodes.end_usize() {
+            let cn = FlowNodeId.new(graph.extra_word(pos)?)?;
+            return null while not graph.hot_row(cn)?.flags.is_dead;
+        }
+        for pos in erow.nodes.start_usize()..erow.nodes.end_usize() {
+            let cn = FlowNodeId.new(graph.extra_word(pos)?)?;
+            return null while not graph.hot_row(cn)?.flags.is_dead;
+        }
+        let r_then = FlowValId.new(graph.extra_word(trow.results.start_usize())?)?;
+        let r_else = FlowValId.new(graph.extra_word(erow.results.start_usize())?)?;
+        (graph.packet_val_in(pkt, 0usize)?, r_then, r_else)
+    } else {
+        return null;
+    }
+
+    let cmp = integer_test(graph, cond_v)?;
+    let is_min_direct = (cmp.kind == .ult or cmp.kind == .ule)
+        and same_guard_value_mem_aware(graph, cmp.lhs, tv)
+        and same_guard_value_mem_aware(graph, cmp.rhs, fv);
+    return (tv, fv) while is_min_direct;
+    let is_min_swapped = (cmp.kind == .ugt or cmp.kind == .uge)
+        and same_guard_value_mem_aware(graph, cmp.lhs, fv)
+        and same_guard_value_mem_aware(graph, cmp.rhs, tv);
+    return (tv, fv) while is_min_swapped;
+    null
+}
+
+-- Structural unsigned upper-bound proof (`limit <=u length`):
+-- follows `min_u(a, b)`, non-underflowing `sub(x, k)`, `bit_and(x, m)`, `bit_shr_u(x, k)`,
+-- `int_urem(x, d)`, and constant comparisons up to bounded depth.
+fn structural_upper_bound_le(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    region: ?FlowRegionId,
+    before: ?FlowNodeId,
     limit: FlowValId,
     length: FlowValId,
+    depth: usize,
 ) -> bool
 where
     A: Type,
@@ -485,30 +667,133 @@ where
     quote alloc: lift *A,
 {
     return true while same_guard_value_mem_aware(graph, limit, length);
-    var current = region;
-    for _ in 0usize..graph.region_count() {
-        let row? = graph.region_row(current) else { break; }
-        let parent? = row.parent else { break; }
-        let owner? = row.owner_node else { break; }
-        let hot? = graph.hot_row(owner) else { break; }
-        break while hot.flags.is_dead or hot.region != parent;
-        if hot.op == .gamma_branch {
-            let pkt? = graph.decode_packet(owner) else { break; }
-            let branch? = graph.packet_val_in(pkt, 0usize) else { break; }
-            let yes = graph.packet_aux(pkt, 0usize) == current.raw_u32();
-            let no = graph.packet_aux(pkt, 1usize) == current.raw_u32();
-            break while yes == no;
-            if integer_test(graph, branch) is observed? do {
-                var fact = observed;
-                if no {
-                    fact.kind = fact.kind.invert();
+    return false while depth >= 4usize;
+
+    if flow_const_int_of(graph, limit) is cl? do {
+        if flow_const_int_of(graph, length) is cr? do {
+            return cl <= cr;
+        }
+    }
+
+    if match_unsigned_min_operands(graph, limit) is (a, b)? do {
+        return true while structural_upper_bound_le(graph, region, before, a, length, depth + 1usize)
+            or structural_upper_bound_le(graph, region, before, b, length, depth + 1usize);
+    }
+
+    if match_unsigned_sub_bound(graph, region, before, limit) is (base, _, _)? do {
+        return true while structural_upper_bound_le(graph, region, before, base, length, depth + 1usize);
+    }
+
+    if limit.is_node_out() {
+        if FlowNodeId.from_index(limit.slot_index()) is nid? do {
+            if graph.hot_row(nid) is hot? do {
+                if
+                    not hot.flags.is_dead
+                        and not hot.flags.is_volatile
+                        and hot.flags.is_packet
+                        and not hot.flags.has_state_edge
+                        and not hot.flags.has_dialect_ext
+                        and hot.op == .int_binary
+                        and is_unsigned_int_ty(hot.result_ty)
+                {
+                    if graph.decode_packet(nid) is pkt? do {
+                        if pkt.val_in.len_usize() == 2usize and pkt.aux.len_usize() >= 1usize {
+                            let op_code = graph.packet_aux(pkt, 0usize).unwrap_or(u32.MAX);
+                            let a = graph.packet_val_in(pkt, 0usize).unwrap();
+                            let b = graph.packet_val_in(pkt, 1usize).unwrap();
+                            if op_code == FlowIntBinOp.bit_and.code() {
+                                return true while structural_upper_bound_le(
+                                    graph,
+                                    region,
+                                    before,
+                                    a,
+                                    length,
+                                    depth + 1usize,
+                                ) or structural_upper_bound_le(
+                                    graph,
+                                    region,
+                                    before,
+                                    b,
+                                    length,
+                                    depth + 1usize,
+                                );
+                            } else if op_code == FlowIntBinOp.bit_shr.code() {
+                                return true while structural_upper_bound_le(
+                                    graph,
+                                    region,
+                                    before,
+                                    a,
+                                    length,
+                                    depth + 1usize,
+                                );
+                            } else if op_code == FlowIntBinOp.int_urem.code() {
+                                let d_ok = hot.flags.no_trap or flow_const_int_of(graph, b).unwrap_or(0u64) > 0u64;
+                                if d_ok {
+                                    return true while structural_upper_bound_le(
+                                        graph,
+                                        region,
+                                        before,
+                                        a,
+                                        length,
+                                        depth + 1usize,
+                                    ) or structural_upper_bound_le(
+                                        graph,
+                                        region,
+                                        before,
+                                        b,
+                                        length,
+                                        depth + 1usize,
+                                    );
+                                }
+                            }
+                        }
+                    }
                 }
-                return true while fact.proves(limit, length, .ule)
-                    or fact.proves(limit, length, .ult)
-                    or fact.proves(limit, length, .eq);
             }
         }
-        current = parent;
+    }
+    false
+}
+
+-- The loop may stop at a smaller limit than the slice length. A bound
+-- proven structurally (e.g. `min(a, b)`, `len - k`, `x & m`) or on a
+-- dominating branch / prior trap guard remains valid on both theta edges.
+fn upper_bound_proven(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    region: FlowRegionId,
+    limit: FlowValId,
+    length: FlowValId,
+    .before: ?FlowNodeId = null,
+) -> bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    return true while structural_upper_bound_le(graph, region, before, limit, length, 0usize);
+
+    let want = IntegerTest { lhs: limit, rhs: length, kind: .ule }
+    var facts = Array<IntegerTest, 16usize>.from_repeat(want);
+    let n_facts = collect_dominating_facts(graph, region, .before = before, facts.ref);
+    for i in 0usize..n_facts {
+        let f = facts[i].*;
+        return true while compare_with_fact_basic(graph, want, f, true) == 1u64;
+        -- Check `limit <=u f_hi <=u length` via structural bound on `limit` (e.g. `min(m, n)` where `m <= length`).
+        if as_unsigned_le_fact(f) is (fl, fr, _)? do {
+            if
+                same_guard_value_mem_aware(graph, fr, length)
+                    and structural_upper_bound_le(graph, region, before, limit, fl, 0usize)
+            {
+                return true;
+            }
+        }
+    }
+    if n_facts >= 2usize {
+        return true while transitive_guard_constant(
+            graph,
+            want,
+            facts.as_slice().slice(0usize, n_facts).unwrap(),
+        ) == 1u64;
     }
     false
 }
@@ -809,7 +1094,7 @@ where
     load_preserved_to(graph, a, b) or load_preserved_to(graph, b, a)
 }
 
-fn compare_with_fact(
+fn compare_with_fact_basic(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     wanted: IntegerTest,
     fact: IntegerTest,
@@ -905,6 +1190,89 @@ where
         _ => false,
     }
     return 0u64 while holds_false;
+    null
+}
+
+fn compare_with_fact(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    wanted: IntegerTest,
+    fact: IntegerTest,
+    taken: bool,
+) -> ?u64
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    if compare_with_fact_basic(graph, wanted, fact, taken) is ans? do {
+        return ans;
+    }
+
+    -- Structural & offset-shifted unsigned upper-bound implications:
+    -- 1. `x <u lim` (or `x <=u lim`) with `lim <=u len` (via `min`, `sub`, `bit_and`, `shr`, `urem`)
+    --    proves `x <u len` (or `x <=u len`).
+    -- 2. `x <u (len - k)` (no underflow) proves `x + c <u len` for all `0 <= c <= k` (no overflow).
+    -- 3. `x + k <=u len` (no overflow) proves `x + c <u len` for all `0 <= c < k` (and `c <= k` for `<u`).
+    let relation = if taken { fact.kind } else { fact.kind.invert() }
+    let (f_lo, f_hi, f_strict)? = as_unsigned_le_fact(IntegerTest {
+        lhs: fact.lhs,
+        rhs: fact.rhs,
+        kind: relation,
+    }) else {
+        return null;
+    }
+
+    for k in 0usize..2usize {
+        let w_kind = if k == 0usize { wanted.kind } else { wanted.kind.invert() }
+        let (w_lo, w_hi, w_strict)? = as_unsigned_le_fact(IntegerTest {
+            lhs: wanted.lhs,
+            rhs: wanted.rhs,
+            kind: w_kind,
+        }) else {
+            continue;
+        }
+        let ans_val = if k == 0usize { 1u64 } else { 0u64 }
+
+        -- Case A: same base `f_lo == w_lo`, structural `f_hi <=u w_hi`
+        if same_guard_value_mem_aware(graph, f_lo, w_lo) {
+            if (f_strict or not w_strict) and structural_upper_bound_le(graph, null, null, f_hi, w_hi, 0usize) {
+                return ans_val;
+            }
+        }
+
+        -- Case B: `f_lo <u (len - m)` (non-underflowing) => `f_lo + c <u len` for `0 <= c <= m`
+        if f_strict {
+            if match_unsigned_sub_bound(graph, null, null, f_hi) is (sub_base, _, m_opt)? do {
+                if m_opt is m? do {
+                    if structural_upper_bound_le(graph, null, null, sub_base, w_hi, 0usize) {
+                        if match_unsigned_add_const(graph, w_lo) is (w_base, c, _)? do {
+                            if same_guard_value_mem_aware(graph, f_lo, w_base) and c <= m {
+                                return ans_val;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        -- Case C: `(base + m) <=u len` (or `<u len`) with non-overflowing `base + m`
+        -- => `base + c <u len` for `0 <= c < m` (or `c <= m` if `f_strict` or `not w_strict`).
+        if match_unsigned_add_const(graph, f_lo) is (f_base, m, f_no_ov)? do {
+            if f_no_ov and structural_upper_bound_le(graph, null, null, f_hi, w_hi, 0usize) {
+                let (w_base, c) = if match_unsigned_add_const(graph, w_lo) is (wb, wc, _)? do {
+                    (wb, wc)
+                } else {
+                    (w_lo, 0u64)
+                }
+                if same_guard_value_mem_aware(graph, f_base, w_base) {
+                    let ok = if w_strict and not f_strict { c < m } else { c <= m }
+                    if ok {
+                        return ans_val;
+                    }
+                }
+            }
+        }
+    }
     null
 }
 
@@ -1241,6 +1609,24 @@ where
 -- Prove a predicate on both incoming edges of a guarded theta. Substitute
 -- the exact initial and feedback values for the body's parameters. This
 -- needs no assumptions about trip counts, strides or arithmetic overflow.
+fn is_region_arg_of(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    row: FlowRegionRow,
+    v: FlowValId,
+) -> bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    return false while not v.is_region_arg();
+    let raw = v.raw_u32();
+    for i in 0usize..row.args.len_usize() {
+        return true while graph.extra_word(row.args.start_usize() + i) == raw;
+    }
+    false
+}
+
 fn loop_guard_constant(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     rid: FlowRegionId,
@@ -1289,24 +1675,109 @@ where
     }
     for k in 0usize..2usize {
         let kind = if k == 0usize { body_cmp.kind } else { body_cmp.kind.invert() }
-        if first.proves(initial.lhs, initial.rhs, kind) and latch.proves(feedback.lhs, feedback.rhs, kind) {
+        let want_init = IntegerTest { lhs: initial.lhs, rhs: initial.rhs, kind: kind }
+        let want_back = IntegerTest { lhs: feedback.lhs, rhs: feedback.rhs, kind: kind }
+        if
+            compare_with_fact(graph, want_init, first, true) == 1u64
+                and compare_with_fact(graph, want_back, latch, true) == 1u64
+        {
             return if k == 0usize { 1u64 } else { 0u64 }
         }
     }
 
-    -- Do not compare a loop-carried length against only its entry value.
-    for k in 0usize..2usize {
-        let kind = if k == 0usize { body_cmp.kind } else { body_cmp.kind.invert() }
-        continue while kind != .ult and kind != .ugt;
-        let left = kind == .ult;
-        let length = if left { initial.rhs } else { initial.lhs }
-        let back = if left { feedback.rhs } else { feedback.lhs }
-        continue while length != back;
-        let start? = strict_limit(first, if left { initial.lhs } else { initial.rhs }) else { continue; }
-        let end? = strict_limit(latch, if left { feedback.lhs } else { feedback.rhs }) else { continue; }
-        continue while not same_guard_value_mem_aware(graph, start, end);
-        if upper_bound_proven(graph, owner.region, start, length) {
-            return if k == 0usize { 1u64 } else { 0u64 }
+    -- Derive loop-invariant `arg <u start` (for rotated `iv < lim`) or `arg + m <=u start`
+    -- (for chunked `while iv + m <= lim`), then check both direct structural bounds and
+    -- enclosing-region `upper_bound_proven`.
+    for i in 0usize..body.args.len_usize() {
+        let arg? = graph.extra_word(body.args.start_usize() + i).and_then(|w: u32| FlowValId.new(w)) else {
+            continue;
+        }
+        let init? = graph.packet_val_in(ports, i) else { continue; }
+        let next? = graph
+            .extra_word(body.results.start_usize() + 1usize + i)
+            .and_then(|w: u32| FlowValId.new(w)) else {
+            continue;
+        }
+        if strict_limit(first, init) is start? do {
+            if strict_limit(latch, next) is end? do {
+                if same_guard_value_mem_aware(graph, start, end) {
+                    let iv_fact = IntegerTest { lhs: arg, rhs: start, kind: .ult }
+                    if compare_with_fact(graph, body_cmp, iv_fact, true) is ans? do {
+                        return ans;
+                    }
+                    -- Also check region-dominated upper bound `start <=u length` (or `start <=u len - c`).
+                    for k in 0usize..2usize {
+                        let kind = if k == 0usize { body_cmp.kind } else { body_cmp.kind.invert() }
+                        let (w_lo, w_hi, _)? = as_unsigned_le_fact(IntegerTest {
+                            lhs: body_cmp.lhs,
+                            rhs: body_cmp.rhs,
+                            kind: kind,
+                        }) else {
+                            continue;
+                        }
+                        if
+                            w_lo == arg
+                                and not is_region_arg_of(graph, body, w_hi)
+                                and upper_bound_proven(graph, owner.region, start, w_hi, .before = theta)
+                        {
+                            return if k == 0usize { 1u64 } else { 0u64 }
+                        }
+                        if match_unsigned_add_const(graph, w_lo) is (w_base, c, _)? do {
+                            if w_base == arg and not is_region_arg_of(graph, body, w_hi) {
+                                if match_unsigned_sub_bound(graph, owner.region, theta, start) is (sub_base, _, m_opt)? do {
+                                    if m_opt is m? do {
+                                        if c <= m and upper_bound_proven(graph, owner.region, sub_base, w_hi, .before = theta) {
+                                            return if k == 0usize { 1u64 } else { 0u64 }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        -- Chunked loop guard: `init + m <=u start` and `next + m <=u end` (non-overflowing add).
+        if as_unsigned_le_fact(first) is (f_lo, f_hi, f_strict)? do {
+            if as_unsigned_le_fact(latch) is (l_lo, l_hi, l_strict)? do {
+                if same_guard_value_mem_aware(graph, f_hi, l_hi) {
+                    let (fb, fm, f_ok) = if match_unsigned_add_const(graph, f_lo) is (b, m, ok)? do {
+                        (b, m, ok)
+                    } else {
+                        (f_lo, 0u64, false)
+                    }
+                    let (lb, lm, l_ok) = if match_unsigned_add_const(graph, l_lo) is (b, m, ok)? do {
+                        (b, m, ok)
+                    } else {
+                        (l_lo, 0u64, false)
+                    }
+                    if f_ok and l_ok and fm == lm and fm > 0u64 and fb == init and lb == next {
+                        let both_strict = f_strict and l_strict;
+                        for k in 0usize..2usize {
+                            let kind = if k == 0usize { body_cmp.kind } else { body_cmp.kind.invert() }
+                            let (w_lo, w_hi, w_strict)? = as_unsigned_le_fact(IntegerTest {
+                                lhs: body_cmp.lhs,
+                                rhs: body_cmp.rhs,
+                                kind: kind,
+                            }) else {
+                                continue;
+                            }
+                            let (wb, wc) = if match_unsigned_add_const(graph, w_lo) is (b, c, _)? do {
+                                (b, c)
+                            } else {
+                                (w_lo, 0u64)
+                            }
+                            if wb == arg and not is_region_arg_of(graph, body, w_hi) {
+                                let off_ok = if w_strict and not both_strict { wc < fm } else { wc <= fm }
+                                if off_ok and upper_bound_proven(graph, owner.region, f_hi, w_hi, .before = theta) {
+                                    return if k == 0usize { 1u64 } else { 0u64 }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
     null

@@ -618,6 +618,24 @@ where
             )
     }
 
+    pub fn try_vmovd_rx(*self, dst: Gpr64, src: XmmReg) -> !AllocErr void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        self
+            .try_emit_vex_unchecked(
+                VexInst {
+                    map: VexMap.map_0f,
+                    pp: VexPp.p66,
+                    len: VexLen.l128,
+                    w: 0,
+                    r_ext: src.bit3(),
+                    opcode: 0x7Eu8,
+                    payload: EncodedMem.reg_reg(src.low3(), dst.low3(), dst.hi1()),
+                },
+            )
+    }
+
     -- LT_OQ / LE_OQ match UCOMIS on quiet and signaling NaNs. Only
     -- the low lane participates in the comparison, even after a reload.
     fn try_scalar_ordered_mask(

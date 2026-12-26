@@ -831,7 +831,9 @@ where
                     24u32 or 27u32 => self.try_emit_vec_yyy(insts, X86MachOp.vpcmpgtb_yyy, cmp_v, b_v, a_v)!,
                     _ => self.try_emit_vec_yyy(insts, X86MachOp.vpcmpgtb_yyy, cmp_v, a_v, b_v)!,
                 }
-                let needs_post = invert or lanes < 32u32;
+                -- 128-bit `(v)pmovmskb` already zeroes bits 63:16, so `lanes == 16` needs no `and 0xFFFF`.
+                let needs_mask = lanes < 32u32 and lanes != 16u32;
+                let needs_post = invert or needs_mask;
                 let raw_m = if needs_post {
                     self.func.try_new_vreg(RegClass.gpr64)! {
                         _ => return error X86CodegenErr.MachIrFailure,
@@ -858,7 +860,7 @@ where
                     var bf = MachInstFlags.empty();
                     bf.is_two_addr = true;
                     bf.defs_flags = true;
-                    if lanes < 32u32 {
+                    if needs_mask {
                         let mask_i32 = ((1u32.wrapping_shl(lanes)) - 1u32)'bitvec.as(i32);
                         let a_in = self.try_copy_gpr(insts, cur)!;
                         let a_out = if invert {
@@ -913,60 +915,161 @@ where
             },
             sub == 28u32 or sub == 29u32 or (sub >= 42u32 and sub <= 45u32) => {
                 -- `28=reduce_add`, `29=reduce_xor`, `42..=45=reduce_{min,max}_{s,u}`: horizontal reduction to GPR64.
-                let slot_ptr = self.try_get_val_as_gpr64_or_vec_slot(insts, v0)!;
                 let dst = self.try_get_node_vreg(out_slot, RegClass.gpr64)!;
                 let lb = isel_simd_lane_bytes(lane_bits);
                 let lanes = isel_simd_effective_lanes(lanes_aux, lb);
-                let mode = sub match {
-                    28u32 => 0i32,
-                    29u32 => 1i32,
-                    42u32 => 2i32,
-                    43u32 => 3i32,
-                    44u32 => 4i32,
-                    _ => 5i32,
+                let can_reg_reduce = feats.avx2
+                    and ((lb == 8u32 and (lanes == 2u32 or lanes == 4u32) and (sub == 28u32 or sub == 29u32))
+                        or (lb == 4u32 and (lanes == 4u32 or lanes == 8u32)));
+                if can_reg_reduce {
+                    -- Pure register-only AVX2 tree reduction: zero stack spill, zero store-forwarding stall,
+                    -- zero fixed-register (`rax`/`rcx`/`rdx`/`rsi`) clobbers.
+                    var cur = self.try_get_cached_vec256(insts, v0, .width_bytes = packet_bytes)!;
+                    let red_op = if lb == 8u32 {
+                        if sub == 28u32 { X86MachOp.vpaddq_yyy } else { X86MachOp.vpxor_yyy }
+                    } else {
+                        sub match {
+                            28u32 => X86MachOp.vpaddd_yyy,
+                            29u32 => X86MachOp.vpxor_yyy,
+                            42u32 => X86MachOp.vpminsd_yyy,
+                            43u32 => X86MachOp.vpmaxsd_yyy,
+                            44u32 => X86MachOp.vpminud_yyy,
+                            _ => X86MachOp.vpmaxud_yyy,
+                        }
+                    }
+                    if lanes * lb == 32u32 {
+                        let hi128 = self.try_mask_temp()!;
+                        let pid = self
+                            .func
+                            .try_push_inst(
+                                X86MachOp.vperm2i128_yyyi.code(),
+                                [
+                                    MachOperand.def_reg(hi128, vcls),
+                                    MachOperand.use_reg(cur, vcls),
+                                    MachOperand.use_reg(cur, vcls),
+                                    MachOperand.imm_i32(0x01i32),
+                                ]
+                                    .as_slice(),
+                            )! {
+                            _ => return error X86CodegenErr.MachIrFailure,
+                        }
+                        insts.try_push(pid)!;
+                        let next_v = self.try_mask_temp()!;
+                        self.try_emit_vec_yyy(insts, red_op, next_v, cur, hi128)!;
+                        cur = next_v;
+                    }
+                    let shuf64 = self.try_mask_temp()!;
+                    self.try_emit_vec_yyi(insts, X86MachOp.vpshufd_yyi, shuf64, cur, 0x4Ei32)!;
+                    let folded64 = self.try_mask_temp()!;
+                    self.try_emit_vec_yyy(insts, red_op, folded64, cur, shuf64)!;
+                    cur = folded64;
+                    if lb == 4u32 {
+                        let shuf32 = self.try_mask_temp()!;
+                        self.try_emit_vec_yyi(insts, X86MachOp.vpshufd_yyi, shuf32, cur, 0xB1i32)!;
+                        let folded32 = self.try_mask_temp()!;
+                        self.try_emit_vec_yyy(insts, red_op, folded32, cur, shuf32)!;
+                        cur = folded32;
+                        let is_signed = sub == 42u32 or sub == 43u32;
+                        let raw_dst = if is_signed {
+                            self.func.try_new_vreg(RegClass.gpr64)! {
+                                _ => return error X86CodegenErr.MachIrFailure,
+                            }
+                        } else {
+                            dst
+                        }
+                        let eid = self
+                            .func
+                            .try_push_inst(
+                                X86MachOp.vmovd_ry.code(),
+                                [MachOperand.def_reg(raw_dst, RegClass.gpr64), MachOperand.use_reg(cur, vcls)]
+                                    .as_slice(),
+                            )! {
+                            _ => return error X86CodegenErr.MachIrFailure,
+                        }
+                        insts.try_push(eid)!;
+                        if is_signed {
+                            let sid = self
+                                .func
+                                .try_push_inst(
+                                    X86MachOp.movsxd_rr.code(),
+                                    [
+                                        MachOperand.def_reg(dst, RegClass.gpr64),
+                                        MachOperand.use_reg(raw_dst, RegClass.gpr64),
+                                    ]
+                                        .as_slice(),
+                                )! {
+                                _ => return error X86CodegenErr.MachIrFailure,
+                            }
+                            insts.try_push(sid)!;
+                            self.node_is_sext32.set(out_slot, true);
+                        } else {
+                            self.node_is_zext32.set(out_slot, true);
+                        }
+                    } else {
+                        let eid = self
+                            .func
+                            .try_push_inst(
+                                X86MachOp.vmovq_ry.code(),
+                                [MachOperand.def_reg(dst, RegClass.gpr64), MachOperand.use_reg(cur, vcls)]
+                                    .as_slice(),
+                            )! {
+                            _ => return error X86CodegenErr.MachIrFailure,
+                        }
+                        insts.try_push(eid)!;
+                    }
+                } else {
+                    let slot_ptr = self.try_get_val_as_gpr64_or_vec_slot(insts, v0)!;
+                    let mode = sub match {
+                        28u32 => 0i32,
+                        29u32 => 1i32,
+                        42u32 => 2i32,
+                        43u32 => 3i32,
+                        44u32 => 4i32,
+                        _ => 5i32,
+                    }
+                    let ptr_c = self.try_copy_gpr(insts, slot_ptr)!;
+                    let res_tmp = self.func.try_new_vreg(RegClass.gpr64)! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    var rf = MachInstFlags.empty();
+                    rf.has_mem_read = true;
+                    rf.defs_flags = true;
+                    let rid2 = self
+                        .func
+                        .try_push_inst(
+                            X86MachOp.simd_reduce_mem.code(),
+                            [
+                                MachOperand.fixed_def_reg(res_tmp, RegClass.gpr64, PReg.gp(0u8).unwrap()),
+                                MachOperand.fixed_use_reg(ptr_c, RegClass.gpr64, PReg.gp(6u8).unwrap()),
+                                MachOperand.imm_i32(mode),
+                                MachOperand.imm_i32(lb.as(i32)),
+                                MachOperand.imm_i32(lanes.as(i32)),
+                                MachOperand.clobber(PReg.gp(1u8).unwrap(), RegClass.gpr64),
+                                MachOperand.clobber(PReg.gp(2u8).unwrap(), RegClass.gpr64),
+                            ]
+                                .as_slice(),
+                            .flags = rf,
+                        )! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    insts.try_push(rid2)!;
+                    var cf = MachInstFlags.empty();
+                    cf.is_copy = true;
+                    let cid = self
+                        .func
+                        .try_push_inst(
+                            X86MachOp.mov_rr64.code(),
+                            [
+                                MachOperand.def_reg(dst, RegClass.gpr64),
+                                MachOperand.use_reg(res_tmp, RegClass.gpr64),
+                            ]
+                                .as_slice(),
+                            .flags = cf,
+                        )! {
+                        _ => return error X86CodegenErr.MachIrFailure,
+                    }
+                    insts.try_push(cid)!;
                 }
-                let ptr_c = self.try_copy_gpr(insts, slot_ptr)!;
-                let res_tmp = self.func.try_new_vreg(RegClass.gpr64)! {
-                    _ => return error X86CodegenErr.MachIrFailure,
-                }
-                var rf = MachInstFlags.empty();
-                rf.has_mem_read = true;
-                rf.defs_flags = true;
-                let rid2 = self
-                    .func
-                    .try_push_inst(
-                        X86MachOp.simd_reduce_mem.code(),
-                        [
-                            MachOperand.fixed_def_reg(res_tmp, RegClass.gpr64, PReg.gp(0u8).unwrap()),
-                            MachOperand.fixed_use_reg(ptr_c, RegClass.gpr64, PReg.gp(6u8).unwrap()),
-                            MachOperand.imm_i32(mode),
-                            MachOperand.imm_i32(lb.as(i32)),
-                            MachOperand.imm_i32(lanes.as(i32)),
-                            MachOperand.clobber(PReg.gp(1u8).unwrap(), RegClass.gpr64),
-                            MachOperand.clobber(PReg.gp(2u8).unwrap(), RegClass.gpr64),
-                        ]
-                            .as_slice(),
-                        .flags = rf,
-                    )! {
-                    _ => return error X86CodegenErr.MachIrFailure,
-                }
-                insts.try_push(rid2)!;
-                var cf = MachInstFlags.empty();
-                cf.is_copy = true;
-                let cid = self
-                    .func
-                    .try_push_inst(
-                        X86MachOp.mov_rr64.code(),
-                        [
-                            MachOperand.def_reg(dst, RegClass.gpr64),
-                            MachOperand.use_reg(res_tmp, RegClass.gpr64),
-                        ]
-                            .as_slice(),
-                        .flags = cf,
-                    )! {
-                    _ => return error X86CodegenErr.MachIrFailure,
-                }
-                insts.try_push(cid)!;
             },
             sub == 14u32 => {
                 -- `14=srl_nibble`: `(v >> 4) & 0x0F` per byte via `vpsrld/psrld 4 + vpand/pand broadcast(0x0F)`.

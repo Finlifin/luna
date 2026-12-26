@@ -774,3 +774,223 @@ test reload_state_preserves_spill_across_heap_store_and_shift {
     let out_single = emit_mach_func_x86(f.ref, cfg).unwrap();
     std.panic.assert_eq(out_with_dup.code_bytes, out_single.code_bytes);
 }
+
+test shrink_wrap_defers_prologue_and_callee_saves_off_hot_fast_path {
+    var f = MachFunc.new(SymId.empty);
+    let entry = f.add_block(.exec_weight = 100u32).unwrap();
+    let fast_ret = f.add_block(.exec_weight = 99u32).unwrap();
+    let slow = f.add_block(.exec_weight = 1u32, .is_cold = true).unwrap();
+
+    let v_arg = f.new_vreg(.gpr64).unwrap();
+    let v_saved = f.new_vreg(.gpr64).unwrap();
+    let v_ret = f.new_vreg(.gpr64).unwrap();
+    let rdi = PReg.gp(7u8).unwrap();
+    let rbx = PReg.gp(3u8).unwrap();
+    let rax = PReg.gp(0u8).unwrap();
+    f.assign_vreg(v_arg, PhysLoc.from_reg(rdi)).unwrap();
+    f.assign_vreg(v_saved, PhysLoc.from_reg(rbx)).unwrap();
+    f.assign_vreg(v_ret, PhysLoc.from_reg(rax)).unwrap();
+
+    var cmp_f = MachInstFlags.empty();
+    cmp_f.defs_flags = true;
+    var term = MachInstFlags.empty();
+    term.is_terminator = true;
+    var cond = term;
+    cond.uses_flags = true;
+    var call_f = MachInstFlags.empty();
+    call_f.is_call = true;
+    call_f.has_side_effect = true;
+    call_f.is_cold = true;
+
+    -- Entry tests `rdi`: if zero -> fast frameless return; else -> slow path using callee-saved `rbx` + call.
+    let chk = f.push_inst(X86MachOp.test_rr64.code(), [MachOperand.use_reg(v_arg, .gpr64), MachOperand.use_reg(v_arg, .gpr64)].as_slice(), .flags = cmp_f).unwrap();
+    let jz_fast = f.push_inst(X86MachOp.jcc_z.code(), [MachOperand.branch_target(fast_ret)].as_slice(), .flags = cond).unwrap();
+    let jmp_slow = f.push_inst(X86MachOp.jmp.code(), [MachOperand.branch_target(slow)].as_slice(), .flags = term).unwrap();
+
+    let r_fast = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = term).unwrap();
+
+    let save_rbx = f.push_inst(X86MachOp.mov_rr64.code(), [MachOperand.def_reg(v_saved, .gpr64), MachOperand.use_reg(v_arg, .gpr64)].as_slice()).unwrap();
+    let slow_call = f.push_inst(X86MachOp.call_sym.code(), [MachOperand.fixed_def_reg(v_ret, .gpr64, rax), MachOperand.symbol_ref(MachSymId.new(0u32).unwrap())].as_slice(), .flags = call_f).unwrap();
+    let use_rbx = f.push_inst(X86MachOp.mov_rr64.code(), [MachOperand.def_reg(v_ret, .gpr64), MachOperand.use_reg(v_saved, .gpr64)].as_slice()).unwrap();
+    let r_slow = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = term).unwrap();
+
+    let regs = Slice<VReg>.empty();
+    let blocks = Slice<MachBlockId>.empty();
+    f.set_block_contents(entry, [chk, jz_fast, jmp_slow].as_slice(), regs, [fast_ret, slow].as_slice(), blocks, regs).unwrap();
+    f.set_block_contents(fast_ret, [r_fast].as_slice(), regs, blocks, [entry].as_slice(), regs).unwrap();
+    f.set_block_contents(slow, [save_rbx, slow_call, use_rbx, r_slow].as_slice(), regs, blocks, [entry].as_slice(), regs).unwrap();
+
+    let out = emit_mach_func_x86(f.ref, EmitMachConfig {
+        key: make_test_cgu_key(),
+        hydrate_group: HydrateGroupId.primary,
+        target: RegTargetConfig.x86_64_flurry_fast(),
+        features: IsaFeatureMask.x86_64_v3(),
+    }).unwrap();
+
+    let b_entry = out.product.header.bb_layout.get(entry.index()).unwrap();
+    let b_fast = out.product.header.bb_layout.get(fast_ret.index()).unwrap();
+    let b_slow = out.product.header.bb_layout.get(slow.index()).unwrap();
+    let .native_sections { sections, ... } = out.product.payload.ref else {
+        std.panic.panic("expected native_sections");
+    }
+    let sec0 = sections.get_ref(0usize).unwrap().bytes.as_slice();
+    -- Entry starts at offset 0 with ZERO `push rbp` (0x55)!
+    std.panic.assert_eq(b_entry.rel_offset, 0u32);
+    std.panic.assert(sec0[0usize].* != 0x55u8);
+    -- Fast path returns with bare 1-byte `ret` (0xC3), ZERO callee-saved pop / frame teardown!
+    std.panic.assert_eq(b_fast.byte_len, 1u32);
+    std.panic.assert_eq(sec0[b_fast.rel_offset.as(usize)].*, 0xC3u8);
+    -- Slow path owns the deferred prologue (`push rbp; mov rbp, rsp; push rbx`) and matching `patch_kind == 1` entry!
+    let slow_sec = sections.get_ref(b_slow.section_idx.as(usize)).unwrap().bytes.as_slice();
+    let sp = b_slow.rel_offset.as(usize);
+    std.panic.assert_eq(slow_sec[sp].*, 0x55u8);
+    std.panic.assert_eq(slow_sec[sp + 1usize].*, 0x48u8);
+    std.panic.assert_eq(slow_sec[sp + 2usize].*, 0x89u8);
+    std.panic.assert_eq(slow_sec[sp + 3usize].*, 0xE5u8);
+    std.panic.assert_eq(slow_sec[sp + 4usize].*, 0x53u8);
+    std.panic.assert_eq(out.product.header.patch_points.len(), 1usize);
+    let pp = out.product.header.patch_points.get(0usize).unwrap();
+    std.panic.assert_eq(pp.patch_kind, 1u8);
+    std.panic.assert_eq(pp.reg_id, 3u8);
+    std.panic.assert_eq(pp.section_idx, b_slow.section_idx);
+    std.panic.assert_eq(pp.offset, b_slow.rel_offset + 4u32);
+}
+
+test shrink_wrap_rejects_backedge_to_save_block {
+    let cfg = EmitMachConfig {
+        key: make_test_cgu_key(),
+        hydrate_group: HydrateGroupId.primary,
+        target: RegTargetConfig.x86_64_flurry_fast(),
+        features: IsaFeatureMask.x86_64_v3(),
+    }
+    let regs = Slice<VReg>.empty();
+    let blocks = Slice<MachBlockId>.empty();
+    let rdi = PReg.gp(7u8).unwrap();
+    let rbx = PReg.gp(3u8).unwrap();
+    var cmp_f = MachInstFlags.empty();
+    cmp_f.defs_flags = true;
+    var term = MachInstFlags.empty();
+    term.is_terminator = true;
+    var cond = term;
+    cond.uses_flags = true;
+
+    -- Self-loop backedge into `slow` MUST keep entry prologue (never push frame twice!).
+    var f = MachFunc.new(SymId.empty);
+    let entry = f.add_block().unwrap();
+    let fast = f.add_block().unwrap();
+    let slow = f.add_block().unwrap();
+    let v_arg = f.new_vreg(.gpr64).unwrap();
+    let v_rbx = f.new_vreg(.gpr64).unwrap();
+    f.assign_vreg(v_arg, PhysLoc.from_reg(rdi)).unwrap();
+    f.assign_vreg(v_rbx, PhysLoc.from_reg(rbx)).unwrap();
+    let chk = f.push_inst(X86MachOp.test_rr64.code(), [MachOperand.use_reg(v_arg, .gpr64), MachOperand.use_reg(v_arg, .gpr64)].as_slice(), .flags = cmp_f).unwrap();
+    let jz = f.push_inst(X86MachOp.jcc_z.code(), [MachOperand.branch_target(fast)].as_slice(), .flags = cond).unwrap();
+    let jmp = f.push_inst(X86MachOp.jmp.code(), [MachOperand.branch_target(slow)].as_slice(), .flags = term).unwrap();
+    let rf = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = term).unwrap();
+    let mv = f.push_inst(X86MachOp.mov_rr64.code(), [MachOperand.def_reg(v_rbx, .gpr64), MachOperand.use_reg(v_arg, .gpr64)].as_slice()).unwrap();
+    let chk2 = f.push_inst(X86MachOp.test_rr64.code(), [MachOperand.use_reg(v_rbx, .gpr64), MachOperand.use_reg(v_rbx, .gpr64)].as_slice(), .flags = cmp_f).unwrap();
+    let back = f.push_inst(X86MachOp.jcc_nz.code(), [MachOperand.branch_target(slow)].as_slice(), .flags = cond).unwrap();
+    let rs = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = term).unwrap();
+    f.set_block_contents(entry, [chk, jz, jmp].as_slice(), regs, [fast, slow].as_slice(), blocks, regs).unwrap();
+    f.set_block_contents(fast, [rf].as_slice(), regs, blocks, [entry].as_slice(), regs).unwrap();
+    f.set_block_contents(slow, [mv, chk2, back, rs].as_slice(), regs, [slow].as_slice(), [entry, slow].as_slice(), regs).unwrap();
+    let out = emit_mach_func_x86(f.ref, cfg).unwrap();
+    let .native_sections { sections, ... } = out.product.payload.ref else { std.panic.panic("native"); }
+    std.panic.assert_eq(sections.get_ref(0usize).unwrap().bytes.as_slice()[0usize].*, 0x55u8);
+}
+
+test shrink_wrap_rejects_bypass_into_in_frame {
+    let cfg = EmitMachConfig {
+        key: make_test_cgu_key(),
+        hydrate_group: HydrateGroupId.primary,
+        target: RegTargetConfig.x86_64_flurry_fast(),
+        features: IsaFeatureMask.x86_64_v3(),
+    }
+    let regs = Slice<VReg>.empty();
+    let blocks = Slice<MachBlockId>.empty();
+    let rdi = PReg.gp(7u8).unwrap();
+    let rbx = PReg.gp(3u8).unwrap();
+    let rax = PReg.gp(0u8).unwrap();
+    var cmp_f = MachInstFlags.empty();
+    cmp_f.defs_flags = true;
+    var term = MachInstFlags.empty();
+    term.is_terminator = true;
+    var cond = term;
+    cond.uses_flags = true;
+
+    -- Bypass edge (`entry -> fast -> join` AND `entry -> slow -> join`) where `slow` uses `rbx`:
+    -- `join` is reachable from `slow` (`in_frame`) AND from `fast` (outside `in_frame`) -> MUST NOT shrink-wrap!
+    var f = MachFunc.new(SymId.empty);
+    let entry = f.add_block().unwrap();
+    let fast = f.add_block().unwrap();
+    let slow = f.add_block().unwrap();
+    let join = f.add_block().unwrap();
+    let v_arg = f.new_vreg(.gpr64).unwrap();
+    let v_rbx = f.new_vreg(.gpr64).unwrap();
+    let v_ret = f.new_vreg(.gpr64).unwrap();
+    f.assign_vreg(v_arg, PhysLoc.from_reg(rdi)).unwrap();
+    f.assign_vreg(v_rbx, PhysLoc.from_reg(rbx)).unwrap();
+    f.assign_vreg(v_ret, PhysLoc.from_reg(rax)).unwrap();
+    let chk = f.push_inst(X86MachOp.test_rr64.code(), [MachOperand.use_reg(v_arg, .gpr64), MachOperand.use_reg(v_arg, .gpr64)].as_slice(), .flags = cmp_f).unwrap();
+    let jz = f.push_inst(X86MachOp.jcc_z.code(), [MachOperand.branch_target(fast)].as_slice(), .flags = cond).unwrap();
+    let jmp_s = f.push_inst(X86MachOp.jmp.code(), [MachOperand.branch_target(slow)].as_slice(), .flags = term).unwrap();
+    let jmp_fj = f.push_inst(X86MachOp.jmp.code(), [MachOperand.branch_target(join)].as_slice(), .flags = term).unwrap();
+    let mv = f.push_inst(X86MachOp.mov_rr64.code(), [MachOperand.def_reg(v_rbx, .gpr64), MachOperand.use_reg(v_arg, .gpr64)].as_slice()).unwrap();
+    let mv2 = f.push_inst(X86MachOp.mov_rr64.code(), [MachOperand.def_reg(v_ret, .gpr64), MachOperand.use_reg(v_rbx, .gpr64)].as_slice()).unwrap();
+    let jmp_sj = f.push_inst(X86MachOp.jmp.code(), [MachOperand.branch_target(join)].as_slice(), .flags = term).unwrap();
+    let rj = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = term).unwrap();
+    f.set_block_contents(entry, [chk, jz, jmp_s].as_slice(), regs, [fast, slow].as_slice(), blocks, regs).unwrap();
+    f.set_block_contents(fast, [jmp_fj].as_slice(), regs, [join].as_slice(), [entry].as_slice(), regs).unwrap();
+    f.set_block_contents(slow, [mv, mv2, jmp_sj].as_slice(), regs, [join].as_slice(), [entry].as_slice(), regs).unwrap();
+    f.set_block_contents(join, [rj].as_slice(), regs, blocks, [fast, slow].as_slice(), regs).unwrap();
+    let out = emit_mach_func_x86(f.ref, cfg).unwrap();
+    let .native_sections { sections, ... } = out.product.payload.ref else { std.panic.panic("native"); }
+    std.panic.assert_eq(sections.get_ref(0usize).unwrap().bytes.as_slice()[0usize].*, 0x55u8);
+}
+
+test shrink_wrap_rejects_live_in_rflags {
+    let cfg = EmitMachConfig {
+        key: make_test_cgu_key(),
+        hydrate_group: HydrateGroupId.primary,
+        target: RegTargetConfig.x86_64_flurry_fast(),
+        features: IsaFeatureMask.x86_64_v3(),
+    }
+    let regs = Slice<VReg>.empty();
+    let blocks = Slice<MachBlockId>.empty();
+    let rdi = PReg.gp(7u8).unwrap();
+    let rbx = PReg.gp(3u8).unwrap();
+    var cmp_f = MachInstFlags.empty();
+    cmp_f.defs_flags = true;
+    var term = MachInstFlags.empty();
+    term.is_terminator = true;
+    var cond = term;
+    cond.uses_flags = true;
+
+    -- `RFLAGS` live-in to `slow` MUST keep entry prologue (since `sub rsp, imm` clobbers flags!).
+    var f = MachFunc.new(SymId.empty);
+    let entry = f.add_block().unwrap();
+    let fast = f.add_block().unwrap();
+    let slow = f.add_block().unwrap();
+    let slow2 = f.add_block().unwrap();
+    let v_arg = f.new_vreg(.gpr64).unwrap();
+    let v_rbx = f.new_vreg(.gpr64).unwrap();
+    let slot = f.add_spill_slot(SpillSlotDesc { size_bytes: 8u32, align_bytes: 8u32, kind: SpillSlotKind.spill }).unwrap();
+    f.assign_vreg(v_arg, PhysLoc.from_reg(rdi)).unwrap();
+    f.assign_vreg(v_rbx, PhysLoc.from_reg(rbx)).unwrap();
+    let chk = f.push_inst(X86MachOp.test_rr64.code(), [MachOperand.use_reg(v_arg, .gpr64), MachOperand.use_reg(v_arg, .gpr64)].as_slice(), .flags = cmp_f).unwrap();
+    let jz = f.push_inst(X86MachOp.jcc_z.code(), [MachOperand.branch_target(fast)].as_slice(), .flags = cond).unwrap();
+    let jmp_s = f.push_inst(X86MachOp.jmp.code(), [MachOperand.branch_target(slow)].as_slice(), .flags = term).unwrap();
+    let rf = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = term).unwrap();
+    let mv = f.push_inst(X86MachOp.mov_rr64.code(), [MachOperand.def_reg(v_rbx, .gpr64), MachOperand.use_reg(v_arg, .gpr64)].as_slice()).unwrap();
+    let jnz2 = f.push_inst(X86MachOp.jcc_nz.code(), [MachOperand.branch_target(slow2)].as_slice(), .flags = cond).unwrap();
+    let rs1 = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = term).unwrap();
+    let rs2 = f.push_inst(X86MachOp.ret.code(), Slice<MachOperand>.empty(), .flags = term).unwrap();
+    f.set_block_contents(entry, [chk, jz, jmp_s].as_slice(), regs, [fast, slow].as_slice(), blocks, regs).unwrap();
+    f.set_block_contents(fast, [rf].as_slice(), regs, blocks, [entry].as_slice(), regs).unwrap();
+    f.set_block_contents(slow, [mv, jnz2, rs1].as_slice(), regs, [slow2].as_slice(), [entry].as_slice(), regs).unwrap();
+    f.set_block_contents(slow2, [rs2].as_slice(), regs, blocks, [slow].as_slice(), regs).unwrap();
+    let _ = slot;
+    let out = emit_mach_func_x86(f.ref, cfg).unwrap();
+    let .native_sections { sections, ... } = out.product.payload.ref else { std.panic.panic("native"); }
+    std.panic.assert_eq(sections.get_ref(0usize).unwrap().bytes.as_slice()[0usize].*, 0x55u8);
+}

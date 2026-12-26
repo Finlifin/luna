@@ -222,6 +222,7 @@ pub fn pick_free_preg_with_avoid(
     preferred: ?PReg,
     fallback_pref: ?PReg,
     avoid_mask: u32,
+    .caller_saved_mask: u32 = 0u32,
 ) -> ?PReg {
     let free = builtin.math.bit_and(alloc_mask, builtin.math.bit_xor(used_mask, u32.MAX));
     return null while free == 0u32;
@@ -242,7 +243,13 @@ pub fn pick_free_preg_with_avoid(
         }
     }
     let non_avoid = builtin.math.bit_and(free, builtin.math.bit_xor(avoid_mask, u32.MAX));
-    let chosen_mask = if non_avoid != 0u32 { non_avoid } else { free }
+    let base_mask = if non_avoid != 0u32 { non_avoid } else { free }
+    let caller_free = if caller_saved_mask != 0u32 {
+        builtin.math.bit_and(base_mask, caller_saved_mask)
+    } else {
+        0u32
+    }
+    let chosen_mask = if caller_free != 0u32 { caller_free } else { base_mask }
     let lowest = chosen_mask.trailing_zeros().as(u8);
     RegTargetConfig.preg_for_bit(bank, lowest)
 }
@@ -251,7 +258,52 @@ pub fn pick_free_preg(bank: usize, alloc_mask: u32, used_mask: u32, preferred: ?
     pick_free_preg_with_avoid(bank, alloc_mask, used_mask, preferred, null, 0u32);
 
 -- Chase coalescing affinity partners transitively (up to 8 hops) to find the first
--- already-assigned PReg in `bank` (bridges `v_tmp -> acc_next -> acc_join -> loop_hdr_param`).
+-- usable already-assigned PReg or downstream fixed-register hint in `bank`
+-- (bridges `v_tmp -> acc_next -> acc_join -> loop_hdr_param` and `v_val -> phi -> ret_rax`).
+pub fn resolve_affinity_preg_with_hints(
+    func: *MachFunc<.A = A, .allocator = alloc>,
+    affinity: *Vec<?VReg>,
+    fixed_hints: Slice<?PReg>,
+    start_v: VReg,
+    bank: usize,
+    .forbid_mask: u32 = 0u32,
+) -> ?PReg
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    outcomes modify(func, .heap) and read(affinity, affinity.buffer(), fixed_hints) and system(),
+{
+    var cur = start_v;
+    var fallback_hint: ?PReg = null;
+    for _ in 0usize..8usize {
+        let ci = cur.index();
+        break while ci >= affinity.len();
+        let next? = affinity.get(ci).unwrap() else { break; }
+        break while next == cur or next == start_v;
+        if func.assigned_loc(next) is loc? do {
+            if loc.as_reg() is pr? do {
+                if pr.bank_bits().as(usize) == bank {
+                    let bit = 1u32.wrapping_shl(pr.hw_index().as(u32));
+                    if builtin.math.bit_and(forbid_mask, bit) == 0u32 {
+                        return pr;
+                    }
+                }
+            }
+        } else if next.index() < fixed_hints.len() {
+            if fixed_hints[next.index()].* is fp? do {
+                if fp.bank_bits().as(usize) == bank {
+                    let bit = 1u32.wrapping_shl(fp.hw_index().as(u32));
+                    if builtin.math.bit_and(forbid_mask, bit) == 0u32 and fallback_hint.is_none() {
+                        fallback_hint = fp;
+                    }
+                }
+            }
+        }
+        cur = next;
+    }
+    fallback_hint
+}
+
 pub fn resolve_affinity_preg(
     func: *MachFunc<.A = A, .allocator = alloc>,
     affinity: *Vec<?VReg>,
@@ -263,30 +315,17 @@ where
     quote alloc: lift *A,
     outcomes modify(func, .heap) and read(affinity, affinity.buffer()) and system(),
 {
-    var cur = start_v;
-    for _ in 0usize..8usize {
-        let ci = cur.index();
-        break while ci >= affinity.len();
-        let next? = affinity.get(ci).unwrap() else { break; }
-        break while next == cur or next == start_v;
-        if func.assigned_loc(next) is loc? do {
-            if loc.as_reg() is pr? do {
-                if pr.bank_bits().as(usize) == bank {
-                    return pr;
-                }
-            }
-        }
-        cur = next;
-    }
-    null
+    resolve_affinity_preg_with_hints(func, affinity, Slice<?PReg>.empty(), start_v, bank)
 }
 
--- Resolve an already-assigned PReg from incoming predecessor edge arguments for block param `pi`.
+-- Resolve the highest-weight free already-assigned PReg from incoming predecessor edge
+-- arguments for block param `pi` (skipping registers blocked by `forbid_mask`).
 pub fn resolve_incoming_edge_arg_preg(
     func: *MachFunc<.A = A, .allocator = alloc>,
     bid: MachBlockId,
     pi: usize,
     bank: usize,
+    .forbid_mask: u32 = 0u32,
 ) -> ?PReg
 where
     A :- Allocator,
@@ -294,8 +333,11 @@ where
     outcomes modify(func, .heap) and system(),
 {
     let preds = func.block_pred_slice(bid);
+    var best_pr: ?PReg = null;
+    var best_w = 0u64;
     for pri in 0usize..preds.len() {
         let pred_id = preds[pri].*;
+        let p_w = block_weight(func.blocks.get(pred_id.index()).unwrap());
         let p_succs = func.block_succ_slice(pred_id);
         for psi in 0usize..p_succs.len() {
             if p_succs[psi].* == bid {
@@ -304,7 +346,14 @@ where
                     if func.assigned_loc(args[pi].*) is aloc? do {
                         if aloc.as_reg() is pr? do {
                             if pr.bank_bits().as(usize) == bank {
-                                return pr;
+                                let bit = 1u32.wrapping_shl(pr.hw_index().as(u32));
+                                if
+                                    builtin.math.bit_and(forbid_mask, bit) == 0u32
+                                        and (best_pr.is_none() or p_w > best_w)
+                                {
+                                    best_pr = pr;
+                                    best_w = p_w;
+                                }
                             }
                         }
                     }
@@ -312,7 +361,7 @@ where
             }
         }
     }
-    null
+    best_pr
 }
 
 -- Precomputed per-VReg peer edge-target anti-affinity CSR table: prevents parallel

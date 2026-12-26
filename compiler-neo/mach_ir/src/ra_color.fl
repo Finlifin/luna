@@ -14,6 +14,7 @@ use ra_affinity.{
     compute_vreg_spill_weights,
     pick_free_preg_with_avoid,
     resolve_affinity_preg,
+    resolve_affinity_preg_with_hints,
     resolve_incoming_edge_arg_preg,
 }
 use ra_liveness.{
@@ -766,6 +767,7 @@ fn pick_split_reg(
     preferred: ?PReg,
     fallback: ?PReg,
     avoid: u32,
+    .cold_over_callee: bool = false,
 ) -> ?PReg {
     return null while rule.fixed.is_some()
         or rule.spill_protected
@@ -775,8 +777,14 @@ fn pick_split_reg(
     let bank = cls.bank_index();
 
     -- The allocator charges double for both vector stores and loads.
+    -- When preferring a caller-saved split around ONLY cold calls over burning a callee-saved
+    -- register on the hot path, require `rule.only_cold_calls` and `weight >= rule.call_weight`.
     let transfers = if bank == 1usize { 4u64 } else { 2u64 }
-    return null while weight <= rule.call_weight * transfers;
+    if cold_over_callee {
+        return null while not rule.only_cold_calls or rule.call_weight > 4u64 or weight < rule.call_weight;
+    } else {
+        return null while weight <= rule.call_weight * transfers;
+    }
     let mask = builtin.math.bit_and(target.allocable_mask(bank), target.caller_saved_mask(bank));
     pick_free_preg_with_avoid(
         bank,
@@ -785,7 +793,21 @@ fn pick_split_reg(
         preferred,
         fallback,
         avoid,
+        .caller_saved_mask = mask,
     )
+}
+
+pure fn is_free_callee_saved(
+    bank: usize,
+    target: RegTargetConfig,
+    forbid: u32,
+    pref: ?PReg,
+) -> bool {
+    let p? = pref else { return false; }
+    return false while p.bank_bits().as(usize) != bank;
+    let bit = 1u32.wrapping_shl(p.hw_index().as(u32));
+    builtin.math.bit_and(target.callee_saved_mask(bank), bit) != 0u32
+        and builtin.math.bit_and(forbid, bit) == 0u32
 }
 
 struct CallSave {
@@ -825,6 +847,10 @@ where
     let vreg_weights = compute_vreg_spill_weights(func);
     let vreg_affinity = compute_vreg_affinities(func);
     let peer_avoid = EdgePeerAvoid.build(func);
+    var fixed_hints = Vec<?PReg>.with_capacity(vc);
+    for vi in 0usize..vc {
+        fixed_hints.push(constraints[vi].fixed.*);
+    }
 
     var spilled = Vec<bool>.with_capacity(vc);
     for _ in 0usize..vc {
@@ -885,25 +911,40 @@ where
             let cls = func.vreg_class(pv).unwrap_or(.gpr64);
             let bk = cls.bank_index();
             let fixed = constraints.get(pv.index()).unwrap().fixed;
-            let aff_pref = if fixed.is_some() {
-                fixed
-            } else {
-                resolve_affinity_preg(func, vreg_affinity.ref, pv, bk)
-            }
-            let edge_pref = resolve_incoming_edge_arg_preg(func, bid, pi, bk);
-            let pref = if aff_pref.is_some() { aff_pref } else { edge_pref }
-            let fallback_pref = if aff_pref.is_some() { edge_pref } else { null }
-            let pv_avoid = peer_avoid.avoid_mask_for(func, vreg_affinity.ref, pv, bk);
-
             let alloc_mask = target.allocable_mask(bk);
             let pv_split_forbid =
                 loop_split_forbid_mask(loop_splits.ref, loop_map.ref, func, live, bi, pv, bk);
             let pv_clobber_forbid =
                 builtin.math.bit_or(vreg_forbidden.get(pv.index()).unwrap()[bk].*, pv_split_forbid);
-            let pv_forbid =
-                builtin
-                    .math
-                    .bit_or(builtin.math.bit_or(bank_used[bk].*, dead_params[bk].*), pv_clobber_forbid);
+            let pv_live_forbid = builtin.math.bit_or(bank_used[bk].*, dead_params[bk].*);
+            let pv_forbid = builtin.math.bit_or(pv_live_forbid, pv_clobber_forbid);
+            let pv_rule = constraints[pv.index()].*;
+            let pv_cold_split = allow_splits
+                and not func.blocks[bi].is_cold.*
+                and pv_rule.only_cold_calls
+                and pv_rule.call_weight > 0u64
+                and pv_rule.call_weight <= 4u64;
+            let hint_forbid = if pv_cold_split {
+                builtin.math.bit_or(builtin.math.bit_or(pv_live_forbid, pv_split_forbid), pv_rule.split_forbidden)
+            } else {
+                pv_forbid
+            }
+            let aff_pref = if fixed.is_some() {
+                fixed
+            } else {
+                resolve_affinity_preg_with_hints(
+                    func,
+                    vreg_affinity.ref,
+                    fixed_hints.as_slice(),
+                    pv,
+                    bk,
+                    .forbid_mask = hint_forbid,
+                )
+            }
+            let edge_pref = resolve_incoming_edge_arg_preg(func, bid, pi, bk, .forbid_mask = hint_forbid);
+            let pref = if aff_pref.is_some() { aff_pref } else { edge_pref }
+            let fallback_pref = if aff_pref.is_some() { edge_pref } else { null }
+            let pv_avoid = peer_avoid.avoid_mask_for(func, vreg_affinity.ref, pv, bk);
             var chosen_reg: ?PReg = null;
             if fixed is fr? do {
                 let fbit = 1u32.wrapping_shl(fr.hw_index().as(u32));
@@ -936,21 +977,44 @@ where
                     }
                 }
             } else {
-                chosen_reg =
-                    pick_free_preg_with_avoid(bk, alloc_mask, pv_forbid, pref, fallback_pref, pv_avoid);
-                if chosen_reg.is_none() and func.vreg_remat_const[pv.index()].*.is_none() {
+                if
+                    pv_cold_split
+                        and func.vreg_remat_const[pv.index()].*.is_none()
+                        and not is_free_callee_saved(bk, target, pv_forbid, pref)
+                {
                     chosen_reg =
                         pick_split_reg(
-                            constraints[pv.index()].*,
+                            pv_rule,
                             cls,
                             target,
                             vreg_weights[pv.index()].*,
-                            builtin
-                                .math
-                                .bit_or(
-                                    builtin.math.bit_or(bank_used[bk].*, dead_params[bk].*),
-                                    pv_split_forbid,
-                                ),
+                            builtin.math.bit_or(pv_live_forbid, pv_split_forbid),
+                            pref,
+                            fallback_pref,
+                            pv_avoid,
+                            .cold_over_callee = true,
+                        );
+                }
+                if chosen_reg.is_none() {
+                    chosen_reg =
+                        pick_free_preg_with_avoid(
+                            bk,
+                            alloc_mask,
+                            pv_forbid,
+                            pref,
+                            fallback_pref,
+                            pv_avoid,
+                            .caller_saved_mask = target.caller_saved_mask(bk),
+                        );
+                }
+                if chosen_reg.is_none() and func.vreg_remat_const[pv.index()].*.is_none() {
+                    chosen_reg =
+                        pick_split_reg(
+                            pv_rule,
+                            cls,
+                            target,
+                            vreg_weights[pv.index()].*,
+                            builtin.math.bit_or(pv_live_forbid, pv_split_forbid),
                             pref,
                             fallback_pref,
                             pv_avoid,
@@ -1300,15 +1364,61 @@ where
                         }
                     }
                 } else {
-                    let aff_pref = resolve_affinity_preg(func, vreg_affinity.ref, dv, bk);
+                    let dv_rule = constraints[dv.index()].*;
+                    let dv_cold_split = allow_splits
+                        and not func.blocks[bi].is_cold.*
+                        and dv_rule.only_cold_calls
+                        and dv_rule.call_weight > 0u64
+                        and dv_rule.call_weight <= 4u64;
+                    let hint_forbid = if dv_cold_split {
+                        builtin.math.bit_or(builtin.math.bit_or(live_forbid, dv_split_forbid), dv_rule.split_forbidden)
+                    } else {
+                        forbid
+                    }
+                    let aff_pref = resolve_affinity_preg_with_hints(
+                        func,
+                        vreg_affinity.ref,
+                        fixed_hints.as_slice(),
+                        dv,
+                        bk,
+                        .forbid_mask = hint_forbid,
+                    );
                     let eff_pref = if copy_pref.is_some() { copy_pref } else { aff_pref }
                     let fb_pref = if copy_pref.is_some() { aff_pref } else { null }
                     let dv_avoid = peer_avoid.avoid_mask_for(func, vreg_affinity.ref, dv, bk);
-                    chosen = pick_free_preg_with_avoid(bk, alloc_mask, forbid, eff_pref, fb_pref, dv_avoid);
+                    if
+                        dv_cold_split
+                            and not dv_can_remat
+                            and not is_free_callee_saved(bk, target, forbid, eff_pref)
+                    {
+                        chosen =
+                            pick_split_reg(
+                                dv_rule,
+                                cls,
+                                target,
+                                vreg_weights[dv.index()].*,
+                                builtin.math.bit_or(live_forbid, dv_split_forbid),
+                                eff_pref,
+                                fb_pref,
+                                dv_avoid,
+                                .cold_over_callee = true,
+                            );
+                    }
+                    if chosen.is_none() {
+                        chosen = pick_free_preg_with_avoid(
+                            bk,
+                            alloc_mask,
+                            forbid,
+                            eff_pref,
+                            fb_pref,
+                            dv_avoid,
+                            .caller_saved_mask = target.caller_saved_mask(bk),
+                        );
+                    }
                     if chosen.is_none() and not dv_can_remat {
                         chosen =
                             pick_split_reg(
-                                constraints[dv.index()].*,
+                                dv_rule,
                                 cls,
                                 target,
                                 vreg_weights[dv.index()].*,

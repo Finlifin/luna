@@ -293,7 +293,50 @@ struct MemAccessRecord {
 
 derive Clone, Copy, Eq, Debug for MemAccessRecord;
 
--- 解析连续单步地址：`ptr_elem(base, iv, scale, disp)`、`base + iv`、`base + iv * scale`、`ptr_field(inner, off)`
+-- Match `iv` or a non-overflowing `iv + const_c` (returning `c` as `i32` when `c` fits).
+fn match_iv_plus_small_const(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    body_rid: FlowRegionId,
+    iv_arg: FlowValId,
+    idx_v: FlowValId,
+) -> ?i32
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    return 0i32 while idx_v.raw_u32() == iv_arg.raw_u32();
+    return null while idx_v.is_region_arg();
+    let nid = FlowNodeId.from_index(idx_v.slot_index())?;
+    let hot = graph.hot_row(nid)?;
+    return null while hot.flags.is_dead
+        or not hot.flags.is_packet
+        or hot.flags.is_volatile
+        or hot.flags.has_state_edge
+        or not hot.flags.no_trap
+        or hot.region.raw_u32() != body_rid.raw_u32()
+        or hot.op != .int_binary;
+    let pkt = graph.decode_packet(nid)?;
+    return null while pkt.val_in.len_usize() != 2usize
+        or pkt.aux.len_usize() < 2usize
+        or graph.packet_aux(pkt, 0usize) != FlowIntBinOp.int_add.code();
+    -- Only fold `iv + c` into pointer displacement when overflow is statically proven impossible
+    -- (`elided_proven`), preventing unsound displacement folding on arbitrary wrapping additions.
+    return null while graph.packet_aux(pkt, 1usize) != OverflowMode.elided_proven.code();
+    let lhs = graph.packet_val_in(pkt, 0usize)?;
+    let rhs = graph.packet_val_in(pkt, 1usize)?;
+    let c_u64 = if lhs.raw_u32() == iv_arg.raw_u32() {
+        flow_const_int_of(graph, rhs)?
+    } else if rhs.raw_u32() == iv_arg.raw_u32() {
+        flow_const_int_of(graph, lhs)?
+    } else {
+        return null;
+    }
+    return null while c_u64 > 1024u64;
+    c_u64.as(i32)
+}
+
+-- 解析连续单步地址：`ptr_elem(base, iv [+ c], scale, disp)`、`base + iv`、`base + iv * scale`、`ptr_field(inner, off)`
 fn resolve_unit_stride_addr(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     body_rid: FlowRegionId,
@@ -319,12 +362,14 @@ where
             return null while pkt.val_in.len_usize() != 2usize;
             let base_v = graph.packet_val_in(pkt, 0usize)?;
             let idx_v = graph.packet_val_in(pkt, 1usize)?;
-            return null while idx_v.raw_u32() != iv_arg.raw_u32();
+            let idx_off = match_iv_plus_small_const(graph, body_rid, iv_arg, idx_v)?;
             return null while not is_val_loop_invariant(graph, body_rid, body_row, base_v);
             let scale = graph.packet_aux(pkt, 0usize).unwrap_or(expected_bytes);
             let disp = graph.packet_aux(pkt, 1usize).unwrap_or(0u32)'bitvec.as(i32);
             return null while scale != expected_bytes;
-            UnitStrideAddr { base_val: base_v, elem_bytes: scale, disp: disp }
+            let extra_bytes = idx_off.checked_mul(scale.as(i32))?;
+            let total_disp = disp.checked_add(extra_bytes)?;
+            UnitStrideAddr { base_val: base_v, elem_bytes: scale, disp: total_disp }
         },
         .ptr_field => {
             return null while pkt.val_in.len_usize() < 1usize;
@@ -4345,10 +4390,10 @@ where
         return ScanTileMatch { mode: 2u32, arg0: ld.addr.base_val, arg1: st.addr.base_val }
     }
 
-    -- 模式 0：32B 字节等值位图扫描 `mask |= (ptr[i] == needle) << i`（严格白名单所有存活节点）
+    -- 模式 0：32B 字节等值位图扫描 `mask |= (ptr[i] == needle) << i`（支持 `(mask, iv)` 与 `(iv, mask)` 两种槽位序）
     if info.n_carried == 2usize and loads.len() == 1usize and stores.len() == 0usize {
-        let mask_slot = 0usize;
-        return null while info.iv_slot != 1usize;
+        return null while info.iv_slot > 1usize;
+        let mask_slot = 1usize - info.iv_slot;
         let mask_init = graph.packet_val_in(theta_pkt, mask_slot)?;
         return null while flow_const_int_of(graph, mask_init) != 0u64;
         let mask_arg = FlowValId.new(graph.extra_word(body_row.args.start_usize() + mask_slot)?)?;

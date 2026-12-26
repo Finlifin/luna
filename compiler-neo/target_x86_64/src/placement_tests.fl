@@ -142,12 +142,19 @@ test branch_layout_preserves_existing_edges_and_relaxes_the_new_order {
             std.panic.assert_eq(pos, next.rel_offset.as(usize));
             std.panic.assert(next.rel_offset < middle.rel_offset);
             if mode == .far_target {
+                -- Entry + fast `taken` return are shrink-wrapped; `gap` owns the 4-byte `push rbp; mov rbp, rsp` prologue.
+                std.panic.assert_eq(head.rel_offset, 0u32);
+                let g_off = middle.rel_offset.as(usize);
+                std.panic.assert_eq(bytes[g_off].*, 0x55u8);
+                std.panic.assert_eq(bytes[g_off + 1usize].*, 0x48u8);
+                std.panic.assert_eq(bytes[g_off + 2usize].*, 0x89u8);
+                std.panic.assert_eq(bytes[g_off + 3usize].*, 0xE5u8);
                 std.panic.assert_eq(bytes[pos - 6usize].*, 0x0Fu8);
                 std.panic.assert_eq(bytes[pos - 5usize].*, 0x84u8);
                 std.panic.assert_eq(relocs.len(), 30usize);
                 for j in 0usize..relocs.len() {
                     let off = relocs[j].offset.*.as(usize);
-                    std.panic.assert_eq(off, middle.rel_offset.as(usize) + 5usize * j + 1usize);
+                    std.panic.assert_eq(off, g_off + 4usize + 5usize * j + 1usize);
                     std.panic.assert_eq(bytes[off - 1usize].*, 0xE8u8);
                 }
             } else {

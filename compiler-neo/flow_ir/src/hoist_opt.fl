@@ -1012,10 +1012,18 @@ where
                         graph.packet_val_in(pkt, 0usize).and_then(|c| dce.integer_test(graph, c)) is obs? do
                     {
                         var rel = if yes { obs.kind } else { obs.kind.invert() }
-                        if obs.lhs == lo and obs.rhs == hi and rel == .ult {
+                        if
+                            dce.same_guard_value_mem_aware(graph, obs.lhs, lo)
+                                and dce.same_guard_value_mem_aware(graph, obs.rhs, hi)
+                                and rel == .ult
+                        {
                             return true;
                         }
-                        if obs.lhs == hi and obs.rhs == lo and rel == .ugt {
+                        if
+                            dce.same_guard_value_mem_aware(graph, obs.lhs, hi)
+                                and dce.same_guard_value_mem_aware(graph, obs.rhs, lo)
+                                and rel == .ugt
+                        {
                             return true;
                         }
                     }
@@ -1316,6 +1324,78 @@ where
     }
 
     let lo_lt_hi = lo_lt_hi_proven_at(graph, parent_rid, iv.iv_init, iv.hi_val);
+
+    -- Mode 0: When every in-loop guard is ALREADY statically proven safe at `parent_rid`
+    -- (e.g. `lo < hi` and `hi <= len` via hoisted `field_get`, `min(a, b)`, or `len - k` with `off <= k`),
+    -- remove all guards directly with ZERO pre-loop trap and ZERO loop-versioning duplication!
+    if lo_lt_hi and not has_unsafe_body_op {
+        var all_statically_proven = true;
+        for gi in 0usize..guards.len() {
+            let g = guards[gi].*;
+            var g_ok = false;
+            if g.const_off == 0u64 {
+                g_ok = dce.upper_bound_proven(graph, parent_rid, iv.hi_val, g.len_val, .before = owner_theta);
+            } else if dce.match_unsigned_sub_bound(graph, parent_rid, owner_theta, iv.hi_val) is (sub_base, _, m_opt)? do {
+                if m_opt is m? do {
+                    if g.const_off <= m {
+                        g_ok = dce.upper_bound_proven(graph, parent_rid, sub_base, g.len_val, .before = owner_theta);
+                    }
+                }
+            }
+            if not g_ok {
+                all_statically_proven = false;
+                break;
+            }
+        }
+        if all_statically_proven {
+            for gi in 0usize..guards.len() {
+                let g = guards[gi].*;
+                var gh = graph.hot_row(g.guard_nid).unwrap();
+                gh.flags.is_dead = true;
+                graph.try_update_hot_row(g.guard_nid, gh)!;
+                var th = graph.hot_row(g.trap_nid).unwrap();
+                th.flags.is_dead = true;
+                graph.try_update_hot_row(g.trap_nid, th)!;
+                var tr_row = graph.region_row(g.trap_arm).unwrap();
+                tr_row.owner_node = null;
+                tr_row.nodes = ExtraSlice.EMPTY;
+                tr_row.state_in = ExtraSlice.EMPTY;
+                tr_row.state_out = ExtraSlice.EMPTY;
+                graph.try_update_region_row(g.trap_arm, tr_row)!;
+                var pr_row = graph.region_row(g.pass_arm).unwrap();
+                pr_row.owner_node = null;
+                pr_row.nodes = ExtraSlice.EMPTY;
+                pr_row.state_in = ExtraSlice.EMPTY;
+                pr_row.state_out = ExtraSlice.EMPTY;
+                graph.try_update_region_row(g.pass_arm, pr_row)!;
+                if g.dead_cond_nid is dcn? do {
+                    var ch = graph.hot_row(dcn).unwrap();
+                    ch.flags.is_dead = true;
+                    graph.try_update_hot_row(dcn, ch)!;
+                }
+                if g.dead_idx_nid is din? do {
+                    var ih = graph.hot_row(din).unwrap();
+                    ih.flags.is_dead = true;
+                    graph.try_update_hot_row(din, ih)!;
+                }
+            }
+            var next_body_nodes = Vec<u32, .A = A, .allocator = alloc>.new();
+            for pos in brow.nodes.start_usize()..brow.nodes.end_usize() {
+                let raw = graph.extra_word(pos).unwrap();
+                let nid = FlowNodeId.new(raw).unwrap();
+                continue while graph.hot_row(nid).unwrap().flags.is_dead;
+                next_body_nodes.try_push(raw)!;
+            }
+            var updated_brow = graph.region_row(body_rid).unwrap();
+            updated_brow.nodes = graph.try_push_extra_words(next_body_nodes.as_slice())!;
+            graph.try_update_region_row(body_rid, updated_brow)!;
+
+            try_elide_iv_checked_add(graph, iv.iv_next_nid)!;
+            report.bounds_guards_hoisted.* += guards.len().as(u32);
+            return true;
+        }
+    }
+
     let bool_and_op: u32 = 1u32;
     let bool_or_op: u32 = 2u32;
 

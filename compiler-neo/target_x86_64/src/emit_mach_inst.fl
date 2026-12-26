@@ -1484,6 +1484,26 @@ where
             }
             true
         },
+        .vmovq_ry => {
+            let dst = resolve_operand_gpr(func, ops[0usize].*)!;
+            let src = resolve_operand_ymm(func, ops[1usize].*)!;
+            if use_vex {
+                code.try_vmovq_rx(dst, src.as_xmm())!;
+            } else {
+                code.try_movq_rx(dst, src.as_xmm())!;
+            }
+            true
+        },
+        .vmovd_ry => {
+            let dst = resolve_operand_gpr(func, ops[0usize].*)!;
+            let src = resolve_operand_ymm(func, ops[1usize].*)!;
+            if use_vex {
+                code.try_vmovd_rx(dst, src.as_xmm())!;
+            } else {
+                code.try_movd_rx(dst, src.as_xmm())!;
+            }
+            true
+        },
         .vmov_imm128_dup_yrr => {
             let dst = resolve_operand_ymm(func, ops[0usize].*)!;
             let lo = resolve_operand_gpr(func, ops[1usize].*)!;

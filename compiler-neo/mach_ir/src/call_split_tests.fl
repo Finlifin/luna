@@ -149,3 +149,113 @@ test chordal_splits_at_cold_flagged_call_in_noncold_loop_block {
     std.panic.assert_eq(f.edits.len(), 2usize);
     std.panic.assert(f.edits[0usize].block.* == arm and f.edits[1usize].block.* == arm);
 }
+
+test chordal_prefers_caller_saved_before_rbx_on_leaf_function {
+    var f = MachFunc.new(SymId.empty);
+    let entry = f.add_block().unwrap();
+    var vals = Vec<VReg>.new();
+    var insts = Vec<MachInstId>.new();
+    for _ in 0usize..5usize {
+        let v = f.new_vreg(.gpr64).unwrap();
+        vals.push(v);
+        insts.push(f.push_inst(1u16, [MachOperand.def_reg(v, .gpr64)].as_slice()).unwrap());
+    }
+    for i in 0usize..5usize {
+        insts.push(f.push_inst(3u16, [MachOperand.use_reg(vals[i].*, .gpr64)].as_slice()).unwrap());
+    }
+    let empty_v = Slice<VReg>.empty();
+    let empty_b = Slice<MachBlockId>.empty();
+    f.set_block_contents(entry, insts.as_slice(), empty_v, empty_b, empty_b, empty_v).unwrap();
+    let target = RegTargetConfig.x86_64_flurry_fast();
+    let res = allocate_chordal(f.ref, target).unwrap();
+    verify_allocation(f.ref, target).unwrap();
+    std.panic.assert_eq(res.frame.callee_save_bytes, 0u32);
+    for i in 0usize..5usize {
+        let pr = f.assigned_loc(vals[i].*).unwrap().as_reg().unwrap();
+        let bit = 1u32.wrapping_shl(pr.hw_index().as(u32));
+        std.panic.assert_eq(builtin.math.bit_and(target.gpr_callee_saved_mask, bit), 0u32);
+    }
+}
+
+test chordal_splits_multiple_cold_calls_and_avoids_callee_saved_for_hot_value {
+    var f = MachFunc.new(SymId.empty);
+    let head = f.add_block(.loop_depth = 2u16).unwrap();
+    let cold1 = f.add_block(.loop_depth = 2u16, .is_cold = true).unwrap();
+    let cold2 = f.add_block(.loop_depth = 2u16, .is_cold = true).unwrap();
+    let join = f.add_block(.loop_depth = 2u16).unwrap();
+    let value = f.new_vreg(.gpr64).unwrap();
+    let def = f.push_inst(1u16, [MachOperand.def_reg(value, .gpr64)].as_slice()).unwrap();
+    var cflags = MachInstFlags.empty();
+    cflags.is_call = true;
+    let call1 = f.push_inst(2u16, Slice<MachOperand>.empty(), .flags = cflags).unwrap();
+    let call2 = f.push_inst(2u16, Slice<MachOperand>.empty(), .flags = cflags).unwrap();
+    let read = f.push_inst(3u16, [MachOperand.use_reg(value, .gpr64)].as_slice()).unwrap();
+    let args = Slice<VReg>.empty();
+    let blocks = Slice<MachBlockId>.empty();
+    f.set_block_contents(head, [def].as_slice(), args, [cold1, join].as_slice(), blocks, args).unwrap();
+    f.set_block_contents(cold1, [call1].as_slice(), args, [cold2].as_slice(), [head].as_slice(), args).unwrap();
+    f.set_block_contents(cold2, [call2].as_slice(), args, [join].as_slice(), [cold1].as_slice(), args).unwrap();
+    f.set_block_contents(join, [read].as_slice(), args, blocks, [head, cold2].as_slice(), args).unwrap();
+    let target = RegTargetConfig.x86_64_flurry_fast();
+    let res = allocate_chordal(f.ref, target).unwrap();
+    verify_allocation(f.ref, target).unwrap();
+    let pr = f.assigned_loc(value).unwrap().as_reg().unwrap();
+    let bit = 1u32.wrapping_shl(pr.hw_index().as(u32));
+    -- Hot value crossing ONLY cold calls stays in a caller-saved reg (zero callee-saved pushes!)
+    std.panic.assert_eq(builtin.math.bit_and(target.gpr_callee_saved_mask, bit), 0u32);
+    std.panic.assert_eq(res.frame.callee_save_bytes, 0u32);
+    std.panic.assert_eq(f.edits.len(), 4usize);
+}
+
+test chordal_coalesces_downstream_fixed_hint {
+    -- `v0` -> edge -> `v1` (`fixed_use rdx`) coalesces `v0` straight into `rdx`!
+    var f = MachFunc.new(SymId.empty);
+    let b0 = f.add_block().unwrap();
+    let b1 = f.add_block().unwrap();
+    let v0 = f.new_vreg(.gpr64).unwrap();
+    let v1 = f.new_vreg(.gpr64).unwrap();
+    let rdx = PReg.gp(2u8).unwrap();
+    let def0 = f.push_inst(1u16, [MachOperand.def_reg(v0, .gpr64)].as_slice()).unwrap();
+    let use1 = f.push_inst(3u16, [MachOperand.fixed_use_reg(v1, .gpr64, rdx)].as_slice()).unwrap();
+    let empty_v = Slice<VReg>.empty();
+    let empty_b = Slice<MachBlockId>.empty();
+    f.set_block_contents(b0, [def0].as_slice(), empty_v, [b1].as_slice(), empty_b, [v0].as_slice()).unwrap();
+    f.set_block_contents(b1, [use1].as_slice(), [v1].as_slice(), empty_b, [b0].as_slice(), empty_v).unwrap();
+    let target = RegTargetConfig.x86_64_flurry_fast();
+    let res = allocate_chordal(f.ref, target).unwrap();
+    verify_allocation(f.ref, target).unwrap();
+    std.panic.assert_eq(f.assigned_loc(v0).unwrap().as_reg().unwrap(), rdx);
+    std.panic.assert_eq(f.assigned_loc(v1).unwrap().as_reg().unwrap(), rdx);
+    std.panic.assert_eq(res.edge_moves_emitted, 0u32);
+}
+
+test chordal_coalesces_free_second_pred_phi_when_first_pred_live_through {
+    -- Join param whose first predecessor arg (`a1`) stays live-through the join
+    -- skips `a1`'s busy reg and coalesces with the free second predecessor arg (`a2`).
+    var f = MachFunc.new(SymId.empty);
+    let entry = f.add_block().unwrap();
+    let left = f.add_block().unwrap();
+    let right = f.add_block().unwrap();
+    let join = f.add_block().unwrap();
+    let a1 = f.new_vreg(.gpr64).unwrap();
+    let a2 = f.new_vreg(.gpr64).unwrap();
+    let p = f.new_vreg(.gpr64).unwrap();
+    let rax = PReg.gp(0u8).unwrap();
+    let rdx = PReg.gp(2u8).unwrap();
+    let d1 = f.push_inst(1u16, [MachOperand.fixed_def_reg(a1, .gpr64, rax)].as_slice()).unwrap();
+    let d2 = f.push_inst(1u16, [MachOperand.fixed_def_reg(a2, .gpr64, rdx)].as_slice()).unwrap();
+    let u_p = f.push_inst(3u16, [MachOperand.use_reg(p, .gpr64)].as_slice()).unwrap();
+    let u_a1 = f.push_inst(3u16, [MachOperand.use_reg(a1, .gpr64)].as_slice()).unwrap();
+    let empty_v = Slice<VReg>.empty();
+    let empty_i = Slice<MachInstId>.empty();
+    let empty_b = Slice<MachBlockId>.empty();
+    f.set_block_contents(entry, [d1].as_slice(), empty_v, [left, right].as_slice(), empty_b, empty_v).unwrap();
+    f.set_block_contents(left, empty_i, empty_v, [join].as_slice(), [entry].as_slice(), [a1].as_slice()).unwrap();
+    f.set_block_contents(right, [d2].as_slice(), empty_v, [join].as_slice(), [entry].as_slice(), [a2].as_slice()).unwrap();
+    f.set_block_contents(join, [u_p, u_a1].as_slice(), [p].as_slice(), empty_b, [left, right].as_slice(), empty_v).unwrap();
+    let target = RegTargetConfig.x86_64_flurry_fast();
+    let res = allocate_chordal(f.ref, target).unwrap();
+    verify_allocation(f.ref, target).unwrap();
+    std.panic.assert_eq(f.assigned_loc(p).unwrap().as_reg().unwrap(), rdx);
+    std.panic.assert_eq(res.edge_moves_emitted, 1u32);
+}

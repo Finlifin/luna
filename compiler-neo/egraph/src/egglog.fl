@@ -25,7 +25,7 @@ use builtin.math.{bit_and, bit_or, bit_xor}
 use errors.EGraphErr;
 use ids.{EClassId, ENodeId}
 use luna_base.{Digest128, PurityTier}
-use luna_flow_ir.{FlowOpKind, purity_min}
+use luna_flow_ir.{FlowCmpKind, FlowOpKind, purity_min}
 use luna_pipeline.IsaFeatureMask;
 use luna_pool.TypeId;
 use magic_div.{
@@ -1259,7 +1259,12 @@ where
         let zero_app = eg.try_add_const(row.ty, 0u64)!;
         added += try_union_if_distinct(eg, pc, p_app, zero_app)!;
     } else if mask_side is (mask_c, other_root, other_app)? do {
-        let inv_mask = bit_xor(u64.MAX, mask_c);
+        let eff_mask = if type_all_ones_mask(row.ty) is ty_mask? do {
+            bit_and(mask_c, ty_mask)
+        } else {
+            mask_c
+        }
+        let inv_mask = bit_xor(u64.MAX, eff_mask);
         db
             .try_assert_bit_range(
                 BitRangeFact {
@@ -1267,7 +1272,7 @@ where
                     known_zero: inv_mask,
                     known_one: 0u64,
                     umin: 0u64,
-                    umax: mask_c,
+                    umax: eff_mask,
                 },
             )!;
         if rules.has_redundant_mask() {
@@ -1280,7 +1285,7 @@ where
             }
         }
         if rules.has_bit_bextr() {
-            let u = try_saturate_bmi1_bextr(eg, pc, p_app, row.ty, other_root, mask_c)!;
+            let u = try_saturate_bmi1_bextr(eg, pc, p_app, row.ty, other_root, eff_mask)!;
             added += u;
             fired += u;
         }
@@ -1828,6 +1833,93 @@ where
     added
 }
 
+fn class_type_of(eg: *SlottedEGraph<.A = A, .allocator = alloc>, cid: EClassId) -> ?TypeId
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let root = eg.find(cid);
+    let crow = eg.class_row(root)?;
+    let nid = crow.node_head?;
+    let nrow = eg.node_row(nid)?;
+    nrow.ty
+}
+
+fn class_unsigned_range(
+    eg: *SlottedEGraph<.A = A, .allocator = alloc>,
+    db: *EgglogRelDb<.A = A, .allocator = alloc>,
+    root: EClassId,
+    ty_mask: u64,
+) -> Tuple<u64, u64>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    if class_const_val(eg, root) is cv? do {
+        let v = bit_and(cv, ty_mask);
+        return (v, v);
+    }
+    if db.lookup_bit_range_canonical(eg, root) is br? do {
+        if br.umin <= br.umax and br.umax <= ty_mask {
+            return (br.umin, br.umax);
+        }
+    }
+    (0u64, ty_mask)
+}
+
+pure fn eval_unsigned_range_cmp(
+    cc_raw: u32,
+    l_min: u64,
+    l_max: u64,
+    r_min: u64,
+    r_max: u64,
+) -> ?u64 {
+    let cc? = FlowCmpKind.from_code(cc_raw) else { return null; }
+    let res: ?bool = cc match {
+        .ult =>
+            when {
+                l_max < r_min => true,
+                l_min >= r_max => false,
+                else => null,
+            },
+        .ule =>
+            when {
+                l_max <= r_min => true,
+                l_min > r_max => false,
+                else => null,
+            },
+        .ugt =>
+            when {
+                l_min > r_max => true,
+                l_max <= r_min => false,
+                else => null,
+            },
+        .uge =>
+            when {
+                l_min >= r_max => true,
+                l_max < r_min => false,
+                else => null,
+            },
+        .eq =>
+            when {
+                l_min == l_max and r_min == r_max and l_min == r_min => true,
+                l_max < r_min or r_max < l_min => false,
+                else => null,
+            },
+        .ne =>
+            when {
+                l_max < r_min or r_max < l_min => true,
+                l_min == l_max and r_min == r_max and l_min == r_min => false,
+                else => null,
+            },
+        _ => null,
+    }
+    let b? = res else { return null; }
+    if b { 1u64 } else { 0u64 }
+}
+
 fn try_saturate_scalar_cmp(
     eg: *SlottedEGraph<.A = A, .allocator = alloc>,
     db: *EgglogRelDb<.A = A, .allocator = alloc>,
@@ -1856,6 +1948,21 @@ where
             if l_ty.term().raw_u32() == r_ty.term().raw_u32() {
                 if bit_width_of_ty(l_ty) is bw? do {
                     if eval_const_scalar_cmp(cc_raw, bw, l_val, r_val) is fv? do {
+                        let c_app = eg.try_add_const(row.ty, fv)!;
+                        db.try_assert_bit_range(BitRangeFact.exact_const(pc, fv))!;
+                        return try_union_if_distinct(eg, pc, p_app, c_app)!;
+                    }
+                }
+            }
+        }
+    }
+    if class_type_of(eg, l_root) is l_ty? do {
+        if class_type_of(eg, r_root) is r_ty? do {
+            if l_ty.term().raw_u32() == r_ty.term().raw_u32() {
+                if type_all_ones_mask(l_ty) is ty_mask? do {
+                    let (l_min, l_max) = class_unsigned_range(eg, db, l_root, ty_mask);
+                    let (r_min, r_max) = class_unsigned_range(eg, db, r_root, ty_mask);
+                    if eval_unsigned_range_cmp(cc_raw, l_min, l_max, r_min, r_max) is fv? do {
                         let c_app = eg.try_add_const(row.ty, fv)!;
                         db.try_assert_bit_range(BitRangeFact.exact_const(pc, fv))!;
                         return try_union_if_distinct(eg, pc, p_app, c_app)!;
@@ -1989,6 +2096,32 @@ where
                 .int_mul => rewrites += try_saturate_mul(eg, pc, p_app, row, l_root, r_root, eff_l, eff_r)!,
                 .int_udiv
                 or .int_urem => {
+                    if row.sub_op.code() == AeSubOp.int_urem.code() {
+                        if eff_r is rv? do {
+                            if type_all_ones_mask(row.ty) is ty_mask? do {
+                                let d = bit_and(rv, ty_mask);
+                                if d > 0u64 {
+                                    let max_v = d - 1u64;
+                                    let lz = max_v.leading_zeros();
+                                    let upper_zero = when {
+                                        lz == 64u32 => u64.MAX,
+                                        lz == 0u32 => 0u64,
+                                        else => bit_xor(u64.MAX, u64.MAX.wrapping_shr(lz)),
+                                    }
+                                    db
+                                        .try_assert_bit_range(
+                                            BitRangeFact {
+                                                class_id: pc,
+                                                known_zero: upper_zero,
+                                                known_one: 0u64,
+                                                umin: 0u64,
+                                                umax: max_v,
+                                            },
+                                        )!;
+                                }
+                            }
+                        }
+                    }
                     let (rw, pf) =
                         try_saturate_udiv_urem(
                             eg,
@@ -2030,8 +2163,10 @@ where
                 },
                 .bit_shr => {
                     if eff_r is sh_k? do {
-                        if sh_k > 0u64 and sh_k < 64u64 {
-                            let max_v = u64.MAX.wrapping_shr(sh_k.as(u32));
+                        let bw = bit_width_of_ty(row.ty).unwrap_or(64u32).as(u64);
+                        if sh_k > 0u64 and sh_k < bw {
+                            let ty_mask = type_all_ones_mask(row.ty).unwrap_or(u64.MAX);
+                            let max_v = ty_mask.wrapping_shr(sh_k.as(u32));
                             db
                                 .try_assert_bit_range(
                                     BitRangeFact {
