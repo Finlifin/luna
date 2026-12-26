@@ -1,0 +1,7 @@
+use gc_alg_crypto_coding.KemCoins;
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let unused = KemCoins.fixture(Array<u8, 32>.from_repeat(0u8));
+    0i32
+}

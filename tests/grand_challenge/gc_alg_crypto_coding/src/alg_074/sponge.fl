@@ -1,0 +1,235 @@
+use builtin.math.bit_xor;
+use meta;
+use std.prelude.*;
+
+-- FIPS 202, Keccak-f[1600]. Lanes are numbered x + 5*y.
+static RHO: Array<u32, 25> = [0, 1, 62, 28, 27, 36, 44, 6, 55, 20, 3, 10, 43, 25, 39, 41, 45, 15, 21, 8, 18, 2, 61, 56, 14];
+
+pure comptime fn round_constants() -> Array<u64, 24> {
+    var values: meta.List<u64> = [];
+    var lfsr = 1u32;
+    for round in 0..24 {
+        var value = 0u64;
+        var place = 1u64;
+        for j in 0..7 {
+            if lfsr % 2u32 != 0u32 {
+                value += place;
+            }
+            let carry = lfsr >= 128u32;
+            lfsr = 2u32 * lfsr % 256u32;
+            if carry {
+                lfsr = meta.math.bit_xor<u32>(lfsr, 0x71u32);
+            }
+            if j < 6 {
+                place = 2u64 * place * place;
+            }
+        }
+        values.push(value);
+    }
+    Array<u64, 24>.from_comptime_list(values)
+}
+
+static RC: Array<u64, 24> = round_constants();
+
+fn permute(state: *Array<u64, 25>) {
+    let parity = Array<u64, 5>.from_repeat(0u64);
+    let lanes = Array<u64, 25>.from_repeat(0u64);
+    for round in 0usize..24usize {
+        for x in 0usize..5usize {
+            let low = bit_xor(state[x].*, state[x + 5usize].*);
+            let high = bit_xor(state[x + 10usize].*, state[x + 15usize].*);
+            parity[x].* = bit_xor(bit_xor(low, high), state[x + 20usize].*);
+        }
+        for x in 0usize..5usize {
+            let delta = bit_xor(parity[(x + 4usize) % 5usize].*, parity[(x + 1usize) % 5usize].*.rotate_left(1u32));
+            for y in 0usize..5usize {
+                let i = x + 5usize * y;
+                let destination = y + 5usize * ((2usize * x + 3usize * y) % 5usize);
+                lanes[destination].* = bit_xor(state[i].*, delta).rotate_left(RHO[i].*);
+            }
+        }
+        for y in 0usize..5usize {
+            let base = 5usize * y;
+            for x in 0usize..5usize {
+                let b = lanes[base + (x + 1usize) % 5usize].*;
+                let c = lanes[base + (x + 2usize) % 5usize].*;
+                state[base + x].* = bit_xor(lanes[base + x].*, (not b'bitvec and c'bitvec).as(u64));
+            }
+        }
+        state[0usize].* = bit_xor(state[0usize].*, RC[round].*);
+    }
+}
+
+pub struct Sponge {
+    private state: Array<u64, 25>,
+    private rate: usize,
+    private suffix: u8,
+    private position: usize,
+    private output: bool,
+    private remaining: usize,
+}
+
+impl Drop for Sponge {
+    fn drop(*self) {
+        for i in 0usize..25usize {
+            unsafe {
+                builtin.mem.volatile_write(self.state[i], 0u64);
+            }
+        }
+    }
+}
+
+impl Sponge {
+    fn init(rate: usize, suffix: u8, limit: usize) -> Self {
+        Self { state: Array<u64, 25>.from_repeat(0u64), rate: rate, suffix: suffix, position: 0usize, output: false, remaining: limit }
+    }
+
+    pub fn sha3_256() -> Self = Self.init(136usize, 0x06u8, 32usize);
+    pub fn sha3_512() -> Self = Self.init(72usize, 0x06u8, 64usize);
+    pub fn shake128() -> Self = Self.init(168usize, 0x1fu8, 0usize);
+    pub fn shake256() -> Self = Self.init(136usize, 0x1fu8, 0usize);
+
+    fn mix(*self, at: usize, b: u8) {
+        let lane = at / 8usize;
+        let shift = (at % 8usize * 8usize).as(u32);
+        let word = b.as(u64)'bitvec.shl(shift).as(u64);
+        self.state[lane].* = bit_xor(self.state[lane].*, word);
+    }
+
+    pub fn absorb(*self, data: Slice<u8>) {
+        assert(not self.output.*);
+        for i in 0usize..data.len() {
+            self.mix(self.position.*, data[i].*);
+            self.position.* += 1usize;
+            if self.position.* == self.rate.* {
+                permute(self.state);
+                self.position.* = 0usize;
+            }
+        }
+    }
+
+    pub fn finish(*self) {
+        assert(not self.output.*);
+
+        -- Both padding contributions may land in the same byte.
+        self.mix(self.position.*, self.suffix.*);
+        self.mix(self.rate.* - 1usize, 0x80u8);
+        permute(self.state);
+        self.position.* = 0usize;
+        self.output.* = true;
+    }
+
+    pub fn squeeze(*self, out: Slice<u8>) {
+        assert(self.output.*);
+        if self.suffix.* == 0x06u8 {
+            assert(out.len() <= self.remaining.*);
+            self.remaining.* -= out.len();
+        }
+        for i in 0usize..out.len() {
+            if self.position.* == self.rate.* {
+                permute(self.state);
+                self.position.* = 0usize;
+            }
+            let at = self.position.*;
+            let shift = (at % 8usize * 8usize).as(u32);
+            let word = self.state[at / 8usize].*;
+            out[i].* = word'bitvec.shr(shift)[0..8].as(u8);
+            self.position.* += 1usize;
+        }
+    }
+}
+
+-- NIST example inputs, empty and 1600 bits of repeated A3.
+-- Verify SHAKE at both ends of a 4096-bit stream across rate boundaries.
+fn expect_bytes(data: Slice<u8>, hex: str) {
+    let alphabet = "0123456789abcdef";
+    assert(data.len() * 2usize == hex.len());
+    for i in 0usize..data.len() {
+        let octet = data[i].*.as(u64);
+        let pos = 2u64 * i.as(u64);
+        assert(hex.byte(pos).unwrap() == alphabet.byte(octet / 16u64).unwrap());
+        assert(hex.byte(pos + 1u64).unwrap() == alphabet.byte(octet % 16u64).unwrap());
+    }
+}
+
+fn check_hash(s: Sponge, input: Slice<u8>, hex: str) {
+    let output = Array<u8, 64>.from_repeat(0u8);
+    let bytes = output.as_slice();
+    let length = hex.len() / 2usize;
+    let mid = input.len() / 2usize;
+    s.absorb(input.slice(0usize, mid).unwrap());
+    s.absorb(input.subslice_from(mid).unwrap());
+    s.finish();
+    s.squeeze(bytes.slice(0usize, 9usize).unwrap());
+    s.squeeze(bytes.slice(9usize, length).unwrap());
+    expect_bytes(bytes.slice(0usize, length).unwrap(), hex);
+}
+
+fn check_stream(s: Sponge, input: Slice<u8>, first: str, last: str) {
+    let output = Array<u8, 512>.from_repeat(0u8);
+    let bytes = output.as_slice();
+    for i in 0usize..input.len() {
+        s.absorb(input.slice(i, i + 1usize).unwrap());
+    }
+    s.finish();
+    s.squeeze(Slice<u8>.empty());
+    s.squeeze(bytes.slice(0usize, 136usize).unwrap());
+    s.squeeze(bytes.slice(136usize, 168usize).unwrap());
+    s.squeeze(bytes.subslice_from(168usize).unwrap());
+    expect_bytes(bytes.slice(0usize, 32usize).unwrap(), first);
+    expect_bytes(bytes.subslice_from(480usize).unwrap(), last);
+}
+
+test nist_sha3_examples {
+    let empty = Slice<u8>.empty();
+    let a3 = Array<u8, 200>.from_repeat(0xa3u8);
+    check_hash(Sponge.sha3_256(), empty, "a7ffc6f8bf1ed76651c14756a061d662f580ff4de43b49fa82d80a4b80f8434a");
+    check_hash(Sponge.sha3_256(), a3.as_slice(), "79f38adec5c20307a98ef76e8324afbfd46cfd81b22e3973c65fa1bd9de31787");
+    check_hash(
+        Sponge.sha3_512(),
+        empty,
+        "a69f73cca23a9ac5c8b567dc185a756e97c982164fe25859e0d1dcc1475c80a615b2123af1f5f94c11e3e9402c3ac558f500199d95b6d3e301758586281dcd26",
+    );
+    check_hash(
+        Sponge.sha3_512(),
+        a3.as_slice(),
+        "e76dfad22084a8b1467fcf2ffa58361bec7628edf5f3fdc0e4805dc48caeeca81b7c13c30adf52a3659584739a2df46be589c51ca1a4a8416df6545a1ce8ba00",
+    );
+}
+
+test nist_shake_examples {
+    let empty = Slice<u8>.empty();
+    let a3 = Array<u8, 200>.from_repeat(0xa3u8);
+    check_stream(
+        Sponge.shake128(),
+        empty,
+        "7f9c2ba4e88f827d616045507605853ed73b8093f6efbc88eb1a6eacfa66ef26",
+        "43e41b45a653f2a5c4492c1add544512dda2529833462b71a41a45be97290b6f",
+    );
+    check_stream(
+        Sponge.shake128(),
+        a3.as_slice(),
+        "131ab8d2b594946b9c81333f9bb6e0ce75c3b93104fa3469d3917457385da037",
+        "44c9fb359fd56ac0a9a75a743cff6862f17d7259ab075216c0699511643b6439",
+    );
+    check_stream(
+        Sponge.shake256(),
+        empty,
+        "46b9dd2b0ba88d13233b3feb743eeb243fcd52ea62b81b82b50c27646ed5762f",
+        "ab0bae316339894304e35877b0c28a9b1fd166c796b9cc258a064a8f57e27f2a",
+    );
+    check_stream(
+        Sponge.shake256(),
+        a3.as_slice(),
+        "cd8a920ed141aa0407a22d59288652e9d9f1a7ee0c1e7c1ca699424da84a904d",
+        "6a1a9d7846436e4dca5728b6f760eef0ca92bf0be5615e96959d767197a0beeb",
+    );
+}
+
+test sha3_padding_boundary {
+    -- Independent hashlib.sha3_256(bytes(range(n))) vectors.
+    let input = Array<u8, 136>.from_fn(|i| i.as(u8));
+    let bytes = input.as_slice();
+    check_hash(Sponge.sha3_256(), bytes.slice(0usize, 135usize).unwrap(), "fded8fd9d6551c601eeb3b7c6bc5e5cfd8aad1d015b7e9aaa9c9b9475231d5e2");
+    check_hash(Sponge.sha3_256(), bytes, "cf3ccff92480a29160c2d38317c430e14749bfee1788106957dfe73f8c4930e5");
+}

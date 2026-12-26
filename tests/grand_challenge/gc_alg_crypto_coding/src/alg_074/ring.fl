@@ -1,0 +1,278 @@
+use gc_harness.{Draw, NaiveOracle, check_oracle}
+use meta;
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+use std.simd.Simd;
+
+-- FIPS 203 section 4.3, Algorithms 9-12. Both representations use
+-- canonical residues. An NTT array contains 128 adjacent linear pairs.
+pub typealias Poly = Array<u16, 256>;
+const Q: u32 = 3329u32;
+
+pure comptime fn roots() -> Array<u16, 128> {
+    var values: meta.List<u16> = [];
+    for i in 0..128 {
+        var base = 17u32;
+        var w = 1u32;
+        var place = 64;
+        for bit in 0..7 {
+            if i / place % 2 == 1 {
+                w = w * base % Q;
+            }
+            base = base * base % Q;
+            place /= 2;
+        }
+        values.push(w.as(u16));
+    }
+    Array<u16, 128>.from_comptime_list(values)
+}
+
+static ZETA: Array<u16, 128> = roots();
+
+fn load8(data: Slice<u16>, i: usize) -> Simd<i16, 8> {
+    Simd<u16, 8>.from_slice(data.slice(i, i + 8usize).unwrap()).unwrap().cast(i16)
+}
+
+fn store8(data: Slice<u16>, i: usize, lane: Simd<i16, 8>) {
+    let wrote = lane.cast(u16).copy_to_slice(data.slice(i, i + 8usize).unwrap());
+    assert(wrote);
+}
+
+pure fn canonical(value: Simd<i16, 8>) -> Simd<i16, 8> {
+    let q = Simd<i16, 8>.splat(3329i16);
+    value.sub(Simd<i16, 8>.select(value.ge(q), q, Simd<i16, 8>.zero()))
+}
+
+pure fn minus(a: Simd<i16, 8>, b: Simd<i16, 8>) -> Simd<i16, 8> {
+    canonical(a.add(Simd<i16, 8>.splat(3329i16)).sub(b))
+}
+
+-- Barrett reduction for products x <= (q-1)^2. With floor(2^26/q),
+-- truncating the input by 11 bits costs less than 2048/q, and the
+-- reciprocal error is less than x/2^26. The sum is below one, so a
+-- single correction in the narrow lanes suffices.
+pure fn scale8(a: Simd<i16, 8>, factor: u16) -> Simd<i16, 8> {
+    let x = a.cast(i32).mul(Simd<i32, 8>.splat(factor.as(i32)));
+    let estimate = x.shr_scalar(11i32).mul(Simd<i32, 8>.splat(20158i32)).shr_scalar(15i32);
+    let reduced = x.sub(estimate.mul(Simd<i32, 8>.splat(3329i32)));
+    canonical(reduced.cast(i16))
+}
+
+pub fn add(a: *Poly, b: *Poly) {
+    let left = a.as_slice();
+    let right = b.as_slice();
+    for block in 0usize..32usize {
+        let i = 8usize * block;
+        store8(left, i, canonical(load8(left, i).add(load8(right, i))));
+    }
+}
+
+pub fn sub(a: *Poly, b: *Poly) {
+    let left = a.as_slice();
+    let right = b.as_slice();
+    for block in 0usize..32usize {
+        let i = 8usize * block;
+        store8(left, i, minus(load8(left, i), load8(right, i)));
+    }
+}
+
+fn stage(data: Slice<u16>, start: usize, width: usize, root: u16, backward: bool) {
+    if width >= 8usize {
+        for block in 0usize..(width / 8usize) {
+            let i = start + block * 8usize;
+            let u = load8(data, i);
+            let v = load8(data, i + width);
+            if backward {
+                store8(data, i, canonical(u.add(v)));
+                store8(data, i + width, scale8(minus(v, u), root));
+            } else {
+                let t = scale8(v, root);
+                store8(data, i, canonical(u.add(t)));
+                store8(data, i + width, minus(u, t));
+            }
+        }
+    } else {
+        for i in start..(start + width) {
+            let u = data[i].*.as(u32);
+            let v = data[i + width].*.as(u32);
+            if backward {
+                data[i].* = ((u + v) % Q).as(u16);
+                data[i + width].* = ((v + Q - u) * root.as(u32) % Q).as(u16);
+            } else {
+                let t = root.as(u32) * v % Q;
+                data[i].* = ((u + t) % Q).as(u16);
+                data[i + width].* = ((u + Q - t) % Q).as(u16);
+            }
+        }
+    }
+}
+
+pub fn ntt(a: *Poly) {
+    let data = a.as_slice();
+    var width = 128usize;
+    var slot = 1usize;
+    while width >= 2usize {
+        var start = 0usize;
+        while start < 256usize {
+            stage(data, start, width, ZETA[slot].*, false);
+            start += 2usize * width;
+            slot += 1usize;
+        }
+        width /= 2usize;
+    }
+}
+
+pub fn inverse(a: *Poly) {
+    let data = a.as_slice();
+    var width = 2usize;
+    var slot = 127usize;
+    while width <= 128usize {
+        var start = 0usize;
+        while start < 256usize {
+            stage(data, start, width, ZETA[slot].*, true);
+            start += 2usize * width;
+            slot -= 1usize;
+        }
+        width *= 2usize;
+    }
+    for block in 0usize..32usize {
+        let i = 8usize * block;
+        store8(data, i, scale8(load8(data, i), 3303u16));
+    }
+}
+
+pub fn mul(a: *Poly, b: *Poly) -> Poly {
+    let product = Array<u16, 256>.from_repeat(0u16);
+    for i in 0usize..128usize {
+        let j = i * 2usize;
+
+        -- Adjacent quadratic moduli alternate between gamma and -gamma.
+        let gamma = ZETA[64usize + i / 2usize].*.as(u32);
+        let factor = if i % 2usize == 0usize { gamma } else { Q - gamma }
+        let a0 = a[j].*.as(u32);
+        let a1 = a[j + 1usize].*.as(u32);
+        let b0 = b[j].*.as(u32);
+        let b1 = b[j + 1usize].*.as(u32);
+        product[j].* = ((a0 * b0 + a1 * b1 % Q * factor) % Q).as(u16);
+        product[j + 1usize].* = ((a0 * b1 + a1 * b0) % Q).as(u16);
+    }
+    product
+}
+
+struct Pair {
+    a: Poly,
+    b: Poly,
+}
+
+impl Draw for Pair {
+    fn draw() -> #Random !TestErr Self {
+        let a = Array<u16, 256>.from_repeat(0u16);
+        let b = Array<u16, 256>.from_repeat(0u16);
+        for i in 0usize..256usize {
+            a[i].* = (Random()# % 3329u64).as(u16);
+            b[i].* = (Random()# % 3329u64).as(u16);
+        }
+        Self { a: a, b: b }
+    }
+}
+
+struct Transformed {
+    valid: bool,
+}
+
+impl NaiveOracle<Pair, Poly> for Transformed {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, p: *Pair) -> Poly {
+        let a = p.a.*;
+        let b = p.b.*;
+        ntt(a.ref);
+        ntt(b.ref);
+        let c = mul(a.ref, b.ref);
+        inverse(c.ref);
+        add(a.ref, b.ref);
+        inverse(a.ref);
+        inverse(b.ref);
+        self.valid.* = b == p.b.*;
+        for i in 0usize..256usize {
+            if a[i].* != (p.a[i].* + p.b[i].*) % 3329u16 or c[i].* >= 3329u16 {
+                self.valid.* = false;
+            }
+        }
+        sub(a.ref, b.ref);
+        self.valid.* = self.valid.* and a == p.a.*;
+        c
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct Schoolbook {}
+
+impl NaiveOracle<Pair, Poly> for Schoolbook {
+    fn initial() -> Self = Self {}
+
+    fn apply(*self, p: *Pair) -> Poly {
+        -- Compute the ordinary product first. Each accumulator is bounded by
+        -- 256 * 3328^2, then X^256 = -1 folds the high coefficients back.
+        let full = Array<u32, 512>.from_repeat(0u32);
+        for i in 0usize..256usize {
+            let x = p.a[i].*.as(u32);
+            for j in 0usize..256usize {
+                full[i + j].* += x * p.b[j].*.as(u32);
+            }
+        }
+        let result = Array<u16, 256>.from_repeat(0u16);
+        for i in 0usize..256usize {
+            result[i].* = ((full[i].* % Q + Q - full[i + 256usize].* % Q) % Q).as(u16);
+        }
+        result
+    }
+
+    fn verify_invariants(*self) -> bool = true;
+}
+
+pub fn verify_ring() {
+    assert(check_oracle(Transformed, Schoolbook, Pair, Poly, .label = "ALG-074", .seed = 74u64).unwrap() matches null);
+}
+
+test ring_schoolbook {
+    verify_ring();
+}
+
+test appendix_a_order_and_negacyclic_boundary {
+    let a = Array<u16, 256>.from_repeat(0u16);
+    a[2usize].* = 1u16;
+    ntt(a.ref);
+
+    -- X^2 in each quadratic component equals the corresponding gamma.
+    let prefix: Array<u16, 8> = [17, 3312, 2761, 568, 583, 2746, 2649, 680];
+    for i in 0usize..8usize {
+        assert(a[2usize * i].* == prefix[i].* and a[2usize * i + 1usize].* == 0u16);
+    }
+    assert(a[254usize].* == 1175u16);
+    let b = Array<u16, 256>.from_repeat(0u16);
+    b[254usize].* = 1u16;
+    ntt(b.ref);
+    let c = mul(a.ref, b.ref);
+    inverse(c.ref);
+    assert(c[0usize].* == 3328u16);
+    for i in 1usize..256usize {
+        assert(c[i].* == 0u16);
+    }
+}
+
+test extreme_lane_products {
+    let a = Array<u16, 256>.from_repeat(3328u16);
+    let original = a;
+    ntt(a.ref);
+    inverse(a.ref);
+    assert(a == original);
+    add(a.ref, original.ref);
+    for i in 0usize..256usize {
+        assert(a[i].* == 3327u16);
+    }
+    sub(a.ref, original.ref);
+    assert(a == original);
+}

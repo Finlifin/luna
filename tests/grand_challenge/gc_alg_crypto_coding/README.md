@@ -62,6 +62,23 @@ Drop 用 volatile 写清空轮密钥。实例间无持久化去重，不可用�
 u128 求系数加权和后做一次二进制标量乘。另测 63、64、128 项的错误消息与窗口切换、
 非规范点、S = L 和随机源返回零值。
 
+## ALG-074 · ML-KEM-768 确定性互操作
+
+按 [FIPS 203](https://csrc.nist.gov/pubs/fips/203/final) 的内部确定性接口生成密钥、封装及解封。
+固定 k=3，q=3329，η₁=η₂=2，dᵤ=10，dᵥ=4。按行生成矩阵元素，采用七层 NTT、
+二次因子上的基乘、8 路 i16 蝶形与加宽的 Barrett 约减，小跨度用标量收尾。
+由 [FIPS 202](https://csrc.nist.gov/pubs/fips/202/final) 的 SHA-3 与 SHAKE 生成散列、矩阵和噪声。
+使用 BitVec 编解码压缩系数，检查封装公钥的规范性。解封时重新封装，
+按整段密文的比较结果在候选值和隐式拒绝输出间选择。
+KemCoins 线性消费，Drop 以 volatile 写擦除 2400 字节解封密钥和海绵状态。
+仅供公开向量功能验证，不提供生产熵源，未审计临时副本、时序和机器码。
+
+以递增字节 00…3f 作 d‖z，40…5f 作 m。Python cryptography 的
+MLKEM768PrivateKey.from_seed_bytes 生成公钥，OpenSSL pkeyutl -encap 用 hexikme 指定 m，
+再由 cryptography 解封核对。对照公钥及密文的 SHA3-256 和完整共享值，摘要取共享值前八字节。
+另用 hashlib 验证全零测试密文对应的 J(z‖c)、海绵填充边界和多次取流，
+以 500 组朴素负循环乘法核对环乘。非规范公钥拒绝与线性票据遗漏分别验证。
+
 ## ALG-075 · Cauchy Reed-Solomon 分片恢复
 
 `CauchyCode.new(k, m)` 要求数据和校验分片数均为正，合计最多 256。
