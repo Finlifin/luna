@@ -2689,6 +2689,94 @@ test dominating_load_survives_only_read_only_conditional_arms {
     }
 }
 
+test dominating_load_survives_exiting_guard_and_readonly_switch {
+    var pool = SemanticPool.new();
+    let ty = test_type_i32(pool.ref);
+    let ty_nr = TypeId.from_term(pool.ref, TermId.ty_noreturn).unwrap();
+    let io = [StateChainId.root_io];
+    let cold = w8_cold();
+
+    -- mode 0: `then` arm writes + calls `noreturn` panic -> dominating load survives after join.
+    -- mode 1: `then` arm writes + `early_exit` -> dominating load survives after join.
+    -- mode 2: `then` arm writes and reaches join -> dominating load is invalidated (soundness check).
+    for mode in 0usize..3usize {
+        var g = FlowGraph.new(test_phys_key(163u32), SymId.empty);
+        let pred = g.alloc_region_arg_val().unwrap();
+        let base_ptr = g.alloc_region_arg_val().unwrap();
+        let state = g.push_extra_words([StateChainId.root_io.raw_u32()].as_slice());
+        let root = g.append_region(FlowRegionRow {
+            kind: .fn_region, purity_bound: .p3, owner_node: null, parent: null,
+            args: g.push_extra_words([pred.raw_u32(), base_ptr.raw_u32()].as_slice()),
+            results: ExtraSlice.EMPTY, state_in: state, state_out: state, nodes: ExtraSlice.EMPTY,
+        });
+        g.root_region = root;
+        let ptr_node = g.append_node(FlowNodeHotRow {
+            op: .ptr_field, flags: FlowNodeFlags.PURE_PACKET, region: root, result_ty: ty,
+            data: g.encode_packet([base_ptr].as_slice(), Slice<StateChainId>.empty(), [ty].as_slice(),
+                Slice<StateChainId>.empty(), [0u32].as_slice()),
+        }, cold, RuntimeEnvId.empty);
+        let ptr = FlowValId.out_at(ptr_node.raw_u32()).unwrap();
+        let read = FlowNodeHotRow {
+            op: .mem_load, flags: FlowNodeFlags.STATEFUL_PACKET, region: root, result_ty: ty,
+            data: g.encode_packet([ptr].as_slice(), io.as_slice(), [ty].as_slice(), io.as_slice(), [0u32, 4u32].as_slice()),
+        }
+        let first = g.append_node(read, cold, RuntimeEnvId.empty);
+        let leader = FlowValId.out_at(first.raw_u32()).unwrap();
+        var arm = FlowRegionRow {
+            kind: .gamma, purity_bound: .p3, owner_node: null, parent: root,
+            args: ExtraSlice.EMPTY, results: ExtraSlice.EMPTY, state_in: state, state_out: state,
+            nodes: ExtraSlice.EMPTY,
+        }
+        let yes = g.append_region(arm);
+        let no = g.append_region(arm);
+        let gamma = g.append_node(FlowNodeHotRow {
+            op: .gamma_branch, flags: FlowNodeFlags.STATEFUL_PACKET, region: root, result_ty: ty,
+            data: g.encode_packet([pred].as_slice(), io.as_slice(), [ty].as_slice(), io.as_slice(),
+                [yes.raw_u32(), no.raw_u32()].as_slice()),
+        }, cold, RuntimeEnvId.empty);
+        arm.owner_node = gamma;
+
+        var yes_nodes = Vec<u32>.new();
+        let st = g.append_node(FlowNodeHotRow {
+            op: .mem_store, flags: FlowNodeFlags.STATEFUL_PACKET, region: yes, result_ty: ty,
+            data: g.encode_packet([ptr, leader].as_slice(), io.as_slice(), Slice<TypeId>.empty(), io.as_slice(),
+                [0u32, 4u32].as_slice()),
+        }, cold, RuntimeEnvId.empty);
+        yes_nodes.push(st.raw_u32());
+        if mode == 0usize {
+            let panic_call = g.append_node(FlowNodeHotRow {
+                op: .apply_direct, flags: FlowNodeFlags.STATEFUL_PACKET, region: yes, result_ty: ty_nr,
+                data: g.encode_packet(Slice<FlowValId>.empty(), io.as_slice(), Slice<TypeId>.empty(), io.as_slice(), [0u32, 0u32].as_slice()),
+            }, cold, RuntimeEnvId.empty);
+            yes_nodes.push(panic_call.raw_u32());
+        } else if mode == 1usize {
+            let ret = g.append_node(FlowNodeHotRow {
+                op: .early_exit, flags: FlowNodeFlags.STATEFUL_PACKET, region: yes, result_ty: ty,
+                data: g.encode_packet([leader].as_slice(), io.as_slice(), Slice<TypeId>.empty(), io.as_slice(), [0u32].as_slice()),
+            }, cold, RuntimeEnvId.empty);
+            yes_nodes.push(ret.raw_u32());
+        }
+        arm.nodes = g.push_extra_words(yes_nodes.as_slice());
+        arm.results = g.push_extra_words([leader.raw_u32()].as_slice());
+        expect_flow_void(g.try_update_region_row(yes, arm));
+
+        arm.nodes = ExtraSlice.EMPTY;
+        arm.results = g.push_extra_words([leader.raw_u32()].as_slice());
+        expect_flow_void(g.try_update_region_row(no, arm));
+
+        let after = g.append_node(read, cold, RuntimeEnvId.empty);
+        var parent = g.region_row(root).unwrap();
+        parent.nodes = g.push_extra_words([ptr_node.raw_u32(), first.raw_u32(), gamma.raw_u32(), after.raw_u32()].as_slice());
+        parent.results = g.push_extra_words([FlowValId.out_at(after.raw_u32()).unwrap().raw_u32()].as_slice());
+        expect_flow_void(g.try_update_region_row(root, parent));
+
+        let removed = eliminate_local_redundancies(g.ref).unwrap();
+        verify_flow_graph(g.ref).unwrap();
+        std.panic.assert_eq(g.flags_of(after).unwrap().is_dead, mode != 2usize);
+        std.panic.assert_eq(removed, if mode != 2usize { 1usize } else { 0usize });
+    }
+}
+
 test immutable_field_projection_requires_contained_readable_bytes {
     var pool = SemanticPool.new();
     let scalar = test_type_i32(pool.ref);

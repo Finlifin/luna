@@ -78,6 +78,7 @@ struct ActiveMemFact {
     ty_raw: u32,
     ty_known: bool,
     chain_opt: ?StateChainId,
+    stack_slot_id: ?u32,
     state_version: u32,
     val_app: AppliedId,
     live_val: FlowValId,
@@ -965,7 +966,37 @@ where
     false
 }
 
--- 默认拒绝 Clobber：仅当写操作携带明确 mem_disjoint 链且与某缓存事实的链已证分离时才保留该事实（紧凑 live_indices 均摊 O(1)）
+fn resolve_stack_slot_id(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    eg: *SlottedEGraph<.A = A, .allocator = alloc>,
+    addr_root: EClassId,
+) -> ?u32
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let crow? = eg.class_row(addr_root) else { return null; }
+    let rnode? = eg.node_row(crow.ref_node) else { return null; }
+    return null while rnode.op.code() != FlowOpKind.stack_slot.code();
+    let fv? = FlowValId.new(rnode.imm.as(u32)) else { return null; }
+    return null while not fv.is_node_out();
+    let nid? = FlowNodeId.from_index(fv.slot_index()) else { return null; }
+    let hot? = graph.hot_row(nid) else { return null; }
+    return nid.raw_u32() while not hot.flags.is_dead and hot.op == .stack_slot;
+    null
+}
+
+pure fn intervals_disjoint_i32(d1: i32, w1: u32, d2: i32, w2: u32) -> bool {
+    let a0 = d1.as(i64);
+    let a1 = a0 + w1.as(i64);
+    let b0 = d2.as(i64);
+    let b1 = b0 + w2.as(i64);
+    a1 <= b0 or b1 <= a0
+}
+
+-- 默认拒绝 Clobber：仅当写操作携带明确 mem_disjoint 链且与某缓存事实的链已证分离，
+-- 或同基址且字节区间精确不重叠，或指向两个不同局部 `stack_slot` 时才保留该事实（紧凑 live_indices 均摊 O(1)）
 fn clobber_mem_facts_for_packet(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     db: *EgglogRelDb<.A = A, .allocator = alloc>,
@@ -973,20 +1004,29 @@ fn clobber_mem_facts_for_packet(
     pkt: FlowPacket,
     is_volatile: bool,
     clobber_all_conservative: bool,
+    .eg: ?*SlottedEGraph<.A = A, .allocator = alloc> = null,
+    .store_addr: ?EClassId = null,
+    .store_disp: i32 = 0i32,
+    .store_width: u32 = 0u32,
+    .store_slot: ?u32 = null,
 )
 where
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
     outcomes
-        modify(graph, db, table)
+        modify(graph, db, table, eg)
             and read(db.separated_view(), db.sep_buckets_view(), db.sep_next_view())
             and kill(table.all_views())
             and heap_effect(),
 {
     let n_sin = pkt.state_in.len_usize();
     let n_sout = pkt.state_out.len_usize();
-    let force_all = clobber_all_conservative or is_volatile or (n_sin == 0usize and n_sout == 0usize);
+    let has_exact_store = eg.is_some() and store_addr.is_some() and store_width > 0u32;
+    let force_all =
+        clobber_all_conservative
+            or is_volatile
+            or (n_sin == 0usize and n_sout == 0usize and not has_exact_store);
     if force_all {
         table.clobber_all();
         return;
@@ -999,23 +1039,29 @@ where
         let fi = fi_u32.as(usize);
         var f = table.facts[fi].*;
         continue while not f.alive;
-        var keep = true;
-        if f.chain_opt is f_chain? do {
-            var separated_from_all = true;
-            for si in 0usize..n_sin {
-                if graph.packet_state_in(pkt, si) is sc? do {
-                    if not chains_proven_separated(graph, db, f_chain, sc) {
-                        separated_from_all = false;
-                        break;
+        var keep = false;
+        if has_exact_store {
+            let eg_ref = eg.unwrap();
+            let sa = eg_ref.find(store_addr.unwrap());
+            let fa = eg_ref.find(f.addr_class);
+            if
+                fa.raw_u32() == sa.raw_u32()
+                    and intervals_disjoint_i32(f.disp, f.width, store_disp, store_width)
+            {
+                keep = true;
+            } else if f.stack_slot_id is fs? do {
+                if store_slot is ss? do {
+                    if fs != ss {
+                        keep = true;
                     }
-                } else {
-                    separated_from_all = false;
-                    break;
                 }
             }
-            if separated_from_all {
-                for so in 0usize..n_sout {
-                    if graph.packet_state_out(pkt, so) is sc? do {
+        }
+        if not keep and (n_sin > 0usize or n_sout > 0usize) {
+            if f.chain_opt is f_chain? do {
+                var separated_from_all = true;
+                for si in 0usize..n_sin {
+                    if graph.packet_state_in(pkt, si) is sc? do {
                         if not chains_proven_separated(graph, db, f_chain, sc) {
                             separated_from_all = false;
                             break;
@@ -1025,11 +1071,21 @@ where
                         break;
                     }
                 }
+                if separated_from_all {
+                    for so in 0usize..n_sout {
+                        if graph.packet_state_out(pkt, so) is sc? do {
+                            if not chains_proven_separated(graph, db, f_chain, sc) {
+                                separated_from_all = false;
+                                break;
+                            }
+                        } else {
+                            separated_from_all = false;
+                            break;
+                        }
+                    }
+                }
+                keep = separated_from_all;
             }
-            keep = separated_from_all;
-        } else {
-            -- 默认拒绝：无显式 mem_disjoint 状态链保护的缓存事实无分离证明，遇任何写操作一律作废
-            keep = false;
         }
         if keep {
             table.live_indices.set(write_pos, fi_u32);
@@ -1531,6 +1587,7 @@ where
                                 )!;
                         val_to_app.try_insert(out_val.raw_u32(), load_app)!;
                         region_seed_live.try_push((raw_nid, load_app.class_id))!;
+                        let load_slot = resolve_stack_slot_id(graph, eg.ref, addr_root);
                         mem_table
                             .try_push_fact(
                                 ActiveMemFact {
@@ -1540,6 +1597,7 @@ where
                                     ty_raw: load_ty_raw,
                                     ty_known: true,
                                     chain_opt: chain_opt,
+                                    stack_slot_id: load_slot,
                                     state_version: mem_version,
                                     val_app: load_app,
                                     live_val: out_val,
@@ -1558,40 +1616,26 @@ where
                 continue;
             }
 
-            -- 1B. mem_store：先按 HO-DOSL 分离关系 clobber 冲突事实，再登记精确 Store-to-Load 转发事实
+            -- 1B. mem_store：先按 HO-DOSL 分离关系与精确地址不重叠关系 clobber 冲突事实，再登记精确 Store-to-Load 转发事实
             if hot.op.code() == FlowOpKind.mem_store.code() and hot.flags.is_packet {
                 mem_version = mem_version.saturating_add(1u32);
                 if graph.decode_packet(nid) is pkt? do {
                     let is_vol = hot.flags.is_volatile or packet_has_volatile_chain(graph, pkt);
-                    clobber_mem_facts_for_packet(graph, db.ref, mem_table.ref, pkt, is_vol, false);
                     let (chain_ok, chain_opt) = single_mem_chain_or_null(graph, hot, pkt);
-                    if not is_vol and chain_ok and pkt.val_in.len_usize() == 2usize {
-                        let disp = if pkt.aux.len_usize() >= 1usize {
-                            graph.packet_aux(pkt, 0usize).unwrap().as(u32)'bitvec.as(i32)
-                        } else {
-                            0i32
-                        }
-                        let width = if pkt.aux.len_usize() >= 2usize {
-                            graph.packet_aux(pkt, 1usize).unwrap()
-                        } else {
-                            8u32
-                        }
-
-                        -- 仅对标量宽度 {1, 2, 4, 8} 登记 Store-to-Load Forwarding（严禁 ZST width==0 或多字 width>8！）
-                        continue while not is_scalar_mem_width(width);
-                        let raw_val = graph.packet_val_in(pkt, 1usize).unwrap();
-                        let res_val =
-                            FlowValId
-                                .new(val_remap.resolve_transitive(raw_val.raw_u32()))
-                                .unwrap_or(raw_val);
-
-                        -- 子字宽（1/2/4B）仅在待存值已证高位零扩展时才允许转发，绝不绕过 movzx/mov_rm32！
-                        continue while not is_proven_zext_for_width(
-                            graph,
-                            val_to_const.ref,
-                            res_val,
-                            width,
-                        );
+                    let disp = if pkt.aux.len_usize() >= 1usize {
+                        graph.packet_aux(pkt, 0usize).unwrap().as(u32)'bitvec.as(i32)
+                    } else {
+                        0i32
+                    }
+                    let width = if pkt.aux.len_usize() >= 2usize {
+                        graph.packet_aux(pkt, 1usize).unwrap()
+                    } else {
+                        8u32
+                    }
+                    var store_addr_opt: ?EClassId = null;
+                    var store_eff_disp = disp;
+                    var store_slot_opt: ?u32 = null;
+                    if not is_vol and pkt.val_in.len_usize() == 2usize and is_scalar_mem_width(width) {
                         let (_, ptr_app) =
                             try_get_or_add_app_val(
                                 graph,
@@ -1601,43 +1645,77 @@ where
                                 graph.packet_val_in(pkt, 0usize).unwrap(),
                                 hot.result_ty,
                             )!;
-                        var ty_known = false;
-                        var ty_raw = 0u32;
-                        if res_val.is_node_out() {
-                            if FlowNodeId.from_index(res_val.slot_index()) is vn? do {
-                                if graph.result_ty_of(vn) is vt? do {
-                                    ty_known = true;
-                                    ty_raw = vt.term().raw_u32();
-                                }
-                            }
-                        }
-                        let (_, val_app) =
-                            try_get_or_add_app_val(
-                                graph,
-                                eg.ref,
-                                val_to_app.ref,
-                                val_remap.ref,
-                                res_val,
-                                hot.result_ty,
-                            )!;
                         let (addr_root, eff_disp) =
                             resolve_canonical_mem_addr(eg.ref, ptr_app.class_id, disp);
-                        mem_table
-                            .try_push_fact(
-                                ActiveMemFact {
-                                    addr_class: addr_root,
-                                    disp: eff_disp,
-                                    width: width,
-                                    ty_raw: ty_raw,
-                                    ty_known: ty_known,
-                                    chain_opt: chain_opt,
-                                    state_version: mem_version,
-                                    val_app: val_app,
-                                    live_val: res_val,
-                                    alive: true,
-                                    prev_in_bucket: 0u32,
-                                },
-                            )!;
+                        store_addr_opt = addr_root;
+                        store_eff_disp = eff_disp;
+                        store_slot_opt = resolve_stack_slot_id(graph, eg.ref, addr_root);
+                    }
+                    clobber_mem_facts_for_packet(
+                        graph,
+                        db.ref,
+                        mem_table.ref,
+                        pkt,
+                        is_vol,
+                        false,
+                        .eg = eg.ref,
+                        .store_addr = store_addr_opt,
+                        .store_disp = store_eff_disp,
+                        .store_width = if store_addr_opt.is_some() { width } else { 0u32 },
+                        .store_slot = store_slot_opt,
+                    );
+                    if not is_vol and chain_ok {
+                        if store_addr_opt is addr_root? do {
+                            let raw_val = graph.packet_val_in(pkt, 1usize).unwrap();
+                            let res_val =
+                                FlowValId
+                                    .new(val_remap.resolve_transitive(raw_val.raw_u32()))
+                                    .unwrap_or(raw_val);
+
+                            -- 子字宽（1/2/4B）仅在待存值已证高位零扩展时才允许转发，绝不绕过 movzx/mov_rm32！
+                            continue while not is_proven_zext_for_width(
+                                graph,
+                                val_to_const.ref,
+                                res_val,
+                                width,
+                            );
+                            var ty_known = false;
+                            var ty_raw = 0u32;
+                            if res_val.is_node_out() {
+                                if FlowNodeId.from_index(res_val.slot_index()) is vn? do {
+                                    if graph.result_ty_of(vn) is vt? do {
+                                        ty_known = true;
+                                        ty_raw = vt.term().raw_u32();
+                                    }
+                                }
+                            }
+                            let (_, val_app) =
+                                try_get_or_add_app_val(
+                                    graph,
+                                    eg.ref,
+                                    val_to_app.ref,
+                                    val_remap.ref,
+                                    res_val,
+                                    hot.result_ty,
+                                )!;
+                            mem_table
+                                .try_push_fact(
+                                    ActiveMemFact {
+                                        addr_class: addr_root,
+                                        disp: store_eff_disp,
+                                        width: width,
+                                        ty_raw: ty_raw,
+                                        ty_known: ty_known,
+                                        chain_opt: chain_opt,
+                                        stack_slot_id: store_slot_opt,
+                                        state_version: mem_version,
+                                        val_app: val_app,
+                                        live_val: res_val,
+                                        alive: true,
+                                        prev_in_bucket: 0u32,
+                                    },
+                                )!;
+                        }
                     }
                 } else {
                     mem_table.clobber_all();

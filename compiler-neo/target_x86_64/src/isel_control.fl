@@ -50,6 +50,7 @@ use luna_mach_ir.{
     SplNodeId,
     VReg,
 }
+use luna_pool.TermId;
 use regs.CondCode;
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
@@ -64,6 +65,154 @@ use switch_phf.{
 
 pure fn is_flow_tail_call_flagged(hot: FlowNodeHotRow) -> bool =
     builtin.math.bit_and(hot.flags._reserved.as(u8), 1u8) != 0u8;
+
+-- Classify structured FlowIR regions that provably terminate in a trap,
+-- `noreturn` abort/panic, or explicit cold path so ISel lowers them with
+-- `is_cold = true`, `exec_weight = 1`, out-of-line branch ordering, and
+-- `.text.cold` splitting.
+fn region_is_provably_cold(
+    graph: *FlowGraph<.A = FA, .allocator = fa>,
+    rid: FlowRegionId,
+    depth: usize,
+) -> bool
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
+{
+    return false while depth >= 8usize;
+    let row? = graph.region_row(rid) else { return false; }
+    var live_nodes = 0usize;
+    var all_flagged_cold = true;
+    for k in 0usize..row.nodes.len_usize() {
+        let raw? = graph.extra_word(row.nodes.start_usize() + k) else { continue; }
+        let nid? = FlowNodeId.new(raw) else { continue; }
+        let hot? = graph.hot_row(nid) else { continue; }
+        continue while hot.flags.is_dead;
+        live_nodes += 1usize;
+        if not hot.flags.is_cold and hot.op != .osdc_drop_call {
+            all_flagged_cold = false;
+        }
+        return true while hot.op == .runtime_trap;
+        if
+            (hot.op matches .apply_direct or .apply_indirect or .apply_dyn)
+                and hot.result_ty.term() == TermId.ty_noreturn
+        {
+            return true;
+        }
+        if (hot.op matches .gamma_branch or .gamma_switch) and hot.flags.is_packet {
+            let pkt? = graph.decode_packet(nid) else { continue; }
+            let n_arms = if hot.op == .gamma_branch {
+                2usize
+            } else {
+                let c? = graph.packet_aux(pkt, 0usize) else { continue; }
+                c.as(usize) + 1usize
+            }
+            var all_cold = true;
+            var saw_arm = false;
+            for ai in 0usize..n_arms {
+                let idx = if hot.op == .gamma_switch { 1usize + 2usize * ai } else { ai }
+                let raw_arm? = graph.packet_aux(pkt, idx) else {
+                    all_cold = false;
+                    break;
+                }
+                continue while hot.op == .gamma_switch and ai == 0usize and raw_arm == 0u32;
+                let sub? = FlowRegionId.new(raw_arm) else {
+                    all_cold = false;
+                    break;
+                }
+                saw_arm = true;
+                if not region_is_provably_cold(graph, sub, depth + 1usize) {
+                    all_cold = false;
+                    break;
+                }
+            }
+            return true while saw_arm and all_cold;
+        }
+    }
+    live_nodes > 0usize and all_flagged_cold
+}
+
+-- Detect an arm that constructs and immediately returns an error (`err_wrap` + `early_exit`),
+-- used asymmetrically to mark error-return paths cold when the sibling arm is normal control flow.
+fn region_is_error_return(
+    graph: *FlowGraph<.A = FA, .allocator = fa>,
+    rid: FlowRegionId,
+    depth: usize,
+) -> bool
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
+{
+    return false while depth >= 6usize;
+    let row? = graph.region_row(rid) else { return false; }
+    var saw_err_wrap = false;
+    var saw_exit = false;
+    for k in 0usize..row.nodes.len_usize() {
+        let raw? = graph.extra_word(row.nodes.start_usize() + k) else { continue; }
+        let nid? = FlowNodeId.new(raw) else { continue; }
+        let hot? = graph.hot_row(nid) else { continue; }
+        continue while hot.flags.is_dead;
+        if hot.op == .err_wrap {
+            saw_err_wrap = true;
+        } else if hot.op == .early_exit {
+            saw_exit = true;
+        } else if hot.op == .gamma_branch and hot.flags.is_packet {
+            if graph.decode_packet(nid) is pkt? do {
+                if graph.packet_aux(pkt, 0usize).and_then(|w| FlowRegionId.new(w)) is r0? do {
+                    if graph.packet_aux(pkt, 1usize).and_then(|w| FlowRegionId.new(w)) is r1? do {
+                        if
+                            region_is_error_return(graph, r0, depth + 1usize)
+                                and region_is_error_return(graph, r1, depth + 1usize)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    saw_err_wrap and saw_exit
+}
+
+-- Detect an arm that unconditionally exits the enclosing function via `early_exit`.
+-- Inside a loop (`loop_depth > 0`), such an arm runs at most once per invocation.
+fn region_always_early_exits(
+    graph: *FlowGraph<.A = FA, .allocator = fa>,
+    rid: FlowRegionId,
+    depth: usize,
+) -> bool
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
+{
+    return false while depth >= 6usize;
+    let row? = graph.region_row(rid) else { return false; }
+    for k in 0usize..row.nodes.len_usize() {
+        let raw? = graph.extra_word(row.nodes.start_usize() + k) else { continue; }
+        let nid? = FlowNodeId.new(raw) else { continue; }
+        let hot? = graph.hot_row(nid) else { continue; }
+        continue while hot.flags.is_dead;
+        return true while hot.op == .early_exit;
+        if hot.op == .gamma_branch and hot.flags.is_packet {
+            if graph.decode_packet(nid) is pkt? do {
+                if graph.packet_aux(pkt, 0usize).and_then(|w| FlowRegionId.new(w)) is r0? do {
+                    if graph.packet_aux(pkt, 1usize).and_then(|w| FlowRegionId.new(w)) is r1? do {
+                        if
+                            region_always_early_exits(graph, r0, depth + 1usize)
+                                and region_always_early_exits(graph, r1, depth + 1usize)
+                        {
+                            return true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+    false
+}
 
 impl:control IselState<A, alloc>
 where
@@ -2317,64 +2466,157 @@ where
             var else_path = Propagation { error_bytes: error_bytes }
             var then_pair: ?Tuple<VReg, VReg> = null;
             var else_pair: ?Tuple<VReg, VReg> = null;
-            let (t_entry, t_exit, t_spl) =
-                self
-                    .try_lower_region_to_mach(
-                        graph,
-                        then_rid,
-                        loop_depth,
-                        is_cold,
-                        .pair_out = if pair_out.is_some() { then_pair.ref } else { null },
-                        .loop_latch = loop_latch,
-                        .propagate = if propagate.is_some() { then_path.ref } else { null },
-                        .in_tail_pos = in_tail_pos,
-                    )!;
-            let (e_entry, e_exit, e_spl) =
-                self
-                    .try_lower_region_to_mach(
-                        graph,
-                        else_rid,
-                        loop_depth,
-                        is_cold,
-                        .pair_out = if pair_out.is_some() { else_pair.ref } else { null },
-                        .loop_latch = loop_latch,
-                        .propagate = if propagate.is_some() { else_path.ref } else { null },
-                        .in_tail_pos = in_tail_pos,
-                    )!;
+
+            let then_trap_cold = region_is_provably_cold(graph, then_rid, 0usize);
+            let else_trap_cold = region_is_provably_cold(graph, else_rid, 0usize);
+            let then_err_ret = not then_trap_cold and region_is_error_return(graph, then_rid, 0usize);
+            let else_err_ret = not else_trap_cold and region_is_error_return(graph, else_rid, 0usize);
+            let then_cold = is_cold or then_trap_cold or (then_err_ret and not else_err_ret);
+            let else_cold = is_cold or else_trap_cold or (else_err_ret and not then_err_ret);
+            let then_exits = loop_depth > 0u16 and not then_cold and region_always_early_exits(graph, then_rid, 0usize);
+            let else_exits = loop_depth > 0u16 and not else_cold and region_always_early_exits(graph, else_rid, 0usize);
+            let then_w_override: ?u32 = if then_exits and not else_exits { 1u32 } else { null }
+            let else_w_override: ?u32 = if else_exits and not then_exits { 1u32 } else { null }
+            let prefer_else_first =
+                (then_cold and not else_cold) or (then_exits and not else_exits and not else_cold);
+
+            var t_entry = bb.cur_bb.*;
+            var t_exit = bb.cur_bb.*;
+            var t_spl = bb.spl_id.*;
+            var e_entry = bb.cur_bb.*;
+            var e_exit = bb.cur_bb.*;
+            var e_spl = bb.spl_id.*;
+            if prefer_else_first {
+                let (ee, ex, es) =
+                    self
+                        .try_lower_region_to_mach(
+                            graph,
+                            else_rid,
+                            loop_depth,
+                            else_cold,
+                            .pair_out = if pair_out.is_some() { else_pair.ref } else { null },
+                            .loop_latch = loop_latch,
+                            .propagate = if propagate.is_some() { else_path.ref } else { null },
+                            .in_tail_pos = in_tail_pos,
+                            .exec_weight_override = else_w_override,
+                        )!;
+                e_entry = ee;
+                e_exit = ex;
+                e_spl = es;
+                let (te, tx, ts) =
+                    self
+                        .try_lower_region_to_mach(
+                            graph,
+                            then_rid,
+                            loop_depth,
+                            then_cold,
+                            .pair_out = if pair_out.is_some() { then_pair.ref } else { null },
+                            .loop_latch = loop_latch,
+                            .propagate = if propagate.is_some() { then_path.ref } else { null },
+                            .in_tail_pos = in_tail_pos,
+                            .exec_weight_override = then_w_override,
+                        )!;
+                t_entry = te;
+                t_exit = tx;
+                t_spl = ts;
+            } else {
+                let (te, tx, ts) =
+                    self
+                        .try_lower_region_to_mach(
+                            graph,
+                            then_rid,
+                            loop_depth,
+                            then_cold,
+                            .pair_out = if pair_out.is_some() { then_pair.ref } else { null },
+                            .loop_latch = loop_latch,
+                            .propagate = if propagate.is_some() { then_path.ref } else { null },
+                            .in_tail_pos = in_tail_pos,
+                            .exec_weight_override = then_w_override,
+                        )!;
+                t_entry = te;
+                t_exit = tx;
+                t_spl = ts;
+                let (ee, ex, es) =
+                    self
+                        .try_lower_region_to_mach(
+                            graph,
+                            else_rid,
+                            loop_depth,
+                            else_cold,
+                            .pair_out = if pair_out.is_some() { else_pair.ref } else { null },
+                            .loop_latch = loop_latch,
+                            .propagate = if propagate.is_some() { else_path.ref } else { null },
+                            .in_tail_pos = in_tail_pos,
+                            .exec_weight_override = else_w_override,
+                        )!;
+                e_entry = ee;
+                e_exit = ex;
+                e_spl = es;
+            }
             let join_bb = self
                 .func
                 .try_add_block(.exec_weight = exec_w, .loop_depth = loop_depth, .is_cold = is_cold)! {
                 _ => return error X86CodegenErr.MachIrFailure,
             }
 
-            -- Terminate header `bb.cur_bb.*` via fused `cmp + jcc_cc` (or `test + jcc_z`), then `jmp t_entry`.
+            -- Terminate header `bb.cur_bb.*` via fused `cmp + jcc_cc` (or `test + jcc_z`),
+            -- placing the hot arm as the immediate fallthrough when the sibling is cold/exiting.
             var br_flags = MachInstFlags.empty();
             br_flags.is_terminator = true;
-            self.try_emit_cond_branch(bb.insts, cond_v, e_entry, false)!;
-            let jmp_id = self
-                .func
-                .try_push_inst(
-                    X86MachOp.jmp.code(),
-                    [MachOperand.branch_target(t_entry)].as_slice(),
-                    .flags = br_flags,
-                )! {
-                _ => return error X86CodegenErr.MachIrFailure,
-            }
-            bb.insts.try_push(jmp_id)!;
-            bb.succs.try_push(e_entry)!;
-            bb.succs.try_push(t_entry)!;
-
-            -- Forward `pkt.val_in[1..]` as bb.edge_args for any `bb.params` on `e_entry` / `t_entry`.
-            let e_nparams = self.func.block_param_slice(e_entry).len();
-            for ai in 0usize..e_nparams {
-                if graph.packet_val_in(pkt, 1usize + ai) is av? do {
-                    bb.edge_args.try_push(self.try_get_val_vreg(av, RegClass.gpr64)!)!;
+            if prefer_else_first {
+                self.try_emit_cond_branch(bb.insts, cond_v, t_entry, true)!;
+                let jmp_id = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.jmp.code(),
+                        [MachOperand.branch_target(e_entry)].as_slice(),
+                        .flags = br_flags,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
                 }
-            }
-            let t_nparams = self.func.block_param_slice(t_entry).len();
-            for ai in 0usize..t_nparams {
-                if graph.packet_val_in(pkt, 1usize + ai) is av? do {
-                    bb.edge_args.try_push(self.try_get_val_vreg(av, RegClass.gpr64)!)!;
+                bb.insts.try_push(jmp_id)!;
+                bb.succs.try_push(t_entry)!;
+                bb.succs.try_push(e_entry)!;
+
+                let t_nparams = self.func.block_param_slice(t_entry).len();
+                for ai in 0usize..t_nparams {
+                    if graph.packet_val_in(pkt, 1usize + ai) is av? do {
+                        bb.edge_args.try_push(self.try_get_val_vreg(av, RegClass.gpr64)!)!;
+                    }
+                }
+                let e_nparams = self.func.block_param_slice(e_entry).len();
+                for ai in 0usize..e_nparams {
+                    if graph.packet_val_in(pkt, 1usize + ai) is av? do {
+                        bb.edge_args.try_push(self.try_get_val_vreg(av, RegClass.gpr64)!)!;
+                    }
+                }
+            } else {
+                self.try_emit_cond_branch(bb.insts, cond_v, e_entry, false)!;
+                let jmp_id = self
+                    .func
+                    .try_push_inst(
+                        X86MachOp.jmp.code(),
+                        [MachOperand.branch_target(t_entry)].as_slice(),
+                        .flags = br_flags,
+                    )! {
+                    _ => return error X86CodegenErr.MachIrFailure,
+                }
+                bb.insts.try_push(jmp_id)!;
+                bb.succs.try_push(e_entry)!;
+                bb.succs.try_push(t_entry)!;
+
+                -- Forward `pkt.val_in[1..]` as bb.edge_args for any `bb.params` on `e_entry` / `t_entry`.
+                let e_nparams = self.func.block_param_slice(e_entry).len();
+                for ai in 0usize..e_nparams {
+                    if graph.packet_val_in(pkt, 1usize + ai) is av? do {
+                        bb.edge_args.try_push(self.try_get_val_vreg(av, RegClass.gpr64)!)!;
+                    }
+                }
+                let t_nparams = self.func.block_param_slice(t_entry).len();
+                for ai in 0usize..t_nparams {
+                    if graph.packet_val_in(pkt, 1usize + ai) is av? do {
+                        bb.edge_args.try_push(self.try_get_val_vreg(av, RegClass.gpr64)!)!;
+                    }
                 }
             }
             self
@@ -2995,13 +3237,14 @@ where
 
                 -- Non-const default arm (zero holes guaranteed by planner): 1 range branch, 0 indirect jumps.
                 let drid = FlowRegionId.new(def_raw).unwrap();
+                let d_cold = is_cold or region_is_provably_cold(graph, drid, 0usize) or region_is_error_return(graph, drid, 0usize);
                 let (d_entry, d_exit, _) =
                     self
                         .try_lower_region_to_mach(
                             graph,
                             drid,
                             loop_depth,
-                            is_cold,
+                            d_cold,
                             .in_tail_pos = in_tail_pos,
                         )!;
                 let lut_bb = self
@@ -3277,13 +3520,14 @@ where
 
                 -- Non-const default arm: 1 tag-verify branch + direct LUT load, 0 indirect jumps.
                 let drid = FlowRegionId.new(def_raw).unwrap();
+                let d_cold = is_cold or region_is_provably_cold(graph, drid, 0usize) or region_is_error_return(graph, drid, 0usize);
                 let (d_entry, d_exit, _) =
                     self
                         .try_lower_region_to_mach(
                             graph,
                             drid,
                             loop_depth,
-                            is_cold,
+                            d_cold,
                             .in_tail_pos = in_tail_pos,
                         )!;
                 let lut_bb = self
@@ -3450,13 +3694,14 @@ where
         var min_res: usize = if num_cases > 0usize or def_raw != 0u32 { usize.MAX } else { 0usize }
         for ci in 0usize..num_cases {
             let arm_rid = arm_rids.get(ci).unwrap();
+            let arm_cold = is_cold or region_is_provably_cold(graph, arm_rid, 0usize);
             let (a_entry, a_exit, _) =
                 self
                     .try_lower_region_to_mach(
                         graph,
                         arm_rid,
                         loop_depth,
-                        is_cold,
+                        arm_cold,
                         .in_tail_pos = in_tail_pos,
                     )!;
             arm_entries.try_push(a_entry)!;
@@ -3474,13 +3719,14 @@ where
         var def_rid_opt: ?FlowRegionId = null;
         if def_raw != 0u32 {
             let drid? = FlowRegionId.new(def_raw) else { return error X86CodegenErr.MalformedFlowGraph; }
+            let def_cold = is_cold or region_is_provably_cold(graph, drid, 0usize);
             let (d_entry, d_exit, _) =
                 self
                     .try_lower_region_to_mach(
                         graph,
                         drid,
                         loop_depth,
-                        is_cold,
+                        def_cold,
                         .in_tail_pos = in_tail_pos,
                     )!;
             def_entry = d_entry;

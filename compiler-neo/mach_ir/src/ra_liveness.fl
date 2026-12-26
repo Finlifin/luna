@@ -1378,7 +1378,7 @@ where
             let call = split_calls and flags.is_call and not flags.is_terminator;
             let cost = if call {
                 let block = func.blocks.get(bi).unwrap();
-                if block.is_cold {
+                if block.is_cold or flags.is_cold {
                     1u64
                 } else {
                     loop_depth_weight(block.loop_depth) * block.exec_weight.max(1u32).as(u64)

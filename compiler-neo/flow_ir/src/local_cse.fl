@@ -9,6 +9,7 @@ use graph.{FlowGraph, FlowNodeHotRow}
 use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
 use if_convert.DEFAULT_IF_CONVERT_MAX_ARM_NODES;
 use luna_base.deliver_domain_alloc;
+use luna_pool.TermId;
 use mem2reg_promote.try_remap_packet_inputs;
 use mem2reg_scan.resolve_val;
 use ops.{FlowNodeFlags, FlowOpKind, FlowPacket, purity_rank}
@@ -98,6 +99,75 @@ enum ReadScope {
 
 derive Clone, Copy, Eq for ReadScope;
 
+-- Returns true when every execution path through `rid` terminates via
+-- `runtime_trap`, `early_exit`, or a `noreturn` call, so the arm can never
+-- reach its parent join or any enclosing loop backedge.
+fn arm_never_reaches_join(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    rid: FlowRegionId,
+    depth: usize,
+) -> bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    return false while depth >= 8usize;
+    let row? = graph.region_row(rid) else { return false; }
+    for i in 0usize..row.nodes.len_usize() {
+        let raw? = graph.extra_word(row.nodes.start_usize() + i) else { continue; }
+        let nid? = FlowNodeId.new(raw) else { continue; }
+        let hot? = graph.hot_row(nid) else { continue; }
+        continue while hot.flags.is_dead;
+        if hot.op matches .runtime_trap or .early_exit {
+            return not hot.flags.is_volatile and not hot.flags.has_dialect_ext;
+        }
+        if
+            (hot.op matches .apply_direct or .apply_indirect or .apply_dyn)
+                and hot.result_ty.term() == TermId.ty_noreturn
+                and not hot.flags.is_volatile
+                and not hot.flags.has_dialect_ext
+        {
+            return true;
+        }
+        if
+            (hot.op matches .gamma_branch or .gamma_switch)
+                and hot.flags.is_packet
+                and not hot.flags.is_volatile
+                and not hot.flags.has_dialect_ext
+        {
+            let pkt? = graph.decode_packet(nid) else { continue; }
+            let n_arms = if hot.op == .gamma_branch {
+                2usize
+            } else {
+                let c? = graph.packet_aux(pkt, 0usize) else { continue; }
+                c.as(usize) + 1usize
+            }
+            var all_exit = true;
+            var saw_arm = false;
+            for arm in 0usize..n_arms {
+                let idx = if hot.op == .gamma_switch { 1usize + 2usize * arm } else { arm }
+                let raw_arm? = graph.packet_aux(pkt, idx) else {
+                    all_exit = false;
+                    break;
+                }
+                continue while hot.op == .gamma_switch and arm == 0usize and raw_arm == 0u32;
+                let sub? = FlowRegionId.new(raw_arm) else {
+                    all_exit = false;
+                    break;
+                }
+                saw_arm = true;
+                if not arm_never_reaches_join(graph, sub, depth + 1usize) {
+                    all_exit = false;
+                    break;
+                }
+            }
+            return true while saw_arm and all_exit;
+        }
+    }
+    false
+}
+
 -- A dominating read is already executed on every path. A conditional
 -- can reuse it in either arm until that arm first clobbers memory, and
 -- after the join only when both arms preserve it. Never speculate a load
@@ -164,6 +234,7 @@ where
             clean = false;
             continue;
         }
+        let exits_arm = control.op != .theta_loop and arm_never_reaches_join(graph, rid, 0usize);
         var distance = 0usize;
         for i in 0usize..row.nodes.len_usize() {
             let raw = graph.extra_word(row.nodes.start_usize() + i).ok_or(FlowErr.MalformedPacket)!;
@@ -172,8 +243,7 @@ where
             continue while hot.flags.is_dead;
             distance += 1usize;
             if
-                ((hot.op matches .gamma_branch or .theta_loop)
-                    or (mode != .prefix and hot.op == .gamma_switch))
+                (hot.op matches .gamma_branch or .gamma_switch or .theta_loop)
                     and hot.flags.is_packet
                     and not hot.flags.is_volatile
                     and not hot.flags.has_dialect_ext
@@ -192,13 +262,20 @@ where
                     )!;
                 removed += count;
                 continue while preserved;
-                clean = false;
+                if not exits_arm {
+                    clean = false;
+                }
                 break;
             }
 
-            -- A failing bounds arm does not reach the join. It cannot
-            -- disturb reads on the continuing path.
-            break while hot.op == .runtime_trap
+            -- A failing bounds arm, noreturn panic, or early return does not
+            -- reach the join or enclosing loop backedge. It cannot disturb
+            -- reads on the continuing path.
+            break while (hot.op matches .runtime_trap or .early_exit)
+                and not hot.flags.is_volatile
+                and not hot.flags.has_dialect_ext;
+            break while (hot.op matches .apply_direct or .apply_indirect or .apply_dyn)
+                and hot.result_ty.term() == TermId.ty_noreturn
                 and not hot.flags.is_volatile
                 and not hot.flags.has_dialect_ext;
             continue while mode != .prefix
@@ -229,7 +306,9 @@ where
                             or .const_int))
                     or (hot.op != .mem_load and hot.flags.has_state_edge)
             {
-                clean = false;
+                if not exits_arm {
+                    clean = false;
+                }
                 break;
             }
             continue while mode == .check_loop;
@@ -267,7 +346,7 @@ where
             let prior? = table[key.as(usize) % table.len()].* else { continue; }
             continue while prior.position < start
                 or prior.position >= pos
-                or pos - prior.position > 32usize
+                or pos - prior.position > 64usize
                 or graph.hot_row(prior.node).unwrap().region != source
                 or not same_expression(graph, prior.node, id, hot, values.as_slice(), .cross_region = true);
             let leader = FlowValId.out_at(prior.node.raw_u32()).ok_or(FlowErr.InvalidNodeId)!;
@@ -485,7 +564,7 @@ where
             let load = hot.op == .mem_load or projection;
             var snapshot = false;
             if
-                (hot.op matches .gamma_branch or .theta_loop)
+                (hot.op matches .gamma_branch or .gamma_switch or .theta_loop)
                     and hot.flags.is_packet
                     and not hot.flags.is_volatile
                     and not hot.flags.has_dialect_ext

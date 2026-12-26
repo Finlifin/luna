@@ -118,8 +118,9 @@ where
 const COLD_SPLIT_MIN_BYTES: usize = 24usize;
 
 -- Identify blocks that are provably cold: explicitly cold (`meta.is_cold`),
--- ending in a trap (`ud2`), or non-entry/non-loop-header blocks whose every
--- outgoing path terminates in a trap.
+-- ending in a trap (`ud2`), calling an explicitly cold helper (`flags.is_cold`)
+-- with no hot continuation, or non-entry/non-loop-header blocks whose every
+-- outgoing path leads exclusively into cold or trapping blocks.
 fn try_classify_cold_blocks(
     func: *MachFunc<.A = FA, .allocator = fa>,
 ) -> !AllocErr Vec<bool, .A = A, .allocator = alloc>
@@ -136,6 +137,7 @@ where
     var cold = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(n)!;
     for bi in 0usize..n {
         var is_trap = false;
+        var has_cold_call_only = false;
         let meta = func.blocks.get(bi).unwrap();
         if bi > 0usize {
             let id = MachBlockId.from_index(bi).unwrap();
@@ -146,10 +148,20 @@ where
                         is_trap = true;
                     }
                 }
+                if not meta.is_loop_header and meta.align_bytes <= 1u8 and func.block_succ_slice(id).is_empty() {
+                    for ii in 0usize..insts.len() {
+                        if func.inst_row(insts[ii].*) is irow? do {
+                            if irow.flags.is_call and irow.flags.is_cold {
+                                has_cold_call_only = true;
+                                break;
+                            }
+                        }
+                    }
+                }
             }
         }
         trap.try_push(is_trap)!;
-        cold.try_push(bi > 0usize and (meta.is_cold or is_trap))!;
+        cold.try_push(bi > 0usize and (meta.is_cold or is_trap or has_cold_call_only))!;
     }
     let cap = n.min(32usize);
     for _ in 0usize..cap {
@@ -157,22 +169,31 @@ where
         var bi = n;
         while bi > 1usize {
             bi -= 1usize;
-            continue while trap.get(bi).unwrap();
+            let already_trap = trap.get(bi).unwrap();
+            let already_cold = cold.get(bi).unwrap();
+            continue while already_trap and already_cold;
             let meta = func.blocks.get(bi).unwrap();
             continue while meta.is_loop_header or meta.align_bytes > 1u8;
             let id = MachBlockId.from_index(bi).unwrap();
             let succs = func.block_succ_slice(id);
             continue while succs.is_empty();
             var all_trap = true;
+            var all_cold = true;
             for si in 0usize..succs.len() {
                 let s = succs[si].*.index();
                 if s >= n or not trap.get(s).unwrap() {
                     all_trap = false;
-                    break;
                 }
+                if s >= n or not cold.get(s).unwrap() {
+                    all_cold = false;
+                }
+                break while not all_trap and not all_cold;
             }
-            if all_trap {
+            if all_trap and not already_trap {
                 trap.set(bi, true);
+                cold.set(bi, true);
+                changed = true;
+            } else if all_cold and not already_cold {
                 cold.set(bi, true);
                 changed = true;
             }
@@ -291,7 +312,7 @@ where
     let n = func.block_count();
     return false while n < 2usize or func.blocks.get(0usize).unwrap().is_cold;
     var cold_bytes = 0usize;
-    var cross_edges = 0usize;
+    var hot_to_cold_edges = 0usize;
     for bi in 0usize..n {
         let entry = placement[bi].*;
         continue while entry.destination != bi;
@@ -307,12 +328,14 @@ where
             continue while s >= n;
             let dest = placement[s].*.destination;
             let dst_split = placement[dest].*.detached and truly_cold[dest].*;
-            if is_split != dst_split {
-                cross_edges += 1usize;
+            -- Only hot -> cold edges widen branches inside hot `.text` (+4B rel8->rel32);
+            -- cold -> hot jumps reside inside `.text.cold` and add 0B to hot I-cache footprint.
+            if not is_split and dst_split {
+                hot_to_cold_edges += 1usize;
             }
         }
     }
-    cold_bytes >= COLD_SPLIT_MIN_BYTES and cold_bytes > cross_edges * 8usize
+    cold_bytes >= COLD_SPLIT_MIN_BYTES and cold_bytes > hot_to_cold_edges * 4usize
 }
 
 -- The next emitted block can differ from both the next MachIR block
@@ -818,7 +841,7 @@ fn place_branch_successors(
         let row = placement[bi].*;
         continue while row.destination != bi or row.following == n;
         let source = func.blocks.get(bi).unwrap();
-        continue while source.loop_depth != 0u16 or source.is_loop_header;
+        continue while source.is_loop_header;
         let block = MachBlockId.from_index(bi).unwrap();
         let insts = func.block_inst_slice(block);
         let pair? = terminal_pair(func, insts) else { continue; }
@@ -838,7 +861,7 @@ fn place_branch_successors(
             let target = func.blocks.get(dst).unwrap();
             continue while target.align_bytes > 1u8
                 or target.is_loop_header
-                or target.loop_depth != 0u16
+                or target.loop_depth != source.loop_depth
                 or target.is_cold != source.is_cold;
             continue while not free_boundary(func, placement, moved.previous)
                 or not free_boundary(func, placement, dst);
@@ -1320,7 +1343,18 @@ impl ReloadState {
         let dst? = edit.dst.as_reg() else { return edit.src; }
         return edit.src while dst.bank_bits() != 0u8;
         let hw = dst.hw_index();
-        if edit.reg_class != .gpr64 or edit.src.as_reg().is_some() {
+        if edit.reg_class != .gpr64 {
+            self.forget(hw);
+            return edit.src;
+        }
+        if edit.src.as_reg() is sp? do {
+            if sp.bank_bits() == 0u8 and sp.hw_index() < 16u8 {
+                let sbit = 1u32.wrapping_shl(sp.hw_index().as(u32));
+                if builtin.math.bit_and(self.known.*, sbit) != 0u32 {
+                    self.remember(hw, self.values[sp.hw_index().as(usize)].*);
+                    return edit.src;
+                }
+            }
             self.forget(hw);
             return edit.src;
         }
@@ -1355,16 +1389,60 @@ impl ReloadState {
     {
         return while self.known.* == 0u32;
         let row = func.inst_row(id).unwrap();
-        if
-            row.flags.is_call
-                or row.flags.is_terminator
-                or row.flags.has_mem_write
-                or row.flags.has_side_effect
-        {
+        if row.flags.is_call or row.flags.is_terminator or row.flags.has_side_effect {
             self.known.* = 0u32;
             return;
         }
         let op = X86MachOp.from_code(row.opcode).unwrap();
+        if row.flags.has_mem_write {
+            -- Compiler spill slots (`SpillSlotKind.spill`) are never address-taken,
+            -- and rematerializable constants are not in memory. Pure GPR memory
+            -- stores to a non-frame base register or a disjoint `.mem_slot` preserve
+            -- cached spill reloads without aliasing risk.
+            let store_w = op match {
+                .mov_mr64 or .mov_mr64_sib or .mov_mi64 or .mov_mi64_sib => 8u32,
+                .mov_mr32 or .mov_mr32_sib or .mov_mi32 or .mov_mi32_sib => 4u32,
+                .mov_mr16 or .mov_mr16_sib or .mov_mi16 or .mov_mi16_sib => 2u32,
+                .mov_mr8 or .mov_mr8_sib or .mov_mi8 or .mov_mi8_sib => 1u32,
+                _ => 0u32,
+            }
+            if store_w == 0u32 {
+                self.known.* = 0u32;
+                return;
+            }
+            let ops = func.inst_operands(id);
+            if ops.is_empty() {
+                self.known.* = 0u32;
+                return;
+            }
+            if ops[0usize].role.* == .mem_slot {
+                self.invalidate_overlapping_slot(func, ops[0usize].payload.*, store_w);
+                return;
+            }
+            if operand_phys_reg(func, ops[0usize].*) is base? do {
+                if base.bank_bits() == 0u8 and base.hw_index() != 4u8 and base.hw_index() != 5u8 {
+                    var mask = self.known.*;
+                    while mask != 0u32 {
+                        let reg = mask.trailing_zeros().as(u8);
+                        mask = builtin.math.bit_and(mask, mask - 1u32);
+                        let cur = self.values[reg.as(usize)].*;
+                        if cur.as_stack_slot() is slot_i? do {
+                            let is_private_spill = if func.spill_slots.get(slot_i.as(usize)) is info? do {
+                                info.kind == .spill
+                            } else {
+                                false
+                            }
+                            if not is_private_spill {
+                                self.forget(reg);
+                            }
+                        }
+                    }
+                    return;
+                }
+            }
+            self.known.* = 0u32;
+            return;
+        }
         op match {
             .nop
             or .mov_rr64
@@ -1402,6 +1480,22 @@ impl ReloadState {
             or .and_rr32
             or .or_rr32
             or .xor_rr32
+            or .shl_ri8
+            or .shr_ri8
+            or .sar_ri8
+            or .shl_cl64
+            or .shr_cl64
+            or .sar_cl64
+            or .neg_r64
+            or .not_r64
+            or .setcc_r8
+            or .cmovcc_rr64
+            or .popcnt_rr64
+            or .lzcnt_rr64
+            or .tzcnt_rr64
+            or .blsr_rr64
+            or .andn_rrr64
+            or .bswap_r64
             or .cmp_rr8
             or .cmp_rr16
             or .cmp_ri8
@@ -1418,6 +1512,19 @@ impl ReloadState {
             },
         }
         let ops = func.inst_operands(id);
+        if op == .mov_rr64 and ops.len() == 2usize and ops[0usize].*.is_def() and ops[1usize].*.is_use() {
+            if operand_phys_reg(func, ops[0usize].*) is dreg? do {
+                if operand_phys_reg(func, ops[1usize].*) is sreg? do {
+                    if dreg.bank_bits() == 0u8 and sreg.bank_bits() == 0u8 and sreg.hw_index() < 16u8 {
+                        let sbit = 1u32.wrapping_shl(sreg.hw_index().as(u32));
+                        if builtin.math.bit_and(self.known.*, sbit) != 0u32 {
+                            self.remember(dreg.hw_index(), self.values[sreg.hw_index().as(usize)].*);
+                            return;
+                        }
+                    }
+                }
+            }
+        }
         for oi in 0usize..ops.len() {
             let operand = ops[oi].*;
             continue while not operand.is_def() and operand.role != .clobber_preg;

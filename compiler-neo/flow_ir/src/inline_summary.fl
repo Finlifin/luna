@@ -212,6 +212,82 @@ pub struct SpliceReport {
 
 derive Clone, Copy, Eq, Debug for SpliceReport;
 
+fn is_local_stack_slot_ptr(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    v: FlowValId,
+    depth: usize,
+) -> bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    return false while depth >= 8usize or not v.is_node_out();
+    let nid? = FlowNodeId.from_index(v.slot_index()) else { return false; }
+    let hot? = graph.hot_row(nid) else { return false; }
+    return false while hot.flags.is_dead;
+    return true while hot.op == .stack_slot;
+    if hot.op == .ptr_field and hot.flags.is_packet {
+        if graph.decode_packet(nid) is pkt? do {
+            if graph.packet_val_in(pkt, 0usize) is base? do {
+                return is_local_stack_slot_ptr(graph, base, depth + 1usize);
+            }
+        }
+    }
+    false
+}
+
+fn is_cold_trap_region(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    rid: FlowRegionId,
+    depth: usize,
+) -> bool
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    return false while depth >= 8usize;
+    let row? = graph.region_row(rid) else { return false; }
+    return false while row.parent.is_none();
+    for k in 0usize..row.nodes.len_usize() {
+        let raw? = graph.extra_word(row.nodes.start_usize() + k) else { continue; }
+        let nid? = FlowNodeId.new(raw) else { continue; }
+        let hot? = graph.hot_row(nid) else { continue; }
+        continue while hot.flags.is_dead;
+        return true while hot.op == .runtime_trap;
+        if
+            (hot.op matches .apply_direct or .apply_indirect or .apply_dyn)
+                and hot.result_ty.term() == luna_pool.TermId.ty_noreturn
+        {
+            return true;
+        }
+        if hot.op == .gamma_branch and hot.flags.is_packet {
+            if graph.decode_packet(nid) is pkt? do {
+                let r0? = graph.packet_aux(pkt, 0usize).and_then(|w| FlowRegionId.new(w)) else { continue; }
+                let r1? = graph.packet_aux(pkt, 1usize).and_then(|w| FlowRegionId.new(w)) else { continue; }
+                if
+                    is_cold_trap_region(graph, r0, depth + 1usize)
+                        and is_cold_trap_region(graph, r1, depth + 1usize)
+                {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+pure fn is_zero_hot_cost_op(hot: FlowNodeHotRow) -> bool {
+    return true while hot.flags.is_cold;
+    hot.op match {
+        .const_unit or .opt_none or .region_out or .stack_slot or .ptr_field or .runtime_trap => true,
+        .apply_direct or .apply_indirect or .apply_dyn =>
+            hot.result_ty.term().raw_u32() == luna_pool.TermId.ty_noreturn.raw_u32(),
+        _ => false,
+    }
+}
+
 pub fn try_build_inline_summary(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     hint: InlineHint,
@@ -226,7 +302,14 @@ where
     quote alloc: lift *A,
     outcomes modify(graph) and alloc_effect(alloc),
 {
+    var cold_regions = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(graph.region_count())!;
+    for ri in 0usize..graph.region_count() {
+        let rid = FlowRegionId.from_index(ri).unwrap();
+        cold_regions.try_push(is_cold_trap_region(graph, rid, 0usize))!;
+    }
+
     var live_count: u32 = 0u32;
+    var hot_cost: u32 = 0u32;
     var has_cap = false;
     var has_drop = false;
     var has_loop = false;
@@ -244,6 +327,10 @@ where
         let hot = graph.hot_row(nid).unwrap();
         continue while hot.flags.is_dead;
         live_count += 1u32;
+        let in_cold_reg = hot.region.index() < cold_regions.len() and cold_regions[hot.region.index()].*;
+        if not in_cold_reg and not is_zero_hot_cost_op(hot) {
+            hot_cost += 1u32;
+        }
         if purity_rank(hot.flags.purity()) < purity_rank(min_p) {
             min_p = hot.flags.purity();
         }
@@ -260,8 +347,20 @@ where
         if hot.op.code() == FlowOpKind.theta_loop.code() {
             has_loop = true;
         }
-        if hot.op.code() == FlowOpKind.mem_store.code() or hot.op.code() == FlowOpKind.atomic_op.code() {
+        if hot.op.code() == FlowOpKind.atomic_op.code() {
             has_mem_write = true;
+        } else if hot.op.code() == FlowOpKind.mem_store.code() {
+            var local_slot_store = false;
+            if not hot.flags.is_volatile and hot.flags.is_packet {
+                if graph.decode_packet(nid) is pkt? do {
+                    if graph.packet_val_in(pkt, 0usize) is ptr_v? do {
+                        local_slot_store = is_local_stack_slot_ptr(graph, ptr_v, 0usize);
+                    }
+                }
+            }
+            if not local_slot_store {
+                has_mem_write = true;
+            }
         }
         if
             hot.op.code() == FlowOpKind.apply_direct.code()
@@ -285,6 +384,14 @@ where
         h.write_u32(hot.op.code().as(u32));
         h.write_u32(hot.flags.to_u16().as(u32));
         h.write_u64(hot.data);
+    }
+
+    let inst_cost = if live_count == 0u32 {
+        0u32
+    } else if hot_cost == 0u32 {
+        1u32
+    } else {
+        hot_cost
     }
 
     let summary_hash = h.finish_128();
@@ -360,7 +467,7 @@ where
     InlineSummary<.A = A, .allocator = alloc> {
         callee_key: graph.physical_key.*,
         summary_hash: summary_hash,
-        inst_cost: live_count,
+        inst_cost: inst_cost,
         est_frame_delta_bytes: est_frame_delta_bytes,
         purity: min_p,
         hint: hint,
@@ -456,7 +563,18 @@ where
 {
     var effective_cfg = cfg;
     if call_in_loop and not cfg.caller_is_cold and not summary.is_recursive.* {
-        effective_cfg.cost_budget = cfg.cost_budget.saturating_mul(4u32);
+        -- Keep hot loops compact in L1i: grant the full 4x boost to loop-free
+        -- leaf helpers, 2x to tiny loop-free wrappers, and 1x to loop-bearing
+        -- or heavy multi-call callees (single-site private effects already pass
+        -- a dedicated large cost_budget).
+        let loop_mult = if not summary.has_loop.* and summary.call_count.* == 0u32 {
+            4u32
+        } else if not summary.has_loop.* and summary.call_count.* <= 2u32 {
+            2u32
+        } else {
+            1u32
+        }
+        effective_cfg.cost_budget = cfg.cost_budget.saturating_mul(loop_mult);
         if summary.is_tiny_hot_accessor() and effective_cfg.cost_budget < TINY_LEAF_INLINE_MAX_COST {
             effective_cfg.cost_budget = TINY_LEAF_INLINE_MAX_COST;
         }
@@ -889,4 +1007,107 @@ test tiny_hot_accessor_classification_and_gates {
     std.panic.assert(not guarded_sum.has_mem_write);
     std.panic.assert(guarded_sum.ref.is_tiny_hot_accessor());
     std.panic.assert(is_hot_inline_profitable(guarded_sum.ref, zero_cfg, true));
+    -- `trap_nid` is a zero-hot-cost `noreturn` call, so hot `inst_cost` stays 1 (only `add_nid`).
+    std.panic.assert_eq(guarded_sum.inst_cost, 1u32);
+
+    -- 5. Local `stack_slot` + `ptr_field` + `mem_store` into the local slot does not set `has_mem_write`
+    --    and metadata/folded nodes do not inflate `inst_cost`.
+    let slot_nid =
+        leaf
+            .append_node(
+                FlowNodeHotRow {
+                    op: .stack_slot,
+                    flags: FlowNodeFlags.PURE_INLINE,
+                    region: lr,
+                    result_ty: ty_u64,
+                    data: 16u64,
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                luna_pool.RuntimeEnvId.empty,
+            );
+    let slot_fv = FlowValId.out_at(slot_nid.raw_u32()).unwrap();
+    let fld_nid =
+        leaf
+            .append_node(
+                FlowNodeHotRow {
+                    op: .ptr_field,
+                    flags: FlowNodeFlags.PURE_PACKET,
+                    region: lr,
+                    result_ty: ty_u64,
+                    data: leaf
+                        .encode_packet(
+                            [slot_fv].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [ty_u64].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            [8u32].as_slice(),
+                        ),
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                luna_pool.RuntimeEnvId.empty,
+            );
+    let fld_fv = FlowValId.out_at(fld_nid.raw_u32()).unwrap();
+    let st_nid =
+        leaf
+            .append_node(
+                FlowNodeHotRow {
+                    op: .mem_store,
+                    flags: FlowNodeFlags.STATEFUL_PACKET,
+                    region: lr,
+                    result_ty: ty_u64,
+                    data: leaf
+                        .encode_packet(
+                            [fld_fv, a0].as_slice(),
+                            Slice<StateChainId>.empty(),
+                            Slice<TypeId>.empty(),
+                            Slice<StateChainId>.empty(),
+                            [0u32, 8u32].as_slice(),
+                        ),
+                },
+                FlowNodeColdRow {
+                    span: ItemRelSpan.SYNTHETIC,
+                    origin_inst: null,
+                    dialect_op: null,
+                    proof_tag: 0u32,
+                },
+                luna_pool.RuntimeEnvId.empty,
+            );
+    var lrow3 = leaf.region_row(lr).unwrap();
+    lrow3.nodes =
+        leaf.push_extra_words([add_nid.raw_u32(), trap_nid.raw_u32(), slot_nid.raw_u32(), fld_nid.raw_u32(), st_nid.raw_u32()].as_slice());
+    let _ = leaf.try_update_region_row(lr, lrow3);
+    let local_store_sum = build_inline_summary(leaf.ref, .normal, IsaFeatureMask.BASELINE, 16u32, false, 48u32);
+    std.panic.assert(not local_store_sum.has_mem_write);
+    std.panic.assert_eq(local_store_sum.inst_cost, 2u32);
+
+    -- 6. Loop inline multiplier tiers: 4x for leaf, 2x for small wrapper, 1x for loop-bearing callee.
+    var tiered = local_store_sum;
+    tiered.inst_cost = 120u32;
+    let mid_cfg = InlineGateConfig {
+        caller_features: IsaFeatureMask.BASELINE,
+        caller_budget: FrameBudget { current_est_bytes: 0u32, certified_max_bytes: null },
+        caller_is_cold: false,
+        current_depth: 0u32,
+        cost_budget: 40u32,
+    }
+    -- Leaf (call_count=0, has_loop=false): 40 * 4 = 160 >= 120 -> admitted.
+    std.panic.assert(is_hot_inline_profitable(tiered.ref, mid_cfg, true));
+    -- Small wrapper (call_count=1, has_loop=false): 40 * 2 = 80 < 120 -> rejected; cost 70 -> admitted.
+    tiered.call_count = 1u32;
+    std.panic.assert(not is_hot_inline_profitable(tiered.ref, mid_cfg, true));
+    tiered.inst_cost = 70u32;
+    std.panic.assert(is_hot_inline_profitable(tiered.ref, mid_cfg, true));
+    -- Loop-bearing callee: 40 * 1 = 40 < 70 -> rejected (prevents L1i loop bloat).
+    tiered.has_loop = true;
+    std.panic.assert(not is_hot_inline_profitable(tiered.ref, mid_cfg, true));
 }

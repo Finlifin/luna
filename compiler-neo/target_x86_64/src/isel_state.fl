@@ -2314,6 +2314,7 @@ where
         .propagate: ?*Propagation = null,
         .error_frame: ?RegisterError = null,
         .in_tail_pos: bool = false,
+        .exec_weight_override: ?u32 = null,
     ) -> ![AllocErr, X86CodegenErr] Tuple<MachBlockId, MachBlockId, SplNodeId>
     where
         FA: Type,
@@ -2322,12 +2323,14 @@ where
     {
         let row? = graph.region_row(region_id) else { return error X86CodegenErr.MalformedFlowGraph; }
 
-        let exec_w = when {
-            is_cold => 1u32,
-            loop_depth >= 2u16 => 64u32,
-            loop_depth == 1u16 => 16u32,
-            else => 4u32,
-        }
+        let exec_w = exec_weight_override.unwrap_or(
+            when {
+                is_cold => 1u32,
+                loop_depth >= 2u16 => 64u32,
+                loop_depth == 1u16 => 16u32,
+                else => 4u32,
+            },
+        );
         let entry_bb = self
             .func
             .try_add_block(

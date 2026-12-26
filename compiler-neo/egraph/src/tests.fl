@@ -5623,3 +5623,114 @@ test aegraph_node_budget_stops_gracefully_and_commits_best_graph {
     std.panic.assert(stats.nodes_ingested > 0u32);
     std.panic.assert(stats.nodes_ingested < total_nodes.as(u32));
 }
+
+test statewalk_disjoint_field_and_stack_slot_stores_preserve_load_cse {
+    let pool = SemanticPool.new();
+    let i64_ty = TypeId.from_term(pool.ref, TermId.ty_i64).unwrap();
+    let unit_ty = TypeId.from_term(pool.ref, TermId.ty_unit).unwrap();
+    let ptr_ty = TypeId.from_term(pool.ref, TermId.ty_ptr_u8).unwrap();
+    let cold = synth_cold();
+    var g = make_test_flow_graph();
+
+    let ch = StateChainId.root_io;
+    let p_struct = g.alloc_region_arg_val().unwrap();
+    let r =
+        g
+            .append_region(
+                FlowRegionRow {
+                    kind: .fn_region,
+                    purity_bound: .p1,
+                    owner_node: null,
+                    parent: null,
+                    args: g.push_extra_words([p_struct.raw_u32()].as_slice()),
+                    results: ExtraSlice.EMPTY,
+                    state_in: g.push_extra_words([ch.raw_u32()].as_slice()),
+                    state_out: g.push_extra_words([ch.raw_u32()].as_slice()),
+                    nodes: ExtraSlice.EMPTY,
+                },
+            );
+    g.root_region = r;
+
+    let c99 = g.append_node(FlowNodeHotRow {
+        op: .const_int, flags: FlowNodeFlags.PURE_INLINE, region: r, result_ty: i64_ty, data: 99u64,
+    }, cold, RuntimeEnvId.empty);
+    let c99_v = FlowValId.out_at(c99.raw_u32()).unwrap();
+
+    -- 1. Same base pointer `p_struct`, same shared `root_io` chain:
+    --    load `[p_struct + 0, 8]` -> store `[p_struct + 8, 8]` (disjoint!) -> load `[p_struct + 0, 8]` (MUST CSE!)
+    --    then store `[p_struct + 4, 8]` (overlaps `[0..8)`!) -> load `[p_struct + 0, 8]` (MUST NOT CSE!).
+    let ld_f0 = g.append_node(FlowNodeHotRow {
+        op: .mem_load, flags: FlowNodeFlags.STATEFUL_PACKET, region: r, result_ty: i64_ty,
+        data: g.encode_packet([p_struct].as_slice(), [ch].as_slice(), [i64_ty].as_slice(), [ch].as_slice(), [0u32, 8u32].as_slice()),
+    }, cold, RuntimeEnvId.empty);
+    let st_f8 = g.append_node(FlowNodeHotRow {
+        op: .mem_store, flags: FlowNodeFlags.STATEFUL_PACKET, region: r, result_ty: unit_ty,
+        data: g.encode_packet([p_struct, c99_v].as_slice(), [ch].as_slice(), Slice<TypeId>.empty(), [ch].as_slice(), [8u32, 8u32].as_slice()),
+    }, cold, RuntimeEnvId.empty);
+    let ld_f0_again = g.append_node(FlowNodeHotRow {
+        op: .mem_load, flags: FlowNodeFlags.STATEFUL_PACKET, region: r, result_ty: i64_ty,
+        data: g.encode_packet([p_struct].as_slice(), [ch].as_slice(), [i64_ty].as_slice(), [ch].as_slice(), [0u32, 8u32].as_slice()),
+    }, cold, RuntimeEnvId.empty);
+    let st_overlap = g.append_node(FlowNodeHotRow {
+        op: .mem_store, flags: FlowNodeFlags.STATEFUL_PACKET, region: r, result_ty: unit_ty,
+        data: g.encode_packet([p_struct, c99_v].as_slice(), [ch].as_slice(), Slice<TypeId>.empty(), [ch].as_slice(), [4u32, 8u32].as_slice()),
+    }, cold, RuntimeEnvId.empty);
+    let ld_f0_clobbered = g.append_node(FlowNodeHotRow {
+        op: .mem_load, flags: FlowNodeFlags.STATEFUL_PACKET, region: r, result_ty: i64_ty,
+        data: g.encode_packet([p_struct].as_slice(), [ch].as_slice(), [i64_ty].as_slice(), [ch].as_slice(), [0u32, 8u32].as_slice()),
+    }, cold, RuntimeEnvId.empty);
+
+    -- 2. Distinct local `stack_slot` allocations on the same shared `root_io` chain:
+    --    load `slot_a` -> store `slot_b` -> load `slot_a` (MUST CSE!).
+    let slot_a = g.append_node(FlowNodeHotRow {
+        op: .stack_slot, flags: FlowNodeFlags.PURE_INLINE, region: r, result_ty: ptr_ty, data: 8u64,
+    }, cold, RuntimeEnvId.empty);
+    let slot_b = g.append_node(FlowNodeHotRow {
+        op: .stack_slot, flags: FlowNodeFlags.PURE_INLINE, region: r, result_ty: ptr_ty, data: 8u64,
+    }, cold, RuntimeEnvId.empty);
+    let sa_v = FlowValId.out_at(slot_a.raw_u32()).unwrap();
+    let sb_v = FlowValId.out_at(slot_b.raw_u32()).unwrap();
+    let ld_sa1 = g.append_node(FlowNodeHotRow {
+        op: .mem_load, flags: FlowNodeFlags.STATEFUL_PACKET, region: r, result_ty: i64_ty,
+        data: g.encode_packet([sa_v].as_slice(), [ch].as_slice(), [i64_ty].as_slice(), [ch].as_slice(), [0u32, 8u32].as_slice()),
+    }, cold, RuntimeEnvId.empty);
+    let st_sb = g.append_node(FlowNodeHotRow {
+        op: .mem_store, flags: FlowNodeFlags.STATEFUL_PACKET, region: r, result_ty: unit_ty,
+        data: g.encode_packet([sb_v, c99_v].as_slice(), [ch].as_slice(), Slice<TypeId>.empty(), [ch].as_slice(), [0u32, 8u32].as_slice()),
+    }, cold, RuntimeEnvId.empty);
+    let ld_sa2 = g.append_node(FlowNodeHotRow {
+        op: .mem_load, flags: FlowNodeFlags.STATEFUL_PACKET, region: r, result_ty: i64_ty,
+        data: g.encode_packet([sa_v].as_slice(), [ch].as_slice(), [i64_ty].as_slice(), [ch].as_slice(), [0u32, 8u32].as_slice()),
+    }, cold, RuntimeEnvId.empty);
+
+    let sum1 = g.append_node(FlowNodeHotRow {
+        op: .int_binary, flags: FlowNodeFlags.PURE_PACKET, region: r, result_ty: i64_ty,
+        data: g.encode_packet(
+            [FlowValId.out_at(ld_f0_again.raw_u32()).unwrap(), FlowValId.out_at(ld_f0_clobbered.raw_u32()).unwrap()].as_slice(),
+            Slice<StateChainId>.empty(), [i64_ty].as_slice(), Slice<StateChainId>.empty(), [0u32].as_slice(),
+        ),
+    }, cold, RuntimeEnvId.empty);
+    let sum2 = g.append_node(FlowNodeHotRow {
+        op: .int_binary, flags: FlowNodeFlags.PURE_PACKET, region: r, result_ty: i64_ty,
+        data: g.encode_packet(
+            [FlowValId.out_at(sum1.raw_u32()).unwrap(), FlowValId.out_at(ld_sa2.raw_u32()).unwrap()].as_slice(),
+            Slice<StateChainId>.empty(), [i64_ty].as_slice(), Slice<StateChainId>.empty(), [0u32].as_slice(),
+        ),
+    }, cold, RuntimeEnvId.empty);
+
+    var rrow = g.region_row(r).unwrap();
+    rrow.nodes = g.push_extra_words([
+        c99.raw_u32(), ld_f0.raw_u32(), st_f8.raw_u32(), ld_f0_again.raw_u32(),
+        st_overlap.raw_u32(), ld_f0_clobbered.raw_u32(),
+        slot_a.raw_u32(), slot_b.raw_u32(), ld_sa1.raw_u32(), st_sb.raw_u32(), ld_sa2.raw_u32(),
+        sum1.raw_u32(), sum2.raw_u32(),
+    ].as_slice());
+    rrow.results = g.push_extra_words([FlowValId.out_at(sum2.raw_u32()).unwrap().raw_u32()].as_slice());
+    let _ = g.try_update_region_row(r, rrow);
+
+    let _stats = apply_statewalk_extraction_to_flow(g.ref).unwrap();
+    verify_flow_graph(g.ref).unwrap();
+    std.panic.assert(g.hot_row(ld_f0_again).unwrap().flags.is_dead);
+    std.panic.assert(not g.hot_row(ld_f0_clobbered).unwrap().flags.is_dead);
+    std.panic.assert(g.hot_row(ld_sa2).unwrap().flags.is_dead);
+}

@@ -122,3 +122,30 @@ test chordal_late_eviction_drops_a_pending_call_save {
         std.panic.assert(f.edits[i].pos_in_block.* != 1u32);
     }
 }
+
+test chordal_splits_at_cold_flagged_call_in_noncold_loop_block {
+    var f = MachFunc.new(SymId.empty);
+    let head = f.add_block(.loop_depth = 2u16).unwrap();
+    let arm = f.add_block(.loop_depth = 2u16, .is_cold = false).unwrap();
+    let join = f.add_block(.loop_depth = 2u16).unwrap();
+    let value = f.new_vreg(.gpr64).unwrap();
+    let def = f.push_inst(1u16, [MachOperand.def_reg(value, .gpr64)].as_slice()).unwrap();
+    var flags = MachInstFlags.empty();
+    flags.is_call = true;
+    flags.is_cold = true;
+    let call = f.push_inst(2u16, Slice<MachOperand>.empty(), .flags = flags).unwrap();
+    let read = f.push_inst(3u16, [MachOperand.use_reg(value, .gpr64)].as_slice()).unwrap();
+    let args = Slice<VReg>.empty();
+    let blocks = Slice<MachBlockId>.empty();
+    f.set_block_contents(head, [def].as_slice(), args, [arm, join].as_slice(), blocks, args).unwrap();
+    f.set_block_contents(arm, [call].as_slice(), args, [join].as_slice(), [head].as_slice(), args).unwrap();
+    f.set_block_contents(join, [read].as_slice(), args, blocks, [head, arm].as_slice(), args).unwrap();
+    var target = RegTargetConfig.x86_64_flurry_fast();
+    target.gpr_allocable_mask = 1u32;
+    let _ = allocate_chordal(f.ref, target).unwrap();
+    verify_allocation(f.ref, target).unwrap();
+    let loc = f.assigned_loc(value).unwrap();
+    std.panic.assert(loc.as_reg().is_some());
+    std.panic.assert_eq(f.edits.len(), 2usize);
+    std.panic.assert(f.edits[0usize].block.* == arm and f.edits[1usize].block.* == arm);
+}
