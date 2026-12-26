@@ -90,3 +90,18 @@ suite="$OUT/gc_ds_storage_logic-x86_64-stage0/suite"
 nm -S -t d --size-sort "$suite" | awk '/N9_PageFrameG0/ && /N8_try_pushG3_|N13_push_reservedG3_|N5_writeG1_/{ print $2, $4; bytes += $2 } END {print bytes}'
 objdump -d --no-show-raw-insn "$suite" | awk '/<.*N8_try_pushG3_.*N9_PageFrameG0_.*>:$/{n=12} n>0{print;n--}'
 ```
+
+## 256 KiB 数组会使当前 Stage-0 进程异常终止
+
+在 ALG-097 缩减栈池复现时，单独将原样例扩大到 262144 个字节即可复现。
+x86_64 Stage-0 a584a542b0157bb78f8f4dd9107b58fbf7622795afe25d43522c84ae81602bf2，
+下面的 `run` 在 42.95 秒后返回 245，luna-safe 报子进程退出 -11，
+峰值 RSS 1661 MiB。未确定具体崩溃阶段。该规模不进入日常回归。
+
+```sh
+sed 's/8192/262144/;s/8191/262143/' issues/gc-array-footprint/repro.fl > tmp/large.fl
+ulimit -c 0
+python3 -B development/luna_safe.py --max-jobs 1 --timeout 120 \
+    --luna-bin target/grand-challenge/stage0 -- run tmp/large.fl \
+    --sysroot library --cache-dir target/grand-challenge/inline-cache
+```
