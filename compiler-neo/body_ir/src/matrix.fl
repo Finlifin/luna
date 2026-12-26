@@ -148,18 +148,21 @@ impl Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
         null
     }
 
-    fn local_int_domain(*self, local: u32, path: ExtraSlice) -> ?IntDomain {
-        if local.as(usize) < self.body.*.locals.len() {
-            let ty = self.body.*.locals.get(local.as(usize)).unwrap().ty;
-            if IntDomain.from_term(ty.core) is dom? do {
-                return dom;
-            }
-        }
-        if path.is_empty() {
-            let subj = self.subject.*;
-            return IntDomain.from_term(subj.core);
-        }
-        null
+    -- Only a direct, immutable binding to this occurrence proves that a
+    -- read sees the tested value. Nonzero scopes are fresh observations
+    -- made by unstable views or by arbitrary then-pattern expressions.
+    fn guard_binding(*self, raw: u32, limit: usize) -> ?Tuple<u32, IntDomain> {
+        return null while self.scope.* != 0usize or raw.as(usize) >= limit;
+        let pat = PatId.new(raw)?;
+        let op = self.body.*.pat_op(pat)?;
+        return null while not (op matches .observe or .binding);
+        let data = self.body.*.pat_data(pat)?;
+        let inner = PatId.new(data'bitvec[32..64].as(u32))?;
+        return null while inner.index() >= pat.index() or self.body.*.pat_op(inner) != RawPatOp.wild;
+        let local = data'bitvec[0..32].as(u32);
+        let meta = self.body.*.locals.get(local.as(usize))?;
+        return null while meta.is_mutable or meta.is_param or meta.is_env_param;
+        (local, IntDomain.from_term(meta.ty.core)?)
     }
 
     fn local_bit_width(*self, local: u32, path: ExtraSlice) -> ?u32 {
@@ -237,17 +240,9 @@ impl Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
                 return error BodyErr.InvalidExpression while hi.as(usize) >= self.body.*.expr_count();
                 probe.kind = .guard;
                 probe.value = hi.as(u64);
-                if lo.as(usize) < idx {
-                    if PatId.new(lo) is inner_pat? do {
-                        let inner_op = self.body.*.pat_op(inner_pat).unwrap();
-                        if inner_op matches .observe or .binding {
-                            let obs_local = self.body.*.pat_data(inner_pat).unwrap()'bitvec[0..32].as(u32);
-                            if self.local_int_domain(obs_local, path) is dom? do {
-                                probe.int_domain = dom;
-                                probe.int_guard_local = obs_local;
-                            }
-                        }
-                    }
+                if self.guard_binding(lo, idx) is (local, domain)? do {
+                    probe.int_domain = domain;
+                    probe.int_guard_local = local;
                 }
 
                 let guard = self.cons(probe)!;

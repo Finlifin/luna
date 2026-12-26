@@ -974,63 +974,47 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    return null while depth > 32usize;
+    let meta? = body.locals.get(obs_local.as(usize)) else { return null; }
+    return null while meta.is_mutable or meta.is_param or meta.is_env_param;
+    var fuel = 1024usize;
+    guard_set(body, domain, obs_local, expr, int_terms, depth, fuel.ref)
+}
+
+fn guard_set(
+    body: *BodyIr<.A = A, .allocator = alloc>,
+    domain: IntDomain,
+    obs_local: u32,
+    expr: ExprId,
+    int_terms: Slice<IntTermValue>,
+    depth: usize,
+    fuel: *usize,
+) -> !AllocErr ?IntervalSet<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    -- A DAG can reuse both arms of a logical operation. Bound total work
+    -- as well as recursion, falling back to the original guard on exhaustion.
+    return null while depth > 32usize or fuel.* == 0usize;
+    fuel.* -= 1usize;
+    let result? = body.ty_of(expr) else { return null; }
+    return null while result.core != TermId.ty_bool;
     let op? = body.op_of(expr) else { return null; }
     let data? = body.raw_data_of(expr) else { return null; }
-    let lo = data'bitvec[0..32].as(u32);
-    let hi = data'bitvec[32..64].as(u32);
+    let lhs? = ExprId.new(data'bitvec[0..32].as(u32)) else { return null; }
+    let rhs? = ExprId.new(data'bitvec[32..64].as(u32)) else { return null; }
+    return null while lhs.index() >= expr.index() or rhs.index() >= expr.index();
     op match {
-        .and_op => {
-            let lhs? = ExprId.new(lo) else { return null; }
-            let rhs? = ExprId.new(hi) else { return null; }
-            let a? = try_extract_int_guard_set(
-                body,
-                domain,
-                obs_local,
-                lhs,
-                int_terms,
-                depth + 1usize,
-            )! else {
+        .and_op or .or_op => {
+            let a? = guard_set(body, domain, obs_local, lhs, int_terms, depth + 1usize, fuel)! else {
                 return null;
             }
-            let b? = try_extract_int_guard_set(
-                body,
-                domain,
-                obs_local,
-                rhs,
-                int_terms,
-                depth + 1usize,
-            )! else {
+            let b? = guard_set(body, domain, obs_local, rhs, int_terms, depth + 1usize, fuel)! else {
                 return null;
             }
-            let inter = a.try_intersect_set(b.ref)!;
-            return inter;
-        },
-        .or_op => {
-            let lhs? = ExprId.new(lo) else { return null; }
-            let rhs? = ExprId.new(hi) else { return null; }
-            let a? = try_extract_int_guard_set(
-                body,
-                domain,
-                obs_local,
-                lhs,
-                int_terms,
-                depth + 1usize,
-            )! else {
-                return null;
-            }
-            let b? = try_extract_int_guard_set(
-                body,
-                domain,
-                obs_local,
-                rhs,
-                int_terms,
-                depth + 1usize,
-            )! else {
-                return null;
-            }
-            let uni = a.try_union_set(b.ref)!;
-            return uni;
+            return a.try_union_set(b.ref)! while op == RawOp.or_op;
+            return a.try_intersect_set(b.ref)!;
         },
         .int_le
         or .int_lt
@@ -1042,8 +1026,8 @@ where
         or .scalar_ge
         or .scalar_gt
         or .scalar_eq => {
-            let lhs? = ExprId.new(lo) else { return null; }
-            let rhs? = ExprId.new(hi) else { return null; }
+            let ty = body.locals.get(obs_local.as(usize)).unwrap().ty;
+            return null while body.ty_of(lhs) != ty or body.ty_of(rhs) != ty;
             let iv: ?IntInterval = if is_local_read(body, lhs, obs_local) {
                 let c? = extract_const_int_key(body, domain, rhs, int_terms) else { return null; }
                 interval_from_cmp(domain, op, true, c)

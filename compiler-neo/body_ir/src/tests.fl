@@ -1338,6 +1338,104 @@ test access_packets_keep_the_operand_distinct_from_the_alignment_code {
     }
 }
 
+fn guarded_u8(b: *BodyIrBuilder, mutable: bool, with_call: bool, choice: bool) -> PatId {
+    let ty = TypeRef.pure_core(TermId.ty_u8);
+    let boolean = TypeRef.pure_core(TermId.ty_bool);
+    let local =
+        b
+            .push_local(
+                LocalMeta {
+                    name: SymId.empty,
+                    ty: ty,
+                    is_mutable: mutable,
+                    is_env_param: false,
+                    is_comptime: false,
+                    is_param: false,
+                },
+            )
+            .unwrap();
+    let wild = b.push_pattern(RawPatOp.wild, 0u64);
+    let inner = if choice {
+        let alternatives = [wild, wild];
+        b.or_pattern(alternatives.as_slice()).unwrap()
+    } else {
+        wild
+    }
+    let binding = b.bind_pattern(local, inner, .observe = not mutable).unwrap();
+    let read = b.local_read(local).unwrap();
+    let max = b.push_expr(RawOp.lit_u64, 255u64, ty);
+    let full = b.push_expr(RawOp.int_le, pack2(read.raw_u32(), max.raw_u32()), boolean);
+    let check = if with_call {
+        let slot = b.push_witness(implementation()).unwrap();
+        let call = b.call_witness(slot, [read].as_slice(), boolean).unwrap();
+        b.push_expr(RawOp.and_op, pack2(full.raw_u32(), call.raw_u32()), boolean)
+    } else {
+        full
+    }
+    b.push_pattern(RawPatOp.guard, pack2(binding.raw_u32(), check.raw_u32()))
+}
+
+fn check_guard(b: *BodyIrBuilder, pat: PatId, domains: Slice<VariantDomain>, runtime: bool) {
+    let val = b.push_expr(RawOp.lit_i64, 1u64, num());
+    let wild = b.push_pattern(RawPatOp.wild, 0u64);
+    let rows = [MatchArm { pattern: pat, body: val }, MatchArm { pattern: wild, body: val }];
+    let ty = TypeRef.pure_core(TermId.ty_u8);
+    let plan_id = b.compile_match(ty, rows.as_slice(), .domains = domains).unwrap();
+    let plan = b.body.plan_of(plan_id).unwrap();
+    std.panic.assert(plan.is_exhaustive and b.body.validate_plan(plan));
+    var has_guard = false;
+    for i in plan.nodes.start_usize()..plan.nodes.end_usize() {
+        has_guard = has_guard or b.body.decisions.get(i).unwrap().kind == DecisionKind.guard;
+    }
+    std.panic.assert_eq(has_guard, runtime);
+    std.panic.assert_eq(b.body.arms.get(plan.arms.end_usize() - 1usize).unwrap().reachable, runtime);
+}
+
+test integer_guards_require_direct_immutable_bindings_and_pure_operands {
+    var b = BodyIrBuilder.new(owner());
+    let empty = Slice<VariantDomain>.empty();
+    for
+        (
+            mutable,
+            call,
+            choice,
+        ) in [(false, false, false), (true, false, false), (false, true, false), (false, false, true)]
+    {
+        let guarded = guarded_u8(b.ref, mutable, call, choice);
+        check_guard(b.ref, guarded, empty, mutable or call or choice);
+    }
+}
+
+test then_call_is_retained_before_a_contradictory_guard {
+    let ty = TypeRef.pure_core(TermId.ty_u8);
+    var b = BodyIrBuilder.new(owner());
+    let zero = b.push_expr(RawOp.lit_u64, 0u64, ty);
+    let impossible = make_int_range_pat(b.ref, ty, null, zero, false);
+    let slot = b.push_witness(implementation()).unwrap();
+    let call = b.call_witness(slot, Slice<ExprId>.empty(), ty).unwrap();
+    let wild = b.push_pattern(RawPatOp.wild, 0u64);
+    let step = b.then_pattern(wild, call, impossible).unwrap();
+    let rows = [MatchArm { pattern: step, body: zero }, MatchArm { pattern: wild, body: zero }];
+    let id = b.compile_match(ty, rows.as_slice()).unwrap();
+    let plan = b.body.plan_of(id).unwrap();
+    let root = b.body.decisions.get(plan.root_decision.as(usize)).unwrap();
+    std.panic.assert_eq(root.kind, DecisionKind.bind_and_jump);
+    std.panic.assert_eq(root.pattern, step);
+    std.panic.assert_eq(root.value, call.raw_u32().as(u64));
+    std.panic.assert(b.body.arms.get(plan.arms.end_usize() - 1usize).unwrap().reachable);
+}
+
+test integer_guards_respect_view_stability {
+    var b = BodyIrBuilder.new(owner());
+    let guarded = guarded_u8(b.ref, false, false, false);
+    let pat = b.variant_pattern(owner(), 0u32, [guarded].as_slice()).unwrap();
+    let slot = b.push_witness(implementation()).unwrap();
+    for stable in [true, false] {
+        let view = [VariantDomain { decl: owner(), tag_count: 1u32, witness: slot, stable: stable }];
+        check_guard(b.ref, pat, view.as_slice(), not stable);
+    }
+}
+
 fn make_int_range_pat(
     b: *BodyIrBuilder,
     ty: TypeRef,
