@@ -1,0 +1,11 @@
+use gc_alg_graph_flow.{Arc, MaxFlow}
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let edges: Array<Arc, 1> = [Arc { tail: 0, head: 1, capacity: 5 }];
+    let first = MaxFlow.solve(2usize, 0usize, 1usize, edges.as_slice()).unwrap();
+    let second = MaxFlow.solve(2usize, 0usize, 1usize, edges.as_slice()).unwrap();
+    let edge = first.edge<first.ref>(0usize).unwrap();
+    let _ = second.flow(edge);
+    0i32
+}

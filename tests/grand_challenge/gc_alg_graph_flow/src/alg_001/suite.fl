@@ -1,0 +1,213 @@
+use alg_001.{Arc, FlowErr, MaxFlow}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use meta;
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+const NETWORK: meta.List<Arc> =
+    [
+        Arc { tail: 0, head: 1, capacity: 16 },
+        Arc { tail: 0, head: 2, capacity: 13 },
+        Arc { tail: 1, head: 2, capacity: 10 },
+        Arc { tail: 2, head: 1, capacity: 4 },
+        Arc { tail: 1, head: 3, capacity: 12 },
+        Arc { tail: 3, head: 2, capacity: 9 },
+        Arc { tail: 2, head: 4, capacity: 14 },
+        Arc { tail: 4, head: 3, capacity: 7 },
+        Arc { tail: 3, head: 5, capacity: 20 },
+        Arc { tail: 4, head: 5, capacity: 4 },
+    ];
+
+-- Intersect all optimal cuts. This is precisely the smallest source
+-- side, independent of the distribution of flow along parallel paths.
+pure comptime fn reference() -> u64 {
+    var best = 0u64;
+    var mask = 0u64;
+    for bits in 1u64..32u64 {
+        continue while bits % 2u64 == 0u64;
+        var capacity = 0u64;
+        for e in NETWORK {
+            if bits'bitvec[e.tail] == 1 and bits'bitvec[e.head] == 0 {
+                capacity += e.capacity;
+            }
+        }
+        if bits == 1u64 or capacity < best {
+            best = capacity;
+            mask = bits;
+        } else if capacity == best {
+            mask = meta.math.bit_and<u64>(mask, bits);
+        }
+    }
+    best * 64u64 + mask
+}
+
+pub const EXPECTED: u64 = reference();
+
+struct Fixture {}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(exercise<A, allocator>())
+    }
+}
+
+fn exercise() -> !AllocErr u64 where A :- Allocator, quote allocator: lift *A {
+    let arcs = Array<Arc, 10>.from_comptime_list(NETWORK);
+    let result = MaxFlow<.A = A, .allocator = allocator>.try_solve(6usize, 0usize, 5usize, arcs.as_slice());
+    let original = Array<Arc, 10>.from_comptime_list(NETWORK);
+    for i in 0usize..10usize {
+        assert(arcs[i].* == original[i].*);
+    }
+    let solved = result! {
+        FlowErr.BadTerminal => unreachable(),
+        FlowErr.BadEndpoint => unreachable(),
+        FlowErr.IndexSpace => unreachable(),
+    }
+    assert(solved.verify_invariants());
+    for i in 0usize..arcs.len() {
+        let edge = solved.edge<solved.ref>(i).unwrap();
+        assert(solved.flow<solved.ref>(edge) <= arcs[i].capacity.*);
+    }
+    var mask: BitVec<64> = 0;
+    for i in 0usize..6usize {
+        mask[i] = BitVec<1>.from_bool(solved.source_side(i).unwrap());
+    }
+    solved.value().as(u64) * 64u64 + mask.as(u64)
+}
+
+struct Input {
+    arcs: Array<Arc, 32>,
+    n: usize,
+    source: usize,
+    sink: usize,
+    count: usize,
+}
+
+impl Draw for Input {
+    fn draw() -> #Random !TestErr Self {
+        let n = 2usize + (Random()# % 7u64).as(usize);
+        let source = Random()#.as(usize) % n;
+        let sink = (source + 1usize + Random()#.as(usize) % (n - 1usize)) % n;
+        let count = (Random()# % 33u64).as(usize);
+        let arcs = Array<Arc, 32>.from_repeat(Arc { tail: 0, head: 0, capacity: 0 });
+        for i in 0usize..count {
+            let u = Random()#.as(usize) % n;
+            let v = Random()#.as(usize) % n;
+            let cap = Random()#;
+            arcs[i].* = Arc { tail: u, head: v, capacity: if cap % 7u64 == 0u64 { cap } else { cap % 19u64 } }
+        }
+        Self { arcs: arcs, n: n, source: source, sink: sink, count: count }
+    }
+}
+
+struct Answer {
+    flow: u128,
+    mask: u32,
+}
+
+derive Clone, Copy, Eq for Answer;
+
+struct Discharge {
+    valid: bool,
+}
+
+impl NaiveOracle<Input, Answer> for Discharge {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, input: *Input) -> Answer {
+        let all = input.arcs.as_slice();
+        let edges = all.slice(0usize, input.count.*).unwrap();
+        let g = MaxFlow.solve(input.n.*, input.source.*, input.sink.*, edges).unwrap();
+        self.valid.* = g.verify_invariants();
+        var mask: BitVec<32> = 0;
+        for v in 0usize..input.n.* {
+            mask[v] = BitVec<1>.from_bool(g.source_side(v).unwrap());
+        }
+        Answer { flow: g.value(), mask: mask.as(u32) }
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct Cuts {}
+
+impl NaiveOracle<Input, Answer> for Cuts {
+    fn initial() -> Self = Self {}
+
+    fn apply(*self, input: *Input) -> Answer {
+        let bound = BitVec<32>.from_bit(input.n.*).as(u32);
+        var best: ?Answer = null;
+        for mask in 1u32..bound {
+            continue while mask'bitvec[input.source.*] == 0 or mask'bitvec[input.sink.*] == 1;
+            var sum = 0u128;
+            for i in 0usize..input.count.* {
+                let e = input.arcs[i].*;
+                if mask'bitvec[e.tail] == 1 and mask'bitvec[e.head] == 0 {
+                    sum += e.capacity.as(u128);
+                }
+            }
+            if best is old? do {
+                continue while old.flow < sum;
+                if old.flow == sum {
+                    best = Answer { flow: sum, mask: (old.mask'bitvec and mask'bitvec).as(u32) }
+                    continue;
+                }
+            }
+            best = Answer { flow: sum, mask: mask }
+        }
+        best.unwrap()
+    }
+
+    fn verify_invariants(*self) -> bool = true;
+}
+
+pub fn run() -> u64 {
+    let scratch = scratch_bytes(16384usize);
+    assert(check_allocators(Fixture, scratch.as_slice()).unwrap() > 0usize);
+    let witness = check_oracle(Discharge, Cuts, Input, Answer, .label = "ALG-001", .seed = 1u64).unwrap();
+    assert(witness matches null);
+    let result: u64 = Fixture.run();
+    assert(result == EXPECTED);
+    result
+}
+
+test cut_capacity_and_minimal_side {
+    assert(run() == 1495u64);
+}
+
+test parallel_and_self_edges {
+    let edges: Array<Arc, 5> =
+        [
+            Arc { tail: 1, head: 1, capacity: 99 },
+            Arc { tail: 1, head: 0, capacity: u64.MAX },
+            Arc { tail: 1, head: 0, capacity: u64.MAX },
+            Arc { tail: 0, head: 1, capacity: 90 },
+            Arc { tail: 1, head: 2, capacity: 14 },
+        ];
+    let g = MaxFlow.solve(3usize, 1usize, 0usize, edges.as_slice()).unwrap();
+    assert(g.value() == 2u128 * u64.MAX.as(u128) and g.verify_invariants());
+    assert(g.source_side(2usize).unwrap());
+    assert(g.source_side(3usize) matches null);
+    assert(g.edge<g.ref>(5usize) matches null);
+    for i in 0usize..5usize {
+        let edge = g.edge<g.ref>(i).unwrap();
+        let value = g.flow<g.ref>(edge);
+        assert(value == if i == 1usize or i == 2usize { u64.MAX } else { 0u64 });
+    }
+}
+
+test invalid_terminals_and_endpoints {
+    let empty = Slice<Arc>.empty();
+    assert(MaxFlow.solve(2usize, 0usize, 0usize, empty) matches error FlowErr.BadTerminal);
+    assert(MaxFlow.solve(2usize, 2usize, 1usize, empty) matches error FlowErr.BadTerminal);
+    let g = MaxFlow.solve(2usize, 0usize, 1usize, empty).unwrap();
+    assert(g.value() == 0u128 and g.verify_invariants());
+    let bad: Array<Arc, 1> = [Arc { tail: 2, head: 0, capacity: 0 }];
+    assert(MaxFlow.solve(2usize, 0usize, 1usize, bad.as_slice()) matches error FlowErr.BadEndpoint);
+}
