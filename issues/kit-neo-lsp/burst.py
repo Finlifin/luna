@@ -691,6 +691,50 @@ def timeout(signum, frame):
     raise TimeoutError("burst probe exceeded 60 seconds")
 
 
+def initializer_case(client, root, kind, initially_broken):
+    # A fresh process establishes each starting state. Only api.fl advances
+    # after the open. Consumers must receive both new and cleared diagnostics
+    # at their original version, even through an implicit member projection.
+    src = root / "src"
+    src.mkdir()
+    shutil.copyfile(FIXTURES / "wave65_edit/package.fl", root / "package.fl")
+    caller, provider, bridge = (src / f"{name}.fl" for name in ("lib", "api", "unrelated"))
+    read = "pub fn check() -> u32 { unrelated.call(42u32) }"
+    consumer, alias, affected = {
+        "inferred": (read, "pub const call = api.load;", caller),
+        "declared": ("", "pub const call: fn(u32) -> u32 = api.load;", bridge),
+        "static": ("", "pub static call: fn(u32) -> u32 = api.load;", bridge),
+        "associated": ("pub struct Cell {} pub fn check() -> u32 { let f = Cell.call; f(42u32) }",
+                       "impl Cell { pub const call = api.load; }", caller),
+        "double": (read, "pub const prev = api.load; pub const call = prev;", caller),
+    }[kind]
+    caller.write_text("pub mod api; pub mod unrelated; " + consumer)
+    bridge.write_text(alias)
+    good = "pub fn load(value: u32) -> u32 { value }"
+    bad = "pub fn load(value: u32) -> bool { true }"
+    provider.write_text(bad if initially_broken else good)
+    mismatches = []
+    for version in range(1, 7):
+        broken = initially_broken ^ (version % 2 == 0)
+        if version == 1:
+            events = [opened(f) for f in (caller, bridge, provider)]
+        else:
+            events = [changed(provider, version, bad if broken else good)]
+        seen = client.barrier(None, events, caller)
+        pulled = [d.get("code") for d in client.pull(None, affected)]
+        codes = ["E2202"] if broken else []
+        expected = [(provider.name, version, []), (affected.name, 1, codes)]
+        if version == 1:
+            other = bridge if affected == caller else caller
+            expected.append((other.name, 1, []))
+        if sorted(seen) != sorted(expected) or pulled != codes:
+            mismatches.append(dict(version=version, expected=expected, pushed=seen, pulled=pulled))
+    report = dict(case=kind, initially_broken=initially_broken, versions=6, mismatches=mismatches)
+    print(json.dumps(report), flush=True)
+    if client.verify:
+        assert not mismatches, report
+
+
 def cache_case(client, root, warning, expand):
     src = root / "src"
     src.mkdir()
@@ -722,11 +766,14 @@ if __name__ == "__main__":
     parser.add_argument("--count", type=int, default=8, choices=range(1, 33))
     parser.add_argument("--report-only", action="store_true",
                         help="record an older server's publications without enforcing batch guarantees")
-    parser.add_argument("--cache-cases", action="store_true", help="isolate warnings and macro expansion")
-    parser.add_argument("--rounds", type=int, help="repeat a synchronized edit burst (Linux RSS monitoring)")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--initializer-cases", action="store_true",
+                       help="exercise inferred, annotated, static, associated and chained initializer edits")
+    modes.add_argument("--cache-cases", action="store_true", help="isolate warnings and macro expansion")
+    modes.add_argument("--rounds", type=int, help="repeat a synchronized edit burst (Linux RSS monitoring)")
     parser.add_argument("--max-p95-ms", type=float, help="require --rounds response P95 at most this many ms")
     args = parser.parse_args()
-    if args.rounds is not None and (args.rounds < 1 or args.cache_cases or args.report_only):
+    if args.rounds is not None and (args.rounds < 1 or args.report_only):
         parser.error("--rounds requires a positive count and runs strict batch validation separately")
     if args.max_p95_ms is not None and (args.rounds is None or args.max_p95_ms <= 0):
         parser.error("--max-p95-ms must be positive and requires --rounds")
@@ -736,6 +783,9 @@ if __name__ == "__main__":
         cases.extend([(scheduling, ()), (file_lifecycle, ()), (include_lifecycle, ()), (missing_include, ()),
                       (virtual_include, ()), (manifest_lifecycle, ()), (manifest_cache, ()), (glob_lifecycle, ()),
                       (standalone_boundaries, ())])
+    if args.initializer_cases:
+        kinds = ("inferred", "declared", "static", "associated", "double")
+        cases = [(initializer_case, (kind, broken)) for kind in kinds for broken in (False, True)]
     if args.cache_cases:
         cases = [(cache_case, (warn, expand)) for warn in (False, True) for expand in (False, True)]
     if args.rounds is not None:
