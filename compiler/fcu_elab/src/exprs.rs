@@ -16109,10 +16109,11 @@ fn finish_decl_call_with_carried_env(
                 }
             } else {
                 let scope = current_type_scope(elab);
-                if let Ok(cterm) = eval_type_expr(exec, elab.pt, file, expr_id, &scope) {
+                if let Ok(ct_tr) = eval_scoped_type_inputs(exec, elab, file, expr_id, &scope) {
+                    let cterm = ct_tr.core;
                     if cterm != TermId::ANY_TYPE {
                         if let Some(&meta_id) = clause_metas.get(ci) {
-                            let arg_inf = elab.inf.frozen(TypeRef::from_closed(cterm));
+                            let arg_inf = elab.inf.frozen(ct_tr);
                             let pool = elab.pool();
                             let tid = elab.tid();
                             let mut world = FcuPtcWorld::new(elab.pt.fcu);
@@ -16393,9 +16394,26 @@ fn finish_decl_call_with_carried_env(
                     },
                 )
                 .collect();
-            let inst = elab
-                .inf
-                .instantiate(shifted, fcu::RuntimeEnvId::EMPTY, &partial_args);
+            let template_env = if term_contains_hole(elab.pool(), shifted, 0) {
+                let mut rt_atoms: SmallVec<[RuntimeAtom; 4]> = SmallVec::new();
+                for (ci, pd) in type_param_decls.iter().enumerate() {
+                    if pd.sort == Sort::Runtime
+                        && let Some(&m) = clause_metas.get(ci)
+                        && let Ok(tr) = freeze_type_ref(&elab.inf, elab.pool(), elab.tid(), m)
+                        && let Some(atom) = fcu_tyres::extract_single_runtime_atom(elab.pool(), tr)
+                    {
+                        rt_atoms.push(atom);
+                    }
+                }
+                if rt_atoms.is_empty() {
+                    fcu::RuntimeEnvId::EMPTY
+                } else {
+                    elab.intern_runtime_env(&rt_atoms)
+                }
+            } else {
+                fcu::RuntimeEnvId::EMPTY
+            };
+            let inst = elab.inf.instantiate(shifted, template_env, &partial_args);
             freeze_type_ref(&elab.inf, elab.pool(), elab.tid(), inst).ok()
         } else {
             let shifted = if clause_depth == 1 {
@@ -16403,9 +16421,26 @@ fn finish_decl_call_with_carried_env(
             } else {
                 pt_dep
             };
-            let inst = elab
-                .inf
-                .instantiate(shifted, fcu::RuntimeEnvId::EMPTY, &clause_metas);
+            let template_env = if term_contains_hole(elab.pool(), shifted, 0) {
+                let mut rt_atoms: SmallVec<[RuntimeAtom; 4]> = SmallVec::new();
+                for (ci, pd) in type_param_decls.iter().enumerate() {
+                    if pd.sort == Sort::Runtime
+                        && let Some(&m) = clause_metas.get(ci)
+                        && let Ok(tr) = freeze_type_ref(&elab.inf, elab.pool(), elab.tid(), m)
+                        && let Some(atom) = fcu_tyres::extract_single_runtime_atom(elab.pool(), tr)
+                    {
+                        rt_atoms.push(atom);
+                    }
+                }
+                if rt_atoms.is_empty() {
+                    fcu::RuntimeEnvId::EMPTY
+                } else {
+                    elab.intern_runtime_env(&rt_atoms)
+                }
+            } else {
+                fcu::RuntimeEnvId::EMPTY
+            };
+            let inst = elab.inf.instantiate(shifted, template_env, &clause_metas);
             freeze_type_ref(&elab.inf, elab.pool(), elab.tid(), inst).ok()
         };
         raw_tr.and_then(|tr| {
@@ -17257,28 +17292,80 @@ fn finish_decl_call_with_carried_env(
                             let raw_tr = if clause_metas.is_empty() {
                                 Some(TypeRef::from_closed(pt_dep))
                             } else {
-                                let solved_clauses: SmallVec<[TermId; 8]> = clause_metas
-                                    .iter()
-                                    .map(|&m| {
-                                        freeze_type_ref(&elab.inf, elab.pool(), elab.tid(), m)
-                                            .map(|tr| tr.core)
-                                            .unwrap_or(TermId::ANY_TYPE)
-                                    })
-                                    .collect();
-                                let subst_core = subst_term(
-                                    elab.pool(),
-                                    elab.tid(),
-                                    pt_dep,
-                                    clause_depth,
-                                    &solved_clauses,
-                                );
-                                Some(TypeRef::from_closed(subst_core))
+                                let shifted = if clause_depth == 1 {
+                                    semantic_pool::shift_bound(
+                                        elab.pool(),
+                                        elab.tid(),
+                                        pt_dep,
+                                        -1,
+                                        1,
+                                    )
+                                } else {
+                                    pt_dep
+                                };
+                                let partial_args: SmallVec<[semantic_pool::InferTermId; 8]> =
+                                    clause_metas
+                                        .iter()
+                                        .map(|&m| {
+                                            match freeze_type_ref(
+                                                &elab.inf,
+                                                elab.pool(),
+                                                elab.tid(),
+                                                m,
+                                            ) {
+                                                Ok(tr) => elab.inf.frozen(tr),
+                                                Err(_) => elab
+                                                    .inf
+                                                    .frozen(TypeRef::from_closed(TermId::ANY_TYPE)),
+                                            }
+                                        })
+                                        .collect();
+                                let template_env = if term_contains_hole(elab.pool(), shifted, 0) {
+                                    let mut rt_atoms: SmallVec<[RuntimeAtom; 4]> = SmallVec::new();
+                                    for (ci, pd) in type_param_decls.iter().enumerate() {
+                                        if pd.sort == Sort::Runtime
+                                            && let Some(&m) = clause_metas.get(ci)
+                                            && let Ok(tr) = freeze_type_ref(
+                                                &elab.inf,
+                                                elab.pool(),
+                                                elab.tid(),
+                                                m,
+                                            )
+                                            && let Some(atom) =
+                                                fcu_tyres::extract_single_runtime_atom(
+                                                    elab.pool(),
+                                                    tr,
+                                                )
+                                        {
+                                            rt_atoms.push(atom);
+                                        }
+                                    }
+                                    if rt_atoms.is_empty() {
+                                        fcu::RuntimeEnvId::EMPTY
+                                    } else {
+                                        elab.intern_runtime_env(&rt_atoms)
+                                    }
+                                } else {
+                                    fcu::RuntimeEnvId::EMPTY
+                                };
+                                let inst =
+                                    elab.inf.instantiate(shifted, template_env, &partial_args);
+                                freeze_type_ref(&elab.inf, elab.pool(), elab.tid(), inst).ok()
                             };
                             raw_tr.map(|tr| {
                                 let norm_core = crate::sigs::normalize_deferred_error_result(
                                     exec, elab.pt, tr.core,
                                 );
-                                TypeRef::from_closed(norm_core)
+                                let env = if term_contains_hole(elab.pool(), norm_core, 0) {
+                                    if tr.env.is_empty() && term_contains_hole(elab.pool(), pt, 0) {
+                                        subject_env
+                                    } else {
+                                        tr.env
+                                    }
+                                } else {
+                                    fcu::RuntimeEnvId::EMPTY
+                                };
+                                TypeRef::new(norm_core, env)
                             })
                         });
                     if let Some(&(_, ne, nt)) = named_ord_args
@@ -18688,9 +18775,26 @@ fn finish_decl_call_with_carried_env(
                     .iter()
                     .map(|&tr| elab.inf.frozen(tr))
                     .collect();
-                let inst_inf =
-                    elab.inf
-                        .instantiate(shifted_pt, fcu::RuntimeEnvId::EMPTY, &arg_infs);
+                let template_env = if term_contains_hole(elab.pool(), shifted_pt, 0) {
+                    let mut rt_atoms: SmallVec<[RuntimeAtom; 4]> = SmallVec::new();
+                    for (ci, pd) in type_param_decls.iter().enumerate() {
+                        if pd.sort == Sort::Runtime
+                            && let Some(&tr) = frozen_decl_inputs.get(ci)
+                            && let Some(atom) =
+                                fcu_tyres::extract_single_runtime_atom(elab.pool(), tr)
+                        {
+                            rt_atoms.push(atom);
+                        }
+                    }
+                    if rt_atoms.is_empty() {
+                        fcu::RuntimeEnvId::EMPTY
+                    } else {
+                        elab.intern_runtime_env(&rt_atoms)
+                    }
+                } else {
+                    fcu::RuntimeEnvId::EMPTY
+                };
+                let inst_inf = elab.inf.instantiate(shifted_pt, template_env, &arg_infs);
                 let frozen_pt = freeze_type_ref(&elab.inf, elab.pool(), elab.tid(), inst_inf)
                     .unwrap_or_else(|_| {
                         let fallback_core = subst_term(

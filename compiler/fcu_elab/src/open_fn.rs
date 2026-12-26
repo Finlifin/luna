@@ -282,14 +282,13 @@ pub fn elaborate_open_instance(
             .and_then(|m| m.parent.get())
             .and_then(|p| elab.pt.fcu.decls.meta(p))
             .is_some_and(|pm| pm.kind == fcu::DeclKind::CodeGenerator);
-    let parent_is_trait = parent_item
-        .is_some_and(|pi| matches!(pi.kind, OwnedItemKind::Trait(_)))
+    let parent_is_trait = parent_item.is_some_and(|pi| matches!(pi.kind, OwnedItemKind::Trait(_)))
         || meta
             .and_then(|m| m.parent.get())
             .and_then(|p| elab.pt.fcu.decls.meta(p))
             .is_some_and(|pm| pm.kind == fcu::DeclKind::Trait);
-    let trait_has_prepended_self = parent_is_trait
-        && decl_inputs.len() > parent_clauses.len() + fn_sig.clause_params.len();
+    let trait_has_prepended_self =
+        parent_is_trait && decl_inputs.len() > parent_clauses.len() + fn_sig.clause_params.len();
     let has_prepended_self = parent_is_deriver || trait_has_prepended_self;
     let self_offset = usize::from(has_prepended_self);
     if has_prepended_self {
@@ -320,6 +319,25 @@ pub fn elaborate_open_instance(
             .push((sym, cp.def_id, bound_term, inst_dom));
     }
 
+    // Canonical open-instance runtime environment matching the `ENV_PARAM` slots allocated
+    // immediately after the explicit parameters (`[param_count..param_count + hole_domains.len())`).
+    // Use unit-local `RuntimeAtom::local(owner, slot)` (matching `executor.rs`) rather than
+    // `RuntimeAtom::bound(0, hole_idx)` so nested callee `InferTerm::Instantiate` substitutions
+    // never capture the caller's own env atoms as callee de Bruijn `Bound` clause arguments.
+    let explicit_param_count = if body_id.is_none() {
+        0usize
+    } else {
+        file.body(body_id).params.len()
+    };
+    let open_env_atoms: SmallVec<[RuntimeAtom; 4]> = (0..hole_domains.len())
+        .map(|hole_idx| RuntimeAtom::local(owner.0, (explicit_param_count + hole_idx) as u32))
+        .collect();
+    let open_env = if open_env_atoms.is_empty() {
+        fcu::RuntimeEnvId::EMPTY
+    } else {
+        elab.intern_runtime_env(&open_env_atoms)
+    };
+
     // Extract canonical signature parameter/return types from `key.signature` (already Hole-canonical!).
     // Inside the opened `Function` binder, clause parameters sit at de Bruijn `depth = 1`.
     let (sig_params, sig_ret) = extract_fn_sig_parts(elab.pool(), key.signature);
@@ -329,7 +347,12 @@ pub fn elaborate_open_instance(
         subst_term(elab.pool(), elab.tid(), sig_ret, 1, &decl_inputs)
     };
     inst_ret = crate::sigs::normalize_deferred_error_result(exec, elab.pt, inst_ret);
-    elab.expected_return_ty = Some(TypeRef::from_closed(inst_ret));
+    let ret_env = if crate::exprs::term_contains_hole(elab.pool(), inst_ret, 0) {
+        open_env
+    } else {
+        fcu::RuntimeEnvId::EMPTY
+    };
+    elab.expected_return_ty = Some(TypeRef::new(inst_ret, ret_env));
 
     // Allocate explicit function parameters first (matching BodyIr convention `[0..param_count)`).
     if !body_id.is_none() {
@@ -356,8 +379,13 @@ pub fn elaborate_open_instance(
             let pty_subst = crate::sigs::normalize_deferred_error_result(exec, elab.pt, pty_subst);
             let name_sym = elab.intern_sym(&bp.name);
             let is_ct_param = fn_sig.params.get(i).is_some_and(|fp| fp.ty.is_comptime());
+            let param_env = if crate::exprs::term_contains_hole(elab.pool(), pty_subst, 0) {
+                open_env
+            } else {
+                fcu::RuntimeEnvId::EMPTY
+            };
             let loc = elab.alloc_param(
-                TypeRef::from_closed(pty_subst),
+                TypeRef::new(pty_subst, param_env),
                 false,
                 bp.local_id,
                 OptSymId::some(name_sym),
@@ -524,15 +552,15 @@ pub fn elaborate_open_instance(
     }
 
     // Allocate canonical runtime env parameters `[param_count..param_count + hole_domains.len())`
-    // for each abstracted `Hole(i, Runtime)`!
+    // for each abstracted `Hole(i, Runtime)`, using the same `open_env_atoms` registered above.
     for (hole_idx, &dom_ty) in hole_domains.iter().enumerate() {
         let stripped_ty = match elab.pool().view(dom_ty) {
             TermData::Lift(inner) => inner,
             _ => dom_ty,
         };
         let name_sym = elab.intern_sym(&format!("env_hole_{hole_idx}"));
-        let atom = RuntimeAtom::bound(0, hole_idx as u32);
-        let _ = elab.alloc_env_param(
+        let atom = open_env_atoms[hole_idx];
+        let env_loc = elab.alloc_env_param(
             owner,
             hole_idx as u32,
             TypeRef::from_closed(stripped_ty),
@@ -540,6 +568,7 @@ pub fn elaborate_open_instance(
             OptSymId::some(name_sym),
             atom,
         );
+        debug_assert_eq!(env_loc.0, (explicit_param_count + hole_idx) as u32);
     }
 
     // Bind enclosing parameterized `derive fn` configuration parameters (e.g. `.max_depth`,

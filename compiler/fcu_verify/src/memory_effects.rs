@@ -2406,8 +2406,13 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         }
                         insert_dep(out, dep);
                     }
-                    // For a pointer parameter `p: *Env`, `local_deps[slot]` already tracks `Param(slot)`.
-                    if idx < param_count {
+                    // For a pointer parameter `p: *Env` or runtime `ENV_PARAM`, `local_deps[slot]`
+                    // already tracks the caller-supplied `Param(slot)` / `EnvParam(hole)`.
+                    if idx < param_count
+                        || self.body.locals[idx]
+                            .flags
+                            .contains(body_ir::LocalFlags::ENV_PARAM)
+                    {
                         continue;
                     }
                 }
@@ -3011,7 +3016,11 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         let eff_field = dep.field.project(&field);
                         self.record_access_for_dep_at(state, dep, fp.kind, eff_field, site.clone());
                     }
-                    if idx < param_count {
+                    if idx < param_count
+                        || self.body.locals[idx]
+                            .flags
+                            .contains(body_ir::LocalFlags::ENV_PARAM)
+                    {
                         return;
                     }
                 }
