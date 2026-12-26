@@ -29,13 +29,23 @@ struct Frame {
 
 derive Clone, Copy for Frame;
 
--- These tables belong to one VM and its append-only pool. A direct-map
--- collision replaces one entry. No result depends on a live register,
--- caller slot, host observation or the remaining execution budget.
+-- Arena reuse transfers these facts exclusively between VMs in the
+-- same append-only semantic pool. No slot or host observation survives.
+struct DynamicPath {
+    found: bool,
+    height: u8 = 0u8,
+}
+
+derive Clone, Copy for DynamicPath;
+
+impl DynamicPath {
+    fn parent(self) -> Self = Self { found: self.found, height: self.height + 1u8 }
+}
+
 struct TermFacts {
     term: ?TermId = null,
     closed: bool = false,
-    dynamic: ?bool = null,
+    dynamic: ?DynamicPath = null,
 }
 
 derive Clone, Copy for TermFacts;
@@ -57,7 +67,6 @@ struct Vm {
     budget: VmBudget,
     structural: bool = false,
     regs: Vec<?ComptimeVal>,
-    facts: Array<TermFacts, 8usize> = Array<TermFacts, 8usize>.from_repeat(TermFacts {}),
     specialized: Array<Specialization, 4usize> =
         Array<Specialization, 4usize>.from_repeat(Specialization {}),
     depth: u32 = 0u32,
@@ -102,10 +111,17 @@ impl Vm {
         .workspace: ?*memo.ComptimeMemo = null,
         .local: ?*PoolLocal = null,
     ) -> Self {
-        let arena = if workspace is cache? do {
+        var arena = if workspace is cache? do {
             cache.acquire(budget.max_arena_bytes)
         } else {
             ComptimeArena.new(.limit = budget.max_arena_bytes)
+        }
+        let session = pool.session_id();
+        if arena.fact_session != session {
+            if arena.fact_session != 0u64 {
+                arena.facts = Array<TermFacts, 8usize>.from_repeat(TermFacts {});
+            }
+            arena.fact_session = session;
         }
         Self {
             pool: pool,
@@ -208,7 +224,7 @@ impl Vm {
     -- A nested binder must go through the pool's full scope traversal.
     fn closed_term(*self, id: TermId) -> bool {
         let at = id.raw_u32()'bitvec[0..3].as(usize);
-        let entry = self.facts[at];
+        let entry = self.arena.facts[at];
         return true while entry.term.* == id and entry.closed.*;
         let pool = self.pool.*;
         -- Do not keep negative answers. An unavailable row may become
@@ -882,55 +898,76 @@ impl Vm {
         true
     }
 
-    -- A missing child or a truncated walk cannot prove absence. Keep
-    -- searching siblings for a positive witness, as in the uncached walk.
-    fn scan_dynamic(*self, id: TermId, depth: u32) -> ?bool {
+    -- Depth is relative to the queried node. A negative answer covers the
+    -- entire subtree, a positive one only needs the path to its witness.
+    -- If that path no longer fits, another sibling may still fit.
+    fn dynamic_path(*self, id: TermId, depth: u32) -> ?DynamicPath {
         return null while depth >= 128u32;
-        return false while id.is_preinterned();
+        return DynamicPath { found: false } while id.is_preinterned();
+        let at = id.raw_u32()'bitvec[0..3].as(usize);
+        let saved = self.arena.facts[at].*;
+        if saved.term == id {
+            if saved.dynamic is path? do {
+                return path while depth + path.height.as(u32) < 128u32;
+            }
+        }
         let pool = self.pool.*;
         let row = pool.row_info(id)?;
-        return true while row.tag == RawTermTag.rigid_value or row.tag == RawTermTag.field_type;
-        if luna_pool.data_is_term(row.tag) {
-            return self.scan_dynamic(TermId.from_raw(row.data)?, depth + 1u32);
+        let answer = if row.tag == RawTermTag.rigid_value or row.tag == RawTermTag.field_type {
+            DynamicPath { found: true }
+        } else if luna_pool.data_is_term(row.tag) {
+            self.dynamic_path(TermId.from_raw(row.data)?, depth + 1u32)?.parent()
+        } else if row.len == 0u32 {
+            DynamicPath { found: false }
+        } else {
+            self.dynamic_payload(id, row, depth)?
         }
+        -- A recursive visit may have replaced this slot.
+        let entry = self.arena.facts[at];
+        if entry.term.* != id {
+            entry.* = TermFacts { term: id }
+        }
+        entry.dynamic.* = answer;
+        answer
+    }
+
+    -- A missing child or a truncated walk cannot prove absence. Keep
+    -- searching siblings for a positive witness, as in the uncached walk.
+    fn dynamic_payload(*self, id: TermId, row: luna_pool.Info, depth: u32) -> ?DynamicPath {
+        let pool = self.pool.*;
         let n = row.len.as(usize);
-        return false while n == 0usize;
         var small = Array<u32, 8usize>.from_repeat(0u32);
         let local = small.as_slice();
         let buffered = n <= local.len() and pool.copy_extra_words(id, row, local) == n;
         var roles = luna_pool.Roles.new(row.tag);
-        var absent: ?bool = false;
+        var complete = true;
+        var height = 0u8;
         for i in 0usize..n {
             let raw = if buffered {
-                let word = local[i].*;
-                continue while roles.step(i, word) != .term;
-                word
+                local[i].*
             } else {
-                continue while not pool.extra_is_term(id, i);
-                let word? = pool.extra_word(id, i) else { absent = null; continue; }
+                let word? = pool.extra_word(id, i) else { complete = false; continue; }
                 word
             }
-            let child? = TermId.from_raw(raw) else { absent = null; continue; }
-            let found? = self.scan_dynamic(child, depth + 1u32) else { absent = null; continue; }
-            return true while found;
+            -- A missing count word breaks the role cursor. Continue by
+            -- index so a later positive witness can still be recognized.
+            if complete {
+                continue while roles.step(i, raw) != .term;
+            } else {
+                continue while not pool.extra_is_term(id, i);
+            }
+            let child? = TermId.from_raw(raw) else { complete = false; continue; }
+            let path? = self.dynamic_path(child, depth + 1u32) else { complete = false; continue; }
+            return path.parent() while path.found;
+            height = height.max(path.height + 1u8);
         }
-        absent
+        return null while not complete;
+        DynamicPath { found: false, height: height }
     }
 
-    fn has_dynamic_tuple_term(*self, id: TermId) -> bool {
-        return false while id.is_preinterned();
-        let at = id.raw_u32()'bitvec[0..3].as(usize);
-        let entry = self.facts[at];
-        if entry.term.* == id {
-            if entry.dynamic.* is value? do { return value; }
-        }
-        let answer? = self.scan_dynamic(id, 0u32) else { return false; }
-        if self.facts[at].term.* != id {
-            self.facts[at].* = TermFacts { term: id }
-        }
-        self.facts[at].dynamic.* = answer;
-        answer
-    }
+    fn scan_dynamic(*self, id: TermId, depth: u32) -> ?bool = self.dynamic_path(id, depth)?.found;
+
+    fn has_dynamic_tuple_term(*self, id: TermId) -> bool = self.scan_dynamic(id, 0u32).unwrap_or(false);
 
     fn apply(
         *self,
@@ -1248,6 +1285,58 @@ test vm_dynamic_term_facts_respect_depth_and_unavailable_rows {
     std.panic.assert(vm.scan_dynamic(nested, 0u32).is_none());
     std.panic.assert(not vm.has_dynamic_tuple_term(nested));
     std.panic.assert(vm.has_dynamic_tuple_term(both));
+}
+
+test vm_cached_subtrees_obey_the_remaining_depth_and_search_other_paths {
+    var pool = SemanticPool.new();
+    let slot = pool.alloc_term(.rigid_value, 0u32);
+    let open = pool.alloc_term(.optional, slot.raw_u32());
+    let closed = pool.alloc_term(.optional, TermId.ty_u16.raw_u32());
+    let args = [3u32, 2u32, open.raw_u32(), slot.raw_u32()];
+    let both = pool.intern(.val_fn, 0u32, args.as_slice());
+    var vm = Vm.new(pool.ref, VmBudget.default_budget());
+    std.panic.assert(vm.has_dynamic_tuple_term(open));
+    std.panic.assert(vm.scan_dynamic(open, 127u32).is_none());
+    std.panic.assert(not vm.has_dynamic_tuple_term(closed));
+    std.panic.assert(vm.scan_dynamic(closed, 127u32).is_none());
+    std.panic.assert(vm.scan_dynamic(closed, 126u32) == false);
+    -- The first witness no longer fits, but the second one still does.
+    std.panic.assert(vm.scan_dynamic(both, 0u32) == true);
+    std.panic.assert(vm.scan_dynamic(both, 126u32) == true);
+    std.panic.assert(vm.scan_dynamic(both, 127u32).is_none());
+}
+
+test vm_recycled_facts_reject_the_same_term_id_from_another_pool {
+    var first = SemanticPool.new();
+    var second = SemanticPool.new();
+    let closed = first.alloc_term(.nominal_nullary, 1u32);
+    let slot = second.alloc_term(.rigid_value, 0u32);
+    std.panic.assert_eq(closed, slot);
+    var cache = memo.ComptimeMemo.new();
+    var a = Vm.new(first.ref, VmBudget.default_budget(), .workspace = cache.ref);
+    std.panic.assert(a.closed_term(closed));
+    std.panic.assert(not a.has_dynamic_tuple_term(closed));
+    cache.ref.recycle(a.arena);
+    var b = Vm.new(second.ref, VmBudget.default_budget(), .workspace = cache.ref);
+    std.panic.assert(not b.closed_term(slot));
+    std.panic.assert(b.has_dynamic_tuple_term(slot));
+    cache.ref.recycle(b.arena);
+    var c = Vm.new(first.ref, VmBudget.default_budget(), .workspace = cache.ref);
+    std.panic.assert(not c.has_dynamic_tuple_term(closed));
+    std.panic.assert(c.closed_term(closed));
+}
+
+test vm_long_effect_payload_distinguishes_declarations_from_operands {
+    var pool = SemanticPool.new();
+    let slot = pool.alloc_term(.rigid_value, 0u32);
+    let leaf = TermId.ty_u8.raw_u32();
+    var words = [leaf, 2u32, 1u32, 2u32, leaf, leaf, slot.raw_u32(), 2u32, leaf, leaf];
+    let plain = pool.intern_checked(.effect_qualified, 0u32, words.as_slice()).unwrap();
+    words[9usize].* = slot.raw_u32();
+    let dynamic = pool.intern_checked(.effect_qualified, 0u32, words.as_slice()).unwrap();
+    var vm = Vm.new(pool.ref, VmBudget.default_budget());
+    std.panic.assert(not vm.has_dynamic_tuple_term(plain));
+    std.panic.assert(vm.has_dynamic_tuple_term(dynamic));
 }
 
 test root_comptime_instance_validates_the_owner_and_substitutes_its_result {
