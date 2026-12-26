@@ -212,6 +212,28 @@ fn is_non_arith_precondition(body: *BodyIr, id: ExprId) -> bool {
     }
 }
 
+-- A comptime receiver is a value reference, with no address_of node.
+-- Follow the same field/index chain as the VM's reference argument.
+fn reference_root(body: *BodyIr, site: Call, index: usize) -> ?u32 {
+    let flags = body.extra_slice()[site.arguments.start_usize() + 2usize * index].*;
+    return null while flags % 4u32 != 1u32;
+    var expr = extra_expr(body, site.arguments, 2usize * index + 1usize).ok()?;
+    while true {
+        let view = BodyExprView<.body = body> { id: expr }
+        view match {
+            .local_read(local) => return local.raw_u32(),
+            .aggregate(.field { value, ... })
+            or .aggregate(.named { value, ... })
+            or .memory(.index { value, ... }) => {
+                return null while value.index() >= expr.index();
+                expr = value;
+            },
+            _ => return null,
+        }
+    }
+    null
+}
+
 -- Scan locals modified or address-taken inside an expression subtree.
 fn scan_locals_in_expr(
     body: *BodyIr,
@@ -321,13 +343,23 @@ fn scan_locals_in_expr(
                     if extra_expr(body, arguments, i) is a! do { stack.push(a); }
                 }
             },
-            .call(.general { callee, arguments, environments, ... }) => {
-                stack.push(callee);
-                for i in 0usize..arguments.len_usize() {
-                    if extra_expr(body, arguments, i) is a! do { stack.push(a); }
+            .call(.general { ... }) or .call_witness(_) or .call(.dyn_call { ... }) => {
+                let site? = Call.read(body, id).ok().unwrap_or(null) else { continue; }
+                if site.function is f? do { stack.push(f); }
+                if site.receiver is r? do { stack.push(r); }
+                let stride = site.indexed.select(2usize, 1usize);
+                for i in 0usize..site.arguments.len_usize() / stride {
+                    if site.indexed {
+                        if reference_root(body, site, i) is local? do {
+                            push_unique_u32(modified, local);
+                        }
+                    }
+                    if extra_expr(body, site.arguments, (i + 1usize) * stride - 1usize) is a! do {
+                        stack.push(a);
+                    }
                 }
-                for i in 0usize..environments.len_usize() {
-                    if extra_expr(body, environments, i) is a! do { stack.push(a); }
+                for i in 0usize..site.environments.len_usize() {
+                    if extra_expr(body, site.environments, i) is a! do { stack.push(a); }
                 }
             },
             .call(.intrinsic { inputs, ... }) => {
@@ -1722,6 +1754,15 @@ impl Prover {
                                 }
                             }
                         }
+                        -- Actuals and preconditions observe the pre-call values.
+                        -- Only after that point can a receiver have been rebound.
+                        if site.indexed {
+                            for j in 0usize..site.arguments.len_usize() / 2usize {
+                                if reference_root(body, site, j) is local? do {
+                                    env.havoc_var(local);
+                                }
+                            }
+                        }
                         self.havoc_address_taken(env);
                         return ValInfo { iv: range }
                     }
@@ -2221,5 +2262,37 @@ test cmp_callsite_requires_and_self_recursion_decreases {
         let flow = verify_scalar_flow(pool, body.ref, g.ref, .require_static_assertions = true, .is_verified = true, .fc = fc).unwrap();
         std.panic.assert(flow.has_self_recursion);
         std.panic.assert(flow.self_recursion_terminates());
+    }
+}
+
+test comptime_reference_invalidates_only_after_the_call_and_only_for_its_root {
+    let pool = SemanticPool.new();
+    let u = TypeRef.pure_core(TermId.ty_u32);
+    let v = TypeRef.pure_core(TermId.ty_void);
+    for by_ref in [false, true] {
+        var b = BodyIrBuilder.new(DeclId.new(1u32).unwrap());
+        let slot = b.push_local(LocalMeta {
+            name: SymId.empty, ty: u, is_param: false, is_mutable: true, is_env_param: false, is_comptime: true,
+        }).unwrap();
+        let zero = b.push_expr(RawOp.lit_u64, 0u64, u);
+        let init = b.push_expr(RawOp.let_op, luna_body_ir.pack2(slot.raw_u32(), zero.raw_u32()), v);
+        let f = b.push_expr(RawOp.function, 2u64, v);
+        let arg = b.local_read(slot).unwrap();
+        let packet = [BodyOperand.word(1u32), .word(0u32), .word(0u32), .word(by_ref.select(1u32, 0u32)), .expr(arg)];
+        let call = b.packet_expr(RawOp.call, .expr(f), packet.as_slice(), v).unwrap();
+        let one = b.push_expr(RawOp.lit_u64, 1u64, u);
+        let after = b.local_read(slot).unwrap();
+        let div = b.binary(RawOp.int_div_trunc, one, after, u).unwrap();
+        let stmts = [init, call];
+        let root = b.block(stmts.as_slice(), div, u).unwrap();
+        let body = b.finish(root).unwrap();
+        let graph = build_cfg(body.ref).unwrap();
+        let result = verify_scalar_flow(pool.ref, body.ref, graph.ref);
+        if by_ref {
+            let flow = result.unwrap();
+            std.panic.assert(not flow.proven(div));
+        } else {
+            std.panic.assert(result matches error (VerifyErr.InvalidArithmetic(at) if at == div));
+        }
     }
 }
