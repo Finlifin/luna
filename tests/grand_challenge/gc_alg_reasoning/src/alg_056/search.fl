@@ -1,0 +1,339 @@
+use alg_056.{Buchi, Choice, LtlErr, State, Transition}
+use soa_kit.{SoaRecord, SoaVec}
+use std.collections.HashMap;
+use std.prelude.*;
+
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+enum Slot {
+    at: 0..0x7FFF_FFFF,
+}
+
+impl Clone for Slot {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for Slot {}
+
+impl Slot {
+    pure fn index(self) -> usize = self'bitvec.as(usize);
+}
+
+-- A generalized acceptance round ends when no set is still owed.
+-- Keep system justice separate from the temporal acceptance mask.
+struct Point {
+    state: usize,
+    pending: BitVec<64>,
+    temporal: BitVec<64>,
+    justice: BitVec<64>,
+}
+
+derive Clone, Copy, Eq, SoaRecord for Point;
+
+impl Point {
+    pure fn accepting(self) -> bool = self.temporal.none() and self.justice.none();
+
+    pure fn key(self) -> u128 = (self.state.as(u64)'bitvec ++ self.pending).as(u128);
+}
+
+enum Color {
+    white,
+    cyan,
+    blue,
+    red,
+}
+
+derive Clone, Copy, Eq for Color;
+
+struct Mark {
+    color: Color,
+    start: usize,
+    end: usize,
+    sibling: ?Slot,
+}
+
+derive Clone, Copy, SoaRecord for Mark;
+
+struct Row {
+    start: usize,
+    end: usize,
+}
+
+struct Frame {
+    node: Slot,
+    cursor: usize,
+}
+
+derive Clone, Copy for Frame;
+
+pub struct Run
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private trace: Vec<Point, .A = A, .allocator = allocator>,
+    private start: ?usize,
+    private visited: usize,
+    private states: usize,
+}
+
+impl Run<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn accepted(*self) -> bool = self.start.* != null;
+
+    pub fn loop_start(*self) -> ?usize = self.start.*;
+
+    pub fn len(*self) -> usize = self.trace.len();
+
+    pub fn discovered(*self) -> usize = self.visited.*;
+
+    pub fn state(*self, i: usize) -> ?usize {
+        let step? = self.trace.get(i) else { return null; }
+        step.state
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        return false while self.visited.* == 0usize;
+        let begin? = self.start.* else { return self.len() == 0usize; }
+        return false while begin >= self.len() or self.len() > self.visited.*;
+        var completed = false;
+        for i in 0usize..self.len() {
+            let point = self.trace[i].*;
+            return false while point.state >= self.states.*;
+            if i >= begin and point.accepting() {
+                completed = true;
+            }
+        }
+        completed
+    }
+}
+
+struct Search
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    rows: Vec<Row, .A = A, .allocator = allocator>,
+    successors: Vec<usize, .A = A, .allocator = allocator>,
+    index: HashMap<u128, Slot, .A = A, .allocator = allocator>,
+    product: SoaVec<Point, .A = A, .allocator = allocator>,
+    marks: SoaVec<Mark, .A = A, .allocator = allocator>,
+    edges: Vec<Slot, .A = A, .allocator = allocator>,
+    choices: Vec<Choice, .A = A, .allocator = allocator>,
+    outer: Vec<Frame, .A = A, .allocator = allocator>,
+    inner: Vec<Frame, .A = A, .allocator = allocator>,
+    temporal: BitVec<64>,
+    justice: BitVec<64>,
+}
+
+impl Search<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn new(temporal: BitVec<64>, justice: BitVec<64>) -> Self {
+        Self {
+            rows: Vec<Row, .A = A, .allocator = alloc>.new(),
+            successors: Vec<usize, .A = A, .allocator = alloc>.new(),
+            index: HashMap<u128, Slot, .A = A, .allocator = alloc>.new(),
+            product: SoaVec<Point, .A = A, .allocator = alloc>.new(),
+            marks: SoaVec<Mark, .A = A, .allocator = alloc>.new(),
+            edges: Vec<Slot, .A = A, .allocator = alloc>.new(),
+            choices: Vec<Choice, .A = A, .allocator = alloc>.new(),
+            outer: Vec<Frame, .A = A, .allocator = alloc>.new(),
+            inner: Vec<Frame, .A = A, .allocator = alloc>.new(),
+            temporal: temporal,
+            justice: justice,
+        }
+    }
+
+    fn build(*self, n: usize, edges: Slice<Transition>) -> !AllocErr void {
+        self.rows.try_reserve(n)!;
+        self.successors.try_reserve(edges.len())!;
+        for i in 0usize..n {
+            self.rows.try_push(Row { start: 0usize, end: 0usize })!;
+        }
+        for i in 0usize..edges.len() {
+            self.rows[edges[i].source.*].end.* += 1usize;
+            self.successors.try_push(0usize)!;
+        }
+        var offset = 0usize;
+        for i in 0usize..n {
+            let count = self.rows[i].end.*;
+            self.rows[i].start.* = offset;
+            self.rows[i].end.* = offset;
+            offset += count;
+        }
+        for i in 0usize..edges.len() {
+            let e = edges[i].*;
+            let pos = self.rows[e.source].end.*;
+            self.successors[pos].* = e.target;
+            self.rows[e.source].end.* += 1usize;
+        }
+    }
+
+    -- The directory groups all accepting-round phases for one system
+    -- state and one pending formula set. Never merge distinct debts.
+    fn intern(*self, point: Point) -> ![AllocErr, LtlErr] Slot {
+        let key = point.key();
+        let head = self.index.get(key);
+        var current = head;
+        while true {
+            let id? = current else { break; }
+            return id while self.product.get(id.index()).unwrap() == point;
+            current = self.marks.col_get(.sibling, id.index()).unwrap();
+        }
+        let n = self.product.len();
+        return error LtlErr.ProductTooLarge while n >= 0x8000_0000usize;
+        let id = Slot.at(n.as(u32));
+        self.product.try_push(point)!;
+        self.marks.try_push(Mark { color: .white, start: 0usize, end: 0usize, sibling: head })!;
+        let _ = self.index.try_insert(key, id)!;
+        id
+    }
+
+    fn connect(*self, from: Point, state: State, step: Choice, to: usize) -> ![AllocErr, LtlErr] void {
+        let temporal = if from.accepting() { self.temporal.* } else { from.temporal }
+        let justice = if from.accepting() { self.justice.* } else { from.justice }
+
+        -- An until set is met by every transition except one explicitly
+        -- postponing it. This includes transitions where it is inactive.
+        let node =
+            self.intern(Point { state: to, pending: step.next, temporal: temporal and step.deferred, justice: justice and (not state.justice) })!;
+        self.edges.try_push(node)!;
+    }
+
+    fn enter(*self, formula: *Buchi<.A = A, .allocator = alloc>, states: Slice<State>, id: Slot) -> ![AllocErr, LtlErr] void
+    where
+        requires separated(self, formula),
+    {
+        let p = self.product.get(id.index()).unwrap();
+        let row = self.rows[p.state];
+        let start = row.start.*;
+        let end = row.end.*;
+        let state = states[p.state].*;
+        let begin = self.edges.len();
+        let zero = BitVec<64>.zero();
+        self.choices.try_push(Choice { pending: p.pending, next: zero, deferred: zero })!;
+        while true {
+            let step? = formula.expand(state.atoms, self.choices)! else { break; }
+
+            -- Totalize terminal states by stuttering in place.
+            if start == end {
+                self.connect(p, state, step, p.state)!;
+            } else {
+                for j in start..end {
+                    let to = self.successors[j].*;
+                    self.connect(p, state, step, to)!;
+                }
+            }
+        }
+        self.marks.col_ptr(.color, id.index()).unwrap().* = Color.cyan;
+        self.marks.col_ptr(.start, id.index()).unwrap().* = begin;
+        self.marks.col_ptr(.end, id.index()).unwrap().* = self.edges.len();
+        self.outer.try_push(Frame { node: id, cursor: begin })!;
+    }
+
+    -- Blue vertices are finished outer frames. The red search does not
+    -- need to expand new products: all successors are already available.
+    -- A hit on any cyan ancestor closes a cycle through the accepting seed.
+    fn red_search(*self, seed: Slot) -> !AllocErr ?Slot {
+        let begin = self.marks.col_get(.start, seed.index()).unwrap();
+        self.inner.try_push(Frame { node: seed, cursor: begin })!;
+        while self.inner.len() != 0usize {
+            let i = self.inner.len() - 1usize;
+            let frame = self.inner[i].*;
+            if frame.cursor == self.marks.col_get(.end, frame.node.index()).unwrap() {
+                let _ = self.inner.pop();
+                continue;
+            }
+            self.inner[i].cursor.* += 1usize;
+            let child = self.edges[frame.cursor].*;
+            let mark = self.marks.get(child.index()).unwrap();
+            if mark.color == Color.cyan {
+                return child;
+            }
+            if mark.color == Color.blue {
+                self.marks.col_ptr(.color, child.index()).unwrap().* = Color.red;
+                self.inner.try_push(Frame { node: child, cursor: mark.start })!;
+            }
+        }
+        null
+    }
+
+    fn witness(*self, hit: Slot) -> !AllocErr Run<.A = A, .allocator = alloc> {
+        let trace = Vec<Point, .A = A, .allocator = alloc>.try_with_capacity(self.outer.len() + self.inner.len() - 1usize)!;
+        var start: ?usize = null;
+        for i in 0usize..self.outer.len() {
+            let v = self.outer[i].node.*.index();
+            if v == hit.index() {
+                start = i;
+            }
+            trace.try_push(self.product.get(v).unwrap())!;
+        }
+
+        -- The accepting seed is shared by both stacks.
+        for i in 1usize..self.inner.len() {
+            trace.try_push(self.product.get(self.inner[i].node.*.index()).unwrap())!;
+        }
+        Run<.A = A, .allocator = alloc> { trace: trace, start: start, visited: self.product.len(), states: self.rows.len() }
+    }
+
+    fn run(
+        *self,
+        formula: *Buchi<.A = A, .allocator = alloc>,
+        states: Slice<State>,
+        entry: usize,
+    ) -> ![AllocErr, LtlErr] Run<.A = A, .allocator = alloc>
+    where
+        requires separated(self, formula),
+    {
+        let start = self.intern(Point { state: entry, pending: formula.initial(), temporal: self.temporal.*, justice: self.justice.* })!;
+        self.enter(formula, states, start)!;
+        while self.outer.len() != 0usize {
+            let i = self.outer.len() - 1usize;
+            let frame = self.outer[i].*;
+            let v = frame.node.index();
+            if frame.cursor != self.marks.col_get(.end, v).unwrap() {
+                self.outer[i].cursor.* += 1usize;
+                let child = self.edges[frame.cursor].*;
+                if self.marks.col_get(.color, child.index()).unwrap() == Color.white {
+                    self.enter(formula, states, child)!;
+                }
+                continue;
+            }
+            if self.product.get(v).unwrap().accepting() {
+                let hit = self.red_search(frame.node)!;
+                if hit != null {
+                    return self.witness(hit)!;
+                }
+                self.marks.col_ptr(.color, v).unwrap().* = Color.red;
+            } else {
+                self.marks.col_ptr(.color, v).unwrap().* = Color.blue;
+            }
+            let _ = self.outer.pop();
+        }
+        Run<
+            .A = A,
+            .allocator = alloc> {
+            trace: Vec<Point, .A = A, .allocator = alloc>.new(),
+            start: null,
+            visited: self.product.len(),
+            states: self.rows.len(),
+        }
+    }
+}
+
+fn explore(
+    formula: *Buchi<.A = A, .allocator = alloc>,
+    states: Slice<State>,
+    edges: Slice<Transition>,
+    entry: usize,
+    fairness: BitVec<64>,
+) -> ![AllocErr, LtlErr] Run<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    return error LtlErr.BadEntry while entry >= states.len();
+    for i in 0usize..edges.len() {
+        return error LtlErr.BadTransition while edges[i].source.* >= states.len() or edges[i].target.* >= states.len();
+    }
+    let search = Search<.A = A, .allocator = alloc>.new(formula.acceptance(), fairness);
+    search.build(states.len(), edges)!;
+    search.run(formula, states, entry)
+}
