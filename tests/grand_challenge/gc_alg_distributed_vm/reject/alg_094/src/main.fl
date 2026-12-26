@@ -1,0 +1,11 @@
+use gc_alg_distributed_vm.{Document, Stamp}
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let a = Document.new(1usize);
+    let b = Document.new(1usize);
+    let _ = a.deliver(Stamp { time: 1u64, site: 1u32 }, a.insertion(0usize, 1u8).unwrap());
+    let foreign = a.element<a.ref>(0usize).unwrap();
+    let _ = b.identity(foreign);
+    0i32
+}

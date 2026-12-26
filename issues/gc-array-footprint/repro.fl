@@ -1,0 +1,6 @@
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let bytes = Array<u8, 8192>.from_repeat(3u8);
+    bytes[8191usize].*.as(i32) - 3i32
+}

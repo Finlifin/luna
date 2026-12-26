@@ -1,0 +1,151 @@
+use alg_017.Parse;
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use meta;
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+const SAMPLE: str = "abracadabra";
+
+-- Exhaust every candidate source and length in reverse topological order.
+pure comptime fn reference(input: str) -> u64 {
+    let n = input.byte_length();
+    var cost: meta.List<u64> = [];
+    cost.push(0u64);
+    var pos = n;
+    var result = 0u64;
+    while pos > 0u64 {
+        pos -= 1u64;
+        var best = 1u64 + cost[(n - pos - 1u64).as(Integer)];
+        var longest = 0u64;
+        for j in 0u64..pos {
+            var len = 0u64;
+            while pos + len < n and input.byte(pos + len) == input.byte(j + len) {
+                len += 1u64;
+                let next = 1u64 + cost[(n - pos - len).as(Integer)];
+                if next < best {
+                    best = next;
+                }
+            }
+            if longest < len {
+                longest = len;
+            }
+        }
+        cost.push(best);
+        result = result * 16u64 + longest;
+    }
+    result * 16u64 + cost[n.as(Integer)]
+}
+
+pub const EXPECTED: u64 = reference(SAMPLE);
+
+fn evaluate(text: Slice<u8>) -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let index = Parse<.A = A, .allocator = alloc>.try_build(text)!;
+    assert(index.verify_invariants(text));
+    assert(index.get(index.len()) matches null);
+    assert(index.lpf(text.len()) matches null);
+    var i = text.len();
+    var result = 0u64;
+    while i > 0usize {
+        i -= 1usize;
+        result = result * 16u64 + index.lpf(i).unwrap().as(u64);
+    }
+    result * 16u64 + index.len().as(u64)
+}
+
+struct Example {}
+
+impl AllocationCase for Example {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        let bytes = Array<u8, 11>.from_fn(|i| SAMPLE.byte(i.as(u64)).unwrap());
+        deliver_alloc<allocator>(evaluate<A, allocator>(bytes.as_slice()))
+    }
+}
+
+struct Word {
+    data: Array<u8, 14>,
+    size: usize,
+}
+
+impl Draw for Word {
+    fn draw() -> #Random !TestErr Self {
+        let n = (Random()# % 15u64).as(usize);
+        let data = Array<u8, 14>.from_repeat(0u8);
+        for i in 0usize..n {
+            data[i].* = (Random()# % 4u64).as(u8);
+        }
+        Self { data: data, size: n }
+    }
+}
+
+struct Search {}
+
+impl NaiveOracle<Word, u64> for Search {
+    fn initial() -> Self = Self {}
+
+    fn apply(*self, word: *Word) -> u64 {
+        let storage = word.data.as_slice();
+        let bytes = storage.slice(0usize, word.size.*).unwrap();
+        evaluate<DefaultAllocator, DefaultAllocator.default>(bytes).unwrap()
+    }
+
+    fn verify_invariants(*self) -> bool = true;
+}
+
+struct Brute {}
+
+-- Forward relaxation of every legal edge, including overlapping matches.
+impl NaiveOracle<Word, u64> for Brute {
+    fn initial() -> Self = Self {}
+
+    fn apply(*self, word: *Word) -> u64 {
+        let n = word.size.*;
+        let dp = Array<usize, 15>.from_fn(|i| i);
+        var trace = 0u64;
+        var unit = 16u64;
+        for i in 0usize..n {
+            let cost = dp[i].* + 1usize;
+            dp[i + 1usize].* = dp[i + 1usize].*.min(cost);
+            var longest = 0usize;
+            for j in 0usize..i {
+                var k = 0usize;
+                while i + k < n and word.data[i + k].* == word.data[j + k].* {
+                    k += 1usize;
+                    dp[i + k].* = dp[i + k].*.min(cost);
+                }
+                longest = longest.max(k);
+            }
+            trace += unit * longest.as(u64);
+            unit *= 16u64;
+        }
+        trace + dp[n].*.as(u64)
+    }
+
+    fn verify_invariants(*self) -> bool = true;
+}
+
+pub fn run() -> u64 {
+    let result: u64 = Example.run();
+    assert(result == EXPECTED);
+    let scratch = scratch_bytes(16384usize);
+    assert(check_allocators(Example, scratch.as_slice()).unwrap() > 0usize);
+    assert(check_oracle(Search, Brute, Word, u64, .label = "ALG-017", .seed = 17u64).unwrap() matches null);
+    result
+}
+
+test exact_minimum_and_lpf {
+    assert(run() == EXPECTED);
+}
+
+test one_literal_then_overlapping_copy {
+    let bytes = Array<u8, 257>.from_repeat(0xffu8);
+    let result = Parse.build(bytes.as_slice());
+    assert(result.verify_invariants(bytes.as_slice()) and result.len() == 2usize);
+    let phrase = result.get(1usize).unwrap();
+    assert(phrase.start == 1usize and phrase.source == 0usize and phrase.len == 256usize);
+}

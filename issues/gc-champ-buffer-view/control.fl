@@ -1,0 +1,27 @@
+use std.prelude.*;
+
+struct Map {
+    nodes: Vec<usize>,
+    items: Vec<u64>,
+}
+
+impl Map {
+    pub spec fn node_view(*self) -> MemoryView = self.nodes.buffer();
+    pub spec fn payload_view(*self) -> MemoryView = self.items.buffer();
+    pub fn item(*self) -> &self.payload_view() *u64 = self.items.get_ref(0usize).unwrap();
+
+    pub fn grow_nodes(*self)
+    where
+        outcomes modify(self.nodes) and kill(self.node_view()) and std.mem.alloc_effect(DefaultAllocator.default),
+    {
+        self.nodes.reserve(32usize);
+    }
+}
+
+test independent_buffers {
+    let map = Map { nodes: Vec<usize>.new(), items: Vec<u64>.new() }
+    map.items.push(8u64);
+    let item = map.items.get_ref(0usize).unwrap();
+    map.nodes.reserve(32usize);
+    assert(item.* == 8u64);
+}

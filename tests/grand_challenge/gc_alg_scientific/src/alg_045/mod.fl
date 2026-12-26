@@ -1,0 +1,349 @@
+use builtin.math;
+use std.prelude.*;
+use std.simd.Simd;
+pub use suite.{EXPECTED, run}
+
+pub enum KrylovErr {
+    Shape,
+    Asymmetric,
+    Breakdown,
+    Budget,
+}
+
+derive Clone, Copy, Eq, Debug for KrylovErr;
+
+pub struct Budget {
+    pub steps: usize,
+    pub atol: f64,
+}
+
+derive Clone, Copy for Budget;
+
+^attrs.effects.direct_passing
+pub effect krylov_budget() -> Budget;
+
+pub effect on_iteration_residual(step: usize, norm: f64);
+
+pub struct Csr {
+    pub offsets: Slice<usize>,
+    pub columns: Slice<usize>,
+    pub values: Slice<f64>,
+}
+
+derive Clone, Copy for Csr;
+
+fn finite(x: f64) -> bool = x - x == 0.0f64;
+
+fn span(a: Slice<f64>, i: usize, width: usize) -> &a Slice<f64> {
+    a.slice(i * width, (i + 1usize) * width).unwrap()
+}
+
+fn dot(a: Slice<f64>, b: Slice<f64>) -> f64 {
+    var s = 0.0f64;
+    for i in 0usize..a.len() {
+        s += a[i].* * b[i].*;
+    }
+    s
+}
+
+fn add(dst: Slice<f64>, a: f64, v: Slice<f64>) {
+    for i in 0usize..dst.len() {
+        dst[i].* += a * v[i].*;
+    }
+}
+
+impl Csr {
+    pub fn row_values(*self, i: usize) -> &self ?Slice<f64>
+    where
+        outcomes read(self) and system(),
+    {
+        return null while i >= self.offsets.len() or i + 1usize >= self.offsets.len();
+        let data = self.values.*;
+        let rows = self.offsets.*;
+        data.slice(rows[i].*, rows[i + 1usize].*)
+    }
+
+    pub fn verify_invariants(*self, n: usize) -> bool {
+        return false while n == 0usize or n > 0x7FFF_FFFFusize or self.offsets.len() != n + 1usize or self.columns.len() != self.values.len();
+        return false while self.offsets[0usize].* != 0usize or self.offsets[n].* != self.columns.len();
+        for i in 0usize..n {
+            let start = self.offsets[i].*;
+            let end = self.offsets[i + 1usize].*;
+            return false while end < start or end > self.columns.len();
+            for j in start..end {
+                return false while not finite(self.values[j].*) or self.columns[j].* >= n;
+                return false while j > start and self.columns[j - 1usize].* >= self.columns[j].*;
+            }
+        }
+        true
+    }
+
+    fn multiply(*self, x: Slice<f64>, dst: Slice<f64>) {
+        for i in 0usize..dst.len() {
+            let row = self.row_values(i).unwrap();
+            let first = self.offsets[i].*;
+            var sum = Simd<f64, 2>.zero();
+            var p = 0usize;
+            while row.len() - p >= 2usize {
+                let pair: Array<f64, 2> = [x[self.columns[first + p].*].*, x[self.columns[first + p + 1usize].*].*];
+                let a = Simd<f64, 2>.from_slice(row.subslice_from(p).unwrap()).unwrap();
+                sum = sum.add(a.mul(Simd<f64, 2>.from_array(pair)));
+                p += 2usize;
+            }
+            var v = sum.reduce_sum();
+            if p < row.len() {
+                v += row[p].* * x[self.columns[first + p].*].*;
+            }
+            dst[i].* = v;
+        }
+    }
+
+    fn residual(*self, b: Slice<f64>, x: Slice<f64>, r: Slice<f64>) -> f64 {
+        self.multiply(x, r);
+        for i in 0usize..b.len() {
+            r[i].* = b[i].* - r[i].*;
+        }
+        math.sqrt(dot(r, r))
+    }
+
+    fn find(*self, row: usize, col: usize) -> ?usize {
+        var lo = self.offsets[row].*;
+        var hi = self.offsets[row + 1usize].*;
+        while lo < hi {
+            let mid = lo + (hi - lo) / 2usize;
+            let j = self.columns[mid].*;
+            return mid while j == col;
+            if j < col {
+                lo = mid + 1usize;
+            } else {
+                hi = mid;
+            }
+        }
+        null
+    }
+
+    -- Intersect sorted rows only to the left of the current pivot.
+    -- The lower factor lives in precisely the original CSR pattern.
+    fn factor(*self, l: Slice<f64>, n: usize) -> !KrylovErr void {
+        for i in 0usize..n {
+            let start = self.offsets[i].*;
+            let diag = self.find(i, i).ok_or(KrylovErr.Breakdown)!;
+            for k in start..self.offsets[i + 1usize].* {
+                let j = self.columns[k].*;
+                var d = self.values[k].*;
+                if j != i {
+                    let other = self.find(j, i).ok_or(KrylovErr.Asymmetric)!;
+                    return error KrylovErr.Asymmetric while d != self.values[other].*;
+                }
+                continue while j > i;
+                var p = start;
+                var q = self.offsets[j].*;
+                let end = self.find(j, j).unwrap();
+                while p < k and q < end {
+                    let a = self.columns[p].*;
+                    let b = self.columns[q].*;
+                    if a == b {
+                        d -= l[p].* * l[q].*;
+                    }
+                    if a <= b {
+                        p += 1usize;
+                    }
+                    if b <= a {
+                        q += 1usize;
+                    }
+                }
+                if k == diag {
+                    return error KrylovErr.Breakdown while d <= 0.0f64 or not finite(d);
+                    l[k].* = math.sqrt(d);
+                } else {
+                    l[k].* = d / l[end].*;
+                }
+            }
+        }
+    }
+
+    fn precondition(*self, l: Slice<f64>, r: Slice<f64>, z: Slice<f64>) {
+        for i in 0usize..r.len() {
+            let diag = self.find(i, i).unwrap();
+            var v = r[i].*;
+            for k in self.offsets[i].*..diag {
+                v -= l[k].* * z[self.columns[k].*].*;
+            }
+            z[i].* = v / l[diag].*;
+        }
+        var i = r.len();
+        while i > 0usize {
+            i -= 1usize;
+            let diag = self.find(i, i).unwrap();
+            z[i].* /= l[diag].*;
+            let v = z[i].*;
+            for k in self.offsets[i].*..diag {
+                z[self.columns[k].*].* -= l[k].* * v;
+            }
+        }
+    }
+}
+
+pub enum KrylovMethod {
+    pcg,
+    gmres(usize),
+}
+
+derive Clone, Copy for KrylovMethod;
+
+pub struct Krylov
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private scratch: Vec<f64, .A = A, .allocator = allocator>,
+}
+
+impl Krylov<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn new(n: usize, nnz: usize, method: KrylovMethod) -> !DecideAllocErr(alloc) Self {
+        deliver_alloc<alloc>(Self.try_new(n, nnz, method))
+    }
+
+    pub fn try_new(n: usize, nnz: usize, method: KrylovMethod) -> !AllocErr Self {
+        let size = required(n, nnz, method).ok_or(AllocErr.InvalidLayout)!;
+        let scratch = Vec<f64, .A = A, .allocator = alloc>.try_with_capacity(size)!;
+        for i in 0usize..size {
+            scratch.try_push(0.0f64)!;
+        }
+        Self { scratch: scratch }
+    }
+
+    pub fn solve(*self, a: Csr, b: Slice<f64>, x: Slice<f64>, method: KrylovMethod) -> #[krylov_budget, on_iteration_residual] !KrylovErr usize {
+        let cfg = krylov_budget()#;
+        let n = b.len();
+        return error KrylovErr.Shape while n != x.len() or not a.verify_invariants(n) or not finite(cfg.atol) or cfg.atol < 0.0f64;
+        let size = required(n, a.values.len(), method).ok_or(KrylovErr.Shape)!;
+        return error KrylovErr.Shape while size > self.scratch.len();
+        let w = self.scratch.as_slice();
+        method match {
+            .pcg => pcg(a, b, x, cfg, w)#,
+            .gmres(m) => gmres(a, b, x, cfg, w, m)#,
+        }
+    }
+}
+
+fn required(n: usize, nnz: usize, method: KrylovMethod) -> ?usize {
+    return null while n > 0x7FFF_FFFFusize;
+    method match {
+        .pcg => nnz.checked_add(4usize * n),
+        .gmres(m) => {
+            return null while m == 0usize or m > n;
+            (m + 2usize) * n + (m + 1usize) * (m + 3usize)
+        },
+    }
+}
+
+fn pcg(a: Csr, b: Slice<f64>, x: Slice<f64>, cfg: Budget, w: Slice<f64>) -> #on_iteration_residual !KrylovErr usize {
+    let n = b.len();
+    let r = span(w, 0usize, n);
+    let z = span(w, 1usize, n);
+    let p = span(w, 2usize, n);
+    let v = span(w, 3usize, n);
+    let l = w.subslice_from(4usize * n).unwrap();
+    a.factor(l, n)!;
+    let initial = a.residual(b, x, r);
+    return error KrylovErr.Breakdown while not finite(initial);
+    on_iteration_residual(0usize, initial)#;
+    return 0usize while initial <= cfg.atol;
+    var prev = 1.0f64;
+    for step in 0usize..cfg.steps {
+        a.precondition(l, r, z);
+        let rho = dot(r, z);
+        return error KrylovErr.Breakdown while rho <= 0.0f64 or not finite(rho);
+        for j in 0usize..n {
+            p[j].* = if step == 0usize { z[j].* } else { z[j].* + rho / prev * p[j].* }
+        }
+        a.multiply(p, v);
+        let denom = dot(p, v);
+        return error KrylovErr.Breakdown while denom <= 0.0f64 or not finite(denom);
+        add(x, rho / denom, p);
+        let norm = a.residual(b, x, r);
+        return error KrylovErr.Breakdown while not finite(norm);
+        on_iteration_residual(step + 1usize, norm)#;
+        return step + 1usize while norm <= cfg.atol;
+        prev = rho;
+    }
+    error KrylovErr.Budget
+}
+
+fn gmres(a: Csr, b: Slice<f64>, x: Slice<f64>, cfg: Budget, w: Slice<f64>, m: usize) -> #on_iteration_residual !KrylovErr usize {
+    let n = b.len();
+    let r = span(w, m + 1usize, n);
+    let h = w.subslice_from((m + 2usize) * n).unwrap();
+    let c = span(h, m, m + 1usize);
+    let s = span(h, m + 1usize, m + 1usize);
+    let g = span(h, m + 2usize, m + 1usize);
+    var steps = 0usize;
+    var beta = a.residual(b, x, r);
+    return error KrylovErr.Breakdown while not finite(beta);
+    on_iteration_residual(steps, beta)#;
+    while beta > cfg.atol {
+        return error KrylovErr.Budget while steps >= cfg.steps;
+        let start = span(w, 0usize, n);
+        for i in 0usize..n {
+            start[i].* = r[i].* / beta;
+        }
+        g[0usize].* = beta;
+        var k = 0usize;
+        while k < m and steps < cfg.steps {
+            let v = span(w, k + 1usize, n);
+            let col = span(h, k, m + 1usize);
+            a.multiply(span(w, k, n), v);
+            for i in 0usize..(k + 1usize) {
+                col[i].* = 0.0f64;
+            }
+            for pass in 0usize..2usize {
+                for i in 0usize..(k + 1usize) {
+                    let u = span(w, i, n);
+                    let p = dot(v, u);
+                    col[i].* += p;
+                    add(v, -p, u);
+                }
+            }
+            let tail = math.sqrt(dot(v, v));
+            if tail > 0.0f64 {
+                for i in 0usize..n {
+                    v[i].* /= tail;
+                }
+            }
+            for i in 0usize..k {
+                let p = col[i].*;
+                let q = col[i + 1usize].*;
+                col[i].* = c[i].* * p + s[i].* * q;
+                col[i + 1usize].* = c[i].* * q - s[i].* * p;
+            }
+            let d = col[k].*;
+            let length = math.sqrt(d * d + tail * tail);
+            return error KrylovErr.Breakdown while not finite(length) or length == 0.0f64;
+            c[k].* = d / length;
+            s[k].* = tail / length;
+            col[k].* = length;
+            g[k + 1usize].* = -s[k].* * g[k].*;
+            g[k].* *= c[k].*;
+            k += 1usize;
+            steps += 1usize;
+            let estimate = math.abs(g[k].*);
+            break while estimate <= cfg.atol or tail == 0.0f64 or k == m or steps == cfg.steps;
+            on_iteration_residual(steps, estimate)#;
+        }
+        while k > 0usize {
+            k -= 1usize;
+            let col = span(h, k, m + 1usize);
+            let y = g[k].* / col[k].*;
+            for i in 0usize..k {
+                g[i].* -= y * col[i].*;
+            }
+            add(x, y, span(w, k, n));
+        }
+        beta = a.residual(b, x, r);
+        return error KrylovErr.Breakdown while not finite(beta);
+        on_iteration_residual(steps, beta)#;
+    }
+    steps
+}

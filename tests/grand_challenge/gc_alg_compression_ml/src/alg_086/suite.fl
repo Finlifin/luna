@@ -1,0 +1,229 @@
+use alg_086.{Chain, ChainErr}
+use builtin.math;
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+pure comptime fn reference() -> u64 {
+    var best = 0u64;
+    var path = 0u64;
+    for i in 0u64..2u64 {
+        for j in 0u64..2u64 {
+            for k in 0u64..2u64 {
+                let a = if i == 0u64 { 9u64 } else { 1u64 }
+                let b = if j == 1u64 { 9u64 } else { 1u64 }
+                let c = if k == 0u64 { 9u64 } else { 1u64 }
+                if a * b * c > best {
+                    best = a * b * c;
+                    path = 100u64 * (i + 1u64) + 10u64 * (j + 1u64) + k + 1u64;
+                }
+            }
+        }
+    }
+    best * 1000u64 + path
+}
+
+pub const EXPECTED: u64 = reference();
+
+struct Fixture {}
+
+fn evaluate() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let t = Chain<.A = A, .allocator = alloc>.try_new(2usize, 2usize, 3usize)!;
+    let w = Array<f64, 10>.from_repeat(0.0);
+    w[6usize].* = math.log(9.0f64);
+    w[9usize].* = math.log(9.0f64);
+    let x: Array<usize, 3> = [0, 1, 0];
+    t.set(w.as_slice()).unwrap();
+    let r = t.infer(x.as_slice()).unwrap();
+    assert(t.verify_invariants());
+    let p = t.decoded();
+    var seq = 0u64;
+    for i in 0usize..3usize {
+        seq = seq * 10u64 + p[i].*.as(u64) + 1u64;
+    }
+    let old = t.loss(x.as_slice(), x.as_slice(), 0.01).unwrap();
+    assert(t.lbfgs(x.as_slice(), x.as_slice(), 0.01, 8usize).unwrap() < old);
+    let m = t.baum_welch(x.as_slice(), 0.01).unwrap();
+    assert(m.log_partition <= 0.0 and t.verify_invariants());
+    (math.exp(r.best) + 0.5).as(u64) * 1000u64 + seq
+}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(evaluate<A, allocator>())
+    }
+}
+
+struct Input {
+    w: Array<f64, 10>,
+    x: Array<usize, 3>,
+}
+
+impl Draw for Input {
+    fn draw() -> #Random !TestErr Self {
+        let w = Array<f64, 10>.from_repeat(0.0);
+        let x = Array<usize, 3>.from_repeat(0usize);
+        for i in 0usize..10usize {
+            w[i].* = ((Random()# % 17u64).as(i32) - 8i32).as(f64) / 4.0;
+        }
+        for i in 0usize..3usize {
+            x[i].* = (Random()# % 2u64).as(usize);
+        }
+        Self { w: w, x: x }
+    }
+}
+
+struct Stats {
+    z: i64,
+    best: i64,
+    post: Array<i64, 3>,
+}
+
+derive Clone, Copy, Eq for Stats;
+
+fn fixed(x: f64) -> i64 = ((x + 32.0) * 1.0e6 + 0.5).as(i64);
+
+struct Dynamic {
+    valid: bool,
+}
+
+impl NaiveOracle<Input, Stats> for Dynamic {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, s: *Input) -> Stats {
+        let t = Chain.new(2usize, 2usize, 3usize);
+        t.set(s.w.as_slice()).unwrap();
+        let r = t.infer(s.x.as_slice()).unwrap();
+        let p = t.marginal();
+        let post = Array<i64, 3>.from_fn(|i| fixed(math.exp(p[2usize * i].*)));
+        self.valid.* = t.verify_invariants() and r.best <= r.log_partition;
+        Stats { z: fixed(r.log_partition), best: fixed(r.best), post: post }
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct Paths {
+    valid: bool,
+}
+
+impl NaiveOracle<Input, Stats> for Paths {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, s: *Input) -> Stats {
+        let sums = Array<f64, 3>.from_repeat(0.0);
+        var z = 0.0f64;
+        var best = -f64.MAX;
+        for i in 0usize..2usize {
+            for j in 0usize..2usize {
+                for k in 0usize..2usize {
+                    let score =
+                        s.w[i].*
+                            + s.w[2usize + i + j * 2usize].*
+                            + s.w[2usize + j + k * 2usize].*
+                            + s.w[6usize + 2usize * i + s.x[0usize].*].*
+                            + s.w[6usize + 2usize * j + s.x[1usize].*].*
+                            + s.w[6usize + 2usize * k + s.x[2usize].*].*;
+                    let mass = math.exp(score);
+                    if i == 0usize {
+                        sums[0usize].* += mass;
+                    }
+                    if j == 0usize {
+                        sums[1usize].* += mass;
+                    }
+                    if k == 0usize {
+                        sums[2usize].* += mass;
+                    }
+                    z += mass;
+                    best = best.max(score);
+                }
+            }
+        }
+        let levels = Array<i64, 3>.from_repeat(0i64);
+        for t in 0usize..3usize {
+            if sums[t].* > z or sums[t].* < 0.0 {
+                self.valid.* = false;
+            }
+            levels[t].* = fixed(sums[t].* / z);
+        }
+        Stats { z: fixed(math.log(z)), best: fixed(best), post: levels }
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+pub fn run() -> u64 {
+    let buf = scratch_bytes(32768usize);
+    assert(check_allocators(Fixture, buf.as_slice()).unwrap() > 0usize);
+    assert(check_oracle(Dynamic, Paths, Input, Stats, .label = "ALG-086", .seed = 86u64).unwrap() matches null);
+    let ans: u64 = Fixture.run();
+    assert(ans == EXPECTED);
+    ans
+}
+
+test enumerated_paths {
+    assert(run() == 729121u64);
+}
+
+test forward_backward_and_underflow {
+    let w = Array<f64, 24>.from_repeat(-1000.0);
+    let x = Array<usize, 64>.from_repeat(0usize);
+    let t = Chain.new(4usize, 1usize, 64usize);
+    t.set(w.as_slice()).unwrap();
+    let r = t.infer(x.as_slice()).unwrap();
+    assert((r.log_partition - 64.0 * (math.log(4.0f64) - 2000.0)).abs() < 1.0e-8);
+    assert(t.verify_invariants());
+    assert(r.best == -128000.0);
+    x[60usize].* = 1usize;
+    assert(t.infer(x.as_slice()) matches error ChainErr.Domain);
+}
+
+test adjoint_against_central_differences {
+    let w = Array<f64, 10>.from_fn(|i| i.as(f64) / 10.0);
+    let x: Array<usize, 4> = [0, 1, 0, 1];
+    let y: Array<usize, 4> = [1, 1, 0, 0];
+    let t = Chain.new(2usize, 2usize, 4usize);
+    for j in 0usize..10usize {
+        t.set(w.as_slice()).unwrap();
+        let _ = t.loss(x.as_slice(), y.as_slice(), 0.25).unwrap();
+        let g = t.derivative(j).unwrap();
+        let old = w[j].*;
+        w[j].* = old + 1.0e-5;
+        t.set(w.as_slice()).unwrap();
+        let a = t.loss(x.as_slice(), y.as_slice(), 0.25).unwrap();
+        w[j].* = old - 1.0e-5;
+        t.set(w.as_slice()).unwrap();
+        let b = t.loss(x.as_slice(), y.as_slice(), 0.25).unwrap();
+        w[j].* = old;
+        assert(((a - b) / 2.0e-5 - g).abs() < 1.0e-8);
+    }
+}
+
+test smoothed_em_and_chain_training {
+    let x: Array<usize, 6> = [0, 1, 0, 1, 0, 1];
+    let t = Chain.new(2usize, 2usize, 6usize);
+    let w = Array<f64, 10>.from_repeat(math.log(0.5f64));
+    w[6usize].* = math.log(0.8f64);
+    w[7usize].* = math.log(0.2f64);
+    w[8usize].* = math.log(0.2f64);
+    w[9usize].* = math.log(0.8f64);
+    t.set(w.as_slice()).unwrap();
+    let old = t.infer(x.as_slice()).unwrap();
+    let updated = t.baum_welch(x.as_slice(), 0.0001).unwrap();
+    assert(updated.log_partition > old.log_partition);
+    for i in 0usize..2usize {
+        let j = 2usize + i;
+        assert((math.exp(t.coefficient(j).unwrap()) + math.exp(t.coefficient(j + 2usize).unwrap()) - 1.0).abs() < 1.0e-12);
+    }
+    let start = t.loss(x.as_slice(), x.as_slice(), 0.01).unwrap();
+    let trained = t.lbfgs(x.as_slice(), x.as_slice(), 0.01, 12usize).unwrap();
+    assert(trained < start and trained < 0.1);
+    let decoded = t.decoded();
+    assert(decoded == x.as_slice());
+}

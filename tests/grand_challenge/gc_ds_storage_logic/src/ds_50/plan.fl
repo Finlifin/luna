@@ -1,0 +1,95 @@
+use meta;
+use std.prelude.*;
+
+-- A declaration names the variables of a binary clause. Field
+-- order in the reflected scope determines the global join order.
+pub struct Term {
+    relation: u8,
+    left: Symbol,
+    right: Symbol,
+}
+
+pub pure comptime fn term(relation: u8, left: Symbol, right: Symbol) -> Term {
+    Term { relation: relation, left: left, right: right }
+}
+
+struct Atom {
+    relation: u8,
+    first: usize,
+    second: usize,
+    reverse: bool,
+}
+
+derive Clone, Copy for Atom;
+
+impl Atom {
+    fn root(self) -> usize {
+        let base = self.relation.as(usize) * 2usize;
+        if self.reverse { base + 1usize } else { base }
+    }
+}
+
+pub struct Pattern {
+    atoms: Array<Atom, 8>,
+    count: usize,
+    arity: usize,
+}
+
+derive Clone, Copy for Pattern;
+
+pure comptime fn resolve(names: meta.List<Symbol>, name: Symbol) -> usize {
+    let index? = names.index_of(name) else { meta.compilation.err("unbound Datalog variable") }
+    index.as(usize)
+}
+
+impl Pattern {
+    pub pure comptime fn compile(scope: Type, body: meta.List<Term>) -> Self {
+        let names = meta.reflection.struct_field_names(scope);
+        let types = meta.reflection.struct_field_types(scope);
+        if names.len() < 1 or names.len() > 8 or body.len() < 1 or body.len() > 8 {
+            meta.compilation.err("expected one to eight Datalog variables and body atoms")
+        }
+        for i in 0..names.len() {
+            if types[i] != u32 {
+                meta.compilation.err("Datalog fields must have type u32")
+            }
+            var used = false;
+            for clause in body {
+                if clause.left == names[i] or clause.right == names[i] {
+                    used = true;
+                }
+            }
+            if not used {
+                meta.compilation.err("Datalog field has no binding atom")
+            }
+        }
+        var ops: meta.List<Atom> = [];
+        for clause in body {
+            let x = resolve(names, clause.left);
+            let y = resolve(names, clause.right);
+            let first = if x <= y { x } else { y }
+            let second = if x <= y { y } else { x }
+            ops.push(Atom { relation: clause.relation, first: first, second: second, reverse: x > y });
+        }
+        while ops.len() < 8 {
+            ops.push(ops[0]);
+        }
+        Self { atoms: Array<Atom, 8>.from_comptime_list(ops), count: body.len().as(usize), arity: names.len().as(usize) }
+    }
+}
+
+pub struct Rule {
+    relation: u8,
+    left: usize,
+    right: usize,
+    body: Pattern,
+}
+
+derive Clone, Copy for Rule;
+
+impl Rule {
+    pub pure comptime fn compile(scope: Type, head: Term, body: meta.List<Term>) -> Self {
+        let names = meta.reflection.struct_field_names(scope);
+        Self { relation: head.relation, left: resolve(names, head.left), right: resolve(names, head.right), body: Pattern.compile(scope, body) }
+    }
+}

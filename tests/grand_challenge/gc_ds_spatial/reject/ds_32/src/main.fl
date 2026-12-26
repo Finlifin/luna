@@ -1,0 +1,12 @@
+use gc_ds_spatial.{Facet, Kirkpatrick, PlanarPoint}
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let p = [PlanarPoint { x: 0i32, y: 0i32 }, PlanarPoint { x: 1i32, y: 0i32 }, PlanarPoint { x: 0i32, y: 1i32 }];
+    let f = [Facet { a: 0usize, b: 1usize, c: 2usize, zone: 0usize, edges: 7u8 }];
+    let map = Kirkpatrick.build(p.as_slice(), f.as_slice()).unwrap();
+    let other = Kirkpatrick.build(p.as_slice(), f.as_slice()).unwrap();
+    let loc = map.locate<map.ref>(p[0usize].*).unwrap();
+    let _ = other.triangle<map.ref>(loc);
+    0i32
+}

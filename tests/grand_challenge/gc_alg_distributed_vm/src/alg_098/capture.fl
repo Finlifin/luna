@@ -1,0 +1,80 @@
+use alg_098.{Call, Linearization, Register, RegisterOp}
+use std.prelude.*;
+use std.sync.{Arc, AtomicOrdering, AtomicU64, Barrier, Send, Sync}
+use std.thread;
+
+struct Shared {
+    clock: AtomicU64,
+    value: AtomicU64,
+    gate: Barrier,
+}
+
+-- All shared fields are independently synchronized, and the Arc keeps
+-- the entire allocation alive until both workers have returned.
+unsafe impl Send for Shared {}
+
+unsafe impl Sync for Shared {}
+
+struct Observation {
+    begin: u64,
+    end: u64,
+    old: u64,
+}
+
+-- Only owned scalar measurements cross the join.
+unsafe impl Send for Observation {}
+
+fn worker(shared: Arc<Shared>) -> Vec<Observation> {
+    let records = Vec<Observation>.with_capacity(33usize);
+
+    -- SAFETY: shared stays alive for the entire measurement. Operations
+    -- on the referent use only atomic methods and the reusable barrier.
+    let target = unsafe { shared.as_ptr() }
+    for i in 0usize..33usize {
+        let begin = target.clock.fetch_add(1u64, AtomicOrdering.seq_cst);
+        let _ = target.gate.wait();
+        let old = target.value.fetch_add(1u64, AtomicOrdering.acq_rel);
+        let end = target.clock.fetch_add(1u64, AtomicOrdering.seq_cst);
+        records.push(Observation { begin: begin, end: end, old: old });
+    }
+    records
+}
+
+fn capture() {
+    let shared = Arc<Shared>.new(Shared { clock: AtomicU64.new(0u64), value: AtomicU64.new(0u64), gate: Barrier.new(2usize) });
+    let a = thread.spawn_with(shared.clone(), worker)! {
+        _ => abort(),
+    }
+    let b = thread.spawn_with(shared.clone(), worker)! {
+        _ => abort(),
+    }
+    let first = a.join()! {
+        _ => abort(),
+    }
+    let second = b.join()! {
+        _ => abort(),
+    }
+    assert(first.len() == 33usize and second.len() == 33usize and shared.strong_count() == 1usize);
+    let history = Vec<Call<RegisterOp, ?u64>>.with_capacity(66usize);
+    for i in 0usize..33usize {
+        let left = first[i];
+        let right = second[i];
+        assert(left.begin.* < right.end.* and right.begin.* < left.end.*);
+        history.push(Call<RegisterOp, ?u64> { invoke_t: left.begin.*, resp_t: left.end.*, op: .fetch_add(1u64), res: left.old.* });
+    }
+    for i in 0usize..33usize {
+        let right = second[i];
+        history.push(Call<RegisterOp, ?u64> { invoke_t: right.begin.*, resp_t: right.end.*, op: .fetch_add(1u64), res: right.old.* });
+    }
+    let order = Linearization.check(Register, 0u64, history.as_slice()).unwrap();
+    assert(order.linearizable() and order.len() == 66usize);
+    assert(order.verify_invariants(Register, 0u64, history.as_slice()));
+    for i in 0usize..66usize {
+        assert(history[order.at(i).unwrap()].res.*.unwrap() == i.as(u64));
+    }
+
+    -- No counter can return 66 in 66 unit increments starting at zero.
+    history[65usize].res.* = 66u64;
+    let tampered = Linearization.check(Register, 0u64, history.as_slice()).unwrap();
+    assert(not tampered.linearizable() and tampered.verify_invariants(Register, 0u64, history.as_slice()));
+}

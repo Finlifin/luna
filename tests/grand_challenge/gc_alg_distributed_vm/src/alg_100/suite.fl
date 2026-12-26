@@ -1,0 +1,154 @@
+use alg_100.{Inst, Machine, Shade, Value, VmErr, checked}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+pure comptime fn expected() -> u64 {
+    let a = 19u64;
+    a + 23u64
+}
+
+pub const EXPECTED: u64 = expected();
+
+fn op(code: u8, d: usize, x: usize, y: usize) -> Inst = Inst { op: code, d: d, x: x, y: y }
+
+struct Fixture {}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        let vm = Machine<.A = A, .allocator = allocator>.new(2usize)!;
+        vm.load(0usize, Value.integer(19i64).unwrap()).unwrap();
+        vm.load(1usize, Value.integer(23i64).unwrap()).unwrap();
+        vm.execute(op(0x52u8, 2usize, 0usize, 1usize)).unwrap();
+        let dead = vm.read(2usize);
+        vm.execute(op(0x52u8, 3usize, 2usize, 1usize)).unwrap();
+        vm.execute(op(0xFAu8, 2usize, 0usize, 0usize)).unwrap();
+        vm.begin_gc();
+        assert(vm.white(dead));
+        vm.execute(op(0xA3u8, 0usize, 3usize, 0usize)).unwrap();
+        assert(not vm.white(dead));
+        while vm.active() {
+            vm.tick();
+            assert(vm.verify_invariants());
+        }
+        assert(vm.live(dead));
+        assert(vm.execute(op(0x52u8, 2usize, 0usize, 1usize)) matches error VmErr.Full);
+        vm.begin_gc();
+        while vm.active() {
+            vm.tick();
+            assert(vm.verify_invariants());
+        }
+        assert(not vm.live(dead));
+        vm.execute(op(0x52u8, 2usize, 0usize, 1usize)).unwrap();
+        assert(not vm.live(dead) and vm.read(2usize).slot() == dead.slot());
+        vm.execute(op(0x24u8, 4usize, 3usize, 0usize)).unwrap();
+        vm.execute(op(0xDBu8, 5usize, 2usize, 0usize)).unwrap();
+        vm.execute(op(0x88u8, 6usize, 4usize, 5usize)).unwrap();
+        vm.read(6usize).as_int().unwrap().as(u64)
+    }
+}
+
+struct Action {
+    kind: u64,
+    value: i64,
+}
+
+impl Draw for Action {
+    fn draw() -> #Random !TestErr Self {
+        Self { kind: Random()# % 5u64, value: (Random()# % 10000u64).as(i64) - 5000i64 }
+    }
+}
+
+struct HeapList {
+    vm: Machine,
+}
+
+impl NaiveOracle<Action, i64> for HeapList {
+    fn initial() -> Self = Self { vm: Machine.new(48usize) }
+
+    fn apply(*self, event: *Action) -> i64 {
+        let m = self.vm;
+        if not m.active() {
+            m.begin_gc();
+        }
+        m.load(0usize, Value.integer(event.value.*).unwrap()).unwrap();
+        let empty = m.read(1usize) == Value.none();
+        if event.kind.* == 0u64 {
+            m.execute(op(0x52u8, 1usize, 0usize, 1usize)).unwrap();
+        } else if event.kind.* == 1u64 and not empty {
+            m.execute(op(0xDBu8, 1usize, 1usize, 0usize)).unwrap();
+        } else if event.kind.* == 2u64 and not empty {
+            m.execute(op(0xA3u8, 0usize, 1usize, 0usize)).unwrap();
+        } else if event.kind.* == 3u64 {
+            m.execute(op(0xFAu8, 1usize, 0usize, 0usize)).unwrap();
+        } else {
+            m.tick();
+        }
+        return 0i64 while m.read(1usize) == Value.none();
+        m.execute(op(0x24u8, 2usize, 1usize, 0usize)).unwrap();
+        m.read(2usize).as_int().unwrap()
+    }
+
+    fn verify_invariants(*self) -> bool = self.vm.verify_invariants();
+}
+
+struct StackList {
+    data: Array<i64, 512>,
+    n: usize,
+}
+
+impl NaiveOracle<Action, i64> for StackList {
+    fn initial() -> Self = Self { data: Array<i64, 512>.from_repeat(0i64), n: 0usize }
+
+    fn apply(*self, event: *Action) -> i64 {
+        if event.kind.* == 0u64 {
+            self.data[self.n.*].* = event.value.*;
+            self.n.* += 1usize;
+        } else if event.kind.* == 1u64 and self.n.* > 0usize {
+            self.n.* -= 1usize;
+        } else if event.kind.* == 2u64 and self.n.* > 0usize {
+            self.data[self.n.* - 1usize].* = event.value.*;
+        } else if event.kind.* == 3u64 {
+            self.n.* = 0usize;
+        }
+        if self.n.* == 0usize { 0i64 } else { self.data[self.n.* - 1usize].* }
+    }
+
+    fn verify_invariants(*self) -> bool = self.n.* <= 512usize;
+}
+
+pub fn run() -> u64 {
+    assert(Type.size_of(?Shade) == Type.size_of(Shade) and Type.size_of(Value) == 8usize);
+    let scratch = scratch_bytes(65536usize);
+    assert(check_allocators(Fixture, scratch.as_slice()).unwrap() > 0usize);
+    assert(check_oracle(HeapList, StackList, Action, i64, .seed = 100u64, .label = "ALG-100").unwrap() matches null);
+    let v = Fixture.run();
+    assert(v == EXPECTED);
+    v
+}
+
+test mutation {
+    assert(run() == 42u64);
+}
+
+test tags {
+    const BAD: bool = checked([Inst { op: 0x41u8, d: 0usize, x: 1usize, y: 0usize }]);
+    assert(not BAD);
+    assert(Value.integer(140737488355328i64) matches null);
+    assert(Value.integer(-140737488355328i64).unwrap().as_int().unwrap() == -140737488355328i64);
+    assert(Value.flag(true).as_bool().unwrap());
+    assert(Value.number(-0.0f64).as_number().unwrap()'bitvec.as(u64) == 0x8000000000000000u64);
+    assert(Value.number(f64.NAN).as_number() matches _?);
+    let vm = Machine.new(2usize);
+    vm.load(0usize, Value.number(-1.75f64)).unwrap();
+    vm.load(1usize, Value.number(2.5f64)).unwrap();
+    vm.execute(op(0x88u8, 2usize, 0usize, 1usize)).unwrap();
+    assert(vm.read(2usize).as_number().unwrap() == 0.75f64);
+    assert(vm.execute(op(0x41u8, 1usize, 0usize, 1usize)) matches error VmErr.InvalidCode);
+}

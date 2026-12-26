@@ -1,0 +1,234 @@
+use soa_kit.{SoaRecord, SoaVec}
+use std.mem.deliver_domain_alloc;
+use std.prelude.*;
+pub use suite.{EXPECTED, run}
+
+pub struct CostArc {
+    pub tail: usize,
+    pub head: usize,
+    pub capacity: u64,
+    pub cost: i32,
+}
+
+derive Clone, Copy, Eq for CostArc;
+
+pub enum FlowInfeasibleErr {
+    IndexSpace,
+    BadEndpoint { index: usize },
+    Imbalance { net: i128 },
+    InsufficientCapacity,
+    PriceOverflow,
+    FlowLength,
+    AboveCapacity { index: usize },
+    Conservation { vertex: usize },
+    NegativeCycle,
+}
+
+derive Clone, Copy, Eq, Debug for FlowInfeasibleErr;
+
+struct Vertex {
+    supply: i64,
+    first: ?u32,
+    cursor: ?u32,
+    active: ?usize,
+    price: i128,
+    excess: i128,
+}
+
+struct Residual {
+    tail: usize,
+    head: usize,
+    cost: i128,
+    capacity: u64,
+    next: ?u32,
+    fixed: bool,
+}
+
+derive Clone, Copy, SoaRecord for Residual;
+
+enum State {
+    fixed,
+    empty,
+    open,
+}
+
+derive Clone, Copy, Eq for State;
+
+pure comptime fn Payload(tag: Symbol) -> Type {
+    tag match {
+        .fixed or .empty => void,
+        .open => u64,
+        _ => NoReturn,
+    }
+}
+
+impl VariantPatternView for Residual {
+    assoc Tag: Type = State;
+    assoc View: pure comptime fn(Symbol) -> Type = Payload;
+
+    fn variant_pattern_view_tag(*self) -> State {
+        when {
+            self.fixed.* => .fixed,
+            self.capacity.* == 0u64 => .empty,
+            else => .open,
+        }
+    }
+
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
+        inline if tag == .open { self.capacity.* } else { () }
+    }
+}
+
+-- Both projections use the same immutable copy of the residual row.
+unsafe impl StableVariantPatternView for Residual {}
+
+pure fn reverse(i: usize) -> usize = i.as(u32)'bitvec.xor(1u32'bitvec).as(usize);
+
+pub struct MinCostFlow
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    vertices: Vec<Vertex, .A = A, .allocator = allocator>,
+    edges: SoaVec<Residual, .A = A, .allocator = allocator>,
+    limits: Vec<u64, .A = A, .allocator = allocator>,
+    scale: i128,
+    stages: usize,
+    fixings: usize,
+}
+
+impl use scaling.refinement;
+impl use certificate.validation;
+
+impl MinCostFlow<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn solve(supply: Slice<i64>, arcs: Slice<CostArc>) -> !DecideAllocErr(alloc) !FlowInfeasibleErr Self {
+        deliver_domain_alloc<alloc>(FlowInfeasibleErr, Self.try_solve(supply, arcs))
+    }
+
+    pub fn try_solve(supply: Slice<i64>, arcs: Slice<CostArc>) -> ![AllocErr, FlowInfeasibleErr] Self {
+        let graph = Self.initialize(supply, arcs, null)!;
+        graph.optimize()!;
+        for i in graph.limits.len()..(graph.edges.len() / 2usize) {
+            return error FlowInfeasibleErr.InsufficientCapacity while graph.capacity(i * 2usize + 1usize) != 0u64;
+        }
+        graph.certify_prices()!;
+        graph
+    }
+
+    -- Independently check a proposed flow without optimizing it. A
+    -- negative residual cycle means the proposal can still be improved.
+    pub fn certify(supply: Slice<i64>, arcs: Slice<CostArc>, flow: Slice<u64>) -> !DecideAllocErr(alloc) !FlowInfeasibleErr Self {
+        deliver_domain_alloc<alloc>(FlowInfeasibleErr, Self.try_certify(supply, arcs, flow))
+    }
+
+    pub fn try_certify(supply: Slice<i64>, arcs: Slice<CostArc>, flow: Slice<u64>) -> ![AllocErr, FlowInfeasibleErr] Self {
+        return error FlowInfeasibleErr.FlowLength while flow.len() != arcs.len();
+        let graph = Self.initialize(supply, arcs, flow)!;
+        graph.certify_prices()!;
+        graph
+    }
+
+    fn initialize(supply: Slice<i64>, arcs: Slice<CostArc>, candidate: ?Slice<u64>) -> ![AllocErr, FlowInfeasibleErr] Self {
+        let n = supply.len();
+        return error FlowInfeasibleErr.IndexSpace while n > 0x80000000usize or arcs.len() > 0x80000000usize - n;
+        var net = 0i128;
+        var artificial = 0usize;
+        for i in 0usize..n {
+            net += supply[i].*.as(i128);
+            if supply[i].* != 0i64 and candidate == null {
+                artificial += 1usize;
+            }
+        }
+        return error FlowInfeasibleErr.Imbalance { net: net } while net != 0i128;
+        var bound = 0i128;
+        for i in 0usize..arcs.len() {
+            let arc = arcs[i].*;
+            return error FlowInfeasibleErr.BadEndpoint { index: i } while arc.tail >= n or arc.head >= n;
+            let c = arc.cost.as(i128);
+            bound = bound.max(c.max(-c));
+        }
+        let graph = Self {
+            vertices: Vec<Vertex, .A = A, .allocator = alloc>.try_with_capacity(n + 1usize)!,
+            edges: SoaVec<Residual, .A = A, .allocator = alloc>.try_with_capacity(2usize * (arcs.len() + artificial))!,
+            limits: Vec<u64, .A = A, .allocator = alloc>.try_with_capacity(arcs.len())!,
+            scale: n.as(i128) + 2i128,
+            stages: 0usize,
+            fixings: 0usize,
+        }
+        for i in 0usize..=n {
+            let b = if i == n { 0i64 } else { supply[i].* }
+            graph.vertices.try_push(Vertex { supply: b, first: null, cursor: null, active: null, price: 0i128, excess: 0i128 })!;
+        }
+        for i in 0usize..arcs.len() {
+            let a = arcs[i].*;
+            let sent = candidate match {
+                values? => values[i].*,
+                null => 0u64,
+            }
+            return error FlowInfeasibleErr.AboveCapacity { index: i } while sent > a.capacity;
+            graph.limits.try_push(a.capacity)!;
+            graph.pair(a.tail, a.head, a.capacity, a.cost.as(i128), sent)!;
+        }
+
+        -- Start from a feasible star. Eliminating one unit of artificial
+        -- flow saves more than any simple path of original arcs can cost.
+        if artificial > 0usize {
+            let penalty = (n.as(i128) + 1i128) * bound + 1i128;
+            for i in 0usize..n {
+                let b = supply[i].*.as(i128);
+                if b > 0i128 {
+                    graph.pair(i, n, b.as(u64), penalty, b.as(u64))!;
+                }
+                if b < 0i128 {
+                    graph.pair(n, i, (-b).as(u64), penalty, (-b).as(u64))!;
+                }
+            }
+        }
+        graph
+    }
+
+    fn pair(*self, u: usize, v: usize, capacity: u64, cost: i128, sent: u64) -> !AllocErr void {
+        self.arc(u, v, capacity - sent, cost)!;
+        self.arc(v, u, sent, -cost)!;
+    }
+
+    fn arc(*self, u: usize, v: usize, capacity: u64, cost: i128) -> !AllocErr void {
+        let id = self.edges.len().as(u32);
+        let row = Residual { tail: u, head: v, cost: cost, capacity: capacity, next: self.vertices[u].first.*, fixed: false }
+        self.edges.try_push(row)!;
+        self.vertices[u].first.* = id;
+    }
+
+    fn capacity(*self, i: usize) -> u64 = self.edges.col_get(.capacity, i).unwrap();
+
+    pub fn flow(*self, index: usize) -> ?u64 {
+        return null while index >= self.limits.len();
+        self.capacity(2usize * index + 1usize)
+    }
+
+    pub fn phases(*self) -> usize = self.stages.*;
+    pub fn fixed_arcs(*self) -> usize = self.fixings.*;
+
+    -- At most 2^31 arcs, each contributing at most 2^95 in magnitude.
+    pub fn cost(*self) -> i128 {
+        var total = 0i128;
+        for i in 0usize..self.limits.len() {
+            total += self.edges.col_get(.cost, i * 2usize).unwrap() * self.capacity(i * 2usize + 1usize).as(i128);
+        }
+        total
+    }
+}
+
+test bounded_negative_cycle {
+    let network: Array<CostArc, 3> =
+        [
+            CostArc { tail: 0, head: 1, capacity: 4, cost: 1 },
+            CostArc { tail: 1, head: 0, capacity: 2, cost: -5 },
+            CostArc { tail: 1, head: 1, capacity: 3, cost: -2 },
+        ];
+    let supply: Array<i64, 2> = [1, -1];
+    let result = MinCostFlow.solve(supply.as_slice(), network.as_slice()).unwrap();
+    assert(result.cost() == -13i128 and result.verify_invariants());
+    assert(result.flow(0usize).unwrap() == 3u64);
+}

@@ -1,0 +1,9 @@
+use gc_ds_graphs.Promotion;
+
+fn abandon(pending: Promotion) -> i32 {
+    0i32
+}
+
+pub fn main() -> i32 {
+    0i32
+}

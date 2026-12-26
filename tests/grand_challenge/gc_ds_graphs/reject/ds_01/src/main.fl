@@ -1,0 +1,12 @@
+use gc_ds_graphs.{Affine, LinkCut}
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let first = LinkCut.new();
+    let second = LinkCut.new();
+    let _ = first.push(Affine.identity());
+    let _ = second.push(Affine.identity());
+    let foreign = first.node<first.ref>(0usize).unwrap();
+    let _ = second.point(foreign);
+    0i32
+}

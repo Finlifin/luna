@@ -1,0 +1,12 @@
+use gc_alg_reasoning.{Column, Cover}
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let cols: Array<Column, 1> = [Column { minimum: 1usize, maximum: 1usize, colored: false }];
+    let entries: Array<u8, 1> = [1];
+    let a = Cover.new(cols.as_slice(), entries.as_slice()).unwrap();
+    let b = Cover.new(cols.as_slice(), entries.as_slice()).unwrap();
+    let row = a.row<a.ref>(0usize).unwrap();
+    let _ = b.contains(row, 1u64);
+    0i32
+}

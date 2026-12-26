@@ -1,0 +1,153 @@
+use meta;
+
+{-
+    Comptime counterpart to the induced sort. Lists use value-reference
+    updates. The VM has no pointers, so each recursion owns a fresh reduced
+    list instead of borrowing the runtime workspace.
+-}
+pure comptime fn is_lms(small: meta.List<bool>, i: Integer) -> bool = i > 0 and small[i] and not small[i - 1];
+
+pure comptime fn induce(text: meta.List<Integer>, small: meta.List<bool>, order: meta.List<Integer>, sigma: Integer) -> meta.List<Integer> {
+    var counts: meta.List<Integer> = [];
+    for i in 0..sigma {
+        counts.push(0);
+    }
+    var sa: meta.List<?Integer> = [];
+    for c in text {
+        sa.push(null);
+        let _ = counts.set(c, counts[c] + 1)! {
+            _ => meta.compilation.err("invalid alphabet"),
+        }
+    }
+    var heads: meta.List<Integer> = [];
+    var tails: meta.List<Integer> = [];
+    var total = 0;
+    for count in counts {
+        heads.push(total);
+        total += count;
+        tails.push(total);
+    }
+    var seed = tails;
+    for p in order.reversed() {
+        let c = text[p];
+        let _ = seed.set(c, seed[c] - 1)! {
+            _ => meta.compilation.err("invalid seed"),
+        }
+        let _ = sa.set(seed[c], p)! {
+            _ => meta.compilation.err("invalid LMS slot"),
+        }
+    }
+    for i in 0..text.len() {
+        let pos? = sa[i] else { continue; }
+        continue while pos == 0 or small[pos - 1];
+        let c = text[pos - 1];
+        let _ = sa.set(heads[c], pos - 1)! {
+            _ => meta.compilation.err("invalid L slot"),
+        }
+        let _ = heads.set(c, heads[c] + 1)! {
+            _ => meta.compilation.err("invalid head"),
+        }
+    }
+    var i = text.len();
+    while i > 0 {
+        i -= 1;
+        let pos? = sa[i] else { continue; }
+        continue while pos == 0 or not small[pos - 1];
+        let c = text[pos - 1];
+        let _ = tails.set(c, tails[c] - 1)! {
+            _ => meta.compilation.err("invalid tail"),
+        }
+        let _ = sa.set(tails[c], pos - 1)! {
+            _ => meta.compilation.err("invalid S slot"),
+        }
+    }
+    var result: meta.List<Integer> = [];
+    for slot in sa {
+        let pos? = slot else { meta.compilation.err("incomplete suffix order") }
+        result.push(pos);
+    }
+    result
+}
+
+pure comptime fn equal_lms(text: meta.List<Integer>, small: meta.List<bool>, a: Integer, b: Integer) -> bool {
+    var d = 0;
+    while d < text.len() {
+        let x = a + d;
+        let y = b + d;
+        return false while text[x] != text[y] or small[x] != small[y];
+        if d > 0 and (is_lms(small, x) or is_lms(small, y)) {
+            return is_lms(small, x) and is_lms(small, y);
+        }
+        d += 1;
+    }
+    false
+}
+
+pure comptime fn solve(text: meta.List<Integer>, sigma: Integer) -> meta.List<Integer> {
+    return [0] while text.len() == 1;
+    var small: meta.List<bool> = [true];
+    var i = text.len() - 1;
+    while i > 0 {
+        i -= 1;
+        small.prepend(text[i] < text[i + 1] or (text[i] == text[i + 1] and small[0]));
+    }
+    var lms: meta.List<Integer> = [];
+    var names: meta.List<Integer> = [];
+    for pos in 0..text.len() {
+        names.push(0);
+        if is_lms(small, pos) {
+            lms.push(pos);
+        }
+    }
+    let initial = induce(text, small, lms, sigma);
+    var previous: ?Integer = null;
+    var rank = 0;
+    for p in initial {
+        continue while not is_lms(small, p);
+        if previous is q? do {
+            if not equal_lms(text, small, p, q) {
+                rank += 1;
+            }
+        }
+        let _ = names.set(p, rank)! {
+            _ => meta.compilation.err("invalid LMS position"),
+        }
+        previous = p;
+    }
+    var order: meta.List<Integer> = [];
+    if rank + 1 == lms.len() {
+        for p in initial {
+            if is_lms(small, p) {
+                order.push(p);
+            }
+        }
+    } else {
+        var reduced: meta.List<Integer> = [];
+        for p in lms {
+            reduced.push(names[p]);
+        }
+        for p in solve(reduced, rank + 1) {
+            order.push(lms[p]);
+        }
+    }
+    induce(text, small, order, sigma)
+}
+
+pub pure comptime fn bake(input: str) -> meta.List<usize> {
+    var text: meta.List<Integer> = [];
+    var sigma = 1;
+    for byte in input.bytes() {
+        let c = byte.as(Integer) + 1;
+        text.push(c);
+        if sigma <= c {
+            sigma = c + 1;
+        }
+    }
+    text.push(0);
+    let sa = solve(text, sigma);
+    var result: meta.List<usize> = [];
+    for i in 1..sa.len() {
+        result.push(sa[i].as(usize));
+    }
+    result
+}

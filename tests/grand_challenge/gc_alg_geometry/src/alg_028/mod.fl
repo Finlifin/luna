@@ -1,0 +1,323 @@
+use prng.{Random, Xoshiro256PlusPlus, random_shuffle}
+use std.mem.deliver_domain_alloc;
+use std.prelude.*;
+pub use plane.{Calipers, PlanePoint, Rectangle}
+pub use suite.{EXPECTED, run}
+
+pub enum GeometryErr {
+    EmptyInput,
+    BadShape,
+    NonFinite,
+    Unrepresentable,
+    IllConditioned,
+}
+
+derive Clone, Copy, Eq, Debug for GeometryErr;
+
+const TOL: f64 = 0.00000000001f64;
+
+struct Frame {
+    limit: usize,
+    cursor: usize,
+    point: usize,
+    norm2: f64,
+    radius2: f64,
+}
+
+derive Clone, Copy for Frame;
+
+-- Coordinates are relative to the first point and scaled to unit extent.
+-- Keep the affine chart so validation never subtracts two rounded centres.
+pub struct Ball
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private origin: Vec<f64, .A = A, .allocator = allocator>,
+    private center: Vec<f64, .A = A, .allocator = allocator>,
+    private indices: Vec<usize, .A = A, .allocator = allocator>,
+    private weights: Vec<f64, .A = A, .allocator = allocator>,
+    private support: usize,
+    private scale: f64,
+    private radius2: f64,
+}
+
+fn zeros(count: usize) -> !AllocErr Vec<f64, .A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    let values = Vec<f64, .A = A, .allocator = alloc>.try_with_capacity(count)!;
+    for i in 0usize..count {
+        values.try_push(0.0f64)!;
+    }
+    values
+}
+
+pure fn support_bound(n: usize, d: usize) -> bound: usize
+where
+    requires n > 0usize and d > 0usize,
+    ensures bound > 0usize and bound <= n and bound - 1usize <= d,
+{
+    if n > d { d + 1usize } else { n }
+}
+
+pure fn outside(d: f64, r: f64) -> bool = d > r * (1.0f64 + TOL);
+
+impl Ball<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn dimension(*self) -> usize = self.center.len();
+    pub fn support_count(*self) -> usize = self.support.*;
+
+    pub fn support_index(*self, i: usize) -> ?usize {
+        return null while i >= self.support.*;
+        self.indices[i].*
+    }
+
+    pub fn coefficient(*self, i: usize) -> ?f64 {
+        return null while i >= self.support.*;
+        self.weights[i].*
+    }
+
+    pub fn center_at(*self, i: usize) -> ?f64 {
+        return null while i >= self.dimension();
+        self.origin[i].* + self.scale.* * self.center[i].*
+    }
+
+    pub fn squared_radius(*self) -> f64 = self.radius2.* * self.scale.* * self.scale.*;
+
+    fn coord(*self, data: Slice<f64>, i: usize, axis: usize) -> f64 {
+        (data[i * self.dimension() + axis].* - self.origin[axis].*) / self.scale.*
+    }
+
+    fn squared(*self, data: Slice<f64>, point: usize) -> f64 {
+        var sum = 0.0f64;
+        for axis in 0usize..self.dimension() {
+            let diff = self.coord(data, point, axis) - self.center[axis].*;
+            sum += diff * diff;
+        }
+        sum
+    }
+
+    pub fn verify_invariants(*self, data: Slice<f64>) -> bool {
+        let d = self.dimension();
+        let n = data.len() / d;
+        return false while data.len() % d != 0usize or n == 0usize;
+        return false while self.support.* == 0usize or self.support.* > support_bound(n, d);
+        let r = self.radius2.*;
+        return false while r < 0.0f64 or not r.is_finite();
+        for p in 0usize..n {
+            let square = self.squared(data, p);
+            return false while not square.is_finite() or outside(square, r);
+        }
+        var total = 0.0f64;
+        for i in 0usize..self.support.* {
+            let p = self.indices[i].*;
+            let weight = self.weights[i].*;
+            return false while p >= n or weight < -TOL or not weight.is_finite();
+            return false while (self.squared(data, p) - r).abs() > (1.0f64 + r) * TOL;
+            total += weight;
+        }
+        return false while (total - 1.0f64).abs() > TOL;
+        for axis in 0usize..d {
+            var x = 0.0f64;
+            for i in 0usize..self.support.* {
+                x += self.weights[i].* * self.coord(data, self.indices[i].*, axis);
+            }
+            return false while (x - self.center[axis].*).abs() > TOL;
+        }
+        true
+    }
+
+    pub fn cover(data: Slice<f64>, d: usize, seed: u64) -> !DecideAllocErr(alloc) !GeometryErr Self {
+        deliver_domain_alloc<alloc>(GeometryErr, Self.try_cover(data, d, seed))
+    }
+
+    pub fn try_cover(data: Slice<f64>, d: usize, seed: u64) -> ![AllocErr, GeometryErr] Self {
+        return error GeometryErr.BadShape while d == 0usize or data.len() % d != 0usize;
+        return error GeometryErr.EmptyInput while data.len() == 0usize;
+        let n = data.len() / d;
+        let bound = support_bound(n, d);
+        let coordinates = bound.checked_mul(d).ok_or(AllocErr.InvalidLayout)!;
+        let square = bound.checked_mul(bound).ok_or(AllocErr.InvalidLayout)!;
+        var scale = 0.0f64;
+        for i in 0usize..data.len() {
+            return error GeometryErr.NonFinite while not data[i].*.is_finite();
+            let delta = (data[i].* - data[i % d].*).abs();
+            return error GeometryErr.Unrepresentable while not delta.is_finite();
+            if delta > scale {
+                scale = delta;
+            }
+        }
+        if scale == 0.0f64 {
+            scale = 1.0f64;
+        }
+        let indices = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(bound)!;
+        let stack = Vec<Frame, .A = A, .allocator = alloc>.try_with_capacity(bound + 1usize)!;
+        let order = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        for i in 0usize..n {
+            order.try_push(i)!;
+        }
+        for i in 0usize..bound {
+            indices.try_push(0usize)!;
+        }
+        for i in 0usize..(bound + 1usize) {
+            stack.try_push(Frame { limit: n, cursor: 0usize, point: 0usize, norm2: 0.0f64, radius2: 0.0f64 })!;
+        }
+        let origin = zeros<A, alloc>(d)!;
+        for axis in 0usize..d {
+            origin[axis].* = data[axis].*;
+        }
+        let answer = Self {
+            origin: origin,
+            center: zeros<A, alloc>(d)!,
+            indices: indices,
+            weights: zeros<A, alloc>(bound)!,
+            support: 0usize,
+            scale: scale,
+            radius2: 0.0f64,
+        }
+        let centers = zeros<A, alloc>(coordinates)!;
+        let directions = zeros<A, alloc>(coordinates)!;
+        let coeff = zeros<A, alloc>(square)!;
+        let bary = zeros<A, alloc>(square)!;
+        let rng = Xoshiro256PlusPlus.from_seed(seed);
+        random_shuffle(order.as_slice())# {
+            Random() => rng.next_u64(),
+        }
+        let scratch = Basis {
+            d: d,
+            bound: bound,
+            frames: stack.as_slice(),
+            order: order.as_slice(),
+            points: data,
+            centers: centers.as_slice(),
+            directions: directions.as_slice(),
+            coeff: coeff.as_slice(),
+            bary: bary.as_slice(),
+        }
+        scratch.solve(answer.ref)!;
+        let r = answer.squared_radius();
+        return error GeometryErr.Unrepresentable while not r.is_finite() or (r == 0.0f64 and answer.radius2 > 0.0f64);
+        for i in 0usize..d {
+            return error GeometryErr.Unrepresentable while not answer.center_at(i).unwrap().is_finite();
+        }
+        return error GeometryErr.IllConditioned while not answer.verify_invariants(data);
+        answer
+    }
+}
+
+struct Basis {
+    d: usize,
+    bound: usize,
+    frames: Slice<Frame>,
+    order: Slice<usize>,
+    points: Slice<f64>,
+    centers: Slice<f64>,
+    directions: Slice<f64>,
+    coeff: Slice<f64>,
+    bary: Slice<f64>,
+}
+
+impl Basis {
+    -- Row k holds the sphere through k+1 boundary points. Orthogonal
+    -- directions and their affine coefficients are restored by popping.
+    fn push(
+        *self,
+        ball: *Ball<.A = A, .allocator = alloc>,
+        k: usize,
+        p: usize,
+        limit: usize,
+    ) -> !GeometryErr void where A :- Allocator, quote alloc: lift *A {
+        let d = self.d.*;
+        let stride = self.bound.*;
+        let start = k * d;
+        let row = k * stride;
+        var norm = 0.0f64;
+        var radius = 0.0f64;
+        if k == 0usize {
+            for a in 0usize..d {
+                self.centers[a].* = ball.coord(self.points.*, p, a);
+            }
+            self.bary[0usize].* = 1.0f64;
+        } else {
+            var dist = 0.0f64;
+            for a in 0usize..d {
+                let x = ball.coord(self.points.*, p, a);
+                self.directions[start + a].* = x - self.centers[a].*;
+                let diff = x - self.centers[start - d + a].*;
+                dist += diff * diff;
+            }
+            for i in 0usize..=k {
+                self.coeff[row + i].* = 0.0f64;
+            }
+            self.coeff[row].* = -1.0f64;
+            self.coeff[row + k].* = 1.0f64;
+            for pass in 0usize..2usize {
+                for j in 1usize..k {
+                    let offset = j * d;
+                    var dot = 0.0f64;
+                    for a in 0usize..d {
+                        dot += self.directions[start + a].* * self.directions[offset + a].*;
+                    }
+                    let factor = dot / self.frames[j + 1usize].norm2.*;
+                    for a in 0usize..d {
+                        self.directions[start + a].* -= factor * self.directions[offset + a].*;
+                    }
+                    for i in 0usize..=j {
+                        self.coeff[row + i].* -= factor * self.coeff[j * stride + i].*;
+                    }
+                }
+            }
+            for a in 0usize..d {
+                let x = self.directions[start + a].*;
+                norm += x * x;
+            }
+            return error GeometryErr.IllConditioned while norm <= 0.0f64 or not norm.is_finite();
+            let old = self.frames[k].radius2.*;
+            let amount = (dist - old) / (2.0f64 * norm);
+            radius = old + amount * amount * norm;
+            return error GeometryErr.IllConditioned while not radius.is_finite();
+            for a in 0usize..d {
+                self.centers[start + a].* = self.centers[start - d + a].* + amount * self.directions[start + a].*;
+            }
+            for i in 0usize..k {
+                self.bary[row + i].* = self.bary[row - stride + i].* + amount * self.coeff[row + i].*;
+            }
+            self.bary[row + k].* = amount;
+        }
+        self.frames[k + 1usize].* = Frame { limit: limit, cursor: 0usize, point: p, norm2: norm, radius2: radius }
+        ball.support.* = k + 1usize;
+        ball.radius2.* = radius;
+        for a in 0usize..d {
+            ball.center[a].* = self.centers[start + a].*;
+        }
+        for i in 0usize..=k {
+            ball.indices[i].* = self.frames[i + 1usize].point.*;
+            ball.weights[i].* = self.bary[row + i].*;
+        }
+    }
+
+    fn solve(*self, ball: *Ball<.A = A, .allocator = alloc>) -> !GeometryErr void where A :- Allocator, quote alloc: lift *A {
+        var k = 0usize;
+        while true {
+            let frame = self.frames[k].*;
+            if k == self.bound.* or frame.cursor == frame.limit {
+                break while k == 0usize;
+
+                -- The nested call permuted only [0, limit). Promote
+                -- its pivot ahead of the processed prefix.
+                var i = frame.limit;
+                while i > 0usize {
+                    self.order[i].* = self.order[i - 1usize].*;
+                    i -= 1usize;
+                }
+                self.order[0usize].* = frame.point;
+                k -= 1usize;
+                continue;
+            }
+            let p = self.order[frame.cursor].*;
+            self.frames[k].cursor.* += 1usize;
+            if ball.support.* == 0usize or outside(ball.squared(self.points.*, p), ball.radius2.*) {
+                self.push(ball, k, p, frame.cursor)!;
+                k += 1usize;
+            }
+        }
+    }
+}

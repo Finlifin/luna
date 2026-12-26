@@ -1,0 +1,99 @@
+pub use field.Field;
+pub use suite.{EXPECTED, run, verify_million}
+use builtin.math.{bit_and, bit_or, bit_xor}
+use std.mem.deliver_alloc;
+use std.prelude.*;
+
+fn base() -> Array<u8, 32> {
+    let point = Array<u8, 32>.from_repeat(0u8);
+    point[0usize].* = 9u8;
+    point
+}
+
+-- RFC 7748 section 5. One add and one double for each of 255 bits.
+fn ladder(scalar: Slice<u8>, coordinate: *Array<u8, 32>) -> Array<u8, 32> {
+    let x1 = Field.decode(coordinate);
+    var x2 = Field.small(1u32);
+    var z2 = Field.small(0u32);
+    var x3 = x1;
+    var z3 = x2;
+    var swap = 0u64;
+    var i = 255usize;
+    while i > 0usize {
+        i -= 1usize;
+        let bit = scalar[i / 8usize].*'bitvec[i % 8usize].as(u64);
+        swap = bit_xor(swap, bit);
+        Field.cswap(x2.ref, x3.ref, swap);
+        Field.cswap(z2.ref, z3.ref, swap);
+        swap = bit;
+        let a = x2.add(z2);
+        let b = x2.sub(z2);
+        let aa = a.square();
+        let bb = b.square();
+        let e = aa.sub(bb);
+        let da = x3.sub(z3).mul(a);
+        let cb = x3.add(z3).mul(b);
+        x3 = da.add(cb).square();
+        z3 = x1.mul(da.sub(cb).square());
+        x2 = aa.mul(bb);
+        z2 = e.mul(aa.add(Field.small(121665u32).mul(e)));
+    }
+    Field.cswap(x2.ref, x3.ref, swap);
+    Field.cswap(z2.ref, z3.ref, swap);
+    x2.mul(z2.invert()).encode()
+}
+
+pub enum AgreementErr {
+    AllZero,
+}
+
+derive Clone, Copy, Eq, Debug for AgreementErr;
+
+pub struct Ephemeral
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private scalar: Vec<u8, .A = A, .allocator = allocator>,
+}
+
+impl Linear for Ephemeral<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {}
+
+impl Ephemeral<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn new(input: *Array<u8, 32>) -> !DecideAllocErr(alloc) Self {
+        Self { scalar: deliver_alloc<alloc>(Self.load(input))! }
+    }
+
+    fn load(input: *Array<u8, 32>) -> !AllocErr Vec<u8, .A = A, .allocator = alloc> {
+        let k = Vec<u8, .A = A, .allocator = alloc>.try_with_capacity(32usize)!;
+        for i in 0usize..32usize {
+            k.try_push(input[i].*)!;
+        }
+        k[0usize].* = bit_and(k[0usize].*, 248u8);
+        k[31usize].* = bit_or(bit_and(k[31usize].*, 127u8), 64u8);
+        k
+    }
+
+    pub fn public_key(*self) -> Array<u8, 32> = ladder(self.scalar.as_slice(), base().ref);
+
+    pub fn discard(self) -> void {
+        let Ephemeral { scalar } = self;
+        for i in 0usize..32usize {
+            unsafe {
+                builtin.mem.volatile_write(scalar[i], 0u8);
+            }
+        }
+    }
+
+    pub fn agree(self, peer: *Array<u8, 32>) -> !AgreementErr Array<u8, 32> {
+        let output = ladder(self.scalar.as_slice(), peer);
+        self.discard();
+        var any = 0u8;
+        for i in 0usize..32usize {
+            any = bit_or(any, output[i].*);
+        }
+        return error AgreementErr.AllZero while any == 0u8;
+        output
+    }
+}

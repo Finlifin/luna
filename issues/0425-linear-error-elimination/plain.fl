@@ -1,0 +1,9 @@
+enum TrialErr { Failed, }
+struct Ticket { value: u32, }
+impl Linear for Ticket {}
+
+pub fn settle(result: !TrialErr u32, ticket: Ticket) -> u32 {
+    let n = result! { _ => 0u32, }
+    let Ticket { value } = ticket;
+    n + value
+}

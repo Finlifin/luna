@@ -1,0 +1,166 @@
+use builtin.Continuation;
+use std.prelude.*;
+use std.runtime.{BoundedStackPool, TypedContinuation}
+
+pub effect suspend_hit(mask: u64, catch k: Continuation) -> bool;
+
+pub enum Step {
+    hit(u64, TypedContinuation<bool, Step>),
+    done,
+}
+
+pub struct Relation {
+    pub x: usize,
+    pub y: usize,
+    pub allowed: u16,
+}
+
+derive Clone, Copy for Relation;
+
+impl Relation {
+    fn reverse(self) -> Self {
+        var b = BitVec<16>.zero();
+        for i in 0usize..16usize {
+            b[i % 4usize * 4usize + i / 4usize] = self.allowed'bitvec[i];
+        }
+        Self { x: self.y, y: self.x, allowed: b.as(u16) }
+    }
+}
+
+pub struct Csp
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private variables: usize,
+    private arcs: Vec<Relation, .A = A, .allocator = allocator>,
+    private support: Vec<usize, .A = A, .allocator = allocator>,
+}
+
+impl Csp<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
+    pub fn new(n: usize, relations: Slice<Relation>) -> !DecideAllocErr(a) Self {
+        assert(n <= 16usize);
+        let arcs = deliver_alloc<a>(Vec<Relation, .A = A, .allocator = a>.try_with_capacity(2usize * relations.len()))!;
+        let support = Vec<usize, .A = A, .allocator = a>.with_capacity(8usize * relations.len())!;
+        for i in 0usize..relations.len() {
+            let rel = relations[i].*;
+            assert(rel.x < n and rel.y < n);
+            arcs.push(rel)!;
+            arcs.push(rel.reverse())!;
+            for j in 0usize..8usize {
+                support.push(0usize)!;
+            }
+        }
+        Self { variables: n, arcs: arcs, support: support }
+    }
+
+    -- Last supports only advance during one monotone propagation.
+    -- A sibling branch restores domains, so it starts its own cursors.
+    fn revise(*self, domains: *Array<u8, 16>) -> bool
+    where
+        requires separated(self, domains),
+    {
+        for i in 0usize..self.support.len() {
+            self.support[i].* = 0usize;
+        }
+        var changed = true;
+        while changed {
+            changed = false;
+            for j in 0usize..self.arcs.len() {
+                let arc = self.arcs[j].*;
+                var candidates = domains[arc.x].*'bitvec;
+                for x in 0usize..4usize {
+                    continue while candidates[x] == 0;
+                    let idx = 4usize * j + x;
+                    var y = self.support[idx].*;
+                    while y < 4usize {
+                        if (arc.x != arc.y or x == y) and domains[arc.y].*'bitvec[y] == 1 and arc.allowed'bitvec[4usize * x + y] == 1 {
+                            break;
+                        }
+                        y += 1usize;
+                    }
+                    self.support[idx].* = y;
+                    if y == 4usize {
+                        candidates[x] = 0;
+                        changed = true;
+                    }
+                }
+                return false while candidates.none();
+                domains[arc.x].* = candidates.as(u8);
+            }
+        }
+        true
+    }
+
+    fn walk(*self, input: Array<u8, 16>) -> #suspend_hit bool {
+        var domains = input;
+        return true while not self.revise(domains.ref);
+        var word = BitVec<64>.zero();
+        for i in 0usize..self.variables.* {
+            let d = domains[i].*;
+            return true while d == 0u8;
+            if d.count_ones() > 1u32 {
+                for x in 0usize..4usize {
+                    continue while d'bitvec[x] == 0;
+                    domains[i].* = BitVec<8>.from_bit(x).as(u8);
+                    let more = self.walk(domains)#;
+                    return false while not more;
+                }
+                return true;
+            }
+            word[i * 4usize + d.trailing_zeros().as(usize)] = 1;
+        }
+        suspend_hit(word.as(u64))#
+    }
+
+    pub fn produce(*self, input: Array<u8, 16>) -> #suspend_hit Step {
+        for i in 0usize..self.variables.* {
+            assert(input[i].* < 16u8);
+        }
+        let _ = self.walk(input)#;
+        Step.done
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        return false while self.support.len() != 4usize * self.arcs.len();
+        for i in 0usize..self.support.len() {
+            return false while self.support[i].* > 4usize;
+        }
+        true
+    }
+}
+
+pub fn resume_search(k: TypedContinuation<bool, Step>, more: bool) -> #suspend_hit &k Step {
+    k.resume_with(more)
+}
+
+test stream {
+    let rules: Array<Relation, 1> = [Relation { x: 0usize, y: 1usize, allowed: 0x7BDEu16 }];
+    let db = Csp.new(2usize, rules.as_slice());
+    let d = Array<u8, 16>.from_repeat(3u8);
+
+    -- Two variables bound search depth to three frames.
+    let pool = unsafe { BoundedStackPool<262144usize>.new(2usize) }.unwrap();
+    let first =
+        (db.produce(d)# {
+            suspend_hit(bits, k) => Step.hit(bits, unsafe { TypedContinuation<bool, Step>.from_raw(k) }),
+        })
+            .use(pool.ref);
+    let .hit(x, k) = first else { unreachable(); }
+    assert(x == 33u64 and pool.active_slots() > 0usize);
+    let second =
+        (resume_search(k, true)# {
+            suspend_hit(bits, q) => Step.hit(bits, unsafe { TypedContinuation<bool, Step>.from_raw(q) }),
+        })
+            .use(pool.ref);
+    let .hit(y, h) = second else { unreachable(); }
+    assert(y == 18u64);
+    let last =
+        (resume_search(h, false)# {
+            suspend_hit(bits, r) => Step.hit(bits, unsafe { TypedContinuation<bool, Step>.from_raw(r) }),
+        })
+            .use(pool.ref);
+    let .done = last else { unreachable(); }
+    assert(pool.active_slots() == 0usize and db.verify_invariants());
+}

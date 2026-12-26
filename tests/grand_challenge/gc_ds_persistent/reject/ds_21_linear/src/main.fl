@@ -1,0 +1,10 @@
+use gc_ds_persistent.History;
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let h = History.build(2usize, 1usize);
+    let pending = h.begin<h.ref>()! {
+        _ => abort(),
+    }
+    0i32
+}

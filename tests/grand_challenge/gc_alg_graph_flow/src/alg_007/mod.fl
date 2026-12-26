@@ -1,0 +1,743 @@
+pub use dj_graph.{CfgArc, CfgErr}
+use dj_graph.{DjKind, Dominators}
+use soa_kit.{SoaRecord, SoaVec}
+use std.mem.{Id, deliver_domain_alloc}
+use std.prelude.*;
+pub use suite.{EXPECTED, run}
+
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+enum Slot {
+    at: 0..0x7FFF_FFFF,
+}
+
+impl Clone for Slot {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for Slot {}
+
+impl Slot {
+    pure fn index(self) -> usize = self'bitvec.as(usize);
+}
+
+pub struct LtVertex where T, quote owner: *T {
+    private id: Slot,
+}
+
+impl Clone for LtVertex<T, owner> where T, quote owner: *T {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for LtVertex<T, owner> where T, quote owner: *T {}
+
+-- The link forest's root has no ancestor, even when it has a DFS parent.
+struct Link {
+    up: ?Slot,
+}
+
+enum Kind {
+    root,
+    linked,
+}
+
+derive Clone, Copy, Eq for Kind;
+
+pure comptime fn Payload(tag: Symbol) -> Type {
+    tag match {
+        .root => void,
+        .linked => usize,
+        _ => NoReturn,
+    }
+}
+
+impl VariantPatternView for Link {
+    assoc Tag: Type = Kind;
+    assoc View: pure comptime fn(Symbol) -> Type = Payload;
+
+    fn variant_pattern_view_tag(*self) -> Kind {
+        if self.up.* matches null { .root } else { .linked }
+    }
+
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
+        inline if tag == .linked { self.up.*.unwrap().index() } else { () }
+    }
+}
+
+-- The optional slot is copied once, before either projection runs.
+unsafe impl StableVariantPatternView for Link {}
+
+struct Node {
+    rank: ?usize,
+    exit: usize,
+    parent: ?usize,
+    semi: usize,
+    idom: ?usize,
+    first: ?usize,
+    next: ?usize,
+    enter_dom: usize,
+    exit_dom: usize,
+}
+
+struct Label {
+    up: ?Slot,
+    best: usize,
+}
+
+struct Row {
+    start: usize,
+    incoming: usize,
+    end: usize,
+    cursor: usize,
+}
+
+derive Clone, Copy, SoaRecord for Node;
+derive Clone, Copy, SoaRecord for Label;
+derive Clone, Copy, SoaRecord for Row;
+
+pub struct Targets {
+    private items: Slice<usize>,
+}
+
+impl Targets {
+    pub fn len(*self) -> usize = self.items.len();
+
+    pub fn get(*self, index: usize) -> ?usize {
+        return null while index >= self.len();
+        self.items[index].*
+    }
+}
+
+pure fn encloses(begin: usize, end: usize, point: usize) -> inside: bool
+where
+    requires begin <= end,
+    ensures inside == (begin <= point and point < end),
+{
+    begin <= point and point < end
+}
+
+pub struct LtTree
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private n: usize,
+    private entry: usize,
+    private count: usize,
+    private nodes: SoaVec<Node, .A = A, .allocator = allocator>,
+    private rows: SoaVec<Row, .A = A, .allocator = allocator>,
+    private links: Vec<usize, .A = A, .allocator = allocator>,
+    private order: Vec<usize, .A = A, .allocator = allocator>,
+}
+
+impl LtTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn build(n: usize, entry: usize, edges: Slice<CfgArc>) -> !DecideAllocErr(alloc) !CfgErr Self {
+        deliver_domain_alloc<alloc>(CfgErr, Self.try_build(n, entry, edges))
+    }
+
+    pub fn try_build(n: usize, entry: usize, edges: Slice<CfgArc>) -> ![AllocErr, CfgErr] Self {
+        return error CfgErr.BadEntry while entry >= n;
+        return error CfgErr.IndexSpace while n > 0x8000_0000usize or edges.len() > usize.MAX / 2usize;
+        for i in 0usize..edges.len() {
+            return error CfgErr.BadEndpoint while edges[i].tail.* >= n or edges[i].head.* >= n;
+        }
+        let tree = Self {
+            n: n,
+            entry: entry,
+            count: 0usize,
+            nodes: SoaVec<Node, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+            rows: SoaVec<Row, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+            links: Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(2usize * edges.len())!,
+            order: Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+        }
+        let labels = SoaVec<Label, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        let spine = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        for v in 0usize..n {
+            tree
+                .nodes
+                .try_push(
+                    Node {
+                        rank: null,
+                        exit: 0usize,
+                        parent: null,
+                        semi: 0usize,
+                        idom: null,
+                        first: null,
+                        next: null,
+                        enter_dom: 0usize,
+                        exit_dom: 0usize,
+                    },
+                )!;
+            tree.rows.try_push(Row { start: 0usize, incoming: 0usize, end: 0usize, cursor: 0usize })!;
+            tree.order.try_push(0usize)!;
+            labels.try_push(Label { up: null, best: v })!;
+            spine.try_push(0usize)!;
+        }
+        for i in 0usize..edges.len() {
+            tree.rows.col_ptr(.incoming, edges[i].tail.*).unwrap().* += 1usize;
+            tree.rows.col_ptr(.end, edges[i].head.*).unwrap().* += 1usize;
+            tree.links.try_push(0usize)!;
+            tree.links.try_push(0usize)!;
+        }
+        tree.index_edges(edges);
+        tree.dfs();
+        tree.solve(labels.ref, spine.ref);
+        tree.number_dominators();
+        tree
+    }
+
+    -- Each row contains successors followed by predecessors. Preserve
+    -- input order in both halves, including repeated branch targets.
+    fn index_edges(*self, edges: Slice<CfgArc>) {
+        var offset = 0usize;
+        for v in 0usize..self.n.* {
+            let row = self.rows.get(v).unwrap();
+            self.rows.col_ptr(.start, v).unwrap().* = offset;
+            self.rows.col_ptr(.incoming, v).unwrap().* = offset;
+            offset += row.incoming;
+            self.rows.col_ptr(.end, v).unwrap().* = offset;
+            offset += row.end;
+        }
+        for i in 0usize..edges.len() {
+            let e = edges[i].*;
+            let out = self.rows.col_ptr(.incoming, e.tail).unwrap();
+            self.links[out.*].* = e.head;
+            out.* += 1usize;
+            let pred = self.rows.col_ptr(.end, e.head).unwrap();
+            self.links[pred.*].* = e.tail;
+            pred.* += 1usize;
+        }
+    }
+
+    fn visit(*self, v: usize, parent: ?usize) {
+        self.nodes.col_ptr(.rank, v).unwrap().* = self.count.*;
+        self.nodes.col_ptr(.semi, v).unwrap().* = self.count.*;
+        self.nodes.col_ptr(.parent, v).unwrap().* = parent;
+        self.rows.col_ptr(.cursor, v).unwrap().* = self.rows.col_get(.start, v).unwrap();
+        self.order[self.count.*].* = v;
+        self.count.* += 1usize;
+    }
+
+    fn rank(*self, v: usize) -> ?usize = self.nodes.col_get(.rank, v).unwrap();
+
+    fn dfs(*self) {
+        var v = self.entry.*;
+        self.visit(v, null);
+        while true {
+            let row = self.rows.get(v).unwrap();
+            if row.cursor < row.incoming {
+                self.rows.col_ptr(.cursor, v).unwrap().* += 1usize;
+                let next = self.links[row.cursor].*;
+                if self.rank(next) == null {
+                    self.visit(next, v);
+                    v = next;
+                }
+            } else {
+                self.nodes.col_ptr(.exit, v).unwrap().* = self.count.*;
+                let parent? = self.nodes.col_get(.parent, v).unwrap() else { break; }
+                v = parent;
+            }
+        }
+    }
+
+    fn number(*self, v: usize) -> usize = self.nodes.col_get(.semi, v).unwrap();
+
+    -- Iterative COMPRESS. Stop before the root, whose label must not
+    -- participate in the minimum on the linked part of the DFS path.
+    fn eval(*self, v: usize, labels: *SoaVec<Label, .A = A, .allocator = alloc>, spine: *Vec<usize, .A = A, .allocator = alloc>) -> usize
+    where
+        requires separated(labels.buffer(), spine.buffer()),
+    {
+        var x = v;
+        var len = 0usize;
+        while true {
+            let link = Link { up: labels.col_get(.up, x).unwrap() }
+            link match {
+                .root => break,
+                .linked(p) => {
+                    break while labels.col_get(.up, p).unwrap() matches null;
+                    spine[len].* = x;
+                    len += 1usize;
+                    x = p;
+                },
+            }
+        }
+        while len > 0usize {
+            len -= 1usize;
+            let i = spine[len].*;
+            let current = labels.get(i).unwrap();
+            let parent = labels.get(current.up.unwrap().index()).unwrap();
+            if self.number(parent.best) < self.number(current.best) {
+                labels.col_ptr(.best, i).unwrap().* = parent.best;
+            }
+            labels.col_ptr(.up, i).unwrap().* = parent.up;
+        }
+        labels.col_get(.best, v).unwrap()
+    }
+
+    fn solve(*self, labels: *SoaVec<Label, .A = A, .allocator = alloc>, spine: *Vec<usize, .A = A, .allocator = alloc>)
+    where
+        requires separated(labels.buffer(), spine.buffer()),
+    {
+        var i = self.count.*;
+        while i > 1usize {
+            i -= 1usize;
+            let w = self.order[i].*;
+            let row = self.rows.get(w).unwrap();
+            var best = i;
+            for j in row.incoming..row.end {
+                let v = self.links[j].*;
+                continue while self.rank(v) == null;
+                best = best.min(self.number(self.eval(v, labels, spine)));
+            }
+            self.nodes.col_ptr(.semi, w).unwrap().* = best;
+            let s = self.order[best].*;
+            self.nodes.col_ptr(.next, w).unwrap().* = self.nodes.col_get(.first, s).unwrap();
+            self.nodes.col_ptr(.first, s).unwrap().* = w;
+            let p = self.nodes.col_get(.parent, w).unwrap().unwrap();
+            labels.col_ptr(.up, w).unwrap().* = Slot.at(p.as(u32));
+
+            -- Every vertex in bucket[p] now has a linked path to p.
+            var item = self.nodes.col_get(.first, p).unwrap();
+            self.nodes.col_ptr(.first, p).unwrap().* = null;
+            while true {
+                let v? = item else { break; }
+                item = self.nodes.col_get(.next, v).unwrap();
+                let u = self.eval(v, labels, spine);
+                self.nodes.col_ptr(.idom, v).unwrap().* = if self.number(u) < self.number(v) { u } else { p }
+            }
+        }
+
+        -- Resolve provisional relative dominators in preorder.
+        for j in 1usize..self.count.* {
+            let w = self.order[j].*;
+            let p = self.nodes.col_get(.idom, w).unwrap().unwrap();
+            if p != self.order[self.number(w)].* {
+                self.nodes.col_ptr(.idom, w).unwrap().* = self.nodes.col_get(.idom, p).unwrap();
+            }
+        }
+    }
+
+    -- Reuse the emptied buckets as a threaded child list.
+    fn number_dominators(*self) {
+        for j in 1usize..self.count.* {
+            let v = self.order[j].*;
+            let p = self.nodes.col_get(.idom, v).unwrap().unwrap();
+            self.nodes.col_ptr(.next, v).unwrap().* = self.nodes.col_get(.first, p).unwrap();
+            self.nodes.col_ptr(.first, p).unwrap().* = v;
+        }
+        var v = self.entry.*;
+        var tick = 1usize;
+        while true {
+            let node = self.nodes.get(v).unwrap();
+            if node.first != null {
+                let child = node.first.unwrap();
+                self.nodes.col_ptr(.first, v).unwrap().* = self.nodes.col_get(.next, child).unwrap();
+                self.nodes.col_ptr(.enter_dom, child).unwrap().* = tick;
+                tick += 1usize;
+                v = child;
+            } else {
+                self.nodes.col_ptr(.exit_dom, v).unwrap().* = tick;
+                let p? = node.idom else { break; }
+                v = p;
+            }
+        }
+    }
+
+    fn above(*self, x: usize, y: usize) -> bool {
+        return false while self.rank(y) == null;
+        let node = self.nodes.get(x).unwrap();
+        encloses(node.enter_dom, node.exit_dom, self.nodes.col_get(.enter_dom, y).unwrap())
+    }
+
+    -- A flow graph is reducible iff every DFS retreating edge returns
+    -- to a dominator of its tail. Dead blocks have no DFS number.
+    pub fn reducible(*self) -> bool {
+        for i in 0usize..self.count.* {
+            let v = self.order[i].*;
+            let row = self.rows.get(v).unwrap();
+            for k in row.start..row.incoming {
+                let w = self.links[k].*;
+                let node = self.nodes.get(w).unwrap();
+                return false while encloses(node.rank.unwrap(), node.exit, i) and not self.above(w, v);
+            }
+        }
+        true
+    }
+
+    pub spec fn edge_view(*self) -> MemoryView = self.links.buffer();
+
+    pub fn len(*self) -> usize = self.n.*;
+
+    pub fn reachable_count(*self) -> usize = self.count.*;
+
+    pub fn vertex(*self, index: usize) -> ?LtVertex<Self, owner>
+    where
+        quote owner: *LtTree<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        outcomes read(self),
+    {
+        return null while index >= self.n.*;
+        LtVertex<Self, owner> { id: Slot.at(index.as(u32)) }
+    }
+
+    pub fn idom(*self, v: LtVertex<Self, owner>) -> ?usize
+    where
+        quote owner: *LtTree<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        outcomes modify(self) and system(),
+    {
+        self.nodes.col_get(.idom, v.id.index()).unwrap()
+    }
+
+    pub fn dfs_number(*self, v: LtVertex<Self, owner>) -> ?usize
+    where
+        quote owner: *LtTree<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        outcomes modify(self) and system(),
+    {
+        self.rank(v.id.index())
+    }
+
+    pub fn semi(*self, v: LtVertex<Self, owner>) -> ?usize
+    where
+        quote owner: *LtTree<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        outcomes modify(self) and system(),
+    {
+        return null while self.rank(v.id.index()) == null;
+        self.order[self.number(v.id.index())].*
+    }
+
+    pub fn dominates(*self, x: LtVertex<Self, owner>, y: LtVertex<Self, owner>) -> bool
+    where
+        quote owner: *LtTree<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        outcomes modify(self) and system(),
+    {
+        self.above(x.id.index(), y.id.index())
+    }
+
+    pub fn frontier_contains(*self, x: LtVertex<Self, owner>, y: LtVertex<Self, owner>) -> bool
+    where
+        quote owner: *LtTree<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        outcomes modify(self) and system(),
+    {
+        let a = x.id.index();
+        let b = y.id.index();
+        return false while a != b and self.above(a, b);
+        let row = self.rows.get(b).unwrap();
+        for i in row.incoming..row.end {
+            return true while self.above(a, self.links[i].*);
+        }
+        false
+    }
+
+    pub fn successors(*self, v: LtVertex<Self, owner>) -> &self.edge_view() Targets
+    where
+        quote owner: *LtTree<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        outcomes read(self, self.edge_view()) and modify(self.rows) and system(),
+    {
+        let row = self.rows.get(v.id.index()).unwrap();
+        let links = self.links.as_slice();
+        Targets { items: links.slice(row.start, row.incoming).unwrap() }
+    }
+
+    pub fn predecessors(*self, v: LtVertex<Self, owner>) -> &self.edge_view() Targets
+    where
+        quote owner: *LtTree<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        outcomes read(self, self.edge_view()) and modify(self.rows) and system(),
+    {
+        let row = self.rows.get(v.id.index()).unwrap();
+        let links = self.links.as_slice();
+        Targets { items: links.slice(row.incoming, row.end).unwrap() }
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        return false while self.count.* > self.n.* or self.nodes.len() != self.n.* or self.rows.len() != self.n.*;
+        return false while self.order.len() != self.n.* or self.order[0usize].* != self.entry.*;
+        var cursor = 0usize;
+        var seen = 0usize;
+        for i in 0usize..self.n.* {
+            let row = self.rows.get(i).unwrap();
+            return false while cursor != row.start or row.start > row.incoming or row.incoming > row.end;
+            cursor = row.end;
+            return false while cursor > self.links.len();
+            let node = self.nodes.get(i).unwrap();
+            let rank? = node.rank else {
+                return false while node.idom != null or node.parent != null or node.exit_dom != 0usize;
+                continue;
+            }
+            seen += 1usize;
+            return false while rank >= self.count.* or self.order[rank].* != i or node.exit <= rank or node.exit > self.count.*;
+            return false while node.enter_dom >= node.exit_dom or node.exit_dom > self.count.*;
+            return false while not self.above(self.entry.*, i) or not self.above(i, i);
+            if i == self.entry.* {
+                return false while node.semi != 0usize or node.idom != null or node.parent != null;
+            } else {
+                let p? = node.idom else { return false; }
+                let parent? = node.parent else { return false; }
+                return false while node.semi >= rank or self.rank(parent).unwrap() >= rank;
+                return false while not self.above(p, i) or self.rank(p).unwrap() > node.semi;
+                for k in row.incoming..row.end {
+                    let x = self.links[k].*;
+                    return false while self.rank(x) != null and not self.above(p, x);
+                }
+            }
+        }
+        seen == self.count.* and cursor == self.links.len()
+    }
+}
+
+-- Each live representative denotes a single-entry reducible region.
+-- The entry retains its original index through every contraction.
+struct Block {
+    origin: usize,
+    region: usize,
+    start: usize,
+    end: usize,
+    duplicate: ?usize,
+}
+
+derive Clone, Copy, SoaRecord for Block;
+
+pub struct Regions
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private original: usize,
+    private blocks: SoaVec<Block, .A = A, .allocator = allocator>,
+    private links: Vec<usize, .A = A, .allocator = allocator>,
+}
+
+impl Regions<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn build(n: usize, entry: usize, edges: Slice<CfgArc>) -> !DecideAllocErr(alloc) !CfgErr Self {
+        deliver_domain_alloc<alloc>(CfgErr, Self.try_build(n, entry, edges))
+    }
+
+    pub fn try_build(n: usize, entry: usize, edges: Slice<CfgArc>) -> ![AllocErr, CfgErr] Self {
+        let lt = LtTree<.A = A, .allocator = alloc>.try_build(n, entry, edges)!;
+        let code = Self {
+            original: n,
+            blocks: SoaVec<Block, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+            links: Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(edges.len())!,
+        }
+        for i in 0usize..n {
+            let row = lt.rows.get(i).unwrap();
+            let start = code.links.len();
+            for j in row.start..row.incoming {
+                code.links.try_push(lt.links[j].*)!;
+            }
+            code.blocks.try_push(Block { origin: i, region: i, start: start, end: code.links.len(), duplicate: null })!;
+        }
+
+        -- A reducible CFG needs no copies or dense quotient graph.
+        return code while lt.reducible();
+        let graph = Dominators<.A = A, .allocator = alloc>.try_build(n, entry, edges)!;
+        let incoming = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        for i in 0usize..n {
+            incoming.try_push(0usize)!;
+        }
+        var remaining = lt.reachable_count();
+        while remaining > 1usize {
+            let v = choose<A, alloc>(graph.ref, entry, incoming.ref);
+            let count = predecessors<A, alloc>(graph.ref, v, incoming.ref);
+            assert(count > 0usize);
+
+            -- T3 creates one copy per additional external predecessor.
+            -- Each such copy immediately admits T2 and disappears from
+            -- the quotient, leaving only the emitted blocks.
+            for i in 1usize..count {
+                code.copy_for(v, incoming[i].*)!;
+            }
+            let first = incoming[0usize].*;
+            for i in 0usize..code.blocks.len() {
+                if code.blocks.col_get(.region, i).unwrap() == v {
+                    code.blocks.col_ptr(.region, i).unwrap().* = first;
+                }
+            }
+            contract<A, alloc>(graph.ref, v, incoming.ref, count)!;
+            remaining -= 1usize;
+        }
+        code
+    }
+
+    fn copy_for(*self, v: usize, incoming: usize) -> ![AllocErr, CfgErr] void {
+        let limit = self.blocks.len();
+
+        -- Assign all new IDs before rewriting any arc. This covers
+        -- self-loops, nested loops and forward references within v.
+        var next = limit;
+        for i in 0usize..limit {
+            if self.blocks.col_get(.region, i).unwrap() == v {
+                return error CfgErr.IndexSpace while next >= 0x8000_0000usize;
+                self.blocks.col_ptr(.duplicate, i).unwrap().* = next;
+                next += 1usize;
+            }
+        }
+        self.blocks.try_reserve(next - limit)!;
+        for i in 0usize..limit {
+            let block = self.blocks.get(i).unwrap();
+            continue while block.region != v;
+            let start = self.links.len();
+            for j in block.start..block.end {
+                let target = self.links[j].*;
+                let dest = self.blocks.get(target).unwrap();
+                let updated = if dest.region == v { dest.duplicate.unwrap() } else { target }
+                self.links.try_push(updated)!;
+            }
+            self.blocks.try_push(Block { origin: block.origin, region: incoming, start: start, end: self.links.len(), duplicate: null })!;
+        }
+
+        -- Exclude the new copies from this pass. Their internal arcs
+        -- were translated above and already point at their own group.
+        for i in 0usize..limit {
+            let block = self.blocks.get(i).unwrap();
+            continue while block.region != incoming;
+            for j in block.start..block.end {
+                let dest = self.blocks.get(self.links[j].*).unwrap();
+                if dest.region == v {
+                    self.links[j].* = dest.duplicate.unwrap();
+                }
+            }
+        }
+    }
+
+    pub fn len(*self) -> usize = self.blocks.len();
+
+    pub fn origin(*self, index: usize) -> ?usize = self.blocks.col_get(.origin, index);
+
+    pub spec fn edge_view(*self) -> MemoryView = self.links.buffer();
+
+    pub fn successors(*self, index: usize) -> &self.edge_view() ?Targets
+    where
+        outcomes read(self, self.edge_view()) and modify(self.blocks) and system(),
+    {
+        let block? = self.blocks.get(index) else { return null; }
+        let items = self.links.as_slice();
+        Targets { items: items.slice(block.start, block.end).unwrap() }
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        return false while self.original.* > self.len();
+        var cursor = 0usize;
+        for i in 0usize..self.len() {
+            let row = self.blocks.get(i).unwrap();
+            return false while row.origin >= self.original.* or row.region >= self.original.*;
+            return false while i < self.original.* and row.origin != i;
+            return false while row.start != cursor or row.start > row.end or row.end > self.links.len();
+            let source = self.blocks.get(row.origin).unwrap();
+            return false while row.end - row.start != source.end - source.start;
+            for j in 0usize..(row.end - row.start) {
+                let a? = self.origin(self.links[row.start + j].*) else { return false; }
+                let b? = self.origin(self.links[source.start + j].*) else { return false; }
+                return false while a != b;
+            }
+            cursor = row.end;
+        }
+        cursor == self.links.len()
+    }
+}
+
+-- Ignore self-loops (T1). A vertex with only a D edge from outside
+-- itself admits T2. Prefer all such contractions before splitting.
+fn choose(g: *Dominators<.A = A, .allocator = alloc>, entry: usize, via: *Vec<usize, .A = A, .allocator = alloc>) -> usize
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    requires separated(g, via),
+{
+    var split: ?usize = null;
+    for i in 0usize..g.len() {
+        continue while i == entry;
+        let v = g.vertex<g>(i).unwrap();
+        let level? = g.level<g>(v) else { continue; }
+        let joins = g.targets(.join, level, i / 64usize).unwrap();
+        return i while (joins and BitVec<64>.from_bit(i % 64usize)).none();
+        var external = false;
+        for j in 0usize..g.len() {
+            continue while j == i;
+            let p = g.vertex<g>(j).unwrap();
+            let kind? = g.dj<g>(p, v) else { continue; }
+            if kind == DjKind.join {
+                via[i].* = j;
+                external = true;
+                break;
+            }
+        }
+        return i while not external;
+        if split == null {
+            split = i;
+        }
+    }
+
+    -- All surviving non-entry regions have a non-self J predecessor.
+    -- The entry cannot be one: any arc from it is a D edge. Following
+    -- this function enters a J cycle. Split its least-numbered vertex
+    -- rather than copying an acyclic join downstream of the loop.
+    var at = split.unwrap();
+    for i in 0usize..g.len() {
+        at = via[at].*;
+    }
+    let start = at;
+    var selected = at;
+    while true {
+        at = via[at].*;
+        break while at == start;
+        selected = selected.min(at);
+    }
+    selected
+}
+
+fn predecessors(g: *Dominators<.A = A, .allocator = alloc>, v: usize, incoming: *Vec<usize, .A = A, .allocator = alloc>) -> usize
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    requires separated(g, incoming),
+{
+    let head = g.vertex<g>(v).unwrap();
+    var count = 0usize;
+    for i in 0usize..g.len() {
+        continue while i == v;
+        let p = g.vertex<g>(i).unwrap();
+        if g.has_edge<g>(p, head) and g.level<g>(p) != null {
+            incoming[count].* = i;
+            count += 1usize;
+        }
+    }
+    count
+}
+
+fn contract(g: *Dominators<.A = A, .allocator = alloc>, v: usize, incoming: *Vec<usize, .A = A, .allocator = alloc>, count: usize) -> !AllocErr void
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    requires separated(g, incoming),
+{
+    let a = g.vertex<g>(v).unwrap();
+
+    -- Add every bypass before deleting the retired region. Reachability
+    -- of the surviving representatives never changes during an edit.
+    for i in 0usize..g.len() {
+        let b = g.vertex<g>(i).unwrap();
+        continue while i == v or not g.has_edge<g>(a, b);
+        for k in 0usize..count {
+            let p = incoming[k].*;
+            continue while p == i;
+            let tail = g.vertex<g>(p).unwrap();
+            let _ = g.try_insert<g>(tail, b)!;
+        }
+    }
+    for i in 0usize..g.len() {
+        let b = g.vertex<g>(i).unwrap();
+        let _ = g.delete<g>(a, b);
+        let _ = g.delete<g>(b, a);
+    }
+}

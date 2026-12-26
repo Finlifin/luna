@@ -1,0 +1,8 @@
+use gc_ds_concurrent.LeftRight;
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let db = LeftRight<u64>.new(7u64);
+    let pending = db.begin<db.ref>();
+    0i32
+}

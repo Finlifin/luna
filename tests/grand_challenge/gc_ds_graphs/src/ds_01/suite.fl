@@ -1,0 +1,377 @@
+use ds_01.{Affine, Ancestry, DynamicTreeErr, LinkCut, Node, Parent, Slot}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use meta;
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+-- Replay the explicit vertex orders independently of the dynamic tree.
+pure comptime fn fold_route(order: meta.List<Integer>) -> u64 {
+    let scale: meta.List<u64> = [2, 3, 5, 7];
+    let shift: meta.List<u64> = [1, 5, 2, 4];
+    var result = 1u64;
+    for i in order {
+        result = result * scale[i] + shift[i];
+    }
+    result
+}
+
+pure comptime fn reference() -> u64 {
+    let initial = fold_route([0, 1, 2]) * 1000u64 + fold_route([2, 1, 0]);
+    let changed = fold_route([0, 1, 3, 2]) * 1000u64 + fold_route([2, 3, 1, 0]);
+    (initial * 1000000u64 + changed) * 100u64 + (1u64 + 9u64)
+}
+
+pub const EXPECTED: u64 = reference();
+
+struct Fixture {}
+
+fn evaluate() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let tree = LinkCut<.A = A, .allocator = alloc>.new();
+    assert(Type.size_of(Node<LinkCut<.A = A, .allocator = alloc>, tree.ref>) == 4usize);
+    let scales: Array<u64, 4> = [2, 3, 5, 7];
+    let shifts: Array<u64, 4> = [1, 5, 2, 4];
+    for i in 0usize..4usize {
+        let index = tree.try_push(Affine { scale: scales[i].*, shift: shifts[i].* }, .count = i.as(u64))! {
+            _ as err => {
+                assert(tree.len() == i and tree.verify_invariants());
+                return error err;
+            },
+        }
+        assert(index == i and tree.verify_invariants());
+    }
+    let a = tree.node<tree.ref>(0usize).unwrap();
+    let b = tree.node<tree.ref>(1usize).unwrap();
+    let c = tree.node<tree.ref>(2usize).unwrap();
+    let d = tree.node<tree.ref>(3usize).unwrap();
+    tree.link<tree.ref>(a, b).unwrap();
+    assert(tree.verify_invariants());
+    tree.link<tree.ref>(b, c).unwrap();
+    assert(tree.verify_invariants());
+    tree.link<tree.ref>(b, d).unwrap();
+    assert(tree.verify_invariants());
+    let forward = tree.path<tree.ref>(a, c).unwrap().apply(1u64);
+    let backward = tree.path<tree.ref>(c, a).unwrap().apply(1u64);
+    tree.add_path<tree.ref>(c, d, 9u64).unwrap();
+    assert(tree.verify_invariants());
+
+    -- Force growth with live handles and unpropagated tags. A failed
+    -- request may change capacities but cannot change the forest.
+    tree.try_reserve(16usize)! {
+        _ as err => {
+            assert(tree.len() == 4usize and tree.verify_invariants());
+            assert(tree.path<tree.ref>(a, c).unwrap().apply(1u64) == forward);
+            assert(tree.point<tree.ref>(b) == 10u64 and tree.point<tree.ref>(c) == 11u64);
+            return error err;
+        },
+    }
+    tree.cut<tree.ref>(b, c).unwrap();
+    assert(tree.verify_invariants());
+    assert(tree.path<tree.ref>(a, c) matches error DynamicTreeErr.Disconnected);
+    tree.link<tree.ref>(c, d).unwrap();
+    assert(tree.verify_invariants());
+    let after = tree.path<tree.ref>(a, c).unwrap().apply(1u64);
+    let reverse = tree.path<tree.ref>(c, a).unwrap().apply(1u64);
+    let count = tree.point<tree.ref>(b);
+    assert(tree.point<tree.ref>(a) == 0u64 and tree.point<tree.ref>(c) == 11u64 and tree.point<tree.ref>(d) == 12u64);
+    assert(tree.verify_invariants());
+    (((forward * 1000u64 + backward) * 1000u64 + after) * 1000u64 + reverse) * 100u64 + count
+}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(evaluate<A, allocator>())
+    }
+}
+
+enum Action {
+    link,
+    cut,
+    make_root,
+    connected,
+    path,
+    set_value,
+    point,
+    add_path,
+}
+
+derive Clone, Copy, Eq for Action;
+
+struct Step {
+    action: Action,
+    u: usize,
+    v: usize,
+    value: Affine,
+    delta: u64,
+}
+
+impl Draw for Step {
+    fn draw() -> #Random !TestErr Self {
+        let action: Action = (Random()# % 11u64) match {
+            0u64 => .make_root,
+            1u64 => .connected,
+            2u64 => .path,
+            3u64 => .set_value,
+            4u64 => .point,
+            5u64 => .add_path,
+            6u64 => .cut,
+            7u64 => .cut,
+            _ => .link,
+        }
+        Self {
+            action: action,
+            u: (Random()# % 8u64).as(usize),
+            v: (Random()# % 8u64).as(usize),
+            value: Affine { scale: Random()#, shift: Random()# },
+            delta: Random()#,
+        }
+    }
+}
+
+struct Reply {
+    failure: ?DynamicTreeErr,
+    value: Affine,
+    count: u64,
+}
+
+derive Clone, Copy, Eq for Reply;
+
+impl Reply {
+    fn ok() -> Self = Self { failure: null, value: Affine.identity(), count: 0u64 }
+    fn failed(err: DynamicTreeErr) -> Self = Self { failure: err, value: Affine.identity(), count: 0u64 }
+}
+
+fn label(i: usize) -> Affine = Affine { scale: i.as(u64) + 2u64, shift: 2u64 * i.as(u64) + 1u64 }
+
+struct Dynamic {
+    tree: LinkCut,
+}
+
+impl Dynamic {
+    fn step(*self, cmd: *Step) -> !DynamicTreeErr Reply {
+        let tree = self.tree;
+        let a = tree.node<tree>(cmd.u.*).unwrap();
+        let b = tree.node<tree>(cmd.v.*).unwrap();
+        var reply = Reply.ok();
+        cmd.action.* match {
+            .link => tree.link(a, b)!,
+            .cut => tree.cut(a, b)!,
+            .connected => reply.count = if tree.connected(a, b) { 1u64 } else { 0u64 },
+            .make_root => {
+                tree.makeroot(a);
+                reply.value = if tree.connected(a, b) { tree.access(b) } else { tree.access(a) }
+            },
+            .path => reply.value = tree.path(a, b)!,
+            .point => reply.count = tree.point(a),
+            .set_value => tree.set_value(a, cmd.value.*),
+            .add_path => tree.add_path(a, b, cmd.delta.*)!,
+        }
+        reply
+    }
+}
+
+-- The comparison harness treats domain rejections as observations.
+struct Observe {}
+
+impl HandleError<DynamicTreeErr, Reply> for Observe {
+    fn handle_error(*self, err: DynamicTreeErr) -> Reply = Reply.failed(err);
+}
+
+const OBSERVE: Observe = Observe {}
+
+impl NaiveOracle<Step, Reply> for Dynamic {
+    fn initial() -> Self {
+        let tree = LinkCut.new();
+        tree.reserve(8usize);
+        for i in 0usize..8usize {
+            let _ = tree.push(label(i), .count = i.as(u64));
+        }
+        Self { tree: tree }
+    }
+
+    fn apply(*self, cmd: *Step) -> Reply {
+        self.step(cmd).use(OBSERVE)!
+    }
+
+    fn verify_invariants(*self) -> bool = self.tree.verify_invariants();
+}
+
+struct Plain {
+    adjacency: Array<bool, 64>,
+    labels: Array<Affine, 8>,
+    counts: Array<u64, 8>,
+}
+
+impl Plain {
+    -- BFS from the destination gives next hops in the requested order.
+    fn route(*self, u: usize, v: usize) -> ?Array<?usize, 8> {
+        let next = Array<?usize, 8>.from_repeat(null);
+        let queue = Array<usize, 8>.from_repeat(0usize);
+        queue[0usize].* = v;
+        next[v].* = v;
+        var head = 0usize;
+        var tail = 1usize;
+        while head < tail {
+            let x = queue[head].*;
+            head += 1usize;
+            return next while x == u;
+            for i in 0usize..8usize {
+                if self.adjacency[x * 8usize + i].* and next[i].* == null {
+                    next[i].* = x;
+                    queue[tail].* = i;
+                    tail += 1usize;
+                }
+            }
+        }
+        null
+    }
+}
+
+impl NaiveOracle<Step, Reply> for Plain {
+    fn initial() -> Self {
+        Self {
+            adjacency: Array<bool, 64>.from_repeat(false),
+            labels: Array<Affine, 8>.from_fn(|i| label(i)),
+            counts: Array<u64, 8>.from_fn(|i| i.as(u64)),
+        }
+    }
+
+    fn apply(*self, cmd: *Step) -> Reply {
+        let u = cmd.u.*;
+        let v = cmd.v.*;
+        let path = self.route(u, v);
+        var reply = Reply.ok();
+        cmd.action.* match {
+            .link => {
+                return Reply.failed(.Cycle) while path != null;
+                self.adjacency[u * 8usize + v].* = true;
+                self.adjacency[v * 8usize + u].* = true;
+            },
+            .cut => {
+                return Reply.failed(.Disconnected) while path == null;
+                return Reply.failed(.NotEdge) while not self.adjacency[u * 8usize + v].*;
+                self.adjacency[u * 8usize + v].* = false;
+                self.adjacency[v * 8usize + u].* = false;
+            },
+            .connected => reply.count = if path != null { 1u64 } else { 0u64 },
+            .set_value => self.labels[u].* = cmd.value.*,
+            .point => reply.count = self.counts[u].*,
+            _ => {
+                if path == null {
+                    return Reply.failed(.Disconnected) while cmd.action.* != .make_root;
+                    reply.value = self.labels[u].*;
+                    return reply;
+                }
+                let next = path.unwrap();
+                var x = u;
+                while true {
+                    if cmd.action.* == .add_path {
+                        self.counts[x].* = self.counts[x].* +% cmd.delta.*;
+                    } else {
+                        let f = self.labels[x].*;
+                        reply.value = Affine { scale: f.scale *% reply.value.scale, shift: f.scale *% reply.value.shift +% f.shift }
+                    }
+                    break while x == v;
+                    x = next[x].*.unwrap();
+                }
+            },
+        }
+        reply
+    }
+
+    fn verify_invariants(*self) -> bool {
+        for i in 0usize..8usize {
+            return false while self.adjacency[9usize * i].*;
+            for j in 0usize..i {
+                return false while self.adjacency[i * 8usize + j].* != self.adjacency[j * 8usize + i].*;
+            }
+        }
+        true
+    }
+}
+
+pub fn run() -> u64 {
+    assert(Type.size_of(?Slot) == Type.size_of(Slot));
+    assert(Type.size_of(?Parent) == Type.size_of(Parent));
+    assert(Type.size_of(Ancestry) == 4usize and Type.size_of(Observe) == 0usize);
+    let storage = scratch_bytes(16384usize);
+    let requests = check_allocators(Fixture, storage.as_slice()).unwrap();
+    assert(requests > 0usize);
+    let failure = check_oracle(Dynamic, Plain, Step, Reply, .label = "DS-01", .seed = 1u64).unwrap();
+    assert(failure matches null);
+    let value: u64 = Fixture.run();
+    assert(value == EXPECTED);
+    value
+}
+
+test compare_dynamic_forest_with_bfs {
+    let value = run();
+    assert(value == 7205351232910u64);
+}
+
+test failed_edits_preserve_root_and_edges {
+    let tree = LinkCut.new();
+    for i in 0usize..4usize {
+        let _ = tree.push(label(i));
+    }
+    let a = tree.node<tree.ref>(0usize).unwrap();
+    let b = tree.node<tree.ref>(1usize).unwrap();
+    let c = tree.node<tree.ref>(2usize).unwrap();
+    let d = tree.node<tree.ref>(3usize).unwrap();
+    tree.link(a, b).unwrap();
+    tree.link(b, c).unwrap();
+    tree.makeroot(c);
+    let along = tree.access(a);
+    assert(along == label(2usize).then(label(1usize)).then(label(0usize)));
+    assert(tree.link(a, c) matches error DynamicTreeErr.Cycle);
+    assert(tree.cut(a, c) matches error DynamicTreeErr.NotEdge);
+    assert(tree.cut(a, a) matches error DynamicTreeErr.NotEdge);
+    assert(tree.cut(b, d) matches error DynamicTreeErr.Disconnected);
+    assert(tree.add_path(a, d, 1u64) matches error DynamicTreeErr.Disconnected);
+    assert(tree.path(a, d) matches error DynamicTreeErr.Disconnected);
+    assert(tree.access(a) == along and tree.point(b) == 0u64);
+    assert(tree.path(a, c).unwrap() != along);
+    assert(tree.access(a) == along and tree.verify_invariants());
+}
+
+test long_chain_reversals_and_delayed_counts {
+    let tree = LinkCut.new();
+    let n = 513usize;
+    tree.reserve(n);
+    for i in 0usize..n {
+        let _ = tree.push(Affine.identity(), .count = i.as(u64));
+        if i != 0usize {
+            let a = tree.node<tree.ref>(i - 1usize).unwrap();
+            let b = tree.node<tree.ref>(i).unwrap();
+            tree.link(a, b).unwrap();
+        }
+    }
+    let first = tree.node<tree.ref>(0usize).unwrap();
+    let middle = tree.node<tree.ref>(256usize).unwrap();
+    let last = tree.node<tree.ref>(512usize).unwrap();
+    tree.add_path(first, last, u64.MAX).unwrap();
+    tree.makeroot(first);
+    tree.add_path(last, middle, 4u64).unwrap();
+    tree.makeroot(last);
+    tree.add_path(middle, first, 7u64).unwrap();
+    assert(tree.verify_invariants());
+    for i in 0usize..n {
+        let handle = tree.node<tree.ref>(i).unwrap();
+        let delta = if i < 256usize {
+            6u64
+        } else if i == 256usize {
+            10u64
+        } else {
+            3u64
+        }
+        assert(tree.point(handle) == i.as(u64) + delta);
+    }
+    assert(tree.node<tree.ref>(n) matches null);
+    assert(tree.try_reserve(usize.MAX) matches error AllocErr.InvalidLayout);
+    assert(tree.len() == n and tree.verify_invariants());
+}

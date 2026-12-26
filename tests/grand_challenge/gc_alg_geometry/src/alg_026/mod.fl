@@ -1,0 +1,381 @@
+pub use suite.{EXPECTED, run}
+use alg_023.{RationalPoint, Segment, Sweep, SweepErr}
+use alg_028.PlanePoint;
+use soa_kit.{SoaRecord, SoaVec}
+use std.mem.deliver_domain_alloc;
+use std.prelude.*;
+
+pub struct Outline {
+    pub points: Slice<PlanePoint>,
+    pub ends: Slice<usize>,
+}
+
+derive Clone, Copy for Outline;
+
+pub enum ClipErr {
+    Bounds,
+    BadRing,
+    IndexSpace,
+    OpenChain,
+}
+
+derive Clone, Copy, Eq, Debug for ClipErr;
+
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum BooleanOp {
+    merge = 0,
+    intersection = 1,
+    difference = 2,
+    symmetric_difference = 3,
+}
+
+derive Clone, Copy for BooleanOp;
+
+impl BooleanOp {
+    fn apply(self, a: bool, b: bool) -> bool {
+        self match {
+            .merge => a or b,
+            .intersection => a and b,
+            .difference => a and not b,
+            .symmetric_difference => a != b,
+        }
+    }
+}
+
+pub enum Fill {
+    even_odd,
+    nonzero,
+}
+
+derive Clone, Copy for Fill;
+
+impl Fill {
+    fn contains(self, winding: i64) -> bool {
+        self match {
+            .even_odd => winding % 2i64 != 0i64,
+            .nonzero => winding != 0i64,
+        }
+    }
+}
+
+struct Vector {
+    x: i128,
+    y: i128,
+}
+
+derive Clone, Copy for Vector;
+
+impl Vector {
+    fn reverse(self) -> Self = Self { x: -self.x, y: -self.y }
+    fn cross(self, v: Self) -> i128 = self.x * v.y - self.y * v.x;
+    fn dot(self, v: Self) -> i128 = self.x * v.x + self.y * v.y;
+
+    -- First clockwise successor from the reverse of the incoming edge.
+    fn earlier(self, a: Self, b: Self) -> bool {
+        let x = self.cross(a);
+        let y = self.cross(b);
+        let first = x < 0i128 or (x == 0i128 and self.dot(a) > 0i128);
+        let second = y < 0i128 or (y == 0i128 and self.dot(b) > 0i128);
+        if first != second { first } else { a.cross(b) < 0i128 }
+    }
+}
+
+struct Piece {
+    a: RationalPoint,
+    b: RationalPoint,
+    direction: Vector,
+}
+
+derive Clone, Copy, SoaRecord for Piece;
+
+fn positive(base: i128, delta: i128) -> bool = base > 0i128 or (base == 0i128 and delta > 0i128);
+
+impl Piece {
+    fn reverse(self) -> Self = Self { a: self.b, b: self.a, direction: self.direction.reverse() }
+
+    -- Formal sample m + epsilon * left_normal. Compare the constant
+    -- terms first and use the infinitesimal terms only on exact ties.
+    fn inside(self, lines: Slice<Segment>, split: usize, op: BooleanOp, rule: Fill) -> bool {
+        let den = 2i128 * self.a.den * self.b.den;
+        let x = self.a.x * self.b.den + self.b.x * self.a.den;
+        let y = self.a.y * self.b.den + self.b.y * self.a.den;
+        let nx = -self.direction.y;
+        let ny = self.direction.x;
+        var first = 0i64;
+        var second = 0i64;
+        for i in 0usize..lines.len() {
+            let s = lines[i].*;
+            let lo = positive(s.y0.as(i128) * den - y, -ny);
+            let hi = positive(s.y1.as(i128) * den - y, -ny);
+            continue while lo == hi;
+            let side = s.dx() * (y - s.y0.as(i128) * den) - s.dy() * (x - s.x0.as(i128) * den);
+            let left = positive(side, s.dx() * ny - s.dy() * nx);
+            continue while left != hi;
+            let winding = if hi { 1i64 } else { -1i64 }
+            if i < split {
+                first += winding;
+            } else {
+                second += winding;
+            }
+        }
+        op.apply(rule.contains(first), rule.contains(second))
+    }
+}
+
+struct Classification {
+    piece: Piece,
+    left: bool,
+    right: bool,
+}
+
+enum Flow {
+    hidden,
+    forward,
+    backward,
+}
+
+derive Clone, Copy, Eq for Flow;
+
+pure comptime fn Payload(tag: Symbol) -> Type {
+    tag match {
+        .hidden => void,
+        .forward => Piece,
+        .backward => Piece,
+        _ => NoReturn,
+    }
+}
+
+impl VariantPatternView for Classification {
+    assoc Tag: Type = Flow;
+    assoc View: pure comptime fn(Symbol) -> Type = Payload;
+
+    fn variant_pattern_view_tag(*self) -> Flow {
+        when {
+            self.left.* == self.right.* => .hidden,
+            self.left.* => .forward,
+            else => .backward,
+        }
+    }
+
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
+        inline if tag == .hidden {
+            ()
+        } else if tag == .forward {
+            self.piece.*
+        } else {
+            self.piece.*.reverse()
+        }
+    }
+}
+
+-- Both tests and the fragment are immutable values for this observation.
+unsafe impl StableVariantPatternView for Classification {}
+
+struct Corner {
+    next: usize,
+    entered: bool,
+    turn: bool,
+    done: bool,
+}
+
+derive Clone, Copy for Corner;
+
+struct Arrangement where A :- Allocator, quote alloc: lift *A {
+    lines: Vec<Segment, .A = A, .allocator = alloc>,
+    pieces: SoaVec<Piece, .A = A, .allocator = alloc>,
+    corners: Vec<Corner, .A = A, .allocator = alloc>,
+}
+
+impl Arrangement<A, alloc> where A :- Allocator, quote alloc: lift *A {
+    fn append(*self, input: Outline) -> ![AllocErr, ClipErr] void {
+        var lo = 0usize;
+        for k in 0usize..input.ends.len() {
+            let hi = input.ends[k].*;
+            return error ClipErr.BadRing while hi > input.points.len() or hi < lo + 3usize;
+            for i in lo..hi {
+                let j = if i + 1usize == hi { lo } else { i + 1usize }
+                let a = input.points[i].*;
+                let b = input.points[j].*;
+                return error ClipErr.Bounds while a.x < -8192i32 or a.x > 8192i32 or a.y < -8192i32 or a.y > 8192i32;
+                return error ClipErr.BadRing while a == b;
+                self.lines.try_push(Segment { x0: a.x, y0: a.y, x1: b.x, y1: b.y })!;
+            }
+            lo = hi;
+        }
+        return error ClipErr.BadRing while lo != input.points.len();
+    }
+
+    fn include(*self, p: Piece) -> !AllocErr void {
+        for i in 0usize..self.pieces.len() {
+            return while self.pieces.col_get(.a, i).unwrap() == p.a and self.pieces.col_get(.b, i).unwrap() == p.b;
+        }
+        self.pieces.try_push(p)!;
+    }
+
+    fn split(*self) -> ![AllocErr, ClipErr] void {
+        let last = Vec<RationalPoint, .A = A, .allocator = alloc>.try_with_capacity(self.lines.len())!;
+        for i in 0usize..self.lines.len() {
+            last.try_push(self.lines[i].*.ordered().start())!;
+        }
+        let sweep =
+            Sweep<.A = A, .allocator = alloc>.try_build(self.lines.as_slice())! {
+                SweepErr.IndexSpace => return error ClipErr.IndexSpace,
+            }!;
+        while true {
+            let event? = sweep.next() else { break; }
+            for j in 0usize..event.segments.len() {
+                let i = event.segments[j].*.as(usize);
+                let a = last[i].*;
+                continue while a == event.point;
+                let s = self.lines[i].*.ordered();
+                self.include(Piece { a: a, b: event.point, direction: Vector { x: s.dx(), y: s.dy() } })!;
+                last[i].* = event.point;
+            }
+        }
+    }
+
+    fn select(*self, split: usize, op: BooleanOp, rule: Fill) -> !AllocErr void {
+        var count = 0usize;
+        let lines = self.lines.as_slice();
+        for i in 0usize..self.pieces.len() {
+            let p = self.pieces.get(i).unwrap();
+            let state = Classification { piece: p, left: p.inside(lines, split, op, rule), right: p.reverse().inside(lines, split, op, rule) }
+            let boundary = state match {
+                .hidden => continue,
+                .forward(q) => q,
+                .backward(q) => q,
+            }
+            assert(self.pieces.set(count, boundary));
+            self.corners.try_push(Corner { next: 0usize, entered: false, turn: false, done: false })!;
+            count += 1usize;
+        }
+        self.pieces.truncate(count);
+    }
+
+    fn connect(*self) -> !ClipErr void {
+        for i in 0usize..self.pieces.len() {
+            let e = self.pieces.get(i).unwrap();
+            var best: ?usize = null;
+            for j in 0usize..self.pieces.len() {
+                continue while self.pieces.col_get(.a, j).unwrap() != e.b;
+                if
+                    best == null
+                        or e
+                            .direction
+                            .reverse()
+                            .earlier(self.pieces.col_get(.direction, j).unwrap(), self.pieces.col_get(.direction, best.unwrap()).unwrap())
+                {
+                    best = j;
+                }
+            }
+            let next? = best else { return error ClipErr.OpenChain; }
+            return error ClipErr.OpenChain while self.corners[next].entered.*;
+            self.corners[i].next.* = next;
+            self.corners[next].entered.* = true;
+            self.corners[next].turn.* = e.direction.cross(self.pieces.col_get(.direction, next).unwrap()) != 0i128;
+        }
+    }
+
+    fn start(*self) -> ?usize {
+        var best: ?usize = null;
+        for i in 0usize..self.pieces.len() {
+            continue while self.corners[i].done.* or not self.corners[i].turn.*;
+            let p = self.pieces.get(i).unwrap();
+            if best == null {
+                best = i;
+            } else {
+                let old = self.pieces.get(best).unwrap();
+                if p.a.before(old.a) or (p.a == old.a and p.b.before(old.b)) {
+                    best = i;
+                }
+            }
+        }
+        best
+    }
+}
+
+pub struct Clipped
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private vertices: Vec<RationalPoint, .A = A, .allocator = allocator>,
+    private cuts: Vec<usize, .A = A, .allocator = allocator>,
+}
+
+impl Clipped<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn apply(a: Outline, b: Outline, op: BooleanOp, .rule: Fill = .even_odd) -> !DecideAllocErr(alloc) !ClipErr Self {
+        deliver_domain_alloc<alloc>(ClipErr, Self.try_apply(a, b, op, .rule = rule))
+    }
+
+    pub fn try_apply(a: Outline, b: Outline, op: BooleanOp, .rule: Fill = .even_odd) -> ![AllocErr, ClipErr] Self {
+        return error ClipErr.IndexSpace while a.points.len() > 0x7fffffffusize or b.points.len() > 0x7fffffffusize;
+        let work = Arrangement<A, alloc> {
+            lines: Vec<Segment, .A = A, .allocator = alloc>.new(),
+            pieces: SoaVec<Piece, .A = A, .allocator = alloc>.new(),
+            corners: Vec<Corner, .A = A, .allocator = alloc>.new(),
+        }
+        work.append(a)!;
+        let split = work.lines.len();
+        work.append(b)!;
+        work.split()!;
+        work.select(split, op, rule)!;
+        work.connect()!;
+        let result = Self { vertices: Vec<RationalPoint, .A = A, .allocator = alloc>.new(), cuts: Vec<usize, .A = A, .allocator = alloc>.new() }
+        while true {
+            let start? = work.start() else { break; }
+            var i = start;
+            while true {
+                work.corners[i].done.* = true;
+                if work.corners[i].turn.* {
+                    result.vertices.try_push(work.pieces.col_get(.a, i).unwrap())!;
+                }
+                i = work.corners[i].next.*;
+                break while i == start;
+            }
+            result.cuts.try_push(result.vertices.len())!;
+        }
+        for i in 0usize..work.corners.len() {
+            return error ClipErr.OpenChain while not work.corners[i].done.*;
+        }
+        result
+    }
+
+    pub fn rings(*self) -> usize = self.cuts.len();
+    pub fn len(*self) -> usize = self.vertices.len();
+    pub fn vertex(*self, i: usize) -> ?RationalPoint = self.vertices.get(i);
+    pub fn end(*self, i: usize) -> ?usize = self.cuts.get(i);
+
+    pub fn twice_area(*self) -> f64 {
+        var total = 0.0f64;
+        var start = 0usize;
+        for k in 0usize..self.rings() {
+            let end = self.cuts[k].*;
+            for i in start..end {
+                let a = self.vertices[i].*;
+                let b = self.vertices[if i + 1usize == end { start } else { i + 1usize }].*;
+                total += (a.x * b.y - a.y * b.x).as(f64) / (a.den * b.den).as(f64);
+            }
+            start = end;
+        }
+        total
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        var start = 0usize;
+        for k in 0usize..self.rings() {
+            let end = self.cuts[k].*;
+            return false while end > self.len() or end < start + 3usize;
+            for i in start..end {
+                let a = self.vertices[i].*;
+                let b = self.vertices[if i + 1usize == end { start } else { i + 1usize }].*;
+                return false while a.den <= 0i128 or a == b or a.before(self.vertices[start].*);
+            }
+            start = end;
+        }
+        start == self.len()
+    }
+}

@@ -1,0 +1,159 @@
+use alg_060.{Column, Cover, CoverErr, Csp, Relation, Step, on_cover, suspend_hit}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+use std.runtime.{BoundedStackPool, TypedContinuation}
+
+pure comptime fn compatible() -> u64 {
+    var total = 0u64;
+    for x in 0u64..3u64 {
+        for y in 0u64..3u64 {
+            if x != y {
+                total += 1u64;
+            }
+        }
+    }
+    total
+}
+
+pub const EXPECTED: u64 = compatible();
+
+struct Fixture {}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        let cols: Array<Column, 5> =
+            Array<Column, 5>.from_fn(|j| Column { minimum: if j < 2usize { 1usize } else { 0usize }, maximum: 1usize, colored: false });
+        let data: Array<u8, 30> = [1, 0, 1, 0, 0, 1, 0, 0, 1, 0, 1, 0, 0, 0, 1, 0, 1, 1, 0, 0, 0, 1, 0, 1, 0, 0, 1, 0, 0, 1];
+        let db =
+            Cover<.A = A, .allocator = allocator>.new(cols.as_slice(), data.as_slice())! {
+                CoverErr.Shape or CoverErr.Range or CoverErr.EmptyRow => unreachable(),
+            }!;
+        assert(db.count_up_to(1u64) == 1u64 and db.verify_invariants());
+        let n = db.count_up_to(7u64);
+        let id = db.row<db.ref>(0usize).unwrap();
+        assert(db.verify_invariants() and db.contains<db.ref>(id, 1u64));
+        let arcs: Array<Relation, 1> = [Relation { x: 0usize, y: 1usize, allowed: 0x7BDEu16 }];
+        let ac = Csp<.A = A, .allocator = allocator>.new(2usize, arcs.as_slice())!;
+        assert(ac.verify_invariants());
+        n
+    }
+}
+
+struct Problem {
+    data: Array<u8, 18>,
+    min: usize,
+    cap: usize,
+}
+
+impl Draw for Problem {
+    fn draw() -> #Random !TestErr Self {
+        let data = Array<u8, 18>.from_repeat(0u8);
+        for i in 0usize..6usize {
+            let base = 3usize * i;
+            data[base + (Random()# % 2u64).as(usize)].* = 1u8;
+            data[base + 2usize].* = (Random()# % 4u64).as(u8);
+        }
+        Self { data: data, min: (Random()# % 3u64).as(usize), cap: 2usize + (Random()# % 3u64).as(usize) }
+    }
+}
+
+struct Dlx {
+    valid: bool,
+}
+
+impl NaiveOracle<Problem, u64> for Dlx {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, p: *Problem) -> u64 {
+        let cols: Array<Column, 3> =
+            [
+                Column { minimum: p.min.*, maximum: p.cap.*, colored: false },
+                Column { minimum: 1usize, maximum: 1usize, colored: false },
+                Column { minimum: 0usize, maximum: 6usize, colored: true },
+            ];
+        let db = Cover.new(cols.as_slice(), p.data.as_slice()).unwrap();
+        var found = BitVec<64>.zero();
+        var distinct = true;
+        db.enumerate()# {
+            on_cover(bits) => {
+                if found[bits.as(usize)] == 1 {
+                    distinct = false;
+                }
+                found[bits.as(usize)] = 1;
+                true
+            },
+        }
+        self.valid.* = distinct and db.verify_invariants();
+        found.as(u64)
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct Subsets {
+    valid: bool,
+}
+
+impl NaiveOracle<Problem, u64> for Subsets {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, p: *Problem) -> u64 {
+        let m = p.data.as_slice();
+        var valid = BitVec<64>.zero();
+        for bits in 0usize..64usize {
+            var left = 0usize;
+            var right = 0usize;
+            var colors = BitVec<8>.zero();
+            for i in 0usize..6usize {
+                continue while bits'bitvec[i] == 0;
+                left += m[3usize * i].*.as(usize);
+                right += m[3usize * i + 1usize].*.as(usize);
+                colors[m[3usize * i + 2usize].*.as(usize)] = 1;
+            }
+            colors[0usize] = 0;
+            if left >= p.min.* and left <= p.cap.* and right == 1usize and colors.as(u8).count_ones() <= 1u32 {
+                valid[bits] = 1;
+            }
+        }
+        self.valid.* = valid[0usize] == 0;
+        valid.as(u64)
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+pub fn run() -> u64 {
+    let scratch = scratch_bytes(65536usize);
+    assert(check_allocators(Fixture, scratch.as_slice()).unwrap() > 0usize);
+    assert(check_oracle(Dlx, Subsets, Problem, u64, .seed = 60u64, .label = "ALG-060").unwrap() matches null);
+    let total = Fixture.run();
+    let arcs: Array<Relation, 1> = [Relation { x: 0usize, y: 1usize, allowed: 0x7BDEu16 }];
+    let solver = Csp.new(2usize, arcs.as_slice());
+    let input = Array<u8, 16>.from_repeat(7u8);
+    var count = 0u64;
+
+    -- Two variables, no call path beyond three recursive search frames.
+    let pool = unsafe { BoundedStackPool<262144usize>.new(2usize) }.unwrap();
+    let last =
+        (solver.produce(input)# {
+            suspend_hit(mask, k) => {
+                count += 1u64;
+                resume true;
+            },
+        })
+            .use(pool.ref);
+    let .done = last else { unreachable(); }
+    assert(pool.active_slots() == 0usize and count == total and total == EXPECTED);
+    total
+}
+
+test all_solutions {
+    assert(run() == 6u64);
+}

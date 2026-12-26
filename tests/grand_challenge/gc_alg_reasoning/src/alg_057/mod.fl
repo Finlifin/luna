@@ -1,0 +1,188 @@
+pub use lexical.{LexDfa, lexical_size}
+pub use suite.{EXPECTED, run}
+use pool.Pool;
+use std.mem.{Id, deliver_domain_alloc}
+use std.prelude.*;
+
+pub struct Transition {
+    pub from: usize,
+    pub label: u8,
+    pub to: usize,
+}
+
+derive Clone, Copy, Eq for Transition;
+
+pub enum RefineErr {
+    TooManyStates,
+    BadEndpoint,
+    BadStart,
+    BadAlphabet,
+    BadShape,
+}
+
+derive Clone, Copy, Eq, Debug for RefineErr;
+
+pub struct StateClass where T, quote owner: *T {
+    private id: u32,
+}
+
+impl Clone for StateClass<T, owner> where T, quote owner: *T {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for StateClass<T, owner> where T, quote owner: *T {}
+
+pub struct Refinement
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private classes: Vec<?u32, .A = A, .allocator = allocator>,
+    private outputs: Vec<u8, .A = A, .allocator = allocator>,
+    private rows: Vec<u32, .A = A, .allocator = allocator>,
+    private width: usize,
+    private entry: ?u32,
+    private visits: usize,
+    private exclusive: usize,
+}
+
+impl Refinement<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn bisimulation(colors: Slice<u8>, edges: Slice<Transition>) -> !DecideAllocErr(alloc) !RefineErr Self {
+        deliver_domain_alloc<alloc>(RefineErr, Self.try_bisimulation(colors, edges))
+    }
+
+    pub fn try_bisimulation(colors: Slice<u8>, edges: Slice<Transition>) -> ![AllocErr, RefineErr] Self {
+        let n = colors.len();
+        return error RefineErr.TooManyStates while n > 0xFFFFFFFFusize;
+        for i in 0usize..edges.len() {
+            return error RefineErr.BadEndpoint while edges[i].from.* >= n or edges[i].to.* >= n;
+        }
+        let pool = Pool<.A = A, .allocator = alloc>.create(n, edges.len(), false)!;
+        for i in 0usize..edges.len() {
+            let e = edges[i].*;
+            pool.arc(e.from, e.label, e.to);
+        }
+        pool.initialize(colors);
+        pool.paige_tarjan();
+        Self.collect(pool.ref, colors, 0usize, Slice<usize>.empty(), null)!
+    }
+
+    pub fn minimize(colors: Slice<u8>, width: usize, targets: Slice<usize>, start: usize) -> !DecideAllocErr(alloc) !RefineErr Self {
+        deliver_domain_alloc<alloc>(RefineErr, Self.try_minimize(colors, width, targets, start))
+    }
+
+    pub fn try_minimize(colors: Slice<u8>, width: usize, targets: Slice<usize>, start: usize) -> ![AllocErr, RefineErr] Self {
+        let n = colors.len();
+        return error RefineErr.TooManyStates while n > 0xFFFFFFFFusize;
+        return error RefineErr.BadStart while start >= n;
+        return error RefineErr.BadAlphabet while width == 0usize or width > 256usize;
+        return error RefineErr.BadShape while targets.len() != n * width;
+        for i in 0usize..targets.len() {
+            return error RefineErr.BadEndpoint while targets[i].* >= n;
+        }
+        let pool = Pool<.A = A, .allocator = alloc>.create(n, targets.len(), true)!;
+        pool.reachable(targets, width, start);
+        pool.initialize(colors);
+        pool.hopcroft();
+        Self.collect(pool.ref, colors, width, targets, start)!
+    }
+
+    fn collect(pool: *Pool<.A = A, .allocator = alloc>, colors: Slice<u8>, width: usize, targets: Slice<usize>, start: ?usize) -> !AllocErr Self {
+        assert(pool.verify_invariants());
+        let n = pool.blocks.len();
+        let classes = Vec<?u32, .A = A, .allocator = alloc>.try_with_capacity(colors.len())!;
+        let outputs = Vec<u8, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        let rows = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(n * width)!;
+        for i in 0usize..colors.len() {
+            if pool.reached(i) {
+                classes.try_push(pool.block(i).as(u32))!;
+            } else {
+                classes.try_push(null)!;
+            }
+        }
+        for b in 0usize..n {
+            let representative = pool.member(b);
+            outputs.try_push(colors[representative].*)!;
+            for c in 0usize..width {
+                let target = targets[representative * width + c].*;
+                rows.try_push(classes[target].*.unwrap())!;
+            }
+        }
+        var entry: ?u32 = null;
+        if start is id? do {
+            entry = classes[id].*;
+        }
+        Self { classes: classes, outputs: outputs, rows: rows, width: width, entry: entry, visits: pool.visits.*, exclusive: pool.exclusive.* }
+    }
+
+    pub fn count(*self) -> usize = self.outputs.len();
+    pub fn arc_visits(*self) -> usize = self.visits.*;
+    pub fn exclusive_marks(*self) -> usize = self.exclusive.*;
+
+    pub fn state(*self, original: usize) -> ?StateClass<Self, owner>
+    where
+        quote owner: *Refinement<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        return null while original >= self.classes.len();
+        let id? = self.classes[original].* else { return null; }
+        StateClass<Self, owner> { id: id }
+    }
+
+    pub fn equivalent(*self, a: StateClass<Self, owner>, b: StateClass<Self, owner>) -> bool
+    where
+        quote owner: *Refinement<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        a.id == b.id
+    }
+
+    pub fn color(*self, state: StateClass<Self, owner>) -> u8
+    where
+        quote owner: *Refinement<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        self.outputs[state.id.as(usize)].*
+    }
+
+    pub fn step(*self, state: StateClass<Self, owner>, symbol: u8) -> ?StateClass<Self, owner>
+    where
+        quote owner: *Refinement<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        return null while symbol.as(usize) >= self.width.*;
+        StateClass<Self, owner> { id: self.rows[state.id.as(usize) * self.width.* + symbol.as(usize)].* }
+    }
+
+    pub fn scan(*self, symbols: Slice<u8>) -> ?u8 {
+        let entry? = self.entry.* else { return null; }
+        var id = entry.as(usize);
+        for i in 0usize..symbols.len() {
+            let c = symbols[i].*.as(usize);
+            return null while c >= self.width.*;
+            id = self.rows[id * self.width.* + c].*.as(usize);
+        }
+        self.outputs[id].*
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        let n = self.count();
+        return false while self.rows.len() != self.width.* * n;
+        return false while self.entry.* == null != (self.width.* == 0usize);
+        if self.entry.* is start? do {
+            return false while start.as(usize) >= n;
+        }
+        for i in 0usize..self.classes.len() {
+            if self.classes[i].* is id? do {
+                return false while id.as(usize) >= n;
+            } else {
+                return false while self.width.* == 0usize;
+            }
+        }
+        for i in 0usize..self.rows.len() {
+            return false while self.rows[i].*.as(usize) >= n;
+        }
+        true
+    }
+}

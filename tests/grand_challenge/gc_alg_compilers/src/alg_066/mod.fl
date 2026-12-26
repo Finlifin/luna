@@ -1,0 +1,180 @@
+use std.mem.{Id, deliver_domain_alloc}
+use std.prelude.*;
+pub use moves.{CopyPlan, Move}
+pub use spill.{Access, SplitPlan, Use}
+pub use suite.{EXPECTED, run}
+
+pub enum RegErr {
+    TooWide,
+    BadEdge,
+    NotChordal,
+    InvalidRegister,
+}
+
+derive Clone, Copy, Eq, Debug for RegErr;
+
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum Reg {
+    slot: 0..64,
+}
+
+impl Clone for Reg {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for Reg {}
+
+impl Reg {
+    pub pure fn number(self) -> out: usize
+    where
+        ensures out < 64usize,
+    {
+        self'bitvec.as(usize)
+    }
+}
+
+pub struct Value where T, quote owner: *T {
+    private index: usize,
+}
+
+pub pure fn first(bits: u64) -> out: usize
+where
+    requires bits != 0u64,
+    ensures out < 64usize,
+{
+    bits.trailing_zeros().as(usize)
+}
+
+pub pure fn bit(i: usize) -> u64
+where
+    requires i < 64usize,
+{
+    BitVec<64>.from_bit(i).as(u64)
+}
+
+pub struct Allocation
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private colors: Vec<Reg, .A = A, .allocator = allocator>,
+    private order: Vec<usize, .A = A, .allocator = allocator>,
+    private peak: u64,
+}
+
+impl Allocation<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn color(graph: Slice<u64>) -> !DecideAllocErr(alloc) !RegErr Self {
+        deliver_domain_alloc<alloc>(RegErr, Self.try_color(graph))
+    }
+
+    -- Maximum cardinality search emits reverse PEO. On a chordal input
+    -- every earlier neighbor set is a clique and witnesses a lower bound.
+    pub fn try_color(graph: Slice<u64>) -> ![AllocErr, RegErr] Self {
+        let n = graph.len();
+        return error RegErr.TooWide while n > 64usize;
+        var plan = Self {
+            colors: Vec<Reg, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+            order: Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+            peak: 0u64,
+        }
+        let buckets = Array<u64, 64>.from_repeat(0u64);
+        let ranks = Array<usize, 64>.from_repeat(0usize);
+        for i in 0usize..n {
+            plan.colors.try_push(Reg.slot(0u8))!;
+            buckets[0usize].* = (buckets[0usize].*'bitvec or bit(i)'bitvec).as(u64);
+            var row = graph[i].*;
+            while row != 0u64 {
+                let v = first(row);
+                return error RegErr.BadEdge while v == i or v >= n or graph[v].*'bitvec[i] == 0;
+                row = row'bitvec.xor(bit(v)'bitvec).as(u64);
+            }
+        }
+        var top = 0usize;
+        var fixed = 0u64;
+        for step in 0usize..n {
+            while buckets[top].* == 0u64 {
+                top -= 1usize;
+            }
+            let u = first(buckets[top].*);
+            buckets[top].* = buckets[top].*'bitvec.xor(bit(u)'bitvec).as(u64);
+            let earlier = (fixed'bitvec and graph[u].*'bitvec).as(u64);
+            var occupied = BitVec<64>.zero();
+            var row = graph[u].*;
+            while row != 0u64 {
+                let v = first(row);
+                row = row'bitvec.xor(bit(v)'bitvec).as(u64);
+                if fixed'bitvec[v] == 1 {
+                    let adjacent = graph[v].*'bitvec or bit(v)'bitvec;
+                    return error RegErr.NotChordal while (adjacent and earlier'bitvec) != earlier'bitvec;
+                    occupied[plan.colors[v].*.number()] = 1;
+                } else {
+                    let old = ranks[v].*;
+                    buckets[old].* = buckets[old].*'bitvec.xor(bit(v)'bitvec).as(u64);
+                    buckets[old + 1usize].* = (buckets[old + 1usize].*'bitvec or bit(v)'bitvec).as(u64);
+                    ranks[v].* += 1usize;
+                    top = top.max(old + 1usize);
+                }
+            }
+            let available = occupied.xor(u64.MAX'bitvec).as(u64);
+            let reg = first(available);
+            plan.colors[u].* = Reg.slot(reg.as(u8));
+            plan.order.try_push(u)!;
+            if reg >= plan.peak.count_ones().as(usize) {
+                plan.peak = (earlier'bitvec or bit(u)'bitvec).as(u64);
+            }
+            fixed = (fixed'bitvec or bit(u)'bitvec).as(u64);
+        }
+        plan
+    }
+
+    pub fn count(*self) -> usize = self.peak.*.count_ones().as(usize);
+
+    pub fn peo(*self, i: usize) -> ?usize {
+        return null while i >= self.order.len();
+        self.order[self.order.len() - 1usize - i].*
+    }
+
+    pub fn value(*self, i: usize) -> ?Value<Self, owner>
+    where
+        quote owner: *Allocation<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        return null while i >= self.colors.len();
+        Value<Self, owner> { index: i }
+    }
+
+    pub fn register(*self, v: Value<Self, owner>) -> Reg
+    where
+        quote owner: *Allocation<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        self.colors[v.index].*
+    }
+
+    pub fn verify_invariants(*self, graph: Slice<u64>) -> bool {
+        let n = graph.len();
+        return false while self.colors.len() != n or self.order.len() != n;
+        var seen = BitVec<64>.zero();
+        for i in 0usize..n {
+            let v = self.order[i].*;
+            return false while v >= n or seen[v] == 1;
+            seen[v] = 1;
+            let color = self.colors[v].*.number();
+            return false while color >= self.count();
+            if self.peak.*'bitvec[v] == 1 {
+                let others = self.peak.*'bitvec.xor(bit(v)'bitvec);
+                return false while (others and graph[v].*'bitvec) != others;
+            }
+            var row = graph[v].*;
+            while row != 0u64 {
+                let w = first(row);
+                return false while w >= n or self.colors[w].*.number() == color;
+                row = row'bitvec.xor(bit(w)'bitvec).as(u64);
+            }
+        }
+        true
+    }
+}

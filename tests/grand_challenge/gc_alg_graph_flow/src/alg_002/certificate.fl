@@ -1,0 +1,70 @@
+use alg_002.{FlowInfeasibleErr, MinCostFlow, reverse}
+use std.prelude.*;
+
+impl:validation MinCostFlow<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn imbalance(*self, v: usize) -> i128 {
+        var net = self.vertices[v].supply.*.as(i128);
+        var it = self.vertices[v].first.*;
+        while it is id? do {
+            let i = id.as(usize);
+            it = self.edges.col_get(.next, i).unwrap();
+            continue while i / 2usize >= self.limits.len();
+            if id % 2u32 == 0u32 {
+                net -= self.capacity(reverse(i)).as(i128);
+            } else {
+                net += self.capacity(i).as(i128);
+            }
+        }
+        net
+    }
+
+    -- Bellman-Ford with a virtual zero source audits every component,
+    -- including fixed residual arcs. No artificial costs participate.
+    fn certify_prices(*self) -> !FlowInfeasibleErr void {
+        let n = self.vertices.len() - 1usize;
+        for v in 0usize..n {
+            return error FlowInfeasibleErr.Conservation { vertex: v } while self.imbalance(v) != 0i128;
+            self.vertices[v].price.* = 0i128;
+        }
+        for round in 0usize..n {
+            var changed = false;
+            for i in 0usize..(self.limits.len() * 2usize) {
+                let edge = self.edges.get(i).unwrap();
+                continue while edge.capacity == 0u64;
+                let price = self.vertices[edge.tail].price.* + edge.cost;
+                if price < self.vertices[edge.head].price.* {
+                    self.vertices[edge.head].price.* = price;
+                    changed = true;
+                }
+            }
+            return while not changed;
+            return error FlowInfeasibleErr.NegativeCycle while round + 1usize == n;
+        }
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        for i in 0usize..self.vertices.len() {
+            return false while self.vertices[i].excess.* != 0i128 or self.imbalance(i) != 0i128;
+        }
+        var count = 0usize;
+        for i in 0usize..self.edges.len() {
+            let e = self.edges.get(i).unwrap();
+            let opposite = self.edges.get(reverse(i)).unwrap();
+            return false while e.head != opposite.tail or e.tail != opposite.head or e.cost != -opposite.cost or e.fixed != opposite.fixed;
+            if i / 2usize >= self.limits.len() {
+                return false while i % 2usize == 1usize and e.capacity != 0u64;
+                continue;
+            }
+            if i % 2usize == 0usize {
+                let bound = self.limits[i / 2usize].*;
+                return false while e.capacity > bound or opposite.capacity != bound - e.capacity;
+                if e.fixed {
+                    return false while e.capacity != 0u64 and opposite.capacity != 0u64;
+                    count += 1usize;
+                }
+            }
+            return false while e.capacity > 0u64 and self.vertices[e.head].price.* > self.vertices[e.tail].price.* + e.cost;
+        }
+        count == self.fixed_arcs()
+    }
+}

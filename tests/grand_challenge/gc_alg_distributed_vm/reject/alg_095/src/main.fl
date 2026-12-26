@@ -1,0 +1,10 @@
+use gc_alg_distributed_vm.WaitGraph;
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let first = WaitGraph.new(2usize);
+    let second = WaitGraph.new(2usize);
+    let foreign = first.task<first.ref>(0usize).unwrap();
+    let _ = second.position(foreign);
+    0i32
+}

@@ -1,0 +1,350 @@
+pub use suite.{EXPECTED, run}
+use builtin.Continuation;
+use soa_kit.{SoaRecord, SoaVec}
+use std.prelude.*;
+use std.runtime.{BoundedStackPool, TypedContinuation}
+use std.simd.Simd;
+
+pub enum Join {
+    swiss,
+    merge,
+}
+
+derive Clone, Copy, Eq for Join;
+
+pub struct Plan {
+    pub join: Join,
+    pub threshold: i32,
+    pub frame: usize,
+    pub take: usize,
+}
+
+derive Clone, Copy for Plan;
+
+pub struct Item {
+    pub key: u16,
+    pub value: i32,
+}
+
+derive Clone, Copy, SoaRecord for Item;
+
+enum Sign {
+    debit,
+    credit,
+}
+
+derive Clone, Copy, Eq for Sign;
+pure comptime fn Payload(tag: Symbol) -> Type = i64;
+
+impl VariantPatternView for Item {
+    assoc Tag: Type = Sign;
+    assoc View: pure comptime fn(Symbol) -> Type = Payload;
+
+    fn variant_pattern_view_tag(*self) -> Sign = if self.value.* < 0i32 { .debit } else { .credit }
+
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
+        let x = self.value.*.as(i64);
+        x.max(-x)
+    }
+}
+
+-- SAFETY: sign and magnitude come from an immutable value snapshot.
+unsafe impl StableVariantPatternView for Item {}
+
+pub struct Ranking {
+    pub key: u16,
+    pub sum: i64,
+    pub left: usize,
+    pub right: usize,
+}
+
+derive Clone, Copy, Eq for Ranking;
+
+pub struct Output {
+    private top: Array<Ranking, 32>,
+    private used: usize,
+    private key: ?u16,
+    private window: Array<i64, 32>,
+    private shift: usize,
+    private running: i64,
+    private plan: Plan,
+    private total: usize,
+}
+
+impl Output {
+    fn new(p: Plan) -> Self {
+        assert(p.frame > 0usize and p.frame <= 32usize and p.take <= 32usize);
+        Self {
+            top: Array<Ranking, 32>.from_repeat(Ranking { key: 0u16, sum: 0i64, left: 0usize, right: 0usize }),
+            used: 0usize,
+            key: null,
+            window: Array<i64, 32>.from_repeat(0i64),
+            shift: 0usize,
+            running: 0i64,
+            plan: p,
+            total: 0usize,
+        }
+    }
+
+    fn accept(*self, row: Ranking) {
+        if (self.key.* matches null) or self.key.*.unwrap() != row.key {
+            self.shift.* = 0usize;
+            self.key.* = row.key;
+            self.running.* = 0i64;
+        }
+        self.total.* += 1usize;
+        let slot = self.shift.* % self.plan.frame.*;
+        if self.shift.* >= self.plan.frame.* {
+            self.running.* -= self.window[slot].*;
+        }
+        self.window[slot].* = row.sum;
+        self.running.* += row.sum;
+        self.shift.* += 1usize;
+        var pos = 0usize;
+        while pos < self.used.* and self.top[pos].sum.* >= self.running.* {
+            pos += 1usize;
+        }
+        return while pos >= self.plan.take.*;
+        self.used.* = (self.used.* + 1usize).min(self.plan.take.*);
+        var end = self.used.* - 1usize;
+        while end > pos {
+            self.top[end].* = self.top[end - 1usize].*;
+            end -= 1usize;
+        }
+        self.top[pos].* = Ranking { key: row.key, sum: self.running.*, left: row.left, right: row.right }
+    }
+
+    pub fn matched(*self) -> usize = self.total.*;
+    pub fn len(*self) -> usize = self.used.*;
+
+    pub fn get(*self, i: usize) -> ?Ranking {
+        return null while i >= self.used.*;
+        self.top[i].*
+    }
+
+    pub fn same(*self, other: *Self) -> bool {
+        return false while self.total.* != other.total.* or self.used.* != other.used.*;
+        for i in 0usize..self.used.* {
+            return false while self.top[i].* != other.top[i].*;
+        }
+        true
+    }
+}
+
+struct Cursor {
+    left: usize,
+    low: usize,
+    high: usize,
+    at: usize,
+    active: bool,
+    group: usize,
+    mask: u64,
+    stop: bool,
+}
+
+impl Cursor {
+    fn start() -> Self = Self { left: 0usize, low: 0usize, high: 0usize, at: 0usize, active: false, group: 0usize, mask: 0u64, stop: false }
+}
+
+pub inline effect project(row: Ranking);
+effect yield_row(row: Ranking, catch k: Continuation) -> bool;
+
+enum Stream {
+    row(Ranking, TypedContinuation<bool, Stream>),
+    done,
+}
+
+fn resume_rows(k: TypedContinuation<bool, Stream>) -> #yield_row Stream = k.resume_with(true);
+
+pub struct Query
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private a: SoaVec<Item, .A = A, .allocator = allocator>,
+    private b: SoaVec<Item, .A = A, .allocator = allocator>,
+    private tags: Vec<u8, .A = A, .allocator = allocator>,
+    private index: Vec<usize, .A = A, .allocator = allocator>,
+}
+
+fn tag(key: u16) -> u8 = (key % 251u16).as(u8) + 1u8;
+fn hash(key: u16, groups: usize) -> usize = key.as(usize) * 65537usize % groups;
+
+impl Query<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
+    pub fn new(left: Slice<Item>, right: Slice<Item>) -> !DecideAllocErr(a) Self {
+        deliver_alloc<a>(Self.build(left, right))
+    }
+
+    fn build(left: Slice<Item>, right: Slice<Item>) -> !AllocErr Self {
+        let groups = right.len() / 12usize + 1usize;
+        let slots = groups * 16usize;
+        let q = Self {
+            a: SoaVec<Item, .A = A, .allocator = a>.try_with_capacity(left.len())!,
+            b: SoaVec<Item, .A = A, .allocator = a>.try_with_capacity(right.len())!,
+            tags: Vec<u8, .A = A, .allocator = a>.try_with_capacity(slots)!,
+            index: Vec<usize, .A = A, .allocator = a>.try_with_capacity(slots)!,
+        }
+        for i in 0usize..slots {
+            q.tags.try_push(0u8)!;
+            q.index.try_push(0usize)!;
+        }
+        for i in 0usize..left.len() {
+            assert(i == 0usize or left[i - 1usize].key.* <= left[i].key.*);
+            q.a.try_push(left[i].*)!;
+        }
+        for i in 0usize..right.len() {
+            let key = right[i].key.*;
+            assert(i == 0usize or right[i - 1usize].key.* <= key);
+            q.b.try_push(right[i].*)!;
+            var j = 16usize * hash(key, groups);
+            while q.tags[j].* != 0u8 {
+                j = (j + 1usize) % slots;
+            }
+            q.tags[j].* = tag(key);
+            q.index[j].* = i;
+        }
+        q
+    }
+
+    pub spec fn controls(*self) -> MemoryView = self.tags.buffer();
+
+    fn group(*self, i: usize) -> &self.controls() Slice<u8>
+    where
+        outcomes read(self) and system(),
+    {
+        let view = self.tags.as_slice();
+        view.slice(16usize * i, 16usize * (i + 1usize)).unwrap()
+    }
+
+    fn probe(*self, c: *Cursor, key: u16) -> ?usize {
+        let groups = self.tags.len() / 16usize;
+        while true {
+            while c.mask.* != 0u64 {
+                let lane = c.mask.*.trailing_zeros().as(usize);
+                c.mask.* = (c.mask.*'bitvec and (c.mask.* - 1u64)'bitvec).as(u64);
+                let row = self.index[c.at.* * 16usize + lane].*;
+                return row while self.b.col_get(.key, row).unwrap() == key;
+            }
+            return null while c.stop.*;
+            c.at.* = c.group.*;
+            let v = Simd<u8, 16>.from_slice(self.group(c.group.*)).unwrap();
+            c.mask.* = v.eq(Simd<u8, 16>.splat(tag(key))).to_bitmask();
+            c.stop.* = v.eq(Simd<u8, 16>.splat(0u8)).any();
+            c.group.* = (c.group.* + 1usize) % groups;
+        }
+        null
+    }
+
+    fn match_row(*self, c: *Cursor, p: Plan) -> ?Ranking {
+        while c.left.* < self.a.len() {
+            let x = self.a.get(c.left.*).unwrap();
+            if x.value < p.threshold {
+                c.left.* += 1usize;
+                continue;
+            }
+            if not c.active.* {
+                c.active.* = true;
+                if p.join == Join.merge {
+                    while c.low.* < self.b.len() and self.b.col_get(.key, c.low.*).unwrap() < x.key {
+                        c.low.* += 1usize;
+                    }
+                    c.high.* = c.high.*.max(c.low.*);
+                    while c.high.* < self.b.len() and self.b.col_get(.key, c.high.*).unwrap() == x.key {
+                        c.high.* += 1usize;
+                    }
+                    c.at.* = c.low.*;
+                } else {
+                    c.group.* = hash(x.key, self.tags.len() / 16usize);
+                    c.mask.* = 0u64;
+                    c.stop.* = false;
+                }
+            }
+            var idx: ?usize = null;
+            if p.join == Join.swiss {
+                idx = self.probe(c, x.key);
+            } else if c.at.* < c.high.* {
+                idx = c.at.*;
+                c.at.* += 1usize;
+            }
+            let j? = idx else {
+                c.left.* += 1usize;
+                c.active.* = false;
+                continue;
+            }
+            let y = self.b.get(j).unwrap();
+            let amount = y match {
+                .debit(d) => x.value.as(i64) - d,
+                .credit(v) => x.value.as(i64) + v,
+            }
+            return Ranking { key: x.key, sum: amount, left: c.left.*, right: j }
+        }
+        null
+    }
+
+    pub inline fn visit(*self, p: Plan) -> #project void {
+        var c = Cursor.start();
+        while true {
+            let row? = self.match_row(c.ref, p) else { break; }
+            project(row)#;
+        }
+    }
+
+    fn produce(*self, p: Plan) -> #yield_row Stream {
+        var c = Cursor.start();
+        while true {
+            let row? = self.match_row(c.ref, p) else { break; }
+            let more = yield_row(row)#;
+            break while not more;
+        }
+        Stream.done
+    }
+
+    pub fn pull(*self, p: Plan) -> Output {
+        let out = Output.new(p);
+        let pool = unsafe { BoundedStackPool<262144usize>.new(2usize) }.unwrap();
+        var step =
+            (self.produce(p)# {
+                yield_row(row, k) => Stream.row(row, unsafe { TypedContinuation<bool, Stream>.from_raw(k) }),
+            })
+                .use(pool.ref);
+        while true {
+            let .row(item, next) = step else { break; }
+            out.accept(item);
+            step =
+                (resume_rows(next)# {
+                    yield_row(row, k) => Stream.row(row, unsafe { TypedContinuation<bool, Stream>.from_raw(k) }),
+                })
+                    .use(pool.ref);
+        }
+        assert(pool.active_slots() == 0usize);
+        out
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        var occupied = 0usize;
+        for i in 0usize..self.tags.len() {
+            if self.tags[i].* != 0u8 {
+                let key? = self.b.col_get(.key, self.index[i].*) else { return false; }
+                return false while self.tags[i].* != tag(key);
+                occupied += 1usize;
+            }
+        }
+        occupied == self.b.len() and occupied < self.tags.len()
+    }
+}
+
+test duplicates {
+    let rows = Array<Item, 20>.from_repeat(Item { key: 33u16, value: 7i32 });
+    let q = Query.new(rows.as_slice(), rows.as_slice());
+    let p = Plan { join: .swiss, threshold: 3i32, frame: 3usize, take: 7usize }
+    let output = q.pull(p);
+    let other = Output.new(p);
+    q.visit(p)# {
+        project(row) => {
+            other.accept(row);
+        },
+    }
+    assert(output.matched() == 400usize and output.same(other.ref));
+    assert(output.get(0usize).unwrap().sum == 42i64);
+}

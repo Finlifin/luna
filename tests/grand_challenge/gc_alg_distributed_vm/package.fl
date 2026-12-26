@@ -1,0 +1,16 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.tests",
+    name: "gc_alg_distributed_vm",
+    version: "0.1.0",
+    entry: "src/main.fl",
+    implicit_prelude: false,
+    dependencies: {
+        std: { namespace: "lang.flurry" },
+        prng: { path: "../../../packages/prng" },
+        parallel_kit: { path: "../../../packages/parallel_kit" },
+        hash_kit: { path: "../../../packages/hash_kit" },
+        soa_kit: { path: "../../../packages/soa_kit" },
+        property_test: { path: "../../../packages/property_test" },
+        gc_harness: { path: "../gc_harness" },
+    },
+}

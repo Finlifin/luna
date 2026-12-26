@@ -1,0 +1,154 @@
+use meta;
+use std.prelude.*;
+
+{-
+    Both phases see one item per ground element in identical order.
+    At runtime the oracle can reuse four usize cells per ground element.
+    It must leave items and membership unchanged.
+-}
+pub trait MatroidOracle where Item {
+    fn independent(items: Slice<Item>, selected: Slice<bool>, scratch: Slice<usize>) -> bool;
+
+    ^attrs.comptime_phase
+    pure comptime fn accepts(items: meta.List<Item>, selected: meta.List<bool>) -> bool;
+}
+
+pub struct Graphic {}
+
+pub struct Rainbow {}
+
+pub struct Binary {}
+
+pub struct Edge {
+    pub u: usize,
+    pub v: usize,
+}
+
+derive Clone, Copy for Edge;
+
+-- Intern only the endpoints present in the proposed forest. Arbitrary
+-- vertex labels, including usize.MAX, do not dictate storage capacity.
+fn vertex(scratch: Slice<usize>, count: *usize, key: usize) -> usize {
+    for i in 0usize..count.* {
+        return i while scratch[2usize * i].* == key;
+    }
+    let index = count.*;
+    count.* += 1usize;
+    scratch[2usize * index].* = key;
+    scratch[2usize * index + 1usize].* = index;
+    index
+}
+
+fn find(scratch: Slice<usize>, start: usize) -> usize {
+    var i = start;
+    while scratch[2usize * i + 1usize].* != i {
+        let parent = scratch[2usize * i + 1usize].*;
+        scratch[2usize * i + 1usize].* = scratch[2usize * parent + 1usize].*;
+        i = parent;
+    }
+    i
+}
+
+impl MatroidOracle<Edge> for Graphic {
+    fn independent(items: Slice<Edge>, selected: Slice<bool>, scratch: Slice<usize>) -> bool {
+        var vertices = 0usize;
+        for i in 0usize..items.len() {
+            continue while not selected[i].*;
+            let e = items[i].*;
+            let a = find(scratch, vertex(scratch, vertices.ref, e.u));
+            let b = find(scratch, vertex(scratch, vertices.ref, e.v));
+            return false while a == b;
+            scratch[2usize * a + 1usize].* = b;
+        }
+        true
+    }
+}
+
+impl MatroidOracle<usize> for Rainbow {
+    fn independent(items: Slice<usize>, selected: Slice<bool>, scratch: Slice<usize>) -> bool {
+        for i in 0usize..items.len() {
+            continue while not selected[i].*;
+            for j in 0usize..i {
+                return false while selected[j].* and items[j].* == items[i].*;
+            }
+        }
+        true
+    }
+}
+
+impl MatroidOracle<u128> for Binary {
+    fn independent(items: Slice<u128>, selected: Slice<bool>, scratch: Slice<usize>) -> bool {
+        let basis = Array<BitVec<128>, 128>.from_repeat(BitVec<128>.zero());
+        for i in 0usize..items.len() {
+            continue while not selected[i].*;
+            var row = items[i].*'bitvec;
+            while true {
+                let pivot? = row.last_set() else { return false; }
+                let prior = basis[pivot].*;
+                if prior.none() {
+                    basis[pivot].* = row;
+                    break;
+                }
+                row = row.xor(prior);
+            }
+        }
+        true
+    }
+}
+
+-- The compile-time witnesses deliberately use different independence
+-- tests from the runtime DSU and Gaussian elimination.
+comptime impl MatroidOracle<Edge> for Graphic {
+    pure comptime fn accepts(items: meta.List<Edge>, selected: meta.List<bool>) -> bool {
+        for i in 0..items.len() {
+            continue while not selected[i];
+            var reached: meta.List<usize> = [items[i].u];
+            var cursor = 0;
+            while cursor < reached.len() {
+                let here = reached[cursor];
+                return false while here == items[i].v;
+                for j in 0..i {
+                    continue while not selected[j];
+                    let e = items[j];
+                    if e.u == here and reached.index_of(e.v) == null {
+                        reached.push(e.v);
+                    }
+                    if e.v == here and reached.index_of(e.u) == null {
+                        reached.push(e.u);
+                    }
+                }
+                cursor += 1;
+            }
+        }
+        true
+    }
+}
+
+comptime impl MatroidOracle<usize> for Rainbow {
+    pure comptime fn accepts(items: meta.List<usize>, selected: meta.List<bool>) -> bool {
+        var used: meta.List<usize> = [];
+        for i in 0..items.len() {
+            continue while not selected[i];
+            return false while used.index_of(items[i]) != null;
+            used.push(items[i]);
+        }
+        true
+    }
+}
+
+comptime impl MatroidOracle<u128> for Binary {
+    pure comptime fn accepts(items: meta.List<u128>, selected: meta.List<bool>) -> bool {
+        var span: meta.List<u128> = [0u128];
+        for i in 0..items.len() {
+            continue while not selected[i];
+            return false while span.index_of(items[i]) != null;
+            let value = items[i]'bitvec;
+            let n = span.len();
+            for j in 0..n {
+                let x = span[j]'bitvec;
+                span.push(((x or value) and (not (x and value))).as(u128));
+            }
+        }
+        true
+    }
+}

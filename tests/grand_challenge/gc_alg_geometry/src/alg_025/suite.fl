@@ -1,0 +1,196 @@
+use alg_025.{Event, PolygonMesh, SelfIntersectingPolygonErr}
+use alg_028.PlanePoint;
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+struct Rings {
+    radii: Array<i32, 4>,
+    shear: i32,
+    mirror: bool,
+}
+
+impl Rings {
+    fn points(*self) -> Array<PlanePoint, 16> {
+        let result = Array<PlanePoint, 16>.from_repeat(PlanePoint { x: 0, y: 0 });
+        for i in 0usize..16usize {
+            let r = self.radii[i / 4usize].*;
+            let j = i % 4usize;
+            let x = if j == 0usize or j == 3usize { -r } else { r }
+            let y = if j < 2usize { -r } else { r }
+            let u = if self.mirror.* { -x } else { x }
+            result[i].* = PlanePoint { x: u + y * self.shear.*, y: y }
+        }
+        result
+    }
+}
+
+pure comptime fn reference() -> u64 {
+    let layers = 12u64 * 12u64 - 9u64 * 9u64 + 6u64 * 6u64 - 3u64 * 3u64;
+    8u64 * layers * 100u64 + 16u64
+}
+
+pub const EXPECTED: u64 = reference();
+
+fn exercise() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let rings = Rings { radii: [12, 9, 6, 3], shear: 0i32, mirror: false }
+    let p = rings.points();
+    let ends: Array<usize, 4> = [4, 8, 12, 16];
+    let mesh =
+        PolygonMesh<.A = A, .allocator = alloc>.try_build(p.as_slice(), ends.as_slice())! {
+            SelfIntersectingPolygonErr.BadRing
+            or SelfIntersectingPolygonErr.Intersection
+            or SelfIntersectingPolygonErr.IndexSpace
+            or SelfIntersectingPolygonErr.Inconsistent => unreachable(),
+        }!;
+    assert(mesh.verify_invariants(p.as_slice()));
+    assert(mesh.piece_count() >= 4usize and mesh.trapezoids() > 0usize);
+    mesh.twice_area().as(u64) * 100u64 + mesh.len().as(u64)
+}
+
+struct Fixture {}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(exercise<A, allocator>())
+    }
+}
+
+impl Draw for Rings {
+    fn draw() -> #Random !TestErr Self {
+        let r = Array<i32, 4>.from_repeat(0i32);
+        var radius = 0i32;
+        for i in 0usize..4usize {
+            radius += 1i32 + (Random()# % 5u64).as(i32);
+            r[3usize - i].* = radius;
+        }
+        Self { radii: r, shear: (Random()# % 11u64).as(i32) - 5i32, mirror: Random()# % 2u64 == 1u64 }
+    }
+}
+
+struct Stack {
+    valid: bool,
+}
+
+impl NaiveOracle<Rings, u64> for Stack {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, r: *Rings) -> u64 {
+        let p = r.points();
+        let ends: Array<usize, 4> = [4, 8, 12, 16];
+        let m = PolygonMesh.build(p.as_slice(), ends.as_slice()).unwrap();
+        self.valid.* = m.verify_invariants(p.as_slice()) and m.len() == 16usize;
+        for i in 0usize..m.len() {
+            let t = m.triangle(i).unwrap();
+            let sx = p[t.a].x.* + p[t.b].x.* + p[t.c].x.*;
+            let sy = p[t.a].y.* + p[t.b].y.* + p[t.c].y.*;
+            let r3 = (sx - r.shear.* * sy).abs().max(sy.abs());
+            var depth = 0usize;
+            for j in 0usize..4usize {
+                if r3 < 3i32 * r.radii[j].* {
+                    depth += 1usize;
+                }
+            }
+            if depth % 2usize == 0usize {
+                self.valid.* = false;
+            }
+        }
+        m.twice_area().as(u64)
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct Lattice {
+    valid: bool,
+}
+
+impl NaiveOracle<Rings, u64> for Lattice {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, r: *Rings) -> u64 {
+        let n = r.radii[0usize].*.as(usize);
+        var count = 0u64;
+        for i in 0usize..n {
+            for j in 0usize..n {
+                var covered = false;
+                for k in 0usize..4usize {
+                    if i.max(j) < r.radii[k].*.as(usize) {
+                        covered = not covered;
+                    }
+                }
+                if covered {
+                    count += 1u64;
+                }
+            }
+        }
+        self.valid.* = count > 0u64 and count < (n * n).as(u64);
+        count * 8u64
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+pub fn run() -> u64 {
+    assert(Type.size_of(?Event) == Type.size_of(Event));
+    let storage = scratch_bytes(131072usize);
+    assert(check_allocators(Fixture, storage.as_slice()).unwrap() > 0usize);
+    let failure = check_oracle(Stack, Lattice, Rings, u64, .seed = 25u64, .label = "ALG-025").unwrap();
+    assert(failure matches null);
+    let value: u64 = Fixture.run();
+    assert(value == EXPECTED);
+    value
+}
+
+test nested_annuli {
+    assert(run() == EXPECTED);
+}
+
+fn p(x: i32, y: i32) -> PlanePoint = PlanePoint { x: x, y: y }
+
+test notch_and_horizontal_chain {
+    let pts: Array<PlanePoint, 9> = [p(0, 0), p(1, 0), p(6, 0), p(6, 5), p(4, 5), p(4, 2), p(2, 2), p(2, 5), p(0, 5)];
+    let ends: Array<usize, 1> = [9];
+    let m = PolygonMesh.build(pts.as_slice(), ends.as_slice()).unwrap();
+    assert(m.twice_area() == 48i128 and m.len() == 7usize and m.piece_count() >= 2usize);
+}
+
+test reject_non_simple {
+    let pts: Array<PlanePoint, 4> = [p(0, 0), p(4, 4), p(0, 4), p(4, 0)];
+    let ends: Array<usize, 1> = [4];
+    assert(PolygonMesh.build(pts.as_slice(), ends.as_slice()) matches error SelfIntersectingPolygonErr.Intersection);
+    pts[1usize].* = pts[0usize].*;
+    assert(PolygonMesh.build(pts.as_slice(), ends.as_slice()) matches error SelfIntersectingPolygonErr.BadRing);
+}
+
+test multiple_holes_and_component {
+    let pts: Array<PlanePoint, 15> =
+        [
+            p(2, 2),
+            p(2, 5),
+            p(5, 5),
+            p(5, 2),
+            p(0, 0),
+            p(12, 0),
+            p(12, 8),
+            p(0, 8),
+            p(7, 1),
+            p(10, 1),
+            p(10, 6),
+            p(7, 6),
+            p(20, 0),
+            p(22, 0),
+            p(20, 1),
+        ];
+    let ends: Array<usize, 4> = [4, 8, 12, 15];
+    let m = PolygonMesh.build(pts.as_slice(), ends.as_slice()).unwrap();
+    assert(m.twice_area() == 146i128 and m.len() == 15usize);
+    pts[0usize].* = p(0, 2);
+    assert(PolygonMesh.build(pts.as_slice(), ends.as_slice()) matches error SelfIntersectingPolygonErr.Intersection);
+}

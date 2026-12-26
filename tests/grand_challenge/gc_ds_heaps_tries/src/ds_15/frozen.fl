@@ -1,0 +1,88 @@
+use ds_15.refine;
+use meta;
+use std.prelude.*;
+use std.sync.Sync;
+
+-- A static line goes through its first sample. Intersect the remaining
+-- slope intervals using unbounded integers, then bake the lower endpoint.
+pure comptime fn fit(keys: meta.List<u64>, epsilon: usize) -> meta.List<u64> {
+    let e = epsilon.as(Integer);
+    if e <= 0 or e > 65535 {
+        meta.compilation.err("invalid approximation radius")
+    }
+    var data: meta.List<u64> = [];
+    var i = 0;
+    while i < keys.len() {
+        let x = keys[i].as(Integer);
+        var j = i + 1;
+        var dy = 0;
+        var dx = 1;
+        var hi = 0;
+        var span = 0;
+        while j < keys.len() {
+            if keys[j] <= keys[j - 1] {
+                meta.compilation.err("keys must increase")
+            }
+            let d = keys[j].as(Integer) - x;
+            let low = j - i - e;
+            let high = j - i + e;
+            break while high * dx < dy * d or low * span > hi * d;
+            if low * dx > dy * d {
+                dy = low;
+                dx = d;
+            }
+            if span == 0 or high * span < hi * d {
+                hi = high;
+                span = d;
+            }
+            j += 1;
+        }
+        data.push(i.as(u64));
+        data.push(j.as(u64));
+        data.push(dy.as(u64));
+        data.push(dx.as(u64));
+        i = j;
+    }
+    data
+}
+
+pub pure comptime fn baked_size(keys: meta.List<u64>, epsilon: usize) -> usize = fit(keys, epsilon).len().as(usize);
+
+pub struct FrozenPgm where N: usize, M: usize {
+    private keys: Array<u64, N>,
+    private table: Array<u64, M>,
+    private radius: usize,
+}
+
+unsafe impl Sync for FrozenPgm<N, M> where N: usize, M: usize {}
+
+impl FrozenPgm<N, M> where N: usize, M: usize {
+    pub pure comptime fn bake(keys: meta.List<u64>, epsilon: usize) -> Self {
+        Self { keys: Array<u64, N>.from_comptime_list(keys), table: Array<u64, M>.from_comptime_list(fit(keys, epsilon)), radius: epsilon }
+    }
+
+    pub fn rank(*self, key: u64) -> usize {
+        return 0usize while N == 0usize or key <= self.keys[0usize].*;
+        var a = 0usize;
+        var b = M / 4usize;
+        while a + 1usize < b {
+            let mid = (a + b) / 2usize;
+            let j = self.table[mid * 4usize].*.as(usize);
+            if self.keys[j].* <= key {
+                a = mid;
+            } else {
+                b = mid;
+            }
+        }
+        let t = 4usize * a;
+        let start = self.table[t].*.as(usize);
+        let stop = self.table[t + 1usize].*.as(usize);
+        let dy = self.table[t + 2usize].*.as(u128);
+        let dx = self.table[t + 3usize].*.as(u128);
+        let span = key.min(self.keys[stop - 1usize].*) - self.keys[start].*;
+        let guess = start + (dy * span.as(u128) / dx).as(usize);
+        let lo = guess.max(self.radius.*) - self.radius.*;
+        let hi = (guess + self.radius.* + 1usize).min(stop);
+        refine(self.keys.as_slice(), lo.max(start), hi, key, false)
+    }
+}

@@ -1,0 +1,10 @@
+use gc_ds_storage_logic.Slotted;
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let h = Slotted.new();
+    let pending = h.begin<h.ref>()! {
+        _ => abort(),
+    }
+    0i32
+}

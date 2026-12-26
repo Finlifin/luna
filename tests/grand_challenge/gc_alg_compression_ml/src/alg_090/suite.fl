@@ -1,0 +1,193 @@
+use alg_090.{FieldErr, Fields, Force, Particle}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+pure comptime fn pair() -> u64 {
+    let total_mass = 2u64 + 3u64;
+    let inverse_distance = 2u64;
+    total_mass * inverse_distance * 100u64 + total_mass * inverse_distance * inverse_distance
+}
+
+pub const EXPECTED: u64 = pair();
+
+struct Fixture {}
+
+fn evaluate() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let two: Array<Particle, 2> = [Particle { x: 0.25, y: 0.5, z: 0.25, mass: 2.0 }, Particle { x: 0.75, y: 0.5, z: 0.25, mass: 3.0 }];
+    let f =
+        Fields<.A = A, .allocator = alloc>.try_solve(two.as_slice(), 0.01)! {
+            FieldErr.Domain => unreachable(),
+            FieldErr.Limit => unreachable(),
+        }!;
+    let a = f.planar_at(1usize).unwrap().x - f.planar_at(0usize).unwrap().x;
+    let b = f.gravity_at(0usize).unwrap().x - f.gravity_at(1usize).unwrap().x;
+    (a * 100.0 + b).as(u64)
+}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(evaluate<A, allocator>())
+    }
+}
+
+struct System {
+    points: Array<Particle, 8>,
+}
+
+impl Draw for System {
+    fn draw() -> #Random !TestErr Self {
+        let q = Array<Particle, 8>.from_repeat(Particle { x: 0.0, y: 0.0, z: 0.0, mass: 1.0 });
+        for i in 0usize..8usize {
+            let x = ((Random()# % 1000u64).as(usize) + i * 1000usize).as(f64) / 8192.0;
+            let y = (Random()# % 8192u64).as(f64) / 8192.0;
+            let z = (Random()# % 8192u64).as(f64) / 8192.0;
+            q[i].* = Particle { x: x, y: y, z: z, mass: (Random()# % 9u64).as(f64) + 1.0 }
+        }
+        Self { points: q }
+    }
+}
+
+struct Measurements {
+    p: Array<Force, 8>,
+    g: Array<Force, 8>,
+}
+
+fn close(a: Force, b: Force) -> bool {
+    let delta = a.sub(b);
+    delta.sq() <= 1.0e-14 * b.sq().max(1.0e-24)
+}
+
+impl Eq for Measurements {
+    fn eq(*self, other: *Self) -> bool {
+        for i in 0usize..8usize {
+            return false while not close(self.p[i].*, other.p[i].*) or not close(self.g[i].*, other.g[i].*);
+        }
+        true
+    }
+}
+
+struct Fast {
+    valid: bool,
+}
+
+impl NaiveOracle<System, Measurements> for Fast {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, s: *System) -> Measurements {
+        let f = Fields.solve(s.points.as_slice(), 0.00001).unwrap();
+        let p = Array<Force, 8>.from_repeat(Force.zero());
+        let g = Array<Force, 8>.from_repeat(Force.zero());
+        for i in 0usize..8usize {
+            p[i].* = f.planar_at(i).unwrap();
+            g[i].* = f.gravity_at(i).unwrap();
+            if p[i].z.* != 0.0 or not g[i].*.sq().is_finite() {
+                self.valid.* = false;
+            }
+        }
+        Measurements { p: p, g: g }
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+fn direct(points: Slice<Particle>, index: usize, planar: bool) -> Force {
+    let a = points[index].*;
+    var result = Force.zero();
+    for j in 0usize..points.len() {
+        continue while j == index;
+        let b = points[j].*;
+        let dx = b.x - a.x;
+        let dy = b.y - a.y;
+        let dz = b.z - a.z;
+        let rho = dx * dx + dy * dy;
+        if planar {
+            continue while rho == 0.0;
+            result.x += -b.mass * dx / rho;
+            result.y += b.mass * dy / rho;
+        } else {
+            let d = rho + dz * dz;
+            continue while d == 0.0;
+            let denominator = d * d.sqrt();
+            result.x += b.mass * dx / denominator;
+            result.y += b.mass * dy / denominator;
+            result.z += b.mass * dz / denominator;
+        }
+    }
+    result
+}
+
+struct Nbody {
+    valid: bool,
+}
+
+impl NaiveOracle<System, Measurements> for Nbody {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, s: *System) -> Measurements {
+        let p = Array<Force, 8>.from_repeat(Force.zero());
+        let g = Array<Force, 8>.from_repeat(Force.zero());
+        var balance = Force.zero();
+        var scale = 0.0f64;
+        for i in 0usize..8usize {
+            p[i].* = direct(s.points.as_slice(), i, true);
+            g[i].* = direct(s.points.as_slice(), i, false);
+            let physical = g[i].*.scale(s.points[i].mass.*);
+            scale += physical.sq().sqrt();
+            balance = balance.add(physical);
+        }
+        self.valid.* = balance.sq().sqrt() <= scale * 1.0e-12;
+        Measurements { p: p, g: g }
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+pub fn run() -> u64 {
+    let scratch = scratch_bytes(65536usize);
+    assert(check_allocators(Fixture, scratch.as_slice()).unwrap() > 0usize);
+    assert(check_oracle(Fast, Nbody, System, Measurements, .label = "ALG-090", .seed = 90u64).unwrap() matches null);
+    let ans: u64 = Fixture.run();
+    assert(ans == EXPECTED);
+    ans
+}
+
+test two_bodies_and_random_force_fields {
+    assert(run() == 1020u64);
+}
+
+test distant_clusters_propagate_through_internal_nodes {
+    let cluster = Array<Particle, 32>.from_repeat(Particle { x: 0.0, y: 0.0, z: 0.0, mass: 1.0 });
+    for j in 0usize..32usize {
+        let base = if j < 16usize { 0.25f64 } else { 0.75f64 }
+        cluster[j]
+            .* = Particle {
+            x: base + (j % 4usize).as(f64) / 65536.0,
+            y: base + (j / 4usize).as(f64) / 65536.0,
+            z: base,
+            mass: 1.0 + (j % 3usize).as(f64),
+        }
+    }
+    let f = Fields.solve(cluster.as_slice(), 0.0001).unwrap();
+    assert(f.translations() >= 2usize and f.accepted() >= 32usize);
+    for i in 0usize..32usize {
+        assert(close(f.planar_at(i).unwrap(), direct(cluster.as_slice(), i, true)));
+        assert(close(f.gravity_at(i).unwrap(), direct(cluster.as_slice(), i, false)));
+    }
+}
+
+test empty_coincident_and_invalid {
+    let f = Fields.solve(Slice<Particle>.empty(), 0.0).unwrap();
+    assert(f.planar_at(0usize) matches null);
+    let points = Array<Particle, 7>.from_repeat(Particle { x: 0.5, y: 0.5, z: 0.5, mass: 1.0 });
+    let all = Fields.solve(points.as_slice(), 0.0).unwrap();
+    assert(all.gravity_at(1usize).unwrap().sq() == 0.0);
+    points[0usize].mass.* = -1.0;
+    assert(Fields.solve(points.as_slice(), 0.0) matches error FieldErr.Domain);
+}

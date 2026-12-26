@@ -1,0 +1,177 @@
+use alg_046.{Bluestein, Complex, Dct2, PI, TransformErr, ZERO}
+use builtin.math;
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+pure comptime fn reference() -> u64 {
+    var sum = 0u64;
+    var energy = 0u64;
+    for i in 1..16 {
+        let n = i.as(u64);
+        sum += n;
+        energy += n * n;
+    }
+    sum * 10000u64 + energy
+}
+
+pub const EXPECTED: u64 = reference();
+
+struct Fixture {}
+
+fn evaluate() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let plan = Dct2<.A = A, .allocator = alloc>.try_new(3usize, 5usize)!;
+    let data = Array<f64, 15>.from_repeat(0.0f64);
+    for i in 0usize..15usize {
+        data[i].* = (i + 1usize).as(f64);
+    }
+    plan.transform(data.as_slice(), false).unwrap();
+    var energy = 0.0f64;
+    for i in 0usize..15usize {
+        energy += data[i].* * data[i].*;
+    }
+    let total = data[0usize].* * math.sqrt(15.0f64);
+    plan.transform(data.as_slice(), true).unwrap();
+    for i in 0usize..15usize {
+        assert(math.abs(data[i].* - (i + 1usize).as(f64)) < 1.0e-9f64);
+    }
+    (total * 10000.0f64 + energy + 0.5f64).as(u64)
+}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(evaluate<A, allocator>())
+    }
+}
+
+struct Step {
+    n: usize,
+    data: Array<Complex, 17>,
+}
+
+impl Draw for Step {
+    fn draw() -> #Random !TestErr Self {
+        let n = (Random()# % 17u64).as(usize) + 1usize;
+        let data = Array<Complex, 17>.from_repeat(ZERO);
+        for i in 0usize..n {
+            data[i].* = Complex { real: (Random()# % 20u64).as(f64), imag: (Random()# % 20u64).as(f64) }
+        }
+        Self { n: n, data: data }
+    }
+}
+
+fn encode(sum: u64, z: Complex) -> u64 {
+    let a = (10000000.5f64 + 10000.0f64 * z.real).as(u64);
+    let b = (10000000.5f64 + 10000.0f64 * z.imag).as(u64);
+    (sum *% 257u64 +% a) *% 257u64 +% b
+}
+
+struct Fast {
+    valid: bool,
+}
+
+impl NaiveOracle<Step, u64> for Fast {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, s: *Step) -> u64 {
+        let n = s.n.*;
+        let plan = Bluestein.new(n);
+        let data = s.data.*;
+        let all = data.as_slice();
+        let values = all.slice(0usize, n).unwrap();
+        plan.transform(values, false).unwrap();
+        var word = 0u64;
+        for i in 0usize..n {
+            word = encode(word, values[i].*);
+        }
+        plan.transform(values, true).unwrap();
+        self.valid.* = plan.verify_invariants();
+        for i in 0usize..n {
+            let diff = s.data[i].*.sub(values[i].*);
+            if math.abs(diff.real) + math.abs(diff.imag) > 1.0e-9f64 {
+                self.valid.* = false;
+            }
+        }
+        word
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct Direct {
+    valid: bool,
+}
+
+impl NaiveOracle<Step, u64> for Direct {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, s: *Step) -> u64 {
+        let n = s.n.*;
+        var word = 0u64;
+        var energy = 0.0f64;
+        for i in 0usize..n {
+            var re = 0.0f64;
+            var im = 0.0f64;
+            for j in 0usize..n {
+                let t = -2.0f64 * PI * (i * j).as(f64) / n.as(f64);
+                let c = math.cos(t);
+                let v = math.sin(t);
+                let z = s.data[j].*;
+                re += c * z.real - v * z.imag;
+                im += v * z.real + c * z.imag;
+            }
+            let original = s.data[i].*;
+            energy += re * re + im * im - n.as(f64) * (original.real * original.real + original.imag * original.imag);
+            word = encode(word, Complex { real: re, imag: im });
+        }
+        self.valid.* = math.abs(energy) < 1.0e-7f64;
+        word
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+pub fn run() -> u64 {
+    let storage = scratch_bytes(32768usize);
+    assert(check_allocators(Fixture, storage.as_slice()).unwrap() > 0usize);
+    assert(check_oracle(Fast, Direct, Step, u64, .label = "ALG-046", .seed = 46u64).unwrap() matches null);
+    let value: u64 = Fixture.run();
+    assert(value == EXPECTED);
+    value
+}
+
+test compare_chirp_convolution_and_direct_dft {
+    assert(run() == 1201240u64);
+}
+
+test partial_tiles_and_orthonormal_cosine {
+    let data = Array<f64, 51>.from_repeat(0.0f64);
+    data[49usize].* = 1.0f64;
+    let plan = Dct2.new(17usize, 3usize);
+    plan.transform(data.as_slice(), false).unwrap();
+    for i in 0usize..17usize {
+        for j in 0usize..3usize {
+            let ri = if i == 0usize { 1.0f64 } else { 2.0f64 }
+            let cj = if j == 0usize { 1.0f64 } else { 2.0f64 }
+            let direct = math.sqrt(ri * cj / 51.0f64) * math.cos(PI * 16.5f64 * i.as(f64) / 17.0f64) * math.cos(PI * j.as(f64) / 2.0f64);
+            assert(math.abs(data[i * 3usize + j].* - direct) < 1.0e-10f64);
+        }
+    }
+    plan.transform(data.as_slice(), true).unwrap();
+    assert(math.abs(data[49usize].* - 1.0f64) < 1.0e-10f64);
+}
+
+test invalid_length_and_prime_chirps {
+    let plan = Bluestein.new(7usize);
+    let data = Array<Complex, 6>.from_repeat(ZERO);
+    assert(plan.transform(data.as_slice(), false) matches error TransformErr.Shape);
+    let c = plan.chirps();
+    assert(c[0usize].real.* == 1.0f64 and math.abs(c[1usize].imag.* + math.sin(PI / 7.0f64)) < 1.0e-12f64);
+    assert(Bluestein.try_new(0usize) matches error AllocErr.InvalidLayout);
+}

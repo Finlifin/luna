@@ -1,0 +1,71 @@
+use blake.clear;
+use builtin.math.bit_xor;
+use std.prelude.*;
+use std.simd.Simd;
+
+pub typealias Block = Array<u64, 128>;
+typealias Quad = Simd<u64, 4>;
+
+fn blamka(x: Quad, y: Quad) -> Quad {
+    let lo = Quad.splat(0xffff_ffffu64);
+    let product = x.bit_and(lo).mul(y.bit_and(lo));
+    x.add(y).add(product.add(product))
+}
+
+fn index(column: bool, line: usize, j: usize) -> usize {
+    if column { line * 2usize + j / 2usize * 16usize + j % 2usize } else { line * 16usize + j }
+}
+
+fn load(v: *Block, column: bool, line: usize, row: usize, rotate: usize) -> Quad {
+    let lanes = Array<u64, 4>.from_repeat(0u64);
+    for k in 0usize..4usize {
+        lanes[k].* = v[index(column, line, row * 4usize + (k + rotate) % 4usize)].*;
+    }
+    Quad.from_array(lanes)
+}
+
+fn store(v: *Block, column: bool, line: usize, row: usize, rotate: usize, x: Quad) {
+    let lanes = x.to_array();
+    for k in 0usize..4usize {
+        v[index(column, line, row * 4usize + (k + rotate) % 4usize)].* = lanes[k].*;
+    }
+}
+
+fn round(v: *Block, column: bool, line: usize) {
+    for step in 0usize..2usize {
+        var a = load(v, column, line, 0usize, 0usize);
+        var b = load(v, column, line, 1usize, step);
+        var c = load(v, column, line, 2usize, step * 2usize);
+        var d = load(v, column, line, 3usize, step * 3usize);
+        a = blamka(a, b);
+        d = d.bit_xor(a).rotate_right(Quad.splat(32u64));
+        c = blamka(c, d);
+        b = b.bit_xor(c).rotate_right(Quad.splat(24u64));
+        a = blamka(a, b);
+        d = d.bit_xor(a).rotate_right(Quad.splat(16u64));
+        c = blamka(c, d);
+        b = b.bit_xor(c).rotate_right(Quad.splat(63u64));
+        store(v, column, line, 0usize, 0usize, a);
+        store(v, column, line, 1usize, step, b);
+        store(v, column, line, 2usize, step * 2usize, c);
+        store(v, column, line, 3usize, step * 3usize, d);
+    }
+}
+
+pub fn compress(x: *Block, y: *Block, dst: *Block, xor_old: bool) {
+    let v = Block.from_repeat(0u64);
+    for i in 0usize..128usize {
+        v[i].* = bit_xor(x[i].*, y[i].*);
+    }
+    for i in 0usize..8usize {
+        round(v.ref, false, i);
+    }
+    for i in 0usize..8usize {
+        round(v.ref, true, i);
+    }
+    for i in 0usize..128usize {
+        let z = bit_xor(v[i].*, bit_xor(x[i].*, y[i].*));
+        dst[i].* = if xor_old { bit_xor(z, dst[i].*) } else { z }
+    }
+    clear(v.as_slice());
+}

@@ -1,0 +1,485 @@
+use meta;
+use std.prelude.*;
+use std.simd.Simd;
+use std.sync.Sync;
+
+const P: u64 = 998244353u64;
+const Q: u64 = 1004535809u64;
+const R: u64 = 469762049u64;
+const RADIX: u64 = 4294967296u64;
+const PRODUCT: u128 = P.as(u128) * Q.as(u128) * R.as(u128);
+const TILE: usize = 1048576usize;
+
+pure comptime fn power(value: u64, exp: u64, p: u64) -> u64 {
+    var x = value % p;
+    var n = exp;
+    var result = 1u64;
+    while n > 0u64 {
+        if n % 2u64 == 1u64 {
+            result = result * x % p;
+        }
+        x = x * x % p;
+        n /= 2u64;
+    }
+    result
+}
+
+struct Stage {
+    forward: u64,
+    inverse: u64,
+    scale: u64,
+}
+
+derive Clone, Copy, Sync for Stage;
+
+struct Field {
+    p: u64,
+    neg: u64,
+    one: u64,
+    square: u64,
+    roots: Array<Stage, 22>,
+}
+
+-- Each table entry is a primitive root of the given butterfly size
+-- and its inverse in Montgomery form. Store the plain inverse length
+-- so the final multiplication removes the Montgomery factor as well.
+pure comptime fn table(p: u64) -> Field {
+    var inv = 1u64;
+    for k in 0..5 {
+        inv = inv * ((RADIX + 2u64 - p * inv % RADIX) % RADIX) % RADIX;
+    }
+    if inv * p % RADIX != 1u64 {
+        meta.compilation.err("invalid Montgomery inverse");
+    }
+    let one = RADIX % p;
+    var roots: meta.List<Stage> = [];
+    var width = 1u64;
+    for k in 0..22 {
+        let w = power(3u64, (p - 1u64) / width, p);
+        if power(w, width, p) != 1u64 or (width > 1u64 and power(w, width / 2u64, p) != p - 1u64) {
+            meta.compilation.err("incorrect root order");
+        }
+        roots.push(Stage { forward: w * one % p, inverse: power(w, p - 2u64, p) * one % p, scale: power(width, p - 2u64, p) });
+        width *= 2u64;
+    }
+    Field { p: p, neg: RADIX - inv, one: one, square: one * one % p, roots: Array<Stage, 22>.from_comptime_list(roots) }
+}
+
+derive Sync for Field;
+
+static FIELDS: Array<Field, 3> = [table(P), table(Q), table(R)];
+const INV_P: u64 = power(P, Q - 2u64, Q);
+const INV_PQ: u64 = power(P * Q, R - 2u64, R);
+
+pure fn reduce(x: u64, p: u64) -> u64 = if x < p { x } else { x - p }
+
+-- p < 2^30. The unreduced product is below 2^60, the correction
+-- below 2^62. No intermediate can overflow a u64 lane.
+pure fn mont(a: u64, b: u64, p: u64, neg: u64) -> u64 {
+    let t = a * b;
+    let m = t'bitvec[0..32].as(u64) * neg;
+    let z = t + m'bitvec[0..32].as(u64) * p;
+    reduce(z'bitvec[32..64].as(u64), p)
+}
+
+pure fn reduce4(x: Simd<u64, 4>, p: Simd<u64, 4>) -> Simd<u64, 4> {
+    x.sub(Simd<u64, 4>.select(x.ge(p), p, Simd<u64, 4>.zero()))
+}
+
+pure fn mont4(a: Simd<u64, 4>, b: Simd<u64, 4>, p: Simd<u64, 4>, neg: Simd<u64, 4>) -> Simd<u64, 4> {
+    let mask = Simd<u64, 4>.splat(4294967295u64);
+    let t = a.mul(b);
+    let m = t.bit_and(mask).mul(neg).bit_and(mask);
+    reduce4(t.add(m.mul(p)).shr_scalar(32u64), p)
+}
+
+-- Process four adjacent butterflies per iteration. Consecutive batches
+-- of twiddle factors differ by a lane-wise multiplication by root^4.
+fn butterflies(data: Slice<u64>, field: *Field, half: usize, root: u64) {
+    let p = field.p.*;
+    let neg = field.neg.*;
+    let step = half * 2usize;
+    let blocks = data.len() / step;
+    if half < 4usize {
+        for group in 0usize..blocks {
+            var w = field.one.*;
+            for j in 0usize..half {
+                let i = group * step + j;
+                let a = data[i].*;
+                let b = mont(data[i + half].*, w, p, neg);
+                data[i].* = reduce(a + b, p);
+                data[i + half].* = reduce(a + p - b, p);
+                w = mont(w, root, p, neg);
+            }
+        }
+        return;
+    }
+    let w2 = mont(root, root, p, neg);
+    let w3 = mont(w2, root, p, neg);
+    let step4 = Simd<u64, 4>.splat(mont(w2, w2, p, neg));
+    let initial = Simd<u64, 4>.from_array([field.one.*, root, w2, w3]);
+    let modulus = Simd<u64, 4>.splat(p);
+    let factor = Simd<u64, 4>.splat(neg);
+    for group in 0usize..blocks {
+        var twiddle = initial;
+        for batch in 0usize..(half / 4usize) {
+            let i = group * step + batch * 4usize;
+            let left = data.slice(i, i + 4usize).unwrap();
+            let right = data.slice(i + half, i + half + 4usize).unwrap();
+            let a = Simd<u64, 4>.from_slice(left).unwrap();
+            let b = mont4(Simd<u64, 4>.from_slice(right).unwrap(), twiddle, modulus, factor);
+            let sum = reduce4(a.add(b), modulus);
+            let diff = reduce4(a.add(modulus).sub(b), modulus);
+            let wrote_sum = sum.copy_to_slice(left);
+            let wrote_diff = diff.copy_to_slice(right);
+            assert(wrote_sum and wrote_diff);
+            twiddle = mont4(twiddle, step4, modulus, factor);
+        }
+    }
+}
+
+fn transform(data: Slice<u64>, field: *Field, inverse: bool) {
+    let n = data.len();
+    let bits = n.as(u64).trailing_zeros();
+    for i in 0usize..n {
+        let j = i.as(u64).reverse_bits()'bitvec.shr(64u32 - bits).to_uint().as(usize);
+        if i < j {
+            let temp = data[i].*;
+            data[i].* = data[j].*;
+            data[j].* = temp;
+        }
+    }
+    var half = 1usize;
+    for level in 1usize..=bits.as(usize) {
+        let stage = field.roots[level];
+        let root = if inverse { stage.inverse.* } else { stage.forward.* }
+        butterflies(data, field, half, root);
+        half *= 2usize;
+    }
+    if inverse {
+        let scale = field.roots[bits.as(usize)].scale.*;
+        for i in 0usize..n {
+            data[i].* = mont(data[i].*, scale, field.p.*, field.neg.*);
+        }
+    }
+}
+
+-- First two mixed-radix digits fit together in one 64-bit word.
+pure fn combine(a: u64, b: u64) -> result: u64
+where
+    requires a < P and b < Q,
+    ensures result < P * Q and result % P == a and result % Q == b,
+{
+    let second = (b + Q - a) * INV_P % Q;
+    a + P * second
+}
+
+pure fn finish(ab: u64, c: u64) -> result: i128
+where
+    requires ab < P * Q and c < R,
+    ensures result >= -(PRODUCT / 2u128).as(i128) and result <= (PRODUCT / 2u128).as(i128),
+{
+    let third = (c + R - ab % R) * INV_PQ % R;
+    let value = ab.as(u128) + (P * Q).as(u128) * third.as(u128);
+    if value > PRODUCT / 2u128 { -(PRODUCT - value).as(i128) } else { value.as(i128) }
+}
+
+test primitive_root_roundtrip {
+    let data = Array<u64, 64>.from_fn(|i| i.as(u64) * 17u64);
+    for i in 0usize..3usize {
+        let field = FIELDS[i];
+        transform(data.as_slice(), field, false);
+        transform(data.as_slice(), field, true);
+        for j in 0usize..64usize {
+            let normal = mont(j.as(u64) * 17u64, 1u64, field.p.*, field.neg.*);
+            assert(data[j].* == normal);
+            data[j].* = j.as(u64) * 17u64;
+        }
+    }
+}
+
+-- With full-width signed inputs, one coefficient may exceed the
+-- centered CRT interval even when it will be rejected by the caller.
+-- Split both inputs into signed radix-2^32 digits in that case. Each
+-- limb accumulator fits i128 since each i64 slice has at most 2^61
+-- elements, even when block products have to be overlapped.
+struct Wide {
+    low: i128,
+    middle: i128,
+    high: i128,
+}
+
+impl Wide {
+    fn zero() -> Self = Self { low: 0i128, middle: 0i128, high: 0i128 }
+
+    fn add(*self, lane: usize, value: i128) {
+        if lane == 0usize {
+            self.low.* += value;
+        } else if lane == 1usize {
+            self.middle.* += value;
+        } else {
+            self.high.* += value;
+        }
+    }
+
+    fn narrow(*self, limit: i128) -> ?i128 {
+        let radix = RADIX.as(i128);
+        let middle = self.middle.* + self.low.* / radix;
+        let high = self.high.* + middle / radix;
+        let guard = limit / radix / radix + 2i128;
+        return null while high > guard or high < -guard;
+        let value = (high * radix + middle % radix) * radix + self.low.* % radix;
+        if value > limit or value < -limit { null } else { value }
+    }
+}
+
+pure fn magnitude(x: i64) -> u64 {
+    if x < 0i64 { (-x.as(i128)).as(u64) } else { x.as(u64) }
+}
+
+fn maximum(data: Slice<i64>) -> u64 {
+    var result = 0u64;
+    for i in 0usize..data.len() {
+        result = result.max(magnitude(data[i].*));
+    }
+    result
+}
+
+fn load(data: Slice<i64>, output: Slice<u64>, field: *Field, split: bool, lane: usize) {
+    let p = field.p.*;
+    for i in 0usize..data.len() {
+        let value = data[i].*;
+        let full = magnitude(value);
+        var x = full;
+        if split {
+            x = if lane == 0usize { full'bitvec[0..32].as(u64) } else { full'bitvec[32..64].as(u64) }
+        }
+        let residue = x % p;
+        let signed = if value < 0i64 and residue != 0u64 { p - residue } else { residue }
+        output[i].* = mont(signed, field.square.*, p, field.neg.*);
+    }
+    for i in data.len()..output.len() {
+        output[i].* = 0u64;
+    }
+}
+
+pure fn rounded(n: usize) -> usize {
+    var width = 1usize;
+    while width < n {
+        width *= 2usize;
+    }
+    width
+}
+
+struct Workspace {
+    a: Slice<u64>,
+    b: Slice<u64>,
+    digits: Slice<u64>,
+}
+
+impl Workspace {
+    fn product(*self, x: Slice<i64>, y: Slice<i64>, out: Slice<Wide>, split: bool, i: usize, j: usize) {
+        let n = rounded(out.len());
+        let a = self.a.slice(0usize, n).unwrap();
+        let b = self.b.slice(0usize, n).unwrap();
+        for k in 0usize..3usize {
+            let field = FIELDS[k];
+            load(x, a, field, split, i);
+            load(y, b, field, split, j);
+            transform(a, field, false);
+            transform(b, field, false);
+            for t in 0usize..n {
+                a[t].* = mont(a[t].*, b[t].*, field.p.*, field.neg.*);
+            }
+            transform(a, field, true);
+            for t in 0usize..out.len() {
+                if k == 0usize {
+                    self.digits[t].* = a[t].*;
+                } else if k == 1usize {
+                    self.digits[t].* = combine(self.digits[t].*, a[t].*);
+                } else {
+                    out[t].add(i + j, finish(self.digits[t].*, a[t].*));
+                }
+            }
+        }
+    }
+}
+
+-- Q supports transforms through 2^21. Longer inputs use overlapping
+-- products of <= 2^20-coefficient tiles and one reusable scratch arena.
+fn accumulate(x: Slice<i64>, y: Slice<i64>, tile: usize) -> !AllocErr Vec<Wide, .A = A, .allocator = alloc>
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    requires tile > 0usize and tile <= TILE,
+{
+    if x.len() == 0usize or y.len() == 0usize {
+        return Vec<Wide, .A = A, .allocator = alloc>.new();
+    }
+    let size = x.len().checked_add(y.len() - 1usize).ok_or(AllocErr.InvalidLayout)!;
+    let result = Vec<Wide, .A = A, .allocator = alloc>.try_with_capacity(size)!;
+    for pos in 0usize..size {
+        result.try_push(Wide.zero())!;
+    }
+    let width = rounded(size.min(tile * 2usize));
+    let space = Vec<u64, .A = A, .allocator = alloc>.try_with_capacity(width * 3usize)!;
+    for i in 0usize..(width * 3usize) {
+        space.try_push(0u64)!;
+    }
+    let all = space.as_slice();
+    let work = Workspace {
+        a: all.slice(0usize, width).unwrap(),
+        b: all.slice(width, 2usize * width).unwrap(),
+        digits: all.slice(2usize * width, 3usize * width).unwrap(),
+    }
+    let left = maximum(x);
+    let right = maximum(y);
+    let terms = x.len().min(y.len()).as(u128);
+    let split = left.as(u128) * right.as(u128) > PRODUCT / 2u128 / terms;
+    let rows = if split and left >= RADIX { 2usize } else { 1usize }
+    let cols = if split and right >= RADIX { 2usize } else { 1usize }
+    let output = result.as_slice();
+    var start = 0usize;
+    while start < x.len() {
+        let end = start + tile.min(x.len() - start);
+        let a = x.slice(start, end).unwrap();
+        var pos = 0usize;
+        while pos < y.len() {
+            let stop = pos + tile.min(y.len() - pos);
+            let b = y.slice(pos, stop).unwrap();
+            let out = output.slice(start + pos, end + stop - 1usize).unwrap();
+            for row in 0usize..rows {
+                for col in 0usize..cols {
+                    work.product(a, b, out, split, row, col);
+                }
+            }
+            pos = stop;
+        }
+        start = end;
+    }
+    result
+}
+
+-- Single-field path for formal power series. Input and output are
+-- ordinary residues. The transform scratch is owned by the caller.
+fn product_mod(x: Slice<u64>, y: Slice<u64>, out: Slice<u64>, scratch: Slice<u64>) {
+    let field = FIELDS[0usize];
+    let n = rounded(x.len() + y.len() - 1usize);
+    assert(n <= TILE * 2usize and n * 2usize <= scratch.len());
+    let a = scratch.slice(0usize, n).unwrap();
+    let b = scratch.slice(n, 2usize * n).unwrap();
+    for i in 0usize..n {
+        a[i].* = if i < x.len() { mont(x[i].*, field.square.*, P, field.neg.*) } else { 0u64 }
+        b[i].* = if i < y.len() { mont(y[i].*, field.square.*, P, field.neg.*) } else { 0u64 }
+    }
+    transform(a, field, false);
+    transform(b, field, false);
+    for i in 0usize..n {
+        a[i].* = mont(a[i].*, b[i].*, P, field.neg.*);
+    }
+    transform(a, field, true);
+    for i in 0usize..out.len() {
+        out[i].* = if i < n { a[i].* } else { 0u64 }
+    }
+}
+
+pub enum CosetErr {
+    InvalidSize,
+    InvalidOffset,
+    InvalidCoefficient,
+    TooManyTerms,
+}
+
+pub struct CosetDomain {
+    private size: usize,
+    private offset: u64,
+    private omega: u64,
+}
+
+derive Clone, Copy for CosetDomain;
+
+impl CosetDomain {
+    pub const MODULUS: u64 = P;
+
+    pub fn new(n: usize, shift: u64) -> !CosetErr Self {
+        return error CosetErr.InvalidSize while n == 0usize or n > 2usize * TILE or n.as(u64).count_ones() != 1u32;
+        return error CosetErr.InvalidOffset while shift == 0u64 or shift >= P;
+        let field = FIELDS[0usize];
+        let stage = field.roots[n.as(u64).trailing_zeros().as(usize)];
+        Self { size: n, offset: shift, omega: mont(stage.forward.*, 1u64, P, field.neg.*) }
+    }
+
+    pub fn len(self) -> usize = self.size;
+
+    pub fn point(self, index: usize) -> ?u64 {
+        return null while index >= self.size;
+        var base = self.omega;
+        var k = index;
+        var result = self.offset;
+        while k > 0usize {
+            if k % 2usize == 1usize {
+                result = result * base % P;
+            }
+            base = base * base % P;
+            k /= 2usize;
+        }
+        result
+    }
+
+    pub fn evaluate(self, coefficients: Slice<u64>) -> !DecideAllocErr(allocator) !CosetErr Vec<u64, .A = A, .allocator = allocator>
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        std.mem.deliver_domain_alloc<allocator>(CosetErr, self.try_evaluate<A, allocator>(coefficients))
+    }
+
+    pub fn try_evaluate(self, coefficients: Slice<u64>) -> ![AllocErr, CosetErr] Vec<u64, .A = A, .allocator = allocator>
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        return error CosetErr.TooManyTerms while coefficients.len() > self.size;
+        for i in 0usize..coefficients.len() {
+            return error CosetErr.InvalidCoefficient while coefficients[i].* >= P;
+        }
+        let data = Vec<u64, .A = A, .allocator = allocator>.try_with_capacity(self.size)!;
+        var factor = 1u64;
+        for i in 0usize..coefficients.len() {
+            data.try_push(coefficients[i].* * factor % P)!;
+            factor = factor * self.offset % P;
+        }
+        for i in coefficients.len()..self.size {
+            data.try_push(0u64)!;
+        }
+
+        -- Twiddles are in Montgomery form. Ordinary coefficients therefore
+        -- stay ordinary through the forward-only butterfly pass.
+        if self.size > 1usize {
+            transform(data.as_slice(), FIELDS[0usize], false);
+        }
+        data
+    }
+}
+
+test coset_values_match_horner {
+    let coefficients = [7u64, 2u64, 0u64, P - 1u64, 4u64];
+    let domain = CosetDomain.new(32usize, 3u64).unwrap();
+    let values = domain.evaluate(coefficients.as_slice()).unwrap();
+    for j in 0usize..domain.len() {
+        let x = domain.point(j).unwrap();
+        let expected = (((4u64 * x + P - 1u64) % P * x % P * x + 2u64) % P * x + 7u64) % P;
+        assert(values[j].* == expected);
+    }
+    assert(coefficients[3usize].* == P - 1u64 and domain.point(32usize) matches null);
+    let one = CosetDomain.new(1usize, 1u64).unwrap();
+    let zero = one.evaluate(Slice<u64>.empty()).unwrap();
+    assert(zero[0usize].* == 0u64);
+    assert(one.evaluate(coefficients.as_slice()) matches error CosetErr.TooManyTerms);
+    let invalid = [P];
+    assert(one.evaluate(invalid.as_slice()) matches error CosetErr.InvalidCoefficient);
+    assert(CosetDomain.new(5usize, 1u64) matches error CosetErr.InvalidSize);
+    assert(CosetDomain.new(1usize, 0u64) matches error CosetErr.InvalidOffset);
+}

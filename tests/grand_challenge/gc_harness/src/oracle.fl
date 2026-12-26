@@ -1,0 +1,298 @@
+use prng.{Random, Xoshiro256PlusPlus}
+use property_test.{Machine, TestErr}
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc}
+use std.prelude.*;
+
+-- Draw once. Replays use the recorded commands, never a shortened RNG stream.
+pub trait Draw {
+    fn draw() -> #Random !TestErr Self;
+}
+
+{-
+    Implement this protocol independently on the subject and its reference model.
+    Commands must be observed without modification and be meaningful after
+    arbitrary deletions. Encode expected rejection in the comparable reply.
+-}
+pub trait NaiveOracle where Command, Reply {
+    fn initial() -> Self;
+    fn apply(*self, command: *Command) -> Reply;
+    fn verify_invariants(*self) -> bool;
+}
+
+struct Comparison where Subject, Model, Command, Reply {
+    subject: Subject,
+    model: Model,
+    equal: bool,
+}
+
+impl Machine<C> for Comparison<S, M, C, R>
+where
+    C,
+    R :- Eq,
+    S :- NaiveOracle<C, R>,
+    M :- NaiveOracle<C, R>,
+{
+    fn initial() -> Self {
+        Self { subject: S.as(NaiveOracle<C, R>).initial(), model: M.as(NaiveOracle<C, R>).initial(), equal: true }
+    }
+
+    fn step(*self, command: *C) {
+        let actual = S.as(NaiveOracle<C, R>).apply(self.subject, command);
+        let expected = M.as(NaiveOracle<C, R>).apply(self.model, command);
+        self.equal.* = actual == expected;
+    }
+
+    fn valid(*self) -> bool {
+        let sound = S.as(NaiveOracle<C, R>).verify_invariants(self.subject);
+        let consistent = M.as(NaiveOracle<C, R>).verify_invariants(self.model);
+        self.equal.* and sound and consistent
+    }
+}
+
+pub struct Counterexample
+where
+    Command,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    seed: u64,
+    commands: Vec<Command, .A = A, .allocator = allocator>,
+    selected: Vec<usize, .A = A, .allocator = allocator>,
+    attempts: usize,
+    proven: bool,
+}
+
+-- Enumerate ordered k-subsets lexicographically without recursion.
+fn advance(indices: Slice<usize>, k: usize, n: usize) -> bool {
+    var i = k;
+    while i > 0usize {
+        i -= 1usize;
+        continue while indices[i].* == n - k + i;
+        indices[i].* += 1usize;
+        for j in (i + 1usize)..k {
+            indices[j].* = indices[j - 1usize].* + 1usize;
+        }
+        return true;
+    }
+    false
+}
+
+impl Counterexample<C, .A = A, .allocator = alloc> where C, A :- Allocator, quote alloc: lift *A {
+    pub fn seed(*self) -> u64 = self.seed.*;
+    pub fn original_len(*self) -> usize = self.commands.len();
+    pub fn len(*self) -> usize = self.selected.len();
+    pub fn shrink_steps(*self) -> usize = self.attempts.*;
+    pub fn is_shortest(*self) -> bool = self.proven.*;
+
+    pub fn command(*self, i: usize) -> &self.commands.buffer() ?*C {
+        let index? = self.selected.get(i) else { return null; }
+        self.commands.get_ref(index)
+    }
+
+    fn holds(*self, comptime P: Type, indices: Slice<usize>, count: usize) -> bool
+    where
+        requires P :- Machine<C>,
+    {
+        var pair = P.as(Machine<C>).initial();
+        return false while not pair.valid();
+        for i in 0usize..count {
+            pair.step(self.commands[indices[i].*]);
+            return false while not pair.valid();
+        }
+        true
+    }
+
+    -- As in property_test.Trace.replay, false means the failure reproduced.
+    pub fn replay(*self, comptime S: Type, comptime M: Type, comptime R: Type) -> bool
+    where
+        requires R :- Eq,
+        requires S :- NaiveOracle<C, R>,
+        requires M :- NaiveOracle<C, R>,
+    {
+        self.holds(Comparison<S, M, C, R>, self.selected.as_slice(), self.len())
+    }
+
+    fn keep(*self, indices: Slice<usize>, count: usize) {
+        self.selected.truncate(count);
+        for i in 0usize..count {
+            self.selected[i].* = indices[i].*;
+        }
+    }
+
+    {-
+        Chunk deletion finds small witnesses quickly. It can get trapped at
+        a local minimum, so the second pass searches the ORIGINAL prefix by
+        increasing cardinality. Exhausting the replay budget preserves the
+        best witness but never certifies an unproven minimum.
+    -}
+    fn minimize(*self, comptime P: Type, budget: usize) -> !AllocErr void
+    where
+        requires P :- Machine<C>,
+    {
+        let n = self.original_len();
+        self.selected.try_reserve(n)!;
+        for i in 0usize..n {
+            self.selected.try_push(i)!;
+        }
+        if n <= 1usize {
+            self.proven.* = true;
+            return;
+        }
+        return while budget == 0usize;
+        var scratch = Vec<usize, .A = A, .allocator = alloc>.new();
+        scratch.try_extend_from_slice(self.selected.as_slice())!;
+        let trial = scratch.as_slice();
+        var width = n / 2usize;
+        while width > 0usize and self.attempts.* < budget / 2usize {
+            var start = 0usize;
+            while start < self.len() and self.attempts.* < budget / 2usize {
+                let end = start + width.min(self.len() - start);
+                let count = self.len() - (end - start);
+                break while count == 0usize;
+                for i in 0usize..count {
+                    let source = if i < start { i } else { i + (end - start) }
+                    trial[i].* = self.selected[source].*;
+                }
+                self.attempts.* += 1usize;
+                if self.holds(P, trial, count) {
+                    start = end;
+                } else {
+                    self.keep(trial, count);
+                }
+            }
+            width /= 2usize;
+        }
+        for k in 1usize..self.len() {
+            for i in 0usize..k {
+                trial[i].* = i;
+            }
+            while true {
+                return while self.attempts.* == budget;
+                self.attempts.* += 1usize;
+                if not self.holds(P, trial, k) {
+                    self.keep(trial, k);
+                    self.proven.* = true;
+                    return;
+                }
+                break while not advance(trial, k, n);
+            }
+        }
+        self.proven.* = true;
+    }
+
+    pub fn original_index(*self, i: usize) -> ?usize = self.selected.get(i);
+
+    fn diagnose(*self, label: str) {
+        return while label.byte_length() == 0u64;
+        eprintln(
+            "gc-witness {} seed={} prefix={} shortest={} keep={format: .debug}",
+            label,
+            self.seed(),
+            self.original_len(),
+            self.is_shortest(),
+            self.selected.as_slice(),
+        );
+    }
+
+    fn check(comptime P: Type, seed: u64, steps: usize, budget: usize, label: str) -> !DecideAllocErr(alloc) !TestErr ?Self
+    where
+        requires P :- Machine<C>,
+        requires C :- Draw,
+    {
+        var trace = Self {
+            seed: seed,
+            commands: Vec<C, .A = A, .allocator = alloc>.new(),
+            selected: Vec<usize, .A = A, .allocator = alloc>.new(),
+            attempts: 0usize,
+            proven: false,
+        }
+        var rng = Xoshiro256PlusPlus.from_seed(seed);
+        let source = rng.ref;
+        var pair = P.as(Machine<C>).initial();
+        if not pair.valid() {
+            trace.proven = true;
+            trace.diagnose(label);
+            let empty: ?Self = trace;
+            return empty;
+        }
+        for i in 0usize..steps {
+            let drawn = C.as(Draw).draw()# {
+                Random() => source.next_u64(),
+            }
+            let command = drawn!;
+            deliver_alloc<alloc>(trace.commands.try_push(command))!;
+            pair.step(trace.commands[i]);
+            if not pair.valid() {
+                deliver_alloc<alloc>(trace.minimize(P, budget))!;
+                trace.diagnose(label);
+                let failure: ?Self = trace;
+                return failure;
+            }
+        }
+        let passed: ?Self = null;
+        passed
+    }
+}
+
+pub fn check_oracle(
+    comptime S: Type,
+    comptime M: Type,
+    comptime C: Type,
+    comptime R: Type,
+    .seed: u64 = 0u64,
+    .steps: usize = 500usize,
+    .max_shrink_steps: usize = 4096usize,
+    .label: str = "",
+) -> !DecideAllocErr(allocator) !TestErr ?Counterexample<C, .A = A, .allocator = allocator>
+where
+    requires C :- Draw,
+    requires R :- Eq,
+    requires S :- NaiveOracle<C, R>,
+    requires M :- NaiveOracle<C, R>,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    Counterexample<C, .A = A, .allocator = allocator>.check(Comparison<S, M, C, R>, seed, steps, max_shrink_steps, label)
+}
+
+-- Consume skipped draws as well, since one command can draw multiple words.
+-- Invalid or out-of-order indices must never count as a reproduced failure.
+pub fn replay_selection(
+    comptime S: Type,
+    comptime M: Type,
+    comptime C: Type,
+    comptime R: Type,
+    seed: u64,
+    prefix: usize,
+    keep: Slice<usize>,
+) -> !TestErr bool
+where
+    requires C :- Draw,
+    requires R :- Eq,
+    requires S :- NaiveOracle<C, R>,
+    requires M :- NaiveOracle<C, R>,
+{
+    for i in 0usize..keep.len() {
+        return error TestErr.InvalidConfig while keep[i].* >= prefix;
+        return error TestErr.InvalidConfig while i > 0usize and keep[i - 1usize].* >= keep[i].*;
+    }
+    var pair = Comparison<S, M, C, R>.as(Machine<C>).initial();
+    return false while not pair.valid();
+    var rng = Xoshiro256PlusPlus.from_seed(seed);
+    let source = rng.ref;
+    var cursor = 0usize;
+    for i in 0usize..prefix {
+        break while cursor == keep.len();
+        let drawn = C.as(Draw).draw()# {
+            Random() => source.next_u64(),
+        }
+        let command = drawn!;
+        continue while i != keep[cursor].*;
+        pair.step(command.ref);
+        return false while not pair.valid();
+        cursor += 1usize;
+    }
+    true
+}

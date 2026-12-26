@@ -1,0 +1,235 @@
+use alg_065.{Affine, Nest, ReadOffset, Schedule, ScheduleErr}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+fn line(m: i64, b: i64) -> Affine = Affine { slope: m, constant: b }
+fn read(d: i64, p: i64, q: i64) -> ReadOffset = ReadOffset { distance: d, offset: line(p, q) }
+
+-- Evaluate the original three-column recurrence with two rows of history.
+pure comptime fn reference() -> u64 {
+    var word = 0u64;
+    var a = 0u64;
+    var b = 0u64;
+    var c = 0u64;
+    var old_a = 0u64;
+    var old_b = 0u64;
+    for i in 0..6 {
+        let first = 11u64 + 30u64 * i.as(u64);
+        let x = first + a;
+        let y = first + 1u64 + b + 2u64 * x + 3u64 * old_a;
+        c = first + 2u64 + c + 2u64 * y + 3u64 * old_b;
+        word += x + y + c;
+        old_a = a;
+        old_b = b;
+        a = x;
+        b = y;
+    }
+    word
+}
+
+pub const EXPECTED: u64 = reference();
+
+struct Fixture {}
+
+fn evaluate() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let nest = Nest { height: 6i64, low: line(-2i64, 10i64), high: line(-2i64, 12i64) }
+    let reads = [read(1i64, 0i64, -2i64), read(0i64, 0i64, 1i64), read(2i64, 0i64, -3i64)];
+    let plan = Schedule<.A = A, .allocator = alloc>.try_compile(nest, reads.as_slice(), 6i64)! {
+        ScheduleErr.InvalidDomain
+        or ScheduleErr.InvalidRead
+        or ScheduleErr.InvalidBudget
+        or ScheduleErr.SolverFailure
+        or ScheduleErr.InvalidSchedule => unreachable(),
+    }
+    assert(plan.verify_invariants() and plan.len() == 18usize and plan.skew() == 2i64);
+    assert(plan.swapped() and plan.outer_tile() == 3i64 and plan.inner_tile() == 2i64);
+    var total = 0u64;
+    for i in 0usize..plan.len() {
+        total += plan.get(i).unwrap().value;
+    }
+    total
+}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(evaluate<A, allocator>())
+    }
+}
+
+struct Step {
+    nest: Nest,
+    reads: Array<ReadOffset, 3>,
+    budget: i64,
+}
+
+impl Draw for Step {
+    fn draw() -> #Random !TestErr Self {
+        let n = 2i64 + (Random()# % 5u64).as(i64);
+        let m = (Random()# % 5u64).as(i64) - 2i64;
+        let width = (Random()# % 5u64).as(i64);
+        let low = line(m, 12i64);
+        let high = line(m + (Random()# % 2u64).as(i64), 12i64 + width);
+        let d = 1i64 + (Random()# % 3u64).as(i64);
+        let p = (Random()# % 5u64).as(i64) - 2i64;
+        let q = (Random()# % 9u64).as(i64) - 4i64;
+        let reads = [read(0i64, 0i64, 1i64), read(d, p, q), read(1i64, -p, m)];
+        Self { nest: Nest { height: n, low: low, high: high }, reads: reads, budget: 1i64 + (Random()# % 24u64).as(i64) }
+    }
+}
+
+struct Answer {
+    k: i64,
+    tiles: i64,
+    strips: i64,
+    rows: i64,
+    sum: u64,
+}
+
+derive Clone, Copy, Eq for Answer;
+
+struct Subject {
+    valid: bool,
+}
+
+impl NaiveOracle<Step, Answer> for Subject {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, s: *Step) -> Answer {
+        let plan = Schedule.compile(s.nest.*, s.reads.as_slice(), s.budget.*).unwrap();
+        self.valid.* = plan.verify_invariants() and plan.outer_tile() * plan.inner_tile() <= s.budget.*;
+        var low = 1024i64;
+        var high = 0i64;
+        var total = 0u64;
+        for t in 0usize..plan.len() {
+            let it = plan.get(t).unwrap();
+            let w = plan.skew() * it.i + it.j;
+            low = low.min(w);
+            high = high.max(w);
+            total += it.value * (it.i * 32i64 + it.j + 1i64).as(u64);
+        }
+        let rows = if plan.swapped() { high - low + 1i64 } else { s.nest.height.* }
+        let cols = if plan.swapped() { s.nest.height.* } else { high - low + 1i64 }
+        let strips = (rows + plan.outer_tile() - 1i64) / plan.outer_tile();
+        let tiles = strips * ((cols + plan.inner_tile() - 1i64) / plan.inner_tile());
+        Answer { k: plan.skew(), tiles: tiles, strips: strips, rows: rows, sum: total }
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct Exhaustive {}
+
+impl NaiveOracle<Step, Answer> for Exhaustive {
+    fn initial() -> Self = Self {}
+
+    fn apply(*self, s: *Step) -> Answer {
+        let n = s.nest.height.*;
+        let table = Array<u64, 1024>.from_repeat(0u64);
+        var minimum = 0i64;
+        var sum = 0u64;
+        for i in 0i64..n {
+            for j in s.nest.low.*.at(i)..(s.nest.high.*.at(i) + 1i64) {
+                let addr = (i * 32i64 + j).as(usize);
+                let seed = addr.as(u64) + 1u64;
+                var value = seed;
+                for t in 0usize..3usize {
+                    let r = s.reads[t].*;
+                    let p = i - r.distance;
+                    let q = j - r.offset.at(i);
+                    continue while p < 0i64 or q < s.nest.low.*.at(p) or q > s.nest.high.*.at(p);
+                    value += (t.as(u64) + 1u64) * table[(32i64 * p + q).as(usize)].*;
+                    while minimum * i + j < minimum * p + q {
+                        minimum += 1i64;
+                    }
+                }
+                table[addr].* = value % 65521u64;
+                sum += seed * table[addr].*;
+            }
+        }
+        var k = 0i64;
+        var width = 1024i64;
+        for candidate in minimum..32i64 {
+            var lo = 1024i64;
+            var hi = 0i64;
+            for i in 0i64..n {
+                lo = lo.min(candidate * i + s.nest.low.*.at(i));
+                hi = hi.max(candidate * i + s.nest.high.*.at(i));
+            }
+            if hi - lo + 1i64 < width {
+                width = hi - lo + 1i64;
+                k = candidate;
+            }
+        }
+        var count = 100000i64;
+        var outer = 0i64;
+        var height = 0i64;
+        for pass in 0usize..2usize {
+            let h = if pass == 0usize { n } else { width }
+            let w = if pass == 0usize { width } else { n }
+            for a in 1i64..(h + 1i64) {
+                for b in 1i64..(w + 1i64) {
+                    break while a * b > s.budget.*;
+                    let x = (h - 1i64) / a + 1i64;
+                    let tiles = x * ((w - 1i64) / b + 1i64);
+                    if tiles < count or (tiles == count and (x < outer or (x == outer and h < height))) {
+                        count = tiles;
+                        outer = x;
+                        height = h;
+                    }
+                }
+            }
+        }
+        Answer { k: k, tiles: count, strips: outer, rows: height, sum: sum }
+    }
+
+    fn verify_invariants(*self) -> bool = true;
+}
+
+pub fn run() -> u64 {
+    let storage = scratch_bytes(262144usize);
+    assert(check_allocators(Fixture, storage.as_slice()).unwrap() > 0usize);
+    assert(check_oracle(Subject, Exhaustive, Step, Answer, .label = "ALG-065", .seed = 65u64).unwrap() matches null);
+    let value: u64 = Fixture.run();
+    assert(value == EXPECTED);
+    value
+}
+
+test compare_schedules_with_pointwise_search {
+    assert(run() == 52571u64);
+}
+
+test fractional_skew_requires_exact_rounding {
+    let nest = Nest { height: 5i64, low: line(0i64, 0i64), high: line(0i64, 4i64) }
+    let reads = [read(2i64, 0i64, -3i64)];
+    let plan = Schedule.compile(nest, reads.as_slice(), 8i64).unwrap();
+    assert(plan.skew() == 2i64 and plan.verify_invariants());
+    assert(plan.len() == 25usize and plan.get(25usize) matches null);
+}
+
+test inactive_read_and_slanted_projection {
+    let nest = Nest { height: 6i64, low: line(1i64, 0i64), high: line(1i64, 4i64) }
+    let reads = [read(1i64, 2i64, -7i64), read(1i64, 0i64, -20i64)];
+    let plan = Schedule.compile(nest, reads.as_slice(), 4i64).unwrap();
+    assert(plan.skew() == 3i64 and plan.verify_invariants());
+}
+
+test reject_invalid_dependences_and_shapes {
+    let nest = Nest { height: 5i64, low: line(0i64, 0i64), high: line(0i64, 4i64) }
+    let self_read = [read(0i64, 0i64, 0i64)];
+    let future = [read(0i64, 0i64, -1i64)];
+    let empty = Slice<ReadOffset>.empty();
+    assert(Schedule.compile(nest, self_read.as_slice(), 2i64) matches error ScheduleErr.InvalidRead);
+    assert(Schedule.compile(nest, future.as_slice(), 2i64) matches error ScheduleErr.InvalidRead);
+    assert(Schedule.compile(nest, empty, 0i64) matches error ScheduleErr.InvalidBudget);
+    let bad = Nest { height: 32i64, low: line(0i64, 0i64), high: line(2i64, 0i64) }
+    assert(Schedule.compile(bad, empty, 2i64) matches error ScheduleErr.InvalidDomain);
+    let plan = Schedule.compile(nest, empty, 1i64).unwrap();
+    assert(plan.skew() == 0i64 and plan.len() == 25usize);
+}

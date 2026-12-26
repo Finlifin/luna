@@ -1,0 +1,492 @@
+use soa_kit.{SoaRecord, SoaVec}
+use std.mem.Id;
+use std.prelude.*;
+pub use suite.{EXPECTED, run}
+
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+enum Pos {
+    at: 0..0xFFFF_FFFF,
+}
+
+impl Clone for Pos {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for Pos {}
+
+impl Pos {
+    pure fn index(self) -> usize = self'bitvec.as(usize);
+}
+
+struct Hot {
+    up: ?Pos,
+    left: ?Pos,
+    right: ?Pos,
+}
+
+derive Clone, Copy, SoaRecord for Hot;
+
+struct Payload {
+    value: u64,
+    sum: u64,
+    lazy: u64,
+    count: usize,
+}
+
+derive Clone, Copy for Payload;
+
+-- Triples store one vertex marker followed by the two directions of
+-- a recyclable edge. The marker and the edge have independent lives.
+struct Event {
+    position: Pos,
+}
+
+enum Role {
+    vertex,
+    direction,
+}
+
+derive Clone, Copy, Eq for Role;
+
+pure comptime fn EventData(tag: Symbol) -> Type {
+    tag match {
+        .vertex => usize,
+        .direction => void,
+        _ => NoReturn,
+    }
+}
+
+impl VariantPatternView for Event {
+    assoc Tag: Type = Role;
+    assoc View: pure comptime fn(Symbol) -> Type = EventData;
+
+    fn variant_pattern_view_tag(*self) -> Role {
+        if self.position.*.index() % 3usize == 0usize { .vertex } else { .direction }
+    }
+
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
+        inline if tag == .vertex { self.position.*.index() / 3usize } else { () }
+    }
+}
+
+-- Neither the role nor its payload depends on mutable topology.
+unsafe impl StableVariantPatternView for Event {}
+
+pub inline effect visit_vertex(vertex: usize);
+
+pub struct Tour {
+    private up: Slice<?Pos>,
+    private left: Slice<?Pos>,
+    private right: Slice<?Pos>,
+    private anchor: usize,
+}
+
+impl Tour {
+    fn first(*self, root: usize) -> usize {
+        var at = root;
+        while self.left[at].* is x? do {
+            at = x.index();
+        }
+        at
+    }
+
+    fn next(*self, i: usize) -> ?usize {
+        if self.right[i].* is r? do {
+            return self.first(r.index());
+        }
+        var at = i;
+        while self.up[at].* is p? do {
+            if self.left[p.index()].* is x? do {
+                return p.index() while x.index() == at;
+            }
+            at = p.index();
+        }
+        null
+    }
+
+    pub inline fn visit(*self) -> #visit_vertex void {
+        var root = self.anchor.*;
+        while self.up[root].* is p? do {
+            root = p.index();
+        }
+        var current: ?usize = self.first(root);
+        while current is i? do {
+            let item = Event { position: Pos.at(i.as(u32)) }
+            item match {
+                .vertex(v) => visit_vertex(v)#,
+                .direction => {},
+            }
+            current = self.next(i);
+        }
+    }
+}
+
+pub enum TourErr {
+    InvalidVertex,
+    Cycle,
+    StaleEdge,
+    GenerationExhausted,
+}
+
+derive Clone, Copy, Eq, Debug for TourErr;
+
+pub struct ForestEdge where T, quote owner: *T {
+    private slot: u32,
+    private generation: u64,
+}
+
+impl Clone for ForestEdge<T, owner> where T, quote owner: *T {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for ForestEdge<T, owner> where T, quote owner: *T {}
+
+impl ForestEdge<T, owner> where T, quote owner: *T {
+    pub fn slot(*self) -> usize = self.slot.*.as(usize);
+}
+
+pub struct EulerForest
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private hot: SoaVec<Hot, .A = A, .allocator = allocator>,
+    private data: Vec<Payload, .A = A, .allocator = allocator>,
+    private spine: Vec<usize, .A = A, .allocator = allocator>,
+    private free: Vec<usize, .A = A, .allocator = allocator>,
+    private generations: Vec<u64, .A = A, .allocator = allocator>,
+    private available: usize,
+}
+
+impl EulerForest<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn build(values: Slice<u64>) -> !DecideAllocErr(alloc) Self = deliver_alloc<alloc>(Self.try_build(values));
+
+    pub fn try_build(values: Slice<u64>) -> !AllocErr Self {
+        let n = values.len();
+        return error AllocErr.InvalidLayout while n > 0xFFFF_FFFFusize / 3usize;
+        let size = n * 3usize;
+        let graph = Self {
+            hot: SoaVec<Hot, .A = A, .allocator = alloc>.try_with_capacity(size)!,
+            data: Vec<Payload, .A = A, .allocator = alloc>.try_with_capacity(size)!,
+            spine: Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(size)!,
+            free: Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+            generations: Vec<u64, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+            available: n,
+        }
+        for v in 0usize..n {
+            graph.free.try_push(v)!;
+            graph.generations.try_push(0u64)!;
+            for j in 0usize..3usize {
+                let weight = if j == 0usize { values[v].* } else { 0u64 }
+                let count = if j == 0usize { 1usize } else { 0usize }
+                graph.spine.try_push(0usize)!;
+                graph.hot.try_push(Hot { up: null, left: null, right: null })!;
+                graph.data.try_push(Payload { value: weight, sum: weight, count: count, lazy: 0u64 })!;
+            }
+        }
+        graph
+    }
+
+    pub fn len(*self) -> usize
+    where
+        outcomes read(self) =
+        self.generations.len();
+    pub spec fn topology_view(*self) -> MemoryView = self.hot.buffer();
+    pub spec fn payload_view(*self) -> MemoryView = self.data.buffer();
+
+    pub fn tour(*self, v: usize) -> &self.topology_view() ?Tour
+    where
+        outcomes read(self, self.topology_view()) and write(self.hot) and system(),
+    {
+        return null while v >= self.len();
+        Tour { up: self.hot.col(.up), left: self.hot.col(.left), right: self.hot.col(.right), anchor: 3usize * v }
+    }
+
+    fn up(*self, i: usize) -> ?usize {
+        let p? = self.hot.col_get(.up, i).unwrap() else { return null; }
+        p.index()
+    }
+
+    fn child(*self, i: usize, right: bool) -> ?usize {
+        let pos = if right { self.hot.col_get(.right, i).unwrap() } else { self.hot.col_get(.left, i).unwrap() }
+        let slot? = pos else { return null; }
+        slot.index()
+    }
+
+    fn parent(*self, i: usize, p: ?usize) {
+        var id: ?Pos = null;
+        if p is v? do {
+            id = Pos.at(v.as(u32));
+        }
+        self.hot.col_ptr(.up, i).unwrap().* = id;
+    }
+
+    fn attach(*self, i: usize, right: bool, child: ?usize) {
+        var id: ?Pos = null;
+        if child is v? do {
+            id = Pos.at(v.as(u32));
+            self.parent(v, i);
+        }
+        if right {
+            self.hot.col_ptr(.right, i).unwrap().* = id;
+        } else {
+            self.hot.col_ptr(.left, i).unwrap().* = id;
+        }
+    }
+
+    fn pull(*self, i: usize) {
+        let node = self.data[i];
+        assert(node.lazy.* == 0u64);
+        var count = if i % 3usize == 0usize { 1usize } else { 0usize }
+        var sum = node.value.*;
+        for side in 0usize..2usize {
+            let c? = self.child(i, side != 0usize) else { continue; }
+            count += self.data[c].count.*;
+            sum = sum +% self.data[c].sum.*;
+        }
+        node.count.* = count;
+        node.sum.* = sum;
+    }
+
+    fn apply(*self, i: usize, delta: u64)
+    where
+        outcomes read(self) and modify(self.payload_view()) and system(),
+    {
+        let p = self.data[i];
+        p.sum.* = p.sum.* +% delta *% p.count.*.as(u64);
+        p.lazy.* = p.lazy.* +% delta;
+        if i % 3usize == 0usize {
+            p.value.* = p.value.* +% delta;
+        }
+    }
+
+    fn push(*self, i: usize) {
+        let delta = self.data[i].lazy.*;
+        return while delta == 0u64;
+        for side in 0usize..2usize {
+            if self.child(i, side == 1usize) is c? do {
+                self.apply(c, delta);
+            }
+        }
+        self.data[i].lazy.* = 0u64;
+    }
+
+    fn rotate(*self, x: usize, p: usize) {
+        let right = self.child(p, true).contains(x);
+        let mid = self.child(x, not right);
+        if self.up(p) is g? do {
+            self.attach(g, self.child(g, true).contains(p), x);
+        } else {
+            self.parent(x, null);
+        }
+        self.attach(p, right, mid);
+        self.attach(x, not right, p);
+        self.pull(p);
+        self.pull(x);
+    }
+
+    fn splay(*self, x: usize) {
+        var top = 0usize;
+        var at: ?usize = x;
+        while at is i? do {
+            self.spine[top].* = i;
+            top += 1usize;
+            at = self.up(i);
+        }
+        while top > 0usize {
+            top -= 1usize;
+            self.push(self.spine[top].*);
+        }
+        while self.up(x) is p? do {
+            if self.up(p) is g? do {
+                if self.child(g, true).contains(p) == self.child(p, true).contains(x) {
+                    self.rotate(p, g);
+                } else {
+                    self.rotate(x, p);
+                    self.rotate(x, g);
+                    continue;
+                }
+            }
+            self.rotate(x, p);
+        }
+    }
+
+    fn split(*self, root: usize, right: bool) -> ?usize {
+        let v? = self.child(root, right) else { return null; }
+        self.parent(v, null);
+        self.attach(root, right, null);
+        self.pull(root);
+        v
+    }
+
+    fn join(*self, a: usize, b: usize) -> usize {
+        var last = a;
+        while self.child(last, true) is r? do {
+            last = r;
+        }
+        self.splay(last);
+        self.attach(last, true, b);
+        self.pull(last);
+        last
+    }
+
+    fn start(*self, x: usize) -> usize {
+        self.splay(x);
+        let prefix? = self.split(x, false) else { return x; }
+        self.join(x, prefix)
+    }
+
+    pub fn link(*self, u: usize, v: usize) -> !TourErr ForestEdge<Self, owner>
+    where
+        quote owner: *EulerForest<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        return error TourErr.InvalidVertex while u >= self.len() or v >= self.len();
+        self.splay(u * 3usize);
+        self.splay(v * 3usize);
+        return error TourErr.Cycle while u == v or self.up(u * 3usize) != null;
+        let a = self.start(u * 3usize);
+        let b = self.start(v * 3usize);
+        let slot = self.free[self.available.* - 1usize].*;
+        let epoch = self.generations[slot].*;
+        return error TourErr.GenerationExhausted while epoch == u64.MAX - 1u64;
+        self.generations[slot].* += 1u64;
+        self.available.* -= 1usize;
+        let edge = 3usize * slot + 1usize;
+        let first = self.join(a, edge);
+        let second = self.join(b, edge + 1usize);
+        let _ = self.join(first, second);
+        ForestEdge<Self, owner> { slot: slot.as(u32), generation: epoch + 1u64 }
+    }
+
+    -- A slot can be looked up again, but a saved ticket for the old
+    -- generation never becomes valid merely because the slot was reused.
+    pub fn active(*self, index: usize) -> ?ForestEdge<Self, owner>
+    where
+        quote owner: *EulerForest<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        let generation? = self.generations.get(index) else { return null; }
+        return null while generation % 2u64 == 0u64;
+        ForestEdge<Self, owner> { slot: index.as(u32), generation: generation }
+    }
+
+    pub fn cut(*self, edge: ForestEdge<Self, owner>) -> !TourErr void
+    where
+        quote owner: *EulerForest<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        let slot = edge.slot.as(usize);
+        return error TourErr.StaleEdge while self.generations[slot].* != edge.generation;
+        let a = 3usize * slot + 1usize;
+        let _ = self.start(a);
+        self.splay(a);
+        let _ = self.split(a, true);
+        self.splay(a + 1usize);
+        let _ = self.split(a + 1usize, false);
+        let _ = self.split(a + 1usize, true);
+        self.generations[slot].* += 1u64;
+        self.free[self.available.*].* = slot;
+        self.available.* += 1usize;
+    }
+
+    pub fn add(*self, v: usize, delta: u64) -> !TourErr void {
+        return error TourErr.InvalidVertex while v >= self.len();
+        self.splay(3usize * v);
+        self.apply(3usize * v, delta);
+    }
+
+    pub fn sum(*self, v: usize) -> ?u64 {
+        return null while v >= self.len();
+        self.splay(3usize * v);
+        self.data[3usize * v].sum.*
+    }
+
+    pub fn weight(*self, v: usize) -> ?u64 {
+        return null while v >= self.len();
+        self.splay(3usize * v);
+        self.data[3usize * v].value.*
+    }
+
+    -- Check lazy summaries without forcing a push. A pending delta is
+    -- already in the marker value but not yet in either child summary.
+    pub fn verify_invariants(*self) -> bool {
+        var roots = 0usize;
+        var markers = 0usize;
+        var free = 0usize;
+        for i in 0usize..self.hot.len() {
+            let node = self.hot.get(i).unwrap();
+            let payload = self.data[i].*;
+            if i % 3usize != 0usize and self.generations[i / 3usize].* % 2u64 == 0u64 {
+                return false while node.up != null or node.left != null or node.right != null or payload.count != 0usize;
+                free += 1usize;
+                continue;
+            }
+            if node.up is p? do {
+                let a = self.child(p.index(), false).contains(i);
+                let b = self.child(p.index(), true).contains(i);
+                return false while a == b;
+            } else {
+                roots += 1usize;
+                markers += payload.count;
+            }
+            var count = if i % 3usize == 0usize { 1usize } else { 0usize }
+            var sum = payload.value;
+            for side in 0usize..2usize {
+                let c? = self.child(i, side == 1usize) else { continue; }
+                return false while not self.up(c).contains(i);
+                let part = self.data[c].*;
+                count += part.count;
+                sum = sum +% part.sum +% payload.lazy *% part.count.as(u64);
+            }
+            return false while count != payload.count or sum != payload.sum;
+        }
+        roots == self.available.* and markers == self.len() and free == 2usize * self.available.*
+    }
+}
+
+test edge_lifetime {
+    assert(Type.size_of(?Pos) == Type.size_of(Pos));
+    let values: Array<u64, 3> = [1, 2, 4];
+    let g = EulerForest.build(values.as_slice());
+    let a = g.link<g.ref>(0usize, 1usize).unwrap();
+    g.add(0usize, 3u64).unwrap();
+    let b = g.link<g.ref>(1usize, 2usize).unwrap();
+    assert(g.sum(2usize).unwrap() == 13u64);
+    g.cut<g.ref>(a).unwrap();
+    assert(g.sum(2usize).unwrap() == 9u64);
+    assert(g.sum(0usize).unwrap() == 4u64);
+    let c = g.link<g.ref>(2usize, 0usize).unwrap();
+    assert(g.cut<g.ref>(a) matches error TourErr.StaleEdge);
+    g.cut<g.ref>(b).unwrap();
+    g.cut<g.ref>(c).unwrap();
+}
+
+test bounded_storage_and_wrapping_delta {
+    let empty = EulerForest.build(Slice<u64>.empty());
+    assert(empty.len() == 0usize and empty.verify_invariants());
+    assert(empty.sum(0usize) matches null);
+    assert(empty.tour(0usize) matches null);
+    assert(empty.link<empty.ref>(0usize, 1usize) matches error TourErr.InvalidVertex);
+    assert(empty.add(0usize, 1u64) matches error TourErr.InvalidVertex);
+    let values = Array<u64, 513>.from_repeat(0u64);
+    let g = EulerForest.build(values.as_slice());
+    for i in 0usize..512usize {
+        let _ = g.link<g.ref>(i, i + 1usize).unwrap();
+    }
+    assert(g.link<g.ref>(0usize, 512usize) matches error TourErr.Cycle);
+    assert(g.verify_invariants());
+    g.add(512usize, u64.MAX).unwrap();
+    g.add(0usize, 2u64).unwrap();
+    assert(g.sum(256usize).unwrap() == 513u64);
+    for i in 1usize..=512usize {
+        let ticket = g.active<g.ref>(i).unwrap();
+        g.cut<g.ref>(ticket).unwrap();
+        assert(g.sum(0usize).unwrap() == (513usize - i).as(u64));
+        assert(g.active<g.ref>(i) matches null);
+    }
+    assert(g.verify_invariants());
+}

@@ -1,0 +1,335 @@
+pub use suite.{EXPECTED, run}
+use alg_052.Theory;
+use alg_052.{Equality, Ground}
+use num_big.{NumericErr, Rational}
+use std.mem.Id;
+use std.prelude.*;
+
+pub struct Delta {
+    pub real: Rational,
+    pub epsilon: Rational,
+}
+
+derive Clone, Copy, Eq for Delta;
+
+impl Delta {
+    pub fn upper(x: Rational, strict: bool) -> Self {
+        Self { real: x, epsilon: Rational.from_int(if strict { -1i128 } else { 0i128 }) }
+    }
+
+    fn zero() -> Self = Self.upper(Rational.from_int(0i128), false);
+
+    pub fn less(self, b: Self) -> bool {
+        self.real < b.real or (self.real == b.real and self.epsilon < b.epsilon)
+    }
+
+    fn plus_scaled(self, b: Self, t: Rational) -> !NumericErr Self {
+        Self { real: self.real.try_add(b.real.try_mul(t)!)!, epsilon: self.epsilon.try_add(b.epsilon.try_mul(t)!)! }
+    }
+}
+
+struct Bound {
+    active: bool,
+    limit: Delta,
+}
+
+derive Clone, Copy for Bound;
+
+pub struct Tightening where T, quote owner: *T {
+    private var_id: usize,
+    private old: Bound,
+    private depth: usize,
+}
+
+impl Linear for Tightening<T, owner> where T, quote owner: *T {}
+
+pub struct Lra
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private n: usize,
+    private m: usize,
+    private depth: usize,
+    private decided: bool,
+    private feasible: bool,
+    private original: Vec<Rational, .A = A, .allocator = allocator>,
+    private tab: Vec<Rational, .A = A, .allocator = allocator>,
+    private scratch: Vec<Rational, .A = A, .allocator = allocator>,
+    private rows: Vec<usize, .A = A, .allocator = allocator>,
+    private cols: Vec<usize, .A = A, .allocator = allocator>,
+    private bounds: Vec<Bound, .A = A, .allocator = allocator>,
+    private values: Vec<Delta, .A = A, .allocator = allocator>,
+    private factors: Vec<Rational, .A = A, .allocator = allocator>,
+}
+
+impl Lra<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
+    pub fn new(n: usize, coefficients: Slice<Rational>) -> !DecideAllocErr(a) !NumericErr Self {
+        return error NumericErr.DimensionMismatch while n == 0usize or coefficients.len() % n != 0usize;
+        deliver_alloc<a>(Self.init(n, coefficients))
+    }
+
+    fn init(n: usize, c: Slice<Rational>) -> !AllocErr Self {
+        let m = c.len() / n;
+        let res = Self {
+            n: n,
+            m: m,
+            depth: 0usize,
+            decided: false,
+            feasible: false,
+            original: Vec<Rational, .A = A, .allocator = a>.try_with_capacity(c.len())!,
+            tab: Vec<Rational, .A = A, .allocator = a>.try_with_capacity(c.len())!,
+            scratch: Vec<Rational, .A = A, .allocator = a>.try_with_capacity(c.len())!,
+            rows: Vec<usize, .A = A, .allocator = a>.try_with_capacity(m)!,
+            cols: Vec<usize, .A = A, .allocator = a>.try_with_capacity(n)!,
+            bounds: Vec<Bound, .A = A, .allocator = a>.try_with_capacity(m + n)!,
+            values: Vec<Delta, .A = A, .allocator = a>.try_with_capacity(m + n)!,
+            factors: Vec<Rational, .A = A, .allocator = a>.try_with_capacity(m)!,
+        }
+        for i in 0usize..c.len() {
+            res.tab.try_push(c[i].*)!;
+            res.original.try_push(c[i].*)!;
+            res.scratch.try_push(c[i].*)!;
+        }
+        for j in 0usize..n {
+            res.cols.try_push(j)!;
+        }
+        for i in 0usize..m {
+            res.rows.try_push(n + i)!;
+            res.factors.try_push(Rational.from_int(0i128))!;
+        }
+        for i in 0usize..(m + n) {
+            res.bounds.try_push(Bound { active: false, limit: Delta.zero() })!;
+            res.values.try_push(Delta.zero())!;
+        }
+        res
+    }
+
+    pub fn tighten(*self, row: usize, limit: Delta) -> Tightening<Self, owner>
+    where
+        quote owner: *Lra<.A = A, .allocator = a>,
+        requires Id<owner> == Id<self>,
+    {
+        assert(row < self.m.*);
+        let idx = self.n.* + row;
+        let before = self.bounds[idx].*;
+        if not before.active or limit.less(before.limit) {
+            self.bounds[idx].* = Bound { active: true, limit: limit }
+        }
+        self.decided.* = false;
+        self.depth.* += 1usize;
+        Tightening<Self, owner> { var_id: idx, old: before, depth: self.depth.* }
+    }
+
+    pub fn pop(*self, tx: Tightening<Self, owner>)
+    where
+        quote owner: *Lra<.A = A, .allocator = a>,
+        requires Id<owner> == Id<self>,
+    {
+        let Tightening { var_id, old, depth } = tx;
+        assert(depth == self.depth.*);
+        self.bounds[var_id].* = old;
+        self.depth.* -= 1usize;
+        self.decided.* = false;
+    }
+
+    -- Publish a basis exchange only after every exact operation succeeds.
+    fn pivot(*self, i: usize, j: usize) -> !NumericErr void {
+        let n = self.n.*;
+        let row = i * n;
+        let inv = self.tab[row + j].*.try_recip()!;
+        for k in 0usize..n {
+            self.scratch[row + k].* = if k == j { inv } else { self.tab[row + k].*.try_mul(inv)!.try_neg()! }
+        }
+        for h in 0usize..self.m.* {
+            continue while h == i;
+            let t = self.tab[h * n + j].*;
+            for k in 0usize..n {
+                let d = t.try_mul(self.scratch[row + k].*)!;
+                self.scratch[h * n + k].* = if k == j { d } else { self.tab[h * n + k].*.try_add(d)! }
+            }
+        }
+        for k in 0usize..self.tab.len() {
+            self.tab[k].* = self.scratch[k].*;
+        }
+        let v = self.cols[j].*;
+        self.cols[j].* = self.rows[i].*;
+        self.rows[i].* = v;
+    }
+
+    fn violation(*self) -> !NumericErr ?usize {
+        for j in 0usize..self.n.* {
+            let v = self.cols[j].*;
+            let b = self.bounds[v].*;
+            self.values[v].* = if b.active { b.limit } else { Delta.zero() }
+        }
+        var best: ?usize = null;
+        for i in 0usize..self.m.* {
+            let v = self.rows[i].*;
+            var x = Delta.zero();
+            for j in 0usize..self.n.* {
+                x = x.plus_scaled(self.values[self.cols[j].*].*, self.tab[i * self.n.* + j].*)!;
+            }
+            self.values[v].* = x;
+            let b = self.bounds[v].*;
+            if b.active and b.limit.less(x) {
+                if (best matches null) or v < self.rows[best.unwrap()].* {
+                    best = i;
+                }
+            }
+        }
+        best
+    }
+
+    fn entering(*self, row: usize) -> ?usize {
+        var best: ?usize = null;
+        for j in 0usize..self.n.* {
+            let v = self.cols[j].*;
+            let t = self.tab[row * self.n.* + j].*;
+            continue while t.is_zero() or (t.is_negative() and self.bounds[v].active.*);
+            if (best matches null) or v < self.cols[best.unwrap()].* {
+                best = j;
+            }
+        }
+        best
+    }
+
+    pub fn solve(*self) -> !NumericErr bool {
+        self.decided.* = false;
+        for i in 0usize..self.m.* {
+            self.factors[i].* = Rational.from_int(0i128);
+        }
+        while true {
+            let bad = self.violation()!;
+            let i? = bad else {
+                self.decided.* = true;
+                self.feasible.* = true;
+                return true;
+            }
+            let j? = self.entering(i) else {
+                self.factors[self.rows[i].* - self.n.*].* = Rational.from_int(1i128);
+                for k in 0usize..self.n.* {
+                    let t = self.tab[i * self.n.* + k].*;
+                    if not t.is_zero() {
+                        self.factors[self.cols[k].* - self.n.*].* = t.try_neg()!;
+                    }
+                }
+                self.decided.* = true;
+                self.feasible.* = false;
+                return false;
+            }
+            self.pivot(i, j)!;
+        }
+        unreachable()
+    }
+
+    pub fn model(*self, index: usize) -> ?Delta {
+        return null while not self.decided.* or not self.feasible.* or index >= self.n.*;
+        self.values[index].*
+    }
+
+    pub fn multiplier(*self, index: usize) -> ?Rational {
+        return null while not self.decided.* or self.feasible.*;
+        self.factors.get(index)
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        for i in 0usize..(self.n.* + self.m.*) {
+            var occurs = 0usize;
+            for j in 0usize..self.n.* {
+                if self.cols[j].* == i {
+                    occurs += 1usize;
+                }
+            }
+            for j in 0usize..self.m.* {
+                if self.rows[j].* == i {
+                    occurs += 1usize;
+                }
+            }
+            return false while occurs != 1usize;
+        }
+        true
+    }
+}
+
+test contradiction {
+    let a: Array<Rational, 2> = [Rational.from_int(1i128), Rational.from_int(-1i128)];
+    let db = Lra.new(1usize, a.as_slice()).unwrap();
+    let first = db.tighten<db.ref>(0usize, Delta.zero());
+    let second = db.tighten<db.ref>(1usize, Delta.upper(Rational.from_int(0i128), true));
+    let sat = db.solve().unwrap();
+    assert(not sat and db.verify_invariants());
+    db.pop<db.ref>(second);
+    assert(db.solve().unwrap());
+    db.pop<db.ref>(first);
+}
+
+impl Lra<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
+    -- Each upper-bound row is checked against the original matrix.
+    -- In the infeasible case the non-negative weighted sum must be 0 < 0.
+    pub fn verify_result(*self) -> !NumericErr bool {
+        return false while not self.decided.* or not self.verify_invariants();
+        let n = self.n.*;
+        var right = Delta.zero();
+        for i in 0usize..self.m.* {
+            let b = self.bounds[n + i].*;
+            let f = self.factors[i].*;
+            return false while f.is_negative() or (not b.active and not f.is_zero());
+            continue while not b.active;
+            if self.feasible.* {
+                var y = Delta.zero();
+                for j in 0usize..n {
+                    y = y.plus_scaled(self.values[j].*, self.original[i * n + j].*)!;
+                }
+                return false while b.limit.less(y);
+            } else {
+                right = right.plus_scaled(b.limit, f)!;
+            }
+        }
+        return true while self.feasible.*;
+        for j in 0usize..n {
+            var y = Rational.from_int(0i128);
+            for i in 0usize..self.m.* {
+                y = y.try_add(self.factors[i].*.try_mul(self.original[i * n + j].*)!)!;
+            }
+            return false while not y.is_zero();
+        }
+        right.less(Delta.zero())
+    }
+
+    -- Linear variables share their indices with ground terms in the EUF
+    -- context. Only equality established by congruence implies both bounds.
+    pub fn check_shared(*self, euf: *Theory, u: usize, v: usize, forward: usize, backward: usize) -> !NumericErr bool {
+        return error NumericErr.DimensionMismatch while u >= self.n.* or v >= self.n.* or forward >= self.m.* or backward >= self.m.*;
+        return self.solve() while not euf.same(u, v);
+        for i in 0usize..self.n.* {
+            let x = (if i == u { 1i128 } else { 0i128 }) - (if i == v { 1i128 } else { 0i128 });
+            return error NumericErr.DomainError while self.original[forward * self.n.* + i].* != Rational.from_int(x)
+                or self.original[backward * self.n.* + i].* != Rational.from_int(-x);
+        }
+        let one = self.tighten<self>(forward, Delta.zero());
+        let two = self.tighten<self>(backward, Delta.zero());
+        let result = self.solve();
+        self.pop<self>(two);
+        self.pop<self>(one);
+        result
+    }
+}
+
+test shared {
+    let terms: Array<Ground, 4> = [Ground.constant(1u32), Ground.constant(2u32), Ground.app(3u32, 0usize, 0usize), Ground.app(3u32, 1usize, 1usize)];
+    let pair: Array<Equality, 1> = [Equality { lhs: 0usize, rhs: 1usize }];
+    let eq = Theory.new(terms.as_slice(), pair.as_slice()).unwrap();
+    let entries: Array<i128, 8> = [0, 0, 1, -1, 0, 0, -1, 1];
+    let matrix = Array<Rational, 8>.from_fn(|j| Rational.from_int(entries[j].*));
+    let db = Lra.new(4usize, matrix.as_slice()).unwrap();
+    let lt = db.tighten<db.ref>(0usize, Delta.upper(Rational.from_int(0i128), true));
+    assert(db.check_shared(eq.ref, 2usize, 3usize, 0usize, 1usize).unwrap());
+    let scope = eq.begin<eq.ref>();
+    eq.assume(0usize);
+    assert(not db.check_shared(eq.ref, 2usize, 3usize, 0usize, 1usize).unwrap());
+    eq.rollback<eq.ref>(scope);
+    assert(db.check_shared(eq.ref, 2usize, 3usize, 0usize, 1usize).unwrap());
+    db.pop<db.ref>(lt);
+}

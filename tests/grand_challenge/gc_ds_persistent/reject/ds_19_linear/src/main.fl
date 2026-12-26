@@ -1,0 +1,10 @@
+use gc_ds_persistent.RetroQueue;
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let h = RetroQueue.new(8usize);
+    let pending = h.begin<h.ref>()! {
+        _ => abort(),
+    }
+    0i32
+}

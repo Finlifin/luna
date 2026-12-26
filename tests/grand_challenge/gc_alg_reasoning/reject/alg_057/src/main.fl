@@ -1,0 +1,11 @@
+use gc_alg_reasoning.{Refinement, Transition}
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let colors: Array<u8, 1> = [0];
+    let first = Refinement.bisimulation(colors.as_slice(), Slice<Transition>.empty()).unwrap();
+    let second = Refinement.bisimulation(colors.as_slice(), Slice<Transition>.empty()).unwrap();
+    let foreign = first.state<first.ref>(0usize).unwrap();
+    let _ = second.color(foreign);
+    0i32
+}

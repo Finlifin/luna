@@ -1,0 +1,178 @@
+use alg_088.{Transport, TransportErr}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+pure comptime fn reference() -> u64 {
+    var best = 100u64;
+    for i in 0..3 {
+        for j in 0..3 {
+            continue while i == j;
+            let k = 3 - i - j;
+            let a = if i == 1 { 2u64 } else { 9u64 }
+            let b = if j == 2 { 2u64 } else { 9u64 }
+            let d = if k == 0 { 2u64 } else { 9u64 }
+            if a + b + d < best {
+                best = a + b + d;
+            }
+        }
+    }
+    best * 1000u64 + best
+}
+
+pub const EXPECTED: u64 = reference();
+
+struct Fixture {}
+
+fn evaluate() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let t = Transport<.A = A, .allocator = alloc>.try_new(3usize)!;
+    let c: Array<f64, 9> = [9.0, 2.0, 9.0, 9.0, 9.0, 2.0, 2.0, 9.0, 9.0];
+    let exact = t.assign(c.as_slice()).unwrap();
+    assert(t.verify_invariants(c.as_slice(), 0.0));
+    let coarse = t.sinkhorn(c.as_slice(), 4.0, 1.0e-12, 8usize).unwrap();
+    let fine = t.sinkhorn(c.as_slice(), 0.005, 1.0e-12, 8usize).unwrap();
+    assert(coarse.cost > fine.cost and (fine.cost - exact).abs() < 1.0e-11);
+    let plan = t.plan();
+    for i in 0usize..3usize {
+        assert((plan[i * 3usize + t.partner(i).unwrap()].* - 1.0).abs() < 1.0e-12);
+    }
+    exact.as(u64) * 1000u64 + (fine.cost + 0.5).as(u64)
+}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(evaluate<A, allocator>())
+    }
+}
+
+struct Sample {
+    cost: Array<f64, 25>,
+    n: usize,
+}
+
+impl Draw for Sample {
+    fn draw() -> #Random !TestErr Self {
+        let x = Array<f64, 25>.from_repeat(0.0);
+        for i in 0usize..25usize {
+            x[i].* = ((Random()# % 29u64).as(i32) - 14i32).as(f64) / 4.0;
+        }
+        Self { cost: x, n: (Random()# % 5u64).as(usize) + 1usize }
+    }
+}
+
+struct Jv {
+    valid: bool,
+}
+
+impl NaiveOracle<Sample, i64> for Jv {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, s: *Sample) -> i64 {
+        let n = s.n.*;
+        let raw = s.cost.as_slice();
+        let c = raw.slice(0usize, n * n).unwrap();
+        let t = Transport.new(n);
+        let best = t.assign(c).unwrap();
+        let soft = t.sinkhorn(c, 2.0, 1.0e-11, 200usize).unwrap();
+        let p = t.plan();
+        var plain = 0.0f64;
+        for i in 0usize..p.len() {
+            plain += p[i].* * c[i].*;
+        }
+        self.valid.* = t.verify_invariants(c, 0.0) and soft.cost + 1.0e-8 >= best and (soft.cost - plain).abs() < 1.0e-10;
+        (best * 4.0).as(i64)
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct Permutations {
+    valid: bool,
+}
+
+impl Permutations {
+    fn visit(s: *Sample, i: usize, used: *Array<bool, 5>) -> i64 {
+        return 0i64 while i == s.n.*;
+        var best = i64.MAX;
+        for j in 0usize..s.n.* {
+            continue while used[j].*;
+            used[j].* = true;
+            let candidate = (s.cost[i * s.n.* + j].* * 4.0).as(i64) + Self.visit(s, i + 1usize, used);
+            used[j].* = false;
+            best = best.min(candidate);
+        }
+        best
+    }
+}
+
+impl NaiveOracle<Sample, i64> for Permutations {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, s: *Sample) -> i64 {
+        let used = Array<bool, 5>.from_repeat(false);
+        let best = Self.visit(s, 0usize, used.ref);
+        var identity = 0i64;
+        for i in 0usize..s.n.* {
+            identity += (4.0 * s.cost[i * s.n.* + i].*).as(i64);
+            if used[i].* {
+                self.valid.* = false;
+            }
+        }
+        self.valid.* = self.valid.* and best <= identity;
+        best
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+pub fn run() -> u64 {
+    let store = scratch_bytes(16384usize);
+    assert(check_allocators(Fixture, store.as_slice()).unwrap() > 0usize);
+    assert(check_oracle(Jv, Permutations, Sample, i64, .label = "ALG-088", .seed = 88u64).unwrap() matches null);
+    let ans: u64 = Fixture.run();
+    assert(ans == EXPECTED);
+    ans
+}
+
+test assignments_against_all_permutations {
+    assert(run() == 6006u64);
+}
+
+test negative_and_repeated_minima {
+    let c: Array<f64, 9> = [-5.0, -5.0, -5.0, -4.0, 0.0, 0.0, -3.0, 1.0, 0.0];
+    let t = Transport.new(3usize);
+    assert(t.partner(1usize) == null);
+    assert(t.assign(c.as_slice()).unwrap() == -9.0);
+    assert(t.verify_invariants(c.as_slice(), 0.0));
+    assert(t.sinkhorn(c.as_slice(), 1.0, 1.0e-13, 1usize) matches error TransportErr.IterationLimit);
+    assert(t.sinkhorn(c.as_slice(), 0.0, 1.0e-13, 1usize) matches error TransportErr.Range);
+    assert(t.assign(Slice<f64>.empty()) matches error TransportErr.Shape);
+}
+
+test exact_large_integer_costs {
+    let c: Array<f64, 4> = [2147483647.0, -2147483648.0, -2147483648.0, 0.0];
+    let t = Transport.new(2usize);
+    assert(t.assign(c.as_slice()).unwrap() == -4294967296.0);
+    assert(t.verify_invariants(c.as_slice(), 0.0));
+    assert(t.partner(0usize).unwrap() == 1usize);
+}
+
+test cooling_recovers_the_primal_cost {
+    let c: Array<f64, 16> = [4.0, 1.0, 3.0, 2.0, 2.0, 0.0, 5.0, 3.0, 3.0, 2.0, 2.0, 7.0, 7.0, 5.0, 0.0, 3.0];
+    let t = Transport.new(4usize);
+    let exact = t.assign(c.as_slice()).unwrap();
+    let temps: Array<f64, 4> = [5.0, 1.0, 0.5, 0.125];
+    var last = f64.MAX;
+    for i in 0usize..4usize {
+        let f = t.sinkhorn(c.as_slice(), temps[i].*, 1.0e-9, 50000usize).unwrap();
+        assert(f.cost < last and f.cost + 1.0e-7 >= exact);
+        last = f.cost;
+    }
+    assert(last - exact < 0.05);
+}

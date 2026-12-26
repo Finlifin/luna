@@ -1,0 +1,11 @@
+use gc_ds_graphs.EulerForest;
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let values: Array<u64, 2> = [1, 2];
+    let a = EulerForest.build(values.as_slice());
+    let b = EulerForest.build(values.as_slice());
+    let edge = a.link<a.ref>(0usize, 1usize).unwrap();
+    let _ = b.cut(edge);
+    0i32
+}

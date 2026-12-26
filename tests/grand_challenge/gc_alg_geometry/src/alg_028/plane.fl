@@ -1,0 +1,284 @@
+use alg_028.GeometryErr;
+use std.mem.deliver_domain_alloc;
+use std.prelude.*;
+
+pub struct PlanePoint {
+    pub x: i32,
+    pub y: i32,
+}
+
+derive Clone, Copy, Eq for PlanePoint;
+
+impl PlanePoint {
+    pure fn before(self, b: Self) -> bool = self.x < b.x or (self.x == b.x and self.y < b.y);
+    pure fn dx(self, b: Self) -> i128 = b.x.as(i128) - self.x.as(i128);
+    pure fn dy(self, b: Self) -> i128 = b.y.as(i128) - self.y.as(i128);
+    pure fn dot(self, b: Self, p: Self) -> i128 = self.dx(b) * self.dx(p) + self.dy(b) * self.dy(p);
+    pure fn cross(self, b: Self, p: Self) -> i128 = self.dx(b) * self.dy(p) - self.dy(b) * self.dx(p);
+
+    pub pure fn squared(self, b: Self) -> result: i128
+    where
+        ensures result >= 0i128,
+    {
+        self.dot(b, b)
+    }
+}
+
+fn sink(a: Slice<PlanePoint>, root: usize, n: usize) {
+    var i = root;
+    let p = a[i].*;
+    while i < n / 2usize {
+        var j = i * 2usize + 1usize;
+        if j + 1usize < n and a[j].*.before(a[j + 1usize].*) {
+            j += 1usize;
+        }
+        break while not p.before(a[j].*);
+        a[i].* = a[j].*;
+        i = j;
+    }
+    a[i].* = p;
+}
+
+fn unique(points: Slice<PlanePoint>) -> usize {
+    var n = points.len();
+    var i = n / 2usize;
+    while i > 0usize {
+        i -= 1usize;
+        sink(points, i, n);
+    }
+    while n > 1usize {
+        n -= 1usize;
+        let p = points[n].*;
+        points[n].* = points[0usize].*;
+        points[0usize].* = p;
+        sink(points, 0usize, n);
+    }
+    for j in 1usize..points.len() {
+        if points[j].* != points[n - 1usize].* {
+            points[n].* = points[j].*;
+            n += 1usize;
+        }
+    }
+    n
+}
+
+-- The upper chain starts at the final point of the lower chain.
+fn append(points: Slice<PlanePoint>, size: usize, floor: usize, p: PlanePoint) -> usize {
+    var n = size;
+    while n >= floor + 2usize and points[n - 2usize].*.cross(points[n - 1usize].*, p) <= 0i128 {
+        n -= 1usize;
+    }
+    points[n].* = p;
+    n + 1usize
+}
+
+-- Each factor is below 2^66. Carry in base 2^34, then compare the
+-- product as two limbs separated at bit 102.
+struct Product {
+    high: u128,
+    low: u128,
+}
+
+impl Product {
+    pure fn of(x: i128, y: i128, z: i128) -> Self {
+        let radix = 17179869184u128;
+        let a = x.as(u128) % radix;
+        let b = y.as(u128) % radix;
+        let c = z.as(u128) % radix;
+        let u = x.as(u128) / radix;
+        let v = y.as(u128) / radix;
+        let w = z.as(u128) / radix;
+        let t0 = a * b * c;
+        let t1 = u * b * c + a * v * c + a * b * w + t0 / radix;
+        let t2 = u * v * c + u * b * w + a * v * w + t1 / radix;
+        let t3 = u * v * w + t2 / radix;
+        Self { high: t3, low: (t2 % radix * radix + t1 % radix) * radix + t0 % radix }
+    }
+
+    pure fn less(self, b: Self) -> bool = self.high < b.high or (self.high == b.high and self.low < b.low);
+}
+
+-- In homogeneous coordinates along a->b and its left normal, the
+-- enclosure is [lo, hi] x [0, height], with unit 1 / |b-a|.
+pub struct Rectangle {
+    pub a: PlanePoint,
+    pub b: PlanePoint,
+    pub lo: i128,
+    pub hi: i128,
+    pub height: i128,
+}
+
+derive Clone, Copy for Rectangle;
+
+impl Rectangle {
+    pure fn den(self) -> i128 = self.a.squared(self.b).max(1i128);
+    pure fn span(self) -> i128 = self.hi - self.lo;
+    pub pure fn width(self) -> f64 = self.height.as(f64) / self.den().as(f64).sqrt();
+    pub pure fn area(self) -> f64 = self.span().as(f64) * self.height.as(f64) / self.den().as(f64);
+    pub pure fn perimeter(self) -> f64 = 2.0f64 * (self.span() + self.height).as(f64) / self.den().as(f64).sqrt();
+
+    pure fn narrower(self, r: Self) -> bool {
+        Product.of(self.height, self.height, r.den()).less(Product.of(r.height, r.height, self.den()))
+    }
+
+    pure fn smaller(self, r: Self) -> bool {
+        Product.of(self.span(), self.height, r.den()).less(Product.of(r.span(), r.height, self.den()))
+    }
+
+    pure fn shorter(self, r: Self) -> bool {
+        let a = self.span() + self.height;
+        let b = r.span() + r.height;
+        Product.of(a, a, r.den()).less(Product.of(b, b, self.den()))
+    }
+
+    pub fn contains(self, p: PlanePoint) -> bool {
+        return p == self.a while self.a == self.b;
+        let x = self.a.dot(self.b, p);
+        let y = self.a.cross(self.b, p);
+        self.lo <= x and x <= self.hi and 0i128 <= y and y <= self.height
+    }
+
+    fn tight(self, points: Slice<PlanePoint>) -> bool {
+        var l = false;
+        var h = false;
+        var t = false;
+        var a = false;
+        var b = false;
+        for i in 0usize..points.len() {
+            let p = points[i].*;
+            return false while not self.contains(p);
+            l = l or self.a.dot(self.b, p) == self.lo;
+            h = h or self.a.dot(self.b, p) == self.hi;
+            t = t or self.a.cross(self.b, p) == self.height;
+            a = a or self.a == p;
+            b = b or self.b == p;
+        }
+        l and h and t and a and b
+    }
+}
+
+pub struct Calipers {
+    pub first: PlanePoint,
+    pub second: PlanePoint,
+    pub narrow: Rectangle,
+    pub area: Rectangle,
+    pub perimeter: Rectangle,
+    pub vertices: usize,
+}
+
+impl Calipers {
+    pub fn diameter2(*self) -> i128 = self.first.*.squared(self.second.*);
+
+    fn consider(*self, p: PlanePoint, q: PlanePoint) {
+        if p.squared(q) > self.diameter2() {
+            self.first.* = p;
+            self.second.* = q;
+        }
+    }
+
+    pub fn verify_invariants(*self, points: Slice<PlanePoint>) -> bool {
+        var first = false;
+        var second = false;
+        for i in 0usize..points.len() {
+            let p = points[i].*;
+            first = first or p == self.first.*;
+            second = second or p == self.second.*;
+            return false while p.squared(self.first.*) > self.diameter2() or p.squared(self.second.*) > self.diameter2();
+        }
+        first and second and self.narrow.*.tight(points) and self.area.*.tight(points) and self.perimeter.*.tight(points)
+    }
+
+    pub fn solve(data: Slice<PlanePoint>) -> !DecideAllocErr(allocator) !GeometryErr Self
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_domain_alloc<allocator>(GeometryErr, Self.try_solve<A, allocator>(data))
+    }
+
+    pub fn try_solve(data: Slice<PlanePoint>) -> ![AllocErr, GeometryErr] Self where A :- Allocator, quote alloc: lift *A {
+        return error GeometryErr.EmptyInput while data.len() == 0usize;
+        let sorted = Vec<PlanePoint, .A = A, .allocator = alloc>.try_with_capacity(data.len())!;
+        sorted.try_extend_from_slice(data)!;
+        let n = unique(sorted.as_slice());
+        let count = n.checked_add(2usize).ok_or(AllocErr.InvalidLayout)!;
+        let hull = Vec<PlanePoint, .A = A, .allocator = alloc>.try_with_capacity(count)!;
+        for i in 0usize..count {
+            hull.try_push(sorted[0usize].*)!;
+        }
+        let points = hull.as_slice();
+        var h = 0usize;
+        for i in 0usize..n {
+            h = append(points, h, 0usize, sorted[i].*);
+        }
+        if n > 1usize {
+            let floor = h - 1usize;
+            var i = n - 1usize;
+            while i > 0usize {
+                i -= 1usize;
+                h = append(points, h, floor, sorted[i].*);
+            }
+            h -= 1usize;
+        }
+        let answer = Self.sweep(points, h);
+        assert(answer.verify_invariants(data));
+        answer
+    }
+
+    fn sweep(points: Slice<PlanePoint>, h: usize) -> Self {
+        let start = points[0usize].*;
+        let next = points[1usize].*;
+        var top = 0usize;
+        var left = 0usize;
+        var right = 0usize;
+        for i in 1usize..h {
+            let p = points[i].*;
+            if start.cross(next, p) > start.cross(next, points[top].*) {
+                top = i;
+            }
+            if start.dot(next, p) < start.dot(next, points[left].*) {
+                left = i;
+            }
+            if start.dot(next, p) > start.dot(next, points[right].*) {
+                right = i;
+            }
+        }
+        let flat = Rectangle { a: start, b: start, lo: 0i128, hi: 0i128, height: 0i128 }
+        var answer = Self { first: start, second: start, narrow: flat, area: flat, perimeter: flat, vertices: h }
+        for i in 0usize..h {
+            let a = points[i].*;
+            let b = points[(i + 1usize) % h].*;
+            while a.cross(b, points[(top + 1usize) % h].*) > a.cross(b, points[top].*) {
+                top = (top + 1usize) % h;
+            }
+            while a.dot(b, points[(left + 1usize) % h].*) < a.dot(b, points[left].*) {
+                left = (left + 1usize) % h;
+            }
+            while a.dot(b, points[(right + 1usize) % h].*) > a.dot(b, points[right].*) {
+                right = (right + 1usize) % h;
+            }
+            let height = a.cross(b, points[top].*);
+
+            -- Parallel opposite edges can yield two antipodal vertices.
+            for j in 0usize..3usize {
+                let p = points[(top + h + j - 1usize) % h].*;
+                if a.cross(b, p) == height {
+                    answer.consider(a, p);
+                    answer.consider(b, p);
+                }
+            }
+            let r = Rectangle { a: a, b: b, lo: a.dot(b, points[left].*), hi: a.dot(b, points[right].*), height: height }
+            if i == 0usize or r.narrower(answer.narrow) {
+                answer.narrow = r;
+            }
+            if i == 0usize or r.smaller(answer.area) {
+                answer.area = r;
+            }
+            if i == 0usize or r.shorter(answer.perimeter) {
+                answer.perimeter = r;
+            }
+        }
+        answer
+    }
+}

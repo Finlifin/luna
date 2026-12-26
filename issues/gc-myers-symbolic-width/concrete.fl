@@ -1,0 +1,8 @@
+fn low_bit() -> bool
+{
+    let zero: BitVec<31> = 0;
+    let ones = not zero;
+    ones[0usize] == 1
+}
+
+pub fn main() -> i32 = if low_bit() { 0i32 } else { 1i32 }

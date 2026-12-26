@@ -1,0 +1,311 @@
+use avl.Bucket;
+use ds_11.Id;
+use std.collections.HashMap;
+use std.mem.alloc_effect;
+use std.prelude.*;
+
+-- The x-fast directory stores the first and last fence for each prefix.
+-- Include the prefix length in its hash key, so leading zeros remain distinct.
+struct Span {
+    first: Id,
+    last: Id,
+}
+
+derive Clone, Copy for Span;
+
+pure fn prefix(key: u64, length: u32) -> u128 {
+    (length'bitvec ++ key'bitvec.shr(64u32 - length)).as(u128)
+}
+
+pub struct YFastTrie
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private directory: HashMap<u128, Span, .A = A, .allocator = allocator>,
+    private leaves: Vec<Bucket, .A = A, .allocator = allocator>,
+    private free: ?Id,
+    private size: usize,
+}
+
+impl YFastTrie<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn new() -> Self {
+        Self {
+            directory: HashMap<u128, Span, .A = A, .allocator = alloc>.new(),
+            leaves: Vec<Bucket, .A = A, .allocator = alloc>.new(),
+            free: null,
+            size: 0usize,
+        }
+    }
+
+    pub fn len(*self) -> usize = self.size.*;
+
+    -- The fence at zero covers every key before the first split. Other
+    -- fences stay fixed even when their original value is removed.
+    fn locate(*self, key: u64) -> Id {
+        var lo = 0u32;
+        var hi = 65u32;
+        while hi - lo > 1u32 {
+            let mid = (lo + hi) / 2u32;
+            if self.directory.contains_key(prefix(key, mid)) {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
+        }
+        let range = self.directory.get(prefix(key, lo)).unwrap();
+        if self.leaves[range.first.index()].fence.* > key { self.leaves[range.first.index()].prev.*.unwrap() } else { range.last }
+    }
+
+    pub fn contains(*self, key: u64) -> bool {
+        self.len() > 0usize and self.leaves[self.locate(key).index()].contains(key)
+    }
+
+    fn neighbor(*self, key: u64, after: bool) -> ?u64 {
+        return null while self.len() == 0usize;
+        let b = self.leaves[self.locate(key).index()];
+        if b.search(key, after, false) is hit? do {
+            return hit;
+        }
+        let adjacent = if after { b.next.* } else { b.prev.* }
+        let id? = adjacent else { return null; }
+        let other = self.leaves[id.index()];
+        other.extreme(other.root.*.unwrap(), not after)
+    }
+
+    pub fn predecessor(*self, key: u64) -> ?u64 = self.neighbor(key, false);
+    pub fn successor(*self, key: u64) -> ?u64 = self.neighbor(key, true);
+
+    fn publish(*self, id: Id) {
+        let key = self.leaves[id.index()].fence.*;
+        for level in 0u32..65u32 {
+            let code = prefix(key, level);
+            if self.directory.get_mut(code.ref) is span? do {
+                if key < self.leaves[span.first.*.index()].fence.* {
+                    span.first.* = id;
+                }
+                if key > self.leaves[span.last.*.index()].fence.* {
+                    span.last.* = id;
+                }
+            } else {
+                let _ = self.directory.try_insert(code, Span { first: id, last: id }).unwrap();
+            }
+        }
+    }
+
+    fn withdraw(*self, id: Id) {
+        let leaf = self.leaves[id.index()];
+        for level in 0u32..65u32 {
+            let code = prefix(leaf.fence.*, level);
+            let span = self.directory.get(code).unwrap();
+            when {
+                span.first.index() == span.last.index() => {
+                    let _ = self.directory.remove(code);
+                },
+                span.first.index() == id.index() => {
+                    self.directory.get_mut(code.ref).unwrap().first.* = leaf.next.*.unwrap();
+                },
+                span.last.index() == id.index() => {
+                    self.directory.get_mut(code.ref).unwrap().last.* = leaf.prev.*.unwrap();
+                },
+                else => {},
+            }
+        }
+    }
+
+    fn fresh(*self) -> !AllocErr Id {
+        if self.free.* is id? do {
+            self.free.* = self.leaves[id.index()].next.*;
+            self.leaves[id.index()].next.* = null;
+            return id;
+        }
+        return error AllocErr.InvalidLayout while self.leaves.len() >= 0xFFFF_FFFFusize;
+        let id = Id.at(self.leaves.len().as(u32));
+        self.leaves.try_push(Bucket.empty())!;
+        id
+    }
+
+    fn move_extreme(*self, from: Id, to: Id, last: bool) {
+        let source = self.leaves[from.index()];
+        let key = source.extreme(source.root.*.unwrap(), last);
+        source.erase(key);
+        self.leaves[to.index()].add(key);
+    }
+
+    fn split(*self, left: Id, right: Id) {
+        for i in 0usize..32usize {
+            self.move_extreme(left, right, true);
+        }
+        let b = self.leaves[right.index()];
+        b.fence.* = b.extreme(b.root.*.unwrap(), false);
+        b.prev.* = left;
+        b.next.* = self.leaves[left.index()].next.*;
+        if b.next.* is next? do {
+            self.leaves[next.index()].prev.* = right;
+        }
+        self.leaves[left.index()].next.* = right;
+        self.publish(right);
+    }
+
+    pub fn try_insert(*self, key: u64) -> !AllocErr bool
+    where
+        outcomes modify(self) and alloc_effect(alloc) and kill(self.directory.buffer(), self.leaves.buffer()),
+    {
+        return false while self.contains(key);
+        if self.leaves.len() == 0usize {
+            self.directory.try_reserve(65usize)!;
+            let first = self.fresh()!;
+            self.publish(first);
+        }
+        var target = self.locate(key);
+        if self.leaves[target.index()].len() == 64usize {
+            self.directory.try_reserve(65usize)!;
+            let right = self.fresh()!;
+            self.split(target, right);
+            if key >= self.leaves[right.index()].fence.* {
+                target = right;
+            }
+        }
+        self.leaves[target.index()].add(key);
+        self.size.* += 1usize;
+        true
+    }
+
+    pub fn insert(*self, key: u64) -> !DecideAllocErr(alloc) bool
+    where
+        outcomes modify(self) and alloc_effect(alloc) and kill(self.directory.buffer(), self.leaves.buffer()),
+    {
+        deliver_alloc<alloc>(self.try_insert(key))
+    }
+
+    -- Rebalance only after crossing the lower bound. Merging into at
+    -- most 48 keys leaves headroom before the next 64-key split.
+    fn repair(*self, left: Id, right: Id) {
+        self.withdraw(right);
+        let total = self.leaves[left.index()].len() + self.leaves[right.index()].len();
+        let target = if total <= 48usize { total } else { total / 2usize }
+        while self.leaves[left.index()].len() < target {
+            self.move_extreme(right, left, false);
+        }
+        while self.leaves[left.index()].len() > target {
+            self.move_extreme(left, right, true);
+        }
+        let b = self.leaves[right.index()];
+        if b.len() > 0usize {
+            b.fence.* = b.extreme(b.root.*.unwrap(), false);
+            self.publish(right);
+        } else {
+            self.leaves[left.index()].next.* = b.next.*;
+            if b.next.* is next? do {
+                self.leaves[next.index()].prev.* = left;
+            }
+            b.next.* = self.free.*;
+            b.prev.* = null;
+            self.free.* = right;
+        }
+    }
+
+    pub fn try_remove(*self, key: u64) -> !AllocErr bool
+    where
+        outcomes modify(self) and alloc_effect(alloc) and kill(self.directory.buffer()),
+    {
+        return false while not self.contains(key);
+        let id = self.locate(key);
+        let leaf = self.leaves[id.index()];
+        let left: ?Id = if leaf.next.* == null { leaf.prev.* } else { id }
+        let right: ?Id = if leaf.next.* == null { id } else { leaf.next.* }
+        let rebalance = leaf.len() == 16usize and left != null;
+        if rebalance {
+            let combined = self.leaves[left.unwrap().index()].len() + self.leaves[right.unwrap().index()].len();
+            if combined > 49usize {
+                -- A replacement fence may introduce 65 new prefixes.
+                self.directory.try_reserve(65usize)!;
+            }
+        }
+        leaf.erase(key);
+        self.size.* -= 1usize;
+        if rebalance {
+            self.repair(left.unwrap(), right.unwrap());
+        }
+        true
+    }
+
+    pub fn remove(*self, key: u64) -> !DecideAllocErr(alloc) bool
+    where
+        outcomes modify(self) and alloc_effect(alloc) and kill(self.directory.buffer()),
+    {
+        deliver_alloc<alloc>(self.try_remove(key))
+    }
+
+    -- A prefix starts and ends exactly once in the ordered fence chain.
+    -- Checking both endpoints plus the distinct count detects stale entries.
+    pub fn verify_invariants(*self) -> bool {
+        return self.directory.is_empty() and self.len() == 0usize and self.free.* == null while self.leaves.len() == 0usize;
+        var live = 0usize;
+        var keys = 0usize;
+        var prefixes = 0usize;
+        var previous: ?Id = null;
+        var it: ?Id = Id.at(0u32);
+        while it is id? do {
+            live += 1usize;
+            return false while live > self.leaves.len() or id.index() >= self.leaves.len();
+            let b = self.leaves[id.index()];
+            return false while not b.verify_invariants();
+            let fence = b.fence.*;
+            let next = b.next.*;
+            if previous is prev? do {
+                return false while b.prev.* == null or b.prev.*.unwrap().index() != prev.index();
+                return false while fence <= self.leaves[prev.index()].fence.*;
+            } else {
+                return false while fence != 0u64 or b.prev.* != null;
+            }
+            return false while (previous != null or next != null) and b.len() < 16usize;
+            if b.root.* is root? do {
+                return false while b.extreme(root, false) < fence;
+                if next is tail? do {
+                    return false while tail.index() >= self.leaves.len() or b.extreme(root, true) >= self.leaves[tail.index()].fence.*;
+                }
+            }
+            for level in 0u32..65u32 {
+                let code = prefix(fence, level);
+                let range? = self.directory.get(code) else { return false; }
+                let first = previous == null or prefix(self.leaves[previous.unwrap().index()].fence.*, level) != code;
+                let last = next == null or prefix(self.leaves[next.unwrap().index()].fence.*, level) != code;
+                if first {
+                    prefixes += 1usize;
+                }
+                return false while first != (range.first.index() == id.index()) or last != (range.last.index() == id.index());
+            }
+            keys += b.len();
+            previous = id;
+            it = next;
+        }
+        it = self.free.*;
+        while it is id? do {
+            live += 1usize;
+            return false while live > self.leaves.len() or id.index() >= self.leaves.len();
+            let b = self.leaves[id.index()];
+            return false while b.len() != 0usize or b.root.* != null;
+            it = b.next.*;
+        }
+        keys == self.len() and live == self.leaves.len() and prefixes == self.directory.len()
+    }
+}
+
+test split_merge {
+    let t = YFastTrie.new();
+    for i in 0u64..130u64 {
+        assert(t.insert(i));
+        assert(t.contains(i));
+        assert(t.verify_invariants());
+    }
+    for i in 0u64..130u64 {
+        if i < 129u64 {
+            assert(t.successor(i).unwrap() == i + 1u64);
+        }
+        assert(t.remove(i));
+        assert(t.verify_invariants());
+    }
+    assert(t.insert(0u64));
+}

@@ -1,0 +1,129 @@
+use alg_097.Bank;
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+use std.runtime.StackPool;
+use std.runtime.{BoundedStackPool, StackPoolErr}
+
+pure comptime fn account() -> u64 {
+    var sum = 0u64;
+    for i in 0usize..3usize {
+        sum += 100u64;
+    }
+    sum + 2u64 * 4u64 + 3u64
+}
+
+pub const EXPECTED: u64 = account();
+
+struct Fixture {}
+
+impl Fixture {
+    fn simulate() -> !AllocErr u64
+    where
+        A: Type,
+        requires A :- Allocator,
+        quote a: lift *A,
+    {
+        let db = Bank<.A = A, .allocator = a>.new(3usize)!;
+        let allocated = unsafe { BoundedStackPool<65536usize, .A = A, .allocator = a>.new(6usize) }! {
+            StackPoolErr.OutOfMemory => return error AllocErr.OutOfMemory,
+            _ => unreachable(),
+        }
+        let slot = allocated.acquire_stack(65536usize)! {
+            _ => unreachable(),
+        }
+        assert(allocated.active_slots() == 1usize and slot.size_bytes() >= 65536usize);
+        unsafe {
+            allocated.release_stack(slot);
+        }
+        assert(allocated.active_slots() == 0usize);
+        let pool = unsafe { BoundedStackPool<65536usize>.new(6usize) }.unwrap();
+        let cut = db.run_on(pool.ref, 10u64, 1usize, 99u64);
+        assert(pool.active_slots() == 0usize);
+        let report = cut.commit();
+        assert(report.in_flight > 0u64 and db.verify_invariants());
+        report.local + report.in_flight + report.transfers.as(u64) + report.cleanups.as(u64)
+    }
+}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(Self.simulate<A, allocator>())
+    }
+}
+
+struct Schedule {
+    hops: usize,
+    amount: u64,
+    initiator: usize,
+    order: u64,
+}
+
+impl Draw for Schedule {
+    fn draw() -> #Random !TestErr Self {
+        Self { hops: (Random()# % 8u64).as(usize), amount: Random()# % 50u64, initiator: (Random()# % 3u64).as(usize), order: Random()# }
+    }
+}
+
+struct Live {
+    valid: bool,
+}
+
+impl NaiveOracle<Schedule, u64> for Live {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, s: *Schedule) -> u64 {
+        let db = Bank.new(s.hops.*);
+        let pool = unsafe { BoundedStackPool<65536usize>.new(6usize) }.unwrap();
+        let cut = db.run_on(pool.ref, s.amount.*, s.initiator.*, s.order.*);
+        assert(pool.active_slots() == 0usize);
+        let record = cut.commit();
+        self.valid.* = db.verify_invariants() and record.signals == record.transfers;
+        var balances = 0u64;
+        for i in 0usize..3usize {
+            balances = balances * 301u64 + db.actors[i].coins.*;
+        }
+        balances * 1000u64 + record.local + record.in_flight + record.transfers.as(u64)
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct Ledger {
+    valid: bool,
+}
+
+impl NaiveOracle<Schedule, u64> for Ledger {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, s: *Schedule) -> u64 {
+        let balances = Array<u64, 3>.from_repeat(100u64);
+        balances[0usize].* -= 2u64 * s.amount.* + 1u64;
+        balances[(1usize + s.hops.*) % 3usize].* += s.amount.*;
+        balances[(2usize + s.hops.*) % 3usize].* += s.amount.* + 1u64;
+        self.valid.* = balances[0usize].* + balances[1usize].* + balances[2usize].* == 300u64;
+        let code = (balances[0usize].* * 301u64 + balances[1usize].*) * 301u64 + balances[2usize].*;
+        code * 1000u64 + 300u64 + 2u64 * (s.hops.*.as(u64) + 1u64)
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+pub fn run() -> u64 {
+    let scratch = scratch_bytes(1048576usize);
+    assert(check_allocators(Fixture, scratch.as_slice()).unwrap() > 0usize);
+    assert(check_oracle(Live, Ledger, Schedule, u64, .seed = 97u64, .label = "ALG-097").unwrap() matches null);
+    let value = Fixture.run();
+    assert(value == EXPECTED);
+    value
+}
+
+test random_schedules {
+    assert(run() == 311u64);
+}

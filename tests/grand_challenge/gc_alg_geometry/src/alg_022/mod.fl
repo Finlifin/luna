@@ -1,0 +1,344 @@
+use alg_028.PlanePoint;
+use alg_028.plane.unique;
+use gc_ds_spatial.Embedding;
+use std.mem.deliver_domain_alloc;
+use std.prelude.*;
+pub use predicates.PredicateStats;
+pub use suite.{EXPECTED, run}
+
+pub enum TriangulationErr {
+    IndexSpace,
+    NotInsideTriangle,
+}
+
+derive Clone, Copy, Eq, Debug for TriangulationErr;
+
+struct Quad {
+    src: usize,
+    dst: usize,
+    next: Array<usize, 4>,
+    live: bool,
+    free: ?usize,
+}
+
+derive Clone, Copy for Quad;
+
+fn sym(e: usize) -> usize = e / 4usize * 4usize + (e + 2usize) % 4usize;
+fn rot(e: usize) -> usize = e / 4usize * 4usize + (e + 1usize) % 4usize;
+
+struct Ends {
+    left: usize,
+    right: usize,
+}
+
+pub struct Delaunay
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private sites: Vec<PlanePoint, .A = A, .allocator = allocator>,
+    private edges: Vec<Quad, .A = A, .allocator = allocator>,
+    private unused: ?usize,
+    private stats: PredicateStats,
+    private swaps: usize,
+}
+
+impl Delaunay<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn build(points: Slice<PlanePoint>, .interior: ?PlanePoint = null) -> !DecideAllocErr(alloc) !TriangulationErr Self {
+        deliver_domain_alloc<alloc>(TriangulationErr, Self.try_build(points, .interior = interior))
+    }
+
+    pub fn try_build(points: Slice<PlanePoint>, .interior: ?PlanePoint = null) -> ![AllocErr, TriangulationErr] Self {
+        let n = points.len();
+        return error TriangulationErr.IndexSpace while n > 0x0aaaaaaausize;
+        let mesh = Self {
+            sites: Vec<PlanePoint, .A = A, .allocator = alloc>.try_with_capacity(n + 1usize)!,
+            edges: Vec<Quad, .A = A, .allocator = alloc>.try_with_capacity(3usize * n)!,
+            unused: null,
+            stats: PredicateStats.new(),
+            swaps: 0usize,
+        }
+        for i in 0usize..n {
+            mesh.sites.try_push(points[i].*)!;
+        }
+        if n > 1usize {
+            let count = unique(mesh.sites.as_slice());
+            mesh.sites.truncate(count);
+            if count > 1usize {
+                let _ = mesh.divide(0usize, count)!;
+            }
+        }
+        if interior != null {
+            mesh.insert(interior)!;
+        }
+        mesh
+    }
+
+    pub fn point_count(*self) -> usize = self.sites.len();
+    pub fn flips(*self) -> usize = self.swaps.*;
+    pub fn predicates(*self) -> PredicateStats = self.stats.*;
+
+    fn site(*self, i: usize) -> PlanePoint = self.sites[i].*;
+    fn org(*self, e: usize) -> usize = if e % 4usize == 0usize { self.edges[e / 4usize].src.* } else { self.edges[e / 4usize].dst.* }
+    fn dest(*self, e: usize) -> usize = self.org(sym(e));
+    fn next(*self, e: usize) -> usize = self.edges[e / 4usize].next[e % 4usize].*;
+    fn prev(*self, e: usize) -> usize = rot(self.next(rot(e)));
+    fn left(*self, e: usize) -> usize = rot(self.next(sym(rot(e))));
+    fn side(*self, e: usize, p: usize) -> i32 = self.stats.orient(self.site(self.org(e)), self.site(self.dest(e)), self.site(p));
+
+    fn inside(*self, a: usize, b: usize, c: usize, d: usize) -> !AllocErr bool {
+        let s = self.stats.circle<A, alloc>(self.site(a), self.site(b), self.site(c), self.site(d))!;
+        s > 0i32
+    }
+
+    fn edge(*self, a: usize, b: usize) -> !AllocErr usize {
+        let slot = self.unused.*.unwrap_or(self.edges.len());
+        let e = 4usize * slot;
+        let quad = Quad { src: a, dst: b, next: [e, e + 3usize, e + 2usize, e + 1usize], live: true, free: null }
+        if slot < self.edges.len() {
+            self.unused.* = self.edges[slot].free.*;
+            self.edges[slot].* = quad;
+        } else {
+            self.edges.try_push(quad)!;
+        }
+        e
+    }
+
+    fn exchange(*self, a: usize, b: usize) {
+        let first = self.next(a);
+        self.edges[a / 4usize].next[a % 4usize].* = self.next(b);
+        self.edges[b / 4usize].next[b % 4usize].* = first;
+    }
+
+    fn splice(*self, a: usize, b: usize) {
+        self.exchange(rot(self.next(a)), rot(self.next(b)));
+        self.exchange(a, b);
+    }
+
+    fn connect(*self, a: usize, b: usize) -> !AllocErr usize {
+        let e = self.edge(self.dest(a), self.org(b))!;
+        self.splice(e, self.left(a));
+        self.splice(sym(e), b);
+        e
+    }
+
+    fn remove(*self, e: usize) {
+        self.splice(e, self.prev(e));
+        self.splice(sym(e), self.prev(sym(e)));
+        self.edges[e / 4usize].live.* = false;
+        self.edges[e / 4usize].free.* = self.unused.*;
+        self.unused.* = e / 4usize;
+    }
+
+    fn divide(*self, lo: usize, hi: usize) -> !AllocErr Ends {
+        if hi - lo <= 3usize {
+            let a = self.edge(lo, lo + 1usize)!;
+            return Ends { left: a, right: sym(a) } while hi - lo == 2usize;
+            let b = self.edge(lo + 1usize, lo + 2usize)!;
+            self.splice(sym(a), b);
+            let side = self.side(a, lo + 2usize);
+            if side != 0i32 {
+                let c = self.connect(b, a)!;
+                return Ends { left: sym(c), right: c } while side < 0i32;
+            }
+            return Ends { left: a, right: sym(b) }
+        }
+        let mid = (lo + hi) / 2usize;
+        let l = self.divide(lo, mid)!;
+        let r = self.divide(mid, hi)!;
+        var a = l.right;
+        var b = r.left;
+        while true {
+            if self.side(a, self.org(b)) > 0i32 {
+                a = self.left(a);
+            } else if self.side(b, self.org(a)) < 0i32 {
+                b = self.next(sym(b));
+            } else {
+                break;
+            }
+        }
+        var base = self.connect(sym(b), a)!;
+        let leftmost = if self.org(a) == self.org(l.left) { sym(base) } else { l.left }
+        let rightmost = if self.org(b) == self.org(r.right) { base } else { r.right }
+        while true {
+            let lc = self.candidate(base, true)!;
+            let rc = self.candidate(base, false)!;
+            let l_ok = self.side(base, self.dest(lc)) < 0i32;
+            let r_ok = self.side(base, self.dest(rc)) < 0i32;
+            break while not l_ok and not r_ok;
+            let take_right = not l_ok or (r_ok and self.inside(self.dest(lc), self.org(lc), self.org(rc), self.dest(rc))!);
+            base = if take_right { self.connect(rc, sym(base))! } else { self.connect(sym(base), sym(lc))! }
+        }
+        Ends { left: leftmost, right: rightmost }
+    }
+
+    fn candidate(*self, base: usize, left_side: bool) -> !AllocErr usize {
+        var e = if left_side { self.next(sym(base)) } else { self.prev(base) }
+        if self.side(base, self.dest(e)) < 0i32 {
+            while true {
+                let next = if left_side { self.next(e) } else { self.prev(e) }
+                let blocked = self.inside(self.dest(base), self.org(base), self.dest(e), self.dest(next))!;
+                break while not blocked;
+                self.remove(e);
+                e = next;
+            }
+        }
+        e
+    }
+
+    fn flip(*self, e: usize) {
+        let a = self.prev(e);
+        let b = self.prev(sym(e));
+        self.splice(e, a);
+        self.splice(sym(e), b);
+        self.splice(e, self.left(a));
+        self.splice(sym(e), self.left(b));
+        self.edges[e / 4usize].src.* = self.dest(a);
+        self.edges[e / 4usize].dst.* = self.dest(b);
+        self.swaps.* += 1usize;
+    }
+
+    fn triangular(*self, e: usize) -> bool {
+        let n = self.left(e);
+        self.left(self.left(n)) == e and self.side(e, self.dest(n)) > 0i32
+    }
+
+    fn locate(*self, p: usize) -> ?usize {
+        for i in 0usize..self.edges.len() {
+            continue while not self.edges[i].live.*;
+            for j in 0usize..2usize {
+                let e = 4usize * i + 2usize * j;
+                continue while not self.triangular(e);
+                let b = self.left(e);
+                if self.side(e, p) > 0i32 and self.side(b, p) > 0i32 and self.side(self.left(b), p) > 0i32 {
+                    return e;
+                }
+            }
+        }
+        null
+    }
+
+    fn insert(*self, point: PlanePoint) -> ![AllocErr, TriangulationErr] void {
+        let p = self.sites.len();
+        self.sites.try_push(point)!;
+        let e? = self.locate(p) else { return error TriangulationErr.NotInsideTriangle; }
+        let b = self.left(e);
+        let c = self.left(b);
+        let ray = self.edge(self.org(e), p)!;
+        self.splice(ray, e);
+        let second = self.connect(e, sym(ray))!;
+        let _ = self.connect(b, sym(second))!;
+        let work = Vec<usize, .A = A, .allocator = alloc>.new();
+        work.try_push(e)!;
+        work.try_push(b)!;
+        work.try_push(c)!;
+        while true {
+            let edge? = work.pop() else { break; }
+            let q = edge / 4usize * 4usize;
+            continue while not self.triangular(q) or not self.triangular(sym(q));
+            let r = self.left(q);
+            let s = self.left(sym(q));
+            let illegal = self.inside(self.org(q), self.dest(q), self.dest(r), self.dest(s))!;
+            continue while not illegal;
+            work.try_push(r)!;
+            work.try_push(s)!;
+            work.try_push(self.left(r))!;
+            work.try_push(self.left(s))!;
+            self.flip(q);
+        }
+    }
+
+    pub fn edge_count(*self) -> usize {
+        var count = 0usize;
+        for i in 0usize..self.edges.len() {
+            if self.edges[i].live.* {
+                count += 1usize;
+            }
+        }
+        count
+    }
+
+    pub fn contains_edge(*self, a: PlanePoint, b: PlanePoint) -> bool {
+        for i in 0usize..self.edges.len() {
+            let row = self.edges[i].*;
+            continue while not row.live;
+            let u = self.site(row.src);
+            let v = self.site(row.dst);
+            return true while (u == a and v == b) or (u == b and v == a);
+        }
+        false
+    }
+
+    pub fn verify_invariants(*self) -> !DecideAllocErr(alloc) bool {
+        deliver_alloc<alloc>(self.try_verify())
+    }
+
+    pub fn try_verify(*self) -> !AllocErr bool {
+        var triples = 0usize;
+        let n = self.sites.len();
+        return self.edge_count() == 0usize while n < 2usize;
+        for i in 0usize..self.edges.len() {
+            continue while not self.edges[i].live.*;
+            for j in 0usize..2usize {
+                let e = i * 4usize + j * 2usize;
+                return false while not self.edges[self.next(e) / 4usize].live.*
+                    or self.org(e) != self.org(self.next(e))
+                    or self.prev(self.next(e)) != e;
+                continue while not self.triangular(e);
+                triples += 1usize;
+                let a = self.org(e);
+                let b = self.dest(e);
+                let c = self.dest(self.left(e));
+                continue while a > b or a > c;
+                for k in 0usize..n {
+                    let occupied = self.inside(a, b, c, k)!;
+                    return false while occupied;
+                }
+            }
+        }
+        self.edge_count() + 1usize >= n and (self.edge_count() + 1usize - n) * 3usize == triples
+    }
+
+    pub fn embedding(*self) -> !DecideAllocErr(alloc) Embedding<.A = A, .allocator = alloc> {
+        deliver_alloc<alloc>(self.try_embedding())
+    }
+
+    pub fn try_embedding(*self) -> !AllocErr Embedding<.A = A, .allocator = alloc> {
+        let graph = Embedding<.A = A, .allocator = alloc>.new();
+        self.export_to(graph.ref)!;
+        graph
+    }
+
+    fn export_to(*self, graph: *Embedding<.A = A, .allocator = alloc>) -> !AllocErr void {
+        let index = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(self.edges.len())!;
+        for i in 0usize..self.edges.len() {
+            let id = if self.edges[i].live.* { graph.try_make_edge()! } else { 0usize }
+            index.try_push(id)!;
+        }
+        for i in 0usize..self.edges.len() {
+            continue while not self.edges[i].live.*;
+            for j in 0usize..2usize {
+                let first = i * 4usize + j * 2usize;
+                let start = graph.dart<graph>(index[i].* + j * 2usize).unwrap();
+                continue while graph.onext<graph>(start).index() != index[i].* + j * 2usize;
+                var e = first;
+                while self.next(e) != first {
+                    let next = self.next(e);
+                    let a = graph.dart<graph>(index[e / 4usize].* + e % 4usize).unwrap();
+                    let b = graph.dart<graph>(index[next / 4usize].* + next % 4usize).unwrap();
+                    assert(graph.splice<graph>(a, b));
+                    e = next;
+                }
+            }
+        }
+        for i in 0usize..self.edges.len() {
+            continue while not self.edges[i].live.*;
+            for j in 0usize..4usize {
+                let h = graph.dart<graph>(index[i].* + j).unwrap();
+                let expected = self.next(4usize * i + j);
+                assert(graph.onext<graph>(h).index() == index[expected / 4usize].* + expected % 4usize);
+            }
+        }
+    }
+}

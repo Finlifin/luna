@@ -1,0 +1,205 @@
+use alg_016.{Alignment, WIDTHS}
+use gc_harness.{AllocationCase, Digest256, Draw, NaiveOracle, TraceDigest, check_allocators, check_oracle, expected_digest, scratch_bytes}
+use meta;
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+const PATTERN: str = "kitten";
+const TEXT: str = "xxsitting";
+
+-- Independently bake the two boundaries for the seed with a scalar
+-- recurrence. Check the distance and earliest tied endpoint.
+pure comptime fn reference(pattern: str, text: str, global: bool) -> Tuple<u64, u64> {
+    let m = pattern.byte_length();
+    let n = text.byte_length();
+    var previous: meta.List<u64> = [];
+    for i in 0u64..=m {
+        previous.push(i);
+    }
+    var best = m;
+    var end = 0u64;
+    for j in 0u64..n {
+        var row: meta.List<u64> = [];
+        row.push(if global { j + 1u64 } else { 0u64 });
+        for i in 0u64..m {
+            let k = i.as(Integer);
+            let a = previous[k + 1] + 1u64;
+            let b = row[k] + 1u64;
+            let gap = if a < b { a } else { b }
+            let cost = if pattern.byte(i).unwrap() == text.byte(j).unwrap() { 0u64 } else { 1u64 }
+            let diagonal = previous[k] + cost;
+            row.push(if diagonal < gap { diagonal } else { gap });
+        }
+        let score = row[m.as(Integer)];
+        if global or score < best {
+            best = score;
+            end = j + 1u64;
+        }
+        previous = row;
+    }
+    (best, end)
+}
+
+pure comptime fn bake() -> u64 {
+    let (whole, _) = reference(PATTERN, TEXT, true);
+    let (part, end) = reference(PATTERN, TEXT, false);
+    whole * 1000000u64 + part * 1000u64 + end
+}
+
+pub const EXPECTED: u64 = bake();
+
+-- The seed and generated inputs have fewer than a thousand bytes.
+-- Compare both scores and the endpoint without collisions.
+fn evaluate(p: Slice<u8>, t: Slice<u8>) -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    assert(p.len() < 1000usize and t.len() < 1000usize);
+    var first: ?u64 = null;
+    inline for w in WIDTHS {
+        let whole = Alignment<.A = A, .allocator = alloc>.try_align(w, p, t, .global)!;
+        let part = Alignment<.A = A, .allocator = alloc>.try_align(w, p, t, .substring)!;
+        assert(whole.verify_invariants(p, t, .global));
+        assert(part.verify_invariants(p, t, .substring));
+        let code = whole.distance().as(u64) * 1000000u64 + part.distance().as(u64) * 1000u64 + part.end().as(u64);
+        if first is previous? do {
+            assert(previous == code);
+        }
+        first = code;
+    }
+    first.unwrap()
+}
+
+struct Fixture {}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        let p = Array<u8, 6>.from_fn(|i| PATTERN.byte(i.as(u64)).unwrap());
+        let t = Array<u8, 9>.from_fn(|i| TEXT.byte(i.as(u64)).unwrap());
+        deliver_alloc<allocator>(evaluate<A, allocator>(p.as_slice(), t.as_slice()))
+    }
+}
+
+struct Input {
+    pattern: Array<u8, 37>,
+    text: Array<u8, 41>,
+    m: usize,
+    n: usize,
+}
+
+impl Draw for Input {
+    fn draw() -> #Random !TestErr Self {
+        let m = (Random()# % 38u64).as(usize);
+        let n = (Random()# % 42u64).as(usize);
+        let sigma = 1u64 + Random()# % 7u64;
+        let p = Array<u8, 37>.from_repeat(0u8);
+        let t = Array<u8, 41>.from_repeat(0u8);
+        for i in 0usize..m {
+            p[i].* = (Random()# % sigma).as(u8);
+        }
+        for j in 0usize..n {
+            t[j].* = (Random()# % sigma).as(u8);
+        }
+        Self { pattern: p, text: t, m: m, n: n }
+    }
+}
+
+struct Search {}
+
+impl NaiveOracle<Input, u64> for Search {
+    fn initial() -> Self = Self {}
+
+    fn apply(*self, command: *Input) -> u64 {
+        let pattern = command.pattern.as_slice();
+        let text = command.text.as_slice();
+        let p = pattern.slice(0usize, command.m.*).unwrap();
+        let t = text.slice(0usize, command.n.*).unwrap();
+        evaluate<DefaultAllocator, DefaultAllocator.default>(p, t).unwrap()
+    }
+
+    fn verify_invariants(*self) -> bool = true;
+}
+
+struct WagnerFischer {}
+
+impl WagnerFischer {
+    fn score(command: *Input, global: bool) -> Tuple<u64, u64> {
+        let m = command.m.*;
+        let n = command.n.*;
+        let row = Array<usize, 38>.from_fn(|i| i);
+        var best = m;
+        var end = 0usize;
+        for j in 0usize..n {
+            var prev = row[0usize].*;
+            row[0usize].* = global.select(j + 1usize, 0usize);
+            for i in 0usize..m {
+                let old = row[i + 1usize].*;
+                let change = (command.pattern[i].* != command.text[j].*).select(1usize, 0usize);
+                row[i + 1usize].* = (prev + change).min(old.min(row[i].*) + 1usize);
+                prev = old;
+            }
+            if global or row[m].* < best {
+                best = row[m].*;
+                end = j + 1usize;
+            }
+        }
+        (best.as(u64), end.as(u64))
+    }
+}
+
+impl NaiveOracle<Input, u64> for WagnerFischer {
+    fn initial() -> Self = Self {}
+
+    fn apply(*self, command: *Input) -> u64 {
+        let (whole, _) = Self.score(command, true);
+        let (part, end) = Self.score(command, false);
+        whole * 1000000u64 + part * 1000u64 + end
+    }
+
+    fn verify_invariants(*self) -> bool = true;
+}
+
+pub fn run() -> u64 {
+    let value: u64 = Fixture.run();
+    assert(value == EXPECTED);
+    let scratch = scratch_bytes(8192usize);
+    assert(check_allocators(Fixture, scratch.as_slice()).unwrap() > 0usize);
+    let failure = check_oracle(Search, WagnerFischer, Input, u64, .label = "ALG-016", .seed = 16u64).unwrap();
+    assert(failure matches null);
+    value
+}
+
+test seed_and_generated_inputs {
+    const EXPECTED_DIGEST: Digest256 = expected_digest([EXPECTED]);
+    let trace = TraceDigest.new();
+    trace.record(run());
+    let digest = trace.finish();
+    for i in 0usize..32usize {
+        assert(digest[i].* == EXPECTED_DIGEST[i].*);
+    }
+}
+
+test long_word_carry_and_traceback {
+    let p = Array<u8, 263>.from_fn(|i| (i % 5usize).as(u8));
+    let t = Array<u8, 265>.from_repeat(255u8);
+    for i in 0usize..263usize {
+        t[i + 1usize].* = p[i].*;
+    }
+    assert(evaluate<DefaultAllocator, DefaultAllocator.default>(p.as_slice(), t.as_slice()).unwrap() == 2000264u64);
+    t[129usize].* = 255u8;
+    assert(evaluate<DefaultAllocator, DefaultAllocator.default>(p.as_slice(), t.as_slice()).unwrap() == 3001264u64);
+}
+
+test empty_and_tied_endpoints {
+    let empty = Slice<u8>.empty();
+    let p: Array<u8, 2> = [255, 0];
+    let t: Array<u8, 5> = [0, 255, 0, 255, 0];
+    let tied = Alignment.align(31usize, p.as_slice(), t.as_slice(), .substring);
+    assert(tied.distance() == 0usize and tied.start() == 1usize and tied.end() == 3usize);
+    assert(evaluate<DefaultAllocator, DefaultAllocator.default>(empty, empty).unwrap() == 0u64);
+    assert(evaluate<DefaultAllocator, DefaultAllocator.default>(empty, t.as_slice()).unwrap() == 5000000u64);
+    assert(evaluate<DefaultAllocator, DefaultAllocator.default>(p.as_slice(), empty).unwrap() == 2002000u64);
+}

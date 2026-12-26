@@ -1,0 +1,224 @@
+use alg_064.{FlowNode, Front, Micro, Reach, Slot, Table, Transfer}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+-- The recursive caller has both a direct initialized return and a
+-- recursive continuation which forgets that initialization.
+pure comptime fn reference() -> u64 {
+    let direct = Transfer.as(Micro).evaluate(.initialize, true);
+    let nested = Transfer.as(Micro).evaluate(.forget, direct);
+    let caller = Transfer.as(Micro).evaluate(.keep, direct or nested);
+    let alternate = Transfer.as(Micro).evaluate(.initialize, direct or nested);
+    let x = if caller { 1u64 } else { 0u64 }
+    let y = if alternate { 1u64 } else { 0u64 }
+    100u64 * x + 10u64 * y + 2u64
+}
+
+pub const EXPECTED: u64 = reference();
+
+struct Fixture {}
+
+fn evaluate() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let t = Table<Transfer, .A = A, .allocator = alloc>.try_new(3usize, 2usize)!;
+    assert(Type.size_of(FlowNode<Table<Transfer, .A = A, .allocator = alloc>, t.ref>) == 4usize);
+    let a = t.node<t.ref>(0usize, 0usize).unwrap();
+    let b = t.node<t.ref>(0usize, 1usize).unwrap();
+    let e = t.node<t.ref>(1usize, 0usize).unwrap();
+    let f = t.node<t.ref>(1usize, 1usize).unwrap();
+    let x = t.node<t.ref>(2usize, 0usize).unwrap();
+    let y = t.node<t.ref>(2usize, 1usize).unwrap();
+    t.try_call<t.ref>(a, e, f, x, .keep, .keep)! {
+        _ as err => {
+            assert(t.verify_invariants() and t.reachable<t.ref>(a, e) matches null);
+            return error err;
+        },
+    }
+    t.try_call<t.ref>(e, e, f, f, .keep, .forget)!;
+    assert(t.balanced<t.ref>(a, x) matches null);
+    assert(t.reachable<t.ref>(a, e).unwrap() == .keep);
+    assert(t.balanced<t.ref>(a, e) matches null);
+    t.edge<t.ref>(e, f, .initialize);
+    assert(t.verify_invariants());
+    t.try_call<t.ref>(b, e, f, y, .keep, .initialize)!;
+    assert(t.reachable<t.ref>(a, y) matches null);
+    assert(t.reachable<t.ref>(b, x) matches null);
+    let left = t.balanced<t.ref>(a, x).unwrap();
+    let right = t.balanced<t.ref>(b, y).unwrap();
+    let z = if left.apply(false) { 100u64 } else { 0u64 }
+    let q = if right.apply(true) { 10u64 } else { 0u64 }
+    assert(t.verify_invariants());
+    let nested = t.reachable<t.ref>(a, f).unwrap() match {
+        .forget => 2u64,
+        _ => 0u64,
+    }
+    z + q + nested
+}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(evaluate<A, allocator>())
+    }
+}
+
+struct Step {
+    enter: Transfer,
+    leave: Transfer,
+    direct: Transfer,
+    body: Transfer,
+    before: Transfer,
+    after: Transfer,
+    branch: bool,
+    nested: bool,
+    input: bool,
+}
+
+fn random_op() -> #Random Transfer {
+    (Random()# % 3u64) match {
+        0u64 => .initialize,
+        1u64 => .forget,
+        _ => .keep,
+    }
+}
+
+impl Draw for Step {
+    fn draw() -> #Random !TestErr Self {
+        Self {
+            enter: random_op()#,
+            leave: random_op()#,
+            direct: random_op()#,
+            body: random_op()#,
+            before: random_op()#,
+            after: random_op()#,
+            branch: Random()# % 2u64 == 0u64,
+            nested: Random()# % 2u64 == 0u64,
+            input: Random()# % 2u64 == 0u64,
+        }
+    }
+}
+
+struct Observation {
+    reached: bool,
+    value: bool,
+    inner: bool,
+}
+
+derive Clone, Copy, Eq for Observation;
+
+struct Dynamic {}
+
+impl NaiveOracle<Step, Observation> for Dynamic {
+    fn initial() -> Self = Self {}
+
+    fn apply(*self, s: *Step) -> Observation {
+        let t = Table<Transfer>.new(8usize, 1usize);
+        let a = t.node<t.ref>(0usize, 0usize).unwrap();
+        let b = t.node<t.ref>(1usize, 0usize).unwrap();
+        let c = t.node<t.ref>(2usize, 0usize).unwrap();
+        let d = t.node<t.ref>(3usize, 0usize).unwrap();
+        let e = t.node<t.ref>(4usize, 0usize).unwrap();
+        let f = t.node<t.ref>(5usize, 0usize).unwrap();
+        let other = t.node<t.ref>(6usize, 0usize).unwrap();
+        let ret = t.node<t.ref>(7usize, 0usize).unwrap();
+        t.call(a, b, c, d, s.enter.*, s.leave.*);
+        t.call(other, b, c, ret, .keep, .forget);
+        if s.branch.* {
+            t.edge(b, c, s.direct.*);
+        }
+        if s.nested.* {
+            t.call(b, e, f, c, s.before.*, s.after.*);
+        }
+        t.edge(e, f, s.body.*);
+        assert(t.verify_invariants());
+        assert(t.reachable(a, ret) matches null);
+        assert(t.reachable(other, d) matches null);
+        let inner = t.reachable(a, e) matches _?;
+        let result? = t.reachable(a, d) else { return Observation { reached: false, value: false, inner: inner } }
+        Observation { reached: true, value: result.apply(s.input.*), inner: inner }
+    }
+
+    fn verify_invariants(*self) -> bool {
+        Transfer.keep.apply(false) == false and Transfer.keep.apply(true)
+    }
+}
+
+-- Enumerate all concrete traces of this nonrecursive two-level program.
+struct Traces {}
+
+impl NaiveOracle<Step, Observation> for Traces {
+    fn initial() -> Self = Self {}
+
+    fn apply(*self, s: *Step) -> Observation {
+        let x = s.enter.*.apply(s.input.*);
+        let a = s.branch.* and s.leave.*.apply(s.direct.*.apply(x));
+        let b = s.nested.* and s.leave.*.apply(s.after.*.apply(s.body.*.apply(s.before.*.apply(x))));
+        Observation { reached: s.branch.* or s.nested.*, value: a or b, inner: s.nested.* }
+    }
+
+    fn verify_invariants(*self) -> bool {
+        Transfer.forget.apply(false) and not Transfer.initialize.apply(true)
+    }
+}
+
+pub fn run() -> u64 {
+    assert(Type.size_of(?Slot) == Type.size_of(Slot) and Type.size_of(Front) == 4usize);
+    let storage = scratch_bytes(32768usize);
+    assert(check_allocators(Fixture, storage.as_slice()).unwrap() > 0usize);
+    assert(check_oracle(Dynamic, Traces, Step, Observation, .seed = 64u64, .label = "ALG-064").unwrap() matches null);
+    let value: u64 = Fixture.run();
+    assert(value == EXPECTED);
+    value
+}
+
+test recursive_ide_and_balanced_calls {
+    assert(run() == 102u64);
+}
+
+test ifds_return_matching_without_call_string_cutoff {
+    let t = Table<Reach>.new(5usize, 1usize);
+    let a = t.node<t.ref>(0usize, 0usize).unwrap();
+    let b = t.node<t.ref>(1usize, 0usize).unwrap();
+    let c = t.node<t.ref>(2usize, 0usize).unwrap();
+    let d = t.node<t.ref>(3usize, 0usize).unwrap();
+    let e = t.node<t.ref>(4usize, 0usize).unwrap();
+    t.call(a, b, c, d, Reach {}, Reach {});
+    t.call(b, a, d, c, Reach {}, Reach {});
+    assert(t.reachable(a, c) matches null);
+    t.edge(b, c, Reach {});
+    assert(t.balanced(a, d) matches _?);
+    assert(t.balanced(b, d) matches null);
+    assert(t.reachable(b, d) matches _?);
+    t.edge(d, e, Reach {});
+    assert(t.balanced(a, e) matches _?);
+    assert(t.node<t.ref>(0usize, 1usize) matches null);
+    assert(t.verify_invariants());
+}
+
+test sixty_four_pending_continuations {
+    let t = Table<Transfer>.new(65usize, 2usize);
+    for i in 0usize..64usize {
+        let a = t.node<t.ref>(i, 0usize).unwrap();
+        let b = t.node<t.ref>(i + 1usize, 0usize).unwrap();
+        let c = t.node<t.ref>(i + 1usize, 1usize).unwrap();
+        let d = t.node<t.ref>(i, 1usize).unwrap();
+        t.call(a, b, c, d, .keep, .keep);
+    }
+    let a = t.node<t.ref>(0usize, 0usize).unwrap();
+    let d = t.node<t.ref>(0usize, 1usize).unwrap();
+    let b = t.node<t.ref>(64usize, 0usize).unwrap();
+    let c = t.node<t.ref>(64usize, 1usize).unwrap();
+    assert(t.reachable(a, b).unwrap() == .keep);
+    assert(t.reachable(a, d) matches null);
+    t.edge(b, c, .initialize);
+    assert(t.balanced(a, d).unwrap() == .initialize);
+    assert(t.balanced(a, c) matches null);
+    t.edge(b, c, .forget);
+    assert(t.balanced(a, d).unwrap() == .forget);
+    assert(t.verify_invariants());
+}

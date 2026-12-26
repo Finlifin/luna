@@ -1,0 +1,31 @@
+use std.prelude.*;
+
+effect hit(v: usize);
+
+struct Search where quote owner: *usize {
+    delta: usize,
+}
+
+impl Search<owner> where quote owner: *usize {
+    fn cost(*self) -> usize = self.delta.* + owner.*;
+
+    fn visit(*self) -> #hit void {
+        hit(self.cost())#;
+    }
+}
+
+fn process() -> usize where quote owner: *usize {
+    let s = Search<owner> { delta: 1usize }
+    var answer = 0usize;
+    s.visit()# {
+        hit(v) => {
+            answer = v;
+        },
+    }
+    answer
+}
+
+test forwarded {
+    let x = 5usize;
+    assert(process<x.ref>() == 6usize);
+}

@@ -1,0 +1,810 @@
+use soa_kit.{SoaRecord, SoaVec}
+use std.mem.{Id, alloc_effect, deliver_domain_alloc}
+use std.prelude.*;
+
+pub struct CfgArc {
+    pub tail: usize,
+    pub head: usize,
+}
+
+derive Clone, Copy, Eq for CfgArc;
+
+pub enum CfgErr {
+    BadEntry,
+    BadEndpoint,
+    IndexSpace,
+}
+
+derive Clone, Copy, Eq, Debug for CfgErr;
+
+pub enum DjKind {
+    tree,
+    join,
+}
+
+derive Clone, Copy, Eq for DjKind;
+
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+pub enum Slot {
+    at: 0..0x7FFF_FFFF,
+}
+
+impl Clone for Slot {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for Slot {}
+
+impl Slot {
+    pure fn index(self) -> usize = self'bitvec.as(usize);
+}
+
+pub struct Vertex where T, quote owner: *T {
+    private slot: Slot,
+}
+
+impl Clone for Vertex<T, owner> where T, quote owner: *T {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for Vertex<T, owner> where T, quote owner: *T {}
+
+-- A projected D edge. Absence covers both the entry and dead code.
+pub struct Incoming {
+    parent: ?Slot,
+}
+
+enum Role {
+    detached,
+    child,
+}
+
+derive Clone, Copy, Eq for Role;
+
+pure comptime fn Payload(tag: Symbol) -> Type {
+    tag match {
+        .detached => void,
+        .child => usize,
+        _ => NoReturn,
+    }
+}
+
+impl VariantPatternView for Incoming {
+    assoc Tag: Type = Role;
+    assoc View: pure comptime fn(Symbol) -> Type = Payload;
+
+    fn variant_pattern_view_tag(*self) -> Role {
+        if self.parent.* matches null { .detached } else { .child }
+    }
+
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
+        inline if tag == .child { self.parent.*.unwrap().index() } else { () }
+    }
+}
+
+-- Both phases read the same copied slot, without revisiting the graph.
+unsafe impl StableVariantPatternView for Incoming {}
+
+struct Hot {
+    parent: ?Slot,
+    depth: usize,
+    reached: bool,
+    dirty: bool,
+}
+
+struct Row {
+    begin: usize,
+    end: usize,
+    block: ?usize,
+}
+
+derive Clone, Copy, SoaRecord for Hot;
+derive Clone, Copy, SoaRecord for Row;
+
+-- Each block represents up to 64 non-CSR successors of a single tail.
+struct Block {
+    next: ?usize,
+    group: usize,
+    bits: BitVec<64>,
+}
+
+derive Clone, Copy for Block;
+
+struct Masks {
+    pred: BitVec<64>,
+    dom: BitVec<64>,
+    joins: BitVec<64>,
+    frontier: BitVec<64>,
+}
+
+-- One row per target level, one bit per target. A D target has its
+-- unique parent in Hot. The J sources are the corresponding joins row.
+struct Bucket {
+    tree: BitVec<64>,
+    join: BitVec<64>,
+}
+
+derive Clone, Copy for Masks;
+derive Clone, Copy for Bucket;
+
+pure fn stride(n: usize) -> result: usize
+where
+    requires n > 0usize,
+    ensures result > 0usize and result <= n,
+{
+    (n - 1usize) / 64usize + 1usize
+}
+
+pure fn bit(v: usize) -> BitVec<64> = BitVec<64>.from_bit(v % 64usize);
+
+pure fn assign(bits: BitVec<64>, index: usize, present: bool) -> BitVec<64> {
+    if present { bits or bit(index) } else { bits and (not bit(index)) }
+}
+
+-- A live view of the transpose of the dominator relation.
+pub struct Dominated {
+    private bits: Slice<BitVec<64>>,
+    private size: usize,
+}
+
+impl Dominated {
+    pub fn contains(*self, index: usize) -> bool {
+        index < self.size.* and (self.bits[index / 64usize].* and bit(index)).any()
+    }
+
+    pub fn next(*self, start: usize) -> ?usize {
+        return null while start >= self.size.*;
+        var group = start / 64usize;
+        var bits = self.bits[group].* and (not BitVec<64>.low_mask(start % 64usize));
+        while bits.none() {
+            group += 1usize;
+            return null while group == self.bits.len();
+            bits = self.bits[group].*;
+        }
+        group * 64usize + bits.trailing_zeros().as(usize)
+    }
+}
+
+-- Publish only the changed column. Reading a dominance word must not
+-- alias the destination, including when vertex and ancestor coincide.
+fn project(matrix: *Vec<Masks, .A = A, .allocator = alloc>, below: *Vec<BitVec<64>, .A = A, .allocator = alloc>, n: usize, words: usize, v: usize)
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    requires separated(matrix.buffer(), below.buffer()),
+    outcomes read(matrix, matrix.buffer()) and modify(below, below.buffer()) and system(),
+{
+    for p in 0usize..n {
+        let dom = matrix.get(v * words + p / 64usize).unwrap().dom;
+        let transposed = below[p * words + v / 64usize];
+        transposed.* = assign(transposed.*, v, (dom and bit(p)).any());
+    }
+}
+
+pub struct Dominators
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private n: usize,
+    private entry: usize,
+    private words: usize,
+    private hot: SoaVec<Hot, .A = A, .allocator = allocator>,
+    private rows: SoaVec<Row, .A = A, .allocator = allocator>,
+    private csr: Vec<usize, .A = A, .allocator = allocator>,
+    private pool: Vec<Block, .A = A, .allocator = allocator>,
+    private free: ?usize,
+    private matrix: Vec<Masks, .A = A, .allocator = allocator>,
+    private buckets: Vec<Bucket, .A = A, .allocator = allocator>,
+    private below: Vec<BitVec<64>, .A = A, .allocator = allocator>,
+    private work: Vec<usize, .A = A, .allocator = allocator>,
+    private affected: usize,
+}
+
+impl Dominators<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn build(n: usize, entry: usize, edges: Slice<CfgArc>) -> !DecideAllocErr(alloc) !CfgErr Self {
+        deliver_domain_alloc<alloc>(CfgErr, Self.try_build(n, entry, edges))
+    }
+
+    pub fn try_build(n: usize, entry: usize, edges: Slice<CfgArc>) -> ![AllocErr, CfgErr] Self {
+        return error CfgErr.BadEntry while entry >= n;
+        return error CfgErr.IndexSpace while n > 0x8000_0000usize or n > usize.MAX / stride(n);
+        for i in 0usize..edges.len() {
+            return error CfgErr.BadEndpoint while edges[i].tail.* >= n or edges[i].head.* >= n;
+        }
+        let cells = n * stride(n);
+        let g = Self {
+            n: n,
+            entry: entry,
+            words: stride(n),
+            hot: SoaVec<Hot, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+            rows: SoaVec<Row, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+            csr: Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(edges.len())!,
+            pool: Vec<Block, .A = A, .allocator = alloc>.new(),
+            free: null,
+            matrix: Vec<Masks, .A = A, .allocator = alloc>.try_with_capacity(cells)!,
+            buckets: Vec<Bucket, .A = A, .allocator = alloc>.try_with_capacity(cells)!,
+            below: Vec<BitVec<64>, .A = A, .allocator = alloc>.try_with_capacity(cells)!,
+            work: Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+            affected: 0usize,
+        }
+        for i in 0usize..n {
+            g.hot.try_push(Hot { parent: null, depth: 0usize, reached: i == entry, dirty: false })!;
+            g.rows.try_push(Row { begin: 0usize, end: 0usize, block: null })!;
+            g.work.try_push(0usize)!;
+        }
+        let zero = BitVec<64>.zero();
+        for i in 0usize..cells {
+            g.matrix.try_push(Masks { pred: zero, dom: zero, joins: zero, frontier: zero })!;
+            g.buckets.try_push(Bucket { tree: zero, join: zero })!;
+            g.below.try_push(zero)!;
+        }
+
+        -- Count distinct arcs with the transpose, then consume its bits
+        -- while filling CSR. Restore them before solving the initial graph.
+        for i in 0usize..edges.len() {
+            let edge = edges[i].*;
+            if not g.arc(edge.tail, edge.head) {
+                g.set_arc(edge.tail, edge.head, true);
+                g.rows.col_ptr(.end, edge.tail).unwrap().* += 1usize;
+                g.csr.try_push(0usize)!;
+            }
+        }
+        var offset = 0usize;
+        for i in 0usize..n {
+            let count = g.rows.col_get(.end, i).unwrap();
+            g.rows.col_ptr(.begin, i).unwrap().* = offset;
+            g.rows.col_ptr(.end, i).unwrap().* = offset;
+            offset += count;
+        }
+        for i in 0usize..edges.len() {
+            let edge = edges[i].*;
+            if g.arc(edge.tail, edge.head) {
+                g.set_arc(edge.tail, edge.head, false);
+                let cursor = g.rows.col_ptr(.end, edge.tail).unwrap();
+                g.csr[cursor.*].* = edge.head;
+                cursor.* += 1usize;
+            }
+        }
+        for i in 0usize..edges.len() {
+            g.set_arc(edges[i].tail.*, edges[i].head.*, true);
+        }
+        let root = g.cell(entry, entry);
+        g.matrix[root].dom.* = bit(entry);
+        g.below[root].* = bit(entry);
+        for v in 0usize..n {
+            g.mark(v);
+        }
+        g.solve();
+        g
+    }
+
+    fn cell(*self, row: usize, col: usize) -> usize = row * self.words.* + col / 64usize;
+
+    fn arc(*self, x: usize, y: usize) -> bool = (self.matrix.get(self.cell(y, x)).unwrap().pred and bit(x)).any();
+
+    fn set_arc(*self, x: usize, y: usize, value: bool) {
+        let pred = self.matrix[self.cell(y, x)].pred;
+        pred.* = assign(pred.*, x, value);
+    }
+
+    fn reached(*self, v: usize) -> bool = self.hot.col_get(.reached, v).unwrap();
+
+    fn depth(*self, v: usize) -> usize = self.hot.col_get(.depth, v).unwrap();
+
+    fn parent(*self, v: usize) -> ?usize {
+        let edge = Incoming { parent: self.hot.col_get(.parent, v).unwrap() }
+        edge match {
+            .child(p) => p,
+            .detached => null,
+        }
+    }
+
+    fn dom(*self, x: usize, y: usize) -> bool = (self.matrix.get(self.cell(y, x)).unwrap().dom and bit(x)).any();
+
+    fn in_base(*self, x: usize, y: usize) -> bool {
+        let row = self.rows.get(x).unwrap();
+        for i in row.begin..row.end {
+            return true while self.csr[i].* == y;
+        }
+        false
+    }
+
+    pub fn reserve_blocks(*self, additional: usize) -> !DecideAllocErr(alloc) void
+    where
+        outcomes self.grow_effect(alloc),
+    {
+        deliver_alloc<alloc>(self.try_reserve_blocks(additional))
+    }
+
+    pub fn try_reserve_blocks(*self, additional: usize) -> !AllocErr void
+    where
+        outcomes self.grow_effect(alloc),
+    {
+        self.pool.try_reserve(additional)!;
+        for i in 0usize..additional {
+            let block = self.pool.len();
+            self.pool.try_push(Block { next: self.free.*, group: 0usize, bits: BitVec<64>.zero() })!;
+            self.free.* = block;
+        }
+    }
+
+    fn attach(*self, x: usize, y: usize) -> bool {
+        return true while self.in_base(x, y);
+        let head = self.rows.col_get(.block, x).unwrap();
+        var block = head;
+        while true {
+            let i? = block else { break; }
+            if self.pool[i].group.* == y / 64usize {
+                self.pool[i].bits.* = self.pool[i].bits.* or bit(y);
+                return true;
+            }
+            block = self.pool[i].next.*;
+        }
+        let slot? = self.free.* else { return false; }
+        self.free.* = self.pool[slot].next.*;
+        self.pool[slot].* = Block { next: head, group: y / 64usize, bits: bit(y) }
+        self.rows.col_ptr(.block, x).unwrap().* = slot;
+        true
+    }
+
+    fn detach(*self, x: usize, y: usize) {
+        return while self.in_base(x, y);
+        var prev: ?usize = null;
+        var i = self.rows.col_get(.block, x).unwrap().unwrap();
+        while self.pool[i].group.* != y / 64usize {
+            prev = i;
+            i = self.pool[i].next.*.unwrap();
+        }
+        self.pool[i].bits.* = self.pool[i].bits.* and (not bit(y));
+        return while self.pool[i].bits.*.any();
+        if prev == null {
+            self.rows.col_ptr(.block, x).unwrap().* = self.pool[i].next.*;
+        } else {
+            self.pool[prev].next.* = self.pool[i].next.*;
+        }
+        self.pool[i].next.* = self.free.*;
+        self.free.* = i;
+    }
+
+    fn mark(*self, v: usize) {
+        return while v == self.entry.* or self.hot.col_get(.dirty, v).unwrap();
+        self.hot.col_ptr(.dirty, v).unwrap().* = true;
+        self.work[self.affected.*].* = v;
+        self.affected.* += 1usize;
+    }
+
+    -- Outside the forward cone every entry path remains unchanged.
+    -- Stop at the entry, which always has the trivial path to itself.
+    fn repair(*self, x: usize, y: usize) {
+        self.affected.* = 0usize;
+        return while not self.reached(x);
+        self.mark(y);
+        var cursor = 0usize;
+        while cursor < self.affected.* {
+            let v = self.work[cursor].*;
+            cursor += 1usize;
+            let row = self.rows.get(v).unwrap();
+            for i in row.begin..row.end {
+                let u = self.csr[i].*;
+                if self.arc(v, u) {
+                    self.mark(u);
+                }
+            }
+            var block = row.block;
+            while true {
+                let i? = block else { break; }
+                let current = self.pool[i].*;
+                var bits = current.bits;
+                while bits.any() {
+                    self.mark(current.group * 64usize + bits.trailing_zeros().as(usize));
+                    bits = bits.clear_lowest();
+                }
+                block = current.next;
+            }
+        }
+        self.solve();
+    }
+
+    -- An unreached predecessor contributes top (no restriction). The first
+    -- real path seeds the row, subsequent paths can only remove dominators.
+    fn relax(*self, v: usize) -> bool {
+        let row = v * self.words.*;
+        var changed = false;
+        var live = self.reached(v);
+        for group in 0usize..self.words.* {
+            var pending = self.matrix[row + group].pred.*;
+            while pending.any() {
+                let p = group * 64usize + pending.trailing_zeros().as(usize);
+                pending = pending.clear_lowest();
+                continue while not self.reached(p);
+                for w in 0usize..self.words.* {
+                    let old = self.matrix[row + w].dom.*;
+                    var bits = self.matrix[p * self.words.* + w].dom.*;
+                    if live {
+                        bits = bits and old;
+                    }
+                    if w == v / 64usize {
+                        bits = bits or bit(v);
+                    }
+                    if bits != old {
+                        self.matrix[row + w].dom.* = bits;
+                        changed = true;
+                    }
+                }
+                live = true;
+            }
+        }
+        self.hot.col_ptr(.reached, v).unwrap().* = live;
+        changed
+    }
+
+    fn clear_bucket(*self, v: usize) {
+        let i = self.cell(self.depth(v), v);
+        self.buckets[i].tree.* = assign(self.buckets[i].tree.*, v, false);
+        self.buckets[i].join.* = assign(self.buckets[i].join.*, v, false);
+    }
+
+    fn solve(*self) {
+        -- Clear old paths through cycles, including any SCC disconnected
+        -- by a deletion. Preserve unmarked boundary rows as fixed inputs.
+        for i in 0usize..self.affected.* {
+            let v = self.work[i].*;
+            self.clear_bucket(v);
+            self.hot.col_ptr(.reached, v).unwrap().* = false;
+            self.hot.col_ptr(.parent, v).unwrap().* = null;
+            for w in 0usize..self.words.* {
+                self.matrix[v * self.words.* + w].dom.* = BitVec<64>.zero();
+            }
+        }
+        var changed = true;
+        while changed {
+            changed = false;
+            for i in 0usize..self.affected.* {
+                if self.relax(self.work[i].*) {
+                    changed = true;
+                }
+            }
+        }
+        for i in 0usize..self.affected.* {
+            let v = self.work[i].*;
+            var count = 0usize;
+            for w in 0usize..self.words.* {
+                count += self.matrix[v * self.words.* + w].dom.*.count_ones().as(usize);
+            }
+            self.hot.col_ptr(.depth, v).unwrap().* = if count == 0usize { 0usize } else { count - 1usize }
+        }
+        for i in 0usize..self.affected.* {
+            let v = self.work[i].*;
+            self.hot.col_ptr(.dirty, v).unwrap().* = false;
+
+            -- Strict dominators form a chain. The unique one immediately
+            -- above v has exactly one fewer dominator.
+            project(self.matrix, self.below, self.n.*, self.words.*, v);
+            for p in 0usize..self.n.* {
+                if self.dom(p, v) and self.depth(p) + 1usize == self.depth(v) {
+                    self.hot.col_ptr(.parent, v).unwrap().* = Slot.at(p.as(u32));
+                    break;
+                }
+            }
+            self.rebuild_target(v);
+        }
+
+        -- The only possible edge exiting the cone leads to the entry.
+        self.clear_bucket(self.entry.*);
+        self.rebuild_target(self.entry.*);
+    }
+
+    -- For a J edge p -> y, every dominator of p up to (but excluding)
+    -- idom(y) has y in its frontier. Union the paths wordwise, then
+    -- remove strict dominators of y once, retaining loop headers.
+    fn rebuild_target(*self, y: usize) {
+        let row = y * self.words.*;
+        let index = self.cell(self.depth(y), y);
+        let parent = self.parent(y);
+        self.buckets[index].tree.* = assign(self.buckets[index].tree.*, y, parent != null);
+        for w in 0usize..self.words.* {
+            self.matrix[row + w].frontier.* = BitVec<64>.zero();
+            self.matrix[row + w].joins.* = BitVec<64>.zero();
+        }
+        var has_join = false;
+        for w in 0usize..self.words.* {
+            var pending = self.matrix[row + w].pred.*;
+            while pending.any() {
+                let p = w * 64usize + pending.trailing_zeros().as(usize);
+                pending = pending.clear_lowest();
+                continue while not self.reached(p) or (parent != null and parent.unwrap() == p);
+                has_join = true;
+                self.matrix[row + w].joins.* = self.matrix[row + w].joins.* or bit(p);
+                for k in 0usize..self.words.* {
+                    let src = self.matrix[p * self.words.* + k].dom.*;
+                    self.matrix[row + k].frontier.* = self.matrix[row + k].frontier.* or src;
+                }
+            }
+        }
+        self.buckets[index].join.* = assign(self.buckets[index].join.*, y, has_join);
+        for k in 0usize..self.words.* {
+            var strict = self.matrix[row + k].dom.*;
+            if k == y / 64usize {
+                strict = assign(strict, y, false);
+            }
+            self.matrix[row + k].frontier.* = self.matrix[row + k].frontier.* and (not strict);
+        }
+    }
+
+    pub spec fn subtree_view(*self) -> MemoryView {
+        self.below.buffer()
+    }
+
+    pub spec fn grow_effect(*self, allocator: *A) -> MemoryEffect {
+        modify(self) and system() and alloc_effect(allocator) and kill(self.pool.storage_view())
+    }
+
+    pub fn affected_count(*self) -> usize = self.affected.*;
+
+    pub fn len(*self) -> usize = self.n.*;
+
+    pub fn targets(*self, kind: DjKind, level: usize, group: usize) -> ?BitVec<64> {
+        return null while level >= self.n.* or group >= self.words.*;
+        let bucket = self.buckets[level * self.words.* + group].*;
+        kind match {
+            .tree => bucket.tree,
+            .join => bucket.join,
+        }
+    }
+
+    pub fn vertex(*self, index: usize) -> ?Vertex<Self, owner>
+    where
+        quote owner: *Dominators<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        outcomes read(self),
+    {
+        return null while index >= self.n.*;
+        Vertex<Self, owner> { slot: Slot.at(index.as(u32)) }
+    }
+
+    pub fn try_insert(*self, x: Vertex<Self, owner>, y: Vertex<Self, owner>) -> !AllocErr bool
+    where
+        quote owner: *Dominators<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        outcomes self.grow_effect(alloc),
+    {
+        self.try_add(x.slot.index(), y.slot.index())
+    }
+
+    fn try_add(*self, a: usize, b: usize) -> !AllocErr bool
+    where
+        outcomes self.grow_effect(alloc),
+    {
+        let result = self.add(a, b);
+        if result != null {
+            return result;
+        }
+        self.try_reserve_blocks(1usize)!;
+        self.add(a, b).unwrap()
+    }
+
+    -- A null result means the edit requires another dynamic block.
+    pub fn insert_reserved(*self, x: Vertex<Self, owner>, y: Vertex<Self, owner>) -> ?bool
+    where
+        quote owner: *Dominators<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        outcomes modify(self) and system(),
+    {
+        self.add(x.slot.index(), y.slot.index())
+    }
+
+    fn add(*self, a: usize, b: usize) -> ?bool {
+        return false while self.arc(a, b);
+        return null while not self.attach(a, b);
+        self.set_arc(a, b, true);
+        self.repair(a, b);
+        true
+    }
+
+    pub fn insert(*self, x: Vertex<Self, owner>, y: Vertex<Self, owner>) -> !DecideAllocErr(alloc) bool
+    where
+        quote owner: *Dominators<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        outcomes self.grow_effect(alloc),
+    {
+        deliver_alloc<alloc>(self.try_add(x.slot.index(), y.slot.index()))
+    }
+
+    pub fn delete(*self, x: Vertex<Self, owner>, y: Vertex<Self, owner>) -> bool
+    where
+        quote owner: *Dominators<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        outcomes modify(self) and system(),
+    {
+        let a = x.slot.index();
+        let b = y.slot.index();
+        return false while not self.arc(a, b);
+        self.detach(a, b);
+        self.set_arc(a, b, false);
+        self.repair(a, b);
+        true
+    }
+
+    pub fn has_edge(*self, x: Vertex<Self, owner>, y: Vertex<Self, owner>) -> bool
+    where
+        quote owner: *Dominators<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        outcomes read(self, self.matrix.buffer()) and system(),
+    {
+        self.arc(x.slot.index(), y.slot.index())
+    }
+
+    pub fn dominates(*self, x: Vertex<Self, owner>, y: Vertex<Self, owner>) -> bool
+    where
+        quote owner: *Dominators<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        outcomes read(self, self.matrix.buffer()) and system(),
+    {
+        self.dom(x.slot.index(), y.slot.index())
+    }
+
+    pub fn level(*self, v: Vertex<Self, owner>) -> ?usize
+    where
+        quote owner: *Dominators<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        outcomes read(self, self.matrix.buffer()) and modify(self.hot) and system(),
+    {
+        return null while not self.reached(v.slot.index());
+        self.depth(v.slot.index())
+    }
+
+    pub fn idom(*self, v: Vertex<Self, owner>) -> ?usize
+    where
+        quote owner: *Dominators<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        outcomes read(self, self.matrix.buffer()) and modify(self.hot) and system(),
+    {
+        self.parent(v.slot.index())
+    }
+
+    pub fn dj(*self, x: Vertex<Self, owner>, y: Vertex<Self, owner>) -> ?DjKind
+    where
+        quote owner: *Dominators<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        outcomes read(self, self.matrix.buffer()) and modify(self.hot) and system(),
+    {
+        let a = x.slot.index();
+        let b = y.slot.index();
+        let parent = self.parent(b);
+        return DjKind.tree while parent != null and parent.unwrap() == a;
+        return DjKind.join while (self.matrix.get(self.cell(b, a)).unwrap().joins and bit(a)).any();
+        null
+    }
+
+    pub fn frontier_contains(*self, x: Vertex<Self, owner>, y: Vertex<Self, owner>) -> bool
+    where
+        quote owner: *Dominators<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        outcomes read(self, self.matrix.buffer()) and system(),
+    {
+        let a = x.slot.index();
+        (self.matrix.get(self.cell(y.slot.index(), a)).unwrap().frontier and bit(a)).any()
+    }
+
+    pub fn subtree(*self, v: Vertex<Self, owner>) -> &self.subtree_view() Dominated
+    where
+        quote owner: *Dominators<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        outcomes read(self, self.subtree_view()) and system(),
+    {
+        let start = v.slot.index() * self.words.*;
+        let bits = self.below.as_slice();
+        Dominated { bits: bits.slice(start, start + self.words.*).unwrap(), size: self.n.* }
+    }
+
+    fn check_target(*self, v: usize) -> bool {
+        let state = self.hot.get(v).unwrap();
+        let parent = self.parent(v);
+        return false while state.dirty or state.depth >= self.n.*;
+        return false while self.dom(v, v) != state.reached or self.dom(self.entry.*, v) != state.reached;
+        return false while parent != null != (v != self.entry.* and state.reached);
+        if parent != null {
+            return false while not self.dom(parent, v) or self.depth(parent) + 1usize != state.depth;
+        } else {
+            return false while state.depth != 0usize;
+        }
+        var joins = false;
+        var ancestors = 0usize;
+        for x in 0usize..self.n.* {
+            let transposed = (self.below[self.cell(x, v)].* and bit(v)).any();
+            return false while transposed != self.dom(x, v);
+            if transposed {
+                ancestors += 1usize;
+                if x != v {
+                    let p? = parent else { return false; }
+                    return false while not self.dom(x, p);
+                }
+            }
+            let edge = self.arc(x, v) and self.reached(x);
+            return false while edge and not state.reached;
+            let tree = parent != null and parent.unwrap() == x;
+            let j = (self.matrix[self.cell(v, x)].joins.* and bit(x)).any();
+            return false while j != (edge and not tree);
+            joins = joins or j;
+
+            -- Definition of DF, independent of the J-edge update.
+            var boundary = false;
+            if x == v or not transposed {
+                for w in 0usize..self.words.* {
+                    let pred = self.matrix[v * self.words.* + w].pred.*;
+                    if (pred and self.below[x * self.words.* + w].*).any() {
+                        boundary = true;
+                        break;
+                    }
+                }
+            }
+            return false while boundary != (self.matrix[self.cell(v, x)].frontier.* and bit(x)).any();
+        }
+        return false while state.reached and ancestors != state.depth + 1usize;
+        return false while not state.reached and ancestors != 0usize;
+        for level in 0usize..self.n.* {
+            let bucket = self.buckets[self.cell(level, v)].*;
+            return false while (bucket.tree and bit(v)).any() != (level == state.depth and parent != null);
+            return false while (bucket.join and bit(v)).any() != (level == state.depth and joins);
+        }
+        true
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        let n = self.n.*;
+        return false while self.entry.* >= n or self.words.* != stride(n) or not self.reached(self.entry.*);
+        return false while self.hot.len() != n or self.rows.len() != n or self.work.len() != n;
+        let cells = n * self.words.*;
+        return false while self.matrix.len() != cells or self.buckets.len() != cells or self.below.len() != cells;
+        var blocks = 0usize;
+        var free = self.free.*;
+        while true {
+            let i? = free else { break; }
+            blocks += 1usize;
+            return false while i >= self.pool.len() or blocks > self.pool.len() or self.pool[i].bits.*.any();
+            free = self.pool[i].next.*;
+        }
+        var offset = 0usize;
+        for v in 0usize..n {
+            let row = self.rows.get(v).unwrap();
+            return false while row.begin != offset or row.begin > row.end or row.end > self.csr.len();
+            offset = row.end;
+            var arcs = 0usize;
+            for i in row.begin..row.end {
+                let u = self.csr[i].*;
+                return false while u >= n;
+                if self.arc(v, u) {
+                    arcs += 1usize;
+                }
+            }
+            var block = row.block;
+            while true {
+                let i? = block else { break; }
+                blocks += 1usize;
+                return false while i >= self.pool.len() or blocks > self.pool.len();
+                let item = self.pool[i].*;
+                return false while item.group >= self.words.* or item.bits.none();
+                var pending = item.bits;
+                while pending.any() {
+                    let u = item.group * 64usize + pending.trailing_zeros().as(usize);
+                    return false while u >= n or self.in_base(v, u) or not self.arc(v, u);
+                    pending = pending.clear_lowest();
+                    arcs += 1usize;
+                }
+                block = item.next;
+            }
+            var count = 0usize;
+            for u in 0usize..n {
+                if self.arc(v, u) {
+                    count += 1usize;
+                }
+            }
+            return false while count != arcs or not self.check_target(v);
+        }
+        blocks == self.pool.len() and offset == self.csr.len()
+    }
+}

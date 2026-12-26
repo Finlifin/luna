@@ -1,0 +1,876 @@
+pub use suite.{EXPECTED, run}
+use soa_kit.{SoaRecord, SoaVec}
+use std.mem.Id;
+use std.prelude.*;
+
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+enum Slot {
+    at: 0..0xFFFF_FFFF,
+}
+
+impl Clone for Slot {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for Slot {}
+
+impl Slot {
+    fn index(self) -> usize = self'bitvec.as(usize);
+}
+
+pub struct Ticket where Owner, quote owner: *Owner {
+    private item: Slot,
+    private serial: u64,
+}
+
+impl Clone for Ticket<Owner, owner> where Owner, quote owner: *Owner {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for Ticket<Owner, owner> where Owner, quote owner: *Owner {}
+
+pub struct Decrease where Owner, quote owner: *Owner {
+    private ticket: Ticket<Owner, owner>,
+    private key: u64,
+}
+
+impl Linear for Decrease<Owner, owner> where Owner, quote owner: *Owner {}
+
+impl Decrease<Owner, owner> where Owner, quote owner: *Owner {
+    pub fn cancel(self) {
+        let Decrease { ticket: _, key: _ } = self;
+    }
+}
+
+struct Rerank {
+    id: usize,
+}
+
+impl Linear for Rerank {}
+
+struct Pair {
+    first: ?usize,
+    last: ?usize,
+}
+
+derive Clone, Copy for Pair;
+
+impl Pair {
+    fn empty() -> Self = Self { first: null, last: null }
+    fn many(self) -> bool = self.first != self.last;
+}
+
+struct Entry {
+    key: u64,
+    serial: u64,
+    origin: usize,
+    active: u64,
+    alive: bool,
+}
+
+derive Clone, Copy, SoaRecord for Entry;
+
+struct Node {
+    parent: ?usize,
+    children: Pair,
+    siblings: Pair,
+    cohort: Pair,
+    bucket: Pair,
+    rank: usize,
+    fixed: bool,
+    loss: usize,
+}
+
+derive Clone, Copy for Node;
+
+impl Node {
+    fn new(rank: usize) -> Self =
+        Self {
+            parent: null,
+            children: Pair.empty(),
+            siblings: Pair.empty(),
+            cohort: Pair.empty(),
+            bucket: Pair.empty(),
+            rank: rank,
+            fixed: false,
+            loss: 0usize,
+        }
+}
+
+struct Group {
+    nodes: Pair,
+    links: Pair,
+}
+
+derive Clone, Copy for Group;
+
+impl Group {
+    fn empty() -> Self = Self { nodes: Pair.empty(), links: Pair.empty() }
+}
+
+struct Rank {
+    above: ?usize,
+    below: ?usize,
+    value: usize,
+    stamp: u64,
+    free: Group,
+    loss: Group,
+}
+
+derive Clone, Copy for Rank;
+
+impl Rank {
+    fn base(stamp: u64) -> Self = Self { above: null, below: null, value: 0usize, stamp: stamp, free: Group.empty(), loss: Group.empty() }
+}
+
+struct Heap {
+    root: ?usize,
+    size: usize,
+    active: Pair,
+    passive: Pair,
+    zero: usize,
+    stamp: u64,
+    free_pair: ?usize,
+    loss_pair: ?usize,
+    high: Pair,
+}
+
+derive Clone, Copy for Heap;
+
+impl Heap {
+    fn new(z: usize, stamp: u64) -> Self =
+        Self {
+            root: null,
+            size: 0usize,
+            active: Pair.empty(),
+            passive: Pair.empty(),
+            zero: z,
+            stamp: stamp,
+            free_pair: null,
+            loss_pair: null,
+            high: Pair.empty(),
+        }
+}
+
+enum Track {
+    tree,
+    cohort,
+    bucket,
+}
+
+derive Clone, Copy for Track;
+
+enum Role {
+    passive,
+    free,
+    fixed,
+}
+
+derive Clone, Copy, Eq for Role;
+
+struct Activity {
+    current: bool,
+    fixed: bool,
+    loss: usize,
+}
+
+pure comptime fn Payload(t: Symbol) -> Type {
+    t match {
+        .passive => void,
+        .free => void,
+        .fixed => usize,
+        _ => NoReturn,
+    }
+}
+
+impl VariantPatternView for Activity {
+    assoc Tag: Type = Role;
+    assoc View: pure comptime fn(Symbol) -> Type = Payload;
+
+    fn variant_pattern_view_tag(*self) -> Role {
+        when {
+            not self.current.* => .passive,
+            self.fixed.* => .fixed,
+            else => .free,
+        }
+    }
+
+    fn variant_pattern_view_payload(*self, comptime t: Symbol) -> View(t) {
+        inline if t == .fixed { self.loss.* } else { () }
+    }
+}
+
+-- This value captures both the epoch comparison and the role before a cut.
+unsafe impl StableVariantPatternView for Activity {}
+
+pub struct StrictHeap
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private nodes: Vec<Node, .A = A, .allocator = allocator>,
+    private entries: SoaVec<Entry, .A = A, .allocator = allocator>,
+    private ranks: Vec<Rank, .A = A, .allocator = allocator>,
+    private next_rank: usize,
+    private heaps: Array<Heap, 2>,
+    private free: ?usize,
+    private serial: u64,
+    private merged: u64,
+    private winner: usize,
+    private clock: u64,
+    private writes: usize,
+    private singles: usize,
+    private doubles: usize,
+    private triples: usize,
+}
+
+impl StrictHeap<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn new(cap: usize) -> !DecideAllocErr(alloc) Self
+    where
+        requires cap <= 2147483647usize,
+    {
+        deliver_alloc<alloc>(Self.try_new(cap))
+    }
+
+    pub fn try_new(cap: usize) -> !AllocErr Self {
+        return error AllocErr.InvalidLayout while cap > 2147483647usize;
+        var s = Self {
+            nodes: Vec<Node, .A = A, .allocator = alloc>.try_with_capacity(cap)!,
+            entries: SoaVec<Entry, .A = A, .allocator = alloc>.try_with_capacity(cap)!,
+            ranks: Vec<Rank, .A = A, .allocator = alloc>.try_with_capacity(2usize * cap + 2usize)!,
+            next_rank: 2usize,
+            heaps: [Heap.new(0usize, 1u64), Heap.new(1usize, 2u64)],
+            free: null,
+            serial: 0u64,
+            merged: 0u64,
+            winner: 0usize,
+            clock: 2u64,
+            writes: 0usize,
+            singles: 0usize,
+            doubles: 0usize,
+            triples: 0usize,
+        }
+        s.ranks.try_push(Rank.base(1u64))!;
+        s.ranks.try_push(Rank.base(2u64))!;
+        for i in 0usize..cap {
+            s.ranks.try_push(Rank.base(0u64))!;
+            s.ranks.try_push(Rank.base(0u64))!;
+            var node = Node.new(0usize);
+            node.parent = s.free;
+            s.nodes.try_push(node)!;
+            s.entries.try_push(Entry { key: 0u64, serial: 0u64, origin: 0usize, active: 0u64, alive: false })!;
+            s.free = i;
+        }
+        s
+    }
+
+    fn home(*self, i: usize) -> usize {
+        let e = self.entries.get(i).unwrap();
+        if e.serial <= self.merged.* { self.winner.* } else { e.origin }
+    }
+
+    fn live(*self, q: usize, i: usize) -> bool = self.entries.col_get(.active, i).unwrap() == self.heaps[q].stamp.*;
+
+    fn role(*self, q: usize, i: usize) -> Activity {
+        Activity { current: self.live(q, i), fixed: self.nodes[i].fixed.*, loss: self.nodes[i].loss.* }
+    }
+
+    fn fixed(*self, q: usize, i: usize) -> bool = self.live(q, i) and self.nodes[i].fixed.*;
+
+    fn before(*self, i: usize, j: usize) -> bool {
+        let a = self.entries.get(i).unwrap();
+        let b = self.entries.get(j).unwrap();
+        a.key < b.key or (a.key == b.key and a.serial < b.serial)
+    }
+
+    fn links(*self, i: usize, track: Track) -> Pair {
+        track match {
+            .tree => self.nodes[i].siblings.*,
+            .cohort => self.nodes[i].cohort.*,
+            .bucket => self.nodes[i].bucket.*,
+        }
+    }
+
+    fn assign(*self, i: usize, track: Track, value: Pair) {
+        self.writes.* += 2usize;
+        track match {
+            .tree => self.nodes[i].siblings.* = value,
+            .cohort => self.nodes[i].cohort.* = value,
+            .bucket => self.nodes[i].bucket.* = value,
+        }
+    }
+
+    fn splice(*self, a: Pair, b: Pair, track: Track) -> Pair {
+        let x? = a.last else { return b; }
+        let y? = b.first else { return a; }
+        let p = self.links(x, track);
+        let r = self.links(y, track);
+        self.assign(x, track, Pair { first: p.first, last: y });
+        self.assign(y, track, Pair { first: x, last: r.last });
+        Pair { first: a.first, last: b.last }
+    }
+
+    fn join(*self, list: Pair, i: usize, track: Track, front: bool) -> Pair {
+        self.assign(i, track, Pair.empty());
+        let one = Pair { first: i, last: i }
+        if front { self.splice(one, list, track) } else { self.splice(list, one, track) }
+    }
+
+    fn detach(*self, list: Pair, i: usize, track: Track) -> Pair {
+        let p = self.links(i, track);
+        var out = list;
+        if p.first == null {
+            out.first = p.last;
+        } else {
+            let j = p.first.unwrap();
+            let prev = self.links(j, track);
+            self.assign(j, track, Pair { first: prev.first, last: p.last });
+        }
+        if p.last == null {
+            out.last = p.first;
+        } else {
+            let j = p.last.unwrap();
+            let next = self.links(j, track);
+            self.assign(j, track, Pair { first: p.first, last: next.last });
+        }
+        self.assign(i, track, Pair.empty());
+        out
+    }
+
+    fn group(*self, q: usize, r: usize, loss: bool) -> Group {
+        let rank = self.ranks[r].*;
+        return Group.empty() while rank.stamp != self.heaps[q].stamp.*;
+        if loss { rank.loss } else { rank.free }
+    }
+
+    fn store(*self, q: usize, r: usize, loss: bool, g: Group) {
+        self.writes.* += 12usize;
+        let record = self.ranks[r];
+        if record.stamp.* != self.heaps[q].stamp.* {
+            record.stamp.* = self.heaps[q].stamp.*;
+            record.free.* = Group.empty();
+            record.loss.* = Group.empty();
+        }
+        if loss {
+            record.loss.* = g;
+        } else {
+            record.free.* = g;
+        }
+    }
+
+    -- Duplicate ranks form intrusive lists. No scan of all ranks is needed.
+    fn change(*self, q: usize, i: usize, add: bool) {
+        let activity = self.role(q, i);
+        var loss = false;
+        activity match {
+            .passive => return,
+            .free => (),
+            .fixed(amount) => {
+                return while amount == 0usize;
+                if amount > 1usize {
+                    let old = self.heaps[q].high.*;
+                    self.heaps[q].high.* = if add { self.join(old, i, .bucket, true) } else { self.detach(old, i, .bucket) }
+                    self.writes.* += 2usize;
+                    return;
+                }
+                loss = true;
+            },
+        }
+        let r = self.nodes[i].rank.*;
+        var g = self.group(q, r, loss);
+        let many = g.nodes.many();
+        g.nodes = if add { self.join(g.nodes, i, .bucket, true) } else { self.detach(g.nodes, i, .bucket) }
+        if g.nodes.many() != many {
+            var head = if loss { self.heaps[q].loss_pair.* } else { self.heaps[q].free_pair.* }
+            if many {
+                if g.links.first == null {
+                    head = g.links.last;
+                } else {
+                    let j = g.links.first.unwrap();
+                    var prior = self.group(q, j, loss);
+                    prior.links.last = g.links.last;
+                    self.store(q, j, loss, prior);
+                }
+                if g.links.last != null {
+                    let j = g.links.last.unwrap();
+                    var next = self.group(q, j, loss);
+                    next.links.first = g.links.first;
+                    self.store(q, j, loss, next);
+                }
+                g.links = Pair.empty();
+            } else {
+                if head != null {
+                    let j = head;
+                    var next = self.group(q, j, loss);
+                    next.links.first = r;
+                    self.store(q, j, loss, next);
+                }
+                g.links = Pair { first: null, last: head }
+                head = r;
+            }
+            if loss {
+                self.heaps[q].loss_pair.* = head;
+            } else {
+                self.heaps[q].free_pair.* = head;
+            }
+            self.writes.* += 1usize;
+        }
+        self.store(q, r, loss, g);
+    }
+
+    fn take(*self, q: usize, i: usize) -> Rerank {
+        self.change(q, i, false);
+        Rerank { id: i }
+    }
+
+    fn restore(*self, q: usize, token: Rerank, rank: usize, fixed: bool, loss: usize) {
+        let Rerank { id } = token;
+        self.nodes[id].rank.* = rank;
+        self.nodes[id].fixed.* = fixed;
+        self.nodes[id].loss.* = loss;
+        self.writes.* += 1usize;
+        self.change(q, id, true);
+    }
+
+    fn higher(*self, r: usize) -> usize {
+        if self.ranks[r].above.* != null {
+            return self.ranks[r].above.*.unwrap();
+        }
+        let j = self.next_rank.*;
+        self.next_rank.* += 1usize;
+        var next = Rank.base(0u64);
+        next.below = r;
+        next.value = self.ranks[r].value.* + 1usize;
+        self.ranks[j].* = next;
+        self.ranks[r].above.* = j;
+        self.writes.* += 11usize;
+        j
+    }
+
+    fn cut(*self, i: usize) {
+        let p? = self.nodes[i].parent.* else { return; }
+        self.nodes[p].children.* = self.detach(self.nodes[p].children.*, i, .tree);
+        self.nodes[i].parent.* = null;
+        self.writes.* += 3usize;
+    }
+
+    fn link(*self, q: usize, x: usize, y: usize) {
+        assert(self.before(x, y));
+        self.cut(y);
+        self.nodes[x].children.* = self.join(self.nodes[x].children.*, y, .tree, self.live(q, y));
+        self.nodes[y].parent.* = x;
+        self.writes.* += 3usize;
+    }
+
+    fn add_root(*self, q: usize, i: usize) {
+        if self.heaps[q].root.* != null {
+            let z = self.heaps[q].root.*.unwrap();
+            if self.before(z, i) {
+                self.link(q, z, i);
+                return;
+            }
+            self.link(q, i, z);
+        }
+        self.heaps[q].root.* = i;
+        self.writes.* += 1usize;
+    }
+
+    fn activate(*self, q: usize, i: usize, rank: usize, fixed: bool) {
+        let h = self.heaps[q];
+        let token = self.take(q, i);
+        h.passive.* = self.detach(h.passive.*, i, .cohort);
+        h.active.* = self.join(h.active.*, i, .cohort, true);
+        assert(self.entries.col_set(.active, i, h.stamp.*));
+        self.writes.* += 5usize;
+        self.restore(q, token, rank, fixed, 0usize);
+    }
+
+    fn lost(*self, q: usize, y: usize) {
+        let token = self.take(q, y);
+        let rank = self.ranks[self.nodes[y].rank.*].below.*.unwrap();
+        let fixed = self.nodes[y].fixed.*;
+        let loss = if fixed { self.nodes[y].loss.* + 1usize } else { 0usize }
+        self.restore(q, token, rank, fixed, loss);
+    }
+
+    fn release(*self, q: usize, i: usize) {
+        let token = self.take(q, i);
+        self.restore(q, token, self.nodes[i].rank.*, false, 0usize);
+    }
+
+    fn offload(*self, q: usize, x: usize) {
+        let z = self.heaps[q].root.*.unwrap();
+        return while x == z;
+        let last? = self.nodes[x].children.last.* else { return; }
+        if not self.live(q, last) {
+            self.link(q, z, last);
+        }
+    }
+
+    -- Pair two free nodes or two fixed nodes of loss one at the same rank.
+    fn combine(*self, q: usize, loss: bool) -> bool {
+        let h = self.heaps[q];
+        let head = if loss { h.loss_pair.* } else { h.free_pair.* }
+        let r? = head else { return false; }
+        let pair = self.group(q, r, loss).nodes;
+        let a = pair.first.unwrap();
+        let b = pair.last.unwrap();
+        let order = self.before(a, b);
+        let x = order.select(a, b);
+        let y = order.select(b, a);
+        let parent = self.nodes[y].parent.*;
+        let left = self.take(q, x);
+        let right = self.take(q, y);
+        self.link(q, x, y);
+        self.restore(q, left, self.higher(r), loss, 0usize);
+        self.restore(q, right, r, true, 0usize);
+        if loss {
+            self.lost(q, parent.unwrap());
+            self.doubles.* += 1usize;
+        }
+        self.offload(q, x);
+        true
+    }
+
+    fn repair_loss(*self, q: usize) -> bool {
+        let i? = self.heaps[q].high.first.* else { return self.combine(q, true); }
+        self.release(q, i);
+        self.lost(q, self.nodes[i].parent.*.unwrap());
+        self.singles.* += 1usize;
+        true
+    }
+
+    fn repair_degree(*self, q: usize) -> bool {
+        let h = self.heaps[q];
+        let root = h.root.*.unwrap();
+        let a? = self.nodes[root].children.last.* else { return false; }
+        let b? = self.nodes[a].siblings.first.* else { return false; }
+        let c? = self.nodes[b].siblings.first.* else { return false; }
+        return false while self.live(q, c);
+        let ab = self.before(a, b);
+        let low = ab.select(a, b);
+        let high = ab.select(b, a);
+        let x = self.before(low, c).select(low, c);
+        let z = self.before(high, c).select(c, high);
+        let y = if x == c {
+            low
+        } else {
+            if z == c { high } else { c }
+        }
+        let one = self.higher(h.zero.*);
+        self.activate(q, x, one, false);
+        self.activate(q, y, one, true);
+        self.activate(q, z, h.zero.*, true);
+        self.link(q, x, y);
+        self.link(q, y, z);
+        self.link(q, root, x);
+        self.triples.* += 1usize;
+        true
+    }
+
+    fn reduce(*self, q: usize, free: usize, degree: usize) {
+        var f = free;
+        var d = degree;
+        while true {
+            if f > 0usize and self.combine(q, false) {
+                f -= 1usize;
+            } else {
+                return while d == 0usize or not self.repair_degree(q);
+                d -= 1usize;
+            }
+        }
+    }
+
+    pub fn insert(*self, side: bool, key: u64) -> ?Ticket<Self, owner>
+    where
+        quote owner: *StrictHeap<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        self.writes.* = 0usize;
+        let i? = self.free.* else { return null; }
+        return null while self.serial.* >= 0xffff_ffff_ffff_fffeu64;
+        self.free.* = self.nodes[i].parent.*;
+        self.serial.* += 1u64;
+        let q = side.select(1usize, 0usize);
+        let h = self.heaps[q];
+        self.nodes[i].* = Node.new(h.zero.*);
+        assert(self.entries.set(i, Entry { key: key, serial: self.serial.*, origin: q, active: h.stamp.*, alive: true }));
+        h.size.* += 1usize;
+        h.active.* = self.join(h.active.*, i, .cohort, true);
+        self.writes.* += 16usize;
+        self.change(q, i, true);
+        self.add_root(q, i);
+        self.reduce(q, 3usize, 2usize);
+        assert(self.writes.* <= 4096usize);
+        Ticket<Self, owner> { item: Slot.at(i.as(u32)), serial: self.serial.* }
+    }
+
+    pub fn begin(*self, ticket: Ticket<Self, owner>, key: u64) -> Decrease<Self, owner>
+    where
+        quote owner: *StrictHeap<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        Decrease<Self, owner> { ticket: ticket, key: key }
+    }
+
+    pub fn decrease_key(*self, operation: Decrease<Self, owner>) -> bool
+    where
+        quote owner: *StrictHeap<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        let Decrease { ticket, key } = operation;
+        self.writes.* = 0usize;
+        let i = ticket.item.index();
+        let e = self.entries.get(i).unwrap();
+        return false while not e.alive or e.serial != ticket.serial or key > e.key;
+        assert(self.entries.col_set(.key, i, key));
+        let p? = self.nodes[i].parent.* else { return true; }
+        return true while self.before(p, i);
+        let q = self.home(i);
+        if self.fixed(q, i) {
+            self.release(q, i);
+            self.lost(q, p);
+        }
+        self.cut(i);
+        self.add_root(q, i);
+        let _ = self.repair_loss(q);
+        self.reduce(q, 6usize, 4usize);
+        assert(self.writes.* <= 4096usize);
+        true
+    }
+
+    -- Both queues share the arena. The smaller queue gets a new epoch.
+    pub fn meld(*self) -> bool {
+        self.writes.* = 0usize;
+        let side = self.heaps[1usize].size.* > self.heaps[0usize].size.*;
+        let q = side.select(1usize, 0usize);
+        let other = 1usize - q;
+        let old = self.heaps[other].*;
+        let z? = old.root else { return side; }
+        self.merged.* = self.serial.*;
+        self.winner.* = q;
+        self.clock.* += 1u64;
+        self.heaps[other].* = Heap.new(old.zero, self.clock.*);
+        let h = self.heaps[q];
+        h.size.* += old.size;
+        let all = self.splice(old.passive, old.active, .cohort);
+        h.passive.* = self.splice(h.passive.*, all, .cohort);
+        self.writes.* += 16usize;
+        self.add_root(q, z);
+        self.reduce(q, 1usize, 1usize);
+        assert(self.writes.* <= 4096usize);
+        side
+    }
+
+    pub fn minimum(*self, side: bool) -> ?u64 {
+        let z? = self.heaps[side.select(1usize, 0usize)].root.* else { return null; }
+        self.entries.col_get(.key, z)
+    }
+
+    pub fn len(*self, side: bool) -> usize = self.heaps[side.select(1usize, 0usize)].size.*;
+    pub fn steps(*self) -> usize = self.writes.*;
+
+    fn replace_root(*self, q: usize, z: usize) {
+        let h = self.heaps[q];
+        h.root.* = null;
+        self.writes.* += 1usize;
+        let first? = self.nodes[z].children.first.* else { return; }
+        var x = first;
+        var cursor: ?usize = first;
+        while cursor != null {
+            let i = cursor.unwrap();
+            if self.fixed(q, i) {
+                self.release(q, i);
+            }
+            if self.before(i, x) {
+                x = i;
+            }
+            cursor = self.nodes[i].siblings.last.*;
+        }
+        self.cut(x);
+        h.root.* = x;
+        self.writes.* += 1usize;
+        while self.nodes[z].children.first.* != null {
+            self.link(q, x, self.nodes[z].children.first.*.unwrap());
+        }
+        for j in 0usize..3usize {
+            let i? = h.passive.first.* else { break; }
+            self.activate(q, i, h.zero.*, false);
+            if i != x {
+                self.link(q, self.nodes[i].parent.*.unwrap(), i);
+            }
+        }
+        while self.repair_loss(q) {}
+        while self.combine(q, false) or self.repair_degree(q) {}
+    }
+
+    pub fn pop(*self, side: bool) -> ?u64 {
+        self.writes.* = 0usize;
+        let q = side.select(1usize, 0usize);
+        let h = self.heaps[q];
+        let z? = h.root.* else { return null; }
+        self.change(q, z, false);
+        if self.live(q, z) {
+            h.active.* = self.detach(h.active.*, z, .cohort);
+        } else {
+            h.passive.* = self.detach(h.passive.*, z, .cohort);
+        }
+        h.size.* -= 1usize;
+        self.replace_root(q, z);
+        self.nodes[z].parent.* = self.free.*;
+        self.free.* = z;
+        assert(self.entries.col_set(.alive, z, false));
+        self.writes.* += 4usize;
+        assert(self.writes.* <= 65536usize * (1usize + ceil_log(h.size.* + 1usize)));
+        self.entries.col_get(.key, z)
+    }
+}
+
+fn ceil_log(n: usize) -> usize {
+    var x = 1usize;
+    var k = 0usize;
+    while x < n {
+        x *= 2usize;
+        k += 1usize;
+    }
+    k
+}
+
+impl StrictHeap<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn count_cohort(*self, q: usize, pair: Pair, active: bool) -> usize {
+        var cursor = pair.first;
+        var prev: ?usize = null;
+        var n = 0usize;
+        let bad = self.nodes.len() + 1usize;
+        while cursor != null {
+            let i = cursor.unwrap();
+            return bad while n >= self.nodes.len() or self.nodes[i].cohort.first.* != prev;
+            return bad while self.live(q, i) != active or not self.entries.col_get(.alive, i).unwrap() or self.home(i) != q;
+            prev = i;
+            cursor = self.nodes[i].cohort.last.*;
+            n += 1usize;
+        }
+        if prev == pair.last { n } else { bad }
+    }
+
+    fn verify_side(*self, q: usize) -> bool {
+        let h = self.heaps[q].*;
+        let passive = self.count_cohort(q, h.passive, false);
+        return false while passive + self.count_cohort(q, h.active, true) != h.size;
+        let root? = h.root else { return h.size == 0usize; }
+        return false while self.fixed(q, root) or self.nodes[root].parent.* != null;
+        let bound = 5usize * ceil_log(h.size) / 4usize + 7usize;
+        let degree_bound = 5usize * ceil_log(3usize * h.size - passive) / 2usize + 14usize;
+        var free = 0usize;
+        var loss = 0usize;
+        var count = 0usize;
+        var edges = 0usize;
+        for i in 0usize..self.nodes.len() {
+            continue while not self.entries.col_get(.alive, i).unwrap() or self.home(i) != q;
+            count += 1usize;
+            let active = self.live(q, i);
+            if active {
+                if self.fixed(q, i) {
+                    loss += self.nodes[i].loss.*;
+                } else {
+                    return false while self.nodes[i].loss.* != 0usize;
+                    free += 1usize;
+                }
+            }
+            let children = self.nodes[i].children.*;
+            var fixed = 0usize;
+            var right: ?usize = null;
+            var cursor = children.last;
+            var seen = false;
+            var degree = 0usize;
+            while cursor != null {
+                let j = cursor.unwrap();
+                let child = self.nodes[j].*;
+                return false while child.parent != i or child.siblings.last != right or not self.before(i, j);
+                return false while self.home(j) != q or not self.entries.col_get(.alive, j).unwrap();
+                if self.live(q, j) {
+                    seen = true;
+                } else {
+                    return false while seen;
+                }
+                if self.fixed(q, j) {
+                    return false while not active or self.ranks[child.rank].value.* + child.loss < fixed;
+                    fixed += 1usize;
+                }
+                degree += 1usize;
+                edges += 1usize;
+                return false while degree + active.select(0usize, 1usize) > degree_bound;
+                cursor = child.siblings.first;
+                right = j;
+            }
+            return false while right != children.first;
+            return false while active and self.ranks[self.nodes[i].rank.*].value.* != fixed;
+        }
+        count == h.size and edges + 1usize == count and free <= bound and loss <= bound
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        var rest = 0usize;
+        var cursor = self.free.*;
+        while cursor != null {
+            let i = cursor.unwrap();
+            return false while self.entries.col_get(.alive, i).unwrap() or rest >= self.nodes.len();
+            cursor = self.nodes[i].parent.*;
+            rest += 1usize;
+        }
+        rest + self.len(false) + self.len(true) == self.nodes.len() and self.verify_side(0usize) and self.verify_side(1usize)
+    }
+
+    pub fn current(*self, i: usize) -> ?Ticket<Self, owner>
+    where
+        quote owner: *StrictHeap<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        let e? = self.entries.get(i) else { return null; }
+        return null while not e.alive;
+        Ticket<Self, owner> { item: Slot.at(i.as(u32)), serial: e.serial }
+    }
+}
+
+test dense_slot {
+    assert(Type.size_of(?Slot) == Type.size_of(Slot) and Type.size_of(Slot) == 4usize);
+}
+
+test fixed_losses {
+    let h = StrictHeap.new(64usize);
+    for i in 0u64..64u64 {
+        let _ = h.insert<h.ref>(false, 100u64 + i).unwrap();
+    }
+
+    -- 8 and 24 have the same rank. Each loses one fixed child.
+    for i in [9usize, 25usize, 33usize, 34usize] {
+        let t = h.current<h.ref>(63usize - i).unwrap();
+        let op = h.begin(t, 0u64);
+        assert(h.decrease_key(op));
+        assert(h.verify_invariants());
+    }
+    assert(h.singles > 0usize and h.doubles > 0usize);
+}
+
+test repeated_meld {
+    let h = StrictHeap.new(64usize);
+    for i in 0u64..32u64 {
+        let _ = h.insert<h.ref>(false, 0u64).unwrap();
+        let _ = h.insert<h.ref>(true, i + 1u64).unwrap();
+        assert(not h.meld());
+        assert(h.verify_invariants());
+    }
+    assert(h.triples > 0usize);
+    for i in 0u64..64u64 {
+        let key = h.pop(false).unwrap();
+        if i < 32u64 {
+            assert(key == 0u64);
+        } else {
+            assert(key == i - 31u64);
+        }
+        assert(h.verify_invariants());
+    }
+}

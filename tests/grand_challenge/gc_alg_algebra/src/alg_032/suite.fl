@@ -1,0 +1,152 @@
+use alg_032.{Function, MOD, Series, SeriesErr}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+pure comptime fn integral_points() -> u64 {
+    var sum = 0u64;
+    for i in 0u64..4u64 {
+        sum += i * i + i + 1u64;
+    }
+    sum
+}
+
+pub const EXPECTED: u64 = integral_points();
+
+struct Fixture {}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        let x: Array<u64, 4> = [0, 1, 2, 3];
+        let y: Array<u64, 4> = [1, 1, 1, 0];
+        let w =
+            Series<.A = A, .allocator = allocator>.new(4usize)! {
+                SeriesErr.Size or SeriesErr.Residue or SeriesErr.Constant or SeriesErr.NonSquare or SeriesErr.Duplicate => unreachable(),
+            }!;
+        let v =
+            w.multipoint(x.as_slice(), y.as_slice(), false)! {
+                SeriesErr.Size or SeriesErr.Residue or SeriesErr.Constant or SeriesErr.NonSquare or SeriesErr.Duplicate => unreachable(),
+            }!;
+        let p =
+            w.multipoint(x.as_slice(), v.as_slice(), true)! {
+                SeriesErr.Size or SeriesErr.Residue or SeriesErr.Constant or SeriesErr.NonSquare or SeriesErr.Duplicate => unreachable(),
+            }!;
+        let h =
+            w.apply(Function.logarithm, p.as_slice(), 0u64)! {
+                SeriesErr.Size or SeriesErr.Residue or SeriesErr.Constant or SeriesErr.NonSquare or SeriesErr.Duplicate => unreachable(),
+            }!;
+        let g =
+            w.apply(Function.exponential, h.as_slice(), 0u64)! {
+                SeriesErr.Size or SeriesErr.Residue or SeriesErr.Constant or SeriesErr.NonSquare or SeriesErr.Duplicate => unreachable(),
+            }!;
+        var total = 0u64;
+        for i in 0usize..4usize {
+            assert(g[i].* == y[i].*);
+            total += v[i].*;
+        }
+        assert(w.verify_invariants());
+        total
+    }
+}
+
+struct Poly {
+    terms: Array<u64, 16>,
+    n: usize,
+    at: u64,
+}
+
+impl Draw for Poly {
+    fn draw() -> #Random !TestErr Self {
+        let terms = Array<u64, 16>.from_repeat(1u64);
+        for i in 1usize..16usize {
+            terms[i].* = Random()# % MOD;
+        }
+        Self { terms: terms, n: (Random()# % 16u64).as(usize) + 1usize, at: Random()# % MOD }
+    }
+}
+
+struct Fast {
+    valid: bool,
+}
+
+impl NaiveOracle<Poly, u64> for Fast {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, p: *Poly) -> u64 {
+        let n = p.n.*;
+        let w = Series.new(n).unwrap();
+        let terms = p.terms.as_slice();
+        let x = terms.slice(0usize, n).unwrap();
+        let inverse = w.apply(Function.inverse, x, 0u64).unwrap();
+        let square = w.apply(Function.power, x, 2u64).unwrap();
+        let back = w.apply(Function.square_root, square.as_slice(), 0u64).unwrap();
+        let seq = Array<u64, 16>.from_fn(|i| (p.at.* + i.as(u64)) % MOD);
+        let points = seq.as_slice();
+        let nodes = points.slice(0usize, n).unwrap();
+        let samples = w.multipoint(nodes, x, false).unwrap();
+        let g = w.multipoint(nodes, samples.as_slice(), true).unwrap();
+        self.valid.* = w.verify_invariants();
+        for i in 0usize..n {
+            var v = 0u64;
+            var sq = 0u64;
+            for j in 0usize..=i {
+                v = (v + inverse[j].* * x[i - j].*) % MOD;
+                sq = (sq + x[j].* * x[i - j].*) % MOD;
+            }
+            self.valid.* =
+                self.valid.* and v == (if i == 0usize { 1u64 } else { 0u64 }) and sq == square[i].* and g[i].* == x[i].* and back[i].* == x[i].*;
+        }
+        samples[0usize].*
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct Horner {
+    value: u64,
+}
+
+impl NaiveOracle<Poly, u64> for Horner {
+    fn initial() -> Self = Self { value: 0u64 }
+
+    fn apply(*self, p: *Poly) -> u64 {
+        var v = 0u64;
+        for j in 0usize..p.n.* {
+            v = (v * p.at.* + p.terms[p.n.* - 1usize - j].*) % MOD;
+        }
+        self.value.* = v;
+        v
+    }
+
+    fn verify_invariants(*self) -> bool = self.value.* < MOD;
+}
+
+pub fn run() -> u64 {
+    let scratch = scratch_bytes(262144usize);
+    assert(check_allocators(Fixture, scratch.as_slice()).unwrap() > 0usize);
+    assert(check_oracle(Fast, Horner, Poly, u64, .seed = 32u64, .label = "ALG-032").unwrap() matches null);
+    let value = Fixture.run();
+    assert(value == EXPECTED);
+    value
+}
+
+test differential {
+    assert(run() == 24u64);
+}
+
+test singular {
+    let s = Series.new(4usize).unwrap();
+    let x: Array<u64, 4> = [0, 0, 4, 8];
+    let y: Array<u64, 4> = [3, 0, 0, 0];
+    let r = s.apply(Function.square_root, x.as_slice(), 0u64).unwrap();
+    assert(r[1usize].* == 2u64 and r[2usize].* == 2u64);
+    assert(s.apply(Function.inverse, x.as_slice(), 0u64) matches error SeriesErr.Constant);
+    assert(s.apply(Function.square_root, y.as_slice(), 0u64) matches error SeriesErr.NonSquare);
+    assert(s.multipoint(x.as_slice(), y.as_slice(), true) matches error SeriesErr.Duplicate);
+}

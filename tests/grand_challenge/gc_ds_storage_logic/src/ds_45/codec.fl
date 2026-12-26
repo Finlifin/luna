@@ -1,0 +1,127 @@
+use ds_45.PageErr;
+use hash_kit.crc32c;
+use std.prelude.*;
+
+^attrs.packed.byte
+pub struct PageFrame {
+    pub magic: u32,
+    pub page: u32,
+    pub root: u32,
+    pub pages: u32,
+    pub low: u32,
+    pub version: u8,
+    pub level: u8,
+    pub order: u8,
+    pub children: u8,
+    pub count: u32,
+    body: Array<u8, 4064>,
+    pub checksum: u32,
+}
+
+impl Clone for PageFrame {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for PageFrame {}
+
+impl PageFrame {
+    pub fn blank() -> Self {
+        Self {
+            magic: 0u32,
+            page: 0u32,
+            root: 0u32,
+            pages: 0u32,
+            low: 0u32,
+            version: 0u8,
+            level: 0u8,
+            order: 0u8,
+            children: 0u8,
+            count: 0u32,
+            body: Array<u8, 4064>.from_repeat(0u8),
+            checksum: 0u32,
+        }
+    }
+
+    pub fn init(*self, id: u32, root: u32, pages: u32, order: u8, low: u32, level: u8, children: usize, count: usize) {
+        self.* = Self.blank();
+        self.magic.* = 0x31455442u32.to_le();
+        self.version.* = 1u8;
+        self.page.* = id.to_le();
+        self.root.* = root.to_le();
+        self.pages.* = pages.to_le();
+        self.order.* = order;
+        self.low.* = low.to_le();
+        self.level.* = level;
+        self.children.* = children.as(u8);
+        self.count.* = count.as(u32).to_le();
+    }
+
+    -- SAFETY: no padding or invalid byte patterns, and the returned
+    -- view borrows the complete, initialized packed frame.
+    pub fn bytes(*self) -> &self Slice<u8> {
+        unsafe { Slice<u8>.from_raw_parts(self.addr(), Type.size_of(Self)) }
+    }
+
+    fn write32(*self, at: usize, value: u32) {
+        let raw = self.bytes();
+        let bytes = value.to_le_bytes();
+        for i in 0usize..4usize {
+            raw[at + i].* = bytes[i].*;
+        }
+    }
+
+    pub fn read32(*self, at: usize) -> u32 {
+        let raw = self.bytes();
+        u32.from_le_bytes(Array<u8, 4>.from_fn(|i| raw[at + i].*))
+    }
+
+    pub fn read64(*self, at: usize) -> u64 {
+        let raw = self.bytes();
+        u64.from_le_bytes(Array<u8, 8>.from_fn(|i| raw[at + i].*))
+    }
+
+    pub fn write_edge(*self, i: usize, low: u32, id: u32) {
+        self.write32(28usize + i * 8usize, low);
+        self.write32(32usize + i * 8usize, id);
+    }
+
+    pub fn write_item(*self, i: usize, key: u32, kind: u8, value: u64) {
+        let at = 148usize + 16usize * i;
+        self.write32(at, key);
+        self.write32(at + 4usize, kind.as(u32));
+        let raw = self.bytes();
+        let bytes = value.to_le_bytes();
+        for j in 0usize..8usize {
+            raw[at + 8usize + j].* = bytes[j].*;
+        }
+    }
+
+    fn crc(*self) -> u32 {
+        let raw = self.bytes();
+        crc32c(raw.slice(0usize, 4092usize).unwrap())
+    }
+
+    pub fn seal(*self) {
+        self.checksum.* = self.crc().to_le();
+    }
+
+    pub fn check(*self, i: usize) -> !PageErr void {
+        return error PageErr.Checksum { page: i } while self.crc() != u32.from_le(self.checksum.*);
+        let bad = PageErr.Malformed { page: i }
+        let order = self.order.*.as(usize);
+        let count = u32.from_le(self.count.*).as(usize);
+        let children = self.children.*.as(usize);
+        return error bad while u32.from_le(self.magic.*) != 0x31455442u32 or self.version.* != 1u8 or u32.from_le(self.page.*).as(usize) != i;
+        return error bad while order < 4usize or order > 15usize or count > order * order or children > order;
+        let raw = self.bytes();
+        for j in (28usize + 8usize * children)..148usize {
+            return error bad while raw[j].* != 0u8;
+        }
+        for j in 0usize..count {
+            return error bad while self.read32(152usize + j * 16usize) > 3u32;
+        }
+        for j in (148usize + 16usize * count)..4092usize {
+            return error bad while raw[j].* != 0u8;
+        }
+    }
+}

@@ -1,0 +1,35 @@
+use alg_011;
+use alg_012;
+use alg_013;
+use alg_014;
+use alg_015;
+use alg_016;
+use alg_017;
+use alg_018;
+pub use alg_019.{Grammar, Span}
+use alg_020;
+use gc_harness.{Digest256, expected_digest, report_word}
+
+pub fn main() -> i32 {
+    const SA_DIGEST: Digest256 = expected_digest([alg_011.EXPECTED]);
+    const LYNDON_DIGEST: Digest256 = expected_digest([alg_014.EXPECTED]);
+    report_word("ALG-011", SA_DIGEST, alg_011.run());
+    const LCP_DIGEST: Digest256 = expected_digest([alg_012.EXPECTED]);
+    report_word("ALG-012", LCP_DIGEST, alg_012.run());
+    const RUNS_DIGEST: Digest256 = expected_digest([alg_013.EXPECTED]);
+    report_word("ALG-013", RUNS_DIGEST, alg_013.run());
+    report_word("ALG-014", LYNDON_DIGEST, alg_014.run());
+    const AC_DIGEST: Digest256 = expected_digest([alg_015.EXPECTED]);
+    report_word("ALG-015", AC_DIGEST, alg_015.run());
+    const MYERS_DIGEST: Digest256 = expected_digest([alg_016.EXPECTED]);
+    report_word("ALG-016", MYERS_DIGEST, alg_016.run());
+    const LZ_DIGEST: Digest256 = expected_digest([alg_017.EXPECTED]);
+    report_word("ALG-017", LZ_DIGEST, alg_017.run());
+    const BWT_DIGEST: Digest256 = expected_digest([alg_018.EXPECTED]);
+    report_word("ALG-018", BWT_DIGEST, alg_018.run());
+    const REPAIR_DIGEST: Digest256 = expected_digest([alg_019.EXPECTED]);
+    report_word("ALG-019", REPAIR_DIGEST, alg_019.run());
+    const CUTS_DIGEST: Digest256 = expected_digest([alg_020.EXPECTED]);
+    report_word("ALG-020", CUTS_DIGEST, alg_020.run());
+    0i32
+}

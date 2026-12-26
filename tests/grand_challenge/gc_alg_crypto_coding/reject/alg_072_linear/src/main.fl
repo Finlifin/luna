@@ -1,0 +1,8 @@
+use gc_alg_crypto_coding.Ephemeral;
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let input = Array<u8, 32>.from_repeat(9u8);
+    let pending = Ephemeral.new(input.ref);
+    0i32
+}

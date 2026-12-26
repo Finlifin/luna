@@ -1,0 +1,151 @@
+use alg_051.{Cdcl, CnfErr, Lit, Truth}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+pure comptime fn reference() -> u64 {
+    var count = 0u64;
+    for i in 0u64..4u64 {
+        let a = i % 2u64 == 1u64;
+        let b = i >= 2u64;
+        if (a or b) and (not a or b) and (a or not b) {
+            count += 1u64;
+        }
+    }
+    count
+}
+
+pub const EXPECTED: u64 = reference();
+
+struct Fixture {}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        let input: Array<i32, 12> = [1, 2, 0, -1, 2, 0, 1, -2, 0, -1, -2, 0];
+        let yes =
+            Cdcl<.A = A, .allocator = allocator>.solve(2usize, input.as_slice().slice(0usize, 9usize).unwrap())! {
+                CnfErr.Variable or CnfErr.MissingTerminator => unreachable(),
+            }!;
+        assert(yes.sat() and yes.verify_invariants());
+        assert(yes.model<yes.ref>(yes.atom<yes.ref>(0usize).unwrap()) == .yes);
+        assert(yes.model<yes.ref>(yes.atom<yes.ref>(1usize).unwrap()) == .yes);
+        let no =
+            Cdcl<.A = A, .allocator = allocator>.solve(2usize, input.as_slice())! {
+                CnfErr.Variable or CnfErr.MissingTerminator => unreachable(),
+            }!;
+        let ok = no.verify_proof()!;
+        assert(not no.sat() and ok);
+        assert(no.proof_lit(no.steps() - 1usize, 0usize) matches null);
+        if yes.sat() and not no.sat() { 1u64 } else { 0u64 }
+    }
+}
+
+struct Query {
+    words: Array<i32, 64>,
+}
+
+impl Draw for Query {
+    fn draw() -> #Random !TestErr Self {
+        let words = Array<i32, 64>.from_repeat(0i32);
+        for i in 0usize..16usize {
+            for j in 0usize..3usize {
+                let x = (Random()# % 5u64).as(i32) + 1i32;
+                words[i * 4usize + j].* = if Random()# % 2u64 == 0u64 { x } else { -x }
+            }
+        }
+        Self { words: words }
+    }
+}
+
+struct Fast {
+    valid: bool,
+}
+
+impl NaiveOracle<Query, bool> for Fast {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, q: *Query) -> bool {
+        let db = Cdcl.solve(5usize, q.words.as_slice()).unwrap();
+        self.valid.* = db.verify_proof();
+        if db.sat() {
+            var mask = 0u32;
+            for i in 0usize..5usize {
+                let truth = db.model<db.ref>(db.atom<db.ref>(i).unwrap());
+                if truth == .yes {
+                    mask += BitVec<32>.from_bit(i).as(u32);
+                }
+            }
+            self.valid.* = self.valid.* and accepts(q, mask);
+        }
+        db.sat()
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+fn accepts(q: *Query, mask: u32) -> bool {
+    for i in 0usize..16usize {
+        var valid = false;
+        for j in 0usize..3usize {
+            let lit = q.words[i * 4usize + j].*;
+            let index = (lit.max(-lit) - 1i32).as(usize);
+            if mask'bitvec[index] == 1 == (lit > 0i32) {
+                valid = true;
+            }
+        }
+        return false while not valid;
+    }
+    true
+}
+
+struct TruthTable {
+    models: usize,
+}
+
+impl NaiveOracle<Query, bool> for TruthTable {
+    fn initial() -> Self = Self { models: 0usize }
+
+    fn apply(*self, q: *Query) -> bool {
+        self.models.* = 0usize;
+        for mask in 0u32..32u32 {
+            if accepts(q, mask) {
+                self.models.* += 1usize;
+            }
+        }
+        self.models.* != 0usize
+    }
+
+    fn verify_invariants(*self) -> bool = self.models.* <= 32usize;
+}
+
+pub fn run() -> u64 {
+    assert(Type.size_of(Lit) == 4usize and Type.size_of(?Lit) == Type.size_of(Lit));
+    assert(Type.size_of(Truth) == 1usize);
+    let scratch = scratch_bytes(32768usize);
+    assert(check_allocators(Fixture, scratch.as_slice()).unwrap() > 0usize);
+    assert(check_oracle(Fast, TruthTable, Query, bool, .seed = 51u64, .label = "ALG-051").unwrap() matches null);
+    let result = Fixture.run();
+    assert(result == EXPECTED);
+    result
+}
+
+test compare {
+    assert(run() == 1u64);
+}
+
+test bad_input {
+    let missing: Array<i32, 1> = [1];
+    assert(Cdcl.solve(1usize, missing.as_slice()) matches error CnfErr.MissingTerminator);
+    assert(Cdcl.solve(0usize, missing.as_slice()) matches error CnfErr.Variable);
+    let empty: Array<i32, 1> = [0];
+    let no = Cdcl.solve(0usize, empty.as_slice()).unwrap();
+    assert(not no.sat() and no.verify_proof());
+    let yes = Cdcl.solve(0usize, empty.as_slice().slice(0usize, 0usize).unwrap()).unwrap();
+    assert(yes.sat() and yes.verify_proof());
+}

@@ -1,0 +1,437 @@
+pub use suite.{EXPECTED, run}
+use ds_38.Domain;
+use std.mem.{Box, deliver_domain_alloc}
+use std.prelude.*;
+use std.sync.{AtomicOrdering, AtomicUsize, Send, Sync}
+
+pub enum SplitErr {
+    Busy,
+    Full,
+}
+
+derive Clone, Copy, Eq, Debug for SplitErr;
+
+const LEVELS: usize = 25usize;
+const LIMIT: usize = 33554432usize;
+
+fn hash(key: u64) -> u64 = key *% 0x9e37_79b9_7f4a_7c15u64;
+fn regular(key: u64) -> u64 = (hash(key)'bitvec or 0x8000_0000_0000_0000u64'bitvec).reverse().as(u64);
+fn sentinel(bucket: usize) -> u64 = bucket.as(u64)'bitvec.reverse().as(u64);
+fn level(bucket: usize) -> usize = 63usize - bucket.as(u64)'bitvec.leading_zeros().as(usize);
+fn width(l: usize) -> usize = 1u64'bitvec.shl(l.as(u32)).as(usize);
+
+fn cas(slot: *AtomicUsize, old: usize, fresh: usize) -> bool {
+    slot.compare_exchange(old, fresh, AtomicOrdering.seq_cst, AtomicOrdering.acquire) match {
+        _! => true,
+        error _ => false,
+    }
+}
+
+struct Row {
+    split: u64,
+    key: u64,
+    value: u64,
+    next: AtomicUsize,
+}
+
+derive Send, Sync for Row;
+
+impl Row {
+    fn new(split: u64, key: u64, value: u64) -> Self = Self { split: split, key: key, value: value, next: AtomicUsize.new(0usize) }
+    fn before(*self, order: u64, key: u64) -> bool = self.split.* < order or (self.split.* == order and self.key.* < key);
+}
+
+pub struct SplitUpdate
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private node: Box<Row, .A = A, .allocator = allocator>,
+}
+
+impl Linear for SplitUpdate<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {}
+
+impl SplitUpdate<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn cancel(self) {
+        let SplitUpdate { node } = self;
+    }
+}
+
+struct Window {
+    previous: usize,
+    current: usize,
+    next: usize,
+    prior: ?u64,
+}
+
+derive Clone, Copy for Window;
+
+pub struct SplitMap
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private domain: Domain<.A = A, .allocator = allocator>,
+    private pages: Vec<AtomicUsize, .A = A, .allocator = allocator>,
+    private head: AtomicUsize,
+    private buckets: AtomicUsize,
+    private count: AtomicUsize,
+    private credits: AtomicUsize,
+    private capacity: usize,
+}
+
+-- Shared state is atomic or immutable after publication. Epoch pins cover
+-- every access to detachable nodes. Directory pages live until exclusive Drop.
+unsafe impl Send for SplitMap<.A = A, .allocator = alloc> where A :- Allocator + Send + Sync, quote alloc: lift *A {}
+
+unsafe impl Sync for SplitMap<.A = A, .allocator = alloc> where A :- Allocator + Send + Sync, quote alloc: lift *A {}
+
+fn row(addr: usize) -> *Row {
+    assert(addr != 0usize and addr % 2usize == 0usize);
+    unsafe { builtin.mem.raw_ptr(Row, addr) }
+}
+
+impl SplitMap<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn try_new(threads: usize, capacity: usize) -> !AllocErr Self {
+        let domain = Domain<.A = A, .allocator = alloc>.try_new(threads, capacity)!;
+        let pages = Vec<AtomicUsize, .A = A, .allocator = alloc>.try_with_capacity(LEVELS)!;
+        for i in 0usize..LEVELS {
+            pages.try_push(AtomicUsize.new(0usize))!;
+        }
+        Self {
+            domain: domain,
+            pages: pages,
+            head: AtomicUsize.new(0usize),
+            buckets: AtomicUsize.new(2usize),
+            count: AtomicUsize.new(0usize),
+            credits: AtomicUsize.new(capacity),
+            capacity: capacity,
+        }
+    }
+
+    pub fn new(threads: usize, capacity: usize) -> !DecideAllocErr(alloc) Self {
+        deliver_alloc<alloc>(Self.try_new(threads, capacity))
+    }
+
+    pub fn buckets(*self) -> usize = self.buckets.load(AtomicOrdering.acquire);
+
+    fn page(*self, addr: usize) -> *Vec<AtomicUsize, .A = A, .allocator = alloc> {
+        unsafe { builtin.mem.raw_ptr(Vec<AtomicUsize, .A = A, .allocator = alloc>, addr) }
+    }
+
+    fn create_page(*self, l: usize) -> !AllocErr usize {
+        let slot = self.pages[l];
+        let old = slot.load(AtomicOrdering.acquire);
+        return old while old != 0usize;
+        let slots = Vec<AtomicUsize, .A = A, .allocator = alloc>.try_with_capacity(width(l))!;
+        for i in 0usize..width(l) {
+            slots.try_push(AtomicUsize.new(0usize))!;
+        }
+        let page = Box<Vec<AtomicUsize, .A = A, .allocator = alloc>, .A = A, .allocator = alloc>.try_new(slots)!;
+        let p = page.into_raw();
+        let addr = unsafe { builtin.mem.ptr_addr(p) }
+        return addr while cas(slot, 0usize, addr);
+
+        -- SAFETY: only our unpublished allocation is released.
+        let rejected = unsafe { Box<Vec<AtomicUsize, .A = A, .allocator = alloc>, .A = A, .allocator = alloc>.from_raw(p) }
+        slot.load(AtomicOrdering.acquire)
+    }
+
+    fn predecessor(*self, previous: usize) -> *AtomicUsize {
+        if previous == 0usize { self.head } else { row(previous).next }
+    }
+
+    fn unlink(*self, previous: usize, current: usize, successor: usize) {
+        if cas(self.predecessor(previous), current, successor) {
+            -- SAFETY: only the thread physically splicing out the marked
+            -- node submits it. Credits cover live, prepared and retired rows.
+            -- Concurrent collectors may recycle a slot behind our cursor.
+            -- A full pass cannot miss the free slot without other progress.
+            while not unsafe { self.domain.retire(row(current)) } {}
+        }
+    }
+
+    fn find(*self, start: usize, order: u64, key: u64) -> Window {
+        while true {
+            var p = start;
+            var c = self.predecessor(p).load(AtomicOrdering.seq_cst);
+            while c != 0usize {
+                let item = row(c);
+                let n = item.next.load(AtomicOrdering.seq_cst);
+                if n % 2usize == 1usize {
+                    self.unlink(p, c, n - 1usize);
+                    break;
+                }
+                if not item.before(order, key) {
+                    let prior: ?u64 = if item.split.* == order and item.key.* == key { item.value.* } else { null }
+                    return Window { previous: p, current: c, next: n, prior: prior }
+                }
+                p = c;
+                c = n;
+            }
+            if c == 0usize {
+                return Window { previous: p, current: 0usize, next: 0usize, prior: null }
+            }
+        }
+        abort()
+    }
+
+    -- Clear the highest set bit for the parent. Its sentinel is permanent.
+    fn bucket(*self, index: usize) -> !AllocErr usize {
+        return 0usize while index == 0usize;
+        let l = level(index);
+        let addr = self.create_page(l)!;
+        let parent = index - width(l);
+        let slot = self.page(addr)[parent];
+        let existing = slot.load(AtomicOrdering.acquire);
+        return existing while existing != 0usize;
+        let start = self.bucket(parent)!;
+        let order = sentinel(index);
+        while true {
+            let w = self.find(start, order, index.as(u64));
+            if w.prior != null {
+                let _ = cas(slot, 0usize, w.current);
+                return w.current;
+            }
+            let item = Row.new(order, index.as(u64), 0u64);
+            item.next.store(w.current, AtomicOrdering.relaxed);
+            let box = Box<Row, .A = A, .allocator = alloc>.try_new(item)!;
+            let ptr = box.into_raw();
+            let candidate = unsafe { builtin.mem.ptr_addr(ptr) }
+            if cas(self.predecessor(w.previous), w.current, candidate) {
+                let _ = cas(slot, 0usize, candidate);
+                return candidate;
+            }
+            let rejected = unsafe { Box<Row, .A = A, .allocator = alloc>.from_raw(ptr) }
+        }
+        abort()
+    }
+
+    fn reserve(*self) -> bool {
+        var swept = false;
+        while true {
+            let credit = self.credits.load(AtomicOrdering.acquire);
+            if credit == 0usize {
+                return false while swept;
+                for j in 0usize..2usize {
+                    let _ = self.domain.advance();
+                }
+                let count = self.domain.collect();
+                let _ = self.credits.fetch_add(count, AtomicOrdering.release);
+                swept = true;
+            } else {
+                return true while cas(self.credits, credit, credit - 1usize);
+            }
+        }
+        abort()
+    }
+
+    fn install(*self, start: usize, ptr: *Row) -> ?u64 {
+        let addr = unsafe { builtin.mem.ptr_addr(ptr) }
+        while true {
+            let w = self.find(start, ptr.split.*, ptr.key.*);
+            if w.prior != null {
+                -- Mark and redirect in one CAS. A helper can complete the
+                -- physical replacement even if the publishing thread stalls.
+                ptr.next.store(w.next, AtomicOrdering.relaxed);
+                if cas(row(w.current).next, w.next, addr + 1usize) {
+                    self.unlink(w.previous, w.current, addr);
+                    return w.prior;
+                }
+            } else {
+                ptr.next.store(w.current, AtomicOrdering.relaxed);
+                if cas(self.predecessor(w.previous), w.current, addr) {
+                    let count = self.count.fetch_add(1usize, AtomicOrdering.relaxed) +% 1usize;
+                    let size = self.buckets();
+                    if size < LIMIT and count <= self.capacity.* and count > 2usize * size {
+                        let _ = cas(self.buckets, size, size * 2usize);
+                    }
+                    return null;
+                }
+            }
+        }
+        abort()
+    }
+
+    pub fn try_prepare(*self, key: u64, value: u64) -> !AllocErr SplitUpdate<.A = A, .allocator = alloc> {
+        let item = Box<Row, .A = A, .allocator = alloc>.try_new(Row.new(regular(key), key, value))!;
+        SplitUpdate<.A = A, .allocator = alloc> { node: item }
+    }
+
+    pub fn prepare(*self, key: u64, value: u64) -> !DecideAllocErr(alloc) SplitUpdate<.A = A, .allocator = alloc> {
+        let node = deliver_alloc<alloc>(Box<Row, .A = A, .allocator = alloc>.try_new(Row.new(regular(key), key, value)))!;
+        SplitUpdate<.A = A, .allocator = alloc> { node: node }
+    }
+
+    pub fn try_apply(*self, change: SplitUpdate<.A = A, .allocator = alloc>) -> ![AllocErr, SplitErr] ?u64 {
+        let SplitUpdate { node } = change;
+        return error SplitErr.Full while not self.reserve();
+        self.pinned(self.domain, node)
+    }
+
+    fn pinned(*self, d: *Domain<.A = A, .allocator = alloc>, node: Box<Row, .A = A, .allocator = alloc>) -> ![AllocErr, SplitErr] ?u64 {
+        let pin = d.pin<d>();
+        if not pin.held() {
+            d.unpin<d>(pin);
+            let _ = self.credits.fetch_add(1usize, AtomicOrdering.release);
+            return error SplitErr.Busy;
+        }
+        let index = hash(node.as_ptr().key.*).as(usize) % self.buckets();
+        let result = self.bucket(index);
+        result match {
+            start! => {
+                let prior = self.install(start, node.into_raw());
+                d.unpin<d>(pin);
+                prior
+            },
+            error err => {
+                d.unpin<d>(pin);
+                let _ = self.credits.fetch_add(1usize, AtomicOrdering.release);
+                return error err;
+            },
+        }
+    }
+
+    pub fn apply(*self, change: SplitUpdate<.A = A, .allocator = alloc>) -> !DecideAllocErr(alloc) !SplitErr ?u64 {
+        deliver_domain_alloc<alloc>(SplitErr, self.try_apply(change))
+    }
+
+    fn probe(*self, d: *Domain<.A = A, .allocator = alloc>, key: u64, erase: bool) -> ![AllocErr, SplitErr] ?u64 {
+        let pin = d.pin<d>();
+        if not pin.held() {
+            d.unpin<d>(pin);
+            return error SplitErr.Busy;
+        }
+        let result = self.bucket(hash(key).as(usize) % self.buckets());
+        result match {
+            start! => {
+                let prior = self.access(start, key, erase);
+                d.unpin<d>(pin);
+                prior
+            },
+            error err => {
+                d.unpin<d>(pin);
+                return error err;
+            },
+        }
+    }
+
+    fn access(*self, start: usize, key: u64, erase: bool) -> ?u64 {
+        while true {
+            let w = self.find(start, regular(key), key);
+            return w.prior while not erase or w.prior == null;
+            if cas(row(w.current).next, w.next, w.next + 1usize) {
+                self.unlink(w.previous, w.current, w.next);
+                let _ = self.count.fetch_sub(1usize, AtomicOrdering.relaxed);
+                return w.prior;
+            }
+        }
+        abort()
+    }
+
+    pub fn try_get(*self, key: u64) -> ![AllocErr, SplitErr] ?u64 = self.probe(self.domain, key, false);
+    pub fn try_remove(*self, key: u64) -> ![AllocErr, SplitErr] ?u64 = self.probe(self.domain, key, true);
+
+    pub fn get(*self, key: u64) -> !DecideAllocErr(alloc) !SplitErr ?u64 {
+        deliver_domain_alloc<alloc>(SplitErr, self.try_get(key))
+    }
+
+    pub fn remove(*self, key: u64) -> !DecideAllocErr(alloc) !SplitErr ?u64 {
+        deliver_domain_alloc<alloc>(SplitErr, self.try_remove(key))
+    }
+
+    fn ordered(*self) -> bool {
+        var p = 0usize;
+        var addr = self.head.load(AtomicOrdering.acquire);
+        var n = 0usize;
+        var dummy = 0usize;
+        while addr != 0usize {
+            let item = row(addr);
+            let next = item.next.load(AtomicOrdering.acquire);
+            if next % 2usize == 1usize {
+                addr = next - 1usize;
+                continue;
+            }
+            return false while p != 0usize and not row(p).before(item.split.*, item.key.*);
+            if item.split.* % 2u64 == 0u64 {
+                let index = item.key.*.as(usize);
+                return false while index == 0usize or index >= self.buckets() or sentinel(index) != item.split.*;
+                let l = level(index);
+                let page = self.pages[l].load(AtomicOrdering.acquire);
+                return false while page == 0usize or self.page(page)[index - width(l)].load(AtomicOrdering.acquire) != addr;
+                dummy += 1usize;
+            } else {
+                return false while item.split.* != regular(item.key.*);
+                n += 1usize;
+            }
+            p = addr;
+            addr = next;
+        }
+        n == self.count.load(AtomicOrdering.acquire) and dummy < self.buckets() and n <= self.capacity.*
+    }
+
+    fn verify_pinned(*self, d: *Domain<.A = A, .allocator = alloc>) -> bool {
+        let pin = d.pin<d>();
+        let ok = pin.held() and self.ordered() and d.verify_invariants();
+        d.unpin<d>(pin);
+        ok
+    }
+
+    pub fn verify_invariants(*self) -> bool = self.verify_pinned(self.domain);
+}
+
+impl Drop for SplitMap<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn drop(*self) {
+        -- SAFETY: no reader remains. Walk forwarding links too. Retired
+        -- nodes have already left this list and are owned by the domain.
+        var p = self.head.load(AtomicOrdering.relaxed);
+        while p != 0usize {
+            let cur = row(p);
+            let next = cur.next.load(AtomicOrdering.relaxed);
+            p = next - next % 2usize;
+            let item = unsafe { Box<Row, .A = A, .allocator = alloc>.from_raw(cur) }
+        }
+        for i in 0usize..LEVELS {
+            let addr = self.pages[i].load(AtomicOrdering.relaxed);
+            if addr != 0usize {
+                let page = unsafe { Box<Vec<AtomicUsize, .A = A, .allocator = alloc>, .A = A, .allocator = alloc>.from_raw(self.page(addr)) }
+            }
+        }
+    }
+}
+
+test sentinel_splits {
+    let h = SplitMap.new(1usize, 256usize);
+    var first = 0usize;
+    for i in 0u64..130u64 {
+        assert(h.apply(h.prepare(i, i + 1u64)).unwrap() == null);
+        if i == 0u64 {
+            first = h.find(0usize, regular(0u64), 0u64).current;
+        }
+        assert(h.find(0usize, regular(0u64), 0u64).current == first and first != 0usize);
+        assert(h.verify_invariants());
+    }
+    assert(h.buckets() == 128usize);
+    for i in 0u64..130u64 {
+        assert(h.get(i).unwrap().unwrap() == i + 1u64);
+        assert(h.remove(i).unwrap().unwrap() == i + 1u64);
+        assert(h.verify_invariants());
+    }
+}
+
+test same_order_different_keys {
+    let h = SplitMap.new(1usize, 4usize);
+    let a = 0x8000_0000_0000_0001u64;
+    let b = 1u64;
+    assert(regular(a) == regular(b));
+    assert(h.apply(h.prepare(a, 1u64)).unwrap() == null);
+    assert(h.apply(h.prepare(b, 2u64)).unwrap() == null);
+    for i in 1u64..100u64 {
+        assert(h.apply(h.prepare(a, i + 1u64)).unwrap().unwrap() == i);
+        assert(h.get(b).unwrap().unwrap() == 2u64 and h.verify_invariants());
+    }
+    h.prepare(3u64, 1u64).cancel();
+    assert(h.get(3u64).unwrap() == null);
+}

@@ -1,0 +1,228 @@
+use ds_47;
+use ds_47.kernel.{freeze_filter, freeze_split}
+use ds_47.{Fingerprint, StaticErr, StaticIndex}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use meta;
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+const KEYS: meta.List<u64> = [1, 7, 4, 29, 81, 11, 3, 31];
+const SPLIT = freeze_split(KEYS);
+const FUSE = freeze_filter(KEYS, 4usize, 4usize);
+const XOR = freeze_filter(KEYS, 7usize, 3usize);
+
+pure comptime fn reference() -> u64 {
+    var trace = 0u64;
+    for i in 0..8 {
+        trace = trace *% 257u64 +% SPLIT[i];
+    }
+    for i in 0..16 {
+        trace = trace *% 257u64 +% (FUSE[64 + i] % 256u64);
+    }
+    for i in 0..21 {
+        trace = trace *% 257u64 +% XOR[79 + i];
+    }
+    trace
+}
+
+pub const EXPECTED: u64 = reference();
+
+struct Fixture {}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(Fixture.attempt<A, allocator>())
+    }
+}
+
+impl Fixture {
+    fn attempt() -> !AllocErr u64 where A :- Allocator, quote allocator: lift *A {
+        const data = Array<u64, 8>.from_comptime_list(KEYS);
+        let keys = data;
+        let a =
+            StaticIndex<.A = A, .allocator = allocator>.try_new(keys.as_slice(), .binary_fuse8)! {
+                StaticErr.TooMany => abort(),
+                StaticErr.Repeated => abort(),
+                StaticErr.NoSeed => abort(),
+            }!;
+        let b =
+            StaticIndex<.A = A, .allocator = allocator>.try_new(keys.as_slice(), .xor16)! {
+                StaticErr.TooMany => abort(),
+                StaticErr.Repeated => abort(),
+                StaticErr.NoSeed => abort(),
+            }!;
+        assert(a.verify_invariants() and b.verify_invariants());
+        var ordered = Array<u64, 8>.from_repeat(0u64);
+        for i in 0usize..8usize {
+            let x = keys[i].*;
+            assert(a.contains(x) and b.contains(x));
+            assert(a.slot(x) == b.slot(x));
+            ordered[a.slot(x).unwrap()].* = x;
+        }
+        var trace = 0u64;
+        for i in 0usize..8usize {
+            trace = trace *% 257u64 +% ordered[i].*;
+        }
+        for i in 0usize..16usize {
+            trace = trace *% 257u64 +% a.get(i).as(u64);
+        }
+        for i in 0usize..21usize {
+            trace = trace *% 257u64 +% b.get(i).as(u64);
+        }
+        trace
+    }
+}
+
+pub fn run() -> u64 {
+    let storage = scratch_bytes(65536usize);
+    assert(check_allocators(Fixture, storage.as_slice()).unwrap() > 0usize);
+    assert(check_oracle(Built, ListModel, Dataset, Answer, .seed = 47u64, .label = "DS-47").unwrap() matches null);
+    let value: u64 = Fixture.run();
+    assert(value == EXPECTED);
+    value
+}
+
+test phase_equivalence {
+    assert(run() == EXPECTED);
+}
+
+struct Dataset {
+    n: usize,
+    values: Array<u64, 26>,
+    fused: bool,
+}
+
+impl Draw for Dataset {
+    fn draw() -> #Random !TestErr Self {
+        let n = (Random()# % 27u64).as(usize);
+        let values = Array<u64, 26>.from_repeat(0u64);
+        for i in 0usize..n {
+            values[i].* = Random()# % 4096u64;
+        }
+        if n > 1usize and Random()# % 11u64 == 0u64 {
+            values[0usize].* = values[n - 1usize].*;
+        }
+        Self { n: n, values: values, fused: Random()# % 2u64 == 0u64 }
+    }
+}
+
+struct Answer {
+    repeated: bool,
+    mask: u32,
+    hits: usize,
+}
+
+derive Clone, Copy, Eq for Answer;
+
+impl Answer {
+    fn duplicate() -> Self = Self { repeated: true, mask: 0u32, hits: 0usize }
+}
+
+struct Built {
+    valid: bool,
+}
+
+impl NaiveOracle<Dataset, Answer> for Built {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, d: *Dataset) -> Answer {
+        let items = d.values.as_slice();
+        let keys = items.slice(0usize, d.n.*).unwrap();
+        let kind: Fingerprint = if d.fused.* { .binary_fuse8 } else { .xor16 }
+        let index = StaticIndex.new(keys, kind)! {
+            StaticErr.Repeated => return Answer.duplicate(),
+            _ => abort(),
+        }
+        self.valid.* = index.verify_invariants();
+        var seen = BitVec<32>.zero();
+        var hits = 0usize;
+        for i in 0usize..d.n.* {
+            let key = d.values[i].*;
+            if index.contains(key) {
+                hits += 1usize;
+            }
+            let slot = index.slot(key).unwrap();
+            seen[slot] = 1;
+        }
+        Answer { repeated: false, mask: seen.as(u32), hits: hits }
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct ListModel {
+    count: usize,
+}
+
+impl NaiveOracle<Dataset, Answer> for ListModel {
+    fn initial() -> Self = Self { count: 0usize }
+
+    fn apply(*self, d: *Dataset) -> Answer {
+        self.count.* = 0usize;
+        for i in 0usize..d.n.* {
+            for j in 0usize..i {
+                if d.values[i].* == d.values[j].* {
+                    return Answer.duplicate();
+                }
+            }
+            self.count.* += 1usize;
+        }
+        Answer { repeated: false, mask: BitVec<32>.low_mask(self.count.*).as(u32), hits: self.count.* }
+    }
+
+    fn verify_invariants(*self) -> bool = self.count.* <= 26usize;
+}
+
+test keywords {
+    const SEED: u64 = ds_47.keyword_seed(["let", "if", "else", "fn", "var", "test"]);
+    let names: Array<str, 6> = ["let", "if", "else", "fn", "var", "test"];
+    var used = BitVec<8>.zero();
+    for i in 0usize..6usize {
+        let slot: usize = ds_47.keyword_slot(names[i].*, SEED, 6usize);
+        used = used or BitVec<8>.from_bit(slot);
+    }
+    assert(used.count_ones() == 6u32);
+}
+
+test density {
+    let n = 65536usize;
+    let keys = Vec<u64>.with_capacity(n);
+    for i in 0usize..n {
+        keys.push(i.as(u64));
+    }
+    let index = StaticIndex.new(keys.as_slice(), .binary_fuse8).unwrap();
+    assert(index.verify_invariants() and index.filter_bits() == 75usize * n / 8usize);
+    let seen = scratch_bytes(n);
+    var positives = 0usize;
+    for i in 0usize..n {
+        let x = i.as(u64);
+        assert(index.contains(x));
+        let j = index.slot(x).unwrap();
+        assert(j < n and seen[j].* == 0u8);
+        seen[j].* = 1u8;
+        if index.contains(x + n.as(u64)) {
+            positives += 1usize;
+        }
+    }
+    assert(positives < n / 100usize);
+    assert(index.seed_bits() < 2usize * n);
+}
+
+test multiway_split {
+    const SHORT: meta.List<u64> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12];
+    const TABLE = freeze_split(SHORT);
+    const input = Array<u64, 12>.from_comptime_list(SHORT);
+    let keys = input;
+    let index = StaticIndex.new(keys.as_slice(), .xor16).unwrap();
+    inline for i in 0..12 {
+        const value = TABLE[i];
+        assert(index.slot(value) == i.as(usize));
+    }
+    assert(index.verify_invariants());
+}

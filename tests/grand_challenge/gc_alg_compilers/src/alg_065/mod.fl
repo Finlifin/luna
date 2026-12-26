@@ -1,0 +1,458 @@
+pub use suite.{EXPECTED, run}
+use gc_alg_algebra.IntegerMatrix;
+use gc_alg_scientific.{LinearProgram, Simplex, SimplexErr}
+use num_big.NumericErr;
+use soa_kit.{SoaRecord, SoaVec}
+use std.mem.deliver_domain_alloc;
+use std.prelude.*;
+
+pub enum ScheduleErr {
+    InvalidDomain,
+    InvalidRead,
+    InvalidBudget,
+    SolverFailure,
+    InvalidSchedule,
+}
+
+pub struct Affine {
+    pub slope: i64,
+    pub constant: i64,
+}
+
+derive Clone, Copy for Affine;
+
+impl Affine {
+    pub fn at(self, i: i64) -> i64 = self.slope * i + self.constant;
+    fn bounded(self) -> bool = self.slope >= -64i64 and self.slope <= 64i64 and self.constant >= -64i64 and self.constant <= 64i64;
+    fn shear(self, k: i64) -> Self = Self { slope: self.slope + k, constant: self.constant }
+}
+
+pub struct Nest {
+    pub height: i64,
+    pub low: Affine,
+    pub high: Affine,
+}
+
+derive Clone, Copy for Nest;
+
+-- A[i,j] reads A[i-distance, j-offset(i)] when that point belongs to the nest.
+pub struct ReadOffset {
+    pub distance: i64,
+    pub offset: Affine,
+}
+
+derive Clone, Copy for ReadOffset;
+
+struct Interval {
+    lo: i64,
+    hi: i64,
+}
+
+derive Clone, Copy for Interval;
+
+fn floor_div(n: i64, d: i64) -> i64 = if n >= 0i64 { n / d } else { -((-n + d - 1i64) / d) }
+
+impl Interval {
+    -- Fourier-Motzkin eliminates a coordinate with unit coefficients.
+    -- Each lower/upper pair leaves a single rounded inequality in i.
+    fn restrict(*self, a: Affine, b: Affine) {
+        let m = a.slope - b.slope;
+        let n = b.constant - a.constant;
+        if m > 0i64 {
+            self.hi.* = self.hi.*.min(floor_div(n, m));
+        } else if m < 0i64 {
+            self.lo.* = self.lo.*.max(-floor_div(n, -m));
+        } else if n < 0i64 {
+            self.hi.* = self.lo.* - 1i64;
+        }
+    }
+
+    fn project(*self, low: Affine, high: Affine, other_low: Affine, other_high: Affine) {
+        self.restrict(low, high);
+        self.restrict(other_low, other_high);
+        self.restrict(low, other_high);
+        self.restrict(other_low, high);
+    }
+}
+
+impl Nest {
+    fn valid(self) -> bool {
+        return false while self.height < 1i64 or self.height > 32i64 or not self.low.bounded() or not self.high.bounded();
+        let endpoints = [0i64, self.height - 1i64];
+        for k in 0usize..2usize {
+            let i = endpoints[k].*;
+            return false while self.low.at(i) < 0i64 or self.high.at(i) >= 32i64 or self.low.at(i) > self.high.at(i);
+        }
+        true
+    }
+
+    fn contains(self, i: i64, j: i64) -> bool = i >= 0i64 and i < self.height and j >= self.low.at(i) and j <= self.high.at(i);
+
+    fn overlap(self, r: ReadOffset) -> Interval {
+        let d = r.distance;
+        let window = Interval { lo: d, hi: self.height - 1i64 }
+        let low = Affine { slope: self.low.slope + r.offset.slope, constant: self.low.at(-d) + r.offset.constant }
+        let high = Affine { slope: self.high.slope + r.offset.slope, constant: self.high.at(-d) + r.offset.constant }
+        window.project(self.low, self.high, low, high);
+        window
+    }
+
+    fn extent(self, k: i64) -> Interval {
+        let last = self.height - 1i64;
+        Interval { lo: self.low.constant.min(self.low.shear(k).at(last)), hi: self.high.constant.max(self.high.shear(k).at(last)) }
+    }
+
+    fn cost(self, k: i64, reads: Slice<ReadOffset>) -> i64 {
+        return 1000000i64 while k < 0i64 or k > 31i64;
+        for i in 0usize..reads.len() {
+            let r = reads[i].*;
+            let active = self.overlap(r);
+            continue while active.lo > active.hi;
+            return 1000000i64 while k * r.distance + r.offset.at(active.lo).min(r.offset.at(active.hi)) < 0i64;
+        }
+        let span = self.extent(k);
+        32i64 * (span.hi - span.lo) + k
+    }
+}
+
+-- Variables k, min(w), max(w), and two Farkas multipliers per read.
+-- w = k*i+j, so extrema occur at the two ends of both affine boundaries.
+struct Constraints {
+    matrix: Array<f64, 187>,
+    rhs: Array<f64, 17>,
+    objective: Array<f64, 11>,
+}
+
+impl Constraints {
+    fn build(nest: Nest, reads: Slice<ReadOffset>) -> !ScheduleErr Self {
+        let a = Array<f64, 187>.from_repeat(0.0f64);
+        let b = Array<f64, 17>.from_repeat(0.0f64);
+        let c = Array<f64, 11>.from_repeat(0.0f64);
+        a[0usize].* = 1.0f64;
+        b[0usize].* = 31.0f64;
+        c[0usize].* = -1.0f64;
+        c[1usize].* = 32.0f64;
+        c[2usize].* = -32.0f64;
+        for end in 0usize..2usize {
+            let i = end.as(i64) * (nest.height - 1i64);
+            let row = 1usize + 2usize * end;
+            a[11usize * row].* = -i.as(f64);
+            a[11usize * row + 1usize].* = 1.0f64;
+            b[row].* = nest.low.at(i).as(f64);
+            a[11usize * (row + 1usize)].* = i.as(f64);
+            a[11usize * (row + 1usize) + 2usize].* = -1.0f64;
+            b[row + 1usize].* = -nest.high.at(i).as(f64);
+        }
+        for t in 0usize..reads.len() {
+            let r = reads[t].*;
+            return error ScheduleErr.InvalidRead while r.distance < 0i64 or r.distance > 31i64 or not r.offset.bounded();
+            let active = nest.overlap(r);
+            continue while active.lo > active.hi;
+            return error ScheduleErr.InvalidRead while r.distance == 0i64 and r.offset.at(active.lo).min(r.offset.at(active.hi)) <= 0i64;
+
+            -- k*d + p*i + q = lambda*(i-L) + mu*(H-i) + slack.
+            let row = 5usize + t * 3usize;
+            let col = 3usize + t * 2usize;
+            let base = row * 11usize + col;
+            a[base].* = 1.0f64;
+            a[base + 1usize].* = -1.0f64;
+            b[row].* = r.offset.slope.as(f64);
+            a[base + 11usize].* = -1.0f64;
+            a[base + 12usize].* = 1.0f64;
+            b[row + 1usize].* = -r.offset.slope.as(f64);
+            a[(row + 2usize) * 11usize].* = -r.distance.as(f64);
+            a[base + 22usize].* = -active.lo.as(f64);
+            a[base + 23usize].* = active.hi.as(f64);
+            b[row + 2usize].* = r.offset.constant.as(f64);
+        }
+        Self { matrix: a, rhs: b, objective: c }
+    }
+
+    fn optimum(*self, nest: Nest, reads: Slice<ReadOffset>) -> ![AllocErr, ScheduleErr] i64 where A :- Allocator, quote alloc: lift *A {
+        let problem = LinearProgram { matrix: self.matrix.as_slice(), rhs: self.rhs.as_slice(), objective: self.objective.as_slice() }
+        let solution = Simplex<.A = A, .allocator = alloc>.try_solve(problem, 256usize)! {
+            SimplexErr.Numerical or SimplexErr.IterationLimit or SimplexErr.Layout => return error ScheduleErr.SolverFailure,
+        }
+        return error ScheduleErr.SolverFailure while solution.verdict() != .optimal or not solution.verify_invariants(problem);
+        let real = solution.variable(0usize).unwrap();
+        let low = real.max(0.0f64).as(i64);
+        let high = low + 1i64;
+        let k = if nest.cost(low, reads) <= nest.cost(high, reads) { low } else { high }
+
+        -- A convex piecewise-linear objective over an interval. Verify integer
+        -- optimality at both neighbours without trusting the floating-point LP.
+        let cost = nest.cost(k, reads);
+        return error ScheduleErr.SolverFailure while cost >= 1000000i64 or cost > nest.cost(k - 1i64, reads) or cost > nest.cost(k + 1i64, reads);
+        k
+    }
+}
+
+pub struct Iteration {
+    pub i: i64,
+    pub j: i64,
+    pub tile: usize,
+    pub value: u64,
+    private mask: BitVec<8>,
+}
+
+derive Clone, Copy, SoaRecord for Iteration;
+
+struct Inputs {
+    bits: BitVec<8>,
+}
+
+derive Clone, Copy for Inputs;
+
+enum Sources {
+    initial,
+    recurrence,
+}
+
+derive Clone, Copy, Eq for Sources;
+
+pure comptime fn Payload(tag: Symbol) -> Type {
+    tag match {
+        .initial => void,
+        .recurrence => Inputs,
+        _ => NoReturn,
+    }
+}
+
+impl VariantPatternView for Iteration {
+    assoc Tag: Type = Sources;
+    assoc View: pure comptime fn(Symbol) -> Type = Payload;
+
+    fn variant_pattern_view_tag(*self) -> Sources = if self.mask.* == BitVec<8>.zero() { .initial } else { .recurrence }
+
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
+        inline if tag == .recurrence { Inputs { bits: self.mask.* } } else { () }
+    }
+}
+
+-- A copied iteration records its complete set of active reads.
+unsafe impl StableVariantPatternView for Iteration {}
+
+struct Shape {
+    outer: i64,
+    inner: i64,
+    swapped: bool,
+}
+
+derive Clone, Copy for Shape;
+
+impl Shape {
+    fn choose(n: i64, w: i64, budget: i64) -> Self {
+        var best = Self { outer: 1i64, inner: 1i64, swapped: false }
+        var score = 100000000000i64;
+        for orientation in 0usize..2usize {
+            let swapped = orientation == 1usize;
+            let rows = if swapped { w } else { n }
+            let cols = if swapped { n } else { w }
+            for i in 1i64..(rows.min(budget) + 1i64) {
+                let j = cols.min(budget / i);
+                let stripes = (rows + i - 1i64) / i;
+                let total = stripes * ((cols + j - 1i64) / j);
+
+                -- Minimize tile count, then outer strips, then outer span.
+                let cost = (total * 1024i64 + stripes) * 1024i64 + rows;
+                if cost < score {
+                    best = Self { outer: i, inner: j, swapped: swapped }
+                    score = cost;
+                }
+            }
+        }
+        best
+    }
+}
+
+pub struct Schedule
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private nest: Nest,
+    private reads: Vec<ReadOffset, .A = A, .allocator = allocator>,
+    private steps: SoaVec<Iteration, .A = A, .allocator = allocator>,
+    private shape: Shape,
+    private k: i64,
+}
+
+impl Schedule<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn len(*self) -> usize = self.steps.len();
+    pub fn get(*self, index: usize) -> ?Iteration = self.steps.get(index);
+    pub fn skew(*self) -> i64 = self.k.*;
+    pub fn swapped(*self) -> bool = self.shape.swapped.*;
+    pub fn outer_tile(*self) -> i64 = self.shape.outer.*;
+    pub fn inner_tile(*self) -> i64 = self.shape.inner.*;
+
+    pub fn transform(*self) -> Array<i64, 4> {
+        if self.swapped() { [self.k.*, 1i64, 1i64, 0i64] } else { [1i64, 0i64, self.k.*, 1i64] }
+    }
+
+    fn unimodular(*self) -> ![AllocErr, NumericErr] bool {
+        let map = self.transform();
+        let matrix = IntegerMatrix<.A = A, .allocator = alloc>.try_from_i64(2usize, 2usize, map.as_slice())!;
+        let determinant = matrix.try_determinant()!;
+        determinant.bit_len() == 1usize and determinant.is_negative() == self.swapped()
+    }
+
+    fn emit(*self, i: i64, w: i64, tile: usize, state: Slice<u64>) -> ![AllocErr, ScheduleErr] void {
+        let j = w - self.k.* * i;
+        return error ScheduleErr.InvalidSchedule while not self.nest.*.contains(i, j);
+        let index = (i * 32i64 + j).as(usize);
+        return error ScheduleErr.InvalidSchedule while state[index].* != 65521u64;
+        var mask = BitVec<8>.zero();
+        for t in 0usize..self.reads.len() {
+            let r = self.reads[t].*;
+            if self.nest.*.contains(i - r.distance, j - r.offset.at(i)) {
+                mask = mask or BitVec<8>.from_bit(t);
+            }
+        }
+        var point = Iteration { i: i, j: j, tile: tile, mask: mask, value: index.as(u64) + 1u64 }
+        point match {
+            .initial => {},
+            .recurrence(active) => {
+                for t in 0usize..self.reads.len() {
+                    continue while (active.bits and BitVec<8>.from_bit(t)) == BitVec<8>.zero();
+                    let r = self.reads[t].*;
+                    let prev = ((i - r.distance) * 32i64 + j - r.offset.at(i)).as(usize);
+                    return error ScheduleErr.InvalidSchedule while state[prev].* == 65521u64;
+                    point.value += (1u64 + t.as(u64)) * state[prev].*;
+                }
+                point.value %= 65521u64;
+            },
+        }
+        state[index].* = point.value;
+        self.steps.try_push(point)!;
+    }
+
+    fn enumerate(*self) -> ![AllocErr, ScheduleErr] void {
+        let state = Array<u64, 1024>.from_repeat(65521u64);
+        let extent = self.nest.*.extent(self.k.*);
+        let n = self.nest.height.*;
+        let width = extent.hi - extent.lo + 1i64;
+        let rows = if self.swapped() { width } else { n }
+        let cols = if self.swapped() { n } else { width }
+        let low = self.nest.low.*.shear(self.k.*);
+        let high = self.nest.high.*.shear(self.k.*);
+        var tile = 0usize;
+        var u = 0i64;
+        while u < rows {
+            var v = 0i64;
+            while v < cols {
+                let end_u = (u + self.outer_tile()).min(rows) - 1i64;
+                let end_v = (v + self.inner_tile()).min(cols) - 1i64;
+                let w0 = extent.lo + (if self.swapped() { u } else { v });
+                let w1 = extent.lo + (if self.swapped() { end_u } else { end_v });
+                let range = Interval { lo: if self.swapped() { v } else { u }, hi: if self.swapped() { end_v } else { end_u } }
+                range.project(low, high, Affine { slope: 0i64, constant: w0 }, Affine { slope: 0i64, constant: w1 });
+                if range.lo <= range.hi {
+                    if self.swapped() {
+                        for w in w0..(w1 + 1i64) {
+                            let line = Affine { slope: 0i64, constant: w }
+                            let indices = range;
+                            indices.project(low, high, line, line);
+                            for i in indices.lo..(indices.hi + 1i64) {
+                                self.emit(i, w, tile, state.as_slice())!;
+                            }
+                        }
+                    } else {
+                        for i in range.lo..(range.hi + 1i64) {
+                            for w in w0.max(low.at(i))..(w1.min(high.at(i)) + 1i64) {
+                                self.emit(i, w, tile, state.as_slice())!;
+                            }
+                        }
+                    }
+                }
+                v += self.inner_tile();
+                tile += 1usize;
+            }
+            u += self.outer_tile();
+        }
+    }
+}
+
+impl Schedule<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn compile(nest: Nest, reads: Slice<ReadOffset>, budget: i64) -> !DecideAllocErr(alloc) !ScheduleErr Self {
+        deliver_domain_alloc<alloc>(ScheduleErr, Self.try_compile(nest, reads, budget))
+    }
+
+    pub fn try_compile(nest: Nest, reads: Slice<ReadOffset>, budget: i64) -> ![AllocErr, ScheduleErr] Self {
+        return error ScheduleErr.InvalidDomain while not nest.valid();
+        return error ScheduleErr.InvalidRead while reads.len() > 4usize;
+        return error ScheduleErr.InvalidBudget while budget < 1i64 or budget > 64i64;
+        let constraints = Constraints.build(nest, reads)!;
+        let k = constraints.optimum<A, alloc>(nest, reads)!;
+        let span = nest.extent(k);
+        let schedule = Self {
+            nest: nest,
+            k: k,
+            reads: Vec<ReadOffset, .A = A, .allocator = alloc>.new(),
+            steps: SoaVec<Iteration, .A = A, .allocator = alloc>.new(),
+            shape: Shape.choose(nest.height, span.hi - span.lo + 1i64, budget),
+        }
+        let valid = schedule.unimodular()! {
+            NumericErr.DivisionByZero
+            or NumericErr.DomainError
+            or NumericErr.SingularMatrix
+            or NumericErr.DimensionMismatch
+            or NumericErr.Overflow
+            or NumericErr.NotInvertible
+            or NumericErr.ConvergenceFailed => return error ScheduleErr.SolverFailure,
+        }
+        return error ScheduleErr.InvalidSchedule while not valid;
+        for t in 0usize..reads.len() {
+            schedule.reads.try_push(reads[t].*)!;
+        }
+        schedule.enumerate()!;
+        return error ScheduleErr.InvalidSchedule while not schedule.verify_invariants();
+        schedule
+    }
+
+    -- Re-evaluate the source program in the original lexicographic order.
+    -- Consume each expected cell exactly once, checking values and tile indices.
+    pub fn verify_invariants(*self) -> bool {
+        let expected = Array<u64, 1024>.from_repeat(65521u64);
+        let nest = self.nest.*;
+        var count = 0usize;
+        for i in 0i64..nest.height {
+            for j in nest.low.at(i)..(nest.high.at(i) + 1i64) {
+                let addr = (i * 32i64 + j).as(usize);
+                var value = addr.as(u64) + 1u64;
+                for t in 0usize..self.reads.len() {
+                    let r = self.reads[t].*;
+                    let p = i - r.distance;
+                    let q = j - r.offset.at(i);
+                    if nest.contains(p, q) {
+                        let x = expected[(32i64 * p + q).as(usize)].*;
+                        return false while x == 65521u64;
+                        value += x * (1u64 + t.as(u64));
+                    }
+                }
+                expected[addr].* = value % 65521u64;
+                count += 1usize;
+            }
+        }
+        return false while count != self.steps.len();
+        let transform = self.transform();
+        let range = nest.extent(self.k.*);
+        let columns = if self.swapped() { nest.height } else { range.hi - range.lo + 1i64 }
+        let stride = (columns + self.inner_tile() - 1i64) / self.inner_tile();
+        var previous = -1i64;
+        for t in 0usize..count {
+            let it = self.steps.get(t).unwrap();
+            return false while not nest.contains(it.i, it.j);
+            let addr = (it.i * 32i64 + it.j).as(usize);
+            return false while expected[addr].* != it.value or it.value >= 65521u64;
+            expected[addr].* = 65521u64;
+            let outer = transform[0usize].* * it.i + transform[1usize].* * it.j - (if self.swapped() { range.lo } else { 0i64 });
+            let inner = transform[2usize].* * it.i + transform[3usize].* * it.j - (if self.swapped() { 0i64 } else { range.lo });
+            let tile = outer / self.outer_tile() * stride + inner / self.inner_tile();
+            let stamp = (tile * self.outer_tile() + outer % self.outer_tile()) * self.inner_tile() + inner % self.inner_tile();
+            return false while tile.as(usize) != it.tile or stamp <= previous;
+            previous = stamp;
+        }
+        true
+    }
+}

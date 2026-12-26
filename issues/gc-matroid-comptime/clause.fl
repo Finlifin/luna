@@ -1,0 +1,28 @@
+use std.prelude.*;
+
+trait Choice where Item {
+    fn runtime(x: Item) -> bool;
+
+    ^attrs.comptime_phase
+    pure comptime fn accepts(x: Item) -> bool;
+}
+
+struct Positive {}
+
+impl Choice<u8> for Positive {
+    fn runtime(x: u8) -> bool = x > 0u8;
+}
+
+comptime impl Choice<u8> for Positive {
+    pure comptime fn accepts(x: u8) -> bool = x > 0u8;
+}
+
+pure comptime fn evaluate(x: X) -> bool where X, T :- Choice<X> {
+    T.as(Choice<X>).accepts(x)
+}
+
+const OK: bool = evaluate<u8, Positive>(1u8);
+
+test dispatch {
+    assert(OK and Positive.runtime(1u8));
+}

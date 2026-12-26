@@ -1,0 +1,219 @@
+use alg_047.{ComptimeDualOps, Crossing, Dual, DualOps, Dynamics, Integrator, Interval, OdeErr, Scheme, on_trajectory_point}
+use builtin.math;
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+pure comptime fn exact() -> u64 {
+    let x = Dual<f64> { value: 3.0f64, tangent: 1.0f64 }
+    let r = x.times(x).times(x).plus(x);
+    (r.value * 100.0f64 + r.tangent).as(u64)
+}
+
+pub const EXPECTED: u64 = exact();
+
+-- Manufactured solution x(t) = t, y(t) = t^3 + t with a stiff,
+-- coupled nonlinear relaxation towards the same trajectory.
+struct Cubic {
+    rate: f64,
+}
+
+impl Dynamics for Cubic {
+    fn component(*self, t: Dual<f64>, state: Slice<Dual<f64>>, i: usize) -> Dual<f64> {
+        let x = state[0usize].*;
+        let one = Dual<f64> { value: 1.0f64, tangent: 0.0f64 }
+        return one.plus(t.plus(x.scale(-1.0f64)).scale(self.rate.*)) while i == 0usize;
+        let y = state[1usize].*;
+        let target = x.times(x).times(x).plus(x);
+        x.times(x).scale(3.0f64).plus(one).plus(target.plus(y.scale(-1.0f64)).scale(self.rate.*))
+    }
+}
+
+struct Trace {
+    previous: f64,
+    count: usize,
+}
+
+impl Trace {
+    fn observe(*self, t: f64, i: usize, value: f64) {
+        assert(i == self.count.* % 2usize);
+        if i == 0usize {
+            assert(t > self.previous.* and math.abs(value - t) < 0.000001f64);
+        } else {
+            assert(t == self.previous.* and math.abs(value - t * t * t - t) < 0.00001f64);
+        }
+        self.count.* += 1usize;
+        self.previous.* = t;
+    }
+}
+
+struct Fixture {}
+
+fn evaluate() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    var word = 0u64;
+    for k in 0usize..2usize {
+        let scheme = if k == 0usize { Scheme.dopri } else { Scheme.ros2 }
+        let f = Cubic { rate: if k == 0usize { 1.0f64 } else { 1000.0f64 } }
+        let x: Array<f64, 2> = [0, 0];
+        let engine = Integrator<.A = A, .allocator = alloc>.try_new(2usize, scheme)!;
+        let log = Trace { previous: -1.0f64, count: 0usize }
+        let sink = log.ref;
+        let cfg = Interval {
+            start: 0.0f64,
+            end: 4.0f64,
+            step: 1.0f64,
+            tolerance: 0.0000001f64,
+            limit: 20000usize,
+            event: Crossing { index: 1usize, level: 30.0f64 },
+        }
+        let answer = engine.integrate(f.ref, x.as_slice(), cfg)# {
+            on_trajectory_point(t, i, value) => sink.observe(t, i, value),
+        }
+        let info = answer.unwrap();
+        assert(info.hit and math.abs(info.time - 3.0f64) < 0.00001f64 and info.rejected > 0usize);
+        assert(log.count == (info.accepted + 1usize) * 2usize);
+        let state = Dual<f64> { value: x[0usize].*, tangent: 1.0f64 }
+        let v = state.times(state).times(state).plus(state);
+        let code = (x[1usize].* * 100.0f64 + v.tangent + 0.5f64).as(u64);
+        if k == 0usize {
+            word = code;
+        } else {
+            assert(word == code);
+        }
+    }
+    word
+}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(evaluate<A, allocator>())
+    }
+}
+
+struct Sample {
+    a: u64,
+    b: u64,
+    hundredths: u64,
+}
+
+impl Draw for Sample {
+    fn draw() -> #Random !TestErr Self {
+        Self { a: Random()# % 9u64, b: 1u64 + Random()# % 4u64, hundredths: 1u64 + Random()# % 99u64 }
+    }
+}
+
+impl Dynamics for Sample {
+    fn component(*self, t: Dual<f64>, state: Slice<Dual<f64>>, i: usize) -> Dual<f64> {
+        let b = Dual<f64> { value: self.b.*.as(f64), tangent: 0.0f64 }
+        t.scale(2.0f64 * self.a.*.as(f64)).plus(b)
+    }
+}
+
+struct DenseOutput {
+    valid: bool,
+}
+
+impl NaiveOracle<Sample, u64> for DenseOutput {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, f: *Sample) -> u64 {
+        let engine = Integrator.new(1usize, .dopri);
+        let x: Array<f64, 1> = [0];
+        let t = f.hundredths.*.as(f64) / 100.0f64;
+        let level = t * (t * f.a.*.as(f64) + f.b.*.as(f64));
+        let cfg = Interval {
+            start: 0.0f64,
+            end: 1.0f64,
+            step: 1.0f64,
+            tolerance: 0.00000001f64,
+            limit: 1usize,
+            event: Crossing { index: 0usize, level: level },
+        }
+        let result = engine.integrate(f, x.as_slice(), cfg)# {
+            on_trajectory_point(_, _, _) => (),
+        }
+        let answer = result.unwrap();
+        self.valid.* = answer.hit and answer.accepted == 1usize and math.abs(x[0usize].* - level) < 0.0000001f64;
+        (answer.time * 1000000.0f64 + 0.5f64).as(u64)
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct Exact {
+    valid: bool,
+}
+
+impl NaiveOracle<Sample, u64> for Exact {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, f: *Sample) -> u64 {
+        let a = f.a.*;
+        let b = f.b.* * 100u64;
+        let t = f.hundredths.*;
+        let level = (a * t + b) * t;
+        for j in 1u64..101u64 {
+            if (a * j + b) * j >= level {
+                self.valid.* = (a * j + b) * j == level and (a * (j - 1u64) + b) * (j - 1u64) < level;
+                return 10000u64 * j;
+            }
+        }
+        self.valid.* = false;
+        0u64
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+pub fn run() -> u64 {
+    let storage = scratch_bytes(16384usize);
+    assert(check_allocators(Fixture, storage.as_slice()).unwrap() > 0usize);
+    assert(check_oracle(DenseOutput, Exact, Sample, u64, .label = "ALG-047", .seed = 47u64).unwrap() matches null);
+    let word: u64 = Fixture.run();
+    assert(word == EXPECTED);
+    word
+}
+
+test stiff_relaxation_and_hermite_events {
+    assert(run() == 3028u64);
+}
+
+struct Decay {}
+
+impl Dynamics for Decay {
+    fn component(*self, t: Dual<f64>, x: Slice<Dual<f64>>, i: usize) -> Dual<f64> {
+        x[i].*.scale(-1.0f64)
+    }
+}
+
+test backward_crossing_and_step_limit {
+    let f = Decay {}
+    let s = Integrator.new(1usize, .dopri);
+    let x: Array<f64, 1> = [1];
+    var cfg = Interval {
+        start: 0.0f64,
+        end: 1.0f64,
+        step: 1.0f64,
+        tolerance: 0.0000000001f64,
+        limit: 1usize,
+        event: Crossing { index: 0usize, level: 0.5f64 },
+    }
+    let bad = s.integrate(f.ref, x.as_slice(), cfg)# {
+        on_trajectory_point(_, _, _) => (),
+    }
+    assert(bad matches error OdeErr.StepLimit);
+    assert(x[0usize].* == 1.0f64);
+    cfg.limit = 100usize;
+    let good = s.integrate(f.ref, x.as_slice(), cfg)# {
+        on_trajectory_point(_, _, _) => (),
+    }
+    let answer = good.unwrap();
+    assert(answer.hit and math.abs(answer.time - 0.69314718056f64) < 0.0000001f64);
+    assert(math.abs(x[0usize].* - 0.5f64) < 0.00000001f64);
+}

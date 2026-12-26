@@ -1,0 +1,203 @@
+use ds_32.{Facet, Hit, Kirkpatrick, MapErr, PlanarPoint}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+fn pt(x: i32, y: i32) -> PlanarPoint = PlanarPoint { x: x, y: y }
+
+fn vertices() -> Array<PlanarPoint, 6> {
+    [pt(0i32, 0i32), pt(48i32, 0i32), pt(0i32, 48i32), pt(8i32, 8i32), pt(32i32, 8i32), pt(8i32, 32i32)]
+}
+
+fn outer(a: usize, b: usize, c: usize, edges: u8) -> Facet = Facet { a: a, b: b, c: c, edges: edges, zone: 7usize }
+
+fn ring() -> Array<Facet, 7> {
+    [
+        outer(0usize, 1usize, 4usize, 1u8),
+        outer(0usize, 4usize, 3usize, 2u8),
+        outer(1usize, 2usize, 5usize, 1u8),
+        outer(1usize, 5usize, 4usize, 2u8),
+        outer(2usize, 0usize, 3usize, 1u8),
+        outer(2usize, 3usize, 5usize, 2u8),
+        Facet { a: 3usize, b: 4usize, c: 5usize, edges: 7u8, zone: null },
+    ]
+}
+
+pure comptime fn reference() -> u64 {
+    var word = 0u64;
+    for y in 12..16 {
+        var holes = 0u64;
+        for x in 0..49 {
+            if x > 8 and x + y < 40 {
+                holes += 1u64;
+            }
+        }
+        word = word * 100u64 + holes;
+    }
+    word
+}
+
+pub const EXPECTED: u64 = reference();
+
+struct Fixture {}
+
+fn evaluate() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let p = vertices();
+    let f = ring();
+    let db = Kirkpatrick<.A = A, .allocator = alloc>.from_valid(p.as_slice(), f.as_slice())!;
+    assert(db.verify_invariants() and db.levels() == 4usize);
+    var word = 0u64;
+    for y in 12i32..16i32 {
+        var holes = 0u64;
+        for x in 0i32..49i32 {
+            let hit? = db.locate<db.ref>(pt(x, y)) else { continue; }
+            if hit.hit == .hole {
+                holes += 1u64;
+                assert(db.triangle<db.ref>(hit).zone matches null);
+            }
+        }
+        word = word * 100u64 + holes;
+    }
+    word
+}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(evaluate<A, allocator>())
+    }
+}
+
+struct Step {
+    q: PlanarPoint,
+}
+
+impl Draw for Step {
+    fn draw() -> #Random !TestErr Self {
+        let x = (Random()# % 53u64).as(i32) - 2i32;
+        let y = (Random()# % 53u64).as(i32) - 2i32;
+        Self { q: pt(x, y) }
+    }
+}
+
+struct Subject {
+    db: Kirkpatrick,
+}
+
+impl NaiveOracle<Step, u64> for Subject {
+    fn initial() -> Self {
+        let p = vertices();
+        let f = ring();
+        Self { db: Kirkpatrick.build(p.as_slice(), f.as_slice()).unwrap() }
+    }
+
+    fn apply(*self, s: *Step) -> u64 {
+        let db = self.db;
+        let loc? = db.locate<db>(s.q.*) else { return 0u64; }
+        loc.hit match {
+            .hole => 1u64,
+            .edge => 2u64,
+            .vertex(id) => 10u64 + id.as(u64),
+            .zone(id) => id.as(u64),
+        }
+    }
+
+    fn verify_invariants(*self) -> bool = self.db.verify_invariants();
+}
+
+struct Analytic {
+    holes: usize,
+    queries: usize,
+}
+
+impl NaiveOracle<Step, u64> for Analytic {
+    fn initial() -> Self = Self { holes: 0usize, queries: 0usize }
+
+    fn apply(*self, s: *Step) -> u64 {
+        self.queries.* += 1usize;
+        let x = s.q.x.*;
+        let y = s.q.y.*;
+        return 0u64 while x < 0i32 or y < 0i32 or x + y > 48i32;
+        let p = vertices();
+        for i in 0usize..6usize {
+            return 10u64 + i.as(u64) while p[i].* == s.q.*;
+        }
+        return 2u64 while x == 0i32 or y == 0i32 or x + y == 48i32;
+        return 7u64 while x < 8i32 or y < 8i32 or x + y > 40i32;
+        return 2u64 while x == 8i32 or y == 8i32 or x + y == 40i32;
+        self.holes.* += 1usize;
+        1u64
+    }
+
+    fn verify_invariants(*self) -> bool = self.holes.* <= self.queries.*;
+}
+
+pub fn run() -> u64 {
+    let storage = scratch_bytes(131072usize);
+    assert(check_allocators(Fixture, storage.as_slice()).unwrap() > 0usize);
+    assert(check_oracle(Subject, Analytic, Step, u64, .label = "DS-32", .seed = 32u64).unwrap() matches null);
+    let value: u64 = Fixture.run();
+    assert(value == EXPECTED);
+    value
+}
+
+test compare_hole_location_with_halfplanes {
+    assert(run() == 19181716u64);
+}
+
+test subdivision_boundary_and_invalid_guards {
+    let p = vertices();
+    let f = ring();
+    let db = Kirkpatrick.build(p.as_slice(), f.as_slice()).unwrap();
+    for i in 0usize..6usize {
+        let loc = db.locate<db.ref>(p[i].*).unwrap();
+        assert(loc.hit == Hit.vertex(i));
+    }
+    assert(db.locate<db.ref>(pt(8i32, 12i32)).unwrap().hit == .edge);
+    assert(db.locate<db.ref>(pt(4i32, 4i32)).unwrap().hit == Hit.zone(7usize));
+    assert(db.locate<db.ref>(pt(10i32, 41i32)) matches null);
+    f[1usize].edges.* = 0u8;
+    assert(Kirkpatrick.build(p.as_slice(), f.as_slice()) matches error MapErr.NonManifold);
+    f[0usize].c.* = 1usize;
+    assert(Kirkpatrick.build(p.as_slice(), f.as_slice()) matches error MapErr.Collinear);
+}
+
+test nested_refinement_preserves_original_zones {
+    let points = Vec<PlanarPoint>.new();
+    points.push(pt(0i32, 0i32));
+    points.push(pt(243i32, 0i32));
+    points.push(pt(0i32, 243i32));
+    let faces = Vec<Facet>.new();
+    faces.push(outer(0usize, 1usize, 2usize, 0u8));
+    for level in 0usize..4usize {
+        let n = faces.len();
+        for i in 0usize..n {
+            let t = faces[i].*;
+            let a = points[t.a].*;
+            let b = points[t.b].*;
+            let c = points[t.c].*;
+            let v = points.len();
+            points.push(pt((a.x + b.x + c.x) / 3i32, (a.y + b.y + c.y) / 3i32));
+            faces[i].* = outer(t.a, t.b, v, 0u8);
+            faces.push(outer(t.b, t.c, v, 0u8));
+            faces.push(outer(t.c, t.a, v, 0u8));
+        }
+    }
+    let map = Kirkpatrick.build(points.as_slice(), faces.as_slice()).unwrap();
+    assert(map.verify_invariants() and map.levels() >= 5usize);
+    for v in 0usize..points.len() {
+        assert(map.locate<map.ref>(points[v].*).unwrap().hit == Hit.vertex(v));
+    }
+    for x in 1i32..220i32 {
+        let q = pt(x, 13i32);
+        let loc = map.locate<map.ref>(q).unwrap();
+        assert(loc.hit == Hit.zone(7usize));
+        let t = map.triangle<map.ref>(loc);
+        assert(t.covers(points.as_slice(), q));
+    }
+}

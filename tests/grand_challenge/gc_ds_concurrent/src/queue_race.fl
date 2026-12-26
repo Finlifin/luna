@@ -1,0 +1,135 @@
+use gc_alg_distributed_vm.{Call, ChannelOp, Linearization, Queue, Slots}
+use std.prelude.*;
+use std.sync.{Arc, AtomicOrdering, AtomicU64, AtomicUsize, Barrier, Send, Sync}
+use std.thread;
+
+pub trait QueueRace {
+    fn empty() -> Self;
+    fn solo(*self) -> bool;
+    fn push_item(*self, lane: usize, value: u64);
+    fn pop_item(*self, lane: usize) -> ?u64;
+    fn valid(*self) -> bool;
+}
+
+const BATCHES: usize = 64usize;
+const WIDTH: usize = 10usize;
+
+struct Team where M {
+    map: M,
+    next: AtomicUsize,
+    clock: AtomicU64,
+    barrier: Barrier,
+}
+
+-- The payload type must permit both transfer and concurrent access.
+unsafe impl Send for Team<M> where M :- Send + Sync {}
+
+unsafe impl Sync for Team<M> where M :- Send + Sync {}
+
+struct Sample {
+    start: u64,
+    end: u64,
+    pushing: bool,
+    value: u64,
+    result: ?u64,
+}
+
+derive Send for Sample;
+
+fn worker(team: Arc<Team<M>>) -> Vec<Sample> where M :- QueueRace + Send + Sync {
+    let samples = Vec<Sample>.with_capacity(BATCHES * WIDTH);
+
+    -- SAFETY: the worker owns a strong reference to this team.
+    let s = unsafe { team.as_ptr() }
+    let id = s.next.fetch_add(1usize, AtomicOrdering.relaxed);
+    for batch in 0usize..BATCHES {
+        for i in 0usize..WIDTH {
+            -- At most 12 pushes. A barrier before the final 16 pops
+            -- drains every batch before the next empty initial state.
+            if i == 1usize or i == 2usize or i == 6usize {
+                let _ = s.barrier.wait();
+            }
+            let start = s.clock.fetch_add(1u64, AtomicOrdering.seq_cst);
+            if i == 0usize {
+                let _ = s.barrier.wait();
+            }
+            let pushing = (id == 0usize and i < 6usize) or (not s.map.solo() and i < 2usize);
+            let value = (batch * 40usize + id * WIDTH + i).as(u64);
+            var result: ?u64 = null;
+            if pushing {
+                s.map.push_item(id, value);
+            } else {
+                result = s.map.pop_item(id);
+            }
+            let end = s.clock.fetch_add(1u64, AtomicOrdering.seq_cst);
+            samples.push(Sample { start: start, end: end, pushing: pushing, value: value, result: result });
+        }
+        let _ = s.barrier.wait();
+    }
+    samples
+}
+
+fn append(samples: *Vec<Sample>, history: *Vec<Call<ChannelOp, ?u64>>, offset: usize)
+where
+    requires separated(samples.buffer(), history.buffer()),
+{
+    for i in offset..(offset + WIDTH) {
+        let sample = samples[i];
+        let op = if sample.pushing.* { ChannelOp.push(sample.value.*) } else { ChannelOp.pop }
+        history.push(Call<ChannelOp, ?u64> { invoke_t: sample.start.*, resp_t: sample.end.*, op: op, res: sample.result.* });
+    }
+}
+
+pub fn measure(comptime M: Type)
+where
+    requires M :- QueueRace + Send + Sync,
+{
+    thread.scope(|scope: *thread.ThreadScope| perform<M>(scope));
+}
+
+fn perform(scope: *thread.ThreadScope) where M :- QueueRace + Send + Sync {
+    let team =
+        Arc<Team<M>>
+            .new(Team<M> { map: M.as(QueueRace).empty(), next: AtomicUsize.new(0usize), clock: AtomicU64.new(0u64), barrier: Barrier.new(4usize) });
+    let a = scope.spawn_with<Arc<Team<M>>, Vec<Sample>>(team.clone(), |arg| worker(arg))! {
+        _ => abort(),
+    }
+    let b = scope.spawn_with<Arc<Team<M>>, Vec<Sample>>(team.clone(), |arg| worker(arg))! {
+        _ => abort(),
+    }
+    let c = scope.spawn_with<Arc<Team<M>>, Vec<Sample>>(team.clone(), |arg| worker(arg))! {
+        _ => abort(),
+    }
+    let d = scope.spawn_with<Arc<Team<M>>, Vec<Sample>>(team.clone(), |arg| worker(arg))! {
+        _ => abort(),
+    }
+    let first: Vec<Sample> = a.join()! {
+        _ => abort(),
+    }
+    let second: Vec<Sample> = b.join()! {
+        _ => abort(),
+    }
+    let third: Vec<Sample> = c.join()! {
+        _ => abort(),
+    }
+    let fourth: Vec<Sample> = d.join()! {
+        _ => abort(),
+    }
+    assert(team.strong_count() == 1usize);
+    let s = unsafe { team.as_ptr() }
+    assert(s.map.valid());
+    assert(s.map.pop_item(0usize) == null);
+    let history = Vec<Call<ChannelOp, ?u64>>.with_capacity(4usize * WIDTH);
+    for batch in 0usize..BATCHES {
+        history.clear();
+        let off = batch * WIDTH;
+        append(first.ref, history.ref, off);
+        append(second.ref, history.ref, off);
+        append(third.ref, history.ref, off);
+        append(fourth.ref, history.ref, off);
+        let initial = Slots<16usize>.empty();
+        let order = Linearization.check(Queue, initial, history.as_slice()).unwrap();
+        assert(order.linearizable() and order.len() == 4usize * WIDTH);
+        assert(order.verify_invariants(Queue, initial, history.as_slice()));
+    }
+}

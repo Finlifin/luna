@@ -1,0 +1,458 @@
+use soa_kit.{SoaRecord, SoaVec}
+use std.mem.{Id, deliver_domain_alloc}
+use std.prelude.*;
+pub use suite.{EXPECTED, run}
+
+pub struct Arc {
+    pub tail: usize,
+    pub head: usize,
+    pub capacity: u64,
+}
+
+derive Clone, Copy, Eq for Arc;
+
+pub enum FlowErr {
+    BadTerminal,
+    BadEndpoint,
+    IndexSpace,
+}
+
+derive Clone, Copy, Eq, Debug for FlowErr;
+
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+enum Vertex {
+    at: 0..0xFFFF_FFFF,
+}
+
+impl Clone for Vertex {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for Vertex {}
+
+impl Vertex {
+    pure fn index(self) -> usize = self'bitvec.as(usize);
+}
+
+struct Residual {
+    to: Vertex,
+    available: u64,
+}
+
+derive Clone, Copy, SoaRecord for Residual;
+
+struct Row {
+    begin: usize,
+    end: usize,
+    cursor: usize,
+    height: usize,
+    excess: u128,
+    next: ?Vertex,
+    reachable: bool,
+}
+
+struct Bucket {
+    count: usize,
+    first: ?Vertex,
+}
+
+enum Direction {
+    outgoing,
+    incoming,
+}
+
+derive Clone, Copy, Eq for Direction;
+
+pure comptime fn Payload(tag: Symbol) -> Type {
+    tag match {
+        .outgoing => usize,
+        .incoming => usize,
+        _ => NoReturn,
+    }
+}
+
+-- CSR lists store one four-byte id per residual direction. Even and
+-- odd ids share the capacity of one input arc, including parallel arcs.
+struct Link {
+    code: u32,
+}
+
+derive Clone, Copy for Link;
+
+impl Link {
+    pure fn index(self) -> usize = self.code.as(usize);
+    pure fn reverse(self) -> usize = self.code'bitvec.xor(1u32'bitvec).as(usize);
+}
+
+impl VariantPatternView for Link {
+    assoc Tag: Type = Direction;
+    assoc View: pure comptime fn(Symbol) -> Type = Payload;
+
+    fn variant_pattern_view_tag(*self) -> Direction {
+        if self.code.* % 2u32 == 0u32 { .outgoing } else { .incoming }
+    }
+
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
+        self.code.*.as(usize) / 2usize
+    }
+}
+
+-- Both projections depend only on this immutable id.
+unsafe impl StableVariantPatternView for Link {}
+
+pub struct FlowEdge
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+    quote owner: *MaxFlow<.A = A, .allocator = allocator>,
+{
+    private index: u32,
+}
+
+pub struct MaxFlow
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private rows: Vec<Row, .A = A, .allocator = allocator>,
+    private edges: SoaVec<Residual, .A = A, .allocator = allocator>,
+    private adjacency: Vec<Link, .A = A, .allocator = allocator>,
+    private capacities: Vec<u64, .A = A, .allocator = allocator>,
+    private source: usize,
+    private sink: usize,
+    private gaps: usize,
+    private searches: usize,
+}
+
+impl MaxFlow<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn solve(n: usize, source: usize, sink: usize, arcs: Slice<Arc>) -> !DecideAllocErr(alloc) !FlowErr Self {
+        deliver_domain_alloc<alloc>(FlowErr, Self.try_solve(n, source, sink, arcs))
+    }
+
+    pub fn try_solve(n: usize, source: usize, sink: usize, arcs: Slice<Arc>) -> ![AllocErr, FlowErr] Self {
+        return error FlowErr.BadTerminal while source >= n or sink >= n or source == sink;
+        return error FlowErr.IndexSpace while n > 0xFFFF_FFFFusize or arcs.len() > 0x8000_0000usize;
+        for i in 0usize..arcs.len() {
+            return error FlowErr.BadEndpoint while arcs[i].tail.* >= n or arcs[i].head.* >= n;
+        }
+        let m = arcs.len() * 2usize;
+        let graph = Self {
+            rows: Vec<Row, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+            edges: SoaVec<Residual, .A = A, .allocator = alloc>.try_with_capacity(m)!,
+            adjacency: Vec<Link, .A = A, .allocator = alloc>.try_with_capacity(m)!,
+            capacities: Vec<u64, .A = A, .allocator = alloc>.try_with_capacity(arcs.len())!,
+            source: source,
+            sink: sink,
+            gaps: 0usize,
+            searches: 0usize,
+        }
+        graph.populate(n, arcs)!;
+        let buckets = Vec<Bucket, .A = A, .allocator = alloc>.try_with_capacity(2usize * n + 1usize)!;
+        for i in 0usize..(2usize * n + 1usize) {
+            buckets.try_push(Bucket { count: 0usize, first: null })!;
+        }
+        let queue = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        for i in 0usize..n {
+            queue.try_push(0usize)!;
+        }
+        graph.saturate();
+        graph.phase(buckets.as_slice(), queue.as_slice(), false);
+        let value = graph.value();
+        graph.phase(buckets.as_slice(), queue.as_slice(), true);
+        assert(graph.value() == value);
+        graph.mark_cut(queue.as_slice());
+        graph
+    }
+
+    fn populate(*self, n: usize, arcs: Slice<Arc>) -> !AllocErr void {
+        for i in 0usize..n {
+            self.rows.try_push(Row { begin: 0usize, end: 0usize, cursor: 0usize, height: 0usize, excess: 0u128, next: null, reachable: false })!;
+        }
+        for i in 0usize..arcs.len() {
+            let input = arcs[i].*;
+            self.rows[input.tail].end.* += 1usize;
+            self.rows[input.head].end.* += 1usize;
+            self.edges.try_push(Residual { to: Vertex.at(input.head.as(u32)), available: input.capacity })!;
+            self.edges.try_push(Residual { to: Vertex.at(input.tail.as(u32)), available: 0u64 })!;
+            self.capacities.try_push(input.capacity)!;
+            self.adjacency.try_push(Link { code: (2usize * i).as(u32) })!;
+            self.adjacency.try_push(Link { code: (2usize * i + 1usize).as(u32) })!;
+        }
+        var end = 0usize;
+        for i in 0usize..self.rows.len() {
+            let row = self.rows[i];
+            row.begin.* = end;
+            row.cursor.* = end;
+            end += row.end.*;
+            row.end.* = end;
+        }
+        for i in 0usize..self.edges.len() {
+            let id = Link { code: i.as(u32) }
+            let from = self.target(id.reverse());
+            let pos = self.rows[from].cursor.*;
+            self.adjacency[pos].* = id;
+            self.rows[from].cursor.* += 1usize;
+        }
+    }
+
+    fn target(*self, e: usize) -> usize = self.edges.col_get(.to, e).unwrap().index();
+    fn residual(*self, e: usize) -> u64 = self.edges.col_get(.available, e).unwrap();
+
+    fn send(*self, id: Link, amount: u64) {
+        self.edges.col_ptr(.available, id.index()).unwrap().* -= amount;
+        self.edges.col_ptr(.available, id.reverse()).unwrap().* += amount;
+        let v = self.target(id.index());
+        self.rows[v].excess.* += amount.as(u128);
+    }
+
+    fn saturate(*self) {
+        let s = self.source.*;
+        for i in self.rows[s].begin.*..self.rows[s].end.* {
+            let id = self.adjacency[i].*;
+            continue while self.target(id.index()) == s;
+            let capacity = self.residual(id.index());
+            if capacity > 0u64 {
+                self.send(id, capacity);
+            }
+        }
+    }
+
+    pub fn value(*self) -> u128 = self.rows[self.sink.*].excess.*;
+
+    pub fn source_side(*self, v: usize) -> ?bool {
+        return null while v >= self.rows.len();
+        self.rows[v].reachable.*
+    }
+
+    pub fn edge(*self, index: usize) -> ?FlowEdge<owner, .A = A, .allocator = alloc>
+    where
+        quote owner: *MaxFlow<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        return null while index >= self.capacities.len();
+        FlowEdge<owner, .A = A, .allocator = alloc> { index: index.as(u32) }
+    }
+
+    pub fn flow(*self, edge: FlowEdge<owner, .A = A, .allocator = alloc>) -> u64
+    where
+        quote owner: *MaxFlow<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        self.residual(edge.index.as(usize) * 2usize + 1usize)
+    }
+
+    fn activate(*self, buckets: Slice<Bucket>, v: usize, limit: usize, peak: *usize) {
+        let h = self.rows[v].height.*;
+        return while v == self.source.* or v == self.sink.* or h >= limit or self.rows[v].excess.* == 0u128;
+        self.rows[v].next.* = buckets[h].first.*;
+        buckets[h].first.* = Vertex.at(v.as(u32));
+        peak.* = peak.*.max(h);
+    }
+
+    fn rebuild(*self, buckets: Slice<Bucket>, limit: usize) -> usize {
+        for h in 0usize..=limit {
+            buckets[h].* = Bucket { count: 0usize, first: null }
+        }
+        var peak = 0usize;
+        for v in 0usize..self.rows.len() {
+            let h = self.rows[v].height.*;
+            buckets[h].count.* += 1usize;
+            self.rows[v].cursor.* = self.rows[v].begin.*;
+            self.activate(buckets, v, limit, peak.ref);
+        }
+        peak
+    }
+
+    -- Reverse residual BFS. In phase one the source is blocked. In
+    -- phase two freeze the sink so its incoming flow remains maximal.
+    fn distances(*self, queue: Slice<usize>, root: usize, blocked: usize, limit: usize) {
+        self.searches.* += 1usize;
+        for v in 0usize..self.rows.len() {
+            self.rows[v].height.* = limit;
+        }
+        self.rows[root].height.* = 0usize;
+        queue[0usize].* = root;
+        var left = 0usize;
+        var right = 1usize;
+        while left < right {
+            let u = queue[left].*;
+            left += 1usize;
+            for j in self.rows[u].begin.*..self.rows[u].end.* {
+                let id = self.adjacency[j].*;
+                let v = self.target(id.index());
+                continue while v == blocked or self.rows[v].height.* != limit or self.residual(id.reverse()) == 0u64;
+                self.rows[v].height.* = self.rows[u].height.* + 1usize;
+                queue[right].* = v;
+                right += 1usize;
+            }
+        }
+    }
+
+    fn phase(*self, buckets: Slice<Bucket>, queue: Slice<usize>, returning: bool) {
+        let n = self.rows.len();
+        let limit = if returning { 2usize * n } else { n }
+        let goal = if returning { self.source.* } else { self.sink.* }
+        let blocked = if returning { self.sink.* } else { self.source.* }
+        self.distances(queue, goal, blocked, limit);
+        var peak = self.rebuild(buckets, limit);
+        var scans = 0usize;
+        let period = 4usize * self.edges.len() + n;
+        while peak > 0usize {
+            let active? = buckets[peak].first.* else {
+                peak -= 1usize;
+                continue;
+            }
+            let u = active.index();
+            buckets[peak].first.* = self.rows[u].next.*;
+            let h = self.rows[u].height.*;
+            assert(h == peak and self.rows[u].excess.* > 0u128);
+            while self.rows[u].cursor.* < self.rows[u].end.* and self.rows[u].excess.* > 0u128 {
+                let pos = self.rows[u].cursor.*;
+                let id = self.adjacency[pos].*;
+                let v = self.target(id.index());
+                let remaining = self.residual(id.index());
+                scans += 1usize;
+                if remaining > 0u64 and self.rows[v].height.* + 1usize == h {
+                    let fresh = self.rows[v].excess.* == 0u128;
+                    let amount = self.rows[u].excess.*.min(remaining.as(u128));
+                    self.rows[u].excess.* -= amount;
+                    self.send(id, amount.as(u64));
+                    if fresh {
+                        self.activate(buckets, v, limit, peak.ref);
+                    }
+                    break while self.rows[u].excess.* == 0u128;
+                }
+                self.rows[u].cursor.* += 1usize;
+            }
+            if self.rows[u].excess.* > 0u128 {
+                buckets[h].count.* -= 1usize;
+                if not returning and buckets[h].count.* == 0usize {
+                    -- No decreasing path to zero can skip the empty level.
+                    self.gaps.* += 1usize;
+                    for v in 0usize..n {
+                        if self.rows[v].height.* >= h {
+                            self.rows[v].height.* = limit;
+                        }
+                    }
+                    peak = self.rebuild(buckets, limit);
+                } else {
+                    var next = limit;
+                    for pos in self.rows[u].begin.*..self.rows[u].end.* {
+                        scans += 1usize;
+                        let id = self.adjacency[pos].*;
+                        continue while self.residual(id.index()) == 0u64;
+                        let v = self.target(id.index());
+                        continue while u == v;
+                        next = next.min(self.rows[v].height.* + 1usize);
+                    }
+                    assert(next > h);
+                    self.rows[u].height.* = next;
+                    self.rows[u].cursor.* = self.rows[u].begin.*;
+                    buckets[next].count.* += 1usize;
+                    self.activate(buckets, u, limit, peak.ref);
+                }
+            }
+            if scans >= period {
+                self.distances(queue, goal, blocked, limit);
+                peak = self.rebuild(buckets, limit);
+                scans = 0usize;
+            }
+        }
+    }
+
+    fn mark_cut(*self, queue: Slice<usize>) {
+        self.rows[self.source.*].reachable.* = true;
+        queue[0usize].* = self.source.*;
+        var left = 0usize;
+        var right = 1usize;
+        while left < right {
+            let u = queue[left].*;
+            left += 1usize;
+            for j in self.rows[u].begin.*..self.rows[u].end.* {
+                let e = self.adjacency[j].*.index();
+                let v = self.target(e);
+                continue while self.rows[v].reachable.* or self.residual(e) == 0u64;
+                self.rows[v].reachable.* = true;
+                queue[right].* = v;
+                right += 1usize;
+            }
+        }
+    }
+
+    -- Independently reconstruct flow conservation and dual cut capacity.
+    pub fn verify_invariants(*self) -> bool {
+        return false while not self.rows[self.source.*].reachable.* or self.rows[self.sink.*].reachable.*;
+        var cut = 0u128;
+        for u in 0usize..self.rows.len() {
+            var incoming = 0u128;
+            var outgoing = 0u128;
+            let inside = self.rows[u].reachable.*;
+            for i in self.rows[u].begin.*..self.rows[u].end.* {
+                let id = self.adjacency[i].*;
+                return false while self.target(id.reverse()) != u;
+                let crossing = inside and not self.rows[self.target(id.index())].reachable.*;
+                return false while crossing and self.residual(id.index()) != 0u64;
+                id match {
+                    .outgoing(e) => {
+                        let capacity = self.capacities[e].*;
+                        let value = self.residual(id.reverse());
+                        return false while value > capacity or self.residual(id.index()) != capacity - value;
+                        outgoing += value.as(u128);
+                        if crossing {
+                            cut += capacity.as(u128);
+                        }
+                    },
+                    .incoming(e) => incoming += self.residual(2usize * e + 1usize).as(u128),
+                }
+            }
+            if u == self.source.* {
+                incoming += self.value();
+            } else if u == self.sink.* {
+                outgoing += self.value();
+            } else {
+                return false while self.rows[u].excess.* != 0u128;
+            }
+            return false while incoming != outgoing;
+        }
+        cut == self.value()
+    }
+}
+
+test vertex_niche_and_link_width {
+    assert(Type.size_of(?Vertex) == Type.size_of(Vertex));
+    assert(Type.size_of(Link) == 4usize);
+}
+
+test bottleneck_returns_excess {
+    let edges: Array<Arc, 3> =
+        [Arc { tail: 0, head: 1, capacity: 99 }, Arc { tail: 1, head: 2, capacity: 16 }, Arc { tail: 2, head: 3, capacity: 2 }];
+    let g = MaxFlow.solve(4usize, 0usize, 3usize, edges.as_slice()).unwrap();
+    assert(g.gaps > 0usize and g.verify_invariants() and g.value() == 2u128);
+    let id = g.edge<g.ref>(0usize).unwrap();
+    assert(g.flow<g.ref>(id) == 2u64);
+    assert(Type.size_of(FlowEdge<g.ref>) == 4usize);
+}
+
+-- The disconnected chain occupies all short distance labels even
+-- after 1 -> sink saturates. Excess on 1 and 2 then alternates until
+-- the periodic reverse search discovers the whole stranded component.
+test periodic_reverse_search {
+    let arcs = Vec<Arc>.new();
+    arcs.push(Arc { tail: 0, head: 1, capacity: 100 });
+    arcs.push(Arc { tail: 1, head: 65, capacity: 1 });
+    arcs.push(Arc { tail: 1, head: 2, capacity: 100 });
+    arcs.push(Arc { tail: 2, head: 1, capacity: 100 });
+    for i in 0usize..16usize {
+        arcs.push(Arc { tail: 1, head: 1, capacity: i.as(u64) });
+    }
+    for i in 3usize..65usize {
+        arcs.push(Arc { tail: i, head: i + 1usize, capacity: 1 });
+    }
+    let g = MaxFlow.solve(66usize, 0usize, 65usize, arcs.as_slice()).unwrap();
+    assert(g.value() == 1u128 and g.verify_invariants());
+    assert(g.searches > 2usize);
+}

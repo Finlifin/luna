@@ -1,0 +1,220 @@
+use crypto_hash.{Blake3, blake3, ct_eq_array, to_hex}
+use meta;
+use std.prelude.*;
+
+pub typealias Digest256 = Array<u8, 32>;
+
+-- Canonical trace encoding is an ordered stream of little-endian u64 words.
+-- Hash logical results, never addresses, padding or target-sized integers.
+pub struct TraceDigest {
+    state: Blake3,
+}
+
+impl TraceDigest {
+    pub fn new() -> Self = Self { state: Blake3.new() }
+
+    pub fn record(*self, value: u64)
+    where
+        outcomes modify(self, .heap) and kill(self.state) and system(),
+    {
+        let bytes = value.to_le_bytes();
+        self.state.update(bytes.as_slice());
+    }
+
+    pub fn finish(*self) -> Digest256 = self.state.finalize();
+}
+
+{-
+    Independent comptime oracle for BLAKE3 over little-endian u64 traces.
+    The runtime package uses pointer operations. Here the state is a value
+    and each half-round reads four disjoint columns or diagonals.
+-}
+pure comptime fn mix(x: u32, y: u32, bits: u32) -> u32 {
+    meta.math.rotate_right<u32>(meta.math.bit_xor<u32>(x, y), bits)
+}
+
+const IV: meta.List<u32> = [0x6A09E667u32, 0xBB67AE85u32, 0x3C6EF372u32, 0xA54FF53Au32, 0x510E527Fu32, 0x9B05688Cu32, 0x1F83D9ABu32, 0x5BE0CD19u32];
+
+pure comptime fn compress(cv: meta.List<u32>, block: meta.List<u32>, counter: u64, size: u32, flags: u32) -> meta.List<u32> {
+    var message = block;
+    let permutation: meta.List<Integer> = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
+    var v: meta.List<u32> = cv ++ [IV[0], IV[1], IV[2], IV[3], counter'bitvec[0..32].as(u32), counter'bitvec[32..64].as(u32), size, flags];
+    for round in 0..7 {
+        for lane in 0..8 {
+            let skew = lane / 4;
+            let i = lane % 4;
+            let j = 4 + (lane + skew) % 4;
+            let k = 8 + (lane + 2 * skew) % 4;
+            let l = 12 + (lane + 3 * skew) % 4;
+            let a = v[i] +% v[j] +% message[2 * lane];
+            let d = mix(v[l], a, 16u32);
+            let c = v[k] +% d;
+            let b = mix(v[j], c, 12u32);
+            let aa = a +% b +% message[2 * lane + 1];
+            let dd = mix(d, aa, 8u32);
+            let cc = c +% dd;
+            let bb = mix(b, cc, 7u32);
+            let _ = v.set(i, aa)! {
+                _ => meta.compilation.err("invalid BLAKE3 column"),
+            }
+            let _ = v.set(j, bb)! {
+                _ => meta.compilation.err("invalid BLAKE3 column"),
+            }
+            let _ = v.set(k, cc)! {
+                _ => meta.compilation.err("invalid BLAKE3 column"),
+            }
+            let _ = v.set(l, dd)! {
+                _ => meta.compilation.err("invalid BLAKE3 column"),
+            }
+        }
+        var next: meta.List<u32> = [];
+        for index in permutation {
+            next.push(message[index]);
+        }
+        message = next;
+    }
+    var result: meta.List<u32> = [];
+    for i in 0..8 {
+        result.push(meta.math.bit_xor<u32>(v[i], v[i + 8]));
+    }
+    result
+}
+
+const CHUNK_START: u32 = 1u32;
+const CHUNK_END: u32 = 2u32;
+const PARENT: u32 = 4u32;
+const ROOT: u32 = 8u32;
+
+-- A subtree spans whole chunks except for the rightmost leaf. The left
+-- child always spans the largest power of two strictly below the count.
+pure comptime fn subtree(words: meta.List<u64>, first: Integer, count: Integer, flags: u32) -> meta.List<u32> {
+    if count > 1 {
+        var split = 1;
+        while split * 2 < count {
+            split *= 2;
+        }
+        let left = subtree(words, first, split, 0u32);
+        let right = subtree(words, first + split, count - split, 0u32);
+        return compress(IV, left ++ right, 0u64, 64u32, PARENT + flags);
+    }
+    var cv = IV;
+    for block in 0..16 {
+        let begin = first * 128 + block * 8;
+        var message: meta.List<u32> = [];
+        for i in begin..(begin + 8) {
+            break while i >= words.len();
+            let word = words[i];
+            message.push(word'bitvec[0..32].as(u32));
+            message.push(word'bitvec[32..64].as(u32));
+        }
+        let size = (message.len() * 4).as(u32);
+        while message.len() < 16 {
+            message.push(0u32);
+        }
+        let start = if block == 0 { CHUNK_START } else { 0u32 }
+        if begin + 8 >= words.len() or block == 15 {
+            return compress(cv, message, first.as(u64), size, start + CHUNK_END + flags);
+        }
+        cv = compress(cv, message, first.as(u64), size, start);
+    }
+    meta.compilation.err("chunk is missing its final block")
+}
+
+pub pure comptime fn expected_digest(words: meta.List<u64>) -> Digest256 {
+    let chunks = (words.len() + 127).div_trunc(128);
+    let cv = subtree(words, 0, chunks, ROOT);
+    var bytes: meta.List<u8> = [];
+    for x in cv {
+        bytes.push(x'bitvec[0..8].as(u8));
+        bytes.push(x'bitvec[8..16].as(u8));
+        bytes.push(x'bitvec[16..24].as(u8));
+        bytes.push(x'bitvec[24..32].as(u8));
+    }
+    Array<u8, 32>.from_comptime_list(bytes)
+}
+
+pub fn report(id: str, expected: Digest256, actual: Digest256) {
+    assert(ct_eq_array(expected.ref, actual.ref));
+    let hex = to_hex(actual.as_slice());
+    println("{} {}", id, hex.as_str());
+}
+
+-- Keep the streaming state local to one shared runtime function. Entry
+-- points pass the precomputed digest and the independent observed word.
+pub fn report_word(id: str, expected: Digest256, observed: u64) {
+    let trace = TraceDigest.new();
+    trace.record(observed);
+    report(id, expected, trace.finish());
+}
+
+test small_trace_matches_independent_blake3_vector {
+    const EXPECTED_DIGEST: Digest256 = expected_digest([0x0706050403020100u64]);
+    let trace = TraceDigest.new();
+    trace.record(0x0706050403020100u64);
+    let digest = trace.finish();
+    assert(ct_eq_array(EXPECTED_DIGEST.ref, digest.ref));
+    let hex = to_hex(digest.as_slice());
+    assert(hex.as_str() == "2351207d04fc16ade43ccab08600939c7c1fa70a5c0aaca76063d04c3228eaeb");
+}
+
+test trace_crosses_block_and_chunk_boundaries {
+    let trace = TraceDigest.new();
+    let bytes = Array<u8, 1032>.from_fn(|i: usize| -> u8 { (i % 251usize).as(u8) });
+    for i in 0usize..129usize {
+        let word = Array<u8, 8>.from_fn(|j: usize| -> u8 { bytes[i * 8usize + j].* });
+        trace.record(u64.from_le_bytes(word));
+    }
+    let digest = trace.finish();
+    let direct = blake3(bytes.as_slice());
+    assert(ct_eq_array(digest.ref, direct.ref));
+}
+
+test empty_and_full_comptime_blocks {
+    const EMPTY: Digest256 = expected_digest([]);
+    const FULL: Digest256 = expected_digest([0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64]);
+    let trace = TraceDigest.new();
+    let empty = trace.finish();
+    assert(ct_eq_array(EMPTY.ref, empty.ref));
+    for i in 0u64..8u64 {
+        trace.record(i);
+    }
+    let full = trace.finish();
+    assert(ct_eq_array(FULL.ref, full.ref));
+}
+
+pure comptime fn sequence(n: Integer) -> Digest256 {
+    var words: meta.List<u64> = [];
+    for i in 0..n {
+        words.push(i.as(u64));
+    }
+    expected_digest(words)
+}
+
+test full_chunks_and_unbalanced_tree {
+    const NINE: Digest256 = sequence(9);
+    const CHUNK: Digest256 = sequence(128);
+    const PAIR: Digest256 = sequence(129);
+    const THREE: Digest256 = sequence(257);
+    let trace = TraceDigest.new();
+    for i in 0u64..257u64 {
+        trace.record(i);
+        if i == 8u64 {
+            let digest = trace.finish();
+            assert(ct_eq_array(NINE.ref, digest.ref));
+        }
+        if i == 127u64 {
+            let digest = trace.finish();
+            assert(ct_eq_array(CHUNK.ref, digest.ref));
+        }
+        if i == 128u64 {
+            let digest = trace.finish();
+            assert(ct_eq_array(PAIR.ref, digest.ref));
+        }
+    }
+    let digest = trace.finish();
+    assert(ct_eq_array(THREE.ref, digest.ref));
+
+    -- libblake3 over the little-endian words 0 through 256, inclusive.
+    let hex = to_hex(digest.as_slice());
+    assert(hex.as_str() == "f68b97b5d21d1fd75e48880ffbb690140d7b2ba3732904d7cd7713359057eefb");
+}

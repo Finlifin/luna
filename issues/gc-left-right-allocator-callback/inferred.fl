@@ -1,0 +1,45 @@
+use std.mem.Id;
+use std.prelude.*;
+
+fn edit(values: *Vec<u64, .A = A, .allocator = alloc>) where A :- Allocator, quote alloc: lift *A {
+    values[0usize].* = 1u64;
+}
+
+struct Holder where T {
+    data: T,
+}
+
+impl Holder<T> where T {
+    fn visit(*self, lambda f: %c fn(*T))
+    where
+        quote owner: *Holder<T>,
+        requires Id<owner> == Id<self>,
+        c: Type.vars.Closure,
+        requires nonescaping_args(f),
+    {
+        f(self.data);
+    }
+}
+
+fn example() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let rows = Vec<u64, .A = A, .allocator = alloc>.new();
+    rows.try_push(0u64)!;
+    let holder = Holder<Vec<u64, .A = A, .allocator = alloc>> { data: rows }
+    holder.visit<holder.ref>(|values| edit(values));
+    holder.data[0usize].*
+}
+
+fn go() -> !DecideAllocErr(allocator) u64
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    deliver_alloc<allocator>(example<A, allocator>())
+}
+
+pub fn main() -> i32 {
+    let result: u64 = go();
+    assert(result == 1u64);
+    0i32
+}

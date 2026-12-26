@@ -1,0 +1,81 @@
+use meta;
+use std.prelude.*;
+
+-- Cumulative binomial coefficients for the 16 possible weights.
+pure comptime fn starts() -> Array<u16, 16> {
+    var result: meta.List<u16> = [];
+    var base = 0;
+    var size = 1;
+    for k in 0..16 {
+        result.push(base.as(u16));
+        base += size;
+        size = (size * (15 - k)).div_trunc(k + 1);
+    }
+    Array<u16, 16>.from_comptime_list(result)
+}
+
+const START: Array<u16, 16> = starts();
+
+-- Enumerate fixed-weight patterns recursively in numeric order. Within
+-- a class, the offset is the ordinal among masks with that weight.
+pure comptime fn emit(left: Integer, bits: Integer, weight: Integer) -> meta.List<u16> {
+    if left == 0 {
+        return [bits.as(u16)];
+    }
+    if weight == 0 {
+        return emit(left - 1, bits * 2, 0);
+    }
+    if weight == left {
+        return emit(left - 1, bits * 2 + 1, weight - 1);
+    }
+    let low = emit(left - 1, bits * 2, weight);
+    let high = emit(left - 1, bits * 2 + 1, weight - 1);
+    low.concat(high)
+}
+
+pure comptime fn words() -> Array<u16, 32768> {
+    var result: meta.List<u16> = [];
+    for k in 0..16 {
+        result.extend_with(emit(15, 0, k));
+    }
+    Array<u16, 32768>.from_comptime_list(result)
+}
+
+static WORDS: Array<u16, 32768> = words();
+
+pub fn decode(c: usize, rank: usize) -> u16 = WORDS[START[c].*.as(usize) + rank].*;
+
+pure comptime fn pascal() -> meta.List<Integer> {
+    var entries: meta.List<Integer> = [];
+    for i in 0..15 {
+        var coeff = 1;
+        for j in 0..16 {
+            entries.push(coeff);
+            coeff = (coeff * (i - j)).div_trunc(j + 1);
+        }
+    }
+    entries
+}
+
+const CHOOSE: meta.List<Integer> = pascal();
+
+-- Set bits in low-to-high order so each branch adds C(i, weight).
+-- This enumerates the offsets in bit-reversed address order.
+pure comptime fn ranks(i: Integer, weight: Integer, rank: Integer) -> meta.List<u16> {
+    if i == 15 {
+        return [rank.as(u16)];
+    }
+    let a = ranks(i + 1, weight, rank);
+    let b = ranks(i + 1, weight + 1, rank + CHOOSE[i * 16 + weight + 1]);
+    a.concat(b)
+}
+
+static OFFSETS: Array<u16, 32768> = Array<u16, 32768>.from_comptime_list(ranks(0, 0, 0));
+
+pub fn offset(word: u16) -> usize = OFFSETS[word.reverse_bits().as(usize) / 2usize].*.as(usize);
+
+pub fn width(c: usize) -> usize {
+    let end = if c == 15usize { 32768usize } else { START[c + 1usize].*.as(usize) }
+    let max = end - START[c].*.as(usize) - 1usize;
+    64usize - max.leading_zeros().as(usize)
+}

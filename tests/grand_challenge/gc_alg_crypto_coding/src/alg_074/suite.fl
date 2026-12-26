@@ -1,0 +1,85 @@
+use alg_072.suite.{block, bytes}
+use alg_074.ring.verify_ring;
+use alg_074.{KemCoins, KemErr, MlKem768, digest}
+use gc_harness.{AllocationCase, check_allocators, scratch_bytes}
+use std.prelude.*;
+
+-- Seed 00..3f and message 40..5f, tested with OpenSSL ML-KEM-768.
+const PK: str = "a24e16d8f8f9383a95b77050f4d9fd2f5733eec1d63ef3c23ebf9918173669a7";
+const CT: str = "b4cfbd24cef67afd3764276c6980e0f88f8e9ca57f59b7f12fe1a9c1e72f4710";
+const SS: str = "9cddd089ffe70e3996e76f7c8d06746df34d07e8657bc0fcf2bb0e1c3084aea1";
+const ZERO_CT: str = "c8fbeddafdacef2ffeb8b354ea644f11b5c150f3e2c4a74ce38abba8f854ae16";
+
+pure comptime fn reference() -> u64 {
+    let v = bytes(SS);
+    var word = 0u64;
+    for i in 0..8 {
+        word = word * 256u64 + v[i].as(u64);
+    }
+    word
+}
+
+pub const EXPECTED: u64 = reference();
+
+fn seed() -> Array<u8, 64> {
+    let data = Array<u8, 64>.from_repeat(0u8);
+    for i in 0usize..64usize {
+        data[i].* = i.as(u8);
+    }
+    data
+}
+
+struct Fixture {}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        let kem = MlKem768<.A = A, .allocator = allocator>.from_seed(seed().ref)!;
+        assert(kem.verify_invariants());
+        let ek = kem.public_key();
+        assert(digest(ek.as_slice()) == block(PK));
+        let msg = Array<u8, 32>.from_repeat(0u8);
+        for i in 0usize..32usize {
+            msg[i].* = 64u8 + i.as(u8);
+        }
+        let ct = Array<u8, 1088>.from_repeat(0u8);
+        let key = KemCoins.fixture(msg).encapsulate(ek.ref, ct.ref).unwrap();
+        assert(digest(ct.as_slice()) == block(CT));
+        assert(key == block(SS));
+        let got = kem.decapsulate(ct.ref);
+        assert(got == key);
+        var word = 0u64;
+        for i in 0usize..8usize {
+            word = word * 256u64 + got[i].*.as(u64);
+        }
+        word
+    }
+}
+
+test formats {
+    let kem = MlKem768.from_seed(seed().ref);
+    let ct = Array<u8, 1088>.from_repeat(0u8);
+    assert(kem.decapsulate(ct.ref) == block(ZERO_CT));
+    let ek = kem.public_key();
+    ek[0usize].* = 1u8;
+    ek[1usize].* = 13u8;
+    let msg = Array<u8, 32>.from_repeat(0u8);
+    assert(KemCoins.fixture(msg).encapsulate(ek.ref, ct.ref) matches error KemErr.NoncanonicalKey);
+}
+
+pub fn run() -> u64 {
+    let scratch = scratch_bytes(8192usize);
+    assert(check_allocators(Fixture, scratch.as_slice()).unwrap() > 0usize);
+    verify_ring();
+    let word = Fixture.run();
+    assert(word == EXPECTED);
+    word
+}
+
+test interoperability {
+    assert(run() == 11303419930892242489u64);
+}

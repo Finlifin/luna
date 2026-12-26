@@ -1,0 +1,446 @@
+pub use suite.{EXPECTED, run}
+use num_big.{BigInt, NumericErr}
+use std.mem.deliver_domain_alloc;
+use std.prelude.*;
+
+pub struct IntegerMatrix
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private cells: Vec<BigInt<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
+    private height: usize,
+    private width: usize,
+}
+
+pub struct NormalForm
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub left: IntegerMatrix<.A = A, .allocator = allocator>,
+    pub reduced: IntegerMatrix<.A = A, .allocator = allocator>,
+    pub right: IntegerMatrix<.A = A, .allocator = allocator>,
+    pub rank: usize,
+    private diagonal: bool,
+}
+
+pub struct Solutions
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub particular: IntegerMatrix<.A = A, .allocator = allocator>,
+    pub kernel: IntegerMatrix<.A = A, .allocator = allocator>,
+}
+
+impl IntegerMatrix<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn space(m: usize, n: usize) -> !AllocErr Self {
+        let len = m.checked_mul(n).ok_or(AllocErr.InvalidLayout)!;
+        Self { cells: Vec<BigInt<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.try_with_capacity(len)!, height: m, width: n }
+    }
+
+    fn zeros(m: usize, n: usize) -> !AllocErr Self {
+        let result = Self.space(m, n)!;
+        for i in 0usize..(m * n) {
+            result.cells.try_push(BigInt<.A = A, .allocator = alloc>.zero())!;
+        }
+        result
+    }
+
+    fn identity(n: usize) -> !AllocErr Self {
+        let result = Self.zeros(n, n)!;
+        for i in 0usize..n {
+            result.put(i, i, BigInt<.A = A, .allocator = alloc>.one()!);
+        }
+        result
+    }
+
+    pub fn from_i64(m: usize, n: usize, data: Slice<i64>) -> !DecideAllocErr(alloc) !NumericErr Self {
+        deliver_domain_alloc<alloc>(NumericErr, Self.try_from_i64(m, n, data))
+    }
+
+    pub fn try_from_i64(m: usize, n: usize, data: Slice<i64>) -> ![AllocErr, NumericErr] Self {
+        let count = m.checked_mul(n).ok_or(NumericErr.DimensionMismatch)!;
+        return error NumericErr.DimensionMismatch while data.len() != count;
+        let result = Self.space(m, n)!;
+        for i in 0usize..count {
+            let value = BigInt<.A = A, .allocator = alloc>.from_i64(data[i].*)!;
+            result.cells.try_push(value)!;
+        }
+        result
+    }
+
+    pub fn from_big(m: usize, n: usize, data: Slice<BigInt<.A = A, .allocator = alloc>>) -> !DecideAllocErr(alloc) !NumericErr Self {
+        deliver_domain_alloc<alloc>(NumericErr, Self.try_from_big(m, n, data))
+    }
+
+    pub fn try_from_big(m: usize, n: usize, data: Slice<BigInt<.A = A, .allocator = alloc>>) -> ![AllocErr, NumericErr] Self {
+        let count = m.checked_mul(n).ok_or(NumericErr.DimensionMismatch)!;
+        return error NumericErr.DimensionMismatch while data.len() != count;
+        let result = Self.space(m, n)!;
+        for i in 0usize..count {
+            let entry = data[i].try_clone()!;
+            result.cells.try_push(entry)!;
+        }
+        result
+    }
+
+    pub fn rows(*self) -> usize = self.height.*;
+    pub fn cols(*self) -> usize = self.width.*;
+    pub spec fn entries(*self) -> MemoryView = self.cells.buffer();
+
+    pub fn row(*self, i: usize) -> &self.entries() ?Slice<BigInt<.A = A, .allocator = alloc>>
+    where
+        outcomes read(self, self.entries()) and system(),
+    {
+        return null while i >= self.height.*;
+        let data = self.cells.as_slice();
+        data.slice(i * self.width.*, (i + 1usize) * self.width.*)
+    }
+
+    pub fn get(*self, i: usize, j: usize) -> &self.entries() ?*BigInt<.A = A, .allocator = alloc>
+    where
+        outcomes read(self, self.entries()) and system(),
+    {
+        return null while i >= self.height.* or j >= self.width.*;
+        self.cells.get_ref(i * self.width.* + j)
+    }
+
+    fn at(*self, i: usize, j: usize) -> &self.entries() *BigInt<.A = A, .allocator = alloc> = self.cells[i * self.width.* + j];
+
+    fn put(*self, i: usize, j: usize, x: BigInt<.A = A, .allocator = alloc>) {
+        assert(self.cells.set(i * self.width.* + j, x));
+    }
+
+    fn duplicate(*self) -> !AllocErr Self {
+        let result = Self.space(self.rows(), self.cols())!;
+        for i in 0usize..self.cells.len() {
+            let value = self.cells[i].try_clone()!;
+            result.cells.try_push(value)!;
+        }
+        result
+    }
+
+    pub fn equals(*self, other: *Self) -> bool {
+        return false while self.rows() != other.rows() or self.cols() != other.cols();
+        for i in 0usize..self.cells.len() {
+            return false while not self.cells[i].equals(other.cells[i]);
+        }
+        true
+    }
+
+    pub fn multiply(*self, other: *Self) -> !DecideAllocErr(alloc) !NumericErr Self {
+        deliver_domain_alloc<alloc>(NumericErr, self.try_multiply(other))
+    }
+
+    pub fn try_multiply(*self, other: *Self) -> ![AllocErr, NumericErr] Self {
+        return error NumericErr.DimensionMismatch while self.cols() != other.rows();
+        let result = Self.space(self.rows(), other.cols())!;
+        for i in 0usize..self.rows() {
+            for j in 0usize..other.cols() {
+                var sum = BigInt<.A = A, .allocator = alloc>.zero();
+                for k in 0usize..self.cols() {
+                    let t = self.at(i, k).mul(other.at(k, j))!;
+                    sum = sum.add(t.ref)!;
+                }
+                result.cells.try_push(sum)!;
+            }
+        }
+        result
+    }
+}
+
+impl IntegerMatrix<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn index(*self, line: usize, k: usize, col: bool) -> usize {
+        if col { k * self.cols() + line } else { line * self.cols() + k }
+    }
+
+    fn exchange(*self, x: usize, y: usize, col: bool) {
+        return while x == y;
+        let n = if col { self.rows() } else { self.cols() }
+        for k in 0usize..n {
+            let a = self.index(x, k, col);
+            let b = self.index(y, k, col);
+            assert(self.cells.swap(a, b));
+        }
+    }
+
+    fn subtract(*self, x: usize, y: usize, q: *BigInt<.A = A, .allocator = alloc>, col: bool) -> !AllocErr void
+    where
+        requires separated(self, q),
+    {
+        return while q.is_zero();
+        let n = if col { self.rows() } else { self.cols() }
+        for k in 0usize..n {
+            let a = self.index(x, k, col);
+            let b = self.index(y, k, col);
+            let t = self.cells[b].mul(q)!;
+            let difference = self.cells[a].sub(t.ref)!;
+            assert(self.cells.set(a, difference));
+        }
+    }
+
+    fn negate(*self, i: usize) -> !AllocErr void {
+        for j in 0usize..self.cols() {
+            let x = self.at(i, j).neg_cloned()!;
+            self.put(i, j, x);
+        }
+    }
+
+    pub fn determinant(*self) -> !DecideAllocErr(alloc) !NumericErr BigInt<.A = A, .allocator = alloc> {
+        deliver_domain_alloc<alloc>(NumericErr, self.try_determinant())
+    }
+
+    pub fn try_determinant(*self) -> ![AllocErr, NumericErr] BigInt<.A = A, .allocator = alloc> {
+        let n = self.rows();
+        return error NumericErr.DimensionMismatch while self.cols() != n;
+        return BigInt<.A = A, .allocator = alloc>.one()! while n == 0usize;
+        let a = self.duplicate()!;
+        var odd = false;
+        var previous = BigInt<.A = A, .allocator = alloc>.one()!;
+        for k in 0usize..(n - 1usize) {
+            if a.at(k, k).is_zero() {
+                var i = k + 1usize;
+                while i < n and a.at(i, k).is_zero() {
+                    i += 1usize;
+                }
+                return BigInt<.A = A, .allocator = alloc>.zero() while i == n;
+                a.exchange(i, k, false);
+                odd = not odd;
+            }
+            for i in (k + 1usize)..n {
+                for j in (k + 1usize)..n {
+                    let x = a.at(k, k).mul(a.at(i, j))!;
+                    let y = a.at(i, k).mul(a.at(k, j))!;
+                    let diff = x.sub(y.ref)!;
+                    let (q, r) = diff.div_rem(previous.ref)!;
+                    return error NumericErr.DomainError while not r.is_zero();
+                    a.put(i, j, q);
+                }
+            }
+            previous = a.at(k, k).try_clone()!;
+        }
+        let value = a.at(n - 1usize, n - 1usize);
+        if odd { value.neg_cloned()! } else { value.try_clone()! }
+    }
+
+    -- Pair each elementary operation with its change of basis.
+    fn reduce(*self, t: *Self, pivot: usize, index: usize, col: bool) -> ![AllocErr, NumericErr] void {
+        let n = if col { self.cols() } else { self.rows() }
+        let base = self.index(pivot, index, col);
+        for i in (pivot + 1usize)..n {
+            let target = self.index(i, index, col);
+            while not self.cells[target].is_zero() {
+                let (q, r) = self.cells[target].div_rem(self.cells[base])!;
+                self.subtract(i, pivot, q.ref, col)!;
+                t.subtract(i, pivot, q.ref, col)!;
+                if not r.is_zero() {
+                    self.exchange(i, pivot, col);
+                    t.exchange(i, pivot, col);
+                }
+            }
+        }
+    }
+
+    pub fn hermite(*self) -> !DecideAllocErr(alloc) !NumericErr NormalForm<.A = A, .allocator = alloc> {
+        deliver_domain_alloc<alloc>(NumericErr, self.try_hermite())
+    }
+
+    pub fn try_hermite(*self) -> ![AllocErr, NumericErr] NormalForm<.A = A, .allocator = alloc> {
+        let h = self.duplicate()!;
+        let u = Self.identity(self.rows())!;
+        let v = Self.identity(self.cols())!;
+        let one = BigInt<.A = A, .allocator = alloc>.one()!;
+        var k = 0usize;
+        for j in 0usize..h.cols() {
+            break while k == h.rows();
+            var i = k;
+            while i < h.rows() and h.at(i, j).is_zero() {
+                i += 1usize;
+            }
+            continue while i == h.rows();
+            h.exchange(i, k, false);
+            u.exchange(i, k, false);
+            h.reduce(u.ref, k, j, false)!;
+            if h.at(k, j).is_negative() {
+                h.negate(k)!;
+                u.negate(k)!;
+            }
+            for r in 0usize..k {
+                let (q, rem) = h.at(r, j).div_rem(h.at(k, j))!;
+                let floor = if rem.is_negative() { q.sub(one.ref)! } else { q }
+                h.subtract(r, k, floor.ref, false)!;
+                u.subtract(r, k, floor.ref, false)!;
+            }
+            k += 1usize;
+        }
+        NormalForm<.A = A, .allocator = alloc> { left: u, reduced: h, right: v, rank: k, diagonal: false }
+    }
+}
+
+impl IntegerMatrix<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn next(*self, k: usize) -> ?usize {
+        for i in k..self.rows() {
+            for j in k..self.cols() {
+                return i * self.cols() + j while not self.at(i, j).is_zero();
+            }
+        }
+        null
+    }
+
+    fn obstruction(*self, k: usize) -> ![AllocErr, NumericErr] ?usize {
+        for i in (k + 1usize)..self.rows() {
+            for j in (k + 1usize)..self.cols() {
+                let (_, r) = self.at(i, j).div_rem(self.at(k, k))!;
+                return i while not r.is_zero();
+            }
+        }
+        null
+    }
+
+    pub fn smith(*self) -> !DecideAllocErr(alloc) !NumericErr NormalForm<.A = A, .allocator = alloc> {
+        deliver_domain_alloc<alloc>(NumericErr, self.try_smith())
+    }
+
+    pub fn try_smith(*self) -> ![AllocErr, NumericErr] NormalForm<.A = A, .allocator = alloc> {
+        let d = self.duplicate()!;
+        let u = Self.identity(self.rows())!;
+        let v = Self.identity(self.cols())!;
+        let minus_one = BigInt<.A = A, .allocator = alloc>.from_i64(-1i64)!;
+        var k = 0usize;
+        while k < d.rows() and k < d.cols() {
+            let pos? = d.next(k) else { break; }
+            let i = pos / d.cols();
+            let j = pos % d.cols();
+            d.exchange(k, i, false);
+            u.exchange(k, i, false);
+            d.exchange(k, j, true);
+            v.exchange(k, j, true);
+
+            -- An offending entry in the trailing block can be added to
+            -- the pivot row without changing the pivot. The next pass
+            -- then decreases its absolute value by a Euclidean step.
+            while true {
+                d.reduce(u.ref, k, k, false)!;
+                d.reduce(v.ref, k, k, true)!;
+                var clear = true;
+                for r in (k + 1usize)..d.rows() {
+                    if not d.at(r, k).is_zero() {
+                        clear = false;
+                        break;
+                    }
+                }
+                continue while not clear;
+                let bad? = d.obstruction(k)! else { break; }
+                d.subtract(k, bad, minus_one.ref, false)!;
+                u.subtract(k, bad, minus_one.ref, false)!;
+            }
+            if d.at(k, k).is_negative() {
+                d.negate(k)!;
+                u.negate(k)!;
+            }
+            k += 1usize;
+        }
+        NormalForm<.A = A, .allocator = alloc> { left: u, reduced: d, right: v, rank: k, diagonal: true }
+    }
+
+    fn unit(*self) -> ![AllocErr, NumericErr] bool {
+        let det = self.try_determinant()!;
+        det.bit_len() == 1usize
+    }
+}
+
+impl NormalForm<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    -- Invariants of the cokernel Z^rows / image(A). Unit factors are retained.
+    pub fn free_rank(*self) -> ?usize {
+        return null while not self.diagonal.* or self.rank.* > self.reduced.rows();
+        self.reduced.rows() - self.rank.*
+    }
+
+    pub fn factor(*self, i: usize) -> &self.reduced.entries() ?*BigInt<.A = A, .allocator = alloc>
+    where
+        outcomes read(self, self.reduced.entries()) and system(),
+    {
+        return null while not self.diagonal.* or i >= self.rank.*;
+        self.reduced.get(i, i)
+    }
+
+    pub fn solve(
+        *self,
+        rhs: *IntegerMatrix<.A = A, .allocator = alloc>,
+    ) -> !DecideAllocErr(alloc) !NumericErr ?Solutions<.A = A, .allocator = alloc> {
+        deliver_domain_alloc<alloc>(NumericErr, self.try_solve(rhs))
+    }
+
+    pub fn try_solve(*self, rhs: *IntegerMatrix<.A = A, .allocator = alloc>) -> ![AllocErr, NumericErr] ?Solutions<.A = A, .allocator = alloc> {
+        return error NumericErr.DimensionMismatch while self.rank.* > self.reduced.rows().min(self.reduced.cols());
+        return error NumericErr.DomainError while not self.diagonal.*;
+        return error NumericErr.DimensionMismatch while rhs.cols() != 1usize;
+        let b = self.left.try_multiply(rhs)!;
+        let n = self.reduced.cols();
+        let rank = self.rank.*;
+        let z = IntegerMatrix<.A = A, .allocator = alloc>.zeros(n, 1usize)!;
+        for i in 0usize..rank {
+            let (q, r) = b.at(i, 0usize).div_rem(self.reduced.at(i, i))!;
+            return null while not r.is_zero();
+            z.put(i, 0usize, q);
+        }
+        for i in rank..b.rows() {
+            return null while not b.at(i, 0usize).is_zero();
+        }
+        let p = self.right.try_multiply(z.ref)!;
+        let basis = IntegerMatrix<.A = A, .allocator = alloc>.space(n, n - rank)!;
+        for i in 0usize..n {
+            for j in rank..n {
+                let x = self.right.at(i, j).try_clone()!;
+                basis.cells.try_push(x)!;
+            }
+        }
+        Solutions<.A = A, .allocator = alloc> { particular: p, kernel: basis }
+    }
+
+    pub fn verify_invariants(*self, original: *IntegerMatrix<.A = A, .allocator = alloc>) -> !DecideAllocErr(alloc) !NumericErr bool {
+        deliver_domain_alloc<alloc>(NumericErr, self.try_verify(original))
+    }
+
+    pub fn try_verify(*self, original: *IntegerMatrix<.A = A, .allocator = alloc>) -> ![AllocErr, NumericErr] bool {
+        return false while self.rank.* > original.rows().min(original.cols());
+        return false while not self.left.unit()! or not self.right.unit()!;
+        let tmp = self.left.try_multiply(original)!;
+        let product = tmp.try_multiply(self.right)!;
+        let h = self.reduced;
+        return false while not h.equals(product.ref);
+        var first = 0usize;
+        for i in 0usize..h.rows() {
+            var j = 0usize;
+            while j < h.cols() and h.at(i, j).is_zero() {
+                j += 1usize;
+            }
+            if i >= self.rank.* {
+                return false while j != h.cols();
+                continue;
+            }
+            return false while j < first or j == h.cols() or h.at(i, j).is_negative();
+            first = j + 1usize;
+            if self.diagonal.* {
+                return false while j != i;
+                for k in first..h.cols() {
+                    return false while not h.at(i, k).is_zero();
+                }
+                if i > 0usize {
+                    let (_, rem) = h.at(i, i).div_rem(h.at(i - 1usize, i - 1usize))!;
+                    return false while not rem.is_zero();
+                }
+            } else {
+                for k in 0usize..i {
+                    return false while h.at(k, j).is_negative() or h.at(k, j).cmp_ref(h.at(i, j)) != .less;
+                }
+            }
+        }
+        true
+    }
+}

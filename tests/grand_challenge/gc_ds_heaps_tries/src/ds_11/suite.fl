@@ -1,0 +1,289 @@
+use ds_11.{Id, VebTree, YFastTrie}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+-- The first 127 repeated bytes and the maximum key, in sorted order.
+-- Deleting the middle block first forces a new fence and directory growth
+-- during redistribution, ahead of the final merges.
+const STRIDE: u64 = 0x0101010101010101u64;
+const COUNT: u64 = 128u64;
+
+pure comptime fn reference() -> u64 {
+    var trace = 0u64;
+    for i in 1u64..COUNT {
+        trace = trace *% 257u64 +% ((i - 1u64) * STRIDE);
+    }
+
+    -- First delete ranks 32..63, then 0..31, then 64..127.
+    for i in 33u64..=64u64 {
+        trace = trace *% 257u64 +% (i * STRIDE);
+    }
+    for i in 1u64..32u64 {
+        trace = trace *% 257u64 +% (i * STRIDE);
+    }
+    trace = trace *% 257u64 +% (64u64 * STRIDE);
+    for i in 65u64..COUNT {
+        let next = if i == COUNT - 1u64 { 0xFFFF_FFFF_FFFF_FFFFu64 } else { i * STRIDE }
+        trace = trace *% 257u64 +% next;
+    }
+    trace
+}
+
+pub const EXPECTED: u64 = reference();
+
+pure fn sample(i: u64) -> u64 {
+    if i == COUNT - 1u64 { 0xFFFF_FFFF_FFFF_FFFFu64 } else { i * STRIDE }
+}
+
+pure fn victim(i: u64) -> u64 {
+    i match {
+        0u64..32u64 => sample(i + 32u64),
+        32u64..64u64 => sample(i - 32u64),
+        _ => sample(i),
+    }
+}
+
+struct Example {}
+
+impl Example {
+    fn attempt() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+        let tree = VebTree<.A = A, .allocator = alloc>.new();
+        let trie = YFastTrie<.A = A, .allocator = alloc>.new();
+        var trace = 0u64;
+        for i in 0u64..COUNT {
+            let key = sample(i);
+            let added = tree.try_insert(key)! {
+                _ as err => {
+                    assert(tree.len() == i.as(usize) and tree.verify_invariants());
+                    for j in 0u64..i {
+                        assert(tree.contains(sample(j)));
+                    }
+                    return error err;
+                },
+            }
+            assert(added and tree.verify_invariants());
+            let inserted = trie.try_insert(key)! {
+                _ as err => {
+                    assert(trie.len() == i.as(usize) and trie.verify_invariants());
+                    for j in 0u64..i {
+                        assert(trie.contains(sample(j)));
+                    }
+                    return error err;
+                },
+            }
+            assert(inserted and trie.verify_invariants());
+            assert(tree.predecessor(key) == trie.predecessor(key));
+            assert(tree.successor(key) == null and trie.successor(key) == null);
+            if i > 0u64 {
+                trace = trace *% 257u64 +% tree.predecessor(key).unwrap();
+            }
+        }
+        for i in 0u64..COUNT {
+            let key = victim(i);
+            let deleted = trie.try_remove(key)! {
+                _ as err => {
+                    assert(trie.len() == (COUNT - i).as(usize) and trie.verify_invariants());
+                    for j in i..COUNT {
+                        assert(trie.contains(victim(j)));
+                    }
+                    return error err;
+                },
+            }
+            let removed = tree.remove(key);
+            assert(deleted and removed and trie.verify_invariants() and tree.verify_invariants());
+            assert(tree.predecessor(key) == trie.predecessor(key));
+            if i < 32u64 {
+                assert(tree.predecessor(key).unwrap() == sample(31u64));
+            } else {
+                assert(tree.predecessor(key) == null);
+            }
+            assert(tree.successor(key) == trie.successor(key));
+            if i + 1u64 < COUNT {
+                trace = trace *% 257u64 +% trie.successor(key).unwrap();
+            }
+        }
+        assert(tree.len() == 0usize and trie.len() == 0usize);
+        trace
+    }
+}
+
+impl AllocationCase for Example {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(Example.attempt<A, allocator>())
+    }
+}
+
+struct Step {
+    key: u64,
+    action: u64,
+}
+
+impl Draw for Step {
+    fn draw() -> #Random !TestErr Self {
+        let bits = Random()#;
+        let key = (Random()# % 8u64) match {
+            0u64 => 0u64,
+            1u64 => 0xFFFF_FFFF_FFFF_FFFFu64,
+            2u64 or 3u64 => bits % 64u64,
+            4u64 or 5u64 => STRIDE * (bits % 256u64),
+            _ => bits,
+        }
+        Self { key: key, action: Random()# % 5u64 }
+    }
+}
+
+struct Answer {
+    size: usize,
+    changed: bool,
+    present: bool,
+    before: ?u64,
+    after: ?u64,
+}
+
+derive Clone, Copy, Eq for Answer;
+
+struct Reply {
+    tree: Answer,
+    trie: Answer,
+}
+
+derive Clone, Copy, Eq for Reply;
+
+struct Indexed {
+    tree: VebTree,
+    trie: YFastTrie,
+}
+
+impl NaiveOracle<Step, Reply> for Indexed {
+    fn initial() -> Self = Self { tree: VebTree.new(), trie: YFastTrie.new() }
+
+    fn apply(*self, step: *Step) -> Reply {
+        let key = step.key.*;
+        let (a, b) = step.action.* match {
+            0u64 or 1u64 => (self.tree.insert(key), self.trie.insert(key)),
+            2u64 or 3u64 => (self.tree.remove(key), self.trie.remove(key)),
+            _ => (false, false),
+        }
+        let tree = Answer {
+            size: self.tree.len(),
+            changed: a,
+            present: self.tree.contains(key),
+            before: self.tree.predecessor(key),
+            after: self.tree.successor(key),
+        }
+        let trie = Answer {
+            size: self.trie.len(),
+            changed: b,
+            present: self.trie.contains(key),
+            before: self.trie.predecessor(key),
+            after: self.trie.successor(key),
+        }
+        Reply { tree: tree, trie: trie }
+    }
+
+    fn verify_invariants(*self) -> bool = self.tree.verify_invariants() and self.trie.verify_invariants();
+}
+
+-- Unsorted flat bag with no shared indexing or comparison primitive.
+struct Scan {
+    keys: Vec<u64>,
+}
+
+impl NaiveOracle<Step, Reply> for Scan {
+    fn initial() -> Self = Self { keys: Vec<u64>.new() }
+
+    fn apply(*self, step: *Step) -> Reply {
+        let key = step.key.*;
+        var found: ?usize = null;
+        var before: ?u64 = null;
+        var after: ?u64 = null;
+        for i in 0usize..self.keys.len() {
+            let x = self.keys[i].*;
+            when {
+                x == key => {
+                    found = i;
+                },
+                x < key and (before == null or x > before.unwrap()) => {
+                    before = x;
+                },
+                x > key and (after == null or x < after.unwrap()) => {
+                    after = x;
+                },
+                else => {},
+            }
+        }
+        let add = step.action.* < 2u64 and found == null;
+        let del = step.action.* >= 2u64 and step.action.* < 4u64 and found != null;
+        if add {
+            self.keys.push(key);
+        }
+        if del {
+            let _ = self.keys.swap_remove(found.unwrap());
+        }
+        let answer = Answer { size: self.keys.len(), changed: add or del, present: add or (found != null and not del), before: before, after: after }
+        Reply { tree: answer, trie: answer }
+    }
+
+    fn verify_invariants(*self) -> bool {
+        for i in 0usize..self.keys.len() {
+            for j in 0usize..i {
+                return false while self.keys[i].* == self.keys[j].*;
+            }
+        }
+        true
+    }
+}
+
+pub fn run() -> u64 {
+    assert(Type.size_of(?Id) == Type.size_of(Id));
+    let scratch = scratch_bytes(262144usize);
+    let points = check_allocators(Example, scratch.as_slice()).unwrap();
+    assert(points > 0usize);
+    let failure = check_oracle(Indexed, Scan, Step, Reply, .label = "DS-11", .seed = 11u64).unwrap();
+    assert(failure matches null);
+    let result: u64 = Example.run();
+    assert(result == EXPECTED);
+    result
+}
+
+test sparse_ordered_sets {
+    assert(run() == EXPECTED);
+}
+
+-- Reuse vacated slots and fill deep clusters at both ends of the universe. The
+-- descending pass also forces the last bucket to borrow from its left.
+test boundary_and_reuse {
+    let tree = VebTree.new();
+    let trie = YFastTrie.new();
+    for pass in 0u64..2u64 {
+        let base = if pass == 0u64 { 0u64 } else { 0xFFFF_FFFF_FFFF_FF00u64 }
+        for i in 0u64..256u64 {
+            let key = base + (255u64 - i);
+            assert(tree.insert(key) and trie.insert(key));
+            assert(not tree.insert(key) and not trie.insert(key));
+            assert(tree.verify_invariants() and trie.verify_invariants());
+        }
+        for i in 0u64..256u64 {
+            let key = base + i;
+            if i > 0u64 {
+                assert(tree.predecessor(key).unwrap() == key - 1u64 and trie.predecessor(key).unwrap() == key - 1u64);
+            }
+            if i < 255u64 {
+                assert(tree.successor(key).unwrap() == key + 1u64 and trie.successor(key).unwrap() == key + 1u64);
+            }
+        }
+        for i in 0u64..256u64 {
+            let key = base + (255u64 - i);
+            assert(tree.remove(key) and trie.remove(key));
+            assert(not tree.remove(key) and not trie.remove(key));
+            assert(tree.verify_invariants() and trie.verify_invariants());
+        }
+    }
+}

@@ -1,0 +1,252 @@
+use alg_084.{Affinity, CommunityErr, CommunityVertex, Leiden}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.{Random, Xoshiro256PlusPlus}
+use property_test.TestErr;
+use std.prelude.*;
+
+fn edge(a: usize, b: usize, w: u32) -> Affinity = Affinity { u: a, v: b, weight: w }
+
+fn example() -> Array<Affinity, 7> = [edge(0, 1, 8), edge(2, 3, 8), edge(0, 2, 3), edge(0, 3, 3), edge(1, 2, 3), edge(1, 3, 3), edge(4, 5, 9)];
+
+pure comptime fn reference() -> u64 {
+    let quartet = 2u64 * 8u64 + 4u64 * 3u64 - 2u64 * 6u64;
+    let pair = 9u64 - 2u64;
+    var trace = quartet + pair;
+    for label in [0u64, 0u64, 0u64, 0u64, 4u64, 4u64, 6u64] {
+        trace = trace * 8u64 + label;
+    }
+    trace
+}
+
+pub const EXPECTED: u64 = reference();
+
+fn exercise() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let edges = example();
+    let p =
+        Leiden<.A = A, .allocator = alloc>.try_solve(7usize, edges.as_slice(), 2u32, 84u64)! {
+            CommunityErr.ZeroResolution => unreachable(),
+            CommunityErr.IndexSpace => unreachable(),
+            CommunityErr.BadVertex => unreachable(),
+        }!;
+    assert(p.verify_invariants() and p.len() == 7usize);
+    assert(p.contractions() >= 2usize and p.rounds() >= 2usize and p.moves() >= 4usize);
+    assert(Type.size_of(CommunityVertex<p.ref, .A = A, .allocator = alloc>) == 4usize);
+    var trace = p.quality().as(u64);
+    for i in 0usize..7usize {
+        let v = p.vertex<p.ref>(i).unwrap();
+        trace = trace * 8u64 + p.community<p.ref>(v).as(u64);
+    }
+    trace
+}
+
+struct Fixture {}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(exercise<A, allocator>())
+    }
+}
+
+-- Every pair contributes strictly positively within a planted group,
+-- strictly negatively across groups. This gives a unique optimum without
+-- assuming a heuristic globally solves unrestricted CPM instances.
+struct Instance {
+    edges: Array<Affinity, 21>,
+    seed: u64,
+}
+
+impl Draw for Instance {
+    fn draw() -> #Random !TestErr Self {
+        let groups = Array<u64, 6>.from_repeat(0u64);
+        let classes = Random()# % 6u64 + 1u64;
+        for i in 0usize..6usize {
+            groups[i].* = Random()# % classes;
+        }
+        let edges = Array<Affinity, 21>.from_repeat(edge(0, 0, 0));
+        var count = 0usize;
+        for u in 0usize..6usize {
+            for v in u..6usize {
+                let noise = (Random()# % 3u64).as(u32);
+                let weight = if groups[u].* == groups[v].* { 4u32 + noise } else { noise }
+                edges[count].* = edge(u, v, weight);
+                count += 1usize;
+            }
+        }
+        Self { edges: edges, seed: Random()# }
+    }
+}
+
+struct Answer {
+    labels: Array<usize, 6>,
+    quality: i128,
+}
+
+derive Clone, Copy, Eq for Answer;
+
+fn objective(edges: Slice<Affinity>, groups: Slice<usize>, gamma: i128) -> i128 {
+    var value = 0i128;
+    for i in 0usize..edges.len() {
+        let e = edges[i].*;
+        if groups[e.u].* == groups[e.v].* {
+            value += e.weight.as(i128);
+        }
+    }
+    for i in 0usize..groups.len() {
+        for j in 0usize..i {
+            if groups[i].* == groups[j].* {
+                value -= gamma;
+            }
+        }
+    }
+    value
+}
+
+struct Exhaustive {
+    visited: usize,
+}
+
+impl Exhaustive {
+    -- A new vertex either starts its own community or joins one whose
+    -- least vertex has already been placed. Thus all partitions occur once.
+    fn enumerate(*self, edges: Slice<Affinity>, groups: *Array<usize, 6>, index: usize, best: *?Answer) {
+        if index == 6usize {
+            self.visited.* += 1usize;
+            let q = objective(edges, groups.as_slice(), 3i128);
+            if best.* is b? do {
+                return while b.quality >= q;
+            }
+            best.* = Answer { labels: groups.*, quality: q }
+            return;
+        }
+        for parent in 0usize..=index {
+            continue while parent < index and groups[parent].* != parent;
+            groups[index].* = parent;
+            self.enumerate(edges, groups, index + 1usize, best);
+        }
+    }
+}
+
+impl NaiveOracle<Instance, Answer> for Exhaustive {
+    fn initial() -> Self = Self { visited: 0usize }
+
+    fn apply(*self, input: *Instance) -> Answer {
+        self.visited.* = 0usize;
+        let groups = Array<usize, 6>.from_repeat(0usize);
+        var best: ?Answer = null;
+        self.enumerate(input.edges.as_slice(), groups.ref, 0usize, best.ref);
+        best.unwrap()
+    }
+
+    fn verify_invariants(*self) -> bool = self.visited.* == 0usize or self.visited.* == 203usize;
+}
+
+struct Fast {
+    valid: bool,
+}
+
+impl NaiveOracle<Instance, Answer> for Fast {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, input: *Instance) -> Answer {
+        let p = Leiden.solve(6usize, input.edges.as_slice(), 3u32, input.seed.*).unwrap();
+        let labels = Array<usize, 6>.from_repeat(0usize);
+        for i in 0usize..6usize {
+            let v = p.vertex<p.ref>(i).unwrap();
+            labels[i].* = p.community<p.ref>(v);
+        }
+        self.valid.* = p.verify_invariants();
+        Answer { labels: labels, quality: p.quality() }
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+pub fn run() -> u64 {
+    let scratch = scratch_bytes(131072usize);
+    assert(check_allocators(Fixture, scratch.as_slice()).unwrap() > 0usize);
+    let failure = check_oracle(Fast, Exhaustive, Instance, Answer, .seed = 84u64, .label = "ALG-084").unwrap();
+    assert(failure matches null);
+    let value: u64 = Fixture.run();
+    assert(value == EXPECTED);
+    value
+}
+
+test escapes_two_pair_trap {
+    assert(run() == EXPECTED);
+}
+
+fn audit(edges: Slice<Affinity>, seed: u64) -> usize {
+    let p = Leiden.solve(7usize, edges, 4u32, seed).unwrap();
+    let labels = Array<usize, 7>.from_repeat(0usize);
+    for i in 0usize..7usize {
+        let v = p.vertex<p.ref>(i).unwrap();
+        labels[i].* = p.community<p.ref>(v);
+    }
+    assert(objective(edges, labels.as_slice(), 4i128) == p.quality());
+
+    -- An independent connectivity proof using only the input edges.
+    let seen = Array<bool, 7>.from_fn(|i| labels[i].* == i);
+    for pass in 0usize..6usize {
+        for i in 0usize..edges.len() {
+            let e = edges[i].*;
+            continue while e.weight == 0u32 or labels[e.u].* != labels[e.v].*;
+            if seen[e.u].* or seen[e.v].* {
+                seen[e.u].* = true;
+                seen[e.v].* = true;
+            }
+        }
+    }
+    for i in 0usize..7usize {
+        assert(seen[i].*);
+        let original = labels[i].*;
+
+        -- Label 7 is fresh, covering moves to a new singleton.
+        for c in 0usize..8usize {
+            labels[i].* = c;
+            assert(objective(edges, labels.as_slice(), 4i128) <= p.quality());
+        }
+        labels[i].* = original;
+    }
+    p.revisits()
+}
+
+fn ordinary_graphs() -> #Random void {
+    var revisits = 0usize;
+    for trial in 0usize..256usize {
+        let edges = Array<Affinity, 21>.from_repeat(edge(0, 0, 0));
+        var e = 0usize;
+        for i in 0usize..7usize {
+            for j in 0usize..i {
+                edges[e].* = edge(i, j, (Random()# % 10u64).as(u32));
+                e += 1usize;
+            }
+        }
+        revisits += audit(edges.as_slice(), Random()#);
+    }
+    assert(revisits > 0usize);
+}
+
+test arbitrary_graphs_are_connected_and_stable {
+    let rng = Xoshiro256PlusPlus.from_seed(8400u64);
+    ordinary_graphs()# {
+        Random() => rng.next_u64(),
+    }
+}
+
+test loops_parallel_edges_and_boundaries {
+    let pairs: Array<Affinity, 6> = [edge(0, 0, 5), edge(0, 1, 3), edge(1, 0, 4), edge(1, 2, 0), edge(2, 3, 3), edge(3, 3, 4)];
+    let p = Leiden.solve(4usize, pairs.as_slice(), 4u32, 84u64).unwrap();
+    assert(p.quality() == 12i128 and p.verify_invariants());
+    assert(p.community<p.ref>(p.vertex<p.ref>(1usize).unwrap()) == 0usize);
+    assert(p.community<p.ref>(p.vertex<p.ref>(3usize).unwrap()) == 3usize);
+    assert(p.vertex<p.ref>(4usize) matches null);
+    assert(Leiden.solve(3usize, pairs.as_slice(), 4u32, 84u64) matches error CommunityErr.BadVertex);
+    assert(Leiden.solve(4usize, pairs.as_slice(), 0u32, 84u64) matches error CommunityErr.ZeroResolution);
+    let empty = Leiden.solve(0usize, Slice<Affinity>.empty(), 4u32, 84u64).unwrap();
+    assert(empty.quality() == 0i128 and empty.verify_invariants());
+}

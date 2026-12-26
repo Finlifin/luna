@@ -1,0 +1,330 @@
+use ds_24.{Dictionary, FmErr, FmIndex, FmView, dictionary_size, on_match}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use meta;
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+const TEXT: str = "mississippi mississippi";
+const PATTERN: str = "issi";
+const SIZE: usize = dictionary_size(TEXT);
+static WORDS: Dictionary<SIZE> = Dictionary<SIZE>.bake(TEXT);
+
+-- Overlapping matches and the middle slice, straight from the source.
+pure comptime fn reference() -> u64 {
+    let text = TEXT.bytes();
+    let pattern = PATTERN.bytes();
+    var matches_at = 0u64;
+    var count = 0u64;
+    for i in 0..(text.len() - pattern.len() + 1) {
+        var hit = true;
+        for j in 0..pattern.len() {
+            if text[i + j] != pattern[j] {
+                hit = false;
+            }
+        }
+        if hit {
+            count += 1u64;
+            matches_at += meta.math.wrapping_shl<u64>(1u64, i.as(u32));
+        }
+    }
+    var trace = matches_at *% 257u64 +% count;
+    for j in 2..(text.len() - 1) {
+        trace = trace *% 257u64 +% text[j].as(u64);
+    }
+    trace
+}
+
+pub const EXPECTED: u64 = reference();
+
+fn probe(view: FmView) -> u64 {
+    assert(view.verify_invariants());
+    const pattern = Array<u8, 4>.from_comptime_list(PATTERN.bytes());
+    let needle = pattern;
+    var seen = BitVec<64>.zero();
+    let bits = seen.ref;
+    view.locate(needle.as_slice())# {
+        on_match(pos) => {
+            let bit = BitVec<64>.from_bit(pos);
+            assert(not (bits.* and bit).any());
+            bits.* = bits.* or bit;
+        },
+    }
+    let count = view.count(needle.as_slice());
+    assert(count == seen.count_ones().as(usize));
+    let output = Array<u8, 20>.from_repeat(0u8);
+    let length = view.extract(2usize, view.len() - 1usize, output.as_slice()).unwrap();
+    assert(length == output.len());
+    var trace = seen.as(u64) *% 257u64 +% count.as(u64);
+    for i in 0usize..length {
+        trace = trace *% 257u64 +% output[i].*.as(u64);
+    }
+    trace
+}
+
+struct Fixture {}
+
+impl Fixture {
+    fn attempt() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+        const original = Array<u8, 23>.from_comptime_list(TEXT.bytes());
+        let input = original;
+        let result = FmIndex<.A = A, .allocator = alloc>.try_build(input.as_slice());
+        assert(input == original);
+        let index =
+            result! {
+                FmErr.TooLong => abort(),
+                FmErr.Bounds => abort(),
+                FmErr.ShortBuffer => abort(),
+            }!;
+        input[0usize].* = 255u8;
+        probe(index.view())
+    }
+}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(Fixture.attempt<A, allocator>())
+    }
+}
+
+struct Input {
+    text: Array<u8, 80>,
+    pattern: Array<u8, 12>,
+    n: usize,
+    m: usize,
+    lo: usize,
+    hi: usize,
+}
+
+impl Draw for Input {
+    fn draw() -> #Random !TestErr Self {
+        let text = Array<u8, 80>.from_repeat(0u8);
+        let pattern = Array<u8, 12>.from_repeat(0u8);
+        let n = (Random()# % 81u64).as(usize);
+        let m = (Random()# % 13u64).as(usize);
+        let sigma = (Random()# % 4u64) match {
+            0u64 => 1u64,
+            1u64 => 2u64,
+            2u64 => 5u64,
+            _ => 256u64,
+        }
+        for i in 0usize..n {
+            text[i].* = (Random()# % sigma).as(u8);
+        }
+        if m <= n and Random()# % 2u64 == 0u64 {
+            let from = Random()#.as(usize) % (n - m + 1usize);
+            for i in 0usize..m {
+                pattern[i].* = text[from + i].*;
+            }
+        } else {
+            for i in 0usize..m {
+                pattern[i].* = (Random()# % sigma).as(u8);
+            }
+        }
+        let lo = Random()#.as(usize) % (n + 1usize);
+        let hi = lo + Random()#.as(usize) % (n - lo + 1usize);
+        Self { text: text, pattern: pattern, n: n, m: m, lo: lo, hi: hi }
+    }
+}
+
+struct Reply {
+    positions: Array<u8, 81>,
+    fragment: Array<u8, 80>,
+    count: usize,
+    written: usize,
+}
+
+derive Clone, Copy, Eq for Reply;
+
+struct Subject {
+    valid: bool,
+}
+
+impl NaiveOracle<Input, Reply> for Subject {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, step: *Input) -> Reply {
+        let bytes = step.text.as_slice();
+        let query = step.pattern.as_slice();
+        let pattern = query.slice(0usize, step.m.*).unwrap();
+        let index = FmIndex.build(bytes.slice(0usize, step.n.*).unwrap()).unwrap();
+        let view = index.view();
+        let positions = Array<u8, 81>.from_repeat(255u8);
+        let fragment = Array<u8, 80>.from_repeat(255u8);
+        var seen = 0usize;
+        let total = seen.ref;
+        let output = positions.as_slice();
+        view.locate(pattern)# {
+            on_match(pos) => {
+                output[total.*].* = pos.as(u8);
+                total.* += 1usize;
+            },
+        }
+        let count = view.count(pattern);
+        let written = view.extract(step.lo.*, step.hi.*, fragment.as_slice()).unwrap();
+        self.valid.* = view.verify_invariants() and view.len() == step.n.* and seen == count;
+        Reply { positions: positions, fragment: fragment, count: count, written: written }
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+-- Compare suffixes byte by byte, including the empty suffix.
+fn before(step: *Input, a: usize, b: usize) -> bool {
+    var d = 0usize;
+    while a + d < step.n.* and b + d < step.n.* {
+        let left = step.text[a + d].*;
+        let right = step.text[b + d].*;
+        return left < right while left != right;
+        d += 1usize;
+    }
+    a > b
+}
+
+struct Direct {
+    valid: bool,
+}
+
+impl NaiveOracle<Input, Reply> for Direct {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, step: *Input) -> Reply {
+        let positions = Array<u8, 81>.from_repeat(255u8);
+        let fragment = Array<u8, 80>.from_repeat(255u8);
+        var count = 0usize;
+        for i in 0usize..(step.n.* + 1usize) {
+            continue while i + step.m.* > step.n.*;
+            var hit = true;
+            for j in 0usize..step.m.* {
+                if step.text[i + j].* != step.pattern[j].* {
+                    hit = false;
+                }
+            }
+            continue while not hit;
+            var k = count;
+            while k > 0usize and before(step, i, positions[k - 1usize].*.as(usize)) {
+                positions[k].* = positions[k - 1usize].*;
+                k -= 1usize;
+            }
+            positions[k].* = i.as(u8);
+            count += 1usize;
+        }
+        for i in step.lo.*..step.hi.* {
+            fragment[i - step.lo.*].* = step.text[i].*;
+        }
+        self.valid.* = count <= step.n.* + 1usize;
+        for j in 1usize..count {
+            self.valid.* = self.valid.* and before(step, positions[j - 1usize].*.as(usize), positions[j].*.as(usize));
+        }
+        Reply { positions: positions, fragment: fragment, count: count, written: step.hi.* - step.lo.* }
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+pub fn run() -> u64 {
+    let scratch = scratch_bytes(32768usize);
+    assert(check_allocators(Fixture, scratch.as_slice()).unwrap() > 0usize);
+    let failure = check_oracle(Subject, Direct, Input, Reply, .label = "DS-24", .seed = 24u64).unwrap();
+    assert(failure matches null);
+    let trace: u64 = Fixture.run();
+    assert(probe(WORDS.view()) == trace and trace == EXPECTED);
+    trace
+}
+
+test search_and_extract {
+    assert(run() == EXPECTED);
+}
+
+test compressible {
+    const block = Array<u8, 11>.from_comptime_list("abracadabra".bytes());
+    let unit = block;
+    let text = Vec<u8>.with_capacity(5632usize);
+    for i in 0usize..5632usize {
+        text.push(unit[i % 11usize].*);
+    }
+    let index = FmIndex.build(text.as_slice()).unwrap();
+    let view = index.view();
+    assert(view.verify_invariants() and view.runs() == 9usize);
+    assert(index.bytes() == Type.size_of(FmIndex) + 3756usize and index.bytes() < text.len());
+    assert(view.count(unit.as_slice()) == 512usize);
+    var next = 5632usize;
+    let limit = next.ref;
+    view.locate(unit.as_slice())# {
+        on_match(pos) => {
+            limit.* -= 11usize;
+            assert(pos == limit.*);
+        },
+    }
+    assert(next == 0usize);
+    let output = Array<u8, 74>.from_repeat(0u8);
+    for start in 58usize..67usize {
+        let written = view.extract(start, start + 74usize, output.as_slice()).unwrap();
+        for j in 0usize..written {
+            assert(output[j].* == text[start + j].*);
+        }
+    }
+}
+
+test every_byte {
+    let bytes = Vec<u8>.with_capacity(256usize);
+    for i in 0usize..256usize {
+        bytes.push(i.as(u8));
+    }
+    let index = FmIndex.build(bytes.as_slice()).unwrap();
+    let view = index.view();
+    assert(view.verify_invariants() and view.runs() == 257usize);
+    let text = bytes.as_slice();
+    assert(view.count(text) == 1usize);
+    assert(view.count(text.slice(0usize, 0usize).unwrap()) == 257usize);
+    let crossing: Array<u8, 2> = [255, 0];
+    assert(view.count(crossing.as_slice()) == 0usize);
+    let out = Array<u8, 1>.from_repeat(0u8);
+    for i in 0usize..256usize {
+        assert(view.extract(i, i + 1usize, out.as_slice()).unwrap() == 1usize and out[0usize].* == i.as(u8));
+        view.locate(out.as_slice())# {
+            on_match(pos) => {
+                assert(pos == i);
+            },
+        }
+    }
+}
+
+test endpoints {
+    let input: Array<u8, 3> = [0, 255, 0];
+    let bytes = input.as_slice();
+    let empty = bytes.slice(0usize, 0usize).unwrap();
+    let index = FmIndex.build(empty).unwrap();
+    let view = index.view();
+    assert(view.verify_invariants() and view.len() == 0usize);
+    assert(view.count(empty) == 1usize and view.count(bytes) == 0usize);
+    assert(view.extract(0usize, 0usize, empty).unwrap() == 0usize);
+    let full = FmIndex.build(bytes).unwrap();
+    let output: Array<u8, 2> = [66, 67];
+    let other = full.view();
+    assert(other.extract(2usize, 1usize, output.as_slice()) matches error FmErr.Bounds);
+    assert(other.extract(3usize, 4usize, output.as_slice()) matches error FmErr.Bounds);
+    assert(other.extract(0usize, 3usize, output.as_slice()) matches error FmErr.ShortBuffer);
+    assert(output[0usize].* == 66u8 and output[1usize].* == 67u8);
+}
+
+const LONG: str = "abcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdabcdz";
+const WIDTH: usize = dictionary_size(LONG);
+static MULTI: Dictionary<WIDTH> = Dictionary<WIDTH>.bake(LONG);
+
+test baked_sampling {
+    let view = MULTI.view();
+    assert(view.verify_invariants());
+    let out = Array<u8, 65>.from_repeat(0u8);
+    assert(view.extract(0usize, 65usize, out.as_slice()).unwrap() == 65usize);
+    for i in 0usize..65usize {
+        assert(out[i].* == LONG.byte(i.as(u64)).unwrap());
+    }
+    assert(view.extract(60usize, 64usize, out.as_slice()).unwrap() == 4usize);
+    assert(view.count(out.as_slice().slice(0usize, 4usize).unwrap()) == 16usize);
+}

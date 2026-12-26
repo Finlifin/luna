@@ -1,0 +1,12 @@
+use gc_alg_graph_flow.{Basis, CostArc}
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let b: Array<i64, 2> = [1, -1];
+    let e: Array<CostArc, 1> = [CostArc { tail: 0usize, head: 1usize, capacity: 1u64, cost: 3i32 }];
+    let first = Basis.start(b.as_slice(), e.as_slice()).unwrap();
+    let pivot = first.begin<first.ref>();
+    let other = Basis.start(b.as_slice(), e.as_slice()).unwrap();
+    let _ = other.commit(pivot);
+    0i32
+}

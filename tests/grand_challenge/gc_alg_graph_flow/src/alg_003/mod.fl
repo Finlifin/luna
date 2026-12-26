@@ -1,0 +1,387 @@
+use alg_002.CostArc;
+use soa_kit.{SoaRecord, SoaVec}
+use std.mem.{Id, deliver_domain_alloc}
+use std.prelude.*;
+pub use suite.{EXPECTED, run}
+
+pub enum SimplexFlowErr {
+    BadEndpoint,
+    Imbalanced,
+    Infeasible,
+    IndexSpace,
+}
+
+derive Clone, Copy, Eq, Debug for SimplexFlowErr;
+
+struct Column {
+    u: usize,
+    v: usize,
+    cap: i128,
+    cost: i128,
+    sent: i128,
+    basic: bool,
+}
+
+derive Clone, Copy, SoaRecord for Column;
+
+enum Status {
+    fixed,
+    lower,
+    upper,
+    tree,
+}
+
+derive Clone, Copy, Eq for Status;
+
+pure comptime fn Payload(tag: Symbol) -> Type = void;
+
+impl VariantPatternView for Column {
+    assoc Tag: Type = Status;
+    assoc View: pure comptime fn(Symbol) -> Type = Payload;
+
+    fn variant_pattern_view_tag(*self) -> Status {
+        when {
+            self.basic.* => .tree,
+            self.cap.* == 0i128 => .fixed,
+            self.sent.* == 0i128 => .lower,
+            else => .upper,
+        }
+    }
+
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) = ();
+}
+
+-- SAFETY: the tag depends only on the immutable column snapshot.
+unsafe impl StableVariantPatternView for Column {}
+
+struct Vertex {
+    parent: usize,
+    edge: ?usize,
+    first: ?usize,
+    sibling: ?usize,
+    next: ?usize,
+    depth: usize,
+    price: i128,
+    balance: i128,
+    residual: i128,
+}
+
+derive Clone, Copy for Vertex;
+
+pub struct Pivot where T, quote owner: *T {
+    private entering: ?usize,
+}
+
+impl Linear for Pivot<T, owner> where T, quote owner: *T {}
+
+impl Pivot<T, owner> where T, quote owner: *T {
+    fn consume(self) -> ?usize {
+        let Pivot { entering } = self;
+        entering
+    }
+}
+
+pub struct Basis
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private columns: SoaVec<Column, .A = A, .allocator = allocator>,
+    private nodes: Vec<Vertex, .A = A, .allocator = allocator>,
+    private m: usize,
+    private cursor: usize,
+    private busy: bool,
+    private optimal: bool,
+    private steps: usize,
+}
+
+impl Basis<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
+    pub fn start(supply: Slice<i64>, edges: Slice<CostArc>) -> !DecideAllocErr(a) !SimplexFlowErr Self {
+        deliver_domain_alloc<a>(SimplexFlowErr, Self.try_start(supply, edges))
+    }
+
+    pub fn try_start(supply: Slice<i64>, edges: Slice<CostArc>) -> ![AllocErr, SimplexFlowErr] Self {
+        let n = supply.len();
+        let m = edges.len();
+        return error SimplexFlowErr.IndexSpace while n > 0x7FFFFFFFusize or m > 0x7FFFFFFFusize;
+        let cols = SoaVec<Column, .A = A, .allocator = a>.try_with_capacity(m + n)!;
+        let nodes = Vec<Vertex, .A = A, .allocator = a>.try_with_capacity(n + 1usize)!;
+        var maximum = 0i128;
+        for i in 0usize..m {
+            let e = edges[i].*;
+            return error SimplexFlowErr.BadEndpoint while e.tail >= n or e.head >= n;
+            let c = e.cost.as(i128);
+            maximum = maximum.max(c).max(-c);
+            cols.try_push(Column { u: e.tail, v: e.head, cap: e.capacity.as(i128), cost: c, sent: 0i128, basic: false })!;
+        }
+        let penalty = (n.as(i128) + 1i128) * (maximum + 1i128);
+        var sum = 0i128;
+        for i in 0usize..=n {
+            let b = if i == n { 0i128 } else { supply[i].*.as(i128) }
+            sum += b;
+            nodes
+                .try_push(
+                    Vertex {
+                        parent: n,
+                        edge: if i == n { null } else { m + i },
+                        first: null,
+                        sibling: null,
+                        next: null,
+                        depth: 0usize,
+                        price: 0i128,
+                        balance: b,
+                        residual: 0i128,
+                    },
+                )!;
+            if i < n {
+                let u = if b >= 0i128 { i } else { n }
+                let v = if b >= 0i128 { n } else { i }
+                cols.try_push(Column { u: u, v: v, cap: 1i128.wrapping_shl(100u32), cost: penalty, sent: b.max(-b), basic: true })!;
+            }
+        }
+        return error SimplexFlowErr.Imbalanced while sum != 0i128;
+        let basis = Self { columns: cols, nodes: nodes, m: m, cursor: 0usize, busy: false, optimal: false, steps: 0usize }
+        basis.thread();
+        basis
+    }
+
+    -- Reconstruct a DFS thread after the affected path has been reversed.
+    fn thread(*self) {
+        let root = self.nodes.len() - 1usize;
+        for i in 0usize..=root {
+            self.nodes[i].first.* = null;
+        }
+        for i in 0usize..root {
+            let p = self.nodes[i].parent.*;
+            self.nodes[i].sibling.* = self.nodes[p].first.*;
+            self.nodes[p].first.* = i;
+        }
+        var current: ?usize = root;
+        for step in 0usize..=root {
+            let v = current.unwrap();
+            if v != root {
+                let p = self.nodes[v].parent.*;
+                let e = self.columns.get(self.nodes[v].edge.*.unwrap()).unwrap();
+                self.nodes[v].depth.* = self.nodes[p].depth.* + 1usize;
+                self.nodes[v].price.* = self.nodes[p].price.* + if e.v == v { e.cost } else { -e.cost }
+            }
+            var next = self.nodes[v].first.*;
+            var up = v;
+            while next == null and up != root {
+                next = self.nodes[up].sibling.*;
+                up = self.nodes[up].parent.*;
+            }
+            self.nodes[v].next.* = next;
+            current = next;
+        }
+        assert(current == null);
+    }
+
+    fn reduced(*self, e: Column) -> i128 = e.cost + self.nodes[e.u].price.* - self.nodes[e.v].price.*;
+
+    fn price(*self) -> ?usize {
+        let size = self.columns.len();
+        var at: ?usize = null;
+        var best = 0i128;
+        for offset in 0usize..size {
+            let i = self.cursor.*;
+            self.cursor.* = (i + 1usize) % size;
+            let e = self.columns.get(i).unwrap();
+            let r = e match {
+                .tree or .fixed => 0i128,
+                .lower => self.reduced(e),
+                .upper => -self.reduced(e),
+            }
+            if r < best {
+                best = r;
+                at = i;
+            }
+            break while offset % 32usize == 31usize and at != null;
+        }
+        at
+    }
+
+    fn lca(*self, x: usize, y: usize) -> usize {
+        var u = x;
+        var v = y;
+        while u != v {
+            if self.nodes[u].depth.* >= self.nodes[v].depth.* {
+                u = self.nodes[u].parent.*;
+            } else {
+                v = self.nodes[v].parent.*;
+            }
+        }
+        u
+    }
+
+    fn update(*self, x: usize, top: usize, up: bool, amount: i128) {
+        var u = x;
+        while u != top {
+            let index = self.nodes[u].edge.*.unwrap();
+            let e = self.columns.get(index).unwrap();
+            self.columns.col_ptr(.sent, index).unwrap().* += if e.u == u == up { amount } else { -amount }
+            u = self.nodes[u].parent.*;
+        }
+    }
+
+    fn rotate(*self, index: usize) {
+        let e = self.columns.get(index).unwrap();
+        let start = if e.sent == 0i128 { e.u } else { e.v }
+        let end = if e.sent == 0i128 { e.v } else { e.u }
+        let top = self.lca(start, end);
+        var amount = e.cap;
+        var leaving: ?usize = null;
+        var right = false;
+
+        -- Last blocking arc on the cycle starting at its apex.
+        -- Scan the descending part backwards, then the ascending part.
+        var v = start;
+        while v != top {
+            let f = self.columns.get(self.nodes[v].edge.*.unwrap()).unwrap();
+            let room = if f.v == v { f.cap - f.sent } else { f.sent }
+            if room < amount {
+                amount = room;
+                leaving = v;
+            }
+            v = self.nodes[v].parent.*;
+        }
+        v = end;
+        while v != top {
+            let f = self.columns.get(self.nodes[v].edge.*.unwrap()).unwrap();
+            let room = if f.u == v { f.cap - f.sent } else { f.sent }
+            if room <= amount {
+                amount = room;
+                leaving = v;
+                right = true;
+            }
+            v = self.nodes[v].parent.*;
+        }
+        self.update(start, top, false, amount);
+        self.update(end, top, true, amount);
+        self.columns.col_ptr(.sent, index).unwrap().* += if e.sent == 0i128 { amount } else { -amount }
+        let outgoing? = leaving else { return; }
+        self.columns.col_ptr(.basic, self.nodes[outgoing].edge.*.unwrap()).unwrap().* = false;
+        self.columns.col_ptr(.basic, index).unwrap().* = true;
+        var parent = if right { start } else { end }
+        var child = if right { end } else { start }
+        var edge = index;
+        while true {
+            let old = self.nodes[child].*;
+            self.nodes[child].parent.* = parent;
+            self.nodes[child].edge.* = edge;
+            break while child == outgoing;
+            parent = child;
+            child = old.parent;
+            edge = old.edge.unwrap();
+        }
+        self.thread();
+    }
+
+    pub fn begin(*self) -> Pivot<Self, owner>
+    where
+        quote owner: *Basis<.A = A, .allocator = a>,
+        requires Id<owner> == Id<self>,
+    {
+        assert(not self.busy.*);
+        self.busy.* = true;
+        Pivot<Self, owner> { entering: self.price() }
+    }
+
+    pub fn commit(*self, pending: Pivot<Self, owner>) -> bool
+    where
+        quote owner: *Basis<.A = A, .allocator = a>,
+        requires Id<owner> == Id<self>,
+    {
+        assert(self.busy.*);
+        let i = pending.consume();
+        self.busy.* = false;
+        self.optimal.* = i == null;
+        if i != null {
+            self.rotate(i);
+            self.steps.* += 1usize;
+        }
+        assert(self.verify_invariants());
+        i != null
+    }
+
+    pub fn solve(*self) -> !SimplexFlowErr i128
+    where
+        quote owner: *Basis<.A = A, .allocator = a>,
+        requires Id<owner> == Id<self>,
+    {
+        while not self.optimal.* {
+            let pivot = self.begin<owner>();
+            let _ = self.commit<owner>(pivot);
+        }
+        for i in self.m.*..self.columns.len() {
+            return error SimplexFlowErr.Infeasible while self.columns.col_get(.sent, i).unwrap() != 0i128;
+        }
+        var value = 0i128;
+        for i in 0usize..self.m.* {
+            let e = self.columns.get(i).unwrap();
+            value += e.sent * e.cost;
+        }
+        value
+    }
+
+    pub fn flow(*self, i: usize) -> ?u64 {
+        return null while i >= self.m.*;
+        self.columns.col_get(.sent, i).unwrap().as(u64)
+    }
+
+    -- Capture the current original-arc flows independently of later pivots.
+    pub fn snapshot(*self) -> !DecideAllocErr(a) Vec<u64, .A = A, .allocator = a> {
+        let values = deliver_alloc<a>(Vec<u64, .A = A, .allocator = a>.try_with_capacity(self.m.*))!;
+        for i in 0usize..self.m.* {
+            values.push(self.flow(i).unwrap())!;
+        }
+        values
+    }
+
+    pub fn pivots(*self) -> usize = self.steps.*;
+
+    pub fn verify_invariants(*self) -> bool {
+        let n = self.nodes.len() - 1usize;
+        var current: ?usize = n;
+        for j in 0usize..=n {
+            let v? = current else { return false; }
+            return false while v > n;
+            let node = self.nodes[v].*;
+            self.nodes[v].residual.* = node.balance;
+            if v != n {
+                let edge? = node.edge else { return false; }
+                let e? = self.columns.get(edge) else { return false; }
+                return false while not e.basic or self.reduced(e) != 0i128;
+                return false while node.depth != self.nodes[node.parent].depth.* + 1usize;
+                if e.u == v {
+                    return false while e.v != node.parent or e.sent >= e.cap;
+                } else {
+                    return false while e.v != v or e.u != node.parent or e.sent <= 0i128;
+                }
+            }
+            current = node.next;
+        }
+        return false while current != null;
+        var count = 0usize;
+        for j in 0usize..self.columns.len() {
+            let e = self.columns.get(j).unwrap();
+            return false while e.sent < 0i128 or e.sent > e.cap;
+            self.nodes[e.u].residual.* -= e.sent;
+            self.nodes[e.v].residual.* += e.sent;
+            if e.basic {
+                count += 1usize;
+            } else {
+                return false while e.sent != 0i128 and e.sent != e.cap;
+                if self.optimal.* {
+                    let r = self.reduced(e);
+                    return false while (e.sent < e.cap and r < 0i128) or (e.sent > 0i128 and r > 0i128);
+                }
+            }
+        }
+        for i in 0usize..=n {
+            return false while self.nodes[i].residual.* != 0i128;
+        }
+        count == n
+    }
+}

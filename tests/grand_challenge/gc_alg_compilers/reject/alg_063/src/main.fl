@@ -1,0 +1,10 @@
+use gc_alg_compilers.{Andersen, Inclusion}
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let first = Andersen.solve(1usize, 1usize, Slice<Inclusion>.empty());
+    let second = Andersen.solve(1usize, 1usize, Slice<Inclusion>.empty());
+    let foreign = first.pointer<first.ref>(0usize).unwrap();
+    let _ = second.points_to(foreign, 0usize);
+    0i32
+}

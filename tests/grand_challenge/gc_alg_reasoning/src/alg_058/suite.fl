@@ -1,0 +1,408 @@
+use alg_058.{KnuthBendix, Term, UnificationErr, UnorientableEquationErr}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use meta;
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+test variable {
+    let pool = KnuthBendix.new();
+    let x = pool.try_variable<pool.ref>(0u32).unwrap();
+    let c = pool.try_constant<pool.ref>(0u32).unwrap();
+    let fx = pool.try_unary(1u32, x).unwrap();
+    let token = pool.unify(x, c)! {
+        _ => abort(),
+    }
+    assert(pool.equivalent(x, c));
+    pool.rollback(token);
+    assert(not pool.equivalent(x, c) and pool.dominates(fx, x));
+}
+
+test nested {
+    let p = KnuthBendix.new();
+    let x = p.try_variable<p.ref>(0u32).unwrap();
+    let c = p.try_constant<p.ref>(0u32).unwrap();
+    let fx = p.try_unary(2u32, x).unwrap();
+    let ffx = p.try_unary(2u32, fx).unwrap();
+    let fc = p.try_unary(2u32, c).unwrap();
+    let gfc = p.try_unary(3u32, fc).unwrap();
+    let gfx = p.try_unary(3u32, fx).unwrap();
+    p.try_equation(ffx, x).unwrap();
+    p.try_equation(gfx, x).unwrap();
+    assert(p.complete(10usize).unwrap() == 2usize);
+    assert(p.verify_invariants());
+    assert(p.critical_pairs() == 1usize);
+    assert(p.equal(p.try_normal_form(gfc).unwrap().unwrap(), c));
+}
+
+pure comptime fn reference() -> u64 {
+    -- Three reduced rules. One non-joinable peak and one collapse.
+    -- The action of f and g on each atom is addition by 1 modulo 3.
+    let words: meta.List<u64> = [3, 1, 1, 0, 1, 2, 0, 1, 2, 0, 1, 2, 0, 1];
+    var result = 0u64;
+    for x in words {
+        result = result *% 257u64 +% x;
+    }
+    result
+}
+
+pub const EXPECTED: u64 = reference();
+
+struct Fixture {}
+
+impl Fixture {
+    fn attempt() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+        let p = KnuthBendix<.A = A, .allocator = alloc>.new();
+        let x = p.try_variable<p.ref>(0u32)!;
+        let a = p.try_constant<p.ref>(0u32)!;
+        let fx = p.try_unary<p.ref>(2u32, x)!;
+        let ffx = p.try_unary<p.ref>(2u32, fx)!;
+        let fffx = p.try_unary<p.ref>(2u32, ffx)!;
+        let gffx = p.try_unary<p.ref>(3u32, ffx)!;
+        let bxx = p.try_binary<p.ref>(4u32, x, x)!;
+        assert(Type.size_of(Term<KnuthBendix<.A = A, .allocator = alloc>, p.ref>) == 4usize);
+        p.try_equation<p.ref>(x, fffx)!;
+        p.try_equation<p.ref>(gffx, x)!;
+        p.try_equation<p.ref>(bxx, x)!;
+        let saved = p.terms();
+        let result = p.try_complete(16usize);
+        assert(p.verify_invariants());
+        if p.critical_pairs() == 0usize {
+            assert(p.terms() == saved and p.collapses() == 0usize);
+        }
+        let count =
+            result! {
+                UnorientableEquationErr.Pending => abort(),
+                UnorientableEquationErr.Incomparable => abort(),
+                UnorientableEquationErr.Limit => abort(),
+            }!;
+        var trace = count.as(u64) *% 257u64 +% p.critical_pairs().as(u64);
+        trace = trace *% 257u64 +% p.collapses().as(u64);
+        let fa = p.try_unary<p.ref>(2u32, a)!;
+        let ffa = p.try_unary<p.ref>(2u32, fa)!;
+        let ga = p.try_unary<p.ref>(3u32, a)!;
+        var word = a;
+        for i in 0usize..10usize {
+            let nf = p.try_normal_form<p.ref>(word)!.unwrap();
+            let code = when {
+                p.equal<p.ref>(nf, a) => 0u64,
+                p.equal<p.ref>(nf, fa) => 1u64,
+                p.equal<p.ref>(nf, ffa) => 2u64,
+                else => abort(),
+            }
+            trace = trace *% 257u64 +% code;
+            let op = if i % 2usize == 0usize { 3u32 } else { 2u32 }
+            word = p.try_unary<p.ref>(op, word)!;
+        }
+        let pair = p.try_binary<p.ref>(4u32, ga, fa)!;
+        let nf = p.try_normal_form<p.ref>(pair)!.unwrap();
+        assert(p.equal<p.ref>(nf, fa) and p.verify_invariants());
+        trace *% 257u64 +% 1u64
+    }
+}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(Fixture.attempt<A, allocator>())
+    }
+}
+
+pub fn run() -> u64 {
+    let scratch = scratch_bytes(65536usize);
+    assert(check_allocators(Fixture, scratch.as_slice()).unwrap() > 0usize);
+    let failure = check_oracle(Subject, Direct, Input, Reply, .label = "ALG-058", .seed = 58u64).unwrap();
+    assert(failure matches null);
+    let trace: u64 = Fixture.run();
+    assert(trace == EXPECTED);
+    trace
+}
+
+test completion {
+    assert(run() == EXPECTED);
+}
+
+struct Input {
+    m: usize,
+    n: usize,
+    k: usize,
+    word: u64,
+    slots: Array<usize, 4>,
+}
+
+impl Draw for Input {
+    fn draw() -> #Random !TestErr Self {
+        let slots = Array<usize, 4>.from_repeat(0usize);
+        for i in 0usize..4usize {
+            slots[i].* = (Random()# % 8u64).as(usize);
+        }
+        let m = (Random()# % 5u64).as(usize) + 1usize;
+        let n = (Random()# % 5u64).as(usize) + 1usize;
+        let k = (Random()# % 6u64).as(usize);
+        Self { m: m, n: n, k: k, word: Random()#, slots: slots }
+    }
+}
+
+struct Reply {
+    unifiable: bool,
+    exponent: usize,
+    rules: usize,
+}
+
+derive Clone, Copy, Eq for Reply;
+
+fn unifiable(a: Term<KnuthBendix, p>, b: Term<KnuthBendix, p>) -> bool where quote p: *KnuthBendix {
+    let token = p.unify<p>(a, b)! {
+        UnificationErr.Occurs => {
+            return false;
+        },
+        UnificationErr.Mismatch => {
+            return false;
+        },
+        UnificationErr.Pending => abort(),
+    }
+    assert(p.equivalent<p>(a, b) and p.verify_invariants());
+    p.rollback<p>(token);
+    true
+}
+
+struct Subject {
+    valid: bool,
+}
+
+impl NaiveOracle<Input, Reply> for Subject {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, step: *Input) -> Reply {
+        let p = KnuthBendix.new();
+        let x = p.try_variable<p.ref>(7u32).unwrap();
+        let y = p.try_variable<p.ref>(8u32).unwrap();
+        let a = p.try_constant<p.ref>(0u32).unwrap();
+        let b = p.try_constant<p.ref>(1u32).unwrap();
+        let columns = Array<Term<KnuthBendix, p.ref>, 8>.from_repeat(x);
+        columns[1usize].* = y;
+        columns[2usize].* = a;
+        columns[3usize].* = b;
+        for i in 0usize..4usize {
+            columns[4usize + i].* = p.try_unary(2u32, columns[i].*).unwrap();
+        }
+        let left = p.try_binary(4u32, columns[step.slots[0usize].*].*, columns[step.slots[1usize].*].*).unwrap();
+        let right = p.try_binary(4u32, columns[step.slots[2usize].*].*, columns[step.slots[3usize].*].*).unwrap();
+        let ok = unifiable<p.ref>(left, right);
+        self.valid.* = p.verify_invariants() and p.equivalent(left, right) == p.equal(left, right);
+
+        let powers = Array<Term<KnuthBendix, p.ref>, 6>.from_repeat(x);
+        for i in 1usize..6usize {
+            powers[i].* = p.try_unary(2u32, powers[i - 1usize].*).unwrap();
+        }
+        p.try_equation(powers[step.m.*].*, x).unwrap();
+        p.try_equation(x, powers[step.n.*].*).unwrap();
+        let inverse = p.try_unary(3u32, powers[step.k.*].*).unwrap();
+        p.try_equation(inverse, x).unwrap();
+        let size = p.complete(32usize).unwrap();
+        var word = a;
+        var bits = step.word.*;
+        for i in 0usize..8usize {
+            word = p.try_unary(if bits % 2u64 == 0u64 { 2u32 } else { 3u32 }, word).unwrap();
+            bits /= 2u64;
+        }
+        let nf = p.try_normal_form(word).unwrap().unwrap();
+        var expected = a;
+        var power = 0usize;
+        while power < 5usize and not p.equal(expected, nf) {
+            expected = p.try_unary(2u32, expected).unwrap();
+            power += 1usize;
+        }
+        self.valid.* = self.valid.* and power < 5usize and p.verify_invariants();
+        Reply { unifiable: ok, exponent: power, rules: size }
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct Direct {
+    valid: bool,
+}
+
+-- Each equation has at most one f on each side. Two such equations
+-- impose at most two successive depth increments. A free component
+-- can choose either constant at its lowest level.
+fn possible(step: *Input) -> bool {
+    for x in 0usize..6usize {
+        for y in 0usize..6usize {
+            let values: Array<usize, 8> = [x, y, 0usize, 1usize, x + 2usize, y + 2usize, 2usize, 3usize];
+            if values[step.slots[0usize].*].* == values[step.slots[2usize].*].* and values[step.slots[1usize].*].* == values[step.slots[3usize].*].* {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+impl NaiveOracle<Input, Reply> for Direct {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, step: *Input) -> Reply {
+        -- f^m = f^n = 1 and g f^k = 1 generate the cyclic group
+        -- of order gcd(m,n). Evaluate the word in that group.
+        var period = step.m.*;
+        var n = step.n.*;
+        while n > 0usize {
+            let next = period % n;
+            period = n;
+            n = next;
+        }
+        var value = 0usize;
+        var bits = step.word.*;
+        for i in 0usize..8usize {
+            if bits % 2u64 == 0u64 {
+                value += 1usize;
+            } else {
+                value += period - step.k.* % period;
+            }
+            bits /= 2u64;
+        }
+        self.valid.* = period > 0usize and step.m.* % period == 0usize and step.n.* % period == 0usize;
+        Reply { unifiable: possible(step), exponent: value % period, rules: 2usize }
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct Observe {}
+
+impl HandleError<UnorientableEquationErr, usize> for Observe {
+    fn handle_error(*self, err: UnorientableEquationErr) -> usize {
+        err match {
+            .Incomparable => 0usize,
+            .Pending => abort(),
+            .Limit => abort(),
+        }
+    }
+}
+
+const OBSERVE: Observe = Observe {}
+
+test unorientable {
+    let p = KnuthBendix.new();
+    let x = p.variable<p.ref>(0u32);
+    let y = p.variable<p.ref>(1u32);
+    let xy = p.binary(2u32, x, y);
+    let yx = p.binary(2u32, y, x);
+    assert(not p.dominates(xy, yx) and not p.dominates(yx, xy));
+    assert(not p.dominates(p.unary(8u32, x), p.unary(1u32, y)));
+    p.equation(xy, yx);
+    assert(Type.size_of(Observe) == 0usize);
+    let count = p.complete(32usize).use(OBSERVE)!;
+    assert(count == 0usize and p.verify_invariants() and p.normal_form(xy) matches null);
+}
+
+fn failure(a: Term<KnuthBendix, p>, b: Term<KnuthBendix, p>) -> ?UnificationErr where quote p: *KnuthBendix {
+    let token = p.unify<p>(a, b)! {
+        reason => {
+            return reason;
+        },
+    }
+    p.rollback<p>(token);
+    null
+}
+
+test occurs_and_trail {
+    let p = KnuthBendix.new();
+    let x = p.variable<p.ref>(0u32);
+    let y = p.variable<p.ref>(1u32);
+    let a = p.constant<p.ref>(0u32);
+    let b = p.constant<p.ref>(1u32);
+    let fx = p.unary(2u32, x);
+    let pair = p.binary(4u32, x, y);
+    let repeated = p.binary(4u32, x, x);
+    assert(failure<p.ref>(x, fx).contains(UnificationErr.Occurs));
+    assert(failure<p.ref>(pair, p.binary(4u32, y, fx)).contains(UnificationErr.Occurs));
+    assert(failure<p.ref>(repeated, p.binary(4u32, a, b)).contains(UnificationErr.Mismatch));
+    assert(p.verify_invariants() and not p.equivalent(x, y) and not p.equivalent(x, a));
+    let other = p.binary(4u32, y, a);
+    let token = p.unify(pair, other)! {
+        _ => abort(),
+    }
+    assert(p.equivalent(x, a) and p.equivalent(pair, other));
+    assert(failure<p.ref>(x, y).contains(UnificationErr.Pending));
+    assert(p.complete(1usize) matches error UnorientableEquationErr.Pending);
+    p.rollback(token);
+    assert(p.verify_invariants() and not p.equivalent(x, a) and not p.equivalent(y, a));
+}
+
+test retry_after_limit {
+    let p = KnuthBendix.new();
+    let x = p.variable<p.ref>(7u32);
+    let fx = p.unary(2u32, x);
+    let ffx = p.unary(2u32, fx);
+    let gfx = p.unary(3u32, fx);
+    p.equation(ffx, x);
+    p.equation(gfx, x);
+    let mark = p.terms();
+    assert(p.complete(2usize) matches error UnorientableEquationErr.Limit);
+    assert(p.terms() == mark and p.verify_invariants());
+    assert((p.normal_form(gfx) matches null) and p.critical_pairs() == 0usize);
+    assert(p.complete(3usize).unwrap() == 2usize);
+    assert(p.equal(p.normal_form(gfx).unwrap(), x));
+    assert(p.complete(0usize).unwrap() == 2usize);
+}
+
+test shared_subterm_positions {
+    -- h(f(x), f(x)) = b overlaps f(a) = a at two distinct positions.
+    -- Both branches imply h(a,a) = b without collapsing h(f(x),f(x)).
+    let p = KnuthBendix.new();
+    let x = p.variable<p.ref>(5u32);
+    let a = p.constant<p.ref>(0u32);
+    let b = p.constant<p.ref>(1u32);
+    let fx = p.unary(2u32, x);
+    let fa = p.unary(2u32, a);
+    let repeated = p.binary(4u32, fx, fx);
+    p.equation(repeated, b);
+    p.equation(fa, a);
+    assert(p.complete(8usize).unwrap() == 3usize and p.critical_pairs() == 1usize);
+    let aa = p.binary(4u32, a, a);
+    assert(p.equal(p.normal_form(aa).unwrap(), b));
+    let asymmetric = p.binary(4u32, fx, a);
+    assert(p.equal(p.normal_form(asymmetric).unwrap(), asymmetric));
+    assert(p.verify_invariants());
+}
+
+test incomparable_root_overlap {
+    -- Both inputs are subterm reductions. At B(f(x), g(y))
+    -- the two results are distinct variables and cannot be oriented.
+    let p = KnuthBendix.new();
+    let x = p.variable<p.ref>(0u32);
+    let y = p.variable<p.ref>(1u32);
+    let fx = p.unary(2u32, x);
+    let gy = p.unary(3u32, y);
+    let a = p.binary(4u32, fx, y);
+    let b = p.binary(4u32, x, gy);
+    p.equation(a, x);
+    p.equation(b, y);
+    let old = p.terms();
+    assert(p.complete(8usize) matches error UnorientableEquationErr.Incomparable);
+    assert(p.terms() == old and p.verify_invariants());
+    assert(p.rule_side<p.ref>(0usize, false) matches null);
+}
+
+test right_composition {
+    let p = KnuthBendix.new();
+    let x = p.variable<p.ref>(1u32);
+    let hx = p.unary(5u32, x);
+    let fx = p.unary(2u32, x);
+    let ffx = p.unary(2u32, fx);
+    p.equation(hx, ffx);
+    assert(p.complete(1usize).unwrap() == 1usize);
+    assert(p.equal(p.rule_side<p.ref>(0usize, true).unwrap(), ffx));
+    p.equation(fx, x);
+    assert(p.rule_side<p.ref>(0usize, true) matches null);
+    assert(p.complete(2usize).unwrap() == 2usize);
+    assert(p.equal(p.rule_side<p.ref>(0usize, true).unwrap(), x));
+    assert(p.equal(p.rule_side<p.ref>(0usize, false).unwrap(), hx));
+    assert(p.verify_invariants());
+}

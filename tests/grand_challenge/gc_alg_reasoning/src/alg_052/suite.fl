@@ -1,0 +1,174 @@
+use alg_052.{Equality, Ground, Theory, TheoryErr}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+fn terms() -> Array<Ground, 4> {
+    [Ground.constant(0u32), Ground.constant(1u32), Ground.app(2u32, 0usize, 0usize), Ground.app(2u32, 1usize, 1usize)]
+}
+
+fn pairs() -> Array<Equality, 6> {
+    [
+        Equality { lhs: 0usize, rhs: 1usize },
+        Equality { lhs: 2usize, rhs: 3usize },
+        Equality { lhs: 0usize, rhs: 2usize },
+        Equality { lhs: 1usize, rhs: 3usize },
+        Equality { lhs: 0usize, rhs: 3usize },
+        Equality { lhs: 1usize, rhs: 2usize },
+    ]
+}
+
+pure comptime fn reference() -> u64 {
+    var result = 0u64;
+    for i in 0u64..4u64 {
+        let ab = i % 2u64 == 1u64;
+        let images = i >= 2u64;
+        if not ab or images {
+            result += 1u64;
+        }
+    }
+    result
+}
+
+pub const EXPECTED: u64 = reference();
+
+struct Fixture {}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        let t = terms();
+        let p = pairs();
+        let db =
+            Theory<.A = A, .allocator = allocator>.new(t.as_slice(), p.as_slice())! {
+                TheoryErr.InvalidAtom or TheoryErr.InvalidFormula or TheoryErr.InvalidTerm => unreachable(),
+            }!;
+        var count = 0u64;
+        for i in 0usize..4usize {
+            let x = if i % 2usize == 1usize { 1i32 } else { -1i32 }
+            let y = if i >= 2usize { 2i32 } else { -2i32 }
+            let input: Array<i32, 4> = [x, 0, y, 0];
+            let result =
+                db.check(input.as_slice())! {
+                    TheoryErr.InvalidAtom or TheoryErr.InvalidFormula or TheoryErr.InvalidTerm => unreachable(),
+                }!;
+            if result {
+                count += 1u64;
+            }
+            assert(db.verify_invariants() and not db.same(0usize, 1usize));
+        }
+        count
+    }
+}
+
+struct Query {
+    cnf: Array<i32, 12>,
+}
+
+impl Draw for Query {
+    fn draw() -> #Random !TestErr Self {
+        let data = Array<i32, 12>.from_repeat(0i32);
+        for i in 0usize..12usize {
+            continue while i % 3usize == 2usize;
+            let var_id = (Random()# % 6u64).as(i32) + 1i32;
+            data[i].* = if Random()# % 2u64 == 0u64 { var_id } else { -var_id }
+        }
+        Self { cnf: data }
+    }
+}
+
+struct Lazy {
+    db: Theory,
+}
+
+impl NaiveOracle<Query, bool> for Lazy {
+    fn initial() -> Self {
+        let t = terms();
+        let p = pairs();
+        Self { db: Theory.new(t.as_slice(), p.as_slice()).unwrap() }
+    }
+
+    fn apply(*self, q: *Query) -> bool = self.db.check(q.cnf.as_slice()).unwrap();
+
+    fn verify_invariants(*self) -> bool = self.db.verify_invariants() and not self.db.same(0usize, 1usize);
+}
+
+struct Partition {
+    examined: usize,
+}
+
+fn truth(lit: i32, p: Slice<Equality>, label: Slice<usize>) -> bool {
+    let e = p[lit.max(-lit).as(usize) - 1usize].*;
+    lit > 0i32 == (label[e.lhs].* == label[e.rhs].*)
+}
+
+impl NaiveOracle<Query, bool> for Partition {
+    fn initial() -> Self = Self { examined: 1usize }
+
+    fn apply(*self, q: *Query) -> bool {
+        let p = pairs();
+        self.examined.* = 0usize;
+        for mask in 0usize..64usize {
+            -- Rename the class of term zero to zero without loss.
+            let label: Array<usize, 4> = [0usize, mask % 4usize, mask / 4usize % 4usize, mask / 16usize];
+            continue while label[1usize].* == 0usize and label[2usize].* != label[3usize].*;
+            self.examined.* += 1usize;
+            var ok = true;
+            for j in 0usize..4usize {
+                if
+                    not truth(q.cnf[3usize * j].*, p.as_slice(), label.as_slice())
+                        and not truth(q.cnf[3usize * j + 1usize].*, p.as_slice(), label.as_slice())
+                {
+                    ok = false;
+                    break;
+                }
+            }
+            return true while ok;
+        }
+        false
+    }
+
+    fn verify_invariants(*self) -> bool = self.examined.* > 0usize and self.examined.* <= 52usize;
+}
+
+pub fn run() -> u64 {
+    let scratch = scratch_bytes(262144usize);
+    assert(check_allocators(Fixture, scratch.as_slice()).unwrap() > 0usize);
+    assert(check_oracle(Lazy, Partition, Query, bool, .seed = 52u64, .label = "ALG-052").unwrap() matches null);
+    let word = Fixture.run();
+    assert(word == EXPECTED);
+    word
+}
+
+test random_euf {
+    assert(run() == 3u64);
+}
+
+test nested {
+    let t = terms();
+    let p = pairs();
+    let d = Theory.new(t.as_slice(), p.as_slice()).unwrap();
+    let outer = d.begin<d.ref>();
+    d.assume(0usize);
+    let inner = d.begin<d.ref>();
+    d.assume(2usize);
+    assert(d.same(1usize, 3usize));
+    d.rollback<d.ref>(inner);
+    assert(d.same(2usize, 3usize) and not d.same(1usize, 3usize));
+    d.rollback<d.ref>(outer);
+    assert(not d.same(2usize, 3usize));
+    let bad: Array<i32, 2> = [7, 0];
+    assert(d.check(bad.as_slice()) matches error TheoryErr.InvalidFormula);
+}
+
+test invalid_application_is_never_a_constant {
+    let t = terms();
+    let p = pairs();
+    t[2usize].* = Ground.app(2u32, usize.MAX, usize.MAX);
+    assert(Theory.new(t.as_slice(), p.as_slice()) matches error TheoryErr.InvalidTerm);
+}

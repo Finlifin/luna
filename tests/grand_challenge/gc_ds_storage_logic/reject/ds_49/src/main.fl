@@ -1,0 +1,10 @@
+use gc_ds_storage_logic.Slotted;
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let a = Slotted.new();
+    let b = Slotted.new();
+    let term = a.parse<a.ref>("(lam x x)").unwrap();
+    let _ = b.equivalent(term, term);
+    0i32
+}

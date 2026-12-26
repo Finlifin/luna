@@ -1,0 +1,94 @@
+use ds_25.Id;
+use std.prelude.*;
+
+-- Temporary Patricia directory for boundary positions. Branching bits
+-- strictly decrease along a path. A lookup traverses at most 32 edges
+-- and each insertion adds one leaf and at most one internal vertex.
+enum Links {
+    leaf { id: Id },
+    pair { left: usize, right: usize },
+}
+
+derive Clone, Copy for Links;
+
+struct Vertex {
+    low: u32,
+    high: u32,
+    links: Links,
+}
+
+derive Clone, Copy for Vertex;
+
+struct Directory
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    nodes: Vec<Vertex, .A = A, .allocator = allocator>,
+}
+
+impl Directory<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn new() -> Self = Self { nodes: Vec<Vertex, .A = A, .allocator = alloc>.new() }
+
+    -- The two partitions both start at zero, so a floor always exists.
+    fn floor(*self, pos: u32) -> Id {
+        var at = 0usize;
+        while true {
+            let node = self.nodes[at].*;
+            node.links match {
+                .leaf { id } => return id,
+                .pair { left, right } => {
+                    at = if pos < self.nodes[right].low.* { left } else { right }
+                },
+            }
+        }
+        unreachable()
+    }
+
+    fn add(*self, key: u32, id: Id) -> !AllocErr void {
+        let fresh = Vertex { low: key, high: key, links: .leaf { id: id } }
+        return self.nodes.try_push(fresh) while self.nodes.len() == 0usize;
+        self.nodes.try_reserve(2usize)!;
+        var at = 0usize;
+        while true {
+            let node = self.nodes[at].*;
+            let depth = node.low'bitvec.xor(node.high'bitvec).leading_zeros();
+            let common = node.low'bitvec.xor(key'bitvec).leading_zeros();
+            let low = key.min(node.low);
+            let high = key.max(node.high);
+            if common < depth {
+                let last = self.nodes.len();
+                self.nodes.try_push(node)!;
+                self.nodes.try_push(fresh)!;
+                let left = if key < node.low { last + 1usize } else { last }
+                let right = if key < node.low { last } else { last + 1usize }
+                self.nodes[at].* = Vertex { low: low, high: high, links: .pair { left: left, right: right } }
+                return;
+            }
+            let .pair { left, right } = node.links else { unreachable() }
+            self.nodes[at].low.* = low;
+            self.nodes[at].high.* = high;
+            at = if key'bitvec[31u32 - depth] == 0 { left } else { right }
+        }
+    }
+}
+
+test interleaved_boundaries {
+    let directory = Directory.new();
+    let keys: Array<u32, 8> = [0, 6, 9, 0x80000000, 4, 8, 2, 0xFFFFFFFF];
+    for i in 0usize..8usize {
+        directory.add(keys[i].*, Id.at(i.as(u32))).unwrap();
+    }
+    for p in 0u32..20u32 {
+        var best = 0u32;
+        for i in 0usize..8usize {
+            let key = keys[i].*;
+            if key <= p and key > best {
+                best = key;
+            }
+        }
+        assert(keys[directory.floor(p).index()].* == best);
+    }
+    assert(directory.floor(0xFFFFFFFFu32).index() == 7usize);
+}

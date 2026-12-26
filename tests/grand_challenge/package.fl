@@ -1,0 +1,23 @@
+pub const UMBRELLA = {
+    name: "grand_challenge",
+    members: [
+        "gc_harness",
+        "gc_alg_graph_flow",
+        "gc_alg_strings",
+        "gc_alg_algebra",
+        "gc_alg_scientific",
+        "gc_alg_compilers",
+        "gc_alg_geometry",
+        "gc_alg_reasoning",
+        "gc_alg_crypto_coding",
+        "gc_alg_compression_ml",
+        "gc_alg_distributed_vm",
+        "gc_ds_succinct_text",
+        "gc_ds_storage_logic",
+        "gc_ds_graphs",
+        "gc_ds_heaps_tries",
+        "gc_ds_persistent",
+        "gc_ds_spatial",
+        "gc_ds_concurrent",
+    ],
+}

@@ -1,0 +1,371 @@
+pub use suite.{EXPECTED, run}
+use builtin.math.bit_xor;
+use kernel.{build_filter, build_split, edge, freeze_split, hash}
+use meta;
+use std.mem.deliver_domain_alloc;
+use std.prelude.*;
+
+pub enum Fingerprint {
+    binary_fuse8,
+    xor16,
+}
+
+derive Clone, Copy, Eq for Fingerprint;
+
+pub enum StaticErr {
+    TooMany,
+    Repeated,
+    NoSeed,
+}
+
+derive Clone, Copy, Debug, Eq for StaticErr;
+
+struct Bucket {
+    start: u32,
+    count: u32,
+    cursor: u32,
+}
+
+derive Clone, Copy for Bucket;
+
+impl Bucket {
+    fn empty() -> Self = Self { start: 0u32, count: 0u32, cursor: 0u32 }
+}
+
+-- The split shape is implicit in the key count. Only the trial counts
+-- are encoded. Rice parameters track the different success rates for
+-- leaf bijections, multiway splits, and high-level binary partitions.
+fn rice(n: usize) -> usize {
+    if n <= 8usize {
+        return n match {
+            0usize => 0usize,
+            1usize => 0usize,
+            2usize => 0usize,
+            3usize => 1usize,
+            4usize => 3usize,
+            5usize => 4usize,
+            6usize => 5usize,
+            7usize => 6usize,
+            _ => 8usize,
+        }
+    }
+    when {
+        n <= 16usize => 2usize,
+        n <= 24usize => 4usize,
+        n <= 32usize => 7usize,
+        n <= 128usize => 3usize,
+        else => 4usize,
+    }
+}
+
+fn width(m: usize) -> usize = if m <= 32usize { 8usize } else { (m + 31usize) / 64usize * 32usize }
+
+pub struct StaticIndex
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private n: usize,
+    private seed: u64,
+    private length: usize,
+    private segments: usize,
+    private kind: Fingerprint,
+    private bytes: Vec<u8, .A = A, .allocator = allocator>,
+    private buckets: Vec<Bucket, .A = A, .allocator = allocator>,
+    private partition: u64,
+    private words: Vec<BitVec<64>, .A = A, .allocator = allocator>,
+    private used: usize,
+}
+
+impl StaticIndex<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn new(keys: Slice<u64>, kind: Fingerprint) -> !DecideAllocErr(alloc) !StaticErr Self {
+        deliver_domain_alloc<alloc>(StaticErr, Self.try_new(keys, kind))
+    }
+
+    pub fn try_new(keys: Slice<u64>, kind: Fingerprint) -> ![AllocErr, StaticErr] Self {
+        let n = keys.len();
+        return error StaticErr.TooMany while n > 1048576usize;
+        let buckets = (n + 127usize) / 128usize;
+        var segments = 3usize;
+        var length = (n * 13usize + 29usize) / 30usize + 3usize;
+        if kind == .binary_fuse8 {
+            length = 4usize;
+            while length * length < 2usize * n {
+                length *= 2usize;
+            }
+            if n >= 65536usize {
+                length = 1024usize;
+                while length * 128usize < n {
+                    length *= 2usize;
+                }
+            }
+            let cells = when {
+                n < 128usize => n * 3usize / 2usize + 4usize,
+                n < 4096usize => n * 5usize / 4usize,
+                n < 65536usize => n * 6usize / 5usize,
+                n < 131072usize => n * 75usize / 64usize,
+                n < 1048576usize => n * 37usize / 32usize,
+                else => n * 9usize / 8usize,
+            }
+            segments = 3usize.max((cells + length - 1usize) / length);
+        }
+        let m = length * segments;
+        let capacity = if kind == .binary_fuse8 { m } else { 2usize * m }
+        var index = Self {
+            n: n,
+            seed: 0u64,
+            length: length,
+            segments: segments,
+            kind: kind,
+            bytes: Vec<u8, .A = A, .allocator = alloc>.try_with_capacity(capacity)!,
+            buckets: Vec<Bucket, .A = A, .allocator = alloc>.try_with_capacity(buckets)!,
+            partition: 0u64,
+            words: Vec<BitVec<64>, .A = A, .allocator = alloc>.try_with_capacity(n / 24usize + 1usize)!,
+            used: 0usize,
+        }
+        return index while n == 0usize;
+        let size = (8usize * n + 8usize).max(4usize * m + 2usize * n);
+        let work = Vec<u64, .A = A, .allocator = alloc>.try_with_capacity(size)!;
+        let ordered = Vec<u64, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        for i in 0usize..size {
+            work.try_push(0u64)!;
+        }
+        for i in 0usize..n {
+            ordered.try_push(0u64)!;
+            let key = keys[i].*;
+            let table_size = 3usize * n;
+            var slot = hash(key, 0u64).as(usize) % table_size;
+            while work[slot].* != 0u64 {
+                return error StaticErr.Repeated while keys[work[slot].*.as(usize) - 1usize].* == key;
+                slot = (slot + 1usize) % table_size;
+            }
+            work[slot].* = i.as(u64) + 1u64;
+        }
+        index.seed = build_filter(keys, length, segments, work.as_slice());
+        return error StaticErr.NoSeed while index.seed == 0u64;
+        let values = 3usize * m + 2usize * n;
+        for i in 0usize..m {
+            let tag = work[values + i].*;
+            index.bytes.try_push(tag'bitvec[0..8].as(u8))!;
+            if kind == .xor16 {
+                index.bytes.try_push(tag'bitvec[8..16].as(u8))!;
+            }
+        }
+        for i in 0usize..buckets {
+            index.buckets.try_push(Bucket.empty())!;
+        }
+        for trial in 1u64..65u64 {
+            for j in 0usize..buckets {
+                index.buckets[j].* = Bucket.empty();
+            }
+            var good = true;
+            for i in 0usize..n {
+                let j = hash(keys[i].*, trial).as(usize) % buckets;
+                index.buckets[j].count.* += 1u32;
+                if index.buckets[j].count.* > 256u32 {
+                    good = false;
+                    break;
+                }
+            }
+            if good {
+                index.partition = trial;
+                break;
+            }
+        }
+        return error StaticErr.NoSeed while index.partition == 0u64;
+        var base = 0u32;
+        for i in 0usize..buckets {
+            index.buckets[i].start.* = base;
+            base += index.buckets[i].count.*;
+        }
+        for i in 0usize..n {
+            let j = hash(keys[i].*, index.partition).as(usize) % buckets;
+            let b = index.buckets[j].*;
+            ordered[(b.start + b.cursor).as(usize)].* = keys[i].*;
+            index.buckets[j].cursor.* += 1u32;
+        }
+        for i in 0usize..buckets {
+            let b = index.buckets[i].*;
+            index.buckets[i].cursor.* = index.used.as(u32);
+            let start = b.start.as(usize);
+            let size = b.count.as(usize);
+            continue while size == 0usize;
+            let grouped = ordered.as_slice();
+            let part = grouped.slice(start, start + size).unwrap();
+            let records = build_split(part, work.as_slice());
+            return error StaticErr.NoSeed while records == 0usize;
+            for j in 0usize..records {
+                let value = work[2usize * size + j].*;
+                let len = work[4usize * size + j].*.as(usize);
+                if len > 1usize {
+                    index.encode(value - 1u64, rice(len))!;
+                }
+            }
+        }
+        index
+    }
+
+    fn append(*self, b: BitVec<1>) -> !AllocErr void {
+        let i = self.used.*;
+        if i % 64usize == 0usize {
+            self.words.try_push(BitVec<64>.zero())!;
+        }
+        var w = self.words[i / 64usize].*;
+        w[i % 64usize] = b;
+        self.words[i / 64usize].* = w;
+        self.used.* += 1usize;
+    }
+
+    fn encode(*self, v: u64, k: usize) -> !AllocErr void {
+        let scale = BitVec<64>.from_bit(k).as(u64);
+        for i in 0u64..(v / scale) {
+            self.append(BitVec<1>.zero())!;
+        }
+        self.append(BitVec<1>.from_bool(true))!;
+        for i in 0usize..k {
+            self.append(v'bitvec[i])!;
+        }
+    }
+
+    fn bit(*self, at: usize) -> BitVec<1> {
+        let w = self.words[at / 64usize].*;
+        w[at % 64usize]
+    }
+
+    fn decode(*self, at: usize, n: usize) -> Tuple<u64, usize> {
+        return (1u64, at) while n == 1usize;
+        let k = rice(n);
+        var p = at;
+        while self.bit(p) == 0 {
+            p += 1usize;
+        }
+        let q = (p - at).as(u64);
+        p += 1usize;
+        var low = BitVec<64>.zero();
+        for i in 0usize..k {
+            low[i] = self.bit(p + i);
+        }
+        (1u64 + q * BitVec<64>.from_bit(k).as(u64) + low.as(u64), p + k)
+    }
+
+    fn skip(*self, at: usize, n: usize) -> usize {
+        let (_, end) = self.decode(at, n);
+        return end while n <= 8usize;
+        var p = end;
+        let w = width(n);
+        let groups = if n > 32usize { 2usize } else { (n + 7usize) / 8usize }
+        for j in 0usize..groups {
+            let len = if j + 1usize == groups { n - j * w } else { w }
+            p = self.skip(p, len);
+        }
+        p
+    }
+
+    -- Outside the construction set a perfect hash is only a candidate.
+    pub fn slot(*self, key: u64) -> ?usize {
+        return null while self.n.* == 0usize;
+        let b = self.buckets[hash(key, self.partition.*).as(usize) % self.buckets.len()].*;
+        var n = b.count.as(usize);
+        return null while n == 0usize;
+        var start = b.start.as(usize);
+        var cursor = b.cursor.as(usize);
+        while true {
+            let (seed, next) = self.decode(cursor, n);
+            let x = (hash(key, seed) % n.as(u64)).as(usize);
+            return start + x while n <= 8usize;
+            let w = width(n);
+            let group = if n > 32usize and x >= w { 1usize } else { x / w }
+            cursor = next;
+            for j in 0usize..group {
+                cursor = self.skip(cursor, w);
+            }
+            start += group * w;
+            n = if n > 32usize and group == 1usize { n - w } else { w.min(n - group * w) }
+        }
+        unreachable()
+    }
+
+    fn get(*self, i: usize) -> u16 {
+        if self.kind.* == .binary_fuse8 {
+            self.bytes[i].*.as(u16)
+        } else {
+            let lo = self.bytes[i * 2usize].*;
+            let hi = self.bytes[i * 2usize + 1usize].*;
+            (hi'bitvec ++ lo'bitvec).as(u16)
+        }
+    }
+
+    pub fn contains(*self, key: u64) -> bool {
+        return false while self.n.* == 0usize;
+        let e = edge(key, self.seed.*, self.length.*, self.segments.*);
+        let got = bit_xor(self.get(e.a), bit_xor(self.get(e.b), self.get(e.c)));
+        let tag = if self.kind.* == .binary_fuse8 { e.fp'bitvec[0..8].as(u16) } else { e.fp.as(u16) }
+        got == tag
+    }
+
+    pub fn filter_bits(*self) -> usize = self.bytes.len() * 8usize;
+    pub fn seed_bits(*self) -> usize = self.used.*;
+
+    pub fn verify_invariants(*self) -> bool {
+        return self.buckets.len() == 0usize and self.used.* == 0usize while self.n.* == 0usize;
+        let bytes = if self.kind.* == .binary_fuse8 { 1usize } else { 2usize }
+        return false while self.bytes.len() != self.length.* * self.segments.* * bytes;
+        var n = 0usize;
+        var pos = 0usize;
+        for i in 0usize..self.buckets.len() {
+            let b = self.buckets[i].*;
+            return false while b.start.as(usize) != n or b.cursor.as(usize) != pos or b.count > 256u32;
+            n += b.count.as(usize);
+            if b.count > 0u32 {
+                pos = self.skip(pos, b.count.as(usize));
+            }
+        }
+        self.used.* == pos and self.n.* == n and self.words.len() == (pos + 63usize) / 64usize
+    }
+}
+
+-- A single leaf can use its seed as an immediate. No table access is
+-- needed after reading the keyword bytes.
+define fold_word(Index) {
+    var h = 0u64;
+    for i in 0u64..name.byte_length() {
+        h = h *% 257u64 +% name.byte(i.as($Index)).unwrap().as(u64) +% 1u64;
+    }
+    h
+}
+
+pure comptime fn frozen_word(name: str) -> u64 {
+    $fold_word(u64)
+}
+
+fn word(name: str) -> u64 {
+    $fold_word(u64)
+}
+
+pub pure comptime fn keyword_seed(names: meta.List<str>) -> u64 {
+    let n = names.len();
+    if n < 1 or n > 8 {
+        return 0u64;
+    }
+    var keys: meta.List<u64> = [];
+    for name in names {
+        let x = frozen_word(name);
+        for key in keys {
+            if x == key {
+                return 0u64;
+            }
+        }
+        keys.push(x);
+    }
+    let out = freeze_split(keys);
+    out[2 * n]
+}
+
+pub inline fn keyword_slot(name: str, comptime seed: u64, comptime size: usize) -> usize
+where
+    requires size > 0usize and size <= 8usize,
+    requires seed > 0u64,
+{
+    (hash(word(name), seed) % size.as(u64)).as(usize)
+}

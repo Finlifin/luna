@@ -1,0 +1,110 @@
+use alg_067.{Issue, Packet, Pipeline, Section, issue}
+use std.prelude.*;
+
+impl:emission Pipeline<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn lower(*self) {
+        for i in 0usize..self.len() {
+            let time = self.start(i).unwrap();
+            let packet = Packet { op: i, phase: time % self.ii(), stage: time / self.ii() }
+            self.warmup.* = self.warmup.*.max(packet.stage);
+            var j = self.code.len();
+            self.code.try_push(packet).unwrap();
+            while j > 0usize and self.code[j - 1usize].phase.* > packet.phase {
+                self.code[j].* = self.code[j - 1usize].*;
+                j -= 1usize;
+            }
+            self.code[j].* = packet;
+        }
+    }
+
+    pub fn program(*self) -> &self.code.buffer() LoopCode
+    where
+        outcomes read(self) and system(),
+    {
+        LoopCode { code: self.code.as_slice(), interval: self.interval.*, warmup: self.warmup.* }
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        let n = self.len();
+        return false while n == 0usize or self.ii() < self.mii() or self.table.len() != self.ii();
+        return false while self.code.len() != n or self.order.len() != n or self.state.len() != n;
+        var warm = 0usize;
+        for i in 0usize..n {
+            let packet = self.code[i].*;
+            return false while packet.op >= n or packet.phase >= self.ii();
+            return false while packet.phase + packet.stage * self.ii() != self.start(packet.op).unwrap();
+            return false while i > 0usize and self.code[i - 1usize].phase.* > packet.phase;
+            warm = warm.max(packet.stage);
+            for j in 0usize..i {
+                return false while self.code[j].op.* == packet.op or self.order[j].op.* == self.order[i].op.*;
+            }
+        }
+        return false while warm != self.warmup.*;
+        for i in 0usize..self.arcs.len() {
+            let arc = self.arcs.get(i).unwrap();
+            let ready = self.start(arc.producer).unwrap() + self.latency(arc.producer).as(usize);
+            let use_at = self.start(arc.consumer).unwrap() + arc.distance.as(usize) * self.ii();
+            return false while ready > use_at;
+        }
+        for phase in 0usize..self.ii() {
+            var used = BitVec<64>.zero();
+            for i in 0usize..n {
+                let packet = self.code[i].*;
+                continue while packet.phase != phase;
+                let ports = self.ports(packet.op);
+                return false while (used and ports).any();
+                used = used or ports;
+            }
+            return false while used != self.table[phase].*;
+        }
+        true
+    }
+}
+
+pub struct LoopCode {
+    private code: Slice<Packet>,
+    private interval: usize,
+    private warmup: usize,
+}
+
+impl LoopCode {
+    fn event(*self, packet: Packet, wave: usize, section: Section) -> Issue {
+        Issue {
+            op: packet.op,
+            iteration: wave - packet.stage,
+            cycle: wave.as(u64) * self.interval.*.as(u64) + packet.phase.as(u64),
+            section: section,
+        }
+    }
+
+    -- Short loops never fill the pipeline. Both boundary sections
+    -- suppress packets from iterations outside the trip count.
+    pub inline fn emit(*self, trips: u32) -> #issue void {
+        let count = trips.as(usize);
+        if count > 0usize {
+            let warm = self.warmup.*;
+            for wave in 0usize..warm {
+                for j in 0usize..self.code.len() {
+                    let packet = self.code[j].*;
+                    if packet.stage <= wave and wave - packet.stage < count {
+                        issue(self.event(packet, wave, Section.prologue))#;
+                    }
+                }
+            }
+            let end = warm.max(count);
+            for wave in warm..end {
+                for j in 0usize..self.code.len() {
+                    issue(self.event(self.code[j].*, wave, Section.kernel))#;
+                }
+            }
+            for wave in end..(count + warm) {
+                for j in 0usize..self.code.len() {
+                    let packet = self.code[j].*;
+                    if wave - packet.stage < count {
+                        issue(self.event(packet, wave, Section.epilogue))#;
+                    }
+                }
+            }
+        }
+    }
+}

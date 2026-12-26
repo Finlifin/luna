@@ -1,0 +1,419 @@
+pub use diagram.{CellEdge, Voronoi}
+pub use suite.{EXPECTED, run}
+use alg_028.PlanePoint;
+use alg_028.plane.unique;
+use std.mem.{Id, alloc_effect, deliver_domain_alloc}
+use std.prelude.*;
+
+pub enum VoronoiErr {
+    Empty,
+    Bounds,
+    IndexSpace,
+    Inconsistent,
+}
+
+derive Clone, Copy, Eq, Debug for VoronoiErr;
+
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+enum Ticket {
+    event: 0..0x7FFF_FFFF,
+}
+
+impl Clone for Ticket {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for Ticket {}
+
+impl Ticket {
+    fn index(self) -> usize = self'bitvec.as(usize);
+}
+
+pub enum MissingEventErr {
+    Empty,
+}
+
+derive Clone, Copy, Eq, Debug for MissingEventErr;
+
+pub struct CircleId where T, quote owner: *T {
+    private slot: Ticket,
+}
+
+impl Clone for CircleId<T, owner> where T, quote owner: *T {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for CircleId<T, owner> where T, quote owner: *T {}
+
+struct Circle {
+    arc: usize,
+    y: f64,
+    live: bool,
+}
+
+derive Clone, Copy for Circle;
+
+struct Arc {
+    site: usize,
+    parent: usize,
+    left: usize,
+    right: usize,
+    prev: usize,
+    next: usize,
+    event: ?Ticket,
+}
+
+derive Clone, Copy for Arc;
+
+struct Pair {
+    site: usize,
+    link: ?usize,
+}
+
+derive Clone, Copy for Pair;
+
+pub struct Fortune
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    sites: Vec<PlanePoint, .A = A, .allocator = allocator>,
+    heads: Vec<?usize, .A = A, .allocator = allocator>,
+    extra: Vec<Pair, .A = A, .allocator = allocator>,
+    arcs: Vec<Arc, .A = A, .allocator = allocator>,
+    events: Vec<Circle, .A = A, .allocator = allocator>,
+    heap: Vec<Ticket, .A = A, .allocator = allocator>,
+    root: usize,
+    nil: usize,
+    cursor: usize,
+    level: f64,
+}
+
+fn breakpoint(a: PlanePoint, b: PlanePoint, d: f64) -> f64 {
+    let x = a.x.as(f64);
+    let y = b.x.as(f64);
+    let u = a.y.as(f64) - d;
+    let v = b.y.as(f64) - d;
+    return (x + y) * 0.5f64 while a.y == b.y;
+    return x while u <= 0.0f64;
+    return y while v <= 0.0f64;
+    let gap = a.squared(b).as(f64);
+    (v * x - u * y + (u * v * gap).sqrt()) / (b.y - a.y).as(f64)
+}
+
+fn bottom(a: PlanePoint, b: PlanePoint, c: PlanePoint) -> ?f64 {
+    let det = a.cross(b, c);
+    return null while det >= 0i128;
+    let bb = a.squared(b);
+    let cc = a.squared(c);
+    let x = (bb * a.dy(c) - cc * a.dy(b)).as(f64) / (2i128 * det).as(f64);
+    let y = (cc * a.dx(b) - bb * a.dx(c)).as(f64) / (2i128 * det).as(f64);
+    a.y.as(f64) + y - (x * x + y * y).sqrt()
+}
+
+impl Fortune<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn new(input: Slice<PlanePoint>) -> !DecideAllocErr(alloc) !VoronoiErr Self {
+        deliver_domain_alloc<alloc>(VoronoiErr, Self.try_new(input))
+    }
+
+    pub fn try_new(input: Slice<PlanePoint>) -> ![AllocErr, VoronoiErr] Self {
+        let n = input.len();
+        return error VoronoiErr.Empty while n == 0usize;
+        return error VoronoiErr.IndexSpace while n > 0x00ffffffusize;
+        let nil = n * 2usize;
+        let sweep = Self {
+            sites: Vec<PlanePoint, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+            heads: Vec<?usize, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+            extra: Vec<Pair, .A = A, .allocator = alloc>.new(),
+            arcs: Vec<Arc, .A = A, .allocator = alloc>.try_with_capacity(nil)!,
+            events: Vec<Circle, .A = A, .allocator = alloc>.new(),
+            heap: Vec<Ticket, .A = A, .allocator = alloc>.new(),
+            root: nil,
+            nil: nil,
+            cursor: 0usize,
+            level: f64.MAX,
+        }
+        for i in 0usize..n {
+            let p = input[i].*;
+            return error VoronoiErr.Bounds while p.x < -30000i32 or p.x > 30000i32 or p.y < -30000i32 or p.y > 30000i32;
+            sweep.sites.try_push(PlanePoint { x: -p.y, y: p.x })!;
+        }
+        let count = unique(sweep.sites.as_slice());
+        sweep.sites.truncate(count);
+        for i in 0usize..count {
+            let v = sweep.sites[i].*;
+            sweep.sites[i].* = PlanePoint { x: v.y, y: -v.x }
+            sweep.heads.try_push(null)!;
+        }
+        sweep
+    }
+
+    fn pair(*self, i: usize, j: usize) -> !AllocErr void {
+        let k = self.extra.len();
+        self.extra.try_push(Pair { site: j, link: self.heads[i].* })!;
+        self.extra.try_push(Pair { site: i, link: self.heads[j].* })!;
+        self.heads[i].* = k;
+        self.heads[j].* = k + 1usize;
+    }
+
+    fn rotate(*self, i: usize) {
+        let p = self.arcs[i].parent.*;
+        let g = self.arcs[p].parent.*;
+        let l = self.arcs[p].left.* == i;
+        let middle = if l { self.arcs[i].right.* } else { self.arcs[i].left.* }
+        if l {
+            self.arcs[i].right.* = p;
+            self.arcs[p].left.* = middle;
+        } else {
+            self.arcs[i].left.* = p;
+            self.arcs[p].right.* = middle;
+        }
+        if middle != self.nil.* {
+            self.arcs[middle].parent.* = p;
+        }
+        self.arcs[p].parent.* = i;
+        self.arcs[i].parent.* = g;
+        if g == self.nil.* {
+            self.root.* = i;
+        } else if self.arcs[g].left.* == p {
+            self.arcs[g].left.* = i;
+        } else {
+            self.arcs[g].right.* = i;
+        }
+    }
+
+    fn splay(*self, i: usize) {
+        while self.arcs[i].parent.* != self.nil.* {
+            let p = self.arcs[i].parent.*;
+            let g = self.arcs[p].parent.*;
+            if g != self.nil.* {
+                let same = self.arcs[g].left.* == p == (self.arcs[p].left.* == i);
+                self.rotate(if same { p } else { i });
+            }
+            self.rotate(i);
+        }
+    }
+
+    fn focus(*self, i: usize) -> PlanePoint = self.sites[self.arcs[i].site.*].*;
+
+    fn locate(*self, x: f64) -> usize {
+        var i = self.root.*;
+        while true {
+            let a = self.arcs[i].*;
+            let p = self.focus(i);
+            if a.prev != self.nil.* and x < breakpoint(self.focus(a.prev), p, self.level.*) {
+                i = a.left;
+            } else if a.next != self.nil.* and x > breakpoint(p, self.focus(a.next), self.level.*) {
+                i = a.right;
+            } else {
+                break;
+            }
+            break while i == self.nil.*;
+        }
+        i
+    }
+
+    fn after(*self, prev: usize, site: usize) -> !AllocErr usize {
+        let k = self.arcs.len();
+        let nil = self.nil.*;
+        let mut_arc = Arc { site: site, parent: prev, left: nil, right: nil, prev: prev, next: nil, event: null }
+        self.arcs.try_push(mut_arc)!;
+        if prev == nil {
+            self.root.* = k;
+        } else {
+            self.splay(prev);
+            let next = self.arcs[prev].next.*;
+            let right = self.arcs[prev].right.*;
+            self.arcs[k].next.* = next;
+            self.arcs[k].right.* = right;
+            if right != nil {
+                self.arcs[right].parent.* = k;
+            }
+            if next != nil {
+                self.arcs[next].prev.* = k;
+            }
+            self.arcs[prev].right.* = k;
+            self.arcs[prev].next.* = k;
+        }
+        k
+    }
+
+    fn ahead(*self, a: Ticket, b: Ticket) -> bool {
+        let x = self.events[a.index()].y.*;
+        let y = self.events[b.index()].y.*;
+        x > y or (x == y and a.index() < b.index())
+    }
+
+    fn push(*self, t: Ticket) -> !AllocErr void {
+        var i = self.heap.len();
+        self.heap.try_push(t)!;
+        while i > 0usize {
+            let parent = (i - 1usize) / 2usize;
+            break while not self.ahead(t, self.heap[parent].*);
+            self.heap[i].* = self.heap[parent].*;
+            i = parent;
+        }
+        self.heap[i].* = t;
+    }
+
+    fn pop(*self) {
+        let t = self.heap.pop().unwrap();
+        let n = self.heap.len();
+        return while n == 0usize;
+        var i = 0usize;
+        while i < n / 2usize {
+            var child = i * 2usize + 1usize;
+            if child + 1usize < n and self.ahead(self.heap[child + 1usize].*, self.heap[child].*) {
+                child += 1usize;
+            }
+            break while not self.ahead(self.heap[child].*, t);
+            self.heap[i].* = self.heap[child].*;
+            i = child;
+        }
+        self.heap[i].* = t;
+    }
+
+    pub fn pending(*self) -> !MissingEventErr CircleId<Self, owner>
+    where
+        quote owner: *Fortune<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        let t? = self.heap.get(0usize) else { return error MissingEventErr.Empty; }
+        CircleId<Self, owner> { slot: t }
+    }
+
+    fn prune(*self) {
+        while self.heap.len() > 0usize {
+            let t = self.heap[0usize].*;
+            break while self.events[t.index()].live.*;
+            self.pop();
+        }
+    }
+
+    pub fn valid(*self, id: CircleId<Self, owner>) -> bool
+    where
+        quote owner: *Fortune<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        self.events[id.slot.index()].live.*
+    }
+
+    fn cancel(*self, id: CircleId<Self, owner>)
+    where
+        quote owner: *Fortune<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        let k = id.slot.index();
+        let i = self.events[k].arc.*;
+        self.arcs[i].event.* = null;
+        self.events[k].live.* = false;
+    }
+
+    fn refresh(*self, i: usize) -> !AllocErr void {
+        return while i == self.nil.*;
+        let a = self.arcs[i].*;
+        if a.event != null {
+            self.cancel<self>(CircleId<Self, self> { slot: a.event.unwrap() });
+        }
+        return while a.prev == self.nil.* or a.next == self.nil.*;
+        let y? = bottom(self.focus(a.prev), self.focus(i), self.focus(a.next)) else { return; }
+        return while y > self.level.* + 0.00000001f64;
+        let t = Ticket.event(self.events.len().as(u32));
+        self.events.try_push(Circle { arc: i, y: y.min(self.level.*), live: true })!;
+        self.arcs[i].event.* = t;
+        self.push(t)!;
+    }
+
+    fn insert(*self, p: usize) -> ![AllocErr, VoronoiErr] void {
+        let point = self.sites[p].*;
+        self.level.* = point.y.as(f64);
+        if p == 0usize {
+            let _ = self.after(self.nil.*, p)!;
+            return;
+        }
+        let i = self.locate(point.x.as(f64));
+        return error VoronoiErr.Inconsistent while i == self.nil.*;
+        let old = self.arcs[i].site.*;
+        self.pair(old, p)!;
+        let arc = self.after(i, p)!;
+        if point.y == self.sites[old].y.* {
+            self.refresh(i)!;
+            self.refresh(arc)!;
+            self.refresh(self.arcs[arc].next.*)!;
+        } else {
+            let copy = self.after(arc, old)!;
+            self.refresh(i)!;
+            self.refresh(copy)!;
+        }
+    }
+
+    fn disappear(*self, id: CircleId<Self, owner>) -> !AllocErr void
+    where
+        quote owner: *Fortune<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        let event = self.events[id.slot.index()].*;
+        self.level.* = event.y;
+        self.cancel<owner>(id);
+        self.pop();
+        let i = event.arc;
+        self.splay(i);
+        let a = self.arcs[i].*;
+        self.arcs[a.prev].next.* = a.next;
+        self.arcs[a.next].prev.* = a.prev;
+        self.arcs[a.left].parent.* = self.nil.*;
+        self.root.* = a.left;
+        self.splay(a.prev);
+        self.arcs[a.prev].right.* = a.right;
+        self.arcs[a.right].parent.* = a.prev;
+        self.pair(self.arcs[a.prev].site.*, self.arcs[a.next].site.*)!;
+        self.refresh(a.prev)!;
+        self.refresh(a.next)!;
+    }
+
+    pub fn step(*self) -> !DecideAllocErr(alloc) !VoronoiErr bool
+    where
+        outcomes
+            modify(self)
+                and kill(self.arcs.buffer())
+                and kill(self.heap.buffer())
+                and kill(self.extra.buffer())
+                and kill(self.events.buffer())
+                and alloc_effect(alloc)
+                and system(),
+    {
+        deliver_domain_alloc<alloc>(VoronoiErr, self.try_step())
+    }
+
+    pub fn try_step(*self) -> ![AllocErr, VoronoiErr] bool
+    where
+        outcomes
+            modify(self)
+                and kill(self.arcs.buffer())
+                and kill(self.heap.buffer())
+                and kill(self.extra.buffer())
+                and kill(self.events.buffer())
+                and alloc_effect(alloc)
+                and system(),
+    {
+        let i = self.cursor.*;
+        let circle = self.heap.get(0usize);
+        return false while i == self.sites.len() and circle == null;
+        self.events.try_reserve(3usize)!;
+        self.heap.try_reserve(3usize)!;
+        self.extra.try_reserve(2usize)!;
+        if i < self.sites.len() and (circle == null or self.sites[i].y.*.as(f64) >= self.events[circle.unwrap().index()].y.*) {
+            self.insert(i)!;
+            self.cursor.* += 1usize;
+            self.prune();
+            return true;
+        }
+        let event? = circle else { return false; }
+        self.disappear<self>(CircleId<Self, self> { slot: event })!;
+        self.prune();
+        true
+    }
+}

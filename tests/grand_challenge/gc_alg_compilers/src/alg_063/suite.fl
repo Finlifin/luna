@@ -1,0 +1,225 @@
+use alg_063.{Andersen, ConstraintKind, Inclusion, PointerId}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use meta;
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+-- *p = q and r = *p materialize opposite edges when q and r are
+-- already joined by a copy. A field offset then crosses a word boundary.
+pure comptime fn reference() -> u64 {
+    let pointees: meta.List<u64> = [1, 63, 64, 129];
+    var x = 0u64;
+    for i in pointees {
+        x = x * 131u64 + i;
+    }
+    x
+}
+
+pub const EXPECTED: u64 = reference();
+
+struct Fixture {}
+
+fn evaluate() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let edges: Array<Inclusion, 10> =
+        [
+            Inclusion.edge(.address, 0usize, 130usize),
+            Inclusion.edge(.address, 1usize, 0usize),
+            Inclusion.edge(.address, 63usize, 131usize),
+            Inclusion.edge(.address, 129usize, 132usize),
+            Inclusion.edge(.store, 131usize, 130usize),
+            Inclusion.edge(.load, 130usize, 132usize),
+            Inclusion.edge(.assign, 132usize, 131usize),
+            Inclusion.edge(.assign, 131usize, 133usize),
+            Inclusion.edge(.field, 133usize, 134usize, .offset = 1usize),
+            Inclusion.edge(.assign, 134usize, 135usize),
+        ];
+    let g = Andersen<.A = A, .allocator = alloc>.try_solve(136usize, 130usize, edges.as_slice())!;
+    assert(g.verify_invariants(edges.as_slice()) and g.substituted() == 2usize and g.merged() == 2usize);
+    assert(Type.size_of(PointerId<Andersen<.A = A, .allocator = alloc>, g.ref>) == 4usize);
+    let p = g.pointer<g.ref>(133usize).unwrap();
+    let field = g.pointer<g.ref>(135usize).unwrap();
+    var word = 0u64;
+    for i in 0usize..130usize {
+        let hit = g.points_to<g.ref>(p, i);
+        let offset = g.points_to<g.ref>(field, i);
+        assert(hit == (i == 1usize or i == 63usize or i == 129usize));
+        assert(offset == (i == 2usize or i == 64usize));
+        if hit or (offset and i == 64usize) {
+            word = word * 131u64 + i.as(u64);
+        }
+    }
+    word
+}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(evaluate<A, allocator>())
+    }
+}
+
+struct Sample {
+    edges: Array<Inclusion, 18>,
+}
+
+impl Draw for Sample {
+    fn draw() -> #Random !TestErr Self {
+        let a = Array<Inclusion, 18>.from_repeat(Inclusion.edge(.address, 0usize, 0usize));
+        for i in 0usize..18usize {
+            let op: ConstraintKind = (Random()# % 6u64) match {
+                0u64 => .load,
+                1u64 => .store,
+                2u64 => .field,
+                3u64 => .assign,
+                _ => .address,
+            }
+            let width = if op == .address { 6u64 } else { 10u64 }
+            a[i].* = Inclusion.edge(op, (Random()# % width).as(usize), (Random()# % 10u64).as(usize), .offset = (Random()# % 3u64).as(usize));
+        }
+        Self { edges: a }
+    }
+}
+
+struct Sparse {
+    ok: bool,
+}
+
+impl NaiveOracle<Sample, u64> for Sparse {
+    fn initial() -> Self = Self { ok: true }
+
+    fn apply(*self, s: *Sample) -> u64 {
+        let g = Andersen.solve(10usize, 6usize, s.edges.as_slice());
+        self.ok.* = g.verify_invariants(s.edges.as_slice());
+        var result = 0u64;
+        for i in 0usize..10usize {
+            let p = g.pointer<g.ref>(i).unwrap();
+            for j in 0usize..6usize {
+                result *= 2u64;
+                if g.points_to(p, j) {
+                    result += 1u64;
+                }
+            }
+        }
+        result
+    }
+
+    fn verify_invariants(*self) -> bool = self.ok.*;
+}
+
+struct Dense {
+    growth: usize,
+}
+
+impl NaiveOracle<Sample, u64> for Dense {
+    fn initial() -> Self = Self { growth: 0usize }
+
+    fn apply(*self, s: *Sample) -> u64 {
+        let matrix = Array<bool, 60>.from_repeat(false);
+        self.growth.* = 0usize;
+        while true {
+            let prior = self.growth.*;
+            for i in 0usize..18usize {
+                let c = s.edges[i].*;
+                for x in 0usize..6usize {
+                    let source = matrix[c.src * 6usize + x].*;
+                    if c.kind == .address and x != c.src {
+                        continue;
+                    }
+                    if c.kind != .address and not source {
+                        continue;
+                    }
+                    c.kind match {
+                        .load => {
+                            for y in 0usize..6usize {
+                                if matrix[x * 6usize + y].* {
+                                    matrix[c.dst * 6usize + y].* = true;
+                                }
+                            }
+                        },
+                        .store => {
+                            for y in 0usize..6usize {
+                                if matrix[c.dst * 6usize + y].* {
+                                    matrix[y * 6usize + x].* = true;
+                                }
+                            }
+                        },
+                        .field => {
+                            if x + c.offset < 6usize {
+                                matrix[c.dst * 6usize + x + c.offset].* = true;
+                            }
+                        },
+                        _ => matrix[c.dst * 6usize + x].* = true,
+                    }
+                }
+            }
+            var count = 0usize;
+            for i in 0usize..60usize {
+                if matrix[i].* {
+                    count += 1usize;
+                }
+            }
+            self.growth.* = count;
+            break while count == prior;
+        }
+        var result = 0u64;
+        for i in 0usize..60usize {
+            result *= 2u64;
+            if matrix[i].* {
+                result += 1u64;
+            }
+        }
+        result
+    }
+
+    fn verify_invariants(*self) -> bool = self.growth.* <= 60usize;
+}
+
+pub fn run() -> u64 {
+    let storage = scratch_bytes(65536usize);
+    assert(check_allocators(Fixture, storage.as_slice()).unwrap() > 0usize);
+    assert(check_oracle(Sparse, Dense, Sample, u64, .seed = 63u64, .label = "ALG-063").unwrap() matches null);
+    let value: u64 = Fixture.run();
+    assert(value == EXPECTED);
+    value
+}
+
+test compare_dynamic_inclusion_with_full_rescan {
+    assert(run() == EXPECTED);
+}
+
+test empty_copy_cycle_and_sparse_high_object {
+    let a: Array<Inclusion, 3> =
+        [
+            Inclusion.edge(.assign, 1025usize, 1026usize),
+            Inclusion.edge(.assign, 1026usize, 1025usize),
+            Inclusion.edge(.address, 1024usize, 1027usize),
+        ];
+    let s = Andersen.solve(1028usize, 1025usize, a.as_slice());
+    assert(s.block_count() == 1usize and s.verify_invariants(a.as_slice()));
+    assert(not s.points_to(s.pointer<s.ref>(1025usize).unwrap(), 1024usize));
+    assert(s.points_to(s.pointer<s.ref>(1027usize).unwrap(), 1024usize));
+    assert(s.pointer<s.ref>(1028usize) matches null);
+}
+
+test store_closes_cycle_after_initial_wave {
+    -- Before the store is resolved, only node zero knows object two.
+    -- The new edge 0 -> 1 makes the field rule on node one applicable.
+    let edges: Array<Inclusion, 5> =
+        [
+            Inclusion.edge(.address, 2usize, 0usize),
+            Inclusion.edge(.address, 1usize, 4usize),
+            Inclusion.edge(.assign, 1usize, 0usize),
+            Inclusion.edge(.store, 0usize, 4usize),
+            Inclusion.edge(.field, 1usize, 5usize, .offset = 1usize),
+        ];
+    let s = Andersen.solve(6usize, 4usize, edges.as_slice());
+    assert(s.merged() == 1usize and s.verify_invariants(edges.as_slice()));
+    assert(s.points_to(s.pointer<s.ref>(5usize).unwrap(), 3usize));
+    assert(not s.points_to(s.pointer<s.ref>(5usize).unwrap(), 2usize));
+    assert(Andersen.try_solve(4usize, 4usize, edges.as_slice()) matches error AllocErr.InvalidLayout);
+}

@@ -1,0 +1,352 @@
+pub use suite.{EXPECTED, run}
+use alg_041.{DenseView, finite, reflect}
+use builtin.math;
+use std.mem.deliver_domain_alloc;
+use std.prelude.*;
+use std.simd.Simd;
+
+pub enum SvdErr {
+    Shape,
+    Numerical,
+    IterationLimit,
+}
+
+derive Clone, Copy, Eq, Debug for SvdErr;
+
+struct Rotation {
+    c: f64,
+    s: f64,
+    length: f64,
+}
+
+derive Clone, Copy for Rotation;
+
+fn hypot(x: f64, y: f64) -> f64 {
+    let scale = math.abs(x).max(math.abs(y));
+    return 0.0f64 while scale == 0.0f64;
+    let a = x / scale;
+    let b = y / scale;
+    scale * math.sqrt(a * a + b * b)
+}
+
+impl Rotation {
+    fn new(x: f64, y: f64) -> Self {
+        let d = hypot(x, y);
+        return Self { c: 1.0f64, s: 0.0f64, length: 0.0f64 } while d == 0.0f64;
+        Self { c: x / d, s: y / d, length: d }
+    }
+
+    fn rotate(self, a: Slice<f64>, n: usize, k: usize) {
+        let scale = Simd<f64, 2>.splat(self.c);
+        let signs: Array<f64, 2> = [self.s, -self.s];
+        let skew = Simd<f64, 2>.from_array(signs);
+        for i in 0usize..n {
+            let pos = i * n + k;
+            let pair = a.subslice_from(pos).unwrap();
+            let reverse: Array<f64, 2> = [pair[1usize].*, pair[0usize].*];
+            let u = Simd<f64, 2>.from_slice(pair).unwrap();
+            let z = u.mul(scale).add(Simd<f64, 2>.from_array(reverse).mul(skew));
+            assert(z.copy_to_slice(pair));
+        }
+    }
+}
+
+fn apply_right(a: Slice<f64>, rows: usize, cols: usize, k: usize, v: Slice<f64>) {
+    for i in 0usize..rows {
+        var dot = 0.0f64;
+        for j in k..cols {
+            dot += a[i * cols + j].* * v[j - k].*;
+        }
+        for j in k..cols {
+            a[i * cols + j].* -= 2.0f64 * dot * v[j - k].*;
+        }
+    }
+}
+
+struct Bidiagonal {
+    d: Slice<f64>,
+    e: Slice<f64>,
+    u: Slice<f64>,
+    v: Slice<f64>,
+    m: usize,
+    n: usize,
+}
+
+impl Bidiagonal {
+    fn reduce(*self, a: Slice<f64>, scratch: Slice<f64>) {
+        let n = self.n.*;
+        let m = self.m.*;
+        for i in 0usize..m {
+            self.u[i * m + i].* = 1.0f64;
+        }
+        for i in 0usize..n {
+            self.v[i * n + i].* = 1.0f64;
+        }
+        for k in 0usize..n {
+            for i in k..m {
+                scratch[i - k].* = a[i * n + k].*;
+            }
+            if reflect(scratch, m - k) {
+                for j in k..n {
+                    var dot = 0.0f64;
+                    for i in k..m {
+                        dot += scratch[i - k].* * a[i * n + j].*;
+                    }
+                    for i in k..m {
+                        a[i * n + j].* -= 2.0f64 * dot * scratch[i - k].*;
+                    }
+                }
+                apply_right(self.u.*, m, m, k, scratch);
+            }
+            self.d[k].* = a[k * n + k].*;
+            break while k + 1usize == n;
+            for j in (k + 1usize)..n {
+                scratch[j - k - 1usize].* = a[k * n + j].*;
+            }
+            if reflect(scratch, n - k - 1usize) {
+                apply_right(a, m, n, k + 1usize, scratch);
+                apply_right(self.v.*, n, n, k + 1usize, scratch);
+            }
+            self.e[k].* = a[k * n + k + 1usize].*;
+        }
+    }
+
+    -- Demmel-Kahan zero shift uses products instead of subtracting
+    -- nearly equal values on the diagonal of the normal equations.
+    fn zero_shift(*self, lo: usize, last: usize) {
+        let d = self.d.*;
+        let e = self.e.*;
+        var c = 1.0f64;
+        var prior = Rotation { c: 1.0f64, s: 0.0f64, length: 0.0f64 }
+        for i in lo..last {
+            let right = Rotation.new(d[i].* * c, e[i].*);
+            right.rotate(self.v.*, self.n.*, i);
+            if i > lo {
+                e[i - 1usize].* = prior.s * right.length;
+            }
+            c = right.c;
+            prior = Rotation.new(prior.c * right.length, d[i + 1usize].* * right.s);
+            prior.rotate(self.u.*, self.m.*, i);
+            d[i].* = prior.length;
+        }
+        let h = d[last].* * c;
+        d[last].* = h * prior.c;
+        e[last - 1usize].* = h * prior.s;
+    }
+
+    fn shifted(*self, lo: usize, last: usize, shift: f64) {
+        let d = self.d.*;
+        let e = self.e.*;
+        var x = (d[lo].* - shift) * (1.0f64 + shift / d[lo].*);
+        var y = e[lo].*;
+        for i in lo..last {
+            let right = Rotation.new(x, y);
+            right.rotate(self.v.*, self.n.*, i);
+            if i > lo {
+                e[i - 1usize].* = right.length;
+            }
+            let p = right.c * d[i].* + right.s * e[i].*;
+            let q = right.c * e[i].* - right.s * d[i].*;
+            let r = right.c * d[i + 1usize].*;
+            let left = Rotation.new(p, right.s * d[i + 1usize].*);
+            left.rotate(self.u.*, self.m.*, i);
+            d[i].* = left.length;
+            x = left.c * q + left.s * r;
+            d[i + 1usize].* = left.c * r - left.s * q;
+            if i + 1usize < last {
+                y = left.s * e[i + 1usize].*;
+                e[i + 1usize].* *= left.c;
+            }
+        }
+        e[last - 1usize].* = x;
+    }
+
+    fn diagonalize(*self, budget: usize) -> !SvdErr usize {
+        let d = self.d.*;
+        let e = self.e.*;
+        var count = 0usize;
+        var last = self.n.* - 1usize;
+        while last > 0usize {
+            var lo = last;
+            while lo > 0usize and e[lo - 1usize].* != 0.0f64 {
+                lo -= 1usize;
+            }
+            if lo == last {
+                last -= 1usize;
+                continue;
+            }
+            var mu = math.abs(d[lo].*);
+            var smallest = mu;
+            var largest = mu;
+            var split = false;
+            for k in lo..last {
+                let off = math.abs(e[k].*);
+                if off <= 1.0e-14f64 * mu {
+                    e[k].* = 0.0f64;
+                    split = true;
+                    break;
+                }
+                let next = math.abs(d[k + 1usize].*);
+                mu = next * (mu / (mu + off));
+                smallest = smallest.min(mu);
+                largest = largest.max(off).max(next);
+            }
+            continue while split;
+            return error SvdErr.IterationLimit while count == budget;
+            count += 1usize;
+            if smallest <= 0.000001f64 * largest or count % 16usize == 0usize {
+                self.zero_shift(lo, last);
+            } else {
+                let a = math.abs(d[last - 1usize].*);
+                let b = e[last - 1usize].*;
+                let c = math.abs(d[last].*);
+                let big = 0.5f64 * (hypot(a + c, b) + hypot(a - c, b));
+                let shift = a * (c / big);
+                self.shifted(lo, last, shift);
+            }
+        }
+        for i in 0usize..self.n.* {
+            return error SvdErr.Numerical while not finite(d[i].*);
+            if d[i].* < 0.0f64 {
+                d[i].* = -d[i].*;
+                for j in 0usize..self.n.* {
+                    self.v[j * self.n.* + i].* *= -1.0f64;
+                }
+            }
+        }
+        count
+    }
+}
+
+pub struct Svd
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private values: Vec<f64, .A = A, .allocator = allocator>,
+    private left: Vec<f64, .A = A, .allocator = allocator>,
+    private right: Vec<f64, .A = A, .allocator = allocator>,
+    private m: usize,
+    private n: usize,
+    private count: usize,
+}
+
+fn zeroes(n: usize) -> !AllocErr Vec<f64, .A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    let v = Vec<f64, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+    for i in 0usize..n {
+        v.try_push(0.0f64)!;
+    }
+    v
+}
+
+impl Svd<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn solve(a: DenseView, budget: usize) -> !DecideAllocErr(alloc) !SvdErr Self {
+        deliver_domain_alloc<alloc>(SvdErr, Self.try_solve(a, budget))
+    }
+
+    pub fn try_solve(a: DenseView, budget: usize) -> ![AllocErr, SvdErr] Self {
+        let m = a.rows.max(a.cols);
+        let n = a.rows.min(a.cols);
+        return error SvdErr.Shape while not a.verify_invariants() or m > 0x0FFF_FFFFusize;
+        let d = zeroes<A, alloc>(n)!;
+        let e = zeroes<A, alloc>(n)!;
+        let u = zeroes<A, alloc>(m * m)!;
+        let v = zeroes<A, alloc>(n * n)!;
+        let work = zeroes<A, alloc>(m * n)!;
+        let scratch = zeroes<A, alloc>(m)!;
+        var scale = 0.0f64;
+        for i in 0usize..m {
+            for j in 0usize..n {
+                let x = if a.rows >= a.cols { a.get(i, j).unwrap() } else { a.get(j, i).unwrap() }
+                return error SvdErr.Numerical while not finite(x);
+                scale = scale.max(math.abs(x));
+                work[i * n + j].* = x;
+            }
+        }
+        if scale > 0.0f64 {
+            for i in 0usize..(m * n) {
+                work[i].* /= scale;
+            }
+        }
+        let b = Bidiagonal { d: d.as_slice(), e: e.as_slice(), u: u.as_slice(), v: v.as_slice(), m: m, n: n }
+        b.reduce(work.as_slice(), scratch.as_slice());
+        let steps = b.diagonalize(budget)!;
+        for i in 0usize..n {
+            d[i].* *= scale;
+            return error SvdErr.Numerical while not finite(d[i].*);
+        }
+        if a.rows >= a.cols {
+            Self { values: d, left: u, right: v, m: a.rows, n: a.cols, count: steps }
+        } else {
+            Self { values: d, left: v, right: u, m: a.rows, n: a.cols, count: steps }
+        }
+    }
+
+    pub spec fn spectrum(*self) -> MemoryView = self.values.buffer();
+
+    pub fn singular_values(*self) -> &self.spectrum() Slice<f64>
+    where
+        outcomes read(self) and system(),
+    {
+        self.values.as_slice()
+    }
+
+    pub fn iterations(*self) -> usize = self.count.*;
+
+    pub fn u(*self, i: usize, j: usize) -> ?f64 {
+        return null while i >= self.m.* or j >= self.m.*;
+        self.left[i * self.m.* + j].*
+    }
+
+    pub fn v(*self, i: usize, j: usize) -> ?f64 {
+        return null while i >= self.n.* or j >= self.n.*;
+        self.right[i * self.n.* + j].*
+    }
+
+    pub fn pinv(*self, i: usize, j: usize, cutoff: f64) -> ?f64 {
+        return null while i >= self.n.* or j >= self.m.* or cutoff < 0.0f64 or not finite(cutoff);
+        var out = 0.0f64;
+        for k in 0usize..self.values.len() {
+            let s = self.values[k].*;
+            if s > cutoff {
+                out += self.v(i, k).unwrap() * self.u(j, k).unwrap() / s;
+            }
+        }
+        if finite(out) { out } else { null }
+    }
+
+    pub fn verify_invariants(*self, a: DenseView, tol: f64) -> bool {
+        return false while not a.verify_invariants() or a.rows != self.m.* or a.cols != self.n.* or not finite(tol) or tol <= 0.0f64;
+        return false while not orthogonal(self.left.as_slice(), a.rows, tol) or not orthogonal(self.right.as_slice(), a.cols, tol);
+        var norm = 0.0f64;
+        var err = 0.0f64;
+        for i in 0usize..a.rows {
+            for j in 0usize..a.cols {
+                var sum = 0.0f64;
+                for k in 0usize..self.values.len() {
+                    sum += self.u(i, k).unwrap() * self.values[k].* * self.v(j, k).unwrap();
+                }
+                let value = a.get(i, j).unwrap();
+                norm = hypot(norm, value);
+                err = hypot(err, sum - value);
+            }
+        }
+        finite(err) and finite(norm) and err <= tol * norm.max(1.0f64)
+    }
+}
+
+fn orthogonal(a: Slice<f64>, n: usize, tol: f64) -> bool {
+    for i in 0usize..n {
+        var total = 0.0f64;
+        for j in 0usize..n {
+            var s = if i == j { -1.0f64 } else { 0.0f64 }
+            for k in 0usize..n {
+                s += a[k * n + i].* * a[k * n + j].*;
+            }
+            total += math.abs(s);
+        }
+        return false while not finite(total) or total > tol;
+    }
+    true
+}

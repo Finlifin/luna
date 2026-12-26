@@ -1,0 +1,29 @@
+use ds_23;
+pub use ds_24.{Dictionary, FmErr, FmIndex, FmView, dictionary_size, on_match}
+use ds_25;
+pub use ds_26.{ActivePoint, EdgeSpan, SuffixNode, SuffixTree}
+pub use ds_27.{Gsam, IndexErr, Pattern}
+pub use ds_28.{Eertree, Series}
+use ds_29;
+use ds_30;
+use gc_harness.{Digest256, expected_digest, report_word}
+
+pub fn main() -> i32 {
+    const MEDIANS: Digest256 = expected_digest([ds_23.EXPECTED]);
+    report_word("DS-23", MEDIANS, ds_23.run());
+    const QUERIES: Digest256 = expected_digest([ds_24.EXPECTED]);
+    report_word("DS-24", QUERIES, ds_24.run());
+    const MOVES: Digest256 = expected_digest([ds_25.EXPECTED]);
+    report_word("DS-25", MOVES, ds_25.run());
+    const UKKONEN: Digest256 = expected_digest([ds_26.EXPECTED]);
+    report_word("DS-26", UKKONEN, ds_26.run());
+    const PATTERNS: Digest256 = expected_digest([ds_27.EXPECTED]);
+    report_word("DS-27", PATTERNS, ds_27.run());
+    const SUFFIXES: Digest256 = expected_digest([ds_28.EXPECTED]);
+    report_word("DS-28", SUFFIXES, ds_28.run());
+    const TREES: Digest256 = expected_digest([ds_29.EXPECTED]);
+    report_word("DS-29", TREES, ds_29.run());
+    const POSTINGS: Digest256 = expected_digest([ds_30.EXPECTED]);
+    report_word("DS-30", POSTINGS, ds_30.run());
+    0i32
+}

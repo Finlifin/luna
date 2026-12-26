@@ -1,0 +1,11 @@
+use gc_alg_compilers.{Reach, Table}
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let first = Table<Reach>.new(2usize, 1usize);
+    let second = Table<Reach>.new(2usize, 1usize);
+    let foreign = first.node<first.ref>(0usize, 0usize).unwrap();
+    let target = first.node<first.ref>(1usize, 0usize).unwrap();
+    second.edge(foreign, target, Reach {});
+    0i32
+}

@@ -1,0 +1,253 @@
+pub use suite.{EXPECTED, run}
+use alg_072.Field;
+use builtin.math.{bit_and, bit_or}
+use crypto_hash.{Sha512, sha512}
+use point.{Point, curve_d}
+use prng.Random;
+use scalar.Scalar;
+use std.mem.deliver_alloc;
+use std.prelude.*;
+
+pub enum SignatureForgedErr {
+    InvalidScalar,
+    Equation,
+    RandomFailure,
+}
+
+pub enum NonCanonicalPointErr {
+    Encoding,
+    NotOnCurve,
+    SmallOrder,
+}
+
+pub enum BatchErr {
+    InvalidSize,
+    Full,
+    Incomplete,
+}
+
+derive Clone, Copy, Eq, Debug for SignatureForgedErr;
+derive Clone, Copy, Eq, Debug for NonCanonicalPointErr;
+derive Clone, Copy, Eq, Debug for BatchErr;
+
+pub struct Ed25519 {
+    pub public_key: Array<u8, 32>,
+    pub signature: Array<u8, 64>,
+}
+
+derive Clone, Copy for Ed25519;
+
+struct Equation {
+    r: Point,
+    a: Point,
+    s: Scalar,
+    k: Scalar,
+}
+
+derive Clone, Copy for Equation;
+
+fn challenge(r: Array<u8, 32>, a: Array<u8, 32>, message: Slice<u8>) -> Scalar {
+    let hash = Sha512.new();
+    hash.update(r.as_slice());
+    hash.update(a.as_slice());
+    hash.update(message);
+    let full = hash.finalize();
+    Scalar.reduce(full.as_slice())
+}
+
+impl Ed25519 {
+    -- RFC 8032 PureEdDSA. Derive A from the same seed used for signing.
+    pub fn sign(seed: *Array<u8, 32>, message: Slice<u8>) -> Self {
+        let d = curve_d();
+        let base = Point.base();
+        let full = sha512(seed.as_slice());
+        full[0usize].* = bit_and(full[0usize].*, 248u8);
+        full[31usize].* = bit_or(bit_and(full[31usize].*, 63u8), 64u8);
+        let a = Scalar.reduce(full.as_slice().slice(0usize, 32usize).unwrap());
+        let key = base.scale(a, d).encode();
+        let hash = Sha512.new();
+        hash.update(full.as_slice().slice(32usize, 64usize).unwrap());
+        hash.update(message);
+        let digest = hash.finalize();
+        let r = Scalar.reduce(digest.as_slice());
+        let encoded = base.scale(r, d).encode();
+        let k = challenge(encoded, key, message);
+        let s = r.add(k.mul(a)).encode();
+        let signature = Array<u8, 64>.from_repeat(0u8);
+        for i in 0usize..32usize {
+            signature[i].* = encoded[i].*;
+            signature[i + 32usize].* = s[i].*;
+        }
+        Self { public_key: key, signature: signature }
+    }
+
+    fn equation(*self, message: Slice<u8>, d: Field) -> ![SignatureForgedErr, NonCanonicalPointErr] Equation {
+        let encoded = Array<u8, 32>.from_repeat(0u8);
+        let raw = Array<u8, 32>.from_repeat(0u8);
+        for i in 0usize..32usize {
+            encoded[i].* = self.signature[i].*;
+            raw[i].* = self.signature[i + 32usize].*;
+        }
+        let s? = Scalar.decode(raw) else { return error SignatureForgedErr.InvalidScalar; }
+        let r = Point.decode(encoded, d)!;
+        let a = Point.decode(self.public_key.*, d)!;
+        return error NonCanonicalPointErr.SmallOrder while a.clear_cofactor(d).same(Point.identity());
+        let k = challenge(encoded, self.public_key.*, message);
+        Equation { r: r, a: a, s: s, k: k }
+    }
+
+    pub fn verify(*self, message: Slice<u8>) -> ![SignatureForgedErr, NonCanonicalPointErr] void {
+        let d = curve_d();
+        self.equation(message, d)!.verify(d)!
+    }
+}
+
+impl Equation {
+    fn verify(self, d: Field) -> !SignatureForgedErr void {
+        let left = Point.base().scale(self.s, d);
+        let right = self.r.add(self.a.scale(self.k, d), d);
+        return error SignatureForgedErr.Equation while not left.clear_cofactor(d).same(right.clear_cofactor(d));
+    }
+}
+
+struct Term {
+    point: Point,
+    scalar: Array<u8, 32>,
+}
+
+derive Clone, Copy for Term;
+
+impl Term {
+    fn digit(*self, offset: usize, width: usize) -> usize {
+        var result = 0usize;
+        var i = width;
+        while i > 0usize {
+            i -= 1usize;
+            let index = offset + i;
+            result *= 2usize;
+            if index < 253usize {
+                result += self.scalar[index / 8usize].*'bitvec[index % 8usize].as(usize);
+            }
+        }
+        result
+    }
+}
+
+-- Descending bucket suffix sums count bucket j exactly j times.
+fn pippenger(terms: Slice<Term>, buckets: Slice<Point>, width: usize, d: Field) -> Point {
+    var acc = Point.identity();
+    var offset = (253usize + width - 1usize) / width * width;
+    while offset > 0usize {
+        offset -= width;
+        for step in 0usize..width {
+            acc = acc.add(acc, d);
+        }
+        for j in 0usize..buckets.len() {
+            buckets[j].* = Point.identity();
+        }
+        for i in 0usize..terms.len() {
+            let digit = terms[i].digit(offset, width);
+            if digit != 0usize {
+                buckets[digit].* = buckets[digit].*.add(terms[i].point.*, d);
+            }
+        }
+        var suffix = Point.identity();
+        var j = buckets.len();
+        while j > 1usize {
+            j -= 1usize;
+            suffix = suffix.add(buckets[j].*, d);
+            acc = acc.add(suffix, d);
+        }
+    }
+    acc
+}
+
+pub struct Batch
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private size: usize,
+    private filled: usize,
+    private width: usize,
+    private equations: Vec<?Equation, .A = A, .allocator = allocator>,
+    private terms: Vec<Term, .A = A, .allocator = allocator>,
+    private buckets: Vec<Point, .A = A, .allocator = allocator>,
+}
+
+impl Batch<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn new(size: usize) -> !DecideAllocErr(alloc) !BatchErr Self {
+        return error BatchErr.InvalidSize while size == 0usize or size > 0x7fffffffusize;
+        deliver_alloc<alloc>(Self.allocate(size))
+    }
+
+    fn allocate(size: usize) -> !AllocErr Self {
+        var width = 0usize;
+        var count = 0usize;
+        var terms = 0usize;
+        if size >= 64usize {
+            terms = 2usize * size;
+            width = 4usize;
+            count = 16usize;
+            while count <= size / 8usize {
+                width += 1usize;
+                count *= 2usize;
+            }
+        }
+        let batch = Self {
+            size: size,
+            filled: 0usize,
+            width: width,
+            equations: Vec<?Equation, .A = A, .allocator = alloc>.try_with_capacity(size)!,
+            terms: Vec<Term, .A = A, .allocator = alloc>.try_with_capacity(terms)!,
+            buckets: Vec<Point, .A = A, .allocator = alloc>.try_with_capacity(count)!,
+        }
+        for i in 0usize..size {
+            batch.equations.try_push(null)!;
+        }
+        for i in 0usize..terms {
+            batch.terms.try_push(Term { point: Point.identity(), scalar: Array<u8, 32>.from_repeat(0u8) })!;
+        }
+        for i in 0usize..count {
+            batch.buckets.try_push(Point.identity())!;
+        }
+        batch
+    }
+
+    pub fn window(*self) -> usize = self.width.*;
+
+    -- Freeze the public equation before drawing any weights. No
+    -- borrowed message buffer survives the call.
+    pub fn push(*self, item: *Ed25519, message: Slice<u8>) -> ![BatchErr, SignatureForgedErr, NonCanonicalPointErr] void {
+        return error BatchErr.Full while self.filled.* == self.size.*;
+        let e = item.equation(message, curve_d())!;
+        self.equations[self.filled.*].* = e;
+        self.filled.* += 1usize;
+    }
+
+    pub fn verify(*self) -> #Random ![BatchErr, SignatureForgedErr] void {
+        return error BatchErr.Incomplete while self.filled.* != self.size.*;
+        let d = curve_d();
+        if self.width.* == 0usize {
+            for i in 0usize..self.size.* {
+                self.equations[i].*.unwrap().verify(d)!;
+            }
+            return;
+        }
+        var total = Scalar.short(0u64, 0u64);
+        for i in 0usize..self.size.* {
+            let e = self.equations[i].*.unwrap();
+            let lo = Random()#;
+            let hi = Random()#;
+            return error SignatureForgedErr.RandomFailure while lo == 0u64 and hi == 0u64;
+            let z = Scalar.short(lo, hi);
+            total = total.add(z.mul(e.s));
+            self.terms[2usize * i].* = Term { point: e.r, scalar: z.encode() }
+            self.terms[2usize * i + 1usize].* = Term { point: e.a, scalar: z.mul(e.k).encode() }
+        }
+        let left = Point.base().scale(total, d);
+        let right = pippenger(self.terms.as_slice(), self.buckets.as_slice(), self.width.*, d);
+        return error SignatureForgedErr.Equation while not left.clear_cofactor(d).same(right.clear_cofactor(d));
+    }
+}

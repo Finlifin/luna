@@ -1,0 +1,35 @@
+pub use alg_081.{Ans, AnsErr, Coder}
+pub use alg_082.LzBlock;
+pub use alg_083.{Ppm, PpmErr}
+pub use alg_084.{Affinity, CommunityErr, CommunityVertex, Leiden}
+pub use alg_085.{Balance, FmTrial, KWay, PartEdge, PartErr, PartVertex}
+pub use alg_086.{Chain, ChainErr, Evidence}
+pub use alg_087.{Bounds, Grid, Trws}
+pub use alg_088.{Freight, Transport, TransportErr}
+pub use alg_089.{Hnsw, Metric, Nearest, Neighbor}
+pub use alg_090.{FieldErr, Fields, Force, Particle}
+use gc_harness.{Digest256, expected_digest, report_word}
+
+pub fn main() -> i32 {
+    const ANS: Digest256 = expected_digest([alg_081.EXPECTED]);
+    report_word("ALG-081", ANS, alg_081.run());
+    const LZ: Digest256 = expected_digest([alg_082.EXPECTED]);
+    report_word("ALG-082", LZ, alg_082.run());
+    const PPM: Digest256 = expected_digest([alg_083.EXPECTED]);
+    report_word("ALG-083", PPM, alg_083.run());
+    const LEIDEN: Digest256 = expected_digest([alg_084.EXPECTED]);
+    report_word("ALG-084", LEIDEN, alg_084.run());
+    const METIS: Digest256 = expected_digest([alg_085.EXPECTED]);
+    report_word("ALG-085", METIS, alg_085.run());
+    const CHAIN: Digest256 = expected_digest([alg_086.EXPECTED]);
+    report_word("ALG-086", CHAIN, alg_086.run());
+    const TRWS: Digest256 = expected_digest([alg_087.EXPECTED]);
+    report_word("ALG-087", TRWS, alg_087.run());
+    const TRANSPORT: Digest256 = expected_digest([alg_088.EXPECTED]);
+    report_word("ALG-088", TRANSPORT, alg_088.run());
+    const HNSW: Digest256 = expected_digest([alg_089.EXPECTED]);
+    report_word("ALG-089", HNSW, alg_089.run());
+    const FMM: Digest256 = expected_digest([alg_090.EXPECTED]);
+    report_word("ALG-090", FMM, alg_090.run());
+    0i32
+}

@@ -1,0 +1,207 @@
+use baked;
+use meta;
+use ntt.{products, reciprocal}
+use std.prelude.*;
+
+pub use suite.{EXPECTED, run}
+
+pub const MOD: u64 = 998244353u64;
+pub const MAX_ORDER: usize = 4194303usize;
+
+pub enum RecurrenceErr {
+    EmptySample,
+    NonCanonical { position: usize, value: u64, modulus: u64 },
+    OrderTooHigh { order: usize, limit: usize },
+}
+
+derive Clone, Copy, Eq, Debug for RecurrenceErr;
+
+fn zeros(n: usize) -> !AllocErr Vec<u64, .A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    let buffer = Vec<u64, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+    for i in 0usize..n {
+        buffer.try_push(0u64)!;
+    }
+    buffer
+}
+
+-- Berlekamp-Massey. The saved polynomial cancels the current discrepancy
+-- after a shift by the distance to the last increase in linear complexity.
+fn synthesize(sample: Slice<u64>) -> !AllocErr Vec<u64, .A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    let size = sample.len().checked_add(1usize).ok_or(AllocErr.InvalidLayout)!;
+    let q = zeros<A, alloc>(size)!;
+    let saved = zeros<A, alloc>(size)!;
+    let prior = zeros<A, alloc>(size)!;
+    q[0usize].* = 1u64;
+    saved[0usize].* = 1u64;
+    var degree = 0usize;
+    var saved_degree = 0usize;
+    var gap = 1usize;
+    var inverse = 1u64;
+    for i in 0usize..sample.len() {
+        var discrepancy = sample[i].*;
+        for j in 1usize..=degree {
+            discrepancy = (discrepancy + q[j].* * sample[i - j].*) % MOD;
+        }
+        if discrepancy == 0u64 {
+            gap += 1usize;
+            continue;
+        }
+        let grow = degree <= i / 2usize;
+        if grow {
+            for j in 0usize..=degree {
+                prior[j].* = q[j].*;
+            }
+        }
+        let scale = discrepancy * inverse % MOD;
+        for j in 0usize..=saved_degree {
+            let old = q[gap + j].*;
+            q[gap + j].* = (old + MOD - scale * saved[j].* % MOD) % MOD;
+        }
+        if grow {
+            for j in 0usize..=degree {
+                saved[j].* = prior[j].*;
+            }
+            saved_degree = degree;
+            degree = i + 1usize - degree;
+            inverse = reciprocal(discrepancy);
+            gap = 1usize;
+        } else {
+            gap += 1usize;
+        }
+    }
+    q.truncate(degree + 1usize);
+    q
+}
+
+fn product_at(q: Slice<u64>, sample: Slice<u64>, i: usize) -> u64 {
+    var value = 0u64;
+    for j in 0usize..q.len().min(i + 1usize) {
+        value = (value + q[j].* * sample[i - j].*) % MOD;
+    }
+    value
+}
+
+pub struct Recurrence
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private numerator: Vec<u64, .A = A, .allocator = allocator>,
+    private denominator: Vec<u64, .A = A, .allocator = allocator>,
+}
+
+impl Recurrence<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    -- Return the shortest recurrence fitting this nonempty prefix. For a
+    -- sequence known to have order at most k, supplying 2k terms suffices.
+    pub fn fit(sample: Slice<u64>) -> !DecideAllocErr(alloc) !RecurrenceErr Self {
+        return error RecurrenceErr.EmptySample while sample.is_empty();
+        for i in 0usize..sample.len() {
+            if sample[i].* >= MOD {
+                return error RecurrenceErr.NonCanonical { position: i, value: sample[i].*, modulus: MOD }
+            }
+        }
+        let q = deliver_alloc<alloc>(synthesize<A, alloc>(sample))!;
+        let order = q.len() - 1usize;
+        if order > MAX_ORDER {
+            return error RecurrenceErr.OrderTooHigh { order: order, limit: MAX_ORDER }
+        }
+
+        -- Compute P = (Q A) mod x^order once inside quadratic synthesis.
+        let p = deliver_alloc<alloc>(zeros<A, alloc>(order))!;
+        for i in 0usize..order {
+            p[i].* = product_at(q.as_slice(), sample, i);
+        }
+        Self { numerator: p, denominator: q }
+    }
+
+    pub fn order(*self) -> usize = self.numerator.len();
+
+    -- Coefficients use one-based lags, a[n] = sum c[j] a[n-j].
+    pub fn coefficient(*self, lag: usize) -> ?u64 {
+        return null while lag == 0usize;
+        let value? = self.denominator.get(lag) else { return null; }
+        (MOD - value) % MOD
+    }
+
+    pub fn verify_invariants(*self, sample: Slice<u64>) -> bool {
+        let k = self.order();
+        return false while sample.is_empty() or k > sample.len() or k > MAX_ORDER;
+        let q = self.denominator.as_slice();
+        return false while q.len() != k + 1usize or q[0usize].* != 1u64;
+        for j in 1usize..=k {
+            return false while q[j].* >= MOD;
+        }
+        for i in 0usize..sample.len() {
+            return false while sample[i].* >= MOD;
+            let expected = if i < k { self.numerator[i].* } else { 0u64 }
+            return false while product_at(q, sample, i) != expected;
+        }
+        true
+    }
+
+    -- Bostan-Mori. The denominator stays even after multiplying by
+    -- Q(-x), so retain just the requested parity of the numerator.
+    pub fn try_nth(*self, index: u64) -> !AllocErr u64 {
+        let k = self.order();
+        return 0u64 while k == 0usize;
+        return self.numerator[0usize].* while index == 0u64;
+        let depth = (2usize * k).checked_ilog2().unwrap().as(usize) + 1usize;
+        let n = BitVec<64>.from_bit(depth).to_uint().as(usize);
+        let p = zeros<A, alloc>(n)!;
+        let q = zeros<A, alloc>(n)!;
+        for i in 0usize..k {
+            p[i].* = self.numerator[i].*;
+            q[i].* = self.denominator[i].*;
+        }
+        q[k].* = self.denominator[k].*;
+        var bits = index'bitvec;
+        while bits.any() {
+            products(p.as_slice(), q.as_slice());
+            let parity = bits[0].as(usize);
+            for i in 0usize..k {
+                p[i].* = p[2usize * i + parity].*;
+                q[i].* = q[2usize * i].*;
+            }
+            q[k].* = q[2usize * k].*;
+            p[k].* = 0u64;
+            for i in (k + 1usize)..n {
+                p[i].* = 0u64;
+                q[i].* = 0u64;
+            }
+            bits = bits.shr(1u32);
+        }
+        assert(q[0usize].* == 1u64);
+        p[0usize].*
+    }
+
+    pub fn nth(*self, index: u64) -> !DecideAllocErr(alloc) u64 {
+        deliver_alloc<alloc>(self.try_nth(index))
+    }
+}
+
+pub trait Extrapolate {
+    fn evaluate(sample: Slice<u64>, index: u64) -> !DecideAllocErr(allocator) !RecurrenceErr u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default;
+
+    ^attrs.comptime_phase
+    pure comptime fn bake(sample: meta.List<u64>, index: u64) -> u64;
+}
+
+pub struct Solver {}
+
+impl Extrapolate for Solver {
+    fn evaluate(sample: Slice<u64>, index: u64) -> !DecideAllocErr(allocator) !RecurrenceErr u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        let model = Recurrence<.A = A, .allocator = allocator>.fit(sample)!;
+        assert(model.verify_invariants(sample));
+        model.nth(index)!
+    }
+}

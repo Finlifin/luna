@@ -1,0 +1,11 @@
+use gc_ds_graphs.{TopTree, Total}
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let values = [0u64, 1u64];
+    let first = TopTree<Total>.build(values.as_slice());
+    let second = TopTree<Total>.build(values.as_slice());
+    let v = first.vertex<first.ref>(1usize).unwrap();
+    let _ = second.diameter<first.ref>(v);
+    0i32
+}

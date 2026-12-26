@@ -1,0 +1,137 @@
+use alg_019.{Grammar, Span}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+const SAMPLE: str = "abcabcabcabc";
+const PRIME: u128 = 2305843009213693951u128;
+
+pure comptime fn reference(text: str) -> u64 {
+    var h = 0u128;
+    for b in text.bytes() {
+        h = (257u128 * h + b.as(u128) + 1u128) % PRIME;
+    }
+    h.as(u64)
+}
+
+pub const EXPECTED: u64 = reference(SAMPLE);
+
+struct Example {}
+
+impl AllocationCase for Example {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        let bytes = Array<u8, 12>.from_fn(|i| SAMPLE.byte(i.as(u64)).unwrap());
+        let g = Grammar<.A = A, .allocator = allocator>.build(bytes.as_slice())!;
+        assert(g.verify_invariants() and g.len() == 12usize);
+        assert(g.branches() < g.len() - 1usize);
+        let full = g.span<g.ref>(0usize, g.len()).unwrap();
+        let x = g.span<g.ref>(1usize, 9usize).unwrap();
+        let y = g.span<g.ref>(4usize, 12usize).unwrap();
+        assert(g.same<g.ref>(x, y));
+        assert(Type.size_of(Span<g.ref, .A = A, .allocator = allocator>) == 2usize * Type.size_of(usize));
+        g.fingerprint<g.ref>(full)
+    }
+}
+
+struct Word {
+    bytes: Array<u8, 48>,
+    n: usize,
+    a: usize,
+    b: usize,
+    len: usize,
+}
+
+impl Draw for Word {
+    fn draw() -> #Random !TestErr Self {
+        let n = (Random()# % 49u64).as(usize);
+        let sigma = 1u64 + Random()# % 7u64;
+        let bytes = Array<u8, 48>.from_repeat(0u8);
+        for i in 0usize..n {
+            bytes[i].* = (Random()# % sigma).as(u8);
+        }
+        let len = Random()#.as(usize) % (n + 1usize);
+        let a = Random()#.as(usize) % (n + 1usize - len);
+        let b = Random()#.as(usize) % (n + 1usize - len);
+        Self { bytes: bytes, n: n, a: a, b: b, len: len }
+    }
+}
+
+struct Reply {
+    whole: u64,
+    part: u64,
+    equal: bool,
+}
+
+derive Clone, Copy, Eq for Reply;
+
+struct Compressed {
+    valid: bool,
+}
+
+impl NaiveOracle<Word, Reply> for Compressed {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, w: *Word) -> Reply {
+        let input = w.bytes.as_slice();
+        let g = Grammar.build(input.slice(0usize, w.n.*).unwrap());
+        self.valid.* = g.verify_invariants() and g.len() == w.n.*;
+        let full = g.span<g.ref>(0usize, w.n.*).unwrap();
+        let part = g.span<g.ref>(w.a.*, w.a.* + w.len.*).unwrap();
+        let left = g.span<g.ref>(w.a.*, w.a.* + w.len.*).unwrap();
+        let right = g.span<g.ref>(w.b.*, w.b.* + w.len.*).unwrap();
+        Reply { whole: g.fingerprint<g.ref>(full), part: g.fingerprint<g.ref>(part), equal: g.same<g.ref>(left, right) }
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct Direct {}
+
+impl NaiveOracle<Word, Reply> for Direct {
+    fn initial() -> Self = Self {}
+
+    fn apply(*self, w: *Word) -> Reply {
+        var whole = 0u128;
+        var part = 0u128;
+        var equal = true;
+        for i in 0usize..w.n.* {
+            whole = (whole * 257u128 + w.bytes[i].*.as(u128) + 1u128) % PRIME;
+        }
+        for i in 0usize..w.len.* {
+            let byte = w.bytes[w.a.* + i].*;
+            part = (part * 257u128 + byte.as(u128) + 1u128) % PRIME;
+            equal = equal and byte == w.bytes[w.b.* + i].*;
+        }
+        Reply { whole: whole.as(u64), part: part.as(u64), equal: equal }
+    }
+
+    fn verify_invariants(*self) -> bool = true;
+}
+
+pub fn run() -> u64 {
+    let scratch = scratch_bytes(16384usize);
+    assert(check_allocators(Example, scratch.as_slice()).unwrap() > 0usize);
+    let failure = check_oracle(Compressed, Direct, Word, Reply, .label = "ALG-019", .seed = 19u64).unwrap();
+    assert(failure matches null);
+    let value: u64 = Example.run();
+    assert(value == EXPECTED);
+    value
+}
+
+test substring_queries_without_expansion {
+    assert(run() == EXPECTED);
+}
+
+test empty_and_invalid_windows {
+    let g = Grammar.build(Slice<u8>.empty());
+    let empty = g.span<g.ref>(0usize, 0usize).unwrap();
+    assert(g.fingerprint<g.ref>(empty) == 0u64);
+    assert(g.span<g.ref>(0usize, 1usize) matches null);
+    assert(g.span<g.ref>(1usize, 0usize) matches null);
+}

@@ -1,0 +1,273 @@
+use alg_066.{Allocation, CopyPlan, Reg, RegErr, SplitPlan, Use, bit}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use meta;
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+const GRAPH: meta.List<u64> = [6, 5, 11, 4];
+const SOURCES: meta.List<usize> = [1, 2, 0, 2, 3];
+const STREAM: meta.List<usize> = [0, 1, 2, 0, 1, 0];
+
+-- The trace begins with two different values in two empty registers.
+pure comptime fn misses(i: usize, a: usize, b: usize) -> u64 {
+    if i == 6usize {
+        return 0u64;
+    }
+    let v = STREAM[i];
+    if v == a or v == b {
+        return misses(i + 1usize, a, b);
+    }
+    let x = misses(i + 1usize, v, b);
+    let y = misses(i + 1usize, a, v);
+    if x < y { x + 1u64 } else { y + 1u64 }
+}
+
+-- Enumerate cliques and count cycles by the least vertex on each
+-- orbit. An exchange saves one instruction per nontrivial cycle.
+pure comptime fn reference() -> u64 {
+    var width = 0u64;
+    for set in 0u8..16u8 {
+        var clique = true;
+        var n = 0u64;
+        for u in 0usize..4usize {
+            continue while set'bitvec[u] == 0;
+            n += 1u64;
+            for v in 0usize..4usize {
+                if u != v and set'bitvec[v] == 1 and GRAPH[u]'bitvec[v] == 0 {
+                    clique = false;
+                }
+            }
+        }
+        if clique and n > width {
+            width = n;
+        }
+    }
+    var moves = 5u64;
+    for i in 0usize..5usize {
+        var x = SOURCES[i];
+        for step in 0usize..5usize {
+            break while x <= i;
+            x = SOURCES[x];
+        }
+        if x == i {
+            moves -= 1u64;
+        }
+    }
+    width * 256u64 + moves * 16u64 + 2u64 + misses(2usize, STREAM[0], STREAM[1])
+}
+
+pub const EXPECTED: u64 = reference();
+
+struct Fixture {}
+
+fn exercise() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let graph = Array<u64, 4>.from_comptime_list(GRAPH);
+    let sources = Array<usize, 5>.from_comptime_list(SOURCES);
+    let stream = Array<usize, 6>.from_comptime_list(STREAM);
+    let uses = Array<Use, 6>.from_fn(|i| Use { value: stream[i].*, depth: 0u8 });
+    let colors = Allocation<.A = A, .allocator = alloc>.try_color(graph.as_slice())! {
+        RegErr.TooWide => abort(),
+        RegErr.BadEdge => abort(),
+        RegErr.NotChordal => abort(),
+        RegErr.InvalidRegister => abort(),
+    }
+    let moves = CopyPlan<.A = A, .allocator = alloc>.try_lower(sources.as_slice())! {
+        RegErr.TooWide => abort(),
+        RegErr.BadEdge => abort(),
+        RegErr.NotChordal => abort(),
+        RegErr.InvalidRegister => abort(),
+    }
+    let split = SplitPlan<.A = A, .allocator = alloc>.try_schedule(uses.as_slice(), 2usize)! {
+        RegErr.TooWide => abort(),
+        RegErr.BadEdge => abort(),
+        RegErr.NotChordal => abort(),
+        RegErr.InvalidRegister => abort(),
+    }
+    assert(colors.verify_invariants(graph.as_slice()));
+    assert(moves.verify_invariants(sources.as_slice()));
+    assert(split.verify_invariants(uses.as_slice(), 2usize));
+    assert(Type.size_of(?Reg) == Type.size_of(Reg));
+    let v = colors.value<colors.ref>(0usize).unwrap();
+    assert(colors.register<colors.ref>(v).number() < colors.count());
+    colors.count().as(u64) * 256u64 + moves.len().as(u64) * 16u64 + split.reloads().as(u64)
+}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(exercise<A, allocator>())
+    }
+}
+
+pub fn run() -> u64 {
+    let scratch = scratch_bytes(16384usize);
+    assert(check_allocators(Fixture, scratch.as_slice()).unwrap() > 0usize);
+    let failure = check_oracle(Planner, Direct, Case, u64, .label = "ALG-066", .seed = 66u64).unwrap();
+    assert(failure matches null);
+    let value: u64 = Fixture.run();
+    assert(value == EXPECTED);
+    value
+}
+
+test allocation_and_shuffles {
+    assert(run() == EXPECTED);
+}
+
+-- Exhaust the state graph of four named registers. Edges are all moves
+-- and exchanges, including destructive ones and operations on duplicates.
+fn distances() -> Array<?u8, 256> {
+    let cost = Array<?u8, 256>.from_repeat(null);
+    let queue = Array<u8, 256>.from_repeat(0u8);
+    let initial = 0usize + 4usize + 32usize + 192usize;
+    cost[initial].* = 0u8;
+    queue[0usize].* = initial.as(u8);
+    var count = 1usize;
+    var head = 0usize;
+    let place: Array<usize, 4> = [1, 4, 16, 64];
+    while head < count {
+        let x = queue[head].*.as(usize);
+        head += 1usize;
+        for a in 0usize..4usize {
+            for b in 0usize..4usize {
+                continue while a == b;
+                let va = x / place[a].* % 4usize;
+                let vb = x / place[b].* % 4usize;
+                let moved = x - va * place[a].* + vb * place[a].*;
+                let swapped = moved - vb * place[b].* + va * place[b].*;
+                for k in 0usize..2usize {
+                    let y = if k == 0usize { moved } else { swapped }
+                    if cost[y].* == null {
+                        cost[y].* = cost[x].*.unwrap() + 1u8;
+                        queue[count].* = y.as(u8);
+                        count += 1usize;
+                    }
+                }
+            }
+        }
+    }
+    assert(count == 256usize);
+    cost
+}
+
+fn decode(x: usize) -> Array<usize, 4> = [x % 4usize, x / 4usize % 4usize, x / 16usize % 4usize, x / 64usize];
+
+test shortest_copy_programs {
+    let costs = distances();
+    for x in 0usize..256usize {
+        let args = decode(x);
+        let plan = CopyPlan.lower(args.as_slice()).unwrap();
+        assert(plan.verify_invariants(args.as_slice()));
+        assert(plan.len() == costs[x].*.unwrap().as(usize));
+    }
+}
+
+struct Case {
+    intervals: Array<usize, 12>,
+    transfer: usize,
+    trace: Array<usize, 8>,
+}
+
+impl Draw for Case {
+    fn draw() -> #Random !TestErr Self {
+        let intervals = Array<usize, 12>.from_repeat(0usize);
+        let trace = Array<usize, 8>.from_repeat(0usize);
+        for i in 0usize..12usize {
+            intervals[i].* = Random()#.as(usize) % 12usize;
+        }
+        for i in 0usize..8usize {
+            trace[i].* = Random()#.as(usize) % 4usize;
+        }
+        Self { intervals: intervals, transfer: Random()#.as(usize) % 256usize, trace: trace }
+    }
+}
+
+impl Case {
+    fn left(*self, i: usize) -> usize = self.intervals[i].*.min(self.intervals[i + 6usize].*);
+    fn right(*self, i: usize) -> usize = self.intervals[i].*.max(self.intervals[i + 6usize].*);
+}
+
+struct Planner {
+    valid: bool,
+}
+
+impl NaiveOracle<Case, u64> for Planner {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, c: *Case) -> u64 {
+        let graph = Array<u64, 6>.from_repeat(0u64);
+        for i in 0usize..6usize {
+            for j in 0usize..6usize {
+                if i != j and c.left(i) <= c.right(j) and c.left(j) <= c.right(i) {
+                    graph[i].* = (graph[i].*'bitvec or bit(j)'bitvec).as(u64);
+                }
+            }
+        }
+        let colors = Allocation.color(graph.as_slice()).unwrap();
+        let args = decode(c.transfer.*);
+        let moves = CopyPlan.lower(args.as_slice()).unwrap();
+        let uses = Array<Use, 8>.from_fn(|i| Use { value: c.trace[i].*, depth: 0u8 });
+        let split = SplitPlan.schedule(uses.as_slice(), 2usize).unwrap();
+        self.valid.* =
+            colors.verify_invariants(graph.as_slice())
+                and moves.verify_invariants(args.as_slice())
+                and split.verify_invariants(uses.as_slice(), 2usize);
+        colors.count().as(u64) * 256u64 + moves.len().as(u64) * 16u64 + split.reloads().as(u64)
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct Direct {
+    costs: Array<?u8, 256>,
+}
+
+-- Enumerate every eviction choice. Unoccupied slots are
+-- represented by absence, never an extra program value.
+fn minimum(c: *Case, i: usize, a: ?usize, b: ?usize) -> usize {
+    return 0usize while i == 8usize;
+    let v = c.trace[i].*;
+    if a == v or b == v {
+        return minimum(c, i + 1usize, a, b);
+    }
+    1usize + minimum(c, i + 1usize, v, b).min(minimum(c, i + 1usize, a, v))
+}
+
+impl NaiveOracle<Case, u64> for Direct {
+    fn initial() -> Self = Self { costs: distances() }
+
+    fn apply(*self, c: *Case) -> u64 {
+        var peak = 0usize;
+        for t in 0usize..12usize {
+            var live = 0usize;
+            for i in 0usize..6usize {
+                if c.left(i) <= t and t <= c.right(i) {
+                    live += 1usize;
+                }
+            }
+            peak = peak.max(live);
+        }
+        peak.as(u64) * 256u64 + self.costs[c.transfer.*].*.unwrap().as(u64) * 16u64 + minimum(c, 0usize, null, null).as(u64)
+    }
+
+    fn verify_invariants(*self) -> bool = self.costs[228usize].* == 0u8;
+}
+
+test weighted_depth_and_invalid_graphs {
+    let trace: Array<usize, 5> = [0, 1, 2, 0, 1];
+    let uses = Array<Use, 5>.from_fn(|i| Use { value: trace[i].*, depth: if i == 4usize { 3u8 } else { 0u8 } });
+    let plan = SplitPlan.schedule(uses.as_slice(), 2usize).unwrap();
+    assert(plan.verify_invariants(uses.as_slice(), 2usize));
+    assert(plan.access(2usize).unwrap().evicted.unwrap().number() == 0usize);
+    let cycle: Array<u64, 4> = [10, 5, 10, 5];
+    let asymmetric: Array<u64, 2> = [2, 0];
+    assert(Allocation.color(cycle.as_slice()) matches error RegErr.NotChordal);
+    assert(Allocation.color(asymmetric.as_slice()) matches error RegErr.BadEdge);
+    let full = Array<u64, 64>.from_fn(|i| u64.MAX'bitvec.xor(bit(i)'bitvec).as(u64));
+    let all = Allocation.color(full.as_slice()).unwrap();
+    assert(all.count() == 64usize and all.verify_invariants(full.as_slice()));
+}

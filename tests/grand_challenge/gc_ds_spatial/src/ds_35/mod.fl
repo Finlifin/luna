@@ -1,0 +1,357 @@
+pub use action.{Action, Track}
+use soa_kit.{SoaRecord, SoaVec}
+use std.prelude.*;
+pub use suite.{EXPECTED, run}
+
+pub enum Edit {
+    add,
+    chmin,
+    chmax,
+    assign,
+}
+
+derive Clone, Copy, Eq for Edit;
+
+pub struct Statistics {
+    pub lo: i64,
+    pub hi: i64,
+    pub sum: i128,
+    pub lowest: i64,
+    pub highest: i64,
+}
+
+derive Clone, Copy, Eq for Statistics;
+
+struct Summary {
+    stats: Statistics,
+    second_lo: i64,
+    second_hi: i64,
+    minima: usize,
+    maxima: usize,
+}
+
+derive Clone, Copy, Eq, SoaRecord for Summary;
+
+impl Summary {
+    fn flat(x: i64, n: usize) -> Self {
+        Self {
+            stats: Statistics { lo: x, hi: x, sum: x.as(i128) * n.as(i128), lowest: x, highest: x },
+            second_lo: x,
+            second_hi: x,
+            minima: n,
+            maxima: n,
+        }
+    }
+
+    fn merge(self, b: Self) -> Self {
+        let lo = self.stats.lo.min(b.stats.lo);
+        let hi = self.stats.hi.max(b.stats.hi);
+        var a = Self {
+            stats: Statistics {
+                lo: lo,
+                hi: hi,
+                sum: self.stats.sum + b.stats.sum,
+                lowest: self.stats.lowest.min(b.stats.lowest),
+                highest: self.stats.highest.max(b.stats.highest),
+            },
+            second_lo: hi,
+            second_hi: lo,
+            minima: 0usize,
+            maxima: 0usize,
+        }
+        a.absorb(self);
+        a.absorb(b);
+        a
+    }
+
+    fn absorb(*self, b: Self) {
+        if b.stats.lo == self.stats.lo.* {
+            self.minima.* += b.minima;
+            if b.stats.hi > b.stats.lo {
+                self.second_lo.* = self.second_lo.*.min(b.second_lo);
+            }
+        } else {
+            self.second_lo.* = self.second_lo.*.min(b.stats.lo);
+        }
+        if b.stats.hi == self.stats.hi.* {
+            self.maxima.* += b.maxima;
+            if b.stats.hi > b.stats.lo {
+                self.second_hi.* = self.second_hi.*.max(b.second_hi);
+            }
+        } else {
+            self.second_hi.* = self.second_hi.*.max(b.stats.hi);
+        }
+    }
+
+    fn valid(self, n: usize) -> bool {
+        let s = self.stats;
+        return false while s.lo < s.lowest or s.hi > s.highest or s.lo > s.hi;
+        if s.lo == s.hi {
+            return self.minima == n
+                and self.maxima == n
+                and self.second_lo == s.lo
+                and self.second_hi == s.hi
+                and s.sum == n.as(i128) * s.lo.as(i128);
+        }
+        self.minima > 0usize
+            and self.maxima > 0usize
+            and self.minima + self.maxima <= n
+            and s.lo < self.second_lo
+            and self.second_lo <= s.hi
+            and s.lo <= self.second_hi
+            and self.second_hi < s.hi
+    }
+}
+
+-- A pending action preserves three ordered cohorts until assignment.
+-- The assignment makes their final values identical but earlier extrema
+-- still differ, so all three tracks must survive until propagation.
+struct Lazy {
+    low: Track,
+    high: Track,
+    middle: Track,
+    active: bool,
+}
+
+derive Clone, Copy, SoaRecord for Lazy;
+
+impl Lazy {
+    fn all(t: Track) -> Self = Self { low: t, high: t, middle: t, active: true }
+
+    fn empty() -> Self {
+        var x = Self.all(Track.shift(0i64));
+        x.active = false;
+        x
+    }
+
+    fn then(self, b: Self) -> Self {
+        Self { low: self.low.then(b.low), high: self.high.then(b.high), middle: self.middle.then(b.middle), active: true }
+    }
+
+    fn select(self, lo: i64, hi: i64, x: i64) -> Track {
+        return self.low while x == lo;
+        return self.high while x == hi;
+        self.middle
+    }
+
+    fn project(self, lo: i64, hi: i64, s: Statistics) -> Self {
+        let l = self.select(lo, hi, s.lo);
+        return Self.all(l) while s.lo == s.hi;
+        Self { low: l, high: self.select(lo, hi, s.hi), middle: self.middle, active: true }
+    }
+}
+
+-- A slot view distinguishes untouched and pending nodes without reading
+-- the three history columns until a partial descent actually needs them.
+pub struct Beats
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private hot: SoaVec<Lazy, .A = A, .allocator = allocator>,
+    private cold: SoaVec<Summary, .A = A, .allocator = allocator>,
+    private size: usize,
+}
+
+struct Pending where A :- Allocator, quote alloc: lift *A, quote owner: *Beats<.A = A, .allocator = alloc> {
+    index: u32,
+}
+
+enum Kind {
+    clean,
+    tagged,
+}
+
+derive Clone, Copy, Eq for Kind;
+
+pure comptime fn Payload(tag: Symbol) -> Type {
+    tag match {
+        .clean => void,
+        .tagged => Lazy,
+        _ => NoReturn,
+    }
+}
+
+impl VariantPatternView for Pending<A, alloc, owner> where A :- Allocator, quote alloc: lift *A, quote owner: *Beats<.A = A, .allocator = alloc> {
+    assoc Tag: Type = Kind;
+    assoc View: pure comptime fn(Symbol) -> Type = Payload;
+
+    fn variant_pattern_view_tag(*self) -> Kind {
+        if owner.hot.col_get(.active, self.index.*.as(usize)).unwrap() { .tagged } else { .clean }
+    }
+
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
+        inline if tag == .tagged { owner.hot.get(self.index.*.as(usize)).unwrap() } else { () }
+    }
+}
+
+-- The row cannot change during either projection.
+unsafe impl StableVariantPatternView
+    for Pending<A, alloc, owner> where A :- Allocator, quote alloc: lift *A, quote owner: *Beats<.A = A, .allocator = alloc> {}
+
+impl Beats<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn new(values: Slice<i32>) -> !DecideAllocErr(alloc) Self {
+        deliver_alloc<alloc>(Self.try_new(values))
+    }
+
+    pub fn try_new(values: Slice<i32>) -> !AllocErr Self {
+        let n = values.len();
+        return error AllocErr.InvalidLayout while n > 0x3FFF_FFFFusize;
+        let tree = Self { hot: SoaVec<Lazy, .A = A, .allocator = alloc>.new(), cold: SoaVec<Summary, .A = A, .allocator = alloc>.new(), size: n }
+        tree.hot.try_reserve(4usize * n)!;
+        tree.cold.try_reserve(4usize * n)!;
+        for i in 0usize..(4usize * n) {
+            tree.hot.try_push(Lazy.empty())!;
+            tree.cold.try_push(Summary.flat(0i64, 0usize))!;
+        }
+        if n > 0usize {
+            tree.build(1usize, 0usize, n, values);
+        }
+        tree
+    }
+
+    fn build(*self, i: usize, l: usize, r: usize, a: Slice<i32>) {
+        if r - l == 1usize {
+            assert(self.cold.set(i, Summary.flat(a[l].*.as(i64), 1usize)));
+            return;
+        }
+        let m = (l + r) / 2usize;
+        self.build(i * 2usize, l, m, a);
+        self.build(i * 2usize + 1usize, m, r, a);
+        self.pull(i);
+    }
+
+    fn row(*self, i: usize) -> Summary = self.cold.get(i).unwrap();
+
+    fn pull(*self, i: usize) {
+        assert(self.cold.set(i, self.row(i * 2usize).merge(self.row(i * 2usize + 1usize))));
+    }
+
+    fn apply(*self, i: usize, n: usize, t: Lazy) {
+        let a = self.row(i);
+        let s = a.stats;
+        let low = t.low.value(s.lo);
+        let high = t.high.value(s.hi);
+        var b = Summary.flat(low, n);
+        if low != high {
+            b = a;
+            b.stats.lo = low;
+            b.stats.hi = high;
+            let middle = n - a.minima - a.maxima;
+            b.stats.sum +=
+                (low.as(i128) - s.lo.as(i128)) * a.minima.as(i128)
+                    + (high.as(i128) - s.hi.as(i128)) * a.maxima.as(i128)
+                    + t.middle.delta.as(i128) * middle.as(i128);
+            b.second_lo = if a.second_lo == s.hi { high } else { t.middle.value(a.second_lo) }
+            b.second_hi = if a.second_hi == s.lo { low } else { t.middle.value(a.second_hi) }
+        }
+        b.stats.lowest = s.lowest.min(t.low.lowest(s.lo));
+        b.stats.highest = s.highest.max(t.high.highest(s.hi));
+        assert(self.cold.set(i, b));
+        if n > 1usize {
+            assert(self.hot.set(i, self.hot.get(i).unwrap().then(t)));
+        }
+    }
+
+    fn push(*self, i: usize, l: usize, m: usize, r: usize) {
+        let view = Pending<A, alloc, self> { index: i.as(u32) }
+        view match {
+            .clean => (),
+            .tagged(t) => {
+                let left = self.row(i * 2usize).stats;
+                let right = self.row(i * 2usize + 1usize).stats;
+                let lo = left.lo.min(right.lo);
+                let hi = left.hi.max(right.hi);
+                self.apply(i * 2usize, m - l, t.project(lo, hi, left));
+                self.apply(i * 2usize + 1usize, r - m, t.project(lo, hi, right));
+                assert(self.hot.set(i, Lazy.empty()));
+            },
+        }
+    }
+
+    pub fn update(*self, start: usize, end: usize, edit: Edit, value: i32) -> bool {
+        return false while start > end or end > self.size.*;
+        if start < end {
+            self.change(1usize, 0usize, self.size.*, start, end, edit, value.as(i64));
+        }
+        true
+    }
+
+    fn change(*self, i: usize, l: usize, r: usize, start: usize, end: usize, edit: Edit, x: i64) {
+        let a = self.row(i);
+        let lo = a.stats.lo;
+        let hi = a.stats.hi;
+        return while (edit == .chmin and x >= hi) or (edit == .chmax and x <= lo);
+        if start <= l and r <= end {
+            if edit == .assign or (edit == .chmin and x <= lo) or (edit == .chmax and x >= hi) {
+                self.apply(i, r - l, Lazy.all(Track.set(x)));
+                return;
+            }
+            if edit == .add {
+                self.apply(i, r - l, Lazy.all(Track.shift(x)));
+                return;
+            }
+            if edit == .chmin and x > a.second_hi {
+                var cap = Lazy.all(Track.shift(0i64));
+                cap.high = Track.shift(x - hi);
+                self.apply(i, r - l, cap);
+                return;
+            }
+            if edit == .chmax and x < a.second_lo {
+                var raise = Lazy.all(Track.shift(0i64));
+                raise.low = Track.shift(x - lo);
+                self.apply(i, r - l, raise);
+                return;
+            }
+        }
+        let m = (l + r) / 2usize;
+        self.push(i, l, m, r);
+        if start < m {
+            self.change(i * 2usize, l, m, start, end, edit, x);
+        }
+        if end > m {
+            self.change(i * 2usize + 1usize, m, r, start, end, edit, x);
+        }
+        self.pull(i);
+    }
+
+    pub fn query(*self, start: usize, end: usize) -> ?Statistics {
+        return null while start >= end or end > self.size.*;
+        self.collect(1usize, 0usize, self.size.*, start, end).stats
+    }
+
+    fn collect(*self, i: usize, l: usize, r: usize, start: usize, end: usize) -> Summary {
+        return self.row(i) while start <= l and r <= end;
+        let m = (l + r) / 2usize;
+        self.push(i, l, m, r);
+        return self.collect(i * 2usize, l, m, start, end) while end <= m;
+        return self.collect(i * 2usize + 1usize, m, r, start, end) while start >= m;
+        self.collect(i * 2usize, l, m, start, end).merge(self.collect(i * 2usize + 1usize, m, r, start, end))
+    }
+
+    -- Restore pending actions after verification so testing never forces
+    -- future edits onto a fully materialized tree.
+    fn verify(*self, i: usize, l: usize, r: usize) -> bool {
+        let a = self.row(i);
+        return false while not a.valid(r - l);
+        return true while r - l == 1usize;
+        let m = (l + r) / 2usize;
+        let j = 2usize * i;
+        let k = j + 1usize;
+        let tag = self.hot.get(i).unwrap();
+        let x = self.row(j);
+        let y = self.row(k);
+        let tx = self.hot.get(j).unwrap();
+        let ty = self.hot.get(k).unwrap();
+        self.push(i, l, m, r);
+        let ok = self.row(j).merge(self.row(k)) == a and self.verify(j, l, m) and self.verify(k, m, r);
+        assert(self.hot.set(i, tag) and self.hot.set(j, tx) and self.hot.set(k, ty));
+        assert(self.cold.set(j, x) and self.cold.set(k, y));
+        ok
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        self.size.* == 0usize or self.verify(1usize, 0usize, self.size.*)
+    }
+}

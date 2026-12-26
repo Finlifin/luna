@@ -1,0 +1,622 @@
+use soa_kit.{SoaRecord, SoaVec}
+use std.mem.{Id, alloc_effect, deliver_domain_alloc}
+use std.prelude.*;
+pub use codec.PageFrame;
+pub use suite.{EXPECTED, run}
+
+pub enum PageErr {
+    InvalidOrder,
+    DiskFull { needed: usize, limit: usize },
+    Checksum { page: usize },
+    Malformed { page: usize },
+}
+
+derive Clone, Copy, Eq, Debug for PageErr;
+
+pub enum Change {
+    upsert(u64),
+    delete,
+    add_delta(u64),
+}
+
+derive Clone, Copy, Eq for Change;
+
+pub effect MergeDelta(old: ?u64, delta: u64) -> u64;
+
+struct Message {
+    key: u32,
+    kind: u8,
+    value: u64,
+}
+
+derive Clone, Copy, SoaRecord for Message;
+
+impl Message {
+    fn of(key: u32, change: Change) -> Self {
+        change match {
+            .upsert(x) => Self { key: key, kind: 1u8, value: x },
+            .delete => Self { key: key, kind: 2u8, value: 0u64 },
+            .add_delta(d) => Self { key: key, kind: 3u8, value: d },
+        }
+    }
+
+    fn apply(self, old: ?u64) -> #MergeDelta ?u64 {
+        return self.value while self.kind == 1u8;
+        return null while self.kind == 2u8;
+        MergeDelta(old, self.value)#
+    }
+}
+
+struct Node {
+    low: u32,
+    level: u8,
+    children: usize,
+    count: usize,
+}
+
+derive Clone, Copy, SoaRecord for Node;
+
+struct State {
+    second: bool,
+    dirty: bool,
+    previous: ?u32,
+}
+
+derive Clone, Copy for State;
+
+struct Edge {
+    low: u32,
+    id: u32,
+}
+
+derive Clone, Copy for Edge;
+
+pure fn capacity(order: usize) -> n: usize
+where
+    requires order >= 4usize and order <= 15usize,
+    ensures n >= 16usize and n <= 225usize,
+{
+    order * order
+}
+
+pub struct BufferedTree
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private nodes: SoaVec<Node, .A = A, .allocator = allocator>,
+    private items: SoaVec<Message, .A = A, .allocator = allocator>,
+    private extra: Vec<u32, .A = A, .allocator = allocator>,
+    private states: Vec<State, .A = A, .allocator = allocator>,
+    private order: usize,
+    private capacity: usize,
+    private limit: usize,
+    private root: u32,
+    private pending: ?u32,
+    private batches: usize,
+    private cascade: usize,
+}
+
+impl BufferedTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn new(order: usize, limit: usize) -> !DecideAllocErr(alloc) !PageErr Self {
+        deliver_domain_alloc<alloc>(PageErr, Self.try_new(order, limit))
+    }
+
+    pub fn try_new(order: usize, limit: usize) -> ![AllocErr, PageErr] Self {
+        return error PageErr.InvalidOrder while order < 4usize or order > 15usize or limit > u32.MAX.as(usize);
+        let tree = Self {
+            nodes: SoaVec<Node, .A = A, .allocator = alloc>.new(),
+            items: SoaVec<Message, .A = A, .allocator = alloc>.new(),
+            extra: Vec<u32, .A = A, .allocator = alloc>.new(),
+            states: Vec<State, .A = A, .allocator = alloc>.new(),
+            order: order,
+            capacity: capacity(order),
+            limit: limit,
+            root: 0u32,
+            pending: null,
+            batches: 0usize,
+            cascade: 0usize,
+        }
+        let _ = tree.create(0u32, 0u8)!;
+        tree
+    }
+
+    pub fn pages(*self) -> usize = self.states.len();
+    pub fn height(*self) -> usize = self.node(self.root.*).level.as(usize) + 1usize;
+    pub fn flushes(*self) -> usize = self.batches.*;
+    pub fn max_cascade(*self) -> usize = self.cascade.*;
+
+    fn create(*self, low: u32, level: u8) -> ![AllocErr, PageErr] u32 {
+        let id = self.pages();
+        return error PageErr.DiskFull { needed: id + 1usize, limit: self.limit.* } while id >= self.limit.*;
+        let words = (self.order.* + 1usize) * 4usize;
+        let records = (self.capacity.* + 1usize) * 2usize;
+        self.nodes.try_reserve(2usize)!;
+        self.items.try_reserve(records)!;
+        self.extra.try_reserve(words)!;
+        self.states.try_reserve(1usize)!;
+        for i in 0usize..2usize {
+            self.nodes.try_push(Node { low: low, level: level, children: 0usize, count: 0usize })!;
+        }
+        for i in 0usize..records {
+            self.items.try_push(Message { key: 0u32, kind: 0u8, value: 0u64 })!;
+        }
+        for i in 0usize..words {
+            self.extra.try_push(0u32)!;
+        }
+        self.states.try_push(State { second: false, dirty: false, previous: null })!;
+        id.as(u32)
+    }
+
+    fn slot(*self, id: u32) -> usize {
+        id.as(usize) * 2usize + if self.states[id.as(usize)].second.* { 1usize } else { 0usize }
+    }
+
+    fn node(*self, id: u32) -> Node = self.nodes.get(self.slot(id)).unwrap();
+
+    fn put(*self, id: u32, node: Node) {
+        let _ = self.nodes.set(self.slot(id), node);
+    }
+
+    fn index(*self, id: u32, i: usize) -> usize = self.slot(id) * (self.capacity.* + 1usize) + i;
+    fn item(*self, id: u32, i: usize) -> Message = self.items.get(self.index(id, i)).unwrap();
+
+    fn store(*self, id: u32, i: usize, m: Message) {
+        let _ = self.items.set(self.index(id, i), m);
+    }
+
+    fn offset(*self, id: u32, i: usize) -> usize = (self.slot(id) * (self.order.* + 1usize) + i) * 2usize;
+
+    fn edge(*self, id: u32, i: usize) -> Edge {
+        let at = self.offset(id, i);
+        Edge { low: self.extra[at].*, id: self.extra[at + 1usize].* }
+    }
+
+    fn link(*self, id: u32, i: usize, e: Edge) {
+        let at = self.offset(id, i);
+        self.extra[at].* = e.low;
+        self.extra[at + 1usize].* = e.id;
+    }
+
+    -- Copy only the live prefix on the first write to each page in
+    -- this cascade. Dirty pages form an intrusive undo list.
+    fn touch(*self, id: u32) {
+        let state = self.states[id.as(usize)].*;
+        return while state.dirty;
+        let old = self.slot(id);
+        let node = self.node(id);
+        let next = State { second: not state.second, dirty: true, previous: self.pending.* }
+        self.states[id.as(usize)].* = next;
+        self.pending.* = id;
+        self.put(id, node);
+        for i in 0usize..node.count {
+            let m = self.items.get(old * (self.capacity.* + 1usize) + i).unwrap();
+            self.store(id, i, m);
+        }
+        for i in 0usize..node.children {
+            let at = (old * (self.order.* + 1usize) + i) * 2usize;
+            self.link(id, i, Edge { low: self.extra[at].*, id: self.extra[at + 1usize].* });
+        }
+    }
+
+    fn finish(*self, commit: bool, base: usize) {
+        while self.pending.* != null {
+            let id = self.pending.*.unwrap().as(usize);
+            let state = self.states[id].*;
+            self.pending.* = state.previous;
+            self.states[id].* = State { second: if commit { state.second } else { not state.second }, dirty: false, previous: null }
+        }
+        if not commit {
+            self.nodes.truncate(base * 2usize);
+            self.items.truncate(base * (self.capacity.* + 1usize) * 2usize);
+            self.extra.truncate(base * (self.order.* + 1usize) * 4usize);
+            self.states.truncate(base);
+        }
+    }
+
+    fn route(*self, id: u32, key: u32) -> usize {
+        var l = 0usize;
+        var h = self.node(id).children;
+        while l + 1usize < h {
+            let m = (l + h) / 2usize;
+            if self.edge(id, m).low <= key {
+                l = m;
+            } else {
+                h = m;
+            }
+        }
+        l
+    }
+
+    fn search(*self, id: u32, key: u32) -> usize {
+        var l = 0usize;
+        var h = self.node(id).count;
+        while l < h {
+            let m = (l + h) / 2usize;
+            if self.item(id, m).key < key {
+                l = m + 1usize;
+            } else {
+                h = m;
+            }
+        }
+        l
+    }
+
+    fn read(*self, id: u32, key: u32) -> #MergeDelta ?u64 {
+        let node = self.node(id);
+        if node.level == 0u8 {
+            let i = self.search(id, key);
+            return null while i == node.count or self.item(id, i).key != key;
+            return self.item(id, i).value;
+        }
+        let child = self.edge(id, self.route(id, key)).id;
+        var value = self.read(child, key)#;
+        for i in 0usize..node.count {
+            let m = self.item(id, i);
+            if m.key == key {
+                value = m.apply(value)#;
+            }
+        }
+        value
+    }
+
+    pub fn get(*self, key: u32) -> #MergeDelta ?u64 = self.read(self.root.*, key)#;
+
+    fn apply_leaf(*self, id: u32, m: Message) -> #MergeDelta void {
+        var node = self.node(id);
+        let i = self.search(id, m.key);
+        let present = i < node.count and self.item(id, i).key == m.key;
+        var old: ?u64 = null;
+        if present {
+            old = self.item(id, i).value;
+        }
+        let value = m.apply(old)#;
+        if value == null {
+            return while not present;
+            node.count -= 1usize;
+            for j in i..node.count {
+                self.store(id, j, self.item(id, j + 1usize));
+            }
+        } else {
+            if not present {
+                var j = node.count;
+                while j > i {
+                    self.store(id, j, self.item(id, j - 1usize));
+                    j -= 1usize;
+                }
+                node.count += 1usize;
+            }
+            self.store(id, i, Message { key: m.key, kind: 1u8, value: value });
+        }
+        self.put(id, node);
+    }
+
+    fn split(*self, id: u32) -> ![AllocErr, PageErr] Edge {
+        var left = self.node(id);
+        let leaf = left.level == 0u8;
+        let middle = if leaf { left.count / 2usize } else { left.children / 2usize }
+        let low = if leaf { self.item(id, middle).key } else { self.edge(id, middle).low }
+        let sibling = self.create(low, left.level)!;
+        var right = self.node(sibling);
+        if not leaf {
+            for i in middle..left.children {
+                self.link(sibling, i - middle, self.edge(id, i));
+            }
+            right.children = left.children - middle;
+            left.children = middle;
+        }
+        let n = left.count;
+        left.count = 0usize;
+        for i in 0usize..n {
+            let m = self.item(id, i);
+            if m.key < low {
+                self.store(id, left.count, m);
+                left.count += 1usize;
+            } else {
+                self.store(sibling, right.count, m);
+                right.count += 1usize;
+            }
+        }
+        self.put(id, left);
+        self.put(sibling, right);
+        Edge { low: low, id: sibling }
+    }
+
+    fn append(*self, id: u32, m: Message) {
+        var node = self.node(id);
+        self.store(id, node.count, m);
+        node.count += 1usize;
+        self.put(id, node);
+    }
+
+    fn receive(*self, id: u32, m: Message, depth: usize) -> #MergeDelta ![AllocErr, PageErr] ?Edge {
+        self.touch(id);
+        if self.node(id).level == 0u8 {
+            self.apply_leaf(id, m)#;
+            return null while self.node(id).count <= self.capacity.*;
+        } else {
+            self.append(id, m);
+            return null while self.node(id).count < self.capacity.*;
+            self.flush(id, depth)#!;
+            return null while self.node(id).children <= self.order.*;
+        }
+        let right = self.split(id)!;
+        right
+    }
+
+    -- Capture the original routing interval. Child splits can subdivide
+    -- it as we go, but must never reorder messages for a single key.
+    fn flush(*self, id: u32, depth: usize) -> #MergeDelta ![AllocErr, PageErr] void {
+        self.batches.* += 1usize;
+        self.cascade.* = self.cascade.*.max(depth);
+        let sizes = Array<usize, 15>.from_repeat(0usize);
+        var node = self.node(id);
+        var best = 0usize;
+        for i in 0usize..node.count {
+            let r = self.route(id, self.item(id, i).key);
+            sizes[r].* += 1usize;
+            if sizes[r].* > sizes[best].* {
+                best = r;
+            }
+        }
+        let low = self.edge(id, best).low.as(u64);
+        let high = if best + 1usize == node.children { 4294967296u64 } else { self.edge(id, best + 1usize).low.as(u64) }
+        var keep = 0usize;
+        for i in 0usize..node.count {
+            let m = self.item(id, i);
+            if node.children > self.order.* or m.key.as(u64) < low or m.key.as(u64) >= high {
+                self.store(id, keep, m);
+                keep += 1usize;
+                continue;
+            }
+            let index = self.route(id, m.key);
+            let child = self.edge(id, index).id;
+            let right = self.receive(child, m, depth + 1usize)#!;
+            if right != null {
+                var j = node.children;
+                while j > index + 1usize {
+                    self.link(id, j, self.edge(id, j - 1usize));
+                    j -= 1usize;
+                }
+                self.link(id, index + 1usize, right);
+                node.children += 1usize;
+                self.put(id, node);
+            }
+        }
+        node.count = keep;
+        self.put(id, node);
+    }
+
+    fn insert(*self, m: Message) -> #MergeDelta ![AllocErr, PageErr] u32 {
+        let root = self.root.*;
+        let right = self.receive(root, m, 1usize)#!;
+        return root while right == null;
+        let parent = self.create(0u32, self.node(root).level + 1u8)!;
+        var node = self.node(parent);
+        node.children = 2usize;
+        self.put(parent, node);
+        self.link(parent, 0usize, Edge { low: 0u32, id: root });
+        self.link(parent, 1usize, right.unwrap());
+        parent
+    }
+
+    pub spec fn write_effect(*self, allocator: *A) -> MemoryEffect {
+        modify(self)
+            and system()
+            and alloc_effect(allocator)
+            and kill(self.nodes.buffer())
+            and kill(self.items.buffer())
+            and kill(self.extra.buffer())
+            and kill(self.states.buffer())
+    }
+
+    pub fn try_write(*self, key: u32, change: Change) -> #MergeDelta ![AllocErr, PageErr] void
+    where
+        outcomes self.write_effect(alloc),
+    {
+        let m = Message.of(key, change);
+        let root = self.node(self.root.*);
+        if root.level != 0u8 and root.count + 1usize < self.capacity.* {
+            self.append(self.root.*, m);
+            return;
+        }
+        let base = self.pages();
+        let batches = self.batches.*;
+        let cascade = self.cascade.*;
+        let next = self.insert(m)#;
+        let id = next! {
+            _ as reason => {
+                self.finish(false, base);
+                self.batches.* = batches;
+                self.cascade.* = cascade;
+                return error reason;
+            },
+        }
+        self.finish(true, base);
+        self.root.* = id;
+    }
+
+    pub fn write(*self, key: u32, change: Change) -> #MergeDelta !DecideAllocErr(alloc) !PageErr void
+    where
+        outcomes self.write_effect(alloc),
+    {
+        deliver_domain_alloc<alloc>(PageErr, self.try_write(key, change)#)
+    }
+
+    pub fn page(*self, id: usize) -> ?PageHandle<owner, .A = A, .allocator = alloc>
+    where
+        quote owner: *BufferedTree<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        return null while id >= self.pages();
+        PageHandle<owner, .A = A, .allocator = alloc> { id: id.as(u32) }
+    }
+
+    pub fn buffered(*self, h: PageHandle<owner, .A = A, .allocator = alloc>) -> usize
+    where
+        quote owner: *BufferedTree<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        h match {
+            .leaf => 0usize,
+            .branch(id) => self.node(id).count,
+        }
+    }
+
+    fn validate(*self, id: u32, level: u8, low: u64, high: u64) -> ?usize {
+        return null while id.as(usize) >= self.pages() or high <= low;
+        let node = self.node(id);
+        return null while node.level != level or node.low.as(u64) != low or node.count > self.capacity.*;
+        for i in 0usize..node.count {
+            let m = self.item(id, i);
+            return null while m.key.as(u64) < low or m.key.as(u64) >= high;
+            return null while m.kind < 1u8 or m.kind > 3u8 or (m.kind == 2u8 and m.value != 0u64);
+            return null while level == 0u8 and (m.kind != 1u8 or (i > 0usize and m.key <= self.item(id, i - 1usize).key));
+        }
+        if level == 0u8 {
+            return null while node.children != 0usize;
+            return 1usize;
+        }
+        return null while node.children < 2usize or node.children > self.order.* or node.count >= self.capacity.*;
+        return null while self.edge(id, 0usize).low != node.low;
+        var visited = 1usize;
+        for i in 0usize..node.children {
+            let e = self.edge(id, i);
+            let end = if i + 1usize == node.children { high } else { self.edge(id, i + 1usize).low.as(u64) }
+            return null while end > high;
+            let n? = self.validate(e.id, level - 1u8, e.low.as(u64), end) else { return null; }
+            visited += n;
+        }
+        visited
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        let pages = self.pages();
+        return false while self.pending.* != null or pages > self.limit.* or self.root.*.as(usize) >= pages;
+        return false while self.nodes.len() != 2usize * pages or self.items.len() != 2usize * pages * (self.capacity.* + 1usize);
+        return false while self.extra.len() != 4usize * pages * (self.order.* + 1usize);
+        for i in 0usize..pages {
+            return false while self.states[i].dirty.*;
+        }
+        let level = self.node(self.root.*).level;
+        return false while level >= 32u8;
+        let n? = self.validate(self.root.*, level, 0u64, 4294967296u64) else { return false; }
+        n == pages
+    }
+
+    pub fn checkpoint(*self, disk: Slice<PageFrame>) -> !PageErr usize {
+        let pages = self.pages();
+        return error PageErr.DiskFull { needed: pages, limit: disk.len() } while disk.len() < pages;
+        for i in 0usize..pages {
+            let id = i.as(u32);
+            let page = self.node(id);
+            let frame = disk[i];
+            frame.init(id, self.root.*, pages.as(u32), self.order.*.as(u8), page.low, page.level, page.children, page.count);
+            for j in 0usize..page.children {
+                let edge = self.edge(id, j);
+                frame.write_edge(j, edge.low, edge.id);
+            }
+            for j in 0usize..page.count {
+                let m = self.item(id, j);
+                frame.write_item(j, m.key, m.kind, m.value);
+            }
+            frame.seal();
+        }
+        pages
+    }
+
+    pub fn restore(disk: Slice<PageFrame>, limit: usize) -> !DecideAllocErr(alloc) !PageErr Self {
+        deliver_domain_alloc<alloc>(PageErr, Self.try_restore(disk, limit))
+    }
+
+    pub fn try_restore(disk: Slice<PageFrame>, limit: usize) -> ![AllocErr, PageErr] Self {
+        return error PageErr.Malformed { page: 0usize } while disk.len() == 0usize;
+        disk[0usize].check(0usize)!;
+        let order = disk[0usize].order.*.as(usize);
+        let root = u32.from_le(disk[0usize].root.*);
+        let pages = u32.from_le(disk[0usize].pages.*).as(usize);
+        return error PageErr.Malformed { page: 0usize } while pages > disk.len() or root.as(usize) >= pages;
+        return error PageErr.DiskFull { needed: pages, limit: limit } while pages > limit;
+        var tree = Self.try_new(order, limit)!;
+        for i in 0usize..pages {
+            let frame = disk[i];
+            frame.check(i)!;
+            return error PageErr.Malformed {
+                page: i,
+            } while frame.order.*.as(usize) != order or u32.from_le(frame.pages.*).as(usize) != pages or u32.from_le(frame.root.*) != root;
+            let node = Node {
+                low: u32.from_le(frame.low.*),
+                level: frame.level.*,
+                children: frame.children.*.as(usize),
+                count: u32.from_le(frame.count.*).as(usize),
+            }
+            let id = i.as(u32);
+            if i != 0usize {
+                let _ = tree.create(node.low, node.level)!;
+            }
+            tree.put(id, node);
+            for j in 0usize..node.children {
+                tree.link(id, j, Edge { low: frame.read32(28usize + j * 8usize), id: frame.read32(32usize + j * 8usize) });
+            }
+            for j in 0usize..node.count {
+                let at = 148usize + j * 16usize;
+                tree.store(id, j, Message { key: frame.read32(at), kind: frame.read32(at + 4usize).as(u8), value: frame.read64(at + 8usize) });
+            }
+        }
+        tree.root = root;
+        return error PageErr.Malformed { page: root.as(usize) } while not tree.verify_invariants();
+        tree
+    }
+}
+
+pub struct PageHandle
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+    quote owner: *BufferedTree<.A = A, .allocator = allocator>,
+{
+    private id: u32,
+}
+
+enum Kind {
+    leaf,
+    branch,
+}
+
+derive Clone, Copy, Eq for Kind;
+
+pure comptime fn Payload(tag: Symbol) -> Type {
+    tag match {
+        .leaf => void,
+        .branch => u32,
+        _ => NoReturn,
+    }
+}
+
+impl VariantPatternView
+    for PageHandle<
+        owner,
+        .A = A,
+        .allocator = alloc> where A :- Allocator, quote alloc: lift *A, quote owner: *BufferedTree<.A = A, .allocator = alloc> {
+    assoc Tag: Type = Kind;
+    assoc View: pure comptime fn(Symbol) -> Type = Payload;
+
+    fn variant_pattern_view_tag(*self) -> Kind {
+        if owner.node(self.id.*).level == 0u8 { .leaf } else { .branch }
+    }
+
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
+        inline if tag == .branch { self.id.* } else { () }
+    }
+}
+
+-- Splits preserve the original page's level and allocate a fresh root.
+-- No committed page number is recycled. The projection exposes only
+-- immutable identity and the distinction between leaves and branches.
+unsafe impl StableVariantPatternView
+    for PageHandle<
+        owner,
+        .A = A,
+        .allocator = alloc> where A :- Allocator, quote alloc: lift *A, quote owner: *BufferedTree<.A = A, .allocator = alloc> {}

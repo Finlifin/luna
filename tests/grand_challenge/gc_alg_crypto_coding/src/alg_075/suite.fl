@@ -1,0 +1,255 @@
+use alg_075.{CauchyCode, TooManyErasuresErr}
+use builtin.math.bit_xor;
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use meta;
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+pure comptime fn multiply(a: u64, b: u64) -> u64 {
+    var x = a;
+    var y = b;
+    var sum = 0u64;
+    while y > 0u64 {
+        if y % 2u64 == 1u64 {
+            sum = meta.math.bit_xor<u64>(sum, x);
+        }
+        y /= 2u64;
+        x *= 2u64;
+        if x >= 256u64 {
+            x = meta.math.bit_xor<u64>(x, 285u64);
+        }
+    }
+    sum
+}
+
+pure comptime fn reference() -> u64 {
+    var reciprocals: meta.List<u64> = [0u64];
+    for i in 1..7 {
+        var v = 1u64;
+        var p = i.as(u64);
+        var e = 254u64;
+        while e > 0u64 {
+            if e % 2u64 == 1u64 {
+                v = multiply(v, p);
+            }
+            p = multiply(p, p);
+            e /= 2u64;
+        }
+        reciprocals.push(v);
+    }
+    var word = 0u64;
+    let probes: meta.List<Integer> = [0, 15, 16, 18];
+    for j in 3..5 {
+        for t in probes {
+            var y = 0u64;
+            for i in 0..3 {
+                let v = (19 * i + t) * 11 % 256;
+                let d = meta.math.bit_xor<u64>(i.as(u64), j.as(u64));
+                if v != 0 {
+                    y = meta.math.bit_xor<u64>(y, multiply(v.as(u64), reciprocals[d.as(Integer)]));
+                }
+            }
+            word = word * 256u64 + y;
+        }
+    }
+    word
+}
+
+pub const EXPECTED: u64 = reference();
+
+struct Fixture {}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        let c =
+            CauchyCode<.A = A, .allocator = allocator>.new(3usize, 2usize)! {
+                TooManyErasuresErr.InvalidShape or TooManyErasuresErr.InsufficientShards => unreachable(),
+            }!;
+        let bytes = Array<u8, 95>.from_repeat(0u8);
+        for i in 0usize..57usize {
+            bytes[i].* = (11usize * i).as(u8);
+        }
+        c.encode(bytes.as_slice()).unwrap();
+        let expected = bytes;
+        for mask in 0u32..32u32 {
+            let lost = Array<bool, 5>.from_repeat(false);
+            for i in 0usize..5usize {
+                if mask'bitvec[i] == 1 {
+                    lost[i].* = true;
+                    let part = c.shard(bytes.as_slice(), i).unwrap();
+                    for j in 0usize..part.len() {
+                        part[j].* = 0u8;
+                    }
+                }
+            }
+            if mask'bitvec.count_ones() > 2u32 {
+                let damaged = bytes;
+                assert(c.recover(bytes.as_slice(), lost.as_slice()) matches error TooManyErasuresErr.InsufficientShards);
+                assert(damaged.as_slice() == bytes.as_slice());
+                for i in 0usize..95usize {
+                    bytes[i].* = expected[i].*;
+                }
+            } else {
+                c.recover(bytes.as_slice(), lost.as_slice()).unwrap();
+                assert(expected.as_slice() == bytes.as_slice());
+            }
+        }
+        assert(c.verify_invariants(bytes.as_slice()));
+        var word = 0u64;
+        for j in 3usize..5usize {
+            let part = c.shard(bytes.as_slice(), j).unwrap();
+            for i in 0usize..19usize {
+                if i == 0usize or i == 15usize or i == 16usize or i == 18usize {
+                    word = word * 256u64 + part[i].*.as(u64);
+                }
+            }
+        }
+        word
+    }
+}
+
+struct Row {
+    values: Array<u8, 6>,
+    mask: u8,
+    size: usize,
+}
+
+impl Draw for Row {
+    fn draw() -> #Random !TestErr Self {
+        let x = Array<u8, 6>.from_repeat(0u8);
+        for i in 0usize..6usize {
+            x[i].* = Random()#.as(u8);
+        }
+        Self { values: x, mask: Random()#.as(u8), size: (Random()# % 33u64).as(usize) + 1usize }
+    }
+}
+
+struct Erase {
+    valid: bool,
+}
+
+impl NaiveOracle<Row, u32> for Erase {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, r: *Row) -> u32 {
+        let c = CauchyCode.new(6usize, 2usize).unwrap();
+        let n = r.size.*;
+        let buffer = scratch_bytes(n * 8usize);
+        let data = buffer.as_slice();
+        for i in 0usize..6usize {
+            for j in 0usize..n {
+                data[i * n + j].* = bit_xor(r.values[i].*, j.as(u8));
+            }
+        }
+        c.encode(data).unwrap();
+        let lost = Array<bool, 8>.from_repeat(false);
+        for i in 0usize..8usize {
+            if r.mask.*'bitvec[i] == 1 {
+                lost[i].* = true;
+                for j in 0usize..n {
+                    data[i * n + j].* = 0u8;
+                }
+            }
+        }
+        c.recover(data, lost.as_slice())! {
+            TooManyErasuresErr.InsufficientShards => return 65536u32,
+            _ => unreachable(),
+        }
+        self.valid.* = c.verify_invariants(data);
+        for i in 0usize..6usize {
+            for j in 0usize..n {
+                if data[i * n + j].* != bit_xor(r.values[i].*, j.as(u8)) {
+                    self.valid.* = false;
+                }
+            }
+        }
+        data[6usize * n].*.as(u32) * 256u32 + data[7usize * n].*.as(u32)
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+-- Carryless multiplication followed by polynomial long division.
+fn scalar(a: u8, b: u8) -> u8 {
+    var raw = 0u32;
+    for i in 0usize..8usize {
+        if b'bitvec[i] == 1 {
+            raw = bit_xor(raw, a.as(u32).wrapping_shl(i.as(u32)));
+        }
+    }
+    var i = 15usize;
+    while i > 8usize {
+        i -= 1usize;
+        if raw'bitvec[i] == 1 {
+            raw = bit_xor(raw, 285u32.wrapping_shl((i - 8usize).as(u32)));
+        }
+    }
+    raw.as(u8)
+}
+
+struct Brute {
+    inverse: Array<u8, 8>,
+}
+
+impl NaiveOracle<Row, u32> for Brute {
+    fn initial() -> Self {
+        let table = Array<u8, 8>.from_repeat(0u8);
+        for i in 1usize..8usize {
+            for x in 1usize..256usize {
+                if scalar(x.as(u8), i.as(u8)) == 1u8 {
+                    table[i].* = x.as(u8);
+                    break;
+                }
+            }
+        }
+        Self { inverse: table }
+    }
+
+    fn apply(*self, r: *Row) -> u32 {
+        return 65536u32 while r.mask.*'bitvec.count_ones() > 2u32;
+        var word = 0u32;
+        for i in 6usize..8usize {
+            var sum = 0u8;
+            for j in 0usize..6usize {
+                let inv = self.inverse[bit_xor(i.as(u8), j.as(u8)).as(usize)].*;
+                sum = bit_xor(sum, scalar(inv, r.values[j].*));
+            }
+            word = word * 256u32 + sum.as(u32);
+        }
+        word
+    }
+
+    fn verify_invariants(*self) -> bool {
+        for i in 1usize..8usize {
+            return false while scalar(i.as(u8), self.inverse[i].*) != 1u8;
+        }
+        true
+    }
+}
+
+pub fn run() -> u64 {
+    let scratch = scratch_bytes(4096usize);
+    assert(check_allocators(Fixture, scratch.as_slice()).unwrap() > 0usize);
+    assert(check_oracle(Erase, Brute, Row, u32, .seed = 75u64, .label = "ALG-075").unwrap() matches null);
+    let word = Fixture.run();
+    assert(word == EXPECTED);
+    word
+}
+
+test patterns {
+    assert(run() == 4908650842107813585u64);
+}
+
+test limits {
+    assert(CauchyCode.new(255usize, 2usize) matches error TooManyErasuresErr.InvalidShape);
+    let code = CauchyCode.new(1usize, 255usize).unwrap();
+    let data = Array<u8, 2>.from_repeat(0u8);
+    assert(code.shard(data.as_slice(), 0usize) matches null);
+    assert(code.encode(data.as_slice()) matches error TooManyErasuresErr.InvalidShape);
+}

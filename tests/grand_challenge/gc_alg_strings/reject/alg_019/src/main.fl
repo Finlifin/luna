@@ -1,0 +1,11 @@
+use gc_alg_strings.Grammar;
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let bytes: Array<u8, 4> = [1, 2, 1, 2];
+    let first = Grammar.build(bytes.as_slice());
+    let second = Grammar.build(bytes.as_slice());
+    let span = first.span<first.ref>(0usize, 2usize).unwrap();
+    let _ = second.fingerprint(span);
+    0i32
+}

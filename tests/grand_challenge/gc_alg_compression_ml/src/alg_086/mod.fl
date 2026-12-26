@@ -1,0 +1,425 @@
+use builtin.math;
+use std.prelude.*;
+use std.simd.Simd;
+pub use suite.{EXPECTED, run}
+
+pub enum ChainErr {
+    Shape,
+    Domain,
+    LineSearch,
+}
+
+derive Clone, Copy, Eq, Debug for ChainErr;
+
+pub struct Evidence {
+    pub log_partition: f64,
+    pub best: f64,
+}
+
+struct LogSum {
+    peak: f64,
+    sum: f64,
+}
+
+impl LogSum {
+    fn empty() -> Self = Self { peak: -f64.MAX, sum: 0.0 }
+
+    fn push(*self, x: f64) {
+        if x > self.peak.* {
+            self.sum.* = self.sum.* * math.exp(self.peak.* - x) + 1.0;
+            self.peak.* = x;
+        } else {
+            self.sum.* += math.exp(x - self.peak.*);
+        }
+    }
+
+    fn value(*self) -> f64 = self.peak.* + math.log(self.sum.*);
+}
+
+pub struct Chain
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private k: usize,
+    private v: usize,
+    private n: usize,
+    private weights: Vec<f64, .A = A, .allocator = allocator>,
+    private alpha: Vec<f64, .A = A, .allocator = allocator>,
+    private beta: Vec<f64, .A = A, .allocator = allocator>,
+    private delta: Vec<f64, .A = A, .allocator = allocator>,
+    private parent: Vec<usize, .A = A, .allocator = allocator>,
+    private path: Vec<usize, .A = A, .allocator = allocator>,
+    private posterior: Vec<f64, .A = A, .allocator = allocator>,
+    private grad: Vec<f64, .A = A, .allocator = allocator>,
+    private work: Vec<f64, .A = A, .allocator = allocator>,
+}
+
+fn zeros(n: usize) -> !AllocErr Vec<f64, .A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    let x = Vec<f64, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+    for i in 0usize..n {
+        x.try_push(0.0)!;
+    }
+    x
+}
+
+fn add4(left: Slice<f64>, right: Slice<f64>, start: usize, at: usize) -> Array<f64, 4> {
+    let x = Simd<f64, 4>.from_slice(left.slice(start, start + 4usize).unwrap()).unwrap();
+    let w = Simd<f64, 4>.from_slice(right.slice(at, at + 4usize).unwrap()).unwrap();
+    x.add(w).to_array()
+}
+
+impl Chain<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn new(k: usize, v: usize, n: usize) -> !DecideAllocErr(alloc) Self
+    where
+        requires k > 0usize and v > 0usize and n > 0usize and k <= 256usize and v <= 256usize and n <= 65535usize,
+    {
+        deliver_alloc<alloc>(Self.try_new(k, v, n))
+    }
+
+    pub fn try_new(k: usize, v: usize, n: usize) -> !AllocErr Self {
+        return error AllocErr.InvalidLayout while k == 0usize or v == 0usize or n == 0usize or k > 256usize or v > 256usize or n > 65535usize;
+        let size = k + k * k + k * v;
+        let par = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n * k)!;
+        let path = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        for t in 0usize..n {
+            path.try_push(0usize)!;
+            for i in 0usize..k {
+                par.try_push(0usize)!;
+            }
+        }
+        Self {
+            k: k,
+            v: v,
+            n: n,
+            weights: zeros<A, alloc>(size)!,
+            alpha: zeros<A, alloc>(n * k)!,
+            beta: zeros<A, alloc>(n * k)!,
+            delta: zeros<A, alloc>(n * k)!,
+            parent: par,
+            path: path,
+            posterior: zeros<A, alloc>(n * k)!,
+            grad: zeros<A, alloc>(size)!,
+            work: zeros<A, alloc>(11usize * size)!,
+        }
+    }
+
+    pub fn set(*self, w: Slice<f64>) -> !ChainErr void {
+        return error ChainErr.Shape while w.len() != self.weights.len();
+        for i in 0usize..w.len() {
+            return error ChainErr.Domain while not w[i].*.is_finite() or w[i].*.abs() > 1.0e8;
+        }
+        for i in 0usize..w.len() {
+            self.weights[i].* = w[i].*;
+        }
+    }
+
+    pub fn marginal(*self) -> &(self.posterior) Slice<f64>
+    where
+        outcomes read(self, self.posterior) and system(),
+    {
+        self.posterior.as_slice()
+    }
+
+    pub fn decoded(*self) -> &(self.path) Slice<usize>
+    where
+        outcomes read(self, self.path) and system(),
+    {
+        self.path.as_slice()
+    }
+
+    pub fn coefficient(*self, i: usize) -> ?f64 = self.weights.get(i);
+    pub fn derivative(*self, i: usize) -> ?f64 = self.grad.get(i);
+
+    fn emission(*self, i: usize, b: usize) -> usize = self.k.* + self.k.* * self.k.* + i * self.v.* + b;
+
+    fn transition(*self, base: usize, j: usize) -> f64 {
+        let k = self.k.*;
+        let at = k + j * k;
+        let lse = LogSum.empty();
+        var i = 0usize;
+        while i + 4usize <= k {
+            let block = add4(self.alpha.as_slice(), self.weights.as_slice(), base + i, at + i);
+            for lane in 0usize..4usize {
+                lse.push(block[lane].*);
+            }
+            i += 4usize;
+        }
+        while i < k {
+            lse.push(self.alpha[base + i].* + self.weights[at + i].*);
+            i += 1usize;
+        }
+        lse.value()
+    }
+
+    fn forward(*self, x: Slice<usize>) -> Evidence {
+        let k = self.k.*;
+        var z = 0.0f64;
+        for t in 0usize..self.n.* {
+            let b = t * k;
+            let lse = LogSum.empty();
+            for j in 0usize..k {
+                let e = self.weights[self.emission(j, x[t].*)].*;
+                let pos = b + j;
+                if t == 0usize {
+                    self.alpha[pos].* = self.weights[j].* + e;
+                    self.delta[pos].* = self.alpha[pos].*;
+                } else {
+                    self.alpha[pos].* = self.transition(b - k, j) + e;
+                    var best = -f64.MAX;
+                    for i in 0usize..k {
+                        let candidate = self.delta[b - k + i].* + self.weights[k + j * k + i].*;
+                        if candidate > best {
+                            best = candidate;
+                            self.parent[pos].* = i;
+                        }
+                    }
+                    self.delta[pos].* = best + e;
+                }
+                lse.push(self.alpha[pos].*);
+            }
+            let scale = lse.value();
+            z += scale;
+            for j in 0usize..k {
+                self.alpha[b + j].* -= scale;
+            }
+        }
+        var t = self.n.* - 1usize;
+        let end = t * k;
+        var last = 0usize;
+        for i in 1usize..k {
+            if self.delta[end + i].* > self.delta[end + last].* {
+                last = i;
+            }
+        }
+        let best = self.delta[end + last].*;
+        self.path[t].* = last;
+        while t > 0usize {
+            last = self.parent[t * k + last].*;
+            t -= 1usize;
+            self.path[t].* = last;
+        }
+        Evidence { log_partition: z, best: best }
+    }
+
+    -- Reverse differentiation of log-sum-exp. A transition receives
+    -- the adjoint of its output times the conditional predecessor mass.
+    fn backward(*self, x: Slice<usize>) {
+        let k = self.k.*;
+        for p in 0usize..self.grad.len() {
+            self.grad[p].* = 0.0;
+        }
+        var pos = self.n.*;
+        while pos > 0usize {
+            pos -= 1usize;
+            let b = pos * k;
+            let normal = LogSum.empty();
+            for i in 0usize..k {
+                var suffix = 0.0f64;
+                if pos + 1usize < self.n.* {
+                    let future = LogSum.empty();
+                    for j in 0usize..k {
+                        let e = self.emission(j, x[pos + 1usize].*);
+                        future.push(self.weights[k + j * k + i].* + self.weights[e].* + self.beta[b + k + j].*);
+                    }
+                    suffix = future.value();
+                }
+                self.beta[b + i].* = suffix;
+                normal.push(self.alpha[b + i].* + suffix);
+            }
+            let norm = normal.value();
+            let shift = math.log(normal.sum);
+            for i in 0usize..k {
+                self.posterior[b + i].* = self.alpha[b + i].* + self.beta[b + i].* - normal.peak - shift;
+                self.beta[b + i].* -= norm;
+                let mass = math.exp(self.posterior[b + i].*);
+                self.grad[self.emission(i, x[pos].*)].* += mass;
+                if pos == 0usize {
+                    self.grad[i].* += mass;
+                } else {
+                    let d = self.transition(b - k, i);
+                    for j in 0usize..k {
+                        let edge = k + i * k + j;
+                        let local = self.alpha[b - k + j].* + self.weights[edge].* - d;
+                        self.grad[edge].* += mass * math.exp(local);
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn infer(*self, x: Slice<usize>) -> !ChainErr Evidence {
+        return error ChainErr.Shape while x.len() != self.n.*;
+        for t in 0usize..x.len() {
+            return error ChainErr.Domain while x[t].* >= self.v.*;
+        }
+        let result = self.forward(x);
+        self.backward(x);
+        result
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        for t in 0usize..self.n.* {
+            let lse = LogSum.empty();
+            for i in 0usize..self.k.* {
+                lse.push(self.posterior[t * self.k.* + i].*);
+            }
+            let z = lse.value();
+            return false while not z.is_finite() or z.abs() > 1.0e-12 or self.path[t].* >= self.k.*;
+        }
+        true
+    }
+
+    fn reestimate(*self, base: usize, n: usize, stride: usize, smooth: f64) {
+        var sum = 0.0f64;
+        for j in 0usize..n {
+            sum += self.grad[base + j * stride].* + smooth;
+        }
+        for j in 0usize..n {
+            let p = base + j * stride;
+            self.weights[p].* = math.log(self.grad[p].* + smooth) - math.log(sum);
+        }
+    }
+
+    pub fn baum_welch(*self, x: Slice<usize>, smooth: f64) -> !ChainErr Evidence {
+        return error ChainErr.Domain while not smooth.is_finite() or smooth <= 0.0 or smooth > 1.0e8;
+        let _ = self.infer(x)!;
+        let k = self.k.*;
+        self.reestimate(0usize, k, 1usize, smooth);
+        for i in 0usize..k {
+            self.reestimate(k + i, k, k, smooth);
+            self.reestimate(self.emission(i, 0usize), self.v.*, 1usize, smooth);
+        }
+        self.infer(x)
+    }
+}
+
+impl Chain<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn loss(*self, x: Slice<usize>, labels: Slice<usize>, l2: f64) -> !ChainErr f64 {
+        return error ChainErr.Shape while labels.len() != self.n.*;
+        return error ChainErr.Domain while not l2.is_finite() or l2 < 0.0 or l2 > 1.0e8;
+        let k = self.k.*;
+        for t in 0usize..self.n.* {
+            return error ChainErr.Domain while labels[t].* >= k;
+        }
+        let info = self.infer(x)!;
+        var value = info.log_partition;
+        for t in 0usize..self.n.* {
+            let j = labels[t].*;
+            let a = if t == 0usize { j } else { k + j * k + labels[t - 1usize].* }
+            let b = self.emission(j, x[t].*);
+            value -= self.weights[a].* + self.weights[b].*;
+            self.grad[a].* -= 1.0;
+            self.grad[b].* -= 1.0;
+        }
+        for p in 0usize..self.grad.len() {
+            let w = self.weights[p].*;
+            self.grad[p].* += l2 * w;
+            value += 0.5 * l2 * w * w;
+        }
+        value
+    }
+
+    fn product(*self, a: usize, b: usize) -> f64 {
+        var sum = 0.0f64;
+        for i in 0usize..self.grad.len() {
+            sum += self.work[a + i].* * self.work[b + i].*;
+        }
+        sum
+    }
+
+    fn add_scaled(*self, dst: usize, src: usize, scale: f64) {
+        for p in 0usize..self.grad.len() {
+            self.work[dst + p].* += scale * self.work[src + p].*;
+        }
+    }
+
+    -- Columns 0,1,2 store previous weights, gradient and H g.
+    -- Four curvature pairs occupy the remaining eight columns.
+    fn direction(*self, pairs: usize) -> f64 {
+        let d = self.grad.len();
+        let q = 2usize * d;
+        let coeff = Array<f64, 4>.from_repeat(0.0);
+        let count = pairs.min(4usize);
+        var scale = 1.0f64;
+        for p in 0usize..d {
+            self.work[p].* = self.weights[p].*;
+            self.work[d + p].* = self.grad[p].*;
+            self.work[q + p].* = self.grad[p].*;
+        }
+        for i in 0usize..count {
+            let slot = (pairs - i - 1usize) % 4usize;
+            let s = (3usize + 2usize * slot) * d;
+            let y = s + d;
+            let sy = self.product(s, y);
+            if i == 0usize {
+                scale = sy / self.product(y, y);
+            }
+            coeff[slot].* = self.product(s, q) / sy;
+            self.add_scaled(q, y, -coeff[slot].*);
+        }
+        for p in 0usize..d {
+            self.work[q + p].* *= scale;
+        }
+        for i in 0usize..count {
+            let slot = (pairs - count + i) % 4usize;
+            let s = (3usize + 2usize * slot) * d;
+            let y = s + d;
+            let correction = coeff[slot].* - self.product(y, q) / self.product(s, y);
+            self.add_scaled(q, s, correction);
+        }
+        self.product(q, d)
+    }
+
+    pub fn lbfgs(*self, x: Slice<usize>, labels: Slice<usize>, l2: f64, rounds: usize) -> !ChainErr f64 {
+        var current = self.loss(x, labels, l2)!;
+        let d = self.grad.len();
+        var pairs = 0usize;
+        for round in 0usize..rounds {
+            let descent = self.direction(pairs);
+            break while descent <= 1.0e-16;
+            var step = 1.0f64;
+            var accepted = false;
+            for trial in 0usize..48usize {
+                var inside = true;
+                for j in 0usize..d {
+                    let w = self.work[j].* - step * self.work[2usize * d + j].*;
+                    if not w.is_finite() or w.abs() > 1.0e8 {
+                        inside = false;
+                    }
+                    self.weights[j].* = w;
+                }
+                if inside {
+                    let value = self.loss(x, labels, l2)!;
+                    if value <= current - 0.0001 * step * descent {
+                        current = value;
+                        accepted = true;
+                        break;
+                    }
+                }
+                step *= 0.5;
+            }
+            if not accepted {
+                for j in 0usize..d {
+                    self.weights[j].* = self.work[j].*;
+                }
+                let _ = self.loss(x, labels, l2)!;
+                return error ChainErr.LineSearch;
+            }
+            var sy = 0.0f64;
+            for j in 0usize..d {
+                sy += (self.weights[j].* - self.work[j].*) * (self.grad[j].* - self.work[d + j].*);
+            }
+            if sy > 1.0e-16 {
+                let s = (3usize + 2usize * (pairs % 4usize)) * d;
+                for j in 0usize..d {
+                    self.work[s + j].* = self.weights[j].* - self.work[j].*;
+                    self.work[s + d + j].* = self.grad[j].* - self.work[d + j].*;
+                }
+                pairs += 1usize;
+            }
+        }
+        current
+    }
+}

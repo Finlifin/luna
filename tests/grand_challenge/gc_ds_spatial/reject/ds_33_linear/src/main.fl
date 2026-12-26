@@ -1,0 +1,7 @@
+use gc_ds_spatial.Kinetic;
+
+pub fn main() -> i32 {
+    let db = Kinetic.new(2usize);
+    let pending = db.begin<db.ref>(0usize);
+    0i32
+}

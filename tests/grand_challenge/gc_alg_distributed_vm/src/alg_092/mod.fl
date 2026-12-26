@@ -1,0 +1,644 @@
+use std.mem.{Id, alloc_effect}
+use std.prelude.*;
+pub use suite.{EXPECTED, run}
+
+-- Closed intervals also express single keys and the full u64 domain.
+pub struct Predicate {
+    pub lo: u64,
+    pub hi: u64,
+}
+
+derive Clone, Copy, Eq for Predicate;
+
+impl Predicate {
+    pub pure fn point(key: u64) -> Self = Self { lo: key, hi: key }
+
+    pub pure fn covers(self, key: u64) -> result: bool
+    where
+        ensures result == (self.lo <= key and key <= self.hi),
+    {
+        self.lo <= key and key <= self.hi
+    }
+}
+
+pub struct Summary {
+    pub count: usize,
+    pub sum: u64,
+}
+
+derive Clone, Copy, Eq for Summary;
+
+-- Diagnostic ordinals identify the path, but cannot authorize a read.
+pub struct Danger {
+    pub incoming: usize,
+    pub pivot: usize,
+    pub outgoing: usize,
+}
+
+derive Clone, Copy, Eq, Debug for Danger;
+
+pub enum SerializationFailureErr {
+    WriteConflict { key: u64, committed: usize },
+    DangerousStructure(Danger),
+}
+
+derive Clone, Copy, Eq, Debug for SerializationFailureErr;
+
+pub struct TxId where T, quote owner: *T {
+    private row: usize,
+}
+
+impl Clone for TxId<T, owner> where T, quote owner: *T {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for TxId<T, owner> where T, quote owner: *T {}
+
+impl TxId<T, owner> where T, quote owner: *T {
+    pub fn ordinal(self) -> usize = self.row;
+}
+
+pub struct TxHandle where T, quote owner: *T {
+    private row: usize,
+}
+
+impl Linear for TxHandle<T, owner> where T, quote owner: *T {}
+
+impl TxHandle<T, owner> where T, quote owner: *T {
+    pub fn id(*self) -> TxId<T, owner> = TxId<T, owner> { row: self.row.* }
+
+    fn consume(self) -> usize {
+        let TxHandle { row } = self;
+        row
+    }
+}
+
+struct Transaction {
+    snapshot: usize,
+    committed: ?usize,
+    aborted: bool,
+    writes: ?usize,
+    incoming: ?usize,
+    outgoing: ?usize,
+    candidate: ?Danger,
+}
+
+struct Key {
+    name: u64,
+    head: ?usize,
+}
+
+-- Before publication a version is reachable only from its writer.
+-- Commit links it into the key's chain without another allocation.
+struct Version {
+    writer: usize,
+    key: usize,
+    value: ?u64,
+    previous: ?usize,
+    next_write: ?usize,
+}
+
+struct Read {
+    reader: usize,
+    span: Predicate,
+}
+
+struct Anti {
+    reader: usize,
+    writer: usize,
+    next_in: ?usize,
+    next_out: ?usize,
+}
+
+derive Clone, Copy for Transaction;
+derive Clone, Copy for Key;
+derive Clone, Copy for Version;
+derive Clone, Copy for Read;
+derive Clone, Copy for Anti;
+
+-- Reserve every affected vector before publishing any index. The
+-- second phase appends only within the reserved capacity.
+fn append(buffer: *Vec<T, .A = A, .allocator = alloc>, item: T)
+where
+    T :- Copy,
+    A :- Allocator,
+    quote alloc: lift *A,
+{
+    assert(buffer.spare_capacity_len() > 0usize);
+    buffer.try_push(item).unwrap();
+}
+
+pub struct Mvcc
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private clock: usize,
+    private txs: Vec<Transaction, .A = A, .allocator = allocator>,
+    private keys: Vec<Key, .A = A, .allocator = allocator>,
+    private versions: Vec<Version, .A = A, .allocator = allocator>,
+    private reads: Vec<Read, .A = A, .allocator = allocator>,
+    private edges: Vec<Anti, .A = A, .allocator = allocator>,
+}
+
+impl Mvcc<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn new() -> Self {
+        Self {
+            clock: 0usize,
+            txs: Vec<Transaction, .A = A, .allocator = alloc>.new(),
+            keys: Vec<Key, .A = A, .allocator = alloc>.new(),
+            versions: Vec<Version, .A = A, .allocator = alloc>.new(),
+            reads: Vec<Read, .A = A, .allocator = alloc>.new(),
+            edges: Vec<Anti, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    pub fn clock(*self) -> usize = self.clock.*;
+
+    fn start(*self) -> !AllocErr usize {
+        let id = self.txs.len();
+        self
+            .txs
+            .try_push(
+                Transaction {
+                    snapshot: self.clock.*,
+                    committed: null,
+                    aborted: false,
+                    writes: null,
+                    incoming: null,
+                    outgoing: null,
+                    candidate: null,
+                },
+            )!;
+        id
+    }
+
+    pub fn try_begin(*self) -> !AllocErr TxHandle<Self, owner>
+    where
+        quote owner: *Mvcc<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        outcomes modify(self) and system() and alloc_effect(alloc) and kill(self.txs.buffer()),
+    {
+        let id = self.start()!;
+        TxHandle<Self, owner> { row: id }
+    }
+
+    pub fn begin(*self) -> !DecideAllocErr(alloc) TxHandle<Self, owner>
+    where
+        quote owner: *Mvcc<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        outcomes modify(self) and system() and alloc_effect(alloc) and kill(self.txs.buffer()),
+    {
+        let id = deliver_alloc<alloc>(self.start())!;
+        TxHandle<Self, owner> { row: id }
+    }
+
+    pub fn snapshot(*self, tx: TxId<Self, owner>) -> usize
+    where
+        quote owner: *Mvcc<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        self.txs[tx.row].snapshot.*
+    }
+
+    fn key(*self, name: u64) -> ?usize {
+        for i in 0usize..self.keys.len() {
+            return i while self.keys[i].name.* == name;
+        }
+        null
+    }
+
+    fn pending(*self, tx: usize, key: usize) -> ?usize {
+        var link = self.txs[tx].writes.*;
+        while true {
+            let i? = link else { return null; }
+            return i while self.versions[i].key.* == key;
+            link = self.versions[i].next_write.*;
+        }
+    }
+
+    fn published(*self, key: usize, snapshot: usize) -> ?u64 {
+        var link = self.keys[key].head.*;
+        while true {
+            let i? = link else { return null; }
+            let v = self.versions[i].*;
+            return v.value while self.txs[v.writer].committed.*.unwrap() <= snapshot;
+            link = v.previous;
+        }
+    }
+
+    fn visible(*self, tx: usize, key: usize) -> ?u64 {
+        let i? = self.pending(tx, key) else { return self.published(key, self.txs[tx].snapshot.*); }
+        self.versions[i].value.*
+    }
+
+    pub fn current(*self, name: u64) -> ?u64 {
+        let key? = self.key(name) else { return null; }
+        self.published(key, self.clock.*)
+    }
+
+    fn concurrent(*self, a: usize, b: usize) -> bool {
+        return false while a == b;
+        let left = self.txs[a].*;
+        let right = self.txs[b].*;
+        return false while left.aborted or right.aborted;
+        return false while left.committed != null and left.committed.unwrap() <= right.snapshot;
+        return false while right.committed != null and right.committed.unwrap() <= left.snapshot;
+        true
+    }
+
+    fn edge(*self, a: usize, b: usize) -> bool {
+        var cursor = self.txs[a].outgoing.*;
+        while true {
+            let i? = cursor else { return false; }
+            return true while self.edges[i].writer.* == b;
+            cursor = self.edges[i].next_out.*;
+        }
+    }
+
+    pub fn conflicts(*self, reader: TxId<Self, owner>, writer: TxId<Self, owner>) -> bool
+    where
+        quote owner: *Mvcc<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        self.concurrent(reader.row, writer.row) and self.edge(reader.row, writer.row)
+    }
+
+    fn record(*self, incoming: usize, pivot: usize, outgoing: usize) {
+        let path = Danger { incoming: incoming, pivot: pivot, outgoing: outgoing }
+        self.txs[incoming].candidate.* = path;
+        self.txs[pivot].candidate.* = path;
+        self.txs[outgoing].candidate.* = path;
+    }
+
+    -- An edge can complete a dangerous structure on either side.
+    -- Search just the two adjacent lists, including two-vertex cycles.
+    fn connect(*self, a: usize, b: usize) {
+        return while not self.concurrent(a, b) or self.edge(a, b);
+        let index = self.edges.len();
+        let next_in = self.txs[b].incoming.*;
+        let next_out = self.txs[a].outgoing.*;
+        append(self.edges, Anti { reader: a, writer: b, next_in: next_in, next_out: next_out });
+        self.txs[b].incoming.* = index;
+        self.txs[a].outgoing.* = index;
+        var prior = self.txs[a].incoming.*;
+        while true {
+            let id? = prior else { break; }
+            let e = self.edges[id].*;
+            if not self.txs[e.reader].aborted.* {
+                self.record(e.reader, a, b);
+            }
+            prior = e.next_in;
+        }
+        var later = self.txs[b].outgoing.*;
+        while true {
+            let id? = later else { break; }
+            let e = self.edges[id].*;
+            if not self.txs[e.writer].aborted.* {
+                self.record(a, b, e.writer);
+            }
+            later = e.next_out;
+        }
+    }
+
+    fn lock(*self, tx: usize, range: Predicate) -> !AllocErr void {
+        return while range.lo > range.hi;
+        self.reads.try_reserve(1usize)!;
+        self.edges.try_reserve(self.versions.len().min(self.txs.len()))!;
+        append(self.reads, Read { reader: tx, span: range });
+
+        -- A stale snapshot can read after another transaction has
+        -- committed. Include all overlapping writers, not just the head.
+        for i in 0usize..self.versions.len() {
+            let v = self.versions[i].*;
+            if range.covers(self.keys[v.key].name.*) {
+                self.connect(tx, v.writer);
+            }
+        }
+    }
+
+    fn read_at(*self, tx: usize, name: u64) -> !AllocErr ?u64 {
+        self.lock(tx, Predicate.point(name))!;
+        let k? = self.key(name) else { return null; }
+        self.visible(tx, k)
+    }
+
+    fn scan_at(*self, tx: usize, range: Predicate) -> !AllocErr Summary {
+        self.lock(tx, range)!;
+        var result = Summary { count: 0usize, sum: 0u64 }
+        for k in 0usize..self.keys.len() {
+            continue while not range.covers(self.keys[k].name.*);
+            let value? = self.visible(tx, k) else { continue; }
+            result.count += 1usize;
+            result.sum = result.sum +% value;
+        }
+        result
+    }
+
+    fn stage(*self, tx: usize, name: u64, value: ?u64) -> !AllocErr void {
+        let existing = self.key(name);
+        if existing != null {
+            let old = self.pending(tx, existing);
+            if old != null {
+                self.versions[old].value.* = value;
+                return;
+            }
+        }
+        let key = if existing == null { self.keys.len() } else { existing }
+        if existing == null {
+            self.keys.try_reserve(1usize)!;
+        }
+        self.versions.try_reserve(1usize)!;
+        self.edges.try_reserve(self.reads.len().min(self.txs.len()))!;
+        if existing == null {
+            append(self.keys, Key { name: name, head: null });
+        }
+        let position = self.versions.len();
+        let link = self.txs[tx].writes.*;
+        append(self.versions, Version { writer: tx, key: key, value: value, previous: null, next_write: link });
+        self.txs[tx].writes.* = position;
+
+        -- Even an empty span result can conflict with an insert.
+        for i in 0usize..self.reads.len() {
+            let r = self.reads[i].*;
+            if r.span.covers(name) {
+                self.connect(r.reader, tx);
+            }
+        }
+    }
+
+    pub fn read(*self, tx: *TxHandle<Self, owner>, name: u64) -> !DecideAllocErr(alloc) ?u64
+    where
+        quote owner: *Mvcc<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        requires separated(self, tx),
+        outcomes modify(self) and verification.read(tx) and system() and alloc_effect(alloc) and kill(self.edges.buffer(), self.reads.buffer()),
+    {
+        deliver_alloc<alloc>(self.read_at(tx.row.*, name))
+    }
+
+    pub fn try_read(*self, tx: *TxHandle<Self, owner>, name: u64) -> !AllocErr ?u64
+    where
+        quote owner: *Mvcc<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        requires separated(self, tx),
+        outcomes modify(self) and verification.read(tx) and system() and alloc_effect(alloc) and kill(self.edges.buffer(), self.reads.buffer()),
+    {
+        self.read_at(tx.row.*, name)
+    }
+
+    pub fn scan(*self, tx: *TxHandle<Self, owner>, range: Predicate) -> !DecideAllocErr(alloc) Summary
+    where
+        quote owner: *Mvcc<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        requires separated(self, tx),
+        outcomes modify(self) and verification.read(tx) and system() and alloc_effect(alloc) and kill(self.edges.buffer(), self.reads.buffer()),
+    {
+        deliver_alloc<alloc>(self.scan_at(tx.row.*, range))
+    }
+
+    pub fn try_scan(*self, tx: *TxHandle<Self, owner>, range: Predicate) -> !AllocErr Summary
+    where
+        quote owner: *Mvcc<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        requires separated(self, tx),
+        outcomes modify(self) and verification.read(tx) and system() and alloc_effect(alloc) and kill(self.edges.buffer(), self.reads.buffer()),
+    {
+        self.scan_at(tx.row.*, range)
+    }
+
+    pub fn write(*self, tx: *TxHandle<Self, owner>, name: u64, value: ?u64) -> !DecideAllocErr(alloc) void
+    where
+        quote owner: *Mvcc<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        requires separated(self, tx),
+        outcomes
+            modify(self)
+                and verification.read(tx)
+                and system()
+                and alloc_effect(alloc)
+                and kill(self.edges.buffer(), self.keys.buffer(), self.versions.buffer()),
+    {
+        deliver_alloc<alloc>(self.stage(tx.row.*, name, value))
+    }
+
+    pub fn try_write(*self, tx: *TxHandle<Self, owner>, name: u64, value: ?u64) -> !AllocErr void
+    where
+        quote owner: *Mvcc<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        requires separated(self, tx),
+        outcomes
+            modify(self)
+                and verification.read(tx)
+                and system()
+                and alloc_effect(alloc)
+                and kill(self.edges.buffer(), self.keys.buffer(), self.versions.buffer()),
+    {
+        self.stage(tx.row.*, name, value)
+    }
+
+    fn live(*self, path: Danger) -> bool {
+        not self.txs[path.incoming].aborted.* and not self.txs[path.pivot].aborted.* and not self.txs[path.outgoing].aborted.*
+    }
+
+    fn end(*self, i: usize, current: usize) -> ?usize {
+        return self.clock.* + 1usize while i == current;
+        self.txs[i].committed.*
+    }
+
+    -- Check the candidate committed subgraph. Every SI cycle includes
+    -- A -rw-> B -rw-> C with C the first committer on that cycle.
+    -- Allow A == C, the ordinary two-transaction write skew.
+    fn unsafe_order(*self, path: Danger, current: usize) -> bool {
+        let c? = self.end(path.outgoing, current) else { return false; }
+        let a? = self.end(path.incoming, current) else { return false; }
+        let b? = self.end(path.pivot, current) else { return false; }
+        c < b and c <= a
+    }
+
+    fn find(*self, id: usize, publishing: bool) -> ?Danger {
+        let recent? = self.txs[id].candidate.* else { return null; }
+        if self.live(recent) and (not publishing or self.unsafe_order(recent, id)) {
+            return recent;
+        }
+
+        -- A participant may abort, or a different path may satisfy the
+        -- commit-order criterion. Never rely on a single cached triple.
+        for i in 0usize..self.edges.len() {
+            let first = self.edges[i].*;
+            let pivot = first.writer;
+            var next = self.txs[pivot].outgoing.*;
+            while true {
+                let at? = next else { break; }
+                let second = self.edges[at].*;
+                next = second.next_out;
+                continue while first.reader != id and pivot != id and second.writer != id;
+                let path = Danger { incoming: first.reader, pivot: pivot, outgoing: second.writer }
+                return path while self.live(path) and (not publishing or self.unsafe_order(path, id));
+            }
+        }
+        null
+    }
+
+    pub fn danger(*self, tx: TxId<Self, owner>) -> ?Danger
+    where
+        quote owner: *Mvcc<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        self.find(tx.row, false)
+    }
+
+    pub fn abort(*self, tx: TxHandle<Self, owner>)
+    where
+        quote owner: *Mvcc<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        let id = tx.consume();
+        self.txs[id].aborted.* = true;
+    }
+
+    pub fn commit(*self, tx: TxHandle<Self, owner>) -> !SerializationFailureErr usize
+    where
+        quote owner: *Mvcc<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        let id = tx.consume();
+        let state = self.txs[id].*;
+        var next = state.writes;
+
+        -- First committer wins. Validate the whole write set before
+        -- linking even the first pending version.
+        while true {
+            let v? = next else { break; }
+            let row = self.versions[v].*;
+            next = row.next_write;
+            let key = self.keys[row.key].*;
+            let head? = key.head else { continue; }
+            let committed = self.txs[self.versions[head].writer.*].committed.*.unwrap();
+            if committed > state.snapshot {
+                self.txs[id].aborted.* = true;
+                return error SerializationFailureErr.WriteConflict { key: key.name, committed: committed }
+            }
+        }
+        let risk = self.find(id, true);
+        if risk != null {
+            self.txs[id].aborted.* = true;
+            return error SerializationFailureErr.DangerousStructure(risk);
+        }
+        self.clock.* += 1usize;
+        self.txs[id].committed.* = self.clock.*;
+        next = state.writes;
+        while true {
+            let v? = next else { break; }
+            let row = self.versions[v].*;
+            self.versions[v].previous.* = self.keys[row.key].head.*;
+            self.keys[row.key].head.* = v;
+            next = row.next_write;
+        }
+        self.clock.*
+    }
+
+    -- Reconstruct reachability and each rw pair from the immutable
+    -- read and write records, independently of adjacency list updates.
+    pub fn verify_invariants(*self) -> bool {
+        var commits = 0usize;
+        var writes = 0usize;
+        var published = 0usize;
+        var inputs = 0usize;
+        var outputs = 0usize;
+        for i in 0usize..self.txs.len() {
+            let tx = self.txs[i].*;
+            return false while tx.snapshot > self.clock.*;
+            if tx.committed != null {
+                let stamp = tx.committed.unwrap();
+                return false while tx.aborted or stamp <= tx.snapshot or stamp > self.clock.*;
+                for j in 0usize..i {
+                    return false while self.txs[j].committed.* == tx.committed;
+                }
+                commits += 1usize;
+            }
+            var cursor = tx.writes;
+            while true {
+                let k? = cursor else { break; }
+                writes += 1usize;
+                return false while writes > self.versions.len() or k >= self.versions.len();
+                let v = self.versions[k].*;
+                return false while v.writer != i or v.key >= self.keys.len();
+                return false while self.pending(i, v.key).unwrap() != k;
+                if tx.committed != null {
+                    published += 1usize;
+                } else {
+                    return false while v.previous != null;
+                }
+                cursor = v.next_write;
+            }
+            cursor = tx.incoming;
+            while true {
+                let k? = cursor else { break; }
+                inputs += 1usize;
+                return false while inputs > self.edges.len() or k >= self.edges.len() or self.edges[k].writer.* != i;
+                cursor = self.edges[k].next_in.*;
+            }
+            cursor = tx.outgoing;
+            while true {
+                let k? = cursor else { break; }
+                outputs += 1usize;
+                return false while outputs > self.edges.len() or k >= self.edges.len() or self.edges[k].reader.* != i;
+                cursor = self.edges[k].next_out.*;
+            }
+        }
+        return false while commits != self.clock.* or writes != self.versions.len();
+        return false while inputs != self.edges.len() or outputs != self.edges.len();
+        var linked = 0usize;
+        for k in 0usize..self.keys.len() {
+            var next = self.keys[k].head.*;
+            var upper = self.clock.*;
+            while true {
+                let pos? = next else { break; }
+                linked += 1usize;
+                return false while pos >= self.versions.len() or linked > published;
+                let v = self.versions[pos].*;
+                let time? = self.txs[v.writer].committed.* else { return false; }
+                return false while v.key != k or time > upper;
+                upper = time - 1usize;
+                next = v.previous;
+            }
+        }
+        return false while linked != published;
+        for i in 0usize..self.reads.len() {
+            let r = self.reads[i].*;
+            return false while r.reader >= self.txs.len();
+            for j in 0usize..self.versions.len() {
+                let v = self.versions[j].*;
+                if self.concurrent(r.reader, v.writer) and r.span.covers(self.keys[v.key].name.*) {
+                    return false while not self.edge(r.reader, v.writer);
+                }
+            }
+        }
+        for i in 0usize..self.edges.len() {
+            let edge = self.edges[i].*;
+            return false while edge.reader == edge.writer;
+            for j in 0usize..i {
+                return false while self.edges[j].reader.* == edge.reader and self.edges[j].writer.* == edge.writer;
+            }
+            if self.txs[edge.reader].aborted.* or self.txs[edge.writer].aborted.* {
+                continue;
+            }
+            return false while not self.concurrent(edge.reader, edge.writer);
+            var next = self.txs[edge.writer].outgoing.*;
+            while true {
+                let k? = next else { break; }
+                let out = self.edges[k].*;
+                next = out.next_out;
+                let path = Danger { incoming: edge.reader, pivot: edge.writer, outgoing: out.writer }
+                continue while not self.live(path);
+                return false while self.txs[edge.reader].candidate.* == null
+                    or self.txs[edge.writer].candidate.* == null
+                    or self.txs[out.writer].candidate.* == null;
+                return false while self.unsafe_order(path, self.txs.len());
+            }
+        }
+        true
+    }
+}

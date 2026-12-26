@@ -1,0 +1,223 @@
+use ds_44.LeftRight;
+use gc_alg_distributed_vm.{Call, Linearization, Register, RegisterOp}
+use std.mem.SharedRef;
+use std.prelude.*;
+use std.sync.{Arc, AtomicOrdering, AtomicU64, AtomicUsize, Barrier, Send, Sync}
+use std.thread;
+
+const BATCHES: usize = 128usize;
+const WIDTH: usize = 8usize;
+const LANES: usize = 64usize;
+
+struct Team {
+    db: LeftRight<Vec<u64>>,
+    next: AtomicUsize,
+    clock: AtomicU64,
+    barrier: Barrier,
+}
+
+-- Every field implements the corresponding thread-sharing protocol.
+-- All access to the non-atomic Vec payload is through LeftRight.
+derive Send, Sync for Team;
+
+struct Sample {
+    invoke: u64,
+    response: u64,
+    increment: bool,
+    value: u64,
+}
+
+derive Send for Sample;
+
+fn increment(cells: *Vec<u64>) {
+    for i in 0usize..LANES {
+        cells[i].* += i.as(u64) + 1u64;
+    }
+}
+
+fn inspect(view: SharedRef<Vec<u64>>) -> u64 {
+    -- SAFETY: only copy values from the pinned immutable replica.
+    let cells = unsafe { view.as_ptr() }
+    let first = cells.get(0usize).unwrap();
+    for i in 1usize..LANES {
+        assert(cells.get(i).unwrap() == first * (i.as(u64) + 1u64));
+    }
+    first
+}
+
+fn worker(team: Arc<Team>) -> Vec<Sample> {
+    -- SAFETY: the Arc keeps every shared field alive for the worker.
+    let writes = unsafe { team.as_ptr() }.next.fetch_add(1usize, AtomicOrdering.relaxed) < 2usize;
+    let records = Vec<Sample>.with_capacity(BATCHES * WIDTH);
+    for batch in 0usize..BATCHES {
+        for i in 0usize..WIDTH {
+            -- SAFETY: refresh the borrow per operation. The worker owns its Arc.
+            let core = unsafe { team.as_ptr() }
+            let db = core.db;
+            let start = core.clock.fetch_add(1u64, AtomicOrdering.seq_cst);
+
+            -- Force four overlapping intervals, then let the rest of
+            -- the batch run without per-operation synchronization.
+            if i == 0usize {
+                let _ = core.barrier.wait();
+            }
+            let prior: u64 = if writes {
+                let token = db.begin<db>();
+                let old: u64 = db.read(inspect);
+                db.commit<db>(token, increment);
+                old
+            } else {
+                db.read(inspect)
+            }
+
+            -- SAFETY: the commit invalidates views into the edited payload.
+            let end = unsafe { team.as_ptr() }.clock.fetch_add(1u64, AtomicOrdering.seq_cst);
+            records.push(Sample { invoke: start, response: end, increment: writes, value: prior });
+        }
+
+        -- Histories on opposite sides of this barrier do not overlap.
+        -- SAFETY: this Arc outlives the barrier.
+        let _ = unsafe { team.as_ptr() }.barrier.wait();
+    }
+    records
+}
+
+fn collect(samples: *Vec<Sample>, history: *Vec<Call<RegisterOp, ?u64>>, offset: usize)
+where
+    requires separated(samples.buffer(), history.buffer()),
+{
+    for i in offset..(offset + WIDTH) {
+        let s = samples[i];
+        let op = if s.increment.* { RegisterOp.fetch_add(1u64) } else { RegisterOp.load }
+        history.push(Call<RegisterOp, ?u64> { invoke_t: s.invoke.*, resp_t: s.response.*, op: op, res: s.value.* });
+    }
+}
+
+fn measure() {
+    let cells = Vec<u64>.with_capacity(LANES);
+    for i in 0usize..LANES {
+        cells.push(0u64);
+    }
+    let shared =
+        Arc<Team>
+            .new(
+                Team { db: LeftRight<Vec<u64>>.new(cells), next: AtomicUsize.new(0usize), clock: AtomicU64.new(0u64), barrier: Barrier.new(4usize) },
+            );
+    let a = thread.spawn_with(shared.clone(), worker)! {
+        _ => abort(),
+    }
+    let b = thread.spawn_with(shared.clone(), worker)! {
+        _ => abort(),
+    }
+    let c = thread.spawn_with(shared.clone(), worker)! {
+        _ => abort(),
+    }
+    let d = thread.spawn_with(shared.clone(), worker)! {
+        _ => abort(),
+    }
+    let first = a.join()! {
+        _ => abort(),
+    }
+    let second = b.join()! {
+        _ => abort(),
+    }
+    let third = c.join()! {
+        _ => abort(),
+    }
+    let fourth = d.join()! {
+        _ => abort(),
+    }
+    assert(shared.strong_count() == 1usize);
+    let history = Vec<Call<RegisterOp, ?u64>>.with_capacity(4usize * WIDTH);
+    for batch in 0usize..BATCHES {
+        history.clear();
+        let offset = batch * WIDTH;
+        collect(first.ref, history.ref, offset);
+        collect(second.ref, history.ref, offset);
+        collect(third.ref, history.ref, offset);
+        collect(fourth.ref, history.ref, offset);
+        for i in 0usize..4usize {
+            for j in 0usize..4usize {
+                assert(history[i * WIDTH].invoke_t.* < history[j * WIDTH].resp_t.*);
+            }
+        }
+        let initial = (offset * 2usize).as(u64);
+        let order = Linearization.check(Register, initial, history.as_slice()).unwrap();
+        assert(order.linearizable() and order.len() == WIDTH * 4usize);
+        assert(order.verify_invariants(Register, initial, history.as_slice()));
+        if batch == 0usize {
+            history[0usize].res.* = 999u64;
+            let impossible = Linearization.check(Register, initial, history.as_slice()).unwrap();
+            assert(not impossible.linearizable());
+        }
+    }
+
+    -- SAFETY: all other Arc owners have joined.
+    let target = unsafe { shared.as_ptr() }
+    let final_value: u64 = target.db.read(inspect);
+    assert(final_value == (BATCHES * WIDTH * 2usize).as(u64));
+    assert(target.db.stable_version().unwrap() == final_value and target.db.verify_invariants());
+}
+
+struct Rendezvous {
+    db: LeftRight<u64>,
+    start: AtomicUsize,
+    finished: AtomicUsize,
+}
+
+derive Send, Sync for Rendezvous;
+
+fn publish_one(shared: Arc<Rendezvous>) -> u64 {
+    -- SAFETY: the Arc owner survives the wait and the commit.
+    let team = unsafe { shared.as_ptr() }
+    while team.start.load(AtomicOrdering.acquire) == 0usize {
+        thread.yield_now();
+    }
+    let db = team.db;
+    let tx = db.begin<db>();
+    db
+        .commit<db>(
+            tx,
+            |x| {
+                x.* += 1u64;
+            },
+        );
+
+    -- SAFETY: refresh the borrow after editing the payload.
+    unsafe { shared.as_ptr() }.finished.store(1usize, AtomicOrdering.release);
+    1u64
+}
+
+test reader_spans_publication {
+    let shared = Arc<Rendezvous>.new(Rendezvous { db: LeftRight<u64>.new(5u64), start: AtomicUsize.new(0usize), finished: AtomicUsize.new(0usize) });
+    let writer = thread.spawn_with(shared.clone(), publish_one)! {
+        _ => abort(),
+    }
+
+    -- SAFETY: access only synchronized fields, keep the Arc alive until join.
+    let team = unsafe { shared.as_ptr() }
+    let db = team.db;
+    let result: u64 =
+        db
+            .read(
+                |before| {
+                    let old = before.get();
+                    team.start.store(1usize, AtomicOrdering.release);
+
+                    -- Wait in this test callback, not in the read protocol. A new
+                    -- reader can already see publication while this reader pins 5.
+                    while db.read(|next| next.get()) == old {
+                        thread.yield_now();
+                    }
+                    assert(before.get() == old and db.stable_version() == null);
+                    assert(team.finished.load(AtomicOrdering.acquire) == 0usize);
+                    old
+                },
+            );
+    let committed = writer.join()! {
+        _ => abort(),
+    }
+    assert(committed == 1u64 and result == 5u64);
+    assert(db.read(|v| v.get()) == 6u64 and db.stable_version().unwrap() == 1u64);
+    assert(team.finished.load(AtomicOrdering.acquire) == 1usize and db.verify_invariants());
+}

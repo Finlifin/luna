@@ -1,0 +1,11 @@
+use gc_alg_reasoning.{Equality, Ground, Theory, TheoryErr}
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let atom: Array<Equality, 1> = [Equality { lhs: 0usize, rhs: 0usize }];
+    let terms: Array<Ground, 1> = [Ground.constant(2u32)];
+    let valid = Theory.new(terms.as_slice(), atom.as_slice()).unwrap();
+    terms[0usize].* = Ground.app(2u32, usize.MAX, usize.MAX);
+    let result = Theory.new(terms.as_slice(), atom.as_slice());
+    if result matches error TheoryErr.InvalidTerm { 0i32 } else { 42i32 }
+}

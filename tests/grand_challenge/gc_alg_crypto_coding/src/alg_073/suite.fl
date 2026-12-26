@@ -1,0 +1,248 @@
+use alg_072.suite.{block, bytes}
+use alg_073.point.{Point, curve_d}
+use alg_073.scalar.Scalar;
+use alg_073.{Batch, BatchErr, Ed25519, NonCanonicalPointErr, SignatureForgedErr, Term, pippenger}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.{Random, Xoshiro256PlusPlus}
+use property_test.TestErr;
+use std.prelude.*;
+
+-- RFC 8032 section 7.1, public test vectors 1 to 3.
+const SEED0: str = "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60";
+const KEY0: str = "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a";
+const SIG0: str = "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b";
+
+const SEED1: str = "4ccd089b28ff96da9db6c346ec114e0f5b8a319f35aba624da8cf6ed4fb8a6fb";
+const KEY1: str = "3d4017c3e843895a92b70aa74d1b7ebc9c982ccf2ec4968cc0cd55f12af4660c";
+const SIG1: str = "92a009a9f0d4cab8720e820b5f642540a2b27b5416503f8fb3762223ebdb69da085ac1e43e15996e458f3613d0f11d8c387b2eaeb4302aeeb00d291612bb0c00";
+
+const SEED2: str = "c5aa8df43f9f837bedb7442f31dcb7b166d38535076f094b85ce3a2e0b4458f7";
+const KEY2: str = "fc51cd8e6218a1a38da47ed00230f0580816ed13ba3303ac5deb911548908025";
+const SIG2: str = "6291d657deec24024827e69c3abe01a30ce548a284743a445e3680d7db5ac3ac18ff9b538d16f290ae67f760984dc6594a7c15e9716ed28dc027beceea1ec40a";
+
+pure comptime fn reference() -> u64 {
+    let expected = bytes(SIG0);
+    var word = 0u64;
+    for i in 0..8 {
+        word = word * 256u64 + expected[i].as(u64);
+    }
+    word
+}
+
+pub const EXPECTED: u64 = reference();
+
+fn vector(comptime seed: str, comptime key: str, comptime signature: str, message: Slice<u8>) -> Ed25519 {
+    let input = block(seed);
+    let out = Ed25519.sign(input.ref, message);
+    let expected = Array<u8, 64>.from_comptime_list(bytes(signature));
+    assert(out.public_key == block(key) and out.signature == expected);
+    out.verify(message)! {
+        _ => abort(),
+    }
+    out
+}
+
+struct Fixture {}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        let batch =
+            Batch<.A = A, .allocator = allocator>.new(64usize)! {
+                BatchErr.InvalidSize or BatchErr.Full or BatchErr.Incomplete => abort(),
+            }!;
+        let bytes0: Array<u8, 2> = [175u8, 130u8];
+        let bytes1: Array<u8, 1> = [114u8];
+        let view = bytes0.as_slice();
+        let empty = view.slice(0usize, 0usize).unwrap();
+        let a = vector(SEED0, KEY0, SIG0, empty);
+        let b = vector(SEED1, KEY1, SIG1, bytes1.as_slice());
+        let c = vector(SEED2, KEY2, SIG2, bytes0.as_slice());
+        for i in 0usize..64usize {
+            if i % 3usize == 0usize {
+                batch.push(a.ref, empty)! {
+                    _ => abort(),
+                }
+            } else if i % 3usize == 1usize {
+                batch.push(b.ref, bytes1.as_slice())! {
+                    _ => abort(),
+                }
+            } else {
+                batch.push(c.ref, bytes0.as_slice())! {
+                    _ => abort(),
+                }
+            }
+        }
+        assert(batch.window() == 4usize);
+        let rng = Xoshiro256PlusPlus.from_seed(73u64);
+        let ptr = rng.ref;
+        let result = batch.verify()# {
+            Random() => ptr.next_u64(),
+        }
+        result! {
+            _ => abort(),
+        }
+        var word = 0u64;
+        for i in 0usize..8usize {
+            word = word * 256u64 + a.signature[i].*.as(u64);
+        }
+        word
+    }
+}
+
+pub fn run() -> u64 {
+    let scratch = scratch_bytes(131072usize);
+    assert(check_allocators(Fixture, scratch.as_slice()).unwrap() > 0usize);
+    assert(check_oracle(Buckets, WeightedSum, Inputs, Array<u8, 32>, .seed = 73u64, .label = "ALG-073").unwrap() matches null);
+    let word = Fixture.run();
+    assert(word == EXPECTED);
+    word
+}
+
+test signatures {
+    assert(run() == 16525469553239567474u64);
+}
+
+struct Inputs {
+    values: Array<u64, 8>,
+    width: usize,
+}
+
+impl Draw for Inputs {
+    fn draw() -> #Random !TestErr Self {
+        let words = Array<u64, 8>.from_repeat(0u64);
+        for i in 0usize..8usize {
+            words[i].* = Random()#;
+        }
+        Self { values: words, width: 3usize + (Random()# % 3u64).as(usize) }
+    }
+}
+
+struct Buckets {
+    valid: bool,
+}
+
+impl NaiveOracle<Inputs, Array<u8, 32>> for Buckets {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, inputs: *Inputs) -> Array<u8, 32> {
+        let d = curve_d();
+        let width = inputs.width.*;
+        let work = Array<Point, 32>.from_repeat(Point.identity());
+        let all = work.as_slice();
+        let buckets = all.slice(0usize, BitVec<64>.from_bit(width).as(usize)).unwrap();
+        let terms = Array<Term, 8>.from_repeat(Term { point: Point.identity(), scalar: Array<u8, 32>.from_repeat(0u8) });
+        let base = Point.base();
+        var point = base;
+        for i in 0usize..8usize {
+            let s = Scalar.short(inputs.values[i].*, 0u64);
+            terms[i].* = Term { point: point, scalar: s.encode() }
+            point = point.add(base, d);
+        }
+        let sum = pippenger(terms.as_slice(), buckets, width, d);
+        self.valid.* = sum.verify_invariants(d);
+        sum.encode()
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct WeightedSum {
+    valid: bool,
+}
+
+impl NaiveOracle<Inputs, Array<u8, 32>> for WeightedSum {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, inputs: *Inputs) -> Array<u8, 32> {
+        -- The points are B, 2B, ..., 8B. Combine coefficients in
+        -- ordinary u128 arithmetic, then do one binary multiplication.
+        var total = 0u128;
+        for i in 0usize..8usize {
+            total += (i + 1usize).as(u128) * inputs.values[i].*.as(u128);
+        }
+        let s = Scalar.short(total'bitvec[0..64].as(u64), total'bitvec[64..128].as(u64));
+        let d = curve_d();
+        let result = Point.base().scale(s, d);
+        self.valid.* = result.verify_invariants(d);
+        result.encode()
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+test invalid {
+    let m: Array<u8, 1> = [114u8];
+    let other: Array<u8, 1> = [115u8];
+    let valid = vector(SEED1, KEY1, SIG1, m.as_slice());
+    assert(valid.verify(other.as_slice()) matches error SignatureForgedErr.Equation);
+    var bad = valid;
+    bad.public_key = Array<u8, 32>.from_repeat(255u8);
+    assert(bad.verify(m.as_slice()) matches error NonCanonicalPointErr.Encoding);
+    bad.public_key = Array<u8, 32>.from_repeat(0u8);
+    bad.public_key[0usize].* = 1u8;
+    assert(bad.verify(m.as_slice()) matches error NonCanonicalPointErr.SmallOrder);
+    bad.public_key[31usize].* = 128u8;
+    assert(bad.verify(m.as_slice()) matches error NonCanonicalPointErr.Encoding);
+    let order = block("edd3f55c1a631258d69cf7a2def9de1400000000000000000000000000000010");
+    let overflow = valid;
+    for i in 0usize..32usize {
+        overflow.signature[i + 32usize].* = order[i].*;
+    }
+    assert(overflow.verify(m.as_slice()) matches error SignatureForgedErr.InvalidScalar);
+    let batch = Batch.new(1usize).unwrap();
+    assert(batch.push(bad.ref, m.as_slice()) matches error NonCanonicalPointErr.Encoding);
+    let empty = batch.verify()# {
+        Random() => abort(),
+    }
+    assert(empty matches error BatchErr.Incomplete);
+    batch.push(valid.ref, m.as_slice())! {
+        _ => abort(),
+    }
+    assert(batch.push(valid.ref, m.as_slice()) matches error BatchErr.Full);
+    let result = batch.verify()# {
+        Random() => abort(),
+    }
+    result! {
+        _ => abort(),
+    }
+}
+
+test thresholds {
+    let m: Array<u8, 1> = [114u8];
+    let other: Array<u8, 1> = [115u8];
+    let valid = vector(SEED1, KEY1, SIG1, m.as_slice());
+    let rng = Xoshiro256PlusPlus.from_seed(7301u64);
+    let ptr = rng.ref;
+    for i in 0usize..3usize {
+        let n = if i == 0usize {
+            63usize
+        } else if i == 1usize {
+            64usize
+        } else {
+            128usize
+        }
+        let batch = Batch.new(n).unwrap();
+        for j in 0usize..n {
+            let message = if j == 51usize { other.as_slice() } else { m.as_slice() }
+            batch.push(valid.ref, message)! {
+                _ => abort(),
+            }
+        }
+        if n >= 64usize {
+            let no_random = batch.verify()# {
+                Random() => 0u64,
+            }
+            assert(no_random matches error SignatureForgedErr.RandomFailure);
+        }
+        assert(batch.window() == (if i == 0usize { 0usize } else { i + 3usize }));
+        let result = batch.verify()# {
+            Random() => ptr.next_u64(),
+        }
+        assert(result matches error SignatureForgedErr.Equation);
+    }
+}

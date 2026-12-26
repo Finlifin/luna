@@ -1,0 +1,9 @@
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    eprint("a");
+    eprint("b");
+    eprint("c");
+    eprintln("d");
+    0i32
+}

@@ -1,0 +1,20 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.tests",
+    name: "gc_alg_compilers",
+    version: "0.1.0",
+    entry: "src/main.fl",
+    implicit_prelude: false,
+    dependencies: {
+        std: { namespace: "lang.flurry" },
+        prng: { path: "../../../packages/prng" },
+        num_big: { path: "../../../packages/num_big" },
+        soa_kit: { path: "../../../packages/soa_kit" },
+        bitset: { path: "../../../packages/bitset" },
+        property_test: { path: "../../../packages/property_test" },
+        gc_harness: { path: "../gc_harness" },
+        gc_alg_algebra: { path: "../gc_alg_algebra" },
+        gc_alg_scientific: { path: "../gc_alg_scientific" },
+        gc_alg_reasoning: { path: "../gc_alg_reasoning" },
+        gc_alg_graph_flow: { path: "../gc_alg_graph_flow" },
+    },
+}

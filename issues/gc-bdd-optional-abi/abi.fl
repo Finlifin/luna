@@ -1,0 +1,44 @@
+use std.mem.Id;
+use std.prelude.*;
+
+struct Item where T, quote owner: *T {
+    private raw: u32,
+}
+
+impl Clone for Item<T, owner> where T, quote owner: *T {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for Item<T, owner> where T, quote owner: *T {}
+
+unsafe impl OptionCase for Item<T, owner> where T, quote owner: *T {
+    pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
+    unsafe fn option_case_null() -> Self = Self { raw: u32.MAX }
+}
+
+struct Pool where A :- Allocator, quote alloc: lift *A {
+    size: u32,
+}
+
+impl Pool<A, alloc> where A :- Allocator, quote alloc: lift *A {
+    fn get(*self, x: u32) -> !AllocErr ?Item<Self, owner>
+    where
+        quote owner: *Pool<A, alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        return null while x >= self.size.*;
+        Item<Self, owner> { raw: x }
+    }
+}
+
+fn attempt() -> !AllocErr u32 where A :- Allocator, quote alloc: lift *A {
+    let p = Pool<A, alloc> { size: 32u32 }
+    let t = p.get<p.ref>(7u32)!.unwrap();
+    t.raw
+}
+
+test actual {
+    let x = attempt<DefaultAllocator, DefaultAllocator.default>().unwrap();
+    println("got {}", x);
+    assert(x == 7u32);
+}

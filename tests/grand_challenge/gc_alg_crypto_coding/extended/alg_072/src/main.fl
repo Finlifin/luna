@@ -1,0 +1,6 @@
+use gc_alg_crypto_coding.verify_million;
+
+pub fn main() -> i32 {
+    verify_million();
+    0i32
+}

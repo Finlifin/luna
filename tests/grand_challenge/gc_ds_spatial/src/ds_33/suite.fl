@@ -1,0 +1,188 @@
+use ds_33.{Instant, Kinetic, Motion, on_kinetic_swap}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+pure comptime fn reference() -> u64 {
+    var word = 1u64;
+    var last = 1u64;
+    for i in 0..7 {
+        let next = if i * i + 7 < 6 * i { 2u64 } else { 1u64 }
+        if next != last {
+            word = 10u64 * word + next;
+        }
+        last = next;
+    }
+    word
+}
+
+pub const EXPECTED: u64 = reference();
+
+const ZERO: Motion = Motion { a: 0i16, b: 0i16, c: 0i16 }
+
+struct Trace {
+    word: u64,
+}
+
+impl Trace {
+    fn observe(*self, t: Instant, old: usize, next: usize) {
+        assert(old.as(u64) + 1u64 == self.word.* % 10u64);
+        if old == 0usize {
+            assert(t.compare_ratio(158u16, 100u16).unwrap() == 1i128 and t.compare_ratio(159u16, 100u16).unwrap() == -1i128);
+        } else {
+            assert(t.compare_ratio(441u16, 100u16).unwrap() == 1i128 and t.compare_ratio(442u16, 100u16).unwrap() == -1i128);
+        }
+        self.word.* = self.word.* * 10u64 + next.as(u64) + 1u64;
+    }
+}
+
+struct Fixture {}
+
+fn evaluate() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let db = Kinetic<.A = A, .allocator = alloc>.try_new(3usize)!;
+    assert(db.replace(0usize, ZERO));
+    assert(db.replace(1usize, Motion { a: 1i16, b: -6i16, c: 7i16 }));
+    assert(db.replace(2usize, Motion { a: 1i16, b: -2i16, c: 1i16 }));
+    let trace = Trace { word: db.winner().unwrap().as(u64) + 1u64 }
+    let sink = trace.ref;
+    let ok = db.advance_to(6u16, 1u16)# {
+        on_kinetic_swap(t, prev, next) => sink.observe(t, prev, next),
+    }
+    assert(ok and db.winner().unwrap() == 0usize and db.verify_invariants());
+    trace.word
+}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(evaluate<A, allocator>())
+    }
+}
+
+struct Step {
+    id: usize,
+    path: ?Motion,
+    dt: u16,
+}
+
+impl Draw for Step {
+    fn draw() -> #Random !TestErr Self {
+        let a = (Random()# % 11u64).as(i16) - 5i16;
+        let b = (Random()# % 61u64).as(i16) - 30i16;
+        let c = (Random()# % 801u64).as(i16) - 400i16;
+        Self {
+            id: (Random()# % 8u64).as(usize),
+            path: if Random()# % 4u64 == 0u64 { null } else { Motion { a: a, b: b, c: c } },
+            dt: (Random()# % 4u64).as(u16),
+        }
+    }
+}
+
+struct Tournament {
+    queue: Kinetic,
+    tick: u16,
+}
+
+impl NaiveOracle<Step, ?usize> for Tournament {
+    fn initial() -> Self = Self { queue: Kinetic.new(8usize), tick: 0u16 }
+
+    fn apply(*self, s: *Step) -> ?usize {
+        assert(self.queue.replace(s.id.*, s.path.*));
+        self.tick.* += s.dt.*;
+        let ok = self.queue.advance_to(self.tick.*, 8u16)# {
+            on_kinetic_swap(_, _, _) => (),
+        }
+        assert(ok);
+        self.queue.winner()
+    }
+
+    fn verify_invariants(*self) -> bool {
+        self.queue.verify_invariants() and self.queue.now().compare_ratio(self.tick.*, 8u16).unwrap() == 0i128
+    }
+}
+
+struct Direct {
+    paths: Array<?Motion, 8>,
+    tick: i64,
+    best: ?usize,
+}
+
+fn earlier(x: Motion, y: Motion, t: i64) -> bool {
+    let a = x.a.as(i64) - y.a.as(i64);
+    let b = 8i64 * (x.b.as(i64) - y.b.as(i64));
+    let c = 64i64 * (x.c.as(i64) - y.c.as(i64));
+    let gap = (a * t + b) * t + c;
+    return gap < 0i64 while gap != 0i64;
+    let slope = 2i64 * a * t + b;
+    if slope != 0i64 { slope < 0i64 } else { a < 0i64 }
+}
+
+impl NaiveOracle<Step, ?usize> for Direct {
+    fn initial() -> Self = Self { paths: Array<?Motion, 8>.from_repeat(null), tick: 0i64, best: null }
+
+    fn apply(*self, s: *Step) -> ?usize {
+        self.paths[s.id.*].* = s.path.*;
+        self.tick.* += s.dt.*.as(i64);
+        self.best.* = null;
+        for i in 0usize..8usize {
+            let v? = self.paths[i].* else { continue; }
+            if (self.best.* matches null) or earlier(v, self.paths[self.best.*.unwrap()].*.unwrap(), self.tick.*) {
+                self.best.* = i;
+            }
+        }
+        self.best.*
+    }
+
+    fn verify_invariants(*self) -> bool {
+        for i in 0usize..8usize {
+            let v? = self.paths[i].* else { continue; }
+            let k? = self.best.* else { return false; }
+            return false while earlier(v, self.paths[k].*.unwrap(), self.tick.*);
+        }
+        true
+    }
+}
+
+pub fn run() -> u64 {
+    let storage = scratch_bytes(32768usize);
+    assert(check_allocators(Fixture, storage.as_slice()).unwrap() > 0usize);
+    assert(check_oracle(Tournament, Direct, Step, ?usize, .label = "DS-33", .seed = 33u64).unwrap() matches null);
+    let value: u64 = Fixture.run();
+    assert(value == EXPECTED);
+    value
+}
+
+test compare_tournament_and_direct_minimum {
+    assert(run() == 121u64);
+}
+
+test simultaneous_crossing_and_repair_identity {
+    let db = Kinetic.new(4usize);
+    for i in 0usize..4usize {
+        let b = 3i16 - 2i16 * i.as(i16);
+        assert(db.replace(i, Motion { a: 0i16, b: b, c: -b }));
+    }
+    let ok = db.advance_to(1u16, 1u16)# {
+        on_kinetic_swap(t, from, to) => {
+            assert(t.compare_ratio(1u16, 1u16).unwrap() == 0i128);
+            assert(from == 0usize and to == 3usize);
+        },
+    }
+    assert(ok and db.verify_invariants() and db.winner().unwrap() == 3usize);
+    let pending = db.begin<db.ref>(1usize);
+    let changed = db.replace(0usize, Motion { a: 0i16, b: 0i16, c: 3i16 });
+    let stale = db.commit(pending, null);
+    assert(changed and not stale);
+    let cancel = db.begin<db.ref>(3usize);
+    db.cancel(cancel);
+    assert(not db.replace(3usize, Motion { a: -512i16, b: 0i16, c: 0i16 }));
+    let backward = db.advance_to(1u16, 2u16)# {
+        on_kinetic_swap(_, _, _) => abort(),
+    }
+    assert(not backward and db.winner().unwrap() == 3usize and db.verify_invariants());
+}

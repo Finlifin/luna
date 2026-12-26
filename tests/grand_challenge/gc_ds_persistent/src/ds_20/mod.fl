@@ -1,0 +1,494 @@
+use prng.{Random, Xoshiro256PlusPlus, random_bounded_u64, random_u64}
+use soa_kit.{SoaRecord, SoaVec}
+use std.mem.{alloc_effect, deliver_domain_alloc}
+use std.prelude.*;
+
+pub use suite.{EXPECTED, run}
+
+pub enum SequenceErr {
+    UnknownVersion(usize),
+    Bounds { start: usize, end: usize, size: usize },
+    LengthOverflow,
+}
+
+derive Clone, Copy, Eq, Debug for SequenceErr;
+
+-- Snapshot zero is always empty. All offsets and half-open intervals
+-- refer to the chosen version, never to the most recent operation.
+pub enum Edit {
+    append { base: usize, value: u64 },
+    concat { left: usize, right: usize },
+    split { base: usize, at: usize },
+    reverse { base: usize, start: usize, end: usize },
+    affine { base: usize, start: usize, end: usize, scale: u64, shift: u64 },
+}
+
+derive Clone, Copy for Edit;
+
+pub struct Published {
+    pub first: usize,
+    pub second: ?usize,
+}
+
+derive Clone, Copy, Eq for Published;
+
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+enum Slot {
+    at: 0..0xFFFF_FFFF,
+}
+
+impl Clone for Slot {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for Slot {}
+
+impl Slot {
+    pure fn index(self) -> usize = self'bitvec.as(usize);
+}
+
+struct Tag {
+    flipped: bool,
+    scale: u64,
+    shift: u64,
+}
+
+derive Clone, Copy, Eq for Tag;
+
+impl Tag {
+    pure fn identity() -> Self = Self { flipped: false, scale: 1u64, shift: 0u64 }
+
+    pure fn apply(self, value: u64) -> u64 = self.scale *% value +% self.shift;
+
+    pure fn total(self, sum: u64, n: usize) -> u64 = self.scale *% sum +% self.shift *% n.as(u64);
+
+    pure fn then(self, after: Self) -> Self {
+        Self { flipped: self.flipped != after.flipped, scale: self.scale *% after.scale, shift: after.apply(self.shift) }
+    }
+}
+
+struct Hot {
+    left: ?Slot,
+    right: ?Slot,
+    size: usize,
+    height: usize,
+    priority: u64,
+    leaders: usize,
+}
+
+struct Cold {
+    value: u64,
+    sum: u64,
+    pending: Tag,
+}
+
+derive Clone, Copy, SoaRecord for Hot;
+derive Clone, Copy, SoaRecord for Cold;
+
+struct Row {
+    hot: Hot,
+    cold: Cold,
+}
+
+struct Frame {
+    row: Row,
+    right: bool,
+}
+
+derive Clone, Copy for Row;
+derive Clone, Copy for Frame;
+
+struct Parts {
+    left: ?Slot,
+    right: ?Slot,
+}
+
+{-
+    Equal priorities are common when snapshots share a subtree. Among
+    occurrences of the maximum priority choose a side in proportion to
+    its number of candidates. Counting occurrences, not distinct arena
+    slots, applies even when both arguments are the very same snapshot.
+-}
+fn prefer_left(a: Hot, b: Hot) -> #Random bool {
+    return a.priority > b.priority while a.priority != b.priority;
+    let total = a.leaders + b.leaders;
+    let draw = random_bounded_u64(total.as(u64))#! {
+        _ => abort(),
+    }
+    draw < a.leaders.as(u64)
+}
+
+pub struct Sequence
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private hot: SoaVec<Hot, .A = A, .allocator = allocator>,
+    private cold: SoaVec<Cold, .A = A, .allocator = allocator>,
+    private roots: Vec<?Slot, .A = A, .allocator = allocator>,
+    private trail: Vec<Frame, .A = A, .allocator = allocator>,
+    private rng: Xoshiro256PlusPlus,
+}
+
+enum State {
+    clean,
+    deferred,
+}
+
+derive Clone, Copy, Eq for State;
+
+pure comptime fn Payload(tag: Symbol) -> Type {
+    tag match {
+        .clean => void,
+        .deferred => Tag,
+        _ => NoReturn,
+    }
+}
+
+struct Pending
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+    quote owner: *Sequence<.A = A, .allocator = allocator>,
+{
+    slot: Slot,
+}
+
+impl VariantPatternView
+    for Pending<owner, .A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A, quote owner: *Sequence<.A = A, .allocator = alloc> {
+    assoc Tag: Type = State;
+    assoc View: pure comptime fn(Symbol) -> Type = Payload;
+
+    fn variant_pattern_view_tag(*self) -> State {
+        let pending = owner.cold.col_get(.pending, self.slot.*.index()).unwrap();
+        if pending == Tag.identity() { .clean } else { .deferred }
+    }
+
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
+        inline if tag == .clean { () } else { owner.cold.col_get(.pending, self.slot.*.index()).unwrap() }
+    }
+}
+
+-- Published rows are immutable. Both projections read a single column,
+-- and expansion copies the tag before allocating any replacement rows.
+unsafe impl StableVariantPatternView
+    for Pending<owner, .A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A, quote owner: *Sequence<.A = A, .allocator = alloc> {}
+
+impl Sequence<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn new(seed: u64) -> Self {
+        Self {
+            hot: SoaVec<Hot, .A = A, .allocator = alloc>.new(),
+            cold: SoaVec<Cold, .A = A, .allocator = alloc>.new(),
+            roots: Vec<?Slot, .A = A, .allocator = alloc>.new(),
+            trail: Vec<Frame, .A = A, .allocator = alloc>.new(),
+            rng: Xoshiro256PlusPlus.from_seed(seed),
+        }
+    }
+
+    pub fn versions(*self) -> usize = self.roots.len() + 1usize;
+    pub fn nodes(*self) -> usize = self.hot.len();
+
+    fn root(*self, version: usize) -> !SequenceErr ?Slot {
+        return null while version == 0usize;
+        return error SequenceErr.UnknownVersion(version) while version > self.roots.len();
+        self.roots[version - 1usize].*
+    }
+
+    fn size(*self, slot: ?Slot) -> usize {
+        let id? = slot else { return 0usize; }
+        self.hot.col_get(.size, id.index()).unwrap()
+    }
+
+    fn depth(*self, slot: ?Slot) -> usize {
+        let id? = slot else { return 0usize; }
+        self.hot.col_get(.height, id.index()).unwrap()
+    }
+
+    fn leaders(*self, slot: ?Slot, priority: u64) -> usize {
+        let id? = slot else { return 0usize; }
+        let row = self.hot.get(id.index()).unwrap();
+        if row.priority == priority { row.leaders } else { 0usize }
+    }
+
+    fn total(*self, slot: ?Slot) -> u64 {
+        let id? = slot else { return 0u64; }
+        self.cold.col_get(.sum, id.index()).unwrap()
+    }
+
+    pub fn len(*self, version: usize) -> !SequenceErr usize = self.size(self.root(version)!);
+    pub fn height(*self, version: usize) -> !SequenceErr usize = self.depth(self.root(version)!);
+    pub fn sum(*self, version: usize) -> !SequenceErr u64 = self.total(self.root(version)!);
+
+    -- Reads carry ancestor tags down the path without cloning. A row's
+    -- own reversal has already swapped its child slots.
+    pub fn get(*self, version: usize, index: usize) -> !SequenceErr ?u64 {
+        var cursor = self.root(version)!;
+        var lazy = Tag.identity();
+        var at = index;
+        while cursor is slot? do {
+            let i = slot.index();
+            let row = self.hot.get(i).unwrap();
+            let first = if lazy.flipped { row.right } else { row.left }
+            let second = if lazy.flipped { row.left } else { row.right }
+            let before = self.size(first);
+            if at == before {
+                return lazy.apply(self.cold.col_get(.value, i).unwrap());
+            }
+            lazy = self.cold.col_get(.pending, i).unwrap().then(lazy);
+            if at < before {
+                cursor = first;
+            } else {
+                at -= before + 1usize;
+                cursor = second;
+            }
+        }
+        null
+    }
+
+    fn store(*self, row: Row) -> !AllocErr Slot {
+        let i = self.nodes();
+        return error AllocErr.InvalidLayout while i >= 0xFFFF_FFFFusize;
+        self.hot.try_push(row.hot)!;
+        self.cold.try_push(row.cold)!;
+        Slot.at(i.as(u32))
+    }
+
+    fn leaf(*self, value: u64) -> !AllocErr Slot {
+        let source = self.rng;
+        let priority = random_u64()# {
+            Random() => source.next_u64(),
+        }
+        let hot = Hot { left: null, right: null, size: 1usize, height: 1usize, priority: priority, leaders: 1usize }
+        self.store(Row { hot: hot, cold: Cold { value: value, sum: value, pending: Tag.identity() } })
+    }
+
+    fn tagged(*self, slot: ?Slot, tag: Tag) -> !AllocErr ?Slot {
+        let id? = slot else { return null; }
+        return slot while tag == Tag.identity();
+        var hot = self.hot.get(id.index()).unwrap();
+        let old = self.cold.get(id.index()).unwrap();
+        if tag.flipped {
+            let tmp = hot.left;
+            hot.left = hot.right;
+            hot.right = tmp;
+        }
+        let cold = Cold { value: tag.apply(old.value), sum: tag.total(old.sum, hot.size), pending: old.pending.then(tag) }
+        self.store(Row { hot: hot, cold: cold })!
+    }
+
+    fn expand(*self, slot: Slot) -> !AllocErr Row {
+        let view = Pending<self, .A = A, .allocator = alloc> { slot: slot }
+        var row = Row { hot: self.hot.get(slot.index()).unwrap(), cold: self.cold.get(slot.index()).unwrap() }
+        let pending = view match {
+            .clean => return row,
+            .deferred(tag) => tag,
+        }
+        row.hot.left = self.tagged(row.hot.left, pending)!;
+        row.hot.right = self.tagged(row.hot.right, pending)!;
+        row.cold.pending = Tag.identity();
+        row
+    }
+
+    fn rebuild(*self, frame: Frame, child: ?Slot) -> !AllocErr Slot {
+        var hot = frame.row.hot;
+        if frame.right {
+            hot.right = child;
+        } else {
+            hot.left = child;
+        }
+        hot.size = self.size(hot.left) + self.size(hot.right) + 1usize;
+        hot.height = self.depth(hot.left).max(self.depth(hot.right)) + 1usize;
+        hot.leaders = self.leaders(hot.left, hot.priority) + self.leaders(hot.right, hot.priority) + 1usize;
+        let value = frame.row.cold.value;
+        let sum = self.total(hot.left) +% value +% self.total(hot.right);
+        self.store(Row { hot: hot, cold: Cold { value: value, sum: sum, pending: Tag.identity() } })
+    }
+
+    -- The explicit descent stack bounds native stack use even for an
+    -- unlucky priority stream. Only the boundary paths are rebuilt.
+    fn merge(*self, left: ?Slot, right: ?Slot) -> !AllocErr ?Slot {
+        var a = left;
+        var b = right;
+        while a != null and b != null {
+            let x = a.unwrap();
+            let y = b.unwrap();
+            let source = self.rng;
+            let first = prefer_left(self.hot.get(x.index()).unwrap(), self.hot.get(y.index()).unwrap())# {
+                Random() => source.next_u64(),
+            }
+            if first {
+                let row = self.expand(x)!;
+                self.trail.try_push(Frame { row: row, right: true })!;
+                a = row.hot.right;
+            } else {
+                let row = self.expand(y)!;
+                self.trail.try_push(Frame { row: row, right: false })!;
+                b = row.hot.left;
+            }
+        }
+        var result = if a == null { b } else { a }
+        while self.trail.pop() is frame? do {
+            result = self.rebuild(frame, result)!;
+        }
+        result
+    }
+
+    fn split_at(*self, root: ?Slot, prefix: usize) -> !AllocErr Parts {
+        var cursor = root;
+        var k = prefix;
+        var parts = Parts { left: null, right: null }
+        while cursor is id? do {
+            if k == 0usize {
+                parts.right = cursor;
+                break;
+            }
+            if k == self.size(cursor) {
+                parts.left = cursor;
+                break;
+            }
+            let row = self.expand(id)!;
+            let before = self.size(row.hot.left);
+            let right = k > before;
+            self.trail.try_push(Frame { row: row, right: right })!;
+            if right {
+                k -= before + 1usize;
+                cursor = row.hot.right;
+            } else {
+                cursor = row.hot.left;
+            }
+        }
+        while self.trail.pop() is frame? do {
+            if frame.right {
+                parts.left = self.rebuild(frame, parts.left)!;
+            } else {
+                parts.right = self.rebuild(frame, parts.right)!;
+            }
+        }
+        parts
+    }
+
+    fn publish(*self, root: ?Slot) -> !AllocErr Published {
+        self.roots.try_push(root)!;
+        Published { first: self.roots.len(), second: null }
+    }
+
+    fn modify_range(*self, base: usize, start: usize, end: usize, tag: Tag) -> ![AllocErr, SequenceErr] Published {
+        let root = self.root(base)!;
+        let n = self.size(root);
+        if start > end or end > n {
+            return error SequenceErr.Bounds { start: start, end: end, size: n }
+        }
+        if start == end or tag == Tag.identity() {
+            return self.publish(root)!;
+        }
+        let prefix = self.split_at(root, start)!;
+        let middle = self.split_at(prefix.right, end - start)!;
+        let modified = self.tagged(middle.left, tag)!;
+        let joined = self.merge(prefix.left, modified)!;
+        self.publish(self.merge(joined, middle.right)!)!
+    }
+
+    fn stage(*self, edit: Edit) -> ![AllocErr, SequenceErr] Published {
+        edit match {
+            .append { base: v, value: value } => {
+                let root = self.root(v)!;
+                return error SequenceErr.LengthOverflow while self.size(root) == usize.MAX;
+                let item = self.leaf(value)!;
+                self.publish(self.merge(root, item)!)!
+            },
+            .concat { left: l, right: r } => {
+                let a = self.root(l)!;
+                let b = self.root(r)!;
+                return error SequenceErr.LengthOverflow while self.size(a) > usize.MAX - self.size(b);
+                self.publish(self.merge(a, b)!)!
+            },
+            .split { base: v, at: k } => {
+                let root = self.root(v)!;
+                let n = self.size(root);
+                if k > n {
+                    return error SequenceErr.Bounds { start: k, end: k, size: n }
+                }
+                let parts = self.split_at(root, k)!;
+                let a = self.publish(parts.left)!;
+                let b = self.publish(parts.right)!;
+                Published { first: a.first, second: b.first }
+            },
+            .reverse { base: v, start: l, end: r } => { self.modify_range(v, l, r, Tag { flipped: true, scale: 1u64, shift: 0u64 })! },
+            .affine { base: v, start: l, end: r, scale: a, shift: b } => { self.modify_range(v, l, r, Tag { flipped: false, scale: a, shift: b })! },
+        }
+    }
+
+    pub spec fn edit_effect(*self, allocator: *A) -> MemoryEffect {
+        modify(self) and alloc_effect(allocator) and kill(self.hot.buffer(), self.cold.buffer(), self.roots.storage_view(), self.trail.storage_view())
+    }
+
+    -- Nothing reachable from a published root is ever overwritten.
+    -- Roll back both column counts, both possible outputs of a split,
+    -- the temporary path stack and all draws consumed by this attempt.
+    pub fn try_edit(*self, edit: Edit) -> ![AllocErr, SequenceErr] Published
+    where
+        outcomes self.edit_effect(alloc),
+    {
+        let nodes = self.nodes();
+        let versions = self.roots.len();
+        let checkpoint = self.rng.*;
+        let result = self.stage(edit)! {
+            _ as err => {
+                self.trail.truncate(0usize);
+                self.roots.truncate(versions);
+                self.hot.truncate(nodes);
+                self.cold.truncate(nodes);
+                self.rng.* = checkpoint;
+                return error err;
+            },
+        }
+        result
+    }
+
+    pub fn edit(*self, op: Edit) -> !DecideAllocErr(alloc) !SequenceErr Published
+    where
+        outcomes self.edit_effect(alloc),
+    {
+        deliver_domain_alloc<alloc>(SequenceErr, self.try_edit(op))
+    }
+
+    -- Allocation order is a topological order. Check every physical
+    -- slot once, even if its logical sequence is exponentially longer.
+    pub fn verify_invariants(*self) -> bool {
+        let count = self.nodes();
+        return false while self.cold.len() != count or not self.trail.is_empty();
+        for i in 0usize..count {
+            let row = self.hot.get(i).unwrap();
+            let payload = self.cold.get(i).unwrap();
+            var size = 1usize;
+            var height = 1usize;
+            var leaders = 1usize;
+            var sum = payload.value;
+            for side in 0usize..2usize {
+                let child = if side == 0usize { row.left } else { row.right }
+                let id? = child else { continue; }
+                return false while id.index() >= i;
+                let sub = self.hot.get(id.index()).unwrap();
+                return false while sub.priority > row.priority or sub.size > usize.MAX - size;
+                size += sub.size;
+                height = height.max(1usize + sub.height);
+                if sub.priority == row.priority {
+                    leaders += sub.leaders;
+                }
+                sum = sum +% payload.pending.total(self.total(child), sub.size);
+            }
+            return false while row.size != size or row.height != height or height > size;
+            return false while row.leaders != leaders or leaders > size or payload.sum != sum;
+        }
+        for i in 0usize..self.roots.len() {
+            if self.roots[i].* is root? do {
+                return false while root.index() >= count;
+            }
+        }
+        true
+    }
+}

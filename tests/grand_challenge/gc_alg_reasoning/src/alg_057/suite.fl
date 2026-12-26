@@ -1,0 +1,385 @@
+use alg_057.{LexDfa, RefineErr, Refinement, StateClass, Transition, lexical_size}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use meta;
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+-- Letter, digit, space, other. The ninth state is unreachable.
+const COLORS: meta.List<u8> = [0, 1, 1, 2, 2, 3, 0, 0, 4];
+const ROWS: meta.List<usize> = [1, 3, 5, 6, 2, 1, 6, 6, 1, 2, 7, 7, 6, 4, 6, 6, 7, 3, 7, 7, 7, 7, 5, 7, 7, 7, 7, 7, 6, 6, 6, 6, 8, 8, 8, 8];
+const SIZE: usize = lexical_size(COLORS, 4usize, ROWS, 0usize);
+static LEXER: LexDfa<SIZE> = LexDfa<SIZE>.bake(COLORS, 4usize, ROWS, 0usize);
+
+fn arc(from: usize, label: u8, to: usize) -> Transition = Transition { from: from, label: label, to: to }
+
+-- For each state encode one plus its least equivalent state, or zero
+-- for an unreachable state. This removes dependence on block numbering.
+pure comptime fn reference() -> u64 {
+    let relation: meta.List<u64> = [1, 1, 3, 4, 4, 6, 6, 8];
+    let machine: meta.List<u64> = [1, 2, 2, 4, 4, 6, 7, 7, 0];
+    var value = 0u64;
+    for x in relation.concat(machine) {
+        value = value *% 257u64 +% x;
+    }
+    value
+}
+
+pub const EXPECTED: u64 = reference();
+
+fn canonical(partition: *Refinement<.A = A, .allocator = alloc>, n: usize, seed: u64) -> u64 where A :- Allocator, quote alloc: lift *A {
+    var hash = seed;
+    for i in 0usize..n {
+        hash = hash *% 257u64;
+        let state? = partition.state<partition>(i) else { continue; }
+        for j in 0usize..(i + 1usize) {
+            let earlier? = partition.state<partition>(j) else { continue; }
+            if partition.equivalent<partition>(state, earlier) {
+                hash = hash +% (j + 1usize).as(u64);
+                break;
+            }
+        }
+    }
+    hash
+}
+
+struct Fixture {}
+
+impl Fixture {
+    fn attempt() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+        const labels: Array<u8, 8> = [0, 0, 0, 1, 1, 2, 2, 0];
+        let colors = labels;
+        let edges: Array<Transition, 9> =
+            [
+                arc(0usize, 97u8, 3usize),
+                arc(0usize, 97u8, 4usize),
+                arc(0usize, 97u8, 4usize),
+                arc(1usize, 97u8, 3usize),
+                arc(2usize, 97u8, 3usize),
+                arc(2usize, 97u8, 5usize),
+                arc(7usize, 97u8, 5usize),
+                arc(3usize, 98u8, 5usize),
+                arc(4usize, 98u8, 6usize),
+            ];
+        let saved = edges;
+        let first = Refinement<.A = A, .allocator = alloc>.try_bisimulation(colors.as_slice(), edges.as_slice());
+        assert(colors == labels and edges == saved);
+        let relation =
+            first! {
+                RefineErr.BadShape => abort(),
+                RefineErr.BadStart => abort(),
+                RefineErr.BadEndpoint => abort(),
+                RefineErr.BadAlphabet => abort(),
+                RefineErr.TooManyStates => abort(),
+            }!;
+        assert(Type.size_of(StateClass<Refinement<.A = A, .allocator = alloc>, relation.ref>) == 4usize);
+        assert(relation.verify_invariants() and relation.count() == 5usize and relation.exclusive_marks() > 0usize);
+        let trace = canonical<A, alloc>(relation.ref, colors.len(), 0u64);
+
+        const original = Array<u8, 9>.from_comptime_list(COLORS);
+        const transitions = Array<usize, 36>.from_comptime_list(ROWS);
+        let outputs = original;
+        let targets = transitions;
+        let second = Refinement<.A = A, .allocator = alloc>.try_minimize(outputs.as_slice(), 4usize, targets.as_slice(), 0usize);
+        assert(outputs == original and targets == transitions);
+        assert(relation.verify_invariants() and canonical<A, alloc>(relation.ref, colors.len(), 0u64) == trace);
+        let machine =
+            second! {
+                RefineErr.BadShape => abort(),
+                RefineErr.BadStart => abort(),
+                RefineErr.BadEndpoint => abort(),
+                RefineErr.BadAlphabet => abort(),
+                RefineErr.TooManyStates => abort(),
+            }!;
+        assert(machine.verify_invariants() and machine.count() == 5usize and LEXER.count() == machine.count());
+        let a = machine.state<machine.ref>(0usize).unwrap();
+        let b = machine.step<machine.ref>(a, 1u8).unwrap();
+        assert(machine.color<machine.ref>(b) == 2u8 and machine.state<machine.ref>(8usize) matches null);
+        canonical<A, alloc>(machine.ref, outputs.len(), trace)
+    }
+}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(Fixture.attempt<A, allocator>())
+    }
+}
+
+struct Input {
+    colors: Array<u8, 8>,
+    edges: Array<Transition, 20>,
+    targets: Array<usize, 24>,
+    n: usize,
+    m: usize,
+    width: usize,
+    start: usize,
+}
+
+impl Draw for Input {
+    fn draw() -> #Random !TestErr Self {
+        let colors = Array<u8, 8>.from_repeat(0u8);
+        let edges = Array<Transition, 20>.from_repeat(arc(0usize, 0u8, 0usize));
+        let targets = Array<usize, 24>.from_repeat(0usize);
+        let n = Random()#.as(usize) % 8usize + 1usize;
+        let m = Random()#.as(usize) % 21usize;
+        let width = Random()#.as(usize) % 3usize + 1usize;
+        let palette = Random()# % 3u64 + 1u64;
+        for i in 0usize..n {
+            colors[i].* = (Random()# % palette).as(u8);
+        }
+        for i in 0usize..m {
+            let from = Random()#.as(usize) % n;
+            let to = Random()#.as(usize) % n;
+            let label = (Random()#.as(usize) % width).as(u8);
+            edges[i].* = arc(from, label, to);
+        }
+        for i in 0usize..(n * width) {
+            targets[i].* = Random()#.as(usize) % n;
+        }
+        Self { colors: colors, edges: edges, targets: targets, n: n, m: m, width: width, start: Random()#.as(usize) % n }
+    }
+}
+
+struct Reply {
+    relation: BitVec<64>,
+    deterministic: BitVec<64>,
+}
+
+derive Clone, Copy, Eq for Reply;
+
+fn pair(i: usize, j: usize) -> BitVec<64> = BitVec<64>.from_bit(i * 8usize + j);
+
+fn read_pairs(classes: *Refinement, n: usize) -> BitVec<64> {
+    var result = BitVec<64>.zero();
+    for i in 0usize..n {
+        let a? = classes.state<classes>(i) else { continue; }
+        for j in 0usize..n {
+            let b? = classes.state<classes>(j) else { continue; }
+            if classes.equivalent<classes>(a, b) {
+                result = result or pair(i, j);
+            }
+        }
+    }
+    result
+}
+
+struct Subject {
+    valid: bool,
+}
+
+impl NaiveOracle<Input, Reply> for Subject {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, step: *Input) -> Reply {
+        let n = step.n.*;
+        let width = step.width.*;
+        let colors = step.colors.as_slice();
+        let edges = step.edges.as_slice();
+        let rows = step.targets.as_slice();
+        let palette = colors.slice(0usize, n).unwrap();
+        let graph = Refinement.bisimulation(palette, edges.slice(0usize, step.m.*).unwrap()).unwrap();
+        let machine = Refinement.minimize(palette, width, rows.slice(0usize, n * width).unwrap(), step.start.*).unwrap();
+        let bound = n.checked_ilog2().unwrap().as(usize) + 1usize;
+        self.valid.* =
+            graph.verify_invariants()
+                and machine.verify_invariants()
+                and graph.arc_visits() <= bound * step.m.*
+                and machine.arc_visits() <= bound * n * width;
+        Reply { relation: read_pairs(graph.ref, n), deterministic: read_pairs(machine.ref, n) }
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+-- Test the two directions of the bisimulation game for one pair.
+-- Matching uses existential witnesses, independent of edge counts.
+fn simulates(step: *Input, relation: BitVec<64>, u: usize, v: usize) -> bool {
+    for i in 0usize..step.m.* {
+        let a = step.edges[i].*;
+        continue while a.from != u;
+        var found = false;
+        for j in 0usize..step.m.* {
+            let b = step.edges[j].*;
+            if b.from == v and b.label == a.label and (relation and pair(a.to, b.to)).any() {
+                found = true;
+                break;
+            }
+        }
+        return false while not found;
+    }
+    true
+}
+
+struct Direct {
+    valid: bool,
+}
+
+impl NaiveOracle<Input, Reply> for Direct {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, step: *Input) -> Reply {
+        let n = step.n.*;
+        let width = step.width.*;
+        var reachable = BitVec<64>.from_bit(step.start.*);
+        for round in 0usize..n {
+            for i in 0usize..n {
+                continue while not (reachable and BitVec<64>.from_bit(i)).any();
+                for c in 0usize..width {
+                    reachable = reachable or BitVec<64>.from_bit(step.targets[i * width + c].*);
+                }
+            }
+        }
+        var relation = BitVec<64>.zero();
+        var machine = BitVec<64>.zero();
+        for u in 0usize..n {
+            for v in 0usize..n {
+                continue while step.colors[u].* != step.colors[v].*;
+                relation = relation or pair(u, v);
+                if (reachable and BitVec<64>.from_bit(u)).any() and (reachable and BitVec<64>.from_bit(v)).any() {
+                    machine = machine or pair(u, v);
+                }
+            }
+        }
+        while true {
+            let old = relation;
+            let prior = machine;
+            for u in 0usize..n {
+                for v in 0usize..n {
+                    let bit = pair(u, v);
+                    if (old and bit).any() and not (simulates(step, old, u, v) and simulates(step, old, v, u)) {
+                        relation = relation and not bit;
+                    }
+                    if (prior and bit).any() {
+                        for c in 0usize..width {
+                            let a = step.targets[u * width + c].*;
+                            let b = step.targets[v * width + c].*;
+                            if not (prior and pair(a, b)).any() {
+                                machine = machine and not bit;
+                            }
+                        }
+                    }
+                }
+            }
+            break while old == relation and prior == machine;
+        }
+        self.valid.* = true;
+        for u in 0usize..n {
+            self.valid.* = self.valid.* and (relation and pair(u, u)).any();
+            self.valid.* = self.valid.* and (machine and pair(u, u)).any() == (reachable and BitVec<64>.from_bit(u)).any();
+        }
+        Reply { relation: relation, deterministic: machine }
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+pub fn run() -> u64 {
+    let scratch = scratch_bytes(65536usize);
+    assert(check_allocators(Fixture, scratch.as_slice()).unwrap() > 0usize);
+    let failure = check_oracle(Subject, Direct, Input, Reply, .label = "ALG-057", .seed = 57u64).unwrap();
+    assert(failure matches null);
+    let trace: u64 = Fixture.run();
+    assert(trace == EXPECTED);
+    trace
+}
+
+test partitions {
+    assert(run() == EXPECTED);
+}
+
+fn tokenize(word: str) -> u8 {
+    let symbols = Array<u8, 16>.from_repeat(0u8);
+    for i in 0u64..word.byte_length() {
+        let byte = word.byte(i).unwrap();
+        symbols[i.as(usize)].* = when {
+            byte >= 97u8 and byte <= 122u8 => 0u8,
+            byte >= 48u8 and byte <= 57u8 => 1u8,
+            byte == 32u8 => 2u8,
+            else => 3u8,
+        }
+    }
+    let storage = symbols.as_slice();
+    LEXER.scan(storage.slice(0usize, word.byte_length().as(usize)).unwrap()).unwrap()
+}
+
+test lexical_dfa {
+    assert(tokenize("item9") == 1u8 and tokenize("73") == 2u8 and tokenize("  ") == 3u8);
+    assert(tokenize("") == 0u8 and tokenize("3x") == 0u8 and tokenize("id!") == 0u8);
+    const outputs = Array<u8, 9>.from_comptime_list(COLORS);
+    const entries = Array<usize, 36>.from_comptime_list(ROWS);
+    let colors = outputs;
+    let rows = entries;
+    let machine = Refinement.minimize(colors.as_slice(), 4usize, rows.as_slice(), 0usize).unwrap();
+    let symbols = Array<u8, 5>.from_repeat(0u8);
+    var limit = 1usize;
+    for length in 0usize..6usize {
+        for code in 0usize..limit {
+            var value = code;
+            var state = 0usize;
+            for j in 0usize..length {
+                let c = value % 4usize;
+                symbols[j].* = c.as(u8);
+                state = rows[state * 4usize + c].*;
+                value /= 4usize;
+            }
+            let storage = symbols.as_slice();
+            let word = storage.slice(0usize, length).unwrap();
+            assert(machine.scan(word).contains(colors[state].*) and LEXER.scan(word).contains(colors[state].*));
+        }
+        limit *= 4usize;
+    }
+    symbols[0usize].* = 4u8;
+    assert(LEXER.scan(symbols.as_slice()) == null and machine.scan(symbols.as_slice()) == null);
+}
+
+test long_chain {
+    -- One predecessor becomes distinguishable per round. A full scan
+    -- of the growing complement would be quadratic.
+    let colors = Vec<u8>.with_capacity(1024usize);
+    let edges = Vec<Transition>.with_capacity(1024usize);
+    let rows = Vec<usize>.with_capacity(1024usize);
+    for i in 0usize..1024usize {
+        let next = (i + 1usize).min(1023usize);
+        colors.push(if i == 1023usize { 1u8 } else { 0u8 });
+        edges.push(arc(i, 255u8, next));
+        rows.push(next);
+    }
+    let graph = Refinement.bisimulation(colors.as_slice(), edges.as_slice()).unwrap();
+    let machine = Refinement.minimize(colors.as_slice(), 1usize, rows.as_slice(), 0usize).unwrap();
+    assert(graph.verify_invariants() and machine.verify_invariants());
+    assert(graph.count() == 1024usize and machine.count() == 1024usize);
+    assert(graph.arc_visits() <= 2048usize and machine.arc_visits() <= 1024usize);
+}
+
+test parallel_edges_and_labels {
+    let colors: Array<u8, 4> = [0, 0, 0, 1];
+    let edges: Array<Transition, 4> = [arc(0usize, 0u8, 3usize), arc(1usize, 0u8, 3usize), arc(1usize, 0u8, 3usize), arc(2usize, 255u8, 3usize)];
+    let graph = Refinement.bisimulation(colors.as_slice(), edges.as_slice()).unwrap();
+    let a = graph.state<graph.ref>(0usize).unwrap();
+    let b = graph.state<graph.ref>(1usize).unwrap();
+    let c = graph.state<graph.ref>(2usize).unwrap();
+    assert(graph.count() == 3usize and graph.equivalent(a, b) and not graph.equivalent(a, c));
+    assert(graph.step(a, 0u8) matches null);
+}
+
+test boundaries {
+    let empty = Refinement.bisimulation(Slice<u8>.empty(), Slice<Transition>.empty()).unwrap();
+    assert(empty.count() == 0usize and empty.verify_invariants() and empty.state<empty.ref>(0usize) matches null);
+    let colors: Array<u8, 2> = [0, 0];
+    let bad: Array<Transition, 1> = [arc(0usize, 1u8, 2usize)];
+    assert(Refinement.bisimulation(colors.as_slice(), bad.as_slice()) matches error RefineErr.BadEndpoint);
+    let targets: Array<usize, 2> = [1, 0];
+    assert(Refinement.minimize(colors.as_slice(), 0usize, targets.as_slice(), 0usize) matches error RefineErr.BadAlphabet);
+    assert(Refinement.minimize(colors.as_slice(), 257usize, targets.as_slice(), 0usize) matches error RefineErr.BadAlphabet);
+    assert(Refinement.minimize(colors.as_slice(), 1usize, targets.as_slice(), 2usize) matches error RefineErr.BadStart);
+    assert(Refinement.minimize(colors.as_slice(), 2usize, targets.as_slice(), 0usize) matches error RefineErr.BadShape);
+    let all = Refinement.minimize(colors.as_slice(), 1usize, targets.as_slice(), 1usize).unwrap();
+    assert(all.count() == 1usize and all.verify_invariants());
+    targets[0usize].* = 2usize;
+    assert(Refinement.minimize(colors.as_slice(), 1usize, targets.as_slice(), 1usize) matches error RefineErr.BadEndpoint);
+}

@@ -1,0 +1,16 @@
+use std.prelude.*;
+
+struct Item where T, quote owner: *T {
+    private raw: u32,
+}
+
+unsafe impl OptionCase for Item<T, owner> where T, quote owner: *T {
+    pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
+    unsafe fn option_case_null() -> Self = Self { raw: u32.MAX }
+}
+
+test layout {
+    let owner = 0usize;
+    println("Item {} optional {}", Type.size_of(Item<usize, owner.ref>), Type.size_of(?Item<usize, owner.ref>));
+    assert(Type.size_of(Item<usize, owner.ref>) == Type.size_of(?Item<usize, owner.ref>));
+}

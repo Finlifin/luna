@@ -1,0 +1,204 @@
+use alg_024.{FacetId, Hull3, HullErr, Point3, Triangle}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+fn p(x: i32, y: i32, z: i32) -> Point3 = Point3 { x: x, y: y, z: z }
+
+pure comptime fn cube(side: u64) -> u64 {
+    let vertices = 8u64;
+    let faces = 2u64 * (vertices - 2u64);
+    let edges = 3u64 * faces / 2u64;
+    ((vertices * 100u64 + edges) * 100u64 + faces) * 1000u64 + 6u64 * side * side * side
+}
+
+pub const EXPECTED: u64 = cube(4u64);
+
+fn exercise() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let points: Array<Point3, 10> =
+        [p(-2, -2, -2), p(-2, 2, -2), p(2, -2, -2), p(2, 2, -2), p(-2, -2, 2), p(-2, 2, 2), p(2, -2, 2), p(2, 2, 2), p(0, 0, 0), p(-2, 2, -2)];
+    let hull =
+        Hull3<.A = A, .allocator = alloc>.try_build(points.as_slice(), 24u64)! {
+            HullErr.LowerDimension or HullErr.IndexSpace => unreachable(),
+        }!;
+    assert(hull.verify_invariants(points.as_slice()));
+    assert(Type.size_of(FacetId<Hull3<.A = A, .allocator = alloc>, hull.ref>) == 4usize);
+    assert(hull.handle<hull.ref>(hull.len()) matches null);
+    var volume = 0i128;
+    for i in 0usize..hull.len() {
+        let face = hull.triangle<hull.ref>(hull.handle<hull.ref>(i).unwrap());
+        let a = points[face.a].*;
+        volume -= a.side(points[face.b].*, points[face.c].*, p(0, 0, 0));
+    }
+    let graph = hull.try_embedding()!;
+    assert(graph.verify_invariants());
+    let t = graph.topology();
+    assert(t.components == 1usize and t.faces == hull.len());
+    ((t.vertices.as(u64) * 100u64 + t.edges.as(u64)) * 100u64 + t.faces.as(u64)) * 1000u64 + volume.as(u64)
+}
+
+struct Fixture {}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(exercise<A, allocator>())
+    }
+}
+
+-- Compare exact facet sets on seven-point clouds in general position.
+-- A small independent determinant uses homogeneous cofactor expansion.
+fn det(a: Point3, b: Point3, c: Point3) -> i32 {
+    a.x * (b.y * c.z - b.z * c.y) + a.y * (b.z * c.x - b.x * c.z) + a.z * (b.x * c.y - b.y * c.x)
+}
+
+fn orient(a: Point3, b: Point3, c: Point3, d: Point3) -> i32 = det(b, c, d) - det(a, c, d) + det(a, b, d) - det(a, b, c);
+
+struct Cloud {
+    points: Array<Point3, 7>,
+    seed: u64,
+}
+
+fn coord() -> #Random i32 = (Random()# % 101u64).as(i32) - 50i32;
+
+impl Cloud {
+    fn independent(*self, n: usize, point: Point3) -> bool {
+        for i in 0usize..n {
+            return false while point == self.points[i].*;
+            for j in 0usize..i {
+                let a = self.points[j].*;
+                let b = self.points[i].*;
+                return false while b.minus(a).cross(point.minus(a)).zero();
+                for k in 0usize..j {
+                    return false while orient(a, b, self.points[k].*, point) == 0i32;
+                }
+            }
+        }
+        true
+    }
+}
+
+impl Draw for Cloud {
+    fn draw() -> #Random !TestErr Self {
+        let cloud = Self { points: Array<Point3, 7>.from_repeat(p(0, 0, 0)), seed: Random()# }
+        for i in 0usize..7usize {
+            while true {
+                let next = p(coord()#, coord()#, coord()#);
+                continue while not cloud.independent(i, next);
+                cloud.points[i].* = next;
+                break;
+            }
+        }
+        cloud
+    }
+}
+
+struct Incremental {
+    valid: bool,
+}
+
+impl NaiveOracle<Cloud, u64> for Incremental {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, cloud: *Cloud) -> u64 {
+        let points = cloud.points.as_slice();
+        let hull = Hull3.build(points, cloud.seed.*).unwrap();
+        self.valid.* = hull.verify_invariants(points);
+        var mask = BitVec<64>.zero();
+        for f in 0usize..hull.len() {
+            let t = hull.triangle<hull.ref>(hull.handle<hull.ref>(f).unwrap());
+            let i = t.a.min(t.b).min(t.c);
+            let k = t.a.max(t.b).max(t.c);
+            let j = t.a + t.b + t.c - i - k;
+            let rank = k * (k - 1usize) * (k - 2usize) / 6usize + j * (j - 1usize) / 2usize + i;
+            if mask[rank] == 1 {
+                self.valid.* = false;
+            }
+            mask[rank] = 1;
+        }
+        mask.as(u64)
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct Supporting {
+    count: usize,
+    observed: bool,
+}
+
+impl NaiveOracle<Cloud, u64> for Supporting {
+    fn initial() -> Self = Self { count: 0usize, observed: false }
+
+    fn apply(*self, cloud: *Cloud) -> u64 {
+        self.observed.* = true;
+        self.count.* = 0usize;
+        var mask = BitVec<64>.zero();
+        var rank = 0usize;
+        for k in 0usize..7usize {
+            for j in 0usize..k {
+                for i in 0usize..j {
+                    var pos = false;
+                    var neg = false;
+                    for q in 0usize..7usize {
+                        let d = orient(cloud.points[i].*, cloud.points[j].*, cloud.points[k].*, cloud.points[q].*);
+                        pos = pos or d > 0i32;
+                        neg = neg or d < 0i32;
+                    }
+                    if pos != neg {
+                        mask[rank] = 1;
+                        self.count.* += 1usize;
+                    }
+                    rank += 1usize;
+                }
+            }
+        }
+        mask.as(u64)
+    }
+
+    fn verify_invariants(*self) -> bool =
+        not self.observed.* or self.count.* >= 4usize and self.count.* <= 10usize and self.count.* % 2usize == 0usize;
+}
+
+pub fn run() -> u64 {
+    let storage = scratch_bytes(131072usize);
+    assert(check_allocators(Fixture, storage.as_slice()).unwrap() > 0usize);
+    let failure = check_oracle(Incremental, Supporting, Cloud, u64, .label = "ALG-024", .seed = 24u64).unwrap();
+    assert(failure matches null);
+    let value: u64 = Fixture.run();
+    assert(value == EXPECTED);
+    value
+}
+
+test cube_and_random_support_planes {
+    assert(run() == EXPECTED);
+}
+
+test reject_flat_and_small {
+    let points: Array<Point3, 5> = [p(0, 0, 1), p(1, 0, 1), p(0, 1, 1), p(1, 1, 1), p(0, 1, 1)];
+    assert(Hull3.build(points.as_slice(), 0u64) matches error HullErr.LowerDimension);
+    assert(Hull3.build(points.as_slice().slice(0usize, 3usize).unwrap(), 0u64) matches error HullErr.LowerDimension);
+}
+
+test full_width_orientation {
+    let points: Array<Point3, 4> =
+        [p(i32.MIN, i32.MIN, i32.MIN), p(i32.MAX, i32.MIN, i32.MIN), p(i32.MIN, i32.MAX, i32.MIN), p(i32.MIN, i32.MIN, i32.MAX)];
+    let hull = Hull3.build(points.as_slice(), 0u64).unwrap();
+    assert(hull.len() == 4usize and hull.verify_invariants(points.as_slice()));
+}
+
+test boundary_and_repeated_points {
+    let points: Array<Point3, 10> =
+        [p(0, 0, 0), p(0, 0, 4), p(0, 4, 0), p(4, 0, 0), p(0, 0, 0), p(2, 2, 0), p(2, 0, 0), p(0, 1, 1), p(1, 1, 1), p(4, 0, 0)];
+    for i in 0usize..64usize {
+        let hull = Hull3.build(points.as_slice(), i.as(u64)).unwrap();
+        assert(hull.verify_invariants(points.as_slice()));
+        let graph = hull.embedding();
+        assert(graph.topology().faces == hull.len());
+    }
+}

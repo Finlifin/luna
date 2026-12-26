@@ -1,0 +1,491 @@
+pub use suite.{EXPECTED, run}
+use meta;
+use meta.{List, compose_branch}
+use std.prelude.*;
+
+-- 0 = end, 1 and 2 = terminals. 3..5 are nonterminals, with
+-- the first production reserved for the augmented start symbol.
+struct Prod {
+    lhs: Integer,
+    rhs: List<Integer>,
+}
+
+const RULES: List<Prod> = [Prod { lhs: 5, rhs: [3] }, Prod { lhs: 3, rhs: [4, 4] }, Prod { lhs: 4, rhs: [1, 4] }, Prod { lhs: 4, rhs: [2] }];
+
+struct Facts {
+    first: List<u64>,
+    follow: List<u64>,
+    nullable: List<bool>,
+}
+
+pure comptime fn bit(i: Integer) -> u64 = meta.math.wrapping_shl<u64>(1u64, i.as(u32));
+pure comptime fn join(a: u64, b: u64) -> u64 = meta.math.bit_or<u64>(a, b);
+pure comptime fn has(a: u64, i: Integer) -> bool = meta.math.bit_and<u64>(a, bit(i)) != 0u64;
+
+pure comptime fn facts(g: List<Prod>) -> Facts {
+    var first: List<u64> = [1u64, 2u64, 4u64, 0u64, 0u64, 0u64];
+    var follow: List<u64> = [0u64, 0u64, 0u64, 0u64, 0u64, 1u64];
+    var nullable: List<bool> = [false, false, false, false, false, false];
+    var again = true;
+    while again {
+        again = false;
+        for i in 0..g.len() {
+            let p = g[i];
+            var empty = true;
+            for j in 0..p.rhs.len() {
+                let t = p.rhs[j];
+                if empty {
+                    let v = join(first[p.lhs], first[t]);
+                    if first[p.lhs] != v {
+                        let _ = first.set(p.lhs, v);
+                        again = true;
+                    }
+                    empty = nullable[t];
+                }
+                if t >= 3 {
+                    var look = 0u64;
+                    var all = true;
+                    for k in (j + 1)..p.rhs.len() {
+                        if all {
+                            look = join(look, first[p.rhs[k]]);
+                            all = nullable[p.rhs[k]];
+                        }
+                    }
+                    if all {
+                        look = join(look, follow[p.lhs]);
+                    }
+                    let v = join(follow[t], look);
+                    if follow[t] != v {
+                        let _ = follow.set(t, v);
+                        again = true;
+                    }
+                }
+            }
+            if empty and not nullable[p.lhs] {
+                let _ = nullable.set(p.lhs, true);
+                again = true;
+            }
+        }
+    }
+    Facts { first: first, follow: follow, nullable: nullable }
+}
+
+pure comptime fn closure(g: List<Prod>, f: Facts, kernel: u64) -> u64 {
+    var set = kernel;
+    while true {
+        let old = set;
+        for i in 0..g.len() {
+            let p = g[i];
+            for d in 0..p.rhs.len() {
+                if p.rhs[d] >= 3 {
+                    for a in 0..3 {
+                        if has(old, i * 9 + d * 3 + a) {
+                            var look = bit(a);
+                            if d + 1 < p.rhs.len() {
+                                let next = p.rhs[d + 1];
+                                look = if f.nullable[next] { join(look, f.first[next]) } else { f.first[next] }
+                            }
+                            for j in 0..g.len() {
+                                if g[j].lhs == p.rhs[d] {
+                                    set = join(set, meta.math.wrapping_shl<u64>(look, (j * 9).as(u32)));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if set == old {
+            return set;
+        }
+    }
+    set
+}
+
+pure comptime fn go(g: List<Prod>, set: u64, x: Integer) -> u64 {
+    var kernel = 0u64;
+    for i in 0..g.len() {
+        for d in 0..g[i].rhs.len() {
+            if g[i].rhs[d] == x {
+                for t in 0..3 {
+                    let k = i * 9 + d * 3 + t;
+                    if has(set, k) {
+                        kernel = join(kernel, bit(k + 3));
+                    }
+                }
+            }
+        }
+    }
+    kernel
+}
+
+pure comptime fn core(set: u64) -> u64 {
+    var mask = 0u64;
+    for i in 0..21 {
+        if has(set, 3 * i) or has(set, 3 * i + 1) or has(set, 3 * i + 2) {
+            mask = join(mask, bit(i));
+        }
+    }
+    mask
+}
+
+struct MachineTable {
+    canonical: Integer,
+    count: Integer,
+    rows: List<Integer>,
+    conflict: bool,
+}
+
+pure comptime fn build(g: List<Prod>, merge: bool) -> MachineTable {
+    if g.len() > 7 {
+        meta.compilation.err("too many productions");
+    }
+    for i in 0..g.len() {
+        if g[i].rhs.len() > 2 {
+            meta.compilation.err("production exceeds item width");
+        }
+    }
+    let f = facts(g);
+    var states: List<u64> = [];
+    states.push(closure(g, f, 1u64));
+    var edges: List<Integer> = [];
+    var i = 0;
+    while i < states.len() {
+        for x in 0..5 {
+            let kernel = go(g, states[i], x);
+            var dest = 0;
+            if kernel != 0u64 {
+                let next = closure(g, f, kernel);
+                for j in 0..states.len() {
+                    if states[j] == next {
+                        dest = j + 1;
+                    }
+                }
+                if dest == 0 {
+                    states.push(next);
+                    dest = states.len();
+                }
+            }
+            edges.push(dest);
+        }
+        i += 1;
+    }
+    var classes: List<Integer> = [];
+    var count = 0;
+    for s in 0..states.len() {
+        var group = count;
+        if merge {
+            let kernel = core(states[s]);
+            for j in 0..s {
+                if core(states[j]) == kernel {
+                    group = classes[j];
+                }
+            }
+        }
+        if group == count {
+            count += 1;
+        }
+        classes.push(group);
+    }
+    if count >= 100 {
+        meta.compilation.err("action space exhausted");
+    }
+    var rows: List<Integer> = [];
+    var conflict = false;
+    for c in 0..count {
+        for x in 0..5 {
+            var action = 0;
+            for s in 0..states.len() {
+                if classes[s] == c {
+                    let edge = edges[s * 5 + x];
+                    if edge != 0 {
+                        let shift = classes[edge - 1] + 1;
+                        if action != 0 and action != shift {
+                            conflict = true;
+                        }
+                        action = shift;
+                    }
+                    if x < 3 {
+                        for j in 0..g.len() {
+                            let r = g[j];
+                            if has(states[s], j * 9 + r.rhs.len() * 3 + x) {
+                                if not has(f.follow[r.lhs], x) {
+                                    meta.compilation.err("lookahead outside FOLLOW");
+                                }
+                                if action != 0 and action != 100 + j {
+                                    conflict = true;
+                                }
+                                action = 100 + j;
+                            }
+                        }
+                    }
+                }
+            }
+            rows.push(action);
+        }
+    }
+    MachineTable { canonical: states.len(), count: count, rows: rows, conflict: conflict }
+}
+
+pure comptime fn checked_table(g: List<Prod>) -> MachineTable {
+    let merged = build(g, true);
+    if not merged.conflict {
+        return merged;
+    }
+    let canonical = build(g, false);
+    if canonical.conflict {
+        meta.compilation.err("LR(1) conflict");
+    }
+    canonical
+}
+
+const TABLE: MachineTable = checked_table(RULES);
+
+test automaton {
+    const N: usize = TABLE.count.as(usize);
+    const C: usize = TABLE.canonical.as(usize);
+    assert(C == 10usize and N == 7usize);
+}
+
+pub enum ParseErr {
+    Syntax,
+    Limit,
+}
+
+derive Clone, Copy, Eq, Debug for ParseErr;
+
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+pub enum AstId {
+    at: 0..0x7FFF_FFFF,
+}
+
+impl Clone for AstId {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for AstId {}
+
+impl AstId {
+    pub fn index(self) -> usize = self'bitvec.as(usize);
+}
+
+pub struct Ast {
+    pub rule: u8,
+    pub begin: usize,
+    pub end: usize,
+    pub lhs: ?AstId,
+    pub rhs: ?AstId,
+}
+
+derive Clone, Copy for Ast;
+
+struct Frame {
+    state: usize,
+    node: ?AstId,
+}
+
+derive Clone, Copy for Frame;
+
+struct TokenCursor {
+    input: Slice<u8>,
+    frames: Slice<Frame>,
+    tree: Slice<Ast>,
+    height: usize,
+    used: usize,
+    pos: usize,
+    key: usize,
+    done: bool,
+}
+
+pure comptime fn jumps() -> Array<usize, 14> {
+    var values: List<usize> = [];
+    for i in 0..TABLE.count {
+        for x in 3..5 {
+            values.push(TABLE.rows[5 * i + x].as(usize));
+        }
+    }
+    Array<usize, 14>.from_comptime_list(values)
+}
+
+const GOTO: Array<usize, 14> = jumps();
+
+impl TokenCursor {
+    fn push(*self, state: usize, ast: Ast) -> !ParseErr AstId {
+        return error ParseErr.Limit while self.used.* >= self.tree.len() or self.height.* + 1usize >= self.frames.len();
+        let id = AstId.at(self.used.*.as(u32));
+        self.tree[self.used.*].* = ast;
+        self.used.* += 1usize;
+        self.height.* += 1usize;
+        self.frames[self.height.*].* = Frame { state: state, node: id }
+        id
+    }
+
+    fn shift(*self, state: usize) -> !ParseErr AstId {
+        let start = self.pos.*;
+        self.pos.* += 1usize;
+        self.push(state, Ast { rule: 0u8, begin: start, end: start + 1usize, lhs: null, rhs: null })
+    }
+
+    fn reduce(*self, production: u8, n: usize, head: usize) -> !ParseErr AstId {
+        assert(self.height.* >= n and n > 0usize);
+        self.height.* -= n;
+        let offset = self.height.*;
+        let left = self.frames[offset + 1usize].node.*.unwrap();
+        var right: ?AstId = null;
+        if n == 2usize {
+            right = self.frames[offset + 2usize].node.*;
+        }
+        let next = GOTO[self.frames[offset].state.* * 2usize + head - 3usize].*;
+        assert(next > 0usize);
+        let start = self.tree[left.index()].begin.*;
+        self.push(next - 1usize, Ast { rule: production, begin: start, end: self.pos.*, lhs: left, rhs: right })
+    }
+
+    fn accept(*self) -> !ParseErr AstId {
+        self.done.* = true;
+        self.frames[self.height.*].node.*.unwrap()
+    }
+
+    fn step(*self) -> !ParseErr AstId {
+        let token = if self.pos.* == self.input.len() { 0usize } else { self.input[self.pos.*].*.as(usize) }
+        return error ParseErr.Syntax while self.pos.* < self.input.len() and (token == 0usize or token > 2usize);
+        self.key.* = 3usize * self.frames[self.height.*].state.* + token;
+        const code = specialize();
+        let frame = self;
+        ~[cursor = frame]<code>
+    }
+}
+
+comptime fn reduce_code(production: u8, width: usize, head: usize) -> < cursor: *TokenCursor |- !ParseErr AstId > {
+    '(cursor.reduce(production, width, head))
+}
+
+comptime fn when_key(tag: usize) -> < cursor: *TokenCursor |- bool > {
+    '(cursor.key.* == tag)
+}
+
+comptime fn shift_code(next: usize) -> < cursor: *TokenCursor |- !ParseErr AstId > {
+    '(cursor.shift(next))
+}
+
+comptime fn action(value: Integer) -> < cursor: *TokenCursor |- !ParseErr AstId > {
+    if value == 0 {
+        return '(error ParseErr.Syntax);
+    }
+    if value == 100 {
+        return '(cursor.accept());
+    }
+    if value < 100 {
+        let next = (value - 1).as(usize);
+        return shift_code(next);
+    }
+    let rule = (value - 100).as(u8);
+    let n = RULES[value - 100].rhs.len().as(usize);
+    let head = RULES[value - 100].lhs.as(usize);
+    reduce_code(rule, n, head)
+}
+
+comptime fn specialize() -> < cursor: *TokenCursor |- !ParseErr AstId > {
+    var code = action(0);
+    for i in 0..TABLE.count {
+        for t in 0..3 {
+            let v = TABLE.rows[5 * i + t];
+            if v != 0 {
+                let tag = (i * 3 + t).as(usize);
+                let when_hit = when_key(tag);
+                code = compose_branch(when_hit, action(v), code);
+            }
+        }
+    }
+    code
+}
+
+pub struct Parser
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private frames: Vec<Frame, .A = A, .allocator = allocator>,
+    private nodes: Vec<Ast, .A = A, .allocator = allocator>,
+    private used: usize,
+}
+
+impl Parser<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
+    pub fn new(max_tokens: usize) -> !DecideAllocErr(a) Self {
+        assert(max_tokens < 1073741823usize);
+        let frames = deliver_alloc<a>(Vec<Frame, .A = A, .allocator = a>.try_with_capacity(max_tokens + 2usize))!;
+        let nodes = Vec<Ast, .A = A, .allocator = a>.with_capacity(2usize * max_tokens + 1usize)!;
+        for i in 0usize..(max_tokens + 2usize) {
+            frames.push(Frame { state: 0usize, node: null })!;
+        }
+        for i in 0usize..(2usize * max_tokens + 1usize) {
+            nodes.push(Ast { rule: 0u8, begin: 0usize, end: 0usize, lhs: null, rhs: null })!;
+        }
+        Self { frames: frames, nodes: nodes, used: 0usize }
+    }
+
+    pub fn parse(*self, input: Slice<u8>) -> !ParseErr AstId {
+        self.used.* = 0usize;
+        return error ParseErr.Limit while input.len() > self.frames.len() - 2usize;
+        let c = TokenCursor {
+            input: input,
+            frames: self.frames.as_slice(),
+            tree: self.nodes.as_slice(),
+            height: 0usize,
+            pos: 0usize,
+            used: 0usize,
+            key: 0usize,
+            done: false,
+        }
+        while true {
+            let id = c.step()!;
+            if c.done {
+                self.used.* = c.used;
+                return id;
+            }
+        }
+        unreachable()
+    }
+
+    pub fn get(*self, id: AstId) -> ?Ast {
+        return null while id.index() >= self.used.*;
+        self.nodes.get(id.index())
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        for i in 0usize..self.used.* {
+            let node = self.nodes[i].*;
+            return false while node.end <= node.begin;
+            if node.rule == 0u8 {
+                return false while node.end != node.begin + 1usize;
+            } else {
+                let l? = node.lhs else { return false; }
+                return false while l.index() >= i or self.nodes[l.index()].begin.* != node.begin;
+                var end = self.nodes[l.index()].end.*;
+                if node.rhs matches _? {
+                    let r = node.rhs.unwrap().index();
+                    return false while r >= i or self.nodes[r].begin.* != end;
+                    end = self.nodes[r].end.*;
+                }
+                return false while end != node.end;
+            }
+        }
+        true
+    }
+}
+
+test generated {
+    let input: Array<u8, 4> = [1, 2, 1, 2];
+    let parser = Parser.new(4usize);
+    let id = parser.parse(input.as_slice()).unwrap();
+    assert(parser.get(id).unwrap().rule == 1u8 and parser.verify_invariants());
+}
+
+test shift_reduce_conflict {
+    const AMBIGUOUS: List<Prod> = [Prod { lhs: 5, rhs: [3] }, Prod { lhs: 3, rhs: [3, 3] }, Prod { lhs: 3, rhs: [1] }];
+    const CONFLICT: bool = build(AMBIGUOUS, false).conflict;
+    assert(CONFLICT);
+}

@@ -1,0 +1,467 @@
+use soa_kit.{SoaRecord, SoaVec}
+use std.mem.{Id, alloc_effect, deliver_domain_alloc}
+use std.prelude.*;
+pub use suite.{EXPECTED, run}
+
+pub struct Location {
+    pub x: i32,
+    pub y: i32,
+    pub z: i32,
+}
+
+derive Clone, Copy, Eq for Location;
+
+pub struct Region {
+    pub low: Location,
+    pub high: Location,
+}
+
+derive Clone, Copy for Region;
+
+pub enum RangeErr {
+    TooLarge,
+    BadRank,
+    Unsorted,
+}
+
+derive Clone, Copy, Eq, Debug for RangeErr;
+
+pub struct Revision where T, quote owner: *T {
+    private root: ?usize,
+}
+
+impl Clone for Revision<T, owner> where T, quote owner: *T {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for Revision<T, owner> where T, quote owner: *T {}
+
+struct Sample {
+    rank: usize,
+    point: Location,
+}
+
+derive Clone, Copy for Sample;
+
+-- A bridge is a prefix rank, not an element index. The terminal rank
+-- is derived from the size of the left half, even for duplicate keys.
+struct Bridge {
+    sample: usize,
+    left: u32,
+}
+
+derive Clone, Copy, SoaRecord for Bridge;
+
+struct Fork {
+    left: usize,
+    right: usize,
+}
+
+derive Clone, Copy for Fork;
+
+struct Node {
+    low: i32,
+    high: i32,
+    start: usize,
+    size: u32,
+    children: ?Fork,
+    secondary: ?usize,
+}
+
+derive Clone, Copy for Node;
+
+enum Shape {
+    leaf,
+    branch,
+}
+
+derive Clone, Copy, Eq for Shape;
+
+pure comptime fn Payload(tag: Symbol) -> Type {
+    tag match {
+        .leaf => void,
+        .branch => Fork,
+        _ => NoReturn,
+    }
+}
+
+impl VariantPatternView for Node {
+    assoc Tag: Type = Shape;
+    assoc View: pure comptime fn(Symbol) -> Type = Payload;
+
+    fn variant_pattern_view_tag(*self) -> Shape = if self.children.* == null { .leaf } else { .branch }
+
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
+        inline if tag == .branch { self.children.*.unwrap() } else { () }
+    }
+}
+
+-- A node is immutable once appended. Both projections use the same record.
+unsafe impl StableVariantPatternView for Node {}
+
+pure fn half(n: u32) -> result: u32
+where
+    requires n >= 2u32,
+    ensures result > 0u32 and result < n,
+{
+    n / 2u32
+}
+
+pure fn key(p: Location, secondary: bool) -> i32 = if secondary { p.z } else { p.y }
+
+pub struct Layered
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private samples: Vec<Sample, .A = A, .allocator = allocator>,
+    private nodes: Vec<Node, .A = A, .allocator = allocator>,
+    private rows: SoaVec<Bridge, .A = A, .allocator = allocator>,
+    private roots: Vec<?usize, .A = A, .allocator = allocator>,
+}
+
+impl Layered<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn build(sorted: Slice<Location>) -> !DecideAllocErr(alloc) !RangeErr Self {
+        deliver_domain_alloc<alloc>(RangeErr, Self.try_build(sorted))
+    }
+
+    pub fn try_build(sorted: Slice<Location>) -> ![AllocErr, RangeErr] Self {
+        let n = sorted.len();
+        return error RangeErr.TooLarge while n > 0xFFFF_FFFFusize;
+        for i in 1usize..n {
+            return error RangeErr.Unsorted while sorted[i - 1usize].x.* > sorted[i].x.*;
+        }
+        let t = Self {
+            samples: Vec<Sample, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+            nodes: Vec<Node, .A = A, .allocator = alloc>.new(),
+            rows: SoaVec<Bridge, .A = A, .allocator = alloc>.new(),
+            roots: Vec<?usize, .A = A, .allocator = alloc>.new(),
+        }
+        for i in 0usize..n {
+            t.samples.try_push(Sample { rank: i, point: sorted[i].* })!;
+        }
+        var root: ?usize = null;
+        if n > 0usize {
+            root = t.construct(0usize, n.as(u32), false)!;
+        }
+        t.roots.try_push(root)!;
+        t
+    }
+
+    fn sample(*self, i: usize) -> usize = self.rows.col_get(.sample, i).unwrap();
+    fn coordinate(*self, i: usize, secondary: bool) -> i32 = key(self.samples[self.sample(i)].point.*, secondary);
+
+    fn construct(*self, start: usize, n: u32, secondary: bool) -> !AllocErr usize {
+        if n == 1u32 {
+            let source = if secondary { self.sample(start) } else { start }
+            return self.leaf(source, secondary)!;
+        }
+        let left = half(n);
+        let x = self.construct(start, left, secondary)!;
+        let y = self.construct(start + left.as(usize), n - left, secondary)!;
+        self.merge(x, y, secondary)!
+    }
+
+    fn leaf(*self, source: usize, secondary: bool) -> !AllocErr usize {
+        let pos = self.rows.len();
+        let p = self.samples[source].point.*;
+        let x = if secondary { p.y } else { p.x }
+        self.rows.try_push(Bridge { sample: source, left: 0u32 })!;
+        let id = self.nodes.len();
+        self.nodes.try_push(Node { low: x, high: x, start: pos, size: 1u32, children: null, secondary: null })!;
+        id
+    }
+
+    fn merge(*self, a: usize, b: usize, secondary: bool) -> !AllocErr usize {
+        let l = self.nodes[a].*;
+        let r = self.nodes[b].*;
+        let start = self.rows.len();
+        var i = 0u32;
+        var j = 0u32;
+        while i < l.size or j < r.size {
+            let x = l.start + i.as(usize);
+            let y = r.start + j.as(usize);
+            let take = j == r.size or (i < l.size and self.coordinate(x, secondary) <= self.coordinate(y, secondary));
+            let source = if take { self.sample(x) } else { self.sample(y) }
+            self.rows.try_push(Bridge { sample: source, left: i })!;
+            if take {
+                i += 1u32;
+            } else {
+                j += 1u32;
+            }
+        }
+        let n = l.size + r.size;
+        var aux: ?usize = null;
+        if not secondary {
+            aux = self.construct(start, n, true)!;
+        }
+        let id = self.nodes.len();
+        self.nodes.try_push(Node { low: l.low, high: r.high, start: start, size: n, children: Fork { left: a, right: b }, secondary: aux })!;
+        id
+    }
+
+    pub fn versions(*self) -> usize = self.roots.len();
+
+    pub fn revision(*self, id: usize) -> ?Revision<Self, owner>
+    where
+        quote owner: *Layered<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        return null while id >= self.roots.len();
+        Revision<Self, owner> { root: self.roots[id].* }
+    }
+
+    fn replace(*self, id: usize, rank: usize, ordinal: usize, y: i32, z: i32) -> !AllocErr usize {
+        let node = self.nodes[id].*;
+        node match {
+            .leaf => {
+                let source = self.samples.len();
+                self.samples.try_push(Sample { rank: ordinal, point: Location { x: node.low, y: y, z: z } })!;
+                self.leaf(source, false)!
+            },
+            .branch(f) => {
+                let split = half(node.size).as(usize);
+                if rank < split {
+                    let updated = self.replace(f.left, rank, ordinal, y, z)!;
+                    self.merge(updated, f.right, false)!
+                } else {
+                    let updated = self.replace(f.right, rank - split, ordinal, y, z)!;
+                    self.merge(f.left, updated, false)!
+                }
+            },
+        }
+    }
+
+    fn publish(*self, id: usize, rank: usize, y: i32, z: i32) -> !AllocErr usize {
+        let result = self.replace(id, rank, rank, y, z)!;
+        let version = self.roots.len();
+        self.roots.try_push(result)!;
+        version
+    }
+
+    pub spec fn revision_effect(*self, allocator: *A) -> MemoryEffect {
+        modify(self)
+            and alloc_effect(allocator)
+            and kill(self.rows.buffer(), self.nodes.storage_view(), self.samples.storage_view(), self.roots.storage_view())
+    }
+
+    pub fn revise(*self, base: Revision<Self, owner>, rank: usize, y: i32, z: i32) -> !DecideAllocErr(alloc) !RangeErr usize
+    where
+        quote owner: *Layered<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        outcomes self.revision_effect(alloc),
+    {
+        deliver_domain_alloc<alloc>(RangeErr, self.stage_revision(base.root, rank, y, z))
+    }
+
+    pub fn try_revise(*self, base: Revision<Self, owner>, rank: usize, y: i32, z: i32) -> ![AllocErr, RangeErr] usize
+    where
+        quote owner: *Layered<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        outcomes self.revision_effect(alloc),
+    {
+        self.stage_revision(base.root, rank, y, z)
+    }
+
+    fn stage_revision(*self, root: ?usize, rank: usize, y: i32, z: i32) -> ![AllocErr, RangeErr] usize
+    where
+        outcomes self.revision_effect(alloc),
+    {
+        let id? = root else { return error RangeErr.BadRank; }
+        return error RangeErr.BadRank while rank >= self.nodes[id].size.*.as(usize);
+        let samples = self.samples.len();
+        let rows = self.rows.len();
+        let nodes = self.nodes.len();
+        self.publish(id, rank, y, z)! {
+            _ as err => {
+                self.samples.truncate(samples);
+                self.rows.truncate(rows);
+                self.nodes.truncate(nodes);
+                return error err;
+            },
+        }
+    }
+
+    pub spec fn catalogs(*self) -> MemoryView = self.rows.buffer();
+    pub spec fn topology(*self) -> MemoryView = self.nodes.buffer();
+    pub spec fn payload(*self) -> MemoryView = self.samples.buffer();
+
+    pub fn window(*self, base: Revision<Self, owner>, region: Region, spatial: bool) -> &(self.catalogs(), self.topology(), self.payload()) Window
+    where
+        quote owner: *Layered<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        outcomes read(self, self.catalogs(), self.topology(), self.payload()) and write(self.rows, self.nodes, self.samples) and system(),
+    {
+        Window {
+            nodes: self.nodes.as_slice(),
+            data: self.samples.as_slice(),
+            samples: self.rows.col(.sample),
+            left: self.rows.col(.left),
+            root: base.root,
+            region: region,
+            spatial: spatial,
+        }
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        for i in 0usize..self.nodes.len() {
+            let node = self.nodes[i].*;
+            return false while node.low > node.high or node.start + node.size.as(usize) > self.rows.len();
+            node match {
+                .leaf => {
+                    return false while node.size != 1u32 or self.sample(node.start) >= self.samples.len();
+                },
+                .branch(f) => {
+                    return false while f.left >= i or f.right >= i;
+                    let l = self.nodes[f.left].*;
+                    let r = self.nodes[f.right].*;
+                    return false while l.high > r.low or node.low != l.low or node.high != r.high;
+                    return false while node.size != l.size + r.size or half(node.size) != l.size;
+                    if node.secondary is id? do {
+                        return false while id >= i or self.nodes[id].size.* != node.size;
+                    }
+                    var left = 0usize;
+                    var right = 0usize;
+                    for j in 0usize..node.size.as(usize) {
+                        let pos = node.start + j;
+                        return false while self.rows.col_get(.left, pos).unwrap().as(usize) != left;
+                        let s = self.sample(pos);
+                        if left < l.size.as(usize) and s == self.sample(l.start + left) {
+                            left += 1usize;
+                        } else {
+                            return false while right >= r.size.as(usize) or s != self.sample(r.start + right);
+                            right += 1usize;
+                        }
+                        let inner = node.secondary == null;
+                        return false while j > 0usize and self.coordinate(pos - 1usize, inner) > self.coordinate(pos, inner);
+                    }
+                },
+            }
+        }
+        self.versions() > 0usize
+    }
+}
+
+pub inline effect hit(rank: usize, point: Location);
+
+pub struct Window {
+    private nodes: Slice<Node>,
+    private data: Slice<Sample>,
+    private samples: Slice<usize>,
+    private left: Slice<u32>,
+    private root: ?usize,
+    private region: Region,
+    private spatial: bool,
+}
+
+struct Frame {
+    id: usize,
+    start: u32,
+    end: u32,
+    inner: bool,
+}
+
+derive Clone, Copy for Frame;
+
+struct Stack {
+    slots: Array<Frame, 65>,
+    len: usize,
+}
+
+impl Stack {
+    fn push(*self, frame: Frame) {
+        if frame.start < frame.end {
+            assert(self.len.* < 65usize);
+            self.slots[self.len.*].* = frame;
+            self.len.* += 1usize;
+        }
+    }
+}
+
+impl Window {
+    fn bound(*self, node: Node, inner: bool, value: i32, upper: bool) -> u32 {
+        var l = 0u32;
+        var r = node.size;
+        while l < r {
+            let m = l + (r - l) / 2u32;
+            let sample = self.samples[node.start + m.as(usize)].*;
+            let x = key(self.data[sample].point.*, inner);
+            if x < value or (upper and x == value) {
+                l = m + 1u32;
+            } else {
+                r = m;
+            }
+        }
+        l
+    }
+
+    fn open(*self, id: usize, inner: bool) -> Frame {
+        let node = self.nodes[id].*;
+        let a = self.bound(node, inner, key(self.region.low.*, inner), false);
+        let b = self.bound(node, inner, key(self.region.high.*, inner), true);
+        Frame { id: id, start: a, end: b, inner: inner }
+    }
+
+    fn bridge(*self, node: Node, i: u32) -> u32 {
+        if i == node.size { half(node.size) } else { self.left[node.start + i.as(usize)].* }
+    }
+
+    -- At most one deferred sibling per level. The two balanced trees
+    -- have height at most 32 each and the active frame takes one slot.
+    fn begin(*self) -> Stack {
+        let empty = Frame { id: 0usize, start: 0u32, end: 0u32, inner: false }
+        let work = Stack { slots: Array<Frame, 65>.from_repeat(empty), len: 0usize }
+        if self.root.* is root? do {
+            work.push(self.open(root, false));
+        }
+        work
+    }
+
+    fn next(*self, work: *Stack) -> ?Frame {
+        while work.len.* > 0usize {
+            work.len.* -= 1usize;
+            let frame = work.slots[work.len.*].*;
+            let node = self.nodes[frame.id].*;
+            let low = if frame.inner { self.region.low.y.* } else { self.region.low.x.* }
+            let high = if frame.inner { self.region.high.y.* } else { self.region.high.x.* }
+            continue while node.high < low or high < node.low;
+            if low <= node.low and node.high <= high {
+                return frame while frame.inner or not self.spatial.*;
+                if node.secondary is aux? do {
+                    work.push(self.open(aux, true));
+                } else {
+                    let z = self.data[self.samples[node.start].*].point.z.*;
+                    return frame while self.region.low.z.* <= z and z <= self.region.high.z.*;
+                }
+                continue;
+            }
+            let f = node.children.unwrap();
+            let l = self.bridge(node, frame.start);
+            let r = self.bridge(node, frame.end);
+            work.push(Frame { id: f.right, start: frame.start - l, end: frame.end - r, inner: frame.inner });
+            work.push(Frame { id: f.left, start: l, end: r, inner: frame.inner });
+        }
+        null
+    }
+
+    pub fn count(*self) -> usize {
+        let stack = self.begin();
+        var total = 0usize;
+        while self.next(stack.ref) is f? do {
+            total += (f.end - f.start).as(usize);
+        }
+        total
+    }
+
+    pub inline fn visit(*self) -> #hit void {
+        let stack = self.begin();
+        while self.next(stack.ref) is f? do {
+            let start = self.nodes[f.id].start.*;
+            for i in f.start..f.end {
+                let item = self.data[self.samples[start + i.as(usize)].*].*;
+                hit(item.rank, item.point)#;
+            }
+        }
+    }
+}

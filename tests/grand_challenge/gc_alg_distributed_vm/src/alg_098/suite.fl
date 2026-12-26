@@ -1,0 +1,283 @@
+use alg_098.{Call, ChannelOp, HistoryErr, Linearization, MapOp, Mapping, Queue, Register, RegisterOp, SequentialSpec, Slots, Stack}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use meta;
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+const CASE: meta.List<Call<RegisterOp, ?u64>> =
+    [
+        Call<RegisterOp, ?u64> { invoke_t: 0, resp_t: 2, op: .store(1u64), res: null },
+        Call<RegisterOp, ?u64> { invoke_t: 1, resp_t: 3, op: .store(2u64), res: null },
+        Call<RegisterOp, ?u64> { invoke_t: 4, resp_t: 5, op: .load, res: 1u64 },
+    ];
+
+-- Enumerate every permutation independently of the event-list search.
+pure comptime fn reference() -> u64 {
+    for i in 0..3 {
+        for j in 0..3 {
+            continue while i == j;
+            let k = 3 - i - j;
+            let a = CASE[i];
+            let b = CASE[j];
+            let c = CASE[k];
+            continue while b.resp_t < a.invoke_t or c.resp_t < a.invoke_t or c.resp_t < b.invoke_t;
+            if Register.as(SequentialSpec<u64, RegisterOp, ?u64>).accepts(0u64, [a, b, c]) {
+                let labels: meta.List<u64> = [1, 2, 3];
+                return 100u64 * labels[i] + 10u64 * labels[j] + labels[k];
+            }
+        }
+    }
+    meta.compilation.err("the register example has no valid order")
+}
+
+pub const EXPECTED: u64 = reference();
+
+struct Fixture {}
+
+fn evaluate() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let calls = Array<Call<RegisterOp, ?u64>, 3>.from_comptime_list(CASE);
+    let result =
+        Linearization<.A = A, .allocator = alloc>.try_check(Register, 0u64, calls.as_slice())! {
+            HistoryErr.InvalidInterval { index: _ } => abort(),
+            HistoryErr.IndexSpace => abort(),
+        }!;
+    assert(result.linearizable() and result.verify_invariants(Register, 0u64, calls.as_slice()));
+    assert(result.failed_states() > 0usize);
+    var digest = 0u64;
+    for i in 0usize..result.len() {
+        digest = digest * 10u64 + result.at(i).unwrap().as(u64) + 1u64;
+    }
+
+    -- Equal stores lead to identical state after both orders. Rejecting
+    -- the final read must now hit the failure cache for the second order.
+    let bad = Array<Call<RegisterOp, ?u64>, 3>.from_comptime_list(CASE);
+    bad[1usize].op.* = RegisterOp.store(1u64);
+    bad[2usize].res.* = 2u64;
+    let failure = Linearization<.A = A, .allocator = alloc>.try_check(Register, 0u64, bad.as_slice())! {
+        HistoryErr.InvalidInterval { index: _ } => abort(),
+        HistoryErr.IndexSpace => abort(),
+    }! {
+        _ as err => {
+            assert(result.verify_invariants(Register, 0u64, calls.as_slice()));
+            return error err;
+        },
+    }
+    assert(not failure.linearizable() and failure.cache_hits() > 0usize);
+    assert(failure.verify_invariants(Register, 0u64, bad.as_slice()));
+    digest
+}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(evaluate<A, allocator>())
+    }
+}
+
+pub fn run() -> u64 {
+    let scratch = scratch_bytes(32768usize);
+    let count = check_allocators(Fixture, scratch.as_slice()).unwrap();
+    assert(count > 0usize);
+    let failure = check_oracle(Checked, Exhaustive, Step, bool, .label = "ALG-098", .seed = 98u64).unwrap();
+    assert(failure matches null);
+    capture.capture();
+    let actual: u64 = Fixture.run();
+    assert(actual == EXPECTED);
+    actual
+}
+
+test distinct_states_after_identical_operation_sets {
+    assert(run() == 213u64);
+}
+
+test fifo_lifo_and_mapping {
+    let events: Array<Call<ChannelOp, ?u64>, 3> =
+        [
+            Call<ChannelOp, ?u64> { invoke_t: 0, resp_t: 1, op: .push(1u64), res: null },
+            Call<ChannelOp, ?u64> { invoke_t: 2, resp_t: 3, op: .push(2u64), res: null },
+            Call<ChannelOp, ?u64> { invoke_t: 4, resp_t: 5, op: .pop, res: 1u64 },
+        ];
+    let initial = Slots<3usize>.empty();
+    let fifo = Linearization.check(Queue, initial, events.as_slice()).unwrap();
+    assert(fifo.linearizable() and fifo.verify_invariants(Queue, initial, events.as_slice()));
+    let lifo = Linearization.check(Stack, initial, events.as_slice()).unwrap();
+    assert(not lifo.linearizable());
+    events[2usize].res.* = 2u64;
+    assert(Linearization.check(Stack, initial, events.as_slice()).unwrap().linearizable());
+    assert(not Linearization.check(Queue, initial, events.as_slice()).unwrap().linearizable());
+
+    let map: Array<Call<MapOp, ?u64>, 4> =
+        [
+            Call<MapOp, ?u64> { invoke_t: 2, resp_t: 2, op: .get(0usize), res: 7u64 },
+            Call<MapOp, ?u64> { invoke_t: 2, resp_t: 3, op: .put { key: 0usize, value: 7u64 }, res: null },
+            Call<MapOp, ?u64> { invoke_t: 4, resp_t: 5, op: .remove(0usize), res: 7u64 },
+            Call<MapOp, ?u64> { invoke_t: 6, resp_t: 7, op: .get(0usize), res: null },
+        ];
+    let allowed = Linearization.check(Mapping, initial, map.as_slice()).unwrap();
+    assert(allowed.linearizable() and allowed.at(0usize).unwrap() == 1usize);
+    assert(allowed.verify_invariants(Mapping, initial, map.as_slice()));
+    map[1usize].invoke_t.* = 3u64;
+    assert(not Linearization.check(Mapping, initial, map.as_slice()).unwrap().linearizable());
+}
+
+test cross_word_collision_keeps_valid_branch {
+    -- Lifting record 1 or record 64 alone gives the same folded key
+    -- and the same register value. The former is a dead end, but the
+    -- latter can postpone store(0) until store(1) has finished.
+    let history = Vec<Call<RegisterOp, ?u64>>.with_capacity(65usize);
+    history.push(Call<RegisterOp, ?u64> { invoke_t: 3, resp_t: 4, op: .store(1u64), res: null });
+    history.push(Call<RegisterOp, ?u64> { invoke_t: 0, resp_t: 5, op: .store(0u64), res: null });
+    for i in 2usize..64usize {
+        let t = 2u64 * i.as(u64) + 2u64;
+        history.push(Call<RegisterOp, ?u64> { invoke_t: t, resp_t: t + 1u64, op: .load, res: 0u64 });
+    }
+    history.push(Call<RegisterOp, ?u64> { invoke_t: 1, resp_t: 2, op: .load, res: 0u64 });
+    let result = Linearization.check(Register, 0u64, history.as_slice()).unwrap();
+    assert(result.verify_invariants(Register, 0u64, history.as_slice()));
+    assert(result.linearizable() and result.failed_states() > 0usize);
+    assert(result.at(0usize).unwrap() == 64usize and result.at(1usize).unwrap() == 0usize);
+    assert(result.at(2usize).unwrap() == 1usize and result.len() == 65usize);
+    assert(result.at(65usize) matches null);
+}
+
+test invalid_and_empty_intervals {
+    let history = Vec<Call<RegisterOp, ?u64>>.new();
+    let result = Linearization.check(Register, 0u64, history.as_slice()).unwrap();
+    assert(result.linearizable() and result.len() == 0usize);
+    assert(result.verify_invariants(Register, 0u64, history.as_slice()));
+    history.push(Call<RegisterOp, ?u64> { invoke_t: u64.MAX, resp_t: u64.MAX, op: .load, res: 0u64 });
+    assert(Linearization.check(Register, 0u64, history.as_slice()).unwrap().linearizable());
+    history.push(Call<RegisterOp, ?u64> { invoke_t: 3, resp_t: 2, op: .load, res: 0u64 });
+    assert(Linearization.check(Register, 0u64, history.as_slice()) matches error HistoryErr.InvalidInterval { index: 1usize });
+}
+
+struct Step {
+    start: u64,
+    calls: Array<Call<RegisterOp, ?u64>, 6>,
+}
+
+impl Draw for Step {
+    fn draw() -> #Random !TestErr Self {
+        let initial = Random()# % 4u64;
+        let blank = Call<RegisterOp, ?u64> { invoke_t: 0, resp_t: 0, op: .load, res: null }
+        let calls = Array<Call<RegisterOp, ?u64>, 6>.from_repeat(blank);
+        var state = initial;
+
+        -- First choose a feasible serial execution, then widen both
+        -- sides of each interval and independently permute the records.
+        for i in 0usize..6usize {
+            let before = state;
+            let t = i.as(u64) * 2u64;
+            let begin = t - t.min(Random()# % 5u64);
+            let end = t + Random()# % 5u64;
+            let value = Random()# % 4u64;
+            var response: ?u64 = before;
+            let op: RegisterOp = (Random()# % 4u64) match {
+                0u64 => .load,
+                1u64 => {
+                    response = null;
+                    state = value;
+                    RegisterOp.store(value)
+                },
+                2u64 => {
+                    state = value;
+                    RegisterOp.swap(value)
+                },
+                _ => {
+                    state += value;
+                    RegisterOp.fetch_add(value)
+                },
+            }
+            calls[i].* = Call<RegisterOp, ?u64> { invoke_t: begin, resp_t: end, op: op, res: response }
+            let j = (Random()# % (i + 1usize).as(u64)).as(usize);
+            calls.swap(i, j).unwrap();
+        }
+        if Random()# % 2u64 == 1u64 {
+            let j = (Random()# % 6u64).as(usize);
+            calls[j].res.* = Random()# % 6u64;
+        }
+        Self { start: initial, calls: calls }
+    }
+}
+
+struct Checked {
+    replayed: bool,
+}
+
+impl NaiveOracle<Step, bool> for Checked {
+    fn initial() -> Self = Self { replayed: true }
+
+    fn apply(*self, step: *Step) -> bool {
+        let calls = step.calls.as_slice();
+        let result = Linearization.check(Register, step.start.*, calls).unwrap();
+        self.replayed.* = result.verify_invariants(Register, step.start.*, calls);
+        result.linearizable()
+    }
+
+    fn verify_invariants(*self) -> bool = self.replayed.*;
+}
+
+-- Direct six-operation permutation oracle. It neither sorts timestamps
+-- nor uses the production transition protocol, memo or lifting rule.
+struct Exhaustive {
+    examined: usize,
+}
+
+impl Exhaustive {
+    fn valid(*self, history: *Step, order: *Array<usize, 6>) -> bool {
+        self.examined.* += 1usize;
+        var state = history.start.*;
+        for i in 0usize..6usize {
+            let record = history.calls[order[i].*].*;
+            for j in 0usize..i {
+                return false while record.resp_t < history.calls[order[j].*].invoke_t.*;
+            }
+            let old = state;
+            var read = true;
+            record.op match {
+                .load => (),
+                .store(x) => {
+                    state = x;
+                    read = false;
+                },
+                .swap(x) => state = x,
+                .fetch_add(x) => state = old +% x,
+            }
+            if read {
+                let observed? = record.res else { return false; }
+                return false while observed != old;
+            } else {
+                return false while record.res != null;
+            }
+        }
+        true
+    }
+
+    fn permute(*self, history: *Step, order: *Array<usize, 6>, start: usize) -> bool {
+        return self.valid(history, order) while start == 6usize;
+        for j in start..6usize {
+            order.swap(start, j).unwrap();
+            let accepted = self.permute(history, order, start + 1usize);
+            order.swap(start, j).unwrap();
+            return true while accepted;
+        }
+        false
+    }
+}
+
+impl NaiveOracle<Step, bool> for Exhaustive {
+    fn initial() -> Self = Self { examined: 0usize }
+
+    fn apply(*self, step: *Step) -> bool {
+        let order: Array<usize, 6> = [0, 1, 2, 3, 4, 5];
+        self.examined.* = 0usize;
+        self.permute(step, order.ref, 0usize)
+    }
+
+    fn verify_invariants(*self) -> bool = self.examined.* <= 720usize;
+}

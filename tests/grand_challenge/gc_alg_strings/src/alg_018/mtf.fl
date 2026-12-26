@@ -1,0 +1,141 @@
+use std.prelude.*;
+
+-- Fenwick counts over eight occupancy words. A byte's slot determines
+-- its rank. The first half initially holds space for 256 front inserts.
+struct Dictionary {
+    slots: Array<u8, 512>,
+    position: Array<u16, 256>,
+    live: Array<BitVec<64>, 8>,
+    tree: Array<u16, 9>,
+    front: usize,
+}
+
+pure fn lowbit(i: usize) -> usize = (i'bitvec and not (i - 1usize)'bitvec).as(usize);
+
+impl Dictionary {
+    fn new() -> Self {
+        let table = Self {
+            slots: Array<u8, 512>.from_repeat(0u8),
+            position: Array<u16, 256>.from_repeat(0u16),
+            live: Array<BitVec<64>, 8>.from_repeat(BitVec<64>.zero()),
+            tree: Array<u16, 9>.from_repeat(0u16),
+            front: 256usize,
+        }
+        for i in 0usize..256usize {
+            table.slots[i + 256usize].* = i.as(u8);
+        }
+        table.rebuild();
+        table
+    }
+
+    fn rebuild(*self) {
+        self.front.* = 256usize;
+        for j in 0usize..8usize {
+            self.live[j].* = if j < 4usize { BitVec<64>.zero() } else { not BitVec<64>.zero() }
+            self.tree[j + 1usize].* = 0u16;
+        }
+        for i in 256usize..512usize {
+            self.position[self.slots[i].*.as(usize)].* = i.as(u16);
+        }
+        for i in 1usize..=8usize {
+            self.tree[i].* += self.live[i - 1usize].*.count_ones().as(u16);
+            let parent = i + lowbit(i);
+            if parent <= 8usize {
+                self.tree[parent].* += self.tree[i].*;
+            }
+        }
+    }
+
+    -- Compact backwards in place. Every destination is at or above
+    -- its source, so no unread live slot can be overwritten.
+    fn compact(*self) {
+        var end = 512usize;
+        var slot = end;
+        while slot > 0usize {
+            slot -= 1usize;
+            let word = self.live[slot / 64usize].*;
+            if word[slot % 64usize] == 1 {
+                end -= 1usize;
+                self.slots[end].* = self.slots[slot].*;
+            }
+        }
+        assert(end == 256usize);
+        self.rebuild();
+    }
+
+    fn promote(*self, symbol: u8) {
+        if self.front.* == 0usize {
+            self.compact();
+        }
+        let old = self.position[symbol.as(usize)].*.as(usize);
+        return while old == self.front.*;
+        self.front.* -= 1usize;
+        let slot = self.front.*;
+        self.position[symbol.as(usize)].* = slot.as(u16);
+        self.slots[slot].* = symbol;
+        let src = self.live[old / 64usize];
+        src.* = src.* and not BitVec<64>.from_bit(old % 64usize);
+        let dst = self.live[slot / 64usize];
+        dst.* = dst.* or BitVec<64>.from_bit(slot % 64usize);
+        var i = old / 64usize + 1usize;
+        while i <= 8usize {
+            self.tree[i].* -= 1u16;
+            i += lowbit(i);
+        }
+        i = slot / 64usize + 1usize;
+        while i <= 8usize {
+            self.tree[i].* += 1u16;
+            i += lowbit(i);
+        }
+    }
+
+    fn encode(*self, symbol: u8) -> u8 {
+        let slot = self.position[symbol.as(usize)].*.as(usize);
+        var i = slot / 64usize;
+        let partial = self.live[i].* and BitVec<64>.low_mask(slot % 64usize);
+        var rank = partial.count_ones().as(u16);
+        while i > 0usize {
+            rank += self.tree[i].*;
+            i -= lowbit(i);
+        }
+        self.promote(symbol);
+        rank.as(u8)
+    }
+
+    fn decode(*self, rank: u8) -> u8 {
+        let head = self.slots[self.front.*].*;
+        return head while rank == 0u8;
+        var remaining = rank.as(u16);
+        var word = 0usize;
+        var step = 4usize;
+        while step > 0usize {
+            let n = self.tree[word + step].*;
+            if n <= remaining {
+                word += step;
+                remaining -= n;
+            }
+            step /= 2usize;
+        }
+        var bits = self.live[word].*;
+        while remaining > 0u16 {
+            bits = bits and (bits.to_uint() - 1u64)'bitvec;
+            remaining -= 1u16;
+        }
+        let symbol = self.slots[word * 64usize + bits.trailing_zeros().as(usize)].*;
+        self.promote(symbol);
+        symbol
+    }
+}
+
+test fenwick_rebase {
+    let encoder = Dictionary.new();
+    let decoder = Dictionary.new();
+    for i in 0usize..1024usize {
+        let x = (255usize - i % 256usize).as(u8);
+        let rank = encoder.encode(x);
+        assert(rank == 255u8);
+        assert(decoder.decode(rank) == x);
+        assert(encoder.encode(x) == 0u8);
+        assert(decoder.decode(0u8) == x);
+    }
+}

@@ -1,0 +1,329 @@
+use std.mem.alloc_effect;
+use std.prelude.*;
+use std.simd.Simd;
+pub use suite.{EXPECTED, run}
+
+const MIN: usize = 16usize;
+fn pow(level: usize) -> usize = 1usize'bitvec.shl(level.as(u32)).as(usize);
+
+-- Split the top half of the levels from a row of equal-height subtrees.
+fn physical(height: usize, depth: usize, index: usize) -> usize {
+    return 0usize while depth == 0usize;
+    let top = (height + 1usize) / 2usize;
+    return physical(top, depth, index) while depth < top;
+    let lower = depth - top;
+    let group = index'bitvec.shr(lower.as(u32)).as(usize);
+    let rest = (index'bitvec and (pow(lower) - 1usize)'bitvec).as(usize);
+    pow(top) - 1usize + group * (pow(height - top) - 1usize) + physical(height - top, lower, rest)
+}
+
+struct Page {
+    start: usize,
+    count: usize,
+    last: u64,
+    parent: usize,
+    left: usize,
+    right: usize,
+    span: usize,
+}
+
+derive Clone, Copy for Page;
+
+impl Page {
+    fn blank() -> Self = Self { start: 0usize, count: 0usize, last: 0u64, parent: 0usize, left: 0usize, right: 0usize, span: 0usize }
+}
+
+fn transfer(src: Slice<u64>, a: usize, dst: Slice<u64>, b: usize, n: usize) {
+    var j = 0usize;
+    while j + 4usize <= n {
+        let q = Simd<u64, 4>.from_slice(src.slice(a + j, a + j + 4usize).unwrap()).unwrap();
+        assert(q.copy_to_slice(dst.slice(b + j, b + j + 4usize).unwrap()));
+        j += 4usize;
+    }
+    for i in j..n {
+        dst[b + i].* = src[a + i].*;
+    }
+}
+
+pub struct Pma
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private slots: Vec<u64, .A = A, .allocator = allocator>,
+    private nodes: Vec<Page, .A = A, .allocator = allocator>,
+    private stage: Vec<u64, .A = A, .allocator = allocator>,
+    private block: usize,
+    private levels: usize,
+}
+
+impl Pma<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn new() -> !DecideAllocErr(alloc) Self = deliver_alloc<alloc>(Self.try_new());
+
+    pub fn try_new() -> !AllocErr Self {
+        let p = Self {
+            slots: Vec<u64, .A = A, .allocator = alloc>.new(),
+            nodes: Vec<Page, .A = A, .allocator = alloc>.new(),
+            stage: Vec<u64, .A = A, .allocator = alloc>.new(),
+            block: 0usize,
+            levels: 0usize,
+        }
+        p.reshape(MIN)!;
+        p
+    }
+
+    fn reshape(*self, size: usize) -> !AllocErr void {
+        let bits = size.trailing_zeros().as(usize);
+        var block = 8usize;
+        while block < bits {
+            block *= 2usize;
+        }
+        let depth = bits - block.trailing_zeros().as(usize);
+        let total = 2usize * (size / block) - 1usize;
+        if size > self.slots.len() {
+            self.slots.try_reserve(size - self.slots.len())!;
+        }
+        if size > self.stage.len() {
+            self.stage.try_reserve(size - self.stage.len())!;
+        }
+        if total > self.nodes.len() {
+            self.nodes.try_reserve(total - self.nodes.len())!;
+        }
+        while self.slots.len() < size {
+            self.slots.try_push(0u64).unwrap();
+        }
+        while self.stage.len() < size {
+            self.stage.try_push(0u64).unwrap();
+        }
+        while self.nodes.len() < total {
+            self.nodes.try_push(Page.blank()).unwrap();
+        }
+        self.slots.truncate(size);
+        self.stage.truncate(size);
+        self.nodes.truncate(total);
+        self.block.* = block;
+        self.levels.* = depth;
+        for d in 0usize..(depth + 1usize) {
+            let width = size / pow(d);
+            for q in 0usize..pow(d) {
+                let i = physical(depth + 1usize, d, q);
+                let p = if d == 0usize { 0usize } else { physical(depth + 1usize, d - 1usize, q / 2usize) }
+                let l = if d == depth { i } else { physical(depth + 1usize, d + 1usize, q * 2usize) }
+                let r = if d == depth { i } else { physical(depth + 1usize, d + 1usize, q * 2usize + 1usize) }
+                self.nodes[i].* = Page { start: q * width, count: 0usize, last: 0u64, parent: p, left: l, right: r, span: width }
+            }
+        }
+    }
+
+    pub fn len(*self) -> usize = self.nodes[0usize].count.*;
+    pub fn width(*self) -> usize = self.block.*;
+
+    pub fn storage(*self) -> &(self.slots) Slice<u64>
+    where
+        outcomes read(self, self.slots) and system(),
+    {
+        self.slots.as_slice()
+    }
+
+    pub fn occupancy(*self, block: usize) -> ?usize {
+        let d = self.levels.*;
+        return null while block >= pow(d);
+        self.nodes[physical(d + 1usize, d, block)].count.*
+    }
+
+    fn find_leaf(*self, key: u64) -> usize {
+        var id = 0usize;
+        while self.nodes[id].span.* > self.block.* {
+            let left = self.nodes[id].left.*;
+            let right = self.nodes[id].right.*;
+            if self.nodes[right].count.* == 0usize or (self.nodes[left].count.* > 0usize and key <= self.nodes[left].last.*) {
+                id = left;
+            } else {
+                id = right;
+            }
+        }
+        id
+    }
+
+    fn lower(*self, node: Page, key: u64) -> usize {
+        var i = 0usize;
+        while i < node.count and self.slots[node.start + i].* < key {
+            i += 1usize;
+        }
+        i
+    }
+
+    pub fn rank(*self, key: u64) -> usize {
+        var leaf = self.find_leaf(key);
+        var count = self.lower(self.nodes[leaf].*, key);
+        while leaf != 0usize {
+            let p = self.nodes[leaf].parent.*;
+            if self.nodes[p].right.* == leaf {
+                count += self.nodes[self.nodes[p].left.*].count.*;
+            }
+            leaf = p;
+        }
+        count
+    }
+
+    pub fn at(*self, index: usize) -> &self.slots.buffer() ?*u64 {
+        return null while index >= self.len();
+        var offset = index;
+        var id = 0usize;
+        while self.nodes[id].span.* > self.block.* {
+            let left = self.nodes[id].left.*;
+            let n = self.nodes[left].count.*;
+            if offset < n {
+                id = left;
+            } else {
+                offset -= n;
+                id = self.nodes[id].right.*;
+            }
+        }
+        self.slots[self.nodes[id].start.* + offset]
+    }
+
+    fn merge(*self, i: usize) {
+        let left = self.nodes[self.nodes[i].left.*].*;
+        let right = self.nodes[self.nodes[i].right.*].*;
+        self.nodes[i].count.* = left.count + right.count;
+        self.nodes[i].last.* = if right.count == 0usize { left.last } else { right.last }
+    }
+
+    fn gather(*self, id: usize, base: usize) {
+        let page = self.nodes[id].*;
+        if page.span == self.block.* {
+            transfer(self.slots.as_slice(), page.start, self.stage.as_slice(), base, page.count);
+        } else {
+            self.gather(page.left, base);
+            self.gather(page.right, base + self.nodes[page.left].count.*);
+        }
+    }
+
+    fn spread(*self, id: usize, base: usize, n: usize) {
+        let p = self.nodes[id].*;
+        if p.span == self.block.* {
+            transfer(self.stage.as_slice(), base, self.slots.as_slice(), p.start, n);
+            for i in n..p.span {
+                self.slots[p.start + i].* = 0u64;
+            }
+            self.nodes[id].count.* = n;
+            self.nodes[id].last.* = if n == 0usize { 0u64 } else { self.stage[base + n - 1usize].* }
+        } else {
+            let split = (n + 1usize) / 2usize;
+            self.spread(p.left, base, split);
+            self.spread(p.right, base + split, n - split);
+            self.merge(id);
+        }
+    }
+
+    -- At the leaves allow [1/8, 7/8], at the root [1/4, 3/4].
+    fn region(*self, leaf: usize, add: bool) -> usize {
+        let depth = self.levels.*;
+        var chosen = leaf;
+        var node = leaf;
+        for h in 0usize..depth {
+            let p = self.nodes[node].*;
+            let n = if add { p.count + 1usize } else { p.count - 1usize }
+            if 8usize * depth * n > (7usize * depth - h) * p.span or 8usize * depth * n < (depth + h) * p.span {
+                chosen = p.parent;
+            }
+            node = p.parent;
+        }
+        chosen
+    }
+
+    pub fn set(*self, key: u64, present: bool) -> !DecideAllocErr(alloc) bool
+    where
+        outcomes modify(self) and alloc_effect(alloc) and kill(self.nodes.buffer(), self.stage.buffer(), self.slots.buffer()),
+    {
+        deliver_alloc<alloc>(self.try_set(key, present))
+    }
+
+    pub fn try_set(*self, key: u64, present: bool) -> !AllocErr bool
+    where
+        outcomes modify(self) and alloc_effect(alloc) and kill(self.nodes.buffer(), self.stage.buffer(), self.slots.buffer()),
+    {
+        let leaf = self.find_leaf(key);
+        let page = self.nodes[leaf].*;
+        let pos = self.lower(page, key);
+        let before = pos < page.count and self.slots[page.start + pos].* == key;
+        return false while present == before;
+        let n = if present { self.len() + 1usize } else { self.len() - 1usize }
+        let size = self.slots.len();
+        let target = when {
+            n * 4usize > size * 3usize => size * 2usize,
+            n * 4usize < size and size > MIN => size / 2usize,
+            else => size,
+        }
+        return error AllocErr.InvalidLayout while target > 1073741824usize;
+        let id = if size == target { self.region(leaf, present) } else { 0usize }
+        let old = self.nodes[id].count.*;
+        var at = pos;
+        var cursor = leaf;
+        while cursor != id {
+            let parent = self.nodes[cursor].parent.*;
+            if self.nodes[parent].right.* == cursor {
+                at += self.nodes[self.nodes[parent].left.*].count.*;
+            }
+            cursor = parent;
+        }
+        self.gather(id, 0usize);
+        var count = old;
+        if present {
+            var end = old;
+            while end > at {
+                self.stage[end].* = self.stage[end - 1usize].*;
+                end -= 1usize;
+            }
+            self.stage[at].* = key;
+            count += 1usize;
+        } else {
+            for j in (at + 1usize)..old {
+                self.stage[j - 1usize].* = self.stage[j].*;
+            }
+            count -= 1usize;
+        }
+        if size != target {
+            self.reshape(target)!;
+        }
+        self.spread(id, 0usize, count);
+        var top = id;
+        while top != 0usize {
+            top = self.nodes[top].parent.*;
+            self.merge(top);
+        }
+        true
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        let cap = self.slots.len();
+        return false while self.len() * 4usize > cap * 3usize or (cap > MIN and self.len() * 4usize < cap);
+        var total = 0usize;
+        var prior: ?u64 = null;
+        for i in 0usize..self.nodes.len() {
+            let p = self.nodes[i].*;
+            return false while p.count > p.span or p.start + p.span > cap;
+            if p.span > self.block.* {
+                let l = self.nodes[p.left].*;
+                let r = self.nodes[p.right].*;
+                return false while l.parent != i or r.parent != i or p.count != l.count + r.count;
+                return false while l.start != p.start or r.start != p.start + p.span / 2usize;
+                return false while p.last != (if r.count > 0usize { r.last } else { l.last });
+            }
+        }
+        for b in 0usize..(cap / self.block.*) {
+            let count = self.occupancy(b).unwrap();
+            for j in 0usize..count {
+                let x = self.slots[b * self.block.* + j].*;
+                if prior != null and prior.unwrap() >= x {
+                    return false;
+                }
+                prior = x;
+                total += 1usize;
+            }
+        }
+        total == self.len()
+    }
+}

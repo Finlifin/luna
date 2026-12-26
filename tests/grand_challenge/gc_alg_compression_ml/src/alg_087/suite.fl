@@ -1,0 +1,227 @@
+use alg_087.{Bounds, Grid, SCALE, Step, Trws}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.{Random, Xoshiro256PlusPlus}
+use property_test.TestErr;
+use std.prelude.*;
+
+-- A frustrated square: three edges prefer equal labels, one prefers
+-- unequal labels. Each separate row or column attains zero cost.
+pure comptime fn reference() -> u64 {
+    var best = 5u64;
+    for a in 0..2 {
+        for b in 0..2 {
+            for c in 0..2 {
+                for d in 0..2 {
+                    var loss = 0u64;
+                    if a == b {
+                        loss += 1u64;
+                    }
+                    if a != c {
+                        loss += 1u64;
+                    }
+                    if b != d {
+                        loss += 1u64;
+                    }
+                    if c != d {
+                        loss += 1u64;
+                    }
+                    if loss < best {
+                        best = loss;
+                    }
+                }
+            }
+        }
+    }
+    best * 1000000u64 + best * 65536u64
+}
+
+pub const EXPECTED: u64 = reference();
+
+struct Fixture {}
+
+fn evaluate() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let unary = Array<i32, 8>.from_repeat(0i32);
+    let pair = Array<i32, 32>.from_fn(|i| if (i % 4usize == 0usize or i % 4usize == 3usize) == (i < 4usize) { 1i32 } else { 0i32 });
+    let grid = Grid { height: 2usize, width: 2usize, labels: 2usize, unary: unary.as_slice(), pair: pair.as_slice() }
+    let t = Trws<.A = A, .allocator = alloc>.try_new(grid)!;
+    for j in 0usize..4usize {
+        let b = t.sweep();
+        assert(b.dual_scaled == 0i128 and b.gap_scaled == SCALE and t.verify_invariants());
+    }
+    let labels = t.labels();
+    assert(labels.len() == 4usize);
+    let result = t.bounds();
+    result.primal.as(u64) * 1000000u64 + result.gap_scaled.as(u64)
+}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(evaluate<A, allocator>())
+    }
+}
+
+struct Sample {
+    unary: Array<i32, 8>,
+    pair: Array<i32, 32>,
+}
+
+impl Draw for Sample {
+    fn draw() -> #Random !TestErr Self {
+        let u = Array<i32, 8>.from_repeat(0i32);
+        let p = Array<i32, 32>.from_repeat(0i32);
+        for i in 0usize..8usize {
+            u[i].* = (Random()# % 7u64).as(i32) - 3i32;
+        }
+        for i in 0usize..4usize {
+            let j = 2usize * i + (Random()# % 2u64).as(usize);
+            u[j].* += 32i32;
+        }
+        for i in 0usize..32usize {
+            p[i].* = (Random()# % 7u64).as(i32) - 3i32;
+        }
+        Self { unary: u, pair: p }
+    }
+}
+
+impl Sample {
+    fn grid(*self) -> Grid {
+        Grid { height: 2usize, width: 2usize, labels: 2usize, unary: self.unary.as_slice(), pair: self.pair.as_slice() }
+    }
+
+    -- Direct expression for the four sites and four oriented edges.
+    fn score(*self, a: usize, b: usize, c: usize, d: usize) -> i128 {
+        self.unary[a].*.as(i128)
+            + self.unary[2usize + b].*.as(i128)
+            + self.unary[4usize + c].*.as(i128)
+            + self.unary[6usize + d].*.as(i128)
+            + self.pair[2usize * a + b].*.as(i128)
+            + self.pair[4usize + 2usize * a + c].*.as(i128)
+            + self.pair[12usize + 2usize * b + d].*.as(i128)
+            + self.pair[16usize + 2usize * c + d].*.as(i128)
+    }
+
+    fn exact(*self) -> i128 {
+        var best = i128.MAX;
+        for i in 0usize..16usize {
+            best = best.min(self.score(i % 2usize, i / 2usize % 2usize, i / 4usize % 2usize, i / 8usize));
+        }
+        best
+    }
+
+    fn solve(*self, tight: bool) -> Bounds {
+        let t = Trws.new(self.grid());
+        let reference = self.exact();
+        var before = t.bounds();
+        for i in 0usize..5usize {
+            let b = t.sweep();
+            assert(b.dual_scaled >= before.dual_scaled and b.primal <= before.primal);
+            assert(b.dual_scaled <= reference * SCALE and b.primal >= reference);
+            assert(t.verify_invariants());
+            before = b;
+        }
+        if tight {
+            assert(before.gap_scaled == 0i128);
+        }
+        let labels = t.labels();
+        let value = self.score(labels[0usize].*, labels[1usize].*, labels[2usize].*, labels[3usize].*);
+        assert(before.primal == value);
+        before
+    }
+}
+
+struct Solver {
+    last: ?Bounds,
+}
+
+impl NaiveOracle<Sample, i128> for Solver {
+    fn initial() -> Self = Self { last: null }
+
+    fn apply(*self, s: *Sample) -> i128 {
+        let b = s.solve(true);
+        self.last.* = b;
+        b.primal
+    }
+
+    fn verify_invariants(*self) -> bool {
+        let b? = self.last.* else { return true; }
+        b.gap_scaled == 0i128 and b.dual_scaled == b.primal * SCALE
+    }
+}
+
+struct Exhaustive {
+    optimum: i128,
+    feasible: i128,
+}
+
+impl NaiveOracle<Sample, i128> for Exhaustive {
+    fn initial() -> Self = Self { optimum: 0i128, feasible: 0i128 }
+
+    fn apply(*self, s: *Sample) -> i128 {
+        self.optimum.* = s.exact();
+        self.feasible.* = s.score(0usize, 0usize, 0usize, 0usize);
+        self.optimum.*
+    }
+
+    fn verify_invariants(*self) -> bool = self.optimum.* <= self.feasible.*;
+}
+
+pub fn run() -> u64 {
+    assert(Type.size_of(Step) == 4usize);
+    let storage = scratch_bytes(32768usize);
+    assert(check_allocators(Fixture, storage.as_slice()).unwrap() > 0usize);
+    assert(check_oracle(Solver, Exhaustive, Sample, i128, .label = "ALG-087", .seed = 87u64).unwrap() matches null);
+    let value: u64 = Fixture.run();
+    assert(value == EXPECTED);
+    value
+}
+
+test nonzero_relaxation_gap_and_exact_planted_instances {
+    assert(run() == 1065536u64);
+}
+
+test arbitrary_pair_tables_bracket_the_exhaustive_optimum {
+    let rng = Xoshiro256PlusPlus.from_seed(8700u64);
+    ordinary()# {
+        Random() => rng.next_u64(),
+    }
+}
+
+fn ordinary() -> #Random void {
+    var improved = 0usize;
+    for j in 0usize..128usize {
+        let s = Sample { unary: Array<i32, 8>.from_repeat(0i32), pair: Array<i32, 32>.from_repeat(0i32) }
+        for i in 0usize..40usize {
+            let x = (Random()# % 19u64).as(i32) - 9i32;
+            if i < 8usize {
+                s.unary[i].* = x;
+            } else {
+                s.pair[i - 8usize].* = x;
+            }
+        }
+        let _ = s.solve(false);
+        let t = Trws.new(s.grid());
+        let initial = t.bounds();
+        if t.sweep().dual_scaled > initial.dual_scaled {
+            improved += 1usize;
+        }
+    }
+    assert(improved > 0usize);
+}
+
+test single_column_and_three_labels {
+    let u: Array<i32, 9> = [0, 8, 8, 8, -1, 8, 8, 8, -2];
+    let p = Array<i32, 54>.from_repeat(1i32);
+    let t = Trws.new(Grid { height: 3usize, width: 1usize, labels: 3usize, unary: u.as_slice(), pair: p.as_slice() });
+    let b = t.sweep();
+    assert(b.primal == -1i128 and b.gap_scaled == 0i128);
+    let labels = t.labels();
+    for i in 0usize..3usize {
+        assert(labels[i].* == i);
+    }
+    assert(t.verify_invariants());
+}

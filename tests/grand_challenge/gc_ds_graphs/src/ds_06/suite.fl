@@ -1,0 +1,232 @@
+use ds_06.{Cut, CutTree, crossing}
+use gc_alg_graph_flow.{Arc, FlowErr}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use meta;
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+const SAMPLE: meta.List<Arc> =
+    [
+        Arc { tail: 0, head: 1, capacity: 3 },
+        Arc { tail: 0, head: 2, capacity: 2 },
+        Arc { tail: 1, head: 2, capacity: 7 },
+        Arc { tail: 1, head: 3, capacity: 5 },
+        Arc { tail: 2, head: 4, capacity: 4 },
+        Arc { tail: 3, head: 4, capacity: 6 },
+        Arc { tail: 1, head: 2, capacity: 2 },
+    ];
+
+pure comptime fn model() -> u64 {
+    var result = 0u64;
+    for s in 0usize..5usize {
+        for t in (s + 1usize)..5usize {
+            var best: ?u64 = null;
+            for bits in 1u32..32u32 {
+                continue while bits'bitvec[s] == 0 or bits'bitvec[t] == 1;
+                var sum = 0u64;
+                for e in SAMPLE {
+                    if bits'bitvec[e.tail] != bits'bitvec[e.head] {
+                        sum += e.capacity;
+                    }
+                }
+                if best is old? do {
+                    continue while old <= sum;
+                }
+                best = sum;
+            }
+            result = result * 32u64 + best.unwrap();
+        }
+    }
+    result
+}
+
+pub const EXPECTED: u64 = model();
+
+fn exercise() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let arcs = Array<Arc, 7>.from_comptime_list(SAMPLE);
+    let g = CutTree<.A = A, .allocator = alloc>.try_build(5usize, arcs.as_slice())! {
+        FlowErr.BadTerminal => unreachable(),
+        FlowErr.BadEndpoint => unreachable(),
+        FlowErr.IndexSpace => unreachable(),
+    }
+    assert(g.verify_invariants());
+    var trace = 0u64;
+    for s in 0usize..5usize {
+        for t in (s + 1usize)..5usize {
+            let cut = g.minimum<g.ref>(s, t).unwrap();
+            let side = g.partition<g.ref>(cut);
+            assert(side.contains(s).unwrap() != side.contains(t).unwrap());
+            var total = 0u128;
+            let sum = total.ref;
+            side.visit()# {
+                crossing(i, edge) => {
+                    assert(arcs[i].* == edge);
+                    sum.* += edge.capacity.as(u128);
+                },
+            }
+            let again = g.minimum<g.ref>(t, s).unwrap();
+            assert(g.capacity<g.ref>(again) == total);
+            trace = trace * 32u64 + total.as(u64);
+        }
+    }
+
+    -- The old cut through vertex zero is no longer optimal when
+    -- capacity 0--1 increases enough. Exact evaluation must fall back.
+    let bounds = g.sensitivity(0usize, 4usize, 0usize, 90u64).unwrap();
+    assert(bounds.lower < bounds.upper);
+    let modified = g.try_changed(0usize, 4usize, 0usize, 90u64)! {
+        AllocErr.OutOfMemory => {
+            assert(g.verify_invariants());
+            return error AllocErr.OutOfMemory;
+        },
+        FlowErr.BadTerminal => unreachable(),
+        FlowErr.BadEndpoint => unreachable(),
+        FlowErr.IndexSpace => unreachable(),
+    }
+    assert(modified == 9u128 and g.verify_invariants());
+    trace
+}
+
+struct Example {}
+
+impl AllocationCase for Example {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(exercise<A, allocator>())
+    }
+}
+
+struct Input {
+    edges: Array<Arc, 14>,
+    count: usize,
+    n: usize,
+    change: usize,
+    value: u64,
+}
+
+impl Draw for Input {
+    fn draw() -> #Random !TestErr Self {
+        let n = 2usize + Random()#.as(usize) % 6usize;
+        let count = 1usize + Random()#.as(usize) % 14usize;
+        let edges = Array<Arc, 14>.from_repeat(Arc { tail: 0, head: 0, capacity: 0 });
+        for i in 0usize..count {
+            edges[i].* = Arc { tail: Random()#.as(usize) % n, head: Random()#.as(usize) % n, capacity: Random()# % 20u64 }
+        }
+        Self { edges: edges, count: count, n: n, change: Random()#.as(usize) % count, value: Random()# % 31u64 }
+    }
+}
+
+struct Costs {
+    pairs: Array<u128, 21>,
+    modified: u128,
+}
+
+derive Clone, Copy, Eq for Costs;
+
+struct Indexed {
+    valid: bool,
+}
+
+impl NaiveOracle<Input, Costs> for Indexed {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, cmd: *Input) -> Costs {
+        let all = cmd.edges.as_slice();
+        let edges = all.slice(0usize, cmd.count.*).unwrap();
+        let n = cmd.n.*;
+        let tree = CutTree.build(n, edges).unwrap();
+        self.valid.* = tree.verify_invariants();
+        let pairs = Array<u128, 21>.from_repeat(0u128);
+        var k = 0usize;
+        for s in 0usize..n {
+            for t in (s + 1usize)..n {
+                let cut = tree.minimum<tree.ref>(s, t).unwrap();
+                let side = tree.partition<tree.ref>(cut);
+                self.valid.* = self.valid.* and side.contains(s).unwrap() != side.contains(t).unwrap();
+                let other = tree.minimum<tree.ref>(t, s).unwrap();
+                pairs[k].* = tree.capacity<tree.ref>(other);
+                k += 1usize;
+            }
+        }
+        let value = tree.changed(0usize, n - 1usize, cmd.change.*, cmd.value.*).unwrap();
+        Costs { pairs: pairs, modified: value }
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct Enumeration {}
+
+impl NaiveOracle<Input, Costs> for Enumeration {
+    fn initial() -> Self = Self {}
+
+    fn apply(*self, cmd: *Input) -> Costs {
+        let pairs = Array<u128, 21>.from_repeat(0u128);
+        let n = cmd.n.*;
+        let bound = BitVec<32>.from_bit(n).as(u32);
+        var modified = 0u128;
+        var k = 0usize;
+        for s in 0usize..n {
+            for t in (s + 1usize)..n {
+                var first = true;
+                for bits in 1u32..bound {
+                    continue while bits'bitvec[s] == bits'bitvec[t];
+                    var sum = 0u128;
+                    var alternate = 0u128;
+                    for i in 0usize..cmd.count.* {
+                        let e = cmd.edges[i].*;
+                        continue while bits'bitvec[e.tail] == bits'bitvec[e.head];
+                        sum += e.capacity.as(u128);
+                        let cost = if i == cmd.change.* { cmd.value.* } else { e.capacity }
+                        alternate += cost.as(u128);
+                    }
+                    if first or sum < pairs[k].* {
+                        pairs[k].* = sum;
+                    }
+                    if s == 0usize and t == n - 1usize and (first or alternate < modified) {
+                        modified = alternate;
+                    }
+                    first = false;
+                }
+                k += 1usize;
+            }
+        }
+        Costs { pairs: pairs, modified: modified }
+    }
+
+    fn verify_invariants(*self) -> bool = true;
+}
+
+pub fn run() -> u64 {
+    let scratch = scratch_bytes(65536usize);
+    assert(check_allocators(Example, scratch.as_slice()).unwrap() > 0usize);
+    let fault = check_oracle(Indexed, Enumeration, Input, Costs, .label = "DS-06", .seed = 6006u64).unwrap();
+    assert(fault matches null);
+    let value: u64 = Example.run();
+    assert(value == EXPECTED);
+    value
+}
+
+test all_pairs_and_perturbations {
+    assert(run() == 181597099042090u64);
+}
+
+test boundaries {
+    let empty = Slice<Arc>.empty();
+    assert(CutTree.build(0usize, empty) matches error FlowErr.BadTerminal);
+    let g = CutTree.build(1usize, empty).unwrap();
+    assert(g.verify_invariants() and g.minimum<g.ref>(0usize, 0usize) matches null);
+    let bad: Array<Arc, 1> = [Arc { tail: 2, head: 0, capacity: 4 }];
+    assert(CutTree.build(2usize, bad.as_slice()) matches error FlowErr.BadEndpoint);
+    let disconnected = CutTree.build(3usize, empty).unwrap();
+    assert(Type.size_of(Cut<disconnected.ref>) == 4usize);
+    assert(disconnected.verify_invariants());
+    let cut = disconnected.minimum<disconnected.ref>(0usize, 2usize).unwrap();
+    assert(disconnected.capacity<disconnected.ref>(cut) == 0u128);
+    assert(disconnected.changed(0usize, 1usize, 0usize, 1u64) matches error FlowErr.BadEndpoint);
+}

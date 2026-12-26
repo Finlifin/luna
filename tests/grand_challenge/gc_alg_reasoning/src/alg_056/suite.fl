@@ -1,0 +1,385 @@
+use alg_056.{Buchi, Formula, LtlErr, Operands, State, Transition}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use meta;
+use prng.Random;
+use property_test.TestErr;
+use search.{Run, Slot}
+use std.prelude.*;
+
+-- G F p and G F q require both observations on the periodic suffix.
+-- X q is checked on the second letter. The second word stutters at q.
+pure comptime fn recurring(word: meta.List<u64>, start: Integer) -> u64 {
+    var p = false;
+    var q = false;
+    for i in start..word.len() {
+        if word[i] == 1u64 {
+            p = true;
+        }
+        if word[i] == 2u64 {
+            q = true;
+        }
+    }
+    if p and q and word[1] == 2u64 { 1u64 } else { 0u64 }
+}
+
+pub const EXPECTED: u64 = recurring([1, 2], 0) * 100u64 + recurring([1, 2], 1) * 10u64 + 2u64;
+
+fn pair(a: usize, b: usize) -> Operands = Operands { left: a, right: b }
+fn state(atoms: u64, justice: u64) -> State = State { atoms: atoms'bitvec, justice: justice'bitvec }
+fn edge(x: usize, y: usize) -> Transition = Transition { source: x, target: y }
+
+struct Fixture {}
+
+fn evaluate() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let expr: Array<Formula, 9> =
+        [
+            .atom(0usize),
+            .atom(1usize),
+            .eventually(0usize),
+            .eventually(1usize),
+            .always(2usize),
+            .always(3usize),
+            .both(pair(4, 5)),
+            .next(1usize),
+            .both(pair(6, 7)),
+        ];
+    let machine =
+        Buchi<.A = A, .allocator = alloc>.try_compile(expr.as_slice())! {
+            LtlErr.EmptyFormula => abort(),
+            LtlErr.BadReference => abort(),
+            LtlErr.BadAtom => abort(),
+            LtlErr.ClosureTooLarge => abort(),
+            LtlErr.BadEntry => abort(),
+            LtlErr.BadTransition => abort(),
+            LtlErr.ProductTooLarge => abort(),
+        }!;
+    assert(machine.verify_invariants() and machine.acceptance().count_ones() == 2u32);
+    let states: Array<State, 2> = [state(1, 1), state(2, 2)];
+    let arcs: Array<Transition, 2> = [edge(0, 1), edge(1, 0)];
+    let run = machine.try_search(states.as_slice(), arcs.as_slice(), 0usize, .fairness = 3u64'bitvec)! {
+        LtlErr.EmptyFormula => abort(),
+        LtlErr.BadReference => abort(),
+        LtlErr.BadAtom => abort(),
+        LtlErr.ClosureTooLarge => abort(),
+        LtlErr.BadEntry => abort(),
+        LtlErr.BadTransition => abort(),
+        LtlErr.ProductTooLarge => abort(),
+    }! {
+        _ as err => {
+            assert(machine.verify_invariants());
+            return error err;
+        },
+    }
+    assert(run.verify_invariants() and run.accepted());
+    let only: Array<Transition, 1> = [edge(0, 1)];
+    let blocked = machine.try_search(states.as_slice(), only.as_slice(), 0usize)! {
+        LtlErr.EmptyFormula => abort(),
+        LtlErr.BadReference => abort(),
+        LtlErr.BadAtom => abort(),
+        LtlErr.ClosureTooLarge => abort(),
+        LtlErr.BadEntry => abort(),
+        LtlErr.BadTransition => abort(),
+        LtlErr.ProductTooLarge => abort(),
+    }! {
+        _ as err => {
+            assert(machine.verify_invariants() and run.verify_invariants());
+            return error err;
+        },
+    }
+    assert(blocked.verify_invariants() and not blocked.accepted());
+    var seen = BitVec<64>.zero();
+    for i in run.loop_start().unwrap()..run.len() {
+        seen = seen or states[run.state(i).unwrap()].atoms.*;
+    }
+    assert(seen == 3u64'bitvec);
+    let yes = if run.accepted() { 100u64 } else { 0u64 }
+    let no = if blocked.accepted() { 10u64 } else { 0u64 }
+    yes + no + seen.count_ones().as(u64)
+}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(evaluate<A, allocator>())
+    }
+}
+
+pub fn run() -> u64 {
+    assert(Type.size_of(?Slot) == Type.size_of(Slot));
+    let storage = scratch_bytes(65536usize);
+    let requests = check_allocators(Fixture, storage.as_slice()).unwrap();
+    assert(requests > 0usize);
+    let failure = check_oracle(Product, FixedPoint, Step, Reply, .label = "ALG-056", .seed = 56u64).unwrap();
+    assert(failure matches null);
+    let actual: u64 = Fixture.run();
+    assert(actual == EXPECTED);
+    actual
+}
+
+test two_temporal_obligations {
+    assert(run() == 102u64);
+}
+
+-- The test words have a finite prefix followed by a periodic suffix.
+-- A fresh DAG and word are drawn at every step, including repeated
+-- operands, nested negations and inactive fairness requirements.
+struct Step {
+    input: Array<Formula, 10>,
+    letters: Array<State, 6>,
+    start: usize,
+    required: BitVec<64>,
+}
+
+impl Draw for Step {
+    fn draw() -> #Random !TestErr Self {
+        let input = Array<Formula, 10>.from_repeat(.truth);
+        input[0usize].* = Formula.atom(0usize);
+        input[1usize].* = Formula.atom(1usize);
+        input[2usize].* = Formula.atom(2usize);
+        for i in 3usize..10usize {
+            let a = (Random()# % i.as(u64)).as(usize);
+            let b = if Random()# % 2u64 == 0u64 { i - 1usize } else { (Random()# % i.as(u64)).as(usize) }
+            let node: Formula = (Random()# % 10u64) match {
+                0u64 => .both(pair(a, b)),
+                1u64 => .either(pair(a, b)),
+                2u64 => .next(b),
+                3u64 => .negate(b),
+                4u64 => .eventually(b),
+                5u64 => .always(b),
+                6u64 => .release(pair(a, b)),
+                7u64 => .release(pair(b, a)),
+                8u64 => .until(pair(a, b)),
+                _ => .until(pair(b, a)),
+            }
+            input[i].* = node;
+        }
+        let letters = Array<State, 6>.from_repeat(state(0, 0));
+        for i in 0usize..6usize {
+            letters[i].* = state(Random()# % 8u64, Random()# % 4u64);
+        }
+        let required = Random()# % 4u64;
+        Self { input: input, letters: letters, start: (Random()# % 6u64).as(usize), required: required'bitvec }
+    }
+}
+
+struct Reply {
+    positive: bool,
+    negative: bool,
+}
+
+derive Clone, Copy, Eq for Reply;
+
+struct Product {
+    valid: bool,
+}
+
+fn replay(cmd: *Step, run: *Run) -> bool {
+    return false while not run.verify_invariants();
+    let start? = run.loop_start() else { return not run.accepted(); }
+    var justice = BitVec<64>.zero();
+    var at = 0usize;
+    for i in 0usize..run.len() {
+        return false while run.state(i).unwrap() != at;
+        if i >= start {
+            justice = justice or cmd.letters[at].justice.*;
+        }
+        at = if at == 5usize { cmd.start.* } else { at + 1usize }
+    }
+    at == run.state(start).unwrap() and (justice and cmd.required.*) == cmd.required.*
+}
+
+impl NaiveOracle<Step, Reply> for Product {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, cmd: *Step) -> Reply {
+        let edges = Array<Transition, 6>.from_fn(|i| edge(i, if i == 5usize { cmd.start.* } else { i + 1usize }));
+        let yes = Buchi.compile(cmd.input.as_slice()).unwrap();
+        let no = Buchi.compile(cmd.input.as_slice(), .negate = true).unwrap();
+        let a = yes.search(cmd.letters.as_slice(), edges.as_slice(), 0usize, .fairness = cmd.required.*).unwrap();
+        let b = no.search(cmd.letters.as_slice(), edges.as_slice(), 0usize, .fairness = cmd.required.*).unwrap();
+        self.valid.* = yes.verify_invariants() and no.verify_invariants() and replay(cmd, a.ref) and replay(cmd, b.ref);
+        Reply { positive: a.accepted(), negative: b.accepted() }
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct FixedPoint {
+    valid: bool,
+}
+
+impl NaiveOracle<Step, Reply> for FixedPoint {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, cmd: *Step) -> Reply {
+        let values = Array<bool, 60>.from_repeat(false);
+        for i in 0usize..10usize {
+            let op = cmd.input[i].*;
+            let row = i * 6usize;
+
+            -- Iterate the temporal equations on all six positions.
+            -- R and G start at top, U and F at bottom.
+            let greatest = op match {
+                .always(_) => true,
+                .release(_) => true,
+                _ => false,
+            }
+            if greatest {
+                for j in 0usize..6usize {
+                    values[row + j].* = true;
+                }
+            }
+            var changed = true;
+            var rounds = 0usize;
+            while changed {
+                rounds += 1usize;
+                changed = false;
+                for j in 0usize..6usize {
+                    let next = if j == 5usize { cmd.start.* } else { j + 1usize }
+                    let future = values[row + next].*;
+                    let answer = op match {
+                        .truth => true,
+                        .falsehood => false,
+                        .atom(a) => (cmd.letters[j].atoms.* and BitVec<64>.from_bit(a)).any(),
+                        .negate(a) => not values[a * 6usize + j].*,
+                        .both(p) => values[p.left * 6usize + j].* and values[p.right * 6usize + j].*,
+                        .either(p) => values[p.left * 6usize + j].* or values[p.right * 6usize + j].*,
+                        .next(a) => values[a * 6usize + next].*,
+                        .until(p) => values[p.right * 6usize + j].* or (values[p.left * 6usize + j].* and future),
+                        .release(p) => values[p.right * 6usize + j].* and (values[p.left * 6usize + j].* or future),
+                        .eventually(a) => values[a * 6usize + j].* or future,
+                        .always(a) => values[a * 6usize + j].* and future,
+                    }
+                    if values[row + j].* != answer {
+                        changed = true;
+                        values[row + j].* = answer;
+                    }
+                }
+                if rounds > 7usize {
+                    self.valid.* = false;
+                    break;
+                }
+            }
+        }
+        var covered = BitVec<64>.zero();
+        for i in cmd.start.*..6usize {
+            covered = covered or cmd.letters[i].justice.*;
+        }
+        let fair = (covered and cmd.required.*) == cmd.required.*;
+        Reply { positive: fair and values[54usize].*, negative: fair and not values[54usize].* }
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+test nondeterministic_fair_cycle_needs_both_petals {
+    let expr: Array<Formula, 1> = [.truth];
+    let machine = Buchi.compile(expr.as_slice()).unwrap();
+    let states: Array<State, 3> = [state(0, 0), state(1, 1), state(2, 2)];
+    let edges: Array<Transition, 4> = [edge(0, 1), edge(0, 2), edge(1, 0), edge(2, 0)];
+    let run = machine.search(states.as_slice(), edges.as_slice(), 0usize, .fairness = 3u64'bitvec).unwrap();
+    assert(run.verify_invariants() and run.accepted());
+    let start = run.loop_start().unwrap();
+    var fairness = BitVec<64>.zero();
+    var centers = 0usize;
+    for i in start..run.len() {
+        let v = run.state(i).unwrap();
+        let next = if i + 1usize == run.len() { start } else { i + 1usize }
+        let w = run.state(next).unwrap();
+        assert(v == 0usize != (w == 0usize));
+        if v == 0usize {
+            centers += 1usize;
+        }
+        fairness = fairness or states[v].justice.*;
+    }
+    assert(centers >= 2usize and fairness == 3u64'bitvec);
+
+    -- Two separate sink SCCs may not donate one justice set each.
+    let fork: Array<Transition, 2> = [edge(0, 1), edge(0, 2)];
+    let none = machine.search(states.as_slice(), fork.as_slice(), 0usize, .fairness = 3u64'bitvec).unwrap();
+    assert(none.verify_invariants() and not none.accepted());
+    let one = machine.search(states.as_slice(), fork.as_slice(), 0usize, .fairness = 2u64'bitvec).unwrap();
+    assert(one.verify_invariants() and one.accepted() and one.state(one.loop_start().unwrap()).unwrap() == 2usize);
+}
+
+test until_and_release_at_highest_bit {
+    let high = BitVec<64>.from_bit(63usize);
+    let states: Array<State, 1> = [State { atoms: high, justice: high }];
+    let edges = Vec<Transition>.new();
+    let expr: Array<Formula, 3> = [.atom(63usize), .atom(0usize), .until(pair(0, 1))];
+    let machine = Buchi.compile(expr.as_slice()).unwrap();
+    let no = machine.search(states.as_slice(), edges.as_slice(), 0usize, .fairness = high).unwrap();
+    assert(no.verify_invariants() and not no.accepted());
+    expr[2usize].* = Formula.release(pair(1, 0));
+    let release = Buchi.compile(expr.as_slice()).unwrap();
+    assert(release.acceptance().none());
+    let yes = release.search(states.as_slice(), edges.as_slice(), 0usize, .fairness = high).unwrap();
+    assert(yes.verify_invariants() and yes.accepted());
+    let chain = Vec<Formula>.new();
+    chain.push(Formula.atom(63usize));
+    for i in 1usize..62usize {
+        chain.push(Formula.next(i - 1usize));
+    }
+    chain.push(Formula.truth);
+    chain.push(Formula.until(pair(62, 61)));
+    let wide = Buchi.compile(chain.as_slice()).unwrap();
+    assert(wide.verify_invariants() and wide.len() == 64usize and wide.acceptance() == high);
+    let accepted = wide.search(states.as_slice(), edges.as_slice(), 0usize, .fairness = high).unwrap();
+    assert(accepted.verify_invariants() and accepted.accepted());
+    chain.push(Formula.next(63usize));
+    assert(Buchi.compile(chain.as_slice()) matches error LtlErr.ClosureTooLarge);
+    chain.push(Formula.falsehood);
+    chain.push(Formula.both(pair(64, 65)));
+    let small = Buchi.compile(chain.as_slice()).unwrap();
+    assert(small.verify_invariants() and small.len() == 1usize and small.acceptance().none());
+}
+
+test counterexample_and_lazy_product {
+    -- State 1 violates G p immediately. Its accepting self-loop
+    -- closes before the long all-p alternative needs to be expanded.
+    let n = 513usize;
+    let states = Vec<State>.with_capacity(n);
+    let edges = Vec<Transition>.with_capacity(n);
+    for i in 0usize..n {
+        states.push(if i == 1usize { state(0, 0) } else { state(1, 0) });
+    }
+    edges.push(edge(0, 1));
+    edges.push(edge(0, 2));
+    edges.push(edge(1, 1));
+    for i in 2usize..(n - 1usize) {
+        edges.push(edge(i, i + 1usize));
+    }
+    let expr: Array<Formula, 2> = [.atom(0usize), .always(0usize)];
+    let violation = Buchi.compile(expr.as_slice(), .negate = true).unwrap();
+    let witness = violation.search(states.as_slice(), edges.as_slice(), 0usize).unwrap();
+    assert(witness.verify_invariants() and witness.accepted() and witness.discovered() < n);
+    assert(witness.state(0usize).unwrap() == 0usize and witness.state(witness.loop_start().unwrap()).unwrap() == 1usize);
+    assert(witness.state(witness.len()) matches null);
+    let safe = violation.search(states.as_slice(), edges.as_slice(), 2usize).unwrap();
+    assert(safe.verify_invariants() and not safe.accepted() and safe.discovered() == n - 2usize);
+    let property = Buchi.compile(expr.as_slice()).unwrap();
+    let sat = property.search(states.as_slice(), edges.as_slice(), 0usize).unwrap();
+    assert(sat.verify_invariants() and sat.accepted());
+    assert(sat.state(sat.loop_start().unwrap()).unwrap() == n - 1usize);
+}
+
+test closure_sharing_and_input_errors {
+    let empty = Vec<Formula>.new();
+    assert(Buchi.compile(empty.as_slice()) matches error LtlErr.EmptyFormula);
+    let expr: Array<Formula, 5> = [.atom(0usize), .eventually(0usize), .atom(0usize), .eventually(2usize), .both(pair(1, 3))];
+    let shared = Buchi.compile(expr.as_slice()).unwrap();
+    assert(shared.verify_invariants() and shared.len() == 3usize and shared.acceptance().count_ones() == 1u32);
+    let states: Array<State, 1> = [state(0, 0)];
+    let edges: Array<Transition, 1> = [edge(0, 1)];
+    assert(shared.search(states.as_slice(), edges.as_slice(), 1usize) matches error LtlErr.BadEntry);
+    assert(shared.search(states.as_slice(), edges.as_slice(), 0usize) matches error LtlErr.BadTransition);
+    assert(shared.verify_invariants());
+    expr[0usize].* = Formula.negate(0usize);
+    assert(Buchi.compile(expr.as_slice()) matches error LtlErr.BadReference);
+    expr[0usize].* = Formula.atom(64usize);
+    assert(Buchi.compile(expr.as_slice()) matches error LtlErr.BadAtom);
+}

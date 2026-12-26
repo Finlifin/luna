@@ -1,0 +1,149 @@
+use sketch.Branch;
+use std.prelude.*;
+pub use suite.{EXPECTED, run}
+
+-- Balance the last two nodes as well. Every non-root node has 2..4
+-- children and every root-to-key path has the same length.
+pure fn parents(n: usize) -> result: usize
+where
+    requires n > 0usize,
+    ensures result > 0usize and result <= n,
+{
+    (n - 1usize) / 4usize + 1usize
+}
+
+pub struct FusionTree
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private keys: Vec<u64, .A = A, .allocator = allocator>,
+    private nodes: Vec<Branch, .A = A, .allocator = allocator>,
+    private levels: usize,
+}
+
+impl FusionTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    -- A static set. Copy and sort the input, retaining one of each key.
+    pub fn build(input: Slice<u64>) -> !DecideAllocErr(alloc) Self = deliver_alloc<alloc>(Self.try_build(input));
+
+    pub fn try_build(input: Slice<u64>) -> !AllocErr Self {
+        let keys = Vec<u64, .A = A, .allocator = alloc>.try_with_capacity(input.len())!;
+        keys.try_extend_from_slice(input)!;
+        keys.as_slice().sort_unstable();
+        var count = 0usize;
+        for i in 0usize..keys.len() {
+            let key = keys[i].*;
+            if count == 0usize or keys[count - 1usize].* != key {
+                keys[count].* = key;
+                count += 1usize;
+            }
+        }
+        keys.truncate(count);
+        let nodes = Vec<Branch, .A = A, .allocator = alloc>.new();
+        var base = 0usize;
+        var levels = 0usize;
+        while count > 0usize {
+            let width = parents(count);
+            let offset = nodes.len();
+            nodes.try_reserve(width)!;
+            var start = base;
+            for group in 0usize..width {
+                let n = count / width + (group < count % width).select(1usize, 0usize);
+                let values = Array<u64, 4>.from_repeat(0u64);
+                for lane in 0usize..4usize {
+                    let index = start + lane.min(n - 1usize);
+
+                    -- Each subtree repeats its last separator in lane 3.
+                    values[lane].* = if levels == 0usize { keys[index].* } else { nodes[index].keys[3usize].* }
+                }
+                nodes.try_push(Branch.build(values, n, start))!;
+                start += n;
+            }
+            levels += 1usize;
+            break while width == 1usize;
+            base = offset;
+            count = width;
+        }
+        Self { keys: keys, nodes: nodes, levels: levels }
+    }
+
+    pub fn len(*self) -> usize = self.keys.len();
+    pub fn height(*self) -> usize = self.levels.*;
+    pub fn select(*self, index: usize) -> ?u64 = self.keys.get(index);
+
+    -- At an internal node the first maximum >= key identifies the
+    -- child containing the lower bound. At a leaf it identifies a key.
+    pub fn rank(*self, key: u64) -> usize {
+        return 0usize while self.height() == 0usize;
+        let last = self.nodes.len() - 1usize;
+        return self.len() while self.nodes[last].keys[3usize].* < key;
+        var index = last;
+        for level in 0usize..self.height() {
+            let node = self.nodes[index];
+            index = node.start.* + node.rank(key);
+        }
+        index
+    }
+
+    pub fn contains(*self, key: u64) -> bool = self.select(self.rank(key)).contains(key);
+
+    pub fn predecessor(*self, key: u64) -> ?u64 {
+        let index = self.rank(key);
+        return null while index == 0usize;
+        self.select(index - 1usize)
+    }
+
+    pub fn successor(*self, key: u64) -> ?u64 {
+        let index = self.rank(key);
+        let value? = self.select(index) else { return null; }
+        if key == value { self.select(index + 1usize) } else { value }
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        return self.height() == 0usize and self.nodes.len() == 0usize while self.len() == 0usize;
+        var offset = 0usize;
+        var count = self.len();
+        var base = 0usize;
+        for level in 0usize..self.height() {
+            let width = parents(count);
+            let level_start = offset;
+            var start = base;
+            for i in 0usize..width {
+                return false while offset >= self.nodes.len();
+                let node = self.nodes[offset];
+                return false while node.start.* != start or not node.verify_invariants();
+                let n = node.len.*;
+                return false while count > 1usize and n < 2usize;
+                return false while start + n > base + count;
+                for lane in 0usize..4usize {
+                    let index = start + lane.min(n - 1usize);
+                    let expected = if level == 0usize { self.keys[index].* } else { self.nodes[index].keys[3usize].* }
+                    return false while node.keys[lane].* != expected;
+                }
+                start += n;
+                offset += 1usize;
+            }
+            return false while start != base + count or width == 1usize != (level + 1usize == self.height());
+            base = level_start;
+            count = width;
+        }
+        return false while count != 1usize or self.height() == 0usize or self.nodes.len() != offset;
+        for i in 0usize..self.len() {
+            return false while self.rank(self.keys[i].*) != i;
+        }
+        true
+    }
+}
+
+test uneven_levels {
+    let keys = Array<u64, 300>.from_repeat(0u64);
+    for i in 0usize..300usize {
+        keys[i].* = i.as(u64) * 139u64 % 300u64 * 17u64;
+    }
+    let index = FusionTree.build(keys.as_slice());
+    assert(index.height() == 5usize and index.verify_invariants());
+    for key in 0u64..5101u64 {
+        assert(index.rank(key) == ((key + 16u64) / 17u64).as(usize));
+    }
+}

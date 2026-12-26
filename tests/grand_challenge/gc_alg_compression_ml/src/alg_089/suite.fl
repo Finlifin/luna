@@ -1,0 +1,188 @@
+use alg_089.{Hnsw, Metric, Nearest}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+pure comptime fn reference() -> u64 {
+    var sum = 0u64;
+    for i in 0u64..9u64 {
+        continue while i == 4u64;
+        let d = if i < 4u64 { 4u64 - i } else { i - 4u64 }
+        var rank = 0u64;
+        for j in 0u64..9u64 {
+            continue while j == 4u64;
+            let r = if j < 4u64 { 4u64 - j } else { j - 4u64 }
+            if r < d or (r == d and j < i) {
+                rank += 1u64;
+            }
+        }
+        if rank < 3u64 {
+            sum += (i + 1u64) * (i + 1u64);
+        }
+    }
+    sum
+}
+
+pub const EXPECTED: u64 = reference();
+fn axis(value: f32) -> Array<f32, 8> = [value, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+fn empty() -> Nearest = Nearest { index: 0usize, distance: 0.0 }
+
+struct Fixture {}
+
+fn evaluate() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let g = Hnsw<.A = A, .allocator = alloc>.try_new(9usize, .l2, 89u64)!;
+    for i in 0usize..9usize {
+        assert(g.insert(axis(i.as(f32))).unwrap() == i);
+    }
+    let p = g.vertex<g.ref>(4usize).unwrap();
+    assert(g.remove<g.ref>(p) and g.verify_invariants());
+    let found = Array<Nearest, 3>.from_repeat(empty());
+    assert(g.search(axis(4.0), 9usize, found.as_slice()) == 3usize);
+    var total = 0u64;
+    for i in 0usize..3usize {
+        let k = found[i].index.*.as(u64) + 1u64;
+        total += k * k;
+    }
+    total
+}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(evaluate<A, allocator>())
+    }
+}
+
+struct Step {
+    x: Array<f32, 8>,
+    erase: usize,
+}
+
+impl Draw for Step {
+    fn draw() -> #Random !TestErr Self {
+        let x = Array<f32, 8>.from_repeat(0.0);
+        for i in 0usize..8usize {
+            x[i].* = (Random()# % 31u64).as(f32);
+        }
+        Self { x: x, erase: (Random()# % 12u64).as(usize) }
+    }
+}
+
+fn point(i: usize) -> Array<f32, 8> = Array<f32, 8>.from_fn(|j| ((i * i + 13usize * i * j + 5usize * j) % 31usize).as(f32));
+
+struct Graph {
+    valid: bool,
+}
+
+impl NaiveOracle<Step, usize> for Graph {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, s: *Step) -> usize {
+        let g = Hnsw.new(12usize, .l2, 890u64);
+        for i in 0usize..12usize {
+            assert(g.insert(point(i)).unwrap() == i);
+        }
+        assert(g.remove(g.vertex<g.ref>(s.erase.*).unwrap()));
+        let output = Array<Nearest, 3>.from_repeat(empty());
+        let n = g.search(s.x.*, 12usize, output.as_slice());
+        self.valid.* = n == 3usize and g.verify_invariants();
+        output[0usize].index.* * 144usize + output[1usize].index.* * 12usize + output[2usize].index.*
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct LinearScan {
+    valid: bool,
+}
+
+impl NaiveOracle<Step, usize> for LinearScan {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, s: *Step) -> usize {
+        let used = Array<bool, 12>.from_repeat(false);
+        used[s.erase.*].* = true;
+        var total = 0usize;
+        var prior = 0.0f32;
+        for rank in 0usize..3usize {
+            var best = f32.MAX;
+            var idx = 0usize;
+            for i in 0usize..12usize {
+                continue while used[i].*;
+                let x = point(i);
+                var sum = 0.0f32;
+                for k in 0usize..8usize {
+                    let d = x[k].* - s.x[k].*;
+                    sum += d * d;
+                }
+                if sum < best {
+                    best = sum;
+                    idx = i;
+                }
+            }
+            if best < prior or used[idx].* {
+                self.valid.* = false;
+            }
+            prior = best;
+            used[idx].* = true;
+            total = total * 12usize + idx;
+        }
+        total
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+pub fn run() -> u64 {
+    let buf = scratch_bytes(65536usize);
+    assert(check_allocators(Fixture, buf.as_slice()).unwrap() > 0usize);
+    assert(check_oracle(Graph, LinearScan, Step, usize, .label = "ALG-089", .seed = 89u64).unwrap() matches null);
+    let ans: u64 = Fixture.run();
+    assert(ans == EXPECTED);
+    ans
+}
+
+test diverse_graph_after_deletion {
+    assert(run() == 61u64);
+}
+
+test cosine_duplicate_and_last_removal {
+    let g = Hnsw.new(3usize, .cosine, 57u64);
+    assert(g.insert(axis(0.0)) == null);
+    assert(g.insert(axis(1.0)).unwrap() == 0usize);
+    assert(g.insert(axis(-2.0)).unwrap() == 1usize);
+    let p = g.vertex<g.ref>(0usize).unwrap();
+    let again = g.vertex<g.ref>(0usize).unwrap();
+    assert(g.remove(p));
+    assert(not g.remove(again));
+    assert(g.remove(g.vertex<g.ref>(1usize).unwrap()));
+    let found = Array<Nearest, 1>.from_repeat(empty());
+    assert(g.search(axis(1.0), 3usize, found.as_slice()) == 0usize);
+    assert(g.insert(axis(4.0)).unwrap() == 2usize);
+    assert(g.search(axis(1.0), 3usize, found.as_slice()) == 1usize);
+    assert(found[0usize].distance.* == 0.0 and found[0usize].index.* == 2usize);
+    assert(g.verify_invariants());
+}
+
+test bounded_beam_recovers_sampled_points {
+    let g = Hnsw.new(120usize, .l2, 567u64);
+    for i in 0usize..120usize {
+        let v = Array<f32, 8>.from_fn(|j| ((i * 71usize + j * (i + j)) % 251usize).as(f32));
+        assert(g.insert(v).unwrap() == i);
+    }
+    let found = Array<Nearest, 1>.from_repeat(empty());
+    var hits = 0usize;
+    for i in 0usize..120usize {
+        let v = Array<f32, 8>.from_fn(|j| ((i * 71usize + j * (i + j)) % 251usize).as(f32));
+        assert(g.search(v, 12usize, found.as_slice()) == 1usize);
+        if found[0usize].index.* == i {
+            hits += 1usize;
+        }
+    }
+    assert(hits >= 108usize and g.verify_invariants());
+}

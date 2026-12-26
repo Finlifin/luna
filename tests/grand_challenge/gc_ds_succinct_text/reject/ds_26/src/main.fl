@@ -1,0 +1,10 @@
+use gc_ds_succinct_text.SuffixTree;
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let first = SuffixTree.new();
+    let second = SuffixTree.new();
+    let foreign = first.active<first.ref>();
+    let _ = second.origin(foreign);
+    0i32
+}

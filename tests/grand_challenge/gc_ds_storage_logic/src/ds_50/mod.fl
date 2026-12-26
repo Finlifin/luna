@@ -1,0 +1,181 @@
+pub use suite.{EXPECTED, run}
+use join.Walker;
+pub use join.{Binding, on_tuple}
+pub use plan.{Pattern, Rule, Term, term}
+use std.collections.HashSet;
+use std.prelude.*;
+use trie.{Band, Image, Trie, key, lower}
+
+pub struct Fact {
+    pub relation: u8,
+    pub left: u32,
+    pub right: u32,
+}
+
+derive Clone, Copy, Eq for Fact;
+
+pub struct Database {
+    private dictionary: Slice<u32>,
+    private index: Image,
+}
+
+impl Database {
+    fn id(*self, number: u32) -> ?u32 {
+        let range = Band { start: 0usize, stop: self.dictionary.len() }
+        let i = lower(self.dictionary.*, range, number);
+        if i < range.stop and self.dictionary[i].* == number { i.as(u32) } else { null }
+    }
+
+    pub fn contains(*self, fact: Fact) -> bool {
+        let x? = self.id(fact.left) else { return false; }
+        let y? = self.id(fact.right) else { return false; }
+        self.index.*.contains(fact.relation.as(usize) * 2usize, x, y)
+    }
+
+    pub fn len(*self) -> usize = self.index.values.len() / 2usize;
+
+    pub inline fn visit(*self, query: *Pattern) -> #on_tuple usize {
+        let walker = Walker.new(query.arity.*);
+        while walker.next(query, self.index.*, self.index.*, null) is row? do {
+            let values = Array<u32, 8>.from_repeat(0u32);
+            for i in 0usize..row.arity {
+                values[i].* = self.dictionary[row.values[i].*.as(usize)].*;
+            }
+            on_tuple(Binding { values: values, arity: row.arity })#;
+        }
+        walker.probes
+    }
+}
+
+pub struct Datalog
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    dictionary: Vec<u32, .A = A, .allocator = allocator>,
+    index: Trie<.A = A, .allocator = allocator>,
+    rounds: usize,
+}
+
+fn encode(dictionary: Slice<u32>, value: u32) -> u32 {
+    lower(dictionary, Band { start: 0usize, stop: dictionary.len() }, value).as(u32)
+}
+
+-- The first body atom whose fact is new owns this assignment. This
+-- makes the delta variants disjoint even for nonlinear recursion.
+fn earlier(body: *Pattern, pivot: usize, row: *Binding, delta: Image) -> bool {
+    for i in 0usize..pivot {
+        let atom = body.atoms[i].*;
+        return true while delta.contains(atom.root(), row.values[atom.first].*, row.values[atom.second].*);
+    }
+    false
+}
+
+impl Datalog<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub spec fn vocabulary(*self) -> MemoryView = self.dictionary.buffer();
+    pub spec fn trie_view(*self) -> MemoryView = self.index.storage();
+
+    pub fn view(*self) -> &union_view(self.vocabulary(), self.trie_view()) Database
+    where
+        outcomes read(self, self.vocabulary(), self.trie_view()) and write(self.index.prefix) and system(),
+    {
+        Database { dictionary: self.dictionary.as_slice(), index: self.index.image() }
+    }
+
+    pub fn rounds(*self) -> usize
+    where
+        outcomes read(self.rounds),
+    {
+        self.rounds.*
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        for i in 1usize..self.dictionary.len() {
+            return false while self.dictionary[i - 1usize].* >= self.dictionary[i].*;
+        }
+        self.index.image().verify(self.dictionary.len())
+    }
+
+    fn intern(facts: Slice<Fact>) -> !AllocErr Vec<u32, .A = A, .allocator = alloc> {
+        let size = facts.len().checked_mul(2usize).ok_or(AllocErr.InvalidLayout)!;
+        let words = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(size)!;
+        for i in 0usize..facts.len() {
+            words.try_push(facts[i].left.*)!;
+            words.try_push(facts[i].right.*)!;
+        }
+        words.as_slice().sort_unstable();
+        var n = 0usize;
+        for i in 0usize..words.len() {
+            if n == 0usize or words[i].* != words[n - 1usize].* {
+                words[n].* = words[i].*;
+                n += 1usize;
+            }
+        }
+        return error AllocErr.InvalidLayout while n > 0xFFFFFFFFusize;
+        words.truncate(n);
+        words
+    }
+
+    fn derive_round(all: Image, delta: Image, rules: Slice<Rule>) -> !AllocErr Vec<u128, .A = A, .allocator = alloc> {
+        let seen = HashSet<u128, .A = A, .allocator = alloc>.new();
+        let next = Vec<u128, .A = A, .allocator = alloc>.new();
+        for r in 0usize..rules.len() {
+            let rule = rules[r];
+            let body = rule.body;
+            for pivot in 0usize..body.count.* {
+                let atom = body.atoms[pivot].*;
+                continue while delta.band(atom.root()).len() == 0usize;
+                let walker = Walker.new(body.arity.*);
+                while walker.next(body, all, delta, pivot) is row? do {
+                    continue while earlier(body, pivot, row.ref, delta);
+                    let x = row.values[rule.left.*].*;
+                    let y = row.values[rule.right.*].*;
+                    let relation = rule.relation.*.as(usize);
+                    continue while all.contains(relation * 2usize, x, y);
+                    let word = key(relation, x, y);
+                    let fresh = seen.try_insert(word)!;
+                    if fresh {
+                        next.try_push(word)!;
+                    }
+                }
+            }
+        }
+        next
+    }
+
+    pub fn try_solve(facts: Slice<Fact>, rules: Slice<Rule>) -> !AllocErr Self {
+        let dictionary = Self.intern(facts)!;
+        let all = Vec<u128, .A = A, .allocator = alloc>.try_with_capacity(facts.len())!;
+        for i in 0usize..facts.len() {
+            let fact = facts[i].*;
+            let x = encode(dictionary.as_slice(), fact.left);
+            let y = encode(dictionary.as_slice(), fact.right);
+            all.try_push(key(fact.relation.as(usize), x, y))!;
+        }
+        var begin = 0usize;
+        var rounds = 0usize;
+        while true {
+            let current = Trie<.A = A, .allocator = alloc>.build(all.as_slice())!;
+            if rules.len() == 0usize or begin == all.len() {
+                return Self { dictionary: dictionary, index: current, rounds: rounds }
+            }
+            let values = all.as_slice();
+            let delta = Trie<.A = A, .allocator = alloc>.build(values.slice(begin, all.len()).unwrap())!;
+            let next = Self.derive_round(current.image(), delta.image(), rules)!;
+            if next.len() == 0usize {
+                return Self { dictionary: dictionary, index: current, rounds: rounds }
+            }
+            begin = all.len();
+            for i in 0usize..next.len() {
+                all.try_push(next[i].*)!;
+            }
+            rounds += 1usize;
+        }
+        unreachable()
+    }
+
+    pub fn solve(facts: Slice<Fact>, rules: Slice<Rule>) -> !DecideAllocErr(alloc) Self {
+        deliver_alloc<alloc>(Self.try_solve(facts, rules))
+    }
+}

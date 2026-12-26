@@ -1,0 +1,102 @@
+use std.prelude.*;
+
+-- For initial x, the final value is x + delta or a constant. History is
+-- min(x + down, floor) and max(x + up, peak), where the constant terms
+-- exist only after an assignment. Both envelopes include the starting x.
+pub struct Track {
+    pub delta: i64,
+    pub down: i64,
+    pub up: i64,
+    pub fixed: bool,
+    pub floor: i64,
+    pub peak: i64,
+}
+
+derive Clone, Copy, Eq for Track;
+
+pub trait Action {
+    pure fn then(self, b: Self) -> Self;
+
+    ^attrs.comptime_phase
+    pure comptime fn join(a: Self, b: Self) -> Self;
+}
+
+impl Track {
+    pub pure fn shift(d: i64) -> Self {
+        Self { delta: d, down: d.min(0i64), up: d.max(0i64), fixed: false, floor: 0i64, peak: 0i64 }
+    }
+
+    pub pure fn set(x: i64) -> Self {
+        Self { delta: x, down: 0i64, up: 0i64, fixed: true, floor: x, peak: x }
+    }
+
+    pub pure fn value(self, x: i64) -> i64 = if self.fixed { self.delta } else { x + self.delta }
+
+    pub pure fn lowest(self, x: i64) -> i64 {
+        if self.fixed { self.floor.min(x + self.down) } else { x + self.down }
+    }
+
+    pub pure fn highest(self, x: i64) -> i64 {
+        if self.fixed { self.peak.max(x + self.up) } else { x + self.up }
+    }
+}
+
+impl Action for Track {
+    pure fn then(self, b: Self) -> Self {
+        if self.fixed {
+            Self {
+                delta: b.value(self.delta),
+                down: self.down,
+                up: self.up,
+                fixed: true,
+                floor: self.floor.min(b.lowest(self.delta)),
+                peak: self.peak.max(b.highest(self.delta)),
+            }
+        } else {
+            Self {
+                delta: b.value(self.delta),
+                down: self.down.min(self.delta + b.down),
+                up: self.up.max(self.delta + b.up),
+                fixed: b.fixed,
+                floor: b.floor,
+                peak: b.peak,
+            }
+        }
+    }
+}
+
+comptime impl Action for Track {
+    pure comptime fn join(a: Self, b: Self) -> Self {
+        var c = a;
+        if b.fixed {
+            c.delta = b.delta;
+        } else {
+            c.delta = a.delta + b.delta;
+        }
+        if a.fixed {
+            if a.delta + b.down < c.floor {
+                c.floor = a.delta + b.down;
+            }
+            if a.delta + b.up > c.peak {
+                c.peak = a.delta + b.up;
+            }
+        } else {
+            if a.delta + b.down < c.down {
+                c.down = a.delta + b.down;
+            }
+            if a.delta + b.up > c.up {
+                c.up = a.delta + b.up;
+            }
+        }
+        if b.fixed {
+            if not a.fixed or b.floor < c.floor {
+                c.floor = b.floor;
+            }
+            if not a.fixed or b.peak > c.peak {
+                c.peak = b.peak;
+            }
+            c.fixed = true;
+        }
+        c
+    }
+}

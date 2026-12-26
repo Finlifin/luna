@@ -1,0 +1,17 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.tests",
+    name: "gc_alg_geometry",
+    version: "0.1.0",
+    entry: "src/main.fl",
+    implicit_prelude: false,
+    dependencies: {
+        std: { namespace: "lang.flurry" },
+        prng: { path: "../../../packages/prng" },
+        soa_kit: { path: "../../../packages/soa_kit" },
+        num_big: { path: "../../../packages/num_big" },
+        property_test: { path: "../../../packages/property_test" },
+        gc_harness: { path: "../gc_harness" },
+        gc_ds_heaps_tries: { path: "../gc_ds_heaps_tries" },
+        gc_ds_spatial: { path: "../gc_ds_spatial" },
+    },
+}

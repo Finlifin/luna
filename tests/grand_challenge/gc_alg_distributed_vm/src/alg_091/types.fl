@@ -1,0 +1,205 @@
+use alg_091.journal.{Command, Entry}
+use std.prelude.*;
+
+pub enum RaftErr {
+    BadMembership,
+    BadNode,
+    TimeReversed,
+    IndexSpace,
+    NotLeader { node: usize, term: u64 },
+    Reconfiguring,
+}
+
+derive Clone, Copy, Eq, Debug for RaftErr;
+
+pub enum Role {
+    follower,
+    probing,
+    candidate,
+    leader,
+}
+
+derive Clone, Copy, Eq for Role;
+
+pure fn majority(mask: u8, votes: u8) -> result: bool
+where
+    requires mask != 0u8,
+    ensures result == ((mask'bitvec and votes'bitvec).count_ones() * 2u32 > mask'bitvec.count_ones()),
+{
+    (mask'bitvec and votes'bitvec).count_ones() * 2u32 > mask'bitvec.count_ones()
+}
+
+fn with_node(mask: u8, id: usize) -> u8 = (mask'bitvec or BitVec<8>.from_bit(id)).as(u8);
+
+fn valid_mask(mask: u8, n: usize) -> bool {
+    mask'bitvec.count_ones() >= 3u32 and not (mask'bitvec and not BitVec<8>.low_mask(n)).any()
+}
+
+pub struct ClusterConfig {
+    pub old: u8,
+    pub fresh: ?u8,
+}
+
+derive Clone, Copy, Eq for ClusterConfig;
+
+impl ClusterConfig {
+    pub fn voters(self) -> u8 {
+        let fresh = self.fresh.unwrap_or(0u8);
+        (self.old'bitvec or fresh'bitvec).as(u8)
+    }
+
+    pub fn contains(self, id: usize) -> bool {
+        return false while id >= 8usize;
+        let mask = self.voters();
+        mask'bitvec[id] == 1
+    }
+
+    pub fn quorum(self, votes: u8) -> bool {
+        return false while self.old == 0u8 or not majority(self.old, votes);
+        let mask? = self.fresh else { return true; }
+        mask != 0u8 and majority(mask, votes)
+    }
+
+    fn advance(self, op: Command) -> Self {
+        op match {
+            .joint { old: a, fresh: b } => Self { old: a, fresh: b },
+            .stable(mask) => Self { old: mask, fresh: null },
+            _ => self,
+        }
+    }
+}
+
+pub struct Mark {
+    pub index: usize,
+    pub term: u64,
+}
+
+derive Clone, Copy, Eq for Mark;
+
+impl Mark {
+    fn covers(self, other: Mark) -> bool = self.term > other.term or (self.term == other.term and self.index >= other.index);
+}
+
+pub struct Image {
+    pub mark: Mark,
+    pub config: ClusterConfig,
+    pub value: u64,
+}
+
+derive Clone, Copy, Eq for Image;
+
+impl Image {
+    fn initial(mask: u8) -> Self = Self { mark: Mark { index: 0usize, term: 0u64 }, config: ClusterConfig { old: mask, fresh: null }, value: 0u64 }
+
+    fn apply(self, entry: Entry) -> Self {
+        let value = entry.op match {
+            .store(v) => v,
+            _ => self.value,
+        }
+        Self { mark: Mark { index: self.mark.index + 1usize, term: entry.term }, config: self.config.advance(entry.op), value: value }
+    }
+}
+
+pub enum Rpc {
+    probe { prospect: u64, last: Mark },
+    prior(u64),
+    request(Mark),
+    vote,
+    decline,
+    append { prev: Mark, entry: ?Entry, committed: usize },
+    install(Image),
+    accepted(usize),
+    retry { requested: usize, hint: usize },
+}
+
+derive Clone, Copy for Rpc;
+
+pub struct Packet {
+    pub from: usize,
+    pub to: usize,
+    pub term: u64,
+    pub rpc: Rpc,
+}
+
+derive Clone, Copy for Packet;
+
+pub enum Write {
+    ballot { term: u64, vote: ?usize },
+    append { index: usize, entry: Entry },
+    snapshot(Image),
+}
+
+derive Clone, Copy for Write;
+
+pub enum Event {
+    clock,
+    delay(usize),
+    persist { node: usize, change: Write },
+    send(Packet),
+    receive(Packet),
+    elected { node: usize, term: u64 },
+    applied { node: usize, index: usize, entry: Entry },
+}
+
+derive Clone, Copy for Event;
+
+pub effect RaftEnv(event: Event) -> u64;
+
+pub enum Action {
+    poll(usize),
+    deliver(usize),
+    crash(usize),
+    restart(usize),
+    compact(usize),
+    propose { node: usize, value: u64 },
+    change { node: usize, mask: u8 },
+}
+
+derive Clone, Copy for Action;
+
+struct Node {
+    -- Persistent vote, term, snapshot and suffix through last.
+    term: u64,
+    vote: ?usize,
+    base: Image,
+    last: usize,
+
+    -- Everything below can be regenerated on restart.
+    online: bool,
+    role: Role,
+    votes: u8,
+    heard: ?u64,
+    timeout_from: u64,
+    state: Image,
+    voters: ClusterConfig,
+    changed: usize,
+    next: Array<usize, 7>,
+    matched: Array<usize, 7>,
+}
+
+impl Node {
+    fn new(initial: Image) -> Self {
+        Self {
+            term: 0u64,
+            vote: null,
+            base: initial,
+            last: 0usize,
+            online: true,
+            role: .follower,
+            votes: 0u8,
+            heard: null,
+            timeout_from: 0u64,
+            state: initial,
+            voters: initial.config,
+            changed: 0usize,
+            next: Array<usize, 7>.from_repeat(1usize),
+            matched: Array<usize, 7>.from_repeat(0usize),
+        }
+    }
+
+    fn follow(*self, now: u64) {
+        self.role.* = Role.follower;
+        self.timeout_from.* = now;
+        self.votes.* = 0u8;
+    }
+}

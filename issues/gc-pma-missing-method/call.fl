@@ -1,0 +1,8 @@
+use std.prelude.*;
+
+fn word() -> BitVec<256> = BitVec<256>.zero();
+
+pub fn main() -> i32 {
+    let _ = word();
+    0i32
+}

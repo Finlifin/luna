@@ -1,0 +1,81 @@
+use ds_34.{Box2, Entry}
+use std.prelude.*;
+
+pub inline effect on_neighbor(id: usize, squared: f64);
+
+struct Candidate {
+    id: usize,
+    leaf: bool,
+    dist: f64,
+}
+
+derive Clone, Copy for Candidate;
+
+impl Candidate {
+    fn empty() -> Self = Self { id: 0usize, leaf: false, dist: 0.0f64 }
+
+    fn before(self, b: Self) -> bool {
+        return self.dist < b.dist while self.dist != b.dist;
+        return b.leaf while self.leaf != b.leaf;
+        self.id < b.id
+    }
+}
+
+pub struct Neighbors {
+    entries: Slice<Entry>,
+    counts: Slice<usize>,
+    heap: Slice<Candidate>,
+    root: usize,
+}
+
+impl Neighbors {
+    fn push(*self, x: Candidate, n: usize) {
+        var i = n;
+        while i > 0usize {
+            let parent = (i - 1usize) / 2usize;
+            break while not x.before(self.heap[parent].*);
+            self.heap[i].* = self.heap[parent].*;
+            i = parent;
+        }
+        self.heap[i].* = x;
+    }
+
+    fn pop(*self, n: usize) -> Candidate {
+        let result = self.heap[0usize].*;
+        let x = self.heap[n].*;
+        var i = 0usize;
+        while 2usize * i + 1usize < n {
+            var child = 2usize * i + 1usize;
+            if child + 1usize < n and self.heap[child + 1usize].*.before(self.heap[child].*) {
+                child += 1usize;
+            }
+            break while not self.heap[child].*.before(x);
+            self.heap[i].* = self.heap[child].*;
+            i = child;
+        }
+        self.heap[i].* = x;
+        result
+    }
+
+    pub inline fn visit(*self, x: i32, y: i32, k: usize) -> #on_neighbor usize {
+        self.push(Candidate { id: self.root.*, leaf: false, dist: 0.0f64 }, 0usize);
+        var n = 1usize;
+        var sent = 0usize;
+        while n > 0usize and sent < k {
+            n -= 1usize;
+            let head = self.pop(n);
+            if head.leaf {
+                on_neighbor(head.id, head.dist)#;
+                sent += 1usize;
+            } else {
+                for j in 0usize..self.counts[head.id].* {
+                    let child = self.entries[4usize * head.id + j].*;
+                    let d = child.bounds.distance(x.as(f64), y.as(f64));
+                    self.push(Candidate { id: child.id, leaf: child.leaf, dist: d }, n);
+                    n += 1usize;
+                }
+            }
+        }
+        sent
+    }
+}

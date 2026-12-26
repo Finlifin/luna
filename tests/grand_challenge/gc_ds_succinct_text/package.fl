@@ -1,0 +1,16 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.tests",
+    name: "gc_ds_succinct_text",
+    version: "0.1.0",
+    entry: "src/main.fl",
+    implicit_prelude: false,
+    dependencies: {
+        std: { namespace: "lang.flurry" },
+        prng: { path: "../../../packages/prng" },
+        soa_kit: { path: "../../../packages/soa_kit" },
+        property_test: { path: "../../../packages/property_test" },
+        gc_harness: { path: "../gc_harness" },
+        sais: { path: "../gc_alg_strings/src/alg_011/implementation" },
+        gc_ds_graphs: { path: "../gc_ds_graphs" },
+    },
+}

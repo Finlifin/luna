@@ -1,0 +1,15 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.tests",
+    name: "gc_alg_crypto_coding",
+    version: "0.1.0",
+    entry: "src/main.fl",
+    implicit_prelude: false,
+    dependencies: {
+        std: { namespace: "lang.flurry" },
+        gc_alg_algebra: { path: "../gc_alg_algebra" },
+        crypto_hash: { path: "../../../packages/crypto_hash" },
+        prng: { path: "../../../packages/prng" },
+        property_test: { path: "../../../packages/property_test" },
+        gc_harness: { path: "../gc_harness" },
+    },
+}

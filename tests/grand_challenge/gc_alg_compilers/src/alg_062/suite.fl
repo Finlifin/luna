@@ -1,0 +1,309 @@
+use alg_062.{Arc, Facts, Motion, MotionErr, Placement}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+fn arc(source: usize, target: usize) -> Arc = Arc { source: source, target: target }
+
+fn cfg() -> Array<Arc, 5> = [arc(0, 1), arc(0, 2), arc(1, 2), arc(1, 3), arc(2, 3)];
+
+fn sample() -> Array<Facts, 4> = [Facts { uses: 4, kills: 0 }, Facts { uses: 5, kills: 4 }, Facts { uses: 3, kills: 0 }, Facts { uses: 6, kills: 0 }];
+
+-- Insert at blocks, insert on edges, then substitute at original blocks.
+-- X is used at 1 and 2, Y at 2 and 3, Z at 0, 1 and 3 with a kill at 1.
+pure comptime fn reference() -> u64 {
+    var trace = 0u64;
+    for emit in [4u64, 1u64, 2u64, 0u64, 0u64, 1u64, 4u64, 6u64, 0u64] {
+        trace = trace * 8u64 + emit;
+    }
+    for replaced in [4u64, 5u64, 3u64, 6u64] {
+        trace = trace * 8u64 + replaced;
+    }
+    trace
+}
+
+pub const EXPECTED: u64 = reference();
+
+fn example() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let data = sample();
+    let edges = cfg();
+    let plan = Motion<.A = A, .allocator = alloc>.try_solve(3usize, data.as_slice(), edges.as_slice())! {
+        MotionErr.BadShape => unreachable(),
+        MotionErr.BadEdge => unreachable(),
+        MotionErr.Disconnected => unreachable(),
+        MotionErr.NoExit => unreachable(),
+    }
+    assert(plan.verify_invariants(data.as_slice()));
+    var trace = 0u64;
+    for i in 0usize..4usize {
+        trace = trace * 8u64 + plan.block(i, 0usize).unwrap().insert;
+    }
+    for i in 0usize..5usize {
+        trace = trace * 8u64 + plan.edge(i, 0usize).unwrap().insert;
+    }
+    for i in 0usize..4usize {
+        trace = trace * 8u64 + plan.block(i, 0usize).unwrap().replace;
+    }
+    trace
+}
+
+struct Fixture {}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(example<A, allocator>())
+    }
+}
+
+pub fn run() -> u64 {
+    let failure = check_oracle(Optimized, Enumerated, Case, Cost, .label = "ALG-062", .seed = 62u64).unwrap();
+    assert(failure matches null);
+    let scratch = scratch_bytes(32768usize);
+    assert(check_allocators(Fixture, scratch.as_slice()).unwrap() > 0usize);
+    let value: u64 = Fixture.run();
+    assert(value == EXPECTED);
+    value
+}
+
+test split_critical_edges {
+    assert(run() == EXPECTED);
+}
+
+struct Case {
+    uses: BitVec<64>,
+    kills: BitVec<64>,
+    shape: usize,
+}
+
+impl Draw for Case {
+    fn draw() -> #Random !TestErr Self {
+        let uses = Random()#;
+        let kills = Random()#;
+        Self {
+            uses: uses'bitvec and BitVec<64>.low_mask(4usize),
+            kills: kills'bitvec and BitVec<64>.low_mask(4usize),
+            shape: Random()#.as(usize) % 3usize,
+        }
+    }
+}
+
+struct Path {
+    sites: Array<usize, 7>,
+    length: usize,
+}
+
+derive Clone, Copy for Path;
+
+-- Two paths in the diamond, plus a third if a diagonal is present.
+fn paths(shape: usize) -> Array<Path, 3> {
+    let left: Array<usize, 7> = [0, 4, 1, 6, 3, 0, 0];
+    let right: Array<usize, 7> = [0, 5, 2, 7, 3, 0, 0];
+    let crossed: Array<usize, 7> = if shape == 1usize { [0, 4, 1, 8, 2, 7, 3] } else { [0, 5, 2, 8, 1, 6, 3] };
+    [
+        Path { sites: left, length: 5 },
+        Path { sites: right, length: 5 },
+        Path { sites: crossed, length: if shape == 0usize { 0usize } else { 7usize } },
+    ]
+}
+
+struct Cost {
+    evals: Array<usize, 3>,
+    spans: Array<usize, 3>,
+}
+
+derive Clone, Copy, Eq for Cost;
+
+impl Cost {
+    fn zero() -> Self = Self { evals: Array<usize, 3>.from_repeat(0usize), spans: Array<usize, 3>.from_repeat(0usize) }
+
+    -- An original calculation starts a new value. If the next use reuses
+    -- this value, extend its live interval from the previous use to here.
+    fn measure(example_cfg: *Case, routes: *Array<Path, 3>, compute: BitVec<64>) -> ?Self {
+        let result = Self.zero();
+        for r in 0usize..3usize {
+            var last: ?usize = null;
+            for j in 0usize..routes[r].length.* {
+                let id = routes[r].sites[j].*;
+                if compute[id] == 1 {
+                    result.evals[r].* += 1usize;
+                    last = j;
+                }
+                if example_cfg.uses.*[id] == 1 {
+                    let begin? = last else { return null; }
+                    result.spans[r].* += j - begin;
+                    last = j;
+                }
+                if example_cfg.kills.*[id] == 1 {
+                    last = null;
+                }
+            }
+        }
+        result
+    }
+}
+
+struct Enumerated {}
+
+impl NaiveOracle<Case, Cost> for Enumerated {
+    fn initial() -> Self = Self {}
+
+    fn apply(*self, example_cfg: *Case) -> Cost {
+        let routes = paths(example_cfg.shape.*);
+        let limit = if example_cfg.shape.* == 0usize { 256u64 } else { 512u64 }
+        let best = Cost.measure(example_cfg, routes.ref, example_cfg.uses.*).unwrap();
+
+        -- Each subset denotes a plan computing at exactly those sites.
+        -- Reject plans that cannot supply the current operand generation.
+        for mask in 0u64..limit {
+            let candidate? = Cost.measure(example_cfg, routes.ref, mask'bitvec) else { continue; }
+            for i in 0usize..3usize {
+                best.evals[i].* = best.evals[i].*.min(candidate.evals[i].*);
+            }
+        }
+        var optimum: ?Cost = null;
+        for mask in 0u64..limit {
+            let candidate? = Cost.measure(example_cfg, routes.ref, mask'bitvec) else { continue; }
+            continue while candidate.evals != best.evals;
+            if optimum is old? do {
+                for i in 0usize..3usize {
+                    best.spans[i].* = old.spans[i].*.min(candidate.spans[i].*);
+                }
+                optimum = best;
+            } else {
+                optimum = candidate;
+            }
+        }
+        optimum.unwrap()
+    }
+
+    fn verify_invariants(*self) -> bool = true;
+}
+
+struct Optimized {
+    valid: bool,
+}
+
+impl NaiveOracle<Case, Cost> for Optimized {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, example_cfg: *Case) -> Cost {
+        let cross = if example_cfg.shape.* == 1usize { arc(1, 2) } else { arc(2, 1) }
+        let edges: Array<Arc, 5> = [arc(0, 1), arc(0, 2), arc(1, 3), arc(2, 3), cross];
+        let count = if example_cfg.shape.* == 0usize { 4usize } else { 5usize }
+        let items = edges.as_slice();
+        let data = Array<Facts, 4>.from_fn(|i| Facts { uses: example_cfg.uses.*[i].as(u64), kills: example_cfg.kills.*[i].as(u64) });
+        let plan = Motion.solve(1usize, data.as_slice(), items.slice(0usize, count).unwrap()).unwrap();
+        self.valid.* = plan.verify_invariants(data.as_slice());
+        let routes = paths(example_cfg.shape.*);
+        let result = Cost.zero();
+        for r in 0usize..3usize {
+            var generation = 0usize;
+            var cached: ?usize = null;
+            var last = 0usize;
+            var original = 0usize;
+            for j in 0usize..routes[r].length.* {
+                let id = routes[r].sites[j].*;
+                let edit = if id < 4usize { plan.block(id, 0usize).unwrap() } else { plan.edge(id - 4usize, 0usize).unwrap() }
+                if edit.insert != 0u64 {
+                    cached = generation;
+                    last = j;
+                    result.evals[r].* += 1usize;
+                }
+                if example_cfg.uses.*[id] == 1 {
+                    original += 1usize;
+                    if edit.replace != 0u64 {
+                        if not cached.contains(generation) {
+                            self.valid.* = false;
+                        }
+                        result.spans[r].* += j - last;
+                        last = j;
+                    } else {
+                        result.evals[r].* += 1usize;
+                    }
+                }
+                if example_cfg.kills.*[id] == 1 {
+                    generation += 1usize;
+                }
+            }
+            if result.evals[r].* > original {
+                self.valid.* = false;
+            }
+        }
+        result
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+test loop_preheader_and_kill {
+    -- The header always executes. The body may be bypassed altogether.
+    let edges: Array<Arc, 4> = [arc(0, 1), arc(1, 2), arc(2, 1), arc(1, 3)];
+    let empty = Facts { uses: 0, kills: 0 }
+    let data: Array<Facts, 4> = [empty, Facts { uses: 3, kills: 2 }, Facts { uses: 4, kills: 0 }, empty];
+    let plan = Motion.solve(3usize, data.as_slice(), edges.as_slice()).unwrap();
+    assert(plan.verify_invariants(data.as_slice()));
+    assert(plan.edge(0usize, 0usize).unwrap() == Placement { insert: 1, replace: 0 });
+    assert(plan.block(1usize, 0usize).unwrap() == Placement { insert: 0, replace: 1 });
+    for i in 1usize..4usize {
+        assert(plan.edge(i, 0usize).unwrap().insert == 0u64);
+    }
+    assert(plan.block(2usize, 0usize).unwrap().replace == 0u64);
+}
+
+test multiword_tail {
+    let edges: Array<Arc, 1> = [arc(0, 1)];
+    let first = BitVec<64>.from_bit(63usize).to_uint();
+    let inputs: Array<Facts, 6> =
+        [
+            Facts { uses: first, kills: 0 },
+            Facts { uses: 1, kills: 1 },
+            Facts { uses: 3, kills: 1 },
+            Facts { uses: first, kills: 0 },
+            Facts { uses: 1, kills: 0 },
+            Facts { uses: 3, kills: 0 },
+        ];
+    let plan = Motion.solve(130usize, inputs.as_slice(), edges.as_slice()).unwrap();
+    assert(plan.verify_invariants(inputs.as_slice()));
+    assert(plan.block(0usize, 0usize).unwrap().insert == first);
+    assert(plan.block(1usize, 0usize).unwrap().replace == first);
+    assert(plan.block(1usize, 1usize).unwrap().replace == 0u64);
+    assert(plan.block(0usize, 2usize).unwrap().insert == 2u64);
+    assert(plan.block(1usize, 2usize).unwrap().replace == 2u64);
+    assert(plan.block(0usize, 3usize) matches null);
+    assert(plan.edge(1usize, 0usize) matches null);
+    assert(Motion.solve(129usize, inputs.as_slice(), edges.as_slice()) matches error MotionErr.BadShape);
+}
+
+test graph_boundaries {
+    let empty = Facts { uses: 0, kills: 0 }
+    let facts: Array<Facts, 2> = [empty, empty];
+    let back: Array<Arc, 1> = [arc(1, 0)];
+    let bad: Array<Arc, 1> = [arc(0, 2)];
+    let loop_edges: Array<Arc, 2> = [arc(0, 1), arc(1, 1)];
+    assert(Motion.solve(1usize, facts.as_slice(), Slice<Arc>.empty()) matches error MotionErr.Disconnected);
+    assert(Motion.solve(1usize, facts.as_slice(), back.as_slice()) matches error MotionErr.BadEdge);
+    assert(Motion.solve(1usize, facts.as_slice(), bad.as_slice()) matches error MotionErr.BadEdge);
+    assert(Motion.solve(1usize, facts.as_slice(), loop_edges.as_slice()) matches error MotionErr.NoExit);
+    assert(Motion.solve(0usize, facts.as_slice(), Slice<Arc>.empty()) matches error MotionErr.BadShape);
+}
+
+test every_small_placement {
+    let optimized = Optimized.initial();
+    let enumerated = Enumerated.initial();
+    for shape in 0usize..3usize {
+        for uses in 0u64..16u64 {
+            for kills in 0u64..16u64 {
+                let graph = Case { uses: uses'bitvec, kills: kills'bitvec, shape: shape }
+                let observed = optimized.apply(graph.ref);
+                assert(optimized.verify_invariants());
+                assert(observed == enumerated.apply(graph.ref));
+            }
+        }
+    }
+}

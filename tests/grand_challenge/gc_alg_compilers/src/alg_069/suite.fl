@@ -1,0 +1,120 @@
+use alg_069.{AstId, ParseErr, Parser}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+pure comptime fn node_count(len: usize) -> u64 {
+    2u64 * len.as(u64) + 1u64
+}
+
+pub const EXPECTED: u64 = node_count(5usize);
+
+struct Fixture {}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        let words: Array<u8, 5> = [1, 1, 2, 1, 2];
+        let p = Parser<.A = A, .allocator = allocator>.new(5usize)!;
+        let tree = p.parse(words.as_slice()).unwrap();
+        let root = p.get(tree).unwrap();
+        assert(p.verify_invariants() and root.begin == 0usize and root.end == 5usize);
+        assert(p.get(root.lhs.unwrap()).unwrap().end == 3usize);
+        assert(p.get(root.rhs.unwrap()).unwrap().begin == 3usize);
+        tree.index().as(u64) + 1u64
+    }
+}
+
+struct Tokens {
+    data: Array<u8, 12>,
+    n: usize,
+}
+
+impl Draw for Tokens {
+    fn draw() -> #Random !TestErr Self {
+        let data = Array<u8, 12>.from_repeat(1u8);
+        for i in 0usize..12usize {
+            if Random()# % 4u64 == 0u64 {
+                data[i].* = 2u8;
+            }
+        }
+        Self { data: data, n: (Random()# % 13u64).as(usize) }
+    }
+}
+
+struct Staged {
+    p: Parser,
+}
+
+impl NaiveOracle<Tokens, usize> for Staged {
+    fn initial() -> Self = Self { p: Parser.new(12usize) }
+
+    fn apply(*self, t: *Tokens) -> usize {
+        let id = self.p.parse(t.data.as_slice().slice(0usize, t.n.*).unwrap())! {
+            ParseErr.Syntax => return 0usize,
+            ParseErr.Limit => unreachable(),
+        }
+        let root = self.p.get(id).unwrap();
+        assert(root.rule == 1u8 and root.end == t.n.*);
+        self.p.get(root.lhs.unwrap()).unwrap().end
+    }
+
+    fn verify_invariants(*self) -> bool = self.p.verify_invariants();
+}
+
+struct Pattern {
+    valid: bool,
+}
+
+impl NaiveOracle<Tokens, usize> for Pattern {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, t: *Tokens) -> usize {
+        var i = 0usize;
+        var split = 0usize;
+        for j in 0usize..2usize {
+            while i < t.n.* and t.data[i].* == 1u8 {
+                i += 1usize;
+            }
+            return 0usize while i == t.n.* or t.data[i].* != 2u8;
+            i += 1usize;
+            if j == 0usize {
+                split = i;
+            }
+        }
+        self.valid.* = i <= t.n.*;
+        if i == t.n.* { split } else { 0usize }
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+pub fn run() -> u64 {
+    assert(Type.size_of(?AstId) == Type.size_of(AstId));
+    let scratch = scratch_bytes(32768usize);
+    assert(check_allocators(Fixture, scratch.as_slice()).unwrap() > 0usize);
+    assert(check_oracle(Staged, Pattern, Tokens, usize, .seed = 69u64, .label = "ALG-069").unwrap() matches null);
+    let value = Fixture.run();
+    assert(value == EXPECTED);
+    value
+}
+
+test generated_inputs {
+    assert(run() == 11u64);
+}
+
+test error_reset {
+    let p = Parser.new(2usize);
+    let a: Array<u8, 3> = [2, 2, 1];
+    let b: Array<u8, 2> = [0, 1];
+    assert(p.parse(a.as_slice()) matches error ParseErr.Limit);
+    assert(p.parse(b.as_slice()) matches error ParseErr.Syntax);
+    assert(p.parse(Slice<u8>.empty()) matches error ParseErr.Syntax);
+    let root = p.parse(a.as_slice().slice(0usize, 2usize).unwrap()).unwrap();
+    assert(p.get(root).unwrap().end == 2usize);
+}

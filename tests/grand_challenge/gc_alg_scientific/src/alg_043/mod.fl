@@ -1,0 +1,342 @@
+pub use suite.{EXPECTED, run}
+use alg_041.{DenseView, finite, reflect}
+use builtin.math;
+use std.prelude.*;
+use std.simd.Simd;
+
+pub enum BlockErr {
+    Layout,
+    Singular,
+    NotPositive,
+    NonFinite,
+}
+
+derive Clone, Copy, Eq, Debug for BlockErr;
+
+const MC: usize = 32usize;
+const KC: usize = 32usize;
+const NC: usize = 64usize;
+const WIDTH: usize = 8usize;
+const PACK: usize = (MC + NC) * KC;
+
+typealias Lane = Simd<f64, 4>;
+
+fn store(out: DenseView, i: usize, j: usize, sum: Lane, scale: f64) {
+    return while i >= out.rows or j >= out.cols;
+    let a = sum.to_array();
+    for k in 0usize..4usize.min(out.cols - j) {
+        let offset = i * out.row_stride + (j + k) * out.col_stride;
+        out.data[offset].* += scale * a[k].*;
+    }
+}
+
+-- The packed right panel supplies eight consecutive columns. The
+-- corresponding four left entries are reused for both vectors.
+fn kernel(a: Slice<f64>, b: Slice<f64>, len: usize, out: DenseView, i: usize, j: usize, scale: f64) {
+    var p0 = Lane.zero();
+    var p1 = Lane.zero();
+    var p2 = Lane.zero();
+    var p3 = Lane.zero();
+    var q0 = Lane.zero();
+    var q1 = Lane.zero();
+    var q2 = Lane.zero();
+    var q3 = Lane.zero();
+    for k in 0usize..len {
+        let x = Lane.from_slice(b.subslice_from(k * 8usize).unwrap()).unwrap();
+        let y = Lane.from_slice(b.subslice_from(k * 8usize + 4usize).unwrap()).unwrap();
+        let r0 = Lane.splat(a[k * 4usize].*);
+        let r1 = Lane.splat(a[k * 4usize + 1usize].*);
+        let r2 = Lane.splat(a[k * 4usize + 2usize].*);
+        let r3 = Lane.splat(a[k * 4usize + 3usize].*);
+        p0 = p0.add(x.mul(r0));
+        p1 = p1.add(x.mul(r1));
+        p2 = p2.add(x.mul(r2));
+        p3 = p3.add(x.mul(r3));
+        q0 = q0.add(y.mul(r0));
+        q1 = q1.add(y.mul(r1));
+        q2 = q2.add(y.mul(r2));
+        q3 = q3.add(y.mul(r3));
+    }
+    store(out, i, j, p0, scale);
+    store(out, i + 1usize, j, p1, scale);
+    store(out, i + 2usize, j, p2, scale);
+    store(out, i + 3usize, j, p3, scale);
+    store(out, i, j + 4usize, q0, scale);
+    store(out, i + 1usize, j + 4usize, q1, scale);
+    store(out, i + 2usize, j + 4usize, q2, scale);
+    store(out, i + 3usize, j + 4usize, q3, scale);
+}
+
+fn transpose(a: DenseView) -> &a DenseView {
+    DenseView { data: a.data, rows: a.cols, cols: a.rows, row_stride: a.col_stride, col_stride: a.row_stride }
+}
+
+fn coefficient(a: DenseView, i: usize, j: usize) -> f64 = a.data[i * a.row_stride + j * a.col_stride].*;
+
+fn tile(pack: Slice<f64>, a: DenseView, b: DenseView, out: DenseView, scale: f64) {
+    let left = pack.slice(0usize, MC * KC).unwrap();
+    let right = pack.subslice_from(MC * KC).unwrap();
+    var j = 0usize;
+    while j < b.cols {
+        let nc = (b.cols - j).min(NC);
+        var p = 0usize;
+        while p < a.cols {
+            let kc = (a.cols - p).min(KC);
+            var jj = 0usize;
+            while jj < nc {
+                for k in 0usize..kc {
+                    for r in 0usize..8usize {
+                        right[jj * kc + 8usize * k + r].* = if jj + r < nc { coefficient(b, p + k, j + jj + r) } else { 0.0f64 }
+                    }
+                }
+                jj += 8usize;
+            }
+            var i = 0usize;
+            while i < a.rows {
+                let mc = (a.rows - i).min(MC);
+                var ii = 0usize;
+                while ii < mc {
+                    for k in 0usize..kc {
+                        for r in 0usize..4usize {
+                            left[ii * kc + 4usize * k + r].* = if ii + r < mc { coefficient(a, i + ii + r, p + k) } else { 0.0f64 }
+                        }
+                    }
+                    ii += 4usize;
+                }
+                ii = 0usize;
+                while ii < mc {
+                    jj = 0usize;
+                    while jj < nc {
+                        kernel(left.subslice_from(ii * kc).unwrap(), right.subslice_from(jj * kc).unwrap(), kc, out, i + ii, j + jj, scale);
+                        jj += 8usize;
+                    }
+                    ii += 4usize;
+                }
+                i += mc;
+            }
+            p += kc;
+        }
+        j += nc;
+    }
+}
+
+pub struct Blocked
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private work: Vec<f64, .A = A, .allocator = allocator>,
+    private limit: usize,
+}
+
+impl Blocked<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn new(limit: usize) -> !DecideAllocErr(alloc) Self {
+        deliver_alloc<alloc>(Self.try_new(limit))
+    }
+
+    pub fn try_new(limit: usize) -> !AllocErr Self {
+        return error AllocErr.InvalidLayout while limit == 0usize or limit > 0x0FFF_FFFFusize;
+        let size = PACK + 3usize * WIDTH * limit;
+        let w = Vec<f64, .A = A, .allocator = alloc>.try_with_capacity(size)!;
+        for i in 0usize..size {
+            w.try_push(0.0f64)!;
+        }
+        Self { work: w, limit: limit }
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        self.limit.* > 0usize and self.work.len() == PACK + 3usize * WIDTH * self.limit.*
+    }
+
+    pub spec fn panel_view(*self) -> MemoryView = self.work.sub_view(0usize, PACK);
+
+    pub fn panels(*self) -> &self.panel_view() Slice<f64>
+    where
+        outcomes read(self) and system(),
+    {
+        let w = self.work.as_slice();
+        w.slice(0usize, PACK).unwrap()
+    }
+
+    pub fn accumulate(*self, a: DenseView, b: DenseView, c: DenseView, scale: f64) -> !BlockErr void {
+        return error BlockErr.Layout while not a.verify_invariants() or not b.verify_invariants() or not c.verify_invariants();
+        return error BlockErr.Layout while a.cols != b.rows or c.rows != a.rows or c.cols != b.cols;
+        tile(self.panels(), a, b, c, scale);
+    }
+
+    fn check(*self, data: Slice<f64>, n: usize) -> !BlockErr void {
+        return error BlockErr.Layout while n == 0usize or n > self.limit.* or data.len() != n * n;
+        for i in 0usize..data.len() {
+            return error BlockErr.NonFinite while not finite(data[i].*);
+        }
+    }
+
+    pub fn cholesky(*self, a: Slice<f64>, n: usize) -> !BlockErr void {
+        self.check(a, n)!;
+        let full = DenseView.packed(a, n, n);
+        var start = 0usize;
+        while start < n {
+            let end = (start + WIDTH).min(n);
+            for j in start..end {
+                var d = a[j * n + j].*;
+                for k in start..j {
+                    let v = a[j * n + k].*;
+                    d -= v * v;
+                }
+                return error BlockErr.NotPositive while d <= 0.0f64;
+                return error BlockErr.NonFinite while not finite(d);
+                let root = math.sqrt(d);
+                a[j * n + j].* = root;
+                for i in (j + 1usize)..n {
+                    var v = a[i * n + j].*;
+                    for k in start..j {
+                        v -= a[i * n + k].* * a[j * n + k].*;
+                    }
+                    a[i * n + j].* = v / root;
+                    a[j * n + i].* = 0.0f64;
+                }
+            }
+            if end < n {
+                let below = full.submatrix(end, start, n - end, end - start).unwrap();
+                let rest = full.submatrix(end, end, n - end, n - end).unwrap();
+                tile(self.panels(), below, transpose(below), rest, -1.0f64);
+            }
+            start = end;
+        }
+    }
+
+    pub fn lu(*self, a: Slice<f64>, n: usize, perm: Slice<usize>) -> !BlockErr void {
+        self.check(a, n)!;
+        return error BlockErr.Layout while perm.len() != n;
+        let full = DenseView.packed(a, n, n);
+        for i in 0usize..n {
+            perm[i].* = i;
+        }
+        var start = 0usize;
+        while start < n {
+            let end = (start + WIDTH).min(n);
+            for j in start..end {
+                var p = j;
+                for i in (j + 1usize)..n {
+                    if math.abs(a[i * n + j].*) > math.abs(a[p * n + j].*) {
+                        p = i;
+                    }
+                }
+                return error BlockErr.Singular while a[p * n + j].* == 0.0f64;
+                return error BlockErr.NonFinite while not finite(a[p * n + j].*);
+                if p != j {
+                    let row = perm[j].*;
+                    perm[j].* = perm[p].*;
+                    perm[p].* = row;
+                    for k in 0usize..n {
+                        let old = a[p * n + k].*;
+                        a[p * n + k].* = a[j * n + k].*;
+                        a[j * n + k].* = old;
+                    }
+                }
+                for i in (j + 1usize)..n {
+                    let v = a[i * n + j].* / a[j * n + j].*;
+                    a[i * n + j].* = v;
+                    for k in (j + 1usize)..end {
+                        a[i * n + k].* -= v * a[j * n + k].*;
+                    }
+                }
+            }
+            if end < n {
+                for i in start..end {
+                    for j in end..n {
+                        for k in start..i {
+                            a[i * n + j].* -= a[i * n + k].* * a[k * n + j].*;
+                        }
+                    }
+                }
+                let left = full.submatrix(end, start, n - end, end - start).unwrap();
+                let right = full.submatrix(start, end, end - start, n - end).unwrap();
+                let rest = full.submatrix(end, end, n - end, n - end).unwrap();
+                tile(self.panels(), left, right, rest, -1.0f64);
+            }
+            start = end;
+        }
+    }
+
+    pub fn qr(*self, r: Slice<f64>, q: Slice<f64>, n: usize) -> !BlockErr void {
+        self.check(r, n)!;
+        return error BlockErr.Layout while q.len() != n * n;
+        for i in 0usize..n {
+            for j in 0usize..n {
+                q[i * n + j].* = if i == j { 1.0f64 } else { 0.0f64 }
+            }
+        }
+        let work = self.work.as_slice();
+        let pack = work.slice(0usize, PACK).unwrap();
+        let span = WIDTH * n;
+        let y = work.slice(PACK, PACK + span).unwrap();
+        let z = work.slice(PACK + span, PACK + 2usize * span).unwrap();
+        let tmp = work.subslice_from(PACK + 2usize * span).unwrap();
+        let full = DenseView.packed(r, n, n);
+        let left = DenseView.packed(q, n, n);
+        var start = 0usize;
+        while start < n {
+            let end = (start + WIDTH).min(n);
+            let b = end - start;
+            for i in 0usize..(n * b) {
+                y[i].* = 0.0f64;
+                z[i].* = 0.0f64;
+            }
+            for k in start..end {
+                for i in k..n {
+                    tmp[i - k].* = r[i * n + k].*;
+                }
+                continue while not reflect(tmp, n - k);
+                for j in k..end {
+                    var dot = 0.0f64;
+                    for i in k..n {
+                        dot += r[i * n + j].* * tmp[i - k].*;
+                    }
+                    for i in k..n {
+                        r[i * n + j].* -= 2.0f64 * dot * tmp[i - k].*;
+                    }
+                }
+                for i in (k + 1usize)..n {
+                    r[i * n + k].* = 0.0f64;
+                }
+
+                -- Accumulate H1 ... Hb as I - Z Y'. The next column of Z
+                -- is twice the preceding product applied to the reflector.
+                let slot = k - start;
+                for i in k..n {
+                    y[i * b + slot].* = tmp[i - k].*;
+                    z[i * b + slot].* = 2.0f64 * tmp[i - k].*;
+                }
+                for j in 0usize..slot {
+                    var dot = 0.0f64;
+                    for i in k..n {
+                        dot += y[i * b + j].* * tmp[i - k].*;
+                    }
+                    for i in start..n {
+                        z[i * b + slot].* -= 2.0f64 * z[i * b + j].* * dot;
+                    }
+                }
+            }
+            let reflectors = DenseView.packed(y, n, b);
+            let product = DenseView.packed(z, n, b);
+            for i in 0usize..(n * b) {
+                tmp[i].* = 0.0f64;
+            }
+            let qz = DenseView.packed(tmp, n, b);
+            tile(pack, left, product, qz, 1.0f64);
+            tile(pack, qz, transpose(reflectors), left, -1.0f64);
+            if end < n {
+                for i in 0usize..(n * b) {
+                    tmp[i].* = 0.0f64;
+                }
+                let tail = full.submatrix(0usize, end, n, n - end).unwrap();
+                let projected = DenseView.packed(tmp, b, n - end);
+                tile(pack, transpose(product), tail, projected, 1.0f64);
+                tile(pack, reflectors, projected, tail, -1.0f64);
+            }
+            start = end;
+        }
+    }
+}

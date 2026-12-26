@@ -1,0 +1,32 @@
+use std.prelude.*;
+
+struct Source {
+    value: usize,
+}
+
+struct Item where quote owner: *Source {
+    index: usize,
+}
+
+impl Item<owner> where quote owner: *Source {
+    fn load(*self) -> usize = owner.value.* + self.index.*;
+}
+
+inline effect emit(value: usize);
+
+impl Source {
+    inline fn visit(*self) -> #emit void {
+        let item = Item<self> { index: 2usize }
+        emit(item.load())#;
+    }
+}
+
+test owner_after_inlining {
+    let source = Source { value: 3usize }
+    var observed = 0usize;
+    let slot = observed.ref;
+    source.visit()# {
+        emit(x) => { slot.* = x; },
+    }
+    assert(observed == 5usize);
+}

@@ -1,0 +1,165 @@
+use alg_054.{BitSolver, BvErr, Compare, Op, Word}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+pure comptime fn find() -> u64 {
+    for x in 0u64..16u64 {
+        if (3u64 * x + 7u64) % 16u64 == 4u64 {
+            return x;
+        }
+    }
+    16u64
+}
+
+pub const EXPECTED: u64 = find();
+
+struct Fixture {}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        let p: Array<Word, 6> =
+            [
+                Word.input(),
+                Word.literal(3u32),
+                Word.binary(.times, 0u32, 1u32),
+                Word.literal(7u32),
+                Word.binary(.plus, 2u32, 3u32),
+                Word.literal(4u32),
+            ];
+        let cs: Array<Compare, 1> = [Compare { x: 4usize, y: 5usize, equal: true }];
+        let db =
+            BitSolver<.A = A, .allocator = allocator>.solve(4usize, p.as_slice(), cs.as_slice())! {
+                BvErr.Width or BvErr.Operand or BvErr.Capacity => unreachable(),
+            }!;
+        assert(db.sat() and db.verify_invariants());
+        let values = db.witness()!;
+        assert(values.len() == 6usize and values[4usize].* == 4u32);
+        values[0usize].*.as(u64)
+    }
+}
+
+struct Problem {
+    op: Op,
+    c: u32,
+    target: u32,
+    shift: u32,
+    right: bool,
+    equal: bool,
+}
+
+impl Problem {
+    fn ref_value(*self, x: u32) -> u32 {
+        let y = self.c.*;
+        let v = self.op.* match {
+            .times => x * y,
+            .plus => x + y,
+            .minus => x + 16u32 - y,
+            .exclusive => x'bitvec.xor(y'bitvec).as(u32),
+            .either => (x'bitvec or y'bitvec).as(u32),
+            .mask => (x'bitvec and y'bitvec).as(u32),
+            _ => unreachable(),
+        }
+        let s = 1u32.wrapping_shl(self.shift.*);
+        if self.right.* { v % 16u32 / s } else { v * s % 16u32 }
+    }
+}
+
+impl Draw for Problem {
+    fn draw() -> #Random !TestErr Self {
+        let ops: Array<Op, 6> = [.times, .plus, .minus, .exclusive, .either, .mask];
+        Self {
+            op: ops[(Random()# % 6u64).as(usize)].*,
+            c: (Random()# % 16u64).as(u32),
+            target: (Random()# % 16u64).as(u32),
+            shift: (Random()# % 6u64).as(u32),
+            right: Random()# % 2u64 == 1u64,
+            equal: Random()# % 2u64 == 1u64,
+        }
+    }
+}
+
+struct Blast {
+    valid: bool,
+}
+
+impl NaiveOracle<Problem, bool> for Blast {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, t: *Problem) -> bool {
+        let shift = if t.right.* { Op.shift_right } else { Op.shift_left }
+        let p: Array<Word, 5> =
+            [Word.input(), Word.literal(t.c.*), Word.binary(t.op.*, 0u32, 1u32), Word.binary(shift, 2u32, t.shift.*), Word.literal(t.target.*)];
+        let cs: Array<Compare, 1> = [Compare { x: 3usize, y: 4usize, equal: t.equal.* }];
+        let db = BitSolver.solve(4usize, p.as_slice(), cs.as_slice()).unwrap();
+        self.valid.* = db.verify_invariants();
+        if db.sat() {
+            let x = db.model(0usize).unwrap();
+            self.valid.* =
+                self.valid.*
+                    and db.model(1usize).unwrap() == t.c.*
+                    and db.model(2usize).unwrap() == p[2usize].*.eval(x, t.c.*, 15u32)
+                    and db.model(3usize).unwrap() == t.ref_value(x)
+                    and db.model(4usize).unwrap() == t.target.*
+                    and t.ref_value(x) == t.target.* == t.equal.*;
+        }
+        db.sat()
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct EnumAll {
+    count: usize,
+}
+
+impl NaiveOracle<Problem, bool> for EnumAll {
+    fn initial() -> Self = Self { count: 0usize }
+
+    fn apply(*self, t: *Problem) -> bool {
+        self.count.* = 0usize;
+        for x in 0u32..16u32 {
+            if t.ref_value(x) == t.target.* == t.equal.* {
+                self.count.* += 1usize;
+            }
+        }
+        self.count.* != 0usize
+    }
+
+    fn verify_invariants(*self) -> bool = self.count.* <= 16usize;
+}
+
+pub fn run() -> u64 {
+    let scratch = scratch_bytes(262144usize);
+    assert(check_allocators(Fixture, scratch.as_slice()).unwrap() > 0usize);
+    assert(check_oracle(Blast, EnumAll, Problem, bool, .seed = 54u64, .label = "ALG-054").unwrap() matches null);
+    let answer = Fixture.run();
+    assert(answer == EXPECTED);
+    answer
+}
+
+test arithmetic {
+    assert(run() == 15u64);
+}
+
+test contradiction {
+    let p: Array<Word, 4> = [Word.input(), Word.literal(3u32), Word.binary(.plus, 0u32, 1u32), Word.literal(4u32)];
+    let cs: Array<Compare, 2> = [Compare { x: 2usize, y: 3usize, equal: true }, Compare { x: 0usize, y: 1usize, equal: true }];
+    let db = BitSolver.solve(32usize, p.as_slice(), cs.as_slice()).unwrap();
+    assert(db.verify_invariants() and not db.sat() and db.gate_count() == 0usize);
+    assert(BitSolver.solve(33usize, p.as_slice(), cs.as_slice()) matches error BvErr.Width);
+    assert(BitSolver.solve(4usize, p.as_slice().slice(2usize, 4usize).unwrap(), cs.as_slice()) matches error BvErr.Operand);
+}
+
+test common {
+    let p: Array<Word, 4> = [Word.input(), Word.input(), Word.binary(.mask, 0u32, 1u32), Word.binary(.mask, 1u32, 0u32)];
+    let cs: Array<Compare, 1> = [Compare { x: 2usize, y: 3usize, equal: false }];
+    let db = BitSolver.solve(8usize, p.as_slice(), cs.as_slice()).unwrap();
+    assert(db.verify_invariants() and not db.sat() and db.gate_count() == 8usize);
+}

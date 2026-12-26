@@ -1,0 +1,315 @@
+use alg_023.{RationalPoint, Segment, SegmentHandle, Sweep, SweepErr, on_intersection}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+fn seg(x: i32, y: i32, u: i32, v: i32) -> Segment = Segment { x0: x, y0: y, x1: u, y1: v }
+
+pure comptime fn reference() -> u64 {
+    (((1u64 + 32u64) * 256u64 + 63u64) * 256u64 + 1u64 + 32u64 + 64u64) * 256u64 + 64u64 + 128u64
+}
+
+pub const EXPECTED: u64 = reference();
+
+fn mask(ids: Slice<u32>) -> u64 {
+    var bits: BitVec<64> = 0;
+    for j in 0usize..ids.len() {
+        let bit = BitVec<64>.from_bit(ids[j].*.as(usize));
+        assert((bits and bit).as(u64) == 0u64);
+        bits = bits or bit;
+    }
+    bits.as(u64)
+}
+
+fn exercise() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let lines: Array<Segment, 8> =
+        [
+            seg(-3, 0, 3, 0),
+            seg(0, -3, 0, 3),
+            seg(-2, -2, 2, 2),
+            seg(-2, 2, 2, -2),
+            seg(0, 0, 0, 0),
+            seg(3, 0, -1, 0),
+            seg(6, 0, 3, 0),
+            seg(4, 2, 5, -1),
+        ];
+    let sweep =
+        Sweep<.A = A, .allocator = alloc>.try_build(lines.as_slice())! {
+            SweepErr.IndexSpace => unreachable(),
+        }!;
+    assert(sweep.verify_invariants());
+    assert(Type.size_of(SegmentHandle<sweep.ref, .A = A, .allocator = alloc>) == 4usize);
+    for i in 0usize..8usize {
+        let h = sweep.handle<sweep.ref>(i).unwrap();
+        assert(sweep.segment<sweep.ref>(h) == lines[i].*.ordered());
+    }
+    assert(sweep.handle<sweep.ref>(8usize) matches null);
+    let numerators: Array<i128, 4> = [-1, 0, 3, 14];
+    var result = 0u64;
+    var count = 0usize;
+    let trace = result.ref;
+    let index = count.ref;
+    while true {
+        let event? = sweep.next() else { break; }
+        event.emit()# {
+            on_intersection(p, ids) => {
+                assert(index.* < 4usize and p.x == numerators[index.*].* and p.y == 0i128);
+                assert(p.den == if index.* == 3usize { 3i128 } else { 1i128 });
+                trace.* = trace.* * 256u64 + mask(ids);
+                index.* += 1usize;
+            },
+        }
+    }
+    assert(sweep.verify_invariants() and count == 4usize);
+    result
+}
+
+struct Fixture {}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(exercise<A, allocator>())
+    }
+}
+
+pub fn run() -> u64 {
+    let scratch = scratch_bytes(65536usize);
+    assert(check_allocators(Fixture, scratch.as_slice()).unwrap() == 5usize);
+    let failure = check_oracle(Computed, Pairs, Instance, Transcript, .label = "ALG-023", .seed = 23u64).unwrap();
+    assert(failure matches null);
+    let value: u64 = Fixture.run();
+    assert(value == EXPECTED);
+    value
+}
+
+test incidences {
+    assert(run() == EXPECTED);
+}
+
+struct Instance {
+    lines: Array<Segment, 6>,
+}
+
+fn coord() -> #Random i32 = (Random()# % 9u64).as(i32) - 4i32;
+
+impl Draw for Instance {
+    fn draw() -> #Random !TestErr Self {
+        let lines = Array<Segment, 6>.from_repeat(seg(0, 0, 0, 0));
+        for i in 0usize..6usize {
+            let x = coord()#;
+            let y = coord()#;
+            let u = coord()#;
+            let v = coord()#;
+            let kind = Random()# % 8u64;
+            lines[i].* = when {
+                kind == 0u64 => seg(x, y, x, v),
+                kind == 1u64 => seg(x, y, u, y),
+                kind == 2u64 => seg(x, y, x, y),
+                kind == 3u64 and i != 0usize => lines[i - 1usize].*,
+                else => seg(x, y, u, v),
+            }
+        }
+        Self { lines: lines }
+    }
+}
+
+struct Mark {
+    x: i32,
+    y: i32,
+    d: i32,
+    bits: u64,
+}
+
+derive Clone, Copy, Eq for Mark;
+
+impl Mark {
+    fn before(self, b: Self) -> bool {
+        let l = self.x * b.d;
+        let r = b.x * self.d;
+        l < r or (l == r and self.y * b.d < b.y * self.d)
+    }
+}
+
+struct Transcript {
+    items: Array<Mark, 27>,
+    count: usize,
+}
+
+derive Clone, Copy, Eq for Transcript;
+
+impl Transcript {
+    fn empty() -> Self = Self { items: Array<Mark, 27>.from_repeat(Mark { x: 0, y: 0, d: 0, bits: 0 }), count: 0 }
+
+    fn append(*self, p: RationalPoint, ids: Slice<u32>) {
+        self.items[self.count.*].* = Mark { x: p.x.as(i32), y: p.y.as(i32), d: p.den.as(i32), bits: mask(ids) }
+        self.count.* += 1usize;
+    }
+
+    fn valid(*self) -> bool {
+        for i in 0usize..self.count.* {
+            let m = self.items[i].*;
+            return false while m.d <= 0i32 or m.bits.count_ones() < 2u32;
+            return false while i != 0usize and not self.items[i - 1usize].*.before(m);
+        }
+        true
+    }
+}
+
+struct Computed {
+    valid: bool,
+}
+
+impl NaiveOracle<Instance, Transcript> for Computed {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, input: *Instance) -> Transcript {
+        let sweep = Sweep.build(input.lines.as_slice()).unwrap();
+        let answer = Transcript.empty();
+        while true {
+            let event? = sweep.next() else { break; }
+            event.emit()# {
+                on_intersection(p, ids) => answer.append(p, ids),
+            }
+            assert(sweep.verify_invariants());
+        }
+        self.valid.* = sweep.verify_invariants() and answer.valid();
+        answer
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+-- Independent small-coordinate reference: intersect implicit lines,
+-- check scaled bounding boxes, and recompute incidence from scratch.
+struct Equation {
+    a: i32,
+    b: i32,
+    c: i32,
+}
+
+derive Clone, Copy for Equation;
+
+impl Equation {
+    fn of(s: Segment) -> Self {
+        let a = s.y1 - s.y0;
+        let b = s.x0 - s.x1;
+        Self { a: a, b: b, c: a * s.x0 + b * s.y0 }
+    }
+
+    fn contains(s: Segment, x: i32, y: i32, d: i32) -> bool {
+        let e = Self.of(s);
+        e.a * x + e.b * y == e.c * d and s.x0.min(s.x1) * d <= x and x <= s.x0.max(s.x1) * d and s.y0.min(s.y1) * d <= y and y <= s.y0.max(s.y1) * d
+    }
+}
+
+struct Pairs {
+    output: Transcript,
+}
+
+impl Pairs {
+    fn record(*self, input: *Instance, x: i32, y: i32, d: i32) {
+        var flags: BitVec<64> = 0;
+        for i in 0usize..6usize {
+            if Equation.contains(input.lines[i].*, x, y, d) {
+                flags = flags or BitVec<64>.from_bit(i);
+            }
+        }
+        return while flags.as(u64).count_ones() < 2u32;
+        var g = d;
+        while x % g != 0i32 or y % g != 0i32 or d % g != 0i32 {
+            g -= 1i32;
+        }
+        let m = Mark { x: x / g, y: y / g, d: d / g, bits: flags.as(u64) }
+        var at = 0usize;
+        while at < self.output.count.* and self.output.items[at].*.before(m) {
+            at += 1usize;
+        }
+        return while at < self.output.count.* and self.output.items[at].* == m;
+        var j = self.output.count.*;
+        while j > at {
+            self.output.items[j].* = self.output.items[j - 1usize].*;
+            j -= 1usize;
+        }
+        self.output.items[at].* = m;
+        self.output.count.* += 1usize;
+    }
+}
+
+impl NaiveOracle<Instance, Transcript> for Pairs {
+    fn initial() -> Self = Self { output: Transcript.empty() }
+
+    fn apply(*self, input: *Instance) -> Transcript {
+        self.output.* = Transcript.empty();
+        for i in 0usize..6usize {
+            let s = input.lines[i].*;
+            self.record(input, s.x0, s.y0, 1i32);
+            self.record(input, s.x1, s.y1, 1i32);
+            let a = Equation.of(s);
+            for j in 0usize..i {
+                let t = input.lines[j].*;
+                let b = Equation.of(t);
+                let det = a.a * b.b - b.a * a.b;
+                continue while det == 0i32;
+                let sign = if det > 0i32 { 1i32 } else { -1i32 }
+                let x = sign * (a.c * b.b - b.c * a.b);
+                let y = sign * (a.a * b.c - b.a * a.c);
+                let d = sign * det;
+                if Equation.contains(s, x, y, d) and Equation.contains(t, x, y, d) {
+                    self.record(input, x, y, d);
+                }
+            }
+        }
+        self.output.*
+    }
+
+    fn verify_invariants(*self) -> bool = self.output.valid();
+}
+
+test vertical_grid {
+    let lines =
+        Array<Segment, 32>
+            .from_fn(|i| if i < 16usize { seg(i.as(i32), 17, i.as(i32), -1) } else { seg(17, i.as(i32) - 16i32, -1, i.as(i32) - 16i32) });
+    let sweep = Sweep.build(lines.as_slice()).unwrap();
+    for i in 0usize..256usize {
+        let e = sweep.next().unwrap();
+        assert(e.point.x == (i / 16usize).as(i128) and e.point.y == (i % 16usize).as(i128) and e.point.den == 1i128);
+        assert(e.segments.len() == 2usize);
+        assert(sweep.verify_invariants());
+    }
+    assert(sweep.next() matches null);
+    assert(sweep.verify_invariants());
+}
+
+test high_precision_order {
+    let l = i32.MIN;
+    let h = i32.MAX;
+    let lines: Array<Segment, 3> = [seg(l, l, h, h - 1i32), seg(l + 1200000002i32, h - 3i32, h, l), seg(l + 1200000003i32, h - 4i32, h, l)];
+    let sweep = Sweep.build(lines.as_slice()).unwrap();
+    let a = sweep.next().unwrap();
+    assert(a.point.x == 503093019119319370812287162i128 and a.point.y == 503093018280831004801618292i128 and a.point.den == 1442705788712246831i128);
+    assert(mask(a.segments) == 3u64);
+    let b = sweep.next().unwrap();
+    assert(
+        b.point.x == 3689348806875008720005933737i128 and b.point.y == 3689348800726094037359351122i128 and b.point.den == 10579842447693165231i128,
+    );
+    assert(mask(b.segments) == 5u64);
+    let c = sweep.next().unwrap();
+    assert(c.point.x == h.as(i128) and c.point.y == l.as(i128) and c.point.den == 1i128 and mask(c.segments) == 6u64);
+    assert(sweep.next() matches null);
+}
+
+test empty_and_identical {
+    let empty = Sweep.build(Slice<Segment>.empty()).unwrap();
+    assert(empty.next() matches null);
+    let points = Array<Segment, 5>.from_repeat(seg(3, 2, 3, 2));
+    let sweep = Sweep.build(points.as_slice()).unwrap();
+    let p = sweep.next().unwrap();
+    assert(mask(p.segments) == 31u64 and p.point.x == 3i128 and p.point.y == 2i128);
+    assert(sweep.next() matches null);
+}

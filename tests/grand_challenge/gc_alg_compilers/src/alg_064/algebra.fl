@@ -1,0 +1,66 @@
+use std.prelude.*;
+
+-- Finite-height, distributive edge functions. Missing paths are stored
+-- separately, since even the constant-false function is a real path.
+pub trait Micro {
+    pure fn identity() -> Self;
+    pure fn then(self, b: Self) -> Self;
+    pure fn join(self, b: Self) -> Self;
+
+    ^attrs.comptime_phase
+    pure comptime fn evaluate(f: Self, x: bool) -> bool;
+}
+
+pub struct Reach {}
+
+derive Clone, Copy, Eq for Reach;
+
+impl Micro for Reach {
+    pure fn identity() -> Self = Self {}
+    pure fn then(self, b: Self) -> Self = Self {}
+    pure fn join(self, b: Self) -> Self = Self {}
+}
+
+comptime impl Micro for Reach {
+    pure comptime fn evaluate(f: Self, x: bool) -> bool = x;
+}
+
+-- The three monotone Boolean micro-functions for may-be-uninitialized.
+pub enum Transfer {
+    keep,
+    initialize,
+    forget,
+}
+
+derive Clone, Copy, Eq for Transfer;
+
+impl Transfer {
+    pub pure fn apply(self, x: bool) -> bool {
+        self match {
+            .keep => x,
+            .initialize => false,
+            .forget => true,
+        }
+    }
+}
+
+impl Micro for Transfer {
+    pure fn identity() -> Self = .keep;
+    pure fn then(self, b: Self) -> Self = if b == .keep { self } else { b }
+
+    pure fn join(self, b: Self) -> Self {
+        return .forget while self == .forget or b == .forget;
+        return .keep while self == .keep or b == .keep;
+        .initialize
+    }
+}
+
+comptime impl Micro for Transfer {
+    pure comptime fn evaluate(f: Self, x: bool) -> bool {
+        f match {
+            .keep => x,
+            .initialize => false,
+            .forget => true,
+        }
+    }
+}

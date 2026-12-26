@@ -1,0 +1,22 @@
+use std.prelude.*;
+
+struct Matrix
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{}
+
+impl Matrix<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn width() -> usize where W: usize = W;
+}
+
+fn measure() -> usize where A :- Allocator, quote alloc: lift *A {
+    Matrix<.A = A, .allocator = alloc>.width<31usize>()
+}
+
+test preserve_width {
+    let width = measure<DefaultAllocator, DefaultAllocator.default>();
+    eprintln("observed {}", width);
+    assert(width == 31usize);
+}

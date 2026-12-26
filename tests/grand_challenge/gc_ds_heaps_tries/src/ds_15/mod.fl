@@ -1,0 +1,313 @@
+use std.mem.deliver_domain_alloc;
+use std.prelude.*;
+use std.simd.Simd;
+pub use frozen.{FrozenPgm, baked_size}
+pub use suite.{EXPECTED, run}
+
+pub enum PgmErr {
+    Order,
+    Range,
+}
+
+derive Clone, Copy, Eq, Debug for PgmErr;
+
+struct Point {
+    x: u64,
+    y: i128,
+}
+
+struct Line {
+    origin: Point,
+    dy: i128,
+    dx: i128,
+}
+
+derive Clone, Copy for Point;
+derive Clone, Copy for Line;
+
+impl Point {
+    fn to(self, b: Self) -> Line = Line { origin: self, dy: b.y - self.y, dx: b.x.as(i128) - self.x.as(i128) }
+}
+
+impl Line {
+    fn above(self, b: Self) -> bool = self.dy * b.dx > b.dy * self.dx;
+
+    fn project(self, x: u64) -> i128 {
+        let a = (x.as(i128) - self.origin.x.as(i128)) * self.dy;
+        let q = a / self.dx;
+        self.origin.y + q - (a < 0i128 and a % self.dx != 0i128).select(1i128, 0i128)
+    }
+}
+
+struct Corridor
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    upper: Vec<Point, .A = A, .allocator = allocator>,
+    lower: Vec<Point, .A = A, .allocator = allocator>,
+    lo: ?Line,
+    hi: ?Line,
+    up: usize,
+    down: usize,
+}
+
+-- The active tangent can only move right as its bound tightens.
+fn tangent(hull: Slice<Point>, start: usize, next: Point, maximize: bool) -> usize {
+    var k = start;
+    while k + 1usize < hull.len() {
+        let old = hull[k].*.to(next);
+        let new = hull[k + 1usize].*.to(next);
+        break while if maximize { old.above(new) } else { new.above(old) }
+        k += 1usize;
+    }
+    k
+}
+
+fn append(
+    hull: *Vec<Point, .A = A, .allocator = alloc>,
+    start: usize,
+    next: Point,
+    rising: bool,
+) -> !AllocErr void where A :- Allocator, quote alloc: lift *A {
+    while hull.len() >= start + 2usize {
+        let i = hull.len() - 1usize;
+        let first = hull[i - 1usize].*.to(hull[i].*);
+        let second = hull[i].*.to(next);
+        if rising {
+            break while second.above(first);
+        } else {
+            break while first.above(second);
+        }
+        let _ = hull.pop();
+    }
+    hull.try_push(next)!
+}
+
+impl Corridor<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn reset(*self) {
+        self.upper.clear();
+        self.lower.clear();
+        self.up.* = 0usize;
+        self.down.* = 0usize;
+        self.lo.* = null;
+        self.hi.* = null;
+    }
+
+    fn offer(*self, x: u64, index: usize, eps: usize) -> !AllocErr bool {
+        let u = Point { x: x, y: index.as(i128) + eps.as(i128) }
+        let l = Point { x: x, y: index.as(i128) - eps.as(i128) }
+        if self.upper.len() > 0usize {
+            let a = self.upper[self.up.*].*;
+            let b = self.lower[self.down.*].*;
+            if self.lo.* != null {
+                let low = self.lo.*.unwrap();
+                let high = self.hi.*.unwrap();
+                return false while low.above(a.to(u)) or b.to(l).above(high);
+            }
+            if self.lo.* == null or a.to(l).above(self.lo.*.unwrap()) {
+                let k = tangent(self.upper.as_slice(), self.up.*, l, true);
+                self.up.* = k;
+                self.lo.* = self.upper[k].*.to(l);
+            }
+            if self.hi.* == null or self.hi.*.unwrap().above(b.to(u)) {
+                let k = tangent(self.lower.as_slice(), self.down.*, u, false);
+                self.down.* = k;
+                self.hi.* = self.lower[k].*.to(u);
+            }
+        }
+        append(self.upper, self.up.*, u, true)!;
+        append(self.lower, self.down.*, l, false)!;
+        true
+    }
+
+    fn finish(*self, index: usize, eps: usize) -> Line {
+        let origin = self.upper[0usize].*;
+        let flat = Line { origin: Point { x: origin.x, y: origin.y.min(index.as(i128)) }, dy: 0i128, dx: 1i128 }
+        let low? = self.lo.* else { return flat; }
+        if low.dy <= 0i128 { flat } else { low }
+    }
+}
+
+struct Piece {
+    model: Line,
+    begin: usize,
+    end: usize,
+}
+
+struct Layer {
+    keys: usize,
+    length: usize,
+    first: usize,
+    count: usize,
+}
+
+derive Clone, Copy for Piece;
+derive Clone, Copy for Layer;
+
+pub struct Pgm
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private epsilon: usize,
+    private keys: Vec<u64, .A = A, .allocator = allocator>,
+    private pieces: Vec<Piece, .A = A, .allocator = allocator>,
+    private levels: Vec<Layer, .A = A, .allocator = allocator>,
+}
+
+fn refine(keys: Slice<u64>, lo: usize, hi: usize, key: u64, inclusive: bool) -> usize {
+    let v = Simd<u64, 4>.splat(key);
+    var j = lo;
+    while j + 4usize <= hi {
+        let block = Simd<u64, 4>.from_slice(keys.slice(j, j + 4usize).unwrap()).unwrap();
+        let mask = if inclusive { block.le(v) } else { block.lt(v) }
+        let n = mask.to_bitmask()'bitvec[0..4].as(u8).count_ones().as(usize);
+        j += n;
+        return j while n < 4usize;
+    }
+    while j < hi and (keys[j].* < key or (inclusive and keys[j].* == key)) {
+        j += 1usize;
+    }
+    j
+}
+
+impl Pgm<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn build(data: Slice<u64>, eps: usize) -> !DecideAllocErr(alloc) !PgmErr Self {
+        deliver_domain_alloc<alloc>(PgmErr, Self.try_build(data, eps))
+    }
+
+    pub fn try_build(data: Slice<u64>, eps: usize) -> ![AllocErr, PgmErr] Self {
+        return error PgmErr.Range while data.len() > 2147483647usize or eps == 0usize or eps > 65535usize;
+        let t = Self {
+            keys: Vec<u64, .A = A, .allocator = alloc>.try_with_capacity(data.len())!,
+            pieces: Vec<Piece, .A = A, .allocator = alloc>.new(),
+            levels: Vec<Layer, .A = A, .allocator = alloc>.new(),
+            epsilon: eps,
+        }
+        for i in 0usize..data.len() {
+            return error PgmErr.Order while i > 0usize and data[i - 1usize].* >= data[i].*;
+            t.keys.try_push(data[i].*)!;
+        }
+        let c = Corridor<.A = A, .allocator = alloc> {
+            upper: Vec<Point, .A = A, .allocator = alloc>.new(),
+            lower: Vec<Point, .A = A, .allocator = alloc>.new(),
+            lo: null,
+            hi: null,
+            up: 0usize,
+            down: 0usize,
+        }
+        var base = 0usize;
+        var length = data.len();
+        while length > 0usize {
+            let first = t.pieces.len();
+            var start = 0usize;
+            while start < length {
+                c.reset();
+                var end = start;
+                while end < length {
+                    let ok = c.offer(t.keys[base + end].*, end, eps)!;
+                    break while not ok;
+                    end += 1usize;
+                }
+                let line = c.finish(end - 1usize, eps);
+                t.pieces.try_push(Piece { model: line, begin: start, end: end })!;
+                let key = t.keys[base + start].*;
+                t.keys.try_push(key)!;
+                start = end;
+            }
+            let count = t.pieces.len() - first;
+            t.levels.try_push(Layer { keys: base, length: length, first: first, count: count })!;
+            break while count == 1usize;
+            base += length;
+            length = count;
+        }
+        t
+    }
+
+    pub fn levels(*self) -> usize = self.levels.len();
+
+    pub fn rank(*self, key: u64) -> usize {
+        return 0usize while self.levels.len() == 0usize or key <= self.keys[0usize].*;
+        var level = self.levels.len();
+        var slot = 0usize;
+        while level > 0usize {
+            level -= 1usize;
+            let layer = self.levels[level].*;
+            let piece = self.pieces[layer.first + slot].*;
+            let stop = self.keys[layer.keys + piece.end - 1usize].*;
+            let estimate = piece.model.project(key.min(stop)).max(0i128).as(usize);
+            let lo = estimate.max(self.epsilon.*) - self.epsilon.*;
+            let hi = (estimate + self.epsilon.* + 1usize).min(piece.end);
+            let next = refine(self.keys.as_slice(), layer.keys + lo.max(piece.begin), layer.keys + hi, key, level != 0usize) - layer.keys;
+            return next while level == 0usize;
+            slot = next - 1usize;
+        }
+        0usize
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        for j in 0usize..self.levels.len() {
+            let layer = self.levels[j].*;
+            var start = 0usize;
+            for t in 0usize..layer.count {
+                let p = self.pieces[layer.first + t].*;
+                return false while p.begin != start or p.end <= start or p.end > layer.length;
+                return false while self.keys[layer.keys + p.begin].* != self.keys[layer.keys + layer.length + t].*;
+                for i in p.begin..p.end {
+                    let y = p.model.project(self.keys[layer.keys + i].*);
+                    return false while (i.as(i128) - y).abs() > self.epsilon.*.as(i128);
+                }
+                start = p.end;
+            }
+            return false while start != layer.length;
+        }
+        self.levels.len() == 0usize or self.levels[self.levels.len() - 1usize].count.* == 1usize
+    }
+}
+
+-- Independent all-pairs slope bounds for short windows.
+fn feasible(keys: Slice<u64>, start: usize, end: usize, e: usize) -> bool {
+    var low_n = 0i128;
+    var low_d = 1i128;
+    var high_n = 1i128;
+    var high_d = 0i128;
+    for b in start..end {
+        for a in start..b {
+            let dx = (keys[b].* - keys[a].*).as(i128);
+            let gap = (b - a).as(i128);
+            let lo = gap - 2i128 * e.as(i128);
+            let hi = gap + 2i128 * e.as(i128);
+            if lo * low_d > low_n * dx {
+                low_n = lo;
+                low_d = dx;
+            }
+            if hi * high_d < high_n * dx {
+                high_n = hi;
+                high_d = dx;
+            }
+        }
+    }
+    low_n * high_d <= high_n * low_d
+}
+
+test maximal_segments_against_all_pair_constraints {
+    for bits in 0u32..1024u32 {
+        let keys = Array<u64, 11>.from_repeat(0u64);
+        for i in 0usize..10usize {
+            let stride = if bits'bitvec[i] == 1 { 20u64 } else { 1u64 }
+            keys[i + 1usize].* = keys[i].* + stride;
+        }
+        let t = Pgm.build(keys.as_slice(), 1usize).unwrap();
+        assert(t.verify_invariants());
+        for i in 0usize..t.levels[0usize].count.* {
+            let p = t.pieces[i].*;
+            assert(feasible(keys.as_slice(), p.begin, p.end, 1usize));
+            if p.end < 11usize {
+                assert(not feasible(keys.as_slice(), p.begin, p.end + 1usize, 1usize));
+            }
+        }
+    }
+}

@@ -1,0 +1,342 @@
+use std.mem.deliver_domain_alloc;
+use std.prelude.*;
+use std.simd.Simd;
+pub use suite.{EXPECTED, run}
+
+pub struct Direction {
+    pub x: f32,
+    pub y: f32,
+    pub z: f32,
+}
+
+derive Clone, Copy for Direction;
+
+impl Direction {
+    pub fn new(x: f32, y: f32, z: f32) -> Self = Self { x: x, y: y, z: z }
+    fn pack(self) -> Simd<f32, 4> = Simd<f32, 4>.from_array([self.x, self.y, self.z, 0.0f32]);
+    pub fn dot(self, v: Self) -> f32 = self.pack().dot(v.pack());
+
+    pub fn cross(self, v: Self) -> Self {
+        let i = Simd<u8, 4>.from_array([1, 2, 0, 3]);
+        let j = Simd<u8, 4>.from_array([2, 0, 1, 3]);
+        let a = self.pack();
+        let b = v.pack();
+        let c = a.swizzle_dyn(i).mul(b.swizzle_dyn(j)).sub(a.swizzle_dyn(j).mul(b.swizzle_dyn(i))).to_array();
+        Self.new(c[0usize].*, c[1usize].*, c[2usize].*)
+    }
+
+    pub fn add(self, v: Self) -> Self = Self.new(self.x + v.x, self.y + v.y, self.z + v.z);
+    pub fn scale(self, k: f32) -> Self = Self.new(self.x * k, self.y * k, self.z * k);
+    fn sub(self, v: Self) -> Self = self.add(v.scale(-1.0f32));
+    fn norm(self) -> f32 = self.dot(self).sqrt();
+    fn unit(self) -> Self = self.scale(1.0f32 / self.norm());
+    fn axis() -> Self = Self.new(1.0f32, 0.0f32, 0.0f32);
+
+    fn perpendicular(self) -> Self {
+        let a = self.cross(Self.axis());
+        let b = self.cross(Self.new(0.0f32, 1.0f32, 0.0f32));
+        if a.dot(a) > b.dot(b) { a.unit() } else { b.unit() }
+    }
+}
+
+pub trait ConvexSupport {
+    fn support(*self, direction: Direction) -> Direction;
+}
+
+pub enum CollisionErr {
+    InvalidSupport,
+    Degenerate,
+    IterationLimit,
+}
+
+derive Clone, Copy, Eq, Debug for CollisionErr;
+
+pub struct Contact {
+    pub normal: Direction,
+    pub depth: f32,
+}
+
+derive Clone, Copy for Contact;
+
+const EPS: f32 = 0.00001f32;
+
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+enum Rank {
+    point = 1,
+    segment = 2,
+    triangle = 3,
+    tetrahedron = 4,
+}
+
+derive Clone, Copy for Rank;
+
+struct Simplex {
+    v: Array<Direction, 4>,
+    rank: Rank,
+}
+
+derive Clone, Copy for Simplex;
+
+struct Nearest {
+    distance: f32,
+    normal: Direction,
+    simplex: Simplex,
+}
+
+impl Nearest {
+    fn consider(*self, p: Direction, feature: Simplex) {
+        let d = p.norm();
+        let r = feature.rank;
+        if d + EPS < self.distance.* or (d <= EPS and r'bitvec.as(u8) > self.simplex.rank.*'bitvec.as(u8)) {
+            self.distance.* = d;
+            self.simplex.* = feature;
+            if d > EPS {
+                self.normal.* = p.scale(-1.0f32 / d);
+            } else if r matches .segment {
+                self.normal.* = feature.v[1usize].*.sub(feature.v[0usize].*).perpendicular();
+            } else if r matches .triangle {
+                self.normal.* = feature.face_normal(0usize, 1usize, 2usize).unit();
+            }
+        }
+    }
+}
+
+impl Simplex {
+    fn one(p: Direction) -> Self = Self { v: [p, p, p, p], rank: .point }
+
+    fn append(*self, p: Direction) {
+        let r = self.rank.*;
+        self.v[r'bitvec.as(usize)].* = p;
+        self.rank.* = r match {
+            .point => .segment,
+            .segment => .triangle,
+            .triangle => .tetrahedron,
+            .tetrahedron => unreachable(),
+        }
+    }
+
+    fn face_normal(*self, a: usize, b: usize, c: usize) -> Direction {
+        let o = self.v[a].*;
+        self.v[b].*.sub(o).cross(self.v[c].*.sub(o))
+    }
+
+    fn encloses(*self) -> bool {
+        return false while not (self.rank.* matches .tetrahedron);
+        for i in 0usize..4usize {
+            let o = self.v[i].*;
+            let n = self.face_normal(i, (i + 1usize) % 4usize, (i + 2usize) % 4usize);
+            let rim = n.dot(self.v[(i + 3usize) % 4usize].*.sub(o));
+            return false while rim.abs() <= EPS * n.norm() or rim * n.dot(o) > 0.0f32;
+        }
+        true
+    }
+
+    -- Project the origin onto all features of the simplex. An interior
+    -- triangle projection uses the signs of three oriented edge areas.
+    fn closest(*self) -> Nearest {
+        let first = self.v[0usize].*;
+        let best = Nearest { distance: f32.MAX, normal: Direction.axis(), simplex: Self.one(first) }
+        let count = self.rank.*'bitvec.as(usize);
+        for i in 0usize..count {
+            let a = self.v[i].*;
+            best.consider(a, Self.one(a));
+            for j in 0usize..i {
+                let b = self.v[j].*;
+                let ab = b.sub(a);
+                let len = ab.dot(ab);
+                continue while len <= EPS * EPS;
+                let t = -a.dot(ab) / len;
+                if t >= 0.0f32 and t <= 1.0f32 {
+                    best.consider(a.add(ab.scale(t)), Self { v: [a, b, a, b], rank: .segment });
+                }
+                for k in 0usize..j {
+                    let c = self.v[k].*;
+                    let n = ab.cross(c.sub(a));
+                    let d = n.dot(n);
+                    continue while d <= EPS * EPS;
+                    if n.dot(a.cross(b)) >= 0.0f32 and n.dot(b.cross(c)) >= 0.0f32 and n.dot(c.cross(a)) >= 0.0f32 {
+                        best.consider(n.scale(n.dot(a) / d), Self { v: [a, b, c, a], rank: .triangle });
+                    }
+                }
+            }
+        }
+        best
+    }
+}
+
+fn support(a: *L, b: *R, n: Direction) -> !CollisionErr Direction
+where
+    L :- ConvexSupport,
+    R :- ConvexSupport,
+{
+    let p = a.support(n).sub(b.support(n.scale(-1.0f32)));
+    return error CollisionErr.InvalidSupport while not p.dot(p).is_finite();
+    p
+}
+
+struct Face {
+    a: usize,
+    b: usize,
+    c: usize,
+    n: Direction,
+    d: f32,
+}
+
+derive Clone, Copy for Face;
+
+struct Ridge {
+    a: usize,
+    b: usize,
+}
+
+derive Clone, Copy for Ridge;
+
+struct Polytope where A :- Allocator, quote alloc: lift *A {
+    vertices: Vec<Direction, .A = A, .allocator = alloc>,
+    faces: Vec<Face, .A = A, .allocator = alloc>,
+    rim: Vec<Ridge, .A = A, .allocator = alloc>,
+}
+
+impl Polytope<A, alloc> where A :- Allocator, quote alloc: lift *A {
+    fn add(*self, a: usize, b: usize, c: usize, opposite: ?usize) -> ![AllocErr, CollisionErr] void {
+        let p = self.vertices[a].*;
+        let n = self.vertices[b].*.sub(p).cross(self.vertices[c].*.sub(p));
+        return error CollisionErr.Degenerate while n.norm() <= EPS;
+        let reverse = if opposite != null { n.dot(self.vertices[opposite].*.sub(p)) > 0.0f32 } else { n.dot(p) < 0.0f32 }
+        let normal = if reverse { n.unit().scale(-1.0f32) } else { n.unit() }
+        let d = normal.dot(p);
+        let f = if reverse { Face { a: a, b: c, c: b, n: normal, d: d } } else { Face { a: a, b: b, c: c, n: normal, d: d } }
+        self.faces.try_push(f)!;
+    }
+
+    fn edge(*self, a: usize, b: usize) -> !AllocErr void {
+        for i in 0usize..self.rim.len() {
+            if self.rim[i].a.* == b and self.rim[i].b.* == a {
+                let _ = self.rim.swap_remove(i);
+                return;
+            }
+        }
+        self.rim.try_push(Ridge { a: a, b: b })!;
+    }
+
+    fn expand(*self, p: Direction) -> ![AllocErr, CollisionErr] void {
+        let last = self.vertices.len();
+        self.vertices.try_push(p)!;
+        self.rim.truncate(0usize);
+        var i = 0usize;
+        while i < self.faces.len() {
+            let face = self.faces[i].*;
+            if face.n.dot(p) > face.d + EPS * 0.1f32 {
+                self.edge(face.a, face.b)!;
+                self.edge(face.b, face.c)!;
+                self.edge(face.c, face.a)!;
+                let _ = self.faces.swap_remove(i);
+            } else {
+                i += 1usize;
+            }
+        }
+        return error CollisionErr.Degenerate while self.rim.len() < 3usize;
+        for j in 0usize..self.rim.len() {
+            let e = self.rim[j].*;
+            self.add(e.a, e.b, last, null)!;
+        }
+    }
+
+    fn verify_invariants(*self) -> bool {
+        return false while self.faces.len() < 4usize;
+        for j in 0usize..self.faces.len() {
+            let f = self.faces[j].*;
+            let epsilon = EPS * (1.0f32 + f.d.abs());
+            return false while not f.d.is_finite() or f.d < -epsilon or (f.n.norm() - 1.0f32).abs() > EPS;
+            for k in 0usize..self.vertices.len() {
+                let side = f.n.dot(self.vertices[k].*) - f.d;
+                return false while side > epsilon;
+                if k == f.a or k == f.b or k == f.c {
+                    return false while side.abs() > epsilon;
+                }
+            }
+        }
+        true
+    }
+
+    fn penetration(a: *L, b: *R, s: Simplex, limit: usize) -> ![AllocErr, CollisionErr] Contact
+    where
+        L :- ConvexSupport,
+        R :- ConvexSupport,
+    {
+        let poly = Self {
+            vertices: Vec<Direction, .A = A, .allocator = alloc>.try_with_capacity(8usize)!,
+            faces: Vec<Face, .A = A, .allocator = alloc>.try_with_capacity(12usize)!,
+            rim: Vec<Ridge, .A = A, .allocator = alloc>.try_with_capacity(8usize)!,
+        }
+        for i in 0usize..4usize {
+            poly.vertices.try_push(s.v[i].*)!;
+        }
+        for i in 0usize..4usize {
+            poly.add(i, (i + 1usize) % 4usize, (i + 2usize) % 4usize, (i + 3usize) % 4usize)!;
+        }
+        for step in 0usize..limit {
+            return error CollisionErr.Degenerate while not poly.verify_invariants();
+            let nearest = poly.faces[0usize];
+            var face = nearest.*;
+            for i in 1usize..poly.faces.len() {
+                if poly.faces[i].d.* < face.d {
+                    face = poly.faces[i].*;
+                }
+            }
+            let p = support(a, b, face.n)!;
+            if face.n.dot(p) - face.d <= EPS * (1.0f32 + face.d.abs()) {
+                return Contact { normal: face.n, depth: face.d.max(0.0f32) }
+            }
+            poly.expand(p)!;
+        }
+        error CollisionErr.IterationLimit
+    }
+}
+
+impl Contact {
+    pub fn query(a: *L, b: *R, .limit: usize = 128usize) -> !DecideAllocErr(allocator) !CollisionErr ?Self
+    where
+        L :- ConvexSupport,
+        R :- ConvexSupport,
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_domain_alloc<allocator>(CollisionErr, Self.try_query<L, R, .A = A, .allocator = allocator>(a, b, .limit = limit))
+    }
+
+    pub fn try_query(a: *L, b: *R, .limit: usize = 128usize) -> ![AllocErr, CollisionErr] ?Self
+    where
+        L :- ConvexSupport,
+        R :- ConvexSupport,
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        let axis = Direction.axis();
+        let first = support(a, b, axis)!;
+        return null while first.dot(axis) < -EPS;
+        return Contact { normal: axis, depth: 0.0f32 } while first.norm() <= EPS;
+        var s = Simplex.one(first);
+        for i in 0usize..limit {
+            if s.encloses() {
+                let result = Polytope<A, allocator>.penetration(a, b, s, limit)!;
+                return result;
+            }
+            let best = s.closest();
+            let n = best.normal;
+            let p = support(a, b, n)!;
+            let projection = p.dot(n);
+            return null while projection < -EPS;
+            if best.distance <= EPS and projection <= EPS {
+                return Contact { normal: n, depth: 0.0f32 }
+            }
+            s = best.simplex;
+            s.append(p);
+        }
+        error CollisionErr.IterationLimit
+    }
+}

@@ -1,0 +1,229 @@
+use alg_072.{AgreementErr, Ephemeral, Field}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use meta;
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+pure comptime fn digit(x: u8) -> u8 {
+    if x >= 97u8 { x - 87u8 } else { x - 48u8 }
+}
+
+pub pure comptime fn bytes(s: str) -> meta.List<u8> {
+    var out: meta.List<u8> = [];
+    var i = 0u64;
+    while i < s.byte_length() {
+        out.push(digit(s.byte(i).unwrap()) * 16u8 + digit(s.byte(i + 1u64).unwrap()));
+        i += 2u64;
+    }
+    out
+}
+
+pub pure comptime fn block(s: str) -> Array<u8, 32> = Array<u8, 32>.from_comptime_list(bytes(s));
+
+-- Public interoperability vectors, RFC 7748 sections 5.2 and 6.1.
+const FIRST: str = "a546e36bf0527c9d3b16154b82465edd62144c0ac1fc5a18506a2244ba449ac4";
+const X: str = "e6db6867583030db3594c1a424b15f7c726624ec26b3353b10a903a6d0ab1c4c";
+const U: str = "c3da55379de9c6908e94ea4df28d084f32eccf03491c71f754b4075577a28552";
+const SECOND: str = "4b66e9d4d1b4673c5ad22691957d6af5c11b6421e0ea01d42ca4169e7918ba0d";
+const Y: str = "e5210f12786811d3f4b7959d0538ae2c31dbe7106fc03c3efc4cd549c715a493";
+const V: str = "95cbde9476e8907d7aade45cb4b873f88b595a68799fa152e6f8f7647aac7957";
+const ONCE: str = "422c8e7a6227d7bca1350b3e2bb7279f7897b87bb6854b783c60e80311ae3079";
+const THOUSAND: str = "684cf59ba83309552800ef566f2f4d3c1c3887c49360e3875f2eb94d99532c51";
+const MILLION: str = "7c3911e0ab2586fd864497297e575e6f3bc601c0883c30df5f4dd2d24f665424";
+const ALICE: str = "77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a";
+const ALICE_PUBLIC: str = "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a";
+const BOB: str = "5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb";
+const BOB_PUBLIC: str = "de9edb7d7b7dc1b4d35b61c2ece435373f8343c85b78674dadfc7e146f882b4f";
+const SHARED: str = "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742";
+
+pure comptime fn reference() -> u64 {
+    let expected = bytes(SHARED);
+    var word = 0u64;
+    for i in 0..8 {
+        word = word * 256u64 + expected[i].as(u64);
+    }
+    word
+}
+
+pub const EXPECTED: u64 = reference();
+
+struct Fixture {}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        let a = Ephemeral<.A = A, .allocator = allocator>.new(block(ALICE).ref)!;
+        let ap = a.public_key();
+        let secret = a.agree(block(BOB_PUBLIC).ref).unwrap();
+        let b = Ephemeral<.A = A, .allocator = allocator>.new(block(BOB).ref)!;
+        let bp = b.public_key();
+        let other = b.agree(ap.ref).unwrap();
+        assert(same(ap, block(ALICE_PUBLIC)));
+        assert(same(bp, block(BOB_PUBLIC)));
+        assert(secret.as_slice() == other.as_slice());
+        assert(same(secret, block(SHARED)));
+        var word = 0u64;
+        for i in 0usize..8usize {
+            word = word * 256u64 + secret[i].*.as(u64);
+        }
+        word
+    }
+}
+
+fn same(a: Array<u8, 32>, b: Array<u8, 32>) -> bool = a.as_slice() == b.as_slice();
+fn vector(k: Array<u8, 32>, u: Array<u8, 32>) -> Array<u8, 32> = Ephemeral.new(k.ref).agree(u.ref).unwrap();
+
+fn iterate(n: usize) -> void {
+    var k = Array<u8, 32>.from_repeat(0u8);
+    k[0usize].* = 9u8;
+    var u = k;
+    for j in 0usize..n {
+        let prev = k;
+        k = vector(k, u);
+        u = prev;
+        if j == 0usize {
+            assert(same(k, block(ONCE)));
+        }
+        if j == 999usize {
+            assert(same(k, block(THOUSAND)));
+        }
+    }
+    if n == 1000000usize {
+        assert(same(k, block(MILLION)));
+    }
+}
+
+pub fn verify_million() -> void = iterate(1000000usize);
+
+pub fn run() -> u64 {
+    let scratch = scratch_bytes(4096usize);
+    assert(check_allocators(Fixture, scratch.as_slice()).unwrap() > 0usize);
+    assert(same(vector(block(FIRST), block(X)), block(U)));
+    assert(same(vector(block(SECOND), block(Y)), block(V)));
+    iterate(1000usize);
+    assert(check_oracle(Product, Schoolbook, Pair, Array<u8, 32>, .seed = 72u64, .label = "ALG-072").unwrap() matches null);
+    let word = Fixture.run();
+    assert(word == EXPECTED);
+    word
+}
+
+test vectors {
+    assert(run() == 5358612148573318625u64);
+}
+
+test boundaries {
+    let zero = Array<u8, 32>.from_repeat(0u8);
+    assert(Ephemeral.new(block(ALICE).ref).agree(zero.ref) matches error AgreementErr.AllZero);
+    let noncanonical = Array<u8, 32>.from_repeat(255u8);
+    noncanonical[0usize].* = 246u8;
+    assert(same(vector(block(ALICE), noncanonical), block(ALICE_PUBLIC)));
+}
+
+struct Pair {
+    a: Array<u8, 32>,
+    b: Array<u8, 32>,
+}
+
+impl Draw for Pair {
+    fn draw() -> #Random !TestErr Self {
+        let a = Array<u8, 32>.from_repeat(0u8);
+        let b = Array<u8, 32>.from_repeat(0u8);
+        for i in 0usize..32usize {
+            a[i].* = Random()#.as(u8);
+            b[i].* = Random()#.as(u8);
+        }
+        Self { a: a, b: b }
+    }
+}
+
+struct Product {
+    valid: bool,
+}
+
+impl NaiveOracle<Pair, Array<u8, 32>> for Product {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, pair: *Pair) -> Array<u8, 32> {
+        let a = Field.decode(pair.a);
+        let b = Field.decode(pair.b);
+        let c = a.mul(b);
+        let sum = a.add(b);
+        let diff = a.sub(b);
+        self.valid.* =
+            c.verify_invariants()
+                and sum.verify_invariants()
+                and diff.verify_invariants()
+                and same(sum.sub(b).encode(), a.encode())
+                and same(diff.add(b).encode(), a.encode())
+                and same(sum.mul(diff).encode(), a.square().sub(b.square()).encode());
+        c.encode()
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct Schoolbook {
+    valid: bool,
+}
+
+impl NaiveOracle<Pair, Array<u8, 32>> for Schoolbook {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, pair: *Pair) -> Array<u8, 32> {
+        let a = pair.a.*;
+        let b = pair.b.*;
+        a[31usize].* %= 128u8;
+        b[31usize].* %= 128u8;
+        let words = Array<u32, 64>.from_repeat(0u32);
+        for i in 0usize..32usize {
+            for j in 0usize..32usize {
+                words[i + j].* += a[i].*.as(u32) * b[j].*.as(u32);
+            }
+        }
+
+        -- Radix 256, using 2^256 = 38 (mod p).
+        for i in 0usize..32usize {
+            words[i].* += 38u32 * words[i + 32usize].*;
+        }
+        var carry = 0u32;
+        while true {
+            for i in 0usize..32usize {
+                let w = words[i].* + carry;
+                words[i].* = w % 256u32;
+                carry = w / 256u32;
+            }
+            break while carry == 0u32;
+            carry *= 38u32;
+        }
+
+        -- Subtract p while possible, at most twice.
+        while true {
+            let trial = words;
+            var c = 19u32;
+            for i in 0usize..31usize {
+                c += trial[i].*;
+                trial[i].* = c % 256u32;
+                c /= 256u32;
+            }
+            c += trial[31usize].*;
+            break while c < 128u32;
+            trial[31usize].* = c - 128u32;
+            for i in 0usize..32usize {
+                words[i].* = trial[i].*;
+            }
+        }
+        let out = Array<u8, 32>.from_repeat(0u8);
+        for i in 0usize..32usize {
+            out[i].* = words[i].*.as(u8);
+        }
+        self.valid.* = out[31usize].* < 128u8;
+        out
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}

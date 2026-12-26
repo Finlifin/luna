@@ -1,0 +1,420 @@
+pub use suite.{EXPECTED, run}
+use builtin.Continuation;
+use std.prelude.*;
+use std.runtime.{BoundedStackPool, StackPool, StackPoolErr, TypedContinuation, verify_bounded_stack_bytes}
+
+enum Kind {
+    start,
+    record,
+    transfer,
+    marker,
+    ack,
+    stop,
+}
+
+derive Clone, Copy, Eq for Kind;
+
+struct Message {
+    from: usize,
+    to: usize,
+    kind: Kind,
+    amount: u64,
+    hops: usize,
+}
+
+derive Clone, Copy for Message;
+
+impl Message {
+    fn simple(x: usize, y: usize, k: Kind) -> Self = Self { from: x, to: y, kind: k, amount: 0u64, hops: 0usize }
+}
+
+struct Inbox {
+    closed: bool,
+    coins: u64,
+}
+
+derive Clone, Copy for Inbox;
+
+struct State {
+    id: usize,
+    coins: u64,
+    recorded: bool,
+    frozen: u64,
+    zero: Inbox,
+    one: Inbox,
+    two: Inbox,
+    parent: ?usize,
+    pending: usize,
+    children: usize,
+    signals: usize,
+}
+
+derive Clone, Copy for State;
+
+impl State {
+    fn inbox(*self, from: usize) -> &self *Inbox {
+        if from == 0usize {
+            self.zero
+        } else if from == 1usize {
+            self.one
+        } else {
+            self.two
+        }
+    }
+
+    fn initial(i: usize) -> Self {
+        Self {
+            id: i,
+            coins: 100u64,
+            recorded: false,
+            frozen: 0u64,
+            zero: Inbox { closed: i == 0usize, coins: 0u64 },
+            one: Inbox { closed: i == 1usize, coins: 0u64 },
+            two: Inbox { closed: i == 2usize, coins: 0u64 },
+            parent: null,
+            pending: 0usize,
+            children: 0usize,
+            signals: 0usize,
+        }
+    }
+}
+
+struct Reply {
+    state: State,
+    first: Message,
+    second: Message,
+    invalid: bool,
+    used: usize,
+}
+
+derive Clone, Copy for Reply;
+
+impl Reply {
+    fn emit(*self, msg: Message) {
+        if self.used.* == 0usize {
+            self.first.* = msg;
+        } else if self.used.* == 1usize {
+            self.second.* = msg;
+        } else {
+            self.invalid.* = true;
+        }
+        self.used.* += 1usize;
+    }
+
+    fn transfer(*self, to: usize, amount: u64, hops: usize) {
+        self.state.coins.* -= amount;
+        self.state.pending.* += 1usize;
+        self.state.children.* += 1usize;
+        self.emit(Message { from: self.state.id.*, to: to, amount: amount, hops: hops, kind: .transfer });
+    }
+
+    fn handle(*self, m: Message) {
+        let id = self.state.id.*;
+        self.used.* = 0usize;
+        if (m.kind matches .start) {
+            self.transfer(1usize, m.amount, m.hops);
+            self.transfer(2usize, m.amount + 1u64, m.hops);
+        } else if (m.kind matches .record) or (m.kind matches .marker) {
+            if not self.state.recorded.* {
+                self.state.recorded.* = true;
+                self.state.frozen.* = self.state.coins.*;
+                var j = 0usize;
+                while j < 3usize {
+                    if j != id {
+                        self.emit(Message.simple(id, j, Kind.marker));
+                    }
+                    j += 1usize;
+                }
+            }
+            if (m.kind matches .marker) {
+                self.state.inbox(m.from).closed.* = true;
+            }
+        } else if (m.kind matches .transfer) {
+            if self.state.recorded.* and not self.state.inbox(m.from).closed.* {
+                self.state.inbox(m.from).coins.* += m.amount;
+            }
+            self.state.coins.* += m.amount;
+            if id != 0usize and (self.state.parent.* matches null) {
+                self.state.parent.* = m.from;
+            } else {
+                self.emit(Message.simple(id, m.from, Kind.ack));
+            }
+            if m.hops > 0usize {
+                self.transfer((id + 1usize) % 3usize, m.amount, m.hops - 1usize);
+            }
+        } else if (m.kind matches .ack) {
+            if self.state.pending.* == 0usize {
+                self.invalid.* = true;
+                return;
+            }
+            self.state.pending.* -= 1usize;
+            self.state.signals.* += 1usize;
+        }
+        if self.state.pending.* == 0usize {
+            let parent? = self.state.parent.* else { return; }
+            self.emit(Message.simple(id, parent, Kind.ack));
+            self.state.parent.* = null;
+        }
+    }
+}
+
+struct Lifetime {
+    drops: *usize,
+}
+
+impl Drop for Lifetime {
+    fn drop(*self) {
+        self.drops.*.* += 1usize;
+    }
+}
+
+effect receive(update: Reply, catch k: Continuation) -> Message;
+
+enum Fiber {
+    waiting(Reply, TypedContinuation<Message, Fiber>),
+    stopped,
+}
+
+fn actor(id: usize, drops: *usize) -> #receive Fiber {
+    let _guard = Lifetime { drops: drops }
+    var out = Reply {
+        state: State.initial(id),
+        first: Message.simple(id, id, Kind.stop),
+        second: Message.simple(id, id, Kind.stop),
+        invalid: false,
+        used: 0usize,
+    }
+    while true {
+        let request = receive(out)#;
+        if (request.kind matches .stop) {
+            break;
+        }
+        out.handle(request);
+    }
+    Fiber.stopped
+}
+
+fn advance(k: TypedContinuation<Message, Fiber>, input: Message) -> #receive Fiber {
+    k.resume_with(input)
+}
+
+fn dispatch(f: Fiber, input: Message, pool: *P) -> &f &pool Fiber
+where
+    P: Type,
+    requires P :- StackPool,
+{
+    let .waiting(_, k) = f else { unreachable(); }
+    (advance(k, input)# {
+        receive(update, c) => Fiber.waiting(update, unsafe { TypedContinuation<Message, Fiber>.from_raw(c) }),
+    })
+        .use(pool)
+}
+
+fn spawn(i: usize, drops: *usize, pool: *P) -> &drops &pool Fiber
+where
+    P: Type,
+    requires P :- StackPool,
+{
+    (actor(i, drops)# {
+        receive(update, c) => Fiber.waiting(update, unsafe { TypedContinuation<Message, Fiber>.from_raw(c) }),
+    })
+        .use(pool)
+}
+
+test bounds {
+    const FIT: bool = verify_bounded_stack_bytes(actor, 65536usize);
+    assert(FIT);
+}
+
+test drops {
+    let pool = unsafe { BoundedStackPool<65536usize>.new(4usize) }.unwrap();
+    var drops = 0usize;
+    let f = spawn(1usize, drops.ref, pool.ref);
+    let g = dispatch(f, Message.simple(1usize, 1usize, Kind.record), pool.ref);
+    let h = dispatch(g, Message.simple(1usize, 1usize, Kind.stop), pool.ref);
+    let .stopped = h else { unreachable(); }
+    assert(pool.active_slots() == 0usize and drops == 1usize);
+}
+
+pub struct Snapshot {
+    pub local: u64,
+    pub in_flight: u64,
+    pub transfers: usize,
+    pub signals: usize,
+    pub cleanups: usize,
+}
+
+derive Clone, Copy for Snapshot;
+
+pub struct Cut {
+    private snapshot: Snapshot,
+}
+
+impl Linear for Cut {}
+
+impl Cut {
+    pub fn commit(self) -> Snapshot {
+        let Cut { snapshot } = self;
+        assert(snapshot.local + snapshot.in_flight == 300u64 and snapshot.transfers == snapshot.signals and snapshot.cleanups == 3usize);
+        snapshot
+    }
+}
+
+struct Wire {
+    message: Message,
+    arrived: bool,
+}
+
+derive Clone, Copy for Wire;
+
+pub struct Bank
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private traffic: Vec<Wire, .A = A, .allocator = allocator>,
+    private sent: Array<u64, 9>,
+    private received: Array<u64, 9>,
+    private before: Array<u64, 9>,
+    private after: Array<u64, 9>,
+    private actors: Array<State, 3>,
+    private hops: usize,
+}
+
+impl Bank<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
+    pub fn new(hops: usize) -> !DecideAllocErr(a) Self {
+        assert(hops <= 64usize);
+        let traffic = deliver_alloc<a>(Vec<Wire, .A = A, .allocator = a>.try_with_capacity(4usize * (hops + 1usize) + 6usize))!;
+        Self {
+            traffic: traffic,
+            sent: Array<u64, 9>.from_repeat(0u64),
+            received: Array<u64, 9>.from_repeat(0u64),
+            before: Array<u64, 9>.from_repeat(0u64),
+            after: Array<u64, 9>.from_repeat(0u64),
+            actors: Array<State, 3>.from_fn(|i| State.initial(i)),
+            hops: hops,
+        }
+    }
+
+    fn publish(*self, f: Fiber) -> &f Fiber {
+        let .waiting(out, k) = f else { unreachable(); }
+        let id = out.state.id;
+        assert(not out.invalid and out.used <= 2usize);
+        if out.state.recorded and not self.actors[id].recorded.* {
+            for j in 0usize..3usize {
+                self.before[id * 3usize + j].* = self.sent[id * 3usize + j].*;
+                self.after[j * 3usize + id].* = self.received[j * 3usize + id].*;
+            }
+        }
+        self.actors[id].* = out.state;
+        for i in 0usize..out.used {
+            let msg = if i == 0usize { out.first } else { out.second }
+            self.sent[id * 3usize + msg.to].* += msg.amount;
+            self.traffic.try_push(Wire { message: msg, arrived: false }).unwrap();
+        }
+        Fiber.waiting(out, k)
+    }
+
+    -- Choose the first pending message on a deterministically selected
+    -- channel. The log order breaks ties within each directed FIFO.
+    fn take(*self, choice: usize) -> ?Message {
+        for offset in 0usize..9usize {
+            let channel = (choice + offset) % 9usize;
+            for i in 0usize..self.traffic.len() {
+                let wire = self.traffic[i].*;
+                let m = wire.message;
+                if not wire.arrived and m.from * 3usize + m.to == channel {
+                    self.traffic[i].arrived.* = true;
+                    self.received[channel].* += m.amount;
+                    return m;
+                }
+            }
+        }
+        null
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        var total = 0u64;
+        for i in 0usize..3usize {
+            let state = self.actors[i].*;
+            total += state.coins;
+            return false while state.pending + state.signals != state.children;
+        }
+        for i in 0usize..self.traffic.len() {
+            if not self.traffic[i].arrived.* {
+                let msg = self.traffic[i].message.*;
+                total += msg.amount;
+                return false while self.actors[0usize].pending.* == 0usize and msg.kind != Kind.marker;
+            }
+        }
+        total == 300u64
+    }
+
+    pub fn run_on(*self, pool: *P, amount: u64, initiator: usize, order: u64) -> Cut
+    where
+        P: Type,
+        requires P :- StackPool,
+        requires separated(self, pool),
+        outcomes modify(self, pool, .heap) and system() and kill(.heap, self.traffic.buffer()) and std.mem.alloc_effect(a),
+    {
+        const FIT: bool = verify_bounded_stack_bytes(actor, 65536usize);
+        assert(FIT and amount < 50u64 and initiator < 3usize and self.traffic.len() == 0usize);
+        var cleaned = 0usize;
+        var x = spawn(0usize, cleaned.ref, pool);
+        var y = spawn(1usize, cleaned.ref, pool);
+        var z = spawn(2usize, cleaned.ref, pool);
+        x = self.publish(dispatch(x, Message { from: 0usize, to: 0usize, kind: .start, amount: amount, hops: self.hops.* }, pool));
+        let open = Message.simple(initiator, initiator, Kind.record);
+        if initiator == 0usize {
+            x = self.publish(dispatch(x, open, pool));
+        }
+        if initiator == 1usize {
+            y = self.publish(dispatch(y, open, pool));
+        }
+        if initiator == 2usize {
+            z = self.publish(dispatch(z, open, pool));
+        }
+        var schedule = order;
+        while true {
+            assert(self.verify_invariants());
+            let event? = self.take((schedule % 9u64).as(usize)) else { break; }
+            schedule = schedule.rotate_right(7u32);
+            if event.to == 0usize {
+                x = self.publish(dispatch(x, event, pool));
+            }
+            if event.to == 1usize {
+                y = self.publish(dispatch(y, event, pool));
+            }
+            if event.to == 2usize {
+                z = self.publish(dispatch(z, event, pool));
+            }
+        }
+        let .stopped = dispatch(x, Message.simple(0usize, 0usize, Kind.stop), pool) else { unreachable(); }
+        let .stopped = dispatch(y, Message.simple(1usize, 1usize, Kind.stop), pool) else { unreachable(); }
+        let .stopped = dispatch(z, Message.simple(2usize, 2usize, Kind.stop), pool) else { unreachable(); }
+
+        var report = Snapshot { local: 0u64, in_flight: 0u64, transfers: 0usize, signals: 0usize, cleanups: cleaned }
+        for i in 0usize..3usize {
+            let s = self.actors[i];
+            assert(s.recorded.* and s.pending.* == 0usize and (s.parent.* matches null));
+            report.local += s.frozen.*;
+            report.transfers += s.children.*;
+            report.signals += s.signals.*;
+            for j in 0usize..3usize {
+                let b = s.inbox(j);
+                let link = j * 3usize + i;
+                assert(b.closed.* and self.before[link].* == b.coins.* + self.after[link].*);
+                report.in_flight += b.coins.*;
+            }
+        }
+        Cut { snapshot: report }
+    }
+}
+
+test cut {
+    let s = Bank.new(3usize);
+    let pool = unsafe { BoundedStackPool<65536usize>.new(6usize) }.unwrap();
+    let result = s.run_on(pool.ref, 10u64, 1usize, 99u64).commit();
+    assert(pool.active_slots() == 0usize and result.transfers == 8usize and s.verify_invariants());
+}

@@ -1,0 +1,11 @@
+use gc_ds_graphs.{Arc, CutTree}
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let edges: Array<Arc, 1> = [Arc { tail: 1, head: 0, capacity: 3 }];
+    let first = CutTree.build(2usize, edges.as_slice()).unwrap();
+    let second = CutTree.build(2usize, edges.as_slice()).unwrap();
+    let cut = first.minimum<first.ref>(0usize, 1usize).unwrap();
+    let _ = second.capacity(cut);
+    0i32
+}

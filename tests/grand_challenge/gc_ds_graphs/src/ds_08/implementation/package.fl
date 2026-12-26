@@ -1,0 +1,8 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.tests",
+    name: "dj_graph",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    dependencies: { std: { namespace: "lang.flurry" }, soa_kit: { path: "../../../../../../packages/soa_kit" } },
+}

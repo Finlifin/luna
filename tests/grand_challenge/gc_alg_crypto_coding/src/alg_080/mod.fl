@@ -1,0 +1,297 @@
+pub use suite.{EXPECTED, run}
+use crypto_hash.{blake3, ct_eq_array}
+use gc_alg_algebra.{CosetDomain, CosetErr}
+use std.mem.deliver_domain_alloc;
+use std.prelude.*;
+
+pub enum InvalidFriProofErr {
+    InvalidBound,
+    InvalidLength,
+    NonCanonical,
+    InconsistentPath,
+    InconsistentFold,
+}
+
+const P: u64 = CosetDomain.MODULUS;
+const QUERIES: usize = 4usize;
+typealias Digest = Array<u8, 32>;
+
+fn empty_hash() -> Digest = Array<u8, 32>.from_repeat(0u8);
+
+fn put_word(out: Slice<u8>, i: usize, x: u64) {
+    out[i].* = x'bitvec[0..8].as(u8);
+    out[i + 1usize].* = x'bitvec[8..16].as(u8);
+    out[i + 2usize].* = x'bitvec[16..24].as(u8);
+    out[i + 3usize].* = x'bitvec[24..32].as(u8);
+}
+
+fn get_word(input: Slice<u8>, i: usize) -> u64 {
+    (input[i + 3usize].*'bitvec ++ input[i + 2usize].*'bitvec ++ input[i + 1usize].*'bitvec ++ input[i].*'bitvec).as(u64)
+}
+
+fn put_hash(out: Slice<u8>, i: usize, d: Digest) {
+    for k in 0usize..32usize {
+        out[i + k].* = d[k].*;
+    }
+}
+
+fn get_hash(data: Slice<u8>, i: usize) -> Digest {
+    let d = empty_hash();
+    for k in 0usize..32usize {
+        d[k].* = data[i + k].*;
+    }
+    d
+}
+
+fn leaf(a: u64, b: u64) -> Digest {
+    let data = Array<u8, 9>.from_repeat(0u8);
+    put_word(data.as_slice(), 1usize, a);
+    put_word(data.as_slice(), 5usize, b);
+    blake3(data.as_slice())
+}
+
+fn combine(tag: u8, a: Digest, b: Digest) -> Digest {
+    let data = Array<u8, 65>.from_repeat(0u8);
+    data[0usize].* = tag;
+    put_hash(data.as_slice(), 1usize, a);
+    put_hash(data.as_slice(), 33usize, b);
+    blake3(data.as_slice())
+}
+
+fn bind_scalar(tag: u8, state: Digest, v: u64) -> Digest {
+    let data = Array<u8, 37>.from_repeat(0u8);
+    data[0usize].* = tag;
+    put_hash(data.as_slice(), 1usize, state);
+    put_word(data.as_slice(), 33usize, v);
+    blake3(data.as_slice())
+}
+
+fn challenge(d: Digest) -> u64 {
+    let lo = get_word(d.as_slice(), 0usize);
+    let hi = get_word(d.as_slice(), 4usize);
+    ((hi'bitvec[0..32] ++ lo'bitvec[0..32]).as(u64)) % P
+}
+
+fn query(d: Digest, slot: usize, half: usize) -> usize {
+    let x = get_word(d.as_slice(), slot * 4usize);
+    (x'bitvec and BitVec<64>.low_mask(half.as(u64).trailing_zeros().as(usize))).as(usize)
+}
+
+fn inverse(x: u64) -> u64 {
+    var base = x;
+    var e = P - 2u64;
+    var y = 1u64;
+    while e > 0u64 {
+        if e % 2u64 == 1u64 {
+            y = y * base % P;
+        }
+        base = base * base % P;
+        e /= 2u64;
+    }
+    y
+}
+
+fn fold(a: u64, b: u64, inv_x: u64, alpha: u64) -> u64 {
+    let even = (a + b) % P;
+    let odd = (a + P - b) * inv_x % P;
+    (even + alpha * odd % P) * ((P + 1u64) / 2u64) % P
+}
+
+fn rounds(bound: usize) -> !InvalidFriProofErr usize {
+    return error InvalidFriProofErr.InvalidBound while bound < 2usize or bound > 524288usize or bound.as(u64).count_ones() != 1u32;
+    bound.as(u64).trailing_zeros().as(usize)
+}
+
+fn proof_size(r: usize) -> usize {
+    -- One external root. At round i a pair has r + 1 - i siblings.
+    let path = 8usize * r + 32usize * (r * (r + 3usize) / 2usize);
+    (r - 1usize) * 32usize + 4usize + QUERIES * path
+}
+
+pub struct FriProof
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private root: Digest,
+    private bound: usize,
+    private wire: Vec<u8, .A = A, .allocator = allocator>,
+}
+
+impl FriProof<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn commitment(*self) -> Array<u8, 32> = self.root.*;
+
+    pub spec fn storage(*self) -> MemoryView = self.wire.buffer();
+
+    pub fn bytes(*self) -> &self.storage() Slice<u8>
+    where
+        outcomes read(self, self.storage()) and system(),
+    {
+        self.wire.as_slice()
+    }
+
+    pub fn prove(coefficients: Slice<u64>, bound: usize) -> !DecideAllocErr(alloc) !InvalidFriProofErr Self {
+        deliver_domain_alloc<alloc>(InvalidFriProofErr, Self.try_prove(coefficients, bound))
+    }
+
+    pub fn try_prove(coefficients: Slice<u64>, bound: usize) -> ![AllocErr, InvalidFriProofErr] Self {
+        let levels = rounds(bound)!;
+        return error InvalidFriProofErr.InvalidBound while coefficients.len() > bound;
+        let n = 4usize * bound;
+        let domain = CosetDomain.new(n, 3u64).unwrap();
+        let values = domain.try_evaluate<A, alloc>(coefficients)! {
+            CosetErr.InvalidCoefficient => return error InvalidFriProofErr.NonCanonical,
+            CosetErr.InvalidOffset or CosetErr.InvalidSize or CosetErr.TooManyTerms => return error InvalidFriProofErr.InvalidBound,
+        }
+        values.try_reserve(n)!;
+        let nodes = Vec<Digest, .A = A, .allocator = alloc>.try_with_capacity(2usize * n)!;
+        let size = proof_size(levels);
+        let wire = Vec<u8, .A = A, .allocator = alloc>.try_with_capacity(size)!;
+        for i in 0usize..size {
+            wire.try_push(0u8)!;
+        }
+        var base = 0usize;
+        var width = n;
+        var shift = 3u64;
+        var transcript = bind_scalar(2u8, empty_hash(), bound.as(u64));
+        var cursor = 0usize;
+        for r in 0usize..levels {
+            -- Each layer stores a one-indexed binary heap of pair hashes.
+            let half = width / 2usize;
+            for i in 0usize..half {
+                nodes.try_push(empty_hash())!;
+            }
+            for i in 0usize..half {
+                nodes.try_push(leaf(values[base + i].*, values[base + i + half].*))!;
+            }
+            var index = half;
+            while index > 1usize {
+                index -= 1usize;
+                let left = base + index * 2usize;
+                nodes[base + index].* = combine(1u8, nodes[left].*, nodes[left + 1usize].*);
+            }
+            let root = nodes[base + 1usize].*;
+            if r > 0usize {
+                put_hash(wire.as_slice(), cursor, root);
+                cursor += 32usize;
+            }
+            transcript = combine(3u8, transcript, root);
+            let alpha = challenge(transcript);
+            let layer = CosetDomain.new(width, shift).unwrap();
+            var inv_x = inverse(shift);
+            let inv_omega = inverse(layer.point(1usize).unwrap()) * shift % P;
+            for i in 0usize..half {
+                let y = fold(values[base + i].*, values[base + i + half].*, inv_x, alpha);
+                values.try_push(y)!;
+                inv_x = inv_x * inv_omega % P;
+            }
+            base += width;
+            width = half;
+            shift = shift * shift % P;
+        }
+        let constant = values[base].*;
+        for i in 1usize..width {
+            return error InvalidFriProofErr.InconsistentFold while values[base + i].* != constant;
+        }
+        put_word(wire.as_slice(), cursor, constant);
+        cursor += 4usize;
+        let seed = bind_scalar(4u8, transcript, constant);
+        for t in 0usize..QUERIES {
+            var i = query(seed, t, n / 2usize);
+            width = n;
+            base = 0usize;
+            for r in 0usize..levels {
+                let half = width / 2usize;
+                i %= half;
+                put_word(wire.as_slice(), cursor, values[base + i].*);
+                put_word(wire.as_slice(), cursor + 4usize, values[base + i + half].*);
+                cursor += 8usize;
+                var node = i + half;
+                while node > 1usize {
+                    let sibling = builtin.math.bit_xor(node, 1usize);
+                    put_hash(wire.as_slice(), cursor, nodes[base + sibling].*);
+                    cursor += 32usize;
+                    node /= 2usize;
+                }
+                base += width;
+                width = half;
+            }
+        }
+        assert(cursor == size);
+        Self { root: nodes[1usize].*, bound: bound, wire: wire }
+    }
+}
+
+-- The verifier receives the initial commitment separately from the encoding.
+pub fn verify_fri(root: Array<u8, 32>, bound: usize, wire: Slice<u8>) -> !InvalidFriProofErr u64 {
+    let levels = rounds(bound)!;
+    return error InvalidFriProofErr.InvalidLength while wire.len() != proof_size(levels);
+    let roots = Array<Digest, 19>.from_repeat(empty_hash());
+    let alphas = Array<u64, 19>.from_repeat(0u64);
+    var transcript = bind_scalar(2u8, empty_hash(), bound.as(u64));
+    var cursor = 0usize;
+    roots[0usize].* = root;
+    for r in 0usize..levels {
+        if r > 0usize {
+            roots[r].* = get_hash(wire, cursor);
+            cursor += 32usize;
+        }
+        transcript = combine(3u8, transcript, roots[r].*);
+        alphas[r].* = challenge(transcript);
+    }
+    let constant = get_word(wire, cursor);
+    return error InvalidFriProofErr.NonCanonical while constant >= P;
+    cursor += 4usize;
+    let seed = bind_scalar(4u8, transcript, constant);
+    for t in 0usize..QUERIES {
+        var width = 4usize * bound;
+        var index = query(seed, t, width / 2usize);
+        var shift = 3u64;
+        var previous: ?u64 = null;
+        for r in 0usize..levels {
+            let half = width / 2usize;
+            let a = get_word(wire, cursor);
+            let b = get_word(wire, cursor + 4usize);
+            cursor += 8usize;
+            return error InvalidFriProofErr.NonCanonical while a >= P or b >= P;
+            let observed = if index < half { a } else { b }
+            return error InvalidFriProofErr.InconsistentFold while previous != null and previous.unwrap() != observed;
+            index %= half;
+            var node = half + index;
+            var path = leaf(a, b);
+            while node > 1usize {
+                let sibling = get_hash(wire, cursor);
+                cursor += 32usize;
+                path = if node % 2usize == 0usize { combine(1u8, path, sibling) } else { combine(1u8, sibling, path) }
+                node /= 2usize;
+            }
+            return error InvalidFriProofErr.InconsistentPath while not ct_eq_array(path.ref, roots[r]);
+
+            -- Interpolate the line through (x,a), (-x,b) at the public challenge.
+            let layer = CosetDomain.new(width, shift).unwrap();
+            let x = layer.point(index).unwrap();
+            let slope = (a + P - b) * inverse(2u64 * x % P) % P;
+            previous = (a + slope * ((alphas[r].* + P - x) % P)) % P;
+            width = half;
+            shift = shift * shift % P;
+        }
+        return error InvalidFriProofErr.InconsistentFold while previous.unwrap() != constant;
+    }
+    assert(cursor == wire.len());
+    constant
+}
+
+impl FriProof<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn verify_invariants(*self) -> bool {
+        let checked = verify_fri(self.commitment(), self.bound.*, self.bytes());
+        checked! {
+            InvalidFriProofErr.InvalidBound
+            or InvalidFriProofErr.InvalidLength
+            or InvalidFriProofErr.NonCanonical
+            or InvalidFriProofErr.InconsistentPath
+            or InvalidFriProofErr.InconsistentFold => return false,
+        }
+            < P
+    }
+}

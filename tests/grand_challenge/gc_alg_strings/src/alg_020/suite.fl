@@ -1,0 +1,245 @@
+use alg_020.{Partitions, Prefix}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use meta;
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+const SAMPLE: str = "abacdcabbaababab";
+const MODULUS: u64 = 97u64;
+
+-- Enumerate every possible final block directly. No nodes or series
+-- information are available to this compile-time reference.
+pure comptime fn reference(text: str, modulus: u64) -> u64 {
+    let bytes = text.bytes();
+    var parts: meta.List<Integer> = [0];
+    var previous: meta.List<Integer> = [0];
+    var even: meta.List<u64> = [1u64 % modulus];
+    var odd: meta.List<u64> = [0u64];
+    for end in 1..=bytes.len() {
+        var best = end + 1;
+        var chosen = 0;
+        var ev = 0u64;
+        var od = 0u64;
+        for start in 0..end {
+            var j = 0;
+            while j < end - start and bytes[start + j] == bytes[end - j - 1] {
+                j += 1;
+            }
+            continue while j < end - start;
+            if parts[start] + 1 < best {
+                chosen = start;
+                best = parts[start] + 1;
+            }
+            ev = (ev + odd[start]) % modulus;
+            od = (od + even[start]) % modulus;
+        }
+        previous.push(chosen);
+        parts.push(best);
+        even.push(ev);
+        odd.push(od);
+    }
+    let n = bytes.len();
+    var result = (parts[n].as(u64) * 257u64 + even[n]) * 257u64 + odd[n];
+    var cuts: meta.List<Integer> = [];
+    var cursor = previous[n];
+    while cursor > 0 {
+        cuts.push(cursor);
+        cursor = previous[cursor];
+    }
+    for point in cuts.reversed() {
+        result = result * 257u64 + point.as(u64);
+    }
+    result
+}
+
+pub const EXPECTED: u64 = reference(SAMPLE, MODULUS);
+
+struct Example {}
+
+fn evaluate(text: Slice<u8>) -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let answer = Partitions<.A = A, .allocator = alloc>.try_solve(text, .modulus = MODULUS)!;
+    assert(answer.verify_invariants(text));
+    let score = answer.final_score();
+    let cuts = answer.cuts();
+    var result = (score.parts.as(u64) * 257u64 + score.even) * 257u64 + score.odd;
+    for i in 0usize..cuts.len() {
+        result = result * 257u64 + cuts[i].*.as(u64);
+    }
+    result
+}
+
+impl AllocationCase for Example {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        const size: usize = SAMPLE.byte_length().as(usize);
+        const bytes = Array<u8, size>.from_comptime_list(SAMPLE.bytes());
+        let input = bytes;
+        deliver_alloc<allocator>(evaluate<A, allocator>(input.as_slice()))
+    }
+}
+
+struct Input {
+    text: Array<u8, 24>,
+    size: usize,
+    modulus: u64,
+}
+
+impl Draw for Input {
+    fn draw() -> #Random !TestErr Self {
+        let text = Array<u8, 24>.from_repeat(0u8);
+        let n = (Random()# % 25u64).as(usize);
+        let alphabet = (Random()# % 5u64) + 1u64;
+        for i in 0usize..n {
+            text[i].* = (Random()# % alphabet).as(u8);
+        }
+        Self { text: text, size: n, modulus: 1u64 + Random()# % 31u64 }
+    }
+}
+
+typealias Reply = Array<Prefix, 25>;
+
+fn blank() -> Reply {
+    Reply.from_repeat(Prefix { parts: 0usize, previous: 0usize, even: 0u64, odd: 0u64 })
+}
+
+struct SeriesDp {
+    valid: bool,
+}
+
+impl NaiveOracle<Input, Reply> for SeriesDp {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, command: *Input) -> Reply {
+        let raw = command.text.as_slice();
+        let text = raw.slice(0usize, command.size.*).unwrap();
+        let answer = Partitions.solve(text, .modulus = command.modulus.*);
+        self.valid.* = answer.verify_invariants(text);
+        let rows = answer.scores();
+        let reply = blank();
+        for i in 0usize..rows.len() {
+            reply[i].* = rows[i].*;
+        }
+        reply
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct Direct {}
+
+impl NaiveOracle<Input, Reply> for Direct {
+    fn initial() -> Self = Self {}
+
+    fn apply(*self, command: *Input) -> Reply {
+        let scores = blank();
+        let m = command.modulus.*;
+        scores[0usize].even.* = 1u64 % m;
+        for end in 1usize..=command.size.* {
+            var best = end + 1usize;
+            var previous = 0usize;
+            var even = 0u64;
+            var odd = 0u64;
+            for start in 0usize..end {
+                var left = start;
+                var right = end - 1usize;
+                while left < right and command.text[left].* == command.text[right].* {
+                    left += 1usize;
+                    right -= 1usize;
+                }
+                continue while left < right;
+                let base = scores[start].*;
+                if base.parts + 1usize < best {
+                    best = base.parts + 1usize;
+                    previous = start;
+                }
+                even += base.odd;
+                odd += base.even;
+            }
+            scores[end].* = Prefix { parts: best, previous: previous, even: even % m, odd: odd % m }
+        }
+        scores
+    }
+
+    fn verify_invariants(*self) -> bool = true;
+}
+
+pub fn run() -> u64 {
+    let storage = scratch_bytes(16384usize);
+    let requests = check_allocators(Example, storage.as_slice()).unwrap();
+    assert(requests > 0usize);
+    let failure = check_oracle(SeriesDp, Direct, Input, Reply, .label = "ALG-020", .seed = 20u64).unwrap();
+    assert(failure matches null);
+    let actual: u64 = Example.run();
+    assert(actual == EXPECTED);
+    actual
+}
+
+test series_matches_all_prefixes {
+    let actual = run();
+    assert(actual == EXPECTED);
+}
+
+test single_progression_large_modulus {
+    let storage = scratch_bytes(1024usize);
+    let text = storage.as_slice();
+    let answer = Partitions.solve(text, .modulus = u64.MAX);
+    assert(answer.verify_invariants(text));
+    let score = answer.final_score();
+
+    -- For n >= 2 equal bytes, flipping the first cut gives a bijection
+    -- of even and odd partitions. Each count is 2^(n-2) modulo 2^64-1.
+    let half = BitVec<64>.from_bit((text.len() - 2usize) % 64usize).to_uint();
+    assert(score.parts == 1usize and score.even == half and score.odd == half);
+    assert(answer.cuts().is_empty());
+}
+
+test empty_prefix_and_modulo_one {
+    let answer = Partitions.solve(Slice<u8>.empty());
+    let empty = answer.final_score();
+    assert(empty.parts == 0usize and empty.even == 1u64 and empty.odd == 0u64);
+    let text: Array<u8, 4> = [1u8, 2u8, 1u8, 2u8];
+    let reduced = Partitions.solve(text.as_slice(), .modulus = 1u64);
+    let score = reduced.final_score();
+    assert(score.parts == 2usize and score.even == 0u64 and score.odd == 0u64);
+    assert(reduced.cuts()[0usize].* == 1usize);
+}
+
+fn middle(input: Slice<u8>) -> &input ?Slice<u8> {
+    let answer = Partitions.solve(input);
+    assert(answer.piece(input, 3usize) matches null);
+    answer.piece(input, 1usize)
+}
+
+test piece_borrows_source_after_plan_drop {
+    let bytes: Array<u8, 5> = [1u8, 2u8, 3u8, 2u8, 4u8];
+    let part = middle(bytes.as_slice()).unwrap();
+    assert(part.len() == 3usize and part[1usize].* == 3u8);
+    part[1usize].* = 9u8;
+    assert(bytes[2usize].* == 9u8);
+}
+
+test all_binary_inputs_through_eight_bytes {
+    let solver = SeriesDp.initial();
+    let reference_dp = Direct.initial();
+
+    -- The leading one encodes length, so zero bytes are never dropped.
+    for code in 1usize..512usize {
+        let text = Array<u8, 24>.from_repeat(0u8);
+        var n = 0usize;
+        var bits = code;
+        while bits > 1usize {
+            text[n].* = (bits % 2usize).as(u8);
+            bits /= 2usize;
+            n += 1usize;
+        }
+        let data = Input { text: text, size: n, modulus: 257u64 }
+        let actual = solver.apply(data.ref);
+        let expected = reference_dp.apply(data.ref);
+        assert(solver.verify_invariants() and actual == expected);
+    }
+}

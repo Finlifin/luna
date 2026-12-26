@@ -1,0 +1,290 @@
+use ds_23.WaveletMatrix;
+use gc_harness.{AllocationCase, Digest256, Draw, NaiveOracle, TraceDigest, check_allocators, check_oracle, expected_digest, scratch_bytes}
+use meta;
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+const SEED: meta.List<u32> = [4, 9, 1, 16, 4, 0, 7, 9, 4, 12, 2, 0, 16];
+
+-- Encode the upper median of every nonempty suffix as one base-17
+-- digit. Derive each order statistic by comparing pairs in that suffix.
+pure comptime fn reference() -> u64 {
+    var code = 0u64;
+    for i in 0..SEED.len() {
+        for j in i..SEED.len() {
+            var rank = 0;
+            for k in i..SEED.len() {
+                if SEED[k] < SEED[j] or (SEED[k] == SEED[j] and k < j) {
+                    rank += 1;
+                }
+            }
+            if rank == (SEED.len() - i) / 2 {
+                code = code * 17u64 + SEED[j].as(u64);
+            }
+        }
+    }
+    code
+}
+
+pub const EXPECTED: u64 = reference();
+
+struct Fixture {}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        let values = Array<u32, 13>.from_comptime_list(SEED);
+        let matrix = WaveletMatrix<.A = A, .allocator = allocator>.build(values.as_slice())!;
+        assert(matrix.verify_invariants());
+        let n = matrix.len();
+        var result = 0u64;
+        for i in 0usize..n {
+            result = result * 17u64 + matrix.quantile(i, n, (n - i) / 2usize).unwrap().as(u64);
+        }
+        result
+    }
+}
+
+struct Input {
+    data: Array<u32, 83>,
+    n: usize,
+    lo: usize,
+    hi: usize,
+    k: usize,
+    probe: u32,
+    occurrence: usize,
+    low: u64,
+    high: u64,
+}
+
+impl Draw for Input {
+    fn draw() -> #Random !TestErr Self {
+        let n = (Random()# % 84u64).as(usize);
+        let sigma = 1u64 + Random()# % 19u64;
+        let data = Array<u32, 83>.from_repeat(0u32);
+        for i in 0usize..n {
+            data[i].* = (Random()# % sigma).as(u32);
+        }
+        let a = Random()#.as(usize) % (n + 1usize);
+        let b = Random()#.as(usize) % (n + 1usize);
+        let lo = a.min(b);
+        let hi = a.max(b);
+        let k = Random()#.as(usize) % (hi - lo + 1usize);
+        let probe = (Random()# % (sigma + 1u64)).as(u32);
+        let occurrence = (Random()# % 6u64).as(usize);
+        let u = Random()# % (sigma + 1u64);
+        let v = Random()# % (sigma + 1u64);
+        Self { data: data, n: n, lo: lo, hi: hi, k: k, probe: probe, occurrence: occurrence, low: u.min(v), high: u.max(v) }
+    }
+}
+
+struct Reply {
+    quantile: ?u32,
+    count: usize,
+    prev: ?u32,
+    next: ?u32,
+    rank: usize,
+    select: ?usize,
+}
+
+derive Clone, Copy, Eq for Reply;
+
+struct Subject {
+    valid: bool,
+}
+
+impl NaiveOracle<Input, Reply> for Subject {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, cmd: *Input) -> Reply {
+        let data = cmd.data.as_slice();
+        let matrix = WaveletMatrix.build(data.slice(0usize, cmd.n.*).unwrap());
+        self.valid.* = matrix.verify_invariants();
+        let lo = cmd.lo.*;
+        let hi = cmd.hi.*;
+        let x = cmd.probe.*;
+        Reply {
+            quantile: matrix.quantile(lo, hi, cmd.k.*),
+            count: matrix.count(lo, hi, cmd.low.*, cmd.high.*).unwrap(),
+            prev: matrix.predecessor(lo, hi, x),
+            next: matrix.successor(lo, hi, x),
+            rank: matrix.rank(x, hi).unwrap(),
+            select: matrix.select(x, cmd.occurrence.*),
+        }
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct Direct {}
+
+impl NaiveOracle<Input, Reply> for Direct {
+    fn initial() -> Self = Self {}
+
+    fn apply(*self, cmd: *Input) -> Reply {
+        var count = 0usize;
+        var prev: ?u32 = null;
+        var next: ?u32 = null;
+        var rank = 0usize;
+        var found: ?usize = null;
+        var seen = 0usize;
+        let sorted = Array<u32, 83>.from_repeat(0u32);
+        let lo = cmd.lo.*;
+        let hi = cmd.hi.*;
+        let x = cmd.probe.*;
+        for i in 0usize..cmd.n.* {
+            let value = cmd.data[i].*;
+            if value == x {
+                if seen == cmd.occurrence.* {
+                    found = i;
+                }
+                seen += 1usize;
+                if i < hi {
+                    rank += 1usize;
+                }
+            }
+            continue while i < lo or i >= hi;
+            if cmd.low.* <= value.as(u64) and value.as(u64) < cmd.high.* {
+                count += 1usize;
+            }
+            if value < x and (prev == null or value > prev.unwrap()) {
+                prev = value;
+            }
+            if value > x and (next == null or value < next.unwrap()) {
+                next = value;
+            }
+            var j = i - lo;
+            while j > 0usize and sorted[j - 1usize].* > value {
+                sorted[j].* = sorted[j - 1usize].*;
+                j -= 1usize;
+            }
+            sorted[j].* = value;
+        }
+        var quantile: ?u32 = null;
+        if cmd.k.* < hi - lo {
+            quantile = sorted[cmd.k.*].*;
+        }
+        Reply { quantile: quantile, count: count, prev: prev, next: next, rank: rank, select: found }
+    }
+
+    fn verify_invariants(*self) -> bool = true;
+}
+
+pub fn run() -> u64 {
+    let value: u64 = Fixture.run();
+    assert(value == EXPECTED);
+    let scratch = scratch_bytes(8192usize);
+    assert(check_allocators(Fixture, scratch.as_slice()).unwrap() > 0usize);
+    let failure = check_oracle(Subject, Direct, Input, Reply, .label = "DS-23", .seed = 23u64).unwrap();
+    assert(failure matches null);
+    value
+}
+
+test seed_and_generated_inputs {
+    const EXPECTED_DIGEST: Digest256 = expected_digest([EXPECTED]);
+    let trace = TraceDigest.new();
+    trace.record(run());
+    let digest = trace.finish();
+    for i in 0usize..32usize {
+        assert(digest[i].* == EXPECTED_DIGEST[i].*);
+    }
+}
+
+test empty_and_unary {
+    let empty = WaveletMatrix.build(Slice<u32>.empty());
+    assert(empty.verify_invariants());
+    assert(empty.len() == 0usize and empty.levels() == 0usize);
+    assert(empty.rank(0u32, 0usize).unwrap() == 0usize);
+    assert(empty.count(0usize, 0usize, 0u64, 1u64).unwrap() == 0usize);
+    assert(empty.select(0u32, 0usize) matches null);
+    assert(empty.quantile(0usize, 0usize, 0usize) matches null);
+    let values = Array<u32, 7>.from_repeat(u32.MAX);
+    let matrix = WaveletMatrix.build(values.as_slice());
+    assert(matrix.verify_invariants());
+    assert(matrix.len() == 7usize and matrix.levels() == 0usize);
+    assert(matrix.plane(0usize) matches null);
+    assert(matrix.rank(u32.MAX, 4usize).unwrap() == 4usize);
+    assert(matrix.select(u32.MAX, 6usize).unwrap() == 6usize);
+    assert(matrix.select(u32.MAX, 7usize) matches null);
+    assert(matrix.successor(0usize, 7usize, u32.MAX) matches null);
+    assert(matrix.predecessor(0usize, 7usize, u32.MAX) matches null);
+    assert(matrix.count(1usize, 7usize, 1u64, 4294967296u64).unwrap() == 6usize);
+    assert(matrix.quantile(3usize, 7usize, 3usize).unwrap() == u32.MAX);
+    assert(matrix.quantile(3usize, 7usize, 4usize) matches null);
+    assert(matrix.quantile(7usize, 3usize, 0usize) matches null);
+    assert(matrix.rank(0u32, 8usize) matches null);
+    assert(matrix.count(0usize, 8usize, 0u64, 7u64) matches null);
+    assert(matrix.count(0usize, 7usize, 4u64, 3u64) matches null);
+}
+
+test superblocks_and_borrowed_planes {
+    let n = 1031usize;
+    let values = Vec<u32>.with_capacity(n);
+    for i in 0usize..n {
+        let id = (i * 11usize + i / 17usize) % 13usize;
+        values.push((id * 1009usize).as(u32));
+    }
+    let matrix = WaveletMatrix.build(values.as_slice());
+    assert(matrix.verify_invariants());
+    assert(matrix.levels() == 4usize);
+    assert(matrix.plane(4usize) matches null);
+    let top = matrix.plane(0usize).unwrap();
+    let last = matrix.plane(3usize).unwrap();
+    assert(top.len() == n and last.len() == n);
+    let counts = Array<usize, 13>.from_repeat(0usize);
+    for i in 0usize..n {
+        let x = values[i].*;
+        let id = (x / 1009u32).as(usize);
+        assert(top.bit(i).unwrap() == (id >= 8usize));
+        assert(matrix.rank(x, i).unwrap() == counts[id].*);
+        assert(matrix.select(x, counts[id].*).unwrap() == i);
+        counts[id].* += 1usize;
+    }
+    for i in 0usize..counts.len() {
+        let x = (i * 1009usize).as(u32);
+        assert(matrix.rank(x, n).unwrap() == counts[i].*);
+        assert(matrix.select(x, counts[i].*) matches null);
+    }
+    assert(top.bit(n) matches null);
+    assert(last.word(17usize) matches null);
+    let tail = last.word(16usize).unwrap();
+    assert(tail[7..64] == 0);
+}
+
+test sparse_extremes_and_empty_pages {
+    let values = Vec<u32>.with_capacity(1536usize);
+    for i in 0usize..1536usize {
+        let high = i >= 512usize and i < 1024usize;
+        values.push(if high { u32.MAX } else { 0u32 });
+    }
+    let matrix = WaveletMatrix.build(values.as_slice());
+    assert(matrix.verify_invariants());
+    assert(matrix.levels() == 1usize);
+    assert(matrix.select(0u32, 512usize).unwrap() == 1024usize);
+    assert(matrix.select(u32.MAX, 0usize).unwrap() == 512usize);
+    assert(matrix.select(u32.MAX, 511usize).unwrap() == 1023usize);
+    assert(matrix.count(500usize, 1200usize, 1u64, 4294967296u64).unwrap() == 512usize);
+    assert(matrix.successor(511usize, 513usize, 0u32).unwrap() == u32.MAX);
+    assert(matrix.predecessor(511usize, 513usize, u32.MAX).unwrap() == 0u32);
+    assert(matrix.quantile(0usize, 1536usize, 1023usize).unwrap() == 0u32);
+    assert(matrix.quantile(0usize, 1536usize, 1024usize).unwrap() == u32.MAX);
+}
+
+test large_dictionary {
+    let values = Vec<u32>.with_capacity(257usize);
+    for i in 0usize..257usize {
+        values.push((i * 187usize % 257usize).as(u32));
+    }
+    let matrix = WaveletMatrix.build(values.as_slice());
+    assert(matrix.verify_invariants());
+    assert(matrix.levels() == 9usize);
+    for i in 0usize..257usize {
+        assert(matrix.quantile(0usize, 257usize, i).unwrap() == i.as(u32));
+        assert(matrix.select(values[i].*, 0usize).unwrap() == i);
+    }
+}

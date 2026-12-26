@@ -1,0 +1,436 @@
+use soa_kit.{SoaRecord, SoaVec}
+use std.prelude.*;
+
+struct Cell {
+    reached: bool,
+    position: usize,
+    block: usize,
+    incoming: ?usize,
+    fresh: ?usize,
+    previous: usize,
+}
+
+struct Block {
+    start: usize,
+    size: usize,
+    marked: usize,
+    group: usize,
+    next: ?usize,
+    queued: bool,
+}
+
+struct Arc {
+    source: usize,
+    label: u8,
+    incoming: ?usize,
+    work: ?usize,
+    bucket: usize,
+}
+
+derive Clone, Copy, SoaRecord for Cell;
+derive Clone, Copy, SoaRecord for Block;
+derive Clone, Copy, SoaRecord for Arc;
+
+-- A constellation is a union of fine blocks. Only its first two
+-- members are needed to choose a splitter of at most half its size.
+struct Group {
+    first: usize,
+    size: usize,
+    parts: usize,
+}
+
+derive Clone, Copy for Group;
+
+struct Cut {
+    rest: u32,
+}
+
+enum Kind {
+    whole,
+    proper,
+}
+
+derive Clone, Copy, Eq for Kind;
+
+pure comptime fn Payload(tag: Symbol) -> Type {
+    tag match {
+        .whole => void,
+        .proper => usize,
+        _ => NoReturn,
+    }
+}
+
+impl VariantPatternView for Cut {
+    assoc Tag: Type = Kind;
+    assoc View: pure comptime fn(Symbol) -> Type = Payload;
+
+    fn variant_pattern_view_tag(*self) -> Kind {
+        if self.rest.* == 0u32 { .whole } else { .proper }
+    }
+
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
+        inline if tag == .proper { self.rest.*.as(usize) } else { () }
+    }
+}
+
+-- Both projections read the same immutable four-byte remainder.
+unsafe impl StableVariantPatternView for Cut {}
+
+enum Pass {
+    seed,
+    detach,
+    deterministic,
+}
+
+derive Clone, Copy, Eq for Pass;
+
+pure fn remainder(size: usize, marked: usize) -> rest: usize
+where
+    requires marked > 0usize and marked <= size,
+    ensures rest < size and rest + marked == size,
+{
+    size - marked
+}
+
+struct Pool
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    cells: SoaVec<Cell, .A = A, .allocator = allocator>,
+    blocks: SoaVec<Block, .A = A, .allocator = allocator>,
+    arcs: SoaVec<Arc, .A = A, .allocator = allocator>,
+    order: Vec<usize, .A = A, .allocator = allocator>,
+    groups: Vec<Group, .A = A, .allocator = allocator>,
+    pending: Vec<usize, .A = A, .allocator = allocator>,
+    touched: Vec<usize, .A = A, .allocator = allocator>,
+    sources: Vec<usize, .A = A, .allocator = allocator>,
+    bins: Vec<?usize, .A = A, .allocator = allocator>,
+    labels: Vec<usize, .A = A, .allocator = allocator>,
+    counts: Vec<usize, .A = A, .allocator = allocator>,
+    free: Vec<usize, .A = A, .allocator = allocator>,
+    dfa: bool,
+    visits: usize,
+    exclusive: usize,
+}
+
+impl Pool<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn create(n: usize, m: usize, dfa: bool) -> !AllocErr Self {
+        let slots = if dfa { 0usize } else { m.checked_mul(2usize).ok_or(AllocErr.InvalidLayout)! }
+        let pool = Self {
+            cells: SoaVec<Cell, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+            blocks: SoaVec<Block, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+            arcs: SoaVec<Arc, .A = A, .allocator = alloc>.try_with_capacity(m)!,
+            order: Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+            groups: Vec<Group, .A = A, .allocator = alloc>.try_with_capacity(if dfa { 0usize } else { n })!,
+            pending: Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+            touched: Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+            sources: Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(if dfa { 0usize } else { n })!,
+            bins: Vec<?usize, .A = A, .allocator = alloc>.try_with_capacity(256usize)!,
+            labels: Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(256usize)!,
+            counts: Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(slots)!,
+            free: Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(slots)!,
+            dfa: dfa,
+            visits: 0usize,
+            exclusive: 0usize,
+        }
+        for i in 0usize..n {
+            pool.cells.try_push(Cell { reached: not dfa, position: 0usize, block: 0usize, incoming: null, fresh: null, previous: 0usize })!;
+        }
+        for i in 0usize..256usize {
+            pool.bins.try_push(null)!;
+        }
+        pool
+    }
+
+    fn reached(*self, u: usize) -> bool = self.cells.col_get(.reached, u).unwrap();
+    fn block(*self, u: usize) -> usize = self.cells.col_get(.block, u).unwrap();
+    fn start(*self, b: usize) -> usize = self.blocks.col_get(.start, b).unwrap();
+    fn size(*self, b: usize) -> usize = self.blocks.col_get(.size, b).unwrap();
+    fn member(*self, b: usize) -> usize = self.order[self.start(b)].*;
+
+    fn arc(*self, from: usize, label: u8, to: usize) {
+        let head = self.cells.col_ptr(.incoming, to).unwrap();
+        let id = self.arcs.len();
+        self.arcs.try_push(Arc { source: from, label: label, incoming: head.*, work: null, bucket: 0usize }).unwrap();
+        head.* = id;
+    }
+
+    fn reachable(*self, targets: Slice<usize>, width: usize, first: usize) {
+        self.cells.col_ptr(.reached, first).unwrap().* = true;
+        self.pending.try_push(first).unwrap();
+        while self.pending.pop() is u? do {
+            for label in 0usize..width {
+                let v = targets[u * width + label].*;
+                self.arc(u, label.as(u8), v);
+                if not self.reached(v) {
+                    self.cells.col_ptr(.reached, v).unwrap().* = true;
+                    self.pending.try_push(v).unwrap();
+                }
+            }
+        }
+    }
+
+    -- Counting sort the initial output colors. Maintain both the
+    -- permutation and its inverse from this point onward.
+    fn initialize(*self, colors: Slice<u8>) {
+        for u in 0usize..self.cells.len() {
+            continue while not self.reached(u);
+            let color = colors[u].*.as(usize);
+            if self.bins[color].* == null {
+                self.bins[color].* = self.blocks.len();
+                self.blocks.try_push(Block { start: 0usize, size: 0usize, marked: 0usize, group: 0usize, next: null, queued: false }).unwrap();
+            }
+            let b = self.bins[color].*.unwrap();
+            self.cells.col_ptr(.block, u).unwrap().* = b;
+            self.blocks.col_ptr(.size, b).unwrap().* += 1usize;
+            self.order.try_push(0usize).unwrap();
+        }
+        for c in 0usize..256usize {
+            self.bins[c].* = null;
+        }
+        var end = 0usize;
+        for b in 0usize..self.blocks.len() {
+            self.blocks.col_ptr(.start, b).unwrap().* = end;
+            end += self.size(b);
+            if b + 1usize < self.blocks.len() {
+                self.blocks.col_ptr(.next, b).unwrap().* = b + 1usize;
+            }
+        }
+        for u in 0usize..self.cells.len() {
+            continue while not self.reached(u);
+            let b = self.block(u);
+            let used = self.blocks.col_ptr(.marked, b).unwrap();
+            let pos = self.start(b) + used.*;
+            used.* += 1usize;
+            self.order[pos].* = u;
+            self.cells.col_ptr(.position, u).unwrap().* = pos;
+        }
+        for b in 0usize..self.blocks.len() {
+            self.blocks.col_ptr(.marked, b).unwrap().* = 0usize;
+        }
+    }
+
+    -- Each marked state is swapped once into its block's prefix.
+    fn mark(*self, u: usize) {
+        let b = self.block(u);
+        let selected = self.blocks.col_ptr(.marked, b).unwrap();
+        if selected.* == 0usize {
+            self.touched.try_push(b).unwrap();
+        }
+        let dest = self.start(b) + selected.*;
+        let pos = self.cells.col_get(.position, u).unwrap();
+        assert(dest <= pos and pos < self.start(b) + self.size(b));
+        let displaced = self.order[dest].*;
+        self.order[pos].* = displaced;
+        self.cells.col_ptr(.position, displaced).unwrap().* = pos;
+        self.order[dest].* = u;
+        self.cells.col_ptr(.position, u).unwrap().* = dest;
+        selected.* += 1usize;
+    }
+
+    fn queue(*self, b: usize) {
+        assert(not self.blocks.col_get(.queued, b).unwrap());
+        self.blocks.col_ptr(.queued, b).unwrap().* = true;
+        self.pending.try_push(b).unwrap();
+    }
+
+    fn split(*self) {
+        while self.touched.pop() is b? do {
+            let old = self.blocks.get(b).unwrap();
+            self.blocks.col_ptr(.marked, b).unwrap().* = 0usize;
+            let cut = Cut { rest: remainder(old.size, old.marked).as(u32) }
+            let left = cut match {
+                .whole => continue,
+                .proper(remaining) => remaining,
+            }
+            let other = self.blocks.len();
+            self
+                .blocks
+                .try_push(Block { start: old.start, size: old.marked, marked: 0usize, group: old.group, next: old.next, queued: false })
+                .unwrap();
+            self.blocks.col_ptr(.start, b).unwrap().* += old.marked;
+            self.blocks.col_ptr(.size, b).unwrap().* = left;
+            self.blocks.col_ptr(.next, b).unwrap().* = other;
+            for i in old.start..(old.start + old.marked) {
+                self.cells.col_ptr(.block, self.order[i].*).unwrap().* = other;
+            }
+            if self.dfa.* {
+                if old.queued or old.marked <= left {
+                    self.queue(other);
+                } else {
+                    self.queue(b);
+                }
+            } else {
+                let group = self.groups[old.group];
+                group.parts.* += 1usize;
+                if group.parts.* == 2usize {
+                    self.pending.try_push(old.group).unwrap();
+                }
+            }
+        }
+    }
+
+    -- Freeze all inverse edges before refining. Even if the splitter
+    -- itself is cut, every label refers to the original set of targets.
+    fn gather(*self, start: usize, size: usize) {
+        for i in start..(start + size) {
+            let v = self.order[i].*;
+            var link = self.cells.col_get(.incoming, v).unwrap();
+            while link is e? do {
+                let arc = self.arcs.get(e).unwrap();
+                let label = arc.label.as(usize);
+                if self.bins[label].* == null {
+                    self.labels.try_push(label).unwrap();
+                }
+                self.arcs.col_ptr(.work, e).unwrap().* = self.bins[label].*;
+                self.bins[label].* = e;
+                self.visits.* += 1usize;
+                link = arc.incoming;
+            }
+        }
+    }
+
+    fn bucket(*self) -> usize {
+        if self.free.pop() is slot? do {
+            return slot;
+        }
+        let id = self.counts.len();
+        self.counts.try_push(0usize).unwrap();
+        id
+    }
+
+    -- Edges with equal (source, label, constellation) share a count.
+    -- On detachment transfer each edge from S to B. A zero remainder
+    -- identifies the sources reaching B but not S minus B.
+    fn drain(*self, pass: Pass) {
+        while self.labels.pop() is label? do {
+            var link = self.bins[label].*;
+            self.bins[label].* = null;
+            while link is e? do {
+                let arc = self.arcs.get(e).unwrap();
+                let u = arc.source;
+                link = arc.work;
+                if pass == .deterministic {
+                    self.mark(u);
+                    continue;
+                }
+                let fresh = self.cells.col_ptr(.fresh, u).unwrap();
+                if fresh.* == null {
+                    fresh.* = self.bucket();
+                    self.cells.col_ptr(.previous, u).unwrap().* = arc.bucket;
+                    self.sources.try_push(u).unwrap();
+                    self.mark(u);
+                }
+                if pass == .detach {
+                    assert(self.cells.col_get(.previous, u).unwrap() == arc.bucket);
+                    self.counts[arc.bucket].* -= 1usize;
+                }
+                let target = fresh.*.unwrap();
+                self.counts[target].* += 1usize;
+                self.arcs.col_ptr(.bucket, e).unwrap().* = target;
+            }
+            self.split();
+            while self.sources.pop() is u? do {
+                self.cells.col_ptr(.fresh, u).unwrap().* = null;
+                let prev = self.cells.col_get(.previous, u).unwrap();
+                if pass == .detach and self.counts[prev].* == 0usize {
+                    self.free.try_push(prev).unwrap();
+                    self.exclusive.* += 1usize;
+                    self.mark(u);
+                }
+            }
+            self.split();
+        }
+    }
+
+    fn detach(*self, id: usize) -> usize {
+        let group = self.groups[id];
+        let a = group.first.*;
+        let b = self.blocks.col_get(.next, a).unwrap().unwrap();
+        var small = a;
+        if self.size(a) <= self.size(b) {
+            group.first.* = b;
+        } else {
+            small = b;
+            self.blocks.col_ptr(.next, a).unwrap().* = self.blocks.col_get(.next, b).unwrap();
+        }
+        let size = self.size(small);
+        assert(size * 2usize <= group.size.*);
+        group.size.* -= size;
+        group.parts.* -= 1usize;
+        if group.parts.* > 1usize {
+            self.pending.try_push(id).unwrap();
+        }
+        self.blocks.col_ptr(.group, small).unwrap().* = self.groups.len();
+        self.blocks.col_ptr(.next, small).unwrap().* = null;
+        self.groups.try_push(Group { first: small, size: size, parts: 1usize }).unwrap();
+        small
+    }
+
+    fn paige_tarjan(*self) {
+        if self.blocks.len() == 0usize {
+            return;
+        }
+        self.groups.try_push(Group { first: 0usize, size: self.order.len(), parts: self.blocks.len() }).unwrap();
+        if self.blocks.len() > 1usize {
+            self.pending.try_push(0usize).unwrap();
+        }
+        self.gather(0usize, self.order.len());
+        self.drain(.seed);
+        while self.pending.pop() is id? do {
+            let b = self.detach(id);
+            self.gather(self.start(b), self.size(b));
+            self.drain(.detach);
+        }
+    }
+
+    fn hopcroft(*self) {
+        let initial_count = self.blocks.len();
+        var largest = 0usize;
+        for b in 1usize..initial_count {
+            if self.size(b) > self.size(largest) {
+                largest = b;
+            }
+        }
+        for b in 0usize..initial_count {
+            if b != largest {
+                self.queue(b);
+            }
+        }
+        while self.pending.pop() is b? do {
+            self.blocks.col_ptr(.queued, b).unwrap().* = false;
+            self.gather(self.start(b), self.size(b));
+            self.drain(.deterministic);
+        }
+    }
+
+    fn verify_invariants(*self) -> bool {
+        return false while self.pending.len() != 0usize or self.touched.len() != 0usize or self.labels.len() != 0usize;
+        var total = 0usize;
+        for b in 0usize..self.blocks.len() {
+            let block = self.blocks.get(b).unwrap();
+            return false while block.size == 0usize or block.marked != 0usize or block.queued;
+            for pos in block.start..(block.start + block.size) {
+                let u = self.order[pos].*;
+                return false while not self.reached(u) or self.block(u) != b or self.cells.col_get(.position, u).unwrap() != pos;
+            }
+            total += block.size;
+        }
+        return false while total != self.order.len();
+        if not self.dfa.* {
+            return false while self.groups.len() != self.blocks.len();
+            for i in 0usize..self.groups.len() {
+                let g = self.groups[i].*;
+                return false while g.parts != 1usize or g.size != self.size(g.first) or self.blocks.col_get(.group, g.first).unwrap() != i;
+            }
+            var edges = 0usize;
+            for i in 0usize..self.counts.len() {
+                edges += self.counts[i].*;
+            }
+            return false while edges != self.arcs.len();
+        }
+        true
+    }
+}

@@ -1,0 +1,318 @@
+use std.mem.deliver_domain_alloc;
+use std.prelude.*;
+use std.simd.Simd;
+pub use suite.{EXPECTED, run}
+
+pub enum AnsErr {
+    BadModel,
+    UnknownSymbol,
+    Malformed,
+    TooLong,
+}
+
+derive Clone, Copy, Eq, Debug for AnsErr;
+
+pub enum Coder {
+    range,
+    table,
+}
+
+derive Clone, Copy, Eq for Coder;
+
+struct Bucket {
+    count: u32,
+    freq: u32,
+    start: u32,
+    cut: u32,
+    width: u32,
+}
+
+derive Clone, Copy for Bucket;
+
+struct Slot {
+    range: u8,
+    table: u8,
+    state: u32,
+    width: u32,
+    inverse: u32,
+}
+
+derive Clone, Copy for Slot;
+const HEAD: usize = 14usize;
+
+pub struct Ans
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private bins: Vec<Bucket, .A = A, .allocator = allocator>,
+    private slots: Vec<Slot, .A = A, .allocator = allocator>,
+}
+
+pure comptime fn static_weight(symbol: usize) -> u32 {
+    var w = 128u32;
+    for i in 0usize..symbol {
+        if w > 2u32 {
+            w /= 2u32;
+        }
+    }
+    w
+}
+
+const DEFAULT_WEIGHTS: Array<u32, 8> =
+    [static_weight(0), static_weight(1), static_weight(2), static_weight(3), static_weight(4), static_weight(5), static_weight(6), static_weight(7)];
+
+fn unit(n: u32) -> u32 = 1u32'bitvec.shl(n).as(u32);
+
+impl Ans<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn new() -> !DecideAllocErr(alloc) Self {
+        deliver_alloc<alloc>(Self.try_new())
+    }
+
+    pub fn try_new() -> !AllocErr Self {
+        let bins = Vec<Bucket, .A = A, .allocator = alloc>.try_with_capacity(256usize)!;
+        let slots = Vec<Slot, .A = A, .allocator = alloc>.try_with_capacity(256usize)!;
+        for i in 0usize..256usize {
+            let count = if i < 8usize { DEFAULT_WEIGHTS[i].* } else { 0u32 }
+            bins.try_push(Bucket { count: count, freq: 0u32, start: 0u32, cut: 0u32, width: 0u32 })!;
+            slots.try_push(Slot { range: 0u8, table: 0u8, state: 0u32, width: 0u32, inverse: 0u32 })!;
+        }
+        let model = Self { bins: bins, slots: slots }
+        model.normalize();
+        model
+    }
+
+    fn normalize(*self) {
+        var length = 0u64;
+        for i in 0usize..256usize {
+            length += self.bins[i].count.*.as(u64);
+        }
+        if length == 0u64 {
+            self.bins[0usize].count.* = 1u32;
+            length = 1u64;
+        }
+        var total = 0u32;
+        for i in 0usize..256usize {
+            let raw = self.bins[i].count.*.as(u64);
+            let f = if raw == 0u64 { 0u32 } else { (256u64 * raw / length).as(u32).max(1u32) }
+            self.bins[i].freq.* = f;
+            total += f;
+        }
+        while total != 256u32 {
+            var best = i64.MIN;
+            var choice = 0usize;
+            for i in 0usize..256usize {
+                let f = self.bins[i].freq.*;
+                continue while f == 0u32 or (f == 1u32 and total > 256u32);
+                let residual = self.bins[i].count.*.as(i64) * 256i64 - f.as(i64) * length.as(i64);
+                let rank = if total < 256u32 { residual } else { -residual }
+                if rank > best {
+                    best = rank;
+                    choice = i;
+                }
+            }
+            if total < 256u32 {
+                self.bins[choice].freq.* += 1u32;
+                total += 1u32;
+            } else {
+                self.bins[choice].freq.* -= 1u32;
+                total -= 1u32;
+            }
+        }
+        self.compile();
+    }
+
+    fn compile(*self) {
+        var pos = 0u32;
+        var spread = 0usize;
+        for i in 0usize..256usize {
+            let f = self.bins[i].freq.*;
+            self.bins[i].start.* = pos;
+            continue while f == 0u32;
+            var width = 0u32;
+            while f * unit(width) < 256u32 {
+                width += 1u32;
+            }
+            self.bins[i].cut.* = f * unit(width);
+            self.bins[i].width.* = width;
+            for j in 0u32..f {
+                let next = f + j;
+                var take = 0u32;
+                while next * unit(take) < 256u32 {
+                    take += 1u32;
+                }
+                let k = pos.as(usize);
+                self.slots[k].range.* = i.as(u8);
+                self.slots[k].inverse.* = spread.as(u32) + 256u32;
+                self.slots[spread].table.* = i.as(u8);
+                self.slots[spread].width.* = take;
+                self.slots[spread].state.* = next * unit(take);
+                pos += 1u32;
+                spread = (spread + 163usize) % 256usize;
+            }
+        }
+    }
+
+    pub fn learn(*self, data: Slice<u8>) -> !AnsErr void {
+        return error AnsErr.TooLong while data.len() > 536870911usize;
+        for i in 0usize..256usize {
+            self.bins[i].count.* = 0u32;
+        }
+        for i in 0usize..data.len() {
+            self.bins[data[i].*.as(usize)].count.* += 1u32;
+        }
+        self.normalize();
+    }
+
+    fn active(*self, symbol: u8) -> ?Bucket {
+        let b = self.bins[symbol.as(usize)].*;
+        if b.freq == 0u32 { null } else { b }
+    }
+
+    pub fn weight(*self, symbol: u8) -> u32 = self.bins[symbol.as(usize)].freq.*;
+
+    pub fn restore(*self, weights: Slice<u32>) -> !AnsErr void {
+        return error AnsErr.BadModel while weights.len() != 256usize;
+        var total = 0u32;
+        for i in 0usize..256usize {
+            return error AnsErr.BadModel while weights[i].* > 256u32;
+            total += weights[i].*;
+        }
+        return error AnsErr.BadModel while total != 256u32;
+        for i in 0usize..256usize {
+            self.bins[i].freq.* = weights[i].*;
+        }
+        self.compile();
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        var pos = 0usize;
+        for i in 0usize..256usize {
+            let b = self.bins[i].*;
+            return false while b.start.as(usize) != pos;
+            var capacity = 0u32;
+            for j in 0u32..b.freq {
+                let s = self.slots[pos].*;
+                return false while s.range.as(usize) != i or s.inverse < 256u32 or s.inverse >= 512u32;
+                let t = self.slots[s.inverse.as(usize) - 256usize].*;
+                return false while t.table.as(usize) != i or t.state / unit(t.width) != b.freq + j;
+                capacity += unit(t.width);
+                pos += 1usize;
+            }
+            return false while b.freq != 0u32 and capacity != 256u32;
+        }
+        pos == 256usize
+    }
+
+    pub fn encode(*self, input: Slice<u8>, mode: Coder) -> !DecideAllocErr(alloc) !AnsErr Vec<u8, .A = A, .allocator = alloc> {
+        deliver_domain_alloc<alloc>(AnsErr, self.try_encode(input, mode))
+    }
+
+    pub fn try_encode(*self, input: Slice<u8>, mode: Coder) -> ![AllocErr, AnsErr] Vec<u8, .A = A, .allocator = alloc> {
+        return error AnsErr.TooLong while input.len() > 536870911usize;
+        let out = Vec<u8, .A = A, .allocator = alloc>.try_with_capacity(input.len() + HEAD + 1usize)!;
+        for k in 0usize..(input.len() + HEAD + 1usize) {
+            out.try_push(0u8)!;
+        }
+        let states = Array<u32, 4>.from_repeat(256u32);
+        var i = input.len();
+        var cursor = 0u32;
+        var hold = 0u32;
+        while i > 0usize {
+            i -= 1usize;
+            let s? = self.active(input[i].*) else { return error AnsErr.UnknownSymbol; }
+            let lane = i % 4usize;
+            let x = states[lane].*;
+            var nb = 0u32;
+            if mode == .range {
+                nb = (x >= s.freq * 256u32).select(8u32, 0u32);
+                let q = x'bitvec.shr(nb).as(u32);
+                states[lane].* = q / s.freq * 256u32 + q % s.freq + s.start;
+            } else {
+                nb = s.width - (x < s.cut).select(1u32, 0u32);
+                let rank = x'bitvec.shr(nb).as(u32) - s.freq;
+                states[lane].* = self.slots[(s.start + rank).as(usize)].inverse.*;
+            }
+            let mask = unit(nb) - 1u32;
+            hold = (hold'bitvec or (x'bitvec and mask'bitvec).shl(cursor % 8u32)).as(u32);
+            out[HEAD + (cursor / 8u32).as(usize)].* = hold'bitvec[0..8].as(u8);
+            let drop = ((cursor % 8u32 + nb) >= 8u32).select(8u32, 0u32);
+            hold = hold'bitvec.shr(drop).as(u32);
+            cursor += nb;
+        }
+        out[HEAD + (cursor / 8u32).as(usize)].* = hold.as(u8);
+        out.truncate(HEAD + ((cursor + 7u32) / 8u32).as(usize));
+        for j in 0usize..4usize {
+            out[j].* = states[j].*'bitvec[0..8].as(u8);
+            out[4usize + j].* = states[j].*'bitvec[8..16].as(u8);
+            out[8usize + j].* = cursor'bitvec.shr(j.as(u32) * 8u32)[0..8].as(u8);
+        }
+        out
+    }
+}
+
+impl Ans<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn decode(*self, input: Slice<u8>, length: usize, mode: Coder) -> !DecideAllocErr(alloc) !AnsErr Vec<u8, .A = A, .allocator = alloc> {
+        deliver_domain_alloc<alloc>(AnsErr, self.try_decode(input, length, mode))
+    }
+
+    pub fn try_decode(*self, input: Slice<u8>, length: usize, mode: Coder) -> ![AllocErr, AnsErr] Vec<u8, .A = A, .allocator = alloc> {
+        return error AnsErr.TooLong while length > 536870911usize;
+        return error AnsErr.Malformed while input.len() < HEAD or input[12usize].* != 0u8 or input[13usize].* != 0u8;
+        let states = Array<u32, 4>.from_repeat(0u32);
+        var cursor = 0u32;
+        for j in 0usize..4usize {
+            states[j].* = input[j].*.as(u32) + 256u32 * input[4usize + j].*.as(u32);
+            return error AnsErr.Malformed while states[j].* < 256u32 or (mode == .table and states[j].* >= 512u32);
+            cursor += input[8usize + j].*.as(u32) * unit(j.as(u32) * 8u32);
+        }
+        return error AnsErr.Malformed while cursor > length.as(u32) * 8u32 or input.len() != HEAD + ((cursor + 7u32) / 8u32).as(usize);
+        return error AnsErr.Malformed while cursor % 8u32 != 0u32 and input[input.len() - 1usize].*.as(u32) >= unit(cursor % 8u32);
+        let out = Vec<u8, .A = A, .allocator = alloc>.try_with_capacity(length)!;
+        var i = 0usize;
+        while i < length {
+            let lanes = (length - i).min(4usize);
+            let f = Array<u32, 4>.from_repeat(0u32);
+            let offset = Array<u32, 4>.from_repeat(0u32);
+            let bits = Array<u32, 4>.from_repeat(0u32);
+            for j in 0usize..lanes {
+                let index = states[j].* % 256u32;
+                let entry = self.slots[index.as(usize)].*;
+                if mode == .range {
+                    let b = self.bins[entry.range.as(usize)].*;
+                    f[j].* = b.freq;
+                    offset[j].* = index - b.start;
+                    out.try_push(entry.range)!;
+                } else {
+                    offset[j].* = entry.state;
+                    bits[j].* = entry.width;
+                    out.try_push(entry.table)!;
+                }
+            }
+            let high = Simd<u32, 4>.from_array(states).shr_scalar(8u32);
+            let base = high.mul(Simd<u32, 4>.from_array(f)).add(Simd<u32, 4>.from_array(offset));
+            let values = base.to_array();
+            for j in 0usize..lanes {
+                let x = values[j].*;
+                let take = if mode == .range { (x < 256u32).select(8u32, 0u32) } else { bits[j].* }
+                return error AnsErr.Malformed while cursor < take;
+                let p = HEAD + (cursor / 8u32).as(usize);
+                let prior = input[p - 1usize].*.as(u32);
+
+                -- With a byte-aligned cursor only the prior byte contributes.
+                let upper = input[p.min(input.len() - 1usize)].*.as(u32);
+                let window = prior + 256u32 * upper;
+                let raw = window'bitvec.shr(8u32 + cursor % 8u32 - take).as(u32) % unit(take);
+                cursor -= take;
+                states[j].* = if mode == .range { x * unit(take) + raw } else { x + raw }
+            }
+            i += lanes;
+        }
+        return error AnsErr.Malformed while cursor != 0u32;
+        for j in 0usize..4usize {
+            return error AnsErr.Malformed while states[j].* != 256u32;
+        }
+        out
+    }
+}

@@ -1,0 +1,11 @@
+use gc_ds_persistent.{Layered, Location}
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let points: Array<Location, 1> = [Location { x: 0, y: 1, z: 2 }];
+    let a = Layered.build(points.as_slice()).unwrap();
+    let b = Layered.build(points.as_slice()).unwrap();
+    let rev = a.revision<a.ref>(0usize).unwrap();
+    let _ = b.revise(rev, 0usize, 3i32, 4i32);
+    0i32
+}

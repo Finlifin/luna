@@ -1,0 +1,98 @@
+use alg_018.{Block, CorruptBlockErr, Packet, on_block, on_plain}
+use std.prelude.*;
+
+test split_and_consume {
+    let source = Vec<u8>.with_capacity(33001usize);
+    for i in 0usize..33001usize {
+        let symbol = (i * 37usize + i / 97usize) % 256usize;
+        source.push(symbol.as(u8));
+    }
+    var consumed = 0usize;
+    var emitted = 0usize;
+    let pos = consumed.ref;
+    let calls = emitted.ref;
+    let input = source.as_slice();
+    Block.encode_stream(input, 16384usize)# {
+        on_block(packet) => {
+            let expected = 16384usize.min(input.len() - pos.*);
+            assert(packet.size == expected);
+            let plain = Block.decode(packet, 16384usize).unwrap();
+            for j in 0usize..expected {
+                assert(plain[j].* == input[pos.* + j].*);
+            }
+            pos.* += expected;
+            calls.* += 1usize;
+        },
+    }
+    assert(consumed == input.len() and emitted == 3usize);
+}
+
+test committed_prefix {
+    let first: Array<u8, 5> = [0, 255, 254, 0, 3];
+    let second: Array<u8, 6> = [0, 0, 0, 0, 0, 0];
+    let a = Block.encode(first.as_slice());
+    let b = Block.encode(second.as_slice());
+    let packets: Array<Packet, 3> = [a.packet(), b.packet(), a.packet()];
+    var produced = 0usize;
+    let total = produced.ref;
+    let success = Block.decode_stream(packets.as_slice(), 6usize)# {
+        on_plain(bytes) => {
+            if total.* == 5usize {
+                assert(bytes.len() == second.len());
+                for i in 0usize..bytes.len() {
+                    assert(bytes[i].* == second[i].*);
+                }
+            } else {
+                assert(bytes.len() == first.len());
+                for i in 0usize..bytes.len() {
+                    assert(bytes[i].* == first[i].*);
+                }
+            }
+            total.* += bytes.len();
+        },
+    }
+    success.unwrap();
+    assert(produced == 16usize);
+    total.* = 0usize;
+    packets[1usize].checksum.* = 0u32;
+    let failure = Block.decode_stream(packets.as_slice(), 6usize)# {
+        on_plain(bytes) => {
+            total.* += bytes.len();
+        },
+    }
+    assert(failure matches error CorruptBlockErr.Checksum);
+    assert(produced == 5usize);
+}
+
+test malformed_blocks {
+    let source: Array<u8, 2> = [0, 0];
+    let block = Block.encode(source.as_slice());
+    let good = block.packet();
+    assert(good.verify_invariants() and good.slot(0usize) == 0usize);
+    assert(good.slot(good.primary) matches null);
+    assert(good.slot(good.size + 1usize) matches null);
+    assert(good.primary == 2usize and good.data.len() == 1usize and good.data[0usize].* == 1u8);
+    assert(Block.decode(good, 1usize) matches error CorruptBlockErr.Size);
+    var packet = good;
+    packet.primary = 0usize;
+    assert(not packet.verify_invariants());
+    assert(Block.decode(packet, 2usize) matches error CorruptBlockErr.Primary);
+    packet.primary = 1usize;
+    assert(Block.decode(packet, 2usize) matches error CorruptBlockErr.Cycle);
+    packet.primary = 2usize;
+    let truncated: Array<u8, 1> = [255];
+    packet.data = truncated.as_slice();
+    assert(Block.decode(packet, 2usize) matches error CorruptBlockErr.Escape);
+    let invalid: Array<u8, 2> = [255, 2];
+    packet.data = invalid.as_slice();
+    assert(Block.decode(packet, 2usize) matches error CorruptBlockErr.Escape);
+    let long: Array<u8, 2> = [0, 0];
+    packet.data = long.as_slice();
+    assert(Block.decode(packet, 2usize) matches error CorruptBlockErr.Run);
+    let short: Array<u8, 1> = [0];
+    packet.data = short.as_slice();
+    assert(Block.decode(packet, 2usize) matches error CorruptBlockErr.Size);
+    let changed: Array<u8, 2> = [2, 0];
+    packet.data = changed.as_slice();
+    assert(Block.decode(packet, 2usize) matches error CorruptBlockErr.Checksum);
+}

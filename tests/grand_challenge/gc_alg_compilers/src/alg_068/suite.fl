@@ -1,0 +1,142 @@
+use alg_068.{Forest, Rule, Shape, SymbolId}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+pure comptime fn ways(n: usize) -> u64 {
+    if n == 1usize {
+        return 1u64;
+    }
+    var s = 0u64;
+    for i in 1usize..n {
+        s += ways(i) * ways(n - i);
+    }
+    s
+}
+
+pub const EXPECTED: u64 = ways(5usize);
+
+struct Fixture {}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        let grammar: Array<Rule, 2> = [Rule { head: 0u16, offset: 0usize, size: 2usize }, Rule { head: 0u16, offset: 2usize, size: 1usize }];
+        let rhs: Array<SymbolId, 3> = [.nonterminal(0u16), .nonterminal(0u16), .byte(97u8)];
+        let bytes = Array<u8, 5>.from_repeat(97u8);
+        let f = Forest<.A = A, .allocator = allocator>.parse(0u16, grammar.as_slice(), rhs.as_slice(), bytes.as_slice())!;
+        assert(f.verify_invariants() and f.accepted());
+        let result = f.trees()!;
+        result.unwrap()
+    }
+}
+
+struct Sentence {
+    bytes: Array<u8, 8>,
+    len: usize,
+}
+
+impl Draw for Sentence {
+    fn draw() -> #Random !TestErr Self {
+        let input = Array<u8, 8>.from_repeat(97u8);
+        for i in 0usize..8usize {
+            if Random()# % 3u64 == 0u64 {
+                input[i].* = 98u8;
+            }
+        }
+        Self { bytes: input, len: (Random()# % 9u64).as(usize) }
+    }
+}
+
+struct Packed {
+    valid: bool,
+}
+
+impl NaiveOracle<Sentence, u64> for Packed {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, s: *Sentence) -> u64 {
+        let grammar: Array<Rule, 3> =
+            [
+                Rule { head: 0u16, offset: 0usize, size: 2usize },
+                Rule { head: 0u16, offset: 2usize, size: 1usize },
+                Rule { head: 0u16, offset: 3usize, size: 3usize },
+            ];
+        let rhs: Array<SymbolId, 6> = [.nonterminal(0u16), .nonterminal(0u16), .byte(97u8), .byte(98u8), .nonterminal(0u16), .byte(97u8)];
+        let f = Forest.parse(0u16, grammar.as_slice(), rhs.as_slice(), s.bytes.as_slice().slice(0usize, s.len.*).unwrap());
+        let trees = f.trees().unwrap();
+        self.valid.* = f.verify_invariants() and f.accepted() == (trees != 0u64);
+        trees
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+fn naive(bytes: Slice<u8>, i: usize, j: usize) -> u64 {
+    return 0u64 while i == j;
+    return if bytes[i].* == 97u8 { 1u64 } else { 0u64 } while i + 1usize == j;
+    var sum = 0u64;
+    if bytes[i].* == 98u8 and bytes[j - 1usize].* == 97u8 {
+        sum += naive(bytes, i + 1usize, j - 1usize);
+    }
+    for k in (i + 1usize)..j {
+        sum += naive(bytes, i, k) * naive(bytes, k, j);
+    }
+    sum
+}
+
+struct Recur {
+    valid: bool,
+}
+
+impl NaiveOracle<Sentence, u64> for Recur {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, s: *Sentence) -> u64 {
+        let count = naive(s.bytes.as_slice(), 0usize, s.len.*);
+        self.valid.* = s.len.* > 0usize or count == 0u64;
+        count
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+pub fn run() -> u64 {
+    assert(Type.size_of(Shape) == Type.size_of(?Shape));
+    let scratch = scratch_bytes(262144usize);
+    assert(check_allocators(Fixture, scratch.as_slice()).unwrap() > 0usize);
+    assert(check_oracle(Packed, Recur, Sentence, u64, .seed = 68u64, .label = "ALG-068").unwrap() matches null);
+    let value = Fixture.run();
+    assert(value == EXPECTED);
+    value
+}
+
+test small {
+    assert(run() == 14u64);
+}
+
+test nullable {
+    let grammar: Array<Rule, 3> =
+        [
+            Rule { head: 0u16, offset: 0usize, size: 2usize },
+            Rule { head: 1u16, offset: 0usize, size: 0usize },
+            Rule { head: 1u16, offset: 2usize, size: 1usize },
+        ];
+    let rhs: Array<SymbolId, 3> = [.nonterminal(1u16), .nonterminal(1u16), .byte(97u8)];
+    let bytes: Array<u8, 1> = [97];
+    let f = Forest.parse(0u16, grammar.as_slice(), rhs.as_slice(), bytes.as_slice());
+    assert(f.trees().unwrap() == 2u64 and f.verify_invariants());
+    let g = Forest.parse(1u16, grammar.as_slice(), rhs.as_slice(), bytes.as_slice());
+    let top = g.root<g.ref>(0usize).unwrap();
+    let pair = g.branch<g.ref>(top, 0usize).unwrap();
+    let slice = g.terminal<g.ref>(pair.right, bytes.as_slice()).unwrap();
+    assert(slice[0usize] == bytes[0usize]);
+    let cycles: Array<Rule, 2> = [Rule { head: 1u16, offset: 0usize, size: 1usize }, Rule { head: 1u16, offset: 0usize, size: 0usize }];
+    let c = Forest.parse(1u16, cycles.as_slice(), rhs.as_slice(), Slice<u8>.empty());
+    assert(c.accepted() and (c.trees() matches null));
+}

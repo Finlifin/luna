@@ -1,0 +1,340 @@
+use alg_091.{Action, Event, Packet, Raft, RaftEnv, RaftErr, Role, Rpc}
+use gc_harness.{Draw, NaiveOracle, check_oracle}
+use prng.{Random, Xoshiro256PlusPlus}
+use property_test.TestErr;
+use std.prelude.*;
+
+const STEPS: usize = 30000usize;
+const SEED: u64 = 91u64;
+
+-- All random choices live in the recorded draw, including the per-RPC
+-- drop bits. Deleting a step during shrinking consumes no fresh randomness.
+struct Fault {
+    roll: usize,
+    node: usize,
+    selector: usize,
+    noise: u64,
+    value: u64,
+    left: u8,
+}
+
+impl Draw for Fault {
+    fn draw() -> #Random !TestErr Self {
+        Self {
+            roll: (Random()# % 1000u64).as(usize),
+            node: (Random()# % 7u64).as(usize),
+            selector: Random()#.as(usize),
+            noise: Random()#,
+            value: Random()#,
+            left: (Random()# % 126u64 + 1u64).as(u8),
+        }
+    }
+}
+
+struct Stats {
+    elected: usize,
+    applied: usize,
+    sent: usize,
+    lost: usize,
+    one_way: usize,
+    two_way: usize,
+    reordered: usize,
+    crashed: usize,
+    restarted: usize,
+    snapshots: usize,
+    clients: usize,
+    changes: usize,
+}
+
+derive Clone, Copy, Eq for Stats;
+
+struct Ballot {
+    term: u64,
+    vote: ?usize,
+}
+
+derive Clone, Copy for Ballot;
+
+struct Link {
+    now: u64,
+    left: u8,
+    symmetric: bool,
+    noise: u64,
+    valid: bool,
+    ballots: Array<Ballot, 7>,
+    stats: Stats,
+}
+
+impl Link {
+    fn new() -> Self {
+        Self {
+            now: 0u64,
+            left: 0u8,
+            symmetric: false,
+            noise: 0u64,
+            valid: true,
+            ballots: Array<Ballot, 7>.from_repeat(Ballot { term: 0u64, vote: null }),
+            stats: Stats {
+                elected: 0usize,
+                applied: 0usize,
+                sent: 0usize,
+                lost: 0usize,
+                one_way: 0usize,
+                two_way: 0usize,
+                reordered: 0usize,
+                crashed: 0usize,
+                restarted: 0usize,
+                snapshots: 0usize,
+                clients: 0usize,
+                changes: 0usize,
+            },
+        }
+    }
+
+    fn pass(*self, packet: Packet) -> u64 {
+        let group = self.left.*'bitvec;
+        let from = group[packet.from] == 1;
+        let to = group[packet.to] == 1;
+        if from != to and (self.symmetric.* or from) {
+            if self.symmetric.* {
+                self.stats.two_way.* += 1usize;
+            } else {
+                self.stats.one_way.* += 1usize;
+            }
+            return 0u64;
+        }
+        let bits = self.noise.*'bitvec;
+        self.noise.* = (bits[0..4] ++ bits[4..64]).as(u64);
+        if not bits[0..4].any() {
+            self.stats.lost.* += 1usize;
+            return 0u64;
+        }
+        1u64
+    }
+
+    fn handle(*self, event: Event) -> u64 {
+        event match {
+            .clock => return self.now.*,
+            .delay(node) => return 140u64 + 23u64 * node.as(u64),
+            .send(packet) => {
+                self.stats.sent.* += 1usize;
+                let saved = self.ballots[packet.from].*;
+                if packet.term != saved.term {
+                    self.valid.* = false;
+                }
+                if packet.rpc matches Rpc.vote {
+                    if saved.vote == null or saved.vote.unwrap() != packet.to {
+                        self.valid.* = false;
+                    }
+                }
+                return self.pass(packet);
+            },
+            .receive(packet) => return self.pass(packet),
+            .persist { node: node, change: kind } => {
+                kind match {
+                    .ballot { term: term, vote: vote } => {
+                        let prior = self.ballots[node].*;
+                        if term < prior.term or (term == prior.term and prior.vote != null and vote != prior.vote) {
+                            self.valid.* = false;
+                        }
+                        self.ballots[node].* = Ballot { term: term, vote: vote }
+                    },
+                    .snapshot(_) => self.stats.snapshots.* += 1usize,
+                    _ => (),
+                }
+            },
+            .elected { node: node, term: term } => {
+                self.stats.elected.* += 1usize;
+                let saved = self.ballots[node].*;
+                if term != saved.term or saved.vote == null or saved.vote.unwrap() != node {
+                    self.valid.* = false;
+                }
+            },
+            .applied { node: _, index: _, entry: entry } => {
+                self.stats.applied.* += 1usize;
+                entry.op match {
+                    .store(_) => self.stats.clients.* += 1usize,
+                    .stable(_) => self.stats.changes.* += 1usize,
+                    _ => (),
+                }
+            },
+        }
+        1u64
+    }
+}
+
+struct Reject {}
+
+impl HandleError<RaftErr, bool> for Reject {
+    fn handle_error(*self, err: RaftErr) -> bool {
+        err match {
+            .NotLeader { node: _, term: _ } => false,
+            .Reconfiguring => false,
+            _ => abort(),
+        }
+    }
+}
+
+const REJECT: Reject = Reject {}
+
+struct Engine {
+    db: Raft,
+    link: Link,
+}
+
+impl Engine {
+    fn target(*self, fallback: usize) -> usize {
+        var top = 0u64;
+        var leader = fallback;
+        for i in 0usize..7usize {
+            let role? = self.db.role(i) else { continue; }
+            if role == Role.leader and self.db.term(i).unwrap() > top {
+                leader = i;
+                top = self.db.term(i).unwrap();
+            }
+        }
+        leader
+    }
+
+    fn choose(*self, f: *Fault) -> Action {
+        let r = f.roll.*;
+        let id = f.node.*;
+        if r < 800usize {
+            if self.db.pending() > 1usize and f.selector.* % self.db.pending() != 0usize {
+                self.link.stats.reordered.* += 1usize;
+            }
+            return Action.deliver(f.selector.*);
+        }
+        return Action.poll(id) while r < 920usize;
+        return Action.propose { node: self.target(id), value: f.value.* } while r < 935usize;
+        if r < 940usize {
+            let masks: Array<u8, 3> = [31, 124, 127];
+            return Action.change { node: self.target(id), mask: masks[f.selector.* % 3usize].* }
+        }
+        return Action.compact(id) while r < 950usize;
+        if r < 955usize {
+            if self.db.role(id) != null {
+                self.link.stats.crashed.* += 1usize;
+            }
+            return Action.crash(id);
+        }
+        if r < 968usize {
+            if self.db.role(id) == null {
+                self.link.stats.restarted.* += 1usize;
+            }
+            return Action.restart(id);
+        }
+        if r < 976usize {
+            self.link.left.* = f.left.*;
+            self.link.symmetric.* = r < 972usize;
+        } else if r < 990usize {
+            self.link.left.* = 0u8;
+        }
+        Action.poll(id)
+    }
+}
+
+impl NaiveOracle<Fault, u8> for Engine {
+    fn initial() -> Self = Self { db: Raft.new(7usize, 31u8).unwrap(), link: Link.new() }
+
+    fn apply(*self, f: *Fault) -> u8 {
+        self.link.now.* += 1u64;
+        self.link.noise.* = f.noise.*;
+        let action = self.choose(f);
+        let link = self.link;
+        let reply = self.db.step(action)# {
+            RaftEnv(e) => link.handle(e),
+        }
+        let _ = reply.use(REJECT)!;
+        var live = BitVec<8>.zero();
+        for i in 0usize..7usize {
+            if self.db.role(i) != null {
+                live[i] = 1;
+            }
+        }
+        live.as(u8)
+    }
+
+    fn verify_invariants(*self) -> bool = self.link.valid.* and self.db.verify_invariants();
+}
+
+-- Independent fault controller. Network loss and in-flight messages
+-- have no authority to bring a failed process back to life.
+struct Processes {
+    live: Array<bool, 7>,
+    running: usize,
+}
+
+impl NaiveOracle<Fault, u8> for Processes {
+    fn initial() -> Self = Self { live: Array<bool, 7>.from_repeat(true), running: 7usize }
+
+    fn apply(*self, f: *Fault) -> u8 {
+        if f.roll.* >= 950usize and f.roll.* < 968usize {
+            let up = f.roll.* >= 955usize;
+            if self.live[f.node.*].* != up {
+                if up {
+                    self.running.* += 1usize;
+                } else {
+                    self.running.* -= 1usize;
+                }
+                self.live[f.node.*].* = up;
+            }
+        }
+        var live = BitVec<8>.zero();
+        for i in 0usize..7usize {
+            if self.live[i].* {
+                live[i] = 1;
+            }
+        }
+        live.as(u8)
+    }
+
+    fn verify_invariants(*self) -> bool {
+        var count = 0usize;
+        for i in 0usize..7usize {
+            if self.live[i].* {
+                count += 1usize;
+            }
+        }
+        self.running.* == count
+    }
+}
+
+fn replay() -> Engine {
+    let engine = Engine.as(NaiveOracle<Fault, u8>).initial();
+    let rng = Xoshiro256PlusPlus.from_seed(SEED);
+    let source = rng.ref;
+    for index in 0usize..STEPS {
+        let step = Fault.as(Draw).draw()# {
+            Random() => source.next_u64(),
+        }
+        let item = step.unwrap();
+        let _ = engine.apply(item.ref);
+        assert(engine.verify_invariants());
+    }
+    engine
+}
+
+fn compare() {
+    assert(Type.size_of(Reject) == 0usize);
+    let failure = check_oracle(Engine, Processes, Fault, u8, .label = "ALG-091", .seed = SEED, .steps = STEPS, .max_shrink_steps = 256usize).unwrap();
+    assert(failure matches null);
+}
+
+test deterministic_failure_schedule {
+    let first = replay();
+    let second = replay();
+    let metrics = first.link.stats;
+    assert(metrics == second.link.stats);
+    assert(metrics.one_way > 0usize and metrics.two_way > 0usize and metrics.lost > 0usize and metrics.reordered > 0usize);
+    assert(metrics.crashed > 0usize and metrics.restarted > 0usize and metrics.elected > 1usize);
+    assert(metrics.clients > 0usize and metrics.applied > 0usize and metrics.snapshots > 0usize and metrics.changes > 0usize);
+    assert(first.db.committed() == second.db.committed());
+    for index in 1usize..(first.db.committed() + 1usize) {
+        assert(first.db.slot(index).unwrap() == second.db.slot(index).unwrap());
+    }
+    for i in 0usize..7usize {
+        assert(first.db.state(i) == second.db.state(i));
+        assert(first.db.term(i) == second.db.term(i) and first.db.role(i) == second.db.role(i));
+    }
+}

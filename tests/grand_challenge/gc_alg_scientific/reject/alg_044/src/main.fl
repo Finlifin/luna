@@ -1,0 +1,14 @@
+use gc_alg_scientific.{LowerCsc, SparseCholesky}
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let col: Array<usize, 2> = [0, 1];
+    let row: Array<usize, 1> = [0];
+    let val: Array<f64, 1> = [1];
+    let a = LowerCsc { offsets: col.as_slice(), rows: row.as_slice(), values: val.as_slice() }
+    let first = SparseCholesky.analyze(a).unwrap();
+    let second = SparseCholesky.analyze(a).unwrap();
+    let foreign = first.column<first.ref>(0usize).unwrap();
+    let _ = second.original(foreign);
+    0i32
+}

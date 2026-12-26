@@ -1,0 +1,14 @@
+use gc_alg_reasoning.{Expr, Inference, emit_diag, spend_fuel}
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let p = Inference.new();
+    let q = Inference.new();
+    let code: Array<Expr, 1> = [.integer];
+    let result = p.infer<p.ref>(code.as_slice())# {
+        emit_diag(problem) => abort(),
+        spend_fuel() => true,
+    }
+    let _ = q.shape(result.unwrap());
+    0i32
+}

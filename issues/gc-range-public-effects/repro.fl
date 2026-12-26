@@ -1,0 +1,41 @@
+use std.mem.{Id, alloc_effect}
+use std.prelude.*;
+
+struct Bag
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    data: Vec<usize, .A = A, .allocator = allocator>,
+}
+
+impl Bag<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    spec fn growing(*self, a: *A) -> MemoryEffect {
+        modify(self) and alloc_effect(a) and kill(self.data.storage_view())
+    }
+
+    pub fn append(*self, n: usize) -> !AllocErr void
+    where
+        quote owner: *Bag<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        outcomes self.growing(alloc),
+    {
+        self.data.try_push(n)
+    }
+
+    pub fn write(*self, n: usize) -> !AllocErr void
+    where
+        quote owner: *Bag<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        outcomes self.growing(alloc),
+    {
+        self.append<owner>(n)
+    }
+}
+
+test delegated_append {
+    let b = Bag { data: Vec<usize>.new() }
+    b.write<b.ref>(7usize).unwrap();
+    assert(b.data[0usize].* == 7usize);
+}

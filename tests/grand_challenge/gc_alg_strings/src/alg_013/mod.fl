@@ -1,0 +1,98 @@
+use alg_012.LcpIndex;
+use alg_014.LyndonArray;
+use std.prelude.*;
+
+pub use suite.{EXPECTED, run}
+
+pub struct Run {
+    pub start: usize,
+    pub end: usize,
+    pub period: usize,
+}
+
+derive Clone, Copy, Debug, Eq for Run;
+
+impl Run {
+    pub fn window(self, input: Slice<u8>) -> &input ?Slice<u8>
+    where
+        outcomes read(input) and system(),
+    {
+        input.slice(self.start, self.end)
+    }
+}
+
+pub inline effect on_run(value: Run);
+
+-- Retain the reversed bytes for the order test at a right mismatch.
+-- No borrow of the caller's text survives construction.
+pub struct Runs
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    backward: Vec<u8, .A = A, .allocator = allocator>,
+    roots: LyndonArray<.A = A, .allocator = allocator>,
+    prefixes: LcpIndex<.A = A, .allocator = allocator>,
+    suffixes: LcpIndex<.A = A, .allocator = allocator>,
+}
+
+impl Runs<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn try_build(input: Slice<u8>) -> !AllocErr Self {
+        let n = input.len();
+        let backward = Vec<u8, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        for i in 0usize..n {
+            backward.try_push(input[n - i - 1usize].*)!;
+        }
+        let suffixes = LcpIndex<.A = A, .allocator = alloc>.try_build(backward.as_slice())!;
+        let prefixes = LcpIndex<.A = A, .allocator = alloc>.try_build(input)!;
+        let roots = LyndonArray<.A = A, .allocator = alloc>.try_build(input)!;
+        Self { backward: backward, roots: roots, prefixes: prefixes, suffixes: suffixes }
+    }
+
+    pub fn build(input: Slice<u8>) -> !DecideAllocErr(alloc) Self = deliver_alloc<alloc>(Self.try_build(input));
+
+    pub fn verify_invariants(*self) -> bool {
+        let n = self.backward.len();
+        self.roots.len() == n
+            and self.prefixes.len() == n
+            and self.suffixes.len() == n
+            and self.roots.verify_invariants()
+            and self.prefixes.verify_invariants()
+            and self.suffixes.verify_invariants()
+    }
+
+    {-
+        For each order a maximal repetition has one Lyndon rotation of
+        its primitive period. Keep the first occurrence (left < p) and
+        the order in which the suffix after the run is smaller than
+        its shift by p. At end of input use ascending order only.
+        This assigns exactly one emitter per run, without a hash set.
+    -}
+    fn candidate(*self, i: usize, p: usize, descending: bool) -> ?Run {
+        let n = self.backward.len();
+        let j = i + p;
+        return null while j == n;
+        let left = self.suffixes.lcp(n - i, n - j).unwrap();
+        return null while left >= p;
+        let right = self.prefixes.lcp(i, j).unwrap();
+        return null while right < p - left;
+        let end = j + right;
+        let k = n - end;
+        let reverse = end < n and self.backward[k - 1usize].* > self.backward[k + p - 1usize].*;
+        return null while descending != reverse;
+        Run { start: i - left, end: end, period: p }
+    }
+
+    pub inline fn visit(*self) -> #on_run void {
+        for i in 0usize..self.roots.len() {
+            let (up, down) = self.roots.get(i).unwrap();
+            if self.candidate(i, up, false) is value? do {
+                on_run(value)#;
+            }
+            if self.candidate(i, down, true) is value? do {
+                on_run(value)#;
+            }
+        }
+    }
+}

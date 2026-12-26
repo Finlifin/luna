@@ -1,0 +1,249 @@
+use std.prelude.*;
+pub use suite.{EXPECTED, run}
+
+-- a*x + b*y <= c. A zero normal is a constant proposition.
+pub struct Constraint {
+    pub a: i32,
+    pub b: i32,
+    pub c: i32,
+}
+
+derive Clone, Copy for Constraint;
+
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum Kernel {
+    empty: 0,
+    unbounded: 1,
+    bounded: 2,
+}
+
+impl Clone for Kernel {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for Kernel {}
+
+impl Kernel {
+    pub pure fn code(self) -> u8 = self'bitvec.as(u8);
+}
+
+pub struct Point {
+    pub x: i128,
+    pub y: i128,
+    pub den: i128,
+}
+
+derive Clone, Copy for Point;
+
+-- Every finite extreme point is a ratio of signed 2x2 determinants
+-- with integral denominator >= 1. Its absolute coordinates are at
+-- most 2^63. The extra unit makes contact an exact infinity test.
+const BOX: i128 = 9223372036854775809i128;
+
+struct Line {
+    a: i128,
+    b: i128,
+    c: i128,
+}
+
+derive Clone, Copy for Line;
+
+pure fn positive(x: i128) -> result: i128
+where
+    requires x >= -2147483648i128 and x <= 2147483648i128,
+    ensures result >= 0i128,
+{
+    if x < 0i128 { -x } else { x }
+}
+
+impl Line {
+    pure fn from(edge: Constraint) -> Self = Self { a: edge.a.as(i128), b: edge.b.as(i128), c: edge.c.as(i128) }
+    pure fn upper(self) -> bool = self.b > 0i128 or (self.b == 0i128 and self.a > 0i128);
+    pure fn cross(self, other: Self) -> i128 = self.a * other.b - self.b * other.a;
+    pure fn same(self, other: Self) -> bool = self.upper() == other.upper() and self.cross(other) == 0i128;
+
+    pure fn before(self, other: Self) -> bool {
+        if self.upper() != other.upper() {
+            return self.upper();
+        }
+        let det = self.cross(other);
+        if det != 0i128 {
+            return det > 0i128;
+        }
+        self.c * (positive(other.a) + positive(other.b)) < other.c * (positive(self.a) + positive(self.b))
+    }
+
+    pure fn contains(self, p: Point) -> bool = self.a * p.x + self.b * p.y <= self.c * p.den;
+
+    pure fn meet(self, other: Self) -> ?Point {
+        let d = self.cross(other);
+        return null while d <= 0i128;
+        Point { x: self.c * other.b - self.b * other.c, y: self.a * other.c - self.c * other.a, den: d }
+    }
+}
+
+-- Compare homogeneous points without multiplying a large box numerator
+-- by a large determinant. A common corner lies on both supporting lines.
+pure fn outside(a: Line, b: Line, probe: Line) -> bool {
+    let p? = a.meet(b) else { return true; }
+    not probe.contains(p)
+}
+
+pure fn boundary(p: Point) -> BitVec<4> {
+    let edge = BOX * p.den;
+    var mask = BitVec<4>.zero();
+    if p.x == edge {
+        mask[0] = 1;
+    }
+    if p.x == -edge {
+        mask[1] = 1;
+    }
+    if p.y == edge {
+        mask[2] = 1;
+    }
+    if p.y == -edge {
+        mask[3] = 1;
+    }
+    mask
+}
+
+pub struct HalfPlanes
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private kind: Kernel,
+    private sides: BitVec<4>,
+    private vertices: Vec<Point, .A = A, .allocator = allocator>,
+}
+
+impl HalfPlanes<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn solve(input: Slice<Constraint>) -> !DecideAllocErr(alloc) Self = deliver_alloc<alloc>(Self.try_solve(input));
+
+    pub fn try_solve(input: Slice<Constraint>) -> !AllocErr Self {
+        return error AllocErr.InvalidLayout while input.len() > usize.MAX - 4usize;
+        let n = input.len() + 4usize;
+        let lines = Vec<Line, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        var result = Self { kind: Kernel.empty, sides: BitVec<4>.zero(), vertices: Vec<Point, .A = A, .allocator = alloc>.new() }
+        for i in 0usize..input.len() {
+            let l = Line.from(input[i].*);
+            if l.a == 0i128 and l.b == 0i128 {
+                return result while l.c < 0i128;
+                continue;
+            }
+            lines.try_push(l)!;
+        }
+        lines.try_push(Line { a: 1i128, b: 0i128, c: BOX })!;
+        lines.try_push(Line { a: 0i128, b: 1i128, c: BOX })!;
+        lines.try_push(Line { a: -1i128, b: 0i128, c: BOX })!;
+        lines.try_push(Line { a: 0i128, b: -1i128, c: BOX })!;
+        let m = lines.len();
+        let work = Vec<Line, .A = A, .allocator = alloc>.try_with_capacity(m)!;
+        for i in 0usize..m {
+            work.try_push(lines[i].*)!;
+        }
+        var width = 1usize;
+        while width < m {
+            var start = 0usize;
+            while start < m {
+                let mid = (start + width).min(m);
+                let end = (mid + width).min(m);
+                var i = start;
+                var j = mid;
+                for k in start..end {
+                    if i < mid and (j == end or lines[i].*.before(lines[j].*)) {
+                        work[k].* = lines[i].*;
+                        i += 1usize;
+                    } else {
+                        work[k].* = lines[j].*;
+                        j += 1usize;
+                    }
+                }
+                start = end;
+            }
+            for i in 0usize..m {
+                lines[i].* = work[i].*;
+            }
+            width *= 2usize;
+        }
+
+        -- Reuse the merge buffer as a deque. Keep equality at every
+        -- clipping test: several adjacent intersections may coincide.
+        var lo = 0usize;
+        var hi = 0usize;
+        for i in 0usize..m {
+            let l = lines[i].*;
+            continue while i > 0usize and lines[i - 1usize].*.same(l);
+            while hi >= lo + 2usize and outside(work[hi - 2usize].*, work[hi - 1usize].*, l) {
+                hi -= 1usize;
+            }
+            while hi >= lo + 2usize and outside(work[lo].*, work[lo + 1usize].*, l) {
+                lo += 1usize;
+            }
+            return result while hi > lo and work[hi - 1usize].*.cross(l) <= 0i128;
+            work[hi].* = l;
+            hi += 1usize;
+        }
+        while hi >= lo + 3usize and outside(work[hi - 2usize].*, work[hi - 1usize].*, work[lo].*) {
+            hi -= 1usize;
+        }
+        while hi >= lo + 3usize and outside(work[lo].*, work[lo + 1usize].*, work[hi - 1usize].*) {
+            lo += 1usize;
+        }
+        return result while hi < lo + 3usize or work[hi - 1usize].*.cross(work[lo].*) <= 0i128;
+        result.kind = Kernel.bounded;
+        result.vertices.try_reserve(hi - lo)!;
+
+        for i in lo..hi {
+            let j = if i + 1usize == hi { lo } else { i + 1usize }
+            let p = work[i].*.meet(work[j].*).unwrap();
+            result.sides = result.sides or boundary(p);
+            if i > lo and work[i - 1usize].a.* * p.x + work[i - 1usize].b.* * p.y == work[i - 1usize].c.* * p.den {
+                continue;
+            }
+            result.vertices.try_push(p)!;
+        }
+        if result.vertices.len() > 1usize {
+            let last = result.vertices[result.vertices.len() - 1usize].*;
+            let next = work[lo + 1usize].*;
+            let initial = work[lo].*;
+            if initial.a * last.x + initial.b * last.y == initial.c * last.den and next.a * last.x + next.b * last.y == next.c * last.den {
+                let _ = result.vertices.pop();
+            }
+        }
+        if result.sides != 0 {
+            result.kind = Kernel.unbounded;
+        }
+        result
+    }
+
+    pub fn contacts(*self) -> BitVec<4> = self.sides.*;
+    pub fn classify(*self) -> Kernel = self.kind.*;
+    pub fn witness(*self) -> ?Point = self.vertices.get(0usize);
+
+    pub fn polygon(*self) -> &self.vertices.buffer() ?Slice<Point> {
+        return null while self.kind.*.code() != Kernel.bounded.code();
+        self.vertices.as_slice()
+    }
+
+    pub fn verify_invariants(*self, constraints: Slice<Constraint>) -> bool {
+        if self.kind.*.code() == Kernel.empty.code() {
+            return self.vertices.len() == 0usize;
+        }
+        var touches = false;
+        for i in 0usize..self.vertices.len() {
+            let p = self.vertices[i].*;
+            return false while p.den <= 0i128;
+            if boundary(p) != 0 {
+                touches = true;
+            }
+            for j in 0usize..constraints.len() {
+                return false while not Line.from(constraints[j].*).contains(p);
+            }
+        }
+        self.vertices.len() > 0usize and touches == (self.kind.*.code() == Kernel.unbounded.code())
+    }
+}

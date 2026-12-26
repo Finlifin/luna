@@ -1,0 +1,150 @@
+use alg_041.{ConvergenceTimeoutErr, DenseView, Francis}
+use builtin.math;
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+-- p(t)=(t²+1)(t-1)(t-2). Compare its values at three integers.
+pure comptime fn reference() -> u64 {
+    var word = 0u64;
+    for x in 3..6 {
+        word = 1000u64 * word + ((x * x + 1) * (x - 1) * (x - 2)).as(u64);
+    }
+    word
+}
+
+pub const EXPECTED: u64 = reference();
+
+struct Fixture {}
+
+fn evaluate() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    -- A permuted companion embedded in a block with leading dimension 5.
+    let data: Array<f64, 20> = [99, 0, 0, 1, 0, 99, -2, 3, 3, -3, 99, 0, 0, 0, 1, 99, 0, 1, 0, 0];
+    let outer = DenseView.packed(data.as_slice(), 4usize, 5usize);
+    let a = outer.submatrix(0usize, 1usize, 4usize, 4usize).unwrap();
+    let f =
+        Francis<.A = A, .allocator = alloc>.try_solve(a, 128usize)! {
+            ConvergenceTimeoutErr.Shape => abort(),
+            ConvergenceTimeoutErr.Numerical => abort(),
+            ConvergenceTimeoutErr.IterationLimit => abort(),
+        }!;
+    assert(f.verify_invariants(a, 0.00000001f64) and f.iterations() > 0usize);
+    var word = 0u64;
+    for t in 3usize..6usize {
+        var re = 1.0f64;
+        var im = 0.0f64;
+        for k in 0usize..4usize {
+            let z = f.eigenvalue(k).unwrap();
+            let p = t.as(f64) - z.real;
+            let next = re * p + im * z.imag;
+            im = im * p - re * z.imag;
+            re = next;
+        }
+        assert(math.abs(im) < 0.0000001f64);
+        word = 1000u64 * word + (re + 0.5f64).as(u64);
+    }
+    word
+}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(evaluate<A, allocator>())
+    }
+}
+
+struct Step {
+    a: u64,
+    b: u64,
+    c: u64,
+}
+
+impl Draw for Step {
+    fn draw() -> #Random !TestErr Self {
+        Self { a: 1u64 + Random()# % 5u64, b: 6u64 + Random()# % 5u64, c: 11u64 + Random()# % 5u64 }
+    }
+}
+
+struct Iteration {
+    valid: bool,
+}
+
+impl NaiveOracle<Step, u64> for Iteration {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, v: *Step) -> u64 {
+        let a = v.a.*.as(f64);
+        let b = v.b.*.as(f64);
+        let c = v.c.*.as(f64);
+        let data: Array<f64, 9> = [a + b + c, -(a * b + a * c + b * c), a * b * c, 1, 0, 0, 0, 1, 0];
+        let shape = DenseView.packed(data.as_slice(), 3usize, 3usize);
+        let f = Francis.solve(shape, 120usize).unwrap();
+        self.valid.* = f.verify_invariants(shape, 0.00000001f64);
+        var out = 0u64;
+        for k in 0usize..3usize {
+            let z = f.eigenvalue(k).unwrap();
+            let j = (0.5f64 + z.real).as(u64);
+            if math.abs(z.imag) > 0.00000001f64 or math.abs(j.as(f64) - z.real) > 0.00000001f64 {
+                self.valid.* = false;
+            }
+            out += j * j * j;
+        }
+        out
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct Newton {
+    valid: bool,
+}
+
+impl NaiveOracle<Step, u64> for Newton {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, v: *Step) -> u64 {
+        let x = v.a.*;
+        let y = v.b.*;
+        let z = v.c.*;
+        let s = x + y + z;
+        let p = x * y + y * z + z * x;
+        let total = s * s * s + 3u64 * x * y * z - 3u64 * s * p;
+        self.valid.* = total == x * x * x + y * y * y + z * z * z;
+        total
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+pub fn run() -> u64 {
+    let storage = scratch_bytes(32768usize);
+    assert(check_allocators(Fixture, storage.as_slice()).unwrap() > 0usize);
+    assert(check_oracle(Iteration, Newton, Step, u64, .label = "ALG-041", .seed = 41u64).unwrap() matches null);
+    let value: u64 = Fixture.run();
+    assert(value == EXPECTED);
+    value
+}
+
+test compare_implicit_shifts_with_characteristic_polynomials {
+    assert(run() == 20102312u64);
+}
+
+test real_complex_deflation_and_budget {
+    let a: Array<f64, 9> = [0, -2, 3, 2, 0, 1, 0, 0, 7];
+    let block = DenseView.packed(a.as_slice(), 3usize, 3usize);
+    let s = Francis.solve(block, 0usize).unwrap();
+    assert(s.verify_invariants(block, 0.00000001f64));
+    assert(math.abs(s.eigenvalue(0usize).unwrap().imag - 2.0f64) < 0.000001f64);
+    assert(math.abs(s.eigenvalue(2usize).unwrap().real - 7.0f64) < 0.000001f64);
+    assert(s.eigenvalue(3usize) matches null);
+    a[7usize].* = 1.0f64;
+    assert(Francis.solve(block, 0usize) matches error ConvergenceTimeoutErr.IterationLimit);
+    assert(block.submatrix(0usize, 1usize, 3usize, 3usize) matches null);
+    let invalid = DenseView { data: a.as_slice(), rows: 3usize, cols: 3usize, row_stride: usize.MAX, col_stride: 2usize }
+    assert(Francis.solve(invalid, 1usize) matches error ConvergenceTimeoutErr.Shape);
+}

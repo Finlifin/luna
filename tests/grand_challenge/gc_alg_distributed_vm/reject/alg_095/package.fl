@@ -1,0 +1,8 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.tests",
+    name: "gc_reject_alg_095",
+    version: "0.1.0",
+    entry: "src/main.fl",
+    implicit_prelude: false,
+    dependencies: { std: { namespace: "lang.flurry" }, gc_alg_distributed_vm: { path: "../.." } },
+}

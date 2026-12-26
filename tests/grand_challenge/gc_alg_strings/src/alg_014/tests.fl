@@ -1,0 +1,37 @@
+use alg_014.{EXPECTED, Factors, LyndonArray, minimum_rotation, run}
+use gc_harness.{Digest256, TraceDigest, expected_digest}
+use std.prelude.*;
+
+test cross_phase_trace {
+    const EXPECTED_DIGEST: Digest256 = expected_digest([EXPECTED]);
+    let trace = TraceDigest.new();
+    trace.record(run());
+    let actual = trace.finish();
+    for i in 0usize..32usize {
+        assert(actual[i].* == EXPECTED_DIGEST[i].*);
+    }
+}
+
+test unicode_factors_and_rotation {
+    let factors = Factors.new("一苹果苹果");
+    assert(factors.next().unwrap() == "一苹果苹果");
+    assert(factors.next() == null);
+    let repeated = Factors.new("àéàé");
+    assert(repeated.next().unwrap() == "àé");
+    assert(repeated.next().unwrap() == "àé");
+    assert(repeated.next() == null);
+    assert(minimum_rotation("éàéà") == 2u64);
+    assert(minimum_rotation("") == 0u64);
+    let empty = Factors.new("");
+    assert(empty.next() == null);
+}
+
+test repeated_suffix_prefixes {
+    let input = Array<u8, 1024>.from_repeat(255u8);
+    let array = LyndonArray.build(input.as_slice());
+    assert(array.verify_invariants() and array.get(1024usize) == null);
+    for i in 0usize..input.len() {
+        let (up, down) = array.get(i).unwrap();
+        assert(up == 1usize and down == 1usize);
+    }
+}

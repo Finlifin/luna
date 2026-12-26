@@ -1,0 +1,23 @@
+use std.prelude.*;
+
+fn store(comptime reserved: bool, data: *Vec<u64>) {
+    inline if reserved {
+        data[0usize].* = 9u64;
+    } else {
+        data.push(9u64);
+    }
+}
+
+fn change(data: *Vec<u64>)
+where
+    outcomes modify(data, data.buffer()) and system(),
+{
+    store(true, data);
+}
+
+test exact {
+    let data = Vec<u64>.new();
+    data.push(1u64);
+    change(data.ref);
+    assert(data[0usize].* == 9u64);
+}

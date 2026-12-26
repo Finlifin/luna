@@ -1,0 +1,609 @@
+use journal.Journal;
+use std.mem.{alloc_effect, deliver_domain_alloc}
+use std.prelude.*;
+use types.{Node, valid_mask, with_node}
+pub use journal.{Command, Entry}
+pub use suite.{EXPECTED, run}
+pub use types.{Action, ClusterConfig, Event, Image, Mark, Packet, RaftEnv, RaftErr, Role, Rpc, Write}
+
+struct Decision {
+    entry: Entry,
+    state: Image,
+}
+
+derive Clone, Copy for Decision;
+
+struct Election {
+    term: u64,
+    node: usize,
+}
+
+-- An independent safety observer keeps exact committed entries even when
+-- every live log has discarded the corresponding prefix.
+pub struct Raft
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private initial: Image,
+    private replicas: Vec<Node, .A = A, .allocator = allocator>,
+    private journal: Journal<.A = A, .allocator = allocator>,
+    private network: Vec<Packet, .A = A, .allocator = allocator>,
+    private elections: Vec<Election, .A = A, .allocator = allocator>,
+    private decisions: Vec<Decision, .A = A, .allocator = allocator>,
+    private safe: bool,
+    private now: u64,
+}
+
+impl Raft<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn new(nodes: usize, voters: u8) -> !DecideAllocErr(alloc) !RaftErr Self {
+        deliver_domain_alloc<alloc>(RaftErr, Self.try_new(nodes, voters))
+    }
+
+    pub fn try_new(nodes: usize, voters: u8) -> ![AllocErr, RaftErr] Self {
+        return error RaftErr.BadMembership while nodes < 5usize or nodes > 7usize or not valid_mask(voters, nodes);
+        let image = Image.initial(voters);
+        let replicas = Vec<Node, .A = A, .allocator = alloc>.try_with_capacity(nodes)!;
+        for i in 0usize..nodes {
+            replicas.try_push(Node.new(image))!;
+        }
+        Self {
+            initial: image,
+            replicas: replicas,
+            journal: Journal<.A = A, .allocator = alloc>.new(),
+            network: Vec<Packet, .A = A, .allocator = alloc>.new(),
+            elections: Vec<Election, .A = A, .allocator = alloc>.new(),
+            decisions: Vec<Decision, .A = A, .allocator = alloc>.new(),
+            safe: true,
+            now: 0u64,
+        }
+    }
+
+    pub fn nodes(*self) -> usize = self.replicas.len();
+    pub fn pending(*self) -> usize = self.network.len();
+
+    pub fn slot(*self, index: usize) -> ?Entry {
+        return null while index == 0usize or index > self.decisions.len();
+        self.decisions[index - 1usize].entry.*
+    }
+
+    pub fn committed(*self) -> usize = self.decisions.len();
+    pub fn election_count(*self) -> usize = self.elections.len();
+
+    pub fn state(*self, id: usize) -> ?Image {
+        return null while id >= self.nodes() or not self.replicas[id].online.*;
+        self.replicas[id].state.*
+    }
+
+    pub fn role(*self, id: usize) -> ?Role {
+        return null while id >= self.nodes() or not self.replicas[id].online.*;
+        self.replicas[id].role.*
+    }
+
+    pub fn term(*self, id: usize) -> ?u64 {
+        return null while id >= self.nodes();
+        self.replicas[id].term.*
+    }
+
+    pub fn snapshot(*self, id: usize) -> ?Image {
+        return null while id >= self.nodes();
+        self.replicas[id].base.*
+    }
+
+    fn row(*self, id: usize, index: usize) -> usize {
+        (index - self.replicas[id].base.mark.index.* - 1usize) * self.nodes() + id
+    }
+
+    fn at(*self, id: usize, index: usize) -> Entry = self.journal.get(self.row(id, index));
+
+    fn mark(*self, id: usize, index: usize) -> Mark {
+        let base = self.replicas[id].base.mark.*;
+        if index == base.index { base } else { Mark { index: index, term: self.journal.term(self.row(id, index)) } }
+    }
+
+    fn last(*self, id: usize) -> Mark = self.mark(id, self.replicas[id].last.*);
+
+    fn height(*self) -> usize {
+        var height = 0usize;
+        for i in 0usize..self.nodes() {
+            height = height.max(self.replicas[i].last.* - self.replicas[i].base.mark.index.*);
+        }
+        height
+    }
+
+    -- No allocation may fail after the first externally visible event.
+    -- One action appends at most one entry, sends one broadcast or one
+    -- reply, and can expose a previously uncommitted suffix.
+    fn prepare(*self, action: Action) -> ![AllocErr, RaftErr] void {
+        let height = self.height();
+        return error RaftErr.IndexSpace while height >= 0xFFFF_FFFFusize / self.nodes();
+        var tail = 0usize;
+        for i in 0usize..self.nodes() {
+            tail = tail.max(self.replicas[i].last.*);
+            return error RaftErr.IndexSpace while self.replicas[i].term.* == 0xFFFF_FFFF_FFFF_FFFFu64;
+        }
+        let client = action match {
+            .propose { node: _, value: _ } => true,
+            .deliver(k) => {
+                if self.pending() == 0usize {
+                    false
+                } else {
+                    self.network[k % self.pending()].rpc.* match {
+                        .append { prev: _, entry: item, committed: _ } => item != null and item.unwrap().op matches Command.store(_),
+                        _ => false,
+                    }
+                }
+            },
+            _ => false,
+        }
+        self.network.try_reserve(self.nodes())!;
+        self.elections.try_reserve(1usize)!;
+        if tail >= self.decisions.len() {
+            self.decisions.try_reserve(tail + 1usize - self.decisions.len())!;
+        }
+        self.journal.reserve((height + 1usize) * self.nodes(), client)!;
+    }
+
+    fn rebuild(*self, id: usize) {
+        let node = self.replicas[id];
+        node.voters.* = node.base.config.*;
+        node.changed.* = node.base.mark.index.*;
+        for i in (node.base.mark.index.* + 1usize)..(node.last.* + 1usize) {
+            let e = self.at(id, i);
+            let config = node.voters.*.advance(e.op);
+            if config != node.voters.* {
+                node.voters.* = config;
+                node.changed.* = i;
+            }
+        }
+    }
+
+    fn reset(*self, id: usize, live: bool) {
+        let node = self.replicas[id];
+        node.follow(self.now.*);
+        node.online.* = live;
+        node.heard.* = null;
+        node.state.* = node.base.*;
+        node.matched.* = Array<usize, 7>.from_repeat(0usize);
+        node.next.* = Array<usize, 7>.from_repeat(1usize);
+        self.rebuild(id);
+    }
+
+    fn durable(*self, id: usize, change: Write) -> #RaftEnv bool {
+        let result = RaftEnv(Event.persist { node: id, change: change })#;
+        if result == 0u64 {
+            self.reset(id, false);
+            return false;
+        }
+        true
+    }
+
+    fn ballot(*self, id: usize, term: u64, vote: ?usize) -> #RaftEnv bool {
+        let allowed = self.durable(id, Write.ballot { term: term, vote: vote })#;
+        return false while not allowed;
+        self.replicas[id].term.* = term;
+        self.replicas[id].vote.* = vote;
+        true
+    }
+
+    fn append(*self, id: usize, index: usize, entry: Entry) -> #RaftEnv bool {
+        let node = self.replicas[id];
+        if index <= node.state.mark.index.* {
+            self.safe.* = false;
+            return false;
+        }
+        let allowed = self.durable(id, Write.append { index: index, entry: entry })#;
+        return false while not allowed;
+        let replace = index <= node.last.*;
+        self.journal.put(self.row(id, index), entry);
+        node.last.* = index;
+        if replace {
+            self.rebuild(id);
+        } else {
+            let next = node.voters.*.advance(entry.op);
+            if next != node.voters.* {
+                node.voters.* = next;
+                node.changed.* = index;
+            }
+        }
+        if node.role.* == Role.leader {
+            node.matched[id].* = index;
+        }
+        true
+    }
+
+    fn check_image(*self, image: Image) -> bool {
+        let i = image.mark.index;
+        return image == self.initial.* while i == 0usize;
+        i <= self.committed() and image == self.decisions[i - 1usize].state.*
+    }
+
+    fn compact(*self, id: usize, image: Image) -> #RaftEnv bool {
+        let node = self.replicas[id];
+        let cut = image.mark.index;
+        return true while cut <= node.base.mark.index.*;
+        let keep = cut <= node.last.* and self.mark(id, cut) == image.mark;
+        let allowed = self.durable(id, Write.snapshot(image))#;
+        return false while not allowed;
+        if not self.check_image(image) {
+            self.safe.* = false;
+        }
+        if keep {
+            for i in (cut + 1usize)..(node.last.* + 1usize) {
+                let suffix = self.at(id, i);
+                self.journal.put((i - cut - 1usize) * self.nodes() + id, suffix);
+            }
+        } else {
+            node.last.* = cut;
+        }
+        node.base.* = image;
+        node.state.* = image;
+        self.rebuild(id);
+        self.journal.truncate(self.height() * self.nodes());
+        true
+    }
+
+    fn apply(*self, id: usize, limit: usize) -> #RaftEnv void {
+        let node = self.replicas[id];
+        while node.state.mark.index.* < limit {
+            let index = node.state.mark.index.* + 1usize;
+            let entry = self.at(id, index);
+            let state = node.state.*.apply(entry);
+            let _ = RaftEnv(Event.applied { node: id, index: index, entry: entry })#;
+            if index == self.committed() + 1usize {
+                let before = node.state.config.*;
+                entry.op match {
+                    .joint { old: old, fresh: fresh } => {
+                        if before.fresh != null or old != before.old or not valid_mask(fresh, self.nodes()) {
+                            self.safe.* = false;
+                        }
+                    },
+                    .stable(mask) => {
+                        if before.fresh == null or before.fresh.unwrap() != mask {
+                            self.safe.* = false;
+                        }
+                    },
+                    _ => (),
+                }
+                self.decisions.try_push(Decision { entry: entry, state: state }).unwrap();
+            } else if index > self.committed() or self.decisions[index - 1usize].entry.* != entry or not self.check_image(state) {
+                self.safe.* = false;
+            }
+            node.state.* = state;
+        }
+        if node.role.* == Role.leader and not node.state.config.*.contains(id) {
+            node.follow(self.now.*);
+        }
+    }
+
+    fn send(*self, from: usize, to: usize, rpc: Rpc) -> #RaftEnv void {
+        let packet = Packet { from: from, to: to, term: self.replicas[from].term.*, rpc: rpc }
+        let sent = RaftEnv(Event.send(packet))#;
+        if sent != 0u64 {
+            self.network.try_push(packet).unwrap();
+        }
+    }
+
+    fn replicate(*self, id: usize, peer: usize) -> #RaftEnv void {
+        let node = self.replicas[id];
+        let next = node.next[peer].*;
+        if next <= node.base.mark.index.* {
+            self.send(id, peer, Rpc.install(node.base.*))#;
+        } else {
+            let prev = self.mark(id, next - 1usize);
+            let entry: ?Entry = if next <= node.last.* { self.at(id, next) } else { null }
+            self.send(id, peer, Rpc.append { prev: prev, entry: entry, committed: node.state.mark.index.* })#;
+        }
+    }
+
+    fn broadcast(*self, id: usize) -> #RaftEnv void {
+        let node = self.replicas[id];
+        for peer in 0usize..self.nodes() {
+            continue while peer == id;
+            if node.role.* == Role.leader {
+                self.replicate(id, peer)#;
+            } else if node.voters.*.contains(peer) {
+                if node.role.* == Role.probing {
+                    self.send(id, peer, Rpc.probe { prospect: node.term.* + 1u64, last: self.last(id) })#;
+                } else {
+                    self.send(id, peer, Rpc.request(self.last(id)))#;
+                }
+            }
+        }
+    }
+
+    fn lead(*self, id: usize) -> #RaftEnv void {
+        let node = self.replicas[id];
+        let term = node.term.*;
+        for i in 0usize..self.elections.len() {
+            if self.elections[i].term.* == term and self.elections[i].node.* != id {
+                self.safe.* = false;
+            }
+        }
+        self.elections.try_push(Election { term: term, node: id }).unwrap();
+        let _ = RaftEnv(Event.elected { node: id, term: term })#;
+        node.role.* = Role.leader;
+        node.next.* = Array<usize, 7>.from_repeat(node.last.* + 1usize);
+        node.matched.* = Array<usize, 7>.from_repeat(0usize);
+        let appended = self.append(id, node.last.* + 1usize, Entry { term: term, op: .barrier })#;
+        if appended {
+            self.broadcast(id)#;
+        }
+    }
+
+    fn count_vote(*self, id: usize, voter: usize) -> #RaftEnv void {
+        let node = self.replicas[id];
+        node.votes.* = with_node(node.votes.*, voter);
+        return while not node.voters.*.quorum(node.votes.*);
+        if node.role.* == Role.probing {
+            let saved = self.ballot(id, node.term.* + 1u64, id)#;
+            return while not saved;
+            node.role.* = Role.candidate;
+            node.votes.* = with_node(0u8, id);
+            node.timeout_from.* = self.now.*;
+            self.broadcast(id)#;
+        } else {
+            self.lead(id)#;
+        }
+    }
+
+    fn commit(*self, id: usize) -> #RaftEnv void {
+        let node = self.replicas[id];
+        var i = node.last.*;
+        while i > node.state.mark.index.* {
+            -- Older terms can commit only behind a current-term entry.
+            break while self.mark(id, i).term != node.term.*;
+            var votes = 0u8;
+            for p in 0usize..self.nodes() {
+                if node.matched[p].* >= i {
+                    votes = with_node(votes, p);
+                }
+            }
+            if node.voters.*.quorum(votes) {
+                self.apply(id, i)#;
+                break;
+            }
+            i -= 1usize;
+        }
+    }
+
+    fn receive_append(*self, id: usize, from: usize, prev: Mark, entry: ?Entry, limit: usize) -> #RaftEnv void {
+        let node = self.replicas[id];
+        let floor = node.base.mark.index.*;
+        if prev.index < floor or prev.index > node.last.* or self.mark(id, prev.index) != prev {
+            let hint = if prev.index < floor { floor + 1usize } else { prev.index.min(node.last.* + 1usize).max(1usize) }
+            self.send(id, from, Rpc.retry { requested: prev.index + 1usize, hint: hint })#;
+            return;
+        }
+        var matched = prev.index;
+        if entry != null {
+            matched += 1usize;
+            let e = entry;
+            if matched > node.last.* or self.mark(id, matched).term != e.term {
+                let saved = self.append(id, matched, e)#;
+                return while not saved;
+            } else if self.at(id, matched) != e {
+                self.safe.* = false;
+            }
+        }
+
+        -- A follower may have a conflicting suffix beyond this packet.
+        self.apply(id, limit.min(matched))#;
+        self.send(id, from, Rpc.accepted(matched))#;
+    }
+
+    fn receive(*self, packet: Packet) -> #RaftEnv void {
+        let id = packet.to;
+        let from = packet.from;
+        let node = self.replicas[id];
+        return while not node.online.*;
+        let delivered = RaftEnv(Event.receive(packet))#;
+        return while delivered == 0u64;
+        let eligible = node.voters.*.contains(id) and node.voters.*.contains(from);
+
+        -- Pre-votes carry a prospective term, never a hard-state update.
+        packet.rpc match {
+            .probe { prospect: term, last: last } => {
+                let delay = RaftEnv(Event.delay(id))#;
+                let recent = node.heard.* != null and self.now.* - node.heard.*.unwrap() < delay;
+                if eligible and not recent and node.role.* != Role.leader and term > node.term.* and last.covers(self.last(id)) {
+                    self.send(id, from, Rpc.prior(term))#;
+                } else {
+                    self.send(id, from, Rpc.decline)#;
+                }
+                return;
+            },
+            _ => (),
+        }
+        if packet.term > node.term.* {
+            let saved = self.ballot(id, packet.term, null)#;
+            return while not saved;
+            node.follow(self.now.*);
+            node.heard.* = null;
+        }
+        if packet.term < node.term.* {
+            if (packet.rpc matches Rpc.request(_) or Rpc.append { prev: _, entry: _, committed: _ } or Rpc.install(_)) {
+                self.send(id, from, Rpc.decline)#;
+            }
+
+            -- A successful pre-vote from an older voter is still valid.
+            return while not (packet.rpc matches Rpc.prior(_));
+        }
+        packet.rpc match {
+            .prior(prospect) => {
+                if eligible and node.role.* == Role.probing and prospect == node.term.* + 1u64 {
+                    self.count_vote(id, from)#;
+                }
+            },
+            .request(last) => {
+                let voted = node.vote.*;
+                if eligible and (voted == null or voted.unwrap() == from) and last.covers(self.last(id)) {
+                    let saved = self.ballot(id, node.term.*, from)#;
+                    return while not saved;
+                    node.follow(self.now.*);
+                    self.send(id, from, Rpc.vote)#;
+                } else {
+                    self.send(id, from, Rpc.decline)#;
+                }
+            },
+            .vote => {
+                if node.role.* == Role.candidate and eligible {
+                    self.count_vote(id, from)#;
+                }
+            },
+            .append { prev: prev, entry: entry, committed: limit } => {
+                node.follow(self.now.*);
+                node.heard.* = self.now.*;
+                self.receive_append(id, from, prev, entry, limit)#;
+            },
+            .install(image) => {
+                node.follow(self.now.*);
+                node.heard.* = self.now.*;
+                if image.mark.index > node.state.mark.index.* {
+                    let saved = self.compact(id, image)#;
+                    return while not saved;
+                }
+                self.send(id, from, Rpc.accepted(image.mark.index))#;
+            },
+            .accepted(index) => {
+                return while node.role.* != Role.leader or index > node.last.*;
+                node.matched[from].* = node.matched[from].*.max(index);
+                node.next[from].* = node.matched[from].* + 1usize;
+                self.commit(id)#;
+                if node.role.* == Role.leader and node.next[from].* <= node.last.* {
+                    self.replicate(id, from)#;
+                }
+            },
+            .retry { requested: requested, hint: hint } => {
+                return while node.role.* != Role.leader or requested != node.next[from].*;
+                node.next[from].* = hint.min(node.last.* + 1usize).max(node.matched[from].* + 1usize);
+                self.replicate(id, from)#;
+            },
+            _ => (),
+        }
+    }
+
+    fn poll(*self, id: usize) -> #RaftEnv void {
+        let node = self.replicas[id];
+        if node.role.* == Role.leader {
+            -- Only a committed joint entry may be followed by the final
+            -- configuration. A new leader must finish an inherited switch.
+            let fresh = node.voters.fresh.*;
+            if fresh != null and node.state.mark.index.* >= node.changed.* and node.state.mark.term.* == node.term.* {
+                let final_entry = Entry { term: node.term.*, op: Command.stable(fresh) }
+                let saved = self.append(id, node.last.* + 1usize, final_entry)#;
+                return while not saved;
+            }
+            self.broadcast(id)#;
+            return;
+        }
+        return while not node.voters.*.contains(id);
+        let delay = RaftEnv(Event.delay(id))#;
+        return while self.now.* - node.timeout_from.* < delay;
+        node.role.* = Role.probing;
+        node.timeout_from.* = self.now.*;
+        node.votes.* = with_node(0u8, id);
+        self.broadcast(id)#;
+    }
+
+    fn submit(*self, id: usize, op: Command) -> #RaftEnv !RaftErr bool {
+        let node = self.replicas[id];
+        return error RaftErr.NotLeader { node: id, term: node.term.* } while node.role.* != Role.leader;
+        let saved = self.append(id, node.last.* + 1usize, Entry { term: node.term.*, op: op })#;
+        if saved {
+            self.broadcast(id)#;
+        }
+        saved
+    }
+
+    pub spec fn step_effect(*self, allocator: *A) -> MemoryEffect {
+        modify(self)
+            and system()
+            and alloc_effect(allocator)
+            and kill(self.network.buffer(), self.elections.buffer(), self.decisions.buffer())
+            and kill(self.journal.hot.buffer(), self.journal.cold.buffer(), self.journal.extra.buffer())
+    }
+
+    pub fn try_step(*self, action: Action) -> #RaftEnv ![AllocErr, RaftErr] bool
+    where
+        outcomes self.step_effect(alloc),
+    {
+        self.prepare(action)!;
+        let time = RaftEnv(Event.clock)#;
+        return error RaftErr.TimeReversed while time < self.now.*;
+        self.now.* = time;
+        let id = action match {
+            .poll(n) => n,
+            .crash(n) => n,
+            .restart(n) => n,
+            .compact(n) => n,
+            .propose { node: n, value: _ } => n,
+            .change { node: n, mask: _ } => n,
+            .deliver(k) => {
+                return false while self.pending() == 0usize;
+                let packet = self.network.remove(k % self.pending()).unwrap();
+                self.receive(packet)#;
+                return true;
+            },
+        }
+        return error RaftErr.BadNode while id >= self.nodes();
+        let node = self.replicas[id];
+        if action matches Action.restart(_) {
+            return false while node.online.*;
+            self.reset(id, true);
+            return true;
+        }
+        return false while not node.online.*;
+        action match {
+            .poll(_) => self.poll(id)#,
+            .crash(_) => self.reset(id, false),
+            .compact(_) => return self.compact(id, node.state.*)#,
+            .propose { node: _, value: value } => return self.submit(id, Command.store(value))#!,
+            .change { node: _, mask: mask } => {
+                return error RaftErr.BadMembership while not valid_mask(mask, self.nodes());
+                return error RaftErr.NotLeader { node: id, term: node.term.* } while node.role.* != Role.leader;
+                return error RaftErr.Reconfiguring while node.voters.fresh.* != null
+                    or node.changed.* > node.state.mark.index.*
+                    or node.state.mark.term.* != node.term.*;
+                return false while node.voters.old.* == mask;
+                return self.submit(id, Command.joint { old: node.voters.old.*, fresh: mask })#!;
+            },
+            _ => (),
+        }
+        true
+    }
+
+    pub fn step(*self, action: Action) -> #RaftEnv !DecideAllocErr(alloc) !RaftErr bool
+    where
+        outcomes self.step_effect(alloc),
+    {
+        deliver_domain_alloc<alloc>(RaftErr, self.try_step(action)#)
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        return false while not self.safe.* or not self.journal.verify_invariants();
+        for i in 0usize..self.nodes() {
+            let node = self.replicas[i];
+            return false while node.base.mark.index.* > node.state.mark.index.* or node.state.mark.index.* > node.last.*;
+            return false while not self.check_image(node.base.*) or not self.check_image(node.state.*);
+            return false while node.state.mark.* != self.mark(i, node.state.mark.index.*) or node.term.* < self.last(i).term;
+            return false while not valid_mask(node.voters.old.*, self.nodes());
+            return false while node.changed.* < node.base.mark.index.* or node.changed.* > node.last.*;
+            return false while node.changed.* <= node.state.mark.index.* and node.state.config.* != node.voters.*;
+            return false while not node.online.* and node.role.* != Role.follower;
+            if node.voters.fresh.* != null {
+                return false while not valid_mask(node.voters.fresh.*.unwrap(), self.nodes());
+            }
+            continue while node.role.* != Role.leader;
+            return false while not node.online.* or node.vote.* == null or node.vote.*.unwrap() != i or node.matched[i].* != node.last.*;
+            for j in 0usize..self.nodes() {
+                continue while i == j;
+                let peer = self.replicas[j];
+                return false while peer.role.* == Role.leader and peer.term.* == node.term.*;
+                return false while node.next[j].* <= node.matched[j].* or node.next[j].* > node.last.* + 1usize;
+            }
+        }
+        true
+    }
+}

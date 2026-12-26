@@ -1,0 +1,238 @@
+use builtin.math.bit_xor;
+use std.prelude.*;
+pub use suite.{EXPECTED, run}
+use std.simd.Simd;
+
+pub enum TooManyErasuresErr {
+    InvalidShape,
+    InsufficientShards,
+}
+
+derive Clone, Copy, Eq, Debug for TooManyErasuresErr;
+
+fn product(a: u8, b: u8) -> u8 {
+    var p = 0u8;
+    var x = a;
+    for i in 0usize..8usize {
+        if b'bitvec[i] == 1 {
+            p = bit_xor(p, x);
+        }
+        let carry = x >= 128u8;
+        x = x.wrapping_shl(1u32);
+        if carry {
+            x = bit_xor(x, 29u8);
+        }
+    }
+    p
+}
+
+fn inverse(a: u8) -> u8 {
+    assert(a != 0u8);
+    var x = a;
+    var y = 1u8;
+    for i in 0usize..7usize {
+        x = product(x, x);
+        y = product(y, x);
+    }
+    y
+}
+
+fn coefficient(data: usize, parity: usize) -> u8 {
+    inverse(bit_xor(data.as(u8), parity.as(u8)))
+}
+
+-- All callers keep the source and destination shards distinct.
+fn accumulate(bytes: Slice<u8>, size: usize, dst: usize, src: usize, factor: u8) {
+    if factor == 0u8 {
+        return;
+    }
+    let low = Array<u8, 16>.from_repeat(0u8);
+    let high = Array<u8, 16>.from_repeat(0u8);
+    for i in 0usize..16usize {
+        low[i].* = product(factor, i.as(u8));
+        high[i].* = product(factor, (i * 16usize).as(u8));
+    }
+    let a = Simd<u8, 16>.from_array(low);
+    let b = Simd<u8, 16>.from_array(high);
+    let mask = Simd<u8, 16>.splat(15u8);
+    var pos = 0usize;
+    while size - pos >= 16usize {
+        let start = src * size + pos;
+        let end = dst * size + pos;
+        let input = bytes.slice(start, start + 16usize).unwrap();
+        let output = bytes.slice(end, end + 16usize).unwrap();
+        let x = Simd<u8, 16>.from_slice(input).unwrap();
+        let y = Simd<u8, 16>.from_slice(output).unwrap();
+        let v = a.swizzle_dyn(x.bit_and(mask)).bit_xor(b.swizzle_dyn(x.shr_scalar(4u8)));
+        assert(y.bit_xor(v).copy_to_slice(output));
+        pos += 16usize;
+    }
+    while pos < size {
+        let at = dst * size + pos;
+        bytes[at].* = bit_xor(bytes[at].*, product(factor, bytes[src * size + pos].*));
+        pos += 1usize;
+    }
+}
+
+pub struct CauchyCode
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private k: usize,
+    private n: usize,
+    private matrix: Vec<u8, .A = A, .allocator = allocator>,
+}
+
+impl CauchyCode<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
+    pub fn new(k: usize, m: usize) -> !DecideAllocErr(a) !TooManyErasuresErr Self {
+        return error TooManyErasuresErr.InvalidShape while k == 0usize or k > 255usize or m == 0usize or m > 256usize - k;
+        let capacity = k.min(m) * k.min(m) * 2usize;
+        let matrix = deliver_alloc<a>(Vec<u8, .A = A, .allocator = a>.try_with_capacity(capacity))!;
+        for i in 0usize..capacity {
+            matrix.push(0u8)!;
+        }
+        Self { k: k, n: k + m, matrix: matrix }
+    }
+
+    pub fn shard(*self, bytes: Slice<u8>, index: usize) -> &bytes ?Slice<u8>
+    where
+        outcomes read(self, bytes) and system(),
+    {
+        let n = self.n.*;
+        return null while index >= n or bytes.len() % n != 0usize;
+        let size = bytes.len() / n;
+        bytes.slice(index * size, (index + 1usize) * size)
+    }
+
+    fn parity(*self, bytes: Slice<u8>, size: usize, dst: usize) {
+        for i in 0usize..size {
+            bytes[dst * size + i].* = 0u8;
+        }
+        for j in 0usize..self.k.* {
+            accumulate(bytes, size, dst, j, coefficient(j, dst));
+        }
+    }
+
+    pub fn encode(*self, bytes: Slice<u8>) -> !TooManyErasuresErr void {
+        return error TooManyErasuresErr.InvalidShape while bytes.len() % self.n.* != 0usize;
+        for i in self.k.*..self.n.* {
+            self.parity(bytes, bytes.len() / self.n.*, i);
+        }
+    }
+
+    fn invert(*self, d: usize) {
+        let width = d * 2usize;
+        for i in 0usize..d {
+            -- Every leading square Cauchy submatrix is nonsingular.
+            let scale = inverse(self.matrix[i * width + i].*);
+            for j in 0usize..width {
+                let p = i * width + j;
+                self.matrix[p].* = product(scale, self.matrix[p].*);
+            }
+            for k in 0usize..d {
+                continue while k == i;
+                let f = self.matrix[k * width + i].*;
+                for j in 0usize..width {
+                    let at = k * width + j;
+                    self.matrix[at].* = bit_xor(self.matrix[at].*, product(f, self.matrix[i * width + j].*));
+                }
+            }
+        }
+    }
+
+    pub fn recover(*self, bytes: Slice<u8>, lost: Slice<bool>) -> !TooManyErasuresErr void {
+        let n = self.n.*;
+        let k = self.k.*;
+        return error TooManyErasuresErr.InvalidShape while bytes.len() % n != 0usize or lost.len() != n;
+        let size = bytes.len() / n;
+        let missing = Array<u8, 128>.from_repeat(0u8);
+        let chosen = Array<u8, 128>.from_repeat(0u8);
+        var d = 0usize;
+        for i in 0usize..k {
+            if lost[i].* {
+                return error TooManyErasuresErr.InsufficientShards while d == n - k;
+                missing[d].* = i.as(u8);
+                d += 1usize;
+            }
+        }
+        var count = 0usize;
+        for i in k..n {
+            break while count == d;
+            if not lost[i].* {
+                chosen[count].* = i.as(u8);
+                count += 1usize;
+            }
+        }
+        return error TooManyErasuresErr.InsufficientShards while count != d;
+        let width = 2usize * d;
+        for i in 0usize..d {
+            for j in 0usize..d {
+                self.matrix[width * i + j].* = coefficient(missing[j].*.as(usize), chosen[i].*.as(usize));
+                self.matrix[width * i + d + j].* = if i == j { 1u8 } else { 0u8 }
+            }
+        }
+        self.invert(d);
+
+        -- Multiply the inverse into the known symbols directly. This
+        -- avoids modifying a surviving parity shard as scratch space.
+        for i in 0usize..d {
+            let dst = missing[i].*.as(usize);
+            for t in 0usize..size {
+                bytes[dst * size + t].* = 0u8;
+            }
+            for j in 0usize..d {
+                accumulate(bytes, size, dst, chosen[j].*.as(usize), self.matrix[width * i + d + j].*);
+            }
+            for j in 0usize..k {
+                continue while lost[j].*;
+                var factor = 0u8;
+                for h in 0usize..d {
+                    factor = bit_xor(factor, product(self.matrix[width * i + d + h].*, coefficient(j, chosen[h].*.as(usize))));
+                }
+                accumulate(bytes, size, dst, j, factor);
+            }
+        }
+        for i in k..n {
+            if lost[i].* {
+                self.parity(bytes, size, i);
+            }
+        }
+    }
+
+    pub fn verify_invariants(*self, bytes: Slice<u8>) -> bool {
+        let n = self.n.*;
+        let k = self.k.*;
+        return false while k == 0usize or n <= k or n > 256usize or bytes.len() % n != 0usize;
+        let size = bytes.len() / n;
+        for i in k..n {
+            for t in 0usize..size {
+                var p = 0u8;
+                for j in 0usize..k {
+                    p = bit_xor(p, product(coefficient(j, i), bytes[j * size + t].*));
+                }
+                return false while bytes[i * size + t].* != p;
+            }
+        }
+        true
+    }
+}
+
+test encode_and_recover {
+    let c = CauchyCode.new(3usize, 2usize).unwrap();
+    let buffer = Array<u8, 95>.from_repeat(0u8);
+    for i in 0usize..57usize {
+        buffer[i].* = (11usize * i).as(u8);
+    }
+    c.encode(buffer.as_slice()).unwrap();
+    assert(c.verify_invariants(buffer.as_slice()));
+    let saved = buffer;
+    let lost: Array<bool, 5> = [true, false, true, false, false];
+    for i in 0usize..19usize {
+        buffer[i].* = 0u8;
+        buffer[38usize + i].* = 0u8;
+    }
+    c.recover(buffer.as_slice(), lost.as_slice()).unwrap();
+    assert(saved.as_slice() == buffer.as_slice());
+}

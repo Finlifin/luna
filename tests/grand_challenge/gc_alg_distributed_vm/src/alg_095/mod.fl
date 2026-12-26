@@ -1,0 +1,332 @@
+use soa_kit.{SoaRecord, SoaVec}
+use std.mem.{Id, deliver_domain_alloc}
+use std.prelude.*;
+pub use suite.{EXPECTED, run}
+
+pub enum CycleDetectedErr {
+    Deadlock { from_task: usize, to_task: usize, length: usize },
+}
+
+derive Clone, Copy, Eq, Debug for CycleDetectedErr;
+
+pub struct Task where T, quote owner: *T {
+    private index: u32,
+}
+
+impl Clone for Task<T, owner> where T, quote owner: *T {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for Task<T, owner> where T, quote owner: *T {}
+
+struct Vertex {
+    rank: usize,
+    outgoing: ?usize,
+    incoming: ?usize,
+}
+
+struct Arc {
+    source: usize,
+    target: usize,
+    out_next: ?usize,
+    in_next: ?usize,
+}
+
+-- The same rows are indexed by node (mark), rank (order), or queue slot.
+struct Scratch {
+    order: usize,
+    mark: Mark,
+    queue: usize,
+    moved: usize,
+    witness: usize,
+}
+
+derive Clone, Copy, SoaRecord for Vertex;
+derive Clone, Copy, SoaRecord for Arc;
+derive Clone, Copy, SoaRecord for Scratch;
+
+enum Side {
+    untouched,
+    ancestor,
+    descendant,
+}
+
+derive Clone, Copy, Eq for Side;
+
+pure comptime fn Payload(tag: Symbol) -> Type {
+    tag match {
+        .untouched => void,
+        .ancestor => void,
+        .descendant => usize,
+        _ => NoReturn,
+    }
+}
+
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+enum Mark {
+    via: 0..0xFFFF_FFFE,
+    clear: 0xFFFF_FFFE,
+    back: 0xFFFF_FFFF,
+}
+
+impl Clone for Mark {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for Mark {}
+
+struct Visit {
+    code: Mark,
+}
+
+impl VariantPatternView for Visit {
+    assoc Tag: Type = Side;
+    assoc View: pure comptime fn(Symbol) -> Type = Payload;
+
+    fn variant_pattern_view_tag(*self) -> Side {
+        return .untouched while self.code.* matches .clear;
+        return .ancestor while self.code.* matches .back;
+        .descendant
+    }
+
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
+        inline if tag == .descendant { self.code.*'bitvec.as(usize) } else { () }
+    }
+}
+
+-- Immutable snapshot of the direction and BFS predecessor.
+unsafe impl StableVariantPatternView for Visit {}
+
+pub struct WaitGraph
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private vertices: SoaVec<Vertex, .A = A, .allocator = allocator>,
+    private arcs: SoaVec<Arc, .A = A, .allocator = allocator>,
+    private scratch: SoaVec<Scratch, .A = A, .allocator = allocator>,
+    private length: usize,
+}
+
+impl WaitGraph<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn new(n: usize) -> !DecideAllocErr(alloc) Self {
+        deliver_alloc<alloc>(Self.try_new(n))
+    }
+
+    pub fn try_new(n: usize) -> !AllocErr Self {
+        return error AllocErr.InvalidLayout while n > 0xFFFF_FFFEusize;
+        let vertices = SoaVec<Vertex, .A = A, .allocator = alloc>.new();
+        let scratch = SoaVec<Scratch, .A = A, .allocator = alloc>.new();
+        vertices.try_reserve(n)!;
+        scratch.try_reserve(n)!;
+        for i in 0usize..n {
+            vertices.try_push(Vertex { rank: i, outgoing: null, incoming: null })!;
+            scratch.try_push(Scratch { order: i, mark: Mark.clear, queue: 0usize, moved: 0usize, witness: 0usize })!;
+        }
+        Self { vertices: vertices, scratch: scratch, arcs: SoaVec<Arc, .A = A, .allocator = alloc>.new(), length: 0usize }
+    }
+
+    pub fn task(*self, i: usize) -> ?Task<Self, owner>
+    where
+        quote owner: *WaitGraph<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        return null while i >= self.vertices.len();
+        Task<Self, owner> { index: i.as(u32) }
+    }
+
+    fn rank(*self, i: usize) -> usize = self.vertices.col_get(.rank, i).unwrap();
+
+    pub fn position(*self, t: Task<Self, owner>) -> usize
+    where
+        quote owner: *WaitGraph<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        self.rank(t.index.as(usize))
+    }
+
+    pub fn edge_count(*self) -> usize = self.arcs.len();
+
+    -- A closed walk starts with the proposed edge. Valid until the next
+    -- successful edit or cycle rejection, including a one-edge self-loop.
+    pub fn witness(*self, i: usize) -> ?usize {
+        return null while i > self.length.* or self.length.* == 0usize;
+        if i == self.length.* { self.scratch.col_get(.witness, 0usize) } else { self.scratch.col_get(.witness, i) }
+    }
+
+    fn seen(*self, x: usize) -> Visit = Visit { code: self.scratch.col_get(.mark, x).unwrap() }
+
+    fn enqueue(*self, i: usize, x: usize, mark: Mark) {
+        self.scratch.col_ptr(.mark, x).unwrap().* = mark;
+        self.scratch.col_ptr(.queue, i).unwrap().* = x;
+    }
+
+    fn clear(*self, count: usize) {
+        for i in 0usize..count {
+            let x = self.scratch.col_get(.queue, i).unwrap();
+            self.scratch.col_ptr(.mark, x).unwrap().* = Mark.clear;
+        }
+    }
+
+    fn capture(*self, u: usize, v: usize) -> usize {
+        var x = u;
+        var k = 0usize;
+        while true {
+            self.scratch.col_ptr(.witness, k).unwrap().* = x;
+            k += 1usize;
+            break while x == v;
+            x = self.seen(x) match {
+                .descendant(p) => p,
+                _ => abort(),
+            }
+        }
+
+        -- Slot zero is u. Reverse only the path after the new edge.
+        for i in 1usize..((k + 1usize) / 2usize) {
+            let a = self.scratch.col_get(.witness, i).unwrap();
+            self.scratch.col_ptr(.witness, i).unwrap().* = self.scratch.col_get(.witness, k - i).unwrap();
+            self.scratch.col_ptr(.witness, k - i).unwrap().* = a;
+        }
+        self.length.* = k;
+        k
+    }
+
+    fn reorder(*self, u: usize, v: usize) -> !CycleDetectedErr void {
+        let low = self.rank(v);
+        let high = self.rank(u);
+        return while low > high;
+        var head = 0usize;
+        var tail = 1usize;
+        self.enqueue(0usize, v, Mark.via(v.as(u32)));
+        while head < tail {
+            let x = self.scratch.col_get(.queue, head).unwrap();
+            head += 1usize;
+            if x == u {
+                let n = self.capture(u, v);
+                self.clear(tail);
+                return error CycleDetectedErr.Deadlock { from_task: u, to_task: v, length: n }
+            }
+            var it = self.vertices.col_get(.outgoing, x).unwrap();
+            while true {
+                let e? = it else { break; }
+                it = self.arcs.col_get(.out_next, e).unwrap();
+                let y = self.arcs.col_get(.target, e).unwrap();
+                if self.rank(y) <= high and (self.seen(y).code matches .clear) {
+                    self.enqueue(tail, y, Mark.via(x.as(u32)));
+                    tail += 1usize;
+                }
+            }
+        }
+
+        -- With no v -> u path, the two searches are disjoint.
+        let forward = tail;
+        self.enqueue(tail, u, Mark.back);
+        tail += 1usize;
+        while head < tail {
+            let x = self.scratch.col_get(.queue, head).unwrap();
+            head += 1usize;
+            var it = self.vertices.col_get(.incoming, x).unwrap();
+            while true {
+                let e? = it else { break; }
+                it = self.arcs.col_get(.in_next, e).unwrap();
+                let y = self.arcs.col_get(.source, e).unwrap();
+                if self.rank(y) >= low and (self.seen(y).code matches .clear) {
+                    self.enqueue(tail, y, Mark.back);
+                    tail += 1usize;
+                }
+            }
+        }
+
+        -- Stable partition of exactly the affected positions. Unreached
+        -- vertices keep their ranks even if they lie inside the interval.
+        var left = 0usize;
+        var right = tail - forward;
+        for i in low..(high + 1usize) {
+            let x = self.scratch.col_get(.order, i).unwrap();
+            self.seen(x) match {
+                .ancestor => {
+                    self.scratch.col_ptr(.moved, left).unwrap().* = x;
+                    left += 1usize;
+                },
+                .descendant(_) => {
+                    self.scratch.col_ptr(.moved, right).unwrap().* = x;
+                    right += 1usize;
+                },
+                .untouched => (),
+            }
+        }
+        var k = 0usize;
+        for i in low..(high + 1usize) {
+            let x = self.scratch.col_get(.order, i).unwrap();
+            if not (self.seen(x).code matches .clear) {
+                let y = self.scratch.col_get(.moved, k).unwrap();
+                self.scratch.col_ptr(.order, i).unwrap().* = y;
+                self.vertices.col_ptr(.rank, y).unwrap().* = i;
+                k += 1usize;
+            }
+        }
+        self.clear(tail);
+    }
+
+    pub fn add_edge(*self, a: Task<Self, owner>, b: Task<Self, owner>) -> !DecideAllocErr(alloc) !CycleDetectedErr void
+    where
+        quote owner: *WaitGraph<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        deliver_domain_alloc<alloc>(CycleDetectedErr, self.try_add_edge(a, b))
+    }
+
+    pub fn try_add_edge(*self, a: Task<Self, owner>, b: Task<Self, owner>) -> ![AllocErr, CycleDetectedErr] void
+    where
+        quote owner: *WaitGraph<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        let u = a.index.as(usize);
+        let v = b.index.as(usize);
+        let e = self.arcs.len();
+        let out_head = self.vertices.col_get(.outgoing, u).unwrap();
+        let in_head = self.vertices.col_get(.incoming, v).unwrap();
+        self.arcs.try_push(Arc { source: u, target: v, out_next: out_head, in_next: in_head })!;
+        self.reorder(u, v)! {
+            _ as err => {
+                self.arcs.truncate(e);
+                return error err;
+            },
+        }
+        self.length.* = 0usize;
+        self.vertices.col_ptr(.outgoing, u).unwrap().* = e;
+        self.vertices.col_ptr(.incoming, v).unwrap().* = e;
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        let n = self.vertices.len();
+        let m = self.arcs.len();
+        var incoming = 0usize;
+        var outgoing = 0usize;
+        for x in 0usize..n {
+            return false while not (self.seen(x).code matches .clear) or self.scratch.col_get(.order, self.rank(x)) != x;
+            var next = self.vertices.col_get(.outgoing, x).unwrap();
+            while true {
+                let e? = next else { break; }
+                return false while e >= m or outgoing >= m;
+                let a = self.arcs.get(e).unwrap();
+                return false while a.source != x or self.rank(a.target) <= self.rank(x);
+                next = a.out_next;
+                outgoing += 1usize;
+            }
+            next = self.vertices.col_get(.incoming, x).unwrap();
+            while true {
+                let e? = next else { break; }
+                return false while e >= m or incoming >= m;
+                let a = self.arcs.get(e).unwrap();
+                return false while a.target != x;
+                next = a.in_next;
+                incoming += 1usize;
+            }
+        }
+        incoming == m and outgoing == m
+    }
+}

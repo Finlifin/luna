@@ -1,0 +1,464 @@
+pub use suite.{EXPECTED, run}
+use num_big.{BigInt, BigRational, NumericErr}
+use std.mem.deliver_domain_alloc;
+use std.prelude.*;
+
+pub struct SignedWords {
+    pub negative: bool,
+    pub limbs: Slice<u32>,
+}
+
+pub inline effect isolated(lower: SignedWords, upper: SignedWords, exponent: usize);
+
+struct Span {
+    start: usize,
+    mid: usize,
+    end: usize,
+    lneg: bool,
+    rneg: bool,
+    exponent: usize,
+}
+
+derive Clone, Copy for Span;
+
+pub struct RootInterval
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub lower: BigInt<.A = A, .allocator = allocator>,
+    pub upper: BigInt<.A = A, .allocator = allocator>,
+    pub exponent: usize,
+}
+
+struct Poly
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    c: Vec<BigInt<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
+}
+
+pub struct RootSet
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private intervals: Vec<RootInterval<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
+    private sturm: Vec<Poly<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
+    private precision: usize,
+    private words: Vec<u32, .A = A, .allocator = allocator>,
+    private spans: Vec<Span, .A = A, .allocator = allocator>,
+}
+
+struct Signs {
+    previous: i32,
+    count: usize,
+}
+
+impl Signs {
+    fn accept(*self, sign: i32) {
+        return while sign == 0i32;
+        if self.previous.* != 0i32 and self.previous.* != sign {
+            self.count.* += 1usize;
+        }
+        self.previous.* = sign;
+    }
+}
+
+impl Poly<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn empty(n: usize) -> !AllocErr Self {
+        Self { c: Vec<BigInt<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.try_with_capacity(n)! }
+    }
+
+    fn constant(x: BigInt<.A = A, .allocator = alloc>) -> !AllocErr Self {
+        let result = Self.empty(1usize)!;
+        result.c.try_push(x)!;
+        result
+    }
+
+    fn clone_poly(*self) -> !AllocErr Self {
+        let result = Self.empty(self.c.len())!;
+        for i in 0usize..self.c.len() {
+            result.c.try_push(self.c[i].try_clone()!)!;
+        }
+        result
+    }
+
+    fn trim(*self) {
+        while self.c.len() > 0usize and self.c[self.c.len() - 1usize].is_zero() {
+            let _ = self.c.pop();
+        }
+    }
+
+    fn lead(*self) -> &self.c.buffer() *BigInt<.A = A, .allocator = alloc> = self.c[self.c.len() - 1usize];
+
+    fn derivative(*self) -> !AllocErr Self {
+        let result = Self.empty(self.c.len())!;
+        for i in 1usize..self.c.len() {
+            let scale = BigInt<.A = A, .allocator = alloc>.from_u64(i.as(u64))!;
+            result.c.try_push(self.c[i].mul(scale.ref)!)!;
+        }
+        result
+    }
+
+    -- Divide out a positive content, preserving every sign.
+    fn primitive(*self) -> ![AllocErr, NumericErr] void {
+        self.trim();
+        return while self.c.len() == 0usize;
+        var g = self.lead().abs_cloned()!;
+        for i in 0usize..(self.c.len() - 1usize) {
+            return while g.bit_len() == 1usize;
+            g = g.gcd(self.c[i])!;
+        }
+        return while g.bit_len() == 1usize;
+        for i in 0usize..self.c.len() {
+            let (q, r) = self.c[i].div_rem(g.ref)!;
+            assert(r.is_zero());
+            assert(self.c.set(i, q));
+        }
+    }
+
+    -- Negated pseudo-remainder using abs(lc(b)) as the multiplier.
+    fn remainder(*self, b: *Self) -> ![AllocErr, NumericErr] Self {
+        let r = self.clone_poly()!;
+        let scale = b.lead().abs_cloned()!;
+        while r.c.len() >= b.c.len() {
+            let shift = r.c.len() - b.c.len();
+            let lead = if b.lead().is_negative() { r.lead().neg_cloned()! } else { r.lead().try_clone()! }
+            for i in 0usize..r.c.len() {
+                let x = r.c[i].mul(scale.ref)!;
+                if i < shift {
+                    assert(r.c.set(i, x));
+                } else {
+                    let t = b.c[i - shift].mul(lead.ref)!;
+                    let delta = x.sub(t.ref)!;
+                    assert(r.c.set(i, delta));
+                }
+            }
+            r.trim();
+        }
+        for i in 0usize..r.c.len() {
+            let negated = r.c[i].neg_cloned()!;
+            assert(r.c.set(i, negated));
+        }
+        r.primitive()!;
+        r
+    }
+
+    fn square_free(*self) -> ![AllocErr, NumericErr] Self {
+        var a = self.clone_poly()!;
+        var b = self.derivative()!;
+        while b.c.len() > 0usize {
+            let r = a.remainder(b.ref)!;
+            a = b;
+            b = r;
+        }
+
+        -- A derivative can divide the input exactly without being primitive.
+        a.primitive()!;
+        return self.clone_poly()! while a.c.len() <= 1usize;
+        let len = self.c.len() - a.c.len() + 1usize;
+        let result = Self.empty(len)!;
+        for i in 0usize..len {
+            result.c.try_push(BigInt<.A = A, .allocator = alloc>.zero())!;
+        }
+        let rem = self.clone_poly()!;
+        while rem.c.len() >= a.c.len() {
+            let shift = rem.c.len() - a.c.len();
+            let (q, r) = rem.lead().div_rem(a.lead())!;
+            return error NumericErr.DomainError while not r.is_zero();
+            for i in 0usize..a.c.len() {
+                let t = q.mul(a.c[i])!;
+                let x = rem.c[shift + i].sub(t.ref)!;
+                assert(rem.c.set(shift + i, x));
+            }
+            assert(result.c.set(shift, q));
+            rem.trim();
+        }
+        return error NumericErr.DomainError while rem.c.len() != 0usize;
+        result
+    }
+}
+
+impl Poly<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn sign_at(*self, x: *BigInt<.A = A, .allocator = alloc>, exponent: usize) -> ![AllocErr, NumericErr] i32 {
+        var value = self.lead().try_clone()!;
+        var i = self.c.len() - 1usize;
+        var shift = 0usize;
+        while i > 0usize {
+            i -= 1usize;
+            shift = shift.checked_add(exponent).ok_or(NumericErr.Overflow)!;
+            let t = value.mul(x)!;
+            let c = self.c[i].try_shl(shift)!;
+            value = t.add(c.ref)!;
+        }
+        if value.is_zero() {
+            0i32
+        } else if value.is_negative() {
+            -1i32
+        } else {
+            1i32
+        }
+    }
+
+    fn linear(*self, a: *BigInt<.A = A, .allocator = alloc>, b: *BigInt<.A = A, .allocator = alloc>) -> !AllocErr Self {
+        let n = self.c.len();
+        let result = Self.empty(n + 1usize)!;
+        result.c.try_push(self.c[0usize].mul(a)!)!;
+        for i in 1usize..n {
+            let x = self.c[i].mul(a)!;
+            let y = self.c[i - 1usize].mul(b)!;
+            result.c.try_push(x.add(y.ref)!)!;
+        }
+        result.c.try_push(self.lead().mul(b)!)!;
+        result
+    }
+
+    -- Homogenized Horner on (a+b*t)/(2^e*(1+t)), t > 0.
+    fn descartes(*self, range: *RootInterval<.A = A, .allocator = alloc>) -> !AllocErr usize {
+        let one = BigInt<.A = A, .allocator = alloc>.one()!;
+        let d = one.try_shl(range.exponent.*)!;
+        var power = Self.constant(one)!;
+        var image = Self.constant(self.lead().try_clone()!)!;
+        var i = self.c.len() - 1usize;
+        while i > 0usize {
+            i -= 1usize;
+            power = power.linear(d.ref, d.ref)!;
+            image = image.linear(range.lower, range.upper)!;
+            for j in 0usize..image.c.len() {
+                let term = power.c[j].mul(self.c[i])!;
+                let sum = image.c[j].add(term.ref)!;
+                assert(image.c.set(j, sum));
+            }
+        }
+        let signs = Signs { previous: 0i32, count: 0usize }
+        for i in 0usize..image.c.len() {
+            if not image.c[i].is_zero() {
+                signs.accept(if image.c[i].is_negative() { -1i32 } else { 1i32 });
+            }
+        }
+        signs.count
+    }
+}
+
+impl RootInterval<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn narrow(*self, bits: usize) -> !AllocErr bool {
+        return false while self.exponent.* < bits;
+        let width = self.upper.sub(self.lower)!;
+        width.bit_len() <= self.exponent.* - bits
+    }
+
+    fn split(*self, p: *Poly<.A = A, .allocator = alloc>) -> ![AllocErr, NumericErr] Tuple<Self, Self> {
+        var exponent = self.exponent.*.checked_add(1usize).ok_or(NumericErr.Overflow)!;
+        var l = self.lower.try_shl(1usize)!;
+        var r = self.upper.try_shl(1usize)!;
+        var mid = self.lower.add(self.upper)!;
+
+        -- Endpoints must never be roots. If a midpoint is a root, keep
+        -- bisecting the left half until a non-root dyadic cut is found.
+        while p.sign_at(mid.ref, exponent)! == 0i32 {
+            mid = l.add(mid.ref)!;
+            l = l.try_shl(1usize)!;
+            r = r.try_shl(1usize)!;
+            exponent = exponent.checked_add(1usize).ok_or(NumericErr.Overflow)!;
+        }
+        let a = Self { lower: l, upper: mid.try_clone()!, exponent: exponent }
+        let b = Self { lower: mid, upper: r, exponent: exponent }
+        return (a, b);
+    }
+}
+
+impl RootSet<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn variations(*self, x: *BigInt<.A = A, .allocator = alloc>, exponent: usize) -> ![AllocErr, NumericErr] usize {
+        let signs = Signs { previous: 0i32, count: 0usize }
+        for i in 0usize..self.sturm.len() {
+            signs.accept(self.sturm[i].sign_at(x, exponent)!);
+        }
+        signs.count
+    }
+
+    fn count(*self, range: *RootInterval<.A = A, .allocator = alloc>) -> ![AllocErr, NumericErr] usize {
+        let a = self.variations(range.lower, range.exponent.*)!;
+        let b = self.variations(range.upper, range.exponent.*)!;
+        return error NumericErr.DomainError while b > a;
+        a - b
+    }
+}
+
+impl RootSet<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn from_i64(data: Slice<i64>, precision: usize) -> !DecideAllocErr(alloc) !NumericErr Self {
+        deliver_domain_alloc<alloc>(NumericErr, Self.try_from_i64(data, precision))
+    }
+
+    pub fn try_from_i64(data: Slice<i64>, precision: usize) -> ![AllocErr, NumericErr] Self {
+        let input = Poly<.A = A, .allocator = alloc>.empty(data.len())!;
+        for i in 0usize..data.len() {
+            input.c.try_push(BigInt<.A = A, .allocator = alloc>.from_i64(data[i].*)!)!;
+        }
+        Self.isolate(input, precision)
+    }
+
+    pub fn from_rationals(data: Slice<BigRational<.A = A, .allocator = alloc>>, precision: usize) -> !DecideAllocErr(alloc) !NumericErr Self {
+        deliver_domain_alloc<alloc>(NumericErr, Self.try_from_rationals(data, precision))
+    }
+
+    pub fn try_from_rationals(data: Slice<BigRational<.A = A, .allocator = alloc>>, precision: usize) -> ![AllocErr, NumericErr] Self {
+        let input = Poly<.A = A, .allocator = alloc>.empty(data.len())!;
+        var denominator = BigInt<.A = A, .allocator = alloc>.one()!;
+        for i in 0usize..data.len() {
+            denominator = denominator.mul(data[i].denominator())!;
+        }
+        for i in 0usize..data.len() {
+            let (q, r) = denominator.div_rem(data[i].denominator())!;
+            assert(r.is_zero());
+            input.c.try_push(q.mul(data[i].numerator())!)!;
+        }
+        Self.isolate(input, precision)
+    }
+
+    fn isolate(input: Poly<.A = A, .allocator = alloc>, precision: usize) -> ![AllocErr, NumericErr] Self {
+        input.primitive()!;
+        return error NumericErr.DomainError while input.c.len() == 0usize;
+        let p = input.square_free()!;
+        let n = p.c.len();
+        let out = Self {
+            intervals: Vec<RootInterval<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.try_with_capacity(n - 1usize)!,
+            sturm: Vec<Poly<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+            precision: precision,
+            words: Vec<u32, .A = A, .allocator = alloc>.new(),
+            spans: Vec<Span, .A = A, .allocator = alloc>.try_with_capacity(n - 1usize)!,
+        }
+        let derivative = p.derivative()!;
+        var magnitude = 1usize;
+        for i in 0usize..n {
+            magnitude = magnitude.max(p.c[i].bit_len());
+        }
+        out.sturm.try_push(p)!;
+        return out while n == 1usize;
+        out.sturm.try_push(derivative)!;
+        while out.sturm[out.sturm.len() - 1usize].c.len() > 1usize {
+            let j = out.sturm.len();
+            let rem = out.sturm[j - 2usize].remainder(out.sturm[j - 1usize])!;
+            return error NumericErr.DomainError while rem.c.len() == 0usize;
+            out.sturm.try_push(rem)!;
+        }
+        let one = BigInt<.A = A, .allocator = alloc>.one()!;
+        let bound = one.try_shl(magnitude + 1usize)!;
+        let negative = bound.neg_cloned()!;
+        let range = RootInterval<.A = A, .allocator = alloc> { lower: negative, upper: bound, exponent: 0usize }
+        let stack = Vec<RootInterval<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        stack.try_push(range)!;
+        while stack.len() > 0usize {
+            let box = stack.pop().unwrap();
+            let changes = out.sturm[0usize].descartes(box.ref)!;
+            continue while changes == 0usize;
+            if changes == 1usize and (box.narrow(precision)!) {
+                let start = out.words.len();
+                for i in 0usize..box.lower.limb_count() {
+                    out.words.try_push(box.lower.magnitude_word(i))!;
+                }
+                let mid = out.words.len();
+                for i in 0usize..box.upper.limb_count() {
+                    out.words.try_push(box.upper.magnitude_word(i))!;
+                }
+                let span = Span {
+                    start: start,
+                    mid: mid,
+                    end: out.words.len(),
+                    lneg: box.lower.is_negative(),
+                    rneg: box.upper.is_negative(),
+                    exponent: box.exponent,
+                }
+                out.spans.try_push(span)!;
+                out.intervals.try_push(box)!;
+            } else {
+                let (l, r) = box.split(out.sturm[0usize])!;
+                if out.count(r.ref)! > 0usize {
+                    stack.try_push(r)!;
+                }
+                if out.count(l.ref)! > 0usize {
+                    stack.try_push(l)!;
+                }
+            }
+        }
+        return error NumericErr.DomainError while not out.try_verify()!;
+        out
+    }
+
+    pub fn len(*self) -> usize = self.intervals.len();
+    pub fn interval(*self, index: usize) -> &self.intervals.buffer() ?*RootInterval<.A = A, .allocator = alloc> = self.intervals.get_ref(index);
+
+    pub fn stream(*self) -> &(self.words.buffer(), self.spans.buffer()) IntervalStream
+    where
+        outcomes read(self) and system(),
+    {
+        IntervalStream { words: self.words.as_slice(), spans: self.spans.as_slice() }
+    }
+
+    pub fn verify_invariants(*self) -> !DecideAllocErr(alloc) !NumericErr bool {
+        deliver_domain_alloc<alloc>(NumericErr, self.try_verify())
+    }
+
+    fn try_verify(*self) -> ![AllocErr, NumericErr] bool {
+        let left = Signs { previous: 0i32, count: 0usize }
+        let right = Signs { previous: 0i32, count: 0usize }
+        for i in 0usize..self.sturm.len() {
+            let p = self.sturm[i];
+            let sign = if p.lead().is_negative() { -1i32 } else { 1i32 }
+            right.accept(sign);
+            left.accept(if p.c.len() % 2usize == 0usize { -sign } else { sign });
+        }
+        return false while left.count != right.count + self.len();
+        for i in 0usize..self.len() {
+            let r = self.intervals[i];
+            return false while r.lower.cmp_ref(r.upper) != .less or not r.narrow(self.precision.*)!;
+            return false while self.count(r)! != 1usize;
+            return false while self.sturm[0usize].sign_at(r.lower, r.exponent.*)! == 0i32;
+            return false while self.sturm[0usize].sign_at(r.upper, r.exponent.*)! == 0i32;
+            if i > 0usize {
+                let old = self.intervals[i - 1usize];
+                let x = old.upper.try_shl(r.exponent.*)!;
+                let y = r.lower.try_shl(old.exponent.*)!;
+                return false while x.cmp_ref(y.ref) == .greater;
+            }
+        }
+        true
+    }
+}
+
+pub struct IntervalStream {
+    private words: Slice<u32>,
+    private spans: Slice<Span>,
+}
+
+impl IntervalStream {
+    pub inline fn visit(*self) -> #isolated void {
+        for i in 0usize..self.spans.len() {
+            let s = self.spans[i].*;
+            let lo = SignedWords { negative: s.lneg, limbs: self.words.slice(s.start, s.mid).unwrap() }
+            let hi = SignedWords { negative: s.rneg, limbs: self.words.slice(s.mid, s.end).unwrap() }
+            isolated(lo, hi, s.exponent)#;
+        }
+    }
+}
+
+impl RootSet<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn refine(*self, index: usize, precision: usize) -> !DecideAllocErr(alloc) !NumericErr RootInterval<.A = A, .allocator = alloc> {
+        deliver_domain_alloc<alloc>(NumericErr, self.try_refine(index, precision))
+    }
+
+    pub fn try_refine(*self, index: usize, precision: usize) -> ![AllocErr, NumericErr] RootInterval<.A = A, .allocator = alloc> {
+        let old = self.interval(index).ok_or(NumericErr.DimensionMismatch)!;
+        var box = RootInterval<.A = A, .allocator = alloc> { lower: old.lower.try_clone()!, upper: old.upper.try_clone()!, exponent: old.exponent.* }
+        while not (box.narrow(precision)!) {
+            let (l, r) = box.split(self.sturm[0usize])!;
+            let count = self.count(l.ref)!;
+            box = if count == 1usize { l } else { r }
+        }
+        box
+    }
+}

@@ -1,0 +1,248 @@
+use ds_19.{Phase, RetroErr, RetroQueue}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+pure comptime fn reference() -> u64 {
+    let first = 6u64;
+    let later = 3u64;
+    let earlier = 2u64;
+    (((first * 10u64 + later) * 10u64 + first) * 10u64 + earlier) * 10u64 + earlier
+}
+
+pub const EXPECTED: u64 = reference();
+
+struct Fixture {}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        let h = RetroQueue<.A = A, .allocator = allocator>.new(16usize)!;
+        h.push(4usize, 6u32).unwrap();
+        h.push(10usize, 3u32).unwrap();
+        h.pop_min(12usize).unwrap();
+        var result = h.minimum().unwrap().as(u64);
+        h.push(7usize, 2u32).unwrap();
+        result = result * 10u64 + h.minimum().unwrap().as(u64);
+        let pop = h.at<h.ref>(12usize).unwrap();
+        let token = h.begin<h.ref>()! {
+            _ => abort(),
+        }
+        h.pop_min(9usize).unwrap();
+        let stale = h.at<h.ref>(9usize).unwrap();
+        result = result * 10u64 + h.minimum().unwrap().as(u64);
+        h.erase<h.ref>(pop).unwrap();
+        assert(h.minimum() == 3u32);
+        assert(h.verify_invariants());
+        h.finish<h.ref>(token, false);
+        assert(h.minimum() == 3u32 and h.verify_invariants());
+        result = result * 10u64 + h.minimum_at(9usize).unwrap().unwrap().as(u64);
+        let next = h.begin<h.ref>()! {
+            _ => abort(),
+        }
+        h.erase<h.ref>(pop).unwrap();
+        h.push(9usize, 8u32).unwrap();
+        h.finish<h.ref>(next, true);
+        assert(h.erase<h.ref>(stale) matches error RetroErr.Stale);
+        assert(h.pop_min(9usize) matches error RetroErr.Conflict);
+        assert(h.pop_min(0usize) matches error RetroErr.Underflow);
+        assert(h.verify_invariants());
+        result * 10u64 + h.minimum().unwrap().as(u64)
+    }
+}
+
+struct Change {
+    t: usize,
+    op: u8,
+    when_at: usize,
+    commit: bool,
+}
+
+impl Draw for Change {
+    fn draw() -> #Random !TestErr Self {
+        let r = Random()# % 12u64;
+        let op = when {
+            r < 5u64 => 0u8,
+            r < 8u64 => 1u8,
+            else => (2u64 + Random()# % 6u64).as(u8),
+        }
+        Self { t: (Random()# % 32u64).as(usize), op: op, when_at: (Random()# % 32u64).as(usize), commit: Random()# % 5u64 != 0u64 }
+    }
+}
+
+struct Reply {
+    code: u8,
+    staged: u32,
+    current: u32,
+    past: u32,
+    live: u32,
+}
+
+derive Clone, Copy, Eq for Reply;
+
+struct Tree {
+    q: RetroQueue,
+    valid: bool,
+}
+
+impl Tree {
+    fn modify(*self, c: *Change) -> !RetroErr void {
+        let h = self.q;
+        c.op.* match {
+            0u8 => {
+                let id = h.at<h>(c.t.*)!;
+                h.erase<h>(id)!
+            },
+            1u8 => h.pop_min(c.t.*)!,
+            _ => h.push(c.t.*, c.op.*.as(u32))!,
+        }
+    }
+
+    fn status(*self, c: *Change) -> u8 {
+        self.modify(c)! {
+            RetroErr.Stale => return 1u8,
+            RetroErr.Conflict => return 2u8,
+            RetroErr.Underflow => return 3u8,
+            _ => unreachable(),
+        }
+        0u8
+    }
+}
+
+impl NaiveOracle<Change, Reply> for Tree {
+    fn initial() -> Self = Self { q: RetroQueue.new(32usize), valid: true }
+
+    fn apply(*self, c: *Change) -> Reply {
+        let h = self.q;
+        let a = h.begin<h>()! {
+            _ => abort(),
+        }
+        let code = self.status(c);
+        let staged = h.minimum().unwrap_or(0u32);
+        self.valid.* = h.verify_invariants();
+        h.finish<h>(a, c.commit.*);
+        var mask = BitVec<32>.zero();
+        for i in 0usize..32usize {
+            if h.slot(i).phase == .survivor {
+                mask[i] = 1;
+            }
+        }
+        Reply {
+            code: code,
+            staged: staged,
+            current: h.minimum().unwrap_or(0u32),
+            past: h.minimum_at(c.when_at.*).unwrap().unwrap_or(0u32),
+            live: mask.as(u32),
+        }
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.* and self.q.verify_invariants();
+}
+
+struct Replay {
+    events: Array<u8, 32>,
+}
+
+impl Replay {
+    fn least(*self, bits: BitVec<32>) -> ?usize {
+        var key = 255u8;
+        var at: ?usize = null;
+        for i in 0usize..32usize {
+            if bits[i] == 1 and self.events[i].* < key {
+                key = self.events[i].*;
+                at = i;
+            }
+        }
+        at
+    }
+
+    fn replay(*self, n: usize) -> ?BitVec<32> {
+        var live = BitVec<32>.zero();
+        for i in 0usize..n {
+            continue while self.events[i].* == 0u8;
+            if self.events[i].* == 1u8 {
+                let k? = self.least(live) else { return null; }
+                live[k] = 0;
+            } else {
+                live[i] = 1;
+            }
+        }
+        live
+    }
+
+    fn minimum(*self, n: usize) -> u32 {
+        let t? = self.least(self.replay(n).unwrap()) else { return 0u32; }
+        self.events[t].*.as(u32)
+    }
+}
+
+impl NaiveOracle<Change, Reply> for Replay {
+    fn initial() -> Self = Self { events: Array<u8, 32>.from_repeat(0u8) }
+
+    fn apply(*self, c: *Change) -> Reply {
+        let old = self.events[c.t.*].*;
+        var code = 0u8;
+        if old == 0u8 and c.op.* == 0u8 {
+            code = 1u8;
+        } else if old != 0u8 and c.op.* != 0u8 {
+            code = 2u8;
+        } else {
+            self.events[c.t.*].* = c.op.*;
+            if self.replay(32usize) matches null {
+                self.events[c.t.*].* = old;
+                code = 3u8;
+            }
+        }
+        let staged = self.minimum(32usize);
+        if not c.commit.* {
+            self.events[c.t.*].* = old;
+        }
+        Reply {
+            code: code,
+            staged: staged,
+            current: self.minimum(32usize),
+            past: self.minimum(c.when_at.* + 1usize),
+            live: self.replay(32usize).unwrap().as(u32),
+        }
+    }
+
+    fn verify_invariants(*self) -> bool = self.replay(32usize) != null;
+}
+
+pub fn run() -> u64 {
+    assert(Type.size_of(?Phase) == Type.size_of(Phase));
+    let storage = scratch_bytes(65536usize);
+    assert(check_allocators(Fixture, storage.as_slice()).unwrap() > 0usize);
+    let failure = check_oracle(Tree, Replay, Change, Reply, .seed = 19u64, .label = "DS-19").unwrap();
+    assert(failure matches null);
+    let value: u64 = Fixture.run();
+    assert(value == EXPECTED);
+    value
+}
+
+test bridges {
+    assert(run() == EXPECTED);
+}
+
+test below_zero_rejection_and_ties {
+    let q = RetroQueue.new(7usize);
+    q.push(0usize, u32.MAX).unwrap();
+    q.push(1usize, u32.MAX).unwrap();
+    q.pop_min(4usize).unwrap();
+    assert(q.slot(1usize).phase == .survivor and q.slot(0usize).phase == .deleted);
+    q.pop_min(3usize).unwrap();
+    let h = q.at<q.ref>(0usize).unwrap();
+    assert(q.erase<q.ref>(h) matches error RetroErr.Underflow);
+    q.push(6usize, 0u32).unwrap();
+    assert(q.pop_min(2usize) matches error RetroErr.Underflow);
+    assert(q.minimum_at(0usize).unwrap() == u32.MAX and q.minimum() == 0u32);
+    assert(q.verify_invariants());
+    let z = RetroQueue.new(0usize);
+    assert(z.push(0usize, 0u32) matches error RetroErr.Time);
+    assert(z.verify_invariants());
+}

@@ -1,0 +1,455 @@
+pub use suite.{EXPECTED, run}
+use parallel_kit.{Control, PoolErr, Task, ThreadPool}
+use std.io.IoErr;
+use std.mem.deliver_domain_alloc;
+use std.prelude.*;
+use std.simd.Simd;
+use std.sync.{AtomicOrdering, AtomicUsize, Send}
+
+fn part(x: Slice<u32>, i: usize, n: usize) -> &x Slice<u32> = x.slice(i, i + n).unwrap();
+
+fn transfer(src: Slice<u32>, dst: Slice<u32>) {
+    var j = 0usize;
+    while j + 4usize <= src.len() {
+        let v = Simd<u32, 4>.from_slice(part(src, j, 4usize)).unwrap();
+        assert(v.copy_to_slice(part(dst, j, 4usize)));
+        j += 4usize;
+    }
+    for k in j..src.len() {
+        dst[k].* = src[k].*;
+    }
+}
+
+fn merge(data: Slice<u32>, tmp: Slice<u32>, mid: usize) {
+    let n = data.len();
+    return while mid >= n or data[mid - 1usize].* <= data[mid].*;
+    var a = 0usize;
+    var b = mid;
+    for i in 0usize..n {
+        if a < mid and (b == n or data[a].* <= data[b].*) {
+            tmp[i].* = data[a].*;
+            a += 1usize;
+        } else {
+            tmp[i].* = data[b].*;
+            b += 1usize;
+        }
+    }
+    transfer(tmp, data);
+}
+
+fn sort_leaf(data: Slice<u32>, tmp: Slice<u32>) {
+    let n = data.len();
+    return while n < 2usize;
+    let m = n / 2usize;
+    sort_leaf(part(data, 0usize, m), part(tmp, 0usize, m));
+    sort_leaf(part(data, m, n - m), part(tmp, m, n - m));
+    merge(data, tmp, m);
+}
+
+fn ascend(data: Slice<u32>, step: usize) {
+    let n = data.len();
+    return while n <= step;
+    let mid = n / 2usize;
+    ascend(part(data, 0usize, mid), step);
+    ascend(part(data, mid, mid), step);
+    data[n - 1usize].* = data[n - 1usize].*.wrapping_add(data[mid - 1usize].*);
+}
+
+fn descend(data: Slice<u32>, step: usize) {
+    let n = data.len();
+    return while n <= step;
+    let mid = n / 2usize;
+    let left = data[mid - 1usize].*;
+    data[mid - 1usize].* = data[n - 1usize].*;
+    data[n - 1usize].* = left.wrapping_add(data[n - 1usize].*);
+    descend(part(data, 0usize, mid), step);
+    descend(part(data, mid, mid), step);
+}
+
+-- Each quadrant is an origin in a row-major matrix with stride 2m.
+fn operand(src: Slice<u32>, out: Slice<u32>, m: usize, a: usize, b: ?usize, subtract: bool) {
+    let n = m * 2usize;
+    let start = a / 2usize * m * n + a % 2usize * m;
+    for row in 0usize..m {
+        let x = part(src, start + row * n, m);
+        let dst = part(out, row * m, m);
+        let q? = b else {
+            transfer(x, dst);
+            continue;
+        }
+        let y = part(src, q / 2usize * m * n + q % 2usize * m + row * n, m);
+        var j = 0usize;
+        while j + 4usize <= m {
+            let u = Simd<u32, 4>.from_slice(part(x, j, 4usize)).unwrap();
+            let v = Simd<u32, 4>.from_slice(part(y, j, 4usize)).unwrap();
+            let z = if subtract { u.sub(v) } else { u.add(v) }
+            assert(z.copy_to_slice(part(dst, j, 4usize)));
+            j += 4usize;
+        }
+        for i in j..m {
+            dst[i].* = if subtract { x[i].*.wrapping_sub(y[i].*) } else { x[i].*.wrapping_add(y[i].*) }
+        }
+    }
+}
+
+fn factors(j: usize, m: usize, a: Slice<u32>, b: Slice<u32>, x: Slice<u32>, y: Slice<u32>) {
+    when {
+        j == 0usize => {
+            operand(a, x, m, 0usize, 3usize, false);
+            operand(b, y, m, 0usize, 3usize, false);
+        },
+        j == 1usize => {
+            operand(a, x, m, 2usize, 3usize, false);
+            operand(b, y, m, 0usize, null, false);
+        },
+        j == 2usize => {
+            operand(a, x, m, 0usize, null, false);
+            operand(b, y, m, 1usize, 3usize, true);
+        },
+        j == 3usize => {
+            operand(a, x, m, 3usize, null, false);
+            operand(b, y, m, 2usize, 0usize, true);
+        },
+        j == 4usize => {
+            operand(a, x, m, 0usize, 1usize, false);
+            operand(b, y, m, 3usize, null, false);
+        },
+        j == 5usize => {
+            operand(a, x, m, 2usize, 0usize, true);
+            operand(b, y, m, 0usize, 1usize, false);
+        },
+        else => {
+            operand(a, x, m, 1usize, 3usize, true);
+            operand(b, y, m, 2usize, 3usize, false);
+        },
+    }
+}
+
+fn combine(out: Slice<u32>, m: usize, z: Slice<u32>, stride: usize) {
+    for i in 0usize..m * m {
+        let row = i / m;
+        let dst = row * m * 2usize + i % m;
+        let p = z[i].*;
+        let q = z[stride + i].*;
+        let r = z[2usize * stride + i].*;
+        let s = z[3usize * stride + i].*;
+        let t = z[4usize * stride + i].*;
+        let u = z[5usize * stride + i].*;
+        let v = z[6usize * stride + i].*;
+        out[dst].* = p.wrapping_add(s).wrapping_sub(t).wrapping_add(v);
+        out[dst + m].* = r.wrapping_add(t);
+        out[dst + m * m * 2usize].* = q.wrapping_add(s);
+        out[dst + m * m * 2usize + m].* = p.wrapping_sub(q).wrapping_add(r).wrapping_add(u);
+    }
+}
+
+fn product(n: usize, a: Slice<u32>, b: Slice<u32>, out: Slice<u32>, scratch: Slice<u32>) {
+    if n <= 2usize {
+        for i in 0usize..n {
+            for j in 0usize..n {
+                var s = 0u32;
+                for k in 0usize..n {
+                    s = s.wrapping_add(a[i * n + k].*.wrapping_mul(b[k * n + j].*));
+                }
+                out[i * n + j].* = s;
+            }
+        }
+        return;
+    }
+    let m = n / 2usize;
+    let len = m * m;
+    let x = part(scratch, 7usize * len, len);
+    let y = part(scratch, 8usize * len, len);
+    let rest = part(scratch, 9usize * len, 3usize * len);
+    for j in 0usize..7usize {
+        factors(j, m, a, b, x, y);
+        product(m, x, y, part(scratch, j * len, len), rest);
+    }
+    combine(out, m, scratch, len);
+}
+
+enum Op {
+    leaf,
+    join,
+    up,
+    down,
+    strassen,
+}
+
+derive Clone, Copy, Eq for Op;
+
+struct Branch {
+    m: usize,
+    op: Op,
+    a: Slice<u32>,
+    b: Slice<u32>,
+    slot: Slice<u32>,
+    index: usize,
+    width: usize,
+    done: *AtomicUsize,
+}
+
+-- SAFETY: only fork creates a Branch. Inputs are read-only until the
+-- synchronous join. Each slot is private to one job. The completion
+-- counter remains on the submitter's stack and is updated atomically.
+unsafe impl Send for Branch {}
+
+impl Task for Branch {
+    fn run(self, worker: usize) -> Control {
+        if self.op == Op.strassen {
+            let len = self.width;
+            let n = self.m;
+            let x = part(self.slot, len, len);
+            let y = part(self.slot, 2usize * len, len);
+            factors(self.index, n, self.a, self.b, x, y);
+            product(n, x, y, part(self.slot, 0usize, len), part(self.slot, 3usize * len, 3usize * len));
+        } else {
+            let len = self.a.len();
+            let out = part(self.slot, 0usize, len);
+            transfer(self.a, out);
+            self.op match {
+                .leaf => sort_leaf(out, part(self.slot, len, len)),
+                .join => merge(out, part(self.slot, len, len), self.width / 2usize),
+                .up => ascend(out, 1usize),
+                .down => descend(out, 1usize),
+                .strassen => abort(),
+            }
+        }
+        let _ = self.done.fetch_add(1usize, AtomicOrdering.release);
+        Control.proceed
+    }
+}
+
+struct Split {
+    op: Op,
+    a: Slice<u32>,
+    b: Slice<u32>,
+    left: Slice<u32>,
+    right: Slice<u32>,
+    width: usize,
+    m: usize,
+    done: *AtomicUsize,
+}
+
+impl Split {
+    fn slot(*self, j: usize) -> Slice<u32> {
+        let stride = self.width.* * (self.op.* == Op.strassen).select(6usize, 2usize);
+        let base = if j % 2usize == 0usize { self.left.* } else { self.right.* }
+        part(base, j / 2usize * stride, stride)
+    }
+
+    fn make(*self, j: usize) -> Branch {
+        let w = self.width.*;
+        let a = if self.op.* == Op.strassen { self.a.* } else { part(self.a.*, j * w, w) }
+        Branch { m: self.m.*, op: self.op.*, a: a, b: self.b.*, slot: self.slot(j), index: j, width: w, done: self.done.* }
+    }
+}
+
+pub struct Workers {
+    private pool: ThreadPool<Branch>,
+}
+
+impl Workers {
+    pub fn new(threads: usize) -> ![IoErr, PoolErr] Self {
+        return error PoolErr.InvalidRange while threads > 16usize;
+        Self { pool: ThreadPool<Branch>.new(threads)! }
+    }
+
+    fn fork(
+        *self,
+        op: Op,
+        a: Slice<u32>,
+        b: Slice<u32>,
+        width: usize,
+        m: usize,
+        left: *Vec<u32, .A = G, .allocator = ga>,
+        right: *Vec<u32, .A = G, .allocator = ga>,
+        out: Slice<u32>,
+    ) -> !PoolErr void
+    where
+        G :- Allocator,
+        quote ga: lift *G,
+        requires separated(left.buffer(), right.buffer()),
+    {
+        let count = if op == Op.strassen { 7usize } else { a.len() / width }
+        let done = AtomicUsize.new(0usize);
+        let split = Split { op: op, a: a, b: b, left: left.as_slice(), right: right.as_slice(), width: width, m: m, done: done.ref }
+        let plan = split.ref;
+        let stats = self.pool.parallel_for(0usize, count, |j| plan.make(j))!;
+        assert(stats.completed() == count and done.load(AtomicOrdering.acquire) == count);
+        for j in 0usize..count {
+            transfer(part(split.slot(j), 0usize, width), part(out, j * width, width));
+        }
+    }
+}
+
+pub struct ForkJoin
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private data: Vec<u32, .A = A, .allocator = allocator>,
+    private len: usize,
+    private capacity: usize,
+}
+
+impl ForkJoin<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn storage(n: usize) -> !AllocErr Vec<u32, .A = A, .allocator = alloc> {
+        let v = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        for j in 0usize..n {
+            v.try_push(0u32)!;
+        }
+        v
+    }
+
+    pub fn try_new(n: usize) -> !AllocErr Self {
+        return error AllocErr.InvalidLayout while n > 0x1000000usize;
+        var cap = 1usize;
+        while cap < n {
+            cap *= 2usize;
+        }
+        Self { data: Self.storage(cap * 2usize)!, len: 0usize, capacity: n }
+    }
+
+    pub fn new(n: usize) -> !DecideAllocErr(alloc) Self
+    where
+        requires n <= 0x1000000usize,
+    {
+        deliver_alloc<alloc>(Self.try_new(n))
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        let n = self.data.len();
+        self.len.* <= self.capacity.* and self.capacity.* <= n / 2usize and n.count_ones() == 1u32 and (n == 2usize or n / 4usize < self.capacity.*)
+    }
+
+    pub spec fn result_view(*self) -> MemoryView = self.data.buffer();
+
+    pub fn result(*self) -> &self.result_view() Slice<u32>
+    where
+        outcomes read(self) and system(),
+    {
+        part(self.data.as_slice(), 0usize, self.len.*)
+    }
+
+    fn padded(*self, input: Slice<u32>) -> !PoolErr usize {
+        return error PoolErr.InvalidRange while input.len() > self.capacity.*;
+        var n = 1usize;
+        while n < input.len() {
+            n *= 2usize;
+        }
+        n
+    }
+
+    fn copy(*self, input: Slice<u32>, n: usize, sort: bool) {
+        self.len.* = input.len();
+        var fill = 0u32;
+        if sort {
+            for i in 0usize..input.len() {
+                fill = fill.max(input[i].*);
+            }
+        }
+        transfer(input, self.data.as_slice());
+        for i in input.len()..n {
+            self.data[i].* = fill;
+        }
+    }
+
+    pub fn merge_sort(*self, pool: *Workers, input: Slice<u32>) -> !DecideAllocErr(alloc) !PoolErr void
+    where
+        outcomes read(input) and modify(self, pool, A.as(Allocator).alloc_state_view(alloc)) and io_effect(),
+    {
+        deliver_domain_alloc<alloc>(PoolErr, self.try_merge_sort(pool, input))
+    }
+
+    pub fn try_merge_sort(*self, pool: *Workers, input: Slice<u32>) -> ![AllocErr, PoolErr] void
+    where
+        outcomes read(input) and modify(self, pool, A.as(Allocator).alloc_state_view(alloc)) and io_effect(),
+    {
+        let n = self.padded(input)!;
+        let left = Self.storage(2usize * n)!;
+        let right = Self.storage(n)!;
+        self.copy(input, n, true);
+        let data = part(self.data.as_slice(), 0usize, n);
+        var w = 8usize.min(n);
+        pool.fork(Op.leaf, data, data, w, 0usize, left.ref, right.ref, data)!;
+        while w < n {
+            w *= 2usize;
+            pool.fork(Op.join, data, data, w, 0usize, left.ref, right.ref, data)!;
+        }
+    }
+
+    pub fn scan(*self, pool: *Workers, input: Slice<u32>) -> !DecideAllocErr(alloc) !PoolErr u32
+    where
+        outcomes read(input) and modify(self, pool, A.as(Allocator).alloc_state_view(alloc)) and io_effect(),
+    {
+        deliver_domain_alloc<alloc>(PoolErr, self.try_scan(pool, input))
+    }
+
+    pub fn try_scan(*self, pool: *Workers, input: Slice<u32>) -> ![AllocErr, PoolErr] u32
+    where
+        outcomes read(input) and modify(self, pool, A.as(Allocator).alloc_state_view(alloc)) and io_effect(),
+    {
+        let n = self.padded(input)!;
+        let left = Self.storage(2usize * n)!;
+        let right = Self.storage(n)!;
+        self.copy(input, n, false);
+        let data = part(self.data.as_slice(), 0usize, n);
+        let w = 8usize.max(n / 64usize).min(n);
+        pool.fork(Op.up, data, data, w, 0usize, left.ref, right.ref, data)!;
+        ascend(data, w);
+        let total = data[n - 1usize].*;
+        data[n - 1usize].* = 0u32;
+        descend(data, w);
+        pool.fork(Op.down, data, data, w, 0usize, left.ref, right.ref, data)!;
+        total
+    }
+
+    pub fn multiply(*self, pool: *Workers, a: Slice<u32>, b: Slice<u32>, n: usize) -> !DecideAllocErr(alloc) !PoolErr void
+    where
+        outcomes read(a, b) and modify(self, pool, A.as(Allocator).alloc_state_view(alloc)) and io_effect(),
+    {
+        deliver_domain_alloc<alloc>(PoolErr, self.try_multiply(pool, a, b, n))
+    }
+
+    pub fn try_multiply(*self, pool: *Workers, a: Slice<u32>, b: Slice<u32>, n: usize) -> ![AllocErr, PoolErr] void
+    where
+        outcomes read(a, b) and modify(self, pool, A.as(Allocator).alloc_state_view(alloc)) and io_effect(),
+    {
+        return error PoolErr.InvalidRange while n == 0usize or n > 4096usize or n.count_ones() != 1u32;
+        return error PoolErr.InvalidRange while n * n > self.capacity.* or a.len() != n * n or b.len() != n * n;
+        if n == 1usize {
+            self.len.* = 1usize;
+            self.data[0usize].* = a[0usize].*.wrapping_mul(b[0usize].*);
+            return;
+        }
+        let m = n / 2usize;
+        let len = m * m;
+        let left = Self.storage(24usize * len)!;
+        let right = Self.storage(18usize * len)!;
+        pool.fork(Op.strassen, a, b, len, m, left.ref, right.ref, self.data.as_slice())!;
+        self.len.* = n * n;
+        combine(left.as_slice(), m, self.data.as_slice(), len);
+        transfer(part(left.as_slice(), 0usize, n * n), self.data.as_slice());
+    }
+}
+
+test validate_shapes {
+    assert(Workers.new(0usize) matches error PoolErr.NoWorkers);
+    assert(Workers.new(17usize) matches error PoolErr.InvalidRange);
+    let pool = Workers.new(2usize)! {
+        _ => abort(),
+    }
+    let run = ForkJoin.new(32usize);
+    let a = [3u32, 4u32, 1u32, 2u32];
+    let b = [2u32, 0u32, 0u32, 2u32];
+    assert(run.multiply(pool.ref, a.as_slice(), b.as_slice(), 3usize) matches error PoolErr.InvalidRange);
+    run.multiply(pool.ref, a.as_slice(), b.as_slice(), 2usize).unwrap();
+    assert(run.result()[0usize].* == 6u32 and run.result()[3usize].* == 4u32);
+    run.merge_sort(pool.ref, a.as_slice()).unwrap();
+    assert(run.result()[0usize].* == 1u32 and run.result()[3usize].* == 4u32);
+    assert(run.scan(pool.ref, a.as_slice()).unwrap() == 10u32);
+    assert(run.verify_invariants());
+    assert(run.result()[0usize].* == 0u32 and run.result()[3usize].* == 8u32);
+}

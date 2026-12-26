@@ -1,0 +1,384 @@
+use alg_051.{Cdcl, CnfErr, Truth}
+use std.mem.{Id, alloc_effect, deliver_domain_alloc}
+use std.prelude.*;
+pub use suite.{EXPECTED, run}
+
+pub struct Ground {
+    pub symbol: u32,
+    pub children: ?Tuple<usize, usize>,
+}
+
+derive Clone, Copy for Ground;
+
+impl Ground {
+    pub fn constant(symbol: u32) -> Self = Self { symbol: symbol, children: null }
+    pub fn app(symbol: u32, x: usize, y: usize) -> Self = Self { symbol: symbol, children: (x, y) }
+}
+
+pub struct Equality {
+    pub lhs: usize,
+    pub rhs: usize,
+}
+
+derive Clone, Copy for Equality;
+
+pub enum TheoryErr {
+    InvalidTerm,
+    InvalidAtom,
+    InvalidFormula,
+}
+
+derive Clone, Copy, Eq, Debug for TheoryErr;
+
+pub struct Scope where T, quote owner: *T {
+    private mark: usize,
+    private depth: usize,
+}
+
+impl Linear for Scope<T, owner> where T, quote owner: *T {}
+
+impl Scope<T, owner> where T, quote owner: *T {
+    fn consume(self) -> Tuple<usize, usize> {
+        let Scope { mark, depth } = self;
+        (mark, depth)
+    }
+}
+
+pub effect on_atom(index: usize, equal: bool);
+
+struct Class {
+    parent: usize,
+    size: usize,
+}
+
+derive Clone, Copy for Class;
+
+struct Evidence {
+    left: usize,
+    right: usize,
+    assumption: ?usize,
+    child: usize,
+}
+
+derive Clone, Copy for Evidence;
+
+pub struct Theory
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private terms: Vec<Ground, .A = A, .allocator = allocator>,
+    private atoms: Vec<Equality, .A = A, .allocator = allocator>,
+    private classes: Vec<Class, .A = A, .allocator = allocator>,
+    private forest: Vec<Evidence, .A = A, .allocator = allocator>,
+    private positive: Vec<bool, .A = A, .allocator = allocator>,
+    private used: Vec<bool, .A = A, .allocator = allocator>,
+    private levels: usize,
+    private rounds: usize,
+}
+
+impl Theory<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
+    pub fn new(terms: Slice<Ground>, atoms: Slice<Equality>) -> !DecideAllocErr(a) !TheoryErr Self {
+        deliver_domain_alloc<a>(TheoryErr, Self.try_new(terms, atoms))
+    }
+
+    fn try_new(terms: Slice<Ground>, atoms: Slice<Equality>) -> ![AllocErr, TheoryErr] Self {
+        let n = terms.len();
+        let m = atoms.len();
+        return error TheoryErr.InvalidAtom while m > 1073741824usize;
+        let t = Self {
+            terms: Vec<Ground, .A = A, .allocator = a>.try_with_capacity(n)!,
+            atoms: Vec<Equality, .A = A, .allocator = a>.try_with_capacity(m)!,
+            classes: Vec<Class, .A = A, .allocator = a>.try_with_capacity(n)!,
+            forest: Vec<Evidence, .A = A, .allocator = a>.try_with_capacity(n)!,
+            positive: Vec<bool, .A = A, .allocator = a>.try_with_capacity(m)!,
+            used: Vec<bool, .A = A, .allocator = a>.try_with_capacity(m)!,
+            levels: 0usize,
+            rounds: 0usize,
+        }
+        for i in 0usize..n {
+            let term = terms[i].*;
+            if term.children matches _? {
+                let (left, right) = term.children.unwrap();
+                return error TheoryErr.InvalidTerm while left >= i or right >= i;
+            }
+            t.terms.try_push(term)!;
+            t.classes.try_push(Class { parent: i, size: 1usize })!;
+        }
+        for i in 0usize..m {
+            let atom = atoms[i].*;
+            return error TheoryErr.InvalidAtom while atom.lhs >= n or atom.rhs >= n;
+            t.atoms.try_push(atom)!;
+            t.positive.try_push(false)!;
+            t.used.try_push(false)!;
+        }
+        t.close()!;
+        t
+    }
+
+    pub fn begin(*self) -> Scope<Self, owner>
+    where
+        quote owner: *Theory<.A = A, .allocator = a>,
+        requires Id<owner> == Id<self>,
+    {
+        self.levels.* += 1usize;
+        Scope<Self, owner> { mark: self.forest.len(), depth: self.levels.* }
+    }
+
+    fn rewind(*self, mark: usize) {
+        while self.forest.len() > mark {
+            let e = self.forest.pop().unwrap();
+            let p = self.classes[e.child].parent.*;
+            self.classes[p].size.* -= self.classes[e.child].size.*;
+            self.classes[e.child].parent.* = e.child;
+        }
+    }
+
+    pub fn rollback(*self, scope: Scope<Self, owner>)
+    where
+        quote owner: *Theory<.A = A, .allocator = a>,
+        requires Id<owner> == Id<self>,
+        outcomes modify(self, .heap) and system() and kill(.heap, self.forest.buffer()),
+    {
+        let (mark, depth) = scope.consume();
+        assert(depth == self.levels.*);
+        self.rewind(mark);
+        self.levels.* -= 1usize;
+    }
+
+    fn root(*self, x: usize) -> usize {
+        var at = x;
+        while self.classes[at].parent.* != at {
+            at = self.classes[at].parent.*;
+        }
+        at
+    }
+
+    pub fn same(*self, u: usize, v: usize) -> bool {
+        u < self.terms.len() and v < self.terms.len() and self.root(u) == self.root(v)
+    }
+
+    fn merge(*self, left: usize, right: usize, index: ?usize) -> !AllocErr bool {
+        let u = self.root(left);
+        let v = self.root(right);
+        return false while u == v;
+        let swap = self.classes[u].size.* > self.classes[v].size.*;
+        let child = if swap { v } else { u }
+        let parent = if swap { u } else { v }
+        self.forest.try_push(Evidence { left: left, right: right, assumption: index, child: child })!;
+        self.classes[child].parent.* = parent;
+        self.classes[parent].size.* += self.classes[child].size.*;
+        true
+    }
+
+    fn congruent(*self, u: Ground, v: Ground) -> bool {
+        return false while u.symbol != v.symbol;
+        let a? = u.children else { return v.children matches null; }
+        let b? = v.children else { return false; }
+        let (x, y) = a;
+        let (l, r) = b;
+        self.same(x, l) and self.same(y, r)
+    }
+
+    fn close(*self) -> !AllocErr void {
+        var changed = true;
+        while changed {
+            changed = false;
+            for i in 0usize..self.terms.len() {
+                for j in 0usize..i {
+                    continue while self.same(i, j);
+                    if self.congruent(self.terms[i].*, self.terms[j].*) {
+                        changed = self.merge(i, j, null)!;
+                    }
+                }
+            }
+        }
+    }
+
+    pub fn assume(*self, index: usize) -> !DecideAllocErr(a) void
+    where
+        outcomes modify(self, .heap) and system() and alloc_effect(a) and kill(.heap, self.forest.buffer()),
+    {
+        let e = self.atoms[index].*;
+        let _ = deliver_alloc<a>(self.merge(e.lhs, e.rhs, index))!;
+        deliver_alloc<a>(self.close())
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        var roots = 0usize;
+        for i in 0usize..self.terms.len() {
+            if self.root(i) == i {
+                roots += 1usize;
+                var size = 0usize;
+                for j in 0usize..self.terms.len() {
+                    if self.same(i, j) {
+                        size += 1usize;
+                    }
+                }
+                return false while self.classes[i].size.* != size;
+            }
+            for j in 0usize..i {
+                return false while self.congruent(self.terms[i].*, self.terms[j].*) and not self.same(i, j);
+            }
+        }
+        for j in 0usize..self.forest.len() {
+            let why = self.forest[j].*;
+            return false while not self.same(why.left, why.right);
+        }
+        roots + self.forest.len() == self.terms.len()
+    }
+}
+
+fn dispatch(self_db: *Cdcl<.A = A, .allocator = a>, n: usize) -> #on_atom void where A :- Allocator, quote a: lift *A {
+    for i in 0usize..n {
+        let id = self_db.atom<self_db>(i).unwrap();
+        on_atom(i, self_db.model<self_db>(id) == Truth.yes)#;
+    }
+}
+
+impl Theory<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
+    fn rebuild(*self, mark: usize) -> !AllocErr void {
+        self.rewind(mark);
+        for j in 0usize..self.atoms.len() {
+            if self.used[j].* {
+                let e = self.atoms[j].*;
+                let _ = self.merge(e.lhs, e.rhs, j)!;
+            }
+        }
+        self.close()
+    }
+
+    fn refine(*self, mark: usize, formula: *Vec<i32, .A = A, .allocator = a>) -> !AllocErr bool {
+        let n = self.atoms.len();
+        for j in 0usize..n {
+            self.used[j].* = self.positive[j].*;
+        }
+        self.rebuild(mark)!;
+        var selected: ?usize = null;
+        for j in 0usize..n {
+            let e = self.atoms[j].*;
+            if not self.positive[j].* and self.same(e.lhs, e.rhs) {
+                selected = j;
+                break;
+            }
+        }
+        let target? = selected else { return true; }
+        let conflict = self.atoms[target].*;
+
+        -- First remove assumptions that never merged two classes.
+        for j in 0usize..n {
+            self.used[j].* = false;
+        }
+        for i in mark..self.forest.len() {
+            let id = self.forest[i].assumption.*;
+            if id != null {
+                self.used[id].* = true;
+            }
+        }
+
+        -- Recheck necessity in the original context. Removing further
+        -- equalities can never make an earlier necessary premise redundant.
+        var best = 0usize;
+        for j in 0usize..n {
+            continue while not self.used[j].*;
+            self.used[j].* = false;
+            self.rebuild(mark)!;
+            if not self.same(conflict.lhs, conflict.rhs) {
+                self.used[j].* = true;
+                best += 1usize;
+            }
+        }
+        if n <= 12usize and best > 1usize {
+            var mask = 0u32;
+            var chosen = 0u32;
+            for j in 0usize..n {
+                if self.positive[j].* {
+                    mask += BitVec<32>.from_bit(j).as(u32);
+                }
+                if self.used[j].* {
+                    chosen += BitVec<32>.from_bit(j).as(u32);
+                }
+            }
+            var subset = mask;
+            while subset > 0u32 {
+                subset = ((subset - 1u32)'bitvec and mask'bitvec).as(u32);
+                let count = subset'bitvec.count_ones().as(usize);
+                continue while count >= best;
+                for j in 0usize..n {
+                    self.used[j].* = subset'bitvec[j] == 1;
+                }
+                self.rebuild(mark)!;
+                if self.same(conflict.lhs, conflict.rhs) {
+                    chosen = subset;
+                    best = count;
+                }
+            }
+            for j in 0usize..n {
+                self.used[j].* = chosen'bitvec[j] == 1;
+            }
+        }
+        formula.try_push(target.as(i32) + 1i32)!;
+        for j in 0usize..n {
+            if self.used[j].* {
+                formula.try_push(-(j.as(i32) + 1i32))!;
+            }
+        }
+        formula.try_push(0i32)!;
+        false
+    }
+
+    pub fn rounds(*self) -> usize = self.rounds.*;
+
+    pub fn check(*self, input: Slice<i32>) -> !DecideAllocErr(a) !TheoryErr bool
+    where
+        outcomes read(input) and modify(self, .heap) and system() and alloc_effect(a) and kill(.heap, self.forest.buffer()),
+    {
+        deliver_domain_alloc<a>(TheoryErr, self.try_check(input))
+    }
+
+    fn try_check(*self, input: Slice<i32>) -> ![AllocErr, TheoryErr] bool {
+        let formula = Vec<i32, .A = A, .allocator = a>.try_with_capacity(input.len())!;
+        for i in 0usize..input.len() {
+            formula.try_push(input[i].*)!;
+        }
+        self.rounds.* = 0usize;
+        while true {
+            let model =
+                Cdcl<.A = A, .allocator = a>.try_solve(self.atoms.len(), formula.as_slice())! {
+                    CnfErr.Variable or CnfErr.MissingTerminator => return error TheoryErr.InvalidFormula,
+                }!;
+            self.rounds.* += 1usize;
+            return false while not model.sat();
+            let positive = self.positive.as_slice();
+            dispatch<A, a>(model.ref, self.atoms.len())# {
+                on_atom(i, value) => positive[i].* = value,
+            }
+            let mark = self.forest.len();
+            let consistent = self.refine(mark, formula.ref)! {
+                _ as err => {
+                    self.rewind(mark);
+                    return error err;
+                },
+            }
+            self.rewind(mark);
+            return true while consistent;
+        }
+        unreachable()
+    }
+}
+
+test functions {
+    let nodes: Array<Ground, 4> = [Ground.constant(0u32), Ground.constant(1u32), Ground.app(2u32, 0usize, 0usize), Ground.app(2u32, 1usize, 1usize)];
+    let pairs: Array<Equality, 2> = [Equality { lhs: 0usize, rhs: 1usize }, Equality { lhs: 2usize, rhs: 3usize }];
+    let solver = Theory.new(nodes.as_slice(), pairs.as_slice()).unwrap();
+    let q: Array<i32, 4> = [1, 0, -2, 0];
+    assert(not solver.check(q.as_slice()).unwrap() and solver.rounds() == 2usize);
+    assert(solver.verify_invariants() and not solver.same(2usize, 3usize));
+    let frame = solver.begin<solver.ref>();
+    solver.assume(0usize);
+    assert(solver.same(2usize, 3usize));
+    assert(not solver.check(q.as_slice().slice(2usize, 4usize).unwrap()).unwrap());
+    solver.rollback<solver.ref>(frame);
+    assert(solver.check(q.as_slice().slice(2usize, 4usize).unwrap()).unwrap());
+}

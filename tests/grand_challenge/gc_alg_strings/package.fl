@@ -1,0 +1,17 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.tests",
+    name: "gc_alg_strings",
+    version: "0.1.0",
+    entry: "src/main.fl",
+    implicit_prelude: false,
+    dependencies: {
+        std: { namespace: "lang.flurry" },
+        prng: { path: "../../../packages/prng" },
+        hash_kit: { path: "../../../packages/hash_kit" },
+        soa_kit: { path: "../../../packages/soa_kit" },
+        property_test: { path: "../../../packages/property_test" },
+        gc_harness: { path: "../gc_harness" },
+        sais: { path: "src/alg_011/implementation" },
+        gc_ds_succinct_text: { path: "../gc_ds_succinct_text" },
+    },
+}

@@ -1,0 +1,360 @@
+use soa_kit.{SoaRecord, SoaVec}
+use std.mem.Id;
+use std.prelude.*;
+pub use suite.{EXPECTED, run}
+
+pub struct Snapshot where T, quote owner: *T {
+    private slot: usize,
+    private serial: u64,
+}
+
+impl Clone for Snapshot<T, owner> where T, quote owner: *T {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for Snapshot<T, owner> where T, quote owner: *T {}
+
+pub struct Checkpoint where T, quote owner: *T {
+    private mark: usize,
+}
+
+impl Linear for Checkpoint<T, owner> where T, quote owner: *T {}
+
+impl Checkpoint<T, owner> where T, quote owner: *T {
+    fn close(self) -> usize {
+        let Checkpoint { mark } = self;
+        mark
+    }
+}
+
+pub enum HistoryErr {
+    Stale,
+    BadVertex,
+    Exhausted,
+    Pending,
+    Unindexed,
+}
+
+derive Clone, Copy, Eq, Debug for HistoryErr;
+
+struct Change {
+    parent: usize,
+    source: usize,
+    op: u32,
+    serial: u64,
+}
+
+derive Clone, Copy, SoaRecord for Change;
+
+enum Action {
+    add,
+    remove,
+}
+
+derive Clone, Copy, Eq for Action;
+
+pure comptime fn Destination(tag: Symbol) -> Type {
+    tag match {
+        .add => usize,
+        .remove => usize,
+        _ => NoReturn,
+    }
+}
+
+struct Delta {
+    code: u32,
+}
+
+derive Clone, Copy for Delta;
+
+impl Delta {
+    pure fn vertex(self) -> out: usize
+    where
+        ensures out < 0x8000_0000usize,
+    {
+        self.code'bitvec[1..32].as(usize)
+    }
+}
+
+impl VariantPatternView for Delta {
+    assoc Tag: Type = Action;
+    assoc View: pure comptime fn(Symbol) -> Type = Destination;
+
+    fn variant_pattern_view_tag(*self) -> Action {
+        if self.code.*'bitvec[0] == 1 { .add } else { .remove }
+    }
+
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
+        self.*.vertex()
+    }
+}
+
+-- Both projections depend only on the immutable four-byte edge operation.
+unsafe impl StableVariantPatternView for Delta {}
+
+struct Span {
+    start: usize,
+    end: usize,
+}
+
+derive Clone, Copy for Span;
+
+struct Entry {
+    change: Delta,
+    life: Span,
+}
+
+derive Clone, Copy for Entry;
+
+pub struct Adjacency {
+    private row: Slice<Entry>,
+    private time: usize,
+}
+
+impl Adjacency {
+    -- Changes are grouped by destination, newest version first.
+    pub fn next(*self, cursor: *usize) -> ?usize {
+        while cursor.* < self.row.len() {
+            let key = self.row[cursor.*].change.*.vertex();
+            var active: ?usize = null;
+            var found = false;
+            while cursor.* < self.row.len() and self.row[cursor.*].change.*.vertex() == key {
+                let item = self.row[cursor.*].*;
+                cursor.* += 1usize;
+                if not found and item.life.start <= self.time.* and self.time.* < item.life.end {
+                    found = true;
+                    item.change match {
+                        .add(v) => {
+                            active = v;
+                        },
+                        .remove(_) => {
+                            active = null;
+                        },
+                    }
+                }
+            }
+            return active while active != null;
+        }
+        null
+    }
+}
+
+pub struct History
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private log: SoaVec<Change, .A = A, .allocator = allocator>,
+    private spans: Vec<Span, .A = A, .allocator = allocator>,
+    private edges: Vec<Entry, .A = A, .allocator = allocator>,
+    private order: Vec<usize, .A = A, .allocator = allocator>,
+    private bounds: Vec<usize, .A = A, .allocator = allocator>,
+    private length: usize,
+    private serial: u64,
+    private pending: bool,
+    private indexed: bool,
+}
+
+impl History<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn build(vertices: usize, capacity: usize) -> !DecideAllocErr(alloc) Self = deliver_alloc<alloc>(Self.try_build(vertices, capacity));
+
+    pub fn try_build(vertices: usize, capacity: usize) -> !AllocErr Self {
+        return error AllocErr.InvalidLayout while vertices > 0x8000_0000usize or capacity == usize.MAX;
+        let h = Self {
+            log: SoaVec<Change, .A = A, .allocator = alloc>.try_with_capacity(capacity + 1usize)!,
+            spans: Vec<Span, .A = A, .allocator = alloc>.try_with_capacity(capacity + 1usize)!,
+            edges: Vec<Entry, .A = A, .allocator = alloc>.try_with_capacity(capacity)!,
+            order: Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(capacity)!,
+            bounds: Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(vertices + 1usize)!,
+            length: 1usize,
+            serial: 0u64,
+            pending: false,
+            indexed: true,
+        }
+        for i in 0usize..(vertices + 1usize) {
+            h.bounds.try_push(0usize)!;
+        }
+        for i in 0usize..(capacity + 1usize) {
+            h.log.try_push(Change { parent: 0usize, source: 0usize, op: 0u32, serial: 0u64 })!;
+            h.spans.try_push(Span { start: 0usize, end: 1usize })!;
+            if i > 0usize {
+                h.order.try_push(0usize)!;
+                h.edges.try_push(Entry { change: Delta { code: 0u32 }, life: Span { start: 0usize, end: 0usize } })!;
+            }
+        }
+        h
+    }
+
+    pub fn len(*self) -> count: usize
+    where
+        ensures count >= 1usize,
+    {
+        self.length.*
+    }
+
+    pub spec fn journal(*self) -> MemoryView = self.log.buffer();
+    pub spec fn payload(*self) -> MemoryView = self.edges.buffer();
+
+    pub fn at(*self, slot: usize) -> !HistoryErr Snapshot<Self, owner>
+    where
+        quote owner: *History<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        return error HistoryErr.Stale while slot >= self.length.*;
+        Snapshot<Self, owner> { slot: slot, serial: self.log.col_get(.serial, slot).unwrap() }
+    }
+
+    pub fn begin(*self) -> !HistoryErr Checkpoint<Self, owner>
+    where
+        quote owner: *History<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        return error HistoryErr.Pending while self.pending.*;
+        self.pending.* = true;
+        Checkpoint<Self, owner> { mark: self.length.* }
+    }
+
+    pub fn finish(*self, token: Checkpoint<Self, owner>, commit: bool)
+    where
+        quote owner: *History<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        let mark = token.close();
+        self.pending.* = false;
+        if not commit {
+            self.length.* = mark;
+            self.indexed.* = false;
+        }
+    }
+
+    pub fn fork(*self, base: Snapshot<Self, owner>, u: usize, v: usize, add: bool) -> !HistoryErr Snapshot<Self, owner>
+    where
+        quote owner: *History<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        return error HistoryErr.BadVertex while u >= self.bounds.len() - 1usize or v >= self.bounds.len() - 1usize;
+        return error HistoryErr.Stale while base.slot >= self.length.* or self.log.col_get(.serial, base.slot).unwrap() != base.serial;
+        return error HistoryErr.Exhausted while self.length.* == self.log.len() or self.serial.* == u64.MAX;
+        let slot = self.length.*;
+        self.serial.* += 1u64;
+        let bit = if add { 1u1 } else { 0u1 }
+        let code = (v'bitvec[0..31] ++ bit'bitvec).as(u32);
+        assert(self.log.set(slot, Change { parent: base.slot, source: u, op: code, serial: self.serial.* }));
+        self.length.* += 1usize;
+        self.indexed.* = false;
+        Snapshot<Self, owner> { slot: slot, serial: self.serial.* }
+    }
+
+    -- Stable counting sort. Reverse chronological order breaks ties.
+    fn distribute(*self, by_source: bool) {
+        let n = self.bounds.len() - 1usize;
+        for i in 0usize..(n + 1usize) {
+            self.bounds[i].* = 0usize;
+        }
+        for i in 1usize..self.length.* {
+            let d = Delta { code: self.log.col_get(.op, i).unwrap() }
+            let key = if by_source { self.log.col_get(.source, i).unwrap() } else { d.vertex() }
+            self.bounds[key].* += 1usize;
+        }
+        for i in 1usize..(n + 1usize) {
+            self.bounds[i].* += self.bounds[i - 1usize].*;
+        }
+        for i in 1usize..self.length.* {
+            let slot = if by_source { self.order[self.length.* - i - 1usize].* } else { i }
+            let d = Delta { code: self.log.col_get(.op, slot).unwrap() }
+            let key = if by_source { self.log.col_get(.source, slot).unwrap() } else { d.vertex() }
+            self.bounds[key].* -= 1usize;
+            let pos = self.bounds[key].*;
+            if by_source {
+                self.edges[pos].* = Entry { change: d, life: self.spans[slot].* }
+            } else {
+                self.order[pos].* = slot;
+            }
+        }
+    }
+
+    -- Parents precede children even if siblings were interleaved in the log.
+    -- Accumulate subtree sizes, then allocate each child a contiguous interval.
+    pub fn index(*self) {
+        return while self.indexed.*;
+        for i in 0usize..self.length.* {
+            self.spans[i].* = Span { start: 0usize, end: 1usize }
+        }
+        for j in 1usize..self.length.* {
+            let i = self.length.* - j;
+            let p = self.log.col_get(.parent, i).unwrap();
+            self.spans[p].end.* += self.spans[i].end.*;
+        }
+        for i in 1usize..self.length.* {
+            let p = self.log.col_get(.parent, i).unwrap();
+            self.spans[i].start.* = self.spans[p].start.* + 1usize;
+            self.spans[p].start.* += self.spans[i].end.*;
+        }
+        for i in 0usize..self.length.* {
+            let end = self.spans[i].start.* + 1usize;
+            self.spans[i].* = Span { start: end - self.spans[i].end.*, end: end }
+        }
+        self.distribute(false);
+        self.distribute(true);
+        self.indexed.* = true;
+    }
+
+    pub fn ancestor(*self, older: Snapshot<Self, owner>, newer: Snapshot<Self, owner>) -> !HistoryErr bool
+    where
+        quote owner: *History<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        return error HistoryErr.Stale while older.slot >= self.length.* or self.log.col_get(.serial, older.slot).unwrap() != older.serial;
+        return error HistoryErr.Stale while newer.slot >= self.length.* or self.log.col_get(.serial, newer.slot).unwrap() != newer.serial;
+        return error HistoryErr.Unindexed while not self.indexed.*;
+        let outer = self.spans[older.slot].*;
+        let at = self.spans[newer.slot].start.*;
+        outer.start <= at and at < outer.end
+    }
+
+    pub fn neighbors(*self, version: Snapshot<Self, owner>, u: usize) -> &self.payload() !HistoryErr Adjacency
+    where
+        quote owner: *History<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        outcomes
+            read(self, self.payload(), self.journal(), self.bounds.buffer(), self.spans.buffer())
+                and write(self.log, self.bounds, self.edges, self.spans)
+                and system(),
+    {
+        return error HistoryErr.Stale while version.slot >= self.length.* or self.log.col_get(.serial, version.slot).unwrap() != version.serial;
+        return error HistoryErr.Unindexed while not self.indexed.*;
+        return error HistoryErr.BadVertex while u >= self.bounds.len() - 1usize;
+        let start = self.bounds[u].*;
+        let end = self.bounds[u + 1usize].*;
+        let items = self.edges.as_slice();
+        let part = items.slice(start, end).unwrap();
+        Adjacency { row: part, time: self.spans[version.slot].start.* }
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        return false while self.length.* == 0usize or self.length.* > self.log.len();
+        for i in 1usize..self.length.* {
+            let p = self.log.col_get(.parent, i).unwrap();
+            return false while p >= i or self.log.col_get(.serial, i).unwrap() <= self.log.col_get(.serial, i - 1usize).unwrap();
+            if self.indexed.* {
+                let child = self.spans[i].*;
+                let outer = self.spans[p].*;
+                return false while outer.start >= child.start or child.start >= child.end or child.end > outer.end;
+            }
+        }
+        return true while not self.indexed.*;
+        let n = self.bounds.len() - 1usize;
+        return false while self.bounds[0usize].* != 0usize or self.bounds[n].* != self.length.* - 1usize;
+        for u in 0usize..n {
+            let start = self.bounds[u].*;
+            let end = self.bounds[u + 1usize].*;
+            return false while start > end or end >= self.length.*;
+            for j in start..end {
+                let key = self.edges[j].change.*.vertex();
+                return false while key >= n or (j > start and self.edges[j - 1usize].change.*.vertex() > key);
+            }
+        }
+        self.spans[0usize].end.* == self.length.*
+    }
+}

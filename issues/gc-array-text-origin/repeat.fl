@@ -1,0 +1,22 @@
+use std.prelude.*;
+
+struct Counts {
+    lanes: Array<usize, 2>,
+    data: Vec<usize>,
+}
+
+fn make(n: usize) -> !AllocErr Counts {
+    eprintln("initialize");
+    let counters = Counts { lanes: Array<usize, 2>.from_repeat(0usize), data: Vec<usize>.try_with_capacity(n)! }
+    for i in 0usize..n {
+        counters.data.try_push(i)!;
+        counters.lanes[i % 2usize].* += 1usize;
+    }
+    counters
+}
+
+pub fn main() -> i32 {
+    let copy = make(4usize).unwrap();
+    assert(copy.lanes[0usize].* == 2usize);
+    0i32
+}

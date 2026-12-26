@@ -1,0 +1,259 @@
+use alg_033.{Extrapolate, MOD, Recurrence, RecurrenceErr, Solver}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use meta;
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+const SAMPLE: meta.List<u64> = [1, 4, 7, 13, 43, 127, 328, 850];
+const TARGET: u64 = 1000000000000000000u64;
+pub const EXPECTED: u64 = Solver.bake(SAMPLE, TARGET);
+
+struct Fixture {}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        let input = Array<u64, 8>.from_comptime_list(SAMPLE);
+        Solver.evaluate<.A = A, .allocator = allocator>(input.as_slice(), TARGET)! {
+            RecurrenceErr.EmptySample => abort(),
+            RecurrenceErr.NonCanonical { position: _, value: _, modulus: _ } => abort(),
+            RecurrenceErr.OrderTooHigh { order: _, limit: _ } => abort(),
+        }
+    }
+}
+
+struct Input {
+    initial: Array<u64, 8>,
+    weight: Array<u64, 8>,
+    bound: usize,
+    index: usize,
+}
+
+impl Draw for Input {
+    fn draw() -> #Random !TestErr Self {
+        let initial = Array<u64, 8>.from_repeat(0u64);
+        let weight = Array<u64, 8>.from_repeat(0u64);
+        let k = 1usize + (Random()# % 8u64).as(usize);
+        let mode = Random()# % 4u64;
+        let alphabet = if mode == 0u64 { MOD } else { mode }
+        for i in 0usize..k {
+            initial[i].* = Random()# % alphabet;
+            weight[i].* = Random()# % alphabet;
+        }
+        Self { initial: initial, weight: weight, bound: k, index: (Random()# % 112u64).as(usize) }
+    }
+}
+
+impl Input {
+    -- A generator of order at most k. Trailing zeros and cancellations
+    -- often reduce the shortest recurrence below the chosen bound.
+    fn terms(*self, count: usize) -> Array<u64, 112> {
+        let values = Array<u64, 112>.from_repeat(0u64);
+        let k = self.bound.*;
+        for i in 0usize..k {
+            values[i].* = self.initial[i].*;
+        }
+        for i in k..count {
+            var value = 0u64;
+            for j in 0usize..k {
+                value = (value + self.weight[j].* * values[i - 1usize - j].*) % MOD;
+            }
+            values[i].* = value;
+        }
+        values
+    }
+}
+
+struct Reply {
+    order: usize,
+    value: u64,
+}
+
+derive Clone, Copy, Eq for Reply;
+
+struct Fast {
+    valid: bool,
+}
+
+impl NaiveOracle<Input, Reply> for Fast {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, cmd: *Input) -> Reply {
+        let size = 2usize * cmd.bound.*;
+        let sample = cmd.terms(size);
+        let storage = sample.as_slice();
+        let seen = storage.slice(0usize, size).unwrap();
+        let model = Recurrence.fit(seen).unwrap();
+        let value = model.nth(cmd.index.*.as(u64));
+        self.valid.* = model.verify_invariants(seen) and model.order() <= cmd.bound.*;
+        Reply { order: model.order(), value: value }
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+-- For a sequence generated with order at most k, the k by k Hankel
+-- matrix has rank equal to its minimal order. Use fraction-free row
+-- elimination here so the oracle shares no polynomial or inverse code.
+fn rank(values: Slice<u64>, k: usize) -> usize {
+    let matrix = Array<u64, 64>.from_repeat(0u64);
+    for i in 0usize..k {
+        for j in 0usize..k {
+            matrix[i * k + j].* = values[i + j].*;
+        }
+    }
+    var row = 0usize;
+    for col in 0usize..k {
+        var pivot = row;
+        while pivot < k and matrix[pivot * k + col].* == 0u64 {
+            pivot += 1usize;
+        }
+        continue while pivot == k;
+        if pivot != row {
+            for j in col..k {
+                let old = matrix[pivot * k + j].*;
+                matrix[pivot * k + j].* = matrix[row * k + j].*;
+                matrix[row * k + j].* = old;
+            }
+        }
+        let scale = matrix[row * k + col].*;
+        for i in (row + 1usize)..k {
+            let x = matrix[i * k + col].*;
+            continue while x == 0u64;
+            for j in col..k {
+                let left = matrix[i * k + j].* * scale % MOD;
+                let right = matrix[row * k + j].* * x % MOD;
+                matrix[i * k + j].* = (left + MOD - right) % MOD;
+            }
+        }
+        row += 1usize;
+    }
+    row
+}
+
+struct Direct {}
+
+impl NaiveOracle<Input, Reply> for Direct {
+    fn initial() -> Self = Self {}
+
+    fn apply(*self, cmd: *Input) -> Reply {
+        let k = cmd.bound.*;
+        let index = cmd.index.*;
+        let sequence = cmd.terms((index + 1usize).max(2usize * k));
+        Reply { order: rank(sequence.as_slice(), k), value: sequence[index].* }
+    }
+
+    fn verify_invariants(*self) -> bool = true;
+}
+
+pub fn run() -> u64 {
+    let storage = scratch_bytes(16384usize);
+    let requests = check_allocators(Fixture, storage.as_slice()).unwrap();
+    assert(requests > 0usize);
+    let failure = check_oracle(Fast, Direct, Input, Reply, .label = "ALG-033", .seed = 33u64).unwrap();
+    assert(failure matches null);
+    let value: u64 = Fixture.run();
+    assert(value == EXPECTED);
+    value
+}
+
+test predict_at_quintillion {
+    let actual = run();
+
+    -- Independently evaluated with the companion matrix of [2,0,3,5].
+    assert(actual == 675862766u64);
+    let input = Array<u64, 8>.from_comptime_list(SAMPLE);
+    let model = Recurrence.fit(input.as_slice()).unwrap();
+    assert(model.order() == 4usize);
+    assert(model.coefficient(0usize) matches null);
+    assert(model.coefficient(1usize).contains(2u64));
+    assert(model.coefficient(2usize).contains(0u64));
+    assert(model.coefficient(3usize).contains(3u64));
+    assert(model.coefficient(4usize).contains(5u64));
+    assert(model.coefficient(5usize) matches null);
+}
+
+test non_power_of_two_order {
+    -- A periodic unit impulse has a permutation Hankel matrix.
+    let values = Vec<u64>.with_capacity(514usize);
+    for i in 0usize..514usize {
+        values.push(if i % 257usize == 0usize { 1u64 } else { 0u64 });
+    }
+    let model = Recurrence.fit(values.as_slice()).unwrap();
+    assert(model.order() == 257usize and model.verify_invariants(values.as_slice()));
+    let multiple = TARGET - TARGET % 257u64;
+    assert(model.nth(multiple) == 1u64 and model.nth(multiple + 1u64) == 0u64);
+}
+
+test zero_sequence_transient_and_full_width_index {
+    let zero: Array<u64, 4> = [0, 0, 0, 0];
+    let model = Recurrence.fit(zero.as_slice()).unwrap();
+    assert(model.order() == 0usize and model.nth(u64.MAX) == 0u64);
+    let transient: Array<u64, 6> = [0, 0, 1, 0, 0, 0];
+    let finite = Recurrence.fit(transient.as_slice()).unwrap();
+    assert(finite.order() == 3usize and finite.nth(2u64) == 1u64 and finite.nth(TARGET) == 0u64);
+    let alternating: Array<u64, 2> = [1, 998244352];
+    let signs = Recurrence.fit(alternating.as_slice()).unwrap();
+    assert(signs.nth(0u64) == 1u64 and signs.nth(u64.MAX) == MOD - 1u64);
+}
+
+test reject_invalid_samples {
+    let empty = Recurrence.fit(Slice<u64>.empty());
+    assert(empty matches error RecurrenceErr.EmptySample);
+    let input: Array<u64, 4> = [1, 2, 998244353, 4];
+    let invalid = Recurrence.fit(input.as_slice());
+    assert(invalid matches error RecurrenceErr.NonCanonical { position: 2usize, value: 998244353u64, modulus: 998244353u64 });
+}
+
+-- A consumer needing only the offending sample position can translate
+-- the full error payload without losing the distinction from a size limit.
+enum SampleErr {
+    Empty,
+    Invalid(usize),
+    UnsupportedOrder(usize),
+}
+
+struct Locate {}
+
+impl HandleError<RecurrenceErr, !SampleErr u64> for Locate {
+    fn handle_error(*self, err: RecurrenceErr) -> !SampleErr u64 {
+        err match {
+            .EmptySample => error SampleErr.Empty,
+            .NonCanonical { position: i, value: _, modulus: _ } => error SampleErr.Invalid(i),
+            .OrderTooHigh { order: k, limit: _ } => error SampleErr.UnsupportedOrder(k),
+        }
+    }
+}
+
+const LOCATE: Locate = Locate {}
+
+fn predict(sample: Slice<u64>, index: u64) -> !SampleErr u64 {
+    Solver.evaluate(sample, index).use(LOCATE)!
+}
+
+test error_payload_projection {
+    assert(Type.size_of(Locate) == 0usize);
+    let input: Array<u64, 4> = [1, 2, 998244353, 4];
+    assert(predict(input.as_slice(), 3u64) matches error SampleErr.Invalid(2usize));
+    assert(predict(Slice<u64>.empty(), 3u64) matches error SampleErr.Empty);
+    let storage = input.as_slice();
+    assert(predict(storage.slice(0usize, 2usize).unwrap(), 3u64).unwrap() == 8u64);
+}
+
+test baked_degenerate_prefixes {
+    const empty_series: meta.List<u64> = [0, 0];
+    const impulse: meta.List<u64> = [0, 0, 1, 0, 0, 0];
+    const zero = Solver.bake(empty_series, 53u64);
+    const peak = Solver.bake(impulse, 2u64);
+    const tail = Solver.bake(impulse, 17u64);
+    let zeros = Array<u64, 2>.from_comptime_list(empty_series);
+    let spike = Array<u64, 6>.from_comptime_list(impulse);
+    assert(zero == 0u64 and zero == Solver.evaluate(zeros.as_slice(), 53u64).unwrap());
+    assert(peak == 1u64 and peak == Solver.evaluate(spike.as_slice(), 2u64).unwrap());
+    assert(tail == 0u64 and tail == Solver.evaluate(spike.as_slice(), 17u64).unwrap());
+}

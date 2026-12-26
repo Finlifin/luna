@@ -1,0 +1,138 @@
+pub use suite.{EXPECTED, run}
+use builtin.math.{bit_and, bit_or, bit_xor}
+use pke.{canonical, decrypt, encrypt, generate}
+use sponge.Sponge;
+use std.mem.deliver_alloc;
+use std.prelude.*;
+
+pub enum KemErr {
+    NoncanonicalKey,
+}
+
+derive Clone, Copy, Eq, Debug for KemErr;
+
+-- Deterministic interface to the internal FIPS 203 algorithms.
+-- The seed and message inputs in this test package are public vectors.
+pub struct KemCoins {
+    private bytes: Array<u8, 32>,
+}
+
+impl Linear for KemCoins {}
+
+impl KemCoins {
+    pub fn fixture(value: Array<u8, 32>) -> Self = Self { bytes: value }
+
+    pub fn encapsulate(self, ek: *Array<u8, 1184>, ct: *Array<u8, 1088>) -> !KemErr Array<u8, 32> {
+        let KemCoins { bytes } = self;
+        return error KemErr.NoncanonicalKey while not canonical(ek.as_slice());
+        let hash = digest(ek.as_slice());
+        let g = derive_pair(bytes.as_slice(), hash.as_slice());
+        let buf = g.as_slice();
+        encrypt(ek.as_slice(), bytes.as_slice(), buf.slice(32usize, 64usize).unwrap(), ct.as_slice());
+        let key = Array<u8, 32>.from_repeat(0u8);
+        for i in 0usize..32usize {
+            key[i].* = g[i].*;
+        }
+        key
+    }
+}
+
+fn digest(data: Slice<u8>) -> Array<u8, 32> {
+    let h = Sponge.sha3_256();
+    h.absorb(data);
+    h.finish();
+    let out = Array<u8, 32>.from_repeat(0u8);
+    h.squeeze(out.as_slice());
+    out
+}
+
+fn derive_pair(msg: Slice<u8>, h: Slice<u8>) -> Array<u8, 64> {
+    let g = Sponge.sha3_512();
+    g.absorb(msg);
+    g.absorb(h);
+    g.finish();
+    let pair = Array<u8, 64>.from_repeat(0u8);
+    g.squeeze(pair.as_slice());
+    pair
+}
+
+pub struct MlKem768
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private dk: Vec<u8, .A = A, .allocator = allocator>,
+}
+
+impl Drop for MlKem768<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
+    fn drop(*self) {
+        for i in 0usize..self.dk.len() {
+            unsafe {
+                builtin.mem.volatile_write(self.dk[i], 0u8);
+            }
+        }
+    }
+}
+
+impl MlKem768<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
+    pub fn from_seed(seed: *Array<u8, 64>) -> !DecideAllocErr(a) Self {
+        let dk = deliver_alloc<a>(Self.storage())!;
+        generate(seed, dk.as_slice());
+        Self { dk: dk }
+    }
+
+    fn storage() -> !AllocErr Vec<u8, .A = A, .allocator = a> {
+        let v = Vec<u8, .A = A, .allocator = a>.try_with_capacity(2400usize)!;
+        for i in 0usize..2400usize {
+            v.try_push(0u8)!;
+        }
+        v
+    }
+
+    pub fn public_key(*self) -> Array<u8, 1184> {
+        let out = Array<u8, 1184>.from_repeat(0u8);
+        for i in 0usize..1184usize {
+            out[i].* = self.dk[i + 1152usize].*;
+        }
+        out
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        return false while self.dk.len() != 2400usize;
+        let raw = self.dk.as_slice();
+        let ek = raw.slice(1152usize, 2336usize).unwrap();
+        let h = digest(ek);
+        var diff = 0u8;
+        for i in 0usize..32usize {
+            diff = bit_or(diff, bit_xor(h[i].*, raw[2336usize + i].*));
+        }
+        canonical(ek) and diff == 0u8
+    }
+
+    pub fn decapsulate(*self, ct: *Array<u8, 1088>) -> Array<u8, 32> {
+        let raw = self.dk.as_slice();
+        let msg = decrypt(raw, ct.as_slice());
+        let pair = derive_pair(msg.as_slice(), raw.slice(2336usize, 2368usize).unwrap());
+        let xof = Sponge.shake256();
+        xof.absorb(raw.slice(2368usize, 2400usize).unwrap());
+        xof.absorb(ct.as_slice());
+        xof.finish();
+        let key = Array<u8, 32>.from_repeat(0u8);
+        xof.squeeze(key.as_slice());
+        let check = Array<u8, 1088>.from_repeat(0u8);
+        let buf = pair.as_slice();
+        encrypt(raw.slice(1152usize, 2336usize).unwrap(), msg.as_slice(), buf.slice(32usize, 64usize).unwrap(), check.as_slice());
+        var diff = 0u8;
+        for i in 0usize..1088usize {
+            diff = bit_or(diff, bit_xor(check[i].*, ct[i].*));
+        }
+
+        -- Select G's first half on equality, otherwise keep J(z || c).
+        let mask = diff.as(u16).wrapping_sub(1u16).wrapping_shr(8u32).as(u8);
+        for i in 0usize..32usize {
+            key[i].* = bit_xor(key[i].*, bit_and(mask, bit_xor(key[i].*, pair[i].*)));
+        }
+        key
+    }
+}

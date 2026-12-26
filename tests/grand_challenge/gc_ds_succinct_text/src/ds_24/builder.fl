@@ -1,0 +1,141 @@
+use ds_24.{Layout, groups}
+use sais.try_suffix_array;
+use std.prelude.*;
+
+fn mark(image: Slice<u32>, base: usize, pos: usize) {
+    let slot = image[base + 2usize * (pos / 32usize) + 1usize];
+    slot.* = (slot.*'bitvec or BitVec<32>.from_bit(pos % 32usize)).as(u32);
+}
+
+fn directory(image: Slice<u32>, base: usize, n: usize) -> usize {
+    var total = 0usize;
+    for i in 0usize..groups(n, 32usize) {
+        let slot = base + 2usize * i;
+        image[slot].* = total.as(u32);
+        total += image[slot + 1usize].*'bitvec.count_ones().as(usize);
+    }
+    total
+}
+
+struct Weighted {
+    code: u32,
+    weight: u32,
+}
+
+derive Clone, Copy for Weighted;
+
+impl Weighted {
+    fn one(self, level: usize) -> bool = (self.code'bitvec and BitVec<32>.from_bit(level)).any();
+}
+
+-- Build a wavelet matrix on run heads only. The temporary lengths
+-- travel with the heads through each stable partition.
+fn matrix(image: Slice<u32>, map: Layout, levels: usize, items: Slice<Weighted>, work: Slice<Weighted>) {
+    let r = items.len();
+    for level in 0usize..levels {
+        let bit = levels - level - 1usize;
+        let base = map.matrix + level * map.stride;
+        for j in 0usize..r {
+            if items[j].*.one(bit) {
+                mark(image, base + 1usize, j);
+            }
+        }
+        var left = 0usize;
+        var right = r - directory(image, base + 1usize, r);
+        image[base].* = right.as(u32);
+        for j in 0usize..r {
+            let item = items[j].*;
+            if item.one(bit) {
+                work[right].* = item;
+                right += 1usize;
+            } else {
+                work[left].* = item;
+                left += 1usize;
+            }
+        }
+        for j in 0usize..r {
+            items[j].* = work[j].*;
+        }
+    }
+    for j in 0usize..r {
+        image[map.weights + j + 1usize].* = image[map.weights + j].* + items[j].weight.*;
+    }
+}
+
+fn encode(input: Slice<u8>) -> !AllocErr Vec<u32, .A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    let suffixes = try_suffix_array<.A = A, .allocator = alloc>(input)!;
+    let size = input.len() + 1usize;
+    let freq = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(257usize)!;
+    for i in 0usize..257usize {
+        freq.try_push(0u32)!;
+    }
+    let items = Vec<Weighted, .A = A, .allocator = alloc>.new();
+    var sigma = 0usize;
+    for row in 0usize..size {
+        let pos = if row == 0usize { input.len() } else { suffixes[row - 1usize].* }
+        let symbol = if pos == 0usize { 0usize } else { input[pos - 1usize].*.as(usize) + 1usize }
+        if freq[symbol].* == 0u32 {
+            sigma += 1usize;
+        }
+        freq[symbol].* += 1u32;
+        if items.len() == 0usize or items[items.len() - 1usize].code.* != symbol.as(u32) {
+            items.try_push(Weighted { code: symbol.as(u32), weight: 1u32 })!;
+        } else {
+            items[items.len() - 1usize].weight.* += 1u32;
+        }
+    }
+    var levels = 0usize;
+    var capacity = 1usize;
+    while capacity < sigma {
+        levels += 1usize;
+        capacity *= 2usize;
+    }
+    let runs = items.len();
+    let map = Layout.new(size, sigma, runs, levels);
+    let words = map.weights + runs + 1usize;
+    let cells = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(words)!;
+    for i in 0usize..words {
+        cells.try_push(0u32)!;
+    }
+    let image = cells.as_slice();
+    image[0usize].* = size.as(u32);
+    image[1usize].* = sigma.as(u32);
+    image[2usize].* = runs.as(u32);
+    image[3usize].* = levels.as(u32);
+    var code = 0usize;
+    var prefix = 0u32;
+    for symbol in 0usize..257usize {
+        continue while freq[symbol].* == 0u32;
+        image[4usize + 2usize * code].* = symbol.as(u32);
+        image[5usize + 2usize * code].* = prefix;
+        prefix += freq[symbol].*;
+        freq[symbol].* = code.as(u32);
+        code += 1usize;
+    }
+    let work = Vec<Weighted, .A = A, .allocator = alloc>.try_with_capacity(runs)!;
+    var start = 0usize;
+    for j in 0usize..runs {
+        let dense = freq[items[j].code.*.as(usize)].*;
+        items[j].code.* = dense;
+        work.try_push(items[j].*)!;
+        mark(image, map.starts, start);
+        image[map.heads + 2usize * j].* = start.as(u32);
+        image[map.heads + 2usize * j + 1usize].* = dense;
+        start += items[j].weight.*.as(usize);
+    }
+    var sample = 0usize;
+    for row in 0usize..size {
+        let pos = if row == 0usize { input.len() } else { suffixes[row - 1usize].* }
+        if pos % 64usize == 0usize {
+            mark(image, map.flags, row);
+            image[map.sa + sample].* = pos.as(u32);
+            image[map.isa + pos / 64usize].* = row.as(u32);
+            sample += 1usize;
+        }
+    }
+    let starts = directory(image, map.starts, size);
+    let flags = directory(image, map.flags, size);
+    assert(starts == runs and flags == groups(size, 64usize));
+    matrix(image, map, levels, items.as_slice(), work.as_slice());
+    cells
+}

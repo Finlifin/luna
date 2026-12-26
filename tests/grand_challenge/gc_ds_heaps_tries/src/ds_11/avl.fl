@@ -1,0 +1,202 @@
+use ds_11.Id;
+use std.prelude.*;
+
+struct Branch {
+    key: u64,
+    left: ?Id,
+    right: ?Id,
+    height: usize,
+}
+
+derive Clone, Copy for Branch;
+
+impl Branch {
+    pure fn leaf(key: u64) -> Self = Self { key: key, left: null, right: null, height: 1usize }
+}
+
+-- All nodes in a bucket fit in one slab. A bit marks a live slot.
+struct Bucket {
+    nodes: Array<Branch, 64>,
+    live: BitVec<64>,
+    root: ?Id,
+    fence: u64,
+    prev: ?Id,
+    next: ?Id,
+}
+
+impl Bucket {
+    fn empty() -> Self {
+        Self { nodes: Array<Branch, 64>.from_repeat(Branch.leaf(0u64)), live: 0, root: null, fence: 0u64, prev: null, next: null }
+    }
+
+    fn len(*self) -> usize = self.live.*.as(u64).count_ones().as(usize);
+
+    fn height(*self, link: ?Id) -> usize {
+        let id? = link else { return 0usize; }
+        self.nodes[id.index()].height.*
+    }
+
+    fn update(*self, id: Id) {
+        let n = self.nodes[id.index()].*;
+        let h = self.height(n.left).max(self.height(n.right)) + 1usize;
+        self.nodes[id.index()].height.* = h;
+    }
+
+    fn rotate(*self, id: Id, left: bool) -> Id {
+        let node = self.nodes[id.index()].*;
+        let pivot = if left { node.right.unwrap() } else { node.left.unwrap() }
+        let child = self.nodes[pivot.index()].*;
+        if left {
+            self.nodes[id.index()].right.* = child.left;
+            self.nodes[pivot.index()].left.* = id;
+        } else {
+            self.nodes[id.index()].left.* = child.right;
+            self.nodes[pivot.index()].right.* = id;
+        }
+        self.update(id);
+        self.update(pivot);
+        pivot
+    }
+
+    fn balance(*self, id: Id) -> Id {
+        self.update(id);
+        let n = self.nodes[id.index()].*;
+        let l = self.height(n.left);
+        let r = self.height(n.right);
+        return id while l <= r + 1usize and r <= l + 1usize;
+        let left = r > l;
+        let child = if left { n.right.unwrap() } else { n.left.unwrap() }
+        let c = self.nodes[child.index()].*;
+        let inner = if left { c.left } else { c.right }
+        let outer = if left { c.right } else { c.left }
+        if self.height(inner) > self.height(outer) {
+            let pivot = self.rotate(child, not left);
+            if left {
+                self.nodes[id.index()].right.* = pivot;
+            } else {
+                self.nodes[id.index()].left.* = pivot;
+            }
+        }
+        self.rotate(id, left)
+    }
+
+    fn attach(*self, link: ?Id, key: u64) -> Id {
+        let id? = link else {
+            let bit = (not self.live.*).as(u64).trailing_zeros().as(usize);
+            self.live.* = self.live.* or BitVec<64>.from_bit(bit);
+            self.nodes[bit].* = Branch.leaf(key);
+            return Id.at(bit.as(u32));
+        }
+        let n = self.nodes[id.index()].*;
+        if key < n.key {
+            let child = self.attach(n.left, key);
+            self.nodes[id.index()].left.* = child;
+        } else {
+            let child = self.attach(n.right, key);
+            self.nodes[id.index()].right.* = child;
+        }
+        self.balance(id)
+    }
+
+    fn add(*self, key: u64) {
+        let root = self.attach(self.root.*, key);
+        self.root.* = root;
+    }
+
+    fn extreme(*self, from: Id, last: bool) -> u64 {
+        var it = from;
+        while true {
+            let n = self.nodes[it.index()].*;
+            let link = if last { n.right } else { n.left }
+            let next? = link else { return n.key; }
+            it = next;
+        }
+        unreachable()
+    }
+
+    fn detach(*self, id: Id, key: u64) -> ?Id {
+        let n = self.nodes[id.index()].*;
+        when {
+            key < n.key => {
+                let child = self.detach(n.left.unwrap(), key);
+                self.nodes[id.index()].left.* = child;
+            },
+            key > n.key => {
+                let child = self.detach(n.right.unwrap(), key);
+                self.nodes[id.index()].right.* = child;
+            },
+            n.left == null or n.right == null => {
+                self.live.* = self.live.* and not BitVec<64>.from_bit(id.index());
+                return n.right while n.left == null;
+                return n.left;
+            },
+            else => {
+                let right = n.right.unwrap();
+                let replacement = self.extreme(right, false);
+                let child = self.detach(right, replacement);
+                self.nodes[id.index()].key.* = replacement;
+                self.nodes[id.index()].right.* = child;
+            },
+        }
+        self.balance(id)
+    }
+
+    fn erase(*self, key: u64) {
+        let root = self.detach(self.root.*.unwrap(), key);
+        self.root.* = root;
+    }
+
+    fn search(*self, key: u64, after: bool, inclusive: bool) -> ?u64 {
+        var it = self.root.*;
+        var result: ?u64 = null;
+        while it is id? do {
+            let n = self.nodes[id.index()].*;
+            return key while inclusive and key == n.key;
+            let take = if after { n.key > key } else { n.key < key }
+            if take {
+                result = n.key;
+            }
+            it = if take == after { n.left } else { n.right }
+        }
+        result
+    }
+
+    fn contains(*self, key: u64) -> bool = self.search(key, true, true).contains(key);
+
+    fn audit(*self, link: ?Id, lower: ?u64, upper: ?u64, seen: *BitVec<64>) -> bool {
+        let id? = link else { return true; }
+        return false while id.index() >= 64usize;
+        let mask = BitVec<64>.from_bit(id.index());
+        return false while (seen.* and mask) != 0;
+        seen.* = seen.* or mask;
+        let n = self.nodes[id.index()].*;
+        if lower is low? do {
+            return false while n.key <= low;
+        }
+        if upper is high? do {
+            return false while n.key >= high;
+        }
+        return false while not self.audit(n.left, lower, n.key, seen) or not self.audit(n.right, n.key, upper, seen);
+        let l = self.height(n.left);
+        let r = self.height(n.right);
+        n.height == l.max(r) + 1usize and l <= r + 1usize and r <= l + 1usize
+    }
+
+    fn verify_invariants(*self) -> bool {
+        var seen: BitVec<64> = 0;
+        self.audit(self.root.*, null, null, seen.ref) and self.live.* == seen
+    }
+}
+
+test avl_rotations {
+    let b = Bucket.empty();
+    for i in 0u64..64u64 {
+        b.add(i * 17u64 % 64u64);
+        assert(b.verify_invariants());
+    }
+    for i in 0u64..64u64 {
+        assert(b.contains(i));
+        b.erase(i);
+        assert(b.verify_invariants());
+    }
+}

@@ -1,0 +1,162 @@
+use ds_40.{BwErr, BwTree}
+use gc_alg_distributed_vm.MapOp;
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use map_race.MapRace;
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+pure comptime fn reference() -> u64 {
+    var sum = 0u64;
+    for i in 0u64..9u64 {
+        sum += (i + 1u64) * (i + 3u64);
+    }
+    sum
+}
+
+pub const EXPECTED: u64 = reference();
+
+struct Fixture {}
+
+fn evaluate() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let tree = BwTree<.A = A, .allocator = alloc>.try_new(1usize, 96usize)!;
+    for i in 0u64..9u64 {
+        let key = i * 5u64 % 9u64;
+        let change = tree.try_prepare(key, key + 3u64)!;
+        assert(tree.apply(change).unwrap() == null);
+    }
+    let cancel = tree.try_prepare(0u64, 99u64)!;
+    cancel.cancel();
+    var sum = 0u64;
+    for i in 0u64..9u64 {
+        let write = tree.try_prepare(i, null)!;
+        let prior = tree.apply(write).unwrap().unwrap();
+        sum += (i + 1u64) * prior;
+    }
+    assert(tree.verify_invariants());
+    sum
+}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(evaluate<A, allocator>())
+    }
+}
+
+struct Step {
+    id: usize,
+    action: u64,
+    value: u64,
+}
+
+impl Draw for Step {
+    fn draw() -> #Random !TestErr Self {
+        Self { id: (Random()# % 32u64).as(usize), action: Random()# % 5u64, value: Random()# }
+    }
+}
+
+impl NaiveOracle<Step, ?u64> for BwTree {
+    fn initial() -> Self = BwTree.new(1usize, 160usize);
+
+    fn apply(*self, s: *Step) -> ?u64 {
+        let key = s.id.*.as(u64) *% 0x1020_3040_5060_7081u64;
+        if s.action.* < 2u64 {
+            return self.apply(self.prepare(key, s.value.*)).unwrap();
+        }
+        if s.action.* == 2u64 {
+            return self.apply(self.prepare(key, null)).unwrap();
+        }
+        self.get(key).unwrap()
+    }
+
+    fn verify_invariants(*self) -> bool = self.verify_invariants();
+}
+
+struct Flat {
+    rows: Array<?u64, 32>,
+    len: usize,
+}
+
+impl NaiveOracle<Step, ?u64> for Flat {
+    fn initial() -> Self = Self { rows: Array<?u64, 32>.from_repeat(null), len: 0usize }
+
+    fn apply(*self, s: *Step) -> ?u64 {
+        let prior = self.rows[s.id.*].*;
+        if s.action.* < 2u64 {
+            self.rows[s.id.*].* = s.value.*;
+            if prior == null {
+                self.len.* += 1usize;
+            }
+        } else {
+            if s.action.* == 2u64 and prior != null {
+                self.rows[s.id.*].* = null;
+                self.len.* -= 1usize;
+            }
+        }
+        prior
+    }
+
+    fn verify_invariants(*self) -> bool {
+        var n = 0usize;
+        for i in 0usize..32usize {
+            if self.rows[i].* != null {
+                n += 1usize;
+            }
+        }
+        n == self.len.*
+    }
+}
+
+pub fn run() -> u64 {
+    let scratch = scratch_bytes(262144usize);
+    assert(check_allocators(Fixture, scratch.as_slice()).unwrap() > 0usize);
+    assert(check_oracle(BwTree, Flat, Step, ?u64, .seed = 40u64, .label = "DS-40", .steps = 2048usize).unwrap() matches null);
+    let ans: u64 = Fixture.run();
+    assert(ans == EXPECTED);
+    map_race.measure(BwTree);
+    ans
+}
+
+test delta_pages {
+    assert(run() == EXPECTED);
+}
+
+test directory_limit {
+    let m = BwTree.new(1usize, 256usize);
+    var n = 0u64;
+    while n < 100u64 {
+        let result = m.apply(m.prepare(n, n));
+        if result matches error BwErr.Full {
+            break;
+        }
+        assert(result.unwrap() == null);
+        n += 1u64;
+    }
+    assert(n > 32u64 and n < 100u64 and m.verify_invariants());
+    for i in 0u64..n {
+        assert(m.get(i).unwrap().unwrap() == i);
+    }
+    for i in 0u64..n {
+        assert(m.apply(m.prepare(i, null)).unwrap().unwrap() == i);
+    }
+    assert(m.apply(m.prepare(n, n)).unwrap() == null and m.verify_invariants());
+}
+
+impl MapRace for BwTree {
+    fn empty() -> Self = BwTree.new(4usize, 8192usize);
+
+    fn execute(*self, operation: MapOp) -> ?u64 {
+        operation match {
+            .get(i) => self.get(i.as(u64)).unwrap(),
+            .put { key, value } => self.apply(self.prepare(key.as(u64), value)).unwrap(),
+            .remove(i) => self.apply(self.prepare(i.as(u64), null)).unwrap(),
+        }
+    }
+
+    fn valid(*self) -> bool = self.verify_invariants();
+}

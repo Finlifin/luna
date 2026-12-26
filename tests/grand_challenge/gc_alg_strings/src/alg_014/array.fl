@@ -1,0 +1,140 @@
+use alg_011.try_suffix_array;
+use std.prelude.*;
+
+{-
+    Byte alphabet for the all-position index. Reverse compares letters in
+    descending order, keeping a proper prefix smaller in either order. Each
+    column stores the length of the longest Lyndon prefix starting at i.
+-}
+pub struct LyndonArray
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    forward: Vec<usize, .A = A, .allocator = allocator>,
+    reverse: Vec<usize, .A = A, .allocator = allocator>,
+}
+
+-- Kasai: moving to the next starting position loses at most one matched
+-- byte, so all extensions together cost linear time.
+fn adjacent_lcp(input: Slice<u8>, sa: Slice<usize>, rank: Slice<usize>, lcp: Slice<usize>) {
+    let n = input.len();
+    var common = 0usize;
+    for i in 0usize..n {
+        let r = rank[i].*;
+        if r == 0usize {
+            common = 0usize;
+            continue;
+        }
+        let j = sa[r - 1usize].*;
+        let limit = n - i.max(j);
+        while common < limit and input[i + common].* == input[j + common].* {
+            common += 1usize;
+        }
+        lcp[r].* = common;
+        common = common.saturating_sub(1usize);
+    }
+}
+
+{-
+    In suffix order all proper extensions of a suffix form a contiguous
+    interval immediately after it. Use the consumed part of SA as a stack
+    of prefix ancestors, strictly increasing in length. At interval end r,
+    reversed order puts n-r outside suffixes and every strict ancestor
+    before this one. Descendants still follow it. Each suffix pops once.
+-}
+fn reverse_ranks(sa: Slice<usize>, lcp: Slice<usize>, reverse: Slice<usize>) {
+    let n = sa.len();
+    var depth = 0usize;
+    for r in 0usize..=n {
+        let common = if r == n { 0usize } else { lcp[r].* }
+        while depth > 0usize {
+            let start = sa[depth - 1usize].*;
+            break while n - start <= common;
+            depth -= 1usize;
+            reverse[start].* = n - r + depth;
+        }
+        if r < n {
+            sa[depth].* = sa[r].*;
+            depth += 1usize;
+        }
+    }
+}
+
+-- The first smaller suffix ends the longest Lyndon prefix. The lengths
+-- themselves link the monotone stack, skipping each popped index once.
+fn next_smaller(rank: *Vec<usize, .A = A, .allocator = alloc>, lengths: *Vec<usize, .A = A, .allocator = alloc>)
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    requires separated(rank.buffer(), lengths.buffer()),
+{
+    let n = rank.len();
+    var i = n;
+    while i > 0usize {
+        i -= 1usize;
+        var j = i + 1usize;
+        while j < n and rank[j].* > rank[i].* {
+            j += lengths[j].*;
+        }
+        lengths[i].* = j - i;
+    }
+}
+
+impl LyndonArray<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub spec fn length(*self) -> usize = self.forward.length();
+
+    pub fn len(*self) -> result: usize
+    where
+        outcomes read(self),
+        ensures result == self.length(),
+    {
+        self.forward.len()
+    }
+
+    pub fn get(*self, offset: usize) -> ?Tuple<usize, usize> {
+        let a? = self.forward.get(offset) else { return null; }
+        let b? = self.reverse.get(offset) else { return null; }
+        (a, b)
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        let n = self.len();
+        return false while self.reverse.len() != n;
+        for i in 0usize..n {
+            let (a, b)? = self.get(i) else { return false; }
+            return false while a == 0usize or b == 0usize or a > n - i or b > n - i;
+
+            -- At least one order has a smaller suffix immediately to the right.
+            return false while a != 1usize and b != 1usize;
+        }
+        true
+    }
+
+    fn column(n: usize) -> !AllocErr Vec<usize, .A = A, .allocator = alloc> {
+        let values = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        for i in 0usize..n {
+            values.try_push(0usize)!;
+        }
+        values
+    }
+
+    pub fn try_build(input: Slice<u8>) -> !AllocErr Self {
+        let n = input.len();
+        let order = try_suffix_array<.A = A, .allocator = alloc>(input)!;
+        let ranks = Self.column(n)!;
+        let opposite = Self.column(n)!;
+        let lcp = Self.column(n)!;
+        for i in 0usize..n {
+            ranks[order[i].*].* = i;
+        }
+        adjacent_lcp(input, order.as_slice(), ranks.as_slice(), lcp.as_slice());
+        reverse_ranks(order.as_slice(), lcp.as_slice(), opposite.as_slice());
+        next_smaller(ranks.ref, order.ref);
+        next_smaller(opposite.ref, lcp.ref);
+        Self { forward: order, reverse: lcp }
+    }
+
+    pub fn build(input: Slice<u8>) -> !DecideAllocErr(alloc) Self = deliver_alloc<alloc>(Self.try_build(input));
+}

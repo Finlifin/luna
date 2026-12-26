@@ -1,0 +1,23 @@
+use builtin.Continuation;
+use std.prelude.*;
+use std.runtime.BoundedStackPool;
+
+effect ask(catch k: Continuation) -> usize;
+fn body() -> #ask usize = ask()#;
+
+test custom_pool {
+    let storage = Vec<u8>.with_capacity(262144usize);
+    for i in 0usize..262144usize {
+        storage.push(0u8);
+    }
+    let a = std.mem.FixedBufferAllocator.from_slice(storage.as_slice());
+    let pool = unsafe { BoundedStackPool<65536usize>.new(2usize) }.unwrap();
+    let answer =
+        (body()# {
+            ask(k) => {
+                resume 42usize;
+            },
+        })
+            .use(pool.ref);
+    assert(answer == 42usize and pool.active_slots() == 0usize);
+}

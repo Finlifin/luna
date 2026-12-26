@@ -1,0 +1,10 @@
+use gc_alg_reasoning.{Lra, Tightening}
+use std.prelude.*;
+
+fn abandon(db: *Lra, pending: Tightening<Lra, db>) -> i32 {
+    0i32
+}
+
+pub fn main() -> i32 {
+    0i32
+}

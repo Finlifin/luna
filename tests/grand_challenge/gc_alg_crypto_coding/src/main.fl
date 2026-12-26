@@ -1,0 +1,35 @@
+pub use alg_071.{Gcm, GcmErr, NonceGuard}
+pub use alg_072.{AgreementErr, Ephemeral, verify_million}
+pub use alg_073.{Batch, BatchErr, Ed25519, NonCanonicalPointErr, SignatureForgedErr}
+pub use alg_074.{KemCoins, KemErr, MlKem768}
+pub use alg_075.{CauchyCode, TooManyErasuresErr}
+pub use alg_076.{Droplet, Fountain, FountainErr, emit_packet}
+pub use alg_077.Bch;
+pub use alg_078.{ByzantineCorruptionExceededErr, Dealer, Recovered, Share, Threshold, ThresholdInsufficientErr}
+pub use alg_079.{Argon2id, ArgonErr, Cost}
+pub use alg_080.{FriProof, InvalidFriProofErr, verify_fri}
+use gc_harness.{Digest256, expected_digest, report_word}
+
+pub fn main() -> i32 {
+    const GCM: Digest256 = expected_digest([alg_071.EXPECTED]);
+    report_word("ALG-071", GCM, alg_071.run());
+    const X: Digest256 = expected_digest([alg_072.EXPECTED]);
+    report_word("ALG-072", X, alg_072.run());
+    const ED: Digest256 = expected_digest([alg_073.EXPECTED]);
+    report_word("ALG-073", ED, alg_073.run());
+    const KEM: Digest256 = expected_digest([alg_074.EXPECTED]);
+    report_word("ALG-074", KEM, alg_074.run());
+    const RS: Digest256 = expected_digest([alg_075.EXPECTED]);
+    report_word("ALG-075", RS, alg_075.run());
+    const LT: Digest256 = expected_digest([alg_076.EXPECTED]);
+    report_word("ALG-076", LT, alg_076.run());
+    const BCH: Digest256 = expected_digest([alg_077.EXPECTED]);
+    report_word("ALG-077", BCH, alg_077.run());
+    const SHARING: Digest256 = expected_digest([alg_078.EXPECTED]);
+    report_word("ALG-078", SHARING, alg_078.run());
+    const ARGON: Digest256 = expected_digest([alg_079.EXPECTED]);
+    report_word("ALG-079", ARGON, alg_079.run());
+    const FRI: Digest256 = expected_digest([alg_080.EXPECTED]);
+    report_word("ALG-080", FRI, alg_080.run());
+    0i32
+}

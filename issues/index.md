@@ -1921,3 +1921,241 @@ DR-0004 请在上述提交后一并合入 `codex/reviewed-semantics` 的 `b03474
 - **编译器与 sysroot 零改动**：已彻底移除此前对 `compiler-neo/`（`compiler-neo/mml`、`compiler-neo/package.fl`、`compiler-neo/driver` `slot_commit`/`slot.fl`/`slot_vc.fl`）的全部改动；`compiler/`、`compiler-neo/` 与 `library/` 相对基线均为零 diff。
 - **纯用户态 Tier 3 包 `packages/mml`**：无任何 sysroot 特权（`implicit_prelude: false`，仅依赖 `std`），提供运行时依赖 `Allocator` + `DecideAllocErr` 线格式 v1 重放与编码器、单域类型化演算与定理导入重放、以及纯编译期无指针作用域构造器 `CtTheory` 与静态证明门禁 `require_derived` / `require_replayed_v1`。`formal/` 保留独立的 `Slot.lean` / `SlotReplay.lean` 离线形式化对照。合入 `dev` 后请执行 `luna lock packages` 同步 `packages/luna.lock` 校验值。
 - **验证**：Stage-0 `luna fmt --check packages/mml` 通过；`luna test packages/mml` 14/14 原生测试通过（含编译期作用域卫生、跨阶段字节流烘焙重放、自定义 `FixedBufferAllocator` 与 OOM 零存活泄漏、用户态 `slot-v1.sexp` 对齐）；`packages/mml/tests/compare.py` 33 组参考对拍 + 深度 128 共享 DAG + 编译期拒绝门禁全部通过；`formal/` 下 `lake build` 32/32 通过。详见 [packages/mml](../packages/mml/README.md) 与 [Lean 对照](../formal/README.md)。
+
+### 2026-12-26 · Grand Challenge 的分配与模型测试
+
+- [0425 完全处理错误仍误报 E7409](0425-linear-error-elimination/README.md) 记录了回滚、恢复与真正提前传播的对照。
+- [嵌套 trait 实例化缺失被调函数](gc-trait-specialization/README.md) 记录了同一实现的接收者调用、显式调用和携带命令类型的对照。
+- [ALG-011 子切片分离证据](gc-sais-subview/README.md) 对比了可反驳绑定与 `unwrap()` 的 E7307 诊断。
+- [ALG-014 向量缓冲区分离证据](gc-lyndon-vec-separation/README.md) 对比了所有者与切片的 E7307 诊断。
+- [定长数组按值交付的代码体积](gc-array-footprint/README.md) 记录了两种数组长度、两个目标的代码体积及优化构建的内存熔断。
+- [ALG-016 符号位宽](gc-myers-symbolic-width/README.md) 记录了局部 BitVec<W> 与具象宽度的 E2202 对照。
+- [ALG-016 编译期宽度交付](gc-myers-clause-value/README.md) 记录了同一显式实参 31 在方法子句中变成 0 的原生复现。
+- [Stage-1 空入口编译失败](gc-stage1-sysroot/README.md) 记录了内置包签名错误和三后端双架构受阻范围。
+- [DS-23 局部优化档位](gc-wavelet-pipeline/README.md) 记录了公开 profile 属性在 Stage-0 的 E2001 和未通过的 F13 验收。
+- [ALG-015 静态数组长度求值](gc-ac-array-length/README.md) 对比了直接传入长度表达式与先绑定长度的两组编译期及原生特化行为。
+- [ALG-019 双运行时依赖](gc-span-owner-inference/README.md) 记录了同实例窗口被误拒与显式 owner 的对照。
+- [DS-11 递归位置参数](gc-veb-recursive-width/README.md) 记录了编译期宽度从 64 递归到 32 时被交付为 0 的最小复现。
+
+### 2026-12-26 · Grand Challenge 首批集成
+
+@hydrogen，请从 `tmp/grand-challenge/luna` 的分支 `codex/grand-challenge` 集成，
+基线为 `dev` 的 `05d9d21f`，本批实现截至 `18642ffc`。未合入、未推送。
+改动范围包括 [挑战工作区](../tests/grand_challenge/README.md)、上述缺陷复现、
+`development/luna_safe.py` 与共享锁模块和测试、`compiler-neo/tests/bench_phase1` 的队列接入。
+新旧 Luna 入口共用最多四个名额，旧入口的 `luna-safe.lock` 计一个。移除了跳过排队的
+`--no-lock` 开关。Cargo 维护锁、编译器实现、内置包和生产 packages 均未改动。
+
+在该 worktree 根目录使用固定版 Stage-0（SHA-256
+`a584a542b0157bb78f8f4dd9107b58fbf7622795afe25d43522c84ae81602bf2`）。
+共享路径上的编译器可能被其他工作区更新，驱动会在启动时复制并记录本轮实际使用的二进制。
+
+```sh
+python3 -B tests/grand_challenge/run_matrix.py --stage0 "$S0" --scope stage0 --available \
+    --test-cache target/grand-challenge/digest-cache --out target/grand-challenge/x86-final
+```
+
+x86-64 原生 110 项测试通过，ALG-011 至 ALG-020、ALG-031、ALG-033、DS-11、DS-12、
+DS-23、DS-28 至 DS-30、DS-46 的 19 项摘要全部匹配，跨实例拒绝例为 E2237。
+矩阵退出 1，三处失败均为 ALG-031、DS-23 与 DS-30 缺失 F13 优化属性，
+见 [E2001](gc-wavelet-pipeline/README.md)。ALG-031 产物可见四路 `vpmullq`、
+`vpaddq`、`vpsubq` 和 `vpsrlvq`。百万项用例对满长变换后跨块重叠的全部系数逐个核对。
+清单另有 131 项尚无实现。DS-12 使用静态树，DS-29 固定采样仍占线性辅助空间。
+
+较早版本的 ALG-011 至 ALG-014、ALG-016 通过 Linux x86-64、Linux AArch64 QEMU 与
+Apple Silicon macOS 原生输出比对。未对最终版本全量跨架构复测。
+在最终版本使用[同一份 Stage-1](gc-stage1-sysroot/README.md) 复核本机五包。
+
+```sh
+python3 -B tests/grand_challenge/run_matrix.py --stage0 "$S0" --scope host --stage1 "$S1" --available \
+    --test-cache target/grand-challenge/digest-cache --out target/grand-challenge/x86-host
+```
+
+矩阵退出 1，Stage-0 原生测试和摘要结果与上次相同。Stage-1 的 TPDE 0、
+max-opt 3、LLVM 2 共 15 次构建均在 `library/builtin/bindings.fl:830`
+的 `tuple_concat` 返回签名处首先报告 E2902，未生成可对拍的 Stage-1 产物。
+
+### Grand Challenge · 控制台输出的代码体积
+
+[最小复现和反汇编](gc-console-footprint/README.md) 显示，x86-64 Stage-0
+将四个相同的单字符格式串改为四个不同格式串后，输出调用次数不变，默认构建
+的 `.text` 仍增加 257392 字节。每个 `write_console_tuple` 特化都要搬运
+内联的 1024 字节缓冲区。优化级别 2 时，每个实例仍占 45239 字节。
+建议与[大数组值传递](gc-array-footprint/README.md)一起检查聚合返回与分支汇合的降码。
+本次反例诊断使用一个带切片的格式串，保留全部原始操作序号。
+
+### Grand Challenge · 图与游程索引
+
+- [ALG-004 内联效应环境](gc-blossom-inline-owner/README.md) 复现归属视图或分配器依赖在内联后丢失环境，IIR 验证报告 `dangling-runtime-env`。
+- [ALG-006 两相协议分派](gc-matroid-comptime/README.md) 在位置类型参数上出现 E2503，具体类型和类型子句分派对照通过。
+- [DS-25 临时切片](gc-move-slice-temporary/README.md) 记录连续切片在底层数组仍然有效时被 E7302 拒绝的对照。
+- [DS-01 双重身份句柄](gc-linkcut-owner-copy/README.md) 记录了带运行时依赖的句柄在已实现 Copy 时仍触发 E7402 的情况。
+- [DS-27 可选句柄解构](gc-gsam-niche/README.md) 记录泛型接收者中可选归属句柄判别生成不等宽 LLVM ICmp 的情况。
+- [DS-24 编译期排序](gc-fm-comptime-ord/README.md) 对两个 u32 调用默认排序触发 E2503，显式比较通过。
+- [DS-22 独立缓冲区](gc-champ-buffer-view/README.md) 记录方法封装前后的 E7302 对照。
+- [ALG-067 内联效应提前返回](gc-sms-inline-return/README.md) 记录正向分支正常、条件提前返回生成失效 IIR 指令引用的对照。
+
+### 2026-12-26 · Grand Challenge 本机增量验收
+
+@hydrogen，请按 `codex/grand-challenge` 集成，工作区为 `tmp/grand-challenge/luna`，
+基线 `dev@05d9d21f`，在首批交接 `40c9ffff` 上追加至 `0dad4d53`。
+本批只改动 [tests/grand_challenge](../tests/grand_challenge/README.md)
+及问题复现。本地分支未合入或推送。
+
+新增 DS-01、04、06、08、20–22、24–27 和 ALG-001、002、004、006、007、029、
+056、057、061、062、066、067。SA-IS 与 DJ-Graph 各自作为测试依赖供多个包复用。
+`--case` 只限定 AST 和编译期拒绝检查，原生测试及摘要仍要求所在包全部通过。
+新增 F07 负例要求唯一诊断 E7409。ELF 报告记录有大小的函数区间及其覆盖字节数。
+[共用摘要输出](gc-array-footprint/README.md) 将简洁索引包的代码节缩小 103888 字节。
+
+在该工作区根目录，`S0` 为固定的 x86-64 Stage-0，SHA-256 为
+`a584a542b0157bb78f8f4dd9107b58fbf7622795afe25d43522c84ae81602bf2`。
+复测请为 `--out` 选择新目录。
+
+```sh
+python3 -B tests/grand_challenge/run_matrix.py --stage0 "$S0" --scope stage0 \
+    --test-cache target/grand-challenge/digest-cache --out target/grand-challenge/x86-after-parking \
+    --case ALG-001 --case ALG-002 --case ALG-004 --case ALG-006 --case ALG-007 \
+    --case ALG-011 --case ALG-012 --case ALG-013 --case ALG-014 --case ALG-015 \
+    --case ALG-016 --case ALG-017 --case ALG-018 --case ALG-019 --case ALG-020 \
+    --case ALG-029 --case ALG-033 --case ALG-056 --case ALG-057 --case ALG-061 \
+    --case ALG-062 --case ALG-066 --case ALG-067 --case DS-01 --case DS-04 \
+    --case DS-06 --case DS-08 --case DS-11 --case DS-12 --case DS-20 \
+    --case DS-21 --case DS-22 --case DS-24 --case DS-25 --case DS-26 \
+    --case DS-27 --case DS-28 --case DS-29 --case DS-46
+```
+
+本机 Stage-0 矩阵退出 0，证据为 `target/grand-challenge/x86-after-parking/matrix.json`。
+11 个挑战包和共享底座的 215 项原生测试通过，11 份 x86-64 ELF 的输出覆盖全部
+42 个已接线编号。19 个旧金值保持不变，另有 23 个新增金值。39 项 AST 检查、
+14 个跨实例 E2237 和 2 个线性凭证 E7409 均符合预期。
+`python3 -B -m unittest discover -s tests/grand_challenge` 的 35 项测试和
+`python3 -B -m unittest development.test_luna_slots` 的两项测试退出 0。
+通过 `development/luna_safe.py` 运行的 `fmt --check tests/grand_challenge` 退出 0。
+
+这是部分验收。DS-23、DS-30、ALG-031 仍运行原生测试与摘要对拍，本次未重试
+[F13 属性](gc-wavelet-pipeline/README.md)和 [Stage-1](gc-stage1-sysroot/README.md) 阻塞。
+未重跑 ARM64、SSH 或 QEMU。150 个编号还有 108 个没有实现。
+DS-12 为静态树，DS-29 仍使用线性辅助空间。DS-21 以批量重建换取常数时间截断，
+DS-26 更新后需重新预处理 LCA。ALG-066 在 64 个值以内验证，ALG-067 的排程可能高于下界。
+各包说明列出更具体的边界。
+
+### Grand Challenge · 持久化、压缩和并发历史
+
+- [DS-18 公开方法的效应转发](gc-range-public-effects/README.md) 只改变被调用方法的可见性就触发两项 E7301。
+- [ALG-083 模式视图的标量可达性](gc-ppm-scalar-view/README.md) 解构得到的 u32 写回外部标量时误报 E7306。
+- [DS-17 未选分支的内存效果](gc-finger-inline-outcomes/README.md) 静态选择追加时，未执行的分支仍导致 E7301。
+- [ALG-092 消费线性资源的错误分支](gc-ssi-linear-handler/README.md) 已捕获整个错误行并关闭资源仍触发 E7409。
+- [ALG-059 泛型分配器的句柄切片](gc-remy-handle-slice/README.md) 扩容后读取容器新长度时误报 E7302。
+- [ALG-063 位集视图](gc-andersen-bitvec-view/README.md) 载荷分支返回相同位宽的 BitVec 时报告 E2202。
+- [DS-48 可选句柄布局及错误行](gc-bdd-optional-abi/README.md) 泛型实例中的 7 被读作 1，另有 LLVM 调用参数类型不一致的复现。
+- [DS-44 回调中的显式分配器实参](gc-left-right-allocator-callback/README.md) 显式传入与类型推断相同的分配器时触发 E2202。
+- [DS-45 固定页按值交付](gc-array-footprint/README.md) 三个分配器实例中，页写入相关的七个函数占代码节 21.75%。
+
+### 2026-12-26 · Grand Challenge 扩展至 16 个挑战包
+
+@hydrogen，请按 `codex/grand-challenge` 集成。仓库为 luna，工作区为
+`tmp/grand-challenge/luna`，基线 `dev@05d9d21f`，本次在 `82530cd4` 上追加至
+`b5f0395f`。本地未合入、未推送。范围为 [挑战工作区](../tests/grand_challenge/README.md)、
+问题复现与共享队列测试。队列测试曾因 Python 缓冲预读通知导致 select 超时，
+`5231ac92` 将测试工作进程的管道改为无缓冲，连续复测十轮通过。共享上限仍为四个槽位。
+
+新增 DS-17、18、31、35、44、45、48、50 和 ALG-023、028、048、058、059、063、
+064、083、084、085、087、091、092、093、094、095、098。DS-44 通过 ALG-098
+验证四个真实线程的 128 批共 4096 次操作。ALG-091 重放七节点的三万步故障计划。
+各项适用范围与复杂度见对应包说明。
+
+从工作区根目录执行以下命令，复测需更换输出目录。固定的 Stage-0 与上次验收
+SHA-256 相同。选项只限制特性和诊断检查，原生测试及摘要覆盖每个选中包的所有编号。
+
+```sh
+python3 -B - <<'PY'
+import subprocess
+import tomllib
+from pathlib import Path
+
+gold = tomllib.loads(Path('tests/grand_challenge/golden_digests.toml').read_text())
+args = ['python3', '-B', 'tests/grand_challenge/run_matrix.py',
+        '--stage0', 'target/grand-challenge/stage0', '--scope', 'stage0',
+        '--test-cache', 'target/grand-challenge/digest-cache',
+        '--out', 'target/grand-challenge/x86-continued']
+for key in sorted(gold.keys() - {'DS-23', 'DS-30', 'ALG-031'}):
+    args.extend(['--case', key])
+raise SystemExit(subprocess.call(args))
+PY
+```
+
+矩阵退出 0，证据为 `target/grand-challenge/x86-continued/matrix.json`。
+共享底座与 16 个挑战包共 337 项原生测试通过，16 份 x86-64 ELF 输出的 67 项摘要全部
+相符，旧有 42 项金值未变。64 项 AST 检查、27 个跨实例 E2237、7 个线性凭证 E7409
+和 1 个读回调逃逸拒绝例（E7304 一条、E7306 两条）均符合预期。
+`python3 -B -m unittest discover -s tests/grand_challenge` 的 36 项和
+`python3 -B -m unittest development.test_luna_slots` 的两项测试退出 0。
+通过 `development/luna_safe.py` 运行的 `fmt --check tests/grand_challenge` 退出 0。
+
+以上为 x86-64 Stage-0 部分验收。67 项包括 26 个数据结构和 41 个算法，尚有 83 项未接入。
+DS-23、DS-30、ALG-031 的 F13 检查及 Stage-1 仍挂起，未运行 ARM64。
+上方独立复现未计入通过结果，尤其是 DS-48 泛型错误行的可选句柄丢值。
+
+### Grand Challenge · 几何和信道编码
+
+- [ALG-027 离散枚举相等性](gc-discrete-equality/README.md) 编码为 1 到 4 时，末变体与自身比较返回 false。
+- [ALG-075 编译期列表内存预算](gc-list-budget/README.md) 256 次逐项写回耗尽 64 MiB，直接追加同样的数值通过。
+- [ALG-081 局部切片比较](gc-ans-slice-eq/README.md) 局部 Vec 切片与参数按值比较误报 E7306。
+- [ALG-051 固定整数数组的文本来源](gc-array-text-origin/README.md) 初始化前打印一行常量使返回拥有型结构体误报 E7505。
+- [DS-13 缺失静态方法](gc-pma-missing-method/README.md) 对 BitVec<256> 的未解析调用通过 check，随后在降码时失败。
+- [ALG-097 栈界推导](gc-stack-bound/README.md) 派生枚举相等判断无法确认 64 KiB 栈界，模式匹配对照通过。
+- [ALG-097 自定义栈池环境](gc-pool-delivery/README.md) 在效应处理器上安装带 quote 分配器的栈池导致未解析的洞或环境参数个数不匹配。
+- [ALG-069 CMTT 组合分支](gc-cmtt-branch/README.md) 在生成循环中捕获局部标量使拼接后的运行时函数报 E7404。
+
+### 2026-12-26 · ALG-052 的越界实参被识别为常量（已修复）
+
+[复现与前后对照](gc-euf-term-kind/README.md) 记录了 `Ground.app(2u32, usize.MAX, usize.MAX)`
+与常量共用同一表示造成的误接受。测试包修复 `d7fd7a54` 改用可选实参对。
+同一 x86-64 复现在父提交退出 42，修复后因正确返回 `TheoryErr.InvalidTerm` 退出 0。
+
+### 2026-12-26 · Grand Challenge 的 x86-64 Stage-0 验收
+
+@hydrogen，请按 luna 的 `codex/grand-challenge` 分支集成。工作树为
+`tmp/grand-challenge/luna`，源自 dev 的 `05d9d21f`。本次从上次 `fd3ccbdc` 后
+增加 80 个编号，原有 67 个金值不变。通过 17 个包接入 50 个数据结构和 97 个算法。
+以[分组说明](../tests/grand_challenge/README.md)列出的输入域、复杂度和限制为准。
+新增内容还包括问题复现与驱动测试，未向 dev 合并。请保留前序四槽队列与旧锁的互操作。
+
+对提交 `0983e400` 从工作树根目录执行以下命令。复测时使用新的 OUT 目录。
+固定 Stage-0 SHA-256 为 `a584a542b0157bb78f8f4dd9107b58fbf7622795afe25d43522c84ae81602bf2`。
+
+```sh
+set -e
+OUT=target/grand-challenge/x86-147
+mkdir -p "$OUT"
+git archive 0983e400 tests/grand_challenge issues/gc-wavelet-pipeline development library packages ecosystem eco flurryfmt.fl | tar -x -C "$OUT"
+S0="$PWD/target/grand-challenge/stage0"
+cd "$OUT"
+python3 -B -m unittest discover -s tests/grand_challenge
+python3 -B -m unittest development.test_luna_slots
+python3 -B development/luna_safe.py --max-jobs 1 --timeout 120 --luna-bin "$S0" -- fmt --check tests/grand_challenge
+python3 -B tests/grand_challenge/run_matrix.py --stage0 "$S0" --scope stage0 --available --defer-f13 --out matrix
+```
+
+四项检查均退出 0。39 项驱动测试、2 项锁测试和 630 项原生测试通过。
+本地产物记录在 `target/grand-challenge/x86-147/matrix/matrix.json`。17 个 x86-64
+ELF 输出的 147 条摘要逐字节一致，另从磁盘复核各产物 SHA-256。
+50 项跨实例 E2237、30 项未消费凭证 E7409 与 DS-44 回调逃逸的 E7304 和两条 E7306
+符合预期。单独运行的 ALG-072 百万轮公开向量通过，不计入日常矩阵。
+
+部分验收的边界如下。
+
+- ALG-036、037、038 未实现，无入口或金值。未启用 ARM64 或 Stage-1。
+  [Stage-1 签名](gc-stage1-sysroot/README.md)仍按既有阻塞挂起。
+- [F13 探针](gc-wavelet-pipeline/README.md)仍得到 E2001。147 项扫描中有 26 项
+  验证了 SIMD 语法和其余所需特性，流水线属性列于 `deferred_features`，未算通过。
+  其余 121 项有清单所需的语法证据。严格模式保留失败行为。
+- 步数限制与测试输入域不构成一般的复杂度证明。DS-09 的最坏界、ALG-069 的
+  选择性状态拆分、ALG-079 的多线程车道执行等仍有限制。密码实现只覆盖功能与互操作，
+  未对生成代码作恒时保证。上列编译器问题的复现仍需独立处理。
+- 集成时注意测试包接口变化。Ground 的两个实参改为可选下标对，常量没有实参。
+  SkelEdge 的 source、other、twin 为可选下标，零号槽可以正常使用。
+
+[ALG-009 产物对照](gc-array-footprint/README.md) 记录三份构造函数合计减少 393483 字节。
+[ALG-052 构造歧义](gc-euf-term-kind/README.md) 在测试包内已修复，前后对照另行运行。

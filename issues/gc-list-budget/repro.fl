@@ -1,0 +1,22 @@
+use meta;
+use std.prelude.*;
+
+pure comptime fn build() -> u64 {
+    var columns: meta.List<Integer> = [];
+    for i in 0..256 {
+        columns.push(0);
+    }
+    for i in 0..256 {
+        let _ = columns.set(i, i)! {
+            _ => meta.compilation.err("invalid field index"),
+        }
+    }
+    columns[255].as(u64)
+}
+
+pub const END: u64 = build();
+
+pub fn main() -> i32 {
+    assert(END == 255u64);
+    0i32
+}

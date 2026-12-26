@@ -1,0 +1,11 @@
+use gc_ds_persistent.RetroQueue;
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let a = RetroQueue.new(8usize);
+    let b = RetroQueue.new(8usize);
+    a.push(0usize, 4u32).unwrap();
+    let root = a.at<a.ref>(0usize).unwrap();
+    let _ = b.erase(root);
+    0i32
+}

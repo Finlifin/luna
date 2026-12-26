@@ -1,0 +1,61 @@
+use meta;
+use std.prelude.*;
+
+{-
+    Four consecutive Cartesian tour depths have exactly eight normalized
+    shapes. Encode an ascent with one and a descent with zero. The rank of
+    the leftmost minimum is independent of the starting depth. Baking both
+    endpoint orders makes every table entry a valid query.
+-}
+pure comptime fn table() -> Array<u8, 128> {
+    var entries: meta.List<u8> = [];
+    for shape in 0..8 {
+        var heights: meta.List<Integer> = [0];
+        var code = shape;
+        for i in 0..3 {
+            let step = if code % 2 == 0 { -1 } else { 1 }
+            heights.push(heights[i] + step);
+            code = code.div_trunc(2);
+        }
+        for a in 0..4 {
+            for b in 0..4 {
+                let left = if a < b { a } else { b }
+                let right = if a < b { b } else { a }
+                var best = left;
+                for i in left..=right {
+                    if heights[i] < heights[best] {
+                        best = i;
+                    }
+                }
+                entries.push(best.as(u8));
+            }
+        }
+    }
+    Array<u8, 128>.from_comptime_list(entries)
+}
+
+const MINIMUM: Array<u8, 128> = table();
+
+fn offset(shape: u8, a: usize, b: usize) -> usize {
+    MINIMUM[shape.as(usize) * 16usize + a * 4usize + b].*.as(usize)
+}
+
+test every_microblock_interval {
+    for code in 0u8..8u8 {
+        let depth = Array<usize, 4>.from_repeat(3usize);
+        for i in 1usize..4usize {
+            let up = (code'bitvec and BitVec<8>.from_bit(i - 1usize)).any();
+            let last = depth[i - 1usize].*;
+            depth[i].* = if up { last + 1usize } else { last - 1usize }
+        }
+        for a in 0usize..4usize {
+            var best = a;
+            for b in a..4usize {
+                if depth[b].* < depth[best].* {
+                    best = b;
+                }
+                assert(offset(code, a, b) == best and offset(code, b, a) == best);
+            }
+        }
+    }
+}

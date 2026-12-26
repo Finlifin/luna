@@ -1,0 +1,26 @@
+pub use ds_16.{Catenable, CatenateErr, DequeArena}
+pub use ds_17.{FingerEdit, FingerErr, FingerTree, Interval, Intervals, Last, LeafView, Length, Measure, Ordered, Priority, Removal, Versions}
+pub use ds_18.{Layered, Location, RangeErr, Region, Revision, Window, hit}
+pub use ds_19.{Amendment, EventId, RetroErr, RetroQueue}
+pub use ds_20.{Edit, Published, Sequence, SequenceErr}
+pub use ds_21.{Adjacency, Checkpoint, History, HistoryErr, Snapshot}
+pub use ds_22.{Champ, Comparison, EntryView, Transient, Version}
+use gc_harness.{Digest256, expected_digest, report_word}
+
+pub fn main() -> i32 {
+    const DEQUES: Digest256 = expected_digest([ds_16.EXPECTED]);
+    report_word("DS-16", DEQUES, ds_16.run());
+    const FINGERS: Digest256 = expected_digest([ds_17.EXPECTED]);
+    report_word("DS-17", FINGERS, ds_17.run());
+    const RANGES: Digest256 = expected_digest([ds_18.EXPECTED]);
+    report_word("DS-18", RANGES, ds_18.run());
+    const RETRO: Digest256 = expected_digest([ds_19.EXPECTED]);
+    report_word("DS-19", RETRO, ds_19.run());
+    const SEQUENCE: Digest256 = expected_digest([ds_20.EXPECTED]);
+    report_word("DS-20", SEQUENCE, ds_20.run());
+    const BRANCHES: Digest256 = expected_digest([ds_21.EXPECTED]);
+    report_word("DS-21", BRANCHES, ds_21.run());
+    const MAPPING: Digest256 = expected_digest([ds_22.EXPECTED]);
+    report_word("DS-22", MAPPING, ds_22.run());
+    0i32
+}

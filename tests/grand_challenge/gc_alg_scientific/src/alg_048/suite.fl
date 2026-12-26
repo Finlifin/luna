@@ -1,0 +1,206 @@
+use alg_048.{Choice, Column, LinearProgram, Simplex, SimplexErr, Verdict}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+-- All vertices of the fixture are integral.
+pure comptime fn reference() -> u64 {
+    var best = 0u64;
+    for i in 1..3 {
+        for j in 0..4 {
+            continue while i + j > 4;
+            let x = i.as(u64);
+            let y = j.as(u64);
+            let value = (3u64 * x + 2u64 * y) * 100u64 + 10u64 * x + y;
+            if value > best {
+                best = value;
+            }
+        }
+    }
+    best
+}
+
+pub const EXPECTED: u64 = reference();
+
+struct Fixture {}
+
+fn evaluate() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let a: Array<f64, 8> = [1, 1, 1, 0, 0, 1, -1, 0];
+    let b: Array<f64, 4> = [4, 2, 3, -1];
+    let c: Array<f64, 2> = [3, 2];
+    let p = LinearProgram { matrix: a.as_slice(), rhs: b.as_slice(), objective: c.as_slice() }
+    let s =
+        Simplex<.A = A, .allocator = alloc>.try_solve(p, 30usize)! {
+            SimplexErr.Numerical => abort(),
+            SimplexErr.Layout => abort(),
+            SimplexErr.IterationLimit => abort(),
+        }!;
+    assert(s.verify_invariants(p) and s.verdict() == .optimal and s.pivots() >= 2usize);
+    let x = s.variable(0usize).unwrap().as(u64);
+    let y = s.variable(1usize).unwrap().as(u64);
+    assert(s.multiplier(0usize).unwrap() == 2.0f64 and s.multiplier(1usize).unwrap() == 1.0f64);
+    (3u64 * x + 2u64 * y) * 100u64 + 10u64 * x + y
+}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(evaluate<A, allocator>())
+    }
+}
+
+struct Step {
+    lo: u64,
+    high: u64,
+    cap: u64,
+    total: u64,
+    p: u64,
+    q: u64,
+    open: bool,
+}
+
+impl Draw for Step {
+    fn draw() -> #Random !TestErr Self {
+        Self {
+            lo: Random()# % 5u64,
+            high: Random()# % 9u64,
+            cap: Random()# % 9u64,
+            total: Random()# % 15u64,
+            p: Random()# % 5u64 + 1u64,
+            q: Random()# % 7u64 + 1u64,
+            open: Random()# % 5u64 == 0u64,
+        }
+    }
+}
+
+struct Answer {
+    verdict: Verdict,
+    score: u64,
+}
+
+derive Clone, Copy, Eq for Answer;
+
+struct Optimizer {
+    certificate_ok: bool,
+}
+
+impl NaiveOracle<Step, Answer> for Optimizer {
+    fn initial() -> Self = Self { certificate_ok: true }
+
+    fn apply(*self, s: *Step) -> Answer {
+        let flag = if s.open.* { 0.0f64 } else { 1.0f64 }
+        let a: Array<f64, 8> = [-1, 0, 1, 0, 0, flag, 1, flag];
+        let b: Array<f64, 4> = [-s.lo.*.as(f64), s.high.*.as(f64), s.cap.*.as(f64), s.total.*.as(f64)];
+        let c: Array<f64, 2> = [s.p.*.as(f64), s.q.*.as(f64)];
+        let lp = LinearProgram { matrix: a.as_slice(), rhs: b.as_slice(), objective: c.as_slice() }
+        let r = Simplex.solve(lp, 48usize).unwrap();
+        self.certificate_ok.* = r.verify_invariants(lp);
+        var score = 0u64;
+        if r.verdict() == .optimal {
+            score = r.variable(0usize).unwrap().as(u64) * s.p.* + r.variable(1usize).unwrap().as(u64) * s.q.*;
+        }
+        Answer { verdict: r.verdict(), score: score }
+    }
+
+    fn verify_invariants(*self) -> bool = self.certificate_ok.*;
+}
+
+struct Brute {
+    witness: ?u64,
+    cap: u64,
+}
+
+impl NaiveOracle<Step, Answer> for Brute {
+    fn initial() -> Self = Self { witness: null, cap: 0u64 }
+
+    fn apply(*self, s: *Step) -> Answer {
+        var answer = Answer { verdict: .infeasible, score: 0u64 }
+        self.witness.* = null;
+        self.cap.* = s.total.*;
+        for i in 0u64..9u64 {
+            continue while i < s.lo.* or i > s.high.* or i > s.total.*;
+            self.witness.* = i;
+            return Answer { verdict: .unbounded, score: 0u64 } while s.open.*;
+            for j in 0u64..9u64 {
+                continue while j > s.cap.* or i + j > s.total.*;
+                answer.verdict = .optimal;
+                answer.score = answer.score.max(i * s.p.* + j * s.q.*);
+            }
+        }
+        answer
+    }
+
+    fn verify_invariants(*self) -> bool {
+        let x? = self.witness.* else { return true; }
+        x <= self.cap.*
+    }
+}
+
+pub fn run() -> u64 {
+    assert(Type.size_of(?Column) == Type.size_of(Column) and Type.size_of(Choice) == 4usize);
+    let storage = scratch_bytes(32768usize);
+    assert(check_allocators(Fixture, storage.as_slice()).unwrap() > 0usize);
+    assert(check_oracle(Optimizer, Brute, Step, Answer, .label = "ALG-048", .seed = 48u64).unwrap() matches null);
+    let value: u64 = Fixture.run();
+    assert(value == EXPECTED);
+    value
+}
+
+test compare_integral_vertices_with_box_enumeration {
+    assert(run() == 1022u64);
+}
+
+test check_farkas_and_improving_direction {
+    let a: Array<f64, 2> = [1, -1];
+    let b: Array<f64, 2> = [1, -2];
+    let c: Array<f64, 1> = [3];
+    let impossible = LinearProgram { matrix: a.as_slice(), rhs: b.as_slice(), objective: c.as_slice() }
+    let s = Simplex.solve(impossible, 12usize).unwrap();
+    assert(s.verdict() == .infeasible and s.verify_invariants(impossible));
+    assert(s.variable(0usize) matches null);
+    assert(s.multiplier(0usize).unwrap() == 1.0f64 and s.multiplier(1usize).unwrap() == 1.0f64);
+    let row: Array<f64, 2> = [1, -2];
+    let rhs: Array<f64, 1> = [1];
+    let obj: Array<f64, 2> = [1, 1];
+    let open = LinearProgram { matrix: row.as_slice(), rhs: rhs.as_slice(), objective: obj.as_slice() }
+    let r = Simplex.solve(open, 12usize).unwrap();
+    assert(r.verdict() == .unbounded and r.verify_invariants(open));
+    assert(r.direction_at(1usize).unwrap() > 0.0f64);
+    assert(r.multiplier(0usize) matches null);
+}
+
+test degeneracy_budget_and_nonintegral_optimum {
+    let a: Array<f64, 4> = [2, 1, 1, 2];
+    let b: Array<f64, 2> = [2, 2];
+    let c: Array<f64, 2> = [1, 1];
+    let lp = LinearProgram { matrix: a.as_slice(), rhs: b.as_slice(), objective: c.as_slice() }
+    assert(Simplex.solve(lp, 0usize) matches error SimplexErr.IterationLimit);
+    let s = Simplex.solve(lp, 24usize).unwrap();
+    let x = s.variable(0usize).unwrap();
+    assert(x > 0.66666666f64 and x < 0.66666667f64 and s.verify_invariants(lp));
+    let zero: Array<f64, 2> = [0, 0];
+    let point = LinearProgram { matrix: a.as_slice(), rhs: zero.as_slice(), objective: c.as_slice() }
+    let r = Simplex.solve(point, 24usize).unwrap();
+    assert(r.used_bland() and r.verdict() == .optimal and r.verify_invariants(point));
+}
+
+test cycling_example_and_redundant_artificial_rows {
+    let a: Array<f64, 12> = [0.5, -5.5, -2.5, 9, 0.5, -1.5, -0.5, 1, 1, 0, 0, 0];
+    let b: Array<f64, 3> = [0, 0, 1];
+    let c: Array<f64, 4> = [10, -57, -9, -24];
+    let p = LinearProgram { matrix: a.as_slice(), rhs: b.as_slice(), objective: c.as_slice() }
+    let s = Simplex.solve(p, 64usize).unwrap();
+    assert(s.used_bland() and s.verdict() == .optimal and s.verify_invariants(p));
+    assert(s.variable(0usize).unwrap() == 1.0f64 and s.variable(2usize).unwrap() == 1.0f64);
+    let rows: Array<f64, 3> = [-1, -1, 1];
+    let rhs: Array<f64, 3> = [-2, -2, 2];
+    let gain: Array<f64, 1> = [1];
+    let fixed = LinearProgram { matrix: rows.as_slice(), rhs: rhs.as_slice(), objective: gain.as_slice() }
+    let r = Simplex.solve(fixed, 32usize).unwrap();
+    assert(r.verdict() == .optimal and r.verify_invariants(fixed) and r.variable(0usize).unwrap() == 2.0f64);
+}

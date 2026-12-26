@@ -1,0 +1,109 @@
+use alg_031.ConvolutionErr;
+use alg_031.transform.{TILE, accumulate}
+use std.mem.deliver_domain_alloc;
+use std.prelude.*;
+
+-- Signed decimal text uses a single optional sign and ASCII digits.
+-- Parse little-endian groups of nine digits without a fixed limb cap.
+fn parse(text: str) -> ![AllocErr, ConvolutionErr] Vec<i64, .A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    let first? = text.byte(0u64) else { return error ConvolutionErr.InvalidInteger; }
+    let begin = if first == 43u8 or first == 45u8 { 1u64 } else { 0u64 }
+    var end = text.byte_length();
+    return error ConvolutionErr.InvalidInteger while end == begin;
+    let size = (end - begin - 1u64) / 9u64 + 1u64;
+    let digits = Vec<i64, .A = A, .allocator = alloc>.try_with_capacity(size.as(usize))!;
+    while end > begin {
+        let start = end.saturating_sub(9u64).max(begin);
+        var digit = 0i64;
+        for i in start..end {
+            let b = text.byte(i).unwrap();
+            return error ConvolutionErr.InvalidInteger while b < 48u8 or b > 57u8;
+            digit = digit * 10i64 + (b - 48u8).as(i64);
+        }
+        digits.try_push(digit)!;
+        end = start;
+    }
+    while digits.len() > 1usize and digits.last().unwrap() == 0i64 {
+        let _ = digits.pop();
+    }
+    digits
+}
+
+pub fn multiply(a: str, b: str) -> !DecideAllocErr(allocator) !ConvolutionErr String<.A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    deliver_domain_alloc<allocator>(ConvolutionErr, try_multiply<.A = A, .allocator = allocator>(a, b))
+}
+
+pub fn try_multiply(a: str, b: str) -> ![AllocErr, ConvolutionErr] String<.A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    let x = parse<A, allocator>(a)!;
+    let y = parse<A, allocator>(b)!;
+    let negative = a.byte(0u64).unwrap() == 45u8 != (b.byte(0u64).unwrap() == 45u8);
+    let product = accumulate<A, allocator>(x.as_slice(), y.as_slice(), TILE)!;
+    let size = product.len().checked_mul(9usize).ok_or(AllocErr.InvalidLayout)!;
+    let capacity = size.checked_add(10usize).ok_or(AllocErr.InvalidLayout)!;
+    let output = Vec<u8, .A = A, .allocator = allocator>.try_with_capacity(capacity)!;
+
+    -- Every input limb is below 2^32, so all terms go to the low
+    -- accumulator. Carry across tile boundaries only after summation.
+    var carry = 0i128;
+    for i in 0usize..product.len() {
+        let full = product[i].low.* + carry;
+        var digit = full % 1000000000i128;
+        carry = full / 1000000000i128;
+        for j in 0usize..9usize {
+            output.try_push(48u8 + (digit % 10i128).as(u8))!;
+            digit /= 10i128;
+        }
+    }
+    while carry > 0i128 {
+        output.try_push(48u8 + (carry % 10i128).as(u8))!;
+        carry /= 10i128;
+    }
+    while output.len() > 1usize and output.last().unwrap() == 48u8 {
+        let _ = output.pop();
+    }
+    if negative and output.last().unwrap() != 48u8 {
+        output.try_push(45u8)!;
+    }
+    output.reverse();
+    String<.A = A, .allocator = allocator>.from_utf8_vec(output)! {
+        _ => unreachable(),
+    }
+}
+
+test decimal_sign_and_carry {
+    let square = multiply("-999999999999999999999999999999999999", "+999999999999999999999999999999999999").unwrap();
+    assert(square.as_str() == "-999999999999999999999999999999999998000000000000000000000000000000000001");
+    let zero = multiply("-000", "0000300").unwrap();
+    assert(zero.as_str() == "0");
+    assert(multiply("00", "+") matches error ConvolutionErr.InvalidInteger);
+    assert(multiply("", "5") matches error ConvolutionErr.InvalidInteger);
+    assert(multiply("9", "0_1") matches error ConvolutionErr.InvalidInteger);
+}
+
+test thousand_digit_carry {
+    let nines = Vec<u8>.with_capacity(1024usize);
+    for i in 0usize..1024usize {
+        nines.push(57u8);
+    }
+    let bytes = nines.as_slice();
+    let x = builtin.text.from_utf8(bytes.ref).unwrap();
+    let square = multiply(x, x).unwrap();
+    let text = square.as_str();
+    assert(text.byte_length() == 2048u64);
+    for i in 0u64..1023u64 {
+        assert(text.byte(i).unwrap() == 57u8);
+        assert(text.byte(1024u64 + i).unwrap() == 48u8);
+    }
+    assert(text.byte(1023u64).unwrap() == 56u8);
+    assert(text.byte(2047u64).unwrap() == 49u8);
+}

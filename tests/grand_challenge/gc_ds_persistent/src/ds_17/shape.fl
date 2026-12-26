@@ -1,0 +1,124 @@
+use std.prelude.*;
+
+-- Three bits for the shape, 28 for the arena slot. The upper half
+-- of the u32 domain remains available for the optional representation.
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+enum Link {
+    leaf: 0..0x1000_0000,
+    digit1: 0x1000_0000..0x2000_0000,
+    digit2: 0x2000_0000..0x3000_0000,
+    digit3: 0x3000_0000..0x4000_0000,
+    digit4: 0x4000_0000..0x5000_0000,
+    node2: 0x5000_0000..0x6000_0000,
+    node3: 0x6000_0000..0x7000_0000,
+    deep: 0x7000_0000..0x8000_0000,
+}
+
+impl Clone for Link {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for Link {}
+
+impl Link {
+    pure fn make(kind: u8, pos: usize) -> Self
+    where
+        requires kind < 8u8 and pos < 0x1000_0000usize,
+    {
+        let raw = (kind'bitvec[0..4] ++ pos.as(u32)'bitvec[0..28]).as(u32);
+        kind match {
+            0u8 => Self.leaf(raw),
+            1u8 => Self.digit1(raw),
+            2u8 => Self.digit2(raw),
+            3u8 => Self.digit3(raw),
+            4u8 => Self.digit4(raw),
+            5u8 => Self.node2(raw),
+            6u8 => Self.node3(raw),
+            _ => Self.deep(raw),
+        }
+    }
+
+    pure fn index(self) -> usize = self'bitvec[0..28].as(usize);
+    pure fn is_deep(self) -> bool = self matches .deep(_);
+    pure fn is_leaf(self) -> bool = self matches .leaf(_);
+    pure fn is_node(self) -> bool = (self matches .node2(_)) or (self matches .node3(_));
+    pure fn is_digit(self) -> bool = not self.is_leaf() and not self.is_node() and not self.is_deep();
+
+    pure fn width(self) -> usize {
+        self match {
+            .leaf(_) => 0usize,
+            .digit1(_) => 1usize,
+            .digit2(_) => 2usize,
+            .digit3(_) => 3usize,
+            .digit4(_) => 4usize,
+            .node2(_) => 2usize,
+            .node3(_) => 3usize,
+            .deep(_) => 3usize,
+        }
+    }
+}
+
+struct Row {
+    id: Link,
+    children: Array<?Link, 4>,
+    level: usize,
+    size: usize,
+    payload: usize,
+}
+
+derive Clone, Copy for Row;
+
+impl Row {
+    fn child(self, i: usize) -> Link = self.children[i].*.unwrap();
+    fn prefix(self) -> Link = self.child(0usize);
+    fn middle(self) -> ?Link = self.children[1usize].*;
+    fn suffix(self) -> Link = self.child(2usize);
+}
+
+-- Two four-element digits plus up to four promoted middle nodes.
+struct Buffer {
+    data: Array<?Link, 12>,
+    len: usize,
+}
+
+derive Clone, Copy for Buffer;
+
+impl Buffer {
+    fn empty() -> Self = Self { data: Array<?Link, 12>.from_repeat(null), len: 0usize }
+    fn get(self, i: usize) -> Link = self.data[i].*.unwrap();
+
+    fn push(*self, x: Link) {
+        self.data[self.len.*].* = x;
+        self.len.* += 1usize;
+    }
+
+    fn append_row(*self, row: Row) {
+        for i in 0usize..row.id.width() {
+            self.push(row.child(i));
+        }
+    }
+
+    fn range(self, lo: usize, hi: usize) -> Self {
+        let out = Self.empty();
+        for i in lo..hi {
+            out.push(self.get(i));
+        }
+        out
+    }
+}
+
+struct Divide {
+    left: ?Link,
+    pivot: Link,
+    offset: usize,
+    right: ?Link,
+}
+
+struct Boundary {
+    left: Buffer,
+    pivot: Link,
+    offset: usize,
+    right: Buffer,
+}

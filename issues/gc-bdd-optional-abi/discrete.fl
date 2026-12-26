@@ -1,0 +1,15 @@
+use std.mem.Id;
+use std.prelude.*;
+
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+enum Item where T {
+    index: 0..0xFFFF_FFFF,
+}
+
+test layout {
+    let owner = 0usize;
+    println("Item {} optional {}", Type.size_of(Item<Id<owner.ref>>), Type.size_of(?Item<Id<owner.ref>>));
+    assert(Type.size_of(Item<Id<owner.ref>>) == Type.size_of(?Item<Id<owner.ref>>));
+}

@@ -1,0 +1,200 @@
+use allocators.scratch_bytes;
+use oracle.{Draw, NaiveOracle, check_oracle, replay_selection}
+use prng.Random;
+use property_test.TestErr;
+use std.panic.assert;
+use std.prelude.*;
+
+fn fail() -> NoReturn = std.process.abort();
+
+struct Word {
+    value: u64,
+}
+
+impl Draw for Word {
+    fn draw() -> #Random !TestErr Self = Self { value: Random()# }
+}
+
+struct Parity {
+    odd: bool,
+}
+
+impl NaiveOracle<Word, bool> for Parity {
+    fn initial() -> Self = Self { odd: false }
+
+    fn apply(*self, command: *Word) -> bool {
+        if command.value.* % 2u64 == 1u64 {
+            self.odd.* = not self.odd.*;
+        }
+        self.odd.*
+    }
+
+    fn verify_invariants(*self) -> bool = true;
+}
+
+struct OddCount {
+    odd: usize,
+    seen: usize,
+}
+
+impl NaiveOracle<Word, bool> for OddCount {
+    fn initial() -> Self = Self { odd: 0usize, seen: 0usize }
+
+    fn apply(*self, command: *Word) -> bool {
+        self.seen.* += 1usize;
+        self.odd.* += (command.value.* % 2u64).as(usize);
+        self.odd.* % 2usize == 1usize
+    }
+
+    fn verify_invariants(*self) -> bool = self.odd.* <= self.seen.*;
+}
+
+test oracle_checks_every_reply {
+    let result = check_oracle(Parity, OddCount, Word, bool, .seed = 42u64)! {
+        _ => fail(),
+    }
+    assert(result == null);
+}
+
+-- Force an invariant-only failure on the final step of a default run.
+struct LateFault {
+    parity: Parity,
+    seen: usize,
+}
+
+impl NaiveOracle<Word, bool> for LateFault {
+    fn initial() -> Self = Self { parity: Parity.initial(), seen: 0usize }
+
+    fn apply(*self, command: *Word) -> bool {
+        self.seen.* += 1usize;
+        self.parity.apply(command)
+    }
+
+    fn verify_invariants(*self) -> bool = self.seen.* < 500usize;
+}
+
+test oracle_shrink_budget_preserves_failure {
+    let trace = check_oracle(LateFault, OddCount, Word, bool, .max_shrink_steps = 0usize)! {
+        _ => fail(),
+    }
+    let witness? = trace else { fail() }
+    assert(witness.len() == 500usize and witness.original_len() == 500usize);
+    assert(witness.shrink_steps() == 0usize and not witness.is_shortest());
+    assert(not witness.replay(LateFault, OddCount, bool));
+    assert(witness.replay(Parity, OddCount, bool));
+}
+
+{-
+    The first four Xoshiro256++ words from seed 42 are A, B, C, D.
+    Both A D and B C D fail. Deleting A first gets stuck at B C D.
+-}
+struct Divergent {
+    parity: Parity,
+    a: bool,
+    b: bool,
+    c: bool,
+}
+
+impl NaiveOracle<Word, bool> for Divergent {
+    fn initial() -> Self = Self { parity: Parity.initial(), a: false, b: false, c: false }
+
+    fn apply(*self, command: *Word) -> bool {
+        let expected = self.parity.apply(command);
+        command.value.*'bitvec match {
+            0xD0764D4F4476689F => self.a.* = true,
+            0x519E4174576F3791 => self.b.* = true,
+            0xFBE07CFB0C24ED8C => self.c.* = true,
+            0xB37D9F600CD835B8 => {
+                return not expected while self.a.* or (self.b.* and self.c.*);
+            },
+            _ => {},
+        }
+        expected
+    }
+
+    fn verify_invariants(*self) -> bool = true;
+}
+
+test oracle_certifies_shortest_subsequence {
+    let trace = check_oracle(Divergent, OddCount, Word, bool, .seed = 42u64)! {
+        _ => fail(),
+    }
+    let witness? = trace else { fail() }
+    assert(witness.seed() == 42u64 and witness.original_len() == 4usize);
+    assert(witness.len() == 2usize and witness.is_shortest());
+    assert(witness.shrink_steps() > 0usize and witness.shrink_steps() <= 4096usize);
+    assert(witness.original_index(0usize).unwrap() == 0usize);
+    assert(witness.original_index(1usize).unwrap() == 3usize);
+    assert(witness.original_index(2usize) == null);
+    let a? = witness.command(0usize) else { fail() }
+    let d? = witness.command(1usize) else { fail() }
+    assert(a.value.* == 0xD0764D4F4476689Fu64 and d.value.* == 0xB37D9F600CD835B8u64);
+    assert(witness.command(2usize) == null);
+    assert(not witness.replay(Divergent, OddCount, bool));
+    assert(witness.replay(Parity, OddCount, bool));
+}
+
+struct BadInitial {}
+
+impl NaiveOracle<Word, bool> for BadInitial {
+    fn initial() -> Self = Self {}
+
+    fn apply(*self, command: *Word) -> bool = fail();
+
+    fn verify_invariants(*self) -> bool = false;
+}
+
+test oracle_checks_initial_invariants {
+    let trace = check_oracle(BadInitial, Parity, Word, bool)! {
+        _ => fail(),
+    }
+    let witness? = trace else { fail() }
+    assert(witness.len() == 0usize and witness.is_shortest());
+    assert(not witness.replay(BadInitial, Parity, bool));
+}
+
+struct Unavailable {}
+
+impl Draw for Unavailable {
+    fn draw() -> #Random !TestErr Self = error TestErr.RngFailure;
+}
+
+struct Unused {}
+
+impl NaiveOracle<Unavailable, bool> for Unused {
+    fn initial() -> Self = Self {}
+
+    fn apply(*self, command: *Unavailable) -> bool = fail();
+
+    fn verify_invariants(*self) -> bool = true;
+}
+
+test oracle_propagates_generation_errors {
+    assert(check_oracle(Unused, Unused, Unavailable, bool) matches error TestErr.RngFailure);
+}
+
+use allocators.FailingFixedAllocator;
+use std.mem.AllocErr;
+
+test oracle_releases_trace_on_oom {
+    let storage = scratch_bytes(8192usize);
+    var fixed = FailingFixedAllocator.new(storage.as_slice(), .fail_at = 1usize);
+    do {
+        let result = check_oracle<.A = FailingFixedAllocator, .allocator = fixed.ref>(Divergent, OddCount, Word, bool, .seed = 42u64);
+        assert(result matches error AllocErr.OutOfMemory);
+    }
+    assert(fixed.did_fail() and fixed.live_allocations() == 0usize);
+}
+
+test replay_selected_draws_from_diagnostics {
+    let indices = Array<usize, 2>.from_comptime_list([0, 3]);
+    let keep = indices.as_slice();
+    assert(not replay_selection(Divergent, OddCount, Word, bool, 42u64, 4usize, keep).unwrap());
+    assert(replay_selection(Parity, OddCount, Word, bool, 42u64, 4usize, keep).unwrap());
+    assert(replay_selection(Divergent, OddCount, Word, bool, 42u64, 3usize, keep) matches error TestErr.InvalidConfig);
+    assert(replay_selection(Unused, Unused, Unavailable, bool, 0u64, 4usize, keep) matches error TestErr.RngFailure);
+    keep[0usize].* = 3usize;
+    assert(replay_selection(BadInitial, Parity, Word, bool, 42u64, 4usize, keep) matches error TestErr.InvalidConfig);
+    keep[1usize].* = 1usize;
+    assert(replay_selection(Divergent, OddCount, Word, bool, 42u64, 4usize, keep) matches error TestErr.InvalidConfig);
+}

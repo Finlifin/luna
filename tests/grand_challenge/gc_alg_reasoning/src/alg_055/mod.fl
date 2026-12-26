@@ -1,0 +1,346 @@
+use alg_051.{Cdcl, CnfErr, Truth}
+use soa_kit.{SoaRecord, SoaVec}
+use std.mem.alloc_effect;
+use std.mem.deliver_domain_alloc;
+use std.prelude.*;
+pub use suite.{EXPECTED, run}
+
+pub enum PdrErr {
+    InvalidInput,
+    IndexSpace,
+}
+
+derive Clone, Copy, Eq, Debug for PdrErr;
+
+pub struct Cube {
+    pub care: u32,
+    pub bits: u32,
+}
+
+derive Clone, Copy for Cube;
+
+impl Cube {
+    fn holds(self, v: u32) -> bool = (self.care'bitvec and v'bitvec).as(u32) == self.bits;
+    fn valid(self, n: usize) -> bool = self.holds(self.bits) and self.care.wrapping_shr(n.as(u32)) == 0u32;
+    fn intersects(self, c: Cube) -> bool = (self.care'bitvec and c.care'bitvec and self.bits'bitvec.xor(c.bits'bitvec)).none();
+    fn full(n: usize, bits: u32) -> Self = Self { care: BitVec<32>.low_mask(n).as(u32), bits: bits }
+}
+
+struct Block {
+    cube: Cube,
+    last: usize,
+}
+
+derive Clone, Copy, SoaRecord for Block;
+
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+enum Slot {
+    at: 0..0x7FFF_FFFF,
+}
+
+impl Clone for Slot {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for Slot {}
+
+impl Slot {
+    fn index(self) -> usize = self'bitvec.as(usize);
+}
+
+struct Goal {
+    state: u32,
+    level: usize,
+    next: ?Slot,
+}
+
+derive Clone, Copy, SoaRecord for Goal;
+
+enum Kind {
+    bad,
+    predecessor,
+}
+
+derive Clone, Copy, Eq for Kind;
+
+pure comptime fn Payload(tag: Symbol) -> Type {
+    tag match {
+        .bad => void,
+        .predecessor => usize,
+        _ => NoReturn,
+    }
+}
+
+impl VariantPatternView for Goal {
+    assoc Tag: Type = Kind;
+    assoc View: pure comptime fn(Symbol) -> Type = Payload;
+
+    fn variant_pattern_view_tag(*self) -> Kind = if self.next.* matches null { .bad } else { .predecessor }
+
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
+        inline if tag == .predecessor { self.next.*.unwrap().index() } else { () }
+    }
+}
+
+-- SAFETY: both projections read only the copied immutable successor.
+unsafe impl StableVariantPatternView for Goal {}
+
+pub struct Pdr
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private n: usize,
+    private init: Cube,
+    private bad: Cube,
+    private relation: Vec<i32, .A = A, .allocator = allocator>,
+    private formula: Vec<i32, .A = A, .allocator = allocator>,
+    private blocks: SoaVec<Block, .A = A, .allocator = allocator>,
+    private goals: SoaVec<Goal, .A = A, .allocator = allocator>,
+    private pending: Vec<Slot, .A = A, .allocator = allocator>,
+    private trace: Vec<u32, .A = A, .allocator = allocator>,
+    private fixed: usize,
+}
+
+impl Pdr<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
+    pub fn prove(n: usize, init: Cube, bad: Cube, relation: Slice<i32>) -> !DecideAllocErr(a) !PdrErr Self {
+        deliver_domain_alloc<a>(PdrErr, Self.try_prove(n, init, bad, relation))
+    }
+
+    pub fn try_prove(n: usize, init: Cube, bad: Cube, relation: Slice<i32>) -> ![AllocErr, PdrErr] Self {
+        return error PdrErr.InvalidInput while n == 0usize or n > 31usize or not init.valid(n) or not bad.valid(n);
+        let db = Self {
+            n: n,
+            init: init,
+            bad: bad,
+            relation: Vec<i32, .A = A, .allocator = a>.try_with_capacity(relation.len())!,
+            formula: Vec<i32, .A = A, .allocator = a>.try_with_capacity(relation.len() + 4usize * n)!,
+            blocks: SoaVec<Block, .A = A, .allocator = a>.try_with_capacity(n)!,
+            goals: SoaVec<Goal, .A = A, .allocator = a>.try_with_capacity(n)!,
+            pending: Vec<Slot, .A = A, .allocator = a>.try_with_capacity(n)!,
+            trace: Vec<u32, .A = A, .allocator = a>.try_with_capacity(n)!,
+            fixed: 0usize,
+        }
+        for i in 0usize..relation.len() {
+            let x = relation[i].*.as(i64);
+            return error PdrErr.InvalidInput while x.max(-x).as(usize) > 2usize * n;
+            db.relation.try_push(relation[i].*)!;
+        }
+        return error PdrErr.InvalidInput while relation.len() > 0usize and relation[relation.len() - 1usize].* != 0i32;
+        db.search()!;
+        db
+    }
+
+    fn constrain(*self, c: Cube, offset: usize, negate: bool) -> !AllocErr void {
+        for j in 0usize..self.n.* {
+            continue while c.care'bitvec[j] == 0;
+            let x = (j + offset + 1usize).as(i32);
+            let pos = c.bits'bitvec[j] == 1;
+            self.formula.try_push(if pos == negate { -x } else { x })!;
+            if not negate {
+                self.formula.try_push(0i32)!;
+            }
+        }
+        if negate {
+            self.formula.try_push(0i32)!;
+        }
+    }
+
+    -- F[level] AND (if transition: T) AND target. Relative queries
+    -- additionally assume the candidate clause on the current state.
+    fn query(*self, level: usize, target: Cube, transition: bool, relative: bool) -> !AllocErr ?u32 {
+        self.formula.truncate(0usize);
+        if level == 0usize {
+            self.constrain(self.init.*, 0usize, false)!;
+        } else {
+            for i in 0usize..self.blocks.len() {
+                if self.blocks.col_get(.last, i).unwrap() >= level {
+                    self.constrain(self.blocks.col_get(.cube, i).unwrap(), 0usize, true)!;
+                }
+            }
+        }
+        if transition {
+            for i in 0usize..self.relation.len() {
+                self.formula.try_push(self.relation[i].*)!;
+            }
+            if relative {
+                self.constrain(target, 0usize, true)!;
+            }
+        }
+        self.constrain(target, if transition { self.n.* } else { 0usize }, false)!;
+        let model =
+            Cdcl<.A = A, .allocator = a>.try_solve(2usize * self.n.*, self.formula.as_slice())! {
+                CnfErr.Variable or CnfErr.MissingTerminator => unreachable(),
+            }!;
+        return null while not model.sat();
+        var bits = BitVec<32>.zero();
+        for j in 0usize..self.n.* {
+            if model.model<model.ref>(model.atom<model.ref>(j).unwrap()) == Truth.yes {
+                bits[j] = 1;
+            }
+        }
+        bits.as(u32)
+    }
+
+    fn add(*self, g: Goal) -> ![AllocErr, PdrErr] void {
+        let i = self.goals.len();
+        return error PdrErr.IndexSpace while i >= 0x7FFFFFFFusize;
+        self.goals.try_push(g)!;
+
+        -- A predecessor always has lower level than every pending
+        -- obligation. Pushing it last maintains minimum-level priority.
+        self.pending.try_push(Slot.at(i.as(u32)))!;
+    }
+
+    fn generalize(*self, cube: Cube, level: usize) -> !AllocErr Cube {
+        var c = cube;
+        var changed = true;
+        while changed {
+            changed = false;
+            for j in 0usize..self.n.* {
+                continue while c.care'bitvec[j] == 0;
+                let keep = not BitVec<32>.from_bit(j);
+                let trial = Cube { care: (c.care'bitvec and keep).as(u32), bits: (c.bits'bitvec and keep).as(u32) }
+                continue while trial.intersects(self.init.*);
+                let pred = self.query(level - 1usize, trial, true, true)!;
+                if pred matches null {
+                    c = trial;
+                    changed = true;
+                }
+            }
+        }
+        c
+    }
+
+    fn search(*self) -> ![AllocErr, PdrErr] void {
+        let initial = self.query(0usize, self.bad.*, false, false)!;
+        if initial matches _? {
+            self.trace.try_push(initial.unwrap())!;
+            return;
+        }
+        var bound = 1usize;
+        while true {
+            while true {
+                let candidate = self.query(bound, self.bad.*, false, false)!;
+                let state? = candidate else { break; }
+                self.add(Goal { state: state, level: bound, next: null })!;
+                while self.pending.len() > 0usize {
+                    let id = self.pending[self.pending.len() - 1usize].*;
+                    let g = self.goals.get(id.index()).unwrap();
+                    if self.init.*.holds(g.state) {
+                        var index = id.index();
+                        while true {
+                            let step = self.goals.get(index).unwrap();
+                            self.trace.try_push(step.state)!;
+                            step match {
+                                .bad => break,
+                                .predecessor(next) => index = next,
+                            }
+                        }
+                        return;
+                    }
+                    assert(g.level > 0usize);
+                    let c = Cube.full(self.n.*, g.state);
+                    let pred = self.query(g.level - 1usize, c, true, true)!;
+                    if pred matches _? {
+                        self.add(Goal { state: pred.unwrap(), level: g.level - 1usize, next: id })!;
+                    } else {
+                        let mic = self.generalize(c, g.level)!;
+                        self.blocks.try_push(Block { cube: mic, last: g.level })!;
+                        let _ = self.pending.pop();
+                    }
+                }
+            }
+            for level in 1usize..=bound {
+                var gap = false;
+                for i in 0usize..self.blocks.len() {
+                    let b = self.blocks.get(i).unwrap();
+                    continue while b.last != level;
+                    let witness = self.query(level, b.cube, true, false)!;
+                    if witness matches null {
+                        let _ = self.blocks.col_set(.last, i, level + 1usize);
+                    } else {
+                        gap = true;
+                    }
+                }
+                if not gap {
+                    self.fixed.* = level;
+                    return;
+                }
+            }
+            bound += 1usize;
+        }
+    }
+
+    pub fn safe(*self) -> bool = self.fixed.* != 0usize;
+    pub fn state(*self, i: usize) -> ?u32 = self.trace.get(i);
+    pub fn steps(*self) -> usize = self.trace.len();
+    pub fn bound(*self) -> usize = self.fixed.*;
+
+    pub fn certificate(*self) -> !DecideAllocErr(a) Vec<Cube, .A = A, .allocator = a> {
+        let result = deliver_alloc<a>(Vec<Cube, .A = A, .allocator = a>.try_with_capacity(self.blocks.len()))!;
+        if self.safe() {
+            for i in 0usize..self.blocks.len() {
+                let b = self.blocks.get(i).unwrap();
+                if b.last >= self.fixed.* {
+                    result.push(b.cube)!;
+                }
+            }
+        }
+        result
+    }
+
+    fn edge(*self, x: u32, y: u32) -> bool {
+        var ok = false;
+        for j in 0usize..self.relation.len() {
+            let lit = self.relation[j].*;
+            if lit == 0i32 {
+                return false while not ok;
+                ok = false;
+            } else {
+                let id = lit.max(-lit).as(usize) - 1usize;
+                let word = if id < self.n.* { x } else { y }
+                if word'bitvec[id % self.n.*] == 1 == (lit > 0i32) {
+                    ok = true;
+                }
+            }
+        }
+        true
+    }
+
+    pub fn verify_invariants(*self) -> !DecideAllocErr(a) bool
+    where
+        outcomes modify(self, .heap) and system() and alloc_effect(a) and kill(.heap, self.formula.buffer()),
+    {
+        if not self.safe() {
+            let n = self.steps();
+            return false while n == 0usize or not self.init.*.holds(self.trace[0usize].*) or not self.bad.*.holds(self.trace[n - 1usize].*);
+            for i in 1usize..n {
+                return false while not self.edge(self.trace[i - 1usize].*, self.trace[i].*);
+            }
+            return true;
+        }
+        let level = self.fixed.*;
+        let bad = deliver_alloc<a>(self.query(level, self.bad.*, false, false))!;
+        return false while bad matches _?;
+        for i in 0usize..self.blocks.len() {
+            let b = self.blocks.get(i).unwrap();
+            continue while b.last < level;
+            return false while b.cube.intersects(self.init.*);
+            let violation = deliver_alloc<a>(self.query(level, b.cube, true, false))!;
+            return false while violation matches _?;
+        }
+        true
+    }
+}
+
+test toggle {
+    let relation: Array<i32, 6> = [1, 2, 0, -1, -2, 0];
+    let init = Cube.full(1usize, 0u32);
+    let bad = Cube.full(1usize, 1u32);
+    let result = Pdr.prove(1usize, init, bad, relation.as_slice()).unwrap();
+    assert(not result.safe() and result.steps() == 2usize and result.verify_invariants());
+}

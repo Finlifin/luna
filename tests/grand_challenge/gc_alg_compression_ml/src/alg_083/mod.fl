@@ -1,0 +1,367 @@
+use arithmetic.{Decoder, Encoder, Event, Interval}
+use soa_kit.{SoaRecord, SoaVec}
+use std.mem.deliver_domain_alloc;
+use std.prelude.*;
+pub use suite.{EXPECTED, run}
+
+pub enum PpmErr {
+    Truncated { byte: usize, bit: usize, produced: usize },
+    TrailingData,
+    NonCanonical,
+    ImpossibleEscape,
+    IndexSpace,
+}
+
+derive Clone, Copy, Eq, Debug for PpmErr;
+
+struct Mask {
+    words: Array<u64, 4>,
+}
+
+impl Mask {
+    fn clear() -> Self = Self { words: Array<u64, 4>.from_repeat(0u64) }
+
+    fn contains(*self, symbol: u8) -> bool {
+        let i = symbol.as(usize);
+        self.words[i / 64usize].*'bitvec[i % 64usize] == 1
+    }
+
+    fn add(*self, symbol: u8) {
+        let i = symbol.as(usize);
+        let word = self.words[i / 64usize];
+        word.* = (word.*'bitvec or BitVec<64>.from_bit(i % 64usize)).to_uint();
+    }
+
+    -- Order -1 assigns equal probability to every remaining symbol.
+    fn fallback(*self, target: ?u8, range: *Interval, code: u64) -> !PpmErr Event {
+        var total = 256u32;
+        for i in 0usize..4usize {
+            total -= self.words[i].*.count_ones().as(u32);
+        }
+        return error PpmErr.ImpossibleEscape while total == 0u32;
+        let desired = if target matches null { range.point(code, total) } else { 0u32 }
+        var rank = 0u32;
+        for i in 0usize..256usize {
+            let symbol = i.as(u8);
+            continue while self.contains(symbol);
+            if target.contains(symbol) or ((target matches null) and rank == desired) {
+                return Event { start: rank, end: rank + 1u32, total: total, symbol: symbol }
+            }
+            rank += 1u32;
+        }
+        error PpmErr.ImpossibleEscape
+    }
+}
+
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+enum Index {
+    at: 0..0xFFFF_FFFF,
+}
+
+impl Clone for Index {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for Index {}
+
+impl Index {
+    pure fn number(self) -> usize = self'bitvec.as(usize);
+}
+
+struct Context {
+    first: ?Index,
+    suffix: ?Index,
+    total: u32,
+    depth: usize,
+}
+
+struct State {
+    symbol: u8,
+    count: u32,
+    next: ?Index,
+    child: ?Index,
+}
+
+derive Clone, Copy, SoaRecord for Context;
+derive Clone, Copy, SoaRecord for State;
+
+struct Transition
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+    quote owner: *Ppm<.A = A, .allocator = allocator>,
+{
+    id: Index,
+}
+
+enum Kind {
+    branch,
+    terminal,
+}
+
+derive Clone, Copy, Eq for Kind;
+
+pure comptime fn Payload(tag: Symbol) -> Type {
+    tag match {
+        .branch => Index,
+        .terminal => void,
+        _ => NoReturn,
+    }
+}
+
+impl VariantPatternView
+    for Transition<owner, .A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A, quote owner: *Ppm<.A = A, .allocator = alloc> {
+    assoc Tag: Type = Kind;
+    assoc View: pure comptime fn(Symbol) -> Type = Payload;
+
+    fn variant_pattern_view_tag(*self) -> Kind {
+        if owner.states.col_get(.child, self.id.*.number()).unwrap() matches null { .terminal } else { .branch }
+    }
+
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
+        inline if tag == .branch { owner.states.col_get(.child, self.id.*.number()).unwrap().unwrap() } else { () }
+    }
+}
+
+-- A state's successor is fixed at its creation. No link column is
+-- resized during a projection and both methods observe only this column.
+unsafe impl StableVariantPatternView
+    for Transition<owner, .A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A, quote owner: *Ppm<.A = A, .allocator = alloc> {}
+
+pure fn weight(count: u32) -> mass: u32
+where
+    requires count > 0u32 and count <= 32768u32,
+    ensures mass > 0u32 and mass < 65536u32,
+{
+    2u32 * count - 1u32
+}
+
+pub struct Ppm
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private nodes: SoaVec<Context, .A = A, .allocator = allocator>,
+    private states: SoaVec<State, .A = A, .allocator = allocator>,
+    private path: Vec<Index, .A = A, .allocator = allocator>,
+    private current: Index,
+    private order: usize,
+}
+
+impl Ppm<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn start(order: usize) -> !AllocErr Self {
+        let m = Self {
+            nodes: SoaVec<Context, .A = A, .allocator = alloc>.new(),
+            states: SoaVec<State, .A = A, .allocator = alloc>.new(),
+            path: Vec<Index, .A = A, .allocator = alloc>.new(),
+            current: Index.at(0u32),
+            order: order,
+        }
+        m.nodes.try_push(Context { first: null, suffix: null, total: 0u32, depth: 0usize })!;
+        m
+    }
+
+    fn state(*self, id: Index) -> State = self.states.get(id.number()).unwrap();
+    fn node(*self, id: Index) -> Context = self.nodes.get(id.number()).unwrap();
+
+    fn rescale(*self, ix: usize) {
+        var total = 0u32;
+        var next = self.nodes.col_get(.first, ix).unwrap();
+        while next is id? do {
+            let s = self.state(id);
+            let value = (s.count + 1u32) / 2u32;
+            self.states.col_ptr(.count, id.number()).unwrap().* = value;
+            total += value;
+            next = s.next;
+        }
+        self.nodes.col_ptr(.total, ix).unwrap().* = total;
+    }
+
+    fn update(*self, node: Index, symbol: u8, suffix: Index) -> !AllocErr Index {
+        let row = self.node(node);
+        let ix = node.number();
+        if row.total == 32768u32 {
+            self.rescale(ix);
+        }
+        self.nodes.col_ptr(.total, ix).unwrap().* += 1u32;
+        var prev: ?Index = null;
+        var next = row.first;
+        while next is id? do {
+            let s = self.state(id);
+            if s.symbol == symbol {
+                self.states.col_ptr(.count, id.number()).unwrap().* += 1u32;
+                return id;
+            }
+            break while s.symbol > symbol;
+            prev = id;
+            next = s.next;
+        }
+        var child: ?Index = null;
+        if row.depth < self.order.* {
+            child = Index.at(self.nodes.len().as(u32));
+            self.nodes.try_push(Context { first: null, suffix: suffix, total: 0u32, depth: row.depth + 1usize })!;
+        }
+        let id = Index.at(self.states.len().as(u32));
+        self.states.try_push(State { symbol: symbol, count: 1u32, next: next, child: child })!;
+        if prev is p? do {
+            self.states.col_ptr(.next, p.number()).unwrap().* = id;
+        } else {
+            self.nodes.col_ptr(.first, ix).unwrap().* = id;
+        }
+        id
+    }
+
+    -- Reserve an entire suffix walk before publishing the first count.
+    -- Visit shortest suffix first so each new child's suffix already exists.
+    fn learn(*self, symbol: u8) -> ![AllocErr, PpmErr] void {
+        let count = self.node(self.current.*).depth + 1usize;
+        return error PpmErr.IndexSpace while count > 0xFFFF_FFFFusize - self.nodes.len() or count > 0xFFFF_FFFFusize - self.states.len();
+        self.path.truncate(0usize);
+        self.path.try_reserve(count)!;
+        self.nodes.try_reserve(count)!;
+        self.states.try_reserve(count)!;
+        var context: ?Index = self.current.*;
+        while context is c? do {
+            self.path.try_push(c)!;
+            context = self.node(c).suffix;
+        }
+        var current = Index.at(0u32);
+        var i = count;
+        while i > 0usize {
+            i -= 1usize;
+            let state = self.update(self.path[i].*, symbol, current)!;
+            let transition = Transition<self, .A = A, .allocator = alloc> { id: state }
+            transition match {
+                .branch(id) => {
+                    current = id;
+                },
+                .terminal => {},
+            }
+        }
+        self.current.* = current;
+    }
+
+    -- Method D after exclusion. Distinct eligible symbols contribute one
+    -- escape unit each. Empty levels cost no bits and require no update.
+    fn select(*self, context: *?Index, mask: *Mask, target: ?u8, range: *Interval, code: u64) -> !PpmErr Event {
+        while context.* is c? do {
+            let row = self.node(c);
+            context.* = row.suffix;
+            var next = row.first;
+            var total = 0u32;
+            while next is id? do {
+                let s = self.state(id);
+                next = s.next;
+                continue while mask.contains(s.symbol);
+                total += 2u32 * s.count;
+            }
+            continue while total == 0u32;
+            let point = if target matches null { range.point(code, total) } else { 0u32 }
+            var prefix = 0u32;
+            next = row.first;
+            while next is id? do {
+                let s = self.state(id);
+                next = s.next;
+                continue while mask.contains(s.symbol);
+                let end = prefix + weight(s.count);
+                if target.contains(s.symbol) or ((target matches null) and point < end) {
+                    return Event { start: prefix, end: end, total: total, symbol: s.symbol }
+                }
+                mask.add(s.symbol);
+                prefix = end;
+            }
+            return Event { start: prefix, end: total, total: total, symbol: null }
+        }
+        mask.fallback(target, range, code)
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        return false while self.current.*.number() >= self.nodes.len();
+        var visited = 0usize;
+        var children = 0usize;
+        for i in 0usize..self.nodes.len() {
+            let row = self.nodes.get(i).unwrap();
+            return false while row.depth > self.order.* or row.total > 32768u32;
+            if row.suffix is s? do {
+                return false while s.number() >= i or self.node(s).depth + 1usize != row.depth;
+            } else {
+                return false while i != 0usize or row.depth != 0usize;
+            }
+            var sum = 0u32;
+            var next = row.first;
+            var prior: ?u8 = null;
+            while next is id? do {
+                return false while id.number() >= self.states.len();
+                let s = self.state(id);
+                return false while s.count == 0u32 or s.count > 32768u32;
+                if prior is p? do {
+                    return false while p >= s.symbol;
+                }
+                prior = s.symbol;
+                if s.child is child? do {
+                    return false while child.number() <= i or child.number() >= self.nodes.len() or self.node(child).depth != row.depth + 1usize;
+                    children += 1usize;
+                } else {
+                    return false while row.depth != self.order.*;
+                }
+                sum += s.count;
+                visited += 1usize;
+                next = s.next;
+            }
+            return false while sum != row.total;
+        }
+        visited == self.states.len() and children + 1usize == self.nodes.len()
+    }
+
+    pub fn compress(input: Slice<u8>, order: usize) -> !DecideAllocErr(alloc) !PpmErr Vec<u8, .A = A, .allocator = alloc> {
+        deliver_domain_alloc<alloc>(PpmErr, Self.try_compress(input, order))
+    }
+
+    pub fn try_compress(input: Slice<u8>, order: usize) -> ![AllocErr, PpmErr] Vec<u8, .A = A, .allocator = alloc> {
+        let model = Self.start(order)!;
+        let out = Encoder<.A = A, .allocator = alloc>.new();
+        for i in 0usize..input.len() {
+            let x = input[i].*;
+            let mask = Mask.clear();
+            var context: ?Index = model.current;
+            while true {
+                let event = model.select(context.ref, mask.ref, x, out.range.ref, 0u64)!;
+                out.push(event)!;
+                break while event.symbol matches _?;
+            }
+            model.learn(x)!;
+        }
+        assert(model.verify_invariants());
+        out.finish()!
+    }
+
+    pub fn decompress(encoded: Slice<u8>, length: usize, order: usize) -> !DecideAllocErr(alloc) !PpmErr Vec<u8, .A = A, .allocator = alloc> {
+        deliver_domain_alloc<alloc>(PpmErr, Self.try_decompress(encoded, length, order))
+    }
+
+    pub fn try_decompress(encoded: Slice<u8>, length: usize, order: usize) -> ![AllocErr, PpmErr] Vec<u8, .A = A, .allocator = alloc> {
+        let reader = Decoder.init(encoded)!;
+        let model = Self.start(order)!;
+        let bytes = Vec<u8, .A = A, .allocator = alloc>.new();
+        for i in 0usize..length {
+            let mask = Mask.clear();
+            var context: ?Index = model.current;
+            while true {
+                let event = model.select(context.ref, mask.ref, null, reader.range.ref, reader.code)!;
+                reader.consume(event)!;
+                if event.symbol is x? do {
+                    model.learn(x)!;
+                    bytes.try_push(x)!;
+                    break;
+                }
+            }
+        }
+        reader.check_end()!;
+        assert(model.verify_invariants());
+        bytes
+    }
+}

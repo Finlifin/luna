@@ -1,0 +1,390 @@
+use queue_race.QueueRace;
+pub use suite.{EXPECTED, run}
+use std.mem.Id;
+use std.prelude.*;
+use std.sync.{AtomicOrdering, AtomicU64, Send, Sync}
+
+const FAST: usize = 4usize;
+const CLAIMED: u64 = 1u64;
+const LIMIT: usize = 0x7fff_ffffusize;
+
+pub enum KpErr {
+    Busy,
+    Exhausted,
+}
+
+derive Clone, Copy, Eq, Debug for KpErr;
+
+pub struct KpPermit where Owner, quote owner: *Owner {
+    private lane: ?usize,
+}
+
+impl Linear for KpPermit<Owner, owner> where Owner, quote owner: *Owner {}
+
+impl KpPermit<Owner, owner> where Owner, quote owner: *Owner {
+    fn take(self) -> ?usize {
+        let KpPermit { lane } = self;
+        lane
+    }
+
+    pub fn held(*self) -> bool = self.lane.* != null;
+}
+
+fn phase(word: u64) -> u64 = word'bitvec[32..64].as(u64);
+fn index(word: u64) -> u64 = word'bitvec[0..31].as(u64);
+fn busy(word: u64) -> bool = word'bitvec[31] == 1;
+
+fn encode(id: u64, slot: u64, active: bool) -> u64 {
+    let flags = active.select(0x8000_0000u64, 0u64) + slot;
+    (id'bitvec[0..32] ++ flags'bitvec[0..32]).as(u64)
+}
+
+fn load(cell: *AtomicU64) -> u64 = cell.load(AtomicOrdering.seq_cst);
+
+fn cas(cell: *AtomicU64, old: u64, fresh: u64) -> bool {
+    cell.compare_exchange(old, fresh, AtomicOrdering.seq_cst, AtomicOrdering.acquire) match {
+        _! => true,
+        error _ => false,
+    }
+}
+
+fn attempt(cell: *AtomicU64, old: u64, fresh: u64) -> bool {
+    cell.compare_exchange_weak(old, fresh, AtomicOrdering.seq_cst, AtomicOrdering.acquire) match {
+        _! => true,
+        error _ => false,
+    }
+}
+
+struct Lane {
+    state: AtomicU64,
+    quota: AtomicU64,
+}
+
+struct Operation {
+    value: AtomicU64,
+    next: AtomicU64,
+    result: AtomicU64,
+    rounds: AtomicU64,
+}
+
+impl Operation {
+    fn new() -> Self = Self { value: AtomicU64.new(0u64), next: AtomicU64.new(0u64), result: AtomicU64.new(0u64), rounds: AtomicU64.new(0u64) }
+}
+
+pub struct KpQueue
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private lanes: Vec<Lane, .A = A, .allocator = allocator>,
+    private log: Vec<Operation, .A = A, .allocator = allocator>,
+    private head: AtomicU64,
+    private tail: AtomicU64,
+    private clock: AtomicU64,
+    private slow: AtomicU64,
+}
+
+-- Slots and event addresses are fixed for the queue lifetime. Every
+-- mutable field is atomic. Event 0 is the initial dummy node.
+unsafe impl Send for KpQueue<.A = A, .allocator = alloc> where A :- Allocator + Send + Sync, quote alloc: lift *A {}
+
+unsafe impl Sync for KpQueue<.A = A, .allocator = alloc> where A :- Allocator + Send + Sync, quote alloc: lift *A {}
+
+impl KpQueue<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn try_new(threads: usize, operations: usize) -> !AllocErr Self {
+        return error AllocErr.InvalidLayout while threads == 0usize or threads > LIMIT or operations > LIMIT;
+        let lanes = Vec<Lane, .A = A, .allocator = alloc>.try_with_capacity(threads)!;
+        let log = Vec<Operation, .A = A, .allocator = alloc>.try_with_capacity(operations + 1usize)!;
+        for i in 0usize..threads {
+            lanes.try_push(Lane { state: AtomicU64.new(0u64), quota: AtomicU64.new(FAST.as(u64)) })!;
+        }
+        for i in 0usize..(operations + 1usize) {
+            log.try_push(Operation.new())!;
+        }
+        Self { lanes: lanes, log: log, head: AtomicU64.new(0u64), tail: AtomicU64.new(0u64), clock: AtomicU64.new(1u64), slow: AtomicU64.new(0u64) }
+    }
+
+    pub fn new(threads: usize, operations: usize) -> !DecideAllocErr(alloc) Self {
+        deliver_alloc<alloc>(Self.try_new(threads, operations))
+    }
+
+    pub fn claim(*self, lane: usize) -> KpPermit<Self, owner>
+    where
+        quote owner: *KpQueue<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        let held: ?usize = if lane < self.lanes.len() and cas(self.lanes[lane].state, 0u64, CLAIMED) { lane } else { null }
+        KpPermit<Self, owner> { lane: held }
+    }
+
+    pub fn cancel(*self, permit: KpPermit<Self, owner>)
+    where
+        quote owner: *KpQueue<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        let lane? = permit.take() else { return; }
+        self.lanes[lane].state.store(0u64, AtomicOrdering.release);
+    }
+
+    fn done(*self, id: u64) -> bool = load(self.log[id.as(usize)].result) != 0u64;
+
+    -- Complete an enqueue before advancing the tail, so a delayed helper
+    -- cannot publish the same event twice at different predecessors.
+    fn finish_link(*self, t: u64, next: u64) {
+        let _ = cas(self.log[next.as(usize)].result, 0u64, 1u64);
+        let _ = cas(self.tail, t, next);
+    }
+
+    fn enqueue(*self, id: u64, fast: bool) {
+        let t = load(self.tail);
+        let edge = self.log[t.as(usize)].next;
+        let next = load(edge);
+        if next != 0u64 {
+            self.finish_link(t, next);
+            return;
+        }
+        return while self.done(id);
+        let won = if fast { attempt(edge, 0u64, id) } else { cas(edge, 0u64, id) }
+        if won {
+            self.finish_link(t, id);
+        }
+    }
+
+    -- A pending head names both the descriptor and the old dummy. A CAS
+    -- fixes exactly one outcome, including an empty observation. The new
+    -- generation prevents ABA even when the dummy node does not advance.
+    fn finish_take(*self, word: u64) {
+        let id = phase(word);
+        let old = index(word);
+        let event = self.log[id.as(usize)];
+        let first = load(self.log[old.as(usize)].next);
+        let _ = cas(event.result, 0u64, first + 1u64);
+        let chosen = load(event.result) - 1u64;
+        if chosen != 0u64 and load(self.tail) == old {
+            self.finish_link(old, chosen);
+        }
+        let fresh = if chosen == 0u64 { old } else { chosen }
+        let _ = cas(self.head, word, encode(id, fresh, false));
+    }
+
+    fn dequeue(*self, id: u64, fast: bool) {
+        let word = load(self.head);
+        if busy(word) {
+            self.finish_take(word);
+            return;
+        }
+        return while self.done(id);
+        let old = index(word);
+        if not fast {
+            let frozen = encode(id, old, true);
+            if cas(self.head, word, frozen) {
+                self.finish_take(frozen);
+            }
+            return;
+        }
+        let next = load(self.log[old.as(usize)].next);
+        if next != 0u64 and load(self.tail) == old {
+            self.finish_link(old, next);
+            return;
+        }
+        if next == 0u64 or attempt(self.head, word, encode(id, next, false)) {
+            self.log[id.as(usize)].result.store(next + 1u64, AtomicOrdering.seq_cst);
+        }
+    }
+
+    fn oldest(*self) -> u64 {
+        var pick = 0u64;
+        for i in 0usize..self.lanes.len() {
+            let offer = load(self.lanes[i].state);
+            let id = phase(offer);
+            if id != 0u64 and (pick == 0u64 or id < phase(pick)) and not self.done(id) {
+                pick = offer;
+            }
+        }
+        pick
+    }
+
+    fn assist(*self, offer: u64) {
+        if busy(offer) {
+            self.enqueue(phase(offer), false);
+        } else {
+            self.dequeue(phase(offer), false);
+        }
+    }
+
+    pub fn bound(*self) -> usize = FAST + 16usize * (self.lanes.len() + 2usize);
+
+    fn execute(*self, lane: usize, id: u64, pushed: ?u64) -> ?u64 {
+        let slot = self.lanes[lane];
+        let op = self.log[id.as(usize)];
+        op.value.store(pushed.unwrap_or(0u64), AtomicOrdering.release);
+        let quota = load(slot.quota).as(usize);
+        var rounds = 0usize;
+        while rounds < quota {
+            rounds += 1usize;
+            let pending = self.oldest();
+            if pending != 0u64 {
+                self.assist(pending);
+            } else {
+                if pushed != null {
+                    self.enqueue(id, true);
+                } else {
+                    self.dequeue(id, true);
+                }
+            }
+            break while self.done(id);
+        }
+        if not self.done(id) {
+            let _ = self.slow.fetch_add(1u64, AtomicOrdering.relaxed);
+            slot.quota.store(1u64, AtomicOrdering.relaxed);
+            slot.state.store(encode(id, lane.as(u64), pushed != null), AtomicOrdering.seq_cst);
+            while not self.done(id) {
+                assert(rounds < self.bound());
+                rounds += 1usize;
+                let pending = self.oldest();
+                if pending != 0u64 {
+                    self.assist(pending);
+                }
+            }
+        } else {
+            if quota < FAST {
+                slot.quota.store(quota.as(u64) + 1u64, AtomicOrdering.relaxed);
+            }
+        }
+        op.rounds.store(rounds.as(u64), AtomicOrdering.release);
+        let result = load(op.result) - 1u64;
+        if result == 0u64 { null } else { load(self.log[result.as(usize)].value) }
+    }
+
+    fn submit(*self, lane: ?usize, value: ?u64) -> !KpErr ?u64 {
+        let i? = lane else { return error KpErr.Busy; }
+        let slot = self.lanes[i];
+        let limit = self.log.len().as(u64);
+        if load(self.clock) >= limit {
+            slot.state.store(0u64, AtomicOrdering.release);
+            return error KpErr.Exhausted;
+        }
+        let id = self.clock.fetch_add(1u64, AtomicOrdering.seq_cst);
+        if id >= limit {
+            slot.state.store(0u64, AtomicOrdering.release);
+            return error KpErr.Exhausted;
+        }
+        let result = self.execute(i, id, value);
+        slot.state.store(0u64, AtomicOrdering.seq_cst);
+        result
+    }
+
+    pub fn push(*self, permit: KpPermit<Self, owner>, value: u64) -> !KpErr void
+    where
+        quote owner: *KpQueue<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        let _ = self.submit(permit.take(), value)!;
+    }
+
+    pub fn pop(*self, permit: KpPermit<Self, owner>) -> !KpErr ?u64
+    where
+        quote owner: *KpQueue<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        self.submit(permit.take(), null)
+    }
+
+    pub fn slow_count(*self) -> u64 = load(self.slow);
+
+    pub fn verify_invariants(*self) -> bool {
+        let n = load(self.clock).as(usize);
+        return false while n > self.log.len() + self.lanes.len();
+        for i in 0usize..self.lanes.len() {
+            return false while load(self.lanes[i].state) != 0u64 or load(self.lanes[i].quota) > FAST.as(u64);
+        }
+        for i in 1usize..self.log.len() {
+            break while i >= n;
+            let steps = load(self.log[i].rounds);
+            return false while steps == 0u64 or steps > self.bound().as(u64) or load(self.log[i].result) == 0u64;
+        }
+        let head = load(self.head);
+        return false while busy(head);
+        var cur = index(head);
+        var count = 0usize;
+        while true {
+            return false while cur.as(usize) >= self.log.len() or count >= self.log.len();
+            let next = load(self.log[cur.as(usize)].next);
+            return cur == load(self.tail) while next == 0u64;
+            cur = next;
+            count += 1usize;
+        }
+        false
+    }
+}
+
+test lane_ownership_and_capacity {
+    let q = KpQueue.new(2usize, 3usize);
+    let first = q.claim<q.ref>(0usize);
+    let second = q.claim<q.ref>(0usize);
+    assert(first.held() and not second.held());
+    assert(q.pop(second) matches error KpErr.Busy);
+    q.cancel(first);
+    q.push(q.claim<q.ref>(0usize), 19u64).unwrap();
+    assert(q.pop(q.claim<q.ref>(1usize)).unwrap().unwrap() == 19u64);
+    assert(q.pop(q.claim<q.ref>(1usize)).unwrap() == null);
+    assert(q.pop(q.claim<q.ref>(1usize)) matches error KpErr.Exhausted);
+    assert(q.verify_invariants());
+}
+
+impl QueueRace for KpQueue {
+    fn empty() -> Self {
+        let q = KpQueue.new(4usize, 4096usize);
+
+        -- Force the first request on each lane to announce itself. Later
+        -- requests use the adaptive quota and contend on the ordinary path.
+        for i in 0usize..4usize {
+            q.lanes[i].quota.store(0u64, AtomicOrdering.relaxed);
+        }
+        q
+    }
+
+    fn solo(*self) -> bool = false;
+
+    fn push_item(*self, lane: usize, value: u64) {
+        self.push(self.claim<self>(lane), value).unwrap();
+    }
+
+    fn pop_item(*self, lane: usize) -> ?u64 = self.pop(self.claim<self>(lane)).unwrap();
+    fn valid(*self) -> bool = self.slow_count() >= 4u64 and self.verify_invariants();
+}
+
+test delayed_announcements {
+    let q = KpQueue.new(3usize, 32usize);
+
+    -- Stop the first two workers immediately after announcing requests.
+    q.clock.store(3u64, AtomicOrdering.seq_cst);
+    q.log[1usize].value.store(41u64, AtomicOrdering.release);
+    let first = encode(1u64, 0u64, true);
+    let second = encode(2u64, 1u64, false);
+    q.lanes[0usize].state.store(first, AtomicOrdering.seq_cst);
+    q.lanes[1usize].state.store(second, AtomicOrdering.seq_cst);
+    assert(q.oldest() == first);
+    q.push(q.claim<q.ref>(2usize), 42u64).unwrap();
+    assert(q.done(1u64) and q.done(2u64));
+    assert(load(q.log[2usize].result) == 2u64);
+
+    -- Delayed helpers cannot append twice or remove a second item.
+    q.assist(first);
+    q.assist(second);
+    assert(q.pop(q.claim<q.ref>(2usize)).unwrap().unwrap() == 42u64);
+    assert(q.pop(q.claim<q.ref>(2usize)).unwrap() == null);
+}
+
+test abandoned_empty_head {
+    let q = KpQueue.new(2usize, 8usize);
+    q.clock.store(2u64, AtomicOrdering.seq_cst);
+    let claim = encode(1u64, 0u64, true);
+    q.lanes[0usize].state.store(encode(1u64, 0u64, false), AtomicOrdering.seq_cst);
+    q.head.store(claim, AtomicOrdering.seq_cst);
+    q.push(q.claim<q.ref>(1usize), 31u64).unwrap();
+    assert(load(q.log[1usize].result) == 1u64);
+    q.finish_take(claim);
+    assert(q.pop(q.claim<q.ref>(1usize)).unwrap().unwrap() == 31u64);
+}

@@ -1,0 +1,169 @@
+use alg_027.{CollisionErr, Contact, ConvexSupport, Direction, Rank}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+struct Box3 {
+    center: Direction,
+    half: Direction,
+}
+
+impl ConvexSupport for Box3 {
+    fn support(*self, n: Direction) -> Direction {
+        let r = self.half.*;
+        self
+            .center
+            .*
+            .add(
+                Direction.new(if n.x >= 0.0f32 { r.x } else { -r.x }, if n.y >= 0.0f32 { r.y } else { -r.y }, if n.z >= 0.0f32 { r.z } else { -r.z }),
+            )
+    }
+}
+
+fn unit(x: f32) -> Box3 = Box3 { center: Direction.new(x, 0.0f32, 0.0f32), half: Direction.new(2.0f32, 2.0f32, 2.0f32) }
+
+pure comptime fn overlap(a: u64, b: u64, offset: u64) -> u64 {
+    if offset > a + b { 0u64 } else { 1u64 + a + b - offset }
+}
+
+pub const EXPECTED: u64 =
+    overlap(2u64, 2u64, 0u64) * 1000u64 + overlap(2u64, 2u64, 3u64) * 100u64 + overlap(2u64, 2u64, 4u64) * 10u64 + overlap(2u64, 2u64, 5u64);
+
+fn exercise() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let a = unit(0.0f32);
+    let offsets: Array<f32, 4> = [0.0f32, 3.0f32, 4.0f32, 5.0f32];
+    var n = 0u64;
+    for i in 0usize..4usize {
+        let b = unit(offsets[i].*);
+        let result =
+            Contact.try_query<Box3, Box3, .A = A, .allocator = alloc>(a.ref, b.ref)! {
+                CollisionErr.Degenerate or CollisionErr.InvalidSupport or CollisionErr.IterationLimit => unreachable(),
+            }!;
+        n *= 10u64;
+        let c? = result else { continue; }
+        assert((c.normal.norm() - 1.0f32).abs() < 0.00001f32);
+        if i == 1usize {
+            assert(c.normal.x > 0.99999f32);
+        }
+        n += 1u64 + (c.depth + 0.5f32).as(u64);
+    }
+    n
+}
+
+struct Fixture {}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(exercise<A, allocator>())
+    }
+}
+
+struct Scene {
+    a: Box3,
+    b: Box3,
+}
+
+fn half() -> #Random f32 = (1u64 + Random()# % 5u64).as(f32);
+
+fn distance() -> #Random f32 = (Random()# % 15u64).as(f32) - 7.0f32;
+
+impl Draw for Scene {
+    fn draw() -> #Random !TestErr Self {
+        let a = Box3 { center: Direction.new(0.0f32, 0.0f32, 0.0f32), half: Direction.new(half()#, half()#, half()#) }
+        let b = Box3 { center: Direction.new(distance()#, distance()#, distance()#), half: Direction.new(half()#, half()#, half()#) }
+        Self { a: a, b: b }
+    }
+}
+
+struct Solved {
+    valid: bool,
+}
+
+impl NaiveOracle<Scene, i32> for Solved {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, s: *Scene) -> i32 {
+        let outcome = Contact.query(s.a, s.b);
+        let result = outcome! {
+            _ => return -2i32,
+        }
+        let c? = result else { return -1i32; }
+        let n = c.normal;
+        let distance = s.a.support(n).sub(s.b.support(n.scale(-1.0f32))).dot(n);
+        let rounded = (c.depth + 0.5f32).as(i32);
+        self.valid.* =
+            (n.norm() - 1.0f32).abs() < 0.0001f32 and (distance - c.depth).abs() < 0.0001f32 and (c.depth - rounded.as(f32)).abs() < 0.0001f32;
+        rounded
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct Axes {
+    valid: bool,
+}
+
+impl NaiveOracle<Scene, i32> for Axes {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, s: *Scene) -> i32 {
+        let center = s.b.center.*;
+        let size = s.b.half.*.add(s.a.half.*);
+        let x = size.x - center.x.abs();
+        let y = size.y - center.y.abs();
+        let z = size.z - center.z.abs();
+        let d = x.min(y).min(z);
+        self.valid.* = d == x or d == y or d == z;
+        if d < 0.0f32 { -1i32 } else { d.as(i32) }
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+pub fn run() -> u64 {
+    assert(Type.size_of(?Rank) == Type.size_of(Rank));
+    let storage = scratch_bytes(131072usize);
+    assert(check_allocators(Fixture, storage.as_slice()).unwrap() > 0usize);
+    let failure = check_oracle(Solved, Axes, Scene, i32, .label = "ALG-027", .seed = 27u64).unwrap();
+    assert(failure matches null);
+    let value: u64 = Fixture.run();
+    assert(value == EXPECTED);
+    value
+}
+
+test boxes {
+    assert(run() == EXPECTED);
+}
+
+struct Sphere {
+    center: Direction,
+}
+
+impl ConvexSupport for Sphere {
+    fn support(*self, d: Direction) -> Direction = self.center.*.add(d.unit());
+}
+
+test round_and_mixed {
+    let a = Sphere { center: Direction.new(0.0f32, 0.0f32, 0.0f32) }
+    let b = Sphere { center: Direction.new(0.9f32, 1.2f32, 0.0f32) }
+    let c = Contact.query(a.ref, b.ref).unwrap().unwrap();
+    assert((c.depth - 0.5f32).abs() < 0.0001f32 and c.normal.dot(b.center) > 1.499f32);
+    let box = unit(2.5f32);
+    let d = Contact.query(a.ref, box.ref).unwrap().unwrap();
+    assert((d.depth - 0.5f32).abs() < 0.0001f32);
+    assert(Contact.query(a.ref, b.ref, .limit = 0usize) matches error CollisionErr.IterationLimit);
+}
+
+test simd_axes {
+    let u = Direction.new(1.0f32, 0.0f32, 0.0f32);
+    let v = Direction.new(0.0f32, 1.0f32, 0.0f32);
+    let z = u.cross(v);
+    assert(z.z == 1.0f32 and z.x == 0.0f32 and z.y == 0.0f32);
+    assert(u.dot(u) == 1.0f32 and u.dot(v) == 0.0f32);
+}

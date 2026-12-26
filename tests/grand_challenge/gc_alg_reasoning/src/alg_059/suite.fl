@@ -1,0 +1,575 @@
+use alg_059.{Expr, InferErr, Inference, RowKind, Shape, TypeRef, emit_diag, spend_fuel}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use meta;
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+test polymorphism {
+    let code: Array<Expr, 9> =
+        [
+            .bound(0usize),
+            .abstract_fn(0usize),
+            .integer,
+            .boolean,
+            .bound(0usize),
+            .apply { callee: 4usize, argument: 2usize },
+            .apply { callee: 4usize, argument: 3usize },
+            .pair { first: 5usize, second: 6usize },
+            .let_in { value: 1usize, body: 7usize },
+        ];
+    let pool = Inference.new();
+    let inferred = pool.infer<pool.ref>(code.as_slice())# {
+        spend_fuel() => true,
+        emit_diag(problem) => abort(),
+    }
+    let t = inferred.unwrap();
+    assert(pool.shape(t) == .pair);
+    assert(pool.shape(pool.child(t, 0usize).unwrap()) == .integer);
+    assert(pool.shape(pool.child(t, 1usize).unwrap()) == .boolean);
+}
+
+fn infer(code: Slice<Expr>) -> TypeRef<Inference, p> where quote p: *Inference {
+    let result = p.infer<p>(code)# {
+        emit_diag(problem) => abort(),
+        spend_fuel() => true,
+    }
+    result.unwrap()
+}
+
+test choice {
+    let p = Inference.new();
+    let source: Array<Expr, 3> = [.bound(0usize), .pair { first: 0usize, second: 0usize }, .abstract_fn(1usize)];
+    let candidate: Array<Expr, 4> = [.integer, .boolean, .pair { first: 0usize, second: 1usize }, .abstract_fn(2usize)];
+    let good: Array<Expr, 3> = [.boolean, .pair { first: 0usize, second: 0usize }, .abstract_fn(1usize)];
+    let t = infer<p.ref>(source.as_slice());
+    let bad = infer<p.ref>(candidate.as_slice());
+    let fine = infer<p.ref>(good.as_slice());
+    let x = p.child(t, 0usize).unwrap();
+    let mark = p.slots();
+    let result = p.probe(t, fine)# {
+        emit_diag(problem) => abort(),
+        spend_fuel() => true,
+    }
+    let trial = result! {
+        _ => abort(),
+    }
+    assert(p.shape(x) == .boolean and p.verify_invariants());
+    p.finish(trial, false);
+    assert(p.shape(x) == .free and p.slots() == mark);
+    let options = Array<TypeRef<Inference, p.ref>, 2>.from_repeat(bad);
+    options[1usize].* = fine;
+    var rejected = 0usize;
+    let count = rejected.ref;
+    let selected = p.choose(t, options.as_slice())# {
+        emit_diag(problem) => {
+            assert(problem == .Mismatch);
+            count.* += 1usize;
+        },
+        spend_fuel() => true,
+    }
+    assert(selected.unwrap() == 1usize and rejected == 1usize);
+    assert(p.shape(x) == .boolean and p.verify_invariants());
+}
+
+test getter {
+    let p = Inference.new();
+    let code: Array<Expr, 9> =
+        [
+            .bound(0usize),
+            .select { kind: .record, label: 0u8, base: 0usize },
+            .abstract_fn(1usize),
+            .integer,
+            .boolean,
+            .empty(.record),
+            .add_field { kind: .record, label: 0u8, payload: 3usize, tail: 5usize },
+            .add_field { kind: .record, label: 1u8, payload: 4usize, tail: 6usize },
+            .apply { callee: 2usize, argument: 7usize },
+        ];
+    let t = infer<p.ref>(code.as_slice());
+    assert(p.shape(t) == .integer and p.verify_invariants());
+}
+
+struct Input {
+    left: BitVec<8>,
+    right: BitVec<8>,
+    lhs: BitVec<8>,
+    rhs: BitVec<8>,
+    key: usize,
+    kind: RowKind,
+    wrong: bool,
+}
+
+impl Draw for Input {
+    fn draw() -> #Random !TestErr Self {
+        let kind = when {
+            Random()# % 3u64 == 0u64 => RowKind.record,
+            Random()# % 2u64 == 0u64 => RowKind.errors,
+            else => RowKind.effects,
+        }
+        let l = Random()#.as(u8)'bitvec;
+        let r = Random()#.as(u8)'bitvec;
+        let lp = Random()#.as(u8)'bitvec;
+        let rp = Random()#.as(u8)'bitvec;
+        let k = (Random()# % 4u64).as(usize);
+        Self { left: l, right: r, lhs: lp, rhs: rp, key: k, kind: kind, wrong: Random()# % 5u64 == 0u64 }
+    }
+}
+
+struct Source {
+    code: Array<Expr, 24>,
+    n: usize,
+}
+
+impl Source {
+    fn push(*self, x: Expr) -> usize {
+        let index = self.n.*;
+        self.code[index].* = x;
+        self.n.* += 1usize;
+        index
+    }
+
+    fn row(*self, kind: RowKind, mask: BitVec<8>, payload: BitVec<8>, reverse: bool) -> usize {
+        var tail = self.push(.empty(kind));
+        for j in 0usize..4usize {
+            let i = if reverse { 3usize - j } else { j }
+            let bit = BitVec<8>.from_bit(i);
+            continue while (mask and bit).none();
+            let field = if (payload and bit).any() { 1usize } else { 0usize }
+            tail = self.push(.add_field { kind: kind, label: i.as(u8), payload: field, tail: tail });
+        }
+        tail
+    }
+
+    fn build(step: *Input) -> Self {
+        let s = Self { code: Array<Expr, 24>.from_repeat(Expr.integer), n: 0usize }
+        let _ = s.push(.integer);
+        let _ = s.push(.boolean);
+        let param = s.push(.bound(0usize));
+        let field = s.push(.select { kind: step.kind.*, label: step.key.*.as(u8), base: param });
+        let get = s.push(.abstract_fn(field));
+        let use_get = s.push(.bound(0usize));
+        let left = s.row(step.kind.*, step.left.*, step.lhs.*, false);
+        let other = if step.kind.* == .effects { RowKind.errors } else { RowKind.effects }
+        let kind = if step.wrong.* { other } else { step.kind.* }
+        let right = s.row(kind, step.right.*, step.rhs.*, true);
+        let a = s.push(.apply { callee: use_get, argument: left });
+        let b = s.push(.apply { callee: use_get, argument: right });
+        let both = s.push(.pair { first: a, second: b });
+        let _ = s.push(.let_in { value: get, body: both });
+        s
+    }
+}
+
+fn encode(shape: Shape) -> u64 {
+    shape match {
+        .integer => 1u64,
+        .boolean => 2u64,
+        _ => abort(),
+    }
+}
+
+struct Subject {
+    valid: bool,
+}
+
+impl NaiveOracle<Input, u64> for Subject {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, step: *Input) -> u64 {
+        let source = Source.build(step);
+        let code = source.code.as_slice();
+        let p = Inference.new();
+        var diagnostics = 0usize;
+        let emitted = diagnostics.ref;
+        let result = p.infer<p.ref>(code.slice(0usize, source.n).unwrap())# {
+            spend_fuel() => true,
+            emit_diag(problem) => {
+                emitted.* += 1usize;
+            },
+        }
+        self.valid.* = p.verify_invariants();
+        result match {
+            error InferErr.Missing => {
+                self.valid.* = self.valid.* and diagnostics == 1usize and p.slots() == 0usize;
+                3u64
+            },
+            error InferErr.Mismatch => {
+                self.valid.* = self.valid.* and diagnostics == 1usize and p.slots() == 0usize;
+                4u64
+            },
+            error _ => 0u64,
+            t! => {
+                self.valid.* = self.valid.* and diagnostics == 0usize and p.shape(t) == .pair;
+                let a = encode(p.shape(p.child(t, 0usize).unwrap()));
+                let b = encode(p.shape(p.child(t, 1usize).unwrap()));
+                a * 10u64 + b
+            },
+        }
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct Direct {
+    valid: bool,
+}
+
+impl NaiveOracle<Input, u64> for Direct {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, step: *Input) -> u64 {
+        self.valid.* = step.key.* < 4usize;
+        let bit = BitVec<8>.from_bit(step.key.*);
+        return 3u64 while (step.left.* and bit).none();
+        return 4u64 while step.wrong.*;
+        return 3u64 while (step.right.* and bit).none();
+        let a = if (step.lhs.* and bit).any() { 20u64 } else { 10u64 }
+        let b = if (step.rhs.* and bit).any() { 2u64 } else { 1u64 }
+        a + b
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+pure comptime fn reference() -> u64 {
+    let words: meta.List<u64> = [12, 21, 22, 1, 2];
+    var result = 0u64;
+    for x in words {
+        result = result *% 257u64 +% x;
+    }
+    result
+}
+
+pub const EXPECTED: u64 = reference();
+
+struct Fixture {}
+
+impl Fixture {
+    fn attempt() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+        let p = Inference<.A = A, .allocator = alloc>.new();
+        assert(Type.size_of(TypeRef<Inference<.A = A, .allocator = alloc>, p.ref>) == 4usize);
+        var trace = 0u64;
+        let kinds: Array<RowKind, 3> = [.record, .errors, .effects];
+        for i in 0usize..3usize {
+            let bit = BitVec<8>.from_bit(i);
+            let zero = BitVec<8>.zero();
+            let x = Input {
+                kind: kinds[i].*,
+                left: 15u8'bitvec,
+                right: 15u8'bitvec,
+                key: i,
+                wrong: false,
+                lhs: if i == 0usize { zero } else { bit },
+                rhs: if i == 1usize { zero } else { bit },
+            }
+            let source = Source.build(x.ref);
+            let code = source.code.as_slice();
+            let before = p.slots();
+            let result = p.try_infer<p.ref>(code.slice(0usize, source.n).unwrap())# {
+                spend_fuel() => true,
+                emit_diag(problem) => abort(),
+            }
+            assert(p.verify_invariants());
+            result match {
+                error AllocErr.OutOfMemory => {
+                    assert(p.slots() == before);
+                    return error AllocErr.OutOfMemory;
+                },
+                error _ => abort(),
+                t! => {
+                    let a = p.child<p.ref>(t, 0usize).unwrap();
+                    let b = p.child<p.ref>(t, 1usize).unwrap();
+                    trace = trace *% 257u64 +% (encode(p.shape<p.ref>(a)) * 10u64 + encode(p.shape<p.ref>(b)));
+                },
+            }
+        }
+        Self.candidate<A, alloc>(trace)!
+    }
+
+    fn candidate(prefix: u64) -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+        let p = Inference<.A = A, .allocator = alloc>.new();
+        var trace = prefix;
+        let source: Array<Expr, 11> =
+            [
+                .bound(0usize),
+                .pair { first: 0usize, second: 0usize },
+                .abstract_fn(1usize),
+                .integer,
+                .boolean,
+                .pair { first: 3usize, second: 4usize },
+                .abstract_fn(5usize),
+                .pair { first: 4usize, second: 4usize },
+                .abstract_fn(7usize),
+                .pair { first: 6usize, second: 8usize },
+                .pair { first: 2usize, second: 9usize },
+            ];
+        let result = p.try_infer<p.ref>(source.as_slice())# {
+            spend_fuel() => true,
+            emit_diag(problem) => abort(),
+        }
+        result match {
+            error AllocErr.OutOfMemory => {
+                return error AllocErr.OutOfMemory;
+            },
+            error _ => abort(),
+            bundle! => {
+                let t = p.child<p.ref>(bundle, 0usize).unwrap();
+                let choices = p.child<p.ref>(bundle, 1usize).unwrap();
+                let bad = p.child<p.ref>(choices, 0usize).unwrap();
+                let fine = p.child<p.ref>(choices, 1usize).unwrap();
+                let arg = p.child<p.ref>(t, 0usize).unwrap();
+                var index = 0usize;
+                while index < 2usize {
+                    let candidate = if index == 0usize { bad } else { fine }
+                    let result = p.try_probe<p.ref>(t, candidate)# {
+                        spend_fuel() => true,
+                        emit_diag(problem) => {
+                            assert(problem == .Mismatch);
+                        },
+                    }
+                    let token = result! {
+                        InferErr.Mismatch => {
+                            assert(p.shape<p.ref>(arg) == .free and p.verify_invariants());
+                            index += 1usize;
+                            continue;
+                        },
+                        AllocErr.OutOfMemory => {
+                            assert(p.shape<p.ref>(arg) == .free and p.verify_invariants());
+                            return error AllocErr.OutOfMemory;
+                        },
+                        _ => abort(),
+                    }
+                    p.finish<p.ref>(token, true);
+                    assert(p.verify_invariants());
+                    trace = trace *% 257u64 +% index.as(u64);
+                    return trace *% 257u64 +% encode(p.shape<p.ref>(arg));
+                }
+                abort()
+            },
+        }
+    }
+}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(Fixture.attempt<A, allocator>())
+    }
+}
+
+pub fn run() -> u64 {
+    let storage = scratch_bytes(262144usize);
+    assert(check_allocators(Fixture, storage.as_slice()).unwrap() > 0usize);
+    let failure = check_oracle(Subject, Direct, Input, u64, .label = "ALG-059", .seed = 59u64).unwrap();
+    assert(failure matches null);
+    let trace: u64 = Fixture.run();
+    assert(trace == EXPECTED);
+    trace
+}
+
+test rows {
+    assert(run() == EXPECTED);
+}
+
+fn expect_failure(code: Slice<Expr>, expected: InferErr) {
+    let p = Inference.new();
+    var n = 0usize;
+    let count = n.ref;
+    let result = p.infer<p.ref>(code)# {
+        spend_fuel() => true,
+        emit_diag(problem) => {
+            assert(problem == expected);
+            count.* += 1usize;
+        },
+    }
+    result match {
+        error err => {
+            assert(err == expected and n == 1usize);
+        },
+        _! => abort(),
+    }
+    assert(p.slots() == 0usize and p.verify_invariants());
+}
+
+test lowered_capture {
+    -- fn f => let g = fn x => f x in (g 0, g true)
+    -- Linking the level-zero f to an arrow lowers both younger
+    -- components, so neither argument type can be generalized.
+    let code: Array<Expr, 12> =
+        [
+            .bound(1usize),
+            .bound(0usize),
+            .apply { callee: 0usize, argument: 1usize },
+            .abstract_fn(2usize),
+            .bound(0usize),
+            .integer,
+            .boolean,
+            .apply { callee: 4usize, argument: 5usize },
+            .apply { callee: 4usize, argument: 6usize },
+            .pair { first: 7usize, second: 8usize },
+            .let_in { value: 3usize, body: 9usize },
+            .abstract_fn(10usize),
+        ];
+    expect_failure(code.as_slice(), .Mismatch);
+}
+
+test occurs_and_lacks {
+    let omega: Array<Expr, 3> = [.bound(0usize), .apply { callee: 0usize, argument: 0usize }, .abstract_fn(1usize)];
+    expect_failure(omega.as_slice(), .Occurs);
+    let kinds: Array<RowKind, 3> = [.record, .errors, .effects];
+    for i in 0usize..3usize {
+        let kind = kinds[i].*;
+        let cyclic: Array<Expr, 4> =
+            [.bound(0usize), .select { kind: kind, label: 63u8, base: 0usize }, .apply { callee: 1usize, argument: 0usize }, .abstract_fn(2usize)];
+        expect_failure(cyclic.as_slice(), .Occurs);
+        let repeated: Array<Expr, 8> =
+            [
+                .integer,
+                .bound(0usize),
+                .add_field { kind: kind, label: 63u8, payload: 0usize, tail: 1usize },
+                .abstract_fn(2usize),
+                .empty(kind),
+                .boolean,
+                .add_field { kind: kind, label: 63u8, payload: 5usize, tail: 4usize },
+                .apply { callee: 3usize, argument: 6usize },
+            ];
+        expect_failure(repeated.as_slice(), .Duplicate);
+    }
+    let unbound: Array<Expr, 1> = [.bound(0usize)];
+    expect_failure(unbound.as_slice(), .Unbound);
+    let invalid: Array<Expr, 1> = [.abstract_fn(0usize)];
+    expect_failure(invalid.as_slice(), .InvalidSource);
+}
+
+test open_tail_and_checking {
+    let p = Inference.new();
+    let code: Array<Expr, 5> =
+        [
+            .bound(0usize),
+            .select { kind: .effects, label: 3u8, base: 0usize },
+            .select { kind: .effects, label: 9u8, base: 0usize },
+            .pair { first: 1usize, second: 2usize },
+            .abstract_fn(3usize),
+        ];
+    let t = infer<p.ref>(code.as_slice());
+    let body = p.child(t, 1usize).unwrap();
+    let a = p.child(body, 0usize).unwrap();
+    let b = p.child(body, 1usize).unwrap();
+    assert(p.shape(a) == .free and p.shape(b) == .free and p.verify_invariants());
+    let rhs: Array<Expr, 4> = [.boolean, .integer, .pair { first: 0usize, second: 1usize }, .abstract_fn(2usize)];
+    let result = p.check(rhs.as_slice(), t)# {
+        emit_diag(problem) => abort(),
+        spend_fuel() => true,
+    }
+    result.unwrap();
+    assert(p.shape(a) == .boolean and p.shape(b) == .integer and p.verify_invariants());
+}
+
+test fuel_rollback {
+    let p = Inference.new();
+    let id: Array<Expr, 2> = [.bound(0usize), .abstract_fn(0usize)];
+    let t = infer<p.ref>(id.as_slice());
+    let free = p.child(t, 0usize).unwrap();
+    let code: Array<Expr, 3> = [.integer, .pair { first: 0usize, second: 0usize }, .abstract_fn(1usize)];
+    let mark = p.slots();
+    var finished = false;
+    for budget in 0usize..32usize {
+        var remaining = budget;
+        var n = 0usize;
+        let counter = remaining.ref;
+        let errors = n.ref;
+        let result = p.check(code.as_slice(), t)# {
+            emit_diag(problem) => {
+                assert(problem == .Exhausted);
+                errors.* += 1usize;
+            },
+            spend_fuel() => {
+                if counter.* == 0usize {
+                    false
+                } else {
+                    counter.* -= 1usize;
+                    true
+                }
+            },
+        }
+        result match {
+            error InferErr.Exhausted => {
+                assert(n == 1usize and p.slots() == mark and p.shape(free) == .free);
+            },
+            error _ => abort(),
+            _! => {
+                assert(n == 0usize and p.shape(free) == .pair);
+                finished = true;
+            },
+        }
+        assert(p.verify_invariants());
+        break while finished;
+    }
+    assert(finished);
+}
+
+test rejected_overload_on_exhaustion {
+    let p = Inference.new();
+    let code: Array<Expr, 3> = [.bound(0usize), .pair { first: 0usize, second: 0usize }, .abstract_fn(1usize)];
+    let candidate: Array<Expr, 4> = [.integer, .boolean, .pair { first: 0usize, second: 1usize }, .abstract_fn(2usize)];
+    let t = infer<p.ref>(code.as_slice());
+    let f = infer<p.ref>(candidate.as_slice());
+    let x = p.child(t, 0usize).unwrap();
+    let mark = p.slots();
+    let choices = Array<TypeRef<Inference, p.ref>, 1>.from_repeat(f);
+    var done = false;
+    for limit in 0usize..32usize {
+        var fuel = limit;
+        let available = fuel.ref;
+        var rejected = 0usize;
+        let count = rejected.ref;
+        let result = p.choose(t, choices.as_slice())# {
+            spend_fuel() => {
+                if available.* == 0usize {
+                    false
+                } else {
+                    available.* -= 1usize;
+                    true
+                }
+            },
+            emit_diag(problem) => {
+                count.* += 1usize;
+            },
+        }
+        result match {
+            error InferErr.Exhausted => {
+                assert(rejected == 1usize);
+            },
+            error InferErr.NoCandidate => {
+                assert(rejected == 2usize);
+                done = true;
+            },
+            _ => abort(),
+        }
+        assert(p.shape(x) == .free and p.slots() == mark and p.verify_invariants());
+        break while done;
+    }
+    assert(done);
+}
+
+test higher_order_argument {
+    -- (fn g => g (g 1)) (fn x => x)
+    let code: Array<Expr, 7> =
+        [
+            .bound(0usize),
+            .integer,
+            .apply { callee: 0usize, argument: 1usize },
+            .apply { callee: 0usize, argument: 2usize },
+            .abstract_fn(3usize),
+            .abstract_fn(0usize),
+            .apply { callee: 4usize, argument: 5usize },
+        ];
+    let p = Inference.new();
+    let result = infer<p.ref>(code.as_slice());
+    assert(p.shape(result) == .integer and p.verify_invariants());
+}

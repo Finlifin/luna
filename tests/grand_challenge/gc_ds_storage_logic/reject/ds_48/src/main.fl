@@ -1,0 +1,10 @@
+use gc_ds_storage_logic.Diagram;
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let first = Diagram.robdd(2usize).unwrap();
+    let second = Diagram.robdd(2usize).unwrap();
+    let foreign = first.atom<first.ref>(0usize).unwrap();
+    let _ = second.contains(foreign, 1u64);
+    0i32
+}

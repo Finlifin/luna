@@ -1,0 +1,13 @@
+use std.prelude.*;
+
+fn compare(source: Slice<u8>) -> bool {
+    let out = Vec<u8>.new();
+    out.push(7u8);
+    source.len() == out.len() and source[0usize].* == out[0usize].*
+}
+
+pub fn main() -> i32 {
+    let data: Array<u8, 1> = [7u8];
+    assert(compare(data.as_slice()));
+    0i32
+}

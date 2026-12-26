@@ -1,0 +1,10 @@
+use gc_alg_reasoning.{Equality, Ground, Theory}
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let terms: Array<Ground, 1> = [Ground.constant(0u32)];
+    let pairs: Array<Equality, 1> = [Equality { lhs: 0usize, rhs: 0usize }];
+    let theory = Theory.new(terms.as_slice(), pairs.as_slice()).unwrap();
+    let outstanding = theory.begin<theory.ref>();
+    0i32
+}

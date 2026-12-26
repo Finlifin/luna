@@ -1,0 +1,11 @@
+use gc_alg_graph_flow.{CfgArc, LtTree}
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let edges: Array<CfgArc, 1> = [CfgArc { tail: 0usize, head: 1usize }];
+    let first = LtTree.build(2usize, 0usize, edges.as_slice()).unwrap();
+    let second = LtTree.build(2usize, 0usize, edges.as_slice()).unwrap();
+    let foreign = first.vertex<first.ref>(1usize).unwrap();
+    let _ = second.idom(foreign);
+    0i32
+}

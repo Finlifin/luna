@@ -1,0 +1,45 @@
+use std.mem.Id;
+use std.prelude.*;
+
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+enum Index {
+    at: 0..0xFFFF_FFFF,
+}
+
+struct Map
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    size: u32,
+}
+
+struct Handle where T, quote owner: *T {
+    id: Index,
+    width: u32,
+}
+
+impl Map<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn lookup(*self, i: u32) -> ?Handle<Self, owner>
+    where
+        quote owner: *Map<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        return null while i >= self.size.*;
+        Handle<Self, owner> { id: Index.at(i), width: 5u32 }
+    }
+
+    fn width(*self, i: u32) -> u32 {
+        let found? = self.lookup<self>(i) else { return 0u32; }
+        found.width
+    }
+}
+
+test field {
+    let map = Map { size: 10u32 }
+    assert(map.width(0u32) == 5u32);
+    assert(map.width(12u32) == 0u32);
+}

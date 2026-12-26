@@ -1,0 +1,213 @@
+use alg_001.Arc;
+use alg_008.{CutErr, GlobalCut, on_cut_vertex}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use meta;
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+fn edge(u: usize, v: usize, c: u64) -> Arc = Arc { tail: u, head: v, capacity: c }
+
+const FROM: meta.List<usize> = [0, 1, 2, 3, 0, 2, 1, 3, 1];
+const TO: meta.List<usize> = [1, 2, 3, 0, 2, 0, 3, 1, 0];
+const WEIGHT: meta.List<u64> = [7, 8, 9, 4, 6, 3, 5, 7, 8];
+
+pure comptime fn reference(undirected: bool) -> u64 {
+    var best: ?u64 = null;
+    for mask in 1u8..15u8 {
+        var total = 0u64;
+        for i in 0..9 {
+            let a = mask'bitvec[FROM[i]] == 1;
+            let b = mask'bitvec[TO[i]] == 1;
+            if a != b and (a or undirected) {
+                total += WEIGHT[i];
+            }
+        }
+        if best == null or total < best.unwrap() {
+            best = total;
+        }
+    }
+    best.unwrap()
+}
+
+pub const EXPECTED: u64 = reference(false) * 100u64 + reference(true);
+
+struct Fixture {}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(Fixture.attempt<A, allocator>())
+    }
+}
+
+impl Fixture {
+    fn attempt() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+        let u = Array<usize, 9>.from_comptime_list(FROM);
+        let v = Array<usize, 9>.from_comptime_list(TO);
+        let w = Array<u64, 9>.from_comptime_list(WEIGHT);
+        let edges = Array<Arc, 9>.from_fn(|i| edge(u[i].*, v[i].*, w[i].*));
+        let graph =
+            GlobalCut<.A = A, .allocator = alloc>.try_directed(4usize, edges.as_slice())! {
+                CutErr.Small => abort(),
+                CutErr.Endpoint => abort(),
+                CutErr.TooLarge => abort(),
+            }!;
+        assert(graph.verify_invariants(edges.as_slice()));
+        let undirected =
+            GlobalCut<.A = A, .allocator = alloc>.try_undirected(4usize, edges.as_slice())! {
+                CutErr.Small => abort(),
+                CutErr.Endpoint => abort(),
+                CutErr.TooLarge => abort(),
+            }!;
+        assert(undirected.verify_invariants(edges.as_slice()));
+        var bits = BitVec<8>.zero();
+        let side = graph.source_side();
+        side.visit()# {
+            on_cut_vertex(i) => {
+                bits[i] = 1;
+            },
+        }
+        for i in 0usize..4usize {
+            let handle = graph.vertex<graph.ref>(i).unwrap();
+            assert(graph.contains<graph.ref>(handle) == (bits[i] == 1));
+        }
+        graph.capacity().as(u64) * 100u64 + undirected.capacity().as(u64)
+    }
+}
+
+struct Graph {
+    n: usize,
+    m: usize,
+    edges: Array<Arc, 32>,
+}
+
+impl Draw for Graph {
+    fn draw() -> #Random !TestErr Self {
+        let n = (Random()# % 7u64).as(usize) + 2usize;
+        let m = (Random()# % 33u64).as(usize);
+        let edges = Array<Arc, 32>.from_repeat(edge(0usize, 0usize, 0u64));
+        for i in 0usize..m {
+            let u = Random()#.as(usize) % n;
+            let v = Random()#.as(usize) % n;
+            edges[i].* = edge(u, v, Random()# % 17u64);
+        }
+        Self { n: n, m: m, edges: edges }
+    }
+}
+
+struct Solver {
+    valid: bool,
+}
+
+impl NaiveOracle<Graph, u128> for Solver {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, c: *Graph) -> u128 {
+        let all = c.edges.as_slice();
+        let edges = all.slice(0usize, c.m.*).unwrap();
+        let g = GlobalCut.directed(c.n.*, edges).unwrap();
+        let h = GlobalCut.undirected(c.n.*, edges).unwrap();
+        self.valid.* = g.verify_invariants(edges) and h.verify_invariants(edges);
+        g.capacity() * 65536u128 + h.capacity()
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct Exhaustive {
+    best: ?u128,
+}
+
+impl NaiveOracle<Graph, u128> for Exhaustive {
+    fn initial() -> Self = Self { best: 0u128 }
+
+    fn apply(*self, c: *Graph) -> u128 {
+        let end = BitVec<8>.low_mask(c.n.*).as(u8);
+        self.best.* = null;
+        var other: ?u128 = null;
+        for mask in 1u8..end {
+            var sum = 0u128;
+            var both = 0u128;
+            for i in 0usize..c.m.* {
+                let e = c.edges[i].*;
+                let x = mask'bitvec[e.tail];
+                let y = mask'bitvec[e.head];
+                if x != y {
+                    both += e.capacity.as(u128);
+                }
+                if x == 1 and y == 0 {
+                    sum += e.capacity.as(u128);
+                }
+            }
+            if self.best.* == null or sum < self.best.*.unwrap() {
+                self.best.* = sum;
+            }
+            if other == null or both < other.unwrap() {
+                other = both;
+            }
+        }
+        self.best.*.unwrap() * 65536u128 + other.unwrap()
+    }
+
+    fn verify_invariants(*self) -> bool = self.best.* != null;
+}
+
+pub fn run() -> u64 {
+    let bytes = scratch_bytes(65536usize);
+    assert(check_allocators(Fixture, bytes.as_slice()).unwrap() > 0usize);
+    let value: u64 = Fixture.run();
+    assert(value == EXPECTED);
+    assert(check_oracle(Solver, Exhaustive, Graph, u128, .seed = 8u64, .label = "ALG-008").unwrap() matches null);
+    value
+}
+
+test cuts {
+    assert(run() == EXPECTED);
+}
+
+test dormant {
+    let e: Array<Arc, 4> = [edge(0usize, 2usize, 1u64), edge(0usize, 3usize, 3u64), edge(2usize, 3usize, 2u64), edge(1usize, 0usize, 2u64)];
+    let g = GlobalCut.directed(4usize, e.as_slice()).unwrap();
+    assert(g.capacity() == 0u128 and g.sleeps() > 0usize and g.verify_invariants(e.as_slice()));
+}
+
+test parallel_and_reverse {
+    let e: Array<Arc, 4> = [edge(0usize, 1usize, u64.MAX), edge(0usize, 1usize, u64.MAX), edge(1usize, 0usize, 7u64), edge(1usize, 1usize, u64.MAX)];
+    let g = GlobalCut.directed(2usize, e.as_slice()).unwrap();
+    assert(g.capacity() == 7u128 and g.verify_invariants(e.as_slice()));
+    let h = GlobalCut.undirected(2usize, e.as_slice()).unwrap();
+    assert(h.capacity() == 2u128 * u64.MAX.as(u128) + 7u128 and h.verify_invariants(e.as_slice()));
+    assert(GlobalCut.undirected(1usize, e.as_slice()) matches error CutErr.Small);
+}
+
+test dense_contractions {
+    -- Every ordered pair including self-loops. Every nontrivial
+    -- shore of size k costs k*(n-k), twice that when symmetrized.
+    let n = 48usize;
+    let all = Vec<Arc>.with_capacity(n * n);
+    for i in 0usize..n {
+        for j in 0usize..n {
+            all.push(edge(i, j, 1u64));
+        }
+    }
+    let g = GlobalCut.directed(n, all.as_slice()).unwrap();
+    let h = GlobalCut.undirected(n, all.as_slice()).unwrap();
+    assert(g.capacity() == 47u128 and h.capacity() == 94u128);
+    assert(g.verify_invariants(all.as_slice()) and h.verify_invariants(all.as_slice()));
+    assert(GlobalCut.undirected(0x40000000usize, all.as_slice()) matches error CutErr.TooLarge);
+    all[0usize].tail.* = n;
+    assert(GlobalCut.directed(n, all.as_slice()) matches error CutErr.Endpoint);
+}
+
+test isolated {
+    let empty = Slice<Arc>.empty();
+    let directed = GlobalCut.directed(3usize, empty).unwrap();
+    let undirected = GlobalCut.undirected(3usize, empty).unwrap();
+    assert(directed.capacity() == 0u128 and directed.verify_invariants(empty));
+    assert(undirected.capacity() == 0u128 and undirected.verify_invariants(empty));
+}

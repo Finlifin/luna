@@ -1,0 +1,258 @@
+use alg_075.suite.{multiply, scalar}
+use alg_078.{ByzantineCorruptionExceededErr, Share, Threshold, ThresholdInsufficientErr}
+use builtin.math.bit_xor;
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use meta;
+use prng.{Random, Xoshiro256PlusPlus}
+use property_test.TestErr;
+use std.prelude.*;
+
+pure comptime fn reference() -> u64 {
+    var result = 83u64;
+    for x in 1u64..8u64 {
+        let linear = multiply(x, 29u64);
+        let quadratic = multiply(multiply(x, x), 91u64);
+        let value = meta.math.bit_xor<u64>(meta.math.bit_xor<u64>(83u64, linear), quadratic);
+        result = result * 256u64 + value;
+    }
+    result
+}
+
+pub const EXPECTED: u64 = reference();
+
+struct Fixture {}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        let scheme =
+            Threshold<.A = A, .allocator = allocator>.new(3usize, 7usize)! {
+                ThresholdInsufficientErr.InvalidParameters
+                or ThresholdInsufficientErr.WrongScheme
+                or ThresholdInsufficientErr.Participant
+                or ThresholdInsufficientErr.Duplicate
+                or ThresholdInsufficientErr.TooFew => abort(),
+            }!;
+        let cards = Array<Share, 7>.from_repeat(Share.blank());
+        var next = 0usize;
+        let ptr = next.ref;
+        let dealer = scheme.begin(83u8)# {
+            Random() => {
+                ptr.* += 1usize;
+                if ptr.* == 1usize { 29u64 } else { 91u64 }
+            },
+        }
+        dealer.publish(cards.as_slice()).unwrap();
+        assert(next == 2usize);
+        let sample: Array<Share, 3> = [cards[4usize].*, cards[1usize].*, cards[6usize].*];
+        let plain = scheme.reconstruct(sample.as_slice(), 0usize)! {
+            _ => abort(),
+        }
+        assert(plain.symbol == 83u8 and plain.rejected(1u8) == null);
+        var word = plain.symbol.as(u64);
+        for i in 0usize..7usize {
+            word = word * 256u64 + cards[i].y.*.as(u64);
+        }
+        for i in 0usize..7usize {
+            for j in i..7usize {
+                let damaged = cards;
+                damaged[i].y.* = bit_xor(cards[i].y.*, 19u8);
+                damaged[j].y.* = bit_xor(cards[j].y.*, 207u8);
+                let restored = scheme.reconstruct(damaged.as_slice(), 2usize)! {
+                    _ => abort(),
+                }
+                assert(restored.symbol == plain.symbol);
+                for k in 0usize..7usize {
+                    assert(restored.rejected(cards[k].x.*) == (k == i or k == j));
+                }
+                assert(scheme.verify_invariants());
+            }
+        }
+        word
+    }
+}
+
+struct Trial {
+    t: usize,
+    e: usize,
+    damaged: usize,
+    m: usize,
+    seed: u64,
+    symbol: u8,
+    start: usize,
+}
+
+impl Draw for Trial {
+    fn draw() -> #Random !TestErr Self {
+        let t = (Random()# % 7u64).as(usize) + 2usize;
+        let e = (Random()# % 4u64).as(usize);
+        let m = t + 2usize * e + (Random()# % 3u64).as(usize);
+        Self {
+            t: t,
+            e: e,
+            damaged: Random()#.as(usize) % (e + 1usize),
+            m: m,
+            seed: Random()#,
+            symbol: Random()#.as(u8),
+            start: Random()#.as(usize) % 16usize,
+        }
+    }
+}
+
+struct Recover {
+    valid: bool,
+}
+
+impl NaiveOracle<Trial, u64> for Recover {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, c: *Trial) -> u64 {
+        let scheme = Threshold.new(c.t.*, 16usize).unwrap();
+        let generator = Xoshiro256PlusPlus.from_seed(c.seed.*);
+        let ptr = generator.ref;
+        let dealer = scheme.begin(c.symbol.*)# {
+            Random() => ptr.next_u64(),
+        }
+        let cards = Array<Share, 16>.from_repeat(Share.blank());
+        dealer.publish(cards.as_slice()).unwrap();
+        let chosen = Array<Share, 16>.from_repeat(Share.blank());
+        for i in 0usize..c.m.* {
+            chosen[i].* = cards[(c.start.* + i) % 16usize].*;
+            if i < c.damaged.* {
+                chosen[i].y.* = bit_xor(chosen[i].y.*, (127usize + i).as(u8));
+            }
+        }
+        let all = chosen.as_slice();
+        let r = scheme.reconstruct(all.slice(0usize, c.m.*).unwrap(), c.e.*)! {
+            _ => abort(),
+        }
+        self.valid.* = scheme.verify_invariants();
+        var word = r.symbol.as(u64) * 256u64 + cards[c.start.*].y.*.as(u64);
+        for i in 0usize..16usize {
+            let status = r.rejected((i + 1usize).as(u8));
+            word =
+                word * 3u64
+                    + (if status == null {
+                        0u64
+                    } else if status {
+                        2u64
+                    } else {
+                        1u64
+                    });
+        }
+        word
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct Source {
+    valid: bool,
+}
+
+impl NaiveOracle<Trial, u64> for Source {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, c: *Trial) -> u64 {
+        -- Known synthetic message and fault locations. Evaluate the
+        -- first share independently by successive powers, using GF(2)
+        -- polynomial long division from the erasure-code tests.
+        let generator = Xoshiro256PlusPlus.from_seed(c.seed.*);
+        var y = c.symbol.*;
+        var power = 1u8;
+        for i in 1usize..c.t.* {
+            power = scalar(power, (c.start.* + 1usize).as(u8));
+            y = bit_xor(y, scalar(power, generator.next_u64().as(u8)));
+        }
+        self.valid.* = c.m.* <= 16usize and c.m.* >= c.t.* + 2usize * c.e.* and c.damaged.* <= c.e.*;
+        var word = c.symbol.*.as(u64) * 256u64 + y.as(u64);
+        for i in 0usize..16usize {
+            let distance = (i + 16usize - c.start.*) % 16usize;
+            word =
+                word * 3u64
+                    + (if distance < c.damaged.* {
+                        2u64
+                    } else if distance < c.m.* {
+                        1u64
+                    } else {
+                        0u64
+                    });
+        }
+        word
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+pub fn run() -> u64 {
+    let scratch = scratch_bytes(4096usize);
+    assert(check_allocators(Fixture, scratch.as_slice()).unwrap() > 0usize);
+    assert(check_oracle(Recover, Source, Trial, u64, .seed = 78u64, .label = "ALG-078").unwrap() matches null);
+    let value = Fixture.run();
+    assert(value == EXPECTED);
+    value
+}
+
+test synthetic {
+    assert(run() == 5986718075938452979u64);
+}
+
+test shape_and_radius {
+    assert(Threshold.new(0usize, 7usize) matches error ThresholdInsufficientErr.InvalidParameters);
+    assert(Threshold.new(8usize, 7usize) matches error ThresholdInsufficientErr.InvalidParameters);
+    assert(Threshold.new(3usize, 256usize) matches error ThresholdInsufficientErr.InvalidParameters);
+    let scheme = Threshold.new(3usize, 7usize).unwrap();
+    let cards = Array<Share, 7>.from_repeat(Share.blank());
+    let dealer = scheme.begin(22u8)# {
+        Random() => 7u64,
+    }
+    dealer.publish(cards.as_slice()).unwrap();
+    let all = cards.as_slice();
+    assert(scheme.reconstruct(all.slice(0usize, 2usize).unwrap(), 0usize) matches error ThresholdInsufficientErr.TooFew);
+    assert(scheme.reconstruct(all.slice(0usize, 6usize).unwrap(), 2usize) matches error ThresholdInsufficientErr.TooFew);
+    assert(scheme.reconstruct(all, usize.MAX) matches error ThresholdInsufficientErr.TooFew);
+    let other = Threshold.new(4usize, 7usize).unwrap();
+    assert(other.reconstruct(all, 1usize) matches error ThresholdInsufficientErr.WrongScheme);
+    let extra = scheme.begin(77u8)# {
+        Random() => 11u64,
+    }
+    assert(extra.publish(all.slice(0usize, 5usize).unwrap()) matches error ThresholdInsufficientErr.InvalidParameters);
+    let id = cards[1usize].x.*;
+    cards[1usize].x.* = 0u8;
+    assert(scheme.reconstruct(all, 0usize) matches error ThresholdInsufficientErr.Participant);
+    cards[1usize].x.* = 1u8;
+    assert(scheme.reconstruct(all, 0usize) matches error ThresholdInsufficientErr.Duplicate);
+    cards[1usize].x.* = id;
+    cards[0usize].y.* = bit_xor(cards[0usize].y.*, 1u8);
+    cards[6usize].y.* = bit_xor(cards[6usize].y.*, 2u8);
+    assert(scheme.reconstruct(all, 0usize) matches error ByzantineCorruptionExceededErr.Inconsistent);
+    assert(scheme.reconstruct(all, 1usize) matches error ByzantineCorruptionExceededErr.Inconsistent);
+    assert(scheme.verify_invariants());
+    let good = scheme.reconstruct(all, 2usize)! {
+        _ => abort(),
+    }
+    assert(good.symbol == 22u8 and scheme.verify_invariants());
+}
+
+test participants_at_word_boundaries {
+    let scheme = Threshold.new(5usize, 255usize).unwrap();
+    let cards = Array<Share, 255>.from_repeat(Share.blank());
+    let dealer = scheme.begin(255u8)# {
+        Random() => 0u64,
+    }
+    dealer.publish(cards.as_slice()).unwrap();
+    for i in 0usize..4usize {
+        cards[63usize + i * 63usize].y.* = 0u8;
+    }
+    cards[254usize].y.* = 111u8;
+    let r = scheme.reconstruct(cards.as_slice(), 5usize)! {
+        _ => abort(),
+    }
+    assert(r.symbol == 255u8 and r.rejected(0u8) == null);
+    assert(r.rejected(64u8) == true and r.rejected(255u8) == true and r.rejected(254u8) == false);
+    assert(scheme.verify_invariants());
+}

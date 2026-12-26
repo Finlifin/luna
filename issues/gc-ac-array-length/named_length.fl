@@ -1,0 +1,11 @@
+use meta;
+use std.prelude.*;
+
+const CELLS: meta.List<usize> = [1usize, 2usize];
+const SIZE: usize = CELLS.len().as(usize);
+const TABLE = Array<usize, SIZE>.from_comptime_list(CELLS);
+
+test constant_length {
+    let table = TABLE;
+    assert(table[1usize].* == 2usize);
+}

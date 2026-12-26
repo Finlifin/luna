@@ -1,0 +1,35 @@
+pub use alg_021.{CellEdge, CircleId, Fortune, MissingEventErr, Voronoi, VoronoiErr}
+pub use alg_022.{Delaunay, PredicateStats, TriangulationErr}
+pub use alg_023.{Intersection, RationalPoint, Segment, SegmentHandle, Sweep, SweepErr, on_intersection}
+pub use alg_024.{FacetId, Hull3, HullErr, Point3, Triangle}
+pub use alg_025.{PolygonMesh, SelfIntersectingPolygonErr, Trapezoid}
+pub use alg_026.{BooleanOp, ClipErr, Clipped, Fill, Outline}
+pub use alg_027.{CollisionErr, Contact, ConvexSupport, Direction}
+pub use alg_028.{Ball, Calipers, GeometryErr, PlanePoint, Rectangle}
+pub use alg_029.{Constraint, HalfPlanes, Kernel, Point}
+pub use alg_030.{MeshErr, Position, Reduction, Simplifier, VertexId}
+use gc_harness.{Digest256, expected_digest, report_word}
+
+pub fn main() -> i32 {
+    const CELLS: Digest256 = expected_digest([alg_021.EXPECTED]);
+    report_word("ALG-021", CELLS, alg_021.run());
+    const TRIANGULATION: Digest256 = expected_digest([alg_022.EXPECTED]);
+    report_word("ALG-022", TRIANGULATION, alg_022.run());
+    const SWEEP: Digest256 = expected_digest([alg_023.EXPECTED]);
+    report_word("ALG-023", SWEEP, alg_023.run());
+    const HULL: Digest256 = expected_digest([alg_024.EXPECTED]);
+    report_word("ALG-024", HULL, alg_024.run());
+    const POLYGON: Digest256 = expected_digest([alg_025.EXPECTED]);
+    report_word("ALG-025", POLYGON, alg_025.run());
+    const CLIP: Digest256 = expected_digest([alg_026.EXPECTED]);
+    report_word("ALG-026", CLIP, alg_026.run());
+    const COLLISION: Digest256 = expected_digest([alg_027.EXPECTED]);
+    report_word("ALG-027", COLLISION, alg_027.run());
+    const BALL: Digest256 = expected_digest([alg_028.EXPECTED]);
+    report_word("ALG-028", BALL, alg_028.run());
+    const KERNEL: Digest256 = expected_digest([alg_029.EXPECTED]);
+    report_word("ALG-029", KERNEL, alg_029.run());
+    const SIMPLIFY: Digest256 = expected_digest([alg_030.EXPECTED]);
+    report_word("ALG-030", SIMPLIFY, alg_030.run());
+    0i32
+}

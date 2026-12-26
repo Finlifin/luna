@@ -1,0 +1,35 @@
+pub use alg_051.{AtomId, Cdcl, CnfErr, Lit, Truth}
+pub use alg_052.{Equality, Ground, Scope, Theory, TheoryErr, on_atom}
+pub use alg_053.{Delta, Lra, Tightening}
+pub use alg_054.{BitSolver, BvErr, Compare, Op, Word}
+pub use alg_055.{Cube, Pdr, PdrErr}
+pub use alg_056.{Buchi, Formula, LtlErr, Operands, Run, State, Transition as LtlTransition}
+pub use alg_057.{LexDfa, RefineErr, Refinement, StateClass, Transition, lexical_size}
+pub use alg_058.{KnuthBendix, Term, Trail, UnificationErr, UnorientableEquationErr}
+pub use alg_059.{Expr, InferErr, Inference, RowKind, Shape, Trial, TypeRef, emit_diag, spend_fuel}
+pub use alg_060.{Column, Cover, CoverErr, CoverRow, Csp, Relation, Step, on_cover, resume_search, suspend_hit}
+use gc_harness.{Digest256, expected_digest, report_word}
+
+pub fn main() -> i32 {
+    const SAT: Digest256 = expected_digest([alg_051.EXPECTED]);
+    report_word("ALG-051", SAT, alg_051.run());
+    const EUF: Digest256 = expected_digest([alg_052.EXPECTED]);
+    report_word("ALG-052", EUF, alg_052.run());
+    const SIMPLEX: Digest256 = expected_digest([alg_053.EXPECTED]);
+    report_word("ALG-053", SIMPLEX, alg_053.run());
+    const BIT_MODEL: Digest256 = expected_digest([alg_054.EXPECTED]);
+    report_word("ALG-054", BIT_MODEL, alg_054.run());
+    const PDR: Digest256 = expected_digest([alg_055.EXPECTED]);
+    report_word("ALG-055", PDR, alg_055.run());
+    const FAIRNESS: Digest256 = expected_digest([alg_056.EXPECTED]);
+    report_word("ALG-056", FAIRNESS, alg_056.run());
+    const PARTITIONS: Digest256 = expected_digest([alg_057.EXPECTED]);
+    report_word("ALG-057", PARTITIONS, alg_057.run());
+    const KB: Digest256 = expected_digest([alg_058.EXPECTED]);
+    report_word("ALG-058", KB, alg_058.run());
+    const REMY: Digest256 = expected_digest([alg_059.EXPECTED]);
+    report_word("ALG-059", REMY, alg_059.run());
+    const XCC: Digest256 = expected_digest([alg_060.EXPECTED]);
+    report_word("ALG-060", XCC, alg_060.run());
+    0i32
+}

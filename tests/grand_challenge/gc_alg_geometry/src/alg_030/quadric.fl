@@ -1,0 +1,91 @@
+use std.prelude.*;
+use std.simd.Simd;
+
+pub struct Position {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+}
+
+derive Clone, Copy for Position;
+
+impl Position {
+    pub fn new(x: f64, y: f64, z: f64) -> Self = Self { x: x, y: y, z: z }
+    fn plus(self, v: Self) -> Self = Self.new(self.x + v.x, self.y + v.y, self.z + v.z);
+    fn minus(self, v: Self) -> Self = Self.new(self.x - v.x, self.y - v.y, self.z - v.z);
+    fn scale(self, k: f64) -> Self = Self.new(self.x * k, self.y * k, self.z * k);
+    fn dot(self, v: Self) -> f64 = self.x * v.x + self.y * v.y + self.z * v.z;
+    fn cross(self, v: Self) -> Self = Self.new(self.y * v.z - self.z * v.y, self.z * v.x - self.x * v.z, self.x * v.y - self.y * v.x);
+    fn homogeneous(self) -> Simd<f64, 4> = Simd<f64, 4>.from_array([self.x, self.y, self.z, 1.0f64]);
+}
+
+-- Store the four rows explicitly so the cost contraction uses lane-wise
+-- products throughout. A plane contributes the outer product p * p^T.
+struct Matrix {
+    rows: Array<f64, 16>,
+}
+
+derive Clone, Copy for Matrix;
+
+impl Matrix {
+    fn zero() -> Self = Self { rows: Array<f64, 16>.from_repeat(0.0f64) }
+
+    fn add_plane(*self, n: Position, d: f64) {
+        let p: Array<f64, 4> = [n.x, n.y, n.z, d];
+        for i in 0usize..4usize {
+            for j in 0usize..4usize {
+                self.rows[i * 4usize + j].* += p[i].* * p[j].*;
+            }
+        }
+    }
+
+    fn plus(self, b: Self) -> Self {
+        let sum = self;
+        for i in 0usize..16usize {
+            sum.rows[i].* += b.rows[i].*;
+        }
+        sum
+    }
+
+    fn row(*self, i: usize) -> Position {
+        let k = 4usize * i;
+        Position.new(self.rows[k].*, self.rows[k + 1usize].*, self.rows[k + 2usize].*)
+    }
+
+    fn cost(*self, x: Position) -> f64 {
+        let v = x.homogeneous();
+        let all = self.rows.as_slice();
+        let result = Array<f64, 4>.from_repeat(0.0f64);
+        for i in 0usize..4usize {
+            let segment = all.slice(i * 4usize, i * 4usize + 4usize).unwrap();
+            result[i].* = Simd<f64, 4>.from_slice(segment).unwrap().dot(v);
+        }
+        Simd<f64, 4>.from_array(result).dot(v).max(0.0f64)
+    }
+
+    fn optimum(*self) -> ?Position {
+        let a = self.row(0usize);
+        let b = self.row(1usize);
+        let c = self.row(2usize);
+        let rhs = self.row(3usize);
+        let det = a.dot(b.cross(c));
+        return null while det.abs() <= 0.000000000001f64 * (a.dot(a) * b.dot(b) * c.dot(c)).sqrt();
+        let v = b.cross(c).scale(rhs.x).plus(c.cross(a).scale(rhs.y)).plus(a.cross(b).scale(rhs.z));
+        v.scale(-1.0f64 / det)
+    }
+}
+
+struct Choice {
+    a: usize,
+    b: usize,
+    point: Position,
+    cost: f64,
+}
+
+derive Clone, Copy for Choice;
+
+impl Choice {
+    fn before(self, b: Self) -> bool {
+        self.cost < b.cost or (self.cost == b.cost and (self.a < b.a or (self.a == b.a and self.b < b.b)))
+    }
+}

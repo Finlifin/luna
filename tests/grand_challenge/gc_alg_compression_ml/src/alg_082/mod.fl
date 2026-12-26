@@ -1,0 +1,335 @@
+use alg_081.{Ans, AnsErr}
+use std.mem.deliver_domain_alloc;
+use std.prelude.*;
+pub use suite.{EXPECTED, run}
+
+struct Route {
+    parent: usize,
+    distance: usize,
+    cost: usize,
+    previous: ?usize,
+    left: ?usize,
+    right: ?usize,
+}
+
+derive Clone, Copy for Route;
+
+struct Longest {
+    length: usize,
+    distance: usize,
+}
+
+derive Clone, Copy for Longest;
+
+impl Longest {
+    fn consider(*self, n: usize, d: usize) {
+        if n > self.length.* {
+            self.length.* = n;
+            self.distance.* = d;
+        }
+    }
+}
+
+fn prefix(source: Slice<u8>, i: usize, j: usize) -> usize {
+    let limit = (source.len() - i).min(255usize);
+    var n = 0usize;
+    while n < limit and source[i + n].* == source[j + n].* {
+        n += 1usize;
+    }
+    n
+}
+
+pub struct LzBlock
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private model: Ans<.A = A, .allocator = allocator>,
+    private route: Vec<Route, .A = A, .allocator = allocator>,
+    private heads: Vec<?usize, .A = A, .allocator = allocator>,
+    private literal: Vec<u8, .A = A, .allocator = allocator>,
+    private lengths: Vec<u8, .A = A, .allocator = allocator>,
+    private offsets: Vec<u8, .A = A, .allocator = allocator>,
+    private root: ?usize,
+}
+
+impl LzBlock<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn parse(source: Slice<u8>) -> !DecideAllocErr(alloc) !AnsErr Self {
+        deliver_domain_alloc<alloc>(AnsErr, Self.try_parse(source))
+    }
+
+    pub fn try_parse(source: Slice<u8>) -> ![AllocErr, AnsErr] Self {
+        let n = source.len();
+        return error AnsErr.TooLong while n > 32768usize;
+        let block = Self {
+            model: Ans<.A = A, .allocator = alloc>.try_new()!,
+            route: Vec<Route, .A = A, .allocator = alloc>.try_with_capacity(n + 1usize)!,
+            heads: Vec<?usize, .A = A, .allocator = alloc>.try_with_capacity(1024usize)!,
+            literal: Vec<u8, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+            lengths: Vec<u8, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+            offsets: Vec<u8, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+            root: null,
+        }
+        for i in 0usize..1024usize {
+            block.heads.try_push(null)!;
+        }
+        for i in 0usize..(n + 1usize) {
+            block
+                .route
+                .try_push(
+                    Route {
+                        parent: 0usize,
+                        distance: 0usize,
+                        cost: if i == 0usize { 0usize } else { usize.MAX },
+                        previous: null,
+                        left: null,
+                        right: null,
+                    },
+                )!;
+        }
+        for i in 0usize..n {
+            block.relax(i, i + 1usize, 0usize);
+            continue while n - i < 3usize;
+            let short = block.recent(source, i);
+            let far = block.tree(source, i);
+            for size in 3usize..(short.length + 1usize) {
+                block.relax(i, i + size, short.distance);
+            }
+            for size in 3usize.max(short.length + 1usize)..(far.length + 1usize) {
+                block.relax(i, i + size, far.distance);
+            }
+        }
+
+        -- Store commands in reverse order. Replay pops from each stream.
+        var end = n;
+        while end > 0usize {
+            let r = block.route[end].*;
+            if r.distance == 0usize {
+                block.literal.try_push(source[r.parent].*)!;
+                block.lengths.try_push(0u8)!;
+            } else {
+                block.lengths.try_push((end - r.parent).as(u8))!;
+                if r.distance > 127usize {
+                    block.offsets.try_push((r.distance / 128usize).as(u8))!;
+                }
+                let marker = if r.distance > 127usize { 128usize } else { 0usize }
+                block.offsets.try_push((r.distance % 128usize + marker).as(u8))!;
+            }
+            end = r.parent;
+        }
+        block
+    }
+
+    fn relax(*self, i: usize, j: usize, d: usize) {
+        let cost = self.route[i].cost.* + if d < 128usize { 2usize } else { 3usize }
+        if cost < self.route[j].cost.* {
+            self.route[j].parent.* = i;
+            self.route[j].distance.* = d;
+            self.route[j].cost.* = cost;
+        }
+    }
+
+    fn recent(*self, x: Slice<u8>, i: usize) -> Longest {
+        let key = (x[i].*.as(usize) * 257usize + x[i + 1usize].*.as(usize) * 31usize + x[i + 2usize].*.as(usize)) % 1024usize;
+        var link = self.heads[key].*;
+        self.heads[key].* = i;
+        self.route[i].previous.* = link;
+        let best = Longest { length: 0usize, distance: 0usize }
+        while true {
+            let j? = link else { break; }
+            break while i - j > 127usize;
+            best.consider(prefix(x, i, j), i - j);
+            break while best.length == 255usize;
+            link = self.route[j].previous.*;
+        }
+        best
+    }
+
+    fn tree(*self, x: Slice<u8>, i: usize) -> Longest {
+        let best = Longest { length: 0usize, distance: 0usize }
+        let start? = self.root.* else {
+            self.root.* = i;
+            return best;
+        }
+        var cursor = start;
+        while true {
+            let common = prefix(x, i, cursor);
+            best.consider(common, i - cursor);
+            break while common == 255usize or i + common == x.len();
+            if x[i + common].* < x[cursor + common].* {
+                let left? = self.route[cursor].left.* else {
+                    self.route[cursor].left.* = i;
+                    break;
+                }
+                cursor = left;
+            } else {
+                let right? = self.route[cursor].right.* else {
+                    self.route[cursor].right.* = i;
+                    break;
+                }
+                cursor = right;
+            }
+        }
+        best
+    }
+
+    pub fn commands(*self) -> &(self.lengths) Slice<u8>
+    where
+        outcomes read(self, self.lengths) and system(),
+    {
+        self.lengths.as_slice()
+    }
+
+    pub fn cost(*self) -> usize = self.route[self.route.len() - 1usize].cost.*;
+
+    pub fn verify_invariants(*self) -> bool {
+        return false while self.cost() != self.lengths.len() + self.literal.len() + self.offsets.len();
+        for i in 1usize..self.route.len() {
+            let r = self.route[i].*;
+            return false while r.parent >= i or r.distance > r.parent or i - r.parent > 255usize;
+            return false while (r.distance == 0usize and i - r.parent != 1usize) or (r.distance != 0usize and i - r.parent < 3usize);
+            let step = if r.distance <= 127usize { 2usize } else { 3usize }
+            return false while self.route[r.parent].cost.* + step != r.cost;
+        }
+        true
+    }
+}
+
+fn write_word(out: *Vec<u8, .A = A, .allocator = alloc>, n: usize) -> !AllocErr void where A :- Allocator, quote alloc: lift *A {
+    out.try_push((n % 256usize).as(u8))!;
+    out.try_push((n / 256usize).as(u8))!
+}
+
+fn pack(
+    model: *Ans<.A = A, .allocator = alloc>,
+    data: Slice<u8>,
+    out: *Vec<u8, .A = A, .allocator = alloc>,
+) -> ![AllocErr, AnsErr] void where A :- Allocator, quote alloc: lift *A {
+    model.learn(data)!;
+    let stream = model.try_encode(data, .table)!;
+    write_word(out, data.len())!;
+    write_word(out, stream.len())!;
+    let slot = out.len();
+    write_word(out, 0usize)!;
+    var count = 0usize;
+    for i in 0usize..256usize {
+        let f = model.weight(i.as(u8));
+        continue while f == 0u32;
+        out.try_push(i.as(u8))!;
+        out.try_push((f - 1u32).as(u8))!;
+        count += 1usize;
+    }
+    out[slot].* = count'bitvec[0..8].as(u8);
+    out[slot + 1usize].* = (count / 256usize).as(u8);
+    out.try_extend_from_slice(stream.as_slice())!
+}
+
+struct Reader {
+    bytes: Slice<u8>,
+    at: usize,
+}
+
+impl Reader {
+    fn next(*self) -> !AnsErr usize {
+        return error AnsErr.Malformed while self.at.* >= self.bytes.len();
+        let x = self.bytes[self.at.*].*;
+        self.at.* += 1usize;
+        x.as(usize)
+    }
+
+    fn word(*self) -> !AnsErr usize {
+        let low = self.next()!;
+        low + 256usize * self.next()!
+    }
+
+    fn unpack(
+        *self,
+        m: *Ans<.A = A, .allocator = alloc>,
+        freq: Slice<u32>,
+        n: usize,
+    ) -> ![AllocErr, AnsErr] Vec<u8, .A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+        let length = self.word()!;
+        let size = self.word()!;
+        let pairs = self.word()!;
+        return error AnsErr.Malformed while length > n or pairs > 256usize;
+        for i in 0usize..256usize {
+            freq[i].* = 0u32;
+        }
+        var lower = 0usize;
+        for i in 0usize..pairs {
+            let symbol = self.next()!;
+            return error AnsErr.Malformed while symbol < lower;
+            lower = symbol + 1usize;
+            freq[symbol].* = self.next()!.as(u32) + 1u32;
+        }
+        m.restore(freq)!;
+        let start = self.at.*;
+        return error AnsErr.Malformed while self.bytes.len() - start < size;
+        self.at.* += size;
+        let data = self.bytes.slice(start, start + size).unwrap();
+        m.try_decode(data, length, .table)!
+    }
+}
+
+impl LzBlock<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn encode(*self) -> !DecideAllocErr(alloc) !AnsErr Vec<u8, .A = A, .allocator = alloc> {
+        deliver_domain_alloc<alloc>(AnsErr, self.try_encode())
+    }
+
+    pub fn try_encode(*self) -> ![AllocErr, AnsErr] Vec<u8, .A = A, .allocator = alloc> {
+        let out = Vec<u8, .A = A, .allocator = alloc>.new();
+        write_word(out.ref, 0x5A4Cusize)!;
+        write_word(out.ref, self.route.len() - 1usize)!;
+        pack(self.model, self.literal.as_slice(), out.ref)!;
+        pack(self.model, self.lengths.as_slice(), out.ref)!;
+        pack(self.model, self.offsets.as_slice(), out.ref)!;
+        out
+    }
+
+    pub fn decode(frame: Slice<u8>) -> !DecideAllocErr(alloc) !AnsErr Vec<u8, .A = A, .allocator = alloc> {
+        deliver_domain_alloc<alloc>(AnsErr, Self.try_decode(frame))
+    }
+
+    pub fn try_decode(frame: Slice<u8>) -> ![AllocErr, AnsErr] Vec<u8, .A = A, .allocator = alloc> {
+        let r = Reader { bytes: frame, at: 0usize }
+        let magic = r.word()!;
+        let n = r.word()!;
+        return error AnsErr.Malformed while n > 32768usize or magic != 0x5A4Cusize;
+        let m = Ans<.A = A, .allocator = alloc>.try_new()!;
+        let freq = Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(256usize)!;
+        for i in 0usize..256usize {
+            freq.try_push(0u32)!;
+        }
+        let literal = r.unpack(m.ref, freq.as_slice(), n)!;
+        let lengths = r.unpack(m.ref, freq.as_slice(), n)!;
+        let offsets = r.unpack(m.ref, freq.as_slice(), n)!;
+        return error AnsErr.Malformed while r.at != frame.len();
+        let output = Vec<u8, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        while true {
+            let code? = lengths.pop() else { break; }
+            if code == 0u8 {
+                let byte? = literal.pop() else { return error AnsErr.Malformed; }
+                return error AnsErr.Malformed while output.len() == n;
+                output.try_push(byte)!;
+            } else {
+                let l = code.as(usize);
+                return error AnsErr.Malformed while l < 3usize or l > n - output.len();
+                let low? = offsets.pop() else { return error AnsErr.Malformed; }
+                var d = low.as(usize);
+                if d >= 128usize {
+                    let high? = offsets.pop() else { return error AnsErr.Malformed; }
+                    return error AnsErr.Malformed while high == 0u8;
+                    d = d - 128usize + high.as(usize) * 128usize;
+                }
+                return error AnsErr.Malformed while d == 0usize or d > output.len();
+                for i in 0usize..l {
+                    let value = output[output.len() - d].*;
+                    output.try_push(value)!;
+                }
+            }
+        }
+        return error AnsErr.Malformed while output.len() != n or literal.len() != 0usize or offsets.len() != 0usize;
+        output
+    }
+}

@@ -1,0 +1,11 @@
+use gc_alg_compression_ml.{Balance, KWay, PartEdge}
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let bounds = Balance { parts: 2, minimum: 1, maximum: 1 }
+    let first = KWay.solve(2usize, Slice<PartEdge>.empty(), bounds).unwrap();
+    let second = KWay.solve(2usize, Slice<PartEdge>.empty(), bounds).unwrap();
+    let foreign = first.vertex<first.ref>(0usize).unwrap();
+    let _ = second.part(foreign);
+    0i32
+}

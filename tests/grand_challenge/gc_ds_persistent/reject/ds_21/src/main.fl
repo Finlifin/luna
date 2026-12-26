@@ -1,0 +1,10 @@
+use gc_ds_persistent.History;
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let a = History.build(2usize, 1usize);
+    let b = History.build(2usize, 1usize);
+    let root = a.at<a.ref>(0usize).unwrap();
+    let _ = b.fork(root, 0usize, 1usize, true);
+    0i32
+}

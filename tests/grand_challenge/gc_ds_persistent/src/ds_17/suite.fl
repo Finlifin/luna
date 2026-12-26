@@ -1,0 +1,346 @@
+use ds_17.{FingerEdit, FingerErr, FingerTree, Interval, Intervals, Last, Length, Measure, Ordered, Priority, Versions}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use meta;
+use prng.Random;
+use property_test.TestErr;
+use shape.Link;
+use std.prelude.*;
+
+const VALUES: meta.List<u64> = [9, 4, 2, 9, 0, 7, 4, 8, 1, 3, 6, 4];
+const SORTED: meta.List<u64> = [0, 1, 2, 3, 4, 4, 4, 6, 7, 8, 9, 9];
+
+pure comptime fn reference() -> u64 {
+    let n = Length.as(Measure<u64, usize>).fold(VALUES);
+    let peak = Priority.as(Measure<u64, u64>).fold(VALUES);
+    let last = Ordered.as(Measure<u64, Last>).fold(SORTED);
+    var intervals: meta.List<Interval> = [];
+    var copies = 0u64;
+    var trace = 0u64;
+    for i in 0..VALUES.len() {
+        let x = VALUES[i];
+        intervals.push(Interval { lo: x, hi: x + (i % 4).as(u64) });
+        if x == 4u64 {
+            copies += 1u64;
+        }
+        trace = trace *% 17u64 +% VALUES[(i + 5) % VALUES.len()];
+    }
+    let span = Intervals.as(Measure<Interval, Interval>).fold(intervals);
+    let summary: meta.List<u64> = [n.as(u64), peak, last.key, copies, span.lo, span.hi];
+    for term in summary {
+        trace = trace *% 17u64 +% term;
+    }
+    trace
+}
+
+pub const EXPECTED: u64 = reference();
+
+fn commit(tree: *FingerTree<T, V, M, .A = A, .allocator = alloc>, edit: FingerEdit<T>) -> !AllocErr Versions
+where
+    T :- Copy,
+    V :- Copy,
+    requires V :- Eq,
+    M :- Measure<T, V>,
+    A :- Allocator,
+    quote alloc: lift *A,
+    outcomes tree.edit_effect(alloc),
+{
+    let old = tree.versions();
+    let count = tree.nodes();
+    let changed = tree.try_edit(edit)! {
+        FingerErr.UnknownVersion => abort(),
+        FingerErr.Bounds => abort(),
+        FingerErr.InvalidInterval => abort(),
+        FingerErr.LengthOverflow => abort(),
+    }! {
+        _ as err => {
+            assert(tree.versions() == old and tree.nodes() == count and tree.verify_invariants());
+            return error err;
+        },
+    }
+    assert(tree.verify_invariants());
+    changed
+}
+
+struct Fixture {}
+
+impl Fixture {
+    fn attempt() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+        let sequence = FingerTree<u64, usize, Length, .A = A, .allocator = alloc>.new();
+        let queue = FingerTree<u64, u64, Priority, .A = A, .allocator = alloc>.new();
+        let sorted = FingerTree<u64, Last, Ordered, .A = A, .allocator = alloc>.new();
+        let spans = FingerTree<Interval, Interval, Intervals, .A = A, .allocator = alloc>.new();
+        const input = Array<u64, 12>.from_comptime_list(VALUES);
+        let values = input;
+        for i in 0usize..values.len() {
+            let x = values[i].*;
+            let _ = commit<u64, usize, Length, A, alloc>(sequence.ref, .insert { base: i, at: i, value: x })!;
+            let _ = commit<u64, u64, Priority, A, alloc>(queue.ref, .insert { base: i, at: i, value: x })!;
+            let rank = sorted.lower(i, x, false).unwrap();
+            let _ = commit<u64, Last, Ordered, A, alloc>(sorted.ref, .insert { base: i, at: rank, value: x })!;
+            let index = spans.lower(i, x, false).unwrap();
+            let span = Interval { lo: x, hi: x + (i % 4usize).as(u64) }
+            let _ = commit<Interval, Interval, Intervals, A, alloc>(spans.ref, .insert { base: i, at: index, value: span })!;
+        }
+        let n = values.len();
+        let cut = commit<u64, usize, Length, A, alloc>(sequence.ref, .split { base: n, at: 5usize })!;
+        let rotated = commit<u64, usize, Length, A, alloc>(sequence.ref, .concat { left: cut.second.unwrap(), right: cut.first })!;
+        var trace = 0u64;
+        for i in 0usize..n {
+            let a = sequence.view(n, (i + 5usize) % n).unwrap();
+            let b = sequence.view(rotated.first, i).unwrap();
+            assert(a.identity() == b.identity() and a.value() == b.value());
+            trace = trace *% 17u64 +% b.value();
+        }
+        let length = sequence.total(n).unwrap();
+        let peak = queue.total(n).unwrap();
+        let last = sorted.total(n).unwrap();
+        let copies = sorted.multiplicity(n, 4u64).unwrap();
+        let cover = spans.total(n).unwrap();
+        let terms: Array<u64, 6> = [length.as(u64), peak, last.key, copies.as(u64), cover.lo, cover.hi];
+        for i in 0usize..terms.len() {
+            trace = trace *% 17u64 +% terms[i].*;
+        }
+        let at = queue.lower(n, peak, false).unwrap();
+        let removed = commit<u64, u64, Priority, A, alloc>(queue.ref, .erase { base: n, at: at })!;
+        assert(queue.len(removed.first).unwrap() + 1usize == n and queue.get(n, at).contains(peak));
+        trace
+    }
+}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(Fixture.attempt<A, allocator>())
+    }
+}
+
+struct Input {
+    values: Array<u64, 24>,
+    n: usize,
+    cut: usize,
+    key: u64,
+    query: Interval,
+}
+
+impl Draw for Input {
+    fn draw() -> #Random !TestErr Self {
+        let values = Array<u64, 24>.from_repeat(0u64);
+        let n = (Random()# % 25u64).as(usize);
+        for i in 0usize..n {
+            values[i].* = Random()# % 16u64;
+        }
+        let key = Random()# % 16u64;
+        let lo = Random()# % 21u64;
+        let hi = lo + Random()# % 5u64;
+        Self { values: values, n: n, cut: Random()#.as(usize) % (n + 1usize), key: key, query: Interval { lo: lo, hi: hi } }
+    }
+}
+
+struct Reply {
+    rotated: Array<u64, 24>,
+    sorted: Array<u64, 24>,
+    maxima: Array<u64, 24>,
+    count: usize,
+    overlap: ?Interval,
+}
+
+derive Clone, Copy, Eq for Reply;
+
+struct Subject {
+    valid: bool,
+}
+
+impl NaiveOracle<Input, Reply> for Subject {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, step: *Input) -> Reply {
+        let n = step.n.*;
+        let sequence = FingerTree<u64, usize, Length>.new();
+        let queue = FingerTree<u64, u64, Priority>.new();
+        let ordered = FingerTree<u64, Last, Ordered>.new();
+        let spans = FingerTree<Interval, Interval, Intervals>.new();
+        for i in 0usize..n {
+            let x = step.values[i].*;
+            let end = if i % 3usize == 0usize { 0usize } else { i }
+            let _ = sequence.edit(.insert { base: i, at: end, value: x }).unwrap();
+            let _ = queue.edit(.insert { base: i, at: i, value: x }).unwrap();
+            let _ = ordered.add(i, x).unwrap();
+            let _ = spans.add_span(i, Interval { lo: x, hi: x + (i % 4usize).as(u64) }).unwrap();
+            self.valid.* =
+                self.valid.*
+                    and sequence.verify_invariants()
+                    and queue.verify_invariants()
+                    and ordered.verify_invariants()
+                    and spans.verify_invariants();
+        }
+        let at = sequence.lower(n, step.cut.*.as(u64), false).unwrap();
+        let cut = sequence.edit(.split { base: n, at: at }).unwrap();
+        self.valid.* = self.valid.* and sequence.verify_invariants() and sequence.len(cut.first).unwrap() == step.cut.*;
+        let next = sequence.edit(.concat { left: cut.second.unwrap(), right: cut.first }).unwrap().first;
+        let rotated = Array<u64, 24>.from_repeat(0u64);
+        let maxima = Array<u64, 24>.from_repeat(0u64);
+        let sorted = Array<u64, 24>.from_repeat(0u64);
+        var version = n;
+        for i in 0usize..n {
+            let original = sequence.view(n, (i + step.cut.*) % n).unwrap();
+            let current = sequence.view(next, i).unwrap();
+            self.valid.* = self.valid.* and original.identity() == current.identity();
+            rotated[i].* = current.value();
+            sorted[i].* = ordered.get(n, i).unwrap();
+            let removed = queue.extract_max(version).unwrap().unwrap();
+            maxima[i].* = removed.value;
+            version = removed.version;
+            self.valid.* = self.valid.* and queue.verify_invariants() and queue.len(n).unwrap() == n;
+        }
+        self.valid.* = self.valid.* and sequence.verify_invariants() and queue.len(version).unwrap() == 0usize;
+        Reply {
+            rotated: rotated,
+            sorted: sorted,
+            maxima: maxima,
+            count: ordered.multiplicity(n, step.key.*).unwrap(),
+            overlap: spans.overlap(n, step.query.*).unwrap(),
+        }
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct Direct {
+    valid: bool,
+}
+
+impl NaiveOracle<Input, Reply> for Direct {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, step: *Input) -> Reply {
+        let n = step.n.*;
+        let rotated = Array<u64, 24>.from_repeat(0u64);
+        let sorted = Array<u64, 24>.from_repeat(0u64);
+        let maxima = Array<u64, 24>.from_repeat(0u64);
+        var count = 0usize;
+        var overlap: ?Interval = null;
+        let front = (n + 2usize) / 3usize;
+        var tail = front;
+        for i in 0usize..n {
+            let x = step.values[i].*;
+            let old = if i % 3usize == 0usize { front - 1usize - i / 3usize } else { tail }
+            if i % 3usize != 0usize {
+                tail += 1usize;
+            }
+            rotated[(old + n - step.cut.*) % n].* = x;
+            var rank = 0usize;
+            for j in 0usize..n {
+                let y = step.values[j].*;
+                if y < x or (y == x and j < i) {
+                    rank += 1usize;
+                }
+            }
+            sorted[rank].* = x;
+            maxima[n - 1usize - rank].* = x;
+            if x == step.key.* {
+                count += 1usize;
+            }
+            let end = x + (i % 4usize).as(u64);
+            if x <= step.query.hi.* and end >= step.query.lo.* {
+                if overlap == null or x <= overlap.unwrap().lo {
+                    overlap = Interval { lo: x, hi: end }
+                }
+            }
+        }
+        self.valid.* = tail == n and count <= n;
+        Reply { rotated: rotated, sorted: sorted, maxima: maxima, count: count, overlap: overlap }
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+pub fn run() -> u64 {
+    assert(Type.size_of(?Link) == Type.size_of(Link) and Type.size_of(Link) == 4usize);
+    let scratch = scratch_bytes(131072usize);
+    assert(check_allocators(Fixture, scratch.as_slice()).unwrap() > 0usize);
+    let failure = check_oracle(Subject, Direct, Input, Reply, .label = "DS-17", .seed = 17u64).unwrap();
+    assert(failure matches null);
+    let trace: u64 = Fixture.run();
+    assert(trace == EXPECTED);
+    trace
+}
+
+test measures {
+    assert(run() == EXPECTED);
+}
+
+test immutable_views {
+    let tree = FingerTree<u64, usize, Length>.new();
+    assert(tree.append_reserved(0usize, 1u64) == null);
+    var base = tree.edit(.insert { base: 0usize, at: 0usize, value: 0u64 }).unwrap().first;
+    for i in 1usize..512usize {
+        tree.reserve_append(base).unwrap();
+        let old = tree.view(base, i / 2usize).unwrap();
+        let next = tree.append_reserved(base, i.as(u64)).unwrap();
+        let shared = tree.view(next, i / 2usize).unwrap();
+        assert(old.identity() == shared.identity() and old.value() == (i / 2usize).as(u64));
+        assert(tree.len(base).unwrap() == i and tree.get(next, i).contains(i.as(u64)));
+        base = next;
+    }
+    assert(tree.verify_invariants());
+}
+
+test every_cut {
+    let tree = FingerTree<u64, usize, Length>.new();
+    for i in 0usize..172usize {
+        let _ = tree.edit(.insert { base: i, at: i, value: i.as(u64) }).unwrap();
+    }
+    for cut in 0usize..173usize {
+        let halves = tree.edit(.split { base: 172usize, at: cut }).unwrap();
+        let left = halves.first;
+        let right = halves.second.unwrap();
+        assert(tree.len(left).unwrap() == cut and tree.len(right).unwrap() == 172usize - cut);
+        let joined = tree.edit(.concat { left: left, right: right }).unwrap().first;
+        for i in 0usize..172usize {
+            let item = tree.view(joined, i).unwrap();
+            let source = tree.view(172usize, i).unwrap();
+            assert(item.value() == i.as(u64) and item.identity() == source.identity());
+        }
+    }
+    assert(tree.verify_invariants());
+}
+
+test deep_sharing {
+    let tree = FingerTree<u64, usize, Length>.new();
+    var version = tree.edit(.insert { base: 0usize, at: 0usize, value: 7u64 }).unwrap().first;
+    var length = 1usize;
+    for i in 0usize..63usize {
+        version = tree.edit(.concat { left: version, right: version }).unwrap().first;
+        length *= 2usize;
+        assert(tree.total(version).unwrap() == length);
+    }
+    let before = tree.nodes();
+    assert(tree.edit(.concat { left: version, right: version }) matches error FingerErr.LengthOverflow);
+    assert(tree.nodes() == before and tree.versions() == version + 1usize and tree.verify_invariants());
+    let at = length / 3usize;
+    let halves = tree.edit(.split { base: version, at: at }).unwrap();
+    assert(tree.len(halves.first).unwrap() == at);
+    let suffix = halves.second.unwrap();
+    assert(tree.get(suffix, length - at - 1usize).contains(7u64) and tree.verify_invariants());
+}
+
+test boundaries {
+    let spans = FingerTree<Interval, Interval, Intervals>.new();
+    let bad = Interval { lo: 5u64, hi: 4u64 }
+    assert(spans.add_span(0usize, bad) matches error FingerErr.InvalidInterval);
+    assert(spans.overlap(0usize, bad) matches error FingerErr.InvalidInterval);
+    let a = spans.add_span(0usize, Interval { lo: 0u64, hi: 5u64 }).unwrap();
+    assert(spans.overlap(a, Interval { lo: 5u64, hi: 9u64 }).unwrap().unwrap().lo == 0u64);
+    let tree = FingerTree<u64, Last, Ordered>.new();
+    let x = tree.add(0usize, u64.MAX).unwrap();
+    let y = tree.add(x, u64.MAX).unwrap();
+    assert(tree.multiplicity(y, u64.MAX).unwrap() == 2usize);
+    assert(tree.edit(.erase { base: 0usize, at: 0usize }) matches error FingerErr.Bounds);
+    assert(tree.edit(.split { base: x, at: 2usize }) matches error FingerErr.Bounds);
+    assert(tree.edit(.concat { left: x, right: 100usize }) matches error FingerErr.UnknownVersion);
+    assert(tree.verify_invariants() and tree.versions() == 3usize);
+}

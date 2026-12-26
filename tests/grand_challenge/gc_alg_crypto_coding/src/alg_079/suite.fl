@@ -1,0 +1,445 @@
+use alg_079.blake.load64;
+use alg_079.block.{Block, compress}
+use alg_079.{Argon2id, ArgonErr, Cost}
+use builtin.math.bit_xor;
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.Random;
+use property_test.TestErr;
+use std.mem.FixedBufferAllocator;
+use std.prelude.*;
+
+-- RFC 9106 section 5.3. These are public interoperability inputs.
+const TAG: Array<u8, 32> =
+    [
+        0x0du8,
+        0x64u8,
+        0x0du8,
+        0xf5u8,
+        0x8du8,
+        0x78u8,
+        0x76u8,
+        0x6cu8,
+        0x08u8,
+        0xc0u8,
+        0x37u8,
+        0xa3u8,
+        0x4au8,
+        0x8bu8,
+        0x53u8,
+        0xc9u8,
+        0xd0u8,
+        0x1eu8,
+        0xf0u8,
+        0x45u8,
+        0x2du8,
+        0x75u8,
+        0xb6u8,
+        0x5eu8,
+        0xb5u8,
+        0x25u8,
+        0x20u8,
+        0xe9u8,
+        0x6bu8,
+        0x01u8,
+        0xe6u8,
+        0x59u8,
+    ];
+
+pure comptime fn reference() -> u64 {
+    var x = 0u64;
+    let bytes: meta.List<u64> = [0x6c, 0x76, 0x78, 0x8d, 0xf5, 0x0d, 0x64, 0x0d];
+    for byte in bytes {
+        x = x * 256u64 + byte;
+    }
+    x
+}
+
+pub const EXPECTED: u64 = reference();
+
+fn vector() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let p = Array<u8, 32>.from_repeat(1u8);
+    let s = Array<u8, 16>.from_repeat(2u8);
+    let k = Array<u8, 8>.from_repeat(3u8);
+    let x = Array<u8, 12>.from_repeat(4u8);
+    let out = Array<u8, 32>.from_repeat(0u8);
+    let cost = Cost { memory: 32u32, passes: 3u32, lanes: 4u32 }
+    let h =
+        Argon2id<.A = A, .allocator = alloc>.try_new(cost)! {
+            ArgonErr.InvalidCost or ArgonErr.InvalidLength => abort(),
+        }!;
+    assert(h.verify_invariants());
+    h.derive_key(p.as_slice(), s.as_slice(), k.as_slice(), x.as_slice(), out.as_slice()).unwrap();
+    assert(out == TAG);
+    load64(out.as_slice(), 0usize)
+}
+
+struct Fixture {}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(vector<A, allocator>())
+    }
+}
+
+pub fn run() -> u64 {
+    let scratch = scratch_bytes(65536usize);
+    assert(check_allocators(Fixture, scratch.as_slice()).unwrap() == 5usize);
+    assert(check_oracle(Machine, Scalar, Pair, Block, .seed = 79u64, .label = "ALG-079", .steps = 500usize).unwrap() matches null);
+    let result: u64 = Fixture.run();
+    assert(result == EXPECTED);
+    result
+}
+
+test rfc9106 {
+    assert(run() == EXPECTED);
+}
+
+struct Pair {
+    x: Block,
+    y: Block,
+    prior: Block,
+    update: bool,
+}
+
+impl Draw for Pair {
+    fn draw() -> #Random !TestErr Self {
+        let x = Block.from_repeat(0u64);
+        let y = Block.from_repeat(0u64);
+        let z = Block.from_repeat(0u64);
+        for i in 0usize..128usize {
+            x[i].* = Random()#;
+            y[i].* = Random()#;
+            z[i].* = Random()#;
+        }
+        Self { x: x, y: y, prior: z, update: Random()# % 2u64 == 1u64 }
+    }
+}
+
+struct Machine {}
+
+impl NaiveOracle<Pair, Block> for Machine {
+    fn initial() -> Self = Self {}
+
+    fn apply(*self, p: *Pair) -> Block {
+        let out = p.prior.*;
+        compress(p.x, p.y, out.ref, p.update.*);
+        out
+    }
+
+    fn verify_invariants(*self) -> bool = Type.size_of(Block) == 1024usize;
+}
+
+struct Scalar {}
+
+-- Independent scalar round with explicit quarter-round index tuples.
+fn add(a: u64, b: u64) -> u64 {
+    let x = a % 0x100000000u64;
+    let y = b % 0x100000000u64;
+    a.wrapping_add(b).wrapping_add((x * y).wrapping_mul(2u64))
+}
+
+fn quarter(x: *Array<u64, 16>, a: usize, b: usize, c: usize, d: usize) {
+    for i in 0usize..2usize {
+        x[a].* = add(x[a].*, x[b].*);
+        x[d].* = bit_xor(x[d].*, x[a].*).rotate_right((i == 0usize).select(32u32, 16u32));
+        x[c].* = add(x[c].*, x[d].*);
+        x[b].* = bit_xor(x[b].*, x[c].*).rotate_right((i == 0usize).select(24u32, 63u32));
+    }
+}
+
+fn permute(v: *Block) {
+    for row in 0usize..8usize {
+        let start = row * 16usize;
+        let x = Array<u64, 16>.from_repeat(0u64);
+        for i in 0usize..16usize {
+            x[i].* = v[start + i].*;
+        }
+        quarter(x.ref, 0usize, 4usize, 8usize, 12usize);
+        quarter(x.ref, 1usize, 5usize, 9usize, 13usize);
+        quarter(x.ref, 2usize, 6usize, 10usize, 14usize);
+        quarter(x.ref, 3usize, 7usize, 11usize, 15usize);
+        quarter(x.ref, 0usize, 5usize, 10usize, 15usize);
+        quarter(x.ref, 1usize, 6usize, 11usize, 12usize);
+        quarter(x.ref, 2usize, 7usize, 8usize, 13usize);
+        quarter(x.ref, 3usize, 4usize, 9usize, 14usize);
+        for i in 0usize..16usize {
+            v[start + i].* = x[i].*;
+        }
+    }
+}
+
+fn transpose(v: *Block) {
+    for i in 0usize..8usize {
+        for j in 0usize..i {
+            for half in 0usize..2usize {
+                let a = 16usize * i + 2usize * j + half;
+                let b = 16usize * j + 2usize * i + half;
+                let t = v[a].*;
+                v[a].* = v[b].*;
+                v[b].* = t;
+            }
+        }
+    }
+}
+
+impl NaiveOracle<Pair, Block> for Scalar {
+    fn initial() -> Self = Self {}
+
+    fn apply(*self, p: *Pair) -> Block {
+        let out = Block.from_repeat(0u64);
+        for i in 0usize..128usize {
+            out[i].* = bit_xor(p.x[i].*, p.y[i].*);
+        }
+        let raw = out;
+        permute(out.ref);
+        transpose(out.ref);
+        permute(out.ref);
+        transpose(out.ref);
+        for i in 0usize..128usize {
+            out[i].* = bit_xor(out[i].*, raw[i].*);
+            if p.update.* {
+                out[i].* = bit_xor(out[i].*, p.prior[i].*);
+            }
+        }
+        out
+    }
+
+    fn verify_invariants(*self) -> bool = true;
+}
+
+fn interop(cost: Cost, tag: Slice<u8>) {
+    let bytes = Array<u8, 65>.from_repeat(0u8);
+    let p = Array<u8, 157>.from_repeat(31u8);
+    let salt = Array<u8, 16>.from_repeat(17u8);
+    let space = bytes.as_slice();
+    let out = space.slice(0usize, tag.len()).unwrap();
+    let h = Argon2id.new(cost)! {
+        _ => abort(),
+    }
+    h.derive_key(p.as_slice(), salt.as_slice(), Slice<u8>.empty(), Slice<u8>.empty(), out).unwrap();
+    for i in 0usize..tag.len() {
+        assert(out[i].* == tag[i].*);
+    }
+}
+
+-- libargon2.so.1 argon2id_hash_raw with the public data from interop.
+test interoperable_lengths {
+    let tag0 =
+        [
+            0x6eu8,
+            0x69u8,
+            0x9du8,
+            0xd2u8,
+            0x53u8,
+            0x5eu8,
+            0x86u8,
+            0x7du8,
+            0x60u8,
+            0x7cu8,
+            0xffu8,
+            0x24u8,
+            0x75u8,
+            0x0bu8,
+            0xd7u8,
+            0x49u8,
+            0xf9u8,
+            0x45u8,
+            0x0fu8,
+            0x40u8,
+            0x60u8,
+            0x2cu8,
+            0x04u8,
+            0x42u8,
+            0xe8u8,
+            0x75u8,
+            0x86u8,
+            0x63u8,
+            0x2bu8,
+            0x16u8,
+            0x3bu8,
+            0xd2u8,
+            0x47u8,
+            0x22u8,
+            0x60u8,
+            0x98u8,
+            0xb4u8,
+            0x95u8,
+            0xaau8,
+            0x5fu8,
+            0xd6u8,
+            0x6fu8,
+            0x32u8,
+            0xd5u8,
+            0xaau8,
+            0x6cu8,
+            0x9fu8,
+            0x19u8,
+            0x6cu8,
+            0x42u8,
+            0xebu8,
+            0xa4u8,
+            0xfcu8,
+            0x6fu8,
+            0x29u8,
+            0x18u8,
+            0x14u8,
+            0xb8u8,
+            0xceu8,
+            0x0eu8,
+            0xdbu8,
+            0x6bu8,
+            0xbau8,
+            0x10u8,
+            0xa6u8,
+        ];
+    interop(Cost { memory: 521u32, passes: 1u32, lanes: 1u32 }, tag0.as_slice());
+    let tag1 =
+        [
+            0xcau8,
+            0x87u8,
+            0xe6u8,
+            0xaau8,
+            0x79u8,
+            0x43u8,
+            0xf9u8,
+            0x17u8,
+            0x96u8,
+            0x1bu8,
+            0xb0u8,
+            0xb7u8,
+            0x3cu8,
+            0xe5u8,
+            0xa1u8,
+            0x44u8,
+            0x75u8,
+            0x0du8,
+            0xe9u8,
+            0x74u8,
+            0x52u8,
+            0x7eu8,
+            0xcdu8,
+            0x61u8,
+            0x18u8,
+            0xd2u8,
+            0x32u8,
+            0xceu8,
+            0xacu8,
+            0xa4u8,
+            0x60u8,
+            0x56u8,
+            0x55u8,
+            0xa1u8,
+            0x5cu8,
+            0xa4u8,
+            0xb3u8,
+            0xe5u8,
+            0x18u8,
+            0xfau8,
+            0xb2u8,
+            0xb8u8,
+            0x9bu8,
+            0xe9u8,
+            0x67u8,
+            0x46u8,
+            0xbfu8,
+            0xa8u8,
+            0x6du8,
+            0x01u8,
+            0x7bu8,
+            0x9du8,
+            0x90u8,
+            0xf7u8,
+            0xc6u8,
+            0x62u8,
+            0x50u8,
+            0xa0u8,
+            0x43u8,
+            0xa8u8,
+            0xf6u8,
+            0xa7u8,
+            0x7eu8,
+            0x9du8,
+        ];
+    interop(Cost { memory: 37u32, passes: 2u32, lanes: 3u32 }, tag1.as_slice());
+    let tag2 = [0xc4u8, 0x7du8, 0xc7u8, 0x1cu8];
+    interop(Cost { memory: 19u32, passes: 4u32, lanes: 2u32 }, tag2.as_slice());
+    let tag3 =
+        [
+            0xa4u8,
+            0x42u8,
+            0xe4u8,
+            0xd9u8,
+            0xc6u8,
+            0x59u8,
+            0xe7u8,
+            0x66u8,
+            0x8cu8,
+            0x05u8,
+            0xa7u8,
+            0x03u8,
+            0xd4u8,
+            0x6fu8,
+            0x59u8,
+            0x5fu8,
+            0x64u8,
+            0xd7u8,
+            0x81u8,
+            0xb0u8,
+            0x20u8,
+            0xa1u8,
+            0x45u8,
+            0x4eu8,
+            0x69u8,
+            0x0du8,
+            0xa4u8,
+            0x1bu8,
+            0xf0u8,
+            0x7bu8,
+            0x55u8,
+            0x4bu8,
+        ];
+    interop(Cost { memory: 8u32, passes: 1u32, lanes: 1u32 }, tag3.as_slice());
+}
+
+test zeroize_after_finish {
+    let backing = scratch_bytes(10240usize);
+    let p = Array<u8, 16>.from_repeat(33u8);
+    let salt = Array<u8, 16>.from_repeat(17u8);
+    let out = Array<u8, 32>.from_repeat(0u8);
+    for i in 0usize..backing.len() {
+        backing[i].* = 0xa5u8;
+    }
+    let fixed = FixedBufferAllocator.from_slice(backing.as_slice());
+    let cost = Cost { memory: 8u32, passes: 1u32, lanes: 1u32 }
+    let h = Argon2id<.A = FixedBufferAllocator, .allocator = fixed.ref>.new(cost)! {
+        _ => abort(),
+    }
+    let end = fixed.used();
+    assert(end >= 8192usize);
+    h.derive_key(p.as_slice(), salt.as_slice(), Slice<u8>.empty(), Slice<u8>.empty(), out.as_slice()).unwrap();
+    assert(fixed.live_allocations() == 0usize);
+    for i in (end - 8192usize)..end {
+        assert(backing[i].* == 0u8);
+    }
+}
+
+test rejected_lengths {
+    let cost = Cost { memory: 8u32, passes: 1u32, lanes: 1u32 }
+    let h = Argon2id.new(cost)! {
+        _ => abort(),
+    }
+    let empty = Slice<u8>.empty();
+    let short = Array<u8, 3>.from_repeat(7u8);
+    let salt = Array<u8, 8>.from_repeat(11u8);
+    assert(h.derive_key(empty, salt.as_slice(), empty, empty, short.as_slice()) matches error ArgonErr.InvalidLength);
+    assert(short[2usize].* == 7u8);
+    let unused = Argon2id.new(cost)! {
+        _ => abort(),
+    }
+    unused.cancel();
+}

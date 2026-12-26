@@ -1,0 +1,359 @@
+pub use suite.{EXPECTED, run}
+use prng.Random;
+use std.mem.deliver_domain_alloc;
+use std.prelude.*;
+
+pub enum FactorErr {
+    InvalidPrime,
+    TooLong,
+    NotReduced,
+    Zero,
+    Exhausted,
+}
+
+pub struct Factor {
+    pub multiplicity: usize,
+    private polynomial: Poly,
+}
+
+derive Clone, Copy for Factor;
+
+impl Factor {
+    pub fn degree(*self) -> usize = self.polynomial.*.degree();
+
+    pub fn coefficient(*self, i: usize) -> ?u64 {
+        return null while i > self.degree();
+        self.polynomial.c[i].*
+    }
+}
+
+-- Classroom-size polynomials. Leave room for an unreduced product.
+struct Poly {
+    c: Array<u64, 33>,
+    n: usize,
+}
+
+derive Clone, Copy for Poly;
+
+impl Poly {
+    fn zero() -> Self = Self { c: Array<u64, 33>.from_repeat(0u64), n: 0usize }
+
+    fn one() -> Self {
+        var p = Self.zero();
+        p.c[0usize].* = 1u64;
+        p.n = 1usize;
+        p
+    }
+
+    fn variable() -> Self {
+        var p = Self.zero();
+        p.c[1usize].* = 1u64;
+        p.n = 2usize;
+        p
+    }
+
+    fn degree(self) -> usize = self.n - 1usize;
+
+    fn trim(self) -> Self {
+        var p = self;
+        while p.n > 0usize and p.c[p.n - 1usize].* == 0u64 {
+            p.n -= 1usize;
+        }
+        p
+    }
+
+    fn monic(self, p: u64) -> Self {
+        return self while self.n == 0usize;
+        let k = inverse(self.c[self.degree()].*, p);
+        let out = self;
+        for i in 0usize..self.n {
+            out.c[i].* = self.c[i].* * k % p;
+        }
+        out
+    }
+
+    fn mul(self, b: Self, p: u64) -> Self {
+        return Self.zero() while self.n == 0usize or b.n == 0usize;
+        var out = Self.zero();
+        out.n = self.n + b.n - 1usize;
+        assert(out.n <= 33usize);
+        for i in 0usize..self.n {
+            for j in 0usize..b.n {
+                out.c[i + j].* = (out.c[i + j].* + self.c[i].* * b.c[j].*) % p;
+            }
+        }
+        out
+    }
+
+    fn sub(self, b: Self, p: u64) -> Self {
+        var out = self;
+        out.n = self.n.max(b.n);
+        for i in 0usize..b.n {
+            out.c[i].* = (self.c[i].* + p - b.c[i].*) % p;
+        }
+        out.trim()
+    }
+
+    fn divide(self, b: Self, p: u64) -> Division {
+        assert(b.n > 0usize);
+        let inv = inverse(b.c[b.degree()].*, p);
+        var r = self;
+        var q = Self.zero();
+        if self.n >= b.n {
+            q.n = self.n - b.n + 1usize;
+        }
+        while r.n >= b.n {
+            let k = r.n - b.n;
+            let a = r.c[r.n - 1usize].* * inv % p;
+            q.c[k].* = a;
+            for i in 0usize..b.n {
+                r.c[k + i].* = (r.c[k + i].* + p - a * b.c[i].* % p) % p;
+            }
+            r = r.trim();
+        }
+        Division { quotient: q, remainder: r }
+    }
+
+    fn exact(self, b: Self, p: u64) -> Self {
+        let d = self.divide(b, p);
+        assert(d.remainder.n == 0usize);
+        d.quotient
+    }
+
+    fn gcd(self, b: Self, p: u64) -> Self {
+        var x = self;
+        var y = b;
+        while y.n > 0usize {
+            let r = x.divide(y, p).remainder;
+            x = y;
+            y = r;
+        }
+        x.monic(p)
+    }
+
+    fn power(self, exponent: u64, modulus: Self, p: u64) -> Self {
+        var e = exponent;
+        var y = Self.one();
+        var x = self;
+        while e > 0u64 {
+            if e % 2u64 == 1u64 {
+                y = y.mul(x, p).divide(modulus, p).remainder;
+            }
+            e /= 2u64;
+            if e > 0u64 {
+                x = x.mul(x, p).divide(modulus, p).remainder;
+            }
+        }
+        y
+    }
+
+    fn derivative(self, p: u64) -> Self {
+        var d = Self.zero();
+        d.n = self.degree();
+        for i in 1usize..self.n {
+            d.c[i - 1usize].* = i.as(u64) * self.c[i].* % p;
+        }
+        d.trim()
+    }
+
+    fn root(self, p: u64) -> Self {
+        var d = Self.zero();
+        let step = p.as(usize);
+        d.n = self.degree() / step + 1usize;
+        for i in 0usize..self.n {
+            if i % step == 0usize {
+                d.c[i / step].* = self.c[i].*;
+            } else {
+                assert(self.c[i].* == 0u64);
+            }
+        }
+        d
+    }
+}
+
+struct Division {
+    quotient: Poly,
+    remainder: Poly,
+}
+
+fn inverse(x: u64, p: u64) -> u64 {
+    assert(x > 0u64);
+    var inverse = 1u64;
+    var y = x;
+    var n = p - 2u64;
+    while n > 0u64 {
+        if n % 2u64 == 1u64 {
+            inverse = inverse * y % p;
+        }
+        y = y * y % p;
+        n /= 2u64;
+    }
+    inverse
+}
+
+fn parse(p: u64, data: Slice<u64>) -> !FactorErr Poly {
+    return error FactorErr.InvalidPrime while p < 2u64 or p > 31u64;
+    for d in 2u64..p {
+        return error FactorErr.InvalidPrime while p % d == 0u64;
+    }
+    return error FactorErr.TooLong while data.len() > 17usize;
+    var value = Poly.zero();
+    value.n = data.len();
+    for i in 0usize..value.n {
+        return error FactorErr.NotReduced while data[i].* >= p;
+        value.c[i].* = data[i].*;
+    }
+    value = value.trim();
+    return error FactorErr.Zero while value.n == 0usize;
+    value
+}
+
+pub struct Factorization
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    pub prime: u64,
+    pub leading: u64,
+    private input: Poly,
+    private factors: Vec<Factor, .A = A, .allocator = allocator>,
+}
+
+fn split(f: Poly, d: usize, p: u64) -> #Random !FactorErr Poly {
+    var order = 1u64;
+    for i in 0usize..d {
+        order *= p;
+    }
+    for attempt in 0usize..96usize {
+        var sample = Poly.zero();
+        sample.n = f.degree();
+        for i in 0usize..sample.n {
+            sample.c[i].* = Random()# % p;
+        }
+        let g = sample.trim();
+        let direct = f.gcd(g, p);
+        return direct while direct.n > 1usize and direct.n < f.n;
+        var residue = Poly.zero();
+        if p == 2u64 {
+            var term = g;
+            for i in 0usize..d {
+                residue = residue.sub(term, p);
+                term = term.power(2u64, f, p);
+            }
+        } else {
+            residue = g.power((order - 1u64) / 2u64, f, p).sub(Poly.one(), p);
+        }
+        let part = f.gcd(residue, p);
+        return part while part.n > 1usize and part.n < f.n;
+    }
+    error FactorErr.Exhausted
+}
+
+impl Factorization<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn factor(p: u64, data: Slice<u64>) -> #Random !DecideAllocErr(alloc) !FactorErr Self {
+        let outcome = Self.try_factor(p, data)#;
+        deliver_domain_alloc<alloc>(FactorErr, outcome)
+    }
+
+    pub fn try_factor(p: u64, data: Slice<u64>) -> #Random ![AllocErr, FactorErr] Self {
+        let original = parse(p, data)!;
+        let out = Self {
+            prime: p,
+            leading: original.c[original.degree()].*,
+            input: original,
+            factors: Vec<Factor, .A = A, .allocator = alloc>.try_with_capacity(original.degree())!,
+        }
+        var f = original.monic(p);
+        var scale = 1usize;
+        while f.n > 1usize {
+            var repeated = f.gcd(f.derivative(p), p);
+            var unique = f.exact(repeated, p);
+            var copies = 1usize;
+            while unique.n > 1usize {
+                let next = unique.gcd(repeated, p);
+                let block = unique.exact(next, p);
+                if block.n > 1usize {
+                    out.distinct(block, copies * scale)#!;
+                }
+                unique = next;
+                repeated = repeated.exact(next, p);
+                copies += 1usize;
+            }
+            f = repeated.root(p);
+            scale *= p.as(usize);
+        }
+        out
+    }
+
+    fn distinct(*self, block: Poly, multiplicity: usize) -> #Random !FactorErr void {
+        let p = self.prime.*;
+        let x = Poly.variable();
+        var h = x;
+        var d = 1usize;
+        var rest = block;
+        while rest.n > 1usize and 2usize * d <= rest.degree() {
+            h = h.power(p, rest, p);
+            let group = rest.gcd(h.sub(x, p), p);
+            if group.n > 1usize {
+                self.equal(group, d, multiplicity)#!;
+                rest = rest.exact(group, p);
+                if rest.n > 1usize {
+                    h = h.divide(rest, p).remainder;
+                }
+            }
+            d += 1usize;
+        }
+        if rest.n > 1usize {
+            self.record(rest, multiplicity);
+        }
+    }
+
+    fn equal(*self, group: Poly, d: usize, multiplicity: usize) -> #Random !FactorErr void {
+        let pending = Array<Poly, 16>.from_repeat(group);
+        var len = 1usize;
+        while len > 0usize {
+            len -= 1usize;
+            let f = pending[len].*;
+            if f.degree() == d {
+                self.record(f, multiplicity);
+            } else {
+                let g = split(f, d, self.prime.*)#!;
+                pending[len].* = g;
+                pending[len + 1usize].* = f.exact(g, self.prime.*);
+                len += 2usize;
+            }
+        }
+    }
+
+    fn record(*self, f: Poly, multiplicity: usize) {
+        self.factors.try_push(Factor { polynomial: f, multiplicity: multiplicity }).unwrap();
+    }
+
+    pub fn len(*self) -> usize = self.factors.len();
+    pub fn get(*self, i: usize) -> ?Factor = self.factors.get(i);
+
+    pub fn verify_invariants(*self) -> bool {
+        let p = self.prime.*;
+        var product = Poly.one();
+        product.c[0usize].* = self.leading.*;
+        let x = Poly.variable();
+        for i in 0usize..self.len() {
+            let term = self.factors[i].*;
+            let f = term.polynomial;
+            return false while f.n < 2usize or f.c[f.degree()].* != 1u64 or term.multiplicity == 0usize;
+            var h = x;
+            for j in 0usize..(f.degree() / 2usize) {
+                h = h.power(p, f, p);
+                return false while f.gcd(h.sub(x, p), p).n > 1usize;
+            }
+            for j in 0usize..i {
+                return false while self.factors[j].polynomial.*.sub(f, p).n == 0usize;
+            }
+            for j in 0usize..term.multiplicity {
+                product = product.mul(f, p);
+            }
+        }
+        product.sub(self.input.*, p).n == 0usize
+    }
+}

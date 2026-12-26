@@ -1,0 +1,231 @@
+use gc_ds_graphs.{Affine, LinkCut}
+use std.mem.{Id, alloc_effect, deliver_domain_alloc}
+use std.prelude.*;
+use transitions.{Index, Transitions}
+
+pub use suite.{EXPECTED, run}
+
+pub enum IndexErr {
+    StateLimit,
+    CountLimit,
+}
+
+derive Clone, Copy, Eq, Debug for IndexErr;
+
+-- Keep the queried length as well as the state. A future split can
+-- transfer shorter suffixes to a clone, even though the old state
+-- keeps its longest string and its stable numeric id.
+pub struct Pattern where T, quote owner: *T {
+    private id: Index,
+    private width: u32,
+}
+
+impl Clone for Pattern<T, owner> where T, quote owner: *T {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for Pattern<T, owner> where T, quote owner: *T {}
+
+pub struct Gsam
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private table: Transitions<.A = A, .allocator = allocator>,
+    private links: LinkCut<.A = A, .allocator = allocator>,
+    private last: Index,
+    private bytes: u64,
+    private docs: u64,
+}
+
+impl Gsam<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn try_new() -> !AllocErr Self {
+        let table = Transitions<.A = A, .allocator = alloc>.new();
+        table.states.try_reserve(1usize)!;
+        let root = table.create(0usize, null);
+        table.states.col_ptr(.direct, 0usize).unwrap().* = 1u64;
+        let links = LinkCut<.A = A, .allocator = alloc>.new();
+        let id = links.try_push(Affine.identity(), .count = 1u64)!;
+        assert(id == root.number());
+        Self { table: table, links: links, last: root, bytes: 0u64, docs: 1u64 }
+    }
+
+    pub fn new() -> !DecideAllocErr(alloc) Self = deliver_alloc<alloc>(Self.try_new());
+    pub fn len(*self) -> u64 = self.bytes.*;
+    pub fn documents(*self) -> u64 = self.docs.*;
+    pub fn states(*self) -> usize = self.table.states.len();
+    pub fn dense_pages(*self) -> usize = self.table.dense.len() / 256usize;
+
+    fn point(tree: *LinkCut<.A = A, .allocator = alloc>, id: Index) -> u64 {
+        let node = tree.node<tree>(id.number()).unwrap();
+        tree.point<tree>(node)
+    }
+
+    fn connect(tree: *LinkCut<.A = A, .allocator = alloc>, child: Index, parent: Index) {
+        let x = tree.node<tree>(child.number()).unwrap();
+        let y = tree.node<tree>(parent.number()).unwrap();
+        tree.link<tree>(x, y).unwrap();
+    }
+
+    fn detach(tree: *LinkCut<.A = A, .allocator = alloc>, child: Index, parent: Index) {
+        let x = tree.node<tree>(child.number()).unwrap();
+        let y = tree.node<tree>(parent.number()).unwrap();
+        tree.cut<tree>(x, y).unwrap();
+    }
+
+    fn increase(tree: *LinkCut<.A = A, .allocator = alloc>, endpoint: Index) {
+        let root = tree.node<tree>(0usize).unwrap();
+        let tail = tree.node<tree>(endpoint.number()).unwrap();
+        tree.add_path<tree>(tail, root, 1u64).unwrap();
+    }
+
+    fn record(*self, endpoint: Index) {
+        Self.increase(self.links, endpoint);
+        self.table.states.col_ptr(.direct, endpoint.number()).unwrap().* += 1u64;
+        self.last.* = endpoint;
+    }
+
+    -- Each document starts with its own empty boundary. No transition
+    -- is added across boundaries, even for consecutive empty documents.
+    pub fn begin_document(*self) -> !IndexErr void {
+        return error IndexErr.CountLimit while self.len() + self.documents() == u64.MAX;
+        self.record(Index.at(0u32));
+        self.docs.* += 1u64;
+    }
+
+    pub fn try_append(*self, byte: u8) -> ![AllocErr, IndexErr] void
+    where
+        outcomes
+            modify(self)
+                and alloc_effect(alloc)
+                and self.links.grow_effect(alloc)
+                and kill(self.table.states.buffer(), self.table.arcs.buffer(), self.table.dense.storage_view()),
+    {
+        return error IndexErr.CountLimit while self.len() + self.documents() == u64.MAX;
+        let last = self.last.*;
+        let plan = self.table.plan(last, byte);
+        return error IndexErr.StateLimit while plan.extra > 0x7FFF_FFFFusize - self.states();
+        self.table.reserve(plan.ref)!;
+        self.links.try_reserve(plan.extra)!;
+
+        -- All capacity and arithmetic checks are complete. Publish a
+        -- fresh state only if the current document needs a new edge.
+        var endpoint = plan.target;
+        if plan.missing > 0usize {
+            endpoint = self.table.create(self.table.width(last) + 1usize, null);
+            let id = self.links.try_push(Affine.identity()).unwrap();
+            assert(id == endpoint.number());
+            var p = last;
+            for i in 0usize..plan.missing {
+                self.table.insert(p, byte, endpoint);
+                if i + 1usize < plan.missing {
+                    p = self.table.parent(p).unwrap();
+                }
+            }
+        }
+
+        var suffix = plan.target;
+        if plan.split {
+            let q = plan.target;
+            let width = self.table.width(plan.bridge.unwrap()) + 1usize;
+            let inherited = Self.point(self.links, q);
+            let clone = self.table.duplicate(q, width);
+            let id = self.links.try_push(Affine.identity(), .count = inherited).unwrap();
+            assert(id == clone.number());
+            let parent = self.table.parent(q).unwrap();
+            Self.detach(self.links, q, parent);
+            Self.connect(self.links, clone, parent);
+            Self.connect(self.links, q, clone);
+            self.table.states.col_ptr(.parent, q.number()).unwrap().* = clone;
+            var cursor = plan.bridge;
+            while cursor is p? do {
+                let dest? = self.table.get(p, byte) else { break; }
+                break while dest.number() != q.number();
+                self.table.redirect(p, byte, clone);
+                cursor = self.table.parent(p);
+            }
+            suffix = clone;
+        }
+        if plan.missing > 0usize {
+            Self.connect(self.links, endpoint, suffix);
+            self.table.states.col_ptr(.parent, endpoint.number()).unwrap().* = suffix;
+        } else {
+            endpoint = suffix;
+        }
+        self.record(endpoint);
+        self.bytes.* += 1u64;
+    }
+
+    pub fn append(*self, byte: u8) -> !DecideAllocErr(alloc) !IndexErr void
+    where
+        outcomes
+            modify(self)
+                and alloc_effect(alloc)
+                and self.links.grow_effect(alloc)
+                and kill(self.table.states.buffer(), self.table.arcs.buffer(), self.table.dense.storage_view()),
+    {
+        deliver_domain_alloc<alloc>(IndexErr, self.try_append(byte))
+    }
+
+    fn walk(*self, pattern: Slice<u8>) -> ?Index {
+        var state = Index.at(0u32);
+        for i in 0usize..pattern.len() {
+            let next? = self.table.get(state, pattern[i].*) else { return null; }
+            state = next;
+        }
+        state
+    }
+
+    pub fn find(*self, pattern: Slice<u8>) -> ?Pattern<Self, owner>
+    where
+        quote owner: *Gsam<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        let state? = self.walk(pattern) else { return null; }
+        Pattern<Self, owner> { id: state, width: pattern.len().as(u32) }
+    }
+
+    pub fn occurrences(*self, pattern: Pattern<Self, owner>) -> u64
+    where
+        quote owner: *Gsam<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        var state = pattern.id;
+        while self.table.parent(state) is p? do {
+            break while self.table.width(p) < pattern.width.as(usize);
+            state = p;
+        }
+        Self.point(self.links, state)
+    }
+
+    pub fn count(*self, pattern: Slice<u8>) -> u64 {
+        let state? = self.walk(pattern) else { return 0u64; }
+        Self.point(self.links, state)
+    }
+
+    -- Audit via the independent terminal multiplicities. Every state
+    -- must contain exactly its own endpoints plus its children's points.
+    pub fn verify_invariants(*self) -> bool {
+        return false while self.states() != self.links.len() or self.last.*.number() >= self.states();
+        return false while not self.table.verify_invariants() or not self.links.verify_invariants();
+        let rows = self.table.states;
+        return false while rows.col_get(.direct, 0usize).unwrap() != self.documents();
+        for i in 0usize..self.states() {
+            rows.col_ptr(.audit, i).unwrap().* = rows.col_get(.direct, i).unwrap();
+        }
+        for i in 1usize..self.states() {
+            let parent = rows.col_get(.parent, i).unwrap().unwrap().number();
+            let value = Self.point(self.links, Index.at(i.as(u32)));
+            return false while value == 0u64;
+            let sum = rows.col_ptr(.audit, parent).unwrap();
+            let total? = sum.*.checked_add(value) else { return false; }
+            sum.* = total;
+        }
+        for i in 0usize..self.states() {
+            let expected = rows.col_get(.audit, i).unwrap();
+            return false while Self.point(self.links, Index.at(i.as(u32))) != expected;
+        }
+        rows.col_get(.audit, 0usize).unwrap() == self.len() + self.documents()
+    }
+}

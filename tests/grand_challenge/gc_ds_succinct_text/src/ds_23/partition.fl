@@ -1,0 +1,77 @@
+use meta;
+use std.prelude.*;
+use std.simd.{Mask, Simd}
+
+-- For every four-bit lane mask, bake the stable zero-then-one order.
+pure comptime fn permutations() -> Array<Array<u8, 4>, 16> {
+    var table: meta.List<Array<u8, 4>> = [];
+    for bits in 0u8..16u8 {
+        var indices: meta.List<u8> = [];
+        for group in 0u8..2u8 {
+            for lane in 0u8..4u8 {
+                if bits'bitvec[lane].as(u8) == group {
+                    indices.push(lane);
+                }
+            }
+        }
+        table.push(Array<u8, 4>.from_comptime_list(indices));
+    }
+    Array<Array<u8, 4>, 16>.from_comptime_list(table)
+}
+
+const ORDER: Array<Array<u8, 4>, 16> = permutations();
+
+-- A batch never straddles words. Save its four bits in source order
+-- and stream the shuffled dense symbols to their two stable partitions.
+fn scatter(source: Slice<u32>, dest: Slice<u32>, words: Slice<BitVec<64>>, shift: usize, zeros: usize) {
+    let n = source.len();
+    var left = 0usize;
+    var right = zeros;
+    let bit = Simd<u32, 4>.splat(BitVec<32>.from_bit(shift).to_uint());
+    for group in 0usize..(n / 4usize) {
+        let i = group * 4usize;
+        let values = Simd<u32, 4>.from_slice(source.slice(i, i + 4usize).unwrap()).unwrap();
+        let mask: Mask<4> = values.bit_and(bit).ne(Simd<u32, 4>.zero());
+        let bits = mask.to_bitmask();
+        let slot = i % 64usize;
+        var word = words[i / 64usize].*;
+        word[slot..slot + 4usize] = bits'bitvec[0..4];
+        words[i / 64usize].* = word;
+        let lanes = Simd<u8, 4>.from_array(ORDER[bits.as(usize)].*);
+        let sorted = values.swizzle_dyn(lanes);
+        let split = 4usize - mask.count();
+        for k in 0usize..split {
+            dest[left].* = sorted.get(k).unwrap();
+            left += 1usize;
+        }
+        for k in split..4usize {
+            dest[right].* = sorted.get(k).unwrap();
+            right += 1usize;
+        }
+    }
+    for i in (n - n % 4usize)..n {
+        let value = source[i].*;
+        if value'bitvec[shift] == 1 {
+            let at = words[i / 64usize];
+            at.* = at.* or BitVec<64>.from_bit(i % 64usize);
+            dest[right].* = value;
+            right += 1usize;
+        } else {
+            dest[left].* = value;
+            left += 1usize;
+        }
+    }
+    assert(left == zeros and right == n);
+}
+
+test mixed_groups {
+    let values: Array<u32, 7> = [11, 8, 2, 7, 3, 9, 0];
+    let dest = Array<u32, 7>.from_repeat(0u32);
+    let words = Array<BitVec<64>, 1>.from_repeat(BitVec<64>.zero());
+    scatter(values.as_slice(), dest.as_slice(), words.as_slice(), 0usize, 3usize);
+    let expected: Array<u32, 7> = [8, 2, 0, 11, 7, 3, 9];
+    for i in 0usize..7usize {
+        assert(dest[i].* == expected[i].*);
+    }
+    assert(words[0usize].* == 57);
+}

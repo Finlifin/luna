@@ -1,0 +1,13 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.tests",
+    name: "gc_harness",
+    version: "0.1.0",
+    entry: "src/lib.fl",
+    implicit_prelude: false,
+    dependencies: {
+        std: { namespace: "lang.flurry" },
+        prng: { path: "../../../packages/prng" },
+        property_test: { path: "../../../packages/property_test" },
+        crypto_hash: { path: "../../../packages/crypto_hash" },
+    },
+}

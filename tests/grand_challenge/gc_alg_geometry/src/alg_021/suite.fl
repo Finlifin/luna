@@ -1,0 +1,201 @@
+use alg_021.{CircleId, Fortune, MissingEventErr, Ticket, Voronoi, VoronoiErr}
+use alg_028.PlanePoint;
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+fn point(x: i32, y: i32) -> PlanePoint = PlanePoint { x: x, y: y }
+
+pure comptime fn grid(n: u64) -> u64 {
+    let vertices = (n + 1u64) * (n + 1u64);
+    let edges = 2u64 * n * (n + 1u64);
+    vertices * 10000u64 + edges * 100u64 + n * n + 1u64
+}
+
+pub const EXPECTED: u64 = grid(2u64);
+
+fn exercise() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let pts: Array<PlanePoint, 5> = [point(-3, -3), point(-3, 3), point(3, 3), point(3, -3), point(3, 3)];
+    let diagram =
+        Voronoi<.A = A, .allocator = alloc>.try_build(pts.as_slice(), 8i32)! {
+            VoronoiErr.Empty or VoronoiErr.Bounds or VoronoiErr.Inconsistent or VoronoiErr.IndexSpace => unreachable(),
+        }!;
+    assert(diagram.verify_invariants() and diagram.count() == 4usize);
+    let graph = diagram.try_embedding()!;
+    assert(graph.verify_invariants());
+    let t = graph.topology();
+    t.vertices.as(u64) * 10000u64 + t.edges.as(u64) * 100u64 + t.faces.as(u64)
+}
+
+struct Fixture {}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(exercise<A, allocator>())
+    }
+}
+
+struct Cloud {
+    points: Array<PlanePoint, 6>,
+}
+
+impl Draw for Cloud {
+    fn draw() -> #Random !TestErr Self {
+        let pts = Array<PlanePoint, 6>.from_repeat(point(0, 0));
+        for i in 0usize..6usize {
+            pts[i].* = point(i.as(i32) * 8i32 - 24i32 + (Random()# % 8u64).as(i32), (Random()# % 49u64).as(i32) - 24i32);
+        }
+        Self { points: pts }
+    }
+}
+
+struct Swept {
+    valid: bool,
+}
+
+impl NaiveOracle<Cloud, u64> for Swept {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, c: *Cloud) -> u64 {
+        let d = Voronoi.build(c.points.as_slice(), 32i32).unwrap();
+        self.valid.* = d.verify_invariants();
+        var bits = BitVec<64>.zero();
+        for i in 0usize..d.len() {
+            let edge = d.edge(i).unwrap();
+            let a? = edge.cell else { continue; }
+            let b? = d.edge(edge.twin).unwrap().cell else { continue; }
+            let p = (d.site(a).unwrap().x + 24i32).as(usize) / 8usize;
+            let q = (d.site(b).unwrap().x + 24i32).as(usize) / 8usize;
+            bits[p * 6usize + q] = 1;
+        }
+        bits.as(u64)
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+-- Parameterize each perpendicular bisector by twice its coordinates.
+-- Clip its parameter interval by the other sites and four box walls.
+struct Interval {
+    low: f64,
+    high: f64,
+}
+
+impl Interval {
+    fn cut(*self, a: i32, b: i32) {
+        if a == 0i32 {
+            if b < 0i32 {
+                self.high.* = -f64.MAX;
+            }
+            return;
+        }
+        let x = b.as(f64) / a.as(f64);
+        if a < 0i32 {
+            self.low.* = self.low.*.max(x);
+        } else {
+            self.high.* = self.high.*.min(x);
+        }
+    }
+}
+
+struct Brute {
+    valid: bool,
+}
+
+impl NaiveOracle<Cloud, u64> for Brute {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, c: *Cloud) -> u64 {
+        var mask = BitVec<64>.zero();
+        var count = 0usize;
+        for i in 0usize..6usize {
+            for j in 0usize..i {
+                let p = c.points[i].*;
+                let q = c.points[j].*;
+                let x = p.x + q.x;
+                let y = p.y + q.y;
+                let u = p.y - q.y;
+                let v = q.x - p.x;
+                let t = Interval { low: -f64.MAX, high: f64.MAX }
+                t.cut(u, 64i32 - x);
+                t.cut(-u, 64i32 + x);
+                t.cut(v, 64i32 - y);
+                t.cut(-v, 64i32 + y);
+                for k in 0usize..6usize {
+                    let z = c.points[k].*;
+                    let a = z.x - p.x;
+                    let b = z.y - p.y;
+                    t.cut(a * u + b * v, a * (z.x + p.x - x) + b * (z.y + p.y - y));
+                }
+                if t.high > t.low {
+                    mask[6usize * i + j] = 1;
+                    mask[6usize * j + i] = 1;
+                    count += 1usize;
+                }
+            }
+        }
+        self.valid.* = count >= 5usize and count <= 12usize;
+        mask.as(u64)
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+pub fn run() -> u64 {
+    assert(Type.size_of(?Ticket) == Type.size_of(Ticket));
+    let storage = scratch_bytes(131072usize);
+    assert(check_allocators(Fixture, storage.as_slice()).unwrap() > 0usize);
+    let failure = check_oracle(Swept, Brute, Cloud, u64, .seed = 21u64, .label = "ALG-021").unwrap();
+    assert(failure matches null);
+    let value: u64 = Fixture.run();
+    assert(value == EXPECTED);
+    value
+}
+
+test four_cells_and_random_bisectors {
+    assert(run() == EXPECTED);
+}
+
+test arc_event_invalidation {
+    let pts: Array<PlanePoint, 4> = [point(0, 5), point(-4, 2), point(4, 2), point(0, 1)];
+    let f = Fortune.new(pts.as_slice()).unwrap();
+    assert(Type.size_of(CircleId<Fortune, f.ref>) == 4usize);
+    for i in 0usize..3usize {
+        assert(f.step().unwrap());
+    }
+    let ticket = f.pending<f.ref>().unwrap();
+    assert(f.valid<f.ref>(ticket));
+    assert(f.step().unwrap());
+    assert(not f.valid<f.ref>(ticket));
+    while f.step().unwrap() {}
+    assert(f.pending<f.ref>() matches error MissingEventErr.Empty);
+}
+
+test bounds_and_parallel {
+    let pts: Array<PlanePoint, 4> = [point(0, 0), point(-4, 0), point(4, 0), point(6, 0)];
+    assert(Voronoi.build(pts.as_slice(), 6i32) matches error VoronoiErr.Bounds);
+    assert(Voronoi.build(pts.as_slice().slice(0usize, 0usize).unwrap(), 7i32) matches error VoronoiErr.Empty);
+    for n in 1usize..5usize {
+        let d = Voronoi.build(pts.as_slice().slice(0usize, n).unwrap(), 7i32).unwrap();
+        assert(d.verify_invariants());
+        let t = d.embedding().topology();
+        assert(t.faces == n + 1usize and t.vertices == (n + 1usize) * 2usize);
+    }
+}
+
+test internal_grid_vertices_and_column {
+    let grid_sites = Array<PlanePoint, 25>.from_fn(|i| point((i % 5usize).as(i32) - 2i32, (i / 5usize).as(i32) - 2i32));
+    let grid_cells = Voronoi.build(grid_sites.as_slice(), 10i32).unwrap();
+    assert(grid_cells.verify_invariants() and grid_cells.len() == 120usize);
+    let graph = grid_cells.embedding();
+    assert(graph.topology().vertices == 36usize and graph.topology().faces == 26usize);
+    let vertical = Array<PlanePoint, 8>.from_fn(|i| point(0, i.as(i32)));
+    let d = Voronoi.build(vertical.as_slice(), 10i32).unwrap();
+    assert(d.verify_invariants() and d.count() == 8usize);
+}

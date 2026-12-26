@@ -1,0 +1,147 @@
+use alg_091.journal.Opcode;
+use alg_091.{Action, Event, Raft, RaftEnv, RaftErr, Role}
+use gc_harness.{AllocationCase, FailingFixedAllocator, check_allocators, scratch_bytes}
+use meta;
+use std.prelude.*;
+
+pure comptime fn reference() -> u64 {
+    let values: meta.List<u64> = [11, 42];
+    var state = 0u64;
+    for v in values {
+        state = v;
+    }
+    state * 7u64
+}
+
+pub const EXPECTED: u64 = reference();
+
+fn reliable(event: Event) -> u64 {
+    event match {
+        .clock => 100u64,
+        .delay(node) => 10u64 + node.as(u64),
+        _ => 1u64,
+    }
+}
+
+fn execute(db: *Raft<.A = A, .allocator = alloc>, action: Action) -> ![AllocErr, RaftErr] void where A :- Allocator, quote alloc: lift *A {
+    let result = db.try_step(action)# {
+        RaftEnv(event) => reliable(event),
+    }
+    assert(result!);
+    assert(db.verify_invariants());
+    var budget = 256usize;
+    while db.pending() > 0usize {
+        assert(budget > 0usize);
+        budget -= 1usize;
+        let step = db.try_step(Action.deliver(0usize))# {
+            RaftEnv(event) => reliable(event),
+        }
+        assert(step!);
+        assert(db.verify_invariants());
+    }
+}
+
+fn scenario(db: *Raft<.A = A, .allocator = alloc>) -> ![AllocErr, RaftErr] u64 where A :- Allocator, quote alloc: lift *A {
+    execute<A, alloc>(db, Action.crash(6usize))!;
+    execute<A, alloc>(db, Action.poll(2usize))!;
+    assert(db.role(2usize).unwrap() == Role.leader and db.committed() == 1usize);
+    execute<A, alloc>(db, Action.propose { node: 2usize, value: 11u64 })!;
+    execute<A, alloc>(db, Action.change { node: 2usize, mask: 127u8 })!;
+    assert(db.state(2usize).unwrap().config.fresh.unwrap() == 127u8);
+    execute<A, alloc>(db, Action.poll(2usize))!;
+    assert(db.state(2usize).unwrap().config.old == 127u8 and db.committed() == 4usize);
+    execute<A, alloc>(db, Action.compact(2usize))!;
+    execute<A, alloc>(db, Action.propose { node: 2usize, value: 42u64 })!;
+    execute<A, alloc>(db, Action.restart(6usize))!;
+    execute<A, alloc>(db, Action.poll(2usize))!;
+    assert(db.snapshot(6usize).unwrap().mark.index == 4usize and db.election_count() == 1usize);
+    var value = 0u64;
+    for i in 0usize..7usize {
+        let image = db.state(i).unwrap();
+        assert(image.mark.index == 5usize and image.config.old == 127u8 and image.config.fresh == null);
+        value += image.value;
+    }
+    value
+}
+
+fn workload() -> ![AllocErr, RaftErr] u64 where A :- Allocator, quote alloc: lift *A {
+    let db = Raft<.A = A, .allocator = alloc>.try_new(7usize, 31u8)!;
+    scenario<A, alloc>(db.ref) match {
+        value! => value,
+        error err => {
+            assert(db.verify_invariants());
+            return error err;
+        },
+    }
+}
+
+fn evaluate() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    workload<A, alloc>()! {
+        AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
+        AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
+        _ => abort(),
+    }
+}
+
+struct Fixture {}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(evaluate<A, allocator>())
+    }
+}
+
+pub fn run() -> u64 {
+    assert(Type.size_of(?Opcode) == Type.size_of(Opcode));
+    let scratch = scratch_bytes(65536usize);
+    assert(check_allocators(Fixture, scratch.as_slice()).unwrap() > 0usize);
+    oracle.compare();
+    faults.compare();
+    let actual: u64 = Fixture.run();
+    assert(actual == EXPECTED);
+    actual
+}
+
+test install_snapshot_after_growth {
+    assert(run() == 294u64);
+}
+
+fn retry(fixed: *FailingFixedAllocator, inject: bool) -> usize {
+    let db = Raft<.A = FailingFixedAllocator, .allocator = fixed>.new(5usize, 31u8)! {
+        _ => abort(),
+    }
+    execute<FailingFixedAllocator, fixed>(db.ref, Action.poll(2usize))! {
+        _ => abort(),
+    }
+    let at = fixed.requests() + 1usize;
+    let item = Action.propose { node: 2usize, value: 0xABCD_EF01_0123_4567u64 }
+    if inject {
+        -- No clock observation, persistent write or network effect may
+        -- occur before capacity is available for this entire step.
+        let failed = db.step(item)# {
+            RaftEnv(event) => abort(),
+        }
+        assert(failed matches error AllocErr.OutOfMemory);
+        assert(db.committed() == 1usize and db.pending() == 0usize and db.verify_invariants());
+    }
+    execute<FailingFixedAllocator, fixed>(db.ref, item)! {
+        _ => abort(),
+    }
+    assert(db.committed() == 2usize and db.state(2usize).unwrap().value == 0xABCD_EF01_0123_4567u64);
+    at
+}
+
+test retry_before_emitting_effects {
+    let first = scratch_bytes(32768usize);
+    let normal = FailingFixedAllocator.new(first.as_slice());
+    let index = retry(normal.ref, false);
+    assert(normal.live_allocations() == 0usize);
+    let second = scratch_bytes(32768usize);
+    let fixed = FailingFixedAllocator.new(second.as_slice(), .fail_at = index);
+    assert(retry(fixed.ref, true) == index and fixed.did_fail() and fixed.live_allocations() == 0usize);
+}

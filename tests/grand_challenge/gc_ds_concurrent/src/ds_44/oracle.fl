@@ -1,0 +1,163 @@
+use ds_44.LeftRight;
+use gc_harness.{Draw, NaiveOracle, check_oracle}
+use prng.Random;
+use property_test.TestErr;
+use std.mem.SharedRef;
+use std.prelude.*;
+
+struct Edge {
+    source: usize,
+    target: usize,
+    present: bool,
+}
+
+derive Clone, Copy for Edge;
+
+impl Edge {
+    fn apply(self, rows: *Vec<u64, .A = A, .allocator = alloc>) where A :- Allocator, quote alloc: lift *A {
+        var row = rows[self.source].*'bitvec;
+        if self.present {
+            row[self.target] = 1;
+        } else {
+            row[self.target] = 0;
+        }
+        rows[self.source].* = row.as(u64);
+    }
+}
+
+fn empty() -> !AllocErr Vec<u64, .A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    let graph = Vec<u64, .A = A, .allocator = alloc>.try_with_capacity(8usize)!;
+    for i in 0usize..8usize {
+        graph.try_push(0u64)!;
+    }
+    graph
+}
+
+fn traverse(view: SharedRef<Vec<u64, .A = A, .allocator = alloc>>, start: usize) -> u64 where A :- Allocator, quote alloc: lift *A {
+    -- SAFETY: the reader cohort pins these rows for the whole callback.
+    -- Only copy values through Vec.get; do not mutate or retain a pointer.
+    let rows = unsafe { view.as_ptr() }
+    var pending = BitVec<64>.from_bit(start);
+    var seen = BitVec<64>.zero();
+    while pending.any() {
+        let v = pending.trailing_zeros().as(usize);
+        seen[v] = 1;
+        pending = (pending or rows.get(v).unwrap()'bitvec) and not seen;
+    }
+    seen.as(u64)
+}
+
+struct Change {
+    edge: Edge,
+    cancel: bool,
+    start: usize,
+}
+
+impl Draw for Change {
+    fn draw() -> #Random !TestErr Self {
+        Self {
+            edge: Edge { source: (Random()# % 8u64).as(usize), target: (Random()# % 8u64).as(usize), present: Random()# % 2u64 == 0u64 },
+            cancel: Random()# % 7u64 == 0u64,
+            start: (Random()# % 8u64).as(usize),
+        }
+    }
+}
+
+struct Answer {
+    before: u64,
+    after: u64,
+    version: u64,
+}
+
+derive Clone, Copy, Eq for Answer;
+
+struct Replicated {
+    db: LeftRight<Vec<u64>>,
+}
+
+impl NaiveOracle<Change, Answer> for Replicated {
+    fn initial() -> Self = Self { db: LeftRight<Vec<u64>>.new(empty<DefaultAllocator, DefaultAllocator.default>().unwrap()) }
+
+    fn apply(*self, item: *Change) -> Answer {
+        let db = self.db;
+        let start = item.start.*;
+        let edge = item.edge.*;
+        let tx = db.begin<db>();
+
+        -- A reader does not wait for a writer holding an odd sequence.
+        let before: u64 = db.read(|view| traverse<DefaultAllocator, DefaultAllocator.default>(view, start));
+        if item.cancel.* {
+            db.abort_write<db>(tx);
+        } else {
+            db.commit<db>(tx, |rows| edge.apply<DefaultAllocator, DefaultAllocator.default>(rows));
+        }
+        let after: u64 = db.read(|view| traverse<DefaultAllocator, DefaultAllocator.default>(view, start));
+        Answer { before: before, after: after, version: db.stable_version().unwrap() }
+    }
+
+    fn verify_invariants(*self) -> bool = self.db.verify_invariants();
+}
+
+struct Warshall {
+    rows: Array<u8, 8>,
+    version: u64,
+}
+
+impl Warshall {
+    fn closure(*self) -> Array<u8, 8> {
+        let all = self.rows.*;
+        for i in 0usize..8usize {
+            all[i].* = (all[i].*'bitvec or BitVec<8>.from_bit(i)).as(u8);
+        }
+        for k in 0usize..8usize {
+            for i in 0usize..8usize {
+                if all[i].*'bitvec[k] == 1 {
+                    all[i].* = (all[i].*'bitvec or all[k].*'bitvec).as(u8);
+                }
+            }
+        }
+        all
+    }
+
+    fn reach(*self, root: usize) -> u64 {
+        let all = self.closure();
+        all[root].*.as(u64)
+    }
+}
+
+impl NaiveOracle<Change, Answer> for Warshall {
+    fn initial() -> Self = Self { rows: Array<u8, 8>.from_repeat(0u8), version: 0u64 }
+
+    fn apply(*self, item: *Change) -> Answer {
+        let before = self.reach(item.start.*);
+        if not item.cancel.* {
+            let e = item.edge.*;
+            let prior = self.rows[e.source].*'bitvec;
+            let target = BitVec<8>.from_bit(e.target);
+            self.rows[e.source].* = if e.present { (prior or target).as(u8) } else { (prior and not target).as(u8) }
+            self.version.* += 1u64;
+        }
+        Answer { before: before, after: self.reach(item.start.*), version: self.version.* }
+    }
+
+    fn verify_invariants(*self) -> bool {
+        let all = self.closure();
+        for i in 0usize..8usize {
+            let reachable = all[i].*'bitvec;
+            if reachable[i] != 1 or (self.rows[i].*'bitvec and not reachable).any() {
+                return false;
+            }
+            for j in 0usize..8usize {
+                if reachable[j] == 1 and (all[j].*'bitvec and not reachable).any() {
+                    return false;
+                }
+            }
+        }
+        true
+    }
+}
+
+fn compare() {
+    let failure = check_oracle(Replicated, Warshall, Change, Answer, .label = "DS-44", .seed = 44u64).unwrap();
+    assert(failure matches null);
+}

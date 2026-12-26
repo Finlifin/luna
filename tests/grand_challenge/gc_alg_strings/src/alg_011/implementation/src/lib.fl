@@ -1,0 +1,389 @@
+use std.prelude.*;
+
+{-
+    SA-IS. Symbols 1..256 encode every byte, including NUL. Only the
+    appended terminal has rank zero. Reduced texts retain this invariant.
+    Optional suffix positions distinguish empty slots during induction.
+-}
+^attrs.layout.base_type(u64)
+^attrs.layout.width(64)
+^attrs.layout.discrete_tag
+pub enum Suffix {
+    at: 0..0xFFFF_FFFF_FFFF_FFFF,
+}
+
+impl Clone for Suffix {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for Suffix {}
+
+impl Suffix {
+    pure fn index(self) -> usize = self'bitvec.as(usize);
+}
+
+pure fn word_count(n: usize) -> count: usize
+where
+    requires n > 0usize,
+    ensures count >= 1usize and count <= n,
+{
+    (n - 1usize) / 64usize + 1usize
+}
+
+struct Types {
+    words: Slice<BitVec<64>>,
+}
+
+derive Clone, Copy for Types;
+
+impl AsCell for Types {
+    spec fn as_cell(self) -> MemoryView = self.words;
+}
+
+impl Types {
+    fn small(self, i: usize) -> bool {
+        (self.words[i / 64usize].* and BitVec<64>.from_bit(i % 64usize)).any()
+    }
+
+    fn lms(self, i: usize) -> bool = i > 0usize and self.small(i) and not self.small(i - 1usize);
+
+    fn mark(self, i: usize) {
+        let word = self.words[i / 64usize];
+        word.* = word.* or BitVec<64>.from_bit(i % 64usize);
+    }
+
+    fn classify(self, text: Slice<usize>)
+    where
+        outcomes read(text) and modify(self) and system(),
+    {
+        let n = text.len();
+        for i in 0usize..word_count(n) {
+            self.words[i].* = BitVec<64>.zero();
+        }
+        var i = n - 1usize;
+        self.mark(i);
+        while i > 0usize {
+            i -= 1usize;
+            let a = text[i].*;
+            let b = text[i + 1usize].*;
+            if a < b or (a == b and self.small(i + 1usize)) {
+                self.mark(i);
+            }
+        }
+    }
+
+    -- Both endpoints belong to an LMS substring. The unique terminal
+    -- distinguishes unequal lengths without reading past the input.
+    fn equal_lms(self, text: Slice<usize>, a: usize, b: usize) -> bool {
+        var d = 0usize;
+        while d < text.len() {
+            let x = a + d;
+            let y = b + d;
+            return false while text[x].* != text[y].* or self.small(x) != self.small(y);
+            if d > 0usize and (self.lms(x) or self.lms(y)) {
+                return self.lms(x) and self.lms(y);
+            }
+            d += 1usize;
+        }
+        false
+    }
+}
+
+enum Boundary {
+    head,
+    tail,
+}
+
+-- Bucket tails are exclusive. Only the active alphabet is cleared.
+fn reset(text: Slice<usize>, cursor: Slice<usize>, side: Boundary)
+where
+    outcomes read(text) and modify(cursor) and system(),
+{
+    for i in 0usize..cursor.len() {
+        cursor[i].* = 0usize;
+    }
+    for i in 0usize..text.len() {
+        cursor[text[i].*].* += 1usize;
+    }
+    var total = 0usize;
+    for c in 0usize..cursor.len() {
+        let start = total;
+        total += cursor[c].*;
+        cursor[c].* = side match {
+            .head => start,
+            .tail => total,
+        }
+    }
+}
+
+-- Each column is independently owned. Subranges carry the lifetime of
+-- their buffer and cannot overlap another column during induction.
+fn region(values: *Vec<usize, .A = A, .allocator = alloc>, start: usize, count: usize) -> &values.buffer() Slice<usize>
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    outcomes read(values) and system(),
+{
+    let storage = values.as_slice();
+    storage.slice(start, start + count).unwrap()
+}
+
+struct Frame {
+    start: usize,
+    size: usize,
+    next: usize,
+    first: usize,
+    alphabet: usize,
+}
+
+derive Clone, Copy for Frame;
+
+fn induce(
+    symbols: *Vec<usize, .A = A, .allocator = alloc>,
+    sequence: *Vec<usize, .A = A, .allocator = alloc>,
+    buckets: *Vec<usize, .A = A, .allocator = alloc>,
+    frame: Frame,
+    begin: usize,
+    count: usize,
+    sa: Slice<?Suffix>,
+    types: Types,
+)
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    requires separated(symbols.buffer(), buckets.buffer()),
+    requires separated(sequence.buffer(), buckets.buffer()),
+{
+    let text = region(symbols, frame.start, frame.size);
+    let order = region(sequence, begin, count);
+    let cursor = region(buckets, 0usize, frame.alphabet);
+    sa.fill(null);
+    reset(text, cursor, .tail);
+    var j = order.len();
+    while j > 0usize {
+        j -= 1usize;
+        let p = order[j].*;
+        let tail = cursor[text[p].*];
+        tail.* -= 1usize;
+        sa[tail.*].* = Suffix.at(p.as(u64));
+    }
+    reset(text, cursor, .head);
+    for i in 0usize..sa.len() {
+        let suffix? = sa[i].* else { continue; }
+        continue while suffix.index() == 0usize;
+        let p = suffix.index() - 1usize;
+        continue while types.small(p);
+        let head = cursor[text[p].*];
+        sa[head.*].* = Suffix.at(p.as(u64));
+        head.* += 1usize;
+    }
+    reset(text, cursor, .tail);
+    var i = sa.len();
+    while i > 0usize {
+        i -= 1usize;
+        let suffix? = sa[i].* else { continue; }
+        continue while suffix.index() == 0usize;
+        let p = suffix.index() - 1usize;
+        continue while not types.small(p);
+        let tail = cursor[text[p].*];
+        tail.* -= 1usize;
+        sa[tail.*].* = Suffix.at(p.as(u64));
+    }
+}
+
+-- Only the initialized prefix of this frame is visible to the inducer.
+fn collect_lms(
+    bits: *Vec<BitVec<64>, .A = A, .allocator = alloc>,
+    positions: *Vec<usize, .A = A, .allocator = alloc>,
+    frame: Frame,
+) -> &positions.buffer() Slice<usize>
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    requires separated(positions.buffer(), bits.buffer()),
+    outcomes read(bits, bits.buffer(), positions) and modify(positions.buffer()) and system(),
+{
+    let types = Types { words: bits.as_slice() }
+    var m = 0usize;
+    for i in 1usize..frame.size {
+        if types.lms(i) {
+            positions[frame.first + m].* = i;
+            m += 1usize;
+        }
+    }
+    region(positions, frame.first, m)
+}
+
+fn name_lms(
+    text: Slice<usize>,
+    sa: Slice<?Suffix>,
+    types: Types,
+    positions: *Vec<usize, .A = A, .allocator = alloc>,
+    reduced: *Vec<usize, .A = A, .allocator = alloc>,
+    frame: Frame,
+    count: usize,
+) -> usize
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    requires separated(positions.buffer(), reduced.buffer()),
+{
+    let lms = region(positions, frame.first, count);
+    let names = region(reduced, frame.next, (frame.size + 1usize) / 2usize);
+    var previous: ?usize = null;
+    var rank = 0usize;
+    for i in 0usize..sa.len() {
+        let p = sa[i].*.unwrap().index();
+        continue while not types.lms(p);
+        if previous is q? do {
+            if not types.equal_lms(text, q, p) {
+                rank += 1usize;
+            }
+        }
+        names[p / 2usize].* = rank;
+        previous = p;
+    }
+
+    -- LMS positions are nonadjacent. The i-th position is at least 2i+1,
+    -- so writing the compacted name cannot clobber an unread value.
+    for i in 0usize..lms.len() {
+        names[i].* = names[lms[i].* / 2usize].*;
+    }
+    rank + 1usize
+}
+
+{-
+    Alternate the symbol and reduced-text columns at each recursion.
+    A child writes only past its parent's live text. The bounds are
+    n + n/4 + ... < 4n/3 and ceil(n/2) + ceil(n/8) + ... <= n.
+    Positions occupy n/2 + n/4 + ... <= n. The same SA prefix, bucket
+    cursors and bit planes serve every level without further allocation.
+-}
+fn solve(
+    symbols: *Vec<usize, .A = A, .allocator = alloc>,
+    reduced: *Vec<usize, .A = A, .allocator = alloc>,
+    positions: *Vec<usize, .A = A, .allocator = alloc>,
+    buckets: *Vec<usize, .A = A, .allocator = alloc>,
+    frame: Frame,
+    sa: Slice<?Suffix>,
+    bits: *Vec<BitVec<64>, .A = A, .allocator = alloc>,
+)
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    requires separated(symbols.buffer(), reduced.buffer()),
+    requires separated(symbols.buffer(), positions.buffer()),
+    requires separated(symbols.buffer(), buckets.buffer()),
+    requires separated(reduced.buffer(), positions.buffer()),
+    requires separated(reduced.buffer(), buckets.buffer()),
+    requires separated(positions.buffer(), buckets.buffer()),
+    requires separated(positions.buffer(), bits.buffer()),
+{
+    let n = frame.size;
+    if n == 1usize {
+        sa[0usize].* = Suffix.at(0u64);
+        return;
+    }
+    let text = region(symbols, frame.start, n);
+    let types = Types { words: bits.as_slice() }
+    types.classify(text);
+    let lms = collect_lms(bits, positions, frame);
+    let m = lms.len();
+    induce(symbols, positions, buckets, frame, frame.first, m, sa, types);
+    let classes = name_lms(text, sa, types, positions, reduced, frame, m);
+    if classes == m {
+        -- The inverse permutation goes directly into the shared SA prefix.
+        for i in 0usize..m {
+            let name = reduced[frame.next + i].*;
+            sa[name].* = Suffix.at(i.as(u64));
+        }
+    } else {
+        let child = Frame { start: frame.next, size: m, next: frame.start + n, first: frame.first + m, alphabet: classes }
+        solve(reduced, symbols, positions, buckets, child, sa.slice(0usize, m).unwrap(), bits);
+        let parent_types = Types { words: bits.as_slice() }
+        parent_types.classify(text);
+    }
+
+    -- No reduced names are read after this point. Reuse them for the
+    -- ordered LMS positions, leaving the unsorted position column intact.
+    for i in 0usize..m {
+        reduced[frame.next + i].* = lms[sa[i].*.unwrap().index()].*;
+    }
+    let restored = Types { words: bits.as_slice() }
+    induce(symbols, reduced, buckets, frame, frame.next, m, sa, restored);
+}
+
+-- A permutation is sorted iff each adjacent (byte, successor rank) pair
+-- increases strictly. Rank zero denotes the empty suffix.
+pub fn verify_invariants(input: Slice<u8>, order: Slice<usize>, comptime capacity: Integer) -> bool {
+    let n = input.len();
+    let ranks = Array<usize, capacity>.from_repeat(0usize);
+    return false while order.len() != n or capacity.as(usize) < n;
+    for i in 0usize..n {
+        let p = order[i].*;
+        return false while p >= n or ranks[p].* != 0usize;
+        ranks[p].* = i + 1usize;
+    }
+    for i in 1usize..n {
+        let a = order[i - 1usize].*;
+        let b = order[i].*;
+        return false while input[a].* > input[b].*;
+        if input[a].* == input[b].* {
+            let x = if a + 1usize == n { 0usize } else { ranks[a + 1usize].* }
+            let y = if b + 1usize == n { 0usize } else { ranks[b + 1usize].* }
+            return false while x >= y;
+        }
+    }
+    true
+}
+
+fn filled(count: usize, value: T) -> !AllocErr Vec<T, .A = A, .allocator = alloc>
+where
+    T :- Copy,
+    A :- Allocator,
+    quote alloc: lift *A,
+{
+    let values = Vec<T, .A = A, .allocator = alloc>.try_with_capacity(count)!;
+    for i in 0usize..count {
+        values.try_push(value)!;
+    }
+    values
+}
+
+pub fn try_suffix_array(input: Slice<u8>) -> !AllocErr Vec<usize, .A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    let n = input.len().checked_add(1usize).ok_or(AllocErr.InvalidLayout)!;
+    let capacity = n.checked_add(n / 2usize).ok_or(AllocErr.InvalidLayout)!;
+    let text = filled<usize, A, allocator>(capacity, 0usize)!;
+    for i in 0usize..input.len() {
+        text[i].* = input[i].*.as(usize) + 1usize;
+    }
+    let sa = filled<?Suffix, A, allocator>(n, null)!;
+    let reduced = filled<usize, A, allocator>(n, 0usize)!;
+    let positions = filled<usize, A, allocator>(n, 0usize)!;
+    let bits = filled<BitVec<64>, A, allocator>(word_count(n), BitVec<64>.zero())!;
+    let buckets = filled<usize, A, allocator>((n / 2usize).max(257usize), 0usize)!;
+    let frame = Frame { start: 0usize, size: n, next: 0usize, first: 0usize, alphabet: 257usize }
+    solve(text.ref, reduced.ref, positions.ref, buckets.ref, frame, sa.as_slice(), bits.ref);
+    assert(sa[0usize].*.unwrap().index() == input.len());
+    text.truncate(input.len());
+    for i in 0usize..input.len() {
+        text[i].* = sa[i + 1usize].*.unwrap().index();
+    }
+    text
+}
+
+pub fn suffix_array(input: Slice<u8>) -> !DecideAllocErr(allocator) Vec<usize, .A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    deliver_alloc<allocator>(try_suffix_array<.A = A, .allocator = allocator>(input))
+}
+
+pub use baked.bake;

@@ -1,0 +1,596 @@
+pub use suite.{EXPECTED, run}
+use meta;
+use soa_kit.{SoaRecord, SoaVec}
+use std.mem.Id;
+use std.prelude.*;
+
+-- The cached measure must be commutative so reversals and rake order
+-- preserve its value. Query handlers may choose how to combine both parts.
+pub trait Monoid {
+    pure fn zero() -> u64;
+    pure fn join(x: u64, y: u64) -> u64;
+
+    ^attrs.comptime_phase
+    pure comptime fn fold(data: meta.List<u64>) -> u64;
+}
+
+pub struct Total {}
+
+impl Monoid for Total {
+    pure fn zero() -> u64 = 0u64;
+    pure fn join(x: u64, y: u64) -> u64 = x + y;
+}
+
+comptime impl Monoid for Total {
+    pure comptime fn fold(data: meta.List<u64>) -> u64 {
+        var sum = 0u64;
+        for x in data {
+            sum += x;
+        }
+        sum
+    }
+}
+
+pub effect MergeCluster(spine: u64, fringe: u64) -> u64;
+
+pub struct ClusterId where T, quote owner: *T {
+    private index: usize,
+}
+
+impl Clone for ClusterId<T, owner> where T, quote owner: *T {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for ClusterId<T, owner> where T, quote owner: *T {}
+
+struct Cluster {
+    a: usize,
+    b: usize,
+    length: usize,
+    near: usize,
+    far: usize,
+    diameter: usize,
+    size: usize,
+    path: u64,
+    off: u64,
+    peak: usize,
+    branch: usize,
+}
+
+derive Clone, Copy, Eq for Cluster;
+
+impl Cluster {
+    fn point(id: usize, v: u64, zero: u64) -> Self =
+        Self { a: id, b: id, length: 0usize, near: 0usize, far: 0usize, diameter: 0usize, size: 1usize, path: v, off: zero, peak: 0usize, branch: id }
+
+    fn reverse(self) -> Self {
+        var c = self;
+        c.a = self.b;
+        c.b = self.a;
+        c.near = self.far;
+        c.far = self.near;
+        if c.length > 0usize {
+            c.branch = c.a;
+        }
+        c
+    }
+}
+
+struct Parts {
+    left: Cluster,
+    right: Cluster,
+}
+
+derive Clone, Copy for Parts;
+
+struct Join {
+    parts: Parts,
+    edge: bool,
+    side: bool,
+}
+
+enum Rule {
+    base_edge,
+    rake_cluster,
+    compress_cluster,
+}
+
+derive Clone, Copy, Eq for Rule;
+pure comptime fn Payload(tag: Symbol) -> Type = Parts;
+
+impl VariantPatternView for Join {
+    assoc Tag: Type = Rule;
+    assoc View: pure comptime fn(Symbol) -> Type = Payload;
+
+    fn variant_pattern_view_tag(*self) -> Rule {
+        if self.edge.* {
+            .base_edge
+        } else if self.side.* {
+            .rake_cluster
+        } else {
+            .compress_cluster
+        }
+    }
+
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) = self.parts.*;
+}
+
+-- A merge descriptor consists entirely of detached summary values.
+unsafe impl StableVariantPatternView for Join {}
+
+fn merge(x: Cluster, y: Cluster, edge: bool, side: bool) -> Cluster where M :- Monoid {
+    let op = Join { parts: Parts { left: x, right: y }, edge: edge, side: side }
+    op match {
+        .base_edge(p) => {
+            let zero = M.as(Monoid).zero();
+            Cluster {
+                a: p.left.b,
+                b: p.right.a,
+                length: 1usize,
+                near: 1usize,
+                far: 1usize,
+                diameter: 1usize,
+                size: 0usize,
+                path: zero,
+                off: zero,
+                peak: 0usize,
+                branch: p.right.a,
+            }
+        },
+        .compress_cluster(p) => {
+            let l = p.left;
+            let r = p.right;
+            assert(l.b == r.a);
+            Cluster {
+                a: l.a,
+                b: r.b,
+                length: l.length + r.length,
+                near: l.near.max(l.length + r.near),
+                far: r.far.max(r.length + l.far),
+                diameter: l.diameter.max(r.diameter).max(l.far + r.near),
+                size: l.size + r.size,
+                path: M.as(Monoid).join(l.path, r.path),
+                off: M.as(Monoid).join(l.off, r.off),
+                peak: 0usize,
+                branch: l.a,
+            }
+        },
+        .rake_cluster(p) => {
+            let l = p.left;
+            let r = p.right;
+            assert(l.a == r.a and l.a == l.b and r.a == r.b);
+            let height = l.near.max(r.near);
+            Cluster {
+                a: l.a,
+                b: l.b,
+                length: 0usize,
+                near: height,
+                far: height,
+                diameter: l.diameter.max(r.diameter).max(l.near + r.near),
+                size: l.size + r.size,
+                path: l.path,
+                off: M.as(Monoid).join(l.off, r.off),
+                peak: l.peak.max(r.peak),
+                branch: if l.peak >= r.peak { l.branch } else { r.branch },
+            }
+        },
+    }
+}
+
+fn connect(x: Cluster, y: Cluster) -> Cluster where M :- Monoid {
+    let edge = merge<M>(x, y, true, false);
+    let first = merge<M>(x, edge, false, false);
+    merge<M>(first, y, false, false)
+}
+
+struct Links {
+    up: ?usize,
+    l: ?usize,
+    r: ?usize,
+    owner: ?usize,
+    bag: ?usize,
+    anchor: ?usize,
+    rev: bool,
+}
+
+derive Clone, Copy, SoaRecord for Links;
+
+impl Links {
+    fn empty() -> Self = Self { up: null, l: null, r: null, owner: null, bag: null, anchor: null, rev: false }
+}
+
+pub struct TopTree
+where
+    M :- Monoid,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private links: SoaVec<Links, .A = A, .allocator = allocator>,
+    private local: Vec<Cluster, .A = A, .allocator = allocator>,
+    private sums: Vec<Cluster, .A = A, .allocator = allocator>,
+    private stack: Vec<usize, .A = A, .allocator = allocator>,
+    private n: usize,
+}
+
+impl TopTree<M, .A = A, .allocator = alloc>
+where
+    M :- Monoid,
+    A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn build(values: Slice<u64>) -> !DecideAllocErr(alloc) Self = deliver_alloc<alloc>(Self.try_build(values));
+
+    pub fn try_build(values: Slice<u64>) -> !AllocErr Self {
+        let n = values.len();
+        return error AllocErr.InvalidLayout while n > 0x3FFF_FFFFusize;
+        let links = SoaVec<Links, .A = A, .allocator = alloc>.new();
+        links.try_reserve(2usize * n)!;
+        let atoms = Vec<Cluster, .A = A, .allocator = alloc>.try_with_capacity(2usize * n)!;
+        let sums = Vec<Cluster, .A = A, .allocator = alloc>.try_with_capacity(2usize * n)!;
+        let stack = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        for i in 0usize..(2usize * n) {
+            let c = Cluster.point(i, values[i % n].*, M.as(Monoid).zero());
+            links.try_push(Links.empty())!;
+            atoms.try_push(c)!;
+            sums.try_push(c)!;
+            if i < n {
+                stack.try_push(0usize)!;
+            }
+        }
+        Self { links: links, local: atoms, sums: sums, stack: stack, n: n }
+    }
+
+    pub fn vertex(*self, id: usize) -> ?ClusterId<Self, owner>
+    where
+        quote owner: *TopTree<M, .A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        return null while id >= self.n.*;
+        ClusterId<Self, owner> { index: id }
+    }
+
+    fn row(*self, i: usize) -> Links = self.links.get(i).unwrap();
+    fn sum(*self, i: usize) -> Cluster = self.sums[i].*;
+
+    fn up(*self, x: ?usize, p: ?usize) {
+        if x != null {
+            self.links.col_ptr(.up, x).unwrap().* = p;
+        }
+    }
+
+    fn point(*self, i: usize) -> Cluster {
+        let c = self.local[i].*;
+        let bag = self.row(i).bag;
+        if bag == null { c } else { merge<M>(c, self.sum(bag), false, true) }
+    }
+
+    fn recompute(*self, i: usize) -> Cluster {
+        let n = self.row(i);
+        var c = self.point(i);
+        if n.l != null {
+            let l = self.sum(n.l.unwrap());
+            if i < self.n.* {
+                c = connect<M>(if n.rev { l.reverse() } else { l }, c);
+            } else {
+                c = merge<M>(l, c, false, true);
+            }
+        }
+        if n.r != null {
+            let r = self.sum(n.r.unwrap());
+            if i < self.n.* {
+                c = connect<M>(c, if n.rev { r.reverse() } else { r });
+            } else {
+                c = merge<M>(c, r, false, true);
+            }
+        }
+        c
+    }
+
+    fn pull(*self, i: usize) {
+        let c = self.recompute(i);
+        self.sums[i].* = c;
+    }
+
+    fn flip(*self, index: ?usize) {
+        let i? = index else { return; }
+        let n = self.row(i);
+        self.links.col_ptr(.l, i).unwrap().* = n.r;
+        self.links.col_ptr(.r, i).unwrap().* = n.l;
+        self.links.col_ptr(.rev, i).unwrap().* = not n.rev;
+        self.sums[i].* = self.sum(i).reverse();
+    }
+
+    fn push(*self, i: usize) {
+        let n = self.row(i);
+        if n.rev {
+            self.flip(n.l);
+            self.flip(n.r);
+            self.links.col_ptr(.rev, i).unwrap().* = false;
+        }
+    }
+
+    fn child(*self, p: usize, x: ?usize, right: bool) {
+        if right {
+            self.links.col_ptr(.r, p).unwrap().* = x;
+        } else {
+            self.links.col_ptr(.l, p).unwrap().* = x;
+        }
+        self.up(x, p);
+    }
+
+    fn rotate(*self, x: usize) {
+        let n = self.row(x);
+        let p = n.up.unwrap();
+        let q = self.row(p);
+        let right = q.r == x;
+        if q.up == null {
+            if q.owner != null {
+                let key = self.n.* + self.sum(p).a;
+                self.links.col_ptr(.anchor, key).unwrap().* = x;
+            }
+            self.up(x, null);
+            self.links.col_ptr(.owner, x).unwrap().* = q.owner;
+            self.links.col_ptr(.owner, p).unwrap().* = null;
+        } else {
+            self.child(q.up.unwrap(), x, self.row(q.up.unwrap()).r == p);
+        }
+        self.child(p, if right { n.l } else { n.r }, right);
+        self.child(x, p, not right);
+        self.pull(p);
+        self.pull(x);
+    }
+
+    fn splay(*self, x: usize) {
+        var path: ?usize = x;
+        var len = 0usize;
+        while path != null {
+            let current = path.unwrap();
+            self.stack[len].* = current;
+            len += 1usize;
+            path = self.row(current).up;
+        }
+        while len > 0usize {
+            len -= 1usize;
+            self.push(self.stack[len].*);
+        }
+        while self.row(x).up != null {
+            let p = self.row(x).up.unwrap();
+            let g = self.row(p).up;
+            if g != null {
+                let same = self.row(g).r == p == (self.row(p).r == x);
+                self.rotate(if same { p } else { x });
+            }
+            self.rotate(x);
+        }
+    }
+}
+
+impl TopTree<M, .A = A, .allocator = alloc>
+where
+    M :- Monoid,
+    A :- Allocator,
+    quote alloc: lift *A,
+{
+    fn raked(*self, p: usize, x: usize) -> Cluster {
+        let c = self.sum(x);
+        let edge = merge<M>(self.local[p].*, c, true, false);
+        let t = merge<M>(edge, c, false, false);
+        Cluster {
+            a: p,
+            b: p,
+            length: 0usize,
+            near: t.near,
+            far: t.near,
+            diameter: t.diameter,
+            size: t.size,
+            path: M.as(Monoid).zero(),
+            off: M.as(Monoid).join(t.path, t.off),
+            peak: t.size,
+            branch: c.a,
+        }
+    }
+
+    -- Replace the promoted path's rake leaf with the demoted one.
+    -- The rake tree uses the branch's first vertex as its stable slot.
+    fn exchange(*self, p: usize, old: ?usize, tail: ?usize) {
+        var left = self.row(p).bag;
+        var right: ?usize = null;
+        if tail != null {
+            let key = self.n.* + self.sum(tail).a;
+            self.splay(key);
+            let n = self.row(key);
+            left = n.l;
+            right = n.r;
+            self.up(left, null);
+            self.up(right, null);
+            let restored = self.links.set(key, Links.empty());
+            assert(restored);
+            self.sums[key].* = self.local[key].*;
+            self.links.col_ptr(.owner, tail).unwrap().* = null;
+        }
+        var root = left;
+        if old != null {
+            self.up(old, null);
+            self.links.col_ptr(.owner, old).unwrap().* = p;
+            let key = self.n.* + self.sum(old).a;
+            root = key;
+            let side = self.raked(p, old);
+            self.local[key].* = side;
+            self.links.col_ptr(.anchor, key).unwrap().* = old;
+            self.child(key, left, false);
+            self.child(key, right, true);
+            self.pull(key);
+        } else if left == null {
+            root = right;
+        } else if right != null {
+            var key = left;
+            while self.row(key).r != null {
+                key = self.row(key).r.unwrap();
+            }
+            self.splay(key);
+            self.child(key, right, true);
+            self.pull(key);
+            root = key;
+        }
+        self.links.col_ptr(.bag, p).unwrap().* = root;
+    }
+
+    fn expose(*self, id: usize) {
+        var path: ?usize = id;
+        var tail: ?usize = null;
+        while path != null {
+            let x = path.unwrap();
+            self.splay(x);
+            let n = self.row(x);
+            self.exchange(x, n.r, tail);
+            self.child(x, tail, true);
+            self.pull(x);
+            tail = x;
+            path = n.owner;
+        }
+        self.splay(id);
+    }
+
+    fn root(*self, x: usize) -> usize {
+        self.expose(x);
+        self.sum(x).a
+    }
+
+    pub fn link(*self, a: ClusterId<Self, owner>, b: ClusterId<Self, owner>) -> bool
+    where
+        quote owner: *TopTree<M, .A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        return false while self.root(a.index) == self.root(b.index);
+        self.expose(a.index);
+        self.flip(a.index);
+        self.exchange(b.index, a.index, null);
+        self.pull(b.index);
+        true
+    }
+
+    fn remove(*self, p: usize, c: usize) -> bool {
+        self.expose(c);
+        let l = self.row(c).l;
+        return false while l == null or self.sum(l.unwrap()).b != p;
+        self.up(l, null);
+        self.child(c, null, false);
+        self.pull(c);
+        true
+    }
+
+    pub fn cut(*self, a: ClusterId<Self, owner>, b: ClusterId<Self, owner>) -> bool
+    where
+        quote owner: *TopTree<M, .A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        self.remove(a.index, b.index) or self.remove(b.index, a.index)
+    }
+
+    pub fn replace(*self, a: ClusterId<Self, owner>, value: u64)
+    where
+        quote owner: *TopTree<M, .A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        self.expose(a.index);
+        self.local[a.index].path.* = value;
+        self.pull(a.index);
+    }
+
+    pub fn subtree(*self, a: ClusterId<Self, owner>) -> u64
+    where
+        quote owner: *TopTree<M, .A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        self.expose(a.index);
+        let c = self.point(a.index);
+        M.as(Monoid).join(c.path, c.off)
+    }
+
+    pub fn diameter(*self, a: ClusterId<Self, owner>) -> usize
+    where
+        quote owner: *TopTree<M, .A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        self.expose(a.index);
+        self.sum(a.index).diameter
+    }
+
+    pub fn fold(*self, a: ClusterId<Self, owner>, b: ClusterId<Self, owner>) -> #MergeCluster ?u64
+    where
+        quote owner: *TopTree<M, .A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        let root = self.root(a.index);
+        return null while root != self.root(b.index);
+        self.expose(a.index);
+        self.flip(a.index);
+        self.expose(b.index);
+        let c = self.sum(b.index);
+        self.expose(root);
+        self.flip(root);
+        MergeCluster(c.path, c.off)#
+    }
+
+    pub fn centroid(*self, a: ClusterId<Self, owner>) -> usize
+    where
+        quote owner: *TopTree<M, .A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        self.expose(a.index);
+        let full = self.sum(a.index).size;
+        let half = full / 2usize;
+        var left = 0usize;
+        var right = 0usize;
+        var x = a.index;
+        while true {
+            self.push(x);
+            let n = self.row(x);
+            let l = if n.l == null { left } else { left + self.sum(n.l.unwrap()).size }
+            let r = if n.r == null { right } else { right + self.sum(n.r.unwrap()).size }
+            if l > half {
+                right = full - l;
+                x = n.l.unwrap();
+            } else if r > half {
+                left = full - r;
+                x = n.r.unwrap();
+            } else {
+                let c = self.point(x);
+                break while c.peak <= half;
+                x = self.row(self.n.* + c.branch).anchor.unwrap();
+                left = full - c.peak;
+                right = 0usize;
+            }
+        }
+        self.expose(x);
+        if full % 2usize == 0usize {
+            let parent = self.row(x).l;
+            if parent != null and self.sum(parent.unwrap()).size == half {
+                return x.min(self.sum(parent).b);
+            }
+            let c = self.point(x);
+            if c.peak == half {
+                return x.min(c.branch);
+            }
+        }
+        x
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        var count = 0usize;
+        for x in 0usize..self.sums.len() {
+            let n = self.row(x);
+            return false while self.sum(x) != self.recompute(x);
+            return false while n.l != null and self.row(n.l.unwrap()).up != x;
+            return false while n.r != null and self.row(n.r.unwrap()).up != x;
+            if n.owner != null {
+                let key = self.n.* + self.sum(x).a;
+                return false while n.up != null or self.row(key).anchor != x or self.raked(n.owner.unwrap(), x) != self.local[key].*;
+            } else if x < self.n.* and n.up == null {
+                count += self.sum(x).size;
+            }
+        }
+        count == self.n.*
+    }
+}

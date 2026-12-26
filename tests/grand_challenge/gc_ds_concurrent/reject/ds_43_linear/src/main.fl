@@ -1,0 +1,8 @@
+use gc_ds_concurrent.SplitMap;
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let map = SplitMap.new(1usize, 2usize);
+    let prepared = map.prepare(11u64, 2u64);
+    0i32
+}

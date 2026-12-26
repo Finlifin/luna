@@ -1,0 +1,35 @@
+pub use alg_061.{Braun, Origin, Ssa, SsaErr, SsaName, Statement}
+pub use alg_062.{Arc, Facts, Motion, MotionErr, Placement}
+pub use alg_063.{Andersen, ConstraintKind, Inclusion, PointerId}
+pub use alg_064.{FlowNode, Micro, Reach, Table, Transfer}
+pub use alg_065.{Affine, Iteration, Nest, ReadOffset, Schedule, ScheduleErr}
+pub use alg_066.{Access, Allocation, CopyPlan, Move, Reg, RegErr, SplitPlan, Use, Value}
+pub use alg_067.{Dependency, Issue, LoopCode, Operation, Pipeline, Section, SmsErr, issue}
+pub use alg_068.{Branch, Forest, NodeId, Rule, SymbolId}
+pub use alg_069.{Ast, AstId, ParseErr, Parser}
+pub use alg_070.{Goal, Inst, Synthesis, Target}
+use gc_harness.{Digest256, expected_digest, report_word}
+
+pub fn main() -> i32 {
+    const SSA: Digest256 = expected_digest([alg_061.EXPECTED]);
+    report_word("ALG-061", SSA, alg_061.run());
+    const MOTION: Digest256 = expected_digest([alg_062.EXPECTED]);
+    report_word("ALG-062", MOTION, alg_062.run());
+    const POINTS: Digest256 = expected_digest([alg_063.EXPECTED]);
+    report_word("ALG-063", POINTS, alg_063.run());
+    const IDE: Digest256 = expected_digest([alg_064.EXPECTED]);
+    report_word("ALG-064", IDE, alg_064.run());
+    const POLYHEDRAL: Digest256 = expected_digest([alg_065.EXPECTED]);
+    report_word("ALG-065", POLYHEDRAL, alg_065.run());
+    const REGISTERS: Digest256 = expected_digest([alg_066.EXPECTED]);
+    report_word("ALG-066", REGISTERS, alg_066.run());
+    const PIPELINE: Digest256 = expected_digest([alg_067.EXPECTED]);
+    report_word("ALG-067", PIPELINE, alg_067.run());
+    const EARLEY: Digest256 = expected_digest([alg_068.EXPECTED]);
+    report_word("ALG-068", EARLEY, alg_068.run());
+    const CMTT: Digest256 = expected_digest([alg_069.EXPECTED]);
+    report_word("ALG-069", CMTT, alg_069.run());
+    const CEGIS: Digest256 = expected_digest([alg_070.EXPECTED]);
+    report_word("ALG-070", CEGIS, alg_070.run());
+    0i32
+}

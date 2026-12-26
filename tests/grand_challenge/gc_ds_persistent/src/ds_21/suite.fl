@@ -1,0 +1,215 @@
+use ds_21.{Adjacency, History, HistoryErr}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+fn mask(row: Adjacency) -> u64 {
+    var bits = BitVec<64>.zero();
+    var cursor = 0usize;
+    var first = 0usize;
+    while row.next(cursor.ref) is v? do {
+        assert(v >= first);
+        first = v + 1usize;
+        bits[v] = 1;
+    }
+    bits.as(u64)
+}
+
+pure comptime fn reference() -> u64 {
+    let both = 2u64 + 4u64;
+    let sibling = 2u64 + 8u64;
+    let removed = both - 2u64;
+    ((both * 16u64 + sibling) * 16u64 + removed) * 16u64 + 2u64
+}
+
+pub const EXPECTED: u64 = reference();
+
+struct Example {}
+
+impl AllocationCase for Example {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        let h = History<.A = A, .allocator = allocator>.build(4usize, 4usize)!;
+        let root = h.at<h.ref>(0usize).unwrap();
+        let a = h.fork<h.ref>(root, 0usize, 1usize, true).unwrap();
+        let left = h.fork<h.ref>(a, 0usize, 2usize, true).unwrap();
+        let right = h.fork<h.ref>(a, 0usize, 3usize, true).unwrap();
+        let token = h.begin<h.ref>()! {
+            _ => abort(),
+        }
+        let stale = h.fork<h.ref>(left, 0usize, 3usize, true).unwrap();
+        h.index();
+        assert(mask(h.neighbors<h.ref>(stale, 0usize).unwrap()) == 14u64);
+        h.finish<h.ref>(token, false);
+        let next = h.begin<h.ref>()! {
+            _ => abort(),
+        }
+        let child = h.fork<h.ref>(left, 0usize, 1usize, false).unwrap();
+        h.finish<h.ref>(next, true);
+        assert(h.neighbors<h.ref>(left, 0usize) matches error HistoryErr.Unindexed);
+        h.index();
+        assert(h.verify_invariants());
+        assert(h.ancestor<h.ref>(left, child).unwrap());
+        assert(not h.ancestor<h.ref>(right, child).unwrap());
+        assert(h.ancestor<h.ref>(a, a).unwrap());
+        assert(h.ancestor<h.ref>(root, stale) matches error HistoryErr.Stale);
+        assert(h.neighbors<h.ref>(stale, 0usize) matches error HistoryErr.Stale);
+        assert(h.fork<h.ref>(child, 1usize, 2usize, true) matches error HistoryErr.Exhausted);
+        var result = mask(h.neighbors<h.ref>(left, 0usize).unwrap());
+        result = result * 16u64 + mask(h.neighbors<h.ref>(right, 0usize).unwrap());
+        result = result * 16u64 + mask(h.neighbors<h.ref>(child, 0usize).unwrap());
+        result * 16u64 + mask(h.neighbors<h.ref>(a, 0usize).unwrap())
+    }
+}
+
+pub fn run() -> u64 {
+    let scratch = scratch_bytes(16384usize);
+    assert(check_allocators(Example, scratch.as_slice()).unwrap() > 0usize);
+    let failure = check_oracle(Arena, Copies, Step, Output, .label = "DS-21", .seed = 21u64).unwrap();
+    assert(failure matches null);
+    let value: u64 = Example.run();
+    assert(value == EXPECTED);
+    value
+}
+
+test branches {
+    assert(run() == EXPECTED);
+}
+
+struct Step {
+    base: usize,
+    probe: usize,
+    u: usize,
+    v: usize,
+    add: bool,
+    commit: bool,
+}
+
+impl Draw for Step {
+    fn draw() -> #Random !TestErr Self {
+        Self {
+            base: Random()#.as(usize),
+            probe: Random()#.as(usize),
+            u: Random()#.as(usize) % 8usize,
+            v: Random()#.as(usize) % 8usize,
+            add: Random()# % 3u64 != 0u64,
+            commit: Random()# % 4u64 != 0u64,
+        }
+    }
+}
+
+struct Output {
+    ancestors: u64,
+    branch: u64,
+    selected: u64,
+    length: usize,
+}
+
+derive Clone, Copy, Eq for Output;
+
+struct Arena {
+    graph: History,
+}
+
+impl Arena {
+    fn read(*self, slot: usize) -> u64 {
+        let h = self.graph;
+        let version = h.at<h>(slot).unwrap();
+        var result = 0u64;
+        for u in 0usize..8usize {
+            let row = h.neighbors<h>(version, u).unwrap();
+            result = result * 256u64 + mask(row);
+        }
+        result
+    }
+}
+
+impl NaiveOracle<Step, Output> for Arena {
+    fn initial() -> Self = Self { graph: History.build(8usize, 500usize) }
+
+    fn apply(*self, step: *Step) -> Output {
+        let h = self.graph;
+        let n = h.len();
+        let base = step.base.* % n;
+        let parent = h.at<h>(base).unwrap();
+        let batch = h.begin<h>()! {
+            _ => abort(),
+        }
+        let _ = h.fork<h>(parent, step.u.*, step.v.*, step.add.*).unwrap();
+        h.index();
+        assert(h.verify_invariants());
+        let branch = self.read(n);
+        h.finish<h>(batch, step.commit.*);
+        h.index();
+        Output { ancestors: self.read(base), branch: branch, selected: self.read(step.probe.* % h.len()), length: h.len() }
+    }
+
+    fn verify_invariants(*self) -> bool = self.graph.verify_invariants();
+}
+
+struct Copies {
+    versions: Vec<u64>,
+}
+
+impl NaiveOracle<Step, Output> for Copies {
+    fn initial() -> Self {
+        let versions = Vec<u64>.new();
+        versions.push(0u64);
+        Self { versions: versions }
+    }
+
+    fn apply(*self, step: *Step) -> Output {
+        let parent = self.versions[step.base.* % self.versions.len()].*;
+        var next = parent'bitvec;
+        let bit = (7usize - step.u.*) * 8usize + step.v.*;
+        if step.add.* {
+            next[bit] = 1;
+        } else {
+            next[bit] = 0;
+        }
+        let branch = next.as(u64);
+        if step.commit.* {
+            self.versions.push(branch);
+        }
+        let count = self.versions.len();
+        Output { ancestors: parent, branch: branch, selected: self.versions[step.probe.* % count].*, length: count }
+    }
+
+    fn verify_invariants(*self) -> bool = self.versions[0usize].* == 0u64;
+}
+
+test empty_and_capacity {
+    let h = History.build(0usize, 0usize);
+    let root = h.at<h.ref>(0usize).unwrap();
+    assert(h.verify_invariants());
+    assert(h.fork<h.ref>(root, 0usize, 0usize, true) matches error HistoryErr.BadVertex);
+    assert(h.neighbors<h.ref>(root, 0usize) matches error HistoryErr.BadVertex);
+    assert(h.at<h.ref>(1usize) matches error HistoryErr.Stale);
+}
+
+test entire_branch_rollback {
+    let h = History.build(2usize, 2048usize);
+    let root = h.at<h.ref>(0usize).unwrap();
+    let tx = h.begin<h.ref>()! {
+        _ => abort(),
+    }
+    for i in 0usize..2048usize {
+        let parent = h.at<h.ref>(i).unwrap();
+        let _ = h.fork<h.ref>(parent, 0usize, 1usize, i % 2usize == 0usize).unwrap();
+    }
+    h.index();
+    assert(h.verify_invariants());
+    let tip = h.at<h.ref>(2048usize).unwrap();
+    assert(mask(h.neighbors<h.ref>(tip, 0usize).unwrap()) == 0u64);
+    h.finish<h.ref>(tx, false);
+    assert(h.len() == 1usize);
+    h.index();
+    assert(h.verify_invariants());
+    assert(h.fork<h.ref>(tip, 0usize, 1usize, true) matches error HistoryErr.Stale);
+    assert(mask(h.neighbors<h.ref>(root, 0usize).unwrap()) == 0u64);
+}

@@ -1,0 +1,87 @@
+use builtin.math.{bit_and, bit_xor}
+use std.prelude.*;
+
+-- Four radix-2^64 limbs, canonical modulo the RFC 8032 group order.
+const RADIX: u128 = 18446744073709551616u128;
+const L0: u128 = 6346243789798364141u128;
+const L1: u128 = 1503914060200516822u128;
+const L2: u128 = 0u128;
+const L3: u128 = 1152921504606846976u128;
+
+pub struct Scalar {
+    private w0: u64,
+    private w1: u64,
+    private w2: u64,
+    private w3: u64,
+}
+
+derive Clone, Copy for Scalar;
+
+impl Scalar {
+    pub fn short(lo: u64, hi: u64) -> Self = Self { w0: lo, w1: hi, w2: 0u64, w3: 0u64 }
+
+    fn choose(self, b: Self, bit: u64) -> Self {
+        let mask = 0u64 -% bit;
+        Self {
+            w0: bit_xor(self.w0, bit_and(mask, bit_xor(self.w0, b.w0))),
+            w1: bit_xor(self.w1, bit_and(mask, bit_xor(self.w1, b.w1))),
+            w2: bit_xor(self.w2, bit_and(mask, bit_xor(self.w2, b.w2))),
+            w3: bit_xor(self.w3, bit_and(mask, bit_xor(self.w3, b.w3))),
+        }
+    }
+
+    -- Both addends are below L. A single trial subtraction suffices.
+    pub fn add(self, b: Self) -> Self {
+        let x0 = self.w0.as(u128) + b.w0.as(u128);
+        let x1 = self.w1.as(u128) + b.w1.as(u128) + x0'bitvec[64..128].as(u128);
+        let x2 = self.w2.as(u128) + b.w2.as(u128) + x1'bitvec[64..128].as(u128);
+        let x3 = self.w3.as(u128) + b.w3.as(u128) + x2'bitvec[64..128].as(u128);
+        let a = Self { w0: x0'bitvec[0..64].as(u64), w1: x1'bitvec[0..64].as(u64), w2: x2'bitvec[0..64].as(u64), w3: x3'bitvec[0..64].as(u64) }
+        let t0 = RADIX + a.w0.as(u128) - L0;
+        let t1 = RADIX + a.w1.as(u128) - L1 - 1u128 + t0'bitvec[64..128].as(u128);
+        let t2 = RADIX + a.w2.as(u128) - L2 - 1u128 + t1'bitvec[64..128].as(u128);
+        let t3 = RADIX + a.w3.as(u128) - L3 - 1u128 + t2'bitvec[64..128].as(u128);
+        let diff = Self { w0: t0'bitvec[0..64].as(u64), w1: t1'bitvec[0..64].as(u64), w2: t2'bitvec[0..64].as(u64), w3: t3'bitvec[0..64].as(u64) }
+        a.choose(diff, t3'bitvec[64..128].as(u64))
+    }
+
+    pub fn encode(self) -> Array<u8, 32> {
+        let words: Array<u64, 4> = [self.w0, self.w1, self.w2, self.w3];
+        let out = Array<u8, 32>.from_repeat(0u8);
+        for i in 0usize..32usize {
+            out[i].* = words[i / 8usize].*.wrapping_shr((8usize * (i % 8usize)).as(u32)).as(u8);
+        }
+        out
+    }
+
+    pub fn mul(self, b: Self) -> Self {
+        let bits = b.encode();
+        var i = 253usize;
+        var acc = Self.short(0u64, 0u64);
+        while i > 0usize {
+            i -= 1usize;
+            let bit = bits[i / 8usize].*'bitvec[i % 8usize].as(u64);
+            let twice = acc.add(acc);
+            acc = twice.choose(twice.add(self), bit);
+        }
+        acc
+    }
+
+    -- Fixed-width MSB-first reduction of little-endian byte strings.
+    pub fn reduce(data: Slice<u8>) -> Self {
+        var acc = Self.short(0u64, 0u64);
+        var i = data.len() * 8usize;
+        while i > 0usize {
+            i -= 1usize;
+            let bit = data[i / 8usize].*'bitvec[i % 8usize].as(u64);
+            acc = acc.add(acc).add(Self.short(bit, 0u64));
+        }
+        acc
+    }
+
+    pub fn decode(s: Array<u8, 32>) -> ?Self {
+        let value = Self.reduce(s.as_slice());
+        return null while value.encode() != s;
+        value
+    }
+}

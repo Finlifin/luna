@@ -1,0 +1,111 @@
+use alg_033.MOD;
+use meta;
+use std.prelude.*;
+
+-- 3 is primitive modulo 119 * 2^23 + 1. Stage j uses a primitive
+-- 2^j-th root, with the reciprocal root for the inverse transform.
+pure comptime fn power(base: u64, exponent: u64) -> u64 {
+    var x = base;
+    var e = exponent;
+    var y = 1u64;
+    while e != 0u64 {
+        if e % 2u64 == 1u64 {
+            y = y * x % MOD;
+        }
+        x = x * x % MOD;
+        e /= 2u64;
+    }
+    y
+}
+
+pure comptime fn roots(inverse: bool) -> Array<u64, 24> {
+    var table: meta.List<u64> = [];
+    var length = 1u64;
+    for i in 0..24 {
+        let exponent = (MOD - 1u64) / length;
+        let e = if inverse { MOD - 1u64 - exponent } else { exponent }
+        table.push(power(3u64, e));
+        length *= 2u64;
+    }
+    Array<u64, 24>.from_comptime_list(table)
+}
+
+static FORWARD: Array<u64, 24> = roots(false);
+static BACKWARD: Array<u64, 24> = roots(true);
+
+pure fn reciprocal(x: u64) -> y: u64
+where
+    requires x > 0u64 and x < MOD,
+    ensures y > 0u64 and y < MOD,
+{
+    var exponent = (MOD - 2u64)'bitvec;
+    var base = x;
+    var result = 1u64;
+    while exponent.any() {
+        if exponent[0] == 1 {
+            result = result * base % MOD;
+        }
+        exponent = exponent.shr(1u32);
+        base = base * base % MOD;
+    }
+    result
+}
+
+fn transform(values: Slice<u64>, inverse: bool) {
+    let n = values.len();
+    let depth = n.trailing_zeros().as(u32);
+    for i in 0usize..n {
+        let reversed = i.as(u64).reverse_bits()'bitvec.shr(64u32 - depth).to_uint().as(usize);
+        if i < reversed {
+            let temp = values[i].*;
+            values[i].* = values[reversed].*;
+            values[reversed].* = temp;
+        }
+    }
+    var half = 1usize;
+    for stage in 1usize..=depth.as(usize) {
+        let root = if inverse { BACKWARD[stage].* } else { FORWARD[stage].* }
+        var start = 0usize;
+        while start < n {
+            var w = 1u64;
+            for i in start..(start + half) {
+                let even = values[i].*;
+                let odd = values[i + half].* * w % MOD;
+                values[i].* = (even + odd) % MOD;
+                values[i + half].* = (even + MOD - odd) % MOD;
+                w = w * root % MOD;
+            }
+            start += 2usize * half;
+        }
+        half *= 2usize;
+    }
+    if inverse {
+        let scale = reciprocal(n.as(u64));
+        for j in 0usize..n {
+            values[j].* = values[j].* * scale % MOD;
+        }
+    }
+}
+
+{-
+    Across opposite frequency bins z and -z, Q(-z) is already present.
+    Form both P(z) Q(-z) and Q(z) Q(-z) with two forward and two inverse
+    transforms. Padding to at least 2k+1 excludes cyclic wraparound.
+-}
+fn products(p: Slice<u64>, q: Slice<u64>) {
+    transform(p, false);
+    transform(q, false);
+    let half = p.len() / 2usize;
+    for i in 0usize..half {
+        let j = i + half;
+        let even = q[i].*;
+        let odd = q[j].*;
+        p[i].* = p[i].* * odd % MOD;
+        p[j].* = p[j].* * even % MOD;
+        let both = even * odd % MOD;
+        q[i].* = both;
+        q[j].* = both;
+    }
+    transform(p, true);
+    transform(q, true);
+}

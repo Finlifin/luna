@@ -1,0 +1,264 @@
+use ds_37.{Curve, Edition, Envelope, Hull, Site, Slot}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+pure comptime fn reference() -> u64 {
+    var word = 0u64;
+    for x in 0..4 {
+        let arc = (x - 2) * (x - 2);
+        let line = 3 + x;
+        let value = if x >= 1 and arc < line { arc } else { line }
+        word = word * 100u64 + value.as(u64);
+    }
+    word
+}
+
+pub const EXPECTED: u64 = reference();
+
+fn point(x: i32, y: i32) -> Site = Site { x: x, y: y }
+const LINE: Curve = Curve { a: 0u32, b: 1i32, c: 3i64 }
+const ARC: Curve = Curve { a: 1u32, b: -4i32, c: 4i64 }
+
+struct Fixture {}
+
+fn evaluate() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let hull = Hull<.A = A, .allocator = alloc>.try_new(32usize)!;
+    let lines = Envelope<.A = A, .allocator = alloc>.try_new(256usize)!;
+    let empty = lines.version<lines.ref>(0usize).unwrap();
+    let one = lines.fork<lines.ref>(empty, i32.MIN, i32.MAX, LINE).unwrap();
+    let first = lines.version<lines.ref>(one).unwrap();
+    let two = lines.fork<lines.ref>(first, 1i32, 7i32, ARC).unwrap();
+    let second = lines.version<lines.ref>(two).unwrap();
+    assert(lines.minimum<lines.ref>(empty, 2i32) matches null);
+    assert(lines.minimum<lines.ref>(first, 2i32).unwrap() == 5i128);
+    assert(lines.minimum<lines.ref>(second, 8i32).unwrap() == 11i128);
+    assert(lines.verify_invariants());
+    var word = 0u64;
+    for x in 0i32..4i32 {
+        let y = lines.minimum<lines.ref>(second, x).unwrap();
+        word = word * 100u64 + y.as(u64);
+        assert(hull.insert(point(x, y.as(i32))));
+    }
+    assert(hull.support(0i32, -1i32).unwrap() == point(2i32, 0i32));
+    assert(hull.remove(point(2i32, 0i32)));
+    assert(hull.support(0i32, -1i32).unwrap() == point(1i32, 1i32));
+    assert(hull.verify_invariants());
+    word
+}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(evaluate<A, allocator>())
+    }
+}
+
+struct Step {
+    p: Site,
+    add: bool,
+    dx: i32,
+    dy: i32,
+    k: usize,
+    q: usize,
+    x: i32,
+    l: i32,
+    r: i32,
+    c: Curve,
+}
+
+impl Draw for Step {
+    fn draw() -> #Random !TestErr Self {
+        let a = (Random()# % 11u64).as(i32) - 5i32;
+        let b = (Random()# % 11u64).as(i32) - 5i32;
+        let l = (Random()# % 33u64).as(i32) - 16i32;
+        let r = (Random()# % 33u64).as(i32) - 16i32;
+        Self {
+            p: point(a, b),
+            add: Random()# % 2u64 == 0u64,
+            dx: (Random()# % 11u64).as(i32) - 5i32,
+            dy: (Random()# % 11u64).as(i32) - 5i32,
+            k: (Random()# % 10u64).as(usize),
+            q: (Random()# % 10000u64).as(usize),
+            x: (Random()# % 33u64).as(i32) - 16i32,
+            l: l.min(r),
+            r: l.max(r),
+            c: Curve { a: (Random()# % 7u64).as(u32), b: a, c: b.as(i64) },
+        }
+    }
+}
+
+fn code(n: usize, changed: bool, p: ?Site, new_value: ?i128, old: ?i128) -> u64 {
+    let at = p.unwrap_or(point(9i32, 9i32));
+    let pos = ((at.x + 5i32) * 20i32 + at.y + 5i32).as(u64);
+    let a = (new_value.unwrap_or(3000i128) + 100i128).as(u64);
+    let b = (old.unwrap_or(3000i128) + 100i128).as(u64);
+    let flag = if changed { 1u64 } else { 0u64 }
+    return (((n.as(u64) * 2u64 + flag) * 300u64 + pos) * 4000u64 + a) * 4000u64 + b;
+}
+
+struct Subject {
+    lines: Envelope,
+    hull: Hull,
+}
+
+impl NaiveOracle<Step, u64> for Subject {
+    fn initial() -> Self = Self { lines: Envelope.new(65536usize), hull: Hull.new(121usize) }
+
+    fn apply(*self, s: *Step) -> u64 {
+        let lines = self.lines;
+        let n = lines.versions();
+        let base = lines.version<lines>(if s.k.* == 0usize { s.q.* % n } else { n - 1usize }).unwrap();
+        let next = lines.fork<lines>(base, s.l.*, s.r.*, s.c.*).unwrap();
+        assert(next == n);
+        let latest = lines.version<lines>(next).unwrap();
+        let history = lines.version<lines>(s.q.* % n).unwrap();
+        let updated = if s.add.* { self.hull.insert(s.p.*) } else { self.hull.remove(s.p.*) }
+        code(self.hull.len(), updated, self.hull.support(s.dx.*, s.dy.*), lines.minimum<lines>(latest, s.x.*), lines.minimum<lines>(history, s.x.*))
+    }
+
+    fn verify_invariants(*self) -> bool = self.lines.verify_invariants() and self.hull.verify_invariants();
+}
+
+struct Change {
+    parent: usize,
+    l: i32,
+    r: i32,
+    c: Curve,
+}
+
+derive Clone, Copy for Change;
+
+struct Flat {
+    history: Vec<Change>,
+    grid: Array<bool, 121>,
+}
+
+impl Flat {
+    fn minimum(*self, version: usize, x: i32) -> ?i128 {
+        var current = version;
+        var best: ?i128 = null;
+        while current > 0usize {
+            let edit = self.history[current - 1usize].*;
+            if edit.l <= x and x <= edit.r {
+                let y = (x * x * edit.c.a.as(i32) + x * edit.c.b + edit.c.c.as(i32)).as(i128);
+                if best == null or y < best.unwrap() {
+                    best = y;
+                }
+            }
+            current = edit.parent;
+        }
+        best
+    }
+}
+
+impl NaiveOracle<Step, u64> for Flat {
+    fn initial() -> Self = Self { history: Vec<Change>.new(), grid: Array<bool, 121>.from_repeat(false) }
+
+    fn apply(*self, s: *Step) -> u64 {
+        let n = self.history.len() + 1usize;
+        let parent = if s.k.* == 0usize { s.q.* % n } else { n - 1usize }
+        self.history.push(Change { parent: parent, l: s.l.*, r: s.r.*, c: s.c.* });
+        let id = ((s.p.x.* + 5i32) * 11i32 + s.p.y.* + 5i32).as(usize);
+        let changed = self.grid[id].* != s.add.*;
+        self.grid[id].* = s.add.*;
+        var count = 0usize;
+        var best = i32.MIN;
+        var answer: ?Site = null;
+        for i in 0usize..121usize {
+            continue while not self.grid[i].*;
+            count += 1usize;
+            let x = (i / 11usize).as(i32) - 5i32;
+            let y = (i % 11usize).as(i32) - 5i32;
+            let score = x * s.dx.* + y * s.dy.*;
+            if score > best {
+                answer = point(x, y);
+                best = score;
+            }
+        }
+        code(count, changed, answer, self.minimum(n, s.x.*), self.minimum(s.q.* % n, s.x.*))
+    }
+
+    fn verify_invariants(*self) -> bool {
+        for i in 0usize..self.history.len() {
+            return false while self.history[i].parent.* > i;
+        }
+        true
+    }
+}
+
+pub fn run() -> u64 {
+    assert(Type.size_of(?Slot) == Type.size_of(Slot) and Type.size_of(Slot) == 4usize);
+    let storage = scratch_bytes(131072usize);
+    assert(check_allocators(Fixture, storage.as_slice()).unwrap() > 0usize);
+    assert(check_oracle(Subject, Flat, Step, u64, .label = "DS-37", .seed = 37u64).unwrap() matches null);
+    let value: u64 = Fixture.run();
+    assert(value == EXPECTED);
+    value
+}
+
+test compare_envelope_and_hull_with_scans {
+    assert(run() == 3010001u64);
+}
+
+test failed_branch_rolls_back_shared_pool {
+    let db = Envelope.new(9usize);
+    let root = db.version<db.ref>(0usize).unwrap();
+    assert(db.fork<db.ref>(root, 3i32, 2i32, LINE) matches null);
+    assert(db.fork<db.ref>(root, 2i32, 2i32, LINE) matches null);
+    assert(db.versions() == 1usize and db.used() == 0usize);
+    assert(db.fork<db.ref>(root, i32.MIN, i32.MAX, ARC).unwrap() == 1usize);
+    assert(db.verify_invariants());
+}
+
+test hull_vertical_and_extreme_coordinates {
+    let db = Hull.new(8usize);
+    for x in [i32.MIN, 0i32, i32.MAX] {
+        assert(db.insert(point(x, i32.MIN)));
+        assert(db.insert(point(x, i32.MAX)));
+    }
+    assert(db.verify_invariants());
+    assert(db.support(i32.MAX, i32.MAX).unwrap() == point(i32.MAX, i32.MAX));
+    assert(db.support(i32.MIN, i32.MIN).unwrap() == point(i32.MIN, i32.MIN));
+    assert(db.bridge(true).unwrap().a.y == i32.MAX);
+    assert(db.bridge(false).unwrap().b.y == i32.MIN);
+}
+
+test two_crossings_hidden_between_samples {
+    let db = Envelope.new(256usize);
+    let zero = db.version<db.ref>(0usize).unwrap();
+    let constant = Curve { a: 0u32, b: 0i32, c: 1i64 }
+    assert(db.fork<db.ref>(zero, i32.MIN, i32.MAX, constant).unwrap() == 1usize);
+    let one = db.version<db.ref>(1usize).unwrap();
+    assert(db.fork<db.ref>(one, i32.MIN, i32.MAX, ARC).unwrap() == 2usize);
+    let mixed = db.version<db.ref>(2usize).unwrap();
+    assert(db.minimum<db.ref>(mixed, 2i32).unwrap() == 0i128);
+    assert(db.minimum<db.ref>(mixed, i32.MIN).unwrap() == 1i128);
+    assert(db.minimum<db.ref>(mixed, i32.MAX).unwrap() == 1i128);
+    assert(db.minimum<db.ref>(one, 2i32).unwrap() == 1i128);
+    assert(db.fork<db.ref>(one, 2i32, 2i32, Curve { a: 0u32, b: 0i32, c: -8i64 }).unwrap() == 3usize);
+    let forked = db.version<db.ref>(3usize).unwrap();
+    assert(db.minimum<db.ref>(forked, 2i32).unwrap() == -8i128);
+    assert(db.minimum<db.ref>(mixed, 2i32).unwrap() == 0i128);
+}
+
+test hull_reuses_all_slots_after_sorted_deletion {
+    let db = Hull.new(64usize);
+    for i in 0i32..2i32 {
+        for x in 0i32..64i32 {
+            assert(db.insert(point(x, x * x + i)));
+            assert(db.verify_invariants());
+        }
+        assert(not db.insert(point(65i32, 65i32)));
+        for x in 0i32..64i32 {
+            assert(db.remove(point(x, x * x + i)));
+            assert(db.verify_invariants());
+        }
+        assert(db.support(0i32, 0i32) matches null);
+    }
+}

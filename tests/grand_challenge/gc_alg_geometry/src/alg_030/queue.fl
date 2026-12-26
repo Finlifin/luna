@@ -1,0 +1,105 @@
+use alg_030.quadric.{Choice, Position}
+use gc_ds_heaps_tries.BrodalQueue;
+use std.prelude.*;
+
+-- Nonnegative costs order by binary64 magnitude. The two original
+-- vertex numbers break ties independently of the queue's internal order.
+fn priority(c: Choice) -> u128 {
+    let magnitude = c.cost'bitvec[0..63].as(u128);
+    magnitude * 18446744073709551616u128 + c.a.as(u128) * 4294967296u128 + c.b.as(u128)
+}
+
+struct Schedule where A :- Allocator, quote alloc: lift *A {
+    items: Vec<?Choice, .A = A, .allocator = alloc>,
+    heap: BrodalQueue<.A = A, .allocator = alloc>,
+}
+
+impl Schedule<A, alloc> where A :- Allocator, quote alloc: lift *A {
+    fn new(n: usize) -> !AllocErr Self {
+        let items = Vec<?Choice, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        for i in 0usize..n {
+            items.try_push(null)!;
+        }
+        Self { items: items, heap: BrodalQueue<.A = A, .allocator = alloc>.try_new(n)! }
+    }
+
+    fn present(*self, k: usize) -> bool = self.items[k].* != null;
+
+    fn insert(*self, k: usize, c: Choice) {
+        let q = self.heap;
+        let _ = q.insert<q>(false, priority(c), k).unwrap();
+    }
+
+    -- One live orientation per undirected edge. At capacity at least
+    -- half the records are stale. Compact in-place without allocating.
+    fn compact(*self) {
+        while self.heap.len(false) != 0usize {
+            let _ = self.heap.pop_min(false).unwrap();
+        }
+        for i in 0usize..self.items.len() {
+            let c? = self.items[i].* else { continue; }
+            self.insert(i, c);
+        }
+    }
+
+    fn update(*self, k: usize, c: Choice) {
+        let old = self.items[k].*;
+        self.items[k].* = c;
+        return while old != null and priority(old.unwrap()) == priority(c);
+        if self.heap.len(false) == self.items.len() {
+            self.compact();
+        } else {
+            self.insert(k, c);
+        }
+    }
+
+    fn remove(*self, k: usize) {
+        self.items[k].* = null;
+    }
+
+    fn root(*self) -> ?usize {
+        while true {
+            let first? = self.heap.find_min(false) else { return null; }
+            let current = self.items[first.value].*;
+            if current != null and priority(current.unwrap()) == first.key {
+                return first.value;
+            }
+            let _ = self.heap.pop_min(false).unwrap();
+        }
+        null
+    }
+
+    fn key(*self, slot: usize) -> Choice = self.items[slot].*.unwrap();
+
+    fn valid(*self) -> bool {
+        let first = self.root();
+        var count = 0usize;
+        for k in 0usize..self.items.len() {
+            let c? = self.items[k].* else { continue; }
+            count += 1usize;
+            return false while first == null or c.before(self.key(first.unwrap()));
+        }
+        count <= self.items.len() / 2usize and count <= self.heap.len(false) and self.heap.verify_invariants()
+    }
+}
+
+test repricing {
+    let schedule = Schedule<DefaultAllocator, DefaultAllocator.default>.new(4usize).unwrap();
+    let p = Position.new(0.0f64, 0.0f64, 0.0f64);
+    var a = Choice { a: 1usize, b: 2usize, point: p, cost: 0.0f64 }
+    let b = Choice { a: 0usize, b: 2usize, point: p, cost: 4.0f64 }
+    schedule.update(0usize, a);
+    schedule.update(1usize, b);
+    for i in 0usize..40usize {
+        a.cost = (i * 7usize % 11usize).as(f64);
+        schedule.update(0usize, a);
+    }
+    assert(schedule.valid());
+    a.cost = 4.0f64;
+    schedule.update(0usize, a);
+    assert(schedule.root() == 1usize);
+    schedule.remove(1usize);
+    assert(schedule.root() == 0usize);
+    schedule.remove(0usize);
+    assert(schedule.root() == null and schedule.valid());
+}

@@ -1,0 +1,200 @@
+use alg_009.{Lane, Slot, WalkErr, Walks, on_walk}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+pure comptime fn reference() -> u64 {
+    -- One direct walk of cost 5 and a walk of cost 3 with any
+    -- number of unit loops. A second parallel exit doubles it.
+    var word = 0u64;
+    for cost in 3u64..=7u64 {
+        word = word * 10u64 + cost;
+        word = word * 10u64 + cost;
+        if cost == 5u64 {
+            word = word * 10u64 + cost;
+        }
+    }
+    word
+}
+
+pub const EXPECTED: u64 = reference();
+
+struct Fixture {}
+
+fn evaluate() -> !AllocErr u64 where A :- Allocator, quote a: lift *A {
+    let input: Array<Lane, 5> =
+        [
+            Lane { start: 0usize, end: 1usize, weight: 1u32 },
+            Lane { start: 1usize, end: 2usize, weight: 2u32 },
+            Lane { start: 1usize, end: 1usize, weight: 1u32 },
+            Lane { start: 0usize, end: 2usize, weight: 5u32 },
+            Lane { start: 1usize, end: 2usize, weight: 2u32 },
+        ];
+    let stream =
+        Walks<.A = A, .allocator = a>.try_build(3usize, input.as_slice(), 0usize, 2usize, 11usize)! {
+            WalkErr.Endpoint or WalkErr.Capacity => unreachable(),
+        }!;
+    assert(stream.verify_invariants());
+    var word = 0u64;
+    for i in 0usize..11usize {
+        word = word * 10u64 + stream.next().unwrap().as(u64);
+    }
+    assert(stream.next() matches null);
+    word
+}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(evaluate<A, allocator>())
+    }
+}
+
+struct Network {
+    edges: Array<Lane, 12>,
+    sink: usize,
+}
+
+impl Draw for Network {
+    fn draw() -> #Random !TestErr Self {
+        let edges = Array<Lane, 12>.from_repeat(Lane { start: 0usize, end: 0usize, weight: 0u32 });
+        for i in 0usize..12usize {
+            edges[i].start.* = (Random()# % 5u64).as(usize);
+            edges[i].end.* = (Random()# % 5u64).as(usize);
+            edges[i].weight.* = (Random()# % 7u64).as(u32);
+        }
+        Self { edges: edges, sink: (Random()# % 5u64).as(usize) }
+    }
+}
+
+struct Sequence {
+    count: usize,
+    costs: Array<u128, 8>,
+}
+
+derive Clone, Copy, Eq for Sequence;
+
+impl Sequence {
+    fn empty() -> Self = Self { count: 0usize, costs: Array<u128, 8>.from_repeat(0u128) }
+
+    fn record(*self, v: u128) {
+        self.costs[self.count.*].* = v;
+        self.count.* += 1usize;
+    }
+
+    fn sorted(*self) -> bool {
+        for i in 1usize..self.count.* {
+            return false while self.costs[i].* < self.costs[i - 1usize].*;
+        }
+        true
+    }
+}
+
+struct Enumerate {
+    valid: bool,
+}
+
+impl NaiveOracle<Network, Sequence> for Enumerate {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, n: *Network) -> Sequence {
+        let walks = Walks.build(5usize, n.edges.as_slice(), 0usize, n.sink.*, 8usize).unwrap();
+        let seq = Sequence.empty();
+        while true {
+            let cost? = walks.next() else { break; }
+            seq.record(cost);
+        }
+        self.valid.* = walks.verify_invariants() and seq.sorted();
+        seq
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct Prefix {
+    at: usize,
+    cost: u128,
+}
+
+derive Clone, Copy for Prefix;
+
+struct Uniform {
+    valid: bool,
+}
+
+impl NaiveOracle<Network, Sequence> for Uniform {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, n: *Network) -> Sequence {
+        -- A vertex's ninth arrival cannot improve the first eight
+        -- completions with any fixed suffix, even on a zero cycle.
+        let queue = Vec<Prefix>.new();
+        queue.push(Prefix { at: 0usize, cost: 0u128 });
+        let counts = Array<usize, 5>.from_repeat(0usize);
+        let seq = Sequence.empty();
+        while queue.len() > 0usize and seq.count < 8usize {
+            var best = 0usize;
+            for i in 1usize..queue.len() {
+                if queue[i].cost.* < queue[best].cost.* {
+                    best = i;
+                }
+            }
+            let p = queue[best].*;
+            queue[best].* = queue[queue.len() - 1usize].*;
+            queue.truncate(queue.len() - 1usize);
+            continue while counts[p.at].* >= 8usize;
+            counts[p.at].* += 1usize;
+            if p.at == n.sink.* {
+                seq.record(p.cost);
+            }
+            for j in 0usize..12usize {
+                let e = n.edges[j].*;
+                if e.start == p.at {
+                    queue.push(Prefix { at: e.end, cost: p.cost + e.weight.as(u128) });
+                }
+            }
+        }
+        self.valid.* = counts[n.sink.*].* == seq.count and seq.sorted();
+        seq
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+pub fn run() -> u64 {
+    assert(Type.size_of(?Slot) == Type.size_of(Slot));
+    let scratch = scratch_bytes(65536usize);
+    assert(check_allocators(Fixture, scratch.as_slice()).unwrap() > 0usize);
+    assert(check_oracle(Enumerate, Uniform, Network, Sequence, .seed = 9u64, .label = "ALG-009").unwrap() matches null);
+    let word = Fixture.run();
+    assert(word == EXPECTED);
+    word
+}
+
+test prefixes {
+    assert(run() == 33445556677u64);
+}
+
+test pause {
+    let input: Array<Lane, 1> = [Lane { start: 0usize, end: 0usize, weight: 0u32 }];
+    let stream = Walks.build(1usize, input.as_slice(), 0usize, 0usize, 4usize).unwrap();
+    var count = 0usize;
+    let p = count.ref;
+    stream.visit()# {
+        on_walk(cost) => {
+            assert(cost == 0u128);
+            p.* += 1usize;
+            p.* < 2usize
+        },
+    }
+    assert(count == 2usize);
+    assert(stream.next().unwrap() == 0u128);
+    assert(stream.next().unwrap() == 0u128);
+    assert(stream.next() matches null);
+    assert(Walks.build(1usize, input.as_slice(), 1usize, 0usize, 1usize) matches error WalkErr.Endpoint);
+}
