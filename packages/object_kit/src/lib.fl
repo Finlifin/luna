@@ -1,4 +1,23 @@
 pub use bytes.{Name, ObjectErr}
-pub use file.{Format, ObjectFile, ObjectSymbol, Section}
-pub use reloc.{Relocation, Relocations}
+pub use file.{Architecture, Format, ObjectFile, ObjectSymbol, Section}
+pub use reloc.{
+    ELF_R_AARCH64_ABS64,
+    ELF_R_AARCH64_ADD_ABS_LO12_NC,
+    ELF_R_AARCH64_ADR_GOT_PAGE,
+    ELF_R_AARCH64_ADR_PREL_PG_HI21,
+    ELF_R_AARCH64_CALL26,
+    ELF_R_AARCH64_JUMP26,
+    ELF_R_AARCH64_LD64_GOT_LO12_NC,
+    ELF_R_AARCH64_PREL32,
+    MACH_ARM64_RELOC_ADDEND,
+    MACH_ARM64_RELOC_BRANCH26,
+    MACH_ARM64_RELOC_GOT_LOAD_PAGE21,
+    MACH_ARM64_RELOC_GOT_LOAD_PAGEOFF12,
+    MACH_ARM64_RELOC_PAGE21,
+    MACH_ARM64_RELOC_PAGEOFF12,
+    MACH_ARM64_RELOC_SUBTRACTOR,
+    MACH_ARM64_RELOC_UNSIGNED,
+    Relocation,
+    Relocations,
+}
 use tests;

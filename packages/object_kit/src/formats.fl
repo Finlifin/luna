@@ -1,5 +1,5 @@
 use bytes.{Bytes, ObjectErr, Table}
-use file.{Format, ObjectFile}
+use file.{Architecture, Format, ObjectFile}
 
 fn string_table(input: Bytes, section: Bytes) -> !ObjectErr Bytes {
     return error ObjectErr.InvalidTable while section.read(4usize, 4usize)! != 3u64;
@@ -12,6 +12,13 @@ fn read_elf(input: Bytes) -> !ObjectErr ObjectFile {
         or input.read(16usize, 2usize)! != 1u64;
     return error ObjectErr.Malformed while input.read(6usize, 1usize)! != 1u64 or input.read(20usize, 4usize)! != 1u64;
     return error ObjectErr.InvalidTable while input.read(52usize, 2usize)! != 64u64 or input.read(58usize, 2usize)! != 64u64;
+    let e_machine = input.read(18usize, 2usize)!;
+    let arch: Architecture = e_machine match {
+        62u64 => .x86_64,
+        183u64 => .aarch64,
+        3u64 => .x86,
+        _ => .unknown,
+    }
     let sections = input.table(input.size(40usize, 8usize)!, input.size(60usize, 2usize)!, 64usize)!;
     let names = string_table(input, sections.row(input.size(62usize, 2usize)!)!)!;
     var symbols = input.table(0usize, 0usize, 24usize)!;
@@ -25,11 +32,26 @@ fn read_elf(input: Bytes) -> !ObjectErr ObjectFile {
         strings = string_table(input, sections.row(row.size(40usize, 4usize)!)!)!;
         break;
     }
-    ObjectFile { input: input, format: .elf64, sections: sections, symbols: symbols, section_names: names, symbol_names: strings }
+    ObjectFile {
+        input: input,
+        format: .elf64,
+        arch: arch,
+        sections: sections,
+        symbols: symbols,
+        section_names: names,
+        symbol_names: strings,
+    }
 }
 
 fn read_coff(input: Bytes) -> !ObjectErr ObjectFile {
     return error ObjectErr.Unsupported while input.read(16usize, 2usize)! != 0u64;
+    let machine = input.read(0usize, 2usize)!;
+    let arch: Architecture = when {
+        machine == 0x8664u64 => .x86_64,
+        machine == 0xaa64u64 => .aarch64,
+        machine == 0x14cu64 => .x86,
+        else => .unknown,
+    }
     let sections = input.table(20usize, input.size(2usize, 2usize)!, 40usize)!;
     return error ObjectErr.InvalidTable while sections.count == 0usize;
     let pos = input.size(8usize, 4usize)!;
@@ -42,11 +64,26 @@ fn read_coff(input: Bytes) -> !ObjectErr ObjectFile {
         return error ObjectErr.InvalidTable while len < 4usize;
         strings = input.range(start, len)!;
     }
-    ObjectFile { input: input, format: .coff, sections: sections, symbols: symbols, section_names: strings, symbol_names: strings }
+    ObjectFile {
+        input: input,
+        format: .coff,
+        arch: arch,
+        sections: sections,
+        symbols: symbols,
+        section_names: strings,
+        symbol_names: strings,
+    }
 }
 
 fn read_mach(input: Bytes) -> !ObjectErr ObjectFile {
     return error ObjectErr.Unsupported while input.read(12usize, 4usize)! != 1u64;
+    let cputype = input.read(4usize, 4usize)!;
+    let arch: Architecture = when {
+        cputype == 0x01000007u64 => .x86_64,
+        cputype == 0x0100000cu64 => .aarch64,
+        cputype == 7u64 => .x86,
+        else => .unknown,
+    }
     let commands = input.range(32usize, input.size(20usize, 4usize)!)!;
     var offset = 0usize;
     var sections = input.table(0usize, 0usize, 80usize)!;
@@ -68,5 +105,13 @@ fn read_mach(input: Bytes) -> !ObjectErr ObjectFile {
         offset += size;
     }
     return error ObjectErr.InvalidTable while offset != commands.data.len();
-    ObjectFile { input: input, format: .mach64, sections: sections, symbols: symbols, section_names: strings, symbol_names: strings }
+    ObjectFile {
+        input: input,
+        format: .mach64,
+        arch: arch,
+        sections: sections,
+        symbols: symbols,
+        section_names: strings,
+        symbol_names: strings,
+    }
 }

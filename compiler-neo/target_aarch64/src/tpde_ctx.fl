@@ -5,7 +5,7 @@
     O(N) ref-count/constant/stack-slot pre-analysis, register acquire/spill/clock-evict,
     and flat RVSDG region dispatch.
 -}
-use abi.AbiRegSpec;
+use abi.{Aarch64ParamAbi, Aarch64ValAbiKind, AbiRegSpec, infer_c_abi_val_kind}
 use encode.CodeBuffer;
 use errors.{Aarch64CodegenErr, Aarch64EncodeErr}
 use fixup.LabelId;
@@ -27,7 +27,7 @@ use luna_mach_ir.{
     tpde_align_up_u32,
 }
 use luna_pipeline.BbLayoutEntry;
-use regs.{Gpr64, GprOrSp, GprOrZr, RegWidth, Vec128}
+use regs.{FloatWidth, Gpr64, GprOrSp, GprOrZr, RegWidth, Vec128}
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
 
@@ -75,10 +75,13 @@ pub fn preg_to_vec(p: PReg) -> ?Vec128 {
     }
 }
 
-{- Recorded incoming stack parameter (`pi >= 8`) copied into its positive `[x29 + off]` home in prologue. -}
+{- Recorded incoming stack parameter copied into its positive `[x29 + off]` home in prologue. -}
 pub struct IncomingStackParam {
-    pub stack_idx: u32,
+    pub byte_offset: u32,
+    pub size_bytes: u32,
     pub home_off: i32,
+    pub is_vec: bool,
+    pub is_addr: bool,
 }
 
 derive Clone, Copy, Eq, Debug for IncomingStackParam;
@@ -98,6 +101,8 @@ where
     pub plan: TpdeLinearPlan<.A = A, .allocator = alloc>,
     pub bb_layout: Vec<BbLayoutEntry, .A = A, .allocator = alloc>,
     pub incoming_stack_params: Vec<IncomingStackParam, .A = A, .allocator = alloc>,
+    pub slot_abi_kinds: Vec<Aarch64ValAbiKind, .A = A, .allocator = alloc>,
+    pub ret_abi_override: ?Aarch64ParamAbi,
     pub fixed_loop_regs: u32,
     pub loop_depth: u32,
     pub has_calls: bool,
@@ -288,6 +293,93 @@ where
         }
         -- Zero-initialized default for unit/unwritten slots
         self.code.try_movz(RegWidth.w64, dst.as_zr(), 0u16, 0u8)!;
+    }
+
+    fn try_set_slot_abi_kind(*self, slot: usize, kind: Aarch64ValAbiKind) -> !AllocErr void {
+        while self.slot_abi_kinds.len() <= slot {
+            self.slot_abi_kinds.try_push(.gpr)!;
+        }
+        self.slot_abi_kinds.set(slot, kind);
+    }
+
+    fn slot_abi_kind(*self, slot: usize) -> Aarch64ValAbiKind {
+        self.slot_abi_kinds.get(slot).unwrap_or(.gpr)
+    }
+
+    -- Materialize a 128-bit NEON vector `slot` into an explicit destination `Vec128`.
+    fn try_materialize_vec_into(*self, slot: usize, dst: Vec128) -> ![AllocErr, Aarch64CodegenErr] void {
+        self.try_ensure_slot(slot)!;
+        let sl = self.vals.get_slot(slot).unwrap();
+        if sl.part0.reg_valid and sl.part0.bank_u8() == TPDE_BANK_VEC {
+            let cur = Vec128.from_u8(sl.part0.hw_reg()).unwrap();
+            if cur != dst {
+                self.code.try_neon_mov16b(dst, cur)!;
+            }
+            return;
+        }
+        if sl.frame_off > 0i32 {
+            map_enc(self.code.try_ldr_q_any_off(dst, Gpr64.fp.as_sp(), sl.frame_off))!;
+            return;
+        }
+        self.code.try_neon_eor16b(dst, dst, dst)!;
+    }
+
+    -- Emit an HFA/HVA return load from memory address `rv_slot` into `s0..s3` / `d0..d3` / `q0..q3`.
+    fn try_emit_hfa_return_loads(
+        *self,
+        rv_slot: usize,
+        elem: Aarch64ValAbiKind,
+        count: usize,
+    ) -> ![AllocErr, Aarch64CodegenErr] void {
+        let n = count.clamp(1usize, 4usize);
+        let stride = elem.elem_bytes();
+        self.try_materialize_slot_into(rv_slot, Gpr64.x16)!;
+        for i in 0usize..n {
+            let fp_r = self.abi.fp_rets[i].*;
+            let off = (i.as(u32) * stride).as(i32);
+            elem match {
+                .f32 => map_enc(self.code.try_ldr_s_any_off(fp_r, Gpr64.x16.as_sp(), off, .scratch = Gpr64.x17))!,
+                .vec128 => map_enc(self.code.try_ldr_q_any_off(fp_r, Gpr64.x16.as_sp(), off, .scratch = Gpr64.x17))!,
+                .f16 => {
+                    map_enc(self.code.try_ldr_any_off(2u32, Gpr64.x17, Gpr64.x16.as_sp(), off))!;
+                    self.code.try_fmov_gp_to_fp(FloatWidth.f32, fp_r, Gpr64.x17.as_zr())!;
+                },
+                _ => map_enc(self.code.try_ldr_d_any_off(fp_r, Gpr64.x16.as_sp(), off, .scratch = Gpr64.x17))!,
+            }
+        }
+    }
+
+    -- Emit a scalar/SIMD return move honoring AAPCS64 `s0`/`d0`/`q0` on C-ABI boundaries.
+    fn try_emit_scalar_return_val(
+        *self,
+        rv_slot: usize,
+        ret_kind: Aarch64ValAbiKind,
+    ) -> ![AllocErr, Aarch64CodegenErr] void {
+        if self.ret_abi_override.* is ov? do {
+            if ov.is_hfa_or_hva() {
+                self.try_emit_hfa_return_loads(rv_slot, ov.kind, ov.count.as(usize))!;
+                return;
+            }
+        }
+        let eff_kind = if self.ret_abi_override.* is ov? do {
+            ov.kind
+        } else if self.abi.is_c_abi() {
+            ret_kind
+        } else {
+            .gpr
+        }
+        eff_kind match {
+            .f32 or .f16 => {
+                self.try_materialize_slot_into(rv_slot, Gpr64.x16)!;
+                self.code.try_fmov_gp_to_fp(FloatWidth.f32, Vec128.v0, Gpr64.x16.as_zr())!;
+            },
+            .f64 or .vec64 => {
+                self.try_materialize_slot_into(rv_slot, Gpr64.x16)!;
+                self.code.try_fmov_gp_to_fp(FloatWidth.f64, Vec128.v0, Gpr64.x16.as_zr())!;
+            },
+            .vec128 => self.try_materialize_vec_into(rv_slot, Vec128.v0)!,
+            .gpr => self.try_materialize_slot_into(rv_slot, Gpr64.x0)!,
+        }
     }
 
     -- Load `slot` into an allocated, locked GPR (returned inside linear `TpdePhysLock`).
@@ -501,11 +593,18 @@ where
             }
         }
 
-        -- If this is the root function region and it has a region result, materialize it into `x0`.
+        -- If this is the root function region and it has a region result, materialize it into `x0`/`v0`.
         if row.kind == .fn_region and row.results.len_usize() > 0usize and not graph.has_sret() {
             if graph.extra_word(row.results.start_usize()) is raw_v? do {
                 if FlowValId.new(raw_v) is rv? do {
-                    self.try_materialize_slot_into(self.val_slot_of(rv), Gpr64.x0)!;
+                    let rv_slot = self.val_slot_of(rv);
+                    let mut_kind = self.slot_abi_kind(rv_slot);
+                    let kind = if mut_kind.is_fp_or_simd() {
+                        mut_kind
+                    } else {
+                        infer_c_abi_val_kind(graph, rv)
+                    }
+                    self.try_emit_scalar_return_val(rv_slot, kind)!;
                 }
             }
         }

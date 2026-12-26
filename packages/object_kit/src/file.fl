@@ -11,9 +11,19 @@ pub enum Format {
 
 derive Clone, Copy, Eq, Debug for Format;
 
+pub enum Architecture {
+    x86_64,
+    aarch64,
+    x86,
+    unknown,
+}
+
+derive Clone, Copy, Eq, Debug for Architecture;
+
 pub struct ObjectFile {
     input: Bytes,
     format: Format,
+    arch: Architecture,
     sections: Table,
     symbols: Table,
     section_names: Bytes,
@@ -80,6 +90,7 @@ impl ObjectFile {
     }
 
     pub fn format(self) -> Format = self.format;
+    pub fn architecture(self) -> Architecture = self.arch;
     pub fn section_count(self) -> usize = self.sections.count;
     pub fn symbol_slots(self) -> usize = self.symbols.count;
 
@@ -194,6 +205,12 @@ impl ObjectFile {
             },
             .mach64 => self.input.table(section.size(56usize, 4usize)!, section.size(60usize, 4usize)!, 8usize)!,
         }
-        Relocations { rows: rows, format: self.format, slots: self.symbol_slots() }
+        Relocations {
+            rows: rows,
+            format: self.format,
+            arch: self.arch,
+            slots: self.symbol_slots(),
+            section_count: self.section_count(),
+        }
     }
 }

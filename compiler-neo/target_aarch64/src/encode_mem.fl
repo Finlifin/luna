@@ -551,6 +551,42 @@ where
         self.try_emit_word(word)!;
     }
 
+    pub fn try_ldur_s(*self, vt: Vec128, rn: GprOrSp, byte_off: i32) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        return error Aarch64EncodeErr.InvalidImmediate while rn == GprOrSp.sp and byte_off < 0i32;
+        let word = encode_unscaled(0b10, true, 0b01, vt.enc5(), rn, byte_off)!;
+        self.try_emit_word(word)!;
+    }
+
+    pub fn try_stur_s(*self, vt: Vec128, rn: GprOrSp, byte_off: i32) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        return error Aarch64EncodeErr.InvalidImmediate while rn == GprOrSp.sp and byte_off < 0i32;
+        let word = encode_unscaled(0b10, true, 0b00, vt.enc5(), rn, byte_off)!;
+        self.try_emit_word(word)!;
+    }
+
+    pub fn try_ldur_d(*self, vt: Vec128, rn: GprOrSp, byte_off: i32) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        return error Aarch64EncodeErr.InvalidImmediate while rn == GprOrSp.sp and byte_off < 0i32;
+        let word = encode_unscaled(0b11, true, 0b01, vt.enc5(), rn, byte_off)!;
+        self.try_emit_word(word)!;
+    }
+
+    pub fn try_stur_d(*self, vt: Vec128, rn: GprOrSp, byte_off: i32) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        return error Aarch64EncodeErr.InvalidImmediate while rn == GprOrSp.sp and byte_off < 0i32;
+        let word = encode_unscaled(0b11, true, 0b00, vt.enc5(), rn, byte_off)!;
+        self.try_emit_word(word)!;
+    }
+
     -- Arbitrary-offset address materialization (`dst = base + off`) using at most 1 scratch reg.
     pub fn try_addr_plus_off(
         *self,
@@ -734,5 +770,106 @@ where
         }
         self.try_addr_plus_off(scratch, base, off, .scratch = if scratch == Gpr64.x16 { Gpr64.x17 } else { Gpr64.x16 })!;
         self.try_str_q_uoff(vt, scratch.as_sp(), 0u32)!;
+    }
+
+    -- Arbitrary-offset 32-bit (`S`) and 64-bit (`D`) FP scalar loads/stores.
+    pub fn try_ldr_s_any_off(
+        *self,
+        vt: Vec128,
+        base: GprOrSp,
+        off: i32,
+        .scratch: Gpr64 = Gpr64.x16,
+    ) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        if off >= 0i32 {
+            let u = off.as(u32);
+            if (u % 4u32) == 0u32 and (u / 4u32) <= 4095u32 {
+                self.try_ldr_s_uoff(vt, base, u)!;
+                return;
+            }
+        }
+        if off >= -256i32 and off <= 255i32 and not (base == GprOrSp.sp and off < 0i32) {
+            self.try_ldur_s(vt, base, off)!;
+            return;
+        }
+        self.try_addr_plus_off(scratch, base, off, .scratch = if scratch == Gpr64.x16 { Gpr64.x17 } else { Gpr64.x16 })!;
+        self.try_ldr_s_uoff(vt, scratch.as_sp(), 0u32)!;
+    }
+
+    pub fn try_str_s_any_off(
+        *self,
+        vt: Vec128,
+        base: GprOrSp,
+        off: i32,
+        .scratch: Gpr64 = Gpr64.x16,
+    ) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        if off >= 0i32 {
+            let u = off.as(u32);
+            if (u % 4u32) == 0u32 and (u / 4u32) <= 4095u32 {
+                self.try_str_s_uoff(vt, base, u)!;
+                return;
+            }
+        }
+        if off >= -256i32 and off <= 255i32 and not (base == GprOrSp.sp and off < 0i32) {
+            self.try_stur_s(vt, base, off)!;
+            return;
+        }
+        self.try_addr_plus_off(scratch, base, off, .scratch = if scratch == Gpr64.x16 { Gpr64.x17 } else { Gpr64.x16 })!;
+        self.try_str_s_uoff(vt, scratch.as_sp(), 0u32)!;
+    }
+
+    pub fn try_ldr_d_any_off(
+        *self,
+        vt: Vec128,
+        base: GprOrSp,
+        off: i32,
+        .scratch: Gpr64 = Gpr64.x16,
+    ) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        if off >= 0i32 {
+            let u = off.as(u32);
+            if (u % 8u32) == 0u32 and (u / 8u32) <= 4095u32 {
+                self.try_ldr_d_uoff(vt, base, u)!;
+                return;
+            }
+        }
+        if off >= -256i32 and off <= 255i32 and not (base == GprOrSp.sp and off < 0i32) {
+            self.try_ldur_d(vt, base, off)!;
+            return;
+        }
+        self.try_addr_plus_off(scratch, base, off, .scratch = if scratch == Gpr64.x16 { Gpr64.x17 } else { Gpr64.x16 })!;
+        self.try_ldr_d_uoff(vt, scratch.as_sp(), 0u32)!;
+    }
+
+    pub fn try_str_d_any_off(
+        *self,
+        vt: Vec128,
+        base: GprOrSp,
+        off: i32,
+        .scratch: Gpr64 = Gpr64.x16,
+    ) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        if off >= 0i32 {
+            let u = off.as(u32);
+            if (u % 8u32) == 0u32 and (u / 8u32) <= 4095u32 {
+                self.try_str_d_uoff(vt, base, u)!;
+                return;
+            }
+        }
+        if off >= -256i32 and off <= 255i32 and not (base == GprOrSp.sp and off < 0i32) {
+            self.try_stur_d(vt, base, off)!;
+            return;
+        }
+        self.try_addr_plus_off(scratch, base, off, .scratch = if scratch == Gpr64.x16 { Gpr64.x17 } else { Gpr64.x16 })!;
+        self.try_str_d_uoff(vt, scratch.as_sp(), 0u32)!;
     }
 }

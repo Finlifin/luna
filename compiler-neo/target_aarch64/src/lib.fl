@@ -8,9 +8,17 @@ pub use abi.{
     ARM64_VEC_ALLOCATABLE_MASK,
     ARM64_VEC_CALLER_SAVED_MASK,
     ARM64_VEC_CALLEE_SAVED_MASK,
+    Aarch64AssignedLoc,
+    Aarch64CallAssigner,
+    Aarch64ParamAbi,
+    Aarch64ValAbiKind,
     AbiRegSpec,
     CallingConv,
+    HfaAuxInfo,
     OsdcContextLayout,
+    decode_hfa_aux,
+    infer_c_abi_param_kind,
+    infer_c_abi_val_kind,
 }
 pub use emit_mach.{
     EmitMachConfig,
@@ -22,6 +30,17 @@ pub use encode.{CodeBuffer, CodeBufferDisplay, ResolvedCode}
 pub use encode_mem.PairAddrMode;
 pub use errors.{Aarch64CodegenErr, Aarch64EncodeErr}
 pub use fixup.{
+    ARM64_RELOC_ADDEND,
+    ARM64_RELOC_BRANCH26,
+    ARM64_RELOC_GOT_LOAD_PAGE21,
+    ARM64_RELOC_GOT_LOAD_PAGEOFF12,
+    ARM64_RELOC_PAGE21,
+    ARM64_RELOC_PAGEOFF12,
+    ARM64_RELOC_POINTER_TO_GOT,
+    ARM64_RELOC_SUBTRACTOR,
+    ARM64_RELOC_TLVP_LOAD_PAGE21,
+    ARM64_RELOC_TLVP_LOAD_PAGEOFF12,
+    ARM64_RELOC_UNSIGNED,
     BranchKind,
     CodeOffset,
     CodeReloc,
@@ -33,6 +52,7 @@ pub use fixup.{
     LabelId,
     MachSymId,
     RelocKind,
+    encode_macho_addend_info,
 }
 pub use isa.{
     AtomicOrder,

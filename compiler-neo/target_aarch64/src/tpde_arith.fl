@@ -355,10 +355,12 @@ where
             .min => self.code.try_fminnm_scalar(fw, Vec128.v30, Vec128.v30, Vec128.v31)!,
             .max => self.code.try_fmaxnm_scalar(fw, Vec128.v30, Vec128.v30, Vec128.v31)!,
             .rem => {
-                self.code.try_fdiv_scalar(fw, Vec128.v29, Vec128.v30, Vec128.v31)!;
-                self.code.try_frintz_scalar(fw, Vec128.v29, Vec128.v29)!;
-                self.code.try_fmul_scalar(fw, Vec128.v29, Vec128.v29, Vec128.v31)!;
-                self.code.try_fsub_scalar(fw, Vec128.v30, Vec128.v30, Vec128.v29)!;
+                -- Uses ONLY scratch `v30`/`v31` (never clobbering allocatable `v29`!).
+                self.code.try_fdiv_scalar(fw, Vec128.v30, Vec128.v30, Vec128.v31)!;
+                self.code.try_frintz_scalar(fw, Vec128.v30, Vec128.v30)!;
+                self.code.try_fmul_scalar(fw, Vec128.v30, Vec128.v30, Vec128.v31)!;
+                self.code.try_fmov_gp_to_fp(fw, Vec128.v31, lr.as_zr())!;
+                self.code.try_fsub_scalar(fw, Vec128.v30, Vec128.v31, Vec128.v30)!;
             },
         }
         self.code.try_fmov_fp_to_gp(fw, dst.as_zr(), Vec128.v30)!;

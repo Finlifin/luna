@@ -3,7 +3,15 @@
     AArch64 codegen directly from `luna_flow_ir.FlowGraph` to AArch64 machine code
     and canonical `.flprod` `CguProduct` atop `luna_mach_ir.tpde_core`.
 -}
-use abi.{AbiRegSpec, CallingConv}
+use abi.{
+    Aarch64AssignedLoc,
+    Aarch64CallAssigner,
+    Aarch64ParamAbi,
+    Aarch64ValAbiKind,
+    AbiRegSpec,
+    CallingConv,
+    infer_c_abi_param_kind,
+}
 use encode.{CodeBuffer, ResolvedCode}
 use encode_mem.PairAddrMode;
 use errors.Aarch64CodegenErr;
@@ -56,7 +64,7 @@ use luna_pipeline.{
     SectionToc,
     SymbolVisibility,
 }
-use regs.{Gpr64, GprOrSp, RegWidth, Vec128}
+use regs.{FloatWidth, Gpr64, GprOrSp, RegWidth, Vec128}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator}
 use std.prelude.*;
 use tpde_ctx.{IncomingStackParam, TpdeCtx, map_enc, map_enc_only}
@@ -69,6 +77,9 @@ pub struct TpdeConfig {
     pub interface_hash: Digest128 = Digest128.ZERO,
     pub is_address_taken: bool = false,
     pub features: IsaFeatureMask = IsaFeatureMask.baseline_aarch64(),
+    pub param_abis: Slice<Aarch64ParamAbi> = Slice<Aarch64ParamAbi>.empty(),
+    pub ret_abi_override: ?Aarch64ParamAbi = null,
+    pub fixed_param_count: ?usize = null,
 }
 
 derive Clone, Copy, Eq, Debug for TpdeConfig;
@@ -297,6 +308,8 @@ where
         plan: TpdeLinearPlan<.A = A, .allocator = alloc>.new(),
         bb_layout: Vec<BbLayoutEntry, .A = A, .allocator = alloc>.new(),
         incoming_stack_params: Vec<IncomingStackParam, .A = A, .allocator = alloc>.new(),
+        slot_abi_kinds: Vec<Aarch64ValAbiKind, .A = A, .allocator = alloc>.new(),
+        ret_abi_override: config.ret_abi_override,
         fixed_loop_regs: 0u32,
         loop_depth: 0u32,
         has_calls: false,
@@ -307,38 +320,122 @@ where
     -- Pass 1: O(N) Pre-Analysis
     ctx.try_preanalyze_flow(graph)!;
 
-    -- Bind dedicated AAPCS64 `sret` parameter to `x8` (never shifting `x0..x7`!).
+    -- Bind dedicated AAPCS64 `sret` parameter to `x8` (never shifting `x0..x7` or `v0..v7`!).
     if graph.sret_param_val() is sret_v? do {
         let s = ctx.val_slot_of(sret_v);
         ctx.try_ensure_slot(s)!;
         ctx.bind_slot_gpr(s, Gpr64.x8, true, false);
     }
 
-    -- Bind root region entry parameters to `x0..x7` and record overflow stack args (`pi >= 8`).
+    -- Bind root region entry parameters via shared AAPCS64/Darwin `Aarch64CallAssigner`:
+    -- pass 1 assigns GPRs (`x0..x7`), stack params, and queues FP/HFA params so GPR
+    -- acquisition for scalar float `fmov` never collides with incoming `x0..x7`.
+    var pending_fp_slots = Vec<usize, .A = A, .allocator = alloc>.new();
+    var pending_fp_kinds = Vec<Aarch64ValAbiKind, .A = A, .allocator = alloc>.new();
+    var pending_fp_first = Vec<u8, .A = A, .allocator = alloc>.new();
+    var pending_fp_count = Vec<u8, .A = A, .allocator = alloc>.new();
+
     if graph.region_row(root_rid) is root_row? do {
-        let gp_cap = abi.gp_arg_count.as(usize);
+        var assigner = Aarch64CallAssigner.new(abi);
         let n_params = root_row.args.len_usize();
-        var gp_idx = 0usize;
+        var user_pi = 0usize;
         for pi in 0usize..n_params {
             if graph.extra_word(root_row.args.start_usize() + pi) is raw_v? do {
                 if FlowValId.new(raw_v) is fv? do {
                     continue while graph.sret_param_val() == fv;
                     let s = ctx.val_slot_of(fv);
                     ctx.try_ensure_slot(s)!;
-                    if gp_idx < gp_cap {
-                        ctx.bind_slot_gpr(s, abi.gp_args[gp_idx].*, true, false);
+                    var p_abi = if user_pi < config.param_abis.len() {
+                        config.param_abis[user_pi].*
+                    } else if abi.is_c_abi() {
+                        let k = infer_c_abi_param_kind(graph, fv);
+                        Aarch64ParamAbi {
+                            kind: k,
+                            count: 1u8,
+                            align_bytes: k.elem_bytes().min(16u32).as(u8),
+                            is_variadic_anon: false,
+                        }
                     } else {
-                        let home = ctx.try_ensure_home_slot(s)!;
-                        ctx.incoming_stack_params.try_push(
-                            IncomingStackParam {
-                                stack_idx: (gp_idx - gp_cap).as(u32),
-                                home_off: home,
-                            },
-                        )!;
+                        Aarch64ParamAbi.gpr()
                     }
-                    gp_idx += 1usize;
+                    if config.fixed_param_count is fc? do {
+                        if user_pi >= fc {
+                            p_abi.is_variadic_anon = true;
+                        }
+                    }
+                    ctx.try_set_slot_abi_kind(s, p_abi.kind)!;
+                    let loc = assigner.assign(p_abi);
+                    loc match {
+                        .gpr { first_reg, count: _ } => {
+                            ctx.bind_slot_gpr(s, abi.gp_args[first_reg.as(usize)].*, true, false);
+                        },
+                        .fpr { kind, first_reg, count } => {
+                            if count == 1u8 and kind == .vec128 {
+                                ctx.bind_slot_vec(s, abi.fp_args[first_reg.as(usize)].*, true, false);
+                            } else {
+                                pending_fp_slots.try_push(s)!;
+                                pending_fp_kinds.try_push(kind)!;
+                                pending_fp_first.try_push(first_reg)!;
+                                pending_fp_count.try_push(count)!;
+                            }
+                        },
+                        .stack { byte_offset, size_bytes, kind, count } => {
+                            let is_vec = kind == .vec128 and count == 1u8;
+                            let is_addr = count > 1u8;
+                            let home = if is_vec {
+                                ctx.try_ensure_vec_home_slot(s)!
+                            } else {
+                                ctx.try_ensure_home_slot(s)!
+                            }
+                            ctx.incoming_stack_params.try_push(
+                                IncomingStackParam {
+                                    byte_offset: byte_offset,
+                                    size_bytes: size_bytes,
+                                    home_off: home,
+                                    is_vec: is_vec,
+                                    is_addr: is_addr,
+                                },
+                            )!;
+                        },
+                    }
+                    user_pi += 1usize;
                 }
             }
+        }
+    }
+
+    -- Materialize incoming scalar FP (`s0..s7`/`d0..d7`) and HFA/HVA (`v0..v7`) params
+    -- at the start of the body (after prologue, while `v0..v7` are untouched).
+    for fi in 0usize..pending_fp_slots.len() {
+        let s = pending_fp_slots.get(fi).unwrap();
+        let kind = pending_fp_kinds.get(fi).unwrap();
+        let first = pending_fp_first.get(fi).unwrap().as(usize);
+        let cnt = pending_fp_count.get(fi).unwrap().as(usize);
+        if cnt == 1usize {
+            let src_v = abi.fp_args[first].*;
+            let dst = ctx.try_acquire_gpr()!;
+            let fw = if kind == .f32 or kind == .f16 { FloatWidth.f32 } else { FloatWidth.f64 }
+            ctx.code.try_fmov_fp_to_gp(fw, dst.as_zr(), src_v)!;
+            ctx.bind_slot_gpr(s, dst, true, false);
+        } else {
+            let stride = kind.elem_bytes();
+            let slot_sz = tpde_align_up_u32(stride * cnt.as(u32), 8u32);
+            let slot_al = stride.max(8u32);
+            let base_off = ctx.alloc_frame_slot(slot_sz, slot_al);
+            for k in 0usize..cnt {
+                let src_v = abi.fp_args[first + k].*;
+                let off = base_off + (k.as(u32) * stride).as(i32);
+                kind match {
+                    .f32 => map_enc(ctx.code.try_str_s_any_off(src_v, Gpr64.fp.as_sp(), off))!,
+                    .vec128 => map_enc(ctx.code.try_str_q_any_off(src_v, Gpr64.fp.as_sp(), off))!,
+                    .f16 => {
+                        ctx.code.try_fmov_fp_to_gp(FloatWidth.f32, Gpr64.x17.as_zr(), src_v)!;
+                        map_enc(ctx.code.try_str_any_off(2u32, Gpr64.x17.as_zr(), Gpr64.fp.as_sp(), off))!;
+                    },
+                    _ => map_enc(ctx.code.try_str_d_any_off(src_v, Gpr64.fp.as_sp(), off))!,
+                }
+            }
+            ctx.vals.try_record_stack_addr(s, base_off)!;
         }
     }
 
@@ -408,6 +505,9 @@ where
                     .mode = PairAddrMode.pre_index,
                 ),
             )!;
+        } else if total_frame_bytes >= 4096u32 {
+            map_enc(ctx.code.try_emit_inline_stack_probe(total_frame_bytes))!;
+            map_enc(ctx.code.try_stp_gp(RegWidth.w64, Gpr64.fp.as_zr(), Gpr64.lr.as_zr(), GprOrSp.sp, 0i32))!;
         } else {
             map_enc(ctx.code.try_sub_sp_imm(total_frame_bytes))!;
             map_enc(ctx.code.try_stp_gp(RegWidth.w64, Gpr64.fp.as_zr(), Gpr64.lr.as_zr(), GprOrSp.sp, 0i32))!;
@@ -420,12 +520,21 @@ where
             save_base,
             false,
         )!;
-        -- Copy incoming stack arguments (`pi >= 8`) from `[x29 + total_frame_bytes + 8*k]` into home slots.
+        -- Copy incoming stack arguments from `[x29 + total_frame_bytes + byte_offset]` into home slots.
         for si in 0usize..ctx.incoming_stack_params.len() {
             let sparam = ctx.incoming_stack_params.get(si).unwrap();
-            let src_off = total_frame_bytes.as(i32) + (sparam.stack_idx * 8u32).as(i32);
-            map_enc(ctx.code.try_ldr_any_off(8u32, Gpr64.x16, Gpr64.fp.as_sp(), src_off))!;
-            map_enc(ctx.code.try_str_any_off(8u32, Gpr64.x16.as_zr(), Gpr64.fp.as_sp(), sparam.home_off))!;
+            let src_off = total_frame_bytes.as(i32) + sparam.byte_offset.as(i32);
+            if sparam.is_addr {
+                map_enc(ctx.code.try_addr_plus_off(Gpr64.x16, Gpr64.fp.as_sp(), src_off))!;
+                map_enc(ctx.code.try_str_any_off(8u32, Gpr64.x16.as_zr(), Gpr64.fp.as_sp(), sparam.home_off))!;
+            } else if sparam.is_vec {
+                map_enc(ctx.code.try_ldr_q_any_off(Vec128.v30, Gpr64.fp.as_sp(), src_off))!;
+                map_enc(ctx.code.try_str_q_any_off(Vec128.v30, Gpr64.fp.as_sp(), sparam.home_off))!;
+            } else {
+                let lw = sparam.size_bytes.min(8u32);
+                map_enc(ctx.code.try_ldr_any_off(lw, Gpr64.x16, Gpr64.fp.as_sp(), src_off))!;
+                map_enc(ctx.code.try_str_any_off(8u32, Gpr64.x16.as_zr(), Gpr64.fp.as_sp(), sparam.home_off))!;
+            }
         }
     }
 

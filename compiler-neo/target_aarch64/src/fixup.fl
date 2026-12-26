@@ -158,6 +158,78 @@ impl RelocKind {
             .ld64_got_lo12_nc => "R_AARCH64_LD64_GOT_LO12_NC",
         }
     }
+
+    -- Exact Apple Mach-O 64 ARM64 `ARM64_RELOC_*` codes for Darwin/macOS emitters.
+    pub pure fn macho_reloc_type(self) -> ?u8 {
+        self match {
+            .abs64 => ARM64_RELOC_UNSIGNED,
+            .call26 or .jump26 => ARM64_RELOC_BRANCH26,
+            .adr_prel_pg_hi21 => ARM64_RELOC_PAGE21,
+            .add_abs_lo12_nc
+            or .ldst8_abs_lo12_nc
+            or .ldst16_abs_lo12_nc
+            or .ldst32_abs_lo12_nc
+            or .ldst64_abs_lo12_nc
+            or .ldst128_abs_lo12_nc => ARM64_RELOC_PAGEOFF12,
+            .adr_got_page => ARM64_RELOC_GOT_LOAD_PAGE21,
+            .ld64_got_lo12_nc => ARM64_RELOC_GOT_LOAD_PAGEOFF12,
+            _ => null,
+        }
+    }
+
+    pub pure fn macho_is_pcrel(self) -> bool {
+        self match {
+            .call26
+            or .jump26
+            or .adr_prel_pg_hi21
+            or .adr_got_page
+            or .prel32
+            or .adr_prel_lo21
+            or .condbr19
+            or .tstbr14 => true,
+            _ => false,
+        }
+    }
+
+    pub pure fn macho_length_log2(self) -> u8 = if self == .abs64 { 3u8 } else { 2u8 }
+
+    pub pure fn needs_macho_addend(self, addend: i32) -> bool {
+        return false while addend == 0i32;
+        self match {
+            .call26
+            or .jump26
+            or .adr_prel_pg_hi21
+            or .add_abs_lo12_nc
+            or .ldst8_abs_lo12_nc
+            or .ldst16_abs_lo12_nc
+            or .ldst32_abs_lo12_nc
+            or .ldst64_abs_lo12_nc
+            or .ldst128_abs_lo12_nc => true,
+            _ => false,
+        }
+    }
+}
+
+-- Apple Mach-O 64 ARM64 `relocation_info.r_type` constants (`<mach-o/arm64/reloc.h>`).
+pub const ARM64_RELOC_UNSIGNED: u8 = 0u8;
+pub const ARM64_RELOC_SUBTRACTOR: u8 = 1u8;
+pub const ARM64_RELOC_BRANCH26: u8 = 2u8;
+pub const ARM64_RELOC_PAGE21: u8 = 3u8;
+pub const ARM64_RELOC_PAGEOFF12: u8 = 4u8;
+pub const ARM64_RELOC_GOT_LOAD_PAGE21: u8 = 5u8;
+pub const ARM64_RELOC_GOT_LOAD_PAGEOFF12: u8 = 6u8;
+pub const ARM64_RELOC_POINTER_TO_GOT: u8 = 7u8;
+pub const ARM64_RELOC_TLVP_LOAD_PAGE21: u8 = 8u8;
+pub const ARM64_RELOC_TLVP_LOAD_PAGEOFF12: u8 = 9u8;
+pub const ARM64_RELOC_ADDEND: u8 = 10u8;
+
+-- Encode a Mach-O 64 `ARM64_RELOC_ADDEND` `r_info` word (signed 24-bit addend, non-extern, length=2).
+pub pure fn encode_macho_addend_info(addend: i32) -> ?u32 {
+    return null while addend < -8_388_608i32 or addend > 8_388_607i32;
+    let sym24 = builtin.math.bit_and(addend'bitvec.as(u32), 0x00FF_FFFFu32);
+    let len_bits = 2u32.wrapping_shl(25u32);
+    let type_bits = ARM64_RELOC_ADDEND.as(u32).wrapping_shl(28u32);
+    builtin.math.bit_or(sym24, builtin.math.bit_or(len_bits, type_bits))
 }
 
 {- PC-relative fixup bitfield geometry inside a 32-bit AArch64 instruction. -}
@@ -232,6 +304,22 @@ pub struct CodeReloc {
 }
 
 derive Clone, Copy, Eq, Debug for CodeReloc;
+
+impl CodeReloc {
+    -- Encode this relocation's 32-bit Mach-O 64 `relocation_info.r_info` word for Darwin ARM64.
+    pub pure fn encode_macho_info(self, sym_or_sect_idx: u32, .is_extern: bool = true) -> ?u32 {
+        return null while sym_or_sect_idx > 0x00FF_FFFFu32;
+        let rtype = self.kind.macho_reloc_type()?;
+        let pcrel_bit: u32 = if self.kind.macho_is_pcrel() { 1u32.wrapping_shl(24u32) } else { 0u32 }
+        let len_bits: u32 = self.kind.macho_length_log2().as(u32).wrapping_shl(25u32);
+        let ext_bit: u32 = if is_extern { 1u32.wrapping_shl(27u32) } else { 0u32 }
+        let type_bits: u32 = rtype.as(u32).wrapping_shl(28u32);
+        builtin.math.bit_or(
+            sym_or_sect_idx,
+            builtin.math.bit_or(pcrel_bit, builtin.math.bit_or(len_bits, builtin.math.bit_or(ext_bit, type_bits))),
+        )
+    }
+}
 
 {- 4B zero-niche label entry. -}
 pub struct LabelEntry {

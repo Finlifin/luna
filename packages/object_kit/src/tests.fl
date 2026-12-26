@@ -1,6 +1,17 @@
 use bytes.ObjectErr;
-use file.{Format, ObjectFile}
-use fixtures.{COFF, ELF, MACH}
+use file.{Architecture, Format, ObjectFile}
+use fixtures.{COFF, COFF_ARM64, ELF, ELF_ARM64, ELF_ARM64_PAGE, MACH, MACH_ARM64, MACH_ARM64_PAGE}
+use reloc.{
+    ELF_R_AARCH64_ADD_ABS_LO12_NC,
+    ELF_R_AARCH64_ADR_PREL_PG_HI21,
+    ELF_R_AARCH64_CALL26,
+    ELF_R_AARCH64_JUMP26,
+    MACH_ARM64_RELOC_ADDEND,
+    MACH_ARM64_RELOC_BRANCH26,
+    MACH_ARM64_RELOC_PAGE21,
+    MACH_ARM64_RELOC_PAGEOFF12,
+    MACH_ARM64_RELOC_UNSIGNED,
+}
 use std.prelude.*;
 
 fn fail() -> NoReturn = std.process.abort();
@@ -94,4 +105,129 @@ test corrupted_offsets {
         _ => fail(),
     }
     expect(ObjectFile.parse(win.as_slice()) matches error ObjectErr.InvalidTable);
+}
+
+test elf_aarch64_object_and_page_relocs {
+    let basic = decode(ELF_ARM64);
+    let f0 = ObjectFile.parse(basic.as_slice())! { _ => fail() }
+    expect(f0.format() == .elf64);
+    expect(f0.architecture() == .aarch64);
+    let text0? = f0.find_section(".text")! { _ => fail() } else { fail() }
+    let r0 = f0.relocations(text0.index())! { _ => fail() }
+    expect(r0.len() == 1usize);
+    let rel0 = r0.get(0usize)! { _ => fail() }
+    expect(rel0.kind() == ELF_R_AARCH64_CALL26 or rel0.kind() == ELF_R_AARCH64_JUMP26);
+    expect(rel0.addend().unwrap_or(-1i64) == 0i64);
+
+    let paged = decode(ELF_ARM64_PAGE);
+    let f1 = ObjectFile.parse(paged.as_slice())! { _ => fail() }
+    expect(f1.format() == .elf64);
+    expect(f1.architecture() == .aarch64);
+    let text1? = f1.find_section(".text")! { _ => fail() } else { fail() }
+    let data1? = f1.find_section(".data")! { _ => fail() } else { fail() }
+    expect(data1.size() == 32usize);
+    let refs = f1.relocations(text1.index())! { _ => fail() }
+    expect(refs.len() == 3usize);
+    var saw_page21 = false;
+    var saw_lo12 = false;
+    var saw_branch = false;
+    for i in 0usize..refs.len() {
+        let r = refs.get(i)! { _ => fail() }
+        if r.kind() == ELF_R_AARCH64_ADR_PREL_PG_HI21 {
+            expect(r.addend().unwrap_or(0i64) == 12i64);
+            let sym = f1.symbol(r.symbol_index().unwrap())! { _ => fail() }
+            expect(sym.name().equals("tbl"));
+            saw_page21 = true;
+        } else if r.kind() == ELF_R_AARCH64_ADD_ABS_LO12_NC {
+            expect(r.addend().unwrap_or(0i64) == 12i64);
+            let sym = f1.symbol(r.symbol_index().unwrap())! { _ => fail() }
+            expect(sym.name().equals("tbl"));
+            saw_lo12 = true;
+        } else if r.kind() == ELF_R_AARCH64_JUMP26 or r.kind() == ELF_R_AARCH64_CALL26 {
+            let sym = f1.symbol(r.symbol_index().unwrap())! { _ => fail() }
+            expect(sym.name().equals("helper"));
+            saw_branch = true;
+        }
+    }
+    expect(saw_page21 and saw_lo12 and saw_branch);
+}
+
+test mach64_aarch64_object_and_addend_relocs {
+    let basic = decode(MACH_ARM64);
+    let f0 = ObjectFile.parse(basic.as_slice())! { _ => fail() }
+    expect(f0.format() == .mach64);
+    expect(f0.architecture() == .aarch64);
+    let text0? = f0.find_section("__text")! { _ => fail() } else { fail() }
+    let r0 = f0.relocations(text0.index())! { _ => fail() }
+    expect(r0.len() == 1usize);
+    let rel0 = r0.get(0usize)! { _ => fail() }
+    expect(rel0.kind() == MACH_ARM64_RELOC_BRANCH26);
+    expect(rel0.is_pcrel());
+    expect(rel0.is_extern());
+    expect(rel0.length_bytes() == 4u8);
+    let ext0 = f0.symbol(rel0.symbol_index().unwrap())! { _ => fail() }
+    expect(ext0.name().equals("_adjust"));
+
+    let paged = decode(MACH_ARM64_PAGE);
+    let f1 = ObjectFile.parse(paged.as_slice())! { _ => fail() }
+    expect(f1.format() == .mach64);
+    expect(f1.architecture() == .aarch64);
+    let text1? = f1.find_section("__text")! { _ => fail() } else { fail() }
+    let data1? = f1.find_section("__data")! { _ => fail() } else { fail() }
+    expect(data1.size() == 32usize);
+    let refs = f1.relocations(text1.index())! { _ => fail() }
+    expect(refs.len() == 5usize);
+    var saw_branch = false;
+    var saw_page21 = false;
+    var saw_pageoff12 = false;
+    var addend_count = 0usize;
+    for i in 0usize..refs.len() {
+        let r = refs.get(i)! { _ => fail() }
+        if r.kind() == MACH_ARM64_RELOC_BRANCH26 {
+            expect(r.is_pcrel() and r.is_extern() and r.length_bytes() == 4u8);
+            let sym = f1.symbol(r.symbol_index().unwrap())! { _ => fail() }
+            expect(sym.name().equals("_helper"));
+            saw_branch = true;
+        } else if r.kind() == MACH_ARM64_RELOC_PAGE21 {
+            expect(r.is_pcrel() and r.is_extern() and r.length_bytes() == 4u8);
+            let sym = f1.symbol(r.symbol_index().unwrap())! { _ => fail() }
+            expect(sym.name().equals("_tbl"));
+            saw_page21 = true;
+        } else if r.kind() == MACH_ARM64_RELOC_PAGEOFF12 {
+            expect((not r.is_pcrel()) and r.is_extern() and r.length_bytes() == 4u8);
+            let sym = f1.symbol(r.symbol_index().unwrap())! { _ => fail() }
+            expect(sym.name().equals("_tbl"));
+            saw_pageoff12 = true;
+        } else if r.kind() == MACH_ARM64_RELOC_ADDEND {
+            expect((not r.is_extern()) and r.symbol_index().is_none() and r.section_index().is_none());
+            expect(r.addend().unwrap_or(0i64) == 12i64);
+            addend_count += 1usize;
+        }
+    }
+    expect(saw_branch and saw_page21 and saw_pageoff12 and addend_count == 2usize);
+
+    -- Non-extern section-local relocation in `__compact_unwind` points back to `__text`.
+    let cu? = f1.find_section("__compact_unwind")! { _ => fail() } else { fail() }
+    let cu_refs = f1.relocations(cu.index())! { _ => fail() }
+    expect(cu_refs.len() >= 1usize);
+    let cu_r = cu_refs.get(0usize)! { _ => fail() }
+    expect(cu_r.kind() == MACH_ARM64_RELOC_UNSIGNED);
+    expect(not cu_r.is_extern());
+    expect(cu_r.section_index().unwrap_or(usize.MAX) == text1.index());
+}
+
+test coff_aarch64_object_and_x86_64_arch {
+    let arm_coff = decode(COFF_ARM64);
+    let fc = ObjectFile.parse(arm_coff.as_slice())! { _ => fail() }
+    expect(fc.format() == .coff);
+    expect(fc.architecture() == .aarch64);
+    let text? = fc.find_section(".text")! { _ => fail() } else { fail() }
+    expect(text.data().len() > 0usize);
+
+    let x86_elf = decode(ELF);
+    let fe = ObjectFile.parse(x86_elf.as_slice())! { _ => fail() }
+    expect(fe.architecture() == .x86_64);
+    let x86_mach = decode(MACH);
+    let fm = ObjectFile.parse(x86_mach.as_slice())! { _ => fail() }
+    expect(fm.architecture() == .x86_64);
 }

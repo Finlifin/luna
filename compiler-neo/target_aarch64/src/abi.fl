@@ -5,8 +5,21 @@
     (`x8` = nr, `x0..x5` = args, `svc #0`), and OSDC 176-byte context switch layout.
 -}
 use builtin.fmt.{ByteWriter, Debug, Display}
-use luna_flow_ir.{AbiHfaElemKind, CAbiKind, CallAbiClassifier}
+use luna_flow_ir.{
+    AbiHfaElemKind,
+    CAbiKind,
+    CallAbiClassifier,
+    FlowGraph,
+    FlowNodeId,
+    FlowOpKind,
+    FlowScalarConvKind,
+    FlowValId,
+    SimdMemMode,
+    SimdSubOp,
+}
+use luna_pool.TermId;
 use regs.{Gpr64, Vec128}
+use std.mem.Allocator;
 use std.prelude.*;
 
 pub enum CallingConv {
@@ -36,6 +49,10 @@ impl CallingConv {
             _ => CAbiKind.aapcs64,
         }
     }
+
+    pub pure fn is_c_abi(self) -> bool = self == .aapcs64 or self == .darwin_aapcs64;
+
+    pub pure fn is_darwin(self) -> bool = self == .darwin_aapcs64;
 }
 
 {- Compact 32-bit bitmask specification of an AArch64 calling convention. -}
@@ -50,6 +67,8 @@ pub struct AbiRegSpec {
     pub red_zone_bytes: u8,       -- 0B on Linux AAPCS64 / FlurryFast (128B on Darwin)
     pub vec_callee_save_bytes: u8, -- 8B (`d8..d15` low 64 bits per AAPCS64)
     pub ipra_shrinkable: bool,
+    pub stack_subword_packed: bool,   -- Darwin AAPCS64 packs sub-8B scalar stack args
+    pub variadic_anon_on_stack: bool, -- Darwin AAPCS64 passes all anonymous variadic args on stack
     pub gp_args: Array<Gpr64, 8usize>,
     pub gp_rets: Array<Gpr64, 4usize>,
     pub fp_args: Array<Vec128, 8usize>,
@@ -115,6 +134,8 @@ impl AbiRegSpec {
             red_zone_bytes: 0u8,
             vec_callee_save_bytes: 8u8,
             ipra_shrinkable: false,
+            stack_subword_packed: false,
+            variadic_anon_on_stack: false,
             gp_args: Self.standard_gp_args(),
             gp_rets: Self.standard_gp_rets(),
             fp_args: Self.standard_fp_args(),
@@ -132,6 +153,8 @@ impl AbiRegSpec {
         var s = Self.aapcs64();
         s.cc = CallingConv.darwin_aapcs64;
         s.red_zone_bytes = 128u8;
+        s.stack_subword_packed = true;
+        s.variadic_anon_on_stack = true;
         s
     }
 
@@ -156,6 +179,8 @@ impl AbiRegSpec {
             red_zone_bytes: 0u8,
             vec_callee_save_bytes: 8u8,
             ipra_shrinkable: true,
+            stack_subword_packed: false,
+            variadic_anon_on_stack: false,
             gp_args: Self.standard_gp_args(),
             gp_rets: Self.standard_gp_rets(),
             fp_args: Self.standard_fp_args(),
@@ -206,6 +231,26 @@ impl AbiRegSpec {
 
     pub fn new_c_classifier(self) -> CallAbiClassifier =
         CallAbiClassifier.new(self.cc.to_c_abi());
+
+    pub pure fn is_c_abi(self) -> bool = self.cc.is_c_abi();
+
+    pub pure fn is_darwin(self) -> bool = self.cc.is_darwin();
+
+    -- Invariant: `x18` (platform register on Darwin/Windows) is NEVER allocatable.
+    pub pure fn reserves_x18(self) -> bool = (self.gp_allocatable and Gpr64.x18.bit_mask()) == 0u32'bitvec;
+
+    -- Mach-O uses a leading `_` symbol prefix on Darwin; ELF64 Linux uses none.
+    pub pure fn symbol_prefix(self) -> str = if self.cc == .darwin_aapcs64 { "_" } else { "" }
+
+    -- Format a linker symbol name with Mach-O leading `_` on Darwin and verbatim on ELF64.
+    pub fn format_symbol_name(self, raw: str) -> String {
+        let pfx = self.symbol_prefix();
+        if pfx.is_empty() {
+            String.from_str(raw)
+        } else {
+            std.fmt.format("{}{}", pfx, raw)
+        }
+    }
 }
 
 impl Display for AbiRegSpec {
@@ -270,4 +315,406 @@ impl OsdcContextLayout {
     pub pure fn linux_syscall_args() -> Array<Gpr64, 6usize> {
         [Gpr64.x0, Gpr64.x1, Gpr64.x2, Gpr64.x3, Gpr64.x4, Gpr64.x5]
     }
+}
+
+-- ── First-Class AAPCS64 / Darwin ARM64 Value & HFA/HVA Call Assignment ──────
+
+{- Scalar/vector register class for AAPCS64/Darwin parameter and return lowering. -}
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+pub enum Aarch64ValAbiKind {
+    gpr = 0,
+    f32 = 1,
+    f64 = 2,
+    vec128 = 3,
+    f16 = 4,
+    vec64 = 5,
+}
+
+impl Clone for Aarch64ValAbiKind {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for Aarch64ValAbiKind {}
+
+impl Eq for Aarch64ValAbiKind {
+    fn eq(*self, other: *Self) -> bool = self.*.raw_u8() == other.*.raw_u8();
+}
+
+impl Debug for Aarch64ValAbiKind {
+    fn write_debug(*self, output: *W) -> !W.Err void where W :- ByteWriter {
+        output.write_str(self.*.name())
+    }
+}
+
+impl Aarch64ValAbiKind {
+    pub pure fn raw_u8(self) -> u8 = self'bitvec.as(u8);
+
+    pub pure fn name(self) -> str {
+        self match {
+            .gpr => "gpr",
+            .f32 => "f32",
+            .f64 => "f64",
+            .vec128 => "vec128",
+            .f16 => "f16",
+            .vec64 => "vec64",
+        }
+    }
+
+    pub pure fn is_fp_or_simd(self) -> bool = self != .gpr;
+
+    pub pure fn elem_bytes(self) -> u32 {
+        self match {
+            .f16 => 2u32,
+            .f32 => 4u32,
+            .gpr or .f64 or .vec64 => 8u32,
+            .vec128 => 16u32,
+        }
+    }
+
+    pub pure fn from_hfa_elem_kind(e: AbiHfaElemKind) -> Self {
+        e match {
+            .f16 or .bf16 => .f16,
+            .f32 => .f32,
+            .f64 => .f64,
+            .vec64 => .vec64,
+            .vec128 => .vec128,
+        }
+    }
+
+    pub pure fn from_hfa_aux_code(code: u32) -> Self {
+        code match {
+            1u32 => .f32,
+            2u32 => .vec128,
+            3u32 => .f16,
+            4u32 => .vec64,
+            _ => .f64,
+        }
+    }
+
+    pub pure fn hfa_aux_code(self) -> u32 {
+        self match {
+            .f32 => 1u32,
+            .vec128 => 2u32,
+            .f16 => 3u32,
+            .vec64 => 4u32,
+            _ => 0u32,
+        }
+    }
+
+    pub pure fn from_term(term: TermId) -> Self {
+        let raw = term'bitvec.as(u32);
+        when {
+            raw == TermId.ty_f32'bitvec.as(u32) => .f32,
+            raw == TermId.ty_f64'bitvec.as(u32) => .f64,
+            raw == TermId.ty_f16'bitvec.as(u32) or raw == TermId.ty_bf16'bitvec.as(u32) => .f16,
+            else => .gpr,
+        }
+    }
+}
+
+{- Decoded `FLOW_RET_ABI_HFA` packet metadata (element kind, lane count 1..=4, stride). -}
+pub struct HfaAuxInfo {
+    pub elem: Aarch64ValAbiKind,
+    pub count: usize,
+    pub stride_bytes: u32,
+    pub total_bytes: u32,
+}
+
+derive Clone, Copy, Eq, Debug for HfaAuxInfo;
+
+pub pure fn decode_hfa_aux(raw_count: u32, raw_elem: u32) -> HfaAuxInfo {
+    let count = raw_count.clamp(1u32, 4u32).as(usize);
+    let elem = Aarch64ValAbiKind.from_hfa_aux_code(raw_elem);
+    let stride = elem.elem_bytes();
+    HfaAuxInfo {
+        elem: elem,
+        count: count,
+        stride_bytes: stride,
+        total_bytes: stride * count.as(u32),
+    }
+}
+
+{- Per-parameter / per-return AAPCS64 & Darwin ARM64 ABI descriptor. -}
+pub struct Aarch64ParamAbi {
+    pub kind: Aarch64ValAbiKind = .gpr,
+    pub count: u8 = 1u8,
+    pub align_bytes: u8 = 8u8,
+    pub is_variadic_anon: bool = false,
+}
+
+derive Clone, Copy, Eq, Debug for Aarch64ParamAbi;
+
+impl Aarch64ParamAbi {
+    pub pure fn gpr() -> Self = Self { kind: .gpr, count: 1u8, align_bytes: 8u8, is_variadic_anon: false }
+
+    pub pure fn gpr_subword(bytes: u8) -> Self =
+        Self { kind: .gpr, count: 1u8, align_bytes: bytes.max(1u8), is_variadic_anon: false }
+
+    pub pure fn gpr_pair(.align_bytes: u8 = 16u8) -> Self =
+        Self { kind: .gpr, count: 2u8, align_bytes: align_bytes, is_variadic_anon: false }
+
+    pub pure fn f32() -> Self = Self { kind: .f32, count: 1u8, align_bytes: 4u8, is_variadic_anon: false }
+
+    pub pure fn f64() -> Self = Self { kind: .f64, count: 1u8, align_bytes: 8u8, is_variadic_anon: false }
+
+    pub pure fn vec128() -> Self = Self { kind: .vec128, count: 1u8, align_bytes: 16u8, is_variadic_anon: false }
+
+    pub pure fn hfa_f32(count: u8) -> Self =
+        Self { kind: .f32, count: count.clamp(1u8, 4u8), align_bytes: 4u8, is_variadic_anon: false }
+
+    pub pure fn hfa_f64(count: u8) -> Self =
+        Self { kind: .f64, count: count.clamp(1u8, 4u8), align_bytes: 8u8, is_variadic_anon: false }
+
+    pub pure fn hva_v128(count: u8) -> Self =
+        Self { kind: .vec128, count: count.clamp(1u8, 4u8), align_bytes: 16u8, is_variadic_anon: false }
+
+    pub pure fn variadic_anon(kind: Aarch64ValAbiKind) -> Self {
+        let al = kind.elem_bytes().max(8u32).as(u8);
+        Self { kind: kind, count: 1u8, align_bytes: al, is_variadic_anon: true }
+    }
+
+    pub pure fn total_bytes(self) -> u32 {
+        let base = if self.kind == .gpr and self.count == 1u8 {
+            self.align_bytes.as(u32).min(8u32)
+        } else {
+            self.kind.elem_bytes() * self.count.as(u32)
+        }
+        base.max(1u32)
+    }
+
+    pub pure fn is_hfa_or_hva(self) -> bool = self.kind.is_fp_or_simd() and self.count > 1u8;
+}
+
+{- Physical AAPCS64 / Darwin ARM64 register or stack location assigned to one argument. -}
+pub enum Aarch64AssignedLoc {
+    gpr { first_reg: u8, count: u8 },
+    fpr { kind: Aarch64ValAbiKind, first_reg: u8, count: u8 },
+    stack { byte_offset: u32, size_bytes: u32, kind: Aarch64ValAbiKind, count: u8 },
+}
+
+derive Clone, Copy, Eq, Debug for Aarch64AssignedLoc;
+
+pure fn abi_align_up_u32(val: u32, align: u32) -> u32 {
+    let a = if align == 0u32 { 1u32 } else { align }
+    let rem = val % a;
+    if rem == 0u32 { val } else { val + (a - rem) }
+}
+
+{-
+    Deterministic AAPCS64 / Darwin AAPCS64 parameter & outgoing-call argument assigner.
+    Shared by BOTH Track-1 TPDE and Track-2 max-opt ISel/emitter so caller and callee
+    always agree on `x0..x7` (NGRN), `v0..v7` (NSRN), dedicated `x8` sret (unshifted),
+    HFA/HVA consecutive `v` allocation + C.3 saturation, and Darwin stack variadics.
+-}
+pub struct Aarch64CallAssigner {
+    pub abi_spec: AbiRegSpec,
+    pub next_gp: u8,
+    pub next_fp: u8,
+    pub stack_offset: u32,
+}
+
+derive Clone, Copy, Eq for Aarch64CallAssigner;
+
+impl Aarch64CallAssigner {
+    pub pure fn new(abi_spec: AbiRegSpec) -> Self {
+        Self {
+            abi_spec: abi_spec,
+            next_gp: 0u8,
+            next_fp: 0u8,
+            stack_offset: 0u32,
+        }
+    }
+
+    pub pure fn final_stack_bytes(self) -> u32 =
+        abi_align_up_u32(self.stack_offset, self.abi_spec.stack_align.as(u32));
+
+    fn alloc_stack(*self, size: u32, align: u32, pack_subword: bool) -> u32 {
+        let slot_align = if pack_subword { align.max(1u32) } else { align.max(8u32) }
+        let slot_size = if pack_subword { size.max(1u32) } else { abi_align_up_u32(size.max(1u32), 8u32) }
+        let off = abi_align_up_u32(self.stack_offset.*, slot_align);
+        self.stack_offset.* = off + slot_size;
+        off
+    }
+
+    pub fn assign(*self, p: Aarch64ParamAbi) -> Aarch64AssignedLoc {
+        let abi_spec = self.abi_spec.*;
+        let sz = p.total_bytes();
+        let al = p.align_bytes.as(u32).max(1u32);
+
+        -- Apple Darwin AAPCS64 passes all anonymous variadic args on the stack (8B-aligned slots).
+        if p.is_variadic_anon and abi_spec.variadic_anon_on_stack {
+            let off = self.alloc_stack(sz.max(8u32), al.max(8u32), false);
+            return .stack { byte_offset: off, size_bytes: sz.max(8u32), kind: p.kind, count: p.count };
+        }
+
+        if p.kind.is_fp_or_simd() {
+            let need = p.count.clamp(1u8, 4u8);
+            if self.next_fp.* + need <= abi_spec.fp_arg_count {
+                let first = self.next_fp.*;
+                self.next_fp.* = first + need;
+                return .fpr { kind: p.kind, first_reg: first, count: need };
+            }
+            -- AAPCS64 C.3: once an FP/HFA/HVA spills, saturate NSRN so smaller later FP args also spill.
+            self.next_fp.* = abi_spec.fp_arg_count;
+            let pack = abi_spec.stack_subword_packed and need == 1u8;
+            let off = self.alloc_stack(sz, al, pack);
+            return .stack { byte_offset: off, size_bytes: sz, kind: p.kind, count: need };
+        }
+
+        let need_gp = p.count.clamp(1u8, 2u8);
+        var gp_start = self.next_gp.*;
+        -- AAPCS64 C.8: 16B-aligned GPR pair rounds NGRN up to an even register on Linux AAPCS64.
+        if not abi_spec.is_darwin() and need_gp == 2u8 and al >= 16u32 and (gp_start % 2u8) != 0u8 {
+            gp_start += 1u8;
+        }
+        if gp_start + need_gp <= abi_spec.gp_arg_count {
+            self.next_gp.* = gp_start + need_gp;
+            return .gpr { first_reg: gp_start, count: need_gp };
+        }
+        self.next_gp.* = abi_spec.gp_arg_count;
+        let pack = abi_spec.stack_subword_packed and need_gp == 1u8;
+        let off = self.alloc_stack(sz, al, pack);
+        .stack { byte_offset: off, size_bytes: sz, kind: .gpr, count: need_gp }
+    }
+}
+
+pure fn simd_subop_produces_vec(s: SimdSubOp) -> bool {
+    not (s matches .extract_lane
+        or .msb_mask
+        or .cmpeq_mask
+        or .cmpne_mask
+        or .cmplt_u_mask
+        or .cmple_u_mask
+        or .cmpgt_u_mask
+        or .cmpge_u_mask
+        or .cmplt_s_mask
+        or .cmple_s_mask
+        or .cmpgt_s_mask
+        or .cmpge_s_mask
+        or .reduce_add
+        or .reduce_xor
+        or .reduce_min_s
+        or .reduce_max_s
+        or .reduce_min_u
+        or .reduce_max_u)
+}
+
+pure fn simd_subop_arg_is_vec(s: SimdSubOp, arg_idx: usize) -> bool {
+    s match {
+        .splat => false,
+        .extract_lane or .shl_scalar or .shr_u_scalar or .sar_s_scalar => arg_idx == 0usize,
+        .select_bitmask => arg_idx != 0usize,
+        _ => true,
+    }
+}
+
+{- Infer the AAPCS64 scalar/SIMD ABI kind of a `FlowValId` produced by a FlowGraph node. -}
+pub fn infer_c_abi_val_kind(
+    graph: *FlowGraph<.A = FA, .allocator = fa>,
+    fv: FlowValId,
+) -> Aarch64ValAbiKind
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
+{
+    if fv.is_node_out() {
+        if FlowNodeId.from_index(fv.slot_index()) is nid? do {
+            if graph.hot_row(nid) is hot? do {
+                if hot.op == .simd_op {
+                    if graph.decode_packet(nid) is pkt? do {
+                        if SimdSubOp.decode(graph.packet_aux(pkt, 0usize).unwrap_or(0u32)) is s? do {
+                            if simd_subop_produces_vec(s) {
+                                return .vec128;
+                            }
+                        }
+                    }
+                } else if hot.op == .simd_mem {
+                    if graph.decode_packet(nid) is pkt? do {
+                        let mode = SimdMemMode.decode(graph.packet_aux(pkt, 0usize).unwrap_or(0u32));
+                        if mode is m? do {
+                            if not m.is_store() {
+                                return .vec128;
+                            }
+                        }
+                    }
+                }
+                let tk = Aarch64ValAbiKind.from_term(hot.result_ty.term());
+                if tk.is_fp_or_simd() {
+                    return tk;
+                }
+            }
+        }
+    }
+    .gpr
+}
+
+{- Infer the AAPCS64 scalar/SIMD ABI kind of an untyped region parameter from its FlowGraph uses. -}
+pub fn infer_c_abi_param_kind(
+    graph: *FlowGraph<.A = FA, .allocator = fa>,
+    param_val: FlowValId,
+) -> Aarch64ValAbiKind
+where
+    FA: Type,
+    requires FA :- Allocator,
+    quote fa: lift *FA,
+{
+    let n = graph.node_count();
+    for i in 0usize..n {
+        let nid? = FlowNodeId.from_index(i) else { continue; }
+        let hot? = graph.hot_row(nid) else { continue; }
+        continue while hot.flags.is_dead or not hot.flags.is_packet;
+        let pkt? = graph.decode_packet(nid) else { continue; }
+        var uses_param = false;
+        for vi in 0usize..pkt.val_in.len_usize() {
+            if graph.packet_val_in(pkt, vi) == param_val {
+                uses_param = true;
+                break;
+            }
+        }
+        continue while not uses_param;
+        hot.op match {
+            .float_binary or .float_unary => {
+                let bits = graph.packet_aux(pkt, 1usize).unwrap_or(64u32);
+                return if bits == 32u32 { .f32 } else { .f64 };
+            },
+            .scalar_cmp => {
+                let aux1 = graph.packet_aux(pkt, 1usize).unwrap_or(0u32);
+                if aux1 != 0u32 {
+                    let bits = if aux1 == 32u32 or aux1 == 64u32 { aux1 } else { graph.packet_aux(pkt, 2usize).unwrap_or(64u32) }
+                    return if bits == 32u32 { .f32 } else { .f64 };
+                }
+            },
+            .scalar_conv => {
+                let conv = FlowScalarConvKind.from_code(graph.packet_aux(pkt, 0usize).unwrap_or(0u32));
+                if conv is c? do {
+                    c match {
+                        .f32_to_f64 or .f32_to_i64 or .f32_to_u64 => return .f32,
+                        .f64_to_f32 or .f64_to_i64 or .f64_to_u64 => return .f64,
+                        _ => {},
+                    }
+                }
+            },
+            .early_exit => {
+                let tk = Aarch64ValAbiKind.from_term(hot.result_ty.term());
+                if tk.is_fp_or_simd() {
+                    return tk;
+                }
+            },
+            _ => {
+                if hot.op == .simd_op {
+                    if SimdSubOp.decode(graph.packet_aux(pkt, 0usize).unwrap_or(0u32)) is s? do {
+                        for vi in 0usize..pkt.val_in.len_usize() {
+                            if graph.packet_val_in(pkt, vi) == param_val and simd_subop_arg_is_vec(s, vi) {
+                                return .vec128;
+                            }
+                        }
+                    }
+                }
+            },
+        }
+    }
+    .gpr
 }

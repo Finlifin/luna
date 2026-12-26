@@ -413,4 +413,37 @@ where
         let w = builtin.math.bit_or(0xD50B_7520u32, rt.raw_u8().as(u32));
         self.try_emit_word(w)
     }
+
+    -- Inline 4 KiB guard-page stack probe for large AArch64 stack frames (`bytes >= 4096`).
+    -- Strictly uses ONLY `x16` scratch (NEVER `x18`, preserving `x0..x8`, `v0..v7`, `x29`, `x30`,
+    -- and NZCV flags) and emits position-independent fixed-displacement branches so rotated
+    -- TPDE prologues require zero label fixups.
+    pub fn try_emit_inline_stack_probe(*self, bytes: u32) -> ![AllocErr, Aarch64EncodeErr] void
+    where
+        outcomes self.emit_outcomes(alloc),
+    {
+        return while bytes == 0u32;
+        return error Aarch64EncodeErr.UnalignedStackBump while (bytes % 16u32) != 0u32;
+        if bytes < 4096u32 {
+            self.try_sub_sp_imm(bytes)!;
+            return;
+        }
+        let pages = bytes / 4096u32;
+        let rem = bytes % 4096u32;
+        if pages == 1u32 {
+            self.try_sub_imm(RegWidth.w64, GprOrSp.sp, GprOrSp.sp, 1u16, Shift12.lsl12)!;
+            self.try_str_uoff(RegWidth.w64, GprOrZr.xzr, GprOrSp.sp, 0u32)!;
+        } else {
+            self.try_mov_imm64(Gpr64.x16, pages.as(u64))!;
+            -- Fixed 4-instruction probe loop (16 bytes; `cbnz x16, #-12` jumps back to `sub sp, #4096`):
+            self.try_sub_imm(RegWidth.w64, GprOrSp.sp, GprOrSp.sp, 1u16, Shift12.lsl12)!;
+            self.try_str_uoff(RegWidth.w64, GprOrZr.xzr, GprOrSp.sp, 0u32)!;
+            self.try_sub_imm(RegWidth.w64, Gpr64.x16.as_sp(), Gpr64.x16.as_sp(), 1u16, Shift12.lsl0)!;
+            self.try_cbnz_imm(RegWidth.w64, Gpr64.x16.as_zr(), -12i32)!;
+        }
+        if rem > 0u32 {
+            self.try_sub_imm(RegWidth.w64, GprOrSp.sp, GprOrSp.sp, rem.as(u16), Shift12.lsl0)!;
+            self.try_str_uoff(RegWidth.w64, GprOrZr.xzr, GprOrSp.sp, 0u32)!;
+        }
+    }
 }

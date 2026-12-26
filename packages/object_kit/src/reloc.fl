@@ -1,10 +1,32 @@
 use bytes.{ObjectErr, Table}
-use file.{Format, ObjectFile}
+use file.{Architecture, Format, ObjectFile}
+
+-- ELF64 AArch64 (`EM_AARCH64 = 183`) relocation type constants.
+pub const ELF_R_AARCH64_ABS64: u32 = 257u32;
+pub const ELF_R_AARCH64_PREL32: u32 = 261u32;
+pub const ELF_R_AARCH64_ADR_PREL_PG_HI21: u32 = 275u32;
+pub const ELF_R_AARCH64_ADD_ABS_LO12_NC: u32 = 277u32;
+pub const ELF_R_AARCH64_JUMP26: u32 = 282u32;
+pub const ELF_R_AARCH64_CALL26: u32 = 283u32;
+pub const ELF_R_AARCH64_ADR_GOT_PAGE: u32 = 311u32;
+pub const ELF_R_AARCH64_LD64_GOT_LO12_NC: u32 = 312u32;
+
+-- Mach-O 64 ARM64 (`CPU_TYPE_ARM64 = 0x0100000c`) relocation type constants.
+pub const MACH_ARM64_RELOC_UNSIGNED: u32 = 0u32;
+pub const MACH_ARM64_RELOC_SUBTRACTOR: u32 = 1u32;
+pub const MACH_ARM64_RELOC_BRANCH26: u32 = 2u32;
+pub const MACH_ARM64_RELOC_PAGE21: u32 = 3u32;
+pub const MACH_ARM64_RELOC_PAGEOFF12: u32 = 4u32;
+pub const MACH_ARM64_RELOC_GOT_LOAD_PAGE21: u32 = 5u32;
+pub const MACH_ARM64_RELOC_GOT_LOAD_PAGEOFF12: u32 = 6u32;
+pub const MACH_ARM64_RELOC_ADDEND: u32 = 10u32;
 
 pub struct Relocations {
     rows: Table,
     format: Format,
+    arch: Architecture,
     slots: usize,
+    section_count: usize,
 }
 
 derive Clone, Copy for Relocations;
@@ -17,7 +39,11 @@ pub struct Relocation {
     offset: u64,
     kind: u32,
     symbol: ?usize,
+    section: ?usize,
     addend: ?i64,
+    pcrel: bool,
+    extern_sym: bool,
+    length: u8,
 }
 
 derive Clone, Copy, Debug for Relocation;
@@ -26,7 +52,11 @@ impl Relocation {
     pub fn offset(self) -> u64 = self.offset;
     pub fn kind(self) -> u32 = self.kind;
     pub fn symbol_index(self) -> ?usize = self.symbol;
+    pub fn section_index(self) -> ?usize = self.section;
     pub fn addend(self) -> ?i64 = self.addend;
+    pub fn is_pcrel(self) -> bool = self.pcrel;
+    pub fn is_extern(self) -> bool = self.extern_sym;
+    pub fn length_bytes(self) -> u8 = self.length;
 }
 
 impl Relocations {
@@ -35,7 +65,11 @@ impl Relocations {
     pub fn get(self, index: usize) -> !ObjectErr Relocation {
         let row = self.rows.row(index)!;
         var symbol: ?usize = null;
+        var section: ?usize = null;
         var addend: ?i64 = null;
+        var pcrel = false;
+        var extern_sym = true;
+        var length: u8 = 0u8;
         let (offset, kind) = self.format match {
             .elf64 => {
                 symbol = row.size(12usize, 4usize)!;
@@ -52,15 +86,41 @@ impl Relocations {
                 let address = row.read(0usize, 4usize)!;
                 return error ObjectErr.Unsupported while address >= 0x80000000u64;
                 let info = row.read(4usize, 4usize)!;
-                if info'bitvec[27..28].as(u8) != 0u8 {
-                    symbol = row.size(4usize, 3usize)!;
+                let raw24 = info'bitvec[0..24].as(u32);
+                pcrel = info'bitvec[24..25].as(u8) != 0u8;
+                let len_log2 = info'bitvec[25..27].as(u32);
+                length = (1u32.wrapping_shl(len_log2)).as(u8);
+                extern_sym = info'bitvec[27..28].as(u8) != 0u8;
+                let rtype = info'bitvec[28..32].as(u32);
+                if extern_sym {
+                    symbol = raw24.as(usize);
+                } else if self.arch == .aarch64 and rtype == MACH_ARM64_RELOC_ADDEND {
+                    -- `ARM64_RELOC_ADDEND` packs a signed 24-bit addend in `r_symbolnum`.
+                    addend = if raw24 >= 0x80_0000u32 {
+                        raw24.as(i64) - 0x0100_0000i64
+                    } else {
+                        raw24.as(i64)
+                    };
+                } else if raw24 > 0u32 {
+                    let sidx = raw24.as(usize) - 1usize;
+                    return error ObjectErr.Index while sidx >= self.section_count;
+                    section = sidx;
                 }
-                (address, info'bitvec[28..32].as(u32))
+                (address, rtype)
             },
         }
         if symbol is n? do {
             return error ObjectErr.Index while n >= self.slots;
         }
-        Relocation { offset: offset, kind: kind, symbol: symbol, addend: addend }
+        Relocation {
+            offset: offset,
+            kind: kind,
+            symbol: symbol,
+            section: section,
+            addend: addend,
+            pcrel: pcrel,
+            extern_sym: extern_sym,
+            length: length,
+        }
     }
 }

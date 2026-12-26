@@ -715,6 +715,17 @@ where
             let r = resolve_op_gpr(func, ops[1usize].*)!;
             code.try_cmp_reg(RegWidth.w64, l.as_zr(), r.as_zr())!;
         },
+        .cmp_rr32 => {
+            let l = resolve_op_gpr(func, ops[0usize].*)!;
+            let r = resolve_op_gpr(func, ops[1usize].*)!;
+            code.try_cmp_reg(RegWidth.w32, l.as_zr(), r.as_zr())!;
+        },
+        .blsr_r64 => {
+            let d = resolve_op_gpr(func, ops[0usize].*)!;
+            let s = resolve_op_gpr(func, ops[1usize].*)!;
+            map_enc(code.try_sub_imm(RegWidth.w64, Gpr64.x16.as_sp(), s.as_sp(), 1u16, Shift12.lsl0))!;
+            code.try_and_reg(RegWidth.w64, d.as_zr(), s.as_zr(), Gpr64.x16.as_zr())!;
+        },
         .cmp_ri12 => {
             let l = resolve_op_gpr(func, ops[0usize].*)!;
             let imm = ops[1usize].*.payload;
@@ -773,6 +784,26 @@ where
             let off = total_frame_bytes.as(i32) + (stack_idx * 8u32).as(i32);
             map_enc(code.try_ldr_any_off(8u32, d, base, off))!;
         },
+        .ldr_stack_param_off => {
+            let byte_off = ops[1usize].*.payload;
+            let width_b = if ops.len() >= 3usize { ops[2usize].*.payload } else { 8u32 }
+            let base = if total_frame_bytes > 0u32 { Gpr64.fp.as_sp() } else { GprOrSp.sp }
+            let off = total_frame_bytes.as(i32) + byte_off.as(i32);
+            if ops[0usize].*.reg_class == .vec128 {
+                let d = resolve_op_vec(func, ops[0usize].*)!;
+                map_enc(code.try_ldr_q_any_off(d, base, off))!;
+            } else {
+                let d = resolve_op_gpr(func, ops[0usize].*)!;
+                map_enc(code.try_ldr_any_off(width_b.min(8u32), d, base, off))!;
+            }
+        },
+        .addr_stack_param => {
+            let d = resolve_op_gpr(func, ops[0usize].*)!;
+            let byte_off = ops[1usize].*.payload;
+            let base = if total_frame_bytes > 0u32 { Gpr64.fp.as_sp() } else { GprOrSp.sp }
+            let off = total_frame_bytes.as(i32) + byte_off.as(i32);
+            map_enc(code.try_addr_plus_off(d, base, off))!;
+        },
         .ptr_elem => {
             let d = resolve_op_gpr(func, ops[0usize].*)!;
             let b = resolve_op_gpr(func, ops[1usize].*)!;
@@ -806,10 +837,12 @@ where
                 .min => code.try_fminnm_scalar(fw, Vec128.v30, Vec128.v30, Vec128.v31)!,
                 .max => code.try_fmaxnm_scalar(fw, Vec128.v30, Vec128.v30, Vec128.v31)!,
                 .rem => {
-                    code.try_fdiv_scalar(fw, Vec128.v29, Vec128.v30, Vec128.v31)!;
-                    code.try_frintz_scalar(fw, Vec128.v29, Vec128.v29)!;
-                    code.try_fmul_scalar(fw, Vec128.v29, Vec128.v29, Vec128.v31)!;
-                    code.try_fsub_scalar(fw, Vec128.v30, Vec128.v30, Vec128.v29)!;
+                    -- Uses ONLY scratch `v30`/`v31` (never clobbering allocatable `v29`!).
+                    code.try_fdiv_scalar(fw, Vec128.v30, Vec128.v30, Vec128.v31)!;
+                    code.try_frintz_scalar(fw, Vec128.v30, Vec128.v30)!;
+                    code.try_fmul_scalar(fw, Vec128.v30, Vec128.v30, Vec128.v31)!;
+                    code.try_fmov_gp_to_fp(fw, Vec128.v31, l.as_zr())!;
+                    code.try_fsub_scalar(fw, Vec128.v30, Vec128.v31, Vec128.v30)!;
                 },
             }
             code.try_fmov_fp_to_gp(fw, d.as_zr(), Vec128.v30)!;
@@ -929,6 +962,50 @@ where
             let d = resolve_op_vec(func, ops[0usize].*)!;
             let s = resolve_op_vec(func, ops[1usize].*)!;
             if d != s { code.try_neon_mov16b(d, s)!; }
+        },
+        .fmov_gpr_to_s => {
+            let d = resolve_op_vec(func, ops[0usize].*)!;
+            let s = resolve_op_gpr(func, ops[1usize].*)!;
+            code.try_fmov_gp_to_fp(FloatWidth.f32, d, s.as_zr())!;
+        },
+        .fmov_gpr_to_d => {
+            let d = resolve_op_vec(func, ops[0usize].*)!;
+            let s = resolve_op_gpr(func, ops[1usize].*)!;
+            code.try_fmov_gp_to_fp(FloatWidth.f64, d, s.as_zr())!;
+        },
+        .fmov_s_to_gpr => {
+            let d = resolve_op_gpr(func, ops[0usize].*)!;
+            let s = resolve_op_vec(func, ops[1usize].*)!;
+            code.try_fmov_fp_to_gp(FloatWidth.f32, d.as_zr(), s)!;
+        },
+        .fmov_d_to_gpr => {
+            let d = resolve_op_gpr(func, ops[0usize].*)!;
+            let s = resolve_op_vec(func, ops[1usize].*)!;
+            code.try_fmov_fp_to_gp(FloatWidth.f64, d.as_zr(), s)!;
+        },
+        .ldr_s => {
+            let d = resolve_op_vec(func, ops[0usize].*)!;
+            let b = resolve_op_gpr(func, ops[1usize].*)!;
+            let disp = if ops.len() >= 3usize { ops[2usize].*.payload'bitvec.as(i32) } else { 0i32 }
+            map_enc(code.try_ldr_s_any_off(d, b.as_sp(), disp))!;
+        },
+        .str_s => {
+            let v = resolve_op_vec(func, ops[0usize].*)!;
+            let b = resolve_op_gpr(func, ops[1usize].*)!;
+            let disp = if ops.len() >= 3usize { ops[2usize].*.payload'bitvec.as(i32) } else { 0i32 }
+            map_enc(code.try_str_s_any_off(v, b.as_sp(), disp))!;
+        },
+        .ldr_d => {
+            let d = resolve_op_vec(func, ops[0usize].*)!;
+            let b = resolve_op_gpr(func, ops[1usize].*)!;
+            let disp = if ops.len() >= 3usize { ops[2usize].*.payload'bitvec.as(i32) } else { 0i32 }
+            map_enc(code.try_ldr_d_any_off(d, b.as_sp(), disp))!;
+        },
+        .str_d => {
+            let v = resolve_op_vec(func, ops[0usize].*)!;
+            let b = resolve_op_gpr(func, ops[1usize].*)!;
+            let disp = if ops.len() >= 3usize { ops[2usize].*.payload'bitvec.as(i32) } else { 0i32 }
+            map_enc(code.try_str_d_any_off(v, b.as_sp(), disp))!;
         },
         .ldr_q => {
             let d = resolve_op_vec(func, ops[0usize].*)!;
@@ -1211,23 +1288,35 @@ where
         },
         .bl_sym => {
             let sym = MachSymId.new(ops[1usize].*.payload).unwrap();
-            -- Count and push any outgoing stack arguments (`.use_vreg` operands after fixed reg args).
-            var n_stack_args = 0usize;
+            -- Compute outgoing stack argument area (supporting both 8B GPR and 16B aligned VEC args).
+            var raw_stack_bytes = 0u32;
             for oi in 2usize..ops.len() {
                 if ops[oi].*.role == .use_vreg {
-                    n_stack_args += 1usize;
+                    if ops[oi].*.reg_class == .vec128 {
+                        raw_stack_bytes = tpde_align_up_u32(raw_stack_bytes, 16u32) + 16u32;
+                    } else {
+                        raw_stack_bytes = tpde_align_up_u32(raw_stack_bytes, 8u32) + 8u32;
+                    }
                 }
             }
             var stack_bytes = 0u32;
-            if n_stack_args > 0usize {
-                stack_bytes = tpde_align_up_u32((n_stack_args * 8usize).as(u32), 16u32);
+            if raw_stack_bytes > 0u32 {
+                stack_bytes = tpde_align_up_u32(raw_stack_bytes, 16u32);
                 map_enc(code.try_sub_sp_imm(stack_bytes))!;
-                var sk = 0usize;
+                var cur_off = 0u32;
                 for oi in 2usize..ops.len() {
                     if ops[oi].*.role == .use_vreg {
-                        let r = resolve_op_gpr(func, ops[oi].*)!;
-                        map_enc(code.try_str_any_off(8u32, r.as_zr(), GprOrSp.sp, (sk * 8usize).as(i32)))!;
-                        sk += 1usize;
+                        if ops[oi].*.reg_class == .vec128 {
+                            cur_off = tpde_align_up_u32(cur_off, 16u32);
+                            let v = resolve_op_vec(func, ops[oi].*)!;
+                            map_enc(code.try_str_q_any_off(v, GprOrSp.sp, cur_off.as(i32)))!;
+                            cur_off += 16u32;
+                        } else {
+                            cur_off = tpde_align_up_u32(cur_off, 8u32);
+                            let r = resolve_op_gpr(func, ops[oi].*)!;
+                            map_enc(code.try_str_any_off(8u32, r.as_zr(), GprOrSp.sp, cur_off.as(i32)))!;
+                            cur_off += 8u32;
+                        }
                     }
                 }
             }
@@ -1239,22 +1328,34 @@ where
         .blr => {
             let tgt = resolve_op_gpr(func, ops[1usize].*)!;
             code.try_mov_reg(RegWidth.w64, Gpr64.x17.as_zr(), tgt.as_zr())!;
-            var n_stack_args = 0usize;
+            var raw_stack_bytes = 0u32;
             for oi in 2usize..ops.len() {
                 if ops[oi].*.role == .use_vreg {
-                    n_stack_args += 1usize;
+                    if ops[oi].*.reg_class == .vec128 {
+                        raw_stack_bytes = tpde_align_up_u32(raw_stack_bytes, 16u32) + 16u32;
+                    } else {
+                        raw_stack_bytes = tpde_align_up_u32(raw_stack_bytes, 8u32) + 8u32;
+                    }
                 }
             }
             var stack_bytes = 0u32;
-            if n_stack_args > 0usize {
-                stack_bytes = tpde_align_up_u32((n_stack_args * 8usize).as(u32), 16u32);
+            if raw_stack_bytes > 0u32 {
+                stack_bytes = tpde_align_up_u32(raw_stack_bytes, 16u32);
                 map_enc(code.try_sub_sp_imm(stack_bytes))!;
-                var sk = 0usize;
+                var cur_off = 0u32;
                 for oi in 2usize..ops.len() {
                     if ops[oi].*.role == .use_vreg {
-                        let r = resolve_op_gpr(func, ops[oi].*)!;
-                        map_enc(code.try_str_any_off(8u32, r.as_zr(), GprOrSp.sp, (sk * 8usize).as(i32)))!;
-                        sk += 1usize;
+                        if ops[oi].*.reg_class == .vec128 {
+                            cur_off = tpde_align_up_u32(cur_off, 16u32);
+                            let v = resolve_op_vec(func, ops[oi].*)!;
+                            map_enc(code.try_str_q_any_off(v, GprOrSp.sp, cur_off.as(i32)))!;
+                            cur_off += 16u32;
+                        } else {
+                            cur_off = tpde_align_up_u32(cur_off, 8u32);
+                            let r = resolve_op_gpr(func, ops[oi].*)!;
+                            map_enc(code.try_str_any_off(8u32, r.as_zr(), GprOrSp.sp, cur_off.as(i32)))!;
+                            cur_off += 8u32;
+                        }
                     }
                 }
             }
@@ -1384,6 +1485,9 @@ where
                     .mode = PairAddrMode.pre_index,
                 ),
             )!;
+        } else if total >= 4096u32 {
+            map_enc(code.try_emit_inline_stack_probe(total))!;
+            map_enc(code.try_stp_gp(RegWidth.w64, Gpr64.fp.as_zr(), Gpr64.lr.as_zr(), GprOrSp.sp, 0i32))!;
         } else {
             map_enc(code.try_sub_sp_imm(total))!;
             map_enc(code.try_stp_gp(RegWidth.w64, Gpr64.fp.as_zr(), Gpr64.lr.as_zr(), GprOrSp.sp, 0i32))!;
