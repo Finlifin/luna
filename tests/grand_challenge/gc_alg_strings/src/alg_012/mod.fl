@@ -1,0 +1,325 @@
+use alg_011.try_suffix_array;
+use micro.offset;
+use std.prelude.*;
+
+pub use suite.{EXPECTED, run}
+
+struct Node {
+    parent: ?usize,
+    left: ?usize,
+    right: ?usize,
+}
+
+struct Visit {
+    rank: usize,
+    depth: usize,
+}
+
+struct Block {
+    shape: u8,
+    minimum: usize,
+    candidates: BitVec<64>,
+}
+
+derive Clone, Copy for Node;
+derive Clone, Copy for Visit;
+derive Clone, Copy for Block;
+
+pub struct LcpIndex
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    ranks: Vec<usize, .A = A, .allocator = allocator>,
+    heights: Vec<usize, .A = A, .allocator = allocator>,
+    first: Vec<usize, .A = A, .allocator = allocator>,
+    tour: Vec<Visit, .A = A, .allocator = allocator>,
+    blocks: Vec<Block, .A = A, .allocator = allocator>,
+    sparse: Vec<usize, .A = A, .allocator = allocator>,
+    width: usize,
+    groups: usize,
+}
+
+pure fn power(level: usize) -> result: usize
+where
+    requires level < Type.size_of(usize) * 8usize,
+    ensures result > 0usize,
+{
+    BitVec<64>.from_bit(level).to_uint().as(usize)
+}
+
+impl LcpIndex<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn column(n: usize) -> !AllocErr Vec<usize, .A = A, .allocator = alloc> {
+        let values = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        for i in 0usize..n {
+            values.try_push(0usize)!;
+        }
+        values
+    }
+
+    pub fn len(*self) -> usize = self.ranks.len();
+
+    pub fn try_build(input: Slice<u8>) -> !AllocErr Self {
+        let n = input.len();
+        let visits = n.checked_mul(2usize).ok_or(AllocErr.InvalidLayout)!.saturating_sub(1usize);
+
+        -- ceil((2n - 1) / 4) without adding to the doubled length.
+        let blocks = (n + 1usize) / 2usize;
+        let width = blocks.checked_ilog2().unwrap_or(0u32).as(usize) + 1usize;
+        let groups = (blocks + width - 1usize) / width;
+        let levels = groups.checked_ilog2().unwrap_or(0u32).as(usize) + 1usize;
+        let slots = levels.checked_mul(groups).ok_or(AllocErr.InvalidLayout)!;
+        let index = Self {
+            ranks: Self.column(n)!,
+            heights: Self.column(n)!,
+            first: Self.column(n)!,
+            tour: Vec<Visit, .A = A, .allocator = alloc>.try_with_capacity(visits)!,
+            blocks: Vec<Block, .A = A, .allocator = alloc>.try_with_capacity(blocks)!,
+            sparse: Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(slots)!,
+            width: width,
+            groups: groups,
+        }
+        if n > 0usize {
+            index.kasai(input)!;
+            index.euler()!;
+            index.prepare_blocks()!;
+            index.prepare_groups(levels)!;
+        }
+        index
+    }
+
+    pub fn build(input: Slice<u8>) -> !DecideAllocErr(alloc) Self = deliver_alloc<alloc>(Self.try_build(input));
+
+    -- The common prefix drops by at most one after advancing the source.
+    fn kasai(*self, input: Slice<u8>) -> !AllocErr void {
+        let order = try_suffix_array<.A = A, .allocator = alloc>(input)!;
+        for rank in 0usize..input.len() {
+            self.ranks[order[rank].*].* = rank;
+        }
+        var common = 0usize;
+        for i in 0usize..input.len() {
+            let rank = self.ranks[i].*;
+            if rank == 0usize {
+                common = 0usize;
+                continue;
+            }
+            let j = order[rank - 1usize].*;
+            let limit = input.len() - i.max(j);
+            while common < limit and input[i + common].* == input[j + common].* {
+                common += 1usize;
+            }
+            self.heights[rank].* = common;
+            common = common.saturating_sub(1usize);
+        }
+    }
+
+    {-
+        The right spine serves as the monotone stack. Equal keys stay in
+        insertion order, making rank zero (height zero) the root. Parent
+        links then permit a nonrecursive walk, including on a chain.
+    -}
+    fn euler(*self) -> !AllocErr void {
+        let nodes = Vec<Node, .A = A, .allocator = alloc>.try_with_capacity(self.len())!;
+        var top: ?usize = null;
+        for i in 0usize..self.len() {
+            var left: ?usize = null;
+            while top is p? do {
+                break while self.heights[p].* <= self.heights[i].*;
+                left = p;
+                top = nodes[p].parent.*;
+            }
+            nodes.try_push(Node { parent: top, left: left, right: null })!;
+            if left is l? do {
+                nodes[l].parent.* = i;
+            }
+            if top is p? do {
+                nodes[p].right.* = i;
+            }
+            top = i;
+        }
+
+        var previous: ?usize = null;
+        var at = 0usize;
+        var depth = 0usize;
+        while true {
+            let node = nodes[at].*;
+            let entering = previous == node.parent;
+            if entering {
+                self.first[at].* = self.tour.len();
+            }
+            self.tour.try_push(Visit { rank: at, depth: depth })!;
+            let child: ?usize = when {
+                entering and node.left.is_some() => node.left,
+                entering or previous == node.left => node.right,
+                else => null,
+            }
+            previous = at;
+            if child is next? do {
+                at = next;
+                depth += 1usize;
+                continue;
+            }
+            let parent? = node.parent else { break; }
+            at = parent;
+            depth -= 1usize;
+        }
+    }
+
+    fn better(*self, a: usize, b: usize) -> usize {
+        if self.tour[a].depth.* <= self.tour[b].depth.* { a } else { b }
+    }
+
+    -- A mask after block r records the monotone stack of block minima
+    -- within the group. Each candidate enters and leaves at most once.
+    fn prepare_blocks(*self) -> !AllocErr void {
+        var stack = BitVec<64>.zero();
+        var base = 0usize;
+        while base < self.tour.len() {
+            let block = self.blocks.len();
+            let slot = block % self.width.*;
+            let count = (self.tour.len() - base).min(4usize);
+            var shape = BitVec<8>.zero();
+            for j in 1usize..count {
+                if self.tour[base + j].depth.* > self.tour[base + j - 1usize].depth.* {
+                    shape = shape or BitVec<8>.from_bit(j - 1usize);
+                }
+            }
+            let best = base + offset(shape.to_uint(), 0usize, count - 1usize);
+            if slot == 0usize {
+                stack = BitVec<64>.zero();
+            }
+            while stack.any() {
+                let last = 63usize - stack.leading_zeros().as(usize);
+                let old = self.blocks[block - slot + last].minimum.*;
+                break while self.better(old, best) == old;
+                stack = stack and not BitVec<64>.from_bit(last);
+            }
+            stack = stack or BitVec<64>.from_bit(slot);
+            self.blocks.try_push(Block { shape: shape.to_uint(), minimum: best, candidates: stack })!;
+            base += count;
+        }
+    }
+
+    fn within_group(*self, left: usize, right: usize) -> usize {
+        let mask = self.blocks[right].candidates.* and not BitVec<64>.low_mask(left % self.width.*);
+        let first = left / self.width.* * self.width.* + mask.trailing_zeros().as(usize);
+        self.blocks[first].minimum.*
+    }
+
+    -- O(n/log n) groups times O(log n) levels. The last group may be short.
+    fn prepare_groups(*self, levels: usize) -> !AllocErr void {
+        let g = self.groups.*;
+        for i in 0usize..g {
+            let start = i * self.width.*;
+            let end = (start + self.width.*).min(self.blocks.len());
+            let minimum = self.within_group(start, end - 1usize);
+            self.sparse.try_push(minimum)!;
+        }
+        for level in 1usize..levels {
+            let prev = (level - 1usize) * g;
+            let half = power(level - 1usize);
+            for i in 0usize..g {
+                let a = self.sparse[prev + i].*;
+                let b = self.sparse[prev + (i + half).min(g - 1usize)].*;
+                self.sparse.try_push(self.better(a, b))!;
+            }
+        }
+    }
+
+    fn complete_blocks(*self, left: usize, right: usize) -> usize {
+        let a = left / self.width.*;
+        let b = right / self.width.*;
+        return self.within_group(left, right) while a == b;
+        let first = self.within_group(left, (a + 1usize) * self.width.* - 1usize);
+        let last = self.within_group(b * self.width.*, right);
+        return self.better(first, last) while b == a + 1usize;
+        let level = (b - a - 1usize).checked_ilog2().unwrap().as(usize);
+        let row = level * self.groups.*;
+        let x = self.sparse[row + a + 1usize].*;
+        let y = self.sparse[row + b - power(level)].*;
+        self.better(self.better(first, self.better(x, y)), last)
+    }
+
+    fn minimum(*self, left: usize, right: usize) -> usize {
+        let a = left / 4usize;
+        let b = right / 4usize;
+        let shape = self.blocks[a].shape.*;
+        if a == b {
+            return a * 4usize + offset(shape, left % 4usize, right % 4usize);
+        }
+        let first = a * 4usize + offset(shape, left % 4usize, 3usize);
+        let last = b * 4usize + offset(self.blocks[b].shape.*, 0usize, right % 4usize);
+        return self.better(first, last) while b == a + 1usize;
+        let middle = self.complete_blocks(a + 1usize, b - 1usize);
+        self.better(self.better(first, middle), last)
+    }
+
+    -- Offsets count bytes. Offset n denotes the empty suffix.
+    pub fn lcp(*self, i: usize, j: usize) -> ?usize {
+        let n = self.len();
+        return null while i > n or j > n;
+        return n - i while i == j;
+        return 0usize while i == n or j == n;
+        let a = self.ranks[i].*;
+        let b = self.ranks[j].*;
+        let x = self.first[a.min(b) + 1usize].*;
+        let y = self.first[a.max(b)].*;
+        let visit = self.minimum(x.min(y), x.max(y));
+        self.heights.get(self.tour[visit].rank.*)
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        let n = self.len();
+        return false while self.first.len() != n or self.heights.len() != n;
+        return false while self.tour.len() != (2usize * n).saturating_sub(1usize);
+        return false while self.blocks.len() != (n + 1usize) / 2usize;
+        let width = self.blocks.len().checked_ilog2().unwrap_or(0u32).as(usize) + 1usize;
+        let groups = (self.blocks.len() + width - 1usize) / width;
+        let levels = groups.checked_ilog2().unwrap_or(0u32).as(usize) + 1usize;
+        return false while self.width.* != width or self.groups.* != groups;
+        return false while self.sparse.len() != levels * groups;
+        for i in 0usize..n {
+            let rank = self.ranks[i].*;
+            return false while rank >= n or self.heights[rank].* > n - i;
+            let pos = self.first[i].*;
+            return false while pos >= self.tour.len() or self.tour[pos].rank.* != i;
+        }
+        for i in 1usize..self.tour.len() {
+            let a = self.tour[i - 1usize].depth.*;
+            let b = self.tour[i].depth.*;
+            return false while a.max(b) - a.min(b) != 1usize;
+        }
+        for i in 0usize..self.blocks.len() {
+            let start = 4usize * i;
+            let end = (start + 4usize).min(self.tour.len());
+            var best = start;
+            for j in start..end {
+                best = self.better(best, j);
+            }
+            return false while self.blocks[i].minimum.* != best;
+            let active = self.blocks[i].candidates.*;
+            return false while not (active and BitVec<64>.from_bit(i % width)).any();
+        }
+        for g in 0usize..groups {
+            let first = g * width;
+            let end = (first + width).min(self.blocks.len());
+            var best = self.blocks[first].minimum.*;
+            for i in first..end {
+                best = self.better(best, self.blocks[i].minimum.*);
+                return false while self.within_group(first, i) != best;
+            }
+            return false while self.sparse[g].* != best;
+        }
+        for level in 1usize..levels {
+            let half = power(level - 1usize);
+            let prev = (level - 1usize) * groups;
+            for g in 0usize..groups {
+                let a = self.sparse[prev + g].*;
+                let b = self.sparse[prev + (g + half).min(groups - 1usize)].*;
+                return false while self.sparse[prev + groups + g].* != self.better(a, b);
+            }
+        }
+        true
+    }
+}

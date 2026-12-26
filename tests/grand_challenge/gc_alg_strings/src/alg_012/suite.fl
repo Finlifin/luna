@@ -1,0 +1,181 @@
+use alg_012.LcpIndex;
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+const SAMPLE: str = "ababa";
+
+pure comptime fn reference(text: str) -> u64 {
+    let length = text.byte_length();
+    var result = 0u64;
+    for i in 0u64..=length {
+        for j in i..=length {
+            var count = 0u64;
+            while j + count < length and text.byte(i + count) == text.byte(j + count) {
+                count += 1u64;
+            }
+            result = result * 8u64 + count;
+        }
+    }
+    result
+}
+
+pub const EXPECTED: u64 = reference(SAMPLE);
+
+fn evaluate(bytes: Slice<u8>) -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let index = LcpIndex<.A = A, .allocator = alloc>.try_build(bytes)!;
+    assert(index.verify_invariants() and index.len() <= 5usize);
+    var result = 0u64;
+    for i in 0usize..=index.len() {
+        for j in i..=index.len() {
+            let count = index.lcp(i, j).unwrap();
+            assert(index.lcp(j, i).contains(count));
+            result = result * 8u64 + count.as(u64);
+        }
+    }
+    result
+}
+
+struct Example {}
+
+impl AllocationCase for Example {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        let bytes = Array<u8, 5>.from_fn(|i| SAMPLE.byte(i.as(u64)).unwrap());
+        deliver_alloc<allocator>(evaluate<A, allocator>(bytes.as_slice()))
+    }
+}
+
+struct Input {
+    bytes: Array<u8, 5>,
+    length: usize,
+}
+
+impl Draw for Input {
+    fn draw() -> #Random !TestErr Self {
+        let size = (Random()# % 6u64).as(usize);
+        let bytes = Array<u8, 5>.from_repeat(0u8);
+        for i in 0usize..size {
+            bytes[i].* = (Random()# % 3u64).as(u8);
+        }
+        Self { bytes: bytes, length: size }
+    }
+}
+
+struct Indexed {
+    valid: bool,
+}
+
+impl NaiveOracle<Input, u64> for Indexed {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, command: *Input) -> u64 {
+        let storage = command.bytes.as_slice();
+        let bytes = storage.slice(0usize, command.length.*).unwrap();
+        let index = LcpIndex.build(bytes);
+        self.valid.* = index.verify_invariants();
+        var result = 0u64;
+        for i in 0usize..=index.len() {
+            for j in i..=index.len() {
+                let count? = index.lcp(i, j) else {
+                    self.valid.* = false;
+                    return result;
+                }
+                result = result * 8u64 + count.as(u64);
+            }
+        }
+        result
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct Direct {}
+
+impl NaiveOracle<Input, u64> for Direct {
+    fn initial() -> Self = Self {}
+
+    fn apply(*self, command: *Input) -> u64 {
+        let n = command.length.*;
+        var result = 0u64;
+        for i in 0usize..=n {
+            for j in i..=n {
+                var count = 0usize;
+                while j + count < n and command.bytes[i + count].* == command.bytes[j + count].* {
+                    count += 1usize;
+                }
+                result = result * 8u64 + count.as(u64);
+            }
+        }
+        result
+    }
+
+    fn verify_invariants(*self) -> bool = true;
+}
+
+pub fn run() -> u64 {
+    let storage = Array<u8, 8192>.from_repeat(0u8);
+    assert(check_allocators(Example, storage.as_slice()).unwrap() > 0usize);
+    let failure = check_oracle(Indexed, Direct, Input, u64, .seed = 12u64)! {
+        _ => abort(),
+    }
+    assert(failure matches null);
+    let actual: u64 = Example.run();
+    assert(actual == EXPECTED);
+    actual
+}
+
+test static_and_dynamic {
+    assert(run() == EXPECTED);
+}
+
+test empty_suffix_and_invalid_offsets {
+    let index = LcpIndex.build(Slice<u8>.empty());
+    assert(index.verify_invariants() and index.lcp(0usize, 0usize).contains(0usize));
+    assert(index.lcp(1usize, 0usize) == null and index.lcp(0usize, usize.MAX) == null);
+}
+
+test periodic_and_partial_groups {
+    let bytes = Array<u8, 263>.from_fn(|i| (i % 7usize).as(u8));
+    let index = LcpIndex.build(bytes.as_slice());
+    assert(index.verify_invariants());
+    for i in 0usize..=263usize {
+        for j in 0usize..=263usize {
+            let expected = if i % 7usize == j % 7usize { 263usize - i.max(j) } else { 0usize }
+            assert(index.lcp(i, j).contains(expected));
+        }
+    }
+}
+
+-- Alternating long repeats and high bytes exercise nontrivial minima
+-- spanning several complete groups, including the short final group.
+test all_ranges_against_direct_scan {
+    let bytes =
+        Array<u8, 263>
+            .from_fn(
+                |i|
+                    do {
+                        when {
+                            i % 53usize == 0usize => 255u8,
+                            i % 37usize == 0usize => 254u8,
+                            else => (i % 11usize).as(u8),
+                        }
+                    },
+            );
+    let index = LcpIndex.build(bytes.as_slice());
+    assert(index.verify_invariants());
+    for i in 0usize..=263usize {
+        for j in i..=263usize {
+            var k = 0usize;
+            while j + k < 263usize and bytes[i + k].* == bytes[j + k].* {
+                k += 1usize;
+            }
+            assert(index.lcp(i, j).contains(k) and index.lcp(j, i).contains(k));
+        }
+    }
+}
