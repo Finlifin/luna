@@ -2212,3 +2212,36 @@ test mounted_type_predicates_distinguish_structures_from_trait_heads {
     std.panic.assert(luna_resolution.type_kind(reader.ref, c, 8u32).unwrap());
     std.fs.remove_file(path.as_str()).unwrap();
 }
+
+test variadic_collector_uses_the_published_dependent_domain_without_source {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let up = frontend(
+        "pub struct Bag where T {} pub pure comptime fn Group<T:Type, ...items:Bag<T>> -> Type;",
+        fc.ref.strings,
+    );
+    let up_input = UnitInput.new(up.ref, ingest_file(fc.ref, up.ref)).unwrap();
+    do {
+        var pt = PerThread<fc.ref>.new(0u16);
+        register(up_input, pt.ref);
+    }
+    let group = find(fc.ref, up_input, "Group");
+    let down = frontend("struct Consumer {}", fc.ref.strings);
+    let input = UnitInput.new(down.ref, ingest_file(fc.ref, down.ref)).unwrap();
+    std.panic.assert(input.for_decl(group).is_none());
+    var source = sigs.Binder.open(fc.ref, up_input, group).unwrap();
+    var published = sigs.Binder.open(fc.ref, input, input.decl(0usize).unwrap()).unwrap();
+    let names = Slice<luna_base.SymId>.empty();
+    let empty = Slice<TermId>.empty();
+    std.panic.assert(published.apply_terms(group, empty, names, empty) matches error ElabErr.InvalidCall);
+    let args = [TermId.ty_integer, TermId.val_int_0, TermId.val_int_1];
+    for count in 1usize..4usize {
+        let actuals = args.as_slice().slice(0usize, count).unwrap();
+        let local = source.apply_terms(group, actuals, names, empty).unwrap();
+        let remote = published.apply_terms(group, actuals, names, empty).unwrap();
+        std.panic.assert_eq(remote, local);
+        let packed = TermId.from_raw(fc.ref.pool.extra_word(remote, 3usize).unwrap()).unwrap();
+        let carrier = TermId.from_raw(fc.ref.pool.extra_word(packed, 0usize).unwrap()).unwrap();
+        std.panic.assert_eq(fc.ref.pool.extra_word(carrier, 2usize), TermId.ty_integer.raw_u32());
+        std.panic.assert_eq(fc.ref.pool.extra_word(packed, 2usize), (count - 1usize).as(u32));
+    }
+}
