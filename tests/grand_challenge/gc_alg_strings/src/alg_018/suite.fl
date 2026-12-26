@@ -1,0 +1,335 @@
+use alg_011.bake;
+use alg_018.{Block, CorruptBlockErr, Packet, on_block, on_plain}
+use builtin.math.bit_xor;
+use gc_harness.{AllocationCase, Digest256, Draw, NaiveOracle, TraceDigest, check_allocators, check_oracle, expected_digest, scratch_bytes}
+use meta;
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+const SEED: str = "banana";
+
+-- Bake the primary row and the complete RLE0 payload. With an ASCII
+-- seed of at most seven bytes, these base-257 digits fit in u64.
+pure comptime fn reference(input: str) -> u64 {
+    if not input.is_ascii() or input.byte_length() > 7u64 {
+        meta.compilation.err("trace requires at most seven ASCII bytes");
+    }
+    let order = bake(input);
+    var last: meta.List<u8> = [];
+    var primary = 0u64;
+    if input.byte_length() > 0u64 {
+        last.push(input.byte(input.byte_length() - 1u64).unwrap());
+    }
+    for i in 0..order.len() {
+        if order[i] == 0usize {
+            primary = i.as(u64) + 1u64;
+        } else {
+            last.push(input.byte(order[i].as(u64) - 1u64).unwrap());
+        }
+    }
+    var dict: meta.List<u8> = [];
+    for c in 0..128 {
+        dict.push(c.as(u8));
+    }
+    var result = primary;
+    var run = 0u64;
+    for byte in last {
+        var rank = 0;
+        while dict[rank] != byte {
+            rank += 1;
+        }
+        if rank == 0 {
+            run += 1u64;
+        } else {
+            while run > 0u64 {
+                run -= 1u64;
+                result = result * 257u64 + (run % 2u64) + 1u64;
+                run /= 2u64;
+            }
+            result = result * 257u64 + rank.as(u64) + 2u64;
+            let _ = dict.remove(rank);
+            dict.insert(0, byte)! {
+                _ => meta.compilation.err("invalid insertion"),
+            }
+        }
+    }
+    while run > 0u64 {
+        run -= 1u64;
+        result = result * 257u64 + (run % 2u64) + 1u64;
+        run /= 2u64;
+    }
+    result
+}
+
+pub const EXPECTED: u64 = reference(SEED);
+
+fn trial(input: Slice<u8>) -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    -- Both symbols require escapes. The second write forces growth
+    -- past the initial capacity and exercises reallocation failure.
+    let extremes: Array<u8, 2> = [254, 255];
+    let escaped = Block<.A = A, .allocator = alloc>.try_encode(extremes.as_slice())!;
+    assert(escaped.packet().verify_invariants() and escaped.packet().data.len() == 4usize);
+    let block = Block<.A = A, .allocator = alloc>.try_encode(input)!;
+    let packet = block.packet();
+    assert(packet.verify_invariants());
+    let plain = Block<.A = A, .allocator = alloc>.try_decode(packet, input.len())! {
+        CorruptBlockErr.Size => unreachable(),
+        CorruptBlockErr.Primary => unreachable(),
+        CorruptBlockErr.Escape => unreachable(),
+        CorruptBlockErr.Run => unreachable(),
+        CorruptBlockErr.Cycle => unreachable(),
+        CorruptBlockErr.Checksum => unreachable(),
+    }
+    assert(plain.len() == input.len());
+    for i in 0usize..input.len() {
+        assert(plain[i].* == input[i].*);
+    }
+    var value = packet.primary.as(u64);
+    for i in 0usize..packet.data.len() {
+        value = value * 257u64 + packet.data[i].*.as(u64) + 1u64;
+    }
+    value
+}
+
+struct Fixture {}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        let input = Array<u8, 6>.from_fn(|i| SEED.byte(i.as(u64)).unwrap());
+        deliver_alloc<allocator>(trial<A, allocator>(input.as_slice()))
+    }
+}
+
+fn stream_seed() {
+    let input = Array<u8, 6>.from_fn(|i| SEED.byte(i.as(u64)).unwrap());
+    var cursor = 0usize;
+    let at = cursor.ref;
+    Block.encode_stream(input.as_slice(), 4usize)# {
+        on_block(packet) => {
+            let packets = Array<Packet, 1>.from_repeat(packet);
+            let decoded = Block.decode_stream(packets.as_slice(), 4usize)# {
+                on_plain(bytes) => {
+                    for i in 0usize..bytes.len() {
+                        assert(bytes[i].* == input[at.*].*);
+                        at.* += 1usize;
+                    }
+                },
+            }
+            decoded.unwrap();
+        },
+    }
+    assert(cursor == input.len());
+}
+
+pub fn run() -> u64 {
+    stream_seed();
+    let value: u64 = Fixture.run();
+    assert(value == EXPECTED);
+    let scratch = scratch_bytes(8192usize);
+    assert(check_allocators(Fixture, scratch.as_slice()).unwrap() > 0usize);
+    let failure = check_oracle(Subject, Direct, Input, Response, .seed = 18u64).unwrap();
+    assert(failure matches null);
+    value
+}
+
+test seed_and_generated_inputs {
+    const EXPECTED_DIGEST: Digest256 = expected_digest([EXPECTED]);
+    let trace = TraceDigest.new();
+    trace.record(run());
+    let digest = trace.finish();
+    for i in 0usize..32usize {
+        assert(digest[i].* == EXPECTED_DIGEST[i].*);
+    }
+}
+
+test known_checksum {
+    let bytes = Array<u8, 9>.from_fn(|i| (i + 49usize).as(u8));
+    let block = Block.encode(bytes.as_slice());
+    let packet = block.packet();
+    assert(packet.checksum == 0xE3069283u32);
+    let plain = Block.decode(packet, 9usize).unwrap();
+    assert(plain.len() == bytes.len());
+    for i in 0usize..9usize {
+        assert(plain[i].* == bytes[i].*);
+    }
+}
+
+struct Input {
+    bytes: Array<u8, 32>,
+    n: usize,
+}
+
+impl Draw for Input {
+    fn draw() -> #Random !TestErr Self {
+        let n = (Random()# % 33u64).as(usize);
+        let mode = Random()# % 3u64;
+        let bytes = Array<u8, 32>.from_repeat(0u8);
+        let sigma = 1u64 + Random()# % 7u64;
+        for i in 0usize..n {
+            let x = Random()# % 256u64;
+            let small = (x % sigma).as(u8);
+            bytes[i].* = if mode == 0u64 {
+                small
+            } else if mode == 1u64 {
+                255u8 - small
+            } else {
+                x.as(u8)
+            }
+        }
+        Self { bytes: bytes, n: n }
+    }
+}
+
+struct Response {
+    primary: usize,
+    checksum: u32,
+    payload: Array<u8, 64>,
+    count: usize,
+}
+
+derive Clone, Copy, Eq for Response;
+
+struct Subject {
+    valid: bool,
+}
+
+impl NaiveOracle<Input, Response> for Subject {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, cmd: *Input) -> Response {
+        let data = cmd.bytes.as_slice();
+        let input = data.slice(0usize, cmd.n.*).unwrap();
+        let block = Block.encode(input);
+        let packet = block.packet();
+        let buf = Array<u8, 64>.from_repeat(0u8);
+        let count = packet.data.len();
+        self.valid.* = packet.verify_invariants() and packet.size == cmd.n.* and count <= buf.len();
+        for j in 0usize..count.min(buf.len()) {
+            buf[j].* = packet.data[j].*;
+        }
+        Block.decode(packet, cmd.n.*) match {
+            plain! => {
+                self.valid.* = self.valid.* and plain.len() == cmd.n.*;
+                for j in 0usize..plain.len().min(cmd.n.*) {
+                    if plain[j].* != cmd.bytes[j].* {
+                        self.valid.* = false;
+                    }
+                }
+            },
+            error _ => {
+                self.valid.* = false;
+            },
+        }
+        Response { primary: packet.primary, checksum: packet.checksum, payload: buf, count: count }
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct Direct {}
+
+-- Sort suffixes with pairwise byte comparisons. Move each matching
+-- symbol by shifting a flat list and encode runs from (length + 1).
+impl Direct {
+    fn before(input: *Input, a: usize, b: usize) -> bool {
+        var i = a;
+        var j = b;
+        while i < input.n.* and j < input.n.* {
+            let x = input.bytes[i].*;
+            let y = input.bytes[j].*;
+            return x < y while x != y;
+            i += 1usize;
+            j += 1usize;
+        }
+        j < input.n.*
+    }
+
+    fn checksum(input: *Input) -> u32 {
+        var sum = 0xFFFFFFFFu32;
+        for i in 0usize..input.n.* {
+            sum = bit_xor(sum, input.bytes[i].*.as(u32));
+            for j in 0usize..8usize {
+                let poly = if sum % 2u32 == 0u32 { 0u32 } else { 0x82F63B78u32 }
+                sum = bit_xor(sum / 2u32, poly);
+            }
+        }
+        bit_xor(sum, 0xFFFFFFFFu32)
+    }
+}
+
+impl NaiveOracle<Input, Response> for Direct {
+    fn initial() -> Self = Self {}
+
+    fn apply(*self, input: *Input) -> Response {
+        let n = input.n.*;
+        let order = Array<usize, 33>.from_repeat(0usize);
+        for i in 0usize..=n {
+            var j = i;
+            while j > 0usize and Self.before(input, i, order[j - 1usize].*) {
+                order[j].* = order[j - 1usize].*;
+                j -= 1usize;
+            }
+            order[j].* = i;
+        }
+        let dict = Array<u8, 256>.from_fn(|i| i.as(u8));
+        let ranks = Array<u8, 32>.from_repeat(0u8);
+        var primary = 0usize;
+        var at = 0usize;
+        for i in 0usize..=n {
+            let suffix = order[i].*;
+            if suffix == 0usize {
+                primary = i;
+                continue;
+            }
+            let value = input.bytes[suffix - 1usize].*;
+            var j = 0usize;
+            while dict[j].* != value {
+                j += 1usize;
+            }
+            ranks[at].* = j.as(u8);
+            at += 1usize;
+            while j > 0usize {
+                dict[j].* = dict[j - 1usize].*;
+                j -= 1usize;
+            }
+            dict[0usize].* = value;
+        }
+        let payload = Array<u8, 64>.from_repeat(0u8);
+        var count = 0usize;
+        var i = 0usize;
+        while i < n {
+            let rank = ranks[i].*;
+            if rank == 0u8 {
+                let begin = i;
+                while i < n and ranks[i].* == 0u8 {
+                    i += 1usize;
+                }
+                var code = i - begin + 1usize;
+                while code > 1usize {
+                    payload[count].* = (code % 2usize).as(u8);
+                    count += 1usize;
+                    code /= 2usize;
+                }
+            } else {
+                if rank >= 254u8 {
+                    payload[count].* = 255u8;
+                    payload[count + 1usize].* = rank - 254u8;
+                    count += 2usize;
+                } else {
+                    payload[count].* = rank + 1u8;
+                    count += 1usize;
+                }
+                i += 1usize;
+            }
+        }
+        Response { primary: primary, checksum: Self.checksum(input), payload: payload, count: count }
+    }
+
+    fn verify_invariants(*self) -> bool = true;
+}

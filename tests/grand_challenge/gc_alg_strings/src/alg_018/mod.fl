@@ -1,0 +1,251 @@
+use alg_011.try_suffix_array;
+use hash_kit.crc32c;
+use mtf.Dictionary;
+use std.mem.deliver_domain_alloc;
+use std.prelude.*;
+use stream_tests;
+
+pub use suite.{EXPECTED, run}
+
+pub enum CorruptBlockErr {
+    Size,
+    Primary,
+    Escape,
+    Run,
+    Cycle,
+    Checksum,
+}
+
+derive Clone, Copy, Eq, Debug for CorruptBlockErr;
+
+-- The primary row is numbered in the full n+1 suffix order, with
+-- the empty suffix first. The terminal never consumes a byte.
+pub struct Packet {
+    pub size: usize,
+    pub primary: usize,
+    pub checksum: u32,
+    pub data: Slice<u8>,
+}
+
+derive Clone, Copy for Packet;
+
+impl Packet {
+    -- The terminal row has no slot in the compact last column.
+    pub fn slot(self, row: usize) -> ?usize {
+        return null while row > self.size or row == self.primary;
+        if row < self.primary { row } else { row - 1usize }
+    }
+
+    -- Validate the wire length independently of the dictionary and LF.
+    -- Accumulate each bijective run from its most significant digit.
+    pub fn verify_invariants(self) -> bool {
+        return false while self.primary > self.size or (self.size > 0usize and self.primary == 0usize);
+        var remaining = self.size;
+        var i = 0usize;
+        while i < self.data.len() {
+            let tag = self.data[i].*;
+            if tag < 2u8 {
+                let first = i;
+                while i < self.data.len() and self.data[i].* < 2u8 {
+                    i += 1usize;
+                }
+                var j = i;
+                var length = 0usize;
+                while j > first {
+                    j -= 1usize;
+                    let digit = 1usize + self.data[j].*.as(usize);
+                    return false while digit > remaining or length > (remaining - digit) / 2usize;
+                    length = length * 2usize + digit;
+                }
+                remaining -= length;
+            } else {
+                return false while remaining == 0usize;
+                remaining -= 1usize;
+                i += 1usize;
+                if tag == 255u8 {
+                    return false while i == self.data.len() or self.data[i].* > 1u8;
+                    i += 1usize;
+                }
+            }
+        }
+        remaining == 0usize
+    }
+}
+
+pub inline effect on_block(packet: Packet);
+pub inline effect on_plain(bytes: Slice<u8>);
+
+pub struct Block
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private size: usize,
+    private primary: usize,
+    private checksum: u32,
+    private data: Vec<u8, .A = A, .allocator = allocator>,
+}
+
+impl Block<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn packet(*self) -> &self.data.buffer() Packet {
+        Packet { size: self.size.*, primary: self.primary.*, checksum: self.checksum.*, data: self.data.as_slice() }
+    }
+
+    -- A positive zero run is written in bijective binary, low digit
+    -- first. RUNA (0) has weight 1, RUNB (1) has weight 2.
+    fn flush(*self, count: usize) -> !AllocErr void {
+        var n = count;
+        while n > 0usize {
+            n -= 1usize;
+            self.data.try_push(n'bitvec[0].as(u8))!;
+            n /= 2usize;
+        }
+    }
+
+    fn push(*self, rank: u8, pending: *usize) -> !AllocErr void {
+        if rank == 0u8 {
+            pending.* += 1usize;
+            return;
+        }
+        self.flush(pending.*)!;
+        pending.* = 0usize;
+        if rank < 254u8 {
+            self.data.try_push(rank + 1u8)!;
+        } else {
+            -- Escape both remaining literals. Neither suffix is a run.
+            self.data.try_push(255u8)!;
+            self.data.try_push(rank - 254u8)!;
+        }
+    }
+
+    pub fn encode(input: Slice<u8>) -> !DecideAllocErr(alloc) Self {
+        deliver_alloc<alloc>(Self.try_encode(input))
+    }
+
+    pub fn try_encode(input: Slice<u8>) -> !AllocErr Self {
+        let n = input.len();
+        let sa = try_suffix_array<.A = A, .allocator = alloc>(input)!;
+        var block = Self { size: n, primary: 0usize, checksum: crc32c(input), data: Vec<u8, .A = A, .allocator = alloc>.try_with_capacity(n)! }
+        return block while n == 0usize;
+        let table = Dictionary.new();
+        var pending = 0usize;
+        block.push(table.encode(input[n - 1usize].*), pending.ref)!;
+        for i in 0usize..n {
+            let suffix = sa[i].*;
+            if suffix == 0usize {
+                block.primary = i + 1usize;
+            } else {
+                block.push(table.encode(input[suffix - 1usize].*), pending.ref)!;
+            }
+        }
+        block.flush(pending)!;
+        block
+    }
+
+    pub fn decode(packet: Packet, limit: usize) -> !DecideAllocErr(alloc) !CorruptBlockErr Vec<u8, .A = A, .allocator = alloc> {
+        deliver_domain_alloc<alloc>(CorruptBlockErr, Self.try_decode(packet, limit))
+    }
+
+    -- Decode at most limit bytes. Reject overlong runs before expanding
+    -- them and check each escape before consulting the dictionary.
+    fn unpack(packet: Packet) -> ![CorruptBlockErr, AllocErr] Vec<u8, .A = A, .allocator = alloc> {
+        let bytes = Vec<u8, .A = A, .allocator = alloc>.try_with_capacity(packet.size)!;
+        let table = Dictionary.new();
+        let data = packet.data;
+        var i = 0usize;
+        while i < data.len() {
+            let tag = data[i].*;
+            if tag < 2u8 {
+                var count = 0usize;
+                var weight = 1usize;
+                let available = packet.size - bytes.len();
+                while i < data.len() and data[i].* < 2u8 {
+                    let digit = data[i].*.as(usize) + 1usize;
+                    return error CorruptBlockErr.Run while weight > (available - count) / digit;
+                    count += weight * digit;
+                    i += 1usize;
+                    break while i == data.len() or data[i].* >= 2u8;
+                    weight = weight.checked_mul(2usize).ok_or(CorruptBlockErr.Run)!;
+                }
+                let head = table.decode(0u8);
+                for t in 0usize..count {
+                    bytes.try_push(head)!;
+                }
+            } else {
+                i += 1usize;
+                var rank = tag - 1u8;
+                if tag == 255u8 {
+                    let tail? = data.get(i) else { return error CorruptBlockErr.Escape; }
+                    return error CorruptBlockErr.Escape while tail > 1u8;
+                    rank = 254u8 + tail;
+                    i += 1usize;
+                }
+                return error CorruptBlockErr.Size while bytes.len() == packet.size;
+                bytes.try_push(table.decode(rank))!;
+            }
+        }
+        return error CorruptBlockErr.Size while bytes.len() != packet.size;
+        bytes
+    }
+
+    pub fn try_decode(packet: Packet, limit: usize) -> ![CorruptBlockErr, AllocErr] Vec<u8, .A = A, .allocator = alloc> {
+        let n = packet.size;
+        return error CorruptBlockErr.Size while n > limit or n == usize.MAX;
+        return error CorruptBlockErr.Primary while packet.primary > n or (n > 0usize and packet.primary == 0usize);
+        let last = Self.unpack(packet)!;
+        let offsets = Array<usize, 256>.from_repeat(0usize);
+        for j in 0usize..n {
+            offsets[last[j].*.as(usize)].* += 1usize;
+        }
+        var base = 1usize;
+        for c in 0usize..256usize {
+            let count = offsets[c].*;
+            offsets[c].* = base;
+            base += count;
+        }
+
+        -- LF maps compact L slots to full rows. F[0] is the terminal.
+        let lf = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        let plain = Vec<u8, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        for j in 0usize..n {
+            let slot = offsets[last[j].*.as(usize)];
+            lf.try_push(slot.*)!;
+            slot.* += 1usize;
+            plain.try_push(0u8)!;
+        }
+        var row = 0usize;
+        for j in 0usize..n {
+            let slot? = packet.slot(row) else { return error CorruptBlockErr.Cycle; }
+            plain[n - 1usize - j].* = last[slot].*;
+            row = lf[slot].*;
+        }
+        return error CorruptBlockErr.Cycle while row != packet.primary;
+        return error CorruptBlockErr.Checksum while crc32c(plain.as_slice()) != packet.checksum;
+        plain
+    }
+
+    -- Handlers consume one borrowed block before the next is built.
+    pub inline fn encode_stream(input: Slice<u8>, width: usize) -> #on_block !DecideAllocErr(alloc) void
+    where
+        requires width > 0usize,
+    {
+        assert(width > 0usize);
+        var start = 0usize;
+        while start < input.len() {
+            let end = start + width.min(input.len() - start);
+            let block = Self.encode(input.slice(start, end).unwrap())!;
+            on_block(block.packet())#;
+            start = end;
+        }
+    }
+
+    -- Deliver only verified plaintext. A failed packet leaves every
+    -- earlier callback committed and suppresses all later callbacks.
+    pub inline fn decode_stream(packets: Slice<Packet>, limit: usize) -> #on_plain !DecideAllocErr(alloc) !CorruptBlockErr void {
+        for i in 0usize..packets.len() {
+            let plain = Self.decode(packets[i].*, limit)!;
+            on_plain(plain.as_slice())#;
+        }
+    }
+}
