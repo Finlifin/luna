@@ -241,11 +241,15 @@ test editor_refresh_keeps_derived_inputs_on_their_application_file {
     std.panic.assert_eq(changed.exit_code, 0i32);
     std.panic.assert(engine.check_stats().reused_files > 0usize);
 
+    let reused = engine.check_stats().reused_derivations;
+    std.panic.assert_eq(reused, 1usize);
+
     -- A shifted application must refresh generated source positions.
     let moved = std.fmt.format("\n{}", strategy_text);
     engine.set_overlay(unrelated.as_str(), moved.as_str()).unwrap();
     let shifted = engine.execute_semantic(.check_cmd, req).unwrap();
     std.panic.assert_eq(shifted.exit_code, 0i32);
+    std.panic.assert_eq(engine.check_stats().reused_derivations, reused);
     let before = engine.check_stats().reused_files;
     let bad =
         "trait Flag { fn enabled(self) -> bool; }\n"
@@ -258,6 +262,7 @@ test editor_refresh_keeps_derived_inputs_on_their_application_file {
     std.panic.assert_eq(invalid.exit_code, 1i32);
     std.panic.assert(not invalid.diagnostics.is_empty());
     std.panic.assert_eq(engine.check_stats().reused_files, before);
+    std.panic.assert_eq(engine.check_stats().reused_derivations, reused);
     engine.set_overlay(unrelated.as_str(), strategy_text).unwrap();
     let repaired = engine.execute_semantic(.check_cmd, req).unwrap();
     std.panic.assert_eq(repaired.exit_code, 0i32);
@@ -1366,4 +1371,39 @@ test editor_signature_help_reuses_calls_and_refreshes_parameter_spans {
         if i > 0usize { std.panic.assert(not help.payload.contains("before")); }
         if i == 1usize { std.panic.assert(live.check_stats().reused_calls > 0usize); }
     }
+}
+
+test editor_regenerates_after_an_external_strategy_change {
+    let root = project.absolute("compiler-neo/driver/fixtures/wave65_edit").unwrap();
+    let entry = std.path.join_paths(root.as_str(), "src/lib.fl");
+    let api = std.path.join_paths(root.as_str(), "src/api.fl");
+    let site = std.path.join_paths(root.as_str(), "src/unrelated.fl");
+    let req = SemanticRequest { path: root.as_str() }
+    var engine = session();
+    let valid = "pub trait Flag { fn enabled(self) -> bool; }\n"
+        "pub derive fn yes for Flag { fn enabled(self) -> bool { true } }\n";
+    let invalid = "pub trait Flag { fn enabled(self) -> bool; }\n"
+        "pub derive fn yes for Flag { fn enabled(self) -> bool { 5u32 } }\n";
+    engine.set_overlay(entry.as_str(), "pub mod api; pub mod unrelated;").unwrap();
+    engine.set_overlay(api.as_str(), valid).unwrap();
+    engine.set_overlay(
+        site.as_str(),
+        "use api.{Flag, yes}\nstruct Mark {}\nderive Flag.use(yes) for Mark;\n"
+        "fn run(x: Mark) -> bool { x.as(Flag).enabled() }\n",
+    ).unwrap();
+    let first = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(first.exit_code, 0i32);
+    engine.set_overlay(entry.as_str(), "pub mod api; pub mod unrelated;\n").unwrap();
+    let edit = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(edit.exit_code, 0i32);
+    let hits = engine.check_stats().reused_derivations;
+    std.panic.assert_eq(hits, 1usize);
+    engine.set_overlay(api.as_str(), invalid).unwrap();
+    let broken = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(broken.exit_code, 1i32);
+    std.panic.assert(not broken.diagnostics.is_empty());
+    std.panic.assert_eq(engine.check_stats().reused_derivations, hits);
+    engine.set_overlay(api.as_str(), valid).unwrap();
+    let fixed = engine.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(fixed.exit_code, 0i32);
 }

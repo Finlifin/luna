@@ -31,6 +31,7 @@ pub struct CheckStats {
     pub index_hits: usize = 0usize,
     pub reused_syntax: usize = 0usize,
     pub reused_hirs: usize = 0usize,
+    pub reused_derivations: usize = 0usize,
     pub retained_bytes: usize = 0usize,
     pub retained_roots: usize = 0usize,
     pub evictions: usize = 0usize,
@@ -211,6 +212,7 @@ struct Baseline {
     incomplete: Vec<DeclId>,
     failures: Vec<jobs.FailedProof>,
     hirs: Vec<luna_hir.FileHir>,
+    derived: Vec<derivations.Saved>,
     hits: Vec<outline.Hit>,
     sources: SourceMap,
     tree: ?luna_resolve.ModuleTree,
@@ -253,6 +255,7 @@ struct Epoch {
     failures: Vec<jobs.FailedProof> = Vec<jobs.FailedProof>.new(),
     syntax: luna_resolve.SyntaxCache,
     hirs: Vec<luna_hir.FileHir>,
+    derived: Vec<derivations.Saved>,
     bytes: usize,
     product: Product,
     navigation: outline.Builder,
@@ -646,6 +649,7 @@ fn adopt(
         incomplete: epoch.incomplete,
         failures: epoch.failures,
         hirs: if nav.ready and nav.clean_lowering { epoch.hirs } else { Vec<luna_hir.FileHir>.new() },
+        derived: epoch.derived,
         hits: nav.hits,
         sources: epoch.sources,
         tree: if nav.ready { nav.tree } else { null },
@@ -705,6 +709,7 @@ fn apply_baseline(project: *Project, map: *SourceMap, world: *Fcu, rev: *Revisio
     if epoch.tree is tree? do {
         rev.previous_sources.* = epoch.sources;
         rev.previous_tree.* = tree;
+        rev.previous_derived.* = epoch.derived;
         rev.previous_hirs.* = epoch.hirs;
     }
 }
@@ -987,6 +992,7 @@ impl Session {
         register(fc.ref, root, inputs, code, project.key.*, revision.ref)!;
         self.stats.reused_syntax.* += revision.reused_syntax;
         self.stats.reused_hirs.* += revision.reused_hirs;
+        self.stats.reused_derivations.* += revision.replay.hits;
         self.stats.traced_files.* += revision.traced_files;
         self.stats.reused_files.* += revision.reused_files;
         self.stats.reused_bodies.* += revision.reused_bodies;
@@ -1044,6 +1050,7 @@ impl Session {
                     baseline_bytes: retained,
                     syntax: revision.syntax,
                     hirs: revision.hirs,
+                    derived: revision.derived,
                     bytes: bytes,
                     product: product,
                     navigation: navigation,

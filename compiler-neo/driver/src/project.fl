@@ -1325,6 +1325,9 @@ where
     } else {
         lowering.lower(tree.ref, scope, pool, pkg, module, diags, .editor = navigation.is_some())
     }
+    if revision is edit? do {
+        edit.unchanged.push(reused_hir);
+    }
     files.current.push(lowered);
     if navigation is builder? do {
         if diags.len() != before {

@@ -1275,8 +1275,10 @@ fn compile_resolved(
     var problems = Vec<CompilerDiag>.new();
     let markers = collect_structural_markers(fc, files.as_slice(), standard, paths.as_slice());
     cancellation.checkpoint(cancel)!;
-    var generated = derivations.expand(
+    let (generated, replay) = derivations.expand_cached(
         fc, files.as_slice(), problems.ref, .structural_markers = markers.as_slice(), .cancel = cancel,
+        .saved = if revision is edit? do { edit.previous_derived.take() } else { null },
+        .unchanged = if revision is edit? do { edit.unchanged.as_slice() } else { null },
     )!;
     cancellation.checkpoint(cancel)!;
 
@@ -1286,6 +1288,9 @@ fn compile_resolved(
         }
 
         return error DriverErr.CompilationFailed;
+    }
+    if revision is edit? do {
+        edit.replay.* = replay;
     }
     files.append(generated.ref);
 
@@ -1309,10 +1314,10 @@ fn compile_resolved(
                 if edit.changed[k].* { dirty += 1usize; }
             }
             eprintln(
-                "[resident] refresh={} sources={} derived={} dirty={} previous={} synth={} ast={} hir={} replay={} calls={}",
+                "[resident] refresh={} sources={} derived={} dirty={} previous={} synth={} ast={} hir={} replay={} calls={} generated_hits={}",
                 edit.incremental.*, project.original_files.*, files.len().saturating_sub(project.original_files.*),
                 dirty, before, synthetic, edit.reused_syntax.*.saturating_sub(edit.replayed_tokens.*),
-                edit.reused_hirs.*, edit.replayed_tokens.*, edit.reused_calls.*,
+                edit.reused_hirs.*, edit.replayed_tokens.*, edit.reused_calls.*, edit.replay.hits.*,
             );
         }
     }

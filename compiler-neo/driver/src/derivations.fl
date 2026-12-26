@@ -248,6 +248,71 @@ fn is_structural_marker(
     false
 }
 
+{-
+    Keep only generated inputs whose two source HIRs were moved intact
+    from the same checked epoch. Resolve strategy visibility, ambiguity
+    and structural marker eligibility again before consulting the cache.
+-}
+struct Origin {
+    site: usize,
+    application: DeclId,
+    ordinal: u32,
+    source: usize,
+    strategy: ?DeclId,
+    start: u32,
+}
+
+derive Clone, Copy, Eq for Origin;
+
+struct Saved {
+    origin: Origin,
+    hir: FileHir,
+}
+
+struct Replay {
+    origins: Vec<Origin> = Vec<Origin>.new(),
+    hits: usize = 0usize,
+}
+
+impl Replay {
+    fn take(*self, key: Origin, prior: ?Saved, unchanged: Slice<bool>) -> ?FileHir {
+        self.origins.push(key);
+        let saved = prior?;
+        return null while saved.origin != key
+            or not unchanged.get(key.site).unwrap_or(false)
+            or not unchanged.get(key.source).unwrap_or(false);
+        self.hits.* += 1usize;
+        saved.hir
+    }
+
+    fn compact(files: Vec<FileHir>, count: usize, budget: usize) -> Tuple<Vec<FileHir>, usize> {
+        var remaining = budget;
+        var n = 0usize;
+        while count + n < files.len() {
+            files[count + n].try_compact()! { _ => {}, }
+            let amount = files[count + n].storage_bytes() + Type.size_of(Saved);
+            break while amount > remaining;
+            remaining -= amount;
+            n += 1usize;
+        }
+        files.truncate(count + n);
+        (files, budget - remaining)
+    }
+
+    fn retain(*self, files: Vec<FileHir>, count: usize, budget: usize) -> Tuple<Vec<FileHir>, Vec<Saved>, usize> {
+        return (files, Vec<Saved>.new(), 0usize) while self.origins.len() + count != files.len();
+        let (saved_files, size) = Self.compact(files, count, budget);
+        var n = saved_files.len() - count;
+        var kept = Vec<Saved>.with_capacity(n);
+        while n > 0usize {
+            n -= 1usize;
+            let hir = saved_files.pop().unwrap();
+            kept.push(Saved { origin: self.origins.get(n).unwrap(), hir: hir });
+        }
+        (saved_files, kept, size)
+    }
+}
+
 fn expand(
     fc: *Fcu,
     files: Slice<FileHir>,
@@ -257,6 +322,26 @@ fn expand(
     .first_application_file: usize = 0usize,
     .cancel: ?*cancellation.Token = null,
 ) -> !DriverErr Vec<FileHir> {
+    let (files_out, _) = expand_cached(
+        fc, files, diags, .structural_markers = structural_markers, .only_file = only_file,
+        .first_application_file = first_application_file, .cancel = cancel,
+    )!;
+    files_out
+}
+
+fn expand_cached(
+    fc: *Fcu,
+    files: Slice<FileHir>,
+    diags: *Vec<CompilerDiag>,
+    .structural_markers: Slice<DeclId> = Slice<DeclId>.empty(),
+    .only_file: ?source_map.FileId = null,
+    .first_application_file: usize = 0usize,
+    .saved: ?Vec<Saved> = null,
+    .unchanged: ?Slice<bool> = null,
+    .cancel: ?*cancellation.Token = null,
+) -> !DriverErr Tuple<Vec<FileHir>, Replay> {
+    var prior = saved.unwrap_or(Vec<Saved>.new());
+    var replay = Replay {}
     var strategies = Vec<Strategy>.new();
     var next = 0u32;
     for i in 0usize..files.len() {
@@ -324,6 +409,21 @@ fn expand(
                         }
                     }
 
+                    if unchanged is source_hits? do {
+                        let key = Origin {
+                            site: i,
+                            application: owner.decl_id,
+                            ordinal: k.as(u32),
+                            source: selected.file,
+                            strategy: selected.owner.decl_id,
+                            start: next,
+                        }
+                        if replay.ref.take(key, prior.pop(), source_hits) is saved? do {
+                            next += saved.owner_count().as(u32);
+                            additions.push(saved);
+                            continue;
+                        }
+                    }
                     let request = Derivation {
                         application: owner,
                         trait_head: head,
@@ -346,6 +446,21 @@ fn expand(
                 }
 
                 if not explicit and is_structural_marker(fc, files, structural_markers, file, head) {
+                    if unchanged is source_hits? do {
+                        let key = Origin {
+                            site: i,
+                            application: owner.decl_id,
+                            ordinal: k.as(u32),
+                            source: i,
+                            strategy: null,
+                            start: next,
+                        }
+                        if replay.ref.take(key, prior.pop(), source_hits) is saved? do {
+                            next += saved.owner_count().as(u32);
+                            additions.push(saved);
+                            continue;
+                        }
+                    }
                     let generated = Derivation
                         .instantiate_structural_marker(owner, head, subject, k.as(u32), file, next)! {
                         _ => {
@@ -363,7 +478,7 @@ fn expand(
             }
         }
     }
-    additions
+    (additions, replay)
 }
 
 test symbol_and_type_parameterized_trait_head_derivation_selection {

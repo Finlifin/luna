@@ -24,6 +24,10 @@ struct Revision {
     identical: Vec<bool> = Vec<bool>.new(),
     generated: Vec<usize> = Vec<usize>.new(),
     hirs: Vec<FileHir> = Vec<FileHir>.new(),
+    previous_derived: ?Vec<derivations.Saved> = null,
+    unchanged: Vec<bool> = Vec<bool>.new(),
+    replay: derivations.Replay = derivations.Replay {},
+    derived: Vec<derivations.Saved> = Vec<derivations.Saved>.new(),
     hir_budget: usize = 0usize,
     hir_bytes: usize = 0usize,
     -- An interrupted or rejected input snapshot must never become the
@@ -389,12 +393,13 @@ impl Revision {
     fn retain_hirs(*self, files: Vec<FileHir>, count: usize) {
         return while self.hir_budget.* == 0usize or count > files.len();
         -- Keep a dense prefix (including upstream packages) even if the
-        -- whole workspace does not fit. No generated input is retained.
+        -- whole workspace does not fit. Only use leftover space for
+        -- derived inputs when the entire physical prefix fits.
         var prefix = 0usize;
         while prefix < count and self.physical(files[prefix].file.*) == prefix {
             prefix += 1usize;
         }
-        let (saved, bytes) = Self.compact_prefix(files, prefix, self.hir_budget.*);
+        let (saved, bytes) = self.compact_prefix(files, prefix, self.hir_budget.*);
         return while saved.is_empty();
         self.hir_bytes.* = bytes;
         -- Store in consumption order so the next attempt can pop each
@@ -403,7 +408,8 @@ impl Revision {
         self.hirs.* = saved;
     }
 
-    fn compact_prefix(files: Vec<FileHir>, count: usize, budget: usize) -> Tuple<Vec<FileHir>, usize> {
+    fn compact_prefix(*self, input: Vec<FileHir>, count: usize, budget: usize) -> Tuple<Vec<FileHir>, usize> {
+        var files = input;
         var bytes = 0usize;
         var retained = 0usize;
         for i in 0usize..count {
@@ -414,12 +420,21 @@ impl Revision {
             bytes += amount;
             retained += 1usize;
         }
+        if retained == count and count == self.source_count.* {
+            let (rest, extra, used) = self.replay.retain(files, count, budget - bytes);
+            files = rest;
+            self.derived.* = extra;
+            bytes += used;
+        }
         files.truncate(retained);
-        -- The vector also held temporary derivations. Truncation destroys
-        -- those HIRs but reserves all their inline slots until we shrink.
+        -- The vector also held temporary derivations. Truncation removes
+        -- remaining HIRs but reserves all their inline slots until we shrink.
         files.ref.try_shrink_to_fit()! { _ => {}, }
         let spare = (files.capacity() - retained) * Type.size_of(FileHir);
-        return (Vec<FileHir>.new(), 0usize) while spare > budget - bytes;
+        if spare > budget - bytes {
+            self.derived.* = Vec<derivations.Saved>.new();
+            return (Vec<FileHir>.new(), 0usize);
+        }
         (files, bytes + spare)
     }
 
