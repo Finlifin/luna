@@ -1,0 +1,6 @@
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let x = BitVec<128>.zero();
+    if x[0usize] == 0 { 0i32 } else { 1i32 }
+}

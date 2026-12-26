@@ -1,0 +1,194 @@
+use ds_13.{Pma, physical}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+pure comptime fn reference() -> u64 {
+    var sum = 0u64;
+    for k in 0u64..64u64 {
+        if k % 3u64 != 1u64 {
+            sum += k + 1u64;
+        }
+    }
+    sum
+}
+
+pub const EXPECTED: u64 = reference();
+
+struct Fixture {}
+
+fn evaluate() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let tree = Pma<.A = A, .allocator = alloc>.try_new()!;
+    for i in 0u64..64u64 {
+        let ok = tree.try_set(i * 59u64 % 64u64, true)!;
+        assert(ok);
+    }
+    for i in 0u64..64u64 {
+        if i % 3u64 == 1u64 {
+            let ok = tree.try_set(i, false)!;
+            assert(ok);
+        }
+    }
+    var result = 0u64;
+    for j in 0usize..tree.len() {
+        result += tree.at(j).unwrap().* + 1u64;
+    }
+    assert(tree.verify_invariants());
+    result
+}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(evaluate<A, allocator>())
+    }
+}
+
+struct Step {
+    key: usize,
+    present: bool,
+    query: usize,
+}
+
+impl Draw for Step {
+    fn draw() -> #Random !TestErr Self {
+        Self { key: (Random()# % 256u64).as(usize), present: Random()# % 4u64 != 0u64, query: (Random()# % 257u64).as(usize) }
+    }
+}
+
+struct Reply {
+    changed: bool,
+    n: usize,
+    r: usize,
+    next: ?u64,
+}
+
+derive Clone, Copy, Eq for Reply;
+
+impl NaiveOracle<Step, Reply> for Pma {
+    fn initial() -> Self = Pma.new();
+
+    fn apply(*self, s: *Step) -> Reply {
+        let changed = self.set(s.key.*.as(u64), s.present.*);
+        let rank = self.rank(s.query.*.as(u64));
+        let next: ?u64 = self.at(rank) match {
+            p? => p.*,
+            null => null,
+        }
+        Reply { changed: changed, n: self.len(), r: rank, next: next }
+    }
+
+    fn verify_invariants(*self) -> bool = self.verify_invariants();
+}
+
+struct Dictionary {
+    mask: Array<u64, 4>,
+    size: usize,
+}
+
+impl NaiveOracle<Step, Reply> for Dictionary {
+    fn initial() -> Self = Self { mask: Array<u64, 4>.from_repeat(0u64), size: 0usize }
+
+    fn apply(*self, s: *Step) -> Reply {
+        let word = s.key.* / 64usize;
+        var mask = self.mask[word].*'bitvec;
+        let before = mask[s.key.* % 64usize] == 1;
+        let changed = before != s.present.*;
+        if changed {
+            if before {
+                mask[s.key.* % 64usize] = 0;
+                self.size.* -= 1usize;
+            } else {
+                mask[s.key.* % 64usize] = 1;
+                self.size.* += 1usize;
+            }
+        }
+        self.mask[word].* = mask.as(u64);
+        var rank = 0usize;
+        var next: ?u64 = null;
+        for i in 0usize..256usize {
+            continue while self.mask[i / 64usize].*'bitvec[i % 64usize] == 0;
+            if i < s.query.* {
+                rank += 1usize;
+            } else {
+                next = i.as(u64);
+                break;
+            }
+        }
+        Reply { changed: changed, n: self.size.*, r: rank, next: next }
+    }
+
+    fn verify_invariants(*self) -> bool {
+        var count = 0usize;
+        for i in 0usize..256usize {
+            if self.mask[i / 64usize].*'bitvec[i % 64usize] == 1 {
+                count += 1usize;
+            }
+        }
+        self.size.* == count
+    }
+}
+
+pub fn run() -> u64 {
+    let scratch = scratch_bytes(131072usize);
+    assert(check_allocators(Fixture, scratch.as_slice()).unwrap() > 0usize);
+    assert(check_oracle(Pma, Dictionary, Step, Reply, .label = "DS-13", .seed = 13u64).unwrap() matches null);
+    let ans: u64 = Fixture.run();
+    assert(ans == EXPECTED);
+    ans
+}
+
+test density_windows {
+    assert(run() == EXPECTED);
+}
+
+test physical_tree_bijection {
+    for height in 1usize..13usize {
+        let entries = Vec<bool>.new();
+        for j in 1usize..(1usize'bitvec.shl(height.as(u32)).as(usize)) {
+            entries.push(false);
+        }
+        for layer in 0usize..height {
+            for i in 0usize..(1usize'bitvec.shl(layer.as(u32)).as(usize)) {
+                let id = physical(height, layer, i);
+                assert(id < entries.len() and not entries[id].*);
+                entries[id].* = true;
+            }
+        }
+        for j in 0usize..entries.len() {
+            assert(entries[j].*);
+        }
+    }
+}
+
+test growing_hot_edge_and_full_shrink {
+    let t = Pma.new();
+    for i in 0u64..2048u64 {
+        assert(t.set(u64.MAX - i, true));
+        if i % 17u64 == 0u64 {
+            assert(t.verify_invariants());
+        }
+    }
+    let raw = t.storage();
+    var n = 0usize;
+    for i in 0usize..(raw.len() / t.width()) {
+        for j in 0usize..t.occupancy(i).unwrap() {
+            assert(raw[i * t.width() + j].* == t.at(n).unwrap().*);
+            n += 1usize;
+        }
+    }
+    assert(n == 2048usize);
+    for i in 0u64..2048u64 {
+        assert(t.rank(u64.MAX - i) == 2047usize - i.as(usize));
+        assert(t.set(u64.MAX - i, false));
+        if i % 31u64 == 0u64 {
+            assert(t.verify_invariants());
+        }
+    }
+    assert(t.len() == 0usize and t.verify_invariants());
+}

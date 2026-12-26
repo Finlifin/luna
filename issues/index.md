@@ -2103,3 +2103,4 @@ DS-23、DS-30、ALG-031 的 F13 检查及 Stage-1 仍挂起，未运行 ARM64。
 - [ALG-075 编译期列表内存预算](gc-list-budget/README.md) 256 次逐项写回耗尽 64 MiB，直接追加同样的数值通过。
 - [ALG-081 局部切片比较](gc-ans-slice-eq/README.md) 局部 Vec 切片与参数按值比较误报 E7306。
 - [ALG-051 固定整数数组的文本来源](gc-array-text-origin/README.md) 初始化前打印一行常量使返回拥有型结构体误报 E7505。
+- [DS-13 缺失静态方法](gc-pma-missing-method/README.md) 对 BitVec<256> 的未解析调用通过 check，随后在降码时失败。
