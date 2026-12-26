@@ -548,6 +548,49 @@ def missing_include(client, root):
     assert not client.watches, client.watches
 
 
+def virtual_include(client, root):
+    src = root / "src"
+    src.mkdir()
+    shutil.copyfile(FIXTURES / "wave6_query/package.fl", root / "package.fl")
+    caller = src / "lib.fl"
+    module = src / "virtual.fl"
+    include = 'pub const embedded = @builtin.include_str("virtual.fl");\n'
+    full = "pub mod virtual;\n" + include + "pub fn call() -> u32 { virtual.value() }\n"
+    caller.write_text(include)
+    body = "pub fn value() -> u32 { 1u32 }\n"
+
+    # One overlay must satisfy both the module and the macro in the same revision.
+    first = client.barrier("include-virtual", [opened(caller, full), opened(module, body)], caller)
+    client.expect(first, caller, 1, [])
+    client.expect(first, module, 1, [])
+    assert not client.pull("include-virtual-pull", caller)
+    assert not module.exists()
+    close = frame("textDocument/didClose", dict(textDocument=document(module)))
+    missing = client.barrier("include-virtual-close", [close, changed(caller, 2, include)], caller)
+    client.expect(missing, caller, 2, ["E3015"])
+    client.expect(missing, module, None, [])
+    restored = client.barrier("include-virtual-reopen", [opened(module, body), changed(caller, 3, full)], caller)
+    client.expect(restored, caller, 3, [])
+    client.expect(restored, module, 1, [])
+
+    # A non-source input is absent from the project key. A disk event cannot
+    # replace unsaved bytes, but closing the buffer must reveal them on disk.
+    asset = src / "asset.txt"
+    asset.write_bytes(b"\xff")
+    source = include.replace("virtual.fl", "asset.txt")
+    shadow = client.barrier("include-disk-shadow", [close, changed(caller, 4, source),
+                                                   opened(asset, "ok")], caller)
+    client.expect(shadow, caller, 4, [])
+    assert not client.pull("include-shadow-pull", caller)
+    asset.write_bytes(b"\xfe")
+    seen = client.barrier("include-shadow-disk-change", [watched([asset])], caller)
+    assert not seen, seen
+    reveal = frame("textDocument/didClose", dict(textDocument=document(asset)))
+    disk = client.barrier("include-disk-reveal", [reveal], caller)
+    client.expect(disk, caller, 4, ["E3015"])
+    assert [d["code"] for d in client.pull("include-disk-pull", caller)] == ["E3015"]
+
+
 def include_lifecycle(client, root):
     source = root / "lib.fl"
     extra = root / "assets" / "config.txt"
@@ -691,7 +734,7 @@ if __name__ == "__main__":
     cases = [(same_package, (args.count,)), (cross_package, ()), (ranges, ())]
     if not args.report_only:
         cases.extend([(scheduling, ()), (file_lifecycle, ()), (include_lifecycle, ()), (missing_include, ()),
-                      (manifest_lifecycle, ()), (manifest_cache, ()), (glob_lifecycle, ()),
+                      (virtual_include, ()), (manifest_lifecycle, ()), (manifest_cache, ()), (glob_lifecycle, ()),
                       (standalone_boundaries, ())])
     if args.cache_cases:
         cases = [(cache_case, (warn, expand)) for warn in (False, True) for expand in (False, True)]
@@ -706,7 +749,7 @@ if __name__ == "__main__":
                             verify=not args.report_only)
             signal.alarm(60)
             try:
-                client.start(root, dynamic=case in (include_lifecycle, missing_include))
+                client.start(root, dynamic=case in (include_lifecycle, missing_include, virtual_include))
                 case(client, root, *params)
                 client.finish()
             finally:
