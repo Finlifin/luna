@@ -1,0 +1,238 @@
+use alg_091.{Action, Command, Event, Raft, RaftEnv, Role}
+use gc_harness.{Draw, NaiveOracle, check_oracle}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+struct Switch {
+    time: u64,
+    side: u8,
+    fail: ?usize,
+}
+
+impl Switch {
+    fn handle(*self, e: Event) -> u64 {
+        e match {
+            .clock => self.time.*,
+            .delay(i) => 10u64 + i.as(u64),
+            .persist { node: node, change: _ } => {
+                if self.fail.* != null and self.fail.*.unwrap() == node {
+                    self.fail.* = null;
+                    0u64
+                } else {
+                    1u64
+                }
+            },
+            .send(m) => {
+                let mask = self.side.*'bitvec;
+                if mask[m.from] == mask[m.to] { 1u64 } else { 0u64 }
+            },
+            _ => 1u64,
+        }
+    }
+}
+
+struct Script {
+    db: Raft,
+    link: Switch,
+    valid: bool,
+}
+
+impl Script {
+    fn new(nodes: usize) -> Self {
+        Self { db: Raft.new(nodes, 31u8).unwrap(), link: Switch { time: 100u64, side: 0u8, fail: null }, valid: true }
+    }
+
+    fn step(*self, action: Action) -> bool {
+        let link = self.link;
+        let reply = self.db.step(action)# {
+            RaftEnv(event) => link.handle(event),
+        }
+        if not self.db.verify_invariants() {
+            self.valid.* = false;
+        }
+        reply! {
+            _ => false,
+        }
+    }
+
+    fn drain(*self, action: Action) {
+        if not self.step(action) {
+            self.valid.* = false;
+        }
+        var bound = 512usize;
+        while self.db.pending() != 0usize {
+            if bound == 0usize or not self.step(Action.deliver(0usize)) {
+                self.valid.* = false;
+                return;
+            }
+            bound -= 1usize;
+        }
+    }
+}
+
+struct Batch {
+    value: u64,
+    membership: u8,
+    compact: ?usize,
+}
+
+impl Draw for Batch {
+    fn draw() -> #Random !TestErr Self {
+        let masks: Array<u8, 3> = [31, 124, 127];
+        let id = (Random()# % 10u64).as(usize);
+        Self { value: Random()#, membership: masks[(Random()# % 3u64).as(usize)].*, compact: if id < 7usize { id } else { null } }
+    }
+}
+
+struct Reply {
+    index: usize,
+    value: u64,
+    membership: u8,
+}
+
+derive Clone, Copy, Eq for Reply;
+
+impl NaiveOracle<Batch, Reply> for Script {
+    fn initial() -> Self {
+        let session = Self.new(7usize);
+        session.drain(Action.poll(2usize));
+        session
+    }
+
+    fn apply(*self, batch: *Batch) -> Reply {
+        if self.db.state(2usize).unwrap().config.old != batch.membership.* {
+            self.drain(Action.change { node: 2usize, mask: batch.membership.* });
+            self.drain(Action.poll(2usize));
+        }
+        self.drain(Action.propose { node: 2usize, value: batch.value.* });
+        self.drain(Action.poll(2usize));
+        if batch.compact.* != null {
+            self.drain(Action.compact(batch.compact.*.unwrap()));
+        }
+        let leader = self.db.state(2usize).unwrap();
+        for i in 0usize..7usize {
+            if self.db.state(i).unwrap() != leader {
+                self.valid.* = false;
+            }
+        }
+        if leader.config.fresh != null or self.db.committed() != leader.mark.index {
+            self.valid.* = false;
+        }
+        Reply { index: leader.mark.index, value: leader.value, membership: leader.config.old }
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+-- In the reliable schedule a change costs exactly two log records
+-- (joint, stable). An ordinary write replaces a single register.
+struct Register {
+    index: usize,
+    mask: u8,
+}
+
+impl NaiveOracle<Batch, Reply> for Register {
+    fn initial() -> Self = Self { index: 1usize, mask: 31u8 }
+
+    fn apply(*self, batch: *Batch) -> Reply {
+        if batch.membership.* != self.mask.* {
+            self.mask.* = batch.membership.*;
+            self.index.* += 2usize;
+        }
+        self.index.* += 1usize;
+        Reply { index: self.index.*, value: batch.value.*, membership: self.mask.* }
+    }
+
+    fn verify_invariants(*self) -> bool = self.index.* >= 1usize;
+}
+
+fn compare() {
+    let failure = check_oracle(Script, Register, Batch, Reply, .label = "ALG-091", .seed = 91u64).unwrap();
+    assert(failure matches null);
+}
+
+test one_majority_does_not_commit_joint {
+    -- Each cut contains leader 2 and exactly one majority.
+    let sides: Array<u8, 2> = [7, 100];
+    for i in 0usize..2usize {
+        var s = Script.new(7usize);
+        s.drain(Action.poll(2usize));
+        s.link.side = sides[i].*;
+        s.drain(Action.change { node: 2usize, mask: 124u8 });
+        s.drain(Action.poll(2usize));
+        assert(s.db.committed() == 1usize and s.db.state(2usize).unwrap().config.fresh == null);
+        s.link.side = 0u8;
+        s.drain(Action.poll(2usize));
+        assert(s.db.committed() == 2usize and s.db.state(2usize).unwrap().config.fresh.unwrap() == 124u8);
+        s.drain(Action.poll(2usize));
+        s.drain(Action.poll(2usize));
+        assert(s.db.committed() == 3usize and s.valid);
+        for peer in 0usize..7usize {
+            let config = s.db.state(peer).unwrap().config;
+            assert(config.old == 124u8 and config.fresh == null);
+        }
+    }
+}
+
+test overwrite_stale_minority_suffix {
+    var s = Script.new(5usize);
+    s.drain(Action.poll(0usize));
+    s.drain(Action.poll(0usize));
+    s.link.side = 3u8;
+    s.drain(Action.propose { node: 0usize, value: 55u64 });
+    assert(s.db.committed() == 1usize);
+    s.link.time = 200u64;
+    s.drain(Action.poll(2usize));
+    assert(s.db.role(2usize).unwrap() == Role.leader and s.db.role(0usize).unwrap() == Role.leader);
+    assert(s.db.term(2usize).unwrap() > s.db.term(0usize).unwrap());
+    s.drain(Action.propose { node: 2usize, value: 77u64 });
+    s.link.side = 0u8;
+    s.drain(Action.poll(2usize));
+    assert(s.db.role(0usize).unwrap() == Role.follower and s.db.election_count() == 2usize);
+    assert(s.db.slot(2usize).unwrap().op == Command.barrier and s.db.slot(3usize).unwrap().op == Command.store(77u64));
+    for id in 0usize..5usize {
+        assert(s.db.state(id).unwrap().value == 77u64);
+    }
+    assert(s.valid);
+}
+
+test isolated_prevote_and_power_loss {
+    var s = Script.new(5usize);
+    s.link.side = 16u8;
+    for i in 0usize..4usize {
+        s.link.time += 50u64;
+        s.drain(Action.poll(4usize));
+        assert(s.db.role(4usize).unwrap() == Role.probing and s.db.term(4usize).unwrap() == 0u64);
+    }
+    s.link.time += 50u64;
+    s.link.side = 0u8;
+    s.link.fail = 4usize;
+    s.drain(Action.poll(4usize));
+    assert(s.db.role(4usize) == null and s.db.term(4usize).unwrap() == 0u64);
+    s.drain(Action.restart(4usize));
+    s.link.time += 50u64;
+    s.drain(Action.poll(4usize));
+    assert(s.db.role(4usize).unwrap() == Role.leader and s.db.term(4usize).unwrap() == 1u64);
+    s.link.fail = 4usize;
+    assert(not s.step(Action.propose { node: 4usize, value: 63u64 }));
+    assert(s.db.committed() == 1usize and s.db.pending() == 0usize and s.db.role(4usize) == null);
+    s.drain(Action.restart(4usize));
+    assert(s.db.term(4usize).unwrap() == 1u64 and s.valid);
+}
+
+test removed_leader_steps_down {
+    var s = Script.new(7usize);
+    s.drain(Action.poll(0usize));
+    s.drain(Action.change { node: 0usize, mask: 124u8 });
+    assert(s.db.role(0usize).unwrap() == Role.leader and s.db.committed() == 2usize);
+    s.drain(Action.poll(0usize));
+    assert(s.db.role(0usize).unwrap() == Role.follower and s.db.committed() == 3usize);
+    s.link.time += 100u64;
+    s.drain(Action.poll(0usize));
+    assert(s.db.role(0usize).unwrap() == Role.follower and s.db.election_count() == 1usize);
+    s.drain(Action.poll(2usize));
+    s.drain(Action.poll(2usize));
+    assert(s.db.role(2usize).unwrap() == Role.leader and s.db.committed() == 4usize);
+    assert(s.db.state(2usize).unwrap().config.old == 124u8 and s.valid);
+}

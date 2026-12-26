@@ -1,3 +1,4 @@
+pub use alg_091.{Action, ClusterConfig, Command, Entry, Event, Image, Mark, Packet, Raft, RaftEnv, RaftErr, Role, Rpc, Write}
 pub use alg_092.{Danger, Mvcc, Predicate, SerializationFailureErr, Summary, TxHandle, TxId}
 pub use alg_093.{Aries, DiskIo, Phase, RecoveryErr, RecoveryReport}
 pub use alg_094.{Change, Document, Element, Stamp}
@@ -6,6 +7,8 @@ pub use alg_098.{Call, ChannelOp, HistoryErr, Linearization, MapOp, Mapping, Que
 use gc_harness.{Digest256, expected_digest, report_word}
 
 pub fn main() -> i32 {
+    const RAFT: Digest256 = expected_digest([alg_091.EXPECTED]);
+    report_word("ALG-091", RAFT, alg_091.run());
     const SSI: Digest256 = expected_digest([alg_092.EXPECTED]);
     report_word("ALG-092", SSI, alg_092.run());
     const ARIES: Digest256 = expected_digest([alg_093.EXPECTED]);
