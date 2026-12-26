@@ -39,3 +39,20 @@ test derived_bits_preserve_neighbors_and_compare_the_whole_value {
     std.panic.assert(data != Bits { ready: true, code: 0xFF01u16, busy: true });
     std.panic.assert(data != Bits { ready: true, code: 0xFE01u16, busy: false });
 }
+
+^attrs.packed.byte
+struct Header {
+    bytes: Array<u8, 3usize>,
+}
+
+derive Clone, Copy, Eq for Header;
+
+pure fn headers_differ(a: Header, b: Header) -> bool {
+    a != b
+}
+
+test derived_packed_array_equality_preserves_purity {
+    let head = Header { bytes: [1u8, 2u8, 3u8] }
+    std.panic.assert(not headers_differ(head, head));
+    std.panic.assert(headers_differ(head, Header { bytes: [1u8, 2u8, 4u8] }));
+}

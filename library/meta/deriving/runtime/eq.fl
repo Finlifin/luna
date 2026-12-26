@@ -11,19 +11,18 @@ where
 {
     spec fn eq_effect(*self, other: *Self) -> MemoryEffect {
         inline if Type.predicates.is_struct(Self) {
+            const fields = Self.fields(.include_private = true);
+            const bit_packed = Self.is_bit_packed();
+            const byte_packed = Self.is_byte_packed();
             var acc: MemoryEffect = read(self) and read(other);
-            inline if not Self.is_bit_packed() {
-                const byte_packed = Self.is_byte_packed();
-                const fields = Self.fields(.include_private = true);
-                inline for i in 0..fields.len() {
-                    const f = fields.get(i) match {
-                        x? => x,
-                        null => compilation.err("field index out of bounds"),
-                    }
-                    const fty = f.Type();
-                    inline if not (byte_packed and Type.align_of(fty) > 1usize) {
-                        acc = acc and fty.as(Eq).eq_effect(f.ptr(self), f.ptr(other));
-                    }
+            inline for i in 0..fields.len() {
+                const f = fields.get(i) match {
+                    x? => x,
+                    null => compilation.err("field index out of bounds"),
+                }
+                const fty = f.Type();
+                inline if not bit_packed and not (byte_packed and Type.align_of(fty) > 1usize) {
+                    acc = acc and fty.as(Eq).eq_effect(f.ptr(self), f.ptr(other));
                 }
             }
             acc
