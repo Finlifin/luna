@@ -1568,6 +1568,13 @@ impl:types Binder {
 
         if self.input.*.for_decl(id) is scope? do {
             let owner = scope.owner(id).unwrap();
+            if owner.item_tag == .typealias_def {
+                if self.invocations.* is calls? do {
+                    -- A published declaration alone is not evidence that its
+                    -- query slot is clean. Follow the same edge on hits and misses.
+                    return calls.alias_value(id) while calls.track_aliases.*;
+                }
+            }
             if owner.item_tag == .const_def {
                 if owner.body is value? do {
                     if scope.hir.element(value).unwrap() is .expr(e) do {

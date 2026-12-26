@@ -34,6 +34,11 @@ struct Invocations {
     substitutions: Vec<TypeRef>,
     args: Vec<TermId>,
     pending: ?Site = null,
+    -- Type aliases have their own query identities. Replay them by declaration,
+    -- never by occurrence in the sequence of comptime invocations.
+    track_aliases: bool = false,
+    pending_alias: ?DeclId = null,
+    aliases: Vec<Tuple<DeclId, TermId>> = Vec<Tuple<DeclId, TermId>>.new(),
     diagnosed: bool = false,
     cursor: usize = 0usize,
     remaining: u64 = 10000000u64,
@@ -43,6 +48,15 @@ struct Invocations {
 impl Invocations {
     fn new() -> Self {
         Self { done: Vec<Answer>.new(), substitutions: Vec<TypeRef>.new(), args: Vec<TermId>.new() }
+    }
+
+    fn alias_value(*self, id: DeclId) -> !ElabErr TermId {
+        for i in 0usize..self.aliases.len() {
+            let (decl, term) = self.aliases.get(i).unwrap();
+            return term while decl == id;
+        }
+        self.pending_alias.* = id;
+        error ElabErr.UnresolvedMandatoryObligation
     }
 
     fn demand(*self, site: Site, substitutions: Slice<TypeRef>, args: Slice<TermId>) -> !ElabErr TermId {

@@ -13,7 +13,7 @@ use luna_pool.{RawTermTag, TermId}
 use source_map.SourceMap;
 use std.prelude.*;
 
-fn register(fc: *Fcu, source: str) -> DeclId {
+fn lower_case(fc: *Fcu, source: str) -> luna_hir.FileHir {
     var map = SourceMap.new();
     let file = map.add("advance.fl", source)! {
         _ => std.panic.panic("add source"),
@@ -35,6 +35,11 @@ fn register(fc: *Fcu, source: str) -> DeclId {
     let hir = lower(tree.ref, resolved.ref, fc.strings, package, module, diagnostics.ref);
     std.panic.assert(diagnostics.is_empty());
 
+    hir
+}
+
+fn register(fc: *Fcu, source: str) -> DeclId {
+    let hir = lower_case(fc, source);
     let prior = fc.decls.add();
     let range = fc.decls.register_hir(hir.ref);
     let input = UnitInput.new(hir.ref, range).unwrap();
@@ -47,7 +52,7 @@ fn register(fc: *Fcu, source: str) -> DeclId {
     let owner = input.owner(id).unwrap();
     std.panic.assert_eq(input.relocate(owner.decl_id), id);
     let source_info = fc.decls.source(id).unwrap();
-    std.panic.assert_eq(source_info.file, file);
+    std.panic.assert_eq(source_info.file, hir.file);
     std.panic.assert_eq(source_info.owner.item_tag, HirItemTag.fn_def);
     std.panic.assert_eq(source_info.owner.header_hash, hir.owners_slice()[0usize].header_hash.*);
     std.panic.assert_eq(source_info.owner.body_hash, hir.owners_slice()[0usize].body_hash.*);
@@ -83,4 +88,71 @@ test source_header_and_body_hashes_drive_different_units {
     let more = [Observation.new(.src_header_hash, id.raw_u32().as(u64), type_edit.header_hash)];
     std.panic.assert(not fc.verify_or_invalidate(unit, more.as_slice()));
     std.panic.assert_eq(fc.ref.units.status(unit), .unstarted);
+}
+
+fn owner_named(fc: *Fcu, input: UnitInput, name: str) -> DeclId {
+    for i in 0usize..input.range.len_usize() {
+        let owner = input.hir.owners_slice()[i].*;
+        return input.decl(i).unwrap() while fc.strings.get(owner.name).unwrap_or("") == name;
+    }
+    std.panic.panic("missing dependency test owner")
+}
+
+fn check_alias_edges(mode: u8) {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let hir = lower_case(
+        fc.ref,
+        "pub mod api { pub pure comptime fn Choose() -> Type { u32 } "
+        "pub typealias Value = Choose(); } pub fn consume() -> ?api.Value;",
+    );
+    let input = UnitInput.new(hir.ref, luna_elab.ingest_file(fc.ref, hir.ref)).unwrap();
+    let select = owner_named(fc.ref, input, "Choose");
+    let alias = owner_named(fc.ref, input, "Value");
+    let caller = owner_named(fc.ref, input, "consume");
+    let sig = AnalUnit.of(.decl_sig, caller.raw_u32());
+    let definition = AnalUnit.of(.alias_def, alias.raw_u32());
+    if mode == 2u8 {
+        let inputs = [input];
+        var threads = parallel_kit.ThreadPool<jobs.Job>.new(2usize)! {
+            _ => std.panic.panic("signature worker startup"),
+        }
+        jobs.signatures(fc.ref, inputs.as_slice(), threads.ref, null).unwrap();
+    } else {
+        var pt = PerThread<fc.ref>.new(0u16);
+        if mode == 1u8 {
+            let _ = providers.ensure_decl_sig(pt.ref, input, alias).unwrap();
+        }
+        let _ = providers.ensure_decl_sig(pt.ref, input, caller).unwrap();
+    }
+
+    let edges = fc.ref.deps.dependencies(sig);
+    var found = false;
+    for i in 0usize..edges.len() {
+        let dep = edges.get(i).unwrap().dependee;
+        if dep == luna_fcu.Dependee.of(definition) { found = true; }
+        std.panic.assert(not (dep.kind == .src_body_hash and dep.key == select.raw_u32().as(u64)));
+    }
+    std.panic.assert(found);
+    let select_body = input.owner(select).unwrap().body_hash;
+    let same = [Observation.new(.src_body_hash, select.raw_u32().as(u64), select_body)];
+    std.panic.assert(fc.verify_or_invalidate(sig, same.as_slice()));
+    let changed = [Observation.new(.src_body_hash, select.raw_u32().as(u64), luna_base.Digest128.hash_str("new"))];
+    std.panic.assert(not fc.verify_or_invalidate(sig, changed.as_slice()));
+    std.panic.assert(fc.ref.deps.maybe_dirty(definition));
+}
+
+test dependency_wave_alias_submission_order {
+    check_alias_edges(0u8);
+    check_alias_edges(1u8);
+    check_alias_edges(2u8);
+}
+
+test dependency_wave_alias_cycle {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let hir = lower_case(fc.ref, "typealias Left = Right; typealias Right = Left;");
+    let input = UnitInput.new(hir.ref, luna_elab.ingest_file(fc.ref, hir.ref)).unwrap();
+    var pt = PerThread<fc.ref>.new(0u16);
+    let id = owner_named(fc.ref, input, "Left");
+    std.panic.assert(providers.ensure_decl_sig(pt.ref, input, id) matches error _);
+    std.panic.assert(fc.ref.wait_graph.cycle_count() > 0usize);
 }

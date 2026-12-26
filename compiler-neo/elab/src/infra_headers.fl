@@ -5,7 +5,7 @@
 use env.{ElabEnv, ThreadView}
 use input.UnitInput;
 use luna_base.{CompilerDiag, DeclId, DiagCode, emit_diag}
-use luna_fcu.{Fcu, PerThread}
+use luna_fcu.{AnalUnit, AnalUnitKind, Fcu, Observation, PerThread, QueryErr, UnitResult}
 use luna_hir.{HirNodeId, HirOwnerRecord}
 use luna_pool.{NominalKind, PoolLocal, RawTermTag, TermId}
 use sigs.Binder;
@@ -614,11 +614,75 @@ fn header(
     }
 }
 
+-- A nested header demand and a top-level scheduling job must publish
+-- the same signature, digest and observations under the same slot.
+fn typed_header(
+    pt: *PerThread<fc>,
+    input: UnitInput,
+    id: DeclId,
+    kind: AnalUnitKind,
+) -> #emit_diag !ElabErr TermId where quote fc: *Fcu {
+    kind match {
+        .nominal_header => elaborate_nominal_header(pt, input, id)#,
+        .trait_header => elaborate_trait_header(pt, input, id)#,
+        .impl_header => elaborate_impl_header(pt, input, id)#,
+        .alias_def => elaborate_typealias(pt, input, id)#,
+        _ => elaborate_decl_sig(pt, input, id)#,
+    }
+}
+
+pub fn provide_header(
+    pt: *PerThread<fc>,
+    input: UnitInput,
+    id: DeclId,
+    kind: AnalUnitKind,
+) -> !QueryErr UnitResult
+where
+    quote fc: *Fcu,
+    outcomes unit_elab.pt_elab_outcomes(pt, fc) and modify(input'cell),
+{
+    let owner = input.owner(id).unwrap();
+    pt.observe(Observation.new(.src_header_hash, id.raw_u32().as(u64), owner.header_hash));
+    if owner.item_tag matches .const_def or .static_def or .typealias_def {
+        pt.observe(Observation.new(.src_body_hash, id.raw_u32().as(u64), owner.body_hash));
+    }
+
+    var reported = false;
+    let result = typed_header(pt, input, id, kind)# {
+        emit_diag(d) => {
+            if d.severity == .error_sev {
+                reported = true;
+            }
+
+            fc.report(d);
+        },
+    }
+
+    let sig = result! {
+        err => {
+            if not reported {
+                fc.report(err.diagnostic(input.span(owner.node)));
+            }
+
+            return error QueryErr.Failed;
+        },
+    }
+
+    let signature? = luna_pool.TypeId.from_term(fc.pool, sig) else { return error QueryErr.Failed; }
+    return error QueryErr.Failed while not fc.decls.set_signature(id, signature);
+    let digest = luna_base.Digest128.hash_bytes(fc.pool.content_hash(sig).to_le_bytes().as_slice());
+    UnitResult { handle: sig.raw_u32(), digest: digest }
+}
+
 pub fn elaborate_decl_sig(
     pt: *PerThread<fc>,
     input: UnitInput,
     decl: DeclId,
-) -> #emit_diag !ElabErr TermId where quote fc: *Fcu {
+) -> #emit_diag !ElabErr TermId
+where
+    quote fc: *Fcu,
+    outcomes unit_elab.pt_elab_outcomes(pt, fc) and modify(input'cell),
+{
     layouts.unique(fc, input, decl)#!;
     default_arguments.validate(fc, input, input.owner(decl).ok_or(ElabErr.InvalidDeclaration)!)#!;
     let owner? = input.owner(decl) else { return error ElabErr.InvalidDeclaration; }
@@ -658,6 +722,7 @@ pub fn elaborate_decl_sig(
 
     let worker = ThreadView { tid: pt.tid.*, active: pt.active_unit.* }
     var calls = infra_invocations.Invocations.new();
+    calls.track_aliases = worker.active.is_some();
     while true {
         var failure: ?sigs.TypeFailure = null;
         var bad_enum_base = false;
@@ -681,6 +746,25 @@ pub fn elaborate_decl_sig(
                             );
                     diagnostic(input, owner.node, luna_base.diag_codes.E2105, msg.as_str())#;
                     return error err;
+                }
+                if err == ElabErr.UnresolvedMandatoryObligation and calls.pending_alias.is_some() {
+                    let id = calls.pending_alias.take().unwrap();
+                    let other = input.for_decl(id).ok_or(ElabErr.InvalidDeclaration)!;
+                    let answer = pt
+                        .ensure_unit(
+                            AnalUnit.of(.alias_def, id.raw_u32()),
+                            |inner, _key| provide_header(inner, other, id, .alias_def),
+                        )! {
+                        .Cycle => {
+                            diagnostic(input, owner.node, luna_base.diag_codes.E2291, "cyclic type alias")#;
+                            return error ElabErr.InvalidDeclaration;
+                        },
+                        _ => return error ElabErr.InvalidDeclaration,
+                    }
+                    let term = TermId.from_raw(answer.handle).ok_or(ElabErr.InvalidDeclaration)!;
+                    calls.aliases.push((id, term));
+                    calls.cursor = 0usize;
+                    continue;
                 }
                 if err == ElabErr.UnresolvedMandatoryObligation and calls.pending.is_some() {
                     calls.evaluate(pt, input)#! {
@@ -762,7 +846,11 @@ pub fn elaborate_nominal_header(
     pt: *PerThread<fc>,
     input: UnitInput,
     decl: DeclId,
-) -> #emit_diag !ElabErr TermId where quote fc: *Fcu {
+) -> #emit_diag !ElabErr TermId
+where
+    quote fc: *Fcu,
+    outcomes unit_elab.pt_elab_outcomes(pt, fc) and modify(input'cell),
+{
     let o? = input.owner(decl) else { return error ElabErr.InvalidDeclaration; }
     return error ElabErr.InvalidDeclaration while not (o.item_tag
         matches .struct_def or .enum_def or .newtype_def or .union_def);
@@ -773,7 +861,11 @@ pub fn elaborate_trait_header(
     pt: *PerThread<fc>,
     input: UnitInput,
     decl: DeclId,
-) -> #emit_diag !ElabErr TermId where quote fc: *Fcu {
+) -> #emit_diag !ElabErr TermId
+where
+    quote fc: *Fcu,
+    outcomes unit_elab.pt_elab_outcomes(pt, fc) and modify(input'cell),
+{
     let o? = input.owner(decl) else { return error ElabErr.InvalidDeclaration; }
     return error ElabErr.InvalidDeclaration while o.item_tag != .trait_def;
     elaborate_decl_sig(pt, input, decl)#
@@ -783,7 +875,11 @@ pub fn elaborate_impl_header(
     pt: *PerThread<fc>,
     input: UnitInput,
     decl: DeclId,
-) -> #emit_diag !ElabErr TermId where quote fc: *Fcu {
+) -> #emit_diag !ElabErr TermId
+where
+    quote fc: *Fcu,
+    outcomes unit_elab.pt_elab_outcomes(pt, fc) and modify(input'cell),
+{
     let o? = input.owner(decl) else { return error ElabErr.InvalidDeclaration; }
     return error ElabErr.InvalidDeclaration while not (o.item_tag matches .impl_def or .impl_trait_def);
     elaborate_decl_sig(pt, input, decl)#
@@ -793,7 +889,11 @@ pub fn elaborate_typealias(
     pt: *PerThread<fc>,
     input: UnitInput,
     decl: DeclId,
-) -> #emit_diag !ElabErr TermId where quote fc: *Fcu {
+) -> #emit_diag !ElabErr TermId
+where
+    quote fc: *Fcu,
+    outcomes unit_elab.pt_elab_outcomes(pt, fc) and modify(input'cell),
+{
     let o? = input.owner(decl) else { return error ElabErr.InvalidDeclaration; }
     return error ElabErr.InvalidDeclaration while o.item_tag != .typealias_def;
     elaborate_decl_sig(pt, input, decl)#
