@@ -1,352 +1,203 @@
-{-
-    Zero-allocation Radix / Prefix router for `web_kit`.
-    Stores all route segments in a single contiguous buffer with intrusive
-    first-child/next-sibling indices so lookup performs 0 heap allocations and
-    returns zero-copy `:param` / `*wildcard` spans directly into the request path.
--}
-use builtin.math.{bit_and, bit_or}
 use http_wire.Method;
-use std.collections.Vec;
 use std.prelude.*;
 
-pub const NO_NODE: usize = 0usize -% 1usize;
-pub const NO_HANDLER: usize = 0usize -% 1usize;
+pub enum RouteErr { Duplicate, InvalidParameter, MissingParameter }
+derive Copy, Clone, Eq, Debug for RouteErr;
 
 pub pure comptime fn validate_route_pattern(pat: str) -> bool {
-    pat.byte(0) match {
-        b? => b == 47u8,
-        null => false,
-    }
-}
-
-pub pure fn method_bit(m: Method) -> u8 {
-    m match {
-        .get => 1u8,
-        .post => 2u8,
-        .put => 4u8,
-        .delete => 8u8,
-        .head => 16u8,
-        .patch => 32u8,
-        .options => 64u8,
-        _ => 128u8,
-    }
-}
-
-pub struct ParamSpan {
-    start: usize,
-    end: usize,
-}
-
-derive Clone, Copy, Eq, Debug for ParamSpan;
-
-impl ParamSpan {
-    pub pure fn empty() -> Self {
-        ParamSpan { start: 0usize, end: 0usize }
-    }
-
-    pub pure fn slice_of(self, path: str) -> &path str {
-        path.slice(self.start.as(u64), self.end.as(u64)) match {
-            s? => s,
-            null => "",
+    if pat.byte(0u64) != 47u8 { return false; }
+    let n = pat.byte_length();
+    var i = 1u64;
+    var names: meta.List<str> = [];
+    while i < n {
+        let start = i;
+        let kind = pat.byte(i).unwrap();
+        if kind == 47u8 { return false; }
+        while i < n and pat.byte(i).unwrap() != 47u8 {
+            let b = pat.byte(i).unwrap();
+            if b == 63u8 or b == 35u8 or b <= 32u8 { return false; }
+            i += 1u64;
         }
-    }
-}
-
-pub struct RouteMatch {
-    handler_id: usize,
-    param_count: usize,
-    p0: ParamSpan,
-    p1: ParamSpan,
-    p2: ParamSpan,
-    p3: ParamSpan,
-}
-
-derive Clone, Copy for RouteMatch;
-
-impl RouteMatch {
-    pub pure fn handler_id(self) -> usize {
-        self.handler_id
-    }
-
-    pub pure fn param_count(self) -> usize {
-        self.param_count
-    }
-
-    pub fn param_str(*self, path: str, idx: usize) -> &path str {
-        if idx >= self.param_count.* {
-            return "";
+        if kind == 58u8 or kind == 42u8 {
+            if i == start + 1u64 or (kind == 42u8 and i != n) { return false; }
+            let name = pat.slice(start + 1u64, i).unwrap();
+            for previous in names {
+                if previous == name { return false; }
+            }
+            names.push(name);
         }
-        if idx == 0usize {
-            return self.p0.*.slice_of(path);
-        }
-        if idx == 1usize {
-            return self.p1.*.slice_of(path);
-        }
-        if idx == 2usize {
-            return self.p2.*.slice_of(path);
-        }
-        if idx == 3usize {
-            return self.p3.*.slice_of(path);
-        }
-        ""
-    }
-}
-
-struct RadixNode {
-    seg_start: usize,
-    seg_len: usize,
-    is_param: bool,
-    is_wildcard: bool,
-    first_child: usize,
-    next_sibling: usize,
-
-    -- Per-method handler table (GET=0, POST=1, PUT=2, DELETE=3, OTHER=4)
-    handlers: Array<usize, 5>,
-}
-
-fn method_slot(m: Method) -> usize {
-    m match {
-        .get => 0usize,
-        .post => 1usize,
-        .put => 2usize,
-        .delete => 3usize,
-        _ => 4usize,
-    }
-}
-
-fn empty_handlers() -> Array<usize, 5> {
-    [NO_HANDLER, NO_HANDLER, NO_HANDLER, NO_HANDLER, NO_HANDLER]
-}
-
-unsafe fn bytes_equal_raw(a: *u8, b: *u8, len: usize) -> bool {
-    var i: usize = 0usize;
-    while i < len {
-        let ba = a.read_padding(i, u8);
-        let bb = b.read_padding(i, u8);
-        if ba != bb {
-            return false;
-        }
-        i += 1usize;
+        i += 1u64;
     }
     true
 }
 
-fn next_segment(path: str, pos: usize) -> Tuple<usize, usize, usize> {
-    let n = path.len();
-    var p = pos;
-    let base = unsafe { path.ptr() }
-    while p < n and unsafe { base.read_padding(p, u8) } == 47u8 {
-        p += 1usize;
-    }
-    let start = p;
-    while p < n {
-        let b = unsafe { base.read_padding(p, u8) }
-        if b == 47u8 or b == 63u8 {
-            -- '/' or '?'
-            break;
-        }
-        p += 1usize;
-    }
-    (start, p, p)
+-- Keep the registered pattern and the query-free path. Captures are
+-- projected lazily, so a match does not need a fixed-size array of slots.
+pub struct RouteMatch {
+    handler_id: usize,
+    pattern: str,
+    path: str,
+    count: usize,
 }
 
-fn strip_query_end(path: str) -> usize {
-    let n = path.len();
-    let base = unsafe { path.ptr() }
-    var i: usize = 0usize;
-    while i < n {
-        if unsafe { base.read_padding(i, u8) } == 63u8 {
-            return i;
+derive Clone, Copy for RouteMatch;
+
+fn segment(path: str, pos: *u64) -> &path ?str
+where outcomes modify(pos) and read(path) and system()
+{
+    let n = path.byte_length();
+    while pos.* < n and path.byte(pos.*) == 47u8 { pos.* += 1u64; }
+    let start = pos.*;
+    while pos.* < n and path.byte(pos.*) != 47u8 { pos.* += 1u64; }
+    return null while start == pos.*;
+    path.slice(start, pos.*)
+}
+
+impl RouteMatch {
+    pub pure fn handler_id(self) -> usize = self.handler_id;
+    pub pure fn param_count(self) -> usize = self.count;
+
+    pub fn param(*self, name: str) -> &self.path ?str
+    where outcomes read(self, name) and system()
+    {
+        var p = 0u64;
+        var s = 0u64;
+        while segment(self.pattern.*, p.ref) is part? do {
+            let actual = segment(self.path.*, s.ref)?;
+            let first = part.byte(0u64)?;
+            continue while first != 58u8 and first != 42u8;
+            continue while part.slice(1u64, part.byte_length())? != name;
+            if first == 42u8 {
+                return self.path.*.slice(s - actual.byte_length(), self.path.*.byte_length());
+            }
+            return actual;
         }
-        i += 1usize;
+        null
     }
-    n
+
+    pub fn parse(*self, comptime T: Type, name: str) -> !RouteErr T
+    where requires T :- FromStr, outcomes read(self, name) and heap_effect()
+    {
+        let value? = self.param(name) else { return error RouteErr.MissingParameter; }
+        T.as(FromStr).from_str(value)! { _ => return error RouteErr.InvalidParameter, }
+    }
+}
+
+enum Kind { literal, parameter, wildcard }
+derive Copy, Clone, Eq for Kind;
+
+fn classify(part: str) -> Kind {
+    part.byte(0u64) match {
+        58u8? => .parameter,
+        42u8? => .wildcard,
+        _ => .literal,
+    }
+}
+
+struct Node {
+    text: str,
+    kind: Kind,
+    child: ?usize = null,
+    sibling: ?usize = null,
+    endpoint: ?usize = null,
+}
+
+struct Endpoint {
+    method: Method,
+    pattern: str,
+    handler: usize,
+    count: usize,
+    next: ?usize,
 }
 
 pub struct RadixRouter {
-    nodes: Vec<RadixNode>,
-    seg_buf: Vec<u8>,
+    nodes: Vec<Node>,
+    endpoints: Vec<Endpoint>,
 }
 
 impl RadixRouter {
     pub fn new() -> Self {
-        var nodes = Vec<RadixNode>.new();
-        nodes
-            .push(
-                RadixNode {
-                    seg_start: 0usize,
-                    seg_len: 0usize,
-                    is_param: false,
-                    is_wildcard: false,
-                    first_child: NO_NODE,
-                    next_sibling: NO_NODE,
-                    handlers: empty_handlers(),
-                },
-            )! {
-            _ => builtin.control.runtime_abort(),
-        }
-        RadixRouter { nodes: nodes, seg_buf: Vec<u8>.new() }
+        var nodes = Vec<Node>.new();
+        nodes.push(Node { text: "", kind: .literal });
+        Self { nodes: nodes, endpoints: Vec<Endpoint>.new() }
     }
 
-    fn alloc_segment(*self, src: *u8, len: usize) -> usize {
-        let start = self.seg_buf.len();
-        if len > 0usize {
-            let sl = unsafe { builtin.Slice<u8>.from_raw_parts(src.addr(), len) }
-            self.seg_buf.extend_from_slice(sl)! {
-                _ => builtin.control.runtime_abort(),
-            };
-        }
-        start
-    }
-
-    fn find_or_insert_child(*self, parent: usize, seg: *u8, seg_len: usize, is_param: bool, is_wildcard: bool) -> usize {
-        var cur = self.nodes[parent].first_child.*;
-        while cur != NO_NODE {
-            let matched = if is_wildcard {
-                self.nodes[cur].is_wildcard.*
-            } else if is_param {
-                self.nodes[cur].is_param.*
-            } else {
-                not self.nodes[cur].is_param.*
-                    and not self.nodes[cur].is_wildcard.*
-                    and self.nodes[cur].seg_len.* == seg_len
-                    and unsafe { bytes_equal_raw(self.seg_buf.as_ptr().padding_add(self.nodes[cur].seg_start.*), seg, seg_len) }
-            }
-            if matched {
-                return cur;
-            }
-            cur = self.nodes[cur].next_sibling.*;
-        }
-        let s_start = if is_param or is_wildcard { 0usize } else { self.alloc_segment(seg, seg_len) }
-        let new_id = self.nodes.len();
-        let old_first = self.nodes[parent].first_child.*;
-        self
-            .nodes
-            .push(
-                RadixNode {
-                    seg_start: s_start,
-                    seg_len: seg_len,
-                    is_param: is_param,
-                    is_wildcard: is_wildcard,
-                    first_child: NO_NODE,
-                    next_sibling: old_first,
-                    handlers: empty_handlers(),
-                },
-            )! {
-            _ => builtin.control.runtime_abort(),
-        }
-        self.nodes[parent].first_child.* = new_id;
-        new_id
-    }
-
-    pub fn add_route(*self, method: Method, pattern: str, handler_id: usize)
-    where
-        outcomes modify(self) and read(pattern) and kill(self.nodes.buffer(), self.seg_buf.buffer()) and heap_effect(),
+    fn endpoint(*self, node: usize, method: Method) -> ?usize
+    where outcomes read(self) and system()
     {
-        let base = unsafe { pattern.ptr() }
-        let end = strip_query_end(pattern);
-        var node: usize = 0usize;
-        var pos: usize = 0usize;
-        while pos < end {
-            let (s, e, next_p) = next_segment(pattern, pos);
-            pos = next_p;
-            if s >= e {
-                break;
-            }
-            let first_b = unsafe { base.read_padding(s, u8) }
-            let is_param = first_b == 58u8;    -- ':'
-            let is_wild = first_b == 42u8;     -- '*'
-            node = self.find_or_insert_child(node, unsafe { base.padding_add(s) }, e - s, is_param, is_wild);
-            if is_wild {
-                break;
-            }
+        var next = self.nodes.get_ref(node)?.endpoint.*;
+        while next is i? do {
+            let entry = self.endpoints.get_ref(i)?;
+            return i while entry.method.* == method;
+            next = entry.next.*;
         }
-        let slot = method_slot(method);
-        self.nodes[node].handlers[slot].* = handler_id;
+        null
     }
 
-    pub fn match_path(*self, method: Method, path: str) -> ?RouteMatch {
-        let base = unsafe { path.ptr() }
-        let end = strip_query_end(path);
-        var node: usize = 0usize;
-        var pos: usize = 0usize;
-        var pcount: usize = 0usize;
-        var p0 = ParamSpan.empty();
-        var p1 = ParamSpan.empty();
-        var p2 = ParamSpan.empty();
-        var p3 = ParamSpan.empty();
+    fn child(*self, node: usize, kind: Kind, text: str) -> ?usize
+    where outcomes read(self, text) and system()
+    {
+        var next = self.nodes.get_ref(node)?.child.*;
+        while next is i? do {
+            let entry = self.nodes.get_ref(i)?;
+            return i while entry.kind.* == kind and (kind != .literal or entry.text.* == text);
+            next = entry.sibling.*;
+        }
+        null
+    }
 
-        while pos < end {
-            let (s, e, next_p) = next_segment(path, pos);
-            pos = next_p;
-            if s >= e {
-                break;
-            }
-            let slen = e - s;
-            let sptr = unsafe { base.padding_add(s) }
-
-            -- Priority order: static exact match > `:param` > `*wildcard`.
-            var exact_id = NO_NODE;
-            var param_id = NO_NODE;
-            var wild_id = NO_NODE;
-            var cur = self.nodes[node].first_child.*;
-            while cur != NO_NODE {
-                if self.nodes[cur].is_wildcard.* {
-                    wild_id = cur;
-                } else if self.nodes[cur].is_param.* {
-                    param_id = cur;
-                } else if self.nodes[cur].seg_len.* == slen {
-                    let seg_ptr = unsafe { self.seg_buf.as_ptr().padding_add(self.nodes[cur].seg_start.*) }
-                    if unsafe { bytes_equal_raw(seg_ptr, sptr, slen) } {
-                        exact_id = cur;
-                        break;
-                    }
-                }
-                cur = self.nodes[cur].next_sibling.*;
-            }
-
-            if exact_id != NO_NODE {
-                node = exact_id;
-            } else if param_id != NO_NODE {
-                let sp = ParamSpan { start: s, end: e }
-                if pcount == 0usize {
-                    p0 = sp;
-                } else if pcount == 1usize {
-                    p1 = sp;
-                } else if pcount == 2usize {
-                    p2 = sp;
-                } else if pcount == 3usize {
-                    p3 = sp;
-                }
-                if pcount < 4usize {
-                    pcount += 1usize;
-                }
-                node = param_id;
-            } else if wild_id != NO_NODE {
-                let sp = ParamSpan { start: s, end: end }
-                if pcount == 0usize {
-                    p0 = sp;
-                } else if pcount == 1usize {
-                    p1 = sp;
-                } else if pcount == 2usize {
-                    p2 = sp;
-                } else if pcount == 3usize {
-                    p3 = sp;
-                }
-                if pcount < 4usize {
-                    pcount += 1usize;
-                }
-                node = wild_id;
-                break;
+    pub fn add_route(*self, method: Method, comptime pattern: str, handler_id: usize) -> !RouteErr void
+    where outcomes modify(self) and connect(pattern, self) and read(pattern) and kill(self.nodes.buffer(), self.endpoints.buffer()) and heap_effect()
+    {
+        inline if not validate_route_pattern(pattern) {
+            meta.compilation.err("expected an absolute route with unique nonempty captures and a final wildcard")
+        }
+        var node = 0usize;
+        var pos = 0u64;
+        var count = 0usize;
+        while segment(pattern, pos.ref) is part? do {
+            let kind = classify(part);
+            if kind != .literal { count += 1usize; }
+            if self.child(node, kind, part) is child? do {
+                node = child;
             } else {
-                return null;
+                let index = self.nodes.len();
+                let sibling = self.nodes[node].child.*;
+                self.nodes.push(Node { text: part, kind: kind, sibling: sibling });
+                self.nodes[node].child.* = index;
+                node = index;
             }
         }
+        return error RouteErr.Duplicate while self.endpoint(node, method).is_some();
+        let next = self.nodes[node].endpoint.*;
+        let index = self.endpoints.len();
+        self.endpoints.push(Endpoint { method: method, pattern: pattern, handler: handler_id, count: count, next: next });
+        self.nodes[node].endpoint.* = index;
+    }
 
-        let h = self.nodes[node].handlers[method_slot(method)].*;
-        if h == NO_HANDLER {
-            return null;
+    -- Only recurse into registered children. Depth is bounded by the
+    -- deepest pattern, independent of the length of an unmatched path.
+    fn find(*self, node: usize, method: Method, target: str, start: u64) -> ?usize
+    where outcomes read(self, target) and system()
+    {
+        var pos = start;
+        let part? = segment(target, pos.ref) else { return self.endpoint(node, method); }
+        if self.child(node, .literal, part) is exact? do {
+            if self.find(exact, method, target, pos) is hit? do { return hit; }
         }
-        RouteMatch { handler_id: h, param_count: pcount, p0: p0, p1: p1, p2: p2, p3: p3 }
+        if self.child(node, .parameter, part) is param? do {
+            if self.find(param, method, target, pos) is hit? do { return hit; }
+        }
+        self.endpoint(self.child(node, .wildcard, part)?, method)
+    }
+
+    pub fn match_path(*self, method: Method, path: str) -> &(self.endpoints.buffer(), path) ?RouteMatch
+    where outcomes read(self, path) and system()
+    {
+        let (target, _) = path.split_once("?").unwrap_or((path, ""));
+        return null while target.byte(0u64) != 47u8;
+        let index = self.find(0usize, method, target, 0u64)?;
+        let endpoint = self.endpoints.get_ref(index)?;
+        RouteMatch { handler_id: endpoint.handler.*, pattern: endpoint.pattern.*, path: target, count: endpoint.count.* }
     }
 }

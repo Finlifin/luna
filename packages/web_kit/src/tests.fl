@@ -1,16 +1,11 @@
+use builtin.AsyncRuntimeOps;
 use http_wire.Method;
-use json_kit_neo.{JsonDecode, JsonEncode, from_json_str}
+use json_kit_neo.{JsonDecode, JsonEncode}
 use middleware.{AuthOps, MetricsOps, MetricsSink, TraceOps, with_auth, with_metrics, with_trace}
 use router.{RadixRouter, validate_route_pattern}
-use server.{RequestCtx, ResponseWriter, serve_http1_connection}
+use server.{RequestCtx, ResponseWriter, Router, WebErr}
 use std.prelude.*;
 use uring_rt.{AsyncTcpListener, AsyncTcpStream, UringRuntime}
-
-fn assert_true(cond: bool) {
-    if not cond {
-        builtin.control.runtime_abort();
-    }
-}
 
 -- ── Comptime Route Validation & Radix Router Tests ───────────────────────────
 const HEALTH_OK: bool = validate_route_pattern("/health");
@@ -18,40 +13,40 @@ const USER_OK: bool = validate_route_pattern("/api/users/:id");
 const BAD_ROUTE: bool = validate_route_pattern("no_leading_slash");
 
 test radix_router_static_param_wildcard_and_comptime_validation {
-    assert_true(HEALTH_OK);
-    assert_true(USER_OK);
-    assert_true(not BAD_ROUTE);
+    std.panic.assert(HEALTH_OK);
+    std.panic.assert(USER_OK);
+    std.panic.assert(not BAD_ROUTE);
 
     var r = RadixRouter.new();
-    r.add_route(Method.get, "/health", 1usize);
-    r.add_route(Method.post, "/api/users/:id", 2usize);
-    r.add_route(Method.get, "/api/users/:id/posts/:slug", 3usize);
-    r.add_route(Method.get, "/static/*filepath", 4usize);
+    r.add_route(Method.get, "/health", 1usize).unwrap();
+    r.add_route(Method.post, "/api/users/:id", 2usize).unwrap();
+    r.add_route(Method.get, "/api/users/:id/posts/:slug", 3usize).unwrap();
+    r.add_route(Method.get, "/static/*filepath", 4usize).unwrap();
 
     let m1 = r.match_path(Method.get, "/health?verbose=1") match {
         m? => m,
         null => {
-            assert_true(false);
+            std.panic.assert(false);
             return;
         },
     }
-    assert_true(m1.handler_id() == 1usize);
-    assert_true(m1.param_count() == 0usize);
+    std.panic.assert(m1.handler_id() == 1usize);
+    std.panic.assert(m1.param_count() == 0usize);
 
     let m2 = r.match_path(Method.post, "/api/users/42") match {
         m? => m,
         null => {
-            assert_true(false);
+            std.panic.assert(false);
             return;
         },
     }
-    assert_true(m2.handler_id() == 2usize);
-    assert_true(m2.param_count() == 1usize);
+    std.panic.assert(m2.handler_id() == 2usize);
+    std.panic.assert(m2.param_count() == 1usize);
     var m2v = m2;
-    assert_true(m2v.ref.param_str("/api/users/42", 0usize) == "42");
+    std.panic.assert(m2v.ref.param("id") == "42");
 
     -- Method mismatch returns null (404/405).
-    assert_true(
+    std.panic.assert(
         r.match_path(Method.delete, "/api/users/42") match {
             null => true,
             _? => false,
@@ -62,26 +57,26 @@ test radix_router_static_param_wildcard_and_comptime_validation {
     let m3 = r.match_path(Method.get, p3) match {
         m? => m,
         null => {
-            assert_true(false);
+            std.panic.assert(false);
             return;
         },
     }
-    assert_true(m3.handler_id() == 3usize);
+    std.panic.assert(m3.handler_id() == 3usize);
     var m3v = m3;
-    assert_true(m3v.ref.param_str(p3, 0usize) == "99");
-    assert_true(m3v.ref.param_str(p3, 1usize) == "hello-flurry");
+    std.panic.assert(m3v.ref.param("id") == "99");
+    std.panic.assert(m3v.ref.param("slug") == "hello-flurry");
 
     let p4 = "/static/js/app/main.js";
     let m4 = r.match_path(Method.get, p4) match {
         m? => m,
         null => {
-            assert_true(false);
+            std.panic.assert(false);
             return;
         },
     }
-    assert_true(m4.handler_id() == 4usize);
+    std.panic.assert(m4.handler_id() == 4usize);
     var m4v = m4;
-    assert_true(m4v.ref.param_str(p4, 0usize) == "js/app/main.js");
+    std.panic.assert(m4v.ref.param("filepath") == "js/app/main.js");
 }
 
 -- ── Algebraic Effect Middleware Composition Test ─────────────────────────────
@@ -104,10 +99,10 @@ test algebraic_effect_middleware_composition {
                 sink_ptr.record(status, bytes);
             },
         });
-    assert_true(res == 800u64);
-    assert_true(sink.total_requests() == 1u64);
-    assert_true(sink.total_ok() == 1u64);
-    assert_true(sink.total_bytes() == 64u64);
+    std.panic.assert(res == 800u64);
+    std.panic.assert(sink.total_requests() == 1u64);
+    std.panic.assert(sink.total_ok() == 1u64);
+    std.panic.assert(sink.total_bytes() == 64u64);
 }
 
 -- ── Bench 2: <= 60-Line Business HTTP/JSON/SSE Gateway End-to-End Test ───────
@@ -160,28 +155,54 @@ fn str_contains(hay: str, needle: str) -> bool {
     false
 }
 
+fn health(req: *RequestCtx, rw: *ResponseWriter) -> #AsyncRuntimeOps !WebErr bool {
+    rw.send_text(200u16, "OK")#!;
+    true
+}
+
+fn echo(req: *RequestCtx, rw: *ResponseWriter) -> #AsyncRuntimeOps !WebErr bool {
+    return error WebErr.BadRequest while req.param("user") != "alice";
+    let p = req.json(EchoPayload)!;
+    let reply = EchoReply {
+        ok: true,
+        user: p.ref.name.as_str(),
+        doubled: p.ref.count.* * 2u64,
+        trace: 9001u64,
+    }
+    rw.send_json(200u16, reply.ref)#!;
+    true
+}
+
+fn events(req: *RequestCtx, rw: *ResponseWriter) -> #AsyncRuntimeOps !WebErr bool {
+    var s = rw.begin_sse()#!;
+    s.send_event("tick", "{\"n\":1}")#! { e => return error WebErr.Io(e), }
+    s.send_heartbeat()#! { e => return error WebErr.Io(e), }
+    s.send_event("tick", "{\"n\":2}")#! { e => return error WebErr.Io(e), }
+    false
+}
+
 test bench2_http_json_keepalive_pipelining_and_sse_gateway_e2e {
     var metrics = MetricsSink.new();
     let metrics_ptr = metrics.ref;
     var rt = UringRuntime.new()! {
         _ => {
-            assert_true(false);
+            std.panic.assert(false);
             return;
         },
     }
     let reactor_ctx = rt.reactor_addr();
     var listener = AsyncTcpListener.bind_loopback_reuseport(0u16)! {
         _ => {
-            assert_true(false);
+            std.panic.assert(false);
             return;
         },
     }
     let port = listener.local_port();
 
-    var router = RadixRouter.new();
-    router.add_route(Method.get, "/health", 1usize);
-    router.add_route(Method.post, "/api/echo/:user", 2usize);
-    router.add_route(Method.get, "/events", 3usize);
+    var router = Router.new();
+    router.add(.get, "/health", health).unwrap();
+    router.add(.post, "/api/echo/:user", echo).unwrap();
+    router.add(.get, "/events", events).unwrap();
 
     let ok =
         rt
@@ -197,46 +218,11 @@ test bench2_http_json_keepalive_pipelining_and_sse_gateway_e2e {
                             var stream = listener.accept_on(reactor_ctx)#! {
                                 _ => return false,
                             }
-                            let _ =
-                                serve_http1_connection(
-                                    reactor_ctx,
-                                    stream.ref,
-                                    router.ref,
-                                    |req: *RequestCtx, rw: *ResponseWriter| {
-                                        let hid = req.handler_id();
-                                        if hid == 1usize {
-                                            let _ = rw.send_text(200u16, "OK")#;
-                                        } else if hid == 2usize {
-                                            from_json_str(EchoPayload, req.body()) match {
-                                                p! => {
-                                                    let reply = EchoReply {
-                                                        ok: true,
-                                                        user: p.ref.name.as_str(),
-                                                        doubled: p.ref.count.* * 2u64,
-                                                        trace: 9001u64,
-                                                    }
-                                                    let _ = rw.send_json(200u16, reply.ref)#;
-                                                },
-                                                error _ => {
-                                                    let _ = rw.send_text(400u16, "bad json")#;
-                                                },
-                                            }
-                                        } else if hid == 3usize {
-                                            rw.begin_sse()# match {
-                                                sse! => {
-                                                    var s = sse;
-                                                    let _ = s.send_event("tick", "{\"n\":1}")#;
-                                                    let _ = s.send_heartbeat()#;
-                                                    let _ = s.send_event("tick", "{\"n\":2}")#;
-                                                },
-                                                error _ => {},
-                                            }
-                                            return false; -- Close SSE stream after sending test events.
-                                        }
-                                        metrics_ptr.record(rw.status_sent(), rw.bytes_sent());
-                                        true
-                                    },
-                                )#;
+                            let _ = router.ref.serve_with(reactor_ctx, stream.ref, |req, rw, next| {
+                                let cont = next(req, rw)#!;
+                                if cont { metrics_ptr.record(rw.status_sent(), rw.bytes_sent()); }
+                                cont
+                            })#;
                             conns += 1usize;
                         }
                         let r1 = c1.await;
@@ -310,9 +296,38 @@ test bench2_http_json_keepalive_pipelining_and_sse_gateway_e2e {
                 },
             );
 
-    assert_true(ok);
-    assert_true(metrics.total_requests() == 2u64);
-    assert_true(metrics.total_ok() == 2u64);
-    assert_true(rt.active_io_ops() == 0usize);
-    assert_true(rt.snapshot().active_tasks() == 0usize);
+    std.panic.assert(ok);
+    std.panic.assert(metrics.total_requests() == 2u64);
+    std.panic.assert(metrics.total_ok() == 2u64);
+    std.panic.assert(rt.active_io_ops() == 0usize);
+    std.panic.assert(rt.snapshot().active_tasks() == 0usize);
+}
+
+test typed_parameters_do_not_truncate_or_alias_methods {
+    var r = RadixRouter.new();
+    r.add_route(.patch, "/:a/:b/:c/:d/:number", 0usize).unwrap();
+    r.add_route(.head, "/:a/:b/:c/:d/:other", 1usize).unwrap();
+    std.panic.assert(r.add_route(.patch, "/:a/:b/:c/:d/:id", 3usize) matches error router.RouteErr.Duplicate);
+    let m = r.match_path(.patch, "/a/b/c/d/67?x=2").unwrap();
+    std.panic.assert(m.handler_id() == 0usize and m.param_count() == 5usize);
+    std.panic.assert(m.ref.parse(u16, "number").unwrap() == 67u16);
+    std.panic.assert(m.ref.parse(u16, "d") matches error router.RouteErr.InvalidParameter);
+    std.panic.assert(m.ref.param("other") == null);
+    std.panic.assert(r.match_path(.head, "/a/b/c/d/1").unwrap().handler_id() == 1usize);
+    std.panic.assert(r.match_path(.trace, "/a/b/c/d/1").is_none());
+    const bad = validate_route_pattern("/:a/:a") or validate_route_pattern("/*tail/sub") or validate_route_pattern("/:");
+    std.panic.assert(not bad);
+}
+
+test priority_applies_to_complete_routes_for_the_requested_method {
+    var r = RadixRouter.new();
+    r.add_route(.get, "/docs/*path", 1usize).unwrap();
+    r.add_route(.get, "/docs/:id", 2usize).unwrap();
+    r.add_route(.post, "/docs/new", 3usize).unwrap();
+    r.add_route(.get, "/docs/index", 4usize).unwrap();
+    std.panic.assert(r.match_path(.get, "/docs/index").unwrap().handler_id() == 4usize);
+    std.panic.assert(r.match_path(.post, "/docs/new").unwrap().handler_id() == 3usize);
+    std.panic.assert(r.match_path(.get, "/docs/new").unwrap().handler_id() == 2usize);
+    let nested = r.match_path(.get, "/docs/new/page").unwrap();
+    std.panic.assert(nested.ref.param("path") == "new/page");
 }
