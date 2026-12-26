@@ -1,5 +1,5 @@
-use bindings.NewtypeRepresentation;
-use builtin.mem.{ManuallyDrop, ptr_addr, raw_read_unaligned}
+use bindings.{NewtypeRepresentation, enum_encoding}
+use builtin.mem.{ManuallyDrop, ptr_addr, raw_read_unaligned, read as mem_read}
 use builtin.{Eq, Type, bool, usize}
 use compilation;
 use enums as enums;
@@ -29,35 +29,39 @@ where
                 const inner = NewtypeRepresentation(Self);
                 read(self) and read(other) and inner.as(Eq).eq_effect(unsafe { self.cast_ptr(inner) }, unsafe { other.cast_ptr(inner) })
             } else {
-                const variants = Self.variants();
-                var acc: MemoryEffect = read(self) and read(other);
-                inline for vi in 0..variants.len() {
-                    const v = variants.get(vi) match {
-                        x? => x,
-                        null => compilation.err("variant index out of bounds"),
-                    }
-                    const vfields = v.fields();
-                    inline for fi in 0..vfields.len() {
-                        const vf = vfields.get(fi) match {
+                inline if enum_encoding(Self) == 2u8 {
+                    read(self) and read(other)
+                } else {
+                    const variants = Self.variants();
+                    var acc: MemoryEffect = read(self) and read(other);
+                    inline for vi in 0..variants.len() {
+                        const v = variants.get(vi) match {
                             x? => x,
-                            null => compilation.err("variant field index out of bounds"),
+                            null => compilation.err("variant index out of bounds"),
                         }
-                        const fty = vf.Type();
-                        let lopt = vf.observe_ptr(self);
-                        let ropt = vf.observe_ptr(other);
-                        acc =
-                            acc
-                                and (lopt match {
-                                    lp? =>
-                                        ropt match {
-                                            rp? => fty.as(Eq).eq_effect(lp, rp),
-                                            null => empty_effect(),
-                                        },
-                                    null => empty_effect(),
-                                });
+                        const vfields = v.fields();
+                        inline for fi in 0..vfields.len() {
+                            const vf = vfields.get(fi) match {
+                                x? => x,
+                                null => compilation.err("variant field index out of bounds"),
+                            }
+                            const fty = vf.Type();
+                            let lopt = vf.observe_ptr(self);
+                            let ropt = vf.observe_ptr(other);
+                            acc =
+                                acc
+                                    and (lopt match {
+                                        lp? =>
+                                            ropt match {
+                                                rp? => fty.as(Eq).eq_effect(lp, rp),
+                                                null => empty_effect(),
+                                            },
+                                        null => empty_effect(),
+                                    });
+                        }
                     }
+                    acc
                 }
-                acc
             }
         }
     }
@@ -92,47 +96,51 @@ where
                 let rhs = unsafe { other.cast_ptr(inner) }
                 lhs.as(Eq).eq(rhs)
             } else {
-                const variants = Self.variants();
-                let lv = enums.enum_variant_index(self);
-                let rv = enums.enum_variant_index(other);
-                if lv != rv {
-                    return false;
-                }
-                inline for vi in 0..variants.len() {
-                    const v = variants.get(vi) match {
-                        x? => x,
-                        null => compilation.err("variant index out of bounds"),
+                inline if enum_encoding(Self) == 2u8 {
+                    unsafe { mem_read(self) }'bitvec == unsafe { mem_read(other) }'bitvec
+                } else {
+                    const variants = Self.variants();
+                    let lv = enums.enum_variant_index(self);
+                    let rv = enums.enum_variant_index(other);
+                    if lv != rv {
+                        return false;
                     }
-                    const vfields = v.fields();
-                    inline if vfields.len() > 0 {
-                        if lv == v.index() {
-                            inline for fi in 0..vfields.len() {
-                                const vf = vfields.get(fi) match {
-                                    x? => x,
-                                    null => compilation.err("variant field index out of bounds"),
+                    inline for vi in 0..variants.len() {
+                        const v = variants.get(vi) match {
+                            x? => x,
+                            null => compilation.err("variant index out of bounds"),
+                        }
+                        const vfields = v.fields();
+                        inline if vfields.len() > 0 {
+                            if lv == v.index() {
+                                inline for fi in 0..vfields.len() {
+                                    const vf = vfields.get(fi) match {
+                                        x? => x,
+                                        null => compilation.err("variant field index out of bounds"),
+                                    }
+                                    let lopt = vf.ptr(self);
+                                    let ropt = vf.ptr(other);
+                                    let eq_ok = lopt match {
+                                        lp? =>
+                                            ropt match {
+                                                rp? => lp.as(Eq).eq(rp),
+                                                null => false,
+                                            },
+                                        null => false,
+                                    }
+                                    if not eq_ok {
+                                        return false;
+                                    }
                                 }
-                                let lopt = vf.ptr(self);
-                                let ropt = vf.ptr(other);
-                                let eq_ok = lopt match {
-                                    lp? =>
-                                        ropt match {
-                                            rp? => lp.as(Eq).eq(rp),
-                                            null => false,
-                                        },
-                                    null => false,
-                                }
-                                if not eq_ok {
-                                    return false;
-                                }
+                                return true;
                             }
-                            return true;
                         }
                     }
-                }
 
-                -- A valid tag with no payload is equal by the tag alone.
-                const count: usize = variants.len().as(usize);
-                lv < count
+                    -- A valid tag with no payload is equal by the tag alone.
+                    const count: usize = variants.len().as(usize);
+                    lv < count
+                }
             }
         }
     }

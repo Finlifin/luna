@@ -435,8 +435,8 @@ fn issue_0202_cross_allocator_method_preserves_receiver_allocator() {
         .stack_size(16 * 1024 * 1024)
         .spawn(|| {
             let src = r#"
-use std.mem.{AllocErr, Allocator, DefaultAllocator, Layout, RawBlock};
-use std.sync.stm.{StmErr, TVar, Tx, atomically_bounded};
+use std.collections.Vec;
+use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Layout, RawBlock, deliver_alloc};
 
 struct BudgetAlloc {
     remaining: usize,
@@ -472,21 +472,102 @@ unsafe impl Allocator for BudgetAlloc {
     }
 }
 
+struct Cell
+where
+    T: Type,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    value: T,
+}
+
+impl Cell<T, .A = A, .allocator = alloc>
+where
+    T: Type,
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn new(value: T) -> Self {
+        Cell<T, .A = A, .allocator = alloc> { value: value }
+    }
+}
+
+struct Tx
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    log: Vec<i32, .A = A, .allocator = allocator>,
+}
+
+impl Tx<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    pub fn new() -> Self {
+        Tx<.A = A, .allocator = alloc> {
+            log: Vec<i32, .A = A, .allocator = alloc>.new(),
+        }
+    }
+
+    -- Exact Issue 0202 shape: receiver impl carries runtime `quote alloc: lift *A`
+    -- (used in body via `self.log`), while method declares an additional `quote va: lift *VA`
+    -- instantiated with `DefaultAllocator.default` and unused in body.
+    ^attrs.compilation.inline_never
+    pub fn write(*self, cell: *Cell<i32, .A = VA, .allocator = va>, value: i32) -> !DecideAllocErr(alloc) void
+    where
+        VA: Type,
+        requires VA :- Allocator,
+        quote va: lift *VA,
+        outcomes modify(self) and modify(cell) and kill(self.log.buffer(), .heap) and system(),
+    {
+        let res: !AllocErr void = self.log.try_push(value);
+        deliver_alloc<alloc>(res)!;
+        cell.value.* = value;
+    }
+
+    ^attrs.compilation.inline_never
+    pub fn read(*self, cell: *Cell<i32, .A = VA, .allocator = va>) -> i32
+    where
+        VA: Type,
+        requires VA :- Allocator,
+        quote va: lift *VA,
+    {
+        cell.value.*
+    }
+}
+
+fn run_tx(body: %c fn(*Tx<.A = A, .allocator = allocator>) -> !AllocErr i32) -> !AllocErr i32
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+    c: Type.vars.Closure,
+{
+    var tx = Tx<.A = A, .allocator = allocator>.new();
+    body(tx.ref)
+}
+
 pub fn main() -> i32 {
-    let tv0 = TVar<i32>.new(10i32);
-    let p0 = tv0.ref;
+    var cell0 = Cell<i32>.new(10i32);
+    let p0 = cell0.ref;
     var alloc = BudgetAlloc { remaining: 100usize };
-    let r = atomically_bounded<.A = BudgetAlloc, .allocator = alloc.ref>(
-        0usize,
-        |tx: *Tx<.A = BudgetAlloc, .allocator = alloc.ref>| -> !StmErr i32 {
+    let r = run_tx<.A = BudgetAlloc, .allocator = alloc.ref>(
+        |tx: *Tx<.A = BudgetAlloc, .allocator = alloc.ref>| -> !AllocErr i32 {
             tx.write(p0, 42i32)!;
-            tx.read(p0)!
+            tx.read(p0)
         },
     ) match {
         v! => v,
         error _ => 1i32,
     };
-    if r == 42i32 { 42i32 } else { 2i32 }
+    -- Confirm both result value and that BudgetAlloc (not DefaultAllocator) was actually called.
+    if r == 42i32 and alloc.remaining < 100usize { 42i32 } else { 2i32 }
 }
 "#;
             for opt in [OptimizationLevel::O0, OptimizationLevel::O2] {

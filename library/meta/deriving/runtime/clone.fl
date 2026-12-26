@@ -1,3 +1,4 @@
+use bindings.enum_encoding;
 use builtin.mem.{ManuallyDrop, read}
 use builtin.{Any, Clone, Default, Tuple, Type, usize}
 use compilation;
@@ -29,31 +30,35 @@ where
                 acc
             }
         } else {
-            const variants = Self.variants();
-            var acc: MemoryView = empty_view();
-            inline for vi in 0..variants.len() {
-                const v = variants.get(vi) match {
-                    x? => x,
-                    null => compilation.err("variant index out of bounds"),
-                }
-                const vfields = v.fields();
-                inline for fi in 0..vfields.len() {
-                    const vf = vfields.get(fi) match {
+            inline if enum_encoding(Self) == 2u8 {
+                empty_view()
+            } else {
+                const variants = Self.variants();
+                var acc: MemoryView = empty_view();
+                inline for vi in 0..variants.len() {
+                    const v = variants.get(vi) match {
                         x? => x,
-                        null => compilation.err("variant field index out of bounds"),
+                        null => compilation.err("variant index out of bounds"),
                     }
-                    const fty = vf.Type();
-                    acc =
-                        union_view(
-                            acc,
-                            vf.observe_ptr(self) match {
-                                fp? => fty.as(Clone).clone_view(fp),
-                                null => empty_view(),
-                            },
-                        );
+                    const vfields = v.fields();
+                    inline for fi in 0..vfields.len() {
+                        const vf = vfields.get(fi) match {
+                            x? => x,
+                            null => compilation.err("variant field index out of bounds"),
+                        }
+                        const fty = vf.Type();
+                        acc =
+                            union_view(
+                                acc,
+                                vf.observe_ptr(self) match {
+                                    fp? => fty.as(Clone).clone_view(fp),
+                                    null => empty_view(),
+                                },
+                            );
+                    }
                 }
+                acc
             }
-            acc
         }
     }
 
@@ -84,43 +89,47 @@ where
                 }
             }
         } else {
-            const variants = Self.variants();
-            let lv = enums.enum_variant_index(self);
-            inline for vi in 0..variants.len() {
-                const v = variants.get(vi) match {
-                    x? => x,
-                    null => compilation.err("variant index out of bounds"),
-                }
-                if lv == v.index() {
-                    const build_variant: < src: *Self |- Any > = do {
-                        var acc: < src: *Self |- Any > = '(Tuple<>.default());
-                        const vfields = v.fields();
-                        inline for fi in 0..vfields.len() {
-                            const vf = vfields.get(fi) match {
-                                x? => x,
-                                null => compilation.err("variant field index out of bounds"),
-                            }
-                            const fty = vf.Type();
-                            let prev: < src: *Self |- Any > = acc;
-                            acc =
-                                '(
-                                    ~[src = src]<prev>
-                                        .append(
-                                            (vf.ptr(src) match {
-                                                fp? => fty.as(Clone).clone(fp),
-                                                null => while true {},
-                                            }),
-                                        )
-                                );
-                        }
-                        let final_acc: < src: *Self |- Any > = acc;
-                        '(v.construct(~[src = src]<final_acc>))
+            inline if enum_encoding(Self) == 2u8 {
+                unsafe { read(self) }
+            } else {
+                const variants = Self.variants();
+                let lv = enums.enum_variant_index(self);
+                inline for vi in 0..variants.len() {
+                    const v = variants.get(vi) match {
+                        x? => x,
+                        null => compilation.err("variant index out of bounds"),
                     }
-                    let src_ptr = self;
-                    return ~[src = src_ptr]<build_variant>;
+                    if lv == v.index() {
+                        const build_variant: < src: *Self |- Any > = do {
+                            var acc: < src: *Self |- Any > = '(Tuple<>.default());
+                            const vfields = v.fields();
+                            inline for fi in 0..vfields.len() {
+                                const vf = vfields.get(fi) match {
+                                    x? => x,
+                                    null => compilation.err("variant field index out of bounds"),
+                                }
+                                const fty = vf.Type();
+                                let prev: < src: *Self |- Any > = acc;
+                                acc =
+                                    '(
+                                        ~[src = src]<prev>
+                                            .append(
+                                                (vf.ptr(src) match {
+                                                    fp? => fty.as(Clone).clone(fp),
+                                                    null => while true {},
+                                                }),
+                                            )
+                                    );
+                            }
+                            let final_acc: < src: *Self |- Any > = acc;
+                            '(v.construct(~[src = src]<final_acc>))
+                        }
+                        let src_ptr = self;
+                        return ~[src = src_ptr]<build_variant>;
+                    }
                 }
+                while true {}
             }
-            while true {}
         }
     }
 }

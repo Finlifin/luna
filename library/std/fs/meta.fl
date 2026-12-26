@@ -741,10 +741,7 @@ where
     rename_os_path_at(target_at_fdcwd(), from_bytes, target_at_fdcwd(), to_bytes)
 }
 
-pub fn read_link(path: P) -> !IoErr String
-where
-    P :- AsPath,
-{
+pub fn read_link(path: P) -> !IoErr String where P :- AsPath {
     let os_bytes = path.ref.as(AsPath).as_os_path_bytes();
     var out = unsafe { builtin.mem.MaybeUninit<Array<u8, 4096>>.uninit() }
     let out_addr = unsafe { builtin.mem.ptr_addr(out.as_mut_ptr()) }
