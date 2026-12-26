@@ -6,6 +6,10 @@ use term_ids.{RawTermTag, RuntimeEnvId, TermId}
 
 struct ArgumentScope {
     pool: *SemanticPool,
+    -- Most walks end before a hash table would fill its first bucket group.
+    -- Keep the first few completed subtrees local and spill larger DAGs.
+    local_keys: Array<u64, 8usize> = Array<u64, 8usize>.from_repeat(0u64),
+    used: usize = 0usize,
     seen: HashSet<u64>,
     env: RuntimeEnvId = RuntimeEnvId.empty,
 }
@@ -16,15 +20,14 @@ impl ArgumentScope {
     fn closed(*self, id: TermId, frames: u32, depth: u32) -> bool {
         let pool = self.pool.*;
         return false while depth >= 128u32;
-        let key = (frames'bitvec ++ id.raw_u32()'bitvec).as(u64);
-        return true while self.seen.contains(key);
-        let tag = pool.tag_of(id);
+        let row? = pool.row_info(id) else { return false; }
+        let tag = row.tag;
         if (tag matches .bound or .bound_large) {
             let (level, _, _) = pool.bound_parts(id);
             return level < frames;
         }
         if tag == RawTermTag.hole {
-            let data = pool.data_of(id);
+            let data = row.data;
             return false while data / 65_536u32 != 2u32;
             let atom? = pool.env_atom(self.env.*, data'bitvec[0..16].as(usize)) else { return false; }
 
@@ -35,17 +38,33 @@ impl ArgumentScope {
         return false while (tag matches .rigid_runtime or .rigid_type or .rigid_value);
         return false while (tag
             matches .comptime_call or .associated_type or .associated_value or .associated_type_call);
-        if data_is_term(tag) {
-            return false while not self
-                .closed(TermId.from_raw(pool.data_of(id)).unwrap(), frames, depth + 1u32);
+        let nested = data_is_term(tag);
+        return true while not nested and row.len == 0u32;
+        let key = (frames'bitvec ++ id.raw_u32()'bitvec).as(u64);
+        for i in 0usize..self.used.* {
+            return true while self.local_keys[i].* == key;
         }
-        let inner = frames + (tag == RawTermTag.function).select(1u32, 0u32);
-        for i in 0usize..pool.extra_slice(id).len_usize() {
-            continue while not pool.extra_is_term(id, i);
-            let term = TermId.from_raw(pool.extra_word(id, i).unwrap()).unwrap();
-            return false while not self.closed(term, inner, depth + 1u32);
+        return true while self.used.* == 8usize and self.seen.contains(key);
+        if nested {
+            let term? = TermId.from_raw(row.data) else { return false; }
+            return false while not self.closed(term, frames, depth + 1u32);
         }
-        let _ = self.seen.insert(key);
+        if row.len != 0u32 {
+            let inner = frames + (tag == RawTermTag.function).select(1u32, 0u32);
+            var cursor = pool.payload(id);
+            for _ in 0usize..row.len.as(usize) {
+                let (kind, raw)? = pool.next_word(cursor.ref) else { return false; }
+                continue while kind != .term;
+                let term? = TermId.from_raw(raw) else { return false; }
+                return false while not self.closed(term, inner, depth + 1u32);
+            }
+        }
+        if self.used.* < 8usize {
+            self.local_keys[self.used.*].* = key;
+            self.used.* += 1usize;
+        } else {
+            let _ = self.seen.insert(key);
+        }
         true
     }
 }
@@ -64,4 +83,24 @@ pub fn all_closed(pool: *SemanticPool, terms: Slice<TermId>) -> bool {
             or not scope.ref.closed(terms[i].*, 0u32, 0u32);
     }
     true
+}
+
+test closed_arguments_separate_binder_depths_even_after_spilling {
+    var pool = SemanticPool.new();
+    let param = pool.try_bound(0u32, 0u32, 0u32).unwrap();
+    var nested = param;
+    for _ in 0usize..16usize {
+        nested = pool.alloc_term(RawTermTag.optional, nested.raw_u32());
+    }
+    let words = [nested.raw_u32(), 0u32];
+    let fn_ty = pool.intern(RawTermTag.function, 0u32, words.as_slice());
+    std.panic.assert(all_closed(pool.ref, [fn_ty, fn_ty].as_slice()));
+    std.panic.assert(not all_closed(pool.ref, [fn_ty, nested].as_slice()));
+    std.panic.assert(not closed_identity(pool.ref, nested));
+
+    let hole = pool.runtime_hole(0u16);
+    let slots = [runtime_env.RuntimeAtom.local_slot(0u32)];
+    let env = pool.intern_env(slots.as_slice());
+    std.panic.assert(not closed_identity(pool.ref, hole));
+    std.panic.assert(closed_identity(pool.ref, hole, .env = env));
 }
