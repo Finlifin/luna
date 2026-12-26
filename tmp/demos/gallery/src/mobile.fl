@@ -4,6 +4,7 @@
 -- Portrait control study. The activity samples are local fixtures.
 use silver_desktop.DesktopWindow;
 use silver_gui.style.linear_rgb;
+use silver_gui.mounting.ModelFn;
 use silver_gui.{
     AlignItems,
     Animator,
@@ -281,8 +282,8 @@ impl Dashboard {
 fn goal(i: usize, s: *Scope, cool: bool) -> #[theme_ctx] UiNode {
     let names = ["Move", "Exercise", "Stand"];
     let name = names[i].*;
-    let get = [Dashboard.move_value, Dashboard.exercise_value, Dashboard.stand_value];
-    let read = [Dashboard.calories, Dashboard.minutes, Dashboard.hours];
+    let get: Array<ModelFn<Dashboard, f32>, 3> = [Dashboard.move_value, Dashboard.exercise_value, Dashboard.stand_value];
+    let read: Array<ModelFn<Dashboard, String>, 3> = [Dashboard.calories, Dashboard.minutes, Dashboard.hours];
     let ink = if cool { 0x9DBAD3u32 } else { 0xC7B5ACu32 }
     let value = s.text(i, text("", 112.0f32, 26.0f32, .size = 16u16, .align = 1.0f32)#, read[i].*);
     let bar =

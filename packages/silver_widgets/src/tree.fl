@@ -228,7 +228,32 @@ impl ReorderableList {
         outcomes modify(source, dest) and kill(source.buffer(), dest.buffer()) and heap_effect(),
     {
         let item? = source.remove(index) else { return false; }
-        let _ = dest.insert(slot.min(dest.len()), item);
+        let at = slot.min(dest.len());
+        dest.push(item);
+        var items = dest.as_slice();
+        var tail = items.subslice_from(at).unwrap();
+        tail.rotate_right(1usize);
         true
     }
+}
+
+test reorder_in_place_and_between_lists {
+    var a = Vec<usize>.new();
+    var b = Vec<usize>.new();
+    for i in 0usize..4usize {
+        a.push(i);
+    }
+    let front = ReorderableList.transfer(a.ref, 2usize, a.ref, 0usize);
+    let prefix = a.get(0usize).unwrap() == 2usize and a.get(1usize).unwrap() == 0usize;
+    asserts front and prefix;
+    let back = ReorderableList.transfer(a.ref, 0usize, a.ref, 9usize);
+    let last = a.get(3usize).unwrap();
+    asserts back and last == 2usize;
+    let first = ReorderableList.transfer(a.ref, 1usize, b.ref, 0usize);
+    let second = ReorderableList.transfer(a.ref, 1usize, b.ref, 0usize);
+    let order = b.get(0usize).unwrap() == 3usize and b.get(1usize).unwrap() == 1usize;
+    asserts first and second and order;
+    let invalid = ReorderableList.transfer(a.ref, 2usize, b.ref, 0usize);
+    let unchanged = a.len() == 2usize and b.len() == 2usize;
+    asserts not invalid and unchanged;
 }
