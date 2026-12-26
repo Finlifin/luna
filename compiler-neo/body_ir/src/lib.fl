@@ -22,6 +22,18 @@ pub use body_ids.{BodyFlags, ExprId, LocalIdx, MatchPlanIdx, PatId, RawOp, RawPa
 pub use budget.BodyIrBudget;
 pub use builder.{BodyErr, BodyIrBuilder, pack2, pack_flags24, pack_sub}
 pub use display.{BodyIrDisplay, dump_body_ir, render_body_ir}
+pub use domain_prove.{
+    BitCube,
+    BitCubeSet,
+    BitTermValue,
+    DomainEvidence,
+    IntDomain,
+    IntInterval,
+    IntTermValue,
+    IntervalSet,
+    OwnedDomainEvidence,
+    try_extract_domain_evidence,
+}
 pub use match_plan.{DecisionIdx, DecisionKind, DecisionNode, ErrorPatternDomains, MatchArm, VariantDomain}
 pub use operands.BodyOperand;
 pub use projection.Projection;

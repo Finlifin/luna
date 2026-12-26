@@ -297,10 +297,7 @@ impl:frozen_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote 
 }
 
 impl:decl_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
-    pub fn simd_storage(*self) -> ?DeclId {
-        let guard = self.decls.storage.read();
-        unsafe { guard.as_ptr() }.vector_storage.*
-    }
+    pub fn simd_storage(*self) -> ?DeclId = self.decls.published.vector_storage();
 
     pub fn upstream(*self, id: DeclId) -> &self ?*MappedFlimg {
         -- Mounting publishes contiguous, immutable ranges before local

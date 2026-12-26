@@ -8,7 +8,7 @@ use dep_graph.{Dependee, Observation}
 use fcu.{Fcu, PerThread}
 use luna_base.{Blake3Hasher, CompilerDiag, DeclId, DiagCode, DiagSpan, sort_diagnostics}
 use luna_pool.TermId;
-use slot.{InFlightGuard, QueryErr, UnitResult, decode}
+use slot.{InFlightGuard, QueryErr, UnitResult, UnitSlot, decode}
 use source_map.SourceMap;
 use std.mem.Allocator;
 use std.prelude.*;
@@ -95,7 +95,7 @@ fn tie_order(a: *CompilerDiag, b: *CompilerDiag) -> Order {
 }
 
 enum Acquisition {
-    claimed(u64),
+    claimed(*UnitSlot, u64),
     cached(UnitResult),
 }
 
@@ -122,7 +122,7 @@ impl:queries PerThread<fcu> where quote fcu: *Fcu {
             value! => {
                 -- A provider cannot swallow a detected cycle and commit
                 -- speculative edges after the slot was failed globally.
-                if fcu.units.status(unit) != .in_progress {
+                if guard.slot.status() != .in_progress {
                     let _ = guard.publish_failed();
 
                     return error QueryErr.Cycle;
@@ -151,7 +151,7 @@ impl:queries PerThread<fcu> where quote fcu: *Fcu {
         }
     }
 
-    fn acquire(*self, unit: AnalUnit) -> !QueryErr Acquisition {
+    fn acquire(*self, unit: AnalUnit) -> &fcu.units !QueryErr Acquisition {
         return error QueryErr.InvalidUnit while unit.kind >= 24u16 or self.tid.* >= slot.MAX_WORKERS;
         let slot = fcu.units.at(unit);
 
@@ -187,7 +187,7 @@ impl:queries PerThread<fcu> where quote fcu: *Fcu {
             }
         }
 
-        .claimed(claimed.unwrap())
+        .claimed(slot, claimed.unwrap())
     }
 
     fn dispatch(
@@ -199,11 +199,11 @@ impl:queries PerThread<fcu> where quote fcu: *Fcu {
         c: Type.vars.Closure,
         requires nonescaping_args(compute),
     {
-        let word = self.acquire(unit)! match {
-            .claimed(w) => w,
+        let (slot, word) = self.acquire(unit)! match {
+            .claimed(s, w) => (s, w),
             .cached(hit) => return hit,
         }
-        let guard = InFlightGuard<fcu>.claimed(unit, fcu.units.at(unit), word);
+        let guard = InFlightGuard<fcu>.claimed(unit, slot, word);
         let mark = self.observed.len();
         let parent = self.active_unit.*;
         self.stack.as_ptr().enter(self.depth.*, unit);

@@ -401,7 +401,12 @@ impl:verified_products DenseDeclTable {
             return false while fresh.summary_hash != item.summary.summary_hash.*;
         }
         let guard = self.storage.write();
-        commit_publish_verified(guard.as_ptr(), records)
+        let cols = guard.as_ptr();
+        return false while not commit_publish_verified(cols, records);
+        for i in 0usize..records.len() {
+            self.published.publish(cols, records[i].decl.*);
+        }
+        true
     }
 }
 
@@ -438,10 +443,12 @@ impl:verified_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quot
             }
 
             cols.signatures[i].* = null;
-            self.decls.published.publish(cols, id);
         }
-        return true while not (next.owner.item_tag
-            matches .fn_def or .fn_decl or .test_def or .case_def or .predicate_def);
+        if not (next.owner.item_tag
+            matches .fn_def or .fn_decl or .test_def or .case_def or .predicate_def) {
+            self.decls.published.publish(cols, id);
+            return true;
+        }
         let units =
             [
                 anal_unit.AnalUnit.of(.fn_body, id.raw_u32()),
@@ -456,6 +463,7 @@ impl:verified_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quot
         cols.contracts[i].* = null;
         cols.summaries[i].* = null;
         cols.effect_members[i].* = ExtraSlice.EMPTY;
+        self.decls.published.publish(cols, id);
         return true while cols.body_indices.get(i).unwrap().is_none();
         if reuse_body_slot { cols.vacate_body_for_reuse(id) } else { commit_discard_body(cols, id) }
     }

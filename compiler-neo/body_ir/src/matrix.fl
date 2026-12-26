@@ -5,8 +5,16 @@
     A view without a stability proof may observe a different tag on retry.
 -}
 use body.{BodyIr, CompactMatchPlan}
-use body_ids.{MatchPlanIdx, PatId, RawPatOp, WitnessIdx}
+use body_ids.{ExprId, MatchPlanIdx, PatId, RawPatOp, WitnessIdx}
 use builder.{BodyErr, BodyIrBuilder, pack2, room}
+use domain_prove.{
+    BitCubeSet,
+    DomainEvidence,
+    IntDomain,
+    IntervalSet,
+    bitvec_width_from_term,
+    extract_bit_slice_expr,
+}
 use luna_base.{DeclId, ExtraSlice, deliver_domain_alloc}
 use luna_pool.{TermId, TypeRef}
 use match_plan.{DecisionIdx, DecisionKind, DecisionNode, ErrorPatternDomains, MatchArm, VariantDomain}
@@ -24,6 +32,39 @@ enum Domain {
 
 derive Clone, Copy, Eq for Domain;
 
+struct ActiveBitSlice {
+    origin_path: ExtraSlice,
+    origin_scope: usize,
+    total_width: u32,
+    lo: u32,
+    hi: u32,
+}
+
+derive Clone, Copy for ActiveBitSlice;
+
+struct ObservedLocal {
+    local: u32,
+    path: ExtraSlice,
+    scope: usize,
+    bit_width: ?u32,
+}
+
+derive Clone, Copy for ObservedLocal;
+
+struct IntColumnState where A :- Allocator, quote alloc: lift *A {
+    path: ExtraSlice,
+    scope: usize,
+    domain: IntDomain,
+    remaining: IntervalSet<.A = A, .allocator = alloc>,
+}
+
+struct BitColumnState where A :- Allocator, quote alloc: lift *A {
+    path: ExtraSlice,
+    scope: usize,
+    width: u32,
+    remaining: BitCubeSet<.A = A, .allocator = alloc>,
+}
+
 struct Probe {
     kind: DecisionKind,
     path: ExtraSlice,
@@ -38,6 +79,14 @@ struct Probe {
     scope: usize = 0usize,
     visit: usize = 0usize,
     count: u32 = 0u32,
+    domain_path: ExtraSlice = ExtraSlice.EMPTY,
+    domain_scope: usize = 0usize,
+    int_domain: ?IntDomain = null,
+    int_guard_local: ?u32 = null,
+    bit_width: u32 = 0u32,
+    bit_slice_lo: u32 = 0u32,
+    bit_slice_hi: u32 = 0u32,
+    bit_is_slice: bool = false,
 }
 
 derive Clone, Copy for Probe;
@@ -58,11 +107,17 @@ derive Clone, Copy for Row;
 
 struct Matrix where A :- Allocator, quote alloc: lift *A {
     body: *BodyIr<.A = A, .allocator = alloc>,
+    subject: TypeRef,
     probes: Vec<Probe, .A = A, .allocator = alloc>,
     domains: Slice<VariantDomain>,
     errors: Slice<TermId>,
     error_domains: ErrorPatternDomains,
+    domain_evidence: DomainEvidence,
     known: Vec<Observation, .A = A, .allocator = alloc>,
+    obs_locals: Vec<ObservedLocal, .A = A, .allocator = alloc>,
+    int_states: Vec<IntColumnState<A, alloc>, .A = A, .allocator = alloc>,
+    bit_states: Vec<BitColumnState<A, alloc>, .A = A, .allocator = alloc>,
+    active_bit_slice: ?ActiveBitSlice = null,
     base: usize,
     scope: usize = 0usize,
     fuel: usize,
@@ -81,6 +136,47 @@ impl Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
         let index = self.probes.len();
         self.probes.try_push(probe)!;
         index
+    }
+
+    fn lookup_observed_local(*self, local: u32) -> ?ObservedLocal {
+        var i = self.obs_locals.len();
+        while i > 0usize {
+            i -= 1usize;
+            let row = self.obs_locals.get(i).unwrap();
+            return row while row.local == local;
+        }
+        null
+    }
+
+    fn local_int_domain(*self, local: u32, path: ExtraSlice) -> ?IntDomain {
+        if local.as(usize) < self.body.*.locals.len() {
+            let ty = self.body.*.locals.get(local.as(usize)).unwrap().ty;
+            if IntDomain.from_term(ty.core) is dom? do {
+                return dom;
+            }
+        }
+        if path.is_empty() {
+            let subj = self.subject.*;
+            return IntDomain.from_term(subj.core);
+        }
+        null
+    }
+
+    fn local_bit_width(*self, local: u32, path: ExtraSlice) -> ?u32 {
+        if local.as(usize) < self.body.*.locals.len() {
+            let ty = self.body.*.locals.get(local.as(usize)).unwrap().ty;
+            if bitvec_width_from_term(ty.core) is bw? do {
+                return bw;
+            }
+        }
+        if path.is_empty() {
+            let subj = self.subject.*;
+            if bitvec_width_from_term(subj.core) is bw? do {
+                return bw;
+            }
+            return self.domain_evidence.bitvec_width.*;
+        }
+        null
     }
 
     fn descend(*self, path: ExtraSlice, part: Projection) -> ![AllocErr, BodyErr] ExtraSlice {
@@ -131,6 +227,8 @@ impl Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
             value: data,
             next: tail,
             scope: self.scope.*,
+            domain_path: path,
+            domain_scope: self.scope.*,
         }
 
         op match {
@@ -139,6 +237,18 @@ impl Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
                 return error BodyErr.InvalidExpression while hi.as(usize) >= self.body.*.expr_count();
                 probe.kind = .guard;
                 probe.value = hi.as(u64);
+                if lo.as(usize) < idx {
+                    if PatId.new(lo) is inner_pat? do {
+                        let inner_op = self.body.*.pat_op(inner_pat).unwrap();
+                        if inner_op matches .observe or .binding {
+                            let obs_local = self.body.*.pat_data(inner_pat).unwrap()'bitvec[0..32].as(u32);
+                            if self.local_int_domain(obs_local, path) is dom? do {
+                                probe.int_domain = dom;
+                                probe.int_guard_local = obs_local;
+                            }
+                        }
+                    }
+                }
 
                 let guard = self.cons(probe)!;
                 return self.lower(lo, idx, path, guard, depth + 1usize);
@@ -146,6 +256,10 @@ impl Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
 
             .binding or .observe => {
                 return error BodyErr.InvalidLocal while lo.as(usize) >= self.body.*.locals.len();
+                let bw = self.local_bit_width(lo, path);
+                self
+                    .obs_locals
+                    .try_push(ObservedLocal { local: lo, path: path, scope: self.scope.*, bit_width: bw })!;
                 probe.kind = .bind_and_jump;
                 probe.value = lo.as(u64);
 
@@ -164,9 +278,45 @@ impl Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
                     return error BodyErr.InvalidPattern while hi > 1u32;
                     probe.count = 2u32;
                 }
+                if self.active_bit_slice.* is slice? do {
+                    probe.bit_width = slice.total_width;
+                    probe.bit_slice_lo = slice.lo;
+                    probe.bit_slice_hi = slice.hi;
+                    probe.bit_is_slice = true;
+                    probe.domain_path = slice.origin_path;
+                    probe.domain_scope = slice.origin_scope;
+                } else if path.is_empty() {
+                    let subj = self.subject.*;
+                    if IntDomain.from_term(subj.core) is dom? do {
+                        probe.int_domain = dom;
+                    } else if bitvec_width_from_term(subj.core) is bw? do {
+                        probe.bit_width = bw;
+                    } else if self.domain_evidence.bitvec_width.* is bw? do {
+                        probe.bit_width = bw;
+                    }
+                }
             },
 
-            .lit_term or .lit_pending => {},
+            .lit_term or .lit_pending => {
+                if self.active_bit_slice.* is slice? do {
+                    probe.bit_width = slice.total_width;
+                    probe.bit_slice_lo = slice.lo;
+                    probe.bit_slice_hi = slice.hi;
+                    probe.bit_is_slice = true;
+                    probe.domain_path = slice.origin_path;
+                    probe.domain_scope = slice.origin_scope;
+                } else if path.is_empty() {
+                    let subj = self.subject.*;
+                    if IntDomain.from_term(subj.core) is dom? do {
+                        probe.int_domain = dom;
+                    } else if bitvec_width_from_term(subj.core) is bw? do {
+                        probe.bit_width = bw;
+                    } else if self.domain_evidence.bitvec_width.* is bw? do {
+                        probe.bit_width = bw;
+                    }
+                }
+            },
+
             .then_op => {
                 let value = self.word(hi.as(usize))!;
                 let next = self.word(hi.as(usize) + 1usize)!;
@@ -175,9 +325,39 @@ impl Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
                 probe.value = value.as(u64);
 
                 let subject = self.descend(path, Projection { op: op, owner: value })!;
+                let saved_slice = self.active_bit_slice.*;
+                var next_slice: ?ActiveBitSlice = null;
+                if ExprId.new(value) is ve? do {
+                    if extract_bit_slice_expr(self.body.*, ve) is (obs_local, s_lo, s_hi)? do {
+                        if self.lookup_observed_local(obs_local) is info? do {
+                            if info.bit_width is tw? do {
+                                next_slice = ActiveBitSlice {
+                                    origin_path: info.path,
+                                    origin_scope: info.scope,
+                                    total_width: tw,
+                                    lo: s_lo,
+                                    hi: s_hi,
+                                }
+                            }
+                        } else if self.local_bit_width(obs_local, path) is tw? do {
+                            next_slice = ActiveBitSlice {
+                                origin_path: path,
+                                origin_scope: self.scope.*,
+                                total_width: tw,
+                                lo: s_lo,
+                                hi: s_hi,
+                            }
+                        }
+                    }
+                }
+
+                let saved_scope = self.scope.*;
                 self.scope.* = subject.start_usize() + 1usize;
-                probe.next = self.lower(next, idx, subject, tail, depth + 1usize)!;
-                self.scope.* = probe.scope;
+                self.active_bit_slice.* = next_slice;
+                let lowered_next = self.lower(next, idx, subject, tail, depth + 1usize);
+                self.active_bit_slice.* = saved_slice;
+                self.scope.* = saved_scope;
+                probe.next = lowered_next!;
 
                 let step = self.cons(probe)!;
                 return self.lower(lo, idx, path, step, depth + 1usize);
@@ -284,7 +464,11 @@ impl Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
 
         if op != RawPatOp.optional_absent {
             let inner = self.descend(path, Projection { op: op, tag: probe.value.as(u32) })!;
-            probe.next = self.lower(lo, idx, inner, tail, depth + 1usize)!;
+            let saved_slice = self.active_bit_slice.*;
+            self.active_bit_slice.* = null;
+            let lowered = self.lower(lo, idx, inner, tail, depth + 1usize);
+            self.active_bit_slice.* = saved_slice;
+            probe.next = lowered!;
         }
         self.cons(probe)!
     }
@@ -373,6 +557,8 @@ impl Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
             }
         }
 
+        let saved_slice = self.active_bit_slice.*;
+        self.active_bit_slice.* = null;
         while count > 0usize {
             count -= 1usize;
             let offset = pos + count * named.select(2usize, 1usize);
@@ -396,9 +582,11 @@ impl Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
                 self.scope.* = child.start_usize() + 1usize;
             }
 
-            probe.next = self.lower(inner, idx, child, probe.next, depth + 1usize)!;
+            let lowered = self.lower(inner, idx, child, probe.next, depth + 1usize);
             self.scope.* = probe.scope;
+            probe.next = lowered!;
         }
+        self.active_bit_slice.* = saved_slice;
 
         if not variant {
             return probe.next while not nominal;
@@ -416,6 +604,7 @@ impl:matrix BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quot
         domains: Slice<VariantDomain>,
         errors: Slice<TermId>,
         error_domains: ErrorPatternDomains,
+        domain_evidence: DomainEvidence,
         fuel: usize,
     ) -> ![AllocErr, BodyErr] MatchPlanIdx {
         return error BodyErr.InvalidPattern while errors.len() >= u32.MAX.as(usize);
@@ -424,11 +613,16 @@ impl:matrix BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quot
         let base = self.body.decisions.len();
         var matrix = Matrix<A, alloc> {
             body: self.body,
+            subject: subject,
             probes: Vec<Probe, .A = A, .allocator = alloc>.new(),
             domains: domains,
             errors: errors,
             error_domains: error_domains,
+            domain_evidence: domain_evidence,
             known: Vec<Observation, .A = A, .allocator = alloc>.new(),
+            obs_locals: Vec<ObservedLocal, .A = A, .allocator = alloc>.new(),
+            int_states: Vec<IntColumnState<A, alloc>, .A = A, .allocator = alloc>.new(),
+            bit_states: Vec<BitColumnState<A, alloc>, .A = A, .allocator = alloc>.new(),
             base: base,
             fuel: fuel,
             exhaustive: true,
@@ -499,10 +693,11 @@ impl:matrix BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quot
         domains: Slice<VariantDomain>,
         errors: Slice<TermId>,
         error_domains: ErrorPatternDomains,
+        domain_evidence: DomainEvidence,
         fuel: usize,
     ) -> ![AllocErr, BodyErr] MatchPlanIdx {
         let mark = self.checkpoint();
-        let result = self.try_compile(subject, arms, domains, errors, error_domains, fuel);
+        let result = self.try_compile(subject, arms, domains, errors, error_domains, domain_evidence, fuel);
         result match {
             _! => {},
             error _ => self.rollback(mark),
@@ -517,17 +712,21 @@ impl:matrix BodyIrBuilder<.A = A, .allocator = alloc> where A :- Allocator, quot
         .domains: Slice<VariantDomain> = Slice<VariantDomain>.empty(),
         .errors: Slice<TermId> = Slice<TermId>.empty(),
         .error_domains: ErrorPatternDomains = ErrorPatternDomains {},
+        .domain_evidence: DomainEvidence = DomainEvidence {},
         .fuel: usize = 1_000_000usize,
     ) -> !DecideAllocErr(alloc) !BodyErr MatchPlanIdx
     where
         outcomes
             modify(self, A.as(Allocator).alloc_state_view(alloc))
                 and kill(self.body.state_view(), .heap)
-                and read(arms, domains, errors, error_domains'reach, .heap)
+                and read(arms, domains, errors, error_domains'reach, domain_evidence'reach, .heap)
                 and write(domains'cell, .heap)
                 and system(),
     {
         deliver_domain_alloc<
-            alloc>(BodyErr, self.try_compile_checked(subject, arms, domains, errors, error_domains, fuel))
+            alloc>(
+            BodyErr,
+            self.try_compile_checked(subject, arms, domains, errors, error_domains, domain_evidence, fuel),
+        )
     }
 }

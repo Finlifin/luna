@@ -10,6 +10,7 @@ pub use aegraph.{
     AeGraph,
     AeNodeHotRow,
     AeSubOp,
+    CertifiedRuleMask,
     DEFAULT_AE_MAX_NODES,
     MAX_REWRITES_PER_NODE,
     REMAT_COST_THRESHOLD,
@@ -38,6 +39,7 @@ pub use egglog.{
     SaturationReport,
     SeparatedFact,
     try_run_bounded_saturation,
+    try_run_bounded_saturation_with_pool,
 }
 pub use errors.{EGraphErr, RulePkgErr}
 pub use flow_bridge.{

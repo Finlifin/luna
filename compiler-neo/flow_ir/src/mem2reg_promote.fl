@@ -1055,7 +1055,7 @@ where
     -- Bounded fixpoint: removing a store of a local address, redirecting a full
     -- transfer, or splitting slot-to-slot aggregate copies can expose nested
     -- private slots for promotion. Count surviving slots only on the final scan.
-    while retry and acc.slots_escaped > 0u32 and round < 3usize {
+    while retry and acc.slots_escaped > 0u32 and round < 6usize {
         round += 1usize;
         acc.slots_scanned -= acc.slots_escaped;
         acc.slots_escaped = 0u32;

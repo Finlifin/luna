@@ -4325,3 +4325,248 @@ test slp_4x32_f32_neg_minmax_and_2x64_i64_f64_plus_alias_reject {
         std.panic.assert_eq(rep.bundles_emitted, 0u32);
     }
 }
+
+test multilevel_aggregate_sroa_nested_struct_and_fixed_array {
+    var pool = SemanticPool.new();
+    let u64_ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let u32_ty = TypeId.from_term(pool.ref, TermId.ty_u32).unwrap();
+    let unit_ty = TypeId.from_term(pool.ref, TermId.ty_unit).unwrap();
+    let io = [StateChainId.root_io];
+    let io_w = [StateChainId.root_io.raw_u32()];
+
+    -- 192B nested aggregate: 6 levels deep mixing `ptr_field` and constant-index `ptr_elem`
+    -- (struct -> sub-struct -> array[2] -> elem struct -> sub-array[1] -> leaf u64/u32).
+    var g = FlowGraph.new(tests.test_phys_key(991u32), SymId.empty);
+    let a0 = g.alloc_region_arg_val().unwrap();
+    let a1 = g.alloc_region_arg_val().unwrap();
+    let cond = g.alloc_region_arg_val().unwrap();
+    let root = region(g.ref, .fn_region, null, [a0.raw_u32(), a1.raw_u32(), cond.raw_u32()].as_slice());
+    g.root_region = root;
+    let slot = inline_node(g.ref, root, .stack_slot, u64_ty, 192u64);
+    let c0 = inline_node(g.ref, root, .const_int, u64_ty, 0u64);
+    let c1 = inline_node(g.ref, root, .const_int, u64_ty, 1u64);
+    let c2 = inline_node(g.ref, root, .const_int, u64_ty, 2u64);
+
+    -- Level 1..6 chain -> offset = 16 + 8 + (2 * 32 + 0) + 8 + (1 * 8 + 0) + 0 = 104
+    let p1 = node(g.ref, root, .ptr_field, u64_ty, [value(slot)].as_slice(), [16u32].as_slice());
+    let p2 = node(g.ref, root, .ptr_field, u64_ty, [value(p1)].as_slice(), [8u32].as_slice());
+    let p3 = node(g.ref, root, .ptr_elem, u64_ty, [value(p2), value(c2)].as_slice(), [32u32, 0u32].as_slice());
+    let p4 = node(g.ref, root, .ptr_field, u64_ty, [value(p3)].as_slice(), [8u32].as_slice());
+    let p5 = node(g.ref, root, .ptr_elem, u64_ty, [value(p4), value(c1)].as_slice(), [8u32, 0u32].as_slice());
+    let p6 = node(g.ref, root, .ptr_field, u64_ty, [value(p5)].as_slice(), [0u32].as_slice());
+
+    -- Sibling array element at offset = 16 + 8 + (0 * 32) = 24 (width 4, u32)
+    let q3 = node(g.ref, root, .ptr_elem, u64_ty, [value(p2), value(c0)].as_slice(), [32u32, 0u32].as_slice());
+
+    let st_deep =
+        stateful_node(
+            g.ref,
+            root,
+            .mem_store,
+            unit_ty,
+            [value(p6), a0].as_slice(),
+            io.as_slice(),
+            Slice<TypeId>.empty(),
+            io.as_slice(),
+            [0u32, 8u32].as_slice(),
+        );
+    let st_sib =
+        stateful_node(
+            g.ref,
+            root,
+            .mem_store,
+            unit_ty,
+            [value(q3), a1].as_slice(),
+            io.as_slice(),
+            Slice<TypeId>.empty(),
+            io.as_slice(),
+            [0u32, 4u32].as_slice(),
+        );
+
+    -- Partial field update inside gamma_branch: update only the deep leaf in the then-arm!
+    let then_r = region(g.ref, .gamma, root, Slice<u32>.empty());
+    let else_r = region(g.ref, .gamma, root, Slice<u32>.empty());
+    let bumped =
+        node(
+            g.ref,
+            then_r,
+            .int_binary,
+            u64_ty,
+            [a0, value(c1)].as_slice(),
+            [FlowIntBinOp.int_add.code(), OverflowMode.wrapping.code()].as_slice(),
+        );
+    let st_then =
+        stateful_node(
+            g.ref,
+            then_r,
+            .mem_store,
+            unit_ty,
+            [value(p6), value(bumped)].as_slice(),
+            io.as_slice(),
+            Slice<TypeId>.empty(),
+            io.as_slice(),
+            [0u32, 8u32].as_slice(),
+        );
+    let gamma =
+        stateful_node(
+            g.ref,
+            root,
+            .gamma_branch,
+            unit_ty,
+            [cond].as_slice(),
+            io.as_slice(),
+            Slice<TypeId>.empty(),
+            io.as_slice(),
+            [then_r.raw_u32(), else_r.raw_u32()].as_slice(),
+        );
+    set_region_states(
+        g.ref,
+        then_r,
+        gamma,
+        io_w.as_slice(),
+        io_w.as_slice(),
+        [bumped.raw_u32(), st_then.raw_u32()].as_slice(),
+        Slice<u32>.empty(),
+    );
+    set_region_states(
+        g.ref,
+        else_r,
+        gamma,
+        io_w.as_slice(),
+        io_w.as_slice(),
+        Slice<u32>.empty(),
+        Slice<u32>.empty(),
+    );
+
+    let ld_deep =
+        stateful_node(
+            g.ref,
+            root,
+            .mem_load,
+            u64_ty,
+            [value(p6)].as_slice(),
+            io.as_slice(),
+            [u64_ty].as_slice(),
+            io.as_slice(),
+            [0u32, 8u32].as_slice(),
+        );
+    let ld_sib =
+        stateful_node(
+            g.ref,
+            root,
+            .mem_load,
+            u32_ty,
+            [value(q3)].as_slice(),
+            io.as_slice(),
+            [u32_ty].as_slice(),
+            io.as_slice(),
+            [0u32, 4u32].as_slice(),
+        );
+
+    set_region_states(
+        g.ref,
+        root,
+        null,
+        io_w.as_slice(),
+        io_w.as_slice(),
+        [
+            slot.raw_u32(),
+            c0.raw_u32(),
+            c1.raw_u32(),
+            c2.raw_u32(),
+            p1.raw_u32(),
+            p2.raw_u32(),
+            p3.raw_u32(),
+            p4.raw_u32(),
+            p5.raw_u32(),
+            p6.raw_u32(),
+            q3.raw_u32(),
+            st_deep.raw_u32(),
+            st_sib.raw_u32(),
+            gamma.raw_u32(),
+            ld_deep.raw_u32(),
+            ld_sib.raw_u32(),
+        ]
+            .as_slice(),
+        [value(ld_deep).raw_u32(), value(ld_sib).raw_u32()].as_slice(),
+    );
+
+    verify_flow_graph(g.ref).unwrap();
+    let rep = promote_stack_slots_to_ssa(g.ref).unwrap();
+    verify_flow_graph(g.ref).unwrap();
+    std.panic.assert(rep.slots_promoted >= 2u32);
+    std.panic.assert_eq(rep.phi_merges_created, 1u32);
+    std.panic.assert_eq(count_live_op(g.ref, .stack_slot), 0usize);
+    std.panic.assert_eq(count_live_op(g.ref, .mem_load), 0usize);
+    std.panic.assert_eq(count_live_op(g.ref, .mem_store), 0usize);
+    std.panic.assert_eq(count_live_op(g.ref, .ptr_field), 0usize);
+    std.panic.assert_eq(count_live_op(g.ref, .ptr_elem), 0usize);
+}
+
+test multilevel_sroa_rejects_dynamic_index_and_taken_nested_address {
+    var pool = SemanticPool.new();
+    let u64_ty = TypeId.from_term(pool.ref, TermId.ty_u64).unwrap();
+    let unit_ty = TypeId.from_term(pool.ref, TermId.ty_unit).unwrap();
+    let io = [StateChainId.root_io];
+    let io_w = [StateChainId.root_io.raw_u32()];
+
+    -- Mode 0: dynamic (non-constant) `ptr_elem` index -> MUST NOT promote
+    -- Mode 1: derived nested `ptr_elem` address escapes in region results -> MUST NOT promote
+    -- Mode 2: negative constant `ptr_elem` index -> MUST NOT promote
+    for mode in 0usize..3usize {
+        var g = FlowGraph.new(tests.test_phys_key(994u32 + mode.as(u32)), SymId.empty);
+        let dyn_idx = g.alloc_region_arg_val().unwrap();
+        let val = g.alloc_region_arg_val().unwrap();
+        let root = region(g.ref, .fn_region, null, [dyn_idx.raw_u32(), val.raw_u32()].as_slice());
+        g.root_region = root;
+        let slot = inline_node(g.ref, root, .stack_slot, u64_ty, 32u64);
+        let c1 = inline_node(g.ref, root, .const_int, u64_ty, 1u64);
+        let cneg = inline_node(g.ref, root, .const_int, u64_ty, (-1i64)'bitvec.as(u64));
+        let idx_v = when {
+            mode == 0usize => dyn_idx,
+            mode == 1usize => value(c1),
+            else => value(cneg),
+        }
+        let p_elem = node(g.ref, root, .ptr_elem, u64_ty, [value(slot), idx_v].as_slice(), [8u32, 0u32].as_slice());
+        let st =
+            stateful_node(
+                g.ref,
+                root,
+                .mem_store,
+                unit_ty,
+                [value(p_elem), val].as_slice(),
+                io.as_slice(),
+                Slice<TypeId>.empty(),
+                io.as_slice(),
+                [0u32, 8u32].as_slice(),
+            );
+        let ld =
+            stateful_node(
+                g.ref,
+                root,
+                .mem_load,
+                u64_ty,
+                [value(p_elem)].as_slice(),
+                io.as_slice(),
+                [u64_ty].as_slice(),
+                io.as_slice(),
+                [0u32, 8u32].as_slice(),
+            );
+        let out_v = if mode == 1usize { value(p_elem) } else { value(ld) }
+        set_region_states(
+            g.ref,
+            root,
+            null,
+            io_w.as_slice(),
+            io_w.as_slice(),
+            [slot.raw_u32(), c1.raw_u32(), cneg.raw_u32(), p_elem.raw_u32(), st.raw_u32(), ld.raw_u32()]
+                .as_slice(),
+            [out_v.raw_u32()].as_slice(),
+        );
+        verify_flow_graph(g.ref).unwrap();
+        let rep = promote_stack_slots_to_ssa(g.ref).unwrap();
+        verify_flow_graph(g.ref).unwrap();
+        std.panic.assert_eq(rep.slots_promoted, 0u32);
+        std.panic.assert_eq(count_live_op(g.ref, .stack_slot), 1usize);
+    }
+}

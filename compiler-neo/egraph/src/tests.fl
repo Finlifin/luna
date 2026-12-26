@@ -1330,6 +1330,7 @@ test flow_bridge_inplace_aegraph_and_statewalk_writeback {
     std.panic.assert_eq(st1.nodes_folded_const, 1u32);
     std.panic.assert_eq(st1.nodes_elided_identity, 1u32);
     std.panic.assert(st1.nodes_rewritten >= 4u32);
+    std.panic.assert(st1.pool_rules_fired >= 1u32);
     std.panic.assert_eq(g1.op_of(n_fold).unwrap().code(), FlowOpKind.const_int.code());
     std.panic.assert_eq(g1.raw_data_of(n_fold).unwrap(), 30u64);
     std.panic.assert(g1.flags_of(n_id).unwrap().is_dead);
@@ -1552,6 +1553,7 @@ test flow_bridge_inplace_aegraph_and_statewalk_writeback {
     verify_flow_graph(g2.ref).unwrap();
     std.panic.assert_eq(st2.nodes_elided_identity, 1u32);
     std.panic.assert(st2.nodes_rewritten >= 2u32);
+    std.panic.assert(st2.pool_rules_fired >= 1u32);
     let rem_pkt = g2.decode_packet(n_rem64).unwrap();
     std.panic.assert_eq(g2.packet_aux(rem_pkt, 0usize).unwrap(), 3u32);
 

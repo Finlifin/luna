@@ -1,16 +1,19 @@
 {-
-    A slot address is stable for the FCU lifetime. Only directory growth
-    takes the write lock. Acquiring the terminal word observes the handle
-    and digest published by the winner. Epoch resets require quiescence.
+    A slot address is stable for the FCU lifetime. Common `sub == 0` units
+    (`decl_sig`, `fn_body`, `fn_verify`, etc.) resolve through 24 lock-free
+    geometric page directories (2 acquire loads, zero `RwLock`/`atomic_cmpxchg`
+    on read hits); `sub != 0` units hash across 64 cache-line-padded shards.
+    Each `UnitSlot` is padded so adjacent claims never false-share.
     Bits 63..61 tag, 60 waiters, 59..32 epoch, 31..0 owner (low 16 bits in .in_progress) or result.
 -}
 use anal_unit.AnalUnit;
+use builtin.math.{bit_and, bit_or, bit_xor}
 use fcu.Fcu;
 use luna_base.Digest128;
 use ordered_map.OrderedMap;
 use std.mem.Box;
 use std.prelude.*;
-use std.sync.{AtomicU64, Condvar, RwLock}
+use std.sync.{AtomicU64, AtomicUsize, Condvar, Mutex, RwLock, Send, Sync}
 
 pub enum UnitState {
     unstarted,
@@ -49,6 +52,12 @@ pub const MAX_SLOT_EPOCH: u32 = 0x0FFF_FFFFu32;
 
 pub const SLOT_EPOCH_HIGH_WATER: u32 = 0x0F00_0000u32;
 
+const DENSE_KINDS: usize = 24usize;
+const SLOT_PAGE0_SHIFT: u32 = 10u32;
+const SLOT_PAGE0_LEN: usize = 1024usize;
+const SLOT_MAX_LEVELS: usize = 18usize;
+const OVERFLOW_SHARDS: usize = 64usize;
+
 fn state(tag: u3, gen: u32, data: u32) -> u64 {
     (tag'bitvec ++ 0u1'bitvec ++ gen'bitvec[0..28] ++ data'bitvec).as(u64)
 }
@@ -76,11 +85,21 @@ pub struct UnitSlot {
     ready: Condvar,
     word: AtomicU64,
     digest: Digest128,
+    -- Pad past a 64B cache line so concurrent claims on adjacent boxed slots
+    -- do not false-share under 16-32 worker contention.
+    _pad: Array<u64, 4usize>,
 }
 
 impl UnitSlot {
-    fn new() -> Self = Self { ready: Condvar.new(), word: AtomicU64.new(0u64), digest: Digest128.ZERO }
+    fn new() -> Self =
+        Self {
+            ready: Condvar.new(),
+            word: AtomicU64.new(0u64),
+            digest: Digest128.ZERO,
+            _pad: Array<u64, 4usize>.from_repeat(0u64),
+        };
 
+    ^attrs.compilation.inline_always
     fn load(*self) -> u64 = self.word.load(.acquire);
 
     pub fn status(*self) -> UnitState = decode(self.load());
@@ -100,7 +119,9 @@ impl UnitSlot {
     }
 
     fn subscribe(*self, old: u64) -> bool {
-        let expected = builtin.math.bit_or(old, WAIT);
+        -- Fast path: if another waiter already set `WAIT`, skip the CAS entirely.
+        return true while waiter(old);
+        let expected = bit_or(old, WAIT);
         self.word.compare_exchange(old, expected, .acq_rel, .acquire) match {
             _! => true,
             error _ => false,
@@ -133,32 +154,184 @@ impl UnitSlot {
     }
 }
 
-pub struct UnitTable {
+^attrs.compilation.inline_always
+pure fn slot_location_slow(index: usize) -> Tuple<usize, usize, usize> {
+    let page = index.wrapping_shr(SLOT_PAGE0_SHIFT).as(u32) + 1u32;
+    let level = 31u32 - page.leading_zeros();
+    let width = SLOT_PAGE0_LEN.wrapping_shl(level);
+    (level.as(usize), index - (width - SLOT_PAGE0_LEN), width)
+}
+
+^attrs.compilation.inline_always
+pure fn slot_location(index: usize) -> Tuple<usize, usize, usize> {
+    return (0usize, index, SLOT_PAGE0_LEN) while index < SLOT_PAGE0_LEN;
+    slot_location_slow(index)
+}
+
+^attrs.compilation.inline_always
+pure fn shard_index(key: AnalUnit) -> usize {
+    var z = key.word().wrapping_add(0x9E37_79B9_7F4A_7C15u64);
+    z = bit_xor(z, z.wrapping_shr(30u32)).wrapping_mul(0xBF58_476D_1CE4_E5B9u64);
+    z = bit_xor(z, z.wrapping_shr(27u32));
+    bit_and(z, (OVERFLOW_SHARDS - 1usize).as(u64)).as(usize)
+}
+
+struct DenseKindOwned {
+    pages: Vec<Vec<AtomicUsize>>,
+    slots: Vec<Box<UnitSlot>>,
+}
+
+unsafe impl Send for DenseKindOwned {}
+
+struct DenseKindBucket {
+    page_ptrs: Array<AtomicUsize, SLOT_MAX_LEVELS>,
+    write_lock: Mutex<DenseKindOwned>,
+    _pad: Array<u64, 8usize>,
+}
+
+unsafe impl Send for DenseKindBucket {}
+unsafe impl Sync for DenseKindBucket {}
+
+impl DenseKindBucket {
+    fn new() -> Self {
+        Self {
+            page_ptrs: Array<AtomicUsize, SLOT_MAX_LEVELS>.from_fn(|_i| AtomicUsize.new(0usize)),
+            write_lock: Mutex<DenseKindOwned>.new(
+                DenseKindOwned {
+                    pages: Vec<Vec<AtomicUsize>>.new(),
+                    slots: Vec<Box<UnitSlot>>.new(),
+                },
+            ),
+            _pad: Array<u64, 8usize>.from_repeat(0u64),
+        }
+    }
+
+    ^attrs.compilation.inline_always
+    fn lookup_addr(*self, idx: usize) -> usize {
+        if idx < SLOT_PAGE0_LEN {
+            let page_addr = self.page_ptrs[0usize].load(.acquire);
+            return 0usize while page_addr == 0usize;
+            let slot_addr = page_addr + idx * builtin.mem.stride_of(AtomicUsize);
+            return unsafe { builtin.mem.raw_ptr(AtomicUsize, slot_addr) }.load(.acquire);
+        }
+        self.lookup_addr_slow(idx)
+    }
+
+    fn lookup_addr_slow(*self, idx: usize) -> usize {
+        let (level, offset, _) = slot_location_slow(idx);
+        return 0usize while level >= SLOT_MAX_LEVELS;
+        let page_addr = self.page_ptrs[level].load(.acquire);
+        return 0usize while page_addr == 0usize;
+        let slot_addr = page_addr + offset * builtin.mem.stride_of(AtomicUsize);
+        unsafe { builtin.mem.raw_ptr(AtomicUsize, slot_addr) }.load(.acquire)
+    }
+
+    fn get_or_insert_addr(*self, idx: usize) -> usize {
+        let fast = self.lookup_addr(idx);
+        return fast while fast != 0usize;
+        let (level, offset, width) = slot_location(idx);
+        return 0usize while level >= SLOT_MAX_LEVELS;
+        let guard = self.write_lock.lock();
+        let owned = guard.as_ptr();
+        var page_addr = self.page_ptrs[level].load(.relaxed);
+        if page_addr == 0usize {
+            var block = Vec<AtomicUsize>.with_capacity(width);
+            for _ in 0usize..width {
+                block.push(AtomicUsize.new(0usize));
+            }
+            page_addr = unsafe { builtin.mem.ptr_addr(block.as_slice()[0usize]) };
+            owned.pages.push(block);
+            self.page_ptrs[level].store(page_addr, .release);
+        }
+        let slot_addr = page_addr + offset * builtin.mem.stride_of(AtomicUsize);
+        let slot_cell = unsafe { builtin.mem.raw_ptr(AtomicUsize, slot_addr) };
+        let existing = slot_cell.load(.relaxed);
+        return existing while existing != 0usize;
+        owned.slots.push(Box<UnitSlot>.new(UnitSlot.new()));
+        let ptr = owned.slots[owned.slots.len() - 1usize].as_ptr();
+        let addr = unsafe { builtin.mem.ptr_addr(ptr) };
+        slot_cell.store(addr, .release);
+        addr
+    }
+}
+
+struct OverflowShard {
     directory: RwLock<u8>,
     slots: OrderedMap<AnalUnit, Box<UnitSlot>>,
+    _pad: Array<u64, 8usize>,
 }
+
+unsafe impl Send for OverflowShard {}
+unsafe impl Sync for OverflowShard {}
+
+impl OverflowShard {
+    fn new() -> Self {
+        Self {
+            directory: RwLock<u8>.new(0u8),
+            slots: OrderedMap<AnalUnit, Box<UnitSlot>>.new(),
+            _pad: Array<u64, 8usize>.from_repeat(0u64),
+        }
+    }
+
+    fn lookup_addr(*self, key: AnalUnit) -> usize {
+        let guard = self.directory.read();
+        let box? = self.slots.get_ref(key) else { return 0usize; }
+        unsafe { builtin.mem.ptr_addr(box.as_ptr()) }
+    }
+
+    fn at_addr(*self, key: AnalUnit) -> usize {
+        let fast = self.lookup_addr(key);
+        return fast while fast != 0usize;
+        let guard = self.directory.write();
+        if self.slots.get_ref(key) is hit? do {
+            return unsafe { builtin.mem.ptr_addr(hit.as_ptr()) };
+        }
+        let _ = self.slots.insert(key, Box<UnitSlot>.new(UnitSlot.new()));
+        unsafe { builtin.mem.ptr_addr(self.slots.get_ref(key).unwrap().as_ptr()) }
+    }
+}
+
+pub struct UnitTable {
+    dense: Vec<DenseKindBucket>,
+    overflow: Vec<OverflowShard>,
+}
+
+unsafe impl Send for UnitTable {}
+unsafe impl Sync for UnitTable {}
 
 impl UnitTable {
     pub fn new() -> Self {
-        Self { directory: RwLock<u8>.new(0u8), slots: OrderedMap<AnalUnit, Box<UnitSlot>>.new() }
+        var dense = Vec<DenseKindBucket>.with_capacity(DENSE_KINDS);
+        for _ in 0usize..DENSE_KINDS {
+            dense.push(DenseKindBucket.new());
+        }
+        var overflow = Vec<OverflowShard>.with_capacity(OVERFLOW_SHARDS);
+        for _ in 0usize..OVERFLOW_SHARDS {
+            overflow.push(OverflowShard.new());
+        }
+        Self { dense: dense, overflow: overflow }
     }
 
+    ^attrs.compilation.inline_always
     fn lookup(*self, key: AnalUnit) -> &self ?*UnitSlot {
-        let guard = self.directory.read();
-        let box? = self.slots.get_ref(key) else { return null; }
-        box.as_ptr()
+        if key.sub == 0u16 and key.kind < DENSE_KINDS.as(u16) {
+            let addr = self.dense[key.kind.as(usize)].lookup_addr(key.id.as(usize));
+            return unsafe { builtin.mem.raw_ptr(UnitSlot, addr) } while addr != 0usize;
+            return null while key.id < 0x1000_0000u32;
+        }
+        let addr = self.overflow[shard_index(key)].lookup_addr(key);
+        return null while addr == 0usize;
+        unsafe { builtin.mem.raw_ptr(UnitSlot, addr) }
     }
 
+    ^attrs.compilation.inline_always
     fn at(*self, key: AnalUnit) -> &self *UnitSlot {
-        if self.lookup(key) is hit? do {
-            return hit;
+        if key.sub == 0u16 and key.kind < DENSE_KINDS.as(u16) {
+            let addr = self.dense[key.kind.as(usize)].get_or_insert_addr(key.id.as(usize));
+            return unsafe { builtin.mem.raw_ptr(UnitSlot, addr) } while addr != 0usize;
         }
-        let guard = self.directory.write();
-        if self.slots.get_ref(key) is hit? do {
-            return hit.as_ptr();
-        }
-        let _ = self.slots.insert(key, Box<UnitSlot>.new(UnitSlot.new()));
-        self.slots.get_ref(key).unwrap().as_ptr()
+        let addr = self.overflow[shard_index(key)].at_addr(key);
+        unsafe { builtin.mem.raw_ptr(UnitSlot, addr) }
     }
 
     pub fn status(*self, key: AnalUnit) -> UnitState {
@@ -167,13 +340,26 @@ impl UnitTable {
     }
 
     pub fn max_slot_epoch(*self) -> u32 {
-        let guard = self.directory.read();
         var max_gen = 0u32;
-        for i in 0usize..self.slots.len() {
-            let box? = self.slots.value_at(i) else { continue; }
-            let gen = box.as_ptr().generation();
-            if gen > max_gen {
-                max_gen = gen;
+        for k in 0usize..self.dense.len() {
+            let guard = self.dense[k].write_lock.lock();
+            let owned = guard.as_ptr();
+            for i in 0usize..owned.slots.len() {
+                let gen = owned.slots[i].as_ptr().generation();
+                if gen > max_gen {
+                    max_gen = gen;
+                }
+            }
+        }
+        for s in 0usize..self.overflow.len() {
+            let shard = self.overflow[s];
+            let guard = shard.directory.read();
+            for i in 0usize..shard.slots.len() {
+                let box? = shard.slots.value_at(i) else { continue; }
+                let gen = box.as_ptr().generation();
+                if gen > max_gen {
+                    max_gen = gen;
+                }
             }
         }
         max_gen
@@ -209,11 +395,11 @@ impl InFlightGuard<fcu> where quote fcu: *Fcu {
         let InFlightGuard { unit: _, generation: _, slot, claim_word } = self;
         let final_word = state(tag, epoch(claim_word), data);
         let current = slot.load();
-        return false while current != claim_word and current != builtin.math.bit_or(claim_word, WAIT);
+        return false while current != claim_word and current != bit_or(claim_word, WAIT);
         if tag == 2u3 {
             slot.digest.* = digest;
         }
-        var old = claim_word;
+        var old = current;
         while true {
             slot.word.compare_exchange(old, final_word, .acq_rel, .acquire) match {
                 _! => {
@@ -224,7 +410,7 @@ impl InFlightGuard<fcu> where quote fcu: *Fcu {
                 },
                 error _ => {
                     old = slot.load();
-                    return false while old != builtin.math.bit_or(claim_word, WAIT);
+                    return false while old != bit_or(claim_word, WAIT);
                 },
             }
         }

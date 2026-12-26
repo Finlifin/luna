@@ -39,6 +39,7 @@ pub struct FlowRewriteStats {
     pub nodes_elided_identity: u32,
     pub sat_iters: u16,
     pub sat_unions: u32,
+    pub pool_rules_fired: u32 = 0u32,
     pub used_reference_fallback: bool,
 }
 
@@ -57,6 +58,7 @@ impl FlowRewriteStats {
         nodes_elided_identity: 0u32,
         sat_iters: 0u16,
         sat_unions: 0u32,
+        pool_rules_fired: 0u32,
         used_reference_fallback: false,
     }
 }

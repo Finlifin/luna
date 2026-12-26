@@ -221,15 +221,9 @@ impl DenseDeclTable {
         null
     }
 
-    pub fn first_local(*self) -> u32 {
-        let guard = self.storage.read();
-        unsafe { guard.as_ptr() }.first_local()
-    }
+    pub fn first_local(*self) -> u32 = self.published.base.*;
 
-    pub fn len(*self) -> usize {
-        let guard = self.storage.read();
-        unsafe { guard.as_ptr() }.len()
-    }
+    pub fn len(*self) -> usize = self.published.local_len.load(.acquire);
 
     pub fn body_count(*self) -> usize {
         let guard = self.storage.read();
@@ -251,8 +245,11 @@ impl DenseDeclTable {
     }
 
     pub fn local_index(*self, id: DeclId) -> ?usize {
-        let guard = self.storage.read();
-        unsafe { guard.as_ptr() }.local_index(id)
+        let base = self.published.base.*;
+        return null while id.raw_u32() < base;
+        let i = (id.raw_u32() - base).as(usize);
+        return null while i >= self.published.local_len.load(.acquire);
+        i
     }
 
     pub fn try_add(
@@ -335,15 +332,13 @@ impl DenseDeclTable {
     }
 
     pub fn source(*self, id: DeclId) -> ?DeclSource {
-        let guard = self.storage.read();
-        unsafe { guard.as_ptr() }.source(id)
+        let row = self.published.get(id)?;
+        row.source.*
     }
 
     fn const_term(*self, id: DeclId) -> ?TermId {
-        let guard = self.storage.read();
-        let cols = unsafe { guard.as_ptr() }
-        let index = cols.local_index(id)?;
-        cols.values.get(index).unwrap()
+        let row = self.published.get(id)?;
+        row.const_value.*
     }
 
     pub fn set_const_value(*self, id: DeclId, value: luna_pool.FrozenConstant) -> bool {
@@ -351,6 +346,7 @@ impl DenseDeclTable {
         let cols = guard.as_ptr();
         let index? = cols.local_index(id) else { return false; }
         cols.values[index].* = value.term();
+        self.published.publish(cols, id);
         true
     }
 
@@ -525,11 +521,8 @@ impl DenseDeclTable {
     }
 
     pub fn associated(*self, id: DeclId, index: usize) -> ?DeclId {
-        let guard = self.storage.read();
-        let cols = unsafe { guard.as_ptr() }
-        let range = cols.metadata(id)?.associated;
-        return null while index >= range.len_usize();
-        cols.associated.get(range.start_usize() + index)
+        let row = self.published.get(id)?;
+        row.associated.get(index)
     }
 
     pub fn set_layout(*self, id: DeclId, value: TypeLayout, offsets: Slice<u64>) -> bool
@@ -537,12 +530,15 @@ impl DenseDeclTable {
         outcomes self.mutate_outcomes(),
     {
         let guard = self.storage.write();
-        guard.as_ptr().set_layout(id, value, offsets)
+        let cols = guard.as_ptr();
+        return false while not cols.set_layout(id, value, offsets);
+        self.published.publish(cols, id);
+        true
     }
 
     pub fn layout(*self, id: DeclId) -> ?TypeLayout {
-        let guard = self.storage.read();
-        unsafe { guard.as_ptr() }.layout(id)
+        let row = self.published.get(id)?;
+        row.layout.*
     }
 
     pub fn layout_offset(*self, layout: TypeLayout, index: usize) -> ?u64 {
@@ -551,8 +547,8 @@ impl DenseDeclTable {
     }
 
     pub fn summary(*self, id: DeclId) -> ?FnVerificationSummary {
-        let guard = self.storage.read();
-        unsafe { guard.as_ptr() }.summary(id)
+        let row = self.published.get(id)?;
+        row.summary.*
     }
 
     pub fn try_append_extra(*self, words: Slice<u32>) -> !AllocErr ExtraSlice
@@ -587,7 +583,10 @@ impl DenseDeclTable {
 
     pub fn set_summary(*self, id: DeclId, summary: FnVerificationSummary) -> bool {
         let guard = self.storage.write();
-        guard.as_ptr().set_summary(id, summary)
+        let cols = guard.as_ptr();
+        return false while not cols.set_summary(id, summary);
+        self.published.publish(cols, id);
+        true
     }
 
     pub fn body(*self, id: DeclId) -> &self ?BodyRead {

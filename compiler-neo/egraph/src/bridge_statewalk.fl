@@ -35,6 +35,7 @@ use builtin.math.{bit_and, bit_or, bit_xor}
 use egglog.{EgglogRelDb, SaturationBudget, try_run_bounded_saturation}
 use errors.EGraphErr;
 use ids.{EClassId, ENodeId}
+use superopt_rules.try_build_phase1_certified_rule_pool;
 use luna_base.{Digest128, deliver_domain_alloc}
 use luna_flow_ir.{
     FlowGraph,
@@ -1306,6 +1307,15 @@ where
     var val_remap = ScopedU32ToU32Map<.A = A, .allocator = alloc>.new();
     var eff_budget = budget;
     eff_budget.active_features = active_features;
+    if eff_budget.rule_mask.is_none() {
+        let pool =
+            try_build_phase1_certified_rule_pool<.A = A, .alloc = alloc>(active_features)! {
+                AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
+                AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
+                _ => return error EGraphErr.InvalidNodeId,
+            }
+        eff_budget.rule_mask = pool.activation_mask();
+    }
 
     let region_order = try_compute_region_topo_order(graph)!;
 
@@ -1737,6 +1747,7 @@ where
         let sat_rep = try_run_bounded_saturation(eg.ref, db.ref, eff_budget)!;
         stats.sat_iters = stats.sat_iters.saturating_add(sat_rep.completed_iters);
         stats.sat_unions = stats.sat_unions.saturating_add(sat_rep.rewrites_applied);
+        stats.pool_rules_fired = stats.pool_rules_fired.saturating_add(sat_rep.pool_rules_fired);
 
         -- 仅将真逃逸候选（存在候选外使用或区域结果使用，或孤立无消费者根）作为多根 DAG 根；单消费者内部中间节点（如仅被 and 消费的 not）不单列为独立根，防止破坏 BMI1/ptr_field 融合！
         var cand_internal_uses = ScopedU32ToU32Map<.A = A, .allocator = alloc>.new();

@@ -2,12 +2,28 @@
     Specialize the selected column. Switches store their complete dispatch
     table, so lowering performs one stable tag observation per decision.
     Leaf and failure continuations are shared within this plan.
+
+    Integer interval (`u8..u128`, `i8..i128`, `char`) and `BitVec<N>` bit-cube
+    domains are tracked per `(origin_path, scope)` across splits so exhaustive
+    interval unions and bit-cube covers eliminate unreachable `.fail` leaves
+    and accurately report unreachable/overlapping arms.
 -}
-use body_ids.RawPatOp;
+use body_ids.{ExprId, RawPatOp}
 use builder.{BodyErr, pack2, room}
+use domain_prove.{
+    BitCube,
+    BitCubeSet,
+    IntDomain,
+    IntInterval,
+    IntervalSet,
+    extract_full_bit_cube,
+    extract_pat_int_key,
+    extract_slice_bit_cube,
+    try_extract_int_guard_set,
+}
 use luna_base.ExtraSlice;
 use match_plan.{DecisionIdx, DecisionKind, DecisionNode}
-use matrix.{Matrix, Observation, Probe, Row}
+use matrix.{BitColumnState, IntColumnState, Matrix, Observation, Probe, Row}
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
 
@@ -22,6 +38,15 @@ impl:specialize Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
         let id? = DecisionIdx.new(nodes.len()) else { return error BodyErr.IndexOverflow; }
         nodes.try_push(node)!;
         id
+    }
+
+    fn same_path(*self, a: ExtraSlice, b: ExtraSlice) -> bool {
+        return false while a.len() != b.len();
+        let words = self.body.*.extra;
+        for i in 0usize..a.len_usize() {
+            return false while words.get(a.start_usize() + i) != words.get(b.start_usize() + i);
+        }
+        true
     }
 
     fn same_column(*self, a: Probe, b: Probe) -> bool {
@@ -39,11 +64,143 @@ impl:specialize Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
             let q? = b.pattern else { return false; }
             return false while self.body.*.pat_op(p) != self.body.*.pat_op(q);
         }
-        let words = self.body.*.extra;
-        for i in 0usize..a.path.len_usize() {
-            return false while words.get(a.path.start_usize() + i) != words.get(b.path.start_usize() + i);
+        self.same_path(a.path, b.path)
+    }
+
+    fn current_int_remaining(
+        *self,
+        path: ExtraSlice,
+        scope: usize,
+        domain: IntDomain,
+    ) -> !AllocErr IntervalSet<.A = A, .allocator = alloc> {
+        var i = self.int_states.len();
+        while i > 0usize {
+            i -= 1usize;
+            let entry = self.int_states.get_ref(i).unwrap();
+            if entry.scope.* == scope and entry.domain.* == domain and self.same_path(entry.path.*, path) {
+                return entry.remaining.try_clone();
+            }
         }
-        true
+        IntervalSet<.A = A, .allocator = alloc>.try_full(domain)
+    }
+
+    fn current_bit_remaining(
+        *self,
+        path: ExtraSlice,
+        scope: usize,
+        width: u32,
+    ) -> !AllocErr BitCubeSet<.A = A, .allocator = alloc> {
+        var i = self.bit_states.len();
+        while i > 0usize {
+            i -= 1usize;
+            let entry = self.bit_states.get_ref(i).unwrap();
+            if entry.scope.* == scope and entry.width.* == width and self.same_path(entry.path.*, path) {
+                return entry.remaining.try_clone();
+            }
+        }
+        BitCubeSet<.A = A, .allocator = alloc>.try_full(width)
+    }
+
+    fn probe_bit_cube(*self, probe: Probe) -> ?BitCube {
+        return null while probe.bit_width == 0u32;
+        let pat = probe.pattern?;
+        if probe.bit_is_slice {
+            extract_slice_bit_cube(
+                self.body.*,
+                probe.bit_width,
+                probe.bit_slice_lo,
+                probe.bit_slice_hi,
+                pat,
+                self.domain_evidence.bit_terms.*,
+            )
+        } else {
+            extract_full_bit_cube(self.body.*, probe.bit_width, pat, self.domain_evidence.bit_terms.*)
+        }
+    }
+
+    -- Look past leading pure `bind_and_jump` probes in a row to detect
+    -- immediately contradicted integer-interval or `BitVec<N>` constraints
+    -- before emitting dead observations or useless tests.
+    fn row_is_contradicted(*self, head: ?usize) -> !AllocErr bool {
+        var cur = head;
+        var steps = 0usize;
+        var bit_origin: ?Tuple<ExtraSlice, usize, u32> = null;
+        var combined_cube: ?BitCube = null;
+
+        while cur is idx? do {
+            break while steps >= 64usize;
+            steps += 1usize;
+            let probe = self.probes.get(idx).unwrap();
+            break while probe.choice;
+
+            probe.kind match {
+                .bind_and_jump => {
+                    cur = probe.next;
+                },
+                .guard => {
+                    if probe.pattern.is_some() {
+                        if probe.int_domain is dom? do {
+                            if probe.int_guard_local is obs? do {
+                                if ExprId.new(probe.value.as(u32)) is cond? do {
+                                    let gset =
+                                        try_extract_int_guard_set(
+                                            self.body.*,
+                                            dom,
+                                            obs,
+                                            cond,
+                                            self.domain_evidence.int_terms.*,
+                                            0usize,
+                                        )!;
+                                    if gset is ivs? do {
+                                        let rem =
+                                            self.current_int_remaining(probe.domain_path, probe.domain_scope, dom)!;
+                                        return true while not rem.intersects_set(ivs.ref);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    break;
+                },
+                .test_literal => {
+                    if probe.bit_width > 0u32 {
+                        if self.probe_bit_cube(probe) is cube? do {
+                            if bit_origin is (op, os, ow)? do {
+                                if ow == probe.bit_width and os == probe.domain_scope and self.same_path(op, probe.domain_path) {
+                                    let prev = combined_cube.unwrap();
+                                    let merged? = prev.intersect(cube) else { return true; }
+                                    combined_cube = merged;
+                                } else {
+                                    break;
+                                }
+                            } else {
+                                bit_origin = (probe.domain_path, probe.domain_scope, probe.bit_width);
+                                combined_cube = cube;
+                            }
+                            cur = probe.next;
+                            continue;
+                        }
+                    } else if probe.int_domain is dom? do {
+                        if probe.pattern is pat? do {
+                            if extract_pat_int_key(self.body.*, dom, pat, self.domain_evidence.int_terms.*) is k? do {
+                                let rem = self.current_int_remaining(probe.domain_path, probe.domain_scope, dom)!;
+                                return true while not rem.intersects_interval(IntInterval.point(k));
+                            }
+                        }
+                    }
+                    break;
+                },
+                _ => break,
+            }
+        }
+
+        if bit_origin is (op, os, ow)? do {
+            if combined_cube is cube? do {
+                let rem = self.current_bit_remaining(op, os, ow)!;
+                return true while not rem.intersects_cube(cube);
+            }
+        }
+        false
     }
 
     fn branch(
@@ -151,9 +308,94 @@ impl:specialize Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
         cases
     }
 
+    fn dispatch_bitvec_literal(
+        *self,
+        rows: Slice<Row>,
+        probe: Probe,
+        cube: BitCube,
+        depth: usize,
+    ) -> ![AllocErr, BodyErr] DecisionIdx {
+        let first = rows[0usize].*;
+        let rem = self.current_bit_remaining(probe.domain_path, probe.domain_scope, probe.bit_width)!;
+
+        if not rem.intersects_cube(cube) {
+            return self.compile(rows.subslice_from(1usize).unwrap(), depth + 1usize);
+        }
+
+        var next = Vec<Row, .A = A, .allocator = alloc>.new();
+        next.try_push(Row { arm: first.arm, head: probe.next })!;
+        for i in 1usize..rows.len() {
+            next.try_push(rows[i].*)!;
+        }
+
+        -- Tautology on the remaining uncovered bit-cube set: no runtime test or
+        -- unreachable `.fail` fallback is needed.
+        if rem.is_covered_by(cube) {
+            return self.compile(next.as_slice(), depth + 1usize);
+        }
+
+        let yes_rem = rem.try_intersect_cube(cube)!;
+        self
+            .bit_states
+            .try_push(
+                BitColumnState<A, alloc> {
+                    path: probe.domain_path,
+                    scope: probe.domain_scope,
+                    width: probe.bit_width,
+                    remaining: yes_rem,
+                },
+            )!;
+        let yes_res = self.compile(next.as_slice(), depth + 1usize);
+        let _ = self.bit_states.pop();
+        let yes = yes_res!;
+
+        let no_rem_opt = rem.try_subtract_cube(cube, self.fuel)!;
+        let no = if no_rem_opt is no_rem? do {
+            self
+                .bit_states
+                .try_push(
+                    BitColumnState<A, alloc> {
+                        path: probe.domain_path,
+                        scope: probe.domain_scope,
+                        width: probe.bit_width,
+                        remaining: no_rem,
+                    },
+                )!;
+            let no_res = self.compile(rows.subslice_from(1usize).unwrap(), depth + 1usize);
+            let _ = self.bit_states.pop();
+            no_res!
+        } else {
+            self.compile(rows.subslice_from(1usize).unwrap(), depth + 1usize)!
+        }
+
+        self
+            .emit(
+                DecisionNode {
+                    kind: .test_literal,
+                    path: probe.path,
+                    pattern: probe.pattern,
+                    value: probe.value,
+                    yes: yes,
+                    no: no,
+                },
+            )
+    }
+
     fn dispatch(*self, rows: Slice<Row>, column: Probe, depth: usize) -> ![AllocErr, BodyErr] DecisionIdx {
+        if column.kind == DecisionKind.test_literal and column.bit_width > 0u32 {
+            if self.probe_bit_cube(column) is cube? do {
+                return self.dispatch_bitvec_literal(rows, column, cube, depth);
+            }
+        }
+
         if self.observed(column) is prior? do {
             return self.branch(rows, column, prior.key, depth);
+        }
+
+        if column.kind == DecisionKind.test_literal {
+            if column.int_domain is dom? do {
+                return self.dispatch_int_literals(rows, column, dom, depth);
+            }
         }
 
         let cases = self.live_cases(rows, column, depth)!;
@@ -218,6 +460,97 @@ impl:specialize Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
         fallback.unwrap()
     }
 
+    fn dispatch_int_literals(
+        *self,
+        rows: Slice<Row>,
+        column: Probe,
+        dom: IntDomain,
+        depth: usize,
+    ) -> ![AllocErr, BodyErr] DecisionIdx {
+        var rem = self.current_int_remaining(column.domain_path, column.domain_scope, dom)!;
+        let raw_cases = self.live_cases(rows, column, depth)!;
+        var cases = Vec<Probe, .A = A, .allocator = alloc>.new();
+        var targets = Vec<DecisionIdx, .A = A, .allocator = alloc>.new();
+
+        for i in 0usize..raw_cases.len() {
+            let c = raw_cases.get(i).unwrap();
+            let key_opt: ?u128 = if c.pattern is pat? do {
+                extract_pat_int_key(self.body.*, dom, pat, self.domain_evidence.int_terms.*)
+            } else {
+                null
+            }
+            if key_opt is k? do {
+                let pt = IntInterval.point(k);
+                continue while not rem.intersects_interval(pt);
+                let single = IntervalSet<.A = A, .allocator = alloc>.try_single(pt)!;
+                self
+                    .int_states
+                    .try_push(
+                        IntColumnState<A, alloc> {
+                            path: column.domain_path,
+                            scope: column.domain_scope,
+                            domain: dom,
+                            remaining: single,
+                        },
+                    )!;
+                let t_res = self.branch(rows, column, c.value, depth);
+                let _ = self.int_states.pop();
+                let target = t_res!;
+                cases.try_push(c)!;
+                targets.try_push(target)!;
+                rem = rem.try_subtract_interval(pt)!;
+            } else {
+                let target = self.branch(rows, column, c.value, depth)!;
+                cases.try_push(c)!;
+                targets.try_push(target)!;
+            }
+        }
+
+        if cases.is_empty() {
+            return self.branch(rows, column, null, depth);
+        }
+
+        var fallback: ?DecisionIdx = null;
+        if not rem.is_empty() {
+            self
+                .int_states
+                .try_push(
+                    IntColumnState<A, alloc> {
+                        path: column.domain_path,
+                        scope: column.domain_scope,
+                        domain: dom,
+                        remaining: rem,
+                    },
+                )!;
+            let fb_res = self.branch(rows, column, null, depth);
+            let _ = self.int_states.pop();
+            fallback = fb_res!;
+        }
+
+        var n = cases.len();
+        if fallback.is_none() {
+            n -= 1usize;
+            fallback = targets.get(n).unwrap();
+        }
+        while n > 0usize {
+            n -= 1usize;
+            let probe = cases.get(n).unwrap();
+            fallback =
+                self
+                    .emit(
+                        DecisionNode {
+                            kind: .test_literal,
+                            path: probe.path,
+                            pattern: probe.pattern,
+                            value: probe.value,
+                            yes: targets.get(n).unwrap(),
+                            no: fallback,
+                        },
+                    )!;
+        }
+        fallback.unwrap()
+    }
+
     fn compile(*self, rows: Slice<Row>, depth: usize) -> ![AllocErr, BodyErr] DecisionIdx {
         self.burn(depth)!;
         if rows.is_empty() {
@@ -255,6 +588,11 @@ impl:specialize Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
             }
         }
 
+        let dead_row = self.row_is_contradicted(first.head)!;
+        if dead_row {
+            return self.compile(rows.subslice_from(1usize).unwrap(), depth + 1usize);
+        }
+
         let probe = self.probes.get(index).unwrap();
         if probe.kind == DecisionKind.switch_tag or probe.kind == DecisionKind.test_literal {
             return self.dispatch(rows, probe, depth);
@@ -264,6 +602,73 @@ impl:specialize Matrix<A, alloc> where A :- Allocator, quote alloc: lift *A {
         next.try_push(Row { arm: first.arm, head: probe.next })!;
         for i in 1usize..rows.len() {
             next.try_push(rows[i].*)!;
+        }
+
+        if probe.kind == DecisionKind.guard and probe.pattern.is_some() {
+            if probe.int_domain is dom? do {
+                if probe.int_guard_local is obs? do {
+                    if ExprId.new(probe.value.as(u32)) is cond? do {
+                        let gset_opt =
+                            try_extract_int_guard_set(
+                                self.body.*,
+                                dom,
+                                obs,
+                                cond,
+                                self.domain_evidence.int_terms.*,
+                                0usize,
+                            )!;
+                        if gset_opt is gset? do {
+                            let rem = self.current_int_remaining(probe.domain_path, probe.domain_scope, dom)!;
+                            if not rem.intersects_set(gset.ref) {
+                                return self.compile(rows.subslice_from(1usize).unwrap(), depth + 1usize);
+                            }
+                            if rem.is_subset_of(gset.ref) {
+                                return self.compile(next.as_slice(), depth + 1usize);
+                            }
+                            let yes_rem = rem.try_intersect_set(gset.ref)!;
+                            let no_rem = rem.try_subtract_set(gset.ref)!;
+                            self
+                                .int_states
+                                .try_push(
+                                    IntColumnState<A, alloc> {
+                                        path: probe.domain_path,
+                                        scope: probe.domain_scope,
+                                        domain: dom,
+                                        remaining: yes_rem,
+                                    },
+                                )!;
+                            let yes_res = self.compile(next.as_slice(), depth + 1usize);
+                            let _ = self.int_states.pop();
+                            let yes = yes_res!;
+
+                            self
+                                .int_states
+                                .try_push(
+                                    IntColumnState<A, alloc> {
+                                        path: probe.domain_path,
+                                        scope: probe.domain_scope,
+                                        domain: dom,
+                                        remaining: no_rem,
+                                    },
+                                )!;
+                            let no_res = self.compile(rows.subslice_from(1usize).unwrap(), depth + 1usize);
+                            let _ = self.int_states.pop();
+                            let no = no_res!;
+                            return self
+                                .emit(
+                                    DecisionNode {
+                                        kind: probe.kind,
+                                        pattern: probe.pattern,
+                                        path: probe.path,
+                                        value: probe.value,
+                                        yes: yes,
+                                        no: no,
+                                    },
+                                );
+                        }
+                    }
+                }
+            }
         }
 
         let yes = self.compile(next.as_slice(), depth + 1usize)!;

@@ -716,3 +716,104 @@ test aarch64_tier0_certified_rule_pool_and_cross_arch_gating {
     let ebest = eplan.chosen_nodes.get(eg.find(eand.class_id).index()).unwrap().unwrap();
     std.panic.assert_eq(eg.node_row(ebest).unwrap().sub_op, AeSubOp.bit_andn);
 }
+
+test live_rule_pool_drives_aegraph_egglog_and_flow_bridges {
+    var sem_pool = luna_pool.SemanticPool.new();
+    let u64_ty = luna_pool.TypeId.from_term(sem_pool.ref, luna_pool.TermId.ty_u64).unwrap();
+
+    -- 1. Empty RulePool MUST suppress pool-gated rewrites (`bit_andn`, `int_madd`, `int_urem -> bit_and`).
+    let empty_pool = RulePool.new(IsaFeatureMask.AARCH64_BASELINE);
+    let empty_mask = empty_pool.activation_mask();
+    std.panic.assert_eq(empty_mask.bits, 0u32);
+
+    var ae_empty =
+        aegraph.AeGraph.new(.max_nodes = 128u32, .active_features = IsaFeatureMask.AARCH64_BASELINE, .rule_mask = empty_mask);
+    let ex0 = ae_empty.try_add_param(u64_ty, 1u64)! { _ => std.panic.panic("ex0") }
+    let ey0 = ae_empty.try_add_param(u64_ty, 2u64)! { _ => std.panic.panic("ey0") }
+    let ez0 = ae_empty.try_add_param(u64_ty, 3u64)! { _ => std.panic.panic("ez0") }
+    let mul0 = ae_empty.try_add_binary(.int_binary, .int_mul, u64_ty, ex0, ey0)! { _ => std.panic.panic("mul0") }
+    let madd0 = ae_empty.try_add_binary(.int_binary, .int_add, u64_ty, mul0, ez0)! { _ => std.panic.panic("madd0") }
+    std.panic.assert_eq(ae_empty.pool_rules_fired, 0u32);
+    std.panic.assert(ae_empty.row(ae_empty.best_of(madd0).unwrap()).unwrap().sub_op != AeSubOp.int_madd);
+
+    -- 2. Verified AArch64 RulePool activates `int_madd`, `bit_andn`, `bit_bextr`, `bit_sbfx`, `bit_extr`
+    --    and strictly reduces extracted cost!
+    let arm_pool = build_phase1_certified_rule_pool(IsaFeatureMask.AARCH64_BASELINE).unwrap();
+    std.panic.assert(arm_pool.allows_rewrite(.int_add, .int_madd));
+    std.panic.assert(arm_pool.allows_rewrite(.bit_and, .bit_andn));
+    std.panic.assert(not arm_pool.allows_rewrite(.bit_and, .bit_blsr));
+    let arm_mask = arm_pool.activation_mask();
+
+    var ae_arm =
+        aegraph.AeGraph.new(.max_nodes = 128u32, .active_features = IsaFeatureMask.AARCH64_BASELINE, .rule_mask = arm_mask);
+    let ax = ae_arm.try_add_param(u64_ty, 1u64)! { _ => std.panic.panic("ax") }
+    let ay = ae_arm.try_add_param(u64_ty, 2u64)! { _ => std.panic.panic("ay") }
+    let az = ae_arm.try_add_param(u64_ty, 3u64)! { _ => std.panic.panic("az") }
+    let amul = ae_arm.try_add_binary(.int_binary, .int_mul, u64_ty, ax, ay)! { _ => std.panic.panic("amul") }
+    let amadd = ae_arm.try_add_binary(.int_binary, .int_add, u64_ty, amul, az)! { _ => std.panic.panic("amadd") }
+    let abest = ae_arm.best_of(amadd).unwrap();
+    std.panic.assert_eq(ae_arm.row(abest).unwrap().sub_op, AeSubOp.int_madd);
+    std.panic.assert(ae_arm.best_cost_of(amadd).unwrap() < ae_empty.best_cost_of(madd0).unwrap());
+    std.panic.assert(ae_arm.pool_rules_fired >= 1u32);
+
+    -- 3. `egglog` live saturation with `try_run_bounded_saturation_with_pool` fires AArch64 `madd`
+    --    and x86-64 BMI1 `blsr` strictly per each pool's admitted certified rules!
+    var eg_arm = slotted.SlottedEGraph.new();
+    var db_arm = egglog.EgglogRelDb.new();
+    let zc = luna_base.Digest128.ZERO;
+    let ga = eg_arm.try_add_node(.const_term, .none, u64_ty, null, null, null, 1u64, 0u32, .p5, false, false, zc)! {
+        _ => std.panic.panic("ga"),
+    }
+    let gb = eg_arm.try_add_node(.const_term, .none, u64_ty, null, null, null, 2u64, 0u32, .p5, false, false, zc)! {
+        _ => std.panic.panic("gb"),
+    }
+    let gc = eg_arm.try_add_node(.const_term, .none, u64_ty, null, null, null, 3u64, 0u32, .p5, false, false, zc)! {
+        _ => std.panic.panic("gc"),
+    }
+    let gmul = eg_arm.try_add_node(.int_binary, .int_mul, u64_ty, ga, gb, null, 0u64, 0u32, .p5, false, false, zc)! {
+        _ => std.panic.panic("gmul"),
+    }
+    let gadd = eg_arm.try_add_node(.int_binary, .int_add, u64_ty, gmul, gc, null, 0u64, 0u32, .p5, false, false, zc)! {
+        _ => std.panic.panic("gadd"),
+    }
+    let sat_arm =
+        egglog.try_run_bounded_saturation_with_pool(eg_arm.ref, db_arm.ref, egglog.SaturationBudget.DEFAULT, arm_pool.ref)! {
+            _ => std.panic.panic("sat_arm"),
+        }
+    std.panic.assert(sat_arm.pool_rules_fired >= 1u32);
+    let plan_arm =
+        statewalk_dp.try_extract_statewalk_dp(eg_arm.ref, gadd.class_id, statewalk_dp.StatewalkExtractorConfig.AARCH64_DEFAULT)! {
+            _ => std.panic.panic("plan_arm"),
+        }
+    let best_arm = plan_arm.chosen_nodes.get(eg_arm.find(gadd.class_id).index()).unwrap().unwrap();
+    std.panic.assert_eq(eg_arm.node_row(best_arm).unwrap().sub_op, AeSubOp.int_madd);
+
+    -- 4. x86-64 BMI1 RulePool fires `blsr` (`x & (x - 1)`) and `andn` (`x & ~y`) live in `egglog`,
+    --    while NOT firing AArch64-only `int_madd`.
+    let bmi_pool = build_phase1_certified_rule_pool(bmi1_features()).unwrap();
+    std.panic.assert(bmi_pool.allows_rewrite(.bit_and, .bit_blsr));
+    std.panic.assert(not bmi_pool.allows_rewrite(.int_add, .int_madd));
+    var eg_x86 = slotted.SlottedEGraph.new();
+    var db_x86 = egglog.EgglogRelDb.new();
+    let xv = eg_x86.try_add_node(.const_term, .none, u64_ty, null, null, null, 7u64, 0u32, .p5, false, false, zc)! {
+        _ => std.panic.panic("xv"),
+    }
+    let c1 = eg_x86.try_add_const(u64_ty, 1u64)! { _ => std.panic.panic("c1") }
+    let xm1 = eg_x86.try_add_node(.int_binary, .int_sub, u64_ty, xv, c1, null, 0u64, 0u32, .p5, false, false, zc)! {
+        _ => std.panic.panic("xm1"),
+    }
+    let xblsr = eg_x86.try_add_node(.int_binary, .bit_and, u64_ty, xv, xm1, null, 0u64, 0u32, .p5, false, false, zc)! {
+        _ => std.panic.panic("xblsr"),
+    }
+    let sat_x86 =
+        egglog.try_run_bounded_saturation_with_pool(eg_x86.ref, db_x86.ref, egglog.SaturationBudget.DEFAULT, bmi_pool.ref)! {
+            _ => std.panic.panic("sat_x86"),
+        }
+    std.panic.assert(sat_x86.pool_rules_fired >= 1u32);
+    let plan_x86 =
+        statewalk_dp.try_extract_statewalk_dp(eg_x86.ref, xblsr.class_id, statewalk_dp.StatewalkExtractorConfig.DEFAULT)! {
+            _ => std.panic.panic("plan_x86"),
+        }
+    let best_x86 = plan_x86.chosen_nodes.get(eg_x86.find(xblsr.class_id).index()).unwrap().unwrap();
+    std.panic.assert_eq(eg_x86.node_row(best_x86).unwrap().sub_op, AeSubOp.bit_blsr);
+}

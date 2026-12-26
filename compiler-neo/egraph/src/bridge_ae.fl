@@ -10,7 +10,7 @@
     - 跨候选新实体化子表达式共享（`mat_memo -> ae_to_live_val` 持久化复用，如 `x / 10` 与 `x % 10` 共享魔数与 `mulhi`）；
     - 全程包裹 `Linear FlowTx` 事务与 `verify_flow_graph` 验真。
 -}
-use aegraph.{AeGraph, AeSubOp, DEFAULT_AE_MAX_NODES}
+use aegraph.{AeGraph, AeSubOp, CertifiedRuleMask, DEFAULT_AE_MAX_NODES}
 use bridge_materialize.{
     FlowRewriteStats,
     MAX_MATERIALIZE_DEPTH,
@@ -34,6 +34,7 @@ use bridge_materialize.{
 use builtin.math.bit_or;
 use errors.EGraphErr;
 use ids.AeNodeId;
+use superopt_rules.try_build_phase1_certified_rule_pool;
 use luna_base.deliver_domain_alloc;
 use luna_flow_ir.{
     FlowGraph,
@@ -1364,6 +1365,7 @@ fn try_apply_aegraph_body(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     max_nodes: u32,
     active_features: IsaFeatureMask,
+    rule_mask: ?CertifiedRuleMask,
 ) -> ![AllocErr, EGraphErr] FlowRewriteStats
 where
     A: Type,
@@ -1372,6 +1374,17 @@ where
     outcomes graph.mutate_outcomes(alloc),
 {
     var stats = FlowRewriteStats.ZERO;
+    let eff_rule_mask = if rule_mask is m? do {
+        m
+    } else {
+        let pool =
+            try_build_phase1_certified_rule_pool<.A = A, .alloc = alloc>(active_features)! {
+                AllocErr.OutOfMemory => return error AllocErr.OutOfMemory,
+                AllocErr.InvalidLayout => return error AllocErr.InvalidLayout,
+                _ => return error EGraphErr.InvalidNodeId,
+            }
+        pool.activation_mask()
+    }
     let n_regs = graph.region_count();
     var visited = Vec<bool, .A = A, .allocator = alloc>.try_with_capacity(n_regs)!;
     for _ in 0usize..n_regs {
@@ -1379,7 +1392,8 @@ where
     }
     let children = try_build_owner_child_index(graph)!;
     var ae =
-        AeGraph<.A = A, .allocator = alloc>.new(.max_nodes = max_nodes, .active_features = active_features);
+        AeGraph<.A = A, .allocator = alloc>
+            .new(.max_nodes = max_nodes, .active_features = active_features, .rule_mask = eff_rule_mask);
     var val_to_ae = ScopedU32ToAeMap<.A = A, .allocator = alloc>.new();
     var ae_to_live_val = ScopedDenseU32Map<.A = A, .allocator = alloc>.new();
     var val_to_const = ScopedU32ToU64Map<.A = A, .allocator = alloc>.new();
@@ -1440,14 +1454,16 @@ where
     verify_flow_graph(graph)! {
         _ => return error EGraphErr.InvalidNodeId,
     }
+    stats.pool_rules_fired = ae.pool_rules_fired;
     stats
 }
 
--- `-O1` 档真实原地改写入口：单遍支配树作用域 `AeGraph` + DR-0017 特性门禁 + `Linear FlowTx` + `verify_flow_graph`
+-- `-O1` 档真实原地改写入口：单遍支配树作用域 `AeGraph` + 活体 Tier-0 `RulePool` + DR-0017 特性门禁 + `Linear FlowTx` + `verify_flow_graph`
 pub fn try_apply_aegraph_to_flow(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     .max_nodes: u32 = DEFAULT_AE_MAX_NODES,
     .active_features: IsaFeatureMask = IsaFeatureMask.X86_64_BASELINE,
+    .rule_mask: ?CertifiedRuleMask = null,
 ) -> ![AllocErr, EGraphErr] FlowRewriteStats
 where
     A: Type,
@@ -1456,7 +1472,7 @@ where
     outcomes graph.mutate_outcomes(alloc),
 {
     let tx = graph.begin_tx();
-    let res = try_apply_aegraph_body(graph, max_nodes, active_features);
+    let res = try_apply_aegraph_body(graph, max_nodes, active_features, rule_mask);
     res match {
         stats! => {
             tx.commit(graph);
@@ -1473,6 +1489,7 @@ pub fn apply_aegraph_to_flow(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     .max_nodes: u32 = DEFAULT_AE_MAX_NODES,
     .active_features: IsaFeatureMask = IsaFeatureMask.X86_64_BASELINE,
+    .rule_mask: ?CertifiedRuleMask = null,
 ) -> !DecideAllocErr(alloc) !EGraphErr FlowRewriteStats
 where
     A: Type,
@@ -1483,6 +1500,11 @@ where
     deliver_domain_alloc<
         alloc>(
         EGraphErr,
-        try_apply_aegraph_to_flow(graph, .max_nodes = max_nodes, .active_features = active_features),
+        try_apply_aegraph_to_flow(
+            graph,
+            .max_nodes = max_nodes,
+            .active_features = active_features,
+            .rule_mask = rule_mask,
+        ),
     )
 }

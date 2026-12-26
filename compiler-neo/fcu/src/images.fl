@@ -286,6 +286,7 @@ impl:image_access Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
         -- inline table after growing the pool and image directory.
         -- Exclusive mount initialization before publication.
         self.decls.published.base.* = end;
+        self.decls.published.set_vector_storage(storage);
         unsafe { self.decls.storage.get_mut() }.base.* = end;
         unsafe { self.decls.storage.get_mut() }.vector_storage.* = storage;
     }

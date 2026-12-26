@@ -27,7 +27,7 @@ use mem2reg_promote.{
     try_remap_packet_inputs,
 }
 use mem2reg_scan.{collect_gamma_switch_arms, resolve_val}
-use mem2reg_snapshot.{lane_width_matches_ty, private_access}
+use mem2reg_snapshot.{is_sroa_projection_op, lane_width_matches_ty, private_access, sroa_projection_step}
 use ops.{FlowNodeFlags, FlowOpKind, SimdMemMode}
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
@@ -53,7 +53,7 @@ pure fn is_pad_safe_scalar_ty(ty: TypeId) -> bool {
         or .ty_f64
 }
 
--- 向上追踪 0 或多跳纯 `ptr_field` 链，返回 `(根值, 累计字节偏移)`
+-- 向上追踪 0 或多跳纯 `ptr_field` / 常量下标 `ptr_elem` 链，返回 `(根值, 累计字节偏移)`
 fn strip_ptr_field_chain(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     v: FlowValId,
@@ -65,25 +65,15 @@ where
 {
     var cur = v;
     var off: u32 = 0u32;
-    for _ in 0usize..8usize {
+    for _ in 0usize..16usize {
         return (cur, off) while not cur.is_node_out();
         let nid? = FlowNodeId.from_index(cur.slot_index()) else { return null; }
         let hot? = graph.hot_row(nid) else { return null; }
         return null while hot.flags.is_dead;
-        if
-            hot.op == .ptr_field
-                and hot.flags.is_packet
-                and not hot.flags.has_state_edge
-                and not hot.flags.is_volatile
-                and hot.flags.no_trap
-                and graph.env_of(nid).unwrap().is_empty()
-        {
-            let pkt? = graph.decode_packet(nid) else { return null; }
-            return null while pkt.val_in.len_usize() != 1usize or pkt.aux.len_usize() != 1usize;
-            let delta = graph.packet_aux(pkt, 0usize).unwrap();
+        if sroa_projection_step(graph, nid) is (base, delta)? do {
             let next_off? = off.checked_add(delta) else { return null; }
             off = next_off;
-            cur = graph.packet_val_in(pkt, 0usize).unwrap();
+            cur = base;
             continue;
         }
         return (cur, off);
@@ -230,23 +220,13 @@ where
 
     var pass: usize = 0usize;
     var changed = true;
-    while changed and pass < 4usize {
+    while changed and pass < 16usize {
         changed = false;
         pass += 1usize;
         for i in 0usize..n {
             continue while derived[i].*;
             let nid = FlowNodeId.from_index(i).unwrap();
-            let hot = graph.hot_row(nid).unwrap();
-            continue while hot.flags.is_dead
-                or hot.op != .ptr_field
-                or not hot.flags.is_packet
-                or hot.flags.has_state_edge
-                or hot.flags.is_volatile
-                or not hot.flags.no_trap
-                or not graph.env_of(nid).unwrap().is_empty();
-            let pkt? = graph.decode_packet(nid) else { continue; }
-            continue while pkt.val_in.len_usize() != 1usize or pkt.aux.len_usize() != 1usize;
-            let base? = graph.packet_val_in(pkt, 0usize) else { continue; }
+            let (base, _)? = sroa_projection_step(graph, nid) else { continue; }
             continue while not base.is_node_out() or base.slot_index() >= n;
             if derived[base.slot_index()].* {
                 derived.set(i, true);
@@ -289,7 +269,7 @@ where
             if hot.region.index() < in_catch.len() and in_catch[hot.region.index()].* {
                 return (false, null);
             }
-            if k == 0usize and hot.op == .ptr_field and derived[i].* {
+            if k == 0usize and is_sroa_projection_op(hot.op) and derived[i].* {
                 continue;
             }
             if

@@ -8,8 +8,8 @@
     - **Tier 2 (`tier2_trusted_host`)**：仅当工程显式白名单授权（`tier2_authorized == true`）才允许加载；
     - 所有规则强制满足目标特性子集检查（DR-0017：`rule.target_features ⊆ active_features`）。
 -}
-use aegraph.AeSubOp;
-use builtin.math.bit_and;
+use aegraph.{AeSubOp, CertifiedRuleMask}
+use builtin.math.{bit_and, bit_or}
 use errors.RulePkgErr;
 use luna_base.{Digest128, Digest256, SymId, deliver_domain_alloc}
 use luna_pipeline.{IsaFeatureMask, PluginTrustTier, RulePkgId, SandboxLimits}
@@ -114,6 +114,39 @@ where
     pub fn package_count(*self) -> usize = self.packages.len();
 
     pub fn rule_count(*self) -> usize = self.rules.len();
+
+    pub fn rules_slice(*self) -> &self Slice<DeclarativeRule> = self.rules.as_slice();
+
+    pub fn allows_rewrite(*self, match_op: AeSubOp, replace_op: AeSubOp) -> bool
+    where
+        outcomes read(self'reach),
+    {
+        for i in 0usize..self.rules.len() {
+            let r? = self.rules.get(i) else { continue; }
+            continue while r.match_op.code() != match_op.code() or r.replace_op.code() != replace_op.code();
+            let cert? = r.cert else { continue; }
+            if features_supported(cert.target_features, self.active_features.*) {
+                return true;
+            }
+        }
+        false
+    }
+
+    -- Compile all admitted, DR-0017-verified rules in this pool into an O(1)
+    -- activation mask consumed live by `AeGraph`, `egglog`, and FlowIR bridges.
+    pub fn activation_mask(*self) -> CertifiedRuleMask
+    where
+        outcomes read(self'reach),
+    {
+        var bits = 0u32;
+        for i in 0usize..self.rules.len() {
+            let r? = self.rules.get(i) else { continue; }
+            let cert? = r.cert else { continue; }
+            continue while not features_supported(cert.target_features, self.active_features.*);
+            bits = bit_or(bits, CertifiedRuleMask.bit_for_pair(r.match_op, r.replace_op));
+        }
+        CertifiedRuleMask { bits: bits }
+    }
 
     -- 校验并准入规则包描述符（含 Tier-2 白名单、DR-0017 特性超集与 Tier-1 沙箱遥测门禁）
     pub fn try_load_package(

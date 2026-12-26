@@ -10,7 +10,7 @@ use luna_hir.{FileHir, HirOwnerRecord}
 use luna_pool.{NominalKind, TermId, TypeLayout}
 use std.mem.{AllocErr, Allocator, Box}
 use std.prelude.*;
-use std.sync.{Send, Sync}
+use std.sync.{AtomicUsize, Send, Sync}
 use synth.SynthDefinition;
 use verify_summary.FnVerificationSummary;
 
@@ -93,6 +93,7 @@ struct DeclColumns {
     base: u32,
     headers: Vec<Box<headers.Row>>,
     retired: Vec<Box<headers.Row>>,
+    header_pages: Vec<Vec<AtomicUsize>>,
     vector_storage: ?DeclId = null,
     synth: Vec<SynthDefinition>,
     generated: Vec<synth.Generated>,
@@ -124,6 +125,7 @@ impl DeclColumns {
             base: 0u32,
             headers: Vec<Box<headers.Row>>.new(),
             retired: Vec<Box<headers.Row>>.new(),
+            header_pages: Vec<Vec<AtomicUsize>>.new(),
             synth: Vec<SynthDefinition>.new(),
             generated: Vec<synth.Generated>.new(),
             meta: Vec<DeclMeta>.new(),

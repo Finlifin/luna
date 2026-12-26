@@ -10,6 +10,7 @@ use graph.FlowGraph;
 use ids.{FlowNodeId, FlowRegionId, FlowValId, StateChainId}
 use luna_pool.{TermId, TypeId}
 use mem2reg_snapshot.{
+    is_sroa_projection_op,
     lane_width_matches_ty,
     private_access,
     private_scalar_bytes,
@@ -490,7 +491,7 @@ where
                 or hot.flags.is_packet
                 or hot.flags.is_volatile
                 or hot.data <= 1u64
-                or hot.data > 128u64
+                or hot.data > 256u64
                 or not graph.env_of(id).unwrap().is_empty();
             objs.try_push(SlotNode { slot: id, size: hot.data.as(u32) })!;
         }
@@ -723,7 +724,7 @@ where
                 objs[i].valid.* = false;
                 continue;
             }
-            if hot.op == .ptr_field and owners[ni].* == i and offsets[ni].* < obj.size {
+            if is_sroa_projection_op(hot.op) and owners[ni].* == i and offsets[ni].* < obj.size {
                 continue;
             }
             let (disp, width)? = private_access(graph, hot.op, pkt) else {

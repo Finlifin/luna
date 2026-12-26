@@ -37,10 +37,81 @@ struct FieldRead {
 
 derive Clone, Copy for FieldRead;
 
--- Index constant field paths once. Keep the base slot on each object
--- to distinguish whole-object transfers from derived addresses.
--- A projection whose base has not been indexed (including a forward edge
--- left by graph splicing) invalidates the object in the use scan below.
+-- Resolve a pure constant integer node (`const_int`) to its raw u64 value.
+fn sroa_const_int_of(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    v: FlowValId,
+) -> ?u64
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    return null while not v.is_node_out();
+    let nid = FlowNodeId.from_index(v.slot_index())?;
+    let hot = graph.hot_row(nid)?;
+    return null while hot.flags.is_dead or hot.flags.is_packet or hot.op != .const_int;
+    hot.data
+}
+
+-- Resolve a single pure constant-offset pointer derivation (`ptr_field` or
+-- constant-index `ptr_elem`) to `(base_val, non_negative_byte_delta)`.
+fn sroa_projection_step(
+    graph: *FlowGraph<.A = A, .allocator = alloc>,
+    nid: FlowNodeId,
+) -> ?Tuple<FlowValId, u32>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+{
+    let hot = graph.hot_row(nid)?;
+    return null while hot.flags.is_dead
+        or not hot.flags.is_packet
+        or hot.flags.has_state_edge
+        or hot.flags.is_volatile
+        or not hot.flags.no_trap
+        or not graph.env_of(nid)?.is_empty();
+    let pkt = graph.decode_packet(nid)?;
+    return null while pkt.val_out_tys.len_usize() != 1usize;
+    hot.op match {
+        .ptr_field => {
+            return null while pkt.val_in.len_usize() != 1usize or pkt.aux.len_usize() != 1usize;
+            let base = graph.packet_val_in(pkt, 0usize)?;
+            let delta = graph.packet_aux(pkt, 0usize)?;
+            (base, delta)
+        },
+        .ptr_elem => {
+            return null while pkt.val_in.len_usize() != 2usize
+                or (pkt.aux.len_usize() != 1usize and pkt.aux.len_usize() != 2usize);
+            let base = graph.packet_val_in(pkt, 0usize)?;
+            let idx_v = graph.packet_val_in(pkt, 1usize)?;
+            let idx_raw = sroa_const_int_of(graph, idx_v)?;
+            let idx = idx_raw'bitvec.as(i64);
+            return null while idx < 0i64;
+            let scale = graph.packet_aux(pkt, 0usize)?.as(i64);
+            let disp = if pkt.aux.len_usize() == 2usize {
+                graph.packet_aux(pkt, 1usize)?'bitvec.as(i32).as(i64)
+            } else {
+                0i64
+            }
+            let scaled = idx.checked_mul(scale)?;
+            let step = scaled.checked_add(disp)?;
+            return null while step < 0i64 or step > u32.MAX.as(i64);
+            (base, step.as(u32))
+        },
+        _ => null,
+    }
+}
+
+pure fn is_sroa_projection_op(op: FlowOpKind) -> bool =
+    op.code() == FlowOpKind.ptr_field.code() or op.code() == FlowOpKind.ptr_elem.code();
+
+-- Index multi-level constant field and fixed-array element paths once. Keep
+-- the base slot on each object to distinguish whole-object transfers from
+-- derived addresses. A projection whose base has not been indexed (including
+-- dynamic indices or forward edges left by graph splicing) invalidates the
+-- object in the use scan below.
 fn projection_offsets(
     graph: *FlowGraph<.A = A, .allocator = alloc>,
     owners: *Vec<?usize, .A = A, .allocator = alloc>,
@@ -56,35 +127,23 @@ where
         offsets.try_push(0u32)!;
     }
 
-    -- Bounded fixpoint handles chained `ptr_field`s even when graph splicing
-    -- leaves a derived projection at a smaller node index than its base.
+    -- Bounded fixpoint handles arbitrarily nested `ptr_field` and constant-index
+    -- `ptr_elem` chains (up to 16 levels) even when graph splicing leaves a
+    -- derived projection at a smaller node index than its base.
     var pass: usize = 0usize;
     var changed = true;
-    while changed and pass < 4usize {
+    while changed and pass < 16usize {
         changed = false;
         pass += 1usize;
         for i in 0usize..n {
             continue while owners.get(i).unwrap().is_some();
             let nid = FlowNodeId.from_index(i).unwrap();
-            let hot = graph.hot_row(nid).unwrap();
-            continue while hot.flags.is_dead
-                or hot.op != .ptr_field
-                or not hot.flags.is_packet
-                or hot.flags.has_state_edge
-                or hot.flags.is_volatile
-                or not hot.flags.no_trap
-                or not graph.env_of(nid).unwrap().is_empty();
-            let pkt? = graph.decode_packet(nid) else { continue; }
-            continue while pkt.val_in.len_usize() != 1usize
-                or pkt.aux.len_usize() != 1usize
-                or pkt.val_out_tys.len_usize() != 1usize;
-            let base? = graph.packet_val_in(pkt, 0usize) else { continue; }
+            let (base, delta)? = sroa_projection_step(graph, nid) else { continue; }
             continue while not base.is_node_out() or base.slot_index() >= n;
             let owner? = owners.get(base.slot_index()).unwrap() else { continue; }
-            let delta = graph.packet_aux(pkt, 0usize).unwrap();
 
             -- Negative offsets and unsigned overflow cannot wrap into a field.
-            let total = offsets.get(base.slot_index()).unwrap().saturating_add(delta);
+            let total? = offsets.get(base.slot_index()).unwrap().checked_add(delta) else { continue; }
             offsets.set(i, total);
             owners.set(i, owner);
             changed = true;
@@ -222,7 +281,8 @@ where
                     continue;
                 }
                 if
-                    hot.op == .ptr_field
+                    is_sroa_projection_op(hot.op)
+                        and k == 0usize
                         and owners[nid.index()].* == i
                         and offsets[nid.index()].* < copy.size
                 {
@@ -537,7 +597,7 @@ where
         if not hot.flags.is_packet {
             continue;
         }
-        if hot.op == .ptr_field and owners[id.index()].* == obj_idx {
+        if is_sroa_projection_op(hot.op) and owners[id.index()].* == obj_idx {
             dead_projs.try_push(id)!;
             accounted_refs += 1usize;
             continue;
@@ -677,7 +737,7 @@ where
                 or hot.flags.is_packet
                 or hot.flags.is_volatile
                 or hot.data <= 1u64
-                or hot.data > 128u64
+                or hot.data > 256u64
                 or not graph.env_of(id).unwrap().is_empty();
             objects.try_push(Object { slot: id, size: hot.data.as(u32) })!;
         }
@@ -753,7 +813,7 @@ where
                 objects[i].valid.* = false;
                 continue;
             }
-            if hot.op == .ptr_field and owners[id.index()].* == i and offsets[id.index()].* < obj.size {
+            if is_sroa_projection_op(hot.op) and owners[id.index()].* == i and offsets[id.index()].* < obj.size {
                 objects[i].projected.* = true;
                 uses.try_push(LaneUse { node: id, object: i, lane: null })!;
                 continue;

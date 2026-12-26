@@ -88,6 +88,101 @@ unsafe impl Send for AeSubOp {}
 
 unsafe impl Sync for AeSubOp {}
 
+-- Compact bitmask of Tier-0 `ProofCert`-admitted rewrite families extracted
+-- from a live `RulePool`. Zero-allocation `Copy` value shared by `AeGraph`,
+-- `egglog`, `bridge_ae`, and `bridge_statewalk`.
+pub struct CertifiedRuleMask {
+    pub bits: u32,
+}
+
+derive Clone, Copy, Eq, Debug for CertifiedRuleMask;
+
+unsafe impl Send for CertifiedRuleMask {}
+
+unsafe impl Sync for CertifiedRuleMask {}
+
+impl CertifiedRuleMask {
+    pub const EMPTY: Self = Self { bits: 0u32 }
+
+    pub const BIT_POW2_REM_MASK: u32 = 0x0001u32;
+    pub const BIT_REDUNDANT_MASK: u32 = 0x0002u32;
+    pub const BIT_BLSR: u32 = 0x0004u32;
+    pub const BIT_ANDN: u32 = 0x0008u32;
+    pub const BIT_BEXTR: u32 = 0x0010u32;
+    pub const BIT_SBFX: u32 = 0x0020u32;
+    pub const BIT_EXTR: u32 = 0x0040u32;
+    pub const BIT_INT_MADD: u32 = 0x0080u32;
+    pub const BIT_JSON_STOP_LUT: u32 = 0x0100u32;
+    pub const BIT_UTF8_ASCII_MSB: u32 = 0x0200u32;
+    pub const BIT_UTF8_CONT_CMP: u32 = 0x0400u32;
+    pub const BIT_RBIT: u32 = 0x0800u32;
+    pub const BIT_CLZ: u32 = 0x1000u32;
+    pub const BIT_CSEL: u32 = 0x2000u32;
+    pub const BIT_CSINC: u32 = 0x4000u32;
+
+    pub pure fn bit_for_pair(match_op: AeSubOp, replace_op: AeSubOp) -> u32 {
+        (match_op, replace_op) match {
+            (.int_urem, .bit_and) => Self.BIT_POW2_REM_MASK,
+            (.bit_and, .none) => Self.BIT_REDUNDANT_MASK,
+            (.bit_and, .bit_blsr) => Self.BIT_BLSR,
+            (.bit_and, .bit_andn) => Self.BIT_ANDN,
+            (.bit_and, .bit_bextr) => Self.BIT_BEXTR,
+            (.bit_sar, .bit_sbfx) => Self.BIT_SBFX,
+            (.bit_or, .bit_extr) => Self.BIT_EXTR,
+            (.int_add, .int_madd) => Self.BIT_INT_MADD,
+            (.bit_or, .simd_byte_lut) => Self.BIT_JSON_STOP_LUT,
+            (.bit_and, .cmov_select) => Self.BIT_UTF8_ASCII_MSB,
+            (.bit_and, .simd_byte_lut) => Self.BIT_UTF8_CONT_CMP,
+            (.bit_or, .bit_rbit) => Self.BIT_RBIT,
+            (.scalar_cmp, .bit_lzcnt) => Self.BIT_CLZ,
+            (.scalar_cmp, .cmov_select) => Self.BIT_CSEL,
+            (.int_add, .csinc_select) => Self.BIT_CSINC,
+            _ => 0u32,
+        }
+    }
+
+    pub pure fn for_features(f: IsaFeatureMask) -> Self {
+        var b = bit_or(Self.BIT_POW2_REM_MASK, Self.BIT_REDUNDANT_MASK);
+        if f.bmi1 {
+            b = bit_or(b, bit_or(Self.BIT_BLSR, bit_or(Self.BIT_ANDN, Self.BIT_BEXTR)));
+        }
+        if f.avx2 and f.ssse3 {
+            b = bit_or(b, Self.BIT_JSON_STOP_LUT);
+        }
+        if f.sse2 {
+            b = bit_or(b, bit_or(Self.BIT_UTF8_ASCII_MSB, Self.BIT_UTF8_CONT_CMP));
+        }
+        if f.neon {
+            b =
+                bit_or(
+                    b,
+                    bit_or(
+                        bit_or(Self.BIT_ANDN, Self.BIT_BEXTR),
+                        bit_or(
+                            bit_or(Self.BIT_SBFX, Self.BIT_EXTR),
+                            bit_or(
+                                bit_or(Self.BIT_INT_MADD, Self.BIT_JSON_STOP_LUT),
+                                bit_or(bit_or(Self.BIT_RBIT, Self.BIT_CLZ), bit_or(Self.BIT_CSEL, Self.BIT_CSINC)),
+                            ),
+                        ),
+                    ),
+                );
+        }
+        Self { bits: b }
+    }
+
+    pub pure fn has_pow2_rem_mask(self) -> bool = bit_and(self.bits, Self.BIT_POW2_REM_MASK) != 0u32;
+    pub pure fn has_redundant_mask(self) -> bool = bit_and(self.bits, Self.BIT_REDUNDANT_MASK) != 0u32;
+    pub pure fn has_bit_blsr(self) -> bool = bit_and(self.bits, Self.BIT_BLSR) != 0u32;
+    pub pure fn has_bit_andn(self) -> bool = bit_and(self.bits, Self.BIT_ANDN) != 0u32;
+    pub pure fn has_bit_bextr(self) -> bool = bit_and(self.bits, Self.BIT_BEXTR) != 0u32;
+    pub pure fn has_bit_sbfx(self) -> bool = bit_and(self.bits, Self.BIT_SBFX) != 0u32;
+    pub pure fn has_bit_extr(self) -> bool = bit_and(self.bits, Self.BIT_EXTR) != 0u32;
+    pub pure fn has_int_madd(self) -> bool = bit_and(self.bits, Self.BIT_INT_MADD) != 0u32;
+    pub pure fn union_with(self, other: Self) -> Self = Self { bits: bit_or(self.bits, other.bits) };
+    pub pure fn active_count(self) -> u32 = self.bits.count_ones();
+}
+
 pub pure fn pow2_shift_u64(v: u64) -> ?u32 {
     return null while v < 2u64 or bit_and(v, v - 1u64) != 0u64;
     v.trailing_zeros()
@@ -384,7 +479,9 @@ where
 {
     pub max_nodes: u32,
     pub active_features: IsaFeatureMask,
+    pub certified_rules: CertifiedRuleMask,
     pub rewrites_applied: u32,
+    pub pool_rules_fired: u32,
     pub hit_node_budget: bool,
     nodes: SoaVec<AeNodeHotRow, .A = A, .allocator = allocator>,
     gvn_entries: Vec<AeGvnEntry, .A = A, .allocator = allocator>,
@@ -426,11 +523,14 @@ where
     pub fn new(
         .max_nodes: u32 = DEFAULT_AE_MAX_NODES,
         .active_features: IsaFeatureMask = IsaFeatureMask.X86_64_BASELINE,
+        .rule_mask: ?CertifiedRuleMask = null,
     ) -> Self {
         Self {
             max_nodes: max_nodes,
             active_features: active_features,
+            certified_rules: rule_mask.unwrap_or(CertifiedRuleMask.for_features(active_features)),
             rewrites_applied: 0u32,
+            pool_rules_fired: 0u32,
             hit_node_budget: false,
             nodes: SoaVec<AeNodeHotRow, .A = A, .allocator = alloc>.new(),
             gvn_entries: Vec<AeGvnEntry, .A = A, .allocator = alloc>.new(),
@@ -983,6 +1083,26 @@ where
         }
     }
 
+    fn try_append_ternary_pure_opt(
+        *self,
+        sub: AeSubOp,
+        ty: TypeId,
+        lhs: AeNodeId,
+        rhs: AeNodeId,
+        extra: AeNodeId,
+    ) -> ?AeNodeId
+    where
+        outcomes self.mutate_outcomes(alloc),
+    {
+        if self.lookup_gvn(.int_binary, sub, ty, lhs, rhs, extra, 0u64) is hit? do {
+            return hit;
+        }
+        self.try_append_raw(.int_binary, sub, ty, lhs, rhs, extra, 0u64, null) match {
+            id! => id,
+            error _ => null,
+        }
+    }
+
     fn try_add_const_opt(*self, ty: TypeId, val: u64) -> ?AeNodeId
     where
         outcomes self.mutate_outcomes(alloc),
@@ -1061,6 +1181,35 @@ where
                 c_rhs == 0u64 => return lhs,
                 c_lhs == 0u64 => return rhs,
                 else => {},
+            }
+            -- Live RulePool AArch64 `madd` fusion: `a * b + c` or `c + a * b` -> `int_madd(a, b, c)`
+            if self.certified_rules.*.has_int_madd() {
+                let l_rep = self.best_of(lhs).unwrap_or(lhs);
+                if self.row(l_rep) is lr? do {
+                    if lr.sub_op.code() == AeSubOp.int_mul.code() {
+                        if lr.lhs is ma? do {
+                            if lr.rhs is mb? do {
+                                if self.try_append_ternary_pure_opt(.int_madd, ty, ma, mb, rhs) is fused? do {
+                                    self.pool_rules_fired.* += 1u32;
+                                    return fused;
+                                }
+                            }
+                        }
+                    }
+                }
+                let r_rep = self.best_of(rhs).unwrap_or(rhs);
+                if self.row(r_rep) is rr? do {
+                    if rr.sub_op.code() == AeSubOp.int_mul.code() {
+                        if rr.lhs is ma? do {
+                            if rr.rhs is mb? do {
+                                if self.try_append_ternary_pure_opt(.int_madd, ty, ma, mb, lhs) is fused? do {
+                                    self.pool_rules_fired.* += 1u32;
+                                    return fused;
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         let ty_mask? = type_all_ones_mask(ty) else { return null; }
@@ -1238,40 +1387,50 @@ where
             let sh_c? = self.try_add_const_opt(ty, sh_amt.as(u64)) else { return null; }
             return self.try_append_pure_opt(.bit_shr, ty, lhs, sh_c);
         }
+        return null while not self.certified_rules.*.has_pow2_rem_mask();
         let mask_c? = self.try_add_const_opt(ty, rv - 1u64) else { return null; }
-        self.try_append_pure_opt(.bit_and, ty, lhs, mask_c)
+        let res? = self.try_append_pure_opt(.bit_and, ty, lhs, mask_c) else { return null; }
+        self.pool_rules_fired.* += 1u32;
+        res
     }
 
-    -- DR-0017 守卫：对称匹配 BMI1 `blsr` (`x & (x - 1)`) 与 BMI1/AArch64 `andn`/`bic` (`x & ~y`, `x & (y ^ all_ones)`)
+    -- DR-0017 / RulePool 守卫：对称匹配 BMI1 `blsr` (`x & (x - 1)`) 与 BMI1/AArch64 `andn`/`bic` (`x & ~y`, `x & (y ^ all_ones)`)
     fn try_rewrite_bmi1_and_pair(
         *self,
         ty: TypeId,
         other: AeNodeId,
         cand_row: AeNodeHotRow,
         all_ones: ?u64,
+        allow_andn: bool,
         allow_blsr: bool,
     ) -> ?AeNodeId
     where
         outcomes self.mutate_outcomes(alloc),
     {
         let cl? = cand_row.lhs else { return null; }
-        if cand_row.sub_op.code() == AeSubOp.bit_not.code() {
-            return self.try_append_pure_opt(.bit_andn, ty, cl, other);
+        if allow_andn and cand_row.sub_op.code() == AeSubOp.bit_not.code() {
+            let res? = self.try_append_pure_opt(.bit_andn, ty, cl, other) else { return null; }
+            self.pool_rules_fired.* += 1u32;
+            return res;
         }
         let cr? = cand_row.rhs else { return null; }
         if allow_blsr and cand_row.sub_op.code() == AeSubOp.int_sub.code() {
             return null while cl.raw_u32() != other.raw_u32() or self.const_val_of(cr) != 1u64;
-            return self.try_append_pure_opt(.bit_blsr, ty, other, null);
+            let res? = self.try_append_pure_opt(.bit_blsr, ty, other, null) else { return null; }
+            self.pool_rules_fired.* += 1u32;
+            return res;
         }
-        if cand_row.sub_op.code() == AeSubOp.bit_xor.code() {
+        if allow_andn and cand_row.sub_op.code() == AeSubOp.bit_xor.code() {
             let xm? = self.const_val_of(cr) else { return null; }
             return null while all_ones != xm;
-            return self.try_append_pure_opt(.bit_andn, ty, cl, other);
+            let res? = self.try_append_pure_opt(.bit_andn, ty, cl, other) else { return null; }
+            self.pool_rules_fired.* += 1u32;
+            return res;
         }
         null
     }
 
-    -- 嵌套掩码融合 `((x & c1) & c2) => x & (c1 & c2)` 与 DR-0017 守卫 BMI1 `bextr` / AArch64 `ubfx`
+    -- 嵌套掩码融合 `((x & c1) & c2) => x & (c1 & c2)` 与 RulePool 守卫 BMI1 `bextr` / AArch64 `ubfx`
     fn try_rewrite_nested_and_or_bextr(
         *self,
         ty: TypeId,
@@ -1291,7 +1450,7 @@ where
             let cm? = self.try_add_const_opt(ty, combined) else { return null; }
             return self.try_append_pure_opt(.bit_and, ty, inner_x, cm);
         }
-        let has_bfx = self.active_features.*.bmi1 or self.active_features.*.neon;
+        let has_bfx = self.certified_rules.*.has_bit_bextr();
         return null while not has_bfx or lr.sub_op.code() != AeSubOp.bit_shr.code();
         let bit_len? = cont_low_mask_len(mask_c) else { return null; }
         let start_b? = self.const_val_of(inner_r) else { return null; }
@@ -1299,7 +1458,9 @@ where
         return null while start_b >= bw.as(u64);
         let ctrl = bit_or(start_b, bit_len.as(u64).wrapping_shl(8u32));
         let ctrl_c? = self.try_add_const_opt(ty, ctrl) else { return null; }
-        self.try_append_pure_opt(.bit_bextr, ty, inner_x, ctrl_c)
+        let res? = self.try_append_pure_opt(.bit_bextr, ty, inner_x, ctrl_c) else { return null; }
+        self.pool_rules_fired.* += 1u32;
+        res
     }
 
     fn try_rewrite_bit_and(
@@ -1327,16 +1488,16 @@ where
         let r_rep = self.best_of(rhs).unwrap_or(rhs);
         let l_row = self.row(l_rep);
         let r_row = self.row(r_rep);
-        let has_andn = self.active_features.*.bmi1 or self.active_features.*.neon;
-        let has_blsr = self.active_features.*.bmi1;
-        if has_andn {
+        let has_andn = self.certified_rules.*.has_bit_andn();
+        let has_blsr = self.certified_rules.*.has_bit_blsr();
+        if has_andn or has_blsr {
             if r_row is rr? do {
-                if self.try_rewrite_bmi1_and_pair(ty, l_rep, rr, all_ones, has_blsr) is hit? do {
+                if self.try_rewrite_bmi1_and_pair(ty, l_rep, rr, all_ones, has_andn, has_blsr) is hit? do {
                     return hit;
                 }
             }
             if l_row is lr? do {
-                if self.try_rewrite_bmi1_and_pair(ty, r_rep, lr, all_ones, has_blsr) is hit? do {
+                if self.try_rewrite_bmi1_and_pair(ty, r_rep, lr, all_ones, has_andn, has_blsr) is hit? do {
                     return hit;
                 }
             }
@@ -1429,17 +1590,59 @@ where
         let w64 = bw.as(u64);
         let lr? = l_row else { return null; }
         let rr? = r_row else { return null; }
-        return null while lr.sub_op.code() != AeSubOp.bit_shl.code()
-            or rr.sub_op.code() != AeSubOp.bit_shr.code();
-        let lx? = lr.lhs else { return null; }
-        let rx? = rr.lhs else { return null; }
-        return null while lx.raw_u32() != rx.raw_u32();
-        let lk? = lr.rhs else { return null; }
-        let rk? = rr.rhs else { return null; }
-        let kv? = self.const_val_of(lk) else { return null; }
-        let rv? = self.const_val_of(rk) else { return null; }
-        return null while kv == 0u64 or kv >= w64 or kv + rv != w64;
-        self.try_append_pure_opt(.bit_rotl, ty, lx, lk)
+        if lr.sub_op.code() == AeSubOp.bit_shl.code() and rr.sub_op.code() == AeSubOp.bit_shr.code() {
+            let lx? = lr.lhs else { return null; }
+            let rx? = rr.lhs else { return null; }
+            return null while lx.raw_u32() != rx.raw_u32();
+            let lk? = lr.rhs else { return null; }
+            let rk? = rr.rhs else { return null; }
+            let kv? = self.const_val_of(lk) else { return null; }
+            let rv? = self.const_val_of(rk) else { return null; }
+            return null while kv == 0u64 or kv >= w64 or kv + rv != w64;
+            return self.try_append_pure_opt(.bit_rotl, ty, lx, lk);
+        }
+        if self.certified_rules.*.has_bit_extr()
+            and lr.sub_op.code() == AeSubOp.bit_shr.code()
+            and rr.sub_op.code() == AeSubOp.bit_shl.code() {
+            let lx? = lr.lhs else { return null; }
+            let rx? = rr.lhs else { return null; }
+            return null while lx.raw_u32() != rx.raw_u32();
+            let lk? = lr.rhs else { return null; }
+            let rk? = rr.rhs else { return null; }
+            let kv? = self.const_val_of(lk) else { return null; }
+            let rv? = self.const_val_of(rk) else { return null; }
+            return null while kv == 0u64 or kv >= w64 or kv + rv != w64;
+            let res? = self.try_append_pure_opt(.bit_extr, ty, lx, lk) else { return null; }
+            self.pool_rules_fired.* += 1u32;
+            return res;
+        }
+        null
+    }
+
+    -- Live RulePool AArch64 `sbfx` signed bitfield extract: `((x << l) >>a r)` -> `bit_sbfx(x, ctrl)`
+    fn try_rewrite_bit_sar(*self, ty: TypeId, lhs: AeNodeId, c_rhs: ?u64) -> ?AeNodeId
+    where
+        outcomes self.mutate_outcomes(alloc),
+    {
+        return null while not self.certified_rules.*.has_bit_sbfx();
+        let r_amt? = c_rhs else { return null; }
+        let bw? = bit_width_of_ty(ty) else { return null; }
+        let w64 = bw.as(u64);
+        return null while r_amt == 0u64 or r_amt >= w64;
+        let l_rep = self.best_of(lhs).unwrap_or(lhs);
+        let lr? = self.row(l_rep) else { return null; }
+        return null while lr.sub_op.code() != AeSubOp.bit_shl.code();
+        let inner_x? = lr.lhs else { return null; }
+        let l_node? = lr.rhs else { return null; }
+        let l_amt? = self.const_val_of(l_node) else { return null; }
+        return null while l_amt == 0u64 or l_amt > r_amt;
+        let lsb = r_amt - l_amt;
+        let width = w64 - r_amt;
+        let ctrl = bit_or(lsb, width.wrapping_shl(8u32));
+        let ctrl_c? = self.try_add_const_opt(ty, ctrl) else { return null; }
+        let res? = self.try_append_pure_opt(.bit_sbfx, ty, inner_x, ctrl_c) else { return null; }
+        self.pool_rules_fired.* += 1u32;
+        res
     }
 
     fn try_rewrite_bit_xor(
@@ -1668,6 +1871,7 @@ where
             .bit_xor => self.try_rewrite_bit_xor(ty, l, r, c_lhs, c_rhs),
             .bit_and => self.try_rewrite_bit_and(ty, l, r, c_lhs, c_rhs),
             .bit_or => self.try_rewrite_bit_or(ty, l, r, c_lhs, c_rhs),
+            .bit_sar => self.try_rewrite_bit_sar(ty, l, c_rhs),
             _ => null,
         }
 

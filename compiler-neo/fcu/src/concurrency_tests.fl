@@ -931,3 +931,103 @@ test per_thread_pool_local_concurrent_chunks_dedup_and_deterministic_flimg {
     let _ = std.fs.remove_file(par_path.as_str());
     let _ = std.fs.remove_file(ser_path.as_str());
 }
+
+struct ReadContentionJob {
+    fc: *Fcu,
+    decl_count: u32,
+    rounds: usize,
+    gate: *Barrier,
+    checksum: *std.sync.AtomicU64,
+}
+
+unsafe impl Send for ReadContentionJob {}
+
+impl Task for ReadContentionJob {
+    fn run(self, worker: usize) -> Control {
+        let fc = self.fc;
+        var pt = PerThread<fc>.new(worker.as(u16));
+        let _ = self.gate.wait();
+        var acc = 0u64;
+        for r in 0usize..self.rounds {
+            var i = (worker * 17usize + r * 31usize) % self.decl_count.as(usize);
+            for step in 0usize..256usize {
+                let raw = ((i + step * 19usize) % self.decl_count.as(usize)).as(u32);
+                let id = luna_base.DeclId.new(raw).unwrap();
+                let meta = fc.decls.metadata(id).unwrap();
+                let sig = fc.decls.signature(id).unwrap();
+                let lay = fc.decls.layout(id).unwrap();
+                acc = acc.wrapping_add(meta.module.as(u64));
+                acc = acc.wrapping_add(sig.term().raw_u32().as(u64));
+                acc = acc.wrapping_add(lay.size);
+
+                -- Exercise both lock-free dense `UnitTable` (`sub == 0`) and sharded overflow (`sub != 0`).
+                let u_dense = AnalUnit.of(.decl_sig, raw);
+                let res_d = pt.ensure_unit(u_dense, |_p, u| value(u.id + 1u32)).unwrap();
+                std.panic.assert_eq(res_d.handle, raw + 1u32);
+
+                let u_sub = AnalUnit.new(AnalUnitKind.impl_bucket.code(), raw, .sub = (raw % 7u32 + 1u32).as(u16));
+                let res_s = pt.ensure_unit(u_sub, |_p, u| value(u.id + u.sub.as(u32))).unwrap();
+                std.panic.assert_eq(res_s.handle, raw + (raw % 7u32 + 1u32));
+                acc = acc.wrapping_add(res_d.handle.as(u64)).wrapping_add(res_s.handle.as(u64));
+            }
+            i += 1usize;
+        }
+        let _ = self.checksum.fetch_add(acc, .acq_rel);
+        Control.proceed
+    }
+}
+
+test lockfree_headers_and_unit_table_scale_across_16_workers {
+    let workers = 16usize;
+    let gate = Barrier.new(workers);
+    let checksum = std.sync.AtomicU64.new(0u64);
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let decl_count: u32 = 5000u32; -- crosses level 0 (4096) into level 1
+    let ty_i32 = luna_pool.TypeId.from_term(fc.ref.pool, luna_pool.TermId.ty_i32).unwrap();
+    for i in 0u32..decl_count {
+        let id = fc.ref.decls.add(.module = i % 13u32);
+        std.panic.assert_eq(id.raw_u32(), i);
+        std.panic.assert(fc.ref.decls.set_signature(id, ty_i32));
+        std
+            .panic
+            .assert(
+                fc
+                    .ref
+                    .decls
+                    .set_layout(
+                        id,
+                        luna_pool.TypeLayout {
+                            size: (i % 64u32 + 1u32).as(u64),
+                            align: 8u32,
+                            niche: .none,
+                            fields: luna_base.ExtraSlice.EMPTY,
+                            is_zst: false,
+                        },
+                        Slice<u64>.empty(),
+                    ),
+            );
+    }
+    std.panic.assert_eq(fc.ref.decls.len(), decl_count.as(usize));
+    std.panic.assert_eq(fc.ref.decls.first_local(), 0u32);
+
+    do {
+        var threads = ThreadPool<ReadContentionJob>.new(workers)! {
+            _ => std.panic.panic("worker startup"),
+        }
+        var group = TaskGroup<ReadContentionJob>.new();
+        for _ in 0usize..workers {
+            group
+                .push(
+                    ReadContentionJob {
+                        fc: fc.ref,
+                        decl_count: decl_count,
+                        rounds: 16usize,
+                        gate: gate.ref,
+                        checksum: checksum.ref,
+                    },
+                );
+        }
+        std.panic.assert_eq(threads.run(group).unwrap().completed(), workers);
+    }
+    std.panic.assert(checksum.load(.acquire) > 0u64);
+}

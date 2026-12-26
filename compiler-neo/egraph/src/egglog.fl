@@ -12,6 +12,7 @@
 -}
 use aegraph.{
     AeSubOp,
+    CertifiedRuleMask,
     bit_width_of_ty,
     cont_low_mask_len,
     eval_const_scalar_cmp,
@@ -37,6 +38,7 @@ use magic_div.{
     verify_magic_u32_edges,
     verify_magic_u64_edges,
 }
+use rule_loader.RulePool;
 use slotted.{AppliedId, ENodeRow, SlottedEGraph, SmallSlotMap}
 use std.mem.{AllocErr, Allocator, DefaultAllocator, realloc_effect}
 use std.prelude.*;
@@ -48,6 +50,7 @@ pub struct SaturationBudget {
     pub max_classes: u32,
     pub fuel_limit: u32,
     pub active_features: IsaFeatureMask = IsaFeatureMask.X86_64_BASELINE,
+    pub rule_mask: ?CertifiedRuleMask = null,
 }
 
 derive Clone, Copy, Eq, Debug for SaturationBudget;
@@ -63,6 +66,7 @@ impl SaturationBudget {
         max_classes: 16_384u32,
         fuel_limit: 2_000_000u32,
         active_features: IsaFeatureMask.X86_64_BASELINE,
+        rule_mask: null,
     }
 }
 
@@ -516,6 +520,7 @@ where
 pub struct SaturationReport {
     pub completed_iters: u16,
     pub rewrites_applied: u32,
+    pub pool_rules_fired: u32 = 0u32,
     pub fuel_spent: u32,
     pub saturated: bool,
     pub hit_budget: bool,
@@ -1050,7 +1055,8 @@ fn try_saturate_udiv_urem(
     row: ENodeRow,
     l_root: EClassId,
     eff_r: ?u64,
-) -> ![AllocErr, EGraphErr] u32
+    rules: CertifiedRuleMask,
+) -> ![AllocErr, EGraphErr] Tuple<u32, u32>
 where
     A: Type,
     requires A :- Allocator,
@@ -1061,26 +1067,28 @@ where
     let l_app = AppliedId { class_id: l_root, slots: row.lhs_slots }
     if eff_r == 1u64 {
         let target = if is_udiv { l_app } else { eg.try_add_const(row.ty, 0u64)! }
-        return try_union_if_distinct(eg, pc, p_app, target)!;
+        return (try_union_if_distinct(eg, pc, p_app, target)!, 0u32);
     }
-    let rv? = eff_r else { return 0u32; }
-    let bw? = bit_width_of_ty(row.ty) else { return 0u32; }
+    let rv? = eff_r else { return (0u32, 0u32); }
+    let bw? = bit_width_of_ty(row.ty) else { return (0u32, 0u32); }
     if pow2_shift_u64(rv) is sh_amt? do {
-        return 0u32 while sh_amt >= bw;
-        let target = if is_udiv {
+        return (0u32, 0u32) while sh_amt >= bw;
+        if is_udiv {
             let sh_c = eg.try_add_const(row.ty, sh_amt.as(u64))!;
-            try_add_pure_bin(eg, .bit_shr, row.ty, l_app, sh_c)!
-        } else {
-            let mask_c = eg.try_add_const(row.ty, rv - 1u64)!;
-            try_add_pure_bin(eg, .bit_and, row.ty, l_app, mask_c)!
+            let target = try_add_pure_bin(eg, .bit_shr, row.ty, l_app, sh_c)!;
+            return (try_union_if_distinct(eg, pc, p_app, target)!, 0u32);
         }
-        return try_union_if_distinct(eg, pc, p_app, target)!;
+        return (0u32, 0u32) while not rules.has_pow2_rem_mask();
+        let mask_c = eg.try_add_const(row.ty, rv - 1u64)!;
+        let target = try_add_pure_bin(eg, .bit_and, row.ty, l_app, mask_c)!;
+        let u = try_union_if_distinct(eg, pc, p_app, target)!;
+        return (u, u);
     }
-    return 0u32 while rv <= 1u64;
+    return (0u32, 0u32) while rv <= 1u64;
     let q_opt = try_build_unsigned_magic_quotient(eg, row.ty, bw, l_app, rv)!;
-    let q_app? = q_opt else { return 0u32; }
+    let q_app? = q_opt else { return (0u32, 0u32); }
     if is_udiv {
-        return try_union_if_distinct(eg, pc, p_app, q_app)!;
+        return (try_union_if_distinct(eg, pc, p_app, q_app)!, 0u32);
     }
     let d_app = eg.try_add_const(row.ty, rv)!;
     let prod_app = try_add_pure_bin(eg, .int_mul, row.ty, q_app, d_app)!;
@@ -1091,7 +1099,7 @@ where
         l_app
     }
     let rem_app = try_add_pure_bin(eg, .int_sub, row.ty, x_base, prod_app)!;
-    try_union_if_distinct(eg, pc, p_app, rem_app)!
+    (try_union_if_distinct(eg, pc, p_app, rem_app)!, 0u32)
 }
 
 fn try_saturate_sdiv_srem(
@@ -1171,7 +1179,7 @@ where
     added
 }
 
--- DR-0017 守卫：对称匹配 BMI1 `blsr` (`x & (x-1)`) 与 BMI1/AArch64 `andn`/`bic` (`x & ~y`, `x & (y ^ all_ones)`)
+-- DR-0017 / RulePool 守卫：对称匹配 BMI1 `blsr` (`x & (x-1)`) 与 BMI1/AArch64 `andn`/`bic` (`x & ~y`, `x & (y ^ all_ones)`)
 fn try_saturate_bmi1_and_side(
     eg: *SlottedEGraph<.A = A, .allocator = alloc>,
     pc: EClassId,
@@ -1180,6 +1188,7 @@ fn try_saturate_bmi1_and_side(
     other_app: AppliedId,
     side_root: EClassId,
     all_ones: ?u64,
+    allow_andn: bool,
     allow_blsr: bool,
 ) -> ![AllocErr, EGraphErr] u32
 where
@@ -1195,7 +1204,7 @@ where
         let snr = eg.node_row(snid).unwrap();
         cur = snr.next_in_class;
         let sl_c? = snr.lhs_class else { continue; }
-        if snr.sub_op.code() == AeSubOp.bit_not.code() {
+        if allow_andn and snr.sub_op.code() == AeSubOp.bit_not.code() {
             let y_app = AppliedId { class_id: eg.find(sl_c), slots: snr.lhs_slots }
             let andn_app = try_add_pure_bin(eg, .bit_andn, ty, y_app, other_app)!;
             added += try_union_if_distinct(eg, pc, p_app, andn_app)!;
@@ -1207,7 +1216,7 @@ where
                 or class_const_val(eg, sr_c) != 1u64;
             let blsr_app = try_add_pure_unary(eg, .bit_blsr, ty, other_app)!;
             added += try_union_if_distinct(eg, pc, p_app, blsr_app)!;
-        } else if snr.sub_op.code() == AeSubOp.bit_xor.code() {
+        } else if allow_andn and snr.sub_op.code() == AeSubOp.bit_xor.code() {
             let xm? = class_const_val(eg, sr_c) else { continue; }
             continue while all_ones != xm;
             let y_app = AppliedId { class_id: eg.find(sl_c), slots: snr.lhs_slots }
@@ -1221,7 +1230,7 @@ where
 fn try_saturate_bit_and(
     eg: *SlottedEGraph<.A = A, .allocator = alloc>,
     db: *EgglogRelDb<.A = A, .allocator = alloc>,
-    budget: SaturationBudget,
+    rules: CertifiedRuleMask,
     pc: EClassId,
     p_app: AppliedId,
     row: ENodeRow,
@@ -1229,7 +1238,7 @@ fn try_saturate_bit_and(
     r_root: EClassId,
     eff_l: ?u64,
     eff_r: ?u64,
-) -> ![AllocErr, EGraphErr] u32
+) -> ![AllocErr, EGraphErr] Tuple<u32, u32>
 where
     A: Type,
     requires A :- Allocator,
@@ -1237,6 +1246,7 @@ where
     outcomes eg.mutate_outcomes(alloc) and modify(db) and kill(db.bit_range_views()),
 {
     var added: u32 = 0u32;
+    var fired: u32 = 0u32;
     let l_app = AppliedId { class_id: l_root, slots: row.lhs_slots }
     let r_app = AppliedId { class_id: r_root, slots: row.rhs_slots }
     var mask_side: ?Tuple<u64, EClassId, AppliedId> = null;
@@ -1260,20 +1270,166 @@ where
                     umax: mask_c,
                 },
             )!;
-        if db.lookup_bit_range_canonical(eg, other_root) is lbr? do {
-            if bit_and(lbr.known_zero, inv_mask) == inv_mask {
-                added += try_union_if_distinct(eg, pc, p_app, other_app)!;
+        if rules.has_redundant_mask() {
+            if db.lookup_bit_range_canonical(eg, other_root) is lbr? do {
+                if bit_and(lbr.known_zero, inv_mask) == inv_mask {
+                    let u = try_union_if_distinct(eg, pc, p_app, other_app)!;
+                    added += u;
+                    fired += u;
+                }
             }
         }
-        if budget.active_features.bmi1 or budget.active_features.neon {
-            added += try_saturate_bmi1_bextr(eg, pc, p_app, row.ty, other_root, mask_c)!;
+        if rules.has_bit_bextr() {
+            let u = try_saturate_bmi1_bextr(eg, pc, p_app, row.ty, other_root, mask_c)!;
+            added += u;
+            fired += u;
         }
     }
-    if budget.active_features.bmi1 or budget.active_features.neon {
+    let allow_andn = rules.has_bit_andn();
+    let allow_blsr = rules.has_bit_blsr();
+    if allow_andn or allow_blsr {
         let all_ones = type_all_ones_mask(row.ty);
-        let allow_blsr = budget.active_features.bmi1;
-        added += try_saturate_bmi1_and_side(eg, pc, p_app, row.ty, l_app, r_root, all_ones, allow_blsr)!;
-        added += try_saturate_bmi1_and_side(eg, pc, p_app, row.ty, r_app, l_root, all_ones, allow_blsr)!;
+        let u1 = try_saturate_bmi1_and_side(eg, pc, p_app, row.ty, l_app, r_root, all_ones, allow_andn, allow_blsr)!;
+        let u2 = try_saturate_bmi1_and_side(eg, pc, p_app, row.ty, r_app, l_root, all_ones, allow_andn, allow_blsr)!;
+        added += u1 + u2;
+        fired += u1 + u2;
+    }
+    (added, fired)
+}
+
+-- Live RulePool AArch64 `madd` saturation: `a * b + c` or `c + a * b` -> `int_madd(a, b, c)`
+fn try_saturate_int_madd_side(
+    eg: *SlottedEGraph<.A = A, .allocator = alloc>,
+    pc: EClassId,
+    p_app: AppliedId,
+    ty: TypeId,
+    mul_root: EClassId,
+    acc_app: AppliedId,
+) -> ![AllocErr, EGraphErr] u32
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes eg.mutate_outcomes(alloc),
+{
+    let mcrow? = eg.class_row(mul_root) else { return 0u32; }
+    var added: u32 = 0u32;
+    var cur = mcrow.node_head;
+    while cur is mnid? do {
+        let mnr = eg.node_row(mnid).unwrap();
+        cur = mnr.next_in_class;
+        continue while mnr.sub_op.code() != AeSubOp.int_mul.code();
+        let a_c? = mnr.lhs_class else { continue; }
+        let b_c? = mnr.rhs_class else { continue; }
+        let a_app = AppliedId { class_id: eg.find(a_c), slots: mnr.lhs_slots }
+        let b_app = AppliedId { class_id: eg.find(b_c), slots: mnr.rhs_slots }
+        let madd_app =
+            eg
+                .try_add_ternary_node(
+                    .int_binary,
+                    .int_madd,
+                    ty,
+                    a_app,
+                    b_app,
+                    acc_app,
+                    0u64,
+                    0u32,
+                    .p5,
+                    false,
+                    false,
+                    Digest128.ZERO,
+                )!;
+        added += try_union_if_distinct(eg, pc, p_app, madd_app)!;
+    }
+    added
+}
+
+-- Live RulePool AArch64 `sbfx` saturation: `(x << l) >>a r` -> `bit_sbfx(x, ctrl)`
+fn try_saturate_bit_sbfx(
+    eg: *SlottedEGraph<.A = A, .allocator = alloc>,
+    pc: EClassId,
+    p_app: AppliedId,
+    ty: TypeId,
+    l_root: EClassId,
+    eff_r: ?u64,
+) -> ![AllocErr, EGraphErr] u32
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes eg.mutate_outcomes(alloc),
+{
+    let r_amt? = eff_r else { return 0u32; }
+    let bw? = bit_width_of_ty(ty) else { return 0u32; }
+    let w64 = bw.as(u64);
+    return 0u32 while r_amt == 0u64 or r_amt >= w64;
+    let lcrow? = eg.class_row(l_root) else { return 0u32; }
+    var added: u32 = 0u32;
+    var cur = lcrow.node_head;
+    while cur is lnid? do {
+        let lnr = eg.node_row(lnid).unwrap();
+        cur = lnr.next_in_class;
+        continue while lnr.sub_op.code() != AeSubOp.bit_shl.code();
+        let ix_c? = lnr.lhs_class else { continue; }
+        let il_c? = lnr.rhs_class else { continue; }
+        let l_amt? = class_const_val(eg, il_c) else { continue; }
+        continue while l_amt == 0u64 or l_amt > r_amt;
+        let lsb = r_amt - l_amt;
+        let width = w64 - r_amt;
+        let ctrl = bit_or(lsb, width.wrapping_shl(8u32));
+        let ctrl_app = eg.try_add_const(ty, ctrl)!;
+        let ix_app = AppliedId { class_id: eg.find(ix_c), slots: lnr.lhs_slots }
+        let sbfx_app = try_add_pure_bin(eg, .bit_sbfx, ty, ix_app, ctrl_app)!;
+        added += try_union_if_distinct(eg, pc, p_app, sbfx_app)!;
+    }
+    added
+}
+
+-- Live RulePool AArch64 `extr` saturation: `(x >> k) | (x << (W - k))` -> `bit_extr(x, k)`
+fn try_saturate_bit_or_extr(
+    eg: *SlottedEGraph<.A = A, .allocator = alloc>,
+    pc: EClassId,
+    p_app: AppliedId,
+    ty: TypeId,
+    l_root: EClassId,
+    r_root: EClassId,
+) -> ![AllocErr, EGraphErr] u32
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    outcomes eg.mutate_outcomes(alloc),
+{
+    let bw? = bit_width_of_ty(ty) else { return 0u32; }
+    let w64 = bw.as(u64);
+    let lcrow? = eg.class_row(l_root) else { return 0u32; }
+    let rcrow? = eg.class_row(r_root) else { return 0u32; }
+    var added: u32 = 0u32;
+    var cur_ln = lcrow.node_head;
+    while cur_ln is lnid? do {
+        let lnr = eg.node_row(lnid).unwrap();
+        cur_ln = lnr.next_in_class;
+        continue while lnr.sub_op.code() != AeSubOp.bit_shr.code();
+        let lx_c? = lnr.lhs_class else { continue; }
+        let lk_c? = lnr.rhs_class else { continue; }
+        let kv? = class_const_val(eg, lk_c) else { continue; }
+        continue while kv == 0u64 or kv >= w64;
+        let lx_root = eg.find(lx_c);
+        var cur_rn = rcrow.node_head;
+        while cur_rn is rnid? do {
+            let rnr = eg.node_row(rnid).unwrap();
+            cur_rn = rnr.next_in_class;
+            continue while rnr.sub_op.code() != AeSubOp.bit_shl.code();
+            let rx_c? = rnr.lhs_class else { continue; }
+            let rk_c? = rnr.rhs_class else { continue; }
+            continue while eg.find(rx_c).raw_u32() != lx_root.raw_u32();
+            let rv? = class_const_val(eg, rk_c) else { continue; }
+            continue while kv + rv != w64;
+            let lx_app = AppliedId { class_id: lx_root, slots: lnr.lhs_slots }
+            let lk_app = AppliedId { class_id: eg.find(lk_c), slots: lnr.rhs_slots }
+            let extr_app = try_add_pure_bin(eg, .bit_extr, ty, lx_app, lk_app)!;
+            added += try_union_if_distinct(eg, pc, p_app, extr_app)!;
+        }
     }
     added
 }
@@ -1726,9 +1882,11 @@ where
 {
     var iters: u16 = 0u16;
     var rewrites: u32 = 0u32;
+    var pool_fired: u32 = 0u32;
     var fuel: u32 = 0u32;
     var hit_budget = false;
     var saturated = false;
+    let active_rules = budget.rule_mask.unwrap_or(CertifiedRuleMask.for_features(budget.active_features));
 
     while iters < budget.max_iters {
         if
@@ -1830,12 +1988,46 @@ where
             row.sub_op match {
                 .int_mul => rewrites += try_saturate_mul(eg, pc, p_app, row, l_root, r_root, eff_l, eff_r)!,
                 .int_udiv
-                or .int_urem => rewrites += try_saturate_udiv_urem(eg, pc, p_app, row, l_root, eff_r)!,
+                or .int_urem => {
+                    let (rw, pf) =
+                        try_saturate_udiv_urem(
+                            eg,
+                            pc,
+                            p_app,
+                            row,
+                            l_root,
+                            eff_r,
+                            active_rules,
+                        )!;
+                    rewrites += rw;
+                    pool_fired += pf;
+                },
                 .int_sdiv
                 or .int_srem => rewrites += try_saturate_sdiv_srem(eg, pc, p_app, row, l_root, eff_r)!,
-                .bit_and =>
-                    rewrites +=
-                        try_saturate_bit_and(eg, db, budget, pc, p_app, row, l_root, r_root, eff_l, eff_r)!,
+                .bit_and => {
+                    let (rw, pf) =
+                        try_saturate_bit_and(
+                            eg,
+                            db,
+                            active_rules,
+                            pc,
+                            p_app,
+                            row,
+                            l_root,
+                            r_root,
+                            eff_l,
+                            eff_r,
+                        )!;
+                    rewrites += rw;
+                    pool_fired += pf;
+                },
+                .bit_sar => {
+                    if active_rules.has_bit_sbfx() {
+                        let u = try_saturate_bit_sbfx(eg, pc, p_app, row.ty, l_root, eff_r)!;
+                        rewrites += u;
+                        pool_fired += u;
+                    }
+                },
                 .bit_shr => {
                     if eff_r is sh_k? do {
                         if sh_k > 0u64 and sh_k < 64u64 {
@@ -1896,11 +2088,26 @@ where
                                     )!;
                             }
                             rewrites += try_saturate_bit_or_rotl(eg, pc, p_app, row.ty, l_root, r_root)!;
+                            if active_rules.has_bit_extr() {
+                                let u = try_saturate_bit_or_extr(eg, pc, p_app, row.ty, l_root, r_root)!;
+                                rewrites += u;
+                                pool_fired += u;
+                            }
                         },
                     }
                 },
-                .int_add
-                or .int_sub =>
+                .int_add => {
+                    rewrites += try_saturate_add_sub(eg, pc, p_app, row, l_root, r_root, eff_l, eff_r)!;
+                    if active_rules.has_int_madd() {
+                        let l_app = AppliedId { class_id: l_root, slots: row.lhs_slots }
+                        let r_app = AppliedId { class_id: r_root, slots: row.rhs_slots }
+                        let u1 = try_saturate_int_madd_side(eg, pc, p_app, row.ty, l_root, r_app)!;
+                        let u2 = try_saturate_int_madd_side(eg, pc, p_app, row.ty, r_root, l_app)!;
+                        rewrites += u1 + u2;
+                        pool_fired += u1 + u2;
+                    }
+                },
+                .int_sub =>
                     rewrites += try_saturate_add_sub(eg, pc, p_app, row, l_root, r_root, eff_l, eff_r)!,
                 .bit_xor => {
                     let l_app = AppliedId { class_id: l_root, slots: row.lhs_slots }
@@ -1959,8 +2166,31 @@ where
     SaturationReport {
         completed_iters: iters,
         rewrites_applied: rewrites,
+        pool_rules_fired: pool_fired,
         fuel_spent: fuel,
         saturated: saturated,
         hit_budget: hit_budget,
     }
+}
+
+-- Convenience entry point binding a verified `RulePool` directly to bounded saturation.
+pub fn try_run_bounded_saturation_with_pool(
+    eg: *SlottedEGraph<.A = A, .allocator = alloc>,
+    db: *EgglogRelDb<.A = A, .allocator = alloc>,
+    budget: SaturationBudget,
+    pool: *RulePool<.A = PA, .allocator = palloc>,
+) -> ![AllocErr, EGraphErr] SaturationReport
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    PA: Type,
+    requires PA :- Allocator,
+    quote palloc: lift *PA,
+    outcomes eg.mutate_outcomes(alloc) and modify(db) and kill(db.domain_views()) and read(pool'reach),
+{
+    var b = budget;
+    b.active_features = pool.active_features.*;
+    b.rule_mask = pool.activation_mask();
+    try_run_bounded_saturation(eg, db, b)
 }

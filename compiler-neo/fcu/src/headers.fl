@@ -1,74 +1,182 @@
 {-
-    Dense local declaration headers. Levels cover 256, 512, 1024, ...
-    slots. Neither a published level nor a row moves when columns grow.
-    All writes run under DenseDeclTable.storage's exclusive guard. Readers
-    acquire one immutable version and copy out only the requested value.
+    Dense local declaration headers. Level 0 holds 4096 slots directly
+    indexed without division or `leading_zeros`; higher levels cover
+    8192, 16384, ... slots. Neither a published level nor a row moves
+    when columns grow. All writes run under `DenseDeclTable.storage`'s
+    exclusive guard. Readers perform 2 acquire loads with zero `OnceLock`
+    or `RwLock` atomic RMW contention.
 -}
 use decl_columns.DeclColumns;
-use decl_table.DeclMeta;
+use decl_table.{DeclMeta, DeclSource}
 use luna_base.{DeclId, SymId}
-use luna_pool.{TermId, TypeId}
+use luna_pool.{TermId, TypeId, TypeLayout}
 use std.mem.Box;
 use std.prelude.*;
-use std.sync.{AtomicUsize, OnceLock}
+use std.sync.{AtomicU32, AtomicUsize}
+use verify_summary.FnVerificationSummary;
+
+const PAGE0_SHIFT: u32 = 12u32;
+const PAGE0_LEN: usize = 4096usize;
+const MAX_LEVELS: usize = 20usize;
+
+fn summary_eq(a: ?FnVerificationSummary, b: ?FnVerificationSummary) -> bool {
+    (a, b) match {
+        (null, null) => true,
+        (x?, y?) =>
+            x.summary_hash == y.summary_hash
+                and x.flags == y.flags
+                and x.safety == y.safety
+                and x.purity == y.purity
+                and x.memory_effect == y.memory_effect
+                and x.contract_boundary == y.contract_boundary
+                and x.stack_bytes == y.stack_bytes
+                and x.stack_bound_kind == y.stack_bound_kind
+                and x.error_row == y.error_row
+                and x.effect_row == y.effect_row
+                and x.footprint == y.footprint
+                and x.reachability == y.reachability
+                and x.param_contracts == y.param_contracts
+                and x.cleanup_sites == y.cleanup_sites
+                and x.flow_elisions == y.flow_elisions
+                and x.text_regions == y.text_regions
+                and x.callsite_behaviors == y.callsite_behaviors,
+        _ => false,
+    }
+}
 
 struct Row {
     meta: DeclMeta,
     signature: ?TypeId,
+    source: ?DeclSource,
+    const_value: ?TermId,
+    layout: ?TypeLayout,
+    summary: ?FnVerificationSummary,
     fields: Vec<Tuple<SymId, TermId>>,
+    associated: Vec<DeclId>,
 }
 
 struct Headers {
     base: u32 = 0u32,
-    levels: Vec<OnceLock<Vec<AtomicUsize>>>,
+    local_len: AtomicUsize,
+    vector_storage_raw: AtomicU32,
+    page_ptrs: Array<AtomicUsize, MAX_LEVELS>,
 }
 
--- A u32 index has at most 24 bits above the first eight. Bias the
--- page number so every level begins at a power of two.
-fn location(index: usize) -> Tuple<usize, usize, usize> {
-    let page = (index / 256usize).as(u32) + 1u32;
+-- A u32 index above 4095 has at most 20 bits above the first twelve.
+-- Bias the page number so every level begins at a power of two.
+^attrs.compilation.inline_always
+pure fn location_slow(index: usize) -> Tuple<usize, usize, usize> {
+    let page = index.wrapping_shr(PAGE0_SHIFT).as(u32) + 1u32;
     let level = 31u32 - page.leading_zeros();
-    let width = 256usize.wrapping_shl(level);
-    (level.as(usize), index - (width - 256usize), width)
+    let width = PAGE0_LEN.wrapping_shl(level);
+    (level.as(usize), index - (width - PAGE0_LEN), width)
+}
+
+^attrs.compilation.inline_always
+pure fn location(index: usize) -> Tuple<usize, usize, usize> {
+    return (0usize, index, PAGE0_LEN) while index < PAGE0_LEN;
+    location_slow(index)
 }
 
 impl Headers {
     fn new() -> Self {
-        var levels = Vec<OnceLock<Vec<AtomicUsize>>>.with_capacity(25usize);
-        for _ in 0usize..25usize {
-            levels.push(OnceLock<Vec<AtomicUsize>>.new());
+        Self {
+            base: 0u32,
+            local_len: AtomicUsize.new(0usize),
+            vector_storage_raw: AtomicU32.new(0u32),
+            page_ptrs: Array<AtomicUsize, MAX_LEVELS>.from_fn(|_i| AtomicUsize.new(0usize)),
         }
-        Self { levels: levels }
     }
 
-    fn get(*self, id: DeclId) -> &self ?*Row {
-        return null while id.raw_u32() < self.base.*;
-        let (level, offset, _) = location((id.raw_u32() - self.base.*).as(usize));
-        let slots? = unsafe { self.levels[level].get() } else { return null; }
-        let addr = slots[offset].load(.acquire);
-        return null while addr == 0usize;
+    ^attrs.compilation.inline_always
+    fn set_vector_storage(*self, storage: ?DeclId) {
+        let encoded = if storage is id? do { id.raw_u32() + 1u32 } else { 0u32 }
+        self.vector_storage_raw.store(encoded, .release);
+    }
 
-        -- Owning boxes stay live through the last reader of the revision.
+    ^attrs.compilation.inline_always
+    fn vector_storage(*self) -> ?DeclId {
+        let raw = self.vector_storage_raw.load(.acquire);
+        return null while raw == 0u32;
+        DeclId.new(raw - 1u32)
+    }
+
+    ^attrs.compilation.inline_always
+    fn get(*self, id: DeclId) -> &self ?*Row {
+        let raw = id.raw_u32();
+        let base = self.base.*;
+        return null while raw < base;
+        let idx = (raw - base).as(usize);
+        if idx < PAGE0_LEN {
+            let page_addr = self.page_ptrs[0usize].load(.acquire);
+            return null while page_addr == 0usize;
+            let slot_addr = page_addr + idx * builtin.mem.stride_of(AtomicUsize);
+            let addr = unsafe { builtin.mem.raw_ptr(AtomicUsize, slot_addr) }.load(.acquire);
+            return null while addr == 0usize;
+
+            -- Owning boxes stay live through the last reader of the revision.
+            return unsafe { builtin.mem.raw_ptr(Row, addr) };
+        }
+        self.get_slow(idx)
+    }
+
+    fn get_slow(*self, idx: usize) -> &self ?*Row {
+        let (level, offset, _) = location_slow(idx);
+        return null while level >= MAX_LEVELS;
+        let page_addr = self.page_ptrs[level].load(.acquire);
+        return null while page_addr == 0usize;
+        let slot_addr = page_addr + offset * builtin.mem.stride_of(AtomicUsize);
+        let addr = unsafe { builtin.mem.raw_ptr(AtomicUsize, slot_addr) }.load(.acquire);
+        return null while addr == 0usize;
         unsafe { builtin.mem.raw_ptr(Row, addr) }
     }
 
     fn publish(*self, cols: *DeclColumns, id: DeclId) {
+        self.local_len.store(cols.len(), .release);
+        self.set_vector_storage(cols.vector_storage.*);
         let i = cols.local_index(id).unwrap();
         let meta = cols.meta.get(i).unwrap();
         let signature = cols.signatures.get(i).unwrap();
+        let source = cols.sources.get(i).unwrap();
+        let const_value = cols.values.get(i).unwrap();
+        let layout = cols.layouts.get(i).unwrap();
+        let summary = cols.summaries.get(i).unwrap();
         if cols.headers.get_ref(i) is box? do {
             let old = box.as_ptr();
 
-            -- Field ranges are append-only. Equal ranges identify the
-            -- same elements even if an unrelated column has grown.
-            return while old.meta.* == meta and old.signature.* == signature;
+            -- Field and associated ranges are append-only. Equal ranges
+            -- identify the same elements even if an unrelated column has grown.
+            return while old.meta.* == meta
+                and old.signature.* == signature
+                and old.source.* == source
+                and old.const_value.* == const_value
+                and old.layout.* == layout
+                and summary_eq(old.summary.*, summary);
         }
         var fields = Vec<Tuple<SymId, TermId>>.with_capacity(meta.fields.len_usize());
         for k in 0usize..meta.fields.len_usize() {
             let j = meta.fields.start_usize() + k;
             fields.push((cols.field_names.get(j).unwrap(), cols.fields.get(j).unwrap()));
         }
-        let row = Box<Row>.new(Row { meta: meta, signature: signature, fields: fields });
+        var associated = Vec<DeclId>.with_capacity(meta.associated.len_usize());
+        for k in 0usize..meta.associated.len_usize() {
+            let j = meta.associated.start_usize() + k;
+            associated.push(cols.associated.get(j).unwrap());
+        }
+        let row =
+            Box<Row>
+                .new(
+                    Row {
+                        meta: meta,
+                        signature: signature,
+                        source: source,
+                        const_value: const_value,
+                        layout: layout,
+                        summary: summary,
+                        fields: fields,
+                        associated: associated,
+                    },
+                );
         if i == cols.headers.len() {
             cols.headers.push(row);
         } else {
@@ -76,20 +184,19 @@ impl Headers {
             cols.retired.push(prior);
         }
         let (level, offset, width) = location(i);
-        let slots = unsafe {
-            self
-                .levels[level]
-                .get_or_init(
-                    || {
-                        var block = Vec<AtomicUsize>.with_capacity(width);
-                        for _ in 0usize..width {
-                            block.push(AtomicUsize.new(0usize));
-                        }
-                        block
-                    },
-                )
+        var page_addr = self.page_ptrs[level].load(.relaxed);
+        if page_addr == 0usize {
+            var block = Vec<AtomicUsize>.with_capacity(width);
+            for _ in 0usize..width {
+                block.push(AtomicUsize.new(0usize));
+            }
+            page_addr = unsafe { builtin.mem.ptr_addr(block.as_slice()[0usize]) };
+            cols.header_pages.push(block);
+            self.page_ptrs[level].store(page_addr, .release);
         }
         let ptr = cols.headers.get_ref(i).unwrap().as_ptr();
-        slots[offset].store(unsafe { builtin.mem.ptr_addr(ptr) }, .release);
+        let slot_addr = page_addr + offset * builtin.mem.stride_of(AtomicUsize);
+        unsafe { builtin.mem.raw_ptr(AtomicUsize, slot_addr) }
+            .store(unsafe { builtin.mem.ptr_addr(ptr) }, .release);
     }
 }
