@@ -1,0 +1,10 @@
+use gc_alg_compilers.{Forest, Rule, SymbolId}
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let grammar: Array<Rule, 1> = [Rule { head: 0u16, offset: 0usize, size: 0usize }];
+    let x = Forest.parse(0u16, grammar.as_slice(), Slice<SymbolId>.empty(), Slice<u8>.empty());
+    let y = Forest.parse(0u16, grammar.as_slice(), Slice<SymbolId>.empty(), Slice<u8>.empty());
+    let _ = x.origin(y.root<y.ref>(0usize).unwrap());
+    0i32
+}

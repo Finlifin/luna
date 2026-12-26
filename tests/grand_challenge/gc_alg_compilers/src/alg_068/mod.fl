@@ -1,0 +1,427 @@
+pub use suite.{EXPECTED, run}
+use soa_kit.{SoaRecord, SoaVec}
+use std.collections.HashMap;
+use std.mem.Id;
+use std.prelude.*;
+
+pub enum SymbolId {
+    byte(u8),
+    nonterminal(u16),
+}
+
+derive Clone, Copy for SymbolId;
+
+pub struct Rule {
+    pub head: u16,
+    pub offset: usize,
+    pub size: usize,
+}
+
+derive Clone, Copy for Rule;
+
+pub struct NodeId where T, quote owner: *T {
+    private slot: usize,
+}
+
+impl Clone for NodeId<T, owner> where T, quote owner: *T {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for NodeId<T, owner> where T, quote owner: *T {}
+
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+enum Shape {
+    prefix = 0,
+    terminal = 1,
+    path = 2,
+}
+
+derive Clone, Copy, Eq for Shape;
+
+struct Node {
+    shape: Shape,
+    rule: usize,
+    dot: usize,
+    lo: usize,
+    hi: usize,
+    link: ?usize,
+    family: ?usize,
+}
+
+derive Clone, Copy, SoaRecord for Node;
+
+pure comptime fn Payload(tag: Symbol) -> Type {
+    tag match {
+        .terminal => usize,
+        .prefix => Tuple<usize, usize>,
+        _ => Tuple<usize, usize>,
+    }
+}
+
+impl VariantPatternView for Node {
+    assoc Tag: Type = Shape;
+    assoc View: pure comptime fn(Symbol) -> Type = Payload;
+
+    fn variant_pattern_view_tag(*self) -> Shape = self.shape.*;
+
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
+        inline if tag == .terminal { self.lo.* } else { (self.rule.*, self.dot.*) }
+    }
+}
+
+-- SAFETY: span and grammar coordinates do not change after interning.
+unsafe impl StableVariantPatternView for Node {}
+
+pub struct Branch where T, quote owner: *T {
+    pub left: NodeId<T, owner>,
+    pub right: NodeId<T, owner>,
+}
+
+struct Packed {
+    pub left: usize,
+    pub right: usize,
+    pub next: ?usize,
+}
+
+derive Clone, Copy for Packed;
+
+struct Chain {
+    head: ?usize,
+    tail: ?usize,
+}
+
+derive Clone, Copy for Chain;
+
+struct Jump {
+    path: usize,
+    top: usize,
+}
+
+derive Clone, Copy for Jump;
+
+pub struct Forest
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private nodes: SoaVec<Node, .A = A, .allocator = allocator>,
+    private families: Vec<Packed, .A = A, .allocator = allocator>,
+    private sets: Vec<Chain, .A = A, .allocator = allocator>,
+    private index: HashMap<u128, usize, .A = A, .allocator = allocator>,
+    private jumps: HashMap<u64, Jump, .A = A, .allocator = allocator>,
+    private accepted: Vec<usize, .A = A, .allocator = allocator>,
+    private compressed: usize,
+}
+
+fn key(pos: usize, head: u16) -> u64 = (pos'bitvec[0..48] ++ head'bitvec).as(u64);
+
+fn item_key(rule: usize, dot: usize, i: usize, j: usize) -> u128 {
+    (rule'bitvec[0..32] ++ dot'bitvec[0..32] ++ i'bitvec[0..32] ++ j'bitvec[0..32]).as(u128)
+}
+
+impl Forest<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
+    pub fn parse(start: u16, rules: Slice<Rule>, rhs: Slice<SymbolId>, input: Slice<u8>) -> !DecideAllocErr(a) Self {
+        assert(rules.len() <= 0xFFFFFFFFusize and rhs.len() <= 0xFFFFFFFFusize and input.len() <= 0xFFFFFFFFusize);
+        for i in 0usize..rules.len() {
+            let r = rules[i].*;
+            assert(r.offset <= rhs.len() and r.size <= rhs.len() - r.offset);
+        }
+        deliver_alloc<a>(Self.try_parse(start, rules, rhs, input))
+    }
+
+    fn node(*self, shape: Shape, r: usize, d: usize, i: usize, j: usize) -> !AllocErr usize {
+        let k = self.nodes.len();
+        self.nodes.try_push(Node { shape: shape, rule: r, dot: d, lo: i, hi: j, link: null, family: null })!;
+        k
+    }
+
+    fn item(*self, r: usize, d: usize, i: usize, j: usize) -> !AllocErr usize {
+        let id = item_key(r, d, i, j);
+        let known = self.index.get(id);
+        return known.unwrap() while known matches _?;
+        let k = self.node(Shape.prefix, r, d, i, j)!;
+        let _ = self.index.try_insert(id, k)!;
+        if self.sets[j].tail.* matches _? {
+            let _ = self.nodes.col_set(.link, self.sets[j].tail.*.unwrap(), k);
+        } else {
+            self.sets[j].head.* = k;
+        }
+        self.sets[j].tail.* = k;
+        k
+    }
+
+    fn pack(*self, dest: usize, left: usize, right: usize) -> !AllocErr void {
+        let pos = self.families.len();
+        let head = self.nodes.col_get(.family, dest).unwrap();
+        self.families.try_push(Packed { left: left, right: right, next: head })!;
+        let _ = self.nodes.col_set(.family, dest, pos);
+    }
+
+    fn advance(*self, waiter: usize, child: usize, j: usize) -> !AllocErr void {
+        let prev = self.nodes.get(waiter).unwrap();
+        let dst = self.item(prev.rule, prev.dot + 1usize, prev.lo, j)!;
+        self.pack(dst, waiter, child)!;
+    }
+
+    fn try_parse(start: u16, rules: Slice<Rule>, rhs: Slice<SymbolId>, input: Slice<u8>) -> !AllocErr Self {
+        let n = input.len();
+        let f = Self {
+            nodes: SoaVec<Node, .A = A, .allocator = a>.try_with_capacity(2usize * n + 8usize)!,
+            families: Vec<Packed, .A = A, .allocator = a>.try_with_capacity(n + 1usize)!,
+            sets: Vec<Chain, .A = A, .allocator = a>.try_with_capacity(n + 1usize)!,
+            index: HashMap<u128, usize, .A = A, .allocator = a>.new(),
+            jumps: HashMap<u64, Jump, .A = A, .allocator = a>.new(),
+            accepted: Vec<usize, .A = A, .allocator = a>.try_with_capacity(rules.len())!,
+            compressed: 0usize,
+        }
+        for j in 0usize..=n {
+            f.sets.try_push(Chain { head: null, tail: null })!;
+        }
+        for i in 0usize..rules.len() {
+            if rules[i].head.* == start {
+                let _ = f.item(i, 0usize, 0usize, 0usize)!;
+            }
+        }
+        for j in 0usize..=n {
+            var at = f.sets[j].head.*;
+            var token: ?usize = null;
+            while at matches _? {
+                let idx = at.unwrap();
+                let t = f.nodes.get(idx).unwrap();
+                let r = rules[t.rule].*;
+                if t.dot == r.size {
+                    if t.lo == 0usize and j == n and r.head == start {
+                        f.accepted.try_push(idx)!;
+                    }
+                    f.reduce(idx, t.lo, j, r.head, rules, rhs)!;
+                } else {
+                    rhs[r.offset + t.dot].* match {
+                        .byte(b) => {
+                            if j < n and input[j].* == b {
+                                if token matches null {
+                                    token = f.node(Shape.terminal, b.as(usize), 0usize, j, j + 1usize)!;
+                                }
+                                f.advance(idx, token.unwrap(), j + 1usize)!;
+                            }
+                        },
+                        .nonterminal(h) => {
+                            for i in 0usize..rules.len() {
+                                if rules[i].head.* == h {
+                                    let _ = f.item(i, 0usize, j, j)!;
+                                }
+                            }
+
+                            -- A nullable child may have completed before this
+                            -- waiter. Pair each item with earlier items only.
+                            var prev = f.sets[j].head.*;
+                            while prev matches _? {
+                                let p = prev.unwrap();
+                                break while p == idx;
+                                let v = f.nodes.get(p).unwrap();
+                                let q = rules[v.rule].*;
+                                if v.lo == j and q.head == h and q.size == v.dot {
+                                    f.advance(idx, p, j)!;
+                                }
+                                prev = v.link;
+                            }
+                        },
+                    }
+                }
+                at = f.nodes.col_get(.link, idx).unwrap();
+            }
+            f.memo(j, rules, rhs)!;
+        }
+        f
+    }
+
+    fn reduce(*self, idx: usize, i: usize, j: usize, h: u16, rules: Slice<Rule>, rhs: Slice<SymbolId>) -> !AllocErr void {
+        let fast = self.jumps.get(key(i, h));
+        if fast matches _? {
+            let jump = fast.unwrap();
+            let top = self.nodes.get(jump.top).unwrap();
+            let dst = self.item(top.rule, top.dot + 1usize, top.lo, j)!;
+            self.pack(dst, jump.path, idx)!;
+            self.compressed.* += 1usize;
+            return;
+        }
+        var at = self.sets[i].head.*;
+        while at matches _? {
+            let k = at.unwrap();
+            break while k == idx;
+            let s = self.nodes.get(k).unwrap();
+            let r = rules[s.rule].*;
+            if s.dot < r.size {
+                rhs[r.offset + s.dot].* match {
+                    .nonterminal(t) => {
+                        if t == h {
+                            self.advance(k, idx, j)!;
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            at = s.link;
+        }
+    }
+
+    -- A Leo path is itself a binary packed prefix. Retain all skipped
+    -- reductions, yet share the transitive chain across future endpoints.
+    fn memo(*self, pos: usize, rules: Slice<Rule>, rhs: Slice<SymbolId>) -> !AllocErr void {
+        var at = self.sets[pos].head.*;
+        while at matches _? {
+            let idx = at.unwrap();
+            let n = self.nodes.get(idx).unwrap();
+            let r = rules[n.rule].*;
+            at = n.link;
+            continue while n.dot + 1usize != r.size or n.lo == pos;
+            let .nonterminal(h) = rhs[r.offset + n.dot].* else { continue; }
+            var unique = true;
+            var cursor = self.sets[pos].head.*;
+            while cursor matches _? {
+                let k = cursor.unwrap();
+                let alt = self.nodes.get(k).unwrap();
+                let q = rules[alt.rule].*;
+                cursor = alt.link;
+                continue while k == idx or alt.dot == q.size;
+                let .nonterminal(t) = rhs[q.offset + alt.dot].* else { continue; }
+                if h == t {
+                    unique = false;
+                    break;
+                }
+            }
+            continue while not unique;
+            var jump = Jump { path: idx, top: idx }
+            let parent = self.jumps.get(key(n.lo, r.head));
+            if parent matches _? {
+                let p = parent.unwrap();
+                let prev = self.nodes.get(p.path).unwrap();
+                let path = self.node(Shape.path, n.rule, n.dot, prev.lo, pos)!;
+                self.pack(path, p.path, idx)!;
+                jump = Jump { path: path, top: p.top }
+            }
+            let _ = self.jumps.try_insert(key(pos, h), jump)!;
+        }
+    }
+
+    pub fn accepted(*self) -> bool = self.accepted.len() != 0usize;
+    pub fn compressed_count(*self) -> usize = self.compressed.*;
+    pub fn node_count(*self) -> usize = self.nodes.len();
+
+    pub fn root(*self, i: usize) -> ?NodeId<Self, owner>
+    where
+        quote owner: *Forest<.A = A, .allocator = a>,
+        requires Id<owner> == Id<self>,
+    {
+        let k? = self.accepted.get(i) else { return null; }
+        NodeId<Self, owner> { slot: k }
+    }
+
+    pub fn branch(*self, id: NodeId<Self, owner>, at: usize) -> ?Branch<Self, owner>
+    where
+        quote owner: *Forest<.A = A, .allocator = a>,
+        requires Id<owner> == Id<self>,
+    {
+        var f = self.nodes.col_get(.family, id.slot).unwrap();
+        for i in 0usize..at {
+            let k? = f else { return null; }
+            f = self.families[k].next.*;
+        }
+        let j? = f else { return null; }
+        let pair = self.families[j].*;
+        Branch<Self, owner> { left: NodeId<Self, owner> { slot: pair.left }, right: NodeId<Self, owner> { slot: pair.right } }
+    }
+
+    pub fn origin(*self, id: NodeId<Self, owner>) -> usize
+    where
+        quote owner: *Forest<.A = A, .allocator = a>,
+        requires Id<owner> == Id<self>,
+    {
+        self.nodes.col_get(.lo, id.slot).unwrap()
+    }
+
+    pub fn terminal(*self, id: NodeId<Self, owner>, input: Slice<u8>) -> &input ?Slice<u8>
+    where
+        quote owner: *Forest<.A = A, .allocator = a>,
+        requires Id<owner> == Id<self>,
+        outcomes read(input, self.sets) and modify(self.nodes) and system(),
+    {
+        let n = self.nodes.get(id.slot).unwrap();
+        n match {
+            .terminal(i) => {
+                return null while input.len() + 1usize != self.sets.len() or input[i].*.as(usize) != n.rule;
+                input.slice(i, i + 1usize)
+            },
+            _ => null,
+        }
+    }
+
+    fn count(*self, i: usize, seen: Slice<u8>, memo: Slice<u64>) -> ?u64 {
+        return null while seen[i].* == 1u8;
+        return memo[i].* while seen[i].* == 2u8;
+        seen[i].* = 1u8;
+        var link = self.nodes.col_get(.family, i).unwrap();
+        var value = if link matches null { 1u64 } else { 0u64 }
+        while link matches _? {
+            let branch = self.families[link.unwrap()].*;
+            let x? = self.count(branch.left, seen, memo) else { return null; }
+            let y? = self.count(branch.right, seen, memo) else { return null; }
+            return null while x > (u64.MAX - value) / y;
+            value += x * y;
+            link = branch.next;
+        }
+        seen[i].* = 2u8;
+        memo[i].* = value;
+        value
+    }
+
+    pub fn trees(*self) -> !DecideAllocErr(a) ?u64 {
+        let memo = Vec<u64, .A = A, .allocator = a>.with_capacity(self.nodes.len())!;
+        let seen = Vec<u8, .A = A, .allocator = a>.with_capacity(self.nodes.len())!;
+        for i in 0usize..self.nodes.len() {
+            memo.push(0u64)!;
+            seen.push(0u8)!;
+        }
+        var count = 0u64;
+        for i in 0usize..self.accepted.len() {
+            let n? = self.count(self.accepted[i].*, seen.as_slice(), memo.as_slice()) else { return null; }
+            return null while n > u64.MAX - count;
+            count += n;
+        }
+        count
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        for i in 0usize..self.nodes.len() {
+            let n = self.nodes.get(i).unwrap();
+            return false while n.lo > n.hi or n.hi >= self.sets.len();
+            var link = n.family;
+            while link matches _? {
+                let b = self.families[link.unwrap()].*;
+                let x = self.nodes.get(b.left).unwrap();
+                let y = self.nodes.get(b.right).unwrap();
+                return false while x.lo != n.lo or x.hi != y.lo or y.hi != n.hi;
+                link = b.next;
+            }
+        }
+        true
+    }
+}
+
+test binary {
+    let grammar: Array<Rule, 2> = [Rule { head: 0u16, offset: 0usize, size: 2usize }, Rule { head: 0u16, offset: 2usize, size: 1usize }];
+    let rhs: Array<SymbolId, 3> = [.nonterminal(0u16), .nonterminal(0u16), .byte(97u8)];
+    let bytes = Array<u8, 6>.from_repeat(97u8);
+    let f = Forest.parse(0u16, grammar.as_slice(), rhs.as_slice(), bytes.as_slice());
+    assert(f.verify_invariants() and f.trees().unwrap() == 42u64);
+}
+
+test tail {
+    let grammar: Array<Rule, 2> = [Rule { head: 0u16, offset: 0usize, size: 2usize }, Rule { head: 0u16, offset: 0usize, size: 1usize }];
+    let rhs: Array<SymbolId, 2> = [.byte(97u8), .nonterminal(0u16)];
+    let bytes = Array<u8, 1024>.from_repeat(97u8);
+    let f = Forest.parse(0u16, grammar.as_slice(), rhs.as_slice(), bytes.as_slice());
+    assert(f.verify_invariants() and f.accepted() and f.compressed_count() >= 1023usize and f.node_count() < 10240usize);
+}
