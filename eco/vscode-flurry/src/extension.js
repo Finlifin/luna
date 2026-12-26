@@ -331,6 +331,18 @@ async function startLanguageServer(context, notifyUser) {
     if (activeClient === client) handlePublishDiagnostics(params);
   });
 
+  client.on("notification:window/showMessage", (params) => {
+    if (activeClient !== client || typeof params?.message !== "string" || !params.message.trim()) {
+      return;
+    }
+    switch (params.type) {
+      case 1: vscode.window.showErrorMessage(params.message); break;
+      case 2: vscode.window.showWarningMessage(params.message); break;
+      case 3: vscode.window.showInformationMessage(params.message); break;
+      case 4: logLine(`[lsp] ${params.message}`); break;
+    }
+  });
+
   let serverInitialized = false;
 
   client.on("exit", ({ code, signal, intentional }) => {

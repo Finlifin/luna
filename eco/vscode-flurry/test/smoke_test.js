@@ -279,7 +279,11 @@ function testWatcherRegistrations() {
   assert.ok(observers[2].disposed);
 }
 
-function testExtensionModuleLoadsWithStubVscode() {
+async function testExtensionModuleLoadsWithStubVscode() {
+  const { LspClient } = require(path.join(EXT_ROOT, "src", "lsp_client.js"));
+  const shown = [];
+  const output = [];
+  const registration = () => ({ dispose() {} });
   const origLoad = Module._load;
   Module._load = function patchedLoad(request, parent, isMain) {
     if (request === "vscode") {
@@ -290,14 +294,32 @@ function testExtensionModuleLoadsWithStubVscode() {
         FoldingRangeKind: { Comment: 1, Imports: 2, Region: 3 },
         CompletionItemKind: { Text: 0 },
         SymbolKind: { File: 0, Variable: 12 },
+        window: {
+          createOutputChannel: () => ({ appendLine: (line) => output.push(line) }),
+          createStatusBarItem: () => ({ show() {} }),
+          showErrorMessage: (text) => shown.push(["error", text]),
+          showWarningMessage: (text) => shown.push(["warning", text]),
+          showInformationMessage: (text) => shown.push(["info", text]),
+        },
+        commands: { registerCommand: registration },
+        languages: new Proxy({}, { get: () => registration }),
+        SemanticTokensLegend: class {},
         workspace: {
+          textDocuments: [],
+          onDidOpenTextDocument: registration,
+          onDidChangeTextDocument: registration,
+          onDidSaveTextDocument: registration,
+          onDidCloseTextDocument: registration,
+          onDidChangeWorkspaceFolders: registration,
+          onDidChangeConfiguration: registration,
+          createFileSystemWatcher: () => ({ onDidCreate() {}, onDidChange() {}, onDidDelete() {} }),
           workspaceFolders: [
             {
               uri: { fsPath: REPO_ROOT, toString: () => pathToFileURL(REPO_ROOT).toString() },
               name: "luna",
             },
           ],
-          getConfiguration: () => ({ get: (_k, def) => def }),
+          getConfiguration: () => ({ get: (k, def) => k === "anar.path" ? process.execPath : def }),
         },
       };
     }
@@ -308,6 +330,34 @@ function testExtensionModuleLoadsWithStubVscode() {
     const ext = require(path.join(EXT_ROOT, "src", "extension.js"));
     assert.strictEqual(typeof ext.activate, "function");
     assert.strictEqual(typeof ext.deactivate, "function");
+
+    // Activate the real extension, replacing only the process handshake.
+    // A second URI for one physical buffer is rejected by a notification.
+    let client;
+    const initialize = LspClient.prototype.initialize;
+    LspClient.prototype.initialize = async function () {
+      client = this;
+      return { capabilities: {} };
+    };
+    const notify = (params) => client.emit("notification:window/showMessage", params);
+    const warning = "Luna is already editing file:///tmp/示例.fl";
+    try {
+      await ext.activate({ extensionPath: EXT_ROOT, subscriptions: [] });
+      notify({ type: 2, message: warning });
+      notify({ type: 1, message: "failed" });
+      notify({ type: 3, message: "ready" });
+      notify({ type: 4, message: "trace only" });
+      notify(null);
+      notify({ type: 2, message: 42 });
+      notify({ type: 2, message: " " });
+    } finally {
+      LspClient.prototype.initialize = initialize;
+      await ext.deactivate();
+    }
+    notify({ type: 2, message: "late warning" });
+    assert.deepStrictEqual(shown, [["warning", warning], ["error", "failed"], ["info", "ready"]]);
+    assert.ok(output.some((line) => line.includes("trace only")));
+
     assert.deepStrictEqual(
       ext.serverArguments("/tmp/library path", ["--trace", "", null]),
       ["lsp", "--stdio", "--sysroot", "/tmp/library path", "--trace"]
@@ -550,7 +600,7 @@ async function main() {
   verifyStaticAssets();
   testEditorEvents();
   testWatcherRegistrations();
-  testExtensionModuleLoadsWithStubVscode();
+  await testExtensionModuleLoadsWithStubVscode();
   await testChunkedMockJsonRpcAndCancellation();
   await testLiveLunaRoundtripIfAvailable();
   console.log("[smoke_test] all checks passed");
