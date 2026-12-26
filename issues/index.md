@@ -1926,3 +1926,6 @@ DR-0004 请在上述提交后一并合入 `codex/reviewed-semantics` 的 `b03474
 
 - [0425 完全处理错误仍误报 E7409](0425-linear-error-elimination/README.md) 记录了回滚、恢复与真正提前传播的对照。
 - [嵌套 trait 实例化缺失被调函数](gc-trait-specialization/README.md) 记录了同一实现的接收者调用、显式调用和携带命令类型的对照。
+- [ALG-011 子切片分离证据](gc-sais-subview/README.md) 对比了可反驳绑定与 `unwrap()` 的 E7307 诊断。
+- [ALG-014 向量缓冲区分离证据](gc-lyndon-vec-separation/README.md) 对比了所有者与切片的 E7307 诊断。
+- [定长数组按值交付的代码体积](gc-array-footprint/README.md) 记录了两种数组长度、两个目标的代码体积及优化构建的内存熔断。

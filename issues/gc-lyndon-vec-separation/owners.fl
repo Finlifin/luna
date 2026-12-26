@@ -1,0 +1,18 @@
+use std.prelude.*;
+
+fn copy_head(src: *Vec<usize>, dst: *Vec<usize>)
+where
+    requires separated(src.buffer(), dst.buffer()),
+{
+    dst[0usize].* = src[0usize].*;
+}
+
+pub fn main() -> i32 {
+    let a = Vec<usize>.with_capacity(1usize);
+    let b = Vec<usize>.with_capacity(1usize);
+    a.push(7usize);
+    b.push(0usize);
+    copy_head(a.ref, b.ref);
+    assert(b.last().contains(7usize));
+    0i32
+}

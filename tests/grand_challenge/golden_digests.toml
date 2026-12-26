@@ -1,0 +1,3 @@
+# Independent suffix sorting and exhaustive Lyndon definitions, BLAKE3 over LE64.
+ALG-011 = "8b00adc87d042cc938d73fc14da86e627d1d47a6236ec3e49006b1299a9dc7d8"
+ALG-014 = "f4fb595f93bd953be0cfa8563ca16c85f5d002532155b83f9dcc57dd885df215"

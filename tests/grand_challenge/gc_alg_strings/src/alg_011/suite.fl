@@ -1,0 +1,167 @@
+use alg_011.{Suffix, bake, suffix_array, try_suffix_array, verify_invariants as valid_order}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle}
+use meta;
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+-- The repeated LMS substring "issi" requires recursion. The base-17
+-- encoding is injective for the suite's suffix permutations of length <= 12.
+const SAMPLE: str = "mississippi";
+
+pure comptime fn fingerprint(order: meta.List<usize>) -> u64 {
+    var result = order.len().as(u64);
+    for offset in order {
+        result = result * 17u64 + offset.as(u64);
+    }
+    result
+}
+
+pub const EXPECTED: u64 = fingerprint(bake(SAMPLE));
+
+fn encode(order: Slice<usize>) -> u64 {
+    assert(order.len() <= 12usize);
+    var result = order.len().as(u64);
+    for i in 0usize..order.len() {
+        result = result * 17u64 + order[i].*.as(u64);
+    }
+    result
+}
+
+struct Example {}
+
+impl AllocationCase for Example {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        let input = Array<u8, 11>.from_fn(|i| SAMPLE.byte(i.as(u64)).unwrap());
+        let order = deliver_alloc<allocator>(try_suffix_array<.A = A, .allocator = allocator>(input.as_slice()))!;
+        assert(valid_order(input.as_slice(), order.as_slice(), 11));
+        encode(order.as_slice())
+    }
+}
+
+struct Input {
+    bytes: Array<u8, 12>,
+    size: usize,
+}
+
+impl Draw for Input {
+    fn draw() -> #Random !TestErr Self {
+        let size = (Random()# % 13u64).as(usize);
+        let alphabet = (Random()# % 5u64) match {
+            0u64 => 256u64,
+            n => n,
+        }
+        let bytes = Array<u8, 12>.from_repeat(0u8);
+        for i in 0usize..size {
+            bytes[i].* = (Random()# % alphabet).as(u8);
+        }
+        Self { bytes: bytes, size: size }
+    }
+}
+
+struct Induced {
+    valid: bool,
+}
+
+impl NaiveOracle<Input, u64> for Induced {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, command: *Input) -> u64 {
+        let storage = command.bytes.as_slice();
+        let bytes = storage.slice(0usize, command.size.*).unwrap();
+        let order = suffix_array(bytes);
+        self.valid.* = valid_order(bytes, order.as_slice(), 12);
+        encode(order.as_slice())
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+-- Independent cubic model. The rank of each suffix is the number of
+-- strictly smaller suffixes, determined by comparing bytes one at a time.
+struct Lexicographic {}
+
+fn before(text: Slice<u8>, a: usize, b: usize) -> bool {
+    var k = 0usize;
+    while a + k < text.len() and b + k < text.len() {
+        let x = text[a + k].*;
+        let y = text[b + k].*;
+        return x < y while x != y;
+        k += 1usize;
+    }
+    a > b
+}
+
+impl NaiveOracle<Input, u64> for Lexicographic {
+    fn initial() -> Self = Self {}
+
+    fn apply(*self, command: *Input) -> u64 {
+        let n = command.size.*;
+        let storage = command.bytes.as_slice();
+        let text = storage.slice(0usize, n).unwrap();
+        let order = Array<usize, 12>.from_repeat(0usize);
+        for i in 0usize..n {
+            var rank = 0usize;
+            for j in 0usize..n {
+                if before(text, j, i) {
+                    rank += 1usize;
+                }
+            }
+            order[rank].* = i;
+        }
+        encode(order.as_slice().slice(0usize, n).unwrap())
+    }
+
+    fn verify_invariants(*self) -> bool = true;
+}
+
+pub fn run() -> u64 {
+    assert(Type.size_of(?Suffix) == Type.size_of(Suffix));
+    let storage = Array<u8, 8192>.from_repeat(0u8);
+    assert(check_allocators(Example, storage.as_slice()).unwrap() > 0usize);
+    let failure = check_oracle(Induced, Lexicographic, Input, u64, .seed = 11u64)! {
+        _ => abort(),
+    }
+    assert(failure matches null);
+    let result: u64 = Example.run();
+    assert(result == EXPECTED);
+    result
+}
+
+test recursive_static_suffix_order {
+    let expected: Array<usize, 11> = [10, 7, 4, 1, 0, 9, 8, 6, 3, 5, 2];
+    assert(run() == encode(expected.as_slice()));
+}
+
+test empty_and_embedded_zero {
+    assert(suffix_array(Slice<u8>.empty()).is_empty());
+    let bytes: Array<u8, 4> = [255, 0, 255, 0];
+    let order = suffix_array(bytes.as_slice());
+    let expected: Array<usize, 4> = [3, 1, 2, 0];
+    assert(encode(order.as_slice()) == encode(expected.as_slice()));
+}
+
+test repeated_text_across_word_boundaries {
+    let bytes = Array<u8, 257>.from_fn(|i| (i % 2usize).as(u8));
+    let order = suffix_array(bytes.as_slice());
+    assert(order.len() == 257usize);
+    for i in 0usize..129usize {
+        assert(order[i].* == 256usize - 2usize * i);
+    }
+    for i in 0usize..128usize {
+        assert(order[129usize + i].* == 255usize - 2usize * i);
+    }
+}
+
+test reject_duplicate_and_misordered_suffixes {
+    let bytes: Array<u8, 3> = [0, 0, 0];
+    let duplicate: Array<usize, 3> = [2, 1, 1];
+    let unsorted: Array<usize, 3> = [2, 0, 1];
+    assert(not valid_order(bytes.as_slice(), duplicate.as_slice(), 3));
+    assert(not valid_order(bytes.as_slice(), unsorted.as_slice(), 3));
+}

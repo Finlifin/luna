@@ -1,0 +1,83 @@
+use builtin.text.decode_utf8_char;
+use std.prelude.*;
+
+-- Read either the first or the virtual second copy, always at a
+-- scalar boundary. Widening the two-copy cursor avoids 2*n overflow.
+fn step(input: str, pos: u128) -> Tuple<char, u128> {
+    let n = input.byte_length().as(u128);
+    let base = if pos >= n { n } else { 0u128 }
+    let (ch, after) = decode_utf8_char(input, (pos - base).as(u64)).unwrap();
+    (ch, base + after.as(u128))
+}
+
+-- Duval's pre-Lyndon scan. Equal symbols advance both cursors by the
+-- same byte width. A strict increase starts a fresh comparison.
+fn group_at(input: str, start: u128, limit: u128) -> Tuple<u128, u128> {
+    let (_, after) = step(input, start);
+    var j = after;
+    var k = start;
+    while j < limit {
+        let (left, next_left) = step(input, k);
+        let (right, next_right) = step(input, j);
+        break while left > right;
+        k = if left < right { start } else { next_left }
+        j = next_right;
+    }
+    (k, j - k)
+}
+
+pub struct Factors {
+    text: str,
+    start: u64,
+    last: u64,
+    width: u64,
+}
+
+impl Factors {
+    pub pure fn new(input: str) -> &input Self {
+        Self { text: input, start: 0u64, last: 0u64, width: 0u64 }
+    }
+
+    -- Cache the entire equal-factor group so a^n takes one scan.
+    pub fn next(*self) -> &self.text.* ?str
+    where
+        outcomes read(self, self.text.*) and modify(self.start, self.width, self.last) and system(),
+    {
+        let input = self.text.*;
+        let start = self.start.*;
+        let n = input.byte_length();
+        return null while start == n;
+        if self.width.* == 0u64 or start > self.last.* {
+            let (last, width) = group_at(input, start.as(u128), n.as(u128));
+            self.last.* = last.as(u64);
+            self.width.* = width.as(u64);
+        }
+        self.start.* = start + self.width.*;
+        input.slice(start, self.start.*)
+    }
+}
+
+pub inline effect on_factor(value: str);
+
+pub inline fn for_each_factor(input: str) -> #on_factor void {
+    let factors = Factors.new(input);
+    while factors.next() is value? do {
+        on_factor(value)#;
+    }
+}
+
+-- Earliest byte offset of a minimum scalar rotation. Empty input has
+-- offset zero. No concatenation or storage proportional to n is needed.
+pub fn minimum_rotation(input: str) -> u64 {
+    let n = input.byte_length().as(u128);
+    var start = 0u128;
+    var best = 0u128;
+    while start < n {
+        best = start;
+        let (last, width) = group_at(input, start, n + n);
+        while start <= last {
+            start += width;
+        }
+    }
+    best.as(u64)
+}

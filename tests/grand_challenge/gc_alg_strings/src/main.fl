@@ -1,0 +1,15 @@
+use alg_011;
+use alg_014;
+use gc_harness.{Digest256, TraceDigest, expected_digest, report}
+
+pub fn main() -> i32 {
+    const SA_DIGEST: Digest256 = expected_digest([alg_011.EXPECTED]);
+    const LYNDON_DIGEST: Digest256 = expected_digest([alg_014.EXPECTED]);
+    let suffixes = TraceDigest.new();
+    suffixes.record(alg_011.run());
+    report("ALG-011", SA_DIGEST, suffixes.finish());
+    let factors = TraceDigest.new();
+    factors.record(alg_014.run());
+    report("ALG-014", LYNDON_DIGEST, factors.finish());
+    0i32
+}

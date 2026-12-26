@@ -1,0 +1,18 @@
+use std.prelude.*;
+
+fn transfer(source: Slice<usize>, dest: Slice<usize>)
+where
+    requires separated(source, dest),
+{
+    if not source.is_empty() and not dest.is_empty() {
+        dest[0usize].* = source[0usize].*;
+    }
+}
+
+pub fn copy_prefix(source: Slice<usize>, dest: Slice<usize>, count: usize)
+where
+    requires separated(source, dest),
+{
+    let prefix? = dest.slice(0usize, count) else { abort() }
+    transfer(source, prefix);
+}

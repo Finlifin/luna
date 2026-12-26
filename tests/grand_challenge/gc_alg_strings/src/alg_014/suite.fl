@@ -1,0 +1,221 @@
+use alg_014.array.LyndonArray;
+use alg_014.duval.{for_each_factor, minimum_rotation, on_factor}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle}
+use meta;
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+{-
+    For a word of at most six ASCII letters, the length, both complete
+    arrays, all factor lengths and rotation fit in twenty octal digits.
+    This compares the entire answer without hash collisions.
+-}
+const SEED: str = "banana";
+
+trait SmallWord {
+    fn evaluate(bytes: Slice<u8>) -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A;
+
+    ^attrs.comptime_phase
+    pure comptime fn bake(input: str) -> u64;
+}
+
+struct Suite {}
+
+impl SmallWord for Suite {
+    fn evaluate(bytes: Slice<u8>) -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+        let input = builtin.text.from_utf8(bytes.ref).unwrap();
+        assert(input.is_ascii() and input.len() <= 6usize);
+        let table = LyndonArray<.A = A, .allocator = alloc>.try_build(bytes)!;
+        assert(table.len() == input.len() and table.verify_invariants());
+        var digits = input.byte_length();
+        for i in 0usize..table.len() {
+            let (a, b) = table.get(i).unwrap();
+            digits = (digits * 8u64 + a.as(u64)) * 8u64 + b.as(u64);
+        }
+        var covered = 0u64;
+        let count = covered.ref;
+        let output = digits.ref;
+        for_each_factor(input)# {
+            on_factor(part) => {
+                let end = count.* + part.byte_length();
+                assert(part == input.slice(count.*, end).unwrap());
+                count.* = end;
+                output.* = output.* * 8u64 + part.byte_length();
+            },
+        }
+        assert(covered == input.byte_length());
+        digits * 8u64 + minimum_rotation(input)
+    }
+}
+
+-- Duval on the first factor of a small ASCII suffix, with either
+-- alphabet order. The doubled scan also computes the minimum rotation.
+pure comptime fn first(input: str, start: u64, reverse: bool) -> Tuple<u64, u64> {
+    var j = start + 1u64;
+    var k = start;
+    while j < input.byte_length() {
+        let a = input.byte(k).unwrap();
+        let b = input.byte(j).unwrap();
+        break while a != b and a < b == reverse;
+        k = if a == b { k + 1u64 } else { start }
+        j += 1u64;
+    }
+    (j - k, k)
+}
+
+comptime impl SmallWord for Suite {
+    pure comptime fn bake(input: str) -> u64 {
+        let n = input.byte_length();
+        if n > 6u64 or not input.is_ascii() {
+            meta.compilation.err("the compact trace takes at most six ASCII bytes");
+        }
+        var digits = n;
+        for i in 0u64..n {
+            let (a, _) = first(input, i, false);
+            let (b, _) = first(input, i, true);
+            digits = (digits * 8u64 + a) * 8u64 + b;
+        }
+        var pos = 0u64;
+        while pos < n {
+            let (width, _) = first(input, pos, false);
+            digits = digits * 8u64 + width;
+            pos += width;
+        }
+        let twice = input.concat(input);
+        var start = 0u64;
+        var rotation = 0u64;
+        while start < n {
+            rotation = start;
+            let (width, last) = first(twice, start, false);
+            while start <= last {
+                start += width;
+            }
+        }
+        digits * 8u64 + rotation
+    }
+}
+
+pub const EXPECTED: u64 = Suite.bake(SEED);
+
+impl AllocationCase for Suite {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        let bytes = Array<u8, 6>.from_fn(|i: usize| -> u8 { SEED.byte(i.as(u64)).unwrap() });
+        deliver_alloc<allocator>(Suite.evaluate<A, allocator>(bytes.as_slice()))
+    }
+}
+
+struct Sample {
+    data: Array<u8, 6>,
+    len: usize,
+}
+
+impl Sample {
+    fn bytes(*self) -> &self.data Slice<u8> {
+        let storage = self.data.as_slice();
+        storage.slice(0usize, self.len.*).unwrap()
+    }
+}
+
+impl Draw for Sample {
+    fn draw() -> #Random !TestErr Self {
+        let n = (Random()# % 7u64).as(usize);
+        let data = Array<u8, 6>.from_repeat(0u8);
+        for i in 0usize..n {
+            data[i].* = (Random()# % 3u64).as(u8);
+        }
+        Self { data: data, len: n }
+    }
+}
+
+struct Subject {}
+
+impl NaiveOracle<Sample, u64> for Subject {
+    fn initial() -> Self = Self {}
+
+    fn apply(*self, command: *Sample) -> u64 {
+        Suite.evaluate<DefaultAllocator, DefaultAllocator.default>(command.bytes()).unwrap()
+    }
+
+    fn verify_invariants(*self) -> bool = true;
+}
+
+-- Independent definition: a Lyndon word is strictly smaller than
+-- every proper nonempty suffix. Try lengths from longest to shortest.
+struct Exhaustive {}
+
+impl Exhaustive {
+    fn longest(s: Slice<u8>, i: usize, reverse: bool) -> usize {
+        var end = s.len();
+        while end > i + 1usize {
+            var ok = true;
+            for j in (i + 1usize)..end {
+                var k = 0usize;
+                while j + k < end and s[i + k].* == s[j + k].* {
+                    k += 1usize;
+                }
+                if j + k == end or s[i + k].* < s[j + k].* == reverse {
+                    ok = false;
+                    break;
+                }
+            }
+            return end - i while ok;
+            end -= 1usize;
+        }
+        1usize
+    }
+
+    fn rotation(s: Slice<u8>) -> usize {
+        let n = s.len();
+        var best = 0usize;
+        for i in 1usize..n {
+            for k in 0usize..n {
+                let a = s[(i + k) % n].*;
+                let b = s[(best + k) % n].*;
+                continue while a == b;
+                if a < b {
+                    best = i;
+                }
+                break;
+            }
+        }
+        best
+    }
+}
+
+impl NaiveOracle<Sample, u64> for Exhaustive {
+    fn initial() -> Self = Self {}
+
+    fn apply(*self, command: *Sample) -> u64 {
+        let s = command.bytes();
+        var digits = s.len().as(u64);
+        for i in 0usize..s.len() {
+            digits = digits * 8u64 + Self.longest(s, i, false).as(u64);
+            digits = digits * 8u64 + Self.longest(s, i, true).as(u64);
+        }
+        var pos = 0usize;
+        while pos < s.len() {
+            let width = Self.longest(s, pos, false);
+            digits = digits * 8u64 + width.as(u64);
+            pos += width;
+        }
+        digits * 8u64 + Self.rotation(s).as(u64)
+    }
+
+    fn verify_invariants(*self) -> bool = true;
+}
+
+pub fn run() -> u64 {
+    let value: u64 = Suite.run();
+    assert(value == EXPECTED);
+    let scratch = Array<u8, 8192>.from_repeat(0u8);
+    assert(check_allocators(Suite, scratch.as_slice()).unwrap() > 0usize);
+    let witness = check_oracle(Subject, Exhaustive, Sample, u64, .seed = 14u64).unwrap();
+    assert(witness == null);
+    value
+}
