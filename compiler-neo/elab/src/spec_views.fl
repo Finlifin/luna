@@ -3115,8 +3115,19 @@ fn expand_selected(
                     if arguments.runtime == luna_pool.RuntimeEnvId.empty {
                         let fn_args = expr_methods.type_arguments(body, arguments.types)!;
                         if not fn_args.is_empty() {
+                            -- Inherent method calls also use a function head.
+                            -- The pack flattens two lexical frames. Recover
+                            -- the split before replaying either binder.
+                            var binder = sigs.Binder.open(fc, file, call.func)!;
+                            if binder.ref.parent() is parent? do {
+                                impl_frame = witness_impl_frame(fc, file, call.func, parent)!;
+                            }
+                            if impl_frame is frame? do {
+                                return error ElabErr.InvalidCall while fn_args.len() < frame.prefix();
+                            } else {
+                                impl_frame = ImplFrame { ordinary: 0u32, quotes: 0u32, nested: true }
+                            }
                             impl_args = fn_args;
-                            impl_frame = ImplFrame { ordinary: 0u32, quotes: 0u32, nested: true }
                         }
                     }
                 },
@@ -5143,4 +5154,35 @@ test mounted_flimg_spec_fn_memory_effect_and_view_expand_across_images {
                 saw_match,
             );
     }
+}
+
+test replayed_spec_method_resolves_trait_subject_in_callers_frame {
+    var code = 0u16;
+    let source =
+        "pub trait Source { spec fn region(*self) -> MemoryView; } "
+        "pub spec fn read(...views:MemoryView) -> MemoryEffect; "
+        "struct Handler where T, A, quote owner: lift *A {} "
+        "impl Handler<T, A, a> where T, A :- Source, quote a: lift *A { "
+        "spec fn observe(*self, value:*G) -> MemoryEffect where G :- Source "
+        "{ read(G.as(Source).region(value)) } "
+        "fn run(*self, arg:*B) where B :- Source, outcomes self.observe(arg) {} }";
+    let body = expr_tests.program(source, code.ref, .builtin_protocols = true, .nested_owner = true).unwrap();
+    std.panic.assert_eq(code, 0u16);
+    std.panic.assert(not body.contracts.outcomes_exprs.is_empty());
+}
+
+
+test replayed_spec_method_uses_impl_quote_in_generic_caller {
+    var code = 0u16;
+    let source =
+        "pub trait Source { spec fn region(*self) -> MemoryView; } "
+        "pub spec fn read(...views:MemoryView) -> MemoryEffect; "
+        "struct Handler where T, A, quote owner: lift *A {} "
+        "impl Handler<T, A, a> where T, A :- Source, quote a: lift *A { "
+        "spec fn observe(*self, cell:MemoryView) -> MemoryEffect "
+        "{ read(A.as(Source).region(a), cell) } "
+        "fn run(*self, arg:*B) where B :- Source, outcomes self.observe(arg'cell) {} }";
+    let body = expr_tests.program(source, code.ref, .builtin_protocols = true, .nested_owner = true).unwrap();
+    std.panic.assert_eq(code, 0u16);
+    std.panic.assert(not body.contracts.outcomes_exprs.is_empty());
 }
