@@ -1,0 +1,383 @@
+use ds_50.{Binding, Database, Datalog, Fact, Pattern, Rule, on_tuple, term}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use meta;
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+struct Pair {
+    x: u32,
+    y: u32,
+}
+
+struct Triple {
+    x: u32,
+    y: u32,
+    z: u32,
+}
+
+struct Quad {
+    x: u32,
+    y: u32,
+    z: u32,
+    w: u32,
+}
+
+const TRIANGLE: Pattern = Pattern.compile(Triple, [term(0u8, .x, .y), term(1u8, .y, .z), term(2u8, .z, .x)]);
+const CYCLE: Pattern = Pattern.compile(Quad, [term(0u8, .x, .y), term(1u8, .y, .z), term(2u8, .z, .w), term(3u8, .w, .x)]);
+const COMMON: Pattern = Pattern.compile(Pair, [term(0u8, .x, .y), term(1u8, .x, .y), term(2u8, .x, .y)]);
+const PATHS: Pattern = Pattern.compile(Pair, [term(4u8, .x, .y)]);
+const SEED: Rule = Rule.compile(Pair, term(4u8, .x, .y), [term(0u8, .x, .y)]);
+const TRANSITIVE: Rule = Rule.compile(Triple, term(4u8, .x, .z), [term(4u8, .x, .y), term(4u8, .y, .z)]);
+const RULES: Array<Rule, 2> = [TRANSITIVE, SEED];
+
+fn fact(relation: u8, x: u32, y: u32) -> Fact = Fact { relation: relation, left: x, right: y }
+
+struct Reply {
+    size: usize,
+    triangle: BitVec<64>,
+    cycle: Array<BitVec<64>, 4>,
+    paths: BitVec<64>,
+    common: BitVec<64>,
+}
+
+derive Clone, Copy, Eq for Reply;
+
+struct Stream {
+    words: Array<BitVec<64>, 4>,
+    minimum: usize,
+    valid: bool,
+}
+
+impl Stream {
+    fn push(*self, row: Binding, width: usize) {
+        self.valid.* = self.valid.* and row.len() == width and row.get(width) matches null;
+        var code = 0usize;
+        for i in 0usize..width {
+            let x = row.get(i).unwrap();
+            assert(x < 4u32);
+            code = code * 4usize + x.as(usize);
+        }
+        self.valid.* = self.valid.* and self.minimum.* <= code;
+        self.minimum.* = code + 1usize;
+        let word = self.words[code / 64usize];
+        word.* = word.* or BitVec<64>.from_bit(code % 64usize);
+    }
+}
+
+fn collect(db: *Database, pattern: Pattern, width: usize, valid: *bool) -> Array<BitVec<64>, 4> {
+    let stream = Stream { words: Array<BitVec<64>, 4>.from_repeat(BitVec<64>.zero()), minimum: 0usize, valid: true }
+    let out = stream.ref;
+    let _ = db.visit(pattern.ref)# {
+        on_tuple(row) => {
+            out.push(row, width);
+        },
+    }
+    valid.* = valid.* and stream.valid;
+    stream.words
+}
+
+fn query(db: *Database, valid: *bool) -> Reply {
+    let triangles = collect(db, TRIANGLE, 3usize, valid);
+    let cycles = collect(db, CYCLE, 4usize, valid);
+    let paths = collect(db, PATHS, 2usize, valid);
+    let common = collect(db, COMMON, 2usize, valid);
+    Reply { size: db.len(), triangle: triangles[0usize].*, cycle: cycles, paths: paths[0usize].*, common: common[0usize].* }
+}
+
+-- Independent enumeration of the four directed rings with chords.
+-- Each cycle word fixes x. Its bit index is 16y + 4z + w.
+pure comptime fn reference() -> u64 {
+    let words: meta.List<u64> = [35, 0x8C0, 0x8000000, 0x100000000000, 0x2000000000000, 0x40, 0xFFFF, 0x1842];
+    var result = 0u64;
+    for x in words {
+        result = result *% 257u64 +% x;
+    }
+    result
+}
+
+pub const EXPECTED: u64 = reference();
+
+struct Fixture {}
+
+impl Fixture {
+    fn attempt() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+        let input = Array<Fact, 20>.from_repeat(fact(0u8, 0u32, 1u32));
+        for r in 0usize..4usize {
+            for x in 0usize..4usize {
+                input[r * 4usize + x].* = fact(r.as(u8), x.as(u32), ((x + 1usize) % 4usize).as(u32));
+            }
+        }
+        input[16usize].* = fact(0u8, 0u32, 2u32);
+        input[17usize].* = fact(1u8, 1u32, 3u32);
+        input[18usize].* = fact(2u8, 2u32, 0u32);
+        let saved = input;
+        let rules = RULES;
+        let result = Datalog<.A = A, .allocator = alloc>.try_solve(input.as_slice(), rules.as_slice());
+        assert(input == saved);
+        let db = result!;
+        assert(db.verify_invariants() and db.rounds() == 3usize);
+        let view = db.view();
+        var valid = true;
+        let report = query(view.ref, valid.ref);
+        assert(valid and report.size == 35usize);
+        var trace = report.size.as(u64) *% 257u64 +% report.triangle.to_uint();
+        for i in 0usize..4usize {
+            trace = trace *% 257u64 +% report.cycle[i].*.to_uint();
+        }
+        trace = trace *% 257u64 +% report.paths.to_uint();
+        trace *% 257u64 +% report.common.to_uint()
+    }
+}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(Fixture.attempt<A, allocator>())
+    }
+}
+
+struct Input {
+    facts: Array<Fact, 48>,
+    n: usize,
+}
+
+impl Draw for Input {
+    fn draw() -> #Random !TestErr Self {
+        let facts = Array<Fact, 48>.from_repeat(fact(0u8, 0u32, 0u32));
+        let n = (Random()# % 49u64).as(usize);
+        for i in 0usize..n {
+            let r = (Random()# % 4u64).as(u8);
+            let x = (Random()# % 4u64).as(u32);
+            let y = (Random()# % 4u64).as(u32);
+            facts[i].* = fact(r, x, y);
+        }
+        Self { facts: facts, n: n }
+    }
+}
+
+struct Subject {
+    valid: bool,
+}
+
+impl NaiveOracle<Input, Reply> for Subject {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, step: *Input) -> Reply {
+        let facts = step.facts.as_slice();
+        let rules = RULES;
+        let db = Datalog.solve(facts.slice(0usize, step.n.*).unwrap(), rules.as_slice());
+        let view = db.view();
+        self.valid.* = db.verify_invariants();
+        for i in 0usize..step.n.* {
+            self.valid.* = self.valid.* and view.contains(step.facts[i].*);
+        }
+        query(view.ref, self.valid)
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct Direct {
+    valid: bool,
+}
+
+impl NaiveOracle<Input, Reply> for Direct {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, step: *Input) -> Reply {
+        let matrix = Array<bool, 64>.from_repeat(false);
+        let reach = Array<bool, 16>.from_repeat(false);
+        var n = 0usize;
+        for i in 0usize..step.n.* {
+            let pair = step.facts[i].left.*.as(usize) * 4usize + step.facts[i].right.*.as(usize);
+            let index = step.facts[i].relation.*.as(usize) * 16usize + pair;
+            if not matrix[index].* {
+                n += 1usize;
+            }
+            matrix[index].* = true;
+            if index < 16usize {
+                reach[pair].* = true;
+            }
+        }
+
+        -- Warshall computes nonempty paths, including diagonal cycles.
+        for k in 0usize..4usize {
+            for i in 0usize..4usize {
+                for j in 0usize..4usize {
+                    if reach[i * 4usize + k].* and reach[k * 4usize + j].* {
+                        reach[i * 4usize + j].* = true;
+                    }
+                }
+            }
+        }
+
+        var paths = BitVec<64>.zero();
+        var common = BitVec<64>.zero();
+        var triangles = BitVec<64>.zero();
+        let cycles = Array<BitVec<64>, 4>.from_repeat(BitVec<64>.zero());
+        for x in 0usize..4usize {
+            for y in 0usize..4usize {
+                let xy = x * 4usize + y;
+                if reach[xy].* {
+                    paths = paths or BitVec<64>.from_bit(xy);
+                    n += 1usize;
+                }
+                if matrix[xy].* and matrix[16usize + xy].* and matrix[32usize + xy].* {
+                    common = common or BitVec<64>.from_bit(xy);
+                }
+                for z in 0usize..4usize {
+                    let prefix = matrix[xy].* and matrix[16usize + y * 4usize + z].*;
+                    if prefix and matrix[32usize + z * 4usize + x].* {
+                        triangles = triangles or BitVec<64>.from_bit(16usize * x + 4usize * y + z);
+                    }
+                    for w in 0usize..4usize {
+                        if prefix and matrix[32usize + z * 4usize + w].* and matrix[48usize + w * 4usize + x].* {
+                            cycles[x].* = cycles[x].* or BitVec<64>.from_bit(16usize * y + 4usize * z + w);
+                        }
+                    }
+                }
+            }
+        }
+        self.valid.* = n <= 80usize;
+        Reply { size: n, triangle: triangles, cycle: cycles, paths: paths, common: common }
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+pub fn run() -> u64 {
+    let scratch = scratch_bytes(131072usize);
+    assert(check_allocators(Fixture, scratch.as_slice()).unwrap() > 0usize);
+    let failure = check_oracle(Subject, Direct, Input, Reply, .label = "DS-50", .seed = 50u64).unwrap();
+    assert(failure matches null);
+    let trace: u64 = Fixture.run();
+    assert(trace == EXPECTED);
+    trace
+}
+
+test joins {
+    assert(run() == EXPECTED);
+}
+
+const CLOSED: Pattern = Pattern.compile(Triple, [term(0u8, .x, .y), term(0u8, .y, .z), term(0u8, .z, .x)]);
+const CLOSURE: Rule = Rule.compile(Triple, term(0u8, .x, .z), [term(0u8, .x, .y), term(0u8, .y, .z)]);
+fn edge(x: u32, y: u32) -> Fact = Fact { relation: 0u8, left: x, right: y }
+
+test recursive_triangle {
+    let facts: Array<Fact, 3> = [edge(2u32, 3u32), edge(3u32, 7u32), edge(7u32, 2u32)];
+    let rules: Array<Rule, 1> = [CLOSURE];
+    let db = Datalog.solve(facts.as_slice(), rules.as_slice());
+    let view = db.view();
+    assert(view.len() == 9usize and db.verify_invariants());
+    let pattern = CLOSED;
+    var count = 0usize;
+    let hits = count.ref;
+    let _ = view.visit(pattern.ref)# {
+        on_tuple(row) => {
+            hits.* += 1usize;
+        },
+    }
+    assert(count == 27usize);
+}
+
+struct Single {
+    x: u32,
+}
+
+struct OrderedRing {
+    x: u32,
+    y: u32,
+    w: u32,
+    z: u32,
+}
+
+test diagonal_and_boundaries {
+    const LOOPS: Pattern = Pattern.compile(Single, [term(255u8, .x, .x)]);
+    let query = LOOPS;
+    let rules = RULES;
+    let empty = Datalog.solve(Slice<Fact>.empty(), rules.as_slice());
+    assert(empty.rounds() == 0usize and empty.verify_invariants());
+    let base = empty.view();
+    let _ = base.visit(query.ref)# {
+        on_tuple(row) => {
+            abort();
+        },
+    }
+    let facts: Array<Fact, 5> =
+        [fact(255u8, 0u32, 0u32), fact(255u8, 0u32, u32.MAX), fact(255u8, 42u32, 0u32), fact(255u8, u32.MAX, u32.MAX), fact(255u8, 0u32, 0u32)];
+    let db = Datalog.solve(facts.as_slice(), rules.as_slice());
+    let view = db.view();
+    assert(view.len() == 4usize and db.verify_invariants() and db.rounds() == 0usize);
+    assert(view.contains(fact(255u8, 0u32, u32.MAX)));
+    assert(not view.contains(fact(255u8, u32.MAX, 0u32)));
+    assert(not view.contains(fact(255u8, 42u32, 42u32)));
+    assert(not view.contains(fact(255u8, 0u32, 7u32)));
+    var count = 0usize;
+    let hits = count.ref;
+    let _ = view.visit(query.ref)# {
+        on_tuple(row) => {
+            let value = if hits.* == 0usize { 0u32 } else { u32.MAX }
+            assert(row.len() == 1usize and row.get(0usize).contains(value));
+            hits.* += 1usize;
+        },
+    }
+    assert(count == 2usize);
+}
+
+-- Project w before z. This constrains z from both ends of the ring.
+test skewed_intersections {
+    const RING: Pattern = Pattern.compile(OrderedRing, [term(0u8, .x, .y), term(1u8, .y, .z), term(2u8, .z, .w), term(3u8, .w, .x)]);
+    let facts = Vec<Fact>.with_capacity(4096usize);
+    for i in 0usize..1024usize {
+        let x = i.as(u32);
+        facts.push(fact(0u8, x, u32.MAX));
+        facts.push(fact(1u8, u32.MAX, x));
+        facts.push(fact(2u8, x, x));
+        facts.push(fact(3u8, x, x));
+    }
+    let db = Datalog.solve(facts.as_slice(), Slice<Rule>.empty());
+    assert(db.verify_invariants());
+    let view = db.view();
+    let queries: Array<Pattern, 2> = [TRIANGLE, RING];
+    for q in 0usize..2usize {
+        var count = 0usize;
+        let hits = count.ref;
+        let probes = view.visit(queries[q])# {
+            on_tuple(row) => {
+                let x = hits.*.as(u32);
+                assert(row.len() == 3usize + q);
+                assert(row.get(0usize).contains(x) and row.get(1usize).contains(u32.MAX));
+                for i in 2usize..row.len() {
+                    assert(row.get(i).contains(x));
+                }
+                hits.* += 1usize;
+            },
+        }
+        assert(count == 1024usize and probes < 20000usize);
+    }
+}
+
+test mutual_reverse_recursion {
+    -- The head projection reverses endpoints and the second atom
+    -- opens the reverse index when it supplies the next delta.
+    const BACK: Rule = Rule.compile(Pair, term(1u8, .y, .x), [term(0u8, .x, .y)]);
+    const STEP: Rule = Rule.compile(Triple, term(0u8, .x, .z), [term(0u8, .x, .y), term(1u8, .z, .y)]);
+    let rules: Array<Rule, 2> = [BACK, STEP];
+    let facts: Array<Fact, 3> = [edge(3u32, 5u32), edge(1u32, 3u32), edge(5u32, 7u32)];
+    let db = Datalog.solve(facts.as_slice(), rules.as_slice());
+    let view = db.view();
+    assert(view.len() == 12usize and db.verify_invariants());
+    for i in 0usize..4usize {
+        for j in 0usize..4usize {
+            let x = i.as(u32) * 2u32 + 1u32;
+            let y = j.as(u32) * 2u32 + 1u32;
+            assert(view.contains(fact(0u8, x, y)) == (i < j));
+            assert(view.contains(fact(1u8, y, x)) == (i < j));
+        }
+    }
+}

@@ -1,0 +1,228 @@
+use soa_kit.{SoaRecord, SoaVec}
+use std.prelude.*;
+
+pure fn key(root: usize, a: u32, b: u32) -> u128 = (root.as(u64)'bitvec ++ a'bitvec ++ b'bitvec).as(u128);
+pure fn first(x: u128) -> u32 = x'bitvec[32..64].as(u32);
+pure fn second(x: u128) -> u32 = x'bitvec[0..32].as(u32);
+pure fn relation_id(x: u128) -> usize = x'bitvec[64..128].as(usize);
+
+struct Prefix {
+    symbol: u32,
+    start: usize,
+    count: u32,
+}
+
+derive Clone, Copy, SoaRecord for Prefix;
+
+struct Band {
+    start: usize,
+    stop: usize,
+}
+
+derive Clone, Copy for Band;
+
+impl Band {
+    fn empty() -> Self = Self { start: 0usize, stop: 0usize }
+    fn len(self) -> usize = self.stop - self.start;
+}
+
+-- The four-byte index binds to an immutable image. A singleton
+-- projects the leaf directly, a wider branch projects its interval.
+struct Width where quote table: *Image {
+    index: u32,
+}
+
+enum Kind {
+    single,
+    branch,
+}
+
+derive Clone, Copy, Eq for Kind;
+
+pure comptime fn Payload(tag: Symbol) -> Type {
+    tag match {
+        .single => u32,
+        .branch => Band,
+        _ => NoReturn,
+    }
+}
+
+impl VariantPatternView for Width<table> where quote table: *Image {
+    assoc Tag: Type = Kind;
+    assoc View: pure comptime fn(Symbol) -> Type = Payload;
+
+    fn variant_pattern_view_tag(*self) -> Kind {
+        if table.counts[self.index.*.as(usize)].* == 1u32 { .single } else { .branch }
+    }
+
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
+        let i = self.index.*.as(usize);
+        let start = table.starts[i].*;
+        inline if tag == .branch { Band { start: start, stop: start + table.counts[i].*.as(usize) } } else { table.values[start].* }
+    }
+}
+
+-- No writer or callback intervenes between tag and payload projections.
+unsafe impl StableVariantPatternView for Width<table> where quote table: *Image {}
+
+pure fn midpoint(lo: usize, hi: usize) -> m: usize
+where
+    requires lo < hi,
+    ensures lo <= m and m < hi,
+{
+    lo + (hi - lo) / 2usize
+}
+
+fn lower(values: Slice<u32>, band: Band, x: u32) -> usize {
+    var lo = band.start;
+    var hi = band.stop;
+    while lo < hi {
+        let mid = midpoint(lo, hi);
+        if values[mid].* < x {
+            lo = mid + 1usize;
+        } else {
+            hi = mid;
+        }
+    }
+    lo
+}
+
+struct Image {
+    roots: Slice<Band>,
+    symbols: Slice<u32>,
+    starts: Slice<usize>,
+    counts: Slice<u32>,
+    values: Slice<u32>,
+}
+
+derive Clone, Copy for Image;
+
+impl Image {
+    fn band(self, root: usize) -> Band {
+        return Band.empty() while root >= self.roots.len();
+        self.roots[root].*
+    }
+
+    fn locate(self, root: usize, x: u32) -> ?usize {
+        let range = self.band(root);
+        let i = lower(self.symbols, range, x);
+        if i < range.stop and self.symbols[i].* == x { i } else { null }
+    }
+
+    fn children(self, root: usize, x: u32) -> Band {
+        let i? = self.locate(root, x) else { return Band.empty(); }
+        let start = self.starts[i].*;
+        Band { start: start, stop: start + self.counts[i].*.as(usize) }
+    }
+
+    fn contains(self, root: usize, x: u32, y: u32) -> bool {
+        let i? = self.locate(root, x) else { return false; }
+        let width = Width<self.ref> { index: i.as(u32) }
+        width match {
+            .single(value) => value == y,
+            .branch(band) => {
+                let pos = lower(self.values, band, y);
+                pos < band.stop and self.values[pos].* == y
+            },
+        }
+    }
+
+    fn verify(self, vocabulary: usize) -> bool {
+        return false while Type.size_of(Width<self.ref>) != 4usize;
+        var pos = 0usize;
+        var symbol = 0usize;
+        for root in 0usize..self.roots.len() {
+            let span = self.roots[root].*;
+            continue while span.len() == 0usize;
+            return false while span.start != symbol;
+            for i in span.start..span.stop {
+                let x = self.symbols[i].*;
+                return false while x.as(usize) >= vocabulary or self.starts[i].* != pos or self.counts[i].* == 0u32;
+                return false while i > span.start and self.symbols[i - 1usize].* >= x;
+                let end = pos + self.counts[i].*.as(usize);
+                return false while end > self.values.len();
+                for j in pos..end {
+                    let y = self.values[j].*;
+                    return false while y.as(usize) >= vocabulary or (j > pos and self.values[j - 1usize].* >= y);
+                    let opposite = if root % 2usize == 0usize { root + 1usize } else { root - 1usize }
+                    return false while not self.contains(opposite, y, x);
+                }
+                pos = end;
+                symbol += 1usize;
+            }
+        }
+        pos == self.values.len() and symbol == self.symbols.len()
+    }
+}
+
+struct Trie
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    roots: Vec<Band, .A = A, .allocator = allocator>,
+    prefix: SoaVec<Prefix, .A = A, .allocator = allocator>,
+    values: Vec<u32, .A = A, .allocator = allocator>,
+}
+
+impl Trie<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    spec fn storage(*self) -> MemoryView = union_view(self.roots.buffer(), self.prefix.buffer(), self.values.buffer());
+
+    fn image(*self) -> &self.storage() Image
+    where
+        outcomes read(self, self.storage()) and write(self.prefix) and system(),
+    {
+        Image {
+            roots: self.roots.as_slice(),
+            symbols: self.prefix.col(.symbol),
+            starts: self.prefix.col(.start),
+            counts: self.prefix.col(.count),
+            values: self.values.as_slice(),
+        }
+    }
+
+    -- Roots 2r and 2r+1 index the same relation in opposite variable
+    -- orders. Sorting the packed triples builds both tries in one pass.
+    fn build(facts: Slice<u128>) -> !AllocErr Self {
+        let capacity = facts.len().checked_mul(2usize).ok_or(AllocErr.InvalidLayout)!;
+        let order = Vec<u128, .A = A, .allocator = alloc>.try_with_capacity(capacity)!;
+        var roots = 0usize;
+        for i in 0usize..facts.len() {
+            let word = facts[i].*;
+            let root = relation_id(word) * 2usize;
+            roots = roots.max(root + 2usize);
+            order.try_push(key(root, first(word), second(word)))!;
+            order.try_push(key(root + 1usize, second(word), first(word)))!;
+        }
+        order.as_slice().sort_unstable();
+        let tree = Self {
+            roots: Vec<Band, .A = A, .allocator = alloc>.try_with_capacity(roots)!,
+            prefix: SoaVec<Prefix, .A = A, .allocator = alloc>.try_with_capacity(capacity)!,
+            values: Vec<u32, .A = A, .allocator = alloc>.try_with_capacity(capacity)!,
+        }
+        for i in 0usize..roots {
+            tree.roots.try_push(Band.empty())!;
+        }
+        for i in 0usize..order.len() {
+            let word = order[i].*;
+            continue while i > 0usize and word == order[i - 1usize].*;
+            let root = relation_id(word);
+            let range = tree.roots[root];
+            let x = first(word);
+            let n = tree.prefix.len();
+            if range.start.* == range.stop.* or tree.prefix.col_get(.symbol, n - 1usize).unwrap() != x {
+                return error AllocErr.InvalidLayout while n > 0xFFFFFFFFusize;
+                if range.start.* == range.stop.* {
+                    range.start.* = n;
+                }
+                range.stop.* = n + 1usize;
+                tree.prefix.try_push(Prefix { symbol: x, start: tree.values.len(), count: 1u32 })!;
+            } else {
+                tree.prefix.col_ptr(.count, n - 1usize).unwrap().* += 1u32;
+            }
+            tree.values.try_push(second(word))!;
+        }
+        tree
+    }
+}

@@ -1,0 +1,152 @@
+use plan.Pattern;
+use std.prelude.*;
+use trie.{Band, Image, lower}
+
+pub struct Binding {
+    values: Array<u32, 8>,
+    arity: usize,
+}
+
+derive Clone, Copy for Binding;
+
+impl Binding {
+    pub fn len(*self) -> usize = self.arity.*;
+
+    pub fn get(*self, index: usize) -> ?u32 {
+        if index < self.arity.* { self.values[index].* } else { null }
+    }
+}
+
+pub inline effect on_tuple(row: Binding);
+
+struct Cursor {
+    band: Band,
+    delta: bool,
+    primary: bool,
+    diagonal: bool,
+    root: usize,
+}
+
+derive Clone, Copy for Cursor;
+
+impl Cursor {
+    fn empty() -> Self = Self { band: Band.empty(), delta: false, primary: false, diagonal: false, root: 0usize }
+
+    fn seek(*self, image: Image, minimum: u32) -> ?u32 {
+        let data = if self.primary.* { image.symbols } else { image.values }
+        let band = self.band.*;
+        return null while band.start == band.stop;
+        var at = band.start;
+        if data[at].* < minimum {
+            at = lower(data, band, minimum);
+        }
+        while at < band.stop {
+            let x = data[at].*;
+            if not self.diagonal.* or image.contains(self.root.*, x, x) {
+                self.band.start.* = at;
+                return x;
+            }
+            at += 1usize;
+        }
+        self.band.start.* = at;
+        null
+    }
+}
+
+struct Frame {
+    cursors: Array<Cursor, 8>,
+    count: usize,
+    turn: usize,
+}
+
+derive Clone, Copy for Frame;
+
+impl Frame {
+    fn empty() -> Self = Self { cursors: Array<Cursor, 8>.from_repeat(Cursor.empty()), count: 0usize, turn: 0usize }
+
+    fn open(*self, body: *Pattern, bound: *Binding, level: usize, all: Image, delta: Image, pivot: ?usize) {
+        self.count.* = 0usize;
+        self.turn.* = 0usize;
+        for i in 0usize..body.count.* {
+            let atom = body.atoms[i].*;
+            continue while atom.first != level and atom.second != level;
+            let sparse = pivot.contains(i);
+            let image = if sparse { delta } else { all }
+            let root = atom.root();
+            let primary = atom.first == level;
+            let band = if primary { image.band(root) } else { image.children(root, bound.values[atom.first].*) }
+            self.cursors[self.count.*].* = Cursor { band: band, delta: sparse, primary: primary, diagonal: atom.first == atom.second, root: root }
+            self.count.* += 1usize;
+        }
+    }
+
+    -- A cursor behind the current maximum jumps directly to it. A
+    -- larger key restarts agreement. Only a full lap emits a binding.
+    fn next(*self, all: Image, delta: Image, probes: *usize) -> ?u32 {
+        var target = 0u32;
+        var equal = 0usize;
+        while true {
+            let current = self.cursors[self.turn.*];
+            let image = if current.delta.* { delta } else { all }
+            probes.* += 1usize;
+            let found? = current.seek(image, target) else { return null; }
+            if found != target {
+                target = found;
+                equal = 0usize;
+            }
+            equal += 1usize;
+            self.turn.* = (self.turn.* + 1usize) % self.count.*;
+            if equal == self.count.* {
+                current.band.start.* += 1usize;
+                return target;
+            }
+        }
+        unreachable()
+    }
+}
+
+struct Walker {
+    stack: Array<Frame, 8>,
+    bound: Binding,
+    level: usize,
+    opening: bool,
+    done: bool,
+    probes: usize,
+}
+
+impl Walker {
+    fn new(arity: usize) -> Self {
+        Self {
+            stack: Array<Frame, 8>.from_repeat(Frame.empty()),
+            bound: Binding { values: Array<u32, 8>.from_repeat(0u32), arity: arity },
+            level: 0usize,
+            opening: true,
+            done: false,
+            probes: 0usize,
+        }
+    }
+
+    -- Each level stores just its predecessor cursors. Unwinding one
+    -- variable leaves the earlier intersection positions unchanged.
+    fn next(*self, body: *Pattern, all: Image, delta: Image, pivot: ?usize) -> ?Binding {
+        while not self.done.* {
+            let level = self.level.*;
+            let frame = self.stack[level];
+            if self.opening.* {
+                frame.open(body, self.bound, level, all, delta, pivot);
+                self.opening.* = false;
+            }
+            if frame.next(all, delta, self.probes) is value? do {
+                self.bound.values[level].* = value;
+                return self.bound.* while level + 1usize == body.arity.*;
+                self.level.* += 1usize;
+                self.opening.* = true;
+            } else if level == 0usize {
+                self.done.* = true;
+            } else {
+                self.level.* -= 1usize;
+            }
+        }
+        null
+    }
+}
