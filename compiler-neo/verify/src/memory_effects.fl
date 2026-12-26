@@ -59,6 +59,13 @@ struct Analysis {
     specialize_depth: u32 = 0u32,
 }
 
+fn comptime_phase(fc: *Fcu, decl: DeclId) -> ?bool {
+    if fc.decls.source(decl) is src? do {
+        return src.owner.modifiers.is_comptime;
+    }
+    if fc.metadata(decl) is meta! do { meta.comptime_phase } else { null }
+}
+
 fn borrowed(pool: *SemanticPool, ty: TermId) -> bool {
     var t = ty;
     for _ in 0usize..64usize {
@@ -139,6 +146,9 @@ where
     return false while tag != RawTermTag.nominal
         and tag != RawTermTag.nominal_nullary
         and tag != RawTermTag.normal_form_type;
+    if luna_resolution.nominal_head(fc, ty.core) is decl? do {
+        return true while alias_domain.nominal_implements_view_protocol(fc, decl);
+    }
     let fields = luna_resolution.resource_fields(fc, ty, .all_layouts = true, .require_resolved = true)! {
         .MissingLayout => {
             return true while tag != RawTermTag.normal_form_type;
@@ -657,50 +667,6 @@ fn invalidate_block_locals(body: *BodyIr, graph: *DependencyGraph, id: ExprId) -
     }
 }
 
--- Non-owning nominal view descriptors (e.g. `Slice<T>`, `SliceMut<T>`,
--- `VecDequeSlice<T>`) store raw `usize` addresses rather than typed pointers,
--- so `carries_view` alone returns `false`. Detect them via their non-`Drop`,
--- non-`quote` `MemoryView` spec so parameter provenance and `requires separated`
--- track them cleanly without widening owned containers or scalars.
-fn is_non_owning_view_descriptor(
-    fc: *Fcu,
-    ty: luna_pool.TypeRef,
-    drop_trait: ?DeclId,
-    clone_trait: ?DeclId,
-    depth: u32,
-) -> bool {
-    return false while depth >= 8u32;
-    let pool = fc.pool;
-    let tag = pool.tag_of(ty.core);
-    if tag matches .optional or .lift_op {
-        if TermId.from_raw(pool.data_of(ty.core)) is inner? do {
-            return is_non_owning_view_descriptor(
-                fc,
-                luna_pool.TypeRef.with_env(inner, ty.env),
-                drop_trait,
-                clone_trait,
-                depth + 1u32,
-            );
-        }
-        return false;
-    }
-    return false while not (tag matches .nominal or .nominal_nullary or .normal_form_type);
-    let has_quote = if luna_resolution.nominal_head(fc, ty.core) is decl? do {
-        if fc.metadata(decl) is meta! do { meta.has_quote_params } else { false }
-    } else {
-        true
-    }
-    return false while has_quote;
-    let has_drop = if drop_trait is dt? do {
-        alias_domain.nominal_has_drop_impl(fc, dt, ty.core)
-    } else {
-        false
-    }
-    return false while has_drop;
-    let empty = Slice<TermId>.empty();
-    alias_domain.nominal_has_memory_view_spec(fc, ty.core, empty, 0u32, .ignore_trait = clone_trait)
-}
-
 fn eval_const_bool_arg(pool: *SemanticPool, body: *BodyIr, id: ExprId, depth: u32) -> ?bool {
     return null while depth >= 16u32;
     let view = BodyExprView<.body = body> { id: id }
@@ -895,7 +861,7 @@ impl Analysis {
                     graph.reset(.local(local));
                 }
 
-                graph.transfer(.register(val), .local(local), id)!;
+                graph.transfer(.register(val), .local(local), id, .indirect_store = p.indirect != 0u32)!;
             }
         }
     }
@@ -912,7 +878,7 @@ impl Analysis {
         var all_isolated = track_isolated;
         for i in 0usize..items.len_usize() / stride {
             let x = extra_expr(body, items, (i + 1usize) * stride - 1usize)!;
-            graph.transfer(.register(x), .register(id), id)!;
+            graph.transfer(.register(x), .register(id), id, .pack = true)!;
             if
                 all_isolated
                     and (not self.isolated_exprs.get(x.index()).unwrap_or(false)
@@ -1172,7 +1138,7 @@ impl Analysis {
                 }
                 self.check_mutation(id, storage)!;
                 graph.invalidate(storage, id, .layout_only = true);
-                graph.transfer(.register(value), .local(local), id)!;
+                graph.transfer(.register(value), .local(local), id, .indirect_store = storage.indirect != 0u32)!;
             },
 
             .arithmetic(.convert { value, ... }) => {
@@ -1204,8 +1170,8 @@ impl Analysis {
                     == RawOp.ENUM_VARIANT_INDEX_PTR =>
                 self.pointers(graph, id, operand, null, false, .discriminant = true)!,
             .reflection(.binary { op: .tuple_append or .list_concat, left, right }) => {
-                graph.transfer(.register(left), reg, id)!;
-                graph.transfer(.register(right), reg, id)!;
+                graph.transfer(.register(left), reg, id, .pack = true)!;
+                graph.transfer(.register(right), reg, id, .pack = true)!;
             },
             -- Before specialization the complete field pack flows into
             -- the constructed value. The static tag has no storage edges.
@@ -1244,7 +1210,7 @@ impl Analysis {
             .memory(.index { value, index: _ }) => self.pointers(graph, id, value, null, false)!,
             .aggregate(.field { op: _, value, index }) => {
                 if carries_view(self.fc.*, body.ty_of(id).unwrap(), 0u32, .ptc = self.ptc.*) {
-                    graph.transfer(.register(value), reg, id, .project = index)!;
+                    graph.transfer(.register(value), reg, id, .project = index, .value_field = true)!;
                 }
             },
 
@@ -1396,7 +1362,18 @@ impl Analysis {
                 let call = Call.read(body, id)!;
 
                 if call is site? do {
-                    self.invoke(graph, id, site, cfg)!;
+                    -- A residual comptime invocation is checked in its own
+                    -- phase. Its arguments and the enclosing binding still
+                    -- participate in the ordinary CFG transfer.
+                    let staged = if site.callee is target? do {
+                        comptime_phase(self.fc.*, target).unwrap_or(false)
+                            and not comptime_phase(self.fc.*, body.owner.*).unwrap_or(true)
+                    } else {
+                        false
+                    }
+                    if not staged {
+                        self.invoke(graph, id, site, cfg)!;
+                    }
                 }
             },
 
@@ -1575,6 +1552,23 @@ impl Analysis {
         out
     }
 
+    -- An address obtained from a descriptor's buffer field refers to the
+    -- allocation. A pointer loaded from a payload, or an unresolved view,
+    -- may instead be one of the values stored in that allocation.
+    fn buffer_address(*self, id: ExprId, path: Place) -> bool {
+        return false while path.depth < 2u32 or path.indirect != 1u32 or path.projection.is_some();
+        let ty? = self.body.*.ty_of(id) else { return false; }
+        let pool = self.fc.*.pool;
+        let carrier = memory_flow.argument_carrier(pool, ty.core)! {
+            _ => return false,
+        }
+        return false while pool.tag_of(carrier) != RawTermTag.pointer;
+        var storage = alias_domain.PlaceStorage {}
+        alias_domain.resolve_place_storage(self.fc.*, self.body.*, path, storage.ref, .allow_stack = true)
+            and not storage.traversed_non_owning
+            and (storage.region matches .typed_buffer { ... } or .opaque_buffer)
+    }
+
     -- A callee that returns &p.* borrows the value stored at p. For
     -- an actual local or temporary address, use its current dataflow origins
     -- just like a load. A field or cell address alone is still stack storage.
@@ -1607,7 +1601,15 @@ impl Analysis {
                 let sources = if path.root == .stack {
                     let local = LocalIdx.new(path.ordinal).ok_or(VerifyErr.CfgMalformed)!;
                     let _ = body.locals_slice().get(local.index()).ok_or(VerifyErr.CfgMalformed)!;
-                    graph.origins(.local(local), id, .component = field)!
+                    -- Resolving the address stored in a field does not
+                    -- load an element through that address. Element reads
+                    -- and the owner's full view retain those dependencies.
+                    graph.origins(
+                        .local(local),
+                        id,
+                        .component = field,
+                        .address_field = not elements and self.buffer_address(id, path),
+                    )!
                 } else {
                     let tmp = ExprId.new(path.ordinal).ok_or(VerifyErr.CfgMalformed)!;
                     return error VerifyErr.CfgMalformed while tmp.index() >= body.expr_count();
@@ -1854,7 +1856,7 @@ impl Analysis {
                 f.action == .write
                     and f.target == Place.DEFAULT_VALUE_WRITE
                     and f.place.root == .param
-                    and p.direct_constant()
+                    and p.root == .constant
             {
                 let actual = site.argument(self.body.*, f.place.ordinal.as(usize))!;
                 let ty = self.body.*.ty_of(actual).ok_or(VerifyErr.CfgMalformed)!;
@@ -2141,15 +2143,7 @@ impl Analysis {
         let pure_trait_call = if self.empty_views.* is ev? do { ev.is_pure_trait_site(id) } else { false }
         let comptime_noreturn_call = if site.callee is target? do {
             let is_never = if body.ty_of(id) is t? do { t.core == TermId.ty_noreturn } else { false }
-            if is_never {
-                if fc.decls.source(target) is src? do {
-                    src.owner.modifiers.is_comptime
-                } else {
-                    if fc.metadata(target) is meta! do { meta.comptime_phase } else { false }
-                }
-            } else {
-                false
-            }
+            is_never and comptime_phase(fc, target).unwrap_or(false)
         } else {
             false
         }
@@ -2193,7 +2187,8 @@ impl Analysis {
             behavior.purity = behavior.purity.max(4u8);
         }
         flags.has_dynamic_call = flags.has_dynamic_call or site.dynamic or site.callee.is_none();
-        flags.conservative_fallback = flags.conservative_fallback or d.default_bound;
+        flags.conservative_fallback =
+            flags.conservative_fallback or (d.default_bound and not d.behavior.flags.is_spec);
         behavior.flags = flags;
         if not has_delegated_te {
             self.output.non_delegated_no_sync.* = self.output.non_delegated_no_sync.* and flags.no_sync;
@@ -2826,17 +2821,7 @@ fn initial(ctx: *Analysis, region: Region) -> !VerifyErr DependencyGraph {
             return error VerifyErr.CfgMalformed while slot.index() >= ctx.body.*.locals_slice().len();
 
             let local = ctx.body.*.locals_slice()[slot.index()].*;
-            if
-                not local.is_comptime
-                    and (carries_view(ctx.fc.*, local.ty, 0u32, .ptc = ctx.ptc.*)
-                        or is_non_owning_view_descriptor(
-                            ctx.fc.*,
-                            local.ty,
-                            ctx.output.resources.drop_trait.*,
-                            ctx.output.resources.clone_trait.*,
-                            0u32,
-                        ))
-            {
+            if not local.is_comptime and carries_view(ctx.fc.*, local.ty, 0u32, .ptc = ctx.ptc.*) {
                 start.depend(.local(slot), Place { root: .param, ordinal: i.as(u32) }, .structural = true);
             }
         }
@@ -2848,17 +2833,7 @@ fn initial(ctx: *Analysis, region: Region) -> !VerifyErr DependencyGraph {
             ctx.output.resources.capture_origins.push(origin);
 
             let local = ctx.body.*.locals_slice()[slot.index()].*;
-            if
-                not local.is_comptime
-                    and (carries_view(ctx.fc.*, local.ty, 0u32, .ptc = ctx.ptc.*)
-                        or is_non_owning_view_descriptor(
-                            ctx.fc.*,
-                            local.ty,
-                            ctx.output.resources.drop_trait.*,
-                            ctx.output.resources.clone_trait.*,
-                            0u32,
-                        ))
-            {
+            if not local.is_comptime and carries_view(ctx.fc.*, local.ty, 0u32, .ptc = ctx.ptc.*) {
                 start
                     .depend(
                         .local(slot),
@@ -2878,14 +2853,7 @@ fn initial(ctx: *Analysis, region: Region) -> !VerifyErr DependencyGraph {
         -- runtime carriers are distinct environment slots and retain roots.
         continue while slot.is_comptime;
         continue while not slot.is_param and not slot.is_env_param;
-        continue while not carries_view(ctx.fc.*, slot.ty, 0u32, .ptc = ctx.ptc.*)
-            and not is_non_owning_view_descriptor(
-                ctx.fc.*,
-                slot.ty,
-                ctx.output.resources.drop_trait.*,
-                ctx.output.resources.clone_trait.*,
-                0u32,
-            );
+        continue while not carries_view(ctx.fc.*, slot.ty, 0u32, .ptc = ctx.ptc.*);
 
         let l = LocalIdx.new(i.as(u32)).unwrap();
         start.depend(.local(l), Place.local(ctx.body.*, l)!, .structural = true);

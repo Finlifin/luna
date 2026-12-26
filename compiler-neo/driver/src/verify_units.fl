@@ -216,6 +216,14 @@ fn register(
                     proved_empty = recipes.is_empty();
                     forwarding = recipes;
                 }
+            } else {
+                var eff_unit = UnitElab.new(id);
+                if luna_elab.effect_decision(pt, input, eff_unit.ref) is eff_root? do {
+                    let _ = luna_verify
+                        .append_effect_decision(fc, eff_unit.ref.body.body, eff_root, words.ref)! {
+                        _ => return error DriverErr.CompilationFailed,
+                    }
+                }
             }
         }
 

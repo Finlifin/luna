@@ -19,7 +19,7 @@ where
                     null => compilation.err("field index out of bounds"),
                 }
                 const fty = f.Type();
-                inline if not (Self.is_byte_packed() and Type.align_of(fty) > 1usize) {
+                inline if not Self.is_bit_packed() and not (Self.is_byte_packed() and Type.align_of(fty) > 1usize) {
                     acc = acc and fty.as(Eq).eq_effect(f.ptr(self), f.ptr(other));
                 }
             }
@@ -68,27 +68,31 @@ where
 
     fn eq(*self, other: *Self) -> bool {
         inline if Type.predicates.is_struct(Self) {
-            const fields = Self.fields(.include_private = true);
-            inline for i in 0..fields.len() {
-                const f = fields.get(i) match {
-                    x? => x,
-                    null => compilation.err("field index out of bounds"),
-                }
-                const fty = f.Type();
-                inline if Self.is_byte_packed() and Type.align_of(fty) > 1usize {
-                    const off = Type.field_offset_of(Self, f.name());
-                    let lhs_md = ManuallyDrop<fty>.new(unsafe { raw_read_unaligned(fty, ptr_addr(self) + off) });
-                    let rhs_md = ManuallyDrop<fty>.new(unsafe { raw_read_unaligned(fty, ptr_addr(other) + off) });
-                    if not unsafe { lhs_md.as_ptr() }.as(Eq).eq(unsafe { rhs_md.as_ptr() }) {
-                        return false;
+            inline if Self.is_bit_packed() {
+                unsafe { mem_read(self) }'bitvec == unsafe { mem_read(other) }'bitvec
+            } else {
+                const fields = Self.fields(.include_private = true);
+                inline for i in 0..fields.len() {
+                    const f = fields.get(i) match {
+                        x? => x,
+                        null => compilation.err("field index out of bounds"),
                     }
-                } else {
-                    if not f.ptr(self).as(Eq).eq(f.ptr(other)) {
-                        return false;
+                    const fty = f.Type();
+                    inline if Self.is_byte_packed() and Type.align_of(fty) > 1usize {
+                        const off = Type.field_offset_of(Self, f.name());
+                        let lhs_md = ManuallyDrop<fty>.new(unsafe { raw_read_unaligned(fty, ptr_addr(self) + off) });
+                        let rhs_md = ManuallyDrop<fty>.new(unsafe { raw_read_unaligned(fty, ptr_addr(other) + off) });
+                        if not unsafe { lhs_md.as_ptr() }.as(Eq).eq(unsafe { rhs_md.as_ptr() }) {
+                            return false;
+                        }
+                    } else {
+                        if not f.ptr(self).as(Eq).eq(f.ptr(other)) {
+                            return false;
+                        }
                     }
                 }
+                true
             }
-            true
         } else {
             inline if Type.predicates.is_newtype(Self) {
                 const inner = NewtypeRepresentation(Self);

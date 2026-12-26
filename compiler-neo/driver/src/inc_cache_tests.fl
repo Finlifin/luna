@@ -118,7 +118,6 @@ test inc_bundle_body_edit_reuses_unchanged_instances_and_handles_new_out_and_com
     let cache_dir = std.fmt.format("{}/cache", root.as_str());
     let out_dir = std.fmt.format("{}/out", root.as_str());
     std.fs.create_dir_all(src_dir.as_str()).unwrap();
-    std.fs.create_dir_all(cache_dir.as_str()).unwrap();
     std.fs.create_dir_all(out_dir.as_str()).unwrap();
 
     std
@@ -472,6 +471,22 @@ test prebuilt_readonly_sysroot_mounts_across_fresh_cache_dirs_and_invalidates {
     std.panic.assert_eq(r_def.exit_code, 0i32);
     std.panic.assert_eq(run_bin_exit_code(bin_default.as_str()), 17i32);
     std.panic.assert(semantic.has_upstream_pair(sys_prebuilt.as_str(), key1));
+
+    -- An implicit native cache must coexist with the shared sysroot.
+    -- Its bundle is usable for a new output and must not hide source edits.
+    let objects = codegen_cache.directory("", false).unwrap();
+    let bundle = codegen_cache.inc_bundle_path(objects.as_str(), p1.ref, .tpde, opts, req_default).unwrap();
+    std.panic.assert(codegen_cache.load_inc_bundle(bundle.as_str()).is_some());
+    std.fs.remove_file(bin_default.as_str()).unwrap();
+    let restored = semantic.process(.build_cmd(.native_object), req_default, opts).unwrap();
+    std.panic.assert_eq(restored.exit_code, 0i32);
+    std.panic.assert_eq(run_bin_exit_code(bin_default.as_str()), 17i32);
+    let source = join_paths(src_dir.as_str(), "lib.fl");
+    std.fs.write_str(source.as_str(), "pub fn main() -> i32 { 18i32 }\n").unwrap();
+    let edited = semantic.process(.build_cmd(.native_object), req_default, opts).unwrap();
+    std.panic.assert_eq(edited.exit_code, 0i32);
+    std.panic.assert_eq(run_bin_exit_code(bin_default.as_str()), 18i32);
+    std.fs.write_str(source.as_str(), "pub fn main() -> i32 { builtin.sys_magic() }\n").unwrap();
 
     let bin2 = join_paths(out_dir.as_str(), "bin2");
     let req2 = SemanticRequest {

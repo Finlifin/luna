@@ -101,6 +101,9 @@ fn collect(pt: *PerThread<fc>, input: UnitInput, u: *UnitElab) -> !EvidenceErr v
         unit: u,
     }
 
+    let frame: ?luna_resolution.FrameChoices = if infra_rows.frame_base(input, u.owner.*) is base! do {
+        luna_resolution.FrameChoices { body: u.body.body, base: base }
+    } else { null }
     for i in 0usize..count + u.body.body.expr_count() {
         let t = if i < count {
             u.body.body.locals_slice()[i].ty.*
@@ -118,6 +121,7 @@ fn collect(pt: *PerThread<fc>, input: UnitInput, u: *UnitElab) -> !EvidenceErr v
                 u.inf,
                 u.ptc,
                 norm.ref,
+                .frame = frame,
                 .include_sync_markers = false,
             )! {
             err => {

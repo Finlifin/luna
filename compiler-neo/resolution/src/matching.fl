@@ -147,6 +147,33 @@ where
             }
         }
 
+        if pool.tag_of(b) == RawTermTag.primitive_bitvec {
+            if self.unit.*.symbolic_bitvec_width(a) is w_pat? do {
+                let w_val = pool.alloc_term(RawTermTag.val_int, pool.data_of(b), .local = self.local.*);
+                return self
+                    .visit(
+                        slots,
+                        TypeRef.with_env(w_pat, pattern.env),
+                        TypeRef.pure_core(w_val),
+                        binders,
+                        depth + 1u32,
+                    );
+            }
+        }
+        if tag == RawTermTag.primitive_bitvec {
+            if self.unit.*.symbolic_bitvec_width(b) is w_val? do {
+                let w_pat = pool.alloc_term(RawTermTag.val_int, pool.data_of(a), .local = self.local.*);
+                return self
+                    .visit(
+                        slots,
+                        TypeRef.pure_core(w_pat),
+                        TypeRef.with_env(w_val, value.env),
+                        binders,
+                        depth + 1u32,
+                    );
+            }
+        }
+
         return self.equivalent(pattern, value) while tag != pool.tag_of(b);
         let next = depth + 1u32;
         if data_is_term(tag) {

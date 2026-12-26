@@ -122,6 +122,7 @@ where
     declared_linear: bool = false,
     representation: ?TypeRef = null,
     include_sync_markers: bool = true,
+    frame: ?frame_choices.FrameChoices = null,
 }
 
 fn opposite_split_gate(gate: ImplRequirement) -> ?ImplRequirement {
@@ -203,6 +204,44 @@ where
         present
     }
 
+    -- A universal capability can be used only if it is selected for
+    -- every arm of the immutable local. No conditional witness escapes
+    -- this trial, and a failed branch keeps the original diagnostic.
+    fn frame_evidence(*self, query: Query, key: ResourceKind) -> !ResourceErr bool {
+        let frame? = self.frame.* else { return false; }
+        let ptc = self.search.ptc.*;
+        let (domains, left) = frame.domains(self.search.unit.*.pool, query.subject.core, self.search.fuel.*);
+        self.search.fuel.* = left;
+        return error ResourceErr.BudgetExceeded while left == 0u32;
+        for j in 0usize..domains.len() {
+            let t = domains[j].term.*;
+            let values = domains[j].values;
+            var all = true;
+            for i in 0usize..values.len() {
+                let mark = ptc.checkpoint();
+                ptc.assume(.val_eq(t, values.get(i).unwrap()))! {
+                    _ => {
+                        ptc.rollback(mark);
+                        return error ResourceErr.BudgetExceeded;
+                    },
+                }
+                let previous = self.search.bitwise_clone_ok.*;
+                self.search.bitwise_clone_ok.* = key matches .clone;
+                let trial = self.search.choose(query, 0u32);
+                self.search.bitwise_clone_ok.* = previous;
+                self.search.open_qualifier.* = null;
+                ptc.rollback(mark);
+                return error ResourceErr.BudgetExceeded while trial.outcome matches .budget_exceeded;
+                if not (trial.outcome matches .selected(_)) {
+                    all = false;
+                    break;
+                }
+            }
+            return true while all;
+        }
+        false
+    }
+
     fn evidence_at(
         *self,
         subject: TypeRef,
@@ -266,7 +305,10 @@ where
             -- open gates and never weakens Drop/Linear soundness.
             .unresolved_requirement(.unprovable) if key matches .copy or .clone or .send or .sync => {
                 let reason = ResourceErr.Unresolved(subject, key, result.outcome);
-                let gate? = self.search.open_qualifier.* else { return error reason; }
+                let gate? = self.search.open_qualifier.* else {
+                    return (true, false) while self.frame_evidence(query, key)!;
+                    return error reason;
+                }
                 let opposite? = opposite_split_gate(gate) else { return error reason; }
                 return error ResourceErr.BudgetExceeded while depth >= 32u32;
                 let yes = self.evidence_under_guard(subject, key, depth + 1u32, gate, reason)!;
@@ -624,6 +666,7 @@ pub fn resource_report(
     ptc: *PtcSolver<.A = PA, .allocator = pa>,
     .fuel: u32 = 65536u32,
     .include_sync_markers: bool = true,
+    .frame: ?frame_choices.FrameChoices = null,
 ) -> !ResourceErr ResourceReport
 where
     quote fcu: *Fcu,
@@ -648,6 +691,7 @@ where
         cache: HashMap<TypeRef, CachedWalk>.new(),
         cached_drops: Vec<TypeRef>.new(),
         include_sync_markers: include_sync_markers,
+        frame: frame,
     }
     let result = classifier.universal(ty, 0u32)!;
     ResourceReport {
@@ -667,6 +711,7 @@ pub fn resource_report_with_normalizer(
     normalizer: *N,
     .fuel: u32 = 65536u32,
     .include_sync_markers: bool = true,
+    .frame: ?frame_choices.FrameChoices = null,
 ) -> !ResourceErr ResourceReport
 where
     quote fcu: *Fcu,
@@ -702,6 +747,7 @@ where
         cache: HashMap<TypeRef, CachedWalk>.new(),
         cached_drops: Vec<TypeRef>.new(),
         include_sync_markers: include_sync_markers,
+        frame: frame,
     }
     let result = classifier.universal(ty, 0u32)!;
     ResourceReport {

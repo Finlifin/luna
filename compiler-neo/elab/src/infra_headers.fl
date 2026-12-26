@@ -623,6 +623,10 @@ pub fn elaborate_decl_sig(
     default_arguments.validate(fc, input, input.owner(decl).ok_or(ElabErr.InvalidDeclaration)!)#!;
     let owner? = input.owner(decl) else { return error ElabErr.InvalidDeclaration; }
 
+    if owner.item_tag == .const_def {
+        infra_eval.ensure_builtin_kind(fc, input, decl)!;
+    }
+
     if owner.item_tag == .const_def or owner.item_tag == .static_def {
         var binder = Binder.open(fc, input, decl, .local = pt.pool_local)!;
         if binder.expression(owner.node, 0usize).is_none() {

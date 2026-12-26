@@ -1,7 +1,7 @@
 use List;
 use bindings;
 use builtin.math.{bit_and, bit_or, wrapping_shl}
-use builtin.mem.{MaybeUninit, drop_in_place, ptr_add, read, write}
+use builtin.mem.{MaybeUninit, drop_in_place, ptr_add, read as mem_read, write as mem_write}
 use builtin.{Array, Drop, Integer, Tuple, Type, bool, u32, u64, usize, void}
 use reflection.members.{FieldOf, VariantFieldOf}
 
@@ -53,7 +53,7 @@ impl StructInit<S, .WORDS = WORDS> where S: Type, WORDS: usize {
             f.write_unaligned(unsafe { self.storage.as_mut_ptr() }, value);
         } else {
             unsafe {
-                write(f.ptr(self.storage.as_mut_ptr()), value);
+                mem_write(f.ptr(self.storage.as_mut_ptr()), value);
             }
         }
         self.init_mask[WORD].* = bit_or(self.init_mask[WORD].*, mask);
@@ -67,7 +67,7 @@ impl StructInit<S, .WORDS = WORDS> where S: Type, WORDS: usize {
         const IDX: Integer = f.index().as(Integer);
         const WORD: usize = (IDX / 64).as(usize);
         const BIT: u32 = (IDX % 64).as(u32);
-        let word = unsafe { read(ptr_add(self.init_mask.as_ptr(), WORD)) }
+        let word = unsafe { mem_read(ptr_add(self.init_mask.as_ptr(), WORD)) }
         bit_and(word, wrapping_shl(1u64, BIT)) != 0u64
     }
 
@@ -80,7 +80,7 @@ impl StructInit<S, .WORDS = WORDS> where S: Type, WORDS: usize {
         inline for i in 0..N {
             const WORD: usize = (i / 64).as(usize);
             const BIT: u32 = (i % 64).as(u32);
-            let word = unsafe { read(ptr_add(self.init_mask.as_ptr(), WORD)) }
+            let word = unsafe { mem_read(ptr_add(self.init_mask.as_ptr(), WORD)) }
             if bit_and(word, wrapping_shl(1u64, BIT)) == 0u64 {
                 return false;
             }
@@ -93,7 +93,7 @@ impl StructInit<S, .WORDS = WORDS> where S: Type, WORDS: usize {
     where
         outcomes read(self),
     {
-        unsafe { read(self.init_mask.as_ptr()) }
+        unsafe { mem_read(self.init_mask.as_ptr()) }
     }
 
     {- Consume this builder and yield the initialized `S` if every field was populated;
@@ -104,14 +104,14 @@ impl StructInit<S, .WORDS = WORDS> where S: Type, WORDS: usize {
             return null;
         }
         this.finished = true;
-        unsafe { read(this.storage.as_ptr()) }
+        unsafe { mem_read(this.storage.as_ptr()) }
     }
 
     {- Consume this builder assuming all fields are initialized (disarms `Drop`). -}
     pub unsafe fn finish_unchecked(self) -> S {
         var this = self;
         this.finished = true;
-        read(this.storage.as_ptr())
+        mem_read(this.storage.as_ptr())
     }
 }
 
@@ -176,7 +176,7 @@ impl InPlaceStructInit<S, .WORDS = WORDS> where S: Type, WORDS: usize {
             f.write_unaligned(unsafe { self.dst.*.as_mut_ptr() }, value);
         } else {
             unsafe {
-                write(f.ptr(self.dst.*.as_mut_ptr()), value);
+                mem_write(f.ptr(self.dst.*.as_mut_ptr()), value);
             }
         }
         self.init_mask[WORD].* = bit_or(self.init_mask[WORD].*, mask);
@@ -190,7 +190,7 @@ impl InPlaceStructInit<S, .WORDS = WORDS> where S: Type, WORDS: usize {
         const IDX: Integer = f.index().as(Integer);
         const WORD: usize = (IDX / 64).as(usize);
         const BIT: u32 = (IDX % 64).as(u32);
-        let word = unsafe { read(ptr_add(self.init_mask.as_ptr(), WORD)) }
+        let word = unsafe { mem_read(ptr_add(self.init_mask.as_ptr(), WORD)) }
         bit_and(word, wrapping_shl(1u64, BIT)) != 0u64
     }
 
@@ -203,7 +203,7 @@ impl InPlaceStructInit<S, .WORDS = WORDS> where S: Type, WORDS: usize {
         inline for i in 0..N {
             const WORD: usize = (i / 64).as(usize);
             const BIT: u32 = (i % 64).as(u32);
-            let word = unsafe { read(ptr_add(self.init_mask.as_ptr(), WORD)) }
+            let word = unsafe { mem_read(ptr_add(self.init_mask.as_ptr(), WORD)) }
             if bit_and(word, wrapping_shl(1u64, BIT)) == 0u64 {
                 return false;
             }
@@ -216,7 +216,7 @@ impl InPlaceStructInit<S, .WORDS = WORDS> where S: Type, WORDS: usize {
     where
         outcomes read(self),
     {
-        unsafe { read(self.init_mask.as_ptr()) }
+        unsafe { mem_read(self.init_mask.as_ptr()) }
     }
 
     {- Verify completeness and disarm `Drop`, leaving `*dst` fully initialized.
@@ -298,7 +298,7 @@ impl TupleInit<.Es = Es, .WORDS = WORDS> where Es: List<Type>, WORDS: usize {
             }
         }
         unsafe {
-            write(elem_ptr, value);
+            mem_write(elem_ptr, value);
         }
         self.init_mask[WORD].* = bit_or(self.init_mask[WORD].*, mask);
     }
@@ -340,14 +340,14 @@ impl TupleInit<.Es = Es, .WORDS = WORDS> where Es: List<Type>, WORDS: usize {
             return null;
         }
         this.finished = true;
-        unsafe { read(this.storage.as_ptr()) }
+        unsafe { mem_read(this.storage.as_ptr()) }
     }
 
     {- Consume this builder assuming all elements are initialized (disarms `Drop`). -}
     pub unsafe fn finish_unchecked(self) -> Tuple<.Es = Es> {
         var this = self;
         this.finished = true;
-        read(this.storage.as_ptr())
+        mem_read(this.storage.as_ptr())
     }
 }
 

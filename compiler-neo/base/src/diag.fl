@@ -9,8 +9,8 @@
     核心不变量：
     - 渲染至 `packages/diagnostic` 时必须显式配置 `IndexType.byte`（`diagnostic.Config` 默认
       为 `.scalar`，与 `source_map` 字节偏移不一致）。
-    - 诊断排序键为 `(primary.file, primary.start, primary.len, code.number, code.prefix)`，确保多线程与单线程
-      输出 100% 比特一致。
+    - 诊断先按 `(primary.file, primary.start, primary.len, code.number, code.prefix)` 排序，
+      同位置同编号再比较诊断内容与关联位置，不依赖工作线程上报顺序。
 -}
 use builtin.fmt.ByteWriter;
 use diagnostic.{Code, Color, ColorMode, Config, IndexType, Kind, Label, Location, Report}
@@ -244,6 +244,76 @@ fn file_order(
     start
 }
 
+fn related_span_order(
+    sources: *SourceMap<.A = A, .allocator = alloc>,
+    a: DiagSpan,
+    b: DiagSpan,
+) -> Order where A :- Allocator, quote alloc: lift *A {
+    let l = file_order(sources, a);
+    let r = file_order(sources, b);
+    return l.cmp(r.ref) while l != r;
+    return a.start.cmp(b.start.ref) while a.start != b.start;
+    return a.len.cmp(b.len.ref) while a.len != b.len;
+    if a.expansion is x? do {
+        let y? = b.expansion else { return .greater; }
+        return x.cmp(y.ref);
+    }
+    if b.expansion.is_some() { .less } else { .equal }
+}
+
+-- Two instantiations can fail at the same call site with the same message
+-- and different declaration labels. Compare the payload only on such ties.
+fn report_order(
+    a: *CompilerDiag<.A = D, .allocator = diag_alloc>,
+    b: *CompilerDiag<.A = D, .allocator = diag_alloc>,
+    sources: *SourceMap<.A = A, .allocator = alloc>,
+) -> Order
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    D :- Allocator,
+    quote diag_alloc: lift *D,
+{
+    return a.severity.cmp(b.severity) while a.severity.* != b.severity.*;
+    let text = a.message.cmp(b.message);
+    return text while text != .equal;
+    let primary = related_span_order(sources, a.primary.*, b.primary.*);
+    return primary while primary != .equal;
+    for i in 0usize..a.labels.len().min(b.labels.len()) {
+        let l = a.labels[i];
+        let r = b.labels[i];
+        let span = related_span_order(sources, l.span.*, r.span.*);
+        return span while span != .equal;
+        return l.is_primary.*.select(Order.greater, Order.less) while l.is_primary.* != r.is_primary.*;
+        let msg = l.message.cmp(r.message);
+        return msg while msg != .equal;
+    }
+    return a.labels.len().cmp(b.labels.len().ref) while a.labels.len() != b.labels.len();
+    for i in 0usize..a.notes.len().min(b.notes.len()) {
+        let note = a.notes[i].cmp(b.notes[i]);
+        return note while note != .equal;
+    }
+    return a.notes.len().cmp(b.notes.len().ref) while a.notes.len() != b.notes.len();
+    for i in 0usize..a.helps.len().min(b.helps.len()) {
+        let help = a.helps[i].cmp(b.helps[i]);
+        return help while help != .equal;
+    }
+    return a.helps.len().cmp(b.helps.len().ref) while a.helps.len() != b.helps.len();
+    for i in 0usize..a.suggestions.len().min(b.suggestions.len()) {
+        let l = a.suggestions[i];
+        let r = b.suggestions[i];
+        let span = related_span_order(sources, l.span.*, r.span.*);
+        return span while span != .equal;
+        let msg = l.message.cmp(r.message);
+        return msg while msg != .equal;
+        let replacement = l.replacement.cmp(r.replacement);
+        return replacement while replacement != .equal;
+        let mode = l.applicability.cmp(r.applicability);
+        return mode while mode != .equal;
+    }
+    a.suggestions.len().cmp(b.suggestions.len().ref)
+}
+
 pub fn sort_diagnostics(
     items: Slice<CompilerDiag<.A = D, .allocator = diag_alloc>>,
     sources: *SourceMap<.A = A, .allocator = alloc>,
@@ -269,7 +339,9 @@ where
                         l.len != r.len => l.len.cmp(r.len.ref),
                         left.code.number.*
                             != right.code.number.* => left.code.number.cmp(right.code.number),
-                        else => left.code.prefix.cmp(right.code.prefix),
+                        left.code.prefix.*
+                            != right.code.prefix.* => left.code.prefix.cmp(right.code.prefix),
+                        else => report_order(left, right, sources),
                     }
                 },
         );
@@ -437,4 +509,32 @@ test canonical_codes_separate_warning_ids_and_stages {
     d.try_add_suggestion(span, "name", "use this name", .applicability = "maybe-incorrect").unwrap();
     std.panic.assert_eq(d.suggestions[0usize].replacement.as_str(), "name");
     std.panic.assert_eq(d.suggestions[0usize].applicability.as_str(), "maybe-incorrect");
+}
+
+test tied_diagnostics_follow_related_locations_and_content {
+    use diag_codes;
+    var sources = SourceMap.new();
+    let source = sources.add("site.fl", "a b c");
+    let site = DiagSpan.new(source, 0u32, 1u32);
+    for reverse in [true, false] {
+        var items = Vec<CompilerDiag>.new();
+        for i in 0u32..4u32 {
+            let j = if reverse { 3u32 - i } else { i }
+            var d = CompilerDiag.new(diag_codes.E2202, .error_sev, site, "mismatch");
+            let declaration = DiagSpan.new(source, 2u32 + 2u32 * (j / 2u32), 1u32);
+            d.try_add_label(declaration, "parameter").unwrap();
+            d.try_add_note(if j % 2u32 == 0u32 { "first" } else { "second" }).unwrap();
+            items.push(d);
+        }
+        sort_diagnostics(items.as_slice(), sources.ref);
+        for i in 0usize..4usize {
+            std.panic.assert_eq(items[i].labels[0usize].span.start.*, 2u32 + 2u32 * (i / 2usize).as(u32));
+            std
+                .panic
+                .assert_eq(
+                    items[i].notes[0usize].as_str(),
+                    if i % 2usize == 0usize { "first" } else { "second" },
+                );
+        }
+    }
 }

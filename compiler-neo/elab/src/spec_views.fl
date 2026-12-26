@@ -44,7 +44,27 @@ fn on_receiver(
         return receiver;
     }
 
-    return null while depth >= 16u32 or fc.pool.tag_of(path) != RawTermTag.runtime_field;
+    return null while depth >= 16u32;
+    if
+        fc.pool.tag_of(path) == RawTermTag.comptime_call
+            and fc.pool.extra_slice(path).len() == 6u32
+            and fc.pool.extra_word(path, 1usize) == TermId.ty_memory_view.raw_u32()
+            and fc.pool.extra_word(path, 2usize) == 1u32
+            and fc.pool.extra_word(path, 3usize) == 1u32
+    {
+        let inner = TermId.from_raw(fc.pool.extra_word(path, 5usize)?)?;
+        let mapped = on_receiver(fc, inner, receiver, depth + 1u32, .value_receiver = value_receiver)?;
+        let call = [
+            fc.pool.extra_word(path, 0usize)?,
+            TermId.ty_memory_view.raw_u32(),
+            1u32,
+            1u32,
+            fc.pool.extra_word(path, 4usize)?,
+            mapped.raw_u32(),
+        ];
+        return fc.pool.intern(RawTermTag.comptime_call, 0u32, call.as_slice());
+    }
+    return null while fc.pool.tag_of(path) != RawTermTag.runtime_field;
     let parent = TermId.from_raw(fc.pool.extra_word(path, 0usize)?)?;
     let base = on_receiver(fc, parent, receiver, depth + 1u32, .value_receiver = value_receiver)?;
     let ordinal = fc.pool.extra_word(path, 1usize)?;
@@ -545,7 +565,29 @@ fn forwarded_view(
     return null while trace(fc, input.ref, owner, actual, original.ref)? != slot
         or route.steps.len() != original.steps.len() + 1usize;
     let first = route.steps.get(0usize)?;
-    return path while cell and (first matches .address);
+    if cell and (first matches .address) {
+        -- Match `contracts.fl`: `ptr_from_addr<T>(owner.raw_addr)` on a by-value
+        -- aggregate's raw `usize` address field (e.g. `NonNull.as_cell`,
+        -- `HashMapRefIter.as_cell`) denotes the owning handle rather than only
+        -- its scalar field slot, while pointer-field derefs (`self.raw_addr.*`)
+        -- keep their exact dereferenced path.
+        if
+            ty == TermId.ty_usize
+                and fc.pool.tag_of(path) == RawTermTag.runtime_field
+                and fc.pool.extra_word(path, 1usize).unwrap_or(u32.MAX) < u32.MAX - 1u32
+        {
+            if h.node(actual) is arg_row? do {
+                if arg_row.element is .expr(ae) do {
+                    if h.expr_tag(ae) == .projection {
+                        if TermId.from_raw(fc.pool.extra_word(path, 0usize).unwrap_or(0u32)) is owner_path? do {
+                            return owner_path;
+                        }
+                    }
+                }
+            }
+        }
+        return path;
+    }
     return path while not cell and (first matches .text) and ty == TermId.ty_str;
     null
 }
@@ -742,6 +784,44 @@ pub fn view_decision(
     state.spec_depth = 1u32;
     state.freezing_view = true;
     let checked = state.ref.check(root, ty(TermId.ty_memory_view))! {
+        _ => return null,
+    }
+    return null while not state.issues.is_empty();
+    checked
+}
+
+-- Elaborate a `spec fn -> MemoryEffect` body in Phase 1 (`.spec_views`) so its
+-- concrete/deferred effect facts are published deterministically before any
+-- contract conformance or body verification runs (independent of worker order
+-- or `discard_body` in `check` mode, and available cross-package via `.flimg`).
+pub fn effect_decision(
+    pt: *luna_fcu.PerThread<fc>,
+    input: UnitInput,
+    unit: *unit_elab.UnitElab,
+) -> ?ExprId where quote fc: *Fcu {
+    let decl = unit.owner.*;
+    let owner = input.owner(decl)?;
+    return null while not owner.modifiers.is_spec;
+    let root = owner.body?;
+    let sig = sigs.function_core(fc, sigs.published_sig(fc, decl)?)?;
+    return null while fc.pool.extra_word(sig, 0usize) != TermId.ty_memory_effect.raw_u32();
+
+    sigs.bind_parameters<fc>(input, unit)! {
+        _ => return null,
+    }
+    var state = Expressions<
+        fc,
+        exprs.RuntimeOwner> {
+        pt: pt,
+        input: input,
+        unit: unit,
+        returns: unit.result.*,
+        site: root,
+        frames: Vec<closures.Frame>.new(),
+    }
+    state.checking_contract = true;
+    state.spec_depth = 1u32;
+    let checked = infra_contracts.effect_word(state.ref, root, 0u32)! {
         _ => return null,
     }
     return null while not state.issues.is_empty();
