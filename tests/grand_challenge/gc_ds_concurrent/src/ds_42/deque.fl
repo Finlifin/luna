@@ -1,0 +1,238 @@
+use queue_race.QueueRace;
+use std.mem.{Box, Id}
+use std.prelude.*;
+use std.sync.{AtomicOrdering, AtomicU64, AtomicUsize, Send, Sync, fence}
+
+pub struct DequeOwner where Owner, quote owner: *Owner {
+    private locked: bool,
+}
+
+impl Linear for DequeOwner<Owner, owner> where Owner, quote owner: *Owner {}
+
+impl DequeOwner<Owner, owner> where Owner, quote owner: *Owner {
+    pub fn held(*self) -> bool = self.locked.*;
+
+    fn take(self) -> bool {
+        let DequeOwner { locked } = self;
+        locked
+    }
+}
+
+struct Buffer where A :- Allocator, quote alloc: lift *A {
+    cells: Vec<AtomicU64, .A = A, .allocator = alloc>,
+    prior: usize,
+}
+
+impl Buffer<A, alloc> where A :- Allocator, quote alloc: lift *A {
+    fn allocate(cap: usize, prior: usize) -> !AllocErr usize {
+        let cells = Vec<AtomicU64, .A = A, .allocator = alloc>.try_with_capacity(cap)!;
+        for i in 0usize..cap {
+            cells.try_push(AtomicU64.new(0u64))!;
+        }
+        let owner = Box<Buffer<A, alloc>, .A = A, .allocator = alloc>.try_new(Self { cells: cells, prior: prior })!;
+        let addr = owner.address();
+        let _ = owner.into_raw();
+        addr
+    }
+
+    fn at(addr: usize) -> *Self = unsafe { builtin.mem.raw_ptr(Self, addr) }
+    fn load(*self, i: u64) -> u64 = self.cells[i.as(usize) % self.cells.len()].load(AtomicOrdering.relaxed);
+
+    fn store(*self, i: u64, x: u64) {
+        self.cells[i.as(usize) % self.cells.len()].store(x, AtomicOrdering.relaxed);
+    }
+}
+
+pub struct ChaseLev
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private top: AtomicU64,
+    private bottom: AtomicU64,
+    private active: AtomicUsize,
+    private locked: AtomicUsize,
+}
+
+-- The unique owner writes bottom. Thieves race for top via CAS. Old
+-- buffers stay reachable through the doubling chain until exclusive drop.
+unsafe impl Send for ChaseLev<.A = A, .allocator = alloc> where A :- Allocator + Send + Sync, quote alloc: lift *A {}
+
+unsafe impl Sync for ChaseLev<.A = A, .allocator = alloc> where A :- Allocator + Send + Sync, quote alloc: lift *A {}
+
+impl ChaseLev<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn try_new() -> !AllocErr Self {
+        let slot = Buffer<A, alloc>.allocate(2usize, 0usize)!;
+        Self { active: AtomicUsize.new(slot), locked: AtomicUsize.new(0usize), top: AtomicU64.new(0u64), bottom: AtomicU64.new(0u64) }
+    }
+
+    pub fn new() -> !DecideAllocErr(alloc) Self = deliver_alloc<alloc>(Self.try_new());
+
+    pub fn claim(*self) -> DequeOwner<Self, owner>
+    where
+        quote owner: *ChaseLev<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        let locked = self.locked.compare_exchange(0usize, 1usize, AtomicOrdering.acq_rel, AtomicOrdering.acquire) match {
+            _! => true,
+            error _ => false,
+        }
+        DequeOwner<Self, owner> { locked: locked }
+    }
+
+    pub fn release(*self, lease: DequeOwner<Self, owner>)
+    where
+        quote owner: *ChaseLev<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        if lease.take() {
+            self.locked.store(0usize, AtomicOrdering.release);
+        }
+    }
+
+    fn current(*self) -> *Buffer<A, alloc> = Buffer<A, alloc>.at(self.active.load(AtomicOrdering.acquire));
+
+    fn append(*self, value: u64) -> !AllocErr void {
+        let b = self.bottom.load(AtomicOrdering.relaxed);
+        let t = self.top.load(AtomicOrdering.acquire);
+        let old = self.active.load(AtomicOrdering.acquire);
+        let page = Buffer<A, alloc>.at(old);
+        let size = page.cells.len();
+        if b - t >= size.as(u64) {
+            let addr = Buffer<A, alloc>.allocate(size * 2usize, old)!;
+            let fresh = Buffer<A, alloc>.at(addr);
+            for i in t..b {
+                fresh.store(i, page.load(i));
+            }
+            self.active.store(addr, AtomicOrdering.release);
+        }
+        self.current().store(b, value);
+        fence(AtomicOrdering.release);
+        self.bottom.store(b + 1u64, AtomicOrdering.release);
+    }
+
+    pub fn try_push(*self, lease: *DequeOwner<Self, owner>, value: u64) -> !AllocErr bool
+    where
+        quote owner: *ChaseLev<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        return false while not lease.held();
+        self.append(value)!;
+        true
+    }
+
+    pub fn push(*self, lease: *DequeOwner<Self, owner>, value: u64) -> !DecideAllocErr(alloc) bool
+    where
+        quote owner: *ChaseLev<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        deliver_alloc<alloc>(self.try_push<owner>(lease, value))
+    }
+
+    fn win(*self, t: u64) -> bool {
+        self.top.compare_exchange(t, t + 1u64, AtomicOrdering.seq_cst, AtomicOrdering.acquire) match {
+            _! => true,
+            error _ => false,
+        }
+    }
+
+    pub fn pop(*self, lease: *DequeOwner<Self, owner>) -> ?u64
+    where
+        quote owner: *ChaseLev<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        return null while not lease.held();
+        let prior = self.bottom.load(AtomicOrdering.relaxed);
+        return null while prior == 0u64;
+        let b = prior - 1u64;
+        self.bottom.store(b, AtomicOrdering.relaxed);
+        fence(AtomicOrdering.seq_cst);
+        let t = self.top.load(AtomicOrdering.acquire);
+        if t > b {
+            self.bottom.store(prior, AtomicOrdering.relaxed);
+            return null;
+        }
+        let result = self.current().load(b);
+        if t == b {
+            let won = self.win(t);
+            self.bottom.store(prior, AtomicOrdering.relaxed);
+            return null while not won;
+        }
+        result
+    }
+
+    pub fn steal(*self) -> ?u64 {
+        while true {
+            let t = self.top.load(AtomicOrdering.acquire);
+            fence(AtomicOrdering.seq_cst);
+            let b = self.bottom.load(AtomicOrdering.acquire);
+            return null while t >= b;
+            let value = self.current().load(t);
+            return value while self.win(t);
+        }
+        abort()
+    }
+
+    pub fn capacity(*self) -> usize = self.current().cells.len();
+
+    pub fn verify_invariants(*self) -> bool {
+        let t = self.top.load(AtomicOrdering.acquire);
+        let b = self.bottom.load(AtomicOrdering.acquire);
+        return false while b < t or b - t > self.capacity().as(u64);
+        var addr = self.active.load(AtomicOrdering.acquire);
+        var size = self.capacity();
+        while addr != 0usize {
+            let page = Buffer<A, alloc>.at(addr);
+            return false while page.cells.len() != size or size < 2usize;
+            size /= 2usize;
+            addr = page.prior.*;
+        }
+        size == 1usize
+    }
+}
+
+impl Drop for ChaseLev<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn drop(*self) {
+        var addr = self.active.load(AtomicOrdering.relaxed);
+        while addr != 0usize {
+            let page = Buffer<A, alloc>.at(addr);
+            addr = page.prior.*;
+            let owned = unsafe { Box<Buffer<A, alloc>, .A = A, .allocator = alloc>.from_raw(page) }
+        }
+    }
+}
+
+test opposing_ends {
+    let q = ChaseLev.new();
+    let owner = q.claim<q.ref>();
+    let extra = q.claim<q.ref>();
+    assert(owner.held() and not extra.held());
+    assert(not q.push(extra.ref, 0u64));
+    q.release(extra);
+    for i in 0u64..128u64 {
+        assert(q.push(owner.ref, i));
+    }
+    assert(q.capacity() == 128usize);
+    for i in 0u64..64u64 {
+        assert(q.steal().unwrap() == i);
+        assert(q.pop(owner.ref).unwrap() == 127u64 - i);
+    }
+    assert(q.pop(owner.ref) == null and q.steal() == null);
+    q.release(owner);
+    assert(q.verify_invariants());
+}
+
+impl QueueRace for ChaseLev {
+    fn empty() -> Self = ChaseLev.new();
+    fn solo(*self) -> bool = true;
+
+    fn push_item(*self, value: u64) {
+        let owner = self.claim<self>();
+        assert(self.push(owner.ref, value));
+        self.release(owner);
+    }
+
+    fn pop_item(*self) -> ?u64 = self.steal();
+    fn valid(*self) -> bool = self.verify_invariants();
+}

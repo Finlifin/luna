@@ -1,0 +1,337 @@
+use races;
+pub use deque.{ChaseLev, DequeOwner}
+pub use suite.{EXPECTED, run}
+use builtin.atomics.{atomic_cmpxchg, atomic_load}
+use ds_38.Domain;
+use std.mem.{Box, deliver_domain_alloc}
+use std.prelude.*;
+use std.sync.{AtomicOrdering, AtomicU64, AtomicUsize, Send, Sync}
+
+const SIZE: usize = 8usize;
+const R: u64 = 8u64;
+const CLOSED: u64 = 0x8000_0000_0000_0000u64;
+const FILLED: u64 = 0x4000_0000_0000_0000u64;
+
+pub enum RingErr {
+    Busy,
+    Full,
+}
+
+derive Clone, Copy, Eq, Debug for RingErr;
+
+struct State {
+    index: u64,
+    safe: bool,
+    value: ?u64,
+}
+
+derive Clone, Copy for State;
+
+impl State {
+    fn empty(index: u64, safe: bool) -> Self = Self { index: index, safe: safe, value: null }
+
+    fn pack(self) -> u128 {
+        assert(self.index < FILLED);
+        let flags = self.index + self.safe.select(0u64, CLOSED) + self.value.is_some().select(FILLED, 0u64);
+        let value = self.value.unwrap_or(0u64);
+        (value'bitvec ++ flags'bitvec).as(u128)
+    }
+
+    fn unpack(word: u128) -> Self {
+        let b = word'bitvec;
+        let data: ?u64 = if b[62] == 1 { b[64..128].as(u64) } else { null }
+        Self { index: b[0..62].as(u64), safe: b[63] == 0, value: data }
+    }
+}
+
+struct Cell {
+    word: u128,
+}
+
+-- Aligned 16-byte locations are accessed exclusively through CAS2 and
+-- atomic loads after publication. Tags 4 and 1 mean seq_cst and acquire.
+unsafe impl Send for Cell {}
+
+unsafe impl Sync for Cell {}
+
+impl Cell {
+    fn state(*self) -> State = State.unpack(unsafe { atomic_load(self.word, 1u8) });
+
+    fn change(*self, prior: State, fresh: State) -> bool {
+        var expected = prior.pack();
+        unsafe { atomic_cmpxchg(self.word, expected.ref, fresh.pack(), 4u8, 1u8) }
+    }
+}
+
+fn splice(edge: *AtomicUsize, prior: usize, new: usize) -> bool {
+    edge.compare_exchange(prior, new, AtomicOrdering.seq_cst, AtomicOrdering.acquire) match {
+        _! => true,
+        error _ => false,
+    }
+}
+
+struct Segment {
+    head: AtomicU64,
+    tail: AtomicU64,
+    next: AtomicUsize,
+    ring: Array<Cell, SIZE>,
+}
+
+derive Send, Sync for Segment;
+
+impl Segment {
+    fn new() -> Self {
+        Self {
+            head: AtomicU64.new(0u64),
+            tail: AtomicU64.new(0u64),
+            next: AtomicUsize.new(0usize),
+            ring: Array<Cell, SIZE>.from_fn(|i| Cell { word: State.empty(i.as(u64), true).pack() }),
+        }
+    }
+
+    fn offer(*self, value: u64) -> bool {
+        for attempt in 0usize..(2usize * SIZE) {
+            let ticket = self.tail.fetch_add(1u64, AtomicOrdering.seq_cst);
+            return false while ticket >= CLOSED;
+            let slot = self.ring[(ticket % R).as(usize)];
+            let seen = slot.state();
+            if seen.value == null and seen.index <= ticket and (seen.safe or self.head.load(AtomicOrdering.acquire) <= ticket) {
+                return true while slot.change(seen, State { index: ticket, safe: true, value: value });
+            }
+            break while ticket >= self.head.load(AtomicOrdering.acquire) + R;
+        }
+        let _ = self.tail.fetch_or(CLOSED, AtomicOrdering.seq_cst);
+        false
+    }
+
+    fn catch_up(*self) {
+        while true {
+            let h = self.head.load(AtomicOrdering.seq_cst);
+            let t = self.tail.load(AtomicOrdering.seq_cst);
+            return while h <= t;
+            self.tail.compare_exchange(t, h, AtomicOrdering.seq_cst, AtomicOrdering.acquire) match {
+                _! => return,
+                error _ => (),
+            }
+        }
+    }
+
+    fn poll(*self) -> ?u64 {
+        while true {
+            let h = self.head.fetch_add(1u64, AtomicOrdering.seq_cst);
+            let slot = self.ring[(h % R).as(usize)];
+            while true {
+                let seen = slot.state();
+                break while seen.index > h;
+                if seen.value == null {
+                    break while slot.change(seen, State.empty(h + R, seen.safe));
+                } else {
+                    if seen.index == h {
+                        return seen.value while slot.change(seen, State.empty(h + R, seen.safe));
+                    } else {
+                        -- An older consumer still owns this occupied cell.
+                        -- Prevent a later producer from racing its release.
+                        break while slot.change(seen, State { index: seen.index, safe: false, value: seen.value });
+                    }
+                }
+            }
+            if self.tail.load(AtomicOrdering.seq_cst) % CLOSED <= h + 1u64 {
+                self.catch_up();
+                return null;
+            }
+        }
+        abort()
+    }
+}
+
+fn segment(addr: usize) -> *Segment {
+    assert(addr != 0usize);
+    unsafe { builtin.mem.raw_ptr(Segment, addr) }
+}
+
+pub struct Lcrq
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private domain: Domain<.A = A, .allocator = allocator>,
+    private head: AtomicUsize,
+    private tail: AtomicUsize,
+    private spare: AtomicUsize,
+    private limit: usize,
+}
+
+-- All mutable fields are atomic. Detached segments are retained through
+-- the grace period of every producer or consumer that could still see them.
+unsafe impl Send for Lcrq<.A = A, .allocator = alloc> where A :- Allocator + Send + Sync, quote alloc: lift *A {}
+
+unsafe impl Sync for Lcrq<.A = A, .allocator = alloc> where A :- Allocator + Send + Sync, quote alloc: lift *A {}
+
+impl Lcrq<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn try_new(readers: usize, segments: usize) -> !AllocErr Self {
+        let domain = Domain<.A = A, .allocator = alloc>.try_new(readers, segments)!;
+        let first = Box<Segment, .A = A, .allocator = alloc>.try_new(Segment.new())!;
+        let addr = first.address();
+        let _ = first.into_raw();
+        Self { domain: domain, head: AtomicUsize.new(addr), tail: AtomicUsize.new(addr), spare: AtomicUsize.new(segments - 1usize), limit: segments }
+    }
+
+    pub fn new(readers: usize, segments: usize) -> !DecideAllocErr(alloc) Self {
+        deliver_alloc<alloc>(Self.try_new(readers, segments))
+    }
+
+    fn append_segment(*self, addr: usize, value: u64) -> ![AllocErr, RingErr] bool {
+        let fresh = Box<Segment, .A = A, .allocator = alloc>.try_new(Segment.new())!;
+        assert(fresh.as_ptr().offer(value));
+        while true {
+            let n = self.spare.load(AtomicOrdering.acquire);
+            return error RingErr.Full while n == 0usize;
+            break while splice(self.spare, n, n - 1usize);
+        }
+        let new = fresh.address();
+        if splice(segment(addr).next, 0usize, new) {
+            let _ = fresh.into_raw();
+            let _ = splice(self.tail, addr, new);
+            return true;
+        }
+        let _ = self.spare.fetch_add(1usize, AtomicOrdering.release);
+        false
+    }
+
+    fn enqueue(*self, value: u64) -> ![AllocErr, RingErr] void {
+        while true {
+            let addr = self.tail.load(AtomicOrdering.seq_cst);
+            let s = segment(addr);
+            let after = s.next.load(AtomicOrdering.acquire);
+            if after != 0usize {
+                let _ = splice(self.tail, addr, after);
+                continue;
+            }
+            return while s.offer(value);
+            let done = self.append_segment(addr, value)!;
+            return while done;
+        }
+    }
+
+    fn submit(*self, d: *Domain<.A = A, .allocator = alloc>, value: u64) -> ![AllocErr, RingErr] void {
+        if self.spare.load(AtomicOrdering.acquire) == 0usize {
+            for i in 0usize..2usize {
+                let _ = d.advance();
+            }
+            let _ = self.spare.fetch_add(d.collect(), AtomicOrdering.release);
+        }
+        let pin = d.pin<d>();
+        if not pin.held() {
+            d.unpin<d>(pin);
+            return error RingErr.Busy;
+        }
+        let result = self.enqueue(value);
+        d.unpin<d>(pin);
+        result
+    }
+
+    pub fn try_push(*self, value: u64) -> ![AllocErr, RingErr] void = self.submit(self.domain, value);
+
+    pub fn push(*self, value: u64) -> !DecideAllocErr(alloc) !RingErr void {
+        deliver_domain_alloc<alloc>(RingErr, self.try_push(value))
+    }
+
+    fn dequeue(*self) -> ?u64 {
+        while true {
+            let addr = self.head.load(AtomicOrdering.seq_cst);
+            let s = segment(addr);
+            let first = s.poll();
+            return first while first != null;
+            let next = s.next.load(AtomicOrdering.seq_cst);
+            return null while next == 0usize;
+
+            -- Recheck an empty observation made before the successor link.
+            let again = s.poll();
+            return again while again != null;
+            let _ = splice(self.tail, addr, next);
+            if splice(self.head, addr, next) {
+                -- SAFETY: head no longer exposes this segment. Only the
+                -- winner of the head CAS has retirement authority.
+                while not unsafe { self.domain.retire(s) } {}
+            }
+        }
+        abort()
+    }
+
+    fn take(*self, d: *Domain<.A = A, .allocator = alloc>) -> !RingErr ?u64 {
+        let pin = d.pin<d>();
+        if not pin.held() {
+            d.unpin<d>(pin);
+            return error RingErr.Busy;
+        }
+        let item = self.dequeue();
+        d.unpin<d>(pin);
+        item
+    }
+
+    pub fn pop(*self) -> !RingErr ?u64 = self.take(self.domain);
+
+    fn check(*self) -> bool {
+        var p = self.head.load(AtomicOrdering.acquire);
+        var n = 0usize;
+        while p != 0usize {
+            let s = segment(p);
+            n += 1usize;
+            return false while n > self.limit.*;
+            for i in 0usize..SIZE {
+                let item = s.ring[i].state();
+                return false while item.index % R != i.as(u64);
+                return false while item.value != null and item.index < s.head.load(AtomicOrdering.acquire);
+            }
+            let next = s.next.load(AtomicOrdering.acquire);
+            return p == self.tail.load(AtomicOrdering.acquire) while next == 0usize;
+            return false while s.tail.load(AtomicOrdering.acquire) < CLOSED;
+            p = next;
+        }
+        false
+    }
+
+    fn verify(*self, d: *Domain<.A = A, .allocator = alloc>) -> bool {
+        let pin = d.pin<d>();
+        let ok = pin.held() and self.check() and d.verify_invariants();
+        d.unpin<d>(pin);
+        ok
+    }
+
+    pub fn verify_invariants(*self) -> bool = self.verify(self.domain);
+}
+
+impl Drop for Lcrq<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn drop(*self) {
+        var p = self.head.load(AtomicOrdering.relaxed);
+        while p != 0usize {
+            let item = segment(p);
+            p = item.next.load(AtomicOrdering.relaxed);
+            let box = unsafe { Box<Segment, .A = A, .allocator = alloc>.from_raw(item) }
+        }
+    }
+}
+
+test cas_pair {
+    assert(Type.align_of(Cell) == 16usize and Type.size_of(Cell) == 16usize);
+    let s = State.empty(6u64, true);
+    let slot = Cell { word: s.pack() }
+    let full = State { index: 6u64, value: 0xffff_ffff_ffff_ffffu64, safe: true }
+    assert(slot.change(s, full) and not slot.change(s, s));
+    let seen = slot.state();
+    assert(seen.index == 6u64 and seen.safe and seen.value == full.value);
+}
+
+test close_and_reclaim_segments {
+    let q = Lcrq.new(1usize, 4usize);
+    for round in 0u64..16u64 {
+        for i in 0u64..21u64 {
+            q.push(i).unwrap();
+        }
+        for i in 0u64..21u64 {
+            assert(q.pop().unwrap().unwrap() == i);
+        }
+        assert(q.pop().unwrap() == null and q.verify_invariants());
+    }
+}

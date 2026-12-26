@@ -1,0 +1,8 @@
+use gc_ds_concurrent.ChaseLev;
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let q = ChaseLev.new();
+    let owner = q.claim<q.ref>();
+    0i32
+}

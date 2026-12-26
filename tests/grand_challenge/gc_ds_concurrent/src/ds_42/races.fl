@@ -1,0 +1,130 @@
+use ds_42.{ChaseLev, Lcrq}
+use std.prelude.*;
+use std.sync.{Arc, AtomicOrdering, AtomicUsize, Barrier, Send, Sync}
+use std.thread;
+
+const COUNT: usize = 256usize;
+
+struct Contest {
+    deque: ChaseLev,
+    barrier: Barrier,
+}
+
+derive Send, Sync for Contest;
+
+fn owner(team: Arc<Contest>) -> Vec<bool> {
+    let s = unsafe { team.as_ptr() }
+    let q = s.deque;
+    let lease = q.claim<q>();
+    let won = Vec<bool>.with_capacity(COUNT);
+    for i in 0usize..COUNT {
+        assert(q.push(lease.ref, i.as(u64)));
+        let _ = s.barrier.wait();
+        let v = q.pop(lease.ref);
+        assert(v == null or v.contains(i.as(u64)));
+        won.push(v != null);
+        let _ = s.barrier.wait();
+    }
+    q.release(lease);
+    won
+}
+
+fn thief(team: Arc<Contest>) -> Vec<bool> {
+    let s = unsafe { team.as_ptr() }
+    let won = Vec<bool>.with_capacity(COUNT);
+    for i in 0usize..COUNT {
+        let _ = s.barrier.wait();
+        let v = s.deque.steal();
+        assert(v == null or v.contains(i.as(u64)));
+        won.push(v != null);
+        let _ = s.barrier.wait();
+    }
+    won
+}
+
+test last_item_cas {
+    let team = Arc<Contest>.new(Contest { deque: ChaseLev.new(), barrier: Barrier.new(2usize) });
+    let a = thread.spawn_with(team.clone(), owner)! {
+        _ => abort(),
+    }
+    let b = thread.spawn_with(team.clone(), thief)! {
+        _ => abort(),
+    }
+    let left = a.join()! {
+        _ => abort(),
+    }
+    let right = b.join()! {
+        _ => abort(),
+    }
+    for i in 0usize..COUNT {
+        assert(left[i].* != right[i].*);
+    }
+}
+
+struct Mix {
+    queue: Lcrq,
+    next: AtomicUsize,
+    gate: Barrier,
+}
+
+derive Send, Sync for Mix;
+
+fn worker(team: Arc<Mix>) -> Vec<u64> {
+    let s = unsafe { team.as_ptr() }
+    let id = s.next.fetch_add(1usize, AtomicOrdering.relaxed);
+    let values = Vec<u64>.with_capacity(COUNT);
+    let _ = s.gate.wait();
+    for batch in 0usize..(COUNT / 4usize) {
+        let start = id * COUNT + batch * 4usize;
+        for i in 0usize..4usize {
+            s.queue.push((start + i).as(u64)).unwrap();
+        }
+        for i in 0usize..4usize {
+            values.push(s.queue.pop().unwrap().unwrap());
+        }
+    }
+    values
+}
+
+test ring_conservation {
+    let team = Arc<Mix>.new(Mix { queue: Lcrq.new(4usize, 4usize * COUNT + 1usize), next: AtomicUsize.new(0usize), gate: Barrier.new(4usize) });
+    let a = thread.spawn_with(team.clone(), worker)! {
+        _ => abort(),
+    }
+    let b = thread.spawn_with(team.clone(), worker)! {
+        _ => abort(),
+    }
+    let c = thread.spawn_with(team.clone(), worker)! {
+        _ => abort(),
+    }
+    let d = thread.spawn_with(team.clone(), worker)! {
+        _ => abort(),
+    }
+    let first = a.join()! {
+        _ => abort(),
+    }
+    let second = b.join()! {
+        _ => abort(),
+    }
+    let third = c.join()! {
+        _ => abort(),
+    }
+    let fourth = d.join()! {
+        _ => abort(),
+    }
+    let all = Vec<u64>.with_capacity(4usize * COUNT);
+    for i in 0usize..COUNT {
+        all.push(first[i].*);
+        all.push(second[i].*);
+        all.push(third[i].*);
+        all.push(fourth[i].*);
+    }
+    var seen = Array<bool, 1024>.from_repeat(false);
+    for i in 0usize..all.len() {
+        let k = all[i].*.as(usize);
+        assert(k < 4usize * COUNT and not seen[k].*);
+        seen[k].* = true;
+    }
+    let q = unsafe { team.as_ptr() }.queue;
+    assert(q.pop().unwrap() == null and q.verify_invariants());
+}
