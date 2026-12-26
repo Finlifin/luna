@@ -5155,9 +5155,62 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         )
     }
 
+    /// Materialize a large aggregate `value` into a destination pointer `dest_ptr` that may alias
+    /// live memory read, written, or dropped during the evaluation of `value` (e.g. `AssignLocal`
+    /// with a `CleanupScope` drop of the previous value, `AssignPlace`, `WritePtr`, or self-aliasing
+    /// calls/records).
+    ///
+    /// Materializing into a strictly fresh entry-block `alloca` first preserves destination-driven
+    /// emission (zero multi-KiB SSA loads/stores/phis) while guaranteeing:
+    /// - `CleanupScope` drops run on the old destination value before it is overwritten;
+    /// - `sret noalias` callees never alias caller arguments or live destination storage;
+    /// - `llvm.memcpy` never receives overlapping source/destination ranges;
+    /// - unaligned/packed destinations never receive aligned `sret` stores.
+    fn emit_inst_into_via_tmp(
+        &mut self,
+        ctx: &mut FnEmitCtx<'_>,
+        value: IirId,
+        dest_ptr: LlvmValId,
+        val_term: TermId,
+    ) -> Result<(), EmitError> {
+        if !value.is_some() || ctx.terminated {
+            return Ok(());
+        }
+        let phys = lower_term_to_physical_type(self.fcu, val_term);
+        let (size, _) = physical_type_size_align_for_target(&phys, fcu_target_data(self.fcu));
+        if size == 0 {
+            let _ = self.emit_inst(ctx, value)?;
+            return Ok(());
+        }
+        if let Some(IirInstView::Intrinsic { variant, .. }) = ctx.unit.inst_view(value) {
+            let canon_name = self.fcu.pool.try_sym_str(SymId(variant)).unwrap_or("");
+            let op_short = canon_name.rsplit('.').next().unwrap_or(canon_name);
+            match op_short {
+                "uninit" => return Ok(()),
+                "zeroed" => {
+                    self.emit_memset_zero_bytes(dest_ptr, size);
+                    return Ok(());
+                }
+                _ => {}
+            }
+        }
+        let val_ll_ty = self.lower_type(val_term);
+        let tmp_slot = self.sink.build_alloca(val_ll_ty, "agg_tmp");
+        self.emit_inst_into(ctx, value, tmp_slot, false)?;
+        if !ctx.terminated {
+            self.emit_memcpy_bytes(dest_ptr, tmp_slot, size);
+        }
+        Ok(())
+    }
+
     /// Destination-driven emission: materialize instruction `id` directly into `dest_ptr`
     /// using `sret`, `llvm.memcpy`, `llvm.memset`, or in-place field initialization so large
     /// aggregates never pass through multi-kilobyte LLVM SSA `load`/`store`/`phi` values.
+    ///
+    /// SAFETY INVARIANT: `dest_ptr` MUST be strictly fresh / unaliased with every memory location
+    /// read, written, passed to callees, or dropped during the evaluation of `id` (e.g. a callee's
+    /// `sret noalias` slot, a fresh stack `alloca`, or an unreferenced `Let` binding slot).
+    /// Callers writing to potentially-aliased storage MUST use [`Self::emit_inst_into_via_tmp`].
     fn emit_inst_into(
         &mut self,
         ctx: &mut FnEmitCtx<'_>,
@@ -5197,6 +5250,13 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
 
         match view {
             IirInstView::Local(l) => {
+                for &(k_slot, k_loc) in &ctx.enclosing_unconsumed_ks {
+                    if k_loc == l {
+                        let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
+                        let null_p = self.sink.const_null(ptr_ty);
+                        self.sink.build_store(null_p, k_slot);
+                    }
+                }
                 let src = self
                     .narrowed_optional_local_ptr(ctx, l, inst_ty_term)
                     .unwrap_or(ctx.local_slots[l.index()]);
@@ -5256,6 +5316,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 else_br,
             } => {
                 let cond_val = self.emit_inst(ctx, cond)?;
+                if ctx.terminated {
+                    return Ok(());
+                }
                 let base_init_locals = ctx.initialized_locals.clone();
                 let then_lbl = self.fresh_label("if_then");
                 let else_lbl = self.fresh_label("if_else");
@@ -5345,6 +5408,11 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             {
                 let args_vec: smallvec::SmallVec<[IirId; 8]> = args.into_iter().collect();
                 let env_vec: smallvec::SmallVec<[IirId; 4]> = env_args.into_iter().collect();
+                let sret_dst = if dest_byte_packed {
+                    self.sink.build_alloca(inst_ty, "packed_sret")
+                } else {
+                    dest_ptr
+                };
                 let _ = self.emit_call_direct(
                     ctx,
                     callee_idx,
@@ -5352,8 +5420,11 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     &env_vec,
                     inst_ty_term,
                     inst_ty,
-                    Some(dest_ptr),
+                    Some(sret_dst),
                 )?;
+                if dest_byte_packed && !ctx.terminated {
+                    self.emit_memcpy_bytes(dest_ptr, sret_dst, size);
+                }
                 Ok(())
             }
             IirInstView::CallIndirect {
@@ -5377,6 +5448,11 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             {
                 let args_vec: smallvec::SmallVec<[IirId; 8]> = args.into_iter().collect();
                 let env_vec: smallvec::SmallVec<[IirId; 4]> = env_args.into_iter().collect();
+                let sret_dst = if dest_byte_packed {
+                    self.sink.build_alloca(inst_ty, "packed_isret")
+                } else {
+                    dest_ptr
+                };
                 let _ = self.emit_call_indirect(
                     ctx,
                     callee,
@@ -5384,8 +5460,11 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     &env_vec,
                     inst_ty_term,
                     inst_ty,
-                    Some(dest_ptr),
+                    Some(sret_dst),
                 )?;
+                if dest_byte_packed && !ctx.terminated {
+                    self.emit_memcpy_bytes(dest_ptr, sret_dst, size);
+                }
                 Ok(())
             }
             IirInstView::DynCall {
@@ -5400,6 +5479,11 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             ) =>
             {
                 let args_vec: smallvec::SmallVec<[IirId; 8]> = args.into_iter().collect();
+                let sret_dst = if dest_byte_packed {
+                    self.sink.build_alloca(inst_ty, "packed_dsret")
+                } else {
+                    dest_ptr
+                };
                 let _ = self.emit_dyn_call(
                     ctx,
                     receiver,
@@ -5408,8 +5492,11 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     &args_vec,
                     inst_ty_term,
                     inst_ty,
-                    Some(dest_ptr),
+                    Some(sret_dst),
                 )?;
+                if dest_byte_packed && !ctx.terminated {
+                    self.emit_memcpy_bytes(dest_ptr, sret_dst, size);
+                }
                 Ok(())
             }
             IirInstView::Intrinsic {
@@ -5455,14 +5542,20 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             IirInstView::Tuple(items)
             | IirInstView::AnonRecord(items)
             | IirInstView::Record { fields: items, .. } => {
-                let is_bit_packed =
-                    if let TermData::Nominal { decl, args } = self.fcu.pool.view(inst_ty_term) {
+                let (is_bit_packed, is_union, is_newtype) =
+                    if let TermData::Nominal { decl, args } = self.fcu.pool.view(unwrapped_ty) {
                         let arg_vec: Vec<TermId> = args.into_iter().collect();
-                        bit_packed_struct_fields(self.fcu, decl, &arg_vec, 0).is_some()
+                        let bp = bit_packed_struct_fields(self.fcu, decl, &arg_vec, 0).is_some();
+                        let kind = self.fcu.decls.nominals.get(decl.0).map(|h| h.kind);
+                        (
+                            bp,
+                            kind == Some(DeclKind::Union),
+                            kind == Some(DeclKind::Newtype),
+                        )
                     } else {
-                        false
+                        (false, false, false)
                     };
-                if is_bit_packed {
+                if is_bit_packed || is_union {
                     let v = self.emit_inst(ctx, id)?;
                     if !ctx.terminated {
                         if dest_byte_packed {
@@ -5473,20 +5566,10 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     }
                     return Ok(());
                 }
-                let is_newtype =
-                    if let TermData::Nominal { decl, .. } = self.fcu.pool.view(inst_ty_term) {
-                        self.fcu
-                            .decls
-                            .nominals
-                            .get(decl.0)
-                            .is_some_and(|h| h.kind == DeclKind::Newtype)
-                    } else {
-                        false
-                    };
                 let items_vec: smallvec::SmallVec<[IirId; 8]> = items.into_iter().collect();
                 if is_newtype {
                     if let Some(&first) = items_vec.first() {
-                        let fld_ptr = if is_overaligned_newtype(self.fcu, inst_ty_term) {
+                        let fld_ptr = if is_overaligned_newtype(self.fcu, unwrapped_ty) {
                             self.sink.build_struct_gep(inst_ty, dest_ptr, 0, "nt_dest")
                         } else {
                             dest_ptr
@@ -5495,12 +5578,12 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     }
                     return Ok(());
                 }
-                let child_packed = dest_byte_packed || self.is_byte_packed_nominal(inst_ty_term);
+                let child_packed = dest_byte_packed || self.is_byte_packed_nominal(unwrapped_ty);
                 for (fi, &item) in items_vec.iter().enumerate() {
                     if ctx.terminated {
                         return Ok(());
                     }
-                    let phys_idx = struct_physical_field_index(self.fcu, inst_ty_term, fi as u32);
+                    let phys_idx = struct_physical_field_index(self.fcu, unwrapped_ty, fi as u32);
                     let fld_ptr = self
                         .sink
                         .build_struct_gep(inst_ty, dest_ptr, phys_idx, "rec_dest");
@@ -5563,6 +5646,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     }
                     return Ok(());
                 }
+                if ctx.terminated {
+                    return Ok(());
+                }
                 let v = self.emit_inst(ctx, id)?;
                 if !ctx.terminated {
                     if dest_byte_packed {
@@ -5597,17 +5683,18 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
         index: u32,
     ) -> Result<Option<(LlvmValId, bool)>, EmitError> {
         let val_term = ctx.unit.tys[value.index()].core;
-        if term_contains_volatile(self.fcu, val_term) {
+        let unwrapped_val = unwrap_value_term(self.fcu, val_term);
+        if term_contains_volatile(self.fcu, unwrapped_val) {
             return Ok(None);
         }
         if matches!(
-            self.fcu.pool.view(val_term),
+            self.fcu.pool.view(unwrapped_val),
             TermData::ErrorResult { errors, .. } if !errors.is_empty()
         ) {
             return Ok(None);
         }
         let mut is_newtype = false;
-        if let TermData::Nominal { decl, args } = self.fcu.pool.view(val_term) {
+        if let TermData::Nominal { decl, args } = self.fcu.pool.view(unwrapped_val) {
             if let Some(hdr) = self.fcu.decls.nominals.get(decl.0) {
                 if hdr.kind == DeclKind::Union {
                     return Ok(None);
@@ -5626,7 +5713,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 let ptr = self
                     .narrowed_optional_local_ptr(ctx, l, val_term)
                     .unwrap_or(ctx.local_slots[l.index()]);
-                (ptr, self.is_byte_packed_nominal(val_term))
+                (ptr, self.is_byte_packed_nominal(unwrapped_val))
             }
             Some(IirInstView::ReadPtr(p))
                 if self.resolve_bit_packed_ptr_chain(ctx.unit, p).is_none()
@@ -5636,22 +5723,22 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                 if ctx.terminated {
                     return Ok(None);
                 }
-                let packed =
-                    self.is_packed_byte_ptr(ctx.unit, p) || self.is_byte_packed_nominal(val_term);
+                let packed = self.is_packed_byte_ptr(ctx.unit, p)
+                    || self.is_byte_packed_nominal(unwrapped_val);
                 (ptr, packed)
             }
             _ => return Ok(None),
         };
-        let struct_ty = self.lower_type(val_term);
+        let struct_ty = self.lower_type(unwrapped_val);
         let fld_ptr = if is_newtype {
-            if is_overaligned_newtype(self.fcu, val_term) {
+            if is_overaligned_newtype(self.fcu, unwrapped_val) {
                 self.sink
                     .build_struct_gep(struct_ty, base_ptr, 0, "lg_nt_gep")
             } else {
                 base_ptr
             }
         } else {
-            let phys_idx = struct_physical_field_index(self.fcu, val_term, index);
+            let phys_idx = struct_physical_field_index(self.fcu, unwrapped_val, index);
             self.sink
                 .build_struct_gep(struct_ty, base_ptr, phys_idx, "lg_fld_gep")
         };
@@ -8245,19 +8332,22 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
             } => {
                 let loc_term = ctx.unit.locals[binding.index()].ty.core;
                 let dst_slot = ctx.local_slots[binding.index()];
+                let is_let = ctx.unit.op(id) == Some(crate::IirOp::Let);
                 let use_dest_into = self.is_large_aggregate_term(loc_term)
                     && !term_contains_volatile(self.fcu, loc_term)
                     && unwrap_value_term(self.fcu, ctx.unit.tys[value.index()].core)
                         == unwrap_value_term(self.fcu, loc_term);
                 let dbg_v = if use_dest_into {
-                    self.emit_inst_into(ctx, value, dst_slot, false)?;
+                    if is_let && !inst_references_local(ctx.unit, value, binding) {
+                        self.emit_inst_into(ctx, value, dst_slot, false)?;
+                    } else {
+                        self.emit_inst_into_via_tmp(ctx, value, dst_slot, loc_term)?;
+                    }
                     dst_slot
                 } else {
                     let v = self.emit_inst(ctx, value)?;
                     if !ctx.terminated {
-                        if ctx.unit.op(id) == Some(crate::IirOp::AssignLocal)
-                            && term_contains_volatile(self.fcu, loc_term)
-                        {
+                        if !is_let && term_contains_volatile(self.fcu, loc_term) {
                             self.sink.build_store_volatile(v, dst_slot);
                         } else {
                             self.sink.build_store(v, dst_slot);
@@ -8446,7 +8536,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     && !place.volatile
                     && self.is_large_aggregate_term(val_term)
                 {
-                    self.emit_inst_into(ctx, value, place.ptr, place.byte_packed)?;
+                    self.emit_inst_into_via_tmp(ctx, value, place.ptr, val_term)?;
                     return Ok(self.sink.const_null(inst_ty));
                 }
                 let v = self.emit_inst(ctx, value)?;
@@ -8908,7 +8998,13 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         )?;
                         self.emit_active_dp_drop_frames(ctx, None);
                         self.emit_fn_epilogue_cleanup(ctx);
-                        if ctx.fn_sret_slot.is_some() {
+                        if let Some((sret_ptr, _)) = ctx.fn_sret_slot {
+                            let phys = lower_term_to_physical_type(self.fcu, ctx.fn_ret_term);
+                            let (ret_sz, _) = physical_type_size_align_for_target(
+                                &phys,
+                                fcu_target_data(self.fcu),
+                            );
+                            self.emit_memset_zero_bytes(sret_ptr, ret_sz);
                             self.sink.build_ret_void();
                         } else {
                             let zero = self.sink.const_null(ctx.fn_ret_ty);
@@ -9236,12 +9332,7 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                                 let ptr_ty = self.sink.define_type(LlvmTypeDesc::Ptr);
                                 ptr = self.sink.build_int_to_ptr(ptr, ptr_ty, "wptr_i2p");
                             }
-                            self.emit_inst_into(
-                                ctx,
-                                inputs[1],
-                                ptr,
-                                op_short == "write_unaligned",
-                            )?;
+                            self.emit_inst_into_via_tmp(ctx, inputs[1], ptr, val_term)?;
                         }
                         return Ok(self.sink.const_null(inst_ty));
                     }
@@ -10195,6 +10286,9 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                         self.sink.build_load(inst_ty, fld_ptr, "lg_fld")
                     });
                 }
+                if ctx.terminated {
+                    return Ok(self.sink.const_undef(inst_ty));
+                }
                 let v = self.emit_inst(ctx, value)?;
                 if index == 0
                     && let TermData::ErrorResult { errors, .. } = self.fcu.pool.view(val_term)
@@ -11141,14 +11235,16 @@ impl<'a, S: LlvmBuilderSink> IirToLlvmEmitter<'a, S> {
                     return Ok(self.sink.const_undef(inst_ty));
                 }
                 let ptr = self.emit_inst(ctx, pointer)?;
+                if ctx.terminated {
+                    return Ok(self.sink.const_undef(inst_ty));
+                }
                 let ptr_term = ctx.unit.tys[pointer.index()].core;
                 let val_term = ctx.unit.tys[value.index()].core;
                 if !self.is_volatile_ptr(ctx.unit, pointer)
                     && self.is_large_aggregate_term(val_term)
                     && matches!(self.fcu.pool.view(ptr_term), TermData::Pointer(p) if p == val_term)
                 {
-                    let is_packed = self.is_packed_byte_ptr(ctx.unit, pointer);
-                    self.emit_inst_into(ctx, value, ptr, is_packed)?;
+                    self.emit_inst_into_via_tmp(ctx, value, ptr, val_term)?;
                     return Ok(self.sink.const_undef(inst_ty));
                 }
                 let mut val = self.emit_inst(ctx, value)?;
@@ -18555,6 +18651,201 @@ fn collect_bound_locals_in_inst(unit: &IirUnit, root: IirId, out: &mut FxHashSet
     }
 }
 
+/// Returns `true` if `target` is read, written, dropped, or captured anywhere within the IIR
+/// subgraph rooted at `root`.
+fn inst_references_local(unit: &IirUnit, root: IirId, target: LocalIdx) -> bool {
+    let mut visited = FxHashSet::default();
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if id.is_none() || id.index() >= unit.ops.len() || !visited.insert(id) {
+            continue;
+        }
+        let Some(view) = unit.inst_view(id) else {
+            continue;
+        };
+        stack.extend(view.bit_selection_operands());
+        match view {
+            IirInstView::Local(l)
+            | IirInstView::DropCall { local: l, .. }
+            | IirInstView::DropTraitObject { local: l, .. } => {
+                if l == target {
+                    return true;
+                }
+            }
+            IirInstView::Let { binding, value } => {
+                if binding == target {
+                    return true;
+                }
+                stack.push(value);
+            }
+            IirInstView::AssignLocal { root, value }
+            | IirInstView::AssignPlace { root, value, .. } => {
+                if root == target {
+                    return true;
+                }
+                stack.push(value);
+            }
+            IirInstView::LetPattern {
+                value,
+                guard,
+                otherwise,
+                ..
+            } => {
+                stack.push(value);
+                stack.push(guard);
+                stack.push(otherwise);
+            }
+            IirInstView::Block { stmts, result } => {
+                stack.extend(stmts);
+                stack.push(result);
+            }
+            IirInstView::If {
+                cond,
+                then_br,
+                else_br,
+            } => {
+                stack.push(cond);
+                stack.push(then_br);
+                stack.push(else_br);
+            }
+            IirInstView::Match { value, arms, .. } | IirInstView::ErrorElim { value, arms, .. } => {
+                stack.push(value);
+                for arm in arms {
+                    stack.push(arm.guard);
+                    stack.push(arm.body);
+                }
+            }
+            IirInstView::Loop { body, .. }
+            | IirInstView::Return(body)
+            | IirInstView::Discard(body)
+            | IirInstView::UnsafeScope(body)
+            | IirInstView::IntNeg(body)
+            | IirInstView::FloatNeg(body)
+            | IirInstView::Not(body)
+            | IirInstView::UnaryConv { operand: body, .. }
+            | IirInstView::Field { value: body, .. }
+            | IirInstView::AnonField { value: body, .. }
+            | IirInstView::PtrField { pointer: body, .. }
+            | IirInstView::PtrAnonField { pointer: body, .. }
+            | IirInstView::UnionInit { value: body, .. }
+            | IirInstView::DropCallPtr { ptr: body, .. }
+            | IirInstView::AddressOf(body)
+            | IirInstView::ReadPtr(body)
+            | IirInstView::OptionalPresent(body)
+            | IirInstView::ErrorWrap { value: body, .. }
+            | IirInstView::EffectComputation { body, .. }
+            | IirInstView::EffectRun {
+                computation: body, ..
+            }
+            | IirInstView::EffectResume(body)
+            | IirInstView::ConstAddr { value: body, .. }
+            | IirInstView::BitSlice { value: body, .. }
+            | IirInstView::BitAssign { value: body, .. }
+            | IirInstView::BitUpdate { value: body, .. }
+            | IirInstView::RuntimeCheck {
+                condition: body, ..
+            } => {
+                stack.push(body);
+            }
+            IirInstView::WritePtr { pointer, value }
+            | IirInstView::PtrElem {
+                pointer,
+                index: value,
+            }
+            | IirInstView::BitWritePtr { pointer, value, .. }
+            | IirInstView::IntBinary {
+                left: pointer,
+                right: value,
+                ..
+            }
+            | IirInstView::FloatBinary {
+                left: pointer,
+                right: value,
+                ..
+            }
+            | IirInstView::ScalarCmp {
+                left: pointer,
+                right: value,
+                ..
+            }
+            | IirInstView::BitEq(pointer, value)
+            | IirInstView::And(pointer, value)
+            | IirInstView::Or(pointer, value)
+            | IirInstView::BitIndex(pointer, value)
+            | IirInstView::BitConcat(pointer, value) => {
+                stack.push(pointer);
+                stack.push(value);
+            }
+            IirInstView::BitWindow { value, start, end } => {
+                stack.push(value);
+                stack.push(start);
+                stack.push(end);
+            }
+            IirInstView::CallDirect { args, env_args, .. } => {
+                stack.extend(args);
+                stack.extend(env_args);
+            }
+            IirInstView::CallIndirect {
+                callee,
+                args,
+                env_args,
+                ..
+            } => {
+                stack.push(callee);
+                stack.extend(args);
+                stack.extend(env_args);
+            }
+            IirInstView::DynCast {
+                value, env_args, ..
+            } => {
+                stack.push(value);
+                stack.extend(env_args);
+            }
+            IirInstView::DynCall { receiver, args, .. } => {
+                stack.push(receiver);
+                stack.extend(args);
+            }
+            IirInstView::Intrinsic { inputs, .. }
+            | IirInstView::Tuple(inputs)
+            | IirInstView::Array(inputs)
+            | IirInstView::AnonRecord(inputs)
+            | IirInstView::Record { fields: inputs, .. }
+            | IirInstView::Variant { fields: inputs, .. }
+            | IirInstView::EffectRequest { args: inputs, .. } => {
+                stack.extend(inputs);
+            }
+            IirInstView::EffectHandle {
+                computation,
+                handlers,
+                ..
+            } => {
+                stack.push(computation);
+                for hd in handlers {
+                    for arm in hd.arms {
+                        stack.push(arm.guard);
+                        stack.push(arm.body);
+                    }
+                }
+            }
+            IirInstView::CleanupScope { body, drops, .. } => {
+                stack.push(body);
+                stack.extend(drops);
+            }
+            IirInstView::Closure { captures, body, .. } => {
+                for c in captures {
+                    if c.binding == target {
+                        return true;
+                    }
+                    stack.push(c.initializer);
+                }
+                stack.push(body);
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
 /// Extract the dropped `LocalIdx` from a single drop instruction (`DropCall`, `DropTraitObject`,
 /// or a `ConditionalDrop` `If { then_br, .. }`), including `DropPartialField`.
 fn drop_inst_any_local(unit: &IirUnit, d: IirId) -> Option<LocalIdx> {
@@ -19305,6 +19596,16 @@ pub enum RecordedOp {
         handler_count: u32,
     },
     EffectHandleExit(LlvmValId),
+    Memcpy {
+        dst: LlvmValId,
+        src: LlvmValId,
+        bytes: LlvmValId,
+    },
+    Memset {
+        dst: LlvmValId,
+        byte: LlvmValId,
+        bytes: LlvmValId,
+    },
 }
 
 /// Recorded function definition + certified attributes in [`RecordingLlvmSink`].
@@ -19822,6 +20123,14 @@ impl LlvmBuilderSink for RecordingLlvmSink {
 
     fn build_effect_handle_exit(&mut self, token: LlvmValId) {
         self.push_op(RecordedOp::EffectHandleExit(token));
+    }
+
+    fn build_memcpy(&mut self, dst: LlvmValId, src: LlvmValId, bytes: LlvmValId) {
+        self.push_op(RecordedOp::Memcpy { dst, src, bytes });
+    }
+
+    fn build_memset(&mut self, dst: LlvmValId, byte: LlvmValId, bytes: LlvmValId) {
+        self.push_op(RecordedOp::Memset { dst, byte, bytes });
     }
 
     fn append_module_inline_asm(&mut self, asm: &str) {
@@ -20416,5 +20725,349 @@ mod capturing_emit_tests {
                 (LlvmTypeDesc::BFloat16, 0x3F2B),
             ]
         );
+    }
+
+    fn make_large_struct_term(fcu: &Fcu, name: &str, u64_fields: usize) -> TermId {
+        let tid = ThreadId::MAIN;
+        let decl = reg_decl(fcu, name, DeclKind::Struct);
+        let mut words = Vec::with_capacity(u64_fields * 2);
+        for i in 0..u64_fields {
+            let fsym = fcu.pool.intern_sym(tid, &format!("f{i}"));
+            words.push(fsym.0);
+            words.push(TermId::U64.0);
+        }
+        fcu.decls.nominals.publish(
+            decl.0,
+            fcu::NominalHeaderData {
+                kind: DeclKind::Struct,
+                packed_mode: 0,
+                is_sized: true,
+                is_comptime_only: false,
+                align_override: 0,
+                type_params: ExtraSlice::EMPTY,
+                fields: fcu.pool.alloc_extra(tid, &words),
+                variants: ExtraSlice::EMPTY,
+                nf_result_ty: fcu::OptTermId::NONE,
+            },
+        );
+        fcu.pool
+            .intern_term(tid, &TermKey::Nominal { decl, args: &[] })
+    }
+
+    fn make_empty_unit(fcu: &Fcu, decl: DeclId, ret_ty: TermId) -> IirUnit {
+        let mut b = BodyIrBuilder::new(
+            AnalUnitId::ZERO,
+            decl,
+            FunctionPhase::Runtime,
+            BodySafety::Safe,
+            BodyBoundary::Public,
+            sp(0, 1),
+        );
+        let u = b.emit_unit(TypeRef::from_closed(TermId::VOID), sp(0, 1));
+        let body = b.finish(u);
+        let sum = summary(fcu, VerifyFlags(0));
+        let mut pt = fcu.per_thread(ThreadId::MAIN);
+        let mut unit = lower_mono_unit(&mut pt, MonoKey::monomorphic(decl), body.as_ref(), &sum)
+            .expect("lower empty unit");
+        unit.return_ty = TypeRef::from_closed(ret_ty);
+        unit
+    }
+
+    #[test]
+    fn large_aggregate_assign_local_cleanup_scope_drops_old_before_overwrite() {
+        let fcu = Fcu::new(1);
+        let big_ty = make_large_struct_term(&fcu, "BigOwned", 9); // 72B > 64B
+        let fn_decl = reg_decl(&fcu, "reassign_big", DeclKind::Function);
+        let span = sp(0, 1);
+
+        let mut unit = make_empty_unit(&fcu, fn_decl, TermId::VOID);
+        unit.locals.push(crate::IirLocalMeta {
+            ty: TypeRef::from_closed(big_ty),
+            name: fcu::OptSymId::NONE,
+            flags: body_ir::LocalFlags::MUTABLE,
+            scope_depth: 0,
+        });
+        unit.locals.push(crate::IirLocalMeta {
+            ty: TypeRef::from_closed(big_ty),
+            name: fcu::OptSymId::NONE,
+            flags: body_ir::LocalFlags::empty(),
+            scope_depth: 0,
+        });
+        unit.drop_glues.push(crate::mono::DropGlueRoot::new(
+            big_ty,
+            crate::mono::RuntimeEnvShapeId::EMPTY,
+        ));
+
+        let read_updated = crate::inline_effects::push_inst_view(
+            &mut unit,
+            IirInstView::Local(LocalIdx(1)),
+            TypeRef::from_closed(big_ty),
+            span,
+        );
+        let drop_current = crate::inline_effects::push_inst_view(
+            &mut unit,
+            IirInstView::DropCall {
+                local: LocalIdx(0),
+                drop_glue_idx: 0,
+                action: crate::unit::CleanupActionKind::InvokeDrop,
+                drop_ty: big_ty,
+            },
+            TypeRef::from_closed(TermId::VOID),
+            span,
+        );
+        let cleanup_val = crate::inline_effects::push_inst_view(
+            &mut unit,
+            IirInstView::CleanupScope {
+                body: read_updated,
+                drops: smallvec::smallvec![drop_current],
+                synthetic: true,
+            },
+            TypeRef::from_closed(big_ty),
+            span,
+        );
+        let assign_inst = crate::inline_effects::push_inst_view(
+            &mut unit,
+            IirInstView::AssignLocal {
+                root: LocalIdx(0),
+                value: cleanup_val,
+            },
+            TypeRef::from_closed(TermId::VOID),
+            span,
+        );
+        unit.root = assign_inst;
+
+        let mut sink = RecordingLlvmSink::new();
+        let mut emitter = IirToLlvmEmitter::new(&fcu, &mut sink);
+        emitter
+            .emit_unit(&unit, "x86_64-unknown-linux-gnu")
+            .expect("emit reassign_big");
+
+        let rec_fn = sink
+            .functions
+            .iter()
+            .find(|f| !f.is_external)
+            .expect("recorded function");
+        let ops: Vec<&RecordedOp> = rec_fn
+            .blocks
+            .iter()
+            .flat_map(|(_, _, b)| b.iter())
+            .collect();
+        let mut alloca_vals = Vec::new();
+        for op in &ops {
+            if let RecordedOp::Alloca { .. } = op {
+                alloca_vals.push(*op);
+            }
+        }
+        // 2 local slots + 1 fresh `agg_tmp` alloca for aliasing-safe reassignment.
+        assert_eq!(alloca_vals.len(), 3, "expected 2 local allocas + 1 agg_tmp");
+
+        let memcpy_positions: Vec<(usize, LlvmValId, LlvmValId)> = ops
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, op)| match op {
+                RecordedOp::Memcpy { dst, src, .. } => Some((idx, *dst, *src)),
+                _ => None,
+            })
+            .collect();
+        let drop_call_pos = ops
+            .iter()
+            .position(|op| matches!(op, RecordedOp::Call { .. }))
+            .expect("DropCall must emit a call");
+
+        assert_eq!(
+            memcpy_positions.len(),
+            2,
+            "expected memcpy(tmp, updated) then DropCall(current) then memcpy(current, tmp)"
+        );
+        let (first_pos, tmp_dst, updated_src) = memcpy_positions[0];
+        let (second_pos, current_dst, tmp_src) = memcpy_positions[1];
+        assert!(
+            first_pos < drop_call_pos,
+            "updated value must be materialized into agg_tmp BEFORE dropping old current"
+        );
+        assert!(
+            drop_call_pos < second_pos,
+            "old current must be dropped BEFORE agg_tmp overwrites current"
+        );
+        assert_eq!(tmp_dst, tmp_src, "second memcpy must read from agg_tmp");
+        assert_ne!(
+            tmp_dst, current_dst,
+            "first memcpy must NOT overwrite current before DropCall"
+        );
+        assert_ne!(
+            tmp_dst, updated_src,
+            "agg_tmp must be distinct from updated source slot"
+        );
+    }
+
+    #[test]
+    fn large_aggregate_let_stays_direct_while_assign_local_call_avoids_sret_alias() {
+        let fcu = Fcu::new(1);
+        let big_ty = make_large_struct_term(&fcu, "BigState", 10); // 80B > 64B
+        let ptr_big_ty = fcu
+            .pool
+            .intern_term(ThreadId::MAIN, &TermKey::Pointer(big_ty));
+        let fn_decl = reg_decl(&fcu, "let_vs_assign_sret", DeclKind::Function);
+        let step_decl = reg_decl(&fcu, "step_big", DeclKind::Function);
+        let span = sp(0, 1);
+
+        let mut unit = make_empty_unit(&fcu, fn_decl, TermId::VOID);
+        unit.locals.push(crate::IirLocalMeta {
+            ty: TypeRef::from_closed(big_ty),
+            name: fcu::OptSymId::NONE,
+            flags: body_ir::LocalFlags::MUTABLE,
+            scope_depth: 0,
+        });
+        unit.callees.push(MonoKey::monomorphic(step_decl));
+        unit.callee_effect_rows.push(TermId::EMPTY_ROW);
+        unit.callee_takes_exec_ctx.push(false);
+
+        let make_call = crate::inline_effects::push_inst_view(
+            &mut unit,
+            IirInstView::CallDirect {
+                callee_idx: 0,
+                args: smallvec::smallvec![],
+                env_args: smallvec::smallvec![],
+                callsite_behavior_idx: None,
+            },
+            TypeRef::from_closed(big_ty),
+            span,
+        );
+        let let_inst = crate::inline_effects::push_inst_view(
+            &mut unit,
+            IirInstView::Let {
+                binding: LocalIdx(0),
+                value: make_call,
+            },
+            TypeRef::from_closed(TermId::VOID),
+            span,
+        );
+        let loc_ref_target = crate::inline_effects::push_inst_view(
+            &mut unit,
+            IirInstView::Local(LocalIdx(0)),
+            TypeRef::from_closed(big_ty),
+            span,
+        );
+        let addr_of = crate::inline_effects::push_inst_view(
+            &mut unit,
+            IirInstView::AddressOf(loc_ref_target),
+            TypeRef::from_closed(ptr_big_ty),
+            span,
+        );
+        let self_call = crate::inline_effects::push_inst_view(
+            &mut unit,
+            IirInstView::CallDirect {
+                callee_idx: 0,
+                args: smallvec::smallvec![addr_of],
+                env_args: smallvec::smallvec![],
+                callsite_behavior_idx: None,
+            },
+            TypeRef::from_closed(big_ty),
+            span,
+        );
+        let assign_inst = crate::inline_effects::push_inst_view(
+            &mut unit,
+            IirInstView::AssignLocal {
+                root: LocalIdx(0),
+                value: self_call,
+            },
+            TypeRef::from_closed(TermId::VOID),
+            span,
+        );
+        let unit_res = crate::inline_effects::push_inst_view(
+            &mut unit,
+            IirInstView::Unit,
+            TypeRef::from_closed(TermId::VOID),
+            span,
+        );
+        unit.root = crate::inline_effects::push_inst_view(
+            &mut unit,
+            IirInstView::Block {
+                stmts: smallvec::smallvec![let_inst, assign_inst],
+                result: unit_res,
+            },
+            TypeRef::from_closed(TermId::VOID),
+            span,
+        );
+
+        let mut sink = RecordingLlvmSink::new();
+        let mut emitter = IirToLlvmEmitter::new(&fcu, &mut sink);
+        emitter
+            .emit_unit(&unit, "x86_64-unknown-linux-gnu")
+            .expect("emit let_vs_assign_sret");
+
+        let rec_fn = sink
+            .functions
+            .iter()
+            .find(|f| !f.is_external)
+            .expect("recorded function");
+        let ops: Vec<&RecordedOp> = rec_fn
+            .blocks
+            .iter()
+            .flat_map(|(_, _, b)| b.iter())
+            .collect();
+        let alloca_count = ops
+            .iter()
+            .filter(|op| matches!(op, RecordedOp::Alloca { .. }))
+            .count();
+        // 1 local slot + 1 agg_tmp (for AssignLocal ONLY; Let wrote directly into local_0).
+        assert_eq!(
+            alloca_count, 2,
+            "Let should stay direct; AssignLocal needs 1 agg_tmp"
+        );
+        let memcpy_count = ops
+            .iter()
+            .filter(|op| matches!(op, RecordedOp::Memcpy { .. }))
+            .count();
+        assert_eq!(memcpy_count, 1, "only AssignLocal should copy from agg_tmp");
+    }
+
+    #[test]
+    fn large_aggregate_bare_return_zeroes_sret_slot() {
+        let fcu = Fcu::new(1);
+        let big_err = make_large_struct_term(&fcu, "BigErr", 9); // 72B > 64B
+        let err_res_ty = fcu.pool.intern_term(
+            ThreadId::MAIN,
+            &TermKey::ErrorResult {
+                errors: &[big_err],
+                result: TermId::VOID,
+            },
+        );
+        let fn_decl = reg_decl(&fcu, "bare_ret_big_err", DeclKind::Function);
+        let span = sp(0, 1);
+
+        let mut unit = make_empty_unit(&fcu, fn_decl, err_res_ty);
+        unit.root = crate::inline_effects::push_inst_view(
+            &mut unit,
+            IirInstView::Return(IirId::NONE),
+            TypeRef::from_closed(TermId::NEVER),
+            span,
+        );
+
+        let mut sink = RecordingLlvmSink::new();
+        let mut emitter = IirToLlvmEmitter::new(&fcu, &mut sink);
+        emitter
+            .emit_unit(&unit, "x86_64-unknown-linux-gnu")
+            .expect("emit bare_ret_big_err");
+
+        let rec_fn = sink
+            .functions
+            .iter()
+            .find(|f| !f.is_external)
+            .expect("recorded function");
+        let ops: Vec<&RecordedOp> = rec_fn
+            .blocks
+            .iter()
+            .flat_map(|(_, _, b)| b.iter())
+            .collect();
+        let memset_pos = ops
+            .iter()
+            .position(|op| matches!(op, RecordedOp::Memset { .. }))
+            .expect("bare return with sret must zero-initialize sret via memset");
+        let ret_pos = ops
+            .iter()
+            .position(|op| matches!(op, RecordedOp::Ret(None)))
+            .expect("sret return must emit ret void");
+        assert!(memset_pos < ret_pos);
     }
 }
