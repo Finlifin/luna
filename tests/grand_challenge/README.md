@@ -21,7 +21,7 @@ Wave 1 至 5 分别有 25、27、37、37、24 项。只有已接线的包才列�
 | [编译器算法](gc_alg_compilers/README.md) | ALG-061、ALG-062、ALG-063、ALG-064、ALG-065、ALG-066、ALG-067、ALG-068、ALG-069、ALG-070 |
 | [信道编码](gc_alg_crypto_coding/README.md) | ALG-071、ALG-072、ALG-073、ALG-075、ALG-076、ALG-077、ALG-078、ALG-080 |
 | [压缩与机器学习](gc_alg_compression_ml/README.md) | ALG-081、ALG-082、ALG-083、ALG-084、ALG-085、ALG-086、ALG-087、ALG-088、ALG-089、ALG-090 |
-| [分布式系统与虚拟机](gc_alg_distributed_vm/README.md) | ALG-091、ALG-092、ALG-093、ALG-094、ALG-095、ALG-097、ALG-098、ALG-099、ALG-100 |
+| [分布式系统与虚拟机](gc_alg_distributed_vm/README.md) | ALG-091、ALG-092、ALG-093、ALG-094、ALG-095、ALG-096、ALG-097、ALG-098、ALG-099、ALG-100 |
 | [空间与区间结构](gc_ds_spatial/README.md) | DS-31、DS-32、DS-33、DS-34、DS-35、DS-36、DS-37 |
 | [科学计算与连续优化](gc_alg_scientific/README.md) | ALG-041、ALG-042、ALG-043、ALG-044、ALG-045、ALG-046、ALG-047、ALG-048、ALG-049、ALG-050 |
 | [并发结构](gc_ds_concurrent/README.md) | DS-38、DS-39、DS-40、DS-41、DS-42、DS-43、DS-44 |

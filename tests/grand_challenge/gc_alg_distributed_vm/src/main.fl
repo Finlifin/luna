@@ -3,6 +3,7 @@ pub use alg_092.{Danger, Mvcc, Predicate, SerializationFailureErr, Summary, TxHa
 pub use alg_093.{Aries, DiskIo, Phase, RecoveryErr, RecoveryReport}
 pub use alg_094.{Change, Document, Element, Stamp}
 pub use alg_095.{CycleDetectedErr, Task, WaitGraph}
+pub use alg_096.{ForkJoin, Workers}
 pub use alg_097.{Bank, Cut, Snapshot}
 pub use alg_098.{Call, ChannelOp, HistoryErr, Linearization, MapOp, Mapping, Queue, Register, RegisterOp, SequentialSpec, Slots, Stack}
 pub use alg_099.{Item, Join, Output, Plan, Query, Ranking, project}
@@ -20,6 +21,8 @@ pub fn main() -> i32 {
     report_word("ALG-094", CRDT, alg_094.run());
     const TOPO: Digest256 = expected_digest([alg_095.EXPECTED]);
     report_word("ALG-095", TOPO, alg_095.run());
+    const FORK: Digest256 = expected_digest([alg_096.EXPECTED]);
+    report_word("ALG-096", FORK, alg_096.run());
     const CUT: Digest256 = expected_digest([alg_097.EXPECTED]);
     report_word("ALG-097", CUT, alg_097.run());
     const LINEAR: Digest256 = expected_digest([alg_098.EXPECTED]);
