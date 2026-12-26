@@ -1,5 +1,5 @@
 {-
-    Only the reader owns stdin. The serving thread and idle formatter
+    Only the reader owns stdin. The serving thread and text worker
     take turns owning stdout. A bounded channel preserves frame order and provides backpressure.
     Cancellation can arrive while the driver is busy, so publish its flag
     before enqueueing the request and retire it when the reply is committed.
@@ -26,7 +26,7 @@ derive Send for Pending;
 struct Inbox {
     active: Arc<Mutex<Vec<Pending>>>,
     revision: Arc<AtomicU64>,
-    format_first: Arc<AtomicBool>,
+    text_first: Arc<AtomicBool>,
 }
 
 derive Send for Inbox;
@@ -48,7 +48,7 @@ impl Inbox {
         Self {
             active: Arc<Mutex<Vec<Pending>>>.new(Mutex<Vec<Pending>>.new(Vec<Pending>.new())),
             revision: Arc<AtomicU64>.new(AtomicU64.new(0u64)),
-            format_first: Arc<AtomicBool>.new(AtomicBool.new(false)),
+            text_first: Arc<AtomicBool>.new(AtomicBool.new(false)),
         }
     }
 
@@ -56,17 +56,17 @@ impl Inbox {
         Self {
             active: Arc<Mutex<Vec<Pending>>>.as(Clone).clone(self.active),
             revision: Arc<AtomicU64>.as(Clone).clone(self.revision),
-            format_first: Arc<AtomicBool>.as(Clone).clone(self.format_first),
+            text_first: Arc<AtomicBool>.as(Clone).clone(self.text_first),
         }
     }
 
-    fn register(*self, id: String, .format: bool = false) -> Arc<AtomicBool> {
+    fn register(*self, id: String, .text_only: bool = false) -> Arc<AtomicBool> {
         let flag = Arc<AtomicBool>.new(AtomicBool.new(false));
         let view = self.active.as_ref();
         let guard = view.lock();
         let pending = guard.as_ptr();
-        if format and pending.is_empty() {
-            self.format_first.as_ref().store(true, .release);
+        if text_only and pending.is_empty() {
+            self.text_first.as_ref().store(true, .release);
         }
         pending.push(Pending { id: id, signal: flag.clone() });
         flag
@@ -92,7 +92,7 @@ impl Inbox {
             if pending[i].signal.as_const_addr() == flag.as_const_addr() {
                 -- The serving thread dispatches in frame order. Only the
                 -- first registration after an empty queue can set this.
-                self.format_first.as_ref().store(false, .release);
+                self.text_first.as_ref().store(false, .release);
                 let _ = pending.swap_remove(i);
                 break;
             }
@@ -143,6 +143,15 @@ struct Reader {
 }
 
 derive Send for Reader;
+
+-- These handlers read the target buffer and request parameters only.
+-- Keep admission, cancellation fallback and the synchronous path in sync.
+fn needs_only_text(method: str) -> bool {
+    method matches "textDocument/formatting"
+        or "textDocument/semanticTokens/full"
+        or "textDocument/foldingRange"
+        or "textDocument/selectionRange"
+}
 
 fn mutation(method: str) -> bool {
     method matches "textDocument/didOpen"
@@ -211,7 +220,7 @@ fn read_loop(reader: Reader) -> i32 {
             } else if not method.is_empty() and method != "initialize" {
                 let id = request_id(packet.ref, 0usize);
                 if not id.is_empty() {
-                    signal = reader.inbox.register(id, .format = method == "textDocument/formatting");
+                    signal = reader.inbox.register(id, .text_only = needs_only_text(method));
                 }
             }
         }
@@ -239,7 +248,7 @@ fn read_loop(reader: Reader) -> i32 {
     A cancelled observer may have spent seconds obtaining its snapshot.
     Start a fresh quiet window once, so the old timer cannot launch the
     same work ahead of the next edit. Let the first retry yield once to
-    a waiting formatter. Further input is still processed in FIFO order.
+    a waiting text request. Further input is still processed in FIFO order.
 -}
 struct Retry {
     started: Instant,
@@ -304,16 +313,15 @@ where
     session.handle_packet(engine, frame.packet)
 }
 
--- All preceding edits have already been applied to the VFS. Formatting
--- consumes exactly that text and needs no semantic snapshot. For queries
--- that do need one, cancellation also covers the check that acquires it.
+-- Text requests see exactly the edits before their frame in the VFS.
+-- For semantic observers cancellation also covers snapshot acquisition.
 fn prepare(session: *Session, engine: *DriverEngine, frame: *Frame) -> bool
 where
     requires separated(session, engine),
 {
     return false while not session.workspace.pending.* or frame.packet.field(0usize, "id").is_none();
     let method? = frame.packet.text(0usize, "method") else { return false; }
-    return false while method == "textDocument/formatting" or method == "shutdown";
+    return false while needs_only_text(method) or method == "shutdown";
     if frame.signal is flag? do {
         return false while flag.as_ref().load(.acquire);
         engine.state.cancel.request.* = Arc<AtomicBool>.as(Clone).clone(flag);
@@ -338,6 +346,8 @@ fn operation(packet: *Json) -> str {
         "textDocument/formatting" => "formatting",
         "textDocument/documentSymbol" => "documentSymbol",
         "textDocument/foldingRange" => "foldingRange",
+        "textDocument/selectionRange" => "selectionRange",
+        "textDocument/semanticTokens/full" => "semanticTokens",
         "workspace/symbol" => "workspaceSymbol",
         _ => "other",
     }
@@ -345,13 +355,13 @@ fn operation(packet: *Json) -> str {
 
 {-
     During an idle check the driver only queues notifications. Lend the
-    input cursor and stdout to one formatter until the check finishes.
+    input cursor and stdout to one text worker until the check finishes.
     It may consume only the contiguous prefix of requests for the applied
     snapshot. The first barrier and its queue charge go back to the driver.
     Neither a VFS borrow nor a pointer into the resident world crosses
     threads. The reader remains free to observe edits and cancellation.
 -}
-const FORMAT_LIMIT: usize = 256usize * 1024usize;
+const TEXT_LIMIT: usize = 256usize * 1024usize;
 const SNAPSHOT_LIMIT: usize = 2usize * 1024usize * 1024usize;
 
 struct OpenText {
@@ -361,7 +371,7 @@ struct OpenText {
 
 derive Send for OpenText;
 
-struct FormatWork {
+struct TextWork {
     texts: Vec<OpenText>,
     rx: MpmcReceiver<Event>,
     release: MpscSender<usize>,
@@ -371,14 +381,14 @@ struct FormatWork {
     applied: u64,
 }
 
-derive Send for FormatWork;
+derive Send for TextWork;
 
-struct FormatEnd {
+struct TextEnd {
     head: ?Event = null,
     failed: bool = false,
 }
 
-derive Send for FormatEnd;
+derive Send for TextEnd;
 
 fn capture(session: *Session, engine: *DriverEngine) -> Vec<OpenText> {
     var texts = Vec<OpenText>.new();
@@ -389,7 +399,7 @@ fn capture(session: *Session, engine: *DriverEngine) -> Vec<OpenText> {
         let file = session.documents[i].file.as_str();
         continue while file.len() > remaining;
         let bytes? = engine.fs.overlay_size(file) else { continue; }
-        continue while bytes > FORMAT_LIMIT or bytes > remaining - file.len();
+        continue while bytes > TEXT_LIMIT or bytes > remaining - file.len();
         let text = engine.read_text(file)! { _ => continue, }
         continue while text.len() != bytes;
         remaining -= file.len() + bytes;
@@ -398,13 +408,13 @@ fn capture(session: *Session, engine: *DriverEngine) -> Vec<OpenText> {
     texts
 }
 
-fn format_request(frame: *Frame, applied: u64) -> bool {
+fn text_request(frame: *Frame, applied: u64) -> bool {
     frame.revision.* == applied and (frame.signal matches _?)
-        and frame.packet.text(0usize, "method") == "textDocument/formatting"
+        and needs_only_text(frame.packet.text(0usize, "method").unwrap_or(""))
 }
 
 fn eligible(frame: *Frame, applied: u64, engine: *DriverEngine) -> bool {
-    return false while not format_request(frame, applied);
+    return false while not text_request(frame, applied);
     let p? = frame.packet.field(0usize, "params") else { return false; }
     let doc? = frame.packet.field(p, "textDocument") else { return false; }
     let uri? = frame.packet.text(doc, "uri") else { return false; }
@@ -412,7 +422,7 @@ fn eligible(frame: *Frame, applied: u64, engine: *DriverEngine) -> bool {
     engine.fs.overlay_size(file.as_str()).is_some()
 }
 
-fn format_loop(work: FormatWork) -> FormatEnd {
+fn text_loop(work: TextWork) -> TextEnd {
     var engine = DriverEngine.new(requests.SessionOptions.default_options());
     var session = Session {
         protocol: String.from_str("lsp"),
@@ -421,29 +431,29 @@ fn format_loop(work: FormatWork) -> FormatEnd {
         initialized: true,
     }
     while work.ref.texts.pop() is doc? do {
-        if work.done.as_ref().load(.acquire) { return FormatEnd {}; }
+        if work.done.as_ref().load(.acquire) { return TextEnd {}; }
         engine.set_overlay(doc.file.as_str(), doc.text.as_str())! { _ => continue, }
     }
     while not work.done.as_ref().load(.acquire) {
         let event = work.rx.recv_timeout(Duration.from_millis(2u64))! {
             .Timeout => continue,
-            _ => return FormatEnd { head: Event.failed },
+            _ => return TextEnd { head: Event.failed },
         }
         let frame = event match {
             .message(f) => f,
-            .eof => return FormatEnd { head: Event.eof },
-            .failed => return FormatEnd { head: Event.failed },
-            .truncated => return FormatEnd { head: Event.truncated },
-            .malformed => return FormatEnd { head: Event.malformed },
-            .idle => return FormatEnd {},
+            .eof => return TextEnd { head: Event.eof },
+            .failed => return TextEnd { head: Event.failed },
+            .truncated => return TextEnd { head: Event.truncated },
+            .malformed => return TextEnd { head: Event.malformed },
+            .idle => return TextEnd {},
         }
         if work.done.as_ref().load(.acquire) or not eligible(frame.ref, work.applied, engine.ref) {
-            -- Only an unserved formatting request at the queue head may
+            -- Only an unserved text request at the queue head may
             -- interrupt the first retry. Never look past a barrier.
-            if format_request(frame.ref, work.applied) {
+            if text_request(frame.ref, work.applied) {
                 work.fallback.as_ref().store(true, .release);
             }
-            return FormatEnd { head: Event.message(frame) };
+            return TextEnd { head: Event.message(frame) };
         }
         let _ = work.release.send(frame.charge);
         let queue_us = timings.PhaseTimings.elapsed_us(frame.queued);
@@ -454,11 +464,11 @@ fn format_loop(work: FormatWork) -> FormatEnd {
                 -- The writer has failed. Abort the ongoing check before
                 -- returning the write failure to the serving thread.
                 let _ = work.inbox.revision.as_ref().fetch_add(1u64, .acq_rel);
-                return FormatEnd { failed: true };
+                return TextEnd { failed: true };
             },
         }
     }
-    FormatEnd {}
+    TextEnd {}
 }
 
 fn report(frame: *Frame, applied: u64, inbox: *Inbox, queue_us: u64) {
@@ -518,21 +528,21 @@ where
                 let done = Arc<AtomicBool>.new(AtomicBool.new(false));
                 let fallback = Arc<AtomicBool>.new(AtomicBool.new(false));
                 let texts = capture(session, engine);
-                var helper: ?std.sync.thread.ThreadJoinHandle<FormatEnd> = null;
+                var helper: ?std.sync.thread.ThreadJoinHandle<TextEnd> = null;
                 if not texts.is_empty() {
-                    let work = FormatWork {
+                    let work = TextWork {
                         texts: texts, rx: rx.clone_receiver(), release: release.clone_sender(),
                         inbox: inbox.share(), done: done.clone(),
                         fallback: fallback.clone(), applied: applied,
                     }
                     -- Spawn failure leaves both original channel endpoints intact.
-                    helper = std.sync.thread.spawn_with(work, format_loop).ok();
+                    helper = std.sync.thread.spawn_with(work, text_loop).ok();
                 }
                 if retry.ref.may_yield(Instant.now()) {
                     if helper.ref matches _? {
                         engine.state.cancel.request.* = fallback;
                     } else {
-                        engine.state.cancel.request.* = Arc<AtomicBool>.as(Clone).clone(inbox.ref.format_first);
+                        engine.state.cancel.request.* = Arc<AtomicBool>.as(Clone).clone(inbox.ref.text_first);
                     }
                 }
                 let _ = lsp_sync.flush(session, engine, .latest = inbox.ref.revision, .applied = applied);
@@ -570,7 +580,7 @@ where
     session.status.*
 }
 
-test editor_idle_formatter_accepts_only_current_open_overlays {
+test editor_text_worker_accepts_only_current_open_overlays {
     var engine = DriverEngine.new(requests.SessionOptions.default_options());
     var session = Session {
         protocol: String.from_str("lsp"),
@@ -582,38 +592,46 @@ test editor_idle_formatter_accepts_only_current_open_overlays {
     let _ = session.handle(
         engine.ref,
         "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\","
-        "\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/luna-editor-format.fl\","
+        "\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/luna-editor-text.fl\","
         "\"version\":1,\"languageId\":\"flurry\",\"text\":\"pub fn  ready() {}\"}}}",
     );
     let snapshot = capture(session.ref, engine.ref);
     std.panic.assert_eq(snapshot.len(), 1usize);
     std.panic.assert_eq(snapshot[0usize].text.as_str(), "pub fn  ready() {}");
-    let packet = Json.parse(
-        "{\"jsonrpc\":\"2.0\",\"id\":\"q\",\"method\":\"textDocument/formatting\","
-        "\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/luna-editor-format.fl\"}}}",
-    ).unwrap();
     let inbox = Inbox.new();
-    let frame = Frame {
-        packet: packet,
-        signal: inbox.register(String.from_str("\"q\""), .format = true),
-        revision: 8u64,
-        queued: null,
+    for method in ["formatting", "semanticTokens/full", "foldingRange", "selectionRange"] {
+        let packet = std.fmt.format(
+            "{{\"jsonrpc\":\"2.0\",\"id\":\"q\",\"method\":\"textDocument/{}\","
+            "\"params\":{{\"textDocument\":{{\"uri\":\"file:///tmp/luna-editor-text.fl\"}}}}}}", method,
+        );
+        let frame = Frame {
+            packet: Json.parse(packet.as_str()).unwrap(),
+            signal: inbox.register(String.from_str("\"q\""), .text_only = true),
+            revision: 8u64,
+            queued: null,
+        }
+        std.panic.assert(eligible(frame.ref, 8u64, engine.ref));
+        let empty = DriverEngine.new(requests.SessionOptions.default_options());
+        std.panic.assert(not eligible(frame.ref, 8u64, empty.ref));
+        std.panic.assert(not eligible(frame.ref, 7u64, engine.ref));
+        std.panic.assert(not prepare(session.ref, engine.ref, frame.ref));
+        std.panic.assert(session.workspace.pending and session.notifications.is_empty());
+        inbox.cancel("\"q\"");
+        let reply = dispatch(session.ref, engine.ref, inbox.ref, frame.ref);
+        std.panic.assert(reply.contains("-32800"));
     }
-    std.panic.assert(eligible(frame.ref, 8u64, engine.ref));
-    std.panic.assert(not eligible(frame.ref, 7u64, engine.ref));
-    inbox.cancel("\"q\"");
-    let reply = dispatch(session.ref, engine.ref, inbox.ref, frame.ref);
-    std.panic.assert(reply.contains("-32800"));
+    std.panic.assert(not needs_only_text("textDocument/semanticTokens/full/delta"));
+    std.panic.assert(not needs_only_text("textDocument/inlayHint"));
+    std.panic.assert(not needs_only_text("textDocument/diagnostic"));
     engine.ref.options.locked.* = true;
     std.panic.assert(capture(session.ref, engine.ref).is_empty());
     engine.ref.options.locked.* = false;
-    let _ = engine.clear_overlay("/tmp/luna-editor-format.fl");
-    std.panic.assert(not eligible(frame.ref, 8u64, engine.ref));
+    let _ = engine.clear_overlay("/tmp/luna-editor-text.fl");
     std.panic.assert(capture(session.ref, engine.ref).is_empty());
     std.panic.assert_eq(snapshot[0usize].text.as_str(), "pub fn  ready() {}");
 }
 
-test editor_idle_formatter_hands_off_the_barrier_without_retiring_it {
+test editor_text_worker_hands_off_the_barrier_without_retiring_it {
     let (tx, rx) = mpmc_channel<Event>(2usize);
     let (release, retired) = mpsc_sync_channel<usize>(2usize);
     let inbox = Inbox.new();
@@ -626,7 +644,7 @@ test editor_idle_formatter_hands_off_the_barrier_without_retiring_it {
     tx.send(.message(frame)).unwrap();
     tx.send(.eof).unwrap();
     let fallback = Arc<AtomicBool>.new(AtomicBool.new(false));
-    let outcome = format_loop(FormatWork {
+    let outcome = text_loop(TextWork {
         texts: Vec<OpenText>.new(),
         rx: rx.clone_receiver(),
         release: release.clone_sender(),
@@ -681,14 +699,14 @@ test editor_cancelled_barrier_has_one_bounded_retry_window {
 
     let inbox = Inbox.new();
     let observer = inbox.register(String.from_str("1"));
-    let queued = inbox.register(String.from_str("2"), .format = true);
-    std.panic.assert(not inbox.format_first.as_ref().load(.acquire));
+    let queued = inbox.register(String.from_str("2"), .text_only = true);
+    std.panic.assert(not inbox.text_first.as_ref().load(.acquire));
     let _ = inbox.finish(observer.ref);
     let _ = inbox.finish(queued.ref);
-    let active = inbox.register(String.from_str("3"), .format = true);
-    std.panic.assert(inbox.format_first.as_ref().load(.acquire));
+    let active = inbox.register(String.from_str("3"), .text_only = true);
+    std.panic.assert(inbox.text_first.as_ref().load(.acquire));
     let _ = inbox.finish(active.ref);
-    std.panic.assert(not inbox.format_first.as_ref().load(.acquire));
+    std.panic.assert(not inbox.text_first.as_ref().load(.acquire));
 }
 
 test editor_cancelled_barrier_keeps_diagnostics_pending_for_the_next_observer {

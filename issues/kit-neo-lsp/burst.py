@@ -26,6 +26,13 @@ def document(file, **values):
     return dict(uri=file.as_uri(), **values)
 
 
+def barrier_params(file):
+    # Inlay hints require a semantic snapshot. The empty half-open range
+    # returns [] immediately after pending pushes, without a second check.
+    point = dict(line=0, character=0)
+    return dict(textDocument=document(file), range=dict(start=point, end=point))
+
+
 def opened(file, text=None):
     doc = document(file, version=1, languageId="flurry", text=file.read_text() if text is None else text)
     return frame("textDocument/didOpen", dict(textDocument=doc))
@@ -115,8 +122,9 @@ class Client:
         return seen, result
 
     def barrier(self, name, events, file):
-        return self.exchange(name, events, "textDocument/foldingRange",
-                             dict(textDocument=document(file)))[0]
+        seen, hints = self.exchange(name, events, "textDocument/inlayHint", barrier_params(file))
+        assert hints == [], hints
+        return seen
 
     def expect(self, seen, file, version, codes):
         if self.verify:

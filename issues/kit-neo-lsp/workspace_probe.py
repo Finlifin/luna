@@ -1,14 +1,14 @@
 """Linux stdio tests on a live Luna checkout. Only in-memory overlays change.
 
-  python3 -B issues/kit-neo-lsp/workspace_probe.py target/luna-kit-p9 ~/luna
-  python3 -B issues/kit-neo-lsp/workspace_probe.py target/luna-kit-p9 ~/luna \
+  python3 -B issues/kit-neo-lsp/workspace_probe.py path/to/luna ~/luna
+  python3 -B issues/kit-neo-lsp/workspace_probe.py path/to/luna ~/luna \
       --phase prepare:20 --phase initializers:120 --phase spec_views:400 --phase contracts:250
 
 The first mode opens every compiler-neo/luna source together and renames and
 restores a symbol across the buffers. Each --phase STAGE:MS instead cancels
 an active request MS milliseconds after the compiler enters that stage.
 Add --after retry to format during the active diagnostic retry,
-then check that sustained formatting neither restarts nor starves diagnostics.
+then check that mixed text-only requests neither restart nor starve diagnostics.
 """
 import argparse
 from contextlib import contextmanager
@@ -22,7 +22,7 @@ import tempfile
 import threading
 import time
 
-from burst import changed, document, frame, opened, read_packet
+from burst import barrier_params, changed, document, frame, opened, read_packet
 from repro import memory, sample
 
 
@@ -120,16 +120,25 @@ def server(binary, root, stage=None):
 
 
 def check_progress(send, receive, request, files, progress):
-    # Keep formatting throughout the background check, reusing the ID
-    # only after its preceding reply. No request may restart that check.
-    # The outer 150s watchdog also bounds this loop if diagnostics starve.
+    # Rotate over all text-only handlers while a real check is in flight.
+    # Reuse ID 1 only after each reply. The outer watchdog bounds the loop.
+    doc = dict(textDocument=document(files[0]))
+    requests = [
+        ("formatting", request),
+        ("semanticTokens", frame("textDocument/semanticTokens/full", doc, id=1)),
+        ("foldingRange", frame("textDocument/foldingRange", doc, id=1)),
+        ("selectionRange", frame("textDocument/selectionRange",
+                                 dict(doc, positions=[dict(line=0, character=0)]), id=1)),
+    ]
+    waits = {method: [] for method, _ in requests}
     start = time.monotonic()
     published = set()
-    waits = []
+    total = 0
     while not published:
+        method, payload = requests[total % len(requests)]
         time.sleep(.02)
         sent = time.monotonic()
-        send(request)
+        send(payload)
         reply = receive()
         while reply.get("method") == "textDocument/publishDiagnostics":
             info = reply["params"]
@@ -138,11 +147,14 @@ def check_progress(send, receive, request, files, progress):
             published.add(info["uri"])
             reply = receive()
         assert reply.get("id") == 1 and "result" in reply, str(reply)[:200]
-        waits.append(elapsed(sent))
-        assert progress.count("project") == 2, ("formatting restarted analysis", progress[-10:])
+        waits[method].append(elapsed(sent))
+        total += 1
+        assert progress.count("project") == 2, ("text request restarted analysis", progress[-10:])
     assert published == {f.as_uri() for f in files}, ("diagnostics starved", published)
-    emit(format_requests=len(waits), publications=len(published), elapsed_ms=elapsed(start),
-         max_format_ms=max(waits), median_format_ms=sorted(waits)[len(waits)//2])
+    assert all(waits.values()), ("did not exercise every text method", total)
+    emit(text_requests=total, publications=len(published), elapsed_ms=elapsed(start),
+         methods={name: dict(count=len(ms), median_ms=sorted(ms)[len(ms)//2], max_ms=max(ms))
+                  for name, ms in waits.items()})
 
 
 def interrupt(binary, root, stage, delay, after):
@@ -303,7 +315,7 @@ def multi_root(binary, root):
 
         # A semantic observer bounds the wait. Its reply must not overtake
         # any root whose publication was discarded with the first batch.
-        send(frame("textDocument/foldingRange", dict(textDocument=document(main)), id=2))
+        send(frame("textDocument/inlayHint", barrier_params(main), id=2))
         current = {}
         message = receive()
         while message.get("id") != 2:
@@ -311,7 +323,7 @@ def multi_root(binary, root):
             assert uri not in current, ("duplicate publication", uri)
             current[uri] = (version, codes)
             message = receive()
-        assert "result" in message, str(message)[:200]
+        assert message.get("result") == [], str(message)[:200]
         assert current == {scratch.as_uri(): (2, []), stable.as_uri(): (1, []), main.as_uri(): (1, [])}, current
         emit(after_format=len(current), elapsed_ms=elapsed(start))
         assert not scratch.exists() and not stable.exists() and main.read_text() == original

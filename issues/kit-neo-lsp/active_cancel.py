@@ -1,6 +1,6 @@
-"""Interrupt an active Neo LSP operation after a compiler phase marker.
+"""Exercise cancellation and text-only requests during a real Neo LSP check.
 
-Run python3 -B issues/kit-neo-lsp/active_cancel.py target/luna-kit-p5.
+Run python3 -B issues/kit-neo-lsp/active_cancel.py path/to/luna.
 Requires a server with LUNA_TIMINGS and per-phase markers. Every case uses
 a new server, a cold standalone document and a 30-second deadline.
 """
@@ -19,7 +19,7 @@ import tempfile
 import threading
 import time
 
-from burst import changed, document, frame, opened, read_packet
+from burst import barrier_params, changed, document, frame, opened, read_packet
 
 
 def timeout(_sig, _frame):
@@ -96,7 +96,7 @@ def declarations(root, count):
 
 def measure(binary, root, count):
     source = declarations(root, count)
-    batch = opened(source) + frame("textDocument/foldingRange", dict(textDocument=document(source)), id=1)
+    batch = opened(source) + frame("textDocument/inlayHint", barrier_params(source), id=1)
     stamps = {}
     with server(binary, root, "prepare", stamps) as (send, receive, _):
         start = time.monotonic()
@@ -106,7 +106,7 @@ def measure(binary, root, count):
         wall = elapsed(start)
         assert pub.get("method") == "textDocument/publishDiagnostics", pub
         assert pub["params"] == dict(uri=source.as_uri(), version=1, diagnostics=[]), pub
-        assert response.get("id") == 1 and "result" in response, response
+        assert response.get("id") == 1 and response.get("result") == [], response
     assert b"prepare" in stamps and b"impls" in stamps, stamps
     return (stamps[b"impls"] - stamps[b"prepare"]) / 1000, wall
 
@@ -177,34 +177,57 @@ def probe(binary, root, case):
     print(json.dumps(stats), flush=True)
 
 
-def format_during_check(binary, root):
-    # The large file starts a real background check. The small peer exists
-    # only in the overlay. Formatting must observe the version at its frame,
-    # including when there is a newer edit in the same pipe write.
+TEXT_IDS = (1, "tokens", "folds", "range")
+
+
+def text_requests(source, ids=TEXT_IDS):
+    doc = dict(textDocument=document(source))
+    return [
+        frame("textDocument/formatting", dict(doc, options=dict(tabSize=4, insertSpaces=True)), id=ids[0]),
+        frame("textDocument/semanticTokens/full", doc, id=ids[1]),
+        frame("textDocument/foldingRange", doc, id=ids[2]),
+        frame("textDocument/selectionRange", dict(doc, positions=[dict(line=0, character=10)]), id=ids[3]),
+    ]
+
+
+def check_text(receive, name, multiline, ids=TEXT_IDS):
+    def result(ident):
+        reply = receive()
+        assert reply.get("id") == ident and "result" in reply, str(reply)[:200]
+        return reply["result"]
+
+    assert f"pub fn {name}()" in result(ids[0])[0]["newText"]
+    data = result(ids[1])["data"]
+    assert any(data[i + 2:i + 5] == [len(name), 2, 1] for i in range(0, len(data), 5)), data
+    folds = result(ids[2])
+    assert folds == ([dict(startLine=0, endLine=2, kind="region")] if multiline else []), folds
+    selected = result(ids[3])[0]["range"]
+    assert selected == dict(start=dict(line=0, character=9), end=dict(line=0, character=9 + len(name))), selected
+
+
+def text_during_check(binary, root):
+    # The peer exists only in the overlay. Each group must observe the
+    # version at its own frame, even across an edit in the same write.
     large = declarations(root, 12000)
     source = root / "peer.fl"
-    first = "pub fn   first() -> u32 { 2u32 }"
+    first = "pub fn   first() -> u32 {\n 2u32\n}"
     second = "pub fn   second() -> bool { 3u32 }"
     doc = dict(textDocument=document(source))
-    options = dict(doc, options=dict(tabSize=4, insertSpaces=True))
+    group = b"".join(text_requests(source))
     with server(binary, root, "resolve") as (send, receive, reached):
         send(opened(large) + opened(source, first))
         if not reached.wait(timeout=15):
             raise TimeoutError("background check did not start")
-        request = frame("textDocument/formatting", options, id=1)
         start = time.monotonic()
-        send(request)
-        response = receive()
+        send(group)
+        check_text(receive, "first", True)
         wait = elapsed(start)
-        assert response.get("id") == 1, str(response)[:200]
-        assert "pub fn first()" in response["result"][0]["newText"]
-        send(request + changed(source, 2, second) +
-             frame("textDocument/formatting", options, id=2) +
-             frame("textDocument/diagnostic", doc, id=3))
-        for ident, expected in ((1, "first"), (2, "second")):
-            reply = receive()
-            assert reply.get("id") == ident, str(reply)[:200]
-            assert f"pub fn {expected}()" in reply["result"][0]["newText"]
+        after_ids = ("new-format", "new-tokens", "new-folds", "new-range")
+        send(group + changed(source, 2, second) + b"".join(text_requests(source, after_ids)) +
+             frame("textDocument/diagnostic", doc, id=3) +
+             frame("textDocument/foldingRange", doc, id=4))
+        check_text(receive, "first", True)
+        check_text(receive, "second", False, after_ids)
         seen = {}
         for _ in range(2):
             reply = receive()
@@ -214,8 +237,40 @@ def format_during_check(binary, root):
         assert seen == {source.as_uri(): (2, ["E2202"]), large.as_uri(): (1, [])}, seen
         reply = receive()
         assert reply.get("id") == 3 and [d["code"] for d in reply["result"]["items"]] == ["E2202"]
+        reply = receive()
+        assert reply.get("id") == 4 and reply.get("result") == [], reply
     assert not source.exists()
-    print(json.dumps(dict(case="idle-formatter", format_ms=wait)), flush=True)
+    print(json.dumps(dict(case="idle-text", four_requests_ms=wait)), flush=True)
+
+
+def cancel_behind_observer(binary, root):
+    # The semantic observer must reach its snapshot before any following
+    # text reply. The reader can still cancel all four queued requests.
+    large = declarations(root, 12000)
+    source = root / "peer.fl"
+    ids = TEXT_IDS
+    group = b"".join(text_requests(source))
+    with server(binary, root, "resolve") as (send, receive, reached):
+        send(opened(large) + opened(source, "pub fn   first() -> u32 {\n 2u32\n}"))
+        if not reached.wait(timeout=15):
+            raise TimeoutError("background check did not start")
+        send(frame("textDocument/inlayHint", barrier_params(source), id="observer") + group +
+             b"".join(frame("$/cancelRequest", dict(id=ident)) for ident in ids))
+        seen = set()
+        for _ in range(2):
+            reply = receive()
+            assert reply.get("method") == "textDocument/publishDiagnostics", str(reply)[:200]
+            assert reply["params"]["version"] == 1 and not reply["params"]["diagnostics"], str(reply)[:200]
+            seen.add(reply["params"]["uri"])
+        assert seen == {large.as_uri(), source.as_uri()}
+        reply = receive()
+        assert reply.get("id") == "observer" and reply.get("result") == [], reply
+        for ident in ids:
+            reply = receive()
+            assert reply.get("id") == ident and reply.get("error", {}).get("code") == -32800, reply
+        send(group)
+        check_text(receive, "first", True)
+    print(json.dumps(dict(case="cancel-text", cancelled=len(ids))), flush=True)
 
 
 def oversized_formatting(binary, root):
@@ -300,7 +355,9 @@ if __name__ == "__main__":
         with tempfile.TemporaryDirectory() as tmp:
             probe(args.binary.resolve(), Path(tmp), name)
     with tempfile.TemporaryDirectory() as tmp:
-        format_during_check(args.binary.resolve(), Path(tmp))
+        text_during_check(args.binary.resolve(), Path(tmp))
+    with tempfile.TemporaryDirectory() as tmp:
+        cancel_behind_observer(args.binary.resolve(), Path(tmp))
     with tempfile.TemporaryDirectory() as tmp:
         oversized_formatting(args.binary.resolve(), Path(tmp))
     with tempfile.TemporaryDirectory() as tmp:
