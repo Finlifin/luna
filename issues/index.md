@@ -1931,3 +1931,4 @@ DR-0004 请在上述提交后一并合入 `codex/reviewed-semantics` 的 `b03474
 - [定长数组按值交付的代码体积](gc-array-footprint/README.md) 记录了两种数组长度、两个目标的代码体积及优化构建的内存熔断。
 - [ALG-016 符号位宽](gc-myers-symbolic-width/README.md) 记录了局部 BitVec<W> 与具象宽度的 E2202 对照。
 - [ALG-016 编译期宽度交付](gc-myers-clause-value/README.md) 记录了同一显式实参 31 在方法子句中变成 0 的原生复现。
+- [Stage-1 空入口编译失败](gc-stage1-sysroot/README.md) 记录了内置包签名错误和三后端双架构受阻范围。
