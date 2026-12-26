@@ -1,0 +1,684 @@
+pub use suite.{EXPECTED, run}
+use ds_38.Domain;
+use soa_kit.{SoaRecord, SoaVec}
+use std.mem.Box;
+use std.prelude.*;
+use std.sync.{AtomicOrdering, AtomicUsize, Send, Sync}
+
+const FANOUT: usize = 16usize;
+const WIDTH: usize = 6usize;
+const DEPTH: usize = 4usize;
+
+pub enum BwErr {
+    Busy,
+    Full,
+}
+
+derive Clone, Copy, Eq, Debug for BwErr;
+
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+enum Pid {
+    page: 0..0xffff_ffff,
+}
+
+impl Clone for Pid {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for Pid {}
+
+impl Pid {
+    fn at(i: usize) -> Self = Self.page(i.as(u32));
+    fn index(self) -> usize = self'bitvec.as(usize);
+}
+
+struct Entry {
+    key: u64,
+    value: u64,
+}
+
+derive Clone, Copy for Entry;
+
+struct Page {
+    rows: Array<Entry, FANOUT>,
+    len: usize,
+}
+
+derive Clone, Copy for Page;
+
+impl Page {
+    fn empty() -> Self = Self { rows: Array<Entry, FANOUT>.from_repeat(Entry { key: 0u64, value: 0u64 }), len: 0usize }
+
+    fn lower(*self, key: u64) -> usize {
+        var lo = 0usize;
+        var hi = self.len.*;
+        while lo < hi {
+            let mid = (lo + hi) / 2usize;
+            if self.rows[mid].key.* < key {
+                lo = mid + 1usize;
+            } else {
+                hi = mid;
+            }
+        }
+        lo
+    }
+
+    fn slot(*self, key: u64) -> usize {
+        let i = self.lower(key);
+        if i < self.len.* and self.rows[i].key.* == key { i } else { i - 1usize }
+    }
+
+    fn child(*self, index: usize) -> Pid = Pid.at(self.rows[index].value.*.as(usize));
+
+    fn get(*self, key: u64) -> ?u64 {
+        let i = self.lower(key);
+        return null while i == self.len.* or self.rows[i].key.* != key;
+        self.rows[i].value.*
+    }
+
+    fn add(*self, e: Entry) {
+        let i = self.lower(e.key);
+        if i == self.len.* or self.rows[i].key.* != e.key {
+            var n = self.len.*;
+            while n > i {
+                self.rows[n].* = self.rows[n - 1usize].*;
+                n -= 1usize;
+            }
+            self.len.* += 1usize;
+        }
+        self.rows[i].* = e;
+    }
+
+    fn erase(*self, key: u64) {
+        let i = self.lower(key);
+        return while i == self.len.* or self.rows[i].key.* != key;
+        self.len.* -= 1usize;
+        for j in i..self.len.* {
+            self.rows[j].* = self.rows[j + 1usize].*;
+        }
+    }
+
+    fn spare(*self) -> ?Pid {
+        var used = Array<bool, 17>.from_repeat(false);
+        for i in 0usize..self.len.* {
+            used[self.child(i).index()].* = true;
+        }
+        for i in 1usize..17usize {
+            return Pid.at(i) while not used[i].*;
+        }
+        null
+    }
+}
+
+enum Kind {
+    base,
+    store,
+    erase,
+    split,
+    merge,
+    index_term,
+    remove_term,
+    retired,
+    commit,
+    pending,
+}
+
+derive Clone, Copy, Eq for Kind;
+
+struct Delta {
+    kind: Kind,
+    key: u64,
+    value: u64,
+    fence: u64,
+}
+
+derive Clone, Copy, SoaRecord for Delta;
+
+impl Delta {
+    fn new(kind: Kind, key: u64, value: u64) -> Self = Self { kind: kind, key: key, value: value, fence: 0u64 }
+    fn simple(kind: Kind) -> Self = Self.new(kind, 0u64, 0u64);
+}
+
+pure comptime fn Payload(tag: Symbol) -> Type {
+    tag match {
+        .store => Entry,
+        .erase => u64,
+        .split => Entry,
+        .merge => u64,
+        .index_term => Entry,
+        .remove_term => u64,
+        _ => void,
+    }
+}
+
+impl VariantPatternView for Delta {
+    assoc Tag: Type = Kind;
+    assoc View: pure comptime fn(Symbol) -> Type = Payload;
+
+    fn variant_pattern_view_tag(*self) -> Kind = self.kind.*;
+
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
+        inline if tag == .store or tag == .index_term or tag == .split {
+            Entry { key: self.key.*, value: self.value.* }
+        } else {
+            inline if tag == .erase or tag == .merge or tag == .remove_term { self.key.* } else { () }
+        }
+    }
+}
+
+-- Committed deltas are immutable and tags completely determine the payload.
+unsafe impl StableVariantPatternView for Delta {}
+
+struct Change {
+    pid: Pid,
+    prior: usize,
+    fresh: usize,
+}
+
+derive Clone, Copy for Change;
+
+struct Plan {
+    changes: Array<Change, 3>,
+    len: usize,
+}
+
+derive Clone, Copy for Plan;
+
+impl Plan {
+    fn empty() -> Self = Self { changes: Array<Change, 3>.from_repeat(Change { pid: Pid.at(0usize), prior: 0usize, fresh: 0usize }), len: 0usize }
+}
+
+struct Frame {
+    delta: Delta,
+    previous: usize,
+    depth: usize,
+    base: Page,
+    extra: Page,
+    plan: Plan,
+}
+
+-- Contains only integer values and immutable PID/address references.
+unsafe impl Send for Frame {}
+
+impl Frame {
+    fn empty() -> Self =
+        Self { delta: Delta.simple(.base), previous: 0usize, depth: 1usize, base: Page.empty(), extra: Page.empty(), plan: Plan.empty() }
+
+    fn replay(*self, page: *Page) {
+        let d = self.delta.*;
+        d match {
+            .base => (),
+            .store(e) => page.add(e),
+            .erase(key) => page.erase(key),
+            .split(e) => {
+                page.add(e);
+                page.len.* = page.lower(d.fence);
+            },
+            .merge(key) => {
+                for i in 0usize..self.extra.len.* {
+                    page.add(self.extra.rows[i].*);
+                }
+                page.erase(key);
+            },
+            .index_term(e) => page.add(e),
+            .remove_term(key) => page.erase(key),
+            .commit => (),
+            .pending => abort(),
+            .retired => abort(),
+        }
+    }
+}
+
+fn frame(addr: usize) -> *Frame {
+    assert(addr != 0usize);
+    unsafe { builtin.mem.raw_ptr(Frame, addr) }
+}
+
+fn materialize(addr: usize) -> Page {
+    var chain = Array<usize, DEPTH>.from_repeat(0usize);
+    var n = 0usize;
+    var cursor = addr;
+    while cursor != 0usize {
+        chain[n].* = cursor;
+        n += 1usize;
+        cursor = frame(cursor).previous.*;
+    }
+    var result = frame(chain[n - 1usize].*).base.*;
+    while n > 0usize {
+        n -= 1usize;
+        frame(chain[n].*).replay(result.ref);
+    }
+    result
+}
+
+fn cas(slot: *AtomicUsize, old: usize, fresh: usize) -> bool {
+    slot.compare_exchange(old, fresh, AtomicOrdering.seq_cst, AtomicOrdering.acquire) match {
+        _! => true,
+        error _ => false,
+    }
+}
+
+struct Storage
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private boxes: Vec<Box<Frame, .A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
+    private patches: SoaVec<Delta, .A = A, .allocator = allocator>,
+}
+
+pub struct BwWrite
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private storage: Storage<.A = A, .allocator = allocator>,
+}
+
+impl Linear for BwWrite<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {}
+
+impl BwWrite<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn cancel(self) {
+        let BwWrite { storage } = self;
+    }
+}
+
+pub struct BwTree
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private domain: Domain<.A = A, .allocator = allocator>,
+    private table: Array<AtomicUsize, 17>,
+    private credits: AtomicUsize,
+    private compactions: AtomicUsize,
+}
+
+-- A published PID always refers to an immutable frame. Root descriptors
+-- are helpable and readers hold a pin across each validated traversal.
+unsafe impl Send for BwTree<.A = A, .allocator = alloc> where A :- Allocator + Send + Sync, quote alloc: lift *A {}
+
+unsafe impl Sync for BwTree<.A = A, .allocator = alloc> where A :- Allocator + Send + Sync, quote alloc: lift *A {}
+
+impl BwTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn try_new(threads: usize, budget: usize) -> !AllocErr Self {
+        return error AllocErr.InvalidLayout while budget < 6usize;
+        let domain = Domain<.A = A, .allocator = alloc>.try_new(threads, budget)!;
+        let root = Box<Frame, .A = A, .allocator = alloc>.try_new(Frame.empty())!;
+        let leaf = Box<Frame, .A = A, .allocator = alloc>.try_new(Frame.empty())!;
+        root.as_ptr().base.add(Entry { key: 0u64, value: 1u64 });
+        let table = Array<AtomicUsize, 17>.from_fn(|i| AtomicUsize.new(0usize));
+        table[0usize].store(root.address(), AtomicOrdering.relaxed);
+        table[1usize].store(leaf.address(), AtomicOrdering.relaxed);
+        let _ = root.into_raw();
+        let _ = leaf.into_raw();
+        Self { domain: domain, table: table, credits: AtomicUsize.new(budget - 2usize), compactions: AtomicUsize.new(0usize) }
+    }
+
+    pub fn new(threads: usize, budget: usize) -> !DecideAllocErr(alloc) Self {
+        deliver_alloc<alloc>(Self.try_new(threads, budget))
+    }
+
+    fn head(*self, pid: Pid) -> usize = self.table[pid.index()].load(AtomicOrdering.seq_cst);
+
+    fn reserve(*self) -> bool {
+        var swept = false;
+        while true {
+            let n = self.credits.load(AtomicOrdering.acquire);
+            if n < 4usize {
+                return false while swept;
+                for i in 0usize..2usize {
+                    let _ = self.domain.advance();
+                }
+                let _ = self.credits.fetch_add(self.domain.collect(), AtomicOrdering.release);
+                swept = true;
+            } else {
+                return true while cas(self.credits, n, n - 4usize);
+            }
+        }
+        abort()
+    }
+
+    fn retire(*self, addr: usize) {
+        -- SAFETY: only the root commit winner retires a detached chain.
+        while not unsafe { self.domain.retire(frame(addr)) } {}
+    }
+
+    fn help(*self, tx: usize) {
+        let plan = frame(tx).plan.*;
+        for i in 1usize..plan.len {
+            let c = plan.changes[i].*;
+            let _ = cas(self.table[c.pid.index()], c.prior, c.fresh);
+        }
+        if cas(self.table[0usize], tx, plan.changes[0usize].fresh.*) {
+            for i in 0usize..plan.len {
+                let c = plan.changes[i].*;
+                continue while frame(c.fresh).previous.* != 0usize;
+                var old = c.prior;
+                if old != 0usize and frame(old).depth.* == DEPTH {
+                    let _ = self.compactions.fetch_add(1usize, AtomicOrdering.relaxed);
+                }
+                while old != 0usize {
+                    let next = frame(old).previous.*;
+                    self.retire(old);
+                    old = next;
+                }
+            }
+            self.retire(tx);
+        }
+    }
+
+    fn root(*self) -> usize {
+        while true {
+            let top = self.head(Pid.at(0usize));
+            return top while frame(top).delta.kind.* != Kind.pending;
+            self.help(top);
+        }
+        abort()
+    }
+}
+
+struct Snapshot {
+    heads: Array<usize, 17>,
+}
+
+struct ResultPage {
+    prior: ?u64,
+    tx: usize,
+    len: usize,
+}
+
+impl Storage<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn allocate(edit: Delta) -> !AllocErr Self {
+        let boxes = Vec<Box<Frame, .A = A, .allocator = alloc>, .A = A, .allocator = alloc>.try_with_capacity(4usize)!;
+        let patches = SoaVec<Delta, .A = A, .allocator = alloc>.try_with_capacity(4usize)!;
+        for i in 0usize..4usize {
+            boxes.try_push(Box<Frame, .A = A, .allocator = alloc>.try_new(Frame.empty())!)!;
+            patches.try_push(if i == 3usize { edit } else { Delta.simple(.commit) })!;
+        }
+        Self { boxes: boxes, patches: patches }
+    }
+
+    fn stage(*self, s: *Snapshot, p: *Plan, i: usize, pid: Pid, d: Delta) {
+        let slot = self.boxes[i];
+        slot.set(Frame.empty());
+        assert(self.patches.set(i, d));
+        p.changes[i].* = Change { pid: pid, prior: s.heads[pid.index()].*, fresh: slot.address() }
+        if p.len.* <= i {
+            p.len.* = i + 1usize;
+        }
+    }
+
+    fn seal(*self, p: *Plan) {
+        for i in 0usize..p.len.* {
+            let c = p.changes[i].*;
+            let target = self.boxes[i].as_ptr();
+            target.delta.* = self.patches.get(i).unwrap();
+            let kind = self.patches.col_get(.kind, i).unwrap();
+            continue while kind == Kind.retired or kind == Kind.base;
+            let old = frame(c.prior);
+            if old.depth.* == DEPTH {
+                target.base.* = materialize(c.prior);
+            } else {
+                target.previous.* = c.prior;
+                target.depth.* = old.depth.* + 1usize;
+            }
+        }
+        let tx = self.boxes[3usize].as_ptr();
+        tx.delta.* = Delta.simple(.pending);
+        tx.plan.* = p.*;
+    }
+
+    fn build(*self, s: *Snapshot) -> ?ResultPage {
+        let index = materialize(s.heads[0usize].*);
+        let edit = self.patches.get(3usize).unwrap();
+        let key = edit.key;
+        let pos = index.slot(key);
+        let id = index.child(pos);
+        let leaf = materialize(s.heads[id.index()].*);
+        let prior = leaf.get(key);
+        let plan = Plan.empty();
+        self.stage(s, plan.ref, 0usize, Pid.at(0usize), Delta.simple(.commit));
+        self.stage(s, plan.ref, 1usize, id, edit);
+        if edit.kind == Kind.store and prior == null and leaf.len == WIDTH {
+            let right? = index.spare() else { return null; }
+            leaf.add(Entry { key: key, value: edit.value });
+            let mid = leaf.len / 2usize;
+            let sep = leaf.rows[mid].key.*;
+            self.stage(s, plan.ref, 0usize, Pid.at(0usize), Delta.new(.index_term, sep, right.index().as(u64)));
+            self.stage(s, plan.ref, 1usize, id, Delta { kind: Kind.split, key: key, value: edit.value, fence: sep });
+            self.stage(s, plan.ref, 2usize, right, Delta.simple(.base));
+            let sibling = self.boxes[2usize].as_ptr().base;
+            for i in mid..leaf.len {
+                sibling.add(leaf.rows[i].*);
+            }
+        }
+        if edit.kind == Kind.erase and prior != null and leaf.len <= WIDTH / 2usize and index.len > 1usize {
+            let left = if pos + 1usize < index.len { pos } else { pos - 1usize }
+            let a = index.child(left);
+            let b = index.child(left + 1usize);
+            let l = materialize(s.heads[a.index()].*);
+            let r = materialize(s.heads[b.index()].*);
+            if l.len + r.len <= WIDTH + 1usize {
+                let sep = index.rows[left + 1usize].key.*;
+                self.stage(s, plan.ref, 0usize, Pid.at(0usize), Delta.new(.remove_term, sep, 0u64));
+                self.stage(s, plan.ref, 1usize, a, Delta.new(.merge, key, 0u64));
+                self.stage(s, plan.ref, 2usize, b, Delta.simple(.retired));
+                self.boxes[1usize].as_ptr().extra.* = r;
+            }
+        }
+        self.seal(plan.ref);
+        ResultPage { prior: prior, tx: self.boxes[3usize].address(), len: plan.len }
+    }
+
+    fn transfer(*self, n: usize) {
+        for i in 0usize..4usize {
+            let slot = 3usize - i;
+            let box = self.boxes.pop().unwrap();
+            if slot == 3usize or slot < n {
+                let _ = box.into_raw();
+            }
+        }
+    }
+}
+
+impl BwTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn try_prepare(*self, key: u64, value: ?u64) -> !AllocErr BwWrite<.A = A, .allocator = alloc> {
+        let d = if value == null { Delta.new(.erase, key, 0u64) } else { Delta.new(.store, key, value) }
+        let storage = Storage<.A = A, .allocator = alloc>.allocate(d)!;
+        BwWrite<.A = A, .allocator = alloc> { storage: storage }
+    }
+
+    pub fn prepare(*self, key: u64, value: ?u64) -> !DecideAllocErr(alloc) BwWrite<.A = A, .allocator = alloc> {
+        let d = if value == null { Delta.new(.erase, key, 0u64) } else { Delta.new(.store, key, value) }
+        let storage = deliver_alloc<alloc>(Storage<.A = A, .allocator = alloc>.allocate(d))!;
+        BwWrite<.A = A, .allocator = alloc> { storage: storage }
+    }
+
+    fn stable(*self) -> Snapshot {
+        while true {
+            let top = self.root();
+            let heads = Array<usize, 17>.from_fn(|i| self.table[i].load(AtomicOrdering.seq_cst));
+            if heads[0usize].* == top and top == self.head(Pid.at(0usize)) {
+                return Snapshot { heads: heads }
+            }
+        }
+        abort()
+    }
+
+    fn commit(*self, w: *Storage<.A = A, .allocator = alloc>) -> !BwErr ?u64 {
+        while true {
+            let s = self.stable();
+            let plan? = w.build(s.ref) else {
+                let _ = self.credits.fetch_add(4usize, AtomicOrdering.release);
+                return error BwErr.Full;
+            }
+            if cas(self.table[0usize], s.heads[0usize].*, plan.tx) {
+                w.transfer(plan.len);
+                let _ = self.credits.fetch_add(3usize - plan.len, AtomicOrdering.release);
+                self.help(plan.tx);
+                return plan.prior;
+            }
+        }
+        abort()
+    }
+
+    fn publish(*self, d: *Domain<.A = A, .allocator = alloc>, w: *Storage<.A = A, .allocator = alloc>) -> !BwErr ?u64 {
+        return error BwErr.Busy while not self.reserve();
+        let pin = d.pin<d>();
+        if not pin.held() {
+            d.unpin<d>(pin);
+            let _ = self.credits.fetch_add(4usize, AtomicOrdering.release);
+            return error BwErr.Busy;
+        }
+        let result = self.commit(w);
+        d.unpin<d>(pin);
+        result
+    }
+
+    pub fn apply(*self, write: BwWrite<.A = A, .allocator = alloc>) -> !BwErr ?u64 {
+        let BwWrite { storage } = write;
+        self.publish(self.domain, storage.ref)
+    }
+
+    fn read(*self, d: *Domain<.A = A, .allocator = alloc>, key: u64) -> !BwErr ?u64 {
+        let pin = d.pin<d>();
+        if not pin.held() {
+            d.unpin<d>(pin);
+            return error BwErr.Busy;
+        }
+        let result = self.lookup(key);
+        d.unpin<d>(pin);
+        result
+    }
+
+    fn lookup(*self, key: u64) -> ?u64 {
+        while true {
+            let top = self.root();
+            let index = materialize(top);
+            let leaf = self.head(index.child(index.slot(key)));
+            if top == self.head(Pid.at(0usize)) {
+                let result = materialize(leaf).get(key);
+
+                return result;
+            }
+        }
+        abort()
+    }
+
+    pub fn get(*self, key: u64) -> !BwErr ?u64 = self.read(self.domain, key);
+}
+
+impl Drop for BwTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn drop(*self) {
+        -- SAFETY: all publishers are gone. Each retained chain belongs to
+        -- exactly one PID and no detached frame is reached here.
+        for i in 0usize..17usize {
+            var p = self.table[i].load(AtomicOrdering.relaxed);
+            while p != 0usize {
+                let f = frame(p);
+                p = f.previous.*;
+                let node = unsafe { Box<Frame, .A = A, .allocator = alloc>.from_raw(f) }
+            }
+        }
+    }
+}
+
+test page_transitions {
+    let tree = BwTree.new(1usize, 160usize);
+    for i in 0u64..30u64 {
+        assert(tree.apply(tree.prepare(i, i + 5u64)).unwrap() == null);
+    }
+    assert(materialize(tree.table[0usize].load(AtomicOrdering.acquire)).len > 1usize);
+    for i in 0u64..30u64 {
+        assert(tree.get(i).unwrap().unwrap() == i + 5u64);
+        assert(tree.apply(tree.prepare(i, null)).unwrap().unwrap() == i + 5u64);
+    }
+    assert(materialize(tree.table[0usize].load(AtomicOrdering.acquire)).len == 1usize);
+    assert(tree.compactions.load(AtomicOrdering.acquire) > 0usize);
+}
+
+impl Snapshot {
+    fn valid(*self) -> bool {
+        for pid in 0usize..17usize {
+            var addr = self.heads[pid].*;
+            continue while addr == 0usize;
+            var depth = frame(addr).depth.*;
+            return false while depth > DEPTH;
+            while addr != 0usize {
+                let f = frame(addr);
+                return false while depth == 0usize or f.depth.* != depth or f.delta.kind.* == Kind.pending;
+                depth -= 1usize;
+                addr = f.previous.*;
+            }
+            return false while depth != 0usize;
+        }
+        let index = materialize(self.heads[0usize].*);
+        return false while index.len == 0usize or index.len > FANOUT or index.rows[0usize].key.* != 0u64;
+        var seen = Array<bool, 17>.from_repeat(false);
+        for i in 0usize..index.len {
+            let id = index.child(i).index();
+            return false while id == 0usize or id > FANOUT or seen[id].*;
+            seen[id].* = true;
+            let low = index.rows[i].key.*;
+            return false while i > 0usize and index.rows[i - 1usize].key.* >= low;
+            let addr = self.heads[id].*;
+            return false while addr == 0usize or frame(addr).delta.kind.* == Kind.retired;
+            let page = materialize(addr);
+            return false while page.len > WIDTH or (page.len == 0usize and index.len > 1usize);
+            for j in 0usize..page.len {
+                let key = page.rows[j].key.*;
+                return false while key < low or (j > 0usize and page.rows[j - 1usize].key.* >= key);
+                return false while i + 1usize < index.len and key >= index.rows[i + 1usize].key.*;
+            }
+        }
+        for id in 1usize..17usize {
+            let addr = self.heads[id].*;
+            return false while not seen[id].* and addr != 0usize and frame(addr).delta.kind.* != Kind.retired;
+        }
+        true
+    }
+}
+
+impl BwTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn verify(*self, d: *Domain<.A = A, .allocator = alloc>) -> bool {
+        let pin = d.pin<d>();
+        let ok = pin.held() and self.stable().valid() and d.verify_invariants();
+        d.unpin<d>(pin);
+        ok
+    }
+
+    pub fn verify_invariants(*self) -> bool = self.verify(self.domain);
+}
+
+test help_split_and_reuse {
+    assert(Type.size_of(?Pid) == Type.size_of(Pid) and Type.size_of(Pid) == 4usize);
+    let m = BwTree.new(2usize, 256usize);
+    for i in 0u64..6u64 {
+        assert(m.apply(m.prepare(i, i)).unwrap() == null);
+    }
+    let d = m.domain.ref;
+    let pin = d.pin<d>();
+    assert(pin.held() and m.reserve());
+    let s = m.stable();
+    let BwWrite { storage } = m.prepare(6u64, 60u64);
+    let p = storage.build(s.ref).unwrap();
+    assert(p.len == 3usize and cas(m.table[0usize], s.heads[0usize].*, p.tx));
+    storage.transfer(p.len);
+
+    -- A reader must finish a split left pending by the publishing thread.
+    assert(m.get(6u64).unwrap().unwrap() == 60u64);
+    assert(m.apply(m.prepare(0u64, null)).unwrap().unwrap() == 0u64);
+    assert(m.apply(m.prepare(7u64, 70u64)).unwrap() == null);
+
+    -- A late helper must not undo PID reuse after a merge and a new split.
+    m.help(p.tx);
+    assert(m.get(7u64).unwrap().unwrap() == 70u64);
+    d.unpin(pin);
+    assert(m.verify_invariants());
+}
