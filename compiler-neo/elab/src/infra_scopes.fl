@@ -119,6 +119,24 @@ impl:scopes Binder {
         fc.pool.intern(RawTermTag.comptime_call, 0u32, recipe.as_slice())
     }
 
+    -- Resolve the parent in the candidate's file. A name bucket cannot
+    -- decide which impl applies to the current receiver or substitution.
+    fn constant_applies(*self, id: DeclId, receiver: DeclId) -> bool {
+        let source? = self.input.*.for_decl(id) else { return false; }
+        let row? = source.owner(id) else { return false; }
+        let local? = row.lexical_parent else { return false; }
+        let parent? = source.relocate(local) else { return false; }
+        let item? = source.owner(parent) else { return false; }
+        return false while item.item_tag != .impl_def or item.named_impl_or_derive.is_some();
+        var binder = self.nested(parent)! {
+            _ => return false,
+        }
+        let subject = binder.subject()! {
+            _ => return false,
+        }
+        infra_reflect.head(self.fc.*, subject) == receiver
+    }
+
     fn member(*self, d: DeclId, name: SymId) -> ?DeclId {
         let fc = self.fc.*;
         if self.input.*.for_decl(d) is file? do {
@@ -126,6 +144,16 @@ impl:scopes Binder {
                 return direct;
             }
             let input = self.input.*;
+            if input.source_names is names? do {
+                var cursor = names.constant_heads.get(name);
+                while cursor is i? do {
+                    let candidate = names.constants.get(i).unwrap();
+                    return candidate.decl while self.constant_applies(candidate.decl, d);
+                    cursor = candidate.next;
+                }
+                return null;
+            }
+            -- Standalone unit inputs need no project-wide index.
             let count = if input.files is files? do { files.len() } else { 1usize }
             for i in 0usize..count {
                 let f = if input.files is files? do { files[i] } else { input.hir }
@@ -134,19 +162,8 @@ impl:scopes Binder {
                 for j in 0usize..owners.len() {
                     let row = owners[j].*;
                     continue while row.name != name or row.item_tag != .const_def;
-                    let local? = row.lexical_parent else { continue; }
                     let id = DeclId.new(range.start() + j.as(u32)).unwrap();
-                    let source? = input.for_decl(id) else { continue; }
-                    let parent? = source.relocate(local) else { continue; }
-                    let item? = source.owner(parent) else { continue; }
-                    continue while item.item_tag != .impl_def or item.named_impl_or_derive.is_some();
-                    var binder = self.nested(parent)! {
-                        _ => continue,
-                    }
-                    let subject = binder.subject()! {
-                        _ => continue,
-                    }
-                    return id while infra_reflect.head(fc, subject) == d;
+                    return id while self.constant_applies(id, d);
                 }
             }
             return null;

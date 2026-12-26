@@ -238,3 +238,39 @@ test nominal_and_alias_bindings_shadow_primitive_spellings {
     std.panic.assert(wrapped != TermId.ty_float);
     std.panic.assert_eq(registered_signature(fc.ref, input, "Count"), TermId.ty_u32);
 }
+
+test indexed_constants_follow_the_receiver_across_late_hydration {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    var files = Vec<luna_hir.FileHir>.new();
+    files.push(frontend("struct First {} impl First { const token: u32 = 1; }", fc.ref.strings));
+    files.push(frontend("struct Second {} impl Second { const token: u32 = 2; }", fc.ref.strings));
+    files.push(frontend("struct Third {} impl Third { const token: u32 = 3; }", fc.ref.strings));
+    var ranges = Vec<luna_base.ExtraSlice>.new();
+    for i in 0usize..files.len() {
+        ranges.push(ingest_file(fc.ref, files[i]));
+    }
+    let all = files.as_slice();
+    let spans = ranges.as_slice();
+    let complete = sigs.SourceNames.collect(all, spans, .local_start = 2usize);
+    var late = sigs.SourceNames.collect(all.subslice_from(2usize).unwrap(), spans.subslice_from(2usize).unwrap());
+    late.add_mounted_constants(files[0usize].owners_slice(), ranges.get(0usize).unwrap());
+    late.add_mounted_constants(files[1usize].owners_slice(), ranges.get(1usize).unwrap());
+    let name = fc.ref.strings.lookup("token").unwrap();
+    let missing = fc.ref.strings.intern("missing").unwrap();
+    for i in 0usize..files.len() {
+        var input = UnitInput.new(files[i], ranges.get(i).unwrap()).unwrap();
+        input.files = all;
+        input.ranges = spans;
+        let subject = input.decl(0usize).unwrap();
+        var plain = sigs.Binder.open(fc.ref, input, subject).unwrap();
+        let expected = plain.ref.member(subject, name).unwrap();
+        std.panic.assert_eq(input.owner(expected).unwrap().name, name);
+        input.source_names = complete.ref;
+        var indexed = sigs.Binder.open(fc.ref, input, subject).unwrap();
+        std.panic.assert_eq(indexed.ref.member(subject, name).unwrap(), expected);
+        std.panic.assert(indexed.ref.member(subject, missing).is_none());
+        input.source_names = late.ref;
+        var mounted = sigs.Binder.open(fc.ref, input, subject).unwrap();
+        std.panic.assert_eq(mounted.ref.member(subject, name).unwrap(), expected);
+    }
+}

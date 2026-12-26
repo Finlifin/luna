@@ -683,7 +683,7 @@ where
                         sources,
                         project.original_files.*,
                     )!;
-            pipeline_session.insert_sorted_hir(all_files.ref, all_ranges.ref, u_hir, u_range);
+            pipeline_session.insert_sorted_hir(null, all_files.ref, all_ranges.ref, u_hir, u_range);
             upstream_files[ui].hydrated.* = true;
         }
     }
@@ -890,15 +890,11 @@ where
         _ => return error DriverErr.CompilationFailed,
     }
 
-    -- `SourceNames` indexes strictly local (`>= first_local()`) declarations; mounted
-    -- upstream declarations (`0..first_local()`) are scanned from `.flimg` metadata in
-    -- `sigs.lookup` and `expr_methods.trait_layer` and must not be duplicated here.
+    -- The ordinary name and trait indexes exclude mounted declarations
+    -- already represented by metadata. Inherent constants also need the
+    -- mounted HIR templates when resolving a receiver across packages.
     let user_start = all_files.len() - user_file_count;
-    let files_all = all_files.as_slice();
-    let ranges_all = all_ranges.as_slice();
-    let user_files_slice = files_all.slice(user_start, files_all.len()).unwrap();
-    let user_ranges_slice = ranges_all.slice(user_start, ranges_all.len()).unwrap();
-    let source_names = luna_elab.SourceNames.collect(user_files_slice, user_ranges_slice);
+    let source_names = luna_elab.SourceNames.collect(all_files.as_slice(), all_ranges.as_slice(), .local_start = user_start);
     let sysroot_count = metadata.sysroot_count.as(usize);
     let builtin_root = metadata.builtin_root;
     let attrs_root = metadata.attrs_root;

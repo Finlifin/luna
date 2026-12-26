@@ -60,16 +60,25 @@ struct NameEntry {
 
 derive Clone, Copy for NameEntry;
 
+struct ConstantEntry {
+    decl: DeclId,
+    next: ?usize,
+}
+
+derive Clone, Copy for ConstantEntry;
+
 -- Lookup order must agree with the dense FCU fallback. Resolved references
 -- bypass this table. Mounted rows stay lazy and are queried only as needed.
 pub struct SourceNames {
     heads: HashMap<SymId, usize>,
     entries: Vec<NameEntry>,
+    constant_heads: HashMap<SymId, usize> = HashMap<SymId, usize>.new(),
+    constants: Vec<ConstantEntry> = Vec<ConstantEntry>.new(),
     methods: HashMap<SymId, Vec<DeclId>> = HashMap<SymId, Vec<DeclId>>.new(),
 }
 
 impl SourceNames {
-    pub fn collect(files: Slice<luna_hir.FileHir>, ranges: Slice<luna_base.ExtraSlice>) -> Self {
+    pub fn collect(files: Slice<luna_hir.FileHir>, ranges: Slice<luna_base.ExtraSlice>, .local_start: usize = 0usize) -> Self {
         var index = Self { heads: HashMap<SymId, usize>.new(), entries: Vec<NameEntry>.new() }
         for k in 0usize..files.len() {
             let i = files.len() - k - 1usize;
@@ -78,6 +87,14 @@ impl SourceNames {
                 let ordinal = owners.len() - j - 1usize;
                 let row = owners[ordinal].*;
                 let id = DeclId.new(ranges[i].*.start() + ordinal.as(u32)).unwrap();
+                -- Mounted HIR participates in inherent member lookup too.
+                -- Prepending in reverse file and owner order preserves the
+                -- first applicable declaration of the original search.
+                if row.item_tag == .const_def and row.lexical_parent.is_some() {
+                    let next = index.constant_heads.insert(row.name, index.constants.len());
+                    index.constants.push(ConstantEntry { decl: id, next: next });
+                }
+                continue while i < local_start;
                 if row.item_tag == .trait_def {
                     index.record_methods(files[i], row, id);
                 }
@@ -96,6 +113,34 @@ impl SourceNames {
             }
         }
         index
+    }
+
+    -- Late hydration can insert an earlier declaration range. Keep the
+    -- candidate chain in declaration order without rebuilding local names.
+    pub fn add_mounted_constants(*self, owners: Slice<HirOwnerRecord>, range: luna_base.ExtraSlice)
+    where
+        outcomes modify(self) and read(owners) and kill(self.constants.buffer(), self.constant_heads.buffer()) and heap_effect(),
+    {
+        for i in 0usize..owners.len() {
+            let row = owners.get(i).unwrap();
+            continue while row.item_tag != .const_def or row.lexical_parent.is_none();
+            let id = DeclId.new(range.start() + i.as(u32)).unwrap();
+            var prev: ?usize = null;
+            var next = self.constant_heads.get(row.name);
+            while next is at? do {
+                let entry = self.constants.get(at).unwrap();
+                break while entry.decl.index() >= id.index();
+                prev = at;
+                next = entry.next;
+            }
+            let slot = self.constants.len();
+            self.constants.push(ConstantEntry { decl: id, next: next });
+            if prev is at? do {
+                self.constants[at].next.* = slot;
+            } else {
+                let _ = self.constant_heads.insert(row.name, slot);
+            }
+        }
     }
 
     -- Index declaration membership only. Visibility, phase and applicable
