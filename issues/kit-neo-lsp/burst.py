@@ -323,6 +323,27 @@ def scheduling(client, root):
     seen = client.barrier("reopen-burst", edited, source)
     assert seen == [(source.name, None, []), (source.name, 64, [])], seen
 
+    # Formatting observes the text immediately before its own frame.
+    # Subsequent changes must neither overtake it nor lose diagnostics.
+    params = dict(textDocument=document(source), options=dict(tabSize=4, insertSpaces=True))
+    previous = "pub fn   before() -> u32 { 3u32 }"
+    final = "pub fn   after() -> bool { 4u32 }"
+    batch = [changed(source, 65, previous),
+             frame("textDocument/formatting", params, id="format-barrier"),
+             changed(source, 66, final), frame("textDocument/diagnostic", at, id="read-barrier")]
+    client.proc.stdin.write(b"".join(batch))
+    client.proc.stdin.flush()
+    formatted = read_packet(client.proc.stdout)
+    assert formatted.get("id") == "format-barrier", formatted
+    assert "pub fn before()" in formatted["result"][0]["newText"], formatted
+    publication = read_packet(client.proc.stdout)
+    assert publication.get("method") == "textDocument/publishDiagnostics", publication
+    assert publication["params"]["version"] == 66, publication
+    assert [d["code"] for d in publication["params"]["diagnostics"]] == ["E2202"], publication
+    readback = read_packet(client.proc.stdout)
+    assert readback.get("id") == "read-barrier", readback
+    assert [d["code"] for d in readback["result"]["items"]] == ["E2202"], readback
+
     # A cancellation after a committed response must never poison a new
     # request with the same ID, or its counterpart in another JSON type.
     for request_id in ("42", 42, 'id"quoted'):

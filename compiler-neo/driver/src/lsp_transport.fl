@@ -237,6 +237,23 @@ where
     session.handle_packet(engine, frame.packet)
 }
 
+-- All preceding edits have already been applied to the VFS. Formatting
+-- consumes exactly that text and needs no semantic snapshot. For queries
+-- that do need one, cancellation also covers the check that acquires it.
+fn prepare(session: *Session, engine: *DriverEngine, frame: *Frame)
+where
+    requires separated(session, engine),
+{
+    return while not session.workspace.pending.* or frame.packet.field(0usize, "id").is_none();
+    let method? = frame.packet.text(0usize, "method") else { return; }
+    return while method == "textDocument/formatting";
+    if frame.signal is flag? do {
+        engine.state.cancel.request.* = Arc<AtomicBool>.as(Clone).clone(flag);
+    }
+    let _ = lsp_sync.flush(session, engine);
+    engine.state.cancel.request.* = null;
+}
+
 -- Log known method names only. Never log IDs, URIs or arbitrary input.
 fn operation(packet: *Json) -> str {
     let method = packet.text(0usize, "method").unwrap_or("");
@@ -295,10 +312,8 @@ where
             },
         }
         let queue_us = timings.PhaseTimings.elapsed_us(frame.queued);
-        -- Requests pin preceding input. Consecutive sync notifications
-        -- (including didOpen immediately followed by edits) share a check.
-        if frame.packet.field(0usize, "id").is_some() and frame.packet.field(0usize, "method").is_some() {
-            let _ = lsp_sync.flush(session, engine);
+        prepare(session, engine, frame.ref);
+        if not session.notifications.is_empty() {
             send_updates(session)! { _ => return 1i32, }
         }
         if not session.workspace.pending.* {
@@ -333,4 +348,37 @@ test cancellation_is_scoped_to_an_active_typed_id {
     inbox.cancel("31");
     let reused = inbox.register(String.from_str("31"));
     std.panic.assert(not inbox.finish(reused.ref));
+}
+
+test editor_cancelled_barrier_keeps_diagnostics_pending_for_the_next_observer {
+    var engine = DriverEngine.new(requests.SessionOptions.default_options());
+    var session = Session {
+        protocol: String.from_str("lsp"),
+        sysroot: String.new(),
+        cache_dir: String.new(),
+        initialized: true,
+        workspace: lsp_sync.Workspace { deferred: true },
+    }
+    let _ = session.handle(
+        engine.ref,
+        "{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/didOpen\","
+        "\"params\":{\"textDocument\":{\"uri\":\"file:///tmp/luna-pending.fl\","
+        "\"version\":1,\"languageId\":\"flurry\",\"text\":\"pub fn f() -> u32 { 1u32 }\"}}}",
+    );
+    let inbox = Inbox.new();
+    let frame = Frame {
+        packet: Json.parse("{\"jsonrpc\":\"2.0\",\"id\":42,\"method\":\"workspace/symbol\"}").unwrap(),
+        queued: null,
+        signal: inbox.register(String.from_str("42")),
+        revision: 1u64,
+    }
+    inbox.cancel("42");
+    prepare(session.ref, engine.ref, frame.ref);
+    let response = dispatch(session.ref, engine.ref, inbox.ref, frame.ref);
+    std.panic.assert(response.contains("-32800"));
+    std.panic.assert(session.workspace.pending and session.notifications.is_empty());
+    std.panic.assert(not engine.ref.state.cancel.stopped());
+    let _ = lsp_sync.flush(session.ref, engine.ref);
+    std.panic.assert(not session.workspace.pending and session.notifications.len() == 1usize);
+    std.panic.assert(session.notifications[0usize].contains("\"version\":1,\"diagnostics\":[]"));
 }

@@ -174,25 +174,25 @@ where
             sysroot: session.sysroot.as_str(),
         }
         if latest is counter? do {
-            if counter.as_ref().load(.acquire) != applied {
-                root.dirty.* = true;
-                state.pending.* = true;
-                break;
-            }
             engine.state.cancel.latest.* = Arc<AtomicU64>.as(Clone).clone(counter);
             engine.state.cancel.applied.* = applied;
         }
+        if engine.state.cancel.stopped() {
+            engine.state.cancel.latest.* = null;
+            root.dirty.* = true;
+            state.pending.* = true;
+            break;
+        }
         checks += 1usize;
         let analysis = engine.execute_semantic(.check_cmd, req);
+        let interrupted = engine.state.cancel.stopped();
         engine.state.cancel.latest.* = null;
-        if latest is counter? do {
-            -- A newer edit arrived while this check was running. Keep
-            -- the root dirty so it observes the updated overlay on retry.
-            if counter.as_ref().load(.acquire) != applied {
-                root.dirty.* = true;
-                state.pending.* = true;
-                break;
-            }
+        if interrupted {
+            -- The read was cancelled or a newer edit superseded an idle
+            -- check. Retry this root without publishing a synthetic failure.
+            root.dirty.* = true;
+            state.pending.* = true;
+            break;
         }
         let checked = analysis! {
             _ => {
