@@ -2104,3 +2104,4 @@ DS-23、DS-30、ALG-031 的 F13 检查及 Stage-1 仍挂起，未运行 ARM64。
 - [ALG-081 局部切片比较](gc-ans-slice-eq/README.md) 局部 Vec 切片与参数按值比较误报 E7306。
 - [ALG-051 固定整数数组的文本来源](gc-array-text-origin/README.md) 初始化前打印一行常量使返回拥有型结构体误报 E7505。
 - [DS-13 缺失静态方法](gc-pma-missing-method/README.md) 对 BitVec<256> 的未解析调用通过 check，随后在降码时失败。
+- [ALG-097 栈界推导](gc-stack-bound/README.md) 派生枚举相等判断无法确认 64 KiB 栈界，模式匹配对照通过。

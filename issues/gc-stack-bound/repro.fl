@@ -1,0 +1,50 @@
+use std.prelude.*;
+use std.runtime.verify_bounded_stack_bytes;
+
+fn scalar(x: u64) -> u64 = x + 1u64;
+fn indexed(x: Array<u64, 3>, i: usize) -> u64 = x[i].*;
+
+fn check(x: u64) {
+    assert(x != 0u64);
+}
+
+fn filled() -> Array<u64, 3> = Array<u64, 3>.from_repeat(0u64);
+
+test simple {
+    const FIT: bool = verify_bounded_stack_bytes(scalar, 65536usize);
+    assert(FIT);
+}
+
+test index {
+    const FIT: bool = verify_bounded_stack_bytes(indexed, 65536usize);
+    assert(FIT);
+}
+
+test checked {
+    const FIT: bool = verify_bounded_stack_bytes(check, 65536usize);
+    assert(FIT);
+}
+
+test repeat {
+    const FIT: bool = verify_bounded_stack_bytes(filled, 65536usize);
+    assert(FIT);
+}
+
+enum Kind {
+    start,
+    stop,
+}
+
+derive Clone, Copy, Eq for Kind;
+fn equal(x: Kind) -> bool = x == Kind.stop;
+fn pattern(x: Kind) -> bool = x matches .stop;
+
+test equality {
+    const FIT: bool = verify_bounded_stack_bytes(equal, 65536usize);
+    assert(FIT);
+}
+
+test tagged {
+    const FIT: bool = verify_bounded_stack_bytes(pattern, 65536usize);
+    assert(FIT);
+}
