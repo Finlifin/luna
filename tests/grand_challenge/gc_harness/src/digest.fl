@@ -139,6 +139,14 @@ pub fn report(id: str, expected: Digest256, actual: Digest256) {
     println("{} {}", id, hex.as_str());
 }
 
+-- Keep the streaming state local to one shared runtime function. Entry
+-- points pass the precomputed digest and the independent observed word.
+pub fn report_word(id: str, expected: Digest256, observed: u64) {
+    let trace = TraceDigest.new();
+    trace.record(observed);
+    report(id, expected, trace.finish());
+}
+
 test small_trace_matches_independent_blake3_vector {
     const EXPECTED_DIGEST: Digest256 = expected_digest([0x0706050403020100u64]);
     let trace = TraceDigest.new();

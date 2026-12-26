@@ -1,20 +1,14 @@
 pub use ds_20.{Edit, Published, Sequence, SequenceErr}
 pub use ds_21.{Adjacency, Checkpoint, History, HistoryErr, Snapshot}
 pub use ds_22.{Champ, Comparison, EntryView, Transient, Version}
-use gc_harness.{Digest256, TraceDigest, expected_digest, report}
+use gc_harness.{Digest256, expected_digest, report_word}
 
 pub fn main() -> i32 {
     const SEQUENCE: Digest256 = expected_digest([ds_20.EXPECTED]);
-    let sequence = TraceDigest.new();
-    sequence.record(ds_20.run());
-    report("DS-20", SEQUENCE, sequence.finish());
+    report_word("DS-20", SEQUENCE, ds_20.run());
     const BRANCHES: Digest256 = expected_digest([ds_21.EXPECTED]);
-    let branches = TraceDigest.new();
-    branches.record(ds_21.run());
-    report("DS-21", BRANCHES, branches.finish());
+    report_word("DS-21", BRANCHES, ds_21.run());
     const MAPPING: Digest256 = expected_digest([ds_22.EXPECTED]);
-    let mapping = TraceDigest.new();
-    mapping.record(ds_22.run());
-    report("DS-22", MAPPING, mapping.finish());
+    report_word("DS-22", MAPPING, ds_22.run());
     0i32
 }

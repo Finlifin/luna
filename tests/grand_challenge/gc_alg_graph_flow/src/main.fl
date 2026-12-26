@@ -2,24 +2,16 @@ pub use alg_001.{Arc, FlowErr, MaxFlow}
 pub use alg_002.{CostArc, FlowInfeasibleErr, MinCostFlow}
 pub use alg_004.{Edge, GraphErr, Matching, Pairs, Vertex, on_pair}
 use alg_006;
-use gc_harness.{Digest256, TraceDigest, expected_digest, report}
+use gc_harness.{Digest256, expected_digest, report_word}
 
 pub fn main() -> i32 {
     const EXPECTED: Digest256 = expected_digest([alg_001.EXPECTED]);
-    let trace = TraceDigest.new();
-    trace.record(alg_001.run());
-    report("ALG-001", EXPECTED, trace.finish());
+    report_word("ALG-001", EXPECTED, alg_001.run());
     const COST: Digest256 = expected_digest([alg_002.EXPECTED]);
-    let cost = TraceDigest.new();
-    cost.record(alg_002.run());
-    report("ALG-002", COST, cost.finish());
+    report_word("ALG-002", COST, alg_002.run());
     const MATCHING: Digest256 = expected_digest([alg_004.EXPECTED]);
-    let matching = TraceDigest.new();
-    matching.record(alg_004.run());
-    report("ALG-004", MATCHING, matching.finish());
+    report_word("ALG-004", MATCHING, alg_004.run());
     const MATROID: Digest256 = expected_digest([alg_006.EXPECTED]);
-    let matroid = TraceDigest.new();
-    matroid.record(alg_006.run());
-    report("ALG-006", MATROID, matroid.finish());
+    report_word("ALG-006", MATROID, alg_006.run());
     0i32
 }

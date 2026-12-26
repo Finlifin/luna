@@ -6,40 +6,24 @@ pub use ds_27.{Gsam, IndexErr, Pattern}
 pub use ds_28.{Eertree, Series}
 use ds_29;
 use ds_30;
-use gc_harness.{Digest256, TraceDigest, expected_digest, report}
+use gc_harness.{Digest256, expected_digest, report_word}
 
 pub fn main() -> i32 {
     const MEDIANS: Digest256 = expected_digest([ds_23.EXPECTED]);
-    let trace = TraceDigest.new();
-    trace.record(ds_23.run());
-    report("DS-23", MEDIANS, trace.finish());
+    report_word("DS-23", MEDIANS, ds_23.run());
     const QUERIES: Digest256 = expected_digest([ds_24.EXPECTED]);
-    let queries = TraceDigest.new();
-    queries.record(ds_24.run());
-    report("DS-24", QUERIES, queries.finish());
+    report_word("DS-24", QUERIES, ds_24.run());
     const MOVES: Digest256 = expected_digest([ds_25.EXPECTED]);
-    let moves = TraceDigest.new();
-    moves.record(ds_25.run());
-    report("DS-25", MOVES, moves.finish());
+    report_word("DS-25", MOVES, ds_25.run());
     const UKKONEN: Digest256 = expected_digest([ds_26.EXPECTED]);
-    let ukkonen = TraceDigest.new();
-    ukkonen.record(ds_26.run());
-    report("DS-26", UKKONEN, ukkonen.finish());
+    report_word("DS-26", UKKONEN, ds_26.run());
     const PATTERNS: Digest256 = expected_digest([ds_27.EXPECTED]);
-    let patterns = TraceDigest.new();
-    patterns.record(ds_27.run());
-    report("DS-27", PATTERNS, patterns.finish());
+    report_word("DS-27", PATTERNS, ds_27.run());
     const SUFFIXES: Digest256 = expected_digest([ds_28.EXPECTED]);
-    let suffixes = TraceDigest.new();
-    suffixes.record(ds_28.run());
-    report("DS-28", SUFFIXES, suffixes.finish());
+    report_word("DS-28", SUFFIXES, ds_28.run());
     const TREES: Digest256 = expected_digest([ds_29.EXPECTED]);
-    let sizes = TraceDigest.new();
-    sizes.record(ds_29.run());
-    report("DS-29", TREES, sizes.finish());
+    report_word("DS-29", TREES, ds_29.run());
     const POSTINGS: Digest256 = expected_digest([ds_30.EXPECTED]);
-    let common = TraceDigest.new();
-    common.record(ds_30.run());
-    report("DS-30", POSTINGS, common.finish());
+    report_word("DS-30", POSTINGS, ds_30.run());
     0i32
 }

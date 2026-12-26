@@ -3,24 +3,16 @@ pub use ds_04.{EulerForest, ForestEdge, Tour, TourErr, visit_vertex}
 pub use ds_06.{Cut, CutTree, Partition, crossing}
 pub use ds_08.{CfgArc, CfgErr, DjKind, Dominated, Dominators, Vertex}
 pub use gc_alg_graph_flow.Arc;
-use gc_harness.{Digest256, TraceDigest, expected_digest, report}
+use gc_harness.{Digest256, expected_digest, report_word}
 
 pub fn main() -> i32 {
     const PATHS: Digest256 = expected_digest([ds_01.EXPECTED]);
-    let paths = TraceDigest.new();
-    paths.record(ds_01.run());
-    report("DS-01", PATHS, paths.finish());
+    report_word("DS-01", PATHS, ds_01.run());
     const TOURS: Digest256 = expected_digest([ds_04.EXPECTED]);
-    let tours = TraceDigest.new();
-    tours.record(ds_04.run());
-    report("DS-04", TOURS, tours.finish());
+    report_word("DS-04", TOURS, ds_04.run());
     const CUTS: Digest256 = expected_digest([ds_06.EXPECTED]);
-    let cuts = TraceDigest.new();
-    cuts.record(ds_06.run());
-    report("DS-06", CUTS, cuts.finish());
+    report_word("DS-06", CUTS, ds_06.run());
     const DOMINATORS: Digest256 = expected_digest([ds_08.EXPECTED]);
-    let dominators = TraceDigest.new();
-    dominators.record(ds_08.run());
-    report("DS-08", DOMINATORS, dominators.finish());
+    report_word("DS-08", DOMINATORS, ds_08.run());
     0i32
 }

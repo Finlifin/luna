@@ -1,15 +1,11 @@
 use alg_031;
 use alg_033;
-use gc_harness.{Digest256, TraceDigest, expected_digest, report}
+use gc_harness.{Digest256, expected_digest, report_word}
 
 pub fn main() -> i32 {
     const CONVOLUTION: Digest256 = expected_digest([alg_031.EXPECTED]);
-    let coefficients = TraceDigest.new();
-    coefficients.record(alg_031.run());
-    report("ALG-031", CONVOLUTION, coefficients.finish());
+    report_word("ALG-031", CONVOLUTION, alg_031.run());
     const EXPECTED: Digest256 = expected_digest([alg_033.EXPECTED]);
-    let trace = TraceDigest.new();
-    trace.record(alg_033.run());
-    report("ALG-033", EXPECTED, trace.finish());
+    report_word("ALG-033", EXPECTED, alg_033.run());
     0i32
 }
