@@ -61,7 +61,8 @@ fn dispatch(args: *Arguments) -> i32 {
     let started = std.time.Instant.now();
     let result = execute(args, plan.ref, engine.ref)! {
         err => {
-            eprintln("luna: {}: {}", plan.req.path, err'tag_name);
+            let input = args.text("stdin-filepath", .fallback = plan.req.path);
+            eprintln("luna: {}: {}", input, err'tag_name);
 
             return EXIT_FAIL;
         },
@@ -95,7 +96,12 @@ fn execute(args: *Arguments, plan: *Request, engine: *DriverEngine) -> !DriverEr
     if cmd == .format_cmd {
         let count = args.parsed.count("path");
         if count <= 1usize {
-            return engine.execute_file(cmd, req.path, plan.mode.*);
+            return engine.execute_file(
+                cmd,
+                req.path,
+                plan.mode.*,
+                .stdin_filepath = args.value("stdin-filepath"),
+            );
         }
         var combined = String.new();
         var exit_code = 0i32;

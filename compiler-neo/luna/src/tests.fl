@@ -94,6 +94,24 @@ test shared_flags_preserve_subprocess_arguments {
     std.panic.assert_eq(plan.link_args.get(1usize), "--");
 }
 
+test fmt_stdin_context_requires_a_single_dash_input {
+    let input = command(["fmt", "--emit", "stdout", "--stdin-filepath", "src/virtual.fl", "-"]);
+    let plan = common.request(input.ref).unwrap();
+    std.panic.assert_eq(plan.req.path, "-");
+    std.panic.assert_eq(plan.mode, .stdout);
+    std.panic.assert_eq(input.ref.text("stdin-filepath"), "src/virtual.fl");
+    let files = command(["fmt", "-", "--emit", "files"]);
+    std.panic.assert_eq(common.request(files.ref).unwrap().mode, .stdout);
+    let check = command(["fmt", "-", "--check", "--stdin-filepath=src/virtual.fl"]);
+    std.panic.assert_eq(common.request(check.ref).unwrap().mode, .check);
+
+    std.panic.assert(invalid(["fmt", "--stdin-filepath", "virtual.fl"]));
+    std.panic.assert(invalid(["fmt", "--stdin-filepath", "virtual.fl", "a.fl"]));
+    std.panic.assert(invalid(["fmt", "a.fl", "-"]));
+    std.panic.assert(invalid(["fmt", "-", "a.fl"]));
+    std.panic.assert(invalid(["fmt", "-", "-"]));
+}
+
 test read_only_file_options {
     let ast = command(["dump", "path.fl", "--emit", "ast"]);
     let request = common.request(ast.ref).unwrap();

@@ -69,6 +69,8 @@ Layer 4 — 统一请求引擎与单二进制入口
 
 在仓库根目录构建后可直接检查源码。`fmt` 默认原地写回并支持多路径输入，
 `--emit stdout` 写标准输出，`--check` 在有差异时打印统一 diff，`-l` 只打印路径，后两者保持只读并在发现差异时返回 1。
+单独传 `-` 时读取标准输入，默认将结果写入标准输出。`--stdin-filepath PATH` 仅用于此模式，
+按指定路径查找 `flurryfmt.fl`、应用忽略规则并显示差异路径，绝不写入该文件。
 语义检查还支持工程目录和依赖包。
 
 ```sh
@@ -77,6 +79,8 @@ Layer 4 — 统一请求引擎与单二进制入口
 /tmp/luna-neo fmt --emit stdout compiler-neo/base/src/lib.fl
 /tmp/luna-neo fmt --check compiler-neo/base/src/lib.fl
 /tmp/luna-neo fmt -l compiler-neo/base/src/lib.fl
+printf '%s\n' 'fn demo(){call()}' | /tmp/luna-neo fmt --stdin-filepath src/virtual.fl -
+python3 -B compiler-neo/tests/format_stdin.py /tmp/luna-neo
 ```
 
 - 语法分析器沿用手写 PEG 风格，以有序选择和前瞻区分声明与语句，用 Pratt 分别解析表达式与模式。

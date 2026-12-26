@@ -195,8 +195,12 @@ where
         cmd: DriverCommand,
         input_path: str,
         mode: FormatMode,
+        .stdin_filepath: ?str = null,
     ) -> !DecideAllocErr(alloc) !DriverErr DriverResponse<.A = A, .allocator = alloc> {
-        deliver_domain_alloc<alloc>(DriverErr, self.try_execute_file(cmd, input_path, mode))
+        deliver_domain_alloc<alloc>(
+            DriverErr,
+            self.try_execute_file(cmd, input_path, mode, stdin_filepath),
+        )
     }
 
     -- Keep the source map for rendering byte spans after the request. Copy
@@ -206,8 +210,16 @@ where
         cmd: DriverCommand,
         input_path: str,
         mode: FormatMode,
+        stdin_filepath: ?str,
     ) -> ![AllocErr, DriverErr] DriverResponse<.A = A, .allocator = alloc> {
-        let response = process_file(cmd, input_path, mode, .vfs = self.fs)!;
+        let response =
+            process_file(
+                cmd,
+                input_path,
+                mode,
+                .vfs = self.fs,
+                .stdin_filepath = stdin_filepath,
+            )!;
         self.try_response(response)
     }
 
