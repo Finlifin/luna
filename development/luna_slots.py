@@ -7,21 +7,22 @@ import sys
 import time
 
 LOCK_DIR = Path("/tmp/luna-dev-002")
-SLOTS = 3
+# Existing wrappers hold luna-safe.lock exclusively. Count all of them
+# together as one slot. Try the new slots first so old clients can progress.
+SLOTS = ("luna-safe.1.lock", "luna-safe.2.lock", "luna-safe.lock")
 
 
 @contextmanager
 def luna_slot(directory: Path = LOCK_DIR):
-    """Keep the legacy exclusive lock interoperable with the three slot pool."""
+    """Wait for one host-wide slot and release it even on exceptional exit."""
     directory.mkdir(parents=True, exist_ok=True)
-    # Only the front waiter polls. Never wait for a slot while holding the
-    # shared legacy lock, so an old checkout can still obtain exclusive access.
+    # Block all but one waiter in the kernel. Only the head polls for a slot.
     with (directory / "luna-safe.queue").open("a") as queue:
         fcntl.flock(queue, fcntl.LOCK_EX)
         announced = False
         while True:
-            for number in range(SLOTS):
-                slot = (directory / f"luna-safe.{number}.lock").open("a")
+            for name in SLOTS:
+                slot = (directory / name).open("a")
                 try:
                     fcntl.flock(slot, fcntl.LOCK_EX | fcntl.LOCK_NB)
                 except BlockingIOError:
@@ -30,15 +31,10 @@ def luna_slot(directory: Path = LOCK_DIR):
                 break
             else:
                 if not announced:
-                    print(f"[luna-safe] waiting for one of {SLOTS} slots...", file=sys.stderr)
+                    print(f"[luna-safe] waiting for one of {len(SLOTS)} slots...", file=sys.stderr)
                     announced = True
                 time.sleep(0.1)
                 continue
             break
-    with slot, (directory / "luna-safe.lock").open("a") as legacy:
-        try:
-            fcntl.flock(legacy, fcntl.LOCK_SH | fcntl.LOCK_NB)
-        except BlockingIOError:
-            print("[luna-safe] waiting for exclusive luna-safe.lock holder...", file=sys.stderr)
-            fcntl.flock(legacy, fcntl.LOCK_SH)
+    with slot:
         yield

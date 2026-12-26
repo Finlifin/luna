@@ -48,9 +48,11 @@ with luna_slot(Path(sys.argv[1])):
         workers[1].wait(timeout=5)
         self.expect(fourth, "entered")
 
-    def test_compatibility_with_exclusive_worktrees_in_both_directions(self):
+    def test_legacy_worktree_occupies_exactly_one_slot(self):
         with (self.directory / "luna-safe.lock").open("a") as legacy:
             fcntl.flock(legacy, fcntl.LOCK_EX)
+            for _ in range(2):
+                self.expect(self.start(), "entered")
             worker = self.start()
             self.assertFalse(select.select([worker.stdout], [], [], 0.3)[0])
             fcntl.flock(legacy, fcntl.LOCK_UN)
