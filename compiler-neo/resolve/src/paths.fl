@@ -51,9 +51,21 @@ fn virtual_directory(vfs: ?*Vfs, path: str) -> bool {
     false
 }
 
+-- An editor needs the identity before installing a new overlay, even
+-- when its parent directories have not been created yet. This does not
+-- imply existence or permission to read an include or package entry.
+pub fn editor_path(path: str) -> !ManifestErr String {
+    canonical(path, .pending_overlay = true)
+}
+
 -- Resolve every physical prefix, including symlinks, before accepting
 -- a suffix which exists only in the editor's namespace.
-fn canonical(path: str, .vfs: ?*Vfs = null, .inputs: ?*GraphInputs = null) -> !ManifestErr String {
+fn canonical(
+    path: str,
+    .vfs: ?*Vfs = null,
+    .inputs: ?*GraphInputs = null,
+    .pending_overlay: bool = false,
+) -> !ManifestErr String {
     return error ManifestErr.InvalidPathEscape while path.contains("\0");
     return error ManifestErr.IoFailed while path.is_empty();
 
@@ -79,7 +91,8 @@ fn canonical(path: str, .vfs: ?*Vfs = null, .inputs: ?*GraphInputs = null) -> !M
         resolved.push(part);
         let current = build_canonical(resolved.as_slice());
         let meta = std.fs.symlink_metadata(current.as_str())! {
-            err if err.kind() == std.io.IoErrKind.not_found and vfs.is_some() => {
+            err if err.kind() == std.io.IoErrKind.not_found and (pending_overlay or vfs.is_some()) => {
+                continue while pending_overlay;
                 if inputs is track? do { track.entry(current.as_str(), .absent); }
                 continue while virtual_directory(vfs, current.as_str());
                 continue while pending.is_empty() and not must_be_dir and path_present(vfs, current.as_str(), inputs);
@@ -110,6 +123,7 @@ fn canonical(path: str, .vfs: ?*Vfs = null, .inputs: ?*GraphInputs = null) -> !M
     }
 
     let final_path = build_canonical(resolved.as_slice());
+    return final_path while pending_overlay;
     let final_meta = std.fs.symlink_metadata(final_path.as_str())! {
         err if err.kind() == std.io.IoErrKind.not_found and vfs.is_some() => {
             if inputs is track? do { track.entry(final_path.as_str(), .absent); }

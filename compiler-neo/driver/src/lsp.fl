@@ -29,7 +29,89 @@ struct Document {
     file: String,
     version: i64,
     client_uri: String,
+    alias: String = String.new(),
     last: ?luna_base.Digest128 = null,
+}
+
+impl Document {
+    fn client_path(*self) -> &self str {
+        if self.alias.is_empty() { self.file.as_str() } else { self.alias.as_str() }
+    }
+}
+
+-- Pin each open URI to one VFS identity until didClose. A workspace
+-- link may disappear or point elsewhere during an external update.
+fn document_key(session: *Session, engine: *DriverEngine, lexical: str) -> !RpcErr String {
+    for i in 0usize..session.documents.len() {
+        let doc = session.documents[i];
+        return String.from_str(doc.file.as_str()) while doc.client_path() == lexical;
+    }
+    -- The isolated text worker owns a copy keyed by the client path.
+    return String.from_str(lexical) while engine.fs.overlay_size(lexical).is_some();
+    luna_resolve.editor_path(lexical)! { _ => return error RpcErr.InvalidParams, }
+}
+
+-- An unopened definition can be a sibling of a linked document. Walk
+-- their shared suffix until the paths diverge. Verify the destination
+-- before using this spelling for a workspace edit or a navigation hit.
+fn sibling(file: str, doc: *Document) -> ?String {
+    var physical = std.path.Path.new(doc.file.as_str());
+    var alias = std.path.Path.new(doc.alias.as_str());
+    while physical.file_name() == alias.file_name() {
+        physical = physical.parent()?;
+        alias = alias.parent()?;
+        let rest? = std.path.Path.new(file).strip_prefix(physical.as_str()) else { continue; }
+        let candidate = alias.join(rest.as_str());
+        let resolved = luna_resolve.editor_path(candidate.as_str()).ok()?;
+        return uri(candidate.as_str()) while resolved.as_str() == file;
+        return null;
+    }
+    null
+}
+
+-- Take this view once per response. Ordinary workspaces should not
+-- scan all open buffers per symbol or diagnostic label.
+fn linked(session: *Session) -> &session ?*Vec<Document> {
+    for i in 0usize..session.documents.len() {
+        return session.documents while not session.documents[i].alias.is_empty();
+    }
+    null
+}
+
+fn client_uri(file: str, docs: ?*Vec<Document>) -> String {
+    if docs is opened? do {
+        for i in 0usize..opened.len() {
+            let doc = opened[i];
+            return String.from_str(doc.client_uri.as_str()) while doc.file.as_str() == file;
+        }
+        for i in 0usize..opened.len() {
+            let doc = opened[i];
+            continue while doc.alias.is_empty();
+            if sibling(file, doc) is mapped? do { return mapped; }
+        }
+    }
+    uri(file)
+}
+
+-- Hits are grouped by source. Resolve a linked sibling once per run,
+-- including for an unfiltered workspace symbol listing.
+struct Location {
+    file: String = String.new(),
+    name: String = String.new(),
+}
+
+impl Location {
+    fn write(*self, out: *String, target: str, aliases: ?*Vec<Document>)
+    where
+        requires separated(self, out),
+    {
+        if self.file.as_str() != target or self.name.is_empty() {
+            let name = client_uri(target, aliases);
+            self.file.* = String.from_str(target);
+            self.name.* = name;
+        }
+        json_quote(out, self.name.as_str());
+    }
 }
 
 -- Keep display policy outside the compiler and resident snapshots.
@@ -125,6 +207,7 @@ fn publish(uri: str, version: ?i64, items: str) -> String {
 fn neighbors(session: *Session, checked: *requests.DriverResponse, changed: str, root: str, .vfs: ?*vfs_kit.Vfs = null) {
     -- Index the diagnostics once per result, even if the editor owns
     -- hundreds of buffers. A document losing its last error gets [].
+    let aliases = linked(session).is_some();
     var open = std.collections.HashMap<String, usize>.new();
     var groups = Vec<Vec<usize>>.with_capacity(session.documents.len());
     for i in 0usize..session.documents.len() {
@@ -145,6 +228,7 @@ fn neighbors(session: *Session, checked: *requests.DriverResponse, changed: str,
         let items = diagnostics(
             checked, doc.file.as_str(), usize.MAX,
             .indices = groups[i].as_slice(),
+            .documents = if aliases { session.documents } else { null },
             .ignore_resolve_errors = session.ignore_resolve_errors.*,
         );
         let digest = luna_base.Digest128.hash_str(items.as_str());
@@ -162,6 +246,7 @@ fn update(
     method: str,
     p: usize,
     doc: usize,
+    lexical: str,
     file: str,
 ) -> !RpcErr String
 where
@@ -170,6 +255,26 @@ where
     let requested = String.from_str(json.text(doc, "uri").unwrap());
     let name = requested.as_str();
     let existing = find(session, file);
+    -- Reject a second URI for one physical buffer, including any
+    -- subsequent changes, saves or closes from the rejected alias.
+    if existing is index? do {
+        let owner = session.documents[index];
+        if owner.client_path() != lexical {
+            if method == "textDocument/didOpen" {
+                let message = std.fmt.format(
+                    "Luna is already editing {}. Close that document before opening {}.",
+                    owner.client_uri.as_str(), name,
+                );
+                var warning = String.from_str(
+                    "{\"jsonrpc\":\"2.0\",\"method\":\"window/showMessage\",\"params\":{\"type\":2,\"message\":",
+                );
+                json_quote(warning.ref, message.as_str());
+                warning.push_str("}}");
+                session.notifications.push(warning);
+            }
+            return error RpcErr.InvalidParams;
+        }
+    }
 
     if method == "textDocument/didClose" {
         let index = existing.ok_or(RpcErr.InvalidParams)!;
@@ -238,6 +343,7 @@ where
                     file: String.from_str(file),
                     version: version,
                     client_uri: String.from_str(name),
+                    alias: if lexical == file { String.new() } else { String.from_str(lexical) },
                 },
             );
     }
@@ -269,8 +375,9 @@ fn symbol_kind(kind: str) -> u32 {
     }
 }
 
-fn workspace_edit(items: *Json, list: usize, new_name: str) -> !RpcErr String {
+fn workspace_edit(session: *Session, items: *Json, list: usize, new_name: str) -> !RpcErr String {
     var out = String.from_str("{\"changes\":{");
+    let aliases = linked(session);
     var files = Vec<String>.new();
     var item = items.first(list);
 
@@ -289,7 +396,7 @@ fn workspace_edit(items: *Json, list: usize, new_name: str) -> !RpcErr String {
         }
 
         files.push(String.from_str(file));
-        json_quote(out.ref, uri(file).as_str());
+        json_quote(out.ref, client_uri(file, aliases).as_str());
         out.push_str(":[");
 
         var more = items.first(list);
@@ -316,16 +423,18 @@ fn workspace_edit(items: *Json, list: usize, new_name: str) -> !RpcErr String {
     out
 }
 
-fn render(cmd: DriverCommand, file: str, payload: str, replacement: str, include: bool) -> !RpcErr String {
+fn render(session: *Session, cmd: DriverCommand, file: str, payload: str, replacement: str, include: bool) -> !RpcErr String {
     let json = Json.parse(payload).ok_or(RpcErr.Internal)!;
     let list = json.field(0usize, "items").ok_or(RpcErr.Internal)!;
     return error RpcErr.Internal while json.kind(list) != .array;
 
     if cmd == .rename_cmd {
-        return workspace_edit(json.ref, list, replacement);
+        return workspace_edit(session, json.ref, list, replacement);
     }
 
     var out = String.from_str("[");
+    let aliases = linked(session);
+    var location = Location {}
     var item = json.first(list);
     var first = true;
 
@@ -353,7 +462,7 @@ fn render(cmd: DriverCommand, file: str, payload: str, replacement: str, include
             item_range(json.ref, i, out.ref)!;
         } else {
             out.push_str("{\"uri\":");
-            json_quote(out.ref, uri(target).as_str());
+            location.ref.write(out.ref, target, aliases);
         }
 
         out.push_str(",\"range\":");
@@ -453,7 +562,24 @@ fn handle_type_definition(
         sysroot: session.sysroot.as_str(),
     }
     if engine.execute_semantic(.query_cmd(.type_q), req) is reply! do {
-        return reply.payload while not reply.payload.is_empty();
+        return String.from_str("[]") while reply.payload.is_empty();
+        let aliases? = linked(session) else { return reply.payload; }
+        -- The editor query returns zero or one LSP location.
+        let result = Json.parse(reply.payload.as_str()).ok_or(RpcErr.Internal)!;
+        let i? = result.first(0usize) else { return reply.payload; }
+        let raw = result.text(i, "uri").ok_or(RpcErr.Internal)!;
+        let target = path(raw).ok_or(RpcErr.Internal)!;
+        let mapped = client_uri(target.as_str(), aliases);
+        return reply.payload while mapped.as_str() == raw;
+        let span = result.field(i, "range").ok_or(RpcErr.Internal)!;
+        let start = position(result.ref, result.field(span, "start").ok_or(RpcErr.Internal)!).ok_or(RpcErr.Internal)!;
+        let end = position(result.ref, result.field(span, "end").ok_or(RpcErr.Internal)!).ok_or(RpcErr.Internal)!;
+        var out = String.from_str("[{\"uri\":");
+        json_quote(out.ref, mapped.as_str());
+        out.push_str(",\"range\":");
+        range(out.ref, start, end);
+        out.push_str("}]");
+        return out;
     }
     String.from_str("[]")
 }
@@ -483,6 +609,8 @@ fn handle_workspace_symbol(
 
     var out = String.from_str("[");
     var first = true;
+    let aliases = linked(session);
+    var location = Location {}
     for ri in 0usize..roots.len() {
         var req = SemanticRequest {
             path: roots[ri].as_str(),
@@ -515,7 +643,7 @@ fn handle_workspace_symbol(
                     ",\"kind\":{},\"location\":{{\"uri\":",
                     symbol_kind(sj.text(i, "kind").unwrap_or("")),
                 );
-            json_quote(out.ref, uri(target).as_str());
+            location.ref.write(out.ref, target, aliases);
             out.push_str(",\"range\":");
             item_range(sj.ref, i, out.ref)!;
             out.push_str("}}");
@@ -584,7 +712,8 @@ fn handle_pull_diagnostic(
     }
     let items = engine.execute_semantic(.check_cmd, req) match {
         checked! => diagnostics(
-            checked.ref, file, usize.MAX, .ignore_resolve_errors = session.ignore_resolve_errors.*,
+            checked.ref, file, usize.MAX, .documents = linked(session),
+            .ignore_resolve_errors = session.ignore_resolve_errors.*,
         ),
         error _ => String.from_str(lsp_sync.FAILED),
     }
@@ -775,7 +904,13 @@ where
     while item is ci? do {
         item = json.next(changes, ci);
         let raw_uri? = json.text(ci, "uri") else { continue; }
-        let fpath? = path(raw_uri) else { continue; }
+        let lexical? = path(raw_uri) else { continue; }
+        let fpath = luna_resolve.editor_path(lexical.as_str())! {
+            _ => {
+                session.workspace.invalidate();
+                continue;
+            },
+        }
         -- An editor overlay remains authoritative until didClose.
         if find(session, fpath.as_str()).is_none() {
             let _ = engine.clear_overlay(fpath.as_str());
@@ -1011,7 +1146,7 @@ fn handle_code_action(
     let checked = engine.execute_semantic(.check_cmd, req)! {
         _ => return String.from_str("[]"),
     }
-    let file_uri = uri(file);
+    let file_uri = client_uri(file, session.documents);
     var out = String.from_str("[");
     var first = true;
     for i in 0usize..checked.diagnostics.len() {
@@ -1111,7 +1246,8 @@ where
     {
         let p = params.ok_or(RpcErr.InvalidParams)!;
         let doc = json.field(p, "textDocument").ok_or(RpcErr.InvalidParams)!;
-        let file = path(json.text(doc, "uri").ok_or(RpcErr.InvalidParams)!).ok_or(RpcErr.InvalidParams)!;
+        let lexical = path(json.text(doc, "uri").ok_or(RpcErr.InvalidParams)!).ok_or(RpcErr.InvalidParams)!;
+        let file = document_key(session, engine, lexical.as_str())!;
         if method == "textDocument/diagnostic" {
             return handle_pull_diagnostic(session, engine, file.as_str());
         }
@@ -1164,8 +1300,9 @@ where
 
     let p = params.ok_or(RpcErr.InvalidParams)!;
     let doc = json.field(p, "textDocument").ok_or(RpcErr.InvalidParams)!;
-    let file = path(json.text(doc, "uri").ok_or(RpcErr.InvalidParams)!).ok_or(RpcErr.InvalidParams)!;
-    return update(session, engine, json, method, p, doc, file.as_str()) while sync;
+    let lexical = path(json.text(doc, "uri").ok_or(RpcErr.InvalidParams)!).ok_or(RpcErr.InvalidParams)!;
+    let file = document_key(session, engine, lexical.as_str())!;
+    return update(session, engine, json, method, p, doc, lexical.as_str(), file.as_str()) while sync;
 
     let current = engine.read_text(file.as_str())! {
         _ => return error RpcErr.RequestFailed,
@@ -1216,7 +1353,7 @@ where
     if json.field(p, "context") is ctx? do {
         include = json.boolean(ctx, "includeDeclaration").unwrap_or(true);
     }
-    render(cmd, file.as_str(), reply.payload.as_str(), req.replacement, include)
+    render(session, cmd, file.as_str(), reply.payload.as_str(), req.replacement, include)
 }
 
 test one_snapshot_updates_all_and_only_changed_open_diagnostics {

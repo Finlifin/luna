@@ -42,6 +42,7 @@ pub use manifest.{
     resolve_workspace_graph,
 }
 pub use origins.restore_expansion_diagnostics;
+pub use paths.editor_path;
 pub use scopes.{
     BindingTarget,
     ExportEntry,

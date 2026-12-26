@@ -105,6 +105,10 @@ class Client:
                 self.proc.stdin.write(b"Content-Length: %d\r\n\r\n" % len(data) + data)
                 self.proc.stdin.flush()
                 continue
+            if response.get("method") == "window/showMessage":
+                assert response["params"]["type"] == 2 and hasattr(self, "warnings"), response
+                self.warnings.append(response["params"]["message"])
+                continue
             assert response.get("method") == "textDocument/publishDiagnostics", response
             p = response["params"]
             codes = [d.get("code") for d in p["diagnostics"]]
@@ -256,6 +260,112 @@ def ranges(client, root):
                       dict(textDocument=document(source, version=v), contentChanges=changes))
         seen = client.barrier("range-" + str(count) if count else "full", [event], source)
         assert seen and seen[-1][1:] == (v, []), seen
+
+
+def linked_package(client, root):
+    real = root / "real"
+    real.mkdir()
+    entry, files, imports, body, a, b = make_package(real, 1)
+    link = root / "via link"
+    link.symlink_to(real, target_is_directory=True)
+    caller, api = link / "src/lib.fl", link / "src/part0.fl"
+
+    def close(f):
+        return frame("textDocument/didClose", dict(textDocument=document(f)))
+
+    def query(op, **extra):
+        at = dict(line=1, character=body.index("value"))
+        params = dict(textDocument=document(caller), position=at, **extra)
+        return client.exchange(None, [], "textDocument/" + op, params)[1]
+
+    def locations(op, expected, **extra):
+        result = query(op, **extra)
+        assert {item["uri"] for item in result} == {f.as_uri() for f in expected}, result
+
+    seen = client.barrier("link-open", [opened(caller)], caller)
+    client.expect(seen, caller, 1, [])
+    locations("definition", [api])  # unopened sibling
+    seen = client.barrier("link-break", [opened(api), changed(api, 2, b)], caller)
+    client.expect(seen, caller, 1, ["E2202"])
+    client.expect(seen, api, 2, [])
+    assert client.latest[caller.as_uri()] == ["E2202"]
+    assert [d["code"] for d in client.pull("link-pull", caller)] == ["E2202"]
+
+    # Neither an alias with independent versions nor an external write
+    # through a second spelling may steal an open overlay.
+    other = files[0]
+    client.warnings = []
+    events = [opened(other), changed(other, 8, a), close(other), watched([api, other])]
+    assert not client.barrier("link-duplicate", events, caller)
+    assert len(client.warnings) == 1 and api.as_uri() in client.warnings[0], client.warnings
+    del client.warnings
+    assert [d["code"] for d in client.pull(None, entry)] == ["E2202"]
+    assert [d["code"] for d in client.pull(None, caller)] == ["E2202"]
+    seen = client.barrier("link-close", [close(api)], caller)
+    client.expect(seen, api, None, [])
+    client.expect(seen, caller, 1, [])
+    assert not client.pull(None, caller)
+    other.write_text(b)
+    seen = client.barrier("link-disk-break", [watched([api])], caller)
+    client.expect(seen, caller, 1, ["E2202"])
+    other.write_text(a)
+    seen = client.barrier("link-disk-repair", [watched([other])], caller)
+    client.expect(seen, caller, 1, [])
+
+    # Both changes are unsaved. Navigation and rename must target the
+    # client buffers, including newly created and reopened documents.
+    fresh = a.replace("value", "fresh")
+    source = (imports + body).replace("value", "fresh")
+    seen = client.barrier("link-rename", [opened(api, fresh), changed(caller, 2, source)], caller)
+    client.expect(seen, api, 1, [])
+    client.expect(seen, caller, 2, [])
+    locations("definition", [api])
+    pos = dict(line=1, character=body.index("value"))
+    hits = client.exchange(None, [], "textDocument/definition",
+                           dict(textDocument=document(entry), position=pos))[1]
+    assert [hit["uri"] for hit in hits] == [api.as_uri()], hits
+    outline = client.exchange(None, [], "textDocument/documentSymbol", dict(textDocument=document(other)))[1]
+    assert [item["name"] for item in outline] == ["fresh"], outline
+    locations("references", [caller, api], context=dict(includeDeclaration=True))
+    edit = query("rename", newName="again")
+    assert set(edit["changes"]) == {api.as_uri(), caller.as_uri()}, edit
+    for name, targets in (("value", []), ("fresh", [api.as_uri()])):
+        result = client.exchange(None, [], "workspace/symbol", dict(query=name))[1]
+        assert [item["location"]["uri"] for item in result] == targets, result
+
+    point = "pub struct Point { pub x: u32, }\n"
+    read = "pub mod part0; use part0.Point as Remote;\nfn read(p: Remote) -> u32 { p.x }\n"
+    seen = client.barrier("link-typed", [changed(api, 2, point), changed(caller, 3, read)], caller)
+    client.expect(seen, caller, 3, [])
+    at = dict(line=1, character=read.splitlines()[1].index("p.x"))
+    result = client.exchange(None, [], "textDocument/typeDefinition",
+                             dict(textDocument=document(caller), position=at))[1]
+    assert [item["uri"] for item in result] == [api.as_uri()], result
+
+    virtual = link / "src/sub/mod.fl"
+    src = "pub mod sub;\n" + body.replace("part0.", "sub.")
+    seen = client.barrier("link-virtual", [close(api), opened(virtual, a), changed(caller, 4, src)], caller)
+    client.expect(seen, caller, 4, [])
+    client.expect(seen, virtual, 1, [])
+    assert not virtual.exists()
+    pos = dict(line=1, character=src.splitlines()[1].index("value"))
+    result = client.exchange(None, [], "textDocument/definition",
+                             dict(textDocument=document(caller), position=pos))[1]
+    assert [item["uri"] for item in result] == [virtual.as_uri()], result
+
+    # Retargeting a directory while buffers are open must not leave
+    # orphaned overlays, and the next didOpen must use the new target.
+    second = root / "second"
+    second.mkdir()
+    _, next_files, *_ = make_package(second, 1)
+    next_files[0].write_text(b)
+    link.unlink()
+    link.symlink_to(second, target_is_directory=True)
+    seen = client.barrier("link-retarget", [changed(virtual, 2, b)], caller)
+    client.expect(seen, caller, 4, ["E2202"])
+    seen = client.barrier("link-reopen", [close(virtual), close(caller), opened(caller)], caller)
+    assert (caller.name, 1, ["E2202"]) in seen, seen
+    assert not client.pull("link-old-target", entry)
 
 
 def cross_package(client, root):
@@ -790,7 +900,7 @@ if __name__ == "__main__":
     if not args.report_only:
         cases.extend([(scheduling, ()), (file_lifecycle, ()), (include_lifecycle, ()), (missing_include, ()),
                       (virtual_include, ()), (manifest_lifecycle, ()), (manifest_cache, ()), (glob_lifecycle, ()),
-                      (standalone_boundaries, ())])
+                      (standalone_boundaries, ()), (linked_package, ())])
     if args.initializer_cases:
         kinds = ("inferred", "declared", "static", "associated", "double")
         cases = [(initializer_case, (kind, broken)) for kind in kinds for broken in (False, True)]

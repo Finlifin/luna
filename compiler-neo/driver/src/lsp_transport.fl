@@ -397,13 +397,14 @@ fn capture(session: *Session, engine: *DriverEngine) -> Vec<OpenText> {
     for i in 0usize..session.documents.len() {
         break while texts.len() >= 64usize;
         let file = session.documents[i].file.as_str();
-        continue while file.len() > remaining;
+        let client = session.documents[i].client_path();
+        continue while client.len() > remaining;
         let bytes? = engine.fs.overlay_size(file) else { continue; }
-        continue while bytes > TEXT_LIMIT or bytes > remaining - file.len();
+        continue while bytes > TEXT_LIMIT or bytes > remaining - client.len();
         let text = engine.read_text(file)! { _ => continue, }
         continue while text.len() != bytes;
-        remaining -= file.len() + bytes;
-        texts.push(OpenText { file: String.from_str(file), text: text });
+        remaining -= client.len() + bytes;
+        texts.push(OpenText { file: String.from_str(client), text: text });
     }
     texts
 }
