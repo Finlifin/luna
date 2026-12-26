@@ -125,6 +125,44 @@ fn copy_dir_recursive(src: &Path, dst: &Path) {
 }
 
 #[test]
+fn sysroot_declaration_edits_invalidate_shared_image_handles() {
+    let work = make_temp_dir("sysroot_generation");
+    let sysroot = work.join("library");
+    copy_dir_recursive(&repo_root().join("library"), &sysroot);
+    let cache = work.join("cache");
+    let program = work.join("generation.fl");
+    fs::write(
+        &program,
+        "use std.prelude.*;\nenum Tone { low, high }\nderive Eq for Tone;\nfn same(a: Tone, b: Tone) -> bool { a == b }\n",
+    )
+    .unwrap();
+    let check = || {
+        let report = check_path_fcu(&program, &sysroot, &cache, 4).unwrap();
+        assert_eq!(report.error_count, 0, "{:?}", report.diagnostics);
+        report
+    };
+    let cold = check();
+    assert!(cold.mounted_flimg_packages.is_empty());
+    assert_eq!(check().mounted_flimg_packages.len(), 6);
+
+    let module = sysroot.join("meta/deriving/runtime/eq.fl");
+    let original = fs::read_to_string(&module).unwrap();
+    let edited = original.replacen(
+        "^attrs.derivation.default",
+        "pure comptime fn extra_item() -> bool = true;\n\n^attrs.derivation.default",
+        1,
+    );
+    assert_ne!(edited, original);
+    fs::write(&module, edited).unwrap();
+    let rebuilt = check();
+    assert!(rebuilt.mounted_flimg_packages.is_empty());
+    assert_eq!(check().mounted_flimg_packages.len(), 6);
+
+    fs::write(&module, original).unwrap();
+    assert_eq!(check().mounted_flimg_packages.len(), 6);
+}
+
+#[test]
 fn test_1_real_sysroot_std_prelude() {
     let root = repo_root();
     let sysroot = root.join("library");
