@@ -120,7 +120,14 @@ impl ScratchAllocator {
         ScratchScope { saved_cursor: self.cursor.*, expected_depth: next_depth, owner_addr: unsafe { builtin.mem.ptr_addr(self) } }
     }
 
-    pub fn end_scope(*self, scope: ScratchScope)
+    {-
+        Rewind the scratchpad to `scope`'s saved cursor in strict LIFO order.
+
+        Safety: Callers must ensure no live values or views allocated from this
+        `ScratchAllocator` after `begin_scope` are accessed or dropped after
+        `end_scope` (until DR-0012 allocator-region `kill` tracking lands).
+    -}
+    pub unsafe fn end_scope(*self, scope: ScratchScope)
     where
         outcomes modify(self) and kill(.heap) and system(),
     {
@@ -145,7 +152,7 @@ impl ScratchAllocator {
     where
         R,
         c: Type.vars.Closure,
-        requires nonescaping_args(f),
+        requires nonescaping_args(f) and separated(self, f'reach),
     {
         var child = ScratchAllocator { cursor: self.cursor.*, end: self.end.*, base: self.cursor.*, scope_depth: 0usize }
         let res = f(child.ref);

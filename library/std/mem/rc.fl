@@ -372,7 +372,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    pub fn clone_inner(*self) -> T {
+    pub fn clone_inner(*self) -> &self.pointee() T {
         let box_ptr = unsafe { builtin.mem.raw_ptr(RcBox<T>, self.raw_addr.*) }
         T.as(Clone).clone(box_ptr.value)
     }

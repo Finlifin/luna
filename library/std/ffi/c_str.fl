@@ -349,9 +349,15 @@ where
         unsafe { c.ConstPtr<c.c_char>.from_raw_unchecked(self.bytes.as_addr()) }
     }
 
-    {- Returns a typed mutable C `char*` (`c.Ptr<c.c_char>`) view of this C string. -}
-    pub fn as_c_mut_ptr(*self) -> &self.bytes.buffer() c.Ptr<c.c_char> {
-        unsafe { c.Ptr<c.c_char>.from_raw_unchecked(self.bytes.as_addr()) }
+    {-
+        Returns a typed mutable C `char*` (`c.Ptr<c.c_char>`) view of this C string.
+
+        Safety: Callers must preserve the no-interior-NUL and trailing-NUL
+        invariants before any subsequent `CString` or `CStr` operation observes
+        the buffer.
+    -}
+    pub unsafe fn as_c_mut_ptr(*self) -> &self.bytes.buffer() c.Ptr<c.c_char> {
+        c.Ptr<c.c_char>.from_raw_unchecked(self.bytes.as_addr())
     }
 
     pub fn byte_at(*self, index: usize) -> ?u8 {

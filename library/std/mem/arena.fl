@@ -44,6 +44,12 @@ pub struct FixedBufferAllocator {
     live_count: usize,
 }
 
+impl AsCell for FixedBufferAllocator {
+    spec fn as_cell(self) -> MemoryView {
+        ptr_from_addr<u8>(self.base_addr)'refcell
+    }
+}
+
 impl FixedBufferAllocator {
     pub unsafe fn from_raw_block(block: RawBlock) -> Self {
         let cap = block.layout().byte_size_usize().unwrap_or(0usize);
