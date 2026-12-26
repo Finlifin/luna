@@ -275,7 +275,7 @@ impl Epoch {
 }
 
 struct Hit {
-    epoch: Epoch,
+    slot: usize,
     diagnostics: Vec<CompilerDiag>,
     sources: ?SourceMap,
     status: i32,
@@ -573,11 +573,12 @@ impl Session {
         revision.hir_budget.* = self.watermarks.max_hir_bytes.*;
     }
 
-    fn make_room(*self, bytes: usize) {
+    fn make_room(*self, bytes: usize, .newest_retained: bool = false) {
         -- Keep the most recent root even if it alone exceeds the target.
         let budget = self.watermarks.max_retained_bytes.*.saturating_sub(bytes);
         var used = self.summary_stats().retained_bytes;
-        while not self.epochs.is_empty() and (used > budget or self.epochs.len() >= 4usize) {
+        let keep = if newest_retained { 1usize } else { 0usize }
+        while self.epochs.len() > keep and (used > budget or self.epochs.len() - keep >= 4usize) {
             used -= self.epochs[0usize].bytes.*;
             let _ = self.epochs.remove(0usize);
             self.stats.evictions.* += 1usize;
@@ -603,7 +604,19 @@ impl Session {
 
     fn watch(*self) -> Watch = Watch { enabled: self.editor.*, generation: self.generation.* }
 
-    fn take_current(*self, req: SemanticRequest, opts: requests.SessionOptions, need: Product, fs: ?*vfs_kit.Vfs) -> ?Epoch {
+    -- A lookup never transfers ownership of a world. Promote only on
+    -- a root switch. The caller uses the returned index immediately,
+    -- before any removal or insertion into the session.
+    fn promote(*self, index: usize) -> usize {
+        var i = index;
+        while i + 1usize < self.epochs.len() {
+            let _ = self.epochs.swap(i, i + 1usize);
+            i += 1usize;
+        }
+        i
+    }
+
+    fn current_slot(*self, req: SemanticRequest, opts: requests.SessionOptions, need: Product, fs: ?*vfs_kit.Vfs) -> ?usize {
         return null while not self.editor.*;
         var next = self.epochs.len();
         while next != 0usize {
@@ -612,12 +625,12 @@ impl Session {
             continue while not prev.accepts(req, need);
             continue while not prev.watch.current(req, opts, self.generation.*, fs) or not prev.inputs_current();
             self.stats.snapshot_hits.* += 1usize;
-            return self.epochs.remove(next);
+            return self.promote(next);
         }
         null
     }
 
-    fn take(*self, req: SemanticRequest, project: *Project, need: Product) -> ?Epoch {
+    fn matching_slot(*self, req: SemanticRequest, project: *Project, need: Product) -> ?usize {
         var next = self.epochs.len();
         while next != 0usize {
             next -= 1usize;
@@ -625,67 +638,59 @@ impl Session {
             continue while not prev.accepts(req, need) or prev.key.* != project.key.* or not prev.inputs_current();
             -- The content key already commits to every ordered file and
             -- configuration input. Re-hash individual files only on edits.
-            return self.epochs.remove(next);
+            return self.promote(next);
         }
         null
     }
 
     fn current_check(*self, req: SemanticRequest, opts: requests.SessionOptions, fs: ?*vfs_kit.Vfs) -> ?requests.DriverResponse {
-        let epoch? = self.take_current(req, opts, .checked, fs) else { return null; }
+        let slot? = self.current_slot(req, opts, .checked, fs) else { return null; }
+        let epoch = self.epochs[slot];
         var diagnostics = Vec<CompilerDiag>.new();
-        copy_diagnostics(epoch.ref.messages, diagnostics.ref);
-        let response = requests.DriverResponse {
-            exit_code: epoch.code,
+        copy_diagnostics(epoch.messages, diagnostics.ref);
+        self.stats.hits.* += 1usize;
+        requests.DriverResponse {
+            exit_code: epoch.code.*,
             payload: String.new(),
-            sources: epoch.ref.sources.duplicate(),
+            sources: epoch.sources.duplicate(),
             diagnostics: diagnostics,
         }
-        self.epochs.push(epoch);
-        self.stats.hits.* += 1usize;
-        response
     }
 
-    -- Move an older world into the private compilation transaction.
-    -- No partially refreshed products are visible to another request.
-    fn begin_revision(
-        *self,
-        req: SemanticRequest,
-        project: *Project,
-        _map: *SourceMap,
-        need: Product,
-    ) -> ?Epoch {
+    -- Retire obsolete entries before allocating a new world. Only the
+    -- selected revision leaves the cache, and only on a content change.
+    fn begin_revision(*self, req: SemanticRequest, project: *Project, need: Product) -> ?usize {
         var next = self.epochs.len();
         var picked = false;
-        var candidate: ?Epoch = null;
+        var candidate: ?usize = null;
         while next != 0usize {
             next -= 1usize;
             let prev = self.epochs[next];
             continue while prev.path.as_str() != req.path;
             let same = prev.key.* == project.key.*;
-            let directory = prev.dir.as_str() == req.cache_dir;
-            let product = prev.product.*;
-            -- Exact replay failed. Retire obsolete products *before* making
-            -- another world, including name-only and failed type queries.
             continue while same and not self.editor.* and prev.inputs_current();
-            let prior = self.epochs.remove(next).unwrap();
             self.stats.invalidations.* += 1usize;
-            continue while picked or not directory or same;
-            let semantic = (need == .checked or need == .typed)
-                and (product == .editor or product == need or (self.editor.* and product == .typed));
-            continue while not semantic and product != need and not self.editor.*;
-            prior.ref.front_only.* = not semantic and product != need;
-            candidate = prior;
-            picked = true;
-        }
-        let epoch? = candidate else { return null; }
-        if self.watermarks.*.exceeded(epoch.ref.world.capacity_telemetry(), epoch.warm_revisions) {
-            if timings.is_enabled() {
-                eprintln("[resident] rebuild=watermark revisions={}", epoch.warm_revisions);
+            if not picked and not same and prev.dir.as_str() == req.cache_dir {
+                let product = prev.product.*;
+                let semantic = (need == .checked or need == .typed)
+                    and (product == .editor or product == need or (self.editor.* and product == .typed));
+                if semantic or product == need or self.editor.* {
+                    picked = true;
+                    if not self.watermarks.*.exceeded(prev.world.capacity_telemetry(), prev.warm_revisions.*) {
+                        prev.front_only.* = not semantic and product != need;
+                        candidate = next;
+                        continue;
+                    }
+                    if timings.is_enabled() {
+                        eprintln("[resident] rebuild=watermark revisions={}", prev.warm_revisions.*);
+                    }
+                    self.stats.watermark_rebuilds.* += 1usize;
+                }
             }
-            self.stats.watermark_rebuilds.* += 1usize;
-            return null;
+            let _ = self.epochs.remove(next);
+            if candidate is retained? do { candidate = retained - 1usize; }
         }
-        epoch
+        candidate
     }
 
     fn lookup(
@@ -695,35 +700,35 @@ impl Session {
         project: *Project,
     ) -> !DriverErr ?Hit {
         let primary = project.primary.*;
-        let epoch? = self.take(req, project, .checked) else { return null; }
+        let slot? = self.matching_slot(req, project, .checked) else { return null; }
+        let epoch = self.epochs[slot];
         var payload = String.new();
-
         if cmd == .inspect_cmd(.verify_insp) {
-            if epoch.code != 0i32 {
-                self.epochs.push(epoch);
-
+            return null while epoch.code.* != 0i32;
+            let mounted = epoch.world.mounted_image_count() > 0usize;
+            let summary = if mounted {
+                semantic.cached_summary(epoch.world, req, epoch.key.*)
+            } else {
+                local_summary(epoch.world, primary, req.entry)
+            }
+            let result = summary! {
+                err => {
+                    let _ = self.epochs.remove(slot);
+                    return error err;
+                },
+            }
+            let shown? = result else {
+                -- A rejected image cannot remain in the resident cache.
+                if mounted { let _ = self.epochs.remove(slot); }
                 return null;
             }
-            if epoch.world.mounted_image_count() > 0usize {
-                -- A rejected image cannot remain in the resident cache.
-                let shown? = semantic.cached_summary(epoch.ref.world, req, epoch.key)! else { return null; }
-                payload = shown;
-            } else {
-                let shown? = local_summary(epoch.ref.world, primary, req.entry)! else {
-                    self.epochs.push(epoch);
-
-                    return null;
-                }
-                payload = shown;
-            }
+            payload = shown;
         }
-
         var diagnostics = Vec<CompilerDiag>.new();
-        copy_diagnostics(epoch.ref.messages, diagnostics.ref);
-        let restored: ?SourceMap = if epoch.expanded { epoch.ref.sources.duplicate() } else { null }
-        let status = epoch.code;
+        copy_diagnostics(epoch.messages, diagnostics.ref);
+        let restored: ?SourceMap = if epoch.expanded.* { epoch.sources.duplicate() } else { null }
         self.stats.hits.* += 1usize;
-        return Hit { epoch: epoch, status: status, text: payload, diagnostics: diagnostics, sources: restored }
+        Hit { slot: slot, status: epoch.code.*, text: payload, diagnostics: diagnostics, sources: restored }
     }
 
     fn store(

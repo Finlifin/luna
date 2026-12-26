@@ -1703,13 +1703,11 @@ fn process(
     if checkable {
         if state is shared? do {
             if (shared.lookup(req, cmd, project.ref)!) is hit? do {
-                let epoch = hit.epoch;
                 -- Identical source keys may now depend on different paths
                 -- (an empty workspace or a newly shadowed manifest).
                 if editor {
-                    epoch.ref.watch.* = watch;
+                    shared.epochs[hit.slot].watch.* = watch;
                 }
-                shared.epochs.push(epoch);
                 if hit.sources is restored? do {
                     sources = restored;
                 }
@@ -1746,10 +1744,10 @@ fn process(
             shared.stats.checks.* += 1usize;
             shared.configure(edit.ref);
 
-            if shared.begin_revision(req, project.ref, sources.ref, .checked) is epoch? do {
-                -- Explicit image producers must serialize an interner
-                -- independent of edit history. An editor keeps the live
-                -- revision and never writes it as a cold-start image.
+            -- Persistent images need a fresh interner independent of edit
+            -- history. An editor never serializes an adopted revision.
+            if shared.begin_revision(req, project.ref, .checked) is old? do {
+                let epoch = shared.epochs.remove(old).unwrap();
                 if not cache or editor {
                     resident.adopt(epoch, project.ref, sources.ref, fc.ref, edit.ref);
                 }

@@ -208,7 +208,7 @@ fn serve_epoch(
 
 fn serve(
     cache: *resident.Session,
-    epoch: resident.Epoch,
+    slot: usize,
     cmd: DriverCommand,
     req: SemanticRequest,
     opts: SessionOptions,
@@ -221,14 +221,15 @@ fn serve(
     let payload_only = cache.payload_only.* and (cmd matches .query_cmd(_) or .outline_cmd);
     -- Only the name buckets can grow after publishing the snapshot.
     -- Count their allocation once, when a warm request first needs them.
-    let lazy_names = epoch.bytes != 0usize and not epoch.ref.navigation.lookup.names.is_prepared();
-    let result = serve_epoch(epoch.ref, cmd, req, opts, map, diags, path_hint, status, payload_only, cancel);
-    if lazy_names and epoch.ref.navigation.lookup.names.is_prepared() {
-        epoch.ref.bytes.* += epoch.ref.navigation.lookup.names.storage_bytes();
-        cache.make_room(epoch.bytes);
+    let epoch = cache.epochs[slot];
+    let lazy_names = epoch.bytes.* != 0usize and not epoch.navigation.lookup.names.is_prepared();
+    let result = serve_epoch(epoch, cmd, req, opts, map, diags, path_hint, status, payload_only, cancel);
+    let current = cache.epochs[slot];
+    if lazy_names and current.navigation.lookup.names.is_prepared() {
+        current.bytes.* += current.navigation.lookup.names.storage_bytes();
+        cache.make_room(0usize, .newest_retained = true);
     }
     cache.stats.index_hits.* += 1usize;
-    cache.epochs.push(epoch);
     result
 }
 
@@ -260,8 +261,8 @@ fn semantic_query(
     var watch = resident.Watch {}
     if reusable {
         let cache = state.unwrap();
-        if cache.take_current(settings, opts, need, fs) is epoch? do {
-            return serve(cache, epoch, cmd, req, opts, map, diags, path_hint, status, cancel);
+        if cache.current_slot(settings, opts, need, fs) is slot? do {
+            return serve(cache, slot, cmd, req, opts, map, diags, path_hint, status, cancel);
         }
         watch = cache.watch();
     }
@@ -279,13 +280,13 @@ fn semantic_query(
     var edit = revisions.Revision {}
     if reusable {
         let cache = state.unwrap();
-        if cache.take(settings, proj.ref, need) is epoch? do {
-            epoch.ref.watch.* = watch;
-            return serve(cache, epoch, cmd, req, opts, map, diags, path_hint, status, cancel);
+        if cache.matching_slot(settings, proj.ref, need) is slot? do {
+            cache.epochs[slot].watch.* = watch;
+            return serve(cache, slot, cmd, req, opts, map, diags, path_hint, status, cancel);
         }
         cache.configure(edit.ref);
-        if cache.begin_revision(settings, proj.ref, map, need) is old? do {
-            resident.adopt(old, proj.ref, map, fc, edit.ref);
+        if cache.begin_revision(settings, proj.ref, need) is old? do {
+            resident.adopt(cache.epochs.remove(old).unwrap(), proj.ref, map, fc, edit.ref);
         }
     }
 
