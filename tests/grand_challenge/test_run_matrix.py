@@ -3,8 +3,9 @@ import hashlib
 import io
 import json
 from pathlib import Path
-import tempfile
 import subprocess
+import tempfile
+import tomllib
 import unittest
 from threading import Barrier
 from unittest.mock import patch
@@ -170,6 +171,20 @@ class MatrixTests(unittest.TestCase):
         self.assertEqual(cases["ALG-011"].features,
                          {"F01", "F03", "F04", "F06", "F11", "F12"})
         self.assertEqual(cases["DS-23"].features, {"F01", "F04", "F06", "F12", "F13"})
+
+    def test_goldens_and_rejections_cover_the_implemented_catalog(self):
+        catalog = matrix.catalog()
+        keys = {k for k, c in catalog.items() if (c.source / "mod.fl").is_file()}
+        goldens = tomllib.loads((matrix.HERE / "golden_digests.toml").read_text())
+        self.assertEqual(keys, goldens.keys())
+        for key in keys:
+            case = catalog[key]
+            self.assertRegex(goldens[key], r"^[0-9a-f]{64}$")
+            for feature, suffix in (("F02", ""), ("F07", "_linear")):
+                if feature in case.features:
+                    root = matrix.HERE / case.package / "reject" / (case.source.name + suffix)
+                    self.assertTrue((root / "package.fl").is_file(), key)
+                    self.assertTrue((root / "src/main.fl").is_file(), key)
 
     def test_exact_output(self):
         a, b = "a" * 64, "b" * 64
