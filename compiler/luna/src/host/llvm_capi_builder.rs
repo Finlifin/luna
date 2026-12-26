@@ -27,6 +27,410 @@ use semantic_pool::TermData;
 
 use super::tools::{ArtifactKind, TargetLayout, Toolchain, validate_artifact_bytes};
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
+// ── LLVM Bitstream ThinLTO Summary & Module Hash Validator ───────────────────
+
+/// Pure-Rust LLVM bitstream scanner verifying that `bytes` is a valid LLVM bitcode
+/// stream whose `MODULE_BLOCK` (ID 8) contains BOTH a ThinLTO
+/// `GLOBALVAL_SUMMARY_BLOCK` (ID 20) and a `MODULE_CODE_HASH` (code 17, 5×u32 SHA-1).
+///
+/// Used both immediately after emitting ThinLTO `.flbc` CGUs and when validating
+/// cached `.flbc` files on disk so summary-less FullLTO bitcode can never slip through.
+pub fn bitcode_has_thinlto_summary_and_hash(bytes: &[u8]) -> bool {
+    const MODULE_BLOCK_ID: u64 = 8;
+    const GLOBALVAL_SUMMARY_BLOCK_ID: u64 = 20;
+    const MODULE_CODE_HASH: u64 = 17;
+    const BLOCKINFO_BLOCK_ID: u64 = 0;
+    const BLOCKINFO_CODE_SETBID: u64 = 1;
+
+    // Unwrap bitcode wrapper (0x0B17C0DE) if present, then require `BC\xc0\xde`.
+    let stream = if bytes.len() >= 20 && bytes[0..4] == [0xDE, 0xC0, 0x17, 0x0B] {
+        let offset = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+        let size = u32::from_le_bytes([bytes[12], bytes[13], bytes[14], bytes[15]]) as usize;
+        let Some(end) = offset.checked_add(size) else {
+            return false;
+        };
+        if end > bytes.len() || size < 4 || &bytes[offset..offset + 4] != b"BC\xc0\xde" {
+            return false;
+        }
+        &bytes[offset + 4..end]
+    } else if bytes.len() >= 4 && &bytes[0..4] == b"BC\xc0\xde" {
+        &bytes[4..]
+    } else {
+        return false;
+    };
+
+    #[derive(Clone, Debug)]
+    enum AbbrevOp {
+        Literal(u64),
+        Fixed(u32),
+        Vbr(u32),
+        Array(Box<AbbrevOp>),
+        Char6,
+        Blob,
+    }
+
+    struct BitReader<'a> {
+        data: &'a [u8],
+        bit_pos: usize,
+        bit_end: usize,
+    }
+
+    impl<'a> BitReader<'a> {
+        fn new(data: &'a [u8]) -> Self {
+            Self {
+                data,
+                bit_pos: 0,
+                bit_end: data.len().saturating_mul(8),
+            }
+        }
+
+        fn read_bits(&mut self, width: u32) -> Option<u64> {
+            if width == 0 {
+                return Some(0);
+            }
+            if width > 64 {
+                return None;
+            }
+            let width_usize = width as usize;
+            if self.bit_pos.checked_add(width_usize)? > self.bit_end {
+                return None;
+            }
+            let mut val: u64 = 0;
+            let mut written: u32 = 0;
+            while written < width {
+                let byte_idx = self.bit_pos >> 3;
+                let bit_off = (self.bit_pos & 7) as u32;
+                let avail = 8 - bit_off;
+                let take = (width - written).min(avail);
+                let mask = ((1u16 << take) - 1) as u8;
+                let chunk = (self.data[byte_idx] >> bit_off) & mask;
+                val |= (chunk as u64) << written;
+                self.bit_pos += take as usize;
+                written += take;
+            }
+            Some(val)
+        }
+
+        fn read_vbr(&mut self, width: u32) -> Option<u64> {
+            if !(2..=32).contains(&width) {
+                return None;
+            }
+            let data_bits = width - 1;
+            let cont_bit = 1u64 << data_bits;
+            let mask = cont_bit - 1;
+            let mut result: u64 = 0;
+            let mut shift: u32 = 0;
+            for _ in 0..16 {
+                let chunk = self.read_bits(width)?;
+                if shift < 64 {
+                    result |= (chunk & mask).wrapping_shl(shift);
+                }
+                if (chunk & cont_bit) == 0 {
+                    return Some(result);
+                }
+                shift = shift.saturating_add(data_bits);
+            }
+            None
+        }
+
+        fn align32(&mut self) -> Option<()> {
+            let rem = self.bit_pos & 31;
+            if rem != 0 {
+                let next = self.bit_pos.checked_add(32 - rem)?;
+                if next > self.bit_end {
+                    return None;
+                }
+                self.bit_pos = next;
+            }
+            Some(())
+        }
+
+        fn skip_bits(&mut self, bits: usize) -> Option<()> {
+            let next = self.bit_pos.checked_add(bits)?;
+            if next > self.bit_end {
+                return None;
+            }
+            self.bit_pos = next;
+            Some(())
+        }
+
+        fn read_abbrev_def(&mut self) -> Option<Vec<AbbrevOp>> {
+            let num_ops = self.read_vbr(5)? as usize;
+            if num_ops > 1024 {
+                return None;
+            }
+            let mut ops = Vec::with_capacity(num_ops);
+            let mut i = 0;
+            while i < num_ops {
+                let op = self.read_abbrev_op(&mut i, num_ops)?;
+                ops.push(op);
+            }
+            Some(ops)
+        }
+
+        fn read_abbrev_op(&mut self, idx: &mut usize, num_ops: usize) -> Option<AbbrevOp> {
+            if *idx >= num_ops {
+                return None;
+            }
+            *idx += 1;
+            let is_lit = self.read_bits(1)?;
+            if is_lit != 0 {
+                return Some(AbbrevOp::Literal(self.read_vbr(8)?));
+            }
+            match self.read_bits(3)? {
+                1 => {
+                    let w = self.read_vbr(5)? as u32;
+                    if w > 64 {
+                        return None;
+                    }
+                    Some(AbbrevOp::Fixed(w))
+                }
+                2 => {
+                    let w = self.read_vbr(5)? as u32;
+                    if !(2..=32).contains(&w) {
+                        return None;
+                    }
+                    Some(AbbrevOp::Vbr(w))
+                }
+                3 => {
+                    let elem = self.read_abbrev_op(idx, num_ops)?;
+                    Some(AbbrevOp::Array(Box::new(elem)))
+                }
+                4 => Some(AbbrevOp::Char6),
+                5 => Some(AbbrevOp::Blob),
+                _ => None,
+            }
+        }
+
+        fn read_abbrev_op_val(&mut self, op: &AbbrevOp) -> Option<Option<u64>> {
+            match op {
+                AbbrevOp::Literal(v) => Some(Some(*v)),
+                AbbrevOp::Fixed(w) => Some(Some(self.read_bits(*w)?)),
+                AbbrevOp::Vbr(w) => Some(Some(self.read_vbr(*w)?)),
+                AbbrevOp::Char6 => Some(Some(self.read_bits(6)?)),
+                AbbrevOp::Array(elem) => {
+                    let len = self.read_vbr(6)? as usize;
+                    for _ in 0..len {
+                        self.read_abbrev_op_val(elem)?;
+                    }
+                    Some(None)
+                }
+                AbbrevOp::Blob => {
+                    let len = self.read_vbr(6)? as usize;
+                    self.align32()?;
+                    self.skip_bits(len.checked_mul(8)?)?;
+                    self.align32()?;
+                    Some(None)
+                }
+            }
+        }
+
+        /// Skip a record defined by `ops`, returning `(first_code, scalar_operand_count)`.
+        fn skip_abbrev_record(&mut self, ops: &[AbbrevOp]) -> Option<(Option<u64>, usize)> {
+            let mut first = None;
+            let mut count = 0usize;
+            for (idx, op) in ops.iter().enumerate() {
+                let v = self.read_abbrev_op_val(op)?;
+                if idx == 0 {
+                    first = v;
+                } else {
+                    count += 1;
+                }
+            }
+            Some((first, count))
+        }
+    }
+
+    let mut r = BitReader::new(stream);
+    let mut module_blockinfo_abbrevs: Vec<Vec<AbbrevOp>> = Vec::new();
+    let top_abbrev_width: u32 = 2;
+
+    while r.bit_pos + (top_abbrev_width as usize) <= r.bit_end {
+        let Some(entry) = r.read_bits(top_abbrev_width) else {
+            return false;
+        };
+        match entry {
+            0 => {
+                // END_BLOCK
+                if r.align32().is_none() {
+                    return false;
+                }
+                break;
+            }
+            1 => {
+                // ENTER_SUBBLOCK
+                let (Some(block_id), Some(new_width)) = (r.read_vbr(8), r.read_vbr(4)) else {
+                    return false;
+                };
+                if r.align32().is_none() {
+                    return false;
+                }
+                let Some(block_words) = r.read_bits(32) else {
+                    return false;
+                };
+                let Some(block_bits) = (block_words as usize).checked_mul(32) else {
+                    return false;
+                };
+                let Some(sub_end) = r.bit_pos.checked_add(block_bits) else {
+                    return false;
+                };
+                if sub_end > r.bit_end {
+                    return false;
+                }
+                let new_width = new_width as u32;
+                if new_width == 0 || new_width > 32 {
+                    return false;
+                }
+
+                if block_id == BLOCKINFO_BLOCK_ID {
+                    let mut cur_bid: Option<u64> = None;
+                    while r.bit_pos + (new_width as usize) <= sub_end {
+                        let Some(bi_entry) = r.read_bits(new_width) else {
+                            return false;
+                        };
+                        match bi_entry {
+                            0 => {
+                                let _ = r.align32();
+                                break;
+                            }
+                            2 => {
+                                let Some(abbrev) = r.read_abbrev_def() else {
+                                    return false;
+                                };
+                                if cur_bid == Some(MODULE_BLOCK_ID) {
+                                    module_blockinfo_abbrevs.push(abbrev);
+                                }
+                            }
+                            3 => {
+                                let (Some(code), Some(num_ops)) = (r.read_vbr(6), r.read_vbr(6))
+                                else {
+                                    return false;
+                                };
+                                let mut first_op = None;
+                                for op_i in 0..num_ops {
+                                    let Some(v) = r.read_vbr(6) else {
+                                        return false;
+                                    };
+                                    if op_i == 0 {
+                                        first_op = Some(v);
+                                    }
+                                }
+                                if code == BLOCKINFO_CODE_SETBID {
+                                    cur_bid = first_op;
+                                }
+                            }
+                            _ => return false,
+                        }
+                    }
+                    r.bit_pos = sub_end;
+                } else if block_id == MODULE_BLOCK_ID {
+                    let mut has_summary = false;
+                    let mut has_hash = false;
+                    let mut abbrevs = module_blockinfo_abbrevs.clone();
+                    while r.bit_pos + (new_width as usize) <= sub_end {
+                        let Some(m_entry) = r.read_bits(new_width) else {
+                            return false;
+                        };
+                        match m_entry {
+                            0 => {
+                                let _ = r.align32();
+                                break;
+                            }
+                            1 => {
+                                let (Some(child_id), Some(_child_w)) =
+                                    (r.read_vbr(8), r.read_vbr(4))
+                                else {
+                                    return false;
+                                };
+                                if r.align32().is_none() {
+                                    return false;
+                                }
+                                let Some(child_words) = r.read_bits(32) else {
+                                    return false;
+                                };
+                                let Some(child_bits) = (child_words as usize).checked_mul(32)
+                                else {
+                                    return false;
+                                };
+                                let Some(child_end) = r.bit_pos.checked_add(child_bits) else {
+                                    return false;
+                                };
+                                if child_end > sub_end {
+                                    return false;
+                                }
+                                if child_id == GLOBALVAL_SUMMARY_BLOCK_ID {
+                                    has_summary = true;
+                                }
+                                r.bit_pos = child_end;
+                            }
+                            2 => {
+                                let Some(abbrev) = r.read_abbrev_def() else {
+                                    return false;
+                                };
+                                abbrevs.push(abbrev);
+                            }
+                            3 => {
+                                let (Some(code), Some(num_ops)) = (r.read_vbr(6), r.read_vbr(6))
+                                else {
+                                    return false;
+                                };
+                                if code == MODULE_CODE_HASH && num_ops == 5 {
+                                    has_hash = true;
+                                }
+                                for _ in 0..num_ops {
+                                    if r.read_vbr(6).is_none() {
+                                        return false;
+                                    }
+                                }
+                            }
+                            id => {
+                                let Some(abbrev_idx) = (id as usize).checked_sub(4) else {
+                                    return false;
+                                };
+                                let Some(ops) = abbrevs.get(abbrev_idx) else {
+                                    return false;
+                                };
+                                let Some((code, op_count)) = r.skip_abbrev_record(ops) else {
+                                    return false;
+                                };
+                                if code == Some(MODULE_CODE_HASH) && op_count == 5 {
+                                    has_hash = true;
+                                }
+                            }
+                        }
+                        if has_summary && has_hash {
+                            return true;
+                        }
+                    }
+                    r.bit_pos = sub_end;
+                } else {
+                    r.bit_pos = sub_end;
+                }
+            }
+            2 => {
+                if r.read_abbrev_def().is_none() {
+                    return false;
+                }
+            }
+            3 => {
+                let (Some(_code), Some(num_ops)) = (r.read_vbr(6), r.read_vbr(6)) else {
+                    return false;
+                };
+                for _ in 0..num_ops {
+                    if r.read_vbr(6).is_none() {
+                        return false;
+                    }
+                }
+            }
+            _ => return false,
+        }
+    }
+
+    false
+}
+
 // ── Target & Builder Options ─────────────────────────────────────────────────
 
 /// Configuration controlling per-CGU direct LLVM-C lowering, optimization, and emission.
@@ -758,6 +1162,7 @@ mod imp {
         context_create: unsafe extern "C" fn() -> LLVMContextRef,
         context_dispose: unsafe extern "C" fn(LLVMContextRef),
         is_multithreaded: unsafe extern "C" fn() -> LLVMBool,
+        get_version: Option<unsafe extern "C" fn(*mut c_uint, *mut c_uint, *mut c_uint)>,
         dispose_message: unsafe extern "C" fn(*mut c_char),
 
         module_create_with_name_in_context:
@@ -1252,6 +1657,9 @@ mod imp {
         handle: *mut c_void,
         lib_path: PathBuf,
         major_version: u16,
+        exact_version: Option<(u32, u32, u32)>,
+        bindir_hint: Option<PathBuf>,
+        opt_binary: OnceLock<Result<PathBuf, String>>,
         sym: BuilderSymbols,
         single_thread_lock: Option<Mutex<()>>,
         layout_cache: RwLock<FxHashMap<String, TargetLayout>>,
@@ -1351,6 +1759,7 @@ mod imp {
     fn load_library(
         canonical_lib_path: &Path,
         major_hint: Option<&str>,
+        bindir_hint: Option<&Path>,
     ) -> Option<&'static LlvmBuilderEngine> {
         static LOAD_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
         static LIB_CACHE: OnceLock<RwLock<FxHashMap<PathBuf, Option<&'static LlvmBuilderEngine>>>> =
@@ -1373,7 +1782,7 @@ mod imp {
             return entry;
         }
 
-        let loaded = load_library_uncached(canonical_lib_path, major_hint);
+        let loaded = load_library_uncached(canonical_lib_path, major_hint, bindir_hint);
         if let Ok(mut guard) = cache.write() {
             guard.insert(canonical_lib_path.to_path_buf(), loaded);
         }
@@ -1383,6 +1792,7 @@ mod imp {
     fn load_library_uncached(
         canonical_lib_path: &Path,
         major_hint: Option<&str>,
+        bindir_hint: Option<&Path>,
     ) -> Option<&'static LlvmBuilderEngine> {
         let handle = dynlib::open_library(canonical_lib_path);
         if handle.is_null() {
@@ -1405,6 +1815,7 @@ mod imp {
             context_create: sym!(c"LLVMContextCreate"),
             context_dispose: sym!(c"LLVMContextDispose"),
             is_multithreaded: sym!(c"LLVMIsMultithreaded"),
+            get_version: unsafe { resolve_symbol(handle, c"LLVMGetVersion") },
             dispose_message: sym!(c"LLVMDisposeMessage"),
 
             module_create_with_name_in_context: sym!(c"LLVMModuleCreateWithNameInContext"),
@@ -1599,11 +2010,23 @@ mod imp {
         }
 
         let multithreaded = unsafe { (sym.is_multithreaded)() } != 0;
-        let major_version = infer_major_version(canonical_lib_path, major_hint);
+        let exact_version = sym.get_version.and_then(|get_ver| {
+            let mut major: c_uint = 0;
+            let mut minor: c_uint = 0;
+            let mut patch: c_uint = 0;
+            unsafe { get_ver(&mut major, &mut minor, &mut patch) };
+            (major >= 15).then_some((major, minor, patch))
+        });
+        let major_version = exact_version
+            .map(|(m, _, _)| m as u16)
+            .unwrap_or_else(|| infer_major_version(canonical_lib_path, major_hint));
         let engine = Box::leak(Box::new(LlvmBuilderEngine {
             handle,
             lib_path: canonical_lib_path.to_path_buf(),
             major_version,
+            exact_version,
+            bindir_hint: bindir_hint.map(Path::to_path_buf),
+            opt_binary: OnceLock::new(),
             sym,
             single_thread_lock: if multithreaded {
                 None
@@ -1728,7 +2151,124 @@ mod imp {
         candidates
     }
 
-    fn query_llvm_config_libdir_and_major(llvm_config: &Path) -> Option<(PathBuf, Option<String>)> {
+    fn parse_llvm_version_triple(text: &str) -> Option<(u32, u32, u32)> {
+        let marker = "LLVM version ";
+        let idx = text.find(marker)?;
+        let rest = &text[idx + marker.len()..];
+        let token = rest
+            .split(|c: char| !(c.is_ascii_digit() || c == '.'))
+            .next()?;
+        let mut parts = token.split('.');
+        let major: u32 = parts.next()?.parse().ok()?;
+        let minor: u32 = parts.next().unwrap_or("0").parse().ok()?;
+        let patch: u32 = parts.next().unwrap_or("0").parse().ok()?;
+        Some((major, minor, patch))
+    }
+
+    fn probe_opt_version(opt_path: &Path) -> Option<(u32, u32, u32)> {
+        let out = Command::new(opt_path)
+            .arg("--version")
+            .stdin(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        if !out.status.success() {
+            return None;
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        parse_llvm_version_triple(&stdout).or_else(|| {
+            let stderr = String::from_utf8_lossy(&out.stderr);
+            parse_llvm_version_triple(&stderr)
+        })
+    }
+
+    struct PrivateTempFile {
+        path: PathBuf,
+    }
+
+    impl PrivateTempFile {
+        fn create_with_bytes(prefix: &str, ext: &str, bytes: &[u8]) -> Result<Self, String> {
+            use std::io::Write;
+
+            static NEXT_SEQ: AtomicU64 = AtomicU64::new(0);
+            let dir = std::env::temp_dir();
+            let pid = std::process::id();
+            for _ in 0..1024 {
+                let seq = NEXT_SEQ.fetch_add(1, Ordering::Relaxed);
+                let path = dir.join(format!(".{prefix}-{pid}-{seq}.{ext}"));
+                let mut opts = std::fs::OpenOptions::new();
+                opts.write(true).create_new(true);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::OpenOptionsExt;
+                    opts.mode(0o600);
+                }
+                match opts.open(&path) {
+                    Ok(mut file) => {
+                        let guard = Self { path };
+                        file.write_all(bytes).map_err(|e| {
+                            format!(
+                                "failed to write ThinLTO temporary bitcode {}: {e}",
+                                guard.path.display()
+                            )
+                        })?;
+                        file.flush().map_err(|e| {
+                            format!(
+                                "failed to flush ThinLTO temporary bitcode {}: {e}",
+                                guard.path.display()
+                            )
+                        })?;
+                        return Ok(guard);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                    Err(e) => {
+                        return Err(format!(
+                            "failed to create ThinLTO temporary bitcode {}: {e}",
+                            path.display()
+                        ));
+                    }
+                }
+            }
+            Err("failed to allocate unique temporary file for ThinLTO summary emission".into())
+        }
+    }
+
+    impl Drop for PrivateTempFile {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+
+    fn query_llvm_config_dirs_and_major(
+        llvm_config: &Path,
+    ) -> Option<(Option<PathBuf>, PathBuf, Option<String>)> {
+        let parse_major = |raw_ver: Option<&str>| -> Option<String> {
+            raw_ver.and_then(|v| {
+                let first = v.split('.').next()?;
+                (!first.is_empty() && first.bytes().all(|b| b.is_ascii_digit()))
+                    .then(|| first.to_owned())
+            })
+        };
+
+        if let Ok(out) = Command::new(llvm_config)
+            .args(["--bindir", "--libdir", "--version"])
+            .output()
+            && out.status.success()
+            && let Ok(text) = std::str::from_utf8(&out.stdout)
+        {
+            let lines: Vec<&str> = text
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .collect();
+            if lines.len() >= 3
+                && let Ok(canonical_lib) = std::fs::canonicalize(lines[1])
+                && canonical_lib.is_dir()
+            {
+                let bindir = std::fs::canonicalize(lines[0]).ok().filter(|p| p.is_dir());
+                return Some((bindir, canonical_lib, parse_major(Some(lines[2]))));
+            }
+        }
+
         let out = Command::new(llvm_config)
             .args(["--libdir", "--version"])
             .output()
@@ -1744,12 +2284,7 @@ mod imp {
         if !canonical_lib.is_dir() {
             return None;
         }
-        let major = raw_ver.and_then(|v| {
-            let first = v.split('.').next()?;
-            (!first.is_empty() && first.bytes().all(|b| b.is_ascii_digit()))
-                .then(|| first.to_owned())
-        });
-        Some((canonical_lib, major))
+        Some((None, canonical_lib, parse_major(raw_ver)))
     }
 
     impl LlvmBuilderEngine {
@@ -1758,10 +2293,28 @@ mod imp {
             libdir: &Path,
             major_version: Option<&str>,
         ) -> Option<&'static Self> {
+            let sibling_bin = libdir
+                .parent()
+                .map(|p| p.join("bin"))
+                .filter(|p| p.is_dir());
+            Self::load_from_libdir_with_bindir(libdir, major_version, sibling_bin.as_deref())
+        }
+
+        fn load_from_libdir_with_bindir(
+            libdir: &Path,
+            major_version: Option<&str>,
+            bindir_hint: Option<&Path>,
+        ) -> Option<&'static Self> {
             let canonical_libdir = std::fs::canonicalize(libdir).ok()?;
             if !canonical_libdir.is_dir() {
                 return None;
             }
+            let derived_bindir = bindir_hint.map(Path::to_path_buf).or_else(|| {
+                canonical_libdir
+                    .parent()
+                    .map(|p| p.join("bin"))
+                    .filter(|p| p.is_dir())
+            });
             let mut seen = Vec::new();
             for candidate in find_libllvm_candidates(&canonical_libdir, major_version) {
                 let Ok(canonical_lib) = std::fs::canonicalize(&candidate) else {
@@ -1771,7 +2324,9 @@ mod imp {
                     continue;
                 }
                 seen.push(canonical_lib.clone());
-                if let Some(engine) = load_library(&canonical_lib, major_version) {
+                if let Some(engine) =
+                    load_library(&canonical_lib, major_version, derived_bindir.as_deref())
+                {
                     return Some(engine);
                 }
             }
@@ -1781,9 +2336,10 @@ mod imp {
         /// Discover and load `libLLVM` matching `toolchain.llvm_config` (falling back to
         /// common system LLVM 21/20/19 library paths if `llvm-config` is unavailable).
         pub fn load_for_toolchain(toolchain: &Toolchain) -> Result<&'static Self, String> {
-            if let Some((libdir, major)) =
-                query_llvm_config_libdir_and_major(&toolchain.llvm_config)
-                && let Some(engine) = Self::load_from_libdir(&libdir, major.as_deref())
+            if let Some((bindir, libdir, major)) =
+                query_llvm_config_dirs_and_major(&toolchain.llvm_config)
+                && let Some(engine) =
+                    Self::load_from_libdir_with_bindir(&libdir, major.as_deref(), bindir.as_deref())
             {
                 return Ok(engine);
             }
@@ -1793,15 +2349,20 @@ mod imp {
                 if let Ok(explicit_lib) = std::env::var("LUNA_LLVM_LIB")
                     && let Ok(canonical) = std::fs::canonicalize(&explicit_lib)
                     && canonical.is_file()
-                    && let Some(engine) = load_library(&canonical, None)
+                    && let Some(engine) = load_library(&canonical, None, None)
                 {
                     return Ok(engine);
                 }
                 for env_var in ["LLVM_SYS_210_PREFIX", "LLVM_PREFIX"] {
                     if let Ok(prefix) = std::env::var(env_var) {
                         let p = PathBuf::from(prefix);
+                        let bin_hint = p.join("bin");
                         for sub in ["bin", "lib"] {
-                            if let Some(engine) = Self::load_from_libdir(&p.join(sub), None) {
+                            if let Some(engine) = Self::load_from_libdir_with_bindir(
+                                &p.join(sub),
+                                None,
+                                bin_hint.is_dir().then_some(bin_hint.as_path()),
+                            ) {
                                 return Ok(engine);
                             }
                         }
@@ -1839,6 +2400,152 @@ mod imp {
                 "failed to load libLLVM for direct LLVM-C IRBuilder (llvm_config={})",
                 toolchain.llvm_config.display()
             ))
+        }
+
+        /// Resolve and cache an `opt` binary matching this loaded `libLLVM` release
+        /// for emitting ThinLTO `GLOBALVAL_SUMMARY_BLOCK` + `HASH` bitcode records.
+        pub fn resolve_opt_binary(&self) -> Result<&Path, String> {
+            self.opt_binary
+                .get_or_init(|| self.discover_opt_binary())
+                .as_deref()
+                .map_err(Clone::clone)
+        }
+
+        fn discover_opt_binary(&self) -> Result<PathBuf, String> {
+            #[cfg(windows)]
+            let opt_name = "opt.exe";
+            #[cfg(not(windows))]
+            let opt_name = "opt";
+
+            let mut candidates: Vec<PathBuf> = Vec::new();
+            let mut push_unique = |p: PathBuf| {
+                if p.is_file() && !candidates.contains(&p) {
+                    candidates.push(p);
+                }
+            };
+
+            if let Ok(explicit) = std::env::var("LUNA_LLVM_OPT")
+                && !explicit.is_empty()
+            {
+                push_unique(PathBuf::from(explicit));
+            }
+            if let Some(ref bindir) = self.bindir_hint {
+                push_unique(bindir.join(opt_name));
+            }
+            if let Some(lib_parent) = self.lib_path.parent().and_then(|p| p.parent()) {
+                push_unique(lib_parent.join("bin").join(opt_name));
+            }
+
+            let major = self.major_version;
+            #[cfg(unix)]
+            {
+                for dir in [
+                    format!("/usr/lib/llvm{major}/bin"),
+                    format!("/usr/lib/llvm-{major}/bin"),
+                    format!("/opt/homebrew/opt/llvm@{major}/bin"),
+                    "/opt/homebrew/opt/llvm/bin".to_string(),
+                ] {
+                    push_unique(PathBuf::from(dir).join(opt_name));
+                }
+            }
+
+            if let Some(path_env) = std::env::var_os("PATH") {
+                #[cfg(windows)]
+                let versioned_opt = format!("opt-{major}.exe");
+                #[cfg(not(windows))]
+                let versioned_opt = format!("opt-{major}");
+
+                for dir in std::env::split_paths(&path_env) {
+                    push_unique(dir.join(&versioned_opt));
+                }
+                for dir in std::env::split_paths(&path_env) {
+                    push_unique(dir.join(opt_name));
+                }
+            }
+
+            let mut same_major: Option<PathBuf> = None;
+            let mut newer_major: Option<PathBuf> = None;
+            for cand in candidates {
+                let Some(ver) = probe_opt_version(&cand) else {
+                    continue;
+                };
+                if let Some(exact) = self.exact_version
+                    && ver == exact
+                {
+                    return Ok(cand);
+                }
+                if ver.0 == u32::from(major) {
+                    if same_major.is_none() {
+                        same_major = Some(cand);
+                    }
+                } else if ver.0 > u32::from(major) && newer_major.is_none() {
+                    newer_major = Some(cand);
+                }
+            }
+
+            if let Some(p) = same_major.or(newer_major) {
+                return Ok(p);
+            }
+
+            Err(format!(
+                "cannot find an LLVM `opt` binary compatible with loaded libLLVM {major} ({}) \
+                 to emit ThinLTO GLOBALVAL_SUMMARY_BLOCK bitcode",
+                self.lib_path.display()
+            ))
+        }
+
+        /// Re-encode serialized LLVM bitcode with a ThinLTO `GLOBALVAL_SUMMARY_BLOCK` and
+        /// SHA-1 `MODULE_CODE_HASH` via the matching `opt` tool (since LLVM-C's
+        /// `LLVMWriteBitcodeToMemoryBuffer` omits module summary indices and hashes).
+        pub(crate) fn emit_thinlto_bitcode_with_summary(
+            &self,
+            raw_bc: &[u8],
+            verify_module: bool,
+        ) -> Result<Vec<u8>, String> {
+            let opt_path = self.resolve_opt_binary()?;
+            let temp_in = PrivateTempFile::create_with_bytes("luna-thinlto-in", "bc", raw_bc)?;
+            let mut cmd = Command::new(opt_path);
+            cmd.arg("-passes=no-op-module")
+                .arg("-module-summary")
+                .arg("-module-hash");
+            if !verify_module {
+                cmd.arg("-disable-verify");
+            }
+            cmd.arg(&temp_in.path)
+                .arg("-o")
+                .arg("-")
+                .stdin(std::process::Stdio::null());
+
+            let output = cmd.output().map_err(|e| {
+                format!(
+                    "failed to invoke `{}` for ThinLTO summary emission: {e}",
+                    opt_path.display()
+                )
+            })?;
+            drop(temp_in);
+
+            if !output.status.success() {
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                return Err(format!(
+                    "`{}` -module-summary -module-hash failed ({}): {}",
+                    opt_path.display(),
+                    output.status,
+                    stderr.trim()
+                ));
+            }
+
+            validate_artifact_bytes(
+                &output.stdout,
+                "CGU ThinLTO bitcode",
+                ArtifactKind::LlvmBitcode,
+            )?;
+            if !bitcode_has_thinlto_summary_and_hash(&output.stdout) {
+                return Err(format!(
+                    "ThinLTO bitcode emitted by `{}` is missing GLOBALVAL_SUMMARY_BLOCK or MODULE_CODE_HASH",
+                    opt_path.display()
+                ));
+            }
+            Ok(output.stdout)
         }
 
         /// Discover and load `libLLVM` using [`Toolchain::default()`].
@@ -9543,11 +10250,14 @@ mod imp {
                         unsafe { std::slice::from_raw_parts(start.cast::<u8>(), len) }.to_vec()
                     };
                     unsafe { (sym.dispose_memory_buffer)(buf) };
-                    validate_artifact_bytes(
-                        &bytes,
-                        "CGU ThinLTO bitcode",
-                        ArtifactKind::LlvmBitcode,
-                    )?;
+                    // Release any single-thread LLVM lock before invoking external `opt`.
+                    drop(_lock);
+                    validate_artifact_bytes(&bytes, "CGU LLVM bitcode", ArtifactKind::LlvmBitcode)?;
+                    if self.options.lto_mode == LtoMode::ThinLto {
+                        return self
+                            .engine
+                            .emit_thinlto_bitcode_with_summary(&bytes, self.options.verify_module);
+                    }
                     Ok(bytes)
                 }
                 CguArtifactKind::Flobj => {
@@ -9646,6 +10356,10 @@ mod imp {
 
         pub fn probe_layout(&self, _triple: &str) -> Result<TargetLayout, String> {
             unreachable!()
+        }
+
+        pub fn resolve_opt_binary(&self) -> Result<&Path, String> {
+            Err("direct dlopen LLVM-C IRBuilder is only supported on Unix and Windows hosts".into())
         }
     }
 
@@ -10034,5 +10748,139 @@ mod target_feature_tests {
             Some("-sse2"),
             None
         ));
+    }
+}
+
+#[cfg(test)]
+mod thinlto_summary_tests {
+    use super::*;
+    use std::process::Command;
+
+    fn emit_simple_bitcode(
+        engine: &'static LlvmBuilderEngine,
+        opt_level: FcuOptLevel,
+        lto_mode: LtoMode,
+        empty_module: bool,
+    ) -> Vec<u8> {
+        let triple = engine.default_target_triple().expect("default triple");
+        let layout = engine.probe_layout(&triple).expect("target layout");
+        let opts = LlvmBuilderOptions::new(layout, opt_level, lto_mode);
+        let mut sink = LlvmCapiBuilderSink::new(engine, opts);
+        sink.begin_module("thinlto_unit_test", &triple);
+        if !empty_module {
+            let i32_ty = sink.define_type(LlvmTypeDesc::Int(32));
+            let f = sink.define_fn("flurry_thinlto_probe", CallConv::C, &[i32_ty], i32_ty);
+            let entry = sink.append_block(f, "entry");
+            sink.position_at_end(entry);
+            let p0 = sink.fn_param(f, 0);
+            let one = sink.const_int(i32_ty, 1, false);
+            let sum = sink.build_int_binop(IntegerOp::Add, p0, one, "sum");
+            sink.build_ret(sum);
+        }
+        sink.end_module();
+        sink.emit_artifact(CguArtifactKind::Flbc)
+            .expect("emit .flbc bitcode artifact")
+    }
+
+    fn find_bcanalyzer(engine: &LlvmBuilderEngine) -> Option<PathBuf> {
+        if let Ok(opt_path) = engine.resolve_opt_binary()
+            && let Some(bin_dir) = opt_path.parent()
+        {
+            let sibling = bin_dir.join("llvm-bcanalyzer");
+            if sibling.is_file() {
+                return Some(sibling);
+            }
+        }
+        let path_env = std::env::var_os("PATH")?;
+        for dir in std::env::split_paths(&path_env) {
+            let p = dir.join("llvm-bcanalyzer");
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn thinlto_flbc_emits_globalval_summary_block_and_module_hash_deterministically() {
+        let engine =
+            LlvmBuilderEngine::discover_default().expect("host libLLVM must load via dlopen");
+
+        // Plain non-LTO bitcode has NO GLOBALVAL_SUMMARY_BLOCK or MODULE_CODE_HASH.
+        let plain_bc = emit_simple_bitcode(engine, FcuOptLevel::O2, LtoMode::None, false);
+        assert!(plain_bc.starts_with(b"BC\xc0\xde"));
+        assert!(
+            !bitcode_has_thinlto_summary_and_hash(&plain_bc),
+            "plain bitcode without ThinLTO must not claim to carry GLOBALVAL_SUMMARY_BLOCK"
+        );
+
+        // ThinLTO -O2 and -O3 `.flbc` MUST carry GLOBALVAL_SUMMARY_BLOCK + HASH and be deterministic.
+        for opt_level in [FcuOptLevel::O2, FcuOptLevel::O3] {
+            let bc1 = emit_simple_bitcode(engine, opt_level, LtoMode::ThinLto, false);
+            let bc2 = emit_simple_bitcode(engine, opt_level, LtoMode::ThinLto, false);
+            assert!(bc1.starts_with(b"BC\xc0\xde"));
+            assert_eq!(
+                bc1, bc2,
+                "ThinLTO bitcode emission must be byte-deterministic at {opt_level:?}"
+            );
+            assert!(
+                bitcode_has_thinlto_summary_and_hash(&bc1),
+                "ThinLTO bitcode at {opt_level:?} must contain GLOBALVAL_SUMMARY_BLOCK and HASH"
+            );
+
+            // Cross-check against real `llvm-bcanalyzer -dump` when available on host.
+            if let Some(bcanalyzer) = find_bcanalyzer(engine) {
+                let mut child = Command::new(&bcanalyzer)
+                    .arg("-dump")
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::piped())
+                    .stderr(std::process::Stdio::piped())
+                    .spawn()
+                    .expect("spawn llvm-bcanalyzer");
+                use std::io::Write;
+                child
+                    .stdin
+                    .as_mut()
+                    .unwrap()
+                    .write_all(&bc1)
+                    .expect("write bitcode to llvm-bcanalyzer");
+                let out = child.wait_with_output().expect("wait for llvm-bcanalyzer");
+                assert!(
+                    out.status.success(),
+                    "llvm-bcanalyzer failed: {}",
+                    String::from_utf8_lossy(&out.stderr)
+                );
+                let dump = String::from_utf8_lossy(&out.stdout);
+                assert!(
+                    dump.contains("<GLOBALVAL_SUMMARY_BLOCK "),
+                    "llvm-bcanalyzer dump must contain GLOBALVAL_SUMMARY_BLOCK"
+                );
+                assert!(
+                    dump.contains("<HASH op0="),
+                    "llvm-bcanalyzer dump must contain MODULE_CODE_HASH"
+                );
+            }
+        }
+
+        // Empty module under ThinLTO also emits GLOBALVAL_SUMMARY_BLOCK + HASH cleanly.
+        let empty_bc = emit_simple_bitcode(engine, FcuOptLevel::O2, LtoMode::ThinLto, true);
+        assert!(
+            bitcode_has_thinlto_summary_and_hash(&empty_bc),
+            "empty ThinLTO module must still carry GLOBALVAL_SUMMARY_BLOCK and HASH"
+        );
+    }
+
+    #[test]
+    fn bitstream_summary_validator_handles_invalid_inputs_without_panicking() {
+        assert!(!bitcode_has_thinlto_summary_and_hash(b""));
+        assert!(!bitcode_has_thinlto_summary_and_hash(b"ELF\x7f"));
+        assert!(!bitcode_has_thinlto_summary_and_hash(b"BC\xc0\xde"));
+        assert!(!bitcode_has_thinlto_summary_and_hash(
+            b"BC\xc0\xde\xff\xff\xff\xff\xff"
+        ));
+        assert!(!bitcode_has_thinlto_summary_and_hash(&[
+            0xDE, 0xC0, 0x17, 0x0B, 0, 0, 0, 0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0,
+            0, 0, 0
+        ]));
     }
 }

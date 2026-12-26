@@ -28,11 +28,19 @@ use fcu_iir::{
 };
 use flurry_hash::{Sha256, hex_encode};
 
-use super::llvm_capi_builder::{LlvmBuilderEngine, LlvmBuilderOptions, LlvmCapiBuilderSink};
+use super::llvm_capi_builder::{
+    LlvmBuilderEngine, LlvmBuilderOptions, LlvmCapiBuilderSink,
+    bitcode_has_thinlto_summary_and_hash,
+};
 use super::tools::{
     ArtifactKind, TargetLayout, TargetTripleInfo, Toolchain, memory_bounded_workers,
     release_allocator_pages, validate_artifact_bytes,
 };
+
+/// Salt XORed into `CguPlannerConfig::compiler_codegen_abi` for ThinLTO `.flbc` builds so
+/// pre-existing summary-less `.flbc` disk cache entries are invalidated cleanly while
+/// `-O0`/`-O1` `.flobj` caches remain warm.
+pub const THINLTO_SUMMARY_ABI_SALT: u32 = 0x544C_0001;
 
 // ── Configuration & Output Reports ───────────────────────────────────────────
 
@@ -122,8 +130,15 @@ impl FcuCodegenConfig {
         } else {
             self.lto_mode
         };
+        let compiler_codegen_abi = if lto_mode == LtoMode::ThinLto
+            && matches!(self.opt_level, FcuOptLevel::O2 | FcuOptLevel::O3)
+        {
+            COMPILER_CODEGEN_ABI_VERSION ^ THINLTO_SUMMARY_ABI_SALT
+        } else {
+            COMPILER_CODEGEN_ABI_VERSION
+        };
         Ok(CguPlannerConfig {
-            compiler_codegen_abi: COMPILER_CODEGEN_ABI_VERSION,
+            compiler_codegen_abi,
             llvm_major_version: engine.llvm_major_version(),
             target: TargetConfig {
                 triple: target.triple,
@@ -387,6 +402,9 @@ fn validate_cached_cgu_file(path: &Path, kind: CguArtifactKind) -> Option<usize>
         CguArtifactKind::Flbc => ArtifactKind::LlvmBitcode,
     };
     validate_artifact_bytes(&bytes, "cached CGU", art_kind).ok()?;
+    if kind == CguArtifactKind::Flbc && !bitcode_has_thinlto_summary_and_hash(&bytes) {
+        return None;
+    }
     Some(bytes.len())
 }
 
@@ -1364,4 +1382,81 @@ fn is_cross_unix_target(triple: Option<&str>) -> Option<(&str, bool)> {
         return Some(("aarch64", false));
     }
     None
+}
+
+#[cfg(test)]
+mod thinlto_cache_tests {
+    use super::*;
+    use fcu_iir::{CallConv, LlvmBuilderSink, LlvmTypeDesc};
+
+    #[test]
+    fn planner_config_salts_thinlto_abi_to_invalidate_summaryless_flbc_caches() {
+        let engine =
+            LlvmBuilderEngine::discover_default().expect("host libLLVM must load via dlopen");
+        let o0 = FcuCodegenConfig::fast_debug(1)
+            .planner_config(engine)
+            .expect("o0 planner config");
+        let o2 = FcuCodegenConfig::release_thinlto(FcuOptLevel::O2, 1)
+            .planner_config(engine)
+            .expect("o2 thinlto planner config");
+        let o3 = FcuCodegenConfig::release_thinlto(FcuOptLevel::O3, 1)
+            .planner_config(engine)
+            .expect("o3 thinlto planner config");
+
+        assert_eq!(o0.compiler_codegen_abi, COMPILER_CODEGEN_ABI_VERSION);
+        assert_eq!(
+            o2.compiler_codegen_abi,
+            COMPILER_CODEGEN_ABI_VERSION ^ THINLTO_SUMMARY_ABI_SALT
+        );
+        assert_eq!(o2.compiler_codegen_abi, o3.compiler_codegen_abi);
+        assert_ne!(o0.compiler_codegen_abi, o2.compiler_codegen_abi);
+    }
+
+    #[test]
+    fn cached_flbc_validator_rejects_summaryless_bitcode_and_accepts_thinlto_summary() {
+        let engine =
+            LlvmBuilderEngine::discover_default().expect("host libLLVM must load via dlopen");
+        let triple = engine.default_target_triple().expect("default triple");
+        let layout = engine.probe_layout(&triple).expect("target layout");
+
+        let emit = |lto_mode: LtoMode| -> Vec<u8> {
+            let mut sink = LlvmCapiBuilderSink::new(
+                engine,
+                LlvmBuilderOptions::new(layout.clone(), FcuOptLevel::O2, lto_mode),
+            );
+            sink.begin_module("cache_validation_probe", &triple);
+            let i32_ty = sink.define_type(LlvmTypeDesc::Int(32));
+            let f = sink.define_fn("probe", CallConv::C, &[], i32_ty);
+            let bb = sink.append_block(f, "entry");
+            sink.position_at_end(bb);
+            let v = sink.const_int(i32_ty, 7, false);
+            sink.build_ret(v);
+            sink.end_module();
+            sink.emit_artifact(CguArtifactKind::Flbc)
+                .expect("emit bitcode")
+        };
+
+        let plain_bc = emit(LtoMode::None);
+        let thin_bc = emit(LtoMode::ThinLto);
+
+        let dir =
+            std::env::temp_dir().join(format!("luna_thinlto_cache_val_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("mkdir");
+        let plain_path = dir.join("plain.flbc");
+        let thin_path = dir.join("thin.flbc");
+        std::fs::write(&plain_path, &plain_bc).expect("write plain");
+        std::fs::write(&thin_path, &thin_bc).expect("write thin");
+
+        assert!(
+            validate_cached_cgu_file(&plain_path, CguArtifactKind::Flbc).is_none(),
+            "summary-less .flbc must be rejected as a cache miss"
+        );
+        assert_eq!(
+            validate_cached_cgu_file(&thin_path, CguArtifactKind::Flbc),
+            Some(thin_bc.len()),
+            "ThinLTO .flbc with GLOBALVAL_SUMMARY_BLOCK + HASH must validate as cache hit"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
