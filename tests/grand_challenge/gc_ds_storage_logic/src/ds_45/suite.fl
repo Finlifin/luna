@@ -1,0 +1,394 @@
+use ds_45.{BufferedTree, Change, MergeDelta, PageErr, PageFrame, PageHandle}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+fn add(old: ?u64, d: u64) -> u64 {
+    let x? = old else { return d; }
+    x.wrapping_add(d)
+}
+
+pure comptime fn reference() -> u64 {
+    var sum = 0u64;
+    for i in 0u64..96u64 {
+        continue while i % 6u64 == 0u64;
+        let delta = if i % 3u64 == 0u64 { 7u64 } else { 0u64 }
+        sum += (i + 1u64) * (i + 1u64 + delta);
+    }
+    sum
+}
+
+pub const EXPECTED: u64 = reference();
+
+fn exercise() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let tree =
+        BufferedTree<.A = A, .allocator = alloc>.try_new(4usize, 128usize)! {
+            PageErr.InvalidOrder => unreachable(),
+            PageErr.DiskFull { needed: _, limit: _ } => unreachable(),
+            PageErr.Checksum { page: _ } => unreachable(),
+            PageErr.Malformed { page: _ } => unreachable(),
+        }!;
+    let expected = Array<?u64, 96>.from_repeat(null);
+    for i in 0usize..144usize {
+        let k = when {
+            i < 96usize => i,
+            i < 128usize => 3usize * (i - 96usize),
+            else => 6usize * (i - 128usize),
+        }
+        let change: Change = when {
+            i < 96usize => .upsert(i.as(u64) + 1u64),
+            i < 128usize => .add_delta(7u64),
+            else => .delete,
+        }
+        let before = tree.pages();
+        let step = tree.try_write(k.as(u32), change)# {
+            MergeDelta(old, d) => add(old, d),
+        }
+        step! {
+            PageErr.InvalidOrder => unreachable(),
+            PageErr.DiskFull { needed: _, limit: _ } => unreachable(),
+            PageErr.Checksum { page: _ } => unreachable(),
+            PageErr.Malformed { page: _ } => unreachable(),
+        }! {
+            _ as e => {
+                assert(tree.pages() == before and tree.verify_invariants());
+                for j in 0usize..96usize {
+                    let found = tree.get(j.as(u32))# {
+                        MergeDelta(old, d) => add(old, d),
+                    }
+                    assert(found == expected[j].*);
+                }
+                return error e;
+            },
+        }
+        expected[k].* = when {
+            i < 96usize => i.as(u64) + 1u64,
+            i < 128usize => k.as(u64) + 8u64,
+            else => null,
+        }
+        assert(tree.verify_invariants());
+    }
+    assert(tree.height() >= 3usize and tree.max_cascade() >= 2usize);
+    assert(Type.size_of(PageHandle<tree.ref, .A = A, .allocator = alloc>) == 4usize);
+    var buffered = 0usize;
+    for i in 0usize..tree.pages() {
+        let h = tree.page<tree.ref>(i).unwrap();
+        buffered += tree.buffered<tree.ref>(h);
+    }
+    assert(buffered > 0usize);
+    let disk = Vec<PageFrame, .A = A, .allocator = alloc>.try_with_capacity(tree.pages())!;
+    for i in 0usize..tree.pages() {
+        disk.try_push(PageFrame.blank())!;
+    }
+    let stored = tree.checkpoint(disk.as_slice()).unwrap();
+    assert(stored == tree.pages());
+    let loaded = BufferedTree<.A = A, .allocator = alloc>.try_restore(disk.as_slice(), 128usize)! {
+        PageErr.InvalidOrder => unreachable(),
+        PageErr.DiskFull { needed: _, limit: _ } => unreachable(),
+        PageErr.Checksum { page: _ } => unreachable(),
+        PageErr.Malformed { page: _ } => unreachable(),
+    }! {
+        _ as e => {
+            assert(tree.verify_invariants());
+            for i in 0usize..disk.len() {
+                disk[i].check(i).unwrap();
+            }
+            return error e;
+        },
+    }
+    assert(loaded.verify_invariants() and loaded.pages() == tree.pages());
+    var sum = 0u64;
+    for i in 0usize..96usize {
+        let found = loaded.get(i.as(u32))# {
+            MergeDelta(old, d) => add(old, d),
+        }
+        assert(found == expected[i].*);
+        if found != null {
+            sum += (i.as(u64) + 1u64) * found;
+        }
+    }
+    sum
+}
+
+struct Fixture {}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(exercise<A, allocator>())
+    }
+}
+
+pub fn run() -> u64 {
+    let scratch = scratch_bytes(524288usize);
+    assert(check_allocators(Fixture, scratch.as_slice()).unwrap() > 0usize);
+    let failure = check_oracle(Actual, Flat, Command, State, .label = "DS-45", .seed = 45u64).unwrap();
+    assert(failure matches null);
+    let value: u64 = Fixture.run();
+    assert(value == EXPECTED);
+    value
+}
+
+test checkpoint_after_cascade {
+    assert(Type.size_of(PageFrame) == 4096usize and Type.align_of(PageFrame) == 1usize);
+    assert(run() == EXPECTED);
+}
+
+struct Command {
+    slot: usize,
+    change: Change,
+}
+
+fn key(i: usize) -> u32 = if i == 95usize { u32.MAX } else { i.as(u32) }
+
+impl Draw for Command {
+    fn draw() -> #Random !TestErr Self {
+        let slot = Random()#.as(usize) % 96usize;
+        let d = Random()# % 100u64;
+        let action = Random()# % 4u64;
+        let change: Change = when {
+            action == 0u64 => .delete,
+            action == 1u64 => .upsert(d),
+            else => .add_delta(d),
+        }
+        Self { slot: slot, change: change }
+    }
+}
+
+struct State {
+    values: Array<?u64, 96>,
+}
+
+derive Clone, Copy, Eq for State;
+
+impl State {
+    fn empty() -> Self = Self { values: Array<?u64, 96>.from_repeat(null) }
+}
+
+struct Flat {
+    state: State,
+}
+
+impl NaiveOracle<Command, State> for Flat {
+    fn initial() -> Self = Self { state: State.empty() }
+
+    fn apply(*self, c: *Command) -> State {
+        let slot = c.slot.*;
+        let cell = self.state.values[slot];
+        c.change.* match {
+            .upsert(x) => {
+                cell.* = x;
+            },
+            .delete => {
+                cell.* = null;
+            },
+            .add_delta(d) => {
+                if cell.* == null {
+                    cell.* = d;
+                } else {
+                    cell.* = cell.*.unwrap() + d;
+                }
+            },
+        }
+        self.state.*
+    }
+
+    fn verify_invariants(*self) -> bool {
+        for i in 0usize..96usize {
+            let x? = self.state.values[i].* else { continue; }
+            return false while x > 50000u64;
+        }
+        true
+    }
+}
+
+struct Actual {
+    tree: BufferedTree,
+}
+
+impl NaiveOracle<Command, State> for Actual {
+    fn initial() -> Self = Self { tree: BufferedTree.new(4usize, 128usize).unwrap() }
+
+    fn apply(*self, c: *Command) -> State {
+        let step = self.tree.write(key(c.slot.*), c.change.*)# {
+            MergeDelta(x, d) => add(x, d),
+        }
+        step.unwrap();
+        let result = State.empty();
+        for i in 0usize..96usize {
+            let v = self.tree.get(key(i))# {
+                MergeDelta(x, d) => add(x, d),
+            }
+            result.values[i].* = v;
+        }
+        result
+    }
+
+    fn verify_invariants(*self) -> bool = self.tree.verify_invariants();
+}
+
+fn put(tree: *BufferedTree, k: u32, change: Change) -> !PageErr void
+where
+    outcomes tree.write_effect(DefaultAllocator.default),
+{
+    tree.write(k, change)# {
+        MergeDelta(x, d) => add(x, d),
+    }
+}
+
+fn disk(n: usize) -> Vec<PageFrame> {
+    let frames = Vec<PageFrame>.with_capacity(n);
+    for i in 0usize..n {
+        frames.push(PageFrame.blank());
+    }
+    frames
+}
+
+test disk_full_mid_batch_is_atomic {
+    let tree = BufferedTree.new(4usize, 4usize).unwrap();
+    for i in 0u32..32u32 {
+        put(tree.ref, i, .upsert(i.as(u64))).unwrap();
+    }
+    assert(tree.pages() == 3usize and tree.height() == 2usize);
+    let before = disk(3usize);
+    let after = disk(3usize);
+    let _ = tree.checkpoint(before.as_slice()).unwrap();
+
+    -- Two right splits are needed. Only the first sibling fits.
+    let failed = put(tree.ref, 32u32, .upsert(32u64));
+    assert(failed matches error PageErr.DiskFull { needed: 5usize, limit: 4usize });
+    assert(tree.pages() == 3usize and tree.verify_invariants() and tree.flushes() == 0usize);
+    let _ = tree.checkpoint(after.as_slice()).unwrap();
+    for i in 0usize..3usize {
+        let a = before[i].bytes();
+        let b = after[i].bytes();
+        for j in 0usize..4096usize {
+            assert(a[j].* == b[j].*);
+        }
+    }
+    for i in 0u32..33u32 {
+        let value = tree.get(i)# {
+            MergeDelta(x, d) => add(x, d),
+        }
+        if i < 32u32 {
+            assert(value.unwrap() == i.as(u64));
+        } else {
+            assert(value matches null);
+        }
+    }
+    let small = disk(2usize);
+    assert(tree.checkpoint(small.as_slice()) matches error PageErr.DiskFull { needed: 3usize, limit: 2usize });
+    assert(small[0usize].magic.* == 0u32);
+    let retry = BufferedTree.restore(after.as_slice(), 12usize).unwrap();
+    put(retry.ref, 32u32, .upsert(32u64)).unwrap();
+    assert(retry.pages() == 5usize and retry.verify_invariants() and retry.flushes() == 1usize);
+}
+
+struct CatchPage {}
+
+impl HandleError<PageErr, ?usize> for CatchPage {
+    fn handle_error(*self, e: PageErr) -> ?usize {
+        e match {
+            .Checksum { page: i } => i,
+            _ => unreachable(),
+        }
+    }
+}
+
+const CATCH_PAGE: CatchPage = CatchPage {}
+
+fn recover(disk: Slice<PageFrame>) -> !PageErr ?usize {
+    let _ = BufferedTree.restore(disk, 64usize)!;
+    null
+}
+
+test invalid_pages_and_noncanonical_padding {
+    assert(Type.size_of(CatchPage) == 0usize);
+    let tree = BufferedTree.new(4usize, 12usize).unwrap();
+    for i in 0u32..18u32 {
+        put(tree.ref, i, .upsert(i.as(u64))).unwrap();
+    }
+    let frames = disk(3usize);
+    let _ = tree.checkpoint(frames.as_slice()).unwrap();
+    let bytes = frames[1usize].bytes();
+    bytes[148usize].* = 42u8;
+    let page = recover(frames.as_slice()).use(CATCH_PAGE)!;
+    assert(page.unwrap() == 1usize);
+    let _ = tree.checkpoint(frames.as_slice()).unwrap();
+    bytes[4091usize].* = 1u8;
+    frames[1usize].seal();
+    assert(BufferedTree.restore(frames.as_slice(), 12usize) matches error PageErr.Malformed { page: 1usize });
+    let _ = tree.checkpoint(frames.as_slice()).unwrap();
+    frames[2usize].write_edge(1usize, 8u32, 0u32);
+    frames[2usize].seal();
+    assert(BufferedTree.restore(frames.as_slice(), 12usize) matches error PageErr.Malformed { page: 2usize });
+    assert(BufferedTree.new(3usize, 1usize) matches error PageErr.InvalidOrder);
+    assert(BufferedTree.new(15usize, 0usize) matches error PageErr.DiskFull { needed: 1usize, limit: 0usize });
+}
+
+fn decimal(old: ?u64, d: u64) -> u64 {
+    let x? = old else { return d; }
+    x * 10u64 + d
+}
+
+test custom_delta_order_after_recovery {
+    let tree = BufferedTree.new(4usize, 128usize).unwrap();
+    for i in 0u32..96u32 {
+        put(tree.ref, i, .upsert(i.as(u64))).unwrap();
+    }
+    for i in 0u64..12u64 {
+        let change: Change = if i == 3u64 { .delete } else { .add_delta(i % 10u64) }
+        let step = tree.write(u32.MAX, change)# {
+            MergeDelta(x, d) => decimal(x, d),
+        }
+        step.unwrap();
+
+        -- Force the oldest updates below the root between later edits.
+        for j in 0u32..9u32 {
+            let step = tree.write(90u32 + j, .upsert(i))# {
+                MergeDelta(x, d) => decimal(x, d),
+            }
+            step.unwrap();
+        }
+        assert(tree.verify_invariants());
+    }
+    let frames = disk(tree.pages());
+    let _ = tree.checkpoint(frames.as_slice()).unwrap();
+    let restored = BufferedTree.restore(frames.as_slice(), 128usize).unwrap();
+    let value = restored.get(u32.MAX)# {
+        MergeDelta(x, d) => decimal(x, d),
+    }
+    assert(value.unwrap() == 45678901u64);
+}
+
+test largest_leaf_and_root_growth_failure {
+    let t = BufferedTree.new(15usize, 2usize).unwrap();
+    for i in 0u32..225u32 {
+        put(t.ref, i, .upsert(i.as(u64))).unwrap();
+    }
+    let frames = disk(1usize);
+    let _ = t.checkpoint(frames.as_slice()).unwrap();
+    let written = frames[0usize].bytes();
+    assert(written[0usize].* == 66u8 and written[1usize].* == 84u8 and written[2usize].* == 69u8 and written[3usize].* == 49u8);
+    assert(written[24usize].* == 225u8 and written[25usize].* == 0u8);
+    assert(written[3732usize].* == 224u8 and written[3740usize].* == 224u8);
+    let restored = BufferedTree.restore(frames.as_slice(), 2usize).unwrap();
+    let failed = put(restored.ref, u32.MAX, .upsert(0x0102030405060708u64));
+    assert(failed matches error PageErr.DiskFull { needed: 3usize, limit: 2usize });
+    assert(restored.pages() == 1usize and restored.verify_invariants());
+    let absent = restored.get(u32.MAX)# {
+        MergeDelta(old, d) => add(old, d),
+    }
+    assert(absent matches null);
+    put(restored.ref, 0u32, .upsert(0x0102030405060708u64)).unwrap();
+    let _ = restored.checkpoint(frames.as_slice()).unwrap();
+    let changed = frames[0usize].bytes();
+    for i in 0usize..8usize {
+        assert(changed[156usize + i].* == 8u8 - i.as(u8));
+    }
+}
