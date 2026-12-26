@@ -635,7 +635,10 @@ impl Vm {
             let value = self.slots.read(at)!;
             return self.arena.freeze_to_term(pool, value, TermId.ty_integer, .local = self.pool_local.*);
         }
-        return self.specialize(f, term) while tag == RawTermTag.function;
+        -- A quoted body can refer to a splice's captured result type.
+        -- Resolve that binder from its sealed code witness on replay,
+        -- never by freezing the generator's code value as ordinary data.
+        return self.specialize(f, term) while (tag matches .function or .contextual_code);
 
         if luna_pool.data_is_term(tag) {
             let inner = TermId.from_raw(pool.data_of(term)).ok_or(ComptimeErr.InvalidBody)!;
