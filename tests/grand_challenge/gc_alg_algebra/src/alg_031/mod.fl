@@ -1,0 +1,121 @@
+use std.mem.deliver_domain_alloc;
+use std.prelude.*;
+use transform.{TILE, accumulate}
+
+pub use decimal.{multiply, try_multiply}
+pub use suite.{EXPECTED, run}
+
+pub enum ConvolutionErr {
+    CoefficientRange,
+    InvalidInteger,
+}
+
+derive Clone, Copy, Eq, Debug for ConvolutionErr;
+
+pub const LIMIT: i128 = 100000000000000000000000000i128;
+
+pub fn convolve(a: Slice<i64>, b: Slice<i64>) -> !DecideAllocErr(allocator) !ConvolutionErr Vec<i128, .A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    deliver_domain_alloc<allocator>(ConvolutionErr, try_convolve<.A = A, .allocator = allocator>(a, b))
+}
+
+pub fn try_convolve(a: Slice<i64>, b: Slice<i64>) -> ![AllocErr, ConvolutionErr] Vec<i128, .A = A, .allocator = allocator>
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    let wide = accumulate<A, allocator>(a, b, TILE)!;
+    let output = Vec<i128, .A = A, .allocator = allocator>.try_with_capacity(wide.len())!;
+    for i in 0usize..wide.len() {
+        output.try_push(wide[i].narrow(LIMIT).ok_or(ConvolutionErr.CoefficientRange)!)!;
+    }
+    output
+}
+
+test polynomial {
+    let a: Array<i64, 5> = [1, -2, 3, 4, 5];
+    let b: Array<i64, 4> = [2, 3, -1, 2];
+    let result = convolve(a.as_slice(), b.as_slice()).unwrap();
+    assert(result.len() == 8usize);
+    for i in 0usize..8usize {
+        var value = 0i128;
+        for j in 0usize..5usize {
+            if i >= j and i - j < 4usize {
+                value += a[j].*.as(i128) * b[i - j].*.as(i128);
+            }
+        }
+        assert(result[i].* == value);
+    }
+}
+
+test exact_centered_limit {
+    let a: Array<i64, 1> = [10000000000000];
+    let b: Array<i64, 2> = [-10000000000000, 10000000000000];
+    let result = convolve(a.as_slice(), b.as_slice()).unwrap();
+    assert(result[0usize].* == -LIMIT and result[1usize].* == LIMIT);
+    let empty = convolve(Slice<i64>.empty(), b.as_slice()).unwrap();
+    assert(empty.len() == 0usize);
+    let extreme: Array<i64, 1> = [i64.MIN];
+    let one: Array<i64, 1> = [1];
+    let exact = convolve(extreme.as_slice(), one.as_slice()).unwrap();
+    assert(exact[0usize].* == i64.MIN.as(i128));
+    assert(convolve(extreme.as_slice(), extreme.as_slice()) matches error ConvolutionErr.CoefficientRange);
+
+    -- The product of all three primes is zero in each field. The
+    -- signed limb path must still signal a coefficient outside range.
+    let pq: Array<i64, 1> = [998244353i64 * 1004535809i64];
+    let r: Array<i64, 1> = [469762049];
+    assert(convolve(pq.as_slice(), r.as_slice()) matches error ConvolutionErr.CoefficientRange);
+}
+
+test split_limbs_and_tile_boundaries {
+    let a = Array<i64, 16>.from_repeat(7000000000000i64);
+    let b = Array<i64, 16>.from_fn(|i| if i % 2usize == 0usize { -7000000000000i64 } else { 7000000000000i64 });
+    let result = convolve(a.as_slice(), b.as_slice()).unwrap();
+    let tiled = accumulate<DefaultAllocator, DefaultAllocator.default>(a.as_slice(), b.as_slice(), 5usize).unwrap();
+    assert(result.len() == 31usize and tiled.len() == result.len());
+    for i in 0usize..result.len() {
+        var expected = 0i128;
+        for j in 0usize..16usize {
+            if i >= j and i - j < 16usize {
+                expected += a[j].*.as(i128) * b[i - j].*.as(i128);
+            }
+        }
+        assert(result[i].* == expected and tiled[i].narrow(LIMIT).unwrap() == expected);
+    }
+}
+
+test large_triangle {
+    let poly = Vec<i64>.with_capacity(2049usize);
+    for i in 0usize..2049usize {
+        poly.push(1i64);
+    }
+    let result = convolve(poly.as_slice(), poly.as_slice()).unwrap();
+    assert(result.len() == 4097usize);
+    for i in 0usize..result.len() {
+        let expected = (i + 1usize).min(result.len() - i);
+        assert(result[i].* == expected.as(i128));
+    }
+}
+
+-- (1 + 2x + ... + (TILE+1)x^TILE) (1-x). The two products
+-- must overlap at index TILE after a full 2^21 transform.
+test full_transform_and_tile_overlap {
+    let size = 1048577usize;
+    let a = Vec<i64>.with_capacity(size);
+    for i in 0usize..size {
+        a.push(i.as(i64) + 1i64);
+    }
+    let b: Array<i64, 2> = [1, -1];
+    let result = convolve(a.as_slice(), b.as_slice()).unwrap();
+    assert(result.len() == size + 1usize);
+    for i in 0usize..size {
+        assert(result[i].* == 1i128);
+    }
+    assert(result[size].* == -1048577i128);
+}
