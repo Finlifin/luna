@@ -456,24 +456,28 @@ impl Vm {
             and hit.impl_prefix.*.as(usize) == f.impl_prefix;
         let n = pool.extra_word(instance, 1usize).ok_or(ComptimeErr.InvalidBody)!.as(usize);
         return error ComptimeErr.InvalidBody while n + 2usize != pool.extra_slice(instance).len_usize();
-        var args = Vec<TypeRef>.with_capacity(n);
+        var small = Array<TypeRef, 4usize>.from_repeat(TypeRef.pure_core(TermId.ty_void));
+        let inline_args = small.as_slice();
+        var spill = Vec<TypeRef>.new();
+        if n > inline_args.len() { spill.reserve(n); }
         for j in 0usize..n {
-            let t =
-                TermId
-                    .from_raw(pool.extra_word(instance, j + 2usize).unwrap())
-                    .ok_or(ComptimeErr.InvalidBody)!;
+            let t = TermId.from_raw(pool.extra_word(instance, j + 2usize).unwrap()).ok_or(ComptimeErr.InvalidBody)!;
             return error ComptimeErr.InvalidBody while not pool.contains(t);
-            args.push(TypeRef.pure_core(t));
+            if n <= inline_args.len() {
+                inline_args[j].* = TypeRef.pure_core(t);
+            } else {
+                spill.push(TypeRef.pure_core(t));
+            }
         }
+        let args = if n <= inline_args.len() { inline_args.slice(0usize, n).unwrap() } else { spill.as_slice() }
 
         -- The lexical impl and the method both number their first
         -- parameter zero. Instantiate each at its own binder depth.
         let actual = if f.impl_prefix == 0usize {
-            pool.subst_term(term, args.as_slice(), .local = self.pool_local.*)
+            pool.subst_term(term, args, .local = self.pool_local.*)
         } else {
-            let all = args.as_slice();
-            let parent = all.slice(0usize, f.impl_prefix).ok_or(ComptimeErr.InvalidBody)!;
-            let local = all.slice(f.impl_prefix, n).ok_or(ComptimeErr.InvalidBody)!;
+            let parent = args.slice(0usize, f.impl_prefix).ok_or(ComptimeErr.InvalidBody)!;
+            let local = args.slice(f.impl_prefix, n).ok_or(ComptimeErr.InvalidBody)!;
             let inner =
                 pool.try_instantiate(TypeRef.pure_core(term), parent, .under = 1u32, .local = self.pool_local.*).unwrap();
             pool.try_instantiate(inner, local, .local = self.pool_local.*).unwrap()
@@ -620,16 +624,16 @@ impl Vm {
         depth: u32,
     ) -> #[comptime_host_observe, comptime_side_effect] !ComptimeErr TermId {
         let pool = self.pool.*;
-        return error ComptimeErr.InvalidBody while not pool.contains(term);
+        let row = pool.row_info(term).ok_or(ComptimeErr.InvalidBody)!;
         return error ComptimeErr.CallDepthExceeded while depth >= 128u32;
 
-        let tag = pool.tag_of(term);
+        let tag = row.tag;
         return term while tag == RawTermTag.primitive;
         self.tick()!;
         return self.bound_operand(f, term) while (tag matches .bound or .bound_large);
         if tag == RawTermTag.rigid_value {
             return term while self.structural.* and self.depth.* == 1u32;
-            let slot = pool.data_of(term).as(usize);
+            let slot = row.data.as(usize);
             let at = f.base + slot;
             return error ComptimeErr.InvalidBody while at >= self.slots.cells.len();
             let value = self.slots.read(at)!;
@@ -641,66 +645,77 @@ impl Vm {
         return self.specialize(f, term) while (tag matches .function or .contextual_code);
 
         if luna_pool.data_is_term(tag) {
-            let inner = TermId.from_raw(pool.data_of(term)).ok_or(ComptimeErr.InvalidBody)!;
+            let inner = TermId.from_raw(row.data).ok_or(ComptimeErr.InvalidBody)!;
             let closed = self.resolve_operand(f, inner, depth + 1u32)#!;
             return term while closed == inner;
 
             return pool.alloc_term(tag, closed.raw_u32(), .local = self.pool_local.*);
         }
-        let count = pool.extra_slice(term).len_usize();
+        let count = row.len.as(usize);
         return term while count == 0usize;
 
-        var words = Vec<u32>.new();
+        -- Walk the relocated payload once in operand order. Never cache the
+        -- resolved words, which may depend on slots or perform host calls.
+        var small = Array<u32, 8usize>.from_repeat(0u32);
+        let local = small.as_slice();
+        var spill = Vec<u32>.new();
+        let words = if count <= local.len() {
+            local.slice(0usize, count).unwrap()
+        } else {
+            spill.reserve(count);
+            for _ in 0usize..count { spill.push(0u32); }
+            spill.as_slice()
+        }
+        return error ComptimeErr.InvalidBody while pool.copy_extra_words(term, row, words) != count;
+        var roles = luna_pool.Roles.new(tag);
         var changed = false;
         for i in 0usize..count {
-            let raw = pool.extra_word(term, i).ok_or(ComptimeErr.InvalidBody)!;
-
-            if pool.extra_is_term(term, i) {
-                let child = TermId.from_raw(raw).ok_or(ComptimeErr.InvalidBody)!;
-                let closed = self.resolve_operand(f, child, depth + 1u32)#!;
-                changed = changed or child != closed;
-                words.push(closed.raw_u32());
-            } else {
-                words.push(raw);
+            let raw = words[i].*;
+            continue while roles.step(i, raw) != .term;
+            let child = TermId.from_raw(raw).ok_or(ComptimeErr.InvalidBody)!;
+            let closed = self.resolve_operand(f, child, depth + 1u32)#!;
+            if child != closed {
+                words[i].* = closed.raw_u32();
+                changed = true;
             }
         }
 
         if tag == RawTermTag.field_type {
             return error ComptimeErr.InvalidBody while count != 2usize;
-            let owner_ty = TermId.from_raw(words.get(0usize).unwrap()).ok_or(ComptimeErr.InvalidBody)!;
-            let index_term = TermId.from_raw(words.get(1usize).unwrap()).ok_or(ComptimeErr.InvalidBody)!;
+            let owner_ty = TermId.from_raw(words[0usize].*).ok_or(ComptimeErr.InvalidBody)!;
+            let index_term = TermId.from_raw(words[1usize].*).ok_or(ComptimeErr.InvalidBody)!;
             return self.resolve_field_type(owner_ty, index_term);
         }
 
         if tag != RawTermTag.comptime_call {
             return term while not changed;
-            return pool.intern(tag, 0u32, words.as_slice(), .local = self.pool_local.*);
+            return pool.intern(tag, 0u32, words, .local = self.pool_local.*);
         }
 
         return error ComptimeErr.InvalidBody while count < 4usize;
-        let decl = DeclId.new(words.get(0usize).unwrap()).ok_or(ComptimeErr.InvalidBody)!;
-        let domain = TermId.from_raw(words.get(1usize).unwrap()).ok_or(ComptimeErr.InvalidBody)!;
-        let params = words.get(2usize).unwrap().as(usize);
-        let args = words.get(3usize).unwrap().as(usize);
+        let decl = DeclId.new(words[0usize].*).ok_or(ComptimeErr.InvalidBody)!;
+        let domain = TermId.from_raw(words[1usize].*).ok_or(ComptimeErr.InvalidBody)!;
+        let params = words[2usize].*.as(usize);
+        let args = words[3usize].*.as(usize);
         return error ComptimeErr.InvalidBody while count != 4usize + params + args;
 
         var instance: ?TermId = null;
         if params > 0usize {
-            var bindings = Vec<u32>.new();
+            var bindings = Vec<u32>.with_capacity(params + 2usize);
             bindings.push(decl.raw_u32());
             bindings.push(params.as(u32));
 
             for i in 0usize..params {
-                bindings.push(words.get(4usize + i).unwrap());
+                bindings.push(words[4usize + i].*);
             }
 
             instance = pool.intern(RawTermTag.val_fn, 0u32, bindings.as_slice(), .local = self.pool_local.*);
         }
-        var values = Vec<ComptimeVal>.new();
+        var values = Vec<ComptimeVal>.with_capacity(args);
 
         for i in 0usize..args {
             let item =
-                TermId.from_raw(words.get(4usize + params + i).unwrap()).ok_or(ComptimeErr.InvalidBody)!;
+                TermId.from_raw(words[4usize + params + i].*).ok_or(ComptimeErr.InvalidBody)!;
             values.push(ComptimeVal.from_term_id(item));
         }
 
@@ -878,10 +893,23 @@ impl Vm {
         if luna_pool.data_is_term(row.tag) {
             return self.scan_dynamic(TermId.from_raw(row.data)?, depth + 1u32);
         }
+        let n = row.len.as(usize);
+        return false while n == 0usize;
+        var small = Array<u32, 8usize>.from_repeat(0u32);
+        let local = small.as_slice();
+        let buffered = n <= local.len() and pool.copy_extra_words(id, row, local) == n;
+        var roles = luna_pool.Roles.new(row.tag);
         var absent: ?bool = false;
-        for i in 0usize..row.len.as(usize) {
-            continue while not pool.extra_is_term(id, i);
-            let raw? = pool.extra_word(id, i) else { absent = null; continue; }
+        for i in 0usize..n {
+            let raw = if buffered {
+                let word = local[i].*;
+                continue while roles.step(i, word) != .term;
+                word
+            } else {
+                continue while not pool.extra_is_term(id, i);
+                let word? = pool.extra_word(id, i) else { absent = null; continue; }
+                word
+            }
             let child? = TermId.from_raw(raw) else { absent = null; continue; }
             let found? = self.scan_dynamic(child, depth + 1u32) else { absent = null; continue; }
             return true while found;
@@ -1235,4 +1263,34 @@ test root_comptime_instance_validates_the_owner_and_substitutes_its_result {
     std.panic.assert(vm.instance_result(other, TermId.ty_type, instance, 0usize) matches error ComptimeErr.InvalidBody);
     std.panic.assert(vm.instance_result(owner, TermId.ty_type, instance, 2usize) matches error ComptimeErr.InvalidBody);
     std.panic.assert(vm.instance_result(owner, TermId.ty_type, invalid, 0usize) matches error ComptimeErr.InvalidBody);
+}
+
+test vm_operand_buffers_revisit_nested_slots_on_both_sides_of_spill {
+    var pool = SemanticPool.new();
+    let slot = pool.alloc_term(.rigid_value, 0u32);
+    let mut_arg = pool.intern(.val_fn, 0u32, [10u32, 1u32, slot.raw_u32()].as_slice());
+    for n in 6usize..8usize {
+        var words = Vec<u32>.new();
+        words.push(9u32);
+        words.push(n.as(u32));
+        for _ in 1usize..n { words.push(TermId.ty_u8.raw_u32()); }
+        words.push(mut_arg.raw_u32());
+        let original = pool.intern(.val_fn, 0u32, words.as_slice());
+        var vm = Vm.new(pool.ref, VmBudget.default_budget());
+        let frame = vm.enter(1usize).unwrap();
+        vm.local(TermId.ty_integer, null).unwrap();
+        std.panic.assert(vm.has_dynamic_tuple_term(original));
+        for k in 0usize..2usize {
+            vm.slots.assign(0usize, ComptimeVal.from_i64(k.as(i64)).unwrap()).unwrap();
+            let value = vm.resolve_operand(frame, original, 0u32)# {
+                comptime_host_observe(_, _) => error ComptimeErr.HostFailed,
+                comptime_side_effect(_) => error ComptimeErr.HostFailed,
+            }
+            let result = value.unwrap();
+            let last = TermId.from_raw(pool.extra_word(result, n + 1usize).unwrap()).unwrap();
+            let expected = if k == 0usize { TermId.val_int_0 } else { TermId.val_int_1 }
+            std.panic.assert_eq(pool.extra_word(last, 2usize), expected.raw_u32());
+            std.panic.assert_eq(pool.extra_word(original, n + 1usize), mut_arg.raw_u32());
+        }
+    }
 }
