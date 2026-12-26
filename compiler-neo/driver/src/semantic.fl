@@ -371,7 +371,7 @@ fn publish_upstream_cache(
     let flimg_path = upstream_flimg_path(cache_dir, tier.key);
     let flimg_merkle = up_fc
         .ref
-        .export_flimg(last_up_pkg, flimg_path.as_str(), .include_all_bodies = true)! {
+        .export_flimg(last_up_pkg, flimg_path.as_str(), .include_all_bodies = true, .durability_fsync = false)! {
         _ => return false,
     }
 
@@ -383,7 +383,7 @@ fn publish_upstream_cache(
 
     -- Keep the original and generated file templates in declaration
     -- order. Every nonempty range has a single deferred source record.
-    var template_words = Vec<u32>.new();
+    var template_words = Vec<u32>.with_capacity(up_files.len() * 256usize);
     for i in 0usize..up_files.len() {
         let range = ranges.get(i).unwrap();
         continue while range.len() == 0u32;
@@ -1673,12 +1673,14 @@ fn process(
             and use_p13_stack
             and codegen_cache.is_inc_eligible_build(cmd, req, opts, project.ref)
     {
-        let active_be = native_pipeline.active_backend(cmd, opts);
-        if codegen_cache.inc_bundle_path(req.cache_dir, project.ref, active_be, opts, req) is bpath? do {
-            let loaded_bundle = codegen_cache.load_inc_bundle(bpath.as_str());
-            inc_ctx_storage.bundle_path = bpath;
-            inc_ctx_storage.bundle = loaded_bundle;
-            has_inc_ctx = true;
+        if upstream_cache_dir.ref is udir? do {
+            let active_be = native_pipeline.active_backend(cmd, opts);
+            if codegen_cache.inc_bundle_path(udir.as_str(), project.ref, active_be, opts, req) is bpath? do {
+                let loaded_bundle = codegen_cache.load_inc_bundle(bpath.as_str());
+                inc_ctx_storage.bundle_path = bpath;
+                inc_ctx_storage.bundle = loaded_bundle;
+                has_inc_ctx = true;
+            }
         }
     }
     let maybe_inc_ctx: ?*codegen_cache.IncrementalContext = if has_inc_ctx {

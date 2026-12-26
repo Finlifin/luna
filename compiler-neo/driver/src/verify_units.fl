@@ -383,6 +383,46 @@ fn certify_exits(
     }
 }
 
+struct AssumptionsSlot {
+    facts: ?luna_resolution.BodyAssumptions = null,
+    diag: ?luna_base.CompilerDiag = null,
+}
+
+struct AssumptionsTask {
+    fc: *Fcu,
+    input: UnitInput,
+    decl: DeclId,
+    slot: *AssumptionsSlot,
+}
+
+unsafe impl std.sync.Send for AssumptionsTask {}
+
+impl AssumptionsTask {
+    fn run(self, worker: usize) {
+        let AssumptionsTask { fc, input, decl, slot } = self;
+        var ok_body = true;
+        do {
+            var pt = PerThread<fc>.new(worker.as(u16));
+            providers.ensure_fn_body(pt.ref, input, decl) match {
+                _! => {},
+                error _ => {
+                    ok_body = false;
+                },
+            }
+        }
+        return while not ok_body;
+        let facts = luna_elab.body_assumptions<fc>(input, decl)! {
+            err => {
+                if input.owner(decl) is row? do {
+                    slot.diag.* = err.diagnostic(input.span(row.node));
+                }
+                return;
+            },
+        }
+        slot.facts.* = facts;
+    }
+}
+
 -- All read guards end before the declaration-table write lock is acquired.
 fn certify(
     pt: *PerThread<fc>,
@@ -392,21 +432,38 @@ fn certify(
     checks: ?*luna_verify.CallbackChecks,
     pool: ?*ThreadPool<jobs.Job>,
 ) -> #emit_diag !QueryErr Vec<VerifyOutput> where quote fc: *Fcu {
-    var hirs = Vec<*luna_hir.FileHir>.new();
-    var scopes = Vec<luna_resolution.BodyAssumptions>.new();
-    for i in 0usize..batch.len() {
-        let job = batch[i].*;
-        let input = inputs[job.source].*;
-        let _ = providers.ensure_fn_body(pt, input, job.decl)!;
-        let facts = luna_elab.body_assumptions<fc>(input, job.decl)! {
-            err => {
-                let row = input.owner(job.decl).ok_or(QueryErr.Failed)!;
-                emit_diag(err.diagnostic(input.span(row.node)))#;
-                return error QueryErr.Failed;
-            },
+    var hirs = Vec<*luna_hir.FileHir>.with_capacity(batch.len());
+    var scopes = Vec<luna_resolution.BodyAssumptions>.with_capacity(batch.len());
+    if private_group and batch.len() > 1usize and pool.is_some() {
+        var slots = Vec<AssumptionsSlot>.with_capacity(batch.len());
+        for _ in 0usize..batch.len() {
+            slots.push(AssumptionsSlot {});
         }
-        scopes.push(facts);
-        hirs.push(input.hir);
+        return error QueryErr.Failed while not jobs.assumptions_wave(pool, fc, inputs, batch, slots.as_slice());
+        for i in 0usize..batch.len() {
+            if slots[i].diag.take() is d? do {
+                emit_diag(d)#;
+                return error QueryErr.Failed;
+            }
+            let facts? = slots[i].facts.take() else { return error QueryErr.Failed; }
+            scopes.push(facts);
+            hirs.push(inputs[batch[i].source.*].*.hir);
+        }
+    } else {
+        for i in 0usize..batch.len() {
+            let job = batch[i].*;
+            let input = inputs[job.source].*;
+            let _ = providers.ensure_fn_body(pt, input, job.decl)!;
+            let facts = luna_elab.body_assumptions<fc>(input, job.decl)! {
+                err => {
+                    let row = input.owner(job.decl).ok_or(QueryErr.Failed)!;
+                    emit_diag(err.diagnostic(input.span(row.node)))#;
+                    return error QueryErr.Failed;
+                },
+            }
+            scopes.push(facts);
+            hirs.push(input.hir);
+        }
     }
 
     var guards = Vec<BodyRead>.new();

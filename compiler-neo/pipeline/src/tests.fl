@@ -56,6 +56,7 @@ use product.{
     CguProduct,
     CguProductHeader,
     CompactReloc,
+    FLPROD_DARWIN_PAGE_ALIGN,
     FLPROD_FORMAT_VERSION,
     FLPROD_MAGIC,
     FLPROD_MAX_PAGE_ALIGN,
@@ -71,6 +72,10 @@ use product.{
     SectionKind,
     SectionToc,
     align_mmap_window,
+    align_up_page,
+    is_valid_page_align,
+    runtime_page_align,
+    target_page_align,
 }
 use std.prelude.*;
 use target_spec.{IsaFeatureMask, TargetLayoutSpec, run_compliance_gate}
@@ -902,4 +907,45 @@ test aarch64_isa_feature_mask_layouts_and_mmap_page_alignment {
     std.panic.assert(align_mmap_window(4096u64, 0usize, 4096u64).is_none());
     std.panic.assert(align_mmap_window(4096u64, 512usize, 0u64).is_none());
     std.panic.assert(align_mmap_window(4096u64, 512usize, 6000u64).is_none());
+
+    -- Verify 16 KiB Darwin & 64 KiB Linux AArch64 FlprodHeader page alignment helpers and 32-bit IPRA masks.
+    std.panic.assert(is_valid_page_align(FLPROD_PAGE_ALIGN));
+    std.panic.assert(is_valid_page_align(FLPROD_DARWIN_PAGE_ALIGN));
+    std.panic.assert(is_valid_page_align(FLPROD_MAX_PAGE_ALIGN));
+    std.panic.assert(not is_valid_page_align(2048u64));
+    std.panic.assert(not is_valid_page_align(12288u64));
+    std.panic.assert(is_valid_page_align(runtime_page_align()));
+
+    std.panic.assert_eq(target_page_align(arm_darwin.target), FLPROD_DARWIN_PAGE_ALIGN);
+    std.panic.assert_eq(target_page_align(arm_linux.target), FLPROD_MAX_PAGE_ALIGN);
+    std.panic.assert_eq(arm_darwin.page_align_bytes(), FLPROD_DARWIN_PAGE_ALIGN);
+    std.panic.assert_eq(arm_linux.page_align_bytes(), FLPROD_MAX_PAGE_ALIGN);
+
+    std.panic.assert_eq(align_up_page(144u64, FLPROD_DARWIN_PAGE_ALIGN).unwrap(), 16384u64);
+    std.panic.assert_eq(align_up_page(16384u64, FLPROD_DARWIN_PAGE_ALIGN).unwrap(), 16384u64);
+    std.panic.assert_eq(align_up_page(16385u64, FLPROD_MAX_PAGE_ALIGN).unwrap(), 65536u64);
+    std.panic.assert(align_up_page(u64.MAX, FLPROD_MAX_PAGE_ALIGN).is_none());
+
+    var hdr16 = FlprodHeader.empty(.native_sections, .page_align = FLPROD_DARWIN_PAGE_ALIGN);
+    std.panic.assert_eq(hdr16.region1_offset, FLPROD_DARWIN_PAGE_ALIGN);
+    std.panic.assert(hdr16.is_valid_alignment_for(FLPROD_DARWIN_PAGE_ALIGN));
+    std.panic.assert(hdr16.is_valid_alignment_for(FLPROD_PAGE_ALIGN));
+    std.panic.assert(not hdr16.is_valid_alignment_for(FLPROD_MAX_PAGE_ALIGN));
+
+    var hdr64 = FlprodHeader.empty(.native_sections, .page_align = FLPROD_MAX_PAGE_ALIGN);
+    hdr64.region1_bytes = 20000u64;
+    hdr64.region2_offset = align_up_page(hdr64.region1_offset + hdr64.region1_bytes, FLPROD_MAX_PAGE_ALIGN).unwrap();
+    std.panic.assert_eq(hdr64.region2_offset, 131072u64);
+    std.panic.assert(hdr64.is_valid_alignment_for(FLPROD_MAX_PAGE_ALIGN));
+    std.panic.assert(hdr64.is_valid_alignment_for(FLPROD_DARWIN_PAGE_ALIGN));
+
+    var ipra32 = IpraFnSummary.empty();
+    ipra32.gpr_clobber_mask = builtin.math.bit_or(1u32, 1u32.wrapping_shl(30u32));
+    ipra32.vec_clobber_mask = 1u32.wrapping_shl(31u32);
+    std.panic.assert(ipra32.clobbers_gpr(0u8));
+    std.panic.assert(ipra32.clobbers_gpr(30u8));
+    std.panic.assert(not ipra32.clobbers_gpr(15u8));
+    std.panic.assert(not ipra32.clobbers_gpr(32u8));
+    std.panic.assert(ipra32.clobbers_vec(31u8));
+    std.panic.assert(not ipra32.clobbers_vec(0u8));
 }

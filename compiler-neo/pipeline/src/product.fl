@@ -16,7 +16,7 @@
 use atom.CguAtomKey;
 use builtin.fmt.{ByteWriter, Debug}
 use ids.HydrateGroupId;
-use luna_base.{Digest128, Digest256, DiskHandle, SymId}
+use luna_base.{Digest128, Digest256, DiskHandle, SymId, TargetSpec}
 use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, deliver_alloc, realloc_effect}
 use std.prelude.*;
 use std.sync.{Send, Sync}
@@ -24,7 +24,34 @@ use std.sync.{Send, Sync}
 pub const FLPROD_MAGIC: u64 = 0x0100_444F_5250_4C46u64; -- "FLPROD\0\1"
 pub const FLPROD_FORMAT_VERSION: u32 = 3u32;
 pub const FLPROD_PAGE_ALIGN: u64 = 4096u64;
+pub const FLPROD_DARWIN_PAGE_ALIGN: u64 = 16384u64;
 pub const FLPROD_MAX_PAGE_ALIGN: u64 = 65536u64;
+
+pub pure fn is_valid_page_align(page_align: u64) -> bool =
+    page_align >= FLPROD_PAGE_ALIGN
+        and page_align <= FLPROD_MAX_PAGE_ALIGN
+        and builtin.math.bit_and(page_align, page_align - 1u64) == 0u64;
+
+pub pure fn align_up_page(offset: u64, page_align: u64) -> ?u64 {
+    return null while not is_valid_page_align(page_align);
+    let mask = page_align - 1u64;
+    let bumped = offset.checked_add(mask)?;
+    bumped - builtin.math.bit_and(bumped, mask)
+}
+
+pub pure fn target_page_align(target: TargetSpec) -> u64 {
+    when {
+        target.arch == .aarch64 and target.os == .macos => FLPROD_DARWIN_PAGE_ALIGN,
+        target.arch == .aarch64 and target.os == .linux => FLPROD_MAX_PAGE_ALIGN,
+        else => FLPROD_PAGE_ALIGN,
+    }
+}
+
+pub fn runtime_page_align() -> u64 {
+    let raw = std.hal.runtime_page_size().as(u64);
+    return raw while is_valid_page_align(raw);
+    if raw > FLPROD_MAX_PAGE_ALIGN { FLPROD_MAX_PAGE_ALIGN } else { FLPROD_PAGE_ALIGN }
+}
 
 pub struct MmapWindowAlign {
     pub aligned_offset: u64,
@@ -229,7 +256,8 @@ unsafe impl Send for FlprodHeader {}
 unsafe impl Sync for FlprodHeader {}
 
 impl FlprodHeader {
-    pub pure fn empty(payload_kind: ProductPayloadKind) -> Self {
+    pub pure fn empty(payload_kind: ProductPayloadKind, .page_align: u64 = FLPROD_PAGE_ALIGN) -> Self {
+        let align = if is_valid_page_align(page_align) { page_align } else { FLPROD_PAGE_ALIGN }
         Self {
             magic: FLPROD_MAGIC,
             format_version: FLPROD_FORMAT_VERSION,
@@ -239,7 +267,7 @@ impl FlprodHeader {
             target_os: 0u8,
             _pad0: 0u8,
             region0_bytes: 144u32,
-            region1_offset: FLPROD_PAGE_ALIGN,
+            region1_offset: align,
             region1_bytes: 0u64,
             region2_offset: 0u64,
             region2_bytes: 0u64,
@@ -256,17 +284,20 @@ impl FlprodHeader {
         }
     }
 
-    pub pure fn is_valid_alignment(self) -> bool {
+    pub pure fn is_valid_alignment_for(self, page_align: u64) -> bool {
+        return false while not is_valid_page_align(page_align);
         let magic_ok = self.magic == FLPROD_MAGIC and self.format_version == FLPROD_FORMAT_VERSION;
         let r1_ok =
-            (self.region1_offset % FLPROD_PAGE_ALIGN) == 0u64
+            (self.region1_offset % page_align) == 0u64
                 and self.region1_offset >= self.region0_bytes.as(u64);
         let r2_ok =
             self.region2_offset == 0u64
-                or ((self.region2_offset % FLPROD_PAGE_ALIGN) == 0u64
+                or ((self.region2_offset % page_align) == 0u64
                     and self.region2_offset >= self.region1_offset + self.region1_bytes);
         magic_ok and r1_ok and r2_ok
     }
+
+    pub pure fn is_valid_alignment(self) -> bool = self.is_valid_alignment_for(FLPROD_PAGE_ALIGN);
 }
 
 -- 56B section table-of-contents entry (zero-payload Safe ICF via 32B canonical_content_hash)
@@ -380,6 +411,16 @@ impl IpraFnSummary {
             return true;
         }
         self.actual_frame_bytes <= self.certified_bound_bytes
+    }
+
+    pub pure fn clobbers_gpr(self, reg: u8) -> bool {
+        return false while reg >= 32u8;
+        builtin.math.bit_and(self.gpr_clobber_mask, 1u32.wrapping_shl(reg.as(u32))) != 0u32
+    }
+
+    pub pure fn clobbers_vec(self, reg: u8) -> bool {
+        return false while reg >= 32u8;
+        builtin.math.bit_and(self.vec_clobber_mask, 1u32.wrapping_shl(reg.as(u32))) != 0u32
     }
 }
 

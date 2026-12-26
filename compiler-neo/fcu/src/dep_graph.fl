@@ -10,7 +10,7 @@ use luna_base.Digest128;
 use ordered_map.OrderedMap;
 use std.collections.HashMap;
 use std.prelude.*;
-use std.sync.{AtomicBool, RwLock}
+use std.sync.{AtomicBool, AtomicU64, Mutex, RwLock}
 
 pub struct Dependee {
     pub kind: DependeeKind,
@@ -94,8 +94,43 @@ struct Edge {
 
 derive Clone, Copy for Edge;
 
+const DEP_SHARDS: usize = 32usize;
+
+struct PendingPublish {
+    seq: u64,
+    unit: AnalUnit,
+    digest: Digest128,
+    obs: Vec<Observation>,
+}
+
+unsafe impl std.sync.Send for PendingPublish {}
+
+struct DepShard {
+    lock: Mutex<Vec<PendingPublish>>,
+    _pad: Array<u64, 8usize>,
+}
+
+unsafe impl std.sync.Send for DepShard {}
+unsafe impl std.sync.Sync for DepShard {}
+
+impl DepShard {
+    fn new() -> Self {
+        Self {
+            lock: Mutex<Vec<PendingPublish>>.new(Vec<PendingPublish>.new()),
+            _pad: Array<u64, 8usize>.from_repeat(0u64),
+        }
+    }
+}
+
+^attrs.compilation.inline_always
+pure fn dep_shard_index(unit: AnalUnit) -> usize =
+    builtin.math.bit_and(builtin.math.bit_xor(unit.id.as(usize), unit.kind.as(usize)), DEP_SHARDS - 1usize);
+
 pub struct DepGraph {
     lock: RwLock<u8>,
+    materialized: AtomicBool,
+    seq: AtomicU64,
+    shards: Vec<DepShard>,
     heads: OrderedMap<AnalUnit, ?DepEdgeId>,
     users: HashMap<Dependee, DepEdgeId>,
     dirty_inputs: HashMap<Dependee, usize>,
@@ -113,8 +148,15 @@ pub struct FrozenDeps {
 
 impl DepGraph {
     pub fn new() -> Self {
+        var shards = Vec<DepShard>.with_capacity(DEP_SHARDS);
+        for _ in 0usize..DEP_SHARDS {
+            shards.push(DepShard.new());
+        }
         Self {
             lock: RwLock<u8>.new(0u8),
+            materialized: AtomicBool.new(false),
+            seq: AtomicU64.new(0u64),
+            shards: shards,
             heads: OrderedMap<AnalUnit, ?DepEdgeId>.new(),
             users: HashMap<Dependee, DepEdgeId>.new(),
             dirty_inputs: HashMap<Dependee, usize>.new(),
@@ -213,49 +255,83 @@ impl DepGraph {
         }
     }
 
-    fn publish(*self, unit: AnalUnit, inputs: Slice<Observation>, digest: Digest128) -> bool {
-        let input_len = inputs.len();
-        if input_len <= 1usize {
-            let guard = self.lock.write();
-            var old = self.heads.get(unit).unwrap_or(null);
-            while old is id? do {
-                old = self.edges[id.index()].next.*;
-                self.detach(id);
-            }
-            var head: ?DepEdgeId = null;
-            if input_len == 1usize {
-                head = self.attach(unit, head, inputs[0usize].*);
-            }
-            let _ = self.heads.insert(unit, head);
-            let output = Dependee.of(unit);
-            let _ = self.dirty_inputs.remove(output);
-            self.propagate(output, digest);
-            self.dirty.store(not self.dirty_inputs.is_empty(), .release);
-            return true;
-        }
-        var seen = OrderedMap<Dependee, Digest128>.new();
-        for j in 0usize..input_len {
-            let row = inputs[j].*;
-            if seen.insert(row.dependee, row.digest) is previous? do {
-                return false while previous != row.digest;
-            }
-        }
-        let guard = self.lock.write();
+    fn commit_locked(*self, unit: AnalUnit, obs: Slice<Observation>, digest: Digest128) {
         var old = self.heads.get(unit).unwrap_or(null);
         while old is id? do {
             old = self.edges[id.index()].next.*;
             self.detach(id);
         }
         var head: ?DepEdgeId = null;
-        for j in 0usize..seen.len() {
-            let key = seen.key_at(j).unwrap();
-            head = self.attach(unit, head, Observation { dependee: key, digest: seen.get(key).unwrap() });
+        for j in 0usize..obs.len() {
+            head = self.attach(unit, head, obs[j].*);
         }
         let _ = self.heads.insert(unit, head);
         let output = Dependee.of(unit);
         let _ = self.dirty_inputs.remove(output);
         self.propagate(output, digest);
         self.dirty.store(not self.dirty_inputs.is_empty(), .release);
+    }
+
+    -- Caller must hold `self.lock.write()`. Marks the graph materialized and
+    -- drains all 32 per-shard fast-path logs in exact publication sequence order.
+    fn flush_pending_locked(*self) {
+        return while self.materialized.load(.acquire);
+        self.materialized.store(true, .release);
+        var drained = Vec<PendingPublish>.new();
+        for s in 0usize..self.shards.len() {
+            let guard = self.shards[s].lock.lock();
+            let list = guard.as_ptr();
+            while list.pop() is entry? do {
+                drained.push(entry);
+            }
+        }
+        return while drained.is_empty();
+        drained.as_slice().sort_unstable_by(|a, b| a.seq.*.cmp(b.seq));
+        for i in 0usize..drained.len() {
+            let e = drained[i];
+            self.commit_locked(e.unit.*, e.obs.as_slice(), e.digest.*);
+        }
+    }
+
+    fn ensure_materialized(*self) {
+        return while self.materialized.load(.acquire);
+        let guard = self.lock.write();
+        self.flush_pending_locked();
+    }
+
+    fn publish(*self, unit: AnalUnit, inputs: Slice<Observation>, digest: Digest128) -> bool {
+        let input_len = inputs.len();
+        var dedup = Vec<Observation>.with_capacity(input_len);
+        if input_len == 1usize {
+            dedup.push(inputs[0usize].*);
+        } else if input_len > 1usize {
+            var seen = OrderedMap<Dependee, Digest128>.new();
+            for j in 0usize..input_len {
+                let row = inputs[j].*;
+                if seen.insert(row.dependee, row.digest) is previous? do {
+                    return false while previous != row.digest;
+                }
+            }
+            for j in 0usize..seen.len() {
+                let key = seen.key_at(j).unwrap();
+                dedup.push(Observation { dependee: key, digest: seen.get(key).unwrap() });
+            }
+        }
+
+        if not self.materialized.load(.acquire) {
+            let shard = self.shards[dep_shard_index(unit)];
+            let guard = shard.lock.lock();
+            if not self.materialized.load(.acquire) {
+                let seq = self.seq.fetch_add(1u64, .relaxed);
+                guard
+                    .as_ptr()
+                    .push(PendingPublish { seq: seq, unit: unit, digest: digest, obs: dedup });
+                return true;
+            }
+        }
+
+        let guard = self.lock.write();
+        self.commit_locked(unit, dedup.as_slice(), digest);
         true
     }
 
@@ -265,11 +341,22 @@ impl DepGraph {
         self.dirty_inputs.contains_key(Dependee.of(unit))
     }
 
+    pub spec fn state_view(*self) -> MemoryView =
+        union_view(
+            self.dirty_inputs.buffer(),
+            self.edges.buffer(),
+            self.heads.buffer(),
+            self.heads.positions_view(),
+            self.users.buffer(),
+            self.shards'reach,
+        );
+
     pub fn verify_or_invalidate(*self, unit: AnalUnit, changed_inputs: Slice<Observation>) -> bool
     where
-        outcomes modify(self) and kill(self.dirty_inputs.buffer()) and io_effect(),
+        outcomes modify(self) and kill(self.state_view()) and io_effect(),
     {
         let guard = self.lock.write();
+        self.flush_pending_locked();
         for i in 0usize..changed_inputs.len() {
             let row = changed_inputs[i].*;
             self.propagate(row.dependee, row.digest);
@@ -278,7 +365,11 @@ impl DepGraph {
         self.heads.contains(unit) and not self.dirty_inputs.contains_key(Dependee.of(unit))
     }
 
-    pub fn dependents(*self, key: Dependee) -> Vec<AnalUnit> {
+    pub fn dependents(*self, key: Dependee) -> Vec<AnalUnit>
+    where
+        outcomes modify(self) and kill(self.state_view()) and io_effect(),
+    {
+        self.ensure_materialized();
         let guard = self.lock.read();
         var cursor = self.users.get(key);
         var result = Vec<AnalUnit>.new();
@@ -291,7 +382,11 @@ impl DepGraph {
         result
     }
 
-    pub fn dependencies(*self, unit: AnalUnit) -> Vec<Observation> {
+    pub fn dependencies(*self, unit: AnalUnit) -> Vec<Observation>
+    where
+        outcomes modify(self) and kill(self.state_view()) and io_effect(),
+    {
+        self.ensure_materialized();
         let guard = self.lock.read();
         self.ordered(unit)
     }
@@ -308,7 +403,11 @@ impl DepGraph {
         out
     }
 
-    pub fn freeze(*self) -> FrozenDeps {
+    pub fn freeze(*self) -> FrozenDeps
+    where
+        outcomes modify(self) and kill(self.state_view()) and io_effect(),
+    {
+        self.ensure_materialized();
         let guard = self.lock.read();
         var callers = Vec<AnalUnit>.new();
         for i in 0usize..self.heads.len() {

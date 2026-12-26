@@ -1173,19 +1173,11 @@ where
     var pt = luna_fcu.PerThread<fc>.new(0u16);
     let args = [handle(fc, unit, job, session)];
     var diags = Vec<luna_base.CompilerDiag>.new();
-    let value = if fc.mounted_image_count() > 0usize {
-        let owned = codegen.load_owned_body(fc, job.callback)! {
+    let value = do {
+        let read = codegen.load_body_read(fc, job.callback)! {
             _ =>
                 return error codegen
                     .failure(fc, job.callback, "pipeline projection", "callback body is unavailable"),
-        }
-        luna_elab.eval_frozen(pt.ref, owned.ref, args.as_slice(), budget.ref, .input = input)# {
-            luna_base.emit_diag(d) => frontend.record(diags.ref, d),
-        }
-    } else {
-        let read? = fc.decls.body(job.callback) else {
-            return error codegen
-                .failure(fc, job.callback, "pipeline projection", "callback body is unavailable");
         }
         luna_elab.eval_frozen(pt.ref, read.view(), args.as_slice(), budget.ref, .input = input)# {
             luna_base.emit_diag(d) => frontend.record(diags.ref, d),

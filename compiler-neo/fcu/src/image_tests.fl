@@ -132,3 +132,54 @@ test lazy_checksum_and_atomic_publication {
         _ => std.panic.panic("cleanup"),
     }
 }
+
+test parallel_multichunk_flimg_integrity_and_nofsync_publish {
+    let abi = Digest128.hash_str("parallel-chunk-test");
+    var archive = Archive.new();
+    archive.add(Section.new(.import_table, 0usize)).unwrap();
+    var strings = StringPool.new();
+    for i in 0u32..120u32 {
+        let s = std.fmt.format("sym_parallel_chunk_{}", i);
+        let _ = strings.intern(s.as_str()).unwrap();
+    }
+    archive.add(encode_strings(strings.ref).unwrap()).unwrap();
+    var terms = Section.new(.term_section, 1usize);
+    terms.word(7u32);
+    archive.add(terms).unwrap();
+    archive.add(Section.new(.decl_table, 0usize)).unwrap();
+    var exports = Swiss.new(0usize).unwrap();
+    archive.add(exports.encode(.export_swiss_table)).unwrap();
+    var impls = Swiss.new(0usize).unwrap();
+    archive.add(impls.encode(.impl_swiss_table)).unwrap();
+    archive.add(Section.new(.fn_summary_section, 0usize)).unwrap();
+    archive.add(Section.new(.dep_graph_csr, 0usize)).unwrap();
+
+    -- >640 KiB (>10 64 KiB verification chunks) triggers parallel BLAKE3 chunk hashing.
+    var body = Section.with_capacity(.body_index_and_ir, 1usize, 170000usize * 4usize);
+    for i in 0u32..170000u32 {
+        body.word(i.wrapping_mul(2654435761u32));
+    }
+    archive.add(body).unwrap();
+    archive.add(Section.new(.cold_meta, 0usize)).unwrap();
+    var data = archive.finish(abi).unwrap();
+
+    let path = std.fmt.format("/tmp/luna-fcu-parchunks-{}.flimg", std.process.id());
+    publish_image(path.as_str(), data.ref, .durability_fsync = false).unwrap();
+    let file = File.open_str(path.as_str()).unwrap();
+    let mapped = MappedFlimg.open(file.ref, abi).unwrap();
+    std.panic.assert_eq(mapped.word(.term_section, 0usize).unwrap(), 7u32);
+    std.panic.assert_eq(mapped.word(.body_index_and_ir, 0usize).unwrap(), 0u32);
+    std.panic.assert_eq(
+        mapped.word(.body_index_and_ir, 169999usize * 4usize).unwrap(),
+        169999u32.wrapping_mul(2654435761u32),
+    );
+    var remapped = StringPool.new();
+    let syms = mapped.map_symbols(remapped.ref).unwrap();
+    std.panic.assert_eq(syms.len(), strings.len());
+    for i in 1usize..syms.len() {
+        let orig = strings.get(luna_base.SymId.new(i.as(u32)).unwrap()).unwrap();
+        let got = remapped.get(syms.get(i).unwrap()).unwrap();
+        std.panic.assert_eq(got, orig);
+    }
+    std.fs.remove_file(path.as_str()).unwrap();
+}

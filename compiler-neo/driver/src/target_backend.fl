@@ -290,15 +290,16 @@ fn compile_native_products_for_target(
     opts: SessionOptions,
     entry_sym: ?SymId,
     .prof: ?*timings.PhaseTimings = null,
+    .prev_bundle: ?*codegen_cache.IncBundle = null,
 ) -> !DriverErr Vec<CguProduct>
 where
     requires separated(fc, session),
 {
     opts.target.arch match {
         .x86_64 =>
-            compile_x86_products(fc, session, atom_set, facts, backend, opts, entry_sym, .prof = prof),
+            compile_x86_products(fc, session, atom_set, facts, backend, opts, entry_sym, .prof = prof, .prev_bundle = prev_bundle),
         .aarch64 =>
-            compile_aarch64_products(fc, session, atom_set, facts, backend, opts, entry_sym, .prof = prof),
+            compile_aarch64_products(fc, session, atom_set, facts, backend, opts, entry_sym, .prof = prof, .prev_bundle = prev_bundle),
         _ =>
             error fail_unsupported_mach_target(fc, first_session_decl(session), "native codegen", opts.target),
     }

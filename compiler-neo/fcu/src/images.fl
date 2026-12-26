@@ -87,7 +87,7 @@ pub fn flimg_path(dir: str, key: Digest256) -> String {
     std.fmt.format("{}/{}.flimg", dir, hex.as_str())
 }
 
-fn publish(path: str, data: *Vec<u8>) -> !FlimgErr Digest256 {
+fn publish(path: str, data: *Vec<u8>, .durability_fsync: bool = true) -> !FlimgErr Digest256 {
     var digest = Array<u8, 32usize>.from_repeat(0u8);
     for i in 0usize..32usize {
         digest[i].* = data[24usize + i].*;
@@ -100,9 +100,9 @@ fn publish(path: str, data: *Vec<u8>) -> !FlimgErr Digest256 {
     }
     if directory {
         let file = flimg_path(path, key);
-        publish_image(file.as_str(), data)!;
+        publish_image(file.as_str(), data, .durability_fsync = durability_fsync)!;
     } else {
-        publish_image(path, data)!;
+        publish_image(path, data, .durability_fsync = durability_fsync)!;
     }
     key
 }
@@ -110,7 +110,11 @@ fn publish(path: str, data: *Vec<u8>) -> !FlimgErr Digest256 {
 impl:image_access Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
     fn summaries(*self, table: *DeclColumns, input: TermPlan) -> !FlimgErr Tuple<TermPlan, Section> {
         var plan = input;
-        var out = Section.new(.fn_summary_section, table.len());
+        var out = Section.with_capacity(
+            .fn_summary_section,
+            table.len(),
+            table.len() * 96usize + table.summary_words().len() * 4usize,
+        );
         var cursor = 0u32;
 
         for i in 0usize..table.len() {
@@ -118,11 +122,12 @@ impl:image_access Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
             let base = cursor;
 
             if summary is cert? do {
-                let fresh = cert.seal(self.pool, table.summary_words())! {
-                    _ => return error FlimgErr.InvalidRecord,
+                if not table.summary_verified.get(i).unwrap() {
+                    let fresh = cert.seal(self.pool, table.summary_words())! {
+                        _ => return error FlimgErr.InvalidRecord,
+                    }
+                    return error FlimgErr.InvalidRecord while fresh.summary_hash != cert.summary_hash;
                 }
-
-                return error FlimgErr.InvalidRecord while fresh.summary_hash != cert.summary_hash;
                 for j in 0usize..7usize {
                     cursor =
                         cursor.checked_add(cert.range(j).unwrap().len()).ok_or(FlimgErr.ImageTooLarge)!;
@@ -181,7 +186,11 @@ impl:image_access Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
         pkg: PackageId,
         out_path: str,
         .include_all_bodies: bool = false,
-    ) -> !FlimgErr Digest256 {
+        .durability_fsync: bool = true,
+    ) -> !FlimgErr Digest256
+    where
+        outcomes modify(self) and kill(self.deps.state_view()) and read(out_path) and io_effect(),
+    {
         let snapshot = self.decls.storage.read();
         let table = unsafe { snapshot.as_ptr() }
         let start = TermPlan.make(self.pool, table.first_local())!;
@@ -214,7 +223,7 @@ impl:image_access Fcu<.A = A, .allocator = alloc> where A :- Allocator, quote al
             }
         }
         let data = archive.finish(compiler_abi_hash(self.target.*), .vector_binding = vector_binding)!;
-        publish(out_path, data.ref)
+        publish(out_path, data.ref, .durability_fsync = durability_fsync)
     }
 
     pub fn mount_upstream_flimg(*self, path: str, expected_merkle: Digest256) -> !FlimgErr void

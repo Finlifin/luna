@@ -1143,3 +1143,90 @@ test lockfree_body_read_with_concurrent_publish_verified_never_deadlocks {
     std.panic.assert(reads_done.load(.acquire) > 0u64);
     std.panic.assert_eq(writes_done.load(.acquire), (workers / 2usize).as(u64));
 }
+
+fn eval_sharded_node(pt: *PerThread<fc>, u: AnalUnit) -> !QueryErr UnitResult where quote fc: *Fcu {
+    if u.id >= 16u32 {
+        let _ = pt.ensure_unit(key(u.id - 16u32), |p, v| eval_sharded_node(p, v))!;
+    }
+    value(u.id)
+}
+
+struct ShardedDepContractJob {
+    fc: *Fcu,
+    start_id: u32,
+    per_worker: u32,
+    gate: *Barrier,
+}
+
+unsafe impl Send for ShardedDepContractJob {}
+
+impl Task for ShardedDepContractJob {
+    fn run(self, worker: usize) -> Control {
+        let fc = self.fc;
+        let _ = self.gate.wait();
+        var pt = PerThread<fc>.new(worker.as(u16));
+        for k in 0u32..self.per_worker {
+            let id_raw = self.start_id + k;
+            let unit = key(id_raw);
+            let _ = pt.ensure_unit(unit, |p, u| eval_sharded_node(p, u)).unwrap();
+            let decl = luna_base.DeclId.new(id_raw).unwrap();
+            let cw = fc.decls.contract_words(decl).unwrap();
+            std.panic.assert_eq(cw.len(), 2usize);
+            std.panic.assert_eq(cw.get(0usize).unwrap(), id_raw);
+            std.panic.assert_eq(fc.decls.direct_view(decl), luna_pool.TermId.ty_u32);
+        }
+        Control.proceed
+    }
+}
+
+test sharded_dep_graph_and_lockfree_contracts_match_serial {
+    let workers = 16usize;
+    let per_worker = 8u32;
+    let total = workers.as(u32) * per_worker;
+    let gate = Barrier.new(workers);
+
+    var serial_fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    var par_fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    for i in 0u32..total {
+        let s_id = serial_fc.ref.decls.add();
+        let p_id = par_fc.ref.decls.add();
+        let words = [i, i + 1u32];
+        std.panic.assert(serial_fc.ref.decls.set_contract(s_id, words.as_slice(), .direct_view = luna_pool.TermId.ty_u32));
+        std.panic.assert(par_fc.ref.decls.set_contract(p_id, words.as_slice(), .direct_view = luna_pool.TermId.ty_u32));
+    }
+
+    do {
+        var pt = PerThread<serial_fc.ref>.new(0u16);
+        for i in 0u32..total {
+            let _ = pt.ensure_unit(key(i), |p, u| eval_sharded_node(p, u)).unwrap();
+        }
+    }
+    let s_frozen = serial_fc.ref.deps.freeze();
+
+    do {
+        var threads = ThreadPool<ShardedDepContractJob>.new(workers)! {
+            _ => std.panic.panic("worker startup"),
+        }
+        var group = TaskGroup<ShardedDepContractJob>.new();
+        for w in 0usize..workers {
+            group.push(ShardedDepContractJob {
+                fc: par_fc.ref,
+                start_id: w.as(u32) * per_worker,
+                per_worker: per_worker,
+                gate: gate.ref,
+            });
+        }
+        std.panic.assert_eq(threads.run(group).unwrap().completed(), workers);
+    }
+
+    let p_frozen = par_fc.ref.deps.freeze();
+    std.panic.assert_eq(s_frozen.callers.len(), p_frozen.callers.len());
+    std.panic.assert_eq(s_frozen.inputs.len(), p_frozen.inputs.len());
+    std.panic.assert_eq(s_frozen.digests.len(), p_frozen.digests.len());
+    for i in 0usize..s_frozen.digests.len() {
+        std.panic.assert_eq(s_frozen.digests.get(i).unwrap(), p_frozen.digests.get(i).unwrap());
+    }
+    -- Verify invalidation still works cleanly after materializing sharded publications.
+    let changed = [dep_graph.Observation.new(.unit_result, key(0u32).word(), Digest128.hash_str("mutated"))];
+    std.panic.assert(not par_fc.ref.deps.verify_or_invalidate(key(16u32), changed.as_slice()));
+}

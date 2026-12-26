@@ -20,7 +20,7 @@ impl:epoch_queries Fcu<.A = A, .allocator = a> where A :- Allocator, quote a: li
 
     pub fn verify_or_invalidate(*self, unit: AnalUnit, changed_inputs: Slice<Observation>) -> bool
     where
-        outcomes modify(self) and kill(self.deps.dirty_inputs.buffer()) and io_effect(),
+        outcomes modify(self) and kill(self.deps.state_view()) and io_effect(),
     {
         let clean = self.deps.verify_or_invalidate(unit, changed_inputs);
         let slot? = self.units.lookup(unit) else { return false; }

@@ -42,7 +42,7 @@ struct Contract {
     direct_view: ?TermId,
 }
 
-derive Clone, Copy for Contract;
+derive Clone, Copy, Eq for Contract;
 
 struct RegisteredOwner {
     owner: HirOwnerRecord,
@@ -102,6 +102,7 @@ struct DeclColumns {
     signatures: Vec<?luna_pool.TypeId>,
     values: Vec<?TermId>,
     summaries: Vec<?FnVerificationSummary>,
+    summary_verified: Vec<bool>,
 
     -- Persisted alongside declarations so mounted summaries keep trait-projected views.
     effect_members: Vec<ExtraSlice>,
@@ -133,6 +134,7 @@ impl DeclColumns {
             signatures: Vec<?luna_pool.TypeId>.new(),
             values: Vec<?TermId>.new(),
             summaries: Vec<?FnVerificationSummary>.new(),
+            summary_verified: Vec<bool>.new(),
             effect_members: Vec<ExtraSlice>.new(),
             contracts: Vec<?Contract>.new(),
             contract_extra: Vec<u32>.new(),
@@ -171,6 +173,7 @@ impl DeclColumns {
             self.signatures.buffer(),
             self.values.buffer(),
             self.summaries.buffer(),
+            self.summary_verified.buffer(),
             self.effect_members.buffer(),
             self.contracts.buffer(),
             self.layouts.buffer(),
@@ -207,6 +210,7 @@ impl DeclColumns {
         self.signatures.try_reserve(1usize)!;
         self.values.try_reserve(1usize)!;
         self.summaries.try_reserve(1usize)!;
+        self.summary_verified.try_reserve(1usize)!;
         self.effect_members.try_reserve(1usize)!;
         self.contracts.try_reserve(1usize)!;
         self.layouts.try_reserve(1usize)!;
@@ -226,6 +230,7 @@ impl DeclColumns {
         self.signatures.push(null);
         self.values.push(null);
         self.summaries.push(null);
+        self.summary_verified.push(false);
         self.effect_members.push(ExtraSlice.EMPTY);
         self.contracts.push(null);
         self.layouts.push(null);
@@ -474,6 +479,7 @@ impl DeclColumns {
         }
         self.effect_members[i].* = ExtraSlice.EMPTY;
         self.summaries[i].* = summary;
+        self.summary_verified[i].* = false;
         true
     }
 

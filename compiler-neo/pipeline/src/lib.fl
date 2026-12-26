@@ -89,6 +89,7 @@ pub use product.{
     FLPACK_MAGIC,
     FLPACK_TOC_ENTRY_BYTES,
     FLPACK_VERSION,
+    FLPROD_DARWIN_PAGE_ALIGN,
     FLPROD_FLAG_HAS_DEBUG,
     FLPROD_FLAG_HAS_FROZEN_MACH_IR,
     FLPROD_FLAG_HAS_TLS_CFFI,
@@ -121,6 +122,10 @@ pub use product.{
     SectionToc,
     SymbolVisibility,
     align_mmap_window,
+    align_up_page,
+    is_valid_page_align,
+    runtime_page_align,
+    target_page_align,
 }
 pub use target_spec.{
     ComplianceReport,

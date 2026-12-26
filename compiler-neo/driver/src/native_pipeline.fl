@@ -210,7 +210,7 @@ fn try_execute_incremental_splice(
 ) -> !DriverErr bool
 where
     quote fc: *Fcu,
-    requires separated(fc, bindings),
+    requires separated(fc, bindings) and separated(fc, inc_ctx),
 {
     let bundle? = inc_ctx.bundle else { return false; }
     let plan? = inc_ctx.plan else { return false; }
@@ -321,6 +321,7 @@ where
             compiled.replaced_decls.ref,
             compiled.dirty_units.as_slice(),
             compiled.dirty_syms.as_slice(),
+            compiled.dirty_aug_hashes.as_slice(),
             compiled.dirty_takes_ctx.as_slice(),
             compiled.dirty_max_frames.as_slice(),
             encoded_batch.ref,
@@ -351,7 +352,7 @@ fn execute(
 ) -> !DriverErr i32
 where
     quote fc: *Fcu,
-    requires separated(fc, bindings),
+    requires separated(fc, bindings) and separated(fc, inc_ctx),
 {
     let backend = active_backend(cmd, opts);
     return run_tests<fc>(pkg, req, opts, bindings, log) while cmd == .test_cmd;
@@ -369,6 +370,7 @@ where
 
     if proj is p? do {
         if inc_ctx is ctx? do {
+            bindings.has_skipped_bodies.* = not ctx.skipped_decls.is_empty();
             if
                 cmd == .build_cmd(.native_object)
                     and not req.emit_only
@@ -378,6 +380,7 @@ where
                     try_execute_incremental_splice<
                         fc>(pkg, entry_decl, backend, req, opts, bindings, p, ctx, image_digest, prof)!;
                 if spliced {
+                    bindings.has_skipped_bodies.* = false;
                     return 0i32;
                 }
             }
@@ -394,12 +397,30 @@ where
             }
         }
     }
+    bindings.has_skipped_bodies.* = false;
 
+    let prev_bundle: ?*codegen_cache.IncBundle = if inc_ctx is ctx? do {
+        if ctx.bundle is b? do { b } else { null }
+    } else {
+        null
+    }
+    let allow_cached_products = cmd == .build_cmd(.native_object) and not req.emit_only;
     let dag = build_track_pass_dag(fc, backend)!;
     var atom_set = AtomicCguSet.new();
     var session =
         lower_all_units<
-            fc>(pkg, selected, entry_decl, backend, opts, bindings, atom_set.ref, .prof = prof)!;
+            fc>(
+            pkg,
+            selected,
+            entry_decl,
+            backend,
+            opts,
+            bindings,
+            atom_set.ref,
+            .prof = prof,
+            .prev_bundle = prev_bundle,
+            .allow_cached_products = allow_cached_products,
+        )!;
 
     if cmd matches .dump_cmd(.flow_ir) or .build_cmd(.flow_ir_text) {
         return dump_or_emit_flow_ir(fc, dag.ref, atom_set.ref, session.ref, cmd, req, log);
@@ -432,6 +453,7 @@ where
             opts,
             entry_sym,
             .prof = prof,
+            .prev_bundle = prev_bundle,
         )!;
     let hgraph = build_hydration_graph(fc, DomainId.HOST_NATIVE, .elf_executable, "a.out", opts)!;
 

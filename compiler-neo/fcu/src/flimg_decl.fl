@@ -213,7 +213,7 @@ fn declarations(
     pkg: luna_base.PackageId,
 ) -> !FlimgErr Tuple<TermPlan, Section> {
     var plan = input;
-    var out = Section.new(.decl_table, table.len());
+    var out = Section.with_capacity(.decl_table, table.len(), table.len() * (STRIDE + 56usize));
 
     -- Repack live ranges by DeclId. Worker publication order and obsolete
     -- storage from earlier generations must never affect the image.
@@ -494,7 +494,7 @@ fn declarations(
 
 fn cold_meta(table: *DeclColumns, pkg: u32, input: TermPlan) -> !FlimgErr Tuple<TermPlan, Section> {
     var plan = input;
-    var out = Section.new(.cold_meta, table.len());
+    var out = Section.with_capacity(.cold_meta, table.len(), 4usize + table.len() * 32usize + table.synth.len() * 32usize);
     var extended = false;
 
     for i in 0usize..table.synth.len() {

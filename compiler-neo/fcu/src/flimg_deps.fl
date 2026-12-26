@@ -18,7 +18,7 @@ fn encode_deps(deps: *FrozenDeps) -> !FlimgErr Section {
     return error FlimgErr.ImageTooLarge while n > u32.MAX.as(usize)
         or m > u32.MAX.as(usize)
         or k > u32.MAX.as(usize);
-    var out = Section.new(.dep_graph_csr, n);
+    var out = Section.with_capacity(.dep_graph_csr, n, 16usize + 12usize * n + 16usize * m + 24usize * k);
     out.word(m.as(u32));
     out.word(k.as(u32));
 

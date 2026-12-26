@@ -10,6 +10,7 @@ use luna_base.{DeclId, DiskHandle, StringPool, SymId}
 use luna_pool.{RawTermTag, ReadonlyLane, SemanticPool, TermId, data_is_decl, data_is_symbol, data_is_term}
 use luna_pool.{TermProbe, term_capacity}
 use ordered_map.OrderedMap;
+use std.collections.HashMap;
 use std.mem.Allocator;
 use std.prelude.*;
 
@@ -33,11 +34,18 @@ struct Pending {
 
 derive Clone, Copy for Pending;
 
+struct SortRoot {
+    hash: u64,
+    id: TermId,
+}
+
+derive Clone, Copy for SortRoot;
+
 struct TermPlan {
     order: Vec<TermId>,
     anchored: Vec<TermId>,
     structural_end: u32 = 64u32,
-    positions: OrderedMap<TermId, u32>,
+    positions: HashMap<TermId, u32>,
     external: OrderedMap<TermId, u32>,
     decls: OrderedMap<u32, u32>,
     symbols: OrderedMap<u32, u32>,
@@ -56,10 +64,20 @@ impl TermPlan {
         pool: *SemanticPool<.A = A, .allocator = alloc>,
         local_base: u32,
     ) -> !FlimgErr Self where A :- Allocator, quote alloc: lift *A {
+        var roots = Vec<TermId>.new();
+        pool.collect_local_terms(roots.ref);
+        var keyed = Vec<SortRoot>.with_capacity(roots.len());
+        for i in 0usize..roots.len() {
+            let id = roots.get(i).unwrap();
+            return error FlimgErr.NonPersistentTerm while pool.tag_of(id) == RawTermTag.val_store_handle;
+            keyed.push(SortRoot { hash: pool.content_hash(id), id: id });
+        }
+
+        return error FlimgErr.ImageTooLarge while roots.len() > 0x8000_0000usize - 64usize;
         var plan = Self {
-            order: Vec<TermId>.new(),
+            order: Vec<TermId>.with_capacity(roots.len() + 64usize),
             anchored: Vec<TermId>.new(),
-            positions: OrderedMap<TermId, u32>.new(),
+            positions: HashMap<TermId, u32>.with_capacity(roots.len()),
             external: OrderedMap<TermId, u32>.new(),
             decls: OrderedMap<u32, u32>.new(),
             symbols: OrderedMap<u32, u32>.new(),
@@ -71,28 +89,12 @@ impl TermPlan {
             plan.ref.order.push(TermId.from_raw(i).unwrap());
         }
 
-        var roots = Vec<TermId>.new();
-        pool.collect_local_terms(roots.ref);
-        for i in 0usize..roots.len() {
-            let id = roots.get(i).unwrap();
-            return error FlimgErr.NonPersistentTerm while pool.tag_of(id) == RawTermTag.val_store_handle;
-        }
-
-        return error FlimgErr.ImageTooLarge while roots.len() > 0x8000_0000usize - 64usize;
-        var sorted = roots.as_slice();
-        sorted
-            .sort_by(
-                |a, b|
-                    do {
-                        let left = pool.content_hash(a.*);
-                        let right = pool.content_hash(b.*);
-                        left.cmp(right.ref)
-                    },
-            );
+        var sorted = keyed.as_slice();
+        sorted.sort_by(|a, b| a.hash.*.cmp(b.hash));
         var stack = Vec<Pending>.new();
 
         for i in 0usize..sorted.len() {
-            stack.push(Pending { id: sorted[i].*, expanded: false });
+            stack.push(Pending { id: sorted[i].id.*, expanded: false });
             while stack.pop() is visit? do {
                 plan.visit(pool, stack.ref, visit)!;
             }
@@ -159,8 +161,7 @@ impl TermPlan {
         false
     }
 
-    spec fn positions_all_view(*self) -> MemoryView =
-        union_view(self.positions.buffer(), self.positions.positions_view());
+    spec fn positions_all_view(*self) -> MemoryView = self.positions.buffer();
 
     spec fn external_view(*self) -> MemoryView =
         union_view(self.external.buffer(), self.external.positions_view());
@@ -297,7 +298,8 @@ impl TermPlan {
     ) -> !FlimgErr Tuple<Self, Section> where A :- Allocator, quote alloc: lift *A {
         var plan = self;
         let n = plan.order.len();
-        var result = Section.new(.term_section, n);
+        let est_cap = (n + 3usize) / 4usize * 4usize + 16usize * n + 20usize + term_capacity(n - 64usize) * 5usize;
+        var result = Section.with_capacity(.term_section, n, est_cap);
 
         for i in 0usize..n {
             result.ref.bytes.push(pool.tag_of(plan.order[i].*).code());
@@ -374,7 +376,8 @@ impl TermPlan {
         pool: *SemanticPool<.A = A, .allocator = alloc>,
         images: Slice<MappedFlimg>,
     ) -> !FlimgErr Section where A :- Allocator, quote alloc: lift *A {
-        var result = Section.new(.import_table, self.external.len() + self.decls.len());
+        let total_imports = self.external.len() + self.decls.len();
+        var result = Section.with_capacity(.import_table, total_imports, 8usize + total_imports * 36usize);
         result.word(self.external.len().as(u32));
         result.word(self.decls.len().as(u32));
 
@@ -441,19 +444,19 @@ fn mapped_lane(
     let data = image.view(.import_table, 0usize, record.byte_len.as(usize))!;
     return error FlimgErr.InvalidRecord while data.len() < 8usize;
 
-    let terms = image.word(.import_table, 0usize)!.as(usize);
-    let declarations = image.word(.import_table, 4usize)!.as(usize);
+    let terms = data.read_u32_le(0usize).ok_or(FlimgErr.InvalidRecord)!.as(usize);
+    let declarations = data.read_u32_le(4usize).ok_or(FlimgErr.InvalidRecord)!.as(usize);
     let count = terms + declarations;
     return error FlimgErr.InvalidRecord while count.as(u64) != record.entry_count
         or 8usize + count * 36usize != data.len();
-    var imports = Vec<TermId>.new();
-    var decl_imports = Vec<DeclId>.new();
+    var imports = Vec<TermId>.with_capacity(terms);
+    var decl_imports = Vec<DeclId>.with_capacity(declarations);
 
     for i in 0usize..count {
         let offset = 8usize + 36usize * i;
         let source = resolve_import(data, offset, images)!;
         let target = images[source];
-        let index = image.word(.import_table, offset + 32usize)!;
+        let index = data.read_u32_le(offset + 32usize).ok_or(FlimgErr.InvalidRecord)!;
 
         if i < terms {
             return error FlimgErr.InvalidHandle while index < 64u32

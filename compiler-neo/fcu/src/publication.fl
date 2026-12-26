@@ -218,6 +218,7 @@ where
             cols.effect_members[row.index].* = span;
         }
         cols.summaries[row.index].* = row.certificate;
+        cols.summary_verified[row.index].* = true;
     }
     true
 }
@@ -250,19 +251,25 @@ impl:verified_products DenseDeclTable {
                 and read(words, forwarding, trait_bound, trait_bound_views, conditions, effect_views),
     {
         let guard = self.storage.write();
-        commit_set_contract(
-            guard.as_ptr(),
-            id,
-            words,
-            forwarding,
-            proved_empty,
-            direct_view,
-            trait_bound,
-            trait_bound_views,
-            conditions,
-            effect_views,
-            pending_spec,
-        )
+        let cols = guard.as_ptr();
+        let ok =
+            commit_set_contract(
+                cols,
+                id,
+                words,
+                forwarding,
+                proved_empty,
+                direct_view,
+                trait_bound,
+                trait_bound_views,
+                conditions,
+                effect_views,
+                pending_spec,
+            );
+        if ok {
+            self.published.publish(cols, id);
+        }
+        ok
     }
 
     -- Complete a spec exactly once. Clause projection indices are relative
@@ -296,28 +303,23 @@ impl:verified_products DenseDeclTable {
         }
         row.pending_spec = false;
         cols.contracts[i].* = row;
+        self.published.publish(cols, id);
         true
     }
 
     pub fn forwarded_views(*self, id: DeclId) -> ?Vec<TermId> {
-        let guard = self.storage.read();
-        let cols = unsafe { guard.as_ptr() }
-        let i = cols.local_index(id)?;
-        let contract = cols.contracts.get(i).unwrap()?;
-        let span = contract.forwarding?;
-        var result = Vec<TermId>.new();
-        for j in span.start_usize()..span.end_usize() {
-            result.push(TermId.from_raw(cols.contract_extra.get(j)?)?);
-        }
+        let row = self.published.get(id)?;
+        let box? = row.contract else { return null; }
+        let src? = box.as_ptr().forwarding else { return null; }
+        var result = Vec<TermId>.with_capacity(src.len());
+        result.extend_from_slice(src.as_slice());
         result
     }
 
     pub fn direct_view(*self, id: DeclId) -> ?TermId {
-        let guard = self.storage.read();
-        let cols = unsafe { guard.as_ptr() }
-        let i = cols.local_index(id)?;
-        let contract = cols.contracts.get(i).unwrap()?;
-        contract.direct_view
+        let row = self.published.get(id)?;
+        let box? = row.contract else { return null; }
+        box.as_ptr().direct_view.*
     }
 
     pub fn set_proven_exit(*self, id: DeclId, words: Slice<u32>) -> bool
@@ -336,55 +338,52 @@ impl:verified_products DenseDeclTable {
         row.proven_exit = ExtraSlice.new(start.as(u32), words.len().as(u32));
         cols.contract_extra.extend_from_slice(words);
         cols.contracts[index].* = row;
+        self.published.publish(cols, id);
         true
     }
 
     pub fn proven_exit(*self, id: DeclId) -> ?Vec<u32> {
-        let guard = self.storage.read();
-        let cols = unsafe { guard.as_ptr() }
-        let i = cols.local_index(id)?;
-        let span = cols.contracts.get(i).unwrap()?.proven_exit?;
-        var result = Vec<u32>.new();
-        result
-            .extend_from_slice(cols.contract_extra.as_slice().slice(span.start_usize(), span.end_usize())?);
+        let row = self.published.get(id)?;
+        let box? = row.contract else { return null; }
+        let src? = box.as_ptr().proven_exit else { return null; }
+        var result = Vec<u32>.with_capacity(src.len());
+        result.extend_from_slice(src.as_slice());
         result
     }
 
     -- Local signature evidence. Imported declarations without this
     -- refinement retain the portable union of all possible effects.
     pub fn conditional_effects(*self, id: DeclId) -> ?Vec<u32> {
-        let guard = self.storage.read();
-        let cols = unsafe { guard.as_ptr() }
-        let i = cols.local_index(id)?;
-        let contract = cols.contracts.get(i).unwrap()?;
-        let span = contract.conditions?;
-        var result = Vec<u32>.new();
-        result
-            .extend_from_slice(cols.contract_extra.as_slice().slice(span.start_usize(), span.end_usize())?);
+        let row = self.published.get(id)?;
+        let box? = row.contract else { return null; }
+        let src? = box.as_ptr().conditions else { return null; }
+        var result = Vec<u32>.with_capacity(src.len());
+        result.extend_from_slice(src.as_slice());
         result
     }
 
     pub fn effect_views(*self, id: DeclId, .trait_bound: bool = false) -> ?Vec<u32> {
-        let guard = self.storage.read();
-        let cols = unsafe { guard.as_ptr() }
-        let i = cols.local_index(id)?;
-        let contract = cols.contracts.get(i).unwrap()?;
-        let span = if trait_bound { contract.trait_bound_views? } else { contract.effect_views? }
-        var result = Vec<u32>.new();
-        result
-            .extend_from_slice(cols.contract_extra.as_slice().slice(span.start_usize(), span.end_usize())?);
+        let row = self.published.get(id)?;
+        let box? = row.contract else { return null; }
+        let src? = if trait_bound { box.as_ptr().trait_bound_views } else { box.as_ptr().effect_views } else {
+            return null;
+        }
+        var result = Vec<u32>.with_capacity(src.len());
+        result.extend_from_slice(src.as_slice());
         result
     }
 
     pub fn contract_words(*self, id: DeclId, .trait_bound: bool = false) -> ?Vec<u32> {
-        let guard = self.storage.read();
-        let cols = unsafe { guard.as_ptr() }
-        let i = cols.local_index(id)?;
-        let contract = cols.contracts.get(i).unwrap()?;
-        let span = if trait_bound { contract.trait_bound? } else { contract.words }
-        var result = Vec<u32>.new();
-        result
-            .extend_from_slice(cols.contract_extra.as_slice().slice(span.start_usize(), span.end_usize())?);
+        let row = self.published.get(id)?;
+        let box? = row.contract else { return null; }
+        let src = if trait_bound {
+            let bound? = box.as_ptr().trait_bound else { return null; }
+            bound
+        } else {
+            box.as_ptr().words
+        }
+        var result = Vec<u32>.with_capacity(src.len());
+        result.extend_from_slice(src.as_slice());
         result
     }
 
@@ -464,6 +463,7 @@ impl:verified_queries Fcu<.A = A, .allocator = alloc> where A :- Allocator, quot
 
         cols.contracts[i].* = null;
         cols.summaries[i].* = null;
+        cols.summary_verified[i].* = false;
         cols.effect_members[i].* = ExtraSlice.EMPTY;
         self.decls.published.publish(cols, id);
         return true while cols.body_indices.get(i).unwrap().is_none();

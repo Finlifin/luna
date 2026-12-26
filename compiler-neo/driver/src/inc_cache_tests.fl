@@ -1086,3 +1086,209 @@ test tpde_cached_and_no_cache_produce_identical_elf_text {
 
     remove_tree_flat(root.as_str());
 }
+
+test fallback_full_build_reuses_unchanged_cgu_products_bit_exact {
+    let stamp = std.time.SystemTime.now().duration_since(std.time.UNIX_EPOCH).unwrap().subsec_nanos();
+    let root = std.fmt.format("/tmp/luna-fallback-cgu-{}-{}", std.process.id(), stamp);
+    let app = std.fmt.format("{}/app", root.as_str());
+    let src_dir = std.fmt.format("{}/src", app.as_str());
+    let cache_dir = std.fmt.format("{}/cache", root.as_str());
+    let out_dir = std.fmt.format("{}/out", root.as_str());
+    std.fs.create_dir_all(src_dir.as_str()).unwrap();
+    std.fs.create_dir_all(cache_dir.as_str()).unwrap();
+    std.fs.create_dir_all(out_dir.as_str()).unwrap();
+
+    std
+        .fs
+        .write_str(
+            std.fmt.format("{}/package.fl", app.as_str()).as_str(),
+            "pub const PACKAGE = { name: \"fbapp\", version: \"1.0.0\", entry: \"src/lib.fl\" }\n",
+        )
+        .unwrap();
+    let lib_path = std.fmt.format("{}/lib.fl", src_dir.as_str());
+    std
+        .fs
+        .write_str(
+            lib_path.as_str(),
+            "pub fn steady_a(x: i32) -> i32 { x + 10i32 }\n"
+            "pub fn steady_b(x: i32) -> i32 { x * 2i32 }\n"
+            "pub fn steady_c(x: i32) -> i32 { steady_a(x) + steady_b(x) }\n"
+            "pub fn main() -> i32 { steady_c(3i32) + 1i32 }\n",
+        )
+        .unwrap();
+
+    var opts = SessionOptions.default_options();
+    opts.no_sysroot = true;
+    opts.backend = BackendKind.tpde;
+    opts.opt_level = 0u8;
+    opts.jobs = 4u16;
+
+    let bin1 = join_paths(out_dir.as_str(), "bin1");
+    let req1 = SemanticRequest { path: app.as_str(), cache_dir: cache_dir.as_str(), output: bin1.as_str() }
+    let r1 = semantic.process(.build_cmd(.native_object), req1, opts).unwrap();
+    if r1.exit_code != 0i32 {
+        let msg = if not r1.diagnostics.is_empty() {
+            r1.diagnostics[0usize].message.as_str()
+        } else {
+            r1.payload.as_str()
+        }
+        std.panic.panic("fallback r1 failed exit={} msg={}", r1.exit_code, msg);
+    }
+    -- steady_c(3) = (3+10) + (3*2) = 19, + 1 = 20
+    std.panic.assert_eq(run_bin_exit_code(bin1.as_str()), 20i32);
+
+    var m1 = SourceMap.new();
+    var s1 = StringPool.new();
+    let p1 = project.read_project(req1, opts, m1.ref, s1.ref).unwrap();
+    let bpath = codegen_cache.inc_bundle_path(cache_dir.as_str(), p1.ref, .tpde, opts, req1).unwrap();
+    let b1 = codegen_cache.load_inc_bundle(bpath.as_str()).unwrap();
+
+    -- Add a new function so `header_digest` changes -> `.flinc` splice bails -> fallback full
+    -- `lower_all_units` runs. Unchanged `steady_a`, `steady_b`, `steady_c` MUST reuse sealed
+    -- `CguProduct`s directly via `cached_bundle_idx` while staying bit-exact with `--no-cache`!
+    std
+        .fs
+        .write_str(
+            lib_path.as_str(),
+            "pub fn steady_a(x: i32) -> i32 { x + 10i32 }\n"
+            "pub fn steady_b(x: i32) -> i32 { x * 2i32 }\n"
+            "pub fn steady_c(x: i32) -> i32 { steady_a(x) + steady_b(x) }\n"
+            "pub fn added_extra(y: i32) -> i32 { y + 5i32 }\n"
+            "pub fn main() -> i32 { steady_c(3i32) + added_extra(2i32) }\n",
+        )
+        .unwrap();
+
+    do {
+        var fc = Fcu.new(opts.target);
+        var sources = SourceMap.new();
+        var diags = Vec<luna_base.CompilerDiag>.new();
+        var bindings = codegen.Bindings {}
+        var exps = Vec<luna_resolve.ExpansionRecord>.new();
+        let p2 = project.read_project(req1, opts, sources.ref, fc.ref.strings).unwrap();
+        let _sel =
+            semantic
+                .compile(
+                    fc.ref,
+                    p2.ref,
+                    sources.ref,
+                    diags.ref,
+                    opts.jobs,
+                    req1.fuel,
+                    "",
+                    false,
+                    bindings.ref,
+                    exps.ref,
+                    .keep_sources = true,
+                )
+                .unwrap();
+        std.panic.assert(diags.is_empty());
+        var atom_set = luna_pipeline.AtomicCguSet.new();
+        let sess =
+            native_pipeline_lower
+                .lower_all_units<
+                    fc.ref>(
+                    p2.primary,
+                    null,
+                    null,
+                    .tpde,
+                    opts,
+                    bindings.ref,
+                    atom_set.ref,
+                    .prev_bundle = b1.ref,
+                    .allow_cached_products = true,
+                )
+                .unwrap();
+        var reused = 0usize;
+        var rebuilt = 0usize;
+        for i in 0usize..sess.lowered.len() {
+            if sess.lowered[i].cached_bundle_idx.*.is_some() {
+                reused += 1usize;
+            } else {
+                rebuilt += 1usize;
+            }
+        }
+        std.panic.assert(reused >= 2usize);
+        std.panic.assert(rebuilt >= 2usize);
+    }
+
+    -- Verify SND-CACHE-02 bit-exactness: cached fallback build == `--no-cache` build!
+    let bin_cached = join_paths(out_dir.as_str(), "bin_cached");
+    let bin_nocache = join_paths(out_dir.as_str(), "bin_nocache");
+    let req_c = SemanticRequest { path: app.as_str(), cache_dir: cache_dir.as_str(), output: bin_cached.as_str() }
+    var opts_nc = opts;
+    opts_nc.no_cache = true;
+    let req_nc = SemanticRequest { path: app.as_str(), cache_dir: "", output: bin_nocache.as_str() }
+    let rc = semantic.process(.build_cmd(.native_object), req_c, opts).unwrap();
+    let rnc = semantic.process(.build_cmd(.native_object), req_nc, opts_nc).unwrap();
+    std.panic.assert_eq(rc.exit_code, 0i32);
+    std.panic.assert_eq(rnc.exit_code, 0i32);
+    -- 19 + 7 = 26
+    std.panic.assert_eq(run_bin_exit_code(bin_cached.as_str()), 26i32);
+    std.panic.assert_eq(run_bin_exit_code(bin_nocache.as_str()), 26i32);
+    let bc = std.fs.read_str(bin_cached.as_str()).unwrap();
+    let bnc = std.fs.read_str(bin_nocache.as_str()).unwrap();
+    std.panic.assert_eq(bc.len(), bnc.len());
+    std.panic.assert_eq(Digest256.blake3_bytes(bc.as_slice()), Digest256.blake3_bytes(bnc.as_slice()));
+
+    remove_tree_flat(root.as_str());
+}
+
+test fused_public_verify_and_parallel_assumptions_deterministic_across_workers {
+    let stamp = std.time.SystemTime.now().duration_since(std.time.UNIX_EPOCH).unwrap().subsec_nanos();
+    let root = std.fmt.format("/tmp/luna-par-verify-{}-{}", std.process.id(), stamp);
+    let app = std.fmt.format("{}/app", root.as_str());
+    let src_dir = std.fmt.format("{}/src", app.as_str());
+    let out_dir = std.fmt.format("{}/out", root.as_str());
+    std.fs.create_dir_all(src_dir.as_str()).unwrap();
+    std.fs.create_dir_all(out_dir.as_str()).unwrap();
+
+    std
+        .fs
+        .write_str(
+            std.fmt.format("{}/package.fl", app.as_str()).as_str(),
+            "pub const PACKAGE = { name: \"parver\", version: \"1.0.0\", entry: \"src/lib.fl\" }\n",
+        )
+        .unwrap();
+    std
+        .fs
+        .write_str(
+            std.fmt.format("{}/lib.fl", src_dir.as_str()).as_str(),
+            "fn priv_a(x: i32) -> i32 { x + 1i32 }\n"
+            "fn priv_b(x: i32) -> i32 { priv_a(x) + 2i32 }\n"
+            "fn priv_c(x: i32) -> i32 { priv_b(x) + 3i32 }\n"
+            "fn priv_d(x: i32) -> i32 { priv_c(x) + 4i32 }\n"
+            "pub fn pub_1(x: i32) -> i32 { priv_d(x) }\n"
+            "pub fn pub_2(x: i32) -> i32 { pub_1(x) + 1i32 }\n"
+            "pub fn pub_3(x: i32) -> i32 { pub_2(x) + 1i32 }\n"
+            "pub fn pub_4(x: i32) -> i32 { pub_3(x) + 1i32 }\n"
+            "pub fn main() -> i32 { pub_4(10i32) }\n",
+        )
+        .unwrap();
+
+    var ref_hash: ?Digest256 = null;
+    let worker_counts = [1u16, 4u16, 8u16];
+    for wi in 0usize..worker_counts.len() {
+        var opts = SessionOptions.default_options();
+        opts.no_sysroot = true;
+        opts.no_cache = true;
+        opts.backend = BackendKind.tpde;
+        opts.opt_level = 0u8;
+        opts.jobs = worker_counts[wi].*;
+        let bin = join_paths(out_dir.as_str(), std.fmt.format("bin_w{}", worker_counts[wi].*).as_str());
+        let req = SemanticRequest { path: app.as_str(), output: bin.as_str() }
+        let res = semantic.process(.build_cmd(.native_object), req, opts).unwrap();
+        std.panic.assert_eq(res.exit_code, 0i32);
+        std.panic.assert(res.diagnostics.is_empty());
+        -- 10 + 1 + 2 + 3 + 4 + 1 + 1 + 1 = 23
+        std.panic.assert_eq(run_bin_exit_code(bin.as_str()), 23i32);
+        let bytes = std.fs.read_str(bin.as_str()).unwrap();
+        let h = Digest256.blake3_bytes(bytes.as_slice());
+        if ref_hash is prev? do {
+            std.panic.assert_eq(h, prev);
+        } else {
+            ref_hash = h;
+        }
+    }
+
+    remove_tree_flat(root.as_str());
+}

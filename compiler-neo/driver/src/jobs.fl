@@ -36,6 +36,7 @@ enum Stage {
     contracts,
     bodies,
     verify_public(bool),
+    body_and_verify_public(bool),
 }
 
 derive Clone, Copy for Stage;
@@ -61,6 +62,7 @@ derive Clone, Copy for Pending;
 enum Job {
     unit(UnitJob),
     member { task: *luna_verify.VerificationTask, trace: bool },
+    assumptions(verify_units.AssumptionsTask),
 }
 
 -- SAFETY: run joins before any input or slot is released. Every member
@@ -73,6 +75,10 @@ impl Task for Job {
             .unit(job) => job.run(worker),
             .member { task, trace } => {
                 task.run(worker, .trace = trace);
+                Control.proceed
+            },
+            .assumptions(task) => {
+                task.run(worker);
                 Control.proceed
             },
         }
@@ -149,6 +155,34 @@ fn verify_wave(
     }
 }
 
+fn assumptions_wave(
+    pool: ?*ThreadPool<Job>,
+    fc: *Fcu,
+    inputs: Slice<UnitInput>,
+    batch: Slice<Pending>,
+    slots: Slice<verify_units.AssumptionsSlot>,
+) -> bool {
+    var group = TaskGroup<Job>.new();
+    for i in 0usize..batch.len() {
+        let item = batch[i].*;
+        var src = inputs[item.source].*;
+        src.synth_decls = fc.decls;
+        group
+            .push(
+                Job
+                    .assumptions(
+                        verify_units.AssumptionsTask {
+                            fc: fc,
+                            input: src,
+                            decl: item.decl,
+                            slot: slots[i],
+                        },
+                    ),
+            );
+    }
+    dispatch(pool, group, batch.len())
+}
+
 impl UnitJob {
     fn run(self, worker: usize) -> Control {
         let fc = self.root;
@@ -164,6 +198,25 @@ impl UnitJob {
             },
             .bodies => ensure_fn_body(pt.ref, self.source, self.decl),
             .verify_public(discard) => {
+                let inputs = [self.source];
+                let batch =
+                    [Pending { source: 0usize, module: self.source.hir.module.*.index(), decl: self.decl }];
+                verify_units.publish(pt.ref, inputs.as_slice(), batch.as_slice(), false, discard)! {
+                    _ => self.failed.report(),
+                }
+                return Control.proceed;
+            },
+            .body_and_verify_public(discard) => {
+                let _ = ensure_fn_body(pt.ref, self.source, self.decl)! {
+                    _ => {
+                        self.failed.report();
+                        return Control.proceed;
+                    },
+                }
+                if fc.decls.body(self.decl).is_none() {
+                    self.failed.report();
+                    return Control.proceed;
+                }
                 let inputs = [self.source];
                 let batch =
                     [Pending { source: 0usize, module: self.source.hir.module.*.index(), decl: self.decl }];
@@ -202,7 +255,7 @@ fn run_units(
     for i in 0usize..slots.len() {
         let item = batch[slots[i].index.*].*;
         var source = inputs[item.source].*;
-        if stage matches .signatures or .bodies or .verify_public(_) {
+        if stage matches .signatures or .bodies or .verify_public(_) or .body_and_verify_public(_) {
             source.synth_decls = fc.decls;
         }
         group
@@ -271,28 +324,38 @@ fn signatures(
     return error DriverErr.CompilationFailed while failed.any();
 }
 
-fn index_impls(fc: *Fcu, inputs: Slice<UnitInput>) -> !DriverErr void {
+fn index_impls(fc: *Fcu, inputs: Slice<UnitInput>, pool: ?*ThreadPool<Job>) -> !DriverErr void {
     var builder = ImplIndexBuilder.new();
     var pending = Vec<luna_elab.SignatureObligation>.new();
     var failed = false;
+
+    -- The resolver follows projections across interface boundaries.
+    -- Register all member ordinals in parallel before walking impl chains.
+    var trait_jobs = Vec<Pending>.new();
+    for i in 0usize..inputs.len() {
+        let file = inputs[i].*;
+        for j in 0usize..file.range.len_usize() {
+            continue while file.hir.owners_slice()[j].item_tag.* != .trait_def;
+            trait_jobs
+                .push(
+                    Pending {
+                        source: i,
+                        module: file.hir.module.*.index(),
+                        decl: file.decl(j).unwrap(),
+                    },
+                );
+        }
+    }
+    if not trait_jobs.is_empty() {
+        let trait_failed = Failures.new();
+        run_units(fc, inputs, pool, trait_jobs.as_slice(), .signatures, trait_failed.share())!;
+        if trait_failed.any() {
+            failed = true;
+        }
+    }
+
     do {
         var pt = PerThread<fc>.new(0u16);
-
-        -- The resolver follows projections across interface boundaries.
-        -- Register all member ordinals before asking it to walk those chains.
-        for i in 0usize..inputs.len() {
-            let file = inputs[i].*;
-
-            for j in 0usize..file.range.len_usize() {
-                continue while file.hir.owners_slice()[j].item_tag.* != .trait_def;
-                let _ = ensure_decl_sig(pt.ref, file, file.decl(j).unwrap())! {
-                    _ => {
-                        failed = true;
-                        continue;
-                    },
-                }
-            }
-        }
 
         for i in 0usize..inputs.len() {
             let input = inputs[i].*;
@@ -491,7 +554,7 @@ fn analyze_inputs(
         -- The revision barrier verified all impl and initializer inputs.
         signatures(fc, inputs, pool, .dirty = dirty)!;
     } else {
-        let indexed = index_impls(fc, inputs);
+        let indexed = index_impls(fc, inputs, pool);
 
         -- A failed method obligation does not erase unrelated impl heads.
         -- Keep the fully collected index through the diagnostic pass, then
@@ -752,35 +815,41 @@ fn analyze_inputs(
 
     -- Interface calls depend only on the registered contracts. Failure of
     -- one public body must not hide independent errors in later batches.
+    -- When no private group failed, fuse body elaboration and public
+    -- verification into one LPT-ordered wave across all workers: eliminates
+    -- inter-batch serial barriers and keeps live public BodyIrs bounded to
+    -- `<= workers` (hot in L1/L2 cache during verify, then immediately freed).
     let failed = Failures.new();
-    start = 0usize;
-    let batch_width = workers * 8usize;
-    while start < interfaces.len() {
-        let end = (start + batch_width).min(interfaces.len());
-        let batch = public_jobs.slice(start, end).unwrap();
-        run_units(fc, inputs, pool, batch, .bodies, failed.share())!;
-        var ready = Vec<Pending>.with_capacity(batch.len());
-        for i in start..end {
-            if fc.decls.body(public_jobs[i].decl.*).is_none() {
-                failed.report();
-                continue;
-            }
+    if unavailable.is_empty() {
+        run_units(fc, inputs, pool, public_jobs, .body_and_verify_public(discard), failed.share())!;
+    } else {
+        start = 0usize;
+        let batch_width = workers * 8usize;
+        while start < interfaces.len() {
+            let end = (start + batch_width).min(interfaces.len());
+            let batch = public_jobs.slice(start, end).unwrap();
+            run_units(fc, inputs, pool, batch, .bodies, failed.share())!;
+            var ready = Vec<Pending>.with_capacity(batch.len());
+            for i in start..end {
+                if fc.decls.body(public_jobs[i].decl.*).is_none() {
+                    failed.report();
+                    continue;
+                }
 
-            -- Check the actual targets. A failed private group may be
-            -- used from another module in the very same package.
-            if not unavailable.is_empty() {
+                -- Check the actual targets. A failed private group may be
+                -- used from another module in the very same package.
                 let needs_group = luna_verify
                     .uses_local_summary(fc, public_jobs[i].decl.*, .unavailable = unavailable.as_slice())! {
                     _ => return error DriverErr.CompilationFailed,
                 }
                 continue while needs_group;
+                ready.push(public_jobs[i].*);
             }
-            ready.push(public_jobs[i].*);
-        }
 
-        -- Join before elaborating more bodies to bound live IR storage.
-        run_units(fc, inputs, pool, ready.as_slice(), .verify_public(discard), failed.share())!;
-        start = end;
+            -- Join before elaborating more bodies to bound live IR storage.
+            run_units(fc, inputs, pool, ready.as_slice(), .verify_public(discard), failed.share())!;
+            start = end;
+        }
     }
     return error DriverErr.CompilationFailed while not unavailable.is_empty() or failed.any();
 }

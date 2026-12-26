@@ -97,6 +97,7 @@ struct FlowBatch {
     fc: *Fcu,
     units: Slice<IirUnit>,
     ready: Slice<ReadyUnit>,
+    skip: Slice<bool>,
     syms: *UnitSymTable,
     info: *luna_iir.CodegenInfo,
     rodata: *RodataTable,
@@ -186,14 +187,19 @@ impl Task for FlowJob {
 }
 
 fn dispatch_flow(batch: *FlowBatch, workers: usize) -> !DriverErr void {
-    var pool = ThreadPool<FlowJob>.new(workers)! {
-        _ => return,
-    }
     var tasks = TaskGroup<FlowJob>.new();
     var weights = Vec<u32>.with_capacity(batch.units.*.len());
     for i in 0usize..batch.units.*.len() {
+        continue while batch.skip.*[i].*;
         weights.push(batch.units.*[i].inst_count().max(1usize).as(u32));
         tasks.push(FlowJob { batch: batch, index: i });
+    }
+    let count = weights.len();
+    return while count == 0usize;
+    let effective = workers.min(count);
+    return while effective < 2usize;
+    var pool = ThreadPool<FlowJob>.new(effective)! {
+        _ => return,
     }
     let _ = pool.run_lpt(tasks, weights.as_slice())! {
         _ => return error DriverErr.CompilationFailed,
@@ -204,6 +210,7 @@ fn lower_batch(
     fc: *Fcu,
     units: Slice<IirUnit>,
     plans: Slice<ReadyUnit>,
+    skip: Slice<bool>,
     syms: *UnitSymTable,
     info: *luna_iir.CodegenInfo,
     rodata: *RodataTable,
@@ -219,6 +226,7 @@ fn lower_batch(
             fc: fc,
             units: units,
             ready: plans,
+            skip: skip,
             syms: syms,
             info: info,
             rodata: rodata,
@@ -264,6 +272,7 @@ struct LoweredFlowUnit {
     takes_ctx: bool = false,
     was_inlined: bool = false,
     return_abi_specialized: bool = false,
+    cached_bundle_idx: ?usize = null,
 }
 
 struct LoweredSession {
@@ -825,6 +834,8 @@ fn lower_all_units(
     bindings: *Bindings,
     atom_set: *AtomicCguSet,
     .prof: ?*timings.PhaseTimings = null,
+    .prev_bundle: ?*codegen_cache.IncBundle = null,
+    .allow_cached_products: bool = false,
 ) -> !DriverErr LoweredSession
 where
     quote fc: *Fcu,
@@ -1042,12 +1053,82 @@ where
     }
     units.truncate(plans.len());
 
+    -- Content-addressed per-unit FlowIR + codegen reuse for unchanged units
+    -- during full/fallback non-inlining (TPDE -O0) builds. Every single input
+    -- to FlowIR lowering & emission (`physical_key`, `iir_hash`, `abi_sig_hash`,
+    -- `verified_hash`, `augment_hash`, `sym_name`, `callee_sig_digest`, flags)
+    -- is cryptographically matched so output stays 100% bit-exact (`SND-CACHE-02`).
+    -- Actual `.flprod` decoding is deferred to codegen after `CodegenInfo` ends.
+    var cached_indices = Vec<?usize>.with_capacity(units.len());
+    var skip_lower = Vec<bool>.with_capacity(units.len());
+    for _ in 0usize..units.len() {
+        cached_indices.push(null);
+        skip_lower.push(false);
+    }
+    if allow_cached_products and not run_inlining {
+        if prev_bundle is bundle? do {
+            if not bundle.instances.is_empty() {
+                let payload_len = bundle.payload_len.*;
+                var bundle_idx =
+                    std.collections.HashMap<PhysicalCodegenKey, usize>.with_capacity(bundle.instances.len());
+                for bi in 0usize..bundle.instances.len() {
+                    let _ = bundle_idx.insert(bundle.instances[bi].physical_key.*, bi);
+                }
+                var abi_by_key =
+                    std.collections.HashMap<PhysicalCodegenKey, Digest128>.with_capacity(units.len());
+                var sym_by_key =
+                    std.collections.HashMap<PhysicalCodegenKey, SymId>.with_capacity(units.len());
+                for ui in 0usize..units.len() {
+                    let u = units[ui];
+                    let _ = abi_by_key.insert(u.physical_key.*, u.abi_sig_hash.*);
+                    let _ = sym_by_key.insert(u.physical_key.*, plans[ui].sym.*);
+                }
+                for ui in 0usize..units.len() {
+                    let u = units[ui];
+                    let ready = plans[ui];
+                    continue while ready.plan.max_frame_bytes.*.is_some()
+                        or codegen_cache.unit_has_effect_or_dyn(u);
+                    let bidx? = bundle_idx.get(u.physical_key.*) else { continue; }
+                    let inst = bundle.instances[bidx];
+                    let flags = inst.flags.*;
+                    continue while inst.iir_hash.* != u.content_hash.*
+                        or inst.abi_sig_hash.* != u.abi_sig_hash.*
+                        or inst.verified_hash.* != u.verified_hash.*
+                        or inst.augment_hash.* != ready.atom_key.augment_hash.*
+                        or builtin.math.bit_and(flags, codegen_cache.INC_INST_HAS_MAX_FRAME) != 0u8
+                        or builtin.math.bit_and(flags, codegen_cache.INC_INST_HAS_DYN_DISPATCH) != 0u8
+                        or builtin.math.bit_and(flags, codegen_cache.INC_INST_WAS_INLINED) != 0u8;
+                    let is_entry_role = ready.atom_key.role.* matches .domain_entry(_);
+                    let cached_entry =
+                        builtin.math.bit_and(flags, codegen_cache.INC_INST_IS_ENTRY) != 0u8;
+                    let cached_test =
+                        builtin.math.bit_and(flags, codegen_cache.INC_INST_IS_TEST) != 0u8;
+                    let cached_tctx =
+                        builtin.math.bit_and(flags, codegen_cache.INC_INST_TAKES_CTX) != 0u8;
+                    continue while is_entry_role != cached_entry
+                        or u.link_attrs.is_test.* != cached_test
+                        or native_lower.unit_takes_exec_ctx(fc.pool, u) != cached_tctx;
+                    let cur_sym = fc.strings.get(ready.sym.*).unwrap_or("");
+                    continue while inst.sym_name.as_str() != cur_sym;
+                    let cdig = codegen_cache.compute_callee_sig_digest(fc, u, abi_by_key.ref, sym_by_key.ref);
+                    continue while inst.callee_sig_digest.* != cdig;
+                    let off = inst.flprod_off.*.as(usize);
+                    let len = inst.flprod_len.*.as(usize);
+                    continue while off > payload_len or len > payload_len - off;
+                    cached_indices.set(ui, bidx);
+                    skip_lower.set(ui, true);
+                }
+            }
+        }
+    }
+
     let workers = requests.effective_workers(opts.jobs)!.min(1usize + units.len() / 16usize);
     var results = Vec<?LowerResult>.with_capacity(units.len());
     lower_batch(
         fc,
         units.as_slice(),
         plans.as_slice(),
+        skip_lower.as_slice(),
         unit_syms_tbl.ref,
         info.ref,
         rodata.ref,
@@ -1062,6 +1143,31 @@ where
     for i in 0usize..units.len() {
         let u = units[i];
         let ready = plans.pop().unwrap();
+        if skip_lower.get(i).unwrap() {
+            flows.push(FlowGraph.new(u.physical_key.*, ready.sym));
+            metas
+                .push(
+                    LoweredFlowMeta {
+                        unit_idx: i,
+                        atom_id: ready.atom_id,
+                        atom_key: ready.atom_key,
+                        sym: ready.sym,
+                        plan: ready.plan,
+                        inline_hint: ready.inline_hint,
+                        import_syms: Vec<SymId>.new(),
+                        call_facts: LoweredCallFacts {
+                            has_indirect_call: false,
+                            has_dyn_call: false,
+                            osdc_suspend_count: 0u32,
+                            osdc_drop_count: 0u32,
+                            local_frame_est_bytes: 0u32,
+                        },
+                        dep_summary_hashes: Vec<Digest128>.new(),
+                        frame_est_bytes: 0u32,
+                    },
+                );
+            continue;
+        }
         var low = if results[i].take() is done? do {
             effect_synth.uses_effect_rt = effect_synth.uses_effect_rt or done.uses_effect_rt;
             effect_synth.uses_capturing_rt = effect_synth.uses_capturing_rt or done.uses_capturing_rt;
@@ -1399,12 +1505,36 @@ where
     was_inlined_flags.reverse();
     metas.reverse();
     flows.reverse();
+    cached_indices.reverse();
     var lowered = Vec<LoweredFlowUnit>.with_capacity(metas.len());
     while metas.pop() is m? do {
         let f_slot? = flows.pop() else { return error DriverErr.CompilationFailed; }
         let f_val? = f_slot else { return error DriverErr.CompilationFailed; }
+        let cached_idx_opt = cached_indices.pop().unwrap_or(null);
         let was_inlined = was_inlined_flags.pop().unwrap_or(false);
         let takes_ctx = native_lower.unit_takes_exec_ctx(fc.pool, units[m.unit_idx]);
+        if cached_idx_opt is bidx? do {
+            lowered
+                .push(
+                    LoweredFlowUnit {
+                        unit_idx: m.unit_idx,
+                        atom_id: m.atom_id,
+                        atom_key: m.atom_key,
+                        sym: m.sym,
+                        plan: m.plan,
+                        inline_hint: m.inline_hint,
+                        flow: f_val,
+                        import_syms: m.import_syms,
+                        call_facts: m.call_facts,
+                        dep_summary_hashes: m.dep_summary_hashes,
+                        takes_ctx: takes_ctx,
+                        was_inlined: false,
+                        return_abi_specialized: false,
+                        cached_bundle_idx: bidx,
+                    },
+                );
+            continue;
+        }
         var flow = f_val;
         var plan = m.plan;
         let prof = plan.profile.unwrap_or(.debug);
@@ -1736,6 +1866,7 @@ struct IncrementalCompileOutput {
     dirty_units: Vec<IirUnit>,
     dirty_products: Vec<luna_pipeline.CguProduct>,
     dirty_syms: Vec<SymId>,
+    dirty_aug_hashes: Vec<Digest128>,
     dirty_takes_ctx: Vec<bool>,
     dirty_max_frames: Vec<?u32>,
     dirty_synth_products: Vec<luna_pipeline.CguProduct>,
@@ -1978,6 +2109,7 @@ where
             dirty_units: Vec<IirUnit>.new(),
             dirty_products: Vec<luna_pipeline.CguProduct>.new(),
             dirty_syms: Vec<SymId>.new(),
+            dirty_aug_hashes: Vec<Digest128>.new(),
             dirty_takes_ctx: Vec<bool>.new(),
             dirty_max_frames: Vec<?u32>.new(),
             dirty_synth_products: Vec<luna_pipeline.CguProduct>.new(),
@@ -2099,6 +2231,7 @@ where
 
     var lowered = Vec<LoweredFlowUnit>.with_capacity(dedup_units.len());
     var dirty_syms = Vec<SymId>.with_capacity(dedup_units.len());
+    var dirty_aug_hashes = Vec<Digest128>.with_capacity(dedup_units.len());
     var dirty_takes_ctx = Vec<bool>.with_capacity(dedup_units.len());
     var dirty_max_frames = Vec<?u32>.with_capacity(dedup_units.len());
 
@@ -2195,6 +2328,7 @@ where
         )!;
         let tctx = native_lower.unit_takes_exec_ctx(fc.pool, u);
         dirty_syms.push(sym);
+        dirty_aug_hashes.push(aug_hash);
         dirty_takes_ctx.push(tctx);
         dirty_max_frames.push(plan_mut.max_frame_bytes);
         lowered
@@ -2322,6 +2456,7 @@ where
         dirty_units: dedup_units,
         dirty_products: dirty_products,
         dirty_syms: dirty_syms,
+        dirty_aug_hashes: dirty_aug_hashes,
         dirty_takes_ctx: dirty_takes_ctx,
         dirty_max_frames: dirty_max_frames,
         dirty_synth_products: dirty_synth_products,

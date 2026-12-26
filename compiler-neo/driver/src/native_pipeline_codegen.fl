@@ -506,15 +506,11 @@ fn emit_batch(
     opts: SessionOptions,
 ) -> !DriverErr void {
     let count = session.lowered.len();
-    let workers = requests.effective_workers(opts.jobs)!.min(count);
-    return while workers < 2usize;
-    var pool = ThreadPool<EmitJob>.new(workers)! {
-        _ => return,
-    }
     var tasks = TaskGroup<EmitJob>.new();
     var weights = Vec<u32>.with_capacity(count);
     for i in 0usize..count {
         let item = session.lowered[i];
+        continue while item.cached_bundle_idx.*.is_some();
         weights.push(item.flow.node_count().max(1usize).as(u32));
         tasks.push(EmitJob {
             unit: session.units[item.unit_idx.*],
@@ -523,6 +519,12 @@ fn emit_batch(
             backend: backend,
             output: session.emissions[i],
         });
+    }
+    let to_emit = weights.len();
+    let workers = requests.effective_workers(opts.jobs)!.min(to_emit);
+    return while workers < 2usize;
+    var pool = ThreadPool<EmitJob>.new(workers)! {
+        _ => return,
     }
     let _ = pool.run_lpt(tasks, weights.as_slice())! {
         _ => return error DriverErr.CompilationFailed,
@@ -1024,6 +1026,23 @@ fn compile_aarch64_synth_unit(
     (prod, PulledRtSummary { sym: su.sym.*, frame_bytes: out.layout.total_frame_bytes })
 }
 
+fn decode_cached_bundle_product(
+    bundle: *codegen_cache.IncBundle,
+    bidx: usize,
+    fc: *Fcu,
+) -> !DriverErr CguProduct {
+    let inst = bundle.instances[bidx];
+    let payload = bundle.payload_slice();
+    let off = inst.flprod_off.*.as(usize);
+    let len = inst.flprod_len.*.as(usize);
+    let slice? = payload.slice(off, off + len) else { return error DriverErr.CacheCorrupted; }
+    var buf = Vec<u8>.with_capacity(len);
+    buf.extend_from_slice(slice);
+    luna_hydrate.decode_flprod_full(buf.as_slice(), fc.strings)! {
+        _ => return error DriverErr.CacheCorrupted,
+    }
+}
+
 fn compile_aarch64_products(
     fc: *Fcu,
     session: *LoweredSession,
@@ -1034,6 +1053,7 @@ fn compile_aarch64_products(
     entry_sym: ?SymId,
     .prof: ?*timings.PhaseTimings = null,
     .skip_rt_pull: bool = false,
+    .prev_bundle: ?*codegen_cache.IncBundle = null,
 ) -> !DriverErr Vec<CguProduct>
 where
     requires separated(fc, session),
@@ -1064,6 +1084,24 @@ where
     for i in 0usize..session.lowered.len() {
         let item = session.lowered[i];
         let u = session.units[item.unit_idx.*];
+        if item.cached_bundle_idx.* is bidx? do {
+            if prev_bundle is bundle? do {
+                let cached_prod = decode_cached_bundle_product(bundle, bidx, fc)!;
+                for ci in 0usize..cached_prod.header.imports.len() {
+                    item.import_syms.push(cached_prod.header.imports[ci].symbol.*);
+                }
+                let cbytes = if not cached_prod.header.section_tocs.is_empty() {
+                    cached_prod.header.section_tocs[0usize].byte_len.*.as(u32)
+                } else {
+                    0u32
+                }
+                user_metas.push(build_compiled_user_meta(
+                    item, u.key.decl.*, cached_prod.header.ipra.actual_frame_bytes, cbytes, cached_prod.header.wire.cgu_digest,
+                ));
+                products.push(cached_prod);
+                continue;
+            }
+        }
         let raw = if session.emissions[i].take() is emitted? do {
             emitted
         } else {
@@ -1141,6 +1179,7 @@ fn compile_x86_products(
     opts: SessionOptions,
     entry_sym: ?SymId,
     .prof: ?*timings.PhaseTimings = null,
+    .prev_bundle: ?*codegen_cache.IncBundle = null,
 ) -> !DriverErr Vec<CguProduct>
 where
     requires separated(fc, session),
@@ -1173,6 +1212,24 @@ where
     for i in 0usize..session.lowered.len() {
         let item = session.lowered[i];
         let u = session.units[item.unit_idx.*];
+        if item.cached_bundle_idx.* is bidx? do {
+            if prev_bundle is bundle? do {
+                let cached_prod = decode_cached_bundle_product(bundle, bidx, fc)!;
+                for ci in 0usize..cached_prod.header.imports.len() {
+                    item.import_syms.push(cached_prod.header.imports[ci].symbol.*);
+                }
+                let cbytes = if not cached_prod.header.section_tocs.is_empty() {
+                    cached_prod.header.section_tocs[0usize].byte_len.*.as(u32)
+                } else {
+                    0u32
+                }
+                user_metas.push(build_compiled_user_meta(
+                    item, u.key.decl.*, cached_prod.header.ipra.actual_frame_bytes, cbytes, cached_prod.header.wire.cgu_digest,
+                ));
+                products.push(cached_prod);
+                continue;
+            }
+        }
         let raw = if session.emissions[i].take() is emitted? do {
             emitted
         } else {

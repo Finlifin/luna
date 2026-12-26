@@ -11,6 +11,7 @@ use luna_base.{DeclId, SymId}
 use luna_body_ir.{BodyIr, BodyWordSink}
 use luna_pool.{RuntimeAtom, RuntimeAtomKind, RuntimeEnvId, SemanticPool, TermId, TypeRef}
 use mmap_kit.ReadView;
+use std.collections.HashMap;
 use std.mem.{Allocator, realloc_effect}
 use std.prelude.*;
 
@@ -19,6 +20,7 @@ struct BodySection {
     directory: Section,
     data: Section,
     envs: Vec<RuntimeEnvId>,
+    env_index: HashMap<RuntimeEnvId, u32>,
 }
 
 impl BodyWordSink for BodySection {
@@ -67,22 +69,40 @@ impl BodyWordSink for BodySection {
     fn put_env(*self, env: RuntimeEnvId) -> !FlimgErr void
     where
         outcomes
-            modify(self.data, self.envs)
-                and kill(self.data.bytes.buffer(), self.envs.buffer())
+            modify(self.data, self.envs, self.env_index)
+                and kill(self.data.bytes.buffer(), self.envs.buffer(), self.env_index.buffer())
                 and heap_effect(),
     {
         if env == RuntimeEnvId.empty {
             self.data.word(0u32);
             return;
         }
-        for i in 0usize..self.envs.len() {
-            if self.envs.get(i) == env {
-                self.data.word(i.as(u32) + 1u32);
-                return;
+        let n = self.envs.len();
+        if n <= 8usize and self.env_index.is_empty() {
+            for i in 0usize..n {
+                if self.envs.get(i) == env {
+                    self.data.word(i.as(u32) + 1u32);
+                    return;
+                }
             }
+            self.envs.push(env);
+            let slot = self.envs.len().as(u32);
+            if self.envs.len() > 8usize {
+                for i in 0usize..self.envs.len() {
+                    let _ = self.env_index.insert(self.envs.get(i).unwrap(), i.as(u32) + 1u32);
+                }
+            }
+            self.data.word(slot);
+            return;
+        }
+        if self.env_index.get(env) is slot? do {
+            self.data.word(slot);
+            return;
         }
         self.envs.push(env);
-        self.data.word(self.envs.len().as(u32));
+        let slot = self.envs.len().as(u32);
+        let _ = self.env_index.insert(env, slot);
+        self.data.word(slot);
     }
 }
 
@@ -100,9 +120,10 @@ impl BodySection {
     fn new(plan: TermPlan, count: usize) -> Self {
         Self {
             plan: plan,
-            directory: Section.new(.body_index_and_ir, count),
-            data: Section.new(.body_index_and_ir, 0usize),
+            directory: Section.with_capacity(.body_index_and_ir, count, count * 16usize),
+            data: Section.with_capacity(.body_index_and_ir, 0usize, count * 64usize),
             envs: Vec<RuntimeEnvId>.new(),
+            env_index: HashMap<RuntimeEnvId, u32>.new(),
         }
     }
 
@@ -165,10 +186,13 @@ impl BodySection {
         self.directory.word(stream.as(u32));
         self.directory.word(len.as(u32));
         self.envs.truncate(0usize);
+        if not self.env_index.is_empty() {
+            self.env_index.clear();
+        }
     }
 
     fn finish(self) -> !FlimgErr Tuple<TermPlan, Section> {
-        let BodySection { plan, directory, data, envs: _ } = self;
+        let BodySection { plan, directory, data, envs: _, env_index: _ } = self;
         var result = directory;
         return error FlimgErr.InvalidRecord while result.bytes.len() != result.entries * 16usize;
         result.ref.bytes.extend_from_slice(data.bytes.as_slice());

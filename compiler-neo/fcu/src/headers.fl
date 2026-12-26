@@ -8,7 +8,7 @@
 -}
 use decl_columns.DeclColumns;
 use decl_table.{DeclMeta, DeclSource}
-use luna_base.{DeclId, SymId}
+use luna_base.{DeclId, ExtraSlice, SymId}
 use luna_pool.{TermId, TypeId, TypeLayout}
 use std.mem.Box;
 use std.prelude.*;
@@ -44,6 +44,54 @@ fn summary_eq(a: ?FnVerificationSummary, b: ?FnVerificationSummary) -> bool {
     }
 }
 
+struct PublishedContract {
+    raw: decl_columns.Contract,
+    words: Vec<u32>,
+    trait_bound: ?Vec<u32>,
+    trait_bound_views: ?Vec<u32>,
+    conditions: ?Vec<u32>,
+    proven_exit: ?Vec<u32>,
+    effect_views: ?Vec<u32>,
+    forwarding: ?Vec<TermId>,
+    direct_view: ?TermId,
+}
+
+fn copy_contract_slice(extra: Slice<u32>, span: ExtraSlice) -> Vec<u32> {
+    var out = Vec<u32>.with_capacity(span.len_usize());
+    if not span.is_empty() {
+        out.extend_from_slice(extra.slice(span.start_usize(), span.end_usize()).unwrap());
+    }
+    out
+}
+
+fn copy_opt_contract_slice(extra: Slice<u32>, span_opt: ?ExtraSlice) -> ?Vec<u32> {
+    let span = span_opt?;
+    copy_contract_slice(extra, span)
+}
+
+fn build_published_contract(extra: Slice<u32>, c: decl_columns.Contract) -> PublishedContract {
+    let forwarding: ?Vec<TermId> = if c.forwarding is fspan? do {
+        var terms = Vec<TermId>.with_capacity(fspan.len_usize());
+        for j in fspan.start_usize()..fspan.end_usize() {
+            terms.push(TermId.from_raw(extra[j].*).unwrap());
+        }
+        terms
+    } else {
+        null
+    }
+    PublishedContract {
+        raw: c,
+        words: copy_contract_slice(extra, c.words),
+        trait_bound: copy_opt_contract_slice(extra, c.trait_bound),
+        trait_bound_views: copy_opt_contract_slice(extra, c.trait_bound_views),
+        conditions: copy_opt_contract_slice(extra, c.conditions),
+        proven_exit: copy_opt_contract_slice(extra, c.proven_exit),
+        effect_views: copy_opt_contract_slice(extra, c.effect_views),
+        forwarding: forwarding,
+        direct_view: c.direct_view,
+    }
+}
+
 struct Row {
     meta: DeclMeta,
     signature: ?TypeId,
@@ -51,6 +99,8 @@ struct Row {
     const_value: ?TermId,
     layout: ?TypeLayout,
     summary: ?FnVerificationSummary,
+    contract_raw: ?decl_columns.Contract,
+    contract: ?Box<PublishedContract>,
     fields: Vec<Tuple<SymId, TermId>>,
     associated: Vec<DeclId>,
 }
@@ -141,6 +191,7 @@ impl Headers {
         let const_value = cols.values.get(i).unwrap();
         let layout = cols.layouts.get(i).unwrap();
         let summary = cols.summaries.get(i).unwrap();
+        let contract_raw = cols.contracts.get(i).unwrap();
         if cols.headers.get_ref(i) is box? do {
             let old = box.as_ptr();
 
@@ -151,6 +202,7 @@ impl Headers {
                 and old.source.* == source
                 and old.const_value.* == const_value
                 and old.layout.* == layout
+                and old.contract_raw.* == contract_raw
                 and summary_eq(old.summary.*, summary);
         }
         var fields = Vec<Tuple<SymId, TermId>>.with_capacity(meta.fields.len_usize());
@@ -163,6 +215,11 @@ impl Headers {
             let j = meta.associated.start_usize() + k;
             associated.push(cols.associated.get(j).unwrap());
         }
+        let contract: ?Box<PublishedContract> = if contract_raw is c? do {
+            Box<PublishedContract>.new(build_published_contract(cols.contract_extra.as_slice(), c))
+        } else {
+            null
+        }
         let row =
             Box<Row>
                 .new(
@@ -173,6 +230,8 @@ impl Headers {
                         const_value: const_value,
                         layout: layout,
                         summary: summary,
+                        contract_raw: contract_raw,
+                        contract: contract,
                         fields: fields,
                         associated: associated,
                     },
