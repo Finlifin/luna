@@ -1,0 +1,216 @@
+use builtin.fmt.{ByteWriter, Display}
+use cursor.{CsvCursor, CsvOptions}
+use errors.CsvErr;
+use std.prelude.*;
+use writer.{CsvWriter, QuoteMode, write_quote_runs}
+
+pure comptime fn field_at(fields: meta.List<meta.FieldOf<S>>, i: Integer) -> meta.FieldOf<S> where S = fields[i];
+
+pub enum RecordErr {
+    Syntax(CsvErr),
+    MissingHeader,
+    DuplicateHeader,
+    Width(usize),
+    InvalidValue(usize, usize),
+}
+
+derive Clone, Copy, Debug for RecordErr;
+
+pub trait Cell {
+    fn parse_cell(text: str) -> ?Self;
+}
+
+impl Cell for String {
+    fn parse_cell(text: str) -> ?Self = String.from_str(text);
+}
+
+impl Cell for ?T where T {
+    fn parse_cell(text: str) -> ?Self {
+        let absent: ?T = null;
+        return absent while text.is_empty();
+        let value: ?T = parse(T, text)?;
+        value
+    }
+}
+
+fn parse(comptime F: Type, text: str) -> ?F {
+    inline if F :- Cell {
+        F.as(Cell).parse_cell(text)
+    } else {
+        inline if F :- FromStr {
+            F.as(FromStr).from_str(text)! { _ => return null, }
+        } else {
+            meta.compilation.err("CSV fields require FromStr or Cell")
+        }
+    }
+}
+
+pub struct Rows where T {
+    cursor: CsvCursor,
+    columns: Vec<usize>,
+    width: usize,
+    scratch: String,
+    done: bool,
+}
+
+fn unescape(cursor: *CsvCursor, scratch: *String) -> &(cursor, scratch) !RecordErr Tuple<str, bool> {
+    let field = cursor.scan_field()! { e => return error RecordErr.Syntax(e), }
+    let text = cursor.input.*.slice(field.start.as(u64), field.end.as(u64)).unwrap();
+    return (text, field.row_done) while not field.escaped;
+    scratch.clear();
+    write_quote_runs(text, cursor.options.quote_char.*, QuoteMode.unescape, scratch)! {
+        _ => builtin.control.runtime_abort(),
+    }
+    return (scratch.as_str(), field.row_done);
+}
+
+pub fn rows(comptime T: Type, input: str, .options: CsvOptions = CsvOptions.new()) -> &input !RecordErr Rows<T> {
+    var cursor = CsvCursor.with_options(input, options);
+    const fields = T.fields();
+    var columns = Vec<usize>.new();
+    var width = fields.len().as(usize);
+    var scratch = String.new();
+    if options.has_header {
+        return error RecordErr.MissingHeader while not cursor.ref.begin_row();
+        var header = Vec<String>.new();
+        while true {
+            let (text, last) = unescape(cursor.ref, scratch.ref)!;
+            for j in 0usize..header.len() {
+                return error RecordErr.DuplicateHeader while header[j].as_str() == text;
+            }
+            header.push(String.from_str(text));
+            break while last;
+        }
+        cursor.ref.finish_row();
+        width = header.len();
+        inline for i in 0..fields.len() {
+            const key: str = field_at(fields, i).name()'tag_name;
+            var found = false;
+            for j in 0usize..width {
+                if header[j].as_str() == key {
+                    columns.push(j);
+                    found = true;
+                    break;
+                }
+            }
+            return error RecordErr.MissingHeader while not found;
+        }
+    } else {
+        for j in 0usize..width { columns.push(j); }
+    }
+    Rows<T> { cursor: cursor, columns: columns, width: width, scratch: scratch, done: false }
+}
+
+impl Rows<T> where T {
+    pub fn next(*self) -> !RecordErr ?T
+    where outcomes modify(self) and kill(self.scratch.buffer()) and heap_effect()
+    {
+        return null while self.done.* or not self.cursor.begin_row();
+        self.done.* = true;
+        let line = self.cursor.row_line.*;
+        const fields = T.fields();
+        var record = meta.StructInit<T>.new();
+        var col = 0usize;
+        while true {
+            let (text, last) = unescape(self.cursor, self.scratch)!;
+            inline for i in 0..fields.len() {
+                const f = field_at(fields, i);
+                if self.columns[i.as(usize)].* == col {
+                    let value? = parse(f.Type(), text) else { return error RecordErr.InvalidValue(line, col + 1usize); }
+                    record.put(f, value);
+                }
+            }
+            col += 1usize;
+            break while last;
+        }
+        return error RecordErr.Width(line) while col != self.width.*;
+        self.cursor.finish_row();
+        self.done.* = false;
+        record.finish()
+    }
+}
+
+pub fn from_str(comptime T: Type, input: str, .options: CsvOptions = CsvOptions.new()) -> &input !RecordErr Vec<T> {
+    var reader = rows(T, input, .options = options)!;
+    var result = Vec<T>.new();
+    while (reader.ref.next()!) is item? do { result.push(item); }
+    result
+}
+
+fn format_cell(value: *T, scratch: *String) where T :- Display {
+    value.fmt(scratch)! { _ => builtin.control.runtime_abort(), }
+}
+
+trait WriteCell {
+    fn format_csv(*self, scratch: *String);
+}
+
+impl WriteCell for ?T where T :- Display {
+    fn format_csv(*self, scratch: *String) {
+        self match {
+            item? => format_cell(item, scratch),
+            null => (),
+        }
+    }
+}
+
+impl WriteCell for T where T :- Display, requires not Type.predicates.is_optional(T) {
+    fn format_csv(*self, scratch: *String) {
+        format_cell(self, scratch);
+    }
+}
+
+impl:record_writer CsvWriter {
+    pub fn write_header(*self, comptime T: Type, out: *W) -> !W.Err void
+    where W :- ByteWriter, outcomes modify(self, out) and heap_effect()
+    {
+        const fields = T.fields();
+        inline for i in 0..fields.len() {
+            const key: str = field_at(fields, i).name()'tag_name;
+            self.write_field(key, out)!;
+        }
+        self.end_record(out)!;
+    }
+
+    pub fn write_row(*self, row: *T, out: *W) -> !W.Err void
+    where T, W :- ByteWriter, outcomes modify(self, out, row) and heap_effect()
+    {
+        const fields = T.fields();
+        var scratch = String.new();
+        inline for i in 0..fields.len() {
+            const f = field_at(fields, i);
+            let ptr = f.ptr(row);
+            scratch.clear();
+            ptr.format_csv(scratch.ref);
+            self.write_field(scratch.as_str(), out)!;
+        }
+        self.end_record(out)!;
+    }
+}
+
+struct Student { pub name: String, pub age: u16, pub mark: ?i32 }
+
+test typed_records_reorder_escape_and_validate {
+    let csv = "age,name,mark\n20,\"A\"\"da\",9\n21,B,\n";
+    let data = from_str(Student, csv).unwrap();
+    std.panic.assert(data.len() == 2usize and data[0usize].name.as_str() == "A\"da");
+    std.panic.assert(data[0usize].mark.* == 9i32 and data[1usize].mark.* == null);
+    var out = String.new();
+    var writer = CsvWriter.new();
+    writer.ref.write_header(Student, out.ref).unwrap();
+    writer.ref.write_row(data[0usize], out.ref).unwrap();
+    std.panic.assert(out.as_str() == "name,age,mark\n\"A\"\"da\",20,9\n");
+    std.panic.assert(rows(Student, "age,name\n") matches error RecordErr.MissingHeader);
+    std.panic.assert(rows(Student, "age,name,age\n") matches error RecordErr.DuplicateHeader);
+    var reader = rows(Student, "name,age,mark\nA,99999,\n").unwrap();
+    std.panic.assert(reader.ref.next() matches error RecordErr.InvalidValue(2usize, 2usize));
+    std.panic.assert(reader.ref.next() matches null!);
+}
+
+test typed_tsv_stream_checks_width_before_delivering_rows {
+    let options = CsvOptions.tsv(.has_header = false);
+    var stream = rows(Student, "Ada\t20\t5\nBob\t22\n", .options = options).unwrap();
+    let first = stream.ref.next().unwrap().unwrap();
+    std.panic.assert(stream.ref.next() matches error RecordErr.Width(2usize));
+    std.panic.assert(first.name.as_str() == "Ada" and first.age == 20u16);
+}
