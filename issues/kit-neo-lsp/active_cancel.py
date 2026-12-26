@@ -7,10 +7,13 @@ a new server, a cold standalone document and a 30-second deadline.
 import argparse
 from collections import deque
 from contextlib import contextmanager
+import io
 import json
 import os
 from pathlib import Path
+import re
 import signal
+from statistics import median
 import subprocess
 import tempfile
 import threading
@@ -28,7 +31,7 @@ def elapsed(start):
 
 
 @contextmanager
-def server(binary, root, phase):
+def server(binary, root, phase, stamps=None):
     proc = subprocess.Popen([binary, "lsp", "--stdio"], cwd=root,
                             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                             env={**os.environ, "LUNA_TIMINGS": "1"}, start_new_session=True)
@@ -39,6 +42,10 @@ def server(binary, root, phase):
     def drain():
         for line in proc.stderr:
             tail.append(line[:256])
+            if stamps is not None:
+                mark = re.match(rb"\[analysis\] stage=(prepare|impls) .*?monotonic_us=(\d+)", line)
+                if mark:
+                    stamps.setdefault(mark[1], int(mark[2]))
             if line.startswith(marker):
                 reached.set()
 
@@ -81,12 +88,48 @@ def server(binary, root, phase):
             stream.close()
 
 
-def probe(binary, root, case):
+def declarations(root, count):
     source = root / "large.fl"
-    source.write_text("".join(f"pub fn f{i}(x: u32) -> u32 {{ x + {i}u32 }}\n" for i in range(12000)))
+    source.write_text("".join(f"pub fn f{i}(x: u32) -> u32 {{ x + {i}u32 }}\n" for i in range(count)))
+    return source
+
+
+def measure(binary, root, count):
+    source = declarations(root, count)
+    batch = opened(source) + frame("textDocument/foldingRange", dict(textDocument=document(source)), id=1)
+    stamps = {}
+    with server(binary, root, "prepare", stamps) as (send, receive, _):
+        start = time.monotonic()
+        send(batch)
+        pub = receive()
+        response = receive()
+        wall = elapsed(start)
+        assert pub.get("method") == "textDocument/publishDiagnostics", pub
+        assert pub["params"] == dict(uri=source.as_uri(), version=1, diagnostics=[]), pub
+        assert response.get("id") == 1 and "result" in response, response
+    assert b"prepare" in stamps and b"impls" in stamps, stamps
+    return (stamps[b"impls"] - stamps[b"prepare"]) / 1000, wall
+
+
+def scaling(binary):
+    for count in (1500, 3000, 6000, 12000):
+        samples = []
+        for _ in range(3):
+            with tempfile.TemporaryDirectory() as tmp:
+                samples.append(measure(binary, Path(tmp), count))
+        prepare, wall = zip(*samples)
+        print(json.dumps(dict(functions=count, samples=len(samples), prepare_ms=median(prepare),
+                              wall_ms=median(wall))), flush=True)
+
+
+def probe(binary, root, case):
+    source = declarations(root, 12000)
     at = dict(textDocument=document(source))
     hover = dict(at, position=dict(line=0, character=8))
     phase = "impls" if case == "hover" else "prepare"
+    burst = 64 if case == "burst" else 0
+    version = 2 + burst
+    edits = b"".join(changed(source, i, "pub fn transient() {}") for i in range(2, version))
     stats = dict(case=case, phase=phase)
     with server(binary, root, phase) as (send, receive, reached):
         batch = b"" if case == "hover" else opened(source)
@@ -99,7 +142,9 @@ def probe(binary, root, case):
         stats["to_phase_ms"] = elapsed(started)
         interrupted = time.monotonic()
         if case != "supersede":
-            send(frame("$/cancelRequest", dict(id="active")))
+            # The reader must reach cancellation behind a burst, without
+            # dispatching the edits ahead of the interrupted observer.
+            send(edits + frame("$/cancelRequest", dict(id="active")))
             reply = receive()
             stats["cancel_wait_ms"] = elapsed(interrupted)
             assert reply.get("id") == "active" and reply.get("error", {}).get("code") == -32800, reply
@@ -111,10 +156,10 @@ def probe(binary, root, case):
             reply = receive()
             assert reply.get("id") == "active" and "pub fn f0" in str(reply.get("result")), reply
         else:
-            # v1 must never reach the client. Formatting sees v2 before
+            # Only the final edit is visible. Formatting sees it before
             # the next semantic observer drains its pending diagnostics.
             formatting = dict(at, options=dict(tabSize=4, insertSpaces=True))
-            send(changed(source, 2, "pub fn   ready() -> bool { 3u32 }") +
+            send(changed(source, version, "pub fn   ready() -> bool { 3u32 }") +
                  frame("textDocument/formatting", formatting, id="active") +
                  frame("textDocument/diagnostic", at, id="verify"))
             formatted = receive()
@@ -123,7 +168,7 @@ def probe(binary, root, case):
             assert "pub fn ready()" in formatted["result"][0]["newText"], formatted
             pushed = receive()
             assert pushed.get("method") == "textDocument/publishDiagnostics", pushed
-            assert pushed["params"]["uri"] == source.as_uri() and pushed["params"]["version"] == 2, pushed
+            assert pushed["params"]["uri"] == source.as_uri() and pushed["params"]["version"] == version, pushed
             assert [d["code"] for d in pushed["params"]["diagnostics"]] == ["E2202"], pushed
             pulled = receive()
             assert pulled.get("id") == "verify", pulled
@@ -132,11 +177,47 @@ def probe(binary, root, case):
     print(json.dumps(stats), flush=True)
 
 
+def backpressure(binary, root):
+    # Fill both the message and byte windows, then close with pending
+    # frames. Ignored notifications cannot create unrelated diagnostics.
+    small = frame("$/probe", {})
+    medium = frame("$/probe", {"body": "a" * (512 * 1024)})
+    large = frame("$/probe", {"body": "b" * (9 * 1024 * 1024)})
+    with server(binary, root, "prepare") as (send, _, _):
+        send(small * 1024)
+        for _ in range(32):
+            send(medium)
+        send(large)
+        send(small * 1024)
+    # Drop the input stream with a saturated queue as well. Truncated
+    # input must still produce exactly one parse error before exit.
+    batch = (frame("initialize", dict(rootUri=root.as_uri(), capabilities={}), id=0) +
+             frame("initialized", {}) + small * 1024)
+    truncated = b"Content-Length: 99\r\n\r\n{}"
+    for suffix, status in ((b"", 0), (frame("exit"), 1), (truncated, 1)):
+        result = subprocess.run([binary, "lsp", "--stdio"], cwd=root, input=batch + suffix,
+                                capture_output=True, timeout=10)
+        assert result.returncode == status, result.stderr[-256:]
+        replies = io.BytesIO(result.stdout)
+        assert read_packet(replies).get("id") == 0
+        if suffix == truncated:
+            assert read_packet(replies).get("error", {}).get("code") == -32700
+        assert not replies.read()
+    print(json.dumps(dict(case="backpressure", shutdown=True)), flush=True)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
+    parser.add_argument("--scaling", action="store_true",
+                        help="measure preparation and cold document response as the file grows")
     args = parser.parse_args()
     signal.signal(signal.SIGALRM, timeout)
-    for name in ("hover", "barrier", "supersede"):
+    if args.scaling:
+        scaling(args.binary.resolve())
+        raise SystemExit(0)
+    for name in ("hover", "barrier", "supersede", "burst"):
         with tempfile.TemporaryDirectory() as tmp:
             probe(args.binary.resolve(), Path(tmp), name)
+    with tempfile.TemporaryDirectory() as tmp:
+        backpressure(args.binary.resolve(), Path(tmp))

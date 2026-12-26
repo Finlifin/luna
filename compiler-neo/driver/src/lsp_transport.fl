@@ -88,7 +88,22 @@ impl Inbox {
     }
 }
 
+{-
+    Read through a burst of small edits to reach cancellation. Charge dense
+    JSON tapes as well as the wire bytes so large packets cannot occupy the
+    entire queue at small-packet prices. A unit estimates 64 KiB of JSON
+    storage. One legal oversized packet gets the window to itself.
+-}
+const QUEUE_UNITS: usize = 256usize;
+
+fn queue_cost(wire_bytes: usize, tokens: usize) -> usize {
+    -- RPC bounds each frame to 16 MiB and each tape to 524288 tokens.
+    let units = 1usize + (wire_bytes * 2usize + tokens * 256usize) / 65536usize;
+    if units < QUEUE_UNITS { units } else { QUEUE_UNITS }
+}
+
 struct Frame {
+    charge: usize = 1usize,
     packet: Json,
     queued: ?Instant,
     signal: ?Arc<AtomicBool>,
@@ -111,6 +126,7 @@ derive Send for Event;
 struct Reader {
     inbox: Inbox,
     tx: MpscSender<Event>,
+    retired: MpscReceiver<usize>,
 }
 
 derive Send for Reader;
@@ -127,6 +143,7 @@ fn mutation(method: str) -> bool {
 
 fn read_loop(reader: Reader) -> i32 {
     var stream = BufReader<Stdin>.new(std.io.stdin());
+    var available = QUEUE_UNITS;
     while true {
         let raw = rpc_wire.read(stream.ref, true)! {
             _ => {
@@ -185,9 +202,17 @@ fn read_loop(reader: Reader) -> i32 {
                 }
             }
         }
+        let queued = if timings.is_enabled() { Instant.now() } else { null }
+        let charge = queue_cost(text.len(), packet.token_count());
+        while available < charge {
+            let released = reader.retired.recv()! { _ => return 1i32, }
+            available += released;
+        }
+        available -= charge;
         let frame = Frame {
+            charge: charge,
             packet: packet,
-            queued: if timings.is_enabled() { Instant.now() } else { null },
+            queued: queued,
             signal: signal,
             revision: reader.inbox.revision.as_ref().load(.acquire),
         }
@@ -282,9 +307,11 @@ fn serve(session: *Session, engine: *DriverEngine) -> i32
 where
     requires separated(session, engine),
 {
-    let (tx, rx) = mpsc_sync_channel<Event>(16usize);
+    let (tx, rx) = mpsc_sync_channel<Event>(QUEUE_UNITS);
+    let (release, retired) = mpsc_sync_channel<usize>(QUEUE_UNITS);
     let inbox = Inbox.new();
-    let worker = std.sync.thread.spawn_with(Reader { tx: tx, inbox: inbox.share() }, read_loop)! {
+    let reader = Reader { tx: tx, inbox: inbox.share(), retired: retired }
+    let worker = std.sync.thread.spawn_with(reader, read_loop)! {
         _ => return 1i32,
     }
     session.workspace.deferred.* = true;
@@ -293,7 +320,13 @@ where
     while not session.finished.* {
         let event = next(rx.ref, session.workspace.pending.*, started);
         let frame = event match {
-            .message(f) => f,
+            .message(f) => {
+                -- Each outstanding message costs at least one unit. The
+                -- return channel always has room, and disconnection wakes
+                -- the reader even on a serving error or early shutdown.
+                let _ = release.send(f.charge);
+                f
+            },
             .malformed => {
                 rpc_wire.send(rpc.failure("null", .Parse).ref, true)! { _ => return 1i32, }
                 continue;
@@ -338,6 +371,14 @@ where
     let reader_status = worker.join()! { _ => return 1i32, }
     return reader_status while reader_status != 0i32;
     session.status.*
+}
+
+test editor_read_ahead_limits_large_and_dense_packets {
+    let edit = queue_cost(500usize, 20usize);
+    std.panic.assert(edit >= 1usize and edit * 64usize <= QUEUE_UNITS);
+    std.panic.assert(queue_cost(65536usize, 20usize) > edit);
+    std.panic.assert(queue_cost(8192usize, 4000usize) > edit);
+    std.panic.assert(queue_cost(16777216usize, 524288usize) == QUEUE_UNITS);
 }
 
 test cancellation_is_scoped_to_an_active_typed_id {

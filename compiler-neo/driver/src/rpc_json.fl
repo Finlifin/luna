@@ -42,6 +42,8 @@ pub struct Json {
 derive Send for Json;
 
 impl Json {
+    fn token_count(*self) -> usize = self.tokens.len();
+
     pub fn parse(text: str) -> ?Self {
         var result = Self { tokens: Vec<Token>.new(), strings: Vec<String>.new() }
         var input = Scanner { bytes: str_as_bytes(text), source: text }
