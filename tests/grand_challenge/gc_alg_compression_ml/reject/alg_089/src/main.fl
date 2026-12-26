@@ -1,0 +1,11 @@
+use gc_alg_compression_ml.Hnsw;
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let first = Hnsw.new(1usize, .l2, 17u64);
+    let second = Hnsw.new(1usize, .l2, 19u64);
+    let _ = first.insert(Array<f32, 8>.from_repeat(0.0)).unwrap();
+    let foreign = first.vertex<first.ref>(0usize).unwrap();
+    let _ = second.remove(foreign);
+    0i32
+}
