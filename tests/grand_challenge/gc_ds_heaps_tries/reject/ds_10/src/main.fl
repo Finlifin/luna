@@ -1,0 +1,11 @@
+use gc_ds_heaps_tries.StrictHeap;
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let first = StrictHeap.new(2usize);
+    let t = first.insert<first.ref>(false, 20u64).unwrap();
+    let second = StrictHeap.new(2usize);
+    let pending = second.begin(t, 11u64);
+    pending.cancel();
+    0i32
+}
