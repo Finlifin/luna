@@ -17,6 +17,7 @@ where
 {
     id: String<.A = A, .allocator = allocator>,
     values: Vec<String<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
+    spellings: Vec<String<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
     occurrences: usize,
     from_default: bool,
 }
@@ -97,6 +98,7 @@ where
             .allocator = alloc> {
             id: owned_id,
             values: Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new(),
+            spellings: Vec<String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new(),
             occurrences: 0usize,
             from_default: false,
         }
@@ -192,6 +194,7 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
+    tail: Vec<String<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
     levels: Vec<CommandMatch<.A = A, .allocator = allocator>, .A = A, .allocator = allocator>,
 }
 
@@ -333,6 +336,47 @@ impl ParsedMatches<.A = A, .allocator = alloc> where A :- Allocator, quote alloc
         }
         let last? = binding.last() else { return null; }
         last.as_str()
+    }
+
+    -- Index explicit occurrences in argv order across the selected command path.
+    pub fn count_all(*self, id: str) -> usize {
+        var count = 0usize;
+        for i in 0usize..self.depth() {
+            count += self.levels.get_ref(i).unwrap().occurrences(id);
+        }
+        count
+    }
+
+    fn lookup(*self, id: str, index: usize, spelling: bool) -> &self.levels.buffer() ?str {
+        var at = index;
+        for i in 0usize..self.depth() {
+            let level? = self.levels.get_ref(i) else { return null; }
+            let b? = level.binding(id) else { continue; }
+            if at < b.occurrences.* {
+                if spelling { return b.spellings.get_ref(at)?.as_str(); }
+                return b.values.get_ref(at)?.as_str();
+            }
+            at -= b.occurrences.*;
+        }
+        null
+    }
+
+    pub fn value_at(*self, id: str, index: usize) -> &self.levels.buffer() ?str {
+        self.lookup(id, index, false)
+    }
+
+    pub fn spelling(*self, id: str, index: usize) -> &self.levels.buffer() ?str {
+        self.lookup(id, index, true)
+    }
+
+    pub fn forwarded_len(*self) -> usize = self.tail.len();
+
+    pub fn forwarded(*self, index: usize) -> &self.tail.buffer() ?str {
+        self.tail.get_ref(index)?.as_str()
+    }
+
+    pub fn command_name(*self, level: usize) -> &self.levels.buffer() ?str {
+        self.levels.get_ref(level)?.command_name.as_str()
     }
 
     pub fn boolean(*self, id: str) -> !CliErr ?bool {

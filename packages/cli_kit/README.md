@@ -27,3 +27,23 @@ name. Generate a CommandSpec for help with `Command<Build>.schema(.name = "build
 Dynamic and nested commands can keep using CommandSpec and ParsedMatches.
 Use `matches.value("key", .index = i)` to borrow a value and
 `matches.boolean("key")` to distinguish missing, false and invalid text.
+
+## Argument boundaries
+
+Use `CommandSpec.new("tool", .strict = true)` to reject undeclared
+positionals and words before a child selector. Configure each node with
+`.forward_tail = true` to capture all words after an unconsumed `--`,
+or `.negative_numbers = true` to treat a dash followed by a digit as a word.
+Read the tail with `forwarded_len()` and `forwarded(i)`.
+
+For an option with three separate operands, `.join = "::"` consumes three
+words and inserts a colon at each boundary. Each ASCII separator consumes
+one more operand. Attached values, including `--option=value`, are already
+complete. Use `.allow_empty = false` for nonempty inputs. Register an exact
+shortcut with `cmd.shortcut(node, "-g0", "debug", "none")`.
+
+Use `count_all(key)`, `value_at(key, i)` and `spelling(key, i)` for explicit
+values across selected levels in argument order. A long option retains its
+name, a short option retains its own suffix (e.g. `-Ldir` in `-gLdir`),
+and positionals have empty spellings. Ordinary `value` and `count` look
+up the innermost binding.

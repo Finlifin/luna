@@ -35,7 +35,26 @@ where
     requires VA :- Allocator,
     quote valloc: lift *VA,
 {
+    var active = 0usize;
+    scan<A, alloc, VA, valloc>(cmd_spec, argv, active.ref)
+}
+
+fn scan(
+    cmd_spec: *CommandSpec<.A = A, .allocator = alloc>,
+    argv: *ArgvList<.A = VA, .allocator = valloc>,
+    active: *usize,
+) -> ![CliErr, AllocErr] ParsedMatches<.A = A, .allocator = alloc>
+where
+    A: Type,
+    requires A :- Allocator,
+    quote alloc: lift *A,
+    VA: Type,
+    requires VA :- Allocator,
+    quote valloc: lift *VA,
+{
     let root? = cmd_spec.nodes.get_ref(0usize) else { return error CliErr.InvalidValue; }
+    active.* = 0usize;
+    var tail = Vec<std.string.String<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new();
     let root_name = root.name.try_clone()!;
     var levels = Vec<CommandMatch<.A = A, .allocator = alloc>, .A = A, .allocator = alloc>.new();
     var cur_node: usize = 0usize;
@@ -49,9 +68,40 @@ where
     var idx: usize = 0usize;
     while idx < argc {
         let tok = token_bytes(raw_buf, argv.span_at(idx))!;
-        let kind = ArgTokenKind.classify(tok, after_double_dash);
+        let node = cmd_spec.nodes.get_ref(cur_node).unwrap();
+        var kind = ArgTokenKind.classify(tok, after_double_dash);
+        if kind == .short_opt or kind == .long_opt {
+            var expanded = false;
+            for j in 0usize..node.shortcuts.len() {
+                let rule = node.shortcuts.get_ref(j).unwrap();
+                continue while not args.string_eq_bytes(rule.token, tok);
+                let option = rule.option.as_bytes();
+                let meta? = cmd_spec.find_long_arg_bytes(cur_node, option) else { return error CliErr.UnknownFlag; }
+                return error CliErr.InvalidValue while not meta.takes_value;
+                cmd_spec.record_arg_occurrence_bytes(cur_node, meta, rule.value.as_bytes(), cur_match.ref, .spelling = tok)!;
+                expanded = true;
+                break;
+            }
+            if expanded {
+                idx += 1usize;
+                continue;
+            }
+        }
+        if kind == .short_opt and node.negative_numbers.* {
+            let first = tok.get(1usize).unwrap();
+            if first >= 48u8 and first <= 57u8 { kind = .word; }
+        }
         kind match {
             .double_dash => {
+                if node.forward_tail.* {
+                    idx += 1usize;
+                    while idx < argc {
+                        let raw = token_bytes(raw_buf, argv.span_at(idx))!;
+                        tail.try_push(string_from_bytes<.A = A, .allocator = alloc>(raw)!)!;
+                        idx += 1usize;
+                    }
+                    break;
+                }
                 after_double_dash = true;
             },
             .long_opt => cmd_spec.handle_long_option(cur_node, tok, spans, raw_buf, idx.ref, cur_match.ref)!,
@@ -65,10 +115,12 @@ where
 
         let child: ?usize = if after_double_dash { null } else { cmd_spec.find_subcommand_bytes(cur_node, tok) }
         if child is child_idx? do {
+            return error CliErr.InvalidValue while cmd_spec.strict.* and cur_pos_count != 0usize;
             cmd_spec.finalize_level(cur_node, cur_match.ref)!;
             levels.ref.try_push(cur_match)!;
             let name = string_from_bytes<.A = A, .allocator = alloc>(tok)!;
             cur_node = child_idx;
+            active.* = child_idx;
             cur_match = CommandMatch<.A = A, .allocator = alloc>.new_owned(child_idx, name);
             cur_pos_count = 0usize;
             continue;
@@ -78,6 +130,8 @@ where
         cur_match.ref.positionals.try_push(value)!;
         if cmd_spec.find_positional_arg(cur_node, cur_pos_count) is meta? do {
             cmd_spec.record_arg_occurrence_bytes(cur_node, meta, tok, cur_match.ref)!;
+        } else if cmd_spec.strict.* {
+            return error CliErr.InvalidValue;
         }
         cur_pos_count += 1usize;
     }
@@ -86,7 +140,7 @@ where
     return error CliErr.MissingSubcommand while node.subcommand_required.*;
     cmd_spec.finalize_level(cur_node, cur_match.ref)!;
     levels.ref.try_push(cur_match)!;
-    ParsedMatches<.A = A, .allocator = alloc> { levels: levels }
+    ParsedMatches<.A = A, .allocator = alloc> { levels: levels, tail: tail }
 }
 
 pub fn parse_argv(
