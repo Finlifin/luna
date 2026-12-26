@@ -1208,6 +1208,7 @@ fn hydrate_from_cached_bundle(
     opts: SessionOptions,
     output_path: str,
     image_digest: ?*Digest128,
+    .link_args: ?Slice<str> = null,
 ) -> bool {
     var products? = decode_bundle_products(bundle, fc.strings, null) else { return false; }
     let entry_sym: ?SymId = if bundle.entry_sym_name.is_empty() {
@@ -1229,6 +1230,7 @@ fn hydrate_from_cached_bundle(
             opts,
             output_path,
             .image_digest = image_digest,
+            .link_args = link_args,
         )! {
         _ => return false,
     }
@@ -1254,7 +1256,16 @@ fn try_exact_bundle_hydrate(
         _ => return false,
     }
     let t_hyd = timings.mark_opt(prof);
-    let ok = hydrate_from_cached_bundle(bundle.ref, fc, backend, opts, output.as_str(), image_digest);
+    let ok =
+        hydrate_from_cached_bundle(
+            bundle.ref,
+            fc,
+            backend,
+            opts,
+            output.as_str(),
+            image_digest,
+            .link_args = req.link_args,
+        );
     timings.add_hydrate_us(prof, t_hyd);
     ok
 }

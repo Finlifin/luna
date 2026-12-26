@@ -304,6 +304,7 @@ where
         opts,
         output.as_str(),
         .image_digest = image_digest,
+        .link_args = req.link_args,
     )!;
     timings.add_hydrate_us(prof, t_hyd);
 
@@ -450,7 +451,14 @@ where
         let scratch = Scratch.create(base.as_str())!;
         let bin_path = join_paths(scratch.path.as_str(), "program");
         let t_hyd = timings.mark_opt(prof);
-        hydrate_and_publish_elf64(fc, products.ref, backend, opts, bin_path.as_str())!;
+        hydrate_and_publish_elf64(
+            fc,
+            products.ref,
+            backend,
+            opts,
+            bin_path.as_str(),
+            .link_args = req.link_args,
+        )!;
         timings.add_hydrate_us(prof, t_hyd);
         var command = Command.new(bin_path.as_str());
         if req.run_args is args? do {
@@ -471,6 +479,7 @@ where
         opts,
         output.as_str(),
         .image_digest = image_digest,
+        .link_args = req.link_args,
     )!;
     timings.add_hydrate_us(prof, t_hyd);
     if proj is p? do {
@@ -550,7 +559,14 @@ where
             )!;
         let work = Scratch.create(base.as_str())!;
         let bin_path = join_paths(work.path.as_str(), "test_bin");
-        hydrate_and_publish_elf64(fc, products.ref, backend, opts, bin_path.as_str())!;
+        hydrate_and_publish_elf64(
+            fc,
+            products.ref,
+            backend,
+            opts,
+            bin_path.as_str(),
+            .link_args = req.link_args,
+        )!;
         let then = Instant.now();
         let report = linker.run_test_binary(bin_path.as_str(), req.timeout_ms)!;
         let micros = then.elapsed().as_micros().as(u64);

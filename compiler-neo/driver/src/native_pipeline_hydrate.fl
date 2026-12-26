@@ -606,6 +606,7 @@ fn hydrate_and_publish_elf64_inner(
     opts: SessionOptions,
     output_path: str,
     image_digest: ?*Digest128,
+    link_args: ?Slice<str>,
 ) -> !DriverErr void
 where
     requires separated(fc, products),
@@ -616,12 +617,42 @@ where
         m => m,
     }
     let elf_arch = target_backend.elf_arch_or_default(opts.target);
-    let link_cfg = (if backend == .tpde or eff_mode == .hotpatch {
+    var extra_dirs = Vec<str>.new();
+    var extra_libs = Vec<str>.new();
+    if link_args is args? do {
+        var i = 0usize;
+        while i < args.len() {
+            let tok = args[i].*;
+            if tok == "-L" and i + 1usize < args.len() {
+                extra_dirs.push(args[i + 1usize].*);
+                i += 2usize;
+                continue;
+            }
+            if tok == "-l" and i + 1usize < args.len() {
+                extra_libs.push(args[i + 1usize].*);
+                i += 2usize;
+                continue;
+            }
+            if tok.starts_with("-L") and tok.len() > 2usize {
+                if tok.slice(2u64, tok.len().as(u64)) is dir? do {
+                    extra_dirs.push(dir);
+                }
+            } else if tok.starts_with("-l") and tok.len() > 2usize {
+                if tok.slice(2u64, tok.len().as(u64)) is lib? do {
+                    extra_libs.push(lib);
+                }
+            }
+            i += 1usize;
+        }
+    }
+    var link_cfg = (if backend == .tpde or eff_mode == .hotpatch {
         LinkConfig.default_debug()
     } else {
         LinkConfig.default_exec()
     })
         .with_arch(elf_arch);
+    link_cfg.extra_search_dirs = extra_dirs.as_slice();
+    link_cfg.extra_libs = extra_libs.as_slice();
 
     if eff_mode == .streaming {
         return hydrate_streaming_elf64(fc, products, link_cfg, opts, output_path);
@@ -693,6 +724,7 @@ fn hydrate_and_publish_elf64(
     opts: SessionOptions,
     output_path: str,
     .image_digest: ?*Digest128 = null,
+    .link_args: ?Slice<str> = null,
 ) -> !DriverErr void
 where
     requires separated(fc, products),
@@ -700,7 +732,16 @@ where
     var saved = Vec<CguAtomKey>.with_capacity(products.len());
     let order = canonicalize_keys_for_hydrate(fc, products, saved.ref);
     let res =
-        hydrate_and_publish_elf64_inner(fc, products, order.as_slice(), backend, opts, output_path, image_digest);
+        hydrate_and_publish_elf64_inner(
+            fc,
+            products,
+            order.as_slice(),
+            backend,
+            opts,
+            output_path,
+            image_digest,
+            link_args,
+        );
     restore_product_keys(products, saved.ref);
     res
 }

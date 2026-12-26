@@ -8,7 +8,7 @@ use luna_backend_llvm.LlvmBackend;
 use luna_base.{DeclId, Digest128, PackageId}
 use luna_fcu.Fcu;
 use luna_iir.{ArtifactKind, CodegenBackend, CodegenConfig}
-use requests.{DriverCommand, DriverErr, SemanticRequest, SessionOptions}
+use requests.{BuildMode, DriverCommand, DriverErr, SemanticRequest, SessionOptions, TargetCpuProfile}
 use std.path.Path;
 use std.prelude.*;
 
@@ -37,6 +37,23 @@ fn find_main(fc: *Fcu, pkg: PackageId) -> !DriverErr ?DeclId {
         result = id;
     }
     result
+}
+
+fn build_mode_name(mode: BuildMode) -> str = mode'tag_name;
+
+fn llvm_cpu_and_features(profile: TargetCpuProfile) -> Tuple<str, str> {
+    profile match {
+        .baseline => ("", ""),
+        .x86_64_v3 => ("x86-64-v3", "+avx2,+fma,+bmi,+bmi2,+lzcnt,+popcnt,+movbe,+f16c"),
+        .x86_64_v3_avx512f => ("x86-64-v4", "+avx2,+fma,+bmi,+bmi2,+lzcnt,+popcnt,+movbe,+f16c,+avx512f"),
+        .native_cpu => ("native", ""),
+        .armv8_a => ("generic", ""),
+        .armv8_2_a => ("generic", "+v8.2a,+lse,+fullfp16"),
+        .armv8_4_a => ("generic", "+v8.4a,+lse,+dotprod,+rcpc"),
+        .neoverse_n1 => ("neoverse-n1", ""),
+        .neoverse_v2 => ("neoverse-v2", ""),
+        .apple_m1 => ("apple-m1", ""),
+    }
 }
 
 impl Native {
@@ -75,6 +92,7 @@ impl Native {
                     .remap_prefixes = self.req.remap_path_prefixes.*,
                 )!;
 
+        let (cpu_name, feat_str) = llvm_cpu_and_features(opts.target_cpu);
         let cfg = CodegenConfig {
             target: opts.target,
             opt_level: opts.opt_level,
@@ -86,6 +104,9 @@ impl Native {
             artifact: kind,
             entry: entry,
             info: info.ref,
+            target_cpu: cpu_name,
+            target_features: feat_str,
+            build_mode: build_mode_name(opts.build_mode),
         }
 
         let plan =

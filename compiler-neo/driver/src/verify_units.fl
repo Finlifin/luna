@@ -392,20 +392,12 @@ fn certify(
     checks: ?*luna_verify.CallbackChecks,
     pool: ?*ThreadPool<jobs.Job>,
 ) -> #emit_diag !QueryErr Vec<VerifyOutput> where quote fc: *Fcu {
-    var guards = Vec<BodyRead>.new();
-    for i in 0usize..batch.len() {
-        let job = batch[i];
-        let id = job.decl.*;
-        let _ = providers.ensure_fn_body(pt, inputs[job.source.*].*, id)!;
-        guards.push(fc.decls.body(id).ok_or(QueryErr.Failed)!);
-    }
-
-    var bodies = Vec<*BodyIr>.new();
     var hirs = Vec<*luna_hir.FileHir>.new();
     var scopes = Vec<luna_resolution.BodyAssumptions>.new();
-    for i in 0usize..guards.len() {
+    for i in 0usize..batch.len() {
         let job = batch[i].*;
         let input = inputs[job.source].*;
+        let _ = providers.ensure_fn_body(pt, input, job.decl)!;
         let facts = luna_elab.body_assumptions<fc>(input, job.decl)! {
             err => {
                 let row = input.owner(job.decl).ok_or(QueryErr.Failed)!;
@@ -414,8 +406,17 @@ fn certify(
             },
         }
         scopes.push(facts);
-        bodies.push(guards[i].view());
         hirs.push(input.hir);
+    }
+
+    var guards = Vec<BodyRead>.new();
+    var bodies = Vec<*BodyIr>.new();
+    for i in 0usize..batch.len() {
+        let id = batch[i].decl.*;
+        guards.push(fc.decls.body(id).ok_or(QueryErr.Failed)!);
+    }
+    for i in 0usize..guards.len() {
+        bodies.push(guards[i].view());
     }
 
     var overlay = luna_elab.protocol_overlay<fc>(inputs[batch[0usize].source.*].*);

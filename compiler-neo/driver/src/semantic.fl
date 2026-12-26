@@ -2020,6 +2020,7 @@ fn process(
                                 opts,
                                 out_path.as_str(),
                                 if cache_executable { image_digest.ref } else { null },
+                                .link_args = req.link_args,
                             );
                     timings.add_hydrate_us(prof.ref, t_hyd);
                     if hydrated_ok {
