@@ -427,6 +427,7 @@ fn index_impls(
         var pt = PerThread<fc>.new(0u16);
 
         for i in 0usize..inputs.len() {
+            cancellation.checkpoint(cancel)!;
             let input = inputs[i].*;
             for j in 0usize..input.range.len_usize() {
                 let tag = input.hir.owners_slice()[j].item_tag.*;
@@ -742,6 +743,7 @@ fn analyze_inputs(
     } else {
         progress.ref.start("impls", inputs.len());
         let indexed = index_impls(fc, inputs, pool, cancel);
+        cancellation.checkpoint(cancel)!;
 
         -- A failed method obligation does not erase unrelated impl heads.
         -- Keep the fully collected index through the diagnostic pass, then
@@ -765,7 +767,8 @@ fn analyze_inputs(
     -- them before submitting their consumers, reusing clean FCU slots.
     cancellation.checkpoint(cancel)!;
     progress.ref.start("initializers", inputs.len());
-    constants.initializers(fc, inputs, fuel, .dirty = dirty)!;
+    constants.initializers(fc, inputs, fuel, .dirty = dirty, .cancel = cancel)!;
+    cancellation.checkpoint(cancel)!;
 
     progress.ref.start("plan", inputs.len());
     var pt = PerThread<fc>.new(0u16);

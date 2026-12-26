@@ -226,7 +226,10 @@ fn publish_upstream_cache(
     var problems = Vec<CompilerDiag>.new();
     let markers = collect_structural_markers(up_fc.ref, up_files.as_slice(), standard, paths.as_slice());
     var generated = derivations
-        .expand(up_fc.ref, up_files.as_slice(), problems.ref, .structural_markers = markers.as_slice())! {
+        .expand(
+            up_fc.ref, up_files.as_slice(), problems.ref, .structural_markers = markers.as_slice(),
+            .cancel = cancel,
+        )! {
         _ => return false,
     }
     return false while not problems.is_empty();
@@ -716,6 +719,7 @@ where
                     problems.ref,
                     .structural_markers = markers.as_slice(),
                     .first_application_file = pre_user_count,
+                    .cancel = cancel,
                 )!;
         var user_problem = false;
         while problems.pop() is d? do {
@@ -1258,8 +1262,10 @@ fn compile_resolved(
     var problems = Vec<CompilerDiag>.new();
     let markers = collect_structural_markers(fc, files.as_slice(), standard, paths.as_slice());
     cancellation.checkpoint(cancel)!;
-    var generated =
-        derivations.expand(fc, files.as_slice(), problems.ref, .structural_markers = markers.as_slice())!;
+    var generated = derivations.expand(
+        fc, files.as_slice(), problems.ref, .structural_markers = markers.as_slice(), .cancel = cancel,
+    )!;
+    cancellation.checkpoint(cancel)!;
 
     if not problems.is_empty() {
         while problems.pop() is d? do {
