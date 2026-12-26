@@ -1,0 +1,283 @@
+use builtin.math;
+use std.prelude.*;
+use std.simd.Simd;
+pub use suite.{EXPECTED, run}
+
+pub enum TransportErr {
+    Shape,
+    Range,
+    IterationLimit,
+}
+
+derive Clone, Copy, Debug, Eq for TransportErr;
+
+pub struct Freight {
+    pub cost: f64,
+    pub residual: f64,
+    pub rounds: usize,
+}
+
+struct Row {
+    col: ?usize,
+    minima: usize,
+    scale: f64,
+}
+
+struct Column {
+    row: ?usize,
+    price: f64,
+    distance: f64,
+    scanned: bool,
+    parent: usize,
+    scale: f64,
+}
+
+pub struct Transport
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private rows: Vec<Row, .A = A, .allocator = allocator>,
+    private cols: Vec<Column, .A = A, .allocator = allocator>,
+    private mass: Vec<f64, .A = A, .allocator = allocator>,
+}
+
+impl Transport<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn new(n: usize) -> !DecideAllocErr(alloc) Self
+    where
+        requires n > 0usize and n <= 65535usize,
+    {
+        deliver_alloc<alloc>(Self.try_new(n))
+    }
+
+    pub fn try_new(n: usize) -> !AllocErr Self {
+        return error AllocErr.InvalidLayout while n == 0usize or n > 65535usize;
+        let t = Self {
+            rows: Vec<Row, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+            cols: Vec<Column, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+            mass: Vec<f64, .A = A, .allocator = alloc>.try_with_capacity(n * n)!,
+        }
+        for j in 0usize..n {
+            t.rows.try_push(Row { col: null, minima: 0usize, scale: 0.0 })!;
+            t.cols.try_push(Column { row: null, price: 0.0, distance: 0.0, scanned: false, parent: 0usize, scale: 0.0 })!;
+            for i in 0usize..n {
+                t.mass.try_push(0.0)!;
+            }
+        }
+        t
+    }
+
+    fn validate(*self, c: Slice<f64>) -> !TransportErr void {
+        return error TransportErr.Shape while c.len() != self.mass.len();
+        for k in 0usize..c.len() {
+            return error TransportErr.Range while not c[k].*.is_finite() or c[k].*.abs() > 2147483648.0;
+        }
+    }
+
+    -- Descending column reduction followed by transfer from
+    -- uniquely selected rows to the next cheapest column.
+    fn reduce(*self, c: Slice<f64>) {
+        let n = self.rows.len();
+        for i in 0usize..n {
+            self.rows[i].col.* = null;
+            self.rows[i].minima.* = 0usize;
+        }
+        for step in 0usize..n {
+            let j = n - 1usize - step;
+            var row = 0usize;
+            for i in 1usize..n {
+                if c[i * n + j].* < c[row * n + j].* {
+                    row = i;
+                }
+            }
+            self.cols[j].price.* = c[row * n + j].*;
+            self.cols[j].row.* = null;
+            self.rows[row].minima.* += 1usize;
+            if self.rows[row].minima.* == 1usize {
+                self.rows[row].col.* = j;
+                self.cols[j].row.* = row;
+            }
+        }
+        return while n == 1usize;
+        for i in 0usize..n {
+            continue while self.rows[i].minima.* != 1usize;
+            let j = self.rows[i].col.*.unwrap();
+            var delta = f64.MAX;
+            for k in 0usize..n {
+                continue while k == j;
+                let d = c[i * n + k].* - self.cols[k].price.*;
+                if d < delta {
+                    delta = d;
+                }
+            }
+            self.cols[j].price.* -= delta;
+        }
+    }
+
+    fn augment(*self, c: Slice<f64>, root: usize) {
+        let n = self.rows.len();
+        for j in 0usize..n {
+            self.cols[j].distance.* = c[root * n + j].* - self.cols[j].price.*;
+            self.cols[j].scanned.* = false;
+            self.cols[j].parent.* = root;
+        }
+        var end = 0usize;
+        while true {
+            var best = f64.MAX;
+            for j in 0usize..n {
+                continue while self.cols[j].scanned.*;
+                let d = self.cols[j].distance.*;
+                if d < best or (d == best and self.cols[j].row.* == null) {
+                    best = d;
+                    end = j;
+                }
+            }
+            self.cols[end].scanned.* = true;
+            let i? = self.cols[end].row.* else { break; }
+            let offset = best - (c[i * n + end].* - self.cols[end].price.*);
+            for j in 0usize..n {
+                continue while self.cols[j].scanned.*;
+                let d = offset + (c[i * n + j].* - self.cols[j].price.*);
+                if d < self.cols[j].distance.* {
+                    self.cols[j].distance.* = d;
+                    self.cols[j].parent.* = i;
+                }
+            }
+        }
+        let total = self.cols[end].distance.*;
+        for j in 0usize..n {
+            if self.cols[j].scanned.* {
+                self.cols[j].price.* += self.cols[j].distance.* - total;
+            }
+        }
+        while true {
+            let i = self.cols[end].parent.*;
+            let old = self.rows[i].col.*;
+            self.rows[i].col.* = end;
+            self.cols[end].row.* = i;
+            let k? = old else { break; }
+            end = k;
+        }
+    }
+
+    pub fn assign(*self, c: Slice<f64>) -> !TransportErr f64 {
+        self.validate(c)!;
+        self.reduce(c);
+        let n = self.rows.len();
+        for i in 0usize..n {
+            if self.rows[i].col.* == null {
+                self.augment(c, i);
+            }
+        }
+        var value = 0.0f64;
+        for i in 0usize..n {
+            value += c[i * n + self.rows[i].col.*.unwrap()].*;
+        }
+        value
+    }
+
+    pub fn partner(*self, i: usize) -> ?usize {
+        return null while i >= self.rows.len();
+        self.rows[i].col.*
+    }
+
+    pub fn verify_invariants(*self, c: Slice<f64>, tolerance: f64) -> bool {
+        let n = self.rows.len();
+        return false while c.len() != n * n or not tolerance.is_finite() or tolerance < 0.0;
+        for i in 0usize..n {
+            let j? = self.partner(i) else { return false; }
+            return false while j >= n or not self.cols[j].row.*.contains(i);
+            let u = c[i * n + j].* - self.cols[j].price.*;
+            for k in 0usize..n {
+                let cost = c[i * n + k].*;
+                return false while not cost.is_finite() or cost + tolerance < u + self.cols[k].price.*;
+            }
+        }
+        true
+    }
+
+    fn log_sum(*self, c: Slice<f64>, eps: f64, i: usize, row: bool) -> f64 {
+        let n = self.rows.len();
+        var peak = -f64.MAX;
+        var sum = 0.0f64;
+        for j in 0usize..n {
+            let x = if row { self.cols[j].scale.* - c[i * n + j].* / eps } else { self.rows[j].scale.* - c[j * n + i].* / eps }
+            if x > peak {
+                sum = sum * math.exp(peak - x) + 1.0;
+                peak = x;
+            } else {
+                sum += math.exp(x - peak);
+            }
+        }
+        peak + math.log(sum)
+    }
+
+    fn fill(*self, c: Slice<f64>, eps: f64) -> f64 {
+        let n = self.rows.len();
+        var residual = 0.0f64;
+        for i in 0usize..n {
+            var sum = 0.0f64;
+            for j in 0usize..n {
+                let k = i * n + j;
+                let x = math.exp(self.rows[i].scale.* + self.cols[j].scale.* - c[k].* / eps);
+                self.mass[k].* = x;
+                sum += x;
+            }
+            residual = residual.max((sum - 1.0).abs());
+        }
+        for j in 0usize..n {
+            var sum = 0.0f64;
+            for i in 0usize..n {
+                sum += self.mass[i * n + j].*;
+            }
+            residual = residual.max((sum - 1.0).abs());
+        }
+        residual
+    }
+
+    pub fn plan(*self) -> &(self.mass) Slice<f64>
+    where
+        outcomes read(self, self.mass) and system(),
+    {
+        self.mass.as_slice()
+    }
+
+    pub fn sinkhorn(*self, c: Slice<f64>, eps: f64, tol: f64, limit: usize) -> !TransportErr Freight {
+        self.validate(c)!;
+        return error TransportErr.Range while not eps.is_finite() or eps < 0.000000001 or not tol.is_finite() or tol <= 0.0;
+        let n = self.rows.len();
+        for j in 0usize..n {
+            self.cols[j].scale.* = 0.0;
+        }
+        for it in 0usize..limit {
+            for i in 0usize..n {
+                self.rows[i].scale.* = -self.log_sum(c, eps, i, true);
+            }
+            for j in 0usize..n {
+                self.cols[j].scale.* = -self.log_sum(c, eps, j, false);
+            }
+            let r = self.fill(c, eps);
+            if r <= tol {
+                return Freight { cost: dot(self.plan(), c), residual: r, rounds: it + 1usize }
+            }
+        }
+        error TransportErr.IterationLimit
+    }
+}
+
+fn dot(a: Slice<f64>, b: Slice<f64>) -> f64 {
+    var accum = Simd<f64, 4>.splat(0.0);
+    var i = 0usize;
+    while i + 4usize <= a.len() {
+        let x = Simd<f64, 4>.from_slice(a.slice(i, i + 4usize).unwrap()).unwrap();
+        let y = Simd<f64, 4>.from_slice(b.slice(i, i + 4usize).unwrap()).unwrap();
+        accum = accum.add(x.mul(y));
+        i += 4usize;
+    }
+    var total = accum.reduce_sum();
+    for j in i..a.len() {
+        total += a[j].* * b[j].*;
+    }
+    total
+}
