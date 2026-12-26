@@ -5,8 +5,8 @@
     and validates both runtime `map` address and `FileId` identity before
     reconstructing the dependent `AstTree<map, file>` type on extraction.
 -}
-use luna_base.ModuleId;
-use luna_syntax.AstTree;
+use luna_base.{ModuleId, StringPool}
+use luna_syntax.{AstTree, RetainedTokens, RetainedTree}
 use source_map.{FileId, SourceMap}
 use std.mem.Box;
 use std.prelude.*;
@@ -141,37 +141,85 @@ impl ParsedAstCache {
 
 -- Revision state holds source-independent columns, never pointers
 -- into a previous SourceMap. Moving an entry consumes it exactly once.
+enum Snapshot {
+    columns(RetainedTree),
+    tokens(RetainedTokens),
+}
+
 pub struct SyntaxCache {
-    trees: Vec<?luna_syntax.RetainedTree> = Vec<?luna_syntax.RetainedTree>.new(),
+    trees: Vec<?Snapshot> = Vec<?Snapshot>.new(),
+    -- Prefer complete trees for the physical prefix. When more files
+    -- arrive, downgrade from the tail. Each slot is visited at most once.
+    full_end: usize = 0usize,
+    replay_tail: bool = false,
     pub bytes: usize = 0usize,
 }
 
 impl SyntaxCache {
     pub fn new() -> Self = Self {}
 
-    pub fn remember(*self, file: FileId, tree: luna_syntax.RetainedTree, budget: usize)
+    fn downgrade(*self, needed: usize, budget: usize) {
+        while self.full_end.* != 0usize and needed > budget - self.bytes.* {
+            self.full_end.* -= 1usize;
+            let index = self.full_end.*;
+            let slot? = self.trees[index].take() else { continue; }
+            slot match {
+                .columns(tree) => {
+                    self.bytes.* -= tree.ref.storage_bytes();
+                    let replay = RetainedTokens.take(tree);
+                    self.bytes.* += replay.ref.storage_bytes();
+                    self.trees[index].* = Snapshot.tokens(replay);
+                },
+                .tokens(prior) => self.trees[index].* = Snapshot.tokens(prior),
+            }
+        }
+    }
+
+    pub fn remember(*self, file: FileId, tree: RetainedTree, budget: usize)
     where
         outcomes modify(self) and read(tree'cell) and kill(self.trees.buffer())
             and connect(tree'cell, self) and io_effect(),
     {
-        return while self.bytes.* >= budget;
+        return while budget == 0usize or self.bytes.* > budget;
+        let index = file.index();
+        return while index < self.trees.len() and (self.trees[index] matches _?);
         let bytes = tree.ref.storage_bytes();
-        return while bytes > budget - self.bytes.*;
-        while self.trees.len() <= file.index() {
+        let slot = if not self.replay_tail.* and bytes <= budget - self.bytes.* {
+            self.bytes.* += bytes;
+            if self.full_end.* <= index { self.full_end.* = index + 1usize; }
+            Snapshot.columns(tree)
+        } else {
+            let replay = RetainedTokens.take(tree);
+            let small = replay.ref.storage_bytes();
+            return while small > budget;
+            self.replay_tail.* = true;
+            self.downgrade(small, budget);
+            return while small > budget - self.bytes.*;
+            self.bytes.* += small;
+            Snapshot.tokens(replay)
+        }
+        while self.trees.len() <= index {
             self.trees.push(null);
         }
-        self.bytes.* += bytes;
-        self.trees[file.index()].* = tree;
+        self.trees[index].* = slot;
     }
 
-    fn restore(*self) -> ?AstTree<map, file>
+    fn restore(*self, strings: *StringPool) -> ?AstTree<map, file>
     where
         quote map: *SourceMap,
         quote file: FileId,
     {
         let row? = self.trees.get_ref(file.index()) else { return null; }
-        let tree? = row.take() else { return null; }
-        self.bytes.* -= tree.ref.storage_bytes();
-        tree.restore<map, file>()
+        let slot? = row.take() else { return null; }
+        slot match {
+            .columns(tree) => {
+                self.bytes.* -= tree.ref.storage_bytes();
+                tree.restore<map, file>()
+            },
+            .tokens(replay) => {
+                self.bytes.* -= replay.ref.storage_bytes();
+                replay.restore<map, file>(strings)
+            },
+        }
     }
 }

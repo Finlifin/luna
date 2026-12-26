@@ -463,7 +463,7 @@ impl Builder {
     {
         var failed = false;
         var diagnosed = false;
-        let restored = if depth == 0usize { self.previous.restore<map, file>() } else { null }
+        let restored = if depth == 0usize { self.previous.restore<map, file>(strings) } else { null }
         var reused = false;
         var ast = if restored is prior? do {
             reused = true;

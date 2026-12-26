@@ -2,6 +2,7 @@
     `luna_syntax` — 语法树与解析器显式导出入口。
 -}
 pub use ast.{AstColdRow, AstHotRow, AstId, AstLinks, AstTag, AstTree, RawAstTag, RetainedTree, TopLevelEntry}
+pub use cursor.RetainedTokens;
 pub use parser.{
     Fragment,
     ParseBoundary,

@@ -1245,7 +1245,14 @@ where
         parse(tokens.ref, pool, parsed.ref)
     }
     let before = diags.len();
-    let prior = if revision is edit? do { edit.take_hir(file, module, pkg, reused) } else { null }
+    let prior = if revision is edit? do {
+        if reused and tree.reused_count() < tree.top_levels().len() {
+            edit.replayed_tokens.* += 1usize;
+        }
+        edit.take_hir(file, module, pkg, reused)
+    } else {
+        null
+    }
     var reused_hir = false;
     let lowered = if prior is cached? do {
         reused_hir = true;
@@ -1269,7 +1276,7 @@ where
         )!;
     }
     if revision is edit? do {
-        if cacheable and original and edit.syntax.bytes.* < edit.syntax_budget.* {
+        if cacheable and original and edit.syntax_budget.* != 0usize {
             if luna_syntax.RetainedTree.capture<sources, file>(tree) is saved? do {
                 -- A failed shrink only affects the cache. Keep charging the
                 -- actual capacities, even for partially compacted trees.

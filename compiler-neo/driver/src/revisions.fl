@@ -28,6 +28,7 @@ struct Revision {
     binding_prefix: usize = usize.MAX,
     reuse_index: bool = false,
     reused_syntax: usize = 0usize,
+    replayed_tokens: usize = 0usize,
     reused_hirs: usize = 0usize,
     changed: Vec<bool> = Vec<bool>.new(),
     previous: Vec<outline.Hit> = Vec<outline.Hit>.new(),

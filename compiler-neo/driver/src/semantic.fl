@@ -1307,9 +1307,10 @@ fn compile_resolved(
                 if edit.changed[k].* { dirty += 1usize; }
             }
             eprintln(
-                "[resident] refresh={} sources={} derived={} dirty={} previous={} synth={} ast={} hir={}",
+                "[resident] refresh={} sources={} derived={} dirty={} previous={} synth={} ast={} hir={} replay={} calls={}",
                 edit.incremental.*, project.original_files.*, files.len().saturating_sub(project.original_files.*),
-                dirty, before, synthetic, edit.reused_syntax.*, edit.reused_hirs.*,
+                dirty, before, synthetic, edit.reused_syntax.*.saturating_sub(edit.replayed_tokens.*),
+                edit.reused_hirs.*, edit.replayed_tokens.*, edit.reused_calls.*,
             );
         }
     }
