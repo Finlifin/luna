@@ -1,1 +1,1 @@
-pub const UMBRELLA = { name: "grand_challenge", members: ["gc_harness", "gc_alg_strings", "gc_ds_succinct_text"] }
+pub const UMBRELLA = { name: "grand_challenge", members: ["gc_harness", "gc_alg_strings", "gc_ds_succinct_text", "gc_ds_storage_logic"] }

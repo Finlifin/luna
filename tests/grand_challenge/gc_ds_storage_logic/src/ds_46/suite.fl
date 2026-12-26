@@ -1,0 +1,365 @@
+use ds_46.{FilterErr, QuotientFilter}
+use gc_harness.{AllocationCase, Digest256, Draw, NaiveOracle, TraceDigest, check_allocators, check_oracle, expected_digest, scratch_bytes}
+use meta;
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+test basic_edits {
+    let filter = QuotientFilter.new(7usize, 5usize).unwrap();
+    assert(filter.add(2017u64, 1u64).unwrap() == 1u64);
+    assert(filter.add(2048u64, 2u64).unwrap() == 2u64);
+    assert(filter.add(2016u64, 5000u64).unwrap() == 5000u64);
+    assert(filter.count(2016u64).unwrap() == 5000u64);
+    assert(filter.count(2017u64).unwrap() == 1u64);
+    assert(filter.count(2048u64).unwrap() == 2u64);
+    assert(filter.verify_invariants());
+    assert(filter.remove(2016u64, 4999u64).unwrap() == 1u64);
+    assert(filter.remove(2017u64, 1u64).unwrap() == 0u64);
+    assert(filter.count(2016u64).unwrap() == 1u64);
+    assert(filter.count(2017u64).unwrap() == 0u64);
+    assert(filter.count(2048u64).unwrap() == 2u64);
+    assert(filter.verify_invariants());
+}
+
+test linear_merge {
+    let a = QuotientFilter.new(8usize, 5usize).unwrap();
+    let b = QuotientFilter.new(8usize, 5usize).unwrap();
+    for i in 0u64..128u64 {
+        let _ = a.add(2000u64 + 2u64 * i, i + 1u64).unwrap();
+        let _ = b.add(2000u64 + 3u64 * i, i + 3u64).unwrap();
+    }
+    assert(a.verify_invariants() and b.verify_invariants());
+    let c = a.merge(b.ref).unwrap();
+    assert(c.verify_invariants());
+    for i in 1950u64..2500u64 {
+        assert(c.count(i).unwrap() == a.count(i).unwrap() + b.count(i).unwrap());
+    }
+}
+
+const KEYS: meta.List<u64> = [504, 505, 504, 511, 1, 504, 511, 510, 1];
+const AMOUNTS: meta.List<u64> = [1, 9, 72, 6, 4, 6, 2, 12, 5];
+const PROBES: meta.List<u64> = [1, 504, 505, 510, 511];
+
+-- Accumulate the two input multisets directly, including a partial
+-- deletion of 504 and the removal of the first filter's entire 511.
+pure comptime fn reference() -> u64 {
+    var result = 0u64;
+    for key in PROBES {
+        var count = 0u64;
+        for i in 0..KEYS.len() {
+            if KEYS[i] == key {
+                count += AMOUNTS[i];
+            }
+        }
+        if key == 504u64 {
+            count -= 8u64;
+        }
+        if key == 511u64 {
+            count -= 6u64;
+        }
+        result = result * 257u64 + count;
+    }
+    result
+}
+
+pub const EXPECTED: u64 = reference();
+
+fn exercise() -> ![AllocErr, FilterErr] u64 where A :- Allocator, quote alloc: lift *A {
+    let a = QuotientFilter<.A = A, .allocator = alloc>.try_new(6usize, 3usize)!;
+    let b = QuotientFilter<.A = A, .allocator = alloc>.try_new(6usize, 3usize)!;
+    let keys = Array<u64, 9>.from_comptime_list(KEYS);
+    let amounts = Array<u64, 9>.from_comptime_list(AMOUNTS);
+    for i in 0usize..keys.len() {
+        let filter = if i < 5usize { a.ref } else { b.ref }
+        let key = keys[i].*;
+        let count = filter.count(key).unwrap();
+        let size = filter.len();
+        let _ = filter.try_add(key, amounts[i].*)! {
+            AllocErr.OutOfMemory => {
+                assert(filter.verify_invariants());
+                assert(filter.count(key).unwrap() == count and filter.len() == size);
+                return error AllocErr.OutOfMemory;
+            },
+        }
+        assert(filter.verify_invariants());
+    }
+    let _ = a.remove(504u64, 8u64)!;
+    assert(a.verify_invariants());
+    let _ = a.remove(511u64, 6u64)!;
+    assert(a.verify_invariants());
+    let merged = a.try_merge(b.ref)! {
+        AllocErr.OutOfMemory => {
+            assert(a.verify_invariants() and b.verify_invariants());
+            assert(a.count(504u64).unwrap() == 65u64 and b.count(504u64).unwrap() == 6u64);
+            return error AllocErr.OutOfMemory;
+        },
+    }
+    assert(merged.verify_invariants() and merged.len() == 5usize);
+    var result = 0u64;
+    inline for key in PROBES {
+        result = result * 257u64 + merged.count(key).unwrap();
+    }
+    result
+}
+
+fn trial() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    exercise<A, alloc>()! {
+        FilterErr.Width => unreachable(),
+        FilterErr.Fingerprint => unreachable(),
+        FilterErr.ZeroAmount => unreachable(),
+        FilterErr.Missing => unreachable(),
+        FilterErr.Overflow => unreachable(),
+        FilterErr.Incompatible => unreachable(),
+    }
+}
+
+struct Fixture {}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(trial<A, allocator>())
+    }
+}
+
+pub fn run() -> u64 {
+    let value: u64 = Fixture.run();
+    assert(value == EXPECTED);
+    let scratch = scratch_bytes(8192usize);
+    assert(check_allocators(Fixture, scratch.as_slice()).unwrap() > 0usize);
+    let failure = check_oracle(Subject, Direct, Command, Reply, .seed = 46u64).unwrap();
+    assert(failure matches null);
+    value
+}
+
+test seed_and_commands {
+    const EXPECTED_DIGEST: Digest256 = expected_digest([EXPECTED]);
+    let trace = TraceDigest.new();
+    trace.record(run());
+    let digest = trace.finish();
+    for i in 0usize..32usize {
+        assert(digest[i].* == EXPECTED_DIGEST[i].*);
+    }
+}
+
+enum Op {
+    add,
+    remove,
+    assign,
+    count,
+}
+
+derive Clone, Copy, Eq for Op;
+
+struct Command {
+    op: Op,
+    key: u64,
+    amount: u64,
+}
+
+impl Draw for Command {
+    fn draw() -> #Random !TestErr Self {
+        let kind = Random()# % 8u64;
+        let op = if kind < 3u64 {
+            Op.add
+        } else if kind < 5u64 {
+            Op.remove
+        } else if kind < 7u64 {
+            Op.assign
+        } else {
+            Op.count
+        }
+        let x = Random()#;
+
+        -- Stress home slots on either side of a page boundary and
+        -- overflow past the last canonical quotient, plus sparse keys.
+        let key = if x % 5u64 == 0u64 {
+            x % 1024u64
+        } else if x % 5u64 == 1u64 {
+            1008u64 + x % 16u64
+        } else {
+            480u64 + x % 64u64
+        }
+        let delta = Random()# % 17u64;
+        let amount = if op == .assign and delta % 3u64 == 0u64 { 0u64 } else { delta + 1u64 }
+        Self { op: op, key: key, amount: amount }
+    }
+}
+
+struct Reply {
+    accepted: bool,
+    count: u64,
+    distinct: usize,
+}
+
+derive Clone, Copy, Eq for Reply;
+
+struct Subject {
+    filter: QuotientFilter,
+}
+
+impl NaiveOracle<Command, Reply> for Subject {
+    fn initial() -> Self = Self { filter: QuotientFilter.new(7usize, 3usize).unwrap() }
+
+    fn apply(*self, cmd: *Command) -> Reply {
+        let key = cmd.key.*;
+        let amount = cmd.amount.*;
+        let old = self.filter.count(key).unwrap();
+        var accepted = true;
+        cmd.op.* match {
+            .add => {
+                let _ = self.filter.add(key, amount).unwrap();
+            },
+            .remove => {
+                self.filter.remove(key, amount) match {
+                    value! => {
+                        assert(value + amount == old);
+                    },
+                    error FilterErr.Missing => {
+                        accepted = false;
+                    },
+                    error _ => unreachable(),
+                }
+            },
+            .assign => {
+                if amount > old {
+                    let _ = self.filter.add(key, amount - old).unwrap();
+                } else if amount < old {
+                    let _ = self.filter.remove(key, old - amount).unwrap();
+                }
+            },
+            .count => {},
+        }
+        let count = self.filter.count(key).unwrap();
+        assert(count == self.filter.estimate(key + 1024u64));
+        Reply { accepted: accepted, count: count, distinct: self.filter.len() }
+    }
+
+    fn verify_invariants(*self) -> bool = self.filter.verify_invariants();
+}
+
+struct Direct {
+    counts: Vec<u64>,
+    distinct: usize,
+}
+
+impl NaiveOracle<Command, Reply> for Direct {
+    fn initial() -> Self {
+        let counts = Vec<u64>.with_capacity(1024usize);
+        for i in 0usize..1024usize {
+            counts.push(0u64);
+        }
+        Self { counts: counts, distinct: 0usize }
+    }
+
+    fn apply(*self, cmd: *Command) -> Reply {
+        let slot = self.counts[cmd.key.*.as(usize)];
+        let before = slot.*;
+        let n = cmd.amount.*;
+        let ok = cmd.op.* != .remove or before >= n;
+        if ok {
+            cmd.op.* match {
+                .add => {
+                    slot.* += n;
+                },
+                .remove => {
+                    slot.* -= n;
+                },
+                .assign => {
+                    slot.* = n;
+                },
+                .count => {},
+            }
+        }
+        if before == 0u64 and slot.* > 0u64 {
+            self.distinct.* += 1usize;
+        }
+        if before > 0u64 and slot.* == 0u64 {
+            self.distinct.* -= 1usize;
+        }
+        Reply { accepted: ok, count: slot.*, distinct: self.distinct.* }
+    }
+
+    fn verify_invariants(*self) -> bool {
+        var n = 0usize;
+        for i in 0usize..self.counts.len() {
+            if self.counts[i].* > 0u64 {
+                n += 1usize;
+            }
+        }
+        self.distinct.* == n
+    }
+}
+
+test count_overflow_and_rejected_deletes {
+    let a = QuotientFilter.new(6usize, 1usize).unwrap();
+    let b = QuotientFilter.new(6usize, 1usize).unwrap();
+    let c = QuotientFilter.new(6usize, 2usize).unwrap();
+    assert(a.add(126u64, u64.MAX).unwrap() == u64.MAX);
+    assert(a.verify_invariants());
+    assert(b.add(126u64, 1u64).unwrap() == 1u64);
+    assert(b.add(126u64, 0u64) matches error FilterErr.ZeroAmount);
+    assert(b.remove(126u64, 2u64) matches error FilterErr.Missing);
+    assert(b.remove(254u64, 1u64) matches error FilterErr.Fingerprint);
+    assert(b.estimate(254u64) == 1u64 and b.count(254u64) == null);
+    assert(a.add(126u64, 1u64) matches error FilterErr.Overflow);
+    assert(a.merge(b.ref) matches error FilterErr.Overflow);
+    assert(a.merge(c.ref) matches error FilterErr.Incompatible);
+    assert(a.verify_invariants() and b.verify_invariants());
+    assert(a.count(126u64).unwrap() == u64.MAX and b.count(126u64).unwrap() == 1u64);
+    assert(a.remove(126u64, u64.MAX).unwrap() == 0u64);
+    assert(a.verify_invariants() and a.len() == 0usize);
+}
+
+test all_packed_widths {
+    assert(QuotientFilter.new(1usize, 0usize) matches error FilterErr.Width);
+    assert(QuotientFilter.new(4usize, 61usize) matches error FilterErr.Width);
+    for width in 1usize..64usize {
+        let filter = QuotientFilter.new(1usize, width).unwrap();
+        let high = BitVec<64>.low_mask(width + 1usize).to_uint();
+        let n = BitVec<64>.from_bit(width).to_uint().min(23u64);
+        for i in 0u64..n {
+            let count = u64.MAX - i;
+            assert(filter.add(high - i, count).unwrap() == count);
+            assert(filter.verify_invariants());
+        }
+        for i in 0u64..n {
+            assert(filter.count(high - i).unwrap() == u64.MAX - i);
+            assert(filter.remove(high - i, u64.MAX - i).unwrap() == 0u64);
+            assert(filter.verify_invariants());
+        }
+        assert(filter.len() == 0usize);
+    }
+}
+
+-- Repeatedly open and close gaps around both directory boundaries.
+-- Check all neighboring keys after each mutation, including those
+-- never inserted, so a misplaced run cannot hide until its next edit.
+test displaced_neighbors {
+    let filter = QuotientFilter.new(8usize, 2usize).unwrap();
+    let counts = Array<u64, 97>.from_repeat(0u64);
+    let keys = Array<u64, 97>.from_fn(|i| (228usize + i * 3usize).as(u64));
+    for step in 0usize..388usize {
+        let i = step * 41usize % 97usize;
+        let key = keys[i].*;
+        let amount = (i * 733usize + 1usize).as(u64);
+        if step < 194usize {
+            counts[i].* += amount;
+            assert(filter.add(key, amount).unwrap() == counts[i].*);
+        } else {
+            counts[i].* -= amount;
+            assert(filter.remove(key, amount).unwrap() == counts[i].*);
+        }
+        assert(filter.verify_invariants());
+        for j in 0usize..97usize {
+            assert(filter.count(keys[j].*).unwrap() == counts[j].*);
+            assert(filter.count(keys[j].* + 1u64).unwrap() == 0u64);
+        }
+    }
+    assert(filter.len() == 0usize);
+}

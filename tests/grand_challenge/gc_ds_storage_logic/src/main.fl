@@ -1,0 +1,10 @@
+use ds_46;
+use gc_harness.{Digest256, TraceDigest, expected_digest, report}
+
+pub fn main() -> i32 {
+    const EXPECTED: Digest256 = expected_digest([ds_46.EXPECTED]);
+    let trace = TraceDigest.new();
+    trace.record(ds_46.run());
+    report("DS-46", EXPECTED, trace.finish());
+    0i32
+}

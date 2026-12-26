@@ -1,0 +1,544 @@
+use std.mem.{deliver_domain_alloc, realloc_effect}
+use std.prelude.*;
+
+pub use suite.{EXPECTED, run}
+
+pub enum FilterErr {
+    Width,
+    Fingerprint,
+    ZeroAmount,
+    Missing,
+    Overflow,
+    Incompatible,
+}
+
+derive Clone, Copy, Eq, Debug for FilterErr;
+
+struct Directory {
+    occupieds: BitVec<64>,
+    offset: usize,
+}
+
+struct Run {
+    start: usize,
+    end: usize,
+}
+
+derive Clone, Copy for Run;
+
+struct Entry {
+    rem: u64,
+    count: u64,
+    next: usize,
+}
+
+derive Clone, Copy for Entry;
+
+struct Search {
+    rem: u64,
+    count: u64,
+    pos: usize,
+}
+
+pure fn pages(n: usize) -> usize {
+    return 0usize while n == 0usize;
+    1usize + (n - 1usize) / 64usize
+}
+
+-- The first cell stores the remainder. Further cells store count-1
+-- in base 2^width, low digit first. A singleton takes only one cell.
+pure fn cells(count: u64, width: usize) -> result: usize
+where
+    requires width > 0usize and width < 64usize,
+    ensures result <= 65usize,
+{
+    return count.as(usize) while count <= 1u64;
+    let bits = 64usize - (count - 1u64).leading_zeros().as(usize);
+    2usize + (bits - 1usize) / width
+}
+
+pure fn set_bit(word: BitVec<64>, slot: usize, yes: bool) -> BitVec<64> {
+    let bit = BitVec<64>.from_bit(slot % 64usize);
+    if yes { word or bit } else { word and not bit }
+}
+
+-- Select the zero-based k-th set bit within one word.
+pure fn select(word: BitVec<64>, k: usize) -> usize {
+    var w = word;
+    for i in 0usize..k {
+        w = w and (w.to_uint() - 1u64)'bitvec;
+    }
+    w.trailing_zeros().as(usize)
+}
+
+{-
+    Slots are anchored at their quotient and displaced to the right by
+    preceding runs. Overflow pages avoid a cyclic special case at the
+    last quotient. Each 64-slot page contains a runends bitmap, a bitmap
+    of count digits, then exactly width packed 64-bit payload words.
+-}
+pub struct QuotientFilter
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private width: usize,
+    private bits: usize,
+    private size: usize,
+    private span: usize,
+    private distinct: usize,
+    private directory: Vec<Directory, .A = A, .allocator = allocator>,
+    private words: Vec<BitVec<64>, .A = A, .allocator = allocator>,
+}
+
+impl QuotientFilter<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn new(q: usize, width: usize) -> !DecideAllocErr(alloc) !FilterErr Self {
+        deliver_domain_alloc<alloc>(FilterErr, Self.try_new(q, width))
+    }
+
+    pub fn try_new(q: usize, width: usize) -> ![AllocErr, FilterErr] Self {
+        return error FilterErr.Width while q == 0usize or q >= 64usize or width == 0usize or width > 64usize - q;
+        let size = BitVec<64>.from_bit(q).to_uint().as(usize);
+        let directory = Vec<Directory, .A = A, .allocator = alloc>.try_with_capacity(pages(size))!;
+        for i in 0usize..pages(size) {
+            directory.try_push(Directory { occupieds: BitVec<64>.zero(), offset: 0usize })!;
+        }
+        let result = Self {
+            width: width,
+            bits: q + width,
+            size: size,
+            span: size,
+            distinct: 0usize,
+            directory: directory,
+            words: Vec<BitVec<64>, .A = A, .allocator = alloc>.new(),
+        }
+        result.reserve(size)!;
+        result
+    }
+
+    pub fn len(*self) -> usize = self.distinct.*;
+
+    fn reserve(*self, span: usize) -> !AllocErr void {
+        let needed = pages(span).checked_mul(self.width.* + 2usize).ok_or(AllocErr.InvalidLayout)!;
+        return while needed <= self.words.len();
+        self.words.try_reserve(needed - self.words.len())!;
+        while self.words.len() < needed {
+            self.words.try_push(BitVec<64>.zero())!;
+        }
+    }
+
+    fn base(*self, slot: usize) -> usize = slot / 64usize * (self.width.* + 2usize);
+
+    fn flag(*self, slot: usize, plane: usize) -> bool {
+        let word = self.words[self.base(slot) + plane].*;
+        word[slot % 64usize] == 1
+    }
+
+    fn mark(*self, slot: usize, plane: usize, yes: bool) {
+        let word = self.words[self.base(slot) + plane];
+        word.* = set_bit(word.*, slot, yes);
+    }
+
+    fn read(*self, slot: usize) -> u64 {
+        let width = self.width.*;
+        let at = slot % 64usize * width;
+        let word = self.base(slot) + 2usize + at / 64usize;
+        let shift = (at % 64usize).as(u32);
+        var value = self.words[word].*.shr(shift);
+        if shift + width.as(u32) > 64u32 {
+            value = value or self.words[word + 1usize].*.shl(64u32 - shift);
+        }
+        (value and BitVec<64>.low_mask(width)).to_uint()
+    }
+
+    fn write(*self, slot: usize, value: u64) {
+        let width = self.width.*;
+        let at = slot % 64usize * width;
+        let word = self.base(slot) + 2usize + at / 64usize;
+        let shift = (at % 64usize).as(u32);
+        let mask = BitVec<64>.low_mask(width);
+        let bits = value'bitvec and mask;
+        let lo = self.words[word];
+        lo.* = (lo.* and not mask.shl(shift)) or bits.shl(shift);
+        if shift + width.as(u32) > 64u32 {
+            let rest = 64u32 - shift;
+            let hi = self.words[word + 1usize];
+            hi.* = (hi.* and not mask.shr(rest)) or bits.shr(rest);
+        }
+    }
+
+    fn move_slot(*self, from: usize, to: usize) {
+        self.write(to, self.read(from));
+        self.mark(to, 0usize, self.flag(from, 0usize));
+        self.mark(to, 1usize, self.flag(from, 1usize));
+    }
+
+    fn occupied(*self, q: usize) -> bool {
+        let word = self.directory[q / 64usize].occupieds.*;
+        word[q % 64usize] == 1
+    }
+
+    fn occupy(*self, q: usize, yes: bool) {
+        let word = self.directory[q / 64usize].occupieds;
+        word.* = set_bit(word.*, q, yes);
+    }
+
+    -- Select the k-th runend at or after start, returning an exclusive
+    -- boundary. The directory anchors the scan at this quotient's page.
+    fn boundary(*self, start: usize, k: usize) -> usize {
+        var left = k;
+        var at = start;
+        while at < self.span.* {
+            let bits = self.words[self.base(at)].* and not BitVec<64>.low_mask(at % 64usize);
+            let hits = bits.count_ones().as(usize);
+            if left < hits {
+                return at - at % 64usize + select(bits, left) + 1usize;
+            }
+            left -= hits;
+            at += 64usize - at % 64usize;
+        }
+        unreachable()
+    }
+
+    fn locate(*self, q: usize) -> Run {
+        let page = self.directory[q / 64usize];
+        let before = page.occupieds.* and BitVec<64>.low_mask(q % 64usize);
+        let rank = before.count_ones().as(usize);
+        let anchor = q - q % 64usize + page.offset.*;
+        let previous = if rank == 0usize { anchor } else { self.boundary(anchor, rank - 1usize) }
+        let start = q.max(previous);
+        let end = if self.occupied(q) { self.boundary(start, 0usize) } else { start }
+        Run { start: start, end: end }
+    }
+
+    fn entry(*self, pos: usize, end: usize) -> Entry {
+        var next = pos + 1usize;
+        var digits = BitVec<64>.zero();
+        var shift = 0u32;
+        while next < end and self.flag(next, 1usize) {
+            digits = digits or self.read(next)'bitvec.shl(shift);
+            shift += self.width.*.as(u32);
+            next += 1usize;
+        }
+        Entry { rem: self.read(pos), count: digits.to_uint() + 1u64, next: next }
+    }
+
+    fn seek(*self, run: Run, rem: u64) -> Search {
+        var pos = run.start;
+        while pos < run.end {
+            let item = self.entry(pos, run.end);
+            if item.rem >= rem {
+                return Search { rem: rem, count: if item.rem == rem { item.count } else { 0u64 }, pos: pos }
+            }
+            pos = item.next;
+        }
+        Search { rem: rem, count: 0u64, pos: pos }
+    }
+
+    fn put(*self, pos: usize, rem: u64, count: u64) -> usize {
+        self.write(pos, rem);
+        self.mark(pos, 1usize, false);
+        var digits = (count - 1u64)'bitvec;
+        var next = pos + 1usize;
+        while digits != 0 {
+            self.write(next, digits.to_uint());
+            self.mark(next, 1usize, true);
+            digits = digits.shr(self.width.*.as(u32));
+            next += 1usize;
+        }
+        next
+    }
+
+    pub fn fingerprint(*self, hash: u64) -> u64 = (hash'bitvec and BitVec<64>.low_mask(self.bits.*)).to_uint();
+
+    fn quotient(*self, key: u64) -> usize = key'bitvec.shr(self.width.*.as(u32)).to_uint().as(usize);
+
+    fn remainder(*self, key: u64) -> u64 = (key'bitvec and BitVec<64>.low_mask(self.width.*)).to_uint();
+
+    pub fn count(*self, key: u64) -> ?u64 {
+        return null while key != self.fingerprint(key);
+        self.seek(self.locate(self.quotient(key)), self.remainder(key)).count
+    }
+
+    pub fn estimate(*self, hash: u64) -> u64 = self.count(self.fingerprint(hash)).unwrap();
+
+    -- A gap ends rightward displacement. A run at its canonical home
+    -- also ends leftward displacement, even when no gap separates it.
+    fn stop(*self, q: usize, end: usize, grow: bool) -> usize {
+        var next = q + 1usize;
+        var limit = end;
+        while next < self.size.* and (next < limit or (grow and next == limit)) {
+            if self.occupied(next) {
+                limit = self.boundary(limit, 0usize);
+            }
+            next += 1usize;
+        }
+        limit
+    }
+
+    -- Charge the addition against existing holes first. A cluster
+    -- fitting in its current pages must not demand another allocation.
+    fn required(*self, q: usize, end: usize, extra: usize) -> !AllocErr usize {
+        return self.span.* while extra == 0usize;
+        let _ = self.span.*.checked_add(extra).ok_or(AllocErr.InvalidLayout)!;
+        var target = end + extra;
+        var old_end = end;
+        var next = q + 1usize;
+        while next < self.size.* and next < target {
+            if self.occupied(next) {
+                let start = old_end.max(next);
+                old_end = self.boundary(start, 0usize);
+                target += old_end - start;
+            }
+            next += 1usize;
+        }
+        target
+    }
+
+    fn open(*self, q: usize, run: Run, pos: usize) {
+        let gap = self.stop(q, run.end, true);
+        var at = gap;
+        while at > pos {
+            self.move_slot(at - 1usize, at);
+            at -= 1usize;
+        }
+        self.mark(pos, 0usize, pos == run.end);
+        if run.start == run.end {
+            self.occupy(q, true);
+        } else if pos == run.end {
+            self.mark(pos - 1usize, 0usize, false);
+        }
+        let limit = (gap / 64usize + 1usize).min(self.directory.len());
+        for b in (q / 64usize + 1usize)..limit {
+            self.directory[b].offset.* += 1usize;
+        }
+        self.span.* = self.span.*.max(gap + 1usize);
+    }
+
+    fn close(*self, q: usize, run: Run, pos: usize) {
+        let limit = self.stop(q, run.end, false);
+        for at in (pos + 1usize)..limit {
+            self.move_slot(at, at - 1usize);
+        }
+        self.write(limit - 1usize, 0u64);
+        self.mark(limit - 1usize, 0usize, false);
+        self.mark(limit - 1usize, 1usize, false);
+        if run.start + 1usize == run.end {
+            self.occupy(q, false);
+        } else if pos + 1usize == run.end {
+            self.mark(pos - 1usize, 0usize, true);
+        }
+        let last = pages(limit).min(self.directory.len());
+        for b in (q / 64usize + 1usize)..last {
+            self.directory[b].offset.* -= 1usize;
+        }
+        if limit == self.span.* and limit > self.size.* {
+            self.span.* -= 1usize;
+        }
+    }
+
+    -- Mutations take exact fingerprints. A wider hash is deliberately
+    -- rejected here, so deletion never truncates an unrelated key.
+    pub fn add(*self, key: u64, amount: u64) -> !DecideAllocErr(alloc) !FilterErr u64
+    where
+        outcomes realloc_effect(self, self.words.buffer(), alloc) and modify(self.directory.buffer()),
+    {
+        deliver_domain_alloc<alloc>(FilterErr, self.try_add(key, amount))
+    }
+
+    pub fn try_add(*self, key: u64, amount: u64) -> ![AllocErr, FilterErr] u64
+    where
+        outcomes realloc_effect(self, self.words.buffer(), alloc) and modify(self.directory.buffer()),
+    {
+        return error FilterErr.Fingerprint while key != self.fingerprint(key);
+        return error FilterErr.ZeroAmount while amount == 0u64;
+        let q = self.quotient(key);
+        var run = self.locate(q);
+        let item = self.seek(run, self.remainder(key));
+        let count = item.count.checked_add(amount).ok_or(FilterErr.Overflow)!;
+        let extra = cells(count, self.width.*) - cells(item.count, self.width.*);
+
+        -- Reserve before changing any slot. From here to commit, all
+        -- operations on occupieds, runends and count digits are infallible.
+        self.reserve(self.required(q, run.end, extra)!)!;
+        for i in 0usize..extra {
+            self.open(q, run, item.pos);
+            run.end += 1usize;
+        }
+        let _ = self.put(item.pos, item.rem, count);
+        if item.count == 0u64 {
+            self.distinct.* += 1usize;
+        }
+        count
+    }
+
+    pub fn remove(*self, key: u64, amount: u64) -> !FilterErr u64 {
+        return error FilterErr.Fingerprint while key != self.fingerprint(key);
+        return error FilterErr.ZeroAmount while amount == 0u64;
+        let q = self.quotient(key);
+        var run = self.locate(q);
+        let item = self.seek(run, self.remainder(key));
+        return error FilterErr.Missing while item.count < amount;
+        let count = item.count - amount;
+        let lost = cells(item.count, self.width.*) - cells(count, self.width.*);
+        for i in 0usize..lost {
+            self.close(q, run, item.pos);
+            run.end -= 1usize;
+        }
+        if count == 0u64 {
+            self.distinct.* -= 1usize;
+        } else {
+            let _ = self.put(item.pos, item.rem, count);
+        }
+        count
+    }
+
+    fn advance(*self, q: usize, tail: usize) -> Run {
+        if self.occupied(q) {
+            let start = q.max(tail);
+            return Run { start: start, end: self.boundary(start, 0usize) }
+        }
+        Run { start: tail, end: tail }
+    }
+
+    fn append(*self, pos: usize, rem: u64, count: u64) -> !AllocErr usize {
+        let end = pos.checked_add(cells(count, self.width.*)).ok_or(AllocErr.InvalidLayout)!;
+        self.reserve(end)!;
+        self.distinct.* += 1usize;
+        self.put(pos, rem, count)
+    }
+
+    pub fn merge(*self, other: *Self) -> !DecideAllocErr(alloc) !FilterErr Self {
+        deliver_domain_alloc<alloc>(FilterErr, self.try_merge(other))
+    }
+
+    -- Three monotone cursors, no reinsertion and no expanded counts.
+    -- A failure discards only the new filter. Both inputs remain intact.
+    pub fn try_merge(*self, other: *Self) -> ![AllocErr, FilterErr] Self {
+        return error FilterErr.Incompatible while self.size.* != other.size.* or self.width.* != other.width.*;
+        var out = Self.try_new(self.bits.* - self.width.*, self.width.*)!;
+        var left = 0usize;
+        var right = 0usize;
+        var tail = 0usize;
+        for q in 0usize..self.size.* {
+            if q % 64usize == 0usize {
+                out.directory[q / 64usize].offset.* = tail.saturating_sub(q);
+            }
+            let a = self.advance(q, left);
+            let b = other.advance(q, right);
+            left = a.end;
+            right = b.end;
+            var i = a.start;
+            var j = b.start;
+            continue while i == left and j == right;
+            tail = tail.max(q);
+            out.occupy(q, true);
+            while i < left and j < right {
+                let x = self.entry(i, left);
+                let y = other.entry(j, right);
+                if x.rem == y.rem {
+                    let total = x.count.checked_add(y.count).ok_or(FilterErr.Overflow)!;
+                    tail = out.append(tail, x.rem, total)!;
+                    i = x.next;
+                    j = y.next;
+                } else if x.rem < y.rem {
+                    tail = out.append(tail, x.rem, x.count)!;
+                    i = x.next;
+                } else {
+                    tail = out.append(tail, y.rem, y.count)!;
+                    j = y.next;
+                }
+            }
+            while i < left {
+                let x = self.entry(i, left);
+                tail = out.append(tail, x.rem, x.count)!;
+                i = x.next;
+            }
+            while j < right {
+                let y = other.entry(j, right);
+                tail = out.append(tail, y.rem, y.count)!;
+                j = y.next;
+            }
+            out.mark(tail - 1usize, 0usize, true);
+        }
+        out.span = out.size.max(tail);
+        out
+    }
+
+    fn cleared(*self, lo: usize, hi: usize) -> bool {
+        for pos in lo..hi {
+            return false while self.flag(pos, 0usize) or self.flag(pos, 1usize) or self.read(pos) != 0u64;
+        }
+        true
+    }
+
+    -- Independently walk the physical stream, checking rank/select
+    -- anchors, every run's order, canonical digits and zeroed gaps.
+    pub fn verify_invariants(*self) -> bool {
+        let width = self.width.*;
+        return false while width == 0usize or width >= 64usize;
+        return false while self.bits.* <= width or self.bits.* > 64usize;
+        return false while self.size.* != BitVec<64>.from_bit(self.bits.* - width).to_uint().as(usize);
+        return false while self.directory.len() != pages(self.size.*);
+        let stride = width + 2usize;
+        return false while self.words.len() % stride != 0usize;
+        let capacity = self.words.len() / stride;
+        return false while capacity < pages(self.span.*);
+        var starts = 0usize;
+        var ends = 0usize;
+        for b in 0usize..capacity {
+            ends += self.words[b * stride].*.count_ones().as(usize);
+        }
+        for b in 0usize..self.directory.len() {
+            starts += self.directory[b].occupieds.*.count_ones().as(usize);
+        }
+        return false while starts != ends;
+        var pos = 0usize;
+        var seen = 0usize;
+        var keys = 0usize;
+        for q in 0usize..self.size.* {
+            if q % 64usize == 0usize {
+                return false while self.directory[q / 64usize].offset.* != pos.saturating_sub(q);
+            }
+            continue while not self.occupied(q);
+            seen += 1usize;
+            if pos < q {
+                return false while not self.cleared(pos, q);
+                pos = q;
+            }
+            let start = pos;
+            var previous: ?u64 = null;
+            var shift = 0usize;
+            var digits = BitVec<64>.zero();
+            var last = 0u64;
+            while true {
+                return false while pos >= self.span.*;
+                let value = self.read(pos);
+                if self.flag(pos, 1usize) {
+                    return false while previous == null or shift >= 64usize;
+                    return false while value'bitvec.shr((64usize - shift).as(u32)) != 0;
+                    digits = digits or value'bitvec.shl(shift.as(u32));
+                    shift += width;
+                    last = value;
+                } else {
+                    if previous is key? do {
+                        return false while value <= key or (shift > 0usize and last == 0u64);
+                    }
+                    previous = value;
+                    keys += 1usize;
+                    shift = 0usize;
+                    digits = BitVec<64>.zero();
+                }
+                return false while digits == BitVec<64>.ones();
+                pos += 1usize;
+                break while self.flag(pos - 1usize, 0usize);
+            }
+            return false while shift > 0usize and last == 0u64;
+            let run = self.locate(q);
+            return false while run.start != start or run.end != pos;
+        }
+        return false while keys != self.len() or starts != seen or self.span.* != pos.max(self.size.*);
+        self.cleared(pos, capacity * 64usize)
+    }
+}
