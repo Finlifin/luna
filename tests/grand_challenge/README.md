@@ -1,0 +1,54 @@
+# Flurry Grand Challenge
+
+[清单](challenges.toml) 包含 17 组、50 个数据结构编号和 100 个算法编号。
+Wave 0 提供[共用底座](gc_harness/README.md)与矩阵驱动。后续按原计划的编号分组，
+Wave 1 至 5 分别有 25、27、37、37、24 项。只有已接线的包才列入
+[工作区](package.fl)。已落地的字符串挑战见[算法说明](gc_alg_strings/README.md)。
+
+## 运行
+
+在仓库根目录设置 `S0` 为当前 Stage-0 的路径，`S1` 为从同一版本
+`compiler-neo/luna` 构建的 Stage-1 路径。脚本需要 Python 3.11 以上和 Linux。
+交叉运行需要目标链接工具、QEMU 用户模式和目标动态库，默认从
+`/usr/<guest>-linux-gnu` 加载，允许通过 `--qemu-root` 覆盖。
+
+```sh
+python3 -B -m unittest discover -s tests/grand_challenge
+python3 -B tests/grand_challenge/run_matrix.py --stage0 "$S0" --available --scope stage0-cross
+python3 -B tests/grand_challenge/run_matrix.py --stage0 "$S0" --stage1 "$S1" --available --scope host
+python3 -B tests/grand_challenge/run_matrix.py --stage0 "$S0" --stage1 "$S1"
+```
+
+默认要求清单完整。缺实现、缺金值、空测试、编译失败、架构不符、非零退出、
+摘要不符都会使验收失败。`--package gc_alg_strings` 可限定分组。
+`--available` 显式选择已有实现，记录未实现的编号，空选择依然失败。
+
+| 范围 | 主机 Stage-0 原生测试与 AST | Stage-0 可执行产物 | 同一个 Stage-1 的三个后端 |
+| --- | --- | --- | --- |
+| stage0 | 必须 | 主机 | 未运行 |
+| stage0-cross | 必须 | 双架构 | 未运行 |
+| host | 必须 | 主机 | 主机 |
+| full（默认） | 必须 | 双架构 | 双架构 |
+
+每个任务经 `development/luna_safe.py` 取全机共享名额，最多四个任务并行，
+每次编译一个 worker。旧工作区持有的 `/tmp/luna-dev-002/luna-safe.lock` 占一个名额。
+仅启动前的可用内存不足会在限时内重新排队，进程已运行后的熔断和测试失败直接记录。
+`--out` 指向新目录，默认生成临时目录。二进制、每条轨道独立的缓存及
+`matrix.json` 放在该目录下。重复测试可指定 `--test-cache` 复用原生测试缓存。
+
+## 验收条件
+
+1. 单个挑战的 `src/alg_NNN/` 或 `src/ds_NN/` 内放 `mod.fl`、实现及测试。
+   对这些文件分别执行 Stage-0 AST dump。扫描器检查 F01、F12、清单中的附加特性和
+   `check_allocators`、`check_oracle` 调用。公共代码、其他挑战、字符串和注释
+   不计入该挑战。语法证据无法证明绑定、可达性、复杂度或运行时覆盖，仍需检查源码和测试。
+2. 每项使用三种分配器和逐点 OOM，运行独立参考模型，保留失败命令及可重放的缩减结果。
+   运行规则及错误接口见[底座](gc_harness/README.md)。
+3. 纯确定性样例以同一输入计算编译期结果和运行期轨迹。包入口调用
+   `report` 比较 32 字节摘要，按编号升序输出 `ID 空格 64位小写十六进制 换行`。
+   [金值](golden_digests.toml) 独立计算，驱动不会从被测程序自动更新金值。
+4. 同一 Stage-1 分别以 TPDE 0、max-opt 3、LLVM 2 构建包。
+   每条轨道都必须独立匹配完整的预期标准输出。任一失败不会抹掉其他轨道的结果。
+5. 双架构检查在执行前确认 ELF 目标、装载段、入口和代码段。
+   [静态审计](artifact.py) 记录文件与代码段指纹、大小、对齐、TLS 和栈声明。
+   栈声明无法测量运行时栈峰值。不同架构比较逻辑输出，不要求二进制相同。

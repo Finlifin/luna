@@ -1,0 +1,185 @@
+# Additional requirements per challenge. F01 and F12 are mandatory for all.
+
+[gc_ds_graphs]
+DS-01 = { wave = 2, features = ["F02", "F03", "F05", "F08"] }  # Link-Cut Tree
+DS-02 = { wave = 2, features = ["F02", "F05", "F09"] }  # Top Tree
+DS-03 = { wave = 2, features = ["F02", "F03", "F04", "F05", "F07"] }  # HDLT 全动态图连通性森林
+DS-04 = { wave = 2, features = ["F02", "F03", "F05", "F06", "F09"] }  # Euler Tour Tree
+DS-05 = { wave = 2, features = ["F03", "F05", "F06", "F11"] }  # SPQR Tree
+DS-06 = { wave = 2, features = ["F02", "F05", "F08", "F09"] }  # Gomory-Hu 最小割等价树
+DS-07 = { wave = 2, features = ["F02", "F03", "F05", "F07"] }  # 动态重链剖分树
+DS-08 = { wave = 2, features = ["F02", "F03", "F04", "F05", "F06"] }  # 增量支配树与 DJ-Graph
+
+[gc_ds_heaps_tries]
+DS-09 = { wave = 1, features = ["F02", "F03", "F04"] }  # Brodal Queue
+DS-10 = { wave = 1, features = ["F02", "F03", "F05", "F07"] }  # Strict Fibonacci Heap
+DS-11 = { wave = 1, features = ["F03", "F04", "F11"] }  # 64-bit van Emde Boas
+DS-12 = { wave = 1, features = ["F04", "F11"] }  # Fusion Tree
+DS-13 = { wave = 3, features = ["F04", "F06", "F13"] }  # Cache-Oblivious Packed-Memory Array
+DS-14 = { wave = 3, features = ["F03", "F05", "F06", "F13"] }  # Adaptive Radix Tree
+DS-15 = { wave = 3, features = ["F04", "F11", "F13"] }  # Learned Geometric PGM-Index
+
+[gc_ds_persistent]
+DS-16 = { wave = 3, features = ["F02", "F03", "F05", "F11"] }  # Confluently Persistent Catenable Deque
+DS-17 = { wave = 3, features = ["F03", "F06", "F11"] }  # Hinze-Paterson 2-3 Finger Tree
+DS-18 = { wave = 3, features = ["F02", "F05", "F06", "F09"] }  # Persistent Fractional Cascading 2D/3D Layered Range Tree
+DS-19 = { wave = 3, features = ["F02", "F03", "F05", "F07", "F08"] }  # Fully Retroactive Priority Queue
+DS-20 = { wave = 3, features = ["F03", "F05", "F09"] }  # Persistent Implicit Treap with Path-Copied Lazy Reversal & Self-Concat
+DS-21 = { wave = 3, features = ["F02", "F05", "F06", "F07"] }  # Fat-Node Arena Semi-Persistent Versioned Graph
+DS-22 = { wave = 3, features = ["F04", "F06", "F07"] }  # CHAMP
+
+[gc_ds_succinct_text]
+DS-23 = { wave = 1, features = ["F04", "F06", "F13"] }  # Wavelet Matrix
+DS-24 = { wave = 2, features = ["F04", "F06", "F08", "F09", "F11"] }  # FM-Index
+DS-25 = { wave = 2, features = ["F03", "F04", "F05"] }  # Move Structure / r-index
+DS-26 = { wave = 2, features = ["F02", "F03", "F05", "F06"] }  # Ukkonen 在线压缩后缀树
+DS-27 = { wave = 2, features = ["F02", "F05"] }  # 广义后缀自动机
+DS-28 = { wave = 2, features = ["F03", "F05"] }  # Eertree
+DS-29 = { wave = 1, features = ["F04", "F11"] }  # RRR $H_0$ 零阶熵压缩位向量 + LOUDS / DFUDS 简洁树
+DS-30 = { wave = 1, features = ["F04", "F06", "F13"] }  # Partitioned Elias-Fano
+
+[gc_ds_spatial]
+DS-31 = { wave = 3, features = ["F02", "F03", "F05"] }  # Half-Edge DCEL / Guibas-Stolfi Quad-Edge 平面流形拓扑结构
+DS-32 = { wave = 3, features = ["F02", "F05", "F08"] }  # Kirkpatrick 平面细分点定位分层三角网 DAG
+DS-33 = { wave = 3, features = ["F02", "F07", "F09"] }  # Kinetic Priority Queue / Kinetic Tournament
+DS-34 = { wave = 3, features = ["F04", "F05", "F09", "F13"] }  # R*-Tree & Hilbert Packed R-Tree
+DS-35 = { wave = 3, features = ["F05", "F11"] }  # Segment Tree Beats!
+DS-36 = { wave = 3, features = ["F03", "F05", "F13"] }  # Wide SIMD BVH4 / BVH8
+DS-37 = { wave = 3, features = ["F02", "F03", "F05"] }  # Dynamic Li Chao Persistent Tree & Fully Dynamic 2D Convex Hull
+
+[gc_ds_concurrent]
+DS-38 = { wave = 5, features = ["F06", "F07", "F14"] }  # 三代无锁 Epoch-Based Reclamation
+DS-39 = { wave = 5, features = ["F03", "F04", "F07", "F14"] }  # Fraser / Herlihy 无锁并发跳表
+DS-40 = { wave = 5, features = ["F03", "F05", "F07", "F14"] }  # Bw-Tree
+DS-41 = { wave = 5, features = ["F04", "F07", "F14"] }  # Kogan-Petrank 严格无等待 MPMC 队列
+DS-42 = { wave = 5, features = ["F07", "F14"] }  # Chase-Lev 工作窃取双端队列 + Morrison-Afek LCRQ 环形段队列
+DS-43 = { wave = 5, features = ["F04", "F07", "F14"] }  # Split-Ordered 无锁可扩展哈希表
+DS-44 = { wave = 5, features = ["F06", "F07", "F14"] }  # Seqlock + Left-Right 无等待读双实例同步容器
+
+[gc_ds_storage_logic]
+DS-45 = { wave = 4, features = ["F04", "F05", "F08", "F09"] }  # Bε-Tree
+DS-46 = { wave = 1, features = ["F04"] }  # Rank-and-Select Counting Quotient Filter
+DS-47 = { wave = 1, features = ["F04", "F11"] }  # BinaryFuse8 / Xor16 过滤器 & RecSplit 最小完美哈希
+DS-48 = { wave = 4, features = ["F02", "F03", "F05", "F09"] }  # ROBDD & Zero-Suppressed BDD
+DS-49 = { wave = 4, features = ["F02", "F05", "F07", "F11"] }  # Slotted / Parametric E-Graph
+DS-50 = { wave = 4, features = ["F05", "F06", "F09", "F11"] }  # Semi-Naive Datalog 引擎
+
+[gc_alg_graph_flow]
+ALG-001 = { wave = 2, features = ["F02", "F03", "F05", "F08"] }  # Highest-Label Push-Relabel 最大流
+ALG-002 = { wave = 2, features = ["F04", "F05", "F08"] }  # Cost-Scaling Push-Relabel 最小费用流
+ALG-003 = { wave = 2, features = ["F02", "F05", "F07", "F11"] }  # Network Simplex 网络单纯形最小费用流
+ALG-004 = { wave = 2, features = ["F02", "F03", "F05", "F09"] }  # Edmonds Blossom 一般图最大基数匹配
+ALG-005 = { wave = 2, features = ["F02", "F03", "F05", "F07", "F08"] }  # Gabow / Edmonds 一般图带权最大匹配
+ALG-006 = { wave = 2, features = ["F04", "F08", "F11"] }  # Matroid Intersection 通用拟阵交增广算法
+ALG-007 = { wave = 2, features = ["F02", "F05", "F06"] }  # Lengauer-Tarjan 支配树 + 不可约循环节点分裂
+ALG-008 = { wave = 2, features = ["F02", "F05", "F09"] }  # Stoer-Wagner 无向全局最小割 & Hao-Orlin 有向全局最小割
+ALG-009 = { wave = 2, features = ["F03", "F05", "F09"] }  # Eppstein $k$ 短路算法
+ALG-010 = { wave = 2, features = ["F02", "F03", "F05", "F08"] }  # Boyer-Myrvold 严格线性时间平面图判定与 Kuratowski 见证提取
+
+[gc_alg_strings]
+ALG-011 = { wave = 1, features = ["F03", "F04", "F06", "F11"] }  # SA-IS 严格 $O(N)$ 后缀数组构造
+ALG-012 = { wave = 1, features = ["F04", "F11"] }  # Kasai LCP + Fischer-Heun $\pm 1$ RMQ 线性区间极值
+ALG-013 = { wave = 1, features = ["F06", "F09"] }  # 线性时间全极大重复游程枚举
+ALG-014 = { wave = 1, features = ["F06", "F09", "F11"] }  # Duval 线性 Lyndon 分解 & 线性 Lyndon Array 构造
+ALG-015 = { wave = 1, features = ["F03", "F05", "F11"] }  # 动态二进制分组在线 Aho-Corasick + 编译期确定性 DFA 双模匹配器
+ALG-016 = { wave = 1, features = ["F04", "F11"] }  # Myers 位并行编辑距离 & 任意宽度 `BitVec<N>` 近似子串搜索
+ALG-017 = { wave = 2, features = ["F05", "F06", "F08"] }  # 后缀结构驱动的最优 LZ77 解析
+ALG-018 = { wave = 2, features = ["F04", "F08", "F09"] }  # 大块流式双向 BWT + Move-to-Front + RLE0 变换管线
+ALG-019 = { wave = 2, features = ["F02", "F03", "F04", "F05"] }  # Larsson-Moffat Re-Pair 线性空间语法压缩与压缩态直接子串查询
+ALG-020 = { wave = 2, features = ["F05", "F06"] }  # 基于 `DS-28` Eertree Series-Link 的 $O(N \log N)$ 最小回文划分与奇偶回文方案数
+
+[gc_alg_geometry]
+ALG-021 = { wave = 3, features = ["F02", "F03", "F08"] }  # Fortune 扫描线平面 Voronoi 图构造
+ALG-022 = { wave = 3, features = ["F04", "F11"] }  # 稳健平面 Delaunay 三角剖分
+ALG-023 = { wave = 3, features = ["F02", "F05", "F09"] }  # Bentley-Ottmann 平面线段集全交点扫描线算法
+ALG-024 = { wave = 3, features = ["F02", "F05", "F09"] }  # 3D 增量凸包
+ALG-025 = { wave = 3, features = ["F03", "F05", "F08"] }  # 含任意嵌套孔洞多边形的梯形分解与单调多边形三角剖分
+ALG-026 = { wave = 3, features = ["F03", "F05", "F08"] }  # Greiner-Hormann / Vatti 任意非凸含孔多边形布尔裁剪
+ALG-027 = { wave = 3, features = ["F03", "F11", "F13"] }  # 3D GJK + EPA
+ALG-028 = { wave = 3, features = ["F09"] }  # 高维 Welzl 最小包围球 & 2D 凸包旋转卡壳四合一
+ALG-029 = { wave = 3, features = ["F03", "F04"] }  # $O(N \log N)$ 有向半平面交
+ALG-030 = { wave = 3, features = ["F02", "F05", "F13"] }  # Garland-Heckbert 二次误差度量
+
+[gc_alg_algebra]
+ALG-031 = { wave = 1, features = ["F04", "F11", "F13"] }  # 三模数 NTT + Garner CRT 任意大整数与整系数多项式精确卷积
+ALG-032 = { wave = 1, features = ["F06", "F08", "F11"] }  # 形式幂级数牛顿迭代全家桶
+ALG-033 = { wave = 1, features = ["F04", "F08", "F11"] }  # Berlekamp-Massey 最短线性递推合成 + Bostan-Mori 第 $N$ 项求解
+ALG-034 = { wave = 1, features = ["F08", "F09"] }  # Cantor-Zassenhaus $\mathbb{F}_p[x]$ 有限域多项式完全因式分解
+ALG-035 = { wave = 1, features = ["F04", "F05", "F08"] }  # Buchberger / F4 稀疏矩阵消元多元多项式 Gröbner 基求解
+ALG-036 = { wave = 1, features = ["F07", "F08"] }  # Reserved
+ALG-037 = { wave = 1, features = ["F04", "F09", "F11"] }  # 128-bit 确定性素性判定与 Brent-Pollard $\rho$ 完整质因数分解
+ALG-038 = { wave = 1, features = ["F04", "F08"] }  # Tonelli-Shanks 模平方根 & Pohlig-Hellman + BSGS 离散对数求解
+ALG-039 = { wave = 1, features = ["F06", "F08"] }  # Bareiss 无分数精确消元 & Hermite / Smith 整数矩阵标准型
+ALG-040 = { wave = 1, features = ["F08", "F09"] }  # Sturm 序列 & Vincent-Collins-Akritas
+
+[gc_alg_scientific]
+ALG-041 = { wave = 3, features = ["F06", "F08", "F13"] }  # Francis 双步隐式位移 QR 一般实矩阵全特征值求解器
+ALG-042 = { wave = 3, features = ["F06", "F08", "F13"] }  # Golub-Kahan 双对角化隐式零位移/Wilkinson QR 奇异值分解
+ALG-043 = { wave = 3, features = ["F06", "F13"] }  # 寄存器分块 SIMD GEMM + 分块 Cholesky / Householder QR / LU
+ALG-044 = { wave = 3, features = ["F02", "F05", "F08"] }  # 稀疏矩阵 AMD
+ALG-045 = { wave = 3, features = ["F06", "F09", "F13"] }  # IC(0) 预处理共轭梯度
+ALG-046 = { wave = 3, features = ["F06", "F11", "F13"] }  # Bluestein Chirp-Z 任意长度精确 FFT & 分块转置 2D-DCT-II/III
+ALG-047 = { wave = 3, features = ["F08", "F09", "F11"] }  # Dormand-Prince DOPRI5(4) 自适应 ODE & Rosenbrock 刚性微分方程积分器
+ALG-048 = { wave = 3, features = ["F03", "F05", "F08"] }  # 修正两阶段单纯形法
+ALG-049 = { wave = 3, features = ["F06", "F08"] }  # Mehrotra 预测-校正原对偶路径追踪内点法
+ALG-050 = { wave = 3, features = ["F06", "F08", "F11"] }  # L-BFGS-B
+
+[gc_alg_reasoning]
+ALG-051 = { wave = 4, features = ["F02", "F03", "F05"] }  # 现代工业级 CDCL SAT 求解器
+ALG-052 = { wave = 4, features = ["F07", "F09"] }  # DPLL(T) 惰性 SMT 求解器
+ALG-053 = { wave = 4, features = ["F07", "F08"] }  # Dutertre-de Moura 增量线性有理算术 SMT 理论
+ALG-054 = { wave = 4, features = ["F04", "F05"] }  # SMT 位向量求解器
+ALG-055 = { wave = 4, features = ["F03", "F05", "F08"] }  # IC3 / PDR
+ALG-056 = { wave = 4, features = ["F03", "F04", "F05"] }  # LTL 线性时序逻辑到广义 Büchi 自动机转换 & 嵌套 DFS 模型检验
+ALG-057 = { wave = 4, features = ["F02", "F05", "F11"] }  # Paige-Tarjan $O(m \log n)$ 关系粗糙最细分区
+ALG-058 = { wave = 4, features = ["F02", "F05", "F07", "F08"] }  # Knuth-Bendix 项重写系统完备化
+ALG-059 = { wave = 4, features = ["F02", "F05", "F07", "F09"] }  # 带层次泛化
+ALG-060 = { wave = 4, features = ["F02", "F05", "F09", "F10"] }  # Knuth Dancing Links 带重数/颜色精确覆盖
+
+[gc_alg_compilers]
+ALG-061 = { wave = 4, features = ["F02", "F03", "F05"] }  # Braun 在线 SSA 构造器 & Cytron 迭代支配边界双算法差分对拍
+ALG-062 = { wave = 4, features = ["F04", "F05"] }  # Knoop-Rüthing-Steffen Lazy Code Motion
+ALG-063 = { wave = 4, features = ["F02", "F04", "F05"] }  # Andersen 包含集指针分析
+ALG-064 = { wave = 4, features = ["F02", "F03", "F05", "F11"] }  # IFDS / IDE 跨过程上下文敏感可分配数据流引擎
+ALG-065 = { wave = 4, features = ["F05", "F08"] }  # 多面体循环编译
+ALG-066 = { wave = 4, features = ["F02", "F03", "F04"] }  # SSA 弦图寄存器分配 + 带环有向图最少交换寄存器并行拷贝降级
+ALG-067 = { wave = 4, features = ["F04", "F05"] }  # Swing Modulo Scheduling
+ALG-068 = { wave = 4, features = ["F02", "F03", "F05", "F06"] }  # Earley + Leo 右递归确定化任意 CFG 解析器
+ALG-069 = { wave = 4, features = ["F03", "F08", "F11"] }  # 编译期 `comptime` IELR(1) / Canonical LR(1) 零堆表生成器 + CMTT 特化解析器
+ALG-070 = { wave = 4, features = ["F04", "F11"] }  # CEGIS 位向量指令序列超优化器
+
+[gc_alg_crypto_coding]
+ALG-071 = { wave = 4, features = ["F04", "F07", "F13"] }  # 恒定时间比特切片
+ALG-072 = { wave = 4, features = ["F04", "F07"] }  # X25519 恒定时间 Montgomery 阶梯椭圆曲线密钥交换
+ALG-073 = { wave = 4, features = ["F04", "F08", "F09"] }  # Ed25519 签名/验签 + Pippenger 分桶多标量乘
+ALG-074 = { wave = 4, features = ["F04", "F07", "F13"] }  # ML-KEM-768
+ALG-075 = { wave = 4, features = ["F04", "F06", "F08", "F13"] }  # SIMD 半字节分裂查表 Reed-Solomon $\text{GF}(2^8)$ $k+m$ 高速纠删码
+ALG-076 = { wave = 4, features = ["F04", "F08", "F09"] }  # 无率喷泉码
+ALG-077 = { wave = 4, features = ["F04", "F11"] }  # BCH 纠错码
+ALG-078 = { wave = 4, features = ["F04", "F07", "F08"] }  # Shamir $(t, n)$ 门限秘密共享 + Berlekamp-Welch 拜占庭恶意篡改分片纠错重构
+ALG-079 = { wave = 4, features = ["F04", "F06", "F07", "F13"] }  # Argon2id 内存硬化密码学密钥派生
+ALG-080 = { wave = 4, features = ["F04", "F08"] }  # STARK 低度邻近测试核心：FRI
+
+[gc_alg_compression_ml]
+ALG-081 = { wave = 4, features = ["F04", "F08", "F11", "F13"] }  # 4 路交错无分支 rANS / tANS 非对称数字系统熵编解码器
+ALG-082 = { wave = 4, features = ["F04", "F06", "F08"] }  # 最优解析 Zstd/LZ-FSE 风格全自包含无损块压缩器
+ALG-083 = { wave = 4, features = ["F04", "F05", "F08"] }  # 64-bit 精确区间算术编码 + PPMd
+ALG-084 = { wave = 5, features = ["F02", "F05", "F09"] }  # Leiden 图社区发现算法
+ALG-085 = { wave = 5, features = ["F02", "F05", "F07"] }  # METIS 风格多级平衡 $k$-路图划分
+ALG-086 = { wave = 5, features = ["F06", "F11", "F13"] }  # 对数域数值稳定 HMM / 线性链 CRF 推断与 Baum-Welch / L-BFGS 训练
+ALG-087 = { wave = 5, features = ["F05", "F06"] }  # Tree-Reweighted Sequential Message Passing
+ALG-088 = { wave = 5, features = ["F06", "F08", "F13"] }  # Jonker-Volgenant 二分图最小权完美指派 + Log-Domain Sinkhorn-Knopp 最优传输
+ALG-089 = { wave = 5, features = ["F02", "F05", "F09", "F13"] }  # HNSW 分层小世界图近似最近邻向量检索
+ALG-090 = { wave = 5, features = ["F04", "F05", "F13"] }  # 2D 复平面快速多极子法
+
+[gc_alg_distributed_vm]
+ALG-091 = { wave = 5, features = ["F03", "F05", "F08", "F09"] }  # 确定性故障注入 Raft 共识集群仿真
+ALG-092 = { wave = 5, features = ["F02", "F07", "F08"] }  # MVCC + 可串行化快照隔离
+ALG-093 = { wave = 5, features = ["F03", "F04", "F08", "F09"] }  # ARIES 预写式日志
+ALG-094 = { wave = 5, features = ["F02", "F03", "F05"] }  # 强最终一致性 CRDT 协同文档与可交换树移动套件
+ALG-095 = { wave = 5, features = ["F02", "F05", "F08"] }  # Pearce-Kelly / Bender 增量在线有向无环图拓扑排序与动态死锁等待图环检测
+ALG-096 = { wave = 5, features = ["F06", "F13", "F14"] }  # Cilk 风格工作窃取并行算法簇
+ALG-097 = { wave = 5, features = ["F07", "F10"] }  # 基于一次 Continuation 纤程的 Chandy-Lamport 分布式全局快照与 Dijkstra-Scholten 终止检测
+ALG-098 = { wave = 5, features = ["F04", "F05", "F11"] }  # Wing-Gong / Lowe 并发历史线性化检验器
+ALG-099 = { wave = 5, features = ["F05", "F06", "F09", "F10", "F13"] }  # 协程与 `inline effect` 双模零物化列式关系查询执行引擎
+ALG-100 = { wave = 5, features = ["F03", "F04", "F05", "F07", "F11"] }  # 64-bit 旋转标签多态字节码虚拟机 + 增量三色标记清扫 GC

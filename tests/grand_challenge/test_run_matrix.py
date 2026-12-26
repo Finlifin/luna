@@ -1,0 +1,92 @@
+import contextlib
+import io
+import json
+from pathlib import Path
+import tempfile
+import subprocess
+import unittest
+from unittest.mock import patch
+
+if __package__:
+    from . import run_matrix as matrix
+else:
+    import run_matrix as matrix
+
+
+class MatrixTests(unittest.TestCase):
+    def test_only_preflight_refusals_requeue(self):
+        refusal = b"[luna-safe] ABORT: MemAvailable=6000 MiB < min 6144 MiB"
+        with patch.object(matrix.time, "sleep") as sleep, patch.object(matrix.subprocess, "run") as run:
+            run.side_effect = [subprocess.CompletedProcess([], 99, b"", refusal),
+                               subprocess.CompletedProcess([], 0, b"ok", b"")]
+            self.assertEqual(matrix.invoke("luna", "test")[0], b"ok")
+            sleep.assert_called_once_with(1)
+            for code, log in [(137, b"KILLED"), (99, refusal + b"\n[luna-safe] exit=99")]:
+                run.side_effect = [subprocess.CompletedProcess([], code, b"", log)]
+                with self.assertRaises(ValueError):
+                    matrix.invoke("luna", "test")
+
+    def test_lane_coverage(self):
+        full = list(matrix.lanes("full", "x86_64", "s0", "s1"))
+        self.assertEqual(len(full), 8)
+        for arch in ("aarch64", "x86_64"):
+            self.assertIn(("s0", "stage0", arch), full)
+            for backend in ("tpde", "max-opt", "llvm"):
+                self.assertIn(("s1", backend, arch), full)
+        self.assertEqual(list(matrix.lanes("stage0-cross", "x86_64", "s0", None)),
+                         [("s0", "stage0", "x86_64"), ("s0", "stage0", "aarch64")])
+
+    def test_catalog(self):
+        cases = matrix.catalog()
+        self.assertEqual([sum(c.wave == n for c in cases.values()) for n in range(1, 6)],
+                         [25, 27, 37, 37, 24])
+        self.assertEqual(cases["ALG-011"].features,
+                         {"F01", "F03", "F04", "F06", "F11", "F12"})
+        self.assertEqual(cases["DS-23"].features, {"F01", "F04", "F06", "F12", "F13"})
+
+    def test_exact_output(self):
+        a, b = "a" * 64, "b" * 64
+        one, two = f"ALG-011 {a}\n", f"ALG-014 {b}\n"
+        expected = {"ALG-014": b, "ALG-011": a}
+        matrix.check_output((one + two).encode(), expected)
+        for text in ["", one, two + one, one + one, one + two + "\n", one + two.upper(),
+                     one + two.replace("b", "a", 1)]:
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                matrix.check_output(text.encode(), expected)
+        for invalid in [{}, {"ALG-011": "abc"}]:
+            with self.assertRaises(ValueError):
+                matrix.check_output(one.encode(), invalid)
+
+    def test_missing_projects_do_not_pass(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            out = Path(tmp) / "run"
+            argv = ["driver", "--stage0", "s0", "--scope", "stage0", "--out", str(out)]
+            with patch.object(matrix.sys, "argv", argv), patch.object(matrix, "check_tests", return_value="ok"), \
+                    patch.object(matrix, "catalog", return_value={
+                        "DS-01": matrix.Case("DS-01", "absent", 2, frozenset())}), \
+                    contextlib.redirect_stderr(io.StringIO()), contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(matrix.main(), 1)
+            self.assertIn("DS-01", json.loads((out / "matrix.json").read_text())["failures"][0])
+
+    def test_backend_flags_qemu_and_stage1_identity(self):
+        with tempfile.TemporaryDirectory() as tmp, patch.object(matrix.platform, "machine", return_value="x86_64"), \
+                patch.object(matrix, "inspect_elf", return_value={}), \
+                patch.object(matrix.shutil, "which", return_value="/bin/qemu-aarch64"), \
+                patch.object(matrix, "invoke") as run:
+            digest = "1" * 64
+            for backend, level in [("tpde", 0), ("max-opt", 3), ("llvm", 2)]:
+                run.reset_mock()
+                run.side_effect = [(b"", ""), (f"ALG-011 {digest}\n".encode(), "")]
+                matrix.native_run("s1", "gc_alg_strings", backend, "aarch64",
+                                  {"ALG-011": digest}, Path(tmp), "/arm")
+                build, execute = run.call_args_list
+                self.assertEqual(build.args[:2], ("s1", "build"))
+                self.assertIn("aarch64-unknown-linux-gnu", build.args)
+                self.assertEqual(build.args[build.args.index("--backend") + 1], backend)
+                self.assertEqual(build.args[build.args.index("--opt-level") + 1], str(level))
+                self.assertEqual(execute.args[1:4], ("/bin/qemu-aarch64", "-L", "/arm"))
+                self.assertEqual(execute.args[-1], build.args[-1])
+
+
+if __name__ == "__main__":
+    unittest.main()
