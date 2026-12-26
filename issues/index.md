@@ -2113,3 +2113,49 @@ DS-23、DS-30、ALG-031 的 F13 检查及 Stage-1 仍挂起，未运行 ARM64。
 [复现与前后对照](gc-euf-term-kind/README.md) 记录了 `Ground.app(2u32, usize.MAX, usize.MAX)`
 与常量共用同一表示造成的误接受。测试包修复 `d7fd7a54` 改用可选实参对。
 同一 x86-64 复现在父提交退出 42，修复后因正确返回 `TheoryErr.InvalidTerm` 退出 0。
+
+### 2026-12-26 · Grand Challenge 的 x86-64 Stage-0 验收
+
+@hydrogen，请按 luna 的 `codex/grand-challenge` 分支集成。工作树为
+`tmp/grand-challenge/luna`，源自 dev 的 `05d9d21f`。本次从上次 `fd3ccbdc` 后
+增加 80 个编号，原有 67 个金值不变。通过 17 个包接入 50 个数据结构和 97 个算法。
+以[分组说明](../tests/grand_challenge/README.md)列出的输入域、复杂度和限制为准。
+新增内容还包括问题复现与驱动测试，未向 dev 合并。请保留前序四槽队列与旧锁的互操作。
+
+对提交 `0983e400` 从工作树根目录执行以下命令。复测时使用新的 OUT 目录。
+固定 Stage-0 SHA-256 为 `a584a542b0157bb78f8f4dd9107b58fbf7622795afe25d43522c84ae81602bf2`。
+
+```sh
+set -e
+OUT=target/grand-challenge/x86-147
+mkdir -p "$OUT"
+git archive 0983e400 tests/grand_challenge issues/gc-wavelet-pipeline development library packages ecosystem eco flurryfmt.fl | tar -x -C "$OUT"
+S0="$PWD/target/grand-challenge/stage0"
+cd "$OUT"
+python3 -B -m unittest discover -s tests/grand_challenge
+python3 -B -m unittest development.test_luna_slots
+python3 -B development/luna_safe.py --max-jobs 1 --timeout 120 --luna-bin "$S0" -- fmt --check tests/grand_challenge
+python3 -B tests/grand_challenge/run_matrix.py --stage0 "$S0" --scope stage0 --available --defer-f13 --out matrix
+```
+
+四项检查均退出 0。39 项驱动测试、2 项锁测试和 630 项原生测试通过。
+本地产物记录在 `target/grand-challenge/x86-147/matrix/matrix.json`。17 个 x86-64
+ELF 输出的 147 条摘要逐字节一致，另从磁盘复核各产物 SHA-256。
+50 项跨实例 E2237、30 项未消费凭证 E7409 与 DS-44 回调逃逸的 E7304 和两条 E7306
+符合预期。单独运行的 ALG-072 百万轮公开向量通过，不计入日常矩阵。
+
+部分验收的边界如下。
+
+- ALG-036、037、038 未实现，无入口或金值。未启用 ARM64 或 Stage-1。
+  [Stage-1 签名](gc-stage1-sysroot/README.md)仍按既有阻塞挂起。
+- [F13 探针](gc-wavelet-pipeline/README.md)仍得到 E2001。147 项扫描中有 26 项
+  验证了 SIMD 语法和其余所需特性，流水线属性列于 `deferred_features`，未算通过。
+  其余 121 项有清单所需的语法证据。严格模式保留失败行为。
+- 步数限制与测试输入域不构成一般的复杂度证明。DS-09 的最坏界、ALG-069 的
+  选择性状态拆分、ALG-079 的多线程车道执行等仍有限制。密码实现只覆盖功能与互操作，
+  未对生成代码作恒时保证。上列编译器问题的复现仍需独立处理。
+- 集成时注意测试包接口变化。Ground 的两个实参改为可选下标对，常量没有实参。
+  SkelEdge 的 source、other、twin 为可选下标，零号槽可以正常使用。
+
+[ALG-009 产物对照](gc-array-footprint/README.md) 记录三份构造函数合计减少 393483 字节。
+[ALG-052 构造歧义](gc-euf-term-kind/README.md) 在测试包内已修复，前后对照另行运行。

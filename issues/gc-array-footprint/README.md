@@ -105,3 +105,29 @@ python3 -B development/luna_safe.py --max-jobs 1 --timeout 120 \
     --luna-bin target/grand-challenge/stage0 -- run tmp/large.fl \
     --sysroot library --cache-dir target/grand-challenge/inline-cache
 ```
+
+## ALG-009 构造有界游走时的桶头传递
+
+在同一 x86-64 Stage-0（a584a542）上比较两个干净快照。旧版
+`Agenda` 内联保存 129 个桶头，随 `Walks` 一起按值交付。提交 `7e4d0d16`
+将桶头改为由同一分配器一次性分配的可选索引向量，桶数和局部重分布规则保持不变。
+构造两个队列各增加一次分配，逐分配点 OOM 测试覆盖这些请求。
+同一改动还把缺失距离、邻接边和事件前缀改成可选值，因此下表是整体变化。
+
+| 快照 | 默认分配器函数字节 | Arena 和固定分配器各自字节 | 默认序言减去的 rsp 字节 | 另两种序言各减去的 rsp 字节 |
+| --- | ---: | ---: | ---: | ---: |
+| `9997dcd2` | 151847 | 152479 | 64296 | 64296 |
+| `0983e400` | 20672 | 21325 | 7864 | 7880 |
+
+三份 `Walks.try_build` 合计减少 393483 字节。栈数字仅对应函数序言的一条固定减法，
+不含保存的寄存器、动态调整或被调用函数。两次均匹配 ALG-009 原有金值。
+当前变化改善了测试包的内存布局，大聚合值按值交付的通用降码问题仍需保留。
+
+复查时令 OUT 指向对应矩阵输出目录。本次分别为
+`target/grand-challenge/checkpoint142/matrix` 和 `target/grand-challenge/x86-147/matrix`。
+
+```sh
+f="$OUT/gc_alg_graph_flow-x86_64-stage0/suite"
+nm -S -t d --size-sort "$f" | awk '/7_alg_009I5_WalksN9_try_buildG2_/{print $2,$4}'
+objdump -d --no-show-raw-insn "$f" | awk '/<.*7_alg_009I5_WalksN9_try_buildG2_.*>:$/{n=16} n>0{if (/sub .*%rsp/)print;n--}'
+```
