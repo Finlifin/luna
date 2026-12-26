@@ -11,6 +11,7 @@ pub use assemble.{
     resolve_file,
 }
 pub use ast_cache.ParsedAstCache;
+pub use binding_names.BindingIndex;
 pub use construction.{MacroInput, MacroProvider, MacroRegistry}
 pub use expansion.ExpansionRecord;
 pub use macros.{

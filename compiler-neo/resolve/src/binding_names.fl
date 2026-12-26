@@ -1,0 +1,84 @@
+{-
+    Enumerate names against one resolved tree. Keep the name buckets with
+    the navigation snapshot, so ordinary compilation pays no indexing cost.
+    Lookup, including glob ambiguity and shadowing, stays in ModuleTree.
+    Merely inspecting candidates must never add negative dependencies.
+-}
+use luna_base.{ModuleId, SymId}
+use scopes.{BindingTarget, ModuleTree}
+use std.prelude.*;
+
+pub struct BindingIndex {
+    names: Vec<Vec<SymId>>,
+    fallback: Vec<Vec<SymId>>,
+}
+
+impl BindingIndex {
+    pub fn new() -> Self = Self { names: Vec<Vec<SymId>>.new(), fallback: Vec<Vec<SymId>>.new() }
+
+    fn prepare(*self, tree: *ModuleTree) {
+        return while not self.names.is_empty();
+        for i in 0usize..tree.module_count() {
+            self.names.push(Vec<SymId>.new());
+            self.fallback.push(Vec<SymId>.new());
+        }
+        for i in 0usize..tree.slots.len() {
+            let key = tree.slots.key_at(i).unwrap();
+            self.names[key.module.index()].push(key.name);
+        }
+        for i in 0usize..tree.implicit_packages.len() {
+            let key = tree.implicit_packages.key_at(i).unwrap();
+            self.fallback[key.module.index()].push(key.name);
+        }
+    }
+
+    -- A spelling is only a candidate. Inspect it from the original caller
+    -- before use, even when it occurs in just one of the buckets.
+    pub fn candidates(*self, tree: *ModuleTree, caller: ModuleId, .member: ?ModuleId = null) -> Vec<SymId>
+    where
+        outcomes
+            modify(self)
+                and modify(tree)
+                and kill(self.names.buffer(), self.fallback.buffer())
+                and heap_effect(),
+    {
+        self.prepare(tree);
+        var result = Vec<SymId>.new();
+        var scope = member.unwrap_or(caller);
+        while tree.get(scope) is meta? do {
+            result.extend_from_slice(self.names[scope.index()].as_slice());
+            break while member.is_some();
+            var next = tree.glob_head(scope);
+            while next != u32.MAX {
+                let i = next.as(usize);
+                let source = tree.globs[i].source.*;
+                result.extend_from_slice(self.names[source.index()].as_slice());
+                next = tree.glob_next[i].*;
+            }
+            let parent? = meta.parent else {
+                result.extend_from_slice(self.fallback[scope.index()].as_slice());
+                result.push(meta.name);
+                break;
+            }
+            scope = parent;
+        }
+        result
+    }
+
+    pub fn inspect(
+        tree: *ModuleTree,
+        caller: ModuleId,
+        name: SymId,
+        .member: ?ModuleId = null,
+    ) -> ?BindingTarget {
+        if member is scope? do {
+            return tree.try_member(caller, scope, name)! {
+                _ => return null,
+            }
+        }
+        let slot = tree.lexical(caller, name, .track = false)! {
+            _ => return null,
+        }
+        slot?.entry.target
+    }
+}

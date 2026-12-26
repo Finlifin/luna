@@ -470,7 +470,13 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
         self.push_glob_indexed(Glob { module: scope, source: source })!
     }
 
-    fn lookup_one(*self, caller: ModuleId, scope: ModuleId, name: SymId) -> ![AllocErr, ResolveErr] ?Slot {
+    fn lookup_one(
+        *self,
+        caller: ModuleId,
+        scope: ModuleId,
+        name: SymId,
+        track: bool,
+    ) -> ![AllocErr, ResolveErr] ?Slot {
         if self.slots.get(ExportSlotKey { module: scope, name: name }) is hit? do {
             return error ResolveErr.PrivateImport while not self.visible(caller, scope, hit);
             return hit;
@@ -490,6 +496,7 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
                 null => false,
             }
             if not visible {
+                continue while not track;
                 let watch = NegativeExportDep {
                     subscriber: caller,
                     watched: edge.source,
@@ -512,11 +519,11 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
         result
     }
 
-    fn lexical(*self, caller: ModuleId, name: SymId) -> ![AllocErr, ResolveErr] ?Slot {
+    fn lexical(*self, caller: ModuleId, name: SymId, .track: bool = true) -> ![AllocErr, ResolveErr] ?Slot {
         var scope = caller;
         while true {
             let meta? = self.get(scope) else { return error ResolveErr.UnknownModule; }
-            let found = self.lookup_one(caller, scope, name)!;
+            let found = self.lookup_one(caller, scope, name, track)!;
             return found while found.is_some();
             let parent? = meta.parent else {
                 -- A qualified path can name the current package. An explicit

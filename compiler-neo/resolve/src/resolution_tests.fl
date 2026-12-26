@@ -8,6 +8,7 @@ use assemble.{
     extend_package_set,
     extend_package_set_owned,
 }
+use binding_names.BindingIndex;
 use luna_base.{DeclId, ModuleId, PackageId, StringPool, SymId, emit_diag}
 use luna_lex.TokenId;
 use luna_syntax.{AstId, AstNodeView, AstTag}
@@ -98,6 +99,18 @@ test modules_use_vfs_and_exact_negative_dependencies {
     let value = sym(strings.ref, "value");
     let target = base.tree.local(root, sym(strings.ref, "routed")).unwrap().target;
     std.panic.assert(base.tree.local(api, value).unwrap().target == target);
+    var index = BindingIndex.new();
+    let before = base.tree.negative_deps.len();
+    let names = index.ref.candidates(base.ref.tree, user);
+    let alias = sym(strings.ref, "routed");
+    let supplied = sym(strings.ref, "supplied");
+    std.panic.assert(names.as_slice().contains(alias.ref));
+    std.panic.assert(names.as_slice().contains(supplied.ref));
+    std.panic.assert(BindingIndex.inspect(base.ref.tree, user, value) == target);
+    std.panic.assert(BindingIndex.inspect(base.ref.tree, user, alias) == target);
+    std.panic.assert(BindingIndex.inspect(base.ref.tree, user, supplied).is_some());
+    std.panic.assert(BindingIndex.inspect(base.ref.tree, user, supplied, .member = user).is_none());
+    std.panic.assert_eq(base.tree.negative_deps.len(), before);
     let lookup = base.tree.lookup(user, value)! {
         _ => std.panic.panic("lookup"),
     }
