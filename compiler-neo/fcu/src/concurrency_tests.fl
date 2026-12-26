@@ -1143,3 +1143,49 @@ test lockfree_body_read_with_concurrent_publish_verified_never_deadlocks {
     std.panic.assert(reads_done.load(.acquire) > 0u64);
     std.panic.assert_eq(writes_done.load(.acquire), (workers / 2usize).as(u64));
 }
+
+struct SymbolWriter {
+    fc: *Fcu,
+    gate: *Barrier,
+    lane: usize,
+    source: luna_base.SymId,
+}
+
+-- The source prefix is sealed before dispatch. Each generated string
+-- has stable storage and the pool serializes index insertion and growth.
+unsafe impl Send for SymbolWriter {}
+
+impl Task for SymbolWriter {
+    fn run(self, _worker: usize) -> Control {
+        let pool = self.fc.strings;
+        let _ = self.gate.wait();
+        for i in 0usize..128usize {
+            let spelling = std.fmt.format("field-{}-{}", self.lane, i);
+            let own = pool.intern(spelling.as_str()).unwrap();
+            let common = std.fmt.format("variant-{}", i);
+            let shared = pool.intern_generated(common.as_str()).unwrap();
+            std.panic.assert_eq(pool.intern(common.as_str()).unwrap(), shared);
+            std.panic.assert_eq(pool.get(own).unwrap(), spelling.as_str());
+            std.panic.assert_eq(pool.get(self.source).unwrap(), "source");
+        }
+        Control.proceed
+    }
+}
+
+test parallel_generated_names_preserve_the_sealed_source_prefix {
+    let workers = 8usize;
+    let gate = Barrier.new(workers);
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    let source = fc.ref.strings.intern("source").unwrap();
+    fc.ref.strings.seal_source();
+    var threads = ThreadPool<SymbolWriter>.new(workers)! {
+        _ => std.panic.panic("worker startup"),
+    }
+    var group = TaskGroup<SymbolWriter>.new();
+    for lane in 0usize..workers {
+        group.push(SymbolWriter { fc: fc.ref, gate: gate.ref, lane: lane, source: source });
+    }
+    std.panic.assert_eq(threads.run(group).unwrap().completed(), workers);
+    std.panic.assert_eq(fc.ref.strings.len(), 2usize + (workers + 1usize) * 128usize);
+    std.panic.assert_eq(fc.ref.strings.source_bytes().len(), 6usize);
+}

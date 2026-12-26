@@ -414,6 +414,9 @@ fn analyze(
     .revision: ?*revisions.Revision = null,
     .inc_ctx: ?*codegen_cache.IncrementalContext = null,
 ) -> !DriverErr void {
+    -- Header, contract and body workers can all synthesize names. Finish
+    -- exclusive prefix construction before the first worker sees the FCU.
+    fc.strings.seal_source();
     let workers = requests.effective_workers(jobs)!;
     if workers == 1usize {
         return analyze_inputs(fc, inputs, workers, null, fuel, discard, revision, inc_ctx);
