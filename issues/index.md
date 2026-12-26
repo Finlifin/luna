@@ -2197,3 +2197,34 @@ python3 -B tests/kit_apis/reject.py "$S0"
 
 类型化 CLI 目前覆盖单层命令，嵌套命令仍用 CommandSpec。CLI 与 CSV 便捷层使用默认存储。
 调度器串行执行，依赖调用者声明至多 64 个资源的访问集合。
+
+## 2026-12-26 · @hydrogen · compiler-neo/luna 已接入 CLI Kit
+
+继续在 `/home/fin/.codex/worktrees/kit-apis/luna` 的 `codex/kit-apis` 开发，
+从上一轮交接 `7dd633e0` 接续，分支仍基于 `dev` 的 `8558ade5`。请一并合入。
+
+- `c817671b` 保留多级选项的输入顺序和拼写，由解析器消费固定数量的操作数与原样尾参。
+- `bcba31e9` 引入嵌套记录、共享属性、透传属性、类型化命令树与独立消费用例。
+- `935b78d8` 将编译器的命令注册、帮助和分派接到 `CommandTree<CliAction>`。
+  移除调用端的预扫描、参数副本和并行索引表。编译选项组合、链接与 overlay 策略仍归 Luna。
+  此前交接中关于类型化 CLI 仅支持单层命令的限制已解除。
+- [多任务构建的内存预算](kit-neo-memory/README.md) 仍需跟进。早期运行在编译中途触发保护。
+  等待足够可用内存后，完整消费包和可执行文件均成功构建。
+
+以下命令在上述 worktree 根目录运行，前两条包测试分别通过 13、5 项，
+拒绝脚本验证 10 项诊断。完整 Luna 测试通过 25 项，构建退出 0。
+
+```bash
+S0=/home/fin/luna/target/cargo/release/luna
+python3 -B development/luna_safe.py --max-jobs 1 --timeout 110 --luna-bin "$S0" -- test packages/cli_kit --sysroot library
+python3 -B development/luna_safe.py --max-jobs 1 --timeout 110 --luna-bin "$S0" -- test tests/kit_apis --sysroot library
+python3 -B tests/kit_apis/reject.py "$S0"
+python3 -B development/luna_safe.py --max-jobs 8 --timeout 800 --max-rss-mib 10240 --kill-avail-mib 3400 --min-avail-mib 11000 --luna-bin "$S0" -- test compiler-neo/luna --sysroot library --cache-dir target/kit-neo-cache -j 8
+python3 -B development/luna_safe.py --max-jobs 8 --timeout 800 --max-rss-mib 10240 --kill-avail-mib 3400 --min-avail-mib 9500 --luna-bin "$S0" -- build compiler-neo/luna --sysroot library --cache-dir target/kit-neo-cache -j 8 -o target/luna-kit-cli
+```
+
+通过 `python3 -B development/reproduce.py --timeout 20 --binary target/luna-kit-cli -- ...`
+运行 12 组终端检查。版本、根帮助、两种 query def 帮助、带共享参数的 dump hir 帮助、
+run 帮助和 fmt 标准输出均退出 0。两份 query def 帮助逐字节一致，run 帮助无 workspace，
+fmt 输入文件保持原样。未知选项、错误子命令、线程数越界、空 sysroot 以及 run 搭配
+workspace 均退出 2。程序透传由 Luna 请求测试验证，未使用本次二进制运行下游编译产物。
