@@ -661,8 +661,8 @@ impl RetainedTree {
     }
 
     pub fn storage_bytes(*self) -> usize {
-        self.hot.capacity() * Type.size_of(AstHotRow)
-            + self.cold.capacity() * Type.size_of(AstColdRow)
+        self.hot.allocated_bytes()
+            + self.cold.allocated_bytes()
             + self.extra.capacity() * Type.size_of(u32)
             + self.atoms.capacity() * Type.size_of(Atom)
             + self.modifiers.capacity() * Type.size_of(Header)

@@ -131,6 +131,15 @@ where
         self.raw_cap.*
     }
 
+    -- Requested payload for the current allocation, including alignment
+    -- gaps between columns. Empty and zero-sized schemas own no block.
+    pub fn allocated_bytes(*self) -> usize {
+        let cap = self.raw_cap.*;
+        return 0usize while cap == 0usize;
+        let layout = T.soa_block_layout(cap).expect("allocated column layout");
+        layout.byte_size_usize().expect("allocated column size")
+    }
+
     ^attrs.compilation.inline_always
     fn data_ptr(*self) -> ?*u8 {
         non_null_to_opt_ptr(self.data.*)
