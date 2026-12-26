@@ -411,6 +411,52 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         null
     }
 
+    -- An open application may specialize to a pointer. Reject only the
+    -- impossible equation A = *A, including a pure forwarding alias.
+    fn open_pointer_cycle(*self, open: TermId, pointer: TermId) -> bool {
+        let child? = TermId.from_raw(fc.pool.data_of(pointer)) else { return false; }
+        if open == child or (self.unit.*.ptc.prove(.ty_eq(open, child), .pool = fc.pool) matches .proved(_)) {
+            return true;
+        }
+        return false while fc.pool.tag_of(child) != RawTermTag.comptime_call;
+        self.forwarded_type(child) == open or self.forwarded_type(open) == child
+    }
+
+    fn forwarded_type(*self, term: TermId) -> ?TermId {
+        let pool = fc.pool;
+        let d = DeclId.new(pool.extra_word(term, 0usize)?)?;
+        let n = pool.extra_word(term, 2usize)?.as(usize);
+        let count = pool.extra_word(term, 3usize)?.as(usize);
+        return null while pool.extra_slice(term).len_usize() != 4usize + n + count
+            or not sigs.is_pure_comptime_decl(fc, d);
+        let body = sigs.load_owned_body(fc, d)?;
+        return null while body.flags.has_inline_control
+            or not body.contracts.requires_exprs.is_empty()
+            or not body.contracts.ensures_exprs.is_empty();
+        var all = Vec<TermId>.new();
+        for i in 0usize..n + count {
+            all.push(TermId.from_raw(pool.extra_word(term, 4usize + i)?)?);
+        }
+        if n > 0usize {
+            let frame = body.impl_frame?;
+            return null while n != 1usize or frame.prefix() != 1usize;
+            let meta = fc.metadata(d)! { _ => return null, }
+            -- Speculative resolution cannot commit inference or diagnostics.
+            let mark = self.unit.*.begin_trial();
+            let saved = self.issues.len();
+            let selected = self.inherent_member(ty(all[0usize].*), meta.name, false);
+            self.unit.*.rollback_trial(mark);
+            self.issues.truncate(saved);
+            let resolved = selected! { _ => return null, }
+            let member = resolved?;
+            return null while member.id != d or not member.open_receiver or member.inputs.len() != 1usize;
+            let arg = member.inputs[0usize].*;
+            return null while arg.has_runtime_env();
+            all.set(0usize, arg.core);
+        }
+        self.unfold_open_forwarding_body(body.ref, n, all.as_slice(), all.as_slice().subslice_from(n)?)
+    }
+
     fn open_comptime_call_compatible(*self, raw_actual: TypeRef, raw_target: TypeRef) -> bool {
         return false while not self.checking_inline.*
             and not self.allow_open_defer.*
@@ -434,6 +480,12 @@ impl:coercions Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
             }
             if (a_open or t_open) and self.allow_open_defer.* {
                 return true;
+            }
+            if a_open and t_tag == RawTermTag.pointer and self.open_pointer_cycle(a.core, t.core) {
+                return false;
+            }
+            if t_open and a_tag == RawTermTag.pointer and self.open_pointer_cycle(t.core, a.core) {
+                return false;
             }
             if (a_open or t_open) and (self.checking_inline.* or self.quote_scope.*.is_some()) {
                 let other = if a_open { t.core } else { a.core }
@@ -1282,4 +1334,52 @@ test open_comptime_call_in_deferred_inline_control_defers_unless_refuted {
             expr_tests.program(refuted.as_str(), code.ref, .builtin_protocols = true, .load_bindings = true)
                 matches error ElabErr.TypeMismatch,
         );
+}
+
+test open_comptime_call_coercion_preserves_possible_pointer_results {
+    var code = 0u16;
+    let good =
+        "pure comptime fn Element(i: usize) -> Type { if i == 0usize { u32 } else { bool } } "
+        "pure comptime fn Handle(i: usize) -> Type { if i == 0usize { *u32 } else { *bool } } "
+        "fn get(comptime i: usize) -> Handle(i); "
+        "fn run(comptime count: usize) { "
+        "    inline for i in 0usize..count { "
+        "        const T = Element(i); "
+        "        let p: *T = get(i); "
+        "        let q: Handle(i) = p; "
+        "    } "
+        "}";
+    let _ = expr_tests.program(good, code.ref)! {
+        err => std.panic.panic("valid pointer result rejected {} {}", code, err'tag_name),
+    }
+    std.panic.assert_eq(code, 0u16);
+    let closed =
+        "pure comptime fn Handle(i: usize) -> Type { if i == 0usize { *u32 } else { *bool } } "
+        "fn get(comptime i: usize) -> Handle(i); "
+        "fn run() { let a: *u32 = get(0usize); let b: Handle(0usize) = a; "
+        "           let c: *bool = get(1usize); let d: Handle(1usize) = c; }";
+    let _ = expr_tests.program(closed, code.ref)! {
+        err => std.panic.panic("closed pointer result rejected {} {}", code, err'tag_name),
+    }
+    std.panic.assert_eq(code, 0u16);
+}
+
+test open_comptime_call_coercion_rejects_recursive_pointer_equations {
+    let declarations =
+        "pure comptime fn Element(i: usize) -> Type { if i == 0usize { u32 } else { bool } } "
+        "fn get(comptime i: usize) -> Element(i); "
+        "fn pointer(comptime i: usize) -> *Element(i); ";
+    let invalid = [
+        "let p: *T = get(i);",
+        "let q: T = pointer(i);",
+    ];
+    for k in 0usize..2usize {
+        var code = 0u16;
+        let bad = std.fmt.format(
+            "{}fn run() {{ inline for i in 0usize..2usize {{ const T = Element(i); {} }} }}",
+            declarations, invalid[k].*,
+        );
+        std.panic.assert(expr_tests.program(bad.as_str(), code.ref).is_err());
+        std.panic.assert_eq(code, luna_base.diag_codes.E2202.number);
+    }
 }
