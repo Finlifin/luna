@@ -1,0 +1,415 @@
+use soa_kit.{SoaRecord, SoaVec}
+use std.mem.deliver_domain_alloc;
+use std.prelude.*;
+pub use suite.{EXPECTED, run}
+
+pub enum SimplexErr {
+    Layout,
+    IterationLimit,
+    Numerical,
+}
+
+pub enum Verdict {
+    optimal,
+    infeasible,
+    unbounded,
+}
+
+derive Clone, Copy, Eq, Debug for SimplexErr;
+derive Clone, Copy, Eq for Verdict;
+
+pub struct LinearProgram {
+    pub matrix: Slice<f64>,
+    pub rhs: Slice<f64>,
+    pub objective: Slice<f64>,
+}
+
+derive Clone, Copy for LinearProgram;
+
+const EPS: f64 = 0.000000001f64;
+const TOL: f64 = 0.0000001f64;
+
+fn abs(x: f64) -> f64 = if x < 0.0f64 { -x } else { x }
+fn finite(x: f64) -> bool = x - x == 0.0f64;
+
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+enum Column {
+    at: 0..0x7FFF_FFFF,
+}
+
+impl Clone for Column {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for Column {}
+
+impl Column {
+    fn index(self) -> usize = self'bitvec.as(usize);
+}
+
+struct Choice {
+    column: ?Column,
+}
+
+enum Phase {
+    done,
+    pivot,
+}
+
+derive Clone, Copy, Eq for Phase;
+
+pure comptime fn Payload(tag: Symbol) -> Type {
+    tag match {
+        .done => void,
+        .pivot => usize,
+        _ => NoReturn,
+    }
+}
+
+impl VariantPatternView for Choice {
+    assoc Tag: Type = Phase;
+    assoc View: pure comptime fn(Symbol) -> Type = Payload;
+
+    fn variant_pattern_view_tag(*self) -> Phase {
+        if self.column.* matches null { .done } else { .pivot }
+    }
+
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
+        inline if tag == .pivot { self.column.*.unwrap().index() } else { () }
+    }
+}
+
+-- A candidate is a copy of the column ID selected by pricing.
+unsafe impl StableVariantPatternView for Choice {}
+
+struct Basic {
+    column: Column,
+    value: f64,
+    sign: f64,
+}
+
+struct Eta {
+    row: usize,
+    inverse: f64,
+}
+
+derive Clone, Copy, SoaRecord for Basic;
+derive Clone, Copy, SoaRecord for Eta;
+
+pub struct Simplex
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private basis: SoaVec<Basic, .A = A, .allocator = allocator>,
+    private factors: SoaVec<Eta, .A = A, .allocator = allocator>,
+    private file: Vec<f64, .A = A, .allocator = allocator>,
+    private work: Vec<f64, .A = A, .allocator = allocator>,
+    private primal: Vec<f64, .A = A, .allocator = allocator>,
+    private dual: Vec<f64, .A = A, .allocator = allocator>,
+    private ray: Vec<f64, .A = A, .allocator = allocator>,
+    private status: Verdict,
+    private limit: usize,
+    private bland: bool,
+}
+
+impl Simplex<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn solve(p: LinearProgram, budget: usize) -> !DecideAllocErr(alloc) !SimplexErr Self {
+        deliver_domain_alloc<alloc>(SimplexErr, Self.try_solve(p, budget))
+    }
+
+    pub fn try_solve(p: LinearProgram, budget: usize) -> ![AllocErr, SimplexErr] Self {
+        let m = p.rhs.len();
+        let n = p.objective.len();
+        return error SimplexErr.Layout while n > 0x7FFF_FFFFusize or m > (0x7FFF_FFFFusize - n) / 2usize or p.matrix.len() != m * n;
+        for i in 0usize..p.matrix.len() {
+            return error SimplexErr.Numerical while not finite(p.matrix[i].*);
+        }
+        var s = Self {
+            basis: SoaVec<Basic, .A = A, .allocator = alloc>.new(),
+            factors: SoaVec<Eta, .A = A, .allocator = alloc>.new(),
+            file: Vec<f64, .A = A, .allocator = alloc>.new(),
+            work: Vec<f64, .A = A, .allocator = alloc>.new(),
+            primal: Vec<f64, .A = A, .allocator = alloc>.new(),
+            dual: Vec<f64, .A = A, .allocator = alloc>.new(),
+            ray: Vec<f64, .A = A, .allocator = alloc>.new(),
+            status: .optimal,
+            limit: budget,
+            bland: false,
+        }
+        var artificial = false;
+        for i in 0usize..m {
+            let b = p.rhs[i].*;
+            return error SimplexErr.Numerical while not finite(b);
+            let sign = if b < 0.0f64 { -1.0f64 } else { 1.0f64 }
+            if b < 0.0f64 {
+                artificial = true;
+            }
+            let col = if b < 0.0f64 { n + m + i } else { n + i }
+            s.basis.try_push(Basic { column: Column.at(col.as(u32)), value: abs(b), sign: sign })!;
+            s.work.try_push(0.0f64)!;
+            s.dual.try_push(0.0f64)!;
+        }
+        for j in 0usize..n {
+            return error SimplexErr.Numerical while not finite(p.objective[j].*);
+            s.primal.try_push(0.0f64)!;
+            s.ray.try_push(0.0f64)!;
+        }
+        if artificial {
+            s.optimize(p, true)!;
+            for i in 0usize..m {
+                let b = s.basis.get(i).unwrap();
+                if b.column.index() >= n + m and b.value > EPS {
+                    s.status = .infeasible;
+                    s.multipliers(p, true);
+                    return error SimplexErr.Numerical while not s.verify_invariants(p);
+                    return s;
+                }
+            }
+
+            -- Every zero-valued artificial must leave before Phase II.
+            -- The original slack columns span all m rows.
+            for i in 0usize..m {
+                continue while s.basic(i) < n + m;
+                s.basis.col_ptr(.value, i).unwrap().* = 0.0f64;
+                var found = false;
+                for j in n..(n + m) {
+                    continue while s.contains(j);
+                    s.direction(p, j);
+                    if abs(s.work[i].*) > EPS {
+                        s.pivot(i, j)!;
+                        found = true;
+                        break;
+                    }
+                }
+                return error SimplexErr.Numerical while not found;
+            }
+        }
+        s.optimize(p, false)!;
+        for i in 0usize..m {
+            let b = s.basis.get(i).unwrap();
+            if b.column.index() < n {
+                s.primal[b.column.index()].* = b.value;
+            }
+        }
+        if s.status == .optimal {
+            s.multipliers(p, false);
+        }
+        return error SimplexErr.Numerical while not s.verify_invariants(p);
+        s
+    }
+
+    pub fn verdict(*self) -> Verdict = self.status.*;
+    pub fn pivots(*self) -> usize = self.factors.len();
+    pub fn used_bland(*self) -> bool = self.bland.*;
+
+    pub fn variable(*self, j: usize) -> ?f64 {
+        return null while self.status.* == .infeasible or j >= self.primal.len();
+        self.primal[j].*
+    }
+
+    pub fn multiplier(*self, i: usize) -> ?f64 {
+        return null while self.status.* == .unbounded or i >= self.dual.len();
+        self.dual[i].*
+    }
+
+    pub fn direction_at(*self, j: usize) -> ?f64 {
+        return null while self.status.* != .unbounded or j >= self.ray.len();
+        self.ray[j].*
+    }
+
+    fn basic(*self, i: usize) -> usize = self.basis.col_get(.column, i).unwrap().index();
+
+    fn contains(*self, j: usize) -> bool {
+        for i in 0usize..self.basis.len() {
+            return true while self.basic(i) == j;
+        }
+        false
+    }
+
+    -- Apply B^-1 as the chronological product of elementary column
+    -- replacements. Negative RHS rows were flipped at initialization.
+    fn direction(*self, p: LinearProgram, j: usize) {
+        let n = self.primal.len();
+        let m = self.basis.len();
+        for i in 0usize..m {
+            let a = if j < n {
+                p.matrix[i * n + j].*
+            } else if j == n + i {
+                1.0f64
+            } else {
+                0.0f64
+            }
+            self.work[i].* = self.basis.col_get(.sign, i).unwrap() * a;
+        }
+        for f in 0usize..self.factors.len() {
+            let e = self.factors.get(f).unwrap();
+            let x = self.work[e.row].* * e.inverse;
+            for i in 0usize..m {
+                if i != e.row {
+                    self.work[i].* -= self.file[f * m + i].* * x;
+                }
+            }
+            self.work[e.row].* = x;
+        }
+    }
+
+    fn cost(*self, p: LinearProgram, j: usize, phase1: bool) -> f64 {
+        if phase1 {
+            if j >= self.basis.len() + self.primal.len() { -1.0f64 } else { 0.0f64 }
+        } else if j < self.primal.len() {
+            p.objective[j].*
+        } else {
+            0.0f64
+        }
+    }
+
+    fn dual_price(*self, p: LinearProgram, phase1: bool) -> f64 {
+        var price = 0.0f64;
+        for i in 0usize..self.basis.len() {
+            price += self.work[i].* * self.cost(p, self.basic(i), phase1);
+        }
+        price
+    }
+
+    fn multipliers(*self, p: LinearProgram, phase1: bool) {
+        for i in 0usize..self.basis.len() {
+            self.direction(p, self.primal.len() + i);
+            self.dual[i].* = self.dual_price(p, phase1);
+        }
+    }
+
+    fn choose(*self, p: LinearProgram, phase1: bool) -> !SimplexErr Choice {
+        var best = -1.0f64;
+        var selected: ?Column = null;
+        for j in 0usize..(self.primal.len() + self.basis.len()) {
+            continue while self.contains(j);
+            self.direction(p, j);
+            let gain = self.cost(p, j, phase1) - self.dual_price(p, phase1);
+            return error SimplexErr.Numerical while not finite(gain);
+            continue while gain <= EPS;
+            if self.bland.* {
+                return Choice { column: Column.at(j.as(u32)) }
+            }
+            var norm = 1.0f64;
+            for i in 0usize..self.basis.len() {
+                norm += self.work[i].* * self.work[i].*;
+            }
+            let score = gain * gain / norm;
+            return error SimplexErr.Numerical while not finite(score);
+            if score > best {
+                best = score;
+                selected = Column.at(j.as(u32));
+            }
+        }
+        Choice { column: selected }
+    }
+
+    fn pivot(*self, row: usize, col: usize) -> ![AllocErr, SimplexErr] void {
+        return error SimplexErr.IterationLimit while self.pivots() >= self.limit.*;
+        let inv = 1.0f64 / self.work[row].*;
+        let x = self.basis.col_get(.value, row).unwrap() * inv;
+        return error SimplexErr.Numerical while not finite(x);
+        if x <= EPS {
+            self.bland.* = true;
+        }
+        self.factors.try_push(Eta { row: row, inverse: inv })!;
+        for i in 0usize..self.basis.len() {
+            self.file.try_push(self.work[i].*)!;
+            let v = if i == row { x } else { self.basis.col_get(.value, i).unwrap() - x * self.work[i].* }
+            return error SimplexErr.Numerical while not finite(v) or v < -TOL;
+            self.basis.col_ptr(.value, i).unwrap().* = if v < 0.0f64 { 0.0f64 } else { v }
+        }
+        self.basis.col_ptr(.column, row).unwrap().* = Column.at(col.as(u32));
+    }
+
+    fn optimize(*self, p: LinearProgram, phase1: bool) -> ![AllocErr, SimplexErr] void {
+        while true {
+            let choice = self.choose(p, phase1)!;
+            let col = choice match {
+                .done => return,
+                .pivot(j) => j,
+            }
+            self.direction(p, col);
+            var leaving: ?usize = null;
+            var least = 0.0f64;
+            for i in 0usize..self.basis.len() {
+                let a = self.work[i].*;
+                continue while a <= EPS;
+                let ratio = self.basis.col_get(.value, i).unwrap() / a;
+                if leaving == null or ratio < least or (ratio == least and self.basic(i) < self.basic(leaving.unwrap())) {
+                    least = ratio;
+                    leaving = i;
+                }
+            }
+            let row? = leaving else {
+                return error SimplexErr.Numerical while phase1;
+                self.status.* = .unbounded;
+                if col < self.primal.len() {
+                    self.ray[col].* = 1.0f64;
+                }
+                for i in 0usize..self.basis.len() {
+                    let j = self.basic(i);
+                    if j < self.primal.len() {
+                        self.ray[j].* = -self.work[i].*;
+                    }
+                }
+                return;
+            }
+            self.pivot(row, col)!;
+        }
+    }
+
+    -- Independently check certificates against the original rows,
+    -- without trusting the factor file, basis or stopping test.
+    pub fn verify_invariants(*self, p: LinearProgram) -> bool {
+        let m = self.dual.len();
+        let n = self.primal.len();
+        return false while p.matrix.len() != m * n or p.rhs.len() != m or p.objective.len() != n;
+        return false while self.file.len() != self.factors.len() * m;
+        let feasible = self.status.* != .infeasible;
+        let bounded = self.status.* != .unbounded;
+        var primal = 0.0f64;
+        var dual = 0.0f64;
+        var rise = 0.0f64;
+        for j in 0usize..n {
+            let x = self.primal[j].*;
+            let d = self.ray[j].*;
+            return false while not finite(x) or not finite(d) or x < -TOL or d < -TOL;
+            primal += p.objective[j].* * x;
+            rise += p.objective[j].* * d;
+            if bounded {
+                var price = 0.0f64;
+                for i in 0usize..m {
+                    price += self.dual[i].* * p.matrix[i * n + j].*;
+                }
+                let demand = if feasible { p.objective[j].* } else { 0.0f64 }
+                return false while not finite(price) or price + TOL < demand;
+            }
+        }
+        for i in 0usize..m {
+            let y = self.dual[i].*;
+            return false while not finite(y) or y < -TOL;
+            dual += p.rhs[i].* * y;
+            if feasible {
+                var lhs = 0.0f64;
+                var slope = 0.0f64;
+                for j in 0usize..n {
+                    let a = p.matrix[i * n + j].*;
+                    lhs += a * self.primal[j].*;
+                    slope += a * self.ray[j].*;
+                }
+                return false while not finite(lhs) or lhs > p.rhs[i].* + TOL or not finite(slope) or slope > EPS;
+            }
+        }
+        return false while not finite(dual) or not finite(primal) or not finite(rise);
+        self.status.* match {
+            .optimal => abs(primal - dual) <= TOL * (1.0f64 + abs(primal)),
+            .infeasible => dual < -EPS,
+            .unbounded => rise > EPS,
+        }
+    }
+}

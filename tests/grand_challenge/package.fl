@@ -5,6 +5,7 @@ pub const UMBRELLA = {
         "gc_alg_graph_flow",
         "gc_alg_strings",
         "gc_alg_algebra",
+        "gc_alg_scientific",
         "gc_alg_compilers",
         "gc_alg_geometry",
         "gc_alg_reasoning",
