@@ -46,6 +46,9 @@ struct Revision {
     contract_files: Vec<usize> = Vec<usize>.new(),
     -- Input and output are separate. A new attempt may repair, add
     -- or suppress a failure in a different verification group.
+    previous_failures: Vec<jobs.FailedProof> = Vec<jobs.FailedProof>.new(),
+    failures: Vec<jobs.FailedProof> = Vec<jobs.FailedProof>.new(),
+    reused_failures: usize = 0usize,
     pending_bodies: Vec<DeclId> = Vec<DeclId>.new(),
     incomplete: Vec<DeclId> = Vec<DeclId>.new(),
     incomplete_files: Vec<bool> = Vec<bool>.new(),

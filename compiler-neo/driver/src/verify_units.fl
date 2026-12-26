@@ -528,9 +528,15 @@ fn provide(
     checks: ?*luna_verify.CallbackChecks,
     pool: ?*ThreadPool<jobs.Job>,
     cancel: ?*cancellation.Token,
+    capture: ?*Vec<luna_base.CompilerDiag>,
 ) -> !QueryErr UnitResult where quote fc: *Fcu {
     let candidate = certify(pt, inputs, batch, private_group, checks, pool, cancel)# {
-        emit_diag(d) => fc.report(d),
+        emit_diag(d) => {
+            if capture is saved? do {
+                saved.push(resident.copy_diagnostic(d.ref));
+            }
+            fc.report(d);
+        },
     }
     let results = candidate!;
     var records = Vec<VerificationRecord>.new();
@@ -559,11 +565,12 @@ fn publish(
     .checks: ?*luna_verify.CallbackChecks = null,
     .pool: ?*ThreadPool<jobs.Job> = null,
     .cancel: ?*cancellation.Token = null,
+    .capture: ?*Vec<luna_base.CompilerDiag> = null,
 ) -> !DriverErr void where quote fc: *Fcu {
     let first = batch[0usize].decl.*;
     let leader = AnalUnit.of(.fn_verify, first.raw_u32());
     let _ = pt
-        .ensure_unit(leader, |worker, key| provide(worker, inputs, batch, private_group, checks, pool, cancel))! {
+        .ensure_unit(leader, |worker, key| provide(worker, inputs, batch, private_group, checks, pool, cancel, capture))! {
         _ => return error DriverErr.CompilationFailed,
     }
 

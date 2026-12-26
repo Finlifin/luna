@@ -36,6 +36,7 @@ pub struct CheckStats {
     pub reused_files: usize = 0usize,
     pub traced_files: usize = 0usize,
     pub reused_bodies: usize = 0usize,
+    pub reused_failed_groups: usize = 0usize,
     pub reused_indices: usize = 0usize,
     pub watermark_rebuilds: usize = 0usize,
 }
@@ -201,6 +202,7 @@ struct Epoch {
     stopped_at_contracts: bool = false,
     contract_files: Vec<usize> = Vec<usize>.new(),
     incomplete: Vec<DeclId> = Vec<DeclId>.new(),
+    failures: Vec<jobs.FailedProof> = Vec<jobs.FailedProof>.new(),
     syntax: luna_resolve.SyntaxCache,
     hirs: Vec<luna_hir.FileHir>,
     bytes: usize,
@@ -223,6 +225,32 @@ struct Epoch {
 -- Measured payload rather than process RSS. This includes live source
 -- buffers, navigation, local IR and the FCU's public column counts.
 -- Allocator metadata, locked tables and spare FCU slots are additional.
+-- Failed proof groups own a second copy of some diagnostics. Charge
+-- their backing buffers as well as the dense member lists to the root.
+fn failed_proof_bytes(groups: *Vec<jobs.FailedProof>) -> usize {
+    var bytes = groups.capacity() * Type.size_of(jobs.FailedProof);
+    for i in 0usize..groups.len() {
+        let group = groups[i];
+        bytes += group.members.capacity() * Type.size_of(DeclId);
+        bytes += group.messages.capacity() * Type.size_of(CompilerDiag);
+        for j in 0usize..group.messages.len() {
+            let item = group.messages[j];
+            bytes += item.message.capacity()
+                + item.labels.capacity() * Type.size_of(luna_base.DiagLabel)
+                + item.suggestions.capacity() * Type.size_of(luna_base.DiagSuggestion)
+                + (item.notes.capacity() + item.helps.capacity()) * Type.size_of(String);
+            for k in 0usize..item.labels.len() { bytes += item.labels[k].message.capacity(); }
+            for k in 0usize..item.notes.len() { bytes += item.notes[k].capacity(); }
+            for k in 0usize..item.helps.len() { bytes += item.helps[k].capacity(); }
+            for k in 0usize..item.suggestions.len() {
+                let action = item.suggestions[k];
+                bytes += action.replacement.capacity() + action.message.capacity() + action.applicability.capacity();
+            }
+        }
+    }
+    bytes
+}
+
 fn snapshot_bytes(fc: *Fcu, map: *SourceMap, nav: *outline.Builder, revision: *Revision) -> usize {
     let usage = fc.capacity_telemetry();
     var bytes = usage.string_bytes
@@ -295,48 +323,51 @@ struct Session {
     watermarks: ResidentWatermarks = ResidentWatermarks.default_watermarks(),
 }
 
+fn copy_diagnostic(d: *CompilerDiag) -> CompilerDiag {
+    var item = CompilerDiag.new(d.code.*, d.severity.*, d.primary.*, d.message.as_str());
+
+    for j in 0usize..d.labels.len() {
+        let l = d.labels[j];
+        std
+            .mem
+            .deliver_alloc<
+                std
+                    .mem
+                    .DefaultAllocator
+                    .default>(
+                item.try_add_label(l.span.*, l.message.as_str(), .is_primary = l.is_primary.*),
+            );
+    }
+
+    for j in 0usize..d.notes.len() {
+        std.mem.deliver_alloc<std.mem.DefaultAllocator.default>(item.try_add_note(d.notes[j].as_str()));
+    }
+
+    for j in 0usize..d.helps.len() {
+        std.mem.deliver_alloc<std.mem.DefaultAllocator.default>(item.try_add_help(d.helps[j].as_str()));
+    }
+
+    for j in 0usize..d.suggestions.len() {
+        let fix = d.suggestions[j];
+        std
+            .mem
+            .deliver_alloc<std.mem.DefaultAllocator.default>(
+                item
+                    .try_add_suggestion(
+                        fix.span.*,
+                        fix.replacement.as_str(),
+                        fix.message.as_str(),
+                        .applicability = fix.applicability.as_str(),
+                    ),
+            );
+    }
+
+    item
+}
+
 fn copy_diagnostics(from: *Vec<CompilerDiag>, to: *Vec<CompilerDiag>) {
     for i in 0usize..from.len() {
-        let d = from[i];
-        var item = CompilerDiag.new(d.code.*, d.severity.*, d.primary.*, d.message.as_str());
-
-        for j in 0usize..d.labels.len() {
-            let l = d.labels[j];
-            std
-                .mem
-                .deliver_alloc<
-                    std
-                        .mem
-                        .DefaultAllocator
-                        .default>(
-                    item.try_add_label(l.span.*, l.message.as_str(), .is_primary = l.is_primary.*),
-                );
-        }
-
-        for j in 0usize..d.notes.len() {
-            std.mem.deliver_alloc<std.mem.DefaultAllocator.default>(item.try_add_note(d.notes[j].as_str()));
-        }
-
-        for j in 0usize..d.helps.len() {
-            std.mem.deliver_alloc<std.mem.DefaultAllocator.default>(item.try_add_help(d.helps[j].as_str()));
-        }
-
-        for j in 0usize..d.suggestions.len() {
-            let fix = d.suggestions[j];
-            std
-                .mem
-                .deliver_alloc<std.mem.DefaultAllocator.default>(
-                    item
-                        .try_add_suggestion(
-                            fix.span.*,
-                            fix.replacement.as_str(),
-                            fix.message.as_str(),
-                            .applicability = fix.applicability.as_str(),
-                        ),
-                );
-        }
-
-        to.push(item);
+        to.push(copy_diagnostic(from[i]));
     }
 }
 
@@ -532,6 +563,7 @@ fn adopt(epoch: Epoch, project: *Project, map: *SourceMap, fc: *Fcu, rev: *Revis
     let inputs = dependencies(project.configuration.*, map, project.original_files.*);
     rev.warm_revisions.* = epoch.warm_revisions + 1usize;
     let _ = world.verify_or_invalidate(epoch.root, inputs.as_slice());
+    rev.previous_failures.* = epoch.failures;
     rev.resume_bodies.* = epoch.stopped_at_contracts;
     let suffix = if epoch.contract_files.is_empty() and epoch.incomplete.is_empty() {
         epoch.retry_from.unwrap_or(usize.MAX)
@@ -835,6 +867,7 @@ impl Session {
         self.stats.traced_files.* += revision.traced_files;
         self.stats.reused_files.* += revision.reused_files;
         self.stats.reused_bodies.* += revision.reused_bodies;
+        self.stats.reused_failed_groups.* += revision.reused_failures;
         self.stats.reused_indices.* += revision.reused_indices;
 
         var messages = Vec<CompilerDiag>.new();
@@ -843,7 +876,8 @@ impl Session {
         let sources = if expanded or self.editor.* { map.duplicate() } else { SourceMap.new() }
         let bytes = if self.editor.* {
             snapshot_bytes(fc.ref, sources.ref, navigation.ref, revision.ref)
-                + revision.incomplete.len() * Type.size_of(DeclId)
+                + revision.incomplete.capacity() * Type.size_of(DeclId)
+                + (if revision.retry_from.is_some() { failed_proof_bytes(revision.ref.failures) } else { 0usize })
         } else {
             0usize
         }
@@ -888,6 +922,11 @@ impl Session {
                     world: fc,
                     warm_revisions: revision.warm_revisions,
                     retry_from: revision.retry_from,
+                    failures: if revision.retry_from.is_some() {
+                        revision.failures
+                    } else {
+                        Vec<jobs.FailedProof>.new()
+                    },
                     incomplete: if revision.retry_from.is_some() {
                         revision.incomplete
                     } else {

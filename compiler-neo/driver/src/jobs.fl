@@ -104,6 +104,70 @@ struct Pending {
 
 derive Clone, Copy for Pending;
 
+-- A failed package has no usable private summaries. Replaying its exact
+-- diagnostics must still mark its modules unavailable, so that no public
+-- consumer can turn the absence of evidence into a successful proof.
+struct FailedProof {
+    pkg: usize,
+    members: Vec<DeclId>,
+    messages: Vec<luna_base.CompilerDiag>,
+}
+
+-- Files and packages have already passed the dense owner and expansion
+-- checks. Require byte identity as well as unchanged bindings all the way
+-- through the producing package, including implicit dependencies.
+fn proof_prefix(edit: *revisions.Revision, inputs: Slice<UnitInput>) -> usize {
+    return 0usize while not edit.incremental.* or edit.previous_failures.is_empty();
+    var through = edit.binding_prefix.*;
+    for i in 0usize..inputs.len() {
+        let input = inputs[i];
+        let pkg = input.hir.*.pkg.*.index();
+        continue while pkg >= through;
+        let file = edit.physical(input.hir.*.file.*);
+        if edit.changed[i].* or not edit.identical.get(file).unwrap_or(false) {
+            through = pkg;
+        }
+    }
+    through
+}
+
+fn replay_failure(fc: *Fcu, edit: *revisions.Revision, batch: Slice<Pending>, through: usize) -> bool {
+    let pkg = batch[0usize].pkg.*;
+    return false while pkg >= through;
+    for i in 0usize..edit.previous_failures.len() {
+        let previous = edit.previous_failures[i];
+        continue while previous.pkg.* != pkg or previous.members.len() != batch.len();
+        for j in 0usize..batch.len() {
+            let id = batch[j].decl.*;
+            return false while previous.members[j].* != id or fc.decls.summary(id).is_some()
+                or fc.units.status(luna_fcu.AnalUnit.of(.fn_body, id.raw_u32())) != .done
+                or fc.units.status(luna_fcu.AnalUnit.of(.fn_verify, id.raw_u32())) != .unstarted;
+        }
+        let hit = edit.previous_failures.swap_remove(i).unwrap();
+        for j in 0usize..hit.messages.len() {
+            fc.report(resident.copy_diagnostic(hit.messages[j]));
+        }
+        edit.reused_failures.* += 1usize;
+        edit.failures.push(hit);
+        return true;
+    }
+    false
+}
+
+fn remember_failure(edit: *revisions.Revision, batch: Slice<Pending>, messages: Vec<luna_base.CompilerDiag>) {
+    return while messages.is_empty();
+    let pkg = batch[0usize].pkg.*;
+    return while pkg == usize.MAX;
+    for i in 0usize..messages.len() {
+        return while messages[i].severity.* != .error_sev;
+    }
+    var members = Vec<DeclId>.with_capacity(batch.len());
+    for i in 0usize..batch.len() {
+        members.push(batch[i].decl.*);
+    }
+    edit.failures.push(FailedProof { pkg: pkg, members: members, messages: messages });
+}
+
 enum Job {
     unit(UnitJob),
     member { task: *luna_verify.VerificationTask, trace: bool, cancel: ?*cancellation.Token },
@@ -968,6 +1032,8 @@ fn analyze_inputs(
     var start = 0usize;
 
     progress.ref.start("private", local.len());
+    let through = if revision is edit? do { proof_prefix(edit, inputs) } else { 0usize }
+    var skipped_proofs = 0usize;
     var checks = luna_verify.CallbackChecks.new();
     var unavailable = Vec<usize>.new();
     var failed_packages = Vec<usize>.new();
@@ -995,11 +1061,21 @@ fn analyze_inputs(
                 break;
             }
         }
-        if complete {
-            verify_units
-                .publish(pt.ref, inputs, batch, true, discard, .checks = checks.ref, .pool = pool, .cancel = cancel)! {
+        if complete and pkg < through and replay_failure(fc, revision.unwrap(), batch, through) {
+            complete = false;
+            skipped_proofs += batch.len();
+        } else if complete {
+            var messages = Vec<luna_base.CompilerDiag>.new();
+            let record = if revision is edit? do { edit.syntax_budget.* != 0usize } else { false }
+            verify_units.publish(
+                pt.ref, inputs, batch, true, discard, .checks = checks.ref, .pool = pool, .cancel = cancel,
+                .capture = if record { messages.ref } else { null },
+            )! {
                 .CompilationFailed => complete = false,
                 err => return error err,
+            }
+            if record and not complete {
+                remember_failure(revision.unwrap(), batch, messages);
             }
         }
         if not complete {
@@ -1014,6 +1090,10 @@ fn analyze_inputs(
             }
         }
         start = end;
+    }
+
+    if timings.is_enabled() and skipped_proofs != 0usize {
+        eprintln("[resident] failed_groups={} private_members={}", revision.unwrap().reused_failures.*, skipped_proofs);
     }
 
     -- A cold check groups all private functions of a package, including

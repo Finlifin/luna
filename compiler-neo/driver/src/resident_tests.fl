@@ -974,6 +974,43 @@ test editor_body_replay_tracks_unfinished_jobs_across_group_recovery {
     }
 }
 
+test editor_private_rejection_survives_downstream_edits_and_retries_after_repair {
+    let root = project.absolute("compiler-neo/driver/fixtures/wave5/app").unwrap();
+    let dep = project.absolute("compiler-neo/driver/fixtures/wave5/numbers/lib.fl").unwrap();
+    let main = std.path.join_paths(root.as_str(), "main.fl");
+    let req = SemanticRequest { path: root.as_str() }
+    let broken = "fn bad() -> *u32 { let n = 1u32; n.ref } pub fn answer()->u32 { 41u32 }";
+    let moved = std.fmt.format("\n{}", broken);
+    let clean = "fn bad() -> u32 { 3u32 } pub fn answer()->u32 { 41u32 }";
+    let first = "pub fn main()->u32 { numbers.answer() + 1u32 }";
+    let other = "pub fn main()->u32 { numbers.answer() + 3u32 }";
+    var live = session();
+    for i in 0usize..6usize {
+        let text = if i < 2usize { broken } else if i == 2usize or i == 3usize { moved.as_str() } else { clean }
+        let caller = if i % 2usize == 0usize { first } else { other }
+        var cold = session();
+        cold.set_overlay(main.as_str(), caller).unwrap();
+        cold.set_overlay(dep.as_str(), text).unwrap();
+        let expected = cold.execute_semantic(.check_cmd, req).unwrap();
+        let before = live.check_stats().reused_failed_groups;
+        live.set_overlay(main.as_str(), caller).unwrap();
+        if i % 2usize == 0usize {
+            live.set_overlay(dep.as_str(), text).unwrap();
+        }
+        let current = live.execute_semantic(.check_cmd, req).unwrap();
+        std.panic.assert_eq(current.exit_code, if i < 4usize { 1i32 } else { 0i32 });
+        std.panic.assert_eq(current.exit_code, expected.exit_code);
+        std.panic.assert_eq(current.diagnostics.len(), expected.diagnostics.len());
+        for j in 0usize..current.diagnostics.len() {
+            std.panic.assert_eq(current.diagnostics[j].code.number.*, expected.diagnostics[j].code.number.*);
+            std.panic.assert_eq(current.diagnostics[j].primary.*, expected.diagnostics[j].primary.*);
+            std.panic.assert_eq(current.diagnostics[j].message.as_str(), expected.diagnostics[j].message.as_str());
+        }
+        let reused = live.check_stats().reused_failed_groups - before;
+        std.panic.assert_eq(reused, if i == 1usize or i == 3usize { 1usize } else { 0usize });
+    }
+}
+
 test editor_private_failure_withholds_an_unchanged_sibling_consumer {
     var live = session();
     let root = project.absolute("compiler-neo/driver/fixtures/wave5/app").unwrap();
