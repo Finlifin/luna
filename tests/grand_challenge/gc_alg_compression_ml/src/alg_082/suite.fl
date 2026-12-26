@@ -1,0 +1,183 @@
+use alg_081.AnsErr;
+use alg_082.LzBlock;
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+-- A length-48 string with primitive period four. No equal triplet
+-- before the first repetition, then one overlapping match suffices.
+pure comptime fn reference() -> u64 {
+    var best = 96u64;
+    for literals in 1u64..46u64 {
+        for distance in 1u64..(literals + 1u64) {
+            var matched = 0u64;
+            while literals + matched < 48u64 {
+                let i = literals + matched;
+                break while i % 4u64 != (i - distance) % 4u64;
+                matched += 1u64;
+            }
+            if literals + matched == 48u64 and (literals + 1u64) * 2u64 < best {
+                best = (literals + 1u64) * 2u64;
+            }
+        }
+        break while 2u64 * (literals + 1u64) >= best;
+    }
+    best
+}
+
+pub const EXPECTED: u64 = reference();
+
+struct Fixture {}
+
+fn evaluate() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let data = Array<u8, 48>.from_fn(|i| (i % 4usize).as(u8));
+    let b =
+        LzBlock<.A = A, .allocator = alloc>.try_parse(data.as_slice())! {
+            AnsErr.BadModel => unreachable(),
+            AnsErr.UnknownSymbol => unreachable(),
+            AnsErr.Malformed => unreachable(),
+            AnsErr.TooLong => unreachable(),
+        }!;
+    assert(b.verify_invariants());
+    let wire =
+        b.try_encode()! {
+            AnsErr.BadModel => unreachable(),
+            AnsErr.UnknownSymbol => unreachable(),
+            AnsErr.Malformed => unreachable(),
+            AnsErr.TooLong => unreachable(),
+        }!;
+    let plain =
+        LzBlock<.A = A, .allocator = alloc>.try_decode(wire.as_slice())! {
+            AnsErr.BadModel => unreachable(),
+            AnsErr.UnknownSymbol => unreachable(),
+            AnsErr.Malformed => unreachable(),
+            AnsErr.TooLong => unreachable(),
+        }!;
+    assert(plain.as_slice() == data.as_slice());
+    b.cost().as(u64)
+}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(evaluate<A, allocator>())
+    }
+}
+
+struct Data {
+    bytes: Array<u8, 32>,
+    n: usize,
+}
+
+impl Draw for Data {
+    fn draw() -> #Random !TestErr Self {
+        let raw = Array<u8, 32>.from_repeat(0u8);
+        let limit = Random()# % 6u64 + 1u64;
+        for i in 0usize..32usize {
+            raw[i].* = (Random()# % limit).as(u8);
+        }
+        Self { bytes: raw, n: (Random()# % 33u64).as(usize) }
+    }
+}
+
+struct Parser {
+    valid: bool,
+}
+
+impl NaiveOracle<Data, usize> for Parser {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, s: *Data) -> usize {
+        let data = s.bytes.as_slice();
+        let source = data.slice(0usize, s.n.*).unwrap();
+        let b = LzBlock.parse(source).unwrap();
+        let frame = b.encode().unwrap();
+        let plain = LzBlock.decode(frame.as_slice()).unwrap();
+        self.valid.* = b.verify_invariants() and plain.len() == s.n.*;
+        for i in 0usize..s.n.* {
+            if source[i].* != plain[i].* {
+                self.valid.* = false;
+            }
+        }
+        b.cost()
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct Backwards {
+    valid: bool,
+}
+
+impl NaiveOracle<Data, usize> for Backwards {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, s: *Data) -> usize {
+        let n = s.n.*;
+        let cost = Array<usize, 33>.from_repeat(0usize);
+        var i = n;
+        while i > 0usize {
+            i -= 1usize;
+            var best = 2usize + cost[i + 1usize].*;
+            for prev in 0usize..i {
+                var len = 0usize;
+                while i + len < n and s.bytes[prev + len].* == s.bytes[i + len].* {
+                    len += 1usize;
+                    if len >= 3usize {
+                        best = best.min(2usize + cost[i + len].*);
+                    }
+                }
+            }
+            cost[i].* = best;
+            if best > 2usize * (n - i) or best == 0usize {
+                self.valid.* = false;
+            }
+        }
+        cost[0usize].*
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+pub fn run() -> u64 {
+    let scratch = scratch_bytes(262144usize);
+    assert(check_allocators(Fixture, scratch.as_slice()).unwrap() > 0usize);
+    assert(check_oracle(Parser, Backwards, Data, usize, .label = "ALG-082", .seed = 82u64).unwrap() matches null);
+    let ans: u64 = Fixture.run();
+    assert(ans == EXPECTED);
+    ans
+}
+
+test optimal_overlap {
+    assert(run() == 10u64);
+}
+
+test large_distance_and_maximum_match {
+    let raw = Array<u8, 600>.from_fn(|i| (i % 200usize).as(u8));
+    let b = LzBlock.parse(raw.as_slice()).unwrap();
+    assert(b.verify_invariants() and b.cost() == 406usize);
+    let cmd = b.commands();
+    assert(cmd.len() == 202usize and cmd[0usize].*.as(usize) + cmd[1usize].*.as(usize) == 400usize);
+    let wire = b.encode().unwrap();
+    let plain = LzBlock.decode(wire.as_slice()).unwrap();
+    assert(plain.as_slice() == raw.as_slice());
+}
+
+test truncated_and_trailing_block {
+    let data = Array<u8, 96>.from_repeat(0u8);
+    let b = LzBlock.parse(data.as_slice()).unwrap();
+    let wire = b.encode().unwrap();
+    let size = wire.len();
+    for i in 0usize..size {
+        let frame = wire.as_slice();
+        let cut = frame.slice(0usize, i).unwrap();
+        assert(LzBlock.decode(cut) matches error AnsErr.Malformed);
+    }
+    wire.push(0u8);
+    assert(LzBlock.decode(wire.as_slice()) matches error AnsErr.Malformed);
+}

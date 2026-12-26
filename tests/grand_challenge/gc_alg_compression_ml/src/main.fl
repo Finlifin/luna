@@ -1,4 +1,5 @@
 pub use alg_081.{Ans, AnsErr, Coder}
+pub use alg_082.LzBlock;
 pub use alg_083.{Ppm, PpmErr}
 pub use alg_084.{Affinity, CommunityErr, CommunityVertex, Leiden}
 pub use alg_085.{Balance, FmTrial, KWay, PartEdge, PartErr, PartVertex}
@@ -11,6 +12,8 @@ use gc_harness.{Digest256, expected_digest, report_word}
 pub fn main() -> i32 {
     const ANS: Digest256 = expected_digest([alg_081.EXPECTED]);
     report_word("ALG-081", ANS, alg_081.run());
+    const LZ: Digest256 = expected_digest([alg_082.EXPECTED]);
+    report_word("ALG-082", LZ, alg_082.run());
     const PPM: Digest256 = expected_digest([alg_083.EXPECTED]);
     report_word("ALG-083", PPM, alg_083.run());
     const LEIDEN: Digest256 = expected_digest([alg_084.EXPECTED]);
