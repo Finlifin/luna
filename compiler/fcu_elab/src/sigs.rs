@@ -1382,6 +1382,23 @@ fn elaborate_fn_sig_data(
                     &mut active,
                     &mut guarantee_words,
                 ) {
+                    if let OwnedExprKind::Application(head, args)
+                    | OwnedExprKind::ExtendedApplication(head, args) = &file.expr(bad).kind
+                        && let Some((name, arity)) = resolve_expr_to_decl(pt, file, *head)
+                            .and_then(|decl| resource_predicate(pt.fcu, decl))
+                        && args.len() != arity
+                    {
+                        return Err(sig_error(
+                            pt.fcu,
+                            sig_unit,
+                            item_file,
+                            file.expr(bad).span,
+                            format!(
+                                "invalid arguments to resource predicate `{name}`: expected {arity}, got {}",
+                                args.len()
+                            ),
+                        ));
+                    }
                     return Err(sig_error(
                         pt.fcu,
                         sig_unit,
@@ -11849,6 +11866,21 @@ pub(crate) fn collect_param_value_refinements(
     }
 }
 
+/// Contract-only predicates bypass runtime elaboration. Resolve their declaration
+/// before deciding whether the signature pass owns a call, including aliases.
+fn resource_predicate(fcu: &Fcu, decl: DeclId) -> Option<(&str, usize)> {
+    if !crate::ptc_bridge::is_verification_or_builtin_package_decl(fcu, decl) {
+        return None;
+    }
+    let name = fcu.pool.sym_str(fcu.decls.meta(decl)?.name);
+    let arity = match name {
+        "repeatable" | "nonescaping_args" | "returns_only" | "reach_static" => 1,
+        "separated" | "sub_view" | "reach_subset" => 2,
+        _ => return None,
+    };
+    Some((name, arity))
+}
+
 fn is_spec_bool_expr_pure_non_runtime(
     exec: &FcuElabExecutor,
     pt: &mut PerThread<'_>,
@@ -11878,25 +11910,15 @@ fn is_spec_bool_expr_pure_non_runtime(
         OwnedExprKind::Unary(crate::hir_repr::OwnedUnOp::Not, inner) => {
             is_spec_bool_expr_pure_non_runtime(exec, pt, file, *inner, active_decls)
         }
-        OwnedExprKind::Application(head, _) | OwnedExprKind::ExtendedApplication(head, _) => {
-            if matches!(
-                sig_expr_head_name(file, *head),
-                Some(
-                    "repeatable"
-                        | "nonescaping_args"
-                        | "returns_only"
-                        | "sub_view"
-                        | "separated"
-                        | "reach_subset"
-                        | "reach_static"
-                )
-            ) {
-                return true;
+        OwnedExprKind::Application(head, args) | OwnedExprKind::ExtendedApplication(head, args) => {
+            let resolved = resolve_expr_to_decl(pt, file, *head);
+            if let Some((_, arity)) = resolved.and_then(|decl| resource_predicate(pt.fcu, decl)) {
+                return args.len() == arity;
             }
             if active_decls.len() >= 16 {
                 return false;
             }
-            if let Some(decl) = resolve_expr_to_decl(pt, file, *head)
+            if let Some(decl) = resolved
                 && !active_decls.contains(&decl)
                 && pt
                     .fcu
@@ -11958,20 +11980,7 @@ pub(crate) fn runtime_preconditions(
             {
                 return true;
             }
-            OwnedExprKind::Application(head, _) | OwnedExprKind::ExtendedApplication(head, _) => {
-                if matches!(
-                    sig_expr_head_name(file, head),
-                    Some(
-                        "repeatable"
-                            | "nonescaping_args"
-                            | "returns_only"
-                            | "sub_view"
-                            | "reach_subset"
-                            | "reach_static"
-                    )
-                ) {
-                    return true;
-                }
+            OwnedExprKind::Application(..) | OwnedExprKind::ExtendedApplication(..) => {
                 let mut active = Vec::new();
                 if is_spec_bool_expr_pure_non_runtime(exec, pt, file, id, &mut active) {
                     return true;
@@ -12138,18 +12147,12 @@ fn collect_sig_requires_guarantees_env(
             fact.encode(out);
         }
         OwnedExprKind::Application(head, args) | OwnedExprKind::ExtendedApplication(head, args) => {
-            let resolved_decl = resolve_expr_to_decl(pt, env.file, *head);
-            let is_verif_or_builtin = resolved_decl.is_some_and(|d| {
-                crate::ptc_bridge::is_verification_or_builtin_package_decl(pt.fcu, d)
-            });
-            let builtin_pred_name = match resolved_decl {
-                Some(decl) if is_verif_or_builtin => {
-                    pt.fcu.decls.meta(decl).map(|m| pt.fcu.pool.sym_str(m.name))
+            if let Some((name, arity)) = resolve_expr_to_decl(pt, env.file, *head)
+                .and_then(|decl| resource_predicate(pt.fcu, decl))
+            {
+                if args.len() != arity {
+                    return Err(expr);
                 }
-                Some(_) => None,
-                None => sig_expr_head_name(env.file, *head),
-            };
-            if let Some(name) = builtin_pred_name {
                 match (name, args.as_slice()) {
                     ("separated", [a, b]) => {
                         let mut lhs_slots = SmallVec::new();
@@ -12196,9 +12199,7 @@ fn collect_sig_requires_guarantees_env(
                         }
                         return Ok(());
                     }
-                    ("reach_static" | "reach_subset" | "sub_view" | "nonescaping_args", _)
-                        if resolved_decl.is_some() =>
-                    {
+                    ("reach_static" | "reach_subset" | "sub_view" | "nonescaping_args", _) => {
                         let view_slot = |arg: &OwnedArg| -> Result<u32, OwnedExprId> {
                             let OwnedArg::Positional(id) = arg else {
                                 return Err(expr);
@@ -12252,13 +12253,7 @@ fn collect_sig_requires_guarantees_env(
                         }
                         return Ok(());
                     }
-                    ("nonescaping_args", [arg]) => {
-                        if let Some(slot) = env_root_param(env, owned_arg_expr(arg)) {
-                            SignatureGuarantee::NonescapingArgs(slot).encode(out);
-                        }
-                        return Ok(());
-                    }
-                    _ => {}
+                    _ => return Err(expr),
                 }
             }
             if let Some((decl, spec_file, spec_item, param_args)) =
