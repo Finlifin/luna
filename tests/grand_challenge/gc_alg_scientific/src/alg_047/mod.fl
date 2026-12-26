@@ -1,0 +1,399 @@
+use builtin.math;
+use std.prelude.*;
+pub use suite.{EXPECTED, run}
+
+pub struct Dual where T {
+    pub value: T,
+    pub tangent: T,
+}
+
+derive Clone, Copy for Dual<T> where T :- Copy;
+
+pub trait DualOps {
+    pure fn plus(self, rhs: Self) -> Self;
+    pure fn times(self, rhs: Self) -> Self;
+}
+
+pub pure comptime trait ComptimeDualOps {
+    pure comptime fn plus(self, rhs: Self) -> Self;
+    pure comptime fn times(self, rhs: Self) -> Self;
+}
+
+impl DualOps for Dual<f64> {
+    pure fn plus(self, rhs: Self) -> Self = Self { value: self.value + rhs.value, tangent: self.tangent + rhs.tangent }
+
+    pure fn times(self, rhs: Self) -> Self {
+        Self { value: self.value * rhs.value, tangent: self.value * rhs.tangent + self.tangent * rhs.value }
+    }
+}
+
+comptime impl ComptimeDualOps for Dual<f64> {
+    pure comptime fn plus(self, rhs: Self) -> Self = Self { value: self.value + rhs.value, tangent: self.tangent + rhs.tangent }
+
+    pure comptime fn times(self, rhs: Self) -> Self {
+        Self { value: self.value * rhs.value, tangent: self.value * rhs.tangent + self.tangent * rhs.value }
+    }
+}
+
+impl Dual<f64> {
+    pub pure fn scale(self, c: f64) -> Self = Self { value: c * self.value, tangent: c * self.tangent }
+}
+
+pub trait Dynamics {
+    fn component(*self, t: Dual<f64>, state: Slice<Dual<f64>>, index: usize) -> Dual<f64>;
+}
+
+pub effect on_trajectory_point(t: f64, component: usize, value: f64);
+
+pub enum OdeErr {
+    Shape,
+    Singular,
+    NonFinite,
+    StepLimit,
+    Underflow,
+}
+
+derive Clone, Copy, Eq, Debug for OdeErr;
+
+pub enum Scheme {
+    dopri,
+    ros2,
+}
+
+derive Clone, Copy, Eq for Scheme;
+
+pub struct Crossing {
+    pub index: usize,
+    pub level: f64,
+}
+
+derive Clone, Copy for Crossing;
+
+pub struct Interval {
+    pub start: f64,
+    pub end: f64,
+    pub step: f64,
+    pub tolerance: f64,
+    pub limit: usize,
+    pub event: ?Crossing,
+}
+
+derive Clone, Copy for Interval;
+
+pub struct Trajectory {
+    pub time: f64,
+    pub accepted: usize,
+    pub rejected: usize,
+    pub hit: bool,
+}
+
+fn finite(x: f64) -> bool = x - x == 0.0f64;
+
+fn norm(x: f64, y: f64, delta: f64) -> f64 = math.abs(delta) / (1.0f64 + math.abs(x).max(math.abs(y)));
+
+fn seed(v: f64) -> Dual<f64> = Dual<f64> { value: v, tangent: 0.0f64 }
+
+fn load(y: Slice<Dual<f64>>, x: Slice<f64>) {
+    for i in 0usize..x.len() {
+        y[i].* = seed(x[i].*);
+    }
+}
+
+fn field(f: *F, t: f64, y: Slice<Dual<f64>>, out: Slice<f64>) where F :- Dynamics {
+    for i in 0usize..y.len() {
+        out[i].* = f.component(seed(t), y, i).value;
+    }
+}
+
+fn row(w: Slice<f64>, n: usize, k: usize) -> &w Slice<f64> = w.slice(k * n, (k + 1usize) * n).unwrap();
+
+-- The last row is also the fifth-order update. The first and last
+-- derivative are retained for dense output in both methods.
+fn dopri(f: *F, t: f64, h: f64, x: Slice<f64>, state: Slice<Dual<f64>>, w: Slice<f64>) -> f64 where F :- Dynamics {
+    let n = x.len();
+    let times: Array<f64, 7> = [0, 0.2, 0.3, 0.8, 8.0f64 / 9.0f64, 1, 1];
+    let a: Array<f64, 21> =
+        [
+            0.2,
+            3.0f64 / 40.0f64,
+            9.0f64 / 40.0f64,
+            44.0f64 / 45.0f64,
+            -56.0f64 / 15.0f64,
+            32.0f64 / 9.0f64,
+            19372.0f64 / 6561.0f64,
+            -25360.0f64 / 2187.0f64,
+            64448.0f64 / 6561.0f64,
+            -212.0f64 / 729.0f64,
+            9017.0f64 / 3168.0f64,
+            -355.0f64 / 33.0f64,
+            46732.0f64 / 5247.0f64,
+            49.0f64 / 176.0f64,
+            -5103.0f64 / 18656.0f64,
+            35.0f64 / 384.0f64,
+            0,
+            500.0f64 / 1113.0f64,
+            125.0f64 / 192.0f64,
+            -2187.0f64 / 6784.0f64,
+            11.0f64 / 84.0f64,
+        ];
+    let b: Array<f64, 7> =
+        [5179.0f64 / 57600.0f64, 0, 7571.0f64 / 16695.0f64, 393.0f64 / 640.0f64, -92097.0f64 / 339200.0f64, 187.0f64 / 2100.0f64, 0.025];
+    var offset = 0usize;
+    for k in 0usize..7usize {
+        load(state, x);
+        for j in 0usize..k {
+            let v = row(w, n, j);
+            let alpha = h * a[offset].*;
+            for i in 0usize..n {
+                state[i].value.* += alpha * v[i].*;
+            }
+            offset += 1usize;
+        }
+        field(f, t + times[k].* * h, state, row(w, n, k));
+    }
+    let next = row(w, n, 7usize);
+    var err = 0.0f64;
+    for i in 0usize..n {
+        var low = x[i].*;
+        for j in 0usize..7usize {
+            low += h * b[j].* * w[j * n + i].*;
+        }
+        next[i].* = state[i].value.*;
+        let e = norm(x[i].*, next[i].*, next[i].* - low);
+        return e while not finite(e);
+        err = err.max(e);
+    }
+    err
+}
+
+fn lu(a: Slice<f64>, pivot: Slice<usize>) -> !OdeErr void {
+    let n = pivot.len();
+    for k in 0usize..n {
+        var p = k;
+        for i in (k + 1usize)..n {
+            if math.abs(a[i * n + k].*) > math.abs(a[p * n + k].*) {
+                p = i;
+            }
+        }
+        return error OdeErr.Singular while a[p * n + k].* == 0.0f64;
+        pivot[k].* = p;
+        if p != k {
+            for j in 0usize..n {
+                let old = a[k * n + j].*;
+                a[k * n + j].* = a[p * n + j].*;
+                a[p * n + j].* = old;
+            }
+        }
+        for i in (k + 1usize)..n {
+            let scale = a[i * n + k].* / a[k * n + k].*;
+            a[i * n + k].* = scale;
+            for j in (k + 1usize)..n {
+                a[i * n + j].* -= scale * a[k * n + j].*;
+            }
+        }
+    }
+}
+
+fn solve(a: Slice<f64>, pivot: Slice<usize>, rhs: Slice<f64>) {
+    let n = rhs.len();
+    for i in 0usize..n {
+        let p = pivot[i].*;
+        let old = rhs[p].*;
+        rhs[p].* = rhs[i].*;
+        rhs[i].* = old;
+    }
+    for i in 0usize..n {
+        for j in 0usize..i {
+            rhs[i].* -= a[i * n + j].* * rhs[j].*;
+        }
+    }
+    var k = n;
+    while k > 0usize {
+        k -= 1usize;
+        for j in (k + 1usize)..n {
+            rhs[k].* -= a[k * n + j].* * rhs[j].*;
+        }
+        rhs[k].* /= a[k * n + k].*;
+    }
+}
+
+fn ros2(f: *F, t: f64, h: f64, x: Slice<f64>, state: Slice<Dual<f64>>, w: Slice<f64>, piv: Slice<usize>) -> !OdeErr f64 where F :- Dynamics {
+    let n = x.len();
+    let gamma = 1.0f64 - math.sqrt(0.5f64);
+    let jac = w.subslice_from(8usize * n).unwrap();
+    let k1 = row(w, n, 1usize);
+    let k2 = row(w, n, 2usize);
+    let ft = row(w, n, 3usize);
+    let next = row(w, n, 7usize);
+    load(state, x);
+    for j in 0usize..n {
+        state[j].tangent.* = 1.0f64;
+        for i in 0usize..n {
+            let v = f.component(seed(t), state, i);
+            let unit = if i == j { 1.0f64 } else { 0.0f64 }
+            jac[i * n + j].* = unit - gamma * h * v.tangent;
+        }
+        state[j].tangent.* = 0.0f64;
+    }
+    lu(jac, piv)!;
+    let time = Dual<f64> { value: t, tangent: 1.0f64 }
+    for i in 0usize..n {
+        let v = f.component(time, state, i);
+        w[i].* = v.value;
+        ft[i].* = gamma * h * h * v.tangent;
+        k1[i].* = h * v.value + ft[i].*;
+    }
+    solve(jac, piv, k1);
+    for i in 0usize..n {
+        state[i].value.* += k1[i].*;
+    }
+    for i in 0usize..n {
+        k2[i].* = h * f.component(seed(t + h), state, i).value - 2.0f64 * k1[i].* - ft[i].*;
+    }
+    solve(jac, piv, k2);
+    var err = 0.0f64;
+    for i in 0usize..n {
+        let delta = 0.5f64 * (k1[i].* + k2[i].*);
+        next[i].* = x[i].* + k1[i].* + delta;
+        let e = norm(x[i].*, next[i].*, delta);
+        return e while not finite(e);
+        err = err.max(e);
+    }
+    load(state, next);
+    field(f, t + h, state, row(w, n, 6usize));
+    err
+}
+
+fn dense(w: Slice<f64>, x: Slice<f64>, i: usize, h: f64, u: f64) -> f64 {
+    let n = x.len();
+    let v = 1.0f64 - u;
+    let left = (1.0f64 + 2.0f64 * u) * x[i].* + h * u * w[i].*;
+    let right = (1.0f64 + 2.0f64 * v) * w[7usize * n + i].* - h * v * w[6usize * n + i].*;
+    v * v * left + u * u * right
+}
+
+fn locate(w: Slice<f64>, x: Slice<f64>, event: Crossing, h: f64) -> ?f64 {
+    let i = event.index;
+    let a = x[i].*;
+    let b = w[7usize * x.len() + i].*;
+    return 1.0f64 while b == event.level;
+    return null while a < event.level == (b < event.level);
+    var lo = 0.0f64;
+    var hi = 1.0f64;
+    for k in 0usize..53usize {
+        let mid = (lo + hi) / 2.0f64;
+        if dense(w, x, i, h, mid) < event.level == (a < event.level) {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    hi
+}
+
+pub struct Integrator
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private work: Vec<f64, .A = A, .allocator = allocator>,
+    private state: Vec<Dual<f64>, .A = A, .allocator = allocator>,
+    private pivot: Vec<usize, .A = A, .allocator = allocator>,
+    private scheme: Scheme,
+}
+
+impl Integrator<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn new(n: usize, scheme: Scheme) -> !DecideAllocErr(alloc) Self {
+        deliver_alloc<alloc>(Self.try_new(n, scheme))
+    }
+
+    pub fn try_new(n: usize, scheme: Scheme) -> !AllocErr Self {
+        return error AllocErr.InvalidLayout while n == 0usize or n > 0x3FFF_FFFFusize;
+        let m = if scheme == .ros2 { n } else { 0usize }
+        let size = (8usize + m) * n;
+        let w = Vec<f64, .A = A, .allocator = alloc>.try_with_capacity(size)!;
+        let y = Vec<Dual<f64>, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        let p = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(m)!;
+        for j in 0usize..size {
+            w.try_push(0.0f64)!;
+        }
+        for j in 0usize..n {
+            y.try_push(seed(0.0f64))!;
+        }
+        for j in 0usize..m {
+            p.try_push(0usize)!;
+        }
+        Self { work: w, state: y, pivot: p, scheme: scheme }
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        let n = self.state.len();
+        let m = if self.scheme.* == .ros2 { n } else { 0usize }
+        n > 0usize and self.pivot.len() == m and self.work.len() == n * (8usize + m)
+    }
+
+    pub fn integrate(*self, f: *F, x: Slice<f64>, cfg: Interval) -> #on_trajectory_point !OdeErr Trajectory where F :- Dynamics {
+        let n = x.len();
+        return error OdeErr.Shape while n != self.state.len() or not self.verify_invariants();
+        return error OdeErr.Shape while cfg.step <= 0.0f64 or cfg.start > cfg.end or cfg.tolerance <= 0.0f64;
+        return error OdeErr.NonFinite while not finite(cfg.step) or not finite(cfg.end - cfg.start) or not finite(cfg.tolerance);
+        var result = Trajectory { time: cfg.start, accepted: 0usize, rejected: 0usize, hit: false }
+        if cfg.event matches _? {
+            let e = cfg.event.unwrap();
+            return error OdeErr.Shape while e.index >= n or not finite(e.level);
+            result.hit = x[e.index].* == e.level;
+        }
+        for i in 0usize..n {
+            return error OdeErr.NonFinite while not finite(x[i].*);
+        }
+        for i in 0usize..n {
+            on_trajectory_point(result.time, i, x[i].*)#;
+        }
+        let order = if self.scheme.* == .ros2 { 0.5f64 } else { 0.2f64 }
+        var h = cfg.step;
+        while result.time < cfg.end and not result.hit {
+            return error OdeErr.StepLimit while result.accepted + result.rejected >= cfg.limit;
+            let remaining = cfg.end - result.time;
+            h = h.min(remaining);
+            return error OdeErr.Underflow while result.time + h == result.time;
+            let w = self.work.as_slice();
+            let y = self.state.as_slice();
+            let p = self.pivot.as_slice();
+            let err = if self.scheme.* == .ros2 { ros2(f, result.time, h, x, y, w, p)! } else { dopri(f, result.time, h, x, y, w) }
+            return error OdeErr.NonFinite while not finite(err);
+            for j in 0usize..(8usize * n) {
+                return error OdeErr.NonFinite while not finite(w[j].*);
+            }
+            let scale = if err == 0.0f64 { 5.0f64 } else { (0.9f64 * math.pow(cfg.tolerance / err, order)).clamp(0.2f64, 5.0f64) }
+            if err > cfg.tolerance {
+                result.rejected += 1usize;
+                h *= scale;
+                continue;
+            }
+            if cfg.event matches _? {
+                let event = cfg.event.unwrap();
+                let root = locate(w, x, event, h);
+                if root matches _? {
+                    let tau = root.unwrap();
+                    for i in 0usize..n {
+                        w[7usize * n + i].* = dense(w, x, i, h, tau);
+                        return error OdeErr.NonFinite while not finite(w[7usize * n + i].*);
+                    }
+                    h *= tau;
+                    result.hit = true;
+                }
+            }
+            result.time = if h == remaining { cfg.end } else { result.time + h }
+            result.accepted += 1usize;
+            for i in 0usize..n {
+                x[i].* = w[7usize * n + i].*;
+            }
+            for i in 0usize..n {
+                on_trajectory_point(result.time, i, x[i].*)#;
+            }
+            h *= scale;
+        }
+        result
+    }
+}
