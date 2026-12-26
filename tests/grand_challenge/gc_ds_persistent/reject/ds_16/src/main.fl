@@ -1,0 +1,10 @@
+use gc_ds_persistent.DequeArena;
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let a = DequeArena.new(8usize);
+    let b = DequeArena.new(8usize);
+    let q = a.empty<a.ref>();
+    let _ = b.get(q, false);
+    0i32
+}

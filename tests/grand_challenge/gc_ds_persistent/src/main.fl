@@ -1,3 +1,4 @@
+pub use ds_16.{Catenable, CatenateErr, DequeArena}
 pub use ds_17.{FingerEdit, FingerErr, FingerTree, Interval, Intervals, Last, LeafView, Length, Measure, Ordered, Priority, Removal, Versions}
 pub use ds_18.{Layered, Location, RangeErr, Region, Revision, Window, hit}
 pub use ds_19.{Amendment, EventId, RetroErr, RetroQueue}
@@ -7,6 +8,8 @@ pub use ds_22.{Champ, Comparison, EntryView, Transient, Version}
 use gc_harness.{Digest256, expected_digest, report_word}
 
 pub fn main() -> i32 {
+    const DEQUES: Digest256 = expected_digest([ds_16.EXPECTED]);
+    report_word("DS-16", DEQUES, ds_16.run());
     const FINGERS: Digest256 = expected_digest([ds_17.EXPECTED]);
     report_word("DS-17", FINGERS, ds_17.run());
     const RANGES: Digest256 = expected_digest([ds_18.EXPECTED]);

@@ -1,0 +1,305 @@
+use ds_16.{CatenateErr, Chain, Color, DequeArena}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use meta;
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+-- Independent immutable rope. Both child indices may name the same root.
+struct Frozen {
+    value: u64,
+    lo: usize,
+    hi: usize,
+    count: u128,
+}
+
+pure comptime fn reference() -> u64 {
+    var roots: meta.List<Frozen> = [];
+    for i in 0..20 {
+        roots.push(Frozen { lo: 0usize, hi: 0usize, count: 1u128, value: i.as(u64) + 1u64 });
+    }
+    var base = 0usize;
+    for i in 1..20 {
+        roots.push(Frozen { lo: base, hi: i.as(usize), count: roots[base].count + 1u128, value: 0u64 });
+        base = roots.len().as(usize) - 1usize;
+    }
+    for i in 0..80 {
+        roots.push(Frozen { lo: base, hi: base, count: roots[base].count * 2u128, value: 0u64 });
+        base = roots.len().as(usize) - 1usize;
+    }
+    var trace = 0u64;
+    for i in 0..48 {
+        var index = base;
+        var at = i.as(u128);
+        while roots[index].count > 1u128 {
+            let x = roots[index];
+            if at < roots[x.lo].count {
+                index = x.lo;
+            } else {
+                at -= roots[x.lo].count;
+                index = x.hi;
+            }
+        }
+        trace = trace *% 17u64 +% roots[index].value;
+    }
+    trace
+}
+
+pub const EXPECTED: u64 = reference();
+
+struct Fixture {}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        let h = DequeArena<.A = A, .allocator = allocator>.new(4096usize)!;
+        var q = h.empty<h.ref>();
+        for i in 1usize..21usize {
+            q = h.push<h.ref>(q, i, true).unwrap();
+        }
+        let old = q;
+        for i in 0usize..80usize {
+            let count = h.nodes();
+            q = h.catenate<h.ref>(q, q).unwrap();
+            assert(h.nodes() - count < 100usize);
+        }
+        assert(q.len() == 24178516392292583494123520u128);
+        let branch = q;
+        var trace = 0u64;
+        for i in 0usize..48usize {
+            trace = trace *% 17u64 +% h.get<h.ref>(q, false).unwrap().as(u64);
+            q = h.pop<h.ref>(q, false).unwrap();
+            assert(h.get<h.ref>(q, true) == 20usize);
+        }
+        assert(h.verify_invariants());
+        assert(h.get<h.ref>(branch, false) == 1usize and old.len() == 20u128);
+        trace
+    }
+}
+
+pub fn run() -> u64 {
+    assert(Type.size_of(?Color) == Type.size_of(Color));
+    let storage = scratch_bytes(2097152usize);
+    assert(check_allocators(Fixture, storage.as_slice()).unwrap() > 0usize);
+    assert(check_oracle(Versions, Copies, Change, u64, .seed = 16u64, .label = "DS-16").unwrap() matches null);
+    let value: u64 = Fixture.run();
+    assert(value == EXPECTED);
+    value
+}
+
+test doubling {
+    assert(run() == EXPECTED);
+}
+
+struct Change {
+    a: usize,
+    b: usize,
+    slot: usize,
+    x: usize,
+    right: bool,
+    op: usize,
+}
+
+impl Draw for Change {
+    fn draw() -> #Random !TestErr Self {
+        Self {
+            a: (Random()# % 8u64).as(usize),
+            b: (Random()# % 8u64).as(usize),
+            slot: (Random()# % 8u64).as(usize),
+            x: (Random()# % 100u64).as(usize),
+            right: Random()# % 2u64 == 1u64,
+            op: (Random()# % 7u64).as(usize),
+        }
+    }
+}
+
+impl Change {
+    fn action(*self, n: usize, m: usize) -> usize {
+        return 1usize while n == 0usize;
+        return 0usize while n >= 96usize;
+        if self.op.* <= 1usize and n + m <= 96usize { 2usize } else { self.op.* % 2usize }
+    }
+}
+
+struct Root {
+    chain: Chain,
+    n: usize,
+}
+
+derive Clone, Copy for Root;
+
+struct Versions {
+    h: DequeArena,
+    roots: Array<Root, 8>,
+}
+
+impl NaiveOracle<Change, u64> for Versions {
+    fn initial() -> Self {
+        let h = DequeArena.new(16384usize);
+        var c = Chain.zero();
+        for i in 0usize..12usize {
+            c = h.insert(c, true, i).unwrap();
+        }
+        Self { h: h, roots: Array<Root, 8>.from_repeat(Root { chain: c, n: 12usize }) }
+    }
+
+    fn apply(*self, k: *Change) -> u64 {
+        let a = self.roots[k.a.*].*;
+        let b = self.roots[k.b.*].*;
+        let mode = k.action(a.n, b.n);
+        let value: ?usize = if mode == 1usize { k.x.* } else { null }
+        let n = when {
+            mode == 2usize => a.n + b.n,
+            mode == 1usize => a.n + 1usize,
+            else => a.n - 1usize,
+        }
+        let c = self.h.update(a.chain, b.chain, k.right.*, value, mode == 2usize).unwrap();
+        self.roots[k.slot.*].* = Root { chain: c, n: n }
+        self.h.trace(c, k.right.*)
+    }
+
+    fn verify_invariants(*self) -> bool = self.h.verify_invariants();
+}
+
+struct Flat {
+    n: usize,
+    a: Array<usize, 96>,
+}
+
+derive Clone, Copy for Flat;
+
+struct Copies {
+    slots: Array<Flat, 8>,
+}
+
+impl NaiveOracle<Change, u64> for Copies {
+    fn initial() -> Self {
+        var f = Flat { n: 12usize, a: Array<usize, 96>.from_repeat(0usize) }
+        for i in 0usize..12usize {
+            f.a[i].* = i;
+        }
+        Self { slots: Array<Flat, 8>.from_repeat(f) }
+    }
+
+    fn apply(*self, k: *Change) -> u64 {
+        let a = self.slots[k.a.*].*;
+        let b = self.slots[k.b.*].*;
+        let mode = k.action(a.n, b.n);
+        var copy = a;
+        if mode == 2usize {
+            for i in 0usize..b.n {
+                copy.a[a.n + i].* = b.a[i].*;
+            }
+            copy.n += b.n;
+        } else if mode == 1usize {
+            if k.right.* {
+                copy.a[a.n].* = k.x.*;
+            } else {
+                for i in 0usize..a.n {
+                    copy.a[i + 1usize].* = a.a[i].*;
+                }
+                copy.a[0usize].* = k.x.*;
+            }
+            copy.n += 1usize;
+        } else {
+            copy.n -= 1usize;
+            if not k.right.* {
+                for i in 0usize..copy.n {
+                    copy.a[i].* = a.a[i + 1usize].*;
+                }
+            }
+        }
+        self.slots[k.slot.*].* = copy;
+        var digest = 1u64;
+        for i in 0usize..copy.n {
+            let j = if k.right.* { copy.n - 1usize - i } else { i }
+            digest = digest *% 131u64 +% copy.a[j].*.as(u64);
+        }
+        digest
+    }
+
+    fn verify_invariants(*self) -> bool {
+        for i in 0usize..8usize {
+            return false while self.slots[i].n.* > 96usize;
+        }
+        true
+    }
+}
+
+test long_seams {
+    let h = DequeArena.new(131072usize);
+    var q = h.empty<h.ref>();
+    for i in 0usize..21usize {
+        q = h.push<h.ref>(q, i, true).unwrap();
+    }
+    let base = q;
+    for i in 0usize..240usize {
+        q = if i % 2usize == 0usize { h.catenate<h.ref>(base, q).unwrap() } else { h.catenate<h.ref>(q, base).unwrap() }
+    }
+    var a = 0usize;
+    var b = 5061usize;
+    while a < b {
+        let right = (b - a) % 7usize < 3usize;
+        let x = h.get<h.ref>(q, right).unwrap();
+        if right {
+            b -= 1usize;
+            assert(x == b % 21usize);
+        } else {
+            assert(x == a % 21usize);
+            a += 1usize;
+        }
+        q = h.pop<h.ref>(q, right).unwrap();
+    }
+    assert(q.len() == 0u128 and h.get<h.ref>(q, true) == null);
+    assert(h.pop<h.ref>(q, false) matches error CatenateErr.Empty);
+    assert(h.verify_invariants());
+}
+
+test overflow_and_space {
+    let h = DequeArena.new(16384usize);
+    var q = h.push<h.ref>(h.empty<h.ref>(), 42usize, false).unwrap();
+    for i in 0usize..127usize {
+        q = h.catenate<h.ref>(q, q).unwrap();
+    }
+    assert(h.catenate<h.ref>(q, q) matches error CatenateErr.Overflow);
+    assert(h.get<h.ref>(q, true) == 42usize);
+    let tiny = DequeArena.new(6usize);
+    var z = tiny.empty<tiny.ref>();
+    for i in 0usize..5usize {
+        z = tiny.push<tiny.ref>(z, i, true).unwrap();
+    }
+    let n = tiny.nodes();
+    assert(tiny.push<tiny.ref>(z, 0usize, false) matches error CatenateErr.Full);
+    assert(tiny.nodes() == n and tiny.get<tiny.ref>(z, true) == 4usize);
+    assert(tiny.pop<tiny.ref>(z, true).unwrap().len() == 4u128);
+}
+
+test repeated_crossings {
+    let h = DequeArena.new(196608usize);
+    var q = h.empty<h.ref>();
+    for i in 0usize..13usize {
+        q = h.push<h.ref>(q, i, true).unwrap();
+    }
+    for i in 0usize..65usize {
+        q = h.catenate<h.ref>(q, q).unwrap();
+    }
+    var left = 0usize;
+    var right = 0usize;
+    for i in 0usize..7000usize {
+        let side = i % 17usize < 8usize;
+        let x = h.get<h.ref>(q, side).unwrap();
+        if side {
+            assert(x == 12usize - right % 13usize);
+            right += 1usize;
+        } else {
+            assert(x == left % 13usize);
+            left += 1usize;
+        }
+        q = h.pop<h.ref>(q, side).unwrap();
+    }
+    assert(h.verify_invariants());
+}

@@ -1,0 +1,758 @@
+pub use suite.{EXPECTED, run}
+use soa_kit.{SoaRecord, SoaVec}
+use std.mem.Id;
+use std.prelude.*;
+
+pub enum CatenateErr {
+    Full,
+    Overflow,
+    Empty,
+}
+
+derive Clone, Copy, Eq, Debug for CatenateErr;
+
+^attrs.layout.base_type(u8)
+^attrs.layout.width(8)
+^attrs.layout.discrete_tag
+enum Color {
+    red = 0,
+    yellow = 1,
+    green = 2,
+}
+
+derive Clone, Copy, Eq for Color;
+
+-- A path holds an optional spine of yellow packets and a separately
+-- addressable tail. Replacing the tail never copies the spine.
+struct Path {
+    body: usize,
+    tail: usize,
+}
+
+derive Clone, Copy for Path;
+
+impl Path {
+    fn end() -> Self = Self { body: 0usize, tail: 0usize }
+    fn empty(self) -> bool = self.tail == 0usize;
+}
+
+struct Pair {
+    lo: usize,
+    hi: usize,
+}
+
+derive Clone, Copy for Pair;
+
+impl Pair {
+    fn at(self, right: bool) -> usize = if right { self.hi } else { self.lo }
+}
+
+struct Digit {
+    n: usize,
+    a: Array<usize, 5>,
+}
+
+derive Clone, Copy for Digit;
+
+impl Digit {
+    fn blank() -> Self = Self { n: 0usize, a: Array<usize, 5>.from_repeat(0usize) }
+    fn end(*self, right: bool) -> usize = if right { self.a[self.n.* - 1usize].* } else { self.a[0usize].* }
+
+    fn put(*self, x: usize, right: bool) {
+        let n = self.n.*;
+        if right {
+            self.a[n].* = x;
+        } else {
+            for j in 0usize..n {
+                self.a[n - j].* = self.a[n - j - 1usize].*;
+            }
+            self.a[0usize].* = x;
+        }
+        self.n.* += 1usize;
+    }
+
+    fn take(*self, right: bool) -> usize {
+        let x = self.end(right);
+        self.n.* -= 1usize;
+        if not right {
+            for j in 0usize..self.n.* {
+                self.a[j].* = self.a[j + 1usize].*;
+            }
+        }
+        x
+    }
+
+    fn color(self) -> Color =
+        when {
+            self.n == 0usize or self.n == 5usize => .red,
+            self.n == 1usize or self.n == 4usize => .yellow,
+            else => .green,
+        }
+}
+
+struct Shift {
+    digit: Digit,
+    child: Digit,
+}
+
+struct Changed {
+    buffer: Buffer,
+    value: usize,
+}
+
+struct Level {
+    p: Digit,
+    s: Digit,
+    child: Path,
+}
+
+derive Clone, Copy for Level;
+
+impl Level {
+    fn blank() -> Self = Self { p: Digit.blank(), s: Digit.blank(), child: Path.end() }
+
+    fn color(self) -> Color {
+        return .green while self.child.empty() and self.child.body == 0usize;
+        let a = self.p.color();
+        let b = self.s.color();
+        return .red while a == .red or b == .red;
+        return .yellow while a == .yellow or b == .yellow;
+        .green
+    }
+}
+
+struct Buffer {
+    n: usize,
+    root: Path,
+}
+
+derive Clone, Copy for Buffer;
+
+impl Buffer {
+    fn blank() -> Self = Self { n: 0usize, root: Path.end() }
+}
+
+struct Chain {
+    l: Path,
+    r: Path,
+}
+
+derive Clone, Copy for Chain;
+
+impl Chain {
+    fn zero() -> Self = Self { l: Path.end(), r: Path.end() }
+    fn one(t: Path) -> Self = Self { l: t, r: Path.end() }
+    fn two(self) -> bool = not self.r.empty();
+    fn empty(self) -> bool = self.l.empty();
+    fn side(self, right: bool) -> Path = if right and self.two() { self.r } else { self.l }
+
+    fn set(*self, right: bool, x: Path) {
+        if right and self.*.two() {
+            self.r.* = x;
+        } else {
+            self.l.* = x;
+        }
+    }
+}
+
+-- Between ranks, buffers contain indices of stored triples. Ordinary
+-- triples instead use the child path as part of their packet.
+struct Triple {
+    p: Buffer,
+    s: Buffer,
+    child: Chain,
+    color: Color,
+    turn: bool,
+}
+
+derive Clone, Copy, SoaRecord for Triple;
+
+enum Form {
+    single,
+    deep,
+}
+
+derive Clone, Copy, Eq for Form;
+
+pure comptime fn Payload(tag: Symbol) -> Type {
+    tag match {
+        .single => Buffer,
+        .deep => Chain,
+        _ => NoReturn,
+    }
+}
+
+impl VariantPatternView for Triple {
+    assoc Tag: Type = Form;
+    assoc View: pure comptime fn(Symbol) -> Type = Payload;
+
+    fn variant_pattern_view_tag(*self) -> Form = if self.s.n.* == 0usize { .single } else { .deep }
+
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
+        inline if tag == .single { self.p.* } else { self.child.* }
+    }
+}
+
+-- The tag and fields refer to the same immutable copied row.
+unsafe impl StableVariantPatternView for Triple {}
+
+impl Triple {
+    fn simple(b: Buffer) -> Self = Self { p: b, s: Buffer.blank(), child: Chain.zero(), color: .green, turn: false }
+    fn deep(a: Buffer, c: Chain, b: Buffer) -> Self = Self { p: a, s: b, child: c, color: .green, turn: false }
+    fn side(self, right: bool) -> Buffer = if right and self.s.n != 0usize { self.s } else { self.p }
+
+    fn set(*self, right: bool, b: Buffer) {
+        if right and self.s.n.* != 0usize {
+            self.s.* = b;
+        } else {
+            self.p.* = b;
+        }
+    }
+
+    fn limit(self) -> usize {
+        return self.s.n while self.p.n == 2usize;
+        return self.p.n while self.s.n == 2usize;
+        self.p.n.min(self.s.n)
+    }
+
+    fn recolor(*self) {
+        let n = self.*.limit();
+        if self.child.*.empty() or n >= 8usize {
+            self.color.* = .green;
+            self.turn.* = false;
+        } else if n == 5usize {
+            self.color.* = .red;
+            self.turn.* = false;
+        } else {
+            self.color.* = .yellow;
+            self.turn.* = n == 6usize;
+        }
+    }
+}
+
+pub struct Catenable where T, quote owner: *T {
+    private chain: Chain,
+    private count: u128,
+}
+
+impl Clone for Catenable<T, owner> where T, quote owner: *T {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for Catenable<T, owner> where T, quote owner: *T {}
+
+impl Catenable<T, owner> where T, quote owner: *T {
+    pub fn len(self) -> u128 = self.count;
+}
+
+pub struct DequeArena
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private used_pairs: usize,
+    private used_levels: usize,
+    private pairs: Vec<Pair, .A = A, .allocator = allocator>,
+    private levels: Vec<Level, .A = A, .allocator = allocator>,
+    private rows: SoaVec<Triple, .A = A, .allocator = allocator>,
+}
+
+impl DequeArena<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn new(capacity: usize) -> !DecideAllocErr(alloc) Self = deliver_alloc<alloc>(Self.try_new(capacity));
+
+    pub fn try_new(capacity: usize) -> !AllocErr Self {
+        let out = Self {
+            used_pairs: 0usize,
+            used_levels: 0usize,
+            pairs: Vec<Pair, .A = A, .allocator = alloc>.try_with_capacity(capacity)!,
+            levels: Vec<Level, .A = A, .allocator = alloc>.try_with_capacity(capacity)!,
+            rows: SoaVec<Triple, .A = A, .allocator = alloc>.try_with_capacity(capacity)!,
+        }
+        for i in 0usize..capacity {
+            out.pairs.try_push(Pair { lo: 0usize, hi: 0usize })!;
+            out.levels.try_push(Level.blank())!;
+        }
+        out
+    }
+
+    pub fn nodes(*self) -> usize = self.used_levels.* + self.rows.len() + self.used_pairs.*;
+
+    fn pair(*self, lo: usize, hi: usize) -> !CatenateErr usize {
+        return error CatenateErr.Full while self.used_pairs.* == self.pairs.len();
+        self.pairs[self.used_pairs.*].* = Pair { lo: lo, hi: hi }
+        self.used_pairs.* += 1usize;
+        self.used_pairs.*
+    }
+
+    fn level(*self, x: Level) -> !CatenateErr usize {
+        return error CatenateErr.Full while self.used_levels.* == self.levels.len();
+        self.levels[self.used_levels.*].* = x;
+        self.used_levels.* += 1usize;
+        self.used_levels.*
+    }
+
+    fn row(*self, x: Triple) -> !CatenateErr usize {
+        return error CatenateErr.Full while self.rows.len() == self.rows.capacity();
+        self.rows.try_push(x).unwrap();
+        self.rows.len()
+    }
+
+    fn triple(*self, t: usize) -> Triple = self.rows.get(t - 1usize).unwrap();
+
+    fn unpack(*self, path: Path) -> Level {
+        return self.levels[path.tail - 1usize].* while path.body == 0usize;
+        var t = self.levels[path.body - 1usize].*;
+        t.child.tail = path.tail;
+        t
+    }
+
+    fn pack(*self, t: Level) -> !CatenateErr Path {
+        if t.color() == .yellow {
+            return Path { body: self.level(t)!, tail: t.child.tail }
+        }
+        Path { body: 0usize, tail: self.level(t)! }
+    }
+
+    fn build(*self, a: *Array<usize, 20>, n: usize) -> !CatenateErr Path {
+        var t = Level.blank();
+        if n <= 5usize {
+            for i in 0usize..n {
+                t.p.put(a[i].*, true);
+            }
+        } else {
+            let r = 2usize + n % 2usize;
+            for i in 0usize..2usize {
+                t.p.put(a[i].*, true);
+            }
+            for i in (n - r)..n {
+                t.s.put(a[i].*, true);
+            }
+            var rest = Array<usize, 20>.from_repeat(0usize);
+            let m = (n - r - 2usize) / 2usize;
+            for i in 0usize..m {
+                let j = 2usize + i * 2usize;
+                rest[i].* = self.pair(a[j].*, a[j + 1usize].*)!;
+            }
+            t.child = self.build(rest.ref, m)!;
+        }
+        self.pack(t)
+    }
+
+    fn adjust(*self, top: Digit, below: Digit, right: bool) -> !CatenateErr Shift {
+        var d = top;
+        var c = below;
+        if d.n < 2usize {
+            let pair = self.pairs[c.take(right) - 1usize].*;
+            d.put(pair.at(right), not right);
+            d.put(pair.at(not right), not right);
+        } else if d.n > 3usize {
+            let a = d.take(not right);
+            let b = d.take(not right);
+            let k = if right { self.pair(a, b)! } else { self.pair(b, a)! }
+            c.put(k, right);
+        }
+        Shift { digit: d, child: c }
+    }
+
+    fn normalize(*self, path: Path) -> !CatenateErr Path {
+        var top = self.levels[path.tail - 1usize].*;
+        return path while top.color() == .green;
+        var child = self.unpack(top.child);
+        var result = path;
+        if child.child.empty() {
+            var a = Array<usize, 20>.from_repeat(0usize);
+            for i in 0usize..top.p.n {
+                a[i].* = top.p.a[i].*;
+            }
+            var n = top.p.n;
+            for i in 0usize..child.p.n {
+                let x = self.pairs[child.p.a[i].* - 1usize].*;
+                a[n].* = x.lo;
+                a[n + 1usize].* = x.hi;
+                n += 2usize;
+            }
+            for i in 0usize..top.s.n {
+                a[n + i].* = top.s.a[i].*;
+            }
+            result.tail = self.build(a.ref, n + top.s.n)!.tail;
+        } else {
+            let p = self.adjust(top.p, child.p, false)!;
+            top.p = p.digit;
+            child.p = p.child;
+            let s = self.adjust(top.s, child.s, true)!;
+            top.s = s.digit;
+            child.s = s.child;
+            top.child = self.pack(child)!;
+            result.tail = self.level(top)!;
+        }
+        result
+    }
+
+    fn peek(*self, b: Buffer, right: bool) -> usize {
+        let t = self.unpack(b.root);
+        if t.child.empty() or not right { t.p.end(right) } else { t.s.end(true) }
+    }
+
+    fn modify(*self, input: Buffer, right: bool, x: ?usize) -> !CatenateErr Changed {
+        var b = input;
+        var t = if b.n == 0usize { Level.blank() } else { self.unpack(b.root) }
+        var out = 0usize;
+        if x matches _? {
+            let v = x.unwrap();
+            b.n += 1usize;
+            if t.child.empty() and t.p.n == 5usize {
+                var a = Array<usize, 20>.from_repeat(0usize);
+                let start = if right { 0usize } else { 1usize }
+                for i in 0usize..5usize {
+                    a[start + i].* = t.p.a[i].*;
+                }
+                a[if right { 5usize } else { 0usize }].* = v;
+                b.root = self.build(a.ref, 6usize)!;
+                return Changed { buffer: b, value: out }
+            }
+            if t.child.empty() or not right {
+                t.p.put(v, right);
+            } else {
+                t.s.put(v, true);
+            }
+        } else {
+            b.n -= 1usize;
+            out = if t.child.empty() or not right { t.p.take(right) } else { t.s.take(true) }
+        }
+        b.root = self.normalize(self.pack(t)!)!;
+        Changed { buffer: b, value: out }
+    }
+
+    -- Join buffers by shifting only the bounded, smaller side.
+    fn meld(*self, a: Buffer, b: Buffer) -> !CatenateErr Buffer {
+        let right = a.n >= b.n;
+        var small = if right { b } else { a }
+        var large = if right { a } else { b }
+        assert(small.n <= 9usize);
+        while small.n != 0usize {
+            let change = self.modify(small, not right, null)!;
+            small = change.buffer;
+            let x = change.value;
+            large = self.modify(large, right, x)!.buffer;
+        }
+        large
+    }
+
+    fn expose(*self, path: Path) -> Triple {
+        return self.triple(path.tail) while path.body == 0usize;
+        var t = self.triple(path.body);
+        var link = t.child.side(t.turn);
+        link.tail = path.tail;
+        t.child.set(t.turn, link);
+        t
+    }
+
+    fn seal(*self, t: Triple) -> !CatenateErr Path {
+        if t.color == .yellow {
+            return Path { body: self.row(t)!, tail: t.child.side(t.turn).tail }
+        }
+        Path { body: 0usize, tail: self.row(t)! }
+    }
+
+    fn simple(*self, b: Buffer) -> !CatenateErr Chain {
+        return Chain.zero() while b.n == 0usize;
+        Chain.one(self.seal(Triple.simple(b))!)
+    }
+
+    fn insert(*self, c: Chain, right: bool, v: usize) -> !CatenateErr Chain {
+        var d = c;
+        var t = if c.empty() { Triple.simple(Buffer.blank()) } else { self.expose(c.side(right)) }
+        var b = t.side(right);
+        b = self.modify(b, right, v)!.buffer;
+        t.set(right, b);
+        d.set(right, self.seal(t)!);
+        d
+    }
+
+    -- Convert the outer triple to a half. Its inner buffer contributes
+    -- exactly two items at the seam. The rest becomes one stored triple.
+    fn half(*self, c: Chain, right: bool) -> !CatenateErr Path {
+        var x = self.expose(c.side(right));
+        var y = self.expose(c.side(not right));
+        var cut = y.side(not right);
+        var seam = Buffer.blank();
+        for i in 0usize..2usize {
+            let change = self.modify(cut, not right, null)!;
+            cut = change.buffer;
+            let v = change.value;
+            seam = self.modify(seam, right, v)!.buffer;
+        }
+        if x.s.n == 0usize {
+            return self.seal(if right { Triple.deep(seam, Chain.zero(), cut) } else { Triple.deep(cut, Chain.zero(), seam) });
+        }
+        var packet = Triple.simple(cut);
+        if c.two() {
+            let bridge = self.meld(self.expose(c.l).s, self.expose(c.r).p)!;
+            packet = if right { Triple.deep(cut, y.child, bridge) } else { Triple.deep(bridge, y.child, cut) }
+        }
+        let fresh = x.child.empty();
+        x.child = self.insert(x.child, not right, self.row(packet)!)!;
+        x.set(not right, seam);
+        if fresh {
+            x.recolor();
+        }
+        self.seal(x)
+    }
+
+    fn tiny(*self, c: Chain) -> bool {
+        return false while c.two();
+        let t = self.expose(c.l);
+        t.s.n == 0usize and t.p.n < 10usize
+    }
+
+    fn link(*self, a: Chain, b: Chain) -> !CatenateErr Chain {
+        return b while a.empty();
+        return a while b.empty();
+        let right = self.tiny(b);
+        if right or self.tiny(a) {
+            var small = self.expose(if right { b.l } else { a.l }).p;
+            var c = if right { a } else { b }
+            while small.n > 0usize {
+                let change = self.modify(small, not right, null)!;
+                small = change.buffer;
+                let item = change.value;
+                c = self.insert(c, right, item)!;
+            }
+            return c;
+        }
+        Chain { l: self.half(a, false)!, r: self.half(b, true)! }
+    }
+
+    -- Remove one or both outer items from a regular chain. A yellow head
+    -- switches its preferred child before it can become red. This leaves
+    -- both child paths green whenever we create a red tail.
+    fn remove(*self, c: Chain, left: bool, right: bool) -> !CatenateErr Chain {
+        var a = self.expose(c.l);
+        if not c.two() {
+            if a.s.n == 0usize {
+                if left {
+                    a.p = self.modify(a.p, false, null)!.buffer;
+                }
+                if right {
+                    a.p = self.modify(a.p, true, null)!.buffer;
+                }
+                return self.simple(a.p);
+            }
+            if left {
+                a.p = self.modify(a.p, false, null)!.buffer;
+            }
+            if right {
+                a.s = self.modify(a.s, true, null)!.buffer;
+            }
+            if a.child.empty() and a.limit() < 5usize {
+                return self.simple(self.meld(a.p, a.s)!);
+            }
+            a.recolor();
+            return Chain.one(self.seal(a)!);
+        }
+        var b = self.expose(c.r);
+        if left {
+            a.p = self.modify(a.p, false, null)!.buffer;
+        }
+        if right {
+            b.s = self.modify(b.s, true, null)!.buffer;
+        }
+        if a.p.n < 5usize or b.s.n < 5usize {
+            let bridge = self.meld(a.s, b.p)!;
+            if a.p.n < 5usize {
+                b.p = self.meld(a.p, bridge)!;
+            } else {
+                a.s = self.meld(bridge, b.s)!;
+                b = a;
+            }
+            if b.child.empty() and b.limit() < 5usize {
+                return self.simple(self.meld(b.p, b.s)!);
+            }
+            b.recolor();
+            return Chain.one(self.seal(b)!);
+        }
+        a.recolor();
+        b.recolor();
+        Chain { l: self.seal(a)!, r: self.seal(b)! }
+    }
+
+    fn end(*self, c: Chain, right: bool) -> usize = self.peek(self.expose(c.side(right)).side(right), right);
+
+    -- Expand one stored triple into a deficient digit. The inner buffer
+    -- of a compound is reinserted as a small stored triple.
+    fn borrow(*self, input: Triple, packet: Triple, right: bool) -> !CatenateErr Triple {
+        var x = input;
+        let side = packet.side(right);
+        if right {
+            x.s = self.meld(side, x.s)!;
+        } else {
+            x.p = self.meld(x.p, side)!;
+        }
+        if packet.s.n != 0usize {
+            let k = self.row(Triple.simple(packet.side(not right)))!;
+            let remaining = self.insert(x.child, right, k)!;
+            x.child = if right { self.link(remaining, packet.child)! } else { self.link(packet.child, remaining)! }
+        }
+        x
+    }
+
+    fn repair(*self, path: Path) -> !CatenateErr Path {
+        var x = self.triple(path.tail);
+        return path while x.color == .green;
+        let left = x.p.n != 2usize and x.p.n < 8usize;
+        let right = x.s.n != 2usize and x.s.n < 8usize;
+        let c = x.child;
+        let head = self.expose(c.l);
+        let first = self.triple(self.end(c, false));
+        let last = self.triple(self.end(c, true));
+        if left and right and head.s.n == 0usize and head.p.n == 1usize {
+            x.p = self.meld(x.p, first.p)!;
+            if first.s.n == 0usize {
+                x = Triple.simple(self.meld(x.p, x.s)!);
+            } else {
+                x.s = self.meld(first.s, x.s)!;
+                x.child = first.child;
+            }
+        } else {
+            x.child = self.remove(c, left, right)!;
+            if left {
+                x = self.borrow(x, first, false)!;
+            }
+            if right {
+                x = self.borrow(x, last, true)!;
+            }
+        }
+        x.color = .green;
+        x.turn = false;
+        Path { body: path.body, tail: self.row(x)! }
+    }
+
+    fn publish(*self, c: Chain) -> !CatenateErr Chain {
+        return c while c.empty();
+        let p = self.repair(c.l)!;
+        if c.two() { Chain { l: p, r: self.repair(c.r)! } } else { Chain.one(p) }
+    }
+
+    fn attempt(*self, c: Chain, d: Chain, right: bool, value: ?usize, join: bool) -> !CatenateErr Chain {
+        if join {
+            return self.publish(self.link(c, d)!);
+        }
+        let k? = value else {
+            return error CatenateErr.Empty while c.empty();
+            return self.publish(self.remove(c, not right, right)!);
+        }
+        self.insert(c, right, k)
+    }
+
+    fn update(*self, c: Chain, d: Chain, right: bool, value: ?usize, join: bool) -> !CatenateErr Chain {
+        let n = self.rows.len();
+        let m = self.used_levels.*;
+        let k = self.used_pairs.*;
+        self.attempt(c, d, right, value, join)! {
+            _ as reason => {
+                self.rows.truncate(n);
+                self.used_levels.* = m;
+                self.used_pairs.* = k;
+                return error reason;
+            },
+        }
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        for i in 0usize..self.used_levels.* {
+            let l = self.levels[i].*;
+            return false while l.p.n > 5usize or l.s.n > 5usize;
+            return false while l.child.tail > i or l.child.body > i;
+            if l.color() == .red {
+                return false while self.levels[l.child.tail - 1usize].*.color() != .green;
+            }
+        }
+        for i in 0usize..self.rows.len() {
+            let t = self.triple(i + 1usize);
+            return false while t.child.l.tail > i or t.child.l.body > i or t.child.r.tail > i or t.child.r.body > i;
+            t match {
+                .single(b) => {
+                    return false while b.n == 0usize or not t.child.empty();
+                },
+                .deep(c) => {
+                    return false while t.p.n < 2usize or t.s.n < 2usize;
+                    if t.color == .red {
+                        return false while t.limit() < 5usize or c.empty();
+                        return false while self.triple(c.l.tail).color != .green;
+                        return false while c.two() and self.triple(c.r.tail).color != .green;
+                    }
+                    if t.color == .yellow {
+                        return false while c.empty() or t.limit() < 6usize;
+                        return false while t.turn and c.two() and self.triple(c.l.tail).color != .green;
+                    }
+                },
+            }
+        }
+        true
+    }
+
+    pub fn empty(*self) -> Catenable<Self, owner>
+    where
+        quote owner: *DequeArena<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        Catenable<Self, owner> { chain: Chain.zero(), count: 0u128 }
+    }
+
+    pub fn get(*self, q: Catenable<Self, owner>, right: bool) -> ?usize
+    where
+        quote owner: *DequeArena<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        return null while q.count == 0u128;
+        self.end(q.chain, right)
+    }
+
+    pub fn push(*self, q: Catenable<Self, owner>, x: usize, right: bool) -> !CatenateErr Catenable<Self, owner>
+    where
+        quote owner: *DequeArena<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        return error CatenateErr.Overflow while q.count == u128.MAX;
+        let c = self.update(q.chain, Chain.zero(), right, x, false)!;
+        Catenable<Self, owner> { chain: c, count: q.count + 1u128 }
+    }
+
+    pub fn pop(*self, q: Catenable<Self, owner>, right: bool) -> !CatenateErr Catenable<Self, owner>
+    where
+        quote owner: *DequeArena<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        let c = self.update(q.chain, Chain.zero(), right, null, false)!;
+        Catenable<Self, owner> { chain: c, count: q.count - 1u128 }
+    }
+
+    pub fn catenate(*self, q: Catenable<Self, owner>, d: Catenable<Self, owner>) -> !CatenateErr Catenable<Self, owner>
+    where
+        quote owner: *DequeArena<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        return error CatenateErr.Overflow while u128.MAX - q.count < d.count;
+        let c = self.update(q.chain, d.chain, false, null, true)!;
+        Catenable<Self, owner> { chain: c, count: q.count + d.count }
+    }
+
+    -- Exercise every element through the public representation, then
+    -- reclaim only the temporary versions that never escaped this trace.
+    fn trace(*self, root: Chain, right: bool) -> u64 {
+        let n = self.rows.len();
+        let m = self.used_levels.*;
+        let k = self.used_pairs.*;
+        var c = root;
+        var digest = 1u64;
+        while not c.empty() {
+            digest = digest *% 131u64 +% self.end(c, right).as(u64);
+            c = self.update(c, Chain.zero(), right, null, false).unwrap();
+        }
+        self.rows.truncate(n);
+        self.used_levels.* = m;
+        self.used_pairs.* = k;
+        digest
+    }
+}
