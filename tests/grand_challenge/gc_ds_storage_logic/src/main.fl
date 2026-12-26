@@ -1,5 +1,6 @@
 pub use ds_45.{BufferedTree, Change, MergeDelta, PageErr, PageFrame, PageHandle}
 use ds_46;
+pub use ds_47.{Fingerprint, StaticErr, StaticIndex, keyword_seed, keyword_slot}
 pub use ds_48.{Assignments, Diagram, DiagramErr, Edge, Operation, on_assignment}
 pub use ds_49.{Applied, Slotted, SlottedErr, Speculation}
 pub use ds_50.{Binding, Database, Datalog, Fact, Pattern, Rule, Term, on_tuple, term}
@@ -10,6 +11,8 @@ pub fn main() -> i32 {
     report_word("DS-45", BUFFERED, ds_45.run());
     const EXPECTED: Digest256 = expected_digest([ds_46.EXPECTED]);
     report_word("DS-46", EXPECTED, ds_46.run());
+    const HASH: Digest256 = expected_digest([ds_47.EXPECTED]);
+    report_word("DS-47", HASH, ds_47.run());
     const DIAGRAMS: Digest256 = expected_digest([ds_48.EXPECTED]);
     report_word("DS-48", DIAGRAMS, ds_48.run());
     const SLOTS: Digest256 = expected_digest([ds_49.EXPECTED]);

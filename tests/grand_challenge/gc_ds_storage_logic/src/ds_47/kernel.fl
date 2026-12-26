@@ -1,0 +1,271 @@
+use meta;
+use std.prelude.*;
+
+-- In each pair the template owns the complete algorithm. Only the
+-- integer index type, table storage and phase-local calls differ.
+define mix(xor) {
+    var z = key +% (0x9e3779b97f4a7c15u64 *% seed);
+    z = $xor(z, z / 1073741824u64) *% 0xbf58476d1ce4e5b9u64;
+    z = $xor(z, z / 134217728u64) *% 0x94d049bb133111ebu64;
+    $xor(z, z / 2147483648u64)
+}
+
+pure comptime fn frozen_hash(key: u64, seed: u64) -> u64 {
+    $mix(meta.math.bit_xor<u64>)
+}
+
+pure fn hash(key: u64, seed: u64) -> u64 {
+    $mix(builtin.math.bit_xor<u64>)
+}
+
+struct Triangle {
+    a: usize,
+    b: usize,
+    c: usize,
+    fp: u64,
+}
+
+derive Clone, Copy for Triangle;
+
+define endpoints(h) {
+    let m = $h(key, seed);
+    let start = (m % (segments - 2usize).as(u64)).as(usize);
+    let size = length.as(u64);
+    let x = $h(m, 7u64);
+    let y = $h(m, 11u64);
+    Triangle {
+        a: start * length + (x % size).as(usize),
+        b: (start + 1usize) * length + (x / 4294967296u64 % size).as(usize),
+        c: (start + 2usize) * length + (y % size).as(usize),
+        fp: y / 4294967296u64 % 65536u64,
+    }
+}
+
+pure comptime fn frozen_edge(key: u64, seed: u64, length: usize, segments: usize) -> Triangle {
+    $endpoints(frozen_hash)
+}
+
+pure fn edge(key: u64, seed: u64, length: usize, segments: usize) -> Triangle {
+    $endpoints(hash)
+}
+
+struct Tape {
+    cells: Slice<u64>,
+}
+
+impl Tape {
+    fn get(*self, i: usize) -> ?u64 = self.cells[i].*;
+
+    fn set(*self, i: usize, x: u64) -> ?u64 {
+        let old = self.cells[i].*;
+        self.cells[i].* = x;
+        old
+    }
+}
+
+-- One XOR of live edge ordinals per vertex suffices. Queue a vertex
+-- only when its degree first reaches one. The reverse traversal assigns
+-- exactly the pivot cell, after every other incident cell is known.
+define peel(Index, triangle, xor) {
+    let n = keys.len().as(usize);
+    let m = length * segments;
+    let stack = 3usize * m;
+    let values = stack + 2usize * n;
+    for trial in 1u64..257u64 {
+        for i in 0usize..(2usize * m) {
+            let _ = t.set(i.as($Index), 0u64).unwrap();
+        }
+        for i in 0usize..n {
+            let e = $triangle(keys.get(i.as($Index)).unwrap(), trial, length, segments);
+            for j in 0usize..3usize {
+                let v = if j == 0usize { e.a } else if j == 1usize { e.b } else { e.c }
+                let d = t.get(v.as($Index)).unwrap();
+                let x = t.get((m + v).as($Index)).unwrap();
+                let _ = t.set(v.as($Index), d + 1u64).unwrap();
+                let _ = t.set((m + v).as($Index), $xor(x, i.as(u64))).unwrap();
+            }
+        }
+        var end = 0usize;
+        for i in 0usize..m {
+            if t.get(i.as($Index)).unwrap() == 1u64 {
+                let _ = t.set((2usize * m + end).as($Index), i.as(u64)).unwrap();
+                end += 1usize;
+            }
+        }
+        var k = 0usize;
+        var at = 0usize;
+        while at < end {
+            let pivot = t.get((2usize * m + at).as($Index)).unwrap().as(usize);
+            at += 1usize;
+            if t.get(pivot.as($Index)).unwrap() == 1u64 {
+                let i = t.get((m + pivot).as($Index)).unwrap().as(usize);
+                let _ = t.set((stack + k).as($Index), i.as(u64)).unwrap();
+                let _ = t.set((stack + n + k).as($Index), pivot.as(u64)).unwrap();
+                k += 1usize;
+                let e = $triangle(keys.get(i.as($Index)).unwrap(), trial, length, segments);
+                for j in 0usize..3usize {
+                    let v = if j == 0usize { e.a } else if j == 1usize { e.b } else { e.c }
+                    let d = t.get(v.as($Index)).unwrap() - 1u64;
+                    let x = t.get((m + v).as($Index)).unwrap();
+                    let _ = t.set(v.as($Index), d).unwrap();
+                    let _ = t.set((m + v).as($Index), $xor(x, i.as(u64))).unwrap();
+                    if d == 1u64 {
+                        let _ = t.set((2usize * m + end).as($Index), v.as(u64)).unwrap();
+                        end += 1usize;
+                    }
+                }
+            }
+        }
+        if k == n {
+            seed = trial;
+            for i in 0usize..m {
+                let _ = t.set((values + i).as($Index), 0u64).unwrap();
+            }
+            while k > 0usize {
+                k -= 1usize;
+                let i = t.get((stack + k).as($Index)).unwrap().as(usize);
+                let pivot = t.get((stack + n + k).as($Index)).unwrap().as(usize);
+                let e = $triangle(keys.get(i.as($Index)).unwrap(), trial, length, segments);
+                let a = t.get((values + e.a).as($Index)).unwrap();
+                let b = t.get((values + e.b).as($Index)).unwrap();
+                let c = t.get((values + e.c).as($Index)).unwrap();
+                let word = $xor($xor(a, b), $xor(c, e.fp));
+                let _ = t.set((values + pivot).as($Index), word).unwrap();
+            }
+            break;
+        }
+    }
+}
+
+pure comptime fn freeze_filter(keys: meta.List<u64>, length: usize, segments: usize) -> meta.List<u64> {
+    var t: meta.List<u64> = [];
+    for i in 0usize..(4usize * length * segments + 2usize * keys.len().as(usize)) {
+        t.push(0u64);
+    }
+    var seed = 0u64;
+    do { $peel(Integer, frozen_edge, meta.math.bit_xor<u64>) }
+    t.push(seed);
+    t
+}
+
+fn build_filter(keys: Slice<u64>, length: usize, segments: usize, cells: Slice<u64>) -> u64 {
+    let t = Tape { cells: cells }
+    var seed = 0u64;
+    do { $peel(usize, edge, builtin.math.bit_xor<u64>) }
+    seed
+}
+
+-- RecSplit divides a large bucket into balanced groups of 32, then
+-- performs one multiway split into leaves of at most eight keys.
+define split(Index, h, intersect, combine) {
+    let n = keys.len().as(usize);
+    let stack = 6usize * n;
+    let counters = 8usize * n;
+    for i in 0usize..n {
+        let _ = t.set(i.as($Index), keys.get(i.as($Index)).unwrap()).unwrap();
+    }
+    let _ = t.set(stack.as($Index), 0u64).unwrap();
+    let _ = t.set((stack + 1usize).as($Index), n.as(u64)).unwrap();
+    var top = 1usize;
+    while top > 0usize {
+        top -= 1usize;
+        let at = stack + top * 2usize;
+        let lo = t.get(at.as($Index)).unwrap().as(usize);
+        let m = t.get((at + 1usize).as($Index)).unwrap().as(usize);
+        let leaf = m <= 8usize;
+        let width = if leaf { 1usize } else if m <= 32usize { 8usize } else { ((m + 31usize) / 64usize) * 32usize }
+        let parts = if m > 32usize { 2usize } else { (m + width - 1usize) / width }
+        var found = 0u64;
+        for trial in 1u64..65537u64 {
+            var seen = 0u64;
+            for i in 0usize..parts {
+                if leaf { break; }
+                let _ = t.set((counters + i).as($Index), 0u64).unwrap();
+            }
+            var ok = true;
+            for j in 0usize..m {
+                let key = t.get((lo + j).as($Index)).unwrap();
+                let pos = ($h(key, trial) % m.as(u64)).as(usize);
+                if leaf {
+                    let mask = pos match {
+                        0usize => 1u64,
+                        1usize => 2u64,
+                        2usize => 4u64,
+                        3usize => 8u64,
+                        4usize => 16u64,
+                        5usize => 32u64,
+                        6usize => 64u64,
+                        _ => 128u64,
+                    }
+                    if $intersect(seen, mask) != 0u64 {
+                        ok = false;
+                        break;
+                    }
+                    seen = $combine(seen, mask);
+                    continue;
+                }
+                let part = if m > 32usize and pos >= width { 1usize } else { pos / width }
+                let base = width * part;
+                let limit = if part + 1usize == parts { m - base } else { width }
+                let used = t.get((counters + part).as($Index)).unwrap().as(usize);
+                if used == limit {
+                    ok = false;
+                    break;
+                }
+                let _ = t.set((counters + part).as($Index), (used + 1usize).as(u64)).unwrap();
+                let _ = t.set((n + lo + base + used).as($Index), key).unwrap();
+            }
+            if ok {
+                found = trial;
+                break;
+            }
+        }
+        if found == 0u64 {
+            records = 0usize;
+            break;
+        }
+        let _ = t.set((2usize * n + records).as($Index), found).unwrap();
+        let _ = t.set((4usize * n + records).as($Index), m.as(u64)).unwrap();
+        records += 1usize;
+        if leaf {
+            for j in lo..(lo + m) {
+                let key = t.get(j.as($Index)).unwrap();
+                let pos = ($h(key, found) % m.as(u64)).as(usize);
+                let _ = t.set((n + lo + pos).as($Index), key).unwrap();
+            }
+        }
+        for j in lo..(lo + m) {
+            let value = t.get((n + j).as($Index)).unwrap();
+            let _ = t.set(j.as($Index), value).unwrap();
+        }
+        if not leaf {
+            for i in 0usize..parts {
+                let part = parts - 1usize - i;
+                let base = part * width;
+                let size = if i == 0usize { m - base } else { width }
+                let target = stack + top * 2usize;
+                let _ = t.set(target.as($Index), (lo + base).as(u64)).unwrap();
+                let _ = t.set((target + 1usize).as($Index), size.as(u64)).unwrap();
+                top += 1usize;
+            }
+        }
+    }
+}
+
+pure comptime fn freeze_split(keys: meta.List<u64>) -> meta.List<u64> {
+    var t: meta.List<u64> = [];
+    for i in 0usize..(8usize * keys.len().as(usize) + 8usize) {
+        t.push(0u64);
+    }
+    var records = 0usize;
+    do { $split(Integer, frozen_hash, meta.math.bit_and<u64>, meta.math.bit_or<u64>) }
+    t.push(records.as(u64));
+    t
+}
+
+fn build_split(keys: Slice<u64>, cells: Slice<u64>) -> usize {
+    let t = Tape { cells: cells }
+    var records = 0usize;
+    do { $split(usize, hash, builtin.math.bit_and<u64>, builtin.math.bit_or<u64>) }
+    records
+}
