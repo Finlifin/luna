@@ -1,0 +1,9 @@
+use gc_ds_concurrent.LeftRight;
+use std.mem.SharedRef;
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let db = LeftRight<u64>.new(7u64);
+    let escaped: SharedRef<u64> = db.read(|view| view);
+    escaped.get().as(i32)
+}

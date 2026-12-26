@@ -42,6 +42,7 @@ class Case:
     package: str
     wave: int
     features: frozenset[str]
+    reject_escape: bool = False
 
     @property
     def source(self):
@@ -58,7 +59,10 @@ def catalog():
                 f"F{i:02}" for i in range(1, 15)
             }:
                 raise ValueError(f"invalid or duplicate catalog entry {key}")
-            cases[key] = Case(key, group, row["wave"], features)
+            escape = row.get("reject_escape", False)
+            if not isinstance(escape, bool) or (escape and "F06" not in features):
+                raise ValueError(f"invalid callback escape requirement for {key}")
+            cases[key] = Case(key, group, row["wave"], features, escape)
     if len(groups) != 17 or cases.keys() != ALL_IDS:
         raise ValueError("catalog must cover all 150 IDs across 17 packages")
     return cases
@@ -130,12 +134,38 @@ def check_linear_rejection(stage0, case, cache):
     return check_rejection(stage0, fixture, cache, "E7409", "must be consumed exactly once")
 
 
-def check_rejection(stage0, fixture, cache, expected, message):
+def rejection_log(stage0, fixture, cache):
     if not (fixture / "package.fl").is_file():
         raise ValueError(f"missing rejection fixture {fixture}")
     stdout, stderr = invoke(stage0, "check", fixture, "--sysroot", "library", "--cache-dir", cache,
                             expected_exit=1)
-    log = stderr + stdout.decode(errors="replace")
+    return stderr + stdout.decode(errors="replace")
+
+
+def check_escape_rejection(stage0, case, cache):
+    fixture = HERE / case.package / "reject" / (case.source.name + "_escape")
+    log = rejection_log(stage0, fixture, cache)
+    errors = re.split(r"(?=^\[E[0-9]+\])", log, flags=re.MULTILINE)[1:]
+    expected = {"E7306": ["cannot prove `nonescaping_args` for argument",
+                          "cannot prove callback satisfies `nonescaping_args(itself)`"],
+                "E7304": ["returning a view borrowed from parameter"]}
+    source = str(fixture / "src/main.fl")
+    codes = []
+    for error in errors:
+        title, _, body = error.partition("\n")
+        code = title[1:title.index("]")]
+        message = next((s for s in expected.get(code, ()) if s in title), None)
+        if not message or not re.search(re.escape(source) + r":\d+:\d+", body):
+            raise ValueError(f"unexpected escape diagnostic at {fixture}: {error[:1000]}")
+        expected[code].remove(message)
+        codes.append(code)
+    if any(expected.values()):
+        raise ValueError(f"missing callback escape diagnostics at {fixture}: {expected}")
+    return sorted(codes)
+
+
+def check_rejection(stage0, fixture, cache, expected, message):
+    log = rejection_log(stage0, fixture, cache)
     codes = re.findall(r"^\[(E[0-9]+)\]", log, re.MULTILINE)
     if (codes != [expected] or message not in log
             or str(fixture / "src/main.fl") not in log):
@@ -257,7 +287,7 @@ def main():
     missing = [c.key for c in selected if not (c.source / "mod.fl").is_file()]
     failures = []
     reports = []
-    tests, features, rejections, linear = {}, {}, {}, {}
+    tests, features, rejections, linear, escapes = {}, {}, {}, {}, {}
     if args.available:
         selected = [c for c in selected if c.key not in missing]
         print(f"Partial run: {len(selected)} selected, {len(missing)} not implemented", flush=True)
@@ -281,6 +311,8 @@ def main():
                 features[case.key] = check_features(stage0, case)
                 if "F02" in case.features:
                     rejections[case.key] = check_owner_rejection(stage0, case, cache)
+                if case.reject_escape:
+                    escapes[case.key] = check_escape_rejection(stage0, case, cache)
                 if "F07" in case.features:
                     linear[case.key] = check_linear_rejection(stage0, case, cache)
             except (OSError, ValueError) as exc:
@@ -316,7 +348,8 @@ def main():
     summary = {"compilers": compilers, "scope": args.scope, "partial": args.available or bool(args.case),
                "unimplemented": missing,
                "tests": tests, "features": features, "owner_rejections": rejections,
-               "linear_rejections": linear, "selected": [c.key for c in selected],
+               "linear_rejections": linear, "escape_rejections": escapes,
+               "selected": [c.key for c in selected],
                "reports": sorted(reports, key=lambda r: (r["package"], r["isa"], r["backend"])),
                "failures": sorted(failures)}
     (work / "matrix.json").write_text(json.dumps(summary, indent=2) + "\n")

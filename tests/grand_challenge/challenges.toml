@@ -54,7 +54,7 @@ DS-40 = { wave = 5, features = ["F03", "F05", "F07", "F14"] }  # Bw-Tree
 DS-41 = { wave = 5, features = ["F04", "F07", "F14"] }  # Kogan-Petrank 严格无等待 MPMC 队列
 DS-42 = { wave = 5, features = ["F07", "F14"] }  # Chase-Lev 工作窃取双端队列 + Morrison-Afek LCRQ 环形段队列
 DS-43 = { wave = 5, features = ["F04", "F07", "F14"] }  # Split-Ordered 无锁可扩展哈希表
-DS-44 = { wave = 5, features = ["F06", "F07", "F14"] }  # Seqlock + Left-Right 无等待读双实例同步容器
+DS-44 = { wave = 5, reject_escape = true, features = ["F06", "F07", "F14"] }  # Seqlock + Left-Right 无等待读双实例同步容器
 
 [gc_ds_storage_logic]
 DS-45 = { wave = 4, features = ["F04", "F05", "F08", "F09"] }  # Bε-Tree

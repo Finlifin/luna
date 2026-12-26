@@ -70,6 +70,26 @@ class MatrixTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     matrix.check_owner_rejection("s0", case, "cache")
 
+    def test_scoped_callback_cannot_return_a_borrow(self):
+        case = matrix.catalog()["DS-44"]
+        self.assertTrue(case.reject_escape)
+        source = matrix.HERE / case.package / "reject/ds_44_escape/src/main.fl"
+        lines = [
+            "[E7306] Error: cannot prove `nonescaping_args` for argument 2",
+            "[E7306] Error: cannot prove callback satisfies `nonescaping_args(itself)` refinement",
+            "[E7304] Error: cannot pass closure returning a view borrowed from parameter #0",
+        ]
+        log = "".join(f"{line}\n  ╭─[ {source}:7:35 ]\n" for line in lines)
+        with patch.object(matrix, "rejection_log", return_value=log) as read:
+            self.assertEqual(matrix.check_escape_rejection("s0", case, "cache"),
+                             ["E7304", "E7306", "E7306"])
+            for wrong in (log.replace("7304", "7301"), log.replace("itself", "other"),
+                          log.replace(str(source), "other.fl", 1), log + "[E2202] unrelated",
+                          log[:log.index("[E7304]")], log + log):
+                read.return_value = wrong
+                with self.assertRaises(ValueError):
+                    matrix.check_escape_rejection("s0", case, "cache")
+
     def test_unconsumed_linear_token_is_rejected(self):
         case = matrix.catalog()["DS-22"]
         source = matrix.HERE / case.package / "reject/ds_22_linear/src/main.fl"
@@ -180,8 +200,10 @@ class MatrixTests(unittest.TestCase):
         for key in keys:
             case = catalog[key]
             self.assertRegex(goldens[key], r"^[0-9a-f]{64}$")
-            for feature, suffix in (("F02", ""), ("F07", "_linear")):
-                if feature in case.features:
+            checks = (("F02" in case.features, ""), ("F07" in case.features, "_linear"),
+                      (case.reject_escape, "_escape"))
+            for required, suffix in checks:
+                if required:
                     root = matrix.HERE / case.package / "reject" / (case.source.name + suffix)
                     self.assertTrue((root / "package.fl").is_file(), key)
                     self.assertTrue((root / "src/main.fl").is_file(), key)

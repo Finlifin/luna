@@ -1,0 +1,58 @@
+use ds_44.LeftRight;
+use ds_44.oracle.{Edge, empty, traverse}
+use gc_harness.{AllocationCase, check_allocators, scratch_bytes}
+use std.prelude.*;
+
+-- Reachable vertex counts after appending each link of a path.
+pure comptime fn reference() -> u64 {
+    var result = 0u64;
+    for n in 2usize..9usize {
+        result = result * 10u64 + n.as(u64);
+    }
+    result
+}
+
+pub const EXPECTED: u64 = reference();
+
+fn evaluate() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let rows = empty<A, alloc>()!;
+    let db = LeftRight<Vec<u64, .A = A, .allocator = alloc>, .A = A, .allocator = alloc>.try_new(rows)!;
+    var value = 0u64;
+    for i in 0usize..7usize {
+        let edge = Edge { source: i, target: i + 1usize, present: true }
+        let writer = db.begin<db.ref>();
+        assert(db.stable_version() == null);
+        db.commit<db.ref>(writer, |graph| edge.apply(graph));
+        assert(db.stable_version().unwrap() == i.as(u64) + 1u64 and db.verify_invariants());
+        let seen: u64 = db.read(|view| traverse(view, 0usize));
+        value = value * 10u64 + seen.count_ones().as(u64);
+    }
+    value
+}
+
+struct Fixture {}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(evaluate<A, allocator>())
+    }
+}
+
+pub fn run() -> u64 {
+    let scratch = scratch_bytes(8192usize);
+    assert(check_allocators(Fixture, scratch.as_slice()).unwrap() > 0usize);
+    oracle.compare();
+    capture.measure();
+    let value: u64 = Fixture.run();
+    assert(value == EXPECTED);
+    value
+}
+
+test replicated_updates {
+    assert(run() == 2345678u64);
+}

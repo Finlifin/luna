@@ -23,6 +23,7 @@ Wave 1 至 5 分别有 25、27、37、37、24 项。只有已接线的包才列�
 | [分布式系统与虚拟机](gc_alg_distributed_vm/README.md) | ALG-091、ALG-092、ALG-093、ALG-094、ALG-095、ALG-098 |
 | [空间与区间结构](gc_ds_spatial/README.md) | DS-31、DS-35 |
 | [科学计算与连续优化](gc_alg_scientific/README.md) | ALG-048 |
+| [并发结构](gc_ds_concurrent/README.md) | DS-44 |
 
 已挂起的 [F13 优化属性](../../issues/gc-wavelet-pipeline/README.md) 影响 DS-23、DS-30 和 ALG-031，
 [Stage-1 签名检查](../../issues/gc-stage1-sysroot/README.md) 影响多后端验证。
@@ -88,6 +89,7 @@ macOS 通过只能证明该目标的结果一致，Linux AArch64 ABI 仍需单�
    要求仅在该拒绝例中报告 owner 身份不等的 E2237，其他编译错误或异常退出均算失败。
    F07 还要求对应的 `reject/alg_NNN_linear` 或 `reject/ds_NN_linear` 故意遗漏
    消费线性凭证，唯一错误须为 E7409。报告中的 `linear_rejections` 单列这类结果。
+   标记 `reject_escape = true` 的 F06 用例另配 `reject/ds_NN_escape`，检查闭包返回参数借用时的两条 E7306 和一条 E7304，在 `escape_rejections` 单列。
    语法证据无法证明绑定、可达性、复杂度或运行时覆盖，仍需检查源码和测试。
 2. 每项使用三种分配器和逐点 OOM，运行独立参考模型，保留失败命令及可重放的缩减结果。
    运行规则及错误接口见[底座](gc_harness/README.md)。

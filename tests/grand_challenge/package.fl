@@ -17,5 +17,6 @@ pub const UMBRELLA = {
         "gc_ds_heaps_tries",
         "gc_ds_persistent",
         "gc_ds_spatial",
+        "gc_ds_concurrent",
     ],
 }

@@ -1,0 +1,245 @@
+use std.mem.{Box, Id, SharedRef, TryCloneInAlloc}
+use std.prelude.*;
+use std.sync.{AtomicOrdering, AtomicU64, AtomicUsize, Send, Sync, fence}
+use std.thread;
+pub use suite.{EXPECTED, run}
+
+pub struct Publication where Owner, quote owner: *Owner {
+    private stamp: u64,
+}
+
+impl Linear for Publication<Owner, owner> where Owner, quote owner: *Owner {}
+
+impl Publication<Owner, owner> where Owner, quote owner: *Owner {
+    fn consume(self) -> u64 {
+        let Publication { stamp } = self;
+        stamp
+    }
+}
+
+-- Sequence phase 00: stable. 01: writer building or publishing a
+-- replacement. 11: writer has redirected readers to the next cohort.
+-- Both odd phases exclude other writers. Their readers never wait.
+pure fn cohort(seq: u64) -> side: usize
+where
+    ensures side < 2usize,
+{
+    let next = seq +% 1u64;
+    next'bitvec[2..3].as(usize)
+}
+
+pub struct LeftRight
+where
+    T,
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private left: Box<T, .A = A, .allocator = allocator>,
+    private right: Box<T, .A = A, .allocator = allocator>,
+    private seq: AtomicU64,
+    private visible: AtomicU64,
+    private early: AtomicUsize,
+    private late: AtomicUsize,
+}
+
+-- Only the writer has mutable access to an unpublished replica.
+-- Shared access to a published value requires T to support shared reads.
+unsafe impl Send for LeftRight<T, .A = A, .allocator = alloc>
+where
+    T :- Send,
+    A :- Allocator + Send + Sync,
+    quote alloc: lift *A,
+{}
+
+unsafe impl Sync for LeftRight<T, .A = A, .allocator = alloc>
+where
+    T :- Send + Sync,
+    A :- Allocator + Send + Sync,
+    quote alloc: lift *A,
+{}
+
+impl LeftRight<T, .A = A, .allocator = alloc> where T, A :- Allocator, quote alloc: lift *A {
+    pub fn try_new(initial: T) -> !AllocErr Self
+    where
+        requires T :- TryCloneInAlloc,
+    {
+        let other = initial.as(TryCloneInAlloc).try_clone_in_alloc()!;
+        Self {
+            left: Box<T, .A = A, .allocator = alloc>.try_new(initial)!,
+            right: Box<T, .A = A, .allocator = alloc>.try_new(other)!,
+            seq: AtomicU64.new(0u64),
+            visible: AtomicU64.new(0u64),
+            early: AtomicUsize.new(0usize),
+            late: AtomicUsize.new(0usize),
+        }
+    }
+
+    pub fn new(initial: T) -> !DecideAllocErr(alloc) Self
+    where
+        requires T :- TryCloneInAlloc,
+    {
+        deliver_alloc<alloc>(Self.try_new(initial))
+    }
+
+    pub spec fn left_view(*self) -> MemoryView = self.left.pointee();
+
+    pub spec fn right_view(*self) -> MemoryView = self.right.pointee();
+
+    fn counter(*self, side: usize) -> &(self.early, self.late) *AtomicUsize
+    where
+        outcomes empty_effect(),
+    {
+        if side == 0usize { self.early } else { self.late }
+    }
+
+    fn active(*self) -> &(self.left_view(), self.right_view()) SharedRef<T>
+    where
+        outcomes modify(self.left, self.right, self.visible) and system(),
+    {
+        let stamp = self.visible.load(AtomicOrdering.acquire);
+        if stamp'bitvec[0] == 0 { self.left.as_shared_ref() } else { self.right.as_shared_ref() }
+    }
+
+    -- No retry loop and no lock, even during an odd writer sequence.
+    -- The paired SC fences exclude both the reader missing publication
+    -- and the writer missing registration. Departure releases the borrow.
+    pub fn read(*self, lambda f: %c fn(SharedRef<T>) -> R) -> R
+    where
+        R,
+        c: Type.vars.Closure,
+        requires nonescaping_args(f),
+    {
+        let side = cohort(self.seq.load(AtomicOrdering.acquire));
+        let readers = self.counter(side);
+        let _ = readers.fetch_add(1usize, AtomicOrdering.relaxed);
+        fence(AtomicOrdering.seq_cst);
+        let value = f(self.active());
+        let _ = self.counter(side).fetch_sub(1usize, AtomicOrdering.release);
+        value
+    }
+
+    -- A single optimistic seqlock observation, only of atomic metadata.
+    -- Complex payloads always use the scoped read path above.
+    pub fn stable_version(*self) -> ?u64 {
+        let first = self.seq.load(AtomicOrdering.acquire);
+        return null while first'bitvec[0] == 1;
+        let version = self.visible.load(AtomicOrdering.relaxed);
+        fence(AtomicOrdering.acquire);
+        return null while self.seq.load(AtomicOrdering.relaxed) != first;
+        version
+    }
+
+    pub fn begin(*self) -> Publication<Self, owner>
+    where
+        quote owner: *LeftRight<T, .A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        while true {
+            let stamp = self.seq.load(AtomicOrdering.relaxed);
+            if stamp'bitvec[0] == 0 {
+                self.seq.compare_exchange(stamp, stamp +% 1u64, AtomicOrdering.acquire, AtomicOrdering.relaxed) match {
+                    _! => return Publication<Self, owner> { stamp: stamp },
+                    error _ => (),
+                }
+            }
+            thread.yield_now();
+        }
+        abort()
+    }
+
+    pub fn abort_write(*self, token: Publication<Self, owner>)
+    where
+        quote owner: *LeftRight<T, .A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        self.seq.store(token.consume(), AtomicOrdering.release);
+    }
+
+    fn drain(*self, side: usize) {
+        let readers = self.counter(side);
+        while readers.load(AtomicOrdering.acquire) != 0usize {
+            thread.yield_now();
+        }
+    }
+
+    -- Edit must be a deterministic, infallible transition. Invoke it
+    -- on the hidden side, publish once, then mirror after both drains.
+    pub fn commit(*self, token: Publication<Self, owner>, lambda edit: %c fn(*T))
+    where
+        quote owner: *LeftRight<T, .A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        c: Type.vars.Closure,
+        requires repeatable_scoped(edit),
+        outcomes modify(self) and kill(self.left_view(), self.right_view()) and heap_effect() and system(),
+    {
+        let stamp = token.consume();
+        let old = cohort(stamp);
+        let fresh = 1usize - old;
+        if old == 0usize {
+            edit(self.right.as_ptr());
+        } else {
+            edit(self.left.as_ptr());
+        }
+        let next = stamp +% 4u64;
+        self.visible.store(next'bitvec[2..64].as(u64), AtomicOrdering.release);
+        fence(AtomicOrdering.seq_cst);
+        self.drain(fresh);
+        self.seq.store(stamp +% 3u64, AtomicOrdering.release);
+        self.drain(old);
+        if old == 0usize {
+            edit(self.left.as_ptr());
+        } else {
+            edit(self.right.as_ptr());
+        }
+        self.seq.store(next, AtomicOrdering.release);
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        let before = self.seq.load(AtomicOrdering.acquire);
+        let generation = self.visible.load(AtomicOrdering.acquire);
+        let after = self.seq.load(AtomicOrdering.acquire);
+        return true while before != after;
+        let current = before'bitvec[2..64].as(u64);
+        let next = (before +% 4u64)'bitvec[2..64].as(u64);
+        if before'bitvec[0] == 0 {
+            generation == current
+        } else if before'bitvec[1] == 1 {
+            generation == next
+        } else {
+            generation == current or generation == next
+        }
+    }
+}
+
+test sequence_rollover {
+    let db = LeftRight<u64>.new(5u64);
+
+    -- Model the last stable generation with no active reader or writer.
+    db.seq.store(0xFFFF_FFFF_FFFF_FFFCu64, AtomicOrdering.relaxed);
+    db.visible.store(0x3FFF_FFFF_FFFF_FFFFu64, AtomicOrdering.relaxed);
+    let pending = db.begin<db.ref>();
+    assert(db.stable_version() == null and db.read(|v| v.get()) == 5u64);
+    db.abort_write<db.ref>(pending);
+    assert(db.stable_version().unwrap() == 0x3FFF_FFFF_FFFF_FFFFu64);
+    let tx = db.begin<db.ref>();
+    db
+        .commit<db.ref>(
+            tx,
+            |value| {
+                value.* += 1u64;
+            },
+        );
+    assert(db.stable_version().unwrap() == 0u64 and db.read(|v| v.get()) == 6u64);
+    let next = db.begin<db.ref>();
+    db
+        .commit<db.ref>(
+            next,
+            |value| {
+                value.* += 1u64;
+            },
+        );
+    assert(db.stable_version().unwrap() == 1u64 and db.read(|v| v.get()) == 7u64);
+    assert(db.early.load(AtomicOrdering.acquire) == 0usize and db.late.load(AtomicOrdering.acquire) == 0usize);
+    assert(db.verify_invariants());
+}

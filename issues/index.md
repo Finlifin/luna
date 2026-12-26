@@ -2049,3 +2049,4 @@ DS-26 更新后需重新预处理 LCA。ALG-066 在 64 个值以内验证，ALG-
 - [ALG-059 泛型分配器的句柄切片](gc-remy-handle-slice/README.md) 扩容后读取容器新长度时误报 E7302。
 - [ALG-063 位集视图](gc-andersen-bitvec-view/README.md) 载荷分支返回相同位宽的 BitVec 时报告 E2202。
 - [DS-48 可选句柄布局及错误行](gc-bdd-optional-abi/README.md) 泛型实例中的 7 被读作 1，另有 LLVM 调用参数类型不一致的复现。
+- [DS-44 回调中的显式分配器实参](gc-left-right-allocator-callback/README.md) 显式传入与类型推断相同的分配器时触发 E2202。
