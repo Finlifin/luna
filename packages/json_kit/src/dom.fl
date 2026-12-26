@@ -1697,7 +1697,10 @@ where
         }
     }
 
-    pub fn span_str(*self, span: JsonSpan) -> &self.string_slab.buffer() ?str {
+    pub fn span_str(*self, span: JsonSpan) -> &self.string_slab.buffer() ?str
+    where
+        outcomes read(self) and system(),
+    {
         let total = self.string_slab.len();
         let start = span.start();
         let len = span.len();
@@ -1916,14 +1919,11 @@ where
         if found_path { current } else { null }
     }
 
-    fn emit_node_impl(
-        *self,
-        id: JsonNodeId,
-        out: *W,
-        pretty: bool,
-        indent: usize,
-        depth: usize,
-    ) -> ![SerializeErr, W.Err] void where W :- ByteWriter {
+    fn emit_node_impl(*self, id: JsonNodeId, out: *W, pretty: bool, indent: usize, depth: usize) -> ![SerializeErr, W.Err] void
+    where
+        W :- ByteWriter,
+        outcomes read(self) and modify(out) and heap_effect(),
+    {
         return error SerializeErr.DepthLimitExceeded while depth > 256usize;
         let cn? = self.nodes.get(id.index()) else { return error SerializeErr.InvalidValue; }
         if cn.tag == TAG_NULL {
@@ -2016,7 +2016,11 @@ where
         }
     }
 
-    pub fn emit_into(*self, out: *W, .pretty: bool = false, .indent: usize = 2usize) -> ![SerializeErr, W.Err] void where W :- ByteWriter {
+    pub fn emit_into(*self, out: *W, .pretty: bool = false, .indent: usize = 2usize) -> ![SerializeErr, W.Err] void
+    where
+        W :- ByteWriter,
+        outcomes read(self) and modify(out) and heap_effect(),
+    {
         if not pretty and self.trusted_padded.* and sink_is_raw(W) {
             let est =
                 self

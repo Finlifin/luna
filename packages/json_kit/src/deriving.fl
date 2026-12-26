@@ -231,7 +231,7 @@ pub fn write_tagged_obj_prefix(writer: *W, tag_key: str, variant_wire: str) -> !
 -- ============================================================================
 -- Tuple & SWAR field decoding primitives
 -- ============================================================================
-pub fn decode_single_tuple_val(reader: *JsonRawReader, depth: usize, max_depth: usize) -> &reader.pos.* !DeserializeErr Tuple<T>
+pub fn decode_single_tuple_val(reader: *JsonRawReader, depth: usize, max_depth: usize) -> &reader.* !DeserializeErr Tuple<T>
 where
     T: Type,
     requires T :- JsonDecode,
@@ -241,7 +241,7 @@ where
     empty_t.append(v)
 }
 
-pub fn decode_tuple_elem(reader: *JsonRawReader, depth: usize, max_depth: usize, need_comma: bool) -> &reader.pos.* !DeserializeErr T
+pub fn decode_tuple_elem(reader: *JsonRawReader, depth: usize, max_depth: usize, need_comma: bool) -> &reader.* !DeserializeErr T
 where
     T: Type,
     requires T :- JsonDecode,
@@ -322,7 +322,7 @@ where
     }
 }
 
-pub fn decode_field_val(reader: *JsonRawReader, depth: usize, max_depth: usize) -> &reader.pos.* !DeserializeErr F
+pub fn decode_field_val(reader: *JsonRawReader, depth: usize, max_depth: usize) -> &reader.* !DeserializeErr F
 where
     F: Type,
     requires F :- JsonDecode,
@@ -346,11 +346,11 @@ pub fn field_match_and_decode_mask(
     fptr: *T,
     next_depth: usize,
     max_depth: usize,
-) -> &reader.pos.* !DeserializeErr void
+) -> &reader.* !DeserializeErr void
 where
     T: Type,
     requires T :- JsonDecode,
-    outcomes decode_into_effect(reader, reader.pos.*, fptr) and read(fptr) and modify(seen_mask),
+    outcomes decode_into_effect(reader, reader.*'reach, fptr) and read(fptr) and modify(seen_mask),
 {
     return error DeserializeErr.DuplicateField while builtin.math.bit_and(seen_mask.*, bit) != 0u64;
     if next_depth < max_depth {
@@ -993,7 +993,7 @@ fn ordered_prefix(reader: *JsonRawReader, first: bool, dst: *T, seen: *u64, dept
 where
     T: Type,
     requires Type.predicates.is_struct(T),
-    outcomes decode_into_effect(reader, reader.pos.*, dst) and modify(seen),
+    outcomes decode_into_effect(reader, reader.*'reach, dst) and modify(seen),
 {
     const fields = T.fields(.include_private = true);
     return while depth >= max_depth;
@@ -1030,7 +1030,7 @@ pub fn decode_fields(
 where
     T: Type,
     requires Type.predicates.is_struct(T),
-    outcomes decode_into_effect(reader, reader.pos.*, dst) and read(dst) and modify(seen_mask),
+    outcomes decode_into_effect(reader, reader.*'reach, dst) and read(dst) and modify(seen_mask),
 {
     inline if grouped_record(T) {
         return grouped_fields<T>(reader, at_start, dst, seen_mask, next_depth, max_depth);
@@ -1554,7 +1554,7 @@ pub fn decode_struct_into(reader: *JsonRawReader, budget: DecodeBudget, out: *Ma
 where
     T: Type,
     requires Type.predicates.is_struct(T),
-    outcomes decode_into_effect(reader, reader.pos.*, out) and read(out),
+    outcomes decode_into_effect(reader, reader.*'reach, out) and read(out),
 {
     let depth = budget.depth();
     let max_depth = budget.max_depth();
@@ -1626,7 +1626,7 @@ pub fn decode_struct_batch(reader: *JsonRawReader, budget: DecodeBudget, slots: 
 where
     T: Type,
     requires Type.predicates.is_struct(T),
-    outcomes decode_into_effect(reader, reader.pos.*, slots'reach) and read(slots'reach),
+    outcomes decode_into_effect(reader, reader.*'reach, slots'reach) and read(slots'reach),
 {
     let limit = slots.len();
     return BatchDecodeStatus.more_needed(0usize) while limit == 0usize;
@@ -2645,7 +2645,7 @@ pub derive fn serialize_json(.wrap_key: ?str = null) for Serialize<.json> {
     `DecodeBudget` and zero fake-allocator tunneling.
 -}
 pub derive fn from_json_cursor for CursorDeserialize<.json, JsonRawReader> {
-    fn deserialize_cursor(cursor: *JsonRawReader, budget: DecodeBudget) -> !DecideAllocErr(allocator) !DeserializeErr Self
+    fn deserialize_cursor(cursor: *JsonRawReader, budget: DecodeBudget) -> &cursor.* !DecideAllocErr(allocator) !DeserializeErr Self
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
@@ -2728,7 +2728,7 @@ pub derive fn from_json for Deserialize<.json> {
     supporting `.deny_unknown_fields` and `.max_depth`.
 -}
 pub derive fn deserialize_json_cursor(.deny_unknown_fields: bool = false, .max_depth: usize = 64usize) for CursorDeserialize<.json, JsonRawReader> {
-    fn deserialize_cursor(cursor: *JsonRawReader, budget: DecodeBudget) -> !DecideAllocErr(allocator) !DeserializeErr Self
+    fn deserialize_cursor(cursor: *JsonRawReader, budget: DecodeBudget) -> &cursor.* !DecideAllocErr(allocator) !DeserializeErr Self
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,

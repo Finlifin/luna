@@ -174,7 +174,7 @@ where
             if self.inner.is_inline() and self.inner.has_tag() {
                 let len = self.inner.len();
                 let src = unsafe { self.inner.as_ptr() }
-                return while unsafe { out.try_write_clean_inline(src, len, CAPACITY + 1usize) }
+                return while unsafe { JsonRawSink.try_write_clean_inline(out, src, len, CAPACITY + 1usize) }
             }
         }
         let text = self.as_str();

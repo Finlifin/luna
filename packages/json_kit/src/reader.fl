@@ -697,7 +697,7 @@ impl JsonRawReader {
     }
 
     ^inline_always
-    pub fn position(*self) -> &self.pos.* *u8 {
+    pub fn position(*self) -> &self.* *u8 {
         self.pos.*
     }
 

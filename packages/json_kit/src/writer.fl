@@ -110,7 +110,10 @@ pub pure fn swar_escape_mask(w: u64) -> u64 {
     simd_json.json_escape_mask(w)
 }
 
-pub unsafe fn find_json_escape_fast(src: *u8, len: usize) -> usize {
+pub unsafe fn find_json_escape_fast(src: *u8, len: usize) -> usize
+where
+    outcomes read(src) and heap_effect(),
+{
     simd.lex.find_special_fast(JsonEscapePolicy, src, len)
 }
 
@@ -136,7 +139,7 @@ unsafe fn write_quoted_escaped_scalar_slow(dst: *u8, src: *u8, len: usize) -> us
             if clean <= 64 {
                 simd.bytes.copy_bytes_short_64(dp.addr(), src.padding_add(pos).addr(), clean);
             } else {
-                builtin.mem.copy_nonoverlapping(src.padding_add(pos), dp, clean);
+                builtin.mem.copy_bytes_nonoverlapping(dp.addr(), src.padding_add(pos).addr(), clean);
             }
             dp = dp.padding_add(clean);
             pos = pos.wrapping_add(clean);
@@ -156,7 +159,10 @@ unsafe fn write_quoted_escaped_scalar_slow(dst: *u8, src: *u8, len: usize) -> us
     using `simd.lex.write_framed_clean_short_64` with scalar fallback on escapes.
     Caller MUST ensure `dst` has `len * 6 + 16` spare bytes.
 -}
-pub unsafe fn write_quoted_escaped_short_unchecked(dst: *u8, src: *u8, len: usize) -> usize {
+pub unsafe fn write_quoted_escaped_short_unchecked(dst: *u8, src: *u8, len: usize) -> usize
+where
+    outcomes modify(dst) and read(src) and heap_effect(),
+{
     if write_framed_clean_short_64(JsonEscapePolicy, dst, src, len, 34u8, 34u8) is written? do {
         return written;
     }
@@ -204,6 +210,7 @@ impl JsonRawSink {
         A: Type,
         requires A :- Allocator,
         quote alloc: lift *A,
+        outcomes modify(self, _vec) and read(alloc) and heap_effect(),
     {
         self.inner.sync_len();
     }
@@ -379,11 +386,14 @@ impl JsonRawSink {
     -- destination bytes. Require len < width and no escapes in the first
     -- len bytes. Speculative bytes stay outside the committed output.
     ^inline_always
-    pub unsafe fn try_write_clean_inline(*self, src: *u8, len: usize, width: usize) -> bool {
+    pub unsafe fn try_write_clean_inline(*self, src: *u8, len: usize, width: usize) -> bool
+    where
+        outcomes modify(self) and read(src) and heap_effect(),
+    {
         return false while self.inner.remaining() <= width;
         let dst = self.cur_ptr();
         dst.* = 34u8;
-        builtin.mem.copy_nonoverlapping(src, dst.padding_add(1usize), width);
+        builtin.mem.copy_bytes_nonoverlapping(dst.padding_add(1usize).addr(), src.addr(), width);
         dst.padding_add(len + 1usize).* = 34u8;
         self.advance(len + 2usize);
         true
@@ -391,7 +401,10 @@ impl JsonRawSink {
 
     -- The source must remain readable for the full call. It must lie
     -- outside the output allocation because growth may replace it.
-    pub unsafe fn try_write_escaped_fast(*self, src: *u8, len: usize) -> bool {
+    pub unsafe fn try_write_escaped_fast(*self, src: *u8, len: usize) -> bool
+    where
+        outcomes modify(self) and read(src) and heap_effect(),
+    {
         if len == 0 {
             let dst? = self.try_ensure(2) else { return false; }
             dst.write_padding(0, 0x2222, .aligned = false);
@@ -568,9 +581,13 @@ pub fn sink_write_words2(out: *W, w0: u64, w1: u64, total_len: usize) -> !W.Err 
     out.write_words2(w0, w1, total_len)
 }
 
-pub unsafe fn sink_write_escaped_bytes(out: *W, src: *u8, len: usize) -> !W.Err void where W :- ByteWriter {
+pub unsafe fn sink_write_escaped_bytes(out: *W, src: *u8, len: usize) -> !W.Err void
+where
+    W :- ByteWriter,
+    outcomes modify(out) and read(src) and heap_effect(),
+{
     inline if W == JsonRawSink {
-        return out.write_byte(0) while not out.try_write_escaped_fast(src, len);
+        return out.write_byte(0) while not JsonRawSink.try_write_escaped_fast(out, src, len);
     } else {
         out.write_byte(34)!;
         var pos: usize = 0;

@@ -50,9 +50,15 @@ use writer.{
     traits with a shared input cursor.
 -}
 pub trait JsonEncode {
-    fn encode_json(*self, out: *W) -> ![SerializeErr, W.Err] void where W :- ByteWriter;
+    fn encode_json(*self, out: *W) -> ![SerializeErr, W.Err] void
+    where
+        W :- ByteWriter,
+        outcomes read(self) and modify(out) and heap_effect();
 
-    fn is_json_null(*self) -> bool {
+    fn is_json_null(*self) -> bool
+    where
+        outcomes read(self),
+    {
         false
     }
 
@@ -61,13 +67,16 @@ pub trait JsonEncode {
         spare): returns `1..=32` bytes written, `0usize` if the type needs general
         `encode_json`, or `usize_max()` on invalid value (e.g. non-finite float).
     -}
-    unsafe fn try_encode_raw_unchecked(*self, _p: *u8) -> usize {
+    unsafe fn try_encode_raw_unchecked(*self, _p: *u8) -> usize
+    where
+        outcomes read(self) and modify(_p) and heap_effect(),
+    {
         0usize
     }
 }
 
 pub trait JsonDecode {
-    fn decode_json_raw(reader: *JsonRawReader, depth: usize, max_depth: usize) -> &reader.pos.* !DeserializeErr Self;
+    fn decode_json_raw(reader: *JsonRawReader, depth: usize, max_depth: usize) -> &reader.* !DeserializeErr Self;
 
     {-
         Zero-`sret` inlineable fast-path decoder directly into uninitialized
@@ -147,7 +156,7 @@ where
     requires not Type.predicates.is_pointer(T),
     requires T :- Deserialize<.json>,
 {
-    fn decode_json_raw(reader: *JsonRawReader, depth: usize, max_depth: usize) -> !DeserializeErr Self {
+    fn decode_json_raw(reader: *JsonRawReader, depth: usize, max_depth: usize) -> &reader.* !DeserializeErr Self {
         inline if T :- CursorDeserialize<.json, JsonRawReader> {
             T.as(CursorDeserialize<.json, JsonRawReader>).deserialize_cursor(reader, DecodeBudget.at(depth, max_depth))
         } else {
@@ -162,13 +171,15 @@ where
 
     fn try_decode_at(p: *u8, e: *u8, out: *Self, depth: usize, max_depth: usize) -> &p ?*u8 {
         return null while depth >= max_depth;
-        inline if T :- InPlaceDeserialize<.json, JsonRawReader> {
+        inline if T :- CursorDeserialize<.json, JsonRawReader> {
             let rem_len = unsafe { e.byte_diff(p) }
             return null while rem_len < 2usize;
             var reader = unsafe { JsonRawReader.from_raw_parts(p, rem_len) }
-            let out_mu = unsafe { out.cast_ptr(MaybeUninit<Self>) }
-            T.as(InPlaceDeserialize<.json, JsonRawReader>).deserialize_into(reader.ref, DecodeBudget.at(depth, max_depth), out_mu) match {
-                _! => {
+            T.as(CursorDeserialize<.json, JsonRawReader>).deserialize_cursor(reader.ref, DecodeBudget.at(depth, max_depth)) match {
+                val! => {
+                    unsafe {
+                        out.write_ptr(val);
+                    }
                     let consumed = unsafe { reader.position().byte_diff(p) }
                     unsafe { p.padding_add(consumed) }
                 },
@@ -367,7 +378,8 @@ where
     requires T :- Copy + JsonEncode,
 {
     fn encode_json(*self, out: *W) -> ![SerializeErr, W.Err] void where W :- ByteWriter {
-        let len = self.len();
+        let s = self.*;
+        let len = s.len();
         if len == 0usize {
             sink_write_word_u64(out, 0x5D5Bu64, 2usize)!;
             return;
@@ -378,7 +390,7 @@ where
             if i > 0usize {
                 sink_write_byte(out, 44u8)!;
             }
-            self.get(i) match {
+            s.get(i) match {
                 elem? => elem.encode_json(out)!,
                 null => break,
             }
@@ -640,7 +652,7 @@ where
     requires not Type.predicates.is_error(T),
     requires T :- JsonDecode,
 {
-    fn decode_json_raw(reader: *JsonRawReader, depth: usize, max_depth: usize) -> !DeserializeErr Self {
+    fn decode_json_raw(reader: *JsonRawReader, depth: usize, max_depth: usize) -> &reader.* !DeserializeErr Self {
         return null while reader.try_consume_null();
         let val = T.decode_json_raw(reader, depth, max_depth)!;
         let opt: ?T = val;
@@ -1345,7 +1357,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    fn decode_json_raw(reader: *JsonRawReader, depth: usize, max_depth: usize) -> !DeserializeErr Self {
+    fn decode_json_raw(reader: *JsonRawReader, depth: usize, max_depth: usize) -> &reader.* !DeserializeErr Self {
         return error DeserializeErr.DepthLimitExceeded while depth >= max_depth;
         reader.expect_lbracket()!;
 
@@ -1635,7 +1647,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    fn decode_json_raw(reader: *JsonRawReader, depth: usize, max_depth: usize) -> !DeserializeErr Self {
+    fn decode_json_raw(reader: *JsonRawReader, depth: usize, max_depth: usize) -> &reader.* !DeserializeErr Self {
         let inner = T.decode_json_raw(reader, depth, max_depth)!;
         box_new_de<T, A, alloc>(inner)
     }
@@ -1651,7 +1663,7 @@ where
     requires A :- Allocator,
     quote alloc: lift *A,
 {
-    fn decode_json_raw(reader: *JsonRawReader, depth: usize, max_depth: usize) -> !DeserializeErr Self {
+    fn decode_json_raw(reader: *JsonRawReader, depth: usize, max_depth: usize) -> &reader.* !DeserializeErr Self {
         let (start, end) = reader.scan_raw_value_range(depth, max_depth)!;
         let raw_slice = unsafe { Slice<u8>.from_raw_parts(start.addr(), end.byte_diff(start)) }
         var s_copy = raw_slice;

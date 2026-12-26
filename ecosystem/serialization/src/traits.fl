@@ -16,7 +16,10 @@ use std.mem.{AllocErr, Allocator, DecideAllocErr, DefaultAllocator, Id}
     crates supply named derivation strategies via `derive Serialize<.fmt>.use(...)`.
 -}
 pub trait Serialize where format: Symbol {
-    fn serialize_into(*self, writer: *W) -> ![SerializeErr, W.Err] void where W :- ByteWriter;
+    fn serialize_into(*self, writer: *W) -> ![SerializeErr, W.Err] void
+    where
+        W :- ByteWriter,
+        outcomes read(self) and modify(writer) and heap_effect();
 
     fn serialize(*self) -> !DecideAllocErr(allocator) !SerializeErr Vec<u8, .A = A, .allocator = allocator>
     where
@@ -100,7 +103,7 @@ pub trait DecodeCursor {
     streaming format cursor without fake-allocator tunneling.
 -}
 pub trait CursorDeserialize where format: Symbol, Cursor: Type {
-    fn deserialize_cursor(cursor: *Cursor, budget: DecodeBudget) -> !DecideAllocErr(allocator) !DeserializeErr Self
+    fn deserialize_cursor(cursor: *Cursor, budget: DecodeBudget) -> &cursor.* !DecideAllocErr(allocator) !DeserializeErr Self
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
@@ -122,7 +125,8 @@ pub trait InPlaceDeserialize where format: Symbol, Cursor: Type {
     where
         .A: Type = DefaultAllocator,
         requires A :- Allocator,
-        quote .allocator: lift *A = DefaultAllocator.default;
+        quote .allocator: lift *A = DefaultAllocator.default,
+        outcomes modify(cursor, out, A.as(Allocator).alloc_state_view(allocator)) and connect(cursor.*'reach, out) and heap_effect();
 }
 
 {-
