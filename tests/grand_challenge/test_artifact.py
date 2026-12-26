@@ -51,6 +51,29 @@ class ArtifactTests(unittest.TestCase):
         self.assertEqual(info["gnu_stack"],
                          dict(permissions="rw-", requested_bytes=4096, alignment=16))
 
+    def test_function_sizes_exclude_aliases_padding_and_overlaps(self):
+        data = image()
+        self.assertIsNone(self.inspect(data)["functions"])
+        data.extend(bytes(256))
+        struct.pack_into("<H", data, 60, 6)
+        struct.pack_into("<IIQQQQIIQQ", data, 512, 0, 2, 0, 0, 640, 120, 5, 0, 8, 24)
+        struct.pack_into("<IIQQQQIIQQ", data, 576, 0, 3, 0, 0, 760, 8, 0, 0, 1, 0)
+        data[760:] = b"\0z\0a\0b\0\0"
+        for i, (name, section, address, size) in enumerate([
+            (1, 1, 0x4000B0, 6), (3, 1, 0x4000B0, 6),
+            (5, 1, 0x4000B4, 3), (1, 2, 0x4000C0, 4),
+        ], 1):
+            struct.pack_into("<IBBHQQ", data, 640 + i * 24, name, 0x12, 0, section, address, size)
+        funcs = self.inspect(data)["functions"]
+        self.assertEqual((funcs["distinct_ranges"], funcs["covered_bytes"]), (3, 11))
+        self.assertEqual([entry["size"] for entry in funcs["largest"]], [6, 4, 3])
+        self.assertEqual(funcs["largest"][0], dict(symbol="a", section="text", offset=0, size=6))
+        for offset, fmt, value in [(664, "I", 8), (680, "Q", 9), (568, "Q", 0), (552, "I", 6)]:
+            bad = data.copy()
+            struct.pack_into("<" + fmt, bad, offset, value)
+            with self.subTest(offset=offset), self.assertRaises(ValueError):
+                self.inspect(bad)
+
     def test_stack_request_zero_and_absent_differ(self):
         data = image()
         struct.pack_into("<Q", data, 160, 0)

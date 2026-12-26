@@ -14,6 +14,7 @@ _MACHINES = {"x86_64": 62, "aarch64": 183}
 _EHDR = Struct("<16sHHIQQQIHHHHHH")
 _PHDR = Struct("<IIQQQQQQ")
 _SHDR = Struct("<IIQQQQIIQQ")
+_SYM = Struct("<IBBHQQ")
 _PT_LOAD = 1
 _PT_INTERP = 3
 _PT_TLS = 7
@@ -64,6 +65,45 @@ def _segments(image, offset, count, entry):
                 executable_file_bytes=sum(s["file_bytes"] for s in code))
 
 
+def _functions(image, offset, count, code, table):
+    """Measure sized ELF functions. Aliased and overlapping code counts only once."""
+    if table is None:
+        return None
+    pos, size, link, _, _, stride = table[4:]
+    if stride != _SYM.size or size % stride or not 0 < link < count:
+        raise ValueError("invalid ELF symbol table")
+    _extent(image, pos, size, "symbol table")
+    strings = _SHDR.unpack_from(image, offset + link * _SHDR.size)
+    base, length = strings[4:6]
+    _extent(image, base, length, "symbol strings")
+    if strings[1] != 3 or not length or image[base] or image[base + length - 1]:
+        raise ValueError("invalid ELF symbol strings")
+    regions = {}
+    for i in range(pos, pos + size, stride):
+        name, info, _, section, address, width = _SYM.unpack_from(image, i)
+        if info & 15 != 2 or section not in code or not width:  # STT_FUNC
+            continue
+        label, begin, extent = code[section]
+        start = address - begin
+        if start < 0 or start + width > extent or name >= length:
+            raise ValueError(f"invalid function range or name in {label}")
+        end = image.find(b"\0", base + name, base + length)
+        symbol = image[base + name:end].decode("utf-8", errors="replace")
+        key = (label, start, width)
+        if key not in regions or symbol < regions[key]:
+            regions[key] = symbol
+    covered = 0
+    cursor = {}
+    for label, start, width in sorted(regions):
+        previous = cursor.get(label, 0)
+        covered += max(0, start + width - max(previous, start))
+        cursor[label] = max(previous, start + width)
+    largest = sorted(regions, key=lambda row: (-row[2], row[0], row[1]))[:10]
+    return dict(distinct_ranges=len(regions), covered_bytes=covered,
+                largest=[dict(section=key[0], offset=key[1], size=key[2], symbol=regions[key])
+                         for key in largest])
+
+
 def _sections(image, offset, count, names_index, loads):
     _extent(image, offset, count * _SHDR.size, "section headers")
     names = _SHDR.unpack_from(image, offset + names_index * _SHDR.size)
@@ -75,8 +115,13 @@ def _sections(image, offset, count, names_index, loads):
     # compiler-neo/hydrate may split cold functions into .text.cold. Keep
     # these separate from the RX mapping, which can also include PLT/padding.
     sections = {}
+    code = {}
+    symtab = None
     for i in range(1, count):
-        name, kind, flags, addr, pos, size, _, _, align, _ = _SHDR.unpack_from(image, offset + i * _SHDR.size)
+        section = _SHDR.unpack_from(image, offset + i * _SHDR.size)
+        name, kind, flags, addr, pos, size, _, _, align, _ = section
+        if kind == 2:  # SHT_SYMTAB
+            symtab = section
         if name >= length:
             raise ValueError(f"invalid ELF section name index at section {i}")
         prefix = image[start + name:min(start + length, start + name + 11)]
@@ -92,6 +137,7 @@ def _sections(image, offset, count, names_index, loads):
         if not any("x" in s["permissions"] and 0 <= pos - s["offset"] == addr - s["vaddr"]
                    and pos + size <= s["offset"] + s["file_bytes"] for s in loads):
             raise ValueError(f"{key} section outside executable PT_LOAD")
+        code[i] = (key, addr, size)
         with memoryview(image)[pos:pos + size] as data:
             sections[key] = (size, sha256(data).hexdigest(), align)
     if "text" not in sections:
@@ -99,7 +145,8 @@ def _sections(image, offset, count, names_index, loads):
     text, digest, alignment = sections["text"]
     cold, cold_digest, _ = sections.get("cold_text", (0, None, None))
     return dict(text_bytes=text, text_sha256=digest, text_alignment=alignment,
-                cold_text_bytes=cold, cold_text_sha256=cold_digest)
+                cold_text_bytes=cold, cold_text_sha256=cold_digest,
+                functions=_functions(image, offset, count, code, symtab))
 
 
 def inspect_elf(path: Path, arch: str) -> dict:
