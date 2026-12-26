@@ -2364,7 +2364,8 @@ fn elaborate_expr_guarded(
                     {
                         let mut matched: SmallVec<[TermId; 8]> = SmallVec::new();
                         if crate::sigs::match_impl_subject_pattern_sigs(
-                            elab.pool(),
+                            elab.pt.fcu,
+                            elab.tid(),
                             impl_hdr.subject,
                             v_ty.core,
                             &mut matched,
@@ -2410,7 +2411,8 @@ fn elaborate_expr_guarded(
                     {
                         let mut matched: SmallVec<[TermId; 8]> = SmallVec::new();
                         if crate::sigs::match_impl_subject_pattern_sigs(
-                            elab.pool(),
+                            elab.pt.fcu,
+                            elab.tid(),
                             impl_hdr.subject,
                             v_ty.core,
                             &mut matched,
@@ -11659,7 +11661,8 @@ fn elaborate_index_expr(
                 {
                     let mut matched: SmallVec<[TermId; 8]> = SmallVec::new();
                     if crate::sigs::match_impl_subject_pattern_sigs(
-                        elab.pool(),
+                        elab.pt.fcu,
+                        elab.tid(),
                         impl_hdr.subject,
                         ct_core,
                         &mut matched,
@@ -11938,7 +11941,13 @@ fn elaborate_call_expr(
                 if let Ok(base_ty) = eval_type_expr(exec, elab.pt, file, *base_expr, &scope)
                     && base_ty != TermId::ANY_TYPE
                 {
-                    let head_key = fcu_tyres::type_head_key_of_term(elab.pool(), base_ty);
+                    let head_key =
+                        elab.pt
+                            .fcu
+                            .canonicalize_type_head(fcu_tyres::type_head_key_of_term(
+                                elab.pool(),
+                                base_ty,
+                            ));
                     if head_key.kind != fcu::TypeHeadKind::Any {
                         let m_sym = elab.intern_sym(method_name);
                         let cands = crate::sigs::lookup_inherent_for_head(
@@ -17635,7 +17644,8 @@ fn finish_decl_call_with_carried_env(
                                     {
                                         let mut matched: SmallVec<[TermId; 8]> = SmallVec::new();
                                         if crate::sigs::match_impl_subject_pattern_sigs(
-                                            elab.pool(),
+                                            elab.pt.fcu,
+                                            elab.tid(),
                                             impl_hdr.subject,
                                             target_ty,
                                             &mut matched,
@@ -17783,7 +17793,8 @@ fn finish_decl_call_with_carried_env(
                                     {
                                         let mut matched: SmallVec<[TermId; 8]> = SmallVec::new();
                                         if crate::sigs::match_impl_subject_pattern_sigs(
-                                            elab.pool(),
+                                            elab.pt.fcu,
+                                            elab.tid(),
                                             impl_hdr.subject,
                                             target_ty,
                                             &mut matched,
@@ -17829,7 +17840,8 @@ fn finish_decl_call_with_carried_env(
                                     {
                                         let mut matched: SmallVec<[TermId; 8]> = SmallVec::new();
                                         if crate::sigs::match_impl_subject_pattern_sigs(
-                                            elab.pool(),
+                                            elab.pt.fcu,
+                                            elab.tid(),
                                             impl_hdr.subject,
                                             target_ty,
                                             &mut matched,
@@ -20173,7 +20185,8 @@ fn invoke_runtime_variadic_collector(
     let mut coll_clauses: SmallVec<[TermId; 4]> = SmallVec::new();
     let mut matched: SmallVec<[TermId; 8]> = SmallVec::new();
     if crate::sigs::match_impl_subject_pattern_sigs(
-        elab.pool(),
+        elab.pt.fcu,
+        elab.tid(),
         impl_hdr.subject,
         target_ty,
         &mut matched,
@@ -20279,7 +20292,14 @@ fn resolve_and_eval_implicit_passing(
     let mut candidates: SmallVec<[DeclId; 8]> = SmallVec::new();
     if target_ty != TermId::ANY_TYPE {
         let target_inf = elab.inf.frozen(TypeRef::from_closed(target_ty));
-        let head = fcu_tyres::type_head_key_of_infer(&elab.inf, elab.pool(), target_inf);
+        let head = elab
+            .pt
+            .fcu
+            .canonicalize_type_head(fcu_tyres::type_head_key_of_infer(
+                &elab.inf,
+                elab.pool(),
+                target_inf,
+            ));
         candidates.extend(elab.local_impl_overlay.candidates(imp_trait, head));
         for c in elab.pt.fcu.impl_index.lookup_bucket(imp_trait, head) {
             if !candidates.contains(&c) {
@@ -20304,7 +20324,8 @@ fn resolve_and_eval_implicit_passing(
         if target_ty != TermId::ANY_TYPE && impl_hdr.subject != target_ty {
             let mut matched_args: SmallVec<[TermId; 8]> = SmallVec::new();
             if !crate::sigs::match_impl_subject_pattern_sigs(
-                elab.pool(),
+                elab.pt.fcu,
+                elab.tid(),
                 impl_hdr.subject,
                 target_ty,
                 &mut matched_args,
@@ -27118,6 +27139,18 @@ fn classify_as_cast(
                 )))
     };
     let is_bv = |t: TermId| matches!(pool.view(t), TermData::Primitive(Primitive::BitVec(_)));
+    let is_symbolic_bv = |t: TermId| {
+        matches!(
+            pool.view(t),
+            TermData::NormalForm { head, args, .. }
+                if args.len() == 1 && crate::sigs::is_builtin_bitvec_typealias(fcu, head)
+        )
+    };
+    if (is_symbolic_bv(src) && (is_num(dst) || is_bv(dst) || is_symbolic_bv(dst)))
+        || (is_symbolic_bv(dst) && (is_num(src) || is_bv(src)))
+    {
+        return Allowed;
+    }
     let is_ptr = |t: TermId| matches!(pool.view(t), TermData::Pointer(_));
     let is_unit_enum = |t: TermId| {
         let TermData::Nominal { decl, .. } = pool.view(t) else {
@@ -27663,7 +27696,10 @@ fn bit_operator_inputs(
         .with_caller_pkg(elab.pkg);
     let heads;
     let head = match plan {
-        BitSelectionPlan::Fixed(_, ty) => fcu_tyres::type_head_key_of_term(elab.pool(), ty.core),
+        BitSelectionPlan::Fixed(_, ty) => elab
+            .pt
+            .fcu
+            .canonicalize_type_head(fcu_tyres::type_head_key_of_term(elab.pool(), ty.core)),
         BitSelectionPlan::ContextWindow { .. } | BitSelectionPlan::SymbolicComptime { .. } => {
             heads = elab
                 .pt

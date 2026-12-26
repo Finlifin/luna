@@ -3447,7 +3447,13 @@ impl FcuElabExecutor {
                         _ => false,
                     }
                 }
-                let self_head = fcu_tyres::type_head_key_of_term(elab.pool(), self_term);
+                let self_head =
+                    elab.pt
+                        .fcu
+                        .canonicalize_type_head(fcu_tyres::type_head_key_of_term(
+                            elab.pool(),
+                            self_term,
+                        ));
                 let trait_decl_opt = parent_item.and_then(|pi| {
                     if let OwnedItemKind::Deriver { trait_ref, .. } = &pi.kind {
                         let mut tr_e = *trait_ref;
@@ -3474,7 +3480,9 @@ impl FcuElabExecutor {
                         if !fcu.pool.extra_slice(imp.methods).contains(&decl.0) {
                             return None;
                         }
-                        let subj_head = fcu_tyres::type_head_key_of_term(&fcu.pool, imp.subject);
+                        let subj_head = fcu.canonicalize_type_head(
+                            fcu_tyres::type_head_key_of_term(&fcu.pool, imp.subject),
+                        );
                         if subj_head != self_head && subj_head.kind != fcu::TypeHeadKind::Any {
                             return None;
                         }

@@ -3829,7 +3829,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                     .ok_or_else(|| {
                         VmError::CmttError(format!("invalid quote fragment index {}", fragment.0))
                     })?;
-                self.materialize_captured_comptime_locals(body, &mut frag)?;
+                self.materialize_captured_comptime_locals(&mut frag)?;
                 validate_runtime_interface(self.host, self.staged_synth, &frag)?;
                 let handle = self.code_store.insert_expr(Arc::new(frag));
                 Ok(EvalFlow::Value(VmVal::code(handle)))
@@ -3856,29 +3856,15 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
     /// self-contained when spliced at the call site.
     fn materialize_captured_comptime_locals(
         &mut self,
-        enclosing_body: &BodyIr,
         frag: &mut body_ir::BodyFragment,
     ) -> VmResult<()> {
         let Some(frame) = self.frames.last() else {
             return Ok(());
         };
-        let frame_locals = frame.locals.clone();
-
-        // Map mirrored fragment local indices back to their exact outer `enclosing_body` indices.
-        // `elaborate_code_quote` pushes `frag.context` entries first, then mirrors reachable,
-        // non-shadowed outer locals (skipping dead/synthetic unreachable temps like `for` loop
-        // internals) in strictly increasing declaration order with identical `(name, ty)`.
-        let mut ctx_names: rustc_hash::FxHashSet<SymId> = rustc_hash::FxHashSet::default();
-        for c in frag.context.iter() {
-            if let Some(name) = frag
-                .ir
-                .locals
-                .get(c.local.index())
-                .and_then(|m| m.name.get())
-            {
-                ctx_names.insert(name);
-            }
+        if frag.capture_outer_locals.is_empty() {
+            return Ok(());
         }
+        let frame_locals = frame.locals.clone();
 
         let mut defined: rustc_hash::FxHashSet<u32> = rustc_hash::FxHashSet::default();
         for p in frag.ports.iter() {
@@ -3928,84 +3914,18 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             }
         }
 
-        // Collect all non-shadowed outer candidate indices in declaration order.
-        let mut outer_candidates: SmallVec<[usize; 32]> = SmallVec::new();
-        for (outer_idx, outer_meta) in enclosing_body.locals.iter().enumerate() {
-            let shadowed = outer_meta
-                .name
-                .get()
-                .is_some_and(|s| ctx_names.contains(&s));
-            if !shadowed {
-                outer_candidates.push(outer_idx);
-            }
-        }
-        let is_outer_initialized = |vm: &Self, outer_idx: usize| -> bool {
-            let Some(&binding) = frame_locals.get(outer_idx) else {
-                return false;
-            };
-            let raw_val = match binding {
-                LocalBinding::Val(v) => v,
-                LocalBinding::Cell(c) => vm
-                    .slots
-                    .peek_cell_val(c)
-                    .unwrap_or(ComptimeVal::UNINIT),
-            };
-            !raw_val.is_uninit()
-        };
-
-        // Determine the mirrored prefix of `frag.ir.locals` (entries after `frag.context.len()`
-        // up to the first quote-internal `defined` local) and align it as an order-preserving
-        // subsequence of `outer_candidates` matching `(name, ty)`.
-        let mut frag_to_outer: rustc_hash::FxHashMap<LocalIdx, LocalIdx> =
-            rustc_hash::FxHashMap::default();
-        let mirror_start = frag.context.len();
-        let mut mirror_end = mirror_start;
-        while mirror_end < frag.ir.locals.len() && !defined.contains(&(mirror_end as u32)) {
-            mirror_end += 1;
-        }
-        let mut outer_pos: usize = 0;
-        for frag_idx in mirror_start..mirror_end {
-            let frag_meta = frag.ir.locals[frag_idx];
-            // Count how many remaining mirrored locals share this exact `(name, ty)` so if
-            // unreachable outer locals with the same `(name, ty)` were skipped, we prefer live
-            // initialized outer locals over uninitialized/skipped ones.
-            let rem_frag_same = (frag_idx..mirror_end)
-                .filter(|&k| {
-                    let m = frag.ir.locals[k];
-                    m.name == frag_meta.name && m.ty == frag_meta.ty
-                })
-                .count();
-            let matching_outers: SmallVec<[usize; 4]> = (outer_pos..outer_candidates.len())
-                .filter(|&c_pos| {
-                    let om = enclosing_body.locals[outer_candidates[c_pos]];
-                    om.name == frag_meta.name && om.ty == frag_meta.ty
-                })
-                .collect();
-            let chosen_c_pos = if matching_outers.len() > rem_frag_same {
-                // Prefer the earliest position that leaves enough initialized/live candidates.
-                let init_outers: SmallVec<[usize; 4]> = matching_outers
-                    .iter()
-                    .copied()
-                    .filter(|&c_pos| is_outer_initialized(self, outer_candidates[c_pos]))
-                    .collect();
-                if init_outers.len() >= rem_frag_same {
-                    Some(init_outers[init_outers.len() - rem_frag_same])
-                } else {
-                    matching_outers.first().copied()
-                }
-            } else {
-                matching_outers.first().copied()
-            };
-            if let Some(c_pos) = chosen_c_pos {
-                let outer_idx = outer_candidates[c_pos];
-                frag_to_outer.insert(LocalIdx(frag_idx as u32), LocalIdx(outer_idx as u32));
-                outer_pos = c_pos + 1;
-            }
-        }
-
+        // Resolve captured fragment locals strictly via the exact `(fragment_local -> outer_local)`
+        // mapping recorded at quote elaboration time (zero `(name, ty)` subsequence guessing).
         let resolve_outer_val =
             |vm: &mut Self, frag_loc: LocalIdx| -> VmResult<Option<ComptimeVal>> {
-                let outer_loc = frag_to_outer.get(&frag_loc).copied().unwrap_or(frag_loc);
+                let Some(outer_loc) = frag
+                    .capture_outer_locals
+                    .iter()
+                    .find(|cap| cap.fragment_local == frag_loc)
+                    .map(|cap| cap.outer_local)
+                else {
+                    return Ok(None);
+                };
                 let Some(&binding) = frame_locals.get(outer_loc.index()) else {
                     return Ok(None);
                 };
@@ -4100,6 +4020,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             frag.ir = builder.finish(e);
             frag.ports = Box::new([]);
             frag.context = Box::new([]);
+            frag.capture_outer_locals = Box::new([]);
             return Ok(());
         }
 
@@ -4190,6 +4111,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             result_ty: frag.result_ty,
             context: frag.context.clone(),
             ports: extra_ports.into_boxed_slice(),
+            capture_outer_locals: Box::new([]),
             ir: frag.ir.clone(),
         };
         let nested_refs: Vec<(
@@ -4210,6 +4132,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         };
         frag.context = new_ctx_entries.into_boxed_slice();
         frag.ports = new_port_entries.into_boxed_slice();
+        frag.capture_outer_locals = Box::new([]);
         frag.ir = builder.finish(final_root);
         Ok(())
     }
@@ -4600,8 +4523,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
             TermData::ValFloat64(_) => Some(TermId::F64),
             TermData::ValTuple(elems) => {
                 let elem_terms: SmallVec<[TermId; 4]> = elems.into_iter().collect();
-                let mut elem_tys: SmallVec<[TermId; 4]> =
-                    SmallVec::with_capacity(elem_terms.len());
+                let mut elem_tys: SmallVec<[TermId; 4]> = SmallVec::with_capacity(elem_terms.len());
                 for et in elem_terms {
                     elem_tys.push(self.infer_vm_val_type(VmVal::term(et))?);
                 }
@@ -11065,7 +10987,8 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         let tid = self.host.tid();
         // 1. Inherent comptime methods on `subj_ty`.
         if let Some(fcu) = self.host.fcu() {
-            let head = crate::world::type_head_key_for_term(self.pool(), subj_ty);
+            let head = fcu
+                .canonicalize_type_head(crate::world::type_head_key_for_term(self.pool(), subj_ty));
             let inherent_cands = fcu.inherent_index.lookup(head, name);
             for m_decl in inherent_cands {
                 if self.host.ensure_comptime_body(m_decl).is_ok() {
@@ -11083,12 +11006,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
 
         // 2. Lexical trait capabilities (`requires T :- Trait<...>`) on active call frames.
         let mut candidate_traits: SmallVec<[DeclId; 8]> = SmallVec::new();
-        let frame_decls: SmallVec<[DeclId; 8]> = self
-            .frames
-            .iter()
-            .rev()
-            .map(|f| f.decl)
-            .collect();
+        let frame_decls: SmallVec<[DeclId; 8]> = self.frames.iter().rev().map(|f| f.decl).collect();
         for fn_decl in frame_decls {
             let Ok(sig) = self.host.ensure_decl_sig(fn_decl) else {
                 continue;
@@ -11139,9 +11057,9 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                 if !matches_name {
                     continue;
                 }
-                if let Some(resolved_decl) =
-                    self.host
-                        .resolve_trait_method(trait_decl, m_decl, subj_ty)?
+                if let Some(resolved_decl) = self
+                    .host
+                    .resolve_trait_method(trait_decl, m_decl, subj_ty)?
                 {
                     if resolved_decl == m_decl {
                         let term = self.pool().intern_term(
@@ -11193,12 +11111,10 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
 
         // 3. Unit enum variant on a nominal enum type.
         if let TermData::Nominal { decl, .. } = self.pool().view(subj_ty)
-            && self.host.ensure_decl_meta(decl).is_ok_and(|m| {
-                matches!(
-                    m.kind,
-                    fcu::DeclKind::Enum | fcu::DeclKind::SyntheticEnum
-                )
-            })
+            && self
+                .host
+                .ensure_decl_meta(decl)
+                .is_ok_and(|m| matches!(m.kind, fcu::DeclKind::Enum | fcu::DeclKind::SyntheticEnum))
             && let Ok(nhdr) = self.host.ensure_nominal_header(decl)
         {
             let variants = crate::synth::decode_nominal_variants(self.pool(), nhdr.variants);
@@ -11276,12 +11192,7 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
         interface: DeclId,
         member: DeclId,
     ) -> VmResult<Option<(TermId, DeclId)>> {
-        let frame_decls: SmallVec<[DeclId; 8]> = self
-            .frames
-            .iter()
-            .rev()
-            .map(|f| f.decl)
-            .collect();
+        let frame_decls: SmallVec<[DeclId; 8]> = self.frames.iter().rev().map(|f| f.decl).collect();
         for fn_decl in frame_decls {
             let Ok(sig) = self.host.ensure_decl_sig(fn_decl) else {
                 continue;
@@ -11309,8 +11220,9 @@ impl<'a, H: ComptimeHost + ?Sized> ComptimeVm<'a, H> {
                                     TermData::Rigid { .. } | TermData::Bound { .. }
                                 )
                             {
-                                if let Some(m_decl) =
-                                    self.host.resolve_trait_method(interface, member, resolved)?
+                                if let Some(m_decl) = self
+                                    .host
+                                    .resolve_trait_method(interface, member, resolved)?
                                 {
                                     return Ok(Some((resolved, m_decl)));
                                 }

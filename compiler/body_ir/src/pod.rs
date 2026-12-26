@@ -11,7 +11,8 @@
 
 use crate::contracts::{
     BodyContractsRef, BodyFragmentRef, CompactOutcomeCase, CompactOutcomes, CompactOutcomesRef,
-    EntrySnapshot, FragmentContextEntry, FragmentPortEntry, ParamDefault, PredicateLabel,
+    EntrySnapshot, FragmentCaptureEntry, FragmentContextEntry, FragmentPortEntry, ParamDefault,
+    PredicateLabel,
 };
 use crate::handles::{
     BodyIrHeader, ExpansionSource, ExprId, LocalMeta, RawOp, RawPatOp, ReturnEmptyReplacement,
@@ -29,7 +30,7 @@ use std::fmt;
 pub const BODY_POD_MAGIC: [u8; 4] = *b"BDIR";
 
 /// Current `BodyIr` Pod format version.
-pub const BODY_POD_VERSION: u32 = 2;
+pub const BODY_POD_VERSION: u32 = 3;
 
 /// Error returned when validating or zero-copy slicing a serialized `BodyIr` Pod blob.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -129,7 +130,7 @@ pub struct MatchPlanPodDirEntry {
     pub sec_unreachable_arms: PodSection,
 }
 
-/// Directory entry for a single zero-copy [`BodyFragmentRef`] (`32 B`, Pod).
+/// Directory entry for a single zero-copy [`BodyFragmentRef`] (`40 B`, Pod).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FragmentPodDirEntry {
@@ -138,6 +139,7 @@ pub struct FragmentPodDirEntry {
     pub ir_byte_len: u32,
     pub sec_context: PodSection,
     pub sec_ports: PodSection,
+    pub sec_captures: PodSection,
 }
 
 /// Sealed marker trait for verified `#[repr(C)]`/`#[repr(transparent)]` Pod types with
@@ -189,11 +191,14 @@ unsafe impl Pod for CompactDagNode {}
 unsafe impl Pod for CompactListViewOps {}
 
 unsafe impl Pod for CompactCaseViewOps {}
+
 unsafe impl Pod for CompactViewCall {}
 
 unsafe impl Pod for FragmentContextEntry {}
 
 unsafe impl Pod for FragmentPortEntry {}
+
+unsafe impl Pod for FragmentCaptureEntry {}
 
 unsafe impl Pod for BodyPodHeader {}
 
@@ -359,12 +364,14 @@ pub fn write_body_ir_into(body: &BodyIr, out: &mut Vec<u8>) -> (usize, usize) {
         let (sub_abs, sub_len) = write_body_ir_into(&frag.ir, out);
         let sec_context = push_pod_slice(out, base, &frag.context);
         let sec_ports = push_pod_slice(out, base, &frag.ports);
+        let sec_captures = push_pod_slice(out, base, &frag.capture_outer_locals);
         frag_dir.push(FragmentPodDirEntry {
             result_ty: frag.result_ty,
             ir_byte_offset: u32::try_from(sub_abs - base).expect("fragment offset overflow"),
             ir_byte_len: u32::try_from(sub_len).expect("fragment len overflow"),
             sec_context,
             sec_ports,
+            sec_captures,
         });
     }
     let sec_fragment_dir = push_pod_slice(out, base, &frag_dir);
@@ -621,10 +628,12 @@ pub(crate) fn decode_fragment_pod<'a>(
     let ir = body_ir_ref_from_bytes(&blob[start..end])?;
     let context = read_pod_slice::<FragmentContextEntry>(blob, entry.sec_context)?;
     let ports = read_pod_slice::<FragmentPortEntry>(blob, entry.sec_ports)?;
+    let capture_outer_locals = read_pod_slice::<FragmentCaptureEntry>(blob, entry.sec_captures)?;
     Ok(BodyFragmentRef {
         ir,
         context,
         ports,
+        capture_outer_locals,
         result_ty: entry.result_ty,
     })
 }
@@ -634,5 +643,5 @@ const _: () = {
     assert!(std::mem::size_of::<BodyPodHeader>() == 272);
     assert!(std::mem::align_of::<BodyPodHeader>() == 8);
     assert!(std::mem::size_of::<MatchPlanPodDirEntry>() == 64);
-    assert!(std::mem::size_of::<FragmentPodDirEntry>() == 32);
+    assert!(std::mem::size_of::<FragmentPodDirEntry>() == 40);
 };

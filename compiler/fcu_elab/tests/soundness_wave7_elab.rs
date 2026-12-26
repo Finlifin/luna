@@ -762,3 +762,139 @@ pub fn match_opt_symbol(s: ?Symbol) -> bool {
         body.match_plans.len()
     );
 }
+
+#[test]
+fn w5_cmtt_explicit_capture_shadowed_duplicate_locals_across_branches() {
+    let src = r#"
+pub comptime fn make_shadowed(pick: bool) -> < frame: usize |- bool > {
+    let tag: usize = 999usize;
+    let _keep = tag;
+    if pick {
+        let tag: usize = 111usize;
+        '(frame == tag)
+    } else {
+        let tag: usize = 222usize;
+        '(frame == tag)
+    }
+}
+"#;
+    let (fcu, errors) = elaborate_source(src);
+    assert!(
+        errors.is_empty(),
+        "shadowed CMTT quote branches must elaborate cleanly, got: {errors:#?}"
+    );
+    let fn_decl = find_decl(&fcu, "make_shadowed", DeclKind::Function);
+    let body = fcu
+        .body_store
+        .get(fcu.decls.bodies.get(fn_decl.0))
+        .expect("make_shadowed body");
+    assert_eq!(body.quote_fragments.len(), 2);
+    // Both fragments must carry explicit, distinct `(frag_local -> outer_local)` mappings!
+    let cap0 = &body.quote_fragments[0].capture_outer_locals;
+    let cap1 = &body.quote_fragments[1].capture_outer_locals;
+    assert_eq!(cap0.len(), 1, "expected 1 explicit capture in then-branch");
+    assert_eq!(cap1.len(), 1, "expected 1 explicit capture in else-branch");
+    assert_ne!(
+        cap0[0].outer_local, cap1[0].outer_local,
+        "shadowed `tag` locals in separate branches must map to distinct outer slots"
+    );
+
+    let exec = fcu_elab::FcuElabExecutor::new(false);
+    for (pick, expected) in [(true, 111u64), (false, 222u64)] {
+        for tier in [
+            comptime_vm::ExecutionTier::Tier0Only,
+            comptime_vm::ExecutionTier::Tier1Only,
+        ] {
+            let mut pt = fcu.per_thread(fcu::ThreadId::MAIN);
+            let mut host = comptime_vm::FcuComptimeHost::new(&mut pt, &exec);
+            let mut staged = comptime_vm::StagedSynthDefs::new(
+                fcu::AnalUnit::fn_body(fn_decl),
+                PackageId(0),
+                fcu::FileId(0),
+                fcu::ModuleId(0),
+            );
+            let mut diags = Vec::new();
+            let mut vm = comptime_vm::ComptimeVm::new(
+                &mut host,
+                fcu::AnalUnit::fn_body(fn_decl),
+                comptime_vm::VmBudget::default(),
+                &mut staged,
+                &mut diags,
+            );
+            vm.tier = tier;
+            let code_val = vm
+                .eval_body_val(&body, &[comptime_vm::ComptimeVal::bool(pick)])
+                .expect("shadowed CMTT branch eval should succeed");
+            let handle = code_val.as_code().expect("expected Code handle");
+            let mat = vm.code_store.get_expr(handle).expect("valid code handle");
+            assert!(mat.capture_outer_locals.is_empty());
+            let baked = (0..mat.ir.ops.len()).any(|raw| {
+                match mat.ir.expr_view(body_ir::ExprId(raw as u32)) {
+                    body_ir::ExprView::LitU64(v) => v == expected,
+                    body_ir::ExprView::LitI64(v) => v == expected as i64,
+                    body_ir::ExprView::LitTerm(t) => matches!(
+                        fcu.pool.view(t),
+                        semantic_pool::TermData::ValInt(big) if big.to_u64() == Some(expected)
+                    ),
+                    _ => false,
+                }
+            });
+            assert!(
+                baked,
+                "pick={pick} tier={tier:?}: expected baked {expected} from shadowed outer `tag`"
+            );
+        }
+    }
+}
+
+#[test]
+fn w5_bitvec_generic_impl_and_no_string_name_collision() {
+    let src = r#"
+pub trait MyEq {
+    fn my_eq(*self, other: *Self) -> bool;
+}
+
+impl MyEq for BitVec<N> where N: Integer {
+    fn my_eq(*self, other: *Self) -> bool {
+        self.* == other.*
+    }
+}
+
+pub fn check_eq(a: T, b: T) -> bool where T, requires T :- MyEq {
+    a.my_eq(b.ref)
+}
+
+pub fn test_bv31(x: BitVec<31>, y: BitVec<31>) -> bool {
+    check_eq(x, y)
+}
+
+pub mod user_ns {
+    pub struct BitVec where T {
+        pub val: T,
+    }
+}
+
+pub fn use_user_bitvec(v: user_ns.BitVec<i32>) -> i32 {
+    v.val
+}
+"#;
+    let (fcu, errors) = elaborate_source(src);
+    assert!(
+        errors.is_empty(),
+        "generic BitVec<N> impl & user struct BitVec<T> must elaborate cleanly, got: {errors:#?}"
+    );
+    let trait_decl = find_decl(&fcu, "MyEq", DeclKind::Trait);
+    let bv31 = fcu.pool.intern_term(
+        fcu::ThreadId::MAIN,
+        &semantic_pool::TermKey::Primitive(semantic_pool::Primitive::BitVec(31)),
+    );
+    assert!(
+        fcu.type_satisfies_trait_impl(trait_decl, bv31),
+        "BitVec<31> must satisfy generic `impl MyEq for BitVec<N>`"
+    );
+    let user_bv = find_decl(&fcu, "BitVec", DeclKind::Struct);
+    assert!(
+        !fcu.decls.is_builtin_bitvec(user_bv),
+        "user `struct BitVec` must NEVER be treated as `.BitVec'builtin`"
+    );
+}

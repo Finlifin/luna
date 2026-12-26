@@ -339,7 +339,7 @@ pub fn is_impl_overridable_for_subject(
         return true;
     }
     // Check if any more-specific specialization exists in the same head bucket.
-    let head = type_head_key_of_term(&fcu.pool, hdr.subject);
+    let head = fcu.canonicalize_type_head(type_head_key_of_term(&fcu.pool, hdr.subject));
     if head.kind != fcu::TypeHeadKind::Any {
         let mut bucket = fcu.impl_index.lookup_bucket(trait_decl, head);
         bucket.extend(fcu.hir.syntactic_impl_candidates(trait_decl, head));
@@ -380,7 +380,9 @@ pub fn is_impl_overridable_for_subject_driving<E: UnitExecutor>(
     if matches!(pt.fcu.pool.view(hdr.subject), TermData::Bound { .. }) {
         return true;
     }
-    let head = type_head_key_of_term(&pt.fcu.pool, hdr.subject);
+    let head = pt
+        .fcu
+        .canonicalize_type_head(type_head_key_of_term(&pt.fcu.pool, hdr.subject));
     if head.kind != fcu::TypeHeadKind::Any {
         let mut bucket = pt.fcu.impl_index.lookup_bucket(trait_decl, head);
         bucket.extend(pt.fcu.hir.syntactic_impl_candidates(trait_decl, head));

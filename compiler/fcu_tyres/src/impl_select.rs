@@ -234,8 +234,9 @@ fn collect_candidates<E: UnitExecutor>(
     exec: Option<&E>,
     qctx: &ImplQueryContext<'_>,
     trait_id: DeclId,
-    head: TypeHeadKey,
+    raw_head: TypeHeadKey,
 ) -> Result<Vec<RawCandidate>, ElabError> {
+    let head = pt.fcu.canonicalize_type_head(raw_head);
     // Always record DepGraph edges on `PerThread`!
     pt.record_dep(Dependee::ImplSet { trait_id, head });
     pt.record_dep(Dependee::BlanketImplSet(trait_id));
@@ -899,7 +900,9 @@ pub fn resolve_inherent_members(
     subject: InferTermId,
     name: SymId,
 ) -> Vec<DeclId> {
-    let head = type_head_key_of_infer(arena, &pt.fcu.pool, subject);
+    let head = pt
+        .fcu
+        .canonicalize_type_head(type_head_key_of_infer(arena, &pt.fcu.pool, subject));
     pt.record_dep(Dependee::InherentSet { head, name });
     pt.fcu.inherent_index.lookup(head, name)
 }

@@ -69,7 +69,7 @@ impl InherentSlots {
             let member_phase = phase(fcu, member, Some(hdr));
             // Built members may have been committed while reducing the
             // subject, so they need not appear among the source roots.
-            let head = type_head_key_of_term(&fcu.pool, hdr.subject);
+            let head = fcu.canonicalize_type_head(type_head_key_of_term(&fcu.pool, hdr.subject));
             for other in fcu.inherent_index.lookup(head, meta.name) {
                 if other != member
                     && let Some(parent) = impl_parent(fcu, other)
@@ -161,7 +161,10 @@ pub(crate) fn install(
 ) -> ElabResult<()> {
     let hdr = header(exec, elab, decl)?;
     let trait_id = hdr.trait_decl;
-    let head = type_head_key_of_term(elab.pool(), hdr.subject);
+    let head = elab
+        .pt
+        .fcu
+        .canonicalize_type_head(type_head_key_of_term(elab.pool(), hdr.subject));
     let mut visible = elab.local_impl_overlay.candidates(trait_id, head);
     if hdr.named_impl.is_some() || visible.contains(&decl) {
         return Ok(());

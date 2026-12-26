@@ -101,6 +101,9 @@ const PRES_SYMBOL_ENUM: u32 = 1 << 17;
 
 const PRES_MEMBER_DEFAULTS: u32 = 1 << 18;
 
+/// Concentrated `.BitVec'builtin` type-constructor binding marker (zero payload bytes).
+const PRES_BUILTIN_BITVEC: u32 = 1 << 19;
+
 // ── TermSection Compact Codec Tags ──────────────────────────────────────────
 
 const TTAG_ANY: u8 = 0;
@@ -2174,6 +2177,7 @@ struct RawDeclMetaRec {
     const_ty: Option<u32>,
     symbol_enum_syms: Option<Vec<u32>>,
     member_default_terms: Option<Vec<u32>>,
+    is_builtin_bitvec: bool,
 }
 
 fn decode_semantic_meta_blob(
@@ -2509,6 +2513,7 @@ fn decode_semantic_meta_blob(
         } else {
             None
         };
+        let is_builtin_bitvec = (mask & PRES_BUILTIN_BITVEC) != 0;
         out.push(RawDeclMetaRec {
             parent_disk,
             module_rel,
@@ -2531,6 +2536,7 @@ fn decode_semantic_meta_blob(
             const_ty,
             symbol_enum_syms,
             member_default_terms,
+            is_builtin_bitvec,
         });
     }
     Ok((parents, out))
@@ -2902,6 +2908,9 @@ pub fn export_package_to_flimg_with_exec<S: std::hash::BuildHasher>(
             }
             if const_opt.is_some() {
                 mask |= PRES_CONST_TY;
+            }
+            if fcu.decls.is_builtin_bitvec(decl) {
+                mask |= PRES_BUILTIN_BITVEC;
             }
             meta_blob.put_u32(mask);
 
@@ -3505,6 +3514,16 @@ pub fn mount_upstream_flimg(
     let mut impl_buckets: FxHashMap<(DeclId, TypeHeadKey), Vec<DeclId>> = FxHashMap::default();
     let mut impl_blankets: FxHashMap<DeclId, Vec<DeclId>> = FxHashMap::default();
 
+    // Register concentrated `.BitVec'builtin` bindings before indexing impls so polymorphic
+    // `BitVec<N>` impls canonicalize to `PrimitiveBitVec(0)` regardless of declaration order.
+    if let Some(recs) = meta_recs.as_ref() {
+        for (&decl_id, rec) in decl_ids.iter().zip(recs.iter()) {
+            if rec.is_builtin_bitvec {
+                fcu.decls.register_builtin_bitvec(decl_id);
+            }
+        }
+    }
+
     for (local_idx, (&decl_id, pod)) in decl_ids.iter().zip(decl_entries).enumerate() {
         let sig_term = if pod.sig_term > 0 {
             term_table
@@ -3969,7 +3988,7 @@ pub fn mount_upstream_flimg(
                 fcu.decls.impls.publish(decl_id.0, hdr);
 
                 // Populate `FrozenImplIndex` / `FrozenInherentIndex` from restored `ImplHeaderData`!
-                let head = type_head_key_of_term(&fcu.pool, subject);
+                let head = fcu.canonicalize_type_head(type_head_key_of_term(&fcu.pool, subject));
                 if !DeclFlags::from_bits_truncate(pod.flags).contains(DeclFlags::IS_LOCAL_IMPL) {
                     if trait_decl.0 != u32::MAX {
                         if named_impl.is_none() {

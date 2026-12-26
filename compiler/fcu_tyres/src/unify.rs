@@ -633,9 +633,17 @@ fn unify_frozen(
         if !referenced_holes.is_empty() {
             let atoms1 = pool.env_atoms(tr1.env);
             let atoms2 = pool.env_atoms(tr2.env);
+            let resolve_hole =
+                |env: RuntimeEnvId, atoms: &[RuntimeAtom], h: u16| -> Option<RuntimeAtom> {
+                    if env.is_empty() {
+                        Some(RuntimeAtom::bound(0, u32::from(h)))
+                    } else {
+                        atoms.get(h as usize).copied()
+                    }
+                };
             let all_same_atoms = referenced_holes.iter().all(|&h| {
                 matches!(
-                    (atoms1.get(h as usize), atoms2.get(h as usize)),
+                    (resolve_hole(tr1.env, &atoms1, h), resolve_hole(tr2.env, &atoms2, h)),
                     (Some(a1), Some(a2)) if a1 == a2
                 )
             });
@@ -667,10 +675,21 @@ fn unify_frozen(
 
     // Runtime-sorted identity comparison: NEVER rebind distinct runtime objects!
     if s1 == Sort::Runtime {
-        if let (Some(a1), Some(a2)) = (
-            extract_single_runtime_atom(pool, tr1),
-            extract_single_runtime_atom(pool, tr2),
-        ) {
+        let resolve_rt = |tr: TypeRef| {
+            extract_single_runtime_atom(pool, tr).or_else(|| {
+                if tr.env.is_empty()
+                    && let TermData::Hole {
+                        index,
+                        sort: Sort::Runtime,
+                    } = pool.view(tr.core)
+                {
+                    Some(RuntimeAtom::bound(0, u32::from(index)))
+                } else {
+                    None
+                }
+            })
+        };
+        if let (Some(a1), Some(a2)) = (resolve_rt(tr1), resolve_rt(tr2)) {
             if a1 == a2 {
                 return Ok(());
             }
@@ -766,6 +785,46 @@ fn unify_frozen(
                     })
                 }
             };
+        }
+        (
+            TermData::NormalForm {
+                head,
+                sort: semantic_pool::Sort::Type,
+                args,
+            },
+            TermData::Primitive(semantic_pool::Primitive::BitVec(w)),
+        ) if args.len() == 1 && ptc.is_builtin_bitvec_head(*head) => {
+            let w_term = intern_bitvec_width(pool, tid, *w);
+            return unify_frozen(
+                pool,
+                tid,
+                TypeRef::new(args[0], tr1.env),
+                TypeRef::new(w_term, tr2.env),
+                depth + 1,
+                ptc,
+                opts,
+                budget,
+            );
+        }
+        (
+            TermData::Primitive(semantic_pool::Primitive::BitVec(w)),
+            TermData::NormalForm {
+                head,
+                sort: semantic_pool::Sort::Type,
+                args,
+            },
+        ) if args.len() == 1 && ptc.is_builtin_bitvec_head(*head) => {
+            let w_term = intern_bitvec_width(pool, tid, *w);
+            return unify_frozen(
+                pool,
+                tid,
+                TypeRef::new(w_term, tr1.env),
+                TypeRef::new(args[0], tr2.env),
+                depth + 1,
+                ptc,
+                opts,
+                budget,
+            );
         }
         (TermData::NormalForm { .. }, _) | (_, TermData::NormalForm { .. }) => {
             return match ptc.prove_type_eq(tr1, tr2, budget) {
@@ -1628,6 +1687,54 @@ fn unify_template_vs_frozen<'bump>(
             }
             Ok(())
         }
+        (
+            TermData::NormalForm {
+                head,
+                sort: semantic_pool::Sort::Type,
+                args: t_args,
+            },
+            TermData::Primitive(semantic_pool::Primitive::BitVec(w)),
+        ) if t_args.len() == 1 && ptc.is_builtin_bitvec_head(*head) => {
+            let w_term = intern_bitvec_width(pool, tid, *w);
+            unify_template_vs_frozen(
+                arena,
+                pool,
+                tid,
+                t_args[0],
+                tmpl_env,
+                args,
+                TypeRef::new(w_term, actual.env),
+                nesting,
+                depth + 1,
+                ptc,
+                opts,
+                budget,
+            )
+        }
+        (
+            TermData::Primitive(semantic_pool::Primitive::BitVec(w)),
+            TermData::NormalForm {
+                head,
+                sort: semantic_pool::Sort::Type,
+                args: a_args,
+            },
+        ) if a_args.len() == 1 && ptc.is_builtin_bitvec_head(*head) => {
+            let w_term = intern_bitvec_width(pool, tid, *w);
+            unify_template_vs_frozen(
+                arena,
+                pool,
+                tid,
+                w_term,
+                tmpl_env,
+                args,
+                TypeRef::new(a_args[0], actual.env),
+                nesting,
+                depth + 1,
+                ptc,
+                opts,
+                budget,
+            )
+        }
         (TermData::NormalForm { .. }, _) | (_, TermData::NormalForm { .. }) => {
             Err(UnifyError::NormalFormMismatch {
                 left: template,
@@ -2334,6 +2441,58 @@ fn unify_template_vs_template<'bump>(
             }
             Ok(())
         }
+        (
+            TermData::NormalForm {
+                head,
+                sort: semantic_pool::Sort::Type,
+                args: s1,
+            },
+            TermData::Primitive(semantic_pool::Primitive::BitVec(w)),
+        ) if s1.len() == 1 && ptc.is_builtin_bitvec_head(*head) => {
+            let w_term = intern_bitvec_width(pool, tid, *w);
+            unify_template_vs_template(
+                arena,
+                pool,
+                tid,
+                s1[0],
+                e1,
+                a1,
+                w_term,
+                e2,
+                a2,
+                nesting,
+                depth + 1,
+                ptc,
+                opts,
+                budget,
+            )
+        }
+        (
+            TermData::Primitive(semantic_pool::Primitive::BitVec(w)),
+            TermData::NormalForm {
+                head,
+                sort: semantic_pool::Sort::Type,
+                args: s2,
+            },
+        ) if s2.len() == 1 && ptc.is_builtin_bitvec_head(*head) => {
+            let w_term = intern_bitvec_width(pool, tid, *w);
+            unify_template_vs_template(
+                arena,
+                pool,
+                tid,
+                w_term,
+                e1,
+                a1,
+                s2[0],
+                e2,
+                a2,
+                nesting,
+                depth + 1,
+                ptc,
+                opts,
+                budget,
+            )
+        }
         (TermData::NormalForm { .. }, _) | (_, TermData::NormalForm { .. }) => {
             Err(UnifyError::NormalFormMismatch {
                 left: t1,
@@ -2966,5 +3125,20 @@ pub(crate) fn push_children(data: TermData, depth: u32, stack: &mut SmallVec<[(T
                 stack.push((c, depth));
             }
         }
+    }
+}
+
+#[inline]
+fn intern_bitvec_width(pool: &SemanticPool, tid: ThreadId, w: u32) -> TermId {
+    if let Ok(small) = i32::try_from(w) {
+        pool.intern_term(tid, &semantic_pool::TermKey::ValIntI32(small))
+    } else {
+        pool.intern_term(
+            tid,
+            &semantic_pool::TermKey::ValIntBig {
+                negative: false,
+                limbs: &[w],
+            },
+        )
     }
 }

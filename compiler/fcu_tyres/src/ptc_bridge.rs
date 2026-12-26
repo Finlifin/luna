@@ -92,6 +92,11 @@ pub trait PtcOracle {
     ) -> PtcDecision {
         PtcDecision::Unknown
     }
+
+    /// Returns `true` iff `decl` is a registered concentrated `.BitVec'builtin` binding.
+    fn is_builtin_bitvec_head(&self, _decl: DeclId) -> bool {
+        false
+    }
 }
 
 /// Zero-cost no-op PTC oracle for purely syntactic/structural queries (no lexical premises).
@@ -320,5 +325,9 @@ impl<W: PtcQueryWorld + ?Sized> PtcOracle for FcuPtcAdapter<'_, W> {
             Formula::Not(Box::new(atom))
         };
         self.stack.entails(self.world, &goal, pb).into()
+    }
+
+    fn is_builtin_bitvec_head(&self, decl: DeclId) -> bool {
+        self.world.is_builtin_bitvec_head(decl)
     }
 }

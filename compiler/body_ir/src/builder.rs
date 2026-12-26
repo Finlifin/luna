@@ -2506,6 +2506,9 @@ impl BodyIrBuilder {
                 for port in qf.ports.iter() {
                     mark_local(&mut used_local, port.default_caller_local);
                 }
+                for cap in qf.capture_outer_locals.iter() {
+                    mark_local(&mut used_local, cap.outer_local);
+                }
             }
         }
 
@@ -2577,6 +2580,14 @@ impl BodyIrBuilder {
                         && mapped.is_some()
                     {
                         port.default_caller_local = mapped;
+                    }
+                }
+                for cap in cloned.capture_outer_locals.iter_mut() {
+                    if let Some(ol) = cap.outer_local.to_option()
+                        && let Some(&mapped) = local_map.get(ol.index())
+                        && mapped.is_some()
+                    {
+                        cap.outer_local = mapped;
                     }
                 }
                 self.quote_fragments.push(cloned);

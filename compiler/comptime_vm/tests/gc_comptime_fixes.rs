@@ -14,9 +14,9 @@
 use std::sync::Arc;
 
 use body_ir::{
-    AnalUnitId, BodyFragment, BodyIr, BodyIrBuilder, ContractBoundary, FragmentContextEntry,
-    FragmentPortEntry, FunctionPhase, IntegerOp, LocalFlags, LocalIdx, LocalMeta, RawOp,
-    SafetyLevel, SourceRange, TypeRef,
+    AnalUnitId, BodyFragment, BodyIr, BodyIrBuilder, ContractBoundary, FragmentCaptureEntry,
+    FragmentContextEntry, FragmentPortEntry, FunctionPhase, IntegerOp, LocalFlags, LocalIdx,
+    LocalMeta, RawOp, SafetyLevel, SourceRange, TypeRef,
 };
 use comptime_vm::{
     ComptimeArena, ComptimeVal, ComptimeVm, ExecutionTier, FcuComptimeHost, StagedSynthDefs,
@@ -24,9 +24,8 @@ use comptime_vm::{
 };
 use fcu::{
     AnalUnit, ContractBoundary as FcuBoundary, DeclAttrBits, DeclFlags, DeclKind, DeclMeta,
-    DeclSigData, ElabResult, ExtraSlice, Fcu, FileId, ImplHeaderData, ImplPhase,
-    ModuleId, PackageId, PerThread, Sort, StableDefHash128, ThreadId, TraitHeaderData,
-    UnitExecutor,
+    DeclSigData, ElabResult, ExtraSlice, Fcu, FileId, ImplHeaderData, ImplPhase, ModuleId,
+    PackageId, PerThread, Sort, StableDefHash128, ThreadId, TraitHeaderData, UnitExecutor,
 };
 use semantic_pool::{DeclId, OptDeclId, OptSymId, ParamSpec, TermData, TermId, TermKey};
 
@@ -103,7 +102,10 @@ fn gc_list_budget_reclaims_dead_lists_and_preserves_snapshots() {
     }
     let _ = arena.collect_garbage(&[snap, keep_str, cur]);
     assert!(arena.live_bytes() < 512, "live={}", arena.live_bytes());
-    assert_eq!(arena.read_str(&fcu.pool, keep_str), Some("retained_snapshot"));
+    assert_eq!(
+        arena.read_str(&fcu.pool, keep_str),
+        Some("retained_snapshot")
+    );
     let frozen_snap = arena
         .freeze_val_to_term(&fcu.pool, tid, snap, false)
         .unwrap();
@@ -181,7 +183,12 @@ fn gc_list_budget_reclaims_dead_lists_and_preserves_snapshots() {
     let exec = DummyExec;
     let mut pt = fcu.per_thread(tid);
     let mut host = FcuComptimeHost::new(&mut pt, &exec);
-    let mut staged = StagedSynthDefs::new(AnalUnit::fn_body(fn_decl), PackageId(0), FileId(0), ModuleId(0));
+    let mut staged = StagedSynthDefs::new(
+        AnalUnit::fn_body(fn_decl),
+        PackageId(0),
+        FileId(0),
+        ModuleId(0),
+    );
     let mut diags = Vec::new();
     let budget = VmBudget::default().with_arena_bytes(8192);
     let mut vm = ComptimeVm::new(
@@ -192,8 +199,13 @@ fn gc_list_budget_reclaims_dead_lists_and_preserves_snapshots() {
         &mut diags,
     );
     vm.tier = ExecutionTier::Tier1Only;
-    let result = vm.eval_body(&body, &[]).expect("GC should keep live bytes under 8 KiB");
-    assert_eq!(vm.arena.read_i128(&fcu.pool, ComptimeVal::term(result)), Some(42 + 199));
+    let result = vm
+        .eval_body(&body, &[])
+        .expect("GC should keep live bytes under 8 KiB");
+    assert_eq!(
+        vm.arena.read_i128(&fcu.pool, ComptimeVal::term(result)),
+        Some(42 + 199)
+    );
 }
 
 #[test]
@@ -272,7 +284,8 @@ fn gc_fm_comptime_ord_default_trait_method_dispatches_on_narrow_u32() {
         },
     );
     let head = comptime_vm::type_head_key_for_term(&fcu.pool, TermId::U32);
-    fcu.impl_index.publish_bucket(trait_decl, head, vec![impl_decl]);
+    fcu.impl_index
+        .publish_bucket(trait_decl, head, vec![impl_decl]);
 
     // `u32.cmp(self, other) -> bool`: returns `self < other`.
     {
@@ -359,7 +372,12 @@ fn gc_fm_comptime_ord_default_trait_method_dispatches_on_narrow_u32() {
         let exec = DummyExec;
         let mut pt = fcu.per_thread(tid);
         let mut host = FcuComptimeHost::new(&mut pt, &exec);
-        let mut staged = StagedSynthDefs::new(AnalUnit::fn_body(caller_decl), PackageId(0), FileId(0), ModuleId(0));
+        let mut staged = StagedSynthDefs::new(
+            AnalUnit::fn_body(caller_decl),
+            PackageId(0),
+            FileId(0),
+            ModuleId(0),
+        );
         let mut diags = Vec::new();
         let mut vm = ComptimeVm::new(
             &mut host,
@@ -381,7 +399,13 @@ fn gc_matroid_comptime_positional_type_param_qualified_and_named_field_dispatch(
     let fcu = Fcu::new(1);
     let tid = ThreadId::MAIN;
 
-    let trait_decl = alloc_decl(&fcu, DeclKind::Trait, DeclFlags::empty(), "Choice", OptDeclId::NONE);
+    let trait_decl = alloc_decl(
+        &fcu,
+        DeclKind::Trait,
+        DeclFlags::empty(),
+        "Choice",
+        OptDeclId::NONE,
+    );
     let accepts_member = alloc_decl(
         &fcu,
         DeclKind::Method,
@@ -389,7 +413,13 @@ fn gc_matroid_comptime_positional_type_param_qualified_and_named_field_dispatch(
         "accepts",
         OptDeclId::some(trait_decl),
     );
-    let positive_decl = alloc_decl(&fcu, DeclKind::Struct, DeclFlags::empty(), "Positive", OptDeclId::NONE);
+    let positive_decl = alloc_decl(
+        &fcu,
+        DeclKind::Struct,
+        DeclFlags::empty(),
+        "Positive",
+        OptDeclId::NONE,
+    );
     let positive_ty = fcu.pool.intern_term(
         tid,
         &TermKey::Nominal {
@@ -397,8 +427,20 @@ fn gc_matroid_comptime_positional_type_param_qualified_and_named_field_dispatch(
             args: &[],
         },
     );
-    let rt_impl = alloc_decl(&fcu, DeclKind::Impl, DeclFlags::empty(), "rt_choice", OptDeclId::NONE);
-    let ct_impl = alloc_decl(&fcu, DeclKind::Impl, DeclFlags::IS_COMPTIME, "ct_choice", OptDeclId::NONE);
+    let rt_impl = alloc_decl(
+        &fcu,
+        DeclKind::Impl,
+        DeclFlags::empty(),
+        "rt_choice",
+        OptDeclId::NONE,
+    );
+    let ct_impl = alloc_decl(
+        &fcu,
+        DeclKind::Impl,
+        DeclFlags::IS_COMPTIME,
+        "ct_choice",
+        OptDeclId::NONE,
+    );
     let ct_accepts = alloc_decl(
         &fcu,
         DeclKind::Method,
@@ -482,7 +524,11 @@ fn gc_matroid_comptime_positional_type_param_qualified_and_named_field_dispatch(
             &fcu,
             DeclKind::Function,
             DeclFlags::IS_COMPTIME,
-            if use_named_field { "eval_method" } else { "eval_qualified" },
+            if use_named_field {
+                "eval_method"
+            } else {
+                "eval_qualified"
+            },
             OptDeclId::NONE,
         );
         let bound_x = fcu.pool.intern_term(
@@ -583,7 +629,12 @@ fn gc_matroid_comptime_positional_type_param_qualified_and_named_field_dispatch(
             let exec = DummyExec;
             let mut pt = fcu.per_thread(tid);
             let mut host = FcuComptimeHost::new(&mut pt, &exec);
-            let mut staged = StagedSynthDefs::new(AnalUnit::fn_body(eval_decl), PackageId(0), FileId(0), ModuleId(0));
+            let mut staged = StagedSynthDefs::new(
+                AnalUnit::fn_body(eval_decl),
+                PackageId(0),
+                FileId(0),
+                ModuleId(0),
+            );
             let mut diags = Vec::new();
             let mut vm = ComptimeVm::new(
                 &mut host,
@@ -656,6 +707,11 @@ fn gc_cmtt_branch_materializes_captured_local_past_skipped_synthetic_temps() {
             default_caller_local: LocalIdx::NONE,
         }]
         .into_boxed_slice(),
+        capture_outer_locals: vec![FragmentCaptureEntry {
+            fragment_local: frag_tag,
+            outer_local: LocalIdx(2),
+        }]
+        .into_boxed_slice(),
         ir: fb.finish(eq_e),
     };
 
@@ -668,8 +724,18 @@ fn gc_cmtt_branch_materializes_captured_local_past_skipped_synthetic_temps() {
         ContractBoundary::Public,
         SPAN,
     );
-    let _synth0 = eb.push_local(LocalMeta::new(usize_tr, OptSymId::NONE, LocalFlags::empty(), 0));
-    let _synth1 = eb.push_local(LocalMeta::new(usize_tr, OptSymId::NONE, LocalFlags::empty(), 0));
+    let _synth0 = eb.push_local(LocalMeta::new(
+        usize_tr,
+        OptSymId::NONE,
+        LocalFlags::empty(),
+        0,
+    ));
+    let _synth1 = eb.push_local(LocalMeta::new(
+        usize_tr,
+        OptSymId::NONE,
+        LocalFlags::empty(),
+        0,
+    ));
     let outer_tag = eb.push_local(LocalMeta::new(
         usize_tr,
         OptSymId::some(tag_sym),
@@ -694,7 +760,12 @@ fn gc_cmtt_branch_materializes_captured_local_past_skipped_synthetic_temps() {
         let exec = DummyExec;
         let mut pt = fcu.per_thread(tid);
         let mut host = FcuComptimeHost::new(&mut pt, &exec);
-        let mut staged = StagedSynthDefs::new(AnalUnit::fn_body(fn_decl), PackageId(0), FileId(0), ModuleId(0));
+        let mut staged = StagedSynthDefs::new(
+            AnalUnit::fn_body(fn_decl),
+            PackageId(0),
+            FileId(0),
+            ModuleId(0),
+        );
         let mut diags = Vec::new();
         let mut vm = ComptimeVm::new(
             &mut host,
@@ -704,7 +775,9 @@ fn gc_cmtt_branch_materializes_captured_local_past_skipped_synthetic_temps() {
             &mut diags,
         );
         vm.tier = tier;
-        let code_val = vm.eval_body_val(&body, &[]).expect("quote eval should succeed");
+        let code_val = vm
+            .eval_body_val(&body, &[])
+            .expect("quote eval should succeed");
         let handle = code_val.as_code().expect("expected Code handle");
         let mat_frag = vm.code_store.get_expr(handle).expect("valid code handle");
         // Verify `tag` was baked as a literal constant (no dangling `Local(frag_tag)` reference!).
@@ -719,5 +792,168 @@ fn gc_cmtt_branch_materializes_captured_local_past_skipped_synthetic_temps() {
             !has_dangling_tag,
             "captured local `tag` must be materialized past skipped synthetic temps"
         );
+    }
+}
+
+#[test]
+fn gc_cmtt_explicit_capture_disambiguates_shadowed_duplicate_locals() {
+    let fcu = Fcu::new(1);
+    let tid = ThreadId::MAIN;
+    let fn_decl = alloc_decl(
+        &fcu,
+        DeclKind::Function,
+        DeclFlags::IS_COMPTIME,
+        "make_shadowed_branch",
+        OptDeclId::NONE,
+    );
+    let frame_sym = fcu.pool.intern_sym(tid, "frame");
+    let tag_sym = fcu.pool.intern_sym(tid, "tag");
+    let usize_tr = TypeRef::from_closed(TermId::USIZE);
+    let bool_tr = TypeRef::from_closed(TermId::BOOL);
+    let void_tr = TypeRef::from_closed(TermId::VOID);
+
+    // Enclosing body has THREE live, initialized outer locals with the EXACT SAME `(name, ty)`
+    // (`tag: usize` at slots 1, 2, 3 holding 111, 222, 333) plus a boolean condition param at slot 0.
+    // Branch `cond == true` quotes slot 1 (111); branch `cond == false` quotes slot 2 (222) —
+    // even though slot 3 (333) is also initialized and has identical `(name, ty)`.
+    // Any `(name, ty)` subsequence heuristic would be ambiguous; explicit `capture_outer_locals`
+    // resolves each branch to its exact outer slot!
+    let make_frag = |outer_slot: u32| -> BodyFragment {
+        let mut fb = BodyIrBuilder::new(
+            AnalUnitId(30 + outer_slot as u64),
+            fn_decl,
+            FunctionPhase::Runtime,
+            SafetyLevel::Safe,
+            ContractBoundary::Private,
+            SPAN,
+        );
+        let frag_frame = fb.push_param(usize_tr, OptSymId::some(frame_sym), false);
+        let frag_tag = fb.push_local(LocalMeta::new(
+            usize_tr,
+            OptSymId::some(tag_sym),
+            LocalFlags::empty(),
+            0,
+        ));
+        let l_frame = fb.emit_local(frag_frame, usize_tr, SPAN);
+        let l_tag = fb.emit_local(frag_tag, usize_tr, SPAN);
+        let eq_e = fb.emit_binary(RawOp::INT_EQ, l_frame, l_tag, bool_tr, SPAN);
+        BodyFragment {
+            result_ty: bool_tr,
+            context: vec![FragmentContextEntry {
+                local: frag_frame,
+                ty: usize_tr,
+            }]
+            .into_boxed_slice(),
+            ports: vec![FragmentPortEntry {
+                name: frame_sym,
+                fragment_local: frag_frame,
+                default_caller_local: LocalIdx::NONE,
+            }]
+            .into_boxed_slice(),
+            capture_outer_locals: vec![FragmentCaptureEntry {
+                fragment_local: frag_tag,
+                outer_local: LocalIdx(outer_slot),
+            }]
+            .into_boxed_slice(),
+            ir: fb.finish(eq_e),
+        }
+    };
+
+    let mut eb = BodyIrBuilder::new(
+        AnalUnitId(39),
+        fn_decl,
+        FunctionPhase::Comptime,
+        SafetyLevel::Safe,
+        ContractBoundary::Public,
+        SPAN,
+    );
+    let cond_param = eb.push_param(bool_tr, OptSymId::NONE, false);
+    let outer_tag_1 = eb.push_local(LocalMeta::new(
+        usize_tr,
+        OptSymId::some(tag_sym),
+        LocalFlags::empty(),
+        0,
+    ));
+    let outer_tag_2 = eb.push_local(LocalMeta::new(
+        usize_tr,
+        OptSymId::some(tag_sym),
+        LocalFlags::empty(),
+        1,
+    ));
+    let outer_tag_3 = eb.push_local(LocalMeta::new(
+        usize_tr,
+        OptSymId::some(tag_sym),
+        LocalFlags::empty(),
+        2,
+    ));
+    let frag_idx_1 = eb.push_quote_fragment(make_frag(outer_tag_1.0));
+    let frag_idx_2 = eb.push_quote_fragment(make_frag(outer_tag_2.0));
+
+    let v111 = eb.emit_lit_u64(111, usize_tr, SPAN);
+    let v222 = eb.emit_lit_u64(222, usize_tr, SPAN);
+    let v333 = eb.emit_lit_u64(333, usize_tr, SPAN);
+    let s1 = eb.emit_let(outer_tag_1, v111, void_tr, SPAN);
+    let s2 = eb.emit_let(outer_tag_2, v222, void_tr, SPAN);
+    let s3 = eb.emit_let(outer_tag_3, v333, void_tr, SPAN);
+    let code_ty = fcu.pool.intern_term(
+        tid,
+        &TermKey::CodeExpr {
+            context: &[(frame_sym, TermId::USIZE)],
+            result: TermId::BOOL,
+        },
+    );
+    let code_tr = TypeRef::from_closed(code_ty);
+    let q1 = eb.emit_quote_expr(frag_idx_1, &[], code_tr, SPAN);
+    let q2 = eb.emit_quote_expr(frag_idx_2, &[], code_tr, SPAN);
+    let cond_e = eb.emit_local(cond_param, bool_tr, SPAN);
+    let branch = eb.emit_if(cond_e, q1, q2, code_tr, SPAN);
+    let root = eb.emit_block(&[s1, s2, s3], branch, code_tr, SPAN);
+    let body = Arc::new(eb.finish(root));
+
+    for (cond_val, expected_lit) in [(true, 111u64), (false, 222u64)] {
+        for tier in [ExecutionTier::Tier0Only, ExecutionTier::Tier1Only] {
+            let exec = DummyExec;
+            let mut pt = fcu.per_thread(tid);
+            let mut host = FcuComptimeHost::new(&mut pt, &exec);
+            let mut staged = StagedSynthDefs::new(
+                AnalUnit::fn_body(fn_decl),
+                PackageId(0),
+                FileId(0),
+                ModuleId(0),
+            );
+            let mut diags = Vec::new();
+            let mut vm = ComptimeVm::new(
+                &mut host,
+                AnalUnit::fn_body(fn_decl),
+                VmBudget::default(),
+                &mut staged,
+                &mut diags,
+            );
+            vm.tier = tier;
+            let code_val = vm
+                .eval_body_val(&body, &[ComptimeVal::bool(cond_val)])
+                .expect("shadowed quote eval should succeed");
+            let handle = code_val.as_code().expect("expected Code handle");
+            let mat_frag = vm.code_store.get_expr(handle).expect("valid code handle");
+            assert!(
+                mat_frag.capture_outer_locals.is_empty(),
+                "materialized fragment must clear capture_outer_locals"
+            );
+            let has_expected_const = (0..mat_frag.ir.ops.len()).any(|raw| {
+                match mat_frag.ir.expr_view(body_ir::ExprId(raw as u32)) {
+                    body_ir::ExprView::LitU64(v) => v == expected_lit,
+                    body_ir::ExprView::LitI64(v) => v == expected_lit as i64,
+                    body_ir::ExprView::LitTerm(t) => {
+                        matches!(fcu.pool.view(t), TermData::ValInt(big) if big.to_u64() == Some(expected_lit))
+                    }
+                    _ => false,
+                }
+            });
+            assert!(
+                has_expected_const,
+                "cond={cond_val} tier={tier:?}: expected baked literal {expected_lit}, got ops={:?}",
+                mat_frag.ir.ops
+            );
+        }
     }
 }

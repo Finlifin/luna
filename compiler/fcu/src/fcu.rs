@@ -1222,6 +1222,7 @@ impl Fcu {
         let mut subst = smallvec::SmallVec::<[Option<EnvBinding<'_>>; 4]>::new();
         if !match_pattern_against_binding(
             &self.pool,
+            &self.decls,
             hdr.subject,
             EnvBinding::Closed(ty),
             &mut subst,
@@ -1352,6 +1353,23 @@ impl Fcu {
         .map(|(decl, _)| decl)
     }
 
+    /// Canonicalize a `TypeHeadKey` so polymorphic `NormalForm(bitvec_decl, ...)` shares the
+    /// same `PrimitiveBitVec(0)` impl/inherent bucket as concrete `Primitive::BitVec(w)`.
+    #[inline]
+    pub fn canonicalize_type_head(&self, head: TypeHeadKey) -> TypeHeadKey {
+        match head.kind {
+            crate::handles::TypeHeadKind::PrimitiveBitVec => {
+                TypeHeadKey::new(crate::handles::TypeHeadKind::PrimitiveBitVec, 0)
+            }
+            crate::handles::TypeHeadKind::NormalForm
+                if self.decls.is_builtin_bitvec(DeclId(head.payload)) =>
+            {
+                TypeHeadKey::new(crate::handles::TypeHeadKind::PrimitiveBitVec, 0)
+            }
+            _ => head,
+        }
+    }
+
     /// Resolve a matching trait `impl` for closed concrete/generic type `ty` and return
     /// both the matched `impl` declaration and its positional parameter bindings from
     /// matching `hdr.subject` against `ty`.
@@ -1376,8 +1394,9 @@ impl Fcu {
         let terms = subst
             .into_iter()
             .map(|binding| {
-                binding.map(|b| match b {
-                    EnvBinding::Closed(t) | EnvBinding::InEnv(t, _) => t,
+                binding.and_then(|b| match b {
+                    EnvBinding::Closed(t) | EnvBinding::InEnv(t, _) => Some(t),
+                    EnvBinding::BitVecWidth(_) => None,
                 })
             })
             .collect();
@@ -1525,7 +1544,9 @@ impl Fcu {
             return None;
         }
         let child_env: smallvec::SmallVec<[EnvBinding<'_>; 4]> = match resolved {
-            EnvBinding::Closed(_) => args.into_iter().map(EnvBinding::Closed).collect(),
+            EnvBinding::Closed(_) | EnvBinding::BitVecWidth(_) => {
+                args.into_iter().map(EnvBinding::Closed).collect()
+            }
             EnvBinding::InEnv(_, parent_env) => args
                 .into_iter()
                 .map(|a| EnvBinding::InEnv(a, parent_env))
@@ -1885,7 +1906,7 @@ impl Fcu {
         }
         let target = resolve_env_binding(&self.pool, raw_target);
         let mut candidates = smallvec::SmallVec::<[DeclId; 8]>::new();
-        if let Some(head) = type_head_of_binding(&self.pool, target) {
+        if let Some(head) = type_head_of_binding(&self.pool, &self.decls, target) {
             for d in self.impl_index.lookup_bucket_small(trait_decl, head) {
                 if !candidates.contains(&d) {
                     candidates.push(d);
@@ -1919,7 +1940,14 @@ impl Fcu {
                 continue;
             }
             let mut subst = smallvec::SmallVec::<[Option<EnvBinding<'a>>; 4]>::new();
-            if !match_pattern_against_binding(&self.pool, hdr.subject, target, &mut subst, 0) {
+            if !match_pattern_against_binding(
+                &self.pool,
+                &self.decls,
+                hdr.subject,
+                target,
+                &mut subst,
+                0,
+            ) {
                 continue;
             }
 
@@ -1934,7 +1962,12 @@ impl Fcu {
                         let arg_pat = TermId(words[wi + 1]);
                         if let Some(&want) = trait_args.get(arg_idx) {
                             if !match_pattern_against_binding(
-                                &self.pool, arg_pat, want, &mut subst, 0,
+                                &self.pool,
+                                &self.decls,
+                                arg_pat,
+                                want,
+                                &mut subst,
+                                0,
                             ) {
                                 args_ok = false;
                                 break;
@@ -2291,6 +2324,9 @@ fn term_has_symbolic_binder_shallow(pool: &SemanticPool, ty: TermId, depth: usiz
 enum EnvBinding<'a> {
     Closed(TermId),
     InEnv(TermId, &'a [EnvBinding<'a>]),
+    /// Non-negative concrete `BitVec<w>` width extracted during lock-free trait matching
+    /// without needing to intern a `ValInt` into `SemanticPool`.
+    BitVecWidth(u32),
 }
 
 impl<'a> EnvBinding<'a> {
@@ -2307,13 +2343,14 @@ impl<'a> EnvBinding<'a> {
     fn term(self) -> TermId {
         match self {
             Self::Closed(t) | Self::InEnv(t, _) => t,
+            Self::BitVecWidth(_) => TermId::ANY_TYPE,
         }
     }
 
     #[inline]
     fn env(self) -> &'a [EnvBinding<'a>] {
         match self {
-            Self::Closed(_) => &[],
+            Self::Closed(_) | Self::BitVecWidth(_) => &[],
             Self::InEnv(_, e) => e,
         }
     }
@@ -2350,6 +2387,19 @@ fn materialize_env_binding(
     let b = resolve_env_binding(pool, raw);
     match b {
         EnvBinding::Closed(t) => t,
+        EnvBinding::BitVecWidth(w) => {
+            if let Ok(small) = i32::try_from(w) {
+                pool.intern_term(tid, &semantic_pool::TermKey::ValIntI32(small))
+            } else {
+                pool.intern_term(
+                    tid,
+                    &semantic_pool::TermKey::ValIntBig {
+                        negative: false,
+                        limbs: &[w],
+                    },
+                )
+            }
+        }
         EnvBinding::InEnv(t, env) => {
             let concrete_args: smallvec::SmallVec<[TermId; 8]> = env
                 .iter()
@@ -2367,6 +2417,9 @@ fn ground_env_bindings(
     let mut out = smallvec::SmallVec::<[TermId; 4]>::with_capacity(subst.len());
     for &b in subst {
         let rb = resolve_env_binding(pool, b);
+        if matches!(rb, EnvBinding::BitVecWidth(_)) {
+            return None;
+        }
         if rb.env().is_empty() || !term_has_symbolic_binder_shallow(pool, rb.term(), 0) {
             out.push(rb.term());
         } else {
@@ -2381,6 +2434,9 @@ fn env_binding_is_symbolic(pool: &SemanticPool, raw: EnvBinding<'_>, depth: usiz
         return false;
     }
     let b = resolve_env_binding(pool, raw);
+    if matches!(b, EnvBinding::BitVecWidth(_)) {
+        return false;
+    }
     let env = b.env();
     match pool.view(b.term()) {
         semantic_pool::TermData::Bound { .. }
@@ -2423,6 +2479,16 @@ fn env_binding_eq(
     }
     let a = resolve_env_binding(pool, raw_a);
     let b = resolve_env_binding(pool, raw_b);
+    match (a, b) {
+        (EnvBinding::BitVecWidth(w1), EnvBinding::BitVecWidth(w2)) => return w1 == w2,
+        (EnvBinding::BitVecWidth(w), other) | (other, EnvBinding::BitVecWidth(w)) => {
+            return matches!(
+                pool.view(other.term()),
+                semantic_pool::TermData::ValInt(big) if big.to_u64() == Some(u64::from(w))
+            );
+        }
+        _ => {}
+    }
     let (at, ae) = (a.term(), a.env());
     let (bt, be) = (b.term(), b.env());
     if at == bt && ae.is_empty() && be.is_empty() {
@@ -2523,11 +2589,27 @@ fn env_binding_eq(
     }
 }
 
-fn type_head_of_binding(pool: &SemanticPool, raw: EnvBinding<'_>) -> Option<TypeHeadKey> {
+fn type_head_of_binding(
+    pool: &SemanticPool,
+    decls: &DenseDeclTable,
+    raw: EnvBinding<'_>,
+) -> Option<TypeHeadKey> {
     let b = resolve_env_binding(pool, raw);
+    if matches!(b, EnvBinding::BitVecWidth(_)) {
+        return None;
+    }
     match pool.view(pool.callback_base(b.term())) {
         semantic_pool::TermData::Nominal { decl, .. } => Some(TypeHeadKey::nominal(decl)),
-        semantic_pool::TermData::NormalForm { head, .. } => Some(TypeHeadKey::normal_form(head)),
+        semantic_pool::TermData::NormalForm { head, .. } => {
+            if decls.is_builtin_bitvec(head) {
+                Some(TypeHeadKey::new(
+                    crate::handles::TypeHeadKind::PrimitiveBitVec,
+                    0,
+                ))
+            } else {
+                Some(TypeHeadKey::normal_form(head))
+            }
+        }
         semantic_pool::TermData::TraitObject { interface, .. } => {
             Some(TypeHeadKey::trait_object(interface))
         }
@@ -2570,6 +2652,7 @@ fn type_head_of_binding(pool: &SemanticPool, raw: EnvBinding<'_>) -> Option<Type
 
 fn match_pattern_against_binding<'a>(
     pool: &SemanticPool,
+    decls: &DenseDeclTable,
     pattern: TermId,
     raw_target: EnvBinding<'a>,
     subst: &mut smallvec::SmallVec<[Option<EnvBinding<'a>>; 4]>,
@@ -2591,6 +2674,12 @@ fn match_pattern_against_binding<'a>(
             }
             Some(prev) => env_binding_eq(pool, prev, target, 0),
         };
+    }
+    if let EnvBinding::BitVecWidth(w) = target {
+        return matches!(
+            pool.view(pattern),
+            semantic_pool::TermData::ValInt(big) if big.to_u64() == Some(u64::from(w))
+        );
     }
     let (ct, ce) = (target.term(), target.env());
     if pattern == ct && ce.is_empty() && !term_has_symbolic_binder_shallow(pool, pattern, 0) {
@@ -2616,6 +2705,7 @@ fn match_pattern_against_binding<'a>(
                 && pv.iter().zip(cv.iter()).all(|(&p, &c)| {
                     match_pattern_against_binding(
                         pool,
+                        decls,
                         p,
                         EnvBinding::with_env(c, ce),
                         subst,
@@ -2644,6 +2734,7 @@ fn match_pattern_against_binding<'a>(
                 && pv.iter().zip(cv.iter()).all(|(&p, &c)| {
                     match_pattern_against_binding(
                         pool,
+                        decls,
                         p,
                         EnvBinding::with_env(c, ce),
                         subst,
@@ -2651,10 +2742,51 @@ fn match_pattern_against_binding<'a>(
                     )
                 })
         }
+        (
+            semantic_pool::TermData::NormalForm {
+                head: ph,
+                args: pargs,
+                ..
+            },
+            semantic_pool::TermData::Primitive(semantic_pool::Primitive::BitVec(w)),
+        ) if decls.is_builtin_bitvec(ph) && pargs.len() == 1 => {
+            let pat_w = pargs.into_iter().next().unwrap();
+            match_pattern_against_binding(
+                pool,
+                decls,
+                pat_w,
+                EnvBinding::BitVecWidth(w),
+                subst,
+                depth + 1,
+            )
+        }
+        (
+            semantic_pool::TermData::Primitive(semantic_pool::Primitive::BitVec(w)),
+            semantic_pool::TermData::NormalForm {
+                head: ch,
+                args: cargs,
+                ..
+            },
+        ) if decls.is_builtin_bitvec(ch) && cargs.len() == 1 => {
+            let arg_w = cargs.into_iter().next().unwrap();
+            env_binding_eq(
+                pool,
+                EnvBinding::BitVecWidth(w),
+                EnvBinding::with_env(arg_w, ce),
+                depth + 1,
+            )
+        }
         (semantic_pool::TermData::Pointer(p), semantic_pool::TermData::Pointer(c))
         | (semantic_pool::TermData::Optional(p), semantic_pool::TermData::Optional(c))
         | (semantic_pool::TermData::Lift(p), semantic_pool::TermData::Lift(c)) => {
-            match_pattern_against_binding(pool, p, EnvBinding::with_env(c, ce), subst, depth + 1)
+            match_pattern_against_binding(
+                pool,
+                decls,
+                p,
+                EnvBinding::with_env(c, ce),
+                subst,
+                depth + 1,
+            )
         }
         (semantic_pool::TermData::Tuple(ps), semantic_pool::TermData::Tuple(cs)) => {
             let pv: smallvec::SmallVec<[TermId; 4]> = ps.into_iter().collect();
@@ -2663,6 +2795,7 @@ fn match_pattern_against_binding<'a>(
                 && pv.iter().zip(cv.iter()).all(|(&p, &c)| {
                     match_pattern_against_binding(
                         pool,
+                        decls,
                         p,
                         EnvBinding::with_env(c, ce),
                         subst,
@@ -2682,11 +2815,18 @@ fn match_pattern_against_binding<'a>(
         ) => {
             let pv: smallvec::SmallVec<[TermId; 4]> = pe.into_iter().collect();
             let cv: smallvec::SmallVec<[TermId; 4]> = ce_errs.into_iter().collect();
-            match_pattern_against_binding(pool, pr, EnvBinding::with_env(cr, ce), subst, depth + 1)
-                && pv.len() == cv.len()
+            match_pattern_against_binding(
+                pool,
+                decls,
+                pr,
+                EnvBinding::with_env(cr, ce),
+                subst,
+                depth + 1,
+            ) && pv.len() == cv.len()
                 && pv.iter().zip(cv.iter()).all(|(&p, &c)| {
                     match_pattern_against_binding(
                         pool,
+                        decls,
                         p,
                         EnvBinding::with_env(c, ce),
                         subst,

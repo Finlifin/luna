@@ -6,8 +6,8 @@ use std::sync::Arc;
 
 use body_ir::{
     AnalUnitId, BodyFlags, BodyFragment, BodyIrBuilder, ContractBoundary, ExprId,
-    FragmentContextEntry, FragmentPortEntry, FunctionPhase, LocalIdx, PatternFragment,
-    PatternOutputEntry, PortBinding, SafetyLevel,
+    FragmentCaptureEntry, FragmentContextEntry, FragmentPortEntry, FunctionPhase, LocalIdx,
+    PatternFragment, PatternOutputEntry, PortBinding, SafetyLevel,
 };
 use comptime_vm::{FcuComptimeHost, splice_body_fragment, validate_runtime_interface};
 use fcu::{
@@ -176,6 +176,7 @@ pub fn elaborate_code_quote(
     }
     let in_loop = elab.control.iter().any(|c| c.is_loop);
     let mut outer_to_frag = vec![LocalIdx::NONE; elab.locals.slots.len()];
+    let mut capture_entries: Vec<FragmentCaptureEntry> = Vec::new();
     for (outer_idx, slot) in elab.locals.slots.iter().enumerate() {
         if !reachable_outer[outer_idx] {
             continue;
@@ -201,6 +202,10 @@ pub fn elaborate_code_quote(
         ));
         debug_assert_eq!(body_idx, tbl_idx);
         outer_to_frag[outer_idx] = tbl_idx;
+        capture_entries.push(FragmentCaptureEntry {
+            fragment_local: body_idx,
+            outer_local: LocalIdx(outer_idx as u32),
+        });
         let outer_extra = elab.locals.extra(LocalIdx(outer_idx as u32)).cloned();
         let has_ct_or_code = !in_loop
             && outer_extra
@@ -227,23 +232,31 @@ pub fn elaborate_code_quote(
             });
         }
     }
-    if subs.is_empty() && code_ctx_pairs.is_empty() {
-        frag_locals.name_scopes.clear();
-        for &(sym, loc, depth) in &elab.locals.name_scopes {
-            if let Some(&mapped) = outer_to_frag.get(loc.index())
-                && mapped.is_some()
-            {
-                frag_locals.name_scopes.push((sym, mapped, depth));
-            }
+    // Reconstruct `frag_locals.name_scopes` strictly from live enclosing lexical scopes
+    // (preventing popped inner locals still present in `hir_to_local` from shadowing live outer
+    // locals) followed by explicit quote context ports on top so context ports win by name.
+    frag_locals.name_scopes.clear();
+    for &(sym, loc, depth) in &elab.locals.name_scopes {
+        if let Some(&mapped) = outer_to_frag.get(loc.index())
+            && mapped.is_some()
+        {
+            frag_locals.name_scopes.push((sym, mapped, depth));
         }
-        frag_locals.scope_depth = elab.locals.scope_depth;
-        frag_locals.hir_to_local.clear();
-        for (&hir_id, &loc) in &elab.locals.hir_to_local {
-            if let Some(&mapped) = outer_to_frag.get(loc.index())
-                && mapped.is_some()
-            {
-                frag_locals.hir_to_local.insert(hir_id, mapped);
-            }
+    }
+    frag_locals.scope_depth = elab.locals.scope_depth;
+    for &(sym, _) in &code_ctx_pairs {
+        if let Some(pe) = port_entries.iter().find(|p| p.name == sym) {
+            frag_locals
+                .name_scopes
+                .push((sym, pe.fragment_local, frag_locals.scope_depth));
+        }
+    }
+    frag_locals.hir_to_local.clear();
+    for (&hir_id, &loc) in &elab.locals.hir_to_local {
+        if let Some(&mapped) = outer_to_frag.get(loc.index())
+            && mapped.is_some()
+        {
+            frag_locals.hir_to_local.insert(hir_id, mapped);
         }
     }
 
@@ -338,11 +351,18 @@ pub fn elaborate_code_quote(
     port_entries.retain(|entry| {
         entry.default_caller_local.is_none() || referenced_locals.contains(&entry.fragment_local)
     });
+    capture_entries.retain(|entry| {
+        referenced_locals.contains(&entry.fragment_local)
+            && !port_entries
+                .iter()
+                .any(|p| p.fragment_local == entry.fragment_local)
+    });
 
     let fragment = BodyFragment {
         result_ty,
         context: ctx_entries.into_boxed_slice(),
         ports: port_entries.into_boxed_slice(),
+        capture_outer_locals: capture_entries.into_boxed_slice(),
         ir: frag_ir,
     };
 
@@ -1287,6 +1307,11 @@ fn collect_fragment_referenced_locals(ir: &body_ir::BodyIr) -> rustc_hash::FxHas
         for port in frag.ports.iter() {
             if let Some(dl) = port.default_caller_local.to_option() {
                 used.insert(dl);
+            }
+        }
+        for cap in frag.capture_outer_locals.iter() {
+            if let Some(ol) = cap.outer_local.to_option() {
+                used.insert(ol);
             }
         }
     }

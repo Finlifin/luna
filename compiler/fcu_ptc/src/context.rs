@@ -80,6 +80,11 @@ pub trait PtcQueryWorld: PtcWorld {
     ) -> Option<bool> {
         None
     }
+
+    /// Returns `true` iff `decl` is a registered concentrated `.BitVec'builtin` binding.
+    fn is_builtin_bitvec_head(&self, _decl: DeclId) -> bool {
+        false
+    }
 }
 
 /// Zero-overhead adapter exposing any [`semantic_pool::PtcWorld`] as a [`PtcQueryWorld`].
@@ -451,6 +456,11 @@ impl PtcWorld for FcuPtcWorld<'_> {
 }
 
 impl PtcQueryWorld for FcuPtcWorld<'_> {
+    #[inline]
+    fn is_builtin_bitvec_head(&self, decl: DeclId) -> bool {
+        self.fcu.decls.is_builtin_bitvec(decl)
+    }
+
     fn is_injective_normal_form_head(&mut self, head: DeclId) -> bool {
         if self.injective_normal_forms.contains(&head) {
             return true;
@@ -604,8 +614,8 @@ pub fn type_head_key(pool: &SemanticPool, term: TermId) -> TypeHeadKey {
         TermData::Nominal { decl, .. } => TypeHeadKey::nominal(decl),
         TermData::NormalForm { head, .. } => TypeHeadKey::normal_form(head),
         TermData::TraitObject { interface, .. } => TypeHeadKey::trait_object(interface),
-        TermData::Primitive(Primitive::BitVec(w)) => {
-            TypeHeadKey::new(TypeHeadKind::PrimitiveBitVec, w)
+        TermData::Primitive(Primitive::BitVec(_)) => {
+            TypeHeadKey::new(TypeHeadKind::PrimitiveBitVec, 0)
         }
         TermData::Primitive(p) => TypeHeadKey::primitive(p.fixed_id().unwrap_or(u32::MAX)),
         TermData::Pointer(_) => TypeHeadKey::pointer(),

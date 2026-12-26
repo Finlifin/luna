@@ -6,8 +6,12 @@
 //! - Fuel exhaustion returns `CapabilityOutcome::BudgetExhausted` — NEVER `Unsatisfied`.
 //! - `dyn Trait<args>` inherently satisfies `Trait<args>`.
 
-use fcu::{DeclId, DeclKind, Dependee, PackageId, PerThread, RuntimeEnvId, TermId, TypeRef, UnitExecutor};
-use semantic_pool::{BumpArena, InferTermId, InferenceArena, MetaId, Primitive, TermData, subst_term};
+use fcu::{
+    DeclId, DeclKind, Dependee, PackageId, PerThread, RuntimeEnvId, TermId, TypeRef, UnitExecutor,
+};
+use semantic_pool::{
+    BumpArena, InferTermId, InferenceArena, MetaId, Primitive, TermData, subst_term,
+};
 use smallvec::SmallVec;
 
 use crate::codec::{ClauseItem, decode_clauses, decode_impl_clauses, decode_param_decls};
@@ -466,16 +470,9 @@ pub(crate) fn discharge_trait_goal_inner<E: UnitExecutor>(
     //      (primitives except `Continuation`/`Object`, pointers, function pointers,
     //      optionals, error rows, tuples, records, closures, and builtin `Array`).
     if goal.trait_args.is_empty() && pt.fcu.protocols.copy_trait == Some(goal.trait_id) {
-        if let Some(structural_outcome) = discharge_structural_copy_goal(
-            pt,
-            exec,
-            qctx,
-            caps,
-            goal,
-            active_goals,
-            ptc,
-            budget,
-        ) {
+        if let Some(structural_outcome) =
+            discharge_structural_copy_goal(pt, exec, qctx, caps, goal, active_goals, ptc, budget)
+        {
             return structural_outcome;
         }
     }
@@ -620,16 +617,7 @@ fn prove_negative_trait_bound_inner<E: UnitExecutor>(
     };
 
     // Step 0: Positive satisfaction immediately violates `not (T :- C)`.
-    match discharge_trait_goal_inner(
-        pt,
-        exec,
-        qctx,
-        caps,
-        &sub_goal,
-        active_goals,
-        ptc,
-        budget,
-    ) {
+    match discharge_trait_goal_inner(pt, exec, qctx, caps, &sub_goal, active_goals, ptc, budget) {
         CapabilityOutcome::Satisfied(_)
         | CapabilityOutcome::Ambiguous { .. }
         | CapabilityOutcome::Cycle => return NegativeBoundOutcome::Violated,
@@ -647,7 +635,9 @@ fn prove_negative_trait_bound_inner<E: UnitExecutor>(
 
     // Rule 2: Explicit negative trait implementation (`impl not C for T where ...`).
     if !active_goals.contains(&sub_goal) {
-        let head = type_head_key_of_term(&pt.fcu.pool, inst_subj);
+        let head = pt
+            .fcu
+            .canonicalize_type_head(type_head_key_of_term(&pt.fcu.pool, inst_subj));
         pt.record_dep(Dependee::ImplSet { trait_id, head });
         pt.record_dep(Dependee::BlanketImplSet(trait_id));
         let mut neg_candidates: SmallVec<[DeclId; 8]> = SmallVec::new();
@@ -1313,16 +1303,8 @@ fn discharge_structural_copy_goal<E: UnitExecutor>(
             trait_args: SmallVec::new(),
             phase: goal.phase,
         };
-        match discharge_trait_goal_inner(
-            pt,
-            exec,
-            qctx,
-            caps,
-            &sub_goal,
-            active_goals,
-            ptc,
-            budget,
-        ) {
+        match discharge_trait_goal_inner(pt, exec, qctx, caps, &sub_goal, active_goals, ptc, budget)
+        {
             CapabilityOutcome::Satisfied(w) => sub_witnesses.push(w),
             other => {
                 active_goals.pop();

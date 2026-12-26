@@ -1033,6 +1033,8 @@ pub struct DenseDeclTable {
     pub target_features: RwLock<FxHashMap<DeclId, String>>,
     /// Optional pipeline projection callback `DeclId` evaluated from `__flurry_pipeline_projection`.
     pub pipeline_projections: RwLock<FxHashMap<DeclId, DeclId>>,
+    /// Declarations that are concentrated `.BitVec'builtin` type-constructor bindings.
+    builtin_bitvec_decls: RwLock<rustc_hash::FxHashSet<DeclId>>,
 }
 
 impl DenseDeclTable {
@@ -1065,7 +1067,19 @@ impl DenseDeclTable {
             external_link_names: RwLock::new(FxHashMap::default()),
             target_features: RwLock::new(FxHashMap::default()),
             pipeline_projections: RwLock::new(FxHashMap::default()),
+            builtin_bitvec_decls: RwLock::new(rustc_hash::FxHashSet::default()),
         }
+    }
+
+    /// Register `decl` as a concentrated `.BitVec'builtin` type-constructor binding.
+    pub fn register_builtin_bitvec(&self, decl: DeclId) {
+        self.builtin_bitvec_decls.write().insert(decl);
+    }
+
+    /// Returns `true` iff `decl` is a registered `.BitVec'builtin` binding (never matched by name).
+    #[inline]
+    pub fn is_builtin_bitvec(&self, decl: DeclId) -> bool {
+        self.builtin_bitvec_decls.read().contains(&decl)
     }
 
     /// Record normalized comma-separated LLVM target features (`__flurry_target_feature`) for `decl`.

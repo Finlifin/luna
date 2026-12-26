@@ -263,7 +263,10 @@ pub trait ComptimeHost {
         member: DeclId,
         subject: TermId,
     ) -> VmResult<Option<DeclId>> {
-        let head = type_head_key_for_term(self.pool(), subject);
+        let raw_head = type_head_key_for_term(self.pool(), subject);
+        let head = self
+            .fcu()
+            .map_or(raw_head, |f| f.canonicalize_type_head(raw_head));
         let candidates = self.ensure_impl_bucket(interface, head)?;
         let member_name = self.ensure_decl_meta(member).ok().map(|m| m.name);
 
@@ -289,6 +292,13 @@ pub trait ComptimeHost {
                         TermData::NormalForm { head: h1, .. },
                         TermData::NormalForm { head: h2, .. }
                     ) if h1 == h2
+                )
+                || matches!(
+                    (self.pool().view(hdr.subject), self.pool().view(subject)),
+                    (
+                        TermData::NormalForm { head: h1, .. },
+                        TermData::Primitive(semantic_pool::Primitive::BitVec(_))
+                    ) if self.fcu().is_some_and(|f| f.decls.is_builtin_bitvec(h1))
                 );
             if !subject_matches {
                 continue;
@@ -333,7 +343,10 @@ pub trait ComptimeHost {
         member: DeclId,
         subject: TermId,
     ) -> VmResult<Option<AssociatedRecipeData>> {
-        let head = type_head_key_for_term(self.pool(), subject);
+        let raw_head = type_head_key_for_term(self.pool(), subject);
+        let head = self
+            .fcu()
+            .map_or(raw_head, |f| f.canonicalize_type_head(raw_head));
         let candidates = self.ensure_impl_bucket(interface, head)?;
         for impl_decl in candidates {
             let hdr = self.ensure_impl_header(impl_decl)?;
@@ -348,6 +361,13 @@ pub trait ComptimeHost {
                         TermData::Nominal { decl: d1, .. },
                         TermData::Nominal { decl: d2, .. }
                     ) if d1 == d2
+                )
+                || matches!(
+                    (self.pool().view(hdr.subject), self.pool().view(subject)),
+                    (
+                        TermData::NormalForm { head: h1, .. },
+                        TermData::Primitive(semantic_pool::Primitive::BitVec(_))
+                    ) if self.fcu().is_some_and(|f| f.decls.is_builtin_bitvec(h1))
                 );
             if !subject_matches {
                 continue;
@@ -983,7 +1003,7 @@ pub fn type_head_key_for_term(pool: &SemanticPool, term: TermId) -> TypeHeadKey 
             _ => TypeHeadKey::new(TypeHeadKind::Any, 0),
         },
         RawTag::PRIMITIVE => TypeHeadKey::primitive(data),
-        RawTag::PRIMITIVE_BIT_VEC => TypeHeadKey::new(TypeHeadKind::PrimitiveBitVec, data),
+        RawTag::PRIMITIVE_BIT_VEC => TypeHeadKey::new(TypeHeadKind::PrimitiveBitVec, 0),
         RawTag::POINTER => TypeHeadKey::pointer(),
         RawTag::OPTIONAL => TypeHeadKey::optional(),
         RawTag::ERROR_RESULT | RawTag::DEFERRED_ERROR_RESULT => {

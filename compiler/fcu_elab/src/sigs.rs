@@ -3052,40 +3052,17 @@ pub fn eval_type_expr(
                     }
                 }
             }
-            // BitVec<N> primitive type constructor (handle UnresolvedIdent, Builtin, ResolvedDef, and Path).
-            let is_bitvec_head = match &file.expr(effective_head).kind {
-                OwnedExprKind::UnresolvedIdent(n)
-                | OwnedExprKind::Builtin(n)
-                | OwnedExprKind::ResolvedDef { name: n, .. } => n == "BitVec",
-                OwnedExprKind::Path { segments, .. } => {
-                    segments.last().is_some_and(|s| s.name == "BitVec")
-                }
-                _ => false,
-            };
-            if is_bitvec_head {
-                if let Some(&width_term) = pos_args.first() {
-                    if let TermData::ValInt(big) = pool.view(width_term) {
-                        if let Some(w) = big.to_i32() {
-                            if w >= 0 {
-                                return Ok(pool.intern_term(
-                                    tid,
-                                    &TermKey::Primitive(Primitive::BitVec(w as u32)),
-                                ));
-                            }
-                        }
-                    } else if width_term != TermId::ANY_TYPE {
-                        if let Some(bv_decl) = resolve_expr_to_decl(pt, file, effective_head) {
-                            return Ok(pool.intern_term(
-                                tid,
-                                &TermKey::NormalForm {
-                                    head: bv_decl,
-                                    sort: Sort::Type,
-                                    args: &[width_term],
-                                },
-                            ));
-                        }
-                    }
-                }
+            // Direct `.BitVec'builtin<N>` primitive type constructor (used only in the
+            // concentrated binding definition `pub typealias BitVec<n: Integer> = .BitVec'builtin<n>;`).
+            // All user/library references (`BitVec<N>`) resolve via `resolve_expr_to_decl` ->
+            // `fcu.decls.is_builtin_bitvec(decl)` with zero string-name special casing (`AGENTS.md` §5).
+            if matches!(&file.expr(effective_head).kind, OwnedExprKind::Builtin(n) if n == "BitVec")
+                && let Some(&width_term) = pos_args.first()
+                && let TermData::ValInt(big) = pool.view(width_term)
+                && let Some(w) = big.to_i32()
+                && w >= 0
+            {
+                return Ok(pool.intern_term(tid, &TermKey::Primitive(Primitive::BitVec(w as u32))));
             }
             let resolved = resolve_expr_to_decl(pt, file, effective_head);
             // A leaf lookup can name an associated declaration, but only
@@ -3223,12 +3200,6 @@ pub fn eval_type_expr(
                     _ => sig_expr_head_name(file, *base_expr),
                 };
                 if base_concrete && args_concrete {
-                    if method_name == "as"
-                        && pos_args.len() == 1
-                        && let Some(casted) = eval_comptime_primitive_cast(pt, base_ty, pos_args[0])
-                    {
-                        return Ok(casted);
-                    }
                     // A clause input may be a value with an inherent
                     // comptime method. Resolve the impl on its declared
                     // domain and pass the value as its receiver.
@@ -3278,7 +3249,12 @@ pub fn eval_type_expr(
                     && *domain != TermId::TYPE
                     && *domain != TermId::ANY_TYPE
                 {
-                    let mut dom_head_key = fcu_tyres::type_head_key_of_term(&pt.fcu.pool, *domain);
+                    let mut dom_head_key =
+                        pt.fcu
+                            .canonicalize_type_head(fcu_tyres::type_head_key_of_term(
+                                &pt.fcu.pool,
+                                *domain,
+                            ));
                     if dom_head_key.kind == fcu::TypeHeadKind::Any {
                         if let Some(&(_, known_head)) = scope
                             .known_type_heads
@@ -3359,7 +3335,12 @@ pub fn eval_type_expr(
                     ));
                 }
                 // Residual parameterized inherent `comptime fn` call (e.g. `Tup.ElementType(index)`).
-                let mut head_key = fcu_tyres::type_head_key_of_term(&pt.fcu.pool, base_ty);
+                let mut head_key = pt
+                    .fcu
+                    .canonicalize_type_head(fcu_tyres::type_head_key_of_term(
+                        &pt.fcu.pool,
+                        base_ty,
+                    ));
                 if head_key.kind == fcu::TypeHeadKind::Any {
                     if let Some(&(_, known_head)) = scope
                         .known_type_heads
@@ -3685,7 +3666,9 @@ pub fn eval_type_expr(
             // Inherent associated `const` on concrete types (e.g. `u32.MAX`, `i32.MIN`,
             // `MyType.SENTINEL`): evaluate directly in type/pattern-enum constant contexts.
             if base_ty != TermId::ANY_TYPE {
-                let head_key = fcu_tyres::type_head_key_of_term(pool, base_ty);
+                let head_key = pt
+                    .fcu
+                    .canonicalize_type_head(fcu_tyres::type_head_key_of_term(pool, base_ty));
                 if head_key.kind != fcu::TypeHeadKind::Any {
                     let cands = lookup_inherent_for_head(pt.fcu, tid, head_key, sym);
                     for c_decl in cands {
@@ -3920,8 +3903,32 @@ pub fn eval_type_expr(
         OwnedExprKind::Cast(base_e, target_e) => {
             let base_v = eval_type_expr(exec, pt, file, *base_e, scope)?;
             let target_t = eval_type_expr(exec, pt, file, *target_e, scope)?;
-            if let Some(casted) = eval_comptime_primitive_cast(pt, base_v, target_t) {
-                return Ok(casted);
+            if base_v != TermId::ANY_TYPE
+                && target_t != TermId::ANY_TYPE
+                && !term_contains_symbolic(&pt.fcu.pool, base_v, 0)
+                && !term_contains_any_marker(&pt.fcu.pool, base_v, 0)
+                && matches!(pt.fcu.pool.view(target_t), TermData::Primitive(_))
+            {
+                let target = semantic_pool::TargetData::for_arch_os(
+                    &pt.fcu.target_arch,
+                    &pt.fcu.target_os,
+                    pt.fcu.target_pointer_bits,
+                )
+                .unwrap_or_else(|_| semantic_pool::TargetData::x86_64());
+                let mut budget = comptime_vm::VmBudget::default();
+                let mut target_sensitive = false;
+                if let Ok(converted) = comptime_vm::ops_kernel::eval_unary_conv(
+                    &pt.fcu.pool,
+                    pt.tid,
+                    target,
+                    &mut budget,
+                    &mut target_sensitive,
+                    body_ir::UnaryConvOp::PrimitiveConvert,
+                    base_v,
+                    target_t,
+                ) {
+                    return Ok(converted);
+                }
             }
             Ok(TermId::ANY_TYPE)
         }
@@ -3953,14 +3960,11 @@ pub fn eval_type_expr(
     }
 }
 
-/// Returns `true` when `decl` is `builtin`'s `BitVec` typealias.
+/// Returns `true` when `decl` is a registered concentrated `.BitVec'builtin` typealias
+/// (strictly by `DeclId`, with zero string-name special casing per `AGENTS.md` §5).
+#[inline]
 pub(crate) fn is_builtin_bitvec_typealias(fcu: &fcu::Fcu, decl: DeclId) -> bool {
-    let Some(meta) = fcu.decls.meta(decl) else {
-        return false;
-    };
-    meta.kind == DeclKind::TypeAlias
-        && fcu.pool.sym_str(meta.name) == "BitVec"
-        && fcu.packages.is_builtin_impl_exempt(meta.pkg)
+    fcu.decls.is_builtin_bitvec(decl)
 }
 
 fn infer_comptime_val_domain(pool: &semantic_pool::SemanticPool, val: TermId) -> Option<TermId> {
@@ -3972,49 +3976,6 @@ fn infer_comptime_val_domain(pool: &semantic_pool::SemanticPool, val: TermId) ->
         TermData::ValChar(_) => Some(TermId::CHAR),
         TermData::ValSymbol(_) => Some(TermId::SYMBOL),
         TermData::ValInt(_) => Some(TermId::INTEGER),
-        _ => None,
-    }
-}
-
-fn eval_comptime_primitive_cast(
-    pt: &mut PerThread<'_>,
-    val: TermId,
-    target_ty: TermId,
-) -> Option<TermId> {
-    let is_int_target = matches!(
-        pt.fcu.pool.view(target_ty),
-        TermData::Primitive(
-            Primitive::I8
-                | Primitive::I16
-                | Primitive::I32
-                | Primitive::I64
-                | Primitive::I128
-                | Primitive::Isize
-                | Primitive::U8
-                | Primitive::U16
-                | Primitive::U32
-                | Primitive::U64
-                | Primitive::U128
-                | Primitive::Usize
-                | Primitive::SizedInt { .. }
-                | Primitive::Integer
-        )
-    );
-    if !is_int_target {
-        return None;
-    }
-    match pt.fcu.pool.view(val) {
-        TermData::ValInt(_) => Some(val),
-        TermData::ValBool(b) => Some(
-            pt.fcu
-                .pool
-                .intern_term(pt.tid, &TermKey::ValIntI32(i32::from(b))),
-        ),
-        TermData::ValChar(c) => Some(
-            pt.fcu
-                .pool
-                .intern_term(pt.tid, &TermKey::ValIntI32(c as i32)),
-        ),
         _ => None,
     }
 }
@@ -4904,7 +4865,7 @@ pub(crate) fn eval_assoc_type_closure_app(
         }
         let mut matched_bindings: SmallVec<[TermId; 8]> = SmallVec::new();
         let matched_ok = self_ty.is_some_and(|s| {
-            match_impl_subject_pattern_sigs(&pt.fcu.pool, imp.subject, s, &mut matched_bindings)
+            match_impl_subject_pattern_sigs(pt.fcu, pt.tid, imp.subject, s, &mut matched_bindings)
         });
         let subj_args = if matched_ok {
             matched_bindings
@@ -5619,6 +5580,31 @@ pub(crate) fn resolve_decl_as_type_with_raw_args(
             let alias = pt.ensure_alias_def(decl, exec)?;
             let substituted = if !has_explicit_app && raw_args.is_empty() {
                 alias.target_ty
+            } else if is_builtin_bitvec_typealias(pt.fcu, decl) && raw_args.len() == 1 {
+                let w_arg = match raw_args[0] {
+                    RawTypeArg::Positional(t, _)
+                    | RawTypeArg::Named(_, t, _)
+                    | RawTypeArg::Expand(t, _) => t,
+                };
+                if let TermData::ValInt(big) = pool.view(w_arg)
+                    && let Some(w) = big.to_i32()
+                    && w >= 0
+                {
+                    return Ok(
+                        pool.intern_term(tid, &TermKey::Primitive(Primitive::BitVec(w as u32)))
+                    );
+                }
+                if w_arg != TermId::ANY_TYPE {
+                    return Ok(pool.intern_term(
+                        tid,
+                        &TermKey::NormalForm {
+                            head: decl,
+                            sort: Sort::Type,
+                            args: &[w_arg],
+                        },
+                    ));
+                }
+                TermId::ANY_TYPE
             } else {
                 let sig = pt.ensure_decl_sig(decl, exec)?;
                 let params = fcu_tyres::decode_param_decls(pool, sig.type_params);
@@ -5643,26 +5629,6 @@ pub(crate) fn resolve_decl_as_type_with_raw_args(
                             bound[i],
                             domain,
                         )?;
-                    }
-                }
-                if is_builtin_bitvec_typealias(pt.fcu, decl) && bound.len() == 1 {
-                    if let TermData::ValInt(big) = pool.view(bound[0])
-                        && let Some(w) = big.to_i32()
-                        && w >= 0
-                    {
-                        return Ok(
-                            pool.intern_term(tid, &TermKey::Primitive(Primitive::BitVec(w as u32)))
-                        );
-                    }
-                    if bound[0] != TermId::ANY_TYPE {
-                        return Ok(pool.intern_term(
-                            tid,
-                            &TermKey::NormalForm {
-                                head: decl,
-                                sort: Sort::Type,
-                                args: &bound,
-                            },
-                        ));
                     }
                 }
                 semantic_pool::subst_term(pool, tid, alias.target_ty, 0, &bound)
@@ -6992,7 +6958,12 @@ pub(crate) fn normalize_error_result_with_self(
                             TermData::Pointer(inner) => inner,
                             _ => norm_subj,
                         };
-                        let head_key = fcu_tyres::type_head_key_of_term(&pt.fcu.pool, subj_inner);
+                        let head_key =
+                            pt.fcu
+                                .canonicalize_type_head(fcu_tyres::type_head_key_of_term(
+                                    &pt.fcu.pool,
+                                    subj_inner,
+                                ));
                         let mut cands = pt.fcu.impl_index.lookup_bucket(interface, head_key);
                         cands.extend(pt.fcu.hir.syntactic_impl_candidates(interface, head_key));
                         if !term_contains_symbolic(&pt.fcu.pool, subj_inner, 0) {
@@ -7011,7 +6982,8 @@ pub(crate) fn normalize_error_result_with_self(
                             };
                             let mut matched = SmallVec::<[TermId; 8]>::new();
                             if !match_impl_subject_pattern_sigs(
-                                &pt.fcu.pool,
+                                pt.fcu,
+                                pt.tid,
                                 hdr.subject,
                                 subj_inner,
                                 &mut matched,
@@ -7024,7 +6996,8 @@ pub(crate) fn normalize_error_result_with_self(
                                     |(&pat, &arg)| {
                                         terms_equal_comptime_value(&pt.fcu.pool, pat, arg)
                                             || match_impl_subject_pattern_sigs(
-                                                &pt.fcu.pool,
+                                                pt.fcu,
+                                                pt.tid,
                                                 pat,
                                                 arg,
                                                 &mut matched,
@@ -7272,7 +7245,9 @@ fn normalize_associated_type_term(
         TermData::Pointer(inner) => inner,
         _ => subject,
     };
-    let head_key = fcu_tyres::type_head_key_of_term(&pt.fcu.pool, subj_inner);
+    let head_key = pt
+        .fcu
+        .canonicalize_type_head(fcu_tyres::type_head_key_of_term(&pt.fcu.pool, subj_inner));
     if head_key.kind == fcu::TypeHeadKind::Any {
         return None;
     }
@@ -7318,7 +7293,8 @@ fn normalize_associated_type_term(
         }
         let mut matched_bindings: SmallVec<[TermId; 8]> = SmallVec::new();
         if !match_impl_subject_pattern_sigs(
-            &pt.fcu.pool,
+            pt.fcu,
+            pt.tid,
             hdr.subject,
             subj_inner,
             &mut matched_bindings,
@@ -7336,7 +7312,8 @@ fn normalize_associated_type_term(
                 .all(|(&pat, &arg)| {
                     terms_equal_comptime_value(&pt.fcu.pool, pat, arg)
                         || match_impl_subject_pattern_sigs(
-                            &pt.fcu.pool,
+                            pt.fcu,
+                            pt.tid,
                             pat,
                             arg,
                             &mut matched_bindings,
@@ -7415,7 +7392,9 @@ fn normalize_field_at_depth(
         TermData::Pointer(inner) => inner,
         _ => subject,
     };
-    let head_key = fcu_tyres::type_head_key_of_term(&pt.fcu.pool, subj_inner);
+    let head_key = pt
+        .fcu
+        .canonicalize_type_head(fcu_tyres::type_head_key_of_term(&pt.fcu.pool, subj_inner));
     if head_key.kind == fcu::TypeHeadKind::Any {
         return elem;
     }
@@ -7462,7 +7441,8 @@ fn normalize_field_at_depth(
                     }
                     let mut matched_bindings: SmallVec<[TermId; 8]> = SmallVec::new();
                     if !match_impl_subject_pattern_sigs(
-                        &pt.fcu.pool,
+                        pt.fcu,
+                        pt.tid,
                         hdr.subject,
                         subj_inner,
                         &mut matched_bindings,
@@ -7739,7 +7719,7 @@ pub(crate) fn match_impl_subject_with_variadic(
             }
         }
     }
-    match_impl_subject_pattern_sigs(&pt.fcu.pool, pat, concrete, bindings)
+    match_impl_subject_pattern_sigs(pt.fcu, pt.tid, pat, concrete, bindings)
 }
 
 /// Evaluate an inherent or trait `IS_COMPTIME`/`IS_PURE` method on concrete type `subject_ty`
@@ -7751,7 +7731,9 @@ pub(crate) fn eval_inherent_comptime_method_call(
     method_sym: semantic_pool::SymId,
     extra_args: &[TermId],
 ) -> Option<TermId> {
-    let head_key = fcu_tyres::type_head_key_of_term(&pt.fcu.pool, subject_ty);
+    let head_key = pt
+        .fcu
+        .canonicalize_type_head(fcu_tyres::type_head_key_of_term(&pt.fcu.pool, subject_ty));
     if head_key.kind == fcu::TypeHeadKind::Any {
         return None;
     }
@@ -7879,11 +7861,13 @@ pub(crate) fn eval_inherent_comptime_method_call(
 }
 
 pub(crate) fn match_impl_subject_pattern_sigs(
-    pool: &semantic_pool::SemanticPool,
+    fcu: &fcu::Fcu,
+    tid: fcu::ThreadId,
     pat: TermId,
     concrete: TermId,
     bindings: &mut SmallVec<[TermId; 8]>,
 ) -> bool {
+    let pool = &fcu.pool;
     if pat == concrete {
         return true;
     }
@@ -7919,40 +7903,56 @@ pub(crate) fn match_impl_subject_pattern_sigs(
             pargs
                 .into_iter()
                 .zip(cargs.into_iter())
-                .all(|(p, c)| match_impl_subject_pattern_sigs(pool, p, c, bindings))
+                .all(|(p, c)| match_impl_subject_pattern_sigs(fcu, tid, p, c, bindings))
         }
         TermData::NormalForm {
             head: ph,
             args: pargs,
             ..
-        } => {
-            let TermData::NormalForm {
+        } => match pool.view(concrete) {
+            TermData::NormalForm {
                 head: ch,
                 args: cargs,
                 ..
-            } = pool.view(concrete)
-            else {
-                return false;
-            };
-            if ph != ch || pargs.len() != cargs.len() {
-                return false;
+            } => {
+                if ph != ch || pargs.len() != cargs.len() {
+                    return false;
+                }
+                pargs
+                    .into_iter()
+                    .zip(cargs.into_iter())
+                    .all(|(p, c)| match_impl_subject_pattern_sigs(fcu, tid, p, c, bindings))
             }
-            pargs
-                .into_iter()
-                .zip(cargs.into_iter())
-                .all(|(p, c)| match_impl_subject_pattern_sigs(pool, p, c, bindings))
-        }
+            TermData::Primitive(Primitive::BitVec(w))
+                if fcu.decls.is_builtin_bitvec(ph) && pargs.len() == 1 =>
+            {
+                let w_term = if let Ok(small) = i32::try_from(w) {
+                    pool.intern_term(tid, &TermKey::ValIntI32(small))
+                } else {
+                    pool.intern_term(
+                        tid,
+                        &TermKey::ValIntBig {
+                            negative: false,
+                            limbs: &[w],
+                        },
+                    )
+                };
+                let pat_w = pargs.into_iter().next().unwrap();
+                match_impl_subject_pattern_sigs(fcu, tid, pat_w, w_term, bindings)
+            }
+            _ => false,
+        },
         TermData::Pointer(pi) => {
             let TermData::Pointer(ci) = pool.view(concrete) else {
                 return false;
             };
-            match_impl_subject_pattern_sigs(pool, pi, ci, bindings)
+            match_impl_subject_pattern_sigs(fcu, tid, pi, ci, bindings)
         }
         TermData::Optional(pi) => {
             let TermData::Optional(ci) = pool.view(concrete) else {
                 return false;
             };
-            match_impl_subject_pattern_sigs(pool, pi, ci, bindings)
+            match_impl_subject_pattern_sigs(fcu, tid, pi, ci, bindings)
         }
         TermData::Tuple(ps) => {
             let TermData::Tuple(cs) = pool.view(concrete) else {
@@ -7963,7 +7963,7 @@ pub(crate) fn match_impl_subject_pattern_sigs(
             }
             ps.into_iter()
                 .zip(cs.into_iter())
-                .all(|(p, c)| match_impl_subject_pattern_sigs(pool, p, c, bindings))
+                .all(|(p, c)| match_impl_subject_pattern_sigs(fcu, tid, p, c, bindings))
         }
         TermData::ValListConcat { parts: ps, .. } => {
             let TermData::ValListConcat { parts: cs, .. } = pool.view(concrete) else {
@@ -7974,7 +7974,7 @@ pub(crate) fn match_impl_subject_pattern_sigs(
             }
             ps.into_iter()
                 .zip(cs.into_iter())
-                .all(|(p, c)| match_impl_subject_pattern_sigs(pool, p, c, bindings))
+                .all(|(p, c)| match_impl_subject_pattern_sigs(fcu, tid, p, c, bindings))
         }
         _ => false,
     }
@@ -8233,12 +8233,32 @@ pub fn elaborate_alias_def(
         clause_constraints,
         &mut scope,
     )?;
-    let target_ty = eval_type_expr(exec, pt, &file, *target, &scope)?;
+    let target_ty = if is_builtin_bitvec_typealias(pt.fcu, decl) && clause_params.len() == 1 {
+        let b0 = pt.fcu.pool.intern_term(
+            pt.tid,
+            &TermKey::Bound {
+                depth: 0,
+                index: 0,
+                sort: Sort::ComptimeValue,
+            },
+        );
+        pt.fcu.pool.intern_term(
+            pt.tid,
+            &TermKey::NormalForm {
+                head: decl,
+                sort: Sort::Type,
+                args: &[b0],
+            },
+        )
+    } else {
+        eval_type_expr(exec, pt, &file, *target, &scope)?
+    };
     // A computed typealias may have only a provisional syntactic head at ingest.
     // Bind its explicit implementation members before readers see the alias.
     pt.fcu.inherent_index.bind_alias(
         decl,
-        fcu_tyres::type_head_key_of_term(&pt.fcu.pool, target_ty),
+        pt.fcu
+            .canonicalize_type_head(fcu_tyres::type_head_key_of_term(&pt.fcu.pool, target_ty)),
     );
     pt.fcu.decls.aliases.publish(
         decl.0,
@@ -11616,7 +11636,9 @@ fn resolve_expandable_spec_fn(
             return None;
         };
         let recv_ty = env_receiver_term(exec, pt, env, *base)?;
-        let key = fcu_tyres::type_head_key_of_term(&pt.fcu.pool, recv_ty);
+        let key = pt
+            .fcu
+            .canonicalize_type_head(fcu_tyres::type_head_key_of_term(&pt.fcu.pool, recv_ty));
         let sym = pt.fcu.pool.intern_sym(pt.tid, method_name);
         let cands = lookup_inherent_for_head(pt.fcu, pt.tid, key, sym);
         let [method] = cands.as_slice() else {
@@ -13777,7 +13799,9 @@ fn storage_depth_env(
                 return None;
             };
             let (ty, nested) = storage_receiver_env(exec, pt, env, *base, 12)?;
-            let key = fcu_tyres::type_head_key_of_term(&pt.fcu.pool, ty);
+            let key = pt
+                .fcu
+                .canonicalize_type_head(fcu_tyres::type_head_key_of_term(&pt.fcu.pool, ty));
             let sym = pt.fcu.pool.intern_sym(pt.tid, name);
             let candidates = lookup_inherent_for_head(pt.fcu, pt.tid, key, sym);
             let [method] = candidates.as_slice() else {
@@ -13877,7 +13901,9 @@ fn storage_depth(
                 return None;
             };
             let (ty, nested) = storage_receiver(exec, pt, file, *base, params, domains, 12)?;
-            let key = fcu_tyres::type_head_key_of_term(&pt.fcu.pool, ty);
+            let key = pt
+                .fcu
+                .canonicalize_type_head(fcu_tyres::type_head_key_of_term(&pt.fcu.pool, ty));
             let sym = pt.fcu.pool.intern_sym(pt.tid, name);
             let candidates = lookup_inherent_for_head(pt.fcu, pt.tid, key, sym);
             let [method] = candidates.as_slice() else {

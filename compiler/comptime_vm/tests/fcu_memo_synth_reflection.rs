@@ -776,6 +776,7 @@ fn cmtt_quote_validation_and_pure_local_splicing() {
             fragment_local: fx,
             default_caller_local: LocalIdx::NONE,
         }]),
+        capture_outer_locals: Box::new([]),
         result_ty: TypeRef::from_closed(TermId::I64),
     };
 
@@ -795,6 +796,7 @@ fn cmtt_quote_validation_and_pure_local_splicing() {
                 ty: TypeRef::from_closed(TermId::TYPE),
             }]),
             ports: Box::new([]),
+            capture_outer_locals: Box::new([]),
             result_ty: TypeRef::from_closed(TermId::TYPE),
         };
         assert!(matches!(

@@ -258,6 +258,16 @@ pub struct FragmentPortEntry {
     pub default_caller_local: LocalIdx,
 }
 
+/// Explicit comptime capture mapping `(fragment_local -> outer_local)` on a CMTT [`BodyFragment`]
+/// (`8 B`, Pod). Recorded directly from the elaboration scope so comptime quote materialization
+/// resolves outer frame slots by exact index with zero `(name, ty)` heuristic guessing.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct FragmentCaptureEntry {
+    pub fragment_local: LocalIdx,
+    pub outer_local: LocalIdx,
+}
+
 /// Output binding exported by a CMTT [`PatternFragment`] (`16 B`, Pod).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -277,6 +287,8 @@ pub struct BodyFragment {
     pub context: Box<[FragmentContextEntry]>,
     /// Explicit external ports `(port_name, fragment_local, opt_default_caller_local)`.
     pub ports: Box<[FragmentPortEntry]>,
+    /// Exact `(fragment_local, outer_local)` mappings for comptime captures from the enclosing scope.
+    pub capture_outer_locals: Box<[FragmentCaptureEntry]>,
     pub result_ty: TypeRef,
 }
 
@@ -286,6 +298,7 @@ pub struct BodyFragmentRef<'a> {
     pub ir: BodyIrRef<'a>,
     pub context: &'a [FragmentContextEntry],
     pub ports: &'a [FragmentPortEntry],
+    pub capture_outer_locals: &'a [FragmentCaptureEntry],
     pub result_ty: TypeRef,
 }
 
@@ -295,6 +308,7 @@ impl BodyFragmentRef<'_> {
             ir: self.ir.to_owned(),
             context: self.context.to_vec().into_boxed_slice(),
             ports: self.ports.to_vec().into_boxed_slice(),
+            capture_outer_locals: self.capture_outer_locals.to_vec().into_boxed_slice(),
             result_ty: self.result_ty,
         }
     }
@@ -307,6 +321,7 @@ impl BodyFragment {
             ir: self.ir.as_ref(),
             context: &self.context,
             ports: &self.ports,
+            capture_outer_locals: &self.capture_outer_locals,
             result_ty: self.result_ty,
         }
     }
@@ -316,6 +331,7 @@ impl BodyFragment {
             + self.ir.approx_bytes()
             + self.context.len() * std::mem::size_of::<FragmentContextEntry>()
             + self.ports.len() * std::mem::size_of::<FragmentPortEntry>()
+            + self.capture_outer_locals.len() * std::mem::size_of::<FragmentCaptureEntry>()
     }
 }
 
@@ -346,5 +362,6 @@ const _: () = {
     assert!(std::mem::size_of::<PredicateLabel>() == 8);
     assert!(std::mem::size_of::<FragmentContextEntry>() == 12);
     assert!(std::mem::size_of::<FragmentPortEntry>() == 12);
+    assert!(std::mem::size_of::<FragmentCaptureEntry>() == 8);
     assert!(std::mem::size_of::<PatternOutputEntry>() == 16);
 };

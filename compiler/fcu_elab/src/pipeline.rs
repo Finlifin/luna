@@ -511,7 +511,10 @@ fn verify_trait_impls_and_coherence(fcu: &Fcu, exec: &FcuElabExecutor, roots: &[
 
         // 1. Eager bucket coherence check (duplicate / overlapping anonymous trait impls, even uncalled).
         if !is_local && impl_hdr.named_impl.is_none() {
-            let head = fcu_tyres::type_head_key_of_term(&fcu.pool, impl_hdr.subject);
+            let head = fcu.canonicalize_type_head(fcu_tyres::type_head_key_of_term(
+                &fcu.pool,
+                impl_hdr.subject,
+            ));
             if checked_buckets.insert((trait_decl, head)) {
                 let mut impls = fcu.impl_index.lookup_bucket(trait_decl, head);
                 impls.extend(fcu.impl_index.lookup_negative_bucket(trait_decl, head));

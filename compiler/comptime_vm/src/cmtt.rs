@@ -347,6 +347,7 @@ pub fn splice_pattern_into_bindings(
             ir: guard_ir.clone(),
             context: Box::new([]),
             ports: guard_ports.into_boxed_slice(),
+            capture_outer_locals: Box::new([]),
             result_ty: fragment.subject_ty,
         };
         let _ = target.splice_fragment(&guard_frag, &guard_pairs, splice_site);
@@ -640,6 +641,7 @@ pub fn compose_seq_fragments(
         result_ty: second.result_ty,
         context: env.context.into_boxed_slice(),
         ports: env.ports.into_boxed_slice(),
+        capture_outer_locals: Box::new([]),
         ir: env.builder.finish(root),
     })
 }
@@ -717,6 +719,7 @@ pub fn compose_branch_fragments(
         result_ty: join_ty,
         context: env.context.into_boxed_slice(),
         ports: env.ports.into_boxed_slice(),
+        capture_outer_locals: Box::new([]),
         ir: env.builder.finish(root),
     })
 }
@@ -956,6 +959,7 @@ impl TuplePatternSession {
                 default_caller_local: LocalIdx::NONE,
             }]
             .into_boxed_slice(),
+            capture_outer_locals: Box::new([]),
             ir: builder.finish(root),
         };
         let code_handle = code_store.insert_expr(Arc::new(frag));
@@ -1015,6 +1019,7 @@ impl TuplePatternSession {
                 default_caller_local: LocalIdx::NONE,
             }]
             .into_boxed_slice(),
+            capture_outer_locals: Box::new([]),
             ir: builder.finish(root),
         };
         let code_handle = code_store.insert_expr(Arc::new(frag));

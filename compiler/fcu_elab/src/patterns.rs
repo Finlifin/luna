@@ -6009,7 +6009,10 @@ fn find_protocol_impl(
         TermData::Pointer(inner) => inner,
         _ => target_ty,
     };
-    let head = fcu_tyres::type_head_key_of_term(elab.pool(), subj_core);
+    let head = elab
+        .pt
+        .fcu
+        .canonicalize_type_head(fcu_tyres::type_head_key_of_term(elab.pool(), subj_core));
     let mut cands = elab.pt.fcu.impl_index.lookup_bucket(trait_decl, head);
     for b in elab.pt.fcu.impl_index.lookup_blankets(trait_decl) {
         if !cands.contains(&b) {
@@ -6032,7 +6035,8 @@ fn find_protocol_impl(
         let mut matched: SmallVec<[TermId; 8]> = SmallVec::new();
         let subj_ok = hdr.subject == subj_core
             || crate::sigs::match_impl_subject_pattern_sigs(
-                elab.pool(),
+                elab.pt.fcu,
+                elab.tid(),
                 hdr.subject,
                 subj_core,
                 &mut matched,
@@ -6066,7 +6070,10 @@ fn has_marker_trait_impl(
         TermData::Pointer(inner) => inner,
         _ => target_ty,
     };
-    let head = fcu_tyres::type_head_key_of_term(elab.pool(), subj_core);
+    let head = elab
+        .pt
+        .fcu
+        .canonicalize_type_head(fcu_tyres::type_head_key_of_term(elab.pool(), subj_core));
     let mut cands = elab.pt.fcu.impl_index.lookup_bucket(tr, head);
     cands.extend(elab.pt.fcu.impl_index.lookup_blankets(tr));
     for impl_decl in cands {
@@ -6079,7 +6086,8 @@ fn has_marker_trait_impl(
         let mut matched: SmallVec<[TermId; 8]> = SmallVec::new();
         if hdr.subject == subj_core
             || crate::sigs::match_impl_subject_pattern_sigs(
-                elab.pool(),
+                elab.pt.fcu,
+                elab.tid(),
                 hdr.subject,
                 subj_core,
                 &mut matched,
@@ -6498,7 +6506,8 @@ fn try_elaborate_list_pattern_view(
                     _ => scrutinee_ty.core,
                 };
                 let _ = crate::sigs::match_impl_subject_pattern_sigs(
-                    elab.pool(),
+                    elab.pt.fcu,
+                    elab.tid(),
                     hdr.subject,
                     subj_core,
                     &mut matched,

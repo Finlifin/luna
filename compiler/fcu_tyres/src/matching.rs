@@ -35,8 +35,8 @@ pub fn type_head_key_of_term(pool: &SemanticPool, term: TermId) -> TypeHeadKey {
         TermData::Primitive(p) => match p.fixed_id() {
             Some(id) => TypeHeadKey::primitive(id),
             None => match p {
-                semantic_pool::Primitive::BitVec(w) => {
-                    TypeHeadKey::new(TypeHeadKind::PrimitiveBitVec, w)
+                semantic_pool::Primitive::BitVec(_) => {
+                    TypeHeadKey::new(TypeHeadKind::PrimitiveBitVec, 0)
                 }
                 _ => TypeHeadKey::new(TypeHeadKind::Any, 0),
             },
@@ -241,6 +241,14 @@ fn measure_depths(
                 Some(prev) => prev.min(dist),
                 None => dist,
             });
+            Ok(())
+        }
+
+        // Concrete `BitVec<W>` is semantically a 1-arg constructor `BitVec` applied to leaf `W`
+        // at distance `dist + 1`, so `BitVec<8>` (precision 2) strictly specializes generic
+        // `BitVec<N>` (precision 1) just like `Array<u8, 8>` specializes `Array<u8, N>`.
+        TermData::Primitive(semantic_pool::Primitive::BitVec(_)) => {
+            *max_leaf = (*max_leaf).max(dist.saturating_add(1));
             Ok(())
         }
 

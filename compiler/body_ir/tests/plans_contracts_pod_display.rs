@@ -390,6 +390,7 @@ fn cmtt_hygienic_splice_and_full_pod_roundtrip_and_display() {
             fragment_local: f_port_local,
             default_caller_local: LocalIdx::NONE,
         }]),
+        capture_outer_locals: Box::new([]),
         result_ty: closed(TermId::I64),
     };
 

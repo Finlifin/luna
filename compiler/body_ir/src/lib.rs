@@ -17,8 +17,9 @@ pub mod pod;
 pub use builder::{BodyBuilderCheckpoint, BodyIrBuilder};
 pub use contracts::{
     BodyContracts, BodyContractsRef, BodyFragment, BodyFragmentRef, CompactOutcomeCase,
-    CompactOutcomes, CompactOutcomesRef, EntrySnapshot, FragmentContextEntry, FragmentPortEntry,
-    ParamDefault, PatternFragment, PatternOutputEntry, PredicateLabel, ReachabilityEntry,
+    CompactOutcomes, CompactOutcomesRef, EntrySnapshot, FragmentCaptureEntry, FragmentContextEntry,
+    FragmentPortEntry, ParamDefault, PatternFragment, PatternOutputEntry, PredicateLabel,
+    ReachabilityEntry,
 };
 pub use display::{BodyIrDisplay, DeclNameResolver, ExprDisplay, NumericDeclResolver, PatDisplay};
 pub use handles::{

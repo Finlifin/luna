@@ -574,8 +574,15 @@ pub fn ingest_packages_into(
     let mut typealias_heads: FxHashMap<DeclId, TypeHeadKey> = FxHashMap::default();
     for raw_decl in 0..fcu.decls.decl_count() {
         let decl_id = DeclId(raw_decl);
+        if fcu.decls.is_builtin_bitvec(decl_id) {
+            typealias_heads.insert(decl_id, TypeHeadKey::new(TypeHeadKind::PrimitiveBitVec, 0));
+            continue;
+        }
         if let Some(alias_def) = fcu.decls.aliases.get(raw_decl) {
-            let head = fcu_tyres::type_head_key_of_term(&fcu.pool, alias_def.target_ty);
+            let head = fcu.canonicalize_type_head(fcu_tyres::type_head_key_of_term(
+                &fcu.pool,
+                alias_def.target_ty,
+            ));
             if head.kind != TypeHeadKind::Any {
                 typealias_heads.insert(decl_id, head);
             }
@@ -607,13 +614,20 @@ pub fn ingest_packages_into(
                     continue;
                 }
                 let resolved_head = match &item.kind {
-                    OwnedItemKind::TypeAlias { target, .. } => syntactic_type_head(
-                        owned,
-                        *target,
-                        &report.name_to_decl,
-                        pkg,
-                        &typealias_heads,
-                    ),
+                    OwnedItemKind::TypeAlias { target, .. } => {
+                        if is_raw_builtin_bitvec_target(owned, *target) {
+                            fcu.decls.register_builtin_bitvec(item.decl_id);
+                            Some(TypeHeadKey::new(TypeHeadKind::PrimitiveBitVec, 0))
+                        } else {
+                            syntactic_type_head(
+                                owned,
+                                *target,
+                                &report.name_to_decl,
+                                pkg,
+                                &typealias_heads,
+                            )
+                        }
+                    }
                     OwnedItemKind::Const { init, .. } if !init.is_none() => {
                         match &owned.expr(*init).kind {
                             // `pub const Tuple/List/Array: pure comptime fn<...> -> Type = .X'builtin;`
@@ -1809,7 +1823,13 @@ fn syntactic_type_head(
             let iface = resolve_syntactic_decl(file, *inner, name_to_decl, pkg)?;
             Some(TypeHeadKey::trait_object(iface))
         }
-        OwnedExprKind::Builtin(b) => builtin_name_to_type_head(b),
+        OwnedExprKind::Builtin(b) => {
+            if b == "BitVec" {
+                Some(TypeHeadKey::new(TypeHeadKind::PrimitiveBitVec, 0))
+            } else {
+                builtin_name_to_type_head(b)
+            }
+        }
         OwnedExprKind::UnresolvedIdent(n) => {
             if let Some(prim) = builtin_name_to_type_head(n) {
                 return Some(prim);
@@ -1837,37 +1857,26 @@ fn syntactic_type_head(
             }
             None
         }
-        OwnedExprKind::Application(head, args)
-        | OwnedExprKind::ExtendedApplication(head, args)
-        | OwnedExprKind::NFApplication(head, args) => {
-            let head_is_bitvec = match &file.expr(*head).kind {
-                OwnedExprKind::UnresolvedIdent(n)
-                | OwnedExprKind::Builtin(n)
-                | OwnedExprKind::ResolvedDef { name: n, .. } => n == "BitVec",
-                OwnedExprKind::Path { segments, .. } => {
-                    segments.last().is_some_and(|s| s.name == "BitVec")
-                }
-                _ => false,
-            };
-            if head_is_bitvec {
-                if let Some(crate::hir_repr::OwnedArg::Positional(w_expr)) = args.first() {
-                    if let OwnedExprKind::Lit(crate::hir_repr::OwnedLit::Integer(raw)) =
-                        &file.expr(*w_expr).kind
-                    {
-                        let cleaned: String = raw
-                            .chars()
-                            .take_while(|c| c.is_ascii_digit() || *c == '_')
-                            .filter(|&c| c != '_')
-                            .collect();
-                        if let Ok(w) = cleaned.parse::<u32>() {
-                            return Some(TypeHeadKey::new(TypeHeadKind::PrimitiveBitVec, w));
-                        }
-                    }
-                }
-            }
+        OwnedExprKind::Application(head, _)
+        | OwnedExprKind::ExtendedApplication(head, _)
+        | OwnedExprKind::NFApplication(head, _) => {
             syntactic_type_head(file, *head, name_to_decl, pkg, typealias_heads)
         }
         _ => None,
+    }
+}
+
+/// Returns `true` iff `expr` is a direct concentrated `.BitVec'builtin` or `.BitVec'builtin<...>`
+/// binding target (never matching alias declaration names by string).
+fn is_raw_builtin_bitvec_target(file: &OwnedFileHir, expr: OwnedExprId) -> bool {
+    match &file.expr(expr).kind {
+        OwnedExprKind::Builtin(b) => b == "BitVec",
+        OwnedExprKind::Application(head, _)
+        | OwnedExprKind::ExtendedApplication(head, _)
+        | OwnedExprKind::NFApplication(head, _) => {
+            matches!(&file.expr(*head).kind, OwnedExprKind::Builtin(b) if b == "BitVec")
+        }
+        _ => false,
     }
 }
 
@@ -1885,8 +1894,8 @@ pub(crate) fn builtin_name_to_type_head(name: &str) -> Option<TypeHeadKey> {
 pub(crate) fn builtin_name_to_prim_head(name: &str) -> Option<TypeHeadKey> {
     let prim = builtin_name_to_primitive(name)?;
     match prim {
-        semantic_pool::Primitive::BitVec(w) => {
-            Some(TypeHeadKey::new(TypeHeadKind::PrimitiveBitVec, w))
+        semantic_pool::Primitive::BitVec(_) => {
+            Some(TypeHeadKey::new(TypeHeadKind::PrimitiveBitVec, 0))
         }
         other => other.fixed_id().map(TypeHeadKey::primitive),
     }
