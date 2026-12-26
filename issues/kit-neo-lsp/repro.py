@@ -7,6 +7,7 @@ import os
 import re
 from pathlib import Path
 import signal
+import shutil
 import subprocess
 import tempfile
 import threading
@@ -33,7 +34,7 @@ def sample(pid):
 
 def run(binary, root, source, needle, symbol, fixture, methods, *, profile=None, page_faults=False,
         queries_only=False, open_only=False, explicit_cache=True, jobs=None,
-        request_timeout=150, hint_lines=(), hot=0, edits=0, rename_rounds=0):
+        request_timeout=150, hint_lines=(), hot=0, edits=0, rename_rounds=0, disk_peers=False):
     reserve = max(4096, memory("MemTotal:") * .10)
     if memory() < reserve:
         raise RuntimeError("insufficient available memory")
@@ -43,8 +44,19 @@ def run(binary, root, source, needle, symbol, fixture, methods, *, profile=None,
     line = before.count("\n")
     start = len(before.split("\n")[-1].encode("utf-16-le")) // 2
     pos = dict(line=line, character=start + (2 if fixture else 1))
-    doc = {"uri": source.as_uri()}
     with tempfile.TemporaryDirectory() as folder:
+        if disk_peers:
+            # Exercise atomic saves on closed dependencies without touching
+            # the checkout. Never keep links back to the input tree.
+            copy = Path(folder) / "workspace"
+            trees = ["library", "packages", "ecosystem"]
+            if symbol != "parse_argv":
+                trees.append("compiler-neo")
+            for tree in trees:
+                shutil.copytree(root / tree, copy / tree, ignore=shutil.ignore_patterns("target", ".git", ".luna"))
+            source = copy / source.relative_to(root)
+            root = copy
+        doc = {"uri": source.as_uri()}
         flags = ["--no-cache"] if fixture else ["--sysroot", root / "library"]
         if explicit_cache and not fixture:
             flags.extend(["--cache-dir", folder])
@@ -203,7 +215,7 @@ def run(binary, root, source, needle, symbol, fixture, methods, *, profile=None,
                 hints = call("textDocument/inlayHint", dict(textDocument=doc, range=region))
                 print("hint end line", last, "items", len(hints), flush=True)
             if rename_rounds:
-                from burst import changed, opened
+                from burst import changed, opened, watched
 
                 kit = symbol == "parse_argv"
                 target = source.with_name("parse_cmd.fl" if kit else "arguments.fl")
@@ -217,7 +229,7 @@ def run(binary, root, source, needle, symbol, fixture, methods, *, profile=None,
                 files = [*peers, source]
                 print("rename buffers", [f.name for f in files], flush=True)
                 originals = {f: f.read_text() for f in files}
-                alias = symbol + "_renamed"
+                alias = symbol[:-1] + "x" if disk_peers else symbol + "_renamed"
                 replacements = {}
                 for f, content in originals.items():
                     if kit:
@@ -229,17 +241,27 @@ def run(binary, root, source, needle, symbol, fixture, methods, *, profile=None,
                     assert content != updated and alias not in content, f
                     replacements[f] = updated
                 seen = []
-                baseline = call("textDocument/definition", at, batch=b"".join(map(opened, peers)), seen=seen)
-                assert sorted(seen) == sorted((f.as_uri(), 1, []) for f in peers), seen
+                editors = [source] if disk_peers else files
+                initial = b"" if disk_peers else b"".join(map(opened, peers))
+                baseline = call("textDocument/definition", at, batch=initial, seen=seen)
+                assert sorted(seen) == sorted((f.as_uri(), 1, []) for f in editors if f != source), seen
                 assert len(baseline) == 1 and baseline[0]["uri"] == target.as_uri(), baseline
                 for number in range(1, rename_rounds + 1):
                     version = number + 1
                     contents = replacements if number % 2 else originals
-                    batch = b"".join(changed(f, version, contents[f]) for f in files)
+                    batch = b""
+                    if disk_peers:
+                        for f in peers:
+                            temp = f.with_suffix(".saving")
+                            temp.write_text(contents[f])
+                            temp.replace(f)
+                        # Alternate grouped notifications with per-file events.
+                        batch = watched(peers) if number % 2 else b"".join(watched([f]) for f in peers)
+                    batch += b"".join(changed(f, version, contents[f]) for f in editors)
                     seen = []
                     print("rename round", number, flush=True)
                     match = call("textDocument/definition", at, batch=batch, seen=seen)
-                    assert sorted(seen) == sorted((f.as_uri(), version, []) for f in files), seen
+                    assert sorted(seen) == sorted((f.as_uri(), version, []) for f in editors), seen
                     assert len(match) == 1 and match[0]["uri"] == target.as_uri(), match
                     span = match[0]["range"]
                     a, b = span["start"], span["end"]
@@ -247,7 +269,9 @@ def run(binary, root, source, needle, symbol, fixture, methods, *, profile=None,
                     row = contents[target].splitlines()[a["line"]].encode("utf-16-le")
                     word = row[2*a["character"]:2*b["character"]].decode("utf-16-le")
                     assert word == (alias if number % 2 else symbol), (word, match)
-                assert all(f.read_text() == originals[f] for f in files)
+                assert all(f.read_text() == originals[f] for f in editors)
+                if disk_peers:
+                    assert all(f.read_text() == contents[f] for f in peers)
             if not queries_only and not open_only and not rename_rounds:
                 if fixture:
                     end = dict(line=line, character=start + len(symbol))
@@ -341,7 +365,11 @@ if __name__ == "__main__":
     parser.add_argument("--edits", type=int, default=0, help="alternate insertion and removal, one publication per edit")
     parser.add_argument("--rename-rounds", type=int, default=0,
                         help="rename and restore a function in all affected buffers, checking the target after each batch")
+    parser.add_argument("--disk-peers", action="store_true",
+                        help="rename closed dependencies by atomic saves in a private source copy")
     args = parser.parse_args()
+    if args.disk_peers and not args.rename_rounds:
+        parser.error("--disk-peers requires --rename-rounds")
     if args.rename_rounds < 0 or (args.rename_rounds and (args.fixture or args.queries_only or
             args.open_only or args.edit_only or args.edits)):
         parser.error("--rename-rounds requires a full project session without --edits")
@@ -371,7 +399,7 @@ if __name__ == "__main__":
     flags = dict(profile=args.profile, page_faults=args.page_faults, queries_only=args.queries_only, open_only=args.open_only,
                  jobs=args.jobs, request_timeout=args.request_timeout,
                  explicit_cache=not args.omit_cache_dir, hint_lines=args.hint_lines,
-                 hot=args.hot, edits=args.edits, rename_rounds=args.rename_rounds)
+                 hot=args.hot, edits=args.edits, rename_rounds=args.rename_rounds, disk_peers=args.disk_peers)
     if args.fixture:
         root = Path(__file__).resolve().parents[2]
         run(args.binary.resolve(), root, root / "compiler-neo/driver/fixtures/wave6_query/src/lib.fl",
