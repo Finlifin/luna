@@ -810,6 +810,26 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         self.emit(n, RawOp.reflect_unary, data, ty(out))
     }
 
+    fn build_comptime_def(*self, n: HirNode, d: DeclId, selector: u8, arity: usize) -> !ElabErr ExprId {
+        return error ElabErr.InvalidCall while self.phase() != .comptime_phase;
+        let sig = self.staged_signature(n, d, arity)!;
+        let out = ty(self.signature_term(sig, 0usize)!);
+        if arity == 1usize {
+            let domain = ty(self.signature_term(sig, 2usize)!);
+            let val = self.check(self.child(n, 1usize)!, domain)!;
+            let data = luna_body_ir.pack_sub(selector, val.raw_u32());
+            return self.emit(n, RawOp.reflect_unary, data, out);
+        }
+        var args = Vec<ExprId>.new();
+        for i in 0usize..arity {
+            let domain = ty(self.signature_term(sig, 2usize + i)!);
+            args.push(self.check(self.child(n, 1usize + i)!, domain)!);
+        }
+        let packet = self.argument_tuple(n, Slice<ExprId>.empty(), args.as_slice())!;
+        let data = luna_body_ir.pack_sub(selector, packet.raw_u32());
+        self.emit(n, RawOp.reflect_unary, data, out)
+    }
+
     fn has_runtime_requires(*self, d: DeclId) -> bool {
         let file? = self.input.*.for_decl(d) else { return false; }
         let owner? = file.owner(d) else { return false; }
@@ -1049,6 +1069,23 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
         return self.build_structure(n, d) while name == "build_struct";
         return self.build_abi_fn_type(n, d) while name == "abi_fn_type";
         return self.build_impl(n, d) while name == "build_impl";
+        name match {
+            "build_newtype" => return self.build_comptime_def(n, d, luna_comptime.SEL_BUILD_NEWTYPE, 2usize),
+            "build_enum_paths" => return self.build_comptime_def(n, d, luna_comptime.SEL_BUILD_ENUM, 6usize),
+            "build_symbol_enum_paths" =>
+                return self.build_comptime_def(n, d, luna_comptime.SEL_BUILD_ENUM, 7usize),
+            "build_bits_enum_paths" =>
+                return self.build_comptime_def(n, d, luna_comptime.SEL_BUILD_ENUM, 11usize),
+            "build_union" => return self.build_comptime_def(n, d, luna_comptime.SEL_BUILD_UNION, 4usize),
+            "build_trait" => return self.build_comptime_def(n, d, luna_comptime.SEL_BUILD_TRAIT, 5usize),
+            "build_function" => return self.build_comptime_def(n, d, luna_comptime.SEL_BUILD_FUNCTION, 1usize),
+            "build_type_alias" =>
+                return self.build_comptime_def(n, d, luna_comptime.SEL_BUILD_TYPE_ALIAS, 3usize),
+            "build_module" => return self.build_comptime_def(n, d, luna_comptime.SEL_BUILD_MODULE, 4usize),
+            "build_trait_impl" =>
+                return self.build_comptime_def(n, d, luna_comptime.SEL_BUILD_TRAIT_IMPL, 4usize),
+            _ => {},
+        }
         name match {
             "reflect_callable" => {
                 let sig = self.staged_signature(n, d, 1usize)!;
