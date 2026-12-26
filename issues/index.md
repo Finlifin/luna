@@ -1993,3 +1993,4 @@ max-opt 3、LLVM 2 共 15 次构建均在 `library/builtin/bindings.fl:830`
 - [DS-27 可选句柄解构](gc-gsam-niche/README.md) 记录泛型接收者中可选归属句柄判别生成不等宽 LLVM ICmp 的情况。
 - [DS-24 编译期排序](gc-fm-comptime-ord/README.md) 对两个 u32 调用默认排序触发 E2503，显式比较通过。
 - [DS-22 独立缓冲区](gc-champ-buffer-view/README.md) 记录方法封装前后的 E7302 对照。
+- [ALG-067 内联效应提前返回](gc-sms-inline-return/README.md) 记录正向分支正常、条件提前返回生成失效 IIR 指令引用的对照。

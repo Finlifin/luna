@@ -1,5 +1,6 @@
 pub use alg_062.{Arc, Facts, Motion, MotionErr, Placement}
 pub use alg_066.{Access, Allocation, CopyPlan, Move, Reg, RegErr, SplitPlan, Use, Value}
+pub use alg_067.{Dependency, Issue, LoopCode, Operation, Pipeline, Section, SmsErr, issue}
 use gc_harness.{Digest256, TraceDigest, expected_digest, report}
 
 pub fn main() -> i32 {
@@ -11,5 +12,9 @@ pub fn main() -> i32 {
     let registers = TraceDigest.new();
     registers.record(alg_066.run());
     report("ALG-066", REGISTERS, registers.finish());
+    const PIPELINE: Digest256 = expected_digest([alg_067.EXPECTED]);
+    let pipeline = TraceDigest.new();
+    pipeline.record(alg_067.run());
+    report("ALG-067", PIPELINE, pipeline.finish());
     0i32
 }

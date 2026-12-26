@@ -1,0 +1,295 @@
+pub use lower.LoopCode;
+pub use suite.{EXPECTED, run}
+use soa_kit.{SoaRecord, SoaVec}
+use std.mem.deliver_domain_alloc;
+use std.prelude.*;
+
+pub enum SmsErr {
+    EmptyLoop,
+    TooLarge,
+    ZeroLatency,
+    MissingPort,
+    InvalidOperand,
+    LocalCycle,
+}
+
+derive Clone, Copy, Eq, Debug for SmsErr;
+
+-- One initiation occupies all the named ports for one cycle. Latency
+-- is the number of cycles until a consumer may read the result.
+pub struct Operation {
+    pub ports: BitVec<64>,
+    pub latency: u8,
+}
+
+pub struct Dependency {
+    pub producer: usize,
+    pub consumer: usize,
+    pub distance: u16,
+}
+
+derive Clone, Copy, Eq, SoaRecord for Operation;
+derive Clone, Copy, Eq, SoaRecord for Dependency;
+
+enum Scope {
+    local,
+    carried,
+}
+
+derive Clone, Copy, Eq for Scope;
+
+pure comptime fn Payload(tag: Symbol) -> Type {
+    tag match {
+        .local => void,
+        .carried => u16,
+        _ => NoReturn,
+    }
+}
+
+impl VariantPatternView for Dependency {
+    assoc Tag: Type = Scope;
+    assoc View: pure comptime fn(Symbol) -> Type = Payload;
+
+    fn variant_pattern_view_tag(*self) -> Scope {
+        if self.distance.* == 0u16 { .local } else { .carried }
+    }
+
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
+        inline if tag == .carried { self.distance.* } else { () }
+    }
+}
+
+-- A single immutable row snapshot provides both tag and distance.
+unsafe impl StableVariantPatternView for Dependency {}
+
+struct State {
+    early: i64,
+    height: i64,
+    parent: ?usize,
+    critical: bool,
+    placed: bool,
+    predecessor: bool,
+    successor: bool,
+    time: ?i64,
+}
+
+derive Clone, Copy, SoaRecord for State;
+
+impl State {
+    fn initial() -> Self {
+        Self { early: 0i64, height: 0i64, parent: null, critical: false, placed: false, predecessor: false, successor: false, time: null }
+    }
+}
+
+struct Choice {
+    op: usize,
+    forward: bool,
+}
+
+derive Clone, Copy for Choice;
+
+pub enum Section {
+    prologue,
+    kernel,
+    epilogue,
+}
+
+derive Clone, Copy, Eq for Section;
+
+pub struct Issue {
+    pub op: usize,
+    pub iteration: usize,
+    pub cycle: u64,
+    pub section: Section,
+}
+
+derive Clone, Copy for Issue;
+
+pub inline effect issue(event: Issue);
+
+struct Packet {
+    op: usize,
+    phase: usize,
+    stage: usize,
+}
+
+derive Clone, Copy for Packet;
+
+pure fn residue(time: i64, interval: usize) -> phase: usize
+where
+    requires interval > 0usize and interval <= 16711425usize,
+    ensures phase < interval,
+{
+    let rem = time % interval.as(i64);
+    if rem < 0i64 { (rem + interval.as(i64)).as(usize) } else { rem.as(usize) }
+}
+
+pub struct Pipeline
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    ops: SoaVec<Operation, .A = A, .allocator = allocator>,
+    arcs: SoaVec<Dependency, .A = A, .allocator = allocator>,
+    state: SoaVec<State, .A = A, .allocator = allocator>,
+    order: Vec<Choice, .A = A, .allocator = allocator>,
+    table: Vec<BitVec<64>, .A = A, .allocator = allocator>,
+    code: Vec<Packet, .A = A, .allocator = allocator>,
+    resource: usize,
+    recurrence: usize,
+    interval: usize,
+    warmup: usize,
+}
+
+impl use arrange.scheduling;
+impl use lower.emission;
+
+impl Pipeline<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn build(ops: Slice<Operation>, arcs: Slice<Dependency>) -> !DecideAllocErr(alloc) !SmsErr Self {
+        deliver_domain_alloc<alloc>(SmsErr, Self.try_build(ops, arcs))
+    }
+
+    pub fn try_build(ops: Slice<Operation>, arcs: Slice<Dependency>) -> ![AllocErr, SmsErr] Self {
+        let n = ops.len();
+        return error SmsErr.EmptyLoop while n == 0usize;
+        return error SmsErr.TooLarge while n > 65535usize or arcs.len() > 0xFFFFFFFFusize;
+        let loads = Array<usize, 64>.from_repeat(0usize);
+        var resources = 0usize;
+        var serial = 0usize;
+        for i in 0usize..n {
+            let op = ops[i].*;
+            return error SmsErr.ZeroLatency while op.latency == 0u8;
+            return error SmsErr.MissingPort while not op.ports.any();
+            serial += op.latency.as(usize);
+            for port in 0usize..64usize {
+                if (op.ports and BitVec<64>.from_bit(port)).any() {
+                    loads[port].* += 1usize;
+                    resources = resources.max(loads[port].*);
+                }
+            }
+        }
+        for i in 0usize..arcs.len() {
+            let arc = arcs[i].*;
+            return error SmsErr.InvalidOperand while arc.producer >= n or arc.consumer >= n;
+        }
+        let plan = Self {
+            ops: SoaVec<Operation, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+            arcs: SoaVec<Dependency, .A = A, .allocator = alloc>.try_with_capacity(arcs.len())!,
+            state: SoaVec<State, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+            order: Vec<Choice, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+            table: Vec<BitVec<64>, .A = A, .allocator = alloc>.new(),
+            code: Vec<Packet, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+            resource: resources,
+            recurrence: 0usize,
+            interval: 0usize,
+            warmup: 0usize,
+        }
+        for i in 0usize..n {
+            plan.ops.try_push(ops[i].*)!;
+            plan.state.try_push(State.initial())!;
+        }
+        for i in 0usize..arcs.len() {
+            plan.arcs.try_push(arcs[i].*)!;
+        }
+        plan.analyze(serial)!;
+        plan.swing();
+        plan.reserve_slots(serial)!;
+        plan.lower();
+        plan
+    }
+
+    pub fn len(*self) -> usize = self.ops.len();
+    pub fn res_mii(*self) -> usize = self.resource.*;
+    pub fn rec_mii(*self) -> usize = self.recurrence.*;
+    pub fn mii(*self) -> usize = self.res_mii().max(self.rec_mii());
+    pub fn ii(*self) -> usize = self.interval.*;
+    pub fn stages(*self) -> usize = self.warmup.* + 1usize;
+    pub fn ports_at(*self, phase: usize) -> ?BitVec<64> = self.table.get(phase);
+
+    pub fn start(*self, op: usize) -> ?usize {
+        let row? = self.state.get(op) else { return null; }
+        row.time.unwrap().as(usize)
+    }
+
+    fn latency(*self, op: usize) -> i64 = self.ops.col_get(.latency, op).unwrap().as(i64);
+    fn ports(*self, op: usize) -> BitVec<64> = self.ops.col_get(.ports, op).unwrap();
+    fn time(*self, op: usize) -> ?i64 = self.state.col_get(.time, op).unwrap();
+
+    -- t[v] - t[u] >= latency[u] - II * distance[u,v].
+    fn weight(*self, arc: Dependency, interval: usize) -> i64 {
+        let delay = self.latency(arc.producer);
+        arc match {
+            .local => delay,
+            .carried(distance) => delay - interval.as(i64) * distance.as(i64),
+        }
+    }
+
+    -- A positive cycle survives the nth relaxation exactly when an
+    -- initiation interval violates a recurrence. Track a witness, too.
+    fn relax(*self, interval: usize) -> ?usize {
+        for i in 0usize..self.len() {
+            self.state.col_ptr(.early, i).unwrap().* = 0i64;
+            self.state.col_ptr(.parent, i).unwrap().* = null;
+        }
+        var last: ?usize = null;
+        for round in 0usize..self.len() {
+            last = null;
+            for j in 0usize..self.arcs.len() {
+                let arc = self.arcs.get(j).unwrap();
+                let value = self.state.col_get(.early, arc.producer).unwrap() + self.weight(arc, interval);
+                let current = self.state.col_ptr(.early, arc.consumer).unwrap();
+                if value > current.* {
+                    current.* = value;
+                    self.state.col_ptr(.parent, arc.consumer).unwrap().* = arc.producer;
+                    last = arc.consumer;
+                }
+            }
+            return null while last == null;
+        }
+        last
+    }
+
+    fn analyze(*self, serial: usize) -> !SmsErr void {
+        -- At the sum of latencies only a zero-distance cycle can fail.
+        return error SmsErr.LocalCycle while self.relax(serial) != null;
+        var lo = 0usize;
+        var hi = serial;
+        while lo < hi {
+            let mid = (lo + hi) / 2usize;
+            if self.relax(mid) == null {
+                hi = mid;
+            } else {
+                lo = mid + 1usize;
+            }
+        }
+        self.recurrence.* = lo;
+        if lo > 0usize {
+            var node = self.relax(lo - 1usize).unwrap();
+            for step in 0usize..self.len() {
+                node = self.state.col_get(.parent, node).unwrap().unwrap();
+            }
+            while not self.state.col_get(.critical, node).unwrap() {
+                self.state.col_ptr(.critical, node).unwrap().* = true;
+                node = self.state.col_get(.parent, node).unwrap().unwrap();
+            }
+        }
+        let _ = self.relax(self.mii());
+        for i in 0usize..self.len() {
+            self.state.col_ptr(.height, i).unwrap().* = self.latency(i);
+        }
+        for round in 0usize..self.len() {
+            var changed = false;
+            for j in 0usize..self.arcs.len() {
+                let arc = self.arcs.get(j).unwrap();
+                let value = self.state.col_get(.height, arc.consumer).unwrap() + self.weight(arc, self.mii());
+                let current = self.state.col_ptr(.height, arc.producer).unwrap();
+                if value > current.* {
+                    current.* = value;
+                    changed = true;
+                }
+            }
+            break while not changed;
+        }
+    }
+}

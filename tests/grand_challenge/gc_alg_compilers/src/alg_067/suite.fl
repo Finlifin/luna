@@ -1,0 +1,431 @@
+use alg_067.{Dependency, Issue, Operation, Pipeline, Section, SmsErr, issue}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use meta;
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+fn op(mask: u64, latency: u8) -> Operation = Operation { ports: mask'bitvec, latency: latency }
+fn edge(u: usize, v: usize, distance: u16) -> Dependency = Dependency { producer: u, consumer: v, distance: distance }
+
+struct Input {
+    ops: Array<Operation, 6>,
+    arcs: Array<Dependency, 12>,
+    n: usize,
+    m: usize,
+    trips: u32,
+    seed: u64,
+}
+
+derive Clone, Copy, Eq for Input;
+
+impl Input {
+    fn blank() -> Self {
+        Self {
+            ops: Array<Operation, 6>.from_repeat(op(1u64, 1u8)),
+            arcs: Array<Dependency, 12>.from_repeat(edge(0usize, 0usize, 1u16)),
+            n: 5usize,
+            m: 5usize,
+            trips: 7u32,
+            seed: 123u64,
+        }
+    }
+
+    fn example() -> Self {
+        let input = Self.blank();
+        input.ops[0usize].* = op(1u64, 2u8);
+        input.ops[1usize].* = op(2u64, 3u8);
+        input.ops[2usize].* = op(4u64, 2u8);
+        input.ops[3usize].* = op(1u64, 1u8);
+        input.ops[4usize].* = op(8u64, 2u8);
+        input.arcs[0usize].* = edge(0usize, 1usize, 0u16);
+        input.arcs[1usize].* = edge(1usize, 2usize, 0u16);
+        input.arcs[2usize].* = edge(2usize, 1usize, 2u16);
+        input.arcs[3usize].* = edge(2usize, 3usize, 0u16);
+        input.arcs[4usize].* = edge(4usize, 3usize, 1u16);
+        input
+    }
+
+    fn operations(*self) -> &self.ops Slice<Operation> {
+        let all = self.ops.as_slice();
+        all.slice(0usize, self.n.*).unwrap()
+    }
+
+    fn dependencies(*self) -> &self.arcs Slice<Dependency> {
+        let all = self.arcs.as_slice();
+        all.slice(0usize, self.m.*).unwrap()
+    }
+}
+
+impl Draw for Input {
+    fn draw() -> #Random !TestErr Self {
+        let ops = Array<Operation, 6>.from_repeat(op(1u64, 1u8));
+        let arcs = Array<Dependency, 12>.from_repeat(edge(0usize, 0usize, 1u16));
+        let n = 1usize + (Random()# % 6u64).as(usize);
+        let m = (Random()# % 13u64).as(usize);
+        for i in 0usize..n {
+            let port = BitVec<64>.from_bit((Random()# % 5u64).as(usize));
+            let extra = if Random()# % 3u64 == 0u64 { BitVec<64>.from_bit(63usize) } else { BitVec<64>.zero() }
+            ops[i].* = op((port or extra).to_uint(), (1u64 + Random()# % 6u64).as(u8));
+        }
+        for i in 0usize..m {
+            let u = Random()#.as(usize) % n;
+            let v = Random()#.as(usize) % n;
+            let d = if u < v and Random()# % 3u64 != 0u64 { 0u16 } else { (1u64 + Random()# % 3u64).as(u16) }
+            arcs[i].* = edge(u, v, d);
+        }
+        Self { ops: ops, arcs: arcs, n: n, m: m, trips: (Random()# % 9u64).as(u32), seed: Random()# }
+    }
+}
+
+struct Reply {
+    values: Array<u64, 48>,
+    rec: usize,
+    res: usize,
+}
+
+derive Clone, Copy, Eq for Reply;
+
+-- A separate machine executes only the emitted packets. A consumer
+-- must wait for every producer to finish. Missing initial iterations
+-- read zero. Operand order is the order of the input dependence list.
+struct Machine {
+    values: Array<u64, 48>,
+    ready: Array<?u64, 48>,
+    cycle: u64,
+    busy: BitVec<64>,
+    count: usize,
+    front: usize,
+    body: usize,
+    tail: usize,
+    valid: bool,
+}
+
+impl Machine {
+    fn new() -> Self {
+        Self {
+            values: Array<u64, 48>.from_repeat(0u64),
+            ready: Array<?u64, 48>.from_repeat(null),
+            cycle: 0u64,
+            busy: BitVec<64>.zero(),
+            count: 0usize,
+            front: 0usize,
+            body: 0usize,
+            tail: 0usize,
+            valid: true,
+        }
+    }
+
+    fn execute(*self, input: *Input, event: Issue, interval: usize, warm: usize) {
+        let n = input.n.*;
+        let t = event.iteration;
+        let at = t * n + event.op;
+        let op = input.ops[event.op].*;
+        let trips = input.trips.*.as(usize);
+        let wave = event.cycle.as(usize) / interval;
+        if t >= trips or event.op >= n or event.cycle < self.cycle.* or self.ready[at].* != null {
+            self.valid.* = false;
+            return;
+        }
+        if self.cycle.* != event.cycle {
+            self.cycle.* = event.cycle;
+            self.busy.* = BitVec<64>.zero();
+        }
+        self.valid.* = self.valid.* and not (self.busy.* and op.ports).any();
+        self.busy.* = self.busy.* or op.ports;
+        event.section match {
+            .prologue => {
+                self.front.* += 1usize;
+                self.valid.* = self.valid.* and wave < warm;
+            },
+            .kernel => {
+                self.body.* += 1usize;
+                self.valid.* = self.valid.* and wave >= warm and wave < trips;
+            },
+            .epilogue => {
+                self.tail.* += 1usize;
+                self.valid.* = self.valid.* and wave >= warm and wave >= trips;
+            },
+        }
+        var value = input.seed.* +% (at + 1usize).as(u64);
+        for k in 0usize..input.m.* {
+            let arc = input.arcs[k].*;
+            continue while arc.consumer != event.op;
+            let distance = arc.distance.as(usize);
+            value = value *% 257u64;
+            if t >= distance {
+                let producer = (t - distance) * n + arc.producer;
+                if self.ready[producer].* is end? do {
+                    self.valid.* = self.valid.* and event.cycle >= end;
+                    value = value +% self.values[producer].*;
+                } else {
+                    self.valid.* = false;
+                }
+            }
+        }
+        self.values[at].* = value;
+        self.ready[at].* = event.cycle + op.latency.as(u64);
+        self.count.* += 1usize;
+    }
+
+    fn simulate(*self, plan: *Pipeline<.A = A, .allocator = alloc>, input: *Input) where A :- Allocator, quote alloc: lift *A {
+        let interval = plan.ii();
+        let warm = plan.stages() - 1usize;
+        let program = plan.program();
+        program.emit(input.trips.*)# {
+            issue(event) => {
+                self.execute(input, event, interval, warm);
+            },
+        }
+        let trips = input.trips.*.as(usize);
+        self.valid.* = self.valid.* and self.count.* == input.n.* * trips and self.body.* == input.n.* * trips.saturating_sub(warm);
+    }
+}
+
+struct Subject {
+    valid: bool,
+}
+
+impl NaiveOracle<Input, Reply> for Subject {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, step: *Input) -> Reply {
+        let plan = Pipeline.build(step.operations(), step.dependencies()).unwrap();
+        let machine = Machine.new();
+        machine.simulate<DefaultAllocator, DefaultAllocator.default>(plan.ref, step);
+        self.valid.* = plan.verify_invariants() and machine.valid;
+        Reply { values: machine.values, rec: plan.rec_mii(), res: plan.res_mii() }
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+-- Enumerate simple cycles directly. This oracle never runs difference
+-- constraints or speculatively reserves a modulo slot.
+fn cycles(input: *Input, first: usize, here: usize, seen: BitVec<64>, latency: usize, distance: usize) -> usize {
+    let visited = seen or BitVec<64>.from_bit(here);
+    let duration = latency + input.ops[here].latency.*.as(usize);
+    var best = 0usize;
+    for k in 0usize..input.m.* {
+        let arc = input.arcs[k].*;
+        continue while arc.producer != here or arc.consumer < first;
+        let next = arc.consumer;
+        let total = distance + arc.distance.as(usize);
+        if next == first {
+            best = best.max((duration + total - 1usize) / total);
+        } else if not (visited and BitVec<64>.from_bit(next)).any() {
+            best = best.max(cycles(input, first, next, visited, duration, total));
+        }
+    }
+    best
+}
+
+struct Serial {
+    valid: bool,
+}
+
+impl NaiveOracle<Input, Reply> for Serial {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, step: *Input) -> Reply {
+        let n = step.n.*;
+        var rec = 0usize;
+        var res = 0usize;
+        for i in 0usize..n {
+            rec = rec.max(cycles(step, i, i, BitVec<64>.zero(), 0usize, 0usize));
+        }
+        for port in 0usize..64usize {
+            var load = 0usize;
+            for i in 0usize..n {
+                if (step.ops[i].ports.* and BitVec<64>.from_bit(port)).any() {
+                    load += 1usize;
+                }
+            }
+            res = res.max(load);
+        }
+        let values = Array<u64, 48>.from_repeat(0u64);
+        for iteration in 0usize..step.trips.*.as(usize) {
+            for i in 0usize..n {
+                let out = iteration * n + i;
+                var value = step.seed.* +% out.as(u64) +% 1u64;
+                for j in 0usize..step.m.* {
+                    let operand = step.arcs[j].*;
+                    continue while operand.consumer != i;
+                    let d = operand.distance.as(usize);
+                    let x = if iteration < d { 0u64 } else { values[(iteration - d) * n + operand.producer].* }
+                    value = value *% 257u64 +% x;
+                }
+                values[out].* = value;
+            }
+        }
+        self.valid.* = res >= 1usize and res <= n;
+        Reply { values: values, rec: rec, res: res }
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+-- Unroll the five instructions symbolically for the golden recurrence.
+pure comptime fn reference() -> u64 {
+    var history: meta.List<u64> = [];
+    var trace = 0u64;
+    for t in 0..7 {
+        let base = (123 + 5 * t).as(u64);
+        let carry = if t < 2 { 0u64 } else { history[t - 2] }
+        let previous = if t == 0 { 0u64 } else { base }
+        let a = base + 1u64;
+        let b = ((base + 2u64) *% 257u64 +% a) *% 257u64 +% carry;
+        let c = (base + 3u64) *% 257u64 +% b;
+        let d = ((base + 4u64) *% 257u64 +% c) *% 257u64 +% previous;
+        let e = base + 5u64;
+        history.push(c);
+        let row: meta.List<u64> = [a, b, c, d, e];
+        for word in row {
+            trace = trace *% 65537u64 +% word;
+        }
+    }
+    trace
+}
+
+pub const EXPECTED: u64 = reference();
+
+struct Fixture {}
+
+impl Fixture {
+    fn attempt() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+        let input = Input.example();
+        let original = input;
+        let attempt = Pipeline<.A = A, .allocator = alloc>.try_build(input.operations(), input.dependencies());
+        assert(input == original);
+        let plan =
+            attempt! {
+                SmsErr.EmptyLoop => abort(),
+                SmsErr.TooLarge => abort(),
+                SmsErr.ZeroLatency => abort(),
+                SmsErr.MissingPort => abort(),
+                SmsErr.InvalidOperand => abort(),
+                SmsErr.LocalCycle => abort(),
+            }!;
+        assert(plan.verify_invariants() and plan.res_mii() == 2usize and plan.rec_mii() == 3usize and plan.ii() == 3usize);
+        let machine = Machine.new();
+        machine.simulate<A, alloc>(plan.ref, input.ref);
+        assert(machine.valid and machine.front > 0usize and machine.body > 0usize and machine.tail > 0usize);
+        let serial = Serial.initial();
+        let expected = serial.apply(input.ref);
+        assert(machine.values == expected.values);
+        var trace = 0u64;
+        for i in 0usize..machine.count {
+            trace = trace *% 65537u64 +% machine.values[i].*;
+        }
+        trace
+    }
+}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(Fixture.attempt<A, allocator>())
+    }
+}
+
+pub fn run() -> u64 {
+    let scratch = scratch_bytes(32768usize);
+    assert(check_allocators(Fixture, scratch.as_slice()).unwrap() > 0usize);
+    let failure = check_oracle(Subject, Serial, Input, Reply, .label = "ALG-067", .seed = 67u64).unwrap();
+    assert(failure matches null);
+    let trace: u64 = Fixture.run();
+    assert(trace == EXPECTED);
+    trace
+}
+
+test schedule {
+    assert(run() == EXPECTED);
+}
+
+test short_and_long_trips {
+    var input = Input.example();
+    let plan = Pipeline.build(input.operations(), input.dependencies()).unwrap();
+    assert(plan.stages() == 3usize);
+    var forward = 0usize;
+    var backward = 0usize;
+    for j in 0usize..plan.len() {
+        if plan.order[j].forward.* {
+            forward += 1usize;
+        } else {
+            backward += 1usize;
+        }
+    }
+    assert(forward > 0usize and backward > 0usize);
+    for trips in 0u32..9u32 {
+        input.trips = trips;
+        let machine = Machine.new();
+        machine.simulate<DefaultAllocator, DefaultAllocator.default>(plan.ref, input.ref);
+        let serial = Serial.initial();
+        let expected = serial.apply(input.ref);
+        assert(machine.valid and machine.values == expected.values);
+        assert(machine.body == trips.as(usize).saturating_sub(2usize) * 5usize);
+        if trips == 0u32 {
+            assert(machine.front == 0usize and machine.tail == 0usize);
+        }
+    }
+}
+
+test port_triangle {
+    -- Every pair conflicts, although each individual port has load two.
+    let ops: Array<Operation, 3> = [op(3u64, 1u8), op(5u64, 1u8), op(6u64, 1u8)];
+    let plan = Pipeline.build(ops.as_slice(), Slice<Dependency>.empty()).unwrap();
+    assert(plan.verify_invariants() and plan.rec_mii() == 0usize);
+    assert(plan.res_mii() == 2usize and plan.mii() == 2usize and plan.ii() == 3usize);
+    for i in 0usize..3usize {
+        assert(plan.ports_at(i).unwrap().count_ones() == 2u32);
+    }
+    assert(plan.ports_at(3usize) matches null);
+}
+
+test intersecting_recurrences {
+    let ops: Array<Operation, 4> = [op(1u64, 4u8), op(2u64, 5u8), op(4u64, 3u8), op(8u64, 9u8)];
+    let arcs: Array<Dependency, 6> =
+        [
+            edge(0usize, 1usize, 0u16),
+            edge(1usize, 0usize, 2u16),
+            edge(1usize, 2usize, 0u16),
+            edge(2usize, 0usize, 3u16),
+            edge(3usize, 3usize, 2u16),
+            edge(2usize, 3usize, 1u16),
+        ];
+    let plan = Pipeline.build(ops.as_slice(), arcs.as_slice()).unwrap();
+    assert(plan.verify_invariants() and plan.res_mii() == 1usize and plan.rec_mii() == 5usize);
+    arcs[3usize].distance.* = 1u16;
+    let tight = Pipeline.build(ops.as_slice(), arcs.as_slice()).unwrap();
+    assert(tight.verify_invariants() and tight.rec_mii() == 12usize and tight.ii() == 12usize);
+}
+
+test local_cycle_and_input_errors {
+    let ops: Array<Operation, 2> = [op(1u64, 2u8), op(2u64, 1u8)];
+    let arcs: Array<Dependency, 2> = [edge(0usize, 1usize, 0u16), edge(1usize, 0usize, 0u16)];
+    assert(Pipeline.build(ops.as_slice(), arcs.as_slice()) matches error SmsErr.LocalCycle);
+    arcs[1usize].consumer.* = 2usize;
+    assert(Pipeline.build(ops.as_slice(), arcs.as_slice()) matches error SmsErr.InvalidOperand);
+    ops[0usize].latency.* = 0u8;
+    assert(Pipeline.build(ops.as_slice(), Slice<Dependency>.empty()) matches error SmsErr.ZeroLatency);
+    ops[0usize].* = op(0u64, 1u8);
+    assert(Pipeline.build(ops.as_slice(), Slice<Dependency>.empty()) matches error SmsErr.MissingPort);
+    assert(Pipeline.build(Slice<Operation>.empty(), Slice<Dependency>.empty()) matches error SmsErr.EmptyLoop);
+}
+
+test rotate_after_backward_placement {
+    -- Two predecessors with the same latest time share the port.
+    -- Placing the second one backward crosses cycle zero.
+    let ops = Array<Operation, 3>.from_repeat(op(1u64, 1u8));
+    let arcs: Array<Dependency, 2> = [edge(0usize, 2usize, 0u16), edge(1usize, 2usize, 0u16)];
+    let plan = Pipeline.build(ops.as_slice(), arcs.as_slice()).unwrap();
+    assert(plan.verify_invariants() and plan.ii() == 3usize);
+    assert(plan.start(2usize).contains(2usize));
+    let a = plan.start(0usize).unwrap();
+    let b = plan.start(1usize).unwrap();
+    assert(a.min(b) == 0usize and a.max(b) == 1usize);
+}

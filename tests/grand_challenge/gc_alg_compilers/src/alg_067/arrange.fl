@@ -1,0 +1,169 @@
+use alg_067.{Choice, Pipeline, residue}
+use std.prelude.*;
+
+impl:scheduling Pipeline<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    -- Forward swings choose high remaining height. Backward swings
+    -- choose high ASAP depth. Larger depth + height means less mobility.
+    fn prefer(*self, a: usize, b: usize, forward: bool) -> bool {
+        let x = self.state.get(a).unwrap();
+        let y = self.state.get(b).unwrap();
+        let first = if forward { x.height } else { x.early }
+        let second = if forward { y.height } else { y.early }
+        if first == second { x.early + x.height > y.early + y.height } else { first > second }
+    }
+
+    fn frontier(*self, critical: bool, forward: bool, seed: bool) -> ?usize {
+        var best: ?usize = null;
+        for i in 0usize..self.len() {
+            let state = self.state.get(i).unwrap();
+            continue while state.placed or state.critical != critical;
+            let adjacent = if forward { state.successor } else { state.predecessor }
+            continue while not seed and not adjacent;
+            if best == null or self.prefer(i, best.unwrap(), forward) {
+                best = i;
+            }
+        }
+        best
+    }
+
+    fn expand(*self, node: usize) {
+        self.state.col_ptr(.placed, node).unwrap().* = true;
+        for j in 0usize..self.arcs.len() {
+            let arc = self.arcs.get(j).unwrap();
+            if arc.producer == node {
+                self.state.col_ptr(.successor, arc.consumer).unwrap().* = true;
+            }
+            if arc.consumer == node {
+                self.state.col_ptr(.predecessor, arc.producer).unwrap().* = true;
+            }
+        }
+    }
+
+    fn swing(*self) {
+        var forward = false;
+        for pass in 0usize..2usize {
+            let critical = pass == 0usize;
+            while true {
+                var pick = self.frontier(critical, forward, false);
+                if pick == null {
+                    forward = not forward;
+                    pick = self.frontier(critical, forward, false);
+                }
+                if pick == null {
+                    forward = false;
+                    pick = self.frontier(critical, forward, true);
+                }
+                let node? = pick else { break; }
+                self.order.try_push(Choice { op: node, forward: forward }).unwrap();
+                self.expand(node);
+            }
+        }
+    }
+
+    -- Intersect every constraint touching an already scheduled node.
+    -- One period exhausts all possible resource reservations.
+    fn place(*self, choice: Choice) -> bool {
+        let op = choice.op;
+        let ii = self.ii();
+        var early: ?i64 = null;
+        var late: ?i64 = null;
+        for j in 0usize..self.arcs.len() {
+            let arc = self.arcs.get(j).unwrap();
+            if arc.consumer == op {
+                if self.time(arc.producer) is before? do {
+                    let limit = before + self.weight(arc, ii);
+                    if early == null or early.unwrap() < limit {
+                        early = limit;
+                    }
+                }
+            }
+            if arc.producer == op {
+                if self.time(arc.consumer) is after? do {
+                    let limit = after - self.weight(arc, ii);
+                    if late == null or late.unwrap() > limit {
+                        late = limit;
+                    }
+                }
+            }
+        }
+        let forward = late == null or (early != null and choice.forward);
+        let start = if forward { early.unwrap_or(self.state.col_get(.early, op).unwrap()) } else { late.unwrap() }
+        let mask = self.ports(op);
+        for delta in 0usize..ii {
+            let time = if forward { start + delta.as(i64) } else { start - delta.as(i64) }
+            break while (early != null and time < early.unwrap()) or (late != null and time > late.unwrap());
+            let phase = residue(time, ii);
+            let row = self.table[phase];
+            continue while (row.* and mask).any();
+            row.* = row.* or mask;
+            self.state.col_ptr(.time, op).unwrap().* = time;
+            return true;
+        }
+        false
+    }
+
+    fn attempt(*self) -> bool {
+        for i in 0usize..self.len() {
+            self.state.col_ptr(.time, i).unwrap().* = null;
+        }
+        for i in 0usize..self.ii() {
+            self.table[i].* = BitVec<64>.zero();
+        }
+        for i in 0usize..self.order.len() {
+            return false while not self.place(self.order[i].*);
+        }
+        true
+    }
+
+    -- Local edges increase ASAP strictly. In that order the serial
+    -- latency sum is a constructive upper bound, including carried edges.
+    fn serialize(*self) {
+        for i in 0usize..self.len() {
+            self.state.col_ptr(.time, i).unwrap().* = null;
+        }
+        var next = 0i64;
+        for i in 0usize..self.len() {
+            var best: ?usize = null;
+            for j in 0usize..self.len() {
+                continue while self.time(j) != null;
+                if best == null or self.state.col_get(.early, j).unwrap() < self.state.col_get(.early, best.unwrap()).unwrap() {
+                    best = j;
+                }
+            }
+            let op = best.unwrap();
+            self.state.col_ptr(.time, op).unwrap().* = next;
+            next += self.latency(op);
+        }
+    }
+
+    fn reserve_slots(*self, serial: usize) -> !AllocErr void {
+        self.interval.* = self.mii();
+        while true {
+            while self.table.len() < self.ii() {
+                self.table.try_push(BitVec<64>.zero())!;
+            }
+            break while self.attempt();
+            if self.ii() == serial {
+                self.serialize();
+                break;
+            }
+            self.interval.* += 1usize;
+        }
+
+        -- Translate all starts together. A backward placement may have
+        -- gone before cycle zero, so the reservation table rotates too.
+        var earliest = self.time(0usize).unwrap();
+        for i in 1usize..self.len() {
+            earliest = earliest.min(self.time(i).unwrap());
+        }
+        for i in 0usize..self.ii() {
+            self.table[i].* = BitVec<64>.zero();
+        }
+        for i in 0usize..self.len() {
+            let time = self.time(i).unwrap() - earliest;
+            self.state.col_ptr(.time, i).unwrap().* = time;
+            let row = self.table[residue(time, self.ii())];
+            row.* = row.* or self.ports(i);
+        }
+    }
+}

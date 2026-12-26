@@ -1,0 +1,17 @@
+use std.prelude.*;
+
+pub inline effect issue(value: usize);
+
+pub inline fn emit(n: usize) -> #issue void {
+    if n != 0usize {
+        issue(n)#;
+    }
+}
+
+test inline_return {
+    emit(4usize)# {
+        issue(i) => {
+            assert(i == 4usize);
+        },
+    }
+}
