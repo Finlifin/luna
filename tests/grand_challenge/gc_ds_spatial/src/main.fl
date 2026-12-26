@@ -2,6 +2,7 @@ pub use ds_31.{Dart, Embedding, Topology}
 pub use ds_33.{Instant, Kinetic, Motion, Repair, on_kinetic_swap}
 pub use ds_34.{Box2, Neighbors, RStar, Ray2, on_neighbor}
 pub use ds_35.{Beats, Edit, Statistics}
+pub use ds_36.{Aabb, Bvh, BvhErr, Ray3, Width}
 use gc_harness.{Digest256, expected_digest, report_word}
 
 pub fn main() -> i32 {
@@ -13,5 +14,7 @@ pub fn main() -> i32 {
     report_word("DS-34", RSTAR, ds_34.run());
     const BEATS: Digest256 = expected_digest([ds_35.EXPECTED]);
     report_word("DS-35", BEATS, ds_35.run());
+    const BVH: Digest256 = expected_digest([ds_36.EXPECTED]);
+    report_word("DS-36", BVH, ds_36.run());
     0i32
 }

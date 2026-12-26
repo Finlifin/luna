@@ -1,0 +1,188 @@
+use ds_36.{Aabb, Bvh, Child, Link, Ray3, Width}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+fn cube(x: f32, y: f32, z: f32) -> Aabb = Aabb { low: [x, y, z], high: [x + 2.0f32, y + 2.0f32, z + 2.0f32] }
+
+fn initial_boxes() -> Array<Aabb, 24> {
+    let boxes = Array<Aabb, 24>.from_repeat(cube(0.0f32, 0.0f32, 0.0f32));
+    for i in 0usize..24usize {
+        boxes[i].* = cube(4.0f32 * i.as(f32), 0.0f32, 0.0f32);
+    }
+    boxes
+}
+
+pure comptime fn reference() -> u64 {
+    var word = 0u64;
+    for step in 1..5 {
+        var count = 0u64;
+        for i in 0..24 {
+            if i >= step {
+                count += 1u64;
+            }
+        }
+        word = word * 100u64 + count;
+    }
+    word
+}
+
+pub const EXPECTED: u64 = reference();
+
+struct Fixture {}
+
+fn evaluate() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let data = initial_boxes();
+    let ray = Ray3 { origin: [0.0f32, 0.0f32, 2.0f32], direction: [1.0f32, 0.0f32, -0.0f32] }
+    var word = 0u64;
+    for w in 0usize..2usize {
+        let width: Width = if w == 0usize { .four } else { .eight }
+        let tree = Bvh<.A = A, .allocator = alloc>.from_valid(data.as_slice(), width)!;
+        assert(tree.verify_invariants() and tree.intersections(ray).unwrap() == 24usize);
+        var value = 0u64;
+        for i in 0usize..4usize {
+            assert(tree.move_object(i, cube(100.0f32, 8.0f32, i.as(f32))));
+            assert(tree.verify_invariants());
+            value = value * 100u64 + tree.intersections(ray).unwrap().as(u64);
+        }
+        assert(tree.rotation_count() > 0usize);
+        if w > 0usize {
+            assert(value == word);
+        }
+        word = value;
+    }
+    word
+}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(evaluate<A, allocator>())
+    }
+}
+
+struct Step {
+    object: usize,
+    b: Aabb,
+    ray: Ray3,
+}
+
+impl Draw for Step {
+    fn draw() -> #Random !TestErr Self {
+        let o = Array<f32, 3>.from_repeat(0.0f32);
+        let d = Array<f32, 3>.from_repeat(0.0f32);
+        let corner = Array<f32, 3>.from_repeat(0.0f32);
+        for k in 0usize..3usize {
+            o[k].* = (Random()# % 13u64).as(f32) - 6.0f32;
+            d[k].* = (Random()# % 5u64).as(f32) - 2.0f32;
+            corner[k].* = (Random()# % 13u64).as(f32) - 6.0f32;
+        }
+        Self {
+            object: (Random()# % 24u64).as(usize),
+            b: cube(corner[0usize].*, corner[1usize].*, corner[2usize].*),
+            ray: Ray3 { origin: o, direction: d },
+        }
+    }
+}
+
+struct Subject {
+    four: Bvh,
+    eight: Bvh,
+}
+
+impl NaiveOracle<Step, u64> for Subject {
+    fn initial() -> Self {
+        let data = initial_boxes();
+        Self { four: Bvh.build(data.as_slice(), .four).unwrap(), eight: Bvh.build(data.as_slice(), .eight).unwrap() }
+    }
+
+    fn apply(*self, s: *Step) -> u64 {
+        assert(self.four.move_object(s.object.*, s.b.*) and self.eight.move_object(s.object.*, s.b.*));
+        let count = self.four.intersections(s.ray.*).unwrap();
+        assert(count == self.eight.intersections(s.ray.*).unwrap());
+        count.as(u64)
+    }
+
+    fn verify_invariants(*self) -> bool = self.four.verify_invariants() and self.eight.verify_invariants();
+}
+
+fn hit(ray: Ray3, b: Aabb) -> bool {
+    var lo = 0.0f64;
+    var hi = 1.0e60f64;
+    for k in 0usize..3usize {
+        let o = ray.origin[k].*.as(f64);
+        let d = ray.direction[k].*.as(f64);
+        let a = b.low[k].*.as(f64);
+        let c = b.high[k].*.as(f64);
+        if d == 0.0f64 {
+            return false while o < a or o > c;
+        } else {
+            let l = (a - o) / d;
+            let h = (c - o) / d;
+            lo = lo.max(l.min(h));
+            hi = hi.min(l.max(h));
+        }
+    }
+    lo <= hi
+}
+
+struct Direct {
+    boxes: Array<Aabb, 24>,
+}
+
+impl NaiveOracle<Step, u64> for Direct {
+    fn initial() -> Self = Self { boxes: initial_boxes() }
+
+    fn apply(*self, s: *Step) -> u64 {
+        self.boxes[s.object.*].* = s.b.*;
+        var count = 0u64;
+        for i in 0usize..24usize {
+            if hit(s.ray.*, self.boxes[i].*) {
+                count += 1u64;
+            }
+        }
+        count
+    }
+
+    fn verify_invariants(*self) -> bool {
+        for i in 0usize..24usize {
+            for k in 0usize..3usize {
+                return false while self.boxes[i].high[k].* - self.boxes[i].low[k].* != 2.0f32;
+            }
+        }
+        true
+    }
+}
+
+pub fn run() -> u64 {
+    assert(Type.size_of(?Link) == Type.size_of(Link) and Type.size_of(Child) == 4usize);
+    let storage = scratch_bytes(131072usize);
+    assert(check_allocators(Fixture, storage.as_slice()).unwrap() > 0usize);
+    assert(check_oracle(Subject, Direct, Step, u64, .label = "DS - 36", .seed = 36u64).unwrap() matches null);
+    let value: u64 = Fixture.run();
+    assert(value == EXPECTED);
+    value
+}
+
+test compare_wide_bvh_with_scalar_boxes {
+    assert(run() == 23222120u64);
+}
+
+test bvh_parallel_and_point_queries {
+    let data = Array<Aabb, 13>.from_repeat(cube(1.0f32, 1.0f32, 1.0f32));
+    let tree = Bvh.build(data.as_slice(), .eight).unwrap();
+    let ray = Ray3 { origin: [1.0f32, 1.0f32, 1.0f32], direction: [0.0f32, 0.0f32, 0.0f32] }
+    assert(tree.intersections(ray).unwrap() == 13usize);
+    let bad = data[0usize].*;
+    bad.low[0usize].* = 4.0f32;
+    assert(not tree.move_object(0usize, bad));
+    assert(not tree.move_object(13usize, data[0usize].*));
+    assert(tree.verify_invariants());
+    let empty = Vec<Aabb>.new();
+    assert(Bvh.build(empty.as_slice(), .four).unwrap().intersections(ray).unwrap() == 0usize);
+}
