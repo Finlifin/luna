@@ -4,6 +4,7 @@
 -}
 use input.UnitInput;
 use luna_base.{DeclId, SymId}
+use luna_body_ir.pack2;
 use luna_fcu.Fcu;
 use luna_hir.{HirNodeId, HirOwnerRecord}
 use luna_pool.{PoolLocal, RawTermTag, TermId}
@@ -60,6 +61,13 @@ struct NameEntry {
 
 derive Clone, Copy for NameEntry;
 
+struct Associated {
+    method: ?DeclId = null,
+    constant: ?DeclId = null,
+}
+
+derive Clone, Copy for Associated;
+
 struct MemberEntry {
     decl: DeclId,
     constant: bool,
@@ -84,6 +92,8 @@ pub struct SourceNames {
     entries: Vec<NameEntry>,
     member_heads: HashMap<SymId, usize> = HashMap<SymId, usize>.new(),
     members: Vec<MemberEntry> = Vec<MemberEntry>.new(),
+    associated: HashMap<u64, Associated> = HashMap<u64, Associated>.new(),
+    indexed: HashMap<DeclId, void> = HashMap<DeclId, void>.new(),
     methods: HashMap<SymId, Vec<DeclId>> = HashMap<SymId, Vec<DeclId>>.new(),
 }
 
@@ -105,8 +115,8 @@ impl SourceNames {
                     index.members.push(MemberEntry { decl: id, constant: row.item_tag == .const_def, next: next });
                 }
                 continue while i < local_start;
-                if row.item_tag == .trait_def {
-                    index.record_methods(files[i], row, id);
+                if row.item_tag matches .trait_def or .impl_def {
+                    index.record_methods(files[i], row, id, ranges[i].*.start());
                 }
                 continue while row.lexical_parent.is_some() or row.name == SymId.empty;
                 let next = index.heads.insert(row.name, index.entries.len());
@@ -155,14 +165,31 @@ impl SourceNames {
 
     -- Index declaration membership only. Visibility, phase and applicable
     -- implementations are properties of the caller's lookup context.
-    fn record_methods(*self, file: *luna_hir.FileHir, row: HirOwnerRecord, id: DeclId) {
+    fn record_methods(*self, file: *luna_hir.FileHir, row: HirOwnerRecord, id: DeclId, start: u32)
+    where
+        requires separated(self, file),
+    {
+        let _ = self.indexed.insert(id, ());
         let root = file.node(row.node).unwrap();
         for i in 0usize..root.children.len_usize() {
             let node = file.edge(root.children, i).unwrap();
             let .item(item) = file.element(node).unwrap() else { continue; }
             let member = file.owner(item).unwrap();
-            continue while not (member.item_tag matches .fn_def or .fn_decl);
+            continue while not (member.item_tag matches .fn_def or .fn_decl or .const_def);
             let key = member.name;
+            let path = pack2(id.raw_u32(), key.raw_u32());
+            let decl = DeclId.new(start + item.index().as(u32)).unwrap();
+            var found = self.associated.get(path).unwrap_or(Associated {});
+            -- Preserve the first matching direct child for each kind.
+            if member.item_tag == .const_def {
+                continue while found.constant.is_some();
+                found.constant = decl;
+            } else {
+                continue while found.method.is_some();
+                found.method = decl;
+            }
+            let _ = self.associated.insert(path, found);
+            continue while row.item_tag != .trait_def or member.item_tag == .const_def;
             if self.methods.get_mut(key.ref) is bucket? do {
                 if bucket.get(bucket.len() - 1usize) != id {
                     bucket.push(id);

@@ -201,7 +201,7 @@ test method_index_keeps_distinct_traits_and_excludes_inherent_members {
     files
         .push(
             frontend(
-                "trait First { fn read(*self); } struct Item {} impl Item { fn read(*self) {} }",
+                "trait First { fn read(*self); } struct Item {} impl Item { fn read(*self) {} const limit: u32 = 4u32; }",
                 fc.ref.strings,
             ),
         );
@@ -222,6 +222,29 @@ test method_index_keeps_distinct_traits_and_excludes_inherent_members {
     let write = index.ref.traits_for(fc.ref.strings.lookup("write").unwrap());
     std.panic.assert_eq(write.len(), 1usize);
     std.panic.assert_eq(write[0usize].*, read[0usize].*);
+    let key = fc.ref.strings.lookup("read").unwrap();
+    let absent = fc.ref.strings.lookup("write").unwrap();
+    let limit = fc.ref.strings.lookup("limit").unwrap();
+    var owners = 0usize;
+    for i in 0usize..files[0usize].owner_count() {
+        let id = first.decl(i).unwrap();
+        let row = first.owner(id).unwrap();
+        continue while not (row.item_tag matches .trait_def or .impl_def);
+        std.panic.assert(index.ref.indexed.contains_key(id));
+        let found = index.ref.associated.get(luna_body_ir.pack2(id.raw_u32(), key.raw_u32())).unwrap();
+        let method = first.owner(found.method.unwrap()).unwrap();
+        std.panic.assert_eq(first.relocate(method.lexical_parent.unwrap()).unwrap(), id);
+        std.panic.assert(found.constant.is_none());
+        std.panic.assert(index.ref.associated.get(luna_body_ir.pack2(id.raw_u32(), absent.raw_u32())).is_none());
+        let c = index.ref.associated.get(luna_body_ir.pack2(id.raw_u32(), limit.raw_u32()));
+        std.panic.assert_eq(c.is_some(), row.item_tag == .impl_def);
+        if c is value? do {
+            std.panic.assert(value.method.is_none());
+            std.panic.assert_eq(first.owner(value.constant.unwrap()).unwrap().name, limit);
+        }
+        owners += 1usize;
+    }
+    std.panic.assert_eq(owners, 2usize);
 }
 
 test nominal_and_alias_bindings_shadow_primitive_spellings {

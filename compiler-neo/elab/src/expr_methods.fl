@@ -136,6 +136,15 @@ impl:methods Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type 
 
             return null;
         }
+        -- Distinguish an indexed miss from an owner outside this source
+        -- snapshot (mounted HIR or synthetic declarations).
+        if input.source_names is names? do {
+            let key = luna_body_ir.pack2(d.raw_u32(), name.raw_u32());
+            if names.associated.get(key) is member? do {
+                return if constant { member.constant } else { member.method }
+            }
+            return null while names.indexed.contains_key(d);
+        }
         let owner = input.owner(d)?;
         let root = input.hir.node(owner.node)?;
 
