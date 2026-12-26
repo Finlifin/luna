@@ -1,0 +1,36 @@
+# gc_harness
+
+在仓库根目录指定已构建的 Stage-0 路径 `S0` 后运行
+
+```sh
+python3 -B development/luna_safe.py --max-jobs 1 --timeout 120 --luna-bin "$S0" -- \
+    test tests/grand_challenge/gc_harness --sysroot library --cache-dir tmp/gc-cache
+```
+
+## 分配与回滚
+
+每个 `AllocationCase.run` 从空状态开始，检查每次变异及失败后的结构不变量，释放资源并返回可比较的逻辑值。
+`check_allocators(Case, scratch.as_slice())` 比较默认分配器、同一 arena 在
+`reset_retain` 前后的两次执行及成功的固定缓冲区执行。提供足够容纳一次运行的空间。
+随后依次在第 1 到 K 个非空请求上注入一次 OOM，包括清零和增长请求。
+门禁检查失败交付与活块计数，返回 K。预计会分配的用例须断言 K 大于零。
+[示例](src/allocator_tests.fl) 还检验了跨列回滚和析构顺序。
+
+## 逐步对拍
+
+`Draw` 经 `prng.Random` 从带种子的 Xoshiro256++ 生成命令。
+被测实现和独立模型各实现 `NaiveOracle<C, R>`。
+`check_oracle(Subject, Model, C, R, .seed = 42u64)` 通过 `property_test.Machine`
+检查初始状态、每步返回值和两边的不变量。默认 500 步。正常结束返回 null，
+生成错误与分配错误各走自己的错误行。命令需可在删去前序操作后单独重放。
+
+首次失败后先删连续块，再按长度枚举原失败前缀的有序子序列，默认最多重放 4096 次。
+`Counterexample.command(i)` 可读取缩减结果。只有 `is_shortest()` 为真才已证明
+没有更短的失败子序列。验证重放见[反例测试](src/oracle_tests.fl)。
+
+## 摘要
+
+`TraceDigest.record` 按小端序追加 u64 逻辑结果，运行期由 `crypto_hash.Blake3`
+流式计算，不写入地址、填充或机器字长字段。`expected_digest` 是独立的编译期单块
+BLAKE3 实现，接受 0 到 8 个 u64，超出时静态拒绝。运行期轨迹可跨块与分块边界。
+`report` 检查完整的 32 字节并输出一行编号和小写十六进制摘要。

@@ -1921,3 +1921,8 @@ DR-0004 请在上述提交后一并合入 `codex/reviewed-semantics` 的 `b03474
 - **编译器与 sysroot 零改动**：已彻底移除此前对 `compiler-neo/`（`compiler-neo/mml`、`compiler-neo/package.fl`、`compiler-neo/driver` `slot_commit`/`slot.fl`/`slot_vc.fl`）的全部改动；`compiler/`、`compiler-neo/` 与 `library/` 相对基线均为零 diff。
 - **纯用户态 Tier 3 包 `packages/mml`**：无任何 sysroot 特权（`implicit_prelude: false`，仅依赖 `std`），提供运行时依赖 `Allocator` + `DecideAllocErr` 线格式 v1 重放与编码器、单域类型化演算与定理导入重放、以及纯编译期无指针作用域构造器 `CtTheory` 与静态证明门禁 `require_derived` / `require_replayed_v1`。`formal/` 保留独立的 `Slot.lean` / `SlotReplay.lean` 离线形式化对照。合入 `dev` 后请执行 `luna lock packages` 同步 `packages/luna.lock` 校验值。
 - **验证**：Stage-0 `luna fmt --check packages/mml` 通过；`luna test packages/mml` 14/14 原生测试通过（含编译期作用域卫生、跨阶段字节流烘焙重放、自定义 `FixedBufferAllocator` 与 OOM 零存活泄漏、用户态 `slot-v1.sexp` 对齐）；`packages/mml/tests/compare.py` 33 组参考对拍 + 深度 128 共享 DAG + 编译期拒绝门禁全部通过；`formal/` 下 `lake build` 32/32 通过。详见 [packages/mml](../packages/mml/README.md) 与 [Lean 对照](../formal/README.md)。
+
+### 2026-12-26 · Grand Challenge 的分配与模型测试
+
+- [0425 完全处理错误仍误报 E7409](0425-linear-error-elimination/README.md) 记录了回滚、恢复与真正提前传播的对照。
+- [嵌套 trait 实例化缺失被调函数](gc-trait-specialization/README.md) 记录了同一实现的接收者调用、显式调用和携带命令类型的对照。

@@ -1,0 +1,4 @@
+pub const UMBRELLA = {
+    name: "grand_challenge",
+    members: ["gc_harness"],
+}

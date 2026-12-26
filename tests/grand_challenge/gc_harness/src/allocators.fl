@@ -1,0 +1,142 @@
+use std.mem.{ArenaAllocator, FixedBufferAllocator, Layout, RawBlock, usize_size_align}
+use std.prelude.*;
+
+{-
+    A trial is a fresh, deterministic run. Verify the data structure after
+    mutations and after rollback, then propagate the allocation error. Return
+    a value derived from logical results only. The runner compares this value
+    across allocators and checks the fixed buffer after trial-local drops.
+-}
+pub trait AllocationCase {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default;
+}
+
+pub enum AllocatorGateErr {
+    ArenaFailure { reason: AllocErr },
+    ArenaGrowth,
+    ArenaMismatch,
+    BaselineFailure { reason: AllocErr },
+    BaselineMismatch,
+    LiveBlocks { point: ?usize, count: usize },
+    MissedInjection { point: usize },
+    WrongOutcome { point: usize },
+}
+
+derive Clone, Copy, Eq, Debug for AllocatorGateErr;
+
+pub struct FailingFixedAllocator {
+    backing: FixedBufferAllocator,
+    fail_at: ?usize,
+    attempts: usize,
+    injected: bool,
+}
+
+impl FailingFixedAllocator {
+    -- Count valid, nonempty requests starting at one. Null records a baseline.
+    pub fn new(storage: Slice<u8>, .fail_at: ?usize = null) -> &storage Self {
+        Self { backing: FixedBufferAllocator.from_slice(storage), fail_at: fail_at, attempts: 0usize, injected: false }
+    }
+
+    pub fn requests(*self) -> usize = self.attempts.*;
+    pub fn did_fail(*self) -> bool = self.injected.*;
+    pub fn live_allocations(*self) -> usize = self.backing.live_allocations();
+
+    fn request(*self, layout: Layout) -> !AllocErr void {
+        let (size, _) = usize_size_align(layout)!;
+        return while size == 0usize;
+        self.attempts.* += 1usize;
+        if self.fail_at.*.contains(self.attempts.*) {
+            self.injected.* = true;
+            return error AllocErr.OutOfMemory;
+        }
+    }
+}
+
+-- Only the backing allocator creates or frees blocks. A failed request
+-- leaves its cursor, allocation count and any old realloc block untouched.
+unsafe impl Allocator for FailingFixedAllocator {
+    fn allocate(*self, layout: Layout) -> !AllocErr RawBlock {
+        self.request(layout)!;
+        self.backing.allocate(layout)
+    }
+
+    fn allocate_zeroed(*self, layout: Layout) -> !AllocErr RawBlock {
+        self.request(layout)!;
+        self.backing.allocate_zeroed(layout)
+    }
+
+    unsafe fn deallocate(*self, block: RawBlock) {
+        -- Our live blocks are exactly the ones returned by backing.
+        unsafe { self.backing.deallocate(block) }
+    }
+
+    unsafe fn reallocate(*self, block: RawBlock, new_layout: Layout) -> !AllocErr RawBlock {
+        self.request(new_layout)!;
+
+        -- The caller supplies a live block from this backing allocator.
+        unsafe { self.backing.reallocate(block, new_layout) }
+    }
+}
+
+fn check_arena(comptime C: Type, bytes: usize, expected: u64) -> !AllocatorGateErr void
+where
+    requires C :- AllocationCase,
+{
+    let arena = ArenaAllocator.with_initial_capacity(bytes);
+    for i in 0usize..2usize {
+        let value = C.as(AllocationCase).run<.A = ArenaAllocator, .allocator = arena.ref>()! {
+            _ as reason => return error AllocatorGateErr.ArenaFailure { reason: reason },
+        }
+        return error AllocatorGateErr.ArenaMismatch while value != expected;
+        return error AllocatorGateErr.ArenaGrowth while arena.chunk_count() != 1usize;
+
+        -- The case returned a scalar and all arena-backed locals have dropped.
+        unsafe { arena.reset_retain() }
+        return error AllocatorGateErr.ArenaGrowth while arena.chunk_count() != 1usize or arena.total_allocated() != 0usize;
+    }
+}
+
+fn check_fixed(comptime C: Type, storage: Slice<u8>, expected: u64, point: ?usize) -> !AllocatorGateErr usize
+where
+    requires C :- AllocationCase,
+{
+    let fixed = FailingFixedAllocator.new(storage, .fail_at = point);
+    let outcome = C.as(AllocationCase).run<.A = FailingFixedAllocator, .allocator = fixed.ref>();
+    let count = fixed.live_allocations();
+    if count != 0usize {
+        return error AllocatorGateErr.LiveBlocks { point: point, count: count }
+    }
+    let index? = point else {
+        let value = outcome! {
+            _ as reason => return error AllocatorGateErr.BaselineFailure { reason: reason },
+        }
+        return error AllocatorGateErr.BaselineMismatch while value != expected;
+        return fixed.requests();
+    }
+    if not fixed.did_fail() {
+        return error AllocatorGateErr.MissedInjection { point: index }
+    }
+    if not (outcome matches error AllocErr.OutOfMemory) {
+        return error AllocatorGateErr.WrongOutcome { point: index }
+    }
+    fixed.requests()
+}
+
+-- Supply enough scratch space for the successful run. Return the number of
+-- injected failures so allocation-dependent cases can require nonzero coverage.
+pub fn check_allocators(comptime C: Type, storage: Slice<u8>) -> !AllocatorGateErr usize
+where
+    requires C :- AllocationCase,
+{
+    let expected: u64 = C.as(AllocationCase).run();
+    check_arena(C, storage.len(), expected)!;
+    let points = check_fixed(C, storage, expected, null)!;
+    for offset in 0usize..points {
+        let _ = check_fixed(C, storage, expected, offset + 1usize)!;
+    }
+    points
+}

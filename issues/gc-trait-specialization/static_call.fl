@@ -1,0 +1,41 @@
+use std.prelude.*;
+
+trait Model where Command, Reply {
+    fn valid(*self) -> bool;
+}
+
+struct Flag {
+    value: bool,
+}
+
+impl Model<u8, u64> for Flag {
+    fn valid(*self) -> bool = self.value.*;
+}
+
+trait Machine where Command {
+    fn check(*self) -> bool;
+}
+
+struct Trial where Subject, Reply {
+    subject: Subject,
+}
+
+impl Machine<C> for Trial<S, R>
+where
+    C,
+    R,
+    S :- Model<C, R>,
+{
+    fn check(*self) -> bool = S.as(Model<C, R>).valid(self.subject);
+}
+
+fn observe(t: *T) -> bool
+where C, T :- Machine<C>,
+{
+    t.check()
+}
+
+test select_member {
+    let t = Trial<Flag, u64> { subject: Flag { value: true } }
+    assert(observe<u8, Trial<Flag, u64>>(t.ref));
+}

@@ -1,0 +1,137 @@
+use crypto_hash.{Blake3, blake3, ct_eq_array, to_hex}
+use meta;
+use std.prelude.*;
+
+pub typealias Digest256 = Array<u8, 32>;
+
+-- Canonical trace encoding is an ordered stream of little-endian u64 words.
+-- Hash logical results, never addresses, padding or target-sized integers.
+pub struct TraceDigest {
+    state: Blake3,
+}
+
+impl TraceDigest {
+    pub fn new() -> Self = Self { state: Blake3.new() }
+
+    pub fn record(*self, value: u64)
+    where
+        outcomes modify(self, .heap) and kill(self.state) and system(),
+    {
+        let bytes = value.to_le_bytes();
+        self.state.update(bytes.as_slice());
+    }
+
+    pub fn finish(*self) -> Digest256 = self.state.finalize();
+}
+
+{-
+    Independent comptime oracle for small traces (one BLAKE3 root block).
+    The runtime package uses pointer operations. Here the state is a value
+    and each half-round reads four disjoint columns or diagonals.
+-}
+pure comptime fn mix(x: u32, y: u32, bits: u32) -> u32 {
+    meta.math.rotate_right<u32>(meta.math.bit_xor<u32>(x, y), bits)
+}
+
+pub pure comptime fn expected_digest(words: meta.List<u64>) -> Digest256 {
+    if words.len() > 8 {
+        meta.compilation.err("a comptime trace must fit in one BLAKE3 block");
+    }
+    var message: meta.List<u32> = [];
+    for word in words {
+        message.push(word'bitvec[0..32].as(u32));
+        message.push(word'bitvec[32..64].as(u32));
+    }
+    while message.len() < 16 {
+        message.push(0u32);
+    }
+    let permutation: meta.List<Integer> = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
+    let iv: meta.List<u32> = [0x6A09E667u32, 0xBB67AE85u32, 0x3C6EF372u32, 0xA54FF53Au32, 0x510E527Fu32, 0x9B05688Cu32, 0x1F83D9ABu32, 0x5BE0CD19u32];
+
+    -- Counter zero, byte length and CHUNK_START | CHUNK_END | ROOT.
+    var v: meta.List<u32> = iv ++ [iv[0], iv[1], iv[2], iv[3], 0u32, 0u32, (words.len() * 8).as(u32), 11u32];
+    for round in 0..7 {
+        for lane in 0..8 {
+            let skew = lane / 4;
+            let i = lane % 4;
+            let j = 4 + (lane + skew) % 4;
+            let k = 8 + (lane + 2 * skew) % 4;
+            let l = 12 + (lane + 3 * skew) % 4;
+            let a = v[i] +% v[j] +% message[2 * lane];
+            let d = mix(v[l], a, 16u32);
+            let c = v[k] +% d;
+            let b = mix(v[j], c, 12u32);
+            let aa = a +% b +% message[2 * lane + 1];
+            let dd = mix(d, aa, 8u32);
+            let cc = c +% dd;
+            let bb = mix(b, cc, 7u32);
+            let _ = v.set(i, aa)! {
+                _ => meta.compilation.err("invalid BLAKE3 column"),
+            }
+            let _ = v.set(j, bb)! {
+                _ => meta.compilation.err("invalid BLAKE3 column"),
+            }
+            let _ = v.set(k, cc)! {
+                _ => meta.compilation.err("invalid BLAKE3 column"),
+            }
+            let _ = v.set(l, dd)! {
+                _ => meta.compilation.err("invalid BLAKE3 column"),
+            }
+        }
+        var next: meta.List<u32> = [];
+        for index in permutation {
+            next.push(message[index]);
+        }
+        message = next;
+    }
+    var bytes: meta.List<u8> = [];
+    for i in 0..8 {
+        let x = meta.math.bit_xor<u32>(v[i], v[i + 8]);
+        bytes.push(x'bitvec[0..8].as(u8));
+        bytes.push(x'bitvec[8..16].as(u8));
+        bytes.push(x'bitvec[16..24].as(u8));
+        bytes.push(x'bitvec[24..32].as(u8));
+    }
+    Array<u8, 32>.from_comptime_list(bytes)
+}
+
+pub fn report(id: str, expected: Digest256, actual: Digest256) {
+    assert(ct_eq_array(expected.ref, actual.ref));
+    let hex = to_hex(actual.as_slice());
+    println("{} {}", id, hex.as_str());
+}
+
+test small_trace_matches_independent_blake3_vector {
+    const EXPECTED_DIGEST: Digest256 = expected_digest([0x0706050403020100u64]);
+    let trace = TraceDigest.new();
+    trace.record(0x0706050403020100u64);
+    let digest = trace.finish();
+    assert(ct_eq_array(EXPECTED_DIGEST.ref, digest.ref));
+    let hex = to_hex(digest.as_slice());
+    assert(hex.as_str() == "2351207d04fc16ade43ccab08600939c7c1fa70a5c0aaca76063d04c3228eaeb");
+}
+
+test trace_crosses_block_and_chunk_boundaries {
+    let trace = TraceDigest.new();
+    let bytes = Array<u8, 1032>.from_fn(|i: usize| -> u8 { (i % 251usize).as(u8) });
+    for i in 0usize..129usize {
+        let word = Array<u8, 8>.from_fn(|j: usize| -> u8 { bytes[i * 8usize + j].* });
+        trace.record(u64.from_le_bytes(word));
+    }
+    let digest = trace.finish();
+    let direct = blake3(bytes.as_slice());
+    assert(ct_eq_array(digest.ref, direct.ref));
+}
+
+test empty_and_full_comptime_blocks {
+    const EMPTY: Digest256 = expected_digest([]);
+    const FULL: Digest256 = expected_digest([0u64, 1u64, 2u64, 3u64, 4u64, 5u64, 6u64, 7u64]);
+    let trace = TraceDigest.new();
+    let empty = trace.finish();
+    assert(ct_eq_array(EMPTY.ref, empty.ref));
+    for i in 0u64..8u64 {
+        trace.record(i);
+    }
+    let full = trace.finish();
+    assert(ct_eq_array(FULL.ref, full.ref));
+}
