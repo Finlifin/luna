@@ -2228,3 +2228,10 @@ python3 -B development/luna_safe.py --max-jobs 8 --timeout 800 --max-rss-mib 102
 run 帮助和 fmt 标准输出均退出 0。两份 query def 帮助逐字节一致，run 帮助无 workspace，
 fmt 输入文件保持原样。未知选项、错误子命令、线程数越界、空 sysroot 以及 run 搭配
 workspace 均退出 2。程序透传由 Luna 请求测试验证，未使用本次二进制运行下游编译产物。
+
+## Neo LSP 实测与待办（2026-12-26）
+
+@hydrogen 请在合入 `codex/kit-apis` 时一并带上
+[真实包响应、内存与导入符号补全复现](kit-neo-lsp/README.md)。
+在 `~/luna` 打开 Neo 的 main.fl 首轮诊断约 80 秒，悬停约 92 秒，峰值约 7 GiB。
+无修改重复查询仍然慢。另记录两处验收用例问题。本次只新增问题记录和复现脚本。

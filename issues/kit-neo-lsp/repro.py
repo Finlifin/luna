@@ -1,0 +1,202 @@
+"""Measure a Neo LSP process on Linux. No client document edits touch disk."""
+import argparse
+import json
+import os
+from pathlib import Path
+import signal
+import subprocess
+import tempfile
+import threading
+import time
+
+
+def memory(field="MemAvailable:"):
+    for line in Path("/proc/meminfo").read_text().splitlines():
+        if line.startswith(field):
+            return int(line.split()[1]) / 1024
+    raise RuntimeError("missing " + field)
+
+
+def sample(pid):
+    proc = Path("/proc") / str(pid)
+    stats = (proc / "stat").read_text().rsplit(")", 1)[1].split()
+    cpu = (int(stats[11]) + int(stats[12])) / os.sysconf("SC_CLK_TCK")
+    fields = {}
+    for row in (proc / "status").read_text().splitlines():
+        if row.startswith(("VmRSS:", "VmHWM:")):
+            fields[row.split(":")[0]] = int(row.split()[1]) / 1024
+    return fields.get("VmRSS", 0), fields.get("VmHWM", 0), cpu
+
+
+def run(binary, root, source, needle, symbol, fixture, methods):
+    reserve = max(4096, memory("MemTotal:") * .10)
+    if memory() < reserve:
+        raise RuntimeError("insufficient available memory")
+    text = source.read_text()
+    needle_start = text.index(needle)
+    before = text[:needle_start + needle.index(symbol)]
+    line = before.count("\n")
+    start = len(before.split("\n")[-1].encode("utf-16-le")) // 2
+    pos = dict(line=line, character=start + (2 if fixture else 1))
+    doc = {"uri": source.as_uri()}
+    with tempfile.TemporaryDirectory() as folder:
+        flags = ["--no-cache"] if fixture else ["--sysroot", root / "library", "--cache-dir", folder]
+        start_time = time.perf_counter()
+        proc = subprocess.Popen([binary, "lsp", "--stdio", *flags], cwd=root,
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+        print("pid", proc.pid, "root", root, "file", source, "position", pos, flush=True)
+        stop = threading.Event()
+        samples = []
+
+        def monitor():
+            while not stop.wait(0.10):
+                try:
+                    rss, peak, cpu = sample(proc.pid)
+                except (ProcessLookupError, FileNotFoundError):
+                    return
+                samples.append(rss)
+                if memory() < reserve or rss > 10240:
+                    print("memory stop", rss, peak, cpu, "available MiB", memory(), flush=True)
+                    proc.kill()
+                    return
+
+        watcher = threading.Thread(target=monitor, daemon=True)
+        watcher.start()
+        seq = 0
+
+        def call(method, params=None, *, notify=False, publication=False, idle=0):
+            nonlocal seq
+            packet = dict(jsonrpc="2.0", method=method, params=params)
+            if not notify:
+                seq += 1
+                packet["id"] = seq
+            data = json.dumps(packet, ensure_ascii=False).encode()
+            print("sending", method, flush=True)
+            signal.alarm(150)
+            initial = sample(proc.pid)
+            mark = len(samples)
+            begin = time.perf_counter()
+            proc.stdin.write(b"Content-Length: %d\r\n\r\n" % len(data) + data)
+            proc.stdin.flush()
+            result = None
+            if idle:
+                time.sleep(idle)
+            while not notify or publication:
+                headers = {}
+                while (row := proc.stdout.readline()) != b"\r\n":
+                    if not row:
+                        raise EOFError(method)
+                    key, value = row.split(b":", 1)
+                    headers[key.lower()] = value.strip()
+                reply = json.loads(proc.stdout.read(int(headers[b"content-length"])))
+                if publication:
+                    if (reply.get("method") == "textDocument/publishDiagnostics"
+                            and reply["params"]["uri"] == doc["uri"]):
+                        result = reply["params"]["diagnostics"]
+                        break
+                elif reply.get("id") == seq:
+                    if "error" in reply:
+                        raise RuntimeError(reply["error"])
+                    result = reply["result"]
+                    break
+            elapsed = time.perf_counter() - begin
+            signal.alarm(0)
+            if method == "exit":
+                return
+            rss, peak, cpu = sample(proc.pid)
+            load = 100 * (cpu - initial[2]) / max(elapsed, .001)
+            print(f"{method} {elapsed * 1000:.2f} ms RSS {rss:.1f} MiB"
+                  f" stepMax {max([initial[0], rss, *samples[mark:]]):.1f} MiB"
+                  f" HWM {peak:.1f} MiB CPU {load:.1f}%", flush=True)
+            return result
+
+        try:
+            call("initialize", dict(processId=None, rootUri=root.as_uri(),
+                                    workspaceFolders=[dict(uri=root.as_uri(), name=root.name)],
+                                    capabilities={"general": {"positionEncodings": ["utf-16"]}}))
+            print("launch to initialized response ms", round((time.perf_counter() - start_time) * 1000, 2))
+            call("initialized", {}, notify=True, idle=0 if fixture else 3)
+            print("workspace matches before open", len(call("workspace/symbol", dict(query=symbol))))
+            opened = dict(doc, version=1, languageId="flurry", text=text)
+            diags = call("textDocument/didOpen", dict(textDocument=opened), notify=True, publication=True)
+            print("diagnostics", len(diags), [x.get("code") for x in diags[:4]], flush=True)
+            if fixture:
+                assert not diags, diags[:2]
+            at = dict(textDocument=doc, position=pos)
+            for method in methods:
+                result = call("textDocument/" + method, at)
+                if method == "completion":
+                    labels = [item["label"] for item in result["items"]]
+                    print("items", len(labels), "contains", symbol, symbol in labels, flush=True)
+                elif method == "definition":
+                    print("definition", str(result)[:190], flush=True)
+                    if fixture:
+                        assert result[0]["uri"] == source.with_name("api.fl").as_uri(), result
+                else:
+                    print("hover", str(result)[:130], flush=True)
+            if fixture:
+                end = dict(line=line, character=start + len(symbol))
+                change = dict(range=dict(start=pos, end=end), text="")
+            else:
+                offset = len(needle[:needle.index(symbol)].encode("utf-16-le")) // 2
+                point = dict(line=line, character=start - offset)
+                change = dict(range=dict(start=point, end=point), text=" ")
+            edit = dict(textDocument=dict(doc, version=2), contentChanges=[change])
+            diags = call("textDocument/didChange", edit, notify=True, publication=True)
+            print("diagnostics after edit", len(diags), flush=True)
+            if fixture:
+                after = call("textDocument/completion", at)
+                edited = [item["label"] for item in after["items"]]
+                print("completion at lo|ad and lo|", labels, edited, flush=True)
+            call("textDocument/didClose", dict(textDocument=doc), notify=True, publication=True)
+            call("shutdown")
+            call("exit", notify=True)
+            proc.stdin.close()
+            code = proc.wait(timeout=10)
+            assert code == 0, code
+            assert source.read_text() == text
+            if fixture and (symbol not in labels or symbol not in edited):
+                raise AssertionError(f"missing imported completion: {symbol}")
+        except TimeoutError:
+            if proc.poll() is None:
+                print("timeout RSS, HWM (MiB), CPU (s)", sample(proc.pid), flush=True)
+            raise
+        finally:
+            stop.set()
+            signal.alarm(0)
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait()
+            watcher.join()
+
+
+def timeout(_signum, _frame):
+    raise TimeoutError("request exceeded 150 seconds")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("binary", type=Path)
+    parser.add_argument("root", type=Path, nargs="?", default=Path.home() / "luna")
+    cases = parser.add_mutually_exclusive_group()
+    cases.add_argument("--fixture", action="store_true", help="check imported completion on wave6_query")
+    cases.add_argument("--kit", action="store_true", help="open cli_kit tests instead of Neo main")
+    parser.add_argument("--edit-only", action="store_true", help="skip definition, completion and hover")
+    args = parser.parse_args()
+    signal.signal(signal.SIGALRM, timeout)
+    if args.fixture and args.edit_only:
+        parser.error("--fixture tests completion and cannot use --edit-only")
+    root = args.root.resolve()
+    methods = [] if args.edit_only else [
+        "definition", "definition", "completion", "completion", "hover", "hover",
+    ]
+    if args.fixture:
+        root = Path(__file__).resolve().parents[2]
+        run(args.binary.resolve(), root, root / "compiler-neo/driver/fixtures/wave6_query/src/lib.fl",
+            "load(", "load", True, ["definition", "completion"])
+    elif args.kit:
+        run(args.binary.resolve(), root, root / "packages/cli_kit/src/tests.fl",
+            "parse_argv(", "parse_argv", False, methods)
+    else:
+        run(args.binary.resolve(), root, root / "compiler-neo/luna/src/main.fl",
+            "arguments.parse(", "parse", False, methods)
