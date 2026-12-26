@@ -2039,3 +2039,7 @@ python3 -B tests/grand_challenge/run_matrix.py --stage0 "$S0" --scope stage0 \
 DS-12 为静态树，DS-29 仍使用线性辅助空间。DS-21 以批量重建换取常数时间截断，
 DS-26 更新后需重新预处理 LCA。ALG-066 在 64 个值以内验证，ALG-067 的排程可能高于下界。
 各包说明列出更具体的边界。
+
+### Grand Challenge · 持久化、压缩和并发历史
+
+- [DS-18 公开方法的效应转发](gc-range-public-effects/README.md) 只改变被调用方法的可见性就触发两项 E7301。
