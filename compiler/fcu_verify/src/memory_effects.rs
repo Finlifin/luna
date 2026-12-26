@@ -875,6 +875,10 @@ struct ViewDep {
     /// descriptor handle (such as `StackPool.acquire_stack -> &self !StackPoolErr StackSlot`,
     /// DR-0018 / Issue 0330) whose concrete nominal type has no raw `*T` fields.
     explicit_handle: bool,
+    /// The runtime environment keeps the value valid but is not its backing
+    /// buffer. Preserve existing epochs (e.g. an allocator inside a vector)
+    /// without borrowing another buffer from the environment on each call.
+    env_witness: bool,
 }
 
 impl ViewDep {
@@ -912,6 +916,7 @@ impl ViewDep {
             buffer_depth: 0,
             abstract_view: None,
             explicit_handle: false,
+            env_witness: false,
         }
     }
 
@@ -976,6 +981,7 @@ impl CallWrites {
 fn insert_dep(set: &mut DepSet, dep: ViewDep) {
     if let Some(existing) = set.iter_mut().find(|d| {
         d.node == dep.node
+            && d.env_witness == dep.env_witness
             && d.field == dep.field
             && d.strength == dep.strength
             && d.nested == dep.nested
@@ -1300,6 +1306,7 @@ impl TwoGraphState {
                             buffer_depth: 0,
                             abstract_view: None,
                             explicit_handle: false,
+                            env_witness: false,
                         },
                     );
                 }
@@ -1324,6 +1331,7 @@ impl TwoGraphState {
                         buffer_depth: 0,
                         abstract_view: None,
                         explicit_handle: false,
+                        env_witness: false,
                     },
                 );
             }
@@ -2399,6 +2407,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 {
                     for cdep in carried {
                         let mut dep = cdep.clone();
+                        dep.env_witness = true;
                         if dep.rebind_generation.is_none()
                             && let Some(cnode) = state.nodes.get(cdep.node.0 as usize)
                         {
@@ -2443,6 +2452,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             buffer_depth: 0,
                             abstract_view: None,
                             explicit_handle: false,
+                            env_witness: true,
                         },
                     );
                 }
@@ -2684,6 +2694,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             buffer_depth: 0,
             abstract_view: None,
             explicit_handle: false,
+            env_witness: false,
         };
         for (set, suspended) in &mut self.effect_comp_dep_sets {
             if *suspended {
@@ -3044,6 +3055,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         buffer_depth: 0,
                         abstract_view: None,
                         explicit_handle: false,
+                        env_witness: false,
                     };
                     self.record_access_for_dep_at(state, &dep, fp.kind, field, site);
                 }
@@ -6457,6 +6469,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                 buffer_depth: 0,
                 abstract_view: None,
                 explicit_handle: false,
+                env_witness: false,
             },
         );
         out
@@ -6641,6 +6654,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         buffer_depth: 0,
                         abstract_view: None,
                         explicit_handle: false,
+                        env_witness: false,
                     },
                 );
                 deps
@@ -7558,6 +7572,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             buffer_depth: 0,
                             abstract_view: None,
                             explicit_handle: false,
+                            env_witness: false,
                         },
                     );
                     self.record_comp_deps(&out);
@@ -7594,6 +7609,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 buffer_depth: 0,
                                 abstract_view: None,
                                 explicit_handle: false,
+                                env_witness: false,
                             },
                         );
                         union_deps(&mut out, &inner_deps);
@@ -7754,8 +7770,17 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
             }
 
             ExprView::WritePtr { pointer, value } => {
-                let ptr_deps = self.eval_expr(state, pointer);
+                let mut ptr_deps = self.eval_expr(state, pointer);
                 let val_deps = self.eval_expr(state, value);
+                // The RHS can invalidate the destination's environment. Check
+                // that lifetime after evaluation, but never apply the store
+                // to a quote witness as if it were another destination.
+                ptr_deps.retain(|dep| {
+                    if dep.env_witness {
+                        self.check_dep_valid(state, dep, expr);
+                    }
+                    !dep.env_witness
+                });
                 self.check_no_borrowing_callable_escape(state, value, "pointer storage");
                 if let Some(escaped) = self.closure_escaped_arg.as_mut()
                     && val_deps
@@ -9184,6 +9209,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             buffer_depth: 0,
                             abstract_view: None,
                             explicit_handle: false,
+                            env_witness: false,
                         },
                     );
                     return out;
@@ -9645,6 +9671,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                         buffer_depth: 0,
                                         abstract_view: None,
                                         explicit_handle: false,
+                                        env_witness: false,
                                     };
                                     if let Some(slot_deps) =
                                         arm_state.local_deps.get_mut(ploc.index())
@@ -10056,6 +10083,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 buffer_depth: 0,
                                 abstract_view: None,
                                 explicit_handle: false,
+                                env_witness: false,
                             },
                         );
                     }
@@ -10079,6 +10107,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 buffer_depth: 0,
                                 abstract_view: None,
                                 explicit_handle: false,
+                                env_witness: false,
                             },
                         );
                     }
@@ -10448,6 +10477,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 buffer_depth: 0,
                                 abstract_view: None,
                                 explicit_handle: false,
+                                env_witness: false,
                             };
                             if let Some(slot_deps) = closure_state.local_deps.get_mut(ploc.index())
                             {
@@ -10827,6 +10857,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             buffer_depth: 0,
                             abstract_view: None,
                             explicit_handle: false,
+                            env_witness: false,
                         },
                     );
                     self.record_comp_deps(&deps);
@@ -14217,6 +14248,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                                 self.check_dep_valid(state, &cdep, call_expr);
                                                 let mut propagated = cdep.clone();
                                                 if !edge.field_index.is_deref_value()
+                                                    && !propagated.env_witness
                                                     && propagated.interior_generation.is_none()
                                                     && let Some(cnode) =
                                                         state.nodes.get(cdep.node.0 as usize)
@@ -14377,7 +14409,8 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                 for cdep in carried {
                                     self.check_dep_valid(state, &cdep, call_expr);
                                     let mut c_prop = cdep.clone();
-                                    if c_prop.interior_generation.is_none()
+                                    if !c_prop.env_witness
+                                        && c_prop.interior_generation.is_none()
                                         && let Some(cnode) = state.nodes.get(cdep.node.0 as usize)
                                     {
                                         c_prop.interior_generation =
@@ -14443,6 +14476,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             // existing `interior_generation` and `buffer_depth` without entering
                             // an interior buffer level (Issue 0188).
                             if !slot_only
+                                && !propagated.env_witness
                                 && !propagated.explicit_handle
                                 && !edge.field_index.is_deref_value()
                                 && arg_is_ptr
@@ -14632,6 +14666,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             buffer_depth: 0,
                             abstract_view: None,
                             explicit_handle: false,
+                            env_witness: false,
                         },
                     );
                 }
@@ -14657,6 +14692,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             buffer_depth: 0,
                             abstract_view: None,
                             explicit_handle: false,
+                            env_witness: false,
                         },
                     );
                 }
@@ -14681,6 +14717,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             buffer_depth: 0,
                             abstract_view: None,
                             explicit_handle: false,
+                            env_witness: false,
                         },
                     );
                 }
@@ -14731,6 +14768,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                                 buffer_depth: 0,
                                                 abstract_view: None,
                                                 explicit_handle: false,
+                                                env_witness: false,
                                             },
                                         );
                                     }
@@ -14756,6 +14794,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                                 buffer_depth: 0,
                                                 abstract_view: None,
                                                 explicit_handle: false,
+                                                env_witness: false,
                                             },
                                         );
                                     }
@@ -14790,6 +14829,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                                             buffer_depth: 0,
                                             abstract_view: None,
                                             explicit_handle: false,
+                                            env_witness: false,
                                         },
                                     );
                                 }
@@ -14873,6 +14913,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                         buffer_depth: 0,
                         abstract_view: None,
                         explicit_handle: false,
+                        env_witness: false,
                     },
                 );
             }
@@ -16044,6 +16085,7 @@ impl<'a, 'fcu> MemoryVerifier<'a, 'fcu> {
                             buffer_depth: 0,
                             abstract_view: None,
                             explicit_handle: false,
+                            env_witness: false,
                         };
                         insert_dep(&mut slot_layout_deps, layout_dep);
                     }
@@ -24554,12 +24596,17 @@ fn type_may_own_drop_resource_inner(
                     _ => a,
                 })
                 .collect();
+            // A generic argument can be the domain of a quote or a
+            // phantom type. Ownership follows the instantiated fields
+            // and variants, not all type arguments of a nominal head.
+            let hdr = fcu.decls.nominals.get(decl.0);
             let mut owns = fcu.protocols.drop_trait.is_some_and(|drop_trait| {
                 fcu.type_satisfies_trait_impl_with_env(drop_trait, ty, env_args.unwrap_or(&[]))
-            }) || resolved_args
-                .iter()
-                .any(|&a| type_may_own_drop_resource_inner(fcu, a, depth + 1, visited, None));
-            if !owns && let Some(hdr) = fcu.decls.nominals.get(decl.0) {
+            }) || (hdr.is_none()
+                && resolved_args
+                    .iter()
+                    .any(|&a| type_may_own_drop_resource_inner(fcu, a, depth + 1, visited, None)));
+            if !owns && let Some(hdr) = hdr {
                 let inner_env = if resolved_args.is_empty() {
                     None
                 } else {
