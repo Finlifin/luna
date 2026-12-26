@@ -808,6 +808,7 @@ where
                 }
 
                 let code = err match {
+                    .InvalidMountedSignature => luna_base.diag_codes.E2901,
                     .UnknownName => luna_base.diag_codes.E4005,
                     .BudgetExhausted => luna_base.diag_codes.E2291,
                     .InvalidCall => luna_base.diag_codes.E2267,
@@ -817,6 +818,7 @@ where
                 }
 
                 let message = err match {
+                    .InvalidMountedSignature => "missing or invalid signature in mounted dependency",
                     .UnknownName => "unresolved name in declaration signature",
                     .BudgetExhausted => "recursive declaration exceeded the elaboration budget",
                     .InvalidCall => "arguments do not match the declared parameters",

@@ -2245,3 +2245,63 @@ test variadic_collector_uses_the_published_dependent_domain_without_source {
         std.panic.assert_eq(fc.ref.pool.extra_word(packed, 2usize), (count - 1usize).as(u32));
     }
 }
+
+fn check_mounted_type_alias(published: bool) {
+    let path = std.fmt.format("/tmp/luna-mounted-alias-{}.flimg", std.process.id());
+    let target = TargetSpec.host_x86_64_linux();
+    let up = "pub typealias Word = u32;";
+    let (key, range) = do {
+        var producer = Fcu.new(target);
+        let hir = frontend(up, producer.ref.strings);
+        let range = ingest_file(producer.ref, hir.ref);
+        let input = UnitInput.new(hir.ref, range).unwrap();
+        if published {
+            var pt = PerThread<producer.ref>.new(0u16);
+            register(input, pt.ref);
+        }
+        let digest = producer.export_flimg(hir.pkg, path.as_str()).unwrap();
+        (digest, range)
+    }
+    for hydrate in [false, true] {
+        var reader = Fcu.new(target);
+        reader.mount_upstream_flimg(path.as_str(), key).unwrap();
+        var files = Vec<luna_hir.FileHir>.new();
+        files.push(frontend(up, reader.ref.strings));
+        files.push(frontend("pub struct Consumer { value: Word, }", reader.ref.strings));
+        let local = ingest_file(reader.ref, files[1usize]);
+        let ranges = [range, local];
+        var input = UnitInput.new(files[1usize], local).unwrap();
+        if hydrate {
+            input.files = files.as_slice();
+            input.ranges = ranges.as_slice();
+        }
+        let alias = find(reader.ref, input, "Word");
+        std.panic.assert_eq(input.for_decl(alias).is_some(), hydrate);
+        let consumer = input.decl(0usize).unwrap();
+        var pt = PerThread<reader.ref>.new(0u16);
+        let result = pt.ensure_unit(
+            luna_fcu.AnalUnit.of(.nominal_header, consumer.raw_u32()),
+            |worker, _key| infra_headers.provide_header(worker, input, consumer, .nominal_header),
+        );
+        if published {
+            let _ = result.unwrap();
+            std.panic.assert_eq(reader.field_type(consumer, 0usize), TermId.ty_u32);
+        } else {
+            std.panic.assert(result.is_err());
+            std.panic.assert(reader.signature(consumer).unwrap().is_none());
+            var sources = source_map.SourceMap.new();
+            let diags = reader.take_diagnostics().sorted(sources.ref);
+            std.panic.assert_eq(diags.len(), 1usize);
+            std.panic.assert_eq(diags[0usize].code.*, luna_base.diag_codes.E2901);
+            std.panic.assert(diags[0usize].message.as_str().contains("signature in mounted dependency"));
+        }
+        let slot = luna_fcu.AnalUnit.of(.alias_def, alias.raw_u32());
+        std.panic.assert(reader.ref.units.status(slot) == .unstarted);
+    }
+    std.fs.remove_file(path.as_str()).unwrap();
+}
+
+test mounted_type_alias_is_read_only_with_or_without_hydrated_hir {
+    check_mounted_type_alias(true);
+    check_mounted_type_alias(false);
+}

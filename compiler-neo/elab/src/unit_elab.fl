@@ -20,6 +20,7 @@ pub spec fn pt_elab_outcomes(pt: *PerThread<env_fc>, fc: *Fcu) -> MemoryEffect w
 
 pub enum ElabErr {
     InvalidDeclaration,
+    InvalidMountedSignature,
     InvalidExpression,
     InvalidType,
     InvalidControlFlow,
@@ -51,6 +52,8 @@ impl ElabErr {
                 (luna_base.diag_codes.E2290, "expression nesting or elaboration budget exceeded"),
             .Unsupported => (luna_base.diag_codes.E2901, "unsupported expression in this context"),
             .Ambiguous => (luna_base.diag_codes.E2601, "ambiguous implementation"),
+            .InvalidMountedSignature =>
+                (luna_base.diag_codes.E2901, "missing or invalid signature in mounted dependency"),
             .InvalidDeclaration => (luna_base.diag_codes.E2901, "invalid declaration in expression"),
             .InvalidExpression => (luna_base.diag_codes.E2901, "invalid expression in this context"),
             .InvalidType => (luna_base.diag_codes.E2202, "invalid type in expression"),
