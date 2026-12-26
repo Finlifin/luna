@@ -1,0 +1,231 @@
+use alg_095.{CycleDetectedErr, Task, Visit, WaitGraph}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use meta;
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+-- The two return paths are 0-2-4-5 and 0-3-5.
+pure comptime fn reference() -> u64 {
+    let shortest: meta.List<u64> = [5, 0, 3, 5];
+    var word = 3u64;
+    for v in shortest {
+        word = word * 10u64 + v;
+    }
+    word
+}
+
+pub const EXPECTED: u64 = reference();
+
+struct Fixture {}
+
+fn evaluate() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let g = WaitGraph<.A = A, .allocator = alloc>.try_new(6usize)!;
+    assert(Type.size_of(Task<WaitGraph<.A = A, .allocator = alloc>, g.ref>) == 4usize);
+    let sources: Array<usize, 6> = [0, 2, 4, 0, 3, 5];
+    let targets: Array<usize, 6> = [2, 4, 5, 3, 5, 1];
+    for i in 0usize..6usize {
+        let a = g.task<g.ref>(sources[i].*).unwrap();
+        let b = g.task<g.ref>(targets[i].*).unwrap();
+        let before = g.position<g.ref>(a);
+        g.try_add_edge<g.ref>(a, b)! {
+            CycleDetectedErr.Deadlock { from_task: _, to_task: _, length: _ } => abort(),
+        }! {
+            _ as err => {
+                assert(g.edge_count() == i and g.position<g.ref>(a) == before and g.verify_invariants());
+                return error err;
+            },
+        }
+        assert(g.verify_invariants() and g.position<g.ref>(a) < g.position<g.ref>(b));
+    }
+    let last = g.task<g.ref>(5usize).unwrap();
+    let first = g.task<g.ref>(0usize).unwrap();
+    g.try_add_edge<g.ref>(last, first)! {
+        CycleDetectedErr.Deadlock { from_task: u, to_task: v, length: n } => {
+            assert(u == 5usize and v == 0usize and n == 3usize);
+            assert(g.edge_count() == 6usize and g.verify_invariants());
+            var word = n.as(u64);
+            for j in 0usize..(n + 1usize) {
+                word = word * 10u64 + g.witness(j).unwrap().as(u64);
+            }
+            return word;
+        },
+    }!;
+    abort()
+}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(evaluate<A, allocator>())
+    }
+}
+
+struct Step {
+    u: usize,
+    v: usize,
+    restart: bool,
+}
+
+impl Draw for Step {
+    fn draw() -> #Random !TestErr Self {
+        Self { u: (Random()# % 10u64).as(usize), v: (Random()# % 10u64).as(usize), restart: Random()# % 47u64 == 0u64 }
+    }
+}
+
+struct Observe {}
+
+impl HandleError<CycleDetectedErr, usize> for Observe {
+    fn handle_error(*self, err: CycleDetectedErr) -> usize {
+        err match {
+            .Deadlock { from_task: _, to_task: _, length: n } => n,
+        }
+    }
+}
+
+const OBSERVE: Observe = Observe {}
+
+struct Dynamic {
+    graph: WaitGraph,
+    edges: Array<bool, 100>,
+}
+
+impl Dynamic {
+    fn insert(*self, u: usize, v: usize) -> !CycleDetectedErr usize {
+        let g = self.graph;
+        let a = g.task<g>(u).unwrap();
+        let b = g.task<g>(v).unwrap();
+        g.add_edge(a, b)!;
+        self.edges[u * 10usize + v].* = true;
+        0usize
+    }
+}
+
+impl NaiveOracle<Step, usize> for Dynamic {
+    fn initial() -> Self = Self { graph: WaitGraph.new(10usize), edges: Array<bool, 100>.from_repeat(false) }
+
+    fn apply(*self, step: *Step) -> usize {
+        if step.restart.* {
+            self.* = Self.initial();
+        }
+        let u = step.u.*;
+        let v = step.v.*;
+        let g = self.graph;
+        let old = g.edge_count();
+        let positions = Array<usize, 10>.from_fn(|i| g.position(g.task<g>(i).unwrap()));
+        let n = self.insert(u, v).use(OBSERVE)!;
+        if n == 0usize {
+            assert(g.witness(0usize) matches null);
+            assert(g.edge_count() == old + 1usize);
+        } else {
+            assert(g.edge_count() == old and g.witness(0usize).unwrap() == u);
+            assert(g.witness(1usize).unwrap() == v and g.witness(n).unwrap() == u);
+            assert(g.witness(n + 1usize) matches null);
+            for i in 1usize..n {
+                let x = g.witness(i).unwrap();
+                let y = g.witness(i + 1usize).unwrap();
+                assert(self.edges[x * 10usize + y].*);
+            }
+        }
+        for i in 0usize..10usize {
+            if n > 0usize or positions[i].* < positions[v].* or positions[i].* > positions[u].* {
+                assert(positions[i].* == g.position(g.task<g>(i).unwrap()));
+            }
+        }
+        n
+    }
+
+    fn verify_invariants(*self) -> bool = self.graph.verify_invariants();
+}
+
+-- Independent all-pairs distance closure. A new acyclic shortest path
+-- uses the last accepted edge at most once.
+struct Model {
+    dist: Array<usize, 100>,
+}
+
+impl NaiveOracle<Step, usize> for Model {
+    fn initial() -> Self {
+        Self { dist: Array<usize, 100>.from_fn(|i| if i % 11usize == 0usize { 0usize } else { 100usize }) }
+    }
+
+    fn apply(*self, step: *Step) -> usize {
+        if step.restart.* {
+            self.* = Self.initial();
+        }
+        let u = step.u.*;
+        let v = step.v.*;
+        let d = self.dist[v * 10usize + u].*;
+        return d + 1usize while d < 100usize;
+        for i in 0usize..10usize {
+            for j in 0usize..10usize {
+                let path = self.dist[i * 10usize + u].* + 1usize + self.dist[v * 10usize + j].*;
+                let cell = self.dist[i * 10usize + j];
+                if path < cell.* {
+                    cell.* = path;
+                }
+            }
+        }
+        0usize
+    }
+
+    fn verify_invariants(*self) -> bool {
+        for i in 0usize..10usize {
+            for j in 0usize..i {
+                return false while self.dist[i * 10usize + j].* < 100usize and self.dist[j * 10usize + i].* < 100usize;
+            }
+        }
+        true
+    }
+}
+
+pub fn run() -> u64 {
+    assert(Type.size_of(Visit) == 4usize and Type.size_of(Observe) == 0usize);
+    let storage = scratch_bytes(16384usize);
+    assert(check_allocators(Fixture, storage.as_slice()).unwrap() > 0usize);
+    assert(check_oracle(Dynamic, Model, Step, usize, .seed = 95u64, .label = "ALG-095").unwrap() matches null);
+    let value: u64 = Fixture.run();
+    assert(value == EXPECTED);
+    value
+}
+
+test shortest_deadlock_and_local_rank_repair {
+    assert(run() == 35035u64);
+}
+
+test isolated_tasks_self_loop_and_parallel_edges {
+    let empty = WaitGraph.new(0usize);
+    assert(empty.task<empty.ref>(0usize) matches null);
+    assert(empty.verify_invariants());
+    let g = WaitGraph.new(6usize);
+    let a = g.task<g.ref>(5usize).unwrap();
+    let b = g.task<g.ref>(0usize).unwrap();
+    assert(g.add_edge(a, a) matches error CycleDetectedErr.Deadlock { from_task: 5usize, to_task: 5usize, length: 1usize });
+    assert(g.witness(0usize).unwrap() == 5usize and g.witness(1usize).unwrap() == 5usize);
+    g.add_edge(a, b).unwrap();
+    g.add_edge(a, b).unwrap();
+    assert(g.witness(0usize) matches null);
+    for i in 1usize..5usize {
+        assert(g.position(g.task<g.ref>(i).unwrap()) == i);
+    }
+    assert(g.edge_count() == 2usize and g.verify_invariants());
+}
+
+test long_wait_chain_uses_no_recursion {
+    let g = WaitGraph.new(1025usize);
+    for i in 0usize..1024usize {
+        g.add_edge(g.task<g.ref>(i).unwrap(), g.task<g.ref>(i + 1usize).unwrap()).unwrap();
+    }
+    assert(
+        g.add_edge(g.task<g.ref>(1024usize).unwrap(), g.task<g.ref>(0usize).unwrap())
+            matches error CycleDetectedErr.Deadlock { from_task: _, to_task: _, length: 1025usize },
+    );
+    for i in 0usize..1025usize {
+        assert(g.witness(i + 1usize).unwrap() == i);
+    }
+    assert(g.verify_invariants());
+}
