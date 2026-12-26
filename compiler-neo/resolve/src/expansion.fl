@@ -23,9 +23,34 @@ pub struct ExpansionRecord {
     pub output: DiagSpan,
     pub definition: ?DiagSpan = null,
     pub included_path: ?SymId,
+
+    -- Process-local evidence from the exact bytes used for expansion.
+    -- A deserialized scope lacks this evidence and must revalidate cold.
+    included_argument: ?DiagSpan = null,
+    included_digest: ?luna_base.Digest128 = null,
 }
 
 derive Clone, Copy, Eq, Debug for ExpansionRecord;
+
+impl ExpansionRecord {
+    pub fn input_current(self, map: *SourceMap, pool: *StringPool) -> bool {
+        let symbol? = self.included_path else { return true; }
+        let argument? = self.included_argument else { return false; }
+        let input? = map.slice_bytes(argument.file, argument.start.as(usize), argument.end().as(usize)) else {
+            return false;
+        }
+        let caller? = map.name(argument.file) else { return false; }
+        -- Re-resolve the literal too: a symlink could point somewhere else.
+        let path = macros.include_path(caller, input)! {
+            _ => return false,
+        }
+        return false while pool.get(symbol) != path.as_str();
+        let bytes = macros.read_included(path.as_str())! {
+            _ => return false,
+        }
+        self.included_digest == luna_base.Digest128.hash_bytes(bytes.as_slice())
+    }
+}
 
 struct Replacement {
     record: ExpansionRecord,
@@ -124,6 +149,7 @@ fn expand_file(
 
         -- Skip enclosing calls until the next pass if an inner call changed.
         continue while start < cursor;
+        var included_argument: ?DiagSpan = null;
         var definition = "";
         var declaration: ?DiagSpan = null;
         var provider_index: ?usize = null;
@@ -216,6 +242,7 @@ fn expand_file(
                             return error failure(.InvalidAstInput, span, null, trace)#;
                         }
 
+                        included_argument = ast.token_span(offset(target, 2u32));
                         input = ast.token_text(offset(target, 2u32)).unwrap();
                     }
                 },
@@ -292,6 +319,8 @@ fn expand_file(
                         call: DiagSpan.new(file, start.as(u32), (consumed - start).as(u32)),
                         output: target,
                         included_path: null,
+                        included_argument: included_argument,
+                        included_digest: replacement.included_digest,
                         definition: declaration,
                     },
                     path: replacement.tracked_files.pop(),

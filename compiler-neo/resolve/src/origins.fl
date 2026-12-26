@@ -22,6 +22,43 @@ fn translate(point: u32, end: bool, batch: Slice<ExpansionRecord>) -> u32 {
     old + (point - new_end)
 }
 
+-- Traverse batches in publication order. At an ambiguous point inside a
+-- macro call, use the entire replacement so a range cannot split generated
+-- text. Offsets outside each call retain their byte-exact displacement.
+fn forward(point: u32, end: bool, batch: Slice<ExpansionRecord>) -> u32 {
+    var old = 0u32;
+    var new_end = 0u32;
+    for i in 0usize..batch.len() {
+        let row = batch[i].*;
+        break while point < row.call.start or (end and point == row.call.start);
+        if point < row.call.end() {
+            return if end { row.output.end() } else { row.output.start }
+        }
+        old = row.call.end();
+        new_end = row.output.end();
+    }
+    new_end + (point - old)
+}
+
+fn expanded(span: DiagSpan, records: Slice<ExpansionRecord>) -> DiagSpan {
+    var current = span;
+    var first = 0usize;
+    while first < records.len() {
+        let file = records[first].output.file.*;
+        var last = first + 1usize;
+        while last < records.len() and records[last].output.file.* == file {
+            last += 1usize;
+        }
+        let batch = records.slice(first, last).unwrap();
+        first = last;
+        continue while current.file != batch[0usize].call.file.*;
+        let start = forward(current.start, false, batch);
+        let end = forward(current.end(), true, batch);
+        current = DiagSpan.new(file, start, end.saturating_sub(start));
+    }
+    current
+}
+
 fn original(
     span: DiagSpan,
     records: Slice<ExpansionRecord>,
@@ -109,4 +146,39 @@ where
             diags[i].try_add_label(original(row.call, records), "expanded at this invocation").unwrap();
         }
     }
+}
+
+test editor_spans_cross_parallel_and_nested_expansions {
+    var tree = scopes.ModuleTree.new();
+    let raw = source_map.FileId.from_raw(0u32).unwrap();
+    let first = source_map.FileId.from_raw(1u32).unwrap();
+    let second = source_map.FileId.from_raw(2u32).unwrap();
+    tree.expansions.push(ExpansionRecord {
+        id: luna_base.ExpansionId.new(1u32).unwrap(),
+        call: DiagSpan.new(raw, 2u32, 4u32),
+        output: DiagSpan.new(first, 2u32, 7u32),
+        included_path: null,
+    });
+    tree.expansions.push(ExpansionRecord {
+        id: luna_base.ExpansionId.new(2u32).unwrap(),
+        call: DiagSpan.new(raw, 8u32, 6u32),
+        output: DiagSpan.new(first, 11u32, 2u32),
+        included_path: null,
+    });
+    tree.expansions.push(ExpansionRecord {
+        id: luna_base.ExpansionId.new(3u32).unwrap(),
+        call: DiagSpan.new(first, 3u32, 5u32),
+        output: DiagSpan.new(second, 3u32, 1u32),
+        included_path: null,
+    });
+
+    let between = DiagSpan.new(raw, 6u32, 2u32);
+    let after = DiagSpan.new(raw, 16u32, 3u32);
+    std.panic.assert(tree.ref.expanded_span(between) == DiagSpan.new(second, 5u32, 2u32));
+    std.panic.assert(tree.ref.expanded_span(after) == DiagSpan.new(second, 11u32, 3u32));
+    std.panic.assert(tree.ref.original_span(tree.ref.expanded_span(between)) == between);
+    std.panic.assert(tree.ref.original_span(tree.ref.expanded_span(after)) == after);
+    let inside = tree.ref.original_span(DiagSpan.new(second, 3u32, 1u32));
+    std.panic.assert(inside.file == raw and inside.start == 2u32 and inside.len == 4u32);
+    std.panic.assert(inside.expansion.is_some());
 }

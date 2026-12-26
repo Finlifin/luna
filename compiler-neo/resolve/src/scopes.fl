@@ -306,6 +306,14 @@ impl ModuleTree<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: l
         self.roots.get(pkg)
     }
 
+    pub fn original_span(*self, span: DiagSpan) -> DiagSpan {
+        origins.original(span, self.expansions.as_slice())
+    }
+
+    pub fn expanded_span(*self, span: DiagSpan) -> DiagSpan {
+        origins.expanded(span, self.expansions.as_slice())
+    }
+
     pub fn expanded_file(*self, input: FileId) -> FileId {
         var file = input;
         for i in 0usize..self.expansions.len() {
