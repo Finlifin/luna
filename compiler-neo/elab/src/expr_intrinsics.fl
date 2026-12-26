@@ -854,6 +854,42 @@ impl:intrinsic_calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhas
                     .hint = "call the function directly or wrap it in a closure that checks its preconditions",
                 );
         }
+        -- DR-0017: plain safe function pointers strip `^attrs.compilation.target_feature`
+        -- preconditions, so coercing a safe function with extra target features is rejected.
+        if
+            self.direct_callee.* != id
+                and self.phase() == .runtime_phase
+                and not self.in_spec_context()
+        {
+            var is_unsafe_fn = false;
+            if self.input.*.for_decl(d) is def_file? do {
+                if def_file.owner(d) is def_owner? do {
+                    is_unsafe_fn = def_owner.modifiers.is_unsafe;
+                }
+            }
+            if not is_unsafe_fn {
+                let extra = infra_attrs.missing_target_features_for_callee(fc, self.input.*, null, d);
+                if not extra.is_empty() {
+                    let fn_name = fc.metadata(d) match {
+                        m! => fc.strings.get(m.name).unwrap_or("_"),
+                        error _ => "_",
+                    }
+                    let joined = infra_attrs.join_feature_names(extra.ref);
+                    let msg = std.fmt.format(
+                        "cannot coerce `{}` with extra `target_feature` (`{}`) to a safe function pointer; call it directly or wrap it in an `unsafe` function",
+                        fn_name,
+                        joined.as_str(),
+                    );
+                    return error self
+                        .reject(
+                            .InvalidCall,
+                            luna_base.diag_codes.E2268,
+                            msg.as_str(),
+                            .hint = "call the function directly or wrap it in an `unsafe` function",
+                        );
+                }
+            }
+        }
     }
 
     -- Trusted Context accessors use normal named projections, so the

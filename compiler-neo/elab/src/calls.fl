@@ -1732,6 +1732,31 @@ impl:calls Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Type {
                         );
                 }
             }
+            -- DR-0017: calling a function with extra `^attrs.compilation.target_feature`
+            -- requires `callee.features ⊆ caller.features ∪ target.baseline_features` or `unsafe`.
+            if not self.unsafe_access() and self.phase() == .runtime_phase {
+                let caller: ?DeclId = if self.frames.is_empty() { self.source_owner() } else { null }
+                let missing = infra_attrs.missing_target_features_for_callee(fc, self.input.*, caller, declared);
+                if not missing.is_empty() {
+                    let fn_name = fc.metadata(declared) match {
+                        m! => fc.strings.get(m.name).unwrap_or("_"),
+                        error _ => "_",
+                    }
+                    let joined = infra_attrs.join_feature_names(missing.ref);
+                    let msg = std.fmt.format(
+                        "calling `{}` with target feature(s) `{}` requires matching `^attrs.compilation.target_feature` on the caller or an `unsafe` block or function",
+                        fn_name,
+                        joined.as_str(),
+                    );
+                    return error self
+                        .reject(
+                            .InvalidCall,
+                            luna_base.diag_codes.E2262,
+                            msg.as_str(),
+                            .hint = "annotate the caller with `^attrs.compilation.target_feature(...)` or guard the call with `unsafe`",
+                        );
+                }
+            }
         } else if not self.unsafe_access() {
             var item = core;
 
@@ -2931,7 +2956,8 @@ test defaulted_comptime_arguments_resolve_earlier_comptime_params_on_specializat
     var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
     let file = expr_tests.frontend(src, fc.ref.strings);
     let range = ingest.ingest_file(fc.ref, file.ref);
-    let input = UnitInput.new(file.ref, range).unwrap();
+    var input = UnitInput.new(file.ref, range).unwrap();
+    input.builtin_root = file.module;
     literals.prepare_literals(fc.ref, input);
     do {
         var pt = luna_fcu.PerThread<fc.ref>.new(0u16);

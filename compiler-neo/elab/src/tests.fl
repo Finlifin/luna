@@ -239,3 +239,136 @@ test vm_callback_inside_a_probe_rolls_back_before_publication {
     std.panic.assert(unit.pending_effect.is_none());
     std.panic.assert_eq(unit.trial_depth, 0u32);
 }
+
+fn multi_wait_chain(keys: Slice<WaitKey>, out: *u64) -> #await_fact GoalStep {
+    for i in 0usize..keys.len() {
+        let .changed(g) = await_fact(keys[i].*, 0u64)# else { return .aborted; }
+        out.* += g;
+    }
+    .completed
+}
+
+fn reject_after_wait(key: WaitKey) -> #await_fact GoalStep {
+    let .changed(_) = await_fact(key, 0u64)# else { return .aborted; }
+    .rejected(.InvalidCall)
+}
+
+test scheduler_error_paths_reclaim_all_parked_stacks {
+    let k0 = WaitKey.call_arg_ty(10u32);
+    let k1 = WaitKey.call_arg_ty(11u32);
+    let keys0 = [k0];
+    let slice0 = keys0.as_slice();
+    var obs = 0u64;
+    let cell = obs.ref;
+    var tasks = LocalScheduler.new();
+    tasks.submit(|| -> #await_fact GoalStep { multi_wait_chain(slice0, cell)# }).unwrap();
+    tasks.submit(|| -> #await_fact GoalStep { reject_after_wait(k1)# }).unwrap();
+    std.panic.assert_eq(tasks.active_slots(), 2usize);
+    std.panic.assert(tasks.publish(k1) matches error ScheduleErr.Rejected(.InvalidCall));
+    std.panic.assert_eq(tasks.pending(), 0usize);
+    std.panic.assert_eq(tasks.active_slots(), 0usize);
+}
+
+test multi_worker_scheduler_and_lock_free_upstream_stress {
+    let target = luna_base.TargetSpec.host_x86_64_linux();
+    let up_path = std.fmt.format("/tmp/luna-elab-stress-{}.flimg", std.process.id());
+    let up_src =
+        "pub spec fn is_rep(f: fn() -> void) -> bool { repeatable(f) } "
+        "pub fn use_rep(f: fn() -> void) where requires is_rep(f) {}";
+    let key = do {
+        var up = luna_fcu.Fcu.new(target);
+        let hir = expr_tests.frontend(up_src, up.ref.strings);
+        let range = ingest.ingest_file(up.ref, hir.ref);
+        let uin = input.UnitInput.new(hir.ref, range).unwrap();
+        var pt = luna_fcu.PerThread<up.ref>.new(0u16);
+        infra_tests.register(uin, pt.ref);
+        let spec_id = infra_tests.find(up.ref, uin, "is_rep");
+        let body = freeze.elaborate_and_publish_body(pt.ref, uin, spec_id)# {
+            emit_diag(_) => std.panic.panic("upstream spec body failed"),
+        }
+        body.unwrap();
+        up.export_flimg(hir.pkg, up_path.as_str(), .include_all_bodies = true).unwrap()
+    }
+
+    var fc = luna_fcu.Fcu.new(target);
+    fc.mount_upstream_flimg(up_path.as_str(), key).unwrap();
+    let local_src = "pub fn local_fn(x: u32) -> u32 { x }";
+    let local_hir = expr_tests.frontend(local_src, fc.ref.strings);
+    let local_range = ingest.ingest_file(fc.ref, local_hir.ref);
+    let local_in = input.UnitInput.new(local_hir.ref, local_range).unwrap();
+    let local_id = infra_tests.find(fc.ref, local_in, "local_fn");
+    do {
+        var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
+        infra_tests.register(local_in, pt.ref);
+        let body = freeze.elaborate_and_publish_body(pt.ref, local_in, local_id)# {
+            emit_diag(_) => std.panic.panic("local body failed"),
+        }
+        body.unwrap();
+    }
+
+    -- Spawn 16 concurrent threads exercising LocalScheduler (including >4 concurrent
+    -- waiters triggering slab growth), PerThread, and lock-free upstream body_assumptions
+    -- under concurrent decls.storage writes + live BodyRead guards.
+    let worker_count = 16usize;
+    var threads = Vec<std.sync.thread.ThreadJoinHandle<u64>>.with_capacity(worker_count);
+    let fc_addr = unsafe { builtin.mem.ptr_addr(fc.ref) }
+    let up_decl = DeclId.new(0u32).unwrap();
+    for w in 0usize..worker_count {
+        let h = std.sync.thread.spawn(|| -> u64 {
+            let fc_ptr = unsafe { builtin.mem.raw_ptr(luna_fcu.Fcu, fc_addr) }
+            var total = 0u64;
+            -- 1. Stress LocalScheduler with 6 concurrent parked continuations + rollback.
+            let keys =
+                [
+                    WaitKey.call_arg_ty(1u32),
+                    WaitKey.call_arg_ty(2u32),
+                    WaitKey.call_arg_ty(3u32),
+                    WaitKey.call_arg_ty(4u32),
+                    WaitKey.call_arg_ty(5u32),
+                    WaitKey.call_arg_ty(6u32),
+                ];
+            let keys_slice = keys.as_slice();
+            var acc = 0u64;
+            let acc_ptr = acc.ref;
+            do {
+                var sched = LocalScheduler.new();
+                for k in 0usize..6usize {
+                    let slice = keys_slice.slice(k, k + 1usize).unwrap();
+                    sched.submit(|| -> #await_fact GoalStep { multi_wait_chain(slice, acc_ptr)# }).unwrap();
+                }
+                std.panic.assert_eq(sched.active_slots(), 6usize);
+                for k in 0usize..6usize {
+                    sched.publish(keys[k].*).unwrap();
+                }
+                sched.drain().unwrap();
+                std.panic.assert_eq(sched.active_slots(), 0usize);
+            }
+            total += acc;
+
+            -- 2. Stress live BodyRead + lock-free upstream MappedBody check under concurrent writes.
+            for iter in 0usize..32usize {
+                if w % 4usize == 0usize {
+                    let _ = fc_ptr.decls.add();
+                } else {
+                    let guard = fc_ptr.decls.body(local_id).unwrap();
+                    let _ = guard.expr_count();
+                    let _ = infra_types.expand_mounted_refine_decl(
+                        fc_ptr,
+                        up_decl,
+                        0usize,
+                        infra_types.ActiveRefineDecls.empty(),
+                        0u32,
+                    );
+                }
+                total += iter.as(u64);
+            }
+            total
+        }).unwrap();
+        threads.push(h);
+    }
+    for _ in 0usize..threads.len() {
+        let res = threads.pop().unwrap().join().unwrap();
+        std.panic.assert(res > 0u64);
+    }
+    let _ = std.fs.remove_file(up_path.as_str());
+}

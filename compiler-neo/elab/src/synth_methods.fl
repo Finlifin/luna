@@ -61,6 +61,7 @@ impl SynthImplDraft {
                 and io_effect(),
     {
         var world = PoolTypeIdWorld.new(fc.pool);
+        infra_reflect.populate_type_id_world(fc, world.ref, header, null);
         let digest = world.abi_type_id(TypeRef.pure_core(header))! {
             _ => return error ElabErr.InvalidType,
         }

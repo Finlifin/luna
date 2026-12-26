@@ -335,6 +335,424 @@ struct Attributes {
     discrete: bool = false,
     enum_dst: bool = false,
     phase: bool = false,
+    inline_always: bool = false,
+    target_features: ?SymId = null,
+}
+
+fn arch_name(target: luna_base.TargetSpec) -> str {
+    target.arch match {
+        .x86 => "x86",
+        .x86_64 => "x86_64",
+        .aarch64 => "aarch64",
+        .riscv64 => "riscv64",
+        .powerpc64 => "powerpc64",
+        .powerpc64le => "powerpc64le",
+        .wasm32 => "wasm32",
+        .wasm64 => "wasm64",
+    }
+}
+
+fn trim_ascii(s: str) -> str {
+    let bytes = luna_base.str_as_bytes(s);
+    var start = 0usize;
+    var end = bytes.len();
+    while start < end and (bytes[start].* == 32u8 or bytes[start].* == 9u8 or bytes[start].* == 10u8 or bytes[start].* == 13u8) {
+        start += 1usize;
+    }
+    while end > start and (bytes[end - 1usize].* == 32u8 or bytes[end - 1usize].* == 9u8 or bytes[end - 1usize].* == 10u8 or bytes[end - 1usize].* == 13u8) {
+        end -= 1usize;
+    }
+    s.slice(start.as(u64), end.as(u64)).unwrap_or("")
+}
+
+fn normalize_target_feature_name(raw: str) -> ?Tuple<str, bool> {
+    let trimmed = trim_ascii(raw);
+    return null while trimmed.is_empty();
+    let (name, enabled) = if trimmed.strip_prefix("+") is rest? do {
+        (rest, true)
+    } else if trimmed.strip_prefix("-") is rest? do {
+        (rest, false)
+    } else {
+        (trimmed, true)
+    }
+    return null while name.is_empty();
+    (name, enabled)
+}
+
+fn is_known_target_feature_for_arch(arch: str, feat: str) -> bool {
+    arch match {
+        "x86_64" or "x86" => feat
+            matches "sse"
+            or "sse2"
+            or "sse3"
+            or "ssse3"
+            or "sse4.1"
+            or "sse4.2"
+            or "sse4a"
+            or "avx"
+            or "avx2"
+            or "avx512f"
+            or "avx512dq"
+            or "avx512ifma"
+            or "avx512pf"
+            or "avx512er"
+            or "avx512cd"
+            or "avx512bw"
+            or "avx512vl"
+            or "avx512vbmi"
+            or "avx512vbmi2"
+            or "avx512vnni"
+            or "avx512bitalg"
+            or "avx512vpopcntdq"
+            or "avx512bf16"
+            or "avx512fp16"
+            or "avx512vp2intersect"
+            or "avxvnni"
+            or "avxifma"
+            or "avxneconvert"
+            or "avxvnniint8"
+            or "avxvnniint16"
+            or "fma"
+            or "f16c"
+            or "bmi1"
+            or "bmi2"
+            or "lzcnt"
+            or "popcnt"
+            or "tbm"
+            or "adx"
+            or "aes"
+            or "pclmulqdq"
+            or "sha"
+            or "sha512"
+            or "sm3"
+            or "sm4"
+            or "vaes"
+            or "vpclmulqdq"
+            or "gfni"
+            or "rdrnd"
+            or "rdseed"
+            or "rtm"
+            or "xsave"
+            or "xsaveopt"
+            or "xsavec"
+            or "xsaves"
+            or "movbe"
+            or "fxsr"
+            or "cmpxchg16b"
+            or "lahfsahf"
+            or "ermsb"
+            or "fsgsbase"
+            or "prfchw"
+            or "clflushopt"
+            or "clwb"
+            or "clzero"
+            or "mwaitx"
+            or "waitpkg"
+            or "serialize"
+            or "tsxldtrk"
+            or "amx-tile"
+            or "amx-int8"
+            or "amx-bf16"
+            or "amx-fp16"
+            or "amx-complex"
+            or "kl"
+            or "widekl"
+            or "cmpccxadd"
+            or "raoint"
+            or "x87"
+            or "mmx"
+            or "cx8",
+        "aarch64" => feat
+            matches "neon"
+            or "fp"
+            or "fp16"
+            or "fp16fml"
+            or "dotprod"
+            or "i8mm"
+            or "bf16"
+            or "f32mm"
+            or "f64mm"
+            or "sve"
+            or "sve2"
+            or "sve2-aes"
+            or "sve2-bitperm"
+            or "sve2-sha3"
+            or "sve2-sm4"
+            or "sme"
+            or "sme-i16i64"
+            or "sme-f64f64"
+            or "sme2"
+            or "aes"
+            or "sha2"
+            or "sha3"
+            or "sm4"
+            or "pmull"
+            or "crc"
+            or "lse"
+            or "lse2"
+            or "lse128"
+            or "rcpc"
+            or "rcpc2"
+            or "rcpc3"
+            or "rdm"
+            or "fcma"
+            or "jsconv"
+            or "frintts"
+            or "fhm"
+            or "dit"
+            or "dpb"
+            or "dpb2"
+            or "flagm"
+            or "flagm2"
+            or "paca"
+            or "pacg"
+            or "bti"
+            or "mte"
+            or "rand"
+            or "sb"
+            or "ssbs"
+            or "tme"
+            or "wfxt"
+            or "cssc"
+            or "hbc"
+            or "mops"
+            or "pan"
+            or "vh"
+            or "lor",
+        "riscv64" => feat
+            matches "m"
+            or "a"
+            or "f"
+            or "d"
+            or "c"
+            or "v"
+            or "zba"
+            or "zbb"
+            or "zbc"
+            or "zbs"
+            or "zbkb"
+            or "zbkc"
+            or "zbkx"
+            or "zk"
+            or "zkn"
+            or "zknd"
+            or "zkne"
+            or "zknh"
+            or "zkr"
+            or "zks"
+            or "zksed"
+            or "zksh"
+            or "zkt"
+            or "zfh"
+            or "zfhmin"
+            or "zfinx"
+            or "zdinx"
+            or "zhinx"
+            or "zhinxmin"
+            or "zfa"
+            or "zvfh"
+            or "zvfhmin"
+            or "zve32x"
+            or "zve32f"
+            or "zve64x"
+            or "zve64f"
+            or "zve64d"
+            or "zicond"
+            or "zicbom"
+            or "zicboz"
+            or "zicbop"
+            or "zihintpause"
+            or "zihintntl"
+            or "zawrs"
+            or "ztso",
+        "wasm32" or "wasm64" => feat
+            matches "simd128"
+            or "relaxed-simd"
+            or "bulk-memory"
+            or "mutable-globals"
+            or "nontrapping-fptoint"
+            or "sign-ext"
+            or "atomics"
+            or "tail-call"
+            or "multivalue"
+            or "reference-types"
+            or "exception-handling"
+            or "extended-const"
+            or "memory64",
+        _ => false,
+    }
+}
+
+fn contains_str(list: *Vec<String>, item: str) -> bool {
+    for i in 0usize..list.len() {
+        return true while list.get_ref(i).unwrap().as_str() == item;
+    }
+    false
+}
+
+fn expand_target_feature_implications(arch: str, feat: str, out: *Vec<String>, depth: u32) {
+    return while depth >= 16u32 or contains_str(out, feat);
+    out.push(String.from_str(feat));
+    if arch matches "x86_64" or "x86" {
+        feat match {
+            "avx512fp16" => {
+                expand_target_feature_implications(arch, "avx512bw", out, depth + 1u32);
+                expand_target_feature_implications(arch, "avx512vl", out, depth + 1u32);
+                expand_target_feature_implications(arch, "avx512dq", out, depth + 1u32);
+                expand_target_feature_implications(arch, "avx512f", out, depth + 1u32);
+            },
+            "avx512bw"
+            or "avx512dq"
+            or "avx512vl"
+            or "avx512cd"
+            or "avx512vbmi"
+            or "avx512vbmi2"
+            or "avx512vnni"
+            or "avx512bitalg"
+            or "avx512vpopcntdq"
+            or "avx512bf16"
+            or "avx512ifma" => expand_target_feature_implications(arch, "avx512f", out, depth + 1u32),
+            "avx512f" => {
+                expand_target_feature_implications(arch, "avx2", out, depth + 1u32);
+                expand_target_feature_implications(arch, "fma", out, depth + 1u32);
+                expand_target_feature_implications(arch, "f16c", out, depth + 1u32);
+            },
+            "avx2" or "fma" or "f16c" or "avxvnni" =>
+                expand_target_feature_implications(arch, "avx", out, depth + 1u32),
+            "avx" => expand_target_feature_implications(arch, "sse4.2", out, depth + 1u32),
+            "sse4.2" => expand_target_feature_implications(arch, "sse4.1", out, depth + 1u32),
+            "sse4.1" => expand_target_feature_implications(arch, "ssse3", out, depth + 1u32),
+            "ssse3" => expand_target_feature_implications(arch, "sse3", out, depth + 1u32),
+            "sse3" => expand_target_feature_implications(arch, "sse2", out, depth + 1u32),
+            "sse2" => expand_target_feature_implications(arch, "sse", out, depth + 1u32),
+            _ => {},
+        }
+    } else if arch == "aarch64" {
+        feat match {
+            "sve2" => expand_target_feature_implications(arch, "sve", out, depth + 1u32),
+            "sve" => {
+                expand_target_feature_implications(arch, "fp16", out, depth + 1u32);
+                expand_target_feature_implications(arch, "neon", out, depth + 1u32);
+            },
+            "fp16" or "fp16fml" or "dotprod" or "i8mm" or "bf16" or "aes" or "sha2" or "sha3" or "sm4" =>
+                expand_target_feature_implications(arch, "neon", out, depth + 1u32),
+            "neon" => expand_target_feature_implications(arch, "fp", out, depth + 1u32),
+            _ => {},
+        }
+    }
+}
+
+fn baseline_target_features(fc: *Fcu) -> Vec<String> {
+    let arch = arch_name(fc.target.*);
+    var out = Vec<String>.new();
+    if arch == "x86_64" {
+        expand_target_feature_implications(arch, "sse", out.ref, 0u32);
+        expand_target_feature_implications(arch, "sse2", out.ref, 0u32);
+        expand_target_feature_implications(arch, "fxsr", out.ref, 0u32);
+    } else if arch == "aarch64" {
+        expand_target_feature_implications(arch, "fp", out.ref, 0u32);
+        expand_target_feature_implications(arch, "neon", out.ref, 0u32);
+    }
+    out
+}
+
+fn split_csv(raw: str) -> Vec<String> {
+    var parts = Vec<String>.new();
+    let bytes = luna_base.str_as_bytes(raw);
+    var start = 0usize;
+    for i in 0usize..bytes.len() {
+        if bytes[i].* == 44u8 {
+            parts.push(String.from_str(raw.slice(start.as(u64), i.as(u64)).unwrap_or("")));
+            start = i + 1usize;
+        }
+    }
+    parts.push(String.from_str(raw.slice(start.as(u64), bytes.len().as(u64)).unwrap_or("")));
+    parts
+}
+
+fn validate_target_features_str(fc: *Fcu, raw: str) -> bool {
+    let arch = arch_name(fc.target.*);
+    let parts = split_csv(raw);
+    var count = 0usize;
+    for i in 0usize..parts.len() {
+        let piece = parts.get_ref(i).unwrap().as_str();
+        let norm? = normalize_target_feature_name(piece) else { return false; }
+        let (name, _) = norm;
+        return false while not is_known_target_feature_for_arch(arch, name);
+        count += 1usize;
+    }
+    count > 0usize
+}
+
+fn extra_target_features_from_strs(fc: *Fcu, caller_raw: ?str, callee_raw: str) -> Vec<String> {
+    let arch = arch_name(fc.target.*);
+    var available = baseline_target_features(fc);
+    if caller_raw is cr? do {
+        let cparts = split_csv(cr);
+        for i in 0usize..cparts.len() {
+            if normalize_target_feature_name(cparts.get_ref(i).unwrap().as_str()) is norm? do {
+                let (name, enabled) = norm;
+                if enabled {
+                    expand_target_feature_implications(arch, name, available.ref, 0u32);
+                }
+            }
+        }
+    }
+    var missing = Vec<String>.new();
+    let parts = split_csv(callee_raw);
+    for i in 0usize..parts.len() {
+        if normalize_target_feature_name(parts.get_ref(i).unwrap().as_str()) is norm? do {
+            let (name, enabled) = norm;
+            if enabled and not contains_str(available.ref, name) and not contains_str(missing.ref, name) {
+                missing.push(String.from_str(name));
+            }
+        }
+    }
+    missing
+}
+
+fn decl_target_features(fc: *Fcu, input: UnitInput, decl: DeclId) -> ?SymId {
+    let file = input.for_decl(decl)?;
+    let owner = file.owner(decl)?;
+    return null while owner.attrs.is_empty();
+    var binder = Binder.open(fc, file, decl)! {
+        _ => return null,
+    }
+    let attrs = read(binder.ref)! {
+        _ => return null,
+    }
+    attrs.target_features
+}
+
+fn missing_target_features_for_callee(
+    fc: *Fcu,
+    input: UnitInput,
+    caller: ?DeclId,
+    callee: DeclId,
+) -> Vec<String> {
+    let callee_sym? = decl_target_features(fc, input, callee) else { return Vec<String>.new(); }
+    let callee_str? = fc.strings.get(callee_sym) else { return Vec<String>.new(); }
+    let caller_str: ?str = if caller is c? do {
+        if decl_target_features(fc, input, c) is csym? do {
+            fc.strings.get(csym)
+        } else {
+            null
+        }
+    } else {
+        null
+    }
+    extra_target_features_from_strs(fc, caller_str, callee_str)
+}
+
+fn join_feature_names(items: *Vec<String>) -> String {
+    var out = String.new();
+    for i in 0usize..items.len() {
+        if i > 0usize {
+            out.push_str(", ");
+        }
+        out.push_str(items.get_ref(i).unwrap().as_str());
+    }
+    out
 }
 
 fn package_for(input: UnitInput) -> ?PackageId {
@@ -411,8 +829,18 @@ fn apply(
 
     if tag(source, body) == .block_expr {
         return while not declaration.modifiers.is_pure or not declaration.modifiers.is_comptime;
-        return while h.node(body).unwrap().children.len() != 1u32;
-        value = h.child(body, 0usize).unwrap();
+        let blen = h.node(body).unwrap().children.len();
+        if blen == 1u32 {
+            value = h.child(body, 0usize).unwrap();
+        } else if blen == 2u32 {
+            let first = h.child(body, 0usize).unwrap();
+            return while tag(source, first) != .let_stmt;
+            let fnode = h.node(first).unwrap();
+            return while fnode.children.len() < 2u32;
+            value = h.child(first, fnode.children.len_usize() - 1usize).unwrap();
+        } else {
+            return;
+        }
     }
 
     return while tag(source, value) != .object_expr;
@@ -542,6 +970,41 @@ fn apply(
                 attributes.phase.* = true;
             },
 
+            "__flurry_inline_always" => {
+                return error ElabErr.InvalidDeclaration while called
+                    or fn_type
+                    or not (owner.item_tag matches .fn_def or .fn_decl);
+                return error ElabErr.InvalidType while tag(source, rhs) != .lit
+                    or fc.strings.get(raw.token.ok_or(ElabErr.InvalidType)!) != "true";
+                attributes.inline_always.* = true;
+            },
+
+            "__flurry_target_feature" => {
+                return error ElabErr.InvalidDeclaration while fn_type
+                    or not (owner.item_tag matches .fn_def or .fn_decl)
+                    or owner.modifiers.is_comptime;
+                return error ElabErr.InvalidCall while not called
+                    or input.hir.node(node).unwrap().children.len() != 2u32
+                    or tag(source, rhs) != .resolved_param;
+                let actual = b.child(node, 1usize)!;
+                return error ElabErr.InvalidType while tag(input, actual) != .lit;
+                let tok = input.hir.node(actual).unwrap().token.ok_or(ElabErr.InvalidType)!;
+                let raw_lit = fc.strings.get(tok).ok_or(ElabErr.InvalidType)!;
+                return error ElabErr.InvalidType while not raw_lit.starts_with("\"");
+                let decoded = luna_lex.decode_string_literal(raw_lit)! {
+                    _ => return error ElabErr.InvalidType,
+                }
+                return error ElabErr.InvalidType while not validate_target_features_str(fc, decoded.as_str());
+                let merged_str = if attributes.target_features.* is prev? do {
+                    std.fmt.format("{},{}", fc.strings.get(prev).unwrap_or(""), decoded.as_str())
+                } else {
+                    decoded
+                }
+                attributes.target_features.* = fc.strings.intern(merged_str.as_str())! {
+                    _ => return error ElabErr.InvalidType,
+                }
+            },
+
             _ => {},
         }
     }
@@ -555,6 +1018,14 @@ fn read(b: *Binder) -> !ElabErr Attributes {
     for i in 0usize..owner.attrs.len_usize() {
         let node = b.input.hir.*.edge(owner.attrs, i).unwrap();
         apply(b, result.ref, pkg, node)!;
+    }
+    if result.inline_always {
+        if result.target_features is tf? do {
+            let extra = extra_target_features_from_strs(b.fc.*, null, b.fc.*.strings.get(tf).unwrap_or(""));
+            if not extra.is_empty() {
+                return error ElabErr.InvalidDeclaration;
+            }
+        }
     }
     result
 }
@@ -867,4 +1338,131 @@ test attrs_package_resolves_from_sysroot_metadata_without_hydrated_root_file {
     input.files = files.as_slice();
     std.panic.assert_eq(package_for(input), PackageId.new(1u16));
     std.panic.assert_eq(ingest.builtin_package(input), PackageId.new(0u16));
+}
+
+test target_feature_validation_inline_always_conflict_and_call_coercion_safety {
+    let defs =
+        "pub const inline_always = { __flurry_inline_always: true }\n"
+        "pub pure comptime fn target_feature(features: str) -> Object {\n"
+        "    let attr = { __flurry_target_feature: features }\n"
+        "    attr\n"
+        "}\n";
+
+    -- 1. Reject unknown feature, wrong-architecture feature, empty string, and inline_always + extra feature.
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let decls_src = std.fmt.format(
+        "{}"
+        "^attrs.target_feature(\"+avx2\") fn good_avx2() -> u32 = 1u32; "
+        "^attrs.target_feature(\"+sse2\") ^attrs.inline_always fn good_baseline_inline() -> u32 = 2u32; "
+        "^attrs.target_feature(\"+avx2\") ^attrs.inline_always fn bad_inline_conflict() -> u32 = 3u32; "
+        "^attrs.target_feature(\"bogus_feat\") fn bad_unknown() -> u32 = 4u32; "
+        "^attrs.target_feature(\"neon\") fn bad_wrong_arch() -> u32 = 5u32; "
+        "^attrs.target_feature(\"\") fn bad_empty() -> u32 = 6u32;",
+        defs,
+    );
+    let file = expr_tests.frontend(decls_src.as_str(), fc.ref.strings);
+    var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    input.attrs_root = file.module;
+
+    var b_good = Binder.open(fc.ref, input, infra_tests.find(fc.ref, input, "good_avx2")).unwrap();
+    let r_good = read(b_good.ref)! {
+        err => std.panic.panic("step1 good_avx2 read err {}", err'tag_name),
+    }
+    if r_good.target_features.is_none() {
+        std.panic.panic("step1 good_avx2 target_features is none");
+    }
+
+    var b_base = Binder.open(fc.ref, input, infra_tests.find(fc.ref, input, "good_baseline_inline")).unwrap();
+    let r_base = read(b_base.ref)! {
+        err => std.panic.panic("step2 good_baseline_inline read err {}", err'tag_name),
+    }
+    if not r_base.inline_always {
+        std.panic.panic("step2 good_baseline_inline inline_always false");
+    }
+
+    var b_conflict = Binder.open(fc.ref, input, infra_tests.find(fc.ref, input, "bad_inline_conflict")).unwrap();
+    if not (read(b_conflict.ref) matches error ElabErr.InvalidDeclaration) {
+        std.panic.panic("step3 bad_inline_conflict did not fail with InvalidDeclaration");
+    }
+
+    var b_unknown = Binder.open(fc.ref, input, infra_tests.find(fc.ref, input, "bad_unknown")).unwrap();
+    if not (read(b_unknown.ref) matches error ElabErr.InvalidType) {
+        std.panic.panic("step4 bad_unknown did not fail with InvalidType");
+    }
+
+    var b_arch = Binder.open(fc.ref, input, infra_tests.find(fc.ref, input, "bad_wrong_arch")).unwrap();
+    if not (read(b_arch.ref) matches error ElabErr.InvalidType) {
+        std.panic.panic("step5 bad_wrong_arch did not fail with InvalidType");
+    }
+
+    var b_empty = Binder.open(fc.ref, input, infra_tests.find(fc.ref, input, "bad_empty")).unwrap();
+    if not (read(b_empty.ref) matches error ElabErr.InvalidType) {
+        std.panic.panic("step6 bad_empty did not fail with InvalidType");
+    }
+
+    -- 2. Call-site & fn-pointer coercion checks (DR-0017).
+    let run_case = |extra_src: str| -> Tuple<bool, u16> {
+        var cfc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+        let full = std.fmt.format("{}{}", defs, extra_src);
+        let f = expr_tests.frontend(full.as_str(), cfc.ref.strings);
+        var inp = UnitInput.new(f.ref, ingest.ingest_file(cfc.ref, f.ref)).unwrap();
+        inp.attrs_root = f.module;
+        literals.prepare_literals(cfc.ref, inp);
+        var pt = PerThread<cfc.ref>.new(0u16);
+        infra_tests.register(inp, pt.ref);
+        let run_decl = infra_tests.find(cfc.ref, inp, "run");
+        var diag_code = 0u16;
+        let res = freeze.elaborate_fn_body(pt.ref, inp, run_decl)# {
+            luna_base.emit_diag(d) => {
+                if diag_code == 0u16 {
+                    diag_code = d.code.number;
+                }
+            },
+        };
+        (res.is_ok(), diag_code)
+    }
+
+    let (ok_unsafe, unsafe_code) = run_case(
+        "^attrs.target_feature(\"+avx2\") fn avx_fn() -> u32 = 1u32; "
+        "fn run() -> u32 { unsafe { avx_fn() } }",
+    );
+    if not ok_unsafe {
+        std.panic.panic("step7 ok_unsafe failed code={}", unsafe_code);
+    }
+
+    -- Implied feature: caller with `+avx2` satisfies callee requiring `+avx`.
+    let (ok_implied, implied_code) = run_case(
+        "^attrs.target_feature(\"+avx\") fn avx_fn() -> u32 = 1u32; "
+        "^attrs.target_feature(\"+avx2\") fn run() -> u32 { avx_fn() }",
+    );
+    if not ok_implied {
+        std.panic.panic("step8 ok_implied failed code={}", implied_code);
+    }
+
+    -- Safe call without matching target_feature or unsafe -> E2262.
+    let (ok_safe_call, safe_code) = run_case(
+        "^attrs.target_feature(\"+avx2\") fn avx_fn() -> u32 = 1u32; "
+        "fn run() -> u32 { avx_fn() }",
+    );
+    if ok_safe_call or safe_code != luna_base.diag_codes.E2262.number {
+        std.panic.panic("step9 ok_safe_call={} code={}", ok_safe_call, safe_code);
+    }
+
+    -- Safe fn-pointer coercion of extra-feature safe fn -> E2268.
+    let (ok_safe_ptr, ptr_code) = run_case(
+        "^attrs.target_feature(\"+avx2\") fn avx_fn() -> u32 = 1u32; "
+        "fn run() -> fn() -> u32 { avx_fn }",
+    );
+    if ok_safe_ptr or ptr_code != luna_base.diag_codes.E2268.number {
+        std.panic.panic("step10 ok_safe_ptr={} code={}", ok_safe_ptr, ptr_code);
+    }
+
+    -- Unsafe fn with extra target_feature CAN coerce to `unsafe fn() -> u32`.
+    let (ok_unsafe_ptr, uptr_code) = run_case(
+        "^attrs.target_feature(\"+avx2\") unsafe fn avx_fn() -> u32 = 1u32; "
+        "fn run() -> unsafe fn() -> u32 { avx_fn }",
+    );
+    if not ok_unsafe_ptr {
+        std.panic.panic("step11 ok_unsafe_ptr failed code={}", uptr_code);
+    }
 }

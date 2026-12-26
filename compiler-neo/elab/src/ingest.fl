@@ -321,28 +321,63 @@ impl LanguageItems {
                     );
                 }
 
-                continue while owner.lexical_parent.is_some();
-                continue while owner.visibility != .public and input.builtin_root != file.module.*;
                 let id = DeclId.new(range.start() + j.as(u32)).unwrap();
 
-                if primary and owner.item_tag == .struct_def {
-                    record(result.ref.records, result.ref.record_keys, owner.name, id);
-                }
-                continue while owner.item_tag != .trait_def;
-                if
-                    primary
-                        or (trusted(input, file.pkg.*)
-                            and (fc.strings.get(owner.name) matches "AsCell"? or "Send"? or "Sync"?))
-                {
-                    record(result.ref.runtime, result.ref.runtime_keys, owner.name, id);
-                    order.push(owner.name);
-                }
+                if owner.lexical_parent.is_none() {
+                    continue while owner.visibility != .public and input.builtin_root != file.module.*;
+                    if primary and (owner.item_tag matches .struct_def or .enum_def) {
+                        record(result.ref.records, result.ref.record_keys, owner.name, id);
+                    } else if
+                        trusted(input, file.pkg.*)
+                            and (owner.item_tag matches .struct_def or .enum_def)
+                            and (fc.strings.get(owner.name)
+                                matches "CodeBinding"?
+                                or "PatternShape"?
+                                or "PatternInput"?
+                                or "TuplePatternPrefix"?
+                                or "Seal"?
+                                or "PatternSeal"?)
+                    {
+                        record(result.ref.records, result.ref.record_keys, owner.name, id);
+                    }
+                    continue while owner.item_tag != .trait_def;
+                    if
+                        primary
+                            or (trusted(input, file.pkg.*)
+                                and (fc.strings.get(owner.name)
+                                    matches "AsCell"? or "Send"? or "Sync"? or "TuplePatternView"?))
+                    {
+                        record(result.ref.runtime, result.ref.runtime_keys, owner.name, id);
+                        order.push(owner.name);
+                    }
 
-                continue while not owner.modifiers.is_comptime or not owner.modifiers.is_pure;
-                let text? = fc.strings.get(owner.name) else { continue; }
-                let ordinary? = text.strip_prefix("Comptime") else { continue; }
-                let symbol? = fc.strings.lookup(ordinary) else { continue; }
-                record(pairs.ref, pair_keys.ref, symbol, id);
+                    continue while not owner.modifiers.is_comptime or not owner.modifiers.is_pure;
+                    let text? = fc.strings.get(owner.name) else { continue; }
+                    let ordinary? = text.strip_prefix("Comptime") else { continue; }
+                    let symbol? = fc.strings.lookup(ordinary) else { continue; }
+                    record(pairs.ref, pair_keys.ref, symbol, id);
+                } else if trusted(input, file.pkg.*) and not primary {
+                    -- `meta.patterns` and `meta.code_types` live in inline submodules of `meta`.
+                    let is_meta_view_record =
+                        (owner.item_tag matches .struct_def or .enum_def)
+                            and (fc.strings.get(owner.name)
+                                matches "CodeBinding"?
+                                or "PatternShape"?
+                                or "PatternInput"?
+                                or "TuplePatternPrefix"?
+                                or "Seal"?
+                                or "PatternSeal"?);
+                    if is_meta_view_record {
+                        record(result.ref.records, result.ref.record_keys, owner.name, id);
+                    } else if
+                        owner.visibility == .public
+                            and owner.item_tag == .trait_def
+                            and fc.strings.get(owner.name) == "TuplePatternView"
+                    {
+                        record(result.ref.runtime, result.ref.runtime_keys, owner.name, id);
+                        order.push(owner.name);
+                    }
+                }
             }
         }
 

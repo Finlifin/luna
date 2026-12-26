@@ -916,6 +916,23 @@ fn is_verification_contract_inner(
         return ok;
     }
     return false while not sigs.is_spec_decl(fc, decl);
+    -- Read mounted upstream `.flimg` bodies directly from the immutable mmap
+    -- view without acquiring `fc.decls.storage` locks, preventing writer-preferring
+    -- `RwLock` self-deadlock when called under an active `BodyRead`.
+    if fc.upstream(decl) is img? do {
+        let mapped_opt = img.body(decl.raw_u32() - img.decl_base.*)! {
+            _ => return false,
+        }
+        let mapped? = mapped_opt else { return false; }
+        let root_raw = mapped.word(2usize)! {
+            _ => return false,
+        }
+        return false while root_raw == u32.MAX;
+        active.push(decl);
+        let ok = mapped_body_is_verification_contract(mapped, root_raw.as(usize), depth + 1u32);
+        let _ = active.pop();
+        return ok;
+    }
     let snap: ?luna_body_ir.BodyIr = do {
         let loaded = fc.body_or_load(decl)! {
             _ => return false,
@@ -931,6 +948,61 @@ fn is_verification_contract_inner(
     let ok = body_is_verification_contract<fc>(body.ref, root, active, depth + 1u32);
     let _ = active.pop();
     ok
+}
+
+fn mapped_body_is_verification_contract(mapped: luna_fcu.MappedBody, id: usize, depth: u32) -> bool {
+    return false while depth >= 64u32;
+    let n = mapped.expr_count()! {
+        _ => return false,
+    }
+    return false while id >= n;
+    let op_word = mapped.word(32usize + id)! {
+        _ => return false,
+    }
+    let data_lo = mapped.word(32usize + n + 2usize * id)! {
+        _ => return false,
+    }
+    let data_hi = mapped.word(32usize + n + 2usize * id + 1usize)! {
+        _ => return false,
+    }
+    let ret_code = RawOp.return_op.code().as(u32);
+    let block_code = RawOp.block.code().as(u32);
+    let unsafe_code = RawOp.unsafe_scope.code().as(u32);
+    let and_code = RawOp.and_op.code().as(u32);
+    let or_code = RawOp.or_op.code().as(u32);
+    if op_word == ret_code {
+        return false while data_lo == u32.MAX;
+        return mapped_body_is_verification_contract(mapped, data_lo.as(usize), depth + 1u32);
+    }
+    if op_word == unsafe_code {
+        return mapped_body_is_verification_contract(mapped, data_lo.as(usize), depth + 1u32);
+    }
+    if op_word == block_code {
+        let envs = mapped.word(7usize)! {
+            _ => return false,
+        }
+        return false while envs.as(usize) != 0usize and envs.as(usize) != n;
+        let extra_start = 32usize + 6usize * n + envs.as(usize);
+        let stmt_len = data_hi;
+        return false while stmt_len != 0u32;
+        let result_raw = mapped.word(extra_start + data_lo.as(usize))! {
+            _ => return false,
+        }
+        return false while result_raw == u32.MAX;
+        return mapped_body_is_verification_contract(mapped, result_raw.as(usize), depth + 1u32);
+    }
+    if op_word == and_code or op_word == or_code {
+        return mapped_body_is_verification_contract(mapped, data_lo.as(usize), depth + 1u32)
+            and mapped_body_is_verification_contract(mapped, data_hi.as(usize), depth + 1u32);
+    }
+    op_word == RawOp.callback_repeatable.code().as(u32)
+        or op_word == RawOp.callback_nonescaping_args.code().as(u32)
+        or op_word == RawOp.callback_returns_only.code().as(u32)
+        or op_word == RawOp.mem_capability.code().as(u32)
+        or op_word == RawOp.mem_reach_static.code().as(u32)
+        or op_word == RawOp.mem_reach_subset.code().as(u32)
+        or op_word == RawOp.mem_sub_view.code().as(u32)
+        or op_word == RawOp.mem_separated.code().as(u32)
 }
 
 fn body_is_verification_contract(

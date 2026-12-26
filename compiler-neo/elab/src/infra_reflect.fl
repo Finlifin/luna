@@ -382,13 +382,263 @@ where
     HostObserveReply.groups(groups)
 }
 
-fn type_id(fc: *Fcu, id: TermId) -> ?TermId {
+fn decl_stable_since(fc: *Fcu, file: UnitInput, owner: luna_hir.HirOwnerRecord) -> ?str {
+    let h = file.hir;
+    for i in 0usize..owner.configs.len_usize() {
+        let row? = h.edge(owner.configs, i) else { continue; }
+        let key? = h.node(row)?.name else { continue; }
+        let ks = fc.strings.get(key).unwrap_or("");
+        continue while ks != "stable_since" and ks != "__flurry_stable_since";
+        let val_node? = h.child(row, 0usize) else { continue; }
+        let tok? = h.node(val_node)?.token else { continue; }
+        return fc.strings.get(tok);
+    }
+    for i in 0usize..owner.attrs.len_usize() {
+        let row? = h.edge(owner.attrs, i) else { continue; }
+        let expr? = h.child(row, 0usize) else { continue; }
+        let enode? = h.node(expr) else { continue; }
+        let .expr(e) = enode.element else { continue; }
+        let etag = h.expr_tag(e);
+        if etag == .call {
+            let head? = h.child(expr, 0usize) else { continue; }
+            let name? = h.node(head)?.name else { continue; }
+            let ns = fc.strings.get(name).unwrap_or("");
+            continue while ns != "stable_since";
+            let arg? = h.child(expr, 1usize) else { continue; }
+            let tok? = h.node(arg)?.token else { continue; }
+            return fc.strings.get(tok);
+        } else if etag == .object_expr {
+            for j in 0usize..enode.children.len_usize() {
+                let f? = h.child(expr, j) else { continue; }
+                let fname? = h.node(f)?.name else { continue; }
+                let fs = fc.strings.get(fname).unwrap_or("");
+                continue while fs != "stable_since" and fs != "__flurry_stable_since";
+                let rhs? = h.child(f, 0usize) else { continue; }
+                let tok? = h.node(rhs)?.token else { continue; }
+                return fc.strings.get(tok);
+            }
+        }
+    }
+    null
+}
+
+fn canonical_symbol_digest(fc: *Fcu, sym: SymId) -> luna_base.Digest128 {
+    var h = luna_base.Blake3Hasher.new();
+    h.write_str("luna.abi.sym.v1");
+    let text = fc.strings.get(sym).unwrap_or("");
+    h.write_u64(text.len().as(u64));
+    h.write_str(text);
+    h.finish_128()
+}
+
+fn nominal_kind_code(k: luna_pool.NominalKind) -> u32 {
+    k match {
+        .structure => 1u32,
+        .enumeration => 2u32,
+        .product => 3u32,
+        .array => 4u32,
+        .packed_byte => 5u32,
+        .packed_bit => 6u32,
+        .shared_storage => 7u32,
+        .transparent => 8u32,
+        .vector => 9u32,
+    }
+}
+
+fn canonical_decl_digest(fc: *Fcu, decl: DeclId, input: ?UnitInput) -> luna_base.Digest128 {
+    var h = luna_base.Blake3Hasher.new();
+    h.write_str("luna.abi.decl.v1");
+    if input is scope? do {
+        if scope.for_decl(decl) is file? do {
+            if file.owner(decl) is owner? do {
+                let pkg_str = if file.package_name is psym? do {
+                    fc.strings.get(psym).unwrap_or("")
+                } else {
+                    ""
+                }
+                let mod_str = if file.module_name is msym? do {
+                    fc.strings.get(msym).unwrap_or("")
+                } else {
+                    ""
+                }
+                h.write_str("source");
+                h.write_u64(pkg_str.len().as(u64));
+                h.write_str(pkg_str);
+                if decl_stable_since(fc, file, owner) is since? do {
+                    h.write_u32(1u32);
+                    h.write_u64(since.len().as(u64));
+                    h.write_str(since);
+                } else {
+                    h.write_u32(0u32);
+                }
+                h.write_u64(mod_str.len().as(u64));
+                h.write_str(mod_str);
+
+                -- Walk lexical parent chain by canonical names (never session DeclIds).
+                var chain = Vec<SymId>.new();
+                var cur = owner;
+                for _ in 0usize..32usize {
+                    let parent_raw? = cur.lexical_parent else { break; }
+                    let parent_id? = file.relocate(parent_raw) else { break; }
+                    let parent_owner? = file.owner(parent_id) else { break; }
+                    chain.push(parent_owner.name);
+                    cur = parent_owner;
+                }
+                h.write_u32(chain.len().as(u32));
+                var ci = chain.len();
+                while ci > 0usize {
+                    ci -= 1usize;
+                    let ps = fc.strings.get(chain.get(ci).unwrap()).unwrap_or("");
+                    h.write_u64(ps.len().as(u64));
+                    h.write_str(ps);
+                }
+                let name = fc.strings.get(owner.name).unwrap_or("");
+                h.write_u64(name.len().as(u64));
+                h.write_str(name);
+                h.write_u32(owner.item_tag'bitvec.as(u32));
+                return h.finish_128();
+            }
+        }
+    }
+    if fc.upstream(decl) is img? do {
+        h.write_str("upstream");
+        let hdr = img.header.*;
+        let merkle = hdr.package_merkle.bytes;
+        h.write_bytes(merkle.as_slice());
+        if fc.metadata(decl) is meta! do {
+            h.write_u32(meta.module);
+            let name = fc.strings.get(meta.name).unwrap_or("");
+            h.write_u64(name.len().as(u64));
+            h.write_str(name);
+            h.write_u32(nominal_kind_code(meta.kind));
+        }
+        return h.finish_128();
+    }
+    h.write_str("local");
+    if fc.decls.source(decl) is src? do {
+        let name = fc.strings.get(src.owner.name).unwrap_or("");
+        h.write_u32(src.owner.module.raw_u32());
+        h.write_u64(name.len().as(u64));
+        h.write_str(name);
+        h.write_u32(src.owner.item_tag'bitvec.as(u32));
+        return h.finish_128();
+    }
+    if fc.metadata(decl) is meta! do {
+        h.write_u32(meta.module);
+        let name = fc.strings.get(meta.name).unwrap_or("");
+        h.write_u64(name.len().as(u64));
+        h.write_str(name);
+        h.write_u32(nominal_kind_code(meta.kind));
+    }
+    h.finish_128()
+}
+
+fn canonical_global_digest(
+    fc: *Fcu,
+    gid: luna_base.GlobalRuntimeId,
+    input: ?UnitInput,
+) -> luna_base.Digest128 {
+    var h = luna_base.Blake3Hasher.new();
+    h.write_str("luna.abi.global.v1");
+    if DeclId.new(gid.raw_u32()) is decl? do {
+        let d = canonical_decl_digest(fc, decl, input);
+        let bytes = d.bytes;
+        h.write_bytes(bytes.as_slice());
+    } else {
+        h.write_u32(gid.raw_u32());
+    }
+    h.finish_128()
+}
+
+fn populate_type_id_world(fc: *Fcu, world: *PoolTypeIdWorld, root: TermId, input: ?UnitInput) {
+    let pool = fc.pool;
+    var todo = Vec<TermId>.new();
+    var visited = std.collections.HashMap<TermId, bool>.new();
+    var bound_decls = std.collections.HashMap<DeclId, bool>.new();
+    var bound_globals = std.collections.HashMap<luna_base.GlobalRuntimeId, bool>.new();
+    var bound_syms = std.collections.HashMap<SymId, bool>.new();
+    todo.push(root);
+
+    while todo.pop() is id? do {
+        continue while visited.contains_key(id);
+        let _ = visited.insert(id, true);
+        continue while not pool.contains(id);
+        let tag = pool.tag_of(id);
+        let data = pool.data_of(id);
+        let n = pool.extra_len(id);
+
+        if n == 0usize {
+            if luna_pool.data_is_term(tag) {
+                if TermId.from_raw(data) is child? do {
+                    todo.push(child);
+                }
+            } else if luna_pool.data_is_decl(tag) {
+                if DeclId.new(data) is decl? do {
+                    if not bound_decls.contains_key(decl) {
+                        let _ = bound_decls.insert(decl, true);
+                        world.bind_decl(decl, canonical_decl_digest(fc, decl, input));
+                    }
+                }
+            } else if tag == RawTermTag.runtime_global {
+                if luna_base.GlobalRuntimeId.new(data) is gid? do {
+                    if not bound_globals.contains_key(gid) {
+                        let _ = bound_globals.insert(gid, true);
+                        world.bind_global(gid, canonical_global_digest(fc, gid, input));
+                    }
+                }
+            } else if luna_pool.data_is_symbol(tag) {
+                if SymId.new(data) is sym? do {
+                    if not bound_syms.contains_key(sym) {
+                        let _ = bound_syms.insert(sym, true);
+                        world.bind_symbol(sym, canonical_symbol_digest(fc, sym));
+                    }
+                }
+            }
+        }
+
+        for i in 0usize..n {
+            let word = pool.extra_word(id, i).unwrap();
+            if pool.extra_is_term(id, i) {
+                if TermId.from_raw(word) is child? do {
+                    todo.push(child);
+                }
+            } else if pool.extra_is_decl(id, i) {
+                if DeclId.new(word) is decl? do {
+                    if not bound_decls.contains_key(decl) {
+                        let _ = bound_decls.insert(decl, true);
+                        world.bind_decl(decl, canonical_decl_digest(fc, decl, input));
+                    }
+                }
+            } else if pool.extra_is_symbol(id, i) {
+                if SymId.new(word) is sym? do {
+                    if not bound_syms.contains_key(sym) {
+                        let _ = bound_syms.insert(sym, true);
+                        world.bind_symbol(sym, canonical_symbol_digest(fc, sym));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn type_id(fc: *Fcu, id: TermId, .input: ?UnitInput = null) -> ?TermId {
     var world = PoolTypeIdWorld.new(fc.pool);
+    populate_type_id_world(fc, world.ref, id, input);
     let hash = world.try_abi_type_id(TypeRef.pure_core(id))! {
         _ => return null,
     }
     var words = Vec<u32>.new();
-    let bytes = hash.bytes;
+    var bytes = hash.bytes;
+    var all_zero = true;
+    for b in 0usize..16usize {
+        if bytes[b].* != 0u8 {
+            all_zero = false;
+            break;
+        }
+    }
+    if all_zero {
+        bytes[0usize].* = 1u8;
+    }
     words.push(4u32);
     for i in 0usize..4usize {
         var limb = 0u32;
@@ -401,7 +651,7 @@ fn type_id(fc: *Fcu, id: TermId) -> ?TermId {
         let _ = words.pop();
     }
     if words.len() <= 2usize {
-        let n = words.get(1usize).unwrap_or(0u32);
+        let n = words.get(1usize).unwrap_or(1u32);
         return fc.pool.alloc_term(RawTermTag.val_int, n) while n <= i32.MAX.as(u32);
     }
     words[0usize].* = (words.len() - 1usize).as(u32);
@@ -990,8 +1240,14 @@ fn encode_u128_term(fc: *Fcu, value: u128) -> TermId {
     fc.pool.intern(RawTermTag.val_int_big, 0u32, words.as_slice())
 }
 
-fn make_source_span(fc: *Fcu, span_ty: TermId, span: luna_base.DiagSpan) -> ?TermId {
-    let file_sym = fc.strings.intern("<source>")! {
+fn make_source_span(
+    fc: *Fcu,
+    span_ty: TermId,
+    span: luna_base.DiagSpan,
+    .file_label: str = "<source>",
+) -> ?TermId {
+    let label = if file_label.is_empty() { "<source>" } else { file_label }
+    let file_sym = fc.strings.intern(label)! {
         _ => return null,
     }
     let file_term = fc.pool.alloc_term(RawTermTag.val_str, file_sym.raw_u32());
@@ -1009,6 +1265,22 @@ fn make_source_span(fc: *Fcu, span_ty: TermId, span: luna_base.DiagSpan) -> ?Ter
             exp_term.raw_u32(),
         ];
     fc.pool.intern(RawTermTag.val_nominal, 0u32, words.as_slice())
+}
+
+fn make_span_tuple(fc: *Fcu, span: luna_base.DiagSpan) -> TermId {
+    let start_term = encode_u64_term(fc, span.start.as(u64));
+    let end_term = encode_u64_term(fc, (span.start + span.len).as(u64));
+    let words = [TermId.ty_unit.raw_u32(), u32.MAX, 2u32, start_term.raw_u32(), end_term.raw_u32()];
+    fc.pool.intern(RawTermTag.val_nominal, 0u32, words.as_slice())
+}
+
+fn file_span_label(fc: *Fcu, file: UnitInput) -> str {
+    if file.module_name is msym? do {
+        if fc.strings.get(msym) is s? do {
+            return s while not s.is_empty();
+        }
+    }
+    "<source>"
 }
 
 fn make_synthetic_span(fc: *Fcu, span_ty: TermId) -> ?TermId {
@@ -1408,45 +1680,67 @@ fn query(
         }
         return .items(items);
     }
+    let is_decl_span = selector == luna_comptime.SEL_DECLARATION_SPAN.as(u32) or selector == 17u32;
+    let is_struct_spans = selector == luna_comptime.SEL_STRUCT_FIELD_SPANS.as(u32) or selector == 14u32;
+    let is_record_spans = selector == luna_comptime.SEL_RECORD_FIELD_SPANS.as(u32) or selector == 16u32;
+    let is_union_spans = selector == luna_comptime.SEL_UNION_FIELD_SPANS.as(u32);
+    let is_enum_var_spans = selector == luna_comptime.SEL_ENUM_VARIANT_SPANS.as(u32) or selector == 18u32;
+    let is_enum_vf_spans =
+        selector == luna_comptime.SEL_ENUM_VARIANT_FIELD_SPANS.as(u32) or selector == 20u32;
     if
-        selector == luna_comptime.SEL_DECLARATION_SPAN.as(u32)
-            or selector == luna_comptime.SEL_STRUCT_FIELD_SPANS.as(u32)
-            or selector == luna_comptime.SEL_RECORD_FIELD_SPANS.as(u32)
-            or selector == luna_comptime.SEL_UNION_FIELD_SPANS.as(u32)
-            or selector == luna_comptime.SEL_ENUM_VARIANT_SPANS.as(u32)
-            or selector == luna_comptime.SEL_ENUM_VARIANT_FIELD_SPANS.as(u32)
+        is_decl_span
+            or is_struct_spans
+            or is_record_spans
+            or is_union_spans
+            or is_enum_var_spans
+            or is_enum_vf_spans
     {
-        let span_ty? = TermId.from_raw(key) else { return failed(); }
-        if selector == luna_comptime.SEL_DECLARATION_SPAN.as(u32) {
-            let term = if d is owner? do {
+        let span_ty_opt = TermId.from_raw(key);
+        if is_decl_span {
+            let raw_span: ?Tuple<str, luna_base.DiagSpan> = if d is owner? do {
                 if input is scope? do {
                     if scope.for_decl(owner) is file? do {
                         if file.owner(owner) is item? do {
-                            make_source_span(fc, span_ty, file.span(item.node))
+                            (file_span_label(fc, file), file.span(item.node))
                         } else {
-                            make_synthetic_span(fc, span_ty)
+                            null
                         }
+                    } else {
+                        null
+                    }
+                } else {
+                    null
+                }
+            } else {
+                null
+            }
+            if span_ty_opt is span_ty? do {
+                if fc.pool.tag_of(span_ty) matches .nominal or .nominal_nullary {
+                    let term = if raw_span is (lbl, sp)? do {
+                        make_source_span(fc, span_ty, sp, .file_label = lbl)
                     } else {
                         make_synthetic_span(fc, span_ty)
                     }
-                } else {
-                    make_synthetic_span(fc, span_ty)
+                    let ready? = term else { return failed(); }
+                    return .ready(ComptimeVal.from_term_id(ready));
                 }
-            } else {
-                make_synthetic_span(fc, span_ty)
             }
-            let ready? = term else { return failed(); }
-            return .ready(ComptimeVal.from_term_id(ready));
+            let fallback = luna_base.DiagSpan.new(source_map.FileId.from_raw(0u32).unwrap(), 0u32, 0u32);
+            let sp = if raw_span is (_, found)? do { found } else { fallback }
+            return .ready(ComptimeVal.from_term_id(make_span_tuple(fc, sp)));
         }
-        if selector == luna_comptime.SEL_RECORD_FIELD_SPANS.as(u32) {
-            let count = if fc.pool.tag_of(t) == RawTermTag.record {
-                fc.pool.extra_word(t, 0usize).unwrap_or(0u32).as(usize)
-            } else {
-                0usize
-            }
+        if is_record_spans {
+            return failed() while fc.pool.tag_of(t) != RawTermTag.record;
+            let count = fc.pool.extra_word(t, 0usize).unwrap_or(0u32).as(usize);
+            let fallback = luna_base.DiagSpan.new(source_map.FileId.from_raw(0u32).unwrap(), 0u32, 0u32);
             var out = Vec<ComptimeVal>.with_capacity(count);
             for _ in 0usize..count {
-                let s? = make_synthetic_span(fc, span_ty) else { return failed(); }
+                let s = if span_ty_opt is span_ty? do {
+                    let built? = make_synthetic_span(fc, span_ty) else { return failed(); }
+                    built
+                } else {
+                    make_span_tuple(fc, fallback)
+                }
                 out.push(ComptimeVal.from_term_id(s));
             }
             return .items(out);
@@ -1454,10 +1748,10 @@ fn query(
         let owner? = d else { return failed(); }
         let scope? = input else { return failed(); }
         let file? = scope.for_decl(owner) else { return failed(); }
-        let is_enum = selector == luna_comptime.SEL_ENUM_VARIANT_SPANS.as(u32)
-            or selector == luna_comptime.SEL_ENUM_VARIANT_FIELD_SPANS.as(u32);
+        let label = String.from_str(file_span_label(fc, file));
+        let is_enum = is_enum_var_spans or is_enum_vf_spans;
         let nodes? = member_nodes(scope, owner, is_enum) else { return failed(); }
-        if selector == luna_comptime.SEL_ENUM_VARIANT_FIELD_SPANS.as(u32) {
+        if is_enum_vf_spans {
             var groups = Vec<Vec<ComptimeVal>>.with_capacity(nodes.len());
             for i in 0usize..nodes.len() {
                 let leaf = nodes.get(i).unwrap();
@@ -1466,7 +1760,15 @@ fn query(
                 if lrow.flags != 5u16 {
                     for j in 0usize..lrow.children.len_usize() {
                         let c = file.hir.child(leaf, j).unwrap();
-                        let s? = make_source_span(fc, span_ty, file.span(c)) else { return failed(); }
+                        let sp = file.span(c);
+                        let s = if span_ty_opt is span_ty? do {
+                            let built? = make_source_span(fc, span_ty, sp, .file_label = label.as_str()) else {
+                                return failed();
+                            }
+                            built
+                        } else {
+                            make_span_tuple(fc, sp)
+                        }
                         row.push(ComptimeVal.from_term_id(s));
                     }
                 }
@@ -1476,7 +1778,15 @@ fn query(
         }
         var out = Vec<ComptimeVal>.with_capacity(nodes.len());
         for i in 0usize..nodes.len() {
-            let s? = make_source_span(fc, span_ty, file.span(nodes.get(i).unwrap())) else { return failed(); }
+            let sp = file.span(nodes.get(i).unwrap());
+            let s = if span_ty_opt is span_ty? do {
+                let built? = make_source_span(fc, span_ty, sp, .file_label = label.as_str()) else {
+                    return failed();
+                }
+                built
+            } else {
+                make_span_tuple(fc, sp)
+            }
             out.push(ComptimeVal.from_term_id(s));
         }
         return .items(out);
@@ -1497,7 +1807,7 @@ fn query(
         },
 
         11u32 => {
-            let result? = type_id(fc, t) else { return failed(); }
+            let result? = type_id(fc, t, .input = input) else { return failed(); }
             .ready(ComptimeVal.from_term_id(result))
         },
 
@@ -1720,4 +2030,153 @@ test reflected_layout_drives_nested_packed_widths_and_rejects_missing_values {
     let ptr = fc.ref.pool.alloc_term(RawTermTag.pointer, absent.raw_u32());
     std.panic.assert_eq(layout(fc.ref, ptr, 0u32, 0u32).unwrap(), 8u64);
     std.panic.assert(layout(fc.ref, absent, 0u32, 0u32).is_none());
+}
+
+fn term_u128_value(fc: *Fcu, t: TermId) -> u128 {
+    let pool = fc.pool;
+    if pool.tag_of(t) == RawTermTag.val_int {
+        return pool.data_of(t).as(u128);
+    }
+    std.panic.assert_eq(pool.tag_of(t), RawTermTag.val_int_big);
+    let n = pool.extra_word(t, 0usize).unwrap().as(usize);
+    var acc = 0u128;
+    for i in 0usize..n {
+        let limb = pool.extra_word(t, 1usize + i).unwrap().as(u128);
+        acc += limb.wrapping_shl((i * 32usize).as(u32));
+    }
+    acc
+}
+
+test type_id_is_deterministic_and_independent_of_session_decl_and_sym_ordinals {
+    let target = luna_base.TargetSpec.host_x86_64_linux();
+    let src =
+        "pub struct Point { x: u32, y: u64, } "
+        "pub struct Other { x: u32, y: u64, } "
+        "pub static ALLOC_TAG: u8 = 0u8;";
+
+    -- Session 1: no prefix decls / symbols.
+    var fc1 = Fcu.new(target);
+    let pkg1 = fc1.ref.strings.intern("my_pkg").unwrap();
+    let mod1 = fc1.ref.strings.intern("my_pkg.geom").unwrap();
+    let hir1 = expr_tests.frontend(src, fc1.ref.strings);
+    var in1 = UnitInput.new(hir1.ref, ingest.ingest_file(fc1.ref, hir1.ref)).unwrap();
+    in1.package_name = pkg1;
+    in1.module_name = mod1;
+    let p1_decl = infra_tests.find(fc1.ref, in1, "Point");
+    let o1_decl = infra_tests.find(fc1.ref, in1, "Other");
+    let p1_ty = fc1.ref.pool.alloc_term(RawTermTag.nominal_nullary, p1_decl.raw_u32());
+    let o1_ty = fc1.ref.pool.alloc_term(RawTermTag.nominal_nullary, o1_decl.raw_u32());
+    let id_p1 = term_u128_value(fc1.ref, type_id(fc1.ref, p1_ty, .input = in1).unwrap());
+    let id_o1 = term_u128_value(fc1.ref, type_id(fc1.ref, o1_ty, .input = in1).unwrap());
+
+    -- Session 2: 19 dummy decls & extra interned strings shift every DeclId & SymId ordinal.
+    var fc2 = Fcu.new(target);
+    for k in 0usize..19usize {
+        let _ = fc2.ref.decls.add();
+        let dummy = std.fmt.format("shift_sym_{}", k);
+        let _ = fc2.ref.strings.intern(dummy.as_str()).unwrap();
+    }
+    let pkg2 = fc2.ref.strings.intern("my_pkg").unwrap();
+    let mod2 = fc2.ref.strings.intern("my_pkg.geom").unwrap();
+    let hir2 = expr_tests.frontend(src, fc2.ref.strings);
+    var in2 = UnitInput.new(hir2.ref, ingest.ingest_file(fc2.ref, hir2.ref)).unwrap();
+    in2.package_name = pkg2;
+    in2.module_name = mod2;
+    let p2_decl = infra_tests.find(fc2.ref, in2, "Point");
+    std.panic.assert(p1_decl != p2_decl);
+    let p2_ty = fc2.ref.pool.alloc_term(RawTermTag.nominal_nullary, p2_decl.raw_u32());
+    let id_p2 = term_u128_value(fc2.ref, type_id(fc2.ref, p2_ty, .input = in2).unwrap());
+
+    -- Same canonical type across shifted DeclId ordinals MUST produce identical non-zero type_id.
+    std.panic.assert(id_p1 != 0u128);
+    std.panic.assert_eq(id_p1, id_p2);
+    -- Distinct nominal names MUST produce distinct type_ids.
+    std.panic.assert(id_p1 != id_o1);
+
+    -- Different package name MUST produce a distinct type_id even at identical DeclId ordinals.
+    let pkg_other = fc1.ref.strings.intern("other_pkg").unwrap();
+    var in1_other_pkg = in1;
+    in1_other_pkg.package_name = pkg_other;
+    let id_p1_other_pkg =
+        term_u128_value(fc1.ref, type_id(fc1.ref, p1_ty, .input = in1_other_pkg).unwrap());
+    std.panic.assert(id_p1 != id_p1_other_pkg);
+
+    -- Anonymous record with same field names at shifted SymId ordinals MUST produce identical type_id.
+    let fa1 = fc1.ref.strings.intern("alpha").unwrap();
+    let fb1 = fc1.ref.strings.intern("beta").unwrap();
+    let rec1 = fc1.ref.pool.intern(
+        RawTermTag.record,
+        0u32,
+        [2u32, fa1.raw_u32(), TermId.ty_u32.raw_u32(), fb1.raw_u32(), TermId.ty_bool.raw_u32()].as_slice(),
+    );
+    let fa2 = fc2.ref.strings.intern("alpha").unwrap();
+    let fb2 = fc2.ref.strings.intern("beta").unwrap();
+    std.panic.assert(fa1 != fa2);
+    let rec2 = fc2.ref.pool.intern(
+        RawTermTag.record,
+        0u32,
+        [2u32, fa2.raw_u32(), TermId.ty_u32.raw_u32(), fb2.raw_u32(), TermId.ty_bool.raw_u32()].as_slice(),
+    );
+    let id_r1 = term_u128_value(fc1.ref, type_id(fc1.ref, rec1, .input = in1).unwrap());
+    let id_r2 = term_u128_value(fc2.ref, type_id(fc2.ref, rec2, .input = in2).unwrap());
+    std.panic.assert(id_r1 != 0u128);
+    std.panic.assert_eq(id_r1, id_r2);
+}
+
+test reflect_unary_span_selectors_14_16_17_18_20 {
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let src =
+        "pub struct Span { file: str, start: u64, end: u64, exp: u32, } "
+        "pub struct Widget { a: u32, b: bool, } "
+        "pub enum Event { ping, click(u32, u64), }";
+    let hir = expr_tests.frontend(src, fc.ref.strings);
+    var input = UnitInput.new(hir.ref, ingest.ingest_file(fc.ref, hir.ref)).unwrap();
+    input.module_name = fc.ref.strings.intern("demo.ui").unwrap();
+    var pt = PerThread<fc.ref>.new(0u16);
+    infra_tests.register(input, pt.ref);
+
+    let span_decl = infra_tests.find(fc.ref, input, "Span");
+    let span_ty = fc.ref.pool.alloc_term(RawTermTag.nominal_nullary, span_decl.raw_u32());
+    let widget_decl = infra_tests.find(fc.ref, input, "Widget");
+    let widget_ty = fc.ref.pool.alloc_term(RawTermTag.nominal_nullary, widget_decl.raw_u32());
+    let event_decl = infra_tests.find(fc.ref, input, "Event");
+    let event_ty = fc.ref.pool.alloc_term(RawTermTag.nominal_nullary, event_decl.raw_u32());
+    let fa = fc.ref.strings.intern("x").unwrap();
+    let fb = fc.ref.strings.intern("y").unwrap();
+    let rec_ty = fc.ref.pool.intern(
+        RawTermTag.record,
+        0u32,
+        [2u32, fa.raw_u32(), TermId.ty_u32.raw_u32(), fb.raw_u32(), TermId.ty_bool.raw_u32()].as_slice(),
+    );
+    let op = RawOp.reflect_unary.code();
+
+    -- 14: StructFieldSpans
+    let r14 = query(pt.ref, op, 14u32, widget_ty, span_ty.raw_u32(), u32.MAX, input);
+    let .items(w_spans) = r14 else { std.panic.panic("expected StructFieldSpans items"); }
+    std.panic.assert_eq(w_spans.len(), 2usize);
+
+    -- 16: RecordFieldSpans (valid on record, rejected on non-record)
+    let r16 = query(pt.ref, op, 16u32, rec_ty, span_ty.raw_u32(), u32.MAX, input);
+    let .items(rec_spans) = r16 else { std.panic.panic("expected RecordFieldSpans items"); }
+    std.panic.assert_eq(rec_spans.len(), 2usize);
+    let r16_bad = query(pt.ref, op, 16u32, widget_ty, span_ty.raw_u32(), u32.MAX, input);
+    std.panic.assert(r16_bad matches .failed(_));
+
+    -- 17: DeclarationSpan (both nominal Span and raw (start, end) tuple when key == u32.MAX)
+    let r17 = query(pt.ref, op, 17u32, widget_ty, span_ty.raw_u32(), u32.MAX, input);
+    std.panic.assert(r17 matches .ready(_));
+    let r17_tup = query(pt.ref, op, 17u32, widget_ty, u32.MAX, u32.MAX, input);
+    std.panic.assert(r17_tup matches .ready(_));
+
+    -- 18: EnumVariantSpans
+    let r18 = query(pt.ref, op, 18u32, event_ty, span_ty.raw_u32(), u32.MAX, input);
+    let .items(ev_spans) = r18 else { std.panic.panic("expected EnumVariantSpans items"); }
+    std.panic.assert_eq(ev_spans.len(), 2usize);
+
+    -- 20: EnumVariantFieldSpans
+    let r20 = query(pt.ref, op, 20u32, event_ty, span_ty.raw_u32(), u32.MAX, input);
+    let .groups(evf_spans) = r20 else { std.panic.panic("expected EnumVariantFieldSpans groups"); }
+    std.panic.assert_eq(evf_spans.len(), 2usize);
+    std.panic.assert_eq(evf_spans[0usize].len(), 0usize);
+    std.panic.assert_eq(evf_spans[1usize].len(), 2usize);
 }

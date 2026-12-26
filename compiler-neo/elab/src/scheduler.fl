@@ -268,15 +268,30 @@ impl LocalScheduler {
             self.pools.push(pool);
         }
         let result = run_goal_step(self.pool(), entry);
-        self.park(result)!;
-        self.progress()
+        self.park(result)! {
+            err => {
+                self.cancel();
+                return error err;
+            },
+        }
+        self.progress()! {
+            err => {
+                self.cancel();
+                return error err;
+            },
+        }
     }
 
     fn notify(*self, key: WaitKey, failed: bool) -> !ScheduleErr void {
         self.spend()!;
         let generation = self.generation(key) + 1u64;
         self.publications.push(Publication { key: key, generation: generation, failed: failed });
-        self.progress()
+        self.progress()! {
+            err => {
+                self.cancel();
+                return error err;
+            },
+        }
     }
 
     pub fn publish(*self, key: WaitKey) -> !ScheduleErr void

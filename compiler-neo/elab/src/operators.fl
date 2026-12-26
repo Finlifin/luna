@@ -452,6 +452,85 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
         fc.pool.try_instantiate(TypeRef.with_env(repr, t.env), args.as_slice()).unwrap()
     }
 
+    -- Enforce DR-0021 representation visibility and `Linear`/`Drop` safety on
+    -- direct `newtype` wrap/unwrap (`Underlying <-> Newtype`):
+    -- - `newtype Name = Underlying` keeps representation private to its defining
+    --   module subtree unless declared `= pub Underlying` (`repr_visibility == .public`).
+    -- - `Linear` newtypes allow representation conversion ONLY inside their defining module subtree.
+    -- - `Drop` newtypes forbid unwrapping via `.as(Underlying)` in safe code.
+    fn check_newtype_repr_access(*self, nt_ty: TypeRef, is_unwrap: bool) -> !ElabErr void {
+        let nt_decl? = self.nominal(nt_ty.core) else { return; }
+        let def_file? = self.input.*.for_decl(nt_decl) else { return; }
+        let nt_owner? = def_file.owner(nt_decl) else { return; }
+        return while nt_owner.item_tag != .newtype_def;
+
+        let caller_id = self.source_owner();
+        let caller_file? = self.input.*.for_decl(caller_id) else { return; }
+        let caller_owner? = caller_file.owner(caller_id) else { return; }
+
+        let same_pkg = def_file.hir.pkg.* == caller_file.hir.pkg.*;
+        var in_defining_mod = same_pkg and nt_owner.module == caller_owner.module;
+        if same_pkg and not in_defining_mod {
+            if def_file.module_name is def_m? do {
+                if caller_file.module_name is call_m? do {
+                    in_defining_mod = patterns.module_path_matches(
+                        fc.strings.get(call_m).unwrap_or(""),
+                        fc.strings.get(def_m).unwrap_or(""),
+                        true,
+                    );
+                }
+            }
+        }
+        let in_strategy = caller_owner.template_module.is_some()
+            and caller_file.hir.strategy_pkg.* == def_file.hir.pkg.*
+            and (nt_owner.repr_visibility == .package or caller_owner.template_module == nt_owner.module);
+        let repr_visible = nt_owner.repr_visibility match {
+            .public => true,
+            .package => same_pkg or in_strategy,
+            .private_vis => in_defining_mod or in_strategy,
+        }
+
+        let u = self.unit.*;
+        var is_linear = false;
+        var has_custom_drop = false;
+        if
+            luna_resolution
+                .classify_resource_traits(
+                    self.pt.*,
+                    nt_ty,
+                    u.overlay,
+                    u.inf,
+                    u.ptc,
+                    .include_sync_markers = false,
+                ) is traits!
+        do {
+            is_linear = traits.is_linear;
+            has_custom_drop = traits.has_custom_drop;
+        }
+        let nt_name = fc.strings.get(nt_owner.name).unwrap_or("_");
+        if is_linear and not in_defining_mod {
+            let msg = std.fmt.format(
+                "cannot convert `Linear` newtype `{}` across module boundaries; use its defining module's interface",
+                nt_name,
+            );
+            return error self.reject(.InvalidExpression, luna_base.diag_codes.E2271, msg.as_str());
+        }
+        if not repr_visible {
+            let msg = std.fmt.format(
+                "representation of newtype `{}` is private to its defining module; declare `= pub ...` to expose transparent `.as(...)` conversion",
+                nt_name,
+            );
+            return error self.reject(.InvalidExpression, luna_base.diag_codes.E2271, msg.as_str());
+        }
+        if is_unwrap and has_custom_drop and not self.unsafe_access() {
+            let msg = std.fmt.format(
+                "cannot unwrap `Drop` newtype `{}` with `.as(...)` in safe code without running `Drop.drop`",
+                nt_name,
+            );
+            return error self.reject(.InvalidExpression, luna_base.diag_codes.E2269, msg.as_str());
+        }
+    }
+
     -- Negation and conditional branches whose leaves are untyped literals
     -- participate in bidirectional numeric inference for binary operators.
     fn contextual_literal_depth(*self, id: HirNodeId, depth: u32) -> bool {
@@ -639,8 +718,14 @@ impl:operators Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPhase: Typ
 
             if not self.allows_scalar_cast(src, true)! or not (self.allows_scalar_cast(t, false)!) {
                 let source = self.value_type(value);
-                return error ElabErr.TypeMismatch while self.representation(source)! != target
-                    and self.representation(target)! != source;
+                let unwrap_ok = self.representation(source)! == target;
+                let wrap_ok = self.representation(target)! == source;
+                return error ElabErr.TypeMismatch while not unwrap_ok and not wrap_ok;
+                if unwrap_ok {
+                    self.check_newtype_repr_access(source, true)!;
+                } else {
+                    self.check_newtype_repr_access(target, false)!;
+                }
                 return self.emit(n, RawOp.unary_conv, pack_sub(6u8, value.raw_u32()), target);
             }
 
@@ -1728,4 +1813,36 @@ test pointer_casts_distinguish_the_target_runtime_origin {
     code = 0u16;
     std.panic.assert(expr_tests.program(wrong.as_str(), code.ref).is_err());
     std.panic.assert_eq(code, luna_base.diag_codes.E2263.number);
+}
+
+test newtype_repr_visibility_allows_pub_repr_and_rejects_private_cross_module {
+    var code = 0u16;
+    let pub_ok =
+        "mod defs { pub newtype PublicNum = pub i64; } "
+        "fn run(x: i64) -> i64 { let n = x.as(defs.PublicNum); n.as(i64) }";
+    let _ = expr_tests.program(pub_ok, code.ref)! {
+        err => std.panic.panic("pub newtype = pub T cast rejected {} {}", code, err'tag_name),
+    }
+
+    code = 0u16;
+    let priv_bad =
+        "mod defs { pub newtype SecretNum = i64; } "
+        "fn run(x: i64) -> defs.SecretNum { x.as(defs.SecretNum) }";
+    std.panic.assert(expr_tests.program(priv_bad, code.ref).is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2271.number);
+
+    code = 0u16;
+    let priv_unwrap_bad =
+        "mod defs { pub newtype SecretNum = i64; } "
+        "fn run(x: defs.SecretNum) -> i64 { x.as(i64) }";
+    std.panic.assert(expr_tests.program(priv_unwrap_bad, code.ref).is_err());
+    std.panic.assert_eq(code, luna_base.diag_codes.E2271.number);
+
+    code = 0u16;
+    let same_mod_ok =
+        "pub newtype SecretNum = i64; "
+        "fn run(x: i64) -> i64 { let n = x.as(SecretNum); n.as(i64) }";
+    let _ = expr_tests.program(same_mod_ok, code.ref)! {
+        err => std.panic.panic("same-module private newtype cast rejected {} {}", code, err'tag_name),
+    }
 }

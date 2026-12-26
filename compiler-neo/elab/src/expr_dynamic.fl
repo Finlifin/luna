@@ -64,6 +64,7 @@ impl:dynamic_dispatch Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPha
         }
 
         let slot = self.unit.*.body.body.witnesses_slice().len().as(u32);
+        self.check_object_safe(iface)!;
         let record? = self.trial_method(subject, iface, arguments.as_slice(), true)! else {
             return error self
                 .reject(
@@ -86,6 +87,109 @@ impl:dynamic_dispatch Expressions<fc, OwnerPhase> where quote fc: *Fcu, OwnerPha
                 BodyOperand.word(0u32),
             ];
         self.packet(n, RawOp.dyn_cast, .expr(value), words.as_slice(), out)
+    }
+
+    fn check_object_safe(*self, iface: DeclId) -> !ElabErr void {
+        let hidden = fc.pool.alloc_term(RawTermTag.rigid_type, iface.raw_u32());
+        var members = Vec<DeclId>.new();
+        if self.input.*.for_decl(iface) is scope? do {
+            if scope.owner(iface) is owner? do {
+                let root = scope.hir.node(owner.node).unwrap();
+                for i in 0usize..root.children.len_usize() {
+                    let cid = scope.hir.child(owner.node, i).unwrap();
+                    let .item(local_decl) = scope.hir.element(cid).unwrap() else { continue; }
+                    let entry = scope.hir.owner(local_decl).unwrap();
+                    continue while not (entry.item_tag matches .fn_decl or .fn_def);
+                    continue while entry.modifiers.is_spec or entry.modifiers.is_comptime;
+                    if scope.decl(local_decl.index()) is rel? do {
+                        members.push(rel);
+                    }
+                }
+            }
+        } else {
+            let meta = fc.metadata(iface)! {
+                _ => return error ElabErr.InvalidType,
+            }
+            for i in 0usize..meta.associated.len_usize() {
+                if fc.associated(iface, i) is m! do {
+                    let md = fc.metadata(m)! {
+                        _ => continue,
+                    }
+                    continue while md.is_spec or md.comptime_phase;
+                    if self.signature(m) is sig_ty! do {
+                        if self.callable(sig_ty).is_some() {
+                            members.push(m);
+                        }
+                    }
+                }
+            }
+        }
+
+        let trait_name = fc.metadata(iface) match {
+            m! => fc.strings.get(m.name).unwrap_or("_"),
+            error _ => "_",
+        }
+        for i in 0usize..members.len() {
+            let member = members.get(i).unwrap();
+            let member_name = fc.metadata(member) match {
+                m! => fc.strings.get(m.name).unwrap_or("_"),
+                error _ => "_",
+            }
+            let has_binder = self.member_binder(member)!;
+            if has_binder {
+                let msg = std.fmt.format(
+                    "trait `{}` is not object-safe: method `{}` has generic parameters",
+                    trait_name,
+                    member_name,
+                );
+                return error self.reject(.InvalidType, luna_base.diag_codes.E2237, msg.as_str());
+            }
+            let sig = self.callable(self.signature(member)!).ok_or(ElabErr.InvalidType)!;
+            let count = fc.pool.extra_word(sig, 1usize).unwrap().as(usize);
+            if count == 0usize {
+                let msg = std.fmt.format(
+                    "trait `{}` is not object-safe: method `{}` has no `self` receiver",
+                    trait_name,
+                    member_name,
+                );
+                return error self.reject(.InvalidType, luna_base.diag_codes.E2237, msg.as_str());
+            }
+            let first = self.signature_term(sig, 2usize)!;
+            let ptr_self = if self.pointee(ty(first)) is pt? do { pt.core == hidden } else { false }
+            let is_self_recv = first == hidden or ptr_self;
+            if not is_self_recv {
+                let msg = std.fmt.format(
+                    "trait `{}` is not object-safe: method `{}` first parameter is not `self` or `*self`",
+                    trait_name,
+                    member_name,
+                );
+                return error self.reject(.InvalidType, luna_base.diag_codes.E2237, msg.as_str());
+            }
+            let result = self.signature_term(sig, 0usize)!;
+            self.exposed_domain(result, hidden, 0u32)! {
+                _ => {
+                    let msg = std.fmt.format(
+                        "trait `{}` is not object-safe: method `{}` mentions `Self` in its return type",
+                        trait_name,
+                        member_name,
+                    );
+                    return error self.reject(.InvalidType, luna_base.diag_codes.E2237, msg.as_str());
+                },
+            }
+            for p in 1usize..count {
+                let formal = self.signature_term(sig, 2usize + p)!;
+                self.exposed_domain(formal, hidden, 0u32)! {
+                    _ => {
+                        let msg = std.fmt.format(
+                            "trait `{}` is not object-safe: method `{}` mentions `Self` in a non-receiver parameter",
+                            trait_name,
+                            member_name,
+                        );
+                        return error self.reject(.InvalidType, luna_base.diag_codes.E2237, msg.as_str());
+                    },
+                }
+            }
+        }
     }
 
     fn exposed_domain(*self, t: TermId, hidden: TermId, depth: u32) -> !ElabErr void {
@@ -217,4 +321,38 @@ test dynamic_borrow_selects_once_and_dispatches_by_the_declared_interface {
                 code.ref,
             );
     std.panic.assert(absent matches error ElabErr.InvalidCall);
+}
+
+test eager_object_safety_rejects_non_object_safe_traits_at_dyn_cast {
+    var code = 0u16;
+    let generic_method =
+        "trait Bad { fn map(*self, x: T) -> T where T; } "
+        "struct S {} impl Bad for S { fn map(*self, x: T) -> T where T { x } } "
+        "fn run(x: *S) -> *dyn Bad { x.dyn(Bad) }";
+    std.panic.assert(expr_tests.program(generic_method, code.ref) matches error ElabErr.InvalidType);
+    std.panic.assert_eq(code, luna_base.diag_codes.E2237.number);
+
+    code = 0u16;
+    let no_self =
+        "trait Bad { fn make() -> u32; } "
+        "struct S {} impl Bad for S { fn make() -> u32 { 1u32 } } "
+        "fn run(x: *S) -> *dyn Bad { x.dyn(Bad) }";
+    std.panic.assert(expr_tests.program(no_self, code.ref) matches error ElabErr.InvalidType);
+    std.panic.assert_eq(code, luna_base.diag_codes.E2237.number);
+
+    code = 0u16;
+    let returns_self =
+        "trait Bad { fn dup(*self) -> Self; } "
+        "struct S {} impl Bad for S { fn dup(*self) -> S { S {} } } "
+        "fn run(x: *S) -> *dyn Bad { x.dyn(Bad) }";
+    std.panic.assert(expr_tests.program(returns_self, code.ref) matches error ElabErr.InvalidType);
+    std.panic.assert_eq(code, luna_base.diag_codes.E2237.number);
+
+    code = 0u16;
+    let takes_other_self =
+        "trait Bad { fn same(*self, other: *Self) -> bool; } "
+        "struct S {} impl Bad for S { fn same(*self, other: *S) -> bool { let _ = other; true } } "
+        "fn run(x: *S) -> *dyn Bad { x.dyn(Bad) }";
+    std.panic.assert(expr_tests.program(takes_other_self, code.ref) matches error ElabErr.InvalidType);
+    std.panic.assert_eq(code, luna_base.diag_codes.E2237.number);
 }

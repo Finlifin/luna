@@ -859,7 +859,65 @@ fn associated_slots(
 fn local_at_mount(b: *Binder, decl: DeclId) -> bool {
     let source? = b.fc.*.decls.source(decl) else { return false; }
     let hir = b.input.hir.*;
-    source.pkg == hir.pkg.* and hir.allows_mount(b.owner.*, source.owner.module)
+    return false while source.pkg != hir.pkg.*;
+    return true while b.owner.mount_scopes.len() == 0u32;
+    hir.allows_mount(b.owner.*, source.owner.module)
+}
+
+fn is_builtin_type_head(pool: *luna_pool.SemanticPool, term: TermId) -> bool {
+    var cur = term;
+    for _ in 0usize..16usize {
+        let tag = pool.tag_of(cur);
+        if tag == RawTermTag.refinement {
+            let inner? = TermId.from_raw(pool.extra_word(cur, 0usize).unwrap_or(u32.MAX)) else {
+                return false;
+            }
+            cur = inner;
+            continue;
+        }
+        return tag
+            matches .primitive
+            or .primitive_bitvec
+            or .pointer
+            or .optional
+            or .error_qualified
+            or .deferred_error_result
+            or .effect_qualified
+            or .record
+            or .function
+            or .comptime_function
+            or .unsafe_function
+            or .pure_function
+            or .nf_function
+            or .nf_function_collected
+            or .closure_qualified
+            or .contextual_closure
+            or .contextual_code
+            or .code_pattern
+            or .lift_op;
+    }
+    false
+}
+
+fn is_builtin_target_type(b: *Binder, subject: TermId) -> bool {
+    let fc = b.fc.*;
+    return true while is_builtin_type_head(fc.pool, subject);
+    let head? = luna_resolution.nominal_head(fc, subject) else { return false; }
+    if fc.decls.source(head) is src? do {
+        return ingest.trusted(b.input.*, src.pkg);
+    }
+    if fc.upstream(head) is img? do {
+        return b.input.*.sysroot_count != 0usize
+            and img.image_idx.*.as(usize) < b.input.*.sysroot_count;
+    }
+    false
+}
+
+fn is_block_local_impl(b: *Binder) -> bool {
+    let local? = b.owner.lexical_parent else { return false; }
+    let parent_id? = b.input.*.relocate(local.*) else { return false; }
+    let parent? = b.input.*.owner(parent_id) else { return false; }
+    parent.item_tag != .mod_def
 }
 
 -- For a foreign trait, search the exposed structure in source order.
@@ -903,22 +961,28 @@ fn valid_mount(b: *Binder, subject: TermId, trait_id: DeclId, args: Slice<TermId
         return false while head != expected;
     }
 
+    let builtin_exempt =
+        ingest.trusted(b.input.*, b.input.hir.*.pkg.*) and is_builtin_target_type(b, subject);
+
     if row.item_tag == .impl_def {
+        return true while builtin_exempt;
         if head is decl? do {
             return local_at_mount(b, decl);
         }
-        return ingest.trusted(b.input.*, b.input.hir.*.pkg.*);
+        return false;
     }
 
     if b.fc.*.decls.source(trait_id) is iface? do {
         if iface.pkg == b.input.hir.*.pkg.* {
-            if local_at_mount(b, trait_id) {
-                return true;
+            return true while local_at_mount(b, trait_id);
+            return true while builtin_exempt;
+            if head is decl? do {
+                return true while local_at_mount(b, decl);
             }
-            let decl? = head else { return false; }
-            return local_at_mount(b, decl);
         }
     }
+
+    return true while builtin_exempt;
 
     var budget = 65536u32;
     if local_identity(b, subject, 0u32, 0u32, budget.ref) is result? do {
@@ -992,7 +1056,7 @@ fn entry_for(
         trait_head(b, edge, arguments.ref, .subject = subject)!
     }
 
-    if row.mount_scopes.len() != 0u32 {
+    if not is_block_local_impl(b) {
         return error ElabErr.InvalidDeclaration while not valid_mount(
             b,
             subject,
@@ -1813,4 +1877,99 @@ test associated_type_family_match_fn_equates_direct_return_in_impl_method {
         err => std.panic.panic("match-fn assoc family direct return failed {} {}", code, err'tag_name),
     }
     std.panic.assert_eq(code, 0u16);
+}
+
+test orphan_rule_checks_unmounted_impls_and_6builtin_exemption_symmetry {
+    -- Verify SND-4:
+    -- 1. Unmounted orphan impls (`mount_scopes.len() == 0`) are checked and rejected
+    --    for user packages implementing foreign trait on foreign type or builtin type,
+    --    and for user inherent impl on builtin type.
+    -- 2. Trusted 6-builtin packages (`pkg < sysroot_count`) are exempted for BOTH
+    --    inherent impls AND trait impls on builtin target types (primitives & builtin
+    --    nominals), but NOT on user-package non-builtin target types.
+    let target = luna_base.TargetSpec.host_x86_64_linux();
+    var fc = luna_fcu.Fcu.new(target);
+
+    -- Package 0 (builtin), Package 1 (std - trusted), Package 2 (user_a), Package 3 (user_b).
+    let s_builtin = fc.ref.strings.intern("builtin").unwrap();
+    let s_std = fc.ref.strings.intern("std").unwrap();
+    let s_user_a = fc.ref.strings.intern("user_a").unwrap();
+    let s_user_b = fc.ref.strings.intern("user_b").unwrap();
+    let pkg_names = [s_builtin, s_std, s_user_a, s_user_b];
+
+    let hir_b = expr_tests.frontend("pub trait CoreEq {} pub struct BuiltinBox {}", fc.ref.strings);
+    var hir_b_mut = hir_b;
+    hir_b_mut.pkg = luna_base.PackageId.new(0u16).unwrap();
+
+    let hir_ua = expr_tests.frontend("pub trait UserTrait {} pub struct UserType {}", fc.ref.strings);
+    var hir_ua_mut = hir_ua;
+    hir_ua_mut.pkg = luna_base.PackageId.new(2u16).unwrap();
+
+    let rb = ingest.ingest_file(fc.ref, hir_b_mut.ref);
+    let rua = ingest.ingest_file(fc.ref, hir_ua_mut.ref);
+
+    let core_eq_id = luna_base.DeclId.new(rb.start()).unwrap();
+    let builtin_box_id = luna_base.DeclId.new(rb.start() + 1u32).unwrap();
+    let user_trait_id = luna_base.DeclId.new(rua.start()).unwrap();
+    let user_type_id = luna_base.DeclId.new(rua.start() + 1u32).unwrap();
+
+    let core_eq_ty = fc.ref.pool.alloc_term(RawTermTag.nominal_nullary, core_eq_id.raw_u32());
+    let builtin_box_ty = fc.ref.pool.alloc_term(RawTermTag.nominal_nullary, builtin_box_id.raw_u32());
+    let user_type_ty = fc.ref.pool.alloc_term(RawTermTag.nominal_nullary, user_type_id.raw_u32());
+    let _ = core_eq_ty;
+
+    -- Helper file in package 1 (`std`, trusted builtin package) with an unmounted impl block.
+    let hir_std = expr_tests.frontend("pub struct LocalStd {} impl LocalStd {} impl CoreEq for u32 {}", fc.ref.strings);
+    var hir_std_mut = hir_std;
+    hir_std_mut.pkg = luna_base.PackageId.new(1u16).unwrap();
+    let rstd = ingest.ingest_file(fc.ref, hir_std_mut.ref);
+
+    -- Helper file in package 3 (`user_b`, non-trusted user package) with unmounted impl blocks.
+    let hir_ub = expr_tests.frontend("pub struct LocalB {} impl LocalB {} impl CoreEq for u32 {}", fc.ref.strings);
+    var hir_ub_mut = hir_ub;
+    hir_ub_mut.pkg = luna_base.PackageId.new(3u16).unwrap();
+    let rub = ingest.ingest_file(fc.ref, hir_ub_mut.ref);
+
+    let local_b_id = luna_base.DeclId.new(rub.start()).unwrap();
+    let local_b_ty = fc.ref.pool.alloc_term(RawTermTag.nominal_nullary, local_b_id.raw_u32());
+
+    var std_in = UnitInput.new(hir_std_mut.ref, rstd).unwrap();
+    std_in.sysroot_count = 2usize;
+    std_in.package_names = pkg_names.as_slice();
+
+    var ub_in = UnitInput.new(hir_ub_mut.ref, rub).unwrap();
+    ub_in.sysroot_count = 2usize;
+    ub_in.package_names = pkg_names.as_slice();
+
+    let std_inh_decl = std_in.decl(1usize).unwrap();
+    let std_trait_decl = std_in.decl(2usize).unwrap();
+    let ub_inh_decl = ub_in.decl(1usize).unwrap();
+    let ub_trait_decl = ub_in.decl(2usize).unwrap();
+
+    -- 1. Trusted `std` package: BOTH inherent impl AND trait impl on builtin types pass.
+    var b_std_inh = Binder.open(fc.ref, std_in, std_inh_decl).unwrap();
+    std.panic.assert(valid_mount(b_std_inh.ref, TermId.ty_u32, std_inh_decl, Slice<TermId>.empty()));
+    std.panic.assert(valid_mount(b_std_inh.ref, builtin_box_ty, std_inh_decl, Slice<TermId>.empty()));
+    -- Non-builtin target (`UserType`) is NOT exempted even in `std`.
+    std.panic.assert(not valid_mount(b_std_inh.ref, user_type_ty, std_inh_decl, Slice<TermId>.empty()));
+
+    var b_std_tr = Binder.open(fc.ref, std_in, std_trait_decl).unwrap();
+    std.panic.assert(valid_mount(b_std_tr.ref, TermId.ty_u32, core_eq_id, Slice<TermId>.empty()));
+    std.panic.assert(valid_mount(b_std_tr.ref, builtin_box_ty, core_eq_id, Slice<TermId>.empty()));
+    -- `std` implementing foreign trait for user type MUST be rejected.
+    std.panic.assert(not valid_mount(b_std_tr.ref, user_type_ty, user_trait_id, Slice<TermId>.empty()));
+
+    -- 2. User package `user_b`: unmounted orphan impls MUST be rejected, local impls allowed.
+    var b_ub_inh = Binder.open(fc.ref, ub_in, ub_inh_decl).unwrap();
+    std.panic.assert(valid_mount(b_ub_inh.ref, local_b_ty, ub_inh_decl, Slice<TermId>.empty()));
+    std.panic.assert(not valid_mount(b_ub_inh.ref, TermId.ty_u32, ub_inh_decl, Slice<TermId>.empty()));
+    std.panic.assert(not valid_mount(b_ub_inh.ref, user_type_ty, ub_inh_decl, Slice<TermId>.empty()));
+
+    var b_ub_tr = Binder.open(fc.ref, ub_in, ub_trait_decl).unwrap();
+    std.panic.assert(valid_mount(b_ub_tr.ref, local_b_ty, core_eq_id, Slice<TermId>.empty()));
+    std.panic.assert(not valid_mount(b_ub_tr.ref, TermId.ty_u32, core_eq_id, Slice<TermId>.empty()));
+    std.panic.assert(not valid_mount(b_ub_tr.ref, user_type_ty, core_eq_id, Slice<TermId>.empty()));
+    std.panic.assert(not valid_mount(b_ub_tr.ref, builtin_box_ty, core_eq_id, Slice<TermId>.empty()));
+    -- Foreign trait with local type arg is allowed by ordered local identity.
+    std.panic.assert(valid_mount(b_ub_tr.ref, TermId.ty_u32, user_trait_id, [local_b_ty].as_slice()));
 }
