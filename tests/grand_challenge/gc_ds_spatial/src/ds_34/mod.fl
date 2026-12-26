@@ -1,0 +1,602 @@
+pub use suite.{EXPECTED, run}
+use soa_kit.{SoaRecord, SoaVec}
+use std.mem.alloc_effect;
+use std.prelude.*;
+use std.simd.Simd;
+pub use nearest.{Neighbors, on_neighbor}
+
+pub struct Box2 {
+    pub x0: i32,
+    pub y0: i32,
+    pub x1: i32,
+    pub y1: i32,
+}
+
+derive Clone, Copy, Eq for Box2;
+
+pub struct Ray2 {
+    pub x: f64,
+    pub y: f64,
+    pub dx: f64,
+    pub dy: f64,
+}
+
+derive Clone, Copy for Ray2;
+
+const EMPTY: Box2 = Box2 { x0: 0i32, y0: 0i32, x1: 0i32, y1: 0i32 }
+const BOUND: i32 = 4194303i32;
+
+impl Box2 {
+    fn valid(self) -> bool {
+        self.x0 <= self.x1 and self.y0 <= self.y1 and self.x0 >= -BOUND and self.y0 >= -BOUND and self.x1 <= BOUND and self.y1 <= BOUND
+    }
+
+    fn joined(self, b: Self) -> Self {
+        Self { x0: self.x0.min(b.x0), x1: self.x1.max(b.x1), y0: self.y0.min(b.y0), y1: self.y1.max(b.y1) }
+    }
+
+    fn width(self) -> f64 = (self.x1 - self.x0).as(f64);
+    fn height(self) -> f64 = (self.y1 - self.y0).as(f64);
+    fn area(self) -> f64 = self.width() * self.height();
+
+    fn overlap(self, b: Self) -> f64 {
+        let w = (self.x1.min(b.x1) - self.x0.max(b.x0)).max(0i32);
+        let h = (self.y1.min(b.y1) - self.y0.max(b.y0)).max(0i32);
+        w.as(f64) * h.as(f64)
+    }
+
+    fn distance(self, x: f64, y: f64) -> f64 {
+        let u = (self.x0.as(f64) - x).max(x - self.x1.as(f64)).max(0.0f64);
+        let v = (self.y0.as(f64) - y).max(y - self.y1.as(f64)).max(0.0f64);
+        u * u + v * v
+    }
+
+    fn hit(self, ray: Ray2) -> ?f64 {
+        var lo = 0.0f64;
+        var hi = 1.0e300f64;
+        if ray.dx == 0.0f64 {
+            return null while ray.x < self.x0.as(f64) or ray.x > self.x1.as(f64);
+        } else {
+            let a = (self.x0.as(f64) - ray.x) / ray.dx;
+            let b = (self.x1.as(f64) - ray.x) / ray.dx;
+            lo = lo.max(a.min(b));
+            hi = hi.min(a.max(b));
+        }
+        if ray.dy == 0.0f64 {
+            return null while ray.y < self.y0.as(f64) or ray.y > self.y1.as(f64);
+        } else {
+            let a = (self.y0.as(f64) - ray.y) / ray.dy;
+            let b = (self.y1.as(f64) - ray.y) / ray.dy;
+            lo = lo.max(a.min(b));
+            hi = hi.min(a.max(b));
+        }
+        if lo <= hi { lo } else { null }
+    }
+
+    fn coordinate(self, key: usize) -> i32 {
+        key match {
+            0usize => self.x0,
+            1usize => self.x1,
+            2usize => self.y0,
+            _ => self.y1,
+        }
+    }
+
+    pub fn hilbert(self) -> ?u64 {
+        return null while not self.valid();
+        let u = (self.x0 + self.x1).as(i64) + 8388608i64;
+        let v = (self.y0 + self.y1).as(i64) + 8388608i64;
+        var x = (u.as(u32) * 256u32)'bitvec;
+        var y = (v.as(u32) * 256u32)'bitvec;
+        var index = BitVec<64>.zero();
+        var i = 32usize;
+        while i > 0usize {
+            i -= 1usize;
+            let rx = x[i];
+            let ry = y[i];
+            index[2usize * i + 1usize] = rx;
+            if rx == ry {
+                index[2usize * i] = 0;
+            } else {
+                index[2usize * i] = 1;
+            }
+            if ry == 0 {
+                if rx == 1 {
+                    x = not x;
+                    y = not y;
+                }
+                let old = x;
+                x = y;
+                y = old;
+            }
+        }
+        index.as(u64)
+    }
+}
+
+struct Entry {
+    bounds: Box2,
+    id: usize,
+    leaf: bool,
+}
+
+derive Clone, Copy for Entry;
+
+enum Class {
+    item,
+    branch,
+}
+
+derive Clone, Copy, Eq for Class;
+pure comptime fn Projection(tag: Symbol) -> Type = usize;
+
+impl VariantPatternView for Entry {
+    assoc Tag: Type = Class;
+    assoc View: pure comptime fn(Symbol) -> Type = Projection;
+
+    fn variant_pattern_view_tag(*self) -> Class = if self.leaf.* { .item } else { .branch }
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) = self.id.*;
+}
+
+-- Both projections observe a snapshot, never a live slot during a split.
+unsafe impl StableVariantPatternView for Entry {}
+
+const NONE: Entry = Entry { bounds: EMPTY, id: 0usize, leaf: true }
+
+struct Page {
+    level: usize,
+    count: usize,
+}
+
+derive Clone, Copy, SoaRecord for Page;
+
+struct Pending {
+    entry: Entry,
+    level: usize,
+}
+
+derive Clone, Copy for Pending;
+
+struct Group {
+    data: Array<Entry, 5>,
+}
+
+derive Clone, Copy for Group;
+
+impl Group {
+    fn sort(*self, key: usize) {
+        for i in 1usize..5usize {
+            var j = i;
+            let item = self.data[i].*;
+            while j > 0usize and self.data[j - 1usize].bounds.*.coordinate(key) > item.bounds.coordinate(key) {
+                self.data[j].* = self.data[j - 1usize].*;
+                j -= 1usize;
+            }
+            self.data[j].* = item;
+        }
+    }
+
+    fn range(*self, lo: usize, end: usize) -> Box2 {
+        var b = self.data[lo].bounds.*;
+        for i in (lo + 1usize)..end {
+            b = b.joined(self.data[i].bounds.*);
+        }
+        b
+    }
+
+    fn split(*self) -> usize {
+        var selected = 0usize;
+        var score = 1.0e300f64;
+        for axis in 0usize..2usize {
+            var cost = 0.0f64;
+            for order in 0usize..2usize {
+                self.sort(axis * 2usize + order);
+                for k in 2usize..4usize {
+                    let a = self.range(0usize, k);
+                    let b = self.range(k, 5usize);
+                    cost += a.width() + a.height() + b.width() + b.height();
+                }
+            }
+            if cost < score {
+                score = cost;
+                selected = axis;
+            }
+        }
+        var overlap = 1.0e300f64;
+        var area = 1.0e300f64;
+        var cut = 2usize;
+        var key = 0usize;
+        for order in 0usize..2usize {
+            self.sort(selected * 2usize + order);
+            for k in 2usize..4usize {
+                let a = self.range(0usize, k);
+                let b = self.range(k, 5usize);
+                let cross = a.overlap(b);
+                let total = a.area() + b.area();
+                if cross < overlap or (cross == overlap and total < area) {
+                    cut = k;
+                    overlap = cross;
+                    area = total;
+                    key = selected * 2usize + order;
+                }
+            }
+        }
+        self.sort(key);
+        cut
+    }
+}
+
+typealias Four = Simd<f32, 4>;
+
+fn coords(entries: Slice<Entry>, key: usize) -> Four {
+    let v = Array<f32, 4>.from_repeat(0.0f32);
+    for i in 0usize..4usize {
+        v[i].* = entries[i].bounds.*.coordinate(key).as(f32);
+    }
+    Four.from_array(v)
+}
+
+fn growth(entries: Slice<Entry>, b: Box2) -> Array<f32, 4> {
+    let x0 = coords(entries, 0usize);
+    let x1 = coords(entries, 1usize);
+    let y0 = coords(entries, 2usize);
+    let y1 = coords(entries, 3usize);
+    let dx = x1.max(Four.splat(b.x1.as(f32))).sub(x0.min(Four.splat(b.x0.as(f32))));
+    let dy = y1.max(Four.splat(b.y1.as(f32))).sub(y0.min(Four.splat(b.y0.as(f32))));
+    dx.mul(dy).sub(x1.sub(x0).mul(y1.sub(y0))).to_array()
+}
+
+fn intersects(entries: Slice<Entry>, b: Box2) -> BitVec<64> {
+    let a = coords(entries, 0usize).le(Four.splat(b.x1.as(f32)));
+    let c = coords(entries, 1usize).ge(Four.splat(b.x0.as(f32)));
+    let d = coords(entries, 2usize).le(Four.splat(b.y1.as(f32)));
+    let e = coords(entries, 3usize).ge(Four.splat(b.y0.as(f32)));
+    a.to_bitmask()'bitvec and c.to_bitmask()'bitvec and d.to_bitmask()'bitvec and e.to_bitmask()'bitvec
+}
+
+pub struct RStar
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private pages: SoaVec<Page, .A = A, .allocator = allocator>,
+    private entries: Vec<Entry, .A = A, .allocator = allocator>,
+    private heap: Vec<nearest.Candidate, .A = A, .allocator = allocator>,
+    private root: usize,
+    private capacity: usize,
+    private size: usize,
+    private reinsertions: usize,
+}
+
+impl RStar<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn new(limit: usize) -> !DecideAllocErr(alloc) Self {
+        deliver_alloc<alloc>(Self.try_new(limit))
+    }
+
+    pub fn try_new(limit: usize) -> !AllocErr Self {
+        return error AllocErr.InvalidLayout while limit > 0x0FFF_FFFFusize;
+        let max_pages = limit + 2usize;
+        let pages = SoaVec<Page, .A = A, .allocator = alloc>.new();
+        pages.try_reserve(max_pages)!;
+        let entries = Vec<Entry, .A = A, .allocator = alloc>.try_with_capacity(4usize * max_pages)!;
+        let heap = Vec<nearest.Candidate, .A = A, .allocator = alloc>.try_with_capacity(limit + 1usize)!;
+        for i in 0usize..(limit + 1usize) {
+            heap.try_push(nearest.Candidate.empty())!;
+        }
+        let t = Self { pages: pages, entries: entries, heap: heap, root: 0usize, capacity: limit, size: 0usize, reinsertions: 0usize }
+        let _ = t.page(0usize);
+        t
+    }
+
+    fn page(*self, level: usize) -> usize {
+        let id = self.pages.len();
+        self.pages.try_push(Page { level: level, count: 0usize }).unwrap();
+        for i in 0usize..4usize {
+            self.entries.try_push(NONE).unwrap();
+        }
+        id
+    }
+
+    fn count(*self, id: usize) -> usize = self.pages.col_get(.count, id).unwrap();
+    fn level(*self, id: usize) -> usize = self.pages.col_get(.level, id).unwrap();
+    fn item(*self, id: usize, slot: usize) -> Entry = self.entries[4usize * id + slot].*;
+    pub fn len(*self) -> usize = self.size.*;
+    pub fn reinserts(*self) -> usize = self.reinsertions.*;
+
+    fn append(*self, id: usize, entry: Entry) {
+        let at = self.count(id);
+        self.entries[4usize * id + at].* = entry;
+        self.pages.col_ptr(.count, id).unwrap().* = at + 1usize;
+    }
+
+    fn bound(*self, id: usize) -> Entry {
+        var rect = self.item(id, 0usize).bounds;
+        for i in 1usize..self.count(id) {
+            rect = rect.joined(self.item(id, i).bounds);
+        }
+        Entry { bounds: rect, id: id, leaf: false }
+    }
+
+    fn choose(*self, id: usize, b: Box2) -> usize {
+        let data = self.entries.as_slice();
+        let extra = growth(data.subslice_from(4usize * id).unwrap(), b);
+        var chosen = 0usize;
+        var overlap = 1.0e300f64;
+        var best = 1.0e36f32;
+        var area = 1.0e300f64;
+        for i in 0usize..self.count(id) {
+            let box = self.item(id, i).bounds;
+            let expanded = box.joined(b);
+            var delta = 0.0f64;
+            if self.level(id) == 1usize {
+                for j in 0usize..self.count(id) {
+                    continue while i == j;
+                    let other = self.item(id, j).bounds;
+                    delta += expanded.overlap(other) - box.overlap(other);
+                }
+            }
+            if delta < overlap or (delta == overlap and (extra[i].* < best or (extra[i].* == best and box.area() < area))) {
+                chosen = i;
+                best = extra[i].*;
+                area = box.area();
+                overlap = delta;
+            }
+        }
+        chosen
+    }
+
+    fn overflow(*self, id: usize, extra: Entry, done: *BitVec<64>, pending: *Array<Pending, 64>, len: *usize) -> ?Entry {
+        if self.count(id) < 4usize {
+            self.append(id, extra);
+            return null;
+        }
+        let group = Group { data: Array<Entry, 5>.from_repeat(extra) }
+        for i in 0usize..4usize {
+            group.data[i].* = self.item(id, i);
+        }
+        let level = self.level(id);
+        if id != self.root.* and done.*[level] == 0 {
+            done.* = done.* or BitVec<64>.from_bit(level);
+            let b = group.range(0usize, 5usize);
+            var far = -1.0f64;
+            var index = 0usize;
+            for i in 0usize..5usize {
+                let e = group.data[i].bounds.*;
+                let x = (e.x0 + e.x1 - b.x0 - b.x1).as(f64);
+                let y = (e.y0 + e.y1 - b.y0 - b.y1).as(f64);
+                let score = x * x + y * y;
+                if score > far {
+                    far = score;
+                    index = i;
+                }
+            }
+            pending[len.*].* = Pending { level: level, entry: group.data[index].* }
+            len.* += 1usize;
+            self.reinsertions.* += 1usize;
+            if index < 4usize {
+                self.entries[4usize * id + index].* = extra;
+            }
+            return null;
+        }
+        let cut = group.split();
+        let right = self.page(level);
+        self.pages.col_ptr(.count, id).unwrap().* = 0usize;
+        for j in 0usize..5usize {
+            let dst = if j < cut { id } else { right }
+            self.append(dst, group.data[j].*);
+        }
+        self.bound(right)
+    }
+
+    pub fn insert(*self, b: Box2) -> ?usize
+    where
+        outcomes modify(self) and alloc_effect(alloc) and system() and kill(self.pages.buffer(), self.entries.buffer()),
+    {
+        return null while not b.valid() or self.size.* == self.capacity.*;
+        let index = self.size.*;
+        let item = Pending { entry: Entry { bounds: b, id: index, leaf: true }, level: 0usize }
+        let pending = Array<Pending, 64>.from_repeat(item);
+        var len = 1usize;
+        var done = BitVec<64>.zero();
+        let path = Array<usize, 64>.from_repeat(0usize);
+        let slots = Array<usize, 64>.from_repeat(0usize);
+        while len > 0usize {
+            len -= 1usize;
+            let current = pending[len].*;
+            var id = self.root.*;
+            var depth = 0usize;
+            while self.level(id) > current.level {
+                let slot = self.choose(id, current.entry.bounds);
+                slots[depth].* = slot;
+                path[depth].* = id;
+                depth += 1usize;
+                id = self.item(id, slot).id;
+            }
+            var sibling = self.overflow(id, current.entry, done.ref, pending.ref, len.ref);
+            while depth > 0usize {
+                depth -= 1usize;
+                let parent = path[depth].*;
+                let updated = self.bound(id);
+                self.entries[4usize * parent + slots[depth].*].* = updated;
+                id = parent;
+                if sibling matches _? {
+                    sibling = self.overflow(id, sibling.unwrap(), done.ref, pending.ref, len.ref);
+                }
+            }
+            if sibling matches _? {
+                let level = self.level(id);
+                let left = self.bound(id);
+                let root = self.page(level + 1usize);
+                self.append(root, left);
+                self.append(root, sibling.unwrap());
+                self.root.* = root;
+            }
+        }
+        self.size.* += 1usize;
+        index
+    }
+}
+
+struct Key {
+    rank: u64,
+    id: usize,
+}
+
+derive Clone, Copy for Key;
+
+impl Key {
+    fn before(self, b: Self) -> bool = self.rank < b.rank or (self.rank == b.rank and self.id < b.id);
+}
+
+fn sift(data: Slice<Key>, start: usize, n: usize) {
+    var i = start;
+    let x = data[i].*;
+    while i * 2usize + 1usize < n {
+        var child = i * 2usize + 1usize;
+        if child + 1usize < n and data[child].*.before(data[child + 1usize].*) {
+            child += 1usize;
+        }
+        break while not x.before(data[child].*);
+        data[i].* = data[child].*;
+        i = child;
+    }
+    data[i].* = x;
+}
+
+fn sort(data: Slice<Key>) {
+    var i = data.len() / 2usize;
+    while i > 0usize {
+        i -= 1usize;
+        sift(data, i, data.len());
+    }
+    i = data.len();
+    while i > 1usize {
+        i -= 1usize;
+        let old = data[0usize].*;
+        data[0usize].* = data[i].*;
+        data[i].* = old;
+        sift(data, 0usize, i);
+    }
+}
+
+impl RStar<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn packed(input: Slice<Box2>) -> !DecideAllocErr(alloc) Self {
+        deliver_alloc<alloc>(Self.try_packed(input))
+    }
+
+    pub fn try_packed(input: Slice<Box2>) -> !AllocErr Self {
+        let n = input.len();
+        var t = Self.try_new(n)!;
+        return t while n == 0usize;
+        let keys = Vec<Key, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        for i in 0usize..n {
+            let rank = input[i].*.hilbert().ok_or(AllocErr.InvalidLayout)!;
+            keys.try_push(Key { rank: rank, id: i })!;
+        }
+        sort(keys.as_slice());
+        var first = 0usize;
+        var count = n;
+        var level = 0usize;
+        while true {
+            let groups = (count + 3usize) / 4usize;
+            var at = 0usize;
+            let base = if level == 0usize { 0usize } else { t.pages.len() }
+            for g in 0usize..groups {
+                let page = if g == 0usize and level == 0usize { 0usize } else { t.page(level) }
+                let size = count / groups + if g < count % groups { 1usize } else { 0usize }
+                for j in 0usize..size {
+                    if level == 0usize {
+                        let i = keys[at].id.*;
+                        t.append(page, Entry { bounds: input[i].*, id: i, leaf: true });
+                    } else {
+                        let item = t.bound(first + at);
+                        t.append(page, item);
+                    }
+                    at += 1usize;
+                }
+            }
+            first = base;
+            count = groups;
+            level += 1usize;
+            break while groups == 1usize;
+        }
+        t.root = first;
+        t.size = n;
+        t
+    }
+
+    fn window_count(*self, id: usize, b: Box2) -> usize {
+        let data = self.entries.as_slice();
+        let mask = intersects(data.subslice_from(4usize * id).unwrap(), b);
+        var count = 0usize;
+        for i in 0usize..self.count(id) {
+            continue while mask[i] == 0;
+            self.item(id, i) match {
+                .item(_) => count += 1usize,
+                .branch(child) => count += self.window_count(child, b),
+            }
+        }
+        count
+    }
+
+    pub fn window(*self, query: Box2) -> ?usize {
+        return null while not query.valid();
+        self.window_count(self.root.*, query)
+    }
+
+    fn cast(*self, id: usize, ray: Ray2, limit: *f64, result: *?usize) {
+        for j in 0usize..self.count(id) {
+            let e = self.item(id, j);
+            let t? = e.bounds.hit(ray) else { continue; }
+            continue while t > limit.*;
+            if e.leaf {
+                if t < limit.* or result.* == null or e.id < result.*.unwrap() {
+                    limit.* = t;
+                    result.* = e.id;
+                }
+            } else {
+                self.cast(e.id, ray, limit, result);
+            }
+        }
+    }
+
+    pub fn first_hit(*self, ray: Ray2) -> ?usize {
+        var limit = 1.0e300f64;
+        var id: ?usize = null;
+        self.cast(self.root.*, ray, limit.ref, id.ref);
+        id
+    }
+
+    pub fn neighbors(*self) -> &(self.pages.buffer(), self.entries.buffer(), self.heap.buffer()) Neighbors {
+        Neighbors { entries: self.entries.as_slice(), counts: self.pages.col(.count), heap: self.heap.as_slice(), root: self.root.* }
+    }
+
+    fn inspect(*self, id: usize, seen: Slice<nearest.Candidate>) -> bool {
+        return false while self.count(id) > 4usize or (id != self.root.* and self.count(id) < 2usize);
+        for j in 0usize..self.count(id) {
+            let e = self.item(id, j);
+            return false while not e.bounds.valid() or self.level(id) == 0usize != e.leaf;
+            if e.leaf {
+                return false while e.id >= self.size.* or seen[e.id].leaf.*;
+                seen[e.id].leaf.* = true;
+            } else {
+                return false while e.id >= self.pages.len() or self.level(e.id) + 1usize != self.level(id);
+                return false while self.bound(e.id).bounds != e.bounds or not self.inspect(e.id, seen);
+            }
+        }
+        true
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        for i in 0usize..self.size.* {
+            self.heap[i].leaf.* = false;
+        }
+        let seen = self.heap.as_slice();
+        return false while not self.inspect(self.root.*, seen);
+        for j in 0usize..self.size.* {
+            return false while not seen[j].leaf.*;
+        }
+        true
+    }
+}

@@ -1,0 +1,191 @@
+use ds_34.{Box2, EMPTY, RStar, Ray2, on_neighbor}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+pure comptime fn reference() -> u64 {
+    var word = 0u64;
+    for i in 0..5 {
+        word = word * 100u64 + ((i + 1) * (i + 1)).as(u64);
+    }
+    word
+}
+
+pub const EXPECTED: u64 = reference();
+
+struct Trace {
+    word: u64,
+    count: usize,
+}
+
+impl Trace {
+    fn record(*self, id: usize, d: f64) {
+        assert(id == self.count.*);
+        self.word.* = self.word.* * 100u64 + d.as(u64);
+        self.count.* += 1usize;
+    }
+}
+
+fn point(x: i32, y: i32) -> Box2 = Box2 { x0: x, x1: x, y0: y, y1: y }
+
+struct Fixture {}
+
+fn evaluate() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let data = Array<Box2, 48>.from_repeat(EMPTY);
+    let dynamic = RStar<.A = A, .allocator = alloc>.try_new(48usize)!;
+    for i in 0usize..48usize {
+        data[i].* = point(i.as(i32) + 1i32, 0i32);
+        assert(dynamic.insert(data[i].*).unwrap() == i);
+        assert(dynamic.verify_invariants());
+    }
+    let packed = RStar<.A = A, .allocator = alloc>.try_packed(data.as_slice())!;
+    assert(dynamic.reinserts() > 0usize and packed.verify_invariants());
+    let ray = Ray2 { x: 49.0f64, y: 0.0f64, dx: -1.0f64, dy: 0.0f64 }
+    assert(packed.first_hit(ray).unwrap() == 47usize and dynamic.first_hit(ray).unwrap() == 47usize);
+    let b = Box2 { x0: 3i32, x1: 22i32, y0: 0i32, y1: 1i32 }
+    assert(packed.window(b).unwrap() == 20usize and dynamic.window(b).unwrap() == 20usize);
+    let trace = Trace { word: 0u64, count: 0usize }
+    let sink = trace.ref;
+    let iter = packed.neighbors();
+    let n = iter.visit(0i32, 0i32, 5usize)# {
+        on_neighbor(id, dist) => sink.record(id, dist),
+    }
+    assert(n == 5usize);
+    trace.word
+}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(evaluate<A, allocator>())
+    }
+}
+
+struct Step {
+    b: Box2,
+    x: i32,
+    y: i32,
+    add: bool,
+}
+
+impl Draw for Step {
+    fn draw() -> #Random !TestErr Self {
+        let x = (Random()# % 101u64).as(i32) - 50i32;
+        let y = (Random()# % 101u64).as(i32) - 50i32;
+        let b = Box2 { x0: x, x1: x + (Random()# % 15u64).as(i32), y0: y, y1: y + (Random()# % 15u64).as(i32) }
+        Self { b: b, x: (Random()# % 101u64).as(i32) - 50i32, y: (Random()# % 101u64).as(i32) - 50i32, add: Random()# % 3u64 == 0u64 }
+    }
+}
+
+struct Indexed {
+    tree: RStar,
+}
+
+fn code(n: usize, count: usize, hit: ?usize, nearest: usize) -> u64 {
+    let first = hit.unwrap_or(999usize);
+    (((n * 1000usize + count) * 1000usize + first) * 1000usize + nearest).as(u64)
+}
+
+impl NaiveOracle<Step, u64> for Indexed {
+    fn initial() -> Self = Self { tree: RStar.new(128usize) }
+
+    fn apply(*self, s: *Step) -> u64 {
+        if s.add.* {
+            let full = self.tree.len() == 128usize;
+            let id = self.tree.insert(s.b.*);
+            assert((id matches null) == full);
+        }
+        let ray = Ray2 { x: s.x.*.as(f64), y: s.y.*.as(f64), dx: 1.0f64, dy: 0.0f64 }
+        let first = self.tree.first_hit(ray);
+        let count = self.tree.window(s.b.*).unwrap();
+        var nearest = 999usize;
+        let answer = nearest.ref;
+        let iter = self.tree.neighbors();
+        let n = iter.visit(s.x.*, s.y.*, 1usize)# {
+            on_neighbor(id, _) => {
+                answer.* = id;
+            },
+        }
+        assert(n == self.tree.len().min(1usize));
+        code(self.tree.len(), count, first, nearest)
+    }
+
+    fn verify_invariants(*self) -> bool = self.tree.verify_invariants();
+}
+
+struct Flat {
+    boxes: Vec<Box2>,
+}
+
+impl NaiveOracle<Step, u64> for Flat {
+    fn initial() -> Self = Self { boxes: Vec<Box2>.new() }
+
+    fn apply(*self, s: *Step) -> u64 {
+        if s.add.* and self.boxes.len() < 128usize {
+            self.boxes.push(s.b.*);
+        }
+        var count = 0usize;
+        var best = i32.MAX;
+        var ray = i32.MAX;
+        var hit: ?usize = null;
+        var nearest = 999usize;
+        let w = s.b.*;
+        for i in 0usize..self.boxes.len() {
+            let b = self.boxes[i].*;
+            if b.x1 >= w.x0 and b.x0 <= w.x1 and b.y0 <= w.y1 and b.y1 >= w.y0 {
+                count += 1usize;
+            }
+            if b.y0 <= s.y.* and b.y1 >= s.y.* and b.x1 >= s.x.* {
+                let at = b.x0.max(s.x.*);
+                if at < ray {
+                    ray = at;
+                    hit = i;
+                }
+            }
+            let dx = s.x.* - b.x0.max(s.x.*.min(b.x1));
+            let dy = s.y.* - b.y0.max(s.y.*.min(b.y1));
+            let dist = dx * dx + dy * dy;
+            if dist < best {
+                best = dist;
+                nearest = i;
+            }
+        }
+        code(self.boxes.len(), count, hit, nearest)
+    }
+
+    fn verify_invariants(*self) -> bool {
+        for i in 0usize..self.boxes.len() {
+            let b = self.boxes[i].*;
+            return false while b.x0 > b.x1 or b.y0 > b.y1;
+        }
+        self.boxes.len() <= 128usize
+    }
+}
+
+pub fn run() -> u64 {
+    let storage = scratch_bytes(131072usize);
+    assert(check_allocators(Fixture, storage.as_slice()).unwrap() > 0usize);
+    assert(check_oracle(Indexed, Flat, Step, u64, .label = "DS-34", .seed = 34u64).unwrap() matches null);
+    let value: u64 = Fixture.run();
+    assert(value == EXPECTED);
+    value
+}
+
+test compare_rstar_with_flat_search {
+    assert(run() == 104091625u64);
+}
+
+test hilbert_quadrants_and_empty_index {
+    assert(point(-1i32, -1i32).hilbert().unwrap() < point(-1i32, 1i32).hilbert().unwrap());
+    assert(point(-1i32, 1i32).hilbert().unwrap() < point(1i32, 1i32).hilbert().unwrap());
+    assert(point(1i32, 1i32).hilbert().unwrap() < point(1i32, -1i32).hilbert().unwrap());
+    let t = RStar.new(0usize);
+    assert(t.insert(EMPTY) matches null);
+    assert(t.verify_invariants() and t.window(EMPTY).unwrap() == 0usize);
+    assert(point(i32.MAX, 0i32).hilbert() matches null);
+}
