@@ -41,7 +41,7 @@ pub use modifiers.{
     is_valid_op_postfix_byte,
 }
 pub use span.{DiagSpan, ExtraSlice, ItemRelSpan}
-pub use strings.{StringPool, str_as_bytes}
+pub use strings.{StringPool, SymbolKeys, str_as_bytes}
 pub use suggestions.best_did_you_mean;
 
 use tests;
