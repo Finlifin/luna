@@ -1,0 +1,50 @@
+use std.mem.ArenaAllocator;
+use std.mem.Id;
+use std.prelude.*;
+
+struct Table
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    total: usize,
+}
+
+struct Window
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+    quote owner: *Table<.A = A, .allocator = allocator>,
+{
+    width: usize,
+}
+
+impl Clone for Window<owner, .A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A, quote owner: *Table<.A = A, .allocator = alloc> {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for Window<owner, .A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A, quote owner: *Table<.A = A, .allocator = alloc> {}
+
+impl Table<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn read(*self, x: Window<owner, .A = A, .allocator = alloc>) -> usize
+    where
+        quote owner: *Table<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        self.total.* - x.width
+    }
+}
+
+fn trial() -> usize where A :- Allocator, quote alloc: lift *A {
+    let t = Table<.A = A, .allocator = alloc> { total: 9usize }
+    let window = Window<t.ref, .A = A, .allocator = alloc> { width: 7usize }
+    let first = t.read<t.ref>(window);
+    first + t.read<t.ref>(window)
+}
+
+test same_table {
+    let arena = ArenaAllocator.with_initial_capacity(128usize);
+    assert(trial<ArenaAllocator, arena.ref>() == 4usize);
+}
