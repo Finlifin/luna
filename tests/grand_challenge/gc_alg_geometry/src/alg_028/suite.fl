@@ -1,0 +1,308 @@
+use alg_028.{Ball, Calipers, GeometryErr, PlanePoint}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+fn point(x: i32, y: i32) -> PlanePoint = PlanePoint { x: x, y: y }
+
+pure comptime fn reference() -> u64 {
+    let a = 5u64;
+    let b = 10u64;
+    let d = 8u64;
+    let base = 256u64;
+    ((((d * base + d - 1u64) * base + a * a + b * b) * base + a) * base + a * b) * base + 2u64 * (a + b)
+}
+
+pub const EXPECTED: u64 = reference();
+
+fn round(x: f64) -> u64 = (x + 0.5f64).as(u64);
+
+fn exercise() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let points = Array<f64, 64>.from_fn(|i| if i % 9usize == 0usize { 1.0f64 } else { 0.0f64 });
+    let ball =
+        Ball<.A = A, .allocator = alloc>.try_cover(points.as_slice(), 8usize, 28u64)! {
+            GeometryErr.BadShape => unreachable(),
+            GeometryErr.EmptyInput => unreachable(),
+            GeometryErr.NonFinite => unreachable(),
+            GeometryErr.Unrepresentable => unreachable(),
+            GeometryErr.IllConditioned => unreachable(),
+        }!;
+    assert(ball.verify_invariants(points.as_slice()));
+    assert(ball.support_count() == 8usize);
+    let touched = Array<bool, 8>.from_repeat(false);
+    for i in 0usize..8usize {
+        assert((ball.center_at(i).unwrap() - 0.125f64).abs() < 0.00000000001f64);
+        assert((ball.coefficient(i).unwrap() - 0.125f64).abs() < 0.00000000001f64);
+        let j = ball.support_index(i).unwrap();
+        assert(not touched[j].*);
+        touched[j].* = true;
+    }
+    let rect: Array<PlanePoint, 6> = [point(0, 0), point(4, 3), point(-2, 11), point(-6, 8), point(-1, 5), point(4, 3)];
+    let c = Calipers.try_solve<A, alloc>(rect.as_slice())! {
+        GeometryErr.BadShape => unreachable(),
+        GeometryErr.EmptyInput => unreachable(),
+        GeometryErr.NonFinite => unreachable(),
+        GeometryErr.Unrepresentable => unreachable(),
+        GeometryErr.IllConditioned => unreachable(),
+    }! {
+        _ as e => {
+            assert(ball.verify_invariants(points.as_slice()));
+            return error e;
+        },
+    }
+    assert(c.verify_invariants(rect.as_slice()) and c.vertices == 4usize);
+    var trace = ball.support_count().as(u64) * 256u64 + round(ball.squared_radius() * 8.0f64);
+    trace = trace * 256u64 + c.diameter2().as(u64);
+    trace = trace * 256u64 + round(c.narrow.width());
+    trace = trace * 256u64 + round(c.area.area());
+    trace * 256u64 + round(c.perimeter.perimeter())
+}
+
+struct Fixture {}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(exercise<A, allocator>())
+    }
+}
+
+pub fn run() -> u64 {
+    let scratch = scratch_bytes(65536usize);
+    assert(check_allocators(Fixture, scratch.as_slice()).unwrap() == 12usize);
+    let failure = check_oracle(Computed, Exhaustive, Instance, Answer, .label = "ALG-028", .seed = 28u64).unwrap();
+    assert(failure matches null);
+    let value: u64 = Fixture.run();
+    assert(value == EXPECTED);
+    value
+}
+
+test simplex_and_rotated_box {
+    assert(run() == EXPECTED);
+}
+
+struct Instance {
+    points: Array<PlanePoint, 7>,
+    n: usize,
+    seed: u64,
+}
+
+impl Draw for Instance {
+    fn draw() -> #Random !TestErr Self {
+        let n = 1usize + Random()#.as(usize) % 7usize;
+        let line = Random()# % 8u64 == 0u64;
+        let points = Array<PlanePoint, 7>.from_repeat(point(0, 0));
+        for i in 0usize..n {
+            let x = (Random()# % 13u64).as(i32) - 6i32;
+            let y = if line { 2i32 * x + 1i32 } else { (Random()# % 13u64).as(i32) - 6i32 }
+            points[i].* = point(x, y);
+        }
+        Self { points: points, n: n, seed: Random()# }
+    }
+}
+
+struct Answer {
+    radius2: u64,
+    diameter2: u64,
+    width: u64,
+    area: u64,
+    perimeter: u64,
+}
+
+derive Clone, Copy, Eq for Answer;
+
+fn metrics(r: f64, d: f64, w: f64, a: f64, p: f64) -> Answer {
+    Answer {
+        radius2: round(r * 1000000.0f64),
+        diameter2: round(d),
+        width: round(w * 1000000.0f64),
+        area: round(a * 1000000.0f64),
+        perimeter: round(p * 1000000.0f64),
+    }
+}
+
+struct Computed {
+    valid: bool,
+}
+
+impl NaiveOracle<Instance, Answer> for Computed {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, input: *Instance) -> Answer {
+        let storage = input.points.as_slice();
+        let points = storage.slice(0usize, input.n.*).unwrap();
+        let flat = Array<f64, 14>.from_repeat(0.0f64);
+        for i in 0usize..input.n.* {
+            flat[i * 2usize].* = points[i].x.*.as(f64);
+            flat[i * 2usize + 1usize].* = points[i].y.*.as(f64);
+        }
+        let grid = flat.as_slice();
+        let data = grid.slice(0usize, input.n.* * 2usize).unwrap();
+        let ball = Ball.cover(data, 2usize, input.seed.*).unwrap();
+        let c = Calipers.solve(points).unwrap();
+        self.valid.* = ball.verify_invariants(data) and c.verify_invariants(points);
+        metrics(ball.squared_radius(), c.diameter2().as(f64), c.narrow.width(), c.area.area(), c.perimeter.perimeter())
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct Exhaustive {
+    radius: f64,
+    diameter: f64,
+    width: f64,
+    area: f64,
+    perimeter: f64,
+}
+
+impl Exhaustive {
+    fn center(*self, input: *Instance, x: f64, y: f64) {
+        var r = 0.0f64;
+        for i in 0usize..input.n.* {
+            let dx = input.points[i].x.*.as(f64) - x;
+            let dy = input.points[i].y.*.as(f64) - y;
+            r = r.max(dx * dx + dy * dy);
+        }
+        self.radius.* = self.radius.*.min(r);
+    }
+
+    -- Project every original point in every pair direction. No hull,
+    -- supporting-edge assumptions or shared integer objective comparison.
+    fn project(*self, input: *Instance, dx: f64, dy: f64) {
+        let norm = dx * dx + dy * dy;
+        self.diameter.* = self.diameter.*.max(norm);
+        let u = dx / norm.sqrt();
+        let v = dy / norm.sqrt();
+        var left = f64.MAX;
+        var right = -f64.MAX;
+        var low = f64.MAX;
+        var high = -f64.MAX;
+        for i in 0usize..input.n.* {
+            let x = input.points[i].x.*.as(f64);
+            let y = input.points[i].y.*.as(f64);
+            let a = u * x + v * y;
+            let b = u * y - v * x;
+            left = left.min(a);
+            right = right.max(a);
+            low = low.min(b);
+            high = high.max(b);
+        }
+        let w = right - left;
+        let h = high - low;
+        self.width.* = self.width.*.min(h);
+        self.area.* = self.area.*.min(w * h);
+        self.perimeter.* = self.perimeter.*.min(2.0f64 * (w + h));
+    }
+}
+
+impl NaiveOracle<Instance, Answer> for Exhaustive {
+    fn initial() -> Self = Self { radius: 0.0f64, diameter: 0.0f64, width: 0.0f64, area: 0.0f64, perimeter: 0.0f64 }
+
+    fn apply(*self, input: *Instance) -> Answer {
+        self.* = Self { radius: f64.MAX, diameter: 0.0f64, width: f64.MAX, area: f64.MAX, perimeter: f64.MAX }
+        for i in 0usize..input.n.* {
+            let x = input.points[i].x.*.as(f64);
+            let y = input.points[i].y.*.as(f64);
+            self.center(input, x, y);
+            for j in 0usize..i {
+                let a = input.points[j].x.*.as(f64) - x;
+                let b = input.points[j].y.*.as(f64) - y;
+                continue while a == 0.0f64 and b == 0.0f64;
+                self.center(input, x + a / 2.0f64, y + b / 2.0f64);
+                self.project(input, a, b);
+                for k in 0usize..j {
+                    let c = input.points[k].x.*.as(f64) - x;
+                    let d = input.points[k].y.*.as(f64) - y;
+                    let det = 2.0f64 * (a * d - b * c);
+                    continue while det == 0.0f64;
+                    let u = a * a + b * b;
+                    let v = c * c + d * d;
+                    self.center(input, x + (u * d - v * b) / det, y + (v * a - u * c) / det);
+                }
+            }
+        }
+        if self.diameter.* == 0.0f64 {
+            self.width.* = 0.0f64;
+            self.area.* = 0.0f64;
+            self.perimeter.* = 0.0f64;
+        }
+        metrics(self.radius.*, self.diameter.*, self.width.*, self.area.*, self.perimeter.*)
+    }
+
+    fn verify_invariants(*self) -> bool {
+        self.radius.* * 4.0f64 + 0.0000001f64 >= self.diameter.* and self.radius.* <= self.diameter.*
+    }
+}
+
+test singleton_collinear_and_extreme {
+    let duplicate = Array<PlanePoint, 3>.from_repeat(point(1, 1));
+    let single = Calipers.solve(duplicate.as_slice()).unwrap();
+    assert(single.verify_invariants(duplicate.as_slice()) and single.vertices == 1usize);
+    assert(single.diameter2() == 0i128 and single.perimeter.perimeter() == 0.0f64);
+    let line: Array<PlanePoint, 4> = [point(1, 1), point(-2, -3), point(4, 5), point(1, 1)];
+    let segment = Calipers.solve(line.as_slice()).unwrap();
+    assert(segment.vertices == 2usize and segment.verify_invariants(line.as_slice()));
+    assert(segment.diameter2() == 100i128 and segment.area.area() == 0.0f64 and segment.perimeter.perimeter() == 20.0f64);
+    let l = i32.MIN;
+    let h = i32.MAX;
+    let extremes: Array<PlanePoint, 5> = [point(l, l), point(h, h), point(h, l), point(l, h), point(0, 0)];
+    let square = Calipers.solve(extremes.as_slice()).unwrap();
+    assert(square.verify_invariants(extremes.as_slice()) and square.diameter2() == 36893488130239234050i128);
+    assert(square.narrow.width() == 4294967295.0f64 and square.perimeter.perimeter() == 17179869180.0f64);
+}
+
+test invalid_inputs {
+    let empty: Array<f64, 0> = [];
+    let no_points: Array<PlanePoint, 0> = [];
+    assert(Calipers.solve(no_points.as_slice()) matches error GeometryErr.EmptyInput);
+    assert(Ball.cover(empty.as_slice(), 2usize, 0u64) matches error GeometryErr.EmptyInput);
+    let bad: Array<f64, 1> = [f64.NAN];
+    assert(Ball.cover(bad.as_slice(), 1usize, 0u64) matches error GeometryErr.NonFinite);
+    assert(Ball.cover(bad.as_slice(), 2usize, 0u64) matches error GeometryErr.BadShape);
+    assert(Ball.cover(bad.as_slice(), 0usize, 0u64) matches error GeometryErr.BadShape);
+    let big: Array<f64, 2> = [-f64.MAX, f64.MAX];
+    assert(Ball.cover(big.as_slice(), 1usize, 0u64) matches error GeometryErr.Unrepresentable);
+}
+
+test translated_flat_ball {
+    let data = Array<f64, 272>.from_repeat(1000000000.0f64);
+    data[47usize].* += 9.0f64;
+    data[255usize].* -= 7.0f64;
+    for i in 0u64..16u64 {
+        let ball = Ball.cover(data.as_slice(), 16usize, i).unwrap();
+        assert(ball.verify_invariants(data.as_slice()) and ball.support_count() == 2usize);
+        assert(ball.center_at(15usize).unwrap() == 1000000001.0f64);
+        assert((ball.squared_radius() - 64.0f64).abs() < 0.000000001f64);
+        assert(ball.center_at(16usize) matches null);
+        assert(ball.support_index(2usize) matches null);
+    }
+}
+
+test independent_rectangle_extrema {
+    -- This scaling requires more than 128 bits for cross-multiplied objectives.
+    let s = 300000000i32;
+    let pts: Array<PlanePoint, 5> =
+        [point(-2i32 * s, 4i32 * s), point(6i32 * s, -5i32 * s), point(-5i32 * s, 7i32 * s), point(7i32 * s, s), point(s, 4i32 * s)];
+    let boxes = Calipers.solve(pts.as_slice()).unwrap();
+    let a = boxes.area.area() / s.as(f64) / s.as(f64);
+    let p = boxes.perimeter.perimeter() / s.as(f64);
+    let w = boxes.narrow.width() / s.as(f64);
+    assert((a - 78.0f64).abs() < 0.0000001f64);
+    assert((p * p * 5.0f64 - 8836.0f64).abs() < 0.0000001f64);
+    assert((w * w * 265.0f64 - 6084.0f64).abs() < 0.0000001f64);
+    assert(boxes.area.perimeter() > boxes.perimeter.perimeter() and boxes.perimeter.area() > boxes.area.area());
+}
+
+test full_affine_support {
+    let tetra: Array<f64, 15> = [1.0, 1.0, 1.0, 1.0, -1.0, -1.0, -1.0, 1.0, -1.0, -1.0, -1.0, 1.0, 0.0, 0.0, 0.0];
+    let ball = Ball.cover(tetra.as_slice(), 3usize, 2u64).unwrap();
+    assert(ball.support_count() == 4usize and ball.verify_invariants(tetra.as_slice()));
+    assert((ball.squared_radius() - 3.0f64).abs() < 0.00000000001f64);
+    tetra[14usize].* = 5.0f64;
+    assert(not ball.verify_invariants(tetra.as_slice()));
+}
