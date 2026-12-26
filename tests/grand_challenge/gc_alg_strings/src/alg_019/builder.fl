@@ -1,37 +1,35 @@
 use alg_019.{Plan, Rule}
 use std.prelude.*;
 
-const NIL: usize = usize.MAX;
-
 -- Live positions stay in original input order. Their outgoing edges
 -- also participate in doubly linked occurrence lists, one per pair.
 struct Position {
     symbol: usize,
-    prev: usize,
-    next: usize,
-    pair: usize,
-    earlier: usize,
-    later: usize,
+    prev: ?usize,
+    next: ?usize,
+    pair: ?usize,
+    earlier: ?usize,
+    later: ?usize,
 }
 
 struct Pair {
-    first: usize,
-    last: usize,
+    first: ?usize,
+    last: ?usize,
     count: usize,
-    prev: usize,
-    next: usize,
+    prev: ?usize,
+    next: ?usize,
 }
 
 -- In round s, all new edges have the form (x,s) or (s,x). The stamp
 -- recycles two lookup slots per symbol without clearing them each round.
 struct Entry {
-    stamp: usize,
-    before: usize,
-    after: usize,
+    stamp: ?usize,
+    before: ?usize,
+    after: ?usize,
 }
 
 impl Entry {
-    fn empty(stamp: usize) -> Self = Self { stamp: stamp, before: NIL, after: NIL }
+    fn empty(stamp: ?usize) -> Self = Self { stamp: stamp, before: null, after: null }
 }
 
 struct Builder
@@ -42,9 +40,9 @@ where
 {
     nodes: Vec<Position, .A = A, .allocator = allocator>,
     pairs: Vec<Pair, .A = A, .allocator = allocator>,
-    buckets: Vec<usize, .A = A, .allocator = allocator>,
+    buckets: Vec<?usize, .A = A, .allocator = allocator>,
     peak: usize,
-    dense: Array<usize, 256>,
+    dense: Array<?usize, 256>,
     sigma: usize,
     lookup: Vec<Entry, .A = A, .allocator = allocator>,
 }
@@ -55,9 +53,9 @@ impl Builder<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift
         let state = Self {
             nodes: Vec<Position, .A = A, .allocator = alloc>.try_with_capacity(n)!,
             pairs: Vec<Pair, .A = A, .allocator = alloc>.try_with_capacity(n)!,
-            buckets: Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+            buckets: Vec<?usize, .A = A, .allocator = alloc>.try_with_capacity(n)!,
             peak: 0usize,
-            dense: Array<usize, 256>.from_repeat(NIL),
+            dense: Array<?usize, 256>.from_repeat(null),
             sigma: 0usize,
             lookup: Vec<Entry, .A = A, .allocator = alloc>.try_with_capacity(n)!,
         }
@@ -69,20 +67,20 @@ impl Builder<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift
         let n = input.len();
         for i in 0usize..n {
             let symbol = input[i].*.as(usize);
-            if self.dense[symbol].* == NIL {
+            if self.dense[symbol].* == null {
                 self.dense[symbol].* = self.lookup.len();
-                self.lookup.try_push(Entry.empty(NIL))!;
+                self.lookup.try_push(Entry.empty(null))!;
             }
-            let prev = if i == 0usize { NIL } else { i - 1usize }
-            let next = if i + 1usize == n { NIL } else { i + 1usize }
-            self.nodes.try_push(Position { symbol: symbol, prev: prev, next: next, pair: NIL, earlier: NIL, later: NIL })!;
-            self.buckets.try_push(NIL)!;
+            let prev: ?usize = if i == 0usize { null } else { i - 1usize }
+            let next: ?usize = if i + 1usize == n { null } else { i + 1usize }
+            self.nodes.try_push(Position { symbol: symbol, prev: prev, next: next, pair: null, earlier: null, later: null })!;
+            self.buckets.try_push(null)!;
         }
         self.sigma.* = self.lookup.len();
 
         -- Group the initial pairs by first byte. While forming groups,
         -- borrow the unused occurrence link to keep positions sorted.
-        let heads = Array<usize, 256>.from_repeat(NIL);
+        let heads = Array<?usize, 256>.from_repeat(null);
         var end = n - 1usize;
         while end > 0usize {
             end -= 1usize;
@@ -91,11 +89,11 @@ impl Builder<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift
             heads[key].* = end;
         }
         for x in 0usize..256usize {
-            var at = heads[x].*;
-            while at != NIL {
-                let next = self.nodes[at].later.*;
+            var cursor = heads[x].*;
+            while true {
+                let at? = cursor else { break; }
+                cursor = self.nodes[at].later.*;
                 self.add(at, x, false)!;
-                at = next;
             }
         }
     }
@@ -108,27 +106,27 @@ impl Builder<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift
         return while count < 2usize;
         let prev = pair.prev.*;
         let next = pair.next.*;
-        if prev == NIL {
+        if prev == null {
             return while self.buckets[count].* != id;
             self.buckets[count].* = next;
         } else {
             self.pairs[prev].next.* = next;
         }
-        if next != NIL {
+        if next != null {
             self.pairs[next].prev.* = prev;
         }
-        pair.prev.* = NIL;
-        pair.next.* = NIL;
+        pair.prev.* = null;
+        pair.next.* = null;
     }
 
     fn attach(*self, id: usize) {
         let pair = self.pairs[id];
         let count = pair.count.*;
         return while count < 2usize;
-        return while count == 2usize and self.nodes[pair.first.*].next.* == pair.last.*;
+        return while count == 2usize and self.nodes[pair.first.*.unwrap()].next.* == pair.last.*;
         let old = self.buckets[count].*;
         pair.next.* = old;
-        if old != NIL {
+        if old != null {
             self.pairs[old].prev.* = id;
         }
         self.buckets[count].* = id;
@@ -143,41 +141,42 @@ impl Builder<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift
     fn best(*self) -> ?usize {
         while self.peak.* >= 2usize {
             let id = self.buckets[self.peak.*].*;
-            return id while id != NIL;
+            return id while id != null;
             self.peak.* -= 1usize;
         }
         null
     }
 
     fn resolve(*self, stamp: usize, x: usize, before: bool) -> !AllocErr usize {
-        let index = if x < 256usize { self.dense[x].* } else { self.sigma.* + (x - 256usize) }
+        let index = if x < 256usize { self.dense[x].*.unwrap() } else { self.sigma.* + (x - 256usize) }
         let entry = self.lookup[index];
         if entry.stamp.* != stamp {
             entry.* = Entry.empty(stamp);
         }
         let slot = if before { entry.before } else { entry.after }
-        if slot.* == NIL {
+        if slot.* == null {
             let id = self.pairs.len();
-            self.pairs.try_push(Pair { first: NIL, last: NIL, count: 0usize, prev: NIL, next: NIL })!;
+            self.pairs.try_push(Pair { first: null, last: null, count: 0usize, prev: null, next: null })!;
             slot.* = id;
         }
-        slot.*
+        slot.*.unwrap()
     }
 
     fn add(*self, pos: usize, stamp: usize, before: bool) -> !AllocErr void {
         let node = self.nodes[pos];
-        let x = if before { node.symbol.* } else { self.nodes[node.next.*].symbol.* }
+        let x = if before { node.symbol.* } else { self.nodes[node.next.*.unwrap()].symbol.* }
         let id = self.resolve(stamp, x, before)!;
         self.detach(id);
         let pair = self.pairs[id];
         node.pair.* = id;
         node.earlier.* = pair.last.*;
-        node.later.* = NIL;
-        if pair.last.* == NIL {
+        node.later.* = null;
+        let last = pair.last.*;
+        if last == null {
             pair.first.* = pos;
         } else {
-            assert(pair.last.* < pos);
-            self.nodes[pair.last.*].later.* = pos;
+            assert(last < pos);
+            self.nodes[last].later.* = pos;
         }
         pair.last.* = pos;
         pair.count.* += 1usize;
@@ -186,22 +185,24 @@ impl Builder<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift
 
     fn remove(*self, pos: usize) {
         let node = self.nodes[pos];
-        let id = node.pair.*;
+        let id = node.pair.*.unwrap();
         self.detach(id);
         let pair = self.pairs[id];
         let prev = node.earlier.*;
         let next = node.later.*;
-        if prev == NIL {
+        if prev == null {
             pair.first.* = next;
         } else {
             self.nodes[prev].later.* = next;
         }
-        if next == NIL {
+        if next == null {
             pair.last.* = prev;
         } else {
             self.nodes[next].earlier.* = prev;
         }
-        node.pair.* = NIL;
+        node.pair.* = null;
+        node.earlier.* = null;
+        node.later.* = null;
         pair.count.* -= 1usize;
         self.attach(id);
     }
@@ -210,24 +211,24 @@ impl Builder<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift
     -- old edges also unlinks any occurrence overlapping the chosen one.
     fn replace(*self, pos: usize, symbol: usize) -> !AllocErr void {
         let left = self.nodes[pos].prev.*;
-        let second = self.nodes[pos].next.*;
+        let second = self.nodes[pos].next.*.unwrap();
         let right = self.nodes[second].next.*;
-        if left != NIL {
+        if left != null {
             self.remove(left);
         }
         self.remove(pos);
-        if right != NIL {
+        if right != null {
             self.remove(second);
         }
         self.nodes[pos].symbol.* = symbol;
         self.nodes[pos].next.* = right;
-        if right != NIL {
+        if right != null {
             self.nodes[right].prev.* = pos;
         }
-        if left != NIL {
+        if left != null {
             self.add(left, symbol, true)!;
         }
-        if right != NIL {
+        if right != null {
             self.add(pos, symbol, false)!;
         }
     }
@@ -237,24 +238,25 @@ impl Builder<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift
         var remaining = self.nodes.len();
         while true {
             let id? = self.best() else { break; }
-            let first = self.nodes[self.pairs[id].first.*];
-            let rule = Rule { left: first.symbol.*, right: self.nodes[first.next.*].symbol.* }
+            let first = self.nodes[self.pairs[id].first.*.unwrap()];
+            let rule = Rule { left: first.symbol.*, right: self.nodes[first.next.*.unwrap()].symbol.* }
             let symbol = 256usize + rules.len();
             rules.try_push(rule)!;
-            self.lookup.try_push(Entry.empty(NIL))!;
+            self.lookup.try_push(Entry.empty(null))!;
             let initial = remaining;
-            while self.pairs[id].first.* != NIL {
-                let pos = self.pairs[id].first.*;
+            while true {
+                let pos? = self.pairs[id].first.* else { break; }
                 self.replace(pos, symbol)!;
                 remaining -= 1usize;
             }
             assert(initial - remaining >= 2usize);
         }
         let body = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(remaining)!;
-        var at = 0usize;
-        while at != NIL {
+        var cursor: ?usize = 0usize;
+        while true {
+            let at? = cursor else { break; }
             body.try_push(self.nodes[at].symbol.*)!;
-            at = self.nodes[at].next.*;
+            cursor = self.nodes[at].next.*;
         }
         assert(body.len() == remaining);
         Plan<.A = A, .allocator = alloc> { rules: rules, body: body }
@@ -274,6 +276,19 @@ pub fn compress(input: Slice<u8>) -> !AllocErr Plan<.A = A, .allocator = alloc> 
     }
     let state = Builder<.A = A, .allocator = alloc>.init(input)!;
     state.finish()
+}
+
+test live_zero_index_and_missing_links {
+    let bytes: Array<u8, 4> = [0, 255, 0, 255];
+    let state = Builder.init(bytes.as_slice()).unwrap();
+    assert(state.dense[0usize].* == 0usize and state.dense[1usize].* == null);
+    assert(state.best() == 0usize and state.lookup[1usize].stamp.* == 0usize);
+    assert(state.nodes[0usize].prev.* == null and state.nodes[1usize].prev.* == 0usize);
+    assert(state.nodes[0usize].pair.* == 0usize and state.nodes[2usize].earlier.* == 0usize);
+    state.remove(0usize);
+    assert(state.nodes[0usize].pair.* == null and state.nodes[0usize].later.* == null);
+    assert(state.nodes[2usize].earlier.* == null and state.pairs[0usize].first.* == 2usize);
+    assert(state.best() == null);
 }
 
 test singleton_and_overlap {
