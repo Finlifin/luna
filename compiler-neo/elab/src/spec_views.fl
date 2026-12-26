@@ -16,6 +16,18 @@ use unit_elab.ElabErr;
 -- Contracts are relocated with the impl substitution alone. A generic
 -- method introduces an extra binder in its signature, but contributes
 -- no slots to that substitution. Never shift an unrelated outer term.
+fn replayed_origin(fc: *Fcu, frame: ?ImplFrame, term: TermId) -> !ElabErr TermId {
+    let pool = fc.pool;
+    return term while not (pool.tag_of(term) matches .bound or .bound_large);
+    let (level, slot, sort) = pool.bound_parts(term);
+    return term while level == 0u32 or sort != 2u32;
+    let owner? = frame else { return term; }
+    return term while not owner.owns_quote(level, slot);
+    pool.try_bound(0u32, slot, sort)! {
+        _ => return error ElabErr.BudgetExhausted,
+    }
+}
+
 fn contract_origin(b: *sigs.Binder, value: TermId) -> !ElabErr TermId {
     let pool = b.fc.*.pool;
     return value while not (pool.tag_of(value) matches .bound or .bound_large);
@@ -1400,6 +1412,9 @@ fn transparent_path(
 }
 
 struct Invocation {
+    -- Actuals in a replayed specification are relative to the outermost
+    -- caller, even while the active binder describes a different method.
+    contract_frame: ?ImplFrame = null,
     binds_impl: bool = false,
     implementation: ?DeclId = null,
     target: ExprId,
@@ -3444,6 +3459,7 @@ fn expand_body(
     state.scope_start.* = slots;
     var active = call;
     active.binds_impl = bind_impl;
+    active.contract_frame = if bound is caller? do { caller.contract_frame } else { prev_frame }
     state.spec_call.* = active;
     state.spec_active.push(active_key);
     state.spec_depth.* += 1u32;
@@ -5185,4 +5201,51 @@ test replayed_spec_method_uses_impl_quote_in_generic_caller {
     let body = expr_tests.program(source, code.ref, .builtin_protocols = true, .nested_owner = true).unwrap();
     std.panic.assert_eq(code, 0u16);
     std.panic.assert(not body.contracts.outcomes_exprs.is_empty());
+
+    -- Inspect the independently frozen declaration, in its own FCU.
+    var fc = Fcu.new(luna_base.TargetSpec.host_x86_64_linux());
+    let file = expr_tests.frontend(source, fc.ref.strings);
+    var input = UnitInput.new(file.ref, ingest.ingest_file(fc.ref, file.ref)).unwrap();
+    input.builtin_root = file.module;
+    literals.prepare_literals(fc.ref, input);
+    do {
+        var headers = luna_fcu.PerThread<fc.ref>.new(0u16);
+        infra_tests.register(input, headers.ref);
+    }
+    var candidates = luna_fcu.ImplIndexBuilder.new();
+    let indexed = infra_impls.collect_impls(fc.ref, input, candidates.ref)# {
+        emit_diag(d) => std.panic.panic("impl {}", d.code.number),
+    }
+    indexed.unwrap();
+    fc.ref.impl_index.* = candidates.freeze();
+    var pt = luna_fcu.PerThread<fc.ref>.new(0u16);
+    var caller: ?DeclId = null;
+    for i in 0usize..input.range.len_usize() {
+        let id = input.decl(i).unwrap();
+        let owner = input.owner(id).unwrap();
+        if owner.item_tag == .fn_def and not owner.modifiers.is_spec {
+            caller = id;
+        }
+    }
+    var unit = unit_elab.UnitElab.new(caller.unwrap());
+    let checked = exprs.elaborate_contract(pt.ref, input, unit.ref)# {
+        emit_diag(d) => std.panic.panic("contract {}", d.code.number),
+    }
+    checked! {
+        err => std.panic.panic("contract failed {}", err'tag_name),
+    }
+    let contract = unit.ref.body.body;
+    var found = false;
+    for i in 0usize..contract.expr_count() {
+        let expr = ExprId.new(i.as(u32)).unwrap();
+        let view = BodyExprView<.body = contract> { id: expr }
+        let .constant(.term(t)) = view else { continue; }
+        continue while not (fc.ref.pool.tag_of(t) matches .bound or .bound_large);
+        let (depth, slot, sort) = fc.ref.pool.bound_parts(t);
+        continue while sort != 2u32;
+        std.panic.assert_eq(depth, 0u32);
+        std.panic.assert_eq(slot, 2u32);
+        found = true;
+    }
+    std.panic.assert(found);
 }

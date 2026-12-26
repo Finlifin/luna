@@ -1278,9 +1278,7 @@ fn view_one(
 
         .constant(.term(term)) => {
             let store = pool.ok_or(VerifyErr.CfgMalformed)!;
-            -- Contract elaboration preserves the method's lexical frame.
-            -- Encode its validated impl quote as a flat substitution slot.
-            out.push(quote_origins.body_origin(body, store, term)!);
+            out.push(quote_origins.formal(store, term)!);
         },
 
         .spec_op(.root { empty, kind }) => {
