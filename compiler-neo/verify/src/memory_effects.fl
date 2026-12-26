@@ -1432,7 +1432,11 @@ impl Analysis {
     fn buffer_address(*self, id: ExprId, path: Place) -> bool {
         return false while path.depth < 2u32 or path.indirect != 1u32 or path.projection.is_some();
         let ty? = self.body.*.ty_of(id) else { return false; }
-        return false while self.fc.*.pool.tag_of(ty.core) != RawTermTag.pointer;
+        let pool = self.fc.*.pool;
+        let carrier = memory_flow.argument_carrier(pool, ty.core)! {
+            _ => return false,
+        }
+        return false while pool.tag_of(carrier) != RawTermTag.pointer;
         var storage = alias_domain.PlaceStorage {}
         alias_domain.resolve_place_storage(self.fc.*, self.body.*, path, storage.ref, .allow_stack = true)
             and not storage.traversed_non_owning

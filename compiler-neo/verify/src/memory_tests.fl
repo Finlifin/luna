@@ -1750,7 +1750,15 @@ test indirect_stores_preserve_element_origins_without_replacing_the_buffer_addre
     scratch.is_param = false;
     let local = b.push_local(scratch).unwrap();
     let call = b.local_read(src).unwrap();
-    let body = b.finish(call).unwrap();
+    let formal = fc.pool.try_bound(0u32, 0u32, 2u32).unwrap();
+    let annotated = fc.pool.intern(
+        RawTermTag.refinement,
+        0u32,
+        [ptr.raw_u32(), TermId.ty_reachability.raw_u32(), formal.raw_u32()].as_slice(),
+    );
+    let target = b.push_expr(RawOp.function, fc.decls.add().raw_u32().as(u64), TypeRef.pure_core(TermId.ty_unit));
+    let returned = b.call(target, [call].as_slice(), TypeRef.pure_core(annotated)).unwrap();
+    let body = b.finish(returned).unwrap();
     let input = Place.local(body.ref, src).unwrap().pointee(call).unwrap();
     let owner = Place { root: .stack, ordinal: local.raw_u32() }
     let buffer = owner.project(0u32, call).unwrap().pointee(call).unwrap();
@@ -1771,6 +1779,8 @@ test indirect_stores_preserve_element_origins_without_replacing_the_buffer_addre
     let write = Fact { action: .connect, place: input, target: buffer }
     graph.apply(write, call, transfer.output.resources.ref).unwrap();
     std.panic.assert_eq(graph.origins(.local(local), call).unwrap().get(0usize).unwrap(), input);
+    transfer.return_path(graph.ref, returned, buffer, 4u32).unwrap();
+    std.panic.assert_eq(graph.origins(.register(returned), returned).unwrap().get(0usize).unwrap(), buffer);
     transfer.return_path(graph.ref, call, buffer, 4u32).unwrap();
     std.panic.assert_eq(graph.origins(.register(call), call).unwrap().get(0usize).unwrap(), buffer);
     graph.reset(.register(call));
