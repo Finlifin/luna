@@ -30,3 +30,5 @@ pub use schema.{
     parse_u64_strict,
 }
 pub use command.Command;
+pub use tree.{CommandTree, Dispatch, Invocation}
+pub use cli.attrs;

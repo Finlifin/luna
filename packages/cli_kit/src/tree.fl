@@ -1,0 +1,186 @@
+use args.ArgvList;
+use cli.CliErr;
+use command.Command;
+use help.render_help_string;
+use matched.ParsedMatches;
+use schema.{ArgSpec, CommandSpec}
+use std.mem.{AllocErr, DefaultAllocator}
+use std.prelude.*;
+
+-- Action is application data. Node numbers never need to encode actions.
+pub struct CommandTree where Action {
+    schema: CommandSpec,
+    actions: Vec<Action>,
+}
+
+pub struct Invocation where Action {
+    pub action: Action,
+    pub parsed: ParsedMatches,
+}
+
+pub enum Dispatch where Action {
+    command(Invocation<Action>),
+    help(usize),
+    version,
+}
+
+impl Invocation<Action> where Action {
+    pub fn has(*self, key: str) -> bool = self.parsed.count(key) > 0usize;
+
+    pub fn value(*self, key: str, .index: ?usize = null) -> &self ?str {
+        if index is i? do { return self.parsed.value_at(key, i); }
+        self.parsed.value(key)
+    }
+
+    pub fn text(*self, key: str, .fallback: str = "") -> &(self, fallback) str {
+        self.value(key).unwrap_or(fallback)
+    }
+
+    pub fn number(*self, key: str) -> ?u64 {
+        self.parsed.get_u64(key)! { _ => return null, }
+    }
+
+    pub fn decode(*self, comptime T: Type) -> !CliErr T {
+        Command<T>.decode_level(self.parsed, self.parsed.depth() - 1usize)
+    }
+}
+
+impl CommandTree<Action> where Action :- Copy {
+    pub fn new(name: str, root: Action, .about: str = "", .version: str = "", .group: bool = false) -> !AllocErr Self {
+        let schema = CommandSpec.new(name, .about = about, .version = version, .subcommand_required = group, .strict = true)!;
+        var actions = Vec<Action>.new();
+        actions.push(root);
+        Self { schema: schema, actions: actions }
+    }
+
+    pub fn len(*self) -> usize = self.actions.len();
+
+    pub fn name(*self, node: usize) -> &self ?str {
+        self.schema.nodes.get_ref(node)?.name.as_str()
+    }
+
+    pub fn parent(*self, node: usize) -> ?usize {
+        self.schema.nodes.get_ref(node)?.parent_idx.*
+    }
+
+    pub fn action(*self, node: usize) -> ?Action = self.actions.get(node);
+
+    pub fn command(
+        *self, name: str, about: str, action: Action, .parent: usize = 0usize,
+        .group: bool = false, .forward_tail: bool = false, .negative_numbers: bool = false,
+    ) -> !AllocErr usize
+    where outcomes modify(self) and read(name, about, action'cell, action'reach) and connect(action'reach, self) and heap_effect()
+        and kill(self.actions.buffer(), self.schema.nodes.buffer(), self.schema.nodes.at_view(parent))
+    {
+        let node = self.schema.add_subcommand(name, .parent_idx = parent, .about = about, .subcommand_required = group)!;
+        let entry = self.schema.nodes.get_ref(node).unwrap();
+        entry.forward_tail.* = forward_tail;
+        entry.negative_numbers.* = negative_numbers;
+        self.actions.push(action);
+        node
+    }
+
+    pub fn options(*self, node: usize, comptime T: Type, .allow_empty: bool = false) -> !AllocErr void
+    where outcomes modify(self) and kill(self.schema.nodes.at_view(node)) and heap_effect()
+    {
+        Command<T>.group_options(self.schema, node, allow_empty)
+    }
+
+    pub fn flag(*self, node: usize, name: str, help: str, .short: ?char = null, .short_only: bool = false) -> !AllocErr void
+    where outcomes modify(self) and kill(self.schema.nodes.at_view(node)) and read(name, help) and heap_effect()
+    {
+        let long: ?str = if short_only { null } else { name }
+        self.schema.add_arg_to(node, ArgSpec.flag(name, .short = short, .long = long, .help = help))
+    }
+
+    pub fn option(
+        *self, node: usize, name: str, label: str, help: str,
+        .short: ?char = null, .key: ?str = null, .many: bool = false,
+        .short_only: bool = false, .join: str = "", .allow_empty: bool = false,
+    ) -> !AllocErr void
+    where outcomes modify(self) and kill(self.schema.nodes.at_view(node)) and read(name, label, help, key, join) and heap_effect()
+    {
+        let long: ?str = if short_only { null } else { name }
+        self.schema.add_arg_to(node, ArgSpec.option(key.unwrap_or(name), .short = short, .long = long,
+            .value_name = label, .multiple = many, .help = help, .join = join, .allow_empty = allow_empty))
+    }
+
+    pub fn positional(
+        *self, node: usize, key: str, label: str, help: str,
+        .required: bool = false, .many: bool = false, .allow_empty: bool = false,
+    ) -> !AllocErr void
+    where outcomes modify(self) and kill(self.schema.nodes.at_view(node)) and read(key, label, help) and heap_effect()
+    {
+        let entry? = self.schema.nodes.get_ref(node) else { return error AllocErr.InvalidLayout; }
+        var index = 0usize;
+        for i in 0usize..entry.args.len() {
+            let arg = entry.args.get_ref(i).unwrap();
+            if arg.is_positional() {
+                return error AllocErr.InvalidLayout while arg.multiple.*;
+                index += 1usize;
+            }
+        }
+        self.schema.add_arg_to(node, ArgSpec.positional(key, index, .value_name = label,
+            .required = required, .multiple = many, .help = help, .allow_empty = allow_empty))
+    }
+
+    pub fn shortcut(*self, node: usize, token: str, option: str, value: str) -> !AllocErr void
+    where outcomes modify(self) and kill(self.schema.nodes.at_view(node)) and read(token, option, value) and heap_effect()
+    {
+        self.schema.shortcut(node, token, option, value)
+    }
+
+    pub fn help(*self, node: usize) -> !AllocErr String {
+        render_help_string(self.schema, .node_idx = node)
+    }
+
+    pub fn topic(*self, path: *ParsedMatches, key: str) -> ?usize {
+        var node = 0usize;
+        for i in 0usize..path.count(key) {
+            node = self.schema.find_subcommand(node, path.value(key, .index = i)?)?;
+        }
+        node
+    }
+
+    pub fn parse_line(*self, text: str) -> !CliErr Dispatch<Action> {
+        let argv = ArgvList.from_cmdline(text)! {
+            AllocErr.OutOfMemory or AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+        }
+        self.parse(argv.ref)
+    }
+
+    pub fn parse(*self, argv: *ArgvList) -> !CliErr Dispatch<Action> {
+        var active = 0usize;
+        let parsed = parse_cmd.scan<DefaultAllocator, DefaultAllocator.default, DefaultAllocator, DefaultAllocator.default>(
+            self.schema, argv, active.ref,
+        )! {
+            CliErr.HelpRequested => return .help(active),
+            CliErr.VersionRequested => return .version,
+            AllocErr.OutOfMemory or AllocErr.InvalidLayout => builtin.control.runtime_abort(),
+        }
+        return .command(Invocation<Action> { action: self.actions.get(active).unwrap(), parsed: parsed });
+    }
+}
+
+enum Task { group, execute }
+derive Copy, Clone, Eq for Task;
+
+struct Settings {
+    ^cli.attrs.short('v')
+    pub verbose: bool,
+    pub files: Vec<String>,
+}
+
+test routed_actions_and_help_share_a_tree {
+    var tree = CommandTree<Task>.new("tool", .group, .group = true).unwrap();
+    let jobs = tree.ref.command("jobs", "Jobs", .group, .group = true).unwrap();
+    let run = tree.ref.command("run", "Run", .execute, .parent = jobs, .forward_tail = true).unwrap();
+    tree.ref.options(run, Settings).unwrap();
+    let .command(input) = tree.ref.parse_line("jobs run -v --files --help -- --help").unwrap() else { std.panic.assert(false); return; }
+    std.panic.assert(input.action == .execute and input.parsed.ref.forwarded(0usize) == "--help");
+    let values = input.ref.decode(Settings).unwrap();
+    std.panic.assert(values.verbose and values.files[0usize].as_str() == "--help");
+    let .help(id) = tree.ref.parse_line("jobs run --help").unwrap() else { std.panic.assert(false); return; }
+    std.panic.assert(id == run and tree.ref.parent(id) == jobs);
+    std.panic.assert(tree.ref.help(id).unwrap().as_str().contains("--files"));
+}

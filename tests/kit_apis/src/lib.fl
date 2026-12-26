@@ -72,3 +72,37 @@ test public_handler_registration {
     app.add(.get, "/health", health).unwrap();
     assert(app.add(.get, "/health", health) matches error web_kit.RouteErr.Duplicate);
 }
+
+struct Leaf {
+    ^cli_kit.attrs.positional(0usize)
+    pub file: String,
+    ^cli_kit.attrs.forward
+    pub tail: Vec<String>,
+}
+
+struct Tools {
+    ^cli_kit.attrs.subcommand
+    pub run: ?Leaf,
+}
+
+struct Root {
+    ^cli_kit.attrs.shared
+    ^cli_kit.attrs.long("jobs")
+    pub workers: u16 = 2u16,
+    ^cli_kit.attrs.subcommand
+    pub tools: ?Tools,
+}
+
+test nested_command_and_typed_action {
+    let app = Command<Root>.parse_line("tools run file --jobs 8 -- --help").unwrap();
+    assert(app.workers == 8u16);
+    let leaf = app.tools.unwrap().run.unwrap();
+    assert(leaf.tail[0usize].as_str() == "--help");
+    var tree = cli_kit.CommandTree<u16>.new("test", 0u16, .group = true).unwrap();
+    let node = tree.ref.command("run", "Run", 12u16).unwrap();
+    tree.ref.options(node, Leaf).unwrap();
+    let .command(cmd) = tree.ref.parse_line("run file -- --x").unwrap() else { assert(false); return; }
+    assert(cmd.action == 12u16);
+    let decoded = cmd.ref.decode(Leaf).unwrap();
+    assert(decoded.file.as_str() == "file" and decoded.tail[0usize].as_str() == "--x");
+}

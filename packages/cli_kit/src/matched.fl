@@ -314,6 +314,16 @@ where
         m.positional_equals(pos_idx, expected)
     }
 
+    pub fn level_count(*self, level: usize, id: str) -> usize {
+        let m? = self.levels.get_ref(level) else { return 0usize; }
+        m.occurrences(id)
+    }
+
+    pub fn level_value(*self, level: usize, id: str, index: usize) -> &self.levels.buffer() ?str {
+        let m? = self.levels.get_ref(level) else { return null; }
+        m.binding(id)?.values.get_ref(index)?.as_str()
+    }
+
     pub fn level_get_bool(*self, level_idx: usize, id: str) -> bool {
         let m? = self.levels.get_ref(level_idx) else { return false; }
         m.get_bool(id)
