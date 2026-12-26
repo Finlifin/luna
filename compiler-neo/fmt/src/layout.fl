@@ -359,7 +359,7 @@ impl Layout<A, alloc> where A :- Allocator, quote alloc: lift *A {
         return gap while not mark.line_before
             and end.barriers == before.barriers
             and width.saturating_add(suffix) <= available;
-        if mark.array_value and not mark.multiline {
+        if mark.array_value {
             let next = self.nested_indent()!;
             return gap while width > self.scope.style.max_width.*.as(usize).saturating_sub(next);
         }
@@ -448,17 +448,30 @@ impl Layout<A, alloc> where A :- Allocator, quote alloc: lift *A {
                 } else {
                     mark.kind != TokenKind.punct_gt
                 }
+                let has_comma =
+                    self.last.*.is_some() and self.last.*.unwrap().token == TokenKind.punct_comma;
 
-                self.lines.end_list(trailing)!;
+                self.lines.end_list(trailing, .emit_comma = not has_comma)!;
                 if trailing {
                     gap = Gap.tight;
                 }
             } else {
                 if self.last.* is left? do {
+                    let comma_item = left.token == TokenKind.punct_comma
+                        and if group.closure {
+                            self.mark(i - 1usize).parameter_comma
+                        } else {
+                            not self.mark(i - 1usize).parameter_comma
+                        }
+                    let pipe_open =
+                        group.closure
+                            and left.token == TokenKind.punct_pipe
+                            and i > 0usize
+                            and self.mark(i - 1usize).lambda_open;
                     if
                         is_open(left.token)
-                            or (left.token == TokenKind.punct_comma
-                                and not self.mark(i - 1usize).parameter_comma)
+                            or pipe_open
+                            or comma_item
                             or (group.clause and left.token == TokenKind.kw_where)
                     {
                         gap = Gap.tight;
@@ -487,11 +500,24 @@ impl Layout<A, alloc> where A :- Allocator, quote alloc: lift *A {
                 self.lines.indent.* = 0usize;
             }
 
-            self.verbatim(i, raw, gap, keep)!;
+            self.verbatim(i, mark.end, raw, gap, keep)!;
             self.last.* = self.mark(mark.end).edge(false);
             self.last_end.* = self.end(mark.end);
 
             return mark.end;
+        }
+        if
+            mark.import_group
+                and mark.kind == TokenKind.punct_lbrace
+                and self.scope.style.reorder_imports.*
+                and not self.scope.off.*
+                and keep == Keep.format
+        {
+            if mark.list_end is close? do {
+                if (self.try_sorted_path_group(i, close, gap)!) {
+                    return close;
+                }
+            }
         }
         if mark.context_open or is_open(mark.kind) {
             var frame = groups.frame(mark, self.scope.style.*, self.lines.column.*);
@@ -533,23 +559,35 @@ impl Layout<A, alloc> where A :- Allocator, quote alloc: lift *A {
             self.lines.literal(text, gap)!;
         }
 
-        if
-            mark.kind == TokenKind.punct_comma
-                and not mark.parameter_comma
-                and self.lines.active_list(self.stack.len()).is_some()
-        {
-            self.lines.list_item()!;
+        if mark.kind == TokenKind.punct_comma {
+            if self.lines.active_list(self.stack.len()) is group? do {
+                if group.closure == mark.parameter_comma {
+                    self.lines.list_item()!;
+                }
+            }
         }
 
         if mark.list_end is end? do {
             let ordinary =
-                (self.frame.* == Frame.list or self.frame.* == Frame.object)
+                (self.frame.* == Frame.list or self.frame.* == Frame.object or self.frame.* == Frame.path)
                     and is_open(mark.kind)
                     and not mark.context_open
                     and not self.mark(end).context_close;
-            if end > i + 1usize and (clause or ordinary) {
+            let lambda_list =
+                mark.lambda_open and end > i + 1usize and self.mark(end).barriers == mark.barriers;
+            if end > i + 1usize and (clause or ordinary or lambda_list) {
                 -- The group supplies the first gap when its first item is a code type.
                 let nested = mark.kind == TokenKind.punct_lt and self.mark(i + 1usize).context_open;
+                let wants_comma = if clause {
+                    self.kind(end) == TokenKind.punct_lbrace
+                } else {
+                    mark.kind != TokenKind.punct_lt
+                }
+                let forced = if lambda_list {
+                    false
+                } else {
+                    force_list or groups.force_break(mark, self.scope.style.*)
+                }
                 self
                     .lines
                     .start_list(
@@ -557,7 +595,9 @@ impl Layout<A, alloc> where A :- Allocator, quote alloc: lift *A {
                         end,
                         clause or self.frame.* == Frame.object or nested,
                         clause,
-                        force_list or groups.force_break(mark, self.scope.style.*),
+                        forced,
+                        wants_comma,
+                        lambda_list,
                     )!;
             }
         }

@@ -348,6 +348,7 @@ pub struct HirOwnerRecord {
     -- addition to the application module that owns the generated impl.
     pub template_module: ?ModuleId = null,
     pub visibility: Visibility,
+    pub repr_visibility: Visibility = Visibility.private_vis,
     pub modifiers: FnModifiers,
     pub named_impl_or_derive: ?SymId,
 

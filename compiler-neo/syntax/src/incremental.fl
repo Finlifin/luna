@@ -90,7 +90,12 @@ where
             if header is info? do {
                 if info.body is body? do {
                     let new_body = AstId.new((new_base + (body.index() - node_base)).as(u32));
-                    header = Header { vis: info.vis, flags: info.flags, body: new_body }
+                    header = Header {
+                        vis: info.vis,
+                        flags: info.flags,
+                        body: new_body,
+                        inner_vis: info.inner_vis,
+                    }
                 }
             }
 

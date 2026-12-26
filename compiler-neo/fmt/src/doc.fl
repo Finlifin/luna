@@ -1,0 +1,290 @@
+{-
+    Wadler-Lindig document arena for `luna_fmt`, extending the core
+    combinators with `if_break` / `trailing_comma` so wrapped lists,
+    parameters, grouped imports, closures, and `where` clauses synthesize
+    trailing commas only when their enclosing group breaks across lines.
+-}
+use std.mem.{AllocErr, Allocator, DefaultAllocator, realloc_effect}
+use std.prelude.*;
+use unicode_kit.display_width;
+
+enum LayoutErr {
+    UnknownDoc,
+    WidthOverflow,
+}
+
+derive Clone, Copy, Eq, Debug for LayoutErr;
+
+struct Doc {
+    index: usize,
+}
+
+derive Clone, Copy, Eq, Debug for Doc;
+
+enum Op {
+    text,
+    line,
+    soft_line,
+    hard_line,
+    concat { left: Doc, right: Doc },
+    group { body: Doc },
+    nest { step: usize, body: Doc },
+    align { body: Doc },
+    if_break { broken: Doc, flat: Doc },
+}
+
+derive Clone, Copy for Op;
+
+struct Size {
+    first: usize,
+    breaks: bool,
+    flat: ?usize,
+}
+
+derive Clone, Copy for Size;
+
+impl Size {
+    fn concat(self, other: Self) -> !LayoutErr Self {
+        var first = self.first;
+        if not self.breaks {
+            first = first.checked_add(other.first).ok_or(LayoutErr.WidthOverflow)!;
+        }
+        var flat: ?usize = null;
+        if self.flat is a? do {
+            if other.flat is b? do {
+                flat = a.checked_add(b).ok_or(LayoutErr.WidthOverflow)!;
+            }
+        }
+        Size { first: first, breaks: self.breaks or other.breaks, flat: flat }
+    }
+}
+
+struct Node where A :- Allocator, quote alloc: lift *A {
+    op: Op,
+    text: String<.A = A, .allocator = alloc>,
+    size: !LayoutErr Size,
+}
+
+struct Command {
+    doc: Doc,
+    indent: usize,
+    flat: bool,
+}
+
+derive Clone, Copy for Command;
+
+struct Docs
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    nodes: Vec<Node<A, allocator>, .A = A, .allocator = allocator>,
+}
+
+impl Docs<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    spec fn add_effect(*self, allocator: *A) -> MemoryEffect {
+        realloc_effect(self, self.nodes.buffer(), allocator)
+    }
+
+    fn new() -> Self {
+        Self { nodes: Vec<Node<A, alloc>, .A = A, .allocator = alloc>.new() }
+    }
+
+    fn size(*self, doc: Doc) -> !LayoutErr Size {
+        let node? = self.nodes.get_ref(doc.index) else { return error LayoutErr.UnknownDoc; }
+        node.size.*
+    }
+
+    fn measure(*self, op: Op, text: str) -> !LayoutErr Size {
+        op match {
+            .text => {
+                let w = display_width(text);
+                Size { first: w, breaks: false, flat: w }
+            },
+            .line => Size { first: 0usize, breaks: true, flat: 1usize },
+            .soft_line => Size { first: 0usize, breaks: true, flat: 0usize },
+            .hard_line => Size { first: 0usize, breaks: true, flat: null },
+            .concat { left, right } => self.size(left)!.concat(self.size(right)!),
+            .group { body } => self.size(body),
+            .nest { step: _, body } => self.size(body),
+            .align { body } => self.size(body),
+            .if_break { broken, flat } => {
+                let b = self.size(broken)!;
+                let f = self.size(flat)!;
+                Size { first: b.first, breaks: b.breaks, flat: f.flat }
+            },
+        }
+    }
+
+    fn add(*self, op: Op, .literal: str = "") -> !AllocErr Doc {
+        let doc = Doc { index: self.nodes.len() }
+        let size = self.measure(op, literal);
+        let owned = String<.A = A, .allocator = alloc>.try_from_str(literal)!;
+        self.nodes.try_push(Node<A, alloc> { op: op, text: owned, size: size })!;
+        doc
+    }
+
+    fn try_text(*self, text: str) -> !AllocErr Doc
+    where
+        outcomes self.add_effect(alloc) and read(text),
+    {
+        var it = text.split("\n");
+        var doc = self.add(.text, .literal = it.next().unwrap_or(""))!;
+        while it.next() is part? do {
+            let hard = self.add(.hard_line)!;
+            doc = self.add(.concat { left: doc, right: hard })!;
+            let tail = self.add(.text, .literal = part)!;
+            doc = self.add(.concat { left: doc, right: tail })!;
+        }
+        doc
+    }
+
+    fn line(*self) -> !AllocErr Doc
+    where
+        outcomes self.add_effect(alloc),
+    {
+        self.add(.line)
+    }
+
+    fn soft_line(*self) -> !AllocErr Doc
+    where
+        outcomes self.add_effect(alloc),
+    {
+        self.add(.soft_line)
+    }
+
+    fn hard_line(*self) -> !AllocErr Doc
+    where
+        outcomes self.add_effect(alloc),
+    {
+        self.add(.hard_line)
+    }
+
+    fn concat(*self, left: Doc, right: Doc) -> !AllocErr Doc
+    where
+        outcomes self.add_effect(alloc),
+    {
+        self.add(.concat { left: left, right: right })
+    }
+
+    fn group(*self, body: Doc) -> !AllocErr Doc
+    where
+        outcomes self.add_effect(alloc),
+    {
+        self.add(.group { body: body })
+    }
+
+    fn nest(*self, step: usize, body: Doc) -> !AllocErr Doc
+    where
+        outcomes self.add_effect(alloc),
+    {
+        self.add(.nest { step: step, body: body })
+    }
+
+    fn if_break(*self, broken: Doc, flat: Doc) -> !AllocErr Doc
+    where
+        outcomes self.add_effect(alloc),
+    {
+        self.add(.if_break { broken: broken, flat: flat })
+    }
+
+    fn trailing_comma(*self) -> !AllocErr Doc
+    where
+        outcomes self.add_effect(alloc),
+    {
+        let broken = self.add(.text, .literal = ",")!;
+        let flat = self.add(.text, .literal = "")!;
+        self.if_break(broken, flat)
+    }
+
+    fn fits(*self, body: Doc, stack: *Vec<Command, .A = A, .allocator = alloc>, available: usize) -> bool {
+        let width? = self.nodes[body.index].size.*.unwrap().flat else { return false; }
+        return false while width > available;
+        var room = available - width;
+        var i = stack.len();
+        while i != 0usize {
+            i -= 1usize;
+            let cmd = stack[i].*;
+            let size = self.nodes[cmd.doc.index].size.*.unwrap();
+            let used = if cmd.flat { size.flat.unwrap() } else { size.first }
+            return false while used > room;
+            return true while not cmd.flat and size.breaks;
+            room -= used;
+        }
+        true
+    }
+
+    fn reserve_line(
+        out: *String<.A = A, .allocator = alloc>,
+        pending: usize,
+        bytes: usize,
+    ) -> ![AllocErr, LayoutErr] void {
+        let extra = pending.checked_add(bytes).ok_or(LayoutErr.WidthOverflow)!;
+        let total = out.len().checked_add(extra).ok_or(LayoutErr.WidthOverflow)!;
+        return error LayoutErr.WidthOverflow while total > isize.MAX.as(usize);
+        out.try_reserve(extra)!;
+        for _ in 0usize..pending {
+            out.try_push_char(' ')!;
+        }
+    }
+
+    fn try_render(
+        *self,
+        doc: Doc,
+        width: usize,
+    ) -> ![AllocErr, LayoutErr] String<.A = A, .allocator = alloc> {
+        let _ = self.size(doc)!;
+        var stack = Vec<Command, .A = A, .allocator = alloc>.new();
+        stack.try_push(Command { doc: doc, indent: 0usize, flat: false })!;
+        var out = String<.A = A, .allocator = alloc>.new();
+        var col = 0usize;
+        var pending = 0usize;
+        while stack.pop() is cmd? do {
+            let node = self.nodes[cmd.doc.index];
+            let flat = cmd.flat;
+            let indent = cmd.indent;
+            node.op.* match {
+                .text => {
+                    continue while node.text.is_empty();
+                    col = col.checked_add(node.size.*.unwrap().first).ok_or(LayoutErr.WidthOverflow)!;
+                    Self.reserve_line(out.ref, pending, node.text.len())!;
+                    pending = 0usize;
+                    out.try_push_str(node.text.as_str())!;
+                },
+                .concat { left, right } => {
+                    stack.try_push(Command { doc: right, indent: indent, flat: flat })!;
+                    stack.try_push(Command { doc: left, indent: indent, flat: flat })!;
+                },
+                .nest { step, body } => {
+                    let next = indent.checked_add(step).ok_or(LayoutErr.WidthOverflow)!;
+                    stack.try_push(Command { doc: body, indent: next, flat: flat })!;
+                },
+                .align { body } => stack.try_push(Command { doc: body, indent: col, flat: flat })!,
+                .group { body } => {
+                    let fits = flat or (col <= width and self.fits(body, stack.ref, width - col));
+                    stack.try_push(Command { doc: body, indent: indent, flat: fits })!;
+                },
+                .if_break { broken, flat: flat_doc } => {
+                    let chosen = if flat { flat_doc } else { broken }
+                    stack.try_push(Command { doc: chosen, indent: indent, flat: flat })!;
+                },
+                _ => {
+                    if flat {
+                        if node.op.* matches .line {
+                            col = col.checked_add(1usize).ok_or(LayoutErr.WidthOverflow)!;
+                            Self.reserve_line(out.ref, pending, 1usize)!;
+                            pending = 0usize;
+                            out.try_push_char(' ')!;
+                        }
+                    } else {
+                        out.try_push_char('\n')!;
+                        pending = indent;
+                        col = indent;
+                    }
+                },
+            }
+        }
+        out
+    }
+}

@@ -6,7 +6,7 @@
 use cursor.Cursor;
 use errors.LexErr;
 use luna_base.{BaseErr, ExtraSlice, OpPostfix, StringPool, emit_diag, str_as_bytes}
-use raw_input.{Alias, Paths, capture}
+use raw_input.{Alias, CaptureMode, Paths, capture, capture_hash_braces}
 use scanner.{Step, StringFrame, update_modes}
 
 use source_map.{FileId, SourceMap, SourceSpan}
@@ -166,26 +166,30 @@ where
             cur.remember(kind);
             gap = self.trivia.len().as(u32);
             newline = null;
-            if
-                (paths.active or kind == .punct_at)
-                    and (paths.feed(kind, cur.since(start), payload, aliases.ref)!)
-            {
-                let begin = cur.pos;
-                capture(cur.ref);
+            if paths.active or kind == .punct_at {
+                let mode = paths.feed(kind, cur.since(start), payload, start, cur.pos, aliases.ref)!;
+                if mode != .none {
+                    let begin = cur.pos;
+                    mode match {
+                        .balanced => capture(cur.ref),
+                        .hash_braces(n) => capture_hash_braces(cur.ref, n),
+                        .none => {},
+                    }
 
-                if cur.pos > begin {
-                    return error LexErr.TokenLimitExceeded while self.hot.len() >= u32.MAX.as(usize);
-                    self
-                        .append(
-                            TokenHotRow {
-                                kind: .macro_raw_text,
-                                payload: 0u32,
-                                byte_start: begin.as(u32),
-                                byte_len: (cur.pos - begin).as(u32),
-                            },
-                            gap,
-                            null,
-                        )!;
+                    if cur.pos > begin {
+                        return error LexErr.TokenLimitExceeded while self.hot.len() >= u32.MAX.as(usize);
+                        self
+                            .append(
+                                TokenHotRow {
+                                    kind: .macro_raw_text,
+                                    payload: 0u32,
+                                    byte_start: begin.as(u32),
+                                    byte_len: (cur.pos - begin).as(u32),
+                                },
+                                gap,
+                                null,
+                            )!;
+                    }
                 }
             }
         }

@@ -2,7 +2,12 @@
     Resolve source files with the public, effectful package-set API. These
     cases observe names and identity across path, package and hot boundaries.
 -}
-use assemble.{build_package_set_base, build_package_set_base_with_asts, extend_package_set, extend_package_set_owned}
+use assemble.{
+    build_package_set_base,
+    build_package_set_base_with_asts,
+    extend_package_set,
+    extend_package_set_owned,
+}
 use luna_base.{DeclId, ModuleId, PackageId, StringPool, SymId, emit_diag}
 use luna_lex.TokenId;
 use luna_syntax.{AstId, AstNodeView, AstTag}
@@ -220,7 +225,10 @@ test hot_extension_preserves_decl_and_scope_ids {
     std.panic.assert(hot.tree.local(root, public_name).unwrap().target == BindingTarget.decl(original_id));
 
     let mounted = extend_package_set_owned(
-        frozen, inputs.as_slice().slice(1usize, 2usize).unwrap(), sources.ref, strings.ref,
+        frozen,
+        inputs.as_slice().slice(1usize, 2usize).unwrap(),
+        sources.ref,
+        strings.ref,
     )# {
         emit_diag(_) => {},
     }
@@ -1042,6 +1050,16 @@ test raw_source_macros_use_qualified_names_aliases_and_globs {
     std.panic.assert_eq(wrong[0usize].suggestions[0usize].replacement.as_str(), "raw");
     let broken = diagnostics_for("const s = @builtin.str.raw { { \" }");
     std.panic.assert_eq(broken[0usize].code.*, diag_codes.E3018);
+
+    let grouped_and_hash =
+        "@use builtin.str.{raw, raw_aligned as aligned};\n"
+        "const a = @raw #{ unmatched } { \" }#;\n"
+        "const b = @aligned ##{\n"
+        "    one }# two\n"
+        "      three\n"
+        "}##;\n"
+        "const c = @builtin.str.raw #{}#;\n";
+    std.panic.assert(diagnostics_for(grouped_and_hash).is_empty());
 }
 
 test retained_asts_match_expanded_files_and_validate_identity {

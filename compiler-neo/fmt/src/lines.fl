@@ -4,7 +4,7 @@
     need the rendered final column before a run can be aligned.
 -}
 use config.{FormatConfig, FormatErr, NewlineStyle}
-use pretty_print.{Doc, Docs}
+use doc.{Doc, Docs, LayoutErr}
 use spacing.{Binary, Gap}
 use std.mem.{AllocErr, Allocator, realloc_effect}
 use std.prelude.*;
@@ -37,6 +37,8 @@ struct ListGroup {
     padded: bool,
     clause: bool,
     forced: bool,
+    trailing_comma: bool,
+    closure: bool,
 }
 
 derive Clone, Copy for ListGroup;
@@ -275,6 +277,8 @@ impl Lines<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *
         padded: bool,
         clause: bool,
         forced: bool,
+        trailing_comma: bool,
+        closure: bool,
     ) -> !AllocErr void {
         let prefix = self.current.*.unwrap();
         self
@@ -289,6 +293,8 @@ impl Lines<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *
                     padded: padded,
                     clause: clause,
                     forced: forced,
+                    trailing_comma: trailing_comma,
+                    closure: closure,
                 },
             )!;
         self.has_chain.* = false;
@@ -315,10 +321,14 @@ impl Lines<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *
         self.current.* = self.docs.try_text("")!;
     }
 
-    fn end_list(*self, trailing: bool) -> !AllocErr void {
+    fn end_list(*self, trailing: bool, .emit_comma: bool = true) -> !AllocErr void {
         self.list_item()!;
         let top = self.lists.pop().unwrap();
-        var items = self.docs.nest(self.style.tab_spaces.*.as(usize), top.parts.unwrap())!;
+        var body = top.parts.unwrap();
+        if emit_comma and top.trailing_comma {
+            body = self.docs.concat(body, self.docs.trailing_comma()!)!;
+        }
+        var items = self.docs.nest(self.style.tab_spaces.*.as(usize), body)!;
         if top.clause {
             let head = self.docs.concat(self.docs.line()!, self.docs.try_text("where")!)!;
             items = self.docs.concat(head, items)!;
@@ -338,7 +348,7 @@ impl Lines<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *
     fn queue(*self) -> !AllocErr void {
         -- A verbatim region or hard line may terminate a document early.
         while not self.lists.is_empty() {
-            self.end_list(false)!;
+            self.end_list(false, .emit_comma = false)!;
         }
         let row = self.docs.group(self.operand(null)!)!;
         let hard = self.docs.hard_line()!;
@@ -355,8 +365,8 @@ impl Lines<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *
 
     fn render_region(*self) -> ![AllocErr, FormatErr] String<.A = A, .allocator = alloc> {
         let text = self.docs.try_render(self.region.*.unwrap(), self.region_width.*)! {
-            pretty_print.LayoutErr.WidthOverflow => return error FormatErr.BudgetExceeded,
-            pretty_print.LayoutErr.UnknownDoc => return error FormatErr.VerifyMismatch,
+            LayoutErr.WidthOverflow => return error FormatErr.BudgetExceeded,
+            LayoutErr.UnknownDoc => return error FormatErr.VerifyMismatch,
         }
         self.region.* = null;
 

@@ -455,6 +455,7 @@ where
 
     pub fn try_insert(*self, index: usize, value: T) -> !AllocErr bool
     where
+        requires separated(self.buffer(), value'reach),
         outcomes self.grow_effect(alloc),
     {
         let len = self.raw_len.*;
@@ -483,6 +484,7 @@ where
 
     pub fn insert(*self, index: usize, value: T) -> !DecideAllocErr(alloc) bool
     where
+        requires separated(self.buffer(), value'reach),
         outcomes self.grow_effect(alloc),
     {
         deliver_alloc<alloc>(self.try_insert(index, value))

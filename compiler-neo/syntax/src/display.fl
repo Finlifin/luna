@@ -11,11 +11,28 @@ use source_map.{FileId, SourceMap}
 use std.mem.Allocator;
 use std.prelude.*;
 
+fn write_quoted(out: *W, value: str) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    out.write_str("\"")!;
+    var it = value.chars();
+    while it.next() is ch? do {
+        ch match {
+            '\0' => out.write_str("\\0")!,
+            '\t' => out.write_str("\\t")!,
+            '\n' => out.write_str("\\n")!,
+            '\r' => out.write_str("\\r")!,
+            '\\' => out.write_str("\\\\")!,
+            '"' => out.write_str("\\\"")!,
+            _ => out.write_char(ch)!,
+        }
+    }
+    out.write_str("\"")
+}
+
 fn write_label(out: *W, key: str, value: str) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
     out.write_str(" (")!;
     out.write_str(key)!;
     out.write_str(" ")!;
-    value.write_debug(out)!;
+    write_quoted(out, value)!;
     out.write_str(")")
 }
 

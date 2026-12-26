@@ -167,7 +167,8 @@ where
 
             .punct_dot => self.range_tail(cp, focus, b),
             _ => {
-                let next = (op == TokenKind.punct_arrow).select(bp, bp + 1u8);
+                let next =
+                    (op == TokenKind.punct_arrow or op == TokenKind.punct_implies).select(bp, bp + 1u8);
                 self.expr(next, b)!;
 
                 let tag = op.is_separated_op().select(AstTag.expr_sep_binary, AstTag.expr_binary);
@@ -310,22 +311,18 @@ where
 
     fn member(*self, cp: ParseCheckpoint, tag: AstTag) -> !AllocErr void {
         let focus = self.tok();
+        let kind = self.peek();
         let name = self.sym();
-        self.peek() match {
-            .ident
-            or .kw_self_cap
-            or .kw_self_lower
-            or .kw_opaque
-            or .kw_static
-            or .kw_extend
-            or .kw_ghost
-            or .kw_lemma
-            or .kw_axiom
-            or .kw_opens
-            or .kw_fn_cap => self.bump(),
-            _ => self.complain("expected a member name")!,
+        let is_kw = kind != TokenKind.ident and is_member_keyword(kind);
+        if kind == TokenKind.ident or is_kw {
+            self.bump();
+        } else {
+            self.complain("expected a member name")!;
         }
-        self.finish(cp, tag, .name = name, .focus = focus)
+        self.finish(cp, tag, .name = name, .focus = focus)!;
+        if is_kw {
+            self.keyword_nodes.try_push((self.last_id(), focus))!;
+        }
     }
 
     fn literal(*self, tag: AstTag) -> !AllocErr void {
@@ -363,5 +360,71 @@ where
             }
         }
         self.finish(cp, .expr_str_interp)
+    }
+}
+
+-- Contextual and reserved keywords accepted as qualified member or path
+-- components (matching Stage-0 `is_member_id_token`, excluding postfix-dot
+-- operators `.use`, `.ref`, `.await`, `.dyn`, `.as`).
+pure fn is_member_keyword(kind: TokenKind) -> bool {
+    kind match {
+        .kw_self_cap
+        or .kw_self_lower
+        or .kw_fn_cap
+        or .kw_axiom
+        or .kw_extend
+        or .kw_ghost
+        or .kw_lemma
+        or .kw_opaque
+        or .kw_opens
+        or .kw_static
+        or .kw_inline
+        or .kw_case
+        or .kw_catch
+        or .kw_atomic
+        or .kw_spec
+        or .kw_verified
+        or .kw_pure
+        or .kw_unsafe
+        or .kw_comptime
+        or .kw_defer
+        or .kw_test
+        or .kw_template
+        or .kw_async
+        or .kw_derive
+        or .kw_effect
+        or .kw_typealias
+        or .kw_newtype
+        or .kw_const
+        or .kw_mod
+        or .kw_struct
+        or .kw_enum
+        or .kw_union
+        or .kw_trait
+        or .kw_impl
+        or .kw_assoc
+        or .kw_define
+        or .kw_error
+        or .kw_lift
+        or .kw_implicit
+        or .kw_outcomes
+        or .kw_predicate
+        or .kw_refines
+        or .kw_requires
+        or .kw_ensures
+        or .kw_decreases
+        or .kw_invariant
+        or .kw_asserts
+        or .kw_assumes
+        or .kw_forall
+        or .kw_exists
+        or .kw_handles
+        or .kw_matches
+        or .kw_quote
+        or .kw_resume
+        or .kw_when
+        or .kw_where
+        or .kw_lambda => true,
+        _ => false,
     }
 }

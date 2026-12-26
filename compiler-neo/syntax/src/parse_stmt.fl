@@ -229,14 +229,42 @@ where
             .kw_resume => AstTag.expr_resume,
             _ => AstTag.expr_return,
         }
-        self.peek() match {
-            .punct_comma or .punct_rbrace or .punct_semi or .kw_while or .eof => {},
-            _ => {
-                self.expr(0u8, b)!;
-                if op == TokenKind.kw_return {
-                    self.parenthesis_warning(false)!;
-                }
-            },
+        if
+            (op == TokenKind.kw_break or op == TokenKind.kw_continue)
+                and (self.peek() matches .punct_colon or .punct_quote)
+                and self.ahead(1usize) == TokenKind.ident
+        {
+            let prefix = self.peek();
+            let start = self.pos.*;
+            let lbl_tok = luna_lex.TokenId.new((start + 1usize).as(u32)).unwrap();
+            let lbl = self.tree.token_text(lbl_tok).unwrap_or("label");
+            let kw = (op == TokenKind.kw_break).select("break", "continue");
+            let pfx = (prefix == TokenKind.punct_colon).select(":", "'");
+            let code = (prefix == TokenKind.punct_colon).select(diag_codes.E2004, diag_codes.E2006);
+            let msg =
+                std
+                    .fmt
+                    .format(
+                        "`{}` references a loop label directly as `{} {}` without `{}`",
+                        kw,
+                        kw,
+                        lbl,
+                        pfx,
+                    );
+            let help = std.fmt.format("Write `{} {};`.", kw, lbl);
+            self.advice(code, self.region(start, start + 1usize), msg.as_str(), help.as_str(), lbl)!;
+            self.bump();
+            self.leaf(.expr_ident)!;
+        } else {
+            self.peek() match {
+                .punct_comma or .punct_rbrace or .punct_semi or .kw_while or .eof => {},
+                _ => {
+                    self.expr(0u8, b)!;
+                    if op == TokenKind.kw_return {
+                        self.parenthesis_warning(false)!;
+                    }
+                },
+            }
         }
         if self.peek() == TokenKind.kw_while {
             let guard = self.tok();

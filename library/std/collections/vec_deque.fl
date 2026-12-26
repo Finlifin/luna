@@ -216,6 +216,7 @@ where
 
     pub fn try_push_back(*self, value: T) -> !AllocErr void
     where
+        requires separated(self.buffer(), value'reach),
         outcomes self.grow_effect(alloc),
     {
         let len = self.raw_len.*;
@@ -239,6 +240,7 @@ where
 
     pub fn push_back(*self, value: T) -> !DecideAllocErr(alloc) void
     where
+        requires separated(self.buffer(), value'reach),
         outcomes self.grow_effect(alloc),
     {
         deliver_alloc<alloc>(self.try_push_back(value))

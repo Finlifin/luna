@@ -92,7 +92,7 @@ test manifest_real_umbrella_and_members {
         _ => std.panic.panic("workspace parse"),
     }
     std.panic.assert_eq(ws.ref.name.as_str(), "luna");
-    std.panic.assert_eq(ws.ref.members.len(), 25usize);
+    std.panic.assert_eq(ws.ref.members.len(), 26usize);
     for i in 0usize..ws.ref.members.len() {
         let root = std.path.join_paths("compiler-neo", ws.ref.members[i].as_str());
         let path = root.join("package.fl");

@@ -10,11 +10,28 @@ use luna_base.StringPool;
 use std.mem.Allocator;
 use std.prelude.*;
 
+fn write_quoted(out: *W, value: str) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
+    out.write_str("\"")!;
+    var it = value.chars();
+    while it.next() is ch? do {
+        ch match {
+            '\0' => out.write_str("\\0")!,
+            '\t' => out.write_str("\\t")!,
+            '\n' => out.write_str("\\n")!,
+            '\r' => out.write_str("\\r")!,
+            '\\' => out.write_str("\\\\")!,
+            '"' => out.write_str("\\\"")!,
+            _ => out.write_char(ch)!,
+        }
+    }
+    out.write_str("\"")
+}
+
 fn field(out: *W, key: str, value: str) -> !W.as(ByteWriter).Err void where W :- ByteWriter {
     out.write_str(" (")!;
     out.write_str(key)!;
     out.write_str(" ")!;
-    value.write_debug(out)!;
+    write_quoted(out, value)!;
     out.write_str(")")
 }
 
@@ -59,6 +76,10 @@ where
         if node.element is .item(item) do {
             let owner = hir.owner(item).unwrap();
             field(out, "visibility", owner.visibility'tag_name)!;
+
+            if owner.item_tag == .newtype_def {
+                field(out, "repr-visibility", owner.repr_visibility'tag_name)!;
+            }
 
             if owner.is_transparent_body {
                 out.write_str(" (transparent)")!;

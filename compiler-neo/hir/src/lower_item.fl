@@ -144,6 +144,11 @@ where
         let key = ast.symbol(frame.node);
         let flags = ast.fn_modifiers(frame.node);
         let vis = ast.visibility(frame.node);
+        let repr_vis = if kind == .newtype_def {
+            ast.inner_visibility(frame.node)
+        } else {
+            Visibility.private_vis
+        }
         var named = kind match {
             .impl_def or .impl_trait_def or .derive_def => key,
             _ => null,
@@ -188,6 +193,7 @@ where
                     module: frame.module,
                     lexical_parent: frame.parent,
                     visibility: vis,
+                    repr_visibility: repr_vis,
                     modifiers: flags,
                     named_impl_or_derive: named,
                     mount_parent: container,

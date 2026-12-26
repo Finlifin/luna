@@ -73,6 +73,7 @@ where
     var cursor = Cursor<map, file, A, allocator>.new(config);
     deliver_alloc<allocator>(cursor.load(tokens))!;
     deliver_alloc<allocator>(cursor.complete())!;
+    deliver_alloc<allocator>(cursor.intern_keywords(strings))!;
     for issue in cursor.issues {
         emit_diag(issue)#;
     }
@@ -105,6 +106,7 @@ where
     var cursor = Cursor<map, file, A, alloc>.new(ParseConfig.default_config());
     deliver_alloc<alloc>(cursor.load(new_tokens))!;
     deliver_alloc<alloc>(cursor.incremental(prev, dirty_start, dirty_end))!;
+    deliver_alloc<alloc>(cursor.intern_keywords(strings))!;
     for issue in cursor.issues {
         emit_diag(issue)#;
     }

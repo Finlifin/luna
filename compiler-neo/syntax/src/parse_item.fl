@@ -173,7 +173,11 @@ where
 
         if self.eat(.punct_eq) {
             if op == TokenKind.kw_newtype {
-                let _ = self.eat(.kw_pub) or self.eat(.kw_private);
+                when {
+                    self.eat(.kw_pub) => info.inner_vis = .public,
+                    self.eat(.kw_private) => info.inner_vis = .private_vis,
+                    else => info.inner_vis = .private_vis,
+                }
             }
             self.expr(0u8, .unrestricted)!;
             info.body = self.last_id();

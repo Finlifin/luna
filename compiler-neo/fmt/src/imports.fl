@@ -1,22 +1,45 @@
 {-
-    Sort only adjacent, comment-free top-level imports. Keep their
-    original token ranges intact and do not move imports across an
-    attributed item or a directive. Compare significant tokens only.
+    Sort adjacent, comment-free top-level `use` and `@use` imports within
+    their visibility/macro partition, and lexicographically sort comment-free
+    sub-items inside grouped `{b, a}` import braces.
 -}
 use config.FormatErr;
 use directives.Keep;
+use groups.Frame;
 use layout.Layout;
 use luna_base.str_as_bytes;
 use luna_lex.{TokenKind, TriviaKind}
+use spacing.{Edge, Gap}
 use std.mem.{AllocErr, Allocator}
 use std.prelude.*;
 
+struct PathSlice {
+    start: usize,
+    end: usize,
+}
+
+derive Clone, Copy for PathSlice;
+
 impl:order_imports Layout<A, alloc> where A :- Allocator, quote alloc: lift *A {
+    fn import_partition(*self, i: usize) -> u8 {
+        let first = self.kind(i);
+        let second = if i + 1usize < self.marks.*.len() { self.kind(i + 1usize) } else { TokenKind.eof }
+        first match {
+            .kw_use => 0u8,
+            .kw_pub if second == TokenKind.punct_at => 4u8,
+            .kw_pub => 1u8,
+            .kw_private if second == TokenKind.punct_at => 5u8,
+            .kw_private => 2u8,
+            .punct_at => 3u8,
+            _ => 255u8,
+        }
+    }
+
     fn sortable(*self, i: usize, first: usize) -> bool {
         return false while i >= self.marks.*.len();
         let mark = self.mark(i);
         return false while not mark.top or not mark.import or self.kind(i) == TokenKind.punct_caret;
-        return false while self.kind(i) != self.kind(first);
+        return false while self.import_partition(i) != self.import_partition(first);
         return false while i != first and self.line_gap(mark) == .paragraph;
 
         if mark.commented {
@@ -43,12 +66,12 @@ impl:order_imports Layout<A, alloc> where A :- Allocator, quote alloc: lift *A {
         true
     }
 
-    fn compare_imports(*self, left: usize, right: usize) -> Order {
-        let ln = self.mark(left).end - left + 1usize;
-        let rn = self.mark(right).end - right + 1usize;
+    fn compare_token_ranges(*self, l_start: usize, l_end: usize, r_start: usize, r_end: usize) -> Order {
+        let ln = l_end - l_start + 1usize;
+        let rn = r_end - r_start + 1usize;
         for i in 0usize..ln.min(rn) {
-            let a = str_as_bytes(self.slice(self.start(left + i), self.end(left + i)));
-            let b = str_as_bytes(self.slice(self.start(right + i), self.end(right + i)));
+            let a = str_as_bytes(self.slice(self.start(l_start + i), self.end(l_start + i)));
+            let b = str_as_bytes(self.slice(self.start(r_start + i), self.end(r_start + i)));
             let result = a.cmp(b.ref);
             result match {
                 .equal => {},
@@ -57,6 +80,10 @@ impl:order_imports Layout<A, alloc> where A :- Allocator, quote alloc: lift *A {
             }
         }
         ln.cmp(rn.ref)
+    }
+
+    fn compare_imports(*self, left: usize, right: usize) -> Order {
+        self.compare_token_ranges(left, self.mark(left).end, right, self.mark(right).end)
     }
 
     fn import_run(*self, start: usize) -> ![AllocErr, FormatErr] usize {
@@ -83,5 +110,88 @@ impl:order_imports Layout<A, alloc> where A :- Allocator, quote alloc: lift *A {
             }
         }
         i
+    }
+
+    fn emit_synthetic_comma(*self) -> ![AllocErr, FormatErr] void {
+        self.lines.literal(",", .tight)!;
+        if self.lines.active_list(self.stack.len()) is group? do {
+            if not group.closure {
+                self.lines.list_item()!;
+            }
+        }
+        self.last.* = Edge { token: TokenKind.punct_comma, prefix: false, binary: null }
+    }
+
+    fn try_sorted_path_group(*self, open: usize, close: usize, gap: Gap) -> ![AllocErr, FormatErr] bool {
+        return false while close <= open + 1usize;
+        for idx in (open + 1usize)..close {
+            return false while self.mark(idx).commented;
+        }
+        let close_mark = self.mark(close);
+        return false while close_mark.leading_comment;
+
+        var items = Vec<PathSlice, .A = A, .allocator = alloc>.new();
+        var item_start = open + 1usize;
+        var depth = 0usize;
+        var has_trailing_comma = false;
+        for idx in (open + 1usize)..close {
+            let k = self.kind(idx);
+            when {
+                k == TokenKind.punct_lbrace => depth += 1usize,
+                k == TokenKind.punct_rbrace => depth = depth.saturating_sub(1usize),
+                k == TokenKind.punct_comma and depth == 0usize => {
+                    if idx > item_start {
+                        items.try_push(PathSlice { start: item_start, end: idx - 1usize })!;
+                    }
+                    item_start = idx + 1usize;
+                    if idx + 1usize == close {
+                        has_trailing_comma = true;
+                    }
+                },
+                else => {},
+            }
+        }
+        if item_start < close {
+            items.try_push(PathSlice { start: item_start, end: close - 1usize })!;
+        }
+        return false while items.len() <= 1usize;
+
+        var sorted = items.as_slice();
+        sorted.sort_by(|l, r| do { self.compare_token_ranges(l.start.*, l.end.*, r.start.*, r.end.*) });
+
+        let open_mark = self.mark(open);
+        let frame = groups.frame(open_mark, self.scope.style.*, self.lines.column.*);
+        self.enter(frame)!;
+        self.lines.continued.* = not self.clauses.* and self.lines.indent.* > self.indent.*;
+        self.lines.literal("{", gap)!;
+        if self.frame.* == Frame.path {
+            self
+                .lines
+                .start_list(
+                    self.stack.len(),
+                    close,
+                    false,
+                    false,
+                    groups.force_break(open_mark, self.scope.style.*),
+                    true,
+                    false,
+                )!;
+        }
+        self.last.* = open_mark.edge(false);
+        self.last_end.* = self.end(open);
+
+        for k in 0usize..sorted.len() {
+            let item = sorted[k].*;
+            var pos = item.start;
+            while pos <= item.end {
+                pos = self.print_token(pos)! + 1usize;
+            }
+            if k + 1usize < sorted.len() or has_trailing_comma {
+                self.emit_synthetic_comma()!;
+            }
+        }
+
+        let _ = self.print_token(close)!;
+        true
     }
 }

@@ -6,7 +6,7 @@
 -}
 use ast.{AstId, AstLinks, AstTag, AstTree, Atom, Header, TopLevelEntry, empty_tree}
 use hash.hash_entry;
-use luna_base.{CompilerDiag, Digest128, ExtraSlice, ItemRelSpan, SymId}
+use luna_base.{BaseErr, CompilerDiag, Digest128, ExtraSlice, ItemRelSpan, StringPool, SymId}
 use luna_lex.{TokenId, TokenKind, TokenStream}
 use parse_macro.Capture;
 use parser.{ParseCheckpoint, ParseConfig}
@@ -27,6 +27,7 @@ where
     pending: Vec<AstId, .A = A, .allocator = alloc>,
     issues: Vec<CompilerDiag, .A = A, .allocator = alloc>,
     templates: HashMap<SymId, Tuple<Capture, usize>, .A = A, .allocator = alloc>,
+    keyword_nodes: Vec<Tuple<AstId, TokenId>, .A = A, .allocator = alloc>,
     config: ParseConfig,
     pos: usize,
     origin: u32,
@@ -47,6 +48,7 @@ where
             pending: Vec<AstId, .A = A, .allocator = alloc>.new(),
             issues: Vec<CompilerDiag, .A = A, .allocator = alloc>.new(),
             templates: HashMap<SymId, Tuple<Capture, usize>, .A = A, .allocator = alloc>.new(),
+            keyword_nodes: Vec<Tuple<AstId, TokenId>, .A = A, .allocator = alloc>.new(),
             config: config,
             pos: 0usize,
             origin: 0u32,
@@ -249,6 +251,24 @@ where
         self.finish(cp, .file_scope)!;
         self.tree.set_root(self.last_id());
         self.tree.had_errors.* = not self.issues.is_empty();
+    }
+
+    fn intern_keywords(*self, strings: *StringPool<.A = SA, .allocator = salloc>) -> !AllocErr void
+    where
+        SA: Type,
+        requires SA :- Allocator,
+        quote salloc: lift *SA,
+    {
+        for i in 0usize..self.keyword_nodes.len() {
+            let (id, tok) = self.keyword_nodes[i].*;
+            let text? = self.tree.token_text(tok) else { continue; }
+            let sym = strings.try_intern(text)! {
+                BaseErr.SymbolTableOverflow
+                or BaseErr.BufferOverflow
+                or BaseErr.InvalidUtf8Slice => return error AllocErr.OutOfMemory,
+            }
+            self.tree.set_symbol(id, sym);
+        }
     }
 
     fn record_item(

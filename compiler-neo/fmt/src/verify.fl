@@ -1,13 +1,14 @@
 {-
-    Re-lex and re-parse a fresh snapshot. Ignore trivia in structural
-    hashes, count comments separately and canonicalize only adjacent
-    imports, preserving multiplicity and all other declaration order.
+    Re-lex and re-parse a fresh snapshot. Ignore trivia and optional trailing
+    commas in structural AST hashes, count comments separately, and
+    canonicalize adjacent `use` / `@use` runs and grouped `{a, b}` import
+    sub-items while preserving multiplicity and all other declaration order.
 -}
 use config.FormatErr;
 use layout.token;
 use luna_base.{Blake3Hasher, Digest128, StringPool, emit_diag}
-use luna_lex.{TokenStream, TriviaPiece, tokenize_file}
-use luna_syntax.{AstTag, AstTree, parse_file}
+use luna_lex.{TokenId, TokenKind, TokenStream, TriviaPiece, tokenize_file}
+use luna_syntax.{AstId, AstTag, AstTree, parse_file}
 use source_map.{FileId, SourceMap}
 use std.prelude.*;
 
@@ -18,30 +19,130 @@ struct Fingerprint {
 
 derive Clone, Copy, Eq for Fingerprint;
 
-struct Key {
-    header: Digest128,
-    body: Digest128,
+fn write_str_framed(hash: *Blake3Hasher, text: str) {
+    hash.write_u32(text.len().as(u32));
+    hash.write_str(text);
 }
 
-derive Clone, Copy, Eq, Ord for Key;
-
-impl Key {
-    fn feed(self, hash: *Blake3Hasher) {
-        let a = self.header.bytes;
-        hash.write_bytes(a.as_slice());
-        let b = self.body.bytes;
-        hash.write_bytes(b.as_slice());
-    }
+fn write_digest(hash: *Blake3Hasher, d: Digest128) {
+    let bytes = d.bytes;
+    hash.write_bytes(bytes.as_slice());
 }
 
-fn flush_imports(imports: *Vec<Key>, hash: *Blake3Hasher) {
-    return while imports.is_empty();
-    var range = imports.as_slice();
+fn flush_sorted(items: *Vec<Digest128>, hash: *Blake3Hasher) {
+    return while items.is_empty();
+    var range = items.as_slice();
     range.sort_unstable();
+    hash.write_u32(range.len().as(u32));
     for i in 0usize..range.len() {
-        range[i].*.feed(hash);
+        write_digest(hash, range[i].*);
     }
-    imports.clear();
+    items.clear();
+}
+
+fn hash_ast_node(
+    tree: *AstTree<map, file>,
+    strings: *StringPool,
+    id: AstId,
+    hash: *Blake3Hasher,
+) where quote map: *SourceMap, quote file: FileId {
+    let tag = tree.tag(id).unwrap_or(AstTag.invalid);
+    write_str_framed(hash, tag'tag_name);
+
+    if tree.symbol(id) is sym? do {
+        hash.write_u32(1u32);
+        write_str_framed(hash, strings.get(sym).unwrap_or(""));
+    } else {
+        hash.write_u32(0u32);
+    }
+
+    hash
+        .write_u32(
+            tree.visibility(id) match {
+                .public => 1u32,
+                .package => 2u32,
+                .private_vis => 3u32,
+            },
+        );
+    if tag == AstTag.item_newtype {
+        hash
+            .write_u32(
+                tree.inner_visibility(id) match {
+                    .public => 1u32,
+                    .package => 2u32,
+                    .private_vis => 3u32,
+                },
+            );
+    }
+    hash.write_u32(tree.fn_modifiers(id).to_u16().as(u32));
+
+    if
+        tag
+            matches .expr_lit
+            or .pat_lit
+            or .expr_unary
+            or .expr_binary
+            or .expr_sep_binary
+            or .expr_assign_op
+            or .expr_projection
+            or .expr_symbol
+            or .pat_projection
+            or .pat_symbol
+            or .pat_bitvec
+            or .aux_buffer_token
+    {
+        if tree.focus_token(id).or_opt(tree.first_token(id)) is tok? do {
+            write_str_framed(hash, tree.token_text(tok).unwrap_or(""));
+        }
+    }
+
+    if tag matches .expr_token_buffer or .item_macro_define or .item_macro_call or .expr_macro_call {
+        if tree.first_token(id) is first? do {
+            let last = tree.last_token(id).unwrap_or(first);
+            hash.write_u32(9u32);
+            for t in first.index()..=last.index() {
+                let tok = TokenId.new(t.as(u32)).unwrap();
+                write_str_framed(hash, tree.token_kind(tok).unwrap_or(.eof)'tag_name);
+                write_str_framed(hash, tree.token_text(tok).unwrap_or(""));
+            }
+            return;
+        }
+    }
+
+    if tag == AstTag.aux_path {
+        if tree.first_token(id) is first? do {
+            let last = tree.last_token(id).unwrap_or(first);
+            var dots = 0u32;
+            for t in first.index()..=last.index() {
+                let tok = TokenId.new(t.as(u32)).unwrap();
+                break while tree.token_kind(tok) != TokenKind.punct_dot;
+                dots += 1u32;
+            }
+            hash.write_u32(dots);
+            hash.write_u32((tree.token_kind(last) == TokenKind.punct_star).select(1u32, 0u32));
+        }
+        var sub_paths = Vec<Digest128>.new();
+        let count = tree.child_count(id);
+        for c in 0usize..count {
+            let child = tree.child(id, c).unwrap();
+            if tree.tag(child) == AstTag.aux_path {
+                var sub = Blake3Hasher.new();
+                hash_ast_node(tree, strings, child, sub.ref);
+                sub_paths.push(sub.finish_128());
+            } else {
+                hash.write_u32(2u32);
+                hash_ast_node(tree, strings, child, hash);
+            }
+        }
+        flush_sorted(sub_paths.ref, hash);
+        return;
+    }
+
+    let count = tree.child_count(id);
+    hash.write_u32(count.as(u32));
+    for c in 0usize..count {
+        hash_ast_node(tree, strings, tree.child(id, c).unwrap(), hash);
+    }
 }
 
 fn comment_count(trivia: Slice<TriviaPiece>) -> usize {
@@ -57,6 +158,7 @@ fn comment_count(trivia: Slice<TriviaPiece>) -> usize {
 fn fingerprint(
     tree: *AstTree<map, file>,
     tokens: *TokenStream<map, file>,
+    strings: *StringPool,
 ) -> Fingerprint where quote map: *SourceMap, quote file: FileId {
     var hash = Blake3Hasher.new();
     var comments = 0usize;
@@ -65,19 +167,28 @@ fn fingerprint(
             comment_count(tokens.leading_trivia(token(i)))
                 + comment_count(tokens.trailing_trivia(token(i)));
     }
-    var imports = Vec<Key>.new();
+    var imports = Vec<Digest128>.new();
+    var active_import_tag: ?AstTag = null;
     let items = tree.top_levels();
     for i in 0usize..items.len() {
         let item = items[i].*;
-        let key = Key { header: item.header_hash, body: item.body_hash }
-        if tree.tag(item.node) == AstTag.item_use {
+        let tag = tree.tag(item.node).unwrap_or(AstTag.invalid);
+        var sub = Blake3Hasher.new();
+        hash_ast_node(tree, strings, item.node, sub.ref);
+        let key = sub.finish_128();
+        if tag == AstTag.item_use or tag == AstTag.item_macro_use {
+            if active_import_tag.is_some() and active_import_tag != tag {
+                flush_sorted(imports.ref, hash.ref);
+            }
+            active_import_tag = tag;
             imports.push(key);
         } else {
-            flush_imports(imports.ref, hash.ref);
-            key.feed(hash.ref);
+            flush_sorted(imports.ref, hash.ref);
+            active_import_tag = null;
+            write_digest(hash.ref, key);
         }
     }
-    flush_imports(imports.ref, hash.ref);
+    flush_sorted(imports.ref, hash.ref);
     Fingerprint { syntax: hash.finish_128(), comments: comments }
 }
 
@@ -122,7 +233,7 @@ fn analyze_snapshot(layout: bool) -> !FormatErr Snapshot where quote map: *Sourc
     var snapshot = Snapshot {
         marks: Vec<Mark>.new(),
         trivia: Vec<TriviaPiece>.new(),
-        fingerprint: fingerprint(tree.ref, stream.ref),
+        fingerprint: fingerprint(tree.ref, stream.ref, strings.ref),
     }
 
     if layout {

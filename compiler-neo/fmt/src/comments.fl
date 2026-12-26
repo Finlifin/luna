@@ -137,26 +137,159 @@ impl:render_trivia Layout<A, alloc> where A :- Allocator, quote alloc: lift *A {
         self.lines.finish("")!;
     }
 
-    fn verbatim(*self, start: usize, raw: str, gap: Gap, keep: Keep) -> ![AllocErr, FormatErr] void {
-        if keep != Keep.preserve or not raw.contains("\n") {
+    fn normalize_line_comment(
+        *self,
+        line: str,
+        enabled: bool,
+    ) -> !AllocErr String<.A = A, .allocator = alloc> {
+        if not enabled {
+            return String<.A = A, .allocator = alloc>.try_from_str(line);
+        }
+        let len = line.len();
+        var i = 0usize;
+        var in_str = false;
+        var in_char = false;
+        var escaped = false;
+        while i < len {
+            let b = line.byte(i.as(u64)).unwrap();
+            if in_str {
+                when {
+                    escaped => escaped = false,
+                    b == 92u8 => escaped = true,
+                    b == 34u8 => in_str = false,
+                    else => {},
+                }
+                i += 1usize;
+                continue;
+            }
+            if in_char {
+                when {
+                    escaped => escaped = false,
+                    b == 92u8 => escaped = true,
+                    b == 39u8 => in_char = false,
+                    else => {},
+                }
+                i += 1usize;
+                continue;
+            }
+            when {
+                b == 34u8 => in_str = true,
+                b == 39u8 => in_char = true,
+                b == 45u8 and i + 1usize < len and line.byte((i + 1usize).as(u64)) == 45u8 => {
+                    let before = line.slice(0u64, i.as(u64)).unwrap();
+                    let after = line.slice((i + 2usize).as(u64), len.as(u64)).unwrap();
+                    if
+                        after.is_empty()
+                            or after.starts_with("-")
+                            or after.starts_with("%")
+                            or after.starts_with(" ")
+                    {
+                        return String<.A = A, .allocator = alloc>.try_from_str(line);
+                    }
+                    var out = String<.A = A, .allocator = alloc>.try_from_str(before)!;
+                    out.try_push_str("-- ")!;
+                    let rest = after.strip_prefix("\t").unwrap_or(after);
+                    out.try_push_str(rest)!;
+                    return out;
+                },
+                else => {},
+            }
+            i += 1usize;
+        }
+        String<.A = A, .allocator = alloc>.try_from_str(line)
+    }
+
+    fn trim_horizontal_end(line: str) -> &line str {
+        var end = line.len();
+        while end > 0usize {
+            let b = line.byte((end - 1usize).as(u64)).unwrap();
+            break while b != 32u8 and b != 9u8;
+            end -= 1usize;
+        }
+        line.slice(0u64, end.as(u64)).unwrap()
+    }
+
+    fn in_raw_ranges(pos: u64, ranges: Slice<Tuple<u64, u64>>) -> bool {
+        for i in 0usize..ranges.len() {
+            let (rs, re) = ranges[i].*;
+            return true while pos > rs and pos < re;
+        }
+        false
+    }
+
+    fn verbatim(
+        *self,
+        start: usize,
+        end: usize,
+        raw: str,
+        gap: Gap,
+        keep: Keep,
+    ) -> ![AllocErr, FormatErr] void {
+        if keep != Keep.preserve {
             return self.lines.literal(raw, gap);
         }
+        let normalize = self.scope.style.normalize_comments.*;
+        if not raw.contains("\n") {
+            let trimmed = Self.trim_horizontal_end(raw.strip_suffix("\r").unwrap_or(raw));
+            let line = self.normalize_line_comment(trimmed, normalize)!;
+            return self.lines.literal(line.as_str(), gap);
+        }
+        var raw_ranges = Vec<Tuple<u64, u64>, .A = A, .allocator = alloc>.new();
+        var scan = start;
+        while scan <= end and scan < self.marks.*.len() {
+            let m = self.mark(scan);
+            if m.kind == luna_lex.TokenKind.macro_raw_text {
+                raw_ranges.try_push((m.start_byte.as(u64), m.end_byte.as(u64)))!;
+            } else if scan > start and m.verbatim {
+                let re = self.end(m.end);
+                raw_ranges.try_push((m.start_byte.as(u64), re))!;
+            }
+            scan += 1usize;
+        }
+
         let before = self.slice(0u64, self.start(start));
         let (_, tail) = before.rsplit_once("\n").unwrap_or(("", before));
         let base = unicode_kit.display_width(tail);
-        let (first, rest) = raw.split_once("\n").unwrap();
-        var kept =
-            String<.A = A, .allocator = alloc>.try_from_str(first.strip_suffix("\r").unwrap_or(first))!;
-        for line in rest.lines() {
-            kept.try_push_str(self.lines.newline())!;
-            let content = line.trim_start();
-            continue while content.is_empty();
-            let spaces = line.len() - content.len();
-            let indent = self.indent.*.saturating_add(spaces.saturating_sub(base));
-            for _ in 0usize..indent {
-                kept.try_push_str(" ")!;
+        var kept = String<.A = A, .allocator = alloc>.new();
+        var byte_cursor = self.start(start);
+        var pos = 0usize;
+        var idx = 0usize;
+        let raw_len = raw.len();
+        while true {
+            var line_end = pos;
+            while line_end < raw_len and raw.byte(line_end.as(u64)) != 10u8 {
+                line_end += 1usize;
             }
-            kept.try_push_str(content)!;
+            let has_nl = line_end < raw_len;
+            let raw_line = raw.slice(pos.as(u64), line_end.as(u64)).unwrap();
+            let line = raw_line.strip_suffix("\r").unwrap_or(raw_line);
+            let line_byte_start = byte_cursor;
+            byte_cursor += (line_end - pos).as(u64) + has_nl.select(1u64, 0u64);
+
+            if idx > 0usize {
+                kept.try_push_str(self.lines.newline())!;
+            }
+            if Self.in_raw_ranges(line_byte_start, raw_ranges.as_slice()) {
+                kept.try_push_str(line)!;
+            } else {
+                let stripped = Self.trim_horizontal_end(line);
+                if idx == 0usize {
+                    let fixed = self.normalize_line_comment(stripped, normalize)!;
+                    kept.try_push_str(fixed.as_str())!;
+                } else if not stripped.is_empty() {
+                    let content = stripped.trim_start();
+                    let spaces = stripped.len() - content.len();
+                    let indent = self.indent.*.saturating_add(spaces.saturating_sub(base));
+                    for _ in 0usize..indent {
+                        kept.try_push_str(" ")!;
+                    }
+                    let fixed = self.normalize_line_comment(content, normalize)!;
+                    kept.try_push_str(fixed.as_str())!;
+                }
+            }
+            idx += 1usize;
+            break while not has_nl;
+            pos = line_end + 1usize;
         }
         self.lines.literal(kept.as_str(), gap)
     }

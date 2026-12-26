@@ -902,20 +902,103 @@ test stored_templates_preserve_bindings_after_symbol_relocation {
         let s = pool.get(SymId.new(i.as(u32)).unwrap()).unwrap();
         symbols.push(other.intern(s).unwrap());
     }
-    let copy = snapshot.read_hir_words(hir.pkg, hir.file, hir.module, words.as_slice(), symbols.as_slice()).unwrap();
+    let copy =
+        snapshot
+            .read_hir_words(hir.pkg, hir.file, hir.module, words.as_slice(), symbols.as_slice())
+            .unwrap();
     std.panic.assert_eq(copy.owner_count(), hir.owner_count());
     std.panic.assert_eq(copy.owners_slice()[0usize].body_hash.*, hir.owners_slice()[0usize].body_hash.*);
     std.panic.assert(dump(copy.ref, other.ref).as_str() == original.as_str());
     let original_strategy = words.get(3usize).unwrap();
     words.set(3usize, 0x10000u32);
-    std.panic.assert(snapshot.read_hir_words(hir.pkg, hir.file, hir.module, words.as_slice(), symbols.as_slice()).is_none());
+    std
+        .panic
+        .assert(
+            snapshot
+                .read_hir_words(hir.pkg, hir.file, hir.module, words.as_slice(), symbols.as_slice())
+                .is_none(),
+        );
     words.set(3usize, original_strategy);
     let data = words.as_slice();
     let remap = symbols.as_slice();
     for end in 0usize..words.len() {
         let prefix = data.slice(0usize, end).unwrap();
-        std.panic.assert(snapshot.read_hir_words(hir.pkg, hir.file, hir.module, prefix, symbols.as_slice()).is_none());
+        std
+            .panic
+            .assert(
+                snapshot
+                    .read_hir_words(hir.pkg, hir.file, hir.module, prefix, symbols.as_slice())
+                    .is_none(),
+            );
     }
     let missing = remap.slice(0usize, 1usize).unwrap();
-    std.panic.assert(snapshot.read_hir_words(hir.pkg, hir.file, hir.module, words.as_slice(), missing).is_none());
+    std
+        .panic
+        .assert(
+            snapshot.read_hir_words(hir.pkg, hir.file, hir.module, words.as_slice(), missing).is_none(),
+        );
+}
+
+test newtype_inner_visibility_propagates_to_hir_hash_and_snapshot {
+    let pub_repr = owner_for("pub newtype CliI64 = pub i64;", "CliI64");
+    let default_repr = owner_for("pub newtype CliI64 = i64;", "CliI64");
+    let priv_repr = owner_for("pub newtype CliI64 = private i64;", "CliI64");
+
+    std.panic.assert_eq(pub_repr.visibility, Visibility.public);
+    std.panic.assert_eq(pub_repr.repr_visibility, Visibility.public);
+    std.panic.assert_eq(default_repr.repr_visibility, Visibility.private_vis);
+    std.panic.assert_eq(priv_repr.repr_visibility, Visibility.private_vis);
+    std.panic.assert(pub_repr.header_hash != default_repr.header_hash);
+    std.panic.assert_eq(default_repr.header_hash, priv_repr.header_hash);
+
+    var pool = StringPool.new();
+    let hir = build("pub newtype CliI64 = pub i64;\npub newtype Hidden = i64;", pool.ref);
+    var words = Vec<u32>.new();
+    snapshot.append_hir_words(hir.ref, words.ref);
+    var symbols = Vec<SymId>.new();
+    symbols.push(SymId.empty);
+    for i in 1usize..pool.len() {
+        symbols.push(SymId.new(i.as(u32)).unwrap());
+    }
+    let copy =
+        snapshot
+            .read_hir_words(hir.pkg, hir.file, hir.module, words.as_slice(), symbols.as_slice())
+            .unwrap();
+    std.panic.assert_eq(copy.owners_slice()[0usize].repr_visibility.*, Visibility.public);
+    std.panic.assert_eq(copy.owners_slice()[1usize].repr_visibility.*, Visibility.private_vis);
+}
+
+test labeled_break_and_continue_lower_to_hir {
+    var pool = StringPool.new();
+    let hir = build("fn f() { while:outer true { break outer; continue outer while false; } }", pool.ref);
+    let outer = pool.lookup("outer").unwrap();
+    var saw_loop = false;
+    var saw_break = false;
+    var saw_continue = false;
+    for i in 0usize..hir.node_count() {
+        let id = HirNodeId.new(i).unwrap();
+        let node = hir.node(id).unwrap();
+        let .expr(e) = node.element else { continue; }
+        let tag = hir.expr_tag(e).unwrap();
+        tag match {
+            .loop_expr => {
+                std.panic.assert_eq(node.name, outer);
+                saw_loop = true;
+            },
+            .break_expr => {
+                std.panic.assert_eq(node.flags, 0u16);
+                let target = hir.child(id, 0usize).unwrap();
+                std.panic.assert_eq(hir.node(target).unwrap().name, outer);
+                saw_break = true;
+            },
+            .continue_expr => {
+                std.panic.assert_eq(node.flags, 1u16);
+                let target = hir.child(id, 0usize).unwrap();
+                std.panic.assert_eq(hir.node(target).unwrap().name, outer);
+                saw_continue = true;
+            },
+            _ => {},
+        }
+    }
+    std.panic.assert(saw_loop and saw_break and saw_continue);
 }

@@ -60,7 +60,7 @@ test real_source_files {
     check_file("library/std/fmt/parse.fl");
     check_file("library/std/sync/channel.fl");
     check_file("library/std/sync/locks.fl");
-    check_file("library/std/sync/stm.fl");
+    check_file("library/std/sync/atomics.fl");
     check_file("library/std/sync/thread.fl");
     check_file("library/meta/deriving/runtime/clone.fl");
     check_file("packages/vk_kit/src/types.fl");
@@ -602,8 +602,167 @@ test newtype_inner_visibility_modifier {
         "pub newtype CliI64 = pub i64;\n"
         "pub newtype Secret = private u64;\n"
         "newtype Plain = bool;\n";
-    let expected = [AstTag.item_newtype];
+    var map = SourceMap.new();
+    let file = map.add("newtype_vis.fl", source)! {
+        _ => std.panic.panic("source"),
+    }
+    var strings = StringPool.new();
+    var tokens = scan<map.ref, file>(strings.ref)! {
+        _ => std.panic.panic("lex"),
+    }
+    let tree = parse(tokens.ref, strings.ref);
+    var checked = 0usize;
+    for i in 0usize..tree.len() {
+        let id = AstId.new(i.as(u32)).unwrap();
+        continue while tree.tag(id) != AstTag.item_newtype;
+        let name = strings.get(tree.symbol(id).unwrap()).unwrap();
+        name match {
+            "CliI64" => {
+                std.panic.assert_eq(tree.visibility(id), luna_base.Visibility.public);
+                std.panic.assert_eq(tree.inner_visibility(id), luna_base.Visibility.public);
+                checked += 1usize;
+            },
+            "Secret" => {
+                std.panic.assert_eq(tree.visibility(id), luna_base.Visibility.public);
+                std.panic.assert_eq(tree.inner_visibility(id), luna_base.Visibility.private_vis);
+                checked += 1usize;
+            },
+            "Plain" => {
+                std.panic.assert_eq(tree.visibility(id), luna_base.Visibility.package);
+                std.panic.assert_eq(tree.inner_visibility(id), luna_base.Visibility.private_vis);
+                checked += 1usize;
+            },
+            _ => {},
+        }
+    }
+    std.panic.assert_eq(checked, 3usize);
+}
+
+test logical_implication_is_right_associative {
+    var map = SourceMap.new();
+    let file = map.add("implies.fl", "fn f(a: bool, b: bool, c: bool) -> bool = a ==> b ==> c;")! {
+        _ => std.panic.panic("source"),
+    }
+    var strings = StringPool.new();
+    var tokens = scan<map.ref, file>(strings.ref)! {
+        _ => std.panic.panic("lex"),
+    }
+    let tree = parse(tokens.ref, strings.ref);
+    let top = tree.top_levels()[0usize].node.*;
+    let body = tree.body(top).unwrap();
+    std.panic.assert_eq(tree.tag(body), AstTag.expr_binary);
+    let lhs = tree.child(body, 0usize).unwrap();
+    let rhs = tree.child(body, 1usize).unwrap();
+    std.panic.assert_eq(tree.tag(lhs), AstTag.expr_ident);
+    std.panic.assert_eq(strings.get(tree.symbol(lhs).unwrap()).unwrap(), "a");
+    std.panic.assert_eq(tree.tag(rhs), AstTag.expr_binary);
+    let rhs_l = tree.child(rhs, 0usize).unwrap();
+    let rhs_r = tree.child(rhs, 1usize).unwrap();
+    std.panic.assert_eq(strings.get(tree.symbol(rhs_l).unwrap()).unwrap(), "b");
+    std.panic.assert_eq(strings.get(tree.symbol(rhs_r).unwrap()).unwrap(), "c");
+}
+
+test contextual_keyword_members_and_paths_intern_symbols {
+    let source =
+        "use p.{inline, static, error, where};\n"
+        "^attrs.inline\n"
+        "fn f(x: T, m: M) {\n"
+        "    let a = x.error;\n"
+        "    let b = m.test;\n"
+        "    let c = x.const;\n"
+        "    let d = x.static;\n"
+        "    let e = .case;\n"
+        "}\n";
+    var map = SourceMap.new();
+    let file = map.add("kw_members.fl", source)! {
+        _ => std.panic.panic("source"),
+    }
+    var strings = StringPool.new();
+    var tokens = scan<map.ref, file>(strings.ref)! {
+        _ => std.panic.panic("lex"),
+    }
+    let tree = parse(tokens.ref, strings.ref);
+    var saw_inline_proj = false;
+    var saw_error_proj = false;
+    var saw_test_proj = false;
+    var saw_const_proj = false;
+    var saw_static_proj = false;
+    var saw_case_sym = false;
+    var saw_where_path = false;
+    for i in 0usize..tree.len() {
+        let id = AstId.new(i.as(u32)).unwrap();
+        let tag = tree.tag(id).unwrap();
+        if tag == AstTag.expr_projection {
+            let sym = tree.symbol(id).unwrap();
+            let text = strings.get(sym).unwrap();
+            text match {
+                "inline" => saw_inline_proj = true,
+                "error" => saw_error_proj = true,
+                "test" => saw_test_proj = true,
+                "const" => saw_const_proj = true,
+                "static" => saw_static_proj = true,
+                _ => {},
+            }
+        }
+        if tag == AstTag.expr_symbol {
+            let sym = tree.symbol(id).unwrap();
+            if strings.get(sym).unwrap() == "case" {
+                saw_case_sym = true;
+            }
+        }
+        if tag == AstTag.aux_path {
+            if tree.symbol(id) is sym? do {
+                if strings.get(sym).unwrap() == "where" {
+                    saw_where_path = true;
+                }
+            }
+        }
+    }
+    std.panic.assert(saw_inline_proj);
+    std.panic.assert(saw_error_proj);
+    std.panic.assert(saw_test_proj);
+    std.panic.assert(saw_const_proj);
+    std.panic.assert(saw_static_proj);
+    std.panic.assert(saw_case_sym);
+    std.panic.assert(saw_where_path);
+}
+
+test labeled_break_continue_and_prefix_diagnostics {
+    let valid =
+        "fn f(xs: Slice<u32>) { while:outer true { break outer; } for:rows x in xs { continue rows while x == 0u32; } }";
+    let expected = [AstTag.expr_while, AstTag.expr_break, AstTag.expr_for, AstTag.expr_continue];
+    check_tags(valid, expected.as_slice());
+
+    let colon_break = issues("fn f() { while:outer true { break :outer; } }");
+    std.panic.assert_eq(colon_break.len(), 1usize);
+    std.panic.assert_eq(colon_break[0usize].code.*, diag_codes.E2004);
+    std.panic.assert(colon_break[0usize].message.contains("break outer"));
+
+    let quote_break = issues("fn f() { while:outer true { break 'outer; } }");
+    std.panic.assert_eq(quote_break.len(), 1usize);
+    std.panic.assert_eq(quote_break[0usize].code.*, diag_codes.E2006);
+
+    let colon_cont = issues("fn f() { while:outer true { continue :outer; } }");
+    std.panic.assert_eq(colon_cont.len(), 1usize);
+    std.panic.assert_eq(colon_cont[0usize].code.*, diag_codes.E2004);
+    std.panic.assert(colon_cont[0usize].message.contains("continue outer"));
+
+    let quote_cont = issues("fn f() { while:outer true { continue 'outer; } }");
+    std.panic.assert_eq(quote_cont.len(), 1usize);
+    std.panic.assert_eq(quote_cont[0usize].code.*, diag_codes.E2006);
+}
+
+test raw_macro_hash_brace_delimiters_parse_cleanly {
+    let source =
+        "const a = @builtin.str.raw #{ unmatched } { }#;\n"
+        "const b = @builtin.str.raw_aligned ##{ inner }# text }##;\n"
+        "const c = @builtin.str.raw #{}#;\n";
+    let expected = [AstTag.expr_macro_call, AstTag.expr_token_buffer];
     check_tags(source, expected.as_slice());
+
+    let unterminated = issues("const a = @builtin.str.raw #{ unclosed");
+    std.panic.assert(not unterminated.is_empty());
+    std.panic.assert_eq(unterminated[0usize].code.*, diag_codes.E3018);
 }
 
 test omitted_trailing_semicolon_before_rbrace_and_eof {

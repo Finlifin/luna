@@ -48,6 +48,7 @@ struct Mark {
     list_end: ?usize = null,
     attribute_end: bool = false,
     path: bool = false,
+    import_group: bool = false,
     multiline: bool = false,
     list: bool = false,
     width: usize = 0usize,
@@ -62,6 +63,7 @@ struct Mark {
     leading_comment: bool = false,
     field: bool = false,
     parameter_comma: bool = false,
+    lambda_open: bool = false,
     pattern_start: ?usize = null,
     arm_end: ?usize = null,
     condition_end: ?usize = null,
@@ -120,7 +122,7 @@ impl Mark {
             or .item_macro_call
             or .expr_macro_call
             or .expr_token_buffer => self.verbatim.* = true,
-            .item_use => self.import.* = true,
+            .item_use or .item_macro_use => self.import.* = true,
             .item_const or .item_static => self.constant.* = true,
             _ => {},
         }
@@ -265,6 +267,21 @@ fn plan_node(
         }
     }
 
+    if tag == AstTag.aux_path {
+        for c in 0usize..tree.child_count(id) {
+            let child = tree.child(id, c).unwrap();
+            continue while tree.tag(child) != AstTag.aux_path;
+            let first_child = tree.first_token(child).unwrap().index();
+            if
+                first_child > 0usize
+                    and marks.get(first_child - 1usize).unwrap().kind == TokenKind.punct_lbrace
+            {
+                marks.get_ref(first_child - 1usize).unwrap().import_group.* = true;
+            }
+            break;
+        }
+    }
+
     suffix_plan(tree, id, tag, start, end, marks);
 }
 
@@ -390,6 +407,35 @@ fn suffix_plan(
                 }
             }
         }
+        if marks.get(start.index()).unwrap().kind == TokenKind.punct_pipe {
+            var depth = 0usize;
+            var pos = start.index() + 1usize;
+            while pos <= end.index() {
+                let k = marks.get(pos).unwrap().kind;
+                when {
+                    k
+                        matches .punct_lparen
+                        or .punct_lbracket
+                        or .punct_lbrace
+                        or .punct_lt => depth += 1usize,
+                    k
+                        matches .punct_rparen
+                        or .punct_rbracket
+                        or .punct_rbrace
+                        or .punct_gt => depth = depth.saturating_sub(1usize),
+                    k == TokenKind.punct_pipe and depth == 0usize => {
+                        if pos > start.index() + 1usize {
+                            let head = marks.get_ref(start.index()).unwrap();
+                            head.lambda_open.* = true;
+                            head.list_end.* = pos;
+                        }
+                        break;
+                    },
+                    else => {},
+                }
+                pos += 1usize;
+            }
+        }
     }
 
     if tag == AstTag.expr_return and tree.child_count(id) == 2usize {
@@ -502,7 +548,13 @@ fn guard_plan(
     if marks.get(start - 2usize).unwrap().kind == TokenKind.punct_rbrace {
         let init = tree.child(id, count - 2usize).unwrap();
         let tag = tree.tag(init).unwrap();
-        return while tag != AstTag.expr_object and tag != AstTag.expr_ext_call;
+        let open_idx =
+            tree.first_token(init).unwrap().index() + (tag != AstTag.expr_block).select(1usize, 0usize);
+        let short_init =
+            tag >= AstTag.expr_block
+                and tag <= AstTag.expr_async_block
+                and marks.get(open_idx).unwrap().short_block;
+        return while tag != AstTag.expr_object and tag != AstTag.expr_ext_call and not short_init;
     }
     let head = marks.get_ref(start).unwrap();
     head.short_block.* = true;

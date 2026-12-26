@@ -82,3 +82,30 @@ test identifiers_symbols_and_trivia {
     std.panic.assert_eq(tokens.kind(TokenId.new(0u32).unwrap()), TokenKind.kw_fn);
     std.panic.assert_eq(strings.get(tokens.sym(TokenId.new(1u32).unwrap()).unwrap()), "你好");
 }
+
+test raw_source_hash_brace_delimiters_and_grouped_at_use {
+    let source =
+        "@use builtin.str.{raw, raw_aligned as ra};\n"
+        "const a = @raw #{ unmatched } { \" }#;\n"
+        "const b = @ra ##{ inner }# kept }##;\n"
+        "const c = @builtin.str.raw #{}#;\n";
+    var map = SourceMap.new();
+    let file = map.add("raw_hash.fl", source)! {
+        _ => std.panic.panic("add"),
+    }
+    var strings = StringPool.new();
+    let tokens = read_tokens<map.ref, file>(strings.ref)! {
+        _ => std.panic.panic("lex"),
+    }
+    var raw_texts = Vec<str>.new();
+    for i in 0usize..tokens.len() {
+        let id = TokenId.new(i.as(u32)).unwrap();
+        continue while tokens.kind(id) != TokenKind.macro_raw_text;
+        let span = tokens.span(id).unwrap();
+        let slice = source.slice(span.start_offset(), span.end_offset()).unwrap();
+        raw_texts.push(slice);
+    }
+    std.panic.assert_eq(raw_texts.len(), 2usize);
+    std.panic.assert_eq(raw_texts[0usize].*, " unmatched } { \" ");
+    std.panic.assert_eq(raw_texts[1usize].*, " inner }# kept ");
+}

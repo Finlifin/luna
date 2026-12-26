@@ -25,14 +25,29 @@ struct Alias {
 
 derive Clone, Copy for Alias;
 
+enum CaptureMode {
+    none,
+    balanced,
+    hash_braces(usize),
+}
+
+derive Clone, Copy, Eq for CaptureMode;
+
 struct Paths {
     active: bool = false,
     imports: bool = false,
     expect_member: bool = false,
     renaming: bool = false,
+    star_seen: bool = false,
     path: Prefix = .initial,
     symbol: u32 = 0u32,
     glob: bool = false,
+    group_stack: Array<
+        Prefix,
+        8> = [.initial, .initial, .initial, .initial, .initial, .initial, .initial, .initial],
+    group_depth: usize = 0usize,
+    hashes: usize = 0usize,
+    last_hash_end: usize = 0usize,
 }
 
 impl Paths {
@@ -55,13 +70,26 @@ impl Paths {
         .other
     }
 
+    fn record_alias(*self, names: *Vec<Alias, .A = A, .allocator = alloc>) -> !AllocErr void
+    where
+        A: Type,
+        requires A :- Allocator,
+        quote alloc: lift *A,
+    {
+        if not self.expect_member.* and not self.star_seen.* {
+            names.try_push(Alias { symbol: self.symbol.*, path: self.path.* })!;
+        }
+    }
+
     fn feed(
         *self,
         kind: TokenKind,
         word: str,
         symbol: u32,
+        start: usize,
+        end: usize,
         names: *Vec<Alias, .A = A, .allocator = alloc>,
-    ) -> !AllocErr bool
+    ) -> !AllocErr CaptureMode
     where
         A: Type,
         requires A :- Allocator,
@@ -72,49 +100,114 @@ impl Paths {
             self.path.* = .initial;
             self.expect_member.* = true;
             self.renaming.* = false;
+            self.star_seen.* = false;
             self.imports.* = false;
+            self.group_depth.* = 0usize;
+            self.hashes.* = 0usize;
+            self.last_hash_end.* = 0usize;
 
-            return false;
+            return .none;
         }
-        return false while not self.active.*;
+        return .none while not self.active.*;
 
-        if kind == .kw_use and self.path.* == .initial and not self.imports.* {
+        if
+            kind == .kw_use
+                and self.path.* == .initial
+                and not self.imports.*
+                and self.group_depth.* == 0usize
+        {
             self.imports.* = true;
-            return false;
+            return .none;
         }
 
         if self.expect_member.* and kind == .ident {
             self.symbol.* = symbol;
             self.expect_member.* = false;
+            self.star_seen.* = false;
 
             if not self.renaming.* {
                 self.path.* = self.next(word, symbol, names.as_slice());
             }
 
-            return false;
+            return .none;
         }
-        if not self.expect_member.* and not self.renaming.* {
+        if
+            self.imports.*
+                and self.expect_member.*
+                and kind == .punct_lbrace
+                and self.group_depth.* < 8usize
+        {
+            let depth = self.group_depth.*;
+            self.group_stack[depth].* = self.path.*;
+            self.group_depth.* = depth + 1usize;
+            self.expect_member.* = true;
+            self.renaming.* = false;
+            self.star_seen.* = false;
+            return .none;
+        }
+        if self.imports.* and self.expect_member.* and kind == .punct_star {
+            if self.path.* == .strings {
+                self.glob.* = true;
+            }
+            self.expect_member.* = false;
+            self.star_seen.* = true;
+            if self.group_depth.* == 0usize {
+                self.active.* = false;
+            }
+            return .none;
+        }
+        if not self.expect_member.* and not self.renaming.* and self.hashes.* == 0usize {
             if kind == .punct_dot or (kind == .kw_as and self.imports.*) {
                 self.expect_member.* = true;
                 self.renaming.* = kind == .kw_as;
 
-                return false;
+                return .none;
+            }
+        }
+        if self.imports.* and self.group_depth.* > 0usize {
+            if kind == .punct_comma {
+                self.record_alias(names)!;
+                self.path.* = self.group_stack[self.group_depth.* - 1usize].*;
+                self.expect_member.* = true;
+                self.renaming.* = false;
+                self.star_seen.* = false;
+                return .none;
+            }
+            if kind == .punct_rbrace {
+                self.record_alias(names)!;
+                self.group_depth.* -= 1usize;
+                self.renaming.* = false;
+                self.star_seen.* = true;
+                self.expect_member.* = false;
+                if self.group_depth.* > 0usize {
+                    self.path.* = self.group_stack[self.group_depth.* - 1usize].*;
+                }
+                return .none;
             }
         }
 
+        if not self.imports.* and self.path.* == .text and not self.expect_member.* {
+            if kind == .punct_hash and (self.hashes.* == 0usize or start == self.last_hash_end.*) {
+                self.hashes.* += 1usize;
+                self.last_hash_end.* = end;
+                return .none;
+            }
+            if kind == .punct_lbrace {
+                let count = self.hashes.*;
+                let joined = count == 0usize or start == self.last_hash_end.*;
+                self.hashes.* = 0usize;
+                self.active.* = false;
+                return .none while not joined;
+                return if count == 0usize { CaptureMode.balanced } else { CaptureMode.hash_braces(count) }
+            }
+        }
+
+        self.hashes.* = 0usize;
         self.active.* = false;
-        if self.imports.* {
-            if kind == .punct_star and self.expect_member.* and self.path.* == .strings {
-                self.glob.* = true;
-            }
-
-            if kind == .punct_semi and not self.expect_member.* {
-                names.try_push(Alias { symbol: self.symbol.*, path: self.path.* })!;
-            }
-
-            return false;
+        if self.imports.* and kind == .punct_semi {
+            self.record_alias(names)!;
         }
-        kind == .punct_lbrace and self.path.* == .text and not self.expect_member.*
+        .none
     }
 }
 
@@ -129,6 +222,26 @@ fn capture(cur: *Cursor) {
         }
         if b == 123u8 {
             nested += 1usize;
+        }
+        cur.pos.* += 1usize;
+    }
+}
+
+-- Scan explicit raw delimiters `#{ ... }#`, `##{ ... }##`, etc. Stop right
+-- before the closing `}` so `}` and the matching `#` tokens lex normally.
+fn capture_hash_braces(cur: *Cursor, hashes: usize) {
+    let text = cur.text.*;
+    let len = text.len();
+    while cur.pos.* < len {
+        if text.byte(cur.pos.*.as(u64)) == 125u8 and cur.pos.* + 1usize + hashes <= len {
+            var matched = true;
+            for k in 0usize..hashes {
+                if text.byte((cur.pos.* + 1usize + k).as(u64)) != 35u8 {
+                    matched = false;
+                    break;
+                }
+            }
+            return while matched;
         }
         cur.pos.* += 1usize;
     }

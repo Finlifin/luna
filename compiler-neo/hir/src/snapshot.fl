@@ -33,6 +33,23 @@ fn sym_word(id: ?SymId) -> u32 = if id is s? do { s.raw_u32() } else { u32.MAX }
 fn decl_word(id: ?DeclId) -> u32 = if id is d? do { d.raw_u32() } else { u32.MAX }
 fn node_word(id: ?HirNodeId) -> u32 = if id is n? do { n.raw_u32() } else { u32.MAX }
 
+fn vis_word(v: Visibility) -> u32 {
+    v match {
+        .public => 0u32,
+        .package => 1u32,
+        .private_vis => 2u32,
+    }
+}
+
+fn decode_vis(code: u32) -> ?Visibility {
+    code match {
+        0u32 => Visibility.public,
+        1u32 => Visibility.package,
+        2u32 => Visibility.private_vis,
+        _ => null,
+    }
+}
+
 fn put_range(out: *Vec<u32>, r: ExtraSlice) {
     out.push(r.start());
     out.push(r.len());
@@ -156,14 +173,7 @@ where
         } else {
             out.push(u32.MAX);
         }
-        out
-            .push(
-                o.visibility match {
-                    .public => 0u32,
-                    .package => 1u32,
-                    .private_vis => 2u32,
-                },
-            );
+        out.push(vis_word(o.visibility) + vis_word(o.repr_visibility) * 16u32);
         out.push(o.modifiers.to_u16().as(u32));
         out.push(sym_word(o.named_impl_or_derive));
         out.push(decl_word(o.mount_parent));
@@ -449,12 +459,9 @@ pub fn read_hir_words(
         let scope = ModuleId.new(r.word()?)?;
         let parent = DeclId.new(r.word()?);
         let template_scope = ModuleId.new(r.word()?);
-        let vis = r.word()? match {
-            0u32 => Visibility.public,
-            1u32 => Visibility.package,
-            2u32 => Visibility.private_vis,
-            _ => return null,
-        }
+        let vis_raw = r.word()?;
+        let vis = decode_vis(vis_raw % 16u32)?;
+        let repr_vis = decode_vis(vis_raw / 16u32)?;
         let bits = r.word()?;
         return null while bits > u16.MAX.as(u32);
         let modifiers = decode_modifiers(bits);
@@ -479,6 +486,7 @@ pub fn read_hir_words(
                     lexical_parent: parent,
                     template_module: template_scope,
                     visibility: vis,
+                    repr_visibility: repr_vis,
                     modifiers: modifiers,
                     named_impl_or_derive: named,
                     mount_parent: mount,

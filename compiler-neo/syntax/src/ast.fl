@@ -299,6 +299,7 @@ struct Header {
     vis: Visibility,
     flags: FnModifiers,
     body: ?AstId,
+    inner_vis: Visibility = .private_vis,
 }
 
 derive Clone, Copy for Header;
@@ -445,6 +446,15 @@ where
         map.slice_bytes(file, atom.start.*.as(usize), (atom.start.* + atom.len.*).as(usize))
     }
 
+    fn set_symbol(*self, id: AstId, sym: SymId) {
+        if self.cold.col_ptr(.links, id.index()) is row? do {
+            row.name.* = sym;
+        }
+        if self.tag(id) == AstTag.expr_ident {
+            self.hot.col_set(.data, id.index(), sym.raw_u32().as(u64));
+        }
+    }
+
     pub fn symbol(*self, id: AstId) -> ?SymId {
         if self.tag(id) == AstTag.expr_ident {
             let data? = self.raw_data(id) else { return null; }
@@ -494,6 +504,11 @@ where
     pub fn visibility(*self, id: AstId) -> Visibility {
         let info? = self.header(id) else { return .package; }
         info.vis
+    }
+
+    pub fn inner_visibility(*self, id: AstId) -> Visibility {
+        let info? = self.header(id) else { return .private_vis; }
+        info.inner_vis
     }
 
     pub fn body(*self, id: AstId) -> ?AstId {

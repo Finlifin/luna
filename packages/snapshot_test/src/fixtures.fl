@@ -60,8 +60,13 @@ impl Fixtures<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lif
                 j += 1usize;
             }
             let item = Fixture<A, alloc> { name: entry.into_name()!, content: content }
-            let inserted = files.insert(j, item)!;
-            assumes inserted;
+            files.push(item)!;
+            var k = files.len() - 1usize;
+            while k > j {
+                let swapped = files.swap(k - 1usize, k);
+                assumes swapped;
+                k -= 1usize;
+            }
         }
         Self { files: files }
     }

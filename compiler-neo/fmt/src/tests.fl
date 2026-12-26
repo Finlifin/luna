@@ -111,7 +111,7 @@ test disabled_bytes_and_preserved_alignment {
 test width_newline_and_where {
     let source = "--% .max_width 18, .newline_style .crlf, .use_small_heuristics .off\nfn f(){call(1,2,3)}";
     let text = formatted(source);
-    std.panic.assert(text.contains("    call(\r\n        1,\r\n        2,\r\n        3\r\n    )\r\n}"));
+    std.panic.assert(text.contains("    call(\r\n        1,\r\n        2,\r\n        3,\r\n    )\r\n}"));
     let clauses = formatted("fn f(x:T)->T where T,requires T :- Eq, { (x) }");
     std
         .panic
@@ -287,7 +287,7 @@ test import_group_breaks_include_both_braces {
     std
         .panic
         .assert(
-            paths.contains("pub use effects.{\n    AmbientBuild,\n    AmbientIO,\n    AmbientType\n};"),
+            paths.contains("pub use effects.{\n    AmbientBuild,\n    AmbientIO,\n    AmbientType,\n};"),
         );
     let short = formatted("--% .max_width 36\npub use effects.{A, B};");
     std.panic.assert(short.contains("pub use effects.{A, B};"));
@@ -295,12 +295,12 @@ test import_group_breaks_include_both_braces {
 
 test argument_groups_isolate_infix_and_nested_lists {
     let call = formatted("--% .max_width 20, .use_small_heuristics .max\nfn f(){foo(a + b, c + d)}");
-    std.panic.assert(call.contains("    foo(\n        a + b,\n        c + d\n    )"));
+    std.panic.assert(call.contains("    foo(\n        a + b,\n        c + d,\n    )"));
     let nested =
         formatted("--% .max_width 24, .use_small_heuristics .max\nfn f(){outer(inner(one, two), x + y)}");
-    std.panic.assert(nested.contains("    outer(\n        inner(one, two),\n        x + y\n    )"));
+    std.panic.assert(nested.contains("    outer(\n        inner(one, two),\n        x + y,\n    )"));
     let signature = formatted("--% .max_width 28\nfn f(x:T)->T where T,requires T :- Eq { x }");
-    std.panic.assert(signature.contains("-> T\nwhere\n    T,\n    requires T :- Eq\n{"));
+    std.panic.assert(signature.contains("-> T\nwhere\n    T,\n    requires T :- Eq,\n{"));
 }
 
 test collection_and_parameter_groups_align_their_own_closers {
@@ -310,10 +310,10 @@ test collection_and_parameter_groups_align_their_own_closers {
             "fn sample(alpha: Alpha,beta:Beta) {let a=(alpha + b,c + d);let b=[alpha + b,c + d];let "
             "c=Point {x: alpha + b, y: c + d};}",
         );
-    std.panic.assert(code.contains("fn sample(\n    alpha: Alpha,\n    beta: Beta\n) {"));
-    std.panic.assert(code.contains("let a = (\n        alpha + b,\n        c + d\n    );"));
-    std.panic.assert(code.contains("let b = [\n        alpha + b,\n        c + d\n    ];"));
-    std.panic.assert(code.contains("let c = Point {\n        x: alpha + b,\n        y: c + d\n    };"));
+    std.panic.assert(code.contains("fn sample(\n    alpha: Alpha,\n    beta: Beta,\n) {"));
+    std.panic.assert(code.contains("let a = (\n        alpha + b,\n        c + d,\n    );"));
+    std.panic.assert(code.contains("let b = [\n        alpha + b,\n        c + d,\n    ];"));
+    std.panic.assert(code.contains("let c = Point {\n        x: alpha + b,\n        y: c + d,\n    };"));
 }
 
 test two_branches_share_the_fit_decision {
@@ -490,4 +490,54 @@ test unsafe_contextual_code_type_marks_angle_delimiter {
         "}\n";
     std.panic.assert_eq(formatted(spaced).as_str(), spaced);
     std.panic.assert_eq(formatted(unspaced).as_str(), unspaced);
+}
+
+test grouped_imports_sub_sorting_and_at_use_reordering {
+    let grouped = formatted("use std.collections.{VecDeque, HashMap, BTreeMap};\n");
+    std.panic.assert_eq(grouped.as_str(), "use std.collections.{BTreeMap, HashMap, VecDeque};\n");
+
+    let nested = formatted("use a.{z, b.{d, c}};\n");
+    std.panic.assert_eq(nested.as_str(), "use a.{b.{c, d}, z};\n");
+
+    let wrapped = formatted("--% .max_width 36\npub use effects.{AmbientType, AmbientBuild, AmbientIO};\n");
+    std
+        .panic
+        .assert_eq(
+            wrapped.as_str(),
+            "--% .max_width 36\npub use effects.{\n    AmbientBuild,\n    AmbientIO,\n    AmbientType,\n};\n",
+        );
+
+    let macros = formatted("@use z.macro_b;\n@use a.macro_a;\nuse b.item;\nuse a.item;\n");
+    std.panic.assert_eq(macros.as_str(), "@use a.macro_a;\n@use z.macro_b;\nuse a.item;\nuse b.item;\n");
+}
+
+test wrapped_closure_params_synthesize_trailing_comma {
+    let code =
+        formatted(
+            "--% .max_width 28, .use_small_heuristics .max\n"
+            "fn f() { let g = |first_param: Alpha, second_param: Beta| first_param; }",
+        );
+    std
+        .panic
+        .assert(
+            code.contains("|\n            first_param: Alpha,\n            second_param: Beta,\n        |"),
+        );
+}
+
+test preserve_normalizes_comments_and_shields_raw_macros {
+    let input =
+        "--% .normalize_comments true\n"
+        "fn f() {\n"
+        "--% .preserve\n"
+        "  if true { --tight\n"
+        "      let s = @builtin.str.raw {\n"
+        "  keep_raw_indent --keep_comment\n"
+        "      };\n"
+        "      let   v = 1; --also_tight\n"
+        "  }\n"
+        "}\n";
+    let text = formatted(input);
+    std.panic.assert(text.contains("    if true { -- tight\n"));
+    std.panic.assert(text.contains("\n  keep_raw_indent --keep_comment\n"));
+    std.panic.assert(text.contains("        let   v = 1; -- also_tight\n"));
 }
