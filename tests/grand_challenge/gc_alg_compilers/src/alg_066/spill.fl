@@ -1,0 +1,117 @@
+use alg_066.{Reg, RegErr}
+use std.mem.deliver_domain_alloc;
+use std.prelude.*;
+
+pub struct Use {
+    pub value: usize,
+    pub depth: u8,
+}
+
+derive Clone, Copy for Use;
+
+pub struct Access {
+    pub reg: Reg,
+    pub load: bool,
+    pub evicted: ?Reg,
+}
+
+derive Clone, Copy for Access;
+
+pub struct SplitPlan
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private steps: Vec<Access, .A = A, .allocator = allocator>,
+    private loads: usize,
+}
+
+-- Values are immutable with a backing home. A reload starts a new
+-- resident segment. Dead values are always the first eviction choice.
+impl SplitPlan<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn schedule(uses: Slice<Use>, budget: usize) -> !DecideAllocErr(alloc) !RegErr Self {
+        deliver_domain_alloc<alloc>(RegErr, Self.try_schedule(uses, budget))
+    }
+
+    pub fn try_schedule(uses: Slice<Use>, budget: usize) -> ![AllocErr, RegErr] Self {
+        return error RegErr.InvalidRegister while budget == 0usize or budget > 64usize;
+        let n = uses.len();
+        let next = Vec<?usize, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        let following = Array<?usize, 64>.from_repeat(null);
+        for j in 0usize..n {
+            let i = n - 1usize - j;
+            let v = uses[i].value.*;
+            return error RegErr.TooWide while v >= 64usize or uses[i].depth.* > 63u8;
+            next.try_push(following[v].*)!;
+            following[v].* = i;
+        }
+        var plan = Self { steps: Vec<Access, .A = A, .allocator = alloc>.try_with_capacity(n)!, loads: 0usize }
+        let slots = Array<?Reg, 64>.from_repeat(null);
+        let location = Array<?Reg, 64>.from_repeat(null);
+        var used = 0usize;
+        for i in 0usize..n {
+            let value = uses[i].value.*;
+            following[value].* = next[n - 1usize - i].*;
+            if location[value].* is r? do {
+                plan.steps.try_push(Access { reg: r, load: false, evicted: null })!;
+                continue;
+            }
+            var victim = used;
+            if used < budget {
+                used += 1usize;
+            } else {
+                var best = 0u128;
+                for r in 0usize..budget {
+                    let old = slots[r].*.unwrap().number();
+                    let future? = following[old].* else {
+                        victim = r;
+                        break;
+                    }
+                    let scale = BitVec<64>.from_bit(63usize - uses[future].depth.*.as(usize)).as(u64);
+                    let cost = (future - i).as(u128) * scale.as(u128);
+                    if cost > best {
+                        victim = r;
+                        best = cost;
+                    }
+                }
+            }
+            let old = slots[victim].*;
+            if old is spilled? do {
+                location[spilled.number()].* = null;
+            }
+            let r = Reg.slot(victim.as(u8));
+            slots[victim].* = Reg.slot(value.as(u8));
+            location[value].* = r;
+            plan.loads += 1usize;
+            plan.steps.try_push(Access { reg: r, load: true, evicted: old })!;
+        }
+        plan
+    }
+
+    pub fn reloads(*self) -> usize = self.loads.*;
+    pub fn access(*self, i: usize) -> ?Access = self.steps.get(i);
+
+    pub fn verify_invariants(*self, uses: Slice<Use>, budget: usize) -> bool {
+        return false while self.steps.len() != uses.len() or budget > 64usize;
+        let tokens = Array<?usize, 64>.from_repeat(null);
+        var count = 0usize;
+        for i in 0usize..uses.len() {
+            let op = self.steps[i].*;
+            let reg = op.reg.number();
+            return false while reg >= budget;
+            if op.load {
+                if op.evicted is v? do {
+                    return false while tokens[reg].* != v.number();
+                } else {
+                    return false while tokens[reg].* != null;
+                }
+                tokens[reg].* = uses[i].value.*;
+                count += 1usize;
+            } else {
+                return false while op.evicted != null or tokens[reg].* != uses[i].value.*;
+            }
+        }
+        count == self.loads.*
+    }
+}

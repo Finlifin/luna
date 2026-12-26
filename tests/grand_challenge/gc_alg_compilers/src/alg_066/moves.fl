@@ -1,0 +1,107 @@
+use alg_066.{RegErr, first}
+use std.mem.deliver_domain_alloc;
+use std.prelude.*;
+
+pub struct Move {
+    pub dst: usize,
+    pub src: usize,
+    pub exchange: bool,
+}
+
+derive Clone, Copy for Move;
+
+pub struct CopyPlan
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private code: Vec<Move, .A = A, .allocator = allocator>,
+}
+
+impl CopyPlan<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn lower(sources: Slice<usize>) -> !DecideAllocErr(alloc) !RegErr Self {
+        deliver_domain_alloc<alloc>(RegErr, Self.try_lower(sources))
+    }
+
+    pub fn try_lower(sources: Slice<usize>) -> ![AllocErr, RegErr] Self {
+        let n = sources.len();
+        return error RegErr.TooWide while n > 64usize;
+        let refs = Array<usize, 64>.from_repeat(0usize);
+        var pending = BitVec<64>.zero();
+        for dst in 0usize..n {
+            let src = sources[dst].*;
+            return error RegErr.InvalidRegister while src >= n;
+            if dst != src {
+                refs[src].* += 1usize;
+                pending[dst] = 1;
+            }
+        }
+        let plan = Self { code: Vec<Move, .A = A, .allocator = alloc>.try_with_capacity(n)! }
+        var ready = BitVec<64>.zero();
+        for d in 0usize..n {
+            if pending[d] == 1 and refs[d].* == 0usize {
+                ready[d] = 1;
+            }
+        }
+        while ready != 0 {
+            let dst = first(ready.as(u64));
+            let src = sources[dst].*;
+            plan.code.try_push(Move { dst: dst, src: src, exchange: false })!;
+            ready[dst] = 0;
+            pending[dst] = 0;
+            refs[src].* -= 1usize;
+            if pending[src] == 1 and refs[src].* == 0usize {
+                ready[src] = 1;
+            }
+        }
+
+        -- Every remaining destination has a unique reader. Its SCC
+        -- is a simple cycle and the displaced token follows the walk.
+        while pending != 0 {
+            let start = first(pending.as(u64));
+            var d = start;
+            while true {
+                pending[d] = 0;
+                let s = sources[d].*;
+                break while s == start;
+                plan.code.try_push(Move { dst: d, src: s, exchange: true })!;
+                d = s;
+            }
+        }
+        plan
+    }
+
+    pub fn len(*self) -> usize = self.code.len();
+    pub fn instruction(*self, i: usize) -> ?Move = self.code.get(i);
+
+    pub fn verify_invariants(*self, sources: Slice<usize>) -> bool {
+        let n = sources.len();
+        return false while n > 64usize;
+        let regs = Array<usize, 64>.from_fn(|i| i);
+        let copies = Array<usize, 64>.from_repeat(1usize);
+        var needed = BitVec<64>.zero();
+        for i in 0usize..n {
+            return false while sources[i].* >= n;
+            needed[sources[i].*] = 1;
+        }
+        for i in 0usize..self.code.len() {
+            let op = self.code[i].*;
+            return false while op.src >= n or op.dst >= n or op.src == op.dst;
+            let prior = regs[op.dst].*;
+            let value = regs[op.src].*;
+            regs[op.dst].* = value;
+            if op.exchange {
+                regs[op.src].* = prior;
+            } else {
+                copies[value].* += 1usize;
+                copies[prior].* -= 1usize;
+                return false while copies[prior].* == 0usize and needed[prior] == 1;
+            }
+        }
+        for i in 0usize..n {
+            return false while regs[i].* != sources[i].*;
+        }
+        true
+    }
+}

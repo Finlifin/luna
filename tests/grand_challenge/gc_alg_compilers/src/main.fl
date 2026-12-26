@@ -1,4 +1,5 @@
 pub use alg_062.{Arc, Facts, Motion, MotionErr, Placement}
+pub use alg_066.{Access, Allocation, CopyPlan, Move, Reg, RegErr, SplitPlan, Use, Value}
 use gc_harness.{Digest256, TraceDigest, expected_digest, report}
 
 pub fn main() -> i32 {
@@ -6,5 +7,9 @@ pub fn main() -> i32 {
     let motion = TraceDigest.new();
     motion.record(alg_062.run());
     report("ALG-062", MOTION, motion.finish());
+    const REGISTERS: Digest256 = expected_digest([alg_066.EXPECTED]);
+    let registers = TraceDigest.new();
+    registers.record(alg_066.run());
+    report("ALG-066", REGISTERS, registers.finish());
     0i32
 }
