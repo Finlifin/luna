@@ -274,8 +274,8 @@ where
 
     pub fn read(*self) -> &self RwLockReadGuard<T> {
         while true {
-            let rseq = self.reader_futex.load(AtomicOrdering.acquire);
-            let cur = self.state.load(AtomicOrdering.acquire);
+            let rseq = self.reader_futex.load(AtomicOrdering.seq_cst);
+            let cur = self.state.load(AtomicOrdering.seq_cst);
             if builtin.math.bit_and(cur, RW_WRITER_BLOCK_READERS) == 0u64 and builtin.math.bit_and(cur, RW_READER_MASK) < RW_READER_MASK {
                 self.state.compare_exchange_weak(cur, cur + RW_READER_INC, AtomicOrdering.acquire, AtomicOrdering.relaxed) match {
                     _! => return RwLockReadGuard<T> { lock: self },
@@ -288,7 +288,7 @@ where
             if builtin.math.bit_and(cur, RW_READER_WAITING) == 0u64 {
                 self
                     .state
-                    .compare_exchange_weak(cur, builtin.math.bit_or(cur, RW_READER_WAITING), AtomicOrdering.acq_rel, AtomicOrdering.relaxed) match {
+                    .compare_exchange_weak(cur, builtin.math.bit_or(cur, RW_READER_WAITING), AtomicOrdering.seq_cst, AtomicOrdering.relaxed) match {
                     _! => {},
                     error _ => {
                         cpu_spin_hint();
@@ -321,13 +321,13 @@ where
 
         -- Slow path: register as a waiting writer in the upper 32 bits of `state`
         -- so incoming readers yield immediately (strict writer priority).
-        let _ = self.state.fetch_add(RW_WRITER_WAIT_INC, AtomicOrdering.acq_rel);
+        let _ = self.state.fetch_add(RW_WRITER_WAIT_INC, AtomicOrdering.seq_cst);
         while true {
-            let wseq = self.writer_futex.load(AtomicOrdering.acquire);
-            let cur = self.state.load(AtomicOrdering.acquire);
+            let wseq = self.writer_futex.load(AtomicOrdering.seq_cst);
+            let cur = self.state.load(AtomicOrdering.seq_cst);
             if builtin.math.bit_and(cur, RW_ACTIVE_MASK) == 0u64 {
                 let next = builtin.math.bit_or(cur - RW_WRITER_WAIT_INC, RW_WRITER_LOCKED);
-                self.state.compare_exchange_weak(cur, next, AtomicOrdering.acq_rel, AtomicOrdering.relaxed) match {
+                self.state.compare_exchange_weak(cur, next, AtomicOrdering.seq_cst, AtomicOrdering.relaxed) match {
                     _! => return RwLockWriteGuard<T> { lock: self },
                     error _ => {
                         cpu_spin_hint();
@@ -416,9 +416,9 @@ where
 {
     fn drop(*self) {
         let lock_ptr = self.lock.*;
-        let prev = lock_ptr.state.fetch_sub(RW_READER_INC, AtomicOrdering.acq_rel);
+        let prev = lock_ptr.state.fetch_sub(RW_READER_INC, AtomicOrdering.seq_cst);
         if builtin.math.bit_and(prev, RW_READER_MASK) == RW_READER_INC and builtin.math.bit_and(prev, RW_WRITER_WAIT_MASK) != 0u64 {
-            let _ = lock_ptr.writer_futex.fetch_add(1u32, AtomicOrdering.acq_rel);
+            let _ = lock_ptr.writer_futex.fetch_add(1u32, AtomicOrdering.seq_cst);
             futex_wake_one(lock_ptr.writer_futex);
         }
     }
@@ -461,13 +461,13 @@ where
             } else {
                 builtin.math.bit_and(cur, RW_CLEAR_WRITER_AND_RWAIT)
             }
-            lock_ptr.state.compare_exchange_weak(cur, next, AtomicOrdering.acq_rel, AtomicOrdering.relaxed) match {
+            lock_ptr.state.compare_exchange_weak(cur, next, AtomicOrdering.seq_cst, AtomicOrdering.relaxed) match {
                 _! => {
                     if has_writers {
-                        let _ = lock_ptr.writer_futex.fetch_add(1u32, AtomicOrdering.acq_rel);
+                        let _ = lock_ptr.writer_futex.fetch_add(1u32, AtomicOrdering.seq_cst);
                         futex_wake_one(lock_ptr.writer_futex);
                     } else if builtin.math.bit_and(cur, RW_READER_WAITING) != 0u64 {
-                        let _ = lock_ptr.reader_futex.fetch_add(1u32, AtomicOrdering.acq_rel);
+                        let _ = lock_ptr.reader_futex.fetch_add(1u32, AtomicOrdering.seq_cst);
                         futex_wake_all(lock_ptr.reader_futex);
                     }
                     return;
@@ -535,7 +535,7 @@ impl Condvar {
         requires T :- Send,
     {
         let m = guard.lock;
-        let seen_seq = self.seq.load(AtomicOrdering.relaxed);
+        let seen_seq = self.seq.load(AtomicOrdering.seq_cst);
         unsafe {
             m.unlock_raw();
         }
@@ -567,7 +567,7 @@ impl Condvar {
         requires T :- Send,
     {
         let m = guard.lock;
-        let seen_seq = self.seq.load(AtomicOrdering.relaxed);
+        let seen_seq = self.seq.load(AtomicOrdering.seq_cst);
         unsafe {
             m.unlock_raw();
         }
@@ -579,12 +579,12 @@ impl Condvar {
     }
 
     pub fn notify_one(*self) {
-        let _ = self.seq.fetch_add(1, AtomicOrdering.release);
+        let _ = self.seq.fetch_add(1, AtomicOrdering.seq_cst);
         futex_wake_one(self.seq);
     }
 
     pub fn notify_all(*self) {
-        let _ = self.seq.fetch_add(1, AtomicOrdering.release);
+        let _ = self.seq.fetch_add(1, AtomicOrdering.seq_cst);
         futex_wake_all(self.seq);
     }
 }
@@ -1174,16 +1174,16 @@ impl Semaphore {
 
     pub fn add_permits(*self, n: usize) {
         return while n == 0;
-        let _ = self.permits.fetch_add(n, AtomicOrdering.release);
-        let _ = self.wait_seq.fetch_add(1, AtomicOrdering.release);
+        let _ = self.permits.fetch_add(n, AtomicOrdering.seq_cst);
+        let _ = self.wait_seq.fetch_add(1, AtomicOrdering.seq_cst);
         futex_wake_all(self.wait_seq);
     }
 
     pub fn try_acquire_many(*self, n: usize) -> &self ?SemaphorePermit {
-        var cur = self.permits.load(AtomicOrdering.acquire);
+        var cur = self.permits.load(AtomicOrdering.seq_cst);
         while true {
             return null while cur < n;
-            self.permits.compare_exchange_weak(cur, cur - n, AtomicOrdering.acquire, AtomicOrdering.relaxed) match {
+            self.permits.compare_exchange_weak(cur, cur - n, AtomicOrdering.seq_cst, AtomicOrdering.relaxed) match {
                 _! => return SemaphorePermit { sem: self, raw_count: n },
                 error err => {
                     cur = err.current();
@@ -1199,7 +1199,7 @@ impl Semaphore {
 
     pub fn acquire_many(*self, n: usize) -> &self SemaphorePermit {
         while true {
-            let seq = self.wait_seq.load(AtomicOrdering.acquire);
+            let seq = self.wait_seq.load(AtomicOrdering.seq_cst);
             self.try_acquire_many(n) match {
                 permit? => return permit,
                 null => {

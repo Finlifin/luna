@@ -7824,12 +7824,68 @@ mod imp {
                     return self.const_null(ret_ty);
                 }
                 "load" if canonical_name.contains("Atomic.") => {
-                    let ld =
-                        unsafe { (sym.build_load2)(builder, ret_llvm, vals[0], c_name.as_ptr()) };
-                    return self.push_val(ld);
+                    let is_i1 = ret_llvm == i1_ty;
+                    let cell_ty = if is_i1 {
+                        unsafe { (sym.int_type_in_context)(ctx, 8) }
+                    } else {
+                        ret_llvm
+                    };
+                    let align = match unsafe { (sym.get_type_kind)(cell_ty) } {
+                        LLVM_INTEGER_TYPE_KIND => {
+                            let bytes = unsafe { (sym.get_int_type_width)(cell_ty) }.div_ceil(8);
+                            bytes.next_power_of_two().max(1)
+                        }
+                        LLVM_POINTER_TYPE_KIND => (self.options.target.pointer_bits / 8).max(1),
+                        LLVM_DOUBLE_TYPE_KIND => 8,
+                        LLVM_FLOAT_TYPE_KIND => 4,
+                        LLVM_HALF_TYPE_KIND | LLVM_BFLOAT_TYPE_KIND => 2,
+                        _ => 8,
+                    };
+                    let ld = unsafe {
+                        let inst = (sym.build_load2)(builder, cell_ty, vals[0], c_name.as_ptr());
+                        // SequentiallyConsistent = 7: prevents LLVM from hoisting, sinking,
+                        // CSEing, or reordering atomic loads across synchronization boundaries
+                        // and emits `ldar` on AArch64.
+                        (sym.set_ordering)(inst, 7);
+                        (sym.set_alignment)(inst, align as c_uint);
+                        inst
+                    };
+                    let r = if is_i1 {
+                        unsafe { (sym.build_trunc)(builder, ld, i1_ty, c_name.as_ptr()) }
+                    } else {
+                        ld
+                    };
+                    return self.push_val(r);
                 }
                 "store" if canonical_name.contains("Atomic.") => {
-                    unsafe { (sym.build_store)(builder, vals[1], vals[0]) };
+                    let val_ty = unsafe { (sym.type_of)(vals[1]) };
+                    let is_i1 = val_ty == i1_ty;
+                    let (store_val, cell_ty) = if is_i1 {
+                        let i8_t = unsafe { (sym.int_type_in_context)(ctx, 8) };
+                        let v8 =
+                            unsafe { (sym.build_zext)(builder, vals[1], i8_t, c"at_sz".as_ptr()) };
+                        (v8, i8_t)
+                    } else {
+                        (vals[1], val_ty)
+                    };
+                    let align = match unsafe { (sym.get_type_kind)(cell_ty) } {
+                        LLVM_INTEGER_TYPE_KIND => {
+                            let bytes = unsafe { (sym.get_int_type_width)(cell_ty) }.div_ceil(8);
+                            bytes.next_power_of_two().max(1)
+                        }
+                        LLVM_POINTER_TYPE_KIND => (self.options.target.pointer_bits / 8).max(1),
+                        LLVM_DOUBLE_TYPE_KIND => 8,
+                        LLVM_FLOAT_TYPE_KIND => 4,
+                        LLVM_HALF_TYPE_KIND | LLVM_BFLOAT_TYPE_KIND => 2,
+                        _ => 8,
+                    };
+                    unsafe {
+                        let inst = (sym.build_store)(builder, store_val, vals[0]);
+                        // SequentiallyConsistent = 7: matches `fence`/`atomicrmw`/`cmpxchg`
+                        // and emits `stlr` on AArch64.
+                        (sym.set_ordering)(inst, 7);
+                        (sym.set_alignment)(inst, align as c_uint);
+                    }
                     return self.const_null(ret_ty);
                 }
                 "swap" | "fetch_add" | "fetch_sub" | "fetch_and" | "fetch_or" | "fetch_xor"
