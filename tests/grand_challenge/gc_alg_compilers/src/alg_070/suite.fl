@@ -1,0 +1,124 @@
+use alg_070.{Goal, Synthesis, Target}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+pure comptime fn sum_magnitudes(n: u64) -> u64 {
+    var total = 0u64;
+    for x in 0u64..n {
+        total += if x < n / 2u64 { x } else { n - x }
+    }
+    total
+}
+
+pub const EXPECTED: u64 = sum_magnitudes(16u64);
+
+struct Fixture {}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        let db = Synthesis<.A = A, .allocator = allocator>.search(4usize, Target.arm, Goal.magnitude, 2usize)!;
+        assert(db.verify_invariants() and db.refinements() > 0usize and db.size().unwrap() == 2usize);
+        var sum = 0u64;
+        for x in 0u32..16u32 {
+            sum += db.execute(x).as(u64);
+        }
+        sum
+    }
+}
+
+struct Job {
+    n: usize,
+    target: Target,
+    goal: Goal,
+}
+
+impl Draw for Job {
+    fn draw() -> #Random !TestErr Self {
+        let goals: Array<Goal, 6> = [.magnitude, .negative_mask, .low_nibble, .doubled, .negate, .high_bit];
+        Self {
+            n: (Random()# % 5u64).as(usize) + 2usize,
+            target: if Random()# % 2u64 == 0u64 { Target.arm } else { Target.x86 },
+            goal: goals[(Random()# % 6u64).as(usize)].*,
+        }
+    }
+}
+
+struct Synth {
+    valid: bool,
+}
+
+impl NaiveOracle<Job, u64> for Synth {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, t: *Job) -> u64 {
+        let s = Synthesis.search(t.n.*, t.target.*, t.goal.*, 3usize);
+        self.valid.* = s.verify_invariants() and (s.size() matches _?);
+        var total = 0u64;
+        for x in 0u32..(1u32.wrapping_shl(t.n.*.as(u32))) {
+            let y = s.execute(x);
+            if y != t.goal.*.evaluate(t.n.*, x) {
+                self.valid.* = false;
+            }
+            total += (x.as(u64) + 1u64) * y.as(u64);
+        }
+        total
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct Table {
+    valid: bool,
+}
+
+impl NaiveOracle<Job, u64> for Table {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, t: *Job) -> u64 {
+        let n = 1u64.wrapping_shl(t.n.*.as(u32));
+        var total = 0u64;
+        for x in 0u64..n {
+            let y = t.goal.* match {
+                .magnitude => x.min(n - x),
+                .negative_mask => x * 2u64 / n * (n - 1u64),
+                .low_nibble => x % 16u64,
+                .negate => (n - x) % n,
+                .doubled => 2u64 * x % n,
+                .high_bit => 2u64 * x / n,
+            }
+            self.valid.* = self.valid.* and y < n;
+            total += (x + 1u64) * y;
+        }
+        total
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+pub fn run() -> u64 {
+    let scratch = scratch_bytes(524288usize);
+    assert(check_allocators(Fixture, scratch.as_slice()).unwrap() > 0usize);
+    assert(check_oracle(Synth, Table, Job, u64, .seed = 70u64, .label = "ALG-070").unwrap() matches null);
+    let x = Fixture.run();
+    assert(x == EXPECTED);
+    x
+}
+
+test exhaustive {
+    assert(run() == 64u64);
+}
+
+test boundary {
+    let short = Synthesis.search(8usize, Target.x86, Goal.magnitude, 2usize);
+    assert((short.size() matches null) and short.verify_invariants());
+    let s = Synthesis.search(32usize, Target.arm, Goal.magnitude, 2usize);
+    assert(s.size().unwrap() == 2usize and s.execute(0x80000000u32) == 0x80000000u32);
+    assert(s.execute(0xFFFFFFFFu32) == 1u32);
+}

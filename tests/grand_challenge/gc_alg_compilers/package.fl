@@ -11,6 +11,7 @@ pub const PACKAGE = {
         bitset: { path: "../../../packages/bitset" },
         property_test: { path: "../../../packages/property_test" },
         gc_harness: { path: "../gc_harness" },
+        gc_alg_reasoning: { path: "../gc_alg_reasoning" },
         gc_alg_graph_flow: { path: "../gc_alg_graph_flow" },
     },
 }

@@ -1,0 +1,251 @@
+pub use suite.{EXPECTED, run}
+use gc_alg_reasoning.{BitSolver, BvErr, Compare, Word}
+use std.prelude.*;
+
+pub enum Target {
+    x86,
+    arm,
+}
+
+pub enum Goal {
+    magnitude,
+    negative_mask,
+    low_nibble,
+    doubled,
+    negate,
+    high_bit,
+}
+
+pub enum Inst {
+    neg,
+    double,
+    sar,
+    xor_sign,
+    sub_sign,
+    add_x,
+    xor_x,
+    shr,
+    and_low,
+}
+
+derive Clone, Copy, Eq for Target;
+derive Clone, Copy, Eq for Goal;
+derive Clone, Copy, Eq for Inst;
+
+pure comptime fn alphabet() -> Array<Inst, 9> {
+    [.neg, .double, .sar, .xor_sign, .sub_sign, .add_x, .xor_x, .shr, .and_low]
+}
+
+const OPS: Array<Inst, 9> = alphabet();
+
+struct Sample {
+    x: u32,
+    output: u32,
+}
+
+derive Clone, Copy for Sample;
+
+impl Goal {
+    pub fn evaluate(self, n: usize, x: u32) -> u32 {
+        let m = BitVec<32>.low_mask(n).as(u32);
+        let negative = x'bitvec[n - 1usize] == 1;
+        let abs = if negative { m - x + 1u32 } else { x }
+        self match {
+            .magnitude => abs,
+            .negative_mask => if negative { m } else { 0u32 },
+            .low_nibble => x % 16u32,
+            .doubled => (x.wrapping_mul(2u32)'bitvec and m'bitvec).as(u32),
+            .negate => (0u32.wrapping_sub(x)'bitvec and m'bitvec).as(u32),
+            .high_bit => if negative { 1u32 } else { 0u32 },
+        }
+    }
+}
+
+pub struct Synthesis
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private path: Vec<Inst, .A = A, .allocator = allocator>,
+    private learned: Vec<Sample, .A = A, .allocator = allocator>,
+    private n: usize,
+    private arch: Target,
+    private goal: Goal,
+    private found: bool,
+    private checked: usize,
+}
+
+impl Synthesis<.A = A, .allocator = a> where A :- Allocator, quote a: lift *A {
+    pub fn search(n: usize, t: Target, goal: Goal, budget: usize) -> !DecideAllocErr(a) Self {
+        assert(n >= 1usize and n <= 32usize);
+        let db = Self {
+            path: deliver_alloc<a>(Vec<Inst, .A = A, .allocator = a>.try_with_capacity(budget))!,
+            learned: Vec<Sample, .A = A, .allocator = a>.with_capacity(4usize)!,
+            n: n,
+            arch: t,
+            goal: goal,
+            found: false,
+            checked: 0usize,
+        }
+        db.enumerate(budget)!;
+        db
+    }
+
+    fn enumerate(*self, budget: usize) -> !DecideAllocErr(a) void {
+        for depth in 0usize..(budget + 1usize) {
+            if (self.visit(depth, false)!) {
+                self.found.* = true;
+                return;
+            }
+        }
+    }
+
+    fn visit(*self, left: usize, ready: bool) -> !DecideAllocErr(a) bool {
+        if left == 0usize {
+            for i in 0usize..self.learned.len() {
+                let sample = self.learned[i].*;
+                return false while self.execute(sample.x) != sample.output;
+            }
+            self.checked.* += 1usize;
+            let example = self.counterexample()!;
+            let x? = example else { return true; }
+            let y = self.goal.*.evaluate(self.n.*, x);
+            assert(self.execute(x) != y);
+            self.learned.push(Sample { x: x, output: y })!;
+            return false;
+        }
+        for j in 0usize..9usize {
+            let op = OPS[j].*;
+            if op == Inst.sar {
+                continue while self.arch.* == Target.arm or ready or left == 1usize;
+            }
+            if op == Inst.xor_sign or op == Inst.sub_sign {
+                continue while self.arch.* == Target.x86 and not ready;
+            }
+            if self.path.len() > 0usize {
+                let prev = self.path[self.path.len() - 1usize].*;
+                continue while op == prev and (op == Inst.neg or op == Inst.xor_sign or op == Inst.xor_x or op == Inst.and_low);
+            }
+            self.path.push(op)!;
+            if (self.visit(left - 1usize, ready or op == Inst.sar)!) {
+                return true;
+            }
+            self.path.truncate(self.path.len() - 1usize);
+        }
+        false
+    }
+
+    pub fn execute(*self, x: u32) -> u32 {
+        let m = BitVec<32>.low_mask(self.n.*);
+        let sign = if x'bitvec[self.n.* - 1usize] == 1 { m.as(u32) } else { 0u32 }
+        var value = x;
+        for i in 0usize..self.path.len() {
+            let result = self.path[i].* match {
+                .neg => 0u32.wrapping_sub(value),
+                .double => value.wrapping_add(value),
+                .sar => value,
+                .xor_sign => value'bitvec.xor(sign'bitvec).as(u32),
+                .sub_sign => value.wrapping_sub(sign),
+                .xor_x => value'bitvec.xor(x'bitvec).as(u32),
+                .add_x => value.wrapping_add(x),
+                .shr => value.wrapping_shr(self.n.*.as(u32) - 1u32),
+                .and_low => value % 16u32,
+            }
+            value = (result'bitvec and m).as(u32);
+        }
+        value
+    }
+
+    -- Reference magnitude uses a bitwise select, independently of the
+    -- arithmetic instruction sequence being synthesized.
+    fn counterexample(*self) -> !DecideAllocErr(a) ?u32 {
+        let p = Vec<Word, .A = A, .allocator = a>.with_capacity(12usize + self.path.len())!;
+        let shift = self.n.*.as(u32) - 1u32;
+        p.push(Word.input())!;
+        p.push(Word.literal(0u32))!;
+        p.push(Word.binary(.shift_right, 0u32, shift))!;
+        p.push(Word.binary(.minus, 1u32, 2u32))!;
+        p.push(Word.literal(15u32))!;
+        p.push(Word.binary(.minus, 1u32, 0u32))!;
+        var expected = 0usize;
+        if self.goal.* == Goal.magnitude {
+            p.push(Word.literal(BitVec<32>.low_mask(self.n.*).as(u32)))!;
+            p.push(Word.binary(.exclusive, 3u32, 6u32))!;
+            p.push(Word.binary(.mask, 7u32, 0u32))!;
+            p.push(Word.binary(.mask, 3u32, 5u32))!;
+            p.push(Word.binary(.either, 8u32, 9u32))!;
+            expected = 10usize;
+        } else if self.goal.* == Goal.doubled {
+            p.push(Word.binary(.shift_left, 0u32, 1u32))!;
+            expected = 6usize;
+        } else if self.goal.* == Goal.low_nibble {
+            p.push(Word.binary(.mask, 4u32, 0u32))!;
+            expected = 6usize;
+        } else {
+            expected = self.goal.* match {
+                .negative_mask => 3usize,
+                .negate => 5usize,
+                .high_bit => 2usize,
+                _ => unreachable(),
+            }
+        }
+        var at = 0u32;
+        for i in 0usize..self.path.len() {
+            let op = self.path[i].*;
+            continue while op == Inst.sar;
+            let word = op match {
+                .neg => Word.binary(.minus, 1u32, at),
+                .double => Word.binary(.plus, at, at),
+                .xor_sign => Word.binary(.exclusive, at, 3u32),
+                .sub_sign => Word.binary(.minus, at, 3u32),
+                .xor_x => Word.binary(.exclusive, at, 0u32),
+                .add_x => Word.binary(.plus, at, 0u32),
+                .shr => Word.binary(.shift_right, at, shift),
+                .and_low => Word.binary(.mask, at, 4u32),
+                .sar => unreachable(),
+            }
+            at = p.len().as(u32);
+            p.push(word)!;
+        }
+        let different: Array<Compare, 1> = [Compare { x: expected, y: at.as(usize), equal: false }];
+        let db =
+            BitSolver<.A = A, .allocator = a>.solve(self.n.*, p.as_slice(), different.as_slice())! {
+                BvErr.Width or BvErr.Operand or BvErr.Capacity => unreachable(),
+            }!;
+        db.model(0usize)
+    }
+
+    pub fn size(*self) -> ?usize = if self.found.* { self.path.len() } else { null }
+    pub fn instruction(*self, i: usize) -> ?Inst = self.path.get(i);
+    pub fn refinements(*self) -> usize = self.learned.len();
+
+    pub fn verify_invariants(*self) -> bool {
+        return false while self.checked.* != self.learned.len() + (if self.found.* { 1usize } else { 0usize });
+        var ready = self.arch.* == Target.arm;
+        for i in 0usize..self.path.len() {
+            let op = self.path[i].*;
+            if op == Inst.sar {
+                return false while ready;
+                ready = true;
+            }
+            return false while not ready and (op == Inst.xor_sign or op == Inst.sub_sign);
+        }
+        for j in 0usize..self.learned.len() {
+            let s = self.learned[j].*;
+            return false while self.found.* and self.execute(s.x) != s.output;
+        }
+        true
+    }
+}
+
+test abs_target {
+    let arm = Synthesis.search(8usize, Target.arm, Goal.magnitude, 2usize);
+    assert(arm.size().unwrap() == 2usize and arm.verify_invariants());
+    let intel = Synthesis.search(8usize, Target.x86, Goal.magnitude, 3usize);
+    assert(intel.size().unwrap() == 3usize and intel.verify_invariants());
+    for i in 0u32..256u32 {
+        assert(arm.execute(i) == Goal.magnitude.evaluate(8usize, i));
+        assert(intel.execute(i) == arm.execute(i));
+    }
+}
