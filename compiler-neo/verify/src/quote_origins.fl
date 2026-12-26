@@ -23,8 +23,8 @@ fn formal(pool: *SemanticPool, term: TermId) -> !VerifyErr Place {
     }
 }
 
--- Contracts already use the flat receiver substitution. Executable
--- terms retain their lexical depth until monomorphization.
+-- Expression terms use lexical coordinates, including in contracts.
+-- Only the encoded Place uses the flat receiver substitution slot.
 fn body_origin(body: *BodyIr, pool: *SemanticPool, term: TermId) -> !VerifyErr Place {
     return error VerifyErr.CfgMalformed while not pool.contains(term);
     if body.impl_frame.* is frame? do {
@@ -179,4 +179,41 @@ test inherited_quote_preserves_local_storage_and_rejects_unbound_holes {
     std.panic.assert(direct.get(0usize).unwrap().private_storage());
     let bad = resolve(body.ref, pool.ref, graph.ref, id, p, TypeRef.pure_core(hole));
     std.panic.assert(bad matches error VerifyErr.CfgMalformed);
+}
+
+test nested_contract_requires_an_owned_runtime_quote {
+    var pool = SemanticPool.new();
+    let owner = DeclId.new(5u32).unwrap();
+    let ptr = TypeRef.pure_core(TermId.ty_ptr_u8);
+    let terms = [
+        pool.try_bound(1u32, 2u32, 2u32).unwrap(),
+        pool.try_bound(0u32, 2u32, 2u32).unwrap(),
+        pool.try_bound(1u32, 1u32, 2u32).unwrap(),
+        pool.try_bound(1u32, 3u32, 2u32).unwrap(),
+        pool.try_bound(1u32, 2u32, 0u32).unwrap(),
+    ];
+    for i in 0usize..terms.as_slice().len() {
+        var b = BodyIrBuilder.new(owner);
+        b.ref.body.impl_frame.* = luna_body_ir.ImplFrame { ordinary: 2u32, quotes: 1u32, nested: true }
+        let value = b.push_expr(RawOp.lit_term, terms[i].*.raw_u32().as(u64), ptr);
+        let operands = [BodyOperand.expr(value), .word(u32.MAX)];
+        let write = b.packet_expr(
+            RawOp.mem_effect_atomic,
+            .word(1u32),
+            operands.as_slice(),
+            TypeRef.pure_core(TermId.ty_memory_effect),
+        ).unwrap();
+        var contract = BodyContracts.EMPTY;
+        contract.outcomes_exprs = b.push_exprs([write].as_slice()).unwrap();
+        b.set_contracts(contract).unwrap();
+        let body = b.finish(value).unwrap();
+        let encoded = contracts.public_contract(body.ref, .pool = pool.ref);
+        if i == 0usize {
+            let words = encoded.unwrap();
+            let fact = Fact.decode(words.as_slice(), 0usize).unwrap();
+            std.panic.assert_eq(fact.place, Place { root: .impl_quote, ordinal: 2u32 });
+        } else {
+            std.panic.assert(encoded matches error VerifyErr.CfgMalformed);
+        }
+    }
 }
