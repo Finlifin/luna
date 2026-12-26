@@ -1,0 +1,197 @@
+use ds_38.Domain;
+use gc_alg_distributed_vm.{Call, Linearization, Register, RegisterOp}
+use std.mem.Box;
+use std.prelude.*;
+use std.sync.{Arc, AtomicOrdering, AtomicU64, AtomicUsize, Barrier, Send, Sync}
+use std.thread;
+
+const BATCHES: usize = 64usize;
+const WIDTH: usize = 6usize;
+
+struct Value {
+    tag: u64,
+    check: u64,
+}
+
+derive Clone, Copy, Send, Sync for Value;
+
+fn create(n: u64) -> usize {
+    let p = Box<Value>.new(Value { tag: n, check: 17u64 * n + 3u64 }).into_raw();
+    unsafe { builtin.mem.ptr_addr(p) }
+}
+
+struct Shared {
+    domain: Domain,
+    link: AtomicUsize,
+    next: AtomicUsize,
+    time: AtomicU64,
+    barrier: Barrier,
+    freed: AtomicUsize,
+    hazard: bool,
+}
+
+derive Send, Sync for Shared;
+
+impl Shared {
+    fn load(*self) -> u64 {
+        let d = self.domain;
+        while true {
+            -- The address is sampled after registration, never before.
+            if self.hazard.* {
+                let shield = d.protect<d>(self.link);
+                if shield.held() {
+                    -- SAFETY: the hazard publication was checked against link.
+                    let v = unsafe { shield.view<Value>() }.get();
+                    d.clear(shield);
+                    assert(v.check == 17u64 * v.tag + 3u64);
+                    return v.tag;
+                } else {
+                    d.clear(shield);
+                }
+            } else {
+                let pin = d.pin<d>();
+                if pin.held() {
+                    let addr = self.link.load(AtomicOrdering.seq_cst);
+
+                    -- SAFETY: the unlinking writer uses the same epoch domain.
+                    let v = unsafe { pin.view<Value>(addr) }.get();
+                    d.unpin(pin);
+                    assert(v.check == 17u64 * v.tag + 3u64);
+                    return v.tag;
+                } else {
+                    d.unpin(pin);
+                }
+            }
+        }
+        abort()
+    }
+
+    fn store(*self, n: u64) {
+        let old = self.link.swap(create(n), AtomicOrdering.seq_cst);
+
+        -- SAFETY: only this writer owns the removed Value. Never reinsert it.
+        unsafe {
+            assert(self.domain.retire(builtin.mem.raw_ptr(Value, old), .hazard = self.hazard.*));
+        }
+    }
+
+    fn progress(*self) {
+        let _ = self.domain.advance();
+        let _ = self.freed.fetch_add(self.domain.collect(), AtomicOrdering.relaxed);
+    }
+}
+
+struct Sample {
+    time: u64,
+    end: u64,
+    write: bool,
+    value: u64,
+}
+
+derive Send for Sample;
+
+fn worker(team: Arc<Shared>) -> Vec<Sample> {
+    let records = Vec<Sample>.with_capacity(BATCHES * WIDTH);
+
+    -- SAFETY: the Arc outlives all uses of this shared reference.
+    let s = unsafe { team.as_ptr() }
+    let writer = s.next.fetch_add(1usize, AtomicOrdering.relaxed) == 0usize;
+    for batch in 0usize..BATCHES {
+        for i in 0usize..WIDTH {
+            let start = s.time.fetch_add(1u64, AtomicOrdering.seq_cst);
+            if i == 0usize {
+                let _ = s.barrier.wait();
+            }
+            var n = (batch * WIDTH + i + 1usize).as(u64);
+            if writer {
+                s.store(n);
+            } else {
+                n = s.load();
+            }
+            let end = s.time.fetch_add(1u64, AtomicOrdering.seq_cst);
+            records.push(Sample { time: start, end: end, write: writer, value: n });
+            if i % 2usize == 0usize {
+                s.progress();
+            }
+        }
+        let _ = s.barrier.wait();
+    }
+    records
+}
+
+fn record(samples: *Vec<Sample>, history: *Vec<Call<RegisterOp, ?u64>>, offset: usize)
+where
+    requires separated(samples.buffer(), history.buffer()),
+{
+    for i in offset..(offset + WIDTH) {
+        let s = samples[i];
+        let op = if s.write.* { RegisterOp.store(s.value.*) } else { RegisterOp.load }
+        let value: ?u64 = if s.write.* { null } else { s.value.* }
+        history.push(Call<RegisterOp, ?u64> { invoke_t: s.time.*, resp_t: s.end.*, op: op, res: value });
+    }
+}
+
+fn measure(hazard: bool) {
+    let count = BATCHES * WIDTH;
+    let team =
+        Arc<Shared>
+            .new(
+                Shared {
+                    domain: Domain.new(4usize, count),
+                    link: AtomicUsize.new(create(0u64)),
+                    next: AtomicUsize.new(0usize),
+                    time: AtomicU64.new(0u64),
+                    barrier: Barrier.new(4usize),
+                    hazard: hazard,
+                    freed: AtomicUsize.new(0usize),
+                },
+            );
+    let a = thread.spawn_with(team.clone(), worker)! {
+        _ => abort(),
+    }
+    let b = thread.spawn_with(team.clone(), worker)! {
+        _ => abort(),
+    }
+    let c = thread.spawn_with(team.clone(), worker)! {
+        _ => abort(),
+    }
+    let d = thread.spawn_with(team.clone(), worker)! {
+        _ => abort(),
+    }
+    let first = a.join()! {
+        _ => abort(),
+    }
+    let second = b.join()! {
+        _ => abort(),
+    }
+    let third = c.join()! {
+        _ => abort(),
+    }
+    let fourth = d.join()! {
+        _ => abort(),
+    }
+    let history = Vec<Call<RegisterOp, ?u64>>.with_capacity(4usize * WIDTH);
+    for batch in 0usize..BATCHES {
+        history.clear();
+        let offset = batch * WIDTH;
+        record(first.ref, history.ref, offset);
+        record(second.ref, history.ref, offset);
+        record(third.ref, history.ref, offset);
+        record(fourth.ref, history.ref, offset);
+        let initial = offset.as(u64);
+        let order = Linearization.check(Register, initial, history.as_slice()).unwrap();
+        assert(order.linearizable() and order.len() == 4usize * WIDTH);
+        assert(order.verify_invariants(Register, initial, history.as_slice()));
+    }
+
+    -- SAFETY: after join no reader remains. Drain both grace periods and
+    -- recover the sole still-published allocation directly.
+    assert(team.strong_count() == 1usize);
+    let s = unsafe { team.as_ptr() }
+    s.progress();
+    s.progress();
+    assert(s.freed.load(AtomicOrdering.acquire) == count and s.domain.verify_invariants());
+    let last = s.link.swap(0usize, AtomicOrdering.seq_cst);
+    let owned = unsafe { Box<Value>.from_raw(builtin.mem.raw_ptr(Value, last)) }
+    assert(owned.as_ptr().tag.* == count.as(u64));
+}

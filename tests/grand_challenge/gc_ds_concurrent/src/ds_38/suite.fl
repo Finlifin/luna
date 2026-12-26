@@ -1,0 +1,231 @@
+use ds_38.Domain;
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use prng.Random;
+use property_test.TestErr;
+use std.mem.Box;
+use std.prelude.*;
+use std.sync.{Arc, AtomicOrdering, AtomicUsize, Send}
+
+pure comptime fn reference() -> u64 {
+    var trace = 0u64;
+    for freed in [0u64, 1u64, 0u64, 2u64] {
+        trace = trace * 10u64 + freed;
+    }
+    trace
+}
+
+pub const EXPECTED: u64 = reference();
+
+struct Fixture {}
+
+fn evaluate() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    let d = Domain<.A = A, .allocator = alloc>.try_new(2usize, 4usize)!;
+    let a = Box<u64, .A = A, .allocator = alloc>.try_new(10u64)!;
+    let b = Box<u32, .A = A, .allocator = alloc>.try_new(11u32)!;
+    let c = Box<u8, .A = A, .allocator = alloc>.try_new(12u8)!;
+    let first = a.into_raw();
+    let second = b.into_raw();
+    let last = c.into_raw();
+    let link = AtomicUsize.new(unsafe { builtin.mem.ptr_addr(first) });
+    let pin = d.pin<d.ref>();
+    let shield = d.protect<d.ref>(link.ref);
+    assert(pin.held() and shield.held());
+    link.store(0usize, AtomicOrdering.seq_cst);
+
+    -- SAFETY: first is protected only by HP, second and last only by EBR.
+    unsafe {
+        assert(d.retire(first, .hazard = true));
+        assert(d.retire(second));
+        assert(d.retire(last));
+    }
+    assert(d.advance() and not d.advance());
+    var trace = d.collect().as(u64);
+    assert(unsafe { shield.view<u64>() }.get() == 10u64);
+    d.clear<d.ref>(shield);
+    trace = trace * 10u64 + d.collect().as(u64);
+    d.unpin<d.ref>(pin);
+    trace = trace * 10u64 + d.collect().as(u64);
+    assert(d.advance());
+    trace = trace * 10u64 + d.collect().as(u64);
+    assert(d.verify_invariants());
+    trace
+}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(evaluate<A, allocator>())
+    }
+}
+
+struct Step {
+    held: bool,
+    advances: usize,
+    hazard: bool,
+    scan: bool,
+}
+
+impl Draw for Step {
+    fn draw() -> #Random !TestErr Self {
+        Self {
+            held: Random()# % 2u64 == 0u64,
+            advances: (Random()# % 4u64).as(usize),
+            hazard: Random()# % 2u64 == 0u64,
+            scan: Random()# % 3u64 == 0u64,
+        }
+    }
+}
+
+struct Reply {
+    accepted: bool,
+    freed: usize,
+    epoch: u64,
+}
+
+derive Clone, Copy, Eq for Reply;
+
+fn progress(d: *Domain, s: *Step) -> usize {
+    for i in 0usize..s.advances.* {
+        let _ = d.advance();
+    }
+    if s.scan.* { d.collect() } else { 0usize }
+}
+
+impl NaiveOracle<Step, Reply> for Domain {
+    fn initial() -> Self = Domain.new(1usize, 3usize);
+
+    fn apply(*self, s: *Step) -> Reply {
+        let ptr = Box<u64>.new(self.epoch()).into_raw();
+        let link = AtomicUsize.new(unsafe { builtin.mem.ptr_addr(ptr) });
+        let pin = self.pin<self>();
+        let shield = self.protect<self>(link.ref);
+        assert(pin.held() and shield.held());
+        link.store(0usize, AtomicOrdering.seq_cst);
+
+        -- SAFETY: only the matching protocol's token is used to read.
+        let accepted = unsafe { self.retire(ptr, .hazard = s.hazard.*) }
+        var freed = 0usize;
+        if s.held.* {
+            freed = progress(self, s);
+        }
+        self.unpin(pin);
+        self.clear(shield);
+        if not s.held.* {
+            freed = progress(self, s);
+        }
+        if not accepted {
+            -- SAFETY: failed publication leaves the caller owning the box.
+            let owned = unsafe { Box<u64>.from_raw(ptr) }
+        }
+        Reply { accepted: accepted, freed: freed, epoch: self.epoch() }
+    }
+
+    fn verify_invariants(*self) -> bool = self.verify_invariants();
+}
+
+struct Book {
+    -- A flat list of retirement timestamps. Zero denotes a hazard entry.
+    stamps: Array<u64, 12>,
+    len: usize,
+    now: u64,
+}
+
+impl NaiveOracle<Step, Reply> for Book {
+    fn initial() -> Self = Self { stamps: Array<u64, 12>.from_repeat(0u64), len: 0usize, now: 1u64 }
+
+    fn apply(*self, s: *Step) -> Reply {
+        var used = 0usize;
+        for i in 0usize..self.len.* {
+            let stamp = self.stamps[i].*;
+            if s.hazard.* {
+                if stamp == 0u64 {
+                    used += 1usize;
+                }
+            } else {
+                if stamp != 0u64 and (self.now.* - stamp) % 3u64 == 0u64 {
+                    used += 1usize;
+                }
+            }
+        }
+        let accepted = used < 3usize;
+        if accepted {
+            self.stamps[self.len.*].* = if s.hazard.* { 0u64 } else { self.now.* }
+            self.len.* += 1usize;
+        }
+        self.now.* += if s.held.* and s.advances.* > 0usize { 1u64 } else { s.advances.*.as(u64) }
+        var kept = 0usize;
+        for i in 0usize..self.len.* {
+            let stamp = self.stamps[i].*;
+            let recent = if stamp == 0u64 { s.held.* and accepted and s.hazard.* and i + 1usize == self.len.* } else { self.now.* - stamp < 2u64 }
+            if not s.scan.* or recent {
+                self.stamps[kept].* = stamp;
+                kept += 1usize;
+            }
+        }
+        let freed = self.len.* - kept;
+        self.len.* = kept;
+        Reply { accepted: accepted, freed: freed, epoch: self.now.* }
+    }
+
+    fn verify_invariants(*self) -> bool {
+        return false while self.len.* > 12usize;
+        for i in 0usize..self.len.* {
+            return false while self.stamps[i].* > self.now.*;
+        }
+        true
+    }
+}
+
+pub fn run() -> u64 {
+    let scratch = scratch_bytes(8192usize);
+    assert(check_allocators(Fixture, scratch.as_slice()).unwrap() > 0usize);
+    assert(check_oracle(Domain, Book, Step, Reply, .seed = 38u64, .label = "DS-38").unwrap() matches null);
+    let ans: u64 = Fixture.run();
+    assert(ans == EXPECTED);
+    capture.measure(true);
+    capture.measure(false);
+    ans
+}
+
+test bounded_reclamation {
+    assert(run() == EXPECTED);
+}
+
+struct Probe {
+    counter: Arc<AtomicUsize>,
+}
+
+derive Send for Probe;
+
+impl Drop for Probe {
+    fn drop(*self) {
+        let _ = unsafe { self.counter.as_ptr() }.fetch_add(1usize, AtomicOrdering.seq_cst);
+    }
+}
+
+test finalizer_and_full_ring {
+    let count = Arc<AtomicUsize>.new(AtomicUsize.new(0usize));
+    fill_ring(count.clone());
+    assert(unsafe { count.as_ptr() }.load(AtomicOrdering.seq_cst) == 2usize and count.strong_count() == 1usize);
+}
+
+fn fill_ring(count: Arc<AtomicUsize>) {
+    let d = Domain.new(1usize, 1usize);
+    let slot = d.pin<d.ref>();
+    let none = d.pin<d.ref>();
+    assert(slot.held() and not none.held());
+    d.unpin(none);
+    let a = Box<Probe>.new(Probe { counter: count.clone() }).into_raw();
+    let b = Box<Probe>.new(Probe { counter: count.clone() }).into_raw();
+    assert(unsafe { d.retire(a) });
+    assert(not unsafe { d.retire(b) });
+    assert(d.advance() and not d.advance());
+    assert(unsafe { d.retire(b) });
+    d.unpin(slot);
+    assert(d.advance() and d.collect() == 1usize);
+    assert(unsafe { count.as_ptr() }.load(AtomicOrdering.seq_cst) == 1usize);
+}

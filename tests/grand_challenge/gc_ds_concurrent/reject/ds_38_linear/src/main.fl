@@ -1,0 +1,8 @@
+use gc_ds_concurrent.Domain;
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let d = Domain.new(1usize, 2usize);
+    let pin = d.pin<d.ref>();
+    0i32
+}

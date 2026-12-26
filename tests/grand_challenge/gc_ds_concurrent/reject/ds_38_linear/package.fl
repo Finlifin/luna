@@ -1,0 +1,8 @@
+pub const PACKAGE = {
+    namespace: "lang.flurry.tests",
+    name: "gc_reject_ds_38_linear",
+    version: "0.1.0",
+    entry: "src/main.fl",
+    implicit_prelude: false,
+    dependencies: { std: { namespace: "lang.flurry" }, gc_ds_concurrent: { path: "../.." } },
+}

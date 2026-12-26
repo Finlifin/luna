@@ -1,7 +1,10 @@
+pub use ds_38.{Domain, EpochPin, HazardShield}
 pub use ds_44.{LeftRight, Publication}
 use gc_harness.{Digest256, expected_digest, report_word}
 
 pub fn main() -> i32 {
+    const EPOCH: Digest256 = expected_digest([ds_38.EXPECTED]);
+    report_word("DS-38", EPOCH, ds_38.run());
     const LEFT_RIGHT: Digest256 = expected_digest([ds_44.EXPECTED]);
     report_word("DS-44", LEFT_RIGHT, ds_44.run());
     0i32

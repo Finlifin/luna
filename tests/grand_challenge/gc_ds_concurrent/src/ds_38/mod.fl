@@ -1,0 +1,351 @@
+pub use suite.{EXPECTED, run}
+use std.mem.{Box, Id, SharedRef}
+use std.prelude.*;
+use std.sync.{AtomicOrdering, AtomicU64, AtomicUsize, Send, Sync, fence}
+
+pub struct EpochPin where Owner, quote owner: *Owner {
+    private index: ?usize,
+}
+
+impl Linear for EpochPin<Owner, owner> where Owner, quote owner: *Owner {}
+
+impl EpochPin<Owner, owner> where Owner, quote owner: *Owner {
+    pub fn held(*self) -> bool
+    where
+        outcomes read(self) =
+        self.index.* != null;
+
+    fn take(self) -> ?usize {
+        let EpochPin { index } = self;
+        index
+    }
+}
+
+pub struct HazardShield where Owner, quote owner: *Owner {
+    private index: ?usize,
+    private address: usize,
+}
+
+impl Linear for HazardShield<Owner, owner> where Owner, quote owner: *Owner {}
+
+impl HazardShield<Owner, owner> where Owner, quote owner: *Owner {
+    pub fn held(*self) -> bool
+    where
+        outcomes read(self) =
+        self.index.* != null;
+    pub fn address(*self) -> usize = self.address.*;
+
+    fn take(self) -> ?usize {
+        let HazardShield { index, address: _ } = self;
+        index
+    }
+}
+
+struct Participant {
+    epoch: AtomicU64,
+    hazard: AtomicUsize,
+}
+
+const EMPTY: u64 = 0u64;
+const CLAIMED: u64 = 1u64;
+const READY: u64 = 2u64;
+const RESERVING: usize = 0usize -% 1usize;
+
+struct Ticket {
+    state: AtomicU64,
+    generation: u64,
+    address: usize,
+    pool: usize,
+    dispose: fn(usize, usize),
+}
+
+fn destroy(address: usize, pool: usize) where T, A :- Allocator {
+    -- SAFETY: publication transfers one unlinked allocation and keeps its
+    -- original allocator alive through this call. Exactly one scan wins.
+    unsafe {
+        let alloc = builtin.mem.raw_ptr(A, pool);
+        let box = Box<T, .A = A, .allocator = alloc>.from_raw(builtin.mem.raw_ptr(T, address));
+    }
+}
+
+fn unpublished(address: usize, pool: usize) {
+    abort();
+}
+
+impl Ticket {
+    fn empty() -> Self = Self { state: AtomicU64.new(EMPTY), generation: 0u64, address: 0usize, pool: 0usize, dispose: unpublished }
+
+    fn claim(*self, expected: u64) -> bool {
+        self.state.compare_exchange(expected, CLAIMED, AtomicOrdering.acq_rel, AtomicOrdering.acquire) match {
+            _! => true,
+            error _ => false,
+        }
+    }
+
+    fn release(*self) {
+        let call = self.dispose.*;
+        call(self.address.*, self.pool.*);
+        self.state.store(EMPTY, AtomicOrdering.release);
+    }
+}
+
+-- Exclusive drop requires all publishers and collectors to have returned.
+impl Drop for Ticket {
+    fn drop(*self) {
+        if self.claim(READY) {
+            self.release();
+        }
+    }
+}
+
+pub struct Domain
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private slots: Vec<Participant, .A = A, .allocator = allocator>,
+    private retired: Vec<Ticket, .A = A, .allocator = allocator>,
+    private generation: AtomicU64,
+    private cursor: AtomicUsize,
+    private capacity: usize,
+}
+
+-- Only the thread owning a claimed ticket accesses its non-atomic fields.
+-- The unsafe retirement contract transfers Send payloads and their allocators.
+unsafe impl Send for Domain<.A = A, .allocator = alloc> where A :- Allocator + Send + Sync, quote alloc: lift *A {}
+
+unsafe impl Sync for Domain<.A = A, .allocator = alloc> where A :- Allocator + Send + Sync, quote alloc: lift *A {}
+
+impl Domain<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn try_new(participants: usize, capacity: usize) -> !AllocErr Self {
+        return error AllocErr.InvalidLayout while participants == 0usize or capacity == 0usize or capacity > RESERVING / 8usize;
+        let slots = Vec<Participant, .A = A, .allocator = alloc>.try_with_capacity(participants)!;
+        let retired = Vec<Ticket, .A = A, .allocator = alloc>.try_with_capacity(4usize * capacity)!;
+        for i in 0usize..participants {
+            slots.try_push(Participant { epoch: AtomicU64.new(0u64), hazard: AtomicUsize.new(0usize) })!;
+        }
+        for i in 0usize..(4usize * capacity) {
+            retired.try_push(Ticket.empty())!;
+        }
+        Self { slots: slots, retired: retired, generation: AtomicU64.new(1u64), cursor: AtomicUsize.new(0usize), capacity: capacity }
+    }
+
+    pub fn new(participants: usize, capacity: usize) -> !DecideAllocErr(alloc) Self
+    where
+        requires participants > 0usize and capacity > 0usize and capacity <= RESERVING / 8usize,
+    {
+        deliver_alloc<alloc>(Self.try_new(participants, capacity))
+    }
+
+    pub fn epoch(*self) -> u64 = self.generation.load(AtomicOrdering.seq_cst);
+
+    pub fn pin(*self) -> EpochPin<Self, owner>
+    where
+        quote owner: *Domain<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        for i in 0usize..self.slots.len() {
+            let now = self.epoch();
+            let slot = self.slots[i].epoch;
+            slot.compare_exchange(0u64, now, AtomicOrdering.seq_cst, AtomicOrdering.acquire) match {
+                _! => {
+                    if now == self.epoch() {
+                        return EpochPin<Self, owner> { index: i }
+                    }
+                    slot.store(0u64, AtomicOrdering.seq_cst);
+                },
+                error _ => (),
+            }
+        }
+        EpochPin<Self, owner> { index: null }
+    }
+
+    pub fn unpin(*self, pin: EpochPin<Self, owner>)
+    where
+        quote owner: *Domain<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        let i? = pin.take() else { return; }
+        self.slots[i].epoch.store(0u64, AtomicOrdering.seq_cst);
+    }
+
+    pub fn protect(*self, link: *AtomicUsize) -> HazardShield<Self, owner>
+    where
+        quote owner: *Domain<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        for i in 0usize..self.slots.len() {
+            let hazard = self.slots[i].hazard;
+            hazard.compare_exchange(0usize, RESERVING, AtomicOrdering.acq_rel, AtomicOrdering.acquire) match {
+                _! => {
+                    let addr = link.load(AtomicOrdering.seq_cst);
+                    if addr != 0usize and addr != RESERVING {
+                        hazard.store(addr, AtomicOrdering.seq_cst);
+                        fence(AtomicOrdering.seq_cst);
+                        if link.load(AtomicOrdering.seq_cst) == addr {
+                            return HazardShield<Self, owner> { index: i, address: addr }
+                        }
+                    }
+                    hazard.store(0usize, AtomicOrdering.seq_cst);
+                },
+                error _ => (),
+            }
+        }
+        HazardShield<Self, owner> { index: null, address: 0usize }
+    }
+
+    pub fn clear(*self, shield: HazardShield<Self, owner>)
+    where
+        quote owner: *Domain<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        let i? = shield.take() else { return; }
+        self.slots[i].hazard.store(0usize, AtomicOrdering.seq_cst);
+    }
+
+    pub fn advance(*self) -> bool {
+        let now = self.epoch();
+        return false while now == 0xffff_ffff_ffff_ffffu64;
+        for i in 0usize..self.slots.len() {
+            let e = self.slots[i].epoch.load(AtomicOrdering.seq_cst);
+            return false while e != 0u64 and e != now;
+        }
+        self.generation.compare_exchange(now, now + 1u64, AtomicOrdering.seq_cst, AtomicOrdering.acquire) match {
+            _! => true,
+            error _ => false,
+        }
+    }
+
+    fn protected(*self, addr: usize) -> bool {
+        fence(AtomicOrdering.seq_cst);
+        for i in 0usize..self.slots.len() {
+            return true while self.slots[i].hazard.load(AtomicOrdering.seq_cst) == addr;
+        }
+        false
+    }
+
+    -- Requires an unlinked Box<T> from this allocator, a live allocator
+    -- until destruction, and matching reader protocol. False leaves the
+    -- caller responsible for the allocation. Never free on queue pressure.
+    pub unsafe fn retire(*self, ptr: *T, .hazard: bool = false) -> bool where T :- Send {
+        let addr = builtin.mem.ptr_addr(ptr);
+        return false while addr == 0usize or addr == RESERVING;
+        let now = self.epoch();
+        let lane = if hazard { 3usize } else { (now % 3u64).as(usize) }
+        let n = self.capacity.*;
+        let start = self.cursor.fetch_add(1usize, AtomicOrdering.relaxed) % n;
+        for j in 0usize..n {
+            let t = self.retired[lane * n + (start + j) % n];
+            if t.claim(EMPTY) {
+                t.address.* = addr;
+                t.pool.* = builtin.mem.ptr_addr(alloc);
+                t.generation.* = now;
+                t.dispose.* = |x, y| destroy<T, A>(x, y);
+                t.state.store(READY, AtomicOrdering.release);
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn collect(*self) -> usize {
+        var freed = 0usize;
+        for i in 0usize..self.retired.len() {
+            let t = self.retired[i];
+            continue while not t.claim(READY);
+            let safe = if i >= 3usize * self.capacity.* { not self.protected(t.address.*) } else { self.epoch() - t.generation.* >= 2u64 }
+            if safe {
+                t.release();
+                freed += 1usize;
+            } else {
+                t.state.store(READY, AtomicOrdering.release);
+            }
+        }
+        freed
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        let now = self.epoch();
+        return false while self.retired.len() != 4usize * self.capacity.*;
+        for i in 0usize..self.slots.len() {
+            let epoch = self.slots[i].epoch.load(AtomicOrdering.acquire);
+            return false while epoch != 0u64 and (epoch > now or now - epoch > 1u64);
+        }
+        for i in 0usize..self.retired.len() {
+            let t = self.retired[i];
+            continue while not t.claim(READY);
+            let stamp = t.generation.*;
+            let lane = i / self.capacity.*;
+            let valid = t.address.* != 0usize and stamp > 0u64 and stamp <= now and (lane == 3usize or lane == (stamp % 3u64).as(usize));
+            t.state.store(READY, AtomicOrdering.release);
+            return false while not valid;
+        }
+        true
+    }
+}
+
+impl HazardShield<Owner, owner> where Owner, quote owner: *Owner {
+    -- SAFETY: the protected link contains a Box<T>, and all removals use
+    -- this domain's hazard lane. The shield cannot be cleared during a read.
+    pub unsafe fn view(*self) -> &self SharedRef<T>
+    where
+        T :- Sync,
+        outcomes read(self) and system(),
+    {
+        assert(self.held());
+        SharedRef<T>.from_ptr_unchecked(builtin.mem.raw_ptr(T, self.address.*))
+    }
+}
+
+impl EpochPin<Owner, owner> where Owner, quote owner: *Owner {
+    -- SAFETY: read the nonnull link after acquiring this pin. The object
+    -- must remain published or be retired through the same epoch domain.
+    pub unsafe fn view(*self, addr: usize) -> &self SharedRef<T>
+    where
+        T :- Sync,
+        outcomes read(self) and system(),
+    {
+        assert(self.held() and addr != 0usize);
+        SharedRef<T>.from_ptr_unchecked(builtin.mem.raw_ptr(T, addr))
+    }
+}
+
+test erasable_destructor {
+    let pool = Domain.new(1usize, 2usize);
+    let pin = pool.pin<pool.ref>();
+    let first = Box<u64>.new(19u64).into_raw();
+    let addr = unsafe { builtin.mem.ptr_addr(first) }
+    let link = AtomicUsize.new(addr);
+    let shield = pool.protect<pool.ref>(link.ref);
+    assert(pin.held() and shield.held());
+    assert(unsafe { pin.view<u64>(addr) }.get() == 19u64);
+    assert(unsafe { shield.view<u64>() }.get() == 19u64);
+    link.store(0usize, AtomicOrdering.seq_cst);
+    pool.unpin(pin);
+    assert(unsafe { pool.retire(first, .hazard = true) });
+    assert(pool.collect() == 0usize);
+    pool.clear(shield);
+    assert(pool.collect() == 1usize and pool.collect() == 0usize);
+}
+
+test saturated_clock_and_single_shield {
+    let d = Domain.new(1usize, 1usize);
+    d.generation.store(0xffff_ffff_ffff_fffeu64, AtomicOrdering.seq_cst);
+    let pin = d.pin<d.ref>();
+    let first = Box<u64>.new(41u64).into_raw();
+    let second = Box<u64>.new(42u64).into_raw();
+    let link = AtomicUsize.new(unsafe { builtin.mem.ptr_addr(second) });
+    let guard = d.protect<d.ref>(link.ref);
+    let overflow = d.protect<d.ref>(link.ref);
+    assert(guard.held() and not overflow.held());
+    d.clear(overflow);
+    link.store(0usize, AtomicOrdering.seq_cst);
+    assert(unsafe { d.retire(first) });
+    assert(unsafe { d.retire(second, .hazard = true) });
+    assert(d.advance() and not d.advance());
+    d.unpin(pin);
+    assert(not d.advance() and d.collect() == 0usize);
+    d.clear(guard);
+    assert(d.collect() == 1usize and d.verify_invariants());
+}
