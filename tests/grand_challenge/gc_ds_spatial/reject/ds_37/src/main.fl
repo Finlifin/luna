@@ -1,0 +1,10 @@
+use gc_ds_spatial.Envelope;
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let db = Envelope.new(8usize);
+    let other = Envelope.new(8usize);
+    let v = db.version<db.ref>(0usize).unwrap();
+    let _ = other.minimum<db.ref>(v, 0i32);
+    0i32
+}
