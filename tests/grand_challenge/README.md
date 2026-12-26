@@ -10,7 +10,7 @@ Wave 1 至 5 分别有 25、27、37、37、24 项。只有已接线的包才列�
 | --- | --- |
 | [动态图与支配树](gc_ds_graphs/README.md) | DS-01、DS-04、DS-06、DS-08 |
 | [有序集合](gc_ds_heaps_tries/README.md) | DS-11、DS-12、DS-13、DS-14、DS-15 |
-| [持久化结构](gc_ds_persistent/README.md) | DS-17、DS-18、DS-20、DS-21、DS-22 |
+| [持久化结构](gc_ds_persistent/README.md) | DS-17、DS-18、DS-19、DS-20、DS-21、DS-22 |
 | [简洁索引与字符串结构](gc_ds_succinct_text/README.md) | DS-23、DS-24、DS-25、DS-26、DS-27、DS-28、DS-29、DS-30 |
 | [存储与逻辑](gc_ds_storage_logic/README.md) | DS-45、DS-46、DS-48、DS-50 |
 | [图与网络流](gc_alg_graph_flow/README.md) | ALG-001、ALG-002、ALG-003、ALG-004、ALG-006、ALG-007、ALG-009 |

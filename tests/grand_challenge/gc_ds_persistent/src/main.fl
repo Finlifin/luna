@@ -1,5 +1,6 @@
 pub use ds_17.{FingerEdit, FingerErr, FingerTree, Interval, Intervals, Last, LeafView, Length, Measure, Ordered, Priority, Removal, Versions}
 pub use ds_18.{Layered, Location, RangeErr, Region, Revision, Window, hit}
+pub use ds_19.{Amendment, EventId, RetroErr, RetroQueue}
 pub use ds_20.{Edit, Published, Sequence, SequenceErr}
 pub use ds_21.{Adjacency, Checkpoint, History, HistoryErr, Snapshot}
 pub use ds_22.{Champ, Comparison, EntryView, Transient, Version}
@@ -10,6 +11,8 @@ pub fn main() -> i32 {
     report_word("DS-17", FINGERS, ds_17.run());
     const RANGES: Digest256 = expected_digest([ds_18.EXPECTED]);
     report_word("DS-18", RANGES, ds_18.run());
+    const RETRO: Digest256 = expected_digest([ds_19.EXPECTED]);
+    report_word("DS-19", RETRO, ds_19.run());
     const SEQUENCE: Digest256 = expected_digest([ds_20.EXPECTED]);
     report_word("DS-20", SEQUENCE, ds_20.run());
     const BRANCHES: Digest256 = expected_digest([ds_21.EXPECTED]);
