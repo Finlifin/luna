@@ -7,6 +7,7 @@
     - `CodegenBackend` trait 仅接收已验证且单态化的 `CguUnit` + `*SemanticPool` + `*CodegenConfig`，
       返回目标文件/位码/IR/汇编字节流，**中前端对 LLVM 零感知**。
 -}
+use builtin.fmt.{ByteWriter, Display}
 use luna_base.diag_codes;
 use luna_base.{
     DeclId,
@@ -46,6 +47,12 @@ pub enum IirVerifyErr {
 }
 
 derive Clone, Copy, Eq, Debug for IirVerifyErr;
+
+impl Display for IirVerifyErr {
+    fn fmt(*self, output: *W, comptime .format: str = "") -> !W.Err void where W :- ByteWriter {
+        display.write_verify_err(self.*, output)
+    }
+}
 
 -- The lowering entry runs the completion gate before returning a unit.
 -- Keep its location available even when the incomplete unit is discarded.
@@ -185,6 +192,7 @@ pub struct CodegenOptionCase {
     pub is_some: keys.PhysicalCodegenKey,
     pub make_null: keys.PhysicalCodegenKey,
     pub env_count: u16 = 0u16,
+    pub null_image: ?TermId = null,
 }
 
 derive Clone, Copy, Eq, Debug for CodegenOptionCase;
@@ -224,6 +232,9 @@ pub struct CodegenConfig {
     pub entry: ?DeclId = null,
     pub opt_size: u8 = 0u8,
     pub info: ?*CodegenInfo = null,
+    pub target_cpu: str = "",
+    pub target_features: str = "",
+    pub build_mode: str = "debug",
 }
 
 derive Clone, Copy for CodegenConfig;

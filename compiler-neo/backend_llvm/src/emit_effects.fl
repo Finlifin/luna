@@ -93,13 +93,13 @@ impl:effects Writer {
             } else {
                 self.ir.result_slot(result)
             }
-            let size = (result.width(self.frame.module.*.bits()) + 7u32) / 8u32;
+            let size = result.byte_size(self.frame.module.*.bits());
             let values =
                 [
                     pointer(self.rt.active.*.unwrap()),
                     pointer(args),
                     pointer(answer),
-                    self.ir.number(.integer(64u32), size.as(u64)),
+                    self.ir.number(.integer(64u32), size),
                     self.ir.number(.integer(64u32), tag),
                 ];
             let _ = self.simple(.unit_type, "flurry_cont_yield", values.as_slice(), .c)!;
@@ -129,45 +129,18 @@ impl:effects Writer {
         let head = self.ir.struct_field_ptr(self.rt.context(self.ir, ctx).evidence_head().unwrap());
         let saved = self.ir.load(.pointer, head);
         self.ir.store(head, prev);
+        if result.is_bytes() {
+            let out = self.ir.alloc_slot(result);
+            var full = Vec<Operand>.new();
+            full.extend_from_slice(args);
+            full.push(pointer(out.ptr));
+            let _ = self.call_ptr(.unit_type, entry, full.as_slice(), .c)!;
+            self.ir.store(head, saved);
+            return self.ir.slot_value(out);
+        }
         let v = self.call_ptr(result, entry, args, .c)!;
         self.ir.store(head, saved);
         v
-    }
-
-    fn match_argument(
-        *self,
-        pat: PatId,
-        ty: LlvmTypeKind,
-        address: PtrRef,
-        failed: cf_builder.BlockRef,
-    ) -> !LlvmBackendErr void {
-        let u = self.frame.unit.*;
-
-        var p = pat;
-        for _ in 0usize..64usize {
-            let op = u.pattern_op(p).ok_or(LlvmBackendErr.VerificationFailed)!;
-            let raw = u.pattern_data(p).ok_or(LlvmBackendErr.VerificationFailed)!;
-            let lo = raw'bitvec[0..32].as(u32);
-            let hi = raw'bitvec[32..64].as(u32);
-            return while op == RawPatOp.wild or op == RawPatOp.unit;
-            if op == RawPatOp.binding {
-                let dest = self.frame.slot(lo.as(usize))!;
-                self.ir.store_slot(dest, self.ir.load(ty, address));
-                self.set_live(lo.as(usize), true);
-                p = PatId.new(hi).ok_or(LlvmBackendErr.VerificationFailed)!;
-                continue;
-            }
-            if op == RawPatOp.lit_inline and ty matches .integer(_) {
-                let arg = self.ir.load(ty, address);
-                let equality = self.ir.cmp(.eq, arg, self.ir.number(ty, hi.as(u64)));
-                let next = self.fresh();
-                self.branch(equality, next, failed);
-                self.mark(next);
-                return;
-            }
-            return error LlvmBackendErr.UnsupportedIirOp;
-        }
-        error LlvmBackendErr.VerificationFailed
     }
 
     fn match_params(
@@ -189,29 +162,43 @@ impl:effects Writer {
             let arg = PatId.new(field).ok_or(LlvmBackendErr.VerificationFailed)!;
             let term = self.frame.module.*.child(slot.signature.core, 2usize + i)!;
             if term == TermId.ty_continuation and self.rt.continuation.*.is_some() {
-                self.match_argument(arg, .pointer, self.rt.continuation.*.unwrap(), failed)!;
+                let k_val = self.ir.load(.pointer, self.rt.continuation.*.unwrap());
+                self.pattern(arg, k_val, term, failed, 0u32)!;
                 continue;
             }
             let ty = self.frame.module.*.kind(term)!;
             let cell = self.ir.at_offset(args, ordinary * 8u32);
             ordinary += 1u32;
-            let value = self.ir.load(.pointer, cell);
-            self.match_argument(arg, ty, addr_of(value), failed)!;
+            let value_ptr = self.ir.load(.pointer, cell);
+            let value = self.ir.load(ty, addr_of(value_ptr));
+            self.pattern(arg, value, term, failed, 0u32)!;
         }
     }
 
     fn emit_arm(*self, h: Handler, slot: EffectSlot, ret: LlvmTypeKind) -> !LlvmBackendErr PtrRef {
         let m = self.frame.module.*;
         let label = std.fmt.format("flurry_arm_{}", m.serial());
-        let params =
-            [LlvmTypeKind.pointer, LlvmTypeKind.pointer, LlvmTypeKind.pointer, LlvmTypeKind.pointer];
-        let f = m.declare(label.as_str(), ret, params.as_slice(), .c, .local = true)!;
+        let indirect_ret = ret.is_bytes();
+        var params = Vec<LlvmTypeKind>.new();
+        params.push(.pointer);
+        params.push(.pointer);
+        params.push(.pointer);
+        params.push(.pointer);
+        if indirect_ret {
+            params.push(.pointer);
+        }
+        let wire_ret = if indirect_ret { LlvmTypeKind.unit_type } else { ret }
+        let f = m.declare(label.as_str(), wire_ret, params.as_slice(), .c, .local = true)!;
 
         var arm = Writer.new(self.frame.unit.*, m, f);
         let frame = arm.ir.param(.pointer, 0u32);
         arm.rt.active = addr_of(arm.ir.param(.pointer, 1u32));
         let args = arm.ir.param(.pointer, 2u32);
         arm.frame.returns = ret;
+        arm.frame.result_wire = wire_ret;
+        if indirect_ret {
+            arm.frame.result_address = addr_of(arm.ir.param(.pointer, 4u32));
+        }
         if slot.abi == .capturing or slot.abi == .async_request {
             arm.rt.continuation = addr_of(arm.ir.param(.pointer, 3u32));
         }
@@ -252,8 +239,8 @@ impl:effects Writer {
         let k = self.ir.load(.pointer, cell);
         let ptr = self.effect_slot(kind_of(y));
         self.ir.store(ptr, y);
-        let n = (kind_of(y).width(self.frame.module.*.bits()) + 7u32) / 8u32;
-        let args = [k, pointer(ptr), self.ir.number(.integer(64u32), n.as(u64))];
+        let n = kind_of(y).byte_size(self.frame.module.*.bits());
+        let args = [k, pointer(ptr), self.ir.number(.integer(64u32), n)];
         let _ = self.simple(.unit_type, "flurry_cont_prepare", args.as_slice(), .c)!;
         self.ir.store(cell, self.ir.number(.pointer, 0u64));
         let unused = self.ir.number(self.frame.returns.*, 0u64);
@@ -299,7 +286,7 @@ impl:effects Writer {
         let body = self.emit_computation(h, result)!;
         let slot = self.effect_slot(result);
         let token = self.effect_slot(.pointer);
-        let n = (result.width(m.bits()) + 7u32) / 8u32;
+        let n = result.byte_size(m.bits());
         let start =
             [
                 pointer(body),
@@ -307,7 +294,7 @@ impl:effects Writer {
                 pointer(slot),
                 pointer(ctx),
                 self.ir.number(.integer(64u32), 0u64),
-                self.ir.number(.integer(64u32), n.as(u64)),
+                self.ir.number(.integer(64u32), n),
             ];
         let initial = self.simple(.pointer, "flurry_cap_start", start.as_slice(), .c)!;
         self.emit_cond_trap(self.ir.cmp(.ne, initial, self.ir.number(.pointer, 1u64)));
@@ -460,14 +447,19 @@ impl:effects Writer {
     ) -> !LlvmBackendErr PtrRef {
         if slot.abi == .direct_passing {
             let empty = self.ir.number(.pointer, 0u64);
-            let args = [pointer(frame), pointer(parent), empty, empty];
-            let val = self.call_ptr(result, pointer(name), args.as_slice(), .c)!;
             let addr = if result == .unit_type {
                 self.effect_array(1usize)
             } else {
                 self.ir.result_slot(result)
             }
-            self.ir.store(addr, val);
+            if result.is_bytes() {
+                let args = [pointer(frame), pointer(parent), empty, empty, pointer(addr)];
+                let _ = self.call_ptr(.unit_type, pointer(name), args.as_slice(), .c)!;
+            } else {
+                let args = [pointer(frame), pointer(parent), empty, empty];
+                let val = self.call_ptr(result, pointer(name), args.as_slice(), .c)!;
+                self.ir.store(addr, val);
+            }
             addr
         } else {
             name

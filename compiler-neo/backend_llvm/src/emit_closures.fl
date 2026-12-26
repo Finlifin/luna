@@ -40,33 +40,55 @@ impl:closures Writer {
         let captures = u.extra_slice()[base + 1usize + n].*.as(usize);
         let serial = m.serial();
 
+        let output = self.frame.core(c.body)!;
         let result = self.frame.kind(c.body)!;
+        let result_plan = m.abi(output, result, .flurry_fast, true)!;
+        let indirect_ret = result_plan.class == .indirect_sret;
+        let wire_ret = if indirect_ret { LlvmTypeKind.unit_type } else { result_plan.wire_ty }
         let name = std.fmt.format(".lambda{}", serial);
         var params = Vec<LlvmTypeKind>.new();
+        var param_plans = Vec<backend.CAbiParamPlan>.new();
+        var param_kinds = Vec<LlvmTypeKind>.new();
+        if indirect_ret {
+            params.push(.pointer);
+        }
         if k != .pointer {
             params.push(.pointer);
         }
 
         for i in 0usize..n {
             let slot = u.extra_slice()[base + 1usize + i].*.as(usize);
-            params.push(m.kind(u.locals.get(slot).ok_or(LlvmBackendErr.VerificationFailed)!.core)!);
+            let p_core = u.locals.get(slot).ok_or(LlvmBackendErr.VerificationFailed)!.core;
+            let p_k = m.kind(p_core)!;
+            let p_plan = m.abi(p_core, p_k, .flurry_fast, false)!;
+            param_plans.push(p_plan);
+            param_kinds.push(p_k);
+            if p_k != .unit_type {
+                params.push(p_plan.wire_ty);
+            }
         }
-        let output = self.frame.core(c.body)!;
         let needs_ctx = m.pool.*.tag_of(output) == RawTermTag.effect_qualified;
         if needs_ctx {
             params.push(.pointer);
         }
 
-        let f = m.declare(name.as_str(), result, params.as_slice(), .fast, .local = true)!;
+        let f = m.declare(name.as_str(), wire_ret, params.as_slice(), .fast, .local = true)!;
         let code = self.ir.function_ptr(f);
+        var image_slot: ?ir_helpers.SlotRef = null;
         var image = if k == .pointer {
             code
+        } else if k.is_bytes() {
+            let slot = self.ir.zero_bytes_slot(k);
+            self.ir.put_at_ptr(slot.ptr, k, code, self.function_offset(core)!)!;
+            image_slot = slot;
+            self.ir.slot_value(slot)
         } else {
             self.ir.put(self.ir.number(k, 0u64), code, self.function_offset(core)!, false)!
         }
 
         var child = Writer.new(u, m, f);
         child.frame.returns = result;
+        child.frame.result_wire = wire_ret;
 
         -- A propagated failure exits the lambda using its own error row.
         -- An effect context is a separate trailing argument.
@@ -75,15 +97,31 @@ impl:closures Writer {
             child.frame.error_return = row;
         }
         child.allocate_locals()!;
-        let context: ?PtrRef = if k == .pointer { null } else { addr_of(child.ir.param(.pointer, 0u32)) }
-        let first = context.is_some().select(1usize, 0usize);
-        var index = first.as(u32);
+        var index = 0u32;
+        if indirect_ret {
+            child.frame.result_address = addr_of(child.ir.param(.pointer, 0u32));
+            index += 1u32;
+        }
+        let context: ?PtrRef = if k == .pointer {
+            null
+        } else {
+            let cptr = addr_of(child.ir.param(.pointer, index));
+            index += 1u32;
+            cptr
+        }
 
         for i in 0usize..n {
             let slot = u.extra_slice()[base + 1usize + i].*.as(usize);
-            let ty = params.get(first + i).unwrap();
+            let ty = param_kinds.get(i).unwrap();
             continue while ty == .unit_type;
-            child.ir.store_slot(child.frame.slot(slot)!, child.ir.param(ty, index));
+            let plan = param_plans.get(i).unwrap();
+            let raw_arg = child.ir.param(plan.wire_ty, index);
+            let val = if plan.class == .indirect_byval {
+                child.ir.load(ty, addr_of(raw_arg))
+            } else {
+                child.ir.transfer(raw_arg, ty)
+            }
+            child.ir.store_slot(child.frame.slot(slot)!, val);
             index += 1u32;
         }
 
@@ -99,7 +137,11 @@ impl:closures Writer {
                 self.ir.load_slot(self.frame.slot(local)!)
             }
             let offset = self.capture_offset(core, j)!;
-            image = self.ir.put(image, value, offset, false)!;
+            if image_slot is slot? do {
+                self.ir.put_at_ptr(slot.ptr, k, value, offset)!;
+            } else {
+                image = self.ir.put(image, value, offset, false)!;
+            }
             let ptr = child.ir.at_offset(context.unwrap(), offset / 8u32);
             child.frame.locals.set(local, SlotRef { ptr: ptr, ty: m.kind(capture.ty.core)! });
             if capture.initial is init? do {
@@ -171,11 +213,35 @@ impl:closures Writer {
 
         let context = self.address(c.callee)!;
         return null while self.ir.terminated.*;
-        let code = self.ir.take(self.ir.load(ty, addr_of(context)), self.function_offset(core)!, .pointer)!;
+        let fn_off = self.function_offset(core)!;
+        let code = self.ir.load(.pointer, self.ir.at_offset(addr_of(context), fn_off / 8u32));
         let values? = self.arguments(id, call)! else { return null; }
         var args = Vec<Operand>.new();
+        var reps = Vec<backend.CAbiParamPlan>.new();
         args.push(context);
-        args.extend_from_slice(values.as_slice());
-        self.call_ptr(k, code, args.as_slice(), .fast)
+        reps.push(abi.direct(.pointer));
+        for i in 0usize..values.len() {
+            args.push(values.get(i).unwrap());
+            reps.push(abi.direct(kind_of(values.get(i).unwrap())));
+        }
+        for i in 0usize..call.arguments.len() {
+            let arg = self.frame.unit.*.argument(call, i).ok_or(LlvmBackendErr.VerificationFailed)!;
+            let j = arg.parameter.as(usize);
+            reps
+                .set(
+                    1usize + j,
+                    self
+                        .frame
+                        .module
+                        .*
+                        .abi(
+                            self.frame.core(arg.value)!,
+                            kind_of(values.get(j).unwrap()),
+                            .flurry_fast,
+                            false,
+                        )!,
+                );
+        }
+        self.invoke_abi(id, "", .flurry_fast, code, self.frame.core(id)!, args.as_slice(), reps.as_slice(), null)
     }
 }

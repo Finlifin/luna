@@ -116,6 +116,87 @@ impl DebugInfo {
         }
     }
 
+    fn scalar_bits(*self, ty: Handle) -> ?u64 {
+        let api = self.module.*.context.*.api.*;
+        let kind = unsafe { api.LLVMGetTypeKind.get()(ty) }
+        kind match {
+            1i32 or 18i32 => 16u64,
+            2i32 => 32u64,
+            3i32 => 64u64,
+            8i32 => unsafe { api.LLVMGetIntTypeWidth.get()(ty) }.as(u64),
+            _ => null,
+        }
+    }
+
+    fn describe_type(
+        *self,
+        ty: Handle,
+        .signed: bool = false,
+        .pointer_bits: u32 = 0u32,
+        .type_name: str = "",
+        .depth: u32 = 0u32,
+    ) -> !LlvmErr Handle {
+        return error LlvmErr.Parameter while depth > 32u32;
+        if self.scalar(ty, .signed = signed) is scalar_type? do {
+            return scalar_type;
+        }
+        let api = self.module.*.context.*.api.*;
+        let kind = unsafe { api.LLVMGetTypeKind.get()(ty) }
+        if kind == 12i32 {
+            return error LlvmErr.Width while pointer_bits != 32u32 and pointer_bits != 64u32;
+            return unsafe {
+                let name_ptr = if type_name.is_empty() {
+                    c.ConstPtr<u8>.from_raw_unchecked("\0".ptr().addr())
+                } else {
+                    c.ConstPtr<u8>.from_raw_unchecked(type_name.ptr().addr())
+                }
+                api
+                    .LLVMDIBuilderCreatePointerType
+                    .get()(self.raw.*, null, pointer_bits.as(u64), pointer_bits, 0u32, name_ptr, type_name.len())
+            };
+        }
+        -- LLVMVectorTypeKind = 13: fixed-width SIMD vector (e.g. Simd<T, N>).
+        if kind == 13i32 {
+            let elem = unsafe { api.LLVMGetElementType.get()(ty) }
+            let lanes = unsafe { api.LLVMGetVectorSize.get()(ty) }
+            let elem_bits = if self.scalar_bits(elem) is b? do {
+                b
+            } else if unsafe { api.LLVMGetTypeKind.get()(elem) } == 12i32 {
+                if pointer_bits == 32u32 { 32u64 } else { 64u64 }
+            } else {
+                8u64
+            }
+            let elem_di = self.describe_type(elem, .signed = signed, .pointer_bits = pointer_bits, .type_name = type_name, .depth = depth + 1u32)!;
+            let total_bits = elem_bits * lanes.as(u64);
+            let align_bits = total_bits.min(512u64).as(u32);
+            return unsafe {
+                let sub = api.LLVMDIBuilderGetOrCreateSubrange.get()(self.raw.*, 0i64, lanes.as(i64));
+                api
+                    .LLVMDIBuilderCreateVectorType
+                    .get()(self.raw.*, total_bits, align_bits, elem_di, c.ConstPtr<Handle>.from_flurry_ptr(sub.ref), 1u32)
+            };
+        }
+        -- LLVMArrayTypeKind = 11: fixed-length arrays and byte-array aggregate images ([N x i8]).
+        if kind == 11i32 {
+            let elem = unsafe { api.LLVMGetElementType.get()(ty) }
+            let count = unsafe { api.LLVMGetArrayLength2.get()(ty) }
+            if self.scalar_bits(elem) is elem_bits? do {
+                let elem_di = self.scalar(elem, .signed = signed).unwrap();
+                let total_bits = elem_bits * count;
+                return unsafe {
+                    let sub = api.LLVMDIBuilderGetOrCreateSubrange.get()(self.raw.*, 0i64, count.as(i64));
+                    api
+                        .LLVMDIBuilderCreateArrayType
+                        .get()(self.raw.*, total_bits, elem_bits.as(u32), elem_di, c.ConstPtr<Handle>.from_flurry_ptr(sub.ref), 1u32)
+                };
+            }
+        }
+        return error LlvmErr.InvalidName while type_name.is_empty();
+        unsafe {
+            api.LLVMDIBuilderCreateUnspecifiedType.get()(self.raw.*, c.ConstPtr<u8>.from_raw_unchecked(type_name.ptr().addr()), type_name.len())
+        }
+    }
+
     fn attach(*self, function: Handle, line: u32, source: Handle) -> !LlvmErr void {
         let module = self.module.*;
         let api = module.context.*.api.*;
@@ -164,7 +245,10 @@ impl DebugInfo {
         }
     }
 
-    pub fn annotate(*self, symbol: str, first_line: u32, .file: str = "", .directory: str = ".") -> !LlvmErr void {
+    pub fn annotate(*self, symbol: str, first_line: u32, .file: str = "", .directory: str = ".") -> !LlvmErr void
+    where
+        outcomes read(self, symbol, file, directory) and io_effect(),
+    {
         let module = self.module.*;
         let api = module.context.*.api.*;
         let handle = with_cstr(symbol, |p| unsafe { api.LLVMGetNamedFunction.get()(module.raw.*, c.ConstPtr<u8>.from_raw_unchecked(p.addr())) })! {
@@ -232,7 +316,10 @@ impl DebugInfo {
         .signed: bool = false,
         .pointer_bits: u32 = 0u32,
         .type_name: str = "",
-    ) -> !LlvmErr void {
+    ) -> !LlvmErr void
+    where
+        outcomes read(self, builder, slot, name, type_name) and io_effect(),
+    {
         let module = self.module.*;
         return error LlvmErr.ContextMismatch while slot.module != module;
         return error LlvmErr.InvalidName while name.is_empty();
@@ -244,29 +331,7 @@ impl DebugInfo {
         return error LlvmErr.Unsupported while unsafe { modern.get()(module.raw.*) } == 0i32;
         let scope? = unsafe { api.LLVMGetSubprogram.get()(slot.function) } else { return error LlvmErr.Parameter; }
         let file? = unsafe { api.LLVMDIScopeGetFile.get()(scope) } else { return error LlvmErr.Parameter; }
-        let ty = if self.scalar(slot.ty, .signed = signed) is scalar_type? do {
-            scalar_type
-        } else if unsafe { api.LLVMGetTypeKind.get()(slot.ty) } == 12i32 {
-            return error LlvmErr.Width while pointer_bits != 32u32 and pointer_bits != 64u32;
-            unsafe {
-                api
-                    .LLVMDIBuilderCreatePointerType
-                    .get()(
-                        self.raw.*,
-                        null,
-                        pointer_bits.as(u64),
-                        pointer_bits,
-                        0u32,
-                        c.ConstPtr<u8>.from_raw_unchecked(type_name.ptr().addr()),
-                        type_name.len(),
-                    )
-            }
-        } else {
-            return error LlvmErr.InvalidName while type_name.is_empty();
-            unsafe {
-                api.LLVMDIBuilderCreateUnspecifiedType.get()(self.raw.*, c.ConstPtr<u8>.from_raw_unchecked(type_name.ptr().addr()), type_name.len())
-            }
-        }
+        let ty = self.describe_type(slot.ty, .signed = signed, .pointer_bits = pointer_bits, .type_name = type_name)!;
 
         -- The metadata, scope and basic block all belong to the same
         -- module. LLVM copies the name and owns the completed declaration.

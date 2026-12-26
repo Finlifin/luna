@@ -14,8 +14,9 @@ pub fn plan_abi(
     returning: bool,
 ) -> CAbiParamPlan {
     let size = layout.size;
+    let is_agg = kind.is_bytes() or (kind matches .aggregate(_));
     let direct = when {
-        not (kind matches .aggregate(_)) => true,
+        not is_agg => true,
         target.arch == .x86_64
             and target.os == .windows => size == 1u64 or size == 2u64 or size == 4u64 or size == 8u64,
         target.arch == .aarch64 or target.arch == .x86_64 => size <= 16u64,
@@ -31,7 +32,7 @@ pub fn plan_abi(
 
     let wire: LlvmTypeKind = when {
         class != .direct_reg => .pointer,
-        (kind matches .aggregate(_))
+        is_agg
             and size > 8u64
             and layout.align < 16u32 => .registers { bytes: size.as(u32), mask: 0u8, lane: null },
         else => kind,
@@ -125,6 +126,7 @@ fn parameter(
     index: u32,
     def: ?llvm_kit.Function,
     site: ?llvm_kit.CallSite,
+    .foreign: bool = true,
 ) -> !LlvmBackendErr void {
     return while plan.class != .indirect_sret and plan.class != .indirect_byval;
 
@@ -142,7 +144,7 @@ fn parameter(
     for i in 0usize..2usize {
         continue while i == 0usize
             and plan.class == .indirect_byval
-            and (target.arch == .aarch64 or (target.arch == .x86_64 and target.os == .windows));
+            and (not foreign or target.arch == .aarch64 or (target.arch == .x86_64 and target.os == .windows));
         if def is f? do {
             f.parameter_attribute(index, attrs[i].*)! {
                 _ => return error LlvmBackendErr.VerificationFailed,
@@ -265,12 +267,58 @@ impl:classify Program {
         cc: CallConv,
         result: bool,
     ) -> !LlvmBackendErr CAbiParamPlan {
-        return direct(ty) while not is_foreign(cc) or not (ty matches .aggregate(_));
+        let is_signed = self.signed(core);
+        if not ty.is_bytes() {
+            return CAbiParamPlan {
+                class: .direct_reg,
+                byte_size: 0u64,
+                align: 1u32,
+                wire_ty: ty,
+                signed: is_signed,
+            };
+        }
+
+        let layout = self.layout(core)!;
+        if not is_foreign(cc) {
+            let size = layout.size;
+            return CAbiParamPlan {
+                class: .ignore_zst,
+                byte_size: 0u64,
+                align: layout.align,
+                wire_ty: .unit_type,
+                signed: is_signed,
+            } while size == 0u64;
+            if size <= 8u64 {
+                return CAbiParamPlan {
+                    class: .direct_reg,
+                    byte_size: size,
+                    align: layout.align,
+                    wire_ty: .integer(size.as(u32) * 8u32),
+                    signed: is_signed,
+                };
+            }
+            if size <= 16u64 {
+                return CAbiParamPlan {
+                    class: .direct_reg,
+                    byte_size: size,
+                    align: layout.align,
+                    wire_ty: .registers { bytes: size.as(u32), mask: 0u8, lane: null },
+                    signed: is_signed,
+                };
+            }
+            return CAbiParamPlan {
+                class: if result { .indirect_sret } else { .indirect_byval },
+                byte_size: size,
+                align: layout.align,
+                wire_ty: .pointer,
+                signed: is_signed,
+            };
+        }
 
         let target = target_abi(self.cfg.*.target.*, cc);
-        let layout = self.layout(core)!;
         var plan = plan_abi(target, ty, layout, result);
-        if plan.class == .direct_reg and (plan.wire_ty matches .aggregate(_)) {
+        plan.signed = is_signed;
+        if plan.class == .direct_reg and plan.wire_ty.is_bytes() {
             plan.wire_ty = .integer(layout.size.as(u32) * 8u32);
         }
 
@@ -315,23 +363,69 @@ impl:abi_values IrEmit {
     fn transfer(*self, v: Operand, k: LlvmTypeKind) -> Operand {
         return v while kind_of(v) == k or kind_of(v) == .unit_type;
         let bits = self.bits.*;
-        let a = kind_of(v).width(bits);
+        let src_k = kind_of(v);
+        if src_k.is_bytes() and k.is_bytes() {
+            let slot = self.alloc_slot(k);
+            let n = src_k.byte_size(bits).min(k.byte_size(bits));
+            if k.byte_size(bits) > n {
+                self.zero_mem(slot.ptr, k.byte_size(bits));
+            }
+            self.copy_mem(slot.ptr, self.byte_ptr(v), n);
+            return self.slot_value(slot);
+        }
+        if src_k.is_bytes() {
+            let n = src_k.byte_size(bits);
+            if (k matches .registers { bytes: _, mask: _, lane: _ }) {
+                let padded = n.max(16u64).as(u32);
+                let slot = self.alloc_slot(.aggregate(padded * 8u32));
+                self.zero_mem(slot.ptr, padded.as(u64));
+                self.copy_mem(slot.ptr, self.byte_ptr(v), n);
+                return self.load(k, slot.ptr);
+            }
+            let target_bytes = k.byte_size(bits);
+            if target_bytes <= n {
+                return self.load(k, self.byte_ptr(v));
+            }
+            let slot = self.alloc_slot(.aggregate(target_bytes.as(u32) * 8u32));
+            self.zero_mem(slot.ptr, target_bytes);
+            self.copy_mem(slot.ptr, self.byte_ptr(v), n);
+            return self.load(k, slot.ptr);
+        }
+        if k.is_bytes() {
+            let n = k.byte_size(bits);
+            let alloc_bytes = if (src_k matches .registers { bytes: _, mask: _, lane: _ }) {
+                n.max(16u64)
+            } else {
+                n.max(src_k.byte_size(bits))
+            }
+            let alloc_ty = if alloc_bytes < 536870912u64 {
+                LlvmTypeKind.aggregate(alloc_bytes.as(u32) * 8u32)
+            } else {
+                LlvmTypeKind.byte_array(alloc_bytes.as(u32))
+            }
+            let slot = self.alloc_slot(alloc_ty);
+            self.zero_mem(slot.ptr, alloc_bytes);
+            self.store(slot.ptr, v);
+            return self.slot_value(ir_helpers.SlotRef { ptr: slot.ptr, ty: k });
+        }
+        let a = src_k.width(bits);
         let b = k.width(bits);
         if
-            (kind_of(v) matches .registers { bytes: _, mask: _, lane: _ })
+            (src_k matches .registers { bytes: _, mask: _, lane: _ })
                 or (k matches .registers { bytes: _, mask: _, lane: _ })
         {
-            let storage = LlvmTypeKind.aggregate(a.max(b));
-            let slot = self.result_slot(storage);
-            self.store(slot, self.number(storage, 0u64));
-            self.store(slot, v);
-            return self.load(k, slot);
+            let padded = (a.max(b) + 7u32) / 8u32;
+            let bytes = padded.max(16u32);
+            let slot = self.alloc_slot(.aggregate(bytes * 8u32));
+            self.zero_mem(slot.ptr, bytes.as(u64));
+            self.store(slot.ptr, v);
+            return self.load(k, slot.ptr);
         }
-        if kind_of(v) == .pointer or k == .pointer {
+        if src_k == .pointer or k == .pointer {
             return self.convert(if k == .pointer { .inttoptr } else { .ptrtoint }, v, k);
         }
         if a == b {
-            return self.convert(.bitcast, v, k) while kind_of(v).floating() or k.floating();
+            return self.convert(.bitcast, v, k) while src_k.floating() or k.floating();
             return ir_helpers.retype(v, k);
         }
         self.convert(if a < b { .zext } else { .trunc }, v, k)

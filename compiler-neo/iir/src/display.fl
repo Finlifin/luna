@@ -1,8 +1,17 @@
 use builtin.fmt.{ByteWriter, Display}
 use cgu.CguPlan;
 use luna_pool.SemanticPool;
+use pipeline.IirVerifyErr;
 use std.prelude.*;
 use unit.{IirInstId, IirUnit, RawIirOp}
+
+pub fn write_verify_err(err: IirVerifyErr, output: *W) -> !W.Err void where W :- ByteWriter {
+    output.write_str("(iir-verify-err ")!;
+    output.write_str(err'tag_name)!;
+    output.write_str(" \"")!;
+    output.write_str(err.description())!;
+    output.write_str("\")")
+}
 
 pub struct IirDisplay {
     pub unit: *IirUnit,

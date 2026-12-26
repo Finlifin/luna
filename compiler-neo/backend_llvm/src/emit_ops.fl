@@ -46,6 +46,9 @@ impl:ops Writer {
             .read_ptr(ptr) => self.visit(ptr)!,
             .field(p) or .anon_field(p) => {
                 let base = self.address(p.base)!;
+                if self.frame.field_byte_offset(self.frame.core(p.base)!, p.index.as(usize))! is byte_off? do {
+                    return emit_fn.pointer(self.ir.at_offset_u64(addr_of(base), byte_off));
+                }
                 let offset = self.frame.field_offset(self.frame.core(p.base)!, p.index.as(usize))!;
                 return error LlvmBackendErr.UnsupportedIirOp while offset % 8u32 != 0u32;
                 emit_fn.pointer(self.ir.at_offset(addr_of(base), offset / 8u32))
@@ -58,6 +61,9 @@ impl:ops Writer {
                 if desc.kind == .product {
                     let index = IirInstView<.unit = unit> { id: b.right }
                     let .lit_u64(at) = index else { return error LlvmBackendErr.VerificationFailed; }
+                    if self.frame.field_byte_offset(core, at.as(usize))! is byte_off? do {
+                        return emit_fn.pointer(self.ir.at_offset_u64(addr_of(base), byte_off));
+                    }
                     let offset = self.frame.field_offset(core, at.as(usize))!;
                     return error LlvmBackendErr.UnsupportedIirOp while offset % 8u32 != 0u32;
                     return emit_fn.pointer(self.ir.at_offset(addr_of(base), offset / 8u32));
@@ -215,6 +221,21 @@ impl:ops Writer {
             } else {
                 eq
             }
+        }
+        if kind_of(a).is_bytes() {
+            return error LlvmBackendErr.VerificationFailed while not (pred matches .eq or .ne);
+            let width = self.frame.module.*.bits();
+            let bytes = kind_of(a).byte_size(width);
+            if bytes == 1u64 or bytes == 2u64 or bytes == 4u64 or bytes == 8u64 {
+                let word_k = LlvmTypeKind.integer(bytes.as(u32) * 8u32);
+                let x = self.ir.load(word_k, self.ir.byte_ptr(a));
+                let y = self.ir.load(word_k, self.ir.byte_ptr(b));
+                return self.ir.cmp(pred, x, y);
+            }
+            let len = self.ir.number(.integer(width), bytes);
+            let args = [emit_fn.pointer(self.ir.byte_ptr(a)), emit_fn.pointer(self.ir.byte_ptr(b)), len];
+            let order = self.simple(.integer(32u32), "memcmp", args.as_slice(), .c)!;
+            return self.ir.cmp(pred, order, self.ir.number(.integer(32u32), 0u64));
         }
         self.ir.cmp(pred, a, b)
     }

@@ -149,6 +149,35 @@ impl:bits Writer {
         return error LlvmBackendErr.VerificationFailed while n != kind_of(write).width(size)
             or width + base > k.width(size);
         return null while n == 0u32;
+        if k.is_bytes() {
+            let base_byte = base / 8u32;
+            let base_rem = base % 8u32;
+            let span_bytes = (base_rem + width + 7u32) / 8u32;
+            let word_k = LlvmTypeKind.integer(span_bytes * 8u32);
+            let field_ptr = self.ir.at_offset(ptr, base_byte);
+            let before = self.ir.load(word_k, field_ptr);
+            let adj_off = if base_byte == 0u32 {
+                offset
+            } else {
+                self.ir.math(.sub, offset, self.ir.number(.integer(64u32), (base_byte * 8u32).as(u64)))
+            }
+            let sh = self.ir.cast(adj_off, word_k, false, false)!;
+            let a = self.ir.cast(write, word_k, false, false)!;
+            let word = self.ir.math(.shl, a, sh);
+            let mask =
+                self
+                    .ir
+                    .math(
+                        .lshr,
+                        self.ir.signed_number(word_k, -1i64),
+                        self.ir.number(word_k, (word_k.width(size) - n).as(u64)),
+                    );
+            let bits = self.ir.math(.shl, mask, sh);
+            let keep = self.ir.math(.bit_xor, bits, self.ir.signed_number(word_k, -1i64));
+            let cleared = self.ir.math(.bit_and, before, keep);
+            self.ir.store(field_ptr, self.ir.math(.bit_or, cleared, word));
+            return null;
+        }
         let before = self.ir.raw(self.ir.load(k, ptr))!;
 
         let ty = kind_of(before);
@@ -203,7 +232,12 @@ impl:bits Writer {
         return error LlvmBackendErr.VerificationFailed while hi > width
             or lo > hi
             or hi - lo != kind_of(value).width(m.bits());
-        let old = self.ir.load(m.kind(core)!, slot);
+        let core_k = m.kind(core)!;
+        if core_k.is_bytes() {
+            self.ir.put_at_ptr(slot, core_k, value, base + lo)!;
+            return null;
+        }
+        let old = self.ir.load(core_k, slot);
         self.ir.store(slot, self.ir.put(old, value, base + lo, true)!);
         null
     }

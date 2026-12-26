@@ -120,7 +120,10 @@ struct Writer {
 }
 
 impl Writer {
-    fn new(unit: *IirUnit, module: *Program, f: llvm_kit.Function) -> &(unit, module, f) Self {
+    fn new(unit: *IirUnit, module: *Program, f: llvm_kit.Function) -> &(unit, module, f) Self
+    where
+        outcomes read(unit, module, f) and io_effect(),
+    {
         Self {
             frame: FnCtx { unit: unit, module: module },
             ir: ir_helpers.IrEmit.new(f, module.ctx.*, module.bits()),
@@ -178,8 +181,10 @@ fn parameters(unit: *IirUnit, module: *Program, indirect: bool) -> !LlvmBackendE
         let p = unit.env_params.get(i).unwrap();
         let k = module.kind(p.ty)!;
         continue while k == .unit_type;
-        layout.plans.push(abi.direct(k));
-        layout.params.push(k);
+        let plan = module.abi(p.ty, k, link.call_conv, false)!;
+        layout.byval = layout.byval or plan.class == .indirect_byval;
+        layout.plans.push(plan);
+        layout.params.push(plan.wire_ty);
         layout.slots.push(p.local.index());
         layout.types.push(k);
     }
@@ -228,9 +233,10 @@ fn function(unit: *IirUnit, module: *Program, .debug: ?*llvm_kit.DebugInfo = nul
     if unit.error_row.*.term() != TermId.val_empty_error_row {
         w.frame.error_return = result_type;
     }
+    let foreign = abi.is_foreign(link.call_conv);
     if indirect {
         w.frame.result_address = addr_of(w.ir.param(.pointer, 0u32));
-        abi.parameter(module.ctx.*, result_plan, target, 0u32, f, null)!;
+        abi.parameter(module.ctx.*, result_plan, target, 0u32, f, null, .foreign = foreign)!;
     }
 
     if layout.needs_ctx {
@@ -248,7 +254,7 @@ fn function(unit: *IirUnit, module: *Program, .debug: ?*llvm_kit.DebugInfo = nul
     for i in 0usize..layout.plans.len() {
         let plan = layout.plans.get(i).unwrap();
         let index = i.as(u32) + indirect.select(1u32, 0u32);
-        abi.parameter(module.ctx.*, plan, target, index, f, null)!;
+        abi.parameter(module.ctx.*, plan, target, index, f, null, .foreign = foreign)!;
         let arg = w.ir.param(plan.wire_ty, index);
         let ty = layout.types.get(i).unwrap();
         let value = if plan.class == .indirect_byval {
@@ -304,6 +310,402 @@ fn pointer_attributes(
     }
 }
 
+fn try_attribute(f: llvm_kit.Function, attr: llvm_kit.FunctionAttribute) {
+    let _ = f.attribute(attr) match {
+        _! => {},
+        error _ => {},
+    }
+}
+
+struct EmitSafety {
+    may_trap: bool = false,
+    has_loop: bool = false,
+    has_cycle: bool = false,
+    has_volatile_or_atomic: bool = false,
+    may_free: bool = false,
+    may_write_mem: bool = false,
+    may_read_mem: bool = false,
+    has_opaque_call: bool = false,
+}
+
+impl EmitSafety {
+    fn mark_opaque(*self) {
+        self.may_trap.* = true;
+        self.may_free.* = true;
+        self.has_volatile_or_atomic.* = true;
+        self.may_write_mem.* = true;
+        self.may_read_mem.* = true;
+        self.has_opaque_call.* = true;
+    }
+
+    fn saturated(*self) -> bool {
+        self.may_trap.*
+            and self.has_loop.*
+            and self.has_cycle.*
+            and self.has_volatile_or_atomic.*
+            and self.may_free.*
+            and self.may_write_mem.*
+            and self.may_read_mem.*
+            and self.has_opaque_call.*
+    }
+}
+
+fn find_unit_index(cgu: *luna_iir.CguUnit, key: luna_iir.PhysicalCodegenKey) -> ?usize {
+    for i in 0usize..cgu.units.len() {
+        return i while cgu.units[i].physical_key.* == key;
+    }
+    null
+}
+
+fn is_provably_safe_divisor(u: *IirUnit, right: IirInstId, is_unsigned: bool) -> bool {
+    let v = IirInstView<.unit = u> { id: right }
+    v match {
+        .lit_u64(n) => n != 0u64 and (is_unsigned or n != u64.MAX),
+        .lit_i64(n) => n != 0i64 and (is_unsigned or n != -1i64),
+        _ => false,
+    }
+}
+
+fn scan_intrinsic_safety(op: luna_iir.IntrinsicOperation, out: *EmitSafety) {
+    op match {
+        .abort or .mem_representation_byte or .simd_div or .simd_rem => {
+            out.may_trap.* = true;
+        },
+        .mem_volatile_read
+        or .mem_volatile_write
+        or .atomic_load
+        or .atomic_store
+        or .atomic_swap
+        or .atomic_fetch_add
+        or .atomic_fetch_sub
+        or .atomic_fetch_and
+        or .atomic_fetch_or
+        or .atomic_fetch_xor
+        or .atomic_fetch_min
+        or .atomic_fetch_max
+        or .atomic_cmpxchg
+        or .atomic_cmpxchg_weak
+        or .atomic_fence
+        or .atomic_compiler_fence => {
+            out.has_volatile_or_atomic.* = true;
+            out.may_write_mem.* = true;
+            out.may_read_mem.* = true;
+        },
+        .mem_raw_write
+        or .mem_ptr_write
+        or .mem_write_unaligned
+        or .copy_memory
+        or .move_memory
+        or .fill_memory
+        or .simd_store_aligned
+        or .simd_store_unaligned
+        or .simd_masked_store => {
+            out.may_write_mem.* = true;
+            out.may_read_mem.* = true;
+        },
+        .mem_raw_read
+        or .mem_ptr_read
+        or .mem_read_unaligned
+        or .mem_compare_bytes
+        or .str_byte
+        or .str_slice
+        or .simd_load_aligned
+        or .simd_load_unaligned
+        or .simd_masked_load => {
+            out.may_read_mem.* = true;
+        },
+        .scalar_tan
+        or .scalar_asin
+        or .scalar_acos
+        or .scalar_atan
+        or .scalar_atan2
+        or .scalar_sinh
+        or .scalar_cosh
+        or .scalar_tanh
+        or .scalar_asinh
+        or .scalar_acosh
+        or .scalar_atanh
+        or .scalar_cbrt
+        or .scalar_hypot
+        or .scalar_expm1
+        or .scalar_log1p
+        or .scalar_fdim
+        or .scalar_erf
+        or .scalar_erfc
+        or .scalar_tgamma
+        or .scalar_lgamma
+        or .scalar_lgamma_sign
+        or .scalar_remquo_rem
+        or .scalar_remquo_quo => {
+            -- External libm calls may touch errno/FP state.
+            out.may_write_mem.* = true;
+            out.may_read_mem.* = true;
+        },
+        _ => {},
+    }
+}
+
+-- Layer-2 post-lowering safety scan (SND-VER-02, mirroring Stage-0 `scan_emit_safety`):
+-- inspect concrete IIR instructions and transitive in-CGU callees before attaching
+-- LLVM optimization attributes (`willreturn`, `nounwind`, `nofree`, `nosync`, `readonly`, `readnone`).
+fn scan_emit_safety(root: *IirUnit, module: *Program) -> EmitSafety {
+    var out = EmitSafety {}
+    let cgu = module.cgu.*;
+    let pool = module.pool.*;
+    let root_idx = find_unit_index(cgu, root.physical_key.*);
+
+    var visited = Vec<bool>.new();
+    for _ in 0usize..cgu.units.len() {
+        visited.push(false);
+    }
+    var worklist = Vec<usize>.new();
+    var scan_root_directly = true;
+    if root_idx is idx? do {
+        visited.set(idx, true);
+        worklist.push(idx);
+        scan_root_directly = false;
+    }
+
+    var cursor = 0usize;
+    while scan_root_directly or cursor < worklist.len() {
+        let u: *IirUnit = if scan_root_directly {
+            scan_root_directly = false;
+            root
+        } else {
+            let idx = worklist.get(cursor).unwrap();
+            cursor += 1usize;
+            cgu.units[idx]
+        }
+        let is_root = u.physical_key.* == root.physical_key.*;
+        if not is_root {
+            let ub = u.behavior.*;
+            if not ub.no_trap_or_unwind or not ub.terminates {
+                out.may_trap = true;
+            }
+            if not ub.no_free {
+                out.may_free = true;
+            }
+            if not ub.no_sync {
+                out.has_volatile_or_atomic = true;
+            }
+            if not ub.readnone_mem {
+                out.may_read_mem = true;
+                if not ub.readonly_mem {
+                    out.may_write_mem = true;
+                }
+            }
+        }
+
+        -- Collect locally handled effect operations in this unit.
+        var local_ops = Vec<luna_base.DeclId>.new();
+        for i in 0usize..u.inst_count() {
+            let id = IirInstId.new(i.as(u32)).unwrap();
+            continue while u.op_of(id) != luna_iir.RawIirOp.effect_handle;
+            let view = IirInstView<.unit = u> { id: id }
+            if view is .effect_handle(h) do {
+                let count = u.extra_slice().get(h.slots.start_usize()).unwrap_or(0u32).as(usize);
+                for k in 0usize..count {
+                    if u.handler_slot(h, k) is slot? do {
+                        local_ops.push(slot.operation);
+                    }
+                }
+            }
+        }
+
+        for i in 0usize..u.inst_count() {
+            let id = IirInstId.new(i.as(u32)).unwrap();
+            let op = u.op_of(id).unwrap();
+            if u.ty_of(id) is ty_id? do {
+                if ty_id.term() == TermId.ty_noreturn {
+                    let is_ctrl = op match {
+                        .break_op
+                        or .continue_op
+                        or .return_op
+                        or .block
+                        or .if_op
+                        or .match_op
+                        or .loop_op
+                        or .unsafe_scope
+                        or .cleanup_scope
+                        or .discard_op => true,
+                        _ => false,
+                    }
+                    if not is_ctrl {
+                        out.may_trap = true;
+                    }
+                }
+            }
+
+            let view = IirInstView<.unit = u> { id: id }
+            view match {
+                .loop_op(_) => {
+                    out.has_loop = true;
+                },
+                .runtime_check(_)
+                or .abort_oom
+                or .bit_index(_)
+                or .bit_window(_)
+                or .ptr_elem(_)
+                or .int_neg(_) => {
+                    out.may_trap = true;
+                },
+                .bit_update(_) => {
+                    out.may_trap = true;
+                },
+                .bit_write_ptr(_) => {
+                    out.may_trap = true;
+                    out.may_write_mem = true;
+                },
+                .int_binary(b) => {
+                    let code = b.code;
+                    if not b.check_elided {
+                        if
+                            code == luna_body_ir.RawOp.int_add.code().as(u32)
+                                or code == luna_body_ir.RawOp.int_sub.code().as(u32)
+                                or code == luna_body_ir.RawOp.int_mul.code().as(u32)
+                        {
+                            out.may_trap = true;
+                        }
+                    }
+                    if
+                        code == luna_body_ir.RawOp.int_div_trunc.code().as(u32)
+                            or code == luna_body_ir.RawOp.int_rem_trunc.code().as(u32)
+                    {
+                        let rhs_core = u.ty_of(b.right).unwrap().term();
+                        let is_unsigned = not module.signed(rhs_core);
+                        if not is_provably_safe_divisor(u, b.right, is_unsigned) {
+                            out.may_trap = true;
+                        }
+                    }
+                },
+                .variant_value(_) => {
+                    if u.ty_of(id) is t? do {
+                        if module.nominal(t.term()) is desc? do {
+                            if desc.encoding.is_some() {
+                                out.may_trap = true;
+                            }
+                        }
+                    }
+                },
+                .read_ptr(_) => {
+                    out.may_read_mem = true;
+                },
+                .write_ptr(_) => {
+                    out.may_write_mem = true;
+                },
+                .static_addr(_) => {
+                    out.may_read_mem = true;
+                },
+                .intrinsic(c) => {
+                    let first = c.bindings.start_usize();
+                    if c.bindings.len() == 4u32 {
+                        let code = u.extra_slice().get(first + 2usize).unwrap_or(u32.MAX);
+                        if luna_iir.IntrinsicOperation.from_code(code) is op_kind? do {
+                            scan_intrinsic_safety(op_kind, out.ref);
+                        } else {
+                            out.mark_opaque();
+                        }
+                    } else {
+                        out.mark_opaque();
+                    }
+                },
+                .call_direct(_) or .drop_call(_) or .drop_call_ptr(_) => {
+                    if u.callee_for(id) is callee_key? do {
+                        if find_unit_index(cgu, callee_key) is ci? do {
+                            if root_idx == ci or visited.get(ci).unwrap() {
+                                out.has_cycle = true;
+                            } else {
+                                visited.set(ci, true);
+                                worklist.push(ci);
+                            }
+                        } else {
+                            out.mark_opaque();
+                        }
+                    } else {
+                        out.mark_opaque();
+                    }
+                },
+                .call_indirect(_) or .dyn_call(_) or .drop_trait_object(_) => {
+                    out.mark_opaque();
+                },
+                .effect_request(req) => {
+                    var handled_locally = false;
+                    for li in 0usize..local_ops.len() {
+                        if local_ops.get(li) == req.operation {
+                            handled_locally = true;
+                            break;
+                        }
+                    }
+                    if req.abi == .capturing or req.abi == .async_request or not handled_locally {
+                        out.mark_opaque();
+                    }
+                },
+                .effect_handle(h) => {
+                    let count = u.extra_slice().get(h.slots.start_usize()).unwrap_or(0u32).as(usize);
+                    for k in 0usize..count {
+                        if u.handler_slot(h, k) is slot? do {
+                            if slot.abi == .capturing or slot.abi == .async_request {
+                                out.mark_opaque();
+                            }
+                        }
+                    }
+                },
+                .effect_run(h) => {
+                    if h.stack_pool.is_some() {
+                        out.mark_opaque();
+                    }
+                },
+                _ => {},
+            }
+            return out while out.saturated();
+        }
+    }
+    out
+}
+
+fn attach_target_string_attributes(module: *Program, f: llvm_kit.Function) {
+    let cfg = module.cfg.*;
+    let req_cpu = cfg.target_cpu.*;
+    let req_features = cfg.target_features.*;
+    if not req_cpu.is_empty() {
+        if req_cpu == "native" {
+            let host_cpu = module.ctx.*.host_cpu_name();
+            let cpu_text = host_cpu.as_str()! {
+                _ => "",
+            }
+            if not cpu_text.is_empty() {
+                let _ = f.string_attribute("target-cpu", cpu_text) match {
+                    _! => {},
+                    error _ => {},
+                }
+            }
+            if req_features.is_empty() {
+                let host_feat = module.ctx.*.host_cpu_features();
+                let feat_text = host_feat.as_str()! {
+                    _ => "",
+                }
+                if not feat_text.is_empty() {
+                    let _ = f.string_attribute("target-features", feat_text) match {
+                        _! => {},
+                        error _ => {},
+                    }
+                }
+            }
+        } else {
+            let _ = f.string_attribute("target-cpu", req_cpu) match {
+                _! => {},
+                error _ => {},
+            }
+        }
+    }
+    if not req_features.is_empty() {
+        let _ = f.string_attribute("target-features", req_features) match {
+            _! => {},
+            error _ => {},
+        }
+    }
+}
+
 fn function_attributes(
     unit: *IirUnit,
     module: *Program,
@@ -315,38 +717,50 @@ fn function_attributes(
     let link = unit.link_attrs.*;
 
     if link.is_weak {
-        f.symbol(.weak).unwrap();
+        let _ = f.symbol(.weak) match {
+            _! => {},
+            error _ => {},
+        }
     }
     if link.is_cold {
-        f.attribute(.cold).unwrap();
+        try_attribute(f, .cold);
     }
+
+    attach_target_string_attributes(module, f);
 
     let attrs = unit.behavior.*;
     if module.cfg.*.opt_size.* != 0u8 {
-        f.attribute(.optsize).unwrap();
+        try_attribute(f, .optsize);
     }
     if module.cfg.*.opt_size.* == 2u8 {
-        f.attribute(.minsize).unwrap();
+        try_attribute(f, .minsize);
     }
 
-    if attrs.no_trap_or_unwind {
-        f.attribute(.nounwind).unwrap();
+    let scan = scan_emit_safety(unit, module);
+    let returns_never = unit.return_ty.*.term() == TermId.ty_noreturn;
+    let may_trap = scan.may_trap or scan.has_cycle or returns_never or not attrs.no_trap_or_unwind or scan.has_opaque_call;
+
+    if attrs.no_trap_or_unwind and not scan.has_opaque_call {
+        try_attribute(f, .nounwind);
+    }
+    if returns_never and not attrs.has_capturing_effect {
+        try_attribute(f, .noreturn);
     }
     if not needs_ctx and not attrs.has_capturing_effect {
-        if attrs.no_free {
-            f.attribute(.nofree).unwrap();
+        if attrs.no_free and not scan.may_free and not scan.has_opaque_call {
+            try_attribute(f, .nofree);
         }
-        if attrs.no_sync {
-            f.attribute(.nosync).unwrap();
+        if attrs.no_sync and not scan.has_volatile_or_atomic and not scan.has_opaque_call {
+            try_attribute(f, .nosync);
         }
-        if attrs.terminates and attrs.no_trap_or_unwind {
-            f.attribute(.willreturn).unwrap();
+        if attrs.terminates and not may_trap and not scan.has_loop {
+            try_attribute(f, .willreturn);
         }
-        if not indirect and not byval {
-            if attrs.readnone_mem {
-                f.attribute(.readnone).unwrap();
-            } else if attrs.readonly_mem {
-                f.attribute(.readonly).unwrap();
+        if not indirect and not byval and not may_trap and not scan.has_volatile_or_atomic and not scan.has_opaque_call {
+            if attrs.readnone_mem and not scan.may_write_mem and not scan.may_read_mem {
+                try_attribute(f, .readnone);
+            } else if attrs.readonly_mem and not scan.may_write_mem {
+                try_attribute(f, .readonly);
             }
         }
     }
@@ -358,7 +772,10 @@ fn entry_wrapper(
     name: str,
     result_type: TermId,
     ret: LlvmTypeKind,
-) -> !LlvmBackendErr void {
+) -> !LlvmBackendErr void
+where
+    outcomes read(unit, name) and modify(module) and io_effect(),
+{
     let status_ty = LlvmTypeKind.integer(32u32);
 
     let entry = module.declare("main", status_ty, Slice<LlvmTypeKind>.empty(), .c)!;

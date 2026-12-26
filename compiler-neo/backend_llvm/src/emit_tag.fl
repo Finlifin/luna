@@ -30,17 +30,30 @@ impl:tagged Writer {
             let presence = observed.is_some();
             let key = if presence { row.is_some } else { row.make_null }
             let symbol = m.symbol(key);
-            let k = if presence { LlvmTypeKind.integer(1u32) } else { m.kind(child)! }
             var args = Vec<Operand>.new();
+            var reps = Vec<backend.CAbiParamPlan>.new();
             if observed is v? do {
                 let slot = self.ir.result_slot(kind_of(v));
                 self.ir.store(slot, v);
                 args.push(emit_fn.pointer(slot));
+                reps.push(abi.direct(.pointer));
             }
             for _ in 0u16..row.env_count {
                 args.push(self.ir.number(.pointer, 0u64));
+                reps.push(abi.direct(.pointer));
             }
-            return self.simple(k, symbol.as_str(), args.as_slice(), .fast);
+            let out_core = if presence { TermId.ty_bool } else { child }
+            return self
+                .invoke_abi(
+                    null,
+                    symbol.as_str(),
+                    .flurry_fast,
+                    null,
+                    out_core,
+                    args.as_slice(),
+                    reps.as_slice(),
+                    null,
+                );
         }
         error LlvmBackendErr.VerificationFailed
     }

@@ -13,6 +13,16 @@ struct Static {
 
 derive Clone, Copy for Static;
 
+struct PendingOptionCtor {
+    decl: DeclId,
+    offset: usize,
+    subject: TermId,
+    key: PhysicalCodegenKey,
+    env_count: u16,
+}
+
+derive Clone, Copy for PendingOptionCtor;
+
 struct Program {
     cgu: *CguUnit,
     pool: *SemanticPool,
@@ -21,6 +31,7 @@ struct Program {
     ctx: *llvm_kit.Context,
     ir: *llvm_kit.Module,
     globals: Vec<Static> = Vec<Static>.new(),
+    pending_ctors: Vec<PendingOptionCtor> = Vec<PendingOptionCtor>.new(),
     lookup_ready: bool = false,
     sequence: u32 = 0u32,
 
@@ -42,7 +53,10 @@ impl Program {
         cc: llvm_kit.CallingConvention,
         .variadic: bool = false,
         .local: bool = false,
-    ) -> &(self.ctx.*, self.ir.*) !LlvmBackendErr llvm_kit.Function {
+    ) -> &(self.ctx.*, self.ir.*) !LlvmBackendErr llvm_kit.Function
+    where
+        outcomes read(self, name, args) and io_effect(),
+    {
         var params = Vec<llvm_kit.Type>.new();
 
         let ctx = self.ctx.*;
@@ -252,9 +266,78 @@ fn render(
 fn definitions(module: *Program, session: ?*llvm_kit.DebugInfo) -> !LlvmBackendErr void {
     for i in 0usize..module.cgu.*.units.len() {
         let unit = module.cgu.*.units[i];
-        luna_iir.verify_iir_unit(unit, module.pool.*)! {
+        luna_iir.verify_iir_unit(unit, module.pool.*, .info = module.cfg.*.info.*)! {
             _ => return error LlvmBackendErr.VerificationFailed,
         }
         emit_fn.function(unit, module, .debug = session)!;
+    }
+    emit_global_ctors(module)!;
+}
+
+fn emit_global_ctors(module: *Program) -> !LlvmBackendErr void {
+    return while module.pending_ctors.is_empty();
+    return error LlvmBackendErr.VerificationFailed while module.cgu.*.units.is_empty();
+    let ctor_name = std.fmt.format(".ctor.opt{}", module.serial());
+    let f =
+        module
+            .declare(ctor_name.as_str(), .unit_type, Slice<LlvmTypeKind>.empty(), .c, .local = true)!;
+    var w = Writer.new(module.cgu.*.units[0usize], module, f);
+    for i in 0usize..module.pending_ctors.len() {
+        let item = module.pending_ctors.get(i).unwrap();
+        var found: ?llvm_kit.Global = null;
+        for g in 0usize..module.globals.len() {
+            let st = module.globals.get(g).unwrap();
+            if st.decl == item.decl {
+                found = st.symbol;
+                break;
+            }
+        }
+        let global = found.ok_or(LlvmBackendErr.VerificationFailed)!;
+        let base_ptr = ir_helpers.addr_of(w.ir.keep(.pointer, w.ir.f.global_address(global).unwrap()));
+        let sym = module.symbol(item.key);
+        var args = Vec<ir_helpers.Operand>.new();
+        var reps = Vec<backend.CAbiParamPlan>.new();
+        for _ in 0u16..item.env_count {
+            args.push(w.ir.number(.pointer, 0u64));
+            reps.push(abi.direct(.pointer));
+        }
+        let val =
+            w
+                .invoke_abi(
+                    null,
+                    sym.as_str(),
+                    .flurry_fast,
+                    null,
+                    item.subject,
+                    args.as_slice(),
+                    reps.as_slice(),
+                    null,
+                )!;
+        let dst = w.ir.at_offset(base_ptr, item.offset.as(u32));
+        w.ir.store(dst, val);
+    }
+    w.finish(null);
+
+    let ctx = module.ctx.*;
+    let i32_ty = ctx.integer(32u32).unwrap();
+    let ptr_ty = ctx.pointer();
+    let fields = [i32_ty, ptr_ty, ptr_ty];
+    let entry_ty = ctx.structure(fields.as_slice()).unwrap();
+    let priority = f.constant_of(i32_ty, 65535u64).unwrap();
+    let null_ptr = f.zero(ptr_ty).unwrap();
+    let addr = f.function_address(f).unwrap();
+    let parts = [priority, addr, null_ptr];
+    let entry = f.constant_struct(parts.as_slice())! {
+        _ => return error LlvmBackendErr.EmitFailed,
+    }
+    let entries = [entry];
+    let table = f.constant_array(entry_ty, entries.as_slice())! {
+        _ => return error LlvmBackendErr.EmitFailed,
+    }
+    let global = module.ir.*.global_variable(table, .symbol = "llvm.global_ctors")! {
+        _ => return error LlvmBackendErr.EmitFailed,
+    }
+    global.symbol(.appending)! {
+        _ => return error LlvmBackendErr.EmitFailed,
     }
 }

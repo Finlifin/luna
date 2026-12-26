@@ -10,3 +10,4 @@ pub use abi.plan_abi;
 pub use legacy_bucket.{bucket_for_llvm, re_bucket_atomic_plan}
 pub use types.LlvmTypeKind;
 use runtime_tests;
+use stage2_tests;

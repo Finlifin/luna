@@ -996,3 +996,57 @@ test lazy_target_registration_supports_aarch64_and_rejects_unknown {
     -- Mach-O 64-bit little-endian magic: 0xFEEDFACF -> CF FA ED FE
     expect(macho.bytes()[0usize].* == 0xCFu8 and macho.bytes()[1usize].* == 0xFAu8 and macho.bytes()[2usize].* == 0xEDu8 and macho.bytes()[3usize].* == 0xFEu8);
 }
+
+test string_attributes_and_native_target_machine {
+    let lib = Llvm.system_library().unwrap();
+    let api = unsafe { Llvm.load(lib.ref) }.unwrap();
+    let ctx = Context.new(api.ref);
+    let m = ctx.module("string_attrs").unwrap();
+    let word = ctx.integer(32u32).unwrap();
+    let f = m.function("compute", word, 0u32).unwrap();
+    expect(f.string_attribute("", "val") matches error LlvmErr.InvalidName);
+    f.string_attribute("target-cpu", "x86-64-v3").unwrap();
+    f.string_attribute("target-features", "+avx2,+fma").unwrap();
+    f.attribute(.readonly).unwrap();
+    let b = f.entry().builder();
+    b.ret(f.constant(7u64).unwrap()).unwrap();
+    m.verify().unwrap();
+    let ir = m.ir();
+    let text = ir.as_str().unwrap();
+    expect(text.contains("\"target-cpu\"=\"x86-64-v3\""));
+    expect(text.contains("\"target-features\"=\"+avx2,+fma\""));
+    expect(text.contains("memory(read)"));
+
+    let native = TargetMachine.create(api.ref, TargetOptions { cpu: "native", opt_level: 2u8 }).unwrap();
+    expect(native.emit(m.ref).unwrap().bytes().len() > 32usize);
+}
+
+test debug_locals_support_simd_vectors_and_byte_arrays {
+    let lib = Llvm.system_library().unwrap();
+    let api = unsafe { Llvm.load(lib.ref) }.unwrap();
+    let ctx = Context.new(api.ref);
+    let m = ctx.module("debug_simd_array").unwrap();
+    let word = ctx.integer(32u32).unwrap();
+    let vec_ty = ctx.vector(word, 4u32).unwrap();
+    let arr_ty = ctx.array(ctx.integer(8u32).unwrap(), 16u64).unwrap();
+    let f = m.function("vec_fn", word, 0u32).unwrap();
+    let b = f.entry().builder();
+    let v_slot = f.aligned_slot(vec_ty, 16u32).unwrap();
+    let a_slot = f.aligned_slot(arr_ty, 16u32).unwrap();
+    do {
+        let debug = m.debug_info("simd.fl", ".", .full, false).unwrap();
+        debug.annotate("vec_fn", 10u32).unwrap();
+        -- Works even with empty type_name on Simd<i32, 4> and [16 x i8]!
+        debug.declare_local(b.ref, v_slot, "lanes", 11u32, .signed = true).unwrap();
+        debug.declare_local(b.ref, a_slot, "buf", 12u32).unwrap();
+        b.set_location(13u32, 1u32).unwrap();
+        b.ret(f.constant(0u64).unwrap()).unwrap();
+    }
+    m.verify().unwrap();
+    let ir = m.ir();
+    let text = ir.as_str().unwrap();
+    expect(text.contains("DILocalVariable(name: \"lanes\""));
+    expect(text.contains("DILocalVariable(name: \"buf\""));
+    expect(text.contains("DIFlagVector"));
+    expect(text.contains("DICompositeType(tag: DW_TAG_array_type"));
+}

@@ -43,9 +43,10 @@ fn invalid(text: str) -> bool = text.is_empty() or text.contains("\0");
 
 impl Library {
     -- Only open trusted local libraries. Their constructors can run at load time.
+    -- Uses dlopen/dlsym/dlclose on Unix and LoadLibraryW/GetProcAddress/FreeLibrary on Windows.
     pub unsafe fn open(path: str) -> !LoaderErr Self {
         return error LoaderErr.InvalidPath while invalid(path);
-        inline if build.target.is_unix() {
+        inline if build.target.is_unix() or build.target.is_windows() {
             let handle = c.DynamicLib.open(path)! {
                 _ => return error LoaderErr.OpenFailed,
             }

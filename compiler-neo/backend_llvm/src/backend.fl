@@ -35,6 +35,7 @@ pub struct CAbiParamPlan {
     pub byte_size: u64,
     pub align: u32,
     pub wire_ty: types.LlvmTypeKind = .unit_type,
+    pub signed: bool = false,
 }
 
 derive Clone, Copy, Eq, Debug for CAbiParamPlan;

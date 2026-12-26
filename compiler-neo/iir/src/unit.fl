@@ -923,4 +923,64 @@ where
     {
         deliver_alloc<alloc>(self.try_encode(inputs, aux))
     }
+
+    fn try_append_pattern(
+        *self,
+        op: luna_body_ir.RawPatOp,
+        data: u64,
+        span: ItemRelSpan,
+    ) -> !AllocErr luna_body_ir.PatId
+    where
+        outcomes
+            realloc_effect(
+                self,
+                union_view(self.patterns.hot.buffer(), self.patterns.spans.buffer()),
+                alloc,
+            ),
+    {
+        let idx = self.patterns.hot.len();
+        let id = luna_body_ir.PatId.new(idx.as(u32)).ok_or(AllocErr.InvalidLayout)!;
+        self.patterns.hot.try_reserve(1usize)!;
+        self.patterns.spans.try_reserve(1usize)!;
+        self.patterns.hot.try_push(luna_body_ir.PatHotRow { op: op, data: data })!;
+        self.patterns.spans.try_push(span)!;
+        id
+    }
+
+    pub fn append_pattern(
+        *self,
+        op: luna_body_ir.RawPatOp,
+        data: u64,
+        span: ItemRelSpan,
+    ) -> !DecideAllocErr(alloc) luna_body_ir.PatId
+    where
+        outcomes
+            realloc_effect(
+                self,
+                union_view(self.patterns.hot.buffer(), self.patterns.spans.buffer()),
+                alloc,
+            ),
+    {
+        deliver_alloc<alloc>(self.try_append_pattern(op, data, span))
+    }
+
+    fn try_append_pattern_words(*self, words: Slice<u32>) -> !AllocErr u32
+    where
+        outcomes realloc_effect(self, self.patterns.extra.buffer(), alloc) and read(words),
+    {
+        let start = self.patterns.extra.len();
+        return error AllocErr.InvalidLayout while start + words.len() > u32.MAX.as(usize);
+        self.patterns.extra.try_reserve(words.len())!;
+        for i in 0usize..words.len() {
+            self.patterns.extra.try_push(words[i].*)!;
+        }
+        start.as(u32)
+    }
+
+    pub fn append_pattern_words(*self, words: Slice<u32>) -> !DecideAllocErr(alloc) u32
+    where
+        outcomes realloc_effect(self, self.patterns.extra.buffer(), alloc) and read(words),
+    {
+        deliver_alloc<alloc>(self.try_append_pattern_words(words))
+    }
 }

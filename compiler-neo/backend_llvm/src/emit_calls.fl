@@ -67,22 +67,36 @@ impl:calls Writer {
         for i in 0usize..values.len() {
             reps.push(abi.direct(kind_of(values.get(i).unwrap())));
         }
-        if abi.is_foreign(conv) {
-            for i in 0usize..call.arguments.len() {
-                let arg = u.argument(call, i).ok_or(LlvmBackendErr.VerificationFailed)!;
-                let idx = arg.parameter.as(usize);
-                reps
-                    .set(
-                        idx,
-                        module
-                            .abi(
-                                self.frame.core(arg.value)!,
-                                kind_of(values.get(idx).unwrap()),
-                                conv,
-                                false,
-                            )!,
-                    );
-            }
+        for i in 0usize..call.arguments.len() {
+            let arg = u.argument(call, i).ok_or(LlvmBackendErr.VerificationFailed)!;
+            let idx = arg.parameter.as(usize);
+            reps
+                .set(
+                    idx,
+                    module
+                        .abi(
+                            self.frame.core(arg.value)!,
+                            kind_of(values.get(idx).unwrap()),
+                            conv,
+                            false,
+                        )!,
+                );
+        }
+        let env_base = call.arguments.len();
+        for i in 0usize..call.environments.len() {
+            let arg = u.input(call.environments, i).ok_or(LlvmBackendErr.VerificationFailed)!;
+            let idx = env_base + i;
+            reps
+                .set(
+                    idx,
+                    module
+                        .abi(
+                            self.frame.core(arg)!,
+                            kind_of(values.get(idx).unwrap()),
+                            conv,
+                            false,
+                        )!,
+                );
         }
 
         var fixed: ?u32 = null;
@@ -152,7 +166,10 @@ impl:calls Writer {
         name: str,
         values: Slice<Operand>,
         cc: llvm_kit.CallingConvention,
-    ) -> !LlvmBackendErr Operand {
+    ) -> !LlvmBackendErr Operand
+    where
+        outcomes modify(self) and read(name, values) and io_effect(),
+    {
         var sig = Vec<LlvmTypeKind>.new();
         for i in 0usize..values.len() {
             sig.push(kind_of(values[i].*));
@@ -175,7 +192,10 @@ impl:calls Writer {
         values: Slice<Operand>,
         reps: Slice<backend.CAbiParamPlan>,
         fixed: ?u32,
-    ) -> !LlvmBackendErr Operand {
+    ) -> !LlvmBackendErr Operand
+    where
+        outcomes modify(self) and read(name, values, reps) and io_effect(),
+    {
         let m = self.frame.module.*;
         let k = m.kind(core)!;
         let cc = m.call_cc(conv);
@@ -197,10 +217,12 @@ impl:calls Writer {
         }
 
         return error LlvmBackendErr.VerificationFailed while fixed.unwrap_or(0u32).as(usize) > values.len();
+        let is_vararg = fixed.is_some();
+        let fixed_limit = fixed.unwrap_or(u32.MAX).as(usize);
         for i in 0usize..values.len() {
             let val = values[i].*;
             continue while kind_of(val) == .unit_type;
-            let plan = reps[i].*;
+            var plan = reps[i].*;
             var value = val;
             if plan.class == .indirect_byval {
                 let ptr = self.ir.alloc_slot(kind_of(val));
@@ -208,8 +230,22 @@ impl:calls Writer {
                 value = emit_fn.pointer(ptr.ptr);
             } else {
                 value = self.ir.transfer(val, plan.wire_ty);
+                -- ISO C default argument promotions for variadic arguments past `fixed`:
+                -- f16/bf16/f32 -> f64; bool/i8/u8/i16/u16 -> i32 (sext/zext).
+                if is_vararg and i >= fixed_limit {
+                    let vk = kind_of(value);
+                    if vk matches .single or .half or .bfloat {
+                        value = self.ir.cast(value, .double, false, false)!;
+                        plan.wire_ty = .double;
+                    } else if vk is .integer(w) do {
+                        if w < 32u32 {
+                            value = self.ir.cast(value, .integer(32u32), plan.signed, plan.signed)!;
+                            plan.wire_ty = .integer(32u32);
+                        }
+                    }
+                }
             }
-            if i < fixed.unwrap_or(u32.MAX).as(usize) {
+            if i < fixed_limit {
                 sig.push(plan.wire_ty);
             }
             args.push(self.ir.resolve_value(value));
@@ -237,6 +273,7 @@ impl:calls Writer {
             }
         }
 
+        let foreign = abi.is_foreign(conv);
         for i in 0usize..plans.len() {
             abi
                 .parameter(
@@ -246,6 +283,7 @@ impl:calls Writer {
                     i.as(u32),
                     if i < sig.len() { def } else { null },
                     call,
+                    .foreign = foreign,
                 )!;
         }
 
@@ -343,11 +381,45 @@ impl:references FnCtx {
 
         return error LlvmBackendErr.UnsupportedIirOp while requested != .flurry_fast or variadic;
         let label = std.fmt.format(".adapter{}", m.serial());
-        let f = m.declare(label.as_str(), k, inputs.as_slice(), .fast, .local = true)!;
+        let adapter_ret_plan = m.abi(ret, k, .flurry_fast, true)!;
+        let adapter_sret = adapter_ret_plan.class == .indirect_sret;
+        let adapter_ret_wire = if adapter_sret { LlvmTypeKind.unit_type } else { adapter_ret_plan.wire_ty }
+        var adapter_params = Vec<LlvmTypeKind>.new();
+        var adapter_in_plans = Vec<backend.CAbiParamPlan>.new();
+        if adapter_sret {
+            adapter_params.push(.pointer);
+        }
+        for i in 0usize..count.as(usize) + ctx.select(1usize, 0usize) {
+            let formal = if i == count.as(usize) {
+                luna_pool.TermId.ty_ptr_void
+            } else {
+                m.child(sig, i + 2usize)!
+            }
+            let ty = m.kind(formal)!;
+            continue while ty == .unit_type;
+            let fp = m.abi(formal, ty, .flurry_fast, false)!;
+            adapter_in_plans.push(fp);
+            adapter_params.push(fp.wire_ty);
+        }
+        let f = m.declare(label.as_str(), adapter_ret_wire, adapter_params.as_slice(), .fast, .local = true)!;
         var thunk = Writer.new(u, m, f);
+        thunk.frame.returns = k;
+        thunk.frame.result_wire = adapter_ret_wire;
+        var param_off = 0u32;
+        if adapter_sret {
+            thunk.frame.result_address = ir_helpers.addr_of(thunk.ir.param(.pointer, 0u32));
+            param_off = 1u32;
+        }
         var args = Vec<Operand>.new();
         for i in 0usize..inputs.len() {
-            args.push(thunk.ir.param(inputs.get(i).unwrap(), i.as(u32)));
+            let fp = adapter_in_plans.get(i).unwrap();
+            let raw_p = thunk.ir.param(fp.wire_ty, param_off + i.as(u32));
+            let val = if fp.class == .indirect_byval {
+                thunk.ir.load(inputs.get(i).unwrap(), ir_helpers.addr_of(raw_p))
+            } else {
+                thunk.ir.transfer(raw_p, inputs.get(i).unwrap())
+            }
+            args.push(val);
         }
 
         let output =

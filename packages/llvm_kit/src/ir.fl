@@ -53,6 +53,14 @@ impl Context {
         Context { api: api, raw: unsafe { api.LLVMContextCreate.get()() } }
     }
 
+    pub fn host_cpu_name(*self) -> &self.api.* Message {
+        machine.TargetMachine.host_cpu_name(self.api.*)
+    }
+
+    pub fn host_cpu_features(*self) -> &self.api.* Message {
+        machine.TargetMachine.host_cpu_features(self.api.*)
+    }
+
     pub fn integer(*self, width: u32) -> &self !LlvmErr LlvmType {
         return error LlvmErr.Width while width == 0u32 or width > 8388608u32;
 
@@ -222,7 +230,10 @@ impl Module {
         .convention: CallingConvention = .c,
         .variadic: bool = false,
         .reuse: bool = false,
-    ) -> &self !LlvmErr Function {
+    ) -> &self !LlvmErr Function
+    where
+        outcomes read(self, name, inputs) and io_effect(),
+    {
         let ctx = self.context.*;
         let result = unsafe { ctx.api.*.LLVMVoidTypeInContext.get()(ctx.raw.*) }
         self.declare(name, LlvmType { context: ctx, raw: result }, inputs, .convention = convention, .variadic = variadic, .reuse = reuse)
@@ -236,7 +247,10 @@ impl Module {
         .convention: CallingConvention = .c,
         .variadic: bool = false,
         .reuse: bool = false,
-    ) -> &(self, ty) !LlvmErr Function {
+    ) -> &(self, ty) !LlvmErr Function
+    where
+        outcomes read(self, name, ty, inputs) and io_effect(),
+    {
         return error LlvmErr.ContextMismatch while ty.context.raw.* != self.context.*.raw.*;
         return error LlvmErr.InvalidName while name.is_empty();
         return error LlvmErr.Parameter while inputs.len() > 4294967295usize;

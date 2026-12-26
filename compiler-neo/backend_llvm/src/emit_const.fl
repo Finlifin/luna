@@ -79,8 +79,6 @@ impl:constants Writer {
                 let has_tag = variant != u32.MAX;
                 let mut = if has_tag { self.frame.member(core, variant.as(usize))! } else { core }
                 let direct = has_tag and p.tag_of(mut) != RawTermTag.record;
-                let base = if has_tag { m.layout(core)!.align * 8u32 } else { 0u32 }
-                var result = self.ir.number(k, if has_tag { variant.as(u64) } else { 0u64 });
                 if has_tag {
                     if m.nominal(core) is decl? do {
                         if decl.encoding is repr? do {
@@ -89,6 +87,33 @@ impl:constants Writer {
                         }
                     }
                 }
+                if k.is_bytes() {
+                    let slot = self.ir.zero_bytes_slot(k);
+                    let total = k.byte_size(m.bits());
+                    let base_bytes = if has_tag { m.layout(core)!.align.as(u64) } else { 0u64 }
+                    if has_tag {
+                        let tag_bytes = base_bytes.min(4u64).min(total);
+                        let tag_ty = LlvmTypeKind.integer(tag_bytes.as(u32) * 8u32);
+                        self.ir.put_at_byte(slot.ptr, total, self.ir.number(tag_ty, variant.as(u64)), 0u64)!;
+                    }
+                    for i in 0usize..count.as(usize) {
+                        let loc = if named { 2usize * i + 2usize } else { i + 3usize }
+                        let child = m.child(t, loc)!;
+                        let ty = if direct { mut } else { self.frame.member(mut, i)! }
+                        let val = self.frozen(child, ty, depth + 1u32)!;
+                        if direct {
+                            self.ir.put_at_byte(slot.ptr, total, val, base_bytes)!;
+                        } else if self.frame.field_byte_offset(mut, i)! is byte_off? do {
+                            self.ir.put_at_byte(slot.ptr, total, val, base_bytes + byte_off)!;
+                        } else {
+                            let offset = self.frame.field_offset(mut, i)!;
+                            self.ir.put_at_ptr(slot.ptr, k, val, base_bytes.as(u32) * 8u32 + offset)!;
+                        }
+                    }
+                    return self.ir.slot_value(slot);
+                }
+                let base = if has_tag { m.layout(core)!.align * 8u32 } else { 0u32 }
+                var result = self.ir.number(k, if has_tag { variant.as(u64) } else { 0u64 });
                 for i in 0usize..count.as(usize) {
                     let loc = if named { 2usize * i + 2usize } else { i + 3usize }
                     let child = m.child(t, loc)!;

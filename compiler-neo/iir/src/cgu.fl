@@ -60,7 +60,7 @@ where
     outcomes read(group, pool, .heap, .external) and write(.heap, .external) and system(),
 {
     var hash = FastHasher128.new();
-    hash.write_str("luna.cgu.v4");
+    hash.write_str("luna.cgu.v5");
     let abi = backend.bytes;
     hash.write_bytes(abi.as_slice());
 
@@ -73,6 +73,12 @@ where
     hash.write_u32(target.pointer_bits.as(u32));
     hash.write_u32(cfg.opt_level.as(u32));
     hash.write_u32(cfg.opt_size.as(u32));
+    hash.write_u64(cfg.target_cpu.len().as(u64));
+    hash.write_str(cfg.target_cpu);
+    hash.write_u64(cfg.target_features.len().as(u64));
+    hash.write_str(cfg.target_features);
+    hash.write_u64(cfg.build_mode.len().as(u64));
+    hash.write_str(cfg.build_mode);
 
     if cfg.info is data? do {
         let stamp = data.digest.*.bytes;
@@ -85,6 +91,12 @@ where
             dependency(hash.ref, entry.is_some);
             dependency(hash.ref, entry.make_null);
             hash.write_u32(entry.env_count.as(u32));
+            if entry.null_image is img? do {
+                hash.write_u32(1u32);
+                hash.write_u64(term_content_hash(pool, img));
+            } else {
+                hash.write_u32(0u32);
+            }
         }
 
         hash.write_u64(data.methods.len().as(u64));

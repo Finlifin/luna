@@ -67,6 +67,8 @@ fn compile(api: *Llvm, module: llvm_kit.Module, cfg: *CodegenConfig) -> !LlvmErr
     let name = triple(cfg.target.*)!;
     let options = TargetOptions {
         triple: name.as_str(),
+        cpu: if cfg.target_cpu.*.is_empty() { "generic" } else { cfg.target_cpu.* },
+        features: cfg.target_features.*,
         opt_level: if cfg.opt_size.* > 0u8 { 2u8 } else { cfg.opt_level.* },
     }
 

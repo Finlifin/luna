@@ -46,12 +46,23 @@ impl:errors Writer {
     fn pack_error(*self, row: TermId, tag: u32, payload: Operand) -> !LlvmBackendErr Operand {
         let m = self.frame.module.*;
         let k = m.kind(row)!;
+        if k.is_bytes() {
+            let slot = self.ir.zero_bytes_slot(k);
+            let total = k.byte_size(m.bits());
+            let tw = self.frame.tag_width(row);
+            self.ir.put_at_byte(slot.ptr, total, self.ir.number(.integer(tw), tag.as(u64)), 0u64)!;
+            self.ir.put_at_byte(slot.ptr, total, payload, m.layout(row)!.align.as(u64))!;
+            return self.ir.slot_value(slot);
+        }
         let offset = m.layout(row)!.align * 8u32;
         self.ir.put(self.ir.number(k, tag.as(u64)), payload, offset, false)
     }
 
     fn unpack_error(*self, source: Operand, row: TermId, payload: TermId) -> !LlvmBackendErr Operand {
         let m = self.frame.module.*;
+        if kind_of(source).is_bytes() {
+            return self.ir.take_at_byte(source, m.layout(row)!.align.as(u64), m.kind(payload)!);
+        }
         self.ir.take(source, m.layout(row)!.align * 8u32, m.kind(payload)!)
     }
 

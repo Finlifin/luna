@@ -15,7 +15,10 @@ impl:source_debug FnCtx {
         ir: *ir_helpers.IrEmit,
         session: *llvm_kit.DebugInfo,
         symbol: str,
-    ) -> !LlvmBackendErr void {
+    ) -> !LlvmBackendErr void
+    where
+        outcomes modify(self, ir, session) and read(symbol) and io_effect(),
+    {
         let module = self.module.*;
         let info? = module.cfg.*.info.* else { return; }
         let key = self.unit.*.physical_key.*;
@@ -47,6 +50,51 @@ impl:source_debug FnCtx {
         self.set_source(ir, at);
     }
 
+    fn debug_type_name(*self, ty: TermId, kind: types.LlvmTypeKind) -> String {
+        let m = self.module.*;
+        if kind is .vector(v) do {
+            let lane = if v.real {
+                if v.width == 32u32 { "f32" } else { "f64" }
+            } else if v.signed {
+                v.width match {
+                    8u32 => "i8",
+                    16u32 => "i16",
+                    32u32 => "i32",
+                    64u32 => "i64",
+                    _ => "int",
+                }
+            } else {
+                v.width match {
+                    8u32 => "u8",
+                    16u32 => "u16",
+                    32u32 => "u32",
+                    64u32 => "u64",
+                    _ => "uint",
+                }
+            }
+            return std.fmt.format("Simd<{}, {}>", lane, v.lanes);
+        }
+        if m.nominal(ty) is d? do {
+            if m.cfg.*.info.* is info? do {
+                if info.strings.*.get(d.name) is text? do {
+                    if not text.is_empty() {
+                        return String.from_str(text);
+                    }
+                }
+            }
+        }
+        if ty == TermId.ty_str {
+            return String.from_str("str");
+        }
+        if ty == TermId.ty_symbol {
+            return String.from_str("Symbol");
+        }
+        if kind.is_bytes() {
+            return std.fmt.format("aggregate_{}B", kind.byte_size(m.bits()));
+        }
+        String.from_str("value")
+    }
+
     fn debug_local(
         *self,
         ir: *ir_helpers.IrEmit,
@@ -69,11 +117,15 @@ impl:source_debug FnCtx {
 
         let name = info.strings.*.get(row.name).unwrap_or("");
         return while name.is_empty();
-        let signed = if m.pool.*.integer_shape(ty) is shape? do {
+        let kind = m.kind(ty)!;
+        let signed = if kind is .vector(v) do {
+            v.signed
+        } else if m.pool.*.integer_shape(ty) is shape? do {
             shape.signed
         } else {
             ty == TermId.ty_isize
         }
+        let type_name = self.debug_type_name(ty, kind);
 
         session
             .declare_local(
@@ -85,6 +137,7 @@ impl:source_debug FnCtx {
                 .signed = signed,
                 .argument = row.argument,
                 .pointer_bits = m.bits(),
+                .type_name = type_name.as_str(),
             )! {
             _ => return error LlvmBackendErr.EmitFailed,
         }

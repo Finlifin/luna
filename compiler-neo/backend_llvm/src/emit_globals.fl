@@ -19,8 +19,18 @@ struct TextRelocation {
 
 derive Clone, Copy for TextRelocation;
 
+struct OptionCaseReloc {
+    offset: usize,
+    subject: TermId,
+    key: luna_iir.PhysicalCodegenKey,
+    env_count: u16,
+}
+
+derive Clone, Copy for OptionCaseReloc;
+
 struct Image {
     texts: Vec<TextRelocation> = Vec<TextRelocation>.new(),
+    option_relocs: Vec<OptionCaseReloc> = Vec<OptionCaseReloc>.new(),
     bytes: Vec<u8> = Vec<u8>.new(),
 }
 
@@ -91,6 +101,186 @@ impl:globals FnCtx {
         ir.f.*.constant_struct(pieces.as_slice(), .packed = true)! {
             _ => return error LlvmBackendErr.VerificationFailed,
         }
+    }
+
+    fn eval_const_inst(
+        *self,
+        out: *Image,
+        u: *luna_iir.IirUnit,
+        inst: IirInstId,
+        ty: TermId,
+        at: u32,
+        depth: u32,
+    ) -> bool {
+        return false while depth > 64u32;
+        let m = self.module.*;
+        let k = m.kind(ty) match {
+            ok! => ok,
+            error _ => return false,
+        }
+        let width = k.width(m.bits());
+        let view = IirInstView<.unit = u> { id: inst }
+        view match {
+            .unit_op => true,
+            .lit_bool(b) => out.add(at, width, b.select(1u64, 0u64)) matches _!,
+            .lit_char(c) => out.add(at, width, c.as(u64)) matches _!,
+            .lit_u64(x)
+            or .lit_f16(x)
+            or .lit_bf16(x)
+            or .lit_f32(x)
+            or .lit_f64(x) => out.add(at, width, x) matches _!,
+            .lit_i64(x) => {
+                if out.add(at, width.min(64u32), x'bitvec.as(u64)) matches error _ {
+                    return false;
+                }
+                if width > 64u32 and x < 0i64 {
+                    return out.add(at + 64u32, width - 64u32, u64.MAX) matches _!;
+                }
+                true
+            },
+            .lit_str(s) or .lit_sym(s) => out.text(at, s) matches _!,
+            .lit_term(t) => self.frozen_image(out, t, ty, at, depth + 1u32) matches _!,
+            .return_op(v) =>
+                if v is expr? do {
+                    self.eval_const_inst(out, u, expr, ty, at, depth + 1u32)
+                } else {
+                    true
+                },
+            .block(b) =>
+                if b.has_result and b.statements.len() == 1usize {
+                    let only? = u.input(b.statements, 0usize) else { return false; }
+                    self.eval_const_inst(out, u, only, ty, at, depth + 1u32)
+                } else {
+                    false
+                },
+            .unsafe_scope(inner) => self.eval_const_inst(out, u, inner, ty, at, depth + 1u32),
+            .unary_conv(c) =>
+                if c.kind == 0u32 or c.kind == 1u32 or c.kind == 3u32 {
+                    let src_ty? = u.ty_of(c.source) else { return false; }
+                    self.eval_const_inst(out, u, c.source, src_ty.term(), at, depth + 1u32)
+                } else {
+                    false
+                },
+            .tuple_value(fields) or .array_value(fields) => {
+                for i in 0usize..fields.len() {
+                    let child? = u.input(fields, i) else { return false; }
+                    let f_ty = m.member(ty, i) match {
+                        ok! => ok,
+                        error _ => return false,
+                    }
+                    let f_off = self.field_offset(ty, i) match {
+                        ok! => ok,
+                        error _ => return false,
+                    }
+                    return false while not self.eval_const_inst(out, u, child, f_ty, at + f_off, depth + 1u32);
+                }
+                true
+            },
+            .record_value(c) => {
+                for i in 0usize..c.fields.len() {
+                    let child? = u.input(c.fields, i) else { return false; }
+                    let f_ty = m.member(ty, i) match {
+                        ok! => ok,
+                        error _ => return false,
+                    }
+                    let f_off = self.field_offset(ty, i) match {
+                        ok! => ok,
+                        error _ => return false,
+                    }
+                    return false while not self.eval_const_inst(out, u, child, f_ty, at + f_off, depth + 1u32);
+                }
+                true
+            },
+            .anon_record(c) => {
+                for i in 0usize..c.inputs.len() {
+                    let child? = u.input(c.inputs, i) else { return false; }
+                    let idx = if c.aux.len() != 0u32 {
+                        let raw? = u.extra_slice().get(c.aux.start_usize() + i) else { return false; }
+                        raw.as(usize)
+                    } else {
+                        i
+                    }
+                    let f_ty = m.member(ty, idx) match {
+                        ok! => ok,
+                        error _ => return false,
+                    }
+                    let f_off = self.field_offset(ty, idx) match {
+                        ok! => ok,
+                        error _ => return false,
+                    }
+                    return false while not self.eval_const_inst(out, u, child, f_ty, at + f_off, depth + 1u32);
+                }
+                true
+            },
+            .variant_unit(c) or .variant_value(c) => {
+                let code? = u.extra_slice().get(c.shape.start_usize() + 1usize) else { return false; }
+                let layout = m.layout(ty) match {
+                    ok! => ok,
+                    error _ => return false,
+                }
+                if m.nominal(ty) is desc? do {
+                    if desc.encoding.is_some() {
+                        return false;
+                    }
+                }
+                if out.add(at, layout.align * 8u32, code.as(u64)) matches error _ {
+                    return false;
+                }
+                var offset = layout.align * 8u32;
+                for i in 0usize..c.fields.len() {
+                    let child? = u.input(c.fields, i) else { return false; }
+                    let c_ty? = u.ty_of(child) else { return false; }
+                    let item = m.layout(c_ty.term()) match {
+                        ok! => ok,
+                        error _ => return false,
+                    }
+                    let a = item.align * 8u32;
+                    offset += (a - offset % a) % a;
+                    return false while not self.eval_const_inst(out, u, child, c_ty.term(), at + offset, depth + 1u32);
+                    offset += item.size.as(u32) * 8u32;
+                }
+                true
+            },
+            _ => false,
+        }
+    }
+
+    fn custom_option_none(
+        *self,
+        out: *Image,
+        inner: TermId,
+        at: u32,
+        depth: u32,
+    ) -> !LlvmBackendErr void {
+        let m = self.module.*;
+        let info = m.cfg.*.info.*.ok_or(LlvmBackendErr.VerificationFailed)!;
+        for i in 0usize..info.option_cases.len() {
+            let row = info.option_cases.get(i).unwrap();
+            continue while row.subject != inner;
+            if row.null_image is img? do {
+                return self.frozen_image(out, img, inner, at, depth + 1u32);
+            }
+            if m.definition(row.make_null) is def? do {
+                if def.root.* is root? do {
+                    if self.eval_const_inst(out, def, root, inner, at, depth + 1u32) {
+                        return;
+                    }
+                }
+            }
+            return error LlvmBackendErr.VerificationFailed while at % 8u32 != 0u32;
+            out
+                .option_relocs
+                .push(
+                    OptionCaseReloc {
+                        offset: (at / 8u32).as(usize),
+                        subject: inner,
+                        key: row.make_null,
+                        env_count: row.env_count,
+                    },
+                );
+            return;
+        }
+        error LlvmBackendErr.VerificationFailed
     }
 
     fn frozen_image(
@@ -179,7 +369,10 @@ impl:globals FnCtx {
                         let bits = layout.niche match {
                             .bool_niche => 2u64,
                             .u32_max => u32.MAX.as(u64),
-                            .option_case_custom => return error LlvmBackendErr.UnsupportedIirOp,
+                            .option_case_custom => {
+                                self.custom_option_none(out, inner, at, depth)!;
+                                return;
+                            },
                             _ => 0u64,
                         }
                         out.add(at, width, bits)!;
@@ -317,7 +510,8 @@ impl:globals FnCtx {
         let (pkg, origin) = m.owner(decl);
         let name = std.fmt.format("_FL3D{}_{}_{}", pkg, origin, decl.raw_u32());
         let value = if initializer is init? do { init } else { self.image_constant(ir, data.ref)! }
-        let global = if source.is_none() {
+        let mutable = source.is_none() or not data.option_relocs.is_empty();
+        let global = if mutable {
             m.ir.*.global_variable(value, .symbol = name.as_str())! {
                 _ => return error LlvmBackendErr.VerificationFailed,
             }
@@ -331,6 +525,20 @@ impl:globals FnCtx {
         global.alignment(size.align).unwrap();
         let result = ir.keep(.pointer, ir.f.*.global_address(global).unwrap());
         m.globals.push(emit.Static { decl: decl, symbol: global });
+        for i in 0usize..data.option_relocs.len() {
+            let reloc = data.option_relocs.get(i).unwrap();
+            m
+                .pending_ctors
+                .push(
+                    emit.PendingOptionCtor {
+                        decl: decl,
+                        offset: reloc.offset,
+                        subject: reloc.subject,
+                        key: reloc.key,
+                        env_count: reloc.env_count,
+                    },
+                );
+        }
         return result;
     }
 

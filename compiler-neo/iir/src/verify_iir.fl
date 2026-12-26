@@ -16,7 +16,7 @@ use luna_pool.{
     TypeRef,
     data_is_term,
 }
-use pipeline.{IirVerifyErr, VerificationSite}
+use pipeline.{CodegenInfo, IirVerifyErr, VerificationSite}
 use std.collections.HashSet;
 use std.mem.Allocator;
 use std.prelude.*;
@@ -237,6 +237,7 @@ pub fn verify_iir_unit(
     unit: *IirUnit<.A = A, .allocator = alloc>,
     pool: *SemanticPool,
     .site: ?*VerificationSite = null,
+    .info: ?*CodegenInfo = null,
 ) -> !IirVerifyErr void where A :- Allocator, quote alloc: lift *A {
     if site is cursor? do {
         cursor.started.* = true;
@@ -310,12 +311,35 @@ pub fn verify_iir_unit(
     for i in 0usize..unit.instance_drops.len() {
         let task = unit.instance_drops.get(i).unwrap();
         types.check(task.subject)!;
+        if task.instruction is drop_inst? do {
+            return error IirVerifyErr.InvalidTableIndex while drop_inst.index() >= n;
+            let op = unit.op_of(drop_inst);
+            return error IirVerifyErr.InvalidTableIndex while op != RawIirOp.drop_call
+                and op != RawIirOp.drop_call_ptr
+                and op != RawIirOp.drop_trait_object;
+        }
         return error IirVerifyErr.InvalidTableIndex while task.type_args.end_usize()
             > unit.drop_types.len();
         for j in task.type_args.start_usize()..task.type_args.end_usize() {
             let arg = unit.drop_types.get(j).unwrap();
             types.environment(arg.env)!;
             types.term(arg, 0usize, 0u32)!;
+        }
+    }
+
+    -- SND-06-04: Validate outgoing codegen tables (`statics` and vtable `methods`) when metadata is supplied.
+    if info is meta? do {
+        for i in 0usize..unit.statics.len() {
+            let decl = unit.statics.get(i).unwrap();
+            let entry = meta.declaration(decl).ok_or(IirVerifyErr.InvalidTableIndex)!;
+            if entry.signature is sig? do {
+                types.check(TypeRef.pure_core(sig))!;
+            }
+            if entry.value is val? do {
+                if val != TermId.val_unit and pool.tag_of(val) != RawTermTag.runtime_global {
+                    types.term(TypeRef.pure_core(val), 0usize, 0u32)!;
+                }
+            }
         }
     }
 
@@ -326,7 +350,7 @@ pub fn verify_iir_unit(
             and op != RawIirOp.call_indirect;
     }
 
-    check_instructions(unit, types, site)!;
+    check_instructions(unit, types, site, info)!;
     mark(site, unit.span_of(root));
     check_callees(unit, site)!;
     scopes(unit, pool, root, site)
@@ -336,6 +360,7 @@ fn check_instructions(
     unit: *IirUnit<.A = A, .allocator = alloc>,
     cache: Types,
     site: ?*VerificationSite,
+    info: ?*CodegenInfo,
 ) -> !IirVerifyErr void where A :- Allocator, quote alloc: lift *A {
     var types = cache;
     let pool = types.pool;
@@ -543,6 +568,14 @@ fn check_instructions(
                     let details = unit.indirect_call(call).ok_or(IirVerifyErr.InvalidTableIndex)!;
                     check_invocation(unit, details, types.ref)!;
                 },
+                .dyn_cast(cast) => check_dyn_cast(unit, cast, types.ref, info)!,
+                .dyn_call(call) => {
+                    for j in call.bindings.start_usize()..call.bindings.end_usize() {
+                        let local = extra[j].*;
+                        return error IirVerifyErr.InvalidLocal while local != u32.MAX
+                            and local.as(usize) >= locals_len;
+                    }
+                },
                 .closure(closure) => check_closure(unit, closure, types.ref)!,
                 .match_op(
                     dispatch,
@@ -642,6 +675,45 @@ where
                 return error IirVerifyErr.MalformedInstruction while seen_hi.get(k) == entry.parameter;
             }
             seen_hi.push(entry.parameter);
+        }
+    }
+}
+
+fn check_dyn_cast(
+    unit: *IirUnit<.A = A, .allocator = alloc>,
+    cast: payloads.DynamicCast,
+    types: *Types,
+    info: ?*CodegenInfo,
+) -> !IirVerifyErr void
+where
+    A :- Allocator,
+    quote alloc: lift *A,
+    requires separated(unit, types),
+{
+    types.check(cast.subject)!;
+    let extra = unit.extra_slice();
+    for i in 0usize..cast.subst.len() {
+        let arg = cast.subst.get(extra, i).ok_or(IirVerifyErr.MalformedTypeRef)!;
+        types.environment(arg.env)!;
+        types.term(arg, 0usize, 0u32)!;
+    }
+    return error IirVerifyErr.DanglingRuntimeEnv while cast.env_terms.len_usize() + 1usize
+        != cast.arguments.len();
+    for i in cast.env_terms.start_usize()..cast.env_terms.end_usize() {
+        let raw = extra[i].*;
+        let term = TermId.from_raw(raw).ok_or(IirVerifyErr.MalformedTypeRef)!;
+        types.term(TypeRef.pure_core(term), 0usize, 0u32)!;
+    }
+    if info is meta? do {
+        for i in 0usize..meta.methods.len() {
+            let row = meta.methods.get(i).unwrap();
+            continue while row.iface != cast.iface
+                or row.subject != cast.subject.core
+                or row.impl_decl != cast.selected;
+            return error IirVerifyErr.InvalidTableIndex while (row.slot == 0u32) != row.member.is_none();
+            types.check(TypeRef.pure_core(row.interface_type))!;
+            types.check(TypeRef.pure_core(row.subject))!;
+            types.check(TypeRef.pure_core(row.signature))!;
         }
     }
 }

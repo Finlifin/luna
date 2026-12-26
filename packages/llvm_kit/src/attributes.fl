@@ -42,6 +42,7 @@ pub enum Linkage {
     link_once_odr,
     weak,
     weak_odr,
+    appending,
     internal,
     private_linkage,
 }
@@ -73,6 +74,7 @@ impl Linkage {
             .link_once_odr => 3i32,
             .weak => 5i32,
             .weak_odr => 6i32,
+            .appending => 7i32,
             .internal => 8i32,
             .private_linkage => 9i32,
         }
@@ -167,17 +169,32 @@ impl:function_properties Function {
         }
     }
 
+    pub fn string_attribute(self, key: str, value: str) -> !LlvmErr void {
+        return error LlvmErr.InvalidName while key.is_empty() or key.contains("\0") or value.contains("\0");
+        let ctx = self.module.context.*;
+        let api = ctx.api.*;
+        unsafe {
+            let empty = c.ConstPtr<u8>.from_raw_unchecked("\0".ptr().addr());
+            let key_ptr = c.ConstPtr<u8>.from_raw_unchecked(key.ptr().addr());
+            let val_ptr = if value.is_empty() { empty } else { c.ConstPtr<u8>.from_raw_unchecked(value.ptr().addr()) }
+            let attr = api.LLVMCreateStringAttribute.get()(ctx.raw.*, key_ptr, key.len().as(u32), val_ptr, value.len().as(u32));
+            api.LLVMAddAttributeAtIndex.get()(self.raw, u32.MAX, attr);
+        }
+    }
+
     pub fn attribute(self, attr: FunctionAttribute) -> !LlvmErr void {
         attr match {
             .readnone => self.enum_attr(u32.MAX, "memory", 0u64),
             .readonly => {
                 -- IRMemLocation uses two bits per location, Ref = 1.
-                -- LLVM 23 added two target-specific locations.
+                -- LLVM 19..20 had 3 locations (0x15); LLVM 21..22 added ErrnoMem (0x55);
+                -- LLVM 23+ added two target-specific locations (0x555).
                 let (major, _, _) = self.module.context.*.api.*.version();
-                let mask = major match {
-                    23u32 => 0x555u64,
-                    21u32 or 22u32 => 0x55u64,
-                    _ => return error LlvmErr.Unsupported,
+                let mask = when {
+                    major >= 23u32 => 0x555u64,
+                    major >= 21u32 => 0x55u64,
+                    major >= 19u32 => 0x15u64,
+                    else => return error LlvmErr.Unsupported,
                 }
                 self.enum_attr(u32.MAX, "memory", mask)
             },

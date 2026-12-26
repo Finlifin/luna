@@ -115,6 +115,10 @@ impl:machine TargetMachine {
 
     pub fn initialize_aarch64(api: *Llvm) -> !LlvmErr void = register_locked(api, "AArch64");
 
+    pub fn host_cpu_name(api: *Llvm) -> &api Message = unsafe { Message.take(api, api.LLVMGetHostCPUName.get()()) };
+
+    pub fn host_cpu_features(api: *Llvm) -> &api Message = unsafe { Message.take(api, api.LLVMGetHostCPUFeatures.get()()) };
+
     pub fn host(api: *Llvm) -> &api !LlvmErr Self = Self.create(api, TargetOptions {});
 
     pub fn create(api: *Llvm, options: TargetOptions) -> &api !LlvmErr Self {
@@ -138,10 +142,29 @@ impl:machine TargetMachine {
         let triple = CString.new(name)! {
             _ => return error LlvmErr.InvalidName,
         }
-        let cpu = CString.new(options.cpu)! {
+        let host_cpu = Self.host_cpu_name(api);
+        let host_features = Self.host_cpu_features(api);
+        let resolved_cpu = when {
+            options.cpu.is_empty() => "generic",
+            options.cpu == "native" => {
+                let detected = host_cpu.as_str()! {
+                    _ => "generic",
+                }
+                if detected.is_empty() { "generic" } else { detected }
+            },
+            else => options.cpu,
+        }
+        let resolved_features = if options.features.is_empty() and options.cpu == "native" {
+            host_features.as_str()! {
+                _ => "",
+            }
+        } else {
+            options.features
+        }
+        let cpu = CString.new(resolved_cpu)! {
             _ => return error LlvmErr.InvalidName,
         }
-        let features = CString.new(options.features)! {
+        let features = CString.new(resolved_features)! {
             _ => return error LlvmErr.InvalidName,
         }
         let pointer = unsafe { c.ConstPtr<u8>.from_raw_unchecked(triple.as_ptr().addr()) }

@@ -13,6 +13,28 @@ use std.prelude.*;
 use types.LlvmTypeKind;
 
 impl:field_layout FnCtx {
+    fn field_byte_offset(*self, core: TermId, index: usize) -> !LlvmBackendErr ?u64 {
+        let m = self.module.*;
+        let layout = m.layout(core)!;
+        if m.nominal(core) is d? do {
+            if d.kind == .transparent {
+                return error LlvmBackendErr.VerificationFailed while index != 0usize;
+                return 0u64;
+            }
+            if d.kind == .packed_bit {
+                return null;
+            }
+            if d.kind == .array {
+                let child = m.child(core, 2usize)!;
+                let size = m.layout(child)!.size;
+                return error LlvmBackendErr.VerificationFailed while size > layout.size
+                    or (size != 0u64 and index.as(u64) >= layout.size / size);
+                return size * index.as(u64);
+            }
+        }
+        m.world.*.field_offset(layout, index).ok_or(LlvmBackendErr.VerificationFailed)!
+    }
+
     fn field_offset(*self, core: TermId, index: usize) -> !LlvmBackendErr u32 {
         let m = self.module.*;
         let layout = m.layout(core)!;
@@ -51,6 +73,35 @@ impl:data Writer {
     ) -> !LlvmBackendErr Operand {
         let core = self.frame.core(id)!;
         let k = self.frame.kind(id)!;
+
+        if k.is_bytes() {
+            let slot = self.ir.zero_bytes_slot(k);
+            let total = k.byte_size(self.frame.module.*.bits());
+            for i in 0usize..fields.len() {
+                let child = self.frame.unit.*.input(fields, i).ok_or(LlvmBackendErr.VerificationFailed)!;
+                let val = self.visit(child)!;
+                var index = i;
+                if mapping.len() != 0u32 {
+                    return error LlvmBackendErr.VerificationFailed while mapping.len_usize() != fields.len();
+                    index =
+                        self
+                            .frame
+                            .unit
+                            .*
+                            .extra_slice()
+                            .get(mapping.start_usize() + i)
+                            .ok_or(LlvmBackendErr.VerificationFailed)!
+                            .as(usize);
+                }
+                if self.frame.field_byte_offset(core, index)! is byte_off? do {
+                    self.ir.put_at_byte(slot.ptr, total, val, byte_off)!;
+                } else {
+                    let offset = self.frame.field_offset(core, index)!;
+                    self.ir.put_at_ptr(slot.ptr, k, val, offset)!;
+                }
+            }
+            return self.ir.slot_value(slot);
+        }
 
         var result = self.ir.number(k, 0u64);
         for i in 0usize..fields.len() {
@@ -92,6 +143,24 @@ impl:data Writer {
                 return self.encoded_variant(c, repr, code);
             }
         }
+        if k.is_bytes() {
+            let slot = self.ir.zero_bytes_slot(k);
+            let total = k.byte_size(self.frame.module.*.bits());
+            let tag_bytes = layout.align.as(u64).min(4u64).min(total);
+            let tag_ty = LlvmTypeKind.integer(tag_bytes.as(u32) * 8u32);
+            self.ir.put_at_byte(slot.ptr, total, self.ir.number(tag_ty, code.as(u64)), 0u64)!;
+            var byte_off = layout.align.as(u64);
+            for i in 0usize..c.fields.len() {
+                let child = self.frame.unit.*.input(c.fields, i).ok_or(LlvmBackendErr.VerificationFailed)!;
+                let val = self.visit(child)!;
+                let item = self.frame.module.*.layout(self.frame.core(child)!)!;
+                let a = item.align.as(u64);
+                byte_off += (a - byte_off % a) % a;
+                self.ir.put_at_byte(slot.ptr, total, val, byte_off)!;
+                byte_off += item.size;
+            }
+            return self.ir.slot_value(slot);
+        }
         var result = self.ir.number(k, code.as(u64));
         var offset = layout.align * 8u32;
         for i in 0usize..c.fields.len() {
@@ -122,20 +191,30 @@ impl:data Writer {
                 }
                 let payload = self.frame.member(stored, variant.as(usize))!;
                 let layout = m.layout(stored)!;
-                let offset = if m.pool.*.tag_of(payload) == RawTermTag.record {
-                    self.frame.field_offset(payload, p.index.as(usize))!
+                let byte_off = if m.pool.*.tag_of(payload) == RawTermTag.record {
+                    let b? = self.frame.field_byte_offset(payload, p.index.as(usize))! else {
+                        return error LlvmBackendErr.UnsupportedIirOp;
+                    }
+                    b
                 } else {
-                    0u32
+                    0u64
                 }
-                return error LlvmBackendErr.UnsupportedIirOp while offset % 8u32 != 0u32;
                 let tag = self.variant_tag_at(value, stored)!;
                 let valid = self.ir.cmp(.eq, tag, self.ir.number(kind_of(tag), variant.as(u64)));
-                let addr = emit_fn.pointer(self.ir.at_offset(addr_of(value), layout.align + offset / 8u32));
+                let addr = emit_fn.pointer(self.ir.at_offset_u64(addr_of(value), layout.align.as(u64) + byte_off));
                 return self.ir.choose(valid, addr, self.ir.number(.pointer, 0u64));
+            }
+            if self.frame.field_byte_offset(stored, p.index.as(usize))! is byte_off? do {
+                return emit_fn.pointer(self.ir.at_offset_u64(addr_of(value), byte_off));
             }
             let offset = self.frame.field_offset(stored, p.index.as(usize))!;
             return error LlvmBackendErr.UnsupportedIirOp while offset % 8u32 != 0u32;
             return emit_fn.pointer(self.ir.at_offset(addr_of(value), offset / 8u32));
+        }
+        if kind_of(value).is_bytes() {
+            if self.frame.field_byte_offset(core, p.index.as(usize))! is byte_off? do {
+                return self.ir.take_at_byte(value, byte_off, self.frame.kind(id)!);
+            }
         }
         self.ir.take(value, self.frame.field_offset(core, p.index.as(usize))!, self.frame.kind(id)!)
     }
@@ -151,10 +230,45 @@ impl:data Writer {
         return self.put_element(id, core, target.ptr, s.value) while mode == 1u32;
         let mut = self.visit(s.value)!;
         self.replace_local(local);
-        let old = self.ir.load_slot(target);
         var at = pos + 2usize;
-        var offset = 0u32;
         var base = core;
+        if target.ty.is_bytes() {
+            var byte_off = 0u64;
+            var bit_rem = 0u32;
+            var all_bytes = true;
+            while at < s.path.end_usize() {
+                let where_index = at + (mode == 0u32).select(1usize, 0usize);
+                let index =
+                    unit.extra_slice().get(where_index).ok_or(LlvmBackendErr.VerificationFailed)!.as(usize);
+                if all_bytes {
+                    if self.frame.field_byte_offset(base, index)! is b? do {
+                        byte_off += b;
+                    } else {
+                        all_bytes = false;
+                        bit_rem += self.frame.field_offset(base, index)!;
+                    }
+                } else {
+                    bit_rem += self.frame.field_offset(base, index)!;
+                }
+                at += if mode == 0u32 { 2usize } else { 1usize }
+                if at < s.path.end_usize() {
+                    base = self.frame.member(base, index)!;
+                }
+            }
+            let total = target.ty.byte_size(self.frame.module.*.bits());
+            if all_bytes {
+                self.ir.put_at_byte(target.ptr, total, mut, byte_off)!;
+            } else {
+                let extra_bytes = (bit_rem / 8u32).as(u64);
+                let ptr = self.ir.at_offset_u64(target.ptr, byte_off + extra_bytes);
+                let rem = bit_rem % 8u32;
+                let rem_ty = LlvmTypeKind.byte_array((total - byte_off - extra_bytes).as(u32));
+                self.ir.put_at_ptr(ptr, rem_ty, mut, rem)!;
+            }
+            return null;
+        }
+        let old = self.ir.load_slot(target);
+        var offset = 0u32;
         while at < s.path.end_usize() {
             let where_index = at + (mode == 0u32).select(1usize, 0usize);
             let index =
@@ -177,8 +291,11 @@ impl:data Writer {
         let bytes = luna_base.str_as_bytes(text);
         let addr = self.ir.keep(.pointer, self.ir.f.*.global_bytes(text));
         let len = self.ir.number(.integer(m.bits()), bytes.len().as(u64));
-        let ptr = self.ir.put(self.ir.number(ty, 0u64), addr, 0u32, false)!;
-        self.ir.put(ptr, len, m.bits(), false)
+        let slot = self.ir.zero_bytes_slot(ty);
+        let total = ty.byte_size(m.bits());
+        self.ir.put_at_byte(slot.ptr, total, addr, 0u64)!;
+        self.ir.put_at_byte(slot.ptr, total, len, (m.bits() / 8u32).as(u64))!;
+        self.ir.slot_value(slot)
     }
 }
 
@@ -270,15 +387,23 @@ impl:indexing Writer {
             let u = self.frame.unit.*;
             let index = IirInstView<.unit = u> { id: b.right }
             let .lit_u64(at) = index else { return error LlvmBackendErr.VerificationFailed; }
+            if kind_of(source).is_bytes() {
+                if self.frame.field_byte_offset(core, at.as(usize))! is byte_off? do {
+                    return self.ir.take_at_byte(source, byte_off, self.frame.kind(id)!);
+                }
+            }
             return self.ir.take(source, self.frame.field_offset(core, at.as(usize))!, self.frame.kind(id)!);
         }
         return error LlvmBackendErr.UnsupportedIirOp while desc.kind != .array;
         let ptr = if kind_of(source) == .unit_type {
             self.ir.result_slot(.integer(8u32))
+        } else if kind_of(source).is_bytes() {
+            self.ir.byte_ptr(source)
         } else {
-            self.ir.result_slot(kind_of(source))
+            let tmp = self.ir.result_slot(kind_of(source));
+            self.ir.store(tmp, source);
+            tmp
         }
-        self.ir.store(ptr, source);
         let place = self.element_address(core, ptr, b.right)!;
         self.ir.load(self.frame.kind(id)!, place)
     }

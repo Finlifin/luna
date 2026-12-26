@@ -39,6 +39,7 @@ pub enum LlvmTypeKind {
     double,
     pointer,
     aggregate(u32),
+    byte_array(u32),
     vector(VectorShape),
     registers { bytes: u32, mask: u8, lane: ?llvm_kit.FloatKind },
 }
@@ -46,10 +47,40 @@ pub enum LlvmTypeKind {
 derive Clone, Copy, Eq, Debug for LlvmTypeKind;
 
 impl LlvmTypeKind {
+    fn is_bytes(self) -> bool {
+        self match {
+            .byte_array(_) => true,
+            .aggregate(bits) => bits % 8u32 == 0u32,
+            _ => false,
+        }
+    }
+
+    fn byte_size(self, bits: u32) -> u64 {
+        self match {
+            .unit_type => 0u64,
+            .byte_array(n) => n.as(u64),
+            .aggregate(n) => ((n + 7u32) / 8u32).as(u64),
+            .registers { bytes, mask: _, lane: _ } => bytes.as(u64),
+            .half or .bfloat => 2u64,
+            .single => 4u64,
+            .double => 8u64,
+            .pointer => (bits / 8u32).as(u64),
+            .integer(n) => ((n + 7u32) / 8u32).as(u64),
+            .vector(v) => ((v.width * v.lanes + 7u32) / 8u32).as(u64),
+        }
+    }
+
     fn lower(self, ctx: *llvm_kit.Context) -> &ctx llvm_kit.Type {
         self match {
             .unit_type => ctx.structure(Slice<llvm_kit.Type>.empty()).unwrap(),
-            .integer(bits) or .aggregate(bits) => ctx.integer(bits).unwrap(),
+            .integer(bits) => ctx.integer(bits).unwrap(),
+            .byte_array(bytes) => ctx.array(ctx.integer(8u32).unwrap(), bytes.as(u64)).unwrap(),
+            .aggregate(bits) =>
+                if bits % 8u32 == 0u32 {
+                    ctx.array(ctx.integer(8u32).unwrap(), (bits / 8u32).as(u64)).unwrap()
+                } else {
+                    ctx.integer(bits).unwrap()
+                },
             .pointer => ctx.pointer(),
             .vector(v) => ctx.vector(v.lane().lower(ctx), v.lanes).unwrap(),
             .half => ctx.floating(.half),
@@ -77,6 +108,7 @@ impl LlvmTypeKind {
         self match {
             .unit_type => 0u32,
             .integer(n) or .aggregate(n) => n,
+            .byte_array(n) => (n.as(u64) * 8u64).min(u32.MAX.as(u64)).as(u32),
             .registers { bytes, mask: _, lane: _ } => bytes * 8u32,
             .half or .bfloat => 16u32,
             .single => 32u32,
@@ -157,8 +189,12 @@ impl:types Program {
     fn storage(*self, t: TermId) -> !LlvmBackendErr LlvmTypeKind {
         let size = self.layout(t)!.size;
         return .unit_type while size == 0u64;
-        return error LlvmBackendErr.UnsupportedIirOp while size >= 1048576u64;
-        .aggregate(size.as(u32) * 8u32)
+        return error LlvmBackendErr.UnsupportedIirOp while size > u32.MAX.as(u64);
+        if size < 536870912u64 {
+            .aggregate(size.as(u32) * 8u32)
+        } else {
+            .byte_array(size.as(u32))
+        }
     }
 
     fn kind(*self, t: TermId) -> !LlvmBackendErr LlvmTypeKind {
@@ -238,7 +274,7 @@ impl:types Program {
                             _ => return error LlvmBackendErr.UnsupportedIirOp,
                         }
                         return .unit_type while width == 0u32;
-                        return .aggregate(width);
+                        return .integer(width);
                     }
                 }
                 self.storage(t)!

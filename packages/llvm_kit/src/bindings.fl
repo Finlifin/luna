@@ -489,6 +489,15 @@ typealias LLVMDIScopeGetFileFn =
 typealias LLVMDIBuilderCreatePointerTypeFn =
     ^attrs.abi(.c)
     unsafe fn(Handle, ?Handle, u64, u32, u32, c.ConstPtr<u8>, usize) -> Handle;
+typealias LLVMDIBuilderCreateVectorTypeFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, u64, u32, Handle, c.ConstPtr<Handle>, u32) -> Handle;
+typealias LLVMDIBuilderCreateArrayTypeFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, u64, u32, Handle, c.ConstPtr<Handle>, u32) -> Handle;
+typealias LLVMDIBuilderGetOrCreateSubrangeFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, i64, i64) -> Handle;
 typealias LLVMDIBuilderCreateUnspecifiedTypeFn =
     ^attrs.abi(.c)
     unsafe fn(Handle, c.ConstPtr<u8>, usize) -> Handle;
@@ -568,6 +577,15 @@ typealias LLVMCreateEnumAttributeFn =
 typealias LLVMCreateTypeAttributeFn =
     ^attrs.abi(.c)
     unsafe fn(Handle, u32, Handle) -> Handle;
+typealias LLVMCreateStringAttributeFn =
+    ^attrs.abi(.c)
+    unsafe fn(Handle, c.ConstPtr<u8>, u32, c.ConstPtr<u8>, u32) -> Handle;
+typealias LLVMGetHostCPUNameFn =
+    ^attrs.abi(.c)
+    unsafe fn() -> MessagePtr;
+typealias LLVMGetHostCPUFeaturesFn =
+    ^attrs.abi(.c)
+    unsafe fn() -> MessagePtr;
 typealias LLVMPositionBuilderBeforeFn =
     ^attrs.abi(.c)
     unsafe fn(Handle, Handle) -> void;
@@ -661,6 +679,9 @@ pub struct Llvm {
     LLVMGetEnumAttributeKindForName: Binding<LLVMGetEnumAttributeKindForNameFn>,
     LLVMCreateEnumAttribute: Binding<LLVMCreateEnumAttributeFn>,
     LLVMCreateTypeAttribute: Binding<LLVMCreateTypeAttributeFn>,
+    LLVMCreateStringAttribute: Binding<LLVMCreateStringAttributeFn>,
+    LLVMGetHostCPUName: Binding<LLVMGetHostCPUNameFn>,
+    LLVMGetHostCPUFeatures: Binding<LLVMGetHostCPUFeaturesFn>,
     LLVMPositionBuilderBefore: Binding<LLVMPositionBuilderBeforeFn>,
     LLVMSetModuleInlineAsm2: Binding<LLVMSetModuleInlineAsm2Fn>,
     LLVMAddCallSiteAttribute: Binding<LLVMAddCallSiteAttributeFn>,
@@ -688,6 +709,9 @@ pub struct Llvm {
     LLVMDIBuilderCreateDebugLocation: Binding<LLVMDIBuilderCreateDebugLocationFn>,
     LLVMDIScopeGetFile: Binding<LLVMDIScopeGetFileFn>,
     LLVMDIBuilderCreatePointerType: Binding<LLVMDIBuilderCreatePointerTypeFn>,
+    LLVMDIBuilderCreateVectorType: Binding<LLVMDIBuilderCreateVectorTypeFn>,
+    LLVMDIBuilderCreateArrayType: Binding<LLVMDIBuilderCreateArrayTypeFn>,
+    LLVMDIBuilderGetOrCreateSubrange: Binding<LLVMDIBuilderGetOrCreateSubrangeFn>,
     LLVMDIBuilderCreateUnspecifiedType: Binding<LLVMDIBuilderCreateUnspecifiedTypeFn>,
     LLVMDIBuilderCreateAutoVariable: Binding<LLVMDIBuilderCreateAutoVariableFn>,
     LLVMDIBuilderCreateParameterVariable: Binding<LLVMDIBuilderCreateParameterVariableFn>,
@@ -872,14 +896,87 @@ impl Llvm {
         return (major, minor, patch);
     }
 
-    pub fn system_library() -> !LlvmErr Library {
-        inline if build.target.is_linux() {
-            -- Use only in an environment with a trusted system library search path.
-            unsafe { Library.open("libLLVM.so") }! {
-                _ => return error LlvmErr.Library,
+    fn open_first(candidates: Slice<str>) -> !LlvmErr Library {
+        for i in 0usize..candidates.len() {
+            let opened = unsafe { Library.open(candidates[i].*) } match {
+                lib! => return lib,
+                error _ => continue,
             }
-        } else {
-            error LlvmErr.Unsupported
+        }
+        error LlvmErr.Library
+    }
+
+    pub fn system_library() -> !LlvmErr Library {
+        -- Use only trusted system library search paths and standard package locations.
+        inline when {
+            build.target.is_linux() => {
+                let names = [
+                    "libLLVM.so",
+                    "libLLVM-24.so",
+                    "libLLVM-23.so",
+                    "libLLVM-22.so",
+                    "libLLVM-21.so",
+                    "libLLVM-20.so",
+                    "libLLVM-19.so",
+                    "libLLVM.so.24",
+                    "libLLVM.so.23",
+                    "libLLVM.so.22",
+                    "libLLVM.so.21",
+                    "libLLVM.so.20",
+                    "libLLVM.so.19",
+                ];
+                Self.open_first(names.as_slice())
+            },
+            build.target.is_macos() => {
+                let names = [
+                    "libLLVM.dylib",
+                    "/opt/homebrew/opt/llvm/lib/libLLVM.dylib",
+                    "/opt/homebrew/opt/llvm@23/lib/libLLVM.dylib",
+                    "/opt/homebrew/opt/llvm@22/lib/libLLVM.dylib",
+                    "/opt/homebrew/opt/llvm@21/lib/libLLVM.dylib",
+                    "/opt/homebrew/opt/llvm@20/lib/libLLVM.dylib",
+                    "/opt/homebrew/opt/llvm@19/lib/libLLVM.dylib",
+                    "/usr/local/opt/llvm/lib/libLLVM.dylib",
+                    "/usr/local/opt/llvm@23/lib/libLLVM.dylib",
+                    "/usr/local/opt/llvm@22/lib/libLLVM.dylib",
+                    "/usr/local/opt/llvm@21/lib/libLLVM.dylib",
+                    "/usr/local/opt/llvm@20/lib/libLLVM.dylib",
+                    "/usr/local/opt/llvm@19/lib/libLLVM.dylib",
+                    "libLLVM-24.dylib",
+                    "libLLVM-23.dylib",
+                    "libLLVM-22.dylib",
+                    "libLLVM-21.dylib",
+                    "libLLVM-20.dylib",
+                    "libLLVM-19.dylib",
+                ];
+                Self.open_first(names.as_slice())
+            },
+            build.target.is_windows() => {
+                let names = [
+                    "LLVM-C.dll",
+                    "libLLVM-24.dll",
+                    "libLLVM-23.dll",
+                    "libLLVM-22.dll",
+                    "libLLVM-21.dll",
+                    "libLLVM-20.dll",
+                    "libLLVM-19.dll",
+                    "libLLVM.dll",
+                ];
+                Self.open_first(names.as_slice())
+            },
+            build.target.is_unix() => {
+                let names = [
+                    "libLLVM.so",
+                    "libLLVM-24.so",
+                    "libLLVM-23.so",
+                    "libLLVM-22.so",
+                    "libLLVM-21.so",
+                    "libLLVM-20.so",
+                    "libLLVM-19.so",
+                ];
+                Self.open_first(names.as_slice())
+            },
+            else => error LlvmErr.Unsupported,
         }
     }
 
@@ -921,6 +1018,15 @@ impl Llvm {
                 _ => return error LlvmErr.Symbol,
             },
             LLVMCreateTypeAttribute: lib.require("LLVMCreateTypeAttribute", LLVMCreateTypeAttributeFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMCreateStringAttribute: lib.require("LLVMCreateStringAttribute", LLVMCreateStringAttributeFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMGetHostCPUName: lib.require("LLVMGetHostCPUName", LLVMGetHostCPUNameFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMGetHostCPUFeatures: lib.require("LLVMGetHostCPUFeatures", LLVMGetHostCPUFeaturesFn)! {
                 _ => return error LlvmErr.Symbol,
             },
             LLVMPositionBuilderBefore: lib.require("LLVMPositionBuilderBefore", LLVMPositionBuilderBeforeFn)! {
@@ -1002,6 +1108,15 @@ impl Llvm {
                 _ => return error LlvmErr.Symbol,
             },
             LLVMDIBuilderCreatePointerType: lib.require("LLVMDIBuilderCreatePointerType", LLVMDIBuilderCreatePointerTypeFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMDIBuilderCreateVectorType: lib.require("LLVMDIBuilderCreateVectorType", LLVMDIBuilderCreateVectorTypeFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMDIBuilderCreateArrayType: lib.require("LLVMDIBuilderCreateArrayType", LLVMDIBuilderCreateArrayTypeFn)! {
+                _ => return error LlvmErr.Symbol,
+            },
+            LLVMDIBuilderGetOrCreateSubrange: lib.require("LLVMDIBuilderGetOrCreateSubrange", LLVMDIBuilderGetOrCreateSubrangeFn)! {
                 _ => return error LlvmErr.Symbol,
             },
             LLVMDIBuilderCreateUnspecifiedType: lib.require("LLVMDIBuilderCreateUnspecifiedType", LLVMDIBuilderCreateUnspecifiedTypeFn)! {

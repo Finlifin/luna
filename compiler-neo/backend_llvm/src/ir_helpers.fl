@@ -194,12 +194,12 @@ impl IrEmit {
 
     fn alloc_slot(*self, ty: LlvmTypeKind) -> SlotRef {
         let repr = if ty == .unit_type { LlvmTypeKind.integer(8u32) } else { ty }
-        let width = repr.width(self.bits.*);
+        let bytes = repr.byte_size(self.bits.*);
         var alignment = 1u32;
 
         -- A vector can also be nested in an aggregate's byte image.
-        let limit = if repr matches .vector(_) or .aggregate(_) { 64u32 } else { 16u32 }
-        while alignment < limit and alignment * 8u32 < width {
+        let limit = if repr matches .vector(_) or .aggregate(_) or .byte_array(_) { 64u32 } else { 16u32 }
+        while alignment < limit and alignment.as(u64) < bytes {
             alignment *= 2u32;
         }
         let slot = self.f.*.aligned_slot(self.ty(repr), alignment).unwrap();
@@ -209,8 +209,57 @@ impl IrEmit {
 
     fn result_slot(*self, ty: LlvmTypeKind) -> PtrRef = self.alloc_slot(ty).ptr;
 
+    fn byte_ptr(*self, value: Operand) -> PtrRef {
+        let val = value.unwrap();
+        std.panic.assert(val.ty.is_bytes());
+        PtrRef.new(val.id, val.alignment)
+    }
+
+    fn slot_value(*self, slot: SlotRef) -> Operand {
+        std.panic.assert(slot.ty.is_bytes());
+        ValRef.new(slot.ty, slot.ptr.id, .alignment = slot.ptr.alignment)
+    }
+
+    fn copy_mem(*self, dst: PtrRef, src: PtrRef, bytes: u64) {
+        return while self.terminated.* or bytes == 0u64;
+        let len = self.f.*.constant_of(self.ty(.integer(64u32)), bytes).unwrap();
+        self
+            .builder
+            .copy_bytes(
+                self.storage(dst, .integer(8u32)),
+                self.storage(src, .integer(8u32)),
+                len,
+                .dst_align = dst.alignment,
+                .src_align = src.alignment,
+            )
+            .unwrap();
+    }
+
+    fn zero_mem(*self, dst: PtrRef, bytes: u64) {
+        return while self.terminated.* or bytes == 0u64;
+        let zero = self.f.*.constant_of(self.ty(.integer(8u32)), 0u64).unwrap();
+        let len = self.f.*.constant_of(self.ty(.integer(64u32)), bytes).unwrap();
+        self
+            .builder
+            .fill_bytes(self.storage(dst, .integer(8u32)), zero, len, .alignment = dst.alignment)
+            .unwrap();
+    }
+
+    fn zero_bytes_slot(*self, ty: LlvmTypeKind) -> SlotRef {
+        let slot = self.alloc_slot(ty);
+        if ty.is_bytes() {
+            self.zero_mem(slot.ptr, ty.byte_size(self.bits.*));
+        }
+        slot
+    }
+
     fn load_slot(*self, slot: SlotRef) -> Operand {
         return null while self.terminated.* or slot.ty == .unit_type;
+        if slot.ty.is_bytes() {
+            let copy = self.alloc_slot(slot.ty);
+            self.copy_mem(copy.ptr, slot.ptr, slot.ty.byte_size(self.bits.*));
+            return self.slot_value(copy);
+        }
         let access = llvm_kit.Access { alignment: slot.ptr.alignment }
         let data = self.builder.load_with(self.storage(slot.ptr, slot.ty), access).unwrap();
         self.keep(slot.ty, data)
@@ -219,6 +268,10 @@ impl IrEmit {
     fn store_slot(*self, slot: SlotRef, value: Operand) {
         return while self.terminated.* or slot.ty == .unit_type;
         std.panic.assert(kind_of(value) == slot.ty);
+        if slot.ty.is_bytes() {
+            self.copy_mem(slot.ptr, self.byte_ptr(value), slot.ty.byte_size(self.bits.*));
+            return;
+        }
         let access = llvm_kit.Access { alignment: slot.ptr.alignment }
         self
             .builder
@@ -274,18 +327,30 @@ impl IrEmit {
     }
 
     fn choose(*self, condition: Operand, a: Operand, b: Operand) -> Operand {
-        self
-            .keep(
-                kind_of(a),
-                self
-                    .builder
-                    .select(self.resolve_value(condition), self.resolve_value(a), self.resolve_value(b))
-                    .unwrap(),
-            )
+        let k = kind_of(a);
+        let selected =
+            self
+                .builder
+                .select(self.resolve_value(condition), self.resolve_value(a), self.resolve_value(b))
+                .unwrap();
+        if k.is_bytes() {
+            let align = a.unwrap().alignment.min(b.unwrap().alignment);
+            return self.retain(k, selected, align);
+        }
+        self.keep(k, selected)
     }
 
     fn number(*self, k: LlvmTypeKind, bits: u64) -> Operand {
         return null while k == .unit_type;
+        if k.is_bytes() {
+            let slot = self.zero_bytes_slot(k);
+            if bits != 0u64 {
+                let n = k.byte_size(self.bits.*).min(8u64).as(u32);
+                let chunk = LlvmTypeKind.integer(n * 8u32);
+                self.store(slot.ptr, self.keep(chunk, self.f.*.constant_of(self.ty(chunk), bits).unwrap()));
+            }
+            return self.slot_value(slot);
+        }
         if k == .pointer or k.floating() or (k matches .vector(_)) {
             let raw = self.number(.integer(k.width(self.bits.*)), bits);
             return self.convert(if k == .pointer { .inttoptr } else { .bitcast }, raw, k);
@@ -310,6 +375,9 @@ impl IrEmit {
     ) -> !LlvmBackendErr Operand {
         return v while kind_of(v) == k;
         let f = kind_of(v);
+        if f.is_bytes() or k.is_bytes() {
+            return self.reinterpret(v, k);
+        }
 
         let width = self.bits.*;
         let a = f.width(width);
@@ -339,9 +407,24 @@ impl IrEmit {
     fn reinterpret(*self, v: Operand, k: LlvmTypeKind) -> !LlvmBackendErr Operand {
         return v while kind_of(v) == k;
         return null while k == .unit_type;
-        if kind_of(v).floating() or k.floating() {
-            let bits = self.bits.*;
-            return error LlvmBackendErr.UnsupportedIirOp while kind_of(v).width(bits) != k.width(bits);
+        let f = kind_of(v);
+        let bits = self.bits.*;
+        if f.is_bytes() and k.is_bytes() {
+            return error LlvmBackendErr.UnsupportedIirOp while f.byte_size(bits) != k.byte_size(bits);
+            return ValRef.new(k, v.unwrap().id, .alignment = v.unwrap().alignment);
+        }
+        if f.is_bytes() {
+            return error LlvmBackendErr.UnsupportedIirOp while f.byte_size(bits) * 8u64 != k.width(bits).as(u64);
+            return self.load(k, self.byte_ptr(v));
+        }
+        if k.is_bytes() {
+            return error LlvmBackendErr.UnsupportedIirOp while f.width(bits).as(u64) != k.byte_size(bits) * 8u64;
+            let slot = self.alloc_slot(k);
+            self.store(slot.ptr, v);
+            return self.slot_value(slot);
+        }
+        if f.floating() or k.floating() {
+            return error LlvmBackendErr.UnsupportedIirOp while f.width(bits) != k.width(bits);
             return self.convert(.bitcast, v, k);
         }
         self.cast(v, k, false, false)
@@ -349,13 +432,81 @@ impl IrEmit {
 
     fn raw(*self, v: Operand) -> !LlvmBackendErr Operand {
         return v while kind_of(v) == .unit_type;
-        let k = LlvmTypeKind.integer(kind_of(v).width(self.bits.*));
+        let f = kind_of(v);
+        if f.is_bytes() {
+            let byte_len = f.byte_size(self.bits.*);
+            return error LlvmBackendErr.UnsupportedIirOp while byte_len > 1048576u64;
+            return self.load(.integer(byte_len.as(u32) * 8u32), self.byte_ptr(v));
+        }
+        let k = LlvmTypeKind.integer(f.width(self.bits.*));
         self.reinterpret(v, k)
+    }
+
+    fn take_at_byte(*self, v: Operand, byte_offset: u64, k: LlvmTypeKind) -> !LlvmBackendErr Operand {
+        return null while k == .unit_type;
+        let bits = self.bits.*;
+        let src_bytes = kind_of(v).byte_size(bits);
+        let field_bytes = k.byte_size(bits);
+        return error LlvmBackendErr.VerificationFailed while byte_offset > src_bytes
+            or field_bytes > src_bytes - byte_offset;
+        let base = self.byte_ptr(v);
+        let ptr = self.at_offset_u64(base, byte_offset);
+        self.load(k, ptr)
+    }
+
+    fn put_at_byte(*self, dst: PtrRef, dst_bytes: u64, v: Operand, byte_offset: u64) -> !LlvmBackendErr void {
+        return while kind_of(v) == .unit_type;
+        let bits = self.bits.*;
+        let field_bytes = kind_of(v).byte_size(bits);
+        return error LlvmBackendErr.VerificationFailed while byte_offset > dst_bytes
+            or field_bytes > dst_bytes - byte_offset;
+        let ptr = self.at_offset_u64(dst, byte_offset);
+        if kind_of(v) == .integer(1u32) {
+            let widened = self.convert(.zext, v, .integer(8u32));
+            self.store(ptr, widened);
+            return;
+        }
+        self.store(ptr, v);
+    }
+
+    fn put_at_ptr(*self, dst: PtrRef, dst_ty: LlvmTypeKind, v: Operand, offset: u32) -> !LlvmBackendErr void {
+        return while kind_of(v) == .unit_type;
+        let bits = self.bits.*;
+        let dst_bytes = dst_ty.byte_size(bits);
+        if offset % 8u32 == 0u32 {
+            return self.put_at_byte(dst, dst_bytes, v, (offset / 8u32).as(u64));
+        }
+        let byte_off = (offset / 8u32).as(u64);
+        let bit_rem = offset % 8u32;
+        let n = kind_of(v).width(bits);
+        let span_bytes = ((bit_rem + n + 7u32) / 8u32).as(u64);
+        return error LlvmBackendErr.VerificationFailed while byte_off > dst_bytes
+            or span_bytes > dst_bytes - byte_off;
+        let ptr = self.at_offset_u64(dst, byte_off);
+        let word_ty = LlvmTypeKind.integer(span_bytes.as(u32) * 8u32);
+        let cur = self.load(word_ty, ptr);
+        let updated = self.put(cur, v, bit_rem, true)!;
+        self.store(ptr, updated);
     }
 
     fn take(*self, v: Operand, offset: u32, k: LlvmTypeKind) -> !LlvmBackendErr Operand {
         return null while k == .unit_type;
         let bits = self.bits.*;
+        if kind_of(v).is_bytes() {
+            if offset % 8u32 == 0u32 {
+                return self.take_at_byte(v, (offset / 8u32).as(u64), k);
+            }
+            let src_bytes = kind_of(v).byte_size(bits);
+            let byte_off = (offset / 8u32).as(u64);
+            let bit_rem = offset % 8u32;
+            let n = k.width(bits);
+            let span_bytes = ((bit_rem + n + 7u32) / 8u32).as(u64);
+            return error LlvmBackendErr.VerificationFailed while byte_off > src_bytes
+                or span_bytes > src_bytes - byte_off;
+            let ptr = self.at_offset_u64(self.byte_ptr(v), byte_off);
+            let word = self.load(.integer(span_bytes.as(u32) * 8u32), ptr);
+            return self.take(word, bit_rem, k);
+        }
         let width = kind_of(v).width(bits);
         let n = k.width(bits);
         return error LlvmBackendErr.VerificationFailed while offset > width or n > width - offset;
@@ -370,6 +521,13 @@ impl IrEmit {
     fn put(*self, base: Operand, v: Operand, offset: u32, overwrite: bool) -> !LlvmBackendErr Operand {
         return base while kind_of(v) == .unit_type;
         let bits = self.bits.*;
+        if kind_of(base).is_bytes() {
+            let base_k = kind_of(base);
+            let slot = self.alloc_slot(base_k);
+            self.copy_mem(slot.ptr, self.byte_ptr(base), base_k.byte_size(bits));
+            self.put_at_ptr(slot.ptr, base_k, v, offset)!;
+            return self.slot_value(slot);
+        }
         let width = kind_of(base).width(bits);
         let n = kind_of(v).width(bits);
         return error LlvmBackendErr.VerificationFailed while offset > width or n > width - offset;
@@ -411,15 +569,17 @@ impl IrEmit {
         self.builder.store(slot, self.resolve_value(val)).unwrap();
     }
 
-    fn at_offset(*self, base: PtrRef, index: u32) -> PtrRef {
-        return base while index == 0u32;
-        let result = self.gep(base, self.number(.integer(64u32), index.as(u64)));
+    fn at_offset_u64(*self, base: PtrRef, index: u64) -> PtrRef {
+        return base while index == 0u64;
+        let result = self.gep(base, self.number(.integer(64u32), index));
         var align = base.alignment;
-        while index % align != 0u32 {
+        while index % align.as(u64) != 0u64 {
             align /= 2u32;
         }
         addr_of(result).with_alignment(align)
     }
+
+    fn at_offset(*self, base: PtrRef, index: u32) -> PtrRef = self.at_offset_u64(base, index.as(u64));
 }
 
 test typed_slots_keep_the_first_value_and_conservative_alignment {
