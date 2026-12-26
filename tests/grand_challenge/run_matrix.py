@@ -90,7 +90,13 @@ def invoke(binary, *args, timeout=240, env=None, expected_exit=0):
         delay = min(10, delay * 2)
     if result.returncode != expected_exit:
         diagnostic = (result.stderr + result.stdout).decode(errors="replace")
-        raise ValueError(f"{binary} {args[0]} exit {result.returncode}\n{diagnostic[:4000]}")
+        # The first mismatch may follow a long list of passing tests.
+        excerpt = diagnostic[:4000]
+        if len(diagnostic) > len(excerpt):
+            for line in diagnostic.splitlines():
+                if "gc-witness " in line and line not in excerpt:
+                    excerpt += "\n" + line
+        raise ValueError(f"{binary} {args[0]} exit {result.returncode}\n{excerpt}")
     return result.stdout, result.stderr.decode(errors="replace")
 
 

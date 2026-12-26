@@ -1,5 +1,5 @@
 pub use allocators.{AllocationCase, AllocatorGateErr, FailingFixedAllocator, check_allocators, scratch_bytes}
 pub use digest.{Digest256, TraceDigest, expected_digest, report}
-pub use oracle.{Counterexample, Draw, NaiveOracle, check_oracle}
+pub use oracle.{Counterexample, Draw, NaiveOracle, check_oracle, replay_selection}
 use allocator_tests;
 use oracle_tests;

@@ -145,7 +145,7 @@ pub fn run() -> u64 {
     assert(result == EXPECTED);
     let scratch = scratch_bytes(16384usize);
     assert(check_allocators(Example, scratch.as_slice()).unwrap() > 0usize);
-    let witness = check_oracle(Search, Brute, Word, u64, .seed = 13u64).unwrap();
+    let witness = check_oracle(Search, Brute, Word, u64, .label = "ALG-013", .seed = 13u64).unwrap();
     assert(witness matches null);
     result
 }

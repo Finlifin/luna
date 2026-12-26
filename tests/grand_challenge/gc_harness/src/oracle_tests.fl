@@ -1,5 +1,5 @@
 use allocators.scratch_bytes;
-use oracle.{Draw, NaiveOracle, check_oracle}
+use oracle.{Draw, NaiveOracle, check_oracle, replay_selection}
 use prng.Random;
 use property_test.TestErr;
 use std.panic.assert;
@@ -123,6 +123,9 @@ test oracle_certifies_shortest_subsequence {
     assert(witness.seed() == 42u64 and witness.original_len() == 4usize);
     assert(witness.len() == 2usize and witness.is_shortest());
     assert(witness.shrink_steps() > 0usize and witness.shrink_steps() <= 4096usize);
+    assert(witness.original_index(0usize).unwrap() == 0usize);
+    assert(witness.original_index(1usize).unwrap() == 3usize);
+    assert(witness.original_index(2usize) == null);
     let a? = witness.command(0usize) else { fail() }
     let d? = witness.command(1usize) else { fail() }
     assert(a.value.* == 0xD0764D4F4476689Fu64 and d.value.* == 0xB37D9F600CD835B8u64);
@@ -181,4 +184,17 @@ test oracle_releases_trace_on_oom {
         assert(result matches error AllocErr.OutOfMemory);
     }
     assert(fixed.did_fail() and fixed.live_allocations() == 0usize);
+}
+
+test replay_selected_draws_from_diagnostics {
+    let indices = Array<usize, 2>.from_comptime_list([0, 3]);
+    let keep = indices.as_slice();
+    assert(not replay_selection(Divergent, OddCount, Word, bool, 42u64, 4usize, keep).unwrap());
+    assert(replay_selection(Parity, OddCount, Word, bool, 42u64, 4usize, keep).unwrap());
+    assert(replay_selection(Divergent, OddCount, Word, bool, 42u64, 3usize, keep) matches error TestErr.InvalidConfig);
+    assert(replay_selection(Unused, Unused, Unavailable, bool, 0u64, 4usize, keep) matches error TestErr.RngFailure);
+    keep[0usize].* = 3usize;
+    assert(replay_selection(BadInitial, Parity, Word, bool, 42u64, 4usize, keep) matches error TestErr.InvalidConfig);
+    keep[1usize].* = 1usize;
+    assert(replay_selection(Divergent, OddCount, Word, bool, 42u64, 4usize, keep) matches error TestErr.InvalidConfig);
 }

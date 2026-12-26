@@ -183,7 +183,7 @@ impl NaiveOracle<Input, Reply> for Plain {
 pub fn run() -> u64 {
     let scratch = scratch_bytes(8192usize);
     assert(check_allocators(Example, scratch.as_slice()).unwrap() > 0usize);
-    let witness = check_oracle(Packed, Plain, Input, Reply, .seed = 29u64).unwrap();
+    let witness = check_oracle(Packed, Plain, Input, Reply, .label = "DS-29", .seed = 29u64).unwrap();
     assert(witness matches null);
     let result: u64 = Example.run();
     assert(result == EXPECTED);

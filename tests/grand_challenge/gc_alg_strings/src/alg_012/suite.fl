@@ -121,7 +121,7 @@ impl NaiveOracle<Input, u64> for Direct {
 pub fn run() -> u64 {
     let storage = scratch_bytes(8192usize);
     assert(check_allocators(Example, storage.as_slice()).unwrap() > 0usize);
-    let failure = check_oracle(Indexed, Direct, Input, u64, .seed = 12u64)! {
+    let failure = check_oracle(Indexed, Direct, Input, u64, .label = "ALG-012", .seed = 12u64)! {
         _ => abort(),
     }
     assert(failure matches null);

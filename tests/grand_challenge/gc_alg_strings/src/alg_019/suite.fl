@@ -117,7 +117,7 @@ impl NaiveOracle<Word, Reply> for Direct {
 pub fn run() -> u64 {
     let scratch = scratch_bytes(16384usize);
     assert(check_allocators(Example, scratch.as_slice()).unwrap() > 0usize);
-    let failure = check_oracle(Compressed, Direct, Word, Reply, .seed = 19u64).unwrap();
+    let failure = check_oracle(Compressed, Direct, Word, Reply, .label = "ALG-019", .seed = 19u64).unwrap();
     assert(failure matches null);
     let value: u64 = Example.run();
     assert(value == EXPECTED);

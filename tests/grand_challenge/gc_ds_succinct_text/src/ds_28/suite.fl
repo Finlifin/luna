@@ -163,7 +163,7 @@ pub fn run() -> u64 {
     assert(Type.size_of(?Id) == Type.size_of(Id));
     let scratch = scratch_bytes(16384usize);
     assert(check_allocators(Example, scratch.as_slice()).unwrap() > 0usize);
-    let failure = check_oracle(Indexed, Brute, Step, Reply, .seed = 28u64).unwrap();
+    let failure = check_oracle(Indexed, Brute, Step, Reply, .label = "DS-28", .seed = 28u64).unwrap();
     assert(failure matches null);
     let result: u64 = Example.run();
     assert(result == EXPECTED);

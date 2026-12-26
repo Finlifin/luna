@@ -124,7 +124,7 @@ pub fn run() -> u64 {
     assert(Type.size_of(?Suffix) == Type.size_of(Suffix));
     let storage = scratch_bytes(8192usize);
     assert(check_allocators(Example, storage.as_slice()).unwrap() > 0usize);
-    let failure = check_oracle(Induced, Lexicographic, Input, u64, .seed = 11u64)! {
+    let failure = check_oracle(Induced, Lexicographic, Input, u64, .label = "ALG-011", .seed = 11u64)! {
         _ => abort(),
     }
     assert(failure matches null);

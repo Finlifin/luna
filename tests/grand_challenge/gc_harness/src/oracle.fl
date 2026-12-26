@@ -181,7 +181,21 @@ impl Counterexample<C, .A = A, .allocator = alloc> where C, A :- Allocator, quot
         self.proven.* = true;
     }
 
-    fn check(comptime P: Type, seed: u64, steps: usize, budget: usize) -> !DecideAllocErr(alloc) !TestErr ?Self
+    pub fn original_index(*self, i: usize) -> ?usize = self.selected.get(i);
+
+    fn diagnose(*self, label: str) {
+        return while label.byte_length() == 0u64;
+        eprintln(
+            "gc-witness {} seed={} prefix={} shortest={} keep={format: .debug}",
+            label,
+            self.seed(),
+            self.original_len(),
+            self.is_shortest(),
+            self.selected.as_slice(),
+        );
+    }
+
+    fn check(comptime P: Type, seed: u64, steps: usize, budget: usize, label: str) -> !DecideAllocErr(alloc) !TestErr ?Self
     where
         requires P :- Machine<C>,
         requires C :- Draw,
@@ -198,6 +212,7 @@ impl Counterexample<C, .A = A, .allocator = alloc> where C, A :- Allocator, quot
         var pair = P.as(Machine<C>).initial();
         if not pair.valid() {
             trace.proven = true;
+            trace.diagnose(label);
             let empty: ?Self = trace;
             return empty;
         }
@@ -210,6 +225,7 @@ impl Counterexample<C, .A = A, .allocator = alloc> where C, A :- Allocator, quot
             pair.step(trace.commands[i]);
             if not pair.valid() {
                 deliver_alloc<alloc>(trace.minimize(P, budget))!;
+                trace.diagnose(label);
                 let failure: ?Self = trace;
                 return failure;
             }
@@ -227,6 +243,7 @@ pub fn check_oracle(
     .seed: u64 = 0u64,
     .steps: usize = 500usize,
     .max_shrink_steps: usize = 4096usize,
+    .label: str = "",
 ) -> !DecideAllocErr(allocator) !TestErr ?Counterexample<C, .A = A, .allocator = allocator>
 where
     requires C :- Draw,
@@ -237,5 +254,45 @@ where
     requires A :- Allocator,
     quote .allocator: lift *A = DefaultAllocator.default,
 {
-    Counterexample<C, .A = A, .allocator = allocator>.check(Comparison<S, M, C, R>, seed, steps, max_shrink_steps)
+    Counterexample<C, .A = A, .allocator = allocator>.check(Comparison<S, M, C, R>, seed, steps, max_shrink_steps, label)
+}
+
+-- Consume skipped draws as well, since one command can draw multiple words.
+-- Invalid or out-of-order indices must never count as a reproduced failure.
+pub fn replay_selection(
+    comptime S: Type,
+    comptime M: Type,
+    comptime C: Type,
+    comptime R: Type,
+    seed: u64,
+    prefix: usize,
+    keep: Slice<usize>,
+) -> !TestErr bool
+where
+    requires C :- Draw,
+    requires R :- Eq,
+    requires S :- NaiveOracle<C, R>,
+    requires M :- NaiveOracle<C, R>,
+{
+    for i in 0usize..keep.len() {
+        return error TestErr.InvalidConfig while keep[i].* >= prefix;
+        return error TestErr.InvalidConfig while i > 0usize and keep[i - 1usize].* >= keep[i].*;
+    }
+    var pair = Comparison<S, M, C, R>.as(Machine<C>).initial();
+    return false while not pair.valid();
+    var rng = Xoshiro256PlusPlus.from_seed(seed);
+    let source = rng.ref;
+    var cursor = 0usize;
+    for i in 0usize..prefix {
+        break while cursor == keep.len();
+        let drawn = C.as(Draw).draw()# {
+            Random() => source.next_u64(),
+        }
+        let command = drawn!;
+        continue while i != keep[cursor].*;
+        pair.step(command.ref);
+        return false while not pair.valid();
+        cursor += 1usize;
+    }
+    true
 }

@@ -26,7 +26,19 @@ python3 -B development/luna_safe.py --max-jobs 1 --timeout 120 --luna-bin "$S0" 
 
 首次失败后先删连续块，再按长度枚举原失败前缀的有序子序列，默认最多重放 4096 次。
 `Counterexample.command(i)` 可读取缩减结果。只有 `is_shortest()` 为真才已证明
-没有更短的失败子序列。验证重放见[反例测试](src/oracle_tests.fl)。
+没有更短的失败子序列。
+传入 `.label = "DS-11"` 后，若出现反例，底座在交还失败结果之前向标准错误输出
+种子、原失败前缀长度、最短性证明状态、保留命令的零基序号。矩阵会在长日志截断时保留
+`gc-witness` 行。例如 `seed=42 prefix=4 shortest=true keep=[0, 3]` 可按原始测试的类型重放。
+
+```flurry
+let indices = Array<usize, 2>.from_comptime_list([0, 3]);
+let ok = replay_selection(Divergent, OddCount, Word, bool, 42u64, 4usize, indices.as_slice()).unwrap();
+assert(not ok);
+```
+
+重放仍会生成被跳过的命令，只对保留的命令执行状态转移，避免改变后续随机流。
+升序、范围或唯一性不合法时报 `TestErr.InvalidConfig`。见[反例测试](src/oracle_tests.fl)。
 
 ## 摘要
 

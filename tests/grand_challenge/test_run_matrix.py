@@ -42,6 +42,14 @@ class MatrixTests(unittest.TestCase):
                 with self.assertRaises(ValueError):
                     matrix.invoke("luna", "test")
 
+    def test_shrunk_failure_survives_long_test_output(self):
+        witness = b"gc-witness DS-11 seed=42 prefix=4 shortest=true keep=[0, 3]"
+        with patch.object(matrix.subprocess, "run") as run:
+            run.return_value = subprocess.CompletedProcess([], 1, b"ok\n" * 2000 + witness + b"\n", b"")
+            with self.assertRaises(ValueError) as failure:
+                matrix.invoke("luna", "test")
+            self.assertIn(witness.decode(), str(failure.exception))
+
     def test_owner_rejection_requires_the_right_failure(self):
         case = matrix.catalog()["ALG-019"]
         source = matrix.HERE / case.package / "reject" / case.source.name / "src/main.fl"

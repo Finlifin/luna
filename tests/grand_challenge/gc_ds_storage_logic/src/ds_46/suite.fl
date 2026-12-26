@@ -132,7 +132,7 @@ pub fn run() -> u64 {
     assert(value == EXPECTED);
     let scratch = scratch_bytes(8192usize);
     assert(check_allocators(Fixture, scratch.as_slice()).unwrap() > 0usize);
-    let failure = check_oracle(Subject, Direct, Command, Reply, .seed = 46u64).unwrap();
+    let failure = check_oracle(Subject, Direct, Command, Reply, .label = "DS-46", .seed = 46u64).unwrap();
     assert(failure matches null);
     value
 }

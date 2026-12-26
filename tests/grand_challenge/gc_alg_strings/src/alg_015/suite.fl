@@ -141,7 +141,7 @@ pub fn run() -> u64 {
     let storage = scratch_bytes(16384usize);
     let requests = check_allocators(Trial, storage.as_slice()).unwrap();
     assert(requests > 0usize);
-    let failure = check_oracle(Indexed, Direct, Operation, u128, .seed = 15u64).unwrap();
+    let failure = check_oracle(Indexed, Direct, Operation, u128, .label = "ALG-015", .seed = 15u64).unwrap();
     assert(failure matches null);
     let actual: u64 = Trial.run();
     assert(actual == EXPECTED);
