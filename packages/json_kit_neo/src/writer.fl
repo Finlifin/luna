@@ -156,9 +156,9 @@ where
 }
 
 ^inline_always
-pub fn write_json_num(comptime T: Type, out: *Vec<u8, .A = A, .allocator = alloc>, v: *T) -> !JsonErr void
+pub fn write_json_num(out: *Vec<u8, .A = A, .allocator = alloc>, v: *T) -> !JsonErr void
 where
-    requires T :- Copy,
+    T :- Copy,
     A: Type,
     requires A :- Allocator,
     quote alloc: lift *A,
@@ -177,13 +177,9 @@ where
     -- Finish reading it first and carry only formatted bytes across growth.
     var scratch = Array<u8, 32>.from_repeat(0u8);
     let n = unsafe { write_num_ptr(scratch.as_mut_ptr(), v.*) }
-    out.try_reserve(32usize) match {
-        _! => {},
-        error _ => return error JsonErr.OutOfMemory,
-    }
     return error JsonErr.InvalidFloat while n == 0usize;
-    unsafe {
-        builtin.mem.copy_bytes(out.spare_capacity_addr(), scratch.as_ptr().addr(), n);
-        out.set_len(old_len.wrapping_add(n));
+    let digits = scratch.as_slice().slice(0usize, n).unwrap();
+    out.try_extend_from_slice(digits)! {
+        _ => return error JsonErr.OutOfMemory,
     }
 }

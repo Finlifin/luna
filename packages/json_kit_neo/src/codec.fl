@@ -62,7 +62,7 @@ impl JsonEncode for i64 {
         requires A :- Allocator,
         quote alloc: lift *A,
     {
-        write_json_num(Self, out, self)
+        write_json_num(out, self)
     }
 }
 
@@ -79,7 +79,7 @@ impl JsonEncode for i32 {
         requires A :- Allocator,
         quote alloc: lift *A,
     {
-        write_json_num(Self, out, self)
+        write_json_num(out, self)
     }
 }
 
@@ -96,7 +96,7 @@ impl JsonEncode for u64 {
         requires A :- Allocator,
         quote alloc: lift *A,
     {
-        write_json_num(Self, out, self)
+        write_json_num(out, self)
     }
 }
 
@@ -113,7 +113,7 @@ impl JsonEncode for u32 {
         requires A :- Allocator,
         quote alloc: lift *A,
     {
-        write_json_num(Self, out, self)
+        write_json_num(out, self)
     }
 }
 
@@ -130,7 +130,7 @@ impl JsonEncode for u16 {
         requires A :- Allocator,
         quote alloc: lift *A,
     {
-        write_json_num(Self, out, self)
+        write_json_num(out, self)
     }
 }
 
@@ -147,7 +147,7 @@ impl JsonEncode for u8 {
         requires A :- Allocator,
         quote alloc: lift *A,
     {
-        write_json_num(Self, out, self)
+        write_json_num(out, self)
     }
 }
 
@@ -164,7 +164,7 @@ impl JsonEncode for usize {
         requires A :- Allocator,
         quote alloc: lift *A,
     {
-        write_json_num(Self, out, self)
+        write_json_num(out, self)
     }
 }
 
@@ -181,7 +181,7 @@ impl JsonEncode for f64 {
         requires A :- Allocator,
         quote alloc: lift *A,
     {
-        write_json_num(Self, out, self)
+        write_json_num(out, self)
     }
 }
 
