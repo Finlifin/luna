@@ -1,7 +1,7 @@
 {
   "name": "vscode-flurry",
   "displayName": "Flurry",
-  "description": "Official Flurry language support for Visual Studio Code powered by luna lsp (anar).",
+  "description": "Official Flurry language support for Visual Studio Code powered by luna lsp.",
   "version": "0.2.1",
   "publisher": "flurry-lang",
   "license": "MPL-2.0",
@@ -75,7 +75,7 @@
         "flurry.anar.enable": {
           "type": "boolean",
           "default": true,
-          "description": "Enable the HIR-stage Flurry language server through `luna lsp`."
+          "description": "Enable the Flurry language server through `luna lsp`."
         },
         "flurry.anar.path": {
           "type": "string",

@@ -1,6 +1,6 @@
 # Flurry for Visual Studio Code (`vscode-flurry`)
 
-Official Visual Studio Code language extension for the **Flurry** programming language (`.fl`), powered by `luna lsp` and its internal [`anar`](../../compiler/anar) service.
+Official Visual Studio Code language extension for the **Flurry** programming language (`.fl`), powered by `luna lsp` from either [Stage-0](../../compiler/anar) or [Neo](../../compiler-neo).
 
 ## Features
 
@@ -18,7 +18,7 @@ Official Visual Studio Code language extension for the **Flurry** programming la
   - Context-aware Completion (`.` member/module projection, `'` take views, `--%` directives, and lexical/prelude scope bindings)
   - Signature Help (`(`, `,`)
   - Non-blocking Folding Ranges & Idiomatic Flurry Snippets
-- **Non-Blocking Code Formatting**: Built-in `Format Document` (`Shift+Alt+F`) and `Format on Save` backed by `compiler/fmt` (`flurryfmt.fl` discovery and `--%` directives). Formatting runs on a dedicated fast path in `luna lsp` independent of HIR analysis, settles immediately on VS Code cancellation/timeout (`flurry.format.timeoutMs`), and falls back cleanly to `luna fmt` when LSP is disabled.
+- **Non-Blocking Code Formatting**: Built-in `Format Document` (`Shift+Alt+F`) and `Format on Save` backed by the selected `luna` formatter (`flurryfmt.fl` discovery and `--%` directives). Formatting runs on a dedicated fast path in `luna lsp` independent of HIR analysis, settles immediately on VS Code cancellation/timeout (`flurry.format.timeoutMs`), and falls back cleanly to `luna fmt` when LSP is disabled.
 
 ## Zero External Dependencies
 
@@ -28,24 +28,43 @@ Official Visual Studio Code language extension for the **Flurry** programming la
 
 1. Build `luna`:
    ```bash
-   cargo build --release -p luna
-   # or:
    python3 -B development/cargo.py build --release -p luna
    ```
+   To use Neo, build its release executable with the Stage-0 binary from the
+   preceding step. Set `S0` to the absolute path of that binary.
+   ```bash
+   python3 -B development/luna_safe.py --max-jobs 4 --luna-bin "$S0" --timeout 2100 -- \
+     build compiler-neo/luna --release --sysroot library --cache-dir target/neo-cache \
+     -j 4 -o target/luna-neo
+   ```
+   Set `flurry.anar.path` to the absolute path of `target/luna-neo` to select this
+   build. Auto-discovery looks for executables named `luna`. When working across
+   checkouts, set `flurry.anar.sysroot` to the intended `library` directory.
 2. Install locally into VS Code (copy or symlink into `~/.vscode/extensions/`):
    ```bash
-   ln -sfn /path/to/luna/eco/vscode-flurry ~/.vscode/extensions/flurry-lang.vscode-flurry-0.2.0
+   ln -sfn /path/to/luna/eco/vscode-flurry ~/.vscode/extensions/flurry-lang.vscode-flurry-0.2.1
    ```
    Or launch an Extension Development Host directly:
    ```bash
    code --extensionDevelopmentPath=/path/to/luna/eco/vscode-flurry /path/to/luna
    ```
 
+## Editing several files with Neo
+
+Open the defining package and each consumer you want to rename across. Neo
+checks for conflicts in the open packages before returning edits. Unopened
+downstream packages are outside this search. If another tool edits the workspace
+while a rename is pending, wait for the writes to finish and retry with F2.
+
+Open documents supply their unsaved text. Changes to other files on disk reach
+the server through file watchers. Formatting results are discarded if the
+document changes or reopens before the reply arrives.
+
 ## Extension Settings
 
 | Setting | Default | Description |
 |---|---|---|
-| `flurry.anar.enable` | `true` | Enable the `luna lsp` (`anar`) language server. |
+| `flurry.anar.enable` | `true` | Enable the `luna lsp` language server. |
 | `flurry.anar.path` | `""` | Explicit path to `luna`, launched as `luna lsp --stdio` (auto-discovers `target/cargo/{release,debug}`, `target/{release,debug}`, dev cache, and `PATH` when empty). |
 | `flurry.anar.sysroot` | `""` | Explicit path to Flurry's `library/` directory (auto-discovered when empty). |
 | `flurry.anar.extraArgs` | `[]` | Additional CLI flags passed to `luna lsp`. |
@@ -65,6 +84,7 @@ the live protocol. An invalid explicit path fails rather than falling back to an
 older workspace binary. Without it, the smoke test discovers a binary and skips
 the live portion if none exists.
 
-The `flurry.anar.*` setting names are retained for compatibility. Navigation and
-diagnostics use syntax, early resolution, and HIR evidence, not the full
-elaboration pipeline.
+The `flurry.anar.*` setting names are retained for compatibility. Stage-0
+provides syntax, early resolution and HIR diagnostics. Neo can also report
+type and verification errors. A semantic request made during the first
+workspace check can wait for that check to complete.
