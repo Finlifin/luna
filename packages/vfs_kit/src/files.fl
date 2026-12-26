@@ -7,6 +7,13 @@ pub enum Backing {
     disk,
 }
 
+-- Directory discovery needs the overlay namespace, including whiteouts,
+-- without copying each modified file or exposing mutable snapshot storage.
+pub enum OverlayPath {
+    present(str),
+    hidden(str),
+}
+
 pub enum VfsErr {
     InvalidPath,
     Missing,
@@ -136,6 +143,16 @@ where
 
 impl Vfs<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
     pub fn new(.backing: Backing = .disk) -> Self = Self { backing: backing, overlay: Snapshot<.A = A, .allocator = alloc>.empty() }
+
+    -- Entries are valid until the next overlay mutation. The backing
+    -- filesystem is never enumerated here.
+    pub fn overlay_len(*self) -> usize = self.overlay.len();
+
+    pub fn overlay_path(*self, index: usize) -> &self.overlay.buffer() ?OverlayPath {
+        let item? = self.overlay.files.get_ref(index) else { return null; }
+        return OverlayPath.hidden(item.path.as_str()) while item.hidden.*;
+        OverlayPath.present(item.path.as_str())
+    }
 
     spec fn overlay_effect(*self, allocator: *A) -> MemoryEffect {
         realloc_effect(self, self.overlay.buffer(), allocator)

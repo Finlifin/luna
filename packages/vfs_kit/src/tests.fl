@@ -124,3 +124,18 @@ test snapshot_indices_preserve_first_occurrences_after_an_inversion {
     }
     std.panic.assert(snap.text_at(expected.len()) matches error VfsErr.Missing);
 }
+
+test overlay_enumeration_includes_whiteouts_without_reading_files {
+    var fs = Vfs.new(.backing = .memory);
+    fs.set_text("live", "first").unwrap();
+    fs.set_text("live", "second").unwrap();
+    fs.hide("hidden").unwrap();
+    std.panic.assert_eq(fs.overlay_len(), 2usize);
+    let .present(live)? = fs.overlay_path(0usize) else { fail() }
+    std.panic.assert_eq(live, "live");
+    let .hidden(hidden)? = fs.overlay_path(1usize) else { fail() }
+    std.panic.assert_eq(hidden, "hidden");
+    std.panic.assert(fs.overlay_path(2usize).is_none());
+    std.panic.assert(fs.clear_overlay("live"));
+    std.panic.assert_eq(fs.overlay_len(), 1usize);
+}
