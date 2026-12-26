@@ -1,0 +1,10 @@
+use gc_ds_succinct_text.Gsam;
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let first = Gsam.new();
+    let second = Gsam.new();
+    let handle = first.find<first.ref>(Slice<u8>.empty()).unwrap();
+    let _ = second.occurrences(handle);
+    0i32
+}

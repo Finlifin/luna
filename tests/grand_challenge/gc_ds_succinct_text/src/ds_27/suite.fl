@@ -1,0 +1,324 @@
+use ds_27.{Gsam, IndexErr, Pattern}
+use gc_harness.{AllocationCase, Digest256, Draw, NaiveOracle, TraceDigest, check_allocators, check_oracle, expected_digest, scratch_bytes}
+use meta;
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+test existing_transition_split {
+    let index = Gsam.new();
+    index.append(97u8).unwrap();
+    index.append(98u8).unwrap();
+    let b: Array<u8, 1> = [98];
+    let ab: Array<u8, 2> = [97, 98];
+    let saved = index.find<index.ref>(b.as_slice()).unwrap();
+    let whole = index.find<index.ref>(ab.as_slice()).unwrap();
+    assert(index.occurrences<index.ref>(saved) == 1u64);
+    index.begin_document().unwrap();
+    index.append(98u8).unwrap();
+    assert(index.count(b.as_slice()) == 2u64);
+    assert(index.occurrences<index.ref>(saved) == 2u64);
+    assert(index.occurrences<index.ref>(whole) == 1u64);
+    assert(index.count(Slice<u8>.empty()) == 5u64);
+    assert(index.verify_invariants());
+}
+
+const DOCUMENTS: meta.List<str> = ["ab", "b", "ababa", "baba", "", "0123456789"];
+const PROBES: meta.List<str> = ["", "a", "b", "ab", "ba", "aba", "bab", "01", "b0", "aa"];
+
+pure comptime fn reference() -> u64 {
+    var value = 0u64;
+    for needle in PROBES {
+        var count = 0u64;
+        for text in DOCUMENTS {
+            for i in 0u64..=text.byte_length() {
+                continue while needle.byte_length() > text.byte_length() - i;
+                var equal = true;
+                for j in 0u64..needle.byte_length() {
+                    if text.byte(i + j).unwrap() != needle.byte(j).unwrap() {
+                        equal = false;
+                        break;
+                    }
+                }
+                if equal {
+                    count += 1u64;
+                }
+            }
+        }
+        value = value * 33u64 + count;
+    }
+    value
+}
+
+pub const EXPECTED: u64 = reference();
+
+fn write_document(index: *Gsam<.A = A, .allocator = alloc>, text: str) -> ![AllocErr, IndexErr] void where A :- Allocator, quote alloc: lift *A {
+    for i in 0u64..text.byte_length() {
+        let before = index.len();
+        let states = index.states();
+        let key = text.byte(i).unwrap();
+        let probe = Array<u8, 1>.from_repeat(key);
+        let count = index.count(probe.as_slice());
+        index.try_append(key)! {
+            AllocErr.OutOfMemory => {
+                assert(index.len() == before and index.states() == states);
+                assert(index.count(probe.as_slice()) == count and index.verify_invariants());
+                return error AllocErr.OutOfMemory;
+            },
+        }
+        assert(index.count(probe.as_slice()) == count + 1u64);
+        assert(index.verify_invariants());
+    }
+}
+
+fn evaluate() -> ![AllocErr, IndexErr] u64 where A :- Allocator, quote alloc: lift *A {
+    let index = Gsam<.A = A, .allocator = alloc>.try_new()!;
+    assert(Type.size_of(Pattern<Gsam<.A = A, .allocator = alloc>, index.ref>) == 8usize);
+    let empty = index.find<index.ref>(Slice<u8>.empty()).unwrap();
+    let docs = Array<str, 6>.from_comptime_list(DOCUMENTS);
+    for i in 0usize..docs.len() {
+        if i > 0usize {
+            index.begin_document()!;
+        }
+        write_document<A, alloc>(index.ref, docs[i].*)!;
+        assert(index.occurrences<index.ref>(empty) == index.len() + index.documents());
+    }
+    assert(index.verify_invariants() and index.documents() == 6u64 and index.dense_pages() > 0usize);
+    let probes = Array<str, 10>.from_comptime_list(PROBES);
+    var value = 0u64;
+    for i in 0usize..probes.len() {
+        let text = probes[i].*;
+        let bytes = Array<u8, 3>.from_fn(|j| text.byte(j.as(u64)).unwrap_or(0u8));
+        let storage = bytes.as_slice();
+        let needle = storage.slice(0usize, text.byte_length().as(usize)).unwrap();
+        value = value * 33u64 + index.count(needle);
+    }
+    value
+}
+
+struct Fixture {}
+
+fn trial() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    evaluate<A, alloc>()! {
+        IndexErr.CountLimit => unreachable(),
+        IndexErr.StateLimit => unreachable(),
+    }
+}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(trial<A, allocator>())
+    }
+}
+
+pub fn run() -> u64 {
+    let value: u64 = Fixture.run();
+    assert(value == EXPECTED);
+    let scratch = scratch_bytes(65536usize);
+    assert(check_allocators(Fixture, scratch.as_slice()).unwrap() > 0usize);
+    let failure = check_oracle(Online, Direct, Command, Answer, .label = "DS-27", .seed = 27u64).unwrap();
+    assert(failure matches null);
+    value
+}
+
+test seed_and_documents {
+    const EXPECTED_DIGEST: Digest256 = expected_digest([EXPECTED]);
+    let trace = TraceDigest.new();
+    trace.record(run());
+    let digest = trace.finish();
+    for i in 0usize..32usize {
+        assert(digest[i].* == EXPECTED_DIGEST[i].*);
+    }
+}
+
+struct Command {
+    kind: u8,
+    byte: u8,
+    pattern: Array<u8, 5>,
+    length: usize,
+}
+
+impl Draw for Command {
+    fn draw() -> #Random !TestErr Self {
+        let kind = (Random()# % 8u64).as(u8);
+        let byte = (Random()# % 4u64).as(u8);
+        let n = (Random()# % 6u64).as(usize);
+        let pattern = Array<u8, 5>.from_repeat(0u8);
+        for i in 0usize..n {
+            pattern[i].* = (Random()# % 4u64).as(u8);
+        }
+        Self { kind: kind, byte: byte, pattern: pattern, length: n }
+    }
+}
+
+struct Answer {
+    pattern: u64,
+    single: u64,
+    empty: u64,
+}
+
+derive Clone, Copy, Eq for Answer;
+
+struct Online {
+    index: Gsam,
+}
+
+impl NaiveOracle<Command, Answer> for Online {
+    fn initial() -> Self = Self { index: Gsam.new() }
+
+    fn apply(*self, cmd: *Command) -> Answer {
+        if cmd.kind.* == 0u8 {
+            self.index.begin_document().unwrap();
+        } else if cmd.kind.* < 7u8 {
+            self.index.append(cmd.byte.*).unwrap();
+        }
+        let data = cmd.pattern.as_slice();
+        let probe = data.slice(0usize, cmd.length.*).unwrap();
+        let single = Array<u8, 1>.from_repeat(cmd.byte.*);
+        Answer { pattern: self.index.count(probe), single: self.index.count(single.as_slice()), empty: self.index.count(Slice<u8>.empty()) }
+    }
+
+    fn verify_invariants(*self) -> bool = self.index.verify_invariants();
+}
+
+-- Separators lie outside the byte alphabet, so no match can cross
+-- a boundary. Each separator contributes one extra empty occurrence.
+struct Direct {
+    stream: Vec<u16>,
+}
+
+impl NaiveOracle<Command, Answer> for Direct {
+    fn initial() -> Self = Self { stream: Vec<u16>.new() }
+
+    fn apply(*self, cmd: *Command) -> Answer {
+        if cmd.kind.* == 0u8 {
+            self.stream.push(256u16);
+        } else if cmd.kind.* < 7u8 {
+            self.stream.push(cmd.byte.*.as(u16));
+        }
+        let n = self.stream.len();
+        var single = 0u64;
+        var hits = 0u64;
+        for i in 0usize..=n {
+            if i < n and self.stream[i].* == cmd.byte.*.as(u16) {
+                single += 1u64;
+            }
+            continue while cmd.length.* > n - i;
+            var j = 0usize;
+            while j < cmd.length.* and self.stream[i + j].* == cmd.pattern[j].*.as(u16) {
+                j += 1usize;
+            }
+            if j == cmd.length.* {
+                hits += 1u64;
+            }
+        }
+        Answer { pattern: hits, single: single, empty: n.as(u64) + 1u64 }
+    }
+
+    fn verify_invariants(*self) -> bool {
+        for i in 0usize..self.stream.len() {
+            return false while self.stream[i].* > 256u16;
+        }
+        true
+    }
+}
+
+test clone_after_dense_promotion {
+    let index = Gsam.new();
+
+    -- First give the shared "ab"/"b" state eight outgoing labels.
+    for i in 0u8..8u8 {
+        if i > 0u8 {
+            index.begin_document().unwrap();
+        }
+        index.append(97u8).unwrap();
+        index.append(98u8).unwrap();
+        index.append(i).unwrap();
+    }
+    let b: Array<u8, 1> = [98];
+    let ab: Array<u8, 2> = [97, 98];
+    let saved = index.find<index.ref>(b.as_slice()).unwrap();
+    let full = index.find<index.ref>(ab.as_slice()).unwrap();
+    let pages = index.dense_pages();
+    index.begin_document().unwrap();
+    index.append(97u8).unwrap();
+    index.append(98u8).unwrap();
+
+    -- The missing ninth label promotes the original before cloning.
+    index.append(98u8).unwrap();
+    assert(index.verify_invariants());
+    assert(index.dense_pages() == pages + 2usize);
+    assert(index.occurrences<index.ref>(saved) == 10u64);
+    assert(index.occurrences<index.ref>(full) == 9u64);
+    let bb: Array<u8, 2> = [98, 98];
+    assert(index.count(bb.as_slice()) == 1u64);
+    index.begin_document().unwrap();
+    index.append(98u8).unwrap();
+    index.append(255u8).unwrap();
+    let short: Array<u8, 2> = [98, 255];
+    let absent: Array<u8, 3> = [97, 98, 255];
+    assert(index.count(short.as_slice()) == 1u64);
+    assert(index.count(absent.as_slice()) == 0u64);
+    assert(index.verify_invariants());
+}
+
+-- The leading one is a length marker. Codes 1 through 15 enumerate
+-- all binary strings of length zero through three exactly once.
+fn word(code: u8, bytes: Slice<u8>) -> usize {
+    var x = code;
+    var n = 0usize;
+    while x > 1u8 {
+        bytes[n].* = x % 2u8;
+        n += 1usize;
+        x /= 2u8;
+    }
+    n
+}
+
+fn scan(text: Slice<u8>, pattern: Slice<u8>) -> u64 {
+    var total = 0u64;
+    for i in 0usize..=text.len() {
+        break while pattern.len() > text.len() - i;
+        var k = 0usize;
+        while k < pattern.len() and text[i + k].* == pattern[k].* {
+            k += 1usize;
+        }
+        if k == pattern.len() {
+            total += 1u64;
+        }
+    }
+    total
+}
+
+test all_small_document_pairs {
+    let a = Array<u8, 3>.from_repeat(0u8);
+    let b = Array<u8, 3>.from_repeat(0u8);
+    let p = Array<u8, 3>.from_repeat(0u8);
+    let first = a.as_slice();
+    let second = b.as_slice();
+    let probe = p.as_slice();
+    for x in 1u8..16u8 {
+        let left = first.slice(0usize, word(x, first)).unwrap();
+        for y in 1u8..16u8 {
+            let right = second.slice(0usize, word(y, second)).unwrap();
+            let index = Gsam.new();
+            for i in 0usize..left.len() {
+                index.append(left[i].*).unwrap();
+            }
+            index.begin_document().unwrap();
+            for i in 0usize..right.len() {
+                index.append(right[i].*).unwrap();
+            }
+            assert(index.verify_invariants());
+            for z in 1u8..16u8 {
+                let query = probe.slice(0usize, word(z, probe)).unwrap();
+                assert(index.count(query) == scan(left, query) + scan(right, query));
+            }
+        }
+    }
+}

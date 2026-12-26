@@ -1,5 +1,6 @@
 use ds_23;
 use ds_25;
+pub use ds_27.{Gsam, IndexErr, Pattern}
 pub use ds_28.{Eertree, Series}
 use ds_29;
 use ds_30;
@@ -14,6 +15,10 @@ pub fn main() -> i32 {
     let moves = TraceDigest.new();
     moves.record(ds_25.run());
     report("DS-25", MOVES, moves.finish());
+    const PATTERNS: Digest256 = expected_digest([ds_27.EXPECTED]);
+    let patterns = TraceDigest.new();
+    patterns.record(ds_27.run());
+    report("DS-27", PATTERNS, patterns.finish());
     const SUFFIXES: Digest256 = expected_digest([ds_28.EXPECTED]);
     let suffixes = TraceDigest.new();
     suffixes.record(ds_28.run());

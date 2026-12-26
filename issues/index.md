@@ -1990,3 +1990,4 @@ max-opt 3、LLVM 2 共 15 次构建均在 `library/builtin/bindings.fl:830`
 - [ALG-006 两相协议分派](gc-matroid-comptime/README.md) 在位置类型参数上出现 E2503，具体类型和类型子句分派对照通过。
 - [DS-25 临时切片](gc-move-slice-temporary/README.md) 记录连续切片在底层数组仍然有效时被 E7302 拒绝的对照。
 - [DS-01 双重身份句柄](gc-linkcut-owner-copy/README.md) 记录了带运行时依赖的句柄在已实现 Copy 时仍触发 E7402 的情况。
+- [DS-27 可选句柄解构](gc-gsam-niche/README.md) 记录泛型接收者中可选归属句柄判别生成不等宽 LLVM ICmp 的情况。
