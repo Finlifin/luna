@@ -291,9 +291,8 @@ test all_kinds_share_state_machine {
 
 use dep_graph.Dependee;
 
--- A failed child must lose its private observations without discarding
--- or contaminating the caller's earlier observations. Publishing both
--- digests for the same input would fail the parent as inconsistent.
+-- A failed child keeps its observations in its own record. Only the
+-- child product, never its private reads, belongs to the caller.
 test failed_query_preserves_parent_observations {
     var fc = Fcu.new(TargetSpec.host_x86_64_linux());
     var pt = PerThread<fc.ref>.new(0u16);
@@ -327,9 +326,77 @@ test failed_query_preserves_parent_observations {
     std.panic.assert_eq(result, value(7u32));
     std.panic.assert(pt.active_unit.is_none());
     let published = fc.ref.deps.dependencies(outer);
-    std.panic.assert_eq(published.len(), 1usize);
+    std.panic.assert_eq(published.len(), 2usize);
     std.panic.assert_eq(published.get(0usize).unwrap(), keep);
-    std.panic.assert(fc.ref.deps.dependencies(child).is_empty());
+    std.panic.assert_eq(published.get(1usize).unwrap(), Observation.failure(child));
+    let private_reads = fc.ref.deps.dependencies(child);
+    std.panic.assert_eq(private_reads.len(), 1usize);
+    std.panic.assert_eq(private_reads.get(0usize).unwrap(), discard);
+}
+
+test failed_and_transitive_slots_recompute_after_input_repair {
+    var fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    var pt = PerThread<fc.ref>.new(0u16);
+    let leaf = key(10u32);
+    let root = key(11u32);
+    let fallback = key(12u32);
+    let before = Observation.new(.src_header_hash, 10u64, Digest128.ZERO);
+    let after = Observation.new(.src_header_hash, 10u64, value(5u32).digest);
+    let first =
+        pt
+            .ensure_unit(
+                root,
+                |p, _unit|
+                    p
+                        .ensure_unit(
+                            leaf,
+                            |q, _unit|
+                                do {
+                                    q.observe(before);
+                                    error QueryErr.Failed
+                                },
+                        ),
+            );
+    std.panic.assert(first matches error QueryErr.TransitiveFail);
+    let _ =
+        pt
+            .ensure_unit(
+                fallback,
+                |p, _unit|
+                    do {
+                        let cached = p.ensure_unit(leaf, |_q, _unit| value(99u32));
+                        std.panic.assert(cached matches error QueryErr.TransitiveFail);
+                        value(1u32)
+                    },
+            )
+            .unwrap();
+    let deps = fc.ref.deps;
+    std.panic.assert_eq(deps.dependents(Dependee.of(leaf)).len(), 2usize);
+    let changed = [after];
+    std.panic.assert(not deps.verify_or_invalidate(leaf, changed.as_slice()));
+    std.panic.assert(deps.maybe_dirty(leaf) and deps.maybe_dirty(root) and deps.maybe_dirty(fallback));
+
+    -- A value with the identical 128 bits still differs from failure.
+    let recovered = UnitResult { handle: 42u32, digest: Observation.failure(leaf).digest }
+    let fresh =
+        pt
+            .ensure_unit(
+                leaf,
+                |p, _unit|
+                    do {
+                        p.observe(after);
+                        recovered
+                    },
+            )
+            .unwrap();
+    std.panic.assert_eq(fresh, recovered);
+    std.panic.assert(not deps.maybe_dirty(leaf) and deps.maybe_dirty(root) and deps.maybe_dirty(fallback));
+    let live = pt.ensure_unit(root, |p, _unit| p.ensure_unit(leaf, |_q, _unit| value(99u32))).unwrap();
+    std.panic.assert_eq(live, recovered);
+    std.panic.assert_eq(pt.ensure_unit(fallback, |_p, _unit| value(2u32)).unwrap(), value(2u32));
+    std.panic.assert(not deps.maybe_dirty(root) and not deps.maybe_dirty(fallback));
+    std.panic.assert_eq(deps.dependents(Dependee.of(leaf)).len(), 1usize);
+    std.panic.assert_eq(deps.dependencies(leaf).get(0usize).unwrap(), after);
 }
 
 test transitive_cutoff_and_edge_replacement {
@@ -1219,6 +1286,7 @@ test sharded_dep_graph_and_lockfree_contracts_match_serial {
 
     var serial_fc = Fcu.new(TargetSpec.host_x86_64_linux());
     var par_fc = Fcu.new(TargetSpec.host_x86_64_linux());
+    std.panic.assert(par_fc.ref.deps.freeze().callers.is_empty());
     for i in 0u32..total {
         let s_id = serial_fc.ref.decls.add();
         let p_id = par_fc.ref.decls.add();

@@ -148,7 +148,7 @@ impl:queries PerThread<fcu> where quote fcu: *Fcu {
                 -- Keep the slot in progress until the dependency graph
                 -- has committed the new observation set.
                 guard.slot.stage(value.digest);
-                if not fcu.deps.publish(unit, inputs, value.digest) {
+                if not fcu.deps.publish(unit, inputs, value.digest, guard.generation) {
                     let _ = guard.publish_failed();
 
                     return error QueryErr.Failed;
@@ -160,6 +160,15 @@ impl:queries PerThread<fcu> where quote fcu: *Fcu {
             },
 
             error e => {
+                if guard.owns() and (e == QueryErr.Failed or e == QueryErr.TransitiveFail) {
+                    let failure = Observation.failure(unit);
+                    if
+                        not fcu.deps.publish(unit, inputs, failure.digest, guard.generation, .failed = true)
+                    {
+                        let _ = guard.publish_failed();
+                        return error QueryErr.Failed;
+                    }
+                }
                 let _ = e match {
                     .Failed or .InvalidUnit => guard.publish_failed(),
                     .Poisoned => guard.poison(),
@@ -185,7 +194,7 @@ impl:queries PerThread<fcu> where quote fcu: *Fcu {
                     claimed = slot.claim(observed, self.tid.*);
                 },
 
-                .done if fcu.deps.maybe_dirty(unit) => {
+                .done or .failed or .transitive_fail if fcu.deps.maybe_dirty(unit) => {
                     return error QueryErr.EpochExhausted while epoch(observed) >= MAX_SLOT_EPOCH;
                     if not fcu.units.reset_if(slot, observed) {
                         continue;
@@ -257,7 +266,10 @@ impl:queries PerThread<fcu> where quote fcu: *Fcu {
         outcomes modify(self, compute'cell) and kill(self.scratch()) and io_effect(),
     {
         let result = self.dispatch(unit, compute)! {
-            .Failed if self.active_unit.* matches _? => return error QueryErr.TransitiveFail,
+            .Failed or .TransitiveFail if self.active_unit.* matches _? => {
+                self.observe(Observation.failure(unit));
+                return error QueryErr.TransitiveFail;
+            },
             _ as e => return error e,
         }
         self.observe(Observation { dependee: Dependee.of(unit), digest: result.digest });
