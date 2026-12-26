@@ -194,6 +194,12 @@ test retained_tree_rebinds_only_an_identical_file_in_the_same_pool {
     var tokens = scan<initial.ref, first>(strings.ref).unwrap();
     let tree = parse(tokens.ref, strings.ref);
     let saved = ast.RetainedTree.capture<initial.ref, first>(tree).unwrap();
+    let before = saved.ref.storage_bytes();
+    saved.ref.try_compact().unwrap();
+    let reduced = saved.ref.storage_bytes();
+    std.panic.assert(reduced <= before);
+    saved.ref.try_compact().unwrap();
+    std.panic.assert_eq(saved.ref.storage_bytes(), reduced);
     var next = SourceMap.new();
     let second = next.add("item.fl", source);
     let restored = saved.restore<next.ref, second>().unwrap();

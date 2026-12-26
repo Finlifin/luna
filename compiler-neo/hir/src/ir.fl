@@ -447,6 +447,36 @@ where
     pub fn local_uses_slice(*self) -> &self.local_uses.buffer() Slice<LocalUse> =
         self.local_uses.as_slice();
 
+    -- The owner is about to freeze this snapshot. Compaction can move
+    -- every column, so callers must release all outstanding slices first.
+    pub fn try_compact(*self) -> !AllocErr void
+    where
+        outcomes realloc_effect(self, self.nodes.buffer(), alloc)
+            and kill(self.exprs.buffer()) and kill(self.pats.buffer())
+            and kill(self.line_starts.buffer()) and kill(self.spellings.buffer())
+            and kill(self.unresolved.buffer()) and kill(self.local_uses.buffer())
+            and kill(self.member_attrs.buffer()) and kill(self.origins.buffer())
+            and kill(self.views.buffer()) and kill(self.other_spans.buffer())
+            and kill(self.owners.buffer()) and kill(self.extra.buffer())
+            and kill(self.expr_spans.buffer()) and kill(self.pat_spans.buffer()),
+    {
+        self.line_starts.try_shrink_to_fit()!;
+        self.spellings.try_shrink_to_fit()!;
+        self.unresolved.try_shrink_to_fit()!;
+        self.local_uses.try_shrink_to_fit()!;
+        self.member_attrs.try_shrink_to_fit()!;
+        self.origins.try_shrink_to_fit()!;
+        self.nodes.try_shrink_to_fit()!;
+        self.views.try_shrink_to_fit()!;
+        self.other_spans.try_shrink_to_fit()!;
+        self.owners.try_shrink_to_fit()!;
+        self.exprs.try_shrink_to_fit()!;
+        self.pats.try_shrink_to_fit()!;
+        self.extra.try_shrink_to_fit()!;
+        self.expr_spans.try_shrink_to_fit()!;
+        self.pat_spans.try_shrink_to_fit()!;
+    }
+
     -- Account for allocated capacity, including unused slots retained
     -- between revisions. SoA element sizes bound the hot column payload.
     pub fn storage_bytes(*self) -> usize {

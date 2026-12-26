@@ -1271,6 +1271,9 @@ where
     if revision is edit? do {
         if cacheable and original and edit.syntax.bytes.* < edit.syntax_budget.* {
             if luna_syntax.RetainedTree.capture<sources, file>(tree) is saved? do {
+                -- A failed shrink only affects the cache. Keep charging the
+                -- actual capacities, even for partially compacted trees.
+                saved.ref.try_compact()! { _ => {}, }
                 edit.syntax.remember(file, saved, edit.syntax_budget.*);
             }
         }

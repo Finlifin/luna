@@ -249,6 +249,9 @@ impl Revision {
         var retained = 0usize;
         for i in 0usize..count {
             break while self.physical(files[i].file.*) != i;
+            -- Files are now exclusively owned. Reused columns already
+            -- at exact capacity require no allocation or data movement.
+            files[i].try_compact()! { _ => {}, }
             let amount = files[i].storage_bytes() + Type.size_of(FileHir);
             break while amount > self.hir_budget.* - bytes;
             bytes += amount;

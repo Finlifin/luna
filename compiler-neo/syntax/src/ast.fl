@@ -643,8 +643,26 @@ impl RetainedTree {
         }
     }
 
+    -- The owner is about to freeze this snapshot. Compaction can move
+    -- every column, so callers must release all outstanding slices first.
+    pub fn try_compact(*self) -> !AllocErr void
+    where
+        outcomes realloc_effect(self, self.hot.buffer(), DefaultAllocator.default)
+            and kill(self.cold.buffer()) and kill(self.extra.buffer())
+            and kill(self.atoms.buffer()) and kill(self.modifiers.buffer())
+            and kill(self.top_levels.buffer()),
+    {
+        self.hot.try_shrink_to_fit()!;
+        self.cold.try_shrink_to_fit()!;
+        self.extra.try_shrink_to_fit()!;
+        self.atoms.try_shrink_to_fit()!;
+        self.modifiers.try_shrink_to_fit()!;
+        self.top_levels.try_shrink_to_fit()!;
+    }
+
     pub fn storage_bytes(*self) -> usize {
-        self.hot.len() * (Type.size_of(AstHotRow) + Type.size_of(AstColdRow))
+        self.hot.capacity() * Type.size_of(AstHotRow)
+            + self.cold.capacity() * Type.size_of(AstColdRow)
             + self.extra.capacity() * Type.size_of(u32)
             + self.atoms.capacity() * Type.size_of(Atom)
             + self.modifiers.capacity() * Type.size_of(Header)
