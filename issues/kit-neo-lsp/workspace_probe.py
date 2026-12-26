@@ -7,6 +7,8 @@
 The first mode opens every compiler-neo/luna source together and renames and
 restores a symbol across the buffers. Each --phase STAGE:MS instead cancels
 an active request MS milliseconds after the compiler enters that stage.
+Use --stream 32 to interrupt an idle check with 32 rounds of overlapping
+provider and caller edits, then verify navigation and the final publications.
 Add --after retry to format during the active diagnostic retry,
 then check that mixed text-only requests neither restart nor starve diagnostics.
 """
@@ -226,7 +228,27 @@ def verify_queries(caller, target, content, name, answers, alias):
     assert re.search(r"\b" + re.escape(name) + r"\b", str(hover)), hover
 
 
-def buffers(binary, root):
+def stream_edits(send, reached, progress, files, original, renamed, callers, count):
+    # Trigger a real background check. No semantic request forces it to
+    # finish before the next change. Each intermediate version deliberately
+    # references an unfinished call or a name missing from the provider.
+    send(b"".join(opened(f, original[f]) for f in files))
+    if not reached.wait(100):
+        raise TimeoutError(("spec_views", progress[-4:]))
+    started = time.monotonic()
+    for version in range(2, count + 1):
+        invalid = "arguments." if version % 2 else "arguments.parse_pending("
+        for f in files:
+            text = renamed[f] if version % 2 else original[f]
+            if f in callers:
+                text = original[f].replace("arguments.parse(", invalid)
+            send(changed(f, version, text + f"\n-- edit {version}\n"))
+        time.sleep(.012)
+    emit(unfinished_versions=count - 1, edits=(count - 1) * len(files),
+         stream_ms=elapsed(started), started_checks=progress.count("project"))
+
+
+def buffers(binary, root, stream=0):
     folder = root / "compiler-neo/luna/src"
     callers = (folder / "main.fl", folder / "tests.fl")
     target = folder / "arguments.fl"
@@ -239,8 +261,13 @@ def buffers(binary, root):
     assert {f for f in files if original[f] != renamed[f]} == {*callers, target}
     # Change the text in every open buffer, including unrelated peers.
     renamed = {f: text + "\n" for f, text in renamed.items()}
-    with server(binary, root) as (proc, send, receive, _, _):
-        for version, content in enumerate((original, renamed, original), start=1):
+    stage = "spec_views" if stream else None
+    with server(binary, root, stage) as (proc, send, receive, reached, progress):
+        if stream:
+            signal.alarm(150)
+            stream_edits(send, reached, progress, files, original, renamed, callers, stream)
+        rounds = (renamed, original) if stream else (original, renamed, original)
+        for version, content in enumerate(rounds, start=stream + 1):
             signal.alarm(150)
             batch = b"".join(opened(f, content[f]) if version == 1 else changed(f, version, content[f])
                              for f in files)
@@ -266,7 +293,7 @@ def buffers(binary, root):
                     answers[key] = reply["result"]
                     times[key] = elapsed(start)
             assert publications == {f.as_uri(): (version, []) for f in files}, publications
-            name = alias if version == 2 else "parse"
+            name = alias if content is renamed else "parse"
             for caller in callers:
                 verify_queries(caller, target, content[target], name, answers, alias)
             rss, hwm, _ = sample(proc.pid)
@@ -335,11 +362,15 @@ if __name__ == "__main__":
     parser.add_argument("root", type=Path, nargs="?", default=Path.home() / "luna")
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--phase", action="append", metavar="STAGE:MS")
+    mode.add_argument("--stream", type=int, metavar="ROUNDS",
+                      help="edit all open buffers while an idle check is active")
     mode.add_argument("--multi-root", action="store_true",
                       help="supersede unfinished diagnostics for three independent packages")
     parser.add_argument("--after", choices=("format", "retry", "edit"), default="format",
                         help="format immediately, during the retry, or after an edit")
     args = parser.parse_args()
+    if args.stream is not None and not 2 <= args.stream <= 500:
+        parser.error("--stream expects 2 to 500 rounds")
     signal.signal(signal.SIGALRM, deadline)
     if args.multi_root:
         multi_root(args.binary.resolve(), args.root.resolve())
@@ -348,4 +379,4 @@ if __name__ == "__main__":
             name, _, delay = phase.partition(":")
             interrupt(args.binary.resolve(), args.root.resolve(), name, int(delay or 0), args.after)
     else:
-        buffers(args.binary.resolve(), args.root.resolve())
+        buffers(args.binary.resolve(), args.root.resolve(), args.stream or 0)
