@@ -1,0 +1,231 @@
+use alg_021.{Fortune, VoronoiErr}
+use alg_028.PlanePoint;
+use alg_029.{Constraint, HalfPlanes, Point}
+use gc_ds_spatial.Embedding;
+use std.mem.deliver_domain_alloc;
+use std.prelude.*;
+
+pub struct CellEdge {
+    pub start: Point,
+    pub end: Point,
+    pub cell: ?usize,
+    pub twin: usize,
+    pub next: usize,
+    pub prev: usize,
+}
+
+derive Clone, Copy for CellEdge;
+
+fn same(a: Point, b: Point) -> bool = a.x * b.den == b.x * a.den and a.y * b.den == b.y * a.den;
+
+fn before(a: Point, b: Point) -> bool {
+    let x = a.x * b.den - b.x * a.den;
+    x < 0i128 or (x == 0i128 and a.y * b.den < b.y * a.den)
+}
+
+fn boundary(a: Point, b: Point, bound: i32) -> bool {
+    let k = bound.as(i128);
+    (a.x.abs() == k * a.den and a.x * b.den == b.x * a.den) or (a.y.abs() == k * a.den and a.y * b.den == b.y * a.den)
+}
+
+fn cut(p: PlanePoint, q: PlanePoint) -> Constraint {
+    let lhs = p.x * p.x + p.y * p.y;
+    let rhs = q.x * q.x + q.y * q.y;
+    Constraint { a: 2i32 * (q.x - p.x), b: 2i32 * (q.y - p.y), c: rhs - lhs }
+}
+
+impl CellEdge {
+    fn lower(self) -> Point = if before(self.start, self.end) { self.start } else { self.end }
+    fn upper(self) -> Point = if before(self.start, self.end) { self.end } else { self.start }
+    fn earlier(self, b: Self) -> bool = before(self.lower(), b.lower()) or (same(self.lower(), b.lower()) and before(self.upper(), b.upper()));
+}
+
+pub struct Voronoi
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    sites: Vec<PlanePoint, .A = A, .allocator = allocator>,
+    first: Vec<usize, .A = A, .allocator = allocator>,
+    edges: Vec<CellEdge, .A = A, .allocator = allocator>,
+    bound: i32,
+}
+
+impl Voronoi<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub fn build(points: Slice<PlanePoint>, bound: i32) -> !DecideAllocErr(alloc) !VoronoiErr Self {
+        deliver_domain_alloc<alloc>(VoronoiErr, Self.try_build(points, bound))
+    }
+
+    pub fn try_build(points: Slice<PlanePoint>, bound: i32) -> ![AllocErr, VoronoiErr] Self {
+        return error VoronoiErr.Bounds while bound <= 0i32 or bound > 30001i32;
+        let sweep = Fortune<.A = A, .allocator = alloc>.try_new(points)!;
+        while (sweep.try_step()!) {}
+        let n = sweep.sites.len();
+        let out = Self {
+            sites: Vec<PlanePoint, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+            first: Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n)!,
+            edges: Vec<CellEdge, .A = A, .allocator = alloc>.new(),
+            bound: bound,
+        }
+        let walls = Vec<Constraint, .A = A, .allocator = alloc>.try_with_capacity(8usize)!;
+        walls.try_push(Constraint { a: 1, b: 0, c: bound })!;
+        walls.try_push(Constraint { a: 0, b: 1, c: bound })!;
+        walls.try_push(Constraint { a: -1, b: 0, c: bound })!;
+        walls.try_push(Constraint { a: 0, b: -1, c: bound })!;
+        for i in 0usize..n {
+            let p = sweep.sites[i].*;
+            return error VoronoiErr.Bounds while p.x.abs() >= bound or p.y.abs() >= bound;
+            out.sites.try_push(p)!;
+            walls.truncate(4usize);
+            var k = sweep.heads[i].*;
+            while k != null {
+                let row = sweep.extra[k.unwrap()].*;
+                walls.try_push(cut(p, sweep.sites[row.site].*))!;
+                k = row.link;
+            }
+            let cell = HalfPlanes<.A = A, .allocator = alloc>.try_solve(walls.as_slice())!;
+            let polygon? = cell.polygon() else { return error VoronoiErr.Inconsistent; }
+            return error VoronoiErr.Inconsistent while polygon.len() < 3usize;
+            let base = out.edges.len();
+            out.first.try_push(base)!;
+            for j in 0usize..polygon.len() {
+                let next = (j + 1usize) % polygon.len();
+                out
+                    .edges
+                    .try_push(
+                        CellEdge {
+                            start: polygon[j].*,
+                            end: polygon[next].*,
+                            cell: i,
+                            twin: 0usize,
+                            next: base + next,
+                            prev: base + (j + polygon.len() - 1usize) % polygon.len(),
+                        },
+                    )!;
+            }
+        }
+        out.close()!;
+        out
+    }
+
+    fn close(*self) -> ![AllocErr, VoronoiErr] void {
+        let local = self.edges.len();
+        for i in 0usize..local {
+            let e = self.edges[i].*;
+            if boundary(e.start, e.end, self.bound.*) {
+                self.edges.try_push(CellEdge { start: e.end, end: e.start, cell: null, twin: i, next: 0usize, prev: 0usize })!;
+            }
+        }
+        let n = self.edges.len();
+        return error VoronoiErr.Inconsistent while n % 2usize != 0usize;
+        let order = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        let work = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(n)!;
+        for i in 0usize..n {
+            order.try_push(i)!;
+            work.try_push(i)!;
+        }
+        var width = 1usize;
+        while width < n {
+            var start = 0usize;
+            while start < n {
+                let mid = (start + width).min(n);
+                let end = (mid + width).min(n);
+                var left = start;
+                var right = mid;
+                for j in start..end {
+                    if left < mid and (right == end or self.edges[order[left].*].*.earlier(self.edges[order[right].*].*)) {
+                        work[j].* = order[left].*;
+                        left += 1usize;
+                    } else {
+                        work[j].* = order[right].*;
+                        right += 1usize;
+                    }
+                }
+                start = end;
+            }
+            for j in 0usize..n {
+                order[j].* = work[j].*;
+            }
+            width *= 2usize;
+        }
+        for i in 0usize..(n / 2usize) {
+            let a = order[2usize * i].*;
+            let b = order[2usize * i + 1usize].*;
+            let x = self.edges[a].*;
+            let y = self.edges[b].*;
+            return error VoronoiErr.Inconsistent while not same(x.start, y.end) or not same(x.end, y.start);
+            self.edges[a].twin.* = b;
+            self.edges[b].twin.* = a;
+        }
+        for i in local..n {
+            var e = self.edges[i].twin.*;
+            var steps = 0usize;
+            while e < local {
+                e = self.edges[self.edges[e].prev.*].twin.*;
+                steps += 1usize;
+                return error VoronoiErr.Inconsistent while steps > n;
+            }
+            self.edges[i].next.* = e;
+            self.edges[e].prev.* = i;
+        }
+    }
+
+    pub fn site(*self, i: usize) -> ?PlanePoint = self.sites.get(i);
+    pub fn count(*self) -> usize = self.sites.len();
+    pub fn first_edge(*self, i: usize) -> ?usize = self.first.get(i);
+    pub fn edge(*self, i: usize) -> ?CellEdge = self.edges.get(i);
+    pub fn len(*self) -> usize = self.edges.len();
+
+    pub fn verify_invariants(*self) -> bool {
+        for i in 0usize..self.len() {
+            let e = self.edges[i].*;
+            let t = self.edges[e.twin].*;
+            let next = self.edges[e.next].*;
+            return false while t.twin != i or next.prev != i or e.cell != next.cell or not same(e.start, t.end) or not same(e.end, next.start);
+            let c? = e.cell else { continue; }
+            let p = self.sites[c].*;
+            for j in 0usize..self.sites.len() {
+                let l = cut(p, self.sites[j].*);
+                return false while l.a.as(i128) * e.start.x + l.b.as(i128) * e.start.y > l.c.as(i128) * e.start.den;
+            }
+        }
+        true
+    }
+
+    pub fn embedding(*self) -> !DecideAllocErr(alloc) Embedding<.A = A, .allocator = alloc> {
+        deliver_alloc<alloc>(self.try_embedding())
+    }
+
+    pub fn try_embedding(*self) -> !AllocErr Embedding<.A = A, .allocator = alloc> {
+        let graph = Embedding<.A = A, .allocator = alloc>.new();
+        self.export_to(graph.ref)!;
+        graph
+    }
+
+    fn export_to(*self, g: *Embedding<.A = A, .allocator = alloc>) -> !AllocErr void {
+        let index = Vec<usize, .A = A, .allocator = alloc>.try_with_capacity(self.len())!;
+        for i in 0usize..self.len() {
+            let t = self.edges[i].twin.*;
+            let d = if t < i { index[t].* + 2usize } else { g.try_make_edge()! }
+            index.try_push(d)!;
+        }
+        for i in 0usize..self.len() {
+            let first = g.dart<g>(index[i].*).unwrap();
+            continue while g.onext<g>(first).index() != index[i].*;
+            var e = i;
+            while true {
+                let k = self.edges[self.edges[e].prev.*].twin.*;
+                break while k == i;
+                let a = g.dart<g>(index[e].*).unwrap();
+                let b = g.dart<g>(index[k].*).unwrap();
+                assert(g.splice<g>(a, b));
+                e = k;
+            }
+        }
+        for i in 0usize..self.len() {
+            let d = g.dart<g>(index[i].*).unwrap();
+            assert(g.lnext<g>(d).index() == index[self.edges[i].next.*].*);
+        }
+    }
+}

@@ -1,0 +1,14 @@
+use gc_alg_geometry.{Fortune, PlanePoint}
+use std.prelude.*;
+
+pub fn main() -> i32 {
+    let p: Array<PlanePoint, 3> = [PlanePoint { x: 0, y: 5 }, PlanePoint { x: -4, y: 2 }, PlanePoint { x: 4, y: 2 }];
+    let a = Fortune.new(p.as_slice()).unwrap();
+    let b = Fortune.new(p.as_slice()).unwrap();
+    for i in 0usize..3usize {
+        assert(a.step().unwrap());
+    }
+    let foreign = a.pending<a.ref>().unwrap();
+    let _ = b.valid(foreign);
+    0i32
+}
