@@ -32,7 +32,35 @@ enum Alphabet {
     url,
 }
 
-pure comptime fn decode_byte(b: u8, alphabet: Alphabet, digits: str) -> u8 {
+-- Group consecutive encoding digits once. Reverse lookup then scans
+-- a few intervals instead of rescanning the alphabet for every byte.
+struct DigitRun {
+    first: u8,
+    last: u8,
+    offset: u8,
+}
+
+pure comptime fn digit_runs(digits: str) -> meta.List<DigitRun> {
+    var runs: meta.List<DigitRun> = [];
+    var start = 0u64;
+    let length = digits.byte_length();
+    while start < length {
+        let first = digits.byte(start).unwrap_or(INVALID);
+        var last = first;
+        var end = start + 1u64;
+        while end < length {
+            let next = digits.byte(end).unwrap_or(INVALID);
+            break while last == 0xFFu8 or next != last + 1u8;
+            last = next;
+            end += 1u64;
+        }
+        runs.push(DigitRun { first: first, last: last, offset: start.as(u8) });
+        start = end;
+    }
+    runs
+}
+
+pure comptime fn decode_byte(b: u8, alphabet: Alphabet, runs: meta.List<DigitRun>) -> u8 {
     return PADDING while b == 0x3Du8 and not (alphabet matches .hex);
     var key = b;
     if alphabet matches .crockford or .hex {
@@ -45,11 +73,11 @@ pure comptime fn decode_byte(b: u8, alphabet: Alphabet, digits: str) -> u8 {
         return 0u8 while key == 0x4Fu8;
         return 1u8 while key == 0x49u8 or key == 0x4Cu8;
     }
-    var i = 0u64;
-    while i < digits.byte_length() {
-        let digit? = digits.byte(i) else { return INVALID; }
-        return i'bitvec[0..8].as(u8) while key == digit;
-        i = i + 1u64;
+    for i in 0..runs.len() {
+        let run = runs[i];
+        if key >= run.first and key <= run.last {
+            return run.offset + (key - run.first);
+        }
     }
     INVALID
 }
@@ -62,10 +90,11 @@ pure comptime fn decode_table(alphabet: Alphabet) -> Array<u8, 256> {
         .b64 => B64_STD_STR,
         .url => B64_URL_STR,
     }
+    let runs = digit_runs(digits);
     var values: meta.List<u8> = [];
     var i: Integer = 0;
     while i < 256 {
-        values.push(decode_byte(i.as(u8), alphabet, digits));
+        values.push(decode_byte(i.as(u8), alphabet, runs));
         i = i + 1;
     }
     Array<u8, 256>.from_comptime_list(values)
@@ -159,6 +188,35 @@ test codec_hex_and_url_classes_cover_every_byte {
         }
         std.panic.assert(HEX_DEC_LUT[i].* == digit);
         let unreserved = RFC3986_UNRESERVED_LUT[i].* != 0u8;
-        assumes unreserved == is_rfc3986_unreserved(byte);
+        std.panic.assert_eq(unreserved, is_rfc3986_unreserved(byte));
+    }
+}
+
+-- Check the generated tables against a direct scan of the published
+-- alphabets, including every byte that is absent from those alphabets.
+private fn expected_digit(digits: str, byte: u8) -> u8 {
+    return PADDING while byte == 0x3Du8;
+    var index = 0u8;
+    for digit in digits.bytes() {
+        return index while digit == byte;
+        index += 1u8;
+    }
+    INVALID
+}
+
+test reverse_tables_preserve_all_bytes_and_crockford_aliases {
+    for i in 0usize..256usize {
+        let byte = i.as(u8);
+        std.panic.assert_eq(B64_STD_DEC_LUT[i].*, expected_digit(B64_STD_STR, byte));
+        std.panic.assert_eq(B64_URL_DEC_LUT[i].*, expected_digit(B64_URL_STR, byte));
+        std.panic.assert_eq(B32_RFC_DEC_LUT[i].*, expected_digit(B32_RFC, byte));
+        let upper = if byte >= 97u8 and byte <= 122u8 { byte - 32u8 } else { byte }
+        let expected = upper match {
+            45u8 => SEPARATOR,
+            79u8 => 0u8,
+            73u8 or 76u8 => 1u8,
+            _ => expected_digit(B32_CROCKFORD, upper),
+        }
+        std.panic.assert_eq(B32_CROCKFORD_DEC_LUT[i].*, expected);
     }
 }
