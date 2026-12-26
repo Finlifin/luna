@@ -1,0 +1,225 @@
+use alg_040.{RootInterval, RootSet, isolated}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use num_big.{BigInt, BigRational, NumericErr}
+use prng.Random;
+use property_test.TestErr;
+use std.prelude.*;
+
+pure comptime fn reference() -> u64 {
+    var word = 0u64;
+    for x in 0..5 {
+        let t = x - 2;
+        if t * t == 1 {
+            word = word * 10u64 + x.as(u64);
+        }
+    }
+    word
+}
+
+pub const EXPECTED: u64 = reference();
+
+struct Fixture {}
+
+fn evaluate() -> ![AllocErr, NumericErr] u64 where A :- Allocator, quote alloc: lift *A {
+    let data = [-1i64, 0i64, 1i64];
+    let roots = RootSet<.A = A, .allocator = alloc>.try_from_i64(data.as_slice(), 0usize)!;
+    assert(roots.len() == 2usize);
+    var word = 0u64;
+    let out = word.ref;
+    let stream = roots.stream();
+    stream.visit()# {
+        isolated(lo, hi, e) => {
+            let code = if hi.negative { 1u64 } else { 3u64 }
+            out.* = out.* * 10u64 + code;
+        },
+    }
+    word
+}
+
+fn measure() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+    evaluate<A, alloc>()! {
+        NumericErr.DivisionByZero
+        or NumericErr.DomainError
+        or NumericErr.SingularMatrix
+        or NumericErr.DimensionMismatch
+        or NumericErr.Overflow
+        or NumericErr.NotInvertible
+        or NumericErr.ConvergenceFailed => unreachable(),
+    }
+}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(measure<A, allocator>())
+    }
+}
+
+struct Step {
+    a: i64,
+    b: i64,
+    c: i64,
+    complex: bool,
+}
+
+impl Draw for Step {
+    fn draw() -> #Random !TestErr Self {
+        let a = (Random()# % 11u64).as(i64) - 5i64;
+        let b = (Random()# % 11u64).as(i64) - 5i64;
+        let c = (Random()# % 11u64).as(i64) - 5i64;
+        Self { a: a, b: b, c: c, complex: Random()# % 3u64 == 0u64 }
+    }
+}
+
+struct Subject {
+    valid: bool,
+}
+
+impl NaiveOracle<Step, u64> for Subject {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, s: *Step) -> u64 {
+        let a = s.a.*;
+        let b = s.b.*;
+        let c = s.c.*;
+        let data = [-a * b * c, a * b + b * c + c * a, -(a + b + c), 1i64, 0i64, 0i64];
+        if s.complex.* {
+            for j in 0usize..4usize {
+                let i = 3usize - j;
+                data[i + 2usize].* += data[i].*;
+            }
+        }
+        let roots = RootSet.from_i64(data.as_slice(), 3usize).unwrap();
+        self.valid.* = roots.verify_invariants().unwrap();
+        var word = 0u64;
+        for i in 0usize..roots.len() {
+            let r = roots.interval(i).unwrap();
+            var found = false;
+            for k in 0i64..11i64 {
+                let x = BigInt.from_i64(k - 5i64).unwrap();
+                let t = x.try_shl(r.exponent.*).unwrap();
+                if r.lower.cmp_ref(t.ref) == .less and r.upper.cmp_ref(t.ref) == .greater {
+                    word = word * 16u64 + k.as(u64) + 1u64;
+                    found = true;
+                }
+            }
+            assert(found);
+        }
+        word
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct Planted {
+    count: usize,
+}
+
+impl NaiveOracle<Step, u64> for Planted {
+    fn initial() -> Self = Self { count: 0usize }
+
+    fn apply(*self, s: *Step) -> u64 {
+        var word = 0u64;
+        self.count.* = 0usize;
+        for k in 0i64..11i64 {
+            let x = k - 5i64;
+            if x == s.a.* or x == s.b.* or x == s.c.* {
+                word = word * 16u64 + k.as(u64) + 1u64;
+                self.count.* += 1usize;
+            }
+        }
+        word
+    }
+
+    fn verify_invariants(*self) -> bool = self.count.* <= 3usize;
+}
+
+pub fn run() -> u64 {
+    let storage = scratch_bytes(262144usize);
+    assert(check_allocators(Fixture, storage.as_slice()).unwrap() > 0usize);
+    assert(check_oracle(Subject, Planted, Step, u64, .label = "ALG-040", .seed = 40u64).unwrap() matches null);
+    let value: u64 = Fixture.run();
+    assert(value == EXPECTED);
+    value
+}
+
+test compare_sturm_and_vca_with_planted_roots {
+    assert(run() == 13u64);
+}
+
+test dyadic_stream_preserves_wide_irrational_brackets {
+    let data = [-2i64, 0i64, 1i64];
+    let roots = RootSet.from_i64(data.as_slice(), 160usize).unwrap();
+    assert(roots.len() == 2usize and roots.verify_invariants().unwrap());
+    let stream = roots.stream();
+    var count = 0usize;
+    let next = count.ref;
+    stream.visit()# {
+        isolated(lo, hi, exponent) => {
+            assert(exponent > 160usize and lo.limbs.len() >= 5usize);
+            let left = BigInt.from_words(lo.limbs, .negative = lo.negative).unwrap();
+            let right = BigInt.from_words(hi.limbs, .negative = hi.negative).unwrap();
+            let r = roots.interval(next.*).unwrap();
+            assert(left.equals(r.lower) and right.equals(r.upper) and exponent == r.exponent.*);
+            let low_squared = left.mul(left.ref).unwrap();
+            let high_squared = right.mul(right.ref).unwrap();
+            let two = BigInt.from_u64(2u64).unwrap();
+            let target = two.try_shl(exponent * 2usize).unwrap();
+            if next.* == 0usize {
+                assert(low_squared.cmp_ref(target.ref) == .greater and high_squared.cmp_ref(target.ref) == .less);
+            } else {
+                assert(low_squared.cmp_ref(target.ref) == .less and high_squared.cmp_ref(target.ref) == .greater);
+            }
+            next.* += 1usize;
+        },
+    }
+    assert(count == 2usize);
+}
+
+fn rational(a: i64, b: i64) -> BigRational {
+    BigRational.new(BigInt.from_i64(a).unwrap(), BigInt.from_i64(b).unwrap()).unwrap()
+}
+
+test rational_coefficients_and_repeated_root {
+    let data = Vec<BigRational>.new();
+    data.push(rational(1i64, 9i64));
+    data.push(rational(-2i64, 3i64));
+    data.push(rational(1i64, 1i64));
+    let roots = RootSet.from_rationals(data.as_slice(), 100usize).unwrap();
+    let r = roots.interval(0usize).unwrap();
+    let three = BigInt.from_i64(3i64).unwrap();
+    let low = r.lower.mul(three.ref).unwrap();
+    let high = r.upper.mul(three.ref).unwrap();
+    let one = BigInt.one().unwrap();
+    let d = one.try_shl(r.exponent.*).unwrap();
+    assert(roots.len() == 1usize and low.cmp_ref(d.ref) == .less and high.cmp_ref(d.ref) == .greater);
+}
+
+test zero_and_no_real_roots {
+    let zero = [0i64, 0i64, 0i64];
+    assert(RootSet.from_i64(zero.as_slice(), 0usize) matches error NumericErr.DomainError);
+    let constant = [-7i64, 0i64];
+    assert(RootSet.from_i64(constant.as_slice(), 0usize).unwrap().len() == 0usize);
+    let nonreal = [1i64, 0i64, 1i64];
+    let result = RootSet.from_i64(nonreal.as_slice(), 32usize).unwrap();
+    assert(result.len() == 0usize and result.verify_invariants().unwrap());
+}
+
+test refine_only_one_close_root {
+    -- (10000 x - 1)(10001 x - 1)
+    let data = [1i64, -20001i64, 100010000i64];
+    let roots = RootSet.from_i64(data.as_slice(), 8usize).unwrap();
+    assert(roots.len() == 2usize);
+    let old = roots.interval(1usize).unwrap();
+    let r = roots.refine(1usize, 128usize).unwrap();
+    assert(r.exponent > old.exponent.* and r.narrow(128usize).unwrap());
+    let shift = r.exponent - old.exponent.*;
+    let lo = old.lower.try_shl(shift).unwrap();
+    let hi = old.upper.try_shl(shift).unwrap();
+    assert(lo.cmp_ref(r.lower.ref) != .greater and hi.cmp_ref(r.upper.ref) != .less);
+    assert(roots.refine(2usize, 0usize) matches error NumericErr.DimensionMismatch);
+}
