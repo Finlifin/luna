@@ -7,6 +7,7 @@ pub use alg_056.{Buchi, Formula, LtlErr, Operands, Run, State, Transition as Ltl
 pub use alg_057.{LexDfa, RefineErr, Refinement, StateClass, Transition, lexical_size}
 pub use alg_058.{KnuthBendix, Term, Trail, UnificationErr, UnorientableEquationErr}
 pub use alg_059.{Expr, InferErr, Inference, RowKind, Shape, Trial, TypeRef, emit_diag, spend_fuel}
+pub use alg_060.{Column, Cover, CoverErr, CoverRow, Csp, Relation, Step, on_cover, resume_search, suspend_hit}
 use gc_harness.{Digest256, expected_digest, report_word}
 
 pub fn main() -> i32 {
@@ -28,5 +29,7 @@ pub fn main() -> i32 {
     report_word("ALG-058", KB, alg_058.run());
     const REMY: Digest256 = expected_digest([alg_059.EXPECTED]);
     report_word("ALG-059", REMY, alg_059.run());
+    const XCC: Digest256 = expected_digest([alg_060.EXPECTED]);
+    report_word("ALG-060", XCC, alg_060.run());
     0i32
 }
