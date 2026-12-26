@@ -1,0 +1,675 @@
+pub use suite.{EXPECTED, run}
+use soa_kit.{SoaRecord, SoaVec}
+use std.collections.HashMap;
+use std.mem.{Id, alloc_effect, deliver_domain_alloc}
+use std.prelude.*;
+
+^attrs.layout.base_type(u32)
+^attrs.layout.width(32)
+^attrs.layout.discrete_tag
+enum Wire {
+    direct: 0..0x8000_0000,
+    inverted: 0x8000_0000..0xFFFF_FFFF,
+}
+
+impl Clone for Wire {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for Wire {}
+
+impl Wire {
+    pure fn decode(raw: u32) -> Self
+    where
+        requires raw < u32.MAX,
+    {
+        if raw < 0x8000_0000u32 { Self.direct(raw) } else { Self.inverted(raw) }
+    }
+
+    pure fn bit(value: bool) -> Self {
+        if value { Self.inverted(0x8000_0000u32) } else { Self.direct(0u32) }
+    }
+
+    pure fn raw(self) -> u32 = self'bitvec.as(u32);
+    pure fn slot(self) -> usize = self'bitvec[0..31].as(usize);
+    pure fn sign(self) -> bool = self matches .inverted(_);
+    pure fn empty(self) -> bool = self.raw() == 0u32;
+
+    pure fn flip(self) -> Self {
+        if self.sign() { Self.direct(self.raw() - 0x8000_0000u32) } else { Self.inverted(self.raw() + 0x8000_0000u32) }
+    }
+
+    pure fn adjust(self, invert: bool) -> Self {
+        if invert { self.flip() } else { self }
+    }
+}
+
+pub struct Edge where T, quote owner: *T {
+    private raw: u32,
+}
+
+impl Clone for Edge<T, owner> where T, quote owner: *T {
+    fn clone(*self) -> Self = self.*;
+}
+
+impl Copy for Edge<T, owner> where T, quote owner: *T {}
+
+-- The last slot is never issued, with either polarity.
+unsafe impl OptionCase for Edge<T, owner> where T, quote owner: *T {
+    pure fn option_case_is_some(*self) -> bool = self.raw.* != u32.MAX;
+    unsafe fn option_case_null() -> Self = Self { raw: u32.MAX }
+}
+
+pub enum DiagramErr {
+    OutOfRange,
+}
+
+derive Clone, Copy, Eq, Debug for DiagramErr;
+
+pub enum Operation {
+    union_set,
+    intersection,
+    difference,
+    symmetric,
+    product,
+}
+
+derive Clone, Copy, Eq for Operation;
+
+impl Operation {
+    pure fn code(self) -> u64 {
+        self match {
+            .union_set => 0u64,
+            .intersection => 1u64,
+            .difference => 2u64,
+            .symmetric => 3u64,
+            .product => 4u64,
+        }
+    }
+
+    pure fn terminal(self, x: bool, y: bool) -> bool {
+        self match {
+            .union_set => x or y,
+            .intersection => x and y,
+            .difference => x and not y,
+            .symmetric => x != y,
+            .product => x and y,
+        }
+    }
+}
+
+struct Node {
+    variable: usize,
+    low: Wire,
+    high: Wire,
+}
+
+derive Clone, Copy, SoaRecord for Node;
+
+pure fn key(prefix: u64, x: Wire, y: Wire) -> u128 {
+    (prefix'bitvec ++ x'bitvec ++ y'bitvec).as(u128)
+}
+
+pub inline effect on_assignment(bits: u64);
+
+pub struct Diagram
+where
+    .A: Type = DefaultAllocator,
+    requires A :- Allocator,
+    quote .allocator: lift *A = DefaultAllocator.default,
+{
+    private width: usize,
+    private family: bool,
+    private nodes: SoaVec<Node, .A = A, .allocator = allocator>,
+    private unique: HashMap<u128, Wire, .A = A, .allocator = allocator>,
+    private cache: HashMap<u128, Wire, .A = A, .allocator = allocator>,
+    private order: Array<usize, 64>,
+    private ranks: Array<usize, 64>,
+    private entry: Wire,
+    private hits: usize,
+    private swaps: usize,
+}
+
+impl Diagram<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn create(width: usize, family: bool) -> Self {
+        let order = Array<usize, 64>.from_fn(|i| i);
+        Self {
+            width: width,
+            family: family,
+            nodes: SoaVec<Node, .A = A, .allocator = alloc>.new(),
+            unique: HashMap<u128, Wire, .A = A, .allocator = alloc>.new(),
+            cache: HashMap<u128, Wire, .A = A, .allocator = alloc>.new(),
+            order: order,
+            ranks: order,
+            entry: Wire.bit(false),
+            hits: 0usize,
+            swaps: 0usize,
+        }
+    }
+
+    pub fn robdd(width: usize) -> ?Self {
+        return null while width > 64usize;
+        Self.create(width, false)
+    }
+
+    pub fn zdd(width: usize) -> ?Self {
+        return null while width > 64usize;
+        Self.create(width, true)
+    }
+
+    pub fn len(*self) -> usize = self.nodes.len();
+    pub fn cache_hits(*self) -> usize = self.hits.*;
+    pub fn swaps(*self) -> usize = self.swaps.*;
+
+    pub fn constant(*self, value: bool) -> Edge<Self, owner>
+    where
+        quote owner: *Diagram<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        Edge<Self, owner> { raw: Wire.bit(value).raw() }
+    }
+
+    pub fn entry(*self) -> Edge<Self, owner>
+    where
+        quote owner: *Diagram<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        Edge<Self, owner> { raw: self.entry.*.raw() }
+    }
+
+    pub fn same(*self, left: Edge<Self, owner>, right: Edge<Self, owner>) -> bool
+    where
+        quote owner: *Diagram<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        left.raw == right.raw
+    }
+
+    pub fn complement(*self, e: Edge<Self, owner>) -> ?Edge<Self, owner>
+    where
+        quote owner: *Diagram<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        return null while self.family.*;
+        Edge<Self, owner> { raw: Wire.decode(e.raw).flip().raw() }
+    }
+
+    fn node(*self, e: Wire) -> Node = self.nodes.get(e.slot() - 1usize).unwrap();
+
+    fn level(*self, e: Wire) -> usize {
+        return self.width.* while e.slot() == 0usize;
+        let variable = self.nodes.col_get(.variable, e.slot() - 1usize).unwrap();
+        self.ranks[variable].*
+    }
+
+    fn branch(*self, e: Wire, level: usize, high: bool) -> Wire {
+        if self.level(e) != level {
+            return Wire.bit(false) while self.family.* and high;
+            return e;
+        }
+        let n = self.node(e);
+        let child = if high { n.high } else { n.low }
+        child.adjust(e.sign())
+    }
+
+    -- ROBDD edges share complements by forcing the high child regular.
+    -- ZDD only suppresses a variable if its high family is empty.
+    fn make(*self, variable: usize, low: Wire, high: Wire) -> !AllocErr Wire {
+        let family = self.family.*;
+        return low while (family and high.empty()) or (not family and low.raw() == high.raw());
+        let flip = not family and high.sign();
+        let a = low.adjust(flip);
+        let b = high.adjust(flip);
+        let hash = key(variable.as(u64), a, b);
+        if self.unique.get(hash) is known? do {
+            return known.adjust(flip);
+        }
+        let slot = self.nodes.len() + 1usize;
+        return error AllocErr.InvalidLayout while slot >= 0x7FFF_FFFFusize;
+        let id = Wire.direct(slot.as(u32));
+        self.nodes.try_push(Node { variable: variable, low: a, high: b })!;
+        let _ = self.unique.try_insert(hash, id)!;
+        id.adjust(flip)
+    }
+
+    fn rollback(*self, mark: usize) {
+        while self.nodes.len() > mark {
+            let n = self.nodes.pop().unwrap();
+            let _ = self.unique.remove(key(n.variable.as(u64), n.low, n.high));
+        }
+        self.cache.clear();
+    }
+
+    fn combine(*self, op: Operation, x: Wire, y: Wire) -> !AllocErr Wire {
+        let product = self.family.* and op == .product;
+        if x.empty() {
+            return y while op == .union_set or op == .symmetric;
+            return x;
+        }
+        if y.empty() {
+            return y while op == .intersection or op == .product;
+            return x;
+        }
+        if x.raw() == y.raw() and not product {
+            return Wire.bit(false) while op == .symmetric or op == .difference;
+            return x;
+        }
+        if x.slot() == 0usize and y.slot() == 0usize {
+            return Wire.bit(op.terminal(x.sign(), y.sign()));
+        }
+        let swap = op != .difference and x.raw() > y.raw();
+        let left = if swap { y } else { x }
+        let right = if swap { x } else { y }
+        let hash = key(op.code(), left, right);
+        if self.cache.get(hash) is found? do {
+            self.hits.* += 1usize;
+            return found;
+        }
+        let level = self.level(left).min(self.level(right));
+        let a = self.branch(left, level, false);
+        let b = self.branch(left, level, true);
+        let c = self.branch(right, level, false);
+        let d = self.branch(right, level, true);
+        let low = self.combine(op, a, c)!;
+        var high = self.combine(op, b, d)!;
+        if product {
+            let first = self.combine(op, b, c)!;
+            let second = self.combine(op, a, d)!;
+            let mixed = self.combine(.union_set, first, second)!;
+            high = self.combine(.union_set, high, mixed)!;
+        }
+        let result = self.make(self.order[level].*, low, high)!;
+        let _ = self.cache.try_insert(hash, result)!;
+        result
+    }
+
+    pub fn try_apply(*self, op: Operation, x: Edge<Self, owner>, y: Edge<Self, owner>) -> !AllocErr Edge<Self, owner>
+    where
+        quote owner: *Diagram<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        outcomes modify(self) and system() and alloc_effect(alloc) and kill(self.nodes.buffer(), self.unique.buffer(), self.cache.buffer()),
+    {
+        let mark = self.nodes.len();
+        let hits = self.hits.*;
+        let result = self.combine(op, Wire.decode(x.raw), Wire.decode(y.raw))! {
+            problem => {
+                self.rollback(mark);
+                self.hits.* = hits;
+                return error problem;
+            },
+        }
+        Edge<Self, owner> { raw: result.raw() }
+    }
+
+    pub fn apply(*self, op: Operation, x: Edge<Self, owner>, y: Edge<Self, owner>) -> !DecideAllocErr(alloc) Edge<Self, owner>
+    where
+        quote owner: *Diagram<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        outcomes modify(self, owner) and system() and alloc_effect(alloc) and kill(self.nodes.buffer(), self.unique.buffer(), self.cache.buffer()),
+    {
+        deliver_alloc<alloc>(self.try_apply<owner>(op, x, y))
+    }
+
+    pub fn try_atom(*self, variable: usize) -> ![AllocErr, DiagramErr] Edge<Self, owner>
+    where
+        quote owner: *Diagram<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        outcomes modify(self) and system() and alloc_effect(alloc) and kill(self.nodes.buffer(), self.unique.buffer(), self.cache.buffer()),
+    {
+        return error DiagramErr.OutOfRange while variable >= self.width.*;
+        let mark = self.nodes.len();
+        let edge = self.make(variable, Wire.bit(false), Wire.bit(true))! {
+            problem => {
+                self.rollback(mark);
+                return error problem;
+            },
+        }
+        Edge<Self, owner> { raw: edge.raw() }
+    }
+
+    pub fn atom(*self, variable: usize) -> !DecideAllocErr(alloc) !DiagramErr Edge<Self, owner>
+    where
+        quote owner: *Diagram<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        outcomes modify(self, owner) and system() and alloc_effect(alloc) and kill(self.nodes.buffer(), self.unique.buffer(), self.cache.buffer()),
+    {
+        deliver_domain_alloc<alloc>(DiagramErr, self.try_atom<owner>(variable))
+    }
+
+    pub fn contains(*self, root: Edge<Self, owner>, bits: u64) -> bool
+    where
+        quote owner: *Diagram<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        return false while (bits'bitvec and not BitVec<64>.low_mask(self.width.*)).any();
+        var edge = Wire.decode(root.raw);
+        var remaining = bits'bitvec;
+        while true {
+            let view = Decision<A, alloc, self> { edge: edge }
+            view match {
+                .terminal(value) => {
+                    return value and (not self.family.* or remaining.none());
+                },
+                .decision(n) => {
+                    let bit = BitVec<64>.from_bit(n.variable);
+                    edge = if (remaining and bit).any() { n.high } else { n.low }
+                    remaining = remaining and not bit;
+                },
+            }
+        }
+        unreachable()
+    }
+
+    pub fn verify_invariants(*self) -> bool {
+        return false while Type.size_of(Decision<A, alloc, self>) != 4usize or self.entry.*.slot() > self.nodes.len();
+        return false while self.unique.len() != self.nodes.len();
+        for i in 0usize..self.width.* {
+            return false while self.order[i].* >= self.width.* or self.ranks[self.order[i].*].* != i;
+        }
+        for i in 0usize..self.nodes.len() {
+            let n = self.nodes.get(i).unwrap();
+            return false while n.variable >= self.width.* or n.low.slot() > i or n.high.slot() > i;
+            let level = self.ranks[n.variable].*;
+            return false while self.level(n.low) <= level or self.level(n.high) <= level;
+            if self.family.* {
+                return false while n.high.empty() or (n.low.sign() and n.low.slot() > 0usize) or (n.high.sign() and n.high.slot() > 0usize);
+            } else {
+                return false while n.high.sign() or n.low.raw() == n.high.raw();
+            }
+            let entry? = self.unique.get(key(n.variable.as(u64), n.low, n.high)) else { return false; }
+            return false while entry.slot() != i + 1usize or entry.sign();
+        }
+        true
+    }
+}
+
+enum Kind {
+    terminal,
+    decision,
+}
+
+derive Clone, Copy, Eq for Kind;
+
+pure comptime fn Payload(tag: Symbol) -> Type {
+    tag match {
+        .terminal => bool,
+        .decision => Node,
+        _ => NoReturn,
+    }
+}
+
+struct Decision where A :- Allocator, quote alloc: lift *A, quote pool: *Diagram<.A = A, .allocator = alloc> {
+    edge: Wire,
+}
+
+impl VariantPatternView for Decision<A, alloc, pool> where A :- Allocator, quote alloc: lift *A, quote pool: *Diagram<.A = A, .allocator = alloc> {
+    assoc Tag: Type = Kind;
+    assoc View: pure comptime fn(Symbol) -> Type = Payload;
+
+    fn variant_pattern_view_tag(*self) -> Kind {
+        if self.edge.*.slot() == 0usize { .terminal } else { .decision }
+    }
+
+    fn variant_pattern_view_payload(*self, comptime tag: Symbol) -> View(tag) {
+        let e = self.edge.*;
+        inline if tag == .terminal {
+            e.sign()
+        } else {
+            let n = pool.node(e);
+            Node { variable: n.variable, low: n.low.adjust(e.sign()), high: n.high.adjust(e.sign()) }
+        }
+    }
+}
+
+-- All nodes are immutable after publication. The projection also
+-- propagates the incoming complement to both outgoing cofactors.
+unsafe impl StableVariantPatternView
+    for Decision<A, alloc, pool> where A :- Allocator, quote alloc: lift *A, quote pool: *Diagram<.A = A, .allocator = alloc> {}
+
+struct Frame {
+    edge: Wire,
+    level: usize,
+    bits: BitVec<64>,
+}
+
+derive Clone, Copy for Frame;
+
+impl Diagram<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    pub spec fn columns(*self) -> MemoryView = self.nodes.buffer();
+
+    pub fn assignments(*self, root: Edge<Self, owner>) -> &(self.columns(), self.order) Assignments
+    where
+        quote owner: *Diagram<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        outcomes read(self, self.columns(), self.order) and write(self.nodes) and system(),
+    {
+        Assignments {
+            root: Wire.decode(root.raw),
+            family: self.family.*,
+            width: self.width.*,
+            order: self.order.as_slice(),
+            variables: self.nodes.col(.variable),
+            highs: self.nodes.col(.high),
+            lows: self.nodes.col(.low),
+        }
+    }
+}
+
+pub struct Assignments {
+    private root: Wire,
+    private family: bool,
+    private width: usize,
+    private order: Slice<usize>,
+    private variables: Slice<usize>,
+    private highs: Slice<Wire>,
+    private lows: Slice<Wire>,
+}
+
+impl Assignments {
+    fn branch(*self, e: Wire, level: usize, high: bool) -> Wire {
+        if e.slot() == 0usize or self.variables[e.slot() - 1usize].* != self.order[level].* {
+            return Wire.bit(false) while self.family.* and high;
+            return e;
+        }
+        let child = if high { self.highs[e.slot() - 1usize].* } else { self.lows[e.slot() - 1usize].* }
+        child.adjust(e.sign())
+    }
+
+    pub inline fn visit(*self) -> #on_assignment void {
+        let start = Frame { edge: self.root.*, level: 0usize, bits: BitVec<64>.zero() }
+        let stack = Array<Frame, 65>.from_repeat(start);
+        var n = 1usize;
+        while n > 0usize {
+            n -= 1usize;
+            let f = stack[n].*;
+            continue while f.edge.empty();
+            if f.level == self.width.* {
+                on_assignment(f.bits.to_uint())#;
+                continue;
+            }
+            let bit = BitVec<64>.from_bit(self.order[f.level].*);
+            let high = self.branch(f.edge, f.level, true);
+            if not high.empty() {
+                stack[n].* = Frame { edge: high, level: f.level + 1usize, bits: f.bits or bit }
+                n += 1usize;
+            }
+            let low = self.branch(f.edge, f.level, false);
+            if not low.empty() {
+                stack[n].* = Frame { edge: low, level: f.level + 1usize, bits: f.bits }
+                n += 1usize;
+            }
+        }
+    }
+}
+
+impl Diagram<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    -- A skipped level is a don't-care in a BDD and absent in a ZDD.
+    -- A point in the latter represents a family containing one set.
+    fn point(*self, bits: BitVec<64>) -> !AllocErr Wire {
+        var value = Wire.bit(true);
+        var at = self.width.*;
+        while at > 0usize {
+            at -= 1usize;
+            let symbol = self.order[at].*;
+            let present = (bits and BitVec<64>.from_bit(symbol)).any();
+            if present {
+                value = self.make(symbol, Wire.bit(false), value)!;
+            } else if not self.family.* {
+                value = self.make(symbol, value, Wire.bit(false))!;
+            }
+        }
+        value
+    }
+
+    pub fn try_singleton(*self, bits: u64) -> ![AllocErr, DiagramErr] Edge<Self, owner>
+    where
+        quote owner: *Diagram<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        outcomes modify(self) and system() and alloc_effect(alloc) and kill(self.nodes.buffer(), self.unique.buffer(), self.cache.buffer()),
+    {
+        return error DiagramErr.OutOfRange while (bits'bitvec and not BitVec<64>.low_mask(self.width.*)).any();
+        let mark = self.nodes.len();
+        let result = self.point(bits'bitvec)! {
+            problem => {
+                self.rollback(mark);
+                return error problem;
+            },
+        }
+        Edge<Self, owner> { raw: result.raw() }
+    }
+
+    pub fn singleton(*self, bits: u64) -> !DecideAllocErr(alloc) !DiagramErr Edge<Self, owner>
+    where
+        quote owner: *Diagram<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+        outcomes modify(self, owner) and system() and alloc_effect(alloc) and kill(self.nodes.buffer(), self.unique.buffer(), self.cache.buffer()),
+    {
+        deliver_domain_alloc<alloc>(DiagramErr, self.try_singleton<owner>(bits))
+    }
+
+    -- Transfer each old regular node once, then restore its incoming
+    -- polarity. For adjacent x,y use four cofactors and rebuild the
+    -- two x decisions under y. No truth table is materialized.
+    fn transfer(*self, edge: Wire, target: *Self, pivot: ?usize, memo: Slice<?Wire>) -> !AllocErr Wire {
+        return edge while edge.slot() == 0usize;
+        let slot = edge.slot() - 1usize;
+        if memo[slot].* is known? do {
+            return known.adjust(edge.sign());
+        }
+        let node = self.node(edge);
+        let level = self.ranks[node.variable].*;
+        let value = if pivot.contains(level) {
+            let next = level + 1usize;
+            let a = self.transfer(self.branch(node.low, next, false), target, pivot, memo)!;
+            let b = self.transfer(self.branch(node.high, next, false), target, pivot, memo)!;
+            let c = self.transfer(self.branch(node.low, next, true), target, pivot, memo)!;
+            let d = self.transfer(self.branch(node.high, next, true), target, pivot, memo)!;
+            let low = target.make(node.variable, a, b)!;
+            let high = target.make(node.variable, c, d)!;
+            target.make(self.order[next].*, low, high)!
+        } else {
+            let low = self.transfer(node.low, target, pivot, memo)!;
+            let high = self.transfer(node.high, target, pivot, memo)!;
+            target.make(node.variable, low, high)!
+        }
+        memo[slot].* = value;
+        value.adjust(edge.sign())
+    }
+
+    fn rebuild(*self, edge: Wire, pivot: ?usize) -> !AllocErr Self {
+        var result = Self.create(self.width.*, self.family.*);
+        result.order = self.order.*;
+        result.ranks = self.ranks.*;
+        result.swaps = self.swaps.*;
+        if pivot is level? do {
+            let top = self.order[level].*;
+            let bottom = self.order[level + 1usize].*;
+            result.order[level].* = bottom;
+            result.order[level + 1usize].* = top;
+            result.ranks[top].* = level + 1usize;
+            result.ranks[bottom].* = level;
+            result.swaps += 1usize;
+        }
+        let memo = Vec<?Wire, .A = A, .allocator = alloc>.try_with_capacity(self.nodes.len())!;
+        for i in 0usize..self.nodes.len() {
+            memo.try_push(null)!;
+        }
+        result.entry = self.transfer(edge, result.ref, pivot, memo.as_slice())!;
+        result
+    }
+
+    pub fn try_compact(*self, root: Edge<Self, owner>) -> !AllocErr Self
+    where
+        quote owner: *Diagram<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        self.rebuild(Wire.decode(root.raw), null)!
+    }
+
+    pub fn compact(*self, root: Edge<Self, owner>) -> !DecideAllocErr(alloc) Self
+    where
+        quote owner: *Diagram<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        deliver_alloc<alloc>(self.try_compact<owner>(root))
+    }
+
+    -- Sift the busiest unprocessed variable first. Walk to the near
+    -- end and then to the far end, remembering the smallest root DAG.
+    pub fn try_sift(*self, root: Edge<Self, owner>) -> !AllocErr Self
+    where
+        quote owner: *Diagram<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        let width = self.width.*;
+        var current = self.rebuild(Wire.decode(root.raw), null)!;
+        let done = Array<bool, 64>.from_repeat(false);
+        for i in 0usize..width {
+            let counts = Array<usize, 64>.from_repeat(0usize);
+            for j in 0usize..current.len() {
+                let x = current.nodes.col_get(.variable, j).unwrap();
+                counts[x].* += 1usize;
+            }
+            var variable = 0usize;
+            var weight = 0usize;
+            for j in 0usize..width {
+                if not done[j].* and counts[j].* > weight {
+                    variable = j;
+                    weight = counts[j].*;
+                }
+            }
+            break while weight == 0usize;
+            done[variable].* = true;
+            var best = current.ranks[variable].*;
+            var size = current.len();
+            let up = best < width / 2usize;
+            for phase in 0usize..3usize {
+                let goal = when {
+                    phase == 2usize => best,
+                    phase == 0usize == up => 0usize,
+                    else => width - 1usize,
+                }
+                while current.ranks[variable].* != goal {
+                    let pos = current.ranks[variable].*;
+                    let pivot = if pos < goal { pos } else { pos - 1usize }
+                    let updated = current.rebuild(current.entry, pivot)!;
+                    current = updated;
+                    if current.len() < size {
+                        size = current.len();
+                        best = current.ranks[variable].*;
+                    }
+                }
+            }
+            assert(current.len() == size);
+        }
+        current
+    }
+
+    pub fn sift(*self, root: Edge<Self, owner>) -> !DecideAllocErr(alloc) Self
+    where
+        quote owner: *Diagram<.A = A, .allocator = alloc>,
+        requires Id<owner> == Id<self>,
+    {
+        deliver_alloc<alloc>(self.try_sift<owner>(root))
+    }
+}

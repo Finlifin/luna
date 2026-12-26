@@ -1,0 +1,397 @@
+use ds_48.{Diagram, DiagramErr, Edge, Operation, Wire, on_assignment}
+use gc_harness.{AllocationCase, Draw, NaiveOracle, check_allocators, check_oracle, scratch_bytes}
+use meta;
+use prng.Random;
+use property_test.TestErr;
+use std.mem.Id;
+use std.prelude.*;
+
+test truth {
+    let p = Diagram.robdd(2usize).unwrap();
+    let x = p.atom<p.ref>(0usize).unwrap();
+    let y = p.atom<p.ref>(1usize).unwrap();
+    let xy = p.apply(.intersection, x, y);
+    assert(p.contains(xy, 3u64) and not p.contains(xy, 1u64));
+    let nx = p.complement(x).unwrap();
+    assert(p.contains(nx, 2u64) and not p.contains(nx, 1u64));
+    assert(p.verify_invariants());
+}
+
+test layout {
+    let p = Diagram.robdd(1usize).unwrap();
+    assert(Type.size_of(?Wire) == Type.size_of(Wire) and Type.size_of(Wire) == 4usize);
+    assert(Type.size_of(Edge<Diagram, p.ref>) == 4usize);
+    assert(p.atom<p.ref>(1usize) matches error DiagramErr.OutOfRange);
+}
+
+test sift_mux {
+    let p = Diagram.robdd(3usize).unwrap();
+    let x = p.atom<p.ref>(0usize).unwrap();
+    let y = p.atom<p.ref>(1usize).unwrap();
+    let z = p.atom<p.ref>(2usize).unwrap();
+    let a = p.apply(.intersection, x, z);
+    let b = p.apply(.difference, y, z);
+    let f = p.apply(.union_set, a, b);
+    let before = p.compact(f);
+    let after = p.sift(f);
+    let edge = after.entry<after.ref>();
+    assert(after.len() == 3usize and before.len() > after.len());
+    assert(after.verify_invariants() and before.verify_invariants());
+    for i in 0u64..8u64 {
+        assert(p.contains(f, i) == after.contains(edge, i));
+    }
+}
+
+impl Diagram<.A = A, .allocator = alloc> where A :- Allocator, quote alloc: lift *A {
+    fn collect(*self, root: Edge<Self, p>) -> u64
+    where
+        quote p: *Diagram<.A = A, .allocator = alloc>,
+        requires Id<p> == Id<self>,
+    {
+        var found = BitVec<64>.zero();
+        let bits = found.ref;
+        let view = self.assignments<p>(root);
+        view.visit()# {
+            on_assignment(value) => {
+                assert(value < 64u64);
+                let bit = BitVec<64>.from_bit(value.as(usize));
+                assert((bits.* and bit).none());
+                bits.* = bits.* or bit;
+            },
+        }
+        found.to_uint()
+    }
+}
+
+pure comptime fn reference() -> u64 {
+    -- x if z else y. A = { {}, {x}, {x,y} }, B = { {x}, {z} }.
+    let a: meta.List<Integer> = [0, 1, 3];
+    let b: meta.List<Integer> = [1, 4];
+    var truth = 0u64;
+    var united = 0u64;
+    var shared = 0u64;
+    var difference = 0u64;
+    var product = 0u64;
+    var bit = 1u64;
+    for i in 0..8 {
+        let x = i % 2 == 1;
+        let y = i % 4 >= 2;
+        let z = i >= 4;
+        if (z and x) or (not z and y) {
+            truth += bit;
+        }
+        var first = false;
+        var second = false;
+        var paired = false;
+        for u in a {
+            if i == u {
+                first = true;
+            }
+            for v in b {
+                if i == v {
+                    second = true;
+                }
+                let mask = if v == 4 {
+                    u + 4
+                } else if u % 2 == 0 {
+                    u + 1
+                } else {
+                    u
+                }
+                if mask == i {
+                    paired = true;
+                }
+            }
+        }
+        if first or second {
+            united += bit;
+        }
+        if first and second {
+            shared += bit;
+        }
+        if first and not second {
+            difference += bit;
+        }
+        if paired {
+            product += bit;
+        }
+        bit *= 2u64;
+    }
+
+    -- Last selector needs four nodes, first selector needs three.
+    let words: meta.List<u64> = [4, 3, truth, 255u64 - truth, united, shared, difference, product];
+    var result = 0u64;
+    for x in words {
+        result = result *% 257u64 +% x;
+    }
+    result
+}
+
+pub const EXPECTED: u64 = reference();
+
+struct Fixture {}
+
+impl Fixture {
+    fn attempt() -> !AllocErr u64 where A :- Allocator, quote alloc: lift *A {
+        let p = Diagram<.A = A, .allocator = alloc>.robdd(3usize).unwrap();
+        let x =
+            p.try_atom<p.ref>(0usize)! {
+                DiagramErr.OutOfRange => abort(),
+            }!;
+        let y =
+            p.try_atom<p.ref>(1usize)! {
+                DiagramErr.OutOfRange => abort(),
+            }!;
+        let z =
+            p.try_atom<p.ref>(2usize)! {
+                DiagramErr.OutOfRange => abort(),
+            }!;
+        let a = p.try_apply<p.ref>(.intersection, x, z)!;
+        let b = p.try_apply<p.ref>(.difference, y, z)!;
+        let mark = p.len();
+        let result = p.try_apply<p.ref>(.union_set, a, b);
+        assert(p.verify_invariants());
+        let f = result! {
+            problem => {
+                assert(p.len() == mark and p.contains<p.ref>(a, 5u64) and p.contains<p.ref>(b, 2u64));
+                return error problem;
+            },
+        }
+        let repeated = p.try_apply<p.ref>(.union_set, b, a)!;
+        assert(p.same<p.ref>(repeated, f) and p.cache_hits() > 0usize);
+        let before = p.try_compact<p.ref>(f)!;
+        let shifted = p.try_sift<p.ref>(f);
+        assert(p.verify_invariants() and p.contains<p.ref>(f, 2u64) and not p.contains<p.ref>(f, 1u64));
+        let after = shifted!;
+        assert(before.verify_invariants() and after.verify_invariants() and after.swaps() > 0usize);
+        let root = after.entry<after.ref>();
+        let neg = after.complement<after.ref>(root).unwrap();
+        var trace = before.len().as(u64) *% 257u64 +% after.len().as(u64);
+        trace = trace *% 257u64 +% after.collect<after.ref>(root);
+        trace = trace *% 257u64 +% after.collect<after.ref>(neg);
+
+        let q = Diagram<.A = A, .allocator = alloc>.zdd(3usize).unwrap();
+        let unit = q.constant<q.ref>(true);
+        let first =
+            q.try_singleton<q.ref>(1u64)! {
+                DiagramErr.OutOfRange => abort(),
+            }!;
+        let third =
+            q.try_singleton<q.ref>(4u64)! {
+                DiagramErr.OutOfRange => abort(),
+            }!;
+        let both =
+            q.try_singleton<q.ref>(3u64)! {
+                DiagramErr.OutOfRange => abort(),
+            }!;
+        let partial = q.try_apply<q.ref>(.union_set, first, both)!;
+        let lhs = q.try_apply<q.ref>(.union_set, unit, partial)!;
+        let rhs = q.try_apply<q.ref>(.union_set, first, third)!;
+        let ops: Array<Operation, 4> = [.union_set, .intersection, .difference, .product];
+        for i in 0usize..4usize {
+            let saved = q.len();
+            let attempt = q.try_apply<q.ref>(ops[i].*, lhs, rhs);
+            assert(q.verify_invariants());
+            let answer = attempt! {
+                problem => {
+                    assert(q.len() == saved and q.collect<q.ref>(lhs) == 11u64 and q.collect<q.ref>(rhs) == 18u64);
+                    return error problem;
+                },
+            }
+            trace = trace *% 257u64 +% q.collect<q.ref>(answer);
+        }
+        trace
+    }
+}
+
+impl AllocationCase for Fixture {
+    fn run() -> !DecideAllocErr(allocator) u64
+    where
+        .A: Type = DefaultAllocator,
+        requires A :- Allocator,
+        quote .allocator: lift *A = DefaultAllocator.default,
+    {
+        deliver_alloc<allocator>(Fixture.attempt<A, allocator>())
+    }
+}
+
+pub fn run() -> u64 {
+    let scratch = scratch_bytes(262144usize);
+    assert(check_allocators(Fixture, scratch.as_slice()).unwrap() > 0usize);
+    let failure = check_oracle(Subject, Direct, Input, Reply, .label = "DS-48", .seed = 48u64).unwrap();
+    assert(failure matches null);
+    let trace: u64 = Fixture.run();
+    assert(trace == EXPECTED);
+    trace
+}
+
+test collections {
+    assert(run() == EXPECTED);
+}
+
+struct Input {
+    a: BitVec<16>,
+    b: BitVec<16>,
+    op: Operation,
+    invert: bool,
+}
+
+impl Draw for Input {
+    fn draw() -> #Random !TestErr Self {
+        let operations: Array<Operation, 5> = [.union_set, .intersection, .difference, .symmetric, .product];
+        let a = Random()#.as(u16)'bitvec;
+        let b = Random()#.as(u16)'bitvec;
+        let op = operations[(Random()# % 5u64).as(usize)].*;
+        Self { a: a, b: b, op: op, invert: Random()# % 2u64 == 0u64 }
+    }
+}
+
+struct Reply {
+    truth: u64,
+    family: u64,
+}
+
+derive Clone, Copy, Eq for Reply;
+
+fn build(table: BitVec<16>) -> Edge<Diagram, p> where quote p: *Diagram {
+    var root = p.constant<p>(false);
+    for i in 0usize..16usize {
+        continue while (table and BitVec<16>.from_bit(i)).none();
+        let point = p.singleton<p>(i.as(u64)).unwrap();
+        root = p.apply<p>(.union_set, root, point);
+    }
+    root
+}
+
+struct Subject {
+    valid: bool,
+}
+
+impl Subject {
+    fn exercise(*self, step: *Input, family: bool) -> u64 {
+        let p = if family { Diagram.zdd(4usize).unwrap() } else { Diagram.robdd(4usize).unwrap() }
+        let left = build<p.ref>(step.a.*);
+        let right = build<p.ref>(step.b.*);
+        let a = if not family and step.invert.* { p.complement(left).unwrap() } else { left }
+        let f = p.apply(step.op.*, a, right);
+        let source = p.collect(f);
+        let compact = p.compact(f);
+        let shifted = p.sift(f);
+        let root = shifted.entry<shifted.ref>();
+        self.valid.* = self.valid.* and p.verify_invariants() and compact.verify_invariants() and shifted.verify_invariants();
+        self.valid.* = self.valid.* and shifted.len() <= compact.len() and shifted.collect(root) == source;
+        for i in 0usize..16usize {
+            let member = (source'bitvec and BitVec<64>.from_bit(i)).any();
+            self.valid.* = self.valid.* and member == shifted.contains(root, i.as(u64)) and member == p.contains(f, i.as(u64));
+        }
+        source
+    }
+}
+
+impl NaiveOracle<Input, Reply> for Subject {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, step: *Input) -> Reply {
+        self.valid.* = true;
+        let truth = self.exercise(step, false);
+        let family = self.exercise(step, true);
+        Reply { truth: truth, family: family }
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+struct Direct {
+    valid: bool,
+}
+
+fn fold(op: Operation, a: BitVec<16>, b: BitVec<16>) -> BitVec<16> {
+    op match {
+        .union_set => a or b,
+        .intersection => a and b,
+        .difference => a and not b,
+        .symmetric => (a or b) and not (a and b),
+        .product => a and b,
+    }
+}
+
+impl NaiveOracle<Input, Reply> for Direct {
+    fn initial() -> Self = Self { valid: true }
+
+    fn apply(*self, step: *Input) -> Reply {
+        let lhs = if step.invert.* { not step.a.* } else { step.a.* }
+        let truth = fold(step.op.*, lhs, step.b.*);
+        var family = BitVec<16>.zero();
+        if step.op.* == .product {
+            for i in 0usize..16usize {
+                continue while (step.a.* and BitVec<16>.from_bit(i)).none();
+                for j in 0usize..16usize {
+                    if (step.b.* and BitVec<16>.from_bit(j)).any() {
+                        let combined = (i'bitvec or j'bitvec).as(usize);
+                        family = family or BitVec<16>.from_bit(combined);
+                    }
+                }
+            }
+        } else {
+            family = fold(step.op.*, step.a.*, step.b.*);
+        }
+        let a = step.a.*;
+        let b = step.b.*;
+        self.valid.* = step.op.* match {
+            .union_set => family.count_ones() + (a and b).count_ones() == a.count_ones() + b.count_ones(),
+            .intersection => (family and not a).none() and (family and not b).none(),
+            .difference => (family and b).none() and (family or (a and b)) == a,
+            .symmetric => (family and (a and b)).none() and (family or (a and b)) == (a or b),
+            .product => family.none() == (a.none() or b.none()) and family.count_ones() <= a.count_ones() * b.count_ones(),
+        }
+        Reply { truth: truth.to_uint().as(u64), family: family.to_uint().as(u64) }
+    }
+
+    fn verify_invariants(*self) -> bool = self.valid.*;
+}
+
+test complements_and_skips {
+    let p = Diagram.robdd(4usize).unwrap();
+    let x = p.atom<p.ref>(1usize).unwrap();
+    let y = p.atom<p.ref>(3usize).unwrap();
+    let nx = p.complement(x).unwrap();
+    let ny = p.complement(y).unwrap();
+    let join = p.apply(.union_set, x, y);
+    let dual = p.complement(p.apply(.intersection, nx, ny)).unwrap();
+    assert(p.same(join, dual));
+    assert(p.same(x, p.apply(.intersection, x, x)));
+    assert(p.same(p.apply(.symmetric, x, nx), p.constant<p.ref>(true)));
+    assert(p.collect(x) == 0xCCCCu64 and p.collect(nx) == 0x3333u64);
+    let q = Diagram.zdd(4usize).unwrap();
+    let v = q.atom<q.ref>(1usize).unwrap();
+    let base = q.constant<q.ref>(true);
+    let optional = q.apply(.union_set, v, base);
+    assert(q.collect(optional) == 5u64 and q.collect(v) == 4u64);
+    assert(q.complement(v) matches null);
+    assert(q.same(q.apply(.product, optional, optional), optional));
+    assert(p.verify_invariants() and q.verify_invariants());
+}
+
+test boundaries {
+    assert(Diagram.robdd(65usize) matches null);
+    let p = Diagram.robdd(0usize).unwrap();
+    let yes = p.constant<p.ref>(true);
+    assert(p.collect(yes) == 1u64 and not p.contains(yes, 1u64));
+    assert(p.singleton<p.ref>(1u64) matches error DiagramErr.OutOfRange);
+    let q = Diagram.zdd(64usize).unwrap();
+    let lo = q.atom<q.ref>(0usize).unwrap();
+    let hi = q.atom<q.ref>(63usize).unwrap();
+    let point = q.apply(.product, lo, hi);
+    let expected = 0x8000000000000001u64;
+    assert(q.contains(point, expected) and not q.contains(point, 1u64));
+    var n = 0usize;
+    let hits = n.ref;
+    let view = q.assignments(point);
+    view.visit()# {
+        on_assignment(value) => {
+            assert(value == expected);
+            hits.* += 1usize;
+        },
+    }
+    assert(n == 1usize and q.verify_invariants());
+}

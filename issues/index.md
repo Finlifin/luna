@@ -2048,3 +2048,4 @@ DS-26 更新后需重新预处理 LCA。ALG-066 在 64 个值以内验证，ALG-
 - [ALG-092 消费线性资源的错误分支](gc-ssi-linear-handler/README.md) 已捕获整个错误行并关闭资源仍触发 E7409。
 - [ALG-059 泛型分配器的句柄切片](gc-remy-handle-slice/README.md) 扩容后读取容器新长度时误报 E7302。
 - [ALG-063 位集视图](gc-andersen-bitvec-view/README.md) 载荷分支返回相同位宽的 BitVec 时报告 E2202。
+- [DS-48 可选句柄布局及错误行](gc-bdd-optional-abi/README.md) 泛型实例中的 7 被读作 1，另有 LLVM 调用参数类型不一致的复现。
