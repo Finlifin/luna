@@ -775,6 +775,7 @@ impl:origins Analysis {
                         .depend(
                             .local(local),
                             link.place,
+                            .repacked = link.repacked,
                             .layout_owner = link.layout_owner,
                             .created = link.created,
                         );

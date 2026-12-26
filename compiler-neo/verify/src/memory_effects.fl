@@ -745,7 +745,7 @@ impl Analysis {
         var all_isolated = track_isolated;
         for i in 0usize..items.len_usize() / stride {
             let x = extra_expr(body, items, (i + 1usize) * stride - 1usize)!;
-            graph.transfer(.register(x), .register(id), id)!;
+            graph.transfer(.register(x), .register(id), id, .pack = true)!;
             if
                 all_isolated
                     and (not self.isolated_exprs.get(x.index()).unwrap_or(false)
@@ -1037,8 +1037,8 @@ impl Analysis {
                     == RawOp.ENUM_VARIANT_INDEX_PTR =>
                 self.pointers(graph, id, operand, null, false, .discriminant = true)!,
             .reflection(.binary { op: .tuple_append or .list_concat, left, right }) => {
-                graph.transfer(.register(left), reg, id)!;
-                graph.transfer(.register(right), reg, id)!;
+                graph.transfer(.register(left), reg, id, .pack = true)!;
+                graph.transfer(.register(right), reg, id, .pack = true)!;
             },
             -- Before specialization the complete field pack flows into
             -- the constructed value. The static tag has no storage edges.
@@ -1077,7 +1077,7 @@ impl Analysis {
             .memory(.index { value, index: _ }) => self.pointers(graph, id, value, null, false)!,
             .aggregate(.field { op: _, value, index }) => {
                 if carries_view(self.fc.*, body.ty_of(id).unwrap(), 0u32, .ptc = self.ptc.*) {
-                    graph.transfer(.register(value), reg, id, .project = index)!;
+                    graph.transfer(.register(value), reg, id, .project = index, .value_field = true)!;
                 }
             },
 

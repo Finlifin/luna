@@ -792,6 +792,10 @@ struct Link {
     -- A complete formal still has its own field order. A new aggregate
     -- merely inherits its operands' origins, not their field numbering.
     structural: bool = false,
+
+    -- A constructed value inherits the origins of its operands, not the
+    -- layout of their storage. A copy or a spill cannot restore that layout.
+    repacked: bool = false,
     slot: Slot,
     place: Place,
     layout_owner: ?Place = null,
@@ -805,8 +809,11 @@ derive Clone, Copy, Eq, Debug for Link;
 
 impl Link {
     fn same_origin(self, other: Link) -> bool {
-        self.slot == other.slot and self.structural == other.structural
-            and self.place == other.place and self.layout_owner == other.layout_owner
+        self.slot == other.slot
+            and self.structural == other.structural
+            and self.repacked == other.repacked
+            and self.place == other.place
+            and self.layout_owner == other.layout_owner
     }
 
     -- A bucket is only a prefilter. Mix high path bytes as well as the
@@ -1261,6 +1268,7 @@ impl DependencyGraph {
         slot: Slot,
         place: Place,
         .structural: bool = false,
+        .repacked: bool = false,
         .capture_entry: bool = false,
         .projected_result: bool = false,
         .transported_element: bool = false,
@@ -1283,6 +1291,7 @@ impl DependencyGraph {
                         transported_element: transported_element,
                         whole_element: transported_element and whole_element,
                         structural: structural,
+                        repacked: repacked,
                         layout_owner: layout_owner,
                         created: origin,
                     },
@@ -1327,6 +1336,8 @@ impl DependencyGraph {
         .component: ?Place = null,
         .sum_payload: bool = false,
         .project: ?u32 = null,
+        .pack: bool = false,
+        .value_field: bool = false,
         .layout: bool = false,
     ) -> !VerifyErr void {
         return while self.edges.is_empty();
@@ -1339,10 +1350,17 @@ impl DependencyGraph {
             let link = self.edges[i].*;
             link.validate(id)!;
             var p = link.place;
-            if project is idx? do {
-                p = p.project(idx, id)! {
-                    .MemoryBudgetExceeded(_) => p,
-                    err => return error err,
+
+            -- Projecting a field address always descends into storage.
+            -- Extracting a value from a repacked record instead retains
+            -- every possible source. Appending the new field ordinal to
+            -- those sources invents subobjects on every loop iteration.
+            if not (value_field and link.repacked) {
+                if project is idx? do {
+                    p = p.project(idx, id)! {
+                        .MemoryBudgetExceeded(_) => p,
+                        err => return error err,
+                    }
                 }
             }
             if link.structural {
@@ -1367,10 +1385,11 @@ impl DependencyGraph {
                         and not fresh
                         and project.is_none()
                         and not (link.structural and component.is_some()),
-                    .whole_element = link.whole_element and preserve
-                        and (component.is_none()
-                            or (sum_payload and component.unwrap().depth == 2u32)),
+                    .whole_element = link.whole_element
+                        and preserve
+                        and (component.is_none() or (sum_payload and component.unwrap().depth == 2u32)),
                     .structural = preserve and link.structural,
+                    .repacked = pack or (link.repacked and (project.is_none() or value_field)),
                     .layout_owner = region,
                     .created = if fresh { id } else { link.created },
                 );
@@ -1621,7 +1640,10 @@ impl DependencyGraph {
                 {
                     self.clear_isolated_place(fact.target);
                     let slot = LocalIdx.new(fact.target.ordinal).ok_or(VerifyErr.CfgMalformed)!;
-                    self.depend(.local(slot), fact.place, .created = at);
+
+                    -- A callee connects an origin to the destination, but
+                    -- gives no correspondence between their field numbers.
+                    self.depend(.local(slot), fact.place, .repacked = true, .created = at);
                 }
             },
             _ => {},
@@ -1942,4 +1964,62 @@ test wide_slot_lookups_retain_origins_after_projection_join_and_reset {
     let kill = Place { root: .param, ordinal: 42u32 }
     graph.invalidate(kill, site);
     std.panic.assert(graph.origins(b, site) matches error VerifyErr.UseAfterKill(_));
+}
+
+test repacked_value_fields_keep_operand_origins_across_loop_joins {
+    let site = ExprId.new(17u32).unwrap();
+    let source = Slot.local(LocalIdx.new(0u32).unwrap());
+    let record = Slot.register(ExprId.new(1u32).unwrap());
+    let stored = Slot.local(LocalIdx.new(2u32).unwrap());
+    let a = Slot.register(ExprId.new(3u32).unwrap());
+    let b = Slot.register(ExprId.new(4u32).unwrap());
+    let root = Place { root: .param, ordinal: 0u32 }
+    let first = root.project(2u32, site).unwrap().pointee(site).unwrap();
+    let second = root.project(4u32, site).unwrap().pointee(site).unwrap();
+    var flow = DependencyGraph {}
+    flow.depend(source, first);
+    flow.depend(source, second);
+    flow.transfer(source, record, site, .pack = true).unwrap();
+    flow.transfer(record, stored, site, .preserve = true).unwrap();
+
+    -- A second route reaches the same storage through a callee's
+    -- connect effect. It must not restore a field correspondence either.
+    var resources = ResourceGraph {}
+    let target = Place { root: .stack, ordinal: 2u32 }
+    flow.apply(Fact { action: .connect, place: first, target: target }, site, resources.ref).unwrap();
+    flow.apply(Fact { action: .connect, place: second, target: target }, site, resources.ref).unwrap();
+    var back = flow.copy();
+    back.transfer(stored, a, site, .project = 0u32, .value_field = true).unwrap();
+    back.transfer(stored, b, site, .project = 1u32, .value_field = true).unwrap();
+    back.reset(record);
+    back.transfer(a, record, site, .pack = true).unwrap();
+    back.transfer(b, record, site, .pack = true).unwrap();
+    std.panic.assert(flow.join(back.ref));
+    std.panic.assert(not flow.join(back.ref));
+    let origins = flow.origins(record, site).unwrap();
+    std.panic.assert_eq(origins.len(), 2usize);
+    std.panic.assert_eq(origins.get(0usize).unwrap(), first);
+    std.panic.assert_eq(origins.get(1usize).unwrap(), second);
+
+    -- Field addresses and fields of an intact parameter still project.
+    let ptr = Slot.register(ExprId.new(5u32).unwrap());
+    flow.transfer(a, ptr, site, .project = 3u32).unwrap();
+    std
+        .panic
+        .assert_eq(
+            flow.origins(ptr, site).unwrap().get(0usize).unwrap(),
+            first.project(3u32, site).unwrap(),
+        );
+    let formal = Slot.local(LocalIdx.new(6u32).unwrap());
+    let field = Slot.register(ExprId.new(7u32).unwrap());
+    flow.depend(formal, root, .structural = true);
+    flow.transfer(formal, field, site, .project = 5u32, .value_field = true).unwrap();
+    std
+        .panic
+        .assert_eq(
+            flow.origins(field, site).unwrap().get(0usize).unwrap(),
+            root.project(5u32, site).unwrap(),
+        );
+    flow.invalidate(second, site);
+    std.panic.assert(flow.origins(record, site) matches error VerifyErr.UseAfterKill(_));
 }
