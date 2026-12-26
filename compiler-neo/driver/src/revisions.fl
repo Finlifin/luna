@@ -37,6 +37,11 @@ struct Revision {
     reused_indices: usize = 0usize,
     warm_revisions: usize = 0usize,
     incremental: bool = false,
+    -- Distinct input and output flags. A repaired contract wave can
+    -- subsequently fail in body checking with a different retry point.
+    resume_bodies: bool = false,
+    stopped_at_contracts: bool = false,
+    contract_files: Vec<usize> = Vec<usize>.new(),
     failed_package: ?usize = null,
     retry_from: ?usize = null,
 }

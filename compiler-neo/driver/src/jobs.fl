@@ -9,25 +9,69 @@ use parallel_kit.{Control, Task, TaskGroup, ThreadPool}
 use providers.{ensure_decl_sig, ensure_fn_body, ensure_impl_bucket, kind_for}
 use requests.DriverErr;
 use std.prelude.*;
-use std.sync.{Arc, AtomicBool, Send}
+use std.sync.{Arc, Mutex, Send}
 
--- Tasks own a reference to their group's failure flag. A failed job
--- must not cancel siblings that can still report independent errors.
+-- A failed job must not cancel siblings that can report independent
+-- errors. Track the package and owner of every failed registration.
+-- Successful workers do not touch the shared list.
+struct FailedUnits {
+    first: usize = usize.MAX,
+    isolated: bool = true,
+    files: Vec<usize> = Vec<usize>.new(),
+}
+
+derive Send for FailedUnits;
+
 struct Failures {
-    flag: Arc<AtomicBool>,
+    failed: Arc<Mutex<FailedUnits>>,
 }
 
 impl Failures {
-    fn new() -> Self = Self { flag: Arc<AtomicBool>.new(AtomicBool.new(false)) }
+    fn new() -> Self =
+        Self { failed: Arc<Mutex<FailedUnits>>.new(Mutex<FailedUnits>.new(FailedUnits {})) }
 
-    fn share(*self) -> Self = Self { flag: Arc<AtomicBool>.as(Clone).clone(self.flag) }
+    fn share(*self) -> Self = Self { failed: Arc<Mutex<FailedUnits>>.as(Clone).clone(self.failed) }
 
-    -- SAFETY: the arc owns the flag and all shared accesses are atomic.
-    fn report(*self) {
-        unsafe { self.flag.as_ptr() }.store(true, .release);
+    fn report(*self, .pkg: usize = 0usize, .file: ?usize = null) {
+        let cell = self.failed.as_ref();
+        let guard = cell.lock();
+        let record = guard.as_ptr();
+        record.first.* = record.first.*.min(pkg);
+        if file is index? do {
+            record.files.push(index);
+        } else {
+            record.isolated.* = false;
+        }
     }
 
-    fn any(*self) -> bool = unsafe { self.flag.as_ptr() }.load(.acquire);
+    fn any(*self) -> bool {
+        let cell = self.failed.as_ref();
+        let guard = cell.lock();
+        guard.as_ptr().first.* != usize.MAX
+    }
+
+    fn retain_contracts(*self, edit: *revisions.Revision) {
+        let cell = self.failed.as_ref();
+        let guard = cell.lock();
+        let record = guard.as_ptr();
+        edit.failed_package.* = record.first.*;
+        edit.stopped_at_contracts.* = true;
+        -- Ordinary contracts consume completed view paths. They register
+        -- independently in the same parallel wave. A failed spec, including
+        -- a failed pending clause, may have affected other registrations.
+        -- In that case keep only the completed upstream package prefix.
+        return while not record.isolated.*;
+        var failed = Vec<usize>.new();
+        for i in 0usize..record.files.len() {
+            let file = source_map.FileId.from_raw(record.files.get(i).unwrap().as(u32)).unwrap();
+            let physical = edit.physical(file);
+            return while physical >= edit.source_count.*;
+            if not failed.as_slice().contains(physical.ref) {
+                failed.push(physical);
+            }
+        }
+        edit.contract_files.* = failed;
+    }
 }
 
 enum Stage {
@@ -192,7 +236,13 @@ impl UnitJob {
                 let view_phase = self.stage matches .spec_views;
                 let before = timings.analysis_start();
                 verify_units.register(pt.ref, self.source, self.decl, .view_phase = view_phase)! {
-                    _ => self.failed.report(),
+                    _ => {
+                        let is_spec = self.source.owner(self.decl).unwrap().modifiers.is_spec;
+                        self.failed.report(
+                            .pkg = self.source.hir.pkg.*.index(),
+                            .file = if view_phase or is_spec { null } else { self.source.hir.file.*.index() },
+                        );
+                    },
                 }
                 if before.is_some() {
                     let phase = if view_phase { "spec_view" } else { "contract" }
@@ -700,8 +750,13 @@ fn analyze_inputs(
     var skipped_ver_idx = Vec<usize>.new();
     var skipped_summaries = Vec<luna_fcu.FnVerificationSummary>.new();
 
+    -- A failed contract wave stopped before any exits, callback checks
+    -- or ordinary bodies ran. Reuse completed registrations only. Even
+    -- the clean prefix must enter every subsequent wave after repair.
+    let resume_bodies = refreshing and revision.unwrap().resume_bodies.*;
     for i in 0usize..inputs.len() {
-        continue while refreshing and not revision.unwrap().changed[i].*;
+        let registered = refreshing and not revision.unwrap().changed[i].*;
+        continue while registered and not resume_bodies;
         let input = inputs[i].*;
 
         for j in 0usize..input.range.len_usize() {
@@ -711,11 +766,13 @@ fn analyze_inputs(
             continue while derivations.template_member(input, owner)!;
             let id = input.decl(j).unwrap();
             var job = Pending { source: i, module: input.hir.module.*.index(), decl: id }
-            if owner.modifiers.is_spec {
-                specs.push(job);
-            }
-            if not owner.modifiers.is_spec or verify_units.has_spec_clauses(input, id) {
-                contracts.push(job);
+            if not registered {
+                if owner.modifiers.is_spec {
+                    specs.push(job);
+                }
+                if not owner.modifiers.is_spec or verify_units.has_spec_clauses(input, id) {
+                    contracts.push(job);
+                }
             }
             continue while owner.item_tag == .fn_decl;
             let body? = owner.body else { continue; }
@@ -763,7 +820,20 @@ fn analyze_inputs(
     run_units(fc, inputs, pool, cancel, specs.as_slice(), .spec_views, invalid_contract.share())!;
     progress.ref.start("contracts", contracts.len());
     run_units(fc, inputs, pool, cancel, contracts.as_slice(), .contracts, invalid_contract.share())!;
-    return error DriverErr.CompilationFailed while invalid_contract.any();
+    if invalid_contract.any() {
+        -- Starting from a previously verified revision could leave
+        -- published bodies in the clean prefix. Replaying their proofs
+        -- is not idempotent, so only resume an initial contract wave.
+        if revision is edit? do {
+            if (not refreshing or resume_bodies) and edit.syntax_budget.* != 0usize
+                and fc.wait_graph.cycle_count() == 0usize and fc.decls.synth_count() == 0usize
+                and fc.mounted_image_count() == 0usize
+            {
+                invalid_contract.retain_contracts(edit);
+            }
+        }
+        return error DriverErr.CompilationFailed;
+    }
     progress.ref.start("exits", exits.len());
     verify_units.certify_exits(pt.ref, inputs, exits.ref)!;
     verify_synthesized(fc, inputs)!;

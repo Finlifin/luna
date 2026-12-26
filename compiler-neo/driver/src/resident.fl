@@ -198,6 +198,8 @@ derive Clone, Copy, Eq for Product;
 struct Epoch {
     front_only: bool = false,
     retry_from: ?usize = null,
+    stopped_at_contracts: bool = false,
+    contract_files: Vec<usize> = Vec<usize>.new(),
     syntax: luna_resolve.SyntaxCache,
     hirs: Vec<luna_hir.FileHir>,
     bytes: usize,
@@ -437,8 +439,8 @@ fn register(
 }
 
 -- The resolver assigns complete packages contiguous file ranges in
--- dependency order. Keep only packages independently verified before
--- the first incomplete one. No semantic diagnostic can originate there,
+-- dependency order. Retain packages through the last completed phase
+-- before the first incomplete package. No semantic diagnostic may originate there,
 -- even if its owner was successfully published. A missing association is
 -- a cold miss. Check before diagnostics are sorted or deduplicated.
 fn retry_boundary(
@@ -468,6 +470,13 @@ fn retry_boundary(
     for i in nav.front_messages.len()..diags.len() {
         let file = edit.physical(diags[i].primary.file.*);
         return null while file < first or file >= count;
+        if not edit.contract_files.is_empty() {
+            -- No diagnostic outside the known failed files can disappear
+            -- when only those registrations are retried. A warning or a
+            -- foreign diagnostic lacks a sufficient ownership witness.
+            return null while diags[i].severity.* != .error_sev
+                or not edit.contract_files.as_slice().contains(file.ref);
+        }
         if diags[i].severity.* == .error_sev {
             reported = true;
         }
@@ -516,7 +525,20 @@ fn adopt(epoch: Epoch, project: *Project, map: *SourceMap, fc: *Fcu, rev: *Revis
     let inputs = dependencies(project.configuration.*, map, project.original_files.*);
     rev.warm_revisions.* = epoch.warm_revisions + 1usize;
     let _ = world.verify_or_invalidate(epoch.root, inputs.as_slice());
-    rev.collect(world.ref, map.len(), epoch.retry_from.unwrap_or(usize.MAX));
+    rev.resume_bodies.* = epoch.stopped_at_contracts;
+    let suffix = if epoch.contract_files.is_empty() { epoch.retry_from.unwrap_or(usize.MAX) } else { usize.MAX }
+    rev.collect(world.ref, map.len(), suffix);
+    -- Keep the full inverse dependency closure of real source edits.
+    -- No ordinary contract job consumes another job from the same
+    -- wave. A failed job alone need not invalidate a successful peer.
+    for i in 0usize..epoch.contract_files.len() {
+        let index = epoch.contract_files.get(i).unwrap();
+        if index >= rev.changed.len() {
+            rev.bindings_changed.* = true;
+            break;
+        }
+        rev.changed[index].* = true;
+    }
     let navigation = epoch.navigation;
     rev.previous.* = navigation.hits;
     if navigation.ready {
@@ -766,14 +788,17 @@ impl Session {
             return while diags[i].code.* == luna_base.diag_codes.E3015;
         }
         -- Failed editor queries expose diagnostics and navigation only.
-        -- Only a diagnostic check can retain independently verified
+        -- Only a diagnostic check can retain completed phases of earlier
         -- packages. The failed suffix is always retried before any new
         -- analysis. Same-revision queries still require a successful code
         -- to perform type inference.
         if self.editor.* and code != 0i32 {
             if revision.retry_from is first? do {
                 if timings.is_enabled() {
-                    eprintln("[resident] retry_from={}", first);
+                    eprintln(
+                        "[resident] retry_from={} contracts={} failed_files={}",
+                        first, revision.stopped_at_contracts, revision.contract_files.len(),
+                    );
                 }
             } else {
                 revisions.clear_products(fc.ref);
@@ -839,6 +864,12 @@ impl Session {
                     world: fc,
                     warm_revisions: revision.warm_revisions,
                     retry_from: revision.retry_from,
+                    stopped_at_contracts: revision.stopped_at_contracts and revision.retry_from.is_some(),
+                    contract_files: if revision.retry_from.is_some() {
+                        revision.contract_files
+                    } else {
+                        Vec<usize>.new()
+                    },
                     code: code,
                     messages: messages,
                 },

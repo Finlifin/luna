@@ -548,3 +548,123 @@ fn exercise_failed_check(public_body: bool) {
     let again = editor.execute_semantic(.query_cmd(.type_q), hints).unwrap();
     std.panic.assert(again.payload.contains("u32"), .message = "type evidence missing after repair");
 }
+
+test editor_contract_retry_rechecks_unvisited_bodies_before_accepting_repair {
+    var editor = session();
+    let root = project.absolute("compiler-neo/driver/fixtures/wave5/app").unwrap();
+    let numbers = project.absolute("compiler-neo/driver/fixtures/wave5/numbers/lib.fl").unwrap();
+    let main = std.path.join_paths(root.as_str(), "main.fl");
+    let other = std.path.join_paths(root.as_str(), "other.fl");
+    let req = SemanticRequest { path: root.as_str() }
+    let broken =
+        "pub mod other; use numbers.answer; pub fn main()->u32 "
+        "where outcomes 3u32 { let value = answer(21u32); value }";
+    let valid = "pub mod other; use numbers.answer; pub fn main()->u32 { let value = answer(21u32); value }";
+    let hints = SemanticRequest {
+        path: root.as_str(), file: main.as_str(), recover_index: true,
+        editor: .hints(0usize, broken.len().as(usize)),
+    }
+    -- The invalid dependency body is unreachable until the consumer's
+    -- contract has been registered. It must still be checked afterwards.
+    editor.set_overlay(numbers.as_str(), "pub fn answer(x:u32)->u32 { false }").unwrap();
+    editor.set_overlay(main.as_str(), broken).unwrap();
+    for text in ["pub fn other()->bool{true}", "pub fn other()->bool{false}"] {
+        editor.set_overlay(other.as_str(), text).unwrap();
+        let failed = editor.execute_semantic(.check_cmd, req).unwrap();
+        std.panic.assert_eq(failed.exit_code, 1i32);
+        std.panic.assert(not failed.diagnostics.is_empty());
+        let loc = failed.diagnostics[0usize].primary.file.*;
+        std.panic.assert_eq(failed.ref.sources.name(loc).unwrap(), main.as_str());
+        std.panic.assert(
+            editor.ref.state.epochs[0usize].stopped_at_contracts.*,
+            .message = "failed contract did not retain the completed prefix",
+        );
+        let empty = editor.execute_semantic(.query_cmd(.type_q), hints).unwrap();
+        std.panic.assert_eq(empty.payload.as_str(), "[]");
+    }
+    std.panic.assert(editor.check_stats().reused_files > 0usize);
+    let before = editor.check_stats();
+    editor.set_overlay(main.as_str(), valid).unwrap();
+    let blocked = editor.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(blocked.exit_code, 1i32, .message = "unvisited upstream body accepted");
+    std.panic.assert(editor.check_stats().reused_files > before.reused_files);
+    let upstream = blocked.diagnostics[0usize].primary.file.*;
+    std.panic.assert_eq(blocked.ref.sources.name(upstream).unwrap(), numbers.as_str());
+    std.panic.assert(not editor.ref.state.epochs[0usize].stopped_at_contracts.*);
+
+    editor.set_overlay(numbers.as_str(), "pub fn answer(x:u32)->u32 { x }").unwrap();
+    let clean = editor.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(clean.exit_code, 0i32);
+    std.panic.assert(clean.diagnostics.is_empty());
+    var ask = hints;
+    ask.editor = .hints(0usize, valid.len().as(usize));
+    std.panic.assert(editor.execute_semantic(.query_cmd(.type_q), ask).unwrap().payload.contains("u32"));
+
+    editor.set_overlay(other.as_str(), "pub fn other()->bool{10u32}").unwrap();
+    let edited = editor.execute_semantic(.check_cmd, req).unwrap();
+    std.panic.assert_eq(edited.exit_code, 1i32, .message = "subsequent body edit ignored");
+    let later = edited.diagnostics[0usize].primary.file.*;
+    std.panic.assert_eq(edited.ref.sources.name(later).unwrap(), other.as_str());
+}
+
+-- Match the editor against a fresh compiler at every transition. The
+-- failing owner switches files, then an implicit method signature changes
+-- without any edit to the expression that consumes its result.
+test editor_contract_retry_matches_cold_after_owner_and_method_changes {
+    var live = session();
+    let root = project.absolute("compiler-neo/driver/fixtures/wave5/app").unwrap();
+    let main = std.path.join_paths(root.as_str(), "main.fl");
+    let a = std.path.join_paths(root.as_str(), "first.fl");
+    let b = std.path.join_paths(root.as_str(), "second.fl");
+    let item = std.path.join_paths(root.as_str(), "item.fl");
+    let request = SemanticRequest { path: root.as_str() }
+    let entry = "pub mod first; pub mod second; pub mod item; use item.Cell; "
+        "pub fn check(c: *Cell)->bool { c.value() } pub fn main()->u32 { 0u32 }";
+    let correct = "pub fn read_value(p:*u32)->u32 where outcomes read(p) { p.* }";
+    let incorrect = "pub fn read_value(p:*u32)->u32 where outcomes 3u32 { p.* }";
+    let yes = "pub struct Cell {} impl Cell { pub fn value(*self)->bool { true } }";
+    let no = "pub struct Cell {} impl Cell { pub fn value(*self)->u32 { 0u32 } }";
+    let paths = [main.as_str(), a.as_str(), b.as_str(), item.as_str()];
+    live.set_overlay(main.as_str(), entry).unwrap();
+    for i in 0usize..5usize {
+        let left = if i == 0usize { incorrect } else { correct }
+        let right = if i == 1usize { incorrect } else { correct }
+        let methods = if i == 2usize { no } else { yes }
+        let texts = [entry, left, right, methods];
+        var cold = session();
+        for j in 0usize..paths.len() {
+            cold.set_overlay(paths[j].*, texts[j].*).unwrap();
+        }
+        if i <= 1usize {
+            live.set_overlay(a.as_str(), left).unwrap();
+        }
+        if i <= 2usize {
+            live.set_overlay(b.as_str(), right).unwrap();
+        }
+        if i == 0usize or i == 2usize or i == 3usize {
+            live.set_overlay(item.as_str(), methods).unwrap();
+        }
+        let before = live.check_stats();
+        let current = live.execute_semantic(.check_cmd, request).unwrap();
+        let reference = cold.execute_semantic(.check_cmd, request).unwrap();
+        std.panic.assert_eq(current.exit_code, reference.exit_code);
+        std.panic.assert_eq(current.exit_code, if i <= 2usize { 1i32 } else { 0i32 });
+        std.panic.assert_eq(current.diagnostics.len(), reference.diagnostics.len());
+        for j in 0usize..current.diagnostics.len() {
+            std.panic.assert_eq(current.diagnostics[j].code.number.*, reference.diagnostics[j].code.number.*);
+            std.panic.assert_eq(current.diagnostics[j].primary.*, reference.diagnostics[j].primary.*);
+        }
+        if i <= 1usize {
+            std.panic.assert_eq(live.ref.state.epochs[0usize].contract_files.len(), 1usize);
+            if i == 1usize {
+                -- The dependency, item and consumer registrations survived.
+                std.panic.assert(live.check_stats().reused_files >= before.reused_files + 3usize);
+            }
+        }
+        if i == 2usize {
+            std.panic.assert_eq(live.check_stats().reused_files, before.reused_files);
+            let path = current.diagnostics[0usize].primary.file.*;
+            std.panic.assert_eq(current.ref.sources.name(path).unwrap(), main.as_str());
+        }
+    }
+}
